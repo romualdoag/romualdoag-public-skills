@@ -3,8 +3,9 @@
 Varredura **local e somente-leitura** que sinaliza fotos e vídeos com possível conteúdo sexual
 adulto, para você revisar antes de compartilhar, exportar ou reimportar uma biblioteca.
 
-**Estado (0.1.0):** só o scan (card S02). Aplicar uma ação (renomear com marcador `.nsfw`,
-pasta `_sensivel/`, quarentena) e desfazer virão na próxima etapa (S03).
+**Estado (0.2.0):** scan (S02) + aplicar/desfazer (S03). Depois de revisar o relatório, a skill
+sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, mover para
+`_sensivel/`, ou quarentena).
 
 ## O que faz
 - Detector de nudez (NudeNet 320n, ONNX) + segunda opinião (ViT int8, ONNX). `sensivel` só quando
@@ -24,6 +25,24 @@ python3 plugins/media-sensitive/skills/media-sensitive/scripts/fetch_models.py  
 python3 plugins/media-sensitive/skills/media-sensitive/scripts/scan.py FOTOS --out ~/relatorio
 python3 -I plugins/media-sensitive/tests/run_tests.py
 ```
+
+## Aplicar e desfazer
+```bash
+S=plugins/media-sensitive/skills/media-sensitive/scripts
+python3 $S/apply.py RELATORIO/plan.json --disposition rename            # simulação (padrão)
+python3 $S/apply.py RELATORIO/plan.json --disposition rename --apply
+python3 $S/apply.py RELATORIO/plan.json --disposition move --dest DESTINO --tiers sensitive,review --apply
+python3 $S/apply.py RELATORIO/plan.json --disposition quarantine --dest DESTINO --only review.csv --apply
+python3 $S/undo.py RELATORIO/journal.jsonl
+python3 $S/apply.py --purge-quarantine --journal RELATORIO/journal.jsonl   # lista + token; apagar: --yes --confirm TOKEN
+```
+- `rename`: `foto.nsfw.jpg`; sidecars e par de Live Photo recebem o mesmo marcador; idempotente.
+- `move`: `DESTINO/_sensivel/AAAA/` (ou `sem-data/`), unidade junta, permissões herdadas.
+- `quarantine`: `DESTINO/_sensivel/_quarentena/<caminho relativo>`; exclusão definitiva só com
+  `--purge-quarantine` + `--yes` + token impresso pela ferramenta; nunca é o padrão.
+- Recusa plano desatualizado (tamanho, data ou SHA-256), `*.photoslibrary`, pastas de referência
+  (`--reference`) e colisões de nome; nunca sobrescreve; verifica SHA-256 após cada operação;
+  grava `journal.jsonl` e `mapping.csv`. `undo.py` recusa a unidade cujo arquivo mudou depois.
 
 ## Limites
 Ferramenta de triagem, não veredito: falsos positivos (praia, bebês, arte, médico) e falsos

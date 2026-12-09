@@ -359,6 +359,267 @@ def run(work):
     else:
         print("skip real-model test (onnxruntime or verified weights absent)")
 
+    apply_tests(work)
+
+
+# ---- apply / undo ----------------------------------------------------------------------------
+def sha_of(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def snap(root):
+    """{relative path: sha256} of every file under root."""
+    out = {}
+    for d, _, files in os.walk(root):
+        for n in files:
+            p = os.path.join(d, n)
+            out[os.path.relpath(p, root)] = sha_of(p)
+    return out
+
+
+def put(root, rel, data):
+    p = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as fh:
+        fh.write(data)
+    old(p)
+    return p
+
+
+def frec(root, rel, role):
+    p = os.path.join(root, rel)
+    st = os.stat(p)
+    return {"path": p, "rel": rel, "role": role, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+            "sha256": sha_of(p)}
+
+
+def mkplan(path, root, units, references=()):
+    us = []
+    for i, (tier, files, sides, extra) in enumerate(units):
+        u = {"id": "u%d" % i, "tier": tier, "files": [frec(root, f, r) for f, r in files],
+             "sidecars": [frec(root, s, "sidecar") for s in sides], "frames": [], "notes": []}
+        u.update(extra)
+        us.append(u)
+    plan = {"schema": 1, "tool": "media-sensitive", "version": "t", "settings": {"references": list(references)},
+            "summary": {}, "units": us, "skipped": []}
+    write_json(path, plan)
+    return plan
+
+
+def run_apply(args):
+    return sh([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py")] + args)
+
+
+def run_undo(args):
+    return sh([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py")] + args)
+
+
+def token_of(r):
+    t = [l.split()[-1] for l in r.stdout.splitlines() if "Confirmation token" in l]
+    return t[0] if t else None
+
+
+def apply_tests(work):
+    def world(name):
+        w = os.path.join(work, name)
+        lib, out = os.path.join(w, "lib"), os.path.join(w, "out")
+        os.makedirs(out)
+        put(lib, "2021/IMG_0001.heic", b"still-1")
+        put(lib, "2021/IMG_0001.mov", b"live-1")
+        put(lib, "2021/IMG_0001.xmp", b"<x1/>")
+        put(lib, "2021/IMG_0001.heic.json", b"{}")
+        put(lib, "misc/solo.jpg", b"solo")
+        put(lib, "misc/review.jpg", b"rev")
+        put(lib, "misc/clean.jpg", b"clean")
+        units = [("sensitive", [("2021/IMG_0001.heic", "image"), ("2021/IMG_0001.mov", "video")],
+                  ["2021/IMG_0001.xmp", "2021/IMG_0001.heic.json"], {"capture_date": "2021-05-01T12:00:00"}),
+                 ("sensitive", [("misc/solo.jpg", "image")], [], {}),
+                 ("review", [("misc/review.jpg", "image")], [], {}),
+                 ("safe", [("misc/clean.jpg", "image")], [], {})]
+        plan = os.path.join(out, "plan.json")
+        mkplan(plan, lib, units)
+        return lib, out, plan, os.path.join(w, "dest")
+
+    # dry run changes nothing
+    lib, out, plan, dest = world("a1")
+    before = snap(lib)
+    jr = os.path.join(out, "journal.jsonl")
+    r = run_apply([plan, "--disposition", "rename"])
+    check("dry run is the default: prints the plan, changes nothing",
+          r.returncode == 0 and "[dry-run]" in r.stdout and snap(lib) == before and not os.path.exists(jr),
+          r.stdout + r.stderr)
+    run_apply([plan, "--disposition", "quarantine", "--dest", dest])
+    check("dry run (quarantine) creates nothing", snap(lib) == before and not os.path.exists(dest))
+    r = run_apply([plan])
+    check("disposition is mandatory (the agent must ask)", r.returncode != 0)
+
+    # rename
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    after = snap(lib)
+    check("rename: every unit member gets .nsfw (still, Live Photo video, xmp, json sidecar)",
+          r.returncode == 0 and all(k in after for k in (
+              "2021/IMG_0001.nsfw.heic", "2021/IMG_0001.nsfw.mov", "2021/IMG_0001.nsfw.xmp",
+              "2021/IMG_0001.nsfw.heic.json", "misc/solo.nsfw.jpg")), r.stdout + r.stderr)
+    check("rename: only the selected tier (sensitive) is touched",
+          "misc/review.jpg" in after and "misc/clean.jpg" in after and len(after) == len(before))
+    check("rename: content byte-identical", sorted(after.values()) == sorted(before.values()))
+    check("journal.jsonl and mapping.csv written",
+          os.path.isfile(jr) and os.path.isfile(os.path.join(out, "mapping.csv"))
+          and sum(1 for _ in open(os.path.join(out, "mapping.csv"))) == 6)
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("rename is idempotent: second run changes nothing, no .nsfw.nsfw",
+          r.returncode == 0 and snap(lib) == after and not any(".nsfw.nsfw" in k for k in snap(lib)), r.stdout)
+    plan2 = os.path.join(out, "plan2.json")  # a plan made AFTER the rename (names already marked)
+    mkplan(plan2, lib, [("sensitive", [("misc/solo.nsfw.jpg", "image")], [], {})])
+    r = run_apply([plan2, "--disposition", "rename", "--apply", "--journal", os.path.join(out, "j2.jsonl")])
+    check("rename: already-marked name is left alone", r.returncode == 0 and snap(lib) == after, r.stdout)
+    r = run_undo([jr])
+    check("undo of rename: byte-identical round trip", r.returncode == 0 and snap(lib) == before, r.stdout)
+    r = run_undo([jr])
+    check("undo twice is harmless", r.returncode == 0 and snap(lib) == before)
+
+    run_apply([plan, "--disposition", "rename", "--tiers", "sensitive,review", "--apply"])
+    check("--tiers sensitive,review includes review but never safe",
+          "misc/review.nsfw.jpg" in snap(lib) and "misc/clean.jpg" in snap(lib))
+    run_undo([jr])
+
+    only = os.path.join(out, "review.csv")
+    with open(only, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["tier", "path", "decision (keep / sensitive)"])
+        w.writerow(["review", os.path.join(lib, "misc", "review.jpg"), "sensitive"])
+        w.writerow(["review", os.path.join(lib, "misc", "solo.jpg"), "keep"])
+    run_apply([plan, "--disposition", "rename", "--only", only, "--apply"])
+    s = snap(lib)
+    check("--only: exactly the rows the user marked `sensitive`",
+          "misc/review.nsfw.jpg" in s and "misc/solo.jpg" in s and "2021/IMG_0001.heic" in s)
+    run_undo([jr])
+    check("undo after --only restores everything", snap(lib) == before)
+
+    # move
+    r = run_apply([plan, "--disposition", "move", "--dest", dest, "--apply"])
+    ds = snap(dest)
+    check("move: unit kept together under _sensivel/<capture year>/, sidecars included",
+          r.returncode == 0 and all(k in ds for k in (
+              "_sensivel/2021/IMG_0001.heic", "_sensivel/2021/IMG_0001.mov", "_sensivel/2021/IMG_0001.xmp",
+              "_sensivel/2021/IMG_0001.heic.json")), r.stdout)
+    check("move: no capture date in the plan -> sem-data (never invented)", "_sensivel/sem-data/solo.jpg" in ds)
+    check("move: originals gone, others untouched",
+          "2021/IMG_0001.heic" not in snap(lib) and "misc/review.jpg" in snap(lib))
+    check("move: folder permissions inherited (no 0700)",
+          (os.stat(os.path.join(dest, "_sensivel")).st_mode & 0o777) == (os.stat(dest).st_mode & 0o777))
+    r = run_undo([jr])
+    check("undo of move: byte-identical, destination folders removed",
+          r.returncode == 0 and snap(lib) == before and not os.path.exists(os.path.join(dest, "_sensivel")), r.stdout)
+
+    # quarantine + purge
+    r = run_apply([plan, "--disposition", "quarantine", "--dest", dest, "--apply"])
+    ds = snap(dest)
+    check("quarantine: _sensivel/_quarentena/<relative path>, sidecars included",
+          r.returncode == 0 and all(k in ds for k in (
+              "_sensivel/_quarentena/2021/IMG_0001.heic", "_sensivel/_quarentena/2021/IMG_0001.xmp",
+              "_sensivel/_quarentena/2021/IMG_0001.mov", "_sensivel/_quarentena/misc/solo.jpg")), r.stdout)
+    r = run_undo([jr])
+    check("undo of quarantine: byte-identical", snap(lib) == before and r.returncode == 0, r.stdout)
+    run_apply([plan, "--disposition", "quarantine", "--dest", dest, "--apply"])
+    r = run_apply(["--purge-quarantine", "--journal", jr])
+    tok = token_of(r)
+    check("purge without --yes lists, prints a token and deletes nothing",
+          r.returncode == 2 and tok and len(snap(dest)) == 5, r.stdout)
+    r = run_apply(["--purge-quarantine", "--journal", jr, "--yes"])
+    check("purge with --yes but no token -> refused, nothing deleted",
+          r.returncode == 1 and len(snap(dest)) == 5, r.stdout)
+    r = run_apply(["--purge-quarantine", "--journal", jr, "--yes", "--confirm", "deadbeef"])
+    check("purge with a wrong token -> refused", r.returncode == 1 and len(snap(dest)) == 5)
+    r = run_apply(["--purge-quarantine", "--journal", jr, "--confirm", tok])
+    check("purge with a token but no --yes -> refused", r.returncode == 2 and len(snap(dest)) == 5)
+    stray = put(dest, "_sensivel/_quarentena/not_in_journal.jpg", b"stray")
+    tok = token_of(run_apply(["--purge-quarantine", "--journal", jr]))
+    r = run_apply(["--purge-quarantine", "--journal", jr, "--yes", "--confirm", tok])
+    check("purge deletes only journal-recorded files (a stray file is kept)",
+          r.returncode == 0 and os.path.exists(stray) and len(snap(dest)) == 1, r.stdout)
+    r = run_undo([jr])
+    check("undo after purge reports what cannot be restored",
+          "cannot be restored" in r.stdout and "solo.jpg" in r.stdout and "heic" in r.stdout, r.stdout)
+
+    # a quarantined file modified afterwards is never purged and blocks its unit's undo
+    lib, out, plan, dest = world("a2")
+    jr = os.path.join(out, "journal.jsonl")
+    run_apply([plan, "--disposition", "quarantine", "--dest", dest, "--apply"])
+    q = os.path.join(dest, "_sensivel", "_quarentena", "misc", "solo.jpg")
+    with open(q, "ab") as fh:
+        fh.write(b"edited")
+    tok = token_of(run_apply(["--purge-quarantine", "--journal", jr]))
+    run_apply(["--purge-quarantine", "--journal", jr, "--yes", "--confirm", tok])
+    check("purge never deletes a file changed since quarantine", os.path.exists(q))
+    r = run_undo([jr])
+    check("undo refuses a unit whose target changed since apply (kept, listed)",
+          r.returncode == 1 and "changed since apply" in r.stdout and os.path.exists(q), r.stdout)
+
+    # collisions
+    lib, out, plan, dest = world("a3")
+    put(lib, "misc/solo.nsfw.jpg", b"someone else")
+    put(lib, "2021/IMG_0001.nsfw.xmp", b"occupied")
+    before = snap(lib)
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("collision: both units refused and listed, nothing overwritten or half-renamed",
+          r.returncode == 3 and "REFUSED 2" in r.stdout and snap(lib) == before, r.stdout)
+    os.remove(os.path.join(lib, "misc", "solo.nsfw.jpg"))
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    s = snap(lib)
+    check("collision: only the colliding unit is refused, the other one proceeds",
+          r.returncode == 3 and "misc/solo.nsfw.jpg" in s and "2021/IMG_0001.heic" in s, r.stdout)
+    put(dest, "_sensivel/sem-data/review.jpg", b"x")
+    r = run_apply([plan, "--disposition", "move", "--dest", dest, "--tiers", "sensitive,review", "--apply"])
+    check("move collision refuses the unit, never overwrites",
+          r.returncode == 3 and sha_of(os.path.join(dest, "_sensivel", "sem-data", "review.jpg")) ==
+          hashlib.sha256(b"x").hexdigest() and "misc/review.jpg" in snap(lib), r.stdout)
+
+    # stale plan
+    lib, out, plan, dest = world("a4")
+    put(lib, "misc/solo.jpg", b"edited!")  # size changed
+    before = snap(lib)
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("stale plan (size changed): whole run refused, nothing touched",
+          r.returncode == 1 and "stale" in r.stdout and snap(lib) == before and
+          not os.path.exists(os.path.join(out, "journal.jsonl")), r.stdout)
+    lib, out, plan, dest = world("a5")
+    p = os.path.join(lib, "misc", "solo.jpg")
+    put(lib, "misc/solo.jpg", b"SOLO")  # same size, different bytes
+    os.utime(p, ns=(json.load(open(plan))["units"][1]["files"][0]["mtime_ns"],) * 2)
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("stale plan (same size and mtime, different bytes): caught by SHA-256",
+          r.returncode == 1 and "content changed" in r.stdout and os.path.exists(p), r.stdout)
+    lib, out, plan, dest = world("a6")
+    os.remove(os.path.join(lib, "misc", "solo.jpg"))
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("stale plan (file missing) refused", r.returncode == 1 and "missing" in r.stdout)
+
+    # photoslibrary + reference folders
+    w = os.path.join(work, "a7")
+    lib, out = os.path.join(w, "lib"), os.path.join(w, "out")
+    os.makedirs(out)
+    put(lib, "Old.photoslibrary/originals/p.jpg", b"p")
+    put(lib, "ref/r.jpg", b"r")
+    put(lib, "ok/o.jpg", b"o")
+    plan = os.path.join(out, "plan.json")
+    mkplan(plan, lib, [("sensitive", [("Old.photoslibrary/originals/p.jpg", "image")], [], {})])
+    before = snap(lib)
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("*.photoslibrary path refused", r.returncode == 1 and "Photos library" in r.stdout and snap(lib) == before)
+    mkplan(plan, lib, [("sensitive", [("ref/r.jpg", "image")], [], {}), ("sensitive", [("ok/o.jpg", "image")], [], {})])
+    r = run_apply([plan, "--disposition", "rename", "--reference", os.path.join(lib, "ref"), "--apply"])
+    check("reference folder never touched (run refused)",
+          r.returncode == 1 and "reference folder" in r.stdout and snap(lib) == before)
+    mkplan(plan, lib, [("sensitive", [("ok/o.jpg", "image")], [], {})], references=[os.path.join(lib, "ok")])
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("reference folders recorded in the plan settings are honoured", r.returncode == 1 and snap(lib) == before)
+    r = run_apply([plan, "--disposition", "move", "--dest", os.path.join(lib, "Old.photoslibrary"), "--apply"])
+    check("--dest inside a Photos library refused", r.returncode != 0 and snap(lib) == before)
+    r = run_apply([plan, "--disposition", "rename", "--tiers", "safe"])
+    check("--tiers refuses `safe`", r.returncode != 0)
+
 
 if __name__ == "__main__":
     sys.exit(main())

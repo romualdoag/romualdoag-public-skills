@@ -1,15 +1,15 @@
 ---
 name: media-sensitive
-description: Flag photos and videos that may contain adult sexual content so the owner can review them before sharing, exporting or re-importing a library. Local and read-only - no uploads, no network during the scan. A nudity detector plus a second-opinion classifier must AGREE before a file is called sensitive; anything uncertain goes to a review list. Report thumbnails are blurred. Handles HEIC, Live Photos, sidecars and videos (scene changes plus 20 evenly spaced frames). Use when the user wants to find, review or separate sensitive/NSFW/adult media in a personal library. This version only scans and reports; applying a disposition (rename with .nsfw marker, _sensivel/ folder, quarantine) and undo come in a later step.
+description: Flag photos and videos that may contain adult sexual content so the owner can review them before sharing, exporting or re-importing a library. Local and read-only - no uploads, no network during the scan. A nudity detector plus a second-opinion classifier must AGREE before a file is called sensitive; anything uncertain goes to a review list. Report thumbnails are blurred. Handles HEIC, Live Photos, sidecars and videos (scene changes plus 20 evenly spaced frames). Use when the user wants to find, review or separate sensitive/NSFW/adult media in a personal library. After review it applies the disposition the user chooses (rename with .nsfw marker, move to _sensivel/, or quarantine; permanent purge only with double confirmation) with journal, SHA-256 verification and undo.
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; numpy + onnxruntime (recommended) and one-time verified model downloads for the real scan. scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "0.1.0"
+  version: "0.2.0"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
-# Media sensitive (scan)
+# Media sensitive (scan, apply, undo)
 
 Screening aid, not a verdict. Read `references/ethics-limits.md` before the first scan and
 `references/privacy.md` before downloading models. The user decides everything; the scan only
@@ -38,14 +38,32 @@ reads files and writes a report to a folder OUTSIDE the library.
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos).
-5. **Apply (not available yet)** - a later step will ask the user for a disposition: rename with a
-   `.nsfw` marker before the extension (pre-selected default), move to `_sensivel/`, or stage in
-   quarantine; always with journal, SHA-256 verification and undo. Never delete.
+5. **Ask the user (always, one question at a time; never assume)**:
+   - Disposition: (a) **rename** with `.nsfw` before the extension (pre-selected suggestion),
+     (b) **move** to `_sensivel/YYYY/` under a destination root, (c) **quarantine** in
+     `_sensivel/_quarentena/` (for later removal).
+   - Tiers: `sensitive` only (default) or `sensitive,review`; or an explicit list: the user edits
+     `review.csv` (decision column `sensitive`) and you pass `--only review.csv`.
+   - For (b)/(c): the destination root `--dest` (never inside a Photos library or a reference folder).
+   - Reference folders to protect (`--reference DIR`, repeatable).
+6. **Dry run** - `python3 scripts/apply.py OUT/plan.json --disposition rename --tiers sensitive`
+   prints every rename/move and changes nothing. Show it and get an explicit OK.
+7. **Apply** - same command plus `--apply`. Writes `journal.jsonl` and `mapping.csv` next to the plan.
+   Stale plans (size, mtime or SHA-256 changed) refuse the whole run: re-scan. A unit whose target
+   already exists is refused and listed; others proceed (exit 3). Rename is idempotent. Every
+   rename/move is SHA-256 verified; a failing unit is rolled back.
+8. **Undo** - `python3 scripts/undo.py OUT/journal.jsonl [--dry-run]` restores units whole and
+   refuses any unit whose file changed since apply.
+9. **Purge (only if the user asks to delete for good)** - never default, separate command:
+   `apply.py --purge-quarantine --journal OUT/journal.jsonl` lists the quarantined files and prints a
+   token; deleting needs `--yes --confirm TOKEN` (the user must see and approve the list first).
+   It only deletes files the journal recorded, still byte-identical. After a purge, undo reports
+   what cannot be restored. Never purge on your own initiative.
 
 ## Tiers and thresholds
 See `references/thresholds.md` (provisional, calibrated later). Video: `sensitive` needs two hit
 frames at least 1 s apart or one very strong frame; a lone weak hit becomes `review`.
 
 ## Files
-`scripts/scan.py`, `fetch_models.py`, `classify.py`, `frames.py`, `tiers.py`, `models.json`,
+`scripts/scan.py`, `apply.py`, `undo.py`, `fetch_models.py`, `classify.py`, `frames.py`, `tiers.py`, `models.json`,
 `check_prereqs.sh`, `medialib.py` (shared copy); tests in `tests/run_tests.py`.
