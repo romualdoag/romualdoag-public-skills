@@ -19,6 +19,11 @@ elif command -v pacman >/dev/null 2>&1; then pm="pacman"
 elif command -v winget >/dev/null 2>&1; then pm="winget"
 fi
 
+# untrunc built from source per prerequisites.md lives outside PATH
+if ! command -v untrunc >/dev/null 2>&1 && [ -x "$HOME/src/untrunc/untrunc" ]; then
+  PATH="$PATH:$HOME/src/untrunc"
+  echo "note: using untrunc from ~/src/untrunc (not on PATH - call it by full path)"
+fi
 missing_required=0
 missing_req=()
 missing_opt=()

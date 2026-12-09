@@ -53,8 +53,12 @@ Além do caso real, `tests/run_tests.py` gera 11 amostras danificadas de
 propósito (MP4 sem `moov`, MP4 truncado, bit rot, arquivo zerado, JPEG
 truncado, PNG com CRC errado, WAV com cabeçalho errado, MP3 danificado,
 extensão trocada, VP9 em MP4, arquivo saudável) e verifica diagnóstico +
-reparo. Última execução: 10 PASS, 1 SKIP.
+reparo. Última execução (2026-12-09, FFmpeg 9.1, untrunc `80844ce` compilado
+do código-fonte): **11/11 PASS**.
 
-> **Ainda não validado de ponta a ponta:** o reparo `MISSING_INDEX` (vídeo
-> com gravação interrompida, via untrunc). O diagnóstico é testado; o reparo
-> com untrunc só roda quando ele está instalado.
+O caso `MISSING_INDEX` (gravação interrompida, MP4 sem `moov`) recuperou 2,9 s
+de um arquivo cortado em 70 %: o untrunc reconstruiu o índice (433 bytes não
+reconhecidos, 0,33 %), o arquivo resultante já era reproduzível pelo
+AVFoundation, mas tinha timestamps fora de ordem nos últimos quadros; o
+re-encode do passo 5 do playbook deixou o veredito `OK` (87 de 88 quadros - o
+último estava incompleto).

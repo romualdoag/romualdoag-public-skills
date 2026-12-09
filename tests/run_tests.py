@@ -219,9 +219,13 @@ def main():
                 if untrunc:
                     ref = fx_ok(w)
                     sh([untrunc, "-s", ref, src])
-                    fixed = src + "_fixed.mp4"
+                    import glob  # untrunc names it X_fixed.mp4, or X_fixed-s1.mp4 with -s
+                    fixed = sorted(glob.glob(glob.escape(src) + "_fixed*.mp4"))[-1]
                     v = diagnose(fixed)["verdict"]
-                    ok = v == "OK"
+                    if v == "DECODE_ERRORS":  # video.md#missing-index step 5
+                        fix_reencode(fixed, os.path.join(w, "missing_index_fixed.mp4"))
+                        v = "untrunc+reencode -> " + diagnose(os.path.join(w, "missing_index_fixed.mp4"))["verdict"]
+                    ok = v.endswith("OK")
                     fails += not ok
                     print(f"{'PASS' if ok else 'FAIL'}  {line}  untrunc -> {v}")
                 else:

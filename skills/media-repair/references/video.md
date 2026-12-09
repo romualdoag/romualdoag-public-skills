@@ -39,10 +39,17 @@ recording. Players say "cannot open". ffmpeg cannot fix this on its own.
    ```bash
    untrunc REFERENCE.mp4 BROKEN.mp4            # writes BROKEN.mp4_fixed.mp4
    untrunc -s REFERENCE.mp4 BROKEN.mp4         # -s: step through unknown bytes (slower, more robust)
+                                               #     writes BROKEN.mp4_fixed-s1.mp4
    ```
-4. Diagnose the `_fixed` file; check the recovered duration with ffprobe.
+4. Diagnose the `_fixed*.mp4` file (untrunc also prints `Bytes NOT matched` -
+   a few hundred bytes is normal; a large share means a poor reference); check the recovered duration with ffprobe.
    GoPro/DJI/Sony sometimes need `-sv` or a reference from the very same
    recording session.
+
+5. If the `_fixed` file reports `DECODE_ERRORS` (typically non-monotonic
+   timestamps on the last frames, where the recording was cut), re-encode it
+   with the command in [Decode errors](#decode-errors) step 2 - a plain remux
+   does not fix it. Expect to lose the final, incomplete frame.
 
 If `moov` is missing **and** a large part is zeros, the recording itself may
 not have reached the card - see recovery.md.
@@ -68,7 +75,7 @@ corruption). Escalate:
 ffmpeg -nostdin -err_detect ignore_err -fflags +genpts+discardcorrupt -i IN -map 0 -c copy OUT_remux.mp4
 # 2) re-encode so damaged frames are concealed/dropped and timestamps rebuilt
 ffmpeg -nostdin -err_detect ignore_err -fflags +discardcorrupt -i IN \
-       -map 0:v? -map 0:a? -c:v libx264 -crf 18 -pix_fmt yuv420p -c:a aac -b:a 192k \
+       -map '0:v?' -map '0:a?' -c:v libx264 -crf 18 -pix_fmt yuv420p -c:a aac -b:a 192k \
        -movflags +faststart OUT_reenc.mp4
 ```
 Expect visible glitches where data was damaged; report their timestamps from
