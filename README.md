@@ -17,6 +17,7 @@ CLI e qualquer cliente compatível com
 |---|---|---|
 | [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 0.1.0 - testes 17/17 |
 | [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 0.1.0 - testes 46/46 |
+| [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - nesta versão só o plano somente leitura, com regra e motivo por arquivo | 0.1.0 - scan (C02) |
 | [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 0.1.0 (scan; apply/undo na S03) |
 
 ## Instalação

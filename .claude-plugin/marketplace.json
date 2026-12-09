@@ -24,6 +24,12 @@
       "source": "./plugins/media-sensitive",
       "description": "Local read-only scan that flags photos/videos that may contain adult sexual content for review before sharing. Two-model agreement, blurred report, no network during scan.",
       "category": "productivity"
+    },
+    {
+      "name": "media-convert",
+      "source": "./plugins/media-convert",
+      "description": "Plan a video library conversion to H.264/AAC MP4 (HEVC for HDR/10-bit) without visible quality or metadata loss. Read-only scan with rule ids; apply/undo to follow.",
+      "category": "productivity"
     }
   ]
 }
