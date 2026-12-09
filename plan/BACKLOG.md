@@ -104,7 +104,7 @@ Unmanic, FileFlows, ffmpeg wiki recipes.
 **S01 - model spike (research only)** - tier M researcher + L review - deps: none - status: done (PR #4)
 DoD: comparison of local classifiers (licence, size, ONNX availability, CPU speed, reported
 accuracy, bias notes), weight hashes and download URLs; recommendation. No code in plugins/.
-**S02** status: done (PR #8; second opinion = AdamCodd ViT, LAION conversion deferred). **S03** status: done (PR #10). **S03b** status: doing. **S02..S05** - U2 answered (HANDOFF section 8): scan (read-only, blurred report), apply (dispositions), calibrate with
+**S02** status: done (PR #8; second opinion = AdamCodd ViT, LAION conversion deferred). **S03** status: done (PR #10). **S03b** status: done (PR #12). **S02..S05** - U2 answered (HANDOFF section 8): scan (read-only, blurred report), apply (dispositions), calibrate with
 mocked classifier + synthetic edge cases, docs (privacy/ethics), 10+ loops.
 
 **S03b - capture date in sensitive scan** - tier M - deps: S03
