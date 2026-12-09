@@ -61,7 +61,7 @@ Verified:
   ffmpeg 9.1: older ffmpeg may not honour EXIF orientation of JPEG, so the test is the canary.
 
 Timings (CPU; measured while the machine was under heavy external load, so PESSIMISTIC - re-measure idle before quoting as a baseline; whole classify call incl. two ffmpeg decodes): 1.9-3.6 s per image,
-median 2.8 s. Detector about 0.17 s, ViT int8 about 2.0-2.5 s (more threads did not help). A 20+
+median 2.8 s; a later run on a quieter machine gave 1.2-1.6 s (median 1.4 s). Detector about 0.16 s, ViT int8 about 1.7-2.5 s (more threads did not help). A 20+
 frame video therefore costs about a minute. fp32 ViT speed is unmeasured.
 
 NOT verified: any positive behaviour of the second opinion and of the exposed classes (no explicit
