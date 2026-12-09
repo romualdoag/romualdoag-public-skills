@@ -13,9 +13,10 @@ first, repair second, and always prove the result.
 
 1. **Never touch the original.** Copy it into a dedicated work folder and work
    on the copy. Record `shasum -a 256` of the original before and after.
-2. **Every repair writes a NEW file** (`*_fixed.*`). Never overwrite, never use
+2. **Every repair writes a NEW file** (`*_fixed.*`). Never use
    `exiftool -overwrite_original`, never `jpeginfo -d`/`--delete`, never `-y`
-   onto an input path.
+   onto an input path. Replacing the problem file is a separate, opt-in step
+   (step 7) done only with `scripts/replace_original.py`.
 3. **Card/disk problems: stop writing to that device.** Image it with
    `ddrescue` first and work from the image (references/recovery.md).
 4. **Local only.** Do not upload user media to online "repair" services; they
@@ -96,4 +97,26 @@ exiftool -tagsFromFile COPY -all:all -o COPY_fixed_meta.ext COPY_fixed.ext
 ### 6. Report to the user
 State: verdict, root cause in plain language, command(s) used, what changed
 (codec, size, duration), what was lost, where the new file is, and that the
-original is untouched (hash).
+original is untouched (hash). Then offer the two delivery options:
+**keep both** (default) or **replace the problem file** (step 7).
+
+### 7. Optional: replace the problem file (only if the user asks)
+Overwrite only when the user explicitly chose it for these files (in the
+current conversation - "fix them in place", "overwrite", "substituir"). Ask
+if unclear. Use the script, never `cp`/`mv`/ffmpeg `-y`:
+```bash
+python3 -I scripts/replace_original.py "ORIGINAL" COPY_fixed.ext \
+        --expect-sha256 <hash from step 1> [--apple] [--keep-mtime] [--dry-run]
+```
+It refuses unless the repair re-verifies as `VERDICT: OK` and the original
+still has the hash recorded in step 1. It keeps a verified backup in
+`media-repair-backup/` next to the original (plus `replace-log.jsonl`) and
+swaps the file atomically under the same name. Use `--no-backup` only if the
+user explicitly declines a backup; `--backup-dir DIR` to put it elsewhere.
+`--keep-mtime` keeps the original file date (galleries that sort by date).
+
+Tell the user where the backup is and that it can be deleted once they have
+checked the file on their device. Do not replace when the repair lost content
+(truncated/decode-error salvage) without saying exactly what was lost first.
+Files inside the Photos library are not replaced this way - export, repair,
+re-import instead.

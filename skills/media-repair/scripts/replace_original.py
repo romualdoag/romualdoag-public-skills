@@ -1,0 +1,155 @@
+#!/usr/bin/env python3
+"""Replace the problem file with its verified repair - ONLY when the user asked.
+
+Usage:
+    python3 -I replace_original.py ORIGINAL FIXED --expect-sha256 HASH
+                                   [--backup-dir DIR | --no-backup]
+                                   [--keep-mtime] [--apple] [--dry-run]
+
+Safety gates (all must pass, otherwise nothing is touched):
+  1. FIXED is re-diagnosed with diagnose.py and must give VERDICT: OK
+     (with --apple, AVFoundation must also report it playable).
+  2. ORIGINAL must still have the SHA-256 recorded before the repair
+     (--expect-sha256), so a file that changed meanwhile is never clobbered.
+  3. ORIGINAL and FIXED must be different files.
+
+Then:
+  - the original is copied to a backup folder (default: "media-repair-backup"
+    next to ORIGINAL) and the copy is hash-verified, unless --no-backup;
+  - FIXED is copied to a temp file in ORIGINAL's folder and atomically renamed
+    over ORIGINAL (same name, same folder);
+  - --keep-mtime keeps the original modification time (helps galleries that
+    sort by file date);
+  - a JSON line describing what happened is printed and appended to
+    <backup-dir>/replace-log.jsonl.
+
+Use --no-backup only if the user explicitly said they do not want a backup.
+"""
+import datetime
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def die(msg, code=1):
+    print(f"REFUSED: {msg}", file=sys.stderr)
+    sys.exit(code)
+
+
+def parse(argv):
+    pos, opt, i = [], {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--expect-sha256", "--backup-dir"):
+            if i + 1 >= len(argv):
+                die(f"{a} needs a value", 2)
+            opt[a] = argv[i + 1]
+            i += 2
+            continue
+        if a.startswith("--"):
+            opt[a] = True
+        else:
+            pos.append(a)
+        i += 1
+    return pos, opt
+
+
+def main():
+    pos, opt = parse(sys.argv[1:])
+    if len(pos) != 2 or "--expect-sha256" not in opt:
+        print(__doc__)
+        sys.exit(2)
+    orig, fixed = (os.path.abspath(p) for p in pos)
+    if "--no-backup" in opt and "--backup-dir" in opt:
+        die("use either --backup-dir or --no-backup", 2)
+    for p in (orig, fixed):
+        if not os.path.isfile(p):
+            die(f"not a file: {p}", 2)
+    if os.path.samefile(orig, fixed):
+        die("ORIGINAL and FIXED are the same file", 2)
+
+    # gate 1: the repair must verify
+    cmd = [sys.executable, "-I", os.path.join(HERE, "diagnose.py"), fixed, "--json"]
+    if "--apple" in opt:
+        cmd.append("--apple")
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    try:
+        verdict = json.loads(p.stdout)["verdict"]
+    except (json.JSONDecodeError, KeyError):
+        die("could not diagnose FIXED: " + (p.stderr or p.stdout)[-300:])
+    if verdict != "OK":
+        die(f"FIXED is not verified (VERDICT: {verdict}); keep both files and repair further")
+
+    # gate 2: the original must be exactly what was diagnosed
+    actual = sha256(orig)
+    if actual != opt["--expect-sha256"].lower():
+        die(f"ORIGINAL changed since it was hashed (now {actual}); re-run the workflow")
+
+    o_ext = os.path.splitext(orig)[1].lower()
+    f_ext = os.path.splitext(fixed)[1].lower()
+    if o_ext != f_ext:
+        print(f"warning: keeping the original name/extension ({o_ext}) although the repair "
+              f"is {f_ext}; if the extension was the problem, rename instead", file=sys.stderr)
+
+    folder = os.path.dirname(orig)
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = None
+    if "--no-backup" not in opt:
+        bdir = os.path.abspath(opt.get("--backup-dir") or os.path.join(folder, "media-repair-backup"))
+        backup = os.path.join(bdir, f"{stamp}__{os.path.basename(orig)}")
+
+    st = os.stat(orig)
+    record = {"time": stamp, "original": orig, "original_sha256": actual,
+              "fixed": fixed, "fixed_sha256": sha256(fixed), "backup": backup,
+              "keep_mtime": bool(opt.get("--keep-mtime"))}
+    if "--dry-run" in opt:
+        record["dry_run"] = True
+        print(json.dumps(record, ensure_ascii=False))
+        return
+
+    # copy FIXED next to ORIGINAL first (same file system -> atomic rename)
+    fd, tmp = tempfile.mkstemp(prefix=".media-repair-", suffix=o_ext, dir=folder)
+    os.close(fd)
+    try:
+        shutil.copyfile(fixed, tmp)
+        if record["fixed_sha256"] != sha256(tmp):
+            die("copy of FIXED is not identical; nothing replaced")
+        os.chmod(tmp, st.st_mode & 0o7777)
+        if backup:
+            os.makedirs(os.path.dirname(backup), exist_ok=True)
+            shutil.copy2(orig, backup)              # copy, verify, then replace
+            if sha256(backup) != actual:
+                die("backup verification failed; nothing replaced")
+        os.replace(tmp, orig)
+        tmp = None
+    finally:
+        if tmp and os.path.exists(tmp):
+            os.remove(tmp)
+    if opt.get("--keep-mtime"):
+        os.utime(orig, (st.st_atime, st.st_mtime))
+
+    record["replaced_sha256"] = sha256(orig)
+    line = json.dumps(record, ensure_ascii=False)
+    if backup:
+        with open(os.path.join(os.path.dirname(backup), "replace-log.jsonl"), "a") as f:
+            f.write(line + "\n")
+    print(line)
+    print(f"REPLACED: {orig}" + (f"\nBACKUP:   {backup}" if backup else "\nBACKUP:   none (--no-backup)"))
+
+
+if __name__ == "__main__":
+    main()

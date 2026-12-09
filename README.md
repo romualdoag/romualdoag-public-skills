@@ -20,8 +20,16 @@ o QuickTime/Fotos não abre - convertido sem perder nenhum quadro.
 ## O que faz
 
 ```
-check_prereqs.sh  ->  cópia segura + hash  ->  diagnose.py  ->  VERDICT  ->  playbook  ->  diagnose.py (OK?)  ->  relatório
+check_prereqs.sh  ->  cópia segura + hash  ->  diagnose.py  ->  VERDICT  ->  playbook  ->  diagnose.py (OK?)  ->  relatório  ->  [opcional] substituir o original
 ```
+
+**Entrega:** por padrão a correção é um arquivo novo (`*_fixed.*`) e o original
+fica intacto. Se você pedir, a skill **sobrescreve o arquivo problemático**
+com `replace_original.py`, que só age se a correção passar de novo no
+diagnóstico (`VERDICT: OK`) e o original ainda tiver o mesmo hash. Antes de
+trocar, guarda um backup verificado em `media-repair-backup/`, ao lado do
+original (dispensável com `--no-backup`), e faz a troca de forma atômica,
+mantendo o mesmo nome (e a data, com `--keep-mtime`).
 
 | Veredito | Causa | Reparo |
 |---|---|---|
@@ -75,11 +83,12 @@ Skills de terceiros rodam com as suas permissões - estudos de 2026 encontraram
 centenas de skills maliciosas em marketplaces. Este repositório foi feito para
 ser auditado em minutos:
 
-- **Sem hooks, sem servidor MCP, sem dependências de rede.** Só Markdown e 4
-  scripts pequenos (`diagnose.py`, `png_fix_crc.py` - Python stdlib;
-  `check_prereqs.sh`; `apple_playable.swift`).
-- Scripts são **somente leitura** sobre a entrada; o único que grava
-  (`png_fix_crc.py`) recusa sobrescrever e exige um arquivo de saída novo.
+- **Sem hooks, sem servidor MCP, sem dependências de rede.** Só Markdown e 5
+  scripts pequenos (`diagnose.py`, `png_fix_crc.py`, `replace_original.py` -
+  Python stdlib; `check_prereqs.sh`; `apple_playable.swift`).
+- Scripts são **somente leitura** sobre a entrada. `png_fix_crc.py` só cria
+  arquivo novo. `replace_original.py` é o único que sobrescreve, e só com
+  pedido explícito, verificação, hash conferido e backup.
 - Nada é enviado para a internet; a skill proíbe usar serviços de "reparo online".
 - Nada é instalado sem pedir. Fontes de instalação: gerenciador de pacotes do
   sistema ou site oficial do projeto.
@@ -92,7 +101,10 @@ ser auditado em minutos:
 python3 -I tests/run_tests.py
 ```
 Gera 11 amostras danificadas sinteticamente com ffmpeg, confere o veredito e
-aplica o reparo do playbook, esperando `OK` no final. Nenhuma mídia pessoal
+aplica o reparo do playbook, esperando `OK` no final. Também testa as travas
+da substituição (hash errado, correção não verificada, simulação, backup,
+`--no-backup`, arquivos temporários). `UNTRUNC=/caminho/untrunc` habilita o
+caso de gravação interrompida. Nenhuma mídia pessoal
 é usada nem versionada (`.gitignore` bloqueia arquivos de mídia).
 
 ## Limitações

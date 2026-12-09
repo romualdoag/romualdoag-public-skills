@@ -196,6 +196,48 @@ CASES = [
 ]
 
 
+def test_replace(w):
+    """replace_original.py: gates, backup, atomic swap, mtime."""
+    import hashlib
+    rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
+    h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+    run = lambda *a: subprocess.run([sys.executable, "-I", rep, *a], capture_output=True, text=True)
+    d = os.path.join(w, "replace")
+    os.makedirs(d, exist_ok=True)
+    orig = os.path.join(d, "clip with spaces?.mp4")
+    shutil.copy(fx_vp9(w), orig)
+    os.utime(orig, (1_600_000_000, 1_600_000_000))
+    fixed = os.path.join(w, "replace_fixed.mp4")
+    fix_incompatible(orig, fixed)
+    h0 = h(orig)
+    results = []
+
+    r = run(orig, fixed, "--expect-sha256", "0" * 64)
+    results.append(("wrong hash is refused", r.returncode != 0 and h(orig) == h0))
+    bad = fx_decode_errors(w)
+    r = run(orig, bad, "--expect-sha256", h0)
+    results.append(("unverified repair is refused", r.returncode != 0 and h(orig) == h0))
+    r = run(orig, fixed, "--expect-sha256", h0, "--dry-run")
+    results.append(("dry run changes nothing", r.returncode == 0 and h(orig) == h0))
+    r = run(orig, fixed, "--expect-sha256", h0, "--keep-mtime")
+    info = json.loads(r.stdout.splitlines()[0]) if r.returncode == 0 else {}
+    backup = info.get("backup") or ""
+    results.append(("replaced with verified backup",
+                    r.returncode == 0 and h(orig) == h(fixed) and os.path.isfile(backup)
+                    and h(backup) == h0 and int(os.stat(orig).st_mtime) == 1_600_000_000
+                    and os.path.isfile(os.path.join(d, "media-repair-backup", "replace-log.jsonl"))
+                    and diagnose(orig)["verdict"] == "OK"))
+    orig2 = os.path.join(d, "second.mp4")
+    shutil.copy(fx_vp9(w), orig2)
+    r = run(orig2, fixed, "--expect-sha256", h(orig2), "--no-backup")
+    results.append(("--no-backup replaces without backup",
+                    r.returncode == 0 and h(orig2) == h(fixed)
+                    and not any("second.mp4" in f for f in os.listdir(os.path.join(d, "media-repair-backup")))))
+    leftovers = [f for f in os.listdir(d) if f.startswith(".media-repair-")]
+    results.append(("no temp files left behind", not leftovers))
+    return results
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-repair-tests-")
     os.makedirs(w, exist_ok=True)
@@ -241,7 +283,11 @@ def main():
         except Exception as e:  # noqa: BLE001
             fails += 1
             print(f"ERROR {name}: {e}")
-    print(f"\n{len(CASES) - fails}/{len(CASES)} cases without failure")
+    print()
+    for name, ok in test_replace(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  replace_original: {name}")
+    print(f"\n{fails} failure(s)")
     sys.exit(1 if fails else 0)
 
 
