@@ -1,0 +1,73 @@
+{
+  "_note": "Pinned model list. Weights are never bundled in this repo: fetch_models.py downloads them into the user cache and refuses any file whose SHA-256 differs. sha256=null means no published hash: the downloader refuses it unless --allow-unpinned. URLs on 'resolve/main' are moving refs - the SHA-256 is the real integrity check. Hashes come from plan/research/S01-sensitive-models.md (verified there).",
+  "models": [
+    {
+      "name": "nudenet-320n",
+      "role": "detector",
+      "default": true,
+      "status": "ready",
+      "filename": "320n.onnx",
+      "urls": ["https://huggingface.co/deepghs/nudenet_onnx/resolve/main/320n.onnx"],
+      "sha256": "c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f",
+      "size": 12150158,
+      "licence": "AGPL-3.0 (derived from Ultralytics YOLOv8); upstream metadata is inconsistent (PyPI says MIT, bundled LICENSE is AGPL-3.0)",
+      "disclosure": "NudeNet 3.4.2 detector weights. The upstream licence is unclear: the package metadata says MIT but the shipped LICENSE is AGPL-3.0, and the weights derive from AGPL-3.0 YOLOv8. This skill never bundles or redistributes the weights and runs them locally for you only (no network service, no distribution). Legal confirmation is yours.",
+      "source": "NudeNet 3.4.2 (identical file inside the PyPI wheel and on the deepghs mirror)"
+    },
+    {
+      "name": "adamcodd-vit-int8",
+      "role": "second-opinion",
+      "default": true,
+      "status": "ready",
+      "filename": "model_quantized.onnx",
+      "urls": ["https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/main/onnx/model_quantized.onnx"],
+      "sha256": "432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404",
+      "size": 88500985,
+      "licence": "Apache-2.0",
+      "disclosure": "AdamCodd ViT-base NSFW classifier (int8 ONNX). Used as the second opinion because the preferred CLIP + LAION head could not be converted and validated without TensorFlow (see references/thresholds.md).",
+      "preprocess": {"size": 384, "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5], "nsfw_index": 1,
+                     "verified": false,
+                     "note": "values taken from the base google/vit-base-patch16-384 processor; NOT yet verified against the real weights (S04 must confirm size, normalisation and label order, and int8 vs fp32 score drift)"},
+      "source": "Hugging Face AdamCodd/vit-base-nsfw-detector, onnx/model_quantized.onnx"
+    },
+    {
+      "name": "clip-vit-b32-vision-fp32",
+      "role": "embedder",
+      "default": false,
+      "status": "planned",
+      "filename": "vision_model.onnx",
+      "urls": ["https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model.onnx"],
+      "sha256": "fd6e1402a588279d1723c7534d4bcba5bc0b14b47dfab0e46f8c47b8270d7d40",
+      "size": 351685709,
+      "licence": "MIT",
+      "disclosure": "CLIP ViT-B/32 image encoder (planned second opinion, not wired into the scan yet).",
+      "source": "Xenova/clip-vit-base-patch32"
+    },
+    {
+      "name": "laion-head-b32-savedmodel",
+      "role": "head-source",
+      "default": false,
+      "status": "planned",
+      "filename": "clip_autokeras_nsfw_b32.zip",
+      "urls": ["https://raw.githubusercontent.com/LAION-AI/CLIP-based-NSFW-Detector/main/clip_autokeras_nsfw_b32.zip"],
+      "sha256": "78715ab9d64485167e8c9ade3b8e6761a17a16c24d114bd47431ac1dab46462b",
+      "size": 231831,
+      "licence": "MIT",
+      "disclosure": "LAION CLIP-based NSFW head (TensorFlow SavedModel). Needs a local conversion that is not implemented yet.",
+      "source": "LAION-AI/CLIP-based-NSFW-Detector"
+    },
+    {
+      "name": "nudenet-640m",
+      "role": "detector-thorough",
+      "default": false,
+      "status": "planned",
+      "filename": "640m.onnx",
+      "urls": [],
+      "sha256": null,
+      "size": null,
+      "licence": "AGPL-3.0 (same caveats as 320n)",
+      "disclosure": "No verified hash and no anonymous official URL: not downloadable until S04 pins it from two independent mirrors.",
+      "source": "NudeNet v3.4-weights"
+    }
+  ]
+}

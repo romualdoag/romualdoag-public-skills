@@ -18,6 +18,12 @@
       "source": "./plugins/media-organize",
       "description": "Rename and organise photos/videos by capture date, sidecar-aware, with date validation and recovery. Plan, apply, undo.",
       "category": "productivity"
+    },
+    {
+      "name": "media-sensitive",
+      "source": "./plugins/media-sensitive",
+      "description": "Local read-only scan that flags photos/videos that may contain adult sexual content for review before sharing. Two-model agreement, blurred report, no network during scan.",
+      "category": "productivity"
     }
   ]
 }
