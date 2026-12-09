@@ -12,7 +12,9 @@ elif command -v dnf >/dev/null 2>&1; then
 elif command -v pacman >/dev/null 2>&1; then
   pacman -Sy --noconfirm bash git   # refresh the sync db; the image's db is stale/empty
 elif command -v zypper >/dev/null 2>&1; then
-  zypper --non-interactive refresh && zypper --non-interactive install bash git
+  # python3 only here: the doctor refuses to install anything on openSUSE (Packman), and the
+  # repo consistency check in tests/ci/run.sh still needs an interpreter.
+  zypper --non-interactive refresh && zypper --non-interactive install bash git python3
 elif command -v apk >/dev/null 2>&1; then
   apk add --no-cache bash git
 else
