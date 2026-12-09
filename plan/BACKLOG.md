@@ -9,7 +9,7 @@ Tiers: **S** = Haiku 5.5 (`media-chores`), **M** = Sonnet 5.5 (`media-implemente
 **L** = Opus 5.5 (`media-architect` / `media-auditor` / `media-gatekeeper`).
 
 Blocking user inputs (ask in pt-BR, record answers in HANDOFF.md "Decisions"):
-- U1 new location of the sample library (it was moved away from ~/Documents) - blocks A-cards
+- ~~U1 sample library location~~ - ANSWERED 2026-12-09, path in the private handoff (never in this repo)
 - ~~U2 media-sensitive open decisions~~ - ANSWERED 2026-12-09, see HANDOFF section 8
 
 ## Lanes and order
