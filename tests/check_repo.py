@@ -133,7 +133,9 @@ def readme_plugins():
 
 
 def folder_plugins():
-    return sorted(d for d in os.listdir(PLUGINS) if os.path.isdir(os.path.join(PLUGINS, d)))
+    # only real plugins (ignored leftovers such as __pycache__-only folders do not count)
+    return sorted(d for d in os.listdir(PLUGINS)
+                  if os.path.isfile(os.path.join(PLUGINS, d, ".claude-plugin", "plugin.json")))
 
 
 def check_catalogs():
