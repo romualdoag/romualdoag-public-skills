@@ -148,9 +148,9 @@ def first_frame_side_data(ffprobe, path):
 
 
 def packet_pts(ffprobe, path):
-    p = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts",
+    p = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,dts",
              "-of", "csv=p=0", path])
-    return cl.parse_pts_csv(p.stdout)
+    return cl.parse_pts_dts_csv(p.stdout)
 
 
 def decode_stderr(ffmpeg, path):

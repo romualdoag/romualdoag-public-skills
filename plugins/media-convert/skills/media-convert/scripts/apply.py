@@ -81,16 +81,19 @@ def packets(ffprobe, path):
     except ValueError:
         pk = []
     out = {}
+    pairs = {}
     for x in pk:
         i = x["stream_index"]
         e = out.setdefault(i, {"tb": tbs.get(i, 0.001), "n": 0, "pts": [], "sizes": [], "ends": []})
         e["n"] += 1
-        t = x.get("pts", x.get("dts"))
-        if t is not None:
-            t = int(t)
-            e["pts"].append(t * e["tb"])
-            e["ends"].append((t + int(x.get("duration") or 0)) * e["tb"])
+        pairs.setdefault(i, []).append((int(x["pts"]) if "pts" in x else None, int(x["dts"]) if "dts" in x else None,
+                                        int(x.get("duration") or 0)))
         e["sizes"].append(int(x.get("size") or 0))
+    for i, e in out.items():
+        filled = cl.fill_pts([(p_, d_) for p_, d_, _ in pairs[i]])
+        durs = [du for p_, d_, du in pairs[i] if p_ is not None or d_ is not None]
+        e["pts"] = [t * e["tb"] for t in filled]
+        e["ends"] = [(t + du) * e["tb"] for t, du in zip(filled, durs)]
     for e in out.values():
         e["pts"].sort()
         e["span"] = (max(e["ends"]) - min(e["pts"])) if e["pts"] else 0.0

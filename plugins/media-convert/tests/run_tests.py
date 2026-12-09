@@ -190,6 +190,9 @@ def mocked_rules():
     vfr = cl.pts_analysis([0, 33, 66, 99, 132, 165, 198, 231, 264, 297] + [330 + 66 * i for i in range(5)])
     mixed = cl.pts_analysis([0, 33, 67, 100, 133, 167, 200])
     check(not cfr["vfr"] and vfr["vfr"], "VFR detection")
+    csv = "\n".join("%s,%d" % ("N/A" if i == 5 else str(i * 3600 + 3600), i * 3600) for i in range(20))
+    check(len(cl.parse_pts_dts_csv(csv)) == 20 and not cl.pts_analysis(cl.parse_pts_dts_csv(csv))["vfr"],
+          "a packet with PTS N/A (MPEG-PS on some ffmpeg builds) is estimated, not dropped: no false VFR")
     check(not mixed["vfr"], "1-tick rounding jitter is not VFR")
     check(cl.pts_analysis([300, 0, 100, 200])["pts_digest"] == cl.pts_analysis([0, 100, 200, 300])["pts_digest"],
           "PTS digest is order independent (B-frame decode order)")
