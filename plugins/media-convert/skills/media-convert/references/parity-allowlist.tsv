@@ -1,0 +1,57 @@
+# pattern	condition	reason
+# pattern: fnmatch on "<Group>:<Tag>" (exiftool -G1 names). Track groups are normalised to Track_<handler>_<n>
+# (handler type + index within that type), so "Track*" matches every track. Only SOURCE tags are checked: tags that
+# exist only in the output are logged, never a failure. Everything NOT listed here must match exactly.
+# conditions: always | padded | container_changed | zero_date | duration | transcoded | lavf | und_language | linux_only
+SourceFile	always	path of the file under inspection
+System:FileName	always	temp name vs final name
+System:Directory	always	same folder, different spelling is not a loss
+System:FileSize	always	different file
+System:FileAccessDate	always	access time is not metadata
+System:FileInodeChangeDate	always	changes on every write
+File:FileType	container_changed	remux/re-encode to MP4
+File:FileTypeExtension	container_changed	remux/re-encode to MP4
+File:MIMEType	container_changed	remux/re-encode to MP4
+QuickTime:MajorBrand	always	brand atoms are rewritten by the muxer
+QuickTime:MinorVersion	always	brand atoms are rewritten by the muxer
+QuickTime:CompatibleBrands	always	brand atoms are rewritten by the muxer
+QuickTime:MediaDataOffset	always	layout (faststart)
+QuickTime:MediaDataSize	always	layout / re-encode
+QuickTime:TimeScale	always	movie time scale chosen by the muxer
+QuickTime:ModifyDate	zero_date	ffmpeg fills a zero date from mvhd; a real source date must match
+Track*:TrackCreateDate	zero_date	same
+Track*:TrackModifyDate	zero_date	same
+Track*:MediaCreateDate	zero_date	same
+Track*:MediaModifyDate	zero_date	same
+QuickTime:Duration	duration	within 1 video frame + 1 audio frame
+Track*:TrackDuration	duration	within 1 video frame + 1 audio frame
+Track*:MediaDuration	duration	within 1 video frame + 1 audio frame
+Composite:Duration	duration	within 1 video frame + 1 audio frame
+Composite:AvgBitrate	always	bit rate of the new stream
+Track*:AverageBitrate	always	bit rate of the new stream
+Track*:MaxBitrate	always	bit rate of the new stream
+Track*:BufferSize	always	bit rate of the new stream
+Track*:VendorID	always	muxer vendor field
+Track*:HandlerClass	always	muxer handler fields
+Track*:HandlerVendorID	always	muxer handler fields
+Track*:HandlerDescription	always	muxer handler fields
+Track*:LayoutFlags	always	muxer audio fields
+Track*:PurchaseFileFormat	always	muxer audio fields
+Track*:GraphicsMode	always	muxer video fields
+Track*:OpColor	always	muxer video fields
+Track*:MediaHeaderVersion	always	muxer header version
+Track*:MediaLanguageCode	und_language	only 32767/empty -> und
+Track*:CompressorID	transcoded	stream of that track was re-encoded
+Track*:CompressorName	transcoded	stream of that track was re-encoded
+Track*:BitDepth	transcoded	stream of that track was re-encoded
+Track*:AudioFormat	transcoded	stream of that track was re-encoded
+Track*:AudioBitsPerSample	transcoded	stream of that track was re-encoded
+Track*:VideoFieldOrder	transcoded	stream of that track was re-encoded
+UserData:SoftwareVersion	lavf	only when the source value starts with Lavf
+System:FileCreateDate	linux_only	birth time cannot be set on Linux
+Composite:ImageSize	padded	planned 1 px padding to an even size (stream parity checks the size)
+Composite:Megapixels	padded	same
+Track*:ImageWidth	padded	same
+Track*:ImageHeight	padded	same
+Track*:SourceImageWidth	padded	same
+Track*:SourceImageHeight	padded	same

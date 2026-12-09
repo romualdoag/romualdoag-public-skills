@@ -155,7 +155,7 @@ def packet_pts(ffprobe, path):
 
 def decode_stderr(ffmpeg, path):
     p = run([ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-xerror", "-i", path,
-             "-map", "0", "-f", "null", "-"])
+             "-map", "0:v", "-map", "0:a?", "-f", "null", "-"])  # subtitles cannot go to the null muxer
     return (p.stderr or "").strip() or ("ffmpeg exited %d" % p.returncode if p.returncode else "")
 
 
