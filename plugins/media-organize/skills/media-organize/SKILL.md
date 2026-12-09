@@ -63,7 +63,17 @@ Options: `--tz` (zone used to convert UTC sources; default the computer's),
 `--layout keep` (rename in the current folders instead of `DEST/YYYY/`),
 `--accept-date-only` (WhatsApp-style date-without-time -> `_000000`),
 `--video-local` (treat QuickTime dates as local), `--min-age N`,
-`--overrides overrides.csv` (dates approved by the user).
+`--overrides overrides.csv` (dates approved by the user), `--include-sensitive`.
+
+Sensitive material (made by `media-sensitive`):
+- A file named `<stem>.nsfw.<ext>` keeps the marker: `YYYY-MM-DD_HHMMSS_0001.nsfw.<ext>`.
+  If ANY member of a unit (XMP/AAE/Takeout json, Live Photo partner) carries it, the whole
+  unit gets it (`.nsfw.jpg.json` for Takeout json). The marker never affects the date,
+  sequence numbers or collision checks; undo restores the exact original names.
+- Everything under a `_sensivel/` folder is SKIPPED by default (counted in `summary.txt`).
+  `--include-sensitive` organises it into `DEST/_sensivel/YYYY/` (undated:
+  `DEST/_sensivel/_revisar/`), keeping the segregation. `_sensivel/_quarentena/` is never
+  touched. Ask the user before using the flag.
 
 Read `PLAN_DIR/summary.txt` with the user: status counts, date sources,
 sequence suffixes, target years, skipped files, warnings.
