@@ -20,6 +20,7 @@ Real-model validation is pending (no onnxruntime/weights in the development envi
 | 11 | Destructive step safety (trash-cli / git clean ideas) | delete should never be one flag away | purge is a separate command: `--yes` + token printed by the tool + journal-only + sha match | 6 purge tests |
 | 12 | Partial-unit failure | half a Live Photo renamed leaves a broken pair | unit rolled back on any failure; collisions refuse the whole unit | collision tests |
 | 13 | Undo after purge | silent partial restore | undo restores units whole, refuses changed targets, lists purged files as not restorable | undo tests |
+| 14 | media-organize date priority (S03b) | `move` filed everything under `sem-data/` because scan recorded no date; `os.rename` can overwrite a file that appears after the existence check | scan.py records `capture_date`/`date_source` via shared `medialib.resolve_date` (only status `ok`, else null); `move_file` = `os.link` + verify + unlink (copy path: `open(tmp,"xb")` + fsync + link; no-hardlink FS: exclusive-create copy) | date tests (EXIF, XMP>EXIF, filename, none) + simulated dst-appears tests |
 
 Open items for later cards: HEIC grid decode and ContentIdentifier Live Photo linking are implemented
 but untested with real files; image EXIF rotation is not applied explicitly; no resumable cache or
