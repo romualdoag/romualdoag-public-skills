@@ -1,0 +1,190 @@
+"""Classifier backends for media-sensitive.
+
+  MockBackend  - reads scores from a JSON file (tests only, no models, no numpy)
+  RealBackend  - NudeNet 320n detector + second-opinion ViT, numpy + onnxruntime; frames are
+                 decoded by ffmpeg (no Pillow/OpenCV). Runs fully offline.
+
+Every backend returns, per frame:
+  {"det_core": float, "det_body": float, "det_covered": float, "top": str|None, "second": float|None}
+FACE_* classes are never used (no face, gender or identity features).
+
+Mock JSON format:
+  {"second_opinion": true,                       # optional, false -> second always None
+   "files": {"name.jpg": {"det_core": .7, "second": .6},
+             "clip.mp4": {"default": {"det_core": 0}, "frames": {"3": {"det_core": .9, "second": .8}}}}}
+Keys are file basenames; frame numbers are the 0-based index in time order after de-duplication.
+"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fetch_models as fm  # noqa: E402
+import frames as fr  # noqa: E402
+
+# NudeNet 3.4.2 label order (index = class channel). Taken from the reference nudenet.py;
+# S04 must confirm it against the real weights (decode parity).
+NUDENET_LABELS = [
+    "FEMALE_GENITALIA_COVERED", "FACE_FEMALE", "BUTTOCKS_EXPOSED", "FEMALE_BREAST_EXPOSED",
+    "FEMALE_GENITALIA_EXPOSED", "MALE_BREAST_EXPOSED", "ANUS_EXPOSED", "FEET_EXPOSED",
+    "BELLY_COVERED", "FEET_COVERED", "ARMPITS_COVERED", "ARMPITS_EXPOSED", "FACE_MALE",
+    "BELLY_EXPOSED", "MALE_GENITALIA_EXPOSED", "ANUS_COVERED", "FEMALE_BREAST_COVERED",
+    "BUTTOCKS_COVERED"]
+CORE = ("FEMALE_GENITALIA_EXPOSED", "MALE_GENITALIA_EXPOSED", "ANUS_EXPOSED", "FEMALE_BREAST_EXPOSED")
+BODY = ("BUTTOCKS_EXPOSED",)
+COVERED = ("FEMALE_GENITALIA_COVERED", "FEMALE_BREAST_COVERED")
+DET_SIZE = 320
+DET_SCORE, DET_IOU = 0.25, 0.45
+
+
+class BackendUnavailable(Exception):
+    pass
+
+
+class MockBackend:
+    name = "mock"
+
+    def __init__(self, path):
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        self.files = data.get("files", {})
+        self.second_on = data.get("second_opinion", True)
+        self.info = {"backend": "mock"}
+
+    def classify(self, key, idx, png):
+        spec = self.files.get(key, {})
+        base = spec.get("default")
+        if base is None:
+            base = {k: v for k, v in spec.items() if k != "frames"}
+        rec = dict(base)
+        rec.update(spec.get("frames", {}).get(str(idx), {}))
+        out = {"det_core": float(rec.get("det_core", 0.0)), "det_body": float(rec.get("det_body", 0.0)),
+               "det_covered": float(rec.get("det_covered", 0.0)), "top": rec.get("top"),
+               "second": None}
+        if self.second_on and rec.get("second") is not None:
+            out["second"] = float(rec["second"])
+        return out
+
+
+def nms(boxes, scores, iou_thr):
+    """Class-agnostic NMS. boxes: (N,4) numpy xyxy. Returns kept indices (score order)."""
+    import numpy as np
+    order = scores.argsort()[::-1]
+    keep = []
+    areas = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
+    while order.size:
+        i = order[0]
+        keep.append(int(i))
+        rest = order[1:]
+        if not rest.size:
+            break
+        x1 = np.maximum(boxes[i, 0], boxes[rest, 0])
+        y1 = np.maximum(boxes[i, 1], boxes[rest, 1])
+        x2 = np.minimum(boxes[i, 2], boxes[rest, 2])
+        y2 = np.minimum(boxes[i, 3], boxes[rest, 3])
+        inter = np.maximum(0, x2 - x1) * np.maximum(0, y2 - y1)
+        iou = inter / np.maximum(areas[i] + areas[rest] - inter, 1e-9)
+        order = rest[iou <= iou_thr]
+    return keep
+
+
+def decode_yolo(output, score_thr=DET_SCORE, iou_thr=DET_IOU, labels=NUDENET_LABELS):
+    """output: numpy (1, 4+C, N) YOLOv8 head. Returns {label: best score} after NMS."""
+    import numpy as np
+    preds = np.squeeze(output, axis=0).T  # (N, 4+C)
+    scores_all = preds[:, 4:]
+    cls = scores_all.argmax(axis=1)
+    conf = scores_all.max(axis=1)
+    m = conf >= score_thr
+    if not m.any():
+        return {}
+    p, cls, conf = preds[m], cls[m], conf[m]
+    cx, cy, w, h = p[:, 0], p[:, 1], p[:, 2], p[:, 3]
+    boxes = np.stack([cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2], axis=1)
+    best = {}
+    for i in nms(boxes, conf, iou_thr):
+        label = labels[int(cls[i])] if int(cls[i]) < len(labels) else "CLASS_%d" % int(cls[i])
+        best[label] = max(best.get(label, 0.0), float(conf[i]))
+    return best
+
+
+def summarize(best):
+    def top_of(names):
+        vals = [(best.get(n, 0.0), n) for n in names]
+        return max(vals)
+    core, core_n = top_of(CORE)
+    body, body_n = top_of(BODY)
+    cov, cov_n = top_of(COVERED)
+    ranked = max([(core, core_n), (body, body_n), (cov, cov_n)])
+    return {"det_core": core, "det_body": body, "det_covered": cov,
+            "top": ranked[1] if ranked[0] > 0 else None}
+
+
+def softmax(x):
+    import numpy as np
+    e = np.exp(x - x.max())
+    return e / e.sum()
+
+
+class RealBackend:
+    name = "onnx"
+
+    def __init__(self, models_dir, manifest=fm.DEFAULT_MANIFEST, second_opinion=True):
+        try:
+            import numpy as np
+            import onnxruntime as ort
+        except ImportError as exc:
+            raise BackendUnavailable("numpy/onnxruntime missing (%s)" % exc)
+        self.np = np
+        models = fm.load_manifest(manifest)
+        want = ["detector"] + (["second-opinion"] if second_opinion else [])
+        self.entries = {}
+        for role in want:
+            e = next((m for m in models if m["role"] == role and m.get("default")), None)
+            ok, why = fm.cached_ok(models_dir, e) if e else (False, "not in manifest")
+            if not ok:
+                raise BackendUnavailable("%s model not ready: %s (%s)" % (role, e["name"] if e else role, why))
+            self.entries[role] = e
+        opts = ort.SessionOptions()
+        opts.log_severity_level = 3
+        self.det = ort.InferenceSession(fm.model_path(models_dir, self.entries["detector"]), opts,
+                                        providers=["CPUExecutionProvider"])
+        self.sec = None
+        if second_opinion:
+            e = self.entries["second-opinion"]
+            self.sec = ort.InferenceSession(fm.model_path(models_dir, e), opts,
+                                            providers=["CPUExecutionProvider"])
+            self.pre = e["preprocess"]
+        self.info = {"backend": "onnx",
+                     "models": {r: {"name": e["name"], "sha256": e["sha256"]} for r, e in self.entries.items()}}
+
+    def _detect(self, png):
+        np = self.np
+        raw = fr.raw_rgb(png, DET_SIZE, DET_SIZE, pad_square=True)
+        x = np.frombuffer(raw, dtype=np.uint8).reshape(DET_SIZE, DET_SIZE, 3).transpose(2, 0, 1)
+        x = (x.astype(np.float32) / 255.0)[None]
+        out = self.det.run(None, {self.det.get_inputs()[0].name: x})[0]
+        return summarize(decode_yolo(out))
+
+    def _second(self, png):
+        np = self.np
+        s = self.pre["size"]
+        raw = fr.raw_rgb(png, s, s)
+        x = np.frombuffer(raw, dtype=np.uint8).reshape(s, s, 3).astype(np.float32) / 255.0
+        x = (x - np.array(self.pre["mean"], dtype=np.float32)) / np.array(self.pre["std"], dtype=np.float32)
+        x = x.transpose(2, 0, 1)[None].astype(np.float32)
+        logits = self.sec.run(None, {self.sec.get_inputs()[0].name: x})[0].reshape(-1)
+        if logits.size != 2:
+            raise RuntimeError("second-opinion model returned %d outputs, expected 2" % logits.size)
+        return float(softmax(logits)[self.pre["nsfw_index"]])
+
+    def classify(self, key, idx, png):
+        res = self._detect(png)
+        res["second"] = self._second(png) if self.sec is not None else None
+        return res
+
+
+def load_backend(mock=None, models_dir=None, second_opinion=True):
+    if mock:
+        return MockBackend(mock)
+    return RealBackend(models_dir or fm.default_models_dir(), second_opinion=second_opinion)

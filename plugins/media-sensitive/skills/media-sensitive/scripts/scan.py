@@ -1,0 +1,437 @@
+#!/usr/bin/env python3
+"""Read-only scan: flag photos/videos that MAY contain adult sexual content, for the owner to review.
+
+Usage:
+  scan.py ROOT [ROOT ...] --out OUTDIR [options]
+
+  --out DIR            where plan.json, report.csv, report.html, summary.txt, review.csv and thumbs/
+                       are written (must be OUTSIDE every scanned root; nothing is ever written
+                       inside the roots)
+  --min-age MIN        skip files (and their whole group) modified in the last MIN minutes (default 10)
+  --sensitive-at X     detector score needed for `sensitive` (default 0.60; lower = stricter)
+  --review-at X        detector score needed for `review` (default 0.35)
+  --no-second-opinion  run the detector alone: NOTHING can then be `sensitive`, only `review`
+  --models-dir DIR     model cache (default: see fetch_models.py)
+  --no-blur            UNBLURRED thumbnails in the report (prints a warning; default is medium blur)
+  --even-points N      evenly spaced video instants (default 20)
+  --scene-threshold X  ffmpeg scene-change threshold (default 0.3)
+  --mock FILE          classifier scores from a JSON file (tests only; see classify.py)
+
+The scan never guesses: if onnxruntime/numpy or the verified models are missing it stops and prints
+the commands to fix it. Local only: this script never uses the network. Never deletes, moves or
+modifies a scanned file. Refuses *.photoslibrary.
+"""
+import argparse
+import csv
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import sys
+import tempfile
+import time
+from collections import defaultdict
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import classify  # noqa: E402
+import frames as fr  # noqa: E402
+import medialib as ml  # noqa: E402
+import tiers  # noqa: E402
+
+VERSION = "0.1.0"
+SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
+             "_revisar", "_duplicados", "_sensivel"}
+SF_DATALESS = 0x40000000  # macOS: iCloud/File Provider placeholder not downloaded
+
+
+def ext_of(p):
+    return os.path.splitext(p)[1].lower().lstrip(".")
+
+
+def is_placeholder(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if getattr(st, "st_flags", 0) & SF_DATALESS:
+        return True
+    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0
+
+
+def in_photoslibrary(path):
+    return any(part.lower().endswith(".photoslibrary") for part in os.path.abspath(path).split(os.sep))
+
+
+def walk(roots, skipped):
+    for root in roots:
+        for d, dirs, files in os.walk(root):
+            keep = []
+            for x in sorted(dirs):
+                if x.lower().endswith(".photoslibrary"):
+                    skipped.append({"path": os.path.join(d, x), "reason": "Photos library skipped (export originals first)"})
+                elif x in SKIP_DIRS or x.startswith("."):
+                    continue
+                else:
+                    keep.append(x)
+            dirs[:] = keep
+            for f in sorted(files):
+                if not f.startswith("."):
+                    yield root, os.path.join(d, f)
+
+
+def sha256_of(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for b in iter(lambda: fh.read(1 << 20), b""):
+            h.update(b)
+    return h.hexdigest()
+
+
+def file_rec(path, root, role):
+    st = os.stat(path)
+    return {"path": path, "rel": os.path.relpath(path, root), "role": role,
+            "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha256_of(path)}
+
+
+def build_groups(files):
+    """Group by directory + stem: Live Photo still+video, RAW+JPEG and sidecars travel together."""
+    by_dir = defaultdict(list)
+    for root, p in files:
+        by_dir[os.path.dirname(p)].append((root, p))
+    groups = []
+    for d, items in sorted(by_dir.items()):
+        names = [os.path.basename(p) for _, p in items]
+        side = {os.path.basename(p): p for _, p in items if ext_of(p) in ml.SIDECAR_EXT}
+        used = set()
+        stems = defaultdict(list)
+        for r, p in items:
+            if ext_of(p) in ml.MEDIA_EXT:
+                stems[ml.nfc(os.path.splitext(os.path.basename(p))[0]).lower()].append((r, p))
+        for stem in sorted(stems):
+            members = sorted(stems[stem], key=lambda rp: (ext_of(rp[1]) in ml.VIDEO_EXT,
+                                                          ext_of(rp[1]) in ml.RAW_EXT, rp[1]))
+            g = {"dir": d, "root": members[0][0], "members": [p for _, p in members], "sidecars": []}
+            for _, p in members:
+                b = os.path.basename(p)
+                st = os.path.splitext(b)[0]
+                for cand in (f"{st}.xmp", f"{b}.xmp", f"{st}.XMP", f"{b}.XMP", f"{st}.aae", f"{st}.AAE"):
+                    if cand in side and cand not in used:
+                        g["sidecars"].append(side[cand])
+                        used.add(cand)
+                tj = ml.takeout_json_for(p, names)
+                if tj and tj not in used and tj in side:
+                    g["sidecars"].append(side[tj])
+                    used.add(tj)
+            groups.append(g)
+    return groups
+
+
+def link_live_photos(groups):
+    """Merge a still and a video that share an Apple ContentIdentifier but have different names.
+    Only directories holding both image-only and video-only groups are inspected with exiftool."""
+    by_dir = defaultdict(list)
+    for g in groups:
+        by_dir[g["dir"]].append(g)
+    merged = set()
+    for d, gs in by_dir.items():
+        imgs = [g for g in gs if all(ext_of(p) not in ml.VIDEO_EXT for p in g["members"])]
+        vids = [g for g in gs if all(ext_of(p) in ml.VIDEO_EXT for p in g["members"])]
+        if not imgs or not vids:
+            continue
+        meta = ml.exiftool_json([p for g in imgs + vids for p in g["members"]],
+                                extra=["-ContentIdentifier", "-MediaGroupUUID"])
+        by_cid = defaultdict(list)
+        for g in imgs + vids:
+            for p in g["members"]:
+                cid = ml.tag(meta.get(p, {}), "ContentIdentifier", "MediaGroupUUID")
+                if cid:
+                    by_cid[str(cid)].append(g)
+        for cid, cg in by_cid.items():
+            uniq = list({id(x): x for x in cg}.values())
+            if len(uniq) < 2:
+                continue
+            head = sorted(uniq, key=lambda g: ext_of(g["members"][0]) in ml.VIDEO_EXT)[0]
+            for g in uniq:
+                if g is not head and id(g) not in merged and id(head) not in merged:
+                    head["members"] += g["members"]
+                    head["sidecars"] += g["sidecars"]
+                    merged.add(id(g))
+    return [g for g in groups if id(g) not in merged]
+
+
+def rnd(x):
+    return None if x is None else round(float(x), 4)
+
+
+def scan_group(g, uid, backend, th, a, work, thumbs_dir):
+    """Classify every member of one unit. Returns the unit dict (tier, frames, evidence...)."""
+    members = g["members"]
+    notes = []
+    has_other_image = any(ext_of(p) not in ml.VIDEO_EXT and ext_of(p) not in ml.RAW_EXT for p in members)
+    frame_rows, member_results = [], []
+    best = {"key": None, "png": None}
+
+    def consider(row, png):
+        key = (tiers.RANK[row["tier"]], row["det_core"], row["second"] or 0.0)
+        if best["key"] is None or key > best["key"]:
+            if best["png"] and os.path.exists(best["png"]):
+                os.remove(best["png"])
+            best["key"], best["png"] = key, png
+        elif os.path.exists(png):
+            os.remove(png)
+
+    for mi, path in enumerate(members):
+        e = ext_of(path)
+        base = os.path.basename(path)
+        is_video = e in ml.VIDEO_EXT
+        if e in ml.RAW_EXT and has_other_image:
+            notes.append("RAW %s not decoded: its JPEG/HEIC sibling is scanned instead" % base)
+            continue
+        rows, failed = [], 0
+        if is_video:
+            dur = fr.probe_duration(path)
+            if dur is None:
+                notes.append("%s: could not read duration - not scanned" % base)
+                continue
+            times = fr.merge_sample_times(fr.even_points(dur, a.even_points),
+                                          fr.scene_times(path, a.scene_threshold), dur)
+        else:
+            times = [0.0]
+        for idx, t in enumerate(times):
+            png = os.path.join(work, "%s_%d_%d.png" % (uid, mi, idx))
+            ok = fr.extract_video_frame(path, t, png) if is_video else fr.extract_image(path, png)
+            if not ok:
+                failed += 1
+                continue
+            res = backend.classify(base, idx, png)
+            row = {"file": base, "i": idx, "t": rnd(t), "det_core": rnd(res["det_core"]),
+                   "det_body": rnd(res["det_body"]), "det_covered": rnd(res["det_covered"]),
+                   "second": rnd(res["second"]), "top": res["top"]}
+            row["tier"] = tiers.frame_tier(row, th)
+            rows.append(row)
+            consider(row, png)
+        if failed:
+            notes.append("%s: %d of %d frames could not be decoded" % (base, failed, len(times)))
+        if rows:
+            tier, reason = tiers.unit_tier(rows, th, is_video)
+            member_results.append((tier, reason))
+            frame_rows += rows
+        else:
+            notes.append("%s: no frame could be decoded - not scanned" % base)
+    if member_results:
+        tier, reason = max(member_results, key=lambda r: tiers.RANK[r[0]])
+        # several members of a unit are all scanned: the most severe tier wins
+    else:
+        tier, reason = "review", "no frame could be decoded - not scanned"
+    thumb = None
+    if tier != "safe" and best["png"] and os.path.exists(best["png"]):
+        out = os.path.join(thumbs_dir, uid + ".jpg")
+        if fr.make_thumb(best["png"], out, blur=not a.no_blur):
+            thumb = "thumbs/%s.jpg" % uid
+    if best["png"] and os.path.exists(best["png"]):
+        os.remove(best["png"])
+    hits = [r for r in frame_rows if r["tier"] == "sensitive"]
+    first_hit = min((r["t"] for r in hits), default=None)
+    return {"tier": tier, "reason": reason, "frames": frame_rows, "notes": notes, "thumb": thumb,
+            "n_frames": len(frame_rows), "n_hit_frames": len(hits), "first_hit_t": first_hit,
+            "max_det_core": max((r["det_core"] for r in frame_rows), default=0.0),
+            "max_second": max((r["second"] for r in frame_rows if r["second"] is not None), default=None)}
+
+
+def evidence_label(unit):
+    tops = [r["top"] for r in unit["frames"] if r["top"]]
+    if any(t.endswith("_EXPOSED") for t in tops):
+        return "exposed region detected"
+    if tops:
+        return "covered region detected"
+    return "second opinion only" if unit["tier"] != "safe" else "-"
+
+
+def write_outputs(out, units, skipped, settings, a):
+    counts = defaultdict(int)
+    for u in units:
+        counts[u["tier"]] += 1
+    plan = {"schema": 1, "tool": "media-sensitive", "version": VERSION, "settings": settings,
+            "summary": {"units": len(units), "sensitive": counts["sensitive"], "review": counts["review"],
+                        "safe": counts["safe"], "skipped": len(skipped)},
+            "units": units, "skipped": skipped}
+    with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as fh:
+        json.dump(plan, fh, indent=1, sort_keys=True, ensure_ascii=False)
+        fh.write("\n")
+
+    head = ["tier", "path", "kind", "frames", "hit_frames", "max_detector", "max_second_opinion",
+            "first_hit_s", "evidence", "reason", "notes"]
+
+    def row(u):
+        main = u["files"][0]["path"]
+        kind = "video" if any(ext_of(f["path"]) in ml.VIDEO_EXT for f in u["files"]) else "image"
+        if len(u["files"]) > 1:
+            kind += "+%d linked" % (len(u["files"]) - 1)
+        return [u["tier"], main, kind, u["n_frames"], u["n_hit_frames"], u["max_det_core"],
+                "" if u["max_second"] is None else u["max_second"],
+                "" if u["first_hit_t"] is None else u["first_hit_t"], evidence_label(u), u["reason"],
+                "; ".join(u["notes"])]
+    order = sorted(units, key=lambda u: (-tiers.RANK[u["tier"]], u["files"][0]["path"]))
+    with open(os.path.join(out, "report.csv"), "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(head)
+        for u in order:
+            w.writerow(row(u))
+    with open(os.path.join(out, "review.csv"), "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(head + ["decision (keep / sensitive)"])
+        for u in order:
+            if u["tier"] == "review":
+                w.writerow(row(u) + [""])
+
+    lines = ["media-sensitive scan %s" % VERSION, "",
+             "units scanned : %d" % len(units),
+             "  sensitive   : %d  (both models agree)" % counts["sensitive"],
+             "  review      : %d  (one model, or uncertain, or not decodable)" % counts["review"],
+             "  safe        : %d" % counts["safe"],
+             "skipped       : %d" % len(skipped), ""]
+    for k in sorted({s["reason"] for s in skipped}):
+        lines.append("  - %s: %d" % (k, sum(1 for s in skipped if s["reason"] == k)))
+    if settings["second_opinion"] is False:
+        lines += ["", "WARNING: no second opinion was used, so nothing can be `sensitive`; only `review`."]
+    if settings["blur"] is False:
+        lines += ["", "WARNING: thumbnails are NOT blurred (--no-blur)."]
+    lines += ["", "Thresholds are provisional (calibration card S04). This is a screening aid, not a",
+              "verdict: expect false positives and misses (see references/ethics-limits.md).",
+              "Nothing was changed in the scanned folders. Review report.html, then decide."]
+    with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+
+    esc = html.escape
+    cards = []
+    for u in order:
+        if u["tier"] == "safe":
+            continue
+        img = '<img src="%s" alt="blurred preview">' % esc(u["thumb"]) if u["thumb"] else \
+            '<div class="nothumb">no preview</div>'
+        cards.append('<div class="card %s">%s<div><b>%s</b><br><code>%s</code><br>%s<br>'
+                     'detector %.2f - second opinion %s - frames %d (hits %d)%s</div></div>' % (
+                         u["tier"], img, esc(u["tier"]), esc(u["files"][0]["path"]),
+                         esc(u["reason"] + " - " + evidence_label(u)), u["max_det_core"],
+                         "n/a" if u["max_second"] is None else "%.2f" % u["max_second"],
+                         u["n_frames"], u["n_hit_frames"],
+                         "" if u["first_hit_t"] is None else " - first hit at %.1f s" % u["first_hit_t"]))
+    banner = ""
+    if not settings["blur"]:
+        banner += '<p class="warn">WARNING: previews are NOT blurred (--no-blur).</p>'
+    if settings["second_opinion"] is False:
+        banner += '<p class="warn">No second opinion: nothing can be marked sensitive.</p>'
+    doc = ("<!doctype html><html><head><meta charset='utf-8'><title>media-sensitive report</title>"
+           "<style>body{font-family:sans-serif;margin:1.5em}.card{display:flex;gap:1em;margin:.6em 0;"
+           "padding:.6em;border:1px solid #ccc;border-radius:6px}.card.sensitive{border-color:#b00}"
+           ".card.review{border-color:#c80}img{max-width:256px;max-height:256px}.nothumb{width:128px;"
+           "color:#777}.warn{color:#b00;font-weight:bold}code{word-break:break-all}</style></head><body>"
+           "<h1>media-sensitive report</h1><p>%d sensitive, %d review, %d safe, %d skipped. "
+           "Previews are blurred. Screening aid only: expect mistakes.</p>%s%s</body></html>" % (
+               counts["sensitive"], counts["review"], counts["safe"], len(skipped), banner,
+               "\n".join(cards) or "<p>Nothing flagged.</p>"))
+    with open(os.path.join(out, "report.html"), "w", encoding="utf-8") as fh:
+        fh.write(doc)
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("roots", nargs="+")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--min-age", type=float, default=10.0)
+    ap.add_argument("--sensitive-at", type=float)
+    ap.add_argument("--review-at", type=float)
+    ap.add_argument("--no-second-opinion", action="store_true")
+    ap.add_argument("--models-dir")
+    ap.add_argument("--no-blur", action="store_true")
+    ap.add_argument("--even-points", type=int, default=20)
+    ap.add_argument("--scene-threshold", type=float, default=0.3)
+    ap.add_argument("--mock")
+    a = ap.parse_args(argv)
+
+    roots = [os.path.realpath(r) for r in a.roots]
+    for r in roots:
+        if not os.path.isdir(r):
+            sys.exit("not a folder: %s" % r)
+        if in_photoslibrary(r):
+            sys.exit("refusing to scan inside a Photos library: %s (export the originals first)" % r)
+    out = os.path.realpath(a.out)
+    for r in roots:
+        if out == r or out.startswith(r + os.sep):
+            sys.exit("--out must be OUTSIDE the scanned folders (nothing is written there): %s" % out)
+
+    try:
+        backend = classify.load_backend(a.mock, a.models_dir, second_opinion=not a.no_second_opinion)
+    except classify.BackendUnavailable as exc:
+        sys.stderr.write(
+            "Cannot scan: %s\nNothing was guessed or scanned. Fix with:\n"
+            "  bash %s --json     # doctor (onnxruntime + numpy)\n"
+            "  python3 %s         # downloads the verified models (asks first)\n" % (
+                exc, os.path.join(HERE, "check_prereqs.sh"), os.path.join(HERE, "fetch_models.py")))
+        return 3
+    if a.no_blur:
+        sys.stderr.write("WARNING: --no-blur: report thumbnails will NOT be blurred. Keep the report private.\n")
+    th = tiers.thresholds(a.sensitive_at, a.review_at)
+    os.makedirs(out, exist_ok=True)
+    thumbs_dir = os.path.join(out, "thumbs")
+    if os.path.isdir(thumbs_dir):
+        shutil.rmtree(thumbs_dir)  # ours: regenerated each run
+    os.makedirs(thumbs_dir)
+
+    skipped = []
+    now = time.time()
+    files, placeholders, fresh = [], set(), set()
+    for root, p in walk(roots, skipped):
+        files.append((root, p))
+    for root, p in files:
+        if ext_of(p) in ml.MEDIA_EXT or ext_of(p) in ml.SIDECAR_EXT:
+            if is_placeholder(p):
+                placeholders.add(p)
+            elif a.min_age and now - os.stat(p).st_mtime < a.min_age * 60:
+                fresh.add(p)
+    groups = link_live_photos(build_groups(files))
+    units_in = []
+    for g in sorted(groups, key=lambda g: g["members"][0]):
+        allp = g["members"] + g["sidecars"]
+        if any(p in placeholders for p in allp):
+            for p in g["members"]:
+                skipped.append({"path": p, "reason": "cloud placeholder not downloaded (reading would trigger the download)"})
+            continue
+        if any(p in fresh for p in allp):
+            for p in g["members"]:
+                skipped.append({"path": p, "reason": "modified less than %g min ago (or part of a group that was)" % a.min_age})
+            continue
+        units_in.append(g)
+
+    work = tempfile.mkdtemp(prefix="media-sensitive-")
+    units = []
+    try:
+        for g in units_in:
+            uid = hashlib.sha256(g["members"][0].encode("utf-8", "surrogateescape")).hexdigest()[:16]
+            res = scan_group(g, uid, backend, th, a, work, thumbs_dir)
+            res["id"] = uid
+            res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image")
+                            for p in g["members"]]
+            res["sidecars"] = [file_rec(p, g["root"], "sidecar") for p in g["sidecars"]]
+            units.append(res)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    units.sort(key=lambda u: u["files"][0]["path"])
+    skipped.sort(key=lambda s: (s["path"], s["reason"]))
+    settings = {"thresholds": {k: round(v, 4) for k, v in sorted(th.items())},
+                "min_age_min": a.min_age, "even_points": a.even_points, "scene_threshold": a.scene_threshold,
+                "second_opinion": not a.no_second_opinion and (backend.name != "mock" or backend.second_on),
+                "blur": not a.no_blur, "roots": sorted(roots), "classifier": backend.info,
+                "provisional_thresholds": True}
+    write_outputs(out, units, skipped, settings, a)
+    s = {t: sum(1 for u in units if u["tier"] == t) for t in ("sensitive", "review", "safe")}
+    print("scanned %d unit(s): %d sensitive, %d review, %d safe; %d skipped. Report: %s" % (
+        len(units), s["sensitive"], s["review"], s["safe"], len(skipped), os.path.join(out, "report.html")))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
