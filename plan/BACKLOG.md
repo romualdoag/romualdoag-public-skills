@@ -31,7 +31,7 @@ DoD: `python3 tools/sync_shared.py` copies shared files into every skill that li
 name != folder or description > 1024 chars, if marketplace.json and README table disagree.
 Canonical medialib = media-organize's current copy; canonical doctor = current wip version.
 
-**T02 - doctor fixes** - tier M - deps: T01 - status: doing
+**T02 - doctor fixes** - tier M - deps: T01 - status: done (PR #5)
 files: `shared/check_prereqs.sh`, `plugins/*/skills/*/scripts/requirements.tsv`
 DoD: every check starts with `command -v` (or is a real capability test); `heic-decode` decodes a
 tiny generated HEIF; `--json` `notes` is a list and valid JSON without python3; `--print-install`
