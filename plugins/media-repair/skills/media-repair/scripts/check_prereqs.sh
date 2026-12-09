@@ -28,6 +28,12 @@ for a in "$@"; do
   esac
 done
 
+# Arch installs perl tools (exiftool) in /usr/bin/vendor_perl, which only login shells (/etc/profile.d)
+# add to PATH; non-login shells (containers, CI, agents) would report exiftool missing right after install.
+for d in /usr/bin/vendor_perl /usr/bin/site_perl /usr/bin/core_perl; do
+  [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$PATH:$d" ;; esac
+done
+export PATH
 os="$(uname -s 2>/dev/null || echo unknown)"
 distro=""
 [ -r /etc/os-release ] && distro="$(. /etc/os-release; echo "${ID:-} ${ID_LIKE:-}")"
