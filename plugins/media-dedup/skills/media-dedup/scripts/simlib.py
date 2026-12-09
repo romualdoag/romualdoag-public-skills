@@ -136,10 +136,11 @@ SAME_MEAN = 4.0
 SAME_PHASH = 6      # pHash bits: crops/geometry changes move it even when tiles look alike
 
 
-def decode_window(path, start, length, w, h, fps=10, pix="rgb24"):
-    """All frames of [start, start+length] at `fps`, scaled to w x h, in one ffmpeg run."""
+def decode_window(path, start, length, w, h, pix="rgb24"):
+    """EVERY frame of [start, start+length] (native frame rate, no resampling - the exact
+    counterpart frame must not be skipped), scaled to w x h, in one ffmpeg run."""
     cmd = [FFMPEG, "-nostdin", "-v", "error", "-threads", "1", "-ss", f"{max(0.0, start):.3f}",
-           "-t", f"{length:.3f}", "-i", path, "-vf", f"fps={fps}", "-sws_flags", "area",
+           "-t", f"{length:.3f}", "-i", path, "-fps_mode", "passthrough", "-sws_flags", "area",
            "-s", f"{w}x{h}", "-pix_fmt", pix, "-f", "rawvideo", "-"]
     try:
         p = subprocess.run(cmd, capture_output=True, timeout=180)
@@ -158,7 +159,8 @@ def compare_aligned(path_a, path_b, dims_a, dims_b, t_a, t_b, slack=0.6):
     if not a:
         return None
     best = None
-    for b in decode_window(path_b, t_b - slack, 2 * slack, w, h):
+    exact = decode(path_b, w, h, "rgb24", t_b)
+    for b in ([exact] if exact else []) + decode_window(path_b, t_b - slack, 2 * slack, w, h):
         mx, mean, tiles = tile_diff(a, b, w, h)
         if best is None or (mx, mean) < (best[0], best[1]):
             best = (mx, mean, tiles)
