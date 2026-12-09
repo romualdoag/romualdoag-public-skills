@@ -223,8 +223,21 @@ EN_MONTHS = {m.lower(): i for i, m in enumerate(
 UNIX_NAME_RE = re.compile(r"(?:RPReplay_Final|^|[_\-])(?P<ts>1[0-9]{9})(?P<ms>[0-9]{3})?(?:$|[_\-. ])")
 
 
+NSFW_MARKER = ".nsfw"  # written by media-sensitive: <stem>.nsfw.<ext>
+
+
+def has_nsfw_marker(name):
+    """True when a file name carries the media-sensitive marker (`x.nsfw.jpg`, `x.nsfw.jpg.json`)."""
+    return NSFW_MARKER + "." in os.path.basename(name).lower()
+
+
+def strip_nsfw_marker(name):
+    """Remove the first `.nsfw` that precedes another dot (`x.nsfw.jpg` -> `x.jpg`)."""
+    return re.sub(r"\.nsfw(?=\.)", "", name, count=1, flags=re.I)
+
+
 def date_from_filename(name, tz=None):
-    stem = os.path.splitext(os.path.basename(name))[0]
+    stem = os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[0]
     # Unix timestamps in names (iOS screen recordings RPReplay_Final<unix>, many apps): UTC
     m = UNIX_NAME_RE.search(stem)
     if m and not re.search(r"(19|20)\d{6}[_\-]\d{6}", stem):
@@ -449,7 +462,7 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                                  f"by {delta / 86400:.1f} days")
     status = "ok"
     uuid_name = re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
-                             os.path.splitext(os.path.basename(media_path))[0])
+                             os.path.splitext(strip_nsfw_marker(os.path.basename(media_path)))[0])
     if chosen and is_transcoded(meta) and not tag(meta, "Make") and not date_from_filename(media_path) \
             and (uuid_name or chosen["source"].startswith("QuickTime")):
         flags.append("uncorroborated: re-encoded file, no camera data, no date in name - the "
