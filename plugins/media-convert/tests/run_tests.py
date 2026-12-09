@@ -317,7 +317,7 @@ def real_tests():
             check(items["f03_vfr.mkv"]["vfr"] is True and items["f03_vfr.mkv"]["pts_digest"], "fixture #3 detected as VFR with PTS digest")
         for n in ("f02_mpeg4.mov", "f12_mjpeg.avi", "f10_mpeg2.mpg"):
             it = items[n]
-            check(it["target"].endswith(".mp4") and it["sha256"] and it["vfr"] is False and it["pts_count"], "%s: target/sha/pts filled" % n)
+            check(it["target"].endswith(".mp4") and it["sha256"] and it["vfr"] is False and it["pts_count"], "%s: target/sha/pts filled (vfr=%s count=%s pts=%s)" % (n, it["vfr"], it["pts_count"], sh(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,dts,flags", "-of", "csv=p=0", os.path.join(lib, it["src"])]).stdout.split()))
         check(any(c.startswith("padded 641x361") for c in items["f12_mjpeg.avi"]["planned_changes"]), "#12 padded + range")
         check("interlaced" in items["f10_mpeg2.mpg"]["flags"], "#10 flags")
         check(any("aac" in c for c in items["f10_mpeg2.mpg"]["planned_changes"]), "#10 mp2 -> aac planned")
