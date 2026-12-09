@@ -26,8 +26,8 @@
       "licence": "Apache-2.0",
       "disclosure": "AdamCodd ViT-base NSFW classifier (int8 ONNX). Used as the second opinion because the preferred CLIP + LAION head could not be converted and validated without TensorFlow (see references/thresholds.md).",
       "preprocess": {"size": 384, "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5], "nsfw_index": 1,
-                     "verified": false,
-                     "note": "values taken from the base google/vit-base-patch16-384 processor; NOT yet verified against the real weights (S04 must confirm size, normalisation and label order, and int8 vs fp32 score drift)"},
+                     "verified": true,
+                     "note": "size 384, mean/std 0.5 and label order (id2label 0=sfw, 1=nsfw) confirmed from the upstream config.json and preprocessor_config.json, and the real int8 ONNX loads and runs with them (input pixel_values, output logits (1,2)). NOT verified: positive detection behaviour (no explicit images were used) and int8 vs fp32 score drift."},
       "source": "Hugging Face AdamCodd/vit-base-nsfw-detector, onnx/model_quantized.onnx"
     },
     {
