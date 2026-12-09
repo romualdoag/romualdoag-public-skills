@@ -49,6 +49,10 @@ pacman stops at "2 providers for jack" even with --noconfirm in CI; name the pro
 (e.g. add `pipewire-jack` or `jack2` to the pacman ffmpeg package list) and add a DOCTOR_PM=pacman test.
 DoD: archlinux:latest CI job green.
 
+**T05 - doctor: onnxruntime wheel per Python version** - tier M - deps: T04
+Python 3.15 (default here) has no onnxruntime wheel; doctor must detect this and suggest a compatible
+interpreter (e.g. system 3.9 / brew python@3.12) + a venv, instead of "3.11+: latest".
+
 ## dedup lane (branch wip/media-dedup has scan.py/simlib.py/doctor)
 **D01 - keeper ranking + determinism** - tier L (spec) then M - deps: T01 - status: done (PR #2)
 files: `plugins/media-dedup/skills/media-dedup/scripts/scan.py`
@@ -104,7 +108,8 @@ Unmanic, FileFlows, ffmpeg wiki recipes.
 **S01 - model spike (research only)** - tier M researcher + L review - deps: none - status: done (PR #4)
 DoD: comparison of local classifiers (licence, size, ONNX availability, CPU speed, reported
 accuracy, bias notes), weight hashes and download URLs; recommendation. No code in plugins/.
-**S02** status: done (PR #8; second opinion = AdamCodd ViT, LAION conversion deferred). **S03** status: done (PR #10). **S03b** status: done (PR #12). **S02..S05** - U2 answered (HANDOFF section 8): scan (read-only, blurred report), apply (dispositions), calibrate with
+**S02** status: done (PR #8; second opinion = AdamCodd ViT, LAION conversion deferred). **S03** status: done (PR #10). **S03b** status: done (PR #12). **S02b** real-model validation: done (PR #13).
+**S04 design (architect):** calibrate on the USER's sample library read-only (no downloaded explicit datasets: CSAM contamination risk); scan -> blurred report + labelling CSV the user fills -> tune thresholds from labels; agents never view the images. **S02..S05** - U2 answered (HANDOFF section 8): scan (read-only, blurred report), apply (dispositions), calibrate with
 mocked classifier + synthetic edge cases, docs (privacy/ethics), 10+ loops.
 
 **S03b - capture date in sensitive scan** - tier M - deps: S03
