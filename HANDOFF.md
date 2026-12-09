@@ -134,9 +134,15 @@ estimation, no identity.
   (`--sensitive-at`, `--review-at`); outputs `plan.json`, `report.csv`,
   `report.html` (BLURRED thumbnails by default; unblurred only behind an
   explicit flag with a warning), `summary.txt`, `review.csv`.
-  `apply.py` moves approved units to `_privado/` with sidecars, journal,
-  sha verification, `0700` quarantine dir option, stale-plan refusal, never
-  from reference folders; `undo.py` restores. Reuses the `check_prereqs.sh` +
+  `apply.py` executes the disposition the user chose after review: (a) move to
+  a dedicated adult folder inside the organized tree (`DEST/_privado/YYYY/...`,
+  year structure preserved, excluded from sharing/export by default);
+  (b) keep in place but rename with a documented marker the organize skill
+  recognizes and preserves; (c) remove — staged as quarantine first
+  (reversible via undo), permanent deletion only as a separate explicit step
+  with double confirmation, never the default. Every mode runs with sidecars,
+  journal, sha verification, stale-plan refusal, never from reference folders;
+  `undo.py` restores. Reuses the `check_prereqs.sh` +
   `requirements.tsv` + `medialib.py` pattern (ML packages are
   `recommended`, base scan still runs and reports them missing).
 - Calibration (`tests/calibrate.py`): thresholds tuned on downloaded public
@@ -151,13 +157,19 @@ estimation, no identity.
   do not copy/share/investigate, report to local authorities), integration
   order (run after dedup, before sharing/export/convert; organize warns on
   unreviewed sensitive). 10+ loops + DEVLOG, synthetic-only proof.
-- Open decisions for the user: quarantine folder name (`_privado/` vs
-  `_sensivel/`); default thresholds (strict vs balanced); video frame count
-  vs speed; second-opinion classifier yes/no; report blur strength;
-  `0700` quarantine default yes/no.
+- Open decisions for the user: default disposition (dedicated adult folder vs
+  rename-marker vs quarantine-for-removal); quarantine folder name (`_privado/`
+  vs `_sensivel/`); rename marker format (must stay organize-compatible);
+  default thresholds (strict vs balanced); video frame count vs speed;
+  second-opinion classifier yes/no; report blur strength; `0700` quarantine
+  default yes/no.
 
 ## 8. Decisions recorded (plan-only, no installs)
 - Improved the plan (sections 6-7) without installing anything; committed and
   pushed this HANDOFF update only. No skill code, weights or library files
   touched. Next: user answers the open decisions in §7, then work starts on
   the `media-dedup` TODOs (§2) before any new-skill code.
+- Disposition rule (§7): after review the skill always asks what to do with
+  the flagged files — dedicated adult folder in the organized tree,
+  rename-with-marker, or remove (staged: quarantine first, permanent delete
+  only explicit + double-confirmed, never default).
