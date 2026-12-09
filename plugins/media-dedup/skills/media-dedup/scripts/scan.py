@@ -15,9 +15,10 @@ Tiers:
   related  similar but NOT the same (bursts, edits, crops, filters, HDR/normal,
            trimmed videos) - reported only, never moved.
 
-In every exact/same group one keeper is chosen: reference folder > most pixels >
-bit depth > not re-encoded by a service > Live Photo > higher bitrate/size >
-richer metadata (date, GPS, camera) > older capture date > shorter path.
+In every exact/same group one keeper is chosen (see keeper_compare): reference folder >
+most pixels > bit depth > camera original (not re-encoded) > codec class > bitrate/size
+(same codec only) > Live Photo > richer metadata > older capture date > lexicographic
+path. Output is deterministic (sorted, sort_keys); each loser records why it lost.
 
 Outputs in PLAN_DIR: plan.json, report.csv, report.html (+ thumbs/), summary.txt.
 Nothing is moved here - apply.py does that after approval.
@@ -301,31 +302,114 @@ def burst_guard(a, b):
 
 
 # ------------------------------------------------------------------ keeper
-def keeper_key(u, refs):
-    is_ref = any(u["path"].startswith(r + os.sep) for r in refs)
-    rate = (u["size"] * 8 / u["duration"]) if u["kind"] == "video" and u["duration"] else \
-        (u["size"] / u["pixels"] if u["pixels"] else 0)
-    ts = 0.0
+# Codec class (component 5 of the keeper rule): lossless / original-camera codec before
+# re-encoded. Images by file extension: PNG/TIFF/RAW = 3, HEIC/HEIF/JPEG = 2, other = 1.
+# Videos by codec: ProRes/lossless = 3; HEVC/H.264 NOT transcoded (camera original) = 2;
+# anything else (or transcoded) = 1.
+CODEC_CLASS_IMAGE = {**{e: 3 for e in ("png", "tif", "tiff", "dng", "cr2", "cr3", "nef", "nrw",
+                                       "arw", "orf", "rw2", "raf", "pef", "srw")},
+                     "heic": 2, "heif": 2, "jpg": 2, "jpeg": 2}
+CODEC_CLASS_VIDEO_LOSSLESS = ("prores", "apch", "apcn", "apcs", "apco", "ap4h", "ap4x",
+                              "ffv1", "huffyuv", "ffvh", "utvideo", "ffv1")
+CODEC_CLASS_VIDEO_CAMERA = ("hevc", "hvc1", "hev1", "h264", "avc1", "avc", "h.264", "h.265")
+
+
+def codec_id(u):
+    """Codec identity used to decide whether bitrate/size are comparable."""
+    if u["kind"] == "image":
+        e = ext(u["path"])
+        return {"jpeg": "jpg", "tiff": "tif", "heif": "heic"}.get(e, e)
+    return u["codec"].lower().strip()
+
+
+def codec_class(u):
+    if u["kind"] == "image":
+        return CODEC_CLASS_IMAGE.get(ext(u["path"]), 1)
+    c = u["codec"].lower().strip()
+    if any(c.startswith(x) for x in CODEC_CLASS_VIDEO_LOSSLESS):
+        return 3
+    if any(c.startswith(x) for x in CODEC_CLASS_VIDEO_CAMERA) and not u["transcoded"]:
+        return 2
+    return 1
+
+
+def is_reference(u, refs):
+    p = os.path.normpath(u["path"])
+    return any(p.startswith(os.path.normpath(r) + os.sep) for r in refs)
+
+
+def rate(u):
+    """bitrate (video, bit/s) or file size (image, bytes)."""
+    if u["kind"] == "video":
+        return u["size"] * 8 / u["duration"] if u["duration"] else 0
+    return u["size"]
+
+
+def meta_richness(u):
+    return u["meta_score"] + bool(u["sidecars"])
+
+
+def capture_ts(u):
     if u["dto"]:
         try:
-            ts = -dt.datetime.fromisoformat(u["dto"]).timestamp()
+            return dt.datetime.fromisoformat(u["dto"]).timestamp()
         except ValueError:
-            ts = 0.0
-    return (is_ref, u["pixels"], u["bitdepth"], not u["transcoded"], bool(u["live"]), rate,
-            u["meta_score"], ts, -len(u["path"]))
+            pass
+    return None
 
 
-KEY_NAMES = ["reference folder", "more pixels", "higher bit depth", "camera original (not re-encoded)",
-             "Live Photo pair", "higher bitrate/size", "richer metadata", "older capture date",
-             "shorter path"]
+def pathkey(u):
+    return os.path.normpath(u["path"]).replace(os.sep, "/")
 
 
-def why_keeper(k, other, refs):
-    a, b = keeper_key(k, refs), keeper_key(other, refs)
-    for name, x, y in zip(KEY_NAMES, a, b):
+def same_codec_group(group_units):
+    """Step 6 applies only when ALL members share one codec (keeps the order a strict total order)."""
+    return len({codec_id(u) for u in group_units}) == 1
+
+
+def keeper_sort_key(u, refs, use_rate):
+    """Ascending tuple: sorted(units, key=...) puts the keeper FIRST. Most important first;
+    bigger-is-better values are negated, so only older date and path compare ascending."""
+    ts = capture_ts(u)
+    return (-is_reference(u, refs), -u["pixels"], -u["bitdepth"], -(not u["transcoded"]),
+            -codec_class(u), -(rate(u) if use_rate else 0), -bool(u["live"]),
+            -meta_richness(u), ts is None, ts or 0.0, pathkey(u))
+
+
+KEY_NAMES = ["reference", "pixels", "bit depth", "camera original", "codec class", "bitrate/size",
+             "Live Photo", "metadata", "capture date", "capture date", "path"]
+
+
+def keeper_compare(win, lose, refs, use_rate):
+    """(component, reason) for the first component where `lose` lost to `win`."""
+    ka, kb = keeper_sort_key(win, refs, use_rate), keeper_sort_key(lose, refs, use_rate)
+    for n, (x, y) in enumerate(zip(ka, kb)):
         if x != y:
-            return name
-    return "tie (first found)"
+            name = KEY_NAMES[n]
+            break
+    else:
+        return "identical", "same path"
+    reasons = {
+        "reference": "not under a --reference folder",
+        "pixels": f"fewer pixels {lose['w']}x{lose['h']} < {win['w']}x{win['h']}",
+        "bit depth": f"lower bit depth {lose['bitdepth']} < {win['bitdepth']}",
+        "camera original": "re-encoded by a service/tool (not the camera original)",
+        "codec class": f"lower codec class {codec_class(lose)} < {codec_class(win)} "
+                       f"({codec_id(lose) or '?'} vs {codec_id(win) or '?'})",
+        "bitrate/size": (f"lower bitrate {rate(lose) / 1e6:.2f} < {rate(win) / 1e6:.2f} Mbit/s"
+                         if win["kind"] == "video" else f"smaller file {lose['size']} < {win['size']} bytes"),
+        "Live Photo": "no Live Photo pair",
+        "metadata": f"less metadata {meta_richness(lose)} < {meta_richness(win)}",
+        "capture date": "later or missing capture date",
+        "path": "path sorts later (final tie-break)",
+    }
+    return name, reasons[name]
+
+
+def rank_group(group_units, refs):
+    """Deterministic order, best keeper first. Returns (ranked, use_rate)."""
+    use_rate = same_codec_group(group_units)
+    return sorted(group_units, key=lambda u: keeper_sort_key(u, refs, use_rate)), use_rate
 
 
 # ------------------------------------------------------------------ main
@@ -337,7 +421,9 @@ def main():
     os.makedirs(out, exist_ok=True)
     cache = Cache(a["cache"] or os.path.join(out, "cache.sqlite"))
     files, skipped = walk(a["roots"], a["min_age"])
+    files = list({f[1]: f for f in files}.values())  # a reference nested in a root is walked twice
     units = build_units(files)
+    units.sort(key=pathkey)  # no dependence on walk order
     print(f"{len(files)} files, {len(units)} media units; reading metadata ...", file=sys.stderr)
     meta = ml.exiftool_json([u["path"] for u in units])
     for u in units:
@@ -465,32 +551,37 @@ def main():
     for gid, ids in groups.items():
         if len(ids) < 2:
             continue
-        ids.sort(key=lambda i: keeper_key(units[i], a["ref"]), reverse=True)
-        keep = units[ids[0]]
-        tiers = {edges[(min(x, y), max(x, y))][0] for x in ids for y in ids
-                 if (min(x, y), max(x, y)) in edges}
+        ranked, use_rate = rank_group([units[i] for i in ids], a["ref"])
+        keep = ranked[0]
+        ids_set = set(ids)
+        tiers = {edges[k][0] for k in edges if k[0] in ids_set and k[1] in ids_set}
         members = []
-        for i in ids:
-            u = units[i]
-            is_ref = any(u["path"].startswith(r + os.sep) for r in a["ref"])
-            ev = [edges[k][1] for k in edges if i in k and (k[0] in ids and k[1] in ids)]
-            members.append({"path": u["path"], "keep": i == ids[0] or is_ref, "reference": is_ref,
-                            "why": "keeper" if i == ids[0] else ("reference folder - never moved" if is_ref
-                                                                  else f"keeper wins: {why_keeper(keep, u, a['ref'])}"),
+        for u in sorted(ranked, key=pathkey):
+            i = idx[u["path"]]
+            is_ref = is_reference(u, a["ref"])
+            ev = sorted(edges[k][1] for k in sorted(edges) if i in k and k[0] in ids_set and k[1] in ids_set)
+            if u is keep:
+                reason = "keeper"
+            elif is_ref:
+                reason = "reference folder - never moved"
+            else:
+                _, reason = keeper_compare(keep, u, a["ref"], use_rate)
+            members.append({"path": u["path"], "keep": u is keep or is_ref, "reference": is_ref,
+                            "keeper": u is keep, "reason": reason, "why": reason,
                             "evidence": ev[:2], "w": u["w"], "h": u["h"], "size": u["size"],
                             "duration": u["duration"], "codec": u["codec"], "dto": u["dto"],
                             "gps": u["gps"], "transcoded": u["transcoded"], "make": u["make"],
                             "sidecars": u["sidecars"], "live": u["live"], "root": u["root"]})
         merge = []
-        for mbr in members[1:]:
+        for mbr in members:
             if not mbr["keep"]:
                 if mbr["gps"] and not keep["gps"]:
                     merge.append(f"GPS from {mbr['path']}")
                 if mbr["dto"] and not keep["dto"]:
                     merge.append(f"capture date from {mbr['path']}")
-        out_groups.append({"tier": "exact" if tiers == {"exact"} else "same", "members": members,
-                           "metadata_hints": merge})
-    out_groups.sort(key=lambda g: g["members"][0]["path"])
+        out_groups.append({"tier": "exact" if tiers == {"exact"} else "same", "keeper": keep["path"],
+                           "members": members, "metadata_hints": merge})
+    out_groups.sort(key=lambda g: os.path.normpath(g["keeper"]))
 
     rel = []
     seen = set()
@@ -500,13 +591,14 @@ def main():
             continue
         seen.add(k)
         rel.append({"a": units[i]["path"], "b": units[j]["path"], "why": why})
+    rel.sort(key=lambda r: (r["a"], r["b"], r["why"]))
 
     plan = {"created": dt.datetime.now().isoformat(timespec="seconds"), "roots": a["roots"],
             "reference": a["ref"], "groups": out_groups, "related": rel,
             "skipped": [{"path": p, "reason": r} for p, r in skipped],
             "files": {u["path"]: [u["size"], u["mtime"]] for u in units}}
-    json.dump(plan, open(os.path.join(out, "plan.json"), "w", encoding="utf-8"), indent=1,
-              ensure_ascii=False)
+    with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as pf:
+        json.dump(plan, pf, indent=1, ensure_ascii=False, sort_keys=True)
     with open(os.path.join(out, "report.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["group", "tier", "action", "path", "resolution", "size_bytes", "duration",
