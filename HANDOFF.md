@@ -173,3 +173,16 @@ estimation, no identity.
   the flagged files — dedicated adult folder in the organized tree,
   rename-with-marker, or remove (staged: quarantine first, permanent delete
   only explicit + double-confirmed, never default).
+
+## 9. Session 2026-12-09 (late) - dedup audit + multi-agent framework
+- Dedup run 2 (time-aligned check, ~3.2k units, ~11 min) found 100 groups / 614 related vs run 1's
+  111 / 391: 49 pairs run 1 had grouped were lost. Cause: the alignment window sampled at 10 fps
+  and skipped the exact counterpart frame. Fixed on `wip/media-dedup` (native-rate window + exact
+  instant; synthetic re-encode/shift/unrelated checks pass). Needs a re-run + visual audit (card A01).
+- Visual audit so far: a grouped pair was truly identical; "related: frame differs" pairs were
+  the same video shifted in time (false negatives) - addressed by the alignment.
+- The sample library was moved away from ~/Documents by the user; audits wait for its new path (U1).
+- Multi-agent framework added: `AGENTS.md` (contract for any client), `CLAUDE.md` (imports it),
+  `.claude/agents/` (6 roles with fixed models: opus = architect/auditor/gatekeeper,
+  sonnet = implementer/researcher, haiku = chores), `plan/BACKLOG.md` (cards with tier, lane,
+  deps, files, DoD). Start with T01 (shared lane), D01 (dedup) and S01 (research) in parallel.
