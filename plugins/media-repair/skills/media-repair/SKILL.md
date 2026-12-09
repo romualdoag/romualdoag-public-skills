@@ -1,6 +1,12 @@
 ---
 name: media-repair
-description: Diagnose and repair media files that look corrupted or will not open - videos (MP4/MOV/MKV/AVI), photos (JPEG/PNG/HEIC/RAW) and audio (WAV/MP3/M4A/FLAC). Use when a user says a video/photo/song "is corrupted", "won't play", "won't open", "shows black/green/grey", "has no sound", "stopped recording", "came broken from the SD card/phone/WhatsApp/iCloud", or asks to recover deleted photos/videos from a card or disk. Works locally with ffmpeg/ffprobe, untrunc, exiftool, PhotoRec and ddrescue; never uploads files and never modifies the original.
+description: Diagnose and repair media files that look corrupted or will not open - videos (MP4/MOV/MKV/AVI), photos (JPEG/PNG/HEIC/RAW) and audio (WAV/MP3/M4A/FLAC). Use when a user says a video/photo/song "is corrupted", "won't play", "won't open", "shows black/green/grey", "has no sound", "stopped recording", "came broken from the SD card/phone/WhatsApp/iCloud", or asks to recover deleted photos/videos from a card or disk. Works locally with ffmpeg/ffprobe, untrunc, exiftool, PhotoRec and ddrescue; never uploads files and only replaces the original when the user asks (verified, with backup).
+license: MIT
+compatibility: Any agent that can run shell commands. Requires python3 and ffmpeg/ffprobe; optional exiftool, untrunc, PhotoRec/TestDisk, ddrescue, jpeginfo, pngcheck (scripts/check_prereqs.sh checks them). --apple check needs macOS + swift.
+metadata:
+  author: romualdoag
+  version: "0.1.0"
+  repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
 # Media repair

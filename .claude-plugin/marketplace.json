@@ -1,11 +1,15 @@
 {
-  "name": "media-repair-skill",
+  "name": "romualdoag-public-skills",
   "owner": { "name": "romualdoag" },
+  "metadata": {
+    "description": "Public, audit-friendly Agent Skills / Claude Code plugins by romualdoag. One plugin per skill."
+  },
   "plugins": [
     {
       "name": "media-repair",
-      "source": "./",
-      "description": "Diagnose and repair media files that look corrupted (video, photo, audio), locally and without touching the original."
+      "source": "./plugins/media-repair",
+      "description": "Diagnose and repair media files that look corrupted (video, photo, audio), locally and without touching the original unless asked.",
+      "category": "productivity"
     }
   ]
 }

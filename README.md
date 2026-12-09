@@ -1,128 +1,105 @@
-# media-repair - skill para reparar mídia "corrompida"
+# romualdoag-public-skills
 
-Uma [Agent Skill](https://docs.claude.com/en/docs/agents-and-tools/agent-skills/overview)
-para Claude Code (e outros agentes compatíveis com `SKILL.md`) que **diagnostica
-antes de reparar** vídeos, fotos e áudios que parecem corrompidos - tudo local,
-com ferramentas open source consagradas, sem nunca alterar o original.
+Skills públicas e portáveis para Claude Code, Codex, opencode, Hermes, Gemini
+CLI e qualquer cliente compatível com
+[Agent Skills](https://docs.claude.com/en/docs/agents-and-tools/agent-skills/overview)
+(`SKILL.md`). Cada skill é um plugin independente: instale só o que precisar.
 
-> English: a local-only, audit-friendly skill that triages "corrupted" media with
-> ffprobe/ffmpeg (+ untrunc, exiftool, PhotoRec, ddrescue), picks a playbook by
-> verdict, writes repairs to new files and verifies the result. See `skills/media-repair/SKILL.md`.
+> English: a small, audit-friendly collection of portable Agent Skills (open `SKILL.md` format)
+> for Claude Code, Codex, opencode, Hermes, Gemini CLI and any client with a skills folder.
+> `./install.sh --agent <client>` or `--dir <path>`. One plugin per skill; no hooks or MCP servers.
 
-## Por que existe
+## Skills
 
-Uma [pesquisa](#contexto) em dez/2026 não encontrou nenhuma skill ou servidor MCP
-de reparo de mídia que fosse ao mesmo tempo popular, mantido e auditável. E
-muitos arquivos "corrompidos" não estão corrompidos: o
-[caso de prova](proof/README.md) deste repositório era um VP9 dentro de MP4 que
-o QuickTime/Fotos não abre - convertido sem perder nenhum quadro.
-
-## O que faz
-
-```
-check_prereqs.sh  ->  cópia segura + hash  ->  diagnose.py  ->  VERDICT  ->  playbook  ->  diagnose.py (OK?)  ->  relatório  ->  [opcional] substituir o original
-```
-
-**Entrega:** por padrão a correção é um arquivo novo (`*_fixed.*`) e o original
-fica intacto. Se você pedir, a skill **sobrescreve o arquivo problemático**
-com `replace_original.py`, que só age se a correção passar de novo no
-diagnóstico (`VERDICT: OK`) e o original ainda tiver o mesmo hash. Antes de
-trocar, guarda um backup verificado em `media-repair-backup/`, ao lado do
-original (dispensável com `--no-backup`), e faz a troca de forma atômica,
-mantendo o mesmo nome (e a data, com `--keep-mtime`).
-
-| Veredito | Causa | Reparo |
+| Plugin | O que faz | Status |
 |---|---|---|
-| `OK` | arquivo sadio | extensão errada, app sem suporte, placeholder do iCloud |
-| `INCOMPATIBLE_CODEC` | VP9/AV1/HEVC/Opus/MKV num player que não suporta | converter só o stream incompatível |
-| `MISSING_INDEX` | gravação interrompida (MP4/MOV sem `moov`) | `untrunc` + vídeo de referência do mesmo aparelho |
-| `TRUNCATED` | download/cópia incompleta | remux do que existe |
-| `DECODE_ERRORS` | bit rot, setores ruins | remux tolerante -> re-encode |
-| `BAD_HEADER` | cabeçalho WAV / CRC PNG errados | reescrever cabeçalho / recalcular CRC |
-| `ZEROED` | arquivo só com zeros | recuperar do cartão/disco (ddrescue + PhotoRec) |
-| `NOT_MEDIA` | assinatura desconhecida | inspeção manual / carving |
-
-## Pré-requisitos
-
-`bash skills/media-repair/scripts/check_prereqs.sh` verifica tudo, mostra a
-versão instalada e, para o que faltar, o comando de instalação da sua
-plataforma (Homebrew, apt, dnf, pacman, winget). **Ele nunca instala nada**; a
-skill instrui o agente a mostrar o comando e pedir sua autorização.
-
-| Ferramenta | Nível | macOS |
-|---|---|---|
-| python3, ffmpeg/ffprobe | obrigatório | `brew install python ffmpeg` |
-| exiftool | recomendado | `brew install exiftool` |
-| mediainfo, jpeginfo, pngcheck | opcional | `brew install media-info jpeginfo pngcheck` |
-| untrunc | opcional (MP4 sem índice) | compilar do código-fonte - ver [prerequisites.md](skills/media-repair/references/prerequisites.md) |
-| photorec/testdisk, ddrescue | opcional (cartões/discos) | `brew install testdisk ddrescue` |
-| swift | opcional (`--apple`) | `xcode-select --install` |
-
-Tabela completa (Linux/Windows, fontes oficiais, para que serve cada um):
-[references/prerequisites.md](skills/media-repair/references/prerequisites.md).
+| [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 0.1.0 - testes 17/17 |
 
 ## Instalação
 
-**Claude Code (plugin):**
-```
-/plugin marketplace add romualdoag/media-repair-skill
-/plugin install media-repair@media-repair-skill
-```
+As skills seguem o formato aberto **Agent Skills** (`SKILL.md` +
+`scripts/` + `references/`, ver [agentskills.io](https://agentskills.io)).
+Cada skill é uma pasta autocontida; instalar = colocar essa pasta onde o
+cliente procura skills. Os scripts só precisam de um shell, `python3` e as
+ferramentas que a própria skill verifica.
 
-**Manual (qualquer agente com suporte a skills):**
-```bash
-git clone https://github.com/romualdoag/media-repair-skill
-cp -R media-repair-skill/skills/media-repair ~/.claude/skills/
-```
-
-Depois é só pedir: *"esse vídeo não abre no meu Mac, consegue consertar?"*
-
-## Segurança
-
-Skills de terceiros rodam com as suas permissões - estudos de 2026 encontraram
-centenas de skills maliciosas em marketplaces. Este repositório foi feito para
-ser auditado em minutos:
-
-- **Sem hooks, sem servidor MCP, sem dependências de rede.** Só Markdown e 5
-  scripts pequenos (`diagnose.py`, `png_fix_crc.py`, `replace_original.py` -
-  Python stdlib; `check_prereqs.sh`; `apple_playable.swift`).
-- Scripts são **somente leitura** sobre a entrada. `png_fix_crc.py` só cria
-  arquivo novo. `replace_original.py` é o único que sobrescreve, e só com
-  pedido explícito, verificação, hash conferido e backup.
-- Nada é enviado para a internet; a skill proíbe usar serviços de "reparo online".
-- Nada é instalado sem pedir. Fontes de instalação: gerenciador de pacotes do
-  sistema ou site oficial do projeto.
-- Leia antes de instalar: `skills/media-repair/SKILL.md` e `scripts/`.
-  Prefira fixar um commit (`git checkout <sha>`).
-
-## Testes
+### Instalador universal (recomendado)
 
 ```bash
-python3 -I tests/run_tests.py
+git clone https://github.com/romualdoag/romualdoag-public-skills
+cd romualdoag-public-skills
+./install.sh                          # lista skills e clientes detectados
+./install.sh --agent all              # instala em todos os clientes detectados
+./install.sh --agent codex --skill media-repair
+./install.sh --dir ~/caminho/skills   # qualquer outro cliente (ex.: Muse)
+./install.sh --agent opencode --link  # symlink: `git pull` já atualiza
 ```
-Gera 11 amostras danificadas sinteticamente com ffmpeg, confere o veredito e
-aplica o reparo do playbook, esperando `OK` no final. Também testa as travas
-da substituição (hash errado, correção não verificada, simulação, backup,
-`--no-backup`, arquivos temporários). `UNTRUNC=/caminho/untrunc` habilita o
-caso de gravação interrompida. Nenhuma mídia pessoal
-é usada nem versionada (`.gitignore` bloqueia arquivos de mídia).
+Não baixa nem executa nada: só copia (ou cria symlink de) pastas. Nunca
+sobrescreve sem `--force`, e mesmo assim guarda a versão anterior em
+`~/.local/share/romualdoag-public-skills/backups/` (fora da pasta de skills,
+para o cliente não carregar duplicada). `--project` instala no projeto atual,
+`--uninstall` remove, `--dry-run` mostra o que faria.
 
-## Limitações
+### Onde cada cliente procura
 
-- Bytes que não existem não voltam: truncamento e zeros só se resolvem com
-  outra cópia ou recuperação do dispositivo original.
-- `MISSING_INDEX` depende do untrunc e de um vídeo de referência compatível.
-- PhotoRec é interativo; a skill orienta o usuário a executá-lo.
-- `--apple` só funciona no macOS com as Command Line Tools.
+| Cliente | `--agent` | Pasta do usuário | Pasta do projeto |
+|---|---|---|---|
+| Claude Code | `claude` | `~/.claude/skills/` (ou via plugin, abaixo) | `.claude/skills/` |
+| OpenAI Codex | `codex` | `~/.agents/skills/` (versões antigas: `~/.codex/skills/`) | `.agents/skills/` |
+| opencode | `opencode` | `~/.config/opencode/skills/` (também lê `.claude/skills` e `.agents/skills`) | `.opencode/skills/` |
+| Hermes Agent | `hermes` | `~/.hermes/skills/` (`$HERMES_HOME/skills`) | - |
+| Gemini CLI | `gemini` | `~/.gemini/skills/` | `.gemini/skills/` |
+| Outros que seguem `.agents` | `agents` | `~/.agents/skills/` | `.agents/skills/` |
+| Qualquer outro (Muse, etc.) | `--dir PATH` | a pasta de skills do cliente | |
 
-## Contexto
+Reinicie o cliente depois de instalar. No Hermes, também dá para revisar antes
+com `/skills inspect`.
 
-Criado a partir de uma pesquisa sobre skills/MCPs de reparo de mídia
-(dez/2026): a única skill dedicada encontrada tinha 8 instalações; as skills
-de ffmpeg populares não cobrem índice ausente, cartões ou imagens; e não
-havia nenhum MCP que reparasse mídia de fato.
+### Claude Code como plugin
+
+```
+/plugin marketplace add romualdoag/romualdoag-public-skills
+/plugin install media-repair@romualdoag-public-skills
+```
+
+### Outras opções
+
+- **Manual:** `cp -R plugins/<plugin>/skills/<skill> <pasta-de-skills-do-cliente>/`
+- **[`npx skills`](https://github.com/vercel-labs/skills)** (instalador da
+  comunidade para dezenas de clientes): `npx skills add romualdoag/romualdoag-public-skills`.
+  *Ainda não testado com este repositório*; executa código de terceiros do npm.
+
+## Princípios de todas as skills deste repositório
+
+- **Auditáveis em minutos:** Markdown + scripts pequenos, sem dependências ocultas.
+- **Sem hooks e sem servidor MCP**, salvo indicação explícita no README da skill.
+- **Nada instalado sem pedir:** cada skill verifica seus pré-requisitos e
+  sugere o comando oficial de instalação, mas o agente pede autorização.
+- **Local por padrão:** nenhum dado do usuário é enviado para serviços externos.
+- **Não destrutivas por padrão:** qualquer ação que sobrescreva ou apague é
+  opt-in, verificada e com backup.
+- **Testadas:** cada plugin tem `tests/` executáveis e, quando possível, `proof/`
+  com um caso real.
+
+Skills de terceiros rodam com as suas permissões. Leia o `SKILL.md` e `scripts/`
+antes de instalar e, se quiser, fixe um commit (`git checkout <sha>`).
+
+## Adicionando uma nova skill
+
+```
+plugins/<nome>/
+├── .claude-plugin/plugin.json
+├── README.md
+├── skills/<nome>/SKILL.md (+ scripts/, references/)
+├── tests/
+└── proof/            (opcional)
+```
+Depois adicione uma entrada em `.claude-plugin/marketplace.json` e uma linha
+na tabela acima, e valide com `claude plugin validate plugins/<nome>`.
+O `install.sh` encontra a nova skill sozinho. Para continuar portável, o
+`SKILL.md` deve seguir só o padrão aberto (`name` = nome da pasta, `description`
+até 1024 caracteres) e não depender de recursos de um cliente específico.
 
 ## Licença
 
-MIT - ver [LICENSE](LICENSE). As ferramentas externas têm licenças próprias
-(FFmpeg LGPL/GPL, untrunc GPL-2.0, TestDisk/PhotoRec GPL, ddrescue GPL, ExifTool Perl/Artistic).
+MIT - ver [LICENSE](LICENSE).

@@ -34,7 +34,8 @@ photorec /log /d recovered/ card.img
 Interactive (text UI): choose the partition (or "Whole disk"), file system
 type, "Free" (deleted only) or "Whole", then confirm the destination. In
 `[File Opt]` you can limit to jpg/mov/mp4/etc. Because it is interactive, ask
-the user to run it in their terminal (`! photorec ...` in Claude Code) and
+the user to run it in their own terminal (in Claude Code: `! photorec ...`;
+in other agents, a separate terminal window) and
 describe each screen.
 
 Results land in `recovered.1/`, `recovered.2/` ... with generic names

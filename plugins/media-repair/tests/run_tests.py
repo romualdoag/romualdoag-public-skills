@@ -241,6 +241,8 @@ def test_replace(w):
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-repair-tests-")
     os.makedirs(w, exist_ok=True)
+    if os.listdir(w):  # never reuse leftovers from a previous run
+        w = tempfile.mkdtemp(prefix="run-", dir=w)
     print(f"workdir: {w}\n")
     fails = 0
     for name, fx, expect, fix, out in CASES:
