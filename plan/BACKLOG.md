@@ -31,7 +31,7 @@ DoD: `python3 tools/sync_shared.py` copies shared files into every skill that li
 name != folder or description > 1024 chars, if marketplace.json and README table disagree.
 Canonical medialib = media-organize's current copy; canonical doctor = current wip version.
 
-**T02 - doctor fixes** - tier M - deps: T01
+**T02 - doctor fixes** - tier M - deps: T01 - status: doing
 files: `shared/check_prereqs.sh`, `plugins/*/skills/*/scripts/requirements.tsv`
 DoD: every check starts with `command -v` (or is a real capability test); `heic-decode` decodes a
 tiny generated HEIF; `--json` `notes` is a list and valid JSON without python3; `--print-install`
@@ -52,7 +52,7 @@ DoD: rank = reference > pixels > bit depth > camera original (not re-encoded) > 
 metadata richness > older capture > path (lexicographic) - no "first found"; same input order
 -> same plan bytes (test runs scan twice).
 
-**D02 - verification thoroughness** - tier L - deps: D01 - note: calibrate.py on synthetic patterns gives worst SAME max_tile 19.42 > 10 - investigate first
+**D02 - verification thoroughness** - tier L - deps: D01 - status: doing - note: calibrate.py on synthetic patterns gives worst SAME max_tile 19.42 > 10 - investigate first
 files: `simlib.py`, `scan.py`, `tests/calibrate.py`
 DoD: images compared at up to 512 px; videos verified at all informative points (10..90 %) with
 time alignment (native frame rate window + exact instant, already in wip) and decoded-audio
@@ -85,7 +85,7 @@ DoD: when a non-keeper has capture date/GPS the keeper lacks, `apply.py --merge-
 them to the keeper's XMP sidecar (never into the media file), journaled and undoable.
 
 ## convert lane (design in HANDOFF section 4)
-**C01 - spec** - tier L - deps: T01. Output: `plugins/media-convert/SPEC.md` with decision table
+**C01 - spec** - tier L - deps: T01 - status: doing. Output: `plugins/media-convert/SPEC.md` with decision table
 (keep / remux / re-encode / never touch), profiles, metadata-parity allowlist, HDR rules.
 **C02 - probe + decision engine (read-only plan)** - tier M - deps: C01.
 **C03 - converter with metadata parity gate** - tier M - deps: C02. FAIL if exiftool diff loses
@@ -96,10 +96,10 @@ backup (reuse media-repair `replace_original.py` logic).
 Unmanic, FileFlows, ffmpeg wiki recipes.
 
 ## sensitive lane (plan in HANDOFF section 7)
-**S01 - model spike (research only)** - tier M researcher + L review - deps: none (parallel now)
+**S01 - model spike (research only)** - tier M researcher + L review - deps: none - status: done (PR #4)
 DoD: comparison of local classifiers (licence, size, ONNX availability, CPU speed, reported
 accuracy, bias notes), weight hashes and download URLs; recommendation. No code in plugins/.
-**S02..S05** - U2 answered (HANDOFF section 8): scan (read-only, blurred report), apply (dispositions), calibrate with
+**S02** status: doing. **S02..S05** - U2 answered (HANDOFF section 8): scan (read-only, blurred report), apply (dispositions), calibrate with
 mocked classifier + synthetic edge cases, docs (privacy/ethics), 10+ loops.
 
 ## organize lane

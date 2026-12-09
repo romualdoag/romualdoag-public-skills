@@ -188,6 +188,16 @@ estimation, no identity.
   7. Report thumbnails: **medium blur** (unblurred only behind explicit flag).
   8. `0700` on `_sensivel/`: **no** - inherit parent permissions.
 
+- **S01 architect decisions (2026-12-09, PR #4, plan/research/S01-sensitive-models.md):**
+  primary = NudeNet 320n ONNX (sha256 pinned, run with own numpy+onnxruntime code);
+  second opinion = CLIP ViT-B/32 ONNX + LAION head, converted LOCALLY on the user's
+  machine (no hosting by us); fallback second opinion = AdamCodd ViT int8. Weights are
+  never bundled; the AGPL-3.0 licence of NudeNet is disclosed in SKILL.md/privacy.md
+  and shown before download. `sensitive` requires both models to agree; either alone
+  -> `review`; second opinion missing -> no `sensitive` tier, only `review`. Video tier =
+  max frame tier, `sensitive` needs >= 2 hit frames or one very strong frame (replaces
+  "max + mean" in section 7). Python 3.9 gets onnxruntime 1.19.2 (doctor pins per version).
+
 ## 9. Session 2026-12-09 (late) - dedup audit + multi-agent framework
 - Dedup run 2 (time-aligned check, ~3.2k units, ~11 min) found 100 groups / 614 related vs run 1's
   111 / 391: 49 pairs run 1 had grouped were lost. Cause: the alignment window sampled at 10 fps
