@@ -7,6 +7,8 @@ Checks:
   3. SKILL.md `description` <= 1024 characters
   4. plugins in .claude-plugin/marketplace.json == rows of the README.md catalog table
      == folders in plugins/
+  5. doctor tests (tests/test_doctor.py): requirements.tsv checks start with `command -v`,
+     DOCTOR_PM simulation of every package manager, JSON validity, RPM Fusion/Packman handling
 Python 3.9+ standard library only.
 """
 import filecmp
@@ -152,8 +154,16 @@ def check_catalogs():
         fail("README catalog %s != plugins/ folders %s" % (readme, folders))
 
 
+def check_doctor():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_doctor
+    for msg in test_doctor.run_all():
+        fail(msg)
+
+
 def main():
     check_shared_copies()
+    check_doctor()
     check_skills()
     check_catalogs()
     if failures:
