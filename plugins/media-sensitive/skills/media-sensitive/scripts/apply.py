@@ -31,6 +31,7 @@ Exit codes: 0 ok, 1 refused (stale plan, forbidden path, bad token), 2 usage, 3 
 import argparse
 import csv
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
@@ -162,23 +163,62 @@ def same_device(a, d):
         return False
 
 
+def _link_noclobber(src, dst):
+    """Atomically create dst as a second name of src; fails if dst exists. Returns False when the
+    filesystem cannot hard-link (caller falls back to copying). FileExistsError propagates."""
+    try:
+        os.link(src, dst)
+        return True
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK,
+                         errno.EACCES, errno.ENOSYS):
+            return False
+        raise
+
+
+def _copy_excl(src, dst):
+    with open(src, "rb") as fi, open(dst, "xb") as fo:
+        shutil.copyfileobj(fi, fo, 1 << 20)
+        fo.flush()
+        os.fsync(fo.fileno())
+
+
 def move_file(src, dst, digest):
-    """Never overwrites; verifies SHA-256 at the destination. Raises on failure."""
+    """Never overwrites (atomic: os.link fails if dst exists, even if it appears mid-run); verifies
+    SHA-256 at the destination before the source is removed. Raises on failure."""
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if os.path.lexists(dst):
         raise RuntimeError("target exists: %s" % dst)
-    if same_device(src, os.path.dirname(dst)):
-        os.rename(src, dst)
-    else:
+    try:
+        if same_device(src, os.path.dirname(dst)) and _link_noclobber(src, dst):
+            if sha256(dst) != digest:
+                os.unlink(dst)
+                raise RuntimeError("SHA-256 differs after move: %s" % dst)
+            os.unlink(src)
+            return
         tmp = dst + ".media-sensitive-tmp"
-        shutil.copy2(src, tmp)
-        if sha256(tmp) != digest:
-            os.remove(tmp)
-            raise RuntimeError("copy verification failed: %s" % src)
-        os.rename(tmp, dst)
-        os.remove(src)
-    if sha256(dst) != digest:
-        raise RuntimeError("SHA-256 differs after move: %s" % dst)
+        try:
+            _copy_excl(src, tmp)  # 'x': never reuses a stray tmp
+        except FileExistsError:
+            raise RuntimeError("temporary file exists: %s" % tmp)
+        try:
+            shutil.copystat(src, tmp)
+            if sha256(tmp) != digest:
+                raise RuntimeError("copy verification failed: %s" % src)
+            linked = _link_noclobber(tmp, dst)
+        finally:
+            os.unlink(tmp)
+        if not linked:  # no hard links here (e.g. exFAT): exclusive create of dst itself
+            _copy_excl(src, dst)
+            shutil.copystat(src, dst)
+            if sha256(dst) != digest:
+                os.unlink(dst)  # we created it just now
+                raise RuntimeError("copy verification failed: %s" % src)
+        os.unlink(src)
+    except FileExistsError:
+        raise RuntimeError("target exists: %s" % dst)
 
 
 def prune_empty(folder, stop):
