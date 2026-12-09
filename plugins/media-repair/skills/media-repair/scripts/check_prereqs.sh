@@ -1,130 +1,153 @@
 #!/usr/bin/env bash
-# Checks every program the media-repair skill may use. READ-ONLY: it never
-# installs anything. For each missing tool it prints the install command for
-# the detected platform, so the agent can show it to the user and ask first.
+# Prerequisite doctor for this skill (macOS + Linux; Windows via WSL).
+# Reads requirements.tsv next to this script. Never installs unless --install
+# is given AND confirmed (or --yes after the user agreed).
 #
-# Usage: bash check_prereqs.sh [--all | --video | --image | --audio | --recovery]
-# Exit code: 0 = all REQUIRED tools present, 1 = a required tool is missing.
+# Usage:
+#   bash check_prereqs.sh                 # human table
+#   bash check_prereqs.sh --json          # machine-readable (for agents)
+#   bash check_prereqs.sh --print-install # ONE command that installs everything missing
+#   bash check_prereqs.sh --install [--yes] [--all]   # run it (asks first; --all = optional too)
+# Exit code: 0 all required ok, 1 something required is missing.
+# Override detection for testing: DOCTOR_PM=apt|dnf|pacman|zypper|apk|brew|winget
 
 set -u
-want="${1:---all}"
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REQ="$HERE/requirements.tsv"
+mode="table"; yes=0; all=0
+for a in "$@"; do
+  case "$a" in
+    --json) mode="json" ;; --print-install) mode="print" ;; --install) mode="install" ;;
+    --yes) yes=1 ;; --all) all=1 ;;
+    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+  esac
+done
 
 os="$(uname -s 2>/dev/null || echo unknown)"
-pm="none"
-if [ "$os" = "Darwin" ]; then
-  command -v brew >/dev/null 2>&1 && pm="brew"
-elif command -v apt-get >/dev/null 2>&1; then pm="apt"
-elif command -v dnf >/dev/null 2>&1; then pm="dnf"
-elif command -v pacman >/dev/null 2>&1; then pm="pacman"
-elif command -v winget >/dev/null 2>&1; then pm="winget"
+distro=""
+[ -r /etc/os-release ] && distro="$(. /etc/os-release; echo "${ID:-} ${ID_LIKE:-}")"
+detect_pm() {
+  if [ -n "${DOCTOR_PM:-}" ]; then echo "$DOCTOR_PM"; return; fi
+  if [ "$os" = "Darwin" ]; then command -v brew >/dev/null 2>&1 && echo brew || echo brew-missing; return; fi
+  for p in apt-get:apt dnf:dnf pacman:pacman zypper:zypper apk:apk winget:winget; do
+    command -v "${p%%:*}" >/dev/null 2>&1 && { echo "${p##*:}"; return; }
+  done
+  echo none
+}
+pm="$(detect_pm)"
+SUDO=""
+if [ "$(id -u 2>/dev/null || echo 0)" != "0" ] && [ "$pm" != "brew" ] && [ "$pm" != "winget" ]; then
+  command -v sudo >/dev/null 2>&1 && SUDO="sudo "
 fi
 
-# untrunc built from source per prerequisites.md lives outside PATH
-if ! command -v untrunc >/dev/null 2>&1 && [ -x "$HOME/src/untrunc/untrunc" ]; then
-  PATH="$PATH:$HOME/src/untrunc"
-  echo "note: using untrunc from ~/src/untrunc (not on PATH - call it by full path)"
-fi
-missing_required=0
-missing_req=()
-missing_opt=()
-
-# row: level group binary version-cmd brew apt dnf pacman winget url purpose
-check() {
-  local level="$1" group="$2" bin="$3" vcmd="$4" brew="$5" apt="$6" dnf="$7" pac="$8" win="$9" url="${10}" purpose="${11}"
-  case "$want" in --all) ;; --"$group") ;; *) [ "$group" = "core" ] || return 0 ;; esac
-  if command -v "$bin" >/dev/null 2>&1; then
-    local v
-    v="$(eval "$vcmd" 2>&1 | head -n1 | cut -c1-70)"
-    printf "  [ok]      %-10s %-8s %s\n" "$bin" "$level" "$v"
-  else
-    local hint=""
-    case "$pm" in
-      brew) hint="$brew" ;; apt) hint="$apt" ;; dnf) hint="$dnf" ;;
-      pacman) hint="$pac" ;; winget) hint="$win" ;;
-      *) if [ "$os" = "Darwin" ] && [ "$brew" != "-" ]; then
-           hint="install Homebrew first (https://brew.sh), then: $brew"
-         else
-           hint="see $url"
-         fi ;;
-    esac
-    printf "  [MISSING] %-10s %-8s %s\n" "$bin" "$level" "$purpose"
-    printf "            install: %s\n" "$hint"
-    printf "            source:  %s\n" "$url"
-    if [ "$level" = "required" ]; then
-      missing_required=1; missing_req+=("$bin")
-    else
-      missing_opt+=("$bin")
-    fi
-  fi
+col() {  # column index by package manager (requirements.tsv layout)
+  case "$1" in brew) echo 5 ;; apt) echo 6 ;; dnf) echo 7 ;; pacman) echo 8 ;; zypper) echo 9 ;;
+    apk) echo 10 ;; winget) echo 11 ;; *) echo 0 ;; esac
+}
+install_prefix() {
+  case "$1" in
+    brew) echo "brew install" ;; apt) echo "${SUDO}apt-get install -y" ;; dnf) echo "${SUDO}dnf install -y" ;;
+    pacman) echo "${SUDO}pacman -S --needed --noconfirm" ;; zypper) echo "${SUDO}zypper install -y" ;;
+    apk) echo "${SUDO}apk add" ;; winget) echo "winget install -e --id" ;; *) echo "" ;;
+  esac
 }
 
-echo "media-repair prerequisites  (os=$os, package manager=$pm)"
-echo
+rows=(); missing_req=(); missing_opt=(); pkgs_req=(); pkgs_opt=(); notes=(); failed_req=0
+c="$(col "$pm")"
+while IFS=$'\t' read -r name level check purpose brew apt dnf pacman zypper apk winget url note; do
+  case "$name" in ''|\#*) continue ;; esac
+  if bash -c "$check" >/dev/null 2>&1; then
+    status="ok"
+    ver="$(bash -c "$check" 2>/dev/null | head -n1 | cut -c1-60)"
+  else
+    status="missing"; ver=""
+    pkg=""
+    if [ "$c" != 0 ]; then pkg="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' "$brew" "$apt" "$dnf" "$pacman" "$zypper" "$apk" "$winget" | cut -f$((c - 4)))"; fi
+    if [ "$level" = "required" ]; then
+      failed_req=1; missing_req+=("$name")
+      [ -n "$pkg" ] && [ "$pkg" != "-" ] && pkgs_req+=("$pkg")
+    else
+      missing_opt+=("$name")
+      [ -n "$pkg" ] && [ "$pkg" != "-" ] && pkgs_opt+=("$pkg")
+    fi
+    [ -n "$note" ] && [ "$note" != "-" ] && notes+=("$name: $note")
+  fi
+  rows+=("$name|$level|$status|$purpose|$ver|$url")
+done < "$REQ"
 
-check required core python3  "python3 --version" \
-  "brew install python" "sudo apt-get install -y python3" "sudo dnf install -y python3" \
-  "sudo pacman -S python" "winget install Python.Python.3.12" \
-  "https://www.python.org/downloads/" "runs scripts/diagnose.py (stdlib only)"
-
-check required core ffmpeg   "ffmpeg -version" \
-  "brew install ffmpeg" "sudo apt-get install -y ffmpeg" "sudo dnf install -y ffmpeg (RPM Fusion)" \
-  "sudo pacman -S ffmpeg" "winget install Gyan.FFmpeg" \
-  "https://ffmpeg.org/download.html" "decode test, remux, re-encode (all media)"
-
-check required core ffprobe  "ffprobe -version" \
-  "brew install ffmpeg" "sudo apt-get install -y ffmpeg" "sudo dnf install -y ffmpeg (RPM Fusion)" \
-  "sudo pacman -S ffmpeg" "winget install Gyan.FFmpeg" \
-  "https://ffmpeg.org/download.html" "stream/container inspection (ships with ffmpeg)"
-
-check recommended core exiftool "exiftool -ver" \
-  "brew install exiftool" "sudo apt-get install -y libimage-exiftool-perl" "sudo dnf install -y perl-Image-ExifTool" \
-  "sudo pacman -S perl-image-exiftool" "winget install OliverBetz.ExifTool" \
-  "https://exiftool.org/" "read/copy metadata (dates, GPS, camera) before/after repair"
-
-check optional core mediainfo "mediainfo --Version | tail -n1" \
-  "brew install media-info" "sudo apt-get install -y mediainfo" "sudo dnf install -y mediainfo" \
-  "sudo pacman -S mediainfo" "winget install MediaArea.MediaInfo" \
-  "https://mediaarea.net/en/MediaInfo" "second opinion on container/codec details"
-
-check optional video untrunc "untrunc -V" \
-  "build from source: git clone https://github.com/anthwlock/untrunc && cd untrunc && CPPFLAGS=-I/opt/homebrew/include LDFLAGS=-L/opt/homebrew/lib make" \
-  "sudo apt-get install -y untrunc  (or build from source)" "build from source (see URL)" \
-  "yay -S untrunc-git (AUR)" "download release zip from GitHub (see URL)" \
-  "https://github.com/anthwlock/untrunc" "MP4/MOV with missing 'moov' index (interrupted recording)"
-
-check optional image jpeginfo "jpeginfo --version" \
-  "brew install jpeginfo" "sudo apt-get install -y jpeginfo" "sudo dnf install -y jpeginfo" \
-  "sudo pacman -S jpeginfo" "use WSL: sudo apt-get install -y jpeginfo" \
-  "https://github.com/tjko/jpeginfo" "JPEG integrity check (NEVER use its -d/--delete flag)"
-
-check optional image pngcheck "pngcheck -h 2>&1 | head -n1" \
-  "brew install pngcheck" "sudo apt-get install -y pngcheck" "sudo dnf install -y pngcheck" \
-  "sudo pacman -S pngcheck" "download from source URL" \
-  "http://www.libpng.org/pub/png/apps/pngcheck.html" "PNG chunk/CRC integrity check"
-
-check optional recovery photorec "photorec /version | grep -i photorec" \
-  "brew install testdisk" "sudo apt-get install -y testdisk" "sudo dnf install -y testdisk" \
-  "sudo pacman -S testdisk" "winget install CGSecurity.TestDisk" \
-  "https://www.cgsecurity.org/wiki/PhotoRec" "carve photos/videos from a card or disk image (read-only on source)"
-
-check optional recovery ddrescue "ddrescue --version" \
-  "brew install ddrescue" "sudo apt-get install -y gddrescue" "sudo dnf install -y ddrescue" \
-  "sudo pacman -S ddrescue" "use WSL: sudo apt-get install -y gddrescue" \
-  "https://www.gnu.org/software/ddrescue/" "image a failing card/disk before anything else"
-
-if [ "$os" = "Darwin" ]; then
-  check optional core swift "swift --version 2>&1 | head -n1" \
-    "xcode-select --install" "-" "-" "-" "-" \
-    "https://developer.apple.com/xcode/resources/" "diagnose.py --apple (asks AVFoundation if QuickTime/Photos can play it)"
+uniq_words() { printf '%s\n' "$@" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' '; }
+cmd_req=""; cmd_all=""
+if [ ${#pkgs_req[@]} -gt 0 ]; then cmd_req="$(install_prefix "$pm") $(uniq_words "${pkgs_req[@]}")"; fi
+if [ ${#pkgs_req[@]} -gt 0 ] || [ ${#pkgs_opt[@]} -gt 0 ]; then
+  cmd_all="$(install_prefix "$pm") $(uniq_words "${pkgs_req[@]:-}" "${pkgs_opt[@]:-}")"
 fi
+pre=""
+case "$pm" in
+  brew-missing) pre='/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"   # Homebrew (https://brew.sh), then re-run this check' ;;
+  dnf) printf '%s\n' "${pkgs_req[@]:-}" "${pkgs_opt[@]:-}" | grep -q '^ffmpeg$' && \
+       pre="${SUDO}dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-\$(rpm -E %fedora).noarch.rpm   # RPM Fusion: full ffmpeg (Fedora's ffmpeg-free lacks libx264)" ;;
+  zypper) printf '%s\n' "${pkgs_req[@]:-}" "${pkgs_opt[@]:-}" | grep -q '^ffmpeg' && \
+       pre="# openSUSE: add the Packman repository for a full ffmpeg (https://en.opensuse.org/Additional_package_repositories#Packman)" ;;
+  none) pre="# no supported package manager found - install the tools from the URLs listed (Windows: use WSL Ubuntu)" ;;
+esac
 
-echo
-if [ $missing_required -eq 1 ]; then
-  echo "RESULT: REQUIRED missing: ${missing_req[*]} - show the install line(s) above and ask the user before installing."
-else
-  echo "RESULT: required tools ok."
-fi
-if [ ${#missing_opt[@]} -gt 0 ]; then
-  echo "        optional/recommended missing: ${missing_opt[*]} - install only if the chosen playbook needs it, after asking."
-fi
-exit $missing_required
+json_escape() { python3 -c 'import json,sys;print(json.dumps(sys.stdin.read().rstrip("\n")))' 2>/dev/null || printf '"%s"' "$(cat | sed 's/"/\\"/g')"; }
+
+case "$mode" in
+  json)
+    printf '{"os":"%s","distro":"%s","package_manager":"%s","required_ok":%s,"tools":[' "$os" "$distro" "$pm" "$([ $failed_req -eq 0 ] && echo true || echo false)"
+    first=1
+    for r in "${rows[@]}"; do
+      IFS='|' read -r n l s p v u <<<"$r"
+      [ $first -eq 0 ] && printf ','
+      first=0
+      printf '{"name":"%s","level":"%s","status":"%s","purpose":%s,"version":%s,"url":"%s"}' "$n" "$l" "$s" "$(printf '%s' "$p" | json_escape)" "$(printf '%s' "$v" | json_escape)" "$u"
+    done
+    printf '],"prerequisite_step":%s,"install_required":%s,"install_all":%s,"notes":%s}\n' \
+      "$(printf '%s' "$pre" | json_escape)" "$(printf '%s' "$cmd_req" | json_escape)" "$(printf '%s' "$cmd_all" | json_escape)" \
+      "$(printf '%s\n' "${notes[@]:-}" | json_escape)"
+    ;;
+  print)
+    [ -n "$pre" ] && echo "$pre"
+    if [ $all -eq 1 ]; then echo "${cmd_all:-# nothing to install}"; else echo "${cmd_req:-# required tools already installed}"; fi
+    ;;
+  install)
+    cmd="$cmd_req"; [ $all -eq 1 ] && cmd="$cmd_all"
+    if [ -z "$cmd" ]; then echo "nothing to install"; exit $failed_req; fi
+    [ -n "$pre" ] && { echo "first: $pre"; echo "(run that step yourself, then re-run this script)"; [ "$pm" = brew-missing ] || [ "$pm" = none ] && exit 1; }
+    echo "will run: $cmd"
+    if [ $yes -eq 0 ]; then
+      printf "proceed? [y/N] "; read -r ans
+      case "$ans" in y|Y|yes|s|S|sim) ;; *) echo "cancelled"; exit 1 ;; esac
+    fi
+    if [ "$pm" = "apt" ]; then ${SUDO}apt-get update -qq || true; fi
+    # shellcheck disable=SC2086
+    eval "$cmd" && exec bash "$0"
+    ;;
+  *)
+    echo "prerequisites for $(basename "$(dirname "$HERE")")  (os=$os${distro:+, $distro}, package manager=$pm)"
+    echo
+    for r in "${rows[@]}"; do
+      IFS='|' read -r n l s p v u <<<"$r"
+      if [ "$s" = ok ]; then printf "  [ok]      %-12s %-11s %s\n" "$n" "$l" "$v"
+      else printf "  [MISSING] %-12s %-11s %s\n" "$n" "$l" "$p"; fi
+    done
+    echo
+    for n in "${notes[@]:-}"; do [ -n "$n" ] && echo "  note: $n"; done
+    if [ $failed_req -eq 1 ]; then
+      echo "RESULT: required missing: ${missing_req[*]}"
+    else
+      echo "RESULT: required tools ok."
+    fi
+    [ ${#missing_opt[@]} -gt 0 ] && echo "        optional missing: ${missing_opt[*]} (only needed by some steps)"
+    if [ -n "$cmd_req$cmd_all$pre" ]; then
+      echo
+      echo "To fix (show this to the user and ask before running):"
+      [ -n "$pre" ] && echo "  $pre"
+      [ -n "$cmd_req" ] && echo "  required:  $cmd_req"
+      [ -n "$cmd_all" ] && [ "$cmd_all" != "$cmd_req" ] && echo "  + optional: $cmd_all"
+      echo "  or: bash $0 --install [--all]"
+    fi
+    ;;
+esac
+exit $failed_req
