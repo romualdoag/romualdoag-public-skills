@@ -1,0 +1,7 @@
+{
+  "name": "media-organize",
+  "version": "0.1.0",
+  "description": "Rename and file photos/videos by local capture date (YYYY-MM-DD_HHMMSS, _0001 on same-second collisions, year folders), keeping sidecars and Live Photos together, validating and recovering wrong dates. Plan, apply, undo; never overwrites.",
+  "license": "MIT",
+  "keywords": ["photos", "exif", "rename", "organize", "google-takeout", "apple-photos", "exiftool"]
+}

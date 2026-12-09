@@ -14,6 +14,7 @@ CLI e qualquer cliente compatível com
 | Plugin | O que faz | Status |
 |---|---|---|
 | [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 0.1.0 - testes 17/17 |
+| [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 0.1.0 - testes 46/46 |
 
 ## Instalação
 

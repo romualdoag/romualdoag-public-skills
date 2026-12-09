@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""End-to-end tests for media-organize with SYNTHETIC files only.
+
+Usage: python3 -I tests/run_tests.py [WORKDIR]
+Builds a fake library (ffmpeg test patterns + exiftool-written metadata),
+runs scan.py, checks every planned name, then apply/undo in copy and move mode.
+"""
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "skills", "media-organize", "scripts")
+FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
+TZ = "America/Sao_Paulo"
+
+
+def sh(cmd, ok=True):
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if ok and p.returncode != 0:
+        raise RuntimeError(" ".join(cmd) + "\n" + p.stderr + p.stdout)
+    return p
+
+
+def jpg(path, color="red"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    sh(FF + ["-f", "lavfi", "-i", f"color={color}:size=64x48", "-frames:v", "1", path])
+
+
+def vid(path, size="320x240"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    sh(FF + ["-f", "lavfi", "-i", f"testsrc2=size={size}:duration=1", "-c:v", "libx264",
+             "-pix_fmt", "yuv420p", path])
+
+
+def exif(path, *tags):
+    sh(["exiftool", "-q", "-overwrite_original", *tags, path])
+
+
+def xmp_sidecar(path, iso):
+    open(path, "w").write(
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<rdf:Description rdf:about="" xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/">'
+        f'<photoshop:DateCreated>{iso}</photoshop:DateCreated></rdf:Description></rdf:RDF></x:xmpmeta>')
+
+
+def build(lib):
+    # 1-2: burst, same second, sub-seconds decide the order (named reversed on purpose)
+    jpg(f"{lib}/cam/B.jpg", "blue"); exif(f"{lib}/cam/B.jpg", "-DateTimeOriginal=2020:01:02 10:00:00", "-SubSecTimeOriginal=50")
+    jpg(f"{lib}/cam/A.jpg", "green"); exif(f"{lib}/cam/A.jpg", "-DateTimeOriginal=2020:01:02 10:00:00", "-SubSecTimeOriginal=20")
+    # 3: unique second, no suffix; extension normalised to lower case
+    jpg(f"{lib}/cam/C.JPG"); exif(f"{lib}/cam/C.JPG", "-DateTimeOriginal=2020:01:02 10:00:05")
+    # 4: Apple Photos export - XMP sidecar wins over EXIF, sidecar travels
+    jpg(f"{lib}/export/IMG_0001.JPG"); exif(f"{lib}/export/IMG_0001.JPG", "-DateTimeOriginal=2019:05:05 05:05:05")
+    xmp_sidecar(f"{lib}/export/IMG_0001.xmp", "2019-05-06T07:08:09-03:00")
+    # 5: Live Photo by stem: still + MOV share one name
+    jpg(f"{lib}/live/IMG_0100.JPG"); exif(f"{lib}/live/IMG_0100.JPG", "-DateTimeOriginal=2021:03:04 12:00:00")
+    vid(f"{lib}/live/IMG_0100.MOV")
+    # 6: video with QuickTime CreateDate in UTC; Jan 2009 Sao Paulo had DST (-02:00)
+    vid(f"{lib}/vid/GOPR0001.MP4"); exif(f"{lib}/vid/GOPR0001.MP4", "-QuickTime:CreateDate=2009:01:03 10:04:39")
+    # 7: Google Photos download name is UTC
+    vid(f"{lib}/g/20090105_120000_ABCDEF12.mp4"); exif(f"{lib}/g/20090105_120000_ABCDEF12.mp4", "-QuickTime:CreateDate=2009:01:05 12:00:00")
+    # 8: phone wrote LOCAL time into QuickTime (equals camera filename) - no UTC shift
+    vid(f"{lib}/phone/VID_20140612_101530.mp4"); exif(f"{lib}/phone/VID_20140612_101530.mp4", "-QuickTime:CreateDate=2014:06:12 10:15:30")
+    xmp_sidecar(f"{lib}/phone/VID_20140612_101530.xmp", "2014-06-12T07:15:30-03:00")  # wrong (treated as UTC)
+    # 9: iOS screen recording with Unix time in name vs invented 2007 date -> conflict/review
+    vid(f"{lib}/rec/RPReplay_Final1700000000.mp4", "180x320"); exif(f"{lib}/rec/RPReplay_Final1700000000.mp4", "-QuickTime:CreateDate=2007:10:02 14:00:32", "-QuickTime:HandlerDescription=ISO Media file produced by Google Inc.")
+    # 10: impossible date for a portrait full-HD video -> suspicious/review
+    vid(f"{lib}/old/00000000-1111-2222-3333-444444444444.mp4", "1080x1920"); exif(f"{lib}/old/00000000-1111-2222-3333-444444444444.mp4", "-QuickTime:CreateDate=1972:10:15 15:32:20")
+    # 11: Google Takeout with truncated json name and (1) placement
+    long = "a_very_long_file_name_from_google_photos_takeout"
+    jpg(f"{lib}/takeout/{long}(1).jpg")
+    json.dump({"photoTakenTime": {"timestamp": "1600000000"}},
+              open(f"{lib}/takeout/{long}.jpg.supplemental-met(1).json", "w"))
+    # 12: no date at all -> review
+    jpg(f"{lib}/misc/scan.png")
+    # 13: WhatsApp (date only) -> review unless approved
+    jpg(f"{lib}/wa/IMG-20200315-WA0031.jpg")
+    # 14: same second as an existing bare name in the destination
+    jpg(f"{lib}/cam/D.jpg"); exif(f"{lib}/cam/D.jpg", "-DateTimeOriginal=2018:08:08 08:08:08")
+
+
+def run_scan(lib, dest, out, extra=()):
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", dest, "--out", out,
+            "--tz", TZ, "--min-age", "0", *extra])
+    return json.load(open(f"{out}/plan.json")), p.stdout
+
+
+def tree(d):
+    return sorted(os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) for f in fs)
+
+
+def main():
+    w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
+    os.makedirs(w, exist_ok=True)
+    if os.listdir(w):
+        w = tempfile.mkdtemp(prefix="run-", dir=w)
+    lib, dest = f"{w}/lib", f"{w}/dest"
+    build(lib)
+    os.makedirs(f"{dest}/2018")
+    jpg(f"{dest}/2018/2018-08-08_080808.jpg", "white")  # pre-existing bare name
+    plan, out = run_scan(lib, dest, f"{w}/plan")
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    long = "a_very_long_file_name_from_google_photos_takeout"
+    expect = {
+        "cam/A.jpg": "2020/2020-01-02_100000_0001.jpg",
+        "cam/B.jpg": "2020/2020-01-02_100000_0002.jpg",
+        "cam/C.JPG": "2020/2020-01-02_100005.jpg",
+        "export/IMG_0001.JPG": "2019/2019-05-06_070809.jpg",
+        "export/IMG_0001.xmp": "2019/2019-05-06_070809.xmp",
+        "live/IMG_0100.JPG": "2021/2021-03-04_120000.jpg",
+        "live/IMG_0100.MOV": "2021/2021-03-04_120000.mov",
+        "vid/GOPR0001.MP4": "2009/2009-01-03_080439.mp4",
+        "g/20090105_120000_ABCDEF12.mp4": "2009/2009-01-05_100000.mp4",
+        "phone/VID_20140612_101530.mp4": "2014/2014-06-12_101530.mp4",
+        "phone/VID_20140612_101530.xmp": "2014/2014-06-12_101530.xmp",
+        "rec/RPReplay_Final1700000000.mp4": "_revisar/RPReplay_Final1700000000.mp4",
+        "old/00000000-1111-2222-3333-444444444444.mp4": "_revisar/00000000-1111-2222-3333-444444444444.mp4",
+        f"takeout/{long}(1).jpg": "2020/2020-09-13_092640.jpg",
+        f"takeout/{long}.jpg.supplemental-met(1).json": "2020/2020-09-13_092640.jpg.json",
+        "misc/scan.png": "_revisar/scan.png",
+        "wa/IMG-20200315-WA0031.jpg": "_revisar/IMG-20200315-WA0031.jpg",
+        "cam/D.jpg": "2018/2018-08-08_080808_0002.jpg",
+    }
+    fails = 0
+    for src, want in expect.items():
+        got = m.get(src)
+        ok = got == want
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {src:52s} -> {got}" + ("" if ok else f"   (expected {want})"))
+
+    # overrides: the user approves dates for review items
+    ov = f"{w}/overrides.csv"
+    open(ov, "w").write("path,approved_datetime\n"
+                        f"{lib}/rec/RPReplay_Final1700000000.mp4,2023-11-14 19:13:20\n"
+                        f"{lib}/wa/IMG-20200315-WA0031.jpg,2020-03-15\n")
+    plan2, _ = run_scan(lib, dest, f"{w}/plan2", ["--overrides", ov])
+    m2 = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan2["operations"]}
+    for src, want in {"rec/RPReplay_Final1700000000.mp4": "2023/2023-11-14_191320.mp4",
+                      "wa/IMG-20200315-WA0031.jpg": "2020/2020-03-15_000000.jpg"}.items():
+        ok = m2.get(src) == want
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  override {src:43s} -> {m2.get(src)}")
+
+    # refuse Photos library
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", f"{w}/Photos Library.photoslibrary",
+            "--dest", dest, "--out", f"{w}/p3"], ok=False)
+    ok = p.returncode != 0 and "Photos library" in (p.stderr + p.stdout)
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  refuses to scan inside a .photoslibrary")
+
+    # apply (copy) + undo
+    before_src, before_dest = tree(lib), tree(dest)
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json", "--mode", "copy"])
+    after = tree(dest)
+    ok = tree(lib) == before_src and all(v in after for v in expect.values())
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  apply --mode copy: originals untouched, {len(after)} files in dest")
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json"])
+    ok = "applied: 0 group" in p.stdout
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  apply is idempotent (second run does nothing)")
+    sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/plan/journal.jsonl"])
+    ok = tree(dest) == before_dest and os.path.isdir(dest)
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  undo (copy): destination back to its original state")
+
+    # apply (move) + undo
+    plan3, _ = run_scan(lib, dest, f"{w}/plan3")
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan3/plan.json", "--mode", "move",
+        "--set-file-date"])
+    moved_ok = not os.path.exists(f"{lib}/cam/A.jpg") and os.path.exists(f"{dest}/2020/2020-01-02_100000_0001.jpg")
+    import datetime as dt
+    t = os.stat(f"{dest}/2020/2020-01-02_100000_0001.jpg").st_mtime
+    date_ok = dt.datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M:%S") == "2020-01-02 10:00:00"
+    sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/plan3/journal.jsonl"])
+    ok = moved_ok and date_ok and tree(lib) == before_src and tree(dest) == before_dest
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  apply --mode move (+file date) and undo restore everything")
+
+    # stale plan is refused
+    plan4, _ = run_scan(lib, dest, f"{w}/plan4")
+    with open(f"{lib}/cam/C.JPG", "ab") as f:
+        f.write(b"x")
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan4/plan.json"], ok=False)
+    ok = p.returncode != 0 and "changed since scan" in p.stdout and tree(dest) == before_dest
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  apply refuses a stale plan (source changed)")
+
+    # ---------------- improvement loops (see DEVLOG.md) ----------------
+    lib2, dest2 = f"{w}/lib2", f"{w}/dest2"
+    # L1 Takeout bracket swap + an -edited copy must NOT borrow the original's json date
+    jpg(f"{lib2}/t/image(1).jpg"); json.dump({"photoTakenTime": {"timestamp": "1500000000"}}, open(f"{lib2}/t/image.jpg(1).json", "w"))
+    jpg(f"{lib2}/t/IMG_1234.jpg"); json.dump({"photoTakenTime": {"timestamp": "1400000000"}}, open(f"{lib2}/t/IMG_1234.jpg.supplemental-metadata.json", "w"))
+    jpg(f"{lib2}/t/IMG_1234-edited.jpg")
+    # L2 Dropbox-style name, plain counter name without metadata
+    jpg(f"{lib2}/n/2012-11-02 23.58.26.jpg"); jpg(f"{lib2}/n/IMG_5555.JPG")
+    # L3 camera clock reset (2000-01-01) with GPS time available; 1900 sentinel
+    jpg(f"{lib2}/c/reset.jpg"); exif(f"{lib2}/c/reset.jpg", "-Make=Canon", "-DateTimeOriginal=2000:01:01 00:03:10",
+                                     "-GPSDateStamp=2015:06:01", "-GPSTimeStamp=15:00:00")
+    jpg(f"{lib2}/c/sentinel.jpg"); exif(f"{lib2}/c/sentinel.jpg", "-DateTimeOriginal=1900:01:01 00:00:00")
+    # L4 Pixel milliseconds decide the order inside one second (names sort the other way)
+    jpg(f"{lib2}/p/PXL_20230812_005706900.jpg"); jpg(f"{lib2}/p/PXL_20230812_005706100.jpg")
+    # L5 WhatsApp same day, accepted with --accept-date-only, ordered by WA counter
+    jpg(f"{lib2}/wa/IMG-20200315-WA0031.jpg"); jpg(f"{lib2}/wa/IMG-20200315-WA0002.jpg")
+    # L9 Apple edited render + AAE travel with the original
+    jpg(f"{lib2}/e/IMG_0200.JPG"); exif(f"{lib2}/e/IMG_0200.JPG", "-DateTimeOriginal=2022:02:02 02:02:02")
+    jpg(f"{lib2}/e/IMG_E0200.JPG", "yellow"); open(f"{lib2}/e/IMG_O0200.AAE", "w").write("<plist/>")
+    # L10 osxphotos sidecar IMG_0300.JPG.xmp with xmp:CreateDate without offset
+    jpg(f"{lib2}/o/IMG_0300.JPG")
+    open(f"{lib2}/o/IMG_0300.JPG.xmp", "w").write(
+        '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+        '<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">'
+        '<xmp:CreateDate>2017-07-07T07:07:07</xmp:CreateDate></rdf:Description></rdf:RDF></x:xmpmeta>')
+    # L8 sparse stub (stands in for an iCloud placeholder) must be skipped, never read
+    os.makedirs(f"{lib2}/cloud", exist_ok=True)
+    with open(f"{lib2}/cloud/IMG_9999.HEIC", "wb") as f:
+        f.truncate(5_000_000)
+    planA, _ = run_scan(lib2, dest2, f"{w}/planA", ["--accept-date-only"])
+    mA = {os.path.relpath(o["src"], lib2): os.path.relpath(o["dst"], dest2) for o in planA["operations"]}
+    ign = {os.path.relpath(i["path"], lib2): i["reason"] for i in planA["ignored"]}
+    loops = {
+        "L1 takeout bracket swap": mA.get("t/image(1).jpg") == "2017/2017-07-13_234000.jpg",
+        "L1 bracket-swapped json travels": mA.get("t/image.jpg(1).json") == "2017/2017-07-13_234000.jpg.json",
+        "L1 own json": mA.get("t/IMG_1234.jpg") == "2014/2014-05-13_135320.jpg",
+        "L1 -edited copy does not borrow json": mA.get("t/IMG_1234-edited.jpg") == "_revisar/IMG_1234-edited.jpg",
+        "L2 Dropbox name": mA.get("n/2012-11-02 23.58.26.jpg") == "2012/2012-11-02_235826.jpg",
+        "L2 IMG_5555 is not a date": mA.get("n/IMG_5555.JPG") == "_revisar/IMG_5555.JPG",
+        "L3 clock reset -> GPS time": mA.get("c/reset.jpg") == "2015/2015-06-01_120000.jpg",
+        "L3 1900 sentinel -> review": mA.get("c/sentinel.jpg") == "_revisar/sentinel.jpg",
+        "L4 PXL ms order (100 first)": mA.get("p/PXL_20230812_005706100.jpg") == "2023/2023-08-11_215706_0001.jpg"
+                                       and mA.get("p/PXL_20230812_005706900.jpg") == "2023/2023-08-11_215706_0002.jpg",
+        "L5 WhatsApp by counter": mA.get("wa/IMG-20200315-WA0002.jpg") == "2020/2020-03-15_000000_0001.jpg"
+                                  and mA.get("wa/IMG-20200315-WA0031.jpg") == "2020/2020-03-15_000000_0002.jpg",
+        "L9 edited render": mA.get("e/IMG_E0200.JPG") == "2022/2022-02-02_020202_edit.jpg",
+        "L9 AAE travels": mA.get("e/IMG_O0200.AAE") == "2022/2022-02-02_020202.aae",
+        "L10 osxphotos .JPG.xmp": mA.get("o/IMG_0300.JPG") == "2017/2017-07-07_070707.jpg"
+                                  and mA.get("o/IMG_0300.JPG.xmp") == "2017/2017-07-07_070707.jpg.xmp",
+        "L8 cloud placeholder skipped": "cloud/IMG_9999.HEIC" in ign and "cloud/IMG_9999.HEIC" not in mA,
+    }
+    # L7 mapping.csv, L11 file dates preserved in copy mode
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planA/plan.json"])
+    src_t = os.stat(f"{lib2}/e/IMG_0200.JPG").st_mtime
+    dst_t = os.stat(f"{dest2}/2022/2022-02-02_020202.jpg").st_mtime
+    mp = open(f"{w}/planA/mapping.csv").read()
+    loops["L7 mapping.csv with hashes"] = "IMG_0200.JPG" in mp and len(mp.splitlines()) == len(planA["operations"]) + 1
+    loops["L11 file date preserved"] = abs(src_t - dst_t) < 1
+    # L6 in-place: dest == source, names only change case -> no self-collision, move works
+    lib3 = f"{w}/lib3"
+    jpg(f"{lib3}/2024/2024-01-01_000000.JPG"); exif(f"{lib3}/2024/2024-01-01_000000.JPG", "-DateTimeOriginal=2024:01:01 00:00:00")
+    planB, _ = run_scan(lib3, lib3, f"{w}/planB")
+    opsB = [(os.path.relpath(o["src"], lib3), os.path.relpath(o["dst"], lib3)) for o in planB["operations"]]
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planB/plan.json", "--mode", "move"])
+    loops["L6 in-place case-only rename"] = opsB == [("2024/2024-01-01_000000.JPG", "2024/2024-01-01_000000.jpg")] \
+        and os.listdir(f"{lib3}/2024") == ["2024-01-01_000000.jpg"]
+    # L12 files still arriving (iCloud sync / Takeout extraction) are skipped by default
+    lib4 = f"{w}/lib4"
+    jpg(f"{lib4}/new.jpg"); exif(f"{lib4}/new.jpg", "-DateTimeOriginal=2024:05:05 05:05:05")
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib4, "--dest", f"{w}/d4", "--out", f"{w}/plan4b"])
+    p4 = json.load(open(f"{w}/plan4b/plan.json"))
+    loops["L12 fresh files skipped (--min-age)"] = not p4["operations"] and "still syncing" in p4["ignored"][0]["reason"]
+    # L12 old photo whose sidecar is still arriving: the whole group waits
+    lib5 = f"{w}/lib5"
+    jpg(f"{lib5}/IMG_0500.JPG"); exif(f"{lib5}/IMG_0500.JPG", "-DateTimeOriginal=2011:01:01 01:01:01")
+    os.utime(f"{lib5}/IMG_0500.JPG", (1_300_000_000, 1_300_000_000))
+    xmp_sidecar(f"{lib5}/IMG_0500.xmp", "2012-02-02T02:02:02-03:00")  # fresh
+    sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib5, "--dest", f"{w}/d5", "--out", f"{w}/plan5"])
+    p5 = json.load(open(f"{w}/plan5/plan.json"))
+    loops["L12 group waits for its fresh sidecar"] = not p5["operations"] and len(p5["ignored"]) == 2
+    # L12 Takeout folder with a media file whose json is in another (missing) zip part
+    jpg(f"{lib2}/t/IMG_7777.jpg")
+    _, outA2 = run_scan(lib2, dest2 + "x", f"{w}/planA2")
+    loops["L12 warns about missing Takeout json"] = "extract ALL Takeout zip parts" in outA2
+    for name, ok in loops.items():
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    if not all(loops.values()):
+        for k, v in sorted(mA.items()):
+            print("      ", k, "->", v)
+        print("       ignored:", ign, "\n       in-place ops:", opsB)
+
+    print(f"\n{fails} failure(s)   workdir: {w}")
+    sys.exit(1 if fails else 0)
+
+
+if __name__ == "__main__":
+    main()

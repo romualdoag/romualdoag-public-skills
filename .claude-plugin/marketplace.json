@@ -1,6 +1,8 @@
 {
   "name": "romualdoag-public-skills",
-  "owner": { "name": "romualdoag" },
+  "owner": {
+    "name": "romualdoag"
+  },
   "metadata": {
     "description": "Public, audit-friendly Agent Skills / Claude Code plugins by romualdoag. One plugin per skill."
   },
@@ -9,6 +11,12 @@
       "name": "media-repair",
       "source": "./plugins/media-repair",
       "description": "Diagnose and repair media files that look corrupted (video, photo, audio), locally and without touching the original unless asked.",
+      "category": "productivity"
+    },
+    {
+      "name": "media-organize",
+      "source": "./plugins/media-organize",
+      "description": "Rename and organise photos/videos by capture date, sidecar-aware, with date validation and recovery. Plan, apply, undo.",
       "category": "productivity"
     }
   ]

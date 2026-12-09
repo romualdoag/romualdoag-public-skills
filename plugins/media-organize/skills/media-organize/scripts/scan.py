@@ -1,0 +1,449 @@
+#!/usr/bin/env python3
+"""Plan how to organize a media library by capture date. READ-ONLY.
+
+Usage:
+  python3 -I scan.py SRC [SRC ...] --dest DEST --out PLAN_DIR
+                     [--tz America/Sao_Paulo|local] [--video-local]
+                     [--overrides overrides.csv] [--layout year|keep]
+                     [--accept-date-only] [--min-age MINUTES]
+
+--min-age (default 10): skip files modified in the last N minutes - they may still
+be syncing (iCloud) or extracting (Takeout). Re-run later; finished files are kept.
+--accept-date-only: organise files whose only evidence is a date without time
+(WhatsApp IMG-YYYYMMDD-WAnnnn, "holiday 2019-07-04.jpg") as YYYY-MM-DD_000000,
+ordered by the WhatsApp counter / original name. Default: send them to review.
+
+Writes to PLAN_DIR (never touches SRC or DEST):
+  plan.json    every operation (source -> target) with the date evidence
+  plan.csv     the same, for spreadsheets
+  review.csv   files that need a human decision (suspicious / undated / conflicts)
+  summary.txt  counts per date source, status and target folder
+
+Naming: DEST/YYYY/YYYY-MM-DD_HHMMSS.ext (local capture time). When more than one
+file group falls on the same second, every one of them gets _0001, _0002, ...
+(ordered by sub-second, burst order, original name). A name already present in
+DEST is never reused: an existing bare name counts as the first of its second.
+Sidecars (.xmp/.aae/Takeout .json) and Live Photo / RAW+JPEG pairs travel with
+their main file and share its new name.
+Files whose date is suspicious or unknown go to DEST/_revisar/ with their
+original name (see references/date-recovery.md).
+"""
+import csv
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import sys
+from collections import defaultdict
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import medialib as ml  # noqa: E402
+
+SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
+             "_revisar", "_duplicados"}
+
+
+def parse_args(argv):
+    a = {"src": [], "dest": None, "out": None, "tz": "local", "video_utc": True,
+         "overrides": None, "layout": "year", "date_only": False, "min_age": 10.0}
+    it = iter(argv)
+    for x in it:
+        if x == "--dest":
+            a["dest"] = next(it)
+        elif x == "--out":
+            a["out"] = next(it)
+        elif x == "--tz":
+            a["tz"] = next(it)
+        elif x == "--video-local":
+            a["video_utc"] = False
+        elif x == "--overrides":
+            a["overrides"] = next(it)
+        elif x == "--layout":
+            a["layout"] = next(it)
+        elif x == "--accept-date-only":
+            a["date_only"] = True
+        elif x == "--min-age":
+            a["min_age"] = float(next(it))
+        elif x.startswith("--"):
+            sys.exit(f"unknown option {x}")
+        else:
+            a["src"].append(x)
+    if not a["src"] or not a["dest"] or not a["out"]:
+        print(__doc__)
+        sys.exit(2)
+    return a
+
+
+SF_DATALESS = 0x40000000  # macOS: iCloud Drive / File Provider placeholder not downloaded
+
+
+def is_placeholder(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if getattr(st, "st_flags", 0) & SF_DATALESS:
+        return True
+    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0  # sparse cloud stub
+
+
+def walk(roots):
+    for root in roots:
+        root = os.path.abspath(root)
+        if ".photoslibrary" in root:
+            sys.exit(f"refusing to scan inside a Photos library: {root} "
+                     "(export the originals first, see SKILL.md)")
+        for d, dirs, files in os.walk(root):
+            dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")
+                             and not x.endswith(".photoslibrary"))
+            for f in sorted(files):
+                if f.startswith(".") or f.startswith("._"):
+                    continue
+                yield root, os.path.join(d, f)
+
+
+def ext_of(p):
+    return os.path.splitext(p)[1].lower().lstrip(".")
+
+
+def build_groups(files):
+    """Group media with sidecars, Live Photo videos and RAW/JPEG siblings."""
+    by_dir = defaultdict(list)
+    for root, p in files:
+        by_dir[os.path.dirname(p)].append((root, p))
+    groups, others = [], []
+    for d, items in by_dir.items():
+        names = [os.path.basename(p) for _, p in items]
+        media = [(r, p) for r, p in items if ext_of(p) in ml.MEDIA_EXT]
+        side = {os.path.basename(p): (r, p) for r, p in items if ext_of(p) in ml.SIDECAR_EXT}
+        used_side = set()
+        stem_map = defaultdict(list)
+        for r, p in media:
+            stem_map[ml.nfc(os.path.splitext(os.path.basename(p))[0]).lower()].append((r, p))
+        for stem, members in stem_map.items():
+            # image first (Live Photo still / JPEG of RAW), then RAW, then video
+            members.sort(key=lambda rp: (ext_of(rp[1]) in ml.VIDEO_EXT, ext_of(rp[1]) in ml.RAW_EXT,
+                                         rp[1]))
+            g = {"dir": d, "root": members[0][0], "main": members[0][1],
+                 "members": [p for _, p in members], "sidecars": [], "takeout": None}
+            for _, p in members:
+                b = os.path.basename(p)
+                st = os.path.splitext(b)[0]
+                ost = re.sub(r"^IMG_(\d+)$", r"IMG_O\1", st)
+                for cand in (f"{st}.xmp", f"{b}.xmp", f"{st}.XMP", f"{b}.XMP", f"{st}.aae",
+                             f"{st}.AAE", f"{ost}.AAE", f"{ost}.aae"):
+                    if cand in side and cand not in used_side:
+                        g["sidecars"].append(side[cand][1])
+                        used_side.add(cand)
+                tj = ml.takeout_json_for(p, names)
+                if tj and tj not in used_side and g["takeout"] is None:
+                    g["takeout"] = os.path.join(d, tj)
+                    used_side.add(tj)
+            groups.append(g)
+        # Apple edited renders IMG_E1234.JPG travel with IMG_1234 as "<name>_edit"
+        by_stem = {os.path.splitext(os.path.basename(g["main"]))[0].lower(): g for g in groups
+                   if g["dir"] == d}
+        for g in [g for g in groups if g["dir"] == d]:
+            st = os.path.splitext(os.path.basename(g["main"]))[0]
+            m = re.match(r"^IMG_E(\d+)$", st, re.I)
+            if m and f"img_{m.group(1)}" in by_stem and by_stem[f"img_{m.group(1)}"] is not g:
+                orig = by_stem[f"img_{m.group(1)}"]
+                orig.setdefault("edited", []).extend(g["members"])
+                orig["sidecars"] += g["sidecars"]
+                g["merged_into"] = orig
+        groups[:] = [g for g in groups if "merged_into" not in g]
+        for name, (r, p) in side.items():
+            if name not in used_side:
+                others.append((r, p, "orphan sidecar"))
+        for r, p in items:
+            e = ext_of(p)
+            if e not in ml.MEDIA_EXT and e not in ml.SIDECAR_EXT:
+                others.append((r, p, "not media"))
+    return groups, others
+
+
+def link_live_photos(groups, meta):
+    """Merge a still and a video that share Apple ContentIdentifier (different stems)."""
+    by_cid = defaultdict(list)
+    for g in groups:
+        for p in g["members"]:
+            cid = ml.tag(meta.get(p, {}), "ContentIdentifier", "MediaGroupUUID")
+            if cid:
+                by_cid[(g["dir"], str(cid))].append(g)
+    merged = set()
+    for key, gs in by_cid.items():
+        gs = [g for g in {id(x): x for x in gs}.values()]
+        if len(gs) < 2:
+            continue
+        gs.sort(key=lambda g: ext_of(g["main"]) in ml.VIDEO_EXT)
+        head = gs[0]
+        for g in gs[1:]:
+            if id(g) in merged:
+                continue
+            head["members"] += g["members"]
+            head["sidecars"] += g["sidecars"]
+            head["takeout"] = head["takeout"] or g["takeout"]
+            merged.add(id(g))
+    return [g for g in groups if id(g) not in merged]
+
+
+def load_overrides(path):
+    out = {}
+    if not path:
+        return out
+    with open(path, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            p = os.path.abspath(row.get("path", ""))
+            val = (row.get("approved_datetime") or row.get("datetime") or "").strip()
+            if p and val:
+                r = ml.parse_dt(val.replace("T", " ") if len(val) > 10 else val + " 00:00:00")
+                if r:
+                    out[p] = r[0]
+    return out
+
+
+def name_counter(path):
+    """Numeric counter in the original name: IMG_1234 -> 1234, WA0007 -> 7, PXL ms."""
+    stem = os.path.splitext(os.path.basename(path))[0]
+    fn = ml.date_from_filename(path)
+    if fn and fn[4]:
+        return int(fn[4])
+    m = re.search(r"(\d+)(?!.*\d)", stem)
+    return int(m.group(1)) if m and len(m.group(1)) <= 6 else 0
+
+
+def order_key(g):
+    sub = str(g["date"]["subsec"] or "")
+    if not sub:
+        fn = ml.date_from_filename(g["main"])
+        if fn and fn[4] and fn[1]:  # PXL_..._005706479 -> milliseconds
+            sub = fn[4]
+    return (sub.ljust(6, "0"), str(g["burst"]), float(g["runtime"] or 0), name_counter(g["main"]),
+            os.path.basename(g["main"]).lower(), hashlib.sha1(g["main"].encode()).hexdigest())
+
+
+def existing_index(dest_dir, sources=frozenset()):
+    """Names already in a destination folder: base -> max sequence (0 = bare name).
+    Files that are themselves being organised in this run do not count."""
+    idx = {}
+    if not os.path.isdir(dest_dir):
+        return idx
+    for f in os.listdir(dest_dir):
+        if os.path.join(dest_dir, f).lower() in sources:
+            continue
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}_\d{6})(?:_(\d{4}))?\.", f)
+        if m:
+            b = m.group(1).lower()
+            idx[b] = max(idx.get(b, -1), int(m.group(2) or 0))
+    return idx
+
+
+def main():
+    a = parse_args(sys.argv[1:])
+    tz = ml.tzinfo(a["tz"])
+    dest = os.path.abspath(a["dest"])
+    out = os.path.abspath(a["out"])
+    for s in a["src"]:
+        if os.path.commonpath([os.path.abspath(s), out]) == os.path.abspath(s):
+            sys.exit("--out must be outside the source folders")
+    os.makedirs(out, exist_ok=True)
+
+    files, placeholders, fresh = [], [], []
+    now = dt.datetime.now().timestamp()
+    for root, p in walk(a["src"]):
+        if is_placeholder(p):
+            placeholders.append((root, p))
+        elif a["min_age"] and now - os.stat(p).st_mtime < a["min_age"] * 60:
+            fresh.append((root, p))
+        else:
+            files.append((root, p))
+    groups, others = build_groups(files + fresh)
+    fresh_set = {p for _, p in fresh}
+    waiting = [g for g in groups if fresh_set & set(g["members"] + g["sidecars"]
+                                                    + ([g["takeout"]] if g["takeout"] else []))]
+    groups = [g for g in groups if g not in waiting]
+    others = [o for o in others if o[1] not in fresh_set]
+    fresh = [(g["root"], p) for g in waiting for p in g["members"] + g["sidecars"]
+             + ([g["takeout"]] if g["takeout"] else [])] + \
+        [(r, p) for r, p in fresh if not any(p in g["members"] + g["sidecars"] for g in waiting)
+         and p not in {g["takeout"] for g in waiting}]
+    others += [(r, p, "cloud placeholder not downloaded - download it first (reading would "
+                      "trigger the download)") for r, p in placeholders]
+    others += [(r, p, f"modified less than {a['min_age']:g} min ago (or part of a group that "
+                      "is) - still syncing/extracting? re-run later") for r, p in fresh]
+    paths = [p for g in groups for p in g["members"]] + \
+            [s for g in groups for s in g["sidecars"] if s.lower().endswith(".xmp")]
+    print(f"reading metadata of {len(paths)} files with exiftool ...", file=sys.stderr)
+    meta = ml.exiftool_json(paths)
+    groups = link_live_photos(groups, meta)
+    overrides = load_overrides(a["overrides"])
+
+    planned = []
+    for g in groups:
+        m = meta.get(os.path.abspath(g["main"]), {})
+        xmp = next((s for s in g["sidecars"] if s.lower().endswith(".xmp")), None)
+        smeta = meta.get(os.path.abspath(xmp), {}) if xmp else {}
+        tko = ml.read_takeout_time(g["takeout"]) if g["takeout"] else None
+        info = ml.resolve_date(g["main"], m, smeta, tko, tz, a["video_utc"])
+        if os.path.abspath(g["main"]) in overrides:
+            info.update({"datetime": overrides[os.path.abspath(g["main"])], "subsec": "",
+                         "source": "user override", "confidence": "high", "status": "ok"})
+        g["date"] = info
+        g["burst"] = ml.tag(m, "BurstUUID") or ""
+        g["runtime"] = ml.tag(m, "RunTimeValue") or 0
+        planned.append(g)
+
+    # ---- names -----------------------------------------------------------------
+    buckets = defaultdict(list)
+    review = []
+    for g in planned:
+        d = g["date"]
+        date_only_ok = a["date_only"] and d["status"] == "low-confidence" and d["datetime"] \
+            and not any(f.startswith(("conflict", "uncorroborated")) for f in d["flags"])
+        if (d["status"] == "ok" or date_only_ok) and d["datetime"]:
+            folder = os.path.join(dest, d["datetime"].strftime("%Y")) if a["layout"] == "year" \
+                else os.path.join(dest, os.path.relpath(g["dir"], g["root"]))
+            base = d["datetime"].strftime("%Y-%m-%d_%H%M%S")
+            buckets[(folder, base.lower())].append(g)
+            g["folder"], g["base"] = folder, base
+        else:
+            g["folder"], g["base"] = os.path.join(dest, "_revisar"), None
+            review.append(g)
+
+    ex_cache = {}
+    src_set = frozenset(p.lower() for _, p in files)
+    for (folder, base_l), gs in buckets.items():
+        if folder not in ex_cache:
+            ex_cache[folder] = existing_index(folder, src_set)
+        existing = ex_cache[folder].get(base_l)  # None / 0 (bare) / n
+        gs.sort(key=order_key)
+        if existing is None and len(gs) == 1:
+            gs[0]["final"] = gs[0]["base"]
+            continue
+        start = 1 if existing is None else max(existing, 1) + 1
+        for i, g in enumerate(gs):
+            g["final"] = f"{g['base']}_{start + i:04d}"
+
+    # ---- operations -------------------------------------------------------------
+    ops, taken = [], set()
+
+    def occupied(t, src):
+        if not os.path.lexists(t):
+            return False
+        try:  # the file itself (in-place run, maybe only the case changes)
+            return not os.path.samefile(t, src)
+        except OSError:
+            return True
+
+    def target(folder, name, src=""):
+        t = os.path.join(folder, name)
+        key = t.lower()
+        n = 1
+        while key in taken or occupied(t, src):
+            stem, e = os.path.splitext(name)
+            t = os.path.join(folder, f"{stem} ({n}){e}")
+            key = t.lower()
+            n += 1
+        taken.add(key)
+        return t
+
+    for g in planned:
+        d = g["date"]
+        for p in g["members"]:
+            e = ext_of(p)
+            name = f"{g['final']}.{e}" if g.get("final") else os.path.basename(p)
+            ops.append({"group": g["main"], "role": "main" if p == g["main"] else "pair",
+                        "src": p, "dst": target(g["folder"], name, p)})
+        for p in g.get("edited", []):
+            e = ext_of(p)
+            name = f"{g['final']}_edit.{e}" if g.get("final") else os.path.basename(p)
+            ops.append({"group": g["main"], "role": "edited", "src": p,
+                        "dst": target(g["folder"], name, p)})
+        for s in g["sidecars"]:
+            b = os.path.basename(s)
+            if g.get("final"):
+                stem = os.path.splitext(os.path.basename(g["main"]))[0]
+                m_e = re.match(r"^IMG_[EO](\d+)(\..*)$", b, re.I)
+                if m_e and stem.lower() == f"img_{m_e.group(1)}":
+                    rest = ("_edit" if b[4].upper() == "E" else "") + m_e.group(2)
+                    stem = None
+                rest = rest if stem is None else (b[len(stem):] if b.lower().startswith(stem.lower())
+                                                  else os.path.splitext(b)[1])
+                rest = rest.lower() if rest.count(".") == 1 else \
+                    "." + ".".join(x.lower() for x in rest.split(".")[1:])
+                name = g["final"] + rest
+            else:
+                name = b
+            ops.append({"group": g["main"], "role": "sidecar", "src": s,
+                        "dst": target(g["folder"], name, p)})
+        if g["takeout"]:
+            name = (g["final"] + "." + ext_of(g["main"]) + ".json") if g.get("final") \
+                else os.path.basename(g["takeout"])
+            ops.append({"group": g["main"], "role": "takeout-json", "src": g["takeout"],
+                        "dst": target(g["folder"], name, p)})
+    ops = [op for op in ops if op["src"] != op["dst"]]
+    for op in ops:
+        st = os.stat(op["src"])
+        op["size"], op["mtime"] = st.st_size, st.st_mtime
+
+    gi = {g["main"]: g for g in planned}
+    plan = {"created": dt.datetime.now().isoformat(timespec="seconds"), "dest": dest,
+            "sources": [os.path.abspath(s) for s in a["src"]], "tz": a["tz"],
+            "video_utc": a["video_utc"], "operations": ops,
+            "groups": [{"main": g["main"], "members": g["members"], "sidecars": g["sidecars"],
+                        "takeout": g["takeout"], "final": g.get("final"),
+                        "date": {**g["date"], "datetime": g["date"]["datetime"].isoformat(sep=" ")
+                                 if g["date"]["datetime"] else None}} for g in planned],
+            "ignored": [{"path": p, "reason": r} for _, p, r in others]}
+    with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as f:
+        json.dump(plan, f, indent=1, ensure_ascii=False)
+    with open(os.path.join(out, "plan.csv"), "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["src", "dst", "role", "date", "source", "confidence", "status", "flags"])
+        for op in ops:
+            d = gi[op["group"]]["date"]
+            w.writerow([op["src"], op["dst"], op["role"],
+                        d["datetime"].isoformat(sep=" ") if d["datetime"] else "", d["source"],
+                        d["confidence"], d["status"], " | ".join(d["flags"])])
+    with open(os.path.join(out, "review.csv"), "w", newline="", encoding="utf-8") as f:
+        w = csv.writer(f)
+        w.writerow(["path", "status", "best_guess", "best_source", "flags", "candidates",
+                    "floor_year", "approved_datetime"])
+        for g in review + [g for g in planned if g not in review and g["date"]["flags"]]:
+            d = g["date"]
+            cands = "; ".join(f"{c['source']}={c['datetime']}" + (f" [{c['rejected']}]"
+                                                                   if c.get("rejected") else "")
+                              for c in d["candidates"])
+            best = next((c for c in d["candidates"]), None)
+            w.writerow([g["main"], d["status"], best["datetime"] if best else "",
+                        best["source"] if best else "", " | ".join(d["flags"]), cands,
+                        d["floor_year"] or "", ""])
+
+    takeout_dirs = {g["dir"] for g in planned if g["takeout"]}
+    no_json = [g["main"] for g in planned if g["dir"] in takeout_dirs and not g["takeout"]]
+    # ---- summary -------------------------------------------------------------------
+    from collections import Counter
+    src_c = Counter(g["date"]["source"] or "-" for g in planned)
+    st_c = Counter(g["date"]["status"] for g in planned)
+    seq = sum(1 for g in planned if g.get("final") and re.search(r"_\d{4}$", g["final"]))
+    years = Counter(os.path.basename(g["folder"]) for g in planned)
+    lines = [f"files scanned: {len(files)}   groups (photo/video + sidecars): {len(planned)}",
+             f"operations: {len(ops)}   ignored: {len(others)}",
+             "status: " + ", ".join(f"{k}={v}" for k, v in st_c.most_common()),
+             "date source: " + ", ".join(f"{k}={v}" for k, v in src_c.most_common()),
+             f"groups with sequence suffix (same second): {seq}",
+             "target folders: " + ", ".join(f"{k}={v}" for k, v in sorted(years.items())),
+             f"review needed: {len(review)} (see review.csv)",
+             f"skipped: {len(placeholders)} cloud placeholder(s), {len(fresh)} still changing"]
+    if no_json:
+        lines.append(f"WARNING: {len(no_json)} file(s) in Google Takeout folders have no .json - "
+                     "extract ALL Takeout zip parts into the same folder before organising "
+                     f"(e.g. {os.path.basename(no_json[0])})")
+    open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    print("\n".join(lines))
+    print(f"\nplan written to {out}/ (plan.json, plan.csv, review.csv, summary.txt)")
+
+
+if __name__ == "__main__":
+    main()

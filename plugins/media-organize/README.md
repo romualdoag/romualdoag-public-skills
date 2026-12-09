@@ -1,0 +1,68 @@
+# media-organize - renomear e organizar fotos/vídeos por data
+
+Skill portável (Agent Skills / `SKILL.md`) que organiza bibliotecas em
+`DESTINO/AAAA/AAAA-MM-DD_HHMMSS.ext` pela **hora local da captura**, mantendo
+juntos `.xmp`/`.aae`/`.json` do Takeout, Live Photos e RAW+JPEG - e que
+**desconfia de datas** em vez de copiá-las cegamente.
+
+> English: organises photo/video libraries by local capture time with collision-safe
+> `_0001` suffixes, sidecar-aware, with date validation/recovery. Plan -> apply -> undo.
+
+## Exemplo
+
+```
+Fotos/Lisboa, 3 de junho de 2015/IMG_1456.JPG   ->  2015/2015-06-03_093032.jpg
+                                IMG_1456.xmp   ->  2015/2015-06-03_093032.xmp
+cam/A.jpg (10:00:00.20)                                      ->  2020/2020-01-02_100000_0001.jpg
+cam/B.jpg (10:00:00.50)                                      ->  2020/2020-01-02_100000_0002.jpg
+VID_20140612_101530.mp4 (XMP 3 h errado)                     ->  2014/2014-06-12_101530.mp4  (corrigido por consenso)
+0000-uuid.mp4 (vídeo vertical "de 1972")                       ->  _revisar/0000-uuid.mp4
+```
+
+## Como funciona
+
+```
+scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrides.csv
+        -> apply.py (copy|move, journal + mapping.csv) -> undo.py
+```
+
+- **Datas:** XMP do Fotos > JSON do Takeout > EXIF > chaves Apple > QuickTime
+  (UTC->local, ou local quando bate com o nome) > nome do arquivo (fuso por
+  padrão) > GPS > pasta. Tabela em [date-sources.md](skills/media-organize/references/date-sources.md).
+- **Datas rejeitadas:** sentinelas (1970, 1904…), futuro, relógio resetado,
+  impossíveis para o formato. **Conflitos** (>1 dia ou horas exatas de fuso)
+  e datas "sem corroboração" vão para revisão.
+- **Recuperação:** cópias do mesmo conteúdo em outras bibliotecas, OCR de data
+  impressa, nome, vizinhos, folha de miniaturas. Nada é aplicado sem aprovação.
+- **Sequência** `_0001…` só quando há mais de um arquivo no mesmo segundo,
+  ordenada por fração de segundo, rajada, contador do nome.
+- **Bibliotecas vivas:** pula arquivos (e grupos) alterados nos últimos 10 min
+  e placeholders do iCloud; rodadas incrementais.
+
+## Pré-requisitos
+
+`bash skills/media-organize/scripts/check_prereqs.sh` - python3 3.9+ e exiftool
+(obrigatórios), ffmpeg/ffprobe (recuperação), ffmpeg com OCR opcional
+(`brew install ffmpeg-full`). Nunca instala nada sozinho.
+
+## Instalação
+
+Pelo instalador do repositório: `./install.sh --agent all --skill media-organize`
+ou, no Claude Code, `/plugin install media-organize@romualdoag-public-skills`.
+
+## Testes
+
+```bash
+python3 -I plugins/media-organize/tests/run_tests.py
+```
+Biblioteca sintética (ffmpeg + exiftool) com 18 casos de nomeação, overrides,
+recusa da fototeca, apply/undo (copy e move), plano desatualizado e 12 ciclos
+de melhoria ([DEVLOG.md](DEVLOG.md)) confrontados com GooglePhotosTakeoutHelper,
+ExifTool, sortphotos, wa-date-restore, osxphotos, Phockup, photo-archive-kit e
+outros. Nenhuma mídia pessoal é usada ou versionada.
+
+## Segurança
+
+Sem hooks, sem MCP, sem rede. Scripts em Python stdlib; `scan.py` e
+`recover_dates.py` só leem; `apply.py` nunca sobrescreve, verifica cópias por
+SHA-256 e registra tudo para `undo.py`.
