@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""Plan how to bring a video library to one playable standard. READ-ONLY (no encoding here).
+
+Usage:
+  python3 -I scan.py ROOT [ROOT ...] --out PLAN_DIR
+        [--reference DIR]... [--min-age 10m] [--profile compat|hevc] [--recompress]
+        [--crf N] [--preset slow|slower|veryslow] [--min-saving 0.10]
+        [--output replace|beside] [--backup-dir NAME] [--deinterlace keep|bwdif]
+        [--ac3 aac|copy] [--sdr-copy] [--drop-data-streams] [--extract-bitmap-subs]
+        [--drop-hdr10plus] [--allow-lossy-from-master]
+        [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City]
+
+ffmpeg/ffprobe: --ffmpeg/--ffprobe, else env MEDIA_CONVERT_FFMPEG / MEDIA_CONVERT_FFPROBE,
+else `ffmpeg`/`ffprobe` on PATH.
+--min-age: plain number = minutes, or Ns/Nm/Nh/Nd. Default 10m.
+
+Writes only to PLAN_DIR: plan.json (deterministic: sorted keys, only `created` varies),
+report.csv, review.csv, report.html, summary.txt. The decision table lives in convlib.py
+(SPEC section 1, first match wins); every item carries its rule id and a reason.
+"""
+import argparse
+import csv
+import datetime as dt
+import hashlib
+import html
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import unicodedata
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import convlib as cl  # noqa: E402
+import medialib as ml  # noqa: E402
+
+SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd"}
+STILL_EXT = {"jpg", "jpeg", "jpe", "heic", "heif"}
+SF_DATALESS = 0x40000000  # macOS: iCloud placeholder not downloaded
+PLAN_VERSION = 1
+
+
+def nfc(s):
+    return unicodedata.normalize("NFC", s)
+
+
+def ext_of(p):
+    return os.path.splitext(p)[1].lower().lstrip(".")
+
+
+def parse_age(text):
+    m = re.fullmatch(r"(\d+(?:\.\d+)?)([smhd]?)", str(text).strip().lower())
+    if not m:
+        raise argparse.ArgumentTypeError("bad duration %r (use 10, 30s, 10m, 2h, 1d)" % text)
+    mult = {"s": 1, "m": 60, "": 60, "h": 3600, "d": 86400}[m.group(2)]
+    return float(m.group(1)) * mult
+
+
+def parse_args(argv):
+    ap = argparse.ArgumentParser(description="media-convert scan (read-only)")
+    ap.add_argument("roots", nargs="+")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--reference", action="append", default=[])
+    ap.add_argument("--min-age", type=parse_age, default=600.0)
+    ap.add_argument("--profile", choices=["compat", "hevc"], default="compat")
+    ap.add_argument("--recompress", action="store_true")
+    ap.add_argument("--crf", type=int)
+    ap.add_argument("--preset", choices=["slow", "slower", "veryslow"], default="slow")
+    ap.add_argument("--min-saving", type=float, default=cl.DEFAULT_SETTINGS["min_saving"])
+    ap.add_argument("--output", choices=["replace", "beside"], default=cl.DEFAULT_SETTINGS["output"])
+    ap.add_argument("--backup-dir", default=cl.DEFAULT_SETTINGS["backup_dir"])
+    ap.add_argument("--deinterlace", choices=["keep", "bwdif"], default=cl.DEFAULT_SETTINGS["deinterlace"])
+    ap.add_argument("--ac3", choices=["aac", "copy"], default=cl.DEFAULT_SETTINGS["ac3"])
+    ap.add_argument("--sdr-copy", action="store_true")
+    ap.add_argument("--drop-data-streams", action="store_true")
+    ap.add_argument("--extract-bitmap-subs", action="store_true")
+    ap.add_argument("--drop-hdr10plus", action="store_true")
+    ap.add_argument("--allow-lossy-from-master", action="store_true")
+    ap.add_argument("--ffmpeg")
+    ap.add_argument("--ffprobe")
+    ap.add_argument("--tz", help="reserved for the converter (apply); recorded in the plan")
+    return ap.parse_args(argv)
+
+
+def build_settings(a):
+    st = json.loads(json.dumps(cl.DEFAULT_SETTINGS))
+    st.update({
+        "profile": a.profile, "preset": a.preset, "min_saving": a.min_saving, "output": a.output,
+        "backup_dir": a.backup_dir, "deinterlace": a.deinterlace, "ac3": a.ac3,
+        "recompress": a.recompress, "sdr_copy": a.sdr_copy,
+        "drop_data_streams": a.drop_data_streams, "extract_bitmap_subs": a.extract_bitmap_subs,
+        "drop_hdr10plus": a.drop_hdr10plus, "allow_lossy_from_master": a.allow_lossy_from_master,
+        "min_age_s": a.min_age, "tz": a.tz,
+    })
+    if a.crf is not None:  # --crf N: base CRF of the profile in use; the SD variant stays one lower
+        st["crf_h264"] = a.crf
+        st["crf_h264_sd"] = a.crf - 1
+        st["crf_hevc"] = a.crf
+    return st
+
+
+# --------------------------------------------------------------------------- tools
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                          stdin=subprocess.DEVNULL, **kw)
+
+
+def tool_versions(ffmpeg, ffprobe):
+    def first(cmd, rx):
+        try:
+            m = re.search(rx, run(cmd).stdout)
+            return m.group(1) if m else None
+        except OSError:
+            return None
+    enc = run([ffmpeg, "-hide_banner", "-encoders"]).stdout
+    flt = run([ffmpeg, "-hide_banner", "-filters"]).stdout
+    return {
+        "ffmpeg": first([ffmpeg, "-version"], r"ffmpeg version (\S+)"),
+        "ffprobe": first([ffprobe, "-version"], r"ffprobe version (\S+)"),
+        "exiftool": (run(["exiftool", "-ver"]).stdout.strip() or None),
+        "libx264": " libx264 " in enc,
+        "libx265": " libx265 " in enc,
+        "libvmaf": " libvmaf " in flt,
+        "zscale": " zscale " in flt,
+    }
+
+
+def ffprobe_json(ffprobe, path):
+    p = run([ffprobe, "-v", "error", "-show_format", "-show_streams", "-show_chapters",
+             "-of", "json", path])
+    if p.returncode != 0 or not p.stdout.strip():
+        return None
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        return None
+
+
+def first_frame_side_data(ffprobe, path):
+    p = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-read_intervals", "%+#1",
+             "-show_frames", "-show_entries", "frame=side_data_list", "-of", "json", path])
+    try:
+        frames = json.loads(p.stdout).get("frames", [])
+    except ValueError:
+        return []
+    return (frames[0].get("side_data_list") or []) if frames else []
+
+
+def packet_pts(ffprobe, path):
+    p = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts",
+             "-of", "csv=p=0", path])
+    return cl.parse_pts_csv(p.stdout)
+
+
+def decode_stderr(ffmpeg, path):
+    p = run([ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-xerror", "-i", path,
+             "-map", "0", "-f", "null", "-"])
+    return (p.stderr or "").strip() or ("ffmpeg exited %d" % p.returncode if p.returncode else "")
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# --------------------------------------------------------------------------- walking
+def is_placeholder(st):
+    if st.st_size == 0:
+        return True
+    if getattr(st, "st_flags", 0) & SF_DATALESS:
+        return True
+    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0
+
+
+def walk(roots, backup_name):
+    """Yield (root_idx, root_abs, kind, abs_path); kind is 'file' or 'photoslibrary'.
+    Never follows symlinks; never descends into *.photoslibrary (reported once)."""
+    for i, root in enumerate(roots):
+        root = os.path.abspath(root)
+        comps = root.split(os.sep)
+        if any(c.lower().endswith(".photoslibrary") for c in comps):
+            yield i, root, "photoslibrary", root
+            continue
+        for d, dirs, files in os.walk(root):
+            keep = []
+            for x in sorted(dirs, key=nfc):
+                full = os.path.join(d, x)
+                if x.lower().endswith(".photoslibrary"):
+                    yield i, root, "photoslibrary", full
+                elif x in SKIP_DIRS or x == backup_name or x.startswith(".") or os.path.islink(full):
+                    continue
+                else:
+                    keep.append(x)
+            dirs[:] = keep
+            for f in sorted(files, key=nfc):
+                full = os.path.join(d, f)
+                if f.startswith(".") or os.path.islink(full):
+                    continue
+                if ext_of(f) in ml.VIDEO_EXT:
+                    yield i, root, "file", full
+
+
+def under(path, base):
+    base = os.path.abspath(base)
+    return path == base or path.startswith(base + os.sep)
+
+
+def target_for(abs_src, settings):
+    d, name = os.path.split(abs_src)
+    stem, ext = os.path.splitext(name)
+    if settings["output"] == "replace":
+        return abs_src if ext == ".mp4" else os.path.join(d, stem + ".mp4")
+    return os.path.join(d, stem + (".conv.mp4" if ext.lower() == ".mp4" else ".mp4"))
+
+
+def fold(p):
+    return nfc(p).casefold()
+
+
+# --------------------------------------------------------------------------- summaries
+def video_summary(probe, hdr):
+    v = cl.main_video(probe)
+    if v is None:
+        return {}
+    rot = None
+    for sd in v.get("side_data_list", []) or []:
+        if "rotation" in sd:
+            rot = sd["rotation"]
+    keys = ("codec_name", "profile", "level", "pix_fmt", "width", "height", "sample_aspect_ratio",
+            "avg_frame_rate", "r_frame_rate", "field_order", "color_range", "color_space",
+            "color_transfer", "color_primaries", "codec_tag_string", "time_base", "nb_frames")
+    out = {k: v.get(k) for k in keys}
+    out["bit_depth"] = cl.bit_depth(v)
+    out["rotation"] = rot
+    out["duration"] = cl.duration_of(probe, {})
+    out["hdr"] = hdr
+    out["audio"] = [{"codec": a.get("codec_name"), "channels": a.get("channels"),
+                     "layout": a.get("channel_layout"), "sample_rate": a.get("sample_rate"),
+                     "language": (a.get("tags") or {}).get("language")} for a in cl.streams(probe, "audio")]
+    out["subtitles"] = [s.get("codec_name") for s in cl.streams(probe, "subtitle")]
+    out["data"] = [s.get("codec_tag_string") or s.get("codec_name") for s in cl.streams(probe, "data")]
+    out["chapters"] = len(probe.get("chapters", []))
+    return out
+
+
+def sidecar_moves(abs_src, abs_target, settings):
+    """`<full name>.<ext>` sidecars follow a renamed file in replace mode (listing only)."""
+    if settings["output"] != "replace" or abs_src == abs_target:
+        return []
+    d, name = os.path.split(abs_src)
+    new = os.path.basename(abs_target)
+    out = []
+    try:
+        names = sorted(os.listdir(d), key=nfc)
+    except OSError:
+        return []
+    for n in names:
+        if n != name and n.startswith(name + ".") and not os.path.isdir(os.path.join(d, n)):
+            out.append([n, new + n[len(name):]])
+    return out
+
+
+# --------------------------------------------------------------------------- main scan
+def scan(a):
+    st = build_settings(a)
+    ffmpeg = a.ffmpeg or os.environ.get("MEDIA_CONVERT_FFMPEG") or "ffmpeg"
+    ffprobe = a.ffprobe or os.environ.get("MEDIA_CONVERT_FFPROBE") or "ffprobe"
+    for tool in (ffmpeg, ffprobe, "exiftool"):
+        if not shutil.which(tool):
+            sys.exit("required tool not found: %s (run scripts/check_prereqs.sh)" % tool)
+    versions = tool_versions(ffmpeg, ffprobe)
+    roots = [os.path.abspath(r) for r in a.roots]
+    refs = [os.path.abspath(r) for r in a.reference]
+    for r in roots:
+        if not os.path.isdir(r):
+            sys.exit("not a directory: %s" % r)
+
+    entries = sorted(walk(roots, st["backup_dir"]),
+                     key=lambda e: (e[0], nfc(os.path.relpath(e[3], e[1]))))
+    # target-collision pre-pass: two sources -> same target name, or target already on disk
+    counts = {}
+    for _i, _r, kind, p in entries:
+        if kind == "file":
+            counts[fold(target_for(p, st))] = counts.get(fold(target_for(p, st)), 0) + 1
+
+    def collides(p):
+        t = target_for(p, st)
+        if counts.get(fold(t), 0) > 1:
+            return True
+        return t != p and os.path.lexists(t)
+
+    now = dt.datetime.now().timestamp()
+    metas = {}
+    file_paths = [p for _i, _r, k, p in entries if k == "file"]
+
+    def pre_ctx(p, root):
+        stt = os.stat(p)
+        return {"in_reference": any(under(p, r) for r in refs), "placeholder": is_placeholder(stt),
+                "min_age_s": st["min_age_s"], "age_s": now - stt.st_mtime}, stt
+
+    need_meta = []
+    pre = {}
+    for i, root, kind, p in entries:
+        if kind != "file":
+            continue
+        ctx, stt = pre_ctx(p, root)
+        pre[p] = (ctx, stt)
+        if cl.decide(None, {}, ctx, st).rule not in ("N2", "N3"):
+            need_meta.append(p)
+    try:
+        metas = ml.exiftool_json(need_meta, extra=["-a"])
+    except RuntimeError as e:
+        sys.exit(str(e))
+
+    still_cache = {}
+
+    def has_still_pair(p, meta):
+        d, name = os.path.split(p)
+        stem = os.path.splitext(name)[0].casefold()
+        try:
+            siblings = sorted(os.listdir(d), key=nfc)
+        except OSError:
+            return False
+        stills = [os.path.join(d, n) for n in siblings if ext_of(n) in STILL_EXT]
+        if any(os.path.splitext(os.path.basename(s))[0].casefold() == stem for s in stills):
+            return True
+        cid = ml.tag(meta, "ContentIdentifier", "MediaGroupUUID")
+        if not cid:
+            return False
+        todo = [s for s in stills if s not in still_cache]
+        if todo:
+            got = ml.exiftool_json(todo, extra=["-a"])
+            for s in todo:
+                still_cache[s] = ml.tag(got.get(os.path.abspath(s), {}), "ContentIdentifier", "MediaGroupUUID")
+        return any(still_cache.get(s) == cid for s in stills)
+
+    items = []
+    for i, root, kind, p in entries:
+        rel = nfc(os.path.relpath(p, root))
+        item = {"src": rel, "root": i}
+        if kind == "photoslibrary":
+            d = cl.decide(None, {}, {"photoslibrary": True}, st)
+            item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
+                         "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
+                         "pts_count": None, "sidecars_renamed": []})
+            items.append(_finish(item, d))
+            continue
+        ctx, stt = pre[p]
+        meta = metas.get(p, {})
+        bt = getattr(stt, "st_birthtime", None)
+        item.update({"size": stt.st_size, "mtime_ns": stt.st_mtime_ns,
+                     "birthtime_ns": int(bt * 1e9) if bt else None, "sha256": None, "target": None,
+                     "profile": None, "video": {}, "vfr": None, "pts_digest": None, "pts_count": None,
+                     "sidecars_renamed": []})
+        pre_d = cl.decide(None, {}, ctx, st)
+        probe = None
+        if pre_d.rule in ("N2", "N3"):
+            items.append(_finish(item, pre_d))
+            continue
+        probe = ffprobe_json(ffprobe, p)
+        v = cl.main_video(probe) if probe else None
+        hdr = {}
+        if v is not None and cl.is_hdr(v):
+            sd = first_frame_side_data(ffprobe, p)
+            types = [x.get("side_data_type", "") for x in sd]
+            hdr = {"kind": "HDR10" if v.get("color_transfer") == "smpte2084" else "HLG",
+                   "hdr10plus": any("SMPTE2094-40" in t for t in types),
+                   "mastering_display": next((x for x in sd if x.get("side_data_type") == "Mastering display metadata"), None),
+                   "content_light_level": next((x for x in sd if x.get("side_data_type") == "Content light level metadata"), None)}
+        ctx = dict(ctx)
+        ctx.update({"has_still_pair": lambda p=p, m=meta: has_still_pair(p, m),
+                    "decode_stderr": lambda p=p: decode_stderr(ffmpeg, p),
+                    "hdr10plus": bool(hdr.get("hdr10plus")), "target_collision": collides(p)})
+        d = cl.decide(probe, meta, ctx, st)
+        if d.cls in ("remux", "reencode"):
+            abs_t = target_for(p, st)
+            item["target"] = nfc(os.path.relpath(abs_t, root))
+            item["sidecars_renamed"] = sidecar_moves(p, abs_t, st)
+            item["sha256"] = sha256_file(p)
+            item["video"] = video_summary(probe, hdr)
+            pa = cl.pts_analysis(packet_pts(ffprobe, p))
+            item["vfr"], item["pts_digest"], item["pts_count"] = pa["vfr"], pa["pts_digest"], pa["count"]
+            if d.profile == "hevc" and not versions["libx265"]:
+                d = d._replace(cls="review", flags=d.flags + ["blocked: libx265 missing in selected ffmpeg"],
+                               reason=d.reason + " [BLOCKED: libx265 missing]")
+        elif probe:
+            item["video"] = video_summary(probe, hdr)
+        if d.profile:
+            item["profile"] = d.profile
+        items.append(_finish(item, d))
+
+    for n, it in enumerate(items, 1):
+        it["id"] = "%06d" % n
+    plan = {"version": PLAN_VERSION,
+            "created": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "tool_versions": versions, "settings": st,
+            "roots": roots, "references": refs, "items": items}
+    return plan
+
+
+def _finish(item, d):
+    item.update({"class": d.cls, "rule": d.rule, "reason": d.reason,
+                 "planned_changes": d.planned_changes, "planned_losses": d.planned_losses,
+                 "flags": d.flags})
+    if d.profile:
+        item["profile"] = d.profile
+    return item
+
+
+# --------------------------------------------------------------------------- reports
+CLASSES = ["never", "keep", "remux", "reencode", "review", "repair-first"]
+
+
+def write_reports(plan, out):
+    os.makedirs(out, exist_ok=True)
+    items = plan["items"]
+    with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as fh:
+        json.dump(plan, fh, sort_keys=True, indent=1, ensure_ascii=False)
+        fh.write("\n")
+    cols = ["id", "src", "class", "rule", "reason", "target", "profile", "size", "duration",
+            "planned_changes", "planned_losses", "flags"]
+
+    def row(it):
+        return [it["id"], it["src"], it["class"], it["rule"], it["reason"], it["target"] or "",
+                it["profile"] or "", it["size"] if it["size"] is not None else "",
+                (it["video"] or {}).get("duration") or "", "; ".join(it["planned_changes"]),
+                "; ".join(it["planned_losses"]), "; ".join(it["flags"])]
+    for name, sel in (("report.csv", items),
+                      ("review.csv", [i for i in items if i["class"] in ("review", "repair-first")])):
+        with open(os.path.join(out, name), "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(cols)
+            for it in sel:
+                w.writerow(row(it))
+    by_cls = {c: [i for i in items if i["class"] == c] for c in CLASSES}
+    by_rule = {}
+    for it in items:
+        by_rule[it["rule"]] = by_rule.get(it["rule"], 0) + 1
+    work = [i for i in items if i["class"] in ("remux", "reencode")]
+    work_bytes = sum(i["size"] or 0 for i in work)
+    re_secs = sum((i["video"] or {}).get("duration") or 0 for i in by_cls["reencode"])
+    s = plan["settings"]
+    lines = ["media-convert scan summary (read-only plan; nothing was changed)",
+             "files considered: %d" % len(items), ""]
+    lines += ["%-13s %d" % (c, len(by_cls[c])) for c in CLASSES]
+    lines += ["", "by rule: " + ", ".join("%s=%d" % kv for kv in sorted(by_rule.items())), "",
+              "to write: %d files, %.2f GiB; re-encode media time: %.1f h" % (
+                  len(work), work_bytes / 2 ** 30, re_secs / 3600.0),
+              "settings: profile=%s output=%s deinterlace=%s ac3=%s quality warnings=%s" % (
+                  s["profile"], s["output"], s["deinterlace"], s["ac3"], s["quality_warning_policy"]),
+              "next: review report.html / review.csv, then run apply (not part of this release)"]
+    with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    e = html.escape
+    parts = ["<!doctype html><meta charset='utf-8'><title>media-convert plan</title>",
+             "<style>body{font:14px sans-serif}td,th{border:1px solid #bbb;padding:2px 6px}"
+             "table{border-collapse:collapse}</style><h1>media-convert plan</h1><pre>%s</pre>"
+             % e("\n".join(lines)), "<table><tr>" + "".join("<th>%s</th>" % e(c) for c in cols) + "</tr>"]
+    for it in items:
+        parts.append("<tr>" + "".join("<td>%s</td>" % e(str(x)) for x in row(it)) + "</tr>")
+    parts.append("</table>")
+    with open(os.path.join(out, "report.html"), "w", encoding="utf-8") as fh:
+        fh.write("\n".join(parts) + "\n")
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    a = parse_args(sys.argv[1:] if argv is None else argv)
+    plan = scan(a)
+    print(write_reports(plan, a.out))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
