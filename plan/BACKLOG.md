@@ -24,7 +24,7 @@ release: R01 per skill (after its last card)
 ```
 
 ## shared lane
-**T01 - canonical shared files + sync + consistency test** - tier S - deps: none
+**T01 - canonical shared files + sync + consistency test** - tier S - deps: none - status: done (PR #1)
 files: `shared/medialib.py`, `shared/check_prereqs.sh`, `tools/sync_shared.py`, `tests/check_repo.py`, copies in plugins
 DoD: `python3 tools/sync_shared.py` copies shared files into every skill that lists them in
 `shared/targets.json`; `python3 -I tests/check_repo.py` fails if copies differ, if a SKILL.md
