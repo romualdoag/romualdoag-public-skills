@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""Revert what apply.py did (SPEC section 6.3), newest first, from PLAN_DIR/journal.jsonl.
+
+Usage: python3 -I undo.py PLAN_DIR [--only ID,...] [--dry-run]
+
+Per converted item:
+  - the converted file is removed ONLY if its SHA-256 still equals `target_sha256`; otherwise the
+    item is refused and reported (you changed it, nothing is lost);
+  - the original is restored from the backup only if the backup still matches `backup_sha256`
+    (times restored); the original path must be free (or be the converted file itself);
+  - renamed sidecars are renamed back;
+  - `beside` items: only the new file is removed (same SHA rule), the original was never moved.
+Each success appends an `undo` line, so running undo twice is a no-op.
+Exit codes: 0 ok, 1 some items refused, 2 usage error.
+"""
+import argparse
+import os
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import convio as io_  # noqa: E402
+
+
+def same_dev(a, b):
+    return os.stat(a).st_dev == os.stat(b).st_dev
+
+
+def undo_item(rec, dry):
+    src, target, backup = rec["src"], rec["target"], rec.get("backup")
+    if not os.path.isfile(target):
+        return "refused", "converted file is gone: " + target
+    if io_.sha256_file(target) != rec["target_sha256"]:
+        return "refused", "converted file changed since conversion, kept: " + target
+    if rec["mode"] == "beside":
+        if dry:
+            return "dry", "would remove %s" % target
+        os.remove(target)
+        return "undone", "removed %s (original untouched)" % target
+    if not backup or not os.path.isfile(backup):
+        return "refused", "backup is missing: %s" % backup
+    if io_.sha256_file(backup) != rec["backup_sha256"]:
+        return "refused", "backup changed, not restoring: " + backup
+    if os.path.lexists(src) and src != target:
+        return "refused", "original path is occupied: " + src
+    if dry:
+        return "dry", "would restore %s from backup" % src
+    aside = None
+    if src == target:  # same name (e.g. MP4 -> MP4): park the converted file, restore, then drop it
+        aside = os.path.join(os.path.dirname(target), ".%s.mcv-undo.tmp" % os.path.basename(target))
+        os.rename(target, aside)
+    try:
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        if same_dev(os.path.dirname(backup), os.path.dirname(src)):
+            os.rename(backup, src)
+        else:
+            shutil.copy2(backup, src)
+            if io_.sha256_file(src) != rec["backup_sha256"]:
+                os.remove(src)
+                raise OSError("restored copy failed verification")
+            os.remove(backup)
+        if io_.sha256_file(src) != rec["src_sha256"]:
+            raise OSError("restored file does not match the original SHA-256")
+    except OSError as e:
+        if aside and os.path.exists(aside) and not os.path.lexists(target):
+            os.rename(aside, target)
+        return "refused", "restore failed, converted file kept: %s" % e
+    if aside:
+        os.remove(aside)
+    elif os.path.exists(target):
+        os.remove(target)
+    for old, new in rec.get("sidecars", []):
+        d = os.path.dirname(src)
+        o, n = os.path.join(d, old), os.path.join(d, new)
+        if os.path.isfile(n) and not os.path.lexists(o):
+            os.rename(n, o)
+    return "undone", "restored %s" % src
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser()
+    ap.add_argument("plan_dir")
+    ap.add_argument("--only")
+    ap.add_argument("--dry-run", action="store_true")
+    a = ap.parse_args(sys.argv[1:] if argv is None else argv)
+    plan_dir = a.plan_dir
+    if os.path.isfile(plan_dir):
+        plan_dir = os.path.dirname(os.path.abspath(plan_dir))
+    recs = io_.read_journal(plan_dir)
+    state = io_.item_state(recs)
+    only = set(a.only.split(",")) if a.only else None
+    todo = [r for r in recs if r.get("op") == "convert" and r.get("status") == "done"
+            and state.get(r["id"]) == "done" and (not only or r["id"] in only)]
+    refused = 0
+    for rec in reversed(todo):
+        status, msg = undo_item(rec, a.dry_run)
+        print("[%s] %s: %s" % (rec["id"], status, msg))
+        if status == "refused":
+            refused += 1
+        elif status == "undone":
+            io_.append_journal(plan_dir, {"op": "undo", "id": rec["id"], "status": "undone", "src": rec["src"],
+                                          "target": rec["target"]})
+            if rec.get("backup") and rec.get("backup_root"):
+                root = rec["backup_root"]
+                # the default backup folder is removed too once empty; a user-chosen folder is kept
+                stop = os.path.dirname(root) if os.path.basename(root) == "media-convert-backup" else root
+                io_.remove_if_empty_upto(os.path.dirname(rec["backup"]), stop)
+    if not a.dry_run:
+        io_.write_mapping(plan_dir)
+    print("%d item(s) %s, %d refused" % (len(todo) - refused, "would be reverted" if a.dry_run else "processed", refused))
+    return 1 if refused else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

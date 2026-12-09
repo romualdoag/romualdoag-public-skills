@@ -148,14 +148,14 @@ def first_frame_side_data(ffprobe, path):
 
 
 def packet_pts(ffprobe, path):
-    p = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts",
+    p = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,dts",
              "-of", "csv=p=0", path])
-    return cl.parse_pts_csv(p.stdout)
+    return cl.parse_pts_dts_csv(p.stdout)
 
 
 def decode_stderr(ffmpeg, path):
     p = run([ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-xerror", "-i", path,
-             "-map", "0", "-f", "null", "-"])
+             "-map", "0:v", "-map", "0:a?", "-f", "null", "-"])  # subtitles cannot go to the null muxer
     return (p.stderr or "").strip() or ("ffmpeg exited %d" % p.returncode if p.returncode else "")
 
 

@@ -1,0 +1,599 @@
+#!/usr/bin/env python3
+"""Convert the files of a REVIEWED plan.json (SPEC sections 2-6). Dry-run unless --apply.
+
+Usage:
+  python3 -I apply.py PLAN_DIR|PLAN_DIR/plan.json [--apply] [--dry-run]
+        [--only ID,...] [--limit N] [--backup-dir DIR] [--output replace|beside]
+        [--accept-growth] [--ffmpeg PATH] [--ffprobe PATH]
+
+Per item (class remux / reencode): stale-plan refusal (size, mtime, SHA-256, tool versions,
+*.photoslibrary, reference folders) -> free space -> encode to a hidden temp file in the target
+folder -> metadata restore (ffmpeg flags + exiftool) -> file times -> structural checks and
+metadata parity gate -> size guard -> commit. ANY failed check removes the temp file, leaves the
+original untouched and journals `rejected`. In replace mode the original is MOVED to
+BACKUP/<same relative tree> (never deleted). Journal: PLAN_DIR/journal.jsonl, mapping.csv.
+Exit codes: 0 ok, 1 some items rejected/refused/failed, 2 usage error or stale tool versions.
+The visual quality metrics (SSIM/PSNR/VMAF) are card C04: `quality_hook()` is the extension point.
+"""
+import argparse
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import convio as io_  # noqa: E402
+import convlib as cl  # noqa: E402
+import parity as par  # noqa: E402
+import scan as sc  # noqa: E402
+
+GIB = 1 << 30
+QT_FAMILY = {"MP4", "MOV", "M4V", "3GP", "3G2"}
+# Test seam (tests set these in-process; never set by the CLI). after_restore(tmp_path) may damage
+# the temp file to prove the gates block it.
+HOOKS = {"after_restore": None}
+
+
+def log(*a):
+    print(*a, flush=True)
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                          stdin=subprocess.DEVNULL, **kw)
+
+
+# --------------------------------------------------------------------------- probing helpers
+def probe_json(ffprobe, path):
+    return sc.ffprobe_json(ffprobe, path)
+
+
+def exif_meta(path):
+    p = run(["exiftool", "-j", "-G1", "-a", "-n", "-api", "LargeFileSupport=1", path])
+    try:
+        return json.loads(p.stdout)[0]
+    except (ValueError, IndexError):
+        return {}
+
+
+def frac(x):
+    try:
+        if "/" in str(x):
+            a, b = str(x).split("/")
+            return float(a) / float(b)
+        return float(x)
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def packets(ffprobe, path):
+    """{stream_index: {'tb': float, 'n': int, 'pts': [s], 'sizes': [..], 'span': s}}"""
+    pr = probe_json(ffprobe, path) or {}
+    tbs = {s["index"]: frac(s.get("time_base") or "1/1000") for s in pr.get("streams", [])}
+    p = run([ffprobe, "-v", "error", "-show_entries", "packet=stream_index,pts,dts,duration,size",
+             "-of", "json", path])
+    try:
+        pk = json.loads(p.stdout).get("packets", [])
+    except ValueError:
+        pk = []
+    out = {}
+    pairs = {}
+    for x in pk:
+        i = x["stream_index"]
+        e = out.setdefault(i, {"tb": tbs.get(i, 0.001), "n": 0, "pts": [], "sizes": [], "ends": []})
+        e["n"] += 1
+        pairs.setdefault(i, []).append((int(x["pts"]) if "pts" in x else None, int(x["dts"]) if "dts" in x else None,
+                                        int(x.get("duration") or 0)))
+        e["sizes"].append(int(x.get("size") or 0))
+    for i, e in out.items():
+        filled = cl.fill_pts([(p_, d_) for p_, d_, _ in pairs[i]])
+        durs = [du for p_, d_, du in pairs[i] if p_ is not None or d_ is not None]
+        e["pts"] = [t * e["tb"] for t in filled]
+        e["ends"] = [(t + du) * e["tb"] for t, du in zip(filled, durs)]
+    for e in out.values():
+        e["pts"].sort()
+        e["span"] = (max(e["ends"]) - min(e["pts"])) if e["pts"] else 0.0
+    return out
+
+
+def framemd5(ffmpeg, path):
+    p = run([ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-noautorotate", "-i", path,
+             "-map", "0:v:0", "-f", "framemd5", "-"])
+    rows = []
+    for line in p.stdout.splitlines():
+        if line and not line.startswith("#"):
+            f = [x.strip() for x in line.split(",")]
+            rows.append((f[-2], f[-1]))
+    return rows
+
+
+def moov_before_mdat(path):
+    with open(path, "rb") as fh:
+        pos, size_total = 0, os.path.getsize(path)
+        seen = []
+        while pos + 8 <= size_total:
+            fh.seek(pos)
+            hdr = fh.read(16)
+            sz, typ = int.from_bytes(hdr[:4], "big"), hdr[4:8].decode("latin-1")
+            if sz == 1:
+                sz = int.from_bytes(hdr[8:16], "big")
+            elif sz == 0:
+                sz = size_total - pos
+            seen.append(typ)
+            if sz < 8:
+                break
+            pos += sz
+    return "moov" in seen and "mdat" in seen and seen.index("moov") < seen.index("mdat")
+
+
+# --------------------------------------------------------------------------- ffmpeg command
+X_COLOR = {"color_primaries": "-color_primaries", "color_transfer": "-color_trc",
+           "color_space": "-colorspace", "color_range": "-color_range"}
+
+
+def mastering_params(hdr):
+    md, cll = (hdr or {}).get("mastering_display"), (hdr or {}).get("content_light_level")
+    if not md:
+        return ""
+    def c(k): return int(round(frac(md[k]) * 50000))
+    def l(k): return int(round(frac(md[k]) * 10000))
+    s = "master-display=G(%d,%d)B(%d,%d)R(%d,%d)WP(%d,%d)L(%d,%d)" % (
+        c("green_x"), c("green_y"), c("blue_x"), c("blue_y"), c("red_x"), c("red_y"),
+        c("white_point_x"), c("white_point_y"), l("max_luminance"), l("min_luminance"))
+    if cll:
+        s += ":max-cll=%d,%d" % (cll.get("max_content", 0), cll.get("max_average", 0))
+    return s
+
+
+def audio_bitrate(ch):
+    # SPEC 2.5: 128k mono, 256k stereo, 512k 5.1; layouts in between get 384k (deviation, documented)
+    return "128k" if ch <= 1 else "256k" if ch == 2 else "384k" if ch < 6 else "512k"
+
+
+def build_cmd(ffmpeg, src, tmp, item, st, probe):
+    v = cl.main_video(probe)
+    cmd = [ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-y", "-noautorotate", "-i", src,
+           "-map", "0:v:0", "-map", "0:a?"]
+    subs = cl.streams(probe, "subtitle")
+    text_subs = [s for s in subs if s.get("codec_name") not in cl.BITMAP_SUBS and s.get("codec_name") in
+                 cl.TEXT_SUBS | {"mov_text"}]
+    for s in text_subs:
+        cmd += ["-map", "0:%d" % s["index"]]
+    cmd += ["-map_metadata", "0", "-map_chapters", "0"]
+    codec = v.get("codec_name")
+    filters = []
+    if item["class"] == "remux":
+        cmd += ["-c:v", "copy", "-tag:v", "hvc1" if codec == "hevc" else "avc1"]
+    else:
+        prof = item.get("profile") or "compat"
+        full = (v.get("pix_fmt") or "").startswith("yuvj") or v.get("color_range") == "pc"
+        bwdif = cl.is_interlaced(v) and st["deinterlace"] == "bwdif"
+        keep_il = cl.is_interlaced(v) and not bwdif
+        if bwdif:
+            filters.append("bwdif=mode=send_field:parity=auto:deint=interlaced")
+        if int(v["width"]) % 2 or int(v["height"]) % 2:
+            filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+        tenbit = prof == "hevc" and (cl.bit_depth(v) > 8 or cl.is_hdr(v))
+        pix = "yuv420p10le" if tenbit else "yuv420p"
+        if full:
+            filters.append("scale=in_range=pc:out_range=pc")
+        filters.append("format=" + pix)
+        cmd += ["-vf", ",".join(filters)]
+        if prof == "hevc":
+            xp = ["log-level=error"]
+            names = {"color_primaries": "colorprim", "color_transfer": "transfer", "color_space": "colormatrix"}
+            for k, n in names.items():
+                if v.get(k) and v[k] != "unknown":
+                    xp.append("%s=%s" % (n, v[k]))
+            xp.append("range=%s" % ("full" if full else "limited"))
+            if v.get("color_transfer") == "smpte2084":
+                xp += ["hdr10=1", "repeat-headers=1"]
+                mp = mastering_params((item.get("video") or {}).get("hdr"))
+                if mp:
+                    xp += mp.split(":")
+            cmd += ["-c:v", "libx265", "-preset", st["preset"], "-crf", str(st["crf_hevc"]),
+                    "-pix_fmt", pix, "-tag:v", "hvc1", "-x265-params", ":".join(xp)]
+        else:
+            h = int(v.get("height") or 0)
+            crf = st["crf_h264_sd"] if h and h <= 576 else st["crf_h264"]
+            cmd += ["-c:v", "libx264", "-preset", st["preset"], "-crf", str(crf), "-pix_fmt", pix,
+                    "-tag:v", "avc1"]
+            if keep_il:
+                cmd += ["-flags", "+ildct+ilme"]
+                fo = v.get("field_order")
+                if fo in ("tt", "bb"):
+                    cmd += ["-x264-params", "tff=1" if fo == "tt" else "bff=1"]
+        for k, opt in X_COLOR.items():
+            if v.get(k) and v[k] != "unknown":
+                val = "pc" if (k == "color_range" and v[k] == "jpeg") else v[k]
+                cmd += [opt, val]
+        if full and "-color_range" not in cmd:
+            cmd += ["-color_range", "pc"]
+        cmd += ["-fps_mode", "passthrough"]
+    for i, a in enumerate(cl.streams(probe, "audio")):
+        if cl.audio_action(a, st) == "copy":
+            cmd += ["-c:a:%d" % i, "copy"]
+        else:
+            cmd += ["-c:a:%d" % i, "aac", "-b:a:%d" % i, audio_bitrate(int(a.get("channels") or 2))]
+    if text_subs:
+        cmd += ["-c:s", "mov_text"]
+    cmd += ["-movflags", "+faststart+use_metadata_tags", "-f", "mp4", tmp]
+    return cmd
+
+
+def restore_metadata(src, tmp, src_meta, out_meta):
+    cmd = ["exiftool", "-q", "-api", "LargeFileSupport=1", "-api", "QuickTimeUTC", "-overwrite_original",
+           "-tagsFromFile", src, "-XMP:all", "-Keys:all", "-UserData:all", "-ItemList:all",
+           "--Keys:MajorBrand", "--Keys:MinorVersion", "--Keys:CompatibleBrands", "-FileModifyDate"]
+    if sys.platform == "darwin":
+        cmd.append("-FileCreateDate")
+    cmd.append(tmp)
+    p = run(cmd)
+    notes = []
+    if p.returncode != 0:
+        notes.append("exiftool restore: " + (p.stderr or p.stdout).strip()[:200])
+    # 2b: ffmpeg turns (c)xyz into a lossy 3GPP loci atom; drop it when the source had none
+    loc = "UserData:LocationInformation"
+    if loc not in src_meta and loc in exif_meta(tmp):
+        run(["exiftool", "-q", "-overwrite_original", "-P", "-UserData:LocationInformation=", tmp])
+    return notes
+
+
+# --------------------------------------------------------------------------- the quality hook
+def quality_hook(item, src, tmp, src_probe, out_probe, settings, logs_dir):
+    """Extension point for card C04 (SSIM/PSNR/VMAF). Return {'status': 'not_run'|'ok'|'warn'|'fail',
+    'metrics': {...}, 'messages': [...]}. 'fail' always blocks; 'warn' blocks only when
+    settings['quality_warning_policy'] != 'warn' (user decision D4: apply and warn)."""
+    try:
+        import quality  # noqa: F401  (C04 module, not present yet)
+    except ImportError:
+        return {"status": "not_run", "metrics": {}, "messages": ["quality metrics arrive with card C04"]}
+    return quality.run(item, src, tmp, src_probe, out_probe, settings, logs_dir)  # pragma: no cover
+
+
+# --------------------------------------------------------------------------- structural checks
+def structural_checks(ctx, item, st, src, tmp, sp, op, sprobe_pk, opk):
+    f = []
+    ffmpeg, ffprobe = ctx["ffmpeg"], ctx["ffprobe"]
+    err = sc.decode_stderr(ffmpeg, tmp)
+    if err:
+        f.append("decode errors: " + err.splitlines()[0][:200])
+    sv, ov = cl.main_video(sp), cl.main_video(op)
+    if ov is None:
+        return f + ["output has no video stream"]
+    remux = item["class"] == "remux"
+    if remux:
+        want_codec, want_prof = sv["codec_name"], sv.get("profile")
+    elif item.get("profile") == "hevc":
+        want_codec, want_prof = "hevc", None
+    else:
+        want_codec, want_prof = "h264", "High"
+    want_tag = "hvc1" if want_codec == "hevc" else "avc1"
+    if ov["codec_name"] != want_codec:
+        f.append("codec %s != %s" % (ov["codec_name"], want_codec))
+    if want_prof and ov.get("profile") != want_prof:
+        f.append("profile %s != %s" % (ov.get("profile"), want_prof))
+    if ov.get("codec_tag_string") != want_tag:
+        f.append("codec tag %s != %s" % (ov.get("codec_tag_string"), want_tag))
+    # duration: per stream, within 1 frame
+    fps = cl.parse_rate(sv.get("avg_frame_rate")) or cl.parse_rate(sv.get("r_frame_rate")) or 25.0
+    vi, vo = sv["index"], ov["index"]
+    if abs(sprobe_pk[vi]["span"] - opk[vo]["span"]) > 1.0 / fps + 0.001:
+        f.append("video duration %.3f -> %.3f s (> 1 frame)" % (sprobe_pk[vi]["span"], opk[vo]["span"]))
+    for a, b in zip(cl.streams(sp, "audio"), cl.streams(op, "audio")):
+        sr = float(a.get("sample_rate") or 48000)
+        sa, sb = sprobe_pk.get(a["index"], {}).get("span", 0), opk.get(b["index"], {}).get("span", 0)
+        # 1 audio frame; 2 when the track was transcoded to AAC (encoder priming + end padding)
+        tol = (2 if cl.audio_action(a, st) != "copy" else 1) * 1152.0 / sr + 0.001
+        if abs(sa - sb) > tol:
+            f.append("audio duration %.3f -> %.3f s (> 1 audio frame)" % (sa, sb))
+    # frame count and timestamps
+    bwdif = ctx["bwdif"](item, sv)
+    ns, no = sprobe_pk[vi]["n"], opk[vo]["n"]
+    if no != (ns * 2 if bwdif else ns):
+        f.append("video packet count %d -> %d%s" % (ns, no, " (expected x2)" if bwdif else ""))
+    elif not bwdif:
+        tol = max(sprobe_pk[vi]["tb"], opk[vo]["tb"]) * 1.001 + 1e-6
+        a, b = sprobe_pk[vi]["pts"], opk[vo]["pts"]
+        if len(a) == len(b) and a:
+            a0, b0 = a[0], b[0]
+            bad = sum(1 for x, y in zip(a, b) if abs((x - a0) - (y - b0)) > tol)
+            if bad:
+                f.append("video timestamps differ on %d of %d packets (> 1 tick)" % (bad, len(a)))
+    if remux:
+        if sc_is_annexb(src):
+            if framemd5(ffmpeg, src) != framemd5(ffmpeg, tmp):
+                f.append("remuxed video is not bit-identical (decoded frame hashes differ)")
+        elif sprobe_pk[vi]["sizes"] != opk[vo]["sizes"]:
+            f.append("remux video packet sizes differ (not a bit-exact copy)")
+        elif framemd5(ffmpeg, src) != framemd5(ffmpeg, tmp):
+            f.append("remuxed video frame hashes differ")
+    if not moov_before_mdat(tmp):
+        f.append("moov atom is not before mdat (faststart lost)")
+    return f
+
+
+def sc_is_annexb(path):
+    return os.path.splitext(path)[1].lower() in (".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".h264", ".264")
+
+
+# --------------------------------------------------------------------------- the per item flow
+def refuse_reason(ctx, item, abs_src):
+    st, plan = ctx["settings"], ctx["plan"]
+    if any(c.lower().endswith(".photoslibrary") for c in abs_src.split(os.sep)):
+        return "inside a *.photoslibrary package"
+    for r in plan.get("references", []):
+        if sc.under(abs_src, r):
+            return "inside a reference folder"
+    if item["class"] not in ("remux", "reencode"):
+        return "class %s is never applied" % item["class"]
+    if not item.get("target"):
+        return "plan item has no target"
+    if not os.path.isfile(abs_src) or os.path.islink(abs_src):
+        return "source is missing or not a regular file"
+    s = os.stat(abs_src)
+    if s.st_size != item["size"]:
+        return "stale plan: size changed"
+    if s.st_mtime_ns != item["mtime_ns"]:
+        return "stale plan: mtime changed"
+    if io_.sha256_file(abs_src) != item["sha256"]:
+        return "stale plan: SHA-256 changed"
+    return None
+
+
+def process(ctx, item):
+    plan, st, a = ctx["plan"], ctx["settings"], ctx["args"]
+    root = plan["roots"][item["root"]]
+    src = os.path.join(root, item["src"])
+    target = os.path.join(root, item["target"])
+    base = {"op": "convert", "id": item["id"], "src": src, "target": target, "rule": item["rule"],
+            "class": item["class"], "mode": st["output"], "tool_versions": plan["tool_versions"]}
+    why = refuse_reason(ctx, item, src)
+    if why is None and any(k in cl.BITMAP_SUBS for k in (item.get("video") or {}).get("subtitles", [])):
+        why = "bitmap subtitle extraction (.mks sidecar) is not implemented in this release"
+    if why:
+        return dict(base, status="refused", reason=why)
+    replace = st["output"] == "replace"
+    backup = None
+    if replace:
+        bdir = st["backup_dir"]
+        if a.backup_dir:
+            bdir = os.path.join(os.path.abspath(a.backup_dir), "root%d" % item["root"]) \
+                if len(plan["roots"]) > 1 else os.path.abspath(a.backup_dir)
+        elif not os.path.isabs(bdir):
+            bdir = os.path.join(root, bdir)
+        backup = os.path.join(bdir, item["src"])
+        if os.path.lexists(backup):
+            return dict(base, status="refused", reason="backup path already exists (never overwritten)")
+    if target != src and os.path.lexists(target):
+        return dict(base, status="refused", reason="target exists (never overwrite)")
+    folder = os.path.dirname(target)
+    free = shutil.disk_usage(folder).free
+    if free < 2 * item["size"] + GIB:
+        return dict(base, status="refused", reason="not enough free space (need 2x size + 1 GiB)")
+    base["backup"] = backup
+    base["backup_root"] = bdir if replace else None
+    if ctx["dry"]:
+        log("  would %s %s -> %s%s" % (item["class"], item["src"], item["target"],
+                                       "  (original -> %s)" % backup if backup else ""))
+        return dict(base, status="dry-run")
+
+    stem = os.path.splitext(os.path.basename(target))[0]
+    tmp = os.path.join(folder, ".%s.mcv-%s.tmp.mp4" % (stem, item["id"]))
+    if os.path.lexists(tmp):
+        os.remove(tmp)  # leftover of an interrupted run of THIS item id (name is ours)
+    os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    try:
+        return run_item(ctx, item, base, src, target, tmp, backup)
+    finally:
+        if os.path.lexists(tmp):
+            os.remove(tmp)
+
+
+def run_item(ctx, item, base, src, target, tmp, backup):
+    st, ffmpeg, ffprobe = ctx["settings"], ctx["ffmpeg"], ctx["ffprobe"]
+    times = io_.stat_times(src)
+    times["mtime_ns"], times["birthtime_ns"] = item["mtime_ns"], item.get("birthtime_ns") or times["birthtime_ns"]
+    sp = probe_json(ffprobe, src)
+    src_meta = exif_meta(src)
+    if not sp or cl.main_video(sp) is None:
+        return dict(base, status="rejected", failures=["source probe failed"])
+    os.makedirs(ctx["logs"], exist_ok=True)
+    cmd = build_cmd(ffmpeg, src, tmp, item, st, sp)
+    p = run(cmd)
+    with open(os.path.join(ctx["logs"], item["id"] + ".ffmpeg.log"), "w", encoding="utf-8") as fh:
+        fh.write(" ".join(cmd) + "\n\n" + p.stderr)
+    if p.returncode != 0:
+        return dict(base, status="rejected", failures=["ffmpeg failed: " + (p.stderr.strip().splitlines() or ["?"])[-1][:200]])
+    out_size = os.path.getsize(tmp)
+    warnings = []
+    ratio = out_size / float(item["size"])
+    if item["rule"] == "E2" and out_size > (1 - st["min_saving"]) * item["size"]:
+        return dict(base, status="kept", reason="size_guard: output %.0f%% of source (need <= %.0f%%)" % (
+            ratio * 100, (1 - st["min_saving"]) * 100))
+    if item["class"] == "remux" and ratio > 1.05:
+        warnings.append("remux_grew")
+    if item["class"] == "reencode" and ratio > 1.0:
+        warnings.append("size_grew")
+        if ratio > 2.0 and not ctx["args"].accept_growth:
+            return dict(base, status="rejected", failures=["output is %.1fx the source; --accept-growth to apply" % ratio],
+                        warnings=warnings)
+    notes = restore_metadata(src, tmp, src_meta, None)
+    shutil.copymode(src, tmp)
+    tstat = io_.restore_times(tmp, times)
+    hook = HOOKS.get("after_restore")
+    if hook:
+        hook(tmp)
+    op = probe_json(ffprobe, tmp)
+    if not op:
+        return dict(base, status="rejected", failures=notes + ["output probe failed"])
+    out_meta = exif_meta(tmp)
+    spk, opk = packets(ffprobe, src), packets(ffprobe, tmp)
+    failures = list(notes)
+    try:
+        failures += structural_checks(ctx, item, st, src, tmp, sp, op, spk, opk)
+    except (KeyError, ValueError) as e:  # a probe shape we did not expect is a failed check, never a pass
+        failures.append("structural check error: %r" % (e,))
+    sv = cl.main_video(sp)
+    fps = cl.parse_rate(sv.get("avg_frame_rate")) or 25.0
+    auds = cl.streams(sp, "audio")
+    sr = float(auds[0].get("sample_rate") or 48000) if auds else 48000.0
+    prof = item.get("profile") or "compat"
+    pix = {"yuv420p10le"} if (item["class"] == "reencode" and prof == "hevc" and (cl.bit_depth(sv) > 8 or cl.is_hdr(sv))) \
+        else {"yuv420p", "yuvj420p"} if item["class"] == "reencode" else {sv.get("pix_fmt")}
+    sctx = {"bwdif": ctx["bwdif"](item, sv), "expected_pix_fmts": pix,
+            "padded": item["class"] == "reencode" and (int(sv["width"]) % 2 or int(sv["height"]) % 2),
+            "bitmap": cl.BITMAP_SUBS}
+    failures += par.stream_parity(sp, op, sctx)
+    mctx = {"container_changed": src_meta.get("File:FileType") != out_meta.get("File:FileType"),
+            "duration_tol": 1.0 / fps + 1152.0 / sr + 0.001,
+            "video_transcoded": item["class"] == "reencode", "padded": sctx["padded"],
+            "audio_transcoded": any(cl.audio_action(x, st) != "copy" for x in auds),
+            "src_foreign": str(src_meta.get("File:FileType", "")).upper() not in QT_FAMILY}
+    mfails, added = par.meta_parity(src_meta, out_meta, mctx, ctx["allowlist"])
+    failures += mfails
+    q = quality_hook(item, src, tmp, sp, op, st, ctx["logs"])
+    if q["status"] == "fail" or (q["status"] == "warn" and st.get("quality_warning_policy") != "warn"):
+        failures.append("quality: " + "; ".join(q.get("messages", [])))
+    elif q["status"] == "warn":
+        warnings.append("quality warning: " + "; ".join(q.get("messages", [])))
+    base.update({"verdicts": {"parity": "PASS" if not mfails else "FAIL", "structural": "PASS" if not failures else "FAIL",
+                              "quality": q["status"]},
+                 "metrics": q.get("metrics", {}), "warnings": warnings, "times": tstat,
+                 "tags_added": added[:50]})
+    if failures:
+        return dict(base, status="rejected", failures=failures)
+    return commit(ctx, item, base, src, target, tmp, backup, times)
+
+
+def commit(ctx, item, base, src, target, tmp, backup, times):
+    plan_dir = ctx["plan_dir"]
+    replace = base["mode"] == "replace"
+    io_.append_journal(plan_dir, dict(base, status="committing"))
+    moved = False
+    try:
+        if replace:
+            os.makedirs(os.path.dirname(backup), exist_ok=True)
+            if os.stat(os.path.dirname(backup)).st_dev == os.stat(os.path.dirname(src)).st_dev:
+                os.rename(src, backup)
+            else:  # cross-volume: verified copy first, the original is never deleted before it exists
+                shutil.copy2(src, backup)
+                io_.restore_times(backup, times)
+                if io_.sha256_file(backup) != item["sha256"]:
+                    os.remove(backup)
+                    raise OSError("backup copy verification failed")
+                os.remove(src)
+            moved = True
+            if io_.sha256_file(backup) != item["sha256"]:
+                raise OSError("backup SHA-256 differs from the plan")
+        try:
+            os.link(tmp, target)  # fails if target exists: never overwrite
+            os.remove(tmp)
+        except OSError as e:
+            if os.path.lexists(target):
+                raise
+            os.rename(tmp, target)  # filesystem without hard links
+    except OSError as e:
+        if moved and not os.path.lexists(src) and os.path.exists(backup):
+            os.rename(backup, src) if os.stat(os.path.dirname(backup)).st_dev == os.stat(os.path.dirname(src)).st_dev \
+                else shutil.copy2(backup, src)
+        return dict(base, status="failed", failures=["commit failed, original restored: %s" % e])
+    tstat = io_.restore_times(target, times)
+    sidecars = []
+    if replace and item.get("sidecars_renamed"):
+        d = os.path.dirname(src)
+        for old, new in item["sidecars_renamed"]:
+            o, n = os.path.join(d, old), os.path.join(d, new)
+            if os.path.isfile(o) and not os.path.lexists(n):
+                os.rename(o, n)
+                sidecars.append([old, new])
+    return dict(base, status="done", src_sha256=item["sha256"], backup_sha256=item["sha256"] if backup else None,
+                target_sha256=io_.sha256_file(target), times=tstat, sidecars=sidecars,
+                out_size=os.path.getsize(target))
+
+
+# --------------------------------------------------------------------------- main
+def parse_args(argv):
+    ap = argparse.ArgumentParser(description="media-convert apply (dry-run unless --apply)")
+    ap.add_argument("plan")
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--only")
+    ap.add_argument("--limit", type=int)
+    ap.add_argument("--output", choices=["replace", "beside"])
+    ap.add_argument("--backup-dir")
+    ap.add_argument("--accept-growth", action="store_true")
+    ap.add_argument("--ffmpeg")
+    ap.add_argument("--ffprobe")
+    return ap.parse_args(argv)
+
+
+def main(argv=None):
+    a = parse_args(sys.argv[1:] if argv is None else argv)
+    if a.apply and a.dry_run:
+        print("use either --apply or --dry-run", file=sys.stderr)
+        return 2
+    plan_path = os.path.join(a.plan, "plan.json") if os.path.isdir(a.plan) else a.plan
+    plan_dir = os.path.dirname(os.path.abspath(plan_path))
+    with open(plan_path, encoding="utf-8") as fh:
+        plan = json.load(fh)
+    st = plan["settings"]
+    if a.output and a.output != st["output"]:
+        print("REFUSED: plan was made with --output %s; targets depend on it, run scan again" % st["output"], file=sys.stderr)
+        return 2
+    ffmpeg = a.ffmpeg or os.environ.get("MEDIA_CONVERT_FFMPEG") or "ffmpeg"
+    ffprobe = a.ffprobe or os.environ.get("MEDIA_CONVERT_FFPROBE") or "ffprobe"
+    for tool in (ffmpeg, ffprobe, "exiftool"):
+        if not shutil.which(tool):
+            print("required tool not found: " + tool, file=sys.stderr)
+            return 2
+    now_v = sc.tool_versions(ffmpeg, ffprobe)
+    for k in ("ffmpeg", "ffprobe", "exiftool", "libx264", "libx265"):
+        if now_v.get(k) != plan["tool_versions"].get(k):
+            print("REFUSED (stale plan): tool %s is %r, plan was made with %r; run scan again" % (
+                k, now_v.get(k), plan["tool_versions"].get(k)), file=sys.stderr)
+            return 2
+    dry = not a.apply
+    ctx = {"plan": plan, "settings": st, "args": a, "dry": dry, "plan_dir": plan_dir, "ffmpeg": ffmpeg,
+           "ffprobe": ffprobe, "logs": os.path.join(plan_dir, "logs"), "allowlist": par.load_allowlist(),
+           "bwdif": lambda item, sv: item["class"] == "reencode" and cl.is_interlaced(sv) and st["deinterlace"] == "bwdif"}
+    state = io_.item_state(io_.read_journal(plan_dir))
+    only = set(a.only.split(",")) if a.only else None
+    todo = [i for i in plan["items"] if i["class"] in ("remux", "reencode") and (not only or i["id"] in only)]
+    log("%s: %d candidate item(s)" % ("DRY-RUN (nothing is written; use --apply)" if dry else "APPLY", len(todo)))
+    counts, done_n = {}, 0
+    for item in todo:
+        if a.limit is not None and done_n >= a.limit:
+            break
+        s = state.get(item["id"])
+        if s == "done":
+            counts["skipped-done"] = counts.get("skipped-done", 0) + 1
+            continue
+        if s == "committing":
+            log("[%s] REFUSED: an earlier run was interrupted while committing; inspect %s and the backup folder" % (
+                item["id"], item["src"]))
+            counts["refused"] = counts.get("refused", 0) + 1
+            continue
+        log("[%s] %s %s (%s)" % (item["id"], item["class"], item["src"], item["rule"]))
+        try:
+            rec = process(ctx, item)
+        except Exception as e:  # never leave a half state silent: journal and go on
+            rec = {"op": "convert", "id": item["id"], "src": item["src"], "status": "failed", "failures": [repr(e)]}
+        counts[rec["status"]] = counts.get(rec["status"], 0) + 1
+        done_n += 1
+        if rec["status"] != "dry-run":
+            io_.append_journal(plan_dir, rec)
+            log("    -> %s%s" % (rec["status"], ": " + "; ".join(rec.get("failures", [rec.get("reason", "")])) if rec["status"] != "done" else ""))
+    if not dry:
+        io_.write_mapping(plan_dir)
+    log("summary: " + ", ".join("%s=%d" % kv for kv in sorted(counts.items())))
+    bad = sum(counts.get(k, 0) for k in ("rejected", "refused", "failed"))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,6 +1,6 @@
 ---
 name: media-convert
-description: Plan how to bring a personal video library to one widely playable standard (H.264 + AAC in MP4; HEVC Main 10 for HDR/10-bit) without visible quality loss and without losing original metadata. This release does the read-only scan only - probe every video, apply a rule-id decision table (never touch / keep / remux / re-encode / review / repair-first) and write plan.json, report.csv, review.csv, report.html and summary.txt. Never touches Live Photo motion parts, Dolby Vision, spatial video, slow-motion, Apple-paired files, *.photoslibrary, reference folders, cloud placeholders or files still syncing. Use when the user wants to standardise, convert, remux or check old videos (AVI, MPEG-2, DV, WMV, MKV, HDR) for compatibility.
+description: Convert (plan, apply, undo) a personal video library to one widely playable standard. Plan how to bring a personal video library to one widely playable standard (H.264 + AAC in MP4; HEVC Main 10 for HDR/10-bit) without visible quality loss and without losing original metadata. Scan is read-only (decision table, plan.json, reports); apply converts a reviewed plan with a metadata parity gate and structural checks, keeps every original in media-convert-backup/, and undo restores them. Never touches Live Photo motion parts, Dolby Vision, spatial video, slow-motion, Apple-paired files, *.photoslibrary, reference folders, cloud placeholders or files still syncing. Use when the user wants to standardise, convert, remux or check old videos (AVI, MPEG-2, DV, WMV, MKV, HDR) for compatibility.
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg + ffprobe (libx264; libx265 recommended) and exiftool. scripts/check_prereqs.sh checks them.
 metadata:
@@ -9,17 +9,17 @@ metadata:
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
-# Media convert (scan part)
+# Media convert
 
-Status: **scan only (card C02)**. `apply.py` / `undo.py` (converter with metadata parity gate,
-quality report) arrive in later releases. Nothing here encodes or writes next to the media.
+Status: scan (C02) + apply/undo (C03). SSIM/PSNR/VMAF quality metrics arrive with card C04
+(`quality_hook` in apply.py is the extension point; until then quality is reported `not_run`).
 
 Pipeline position: `media-repair -> media-organize -> media-dedup -> media-sensitive -> media-convert`
 (convert runs last; a changed extension keeps the stem: `X.AVI` -> `X.mp4`).
 
 ## Golden rules
 1. **Not touching a file is a valid, often the best, outcome.** Most files end as `keep` or `never`.
-2. **Scan is read-only.** It writes only to `--out PLAN_DIR`.
+2. **Scan is read-only.** It writes only to `--out PLAN_DIR`. `apply.py` is a dry-run unless you pass `--apply`.
 3. **Correctness over speed:** every candidate is probed and fully decoded (`ffmpeg -xerror -f null`)
    before it can be planned; a broken file is `repair-first`, never converted.
 4. **Never invent data.** Cases the spec refuses to guess are `review`, with the loss named.
@@ -59,3 +59,24 @@ Rule ids: N1 photoslibrary, N2 reference folder, N3 placeholder / too young, N4 
 N5 Dolby Vision, N6 spatial, N7 > 61 fps, N8 Apple content identifier, R1 repair-first, K1 keep,
 V1 master, V2 uncarryable data stream, V3 bitmap subtitles, V4 HDR10+, V5 name collision,
 M1 remux, E1 re-encode, E2 optional recompress. Details: `references/decision-table.md`.
+
+### 3. Review, apply, undo
+Ask the user, in this order, and do not continue without an answer:
+1. "Here is the summary and report.html. Do you accept the plan (files listed as remux / re-encode, the planned
+   losses, items in review.csv left alone)?" Re-scan with other flags if they want something different.
+2. Run the dry-run and show it: `python3 -I scripts/apply.py PLAN_DIR` (checks staleness, writes nothing).
+3. "Apply now? Originals are moved to `media-convert-backup/` (same folder tree) and never deleted."
+   Then `python3 -I scripts/apply.py PLAN_DIR --apply [--only ID,...] [--limit N]`. Re-running is safe: done items are skipped.
+4. Report `summary:` and every `rejected` / `refused` item with its reason (journal.jsonl, mapping.csv).
+   A rejected item left the original untouched. Never retry by loosening a check.
+5. Undo on request: `python3 -I scripts/undo.py PLAN_DIR [--dry-run] [--only ID,...]`. It restores originals only
+   when the converted file is still byte-identical to what was written; otherwise it refuses that item.
+6. Only the user empties `media-convert-backup/`.
+
+What apply checks before it replaces anything (any failure keeps the original and removes the temp file):
+stale plan (size, mtime, SHA-256, ffmpeg/ffprobe/exiftool versions), *.photoslibrary / reference folders, free space
+(2x size + 1 GiB), full decode without errors, codec/tag/pix_fmt, duration within one frame, packet count and
+timestamps, bit-exact video for remux, `moov` before `mdat`, and the metadata parity gate
+(`references/parity-allowlist.tsv`, `references/metadata.md`): any lost or changed tag outside the allowlist, any lost
+stream, language, chapter or rotation is a FAIL. File mtime and (macOS) birth time are restored; on Linux birth time
+cannot be set and is reported as skipped.

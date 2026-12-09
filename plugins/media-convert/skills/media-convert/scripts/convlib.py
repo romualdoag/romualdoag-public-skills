@@ -400,3 +400,29 @@ def parse_pts_csv(text):
         if re.fullmatch(r"-?\d+", line):
             out.append(int(line))
     return out
+
+
+def fill_pts(pairs):
+    """pairs: [(pts|None, dts|None)] in packet order. Some demuxers (MPEG-PS on some ffmpeg builds)
+    leave the PTS of an occasional packet unset (`N/A`). Dropping it would punch a hole in the
+    timeline and make a constant-frame-rate file look VFR, so an unknown PTS is estimated as
+    dts + the median (pts - dts) of the packets that have both. Returns a list of ints."""
+    diffs = sorted(p - d for p, d in pairs if p is not None and d is not None)
+    off = diffs[len(diffs) // 2] if diffs else 0
+    out = []
+    for p, d in pairs:
+        if p is not None:
+            out.append(p)
+        elif d is not None:
+            out.append(d + off)
+    return out
+
+
+def parse_pts_dts_csv(text):
+    pairs = []
+    for line in text.splitlines():
+        f = line.strip().split(",")
+        if len(f) < 2:
+            continue
+        pairs.append(tuple(int(x) if re.fullmatch(r"-?\d+", x) else None for x in f[:2]))
+    return fill_pts(pairs)
