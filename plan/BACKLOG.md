@@ -45,14 +45,14 @@ DoD: GitHub Actions runs doctor `--install --yes --all` then all plugin tests in
 and on `macos-latest`; badge in README. Failures become cards, not skips.
 
 ## dedup lane (branch wip/media-dedup has scan.py/simlib.py/doctor)
-**D01 - keeper ranking + determinism** - tier L (spec) then M - deps: T01
+**D01 - keeper ranking + determinism** - tier L (spec) then M - deps: T01 - status: done (PR #2)
 files: `plugins/media-dedup/skills/media-dedup/scripts/scan.py`
 DoD: rank = reference > pixels > bit depth > camera original (not re-encoded) > codec class
 (lossless/original codec before re-encode) > bitrate only within the same codec > Live Photo >
 metadata richness > older capture > path (lexicographic) - no "first found"; same input order
 -> same plan bytes (test runs scan twice).
 
-**D02 - verification thoroughness** - tier L - deps: D01
+**D02 - verification thoroughness** - tier L - deps: D01 - note: calibrate.py on synthetic patterns gives worst SAME max_tile 19.42 > 10 - investigate first
 files: `simlib.py`, `scan.py`, `tests/calibrate.py`
 DoD: images compared at up to 512 px; videos verified at all informative points (10..90 %) with
 time alignment (native frame rate window + exact instant, already in wip) and decoded-audio
