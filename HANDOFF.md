@@ -198,6 +198,12 @@ estimation, no identity.
   max frame tier, `sensitive` needs >= 2 hit frames or one very strong frame (replaces
   "max + mean" in section 7). Python 3.9 gets onnxruntime 1.19.2 (doctor pins per version).
 
+- **media-convert decisions (2026-12-09, spec PR #7):** D1 output = replace + original moved to
+  `media-convert-backup/` (same tree, never deleted); D2 AC-3/E-AC-3 -> AAC 256k/512k;
+  D3 interlaced MPEG-2/DV = KEEP interlaced (no deinterlace by default; bwdif only opt-in);
+  D4 quality metrics below threshold = apply and WARN only (structural failures - decode errors,
+  duration/frame/timestamp mismatch, metadata parity - still block, per SPEC section 5).
+
 ## 9. Session 2026-12-09 (late) - dedup audit + multi-agent framework
 - Dedup run 2 (time-aligned check, ~3.2k units, ~11 min) found 100 groups / 614 related vs run 1's
   111 / 391: 49 pairs run 1 had grouped were lost. Cause: the alignment window sampled at 10 fps

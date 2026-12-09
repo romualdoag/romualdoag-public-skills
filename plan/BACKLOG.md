@@ -85,9 +85,9 @@ DoD: when a non-keeper has capture date/GPS the keeper lacks, `apply.py --merge-
 them to the keeper's XMP sidecar (never into the media file), journaled and undoable.
 
 ## convert lane (design in HANDOFF section 4)
-**C01 - spec** - tier L - deps: T01 - status: doing. Output: `plugins/media-convert/SPEC.md` with decision table
+**C01 - spec** - tier L - deps: T01 - status: done (PR #7; user decisions in HANDOFF section 8). Output: `plugins/media-convert/SPEC.md` with decision table
 (keep / remux / re-encode / never touch), profiles, metadata-parity allowlist, HDR rules.
-**C02 - probe + decision engine (read-only plan)** - tier M - deps: C01.
+**C02 - probe + decision engine (read-only plan)** - tier M - deps: C01 - status: doing.
 **C03 - converter with metadata parity gate** - tier M - deps: C02. FAIL if exiftool diff loses
 non-allowlisted tags; keep rotation, file dates, Apple Keys; temp file + verify + atomic replace via
 backup (reuse media-repair `replace_original.py` logic).
