@@ -15,6 +15,7 @@ Usage:
   --no-blur            UNBLURRED thumbnails in the report (prints a warning; default is medium blur)
   --even-points N      evenly spaced video instants (default 20)
   --scene-threshold X  ffmpeg scene-change threshold (default 0.3)
+  --tz ZONE            time zone for UTC-based date sources (default: local; e.g. America/Sao_Paulo)
   --mock FILE          classifier scores from a JSON file (tests only; see classify.py)
 
 The scan never guesses: if onnxruntime/numpy or the verified models are missing it stops and prints
@@ -160,6 +161,22 @@ def link_live_photos(groups):
                     head["sidecars"] += g["sidecars"]
                     merged.add(id(g))
     return [g for g in groups if id(g) not in merged]
+
+
+def resolve_capture(g, meta, tz):
+    """Capture date of one unit via medialib.resolve_date (same priority as media-organize:
+    XMP sidecar > Takeout JSON > EXIF > QuickTime keys > ... > filename). Only a result whose
+    status is `ok` is recorded; suspicious, low-confidence or missing dates stay null (never invented).
+    Returns (iso local datetime or None, source or None)."""
+    main = g["members"][0]
+    xmp = next((s for s in g["sidecars"] if s.lower().endswith(".xmp")), None)
+    tj = next((s for s in g["sidecars"] if s.lower().endswith(".json")), None)
+    tko = ml.read_takeout_time(tj) if tj else None
+    info = ml.resolve_date(main, meta.get(os.path.abspath(main), {}),
+                           meta.get(os.path.abspath(xmp), {}) if xmp else {}, tko, tz)
+    if info["status"] == "ok" and info["datetime"]:
+        return info["datetime"].isoformat(), info["source"]
+    return None, None
 
 
 def rnd(x):
@@ -349,6 +366,7 @@ def main(argv=None):
     ap.add_argument("--no-blur", action="store_true")
     ap.add_argument("--even-points", type=int, default=20)
     ap.add_argument("--scene-threshold", type=float, default=0.3)
+    ap.add_argument("--tz", default="local")
     ap.add_argument("--mock")
     a = ap.parse_args(argv)
 
@@ -406,6 +424,14 @@ def main(argv=None):
             continue
         units_in.append(g)
 
+    tz = ml.tzinfo(a.tz)
+    paths = [p for g in units_in for p in g["members"]] + \
+            [s for g in units_in for s in g["sidecars"] if s.lower().endswith(".xmp")]
+    try:
+        meta = ml.exiftool_json(paths)
+    except RuntimeError as exc:
+        sys.stderr.write("WARNING: %s - embedded dates unavailable; only filename dates are used.\n" % exc)
+        meta = {}
     work = tempfile.mkdtemp(prefix="media-sensitive-")
     units = []
     try:
@@ -413,6 +439,7 @@ def main(argv=None):
             uid = hashlib.sha256(g["members"][0].encode("utf-8", "surrogateescape")).hexdigest()[:16]
             res = scan_group(g, uid, backend, th, a, work, thumbs_dir)
             res["id"] = uid
+            res["capture_date"], res["date_source"] = resolve_capture(g, meta, tz)
             res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image")
                             for p in g["members"]]
             res["sidecars"] = [file_rec(p, g["root"], "sidecar") for p in g["sidecars"]]

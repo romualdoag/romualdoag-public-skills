@@ -17,6 +17,7 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "skills", "media-sensitive", "scripts")
 sys.path.insert(0, SCRIPTS)
+import apply as ap  # noqa: E402
 import fetch_models as fm  # noqa: E402
 import frames as fr  # noqa: E402
 import tiers  # noqa: E402
@@ -360,6 +361,7 @@ def run(work):
         print("skip real-model test (onnxruntime or verified weights absent)")
 
     apply_tests(work)
+    date_tests(work)
 
 
 # ---- apply / undo ----------------------------------------------------------------------------
@@ -619,6 +621,119 @@ def apply_tests(work):
     check("--dest inside a Photos library refused", r.returncode != 0 and snap(lib) == before)
     r = run_apply([plan, "--disposition", "rename", "--tiers", "safe"])
     check("--tiers refuses `safe`", r.returncode != 0)
+
+
+
+XMP = ('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+       '<rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:DateCreated="%s"/>'
+       '</rdf:RDF></x:xmpmeta>')
+
+
+def date_tests(work):
+    """S03b: capture date in scan.py (medialib.resolve_date) -> move lands in YYYY/; atomic no-overwrite."""
+    if not shutil.which("exiftool"):
+        print("skip date tests (exiftool absent)")
+        return
+    w = os.path.join(work, "dt")
+    lib, out, dest = os.path.join(w, "lib"), os.path.join(w, "out"), os.path.join(w, "dest")
+    d = os.path.join(lib, "box")
+    img(os.path.join(d, "exif_only.jpg"))
+    img(os.path.join(d, "sidecar_wins.jpg"))
+    img(os.path.join(d, "IMG_20210501_123456.jpg"))
+    img(os.path.join(d, "nodate.jpg"))
+    for f, v in (("exif_only.jpg", "2020:06:07 08:09:10"), ("sidecar_wins.jpg", "2019:01:02 03:04:05")):
+        r = sh(["exiftool", "-q", "-overwrite_original", "-DateTimeOriginal=" + v, os.path.join(d, f)])
+        assert r.returncode == 0, r.stderr
+        old(os.path.join(d, f))
+    side = os.path.join(d, "sidecar_wins.xmp")
+    with open(side, "w", encoding="utf-8") as fh:
+        fh.write(XMP % "2022-03-04T10:11:12")
+    old(side)
+    names = ("exif_only", "sidecar_wins", "IMG_20210501_123456", "nodate")
+    mock = write_json(os.path.join(w, "mock.json"), {"files": {
+        n + ".jpg": {"det_core": 0.8, "second": 0.7} for n in names}})
+    r = scan([lib], out, mock, ["--tz", "UTC"])
+    check("date: scan runs", r.returncode == 0, r.stderr[-300:])
+    plan = plan_of(out)
+    by = {os.path.basename(u["files"][0]["path"]): u for u in plan["units"]}
+    check("date: capture_date from EXIF", by["exif_only.jpg"]["capture_date"] == "2020-06-07T08:09:10"
+          and by["exif_only.jpg"]["date_source"] == "EXIF DateTimeOriginal", str(by["exif_only.jpg"]["capture_date"]))
+    check("date: XMP sidecar wins over EXIF", by["sidecar_wins.jpg"]["capture_date"] == "2022-03-04T10:11:12"
+          and by["sidecar_wins.jpg"]["date_source"].startswith("sidecar"), str(by["sidecar_wins.jpg"]))
+    check("date: from filename", by["IMG_20210501_123456.jpg"]["capture_date"] == "2021-05-01T12:34:56"
+          and by["IMG_20210501_123456.jpg"]["date_source"] == "filename", str(by["IMG_20210501_123456.jpg"]))
+    check("date: none -> null (never invented, mtime ignored)",
+          by["nodate.jpg"]["capture_date"] is None and by["nodate.jpg"]["date_source"] is None)
+    r = sh([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), os.path.join(out, "plan.json"),
+            "--disposition", "move", "--dest", dest, "--apply"])
+    got = {os.path.relpath(os.path.join(dd, f), dest) for dd, _, fs in os.walk(dest) for f in fs}
+    want = {"_sensivel/2020/exif_only.jpg", "_sensivel/2022/sidecar_wins.jpg", "_sensivel/2022/sidecar_wins.xmp",
+            "_sensivel/2021/IMG_20210501_123456.jpg", "_sensivel/sem-data/nodate.jpg"}
+    check("date: move files units under YYYY/ (sem-data/ when unknown)", r.returncode == 0 and want <= got,
+          r.stdout + r.stderr + str(sorted(got)))
+
+    # atomic no-overwrite: the destination appears between the check and the write
+    w2 = os.path.join(work, "dt2")
+    real_same, real_sha = ap.same_device, ap.sha256
+
+    def fresh(name):
+        src, dst = os.path.join(w2, name, "src.bin"), os.path.join(w2, name, "out", "dst.bin")
+        os.makedirs(os.path.dirname(src))
+        with open(src, "wb") as fh:
+            fh.write(b"source")
+        return src, dst, hashlib.sha256(b"source").hexdigest()
+
+    def squat(dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "wb") as fh:
+            fh.write(b"someone else")
+
+    def intact(src, dst):
+        return open(src, "rb").read() == b"source" and open(dst, "rb").read() == b"someone else" \
+            and not [f for f in os.listdir(os.path.dirname(dst)) if f.endswith("-tmp")]
+
+    src, dst, dg = fresh("link")
+    ap.same_device = lambda a, b: (squat(dst), True)[1]
+    try:
+        ap.move_file(src, dst, dg)
+        ok = False
+    except RuntimeError:
+        ok = intact(src, dst)
+    finally:
+        ap.same_device = real_same
+    check("no-overwrite: dst appears before os.link -> refused, nothing lost", ok)
+
+    src, dst, dg = fresh("copy")
+    ap.same_device = lambda a, b: False
+    calls = []
+    ap.sha256 = lambda p: (calls.append(p), squat(dst) if len(calls) == 1 else None, real_sha(p))[2]
+    try:
+        ap.move_file(src, dst, dg)
+        ok = False
+    except RuntimeError:
+        ok = intact(src, dst)
+    finally:
+        ap.same_device, ap.sha256 = real_same, real_sha
+    check("no-overwrite: dst appears during the copy path -> refused, tmp cleaned", ok)
+
+    src, dst, dg = fresh("nolink")
+    real_link = os.link
+
+    def nolink(a, b):
+        raise OSError(1, "Operation not permitted")
+    os.link = nolink
+    try:
+        ap.move_file(src, dst, dg)
+    finally:
+        os.link = real_link
+    check("no hard links (EPERM): falls back to exclusive copy, verified, source removed",
+          open(dst, "rb").read() == b"source" and not os.path.exists(src)
+          and os.listdir(os.path.dirname(dst)) == ["dst.bin"])
+
+    src, dst, dg = fresh("plain")
+    ap.move_file(src, dst, dg)
+    check("move_file same device: link + verify + unlink", open(dst, "rb").read() == b"source"
+          and not os.path.exists(src) and os.stat(dst).st_nlink == 1)
 
 
 if __name__ == "__main__":
