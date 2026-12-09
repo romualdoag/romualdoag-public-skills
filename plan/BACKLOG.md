@@ -135,7 +135,7 @@ Temp frames are deleted after verdicts. Tests with a fake verdicts file.
 **O01 - integrate dedup + doctor** - tier M - deps: T02, D03
 DoD: `recover_dates.py --search` accepts a media-dedup plan.json to reuse matches; SKILL.md
 pipeline order dedup -> organize documented in both skills.
-**O03 - preserve `.nsfw` marker** - tier M - deps: O01 - DoD: scan/apply keep
+**O03 - preserve `.nsfw` marker** - tier M - deps: O01 - status: done (PR #15; `_sensivel/_quarentena/` always skipped) - DoD: scan/apply keep
 `<name>.nsfw.<ext>` (and on sidecars/Live partner) when renaming; test added.
 
 **O02 - locale folders + Takeout real-export checks** - tier M - deps: O01, user Takeout available.
