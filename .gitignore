@@ -1,0 +1,18 @@
+# never commit user media or test output
+*.mp4
+*.mov
+*.m4a
+*.mkv
+*.webm
+*.avi
+*.jpg
+*.jpeg
+*.png
+*.heic
+*.wav
+*.mp3
+*.flac
+*.img
+*.map
+__pycache__/
+.DS_Store

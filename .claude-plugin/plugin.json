@@ -1,0 +1,7 @@
+{
+  "name": "media-repair",
+  "version": "0.1.0",
+  "description": "Diagnose and repair media files that look corrupted (video, photo, audio) locally with ffmpeg, untrunc, exiftool, PhotoRec and ddrescue. No hooks, no MCP, never modifies originals.",
+  "license": "MIT",
+  "keywords": ["ffmpeg", "video-repair", "photo-recovery", "untrunc", "photorec", "media", "corrupted-files"]
+}

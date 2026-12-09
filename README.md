@@ -1,0 +1,116 @@
+# media-repair - skill para reparar mídia "corrompida"
+
+Uma [Agent Skill](https://docs.claude.com/en/docs/agents-and-tools/agent-skills/overview)
+para Claude Code (e outros agentes compatíveis com `SKILL.md`) que **diagnostica
+antes de reparar** vídeos, fotos e áudios que parecem corrompidos - tudo local,
+com ferramentas open source consagradas, sem nunca alterar o original.
+
+> English: a local-only, audit-friendly skill that triages "corrupted" media with
+> ffprobe/ffmpeg (+ untrunc, exiftool, PhotoRec, ddrescue), picks a playbook by
+> verdict, writes repairs to new files and verifies the result. See `skills/media-repair/SKILL.md`.
+
+## Por que existe
+
+Uma [pesquisa](#contexto) em dez/2026 não encontrou nenhuma skill ou servidor MCP
+de reparo de mídia que fosse ao mesmo tempo popular, mantido e auditável. E
+muitos arquivos "corrompidos" não estão corrompidos: o
+[caso de prova](proof/README.md) deste repositório era um VP9 dentro de MP4 que
+o QuickTime/Fotos não abre - convertido sem perder nenhum quadro.
+
+## O que faz
+
+```
+check_prereqs.sh  ->  cópia segura + hash  ->  diagnose.py  ->  VERDICT  ->  playbook  ->  diagnose.py (OK?)  ->  relatório
+```
+
+| Veredito | Causa | Reparo |
+|---|---|---|
+| `OK` | arquivo sadio | extensão errada, app sem suporte, placeholder do iCloud |
+| `INCOMPATIBLE_CODEC` | VP9/AV1/HEVC/Opus/MKV num player que não suporta | converter só o stream incompatível |
+| `MISSING_INDEX` | gravação interrompida (MP4/MOV sem `moov`) | `untrunc` + vídeo de referência do mesmo aparelho |
+| `TRUNCATED` | download/cópia incompleta | remux do que existe |
+| `DECODE_ERRORS` | bit rot, setores ruins | remux tolerante -> re-encode |
+| `BAD_HEADER` | cabeçalho WAV / CRC PNG errados | reescrever cabeçalho / recalcular CRC |
+| `ZEROED` | arquivo só com zeros | recuperar do cartão/disco (ddrescue + PhotoRec) |
+| `NOT_MEDIA` | assinatura desconhecida | inspeção manual / carving |
+
+## Pré-requisitos
+
+`bash skills/media-repair/scripts/check_prereqs.sh` verifica tudo, mostra a
+versão instalada e, para o que faltar, o comando de instalação da sua
+plataforma (Homebrew, apt, dnf, pacman, winget). **Ele nunca instala nada**; a
+skill instrui o agente a mostrar o comando e pedir sua autorização.
+
+| Ferramenta | Nível | macOS |
+|---|---|---|
+| python3, ffmpeg/ffprobe | obrigatório | `brew install python ffmpeg` |
+| exiftool | recomendado | `brew install exiftool` |
+| mediainfo, jpeginfo, pngcheck | opcional | `brew install media-info jpeginfo pngcheck` |
+| untrunc | opcional (MP4 sem índice) | compilar do código-fonte - ver [prerequisites.md](skills/media-repair/references/prerequisites.md) |
+| photorec/testdisk, ddrescue | opcional (cartões/discos) | `brew install testdisk ddrescue` |
+| swift | opcional (`--apple`) | `xcode-select --install` |
+
+Tabela completa (Linux/Windows, fontes oficiais, para que serve cada um):
+[references/prerequisites.md](skills/media-repair/references/prerequisites.md).
+
+## Instalação
+
+**Claude Code (plugin):**
+```
+/plugin marketplace add romualdoag/media-repair-skill
+/plugin install media-repair@media-repair-skill
+```
+
+**Manual (qualquer agente com suporte a skills):**
+```bash
+git clone https://github.com/romualdoag/media-repair-skill
+cp -R media-repair-skill/skills/media-repair ~/.claude/skills/
+```
+
+Depois é só pedir: *"esse vídeo não abre no meu Mac, consegue consertar?"*
+
+## Segurança
+
+Skills de terceiros rodam com as suas permissões - estudos de 2026 encontraram
+centenas de skills maliciosas em marketplaces. Este repositório foi feito para
+ser auditado em minutos:
+
+- **Sem hooks, sem servidor MCP, sem dependências de rede.** Só Markdown e 4
+  scripts pequenos (`diagnose.py`, `png_fix_crc.py` - Python stdlib;
+  `check_prereqs.sh`; `apple_playable.swift`).
+- Scripts são **somente leitura** sobre a entrada; o único que grava
+  (`png_fix_crc.py`) recusa sobrescrever e exige um arquivo de saída novo.
+- Nada é enviado para a internet; a skill proíbe usar serviços de "reparo online".
+- Nada é instalado sem pedir. Fontes de instalação: gerenciador de pacotes do
+  sistema ou site oficial do projeto.
+- Leia antes de instalar: `skills/media-repair/SKILL.md` e `scripts/`.
+  Prefira fixar um commit (`git checkout <sha>`).
+
+## Testes
+
+```bash
+python3 -I tests/run_tests.py
+```
+Gera 11 amostras danificadas sinteticamente com ffmpeg, confere o veredito e
+aplica o reparo do playbook, esperando `OK` no final. Nenhuma mídia pessoal
+é usada nem versionada (`.gitignore` bloqueia arquivos de mídia).
+
+## Limitações
+
+- Bytes que não existem não voltam: truncamento e zeros só se resolvem com
+  outra cópia ou recuperação do dispositivo original.
+- `MISSING_INDEX` depende do untrunc e de um vídeo de referência compatível.
+- PhotoRec é interativo; a skill orienta o usuário a executá-lo.
+- `--apple` só funciona no macOS com as Command Line Tools.
+
+## Contexto
+
+Criado a partir de uma pesquisa sobre skills/MCPs de reparo de mídia
+(dez/2026): a única skill dedicada encontrada tinha 8 instalações; as skills
+de ffmpeg populares não cobrem índice ausente, cartões ou imagens; e não
+havia nenhum MCP que reparasse mídia de fato.
+
+## Licença
+
+MIT - ver [LICENSE](LICENSE). As ferramentas externas têm licenças próprias
+(FFmpeg LGPL/GPL, untrunc GPL-2.0, TestDisk/PhotoRec GPL, ddrescue GPL, ExifTool Perl/Artistic).

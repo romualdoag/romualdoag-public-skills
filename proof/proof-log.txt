@@ -1,0 +1,62 @@
+$ bash scripts/check_prereqs.sh
+media-repair prerequisites  (os=Darwin, package manager=brew)
+
+  [ok]      python3    required Python 3.15.2
+  [ok]      ffmpeg     required ffmpeg version 9.1 Copyright (c) 2000-2026 the FFmpeg developers
+  [ok]      ffprobe    required ffprobe version 9.1 Copyright (c) 2007-2026 the FFmpeg developers
+  [ok]      exiftool   recommended 13.66
+  [ok]      mediainfo  optional MediaInfoLib - v26.10
+  [MISSING] untrunc    optional MP4/MOV with missing 'moov' index (interrupted recording)
+            install: build from source: git clone https://github.com/anthwlock/untrunc && cd untrunc && CPPFLAGS=-I/opt/homebrew/include LDFLAGS=-L/opt/homebrew/lib make
+            source:  https://github.com/anthwlock/untrunc
+  [ok]      jpeginfo   optional jpeginfo v1.7.1  aarch64-apple-darwin27.0.0 (Oct 29 2023)
+  [ok]      pngcheck   optional PNGcheck, version 4.0.1,
+  [ok]      photorec   optional PhotoRec 7.2, Data Recovery Utility, February 2024
+  [ok]      ddrescue   optional GNU ddrescue 1.30
+  [ok]      swift      optional swift-driver version: 1.168.6 Apple Swift version 6.4.2 (swiftlang-6.4
+
+RESULT: required tools ok; optional missing: untrunc (install only if the playbook needs it, after asking).
+
+$ shasum -a 256 ORIGINAL
+932dbe42113e08472229e34a1435cbdbe3e17027e7ea79296663f08b835e0e08  ORIGINAL
+
+$ python3 -I scripts/diagnose.py sample.mp4 --apple
+file:       sample.mp4
+size:       481715 bytes   zero bytes: 24.1%
+signature:  mp4   container: mov,mp4,m4a,3gp,3g2,mj2   duration: 7.174966
+atoms:      ftyp@0+24  moov@24+3376  mdat@3400+478315
+stream:     index=0, codec_type=video, codec_name=vp9, codec_tag_string=vp09, width=352, height=640, pix_fmt=yuv420p, duration=7.000000, nb_frames=210
+stream:     index=1, codec_type=audio, codec_name=aac, codec_tag_string=mp4a, sample_rate=44100, channels=2, duration=7.174966, nb_frames=309
+decode:     0 error line(s)
+apple:      {"isPlayable": false, "tracks": [{"fourcc": "vp09", "playable": false, "type": "vide"}, {"fourcc": "aac ", "playable": true, "type": "soun"}]}
+finding:    AVFoundation (QuickTime/Photos/Finder preview) says NOT playable: vide:vp09
+next:       play it in VLC/mpv to confirm the content is intact
+next:       or convert only the incompatible stream(s): references/video.md#incompatible-codec
+VERDICT: INCOMPATIBLE_CODEC - the file is NOT corrupted - it decodes cleanly, but common players (QuickTime, Photos, iOS, many TVs) do not support video codec 'vp9'
+
+$ ffmpeg -nostdin -i sample.mp4 -map 0 -c:v libx264 -crf 18 -preset medium -pix_fmt yuv420p -c:a copy -movflags +faststart -map_metadata 0 sample_fixed.mp4
+(exit 0)
+
+$ python3 -I scripts/diagnose.py sample_fixed.mp4 --apple
+file:       sample_fixed.mp4
+size:       851617 bytes   zero bytes: 14.0%
+signature:  mp4   container: mov,mp4,m4a,3gp,3g2,mj2   duration: 7.174966
+atoms:      ftyp@0+32  moov@32+8245  free@8277+8  mdat@8285+843332
+stream:     index=0, codec_type=video, codec_name=h264, codec_tag_string=avc1, width=352, height=640, pix_fmt=yuv420p, duration=7.000000, nb_frames=210
+stream:     index=1, codec_type=audio, codec_name=aac, codec_tag_string=mp4a, sample_rate=44100, channels=2, duration=7.174966, nb_frames=309
+decode:     0 error line(s)
+apple:      {"isPlayable": true, "tracks": [{"fourcc": "avc1", "playable": true, "type": "vide"}, {"fourcc": "aac ", "playable": true, "type": "soun"}]}
+VERDICT: OK - decodes cleanly with ffmpeg; if a specific app still refuses it, check the extension, file permissions/quarantine, or iCloud 'download pending' state
+
+$ ffprobe (before / after)
+# sample.mp4
+stream|codec_name=vp9|width=352|height=640|duration=7.000000|nb_frames=210
+stream|codec_name=aac|duration=7.174966|nb_frames=309
+format|size=481715
+# sample_fixed.mp4
+stream|codec_name=h264|width=352|height=640|duration=7.000000|nb_frames=210
+stream|codec_name=aac|duration=7.174966|nb_frames=309
+format|size=851617
+
+$ shasum -a 256 ORIGINAL   (after)
+932dbe42113e08472229e34a1435cbdbe3e17027e7ea79296663f08b835e0e08  ORIGINAL
