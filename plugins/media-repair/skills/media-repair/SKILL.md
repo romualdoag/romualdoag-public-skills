@@ -39,8 +39,14 @@ first, repair second, and always prove the result.
 
 ### 0. Prerequisites
 ```bash
-bash scripts/check_prereqs.sh            # or --video / --image / --audio / --recovery
+bash scripts/check_prereqs.sh --json
 ```
+Read `required_ok`, `tools`, `notes`. If something is missing: show the user
+`prerequisite_steps` + `install_required` (or `install_all` for the optional tools too), ask,
+and only after a yes run `bash scripts/check_prereqs.sh --install --yes` (add `--all` for optional).
+If `install_blocked` is set (Homebrew or Packman missing) show `manual_steps` to the user: the
+script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's ffmpeg-free lacks
+libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
 `ffmpeg`, `ffprobe` and `python3` are required; everything else is optional and
 only needed by specific playbooks. Full table with what/why/check/install:
 [references/prerequisites.md](references/prerequisites.md). If something is

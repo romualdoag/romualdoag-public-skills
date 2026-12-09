@@ -37,9 +37,14 @@ decision explained.
 
 ### 0. Prerequisites
 ```bash
-bash scripts/check_prereqs.sh
+bash scripts/check_prereqs.sh --json
 ```
-Show missing tools with the printed install line and ask before installing.
+Read `required_ok`, `tools`, `notes`. If something is missing: show the user
+`prerequisite_steps` + `install_required` (or `install_all` for the optional tools too), ask,
+and only after a yes run `bash scripts/check_prereqs.sh --install --yes` (add `--all` for optional).
+If `install_blocked` is set (Homebrew or Packman missing) show `manual_steps` to the user: the
+script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's ffmpeg-free lacks
+libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
 
 ### 1. Prepare sources
 - **Google Takeout:** extract **all** zip parts into one folder first (a photo's
