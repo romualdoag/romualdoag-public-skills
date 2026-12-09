@@ -44,7 +44,7 @@ DoD: GitHub Actions runs doctor `--install --yes --all` then all plugin tests in
 `debian:stable`, `ubuntu:latest`, `fedora:latest` (+RPM Fusion), `archlinux`, `alpine:latest`,
 and on `macos-latest`; badge in README. Failures become cards, not skips.
 
-**T04 - doctor on Arch: pacman provider prompt** - tier M - deps: T03 - status: doing
+**T04 - doctor on Arch: pacman provider prompt** - tier M - deps: T03 - status: done (PR #9)
 pacman stops at "2 providers for jack" even with --noconfirm in CI; name the provider explicitly
 (e.g. add `pipewire-jack` or `jack2` to the pacman ffmpeg package list) and add a DOCTOR_PM=pacman test.
 DoD: archlinux:latest CI job green.
