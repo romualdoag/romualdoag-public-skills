@@ -28,7 +28,7 @@ def unit(path, **kw):
 
 
 def winner(units, refs=()):
-    return scan.rank_group(units, list(refs))[0]["path"]
+    return scan.rank_group(units, list(refs))[0][0]["path"]
 
 
 class RankingRules(unittest.TestCase):
@@ -36,7 +36,7 @@ class RankingRules(unittest.TestCase):
         a = unit("/m/a.jpg", w=4032, h=3024)
         b = unit("/m/b.jpg", w=1920, h=1080)
         self.assertEqual(winner([b, a]), "/m/a.jpg")
-        _, name, why = scan.keeper_compare(a, b, [])
+        name, why = scan.keeper_compare(a, b, [], True)
         self.assertEqual(name, "pixels")
         self.assertIn("fewer pixels 1920x1080 < 4032x3024", why)
 
@@ -47,14 +47,26 @@ class RankingRules(unittest.TestCase):
         a = unit("/m/a.mp4", kind="video", codec="avc1", duration=10.0, size=1_000_000)
         b = unit("/m/b.mp4", kind="video", codec="avc1", duration=10.0, size=5_000_000)
         self.assertEqual(winner([a, b]), "/m/b.mp4")
-        self.assertEqual(scan.keeper_compare(b, a, [])[1], "bitrate/size")
+        self.assertEqual(scan.keeper_compare(b, a, [], True)[0], "bitrate/size")
 
     def test_different_codec_ignores_bitrate(self):
         # both class 1 (transcoded), different codecs: bitrate must not decide -> path does
         a = unit("/m/a.mp4", kind="video", codec="avc1", duration=10.0, size=1_000_000, transcoded=True)
         b = unit("/m/b.mp4", kind="video", codec="vp09", duration=10.0, size=9_000_000, transcoded=True)
         self.assertEqual(winner([b, a]), "/m/a.mp4")
-        self.assertEqual(scan.keeper_compare(a, b, [])[1], "path")
+        self.assertEqual(scan.keeper_compare(a, b, [], False)[0], "path")
+
+    def test_mixed_codec_group_is_order_independent(self):
+        # HEVC high, HEVC low, H.264 highest: mixed codecs -> bitrate skipped for the WHOLE
+        # group, so the older-path tie-break decides; every permutation gives the same keeper.
+        import itertools
+        us = [unit("/m/c.mp4", kind="video", codec="hvc1", duration=10.0, size=8_000_000),
+              unit("/m/b.mp4", kind="video", codec="hvc1", duration=10.0, size=1_000_000),
+              unit("/m/a.mp4", kind="video", codec="avc1", duration=10.0, size=9_000_000)]
+        self.assertFalse(scan.same_codec_group(us))
+        results = {tuple(u["path"] for u in scan.rank_group(list(p), [])[0])
+                   for p in itertools.permutations(us)}
+        self.assertEqual(results, {("/m/a.mp4", "/m/b.mp4", "/m/c.mp4")})
 
     def test_camera_original_beats_transcoded(self):
         a = unit("/m/a.mp4", kind="video", codec="avc1", transcoded=True)

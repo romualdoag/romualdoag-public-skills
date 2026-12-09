@@ -362,61 +362,54 @@ def pathkey(u):
     return os.path.normpath(u["path"]).replace(os.sep, "/")
 
 
-# Components, most important first: (name, bigger-wins value, loss-reason template).
-def _components(a, b, refs):
-    """Yield (name, cmp, reason) for a vs b; cmp>0 means a wins. Pure and deterministic."""
-    def hi(x, y):
-        return (x > y) - (x < y)
-    ra, rb = is_reference(a, refs), is_reference(b, refs)
-    yield "reference", hi(ra, rb), "not under a --reference folder"
-    yield "pixels", hi(a["pixels"], b["pixels"]), \
-        f"fewer pixels {b['w']}x{b['h']} < {a['w']}x{a['h']}"
-    yield "bit depth", hi(a["bitdepth"], b["bitdepth"]), \
-        f"lower bit depth {b['bitdepth']} < {a['bitdepth']}"
-    yield "camera original", hi(not a["transcoded"], not b["transcoded"]), \
-        "re-encoded by a service/tool (not the camera original)"
-    yield "codec class", hi(codec_class(a), codec_class(b)), \
-        f"lower codec class {codec_class(b)} < {codec_class(a)} ({codec_id(b) or '?'} vs {codec_id(a) or '?'})"
-    same = codec_id(a) == codec_id(b)
-    yield "bitrate/size", (hi(rate(a), rate(b)) if same else 0), \
-        (f"lower bitrate {rate(b) / 1e6:.2f} < {rate(a) / 1e6:.2f} Mbit/s" if a["kind"] == "video"
-         else f"smaller file {b['size']} < {a['size']} bytes")
-    yield "Live Photo", hi(bool(a["live"]), bool(b["live"])), "no Live Photo pair"
-    yield "metadata", hi(meta_richness(a), meta_richness(b)), \
-        f"less metadata {meta_richness(b)} < {meta_richness(a)}"
-    ta, tb = capture_ts(a), capture_ts(b)
-    if ta is None or tb is None:
-        c = hi(ta is not None, tb is not None)  # missing date ranks after any date
+def same_codec_group(group_units):
+    """Step 6 applies only when ALL members share one codec (keeps the order a strict total order)."""
+    return len({codec_id(u) for u in group_units}) == 1
+
+
+def keeper_sort_key(u, refs, use_rate):
+    """Ascending tuple: sorted(units, key=...) puts the keeper FIRST. Most important first;
+    bigger-is-better values are negated, so only older date and path compare ascending."""
+    ts = capture_ts(u)
+    return (-is_reference(u, refs), -u["pixels"], -u["bitdepth"], -(not u["transcoded"]),
+            -codec_class(u), -(rate(u) if use_rate else 0), -bool(u["live"]),
+            -meta_richness(u), ts is None, ts or 0.0, pathkey(u))
+
+
+KEY_NAMES = ["reference", "pixels", "bit depth", "camera original", "codec class", "bitrate/size",
+             "Live Photo", "metadata", "capture date", "capture date", "path"]
+
+
+def keeper_compare(win, lose, refs, use_rate):
+    """(component, reason) for the first component where `lose` lost to `win`."""
+    ka, kb = keeper_sort_key(win, refs, use_rate), keeper_sort_key(lose, refs, use_rate)
+    for n, (x, y) in enumerate(zip(ka, kb)):
+        if x != y:
+            name = KEY_NAMES[n]
+            break
     else:
-        c = hi(tb, ta)  # older wins
-    yield "capture date", c, "later or missing capture date"
-    yield "path", hi(pathkey(b), pathkey(a)), "path sorts later (final tie-break)"
-
-
-def keeper_compare(a, b, refs):
-    """(sign, reason): sign>0 when a is the better keeper; reason names the first component
-    where the loser lost. sign 0 only for the very same path."""
-    for name, c, why in _components(a, b, refs):
-        if c:
-            if c > 0:
-                return 1, name, why
-            # reason is written from the winner's side: recompute with roles swapped
-            for n2, c2, w2 in _components(b, a, refs):
-                if n2 == name:
-                    return -1, name, w2
-    return 0, "identical", "same path"
-
-
-def keeper_sort_key(refs):
-    """functools key: sorted(units, key=keeper_sort_key(refs)) puts the keeper FIRST.
-    Input is pre-sorted by path so the (rarely non-transitive) bitrate rule stays deterministic."""
-    import functools
-    return functools.cmp_to_key(lambda x, y: -keeper_compare(x, y, refs)[0])
+        return "identical", "same path"
+    reasons = {
+        "reference": "not under a --reference folder",
+        "pixels": f"fewer pixels {lose['w']}x{lose['h']} < {win['w']}x{win['h']}",
+        "bit depth": f"lower bit depth {lose['bitdepth']} < {win['bitdepth']}",
+        "camera original": "re-encoded by a service/tool (not the camera original)",
+        "codec class": f"lower codec class {codec_class(lose)} < {codec_class(win)} "
+                       f"({codec_id(lose) or '?'} vs {codec_id(win) or '?'})",
+        "bitrate/size": (f"lower bitrate {rate(lose) / 1e6:.2f} < {rate(win) / 1e6:.2f} Mbit/s"
+                         if win["kind"] == "video" else f"smaller file {lose['size']} < {win['size']} bytes"),
+        "Live Photo": "no Live Photo pair",
+        "metadata": f"less metadata {meta_richness(lose)} < {meta_richness(win)}",
+        "capture date": "later or missing capture date",
+        "path": "path sorts later (final tie-break)",
+    }
+    return name, reasons[name]
 
 
 def rank_group(group_units, refs):
-    """Deterministic order, best keeper first."""
-    return sorted(sorted(group_units, key=pathkey), key=keeper_sort_key(refs))
+    """Deterministic order, best keeper first. Returns (ranked, use_rate)."""
+    use_rate = same_codec_group(group_units)
+    return sorted(group_units, key=lambda u: keeper_sort_key(u, refs, use_rate)), use_rate
 
 
 # ------------------------------------------------------------------ main
@@ -558,7 +551,7 @@ def main():
     for gid, ids in groups.items():
         if len(ids) < 2:
             continue
-        ranked = rank_group([units[i] for i in ids], a["ref"])
+        ranked, use_rate = rank_group([units[i] for i in ids], a["ref"])
         keep = ranked[0]
         ids_set = set(ids)
         tiers = {edges[k][0] for k in edges if k[0] in ids_set and k[1] in ids_set}
@@ -572,7 +565,7 @@ def main():
             elif is_ref:
                 reason = "reference folder - never moved"
             else:
-                _, _, reason = keeper_compare(keep, u, a["ref"])
+                _, reason = keeper_compare(keep, u, a["ref"], use_rate)
             members.append({"path": u["path"], "keep": u is keep or is_ref, "reference": is_ref,
                             "keeper": u is keep, "reason": reason, "why": reason,
                             "evidence": ev[:2], "w": u["w"], "h": u["h"], "size": u["size"],
