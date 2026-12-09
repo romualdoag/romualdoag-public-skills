@@ -104,8 +104,14 @@ Unmanic, FileFlows, ffmpeg wiki recipes.
 **S01 - model spike (research only)** - tier M researcher + L review - deps: none - status: done (PR #4)
 DoD: comparison of local classifiers (licence, size, ONNX availability, CPU speed, reported
 accuracy, bias notes), weight hashes and download URLs; recommendation. No code in plugins/.
-**S02** status: done (PR #8; second opinion = AdamCodd ViT, LAION conversion deferred). **S03** status: doing. **S02..S05** - U2 answered (HANDOFF section 8): scan (read-only, blurred report), apply (dispositions), calibrate with
+**S02** status: done (PR #8; second opinion = AdamCodd ViT, LAION conversion deferred). **S03** status: done (PR #10). **S03b** status: doing. **S02..S05** - U2 answered (HANDOFF section 8): scan (read-only, blurred report), apply (dispositions), calibrate with
 mocked classifier + synthetic edge cases, docs (privacy/ethics), 10+ loops.
+
+**S03b - capture date in sensitive scan** - tier M - deps: S03
+scan.py records each unit's capture date using the same source priority as media-organize
+(XMP sidecar > Takeout JSON > EXIF DateTimeOriginal > QuickTime keys > filename), via medialib or a
+shared helper, so `apply.py --disposition move` files units under the right `YYYY/` instead of `sem-data/`.
+Also: move_file should not rely on os.rename for no-overwrite (use os.link + unlink or O_EXCL tmp).
 
 **S06 - agent-assisted tie-break (opt-in)** - tier L spec, M impl - deps: S03
 For files in `review` where the two local models DISAGREE, `scan.py --export-review` writes a few
