@@ -14,7 +14,7 @@ Blocking user inputs (ask in pt-BR, record answers in HANDOFF.md "Decisions"):
 
 ## Lanes and order
 ```
-shared : T01 -> T02 -> T03                         (everything else syncs after T01)
+shared : T01 -> T02 -> T03 -> T04                        (everything else syncs after T01)
 dedup  : D01 -> D02 -> D03 -> D04 -> D05 -> D06 -> D07
 convert: C01 -> C02 -> C03 -> C04 -> C05
 sensitive: S01 (research, parallel now) -> S02 -> S03 -> S04 -> S05 -> S06
@@ -38,11 +38,16 @@ tiny generated HEIF; `--json` `notes` is a list and valid JSON without python3; 
 correct for brew/apt/dnf/pacman/zypper/apk (DOCTOR_PM simulation test in tests/check_repo.py);
 SKILL.md of every skill tells the agent: run `--json`, show install command, ask, `--install --yes`.
 
-**T03 - Linux CI matrix** - tier M - deps: T02
+**T03 - Linux CI matrix** - tier M - deps: T02 - status: done (PR #6; archlinux job red -> T04)
 files: `.github/workflows/tests.yml`, `tests/ci/*.sh`
 DoD: GitHub Actions runs doctor `--install --yes --all` then all plugin tests in containers
 `debian:stable`, `ubuntu:latest`, `fedora:latest` (+RPM Fusion), `archlinux`, `alpine:latest`,
 and on `macos-latest`; badge in README. Failures become cards, not skips.
+
+**T04 - doctor on Arch: pacman provider prompt** - tier M - deps: T03 - status: doing
+pacman stops at "2 providers for jack" even with --noconfirm in CI; name the provider explicitly
+(e.g. add `pipewire-jack` or `jack2` to the pacman ffmpeg package list) and add a DOCTOR_PM=pacman test.
+DoD: archlinux:latest CI job green.
 
 ## dedup lane (branch wip/media-dedup has scan.py/simlib.py/doctor)
 **D01 - keeper ranking + determinism** - tier L (spec) then M - deps: T01 - status: done (PR #2)
