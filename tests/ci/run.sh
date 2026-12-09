@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# CI body, same on every OS: doctor --install --yes --all for every plugin, then all tests.
+# Bash 3.2 compatible (macOS). Env: CI_EXPECT_DOCTOR_REFUSAL=1 for platforms where the doctor
+# refuses to install by design (openSUSE: ffmpeg needs the Packman repo, a manual step).
+set -u
+cd "$(dirname "$0")/../.."
+fail=0
+plugins=""
+for pj in plugins/*/.claude-plugin/plugin.json; do
+  [ -e "$pj" ] || continue
+  plugins="$plugins $(basename "$(dirname "$(dirname "$pj")")")"
+done
+[ -n "$plugins" ] || { echo "no plugins found"; exit 1; }
+echo "plugins:$plugins"
+if [ "$(id -u)" = 0 ]; then echo "running as root (sudo present: $(command -v sudo >/dev/null 2>&1 && echo yes || echo no))"; fi
+
+refused=0
+for p in $plugins; do
+  doctor="plugins/$p/skills/$p/scripts/check_prereqs.sh"
+  echo "::group::doctor --install --yes --all ($p)"
+  out="$(bash "$doctor" --install --yes --all 2>&1)"; rc=$?
+  printf '%s\n' "$out"
+  echo "::endgroup::"
+  if [ "${CI_EXPECT_DOCTOR_REFUSAL:-0}" = 1 ] && printf '%s' "$out" | grep -q '^REFUSING to install'; then
+    if [ $rc -ne 0 ]; then echo "OK ($p): doctor refused by design (rc=$rc)"; refused=$((refused + 1)); continue; fi
+    echo "FAIL ($p): doctor printed REFUSING but exited 0"; fail=1; continue
+  fi
+  if [ $rc -ne 0 ]; then echo "FAIL ($p): doctor --install exited $rc"; fail=1; fi
+  echo "::group::doctor --json ($p)"
+  bash "$doctor" --json | head -c 4000; echo
+  echo "::endgroup::"
+done
+
+if [ "${CI_EXPECT_DOCTOR_REFUSAL:-0}" = 1 ] && [ $refused -eq 0 ]; then
+  echo "FAIL: expected the doctor to refuse on this platform, but it never did"; fail=1
+fi
+
+if [ $refused -eq 0 ]; then
+  for p in $plugins; do
+    t="plugins/$p/tests/run_tests.py"
+    [ -e "$t" ] || { echo "FAIL ($p): no $t"; fail=1; continue; }
+    echo "::group::tests ($p)"
+    python3 -I "$t" || { echo "FAIL ($p): tests"; fail=1; }
+    echo "::endgroup::"
+  done
+else
+  echo "plugin tests skipped: required tools cannot be installed non-interactively here (asserted refusal above)"
+fi
+
+echo "::group::repo consistency"
+if command -v python3 >/dev/null 2>&1; then
+  python3 -I tests/check_repo.py || { echo "FAIL: tests/check_repo.py"; fail=1; }
+else
+  echo "FAIL: python3 missing after doctor run"; fail=1
+fi
+echo "::endgroup::"
+exit $fail

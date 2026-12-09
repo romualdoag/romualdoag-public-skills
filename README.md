@@ -1,5 +1,7 @@
 # romualdoag-public-skills
 
+[![tests](https://github.com/romualdoag/romualdoag-public-skills/actions/workflows/tests.yml/badge.svg)](https://github.com/romualdoag/romualdoag-public-skills/actions/workflows/tests.yml)
+
 Skills públicas e portáveis para Claude Code, Codex, opencode, Hermes, Gemini
 CLI e qualquer cliente compatível com
 [Agent Skills](https://docs.claude.com/en/docs/agents-and-tools/agent-skills/overview)
