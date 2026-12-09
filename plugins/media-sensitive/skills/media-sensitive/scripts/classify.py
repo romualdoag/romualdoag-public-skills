@@ -44,11 +44,11 @@ class BackendUnavailable(Exception):
 class MockBackend:
     name = "mock"
 
-    def __init__(self, path):
+    def __init__(self, path, second_opinion=True):
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         self.files = data.get("files", {})
-        self.second_on = data.get("second_opinion", True)
+        self.second_on = data.get("second_opinion", True) and second_opinion
         self.info = {"backend": "mock"}
 
     def classify(self, key, idx, png):
@@ -186,5 +186,5 @@ class RealBackend:
 
 def load_backend(mock=None, models_dir=None, second_opinion=True):
     if mock:
-        return MockBackend(mock)
+        return MockBackend(mock, second_opinion)
     return RealBackend(models_dir or fm.default_models_dir(), second_opinion=second_opinion)

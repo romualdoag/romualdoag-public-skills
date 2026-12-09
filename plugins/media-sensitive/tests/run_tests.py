@@ -187,7 +187,7 @@ def run(work):
         "d_nosecond.jpg": {"det_core": 0.95},
         "e_clean.jpg": {"det_core": 0.02, "second": 0.05},
         "IMG_0001.jpg": {"det_core": 0.1, "second": 0.1},
-        "IMG_0001.mov": {"default": {}, "frames": {"4": {"det_core": 0.9, "second": 0.8}}},
+        "IMG_0001.mov": {"default": {}, "frames": {"4": {"det_core": 0.7, "second": 0.6}}},
         "v_weak.mp4": {"default": {}, "frames": {"3": {"det_core": 0.7, "second": 0.6}}},
         "v_two.mp4": {"default": {}, "frames": {"3": {"det_core": 0.7, "second": 0.6},
                                                  "10": {"det_core": 0.7, "second": 0.6}}},
@@ -267,8 +267,7 @@ def run(work):
           and not os.path.exists(os.path.join(work, "o4", "plan.json")))
     r = scan([lib], os.path.join(work, "o5"), mock, ["--no-second-opinion"])
     check("--no-second-opinion: nothing can be sensitive",
-          r.returncode == 0 and all(u["tier"] != "sensitive" for u in plan_of(os.path.join(work, "o5"))["units"]) or
-          r.returncode != 0)  # mock keeps its own second scores; see next check for the real rule
+          r.returncode == 0 and all(u["tier"] != "sensitive" for u in plan_of(os.path.join(work, "o5"))["units"]))
     nm = write_json(os.path.join(work, "mock_nosec.json"), {"second_opinion": False, "files": {
         "a_agree.jpg": {"det_core": 0.99, "second": 0.99}}})
     scan([lib], os.path.join(work, "o6"), nm)
