@@ -88,3 +88,76 @@ HDR->SDR needs zscale (macOS: `brew install ffmpeg-full`, installed, tested OK; 
 - Photos library guard in media-repair replace_original.py (documented, not enforced)
 - guide: Apple Photos export -> fix -> re-import (osxphotos)
 - `npx skills add` never tested; Gemini CLI path unverified; "Muse" client unidentified
+
+## 6. Cross-cutting improvements (deep research, plan-only)
+- Requirements doctor: fix the 5 TODOs in §1 (real-Linux test matrix incl.
+  Debian/Fedora/Alpine; `command -v` guard for every check; real HEIC decode
+  test instead of demuxer grep; `--json` `notes` as a list; output without
+  python3), then add `tests/check_shared.py`: `check_prereqs.sh` and
+  `medialib.py` byte-identical across skills, `requirements.tsv` schema check,
+  marketplace.json + README table sync check.
+- Safety everywhere: Photos-library guard enforced in code (every mutating
+  script refuses inside `*.photoslibrary`, not just documented); stale-plan
+  refusal (plan hash + mtime); deterministic output (sorted walk, fixed key
+  order in plan.json, documented tie-breaks); shared cache format
+  (sqlite: path, size, mtime, sha, tool versions) so dedup/organize/sensitive
+  reuse hashes instead of re-reading terabytes.
+- Scale baseline: record files/GB/wall-time per skill run in each DEVLOG
+  (sample library is ~7k files / ~17 GB and still syncing, so every scan keeps
+  `--min-age` whole-group skip + cloud-placeholder skip).
+- Publish hygiene: synthetic fixtures only; `security-audit` before any new
+  skill code is published; keep the 10+-loops + DEVLOG rule per skill.
+- Client matrix: test `npx skills add`, verify Gemini CLI skill path, identify
+  the "Muse" client entry before claiming support.
+
+## 7. New skill: media-sensitive (adult-content flagging) — development plan
+Goal: flag files that may contain adult sexual content so the user can review
+and quarantine them BEFORE sharing, exporting or re-importing a library.
+Read-only scan first; quarantine only after approval; undo always available.
+Local-only: no uploads, no network calls during scan (`--offline` fails closed
+if weights are missing). Never deletes. No face recognition, no age
+estimation, no identity.
+
+- Model (spike first, then pin): default candidate is an ONNX nudity detector
+  (YOLO-style, exposed-vs-covered classes with boxes and scores, CPU via
+  ONNX Runtime) for explainable per-region evidence; optional second opinion
+  from a CLIP-embedding safety classifier for drawings/memes edge cases.
+  Weights are downloaded once with hash pinning into the user cache, never
+  bundled in the repo. Confront with: NudeNet-family, OpenNSFW2-family,
+  LAION CLIP-based safety classifier, nsfwjs, on-device ideas only from
+  Apple Sensitive Content Warning / Android SafetyCore, restricted-content
+  handling in Immich/Google Photos (ideas only).
+- Design (mirrors the other skills): `scan.py` decodes via ffmpeg (handles
+  HEIC/tiled grids, video frames at several fractions of duration, Live Photo
+  units via medialib) and aggregates per-file scores (max + mean, exposed vs
+  suggestive); tiers `sensitive` / `review` / `safe` with tunable thresholds
+  (`--sensitive-at`, `--review-at`); outputs `plan.json`, `report.csv`,
+  `report.html` (BLURRED thumbnails by default; unblurred only behind an
+  explicit flag with a warning), `summary.txt`, `review.csv`.
+  `apply.py` moves approved units to `_privado/` with sidecars, journal,
+  sha verification, `0700` quarantine dir option, stale-plan refusal, never
+  from reference folders; `undo.py` restores. Reuses the `check_prereqs.sh` +
+  `requirements.tsv` + `medialib.py` pattern (ML packages are
+  `recommended`, base scan still runs and reports them missing).
+- Calibration (`tests/calibrate.py`): thresholds tuned on downloaded public
+  test sets at test time (never committed) plus committed synthetic edge
+  cases that must land in `review`, never `sensitive` (swimwear/underwear,
+  beach, baby, medical, art, skin-tone gradients across tones to catch bias,
+  memes/drawings). Pipeline tests use a mocked classifier so they run
+  offline; the real-model test skips gracefully without weights.
+- Docs: `SKILL.md` + `references/thresholds.md`, `references/privacy.md`,
+  `references/ethics-limits.md` (plain-language accuracy limits, false
+  positives/negatives, and: if suspected child sexual content appears — stop,
+  do not copy/share/investigate, report to local authorities), integration
+  order (run after dedup, before sharing/export/convert; organize warns on
+  unreviewed sensitive). 10+ loops + DEVLOG, synthetic-only proof.
+- Open decisions for the user: quarantine folder name (`_privado/` vs
+  `_sensivel/`); default thresholds (strict vs balanced); video frame count
+  vs speed; second-opinion classifier yes/no; report blur strength;
+  `0700` quarantine default yes/no.
+
+## 8. Decisions recorded (plan-only, no installs)
+- Improved the plan (sections 6-7) without installing anything; committed and
+  pushed this HANDOFF update only. No skill code, weights or library files
+  touched. Next: user answers the open decisions in §7, then work starts on
+  the `media-dedup` TODOs (§2) before any new-skill code.
