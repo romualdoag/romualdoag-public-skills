@@ -17,7 +17,7 @@ Blocking user inputs (ask in pt-BR, record answers in HANDOFF.md "Decisions"):
 shared : T01 -> T02 -> T03                         (everything else syncs after T01)
 dedup  : D01 -> D02 -> D03 -> D04 -> D05 -> D06 -> D07
 convert: C01 -> C02 -> C03 -> C04 -> C05
-sensitive: S01 (research, parallel now) -> S02 -> S03 -> S04 -> S05
+sensitive: S01 (research, parallel now) -> S02 -> S03 -> S04 -> S05 -> S06
 organize: O01 -> O03 -> O02
 audits : A01 (after D04 + U1), A02 (after O01 + U1), A03 (after C04 + U1)
 release: R01 per skill (after its last card)
@@ -101,6 +101,19 @@ DoD: comparison of local classifiers (licence, size, ONNX availability, CPU spee
 accuracy, bias notes), weight hashes and download URLs; recommendation. No code in plugins/.
 **S02** status: doing. **S02..S05** - U2 answered (HANDOFF section 8): scan (read-only, blurred report), apply (dispositions), calibrate with
 mocked classifier + synthetic edge cases, docs (privacy/ethics), 10+ loops.
+
+**S06 - agent-assisted tie-break (opt-in)** - tier L spec, M impl - deps: S03
+For files in `review` where the two local models DISAGREE, `scan.py --export-review` writes a few
+low-res frames (e.g. 384 px, the hit frames + neighbours) to a temp dir plus `review_queue.json`;
+SKILL.md tells the host agent (Claude Code, Hermes with its configured model, Codex...) to look at
+them with its own vision and write `agent_verdicts.json` (schema: file, verdict
+adult|not_adult|abstain, confidence, model id). The skill never calls an API itself.
+Safety: OFF by default; if the host model is remote, the agent must show the user which provider
+receives the frames and get explicit consent per run (local models such as Ollama: one consent);
+verdicts are a third, logged opinion: they can move review -> sensitive-suggested or
+safe-suggested, never apply anything without the user; `abstain`/refusal keeps `review`.
+If any frame raises a possible-minor concern, the agent stops and follows ethics-limits.md.
+Temp frames are deleted after verdicts. Tests with a fake verdicts file.
 
 ## organize lane
 **O01 - integrate dedup + doctor** - tier M - deps: T02, D03
