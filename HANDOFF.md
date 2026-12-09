@@ -174,6 +174,20 @@ estimation, no identity.
   rename-with-marker, or remove (staged: quarantine first, permanent delete
   only explicit + double-confirmed, never default).
 
+- **U2 answered (2026-12-09) - media-sensitive decisions:**
+  1. Pre-selected disposition after review: **rename with marker** (the skill
+     still always asks; folder and quarantine remain available).
+  2. Dedicated/quarantine folder name: **`_sensivel/`**.
+  3. Rename marker: **`.nsfw` before the extension**
+     (`2021-05-01_120000_0001.nsfw.jpg`). media-organize must recognise and
+     preserve it (sequence/collision logic ignores the marker; sidecars and
+     Live Photo partner get the same marker).
+  4. Default thresholds: **balanced** (uncertain -> `review`, never `sensitive`).
+  5. Video sampling: **scene changes + 20 evenly spaced points**.
+  6. Second-opinion CLIP classifier: **yes, on by default**.
+  7. Report thumbnails: **medium blur** (unblurred only behind explicit flag).
+  8. `0700` on `_sensivel/`: **no** - inherit parent permissions.
+
 ## 9. Session 2026-12-09 (late) - dedup audit + multi-agent framework
 - Dedup run 2 (time-aligned check, ~3.2k units, ~11 min) found 100 groups / 614 related vs run 1's
   111 / 391: 49 pairs run 1 had grouped were lost. Cause: the alignment window sampled at 10 fps

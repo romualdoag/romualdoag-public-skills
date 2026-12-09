@@ -10,15 +10,15 @@ Tiers: **S** = Haiku 5.5 (`media-chores`), **M** = Sonnet 5.5 (`media-implemente
 
 Blocking user inputs (ask in pt-BR, record answers in HANDOFF.md "Decisions"):
 - U1 new location of the sample library (it was moved away from ~/Documents) - blocks A-cards
-- U2 media-sensitive open decisions (HANDOFF section 7) - blocks S2+
+- ~~U2 media-sensitive open decisions~~ - ANSWERED 2026-12-09, see HANDOFF section 8
 
 ## Lanes and order
 ```
 shared : T01 -> T02 -> T03                         (everything else syncs after T01)
 dedup  : D01 -> D02 -> D03 -> D04 -> D05 -> D06 -> D07
 convert: C01 -> C02 -> C03 -> C04 -> C05
-sensitive: S01 (research, parallel now) -> [U2] -> S02 -> S03 -> S04 -> S05
-organize: O01 -> O02
+sensitive: S01 (research, parallel now) -> S02 -> S03 -> S04 -> S05
+organize: O01 -> O03 -> O02
 audits : A01 (after D04 + U1), A02 (after O01 + U1), A03 (after C04 + U1)
 release: R01 per skill (after its last card)
 ```
@@ -99,13 +99,16 @@ Unmanic, FileFlows, ffmpeg wiki recipes.
 **S01 - model spike (research only)** - tier M researcher + L review - deps: none (parallel now)
 DoD: comparison of local classifiers (licence, size, ONNX availability, CPU speed, reported
 accuracy, bias notes), weight hashes and download URLs; recommendation. No code in plugins/.
-**S02..S05** - after U2: scan (read-only, blurred report), apply (dispositions), calibrate with
+**S02..S05** - U2 answered (HANDOFF section 8): scan (read-only, blurred report), apply (dispositions), calibrate with
 mocked classifier + synthetic edge cases, docs (privacy/ethics), 10+ loops.
 
 ## organize lane
 **O01 - integrate dedup + doctor** - tier M - deps: T02, D03
 DoD: `recover_dates.py --search` accepts a media-dedup plan.json to reuse matches; SKILL.md
 pipeline order dedup -> organize documented in both skills.
+**O03 - preserve `.nsfw` marker** - tier M - deps: O01 - DoD: scan/apply keep
+`<name>.nsfw.<ext>` (and on sidecars/Live partner) when renaming; test added.
+
 **O02 - locale folders + Takeout real-export checks** - tier M - deps: O01, user Takeout available.
 
 ## audits (read-only on user data, need U1)
