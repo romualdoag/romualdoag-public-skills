@@ -119,6 +119,8 @@ def check_simulations(fail, tmp):
         else:
             if "ffmpeg" not in install[-1].split():
                 fail("doctor[%s]: ffmpeg missing in %r" % (pm, install[-1]))
+        if pm == "pacman" and not any(p in install[-1].split() for p in ("pipewire-jack", "jack2")):
+            fail("doctor[pacman]: ffmpeg install must name a jack provider explicitly: %r" % install[-1])
         # --json: valid, notes is a list, same plan
         rc, out, err = run(script, ["--json"], {"DOCTOR_PM": pm}, path=tools)
         try:

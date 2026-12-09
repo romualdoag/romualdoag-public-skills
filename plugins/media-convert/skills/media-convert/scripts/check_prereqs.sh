@@ -28,6 +28,12 @@ for a in "$@"; do
   esac
 done
 
+# Arch installs perl tools (exiftool) in /usr/bin/vendor_perl, which only login shells (/etc/profile.d)
+# add to PATH; non-login shells (containers, CI, agents) would report exiftool missing right after install.
+for d in /usr/bin/vendor_perl /usr/bin/site_perl /usr/bin/core_perl; do
+  [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$PATH:$d" ;; esac
+done
+export PATH
 os="$(uname -s 2>/dev/null || echo unknown)"
 distro=""
 [ -r /etc/os-release ] && distro="$(. /etc/os-release; echo "${ID:-} ${ID_LIKE:-}")"
@@ -140,7 +146,15 @@ compute_plan() {
     esac
     case " $pkgs " in
       *" ffmpeg "*)
-        if [ "$pm" = dnf ]; then
+        if [ "$pm" = pacman ]; then
+          # Arch's ffmpeg needs the virtual package "jack"; with two providers pacman asks (even with
+          # --noconfirm it stops without a TTY). Name the provider: keep jack2 if installed, else pipewire-jack.
+          if ! pacman -Q pipewire-jack >/dev/null 2>&1 && ! pacman -Q jack2 >/dev/null 2>&1; then
+            cmd="${SUDO}pacman -S --needed --noconfirm $pkgs pipewire-jack"
+          elif pacman -Q jack2 >/dev/null 2>&1 && ! pacman -Q pipewire-jack >/dev/null 2>&1; then
+            cmd="${SUDO}pacman -S --needed --noconfirm $pkgs jack2"
+          fi
+        elif [ "$pm" = dnf ]; then
           # Fedora's ffmpeg-free has no libx264: RPM Fusion's full ffmpeg must come first and replace it.
           if ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then
             pre="${SUDO}dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-\$(rpm -E %fedora).noarch.rpm"
