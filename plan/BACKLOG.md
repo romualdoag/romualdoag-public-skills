@@ -26,7 +26,7 @@ convert: C01 -> C02 -> C03 -> C06 -> C04 -> C05
 sensitive: S01 -> S02 -> S03 -> S03b -> S02b -> S04 -> S05 -> S06 -> S07
 organize: O01 -> O02 (+ O03 done out-of-order, exception recorded) -> O04
 audits : A00 synth (no U1) -> A01 / A02 / A03 real (U1)
-release: R01 per skill (after its last card) + X01 + X02 + X03
+release: R01 per skill (after its last card + X01+X03+X04) + X01 + X02 + X03 + X04
 ```
 
 ## shared lane
@@ -206,6 +206,9 @@ DoD: table client -> folder -> verify command -> result; README claims only veri
 **X03 shared cache + whole-group skip** - tier M - deps: T01 - status: todo
 files: `shared/medialib.py` (cache `sqlite(path,size,mtime,sha,tool_versions)`), `plugins/*/skills/*/scripts/scan.py`
 DoD: dedup/organize/sensitive/convert reuse hashes; `--min-age`/placeholder skips whole Live Photo/sidecar unit (partial-group test fails if split).
-**R01 release gate** - tier L (`media-gatekeeper`) - deps: last card of each skill + X01 + X03 - status: todo
+**X04 installer + install-docs correctness (6-agent validation 2026-12-09)** - tier S/M - deps: T01 - status: todo
+files: `install.sh`, `README.md`, `plugins/*/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`
+DoD: README versions match plugin.json (sensitive 0.2.0, convert apply/undo exist); every plugin README has install line `/plugin install <name> --marketplace romualdoag/romualdoag-public-skills`; `--dir` table lists Cursor (`.cursor/skills/`, `~/.cursor/skills/`) + VSCode Copilot (`.github/skills/`, `~/.copilot/skills/`), `Muse` marked unverified; codex/agents same-folder note + no legacy `~/.codex/skills` by default; `detect codex` unified with `~/.agents`; dry-run prefixes `[dry-run]` on `removed`/`old copy`; `--skill` unknown errors exit != 0; `--dir` normalized before dedup; backup timestamp collision-proof; `--uninstall` documented as move-to-backup with purge path; manual `cp -R` warns about silent merge (prefer `--force`); Gemini/`npx` stay `unverified` until functional test (X02).
+**R01 release gate** - tier L (`media-gatekeeper`) - deps: last card of each skill + X01 + X03 + X04 - status: todo
 files: per skill `tests/run_tests.py`, `.claude-plugin/marketplace.json`, `README.md`
 DoD per skill: tests green + `claude plugin validate` (where applicable) + privacy grep (staged+untracked+binary) empty + DEVLOG/README/HANDOFF updated + gatekeeper APPROVE recorded in PR + `security-audit` pass (required before public release).
