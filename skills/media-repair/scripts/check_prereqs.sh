@@ -86,7 +86,7 @@ check optional core mediainfo "mediainfo --Version | tail -n1" \
   "sudo pacman -S mediainfo" "winget install MediaArea.MediaInfo" \
   "https://mediaarea.net/en/MediaInfo" "second opinion on container/codec details"
 
-check optional video untrunc "untrunc 2>&1 | grep -i version || echo present" \
+check optional video untrunc "untrunc -V" \
   "build from source: git clone https://github.com/anthwlock/untrunc && cd untrunc && CPPFLAGS=-I/opt/homebrew/include LDFLAGS=-L/opt/homebrew/lib make" \
   "sudo apt-get install -y untrunc  (or build from source)" "build from source (see URL)" \
   "yay -S untrunc-git (AUR)" "download release zip from GitHub (see URL)" \
