@@ -14,6 +14,12 @@
       "category": "productivity"
     },
     {
+      "name": "media-dedup",
+      "source": "./plugins/media-dedup",
+      "description": "Find duplicate photos/videos by content, keep one explained keeper per group, quarantine the rest in _duplicados/. Related items only reported. Plan, review, apply, undo; never deletes.",
+      "category": "productivity"
+    },
+    {
       "name": "media-organize",
       "source": "./plugins/media-organize",
       "description": "Rename and organise photos/videos by capture date, sidecar-aware, with date validation and recovery. Plan, apply, undo.",
