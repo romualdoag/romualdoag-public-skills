@@ -1,12 +1,12 @@
 # ROADMAP - order of work (updated 2026-12-10)
 
 Cards are GitHub issues (board https://github.com/users/romualdoag/projects/1); IDs below = issue titles.
-In flight at hand-off: A01 (#56, audit running), X06 (#59, this migration).
+Nothing in flight at hand-off (2026-12-10).
 
 Release order: repair (released) -> organize -> dedup -> convert -> sensitive -> consolidate.
 
 ## Next (correctness on the real library) - do first, in this order
-1. A01 audit (#56) -> turn findings into issues; D12 performance (#41) before any new full dedup run.
+1. Dedup safety: #70 (same-tier false positives, CRITICAL) before ANY real dedup apply; then #41 performance, #71 JSON matcher, #72 keeper policy, #73 Live guard.
 2. Organize: re-run A02 (measure O10-O15 targets) -> O08 perf + filename masking -> O01 dedup plan as `--search`
    -> O02 Takeout split parts / edited copies / orphan XMP -> O04 osxphotos guide.
 3. Dedup: fix A01 findings -> D10 (tiled HEIC/thumb parity) -> X05 -> merge `wip/media-dedup` into main

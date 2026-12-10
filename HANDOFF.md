@@ -32,7 +32,7 @@ github.com/romualdoag/romualdoag-public-skills.
 |---|---|---|---|
 | media-repair | released | `run_tests.py` pass | R01 gate; DEVLOG missing |
 | media-organize | scan/apply/undo, O03 O05-O07 O09-O15 merged | `run_tests.py` pass | A02 re-run #52, O08 #53, O01 #51, O02 #54, O04 #55, G1 #61, G3 #63, G4 #64, loops, R01 #60 |
-| media-dedup | **branch `wip/media-dedup`** (not in main): scan/apply/undo, D01-D05 + D11 merged there | 182 checks pass, CI green | A01 #56 (running), D12 perf #41, D10 #44, X05 #38; merge wip -> main; D06 #42, D07 #43 |
+| media-dedup | **branch `wip/media-dedup`** (not in main): scan/apply/undo, D01-D05 + D11 merged there | 182 checks pass, CI green | **#70 critical FP first**, #41 perf, #71, #72, #73, #44, #38, #74, #75; then merge wip -> main; #42, #43 |
 | media-convert | scan/apply/undo, parity gate, quality report (C01-C04, C06) | 377 checks pass | A03 audit #57, C05 #45, G2 #62, R01 #60 (C07 N4b merged) |
 | media-sensitive | scan/apply/undo, real models validated on benign input, Live/HEIC excluded (S09) | 129 pass | S08 #48, S04 #46 (user labelling), S07 #50, S05 #47, S06 #49, R01 #60 |
 | media-consolidate | SPEC merged (P01 #36); user decisions P-U1..U4 in DECISIONS | - | P02 #39, P03 #40, G5 #65 |
@@ -54,9 +54,8 @@ opensuse (asserts doctor refusal without Packman), macos.
 
 ## 4. In flight at hand-off (check `gh pr list` and the board's In Progress column first)
 If a PR is open: review it (privacy grep, CI green, DoD), merge, move its issue to Done.
-- A01 dedup real-library audit (#56): read-only, was in its sub-scan phase at hand-off (full scan ~13 h done; outputs in
-  the private `audit-A01/` folder). If its agent is gone, re-run per the issue; turn findings into new issues.
-- Everything else from this session is merged (last PRs: #35 O10-O14, #36 P01, #37 C07).
+- Nothing in flight. A01 (#56) closed: exact tier sound; **"same" tier merges different template documents (#70, CRITICAL - fix before any real dedup apply)**; full scan does not finish at 62k units (#41); Takeout JSON across parts (#71), keeper policy (#72), Live-partner guard (#73), video near-misses (#74), report UX (#75).
+- Last PRs this session: #35 O10-O14, #36 P01, #37 C07, #66-#69 G1-G4 (by another model, reviewed + merged).
 Stale remote branches of merged PRs may remain (`task/O15-*`, `task/S09-*`, `task/plan-*`): safe to delete.
 
 ## 5. How to work (multi-agent protocol, learned in practice)
