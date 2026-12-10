@@ -5,6 +5,7 @@ Usage: python3 -I tests/run_tests.py [WORKDIR]
 Builds a fake library (ffmpeg test patterns + exiftool-written metadata),
 runs scan.py, checks every planned name, then apply/undo in copy and move mode.
 """
+import csv
 import json
 import os
 import shutil
@@ -402,10 +403,13 @@ def wa_tests(w):
     spec.loader.exec_module(ml)
     D = dt.datetime
     r = {}
-    r["O09 unit: WA0012 -> 00:12, WA1530 -> 15:30 (HHMM), WA0075 -> 01:15 (minutes form)"] = (
+    r["O09 unit: WA0012 -> 00:12, WA1530 -> 15:30 (HHMM)"] = (
         ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 15, 0, 12, 0))
-        and ml.wa_invented("IMG-20200315-WA1530.jpg", D(2020, 3, 15, 15, 30, 0))
-        and ml.wa_invented("IMG-20200315-WA0075.jpg", D(2020, 3, 15, 1, 15, 0)))
+        and ml.wa_invented("IMG-20200315-WA1530.jpg", D(2020, 3, 15, 15, 30, 0)))
+    # user decision 2026-12-10: only the HHMM reading; "minutes since midnight" is a real time
+    r["O10 unit: WA0075 with 01:15:00 is NOT invented (minutes form dropped)"] = not (
+        ml.wa_invented("IMG-20200315-WA0075.jpg", D(2020, 3, 15, 1, 15, 0))
+        or ml.wa_invented("IMG-20200315-WA0090.jpg", D(2020, 3, 15, 1, 30, 0)))
     r["O09 unit: seconds / other day / other minute / invalid clock / non-WA name -> not invented"] = not (
         ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 15, 0, 12, 1))
         or ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 16, 0, 12, 0))
@@ -477,6 +481,61 @@ def wa_tests(w):
     r["O09 apply moved files to the planned names"] = os.path.exists(f"{dest}/2020/2020-03-15_000000_0001.jpg")
     sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/waplan/journal.jsonl"])
     r["O09 undo restores every original path"] = tree(lib) == before
+    return r
+
+
+def wa_anchor_tests(w):
+    """O10: the WhatsApp filename day is the anchor; whole-hour-shifted sidecars are copies."""
+    r = {}
+    lib, dest = f"{w}/wanc", f"{w}/wancdest"
+    fx = {  # name -> (DateTimeOriginal or None, XMP sidecar or None)
+        # sidecar = invented EXIF - 1 h, crosses midnight (silently the day before on the old code)
+        "m/IMG-20200401-WA0012.jpg": ("2020:04:01 00:12:00", "2020-03-31T23:12:00-03:00"),
+        # sidecar = invented EXIF + 1 h on the same day (silent 16:30 on the old code)
+        "h/IMG-20200402-WA1530.jpg": ("2020:04:02 15:30:00", "2020-04-02T16:30:00-03:00"),
+        # real EXIF + its 1 h DST-shifted copy in the sidecar, same day: settled, sidecar time
+        "d/IMG-20200403-WA0007.jpg": ("2020:04:03 14:22:31", "2020-04-03T15:22:31-03:00"),
+        # real EXIF just after midnight, its shifted copy the day before: review, guess on the day
+        "x/IMG-20200404-WA0008.jpg": ("2020:04:04 00:20:31", "2020-04-03T23:20:31-03:00"),
+        # sidecar > 1 day from the filename day, nothing else: review, guess = filename day
+        "f/IMG-20200405-WA0009.jpg": (None, "2020-03-28T09:41:07-03:00"),
+        # unrelated sidecar time the evening before: never silent
+        "e/IMG-20200406-WA0010.jpg": (None, "2020-04-05T23:47:13-03:00"),
+    }
+    for n, (t, side) in fx.items():
+        jpg(f"{lib}/{n}")
+        if t:
+            exif(f"{lib}/{n}", f"-DateTimeOriginal={t}")
+        xmp_sidecar(f"{lib}/{os.path.splitext(n)[0]}.xmp", side)
+    plan, _ = run_scan(lib, dest, f"{w}/wancplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row
+           for row in csv.DictReader(open(f"{w}/wancplan/review.csv"))}
+
+    def review_on_day(k, day, src_prefix):
+        d = dates[k]
+        return (ops[k].startswith("_revisar/") and d["status"] == "low-confidence"
+                and any(f.startswith("conflict: WhatsApp name day") for f in d["flags"])
+                and str(d["datetime"]).startswith(day) and rev[k]["best_guess"].startswith(day)
+                and rev[k]["best_source"].startswith(src_prefix))
+    k = "m/IMG-20200401-WA0012.jpg"
+    r["O10 midnight: shifted copy of the invented time is dropped -> filename day placeholder"] = (
+        ops[k] == "2020/2020-04-01_000000_0001.jpg" and dates[k]["flags"] == ["wa_invented_time"])
+    k = "h/IMG-20200402-WA1530.jpg"
+    r["O10 +1 h copy of the invented time is dropped -> filename day placeholder"] = (
+        ops[k] == "2020/2020-04-02_000000_0001.jpg" and dates[k]["flags"] == ["wa_invented_time"])
+    k = "d/IMG-20200403-WA0007.jpg"
+    r["O10 DST 1 h class: real EXIF + shifted sidecar on the filename day -> sidecar time, ok"] = (
+        ops[k] == "2020/2020-04-03_152231.jpg" and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k]["source"].startswith("sidecar"))
+    r["O10 midnight-crossing copy of a real time -> review, best guess on the filename day"] = \
+        review_on_day("x/IMG-20200404-WA0008.jpg", "2020-04-04 00:20:31", "EXIF")
+    r["O10 sidecar > 1 day from the filename day -> review, guess = filename day"] = \
+        review_on_day("f/IMG-20200405-WA0009.jpg", "2020-04-05", "filename") and \
+        "days away" in " ".join(dates["f/IMG-20200405-WA0009.jpg"]["flags"])
+    r["O10 unrelated sidecar the evening before -> review, never silent"] = \
+        review_on_day("e/IMG-20200406-WA0010.jpg", "2020-04-06", "filename")
     return r
 
 
@@ -816,6 +875,7 @@ def main():
     loops.update(google_tests(w))
     loops.update(grouping_tests(w))
     loops.update(wa_tests(w))
+    loops.update(wa_anchor_tests(w))
     loops.update(consensus_unit_tests())
     loops.update(consensus_tests(w))
     for name, ok in loops.items():

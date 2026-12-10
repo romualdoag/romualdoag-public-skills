@@ -281,16 +281,12 @@ WA_NAME_RE = re.compile(r"(?<![A-Za-z])(?:IMG|VID)-" + _Y + _MO + _D + r"-WA(?P<
 
 
 def wa_counter_times(n):
-    """(hour, minute) pairs the WhatsApp app is known to derive from counter `n` (0..9999):
-    the four digits read as HHMM (WA0012 -> 00:12, WA0130 -> 01:30) and the counter read as
-    minutes since midnight (n=75 -> 01:15, only n < 1440). Invalid clock values are dropped."""
-    out = set()
+    """(hour, minute) pairs the WhatsApp app derives from counter `n` (0..9999): the four digits
+    read as HHMM (WA0012 -> 00:12, WA0130 -> 01:30). Invalid clock values (HH >= 24 or MM >= 60)
+    give nothing. The "minutes since midnight" reading (WA0075 -> 01:15) is NOT used (user
+    decision 2026-12-10): such a time is kept as a real time."""
     h, m = divmod(int(n), 100)
-    if h < 24 and m < 60:
-        out.add((h, m))
-    if int(n) < 1440:
-        out.add(divmod(int(n), 60))
-    return out
+    return {(h, m)} if h < 24 and m < 60 else set()
 
 
 def wa_invented(name, naive):
@@ -594,11 +590,31 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     if fd:
         add("folder name", "low", fd, "", "date only (Apple Photos moment / album)", "folder")
 
+    # WhatsApp names: the filename day is the anchor (date-sources.md "WhatsApp anchoring").
+    # A sidecar/Takeout value equal to an in-file time shifted by whole hours (same mm:ss) is a
+    # tz/DST-shifted COPY of it (Apple Photos re-reading the WhatsApp time), not a second clock.
+    wa_day = fn_local[0].date() if fn_local and fn_local[3].startswith("WhatsApp") else None
+    if wa_day:
+        cam = [c for c in cands if c["origin"] == "camera" and not c.get("dependent")]
+        for c in cands:
+            if not c["source"].startswith(("sidecar", "takeout")) or c["origin"] == "camera":
+                continue
+            shift = {e["source"]: (c["datetime"] - e["datetime"]).total_seconds() for e in cam}
+            e = next((e for e in cam if shift[e["source"]] != 0 and shift[e["source"]] % 3600 == 0
+                      and abs(shift[e["source"]]) <= 14 * 3600), None)
+            if e:
+                h = int(shift[e["source"]] // 3600)
+                c.update(wa_copy_of=e["source"], origin="camera",
+                         note=(c["note"] + " - " if c["note"] else "") +
+                         f"WhatsApp: {e['source']} shifted by {h:+d} h (same mm:ss), a copy, not a clock")
     # WhatsApp names its files IMG-YYYYMMDD-WAnnnn and writes an EXIF time that is only the
-    # counter (HH:MM == counter, :00): drop every in-file/sidecar/Takeout time that is that
-    # invented value; a real time from any origin then wins as usual, else the day is kept.
+    # counter (HH:MM == counter as HHMM, :00): drop every in-file/sidecar/Takeout time that is that
+    # invented value, and every whole-hour-shifted copy of it; a real time from any origin then
+    # wins as usual, else the day is kept.
     wa_dropped = [c for c in cands if c["source"] not in ("filename", "folder name")
                   and wa_invented(media_path, c["datetime"])]
+    dropped_src = {c["source"] for c in wa_dropped}
+    wa_dropped += [c for c in cands if c.get("wa_copy_of") in dropped_src and c not in wa_dropped]
     if wa_dropped:
         cands = [c for c in cands if c not in wa_dropped]
     for c in cands:
@@ -642,11 +658,30 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                          + f" agree on {best[0]['datetime']:%Y-%m-%d %H:%M}, but only after a "
                          f"conversion with the assumed --tz (the file has no offset) - "
                          f"{chosen['source']} says {chosen['datetime']:%Y-%m-%d %H:%M}")
+    # WhatsApp anchor: a date off the filename day is never chosen silently (midnight-crossing
+    # sidecars, user-adjusted dates > 1 day away): review, best guess kept on the filename day
+    if wa_day and chosen and chosen["datetime"].date() != wa_day:
+        days = abs((chosen["datetime"].date() - wa_day).days)
+        flags.append(f"conflict: WhatsApp name day {wa_day:%Y-%m-%d} is the anchor, but "
+                     f"{chosen['source']} says {chosen['datetime']:%Y-%m-%d %H:%M} "
+                     + (f"({days} days away)" if days > 1 else "(the day before/after)"))
+        on_day = [c for c in valid_all if c["datetime"].date() == wa_day]
+        guess = next((c for c in on_day if not c.get("dependent")), None) or next(iter(on_day), None)
+        if guess:
+            for c in cands:
+                if c["source"] in chosen["source"].split(" + "):
+                    c["overridden"] = True
+            chosen = guess
+
+    def wa_pair(a, b):
+        """a WhatsApp in-file time and its whole-hour-shifted copy, both on the filename day"""
+        return bool(wa_day) and a["datetime"].date() == wa_day == b["datetime"].date() and (
+            a.get("wa_copy_of") == b["source"] or b.get("wa_copy_of") == a["source"])
     # cross-check: strongest valid vs others (> 1 day apart)
     if chosen:
         for c in cands:
             if c is chosen or c["rejected"] or c.get("overridden") or c["source"] in ("folder name",) \
-                    or c["source"] in chosen["source"].split(" + "):
+                    or c["source"] in chosen["source"].split(" + ") or wa_pair(c, chosen):
                 continue
             delta = abs((c["datetime"] - chosen["datetime"]).total_seconds())
             hours = delta / 3600

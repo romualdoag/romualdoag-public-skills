@@ -69,9 +69,11 @@ WhatsApp names media `IMG-YYYYMMDD-WAnnnn` / `VID-...` and writes an EXIF
 Only the day is real. A candidate (EXIF/CreateDate/Keys, XMP sidecar, Takeout, QuickTime)
 is **invented** when ALL hold: the name is WhatsApp-shaped (`IMG|VID`, 4-digit counter,
 `.nsfw`, ` (n)` and `Copy of` variants included); its date equals the filename date;
-seconds == 0 (no sub-seconds); and (HH, MM) is either the counter digits read as HHMM
-(`WA0130` -> 01:30; needs HH < 24, MM < 60) or the counter read as minutes since midnight
-(`WA0075` -> 01:15; counter < 1440). Anything else is a real time and behaves as before.
+seconds == 0 (no sub-seconds); and (HH, MM) is the counter digits read as HHMM
+(`WA0130` -> 01:30; needs HH < 24, MM < 60). Anything else is a real time and behaves as
+before. The "minutes since midnight" reading (`WA0075` -> 01:15) is **not** used (user
+decision 2026-12-10: the timeline keeps the HHMM pattern only), so `WA0075` at 01:15:00 is a
+real time.
 
 Invented candidates are dropped before choosing; if another origin gives a time (sidecar,
 Takeout, QuickTime, a non-pattern EXIF) it wins as usual, no flag. If nothing else is left,
@@ -80,7 +82,37 @@ written, ordered by WA counter then name), year folder, flag `wa_invented_time`.
 `000000` is a documented placeholder, not a capture time. Files with no EXIF time keep the
 old date-only behaviour (`_revisar`, or `--accept-date-only`).
 
-## Origins: one vote per clock## Origins: one vote per clock
+## WhatsApp anchoring (filename day)
+
+WhatsApp strips the sender's metadata; the name date is the day the receiving phone saved
+the file, so for `IMG|VID|AUD|PTT|STK-YYYYMMDD-WAnnnn` names **the filename day is the anchor**.
+
+Evidence (A02b real-library re-audit, counts only): 2,978 WhatsApp files had an XMP sidecar
+exactly 1 h away from the in-file time, all in one Nov-Feb DST season (an export re-reading the
+WhatsApp time with another DST rule), and 10 sidecars just before midnight moved the date to
+the previous day silently. A non-pattern WhatsApp EXIF time is kept as a real time (it is not
+declared invented), but a sidecar derived from it is not a second clock.
+
+Rules, in order:
+1. **Shifted copy.** A sidecar or Takeout value that equals an in-file camera-clock time
+   (EXIF `DateTimeOriginal`, Keys, embedded `CreateDate`) shifted by a whole number of hours
+   (1-14 h, identical mm:ss) is a copy of it: origin `camera`, never an independent vote. The
+   in-file value must exist; a sidecar is never declared a copy on its own.
+2. **Copy of an invented time** (the in-file value is the WA counter, see above): the copy is
+   invented too and is dropped -> `YYYY-MM-DD_000000_NNNN`, flag `wa_invented_time`, ok.
+3. **Copy of a real time, both on the filename day:** the sidecar keeps its priority (its
+   time is used) and the 1 h difference is **not** a `conflict` (the candidate note records
+   the shift). This settles the DST-season class; the order inside the day can move by the
+   shift, the day cannot.
+4. **Anchor guard:** if the chosen date is not the filename day (a copy across midnight, an
+   unrelated sidecar time the evening before, a sidecar > 1 day away that the user may have
+   adjusted on purpose), the file goes to review with
+   `conflict: WhatsApp name day YYYY-MM-DD is the anchor, ...` (`(N days away)` when > 1 day).
+   The best guess shown in `review.csv` stays on the filename day: the highest-priority valid
+   candidate on that day, else the filename day itself. No date off the filename day is ever
+   output silently.
+
+## Origins: one vote per clock
 
 Sources that were written from the same clock (or copied from one another) are
 **one** piece of evidence, however many tags carry them. Every candidate gets an
