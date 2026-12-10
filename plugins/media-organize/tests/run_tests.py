@@ -530,6 +530,25 @@ def grouping_tests(w):
     live_video(f"{lib}/g/IMG_7000.MP4", "00000000-0000-0000-0000-00000000000F", "2020:09:09 09:09:09-03:00")
     apple_still(f"{lib}/g/IMG_7999.JPG", "00000000-0000-0000-0000-00000000000F", "2020:09:09 09:09:09")
     xmp_sidecar(f"{lib}/g/IMG_7000.xmp", "2018-06-06T06:06:06-03:00")  # stem names 2 separate stills
+    # O15: equal Live ID, video starts 3.5 s / 6 s BEFORE the still, or 3 s AFTER it
+    for stem, vt in (("IMG_9100", "2022:05:05 10:00:00.5"), ("IMG_9101", "2022:05:05 09:59:58"),
+                     ("IMG_9102", "2022:05:05 10:00:07")):
+        n = stem[-2:]
+        apple_still(f"{lib}/l/{stem}.JPG",
+                    f"00000000-0000-0000-0000-0000000015{n}", "2022:05:05 10:00:04")
+        live_video(f"{lib}/l/{stem}.MOV", f"00000000-0000-0000-0000-0000000015{n}", vt + "-03:00")
+    # O15: same-folder copies share one ID: 2 stills + 2 videos with (1) counters
+    for nm, c in (("IMG_9200", "red"), ("IMG_9200(1)", "blue")):
+        apple_still(f"{lib}/l/{nm}.JPG", "00000000-0000-0000-0000-000000001520", "2022:06:06 10:00:00", c)
+        live_video(f"{lib}/l/{nm}.MOV", "00000000-0000-0000-0000-000000001520", "2022:06:06 10:00:00-03:00")
+    # O15: 2 stills + 1 video with one ID -> the video pairs by name, the other still stays single
+    for nm in ("IMG_9300", "IMG_9300 (1)"):
+        apple_still(f"{lib}/l/{nm}.JPG", "00000000-0000-0000-0000-000000001530", "2022:07:07 10:00:00")
+    live_video(f"{lib}/l/IMG_9300.MOV", "00000000-0000-0000-0000-000000001530", "2022:07:07 10:00:00-03:00")
+    # O15: ambiguous names (2 stills + 1 video, none matches) -> all separate
+    for nm in ("IMG_9400", "IMG_9401"):
+        apple_still(f"{lib}/l/{nm}.JPG", "00000000-0000-0000-0000-000000001540", "2022:08:08 10:00:00")
+    live_video(f"{lib}/l/IMG_9402.MOV", "00000000-0000-0000-0000-000000001540", "2022:08:08 10:00:00-03:00")
     before = tree(lib)
 
     plan, _ = run_scan(lib, dest, f"{w}/gplan")
@@ -583,6 +602,22 @@ def grouping_tests(w):
                        ["g/IMG_7000.PNG"]])
     r["O06 stem XMP of 2 separate stills -> reported, never guessed"] = (
         "g/IMG_7000.xmp" not in m and "ambiguous sidecar" in ign.get("g/IMG_7000.xmp", ""))
+    lu = sorted(u for u in units if u[0].startswith("l/"))
+    r["O15 video 3.5 s before the still (equal Live ID) -> 1 unit"] = (
+        unit_of("l/IMG_9100.JPG") == ["l/IMG_9100.JPG", "l/IMG_9100.MOV"])
+    r["O15 video 6 s before the still -> 2 units"] = (
+        unit_of("l/IMG_9101.JPG") == ["l/IMG_9101.JPG"] and unit_of("l/IMG_9101.MOV") == ["l/IMG_9101.MOV"])
+    r["O15 video 3 s AFTER the still -> 2 units (after-side stays tight)"] = (
+        unit_of("l/IMG_9102.JPG") == ["l/IMG_9102.JPG"] and unit_of("l/IMG_9102.MOV") == ["l/IMG_9102.MOV"])
+    r["O15 2 stills + 2 videos, (1) counters -> 2 correct pairs"] = (
+        unit_of("l/IMG_9200.JPG") == ["l/IMG_9200.JPG", "l/IMG_9200.MOV"]
+        and unit_of("l/IMG_9200(1).JPG") == ["l/IMG_9200(1).JPG", "l/IMG_9200(1).MOV"])
+    r["O15 2 stills + 1 video -> 1 pair (by name) + 1 single"] = (
+        unit_of("l/IMG_9300.JPG") == ["l/IMG_9300.JPG", "l/IMG_9300.MOV"]
+        and unit_of("l/IMG_9300 (1).JPG") == ["l/IMG_9300 (1).JPG"])
+    r["O15 ambiguous names -> all separate"] = all(
+        unit_of(f"l/{n}") == [f"l/{n}"] for n in ("IMG_9400.JPG", "IMG_9401.JPG", "IMG_9402.MOV"))
+    r["O15 max 1 still + 1 video per unit"] = all(len(u) <= 2 for u in lu)
     srcs = [os.path.relpath(o["src"], lib) for o in plan["operations"]] + list(ign)
     r["O06 every scanned file planned exactly once"] = sorted(srcs) == before
 
