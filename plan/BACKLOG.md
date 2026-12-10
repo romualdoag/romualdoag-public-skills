@@ -126,7 +126,7 @@ DoD (as built): FAIL if exiftool diff loses non-allowlisted tags; keep rotation,
 files: `plugins/media-convert/skills/media-convert/references/parity-allowlist.tsv`, `plugins/media-convert/skills/media-convert/scripts/apply.py`, `plugins/media-convert/skills/media-convert/scripts/parity.py`
 DoD: L-tier review of allowlist (shrink `always`), `field_order` HEVC interlaced, `--extract-bitmap-subs` implemented or removed, `apple_playable` gate (swift or skip with reason), fixtures #6/#7/#11/#17 green, GPS/Keys from AVI/MKV covered, rotation 90/270 fixed.
 
-**C04 - quality report** - tier M - deps: C06 - status: todo
+**C04 - quality report** - tier M - deps: C06 - status: done (PR #26; left for C05: README pt-BR, report.html quality section, broken-colour-matrix test; severe floors WARN per D4)
 files: `plugins/media-convert/skills/media-convert/scripts/apply.py` (`quality_hook`), `plugins/media-convert/skills/media-convert/references/quality.md`
 DoD: SSIM/PSNR/VMAF as warnings (thresholds with primary source, `~6 VMAF ~= 1 JND` replaced); `quality_hook` returns ok/warn/fail (not `not_run`); sampled-segments rule superseded by SPEC §5.2 full-length default + `--quality-sample` + resume; E1 `size_grew` WARN / >2.0 review + `--accept-growth` tested.
 
