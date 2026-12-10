@@ -229,9 +229,15 @@ _D = r"(?P<d>0[1-9]|[12]\d|3[01])"
 _H = r"(?P<H>[01]\d|2[0-3])"
 _MI = r"(?P<M>[0-5]\d)"
 _S = r"(?P<S>[0-5]\d)"
+# Google Photos download names: `YYYYMMDD_HHMMSS_HEX8`, UTC. Re-downloads and duplicates add a
+# prefix (`3_`, `Copy of 3_`, `Copy of Copy of 3_`) or a suffix (`(2)`); match the core anywhere in
+# the stem, bounded by start/`_`/space before and end/`(n)` after (the `.nsfw` marker is stripped
+# first). `(?<![A-Za-z]_)` keeps `IMG_<date>_<time>_<hex8>`-style camera names out.
+GOOGLE_NAME_NOTE = "Google Photos download name (UTC)"
 FILENAME_PATTERNS = [
-    (r"^" + _Y + _MO + _D + "_" + _H + _MI + _S + r"_[0-9A-F]{8}$",
-     True, True, "medium", "Google Photos download name (UTC)"),
+    (r"(?:^|(?<=[_ ]))(?<![A-Za-z]_)" + _Y + _MO + _D + "_" + _H + _MI + _S
+     + r"_[0-9A-F]{8}(?:\s?\(\d+\))?$",
+     True, True, "medium", GOOGLE_NAME_NOTE),
     (r"^PXL_" + _Y + _MO + _D + "_" + _H + _MI + _S + r"(?P<ms>\d{3})?",
      True, True, "medium", "Google Pixel name (UTC)"),
     (r"(?:IMG|VID|AUD|PTT|STK)-" + _Y + _MO + _D + r"-WA(?P<n>\d{4})", False, False,
@@ -405,7 +411,12 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     # 6. QuickTime CreateDate (UTC by spec, but many phones write local time)
     r = parse_dt(tag(meta, "QuickTime:CreateDate", "Track1:MediaCreateDate"))
     fn_local = date_from_filename(media_path)  # without tz conversion
-    device_local = bool(r and fn_local and fn_local[1] and "UTC" not in fn_local[3]
+    # a Google-shaped name is UTC and was derived FROM the QuickTime raw time: never evidence
+    # that the device wrote local time, and not an independent vote either
+    google_name = bool(fn_local and fn_local[3] == GOOGLE_NAME_NOTE)
+    device_local = bool(r and fn_local and fn_local[1] and not google_name
+                        and abs((r[0] - fn_local[0]).total_seconds()) <= 2)
+    name_from_qt = bool(r and google_name and ext in VIDEO_EXT
                         and abs((r[0] - fn_local[0]).total_seconds()) <= 2)
     if r and ext in VIDEO_EXT:
         if device_local:
@@ -421,6 +432,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     if fn:
         d, has_time, conf, note, _ = fn
         add("filename", conf if has_time else "low", d, "", note)
+        if name_from_qt:
+            cands[-1]["dependent"] = True  # same origin as the QuickTime candidate: one vote
     # 7b. GPS time (always UTC, set by satellites - a camera clock check)
     gd, gt = tag(meta, "GPSDateStamp"), tag(meta, "GPSTimeStamp")
     if gd and gt:
@@ -454,7 +467,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             chosen = c
     # consensus: if >=2 other medium/high sources agree (+-2 min) against the chosen one, follow them
     if chosen:
-        valid = [c for c in cands if not c["rejected"] and c["confidence"] in ("high", "medium")]
+        valid = [c for c in cands if not c["rejected"] and c["confidence"] in ("high", "medium")
+                 and not c.get("dependent")]
 
         def agree(a, b):
             return abs((a["datetime"] - b["datetime"]).total_seconds()) <= 120

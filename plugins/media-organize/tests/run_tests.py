@@ -162,6 +162,76 @@ def nsfw_tests(w):
     return r
 
 
+def google_tests(w):
+    """O05: Google download-name variants are UTC, never 'device wrote local time', never a 2nd vote."""
+    r = {}
+    core = "20090105_120000_ABCDEF12"
+    names = {"prefix": f"3_{core}", "copy": f"Copy of 3_{core}", "copy2": f"Copy of Copy of 3_{core}",
+             "paren": f"{core}(2)", "nsfw": f"3_{core}.nsfw"}
+    for tz, xmp, want in ((TZ, "2009-01-05T10:00:00-02:00", "2009/2009-01-05_100000"),
+                          ("Asia/Kolkata", "2009-01-05T17:30:00+05:30", "2009/2009-01-05_173000")):
+        lib, dest = f"{w}/glib_{tz[:4]}", f"{w}/gdest_{tz[:4]}"
+        for k, stem in names.items():
+            p = f"{lib}/{k}/{stem}.mp4"
+            vid(p); exif(p, "-QuickTime:CreateDate=2009:01:05 12:00:00")  # raw UTC == name time
+            xmp_sidecar(f"{lib}/{k}/{stem.replace('.nsfw', '')}.xmp", xmp)
+        sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", dest, "--out", f"{w}/gplan_{tz[:4]}",
+            "--tz", tz, "--min-age", "0"])
+        plan = json.load(open(f"{w}/gplan_{tz[:4]}/plan.json"))
+        mains = {os.path.basename(os.path.dirname(g["main"])): g for g in plan["groups"]}
+        ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+        for k, stem in names.items():
+            g = mains[k]["date"]
+            r[f"O05 {k} [{tz[:4]}] plans to XMP/UTC->local, ok, no device-local"] = (
+                g["status"] == "ok" and os.path.splitext(ops[f"{k}/{stem}.mp4"])[0].startswith(want)
+                and g["source"].startswith("sidecar") and not g["flags"]
+                and not any("device wrote local" in c["source"] for c in g["candidates"]))
+    # no XMP: the UTC name + QuickTime raw agree -> UTC converted, still not device-local
+    lib = f"{w}/glib_nox"
+    p = f"{lib}/Copy of 3_{core}.mp4"
+    vid(p); exif(p, "-QuickTime:CreateDate=2009:01:05 12:00:00")
+    plan, _ = run_scan(lib, f"{w}/gdest_nox", f"{w}/gplan_nox")
+    g = plan["groups"][0]["date"]
+    r["O05 no XMP: UTC->local, not device-local"] = (
+        g["datetime"] == "2009-01-05 10:00:00" and g["status"] == "ok"
+        and not any("device wrote local" in c["source"] for c in g["candidates"]))
+    return r
+
+
+def google_unit_tests():
+    """O05 negative tests on the shared filename logic (no ffmpeg needed)."""
+    sys.path.insert(0, os.path.join(SCRIPTS))
+    import medialib as ml
+    r = {}
+    note = ml.GOOGLE_NAME_NOTE
+    core = "20090105_120000_ABCDEF12"
+    ok = all((x := ml.date_from_filename(n)) and x[3] == note and str(x[0]) == "2009-01-05 12:00:00"
+             for n in (f"{core}.mp4", f"3_{core}.mp4", f"Copy of 3_{core}.mp4", f"Copy of Copy of 3_{core}.mp4",
+                       f"{core}(2).mp4", f"{core} (2).mp4", f"3_{core}.nsfw.mp4", f"{core}(12).nsfw.mp4"))
+    r["O05 unit: Google variants recognised"] = ok
+    x = ml.date_from_filename(f"3_{core}.mp4", ml.tzinfo("America/Sao_Paulo"))
+    r["O05 unit: converted as UTC"] = str(x[0]) == "2009-01-05 10:00:00"
+    notgoogle = {
+        f"IMG_{core}.mp4": "camera", "IMG_20190509_154733.jpg": "camera", "VID_20140612_101530.mp4": "camera",
+        f"x{core}.mp4": "camera", f"{core}_x.mp4": "camera", "20090105_120000_ABCDEF1234.mp4": "camera",
+        "20090105_120000.mp4": "camera", "Screenshot_20190919-053857.jpg": "camera"}
+    r["O05 unit: other patterns not captured by Google rule"] = all(
+        (y := ml.date_from_filename(n)) and y[3] != note and "local" in y[3] for n in notgoogle)
+    y = ml.date_from_filename("PXL_20230812_005706479.jpg")
+    r["O05 unit: PXL still Pixel/UTC"] = y[3].startswith("Google Pixel") and y[4] == "479"
+    y = ml.date_from_filename("IMG-20200315-WA0031.jpg")
+    r["O05 unit: WhatsApp unchanged"] = y[1] is False and y[4] == "0031"
+    y = ml.date_from_filename("RPReplay_Final1700000000.mp4")
+    r["O05 unit: Unix timestamp unchanged"] = y[3].startswith("Unix timestamp")
+    # camera-local QuickTime stays device-local (regression guard for the unchanged logic)
+    meta = {"QuickTime:CreateDate": "2014:06:12 10:15:30"}
+    d = ml.resolve_date("/x/VID_20140612_101530.mp4", meta, None, None, ml.tzinfo("America/Sao_Paulo"))
+    r["O05 unit: camera-local video still device-local"] = (
+        any("device wrote local" in c["source"] for c in d["candidates"])
+        and str(d["datetime"]) == "2014-06-12 10:15:30")
+    return r
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
@@ -344,6 +414,8 @@ def main():
     _, outA2 = run_scan(lib2, dest2 + "x", f"{w}/planA2")
     loops["L12 warns about missing Takeout json"] = "extract ALL Takeout zip parts" in outA2
     loops.update(nsfw_tests(w))
+    loops.update(google_unit_tests())
+    loops.update(google_tests(w))
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
