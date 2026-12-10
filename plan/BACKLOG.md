@@ -65,7 +65,7 @@ DoD: rank = reference > pixels > bit depth > camera original (not re-encoded) > 
 metadata richness > older capture > path (lexicographic) - no "first found"; same input order
 -> same plan bytes (test runs scan twice).
 
-**D02 - verification thoroughness** - tier L - deps: D01 - status: doing
+**D02 - verification thoroughness** - tier L - deps: D01 - status: done (PR #23 -> wip; open risks in references/thresholds.md: audio window-NCC margin tight, edits between check points, featureless bursts)
 files: `plugins/media-dedup/skills/media-dedup/scripts/simlib.py`, `plugins/media-dedup/skills/media-dedup/scripts/scan.py`, `plugins/media-dedup/tests/calibrate.py`
 DoD: images compared at up to 512 px; videos verified at all informative points (10..90 %) with
 time alignment (native frame rate window + exact instant, already in wip) and decoded-audio
