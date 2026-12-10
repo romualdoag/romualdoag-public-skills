@@ -1,4 +1,7 @@
-# BACKLOG - multi-agent plan (v2, 2026-12-09)
+# BACKLOG - multi-agent plan (v3, 2026-12-10)
+
+Start with HANDOFF.md (state, protocol, in-flight PRs). Every card below is self-contained: read its
+`context:` pointers before coding. Real-library numbers are counts only; private notes stay outside the repo.
 
 How to use: pick a card whose `deps` are done and whose `lane` is free, set `status: doing (agent, date)`,
 work on branch `task/<ID>-<slug>` (own worktree), meet the DoD + AGENTS.md "Before committing",
@@ -20,13 +23,14 @@ Merged Takeout+Apple pipeline -> `plan/PIPELINE-takeout-apple.md`. Research temp
 
 ## Lanes and order
 ```
-shared : T01 -> T02 -> T03 -> T04 -> T05                        (everything else syncs after T01)
-dedup  : D01 -> D02 -> D03 -> D04 -> D05 -> D06 -> D07 -> D08 -> D09 -> D10
-convert: C01 -> C02 -> C03 -> C06 -> C04 -> C05
-sensitive: S01 -> S02 -> S03 -> S03b -> S02b -> S04 -> S05 -> S06 -> S07
-organize: O01 -> O02 (+ O03 done out-of-order, exception recorded) -> O04
-audits : A00 synth (no U1) -> A01 / A02 / A03 real (U1)
-release: R01 per skill (after its last card + X01+X03+X04) + X01 + X02 + X03 + X04
+done   : T01-T05, X01, X02, X04, D01-D05, D09(by D02), D11, C01-C04, C06, S01-S03b, S09, O03, O05-O07, O09, O15
+shared : X05 -> X03
+dedup  : [A01 findings] -> D10 -> merge wip/media-dedup into main -> D06 -> D07
+convert: C07 -> A03 -> C05
+sensitive: S08 -> S04 (user labels) -> S07 -> S05 -> S06
+organize: O10-O14 (one PR) -> A02 re-run -> O08 -> O01 -> O02 -> O04
+consolidate: P01 -> [user decisions] -> P02 (needs dedup in main) -> P03
+release: R01 per skill (after its last card + X03)
 ```
 
 ## shared lane
@@ -125,15 +129,16 @@ files: `plugins/media-dedup/skills/media-dedup/scripts/apply.py`, `plugins/media
 DoD: when a non-keeper has capture date/GPS the keeper lacks, `apply.py --merge-metadata` writes
 them to the keeper's XMP sidecar (never into the media file), journaled and undoable.
 
-**D08 - re-run post-fix + audit run2** - tier M - deps: D02 - status: todo
+**D08 - re-run post-fix + audit run2** - tier M - deps: D02 - status: superseded by A01 (real-library audit on the fixed code)
 files: `plugins/media-dedup/tests/calibrate.py`, `plugins/media-dedup/DEVLOG.md`
 DoD: re-run with fixed binary (native-rate window) on same sample library, publish delta vs run1 (111 vs 100 groups, 49 lost pairs explained), contact sheets for >=20 groups + >=20 related, FP/FN -> new cards. Unblocks A01.
 
-**D09 - video coverage + decoded audio** - tier M - deps: D02 - status: todo
+**D09 - video coverage + decoded audio** - tier M - deps: D02 - status: done by D02 (PR #23: all points 10-90 %, decoded audio; blind spot documented in thresholds.md)
 files: `plugins/media-dedup/skills/media-dedup/scripts/simlib.py`
 DoD: `trimmed/shifted/VP9/H264` suite passes; `related` never promoted to `same`; audio hash compared when both have audio; short-event-in-long-video blind spot measured.
 
 **D10 - tiled HEIC + EXIF + thumbs parity** - tier M - deps: D02 - status: todo
+context: D02 replaced the verify decode with a two-stage RGB48 decode (simlib.py); check the THUMBNAIL path in report.html uses the same decode and orientation (EXIF 1-8, display matrix).
 files: `plugins/media-dedup/skills/media-dedup/scripts/simlib.py`, `plugins/media-dedup/skills/media-dedup/scripts/scan.py`
 DoD: same decode path for hash/verify/thumb (tiled HEIC iPhone + EXIF 1-8 + rotation matrix render identically in plan and report.html).
 
@@ -189,7 +194,9 @@ DoD: scan (read-only, blurred report) -> user-filled labelling CSV -> tune `det_
 files: `plugins/media-sensitive/skills/media-sensitive/references/privacy.md`, `plugins/media-sensitive/skills/media-sensitive/references/ethics-limits.md`, `plugins/media-sensitive/DEVLOG.md`
 DoD: privacy/ethics enforced by tests (stop-and-report path, blurred default, no age estimation, temp-frame deletion); 10 valid loops; README pt-BR.
 
-**S08 - media-sensitive: group by capture** - tier M - deps: O06 - status: todo
+**S08 - media-sensitive: group by capture** - tier M - deps: O06, O15 - status: todo
+files: `shared/medialib.py` (move the O06/O15 unit builder from organize scan.py), `plugins/media-organize/skills/media-organize/scripts/scan.py`, `plugins/media-sensitive/skills/media-sensitive/scripts/scan.py`, both tests
+context: references/grouping.md in media-organize; S09 exclusion must still run before grouping/decoding.
 media-sensitive scan.py has its own stem grouping with the weakness fixed by O06 in organize; move the O06
 capture-unit builder into shared/medialib.py (or reuse it) so sensitive dispositions never drag an unrelated
 same-stem file along. DoD: O06 grouping fixtures pass in media-sensitive too.
@@ -236,7 +243,9 @@ OffsetTimeOriginal to UTC sources; EXIF without offset -> Takeout photoTakenTime
 files: `shared/medialib.py`, `references/date-sources.md`, tests. DoD: travel-offset, wall-clock-as-UTC and
 DTO+CreateDate-vs-XMP fixtures; A02 re-run: tz-conflict reviews -60%, no new silent shifts.
 
-**O08 - scan performance** - tier M - deps: none - status: todo
+**O08 - scan performance + summary privacy** - tier M - deps: O10-O14 merged - status: todo
+files: `plugins/media-organize/skills/media-organize/scripts/scan.py`, tests
+Also: remove the whole-group `g not in review` membership test (A02b: still quadratic), mask real filenames in summary WARNING lines, time an idle-machine run (A02b timing was under contention).
 Three quadratic list-membership checks (one ~55 s at 124k). Use id sets. DoD: synthetic 60k groups / 20k young
 files phase < 2 s; plan byte-identical.
 
@@ -244,7 +253,7 @@ files phase < 2 s; plan byte-identical.
 Takeout part (20.7%): match across `Takeout */<service>/<album>/` or warn with counts; recognise
 `-editada/-edited/-editado` (suggest original's date only); album `metadados.json` is not an orphan sidecar;
 warn on XMP without media; summary must not print real filenames in its WARNING lines.
-**U3 answered 2026-12-09:** WhatsApp images whose EXIF time = WA counter -> name `YYYY-MM-DD_000000_NNNN` (order by WA counter), flag "invented time" in the report, stays in the year folder (not `_revisar`). Card O09 (tier M, deps O05): done (PR #32; rule: name date == time date, :00 no subsec, HH:MM == counter as HHMM or minutes-since-midnight).
+**U3 answered 2026-12-09:** WhatsApp images whose EXIF time = WA counter -> name `YYYY-MM-DD_000000_NNNN` (order by WA counter), flag "invented time" in the report, stays in the year folder (not `_revisar`). Card O09 (tier M, deps O05): done (PR #32). User 2026-12-10: HHMM reading ONLY (minutes-since-midnight removed in the O10 commit).
 
 **A02b re-audit (2026-12-10, after O05-O07, before O09):** wrong+silent in the 39 baseline samples 12 -> 0; ok 87.5% -> 90.9%;
 _revisar 12.5% -> 9.2%; consensus overrides 10,925 -> 84; mixed-capture units 54% -> 0; Google device-local 5,749 -> 21.
@@ -278,23 +287,23 @@ DoD: scan/apply keep `<name>.nsfw.<ext>` (and on sidecars/Live partner) when ren
 
 **O02 - locale folders + Takeout real-export checks** - tier M - deps: O01 - status: todo
 files: `plugins/media-organize/skills/media-organize/scripts/scan.py`, `plugins/media-organize/tests/run_tests.py`
-DoD: Moments `Lisboa, 3 de junho de 2015` + `May 9, 2013`, Takeout `.supplemental-metadata` + 51-char truncation + missing-json warning, all with fixtures; Takeout real-export checklist green.
+DoD (updated by A02): JSON / Live partner found in the OTHER Takeout part by album-relative path (`Takeout */Google Fotos/<album>/`), or a summary warning with counts; `-editada/-edited/-editado` copies suggest the original's date only; album `metadados.json` is not an orphan sidecar; warning on XMP without media; summary WARNING lines never print real filenames; locale folder names (pt-BR/en Moments style) parsed only as weak evidence. All with fixtures. Real-library check: A02 re-run counts (20.7 % of Takeout media had their JSON in the other part).
 
 **O04 - Apple Photos osxphotos guide** - tier S - deps: O02 - status: todo
 files: `plugins/media-organize/skills/media-organize/references/apple-photos.md`
 DoD: export -> fix -> re-import guide (Export Unmodified Original + XMP vs `osxphotos export`), with XMP-loss test.
 
 ## audits (read-only on user data)
-**A00 synth audit (no U1)** - tier M - deps: D04 (dedup) / O01 (organize) / C06 (convert) - status: todo
+**A00 synth audit (no U1)** - tier M - status: obsolete (every skill now has a synthetic end-to-end suite in CI)
 files: per-skill `tests/run_tests.py`
 DoD: fixtures-only gate that unblocks lanes without the sample library.
-**A01 dedup audit** - tier L - deps: D08, U1 - status: todo
+**A01 dedup audit** - tier L - deps: D05 - status: doing (2026-12-10, read-only; outputs scratchpad audit-A01, results -> new D-cards)
 files: `DEDUP_PLAN/report.html` (user library, read-only)
 DoD: full scan, sample >= 20 groups and >= 20 related pairs visually, measure files/GB/time, list FP/FN -> new cards.
 **A03 must also count** Takeout/Apple short MP4/MOV motion parts that lost Keys:ContentIdentifier (same-stem still present) and confirm N4/N4b classify them never-touch.
-**A02 organize audit** - tier L - deps: O02, U1 - status: todo
-DoD: as A01 for dates (Takeout + Apple export), `--min-age` whole-group verified.
-**A03 convert audit** - tier L - deps: C04, U1 - status: todo
+**A02 organize audit** - tier L - deps: none - status: baseline + A02b done (see notes above); next re-run after O10-O14
+DoD: re-run on current main, compare with A02b table (silent-wrong samples, ok %, review %, Google device-local, same-SHA disagreement, mixed-capture units, Live over-split 151), propose cards. Reuse the analysis scripts in the private audit folder.
+**A03 convert audit** - tier L - deps: C07 - status: todo
 DoD: as A01 for CRF 18/20, GPS/Keys in Photos/Google Photos, FileCreateDate Linux, HDR10 round-trip.
 
 ## cross-cutting
