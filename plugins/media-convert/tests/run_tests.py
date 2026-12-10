@@ -1479,8 +1479,16 @@ def g2_excludes():
               "G2 plan records include_excluded=false: got %r" % (plan["settings"].get("include_excluded"),))
         full = scan([lib], os.path.join(tmp, "plan-full"), "--include-excluded")
         got = sorted(it["src"] for it in full["items"])
-        want = sorted([os.path.join(d, "clip.mov") for d in excluded] + ["ok/clip.mov"])
-        check(got == want, "G2 --include-excluded scans everything: got %s" % (got,))
+        # Derive the expectation from the files actually on disk: on a
+        # case-insensitive filesystem media-convert-backup/ and
+        # Media-Convert-Backup/ are the same directory, so hardcoding 6 breaks there.
+        want = []
+        for d, _ds, fs in os.walk(lib):
+            for f in fs:
+                if f.endswith(".mov"):
+                    want.append(os.path.relpath(os.path.join(d, f), lib))
+        want.sort()
+        check(got == want and len(want) >= 5, "G2 --include-excluded scans everything: got %s" % (got,))
         check(full["settings"].get("include_excluded") is True,
               "G2 plan records include_excluded=true")
     finally:
