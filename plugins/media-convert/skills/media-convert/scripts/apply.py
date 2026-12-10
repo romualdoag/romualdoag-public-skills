@@ -9,7 +9,9 @@ Usage:
 Per item (class remux / reencode): stale-plan refusal (size, mtime, SHA-256, tool versions,
 *.photoslibrary, reference folders) -> free space -> encode to a hidden temp file in the target
 folder -> metadata restore (ffmpeg flags + exiftool) -> file times -> structural checks and
-metadata parity gate -> size guard -> commit. ANY failed check removes the temp file, leaves the
+metadata parity gate -> bitmap-subtitle .mks sidecars (only when planned with --extract-bitmap-subs;
+copied and verified packet by packet) -> macOS AVFoundation playability gate (skipped with the reason on
+Linux or without swift) -> size guard -> commit. ANY failed check removes the temp file, leaves the
 original untouched and journals `rejected`. In replace mode the original is MOVED to
 BACKUP/<same relative tree> (never deleted). Journal: PLAN_DIR/journal.jsonl, mapping.csv.
 Exit codes: 0 ok, 1 some items rejected/refused/failed, 2 usage error or stale tool versions.
@@ -35,8 +37,8 @@ import scan as sc  # noqa: E402
 GIB = 1 << 30
 QT_FAMILY = {"MP4", "MOV", "M4V", "3GP", "3G2"}
 # Test seam (tests set these in-process; never set by the CLI). after_restore(tmp_path) may damage
-# the temp file to prove the gates block it.
-HOOKS = {"after_restore": None}
+# the temp file to prove the gates block it; apple_playable(tmp_path) replaces the AVFoundation call.
+HOOKS = {"after_restore": None, "apple_playable": None}
 
 
 def log(*a):
@@ -180,8 +182,14 @@ def build_cmd(ffmpeg, src, tmp, item, st, probe):
             filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
         tenbit = prof == "hevc" and (cl.bit_depth(v) > 8 or cl.is_hdr(v))
         pix = "yuv420p10le" if tenbit else "yuv420p"
+        scale = []
         if full:
-            filters.append("scale=in_range=pc:out_range=pc")
+            scale += ["in_range=pc", "out_range=pc"]
+        if keep_il:
+            # chroma conversion (DV 4:1:1, 4:2:2 -> 4:2:0) must work per field, or colours of the two fields mix
+            scale.append("interl=1")
+        if scale:
+            filters.append("scale=" + ":".join(scale))
         filters.append("format=" + pix)
         cmd += ["-vf", ",".join(filters)]
         if prof == "hevc":
@@ -356,8 +364,21 @@ def process(ctx, item):
     why = refuse_reason(ctx, item, src)
     if why is None and ml.is_in_photos_library(target):
         why = "target inside a *.photoslibrary package"
-    if why is None and any(k in cl.BITMAP_SUBS for k in (item.get("video") or {}).get("subtitles", [])):
-        why = "bitmap subtitle extraction (.mks sidecar) is not implemented in this release"
+    has_bitmap = any(k in cl.BITMAP_SUBS for k in (item.get("video") or {}).get("subtitles", []))
+    if why is None and has_bitmap and not (st.get("extract_bitmap_subs") and item.get("subtitle_sidecars")):
+        why = "bitmap subtitles without a planned .mks sidecar (scan again with --extract-bitmap-subs)"
+    if why is None:
+        sv_ = item.get("video") or {}
+        if (item["class"] == "reencode" and item.get("profile") == "hevc" and st["deinterlace"] != "bwdif"
+                and (sv_.get("field_order") or "") in cl.INTERLACED):
+            why = "interlaced source cannot be re-encoded to HEVC (rule V6); plan is inconsistent, scan again"
+    if why is None:
+        for g in item.get("subtitle_sidecars") or []:
+            sp_ = os.path.join(root, g["name"])
+            if os.path.lexists(sp_):
+                why = "subtitle sidecar exists (never overwrite): %s" % g["name"]
+            elif ml.is_in_photos_library(sp_):
+                why = "subtitle sidecar inside a *.photoslibrary package"
     if why:
         return dict(base, status="refused", reason=why)
     replace = st["output"] == "replace"
@@ -392,18 +413,119 @@ def process(ctx, item):
     if os.path.lexists(tmp):
         os.remove(tmp)  # leftover of an interrupted run of THIS item id (name is ours)
     os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    side = []  # [(temp path, final path, group)] of bitmap-subtitle sidecars
+    for n, g in enumerate(item.get("subtitle_sidecars") or []):
+        final = os.path.join(root, g["name"])
+        t = os.path.join(os.path.dirname(final), ".%s.mcv-%s-%d.tmp.mks" % (stem, item["id"], n))
+        if os.path.lexists(t):
+            os.remove(t)
+        side.append((t, final, g))
     try:
-        return run_item(ctx, item, base, src, target, tmp, backup)
+        return run_item(ctx, item, base, src, target, tmp, backup, side)
     finally:
-        if os.path.lexists(tmp):
-            os.remove(tmp)
+        for t in [tmp] + [x[0] for x in side]:
+            if os.path.lexists(t):
+                os.remove(t)
 
 
-def run_item(ctx, item, base, src, target, tmp, backup):
+DISPOSITIONS = ("default", "forced", "hearing_impaired", "visual_impaired", "original", "comment", "dub",
+                "lyrics", "karaoke", "captions", "descriptions")
+
+
+def extract_sidecars(ctx, src, sp, side, times):
+    """Copy each bitmap-subtitle group into its temp .mks and verify it is the same data: per track codec,
+    language, title, default/forced, packet count, packet sizes and timestamps (Matroska stores ms, so a
+    timestamp may move by < 1 ms). Returns (failures, [[final, sha256]])."""
+    ffmpeg, ffprobe = ctx["ffmpeg"], ctx["ffprobe"]
+    fails, done = [], []
+    src_pk = packets(ffprobe, src)
+    by_index = {s["index"]: s for s in sp.get("streams", [])}
+    for t, final, g in side:
+        cmd = [ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-y", "-copyts", "-i", src]
+        for i in g["stream_indices"]:
+            cmd += ["-map", "0:%d" % i]
+        # stream tags (language, title) follow by default. Dispositions are set explicitly, because the ffmpeg CLI
+        # otherwise marks the first subtitle `default` when the source had none.
+        for n, i in enumerate(g["stream_indices"]):
+            d = by_index[i].get("disposition") or {}
+            flags = [k for k in DISPOSITIONS if d.get(k)]
+            cmd += ["-disposition:%d" % n, "+".join(flags) if flags else "0"]
+        cmd += ["-c", "copy", "-default_mode", "passthrough", "-f", "matroska", t]
+        p = run(cmd)
+        if p.returncode != 0:
+            fails.append("subtitle sidecar %s: ffmpeg failed: %s" % (g["name"], (p.stderr.strip().splitlines() or ["?"])[-1][:200]))
+            continue
+        op = probe_json(ffprobe, t) or {}
+        outs = [s for s in op.get("streams", [])]
+        opk = packets(ffprobe, t)
+        if len(outs) != len(g["stream_indices"]) or any(s.get("codec_type") != "subtitle" for s in outs):
+            fails.append("subtitle sidecar %s: %d track(s), expected %d" % (g["name"], len(outs), len(g["stream_indices"])))
+            continue
+        for si, o in zip(g["stream_indices"], outs):
+            s = by_index[si]
+            st_, ot = s.get("tags") or {}, o.get("tags") or {}
+            if s.get("codec_name") != o.get("codec_name"):
+                fails.append("subtitle sidecar %s: codec %s -> %s" % (g["name"], s.get("codec_name"), o.get("codec_name")))
+            if (st_.get("language") or "und") != (ot.get("language") or "und"):
+                fails.append("subtitle sidecar %s: language %s -> %s" % (g["name"], st_.get("language"), ot.get("language")))
+            if st_.get("title") and st_.get("title") != ot.get("title"):
+                fails.append("subtitle sidecar %s: title changed" % g["name"])
+            if par._disp(s) != par._disp(o):
+                fails.append("subtitle sidecar %s: default/forced %s -> %s" % (g["name"], par._disp(s), par._disp(o)))
+            a, b = src_pk.get(si, {}), opk.get(o["index"], {})
+            if a.get("sizes") != b.get("sizes"):
+                fails.append("subtitle sidecar %s: packet sizes differ (%d -> %d packets)" % (
+                    g["name"], a.get("n", 0), b.get("n", 0)))
+            else:
+                tol = max(a.get("tb", 0.001), b.get("tb", 0.001), 0.001) + 1e-6
+                if any(abs(x - y) > tol for x, y in zip(a.get("pts", []), b.get("pts", []))):
+                    fails.append("subtitle sidecar %s: packet timestamps differ (> 1 ms)" % g["name"])
+        io_.restore_times(t, times)
+        done.append([final, io_.sha256_file(t)])
+    return fails, done
+
+
+def apple_check(path):
+    """macOS AVFoundation playability gate (SPEC 5.1). Returns {'status': PASS|FAIL|skipped, 'detail': str}.
+    PASS needs: exit 0, valid JSON, isPlayable true, no error, and every video/audio track playable."""
+    hook = HOOKS.get("apple_playable")
+    if hook:
+        return hook(path)
+    if sys.platform != "darwin":
+        return {"status": "skipped", "detail": "not macOS (AVFoundation unavailable)"}
+    if not shutil.which("swift"):
+        return {"status": "skipped", "detail": "swift not found (xcode-select --install); not checked"}
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "apple_playable.swift")
+    if not os.path.isfile(script):
+        return {"status": "FAIL", "detail": "apple_playable.swift missing from the skill"}
+    try:
+        p = run(["swift", script, path], timeout=600)
+    except subprocess.TimeoutExpired:
+        return {"status": "FAIL", "detail": "apple_playable.swift timed out"}
+    try:
+        r = json.loads(p.stdout.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return {"status": "FAIL", "detail": "no JSON from apple_playable.swift (rc %d): %s" % (
+            p.returncode, (p.stderr or p.stdout).strip()[-200:])}
+    tracks = [t for t in r.get("tracks", []) if t.get("type") in ("vide", "soun")]
+    bad = [t.get("fourcc") for t in tracks if not t.get("playable")]
+    if p.returncode != 0 or r.get("error") or not r.get("isPlayable") or bad or not tracks:
+        return {"status": "FAIL", "detail": "AVFoundation: isPlayable=%s error=%s unplayable tracks=%s" % (
+            r.get("isPlayable"), r.get("error"), bad)}
+    return {"status": "PASS", "detail": ",".join("%s:%s" % (t.get("type"), t.get("fourcc")) for t in tracks)}
+
+
+def hdr_side_data(ffprobe, path):
+    sd = sc.first_frame_side_data(ffprobe, path)
+    return {x.get("side_data_type"): x for x in sd
+            if x.get("side_data_type") in ("Mastering display metadata", "Content light level metadata")}
+
+
+def run_item(ctx, item, base, src, target, tmp, backup, side=()):
     st, ffmpeg, ffprobe = ctx["settings"], ctx["ffmpeg"], ctx["ffprobe"]
     times = io_.stat_times(src)
     times["mtime_ns"], times["birthtime_ns"] = item["mtime_ns"], item.get("birthtime_ns") or times["birthtime_ns"]
-    sp = probe_json(ffprobe, src)
+    sp = sc.fill_field_order(ffprobe, src, probe_json(ffprobe, src))
     src_meta = exif_meta(src)
     if not sp or cl.main_video(sp) is None:
         return dict(base, status="rejected", failures=["source probe failed"])
@@ -438,11 +560,11 @@ def run_item(ctx, item, base, src, target, tmp, backup):
         return dict(base, status="rejected", failures=notes + ["output probe failed"])
     out_meta = exif_meta(tmp)
     spk, opk = packets(ffprobe, src), packets(ffprobe, tmp)
-    failures = list(notes)
+    sfails = list(notes)
     try:
-        failures += structural_checks(ctx, item, st, src, tmp, sp, op, spk, opk)
+        sfails += structural_checks(ctx, item, st, src, tmp, sp, op, spk, opk)
     except (KeyError, ValueError) as e:  # a probe shape we did not expect is a failed check, never a pass
-        failures.append("structural check error: %r" % (e,))
+        sfails.append("structural check error: %r" % (e,))
     sv = cl.main_video(sp)
     fps = cl.parse_rate(sv.get("avg_frame_rate")) or 25.0
     auds = cl.streams(sp, "audio")
@@ -452,35 +574,65 @@ def run_item(ctx, item, base, src, target, tmp, backup):
         else {"yuv420p", "yuvj420p"} if item["class"] == "reencode" else {sv.get("pix_fmt")}
     sctx = {"bwdif": ctx["bwdif"](item, sv), "expected_pix_fmts": pix,
             "padded": item["class"] == "reencode" and (int(sv["width"]) % 2 or int(sv["height"]) % 2),
-            "bitmap": cl.BITMAP_SUBS}
-    failures += par.stream_parity(sp, op, sctx)
+            "bitmap": cl.BITMAP_SUBS, "drop_bitmap_subs": bool(side)}
+    if item["class"] == "reencode":
+        sctx["out_frame_flags"] = sc.frame_flags(ffprobe, tmp)
+    if cl.is_hdr(sv) or cl.is_hdr(cl.main_video(op) or {}):
+        sctx["src_hdr"], sctx["out_hdr"] = hdr_side_data(ffprobe, src), hdr_side_data(ffprobe, tmp)
+    sfails += par.stream_parity(sp, op, sctx)
     mctx = {"container_changed": src_meta.get("File:FileType") != out_meta.get("File:FileType"),
             "duration_tol": 1.0 / fps + 1152.0 / sr + 0.001,
             "video_transcoded": item["class"] == "reencode", "padded": sctx["padded"],
+            "video_retagged": item["class"] == "remux" and sv.get("codec_tag_string") in ("hev1", "avc3"),
             "audio_transcoded": any(cl.audio_action(x, st) != "copy" for x in auds),
             "src_foreign": str(src_meta.get("File:FileType", "")).upper() not in QT_FAMILY}
     mfails, added = par.meta_parity(src_meta, out_meta, mctx, ctx["allowlist"])
-    failures += mfails
+    side_fails, side_done = extract_sidecars(ctx, src, sp, side, times) if side else ([], [])
+    apple = apple_check(tmp)
     q = quality_hook(item, src, tmp, sp, op, st, ctx["logs"])
+    failures = sfails + mfails + side_fails
+    if apple["status"] == "FAIL":
+        failures.append("apple_playable: " + apple["detail"])
     if q["status"] == "fail" or (q["status"] == "warn" and st.get("quality_warning_policy") != "warn"):
         failures.append("quality: " + "; ".join(q.get("messages", [])))
     elif q["status"] == "warn":
         warnings.append("quality warning: " + "; ".join(q.get("messages", [])))
-    base.update({"verdicts": {"parity": "PASS" if not mfails else "FAIL", "structural": "PASS" if not failures else "FAIL",
+    base.update({"verdicts": {"parity": "PASS" if not mfails else "FAIL",
+                              "structural": "PASS" if not sfails else "FAIL",
+                              "subtitle_sidecars": ("PASS" if not side_fails else "FAIL") if side else "n/a",
+                              "apple_playable": apple["status"] if apple["status"] != "skipped"
+                              else "skipped (%s)" % apple["detail"],
                               "quality": q["status"]},
+                 "apple_playable_detail": apple["detail"],
                  "metrics": q.get("metrics", {}), "warnings": warnings, "times": tstat,
                  "tags_added": added[:50]})
     if failures:
         return dict(base, status="rejected", failures=failures)
-    return commit(ctx, item, base, src, target, tmp, backup, times)
+    return commit(ctx, item, base, src, target, tmp, backup, times, side, side_done)
 
 
-def commit(ctx, item, base, src, target, tmp, backup, times):
+def _link_new(tmp, final):
+    """Place tmp at final without ever overwriting (hard link fails if final exists)."""
+    try:
+        os.link(tmp, final)
+        os.remove(tmp)
+    except OSError:
+        if os.path.lexists(final):
+            raise
+        os.rename(tmp, final)  # filesystem without hard links
+
+
+def commit(ctx, item, base, src, target, tmp, backup, times, side=(), side_done=()):
     plan_dir = ctx["plan_dir"]
     replace = base["mode"] == "replace"
-    io_.append_journal(plan_dir, dict(base, status="committing"))
+    io_.append_journal(plan_dir, dict(base, status="committing",
+                                      subtitle_sidecars=[[f, h] for f, h in side_done]))
     moved = False
+    placed = []
     try:
+        for t, final, _g in side:  # sidecars first: a failure here leaves the original in place
+            _link_new(t, final)
+            placed.append(final)
         if replace:
             os.makedirs(os.path.dirname(backup), exist_ok=True)
             if os.stat(os.path.dirname(backup)).st_dev == os.stat(os.path.dirname(src)).st_dev:
@@ -495,17 +647,14 @@ def commit(ctx, item, base, src, target, tmp, backup, times):
             moved = True
             if io_.sha256_file(backup) != item["sha256"]:
                 raise OSError("backup SHA-256 differs from the plan")
-        try:
-            os.link(tmp, target)  # fails if target exists: never overwrite
-            os.remove(tmp)
-        except OSError as e:
-            if os.path.lexists(target):
-                raise
-            os.rename(tmp, target)  # filesystem without hard links
+        _link_new(tmp, target)
     except OSError as e:
         if moved and not os.path.lexists(src) and os.path.exists(backup):
             os.rename(backup, src) if os.stat(os.path.dirname(backup)).st_dev == os.stat(os.path.dirname(src)).st_dev \
                 else shutil.copy2(backup, src)
+        for f in placed:  # only files this run created (never-overwrite above guarantees it)
+            if os.path.lexists(f):
+                os.remove(f)
         return dict(base, status="failed", failures=["commit failed, original restored: %s" % e])
     tstat = io_.restore_times(target, times)
     sidecars = []
@@ -518,7 +667,7 @@ def commit(ctx, item, base, src, target, tmp, backup, times):
                 sidecars.append([old, new])
     return dict(base, status="done", src_sha256=item["sha256"], backup_sha256=item["sha256"] if backup else None,
                 target_sha256=io_.sha256_file(target), times=tstat, sidecars=sidecars,
-                out_size=os.path.getsize(target))
+                subtitle_sidecars=[[f, h] for f, h in side_done], out_size=os.path.getsize(target))
 
 
 # --------------------------------------------------------------------------- main

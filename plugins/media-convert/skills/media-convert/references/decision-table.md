@@ -16,9 +16,10 @@ First match wins, top to bottom. Source of truth: plugins/media-convert/SPEC.md 
 | K1 | keep | video, tag, container and all audio/subtitles already compliant |
 | V1 | review | lossless/mezzanine master (waive: `--allow-lossy-from-master`) |
 | V2 | review | data stream other than `tmcd`, attachment, extra video/cover art, unknown subtitle codec (waive: `--drop-data-streams`) |
-| V3 | review | bitmap subtitles (waive: `--extract-bitmap-subs`) |
+| V3 | review | bitmap subtitles (waive: `--extract-bitmap-subs`, copied to `<stem>.<lang>.mks`; `xsub` cannot be waived: no Matroska id) |
 | V4 | review | HDR10+ and the video would be re-encoded (waive: `--drop-hdr10plus`) |
-| V5 | review | target name exists on disk or two sources map to it |
+| V6 | review | interlaced source whose re-encode target is HEVC (forced 10-bit/HDR, `--profile hevc`, or E2) and no `--deinterlace bwdif` |
+| V5 | review | target name, or a planned `.mks` subtitle sidecar, exists on disk, or two sources map to it |
 | M1 | remux | video already standard; container, tag, audio or subtitle change only |
 | E1 | reencode | everything else; HDR/10-bit forces `hevc` |
 | E2 | reencode | K1 + `--recompress`, source not HEVC (evaluated where K1 would match) |
@@ -27,3 +28,10 @@ Implementation notes beyond the spec text: V2 also covers subtitle codecs that a
 extra video streams and cover art, because `-map 0:v:0` would drop them silently. `blocked: libx265 missing`
 turns an HEVC-profile item into `review` (rule id kept). Hashes, PTS digest and VFR are computed only for
 items that will be written (remux/reencode).
+
+V6 (card C06) is evaluated after V4 and before V5. Verified with a synthetic MPEG-2 top-field-first source:
+every libx265 variant (`-flags +ildct+ilme`, `interlace=tff`, `field=1`, `-field_order tt`) produced
+progressive frames (`interlaced_frame=0`) with only a container `tb` tag, so the field order would be lost.
+Interlaced H.264 (compat, x264 MBAFF/PAFF) is correct and stays E1. When the container leaves `field_order`
+`unknown` (DV in AVI), scan and apply read it from the first decoded frames (`interlaced_frame` /
+`top_field_first`, all frames must agree), so such a source is never re-encoded as progressive.

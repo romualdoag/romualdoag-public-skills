@@ -22,6 +22,10 @@ Apple, `*.photoslibrary`, pastas de referência, placeholders de nuvem e arquivo
 Decisões do usuário já aplicadas como padrão: substituir com original em `media-convert-backup/`;
 AC-3 vira AAC; entrelaçado é mantido (`--deinterlace bwdif` é opcional); avisos de qualidade aplicam e avisam.
 
+Legendas bitmap (DVD/PGS/DVB) só com `--extract-bitmap-subs`: vão para `<nome>.<idioma>.mks` ao lado do MP4
+(cópia exata, verificada, desfeita pelo undo). Vídeo entrelaçado nunca vira HEVC (regra V6). No macOS, cada arquivo
+novo passa pelo teste de reprodução do AVFoundation; no Linux esse teste aparece como `skipped`.
+
 Testes: `python3 -I plugins/media-convert/tests/run_tests.py` (somente arquivos sintéticos).
 Especificação: [SPEC.md](SPEC.md).
 

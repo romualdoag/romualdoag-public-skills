@@ -147,6 +147,29 @@ def first_frame_side_data(ffprobe, path):
     return (frames[0].get("side_data_list") or []) if frames else []
 
 
+def frame_flags(ffprobe, path, n=12):
+    """[(interlaced_frame, top_field_first)] of the first n decoded video frames."""
+    p = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-read_intervals", "%%+#%d" % n, "-show_frames",
+             "-show_entries", "frame=interlaced_frame,top_field_first", "-of", "json", path])
+    try:
+        frames = json.loads(p.stdout).get("frames", [])
+    except ValueError:
+        return []
+    return [(int(f.get("interlaced_frame") or 0), int(f.get("top_field_first") or 0)) for f in frames]
+
+
+def fill_field_order(ffprobe, path, probe):
+    """When the container leaves field_order unknown (DV in AVI...), read it from the decoded frames, so an
+    interlaced source is never re-encoded as progressive. Mutates and returns probe."""
+    v = cl.main_video(probe) if probe else None
+    if v is not None and (v.get("field_order") or "unknown") == "unknown":
+        fo = cl.field_order_from_frames(frame_flags(ffprobe, path))
+        if fo:
+            v["field_order"] = fo
+            v["field_order_source"] = "frames"
+    return probe
+
+
 def packet_pts(ffprobe, path):
     p = run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts,dts",
              "-of", "csv=p=0", path])
@@ -361,7 +384,7 @@ def scan(a):
         if pre_d.rule in ("N2", "N3"):
             items.append(_finish(item, pre_d))
             continue
-        probe = ffprobe_json(ffprobe, p)
+        probe = fill_field_order(ffprobe, p, ffprobe_json(ffprobe, p))
         v = cl.main_video(probe) if probe else None
         hdr = {}
         if v is not None and cl.is_hdr(v):
@@ -371,14 +394,22 @@ def scan(a):
                    "hdr10plus": any("SMPTE2094-40" in t for t in types),
                    "mastering_display": next((x for x in sd if x.get("side_data_type") == "Mastering display metadata"), None),
                    "content_light_level": next((x for x in sd if x.get("side_data_type") == "Content light level metadata"), None)}
+        abs_t = target_for(p, st)
+        subs_out = []
+        if st["extract_bitmap_subs"] and probe:
+            stem = os.path.splitext(os.path.basename(abs_t))[0]
+            subs_out = [dict(g, name=nfc(os.path.relpath(os.path.join(os.path.dirname(abs_t), g["name"]), root)))
+                        for g in cl.bitmap_sidecars(probe, stem)]
+        sub_collision = any(os.path.lexists(os.path.join(root, g["name"])) for g in subs_out)
         ctx = dict(ctx)
         ctx.update({"has_still_pair": lambda p=p, m=meta: has_still_pair(p, m),
                     "decode_stderr": lambda p=p: decode_stderr(ffmpeg, p),
-                    "hdr10plus": bool(hdr.get("hdr10plus")), "target_collision": collides(p)})
+                    "hdr10plus": bool(hdr.get("hdr10plus")), "target_collision": collides(p) or sub_collision})
         d = cl.decide(probe, meta, ctx, st)
         if d.cls in ("remux", "reencode"):
-            abs_t = target_for(p, st)
             item["target"] = nfc(os.path.relpath(abs_t, root))
+            if subs_out:
+                item["subtitle_sidecars"] = subs_out
             item["sidecars_renamed"] = sidecar_moves(p, abs_t, st)
             item["sha256"] = sha256_file(p)
             item["video"] = video_summary(probe, hdr)

@@ -2,7 +2,12 @@
 # pattern: fnmatch on "<Group>:<Tag>" (exiftool -G1 names). Track groups are normalised to Track_<handler>_<n>
 # (handler type + index within that type), so "Track*" matches every track. Only SOURCE tags are checked: tags that
 # exist only in the output are logged, never a failure. Everything NOT listed here must match exactly.
-# conditions: always | padded | container_changed | zero_date | duration | transcoded | lavf | und_language | linux_only
+# conditions: always | padded | container_changed | zero_date | duration | transcoded | retagged | lavf
+#   | und_language | linux_only | handler_default | meta_box; "a|b" means either condition. `always` is reserved for
+#   file-system/byte-layout facts and muxer/encoder statistics that hold no user-authored content.
+# Reviewed in card C06 (L tier); the reason of every row is in metadata.md. NEVER listed (guard test in
+# tests/run_tests.py): Keys/XMP/ItemList/UserData user tags, CreateDate, GPS, rotation, camera make/model,
+# ContentIdentifier, titles/descriptions/keywords. Chapters, languages and dispositions are ffprobe checks.
 SourceFile	always	path of the file under inspection
 System:FileName	always	temp name vs final name
 System:Directory	always	same folder, different spelling is not a loss
@@ -17,8 +22,10 @@ QuickTime:MinorVersion	always	brand atoms are rewritten by the muxer
 QuickTime:CompatibleBrands	always	brand atoms are rewritten by the muxer
 QuickTime:MediaDataOffset	always	layout (faststart)
 QuickTime:MediaDataSize	always	layout / re-encode
-QuickTime:TimeScale	always	movie time scale chosen by the muxer
-QuickTime:ModifyDate	zero_date	ffmpeg fills a zero date from mvhd; a real source date must match
+QuickTime:HandlerType	meta_box	movie meta box format mdir (iTunes list) <-> mdta (Keys); tags inside compared by name
+QuickTime:HandlerVendorID	meta_box	movie meta box manufacturer, only `appl`/empty
+QuickTime:TimeScale	always	movie time scale chosen by the muxer; timing is verified packet by packet
+QuickTime:ModifyDate	zero_date	zero source date may become zero or the source's own CreateDate, never a new date
 Track*:TrackCreateDate	zero_date	same
 Track*:TrackModifyDate	zero_date	same
 Track*:MediaCreateDate	zero_date	same
@@ -27,26 +34,26 @@ QuickTime:Duration	duration	within 1 video frame + 1 audio frame
 Track*:TrackDuration	duration	within 1 video frame + 1 audio frame
 Track*:MediaDuration	duration	within 1 video frame + 1 audio frame
 Composite:Duration	duration	within 1 video frame + 1 audio frame
-Composite:AvgBitrate	always	bit rate of the new stream
-Track*:AverageBitrate	always	bit rate of the new stream
-Track*:MaxBitrate	always	bit rate of the new stream
-Track*:BufferSize	always	bit rate of the new stream
-Track*:VendorID	always	muxer vendor field
-Track*:HandlerClass	always	muxer handler fields
-Track*:HandlerVendorID	always	muxer handler fields
-Track*:HandlerDescription	always	muxer handler fields
-Track*:LayoutFlags	always	muxer audio fields
-Track*:PurchaseFileFormat	always	muxer audio fields
-Track*:GraphicsMode	always	muxer video fields
-Track*:OpColor	always	muxer video fields
-Track*:MediaHeaderVersion	always	muxer header version
-Track*:MediaLanguageCode	und_language	only 32767/empty -> und
-Track*:CompressorID	transcoded	stream of that track was re-encoded
-Track*:CompressorName	transcoded	stream of that track was re-encoded
-Track*:BitDepth	transcoded	stream of that track was re-encoded
-Track*:AudioFormat	transcoded	stream of that track was re-encoded
-Track*:AudioBitsPerSample	transcoded	stream of that track was re-encoded
-Track*:VideoFieldOrder	transcoded	stream of that track was re-encoded
+Composite:AvgBitrate	always	derived: file size / duration
+Track*:AverageBitrate	always	derived bit-rate statistic of the stream
+Track*:MaxBitrate	always	derived bit-rate statistic of the stream
+Track*:BufferSize	always	derived decoder-buffer statistic of the stream
+Track*:VendorID	container_changed|transcoded	sample-description vendor of the writing muxer/encoder
+Track*:HandlerClass	container_changed	QuickTime-only hdlr component type (mhlr/dhlr); MP4 has none
+Track*:HandlerVendorID	container_changed	QuickTime-only hdlr manufacturer field
+Track*:HandlerDescription	handler_default	only muxer default names (VideoHandler, Core Media Video...)
+Track*:LayoutFlags	container_changed|transcoded	QuickTime chan atom; the channel layout is checked by ffprobe
+Track*:PurchaseFileFormat	container_changed|transcoded	QuickTime sound description fourcc
+Track*:GraphicsMode	always	vmhd rendering hint (copy mode), no user content
+Track*:OpColor	always	vmhd rendering hint (copy mode), no user content
+Track*:MediaHeaderVersion	always	mdhd box version (32/64-bit times), no user content
+Track*:MediaLanguageCode	und_language	only 32767/empty -> und; a real language must match
+Track*:CompressorID	transcoded|retagged	codec fourcc of a re-encoded track, or hev1->hvc1 / avc3->avc1
+Track*:CompressorName	transcoded	encoder name of a re-encoded track
+Track*:BitDepth	transcoded	sample-description depth of a re-encoded track (pix_fmt is checked by ffprobe)
+Track*:AudioFormat	transcoded	codec fourcc of a transcoded audio track
+Track*:AudioBitsPerSample	transcoded	sample size of a transcoded audio track
+Track*:VideoFieldOrder	transcoded	fiel atom of a re-encoded track; field order is checked on stream AND decoded frames
 UserData:SoftwareVersion	lavf	only when the source value starts with Lavf
 System:FileCreateDate	linux_only	birth time cannot be set on Linux
 Composite:ImageSize	padded	planned 1 px padding to an even size (stream parity checks the size)

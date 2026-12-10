@@ -23,6 +23,10 @@ USER_GROUPS = ("Keys", "UserData", "ItemList", "XMP", "IFD0", "ExifIFD", "GPS", 
                "MakerNotes", "Photoshop", "Composite")
 USER_SYSTEM_TAGS = {"System:FileModifyDate", "System:FileCreateDate", "System:FilePermissions"}
 FOREIGN_COMPOSITE_OK = ("Composite:GPS", "Composite:Rotation")
+# hdlr names muxers write by themselves (ffmpeg "VideoHandler", Android "VideoHandle", Apple "Core Media Video",
+# "Apple Video Media Handler", GoPro "GoPro AVC"...). Anything else may be a user track name; an unknown muxer
+# default fails closed (item rejected, nothing lost) and is then added here with its source.
+HANDLER_DEFAULT = re.compile(r"(?i)(handler?$|^core media \w+$|^gopro (avc|hevc|h\.?265|aac|tcd|met|sos)$)")
 
 
 def load_allowlist(path=ALLOWLIST):
@@ -88,18 +92,37 @@ def _handler_of(group):
 def condition_ok(cond, key, sval, oval, ctx):
     """True when the difference of this source tag is allowed by the allowlist condition."""
     group = key.split(":", 1)[0]
+    if "|" in cond:
+        return any(condition_ok(c, key, sval, oval, ctx) for c in cond.split("|"))
     if cond == "always":
         return True
     if cond == "container_changed":
         return bool(ctx.get("container_changed"))
     if cond == "zero_date":
-        return str(sval) == ZERO_DATE
+        # a zero (unset) source date may only become zero or the source's OWN movie date: never an invented
+        # date such as the conversion time
+        if str(sval) != ZERO_DATE:
+            return False
+        movie = str(ctx.get("src_create_date") or ZERO_DATE)
+        return oval is None or str(oval) in (ZERO_DATE, movie)
+    if cond == "handler_default":
+        # hdlr names written by muxers ("VideoHandler", "Core Media Video", "SoundHandle"...). A user-chosen
+        # track name in hdlr (anything else) must survive.
+        return sval in (None, "") or bool(HANDLER_DEFAULT.search(str(sval)))
     if cond == "duration":
         a, b = _num(sval), _num(oval)
         return a is not None and b is not None and abs(a - b) <= ctx.get("duration_tol", 0.1)
     if cond == "transcoded":
         h = _handler_of(group)
         return bool((h == "vide" and ctx.get("video_transcoded")) or (h == "soun" and ctx.get("audio_transcoded")))
+    if cond == "meta_box":
+        # movie-level `meta` box: iTunes list (hdlr mdir/appl) vs Keys (hdlr mdta). Only the box FORMAT may change;
+        # every tag inside is compared by name (ItemList:*, Keys:*).
+        if key.endswith(":HandlerType"):
+            return sval in ("mdir", "mdta") and oval in ("mdir", "mdta", None)
+        return sval in ("appl", "", None)
+    if cond == "retagged":
+        return _handler_of(group) == "vide" and bool(ctx.get("video_retagged"))
     if cond == "lavf":
         return str(sval).startswith("Lavf")
     if cond == "und_language":
@@ -116,6 +139,7 @@ def meta_parity(src_meta, out_meta, ctx, allowlist=None):
     audio_transcoded, src_foreign (source container is not QuickTime family)."""
     allow = allowlist if allowlist is not None else load_allowlist()
     s, o = normalise(src_meta), normalise(out_meta)
+    ctx = dict(ctx, src_create_date=src_meta.get("QuickTime:CreateDate"))
     fails, added = [], []
     for key in sorted(s):
         group = key.split(":", 1)[0]
@@ -166,8 +190,71 @@ def _tc(probe):
     return out
 
 
+INTERLACED = {"tt", "bb", "tb", "bt"}
+
+
+def frame_flag_failures(want_fo, flags):
+    """The stream-level field_order is only a container tag (libx265 output is tagged `tb` although every frame
+    is progressive), so a re-encode is also checked on the decoded frames: interlaced_frame and
+    top_field_first of the first frames must match the planned field order."""
+    if not flags:
+        return ["field order: could not read output frames"]
+    if want_fo in INTERLACED:
+        if not all(i for i, _t in flags):
+            return ["field order: source is interlaced (%s) but output frames are progressive" % want_fo]
+        if want_fo in ("tt", "bb") and any(bool(t) != (want_fo == "tt") for _i, t in flags):
+            return ["field order: output frames are %s, source is %s" % (
+                "bottom-first" if want_fo == "tt" else "top-first", want_fo)]
+        return []
+    if any(i for i, _t in flags):
+        return ["field order: source is progressive but output frames are flagged interlaced"]
+    return []
+
+
+def _frac(x):
+    try:
+        if "/" in str(x):
+            a, b = str(x).split("/")
+            return float(a) / float(b)
+        return float(x)
+    except (ValueError, ZeroDivisionError):
+        return None
+
+
+MASTERING_UNITS = {"red_x": 50000, "red_y": 50000, "green_x": 50000, "green_y": 50000, "blue_x": 50000,
+                   "blue_y": 50000, "white_point_x": 50000, "white_point_y": 50000,
+                   "max_luminance": 10000, "min_luminance": 10000}
+
+
+def hdr_failures(src_sd, out_sd):
+    """HDR10 static metadata (first-frame side data) must survive: mastering display compared in the units
+    the HEVC/AVC SEI stores (chromaticity x 50000, luminance x 10000), content light level exactly."""
+    f = []
+    md, mo = src_sd.get("Mastering display metadata"), out_sd.get("Mastering display metadata")
+    if md:
+        if not mo:
+            f.append("HDR mastering display metadata lost")
+        else:
+            for k, unit in sorted(MASTERING_UNITS.items()):
+                a, b = _frac(md.get(k)), _frac(mo.get(k))
+                if a is None and b is None:
+                    continue
+                if a is None or b is None or round(a * unit) != round(b * unit):
+                    f.append("HDR mastering display %s %s -> %s" % (k, md.get(k), mo.get(k)))
+    cd, co = src_sd.get("Content light level metadata"), out_sd.get("Content light level metadata")
+    if cd:
+        if not co:
+            f.append("HDR content light level metadata lost")
+        else:
+            for k in ("max_content", "max_average"):
+                if str(cd.get(k)) != str(co.get(k)):
+                    f.append("HDR content light level %s %s -> %s" % (k, cd.get(k), co.get(k)))
+    return f
+
+
 def stream_parity(src, out, ctx):
-    """ctx: bwdif (bool), expected_pix_fmts (set), padded (bool), drop_data, drop_bitmap_subs, remux (bool)."""
+    """ctx: bwdif (bool), expected_pix_fmts (set), padded (bool), drop_bitmap_subs + bitmap (codec set),
+    out_frame_flags ([(interlaced, tff)] of the output, re-encodes), src_hdr/out_hdr (first-frame HDR side data)."""
     f = []
     # counts per type
     for kind in ("video", "audio", "subtitle"):
@@ -213,6 +300,10 @@ def stream_parity(src, out, ctx):
             pass
         elif want_fo != got_fo:
             f.append("field_order %s -> %s" % (sv.get("field_order"), ov.get("field_order")))
+        if "out_frame_flags" in ctx:
+            f += frame_flag_failures(want_fo, ctx["out_frame_flags"])
+        if "src_hdr" in ctx:
+            f += hdr_failures(ctx["src_hdr"], ctx.get("out_hdr") or {})
         if ctx.get("expected_pix_fmts") and ov.get("pix_fmt") not in ctx["expected_pix_fmts"]:
             f.append("pix_fmt %s not in %s" % (ov.get("pix_fmt"), sorted(ctx["expected_pix_fmts"])))
     # audio / subtitles

@@ -37,7 +37,7 @@ plugins/<name>/DEVLOG.md, README.md (pt-BR), LICENSE
 shared/                                    # canonical copies of shared files (task T01)
 install.sh                                 # copies skills into any client
 ```
-Shared files (`medialib.py`, `check_prereqs.sh`) are copied into each skill so every skill
+Shared files (`medialib.py`, `check_prereqs.sh`, `apple_playable.swift`) are copied into each skill so every skill
 folder stays self-contained. Edit the canonical copy, then sync (see T01).
 
 ## Commands
