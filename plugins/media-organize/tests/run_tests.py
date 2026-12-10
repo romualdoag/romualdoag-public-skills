@@ -319,6 +319,12 @@ def consensus_unit_tests():
     d = res("c.png", {}, tko=utc("2021-07-01 13:00:00"))
     r["O07 unit: no camera clock -> Takeout is UTC via --tz"] = clean(
         d, "2021-07-01 10:00:00", "takeout photoTakenTime")
+    # re-encoded video whose Takeout equals the QuickTime header: same origin, Takeout stays chosen
+    d = res("clip.mp4", {"QuickTime:CreateDate": "2021:07:01 13:00:00",
+                         "QuickTime:HandlerDescription": "ISO Media file produced by Google Inc."},
+            tko=utc("2021-07-01 13:00:00"))
+    r["O07 unit: Google video + own Takeout = QuickTime -> Takeout chosen, ok (not uncorroborated)"] = clean(
+        d, "2021-07-01 10:00:00", "takeout photoTakenTime")
     # DTO + CreateDate (+ in-file XMP) are ONE origin: they cannot outvote a sidecar
     cam = {"ExifIFD:DateTimeOriginal": "2021:07:01 10:00:00", "ExifIFD:CreateDate": "2021:07:01 10:00:00",
            "XMP-xmp:CreateDate": "2021:07:01 10:00:00"}

@@ -81,9 +81,12 @@ Derived copies are **not** a vote of their own (`dependent`): they join the orig
 they were copied from and are never chosen while that origin has a valid candidate.
 - A Google download name whose time equals the QuickTime raw value (Google derived
   the name from it) -> `device-utc`.
-- A Takeout `photoTakenTime` that, read with its semantics below, equals an in-file
-  time (Google copied it from the file) -> that candidate's origin. The in-file
-  candidate is chosen (it also carries sub-seconds).
+- A Takeout `photoTakenTime` that, read with its semantics below, equals the
+  **camera clock** (Google copied it from the file) -> `camera`, dependent: the
+  in-file candidate is chosen (it also carries sub-seconds).
+  A Takeout value equal to the QuickTime header time is the same `device-utc`
+  origin (counted once) but keeps its priority and stays chosen (a re-encoded
+  video with its own Takeout json is not "uncorroborated").
 - GPS converted with an offset derived from GPS itself -> `camera` (it equals the
   camera clock by construction).
 

@@ -507,16 +507,16 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             local = utc_to_local(takeout_utc, eff_tz)
             o = same_as_in_file(local)
             add(src, "high", local, "", f"real UTC converted to local with {how}" + (copy if o else ""),
-                o or "cloud", **({"dependent": True} if o else {}))
+                o or "cloud", dependent=(o == "camera"))
         else:
             as_utc = utc_to_local(takeout_utc, tz)
             o_wall, o_utc = same_as_in_file(takeout_utc), same_as_in_file(as_utc)
             if o_wall:
                 add(src, "high", takeout_utc, "", "wall clock stored as UTC (the file has no offset)"
-                    + copy, o_wall, dependent=True)
+                    + copy, o_wall, dependent=(o_wall == "camera"))
             elif o_utc:
                 add(src, "high", as_utc, "", f"real UTC converted to local with {how}" + copy,
-                    o_utc, dependent=True)
+                    o_utc, dependent=(o_utc == "camera"))
             else:
                 add(src, "high", takeout_utc, "", "the file has no offset: wall clock or UTC unknown",
                     "cloud")
