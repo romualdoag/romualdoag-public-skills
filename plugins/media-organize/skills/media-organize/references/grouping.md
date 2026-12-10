@@ -40,7 +40,7 @@ date that is wrong by days or years.
 
 | # | Edge | Joins when | Tolerance |
 |---|---|---|---|
-| E1 | **Live Photo** still (`jpg/jpeg/heic/heif`) <-> video (`mov/mp4`), same folder | (a) both have a Live ID, they are **equal**, and exactly these two files carry it in the folder (any stem); or (b) same stem, at most one side has a Live ID, and both evidence times agree | (a) times must not contradict: unknown on one side, <= 2 s, or a whole quarter-hour offset <= 14 h (+-2 s; UTC/local mix-up). (b) <= 2 s, no offset allowance |
+| E1 | **Live Photo** still (`jpg/jpeg/heic/heif`) <-> video (`mov/mp4`), same folder | (a) both have a Live ID and they are **equal**: exactly these two files carry it in the folder (any stem), or, for same-folder copies, one still and one video with the same core name and copy marker (see below); or (b) same stem, at most one side has a Live ID, and both evidence times agree | (a) times must not contradict: unknown on one side, video from 4 s before to 2 s after the still, or a whole quarter-hour offset <= 14 h (+-2 s; UTC/local mix-up). (b) <= 2 s, no offset allowance |
 | E2 | **RAW + rendition** (`dng/cr2/...` <-> `jpg/jpeg/heic/heif/tif/tiff`) | same stem, both have an evidence time | <= 1 s (same shutter, same clock) |
 | E3 | **Apple edited render** `IMG_E1234.*` -> original `IMG_1234.*` of the same kind (still -> still, video -> video) | the name matches and the times do not contradict (unknown on one side is fine: Apple renders often lose EXIF) | <= 2 s |
 | E4 | **Edited copy** `<stem>-edited`, `-editado`, `-editada` (+ optional `(n)`) -> original `<stem>.*` of the same kind | the name matches AND the copy has its own evidence time that agrees (Takeout copies can be unrelated re-uploads; no time -> separate, review) | <= 2 s |
@@ -48,7 +48,25 @@ date that is wrong by days or years.
 Pairing is **mutual and unique**: an edge is accepted only if each side has
 exactly one candidate of that type. Two candidates (two videos with the same
 stem and time, two stills with one Live ID, a duplicate copy) -> no edge.
-A Live ID shared by more than two files, by two stills or by two videos links
+A Live ID shared by two stills with no matching video, or an ambiguous
+name match, links nothing.
+
+**Live window (O15).** Apple records ~1.5 s of video before and ~1.5 s after the
+shutter, so the motion part's start time is normally *before* the still's time;
+Takeout json times have 1 s resolution and the two clocks are rounded
+independently. With an equal Live ID the video may therefore start up to
+**4 s before** the still (1.5 s + rounding + clock slack, with margin) and up to
+2 s after it; a 6 s gap is two captures. The after-side stays tight because
+nothing in the recording model puts the video start after the shutter.
+
+**Same-folder copies (O15).** When 3-4 files share one Live ID
+(`IMG_1.HEIC`, `IMG_1(1).HEIC`, `IMG_1.MP4`, `IMG_1(1).MP4`), the name decides:
+the copy key is the stem without a trailing `(n)` / ` (n)` counter and without
+a `Copy of` prefix, plus the copy marker (counter n, or "copy"). A still and a
+video pair only when both core and marker are equal and each is the single
+candidate for the other (times must still not contradict). Leftovers stay
+single units (2 stills + 1 video -> 1 pair + 1 single); no name match ->
+all separate. A unit never holds more than one still + one video.
 nothing. There is no transitive merge: edges link single files, never groups.
 
 Separate units, always:

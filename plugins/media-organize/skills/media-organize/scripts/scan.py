@@ -137,6 +137,7 @@ LIVE_STILL = {"jpg", "jpeg", "heic", "heif"}
 LIVE_VIDEO = {"mov", "mp4"}
 RENDITION = {"jpg", "jpeg", "heic", "heif", "tif", "tiff"}
 LIVE_TOL = 2   # s, Live Photo still vs motion part (same capture clock)
+LIVE_BEFORE = 4  # s, equal Live ID only: the motion part may START this long before the still
 RAW_TOL = 1    # s, RAW vs in-camera JPEG/HEIC (same shutter)
 EDIT_TOL = 2   # s, edited render/copy vs original (renders keep the capture time)
 EDITED_COPY_RE = re.compile(r"^(?P<core>.+?)-(?:edited|editado|editada)(?P<n>\(\d+\))?$", re.I)
@@ -196,14 +197,19 @@ def evidence_times(p, meta, takeout_utc, tz):
             "mixed": local or (ml.utc_to_local(utc, tz) if utc else None)}
 
 
-def _delta(a, b):
-    """Seconds between two files' capture times, comparing like with like: Takeout vs
-    Takeout (both UTC: --tz and travel do not matter), else camera clock vs camera clock,
-    else mixed. None when either side has no capture time."""
+def _signed(a, b):
+    """b minus a in seconds, comparing like with like: Takeout vs Takeout (both UTC: --tz
+    and travel do not matter), else camera clock vs camera clock, else mixed. None when
+    either side has no capture time."""
     for k in ("utc", "local", "mixed"):
         if a["t"][k] is not None and b["t"][k] is not None:
-            return abs((a["t"][k] - b["t"][k]).total_seconds())
+            return (b["t"][k] - a["t"][k]).total_seconds()
     return None
+
+
+def _delta(a, b):
+    d = _signed(a, b)
+    return None if d is None else abs(d)
 
 
 def _agree(a, b, tol):
@@ -218,6 +224,48 @@ def _contradict(a, b, tol, tz_ok=False):
     if d is None or d <= tol:
         return False
     return not (tz_ok and d <= 14 * 3600 + tol and abs(d - round(d / 900) * 900) <= tol)
+
+
+def _live_contradict(still, video):
+    """Equal Live ID: the video may start up to LIVE_BEFORE s before the still (Apple records
+    ~1.5 s before and ~1.5 s after the shutter) but at most LIVE_TOL s after it. Else as
+    _contradict(tz_ok=True): a whole quarter-hour offset <= 14 h is a UTC/local mix-up."""
+    d = _signed(still, video)
+    if d is None or -LIVE_BEFORE <= d <= LIVE_TOL:
+        return False
+    return not (abs(d) <= 14 * 3600 + LIVE_TOL and abs(abs(d) - round(abs(d) / 900) * 900) <= LIVE_TOL)
+
+
+COPY_PREFIX_RE = re.compile(r"^(?:copy of |copia de |cópia de )+", re.I)
+COUNTER_RE = re.compile(r"^(?P<core>.*?)(?: ?\((?P<n>\d+)\))$")
+
+
+def copy_key(stem):
+    """(core, copy marker) of a same-folder copy name: `img_1`, `img_1(1)`, `img_1 (1)` and
+    `copy of img_1` share the core; the marker tells the copies apart."""
+    cp = bool(COPY_PREFIX_RE.match(stem))
+    stem = COPY_PREFIX_RE.sub("", stem)
+    m = COUNTER_RE.match(stem)
+    return (m.group("core"), (cp, int(m.group("n")))) if m else (stem, (cp, 0))
+
+
+def _live_id_pairs(pool, xs):
+    """(still, video) edges among the files sharing ONE Live ID in a folder. Exactly one still
+    + one video: that pair (any stem). Copies (several stills/videos): one still with one
+    video only when core name AND copy marker are equal and unique on both sides; the rest
+    stay single. Never more than one still + one video, never a chain."""
+    S = [i for i in xs if pool[i]["ext"] in LIVE_STILL]
+    V = [i for i in xs if pool[i]["ext"] in LIVE_VIDEO]
+    if len(xs) == 2 and len(S) == 1 and len(V) == 1:
+        pairs = [(S[0], V[0])]
+    else:
+        ks, kv = defaultdict(list), defaultdict(list)
+        for i in S:
+            ks[copy_key(pool[i]["stem"])].append(i)
+        for i in V:
+            kv[copy_key(pool[i]["stem"])].append(i)
+        pairs = [(a[0], kv[k][0]) for k, a in ks.items() if len(a) == 1 and len(kv.get(k, ())) == 1]
+    return [(s, v) for s, v in pairs if not _live_contradict(pool[s], pool[v])]
 
 
 def _unique_pairs(cands):
@@ -243,13 +291,8 @@ def pair_atoms(pool):
         by_stem[a["stem"]].append(i)
         if a["cid"]:
             by_cid[a["cid"]].append(i)
-    for xs in by_cid.values():  # E1a: equal Live ID carried by exactly one still + one video
-        if len(xs) != 2:
-            continue
-        s = [i for i in xs if pool[i]["ext"] in LIVE_STILL]
-        v = [i for i in xs if pool[i]["ext"] in LIVE_VIDEO]
-        if len(s) == 1 and len(v) == 1 and not _contradict(pool[s[0]], pool[v[0]], LIVE_TOL, tz_ok=True):
-            cand_live.add((s[0], v[0]))
+    for xs in by_cid.values():  # E1a: equal Live ID (see _live_id_pairs)
+        cand_live.update(_live_id_pairs(pool, xs))
     for xs in by_stem.values():
         for s in (i for i in xs if pool[i]["ext"] in LIVE_STILL):
             for v in (i for i in xs if pool[i]["ext"] in LIVE_VIDEO):  # E1b: same stem + same time
