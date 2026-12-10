@@ -122,7 +122,7 @@ files: `plugins/media-convert/skills/media-convert/scripts/scan.py`, `plugins/me
 files: `plugins/media-convert/skills/media-convert/scripts/apply.py`, `plugins/media-convert/skills/media-convert/scripts/undo.py`, `plugins/media-convert/skills/media-convert/scripts/parity.py`
 DoD (as built): FAIL if exiftool diff loses non-allowlisted tags; keep rotation, file dates, Apple Keys; temp file + verify + atomic replace via backup (reuse media-repair `replace_original.py` logic).
 
-**C06 - parity follow-ups (from C03)** - tier L review + M impl - deps: C03 - status: todo
+**C06 - parity follow-ups (from C03)** - tier L review + M impl - deps: C03 - status: done (PR #22; interlaced->HEVC refused as V6; ubuntu ffmpeg 8.0.1 cannot decode own libopus -> #17 skipped there)
 files: `plugins/media-convert/skills/media-convert/references/parity-allowlist.tsv`, `plugins/media-convert/skills/media-convert/scripts/apply.py`, `plugins/media-convert/skills/media-convert/scripts/parity.py`
 DoD: L-tier review of allowlist (shrink `always`), `field_order` HEVC interlaced, `--extract-bitmap-subs` implemented or removed, `apple_playable` gate (swift or skip with reason), fixtures #6/#7/#11/#17 green, GPS/Keys from AVI/MKV covered, rotation 90/270 fixed.
 
