@@ -38,6 +38,13 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
   e datas "sem corroboração" vão para revisão.
 - **Recuperação:** cópias do mesmo conteúdo em outras bibliotecas, OCR de data
   impressa, nome, vizinhos, folha de miniaturas. Nada é aplicado sem aprovação.
+- **WhatsApp (hora inventada):** `IMG-AAAAMMDD-WAnnnn`/`VID-...` costumam trazer um
+  EXIF cuja hora:minuto é o próprio contador (WA0012 -> 00:12, segundos 00): só o dia
+  é real. Esses arquivos viram `AAAA-MM-DD_000000_NNNN` (NNNN pelo contador WA), ficam
+  na pasta do ano (não em `_revisar`) e recebem o aviso `wa_invented_time` (coluna
+  `invented_time` no `plan.csv` e contagem no `summary.txt`). `000000` é só um
+  marcador, não uma hora de captura. Uma hora real (XMP, Takeout, QuickTime, EXIF fora
+  do padrão) tem prioridade e dispensa o aviso.
 - **Sequência** `_0001…` só quando há mais de um arquivo no mesmo segundo,
   ordenada por fração de segundo, rajada, contador do nome.
 - **Material sensível (media-sensitive):** arquivo `<nome>.nsfw.<ext>` mantém o

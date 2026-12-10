@@ -66,6 +66,14 @@ and no reliable GPS-derived one; default the computer's),
 `--video-local` (treat QuickTime dates as local), `--min-age N`,
 `--overrides overrides.csv` (dates approved by the user), `--include-sensitive`.
 
+WhatsApp invented time: `IMG-/VID-YYYYMMDD-WAnnnn` files whose EXIF time is the app's own
+counter (same day, seconds 00, HH:MM = counter digits as HHMM, or counter as minutes since
+midnight) have only a real day. They are named `YYYY-MM-DD_000000_NNNN` (always with the
+sequence, ordered by WA counter then name), stay in the year folder, and carry the flag
+`wa_invented_time` (`plan.csv` column `invented_time`, count in `summary.txt`). `000000` is a
+placeholder, never a capture time. A real time from any other origin (sidecar, Takeout,
+QuickTime, a non-pattern EXIF time) wins and the file is not flagged.
+
 Sensitive material (made by `media-sensitive`):
 - A file named `<stem>.nsfw.<ext>` keeps the marker: `YYYY-MM-DD_HHMMSS_0001.nsfw.<ext>`.
   If ANY member of a unit (XMP/AAE/Takeout json, Live Photo partner) carries it, the whole
