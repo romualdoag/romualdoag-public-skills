@@ -32,9 +32,9 @@ def jpg(path, color="red"):
     sh(FF + ["-f", "lavfi", "-i", f"color={color}:size=64x48", "-frames:v", "1", path])
 
 
-def vid(path, size="320x240"):
+def vid(path, size="320x240", dur=1):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    sh(FF + ["-f", "lavfi", "-i", f"testsrc2=size={size}:duration=1", "-c:v", "libx264",
+    sh(FF + ["-f", "lavfi", "-i", f"testsrc2=size={size}:duration={dur}", "-c:v", "libx264",
              "-pix_fmt", "yuv420p", path])
 
 
@@ -801,6 +801,56 @@ def grouping_tests(w):
     return r
 
 
+def g4_tests(w):
+    """G4: a Takeout Live motion MP4 without ContentIdentifier pairs with its
+    still (E1c, references/grouping.md): short (<= 4.5 s, the convert N4b
+    evidence), same stem, no Live ID on either side, unique candidate."""
+    r = {}
+    lib, dest = f"{w}/hlib", f"{w}/hdest"
+    # no Live ID anywhere and the video carries no capture time: E1b cannot fire
+    jpg(f"{lib}/h/IMG_9500.jpg"); exif(f"{lib}/h/IMG_9500.jpg", "-DateTimeOriginal=2021:09:09 09:09:09")
+    vid(f"{lib}/h/IMG_9500.mp4", dur=3)
+    # same stem but a long video: not a motion part, stays separate
+    jpg(f"{lib}/h/IMG_9501.jpg"); exif(f"{lib}/h/IMG_9501.jpg", "-DateTimeOriginal=2021:09:09 10:10:10")
+    vid(f"{lib}/h/IMG_9501.mp4", dur=6)
+    # two stills for one short video: ambiguous, nothing pairs
+    jpg(f"{lib}/h/IMG_9502.JPG"); exif(f"{lib}/h/IMG_9502.JPG", "-DateTimeOriginal=2021:09:09 11:11:11")
+    jpg(f"{lib}/h/IMG_9502.jpeg"); exif(f"{lib}/h/IMG_9502.jpeg", "-DateTimeOriginal=2021:09:09 11:11:11")
+    vid(f"{lib}/h/IMG_9502.mp4", dur=3)
+    # Takeout jsons 1 h apart (E1b misses by far) + short video: E1c pairs
+    jpg(f"{lib}/k/IMG_9600.jpg")
+    json.dump({"photoTakenTime": {"timestamp": "1500000000"}},
+              open(f"{lib}/k/IMG_9600.jpg.supplemental-metadata.json", "w"))
+    vid(f"{lib}/k/IMG_9600.mp4", dur=3)
+    json.dump({"photoTakenTime": {"timestamp": "1500003600"}},
+              open(f"{lib}/k/IMG_9600.mp4.supplemental-metadata.json", "w"))
+
+    plan, _ = run_scan(lib, dest, f"{w}/hplan")
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", [])) for g in plan["groups"]]
+
+    def unit_of(rel):
+        return next((u for u in units if rel in u), None)
+
+    def same_base(a, b):
+        return os.path.splitext(m.get(a, ""))[0] == os.path.splitext(m.get(b, ""))[0] != ""
+
+    r["G4 short motion without Live ID -> 1 unit, same final name"] = (
+        unit_of("h/IMG_9500.jpg") == ["h/IMG_9500.jpg", "h/IMG_9500.mp4"]
+        and m.get("h/IMG_9500.jpg") == "2021/2021-09-09_090909.jpg"
+        and same_base("h/IMG_9500.jpg", "h/IMG_9500.mp4"))
+    r["G4 long video same stem -> 2 units"] = (
+        unit_of("h/IMG_9501.jpg") == ["h/IMG_9501.jpg"]
+        and unit_of("h/IMG_9501.mp4") == ["h/IMG_9501.mp4"]
+        and m.get("h/IMG_9501.mp4") == "_revisar/IMG_9501.mp4")
+    r["G4 two stills + one short video -> all separate"] = all(
+        unit_of(f"h/{n}") == [f"h/{n}"] for n in ("IMG_9502.JPG", "IMG_9502.jpeg", "IMG_9502.mp4"))
+    r["G4 Takeout jsons 1 h apart + short video -> 1 unit, same final name"] = (
+        unit_of("k/IMG_9600.jpg") == ["k/IMG_9600.jpg", "k/IMG_9600.mp4"]
+        and same_base("k/IMG_9600.jpg", "k/IMG_9600.mp4"))
+    return r
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
@@ -986,6 +1036,7 @@ def main():
     loops.update(google_unit_tests())
     loops.update(google_tests(w))
     loops.update(grouping_tests(w))
+    loops.update(g4_tests(w))
     loops.update(wa_tests(w))
     loops.update(wa_anchor_tests(w))
     loops.update(utc_name_tests(w))

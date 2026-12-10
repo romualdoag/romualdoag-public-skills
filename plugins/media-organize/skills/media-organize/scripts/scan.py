@@ -33,7 +33,8 @@ file group falls on the same second, every one of them gets _0001, _0002, ...
 DEST is never reused: an existing bare name counts as the first of its second.
 Sidecars (.xmp/.aae/Takeout .json) and Live Photo / RAW+JPEG pairs travel with
 their main file and share its new name - but only with positive evidence of ONE
-capture (Live ID, matching capture times, edited-variant names); a shared stem
+capture (Live ID, matching capture times, a short same-stem motion part without
+a Live ID, edited-variant names); a shared stem
 alone never groups files (references/grouping.md).
 Files whose date is suspicious or unknown go to DEST/_revisar/ with their
 original name (see references/date-recovery.md).
@@ -138,6 +139,7 @@ LIVE_VIDEO = {"mov", "mp4"}
 RENDITION = {"jpg", "jpeg", "heic", "heif", "tif", "tiff"}
 LIVE_TOL = 2   # s, Live Photo still vs motion part (same capture clock)
 LIVE_BEFORE = 4  # s, equal Live ID only: the motion part may START this long before the still
+MOTION_MAX_S = 4.5  # s, Takeout Live/motion part without ContentIdentifier (G4, same evidence as convert N4b)
 RAW_TOL = 1    # s, RAW vs in-camera JPEG/HEIC (same shutter)
 EDIT_TOL = 2   # s, edited render/copy vs original (renders keep the capture time)
 EDITED_COPY_RE = re.compile(r"^(?P<core>.+?)-(?:edited|editado|editada)(?P<n>\(\d+\))?$", re.I)
@@ -215,6 +217,21 @@ def _delta(a, b):
 def _agree(a, b, tol):
     d = _delta(a, b)
     return d is not None and d <= tol
+
+
+def video_duration_s(m):
+    """Video length in seconds from exiftool metadata. exiftool_json runs with
+    `-n`, so Duration is usually already a number of seconds; plain '3.2 s'
+    text is accepted too. None when unknown (never guessed)."""
+    v = ml.tag(m, "Duration")
+    if v is None:
+        return None
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        pass
+    mt = re.match(r"\s*(\d+(?:\.\d+)?)\s*s", str(v), re.I)
+    return float(mt.group(1)) if mt else None
 
 
 def _contradict(a, b, tol, tz_ok=False):
@@ -298,6 +315,12 @@ def pair_atoms(pool):
             for v in (i for i in xs if pool[i]["ext"] in LIVE_VIDEO):  # E1b: same stem + same time
                 if not (pool[s]["cid"] and pool[v]["cid"]) and _agree(pool[s], pool[v], LIVE_TOL):
                     cand_live.add((s, v))
+        for s in (i for i in xs if pool[i]["ext"] in LIVE_STILL):  # E1c: Takeout motion without Live ID (G4)
+            for v in (i for i in xs if pool[i]["ext"] in LIVE_VIDEO):
+                if (pool[s]["cid"] is None and pool[v]["cid"] is None
+                        and pool[v]["dur"] is not None and pool[v]["dur"] <= MOTION_MAX_S
+                        and not _contradict(pool[s], pool[v], LIVE_TOL, tz_ok=True)):
+                    cand_live.add((s, v))
         for r in (i for i in xs if pool[i]["ext"] in ml.RAW_EXT):
             for j in (i for i in xs if pool[i]["ext"] in RENDITION):  # E2
                 if _agree(pool[r], pool[j], RAW_TOL):
@@ -365,6 +388,7 @@ def build_units(dirs, meta, tz):
             cid = ml.tag(m, "ContentIdentifier", "MediaGroupUUID")
             atoms.append({"path": p, "root": r, "stem": base_stem(p), "ext": ext_of(p),
                           "video": ext_of(p) in ml.VIDEO_EXT, "cid": str(cid) if cid else None,
+                          "dur": video_duration_s(m),
                           "edited": edited_of(p), "takeout_name": None, "sidecars": []})
         amb_json = claim_takeout_jsons(atoms, list(side))
         for a in atoms:
