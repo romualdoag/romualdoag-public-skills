@@ -23,12 +23,12 @@ Merged Takeout+Apple pipeline -> `plan/PIPELINE-takeout-apple.md`. Research temp
 
 ## Lanes and order
 ```
-done   : T01-T05, X01, X02, X04, D01-D05, D09(by D02), D11, C01-C04, C06, S01-S03b, S09, O03, O05-O07, O09, O15
+done   : O10-O14, P01, T01-T05, X01, X02, X04, D01-D05, D09(by D02), D11, C01-C04, C06, S01-S03b, S09, O03, O05-O07, O09, O15
 shared : X05 -> X03
 dedup  : [A01 findings] -> D10 -> merge wip/media-dedup into main -> D06 -> D07
 convert: C07 -> A03 -> C05
 sensitive: S08 -> S04 (user labels) -> S07 -> S05 -> S06
-organize: O10-O14 (one PR) -> A02 re-run -> O08 -> O01 -> O02 -> O04
+organize: A02 re-run (measure O10-O15)  -> O08 -> O01 -> O02 -> O04
 consolidate: P01 -> [user decisions] -> P02 (needs dedup in main) -> P03
 release: R01 per skill (after its last card + X03)
 ```
@@ -266,21 +266,21 @@ _revisar 12.5% -> 9.2%; consensus overrides 10,925 -> 84; mixed-capture units 54
 Targets: O05 NOT met (21 variants left), O06 met, O07 NOT met (tz reviews -36%: 2,978 are one WhatsApp 1 h class;
 11 newly silent same-SHA pairs). New cards O10-O15 below. Re-run A02 after them.
 
-**O10 - WhatsApp date anchoring** - tier L - deps: O09 - status: todo
+**O10 - WhatsApp date anchoring** - tier L - deps: O09 - status: done (PR #35; real metric pending A02 re-run)
 WhatsApp filename date is the anchor (its EXIF time is invented, not a clock): a sidecar > 1 day from it -> review;
 no best guess may fall off the filename day (midnight-crossing sidecars moved 10 to the previous day silently); settle the
 1 h sidecar/EXIF DST-season class (2,978 reviews) using the filename date. DoD: fixtures midnight, DST 1 h, >1 day;
 A02 re-run: 0 silent swaps, the 11 same-SHA pairs no longer silent.
-**O11 - UTC filename patterns are never device-local** - tier M - deps: none - status: todo
+**O11 - UTC filename patterns are never device-local** - tier M - deps: none - status: done (PR #35; real metric pending A02 re-run)
 Unix-timestamp (and PXL) names: compare QuickTime raw with the name AFTER UTC conversion; `device_local` needs a
 non-UTC pattern. DoD: Unix + PXL fixtures (fail on current code); 18 real units no longer reviewed for this.
-**O12 - OffsetTimeOriginal "Z"** - tier M - deps: none - status: todo
+**O12 - OffsetTimeOriginal "Z"** - tier M - deps: none - status: done (PR #35; real metric pending A02 re-run)
 "Z" = camera clock is UTC -> convert to local (GPS-derived offset, else --tz); never parse as +00:00 local (would turn
 328 visible reviews into silent 3 h shifts). DoD: exiftool fixture with Z + GPS.
-**O13 - best guess for ambiguous Takeout** - tier M - deps: none - status: todo
+**O13 - best guess for ambiguous Takeout** - tier M - deps: none - status: done (PR #35; real metric pending A02 re-run)
 Best guess stays on the camera clock; decide (spec) whether an exact quarter-hour diff with JSON geo is travel -> ok.
 DoD: +4 h and -8 h fixtures; 41 real units no longer misleading.
-**O14 - Google name variants residue** - tier M - deps: none - status: todo
+**O14 - Google name variants residue** - tier M - deps: none - status: done (PR #35; real metric pending A02 re-run)
 Double counters `(n)(m)` and `.N` suffix. DoD: added to O05 fixtures; 0 Google-shaped device-local.
 **O15 - Live pairing tolerance + same-folder copies** - tier M - deps: none - status: done (PR #33; real metric pending A02 re-run)
 Equal Live ID: accept video starting up to ~4 s before the still; when copies share an ID, pair one still with one video
