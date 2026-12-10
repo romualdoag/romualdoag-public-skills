@@ -85,10 +85,15 @@ DoD: fixtures: exact copy, re-encode, resize, HEIC vs JPEG, EXIF-rotated, VP9 re
 time-shifted video, trimmed video (related only), burst pair (related only), crop, B&W, brightness,
 local edit (related only), WhatsApp resend, same-first-seconds-different-content, Live Photo pair, sidecars, reference folder; apply/undo round trip.
 
-**D05 - docs** - tier M (SKILL.md, references) + S (README, marketplace, plugin.json) - deps: D04 - status: todo
+**D05 - docs** - tier M (SKILL.md, references) + S (README, marketplace, plugin.json) - deps: D04 - status: done (PR #29)
 files: `plugins/media-dedup/skills/media-dedup/SKILL.md`, `plugins/media-dedup/skills/media-dedup/references/thresholds.md`, `plugins/media-dedup/skills/media-dedup/references/keeper.md`, `plugins/media-dedup/README.md`
 DoD: SKILL.md workflow (plan, review report.html, apply, undo), references/thresholds.md,
 references/keeper.md; README pt-BR; plugin registered and validated (`claude plugin validate`).
+
+**D11 - VP9 re-encode flips same->different on debian CI (flaky)** - tier L - deps: D04 - status: todo
+Same ffmpeg 7.1.6 passed on PR #27 and failed on PR #29 (VP9 fixture: expected same, got different). Find whether the
+fixture encode is nondeterministic (libvpx threads/row-mt) or the verdict sits on a threshold edge; a real re-encode must
+never be borderline. Fix the root cause (deterministic fixture AND margin report), add a repeat-N test.
 
 **D06 - 10+ improvement loops** - tier M (researcher + implementer pairs) - deps: D05 - status: todo
 files: `plugins/media-dedup/DEVLOG.md`, `plugins/media-dedup/tests/run_tests.py`
