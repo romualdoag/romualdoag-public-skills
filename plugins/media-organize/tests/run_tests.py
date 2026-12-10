@@ -630,6 +630,33 @@ def utc_name_tests(w):
     return r
 
 
+def apple_tests(w):
+    """O04: an Apple Photos export without its XMP loses the adjusted date; the scan warns."""
+    r = {}
+    lib, dest = f"{w}/applelib", f"{w}/appledest"
+    # same EXIF on both; only one ships the XMP with the adjusted date
+    jpg(f"{lib}/with/IMG_0401.JPG")
+    exif(f"{lib}/with/IMG_0401.JPG", "-DateTimeOriginal=2019:05:05 05:05:05")
+    xmp_sidecar(f"{lib}/with/IMG_0401.xmp", "2019-05-06T07:08:09-03:00")
+    jpg(f"{lib}/without/IMG_0402.JPG")
+    exif(f"{lib}/without/IMG_0402.JPG", "-DateTimeOriginal=2019:05:05 05:05:05")
+    plan, out = run_scan(lib, dest, f"{w}/appleplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    r["O04 XMP sidecar wins over EXIF (adjusted date kept)"] = (
+        ops.get("with/IMG_0401.JPG") == "2019/2019-05-06_070809.jpg")
+    r["O04 without XMP the EXIF date is used (adjustment lost)"] = (
+        ops.get("without/IMG_0402.JPG") == "2019/2019-05-05_050505.jpg"
+        and dates["without/IMG_0402.JPG"]["status"] == "ok")
+    r["O04 loss demo: same EXIF, different organised date with/without XMP"] = (
+        ops.get("with/IMG_0401.JPG") != ops.get("without/IMG_0402.JPG"))
+    r["O04 summary warns about the Apple export without XMP"] = (
+        "look like Apple Photos exports without an XMP sidecar" in out
+        and "1 file(s)" in out)
+    r["O04 warning carries a count, never a file name"] = "IMG_0402" not in out
+    return r
+
+
 def z_offset_tests(w):
     """O12: OffsetTimeOriginal "Z" = the camera clock is UTC -> converted to local, never +00:00 local.
     exiftool turns "Z" into "+00:00" when it print-converts, so the raw value is written with `#=`."""
@@ -1545,6 +1572,7 @@ def main():
     loops.update(wa_tests(w))
     loops.update(wa_anchor_tests(w))
     loops.update(utc_name_tests(w))
+    loops.update(apple_tests(w))
     loops.update(z_offset_tests(w))
     loops.update(ambiguous_takeout_tests(w))
     loops.update(consensus_unit_tests())
