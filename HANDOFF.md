@@ -24,7 +24,7 @@ old backups). The user speaks Brazilian Portuguese.
 |---|---|
 | media-repair | released on main, tests pass (`tests/run_tests.py`, UNTRUNC=~/src/untrunc/untrunc) |
 | media-organize | released on main, 12 loops, 46 checks pass |
-| media-dedup | WIP (branch wip/media-dedup): scan.py + simlib.py + medialib.py only |
+| media-dedup | WIP (branch wip/media-dedup): scan.py + simlib.py + medialib.py; D01 keeper, D02 verification (512-px photos, all video points at one offset, decoded audio; references/thresholds.md) |
 | media-convert | not started |
 
 Dev layout: `plugins/<name>/{.claude-plugin,skills/<name>/{SKILL.md,scripts,references},tests}`;
