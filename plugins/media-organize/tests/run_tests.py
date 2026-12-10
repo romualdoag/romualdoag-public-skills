@@ -135,6 +135,45 @@ def tree(d):
     return sorted(os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) for f in fs)
 
 
+def dryrun_default_tests(w):
+    """G3: apply.py is dry-run unless --apply (same guard as the other siblings)."""
+    r = {}
+    lib, dest = f"{w}/g3lib", f"{w}/g3dest"
+    jpg(f"{lib}/A.jpg"); exif(f"{lib}/A.jpg", "-DateTimeOriginal=2020:01:02 10:00:00")
+    jpg(f"{lib}/B.jpg"); exif(f"{lib}/B.jpg", "-DateTimeOriginal=2020:01:02 10:00:05")
+    run_scan(lib, dest, f"{w}/g3plan")
+    want = {"A.jpg": "2020/2020-01-02_100000.jpg", "B.jpg": "2020/2020-01-02_100005.jpg"}
+    # bare apply prints the plan but writes nothing: no files, no journal, no mapping
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json", "--mode", "copy"])
+    r["G3 bare apply changes nothing (dry-run default)"] = (
+        (not os.path.exists(dest) or tree(dest) == [])
+        and not os.path.exists(f"{w}/g3plan/journal.jsonl")
+        and not os.path.exists(f"{w}/g3plan/mapping.csv")
+        and "dry run; add --apply" in p.stdout
+        and all(f"[dry-run] copy {lib}/{s} -> {dest}/{d}" in p.stdout for s, d in want.items()))
+    # explicit --dry-run is the same default
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json", "--dry-run"])
+    r["G3 explicit --dry-run writes nothing"] = (
+        (not os.path.exists(dest) or tree(dest) == [])
+        and not os.path.exists(f"{w}/g3plan/journal.jsonl")
+        and "dry run; add --apply" in p.stdout)
+    # --apply and --dry-run together are refused, nothing written
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json",
+            "--apply", "--dry-run"], ok=False)
+    r["G3 --apply with --dry-run is refused"] = (
+        p.returncode != 0 and "mutually exclusive" in (p.stderr + p.stdout)
+        and (not os.path.exists(dest) or tree(dest) == []))
+    # --apply executes: files land, journal + mapping are written
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json",
+            "--mode", "copy", "--apply"])
+    r["G3 --apply executes the plan"] = (
+        (os.path.exists(dest) and tree(dest) == sorted(want.values()))
+        and os.path.exists(f"{w}/g3plan/journal.jsonl")
+        and os.path.exists(f"{w}/g3plan/mapping.csv")
+        and "applied:" in p.stdout and "2 file(s)" in p.stdout)
+    return r
+
+
 def nsfw_tests(w):
     """O03: the `.nsfw` marker (media-sensitive) survives organising; `_sensivel/` handling."""
     r = {}
@@ -197,7 +236,7 @@ def nsfw_tests(w):
         and m2.get("s/_sensivel/nodate.png") == "_sensivel/_revisar/nodate.png")
     r["O03 _quarentena never touched"] = not any("_quarentena" in k for k in m2)
 
-    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/nplan2/plan.json", "--mode", "move"])
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/nplan2/plan.json", "--mode", "move", "--apply"])
     r["O03 apply move writes marked names"] = os.path.exists(f"{dest}/2022/2022-02-02_020202.nsfw.jpg") \
         and os.path.exists(f"{dest}/_sensivel/2021/2021-01-01_010101.jpg")
     sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/nplan2/journal.jsonl"])
@@ -483,7 +522,7 @@ def wa_tests(w):
     r["O09 flagged files are not in review.csv"] = \
         "IMG-20200315-WA0012" not in open(f"{w}/waplan/review.csv").read()
     before = tree(lib)
-    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/waplan/plan.json", "--mode", "move"])
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/waplan/plan.json", "--mode", "move", "--apply"])
     r["O09 apply moved files to the planned names"] = os.path.exists(f"{dest}/2020/2020-03-15_000000_0001.jpg")
     sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/waplan/journal.jsonl"])
     r["O09 undo restores every original path"] = tree(lib) == before
@@ -792,7 +831,7 @@ def grouping_tests(w):
     srcs = [os.path.relpath(o["src"], lib) for o in plan["operations"]] + list(ign)
     r["O06 every scanned file planned exactly once"] = sorted(srcs) == before
 
-    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/gplan/plan.json", "--mode", "move"])
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/gplan/plan.json", "--mode", "move", "--apply"])
     moved = not os.path.exists(f"{lib}/t/IMG_6000.mp4.supplemental-metadata.json")
     sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/gplan/journal.jsonl"])
     r["O06 apply move + undo round trip unchanged"] = moved and tree(lib) == before and not tree(dest)
@@ -862,12 +901,12 @@ def main():
 
     # apply (copy) + undo
     before_src, before_dest = tree(lib), tree(dest)
-    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json", "--mode", "copy"])
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json", "--mode", "copy", "--apply"])
     after = tree(dest)
     ok = tree(lib) == before_src and all(v in after for v in expect.values())
     fails += not ok
     print(f"{'PASS' if ok else 'FAIL'}  apply --mode copy: originals untouched, {len(after)} files in dest")
-    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json"])
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json", "--apply"])
     ok = "applied: 0 group" in p.stdout
     fails += not ok
     print(f"{'PASS' if ok else 'FAIL'}  apply is idempotent (second run does nothing)")
@@ -879,7 +918,7 @@ def main():
     # apply (move) + undo
     plan3, _ = run_scan(lib, dest, f"{w}/plan3")
     sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan3/plan.json", "--mode", "move",
-        "--set-file-date"])
+        "--set-file-date", "--apply"])
     moved_ok = not os.path.exists(f"{lib}/cam/A.jpg") and os.path.exists(f"{dest}/2020/2020-01-02_100000_0001.jpg")
     import datetime as dt
     t = os.stat(f"{dest}/2020/2020-01-02_100000_0001.jpg").st_mtime
@@ -893,7 +932,7 @@ def main():
     plan4, _ = run_scan(lib, dest, f"{w}/plan4")
     with open(f"{lib}/cam/C.JPG", "ab") as f:
         f.write(b"x")
-    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan4/plan.json"], ok=False)
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan4/plan.json", "--apply"], ok=False)
     ok = p.returncode != 0 and "changed since scan" in p.stdout and tree(dest) == before_dest
     fails += not ok
     print(f"{'PASS' if ok else 'FAIL'}  apply refuses a stale plan (source changed)")
@@ -976,7 +1015,7 @@ def main():
         "L8 cloud placeholder skipped": "cloud/IMG_9999.HEIC" in ign and "cloud/IMG_9999.HEIC" not in mA,
     }
     # L7 mapping.csv, L11 file dates preserved in copy mode
-    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planA/plan.json"])
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planA/plan.json", "--apply"])
     src_t = os.stat(f"{lib2}/e/IMG_0200.JPG").st_mtime
     dst_t = os.stat(f"{dest2}/2022/2022-02-02_020202.jpg").st_mtime
     mp = open(f"{w}/planA/mapping.csv").read()
@@ -987,7 +1026,7 @@ def main():
     jpg(f"{lib3}/2024/2024-01-01_000000.JPG"); exif(f"{lib3}/2024/2024-01-01_000000.JPG", "-DateTimeOriginal=2024:01:01 00:00:00")
     planB, _ = run_scan(lib3, lib3, f"{w}/planB")
     opsB = [(os.path.relpath(o["src"], lib3), os.path.relpath(o["dst"], lib3)) for o in planB["operations"]]
-    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planB/plan.json", "--mode", "move"])
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planB/plan.json", "--mode", "move", "--apply"])
     loops["L6 in-place case-only rename"] = opsB == [("2024/2024-01-01_000000.JPG", "2024/2024-01-01_000000.jpg")] \
         and os.listdir(f"{lib3}/2024") == ["2024-01-01_000000.jpg"]
     # L12 files still arriving (iCloud sync / Takeout extraction) are skipped by default
@@ -1009,6 +1048,7 @@ def main():
     _, outA2 = run_scan(lib2, dest2 + "x", f"{w}/planA2")
     loops["L12 warns about missing Takeout json"] = "extract ALL Takeout zip parts" in outA2
     loops.update(nsfw_tests(w))
+    loops.update(dryrun_default_tests(w))
     loops.update(google_unit_tests())
     loops.update(google_tests(w))
     loops.update(grouping_tests(w))

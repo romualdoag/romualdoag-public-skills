@@ -2,8 +2,12 @@
 """Execute a plan made by scan.py - only after the user approved it.
 
 Usage:
-  python3 -I apply.py PLAN_DIR/plan.json [--mode copy|move] [--dry-run]
+  python3 -I apply.py PLAN_DIR/plan.json [--mode copy|move] [--apply] [--dry-run]
                       [--set-file-date] [--limit N]
+
+Dry-run unless --apply: without --apply nothing is written, the plan is only
+printed. --dry-run is accepted as an explicit spelling of the same default.
+--apply and --dry-run together are refused.
 
 --mode copy (default): originals stay where they are; copies are verified by
                        SHA-256 before being recorded.
@@ -27,6 +31,7 @@ import os
 import shutil
 import sys
 from collections import OrderedDict
+from contextlib import nullcontext
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
@@ -96,7 +101,9 @@ def main():
         mode = args[args.index("--mode") + 1]
     if mode not in ("copy", "move"):
         sys.exit("--mode must be copy or move")
-    dry = "--dry-run" in args
+    if "--apply" in args and "--dry-run" in args:
+        sys.exit("--apply and --dry-run are mutually exclusive")
+    dry = "--apply" not in args
     set_date = "--set-file-date" in args
     limit = int(args[args.index("--limit") + 1]) if "--limit" in args else None
 
@@ -149,7 +156,8 @@ def main():
         sys.exit(1)
 
     n_groups = n_ops = 0
-    with open(journal, "a", encoding="utf-8") as jf:
+    # dry-run (the default) must not leave anything behind, not even the journal
+    with open(journal, "a", encoding="utf-8") if not dry else nullcontext() as jf:
         for gid, ops in groups.items():
             todo = [op for op in ops if op["dst"] not in done_dst]
             if not todo:
@@ -194,7 +202,7 @@ def main():
             for r in rows:
                 if r.get("action") == "apply" and r["dst"] not in undone:
                     w.writerow([r["src"], r["dst"], r["sha256"], r["mode"], r["time"]])
-    print(f"{'would apply' if dry else 'applied'}: {n_groups} group(s), {n_ops} file(s), mode={mode}"
+    print(f"{'would apply (dry run; add --apply)' if dry else 'applied'}: {n_groups} group(s), {n_ops} file(s), mode={mode}"
           + ("" if dry else f"\njournal: {journal}  (undo: python3 -I undo.py {journal})"))
 
 
