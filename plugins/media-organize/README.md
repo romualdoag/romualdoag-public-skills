@@ -28,7 +28,11 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
 
 - **Datas:** XMP do Fotos > JSON do Takeout > EXIF > chaves Apple > QuickTime
   (UTC->local, ou local quando bate com o nome) > nome do arquivo (fuso por
-  padrão) > GPS > pasta. Tabela em [date-sources.md](skills/media-organize/references/date-sources.md).
+  padrão) > GPS > pasta. Fontes UTC usam o fuso do próprio arquivo
+  (`OffsetTimeOriginal`/chaves Apple), depois o derivado do GPS, e só então `--tz`;
+  o Takeout de foto com EXIF sem fuso é o relógio local gravado como UTC. Tags do
+  mesmo relógio (EXIF DateTimeOriginal + CreateDate + XMP interno) contam como um
+  único voto no consenso. Tabela em [date-sources.md](skills/media-organize/references/date-sources.md).
 - **Datas rejeitadas:** sentinelas (1970, 1904…), futuro, relógio resetado,
   impossíveis para o formato. **Conflitos** (>1 dia ou horas exatas de fuso)
   e datas "sem corroboração" vão para revisão.

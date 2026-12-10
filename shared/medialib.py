@@ -374,107 +374,219 @@ def read_takeout_time(json_path):
 
 
 # --------------------------------------------------------------------- resolution
+_OFFSET_RE = re.compile(r"\s*([+\-])(\d{2}):?(\d{2})\s*")
+
+
+def parse_offset(value):
+    """'+01:00' / '-0330' -> minutes; None for blanks, malformed or implausible offsets."""
+    m = _OFFSET_RE.fullmatch(str(value)) if value not in (None, "") else None
+    if not m or int(m.group(3)) >= 60:
+        return None
+    mins = (int(m.group(2)) * 60 + int(m.group(3))) * (-1 if m.group(1) == "-" else 1)
+    return mins if abs(mins) <= 14 * 60 and mins % 15 == 0 else None
+
+
+def file_offset(meta):
+    """The file's own UTC offset as (minutes, source) or (None, None).
+    OffsetTimeOriginal > OffsetTimeDigitized > OffsetTime > Keys:CreationDate > in-file XMP."""
+    for k in ("OffsetTimeOriginal", "OffsetTimeDigitized", "OffsetTime"):
+        o = parse_offset(tag(meta, k))
+        if o is not None:
+            return o, k
+    for keys, label in ((("Keys:CreationDate", "QuickTime:CreationDate", "ItemList:CreationDate"),
+                         "Keys:CreationDate"),
+                        (("XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate", "XMP-photoshop:DateCreated"),
+                         "in-file XMP date")):
+        r = parse_dt(tag(meta, *keys))
+        if r and r[1] is not None and abs(r[1]) <= 14 * 60 and r[1] % 15 == 0:
+            return r[1], label
+    return None, None
+
+
+def _tz_shaped(seconds, tol=90):
+    """A whole quarter hour <= 14 h (+-tol): the signature of a UTC/local or zone mix-up."""
+    s = abs(seconds)
+    q = round(s / 900) * 900
+    return 0 < q <= 14 * 3600 and abs(s - q) <= tol
+
+
+def _candidate_rejection(src, d, meta, floor):
+    bad = is_bad_date(d)
+    if not bad and tag(meta, "Make") and (d.year, d.month, d.day) in CLOCK_RESET_DAYS \
+            and src not in ("filename", "folder name", "GPS time (UTC)"):
+        bad = "camera clock reset default date"
+    if not bad and floor and d.year < floor:
+        bad = f"before {floor}, impossible for this format/codec"
+    return bad
+
+
 def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True):
     """Return a dict: {datetime, subsec, source, confidence, flags[], candidates[]}.
-    `datetime` is local wall-clock time of capture (naive)."""
+    `datetime` is local wall-clock time of capture (naive).
+    Origins (one vote per clock), offsets and Takeout semantics: references/date-sources.md."""
     ext = os.path.splitext(media_path)[1].lower().lstrip(".")
+    is_video = ext in VIDEO_EXT
+    floor = plausibility_floor(ext, meta)
     cands = []
+    flags = []
 
-    def add(src, conf, d, sub="", note=""):
-        if d is not None:
-            cands.append({"source": src, "confidence": conf, "datetime": d, "subsec": sub,
-                          "note": note})
+    def add(src, conf, d, sub="", note="", origin="", **extra):
+        if d is None:
+            return None
+        cands.append(dict({"source": src, "confidence": conf, "datetime": d, "subsec": sub,
+                           "note": note, "origin": origin}, **extra))
+        return cands[-1]
 
-    # 1. Apple Photos / Lightroom XMP sidecar (user-adjusted date, local + offset)
-    for k in ("XMP-photoshop:DateCreated", "XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate"):
-        r = parse_dt(sidecar_meta.get(k)) if sidecar_meta else None
-        if r:
-            add(f"sidecar {k}", "high", r[0], r[2], "local time from XMP sidecar")
-            break
-    # 2. Google Takeout JSON (UTC)
-    if takeout_utc:
-        add("takeout photoTakenTime", "high", utc_to_local(takeout_utc, tz), "",
-            "UTC converted to local")
-    # 3. EXIF capture time (local)
-    r = parse_dt(tag(meta, "ExifIFD:DateTimeOriginal", "DateTimeOriginal"))
-    if r:
-        sub = str(tag(meta, "SubSecTimeOriginal") or r[2] or "")
-        add("EXIF DateTimeOriginal", "high", r[0], sub)
-    # 4. Apple QuickTime Keys:CreationDate (local + offset)
-    r = parse_dt(tag(meta, "Keys:CreationDate", "QuickTime:CreationDate", "ItemList:CreationDate"))
-    if r:
-        add("QuickTime Keys:CreationDate", "high", r[0], r[2], "local time with offset")
-    # 5. EXIF/XMP CreateDate inside the file
-    r = parse_dt(tag(meta, "ExifIFD:CreateDate", "XMP-xmp:CreateDate", "XMP-photoshop:DateCreated"))
-    if r and ext not in VIDEO_EXT:
-        add("embedded CreateDate", "medium", r[0], r[2])
-    # 6. QuickTime CreateDate (UTC by spec, but many phones write local time)
-    r = parse_dt(tag(meta, "QuickTime:CreateDate", "Track1:MediaCreateDate"))
-    fn_local = date_from_filename(media_path)  # without tz conversion
-    # a Google-shaped name is UTC and was derived FROM the QuickTime raw time: never evidence
-    # that the device wrote local time, and not an independent vote either
-    google_name = bool(fn_local and fn_local[3] == GOOGLE_NAME_NOTE)
-    device_local = bool(r and fn_local and fn_local[1] and not google_name
-                        and abs((r[0] - fn_local[0]).total_seconds()) <= 2)
-    name_from_qt = bool(r and google_name and ext in VIDEO_EXT
-                        and abs((r[0] - fn_local[0]).total_seconds()) <= 2)
-    if r and ext in VIDEO_EXT:
-        if device_local:
-            add("QuickTime CreateDate (device wrote local time)", "medium", r[0], "",
-                "raw value equals the camera filename time, so it is local, not UTC")
-        elif video_utc:
-            add("QuickTime CreateDate (UTC)", "medium", utc_to_local(r[0], tz), "",
-                "UTC converted to local (same as Apple Photos)")
-        else:
-            add("QuickTime CreateDate (as local)", "medium", r[0])
-    # 7. filename
-    fn = date_from_filename(media_path, tz)
-    if fn:
-        d, has_time, conf, note, _ = fn
-        add("filename", conf if has_time else "low", d, "", note)
-        if name_from_qt:
-            cands[-1]["dependent"] = True  # same origin as the QuickTime candidate: one vote
-    # 7b. GPS time (always UTC, set by satellites - a camera clock check)
+    # ---- parse everything first: the offset and the Takeout meaning need the whole picture
+    r_dto = parse_dt(tag(meta, "ExifIFD:DateTimeOriginal", "DateTimeOriginal"))
+    r_keys = parse_dt(tag(meta, "Keys:CreationDate", "QuickTime:CreationDate", "ItemList:CreationDate"))
+    r_cd = None if is_video else \
+        parse_dt(tag(meta, "ExifIFD:CreateDate", "XMP-xmp:CreateDate", "XMP-photoshop:DateCreated"))
+    r_qt = parse_dt(tag(meta, "QuickTime:CreateDate", "Track1:MediaCreateDate")) if is_video else None
+    gps_utc = None
     gd, gt = tag(meta, "GPSDateStamp"), tag(meta, "GPSTimeStamp")
     if gd and gt:
         try:
             y, mo, d = (int(x) for x in str(gd).replace("-", ":").split(":")[:3])
             hh, mm, ss = (int(float(x)) for x in str(gt).split(":")[:3])
-            add("GPS time (UTC)", "medium", utc_to_local(dt.datetime(y, mo, d, hh, mm, ss), tz), "",
-                "satellite time converted to local")
+            gps_utc = dt.datetime(y, mo, d, hh, mm, ss)
         except (ValueError, TypeError):
-            pass
+            gps_utc = None
+
+    # ---- offset for UTC sources: the file's own > reliable GPS-derived > --tz
+    off, off_src = file_offset(meta)
+    if off is None and r_dto and gps_utc and \
+            not _candidate_rejection("EXIF DateTimeOriginal", r_dto[0], meta, floor) and \
+            not _candidate_rejection("GPS time (UTC)", gps_utc, meta, floor):
+        delta = (r_dto[0] - gps_utc).total_seconds()
+        q = round(delta / 900) * 900
+        tz_at = gps_utc.replace(tzinfo=dt.timezone.utc).astimezone(tz).utcoffset()
+        # 0 is only trusted where --tz is UTC too (some cameras keep their clock on UTC)
+        if abs(q) <= 14 * 3600 and abs(delta - q) <= 90 and (q != 0 or tz_at == dt.timedelta(0)):
+            off, off_src = int(q // 60), "GPS-derived"
+    assumed = off is None
+    eff_tz = tz if assumed else dt.timezone(dt.timedelta(minutes=off))
+    how = (f"--tz {getattr(tz, 'key', tz)} (assumed)" if assumed
+           else f"offset {'-' if off < 0 else '+'}{abs(off) // 60:02d}:{abs(off) % 60:02d} from {off_src}")
+
+    # ---- in-file times (camera clock / device clock)
+    fn_local = date_from_filename(media_path)  # without tz conversion
+    # a Google-shaped name is UTC and was derived FROM the QuickTime raw time: never evidence
+    # that the device wrote local time, and not an independent vote either
+    google_name = bool(fn_local and fn_local[3] == GOOGLE_NAME_NOTE)
+    device_local = bool(r_qt and fn_local and fn_local[1] and not google_name
+                        and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
+    name_from_qt = bool(r_qt and google_name and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
+    qt_val = None
+    if r_qt:
+        if device_local:
+            qt_val = ("QuickTime CreateDate (device wrote local time)", r_qt[0],
+                      "raw value equals the camera filename time, so it is local, not UTC", False)
+        elif video_utc:
+            qt_val = ("QuickTime CreateDate (UTC)", utc_to_local(r_qt[0], eff_tz),
+                      f"UTC converted to local with {how}", assumed)
+        else:
+            qt_val = ("QuickTime CreateDate (as local)", r_qt[0], "", False)
+    camera_clock = [x[0] for x in (r_dto, r_keys, r_cd) if x] + ([r_qt[0]] if device_local else [])
+    in_file = [(x[0], "camera") for x in (r_dto, r_keys, r_cd) if x] + \
+        ([(qt_val[1], "device-utc")] if qt_val else [])
+
+    def same_as_in_file(d):
+        return next((o for v, o in in_file if abs((v - d).total_seconds()) <= 120), None)
+
+    # 1. Apple Photos / Lightroom XMP sidecar (user-adjusted date, local + offset)
+    for k in ("XMP-photoshop:DateCreated", "XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate"):
+        r = parse_dt(sidecar_meta.get(k)) if sidecar_meta else None
+        if r:
+            add(f"sidecar {k}", "high", r[0], r[2], "local time from XMP sidecar", "sidecar")
+            break
+    # 2. Google Takeout json: its meaning depends on the file's offset (date-sources.md)
+    if takeout_utc:
+        src, copy = "takeout photoTakenTime", " - Google's copy of the in-file time"
+        if not assumed or not camera_clock:
+            local = utc_to_local(takeout_utc, eff_tz)
+            o = same_as_in_file(local)
+            add(src, "high", local, "", f"real UTC converted to local with {how}" + (copy if o else ""),
+                o or "cloud", dependent=(o == "camera"))
+        else:
+            as_utc = utc_to_local(takeout_utc, tz)
+            o_wall, o_utc = same_as_in_file(takeout_utc), same_as_in_file(as_utc)
+            if o_wall:
+                add(src, "high", takeout_utc, "", "wall clock stored as UTC (the file has no offset)"
+                    + copy, o_wall, dependent=(o_wall == "camera"))
+            elif o_utc:
+                add(src, "high", as_utc, "", f"real UTC converted to local with {how}" + copy,
+                    o_utc, dependent=(o_utc == "camera"))
+            else:
+                add(src, "high", takeout_utc, "", "the file has no offset: wall clock or UTC unknown",
+                    "cloud")
+                flags.append(f"conflict: Takeout photoTakenTime is ambiguous - the file has no UTC "
+                             f"offset and neither reading matches the camera clock (wall clock "
+                             f"{takeout_utc:%Y-%m-%d %H:%M}, UTC->local {as_utc:%Y-%m-%d %H:%M})")
+    # 3. EXIF capture time (local)
+    if r_dto:
+        sub = str(tag(meta, "SubSecTimeOriginal") or r_dto[2] or "")
+        add("EXIF DateTimeOriginal", "high", r_dto[0], sub, "", "camera")
+    # 4. Apple QuickTime Keys:CreationDate (local + offset)
+    if r_keys:
+        add("QuickTime Keys:CreationDate", "high", r_keys[0], r_keys[2], "local time with offset",
+            "camera")
+    # 5. EXIF/XMP CreateDate inside the file (same camera clock as DateTimeOriginal: same origin)
+    if r_cd:
+        add("embedded CreateDate", "medium", r_cd[0], r_cd[2], "", "camera")
+    # 6. QuickTime CreateDate (UTC by spec, but many phones write local time)
+    if qt_val:
+        add(qt_val[0], "medium", qt_val[1], "", qt_val[2], "device-utc", assumed_tz=qt_val[3])
+    # 7. filename (UTC patterns converted with the same offset as every other UTC source)
+    fn = date_from_filename(media_path, eff_tz)
+    if fn:
+        d, has_time, conf, note, _ = fn
+        fn_utc = "UTC" in note
+        c = add("filename", conf if has_time else "low", d, "",
+                note + (f" - converted with {how}" if fn_utc else ""), "filename",
+                assumed_tz=fn_utc and assumed)
+        if name_from_qt:  # same origin as the QuickTime candidate: one vote
+            c.update(dependent=True, origin="device-utc")
+    # 7b. GPS time (always UTC, set by satellites - a camera clock check)
+    if gps_utc:
+        if off_src == "GPS-derived":
+            add("GPS time (UTC)", "medium", utc_to_local(gps_utc, eff_tz), "",
+                "satellite time; the offset was derived from it, so it equals the camera clock",
+                "camera", dependent=True)
+        else:
+            add("GPS time (UTC)", "medium", utc_to_local(gps_utc, eff_tz), "",
+                f"satellite time converted to local with {how}", "gps", assumed_tz=assumed)
     # 8. folder name (date only)
     fd = date_from_folder(media_path)
     if fd:
-        add("folder name", "low", fd, "", "date only (Apple Photos moment / album)")
+        add("folder name", "low", fd, "", "date only (Apple Photos moment / album)", "folder")
 
-    flags = []
-    floor = plausibility_floor(ext, meta)
-    chosen = None
     for c in cands:
-        bad = is_bad_date(c["datetime"])
-        if not bad and tag(meta, "Make") and \
-                (c["datetime"].year, c["datetime"].month, c["datetime"].day) in CLOCK_RESET_DAYS \
-                and c["source"] not in ("filename", "folder name", "GPS time (UTC)"):
-            bad = "camera clock reset default date"
-        if not bad and floor and c["datetime"].year < floor:
-            bad = f"before {floor}, impossible for this format/codec"
-        c["rejected"] = bad
-        if bad:
-            flags.append(f"{c['source']}: {bad}")
-        elif chosen is None:
-            chosen = c
-    # consensus: if >=2 other medium/high sources agree (+-2 min) against the chosen one, follow them
+        c["rejected"] = _candidate_rejection(c["source"], c["datetime"], meta, floor)
+        if c["rejected"]:
+            flags.append(f"{c['source']}: {c['rejected']}")
+    valid_all = [c for c in cands if not c["rejected"]]
+    # a dependent copy is chosen only when nothing independent is valid
+    chosen = next((c for c in valid_all if not c.get("dependent")), None) or \
+        next(iter(valid_all), None)
+    # consensus: if >=2 other ORIGINS agree (+-2 min) against the chosen one, follow them
     if chosen:
-        valid = [c for c in cands if not c["rejected"] and c["confidence"] in ("high", "medium")
+        valid = [c for c in valid_all if c["confidence"] in ("high", "medium")
                  and not c.get("dependent")]
 
         def agree(a, b):
             return abs((a["datetime"] - b["datetime"]).total_seconds()) <= 120
+
+        def origins(group):
+            return len({c["origin"] for c in group})
         mine = [c for c in valid if agree(c, chosen)]
-        best = max(([c for c in valid if agree(c, o)] for o in valid), key=len, default=[])
-        if len(best) >= 2 and len(best) > len(mine) and not agree(best[0], chosen):
+        best = max(([c for c in valid if agree(c, o)] for o in valid), key=origins, default=[])
+        # UTC values converted with the ASSUMED --tz cannot prove a tz-shaped difference
+        tz_guess = bool(best) and all(c.get("assumed_tz") for c in best) and \
+            not chosen.get("assumed_tz") and \
+            _tz_shaped((best[0]["datetime"] - chosen["datetime"]).total_seconds())
+        if origins(best) >= 2 and origins(best) > origins(mine) and not agree(best[0], chosen) \
+                and not tz_guess:
             flags.append(f"corrected by consensus: {chosen['source']} said "
                          f"{chosen['datetime']:%Y-%m-%d %H:%M}, but "
                          + " + ".join(c["source"] for c in best)
@@ -485,6 +597,11 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             for c in cands:
                 if agree(c, overridden):
                     c["overridden"] = True
+        elif tz_guess and origins(best) >= 2 and origins(best) > origins(mine):
+            flags.append(f"conflict: timezone? " + " + ".join(c["source"] for c in best)
+                         + f" agree on {best[0]['datetime']:%Y-%m-%d %H:%M}, but only after a "
+                         f"conversion with the assumed --tz (the file has no offset) - "
+                         f"{chosen['source']} says {chosen['datetime']:%Y-%m-%d %H:%M}")
     # cross-check: strongest valid vs others (> 1 day apart)
     if chosen:
         for c in cands:
