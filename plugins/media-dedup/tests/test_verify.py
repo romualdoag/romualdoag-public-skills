@@ -21,6 +21,10 @@ HAVE = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
 # speech-like sound: pink noise with an irregular syllable rhythm
 SPEECH = ("anoisesrc=d=10:c=pink:a=0.5:seed=3,volume='0.1+0.9*abs(sin(2*PI*0.37*t))"
           "*abs(sin(2*PI*3.3*t))':eval=frame,lowpass=f=3400")
+# speech with pauses over a quiet room-noise floor just under the -50 dBFS silence level:
+# a mere gain change moves the floor across it (real clip: +4 dB flipped 38 % of frames)
+ROOM = ("anoisesrc=d=10:c=pink:a=0.5:seed=3,volume='if(lt(mod(t,2.5),1.0),0.03,0.1+0.9*"
+        "abs(sin(2*PI*0.37*t))*abs(sin(2*PI*3.3*t)))':eval=frame,lowpass=f=3400")
 OTHER = ("anoisesrc=d=10:c=pink:a=0.4:seed=7,volume='0.15+0.85*abs(sin(2*PI*0.83*t))"
          "*abs(sin(2*PI*2.9*t))':eval=frame,lowpass=f=3000")
 
@@ -213,6 +217,44 @@ class Videos(Tmp):
         ok, why = scan.same_video(vunit(a), vunit(b))
         self.assertTrue(ok, why)
 
+    def test_timed_decode_gives_same_pixels_and_frame_times(self):
+        a = sl.decode(self.orig, 64, 36, "rgb24", 2.01)
+        b, t = sl.decode_timed(self.orig, 64, 36, 2.01)
+        self.assertEqual(a, b)
+        self.assertAlmostEqual(t, 61 / 30, delta=0.002)     # first frame at/after 2.01 s
+        frames, ts = sl.decode_window(self.orig, 1.0, 0.5, 64, 36, times=True)
+        self.assertEqual(len(frames), len(ts))
+        self.assertAlmostEqual(ts[1] - ts[0], 1 / 30, delta=0.002)
+
+    def test_static_clip_with_middle_edit_is_not_same(self):
+        # near-static clip: with a free +-0.6 s search per point the edited point found an
+        # unedited frame next to the 1-s edit (real calibration). One common offset fixes it.
+        still = self.p("still.png")
+        ff("-f", "lavfi", "-i", "mandelbrot=size=640x360:start_scale=2.5", "-frames:v", "1", still)
+        a = self.p("static.mp4")
+        ff("-loop", "1", "-framerate", "30", "-i", still, "-f", "lavfi", "-i", SPEECH, "-t", "10",
+           "-vf", "noise=alls=4:allf=t", "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-shortest", a)
+        b = self.p("static_mid.mp4")
+        ff("-i", a, "-vf", "drawbox=x=iw*0.2:y=ih*0.2:w=iw*0.6:h=ih*0.6:color=black:t=fill:"
+           "enable='between(t,4.5,5.5)'", "-c:v", "libx264", "-crf", "12", "-c:a", "copy", b)
+        ok, why, det = sl.verify_video_frames(a, b, (640, 360), (640, 360), 10.0, 10.0, all_points=True)
+        self.assertFalse(ok, why)
+        self.assertTrue(why.startswith("frame at 50%"), why)
+        self.assertEqual([f for f, r in det if not r["same"]], [0.5])
+        ok, why = scan.same_video(vunit(a), vunit(b))
+        self.assertFalse(ok, why)
+        c = self.p("static_re.mp4")
+        ff("-i", a, "-c:v", "libx264", "-crf", "26", "-c:a", "aac", "-b:a", "96k", c)
+        ok, why = scan.same_video(vunit(a), vunit(c))
+        self.assertTrue(ok, why)
+
+    def test_shifted_copy_matches_at_one_offset(self):
+        p = self.p("shift.mp4")
+        ff("-ss", "0.0667", "-i", self.orig, "-c:v", "libx264", "-crf", "18", "-c:a", "aac", p)
+        ok, why = scan.same_video(self.u_orig, vunit(p))
+        self.assertTrue(ok, why)
+
     def test_black_vs_white_is_not_same(self):
         # both near-uniform: "uninformative", yet they must not match
         a = make_video(self.p("black.mp4"), "color=c=black:size=640x360:rate=30", None, 4)
@@ -246,6 +288,16 @@ class Audio(Tmp):
         c = sl.compare_audio(a, sl.audio_features(sl.decode_audio(p)))
         self.assertTrue(c["same"], c)
         self.assertAlmostEqual(c["lag_s"], 0.1, delta=0.021)
+
+    def test_gain_over_quiet_room_floor_is_same(self):
+        a = self.feats("room.wav", ROOM)
+        p = self.p("room_gain.m4a")
+        ff("-i", self.p("room.wav"), "-af", "volume=4dB", "-c:a", "aac", "-b:a", "192k", p)
+        c = sl.compare_audio(a, sl.audio_features(sl.decode_audio(p)))
+        self.assertTrue(c["same"], c)
+        m = self.p("room_mute.m4a")      # a muted second over the same floor still differs
+        ff("-i", self.p("room.wav"), "-af", "volume=0:enable='between(t,2.5,3.5)'", "-c:a", "aac", m)
+        self.assertFalse(sl.compare_audio(a, sl.audio_features(sl.decode_audio(m)))["same"])
 
     def test_silent_track_counts_as_no_sound(self):
         p = self.p("silent.m4a")

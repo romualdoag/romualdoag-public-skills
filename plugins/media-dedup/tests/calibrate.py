@@ -37,7 +37,7 @@ FF = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
 IMG_EXT = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".tif", ".tiff", ".dng", ".webp"}
 VID_EXT = {".mov", ".mp4", ".m4v", ".3gp", ".avi", ".mkv", ".mts"}
 
-IMG_SAME = ["recompress_q12", "half_size", "small_480", "png_copy", "jpeg_420", "heic", "exif_rotated"]
+IMG_SAME = ["original", "recompress_q12", "half_size", "small_480", "png_copy", "jpeg_420", "heic", "exif_rotated"]
 IMG_DIFF = ["crop_5pct", "black_white", "brightness_6pct", "local_edit", "burst_next", "rotated_pixels"]
 # LIMIT: edits at or below the noise floor of legitimate conversions (HEIC/JPEG, resize).
 # Measured and printed with margins, but not counted as WRONG: rejecting them reliably
@@ -48,7 +48,7 @@ IMG_LIMIT = ["crop_2pct", "brightness_3pct", "contrast_8pct", "small_local_edit"
 def expect_img(name):
     return "same" if name in IMG_SAME else "limit" if name in IMG_LIMIT else "diff"
 VID_SAME = ["h264_crf28", "vp9_opus", "half_scale", "shift_2_frames", "audio_mp3", "audio_gain_4db"]
-VID_DIFF = ["middle_edit_1s", "edit_at_40pct", "audio_replaced", "audio_muted_1s", "audio_overlay_6db",
+VID_DIFF = ["middle_edit_1s", "edit_at_40pct", "brightness_6pct", "black_white", "audio_replaced", "audio_muted_1s", "audio_overlay_6db",
             "audio_stripped"]
 # a second soundtrack mixed 12 dB under the original: envelope-based audio comparison
 # cannot always separate it from a low-bitrate re-encode (measured, not counted as WRONG)
@@ -65,7 +65,13 @@ def run(args):
 
 # ------------------------------------------------------------------ images
 def make_images(src, w):
-    v = {}
+    """Variants are built from a lossless master PNG of the displayed picture: ffmpeg
+    cannot add -vf to the filtergraph it builds for tiled (iPhone) HEIC. The untouched
+    file is the "original" variant, so the camera decode path stays under test."""
+    v = {"original": src}
+    master = os.path.join(w, "master.png")
+    run(["-i", src, "-frames:v", "1", master])
+    src = master
 
     def ff(name, args, ext="jpg"):
         out = os.path.join(w, f"{name}.{ext}")
@@ -113,6 +119,19 @@ def dims(path):
     return int(w), int(h)
 
 
+def chroma(path, d):
+    """Mean colourfulness (max - min of R, G, B per pixel, 0..255) at a small size."""
+    w = 64
+    h = max(2, int(round(w * d[1] / d[0])))
+    px = sl.decode(path, w, h, "rgb24")
+    if not px:
+        return None
+    return sum(max(px[i:i + 3]) - min(px[i:i + 3]) for i in range(0, len(px), 3)) / (w * h)
+
+
+MONO_CHROMA = 4.0   # below this the source is (nearly) black and white: a B&W copy is the same
+
+
 def criteria_img(ph, c):
     """value / threshold per criterion (> 1 rejects)."""
     return {"phash": ph / sl.SAME_PHASH if sl.SAME_PHASH else 0.0,
@@ -132,7 +151,8 @@ def calibrate_images(sources, work, label, stats):
         ref = v["ref"]
         rh = sl.image_hashes(ref)
         rd = dims(ref)
-        print(f"\n== {label} #{k} ({rd[0]}x{rd[1]})")
+        chr_ = chroma(ref, rd)
+        print(f"\n== {label} #{k} ({rd[0]}x{rd[1]}, chroma {chr_:.1f})")
         print(f"{'variant':18s} {'expect':6s} {'phash':>5s} {'maxTile':>8s} {'mean':>6s} {'bias':>6s} "
               f"{'size':>9s} verdict")
         for name, path in v.items():
@@ -145,6 +165,9 @@ def calibrate_images(sources, work, label, stats):
                 continue
             ph = sl.ham(rh[0], h[0])
             exp = expect_img(name)
+            if name == "black_white" and chr_ is not None and chr_ < MONO_CHROMA:
+                print(f"{name:18s} n/a    (source already nearly monochrome, chroma {chr_:.1f})")
+                continue
             same = c["same"] and ph <= sl.SAME_PHASH
             ok = same == (exp == "same")
             tag = ("OK" if ok else "WRONG") if exp != "limit" else ("rejected" if not same else "passes")
@@ -208,6 +231,9 @@ def make_videos(src, w, max_s, other_audio):
     m0, m1 = d * 0.5 - 0.5, d * 0.5 + 0.5
     ff("middle_edit_1s", ["-vf", f"{edit}:enable='between(t,{m0:.3f},{m1:.3f})'", "-c:v", "libx264",
                           "-crf", "14", "-pix_fmt", "yuv420p"] + acopy)
+    ff("brightness_6pct", ["-vf", "eq=brightness=0.06", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p"]
+       + acopy)
+    ff("black_white", ["-vf", "hue=s=0", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p"] + acopy)
     e0 = d * 0.4 - 0.3
     ff("edit_at_40pct", ["-vf", f"{edit}:enable='between(t,{e0:.3f},{e0 + 0.6:.3f})'", "-c:v", "libx264",
                          "-crf", "14", "-pix_fmt", "yuv420p"] + acopy)
@@ -237,12 +263,10 @@ def synthetic_other_audio(work, seconds):
 
 
 def frame_points(ref, var, dr, dv):
-    """All verification points without early exit (calibration needs every value)."""
-    out = []
-    for f in sl.verify_points(max(dr, dv)):
-        c = sl.compare_aligned(ref, var, dims(ref), dims(var), dr * f, dv * f)
-        out.append((f, c))
-    return out
+    """The scanner's own verification (simlib.verify_video_frames), every point measured
+    without early exit. Returns (ok, why, [(fraction, verdict)]) or None."""
+    ok, why, det = sl.verify_video_frames(ref, var, dims(ref), dims(var), dr, dv, all_points=True)
+    return (ok, why, det) if det else None
 
 
 def calibrate_videos(sources, work, label, stats, max_s):
@@ -260,24 +284,28 @@ def calibrate_videos(sources, work, label, stats, max_s):
         fa = sl.audio_features(ra) if ra else None
         fa = fa if fa and sl.audible(fa) else None
         rd = dims(ref)
+        chr_ = chroma(ref, rd)
         print(f"\n== {label} #{k} ({rd[0]}x{rd[1]}, {d:.1f}s, audio {'yes' if fa else 'no'}, "
-              f"{len(sl.verify_points(d))} points)")
+              f"{len(sl.verify_points(d))} points, chroma {chr_:.1f})")
         print(f"{'variant':16s} {'expect':6s} {'worstTile':>9s} {'worstMean':>9s} {'wBias':>6s} {'failPts':>7s} "
               f"{'ncc':>6s} {'minWin':>6s} {'spec':>6s} {'lvlDb':>6s} {'silMis':>6s} verdict")
         for name, path in v.items():
             if name == "ref":
                 continue
+            if name == "black_white" and chr_ is not None and chr_ < MONO_CHROMA:
+                print(f"{name:16s} n/a    (source already nearly monochrome, chroma {chr_:.1f})")
+                continue
             dv = probe_duration(path)
-            pts = frame_points(ref, path, d, dv)
-            if any(c is None for _, c in pts):
+            res = frame_points(ref, path, d, dv)
+            if res is None:
                 print(f"{name:16s} decode failed")
                 continue
-            worst_t = max(c["max_tile"] for _, c in pts)
-            worst_m = max(c["mean"] for _, c in pts)
-            worst_b = max(c["bias"] for _, c in pts)
+            frames_ok, _, pts = res
+            big = 999.0   # no frame at the common offset
+            worst_t = max(big if c["max_tile"] is None else c["max_tile"] for _, c in pts)
+            worst_m = max(big if c["mean"] is None else c["mean"] for _, c in pts)
+            worst_b = max(big if c["bias"] is None else c["bias"] for _, c in pts)
             fails = sum(not c["same"] for _, c in pts)
-            inf = sum(c["informative"] for _, c in pts)
-            frames_ok = fails == 0 and inf >= sl.MIN_INFORMATIVE_POINTS
             vb = sl.decode_audio(path) if sl.has_audio_stream(path) else None
             fb = sl.audio_features(vb) if vb else None
             fb = fb if fb and sl.audible(fb) else None
@@ -302,8 +330,8 @@ def calibrate_videos(sources, work, label, stats, max_s):
                   f"{fmt(ac and ac['silence_mismatch'])} {tag}"
                   + ("" if ac or fa is None and fb is None else "  (sound in one copy only)"))
             stats.setdefault(("vid", exp, name), []).append(
-                ({"max_tile": worst_t / sl.SAME_MAX_TILE, "mean": worst_m / sl.SAME_MEAN,
-                  "bias": worst_b / sl.SAME_BIAS}, ok,
+                ({"max_tile": worst_t / sl.VIDEO_MAX_TILE, "mean": worst_m / sl.VIDEO_MEAN,
+                  "bias": worst_b / sl.VIDEO_BIAS}, ok,
                  {"max_tile": worst_t, "mean": worst_m, "bias": worst_b, "failing_points": fails, "audio": ac,
                   "one_silent": (fa is None) != (fb is None)}))
 
@@ -313,7 +341,8 @@ def summary(stats):
     print("\n================ SUMMARY")
     print(f"thresholds: image/frame max_tile <= {sl.SAME_MAX_TILE}, mean <= {sl.SAME_MEAN}, "
           f"bias <= {sl.SAME_BIAS}, pHash <= {sl.SAME_PHASH} @ long side <= {sl.COMPARE_CAP} px "
-          f"(and <= half the smaller file); audio ncc >= {sl.AUDIO_SAME_NCC}, window ncc >= "
+          f"(and <= half the smaller file); video frames max_tile <= {sl.VIDEO_MAX_TILE}, mean <= "
+          f"{sl.VIDEO_MEAN}, bias <= {sl.VIDEO_BIAS} at one common offset +-{sl.ALIGN_TOL_FRAMES:g} frame; audio ncc >= {sl.AUDIO_SAME_NCC}, window ncc >= "
           f"{sl.AUDIO_SAME_WIN_NCC}, spectral <= {sl.AUDIO_SAME_SPEC}, level dev <= {sl.AUDIO_SAME_LEVEL_DB} dB, "
           f"silence mismatch <= {sl.AUDIO_SAME_SILENCE}")
     print("ratio = value / threshold of the decisive criterion: SAME needs every ratio <= 1 "
@@ -390,8 +419,8 @@ def sample_library(lib, work, n_img, n_vid, seed, min_age):
                 os.remove(q)
                 continue
             out.append(q)
-    print(f"sample: {len(out_i)} images of {len(imgs)}, {len(out_v)} videos of {len(vids)} eligible "
-          f"(seed {seed}, skipped files modified < {min_age:g} min ago)")
+    print(f"sample: {len(out_i)} images, {len(out_v)} videos (seed {seed}, skipped files modified "
+          f"< {min_age:g} min ago)")
     return out_i, out_v
 
 
@@ -434,7 +463,10 @@ def main():
         srcs = []
         for name, lav in (("mandel", "mandelbrot=size=1600x1200:start_scale=2.5"),
                           ("testsrc", "testsrc2=size=1600x1200"),
-                          ("gradients", "gradients=size=1600x1200:nb_colors=4")):
+                          # explicit colours and end points: `seed` alone still gave a different
+                          # picture per run (and a burst verdict that flipped between runs)
+                          ("gradients", "gradients=size=1600x1200:c0=0x2050a0:c1=0xe0a060:c2=0x40c080:"
+                                        "c3=0xf0f0e0:nb_colors=4:x0=100:y0=50:x1=1500:y1=1150:seed=1")):
             out = os.path.join(work, f"src_{name}.png")
             run(["-f", "lavfi", "-i", lav, "-frames:v", "1", out])
             srcs.append(out)
@@ -443,10 +475,20 @@ def main():
             vsrc = []
             speech = ("anoisesrc=d=12:c=pink:a=0.5:seed=3,volume='0.1+0.9*abs(sin(2*PI*0.37*t))"
                       "*abs(sin(2*PI*3.3*t))':eval=frame,lowpass=f=3400")
-            for name, lav in (("testsrc", "testsrc2=size=1280x720:rate=30"),
-                              ("mandel", "mandelbrot=size=960x540:rate=30")):
+            room = ("anoisesrc=d=12:c=pink:a=0.5:seed=3,volume='if(lt(mod(t,2.5),1.0),0.03,0.1+0.9*"
+                    "abs(sin(2*PI*0.37*t))*abs(sin(2*PI*3.3*t)))':eval=frame,lowpass=f=3400")
+            # near-static clip (still picture + sensor-like noise): a per-point free time search
+            # found unedited frames next to a 1-s edit on such a real clip
+            still = os.path.join(work, "still.png")
+            run(["-f", "lavfi", "-i", "mandelbrot=size=960x540:start_scale=2.5", "-frames:v", "1", still])
+            for name, vin in (("testsrc", ["-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30"]),
+                              ("mandel", ["-f", "lavfi", "-i", "mandelbrot=size=960x540:rate=30"]),
+                              ("static", ["-loop", "1", "-framerate", "30", "-i", still])):
                 out = os.path.join(work, f"vsrc_{name}.mp4")
-                run(["-f", "lavfi", "-i", lav, "-f", "lavfi", "-i", speech, "-t", "12", "-c:v", "libx264",
+                vf = ["-vf", "noise=alls=4:allf=t"] if name == "static" else []
+                # the static clip gets speech with pauses over a room-noise floor near -50 dBFS
+                aud = speech if name != "static" else room
+                run(vin + ["-f", "lavfi", "-i", aud, "-t", "12"] + vf + ["-c:v", "libx264",
                      "-crf", "10", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k", "-shortest", out])
                 vsrc.append(out)
             calibrate_videos(vsrc, work, "synthetic video", stats, max_s)

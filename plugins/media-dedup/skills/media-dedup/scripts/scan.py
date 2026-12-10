@@ -12,7 +12,7 @@ Tiers:
            JPEG, rotated by EXIF): same aspect ratio, pHash distance <= 6 and EVERY
            tile of an 8x8 grid matching in colour, without a tonal shift, at a
            common size (long side <= 512 px, <= half the smaller file); videos: same duration (+-1 %), pHash frame set, EVERY
-           verification point 10..90 % matching after time alignment, and the
+           verification point 10..90 % matching at one common time offset, and the
            decoded audio matching (or both silent/without audio).
   related  similar but NOT the same (bursts, edits, crops, filters, HDR/normal,
            trimmed videos) - reported only, never moved.
@@ -276,7 +276,7 @@ def audio_of(u):
 
 def same_video(a, b):
     """Same duration (+-1 %), most frames present in the other video (any order, like
-    vPDQ), pixel verification at EVERY point 10..90 % with time alignment, then the
+    vPDQ), pixel verification at EVERY point 10..90 % at one common time offset, then the
     decoded audio. Returns (same, why); why starts with "frame"/"audio" when the videos
     look alike but are not the same (reported as related)."""
     if not a["duration"] or not b["duration"]:

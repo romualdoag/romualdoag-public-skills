@@ -19,14 +19,16 @@ Verification: both pictures resized to a common size (long side <= 512 px and <=
 the smaller picture), compared tile by tile (8x8 grid) in RGB - mean absolute and signed
 difference per tile.
 "Same content" needs EVERY tile to match, so crops, edits, filters and burst
-neighbours fail. Videos: every verification point 10..90 % must match after time
-alignment, and the decoded audio must match too (see compare_audio).
+neighbours fail. Videos: every verification point 10..90 % must match at ONE common
+time offset (verify_video_frames), and the decoded audio must match too (compare_audio).
 Thresholds and margins: references/thresholds.md (tests/calibrate.py).
 """
 import array
 import math
+import re
 import subprocess
 import sys
+import tempfile
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
@@ -39,14 +41,20 @@ SWS_CONVERT = "accurate_rnd+full_chroma_int+full_chroma_inp+bitexact"
 SWS_SCALE = "area+accurate_rnd+full_chroma_int+bitexact"
 
 
-def _decode_cmds(path, w, h, pix, t=None, length=None):
-    one = [FFMPEG, "-nostdin", "-v", "error", "-threads", "1"]
+def _decode_cmds(path, w, h, pix, t=None, length=None, times=False):
+    # times=True (videos only): `showinfo` logs each decoded frame's timestamp relative to
+    # the seek point. Not for still images: -vf cannot be combined with the filtergraph
+    # ffmpeg builds for tiled HEIC.
+    one = [FFMPEG, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info" if times else "error",
+           "-threads", "1"]
     if t is not None:
         one += ["-ss", f"{max(0.0, t):.3f}"]
     if length is not None:
         one += ["-t", f"{length:.3f}"]
     one += ["-i", path]
     one += ["-fps_mode", "passthrough"] if length is not None else ["-frames:v", "1"]
+    if times:
+        one += ["-vf", "showinfo"]
     one += ["-an", "-sws_flags", SWS_CONVERT, "-pix_fmt", "rgb48le", "-c:v", "rawvideo", "-f", "nut", "-"]
     two = [FFMPEG, "-nostdin", "-v", "error", "-threads", "1", "-f", "nut", "-i", "-",
            "-fps_mode", "passthrough", "-sws_flags", SWS_SCALE, "-s", f"{w}x{h}",
@@ -54,31 +62,47 @@ def _decode_cmds(path, w, h, pix, t=None, length=None):
     return one, two
 
 
-def _run_pipeline(path, w, h, pix, t=None, length=None, timeout=600):
-    one, two = _decode_cmds(path, w, h, pix, t, length)
+_PTS = re.compile(r"\bn:\s*\d+\s+pts:\s*-?\d+\s+pts_time:(-?[0-9.]+(?:e[-+]?\d+)?)")
+
+
+def _run_pipeline(path, w, h, pix, t=None, length=None, timeout=600, times=False):
+    """Raw frames (bytes); with times=True (bytes, [absolute time of each frame])."""
+    fail = (b"", []) if times else b""
+    one, two = _decode_cmds(path, w, h, pix, t, length, times)
+    # stage-1 log goes to a file, not a pipe: nobody drains it while p2 runs
+    log = tempfile.TemporaryFile() if times else subprocess.DEVNULL
     try:
-        p1 = subprocess.Popen(one, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    except OSError:
-        return b""
-    try:
-        p2 = subprocess.Popen(two, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    except OSError:
-        p1.kill()
+        try:
+            p1 = subprocess.Popen(one, stdout=subprocess.PIPE, stderr=log)
+        except OSError:
+            return fail
+        try:
+            p2 = subprocess.Popen(two, stdin=p1.stdout, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        except OSError:
+            p1.kill()
+            p1.wait()
+            return fail
+        p1.stdout.close()  # p2 owns the read end; p1 gets SIGPIPE if p2 exits
+        try:
+            out, _ = p2.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p2.kill()
+            p1.kill()
+            p2.communicate()
+            p1.wait()
+            return fail
         p1.wait()
-        return b""
-    p1.stdout.close()  # p2 owns the read end; p1 gets SIGPIPE if p2 exits
-    try:
-        out, _ = p2.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        p2.kill()
-        p1.kill()
-        p2.communicate()
-        p1.wait()
-        return b""
-    p1.wait()
-    if p1.returncode != 0 or p2.returncode != 0:
-        return b""
-    return out
+        if p1.returncode != 0 or p2.returncode != 0:
+            return fail
+        if not times:
+            return out
+        log.seek(0)
+        t0 = max(0.0, t) if t is not None else 0.0
+        ts = [t0 + float(m.group(1)) for m in _PTS.finditer(log.read().decode("utf-8", "replace"))]
+        return out, ts
+    finally:
+        if times:
+            log.close()
 
 
 def decode(path, w, h, pix="gray", t=None, video=False):
@@ -86,6 +110,15 @@ def decode(path, w, h, pix="gray", t=None, video=False):
     out = _run_pipeline(path, w, h, pix, t)
     bpp = 3 if pix == "rgb24" else 1
     return out if len(out) == w * h * bpp else None
+
+
+def decode_timed(path, w, h, t, pix="rgb24"):
+    """First video frame at or after t: (pixels, its time in seconds) or (None, None)."""
+    out, ts = _run_pipeline(path, w, h, pix, t, times=True)
+    n = w * h * (3 if pix == "rgb24" else 1)
+    if len(out) != n or not ts:   # showinfo may also log the frame after (-frames:v stops later)
+        return None, None
+    return out, ts[0]
 
 
 def phash_from(px):
@@ -219,10 +252,11 @@ SAME_PHASH = 6      # pHash bits: crops/geometry changes move it even when tiles
 INFORMATIVE_STD = 5.0
 
 
-def _verdict(mx, mean, tiles, bias, size):
+def _verdict(mx, mean, tiles, bias, size, limits=None):
+    tmax, tmean, tbias = limits or (SAME_MAX_TILE, SAME_MEAN, SAME_BIAS)
     return {"max_tile": round(mx, 2), "mean": round(mean, 2), "bias": round(bias, 2), "size": size,
-            "same": mx <= SAME_MAX_TILE and mean <= SAME_MEAN and bias <= SAME_BIAS,
-            "bad_tiles": sum(1 for t in tiles if t > SAME_MAX_TILE)}
+            "same": mx <= tmax and mean <= tmean and bias <= tbias,
+            "bad_tiles": sum(1 for t in tiles if t > tmax)}
 
 
 def compare_frames(path_a, path_b, dims_a, dims_b, t_a=None, t_b=None):
@@ -238,8 +272,16 @@ def compare_frames(path_a, path_b, dims_a, dims_b, t_a=None, t_b=None):
 # ------------------------------------------------------------------ video verification
 VERIFY_FIRST, VERIFY_LAST = 0.10, 0.90
 VERIFY_MAX_GAP_S = 5.0      # seconds between verification points on long videos
-ALIGN_SLACK_S = 0.6         # time alignment window (+- seconds) for frames AND audio
+ALIGN_SLACK_S = 0.6         # time alignment search (+- seconds) for frames AND audio
+ALIGN_TOL_FRAMES = 1.0      # every point must match within this many frames of the common offset
 MIN_INFORMATIVE_POINTS = 3  # informative points that must match for "same"
+# Video-frame thresholds - derivation and margins in references/thresholds.md. Only the
+# tonal bias differs from photos: lossy re-encodes of small phone clips shift whole tiles
+# (real sample: H.264 CRF 28 up to 3.3, VP9 CRF 40 of a 192x368 clip 5.4), while a
+# whole-clip +6 % brightness edit is >= 14 (and fails the mean as well).
+VIDEO_MAX_TILE = 10.0
+VIDEO_MEAN = 4.0
+VIDEO_BIAS = 8.0
 
 
 def verify_points(duration):
@@ -250,59 +292,119 @@ def verify_points(duration):
     return [round(VERIFY_FIRST + (VERIFY_LAST - VERIFY_FIRST) * i / (n - 1), 6) for i in range(n)]
 
 
-def decode_window(path, start, length, w, h, pix="rgb24"):
+def decode_window(path, start, length, w, h, pix="rgb24", times=False):
     """EVERY frame of [start, start+length] (native frame rate, no resampling - the exact
-    counterpart frame must not be skipped), scaled to w x h, in one pipeline."""
-    out = _run_pipeline(path, w, h, pix, start, length)
+    counterpart frame must not be skipped), scaled to w x h, in one pipeline.
+    times=True -> (frames, absolute time of each frame)."""
+    res = _run_pipeline(path, w, h, pix, start, length, times=times)
+    out = res[0] if times else res
     n = w * h * (3 if pix == "rgb24" else 1)
-    return [out[i:i + n] for i in range(0, len(out) - n + 1, n)]
+    frames = [out[i:i + n] for i in range(0, len(out) - n + 1, n)]
+    if not times:
+        return frames
+    ts = res[1]
+    # frames reach the output in decode order; a filter may log one frame the muxer drops
+    return (frames, ts[:len(frames)]) if len(ts) >= len(frames) else ([], [])
 
 
-def compare_aligned(path_a, path_b, dims_a, dims_b, t_a, t_b, slack=ALIGN_SLACK_S):
-    """Video frame of A at t_a vs the best-aligned frame of B in [t_b - slack, t_b + slack].
-    Re-uploads and re-encodes are often shifted by a few frames; a fixed position
-    then compares different moments of a shaky phone video. `informative` is True when
-    A's frame or B's best-aligned frame is not near-uniform."""
-    w, h = common_size(dims_a, dims_b)
-    a = decode(path_a, w, h, "rgb24", t_a)
-    if not a:
+def _video_key(mx, mean, bias):
+    """Worst value/threshold ratio of a frame pair (<= 1: the frames match)."""
+    return max(mx / VIDEO_MAX_TILE, mean / VIDEO_MEAN, bias / VIDEO_BIAS)
+
+
+def point_candidates(path_a, path_b, w, h, t_a, slack=ALIGN_SLACK_S):
+    """A's frame at t_a and EVERY frame of B within +-slack of A's frame time, each with
+    its lag (time in B - time in A) and tile measurements. None if decoding fails."""
+    a, ta = decode_timed(path_a, w, h, t_a)
+    if a is None:
         return None
-    best = None
-    exact = decode(path_b, w, h, "rgb24", t_b)
-    for b in ([exact] if exact else []) + decode_window(path_b, t_b - slack, 2 * slack, w, h):
+    start = max(0.0, ta - slack)
+    frames, ts = decode_window(path_b, start, ta + slack - start, w, h, times=True)
+    if not frames:
+        return None
+    cands = []
+    for b, tb in zip(frames, ts):
         mx, mean, tiles, bias = tile_diff(a, b, w, h)
-        key = (max(mx / SAME_MAX_TILE, mean / SAME_MEAN, bias / SAME_BIAS), mx, mean)
-        if best is None or key < best[0]:
-            best = (key, mx, mean, tiles, bias, b)
-    if best is None:
-        return None
-    _, mx, mean, tiles, bias, b = best
-    r = _verdict(mx, mean, tiles, bias, f"{w}x{h}")
-    r["std_a"], r["std_b"] = round(luma_std(a), 2), round(luma_std(b), 2)
-    r["informative"] = max(r["std_a"], r["std_b"]) >= INFORMATIVE_STD
-    return r
+        cands.append({"lag": tb - ta, "key": _video_key(mx, mean, bias), "mx": mx, "mean": mean,
+                      "tiles": tiles, "bias": bias, "b": b})
+    gaps = sorted(y - x for x, y in zip(ts, ts[1:]) if y > x)
+    return {"a": a, "t": ta, "cands": cands, "frame_s": gaps[len(gaps) // 2] if gaps else None}
 
 
-def verify_video_frames(path_a, path_b, dims_a, dims_b, dur_a, dur_b):
-    """Pixel verification at EVERY point of verify_points(): each point must match after
-    time alignment (uninformative points too - black vs white still fails), and at least
-    MIN_INFORMATIVE_POINTS informative points must have matched.
-    Returns (ok, reason, details)."""
+def _pick_lag(cands, prior):
+    """Lag this point votes for: among frames that match, the one closest to the prior
+    (near-static content matches at many lags - they must not pull the offset); if
+    none matches, the best frame."""
+    ok = [c for c in cands if c["key"] <= 1.0]
+    if ok:
+        return min(ok, key=lambda c: (abs(c["lag"] - prior), c["key"]))["lag"]
+    return min(cands, key=lambda c: (c["key"], abs(c["lag"] - prior)))["lag"]
+
+
+def verify_video_frames(path_a, path_b, dims_a, dims_b, dur_a, dur_b, prior_lag=0.0, all_points=False):
+    """Pixel verification at EVERY point of verify_points() with ONE time offset.
+
+    1. at each point, every frame of B within +-ALIGN_SLACK_S of A's frame is measured;
+       the point votes for the lag of its matching frame closest to prior_lag;
+    2. the common offset is the MEDIAN vote of the informative points (re-uploads are
+       shifted by a constant few frames);
+    3. every point must match at that offset +- ALIGN_TOL_FRAMES frame (times from the
+       decoder, so variable frame rate is handled); uninformative points too (black
+       vs white fails), and at least MIN_INFORMATIVE_POINTS points must be informative.
+    Why one offset: with a free +-0.6 s search per point, a near-static clip whose middle
+    second was edited still found an unedited frame next to the edit (real calibration).
+    Returns (ok, reason, details); details = [(fraction, verdict dict)]. all_points=True
+    measures every point without early exit (calibration)."""
+    w, h = common_size(dims_a, dims_b)
     pts = verify_points(max(dur_a, dur_b))
-    details, informative = [], 0
+    per = []
     for f in pts:
-        c = compare_aligned(path_a, path_b, dims_a, dims_b, dur_a * f, dur_b * f)
-        if not c:
-            return False, f"could not decode frame at {f * 100:.0f}%", details
-        details.append((f, c))
-        if not c["same"]:
-            return False, (f"frame at {f * 100:.0f}% differs (best aligned max tile "
-                           f"{c['max_tile']}, mean {c['mean']})"), details
-        informative += c["informative"]
+        pc = point_candidates(path_a, path_b, w, h, dur_a * f)
+        if pc is None:
+            return False, f"could not decode frame at {f * 100:.0f}%", []
+        if not all_points and min(c["key"] for c in pc["cands"]) > 1.0:
+            # no frame of B anywhere in the window matches: fails at any offset
+            best = min(pc["cands"], key=lambda c: c["key"])
+            return False, (f"frame at {f * 100:.0f}% differs (best aligned max tile {best['mx']:.2f}, "
+                           f"mean {best['mean']:.2f}, bias {best['bias']:.2f})"), []
+        pc["vote"] = _pick_lag(pc["cands"], prior_lag)
+        pc["std_a"] = luma_std(pc["a"])
+        per.append((f, pc))
+    votes = sorted(pc["vote"] for _, pc in per if pc["std_a"] >= INFORMATIVE_STD) or \
+        sorted(pc["vote"] for _, pc in per)
+    m = len(votes)
+    lag = votes[m // 2] if m % 2 else (votes[m // 2 - 1] + votes[m // 2]) / 2
+    fsec = sorted(pc["frame_s"] for _, pc in per if pc["frame_s"]) or [1 / 30.0]
+    tol = ALIGN_TOL_FRAMES * fsec[len(fsec) // 2] + 0.002
+    details, informative, first_bad = [], 0, None
+    for f, pc in per:
+        near = [c for c in pc["cands"] if abs(c["lag"] - lag) <= tol]
+        if not near:
+            r = {"same": False, "max_tile": None, "mean": None, "bias": None, "lag": None,
+                 "informative": pc["std_a"] >= INFORMATIVE_STD, "size": f"{w}x{h}", "bad_tiles": None}
+            why = f"frame at {f * 100:.0f}%: no frame of the other copy at the common offset {lag:+.3f}s"
+        else:
+            c = min(near, key=lambda c: c["key"])
+            r = _verdict(c["mx"], c["mean"], c["tiles"], c["bias"], f"{w}x{h}",
+                         (VIDEO_MAX_TILE, VIDEO_MEAN, VIDEO_BIAS))
+            r["lag"] = round(c["lag"], 4)
+            r["std_a"], r["std_b"] = round(pc["std_a"], 2), round(luma_std(c["b"]), 2)
+            r["informative"] = max(r["std_a"], r["std_b"]) >= INFORMATIVE_STD
+            why = (f"frame at {f * 100:.0f}% differs at the common offset {lag:+.3f}s (max tile "
+                   f"{r['max_tile']}, mean {r['mean']}, bias {r['bias']})")
+        details.append((f, r))
+        informative += bool(r["informative"]) and r["same"]
+        if not r["same"] and first_bad is None:
+            first_bad = why
+            if not all_points:
+                return False, why, details
+    if first_bad:
+        return False, first_bad, details
     if informative < MIN_INFORMATIVE_POINTS:
         return False, (f"only {informative} informative frame(s) of {len(pts)} - "
                        f"near-uniform video cannot be proven identical"), details
-    return True, f"all {len(pts)} points 10-90% match ({informative} informative)", details
+    return True, (f"all {len(pts)} points 10-90% match at offset {lag:+.3f}s "
+                  f"({informative} informative)"), details
 
 
 # ------------------------------------------------------------------ audio
@@ -311,6 +413,8 @@ AUDIO_FRAME = 160           # 20 ms analysis frames at 8 kHz ...
 AUDIO_HOP = 40              # ... every 5 ms: the lag is found to 5 ms (a 20-ms grid left up to
 #                             10 ms of misalignment, enough to break window correlations)
 AUDIO_SILENT_DB = -50.0     # frame RMS below this (dBFS) counts as silence
+AUDIO_SILENCE_HYST_DB = 10.0  # ... and counts as a silence MISMATCH only if the other copy,
+#                             gain-matched, is louder than AUDIO_SILENT_DB + this
 AUDIO_AUDIBLE_DB = -50.0    # a track whose loudest frame is below this has no sound
 AUDIO_WINDOW_S = 2.0        # local check window
 AUDIO_FLAT_DB = 1.0         # envelope std below this (dB) -> stationary, NCC meaningless
@@ -436,7 +540,16 @@ def compare_audio(fa, fb, slack=ALIGN_SLACK_S):
     g = best[0] if not flat else None
     sil_a = [x < AUDIO_SILENT_DB for x in A["env"]]
     sil_b = [x < AUDIO_SILENT_DB for x in B["env"]]
-    silence_mismatch = sum(1 for x, y in zip(sil_a, sil_b) if x != y) / n
+    # overall gain (median dB offset A - B over frames audible in both copies)
+    both = [k for k in range(n) if not sil_a[k] and not sil_b[k]]
+    off = sorted(A["env"][k] - B["env"][k] for k in both)[len(both) // 2] if both else 0.0
+    # silence mismatch after gain matching, with hysteresis: a quiet room-noise floor near
+    # -50 dBFS crosses the silence threshold under a mere gain change or re-encode
+    # (real clip, +4 dB: 38 % of frames flipped); a muted/cut passage is >= 10 dB away
+    loud_db = AUDIO_SILENT_DB + AUDIO_SILENCE_HYST_DB
+    silence_mismatch = sum(1 for k in range(n)
+                           if (A["env"][k] < AUDIO_SILENT_DB and B["env"][k] + off > loud_db)
+                           or (B["env"][k] + off < AUDIO_SILENT_DB and A["env"][k] > loud_db)) / n
     win = int(AUDIO_WINDOW_S * fps)
     min_win, max_spec, windows = None, 0.0, 0
     for s in range(0, n - win // 2, win):
@@ -455,10 +568,8 @@ def compare_audio(fa, fb, slack=ALIGN_SLACK_S):
     # level deviation: after removing the overall gain (median dB offset), how far the two
     # envelopes are apart (95th percentile, frames audible in either copy). Correlation
     # alone misses a quieter second soundtrack mixed in: it fills the pauses (troughs).
-    both = [k for k in range(n) if not sil_a[k] and not sil_b[k]]
     dev = 0.0
     if both:
-        off = sorted(A["env"][k] - B["env"][k] for k in both)[len(both) // 2]
         either = [k for k in range(n) if not sil_a[k] or not sil_b[k]]
         dd = sorted(abs(A["env"][k] - B["env"][k] - off) for k in either)
         dev = dd[min(len(dd) - 1, int(0.95 * len(dd)))]
