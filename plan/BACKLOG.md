@@ -26,7 +26,7 @@ Merged Takeout+Apple pipeline -> `plan/PIPELINE-takeout-apple.md`. Research temp
 done   : O10-O14, P01, T01-T05, X01, X02, X04, D01-D05, D09(by D02), D11, C01-C04, C06, S01-S03b, S09, O03, O05-O07, O09, O15
 shared : X05 -> X03
 dedup  : [A01 findings] -> D10 -> merge wip/media-dedup into main -> D06 -> D07
-convert: C07 -> A03 -> C05
+convert: A03 -> C05
 sensitive: S08 -> S04 (user labels) -> S07 -> S05 -> S06
 organize: A02 re-run (measure O10-O15)  -> O08 -> O01 -> O02 -> O04
 consolidate: P01 -> [user decisions] -> P02 (needs dedup in main) -> P03
@@ -161,7 +161,7 @@ DoD (as built): FAIL if exiftool diff loses non-allowlisted tags; keep rotation,
 files: `plugins/media-convert/skills/media-convert/references/parity-allowlist.tsv`, `plugins/media-convert/skills/media-convert/scripts/apply.py`, `plugins/media-convert/skills/media-convert/scripts/parity.py`
 DoD: L-tier review of allowlist (shrink `always`), `field_order` HEVC interlaced, `--extract-bitmap-subs` implemented or removed, `apple_playable` gate (swift or skip with reason), fixtures #6/#7/#11/#17 green, GPS/Keys from AVI/MKV covered, rotation 90/270 fixed.
 
-**C07 - Live Photo protection without ContentIdentifier (user request 2026-12-10)** - tier M - deps: C06 - status: doing
+**C07 - Live Photo protection without ContentIdentifier (user request 2026-12-10)** - tier M - deps: C06 - status: done (PR #37; Samsung tag names unverified on real files)
 New never-touch rule N4b: a video <= 4.0 s (allow 4.5 s for rounding) with a same-stem still (jpg/jpeg/heic/heif, incl.
 Takeout `(n)`/`Copy of` variants) in the same folder, OR whose Takeout JSON/metadata marks it as a motion photo, is never
 remuxed/re-encoded even when Keys:ContentIdentifier was stripped (Google Takeout exports Live motion as MP4). DoD:
