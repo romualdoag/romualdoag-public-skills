@@ -53,7 +53,7 @@ and on `macos-latest`; badge in README. Failures become cards, not skips.
 files: `shared/check_prereqs.sh`, `tests/test_doctor.py`
 DoD: archlinux:latest CI job green (provider named explicitly, DOCTOR_PM=pacman test).
 
-**T05 - doctor: onnxruntime wheel per Python version** - tier M - deps: T04 - status: todo
+**T05 - doctor: onnxruntime wheel per Python version** - tier M - deps: T04 - status: done (PR #21; scan.py interpreter re-exec has no automated test yet -> S05)
 files: `shared/check_prereqs.sh`, `plugins/media-sensitive/skills/media-sensitive/scripts/requirements.tsv`, `tests/test_doctor.py`
 DoD: on py3.15 (no wheel) doctor prints compatible interpreter + venv hint instead of `3.11+: latest`; matrix test py3.9/3.10/3.15 passes. Note: `thresholds.md` hint `3.11+: latest` is wrong for 3.15.
 
