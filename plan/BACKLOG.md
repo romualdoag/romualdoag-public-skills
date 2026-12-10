@@ -172,6 +172,40 @@ DoD: `scan --dense N/s` with documented cap; fp32 vs fp16 vs int8 cosine/parity 
 files: `plugins/media-organize/skills/media-organize/scripts/recover_dates.py`, `plugins/media-organize/skills/media-organize/SKILL.md`
 DoD: `recover_dates.py --search` accepts a media-dedup plan.json to reuse matches (today only DIR); SKILL.md pipeline order dedup -> organize documented in both skills.
 
+**A02 baseline (2026-12-09, real library, read-only):** 124k files / 139 GB scanned in 10.5 min, 540 MB peak,
+no crash; 87.5% ok / 11.5% low / 1% undated; `_revisar` 12.5%; `--min-age` whole-group skip verified on real data.
+39 hand-checked samples: 12 wrong AND silent -> cards O05-O08 below (counts only; private notes outside repo).
+Re-run A02 after O05+O06+O07 and compare.
+
+**O05 - Google download name variants** - tier M - deps: none - status: todo
+`N_YYYYMMDD_HHMMSS_HEX8`, `Copy of N_...`, `..._HEX8(n)` fall to the generic local-time pattern -> ~9.5% of
+groups silently shifted by the tz offset (also override correct XMP/Takeout via consensus). Match the Google
+pattern anywhere in the stem (+ optional `(n)`) as UTC; never use it as "device wrote local time" evidence.
+files: `shared/medialib.py` (+sync), organize tests. DoD: 3 fixtures above plan to XMP/UTC->local; A02 re-run:
+0 Google-shaped names with source device-local; same-SHA date disagreement < 1% (baseline 11.8%).
+
+**O06 - group by capture, not by stem** - tier L spec, M impl - deps: none - status: todo
+54% of multi-file groups mix different captures (reused camera counters HEIC+MP4, HEIC/JPG+PNG; Live-ID chaining
+after stem grouping). Same stem + different Live ID -> separate groups; no transitive Live-ID merge; each file keeps
+its own Takeout JSON. files: organize `scan.py`, tests. DoD: fixtures plan separately, 0 orphan JSON; A02 re-run 0 mixed groups.
+
+**O07 - consensus independence + OffsetTimeOriginal + Takeout semantics** - tier L spec, M impl - deps: O05 - status: todo
+Same-origin sources = one vote (EXIF DTO/CreateDate/XMP-in-file; QuickTime raw/name-derived); apply
+OffsetTimeOriginal to UTC sources; EXIF without offset -> Takeout photoTakenTime is wall clock stored as UTC.
+files: `shared/medialib.py`, `references/date-sources.md`, tests. DoD: travel-offset, wall-clock-as-UTC and
+DTO+CreateDate-vs-XMP fixtures; A02 re-run: tz-conflict reviews -60%, no new silent shifts.
+
+**O08 - scan performance** - tier M - deps: none - status: todo
+Three quadratic list-membership checks (one ~55 s at 124k). Use id sets. DoD: synthetic 60k groups / 20k young
+files phase < 2 s; plan byte-identical.
+
+**O02 update (from A02):** this export has no truncated JSON names; instead JSONs/Live partners live in the OTHER
+Takeout part (20.7%): match across `Takeout */<service>/<album>/` or warn with counts; recognise
+`-editada/-edited/-editado` (suggest original's date only); album `metadados.json` is not an orphan sidecar;
+warn on XMP without media; summary must not print real filenames in its WARNING lines.
+**U3 (user decision pending):** WhatsApp images whose EXIF time equals the WA counter (18.7% of groups) - keep ok /
+date-only to review / `YYYY-MM-DD_000000`+counter with "invented time" flag.
+
 **O03 - preserve `.nsfw` marker** - tier M - deps: O01 - status: done (PR #15; exception: built before O01, re-verify on O01 merge; `_sensivel/_quarentena/` always skipped)
 files: `plugins/media-organize/skills/media-organize/scripts/scan.py`, `plugins/media-organize/skills/media-organize/scripts/apply.py`
 DoD: scan/apply keep `<name>.nsfw.<ext>` (and on sidecars/Live partner) when renaming; test added (12 checks).
