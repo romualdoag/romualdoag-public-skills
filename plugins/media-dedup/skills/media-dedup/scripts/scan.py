@@ -10,8 +10,10 @@ Tiers:
   exact    identical bytes (size -> partial hash -> SHA-256)
   same     the same picture/video in another file (re-encoded, resized, HEIC vs
            JPEG, rotated by EXIF): same aspect ratio, pHash distance <= 6 and EVERY
-           tile of an 8x8 grid matching in colour at a common size; videos: same
-           duration (+-1 %) and matching frames at 10/30/50/70/90 %.
+           tile of an 8x8 grid matching in colour, without a tonal shift, at a
+           common size (long side <= 512 px, <= half the smaller file); videos: same duration (+-1 %), pHash frame set, EVERY
+           verification point 10..90 % matching after time alignment, and the
+           decoded audio matching (or both silent/without audio).
   related  similar but NOT the same (bursts, edits, crops, filters, HDR/normal,
            trimmed videos) - reported only, never moved.
 
@@ -39,7 +41,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 import simlib as sl  # noqa: E402
 
-CACHE_VERSION = 3
+CACHE_VERSION = 4  # 4: two-stage decode (exact chroma), 9 video pHash points
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_duplicados", "_revisar"}
 IMAGE_EXT = ml.MEDIA_EXT - ml.VIDEO_EXT
@@ -249,12 +251,34 @@ def features(u, cache):
 
 
 def informative(fr):
-    return fr is not None and fr[2] > 25.0  # skip black/flat frames
+    """pHash fingerprint frame usable for matching: luma variance > 25 (std >= 5),
+    i.e. not a near-uniform (black/white/flat) frame - same rule as
+    simlib.INFORMATIVE_STD used by the pixel verification."""
+    return fr is not None and fr[2] > sl.INFORMATIVE_STD ** 2
+
+
+_AUDIO = {}
+
+
+def audio_of(u):
+    """Decoded-audio features of a unit (memoised): None = no audio stream or no sound."""
+    if u["path"] not in _AUDIO:
+        f = None
+        if sl.has_audio_stream(u["path"]):
+            samples = sl.decode_audio(u["path"])
+            if samples:
+                f = sl.audio_features(samples)
+                if not sl.audible(f):
+                    f = None
+        _AUDIO[u["path"]] = f
+    return _AUDIO[u["path"]]
 
 
 def same_video(a, b):
     """Same duration (+-1 %), most frames present in the other video (any order, like
-    vPDQ), then pixel verification of two informative moments with time alignment."""
+    vPDQ), pixel verification at EVERY point 10..90 % with time alignment, then the
+    decoded audio. Returns (same, why); why starts with "frame"/"audio" when the videos
+    look alike but are not the same (reported as related)."""
     if not a["duration"] or not b["duration"]:
         return False, "no duration"
     if abs(a["duration"] - b["duration"]) > max(0.3, 0.01 * max(a["duration"], b["duration"])):
@@ -266,20 +290,19 @@ def same_video(a, b):
     hits = sum(1 for x in fa if any(sl.ham(x[0], y[0]) <= sl.SAME_PHASH + 4 for y in fb))
     if hits / len(fa) < 0.6:
         return False, "frames differ (pHash)"
-    checked = 0
-    for f in (0.3, 0.7, 0.5, 0.1, 0.9):
-        if checked == 2:
-            break
-        c = sl.compare_aligned(a["path"], b["path"], (a["w"], a["h"]), (b["w"], b["h"]),
-                               a["duration"] * f, b["duration"] * f)
-        if not c:
-            return False, "could not decode"
-        if c["variance"] < 25:  # black/flat moment proves nothing - try another one
-            continue
-        if not c["same"]:
-            return False, f"frame at {int(f * 100)}% differs (best aligned max tile {c['max_tile']})"
-        checked += 1
-    return (checked == 2), ("same frames (time-aligned)" if checked == 2 else "only flat frames")
+    ok, why, _ = sl.verify_video_frames(a["path"], b["path"], (a["w"], a["h"]), (b["w"], b["h"]),
+                                        a["duration"], b["duration"])
+    if not ok:
+        return False, why
+    aa, ab = audio_of(a), audio_of(b)
+    if aa is None and ab is None:
+        return True, f"same frames (time-aligned, {why}); no sound in either"
+    if (aa is None) != (ab is None):
+        return False, "audio: only one copy has sound (muted/stripped or dubbed copy?)"
+    c = sl.compare_audio(aa, ab)
+    if not c["same"]:
+        return False, "audio differs: " + sl.describe_audio_cmp(c)
+    return True, f"same frames (time-aligned, {why}); same audio ({sl.describe_audio_cmp(c)})"
 
 
 def related_video(a, b):
@@ -510,11 +533,13 @@ def main():
             if d <= sl.SAME_PHASH:
                 c = sl.compare_frames(A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]))
                 if c and c["same"]:
-                    link(i, j, "same", f"pHash {d}, tiles max {c['max_tile']} mean {c['mean']} @ {c['size']}")
+                    link(i, j, "same", f"pHash {d}, tiles max {c['max_tile']} mean {c['mean']} "
+                                         f"bias {c['bias']} @ {c['size']}")
                     continue
                 if c:
                     related.append((i, j, f"looks alike but {c['bad_tiles']} tile(s) differ "
-                                          f"(max {c['max_tile']}) - edited/filtered/HDR version?"))
+                                          f"(max {c['max_tile']}, mean {c['mean']}, tonal bias {c['bias']}) - "
+                                          f"edited/filtered/HDR version?"))
                     continue
             related.append((i, j, f"similar picture (pHash {d})"))
         # ---- videos: aspect + duration buckets
@@ -539,8 +564,8 @@ def main():
                     ok, why = same_video(A, B)
                     if ok:
                         link(ids[x], ids[y], "same", f"video: duration {A['duration']:.2f}/{B['duration']:.2f}s, {why}")
-                    elif why.startswith("frame") or why.startswith("frames"):
-                        if related_video(A, B):
+                    elif why.startswith(("frame", "only", "audio")):
+                        if why.startswith("audio") or related_video(A, B):
                             related.append((ids[x], ids[y], f"video looks alike but {why}"))
 
     # ---- groups

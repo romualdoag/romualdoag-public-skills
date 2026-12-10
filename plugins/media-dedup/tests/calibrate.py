@@ -1,53 +1,102 @@
 #!/usr/bin/env python3
-"""Calibrate the "same content" thresholds.
+"""Calibrate the "same content" thresholds (images, video frames, audio).
 
-Usage: python3 -I tests/calibrate.py [IMAGE ...] [--work DIR]
-For each source image (default: synthetic ffmpeg patterns) it builds variants
-that MUST count as the same content (re-encodes, resizes, HEIC, EXIF rotation)
-and variants that must NOT (crop, B&W, brightness, local edit, burst neighbour,
-real rotation), then prints hash distances and tile differences.
+Usage:
+  python3 -I tests/calibrate.py [MEDIA ...] [--work DIR] [--no-video]
+  python3 -I tests/calibrate.py --sample-from LIBRARY [--images 30] [--videos 10]
+                                [--seed 1] [--min-age 10] [--max-video-s 20] --work DIR
+
+Without MEDIA/--sample-from it uses synthetic ffmpeg sources. With --sample-from it
+picks a random sample of photos/videos from LIBRARY (read-only: files are COPIED with
+`cp` into --work, which must be outside LIBRARY; files modified in the last --min-age
+minutes are skipped because a sync may still be writing them). Output never shows file
+names or paths of the sample ("image #k", "video #k").
+
+For each source it builds variants that MUST count as the same content (re-encodes,
+resizes, 4:2:0 JPEG, HEIC, EXIF rotation; video re-encodes, VP9/Opus, scaling, a shift
+of a few frames, audio re-encode and gain) and variants that must NOT (crop, B&W,
+brightness, contrast, local edits, burst neighbour, real rotation; edited middle,
+replaced/muted/overlaid/stripped audio) and prints every measurement, the verdict and,
+per DIFF variant, which criterion rejects it and by what margin.
 Variants are written only to the work directory.
 """
+import math
 import os
+import random
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "skills", "media-dedup", "scripts"))
 import simlib as sl  # noqa: E402
 
 FF = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
-SAME = ["recompress_q12", "half_size", "small_480", "png_to_jpg", "heic", "exif_rotated"]
-DIFF = ["crop_5pct", "black_white", "brightness", "local_edit", "burst_next", "rotated_pixels"]
+IMG_EXT = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".tif", ".tiff", ".dng", ".webp"}
+VID_EXT = {".mov", ".mp4", ".m4v", ".3gp", ".avi", ".mkv", ".mts"}
+
+IMG_SAME = ["recompress_q12", "half_size", "small_480", "png_copy", "jpeg_420", "heic", "exif_rotated"]
+IMG_DIFF = ["crop_5pct", "black_white", "brightness_6pct", "local_edit", "burst_next", "rotated_pixels"]
+# LIMIT: edits at or below the noise floor of legitimate conversions (HEIC/JPEG, resize).
+# Measured and printed with margins, but not counted as WRONG: rejecting them reliably
+# would also reject true duplicates. Documented in references/thresholds.md.
+IMG_LIMIT = ["crop_2pct", "brightness_3pct", "contrast_8pct", "small_local_edit"]
 
 
-def make(src, w):
+def expect_img(name):
+    return "same" if name in IMG_SAME else "limit" if name in IMG_LIMIT else "diff"
+VID_SAME = ["h264_crf28", "vp9_opus", "half_scale", "shift_2_frames", "audio_mp3", "audio_gain_4db"]
+VID_DIFF = ["middle_edit_1s", "edit_at_40pct", "audio_replaced", "audio_muted_1s", "audio_overlay_6db",
+            "audio_stripped"]
+# a second soundtrack mixed 12 dB under the original: envelope-based audio comparison
+# cannot always separate it from a low-bitrate re-encode (measured, not counted as WRONG)
+VID_LIMIT = ["audio_overlay_12db"]
+
+
+def expect_vid(name):
+    return "same" if name in VID_SAME else "limit" if name in VID_LIMIT else "diff"
+
+
+def run(args):
+    subprocess.run(FF + args, check=True)
+
+
+# ------------------------------------------------------------------ images
+def make_images(src, w):
     v = {}
 
     def ff(name, args, ext="jpg"):
         out = os.path.join(w, f"{name}.{ext}")
-        subprocess.run(FF + ["-i", src] + args + [out], check=True)
+        run(["-i", src] + args + [out])
         v[name] = out
     ff("ref", ["-q:v", "2"])
     ff("recompress_q12", ["-q:v", "12"])
     ff("half_size", ["-vf", "scale=iw/2:-2", "-q:v", "3"])
     ff("small_480", ["-vf", "scale=480:-2", "-q:v", "4"])
-    ff("png_to_jpg", [], "png")
+    ff("png_copy", [], "png")
+    ff("jpeg_420", ["-pix_fmt", "yuvj420p", "-q:v", "3"])
     if shutil.which("sips"):
         out = os.path.join(w, "heic.heic")
-        subprocess.run(["sips", "-s", "format", "heic", src, "--out", out], capture_output=True)
+        subprocess.run(["sips", "-s", "format", "heic", v["png_copy"], "--out", out], capture_output=True)
         if os.path.exists(out):
             v["heic"] = out
     ff("crop_5pct", ["-vf", "crop=iw*0.95:ih*0.95", "-q:v", "2"])
+    ff("crop_2pct", ["-vf", "crop=iw*0.98:ih*0.98", "-q:v", "2"])
     ff("black_white", ["-vf", "hue=s=0", "-q:v", "2"])
-    ff("brightness", ["-vf", "eq=brightness=0.06", "-q:v", "2"])
+    ff("brightness_6pct", ["-vf", "eq=brightness=0.06", "-q:v", "2"])
+    ff("brightness_3pct", ["-vf", "eq=brightness=0.03", "-q:v", "2"])
+    ff("contrast_8pct", ["-vf", "eq=contrast=1.08", "-q:v", "2"])
     ff("local_edit", ["-vf", "drawbox=x=iw*0.4:y=ih*0.4:w=iw*0.12:h=ih*0.12:color=red:t=fill", "-q:v", "2"])
+    # ~0.25 % of the picture painted in a neutral grey (a removed blemish / small object)
+    ff("small_local_edit", ["-vf", "drawbox=x=iw*0.3:y=ih*0.6:w=iw*0.05:h=ih*0.05:color=gray:t=fill",
+                            "-q:v", "2"])
+    # burst neighbour: camera moved ~1.5 % between shots (shifted framing, same size)
+    ff("burst_next", ["-vf", "crop=iw*0.985:ih*0.985:iw*0.015:ih*0.0,scale=iw/0.985:ih/0.985", "-q:v", "2"])
     ff("rotated_pixels", ["-vf", "transpose=1", "-q:v", "2"])
-    # EXIF-rotated copy of a pre-rotated image: displays like the reference
     pre = os.path.join(w, "prerot.jpg")
-    subprocess.run(FF + ["-i", src, "-vf", "transpose=2", "-q:v", "2", pre], check=True)
+    run(["-i", src, "-vf", "transpose=2", "-q:v", "2", pre])
     if shutil.which("exiftool"):
         subprocess.run(["exiftool", "-q", "-overwrite_original", "-n", "-Orientation=6", pre], check=True)
         v["exif_rotated"] = pre
@@ -55,62 +104,354 @@ def make(src, w):
 
 
 def dims(path):
-    p = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
-                        "stream=width,height:stream_side_data=rotation", "-of", "csv=p=0", path],
-                       capture_output=True, text=True)
-    # decode once at native size to get the displayed (oriented) size cheaply
-    q = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-frames:v", "1", "-s", "64x64",
-                        "-f", "null", "-"], capture_output=True)
-    parts = [x for x in p.stdout.replace("\n", ",").split(",") if x.strip()]
-    w, h = int(parts[0]), int(parts[1])
-    rot = abs(int(float(parts[2]))) if len(parts) > 2 else 0
-    if os.path.basename(path).startswith("prerot"):
-        rot = 90
-    return (h, w) if rot in (90, 270) else (w, h)
+    """Displayed (oriented) size: decode one frame at native size, read the header."""
+    p = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-frames:v", "1", "-c:v", "rawvideo",
+                        "-pix_fmt", "gray", "-f", "nut", "-"], capture_output=True)
+    q = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0",
+                        "-i", "-"], input=p.stdout, capture_output=True)
+    w, h = q.stdout.decode().strip().split(",")[:2]
+    return int(w), int(h)
 
 
-def main():
-    args = sys.argv[1:]
-    work = None
-    if "--work" in args:
-        work = args[args.index("--work") + 1]
-        args = [a for a in args if a not in ("--work", work)]
-    work = work or tempfile.mkdtemp(prefix="dedup-cal-")
-    sources = args
-    if not sources:
-        os.makedirs(work, exist_ok=True)
-        for name, lav in (("mandel", "mandelbrot=size=1600x1200:start_scale=2.5"),
-                          ("testsrc", "testsrc2=size=1600x1200"),
-                          ("noise", "gradients=size=1600x1200:nb_colors=4")):
-            out = os.path.join(work, f"src_{name}.png")
-            subprocess.run(FF + ["-f", "lavfi", "-i", lav, "-frames:v", "1", out], check=True)
-            sources.append(out)
-    worst_same = {"phash": 0, "max_tile": 0, "mean": 0}
-    best_diff = {"phash": 64, "max_tile": 999, "mean": 999}
-    for src in sources:
-        w = os.path.join(work, os.path.splitext(os.path.basename(src))[0])
+def criteria_img(ph, c):
+    """value / threshold per criterion (> 1 rejects)."""
+    return {"phash": ph / sl.SAME_PHASH if sl.SAME_PHASH else 0.0,
+            "max_tile": c["max_tile"] / sl.SAME_MAX_TILE, "mean": c["mean"] / sl.SAME_MEAN,
+            "bias": c["bias"] / sl.SAME_BIAS}
+
+
+def calibrate_images(sources, work, label, stats):
+    for k, src in enumerate(sources, 1):
+        w = os.path.join(work, f"img{k:03d}")
         os.makedirs(w, exist_ok=True)
-        v = make(src, w)
+        try:
+            v = make_images(src, w)
+        except subprocess.CalledProcessError:
+            print(f"\n== {label} #{k}: could not build variants, skipped")
+            continue
         ref = v["ref"]
         rh = sl.image_hashes(ref)
-        print(f"\n== {os.path.basename(src)}")
-        print(f"{'variant':16s} {'expect':6s} {'phash':>5s} {'dhash':>5s} {'maxTile':>8s} {'mean':>6s} verdict")
+        rd = dims(ref)
+        print(f"\n== {label} #{k} ({rd[0]}x{rd[1]})")
+        print(f"{'variant':18s} {'expect':6s} {'phash':>5s} {'maxTile':>8s} {'mean':>6s} {'bias':>6s} "
+              f"{'size':>9s} verdict")
         for name, path in v.items():
             if name == "ref":
                 continue
             h = sl.image_hashes(path)
-            c = sl.compare_frames(ref, path, dims(ref), dims(path))
-            exp = "same" if name in SAME else "diff"
-            ok = c and (c["same"] == (exp == "same"))
-            print(f"{name:16s} {exp:6s} {sl.ham(rh[0], h[0]):5d} {sl.ham(rh[1], h[1]):5d} "
-                  f"{c['max_tile']:8.2f} {c['mean']:6.2f} {'OK' if ok else 'WRONG'}")
-            k = worst_same if exp == "same" else best_diff
-            agg = max if exp == "same" else min
-            k["phash"] = agg(k["phash"], sl.ham(rh[0], h[0]))
-            k["max_tile"] = agg(k["max_tile"], c["max_tile"])
-            k["mean"] = agg(k["mean"], c["mean"])
-    print(f"\nworst SAME : {worst_same}\nclosest DIFF: {best_diff}")
-    print(f"current thresholds: max_tile <= {sl.SAME_MAX_TILE}, mean <= {sl.SAME_MEAN}")
+            c = sl.compare_frames(ref, path, rd, dims(path))
+            if not c or not h:
+                print(f"{name:18s} decode failed")
+                continue
+            ph = sl.ham(rh[0], h[0])
+            exp = expect_img(name)
+            same = c["same"] and ph <= sl.SAME_PHASH
+            ok = same == (exp == "same")
+            tag = ("OK" if ok else "WRONG") if exp != "limit" else ("rejected" if not same else "passes")
+            print(f"{name:18s} {exp:6s} {ph:5d} {c['max_tile']:8.2f} {c['mean']:6.2f} {c['bias']:6.2f} "
+                  f"{c['size']:>9s} {tag}")
+            stats.setdefault(("img", exp, name), []).append((criteria_img(ph, c), ok,
+                                                             {"phash": ph, "max_tile": c["max_tile"],
+                                                              "mean": c["mean"], "bias": c["bias"]}))
+
+
+# ------------------------------------------------------------------ videos
+def has_encoder(name):
+    p = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True)
+    return f" {name} " in p.stdout
+
+
+def probe_duration(path):
+    p = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", path],
+                       capture_output=True, text=True)
+    try:
+        return float(p.stdout.strip())
+    except ValueError:
+        return 0.0
+
+
+def make_videos(src, w, max_s, other_audio):
+    """Reference = high-quality H.264/AAC of the first max_s seconds; variants from it."""
+    v = {}
+    ref = os.path.join(w, "ref.mp4")
+    has_a = sl.has_audio_stream(src)
+    if has_a:   # a silent track counts as no sound: audio variants would be meaningless
+        sa = sl.decode_audio(src)
+        has_a = bool(sa) and sl.audible(sl.audio_features(sa[:int(max_s * sl.AUDIO_RATE)]))
+    run(["-i", src, "-t", f"{max_s:.3f}", "-map", "0:v:0"] + (["-map", "0:a:0"] if has_a else [])
+        + ["-c:v", "libx264", "-crf", "12", "-preset", "medium", "-pix_fmt", "yuv420p"]
+        + (["-c:a", "aac", "-b:a", "256k"] if has_a else []) + [ref])
+    v["ref"] = ref
+    d = probe_duration(ref)
+
+    def ff(name, args, inputs=()):
+        out = os.path.join(w, f"{name}.{'webm' if name == 'vp9_opus' else 'mp4'}")
+        extra = []
+        for i in inputs:
+            extra += ["-i", i]
+        run(["-i", ref] + extra + args + [out])
+        v[name] = out
+    acopy = ["-c:a", "copy"] if has_a else []
+    ff("h264_crf28", ["-c:v", "libx264", "-crf", "28", "-pix_fmt", "yuv420p"]
+       + (["-c:a", "aac", "-b:a", "96k"] if has_a else []))
+    if has_encoder("libvpx-vp9"):
+        ff("vp9_opus", ["-c:v", "libvpx-vp9", "-crf", "40", "-b:v", "0", "-row-mt", "1"]
+           + (["-c:a", "libopus", "-b:a", "64k"] if has_a else []))
+    ff("half_scale", ["-vf", "scale=trunc(iw/4)*2:trunc(ih/4)*2", "-c:v", "libx264", "-crf", "20",
+                      "-pix_fmt", "yuv420p"] + acopy)
+    # starts 2 frames later (re-upload cut): content shifted, duration 0.07 s shorter
+    shift = 2 / 30.0
+    run(["-ss", f"{shift:.4f}", "-i", ref, "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p"]
+        + (["-c:a", "aac", "-b:a", "192k"] if has_a else []) + [os.path.join(w, "shift_2_frames.mp4")])
+    v["shift_2_frames"] = os.path.join(w, "shift_2_frames.mp4")
+    edit = "drawbox=x=iw*0.2:y=ih*0.2:w=iw*0.6:h=ih*0.6:color=black:t=fill"
+    m0, m1 = d * 0.5 - 0.5, d * 0.5 + 0.5
+    ff("middle_edit_1s", ["-vf", f"{edit}:enable='between(t,{m0:.3f},{m1:.3f})'", "-c:v", "libx264",
+                          "-crf", "14", "-pix_fmt", "yuv420p"] + acopy)
+    e0 = d * 0.4 - 0.3
+    ff("edit_at_40pct", ["-vf", f"{edit}:enable='between(t,{e0:.3f},{e0 + 0.6:.3f})'", "-c:v", "libx264",
+                         "-crf", "14", "-pix_fmt", "yuv420p"] + acopy)
+    if has_a:
+        ff("audio_mp3", ["-c:v", "copy", "-c:a", "libmp3lame", "-b:a", "128k", "-ar", "44100"])
+        ff("audio_gain_4db", ["-c:v", "copy", "-af", "volume=4dB", "-c:a", "aac", "-b:a", "192k"])
+        ff("audio_replaced", ["-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "aac", "-shortest"],
+           [other_audio])
+        ff("audio_muted_1s", ["-c:v", "copy", "-af", f"volume=0:enable='between(t,{m0:.3f},{m1:.3f})'",
+                              "-c:a", "aac", "-b:a", "192k"])
+        for db in (6, 12):
+            ff(f"audio_overlay_{db}db", ["-filter_complex", f"[1:a]volume=-{db}dB[o];[0:a][o]amix=inputs=2:"
+                                         "duration=first:normalize=0[a]", "-map", "0:v:0", "-map", "[a]",
+                                         "-c:v", "copy", "-c:a", "aac", "-b:a", "192k"], [other_audio])
+        ff("audio_stripped", ["-c:v", "copy", "-an"])
+    return v, d
+
+
+def synthetic_other_audio(work, seconds):
+    """Speech-like modulated noise with its own rhythm - 'another soundtrack'."""
+    out = os.path.join(work, "other_audio.wav")
+    if not os.path.exists(out):
+        run(["-f", "lavfi", "-i", f"anoisesrc=d={seconds}:c=pink:a=0.4:seed=7", "-af",
+             "volume='0.15+0.85*abs(sin(2*PI*0.83*t))*abs(sin(2*PI*2.9*t))':eval=frame,lowpass=f=3000",
+             "-ar", "48000", "-ac", "2", out])
+    return out
+
+
+def frame_points(ref, var, dr, dv):
+    """All verification points without early exit (calibration needs every value)."""
+    out = []
+    for f in sl.verify_points(max(dr, dv)):
+        c = sl.compare_aligned(ref, var, dims(ref), dims(var), dr * f, dv * f)
+        out.append((f, c))
+    return out
+
+
+def calibrate_videos(sources, work, label, stats, max_s):
+    other = synthetic_other_audio(work, int(max_s) + 5)
+    for k, src in enumerate(sources, 1):
+        w = os.path.join(work, f"vid{k:03d}")
+        os.makedirs(w, exist_ok=True)
+        try:
+            v, d = make_videos(src, w, max_s, other)
+        except subprocess.CalledProcessError:
+            print(f"\n== {label} #{k}: could not build variants, skipped")
+            continue
+        ref = v["ref"]
+        ra = sl.decode_audio(ref) if sl.has_audio_stream(ref) else None
+        fa = sl.audio_features(ra) if ra else None
+        fa = fa if fa and sl.audible(fa) else None
+        rd = dims(ref)
+        print(f"\n== {label} #{k} ({rd[0]}x{rd[1]}, {d:.1f}s, audio {'yes' if fa else 'no'}, "
+              f"{len(sl.verify_points(d))} points)")
+        print(f"{'variant':16s} {'expect':6s} {'worstTile':>9s} {'worstMean':>9s} {'wBias':>6s} {'failPts':>7s} "
+              f"{'ncc':>6s} {'minWin':>6s} {'spec':>6s} {'lvlDb':>6s} {'silMis':>6s} verdict")
+        for name, path in v.items():
+            if name == "ref":
+                continue
+            dv = probe_duration(path)
+            pts = frame_points(ref, path, d, dv)
+            if any(c is None for _, c in pts):
+                print(f"{name:16s} decode failed")
+                continue
+            worst_t = max(c["max_tile"] for _, c in pts)
+            worst_m = max(c["mean"] for _, c in pts)
+            worst_b = max(c["bias"] for _, c in pts)
+            fails = sum(not c["same"] for _, c in pts)
+            inf = sum(c["informative"] for _, c in pts)
+            frames_ok = fails == 0 and inf >= sl.MIN_INFORMATIVE_POINTS
+            vb = sl.decode_audio(path) if sl.has_audio_stream(path) else None
+            fb = sl.audio_features(vb) if vb else None
+            fb = fb if fb and sl.audible(fb) else None
+            ac = None
+            if fa is None and fb is None:
+                audio_ok = True
+            elif (fa is None) != (fb is None):
+                audio_ok = False
+            else:
+                ac = sl.compare_audio(fa, fb)
+                audio_ok = ac["same"]
+            same = frames_ok and audio_ok
+            exp = expect_vid(name)
+            ok = same == (exp == "same")
+            tag = ("OK" if ok else "WRONG") if exp != "limit" else ("rejected" if not same else "passes")
+
+            def fmt(x):
+                return f"{x:6.3f}" if isinstance(x, float) else f"{'-' if x is None else x:>6}"
+            print(f"{name:16s} {exp:6s} {worst_t:9.2f} {worst_m:9.2f} {worst_b:6.2f} {fails:7d} "
+                  f"{fmt(ac and ac['ncc'])} {fmt(ac and ac['min_window_ncc'])} {fmt(ac and ac['spectral'])} "
+                  f"{fmt(ac and ac['level_dev_db'])} "
+                  f"{fmt(ac and ac['silence_mismatch'])} {tag}"
+                  + ("" if ac or fa is None and fb is None else "  (sound in one copy only)"))
+            stats.setdefault(("vid", exp, name), []).append(
+                ({"max_tile": worst_t / sl.SAME_MAX_TILE, "mean": worst_m / sl.SAME_MEAN,
+                  "bias": worst_b / sl.SAME_BIAS}, ok,
+                 {"max_tile": worst_t, "mean": worst_m, "bias": worst_b, "failing_points": fails, "audio": ac,
+                  "one_silent": (fa is None) != (fb is None)}))
+
+
+# ------------------------------------------------------------------ summary
+def summary(stats):
+    print("\n================ SUMMARY")
+    print(f"thresholds: image/frame max_tile <= {sl.SAME_MAX_TILE}, mean <= {sl.SAME_MEAN}, "
+          f"bias <= {sl.SAME_BIAS}, pHash <= {sl.SAME_PHASH} @ long side <= {sl.COMPARE_CAP} px "
+          f"(and <= half the smaller file); audio ncc >= {sl.AUDIO_SAME_NCC}, window ncc >= "
+          f"{sl.AUDIO_SAME_WIN_NCC}, spectral <= {sl.AUDIO_SAME_SPEC}, level dev <= {sl.AUDIO_SAME_LEVEL_DB} dB, "
+          f"silence mismatch <= {sl.AUDIO_SAME_SILENCE}")
+    print("ratio = value / threshold of the decisive criterion: SAME needs every ratio <= 1 "
+          "(worst shown), DIFF needs one ratio > 1 (weakest shown)")
+    wrong = 0
+    for (kind, exp, name), rows in sorted(stats.items()):
+        if exp != "limit":
+            wrong += sum(not ok for _, ok, _ in rows)
+        vals = [r[2] for r in rows]
+        keys = [k for k in ("phash", "max_tile", "mean", "bias") if k in vals[0]]
+        ratios = sorted(max(c.values()) for c, _, _ in rows)
+        if exp == "same":
+            line = ", ".join(f"worst {k} {max(v[k] for v in vals):.2f}" for k in keys)
+            line += f"; worst ratio x{ratios[-1]:.2f}"
+        else:
+            line = ", ".join(f"closest {k} {min(v[k] for v in vals):.2f}" for k in keys)
+            line += f"; weakest {'frame ' if kind == 'vid' else ''}ratio x{ratios[0]:.2f}"
+            if exp == "limit":
+                line += f"; passes as same {sum(r <= 1 for r in ratios)}/{len(ratios)}"
+        if kind == "vid":
+            acs = [v["audio"] for v in vals if v.get("audio")]
+            if acs:
+                lo = exp == "same"   # SAME: report the lowest correlation / highest deviation
+                nccs = [x["ncc"] for x in acs if x["ncc"] is not None]
+                wins = [x["min_window_ncc"] for x in acs if x["min_window_ncc"] is not None]
+                pick = min if lo else max
+                rev = max if lo else min
+                line += (f"; audio ncc {pick(nccs) if nccs else '-'}, min-window {pick(wins) if wins else '-'}, "
+                         f"spectral {rev(x['spectral'] for x in acs)}, level-dev {rev(x['level_dev_db'] for x in acs)} dB, "
+                         f"silence-mismatch {rev(x['silence_mismatch'] for x in acs)}")
+            if any(v.get("one_silent") for v in vals):
+                line += "; sound in one copy only"
+            fails = [v["failing_points"] for v in vals]
+            line += f"; failing points {min(fails)}..{max(fails)}"
+        bad = sum(not ok for _, ok, _ in rows) if exp != "limit" else 0
+        print(f"{kind} {exp:5s} {name:18s} n={len(rows):3d} wrong={bad} | {line}")
+    print(f"\nWRONG verdicts (SAME/DIFF, LIMIT excluded): {wrong}")
+    return wrong
+
+
+# ------------------------------------------------------------------ sampling
+def sample_library(lib, work, n_img, n_vid, seed, min_age):
+    """Random read-only sample: list files, skip recently modified ones, `cp` into work."""
+    now = time.time()
+    imgs, vids = [], []
+    for d, dirs, fs in os.walk(lib):
+        dirs[:] = sorted(x for x in dirs if not x.startswith(".") and not x.endswith(".photoslibrary"))
+        for f in sorted(fs):
+            if f.startswith("."):
+                continue
+            p = os.path.join(d, f)
+            e = os.path.splitext(f)[1].lower()
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            if now - st.st_mtime < min_age * 60 or st.st_size == 0 or getattr(st, "st_blocks", 1) == 0:
+                continue
+            (imgs if e in IMG_EXT else vids if e in VID_EXT else []).append(p)
+    rnd = random.Random(seed)
+    rnd.shuffle(imgs)
+    rnd.shuffle(vids)
+    dst = os.path.join(work, "sample")
+    os.makedirs(dst, exist_ok=True)
+    out_i, out_v = [], []
+    for lst, n, out, tag in ((imgs, n_img, out_i, "i"), (vids, n_vid, out_v, "v")):
+        for p in lst:
+            if len(out) >= n:
+                break
+            q = os.path.join(dst, f"{tag}{len(out):03d}{os.path.splitext(p)[1].lower()}")
+            if subprocess.run(["cp", p, q], capture_output=True).returncode != 0:
+                continue
+            if tag == "v" and probe_duration(q) < 4.0:   # too short to test a middle edit
+                os.remove(q)
+                continue
+            out.append(q)
+    print(f"sample: {len(out_i)} images of {len(imgs)}, {len(out_v)} videos of {len(vids)} eligible "
+          f"(seed {seed}, skipped files modified < {min_age:g} min ago)")
+    return out_i, out_v
+
+
+def main():
+    args = sys.argv[1:]
+    opt = {"--work": None, "--sample-from": None, "--images": "30", "--videos": "10", "--seed": "1",
+           "--min-age": "10", "--max-video-s": "20"}
+    flags = {"--no-video": False}
+    rest = []
+    i = 0
+    while i < len(args):
+        if args[i] in opt:
+            opt[args[i]] = args[i + 1]
+            i += 2
+        elif args[i] in flags:
+            flags[args[i]] = True
+            i += 1
+        else:
+            rest.append(args[i])
+            i += 1
+    work = opt["--work"] or tempfile.mkdtemp(prefix="dedup-cal-")
+    os.makedirs(work, exist_ok=True)
+    max_s = float(opt["--max-video-s"])
+    stats = {}
+    if opt["--sample-from"]:
+        lib = os.path.realpath(opt["--sample-from"])
+        if os.path.realpath(work).startswith(lib + os.sep):
+            sys.exit("--work must be outside the sampled library (the library is read-only)")
+        imgs, vids = sample_library(lib, work, int(opt["--images"]), int(opt["--videos"]),
+                                    int(opt["--seed"]), float(opt["--min-age"]))
+        calibrate_images(imgs, work, "real image", stats)
+        if not flags["--no-video"]:
+            calibrate_videos(vids, work, "real video", stats, max_s)
+    elif rest:
+        calibrate_images([p for p in rest if os.path.splitext(p)[1].lower() not in VID_EXT], work, "image", stats)
+        if not flags["--no-video"]:
+            calibrate_videos([p for p in rest if os.path.splitext(p)[1].lower() in VID_EXT], work, "video",
+                             stats, max_s)
+    else:
+        srcs = []
+        for name, lav in (("mandel", "mandelbrot=size=1600x1200:start_scale=2.5"),
+                          ("testsrc", "testsrc2=size=1600x1200"),
+                          ("gradients", "gradients=size=1600x1200:nb_colors=4")):
+            out = os.path.join(work, f"src_{name}.png")
+            run(["-f", "lavfi", "-i", lav, "-frames:v", "1", out])
+            srcs.append(out)
+        calibrate_images(srcs, work, "synthetic image", stats)
+        if not flags["--no-video"]:
+            vsrc = []
+            speech = ("anoisesrc=d=12:c=pink:a=0.5:seed=3,volume='0.1+0.9*abs(sin(2*PI*0.37*t))"
+                      "*abs(sin(2*PI*3.3*t))':eval=frame,lowpass=f=3400")
+            for name, lav in (("testsrc", "testsrc2=size=1280x720:rate=30"),
+                              ("mandel", "mandelbrot=size=960x540:rate=30")):
+                out = os.path.join(work, f"vsrc_{name}.mp4")
+                run(["-f", "lavfi", "-i", lav, "-f", "lavfi", "-i", speech, "-t", "12", "-c:v", "libx264",
+                     "-crf", "10", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "256k", "-shortest", out])
+                vsrc.append(out)
+            calibrate_videos(vsrc, work, "synthetic video", stats, max_s)
+    wrong = summary(stats)
+    sys.exit(1 if wrong else 0)
 
 
 if __name__ == "__main__":
