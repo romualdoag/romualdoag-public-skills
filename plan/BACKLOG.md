@@ -226,6 +226,32 @@ Takeout part (20.7%): match across `Takeout */<service>/<album>/` or warn with c
 warn on XMP without media; summary must not print real filenames in its WARNING lines.
 **U3 answered 2026-12-09:** WhatsApp images whose EXIF time = WA counter -> name `YYYY-MM-DD_000000_NNNN` (order by WA counter), flag "invented time" in the report, stays in the year folder (not `_revisar`). Card O09 (tier M, deps O05): done (PR #32; rule: name date == time date, :00 no subsec, HH:MM == counter as HHMM or minutes-since-midnight).
 
+**A02b re-audit (2026-12-10, after O05-O07, before O09):** wrong+silent in the 39 baseline samples 12 -> 0; ok 87.5% -> 90.9%;
+_revisar 12.5% -> 9.2%; consensus overrides 10,925 -> 84; mixed-capture units 54% -> 0; Google device-local 5,749 -> 21.
+Targets: O05 NOT met (21 variants left), O06 met, O07 NOT met (tz reviews -36%: 2,978 are one WhatsApp 1 h class;
+11 newly silent same-SHA pairs). New cards O10-O15 below. Re-run A02 after them.
+
+**O10 - WhatsApp date anchoring** - tier L - deps: O09 - status: todo
+WhatsApp filename date is the anchor (its EXIF time is invented, not a clock): a sidecar > 1 day from it -> review;
+no best guess may fall off the filename day (midnight-crossing sidecars moved 10 to the previous day silently); settle the
+1 h sidecar/EXIF DST-season class (2,978 reviews) using the filename date. DoD: fixtures midnight, DST 1 h, >1 day;
+A02 re-run: 0 silent swaps, the 11 same-SHA pairs no longer silent.
+**O11 - UTC filename patterns are never device-local** - tier M - deps: none - status: todo
+Unix-timestamp (and PXL) names: compare QuickTime raw with the name AFTER UTC conversion; `device_local` needs a
+non-UTC pattern. DoD: Unix + PXL fixtures (fail on current code); 18 real units no longer reviewed for this.
+**O12 - OffsetTimeOriginal "Z"** - tier M - deps: none - status: todo
+"Z" = camera clock is UTC -> convert to local (GPS-derived offset, else --tz); never parse as +00:00 local (would turn
+328 visible reviews into silent 3 h shifts). DoD: exiftool fixture with Z + GPS.
+**O13 - best guess for ambiguous Takeout** - tier M - deps: none - status: todo
+Best guess stays on the camera clock; decide (spec) whether an exact quarter-hour diff with JSON geo is travel -> ok.
+DoD: +4 h and -8 h fixtures; 41 real units no longer misleading.
+**O14 - Google name variants residue** - tier M - deps: none - status: todo
+Double counters `(n)(m)` and `.N` suffix. DoD: added to O05 fixtures; 0 Google-shaped device-local.
+**O15 - Live pairing tolerance + same-folder copies** - tier M - deps: none - status: todo
+Equal Live ID: accept video starting up to ~4 s before the still; when copies share an ID, pair one still with one video
+by name/counter. DoD: 151 over-split pairs -> ~0, mixed captures stay 0. (scan.py pair_atoms, grouping.md)
+O08 (perf) also: drop the whole-group `g not in review` membership test; mask real filenames in summary WARNING lines.
+
 **O03 - preserve `.nsfw` marker** - tier M - deps: O01 - status: done (PR #15; exception: built before O01, re-verify on O01 merge; `_sensivel/_quarentena/` always skipped)
 files: `plugins/media-organize/skills/media-organize/scripts/scan.py`, `plugins/media-organize/skills/media-organize/scripts/apply.py`
 DoD: scan/apply keep `<name>.nsfw.<ext>` (and on sidecars/Live partner) when renaming; test added (12 checks).
