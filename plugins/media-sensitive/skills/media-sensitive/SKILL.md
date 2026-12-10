@@ -27,7 +27,11 @@ reads files and writes a report to a folder OUTSIDE the library.
 ## Workflow
 1. **Doctor** - `bash scripts/check_prereqs.sh --json`. Show the user `install_required` /
    `install_all` and ask before `--install --yes`. onnxruntime + numpy are pip packages: show the
-   hint in the note (Python 3.9: onnxruntime==1.19.2, 3.10: 1.23.2, 3.11+: latest) and ask.
+   venv recipe from the notes and ask. onnxruntime has wheels for Python 3.9-3.14 only (3.9:
+   onnxruntime==1.19.2, 3.10: 1.23.2, 3.11-3.14: 1.32.0; none for 3.15+), so the doctor lists the
+   other compatible interpreters and prints `<py> -m venv <cache>/media-sensitive/venv && <venv>/bin/pip
+   install numpy onnxruntime==<pin>`; `--install --yes --all` runs it (after the user agreed). The
+   scan then uses that venv automatically, or the interpreter in `MEDIA_SENSITIVE_PYTHON`.
 2. **Models** - `python3 scripts/fetch_models.py` shows sizes and licences (NudeNet is AGPL-3.0 /
    unclear upstream) and asks before downloading into the user cache, verifying SHA-256. Use
    `--yes` only after the user agreed; `--offline` never uses the network.

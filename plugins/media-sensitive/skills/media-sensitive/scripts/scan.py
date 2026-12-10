@@ -18,6 +18,10 @@ Usage:
   --tz ZONE            time zone for UTC-based date sources (default: local; e.g. America/Sao_Paulo)
   --mock FILE          classifier scores from a JSON file (tests only; see classify.py)
 
+Interpreter: onnxruntime has no wheel for the newest Python versions, so the scan re-runs itself with
+$MEDIA_SENSITIVE_PYTHON if set, else with the skill venv created by the doctor
+(<user cache>/media-sensitive/venv) when the current interpreter lacks numpy/onnxruntime.
+
 The scan never guesses: if onnxruntime/numpy or the verified models are missing it stops and prints
 the commands to fix it. Local only: this script never uses the network. Never deletes, moves or
 modifies a scanned file. Refuses *.photoslibrary.
@@ -354,6 +358,39 @@ def write_outputs(out, units, skipped, settings, a):
         fh.write(doc)
 
 
+def _cache_dir():
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        base = xdg
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Caches")
+    else:
+        base = os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "media-sensitive")
+
+
+def _maybe_reexec(argv):
+    """Switch to MEDIA_SENSITIVE_PYTHON, or to the doctor's venv when this interpreter has no onnxruntime."""
+    if os.environ.get("MEDIA_SENSITIVE_REEXEC"):
+        return
+    target = os.environ.get("MEDIA_SENSITIVE_PYTHON")
+    if not target:
+        try:
+            import numpy  # noqa: F401
+            import onnxruntime  # noqa: F401
+            return
+        except ImportError:
+            target = os.path.join(_cache_dir(), "venv", "bin", "python")
+            if not os.access(target, os.X_OK):
+                return  # the backend loader prints the fix
+    elif not os.path.isabs(target):
+        target = shutil.which(target) or target
+    if os.path.realpath(target) == os.path.realpath(sys.executable):
+        return
+    os.environ["MEDIA_SENSITIVE_REEXEC"] = "1"
+    os.execv(target, [target, os.path.abspath(__file__)] + list(argv))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("roots", nargs="+")
@@ -369,6 +406,8 @@ def main(argv=None):
     ap.add_argument("--tz", default="local")
     ap.add_argument("--mock")
     a = ap.parse_args(argv)
+    if not a.mock:
+        _maybe_reexec(sys.argv[1:] if argv is None else argv)
 
     roots = [os.path.realpath(r) for r in a.roots]
     for r in roots:
