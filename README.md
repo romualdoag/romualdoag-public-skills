@@ -36,7 +36,7 @@ cd romualdoag-public-skills
 ./install.sh                          # lista skills e clientes detectados
 ./install.sh --agent all              # instala em todos os clientes detectados
 ./install.sh --agent codex --skill media-repair
-./install.sh --dir ~/caminho/skills   # qualquer outro cliente (ex.: Muse)
+./install.sh --dir ~/caminho/skills   # qualquer outro cliente (Muse: unverified - ask user)
 ./install.sh --agent opencode --link  # symlink: `git pull` já atualiza
 ```
 Não baixa nem executa nada: só copia (ou cria symlink de) pastas. Nunca
@@ -47,18 +47,31 @@ para o cliente não carregar duplicada). `--project` instala no projeto atual,
 
 ### Onde cada cliente procura
 
-| Cliente | `--agent` | Pasta do usuário | Pasta do projeto |
-|---|---|---|---|
-| Claude Code | `claude` | `~/.claude/skills/` (ou via plugin, abaixo) | `.claude/skills/` |
-| OpenAI Codex | `codex` | `~/.agents/skills/` (versões antigas: `~/.codex/skills/`) | `.agents/skills/` |
-| opencode | `opencode` | `~/.config/opencode/skills/` (também lê `.claude/skills` e `.agents/skills`) | `.opencode/skills/` |
-| Hermes Agent | `hermes` | `~/.hermes/skills/` (`$HERMES_HOME/skills`) | - |
-| Gemini CLI | `gemini` | `~/.gemini/skills/` | `.gemini/skills/` |
-| Outros que seguem `.agents` | `agents` | `~/.agents/skills/` | `.agents/skills/` |
-| Qualquer outro (Muse, etc.) | `--dir PATH` | a pasta de skills do cliente | |
+Verificado em 2026-12-09: cada linha abaixo foi conferida na documentação oficial
+(links na coluna "Fonte") e com `install.sh` (dry-run + instalação real em pasta
+temporária, com `HOME` apontando para uma pasta temporária). Nada disso foi
+instalado na sua pasta real.
 
-Reinicie o cliente depois de instalar. No Hermes, também dá para revisar antes
-com `/skills inspect`.
+| Cliente | `--agent` | Pasta do usuário (instalador) | Fonte oficial | Comando de verificação | Resultado |
+|---|---|---|---|---|---|
+| Claude Code | `claude` | `~/.claude/skills/` | [code.claude.com/docs/en/skills](https://code.claude.com/docs/en/skills) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent claude && find $T -name SKILL.md` | verificado: 4 SKILL.md |
+| OpenAI Codex | `codex` | `~/.agents/skills/` | [learn.chatgpt.com/docs/build-skills](https://learn.chatgpt.com/docs/build-skills) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent codex && find $T -name SKILL.md` | verificado: 4 SKILL.md |
+| opencode | `opencode` | `~/.config/opencode/skills/` | [opencode.ai/docs/skills](https://opencode.ai/docs/skills) | `T=$(mktemp -d) && env -u XDG_CONFIG_HOME HOME=$T ./install.sh --agent opencode && find $T -name SKILL.md` | verificado: 4 SKILL.md |
+| Hermes Agent | `hermes` | `~/.hermes/skills/` | [hermesagent.com/docs/user-guide/features/skills](https://hermesagent.com/docs/user-guide/features/skills) | `T=$(mktemp -d) && env -u HERMES_HOME HOME=$T ./install.sh --agent hermes && find $T -name SKILL.md` | verificado: 4 SKILL.md; `$HERMES_HOME` unverified |
+| Gemini CLI | `gemini` | `~/.gemini/skills/` | [geminicli.com/docs/cli/skills](https://geminicli.com/docs/cli/skills/) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent gemini && find $T -name SKILL.md` | verificado: 4 SKILL.md |
+| Alias `.agents` (Codex, opencode, outros) | `agents` | `~/.agents/skills/` | [Codex](https://learn.chatgpt.com/docs/build-skills) e [opencode](https://opencode.ai/docs/skills) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent agents && find $T -name SKILL.md` | verificado: 4 SKILL.md |
+| Muse | `--dir PATH` | desconhecido | nenhuma fonte oficial encontrada | - | unverified - ask user |
+| Qualquer outro cliente | `--dir PATH` | a pasta de skills do cliente | - | `./install.sh --dir "$(mktemp -d)"` | instalador copia; cliente não testado |
+
+Pastas de projeto (`--project`) só valem onde a fonte oficial confirma:
+Claude Code `.claude/skills/`, Codex `.agents/skills/`, opencode `.opencode/skills/`,
+Gemini `.gemini/skills/`. Hermes lê `<projeto>/.hermes/skills/` só depois de
+`hermes skills trust`, e o instalador não cobre isso.
+
+Reinicie o cliente depois de instalar.
+
+Não verificado: o caminho legado `~/.codex/skills/` (a documentação do Codex não o
+cita) e a variável `$HERMES_HOME` (a página consultada não a menciona).
 
 ### Claude Code como plugin
 
@@ -72,7 +85,7 @@ com `/skills inspect`.
 - **Manual:** `cp -R plugins/<plugin>/skills/<skill> <pasta-de-skills-do-cliente>/`
 - **[`npx skills`](https://github.com/vercel-labs/skills)** (instalador da
   comunidade para dezenas de clientes): `npx skills add romualdoag/romualdoag-public-skills`.
-  *Ainda não testado com este repositório*; executa código de terceiros do npm.
+  *unverified: não executado nem testado com este repositório*; executa código de terceiros do npm.
 
 ## Princípios de todas as skills deste repositório
 
