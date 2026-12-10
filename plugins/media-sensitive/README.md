@@ -12,7 +12,13 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   os dois concordam; um modelo sozinho ou qualquer dúvida vai para `revisar`.
 - Vídeos: quadros em mudanças de cena + 20 pontos igualmente espaçados; `sensivel` exige >= 2
   quadros (>= 1 s de distância) ou um quadro muito forte.
-- Live Photos, sidecars e HEIC tratados em conjunto; ignora placeholders de nuvem, arquivos
+- **Regra do usuário: Live Photos e arquivos HEIC/HEIF nunca são analisados.** O scan os exclui antes
+  de qualquer decodificação, miniatura ou modelo: HEIC por extensão, cabeçalho e tipo de conteúdo
+  (um HEIC renomeado para `.jpg` também é pego) e Live Photos (foto + vídeo, inclusive JPG+MOV) por
+  ContentIdentifier/par de nome. Aparecem em `plan.json` (`excluded`, motivo
+  `user rule: Live Photo/HEIC`) e na contagem do `summary.txt`, sem miniatura no relatório, e
+  `apply.py`/`undo.py` recusam esses arquivos mesmo que o `review.csv` seja editado.
+- Sidecars tratados junto da unidade; ignora placeholders de nuvem, arquivos
   recentes (< 10 min) e `*.photoslibrary`.
 - Saídas em pasta separada: `plan.json`, `report.csv`, `report.html` (miniaturas **borradas**),
   `summary.txt`, `review.csv`.

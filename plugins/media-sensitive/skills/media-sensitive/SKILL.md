@@ -1,6 +1,6 @@
 ---
 name: media-sensitive
-description: Flag photos and videos that may contain adult sexual content so the owner can review them before sharing, exporting or re-importing a library. Local and read-only - no uploads, no network during the scan. A nudity detector plus a second-opinion classifier must AGREE before a file is called sensitive; anything uncertain goes to a review list. Report thumbnails are blurred. Handles HEIC, Live Photos, sidecars and videos (scene changes plus 20 evenly spaced frames). Use when the user wants to find, review or separate sensitive/NSFW/adult media in a personal library. After review it applies the disposition the user chooses (rename with .nsfw marker, move to _sensivel/, or quarantine; permanent purge only with double confirmation) with journal, SHA-256 verification and undo.
+description: Flag photos and videos that may contain adult sexual content so the owner can review them before sharing, exporting or re-importing a library. Local and read-only - no uploads, no network during the scan. A nudity detector plus a second-opinion classifier must AGREE before a file is called sensitive; anything uncertain goes to a review list. Report thumbnails are blurred. Handles sidecars and videos (scene changes plus 20 evenly spaced frames); Live Photos and HEIC/HEIF files are NEVER analysed (user rule). Use when the user wants to find, review or separate sensitive/NSFW/adult media in a personal library. After review it applies the disposition the user chooses (rename with .nsfw marker, move to _sensivel/, or quarantine; permanent purge only with double confirmation) with journal, SHA-256 verification and undo.
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; numpy + onnxruntime (recommended) and one-time verified model downloads for the real scan. scripts/check_prereqs.sh checks them.
 metadata:
@@ -16,6 +16,17 @@ Screening aid, not a verdict. Read `references/ethics-limits.md` before the firs
 reads files and writes a report to a folder OUTSIDE the library.
 
 ## Golden rules
+
+**Exclusion rule (user, 2026-12-10): Live Photo and HEIC are never analysed.** Before any decode, frame
+sampling, thumbnail or model call, `scan.py` excludes (1) every HEIC/HEIF file - by extension
+(case-insensitive), by the `ftyp` header and by exiftool FileType/MIMEType, so a HEIC renamed `.jpg` is
+caught - and (2) every Live Photo unit, still AND motion file: any file carrying an Apple
+ContentIdentifier/MediaGroupUUID plus every file of the same folder+stem unit (JPG+MOV, HEIC+MOV) and
+its sidecars. Files whose metadata cannot be read are skipped, not analysed. Excluded files are listed
+in `plan.json` under `excluded` (reason `user rule: Live Photo/HEIC`), counted in `summary.txt`, have no
+thumbnail in `report.html`, and `apply.py`/`undo.py` refuse them even if `review.csv` or the plan is
+edited. Tell the user these files were left out; never offer to analyse them. exiftool is required.
+
 1. Read-only: never writes inside the scanned folders; refuses `*.photoslibrary`; skips cloud
    placeholders and files modified in the last 10 minutes (`--min-age`).
 2. Never guess: without onnxruntime/numpy and verified models the scan stops and prints the fix.

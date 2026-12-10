@@ -42,6 +42,7 @@ from collections import defaultdict
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import classify  # noqa: E402
+import exclusion  # noqa: E402
 import frames as fr  # noqa: E402
 import medialib as ml  # noqa: E402
 import tiers  # noqa: E402
@@ -132,6 +133,38 @@ def build_groups(files):
                     used.add(tj)
             groups.append(g)
     return groups
+
+
+def find_excluded(files):
+    """Return ([{path, rel, reason, detail}], unreadable paths). Reads metadata/headers only."""
+    roots = {p: r for r, p in files}
+    media = [p for _, p in files if ext_of(p) in ml.MEDIA_EXT and not is_placeholder(p)]
+    meta = ml.exiftool_json(media, extra=["-FileType", "-MIMEType", "-ContentIdentifier", "-MediaGroupUUID"]) \
+        if media else {}
+    why, unreadable = {}, set()
+    for p in media:
+        m = meta.get(os.path.abspath(p))
+        h = exclusion.heic_reason(p, m)
+        if h:
+            why[p] = h
+        elif m is None:
+            unreadable.add(p)
+        elif exclusion.content_id(m):
+            why[p] = "Live Photo (Apple ContentIdentifier %s)" % exclusion.content_id(m)
+    # a unit (same directory + stem: JPG+MOV, HEIC+MOV, sidecars) is excluded as a whole
+    for g in build_groups(files):
+        hit = [m for m in g["members"] if m in why]
+        if not hit:
+            if any(m in unreadable for m in g["members"]):
+                unreadable.update(g["members"])  # cannot rule out a Live pair: the whole unit waits
+            continue
+        for m in g["members"] + g["sidecars"]:
+            if m not in why:
+                why[m] = "unit member of an excluded file (%s)" % os.path.basename(hit[0])
+        unreadable -= set(g["members"])
+    out = [{"path": p, "rel": os.path.relpath(p, roots[p]), "reason": exclusion.REASON, "detail": d}
+           for p, d in sorted(why.items())]
+    return out, unreadable
 
 
 def link_live_photos(groups):
@@ -271,14 +304,14 @@ def evidence_label(unit):
     return "second opinion only" if unit["tier"] != "safe" else "-"
 
 
-def write_outputs(out, units, skipped, settings, a):
+def write_outputs(out, units, skipped, excluded, settings, a):
     counts = defaultdict(int)
     for u in units:
         counts[u["tier"]] += 1
     plan = {"schema": 1, "tool": "media-sensitive", "version": VERSION, "settings": settings,
             "summary": {"units": len(units), "sensitive": counts["sensitive"], "review": counts["review"],
-                        "safe": counts["safe"], "skipped": len(skipped)},
-            "units": units, "skipped": skipped}
+                        "safe": counts["safe"], "skipped": len(skipped), "excluded": len(excluded)},
+            "units": units, "skipped": skipped, "excluded": excluded}
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as fh:
         json.dump(plan, fh, indent=1, sort_keys=True, ensure_ascii=False)
         fh.write("\n")
@@ -313,7 +346,8 @@ def write_outputs(out, units, skipped, settings, a):
              "  sensitive   : %d  (both models agree)" % counts["sensitive"],
              "  review      : %d  (one model, or uncertain, or not decodable)" % counts["review"],
              "  safe        : %d" % counts["safe"],
-             "skipped       : %d" % len(skipped), ""]
+             "skipped       : %d" % len(skipped),
+             "excluded      : %d  (%s: never analysed, never touched)" % (len(excluded), exclusion.REASON), ""]
     for k in sorted({s["reason"] for s in skipped}):
         lines.append("  - %s: %d" % (k, sum(1 for s in skipped if s["reason"] == k)))
     if settings["second_opinion"] is False:
@@ -350,9 +384,11 @@ def write_outputs(out, units, skipped, settings, a):
            "padding:.6em;border:1px solid #ccc;border-radius:6px}.card.sensitive{border-color:#b00}"
            ".card.review{border-color:#c80}img{max-width:256px;max-height:256px}.nothumb{width:128px;"
            "color:#777}.warn{color:#b00;font-weight:bold}code{word-break:break-all}</style></head><body>"
-           "<h1>media-sensitive report</h1><p>%d sensitive, %d review, %d safe, %d skipped. "
+           "<h1>media-sensitive report</h1><p>%d sensitive, %d review, %d safe, %d skipped, "
+           "%d excluded (%s: not analysed, no preview). "
            "Previews are blurred. Screening aid only: expect mistakes.</p>%s%s</body></html>" % (
-               counts["sensitive"], counts["review"], counts["safe"], len(skipped), banner,
+               counts["sensitive"], counts["review"], counts["safe"], len(skipped), len(excluded),
+               esc(exclusion.REASON), banner,
                "\n".join(cards) or "<p>Nothing flagged.</p>"))
     with open(os.path.join(out, "report.html"), "w", encoding="utf-8") as fh:
         fh.write(doc)
@@ -443,6 +479,18 @@ def main(argv=None):
     files, placeholders, fresh = [], set(), set()
     for root, p in walk(roots, skipped):
         files.append((root, p))
+    # User rule: Live Photo units and HEIC/HEIF files are excluded BEFORE any decode, frame, thumbnail
+    # or model call (only metadata/headers are read).
+    try:
+        excluded, unreadable = find_excluded(files)
+    except RuntimeError as exc:
+        sys.stderr.write("Cannot scan: %s\nWithout exiftool the Live Photo/HEIC exclusion cannot be "
+                         "verified, so nothing was scanned.\n" % exc)
+        return 3
+    excl_paths = {e["path"] for e in excluded}
+    for p in sorted(unreadable):
+        skipped.append({"path": p, "reason": "metadata unreadable: Live Photo/HEIC exclusion cannot be verified"})
+    files = [(r, p) for r, p in files if p not in excl_paths and p not in unreadable]
     for root, p in files:
         if ext_of(p) in ml.MEDIA_EXT or ext_of(p) in ml.SIDECAR_EXT:
             if is_placeholder(p):
@@ -492,10 +540,10 @@ def main(argv=None):
                 "second_opinion": not a.no_second_opinion and (backend.name != "mock" or backend.second_on),
                 "blur": not a.no_blur, "roots": sorted(roots), "classifier": backend.info,
                 "provisional_thresholds": True}
-    write_outputs(out, units, skipped, settings, a)
+    write_outputs(out, units, skipped, excluded, settings, a)
     s = {t: sum(1 for u in units if u["tier"] == t) for t in ("sensitive", "review", "safe")}
-    print("scanned %d unit(s): %d sensitive, %d review, %d safe; %d skipped. Report: %s" % (
-        len(units), s["sensitive"], s["review"], s["safe"], len(skipped), os.path.join(out, "report.html")))
+    print("scanned %d unit(s): %d sensitive, %d review, %d safe; %d skipped; %d excluded (Live Photo/HEIC, not analysed). Report: %s" % (
+        len(units), s["sensitive"], s["review"], s["safe"], len(skipped), len(excluded), os.path.join(out, "report.html")))
     return 0
 
 

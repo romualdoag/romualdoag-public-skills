@@ -362,6 +362,7 @@ def run(work):
 
     apply_tests(work)
     date_tests(work)
+    exclusion_tests(work)
 
 
 # ---- apply / undo ----------------------------------------------------------------------------
@@ -427,15 +428,15 @@ def apply_tests(work):
         w = os.path.join(work, name)
         lib, out = os.path.join(w, "lib"), os.path.join(w, "out")
         os.makedirs(out)
-        put(lib, "2021/IMG_0001.heic", b"still-1")
+        put(lib, "2021/IMG_0001.jpg", b"still-1")
         put(lib, "2021/IMG_0001.mov", b"live-1")
         put(lib, "2021/IMG_0001.xmp", b"<x1/>")
-        put(lib, "2021/IMG_0001.heic.json", b"{}")
+        put(lib, "2021/IMG_0001.jpg.json", b"{}")
         put(lib, "misc/solo.jpg", b"solo")
         put(lib, "misc/review.jpg", b"rev")
         put(lib, "misc/clean.jpg", b"clean")
-        units = [("sensitive", [("2021/IMG_0001.heic", "image"), ("2021/IMG_0001.mov", "video")],
-                  ["2021/IMG_0001.xmp", "2021/IMG_0001.heic.json"], {"capture_date": "2021-05-01T12:00:00"}),
+        units = [("sensitive", [("2021/IMG_0001.jpg", "image"), ("2021/IMG_0001.mov", "video")],
+                  ["2021/IMG_0001.xmp", "2021/IMG_0001.jpg.json"], {"capture_date": "2021-05-01T12:00:00"}),
                  ("sensitive", [("misc/solo.jpg", "image")], [], {}),
                  ("review", [("misc/review.jpg", "image")], [], {}),
                  ("safe", [("misc/clean.jpg", "image")], [], {})]
@@ -461,8 +462,8 @@ def apply_tests(work):
     after = snap(lib)
     check("rename: every unit member gets .nsfw (still, Live Photo video, xmp, json sidecar)",
           r.returncode == 0 and all(k in after for k in (
-              "2021/IMG_0001.nsfw.heic", "2021/IMG_0001.nsfw.mov", "2021/IMG_0001.nsfw.xmp",
-              "2021/IMG_0001.nsfw.heic.json", "misc/solo.nsfw.jpg")), r.stdout + r.stderr)
+              "2021/IMG_0001.nsfw.jpg", "2021/IMG_0001.nsfw.mov", "2021/IMG_0001.nsfw.xmp",
+              "2021/IMG_0001.nsfw.jpg.json", "misc/solo.nsfw.jpg")), r.stdout + r.stderr)
     check("rename: only the selected tier (sensitive) is touched",
           "misc/review.jpg" in after and "misc/clean.jpg" in after and len(after) == len(before))
     check("rename: content byte-identical", sorted(after.values()) == sorted(before.values()))
@@ -495,7 +496,7 @@ def apply_tests(work):
     run_apply([plan, "--disposition", "rename", "--only", only, "--apply"])
     s = snap(lib)
     check("--only: exactly the rows the user marked `sensitive`",
-          "misc/review.nsfw.jpg" in s and "misc/solo.jpg" in s and "2021/IMG_0001.heic" in s)
+          "misc/review.nsfw.jpg" in s and "misc/solo.jpg" in s and "2021/IMG_0001.jpg" in s)
     run_undo([jr])
     check("undo after --only restores everything", snap(lib) == before)
 
@@ -504,11 +505,11 @@ def apply_tests(work):
     ds = snap(dest)
     check("move: unit kept together under _sensivel/<capture year>/, sidecars included",
           r.returncode == 0 and all(k in ds for k in (
-              "_sensivel/2021/IMG_0001.heic", "_sensivel/2021/IMG_0001.mov", "_sensivel/2021/IMG_0001.xmp",
-              "_sensivel/2021/IMG_0001.heic.json")), r.stdout)
+              "_sensivel/2021/IMG_0001.jpg", "_sensivel/2021/IMG_0001.mov", "_sensivel/2021/IMG_0001.xmp",
+              "_sensivel/2021/IMG_0001.jpg.json")), r.stdout)
     check("move: no capture date in the plan -> sem-data (never invented)", "_sensivel/sem-data/solo.jpg" in ds)
     check("move: originals gone, others untouched",
-          "2021/IMG_0001.heic" not in snap(lib) and "misc/review.jpg" in snap(lib))
+          "2021/IMG_0001.jpg" not in snap(lib) and "misc/review.jpg" in snap(lib))
     check("move: folder permissions inherited (no 0700)",
           (os.stat(os.path.join(dest, "_sensivel")).st_mode & 0o777) == (os.stat(dest).st_mode & 0o777))
     r = run_undo([jr])
@@ -520,7 +521,7 @@ def apply_tests(work):
     ds = snap(dest)
     check("quarantine: _sensivel/_quarentena/<relative path>, sidecars included",
           r.returncode == 0 and all(k in ds for k in (
-              "_sensivel/_quarentena/2021/IMG_0001.heic", "_sensivel/_quarentena/2021/IMG_0001.xmp",
+              "_sensivel/_quarentena/2021/IMG_0001.jpg", "_sensivel/_quarentena/2021/IMG_0001.xmp",
               "_sensivel/_quarentena/2021/IMG_0001.mov", "_sensivel/_quarentena/misc/solo.jpg")), r.stdout)
     r = run_undo([jr])
     check("undo of quarantine: byte-identical", snap(lib) == before and r.returncode == 0, r.stdout)
@@ -543,7 +544,7 @@ def apply_tests(work):
           r.returncode == 0 and os.path.exists(stray) and len(snap(dest)) == 1, r.stdout)
     r = run_undo([jr])
     check("undo after purge reports what cannot be restored",
-          "cannot be restored" in r.stdout and "solo.jpg" in r.stdout and "heic" in r.stdout, r.stdout)
+          "cannot be restored" in r.stdout and "solo.jpg" in r.stdout and "IMG_0001" in r.stdout, r.stdout)
 
     # a quarantined file modified afterwards is never purged and blocks its unit's undo
     lib, out, plan, dest = world("a2")
@@ -571,7 +572,7 @@ def apply_tests(work):
     r = run_apply([plan, "--disposition", "rename", "--apply"])
     s = snap(lib)
     check("collision: only the colliding unit is refused, the other one proceeds",
-          r.returncode == 3 and "misc/solo.nsfw.jpg" in s and "2021/IMG_0001.heic" in s, r.stdout)
+          r.returncode == 3 and "misc/solo.nsfw.jpg" in s and "2021/IMG_0001.jpg" in s, r.stdout)
     put(dest, "_sensivel/sem-data/review.jpg", b"x")
     r = run_apply([plan, "--disposition", "move", "--dest", dest, "--tiers", "sensitive,review", "--apply"])
     check("move collision refuses the unit, never overwrites",
@@ -741,6 +742,96 @@ def photos_guard():
                            capture_output=True, text=True)
     print(guard.stdout, end="")
     check("X01 Photos-library guard tests (test_photos_guard.py)", guard.returncode == 0, guard.stdout[-800:])
+
+
+
+
+# ---- Live Photo / HEIC exclusion (user rule 2026-12-10) -----------------------------------------
+HEIC_BYTES = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic" + b"\0" * 64
+
+
+def exclusion_tests(work):
+    root = os.path.join(work, "excl_lib")
+    out = os.path.join(work, "excl_out")
+    log = os.path.join(work, "excl_calls.jsonl")
+    put(root, "pic.heic", HEIC_BYTES)
+    put(root, "UPPER.HEIC", HEIC_BYTES)
+    put(root, "renamed.jpg", HEIC_BYTES)            # HEIC content, .jpg name
+    img(os.path.join(root, "livej.jpg"))             # JPG + MOV Live pair
+    vid(os.path.join(root, "livej.mov"), dur=2)
+    sh(["exiftool", "-q", "-overwrite_original", "-Keys:ContentIdentifier=AAAA-1111", os.path.join(root, "livej.mov")])
+    old(os.path.join(root, "livej.mov"))
+    put(root, "liveh.heic", HEIC_BYTES)              # HEIC + MOV Live pair
+    vid(os.path.join(root, "liveh.mov"), dur=2)
+    sh(["exiftool", "-q", "-overwrite_original", "-Keys:ContentIdentifier=BBBB-2222", os.path.join(root, "liveh.mov")])
+    old(os.path.join(root, "liveh.mov"))
+    vid(os.path.join(root, "orphan_motion.mov"), dur=2)  # motion file whose still is elsewhere
+    sh(["exiftool", "-q", "-overwrite_original", "-Keys:ContentIdentifier=CCCC-3333", os.path.join(root, "orphan_motion.mov")])
+    old(os.path.join(root, "orphan_motion.mov"))
+    img(os.path.join(root, "plain.jpg"))
+    vid(os.path.join(root, "plain.mp4"), dur=2)
+    plain, excl_names = {"plain.jpg", "plain.mp4"}, ["pic.heic", "UPPER.HEIC", "renamed.jpg", "livej.jpg",
+                                                     "livej.mov", "liveh.heic", "liveh.mov", "orphan_motion.mov"]
+    hot = {"det_core": 0.9, "second": 0.9}
+    mock = write_json(os.path.join(work, "excl_mock.json"), {"call_log": log,
+                      "files": {n: hot for n in excl_names + sorted(plain)}})
+    before = snap(root)
+    r = scan([root], out, mock=mock)
+    check("excl: scan ok", r.returncode == 0, r.stdout + r.stderr)
+    with open(log, encoding="utf-8") as fh:
+        calls = [json.loads(l) for l in fh if l.strip()]
+    keys = {c["key"] for c in calls}
+    check("excl: classifier only saw plain files", keys == plain, str(keys))
+    check("excl: plain files reached the classifier", len(calls) >= 2)
+    plan = plan_of(out)
+    ex = {os.path.basename(e["path"]): e for e in plan["excluded"]}
+    check("excl: every Live/HEIC file listed as excluded", sorted(ex) == sorted(excl_names), str(sorted(ex)))
+    check("excl: reason string", all(e["reason"] == "user rule: Live Photo/HEIC" for e in ex.values()))
+    check("excl: renamed HEIC caught by content", "content" in ex["renamed.jpg"]["detail"])
+    check("excl: plan summary count", plan["summary"]["excluded"] == len(excl_names))
+    unit_names = {os.path.basename(f["path"]) for u in plan["units"] for f in u["files"]}
+    check("excl: only plain files are units", unit_names == plain, str(unit_names))
+    thumbs = os.listdir(os.path.join(out, "thumbs"))
+    ids = {u["id"] for u in plan["units"]}
+    check("excl: thumbnails only for plain units", len(thumbs) >= 1 and all(t[:-4] in ids for t in thumbs), str(thumbs))
+    with open(os.path.join(out, "summary.txt"), encoding="utf-8") as fh:
+        summ = fh.read()
+    check("excl: summary.txt count", "excluded      : %d" % len(excl_names) in summ, summ)
+    with open(os.path.join(out, "report.html"), encoding="utf-8") as fh:
+        html_ = fh.read()
+    check("excl: report.html has no excluded file or thumb", not any(n in html_ for n in excl_names)
+          and html_.count("<img") == len(thumbs))
+    check("excl: scan left the library untouched", snap(root) == before)
+
+    # apply/undo refuse excluded paths even if the plan or review.csv is edited
+    heic = os.path.join(root, "pic.heic")
+    forged = os.path.join(work, "forged_plan.json")
+    mkplan(forged, root, [("sensitive", [("pic.heic", "image")], [], {})])      # no `excluded` list at all
+    r = run_apply([forged, "--disposition", "rename", "--apply"])
+    check("excl: apply refuses a HEIC forged into the plan", r.returncode == 1 and "never touched" in r.stdout, r.stdout)
+    forged2 = os.path.join(work, "forged_plan2.json")
+    p2 = mkplan(forged2, root, [("sensitive", [("livej.jpg", "image"), ("livej.mov", "video")], [], {})])
+    p2["excluded"] = [{"path": os.path.join(root, "livej.jpg"), "reason": "x"}]
+    write_json(forged2, p2)
+    r = run_apply([forged2, "--disposition", "rename", "--apply"])
+    check("excl: apply refuses a plan-listed excluded file", r.returncode == 1, r.stdout)
+    r = run_apply([os.path.join(out, "plan.json"), "--disposition", "rename", "--tiers", "sensitive,review", "--apply"])
+    check("excl: real plan applies only plain files (no excluded unit exists)", r.returncode == 0 and
+          all(not os.path.exists(os.path.join(root, n)) is False for n in excl_names), r.stdout)
+    csvp = os.path.join(work, "edited_review.csv")
+    with open(csvp, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["tier", "path", "decision (keep / sensitive)"])
+        w.writerow(["review", os.path.join(root, "liveh.mov"), "sensitive"])
+    r = run_apply([os.path.join(out, "plan.json"), "--disposition", "rename", "--only", csvp, "--apply"])
+    check("excl: review.csv row of an excluded file is refused", r.returncode == 1 and "excluded" in r.stdout, r.stdout + r.stderr)
+    jr = os.path.join(work, "excl_journal.jsonl")
+    with open(jr, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"action": "apply", "unit": "u", "src": heic, "dst": heic + ".x", "sha256": "0",
+                             "disposition": "rename", "role": "image", "time": "t"}) + "\n")
+    r = run_undo([jr])
+    check("excl: undo refuses an excluded path in the journal", r.returncode == 1 and "REFUSED" in r.stdout, r.stdout)
+    check("excl: Live/HEIC files never changed", all(snap(root).get(n) == before[n] for n in excl_names))
 
 
 if __name__ == "__main__":

@@ -50,8 +50,12 @@ class MockBackend:
         self.files = data.get("files", {})
         self.second_on = data.get("second_opinion", True) and second_opinion
         self.info = {"backend": "mock"}
+        self.call_log = data.get("call_log")  # tests: JSON-lines file of every frame handed to the classifier
 
     def classify(self, key, idx, png):
+        if self.call_log:
+            with open(self.call_log, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"key": key, "idx": idx, "png": png}) + "\n")
         spec = self.files.get(key, {})
         base = spec.get("default")
         if base is None:
