@@ -49,3 +49,13 @@ Ferramenta de triagem, não veredito: falsos positivos (praia, bebês, arte, mé
 negativos (desenhos, vídeos longos). Limiares provisórios até a calibração (S04). Leia
 `skills/media-sensitive/references/ethics-limits.md` (inclui o que fazer se suspeitar de conteúdo
 sexual envolvendo criança: parar e denunciar às autoridades) e `privacy.md` (licença AGPL-3.0 do NudeNet).
+
+## Instalação
+
+Pelo instalador do repositório: `./install.sh --agent all --skill media-sensitive`
+ou, no Claude Code:
+```
+/plugin marketplace add romualdoag/romualdoag-public-skills
+/plugin install media-sensitive --marketplace romualdoag/romualdoag-public-skills
+```
+Detalhes por cliente: [README principal](../../README.md#instalação).

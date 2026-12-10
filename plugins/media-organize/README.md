@@ -54,7 +54,8 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
 ## Instalação
 
 Pelo instalador do repositório: `./install.sh --agent all --skill media-organize`
-ou, no Claude Code, `/plugin install media-organize@romualdoag-public-skills`.
+ou, no Claude Code, `/plugin marketplace add romualdoag/romualdoag-public-skills`
+e `/plugin install media-organize --marketplace romualdoag/romualdoag-public-skills`.
 
 ## Testes
 

@@ -9,6 +9,7 @@ Checks:
      == folders in plugins/
   5. doctor tests (tests/test_doctor.py): requirements.tsv checks start with `command -v`,
      DOCTOR_PM simulation of every package manager, JSON validity, RPM Fusion/Packman handling
+  6. installer tests (tests/test_install.py) and install docs (README versions, install lines)
 Python 3.9+ standard library only.
 """
 import filecmp
@@ -161,9 +162,35 @@ def check_doctor():
         fail(msg)
 
 
+def check_install():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_install
+    for msg in test_install.run_all():
+        fail(msg)
+
+
+def check_install_docs():
+    """README versions == plugin.json; every plugin README has the marketplace install line."""
+    with open(os.path.join(ROOT, "README.md"), encoding="utf-8") as fh:
+        readme = fh.read()
+    for name in folder_plugins():
+        with open(os.path.join(PLUGINS, name, ".claude-plugin", "plugin.json"), encoding="utf-8") as fh:
+            version = json.load(fh).get("version")
+        row = [l for l in readme.splitlines() if l.startswith("| [%s](" % name)]
+        if not row or not re.search(r"\|\s*%s\b[^|]*\|\s*$" % re.escape(str(version)), row[0]):
+            fail("README.md catalog row for %s does not start its status with plugin.json version %s"
+                 % (name, version))
+        line = "/plugin install %s --marketplace romualdoag/romualdoag-public-skills" % name
+        with open(os.path.join(PLUGINS, name, "README.md"), encoding="utf-8") as fh:
+            if line not in fh.read():
+                fail("plugins/%s/README.md lacks install line: %s" % (name, line))
+
+
 def main():
     check_shared_copies()
     check_doctor()
+    check_install()
+    check_install_docs()
     check_skills()
     check_catalogs()
     if failures:
