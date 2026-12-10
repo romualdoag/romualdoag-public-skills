@@ -1,0 +1,7 @@
+{
+  "name": "media-consolidate",
+  "version": "0.1.0",
+  "description": "Consolidate photo/video dumps into one library by running repair, dedup, organize, sensitive and convert in order, with a user checkpoint before every stage. Plan, dry-run token, apply, full reverse undo; never deletes.",
+  "license": "MIT",
+  "keywords": ["photos", "videos", "google-takeout", "apple-photos", "consolidate", "deduplicate", "organize"]
+}

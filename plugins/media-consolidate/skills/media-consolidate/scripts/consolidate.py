@@ -1,0 +1,2108 @@
+#!/usr/bin/env python3
+"""One entry point that consolidates photo/video dumps into a single library.
+
+Thin state machine: no media logic of its own. Every media decision is made by
+a sibling skill script run through subprocess (argument list, never shell).
+Each mutating stage needs a confirmation token that only its own dry-run
+prints. Full checkpoint flow per stage: scan -> dry-run -> apply.
+
+Usage:
+  consolidate.py init     --state STATE --source PATH[=LABEL] ... --dest DEST --tz TZ
+                          [--work DIR] [--work-mode copy|in-place] [--reference DIR ...]
+                          [--min-age MIN] [--skip STAGE ...] [--skills-dir DIR ...]
+  consolidate.py doctor   --state STATE [--json] [--install --yes [--all]]
+  consolidate.py status   --state STATE [--json] [--shareable]
+  consolidate.py next     --state STATE
+  consolidate.py scan     --state STATE STAGE [stage options ...]
+  consolidate.py dry-run  --state STATE STAGE [stage options ...]
+  consolidate.py apply    --state STATE STAGE --confirm TOKEN
+  consolidate.py skip     --state STATE STAGE --reason TEXT
+  consolidate.py rescan   --state STATE STAGE
+  consolidate.py undo     --state STATE --to STAGE [--dry-run | --confirm TOKEN]
+  consolidate.py report   --state STATE [--shareable]
+
+Stages: intake -> repair -> dedup -> organize -> sensitive -> convert.
+Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibling partial refusal,
+4 missing/incompatible sibling, 5 stale, 6 token mismatch / missing approval,
+7 not enough space, 8 locked.
+
+Python 3.9+ standard library only; no network; no media logic.
+"""
+import argparse
+import csv
+import hashlib
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+import zipfile
+
+TOOL = "media-consolidate"
+VERSION = "0.1.0"
+SCHEMA = 1
+
+STAGES = ["intake", "repair", "dedup", "organize", "sensitive", "convert"]
+PLAN_SUBDIR = {
+    "intake": "00-intake",
+    "repair": "01-repair",
+    "dedup": "02-dedup",
+    "organize": "03-organize",
+    "sensitive": "04-sensitive",
+    "convert": "05-convert",
+}
+# stage -> sibling skill (intake is done by consolidate itself)
+STAGE_SKILL = {
+    "repair": "media-repair",
+    "dedup": "media-dedup",
+    "organize": "media-organize",
+    "sensitive": "media-sensitive",
+    "convert": "media-convert",
+}
+SKILL_STAGE = {v: k for k, v in STAGE_SKILL.items()}
+MIN_VERSION = {
+    "media-repair": (0, 1, 0),
+    "media-dedup": (0, 1, 0),
+    "media-organize": (0, 1, 0),
+    "media-sensitive": (0, 2, 0),
+    "media-convert": (0, 1, 0),
+}
+NEEDED_SCRIPTS = {
+    "media-repair": ["diagnose.py"],
+    "media-dedup": ["scan.py", "apply.py", "undo.py"],
+    "media-organize": ["scan.py", "apply.py", "undo.py", "recover_dates.py"],
+    "media-sensitive": ["fetch_models.py", "scan.py", "apply.py", "undo.py"],
+    "media-convert": ["scan.py", "apply.py", "undo.py"],
+}
+# Stage options forwarded to siblings (allowlist; everything else is refused).
+ALLOWLIST = {
+    "intake": set(),
+    "repair": set(),
+    "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs"},
+    "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
+                 "--layout", "--video-local"},
+    "sensitive": {"--disposition", "--tiers", "--no-second-opinion", "--mock"},
+    "convert": {"--profile", "--output", "--ac3", "--deinterlace", "--recompress",
+                "--preset", "--crf", "--min-saving", "--include-revisar"},
+}
+# Never forwarded to a sibling apply/scan (our own --confirm/--apply govern that).
+DENYLIST = {"--purge-quarantine", "--yes", "--confirm", "--no-backup", "--force",
+            "--purge", "--delete"}
+# Options that take a value (for allowlist parsing).
+OPT_WITH_VALUE = {"--workers", "--cache", "--overrides", "--layout", "--disposition",
+                  "--tiers", "--mock", "--profile", "--output", "--ac3",
+                  "--deinterlace", "--preset", "--crf", "--min-saving",
+                  "--reference", "--min-age", "--tz", "--dest", "--work",
+                  "--work-mode", "--state", "--source", "--skip", "--skills-dir",
+                  "--to", "--confirm", "--reason", "--limit", "--only"}
+
+SKIP_RULES = {
+    "intake": "only with --work-mode in-place",
+    "repair": "yes (recorded skipped; final report says not diagnosed)",
+    "dedup": "yes with a warning (duplicates get _0001 names; no date evidence from copies)",
+    "organize": "never (it creates DEST)",
+    "sensitive": "yes (also auto-offered when models are missing and the user declines)",
+    "convert": "yes (a 0-item plan is marked done after the user saw it)",
+}
+
+EXIT_OK, EXIT_SIBLING_FAIL, EXIT_USAGE = 0, 1, 2
+EXIT_PARTIAL, EXIT_SIBLING, EXIT_STALE = 3, 4, 5
+EXIT_TOKEN, EXIT_SPACE, EXIT_LOCKED = 6, 7, 8
+
+
+def eprint(msg):
+    sys.stderr.write(str(msg) + "\n")
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def parse_version(text):
+    try:
+        return tuple(int(x) for x in str(text).strip().split("."))
+    except ValueError:
+        return ()
+
+
+def read_frontmatter(path):
+    """(name, version) from a SKILL.md frontmatter block; (None, None) if absent."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return None, None
+    if not lines or lines[0].strip() != "---":
+        return None, None
+    name, version = None, None
+    for line in lines[1:]:
+        if line.strip() == "---":
+            break
+        if line.startswith("name:"):
+            name = line.split(":", 1)[1].strip().strip("\"'")
+        elif line.strip().startswith("version:"):
+            version = line.split(":", 1)[1].strip().strip("\"'")
+    return name, version
+
+
+def atomic_write_json(path, obj):
+    tmp = path + ".tmp-%d" % os.getpid()
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def load_state(state_dir):
+    path = os.path.join(state_dir, "consolidate.json")
+    if not os.path.isfile(path):
+        eprint("no state at %s (run init first)" % path)
+        sys.exit(EXIT_USAGE)
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def save_state(state_dir, state):
+    from datetime import datetime, timezone
+    state["updated"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    clean = {k: v for k, v in state.items() if k != "_state_dir"}
+    atomic_write_json(os.path.join(state_dir, "consolidate.json"), clean)
+
+
+def lock_path(state_dir):
+    return os.path.join(state_dir, "consolidate.lock")
+
+
+def acquire_lock(state_dir):
+    """Refuse when another live process holds the lock; replace a stale one."""
+    path = lock_path(state_dir)
+    info = {"pid": os.getpid(), "host": socket.gethostname(),
+            "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    if os.path.isfile(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                old = json.load(fh)
+            pid = int(old.get("pid", -1))
+            try:
+                os.kill(pid, 0)
+                eprint("locked by pid %d on %s since %s (another run is active)"
+                       % (pid, old.get("host", "?"), old.get("started", "?")))
+                sys.exit(EXIT_LOCKED)
+            except (OSError, ValueError):
+                eprint("warning: stale lock from pid %d replaced "
+                       "(previous run did not finish cleanly)" % pid)
+        except (OSError, ValueError):
+            eprint("warning: unreadable lock file replaced")
+    atomic_write_json(path, info)
+    return info
+
+
+def release_lock(state_dir, info):
+    try:
+        with open(lock_path(state_dir), encoding="utf-8") as fh:
+            cur = json.load(fh)
+        if cur.get("pid") == info.get("pid"):
+            os.remove(lock_path(state_dir))  # only our own lock file
+    except OSError:
+        pass
+
+
+def lock_status(state_dir):
+    path = lock_path(state_dir)
+    if not os.path.isfile(path):
+        return "unlocked"
+    try:
+        with open(path, encoding="utf-8") as fh:
+            old = json.load(fh)
+        os.kill(int(old.get("pid", -1)), 0)
+        return "locked by pid %s" % old.get("pid")
+    except (OSError, ValueError):
+        return "stale (previous run did not finish cleanly)"
+
+
+def walk_files(roots):
+    """Sorted (relpath, size, mtime_ns) of every regular file under roots."""
+    out = []
+    for root in roots:
+        root = os.path.abspath(root)
+        if os.path.isfile(root):
+            try:
+                st = os.stat(root)
+                out.append((root, st.st_size, st.st_mtime_ns))
+            except OSError:
+                continue
+            continue
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            for name in sorted(filenames):
+                p = os.path.join(dirpath, name)
+                if os.path.islink(p) or not os.path.isfile(p):
+                    continue
+                try:
+                    st = os.stat(p)
+                except OSError:
+                    continue
+                out.append((os.path.relpath(p, root), st.st_size, st.st_mtime_ns))
+    out.sort()
+    return out
+
+
+def input_fingerprint(roots):
+    h = hashlib.sha256()
+    for rel, size, mtime_ns in walk_files(roots):
+        h.update(("%s\x00%d\x00%d\x00" % (rel, size, mtime_ns)).encode("utf-8"))
+    return h.hexdigest()
+
+
+def photos_hit(path):
+    """True when any path component ends with .photoslibrary (case-insensitive)."""
+    parts = os.path.abspath(path).split(os.sep)
+    return any(p.lower().endswith(".photoslibrary") for p in parts)
+
+
+def is_placeholder(st):
+    """Cloud placeholder / not-downloaded file (portable approximation)."""
+    if st.st_size == 0:
+        return False
+    if getattr(st, "st_flags", 0) & 0x40000000:  # macOS SF_DATALESS
+        return True
+    blocks = getattr(st, "st_blocks", 1)
+    return blocks == 0
+
+
+def free_bytes(path):
+    override = os.environ.get("CONSOLIDATE_TEST_STATVFS_FREE")
+    if override is not None:  # tests only: fake a nearly-full disk
+        return int(override)
+    try:
+        return shutil.disk_usage(path).free
+    except OSError:
+        return 0
+
+
+def tool_versions():
+    out = {"python": sys.version.split()[0]}
+    for bin_name, flag in (("ffmpeg", "-version"), ("ffprobe", "-version"),
+                           ("exiftool", "-ver")):
+        exe = shutil.which(bin_name)
+        if not exe:
+            out[bin_name] = "missing"
+            continue
+        try:
+            p = subprocess.run([exe, flag], stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, universal_newlines=True,
+                               timeout=60)
+            first = (p.stdout or p.stderr or "").strip().splitlines()
+            out[bin_name] = first[0][:80] if first else "unknown"
+        except (OSError, subprocess.SubprocessError):
+            out[bin_name] = "unknown"
+    return out
+
+
+# ----------------------------------------------------------------- siblings
+
+def candidate_skill_dirs(skill, extra_dirs):
+    """Where siblings are looked for (first hit wins). Section 5.1 of the SPEC."""
+    here = os.path.dirname(os.path.abspath(__file__))  # .../<skill>/scripts
+    skill_root = os.path.dirname(os.path.dirname(here))  # .../<skill>
+    cands = []
+    for d in extra_dirs or []:
+        cands.append(os.path.join(d, skill))
+    # side by side with this skill (every install.sh target)
+    cands.append(os.path.join(os.path.dirname(skill_root), skill))
+    # Claude Code plugin layout: <plugin root>/../<sibling>/skills/<sibling>/
+    # (UNVERIFIED in the field; --skills-dir is the documented fallback)
+    plugin_root = os.path.dirname(os.path.dirname(skill_root))
+    for tail in (os.path.join("..", skill, "skills", skill),
+                 os.path.join("..", skill)):
+        cands.append(os.path.normpath(os.path.join(plugin_root, tail)))
+    # repo checkout: <repo>/plugins/<skill>/skills/<skill>
+    repo = os.path.normpath(os.path.join(here, "..", "..", "..", "..", ".."))
+    cands.append(os.path.join(repo, "plugins", skill, "skills", skill))
+    seen, out = set(), []
+    for c in cands:
+        c = os.path.normpath(c)
+        if c not in seen:
+            seen.add(c)
+            out.append(c)
+    return out
+
+
+def find_skill(skill, extra_dirs, log=None):
+    """Return the skill dir or None; every hit attempt is logged when log is set."""
+    for cand in candidate_skill_dirs(skill, extra_dirs):
+        sk = os.path.join(cand, "SKILL.md")
+        if log is not None:
+            log.append(cand)
+        if not os.path.isfile(sk):
+            continue
+        name, _ver = read_frontmatter(sk)
+        if name != os.path.basename(cand):
+            continue
+        scripts = os.path.join(cand, "scripts")
+        if not all(os.path.isfile(os.path.join(scripts, s))
+                   for s in NEEDED_SCRIPTS[skill]):
+            continue
+        return cand
+    return None
+
+
+def check_sibling_version(skill_dir, skill):
+    """Refuse siblings older than the minimum (exit 4 with the install command)."""
+    _name, ver = read_frontmatter(os.path.join(skill_dir, "SKILL.md"))
+    if parse_version(ver) < MIN_VERSION[skill]:
+        eprint("incompatible %s %s: need >= %s (update media-consolidate or the sibling)\n"
+               "install: ./install.sh --agent <client> --skill %s"
+               % (skill, ver, ".".join(map(str, MIN_VERSION[skill])), skill))
+        sys.exit(EXIT_SIBLING)
+    return ver or "?"
+
+
+def sibling_script(state, skill, script):
+    extra = state["config"].get("skills_dirs", [])
+    skill_dir = find_skill(skill, extra)
+    if skill_dir is None:
+        stage = SKILL_STAGE[skill]
+        eprint("missing: %s (stage %s)\n"
+               "install: ./install.sh --agent <client> --skill %s\n"
+               "   or (Claude Code): /plugin install %s@romualdoag-public-skills\n"
+               "   or skip the stage: consolidate.py init ... --skip %s"
+               % (skill, stage, skill, skill, stage))
+        sys.exit(EXIT_SIBLING)
+    check_sibling_version(skill_dir, skill)
+    return os.path.join(skill_dir, "scripts", script)
+
+
+def check_plan_compat(stage, plan_path):
+    """Refuse unknown/newer sibling plan schemas (section 5.3). Returns the plan."""
+    try:
+        with open(plan_path, encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError) as exc:
+        eprint("cannot read %s plan %s: %s" % (stage, plan_path, exc))
+        sys.exit(EXIT_SIBLING)
+    if stage == "dedup":
+        if plan.get("schema") != 2 or "manifest" not in plan or "groups" not in plan:
+            eprint("incompatible media-dedup plan (need schema 2 with manifest+groups): "
+                   "update media-consolidate")
+            sys.exit(EXIT_SIBLING)
+    elif stage == "organize":
+        if plan.get("schema") != 1 or plan.get("tool") != "media-organize":
+            eprint("incompatible media-organize plan (need schema 1, tool media-organize; "
+                   "re-run scan.py): update media-consolidate or media-organize")
+            sys.exit(EXIT_SIBLING)
+    elif stage == "sensitive":
+        if plan.get("schema") != 1 or plan.get("tool") != "media-sensitive":
+            eprint("incompatible media-sensitive plan (need schema 1): update media-consolidate")
+            sys.exit(EXIT_SIBLING)
+    elif stage == "convert":
+        if plan.get("version") != 1 or "tool_versions" not in plan:
+            eprint("incompatible media-convert plan (need version 1 with tool_versions): "
+                   "update media-consolidate")
+            sys.exit(EXIT_SIBLING)
+    return plan
+
+
+def sibling_caps(state, skill):
+    """Detect sibling capabilities by probing script text / file presence."""
+    extra = state["config"].get("skills_dirs", [])
+    skill_dir = find_skill(skill, extra)
+    caps = {}
+    if skill_dir is None:
+        return caps
+    scripts = os.path.join(skill_dir, "scripts")
+    try:
+        if skill == "media-organize":
+            with open(os.path.join(scripts, "scan.py"), encoding="utf-8") as fh:
+                text = fh.read()
+            caps["min_age"] = "--min-age" in text
+            caps["include_sensitive"] = "--include-sensitive" in text
+            caps["nsfw_marker"] = ".nsfw" in text
+        elif skill == "media-dedup":
+            caps["exact_only"] = True
+        elif skill == "media-sensitive":
+            caps["s09_exclusion"] = os.path.isfile(os.path.join(scripts, "exclusion.py"))
+        elif skill == "media-convert":
+            with open(os.path.join(scripts, "scan.py"), encoding="utf-8") as fh:
+                text = fh.read()
+            caps["n4b"] = ("N4b" in text or "probable Live motion" in text
+                           or "probable-live" in text)
+    except OSError:
+        pass
+    return caps
+
+
+def pick_python(state, skill):
+    """Interpreter for a sibling script (sensitive honours its selected venv)."""
+    if skill == "media-sensitive" and os.environ.get("MEDIA_SENSITIVE_PYTHON"):
+        return os.environ["MEDIA_SENSITIVE_PYTHON"]
+    return sys.executable
+
+
+# Crash hook for the resume test (section 9.5): after N operations the process
+# dies as if SIGKILLed, leaving a stale lock and half-written plans behind.
+_crash_after = None
+
+
+def maybe_crash():
+    global _crash_after
+    if _crash_after is None:
+        raw = os.environ.get("CONSOLIDATE_TEST_CRASH_AFTER")
+        _crash_after = int(raw) if raw is not None else -1
+    if _crash_after < 0:
+        return
+    _crash_after -= 1
+    if _crash_after < 0:
+        os._exit(137)  # noqa: PGH - simulated SIGKILL, no cleanup by design
+
+
+def run_sibling(state, stage, argv, log_note=""):
+    """Run one sibling argv (list, never shell); journal it; return CompletedProcess."""
+    maybe_crash()
+    state_dir = state["_state_dir"]
+    logf = os.path.join(state_dir, "log", "consolidate.log")
+    os.makedirs(os.path.dirname(logf), exist_ok=True)
+    start = time.time()
+    try:
+        proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              universal_newlines=True, timeout=86400)
+        rc = proc.returncode
+    except subprocess.SubprocessError as exc:
+        rc = 1
+        proc = subprocess.CompletedProcess(argv, 1, "", str(exc))
+    dur = time.time() - start
+    with open(logf, "a", encoding="utf-8") as fh:
+        fh.write("%s stage=%s exit=%d %.1fs %s%s\n" % (
+            time.strftime("%Y-%m-%dT%H:%M:%S"), stage, rc, dur,
+            " ".join(argv), (" # " + log_note) if log_note else ""))
+        if rc not in (0, 3):
+            tail = (proc.stderr or "")[-2000:]
+            if tail:
+                fh.write("  stderr-tail: %s\n" % tail.replace("\n", " | "))
+    return proc
+
+
+def plan_dir(state, stage):
+    return os.path.join(state["_state_dir"], "plans", PLAN_SUBDIR[stage])
+
+
+def stage_status(state, stage):
+    return state["stages"].get(stage, {}).get("status", "todo")
+
+
+def set_status(state, stage, status):
+    state["stages"].setdefault(stage, {})["status"] = status
+
+
+def prev_stages_ok(state, stage, ok=("applied", "skipped", "done")):
+    idx = STAGES.index(stage)
+    for prev in STAGES[:idx]:
+        if stage_status(state, prev) not in ok:
+            return False, prev
+    return True, None
+
+
+def mark_later_scanned_stale(state, stage):
+    """Rescanning N marks every later merely-scanned stage stale (section 3.5)."""
+    idx = STAGES.index(stage)
+    for later in STAGES[idx + 1:]:
+        if stage_status(state, later) in ("scanned", "dry-run"):
+            set_status(state, later, "stale")
+
+
+def reset_stage_records(state, stage):
+    """A new scan invalidates the old token, apply record and pending undo."""
+    rec = state["stages"].setdefault(stage, {})
+    for key in ("dry_run", "dry_run_opts", "apply", "decisions", "undo", "skip"):
+        rec.pop(key, None)
+    state.pop("pending_undo", None)
+
+
+def estimate_bytes(state, stage):
+    """Free-space estimate on the target volume (section 7.5); 0 = no new data."""
+    cfg = state["config"]
+    if stage == "intake" and cfg.get("work_mode") == "copy":
+        total, _n = intake_plan_size(cfg)
+        return total
+    if stage == "dedup":
+        roots = stage_roots(state, stage)
+        qdevs = {os.stat(r).st_dev for r in roots if os.path.exists(r)}
+        dest = quarantine_guess(state)
+        try:
+            same = os.stat(dest).st_dev in qdevs if os.path.exists(dest) else True
+        except OSError:
+            same = True
+        if same:
+            return 0
+        return dir_size(roots)
+    if stage == "organize":
+        roots = stage_roots(state, stage)
+        dest = os.path.abspath(cfg["dest"])
+        try:
+            same = all(os.stat(r).st_dev == os.stat(dest)
+                       for r in roots if os.path.exists(r)) if os.path.exists(dest) else True
+        except OSError:
+            same = True
+        return 0 if same else dir_size(roots)
+    if stage == "convert":
+        roots = stage_roots(state, stage)
+        vids, biggest = 0, 0
+        for _rel, size, _mt in walk_files(roots):
+            vids += size
+            biggest = max(biggest, size)
+        return vids + 2 * biggest + (1 << 30)  # backup + per-item 2x + 1 GiB margin
+    return 0
+
+
+def dir_size(roots):
+    return sum(size for _rel, size, _mt in walk_files(roots))
+
+
+def check_space(state, stage):
+    need = estimate_bytes(state, stage)
+    if need <= 0:
+        return
+    cfg = state["config"]
+    target = os.path.abspath(cfg["dest"])
+    if stage == "intake":
+        target = os.path.abspath(cfg.get("work") or state["_state_dir"])
+    free = free_bytes(target)
+    if free < need + (1 << 30):
+        eprint("not enough space on %s: need ~%.1f GiB + 1 GiB margin, free %.1f GiB "
+               "(refusing before any change)" % (target, need / (1 << 30), free / (1 << 30)))
+        sys.exit(EXIT_SPACE)
+
+
+# ----------------------------------------------------------------- stage roots
+
+def work_roots(state):
+    """Input roots for repair/dedup/organize: verified copies, or sources in place."""
+    cfg = state["config"]
+    if cfg.get("work_mode") == "copy":
+        work = os.path.abspath(cfg["work"])
+        roots = [os.path.join(work, s["label"]) for s in cfg["sources"]]
+        return [r for r in roots if os.path.exists(r)] or [work]
+    return [s["path"] for s in cfg["sources"]]
+
+
+def stage_roots(state, stage):
+    cfg = state["config"]
+    if stage in ("intake",):
+        return [s["path"] for s in cfg["sources"]]
+    if stage in ("repair", "dedup", "organize"):
+        return work_roots(state)
+    if stage == "sensitive":
+        return [os.path.abspath(cfg["dest"])]
+    if stage == "convert":
+        dest = os.path.abspath(cfg["dest"])
+        years = sorted(d for d in os.listdir(dest)
+                       if os.path.isdir(os.path.join(dest, d)) and len(d) == 4 and d.isdigit()) \
+            if os.path.isdir(dest) else []
+        roots = [os.path.join(dest, y) for y in years]
+        if state["stages"].get("convert", {}).get("scan_opts", {}).get("include_revisar"):
+            rev = os.path.join(dest, "_revisar")
+            if os.path.isdir(rev):
+                roots.append(rev)
+        return roots
+    return []
+
+
+def quarantine_guess(state):
+    cfg = state["config"]
+    if cfg.get("work_mode") == "copy":
+        return os.path.abspath(cfg["work"])
+    return os.path.abspath(cfg["dest"])
+
+
+def convert_backup_dir(state):
+    return os.path.join(os.path.dirname(os.path.abspath(state["config"]["dest"])),
+                        "media-convert-backup")
+
+
+# ----------------------------------------------------------------- intake
+
+ARCHIVE_EXT = {".zip", ".tgz", ".tar.gz", ".tar"}
+
+
+def source_kind(path):
+    if os.path.isdir(path):
+        return "folder"
+    low = path.lower()
+    if low.endswith(".zip") or low.endswith(".tgz") or low.endswith(".tar.gz") or low.endswith(".tar"):
+        return "archive"
+    return "file"
+
+
+def safe_member_path(base, member):
+    """Zip-slip/tar-slip guard: member must stay inside base."""
+    target = os.path.normpath(os.path.join(base, member))
+    if target != base and not target.startswith(base + os.sep):
+        return None
+    return target
+
+
+def intake_items(cfg):
+    """Planned (src, rel, size, mtime_ns, kind) for every source file.
+
+    Archives contribute their members (uncompressed sizes from the directory).
+    Young files and cloud placeholders are skipped and counted, never copied.
+    """
+    min_age_s = float(cfg.get("min_age_minutes", 10)) * 60.0
+    now = time.time()
+    items, skipped = [], {"young": 0, "placeholder": 0}
+    for src in cfg["sources"]:
+        path, label = src["path"], src["label"]
+        kind = src.get("kind") or source_kind(path)
+        if kind == "archive":
+            try:
+                if zipfile.is_zipfile(path):
+                    with zipfile.ZipFile(path) as zf:
+                        for info in zf.infolist():
+                            if info.is_dir():
+                                continue
+                            rel = os.path.join(label, info.filename)
+                            if safe_member_path(os.path.abspath(os.path.join("work", label)),
+                                                info.filename) is None:
+                                continue
+                            dt = time.mktime(info.date_time + (0, 0, -1))
+                            if now - dt < min_age_s and dt <= now:
+                                skipped["young"] += 1
+                                continue
+                            items.append({"src": path + " :: " + info.filename,
+                                          "rel": rel, "size": info.file_size,
+                                          "mtime_ns": int(dt * 1e9), "kind": "zip-member"})
+                elif tarfile.is_tarfile(path):
+                    with tarfile.open(path) as tf:
+                        for m in tf.getmembers():
+                            if not m.isfile():
+                                continue
+                            rel = os.path.join(label, m.name)
+                            if safe_member_path("work", m.name) is None and \
+                                    safe_member_path(os.path.abspath("work"), m.name) is None:
+                                continue
+                            if now - m.mtime < min_age_s:
+                                skipped["young"] += 1
+                                continue
+                            items.append({"src": path + " :: " + m.name,
+                                          "rel": rel, "size": m.size,
+                                          "mtime_ns": int(m.mtime * 1e9), "kind": "tar-member"})
+                else:
+                    eprint("warning: not a readable archive, treated as one file: %s" % path)
+                    st = os.stat(path)
+                    items.append({"src": path, "rel": os.path.join(label, os.path.basename(path)),
+                                  "size": st.st_size, "mtime_ns": st.st_mtime_ns, "kind": "file"})
+            except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
+                eprint("warning: cannot list archive %s: %s" % (path, exc))
+        elif os.path.isdir(path):
+            for dirpath, dirnames, filenames in os.walk(path):
+                if photos_hit(dirpath):
+                    eprint("refusing: source inside a Photos library: %s" % dirpath)
+                    sys.exit(EXIT_USAGE)
+                dirnames.sort()
+                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+                for name in sorted(filenames):
+                    if name.startswith("."):
+                        continue
+                    full = os.path.join(dirpath, name)
+                    try:
+                        st = os.stat(full)
+                    except OSError:
+                        continue
+                    if not os.path.isfile(full):
+                        continue
+                    if is_placeholder(st):
+                        skipped["placeholder"] += 1
+                        continue
+                    if now - st.st_mtime < min_age_s:
+                        skipped["young"] += 1
+                        continue
+                    rel = os.path.join(label, os.path.relpath(full, path))
+                    items.append({"src": full, "rel": rel, "size": st.st_size,
+                                  "mtime_ns": st.st_mtime_ns, "kind": "file"})
+        else:
+            st = os.stat(path)
+            items.append({"src": path, "rel": os.path.join(label, os.path.basename(path)),
+                          "size": st.st_size, "mtime_ns": st.st_mtime_ns, "kind": "file"})
+    items.sort(key=lambda i: i["rel"])
+    return items, skipped
+
+
+def intake_plan_size(cfg):
+    items, _sk = intake_items(cfg)
+    return sum(i["size"] for i in items), len(items)
+
+
+def copy_verified(src, dst):
+    """Copy one file (copy2) via a temp part file, fsync, SHA-256 compare, rename."""
+    part = dst + ".consolidate-part"
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(src, "rb") as fin, open(part, "wb") as fout:
+        shutil.copyfileobj(fin, fout, 1 << 20)
+        fout.flush()
+        os.fsync(fout.fileno())
+    if sha256_file(src) != sha256_file(part):
+        try:
+            os.remove(part)  # our own temp file, safe to drop
+        except OSError:
+            pass
+        raise IOError("SHA-256 mismatch copying %s" % src)
+    shutil.copystat(src, part)
+    os.replace(part, dst)
+
+
+def extract_member(archive, member, dst):
+    """Extract one archive member with the same verify+rename discipline."""
+    part = dst + ".consolidate-part"
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive) as zf, zf.open(member) as fin, open(part, "wb") as fout:
+            shutil.copyfileobj(fin, fout, 1 << 20)
+            fout.flush()
+            os.fsync(fout.fileno())
+    else:
+        with tarfile.open(archive) as tf:
+            fin = tf.extractfile(member)
+            if fin is None:
+                raise IOError("cannot extract %s from %s" % (member, archive))
+            with fin, open(part, "wb") as fout:
+                shutil.copyfileobj(fin, fout, 1 << 20)
+                fout.flush()
+                os.fsync(fout.fileno())
+    os.replace(part, dst)
+
+
+def do_scan_intake(state):
+    cfg = state["config"]
+    pdir = plan_dir(state, "intake")
+    os.makedirs(pdir, exist_ok=True)
+    reset_stage_records(state, "intake")
+    items, skipped = intake_items(cfg)
+    plan = {"tool": TOOL, "stage": "intake", "version": VERSION,
+            "items": items, "skipped": skipped}
+    atomic_write_json(os.path.join(pdir, "plan.json"), plan)
+    with open(os.path.join(pdir, "summary.txt"), "w", encoding="utf-8") as fh:
+        fh.write("intake plan: %d files (%.1f MiB) from %d source(s)\n"
+                 % (len(items), sum(i["size"] for i in items) / (1 << 20), len(cfg["sources"])))
+        fh.write("skipped: %d young (< %s min), %d cloud placeholders\n"
+                 % (skipped["young"], cfg.get("min_age_minutes", 10), skipped["placeholder"]))
+    fg = input_fingerprint([s["path"] for s in cfg["sources"]])
+    rec = state["stages"].setdefault("intake", {})
+    rec["scan"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "plan": os.path.join("plans", PLAN_SUBDIR["intake"], "plan.json"),
+                   "plan_sha256": sha256_file(os.path.join(pdir, "plan.json")),
+                   "input_fingerprint": fg, "tool_versions": tool_versions(),
+                   "counts": {"files": len(items)}}
+    set_status(state, "intake", "scanned")
+    mark_later_scanned_stale(state, "intake")
+    print("intake: %d files planned, %d young skipped, %d placeholders skipped"
+          % (len(items), skipped["young"], skipped["placeholder"]))
+
+
+def do_dryrun_intake(state):
+    pdir = plan_dir(state, "intake")
+    with open(os.path.join(pdir, "plan.json"), "rb") as fh:
+        plan_bytes = fh.read()
+    plan = json.loads(plan_bytes.decode("utf-8"))
+    total = sum(i["size"] for i in plan["items"])
+    with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
+        fh.write("intake will copy %d files (%.1f MiB) into the work area\n"
+                 % (len(plan["items"]), total / (1 << 20)))
+        fh.write("sources stay read-only; every copy is SHA-256 verified\n")
+    with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
+        dry_bytes = fh.read()
+    token = sha256_bytes(plan_bytes + dry_bytes + b"intake")[:8]
+    rec = state["stages"].setdefault("intake", {})
+    rec["dry_run"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                      "token": token,
+                      "output": os.path.join("plans", PLAN_SUBDIR["intake"], "dryrun.txt")}
+    set_status(state, "intake", "dry-run")
+    print("CONFIRM TOKEN: %s" % token)
+
+
+def do_apply_intake(state):
+    cfg = state["config"]
+    pdir = plan_dir(state, "intake")
+    with open(os.path.join(pdir, "plan.json"), encoding="utf-8") as fh:
+        plan = json.load(fh)
+    work = os.path.abspath(cfg["work"])
+    manifest = os.path.join(pdir, "manifest.jsonl")
+    done = {}
+    if os.path.isfile(manifest):  # resume: keep already verified copies
+        with open(manifest, encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    try:
+                        r = json.loads(line)
+                        # older manifests lack "rel": derive it from the work path
+                        rel = r.get("rel") or os.path.relpath(r["work"], work)
+                        done[rel] = r
+                    except (ValueError, KeyError):
+                        continue
+    # leftover temp files of an interrupted run are ours: drop them
+    for dirpath, _dn, filenames in os.walk(work):
+        for name in filenames:
+            if name.endswith(".consolidate-part"):
+                try:
+                    os.remove(os.path.join(dirpath, name))  # own temp file
+                except OSError:
+                    pass
+    counts = {"copied": 0, "reused": 0}
+    with open(manifest, "a", encoding="utf-8") as mf:
+        for item in plan["items"]:
+            maybe_crash()
+            dst = os.path.join(work, item["rel"])
+            old = done.get(item["rel"])
+            if old and old.get("size") == item["size"] and os.path.isfile(dst) \
+                    and sha256_file(dst) == old.get("sha256"):
+                counts["reused"] += 1
+                continue
+            if " :: " in item["src"]:
+                archive, member = item["src"].split(" :: ", 1)
+                extract_member(archive, member, dst)
+            else:
+                copy_verified(item["src"], dst)
+            rec = {"src": item["src"], "rel": item["rel"], "work": dst, "size": item["size"],
+                   "mtime": item["mtime_ns"], "sha256": sha256_file(dst)}
+            mf.write(json.dumps(rec, sort_keys=True) + "\n")
+            mf.flush()
+            os.fsync(mf.fileno())
+            counts["copied"] += 1
+    with open(os.path.join(pdir, "summary.txt"), "a", encoding="utf-8") as fh:
+        fh.write("applied: %d copied, %d reused verified\n" % (counts["copied"], counts["reused"]))
+    rec = state["stages"].setdefault("intake", {})
+    rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "output_fingerprint": input_fingerprint([work]),
+                    "counts": counts}
+    set_status(state, "intake", "applied")
+    print("intake applied: %d copied, %d reused verified" % (counts["copied"], counts["reused"]))
+
+
+# ----------------------------------------------------------------- repair
+
+def media_files(roots):
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import medialib as ml
+        exts = ml.MEDIA_EXT
+    except ImportError:
+        exts = {"jpg", "jpeg", "png", "heic", "heif", "mp4", "mov", "avi", "mkv"}
+    out = []
+    for root in roots:
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames.sort()
+            for name in sorted(filenames):
+                if name.startswith("."):
+                    continue
+                ext = os.path.splitext(name)[1].lower().lstrip(".")
+                if ext in exts:
+                    out.append(os.path.join(dirpath, name))
+    return sorted(out)
+
+
+def do_scan_repair(state):
+    cfg = state["config"]
+    pdir = plan_dir(state, "repair")
+    os.makedirs(pdir, exist_ok=True)
+    reset_stage_records(state, "repair")
+    roots = stage_roots(state, "repair")
+    diag = sibling_script(state, "media-repair", "diagnose.py")
+    py = pick_python(state, "media-repair")
+    out_path = os.path.join(pdir, "diagnose.jsonl")
+    prev = {}
+    if os.path.isfile(out_path):  # resume: lines whose (size, mtime) still match
+        with open(out_path, encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    try:
+                        r = json.loads(line)
+                        prev[r["path"]] = (r["size"], r["mtime"])
+                    except (ValueError, KeyError):
+                        continue
+    counts, rows = {}, []
+    with open(out_path, "w", encoding="utf-8") as out:
+        for path in media_files(roots):
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            key = (st.st_size, st.st_mtime_ns)
+            if prev.get(path) == key:
+                continue
+            maybe_crash()
+            # P-U2: the whole video is decoded (thorough by default; correctness first)
+            proc = run_sibling(state, "repair", [py, "-I", diag, path, "--json", "--full"])
+            verdict, findings = "UNKNOWN", (proc.stdout or "")[-500:]
+            if proc.returncode == 0:
+                try:
+                    obj = json.loads(proc.stdout or "{}")
+                    verdict = obj.get("verdict", "UNKNOWN")
+                    findings = obj.get("explanation", obj.get("findings", findings))
+                except ValueError:
+                    pass
+            else:
+                verdict = "ERROR"
+            out.write(json.dumps({"path": path, "size": st.st_size,
+                                  "mtime": st.st_mtime_ns, "verdict": verdict,
+                                  "findings": findings}, sort_keys=True) + "\n")
+            out.flush()
+    with open(out_path, encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                counts[r.get("verdict", "UNKNOWN")] = counts.get(r.get("verdict", "UNKNOWN"), 0) + 1
+                if r.get("verdict") != "OK":
+                    rows.append(r)
+    with open(os.path.join(pdir, "summary.txt"), "w", encoding="utf-8") as fh:
+        fh.write("repair diagnose: %d files\n" % sum(counts.values()))
+        for verdict in sorted(counts):
+            fh.write("  %s: %d\n" % (verdict, counts[verdict]))
+    with open(os.path.join(pdir, "repair-list.csv"), "w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["path", "verdict", "findings"])
+        for r in rows:
+            w.writerow([r["path"], r["verdict"], str(r.get("findings", ""))[:200]])
+    rec = state["stages"].setdefault("repair", {})
+    rec["scan"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "plan": os.path.join("plans", PLAN_SUBDIR["repair"], "diagnose.jsonl"),
+                   "plan_sha256": sha256_file(out_path),
+                   "input_fingerprint": input_fingerprint(roots),
+                   "tool_versions": tool_versions(),
+                   "counts": counts}
+    set_status(state, "repair", "scanned")
+    mark_later_scanned_stale(state, "repair")
+    nok = sum(n for v, n in counts.items() if v != "OK")
+    print("repair: %d files diagnosed, %d non-OK (see repair-list.csv)" % (sum(counts.values()), nok))
+
+
+def do_dryrun_repair(state):
+    pdir = plan_dir(state, "repair")
+    with open(os.path.join(pdir, "diagnose.jsonl"), "rb") as fh:
+        diag_bytes = fh.read()
+    with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
+        fh.write("repair is diagnose-only: fixing is manual, one file at a time,\n"
+                 "with the media-repair playbooks. This apply only records that the\n"
+                 "list was reviewed; nothing is modified.\n")
+    with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
+        dry_bytes = fh.read()
+    token = sha256_bytes(diag_bytes + dry_bytes + b"repair")[:8]
+    rec = state["stages"].setdefault("repair", {})
+    rec["dry_run"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "token": token,
+                      "output": os.path.join("plans", PLAN_SUBDIR["repair"], "dryrun.txt")}
+    set_status(state, "repair", "dry-run")
+    print("CONFIRM TOKEN: %s" % token)
+
+
+def do_apply_repair(state):
+    rec = state["stages"].setdefault("repair", {})
+    rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                    "output_fingerprint": input_fingerprint(stage_roots(state, "repair")),
+                    "counts": rec.get("scan", {}).get("counts", {})}
+    set_status(state, "repair", "applied")
+    print("repair recorded as reviewed (diagnose-only; files unchanged)")
+
+
+# ------------------------------------------------- sibling-backed stages
+
+def check_stage_opts(stage, opts):
+    """Validate passthrough stage options against the allowlist/denylist."""
+    allowed = ALLOWLIST[stage]
+    i = 0
+    while i < len(opts):
+        opt = opts[i]
+        if opt in DENYLIST:
+            eprint("refusing denylisted option %s (never forwarded to a sibling)" % opt)
+            sys.exit(EXIT_USAGE)
+        if opt.startswith("--"):
+            name = opt.split("=", 1)[0]
+            if name in DENYLIST:
+                eprint("refusing denylisted option %s (never forwarded to a sibling)" % opt)
+                sys.exit(EXIT_USAGE)
+            if name not in allowed:
+                eprint("option %s is not allowed for stage %s (allowlist: %s)"
+                      % (opt, stage, sorted(allowed) or "none"))
+                sys.exit(EXIT_USAGE)
+            if "=" not in opt and name in OPT_WITH_VALUE and name in allowed:
+                i += 2
+                continue
+        i += 1
+
+
+def fmt_min_age_convert(minutes):
+    total_s = float(minutes) * 60.0
+    if total_s >= 60 and total_s == int(total_s) and int(total_s) % 60 == 0:
+        return "%dm" % int(total_s // 60)
+    if total_s == int(total_s):
+        return "%ds" % int(total_s)
+    return "%.1fs" % total_s
+
+
+SCAN_ONLY_OPTS = {
+    "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs"},
+    "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
+                 "--layout", "--video-local"},
+    "sensitive": {"--no-second-opinion", "--mock"},
+    "convert": {"--profile", "--ac3", "--deinterlace", "--recompress",
+                "--preset", "--crf", "--min-saving"},
+}
+APPLY_ONLY_OPTS = {
+    "dedup": set(),
+    "organize": set(),
+    "sensitive": {"--disposition", "--tiers"},
+    "convert": {"--output"},
+}
+
+
+def split_opts(stage, extra_opts):
+    """Split passthrough options into (scan_opts, apply_opts)."""
+    scan_o, apply_o = [], []
+    i = 0
+    while i < len(extra_opts):
+        o = extra_opts[i]
+        name = o.split("=", 1)[0] if o.startswith("--") else o
+        if name in APPLY_ONLY_OPTS.get(stage, set()):
+            apply_o.append(o)
+            if "=" not in o and name in OPT_WITH_VALUE:
+                i += 1
+                if i < len(extra_opts):
+                    apply_o.append(extra_opts[i])
+        else:
+            scan_o.append(o)
+            if "=" not in o and name in OPT_WITH_VALUE and o.startswith("--"):
+                i += 1
+                if i < len(extra_opts):
+                    scan_o.append(extra_opts[i])
+        i += 1
+    return scan_o, apply_o
+
+
+def sibling_scan_argv(state, stage, extra_opts):
+    """Build the sibling scan argv for a stage (section 5.4 adapter)."""
+    cfg = state["config"]
+    skill = STAGE_SKILL[stage]
+    py = pick_python(state, skill)
+    pdir = plan_dir(state, stage)
+    os.makedirs(pdir, exist_ok=True)
+    min_age = float(cfg.get("min_age_minutes", 10))
+    refs = [os.path.abspath(r) for r in cfg.get("references", [])]
+    if stage == "dedup" and cfg.get("dest_existed"):
+        dest = os.path.abspath(cfg["dest"])
+        if dest not in refs:
+            refs.append(dest)
+    tz = cfg.get("tz", "America/Sao_Paulo")
+    if stage == "dedup":
+        scan = sibling_script(state, skill, "scan.py")
+        argv = [py, "-I", scan] + stage_roots(state, stage) + ["--out", pdir]
+        for r in refs:
+            argv += ["--reference", r]
+        argv += ["--min-age", "%g" % min_age]
+    elif stage == "organize":
+        scan = sibling_script(state, skill, "scan.py")
+        argv = [py, "-I", scan] + stage_roots(state, stage) + \
+            ["--dest", os.path.abspath(cfg["dest"]), "--out", pdir,
+             "--tz", tz, "--min-age", "%d" % int(min_age)]
+    elif stage == "sensitive":
+        scan = sibling_script(state, skill, "scan.py")
+        argv = [py, "-I", scan] + stage_roots(state, stage) + \
+            ["--out", pdir, "--min-age", "%g" % min_age, "--tz", tz]
+    elif stage == "convert":
+        scan = sibling_script(state, skill, "scan.py")
+        argv = [py, "-I", scan] + stage_roots(state, stage) + \
+            ["--out", pdir, "--min-age", fmt_min_age_convert(min_age),
+             "--backup-dir", convert_backup_dir(state)]
+        for r in refs:
+            argv += ["--reference", r]
+    else:
+        raise AssertionError(stage)
+    return argv + list(extra_opts)
+
+
+def sibling_plan_file(state, stage):
+    pdir = plan_dir(state, stage)
+    if stage == "convert":
+        for name in ("plan.json",):
+            cand = os.path.join(pdir, name)
+            if os.path.isfile(cand):
+                return cand
+        return os.path.join(pdir, "plan.json")
+    return os.path.join(pdir, "plan.json")
+
+
+def do_scan_sibling(state, stage, extra_opts):
+    cfg = state["config"]
+    check_stage_opts(stage, extra_opts)
+    roots = stage_roots(state, stage)
+    if not roots or not any(os.path.exists(r) for r in roots):
+        if stage == "convert":
+            eprint("convert: no YYYY/ folders under DEST yet (organize produced nothing "
+                   "to convert) - pass --include-revisar at scan time to include DEST/_revisar/, "
+                   "or skip convert")
+        else:
+            eprint("%s: input roots do not exist yet %s (run the previous stage first)"
+                  % (stage, roots))
+        sys.exit(EXIT_USAGE)
+    if stage == "convert" and not roots:
+        eprint("convert: nothing to scan")
+        sys.exit(EXIT_USAGE)
+    opts, _apply_opts = split_opts(stage, list(extra_opts))
+    if stage == "convert" and "--include-revisar" in opts:
+        rec = state["stages"].setdefault("convert", {})
+        rec["scan_opts"] = {"include_revisar": True}
+        roots = stage_roots(state, stage)  # recompute with _revisar
+        opts = [o for o in opts if o != "--include-revisar"]
+    if stage == "sensitive":
+        caps = sibling_caps(state, "media-sensitive")
+        if not caps.get("s09_exclusion", True):
+            eprint("media-sensitive without the S09 Live/HEIC exclusion is too old "
+                   "(update media-sensitive)")
+            sys.exit(EXIT_SIBLING)
+    if stage == "convert":
+        caps = sibling_caps(state, "media-convert")
+        if not caps.get("n4b", True):
+            eprint("media-convert without the N4b probable-Live-motion rule is too old "
+                   "(update media-convert)")
+            sys.exit(EXIT_SIBLING)
+    argv = sibling_scan_argv(state, stage, opts)
+    proc = run_sibling(state, stage, argv)
+    if proc.returncode != 0:
+        eprint("%s scan failed:\n%s" % (stage, (proc.stderr or "")[-2000:]))
+        set_status(state, stage, "failed")
+        save_state(state["_state_dir"], state)
+        sys.exit(1)
+    reset_stage_records(state, stage)
+    plan_path = sibling_plan_file(state, stage)
+    check_plan_compat(stage, plan_path)
+    rec = state["stages"].setdefault(stage, {})
+    rec["scan"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "argv": argv,
+                   "plan": os.path.join("plans", PLAN_SUBDIR[stage], "plan.json"),
+                   "plan_sha256": sha256_file(plan_path),
+                   "input_fingerprint": input_fingerprint(stage_roots(state, stage)),
+                   "tool_versions": tool_versions()}
+    rec["scan_opts"] = rec.get("scan_opts", {})
+    if stage == "convert" and "--include-revisar" in extra_opts:
+        rec["scan_opts"]["include_revisar"] = True
+    set_status(state, stage, "scanned")
+    mark_later_scanned_stale(state, stage)
+    print("%s scanned: %s" % (stage, plan_path))
+
+
+def sibling_dryrun_argv(state, stage, extra_opts):
+    """Sibling apply in dry-run (no --apply): the argv we show the user."""
+    skill = STAGE_SKILL[stage]
+    py = pick_python(state, skill)
+    pdir = plan_dir(state, stage)
+    plan = sibling_plan_file(state, stage)
+    cfg = state["config"]
+    if stage == "dedup":
+        apply = sibling_script(state, skill, "apply.py")
+        argv = [py, "-I", apply, plan]
+        for r in [os.path.abspath(x) for x in cfg.get("references", [])]:
+            argv += ["--reference", r]
+        if cfg.get("dest_existed"):
+            argv += ["--reference", os.path.abspath(cfg["dest"])]
+    elif stage == "organize":
+        apply = sibling_script(state, skill, "apply.py")
+        argv = [py, "-I", apply, plan, "--mode", "move"]
+    elif stage == "sensitive":
+        apply = sibling_script(state, skill, "apply.py")
+        disp = tiers = None
+        it = iter(extra_opts)
+        for o in it:
+            if o == "--disposition":
+                disp = next(it, None)
+            elif o.startswith("--disposition="):
+                disp = o.split("=", 1)[1]
+            elif o == "--tiers":
+                tiers = next(it, None)
+            elif o.startswith("--tiers="):
+                tiers = o.split("=", 1)[1]
+        argv = [py, "-I", apply, plan, "--disposition", disp or "rename"]
+        if tiers:
+            argv += ["--tiers", tiers]
+        argv += ["--dest", os.path.abspath(cfg["dest"])]
+        for r in [os.path.abspath(x) for x in cfg.get("references", [])]:
+            argv += ["--reference", r]
+        # NB: decisions are recorded once in do_dryrun_sibling, not here
+        # (this builder also runs at apply time to rebuild the argv).
+    elif stage == "convert":
+        apply = sibling_script(state, skill, "apply.py")
+        argv = [py, "-I", apply, pdir, "--backup-dir", convert_backup_dir(state)]
+        _scan_o, apply_o = split_opts(stage, list(extra_opts))
+        argv += apply_o
+    else:
+        raise AssertionError(stage)
+    return argv
+
+
+def primary_bytes(state, stage):
+    pdir = plan_dir(state, stage)
+    if stage == "repair":
+        name = "diagnose.jsonl"
+    else:
+        name = "plan.json"
+    with open(os.path.join(pdir, name), "rb") as fh:
+        return fh.read()
+
+
+def check_fresh(state, stage):
+    """Refuse when the inputs changed since the scan (exit 5, mark stale)."""
+    rec = state["stages"].get(stage, {})
+    old = rec.get("scan", {}).get("input_fingerprint")
+    now = input_fingerprint(stage_roots(state, stage))
+    if old is not None and now != old:
+        set_status(state, stage, "stale")
+        eprint("%s: files changed since the scan (still syncing or edited by hand); "
+               "re-scan" % stage)
+        return False
+    return True
+
+
+def do_dryrun_sibling(state, stage, extra_opts):
+    check_stage_opts(stage, extra_opts)
+    rec = state["stages"].get(stage)
+    if not rec or not rec.get("scan"):
+        eprint("%s: run scan first" % stage)
+        sys.exit(EXIT_USAGE)
+    if not check_fresh(state, stage):
+        save_state(state["_state_dir"], state)
+        sys.exit(EXIT_STALE)
+    _scan_o, apply_o = split_opts(stage, list(extra_opts))
+    argv = sibling_dryrun_argv(state, stage, apply_o)
+    if stage == "sensitive":
+        disp = tiers = None
+        it = iter(list(extra_opts))
+        for o in it:
+            if o == "--disposition":
+                disp = next(it, None)
+            elif o.startswith("--disposition="):
+                disp = o.split("=", 1)[1]
+            elif o == "--tiers":
+                tiers = next(it, None)
+            elif o.startswith("--tiers="):
+                tiers = o.split("=", 1)[1]
+        rec["decisions"] = rec.get("decisions", []) + [
+            {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+             "disposition": disp or "rename", "tiers": tiers or "sensitive"}]
+    rec["dry_run_opts"] = apply_o
+    proc = run_sibling(state, stage, argv)
+    if proc.returncode not in (0, 3):
+        eprint("%s dry-run failed:\n%s" % (stage, (proc.stderr or "")[-2000:]))
+        set_status(state, stage, "failed")
+        save_state(state["_state_dir"], state)
+        sys.exit(1)
+    pdir = plan_dir(state, stage)
+    with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
+        fh.write(proc.stdout or "")
+        if proc.returncode == 3:
+            fh.write("\n[sibling partial refusal: exit 3]\n")
+    with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
+        dry_bytes = fh.read()
+    token = sha256_bytes(primary_bytes(state, stage) + dry_bytes + stage.encode())[:8]
+    rec["dry_run"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "token": token,
+                      "output": os.path.join("plans", PLAN_SUBDIR[stage], "dryrun.txt")}
+    set_status(state, stage, "dry-run")
+    print("CONFIRM TOKEN: %s" % token)
+
+
+def check_token(state, stage, token):
+    rec = state["stages"].get(stage, {})
+    dry = rec.get("dry_run")
+    if not dry or not dry.get("token"):
+        eprint("%s: run dry-run first (no token exists); refusing to apply" % stage)
+        sys.exit(EXIT_TOKEN)
+    if stage in ("dedup", "organize", "sensitive", "convert"):
+        want = sha256_bytes(primary_bytes(state, stage)
+                            + open(os.path.join(plan_dir(state, stage), "dryrun.txt"),
+                                   "rb").read()
+                            + stage.encode())[:8]
+    else:
+        want = dry["token"]
+    if token != dry["token"] or token != want:
+        eprint("%s: token does not match the current plan + dry-run "
+               "(re-scan or re-dry-run changed it); refusing" % stage)
+        sys.exit(EXIT_TOKEN)
+
+
+def do_apply_sibling(state, stage):
+    rec = state["stages"].get(stage, {})
+    argv = list(rec.get("dry_run_argv") or [])
+    if not argv:
+        # rebuild deterministically: dry-run argv + --apply
+        argv = sibling_dryrun_argv(state, stage, rec.get("dry_run_opts", [])) + ["--apply"]
+    proc = run_sibling(state, stage, argv)
+    if proc.returncode == 3:
+        rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 3}
+        set_status(state, stage, "applied-with-refusals")
+        print("%s applied with refusals (exit 3) - review them before continuing" % stage)
+        return
+    if proc.returncode != 0:
+        eprint("%s apply failed:\n%s" % (stage, (proc.stderr or "")[-2000:]))
+        rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": proc.returncode}
+        set_status(state, stage, "failed")
+        save_state(state["_state_dir"], state)
+        sys.exit(1)
+    rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 0,
+                    "output_fingerprint": input_fingerprint(next_roots(state, stage))}
+    set_status(state, stage, "applied")
+    print("%s applied" % stage)
+
+
+def next_roots(state, stage):
+    """The next stage's input roots right after this stage applied (section 3.3)."""
+    idx = STAGES.index(stage)
+    if idx + 1 < len(STAGES):
+        return stage_roots(state, STAGES[idx + 1])
+    return stage_roots(state, stage)
+
+
+# ----------------------------------------------------------------- init
+
+def parse_source_arg(arg):
+    if "=" in arg and not os.path.exists(arg) and os.path.exists(arg.split("=", 1)[0]):
+        path, label = arg.split("=", 1)
+    elif "=" in arg and os.path.exists(arg.rsplit("=", 1)[0]):
+        path, label = arg.rsplit("=", 1)
+    else:
+        path, label = arg, os.path.basename(os.path.abspath(arg).rstrip(os.sep)) or "src"
+    label = label.replace("/", "_").strip() or "src"
+    return os.path.abspath(path), label
+
+
+def cmd_init(args):
+    state_dir = os.path.abspath(args.state)
+    os.makedirs(state_dir, exist_ok=True)
+    os.makedirs(os.path.join(state_dir, "log"), exist_ok=True)
+    info = acquire_lock(state_dir)
+    try:
+        if not args.source:
+            eprint("init: at least one --source PATH[=LABEL] is required")
+            sys.exit(EXIT_USAGE)
+        if not args.dest:
+            eprint("init: --dest is required")
+            sys.exit(EXIT_USAGE)
+        dest = os.path.abspath(args.dest)
+        work_mode = args.work_mode or "in-place"  # P-U1: no working-area copy by default
+        if work_mode not in ("copy", "in-place"):
+            eprint("init: --work-mode must be copy or in-place")
+            sys.exit(EXIT_USAGE)
+        sources = []
+        for s in args.source:
+            path, label = parse_source_arg(s)
+            if not os.path.exists(path):
+                eprint("init: source does not exist: %s" % path)
+                sys.exit(EXIT_USAGE)
+            if photos_hit(path):
+                eprint("refusing: source is inside a Photos library (*.photoslibrary): %s\n"
+                       "export originals first (Photos: File > Export > Export Unmodified "
+                       "Original + Export IPTC as XMP, or osxphotos export)" % path)
+                sys.exit(EXIT_USAGE)
+            kind = source_kind(path)
+            if work_mode == "in-place" and kind == "archive":
+                eprint("init: archive sources need --work-mode copy: %s" % path)
+                sys.exit(EXIT_USAGE)
+            if any(x["label"] == label for x in sources):
+                eprint("init: duplicate source label %r" % label)
+                sys.exit(EXIT_USAGE)
+            sources.append({"label": label, "path": path, "kind": kind})
+        work = os.path.abspath(args.work) if args.work else os.path.join(state_dir, "work")
+        # section 7.2: WORK, STATE and DEST must not be inside a source or each other
+        # (except WORK under STATE, the default)
+        for name, p in (("work", work), ("dest", dest)):
+            for s in sources:
+                if p == s["path"] or p.startswith(s["path"] + os.sep):
+                    eprint("init: %s (%s) is inside source %s: refusing" % (name, p, s["path"]))
+                    sys.exit(EXIT_USAGE)
+                if s["path"] == p or s["path"].startswith(p + os.sep):
+                    if not (name == "dest" and os.path.exists(p)):
+                        eprint("init: source %s is inside %s (%s): refusing"
+                               % (s["path"], name, p))
+                        sys.exit(EXIT_USAGE)
+            if photos_hit(p):
+                eprint("init: refusing %s inside a Photos library: %s" % (name, p))
+                sys.exit(EXIT_USAGE)
+        for a, b in (("state", state_dir), ("work", work), ("dest", dest)):
+            for c, d in (("state", state_dir), ("work", work), ("dest", dest)):
+                if a < c and d != a:
+                    ap, cp = {"state": state_dir, "work": work, "dest": dest}[a], \
+                        {"state": state_dir, "work": work, "dest": dest}[c]
+                    if (cp == ap or cp.startswith(ap + os.sep) or ap.startswith(cp + os.sep)):
+                        if not (a == "state" and c == "work" and work.startswith(state_dir + os.sep)):
+                            eprint("init: %s (%s) and %s (%s) overlap: refusing" % (a, ap, c, cp))
+                            sys.exit(EXIT_USAGE)
+        skips = args.skip or []
+        for s in skips:
+            if s not in STAGES:
+                eprint("init: unknown stage %r (stages: %s)" % (s, ", ".join(STAGES)))
+                sys.exit(EXIT_USAGE)
+            if s == "organize":
+                eprint("init: organize cannot be skipped (it creates DEST)")
+                sys.exit(EXIT_USAGE)
+        tz = args.tz or "America/Sao_Paulo"
+        try:
+            from zoneinfo import ZoneInfo
+            ZoneInfo(tz)
+        except Exception:
+            eprint("init: unknown time zone %r" % tz)
+            sys.exit(EXIT_USAGE)
+        dest_existed = os.path.isdir(dest) and bool(os.listdir(dest))
+        if dest_existed:
+            print("note: DEST exists and is non-empty: it becomes a dedup --reference "
+                  "(it never loses a file)")
+        else:
+            os.makedirs(dest, exist_ok=True)
+        if work_mode == "copy":
+            os.makedirs(work, exist_ok=True)
+        cfg = {"sources": sources,
+               "work": work if work_mode == "copy" else None,
+               "work_mode": work_mode,
+               "dest": dest, "dest_existed": dest_existed,
+               "references": [os.path.abspath(r) for r in (args.reference or [])],
+               "tz": tz, "min_age_minutes": float(args.min_age if args.min_age is not None else 10),
+               "stages_selected": [s for s in STAGES if s not in skips],
+               "skills_dirs": [os.path.abspath(d) for d in (args.skills_dir or [])]}
+        from datetime import datetime, timezone
+        state = {"schema": SCHEMA, "tool": TOOL, "version": VERSION,
+                 "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                 "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                 "config": cfg, "siblings": {}, "tool_versions": tool_versions(),
+                 "stages": {}, "warnings": []}
+        for s in STAGES:
+            if s in skips:
+                state["stages"][s] = {"status": "skipped",
+                                      "skip": {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                               "reason": "skipped at init"}}
+            else:
+                state["stages"][s] = {"status": "todo"}
+        # P-U1: in-place mode works directly on the given folders; there is
+        # nothing to copy, so intake is recorded skipped (the user's decision).
+        if work_mode == "in-place":
+            state["stages"]["intake"] = {"status": "skipped",
+                                         "skip": {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                                  "reason": "work-mode in-place: sources are "
+                                                            "already a disposable copy"}}
+        elif "intake" not in skips:
+            state["stages"]["intake"] = {"status": "todo"}
+        # every selected stage's sibling must exist now (section 5.2)
+        for stage in cfg["stages_selected"]:
+            if stage == "intake":
+                continue
+            skill = STAGE_SKILL[stage]
+            extra = cfg["skills_dirs"]
+            skill_dir = find_skill(skill, extra)
+            if skill_dir is None:
+                eprint("missing: %s (stage %s)\n"
+                       "install: ./install.sh --agent <client> --skill %s\n"
+                       "   or (Claude Code): /plugin install %s@romualdoag-public-skills\n"
+                       "   or skip the stage: consolidate.py init ... --skip %s"
+                       % (skill, stage, skill, skill, stage))
+                sys.exit(EXIT_SIBLING)
+            _name, ver = read_frontmatter(os.path.join(skill_dir, "SKILL.md"))
+            state["siblings"][skill] = {"dir": skill_dir, "version": ver or "?"}
+        state["_state_dir"] = state_dir
+        save_state(state_dir, state)
+        print("initialized %s (work_mode=%s, dest_existed=%s)"
+              % (state_dir, work_mode, dest_existed))
+    finally:
+        release_lock(state_dir, info)
+
+
+# ----------------------------------------------------------------- doctor
+
+def cmd_doctor(args):
+    state_dir = os.path.abspath(args.state)
+    state = load_state(state_dir)
+    state["_state_dir"] = state_dir
+    cfg = state["config"]
+    info = acquire_lock(state_dir)
+    try:
+        stages = [s for s in cfg["stages_selected"] if s != "intake"]
+        if args.install and not args.yes:
+            eprint("doctor: --install needs --yes (ask the user first)")
+            sys.exit(EXIT_USAGE)
+        by_skill, merged = {}, {"tools": {}, "notes": [], "prerequisite_steps": [],
+                                "manual_steps": [], "install_blocked": False,
+                                "install_required": "", "install_all": ""}
+        for stage in stages:
+            skill = STAGE_SKILL[stage]
+            skill_dir = find_skill(skill, cfg.get("skills_dirs", []))
+            if skill_dir is None:
+                continue
+            doctor = os.path.join(skill_dir, "scripts", "check_prereqs.sh")
+            if not os.path.isfile(doctor):
+                continue
+            proc = subprocess.run(["bash", doctor, "--json"], stdout=subprocess.PIPE,
+                                  stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+            try:
+                data = json.loads(proc.stdout or "{}")
+            except ValueError:
+                data = {}
+            by_skill[skill] = data
+            for t in data.get("tools", []):
+                name = t.get("name")
+                cur = merged["tools"].get(name)
+                rank = {"ok": 0, "unknown": 1, "missing": 2}
+                if cur is None or rank.get(t.get("status"), 0) > rank.get(cur.get("status"), 0):
+                    merged["tools"][name] = dict(t)
+                    if cur is not None:
+                        merged["tools"][name]["purpose"] = cur.get("purpose", "") + "; " + \
+                            t.get("purpose", "")
+                else:
+                    if t.get("purpose") and t["purpose"] not in cur.get("purpose", ""):
+                        cur["purpose"] = (cur.get("purpose", "") + "; " + t["purpose"]).strip("; ")
+                if t.get("level") == "required":
+                    merged["tools"][name]["level"] = "required"
+            for key in ("notes", "prerequisite_steps", "manual_steps"):
+                for item in data.get(key, []) or []:
+                    if item not in merged[key]:
+                        merged[key].append(item)
+            if data.get("install_blocked"):
+                merged["install_blocked"] = True
+            for key in ("install_required", "install_all"):
+                val = data.get(key) or ""
+                if val and val not in merged[key]:
+                    merged[key] = (merged[key] + "\n" + val).strip()
+        merged_tools = sorted(merged["tools"].values(), key=lambda t: t.get("name", ""))
+        required_ok = all(t.get("status") == "ok" for t in merged_tools
+                          if t.get("level") == "required")
+        if args.json or True:
+            doc = {"required_ok": required_ok, "by_skill": by_skill,
+                   "tools": merged_tools, "notes": merged["notes"],
+                   "prerequisite_steps": merged["prerequisite_steps"],
+                   "manual_steps": merged["manual_steps"],
+                   "install_blocked": merged["install_blocked"],
+                   "install_required": merged["install_required"],
+                   "install_all": merged["install_all"]}
+        if args.install:
+            for stage in stages:
+                skill = STAGE_SKILL[stage]
+                skill_dir = find_skill(skill, cfg.get("skills_dirs", []))
+                if skill_dir is None:
+                    continue
+                doctor = os.path.join(skill_dir, "scripts", "check_prereqs.sh")
+                argv = ["bash", doctor, "--install", "--yes"] + (["--all"] if args.all else [])
+                proc = run_sibling(state, "doctor", argv, log_note=skill)
+                print(proc.stdout or "")
+            # re-check without holding this lock twice (release; the recursive
+            # call re-acquires; the outer finally then no-ops on the gone file)
+            save_state(state_dir, state)
+            release_lock(state_dir, info)
+            args.install = False
+            cmd_doctor(args)
+            return
+        if args.json:
+            print(json.dumps(doc, indent=2, sort_keys=True))
+        else:
+            print("combined doctor: %d tools, required_ok=%s"
+                  % (len(merged_tools), required_ok))
+            for t in merged_tools:
+                print("  %-14s %-8s %-8s %s" % (
+                    t.get("name"), t.get("level"), t.get("status"), t.get("purpose", "")))
+            if merged["notes"]:
+                print("notes:")
+                for n in merged["notes"]:
+                    print("  - %s" % n)
+            if merged["install_required"]:
+                print("install_required:\n%s" % merged["install_required"])
+            if merged["manual_steps"]:
+                print("manual_steps (shown, never run):")
+                for m in merged["manual_steps"]:
+                    print("  - %s" % m)
+        save_state(state_dir, state)
+        if not required_ok:
+            sys.exit(1)
+    finally:
+        release_lock(state_dir, info)
+
+
+# ----------------------------------------------------------------- skip / rescan
+
+def cmd_skip(args):
+    state_dir = os.path.abspath(args.state)
+    state = load_state(state_dir)
+    state["_state_dir"] = state_dir
+    info = acquire_lock(state_dir)
+    try:
+        stage = args.stage
+        if stage not in STAGES:
+            eprint("skip: unknown stage %r" % stage)
+            sys.exit(EXIT_USAGE)
+        if stage == "organize":
+            eprint("skip: organize cannot be skipped (it creates DEST)")
+            sys.exit(EXIT_USAGE)
+        if not args.reason:
+            eprint("skip: --reason TEXT is required (a skip is a recorded user decision)")
+            sys.exit(EXIT_USAGE)
+        idx = STAGES.index(stage)
+        for later in STAGES[idx + 1:]:
+            if stage_status(state, later) in ("applied", "applied-with-refusals", "done"):
+                eprint("skip: stage %s is already applied; undo it (and every later "
+                       "applied stage) first" % later)
+                sys.exit(EXIT_USAGE)
+        rec = state["stages"].setdefault(stage, {})
+        rec["skip"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": args.reason}
+        set_status(state, stage, "skipped")
+        save_state(state_dir, state)
+        print("%s skipped (%s)" % (stage, args.reason))
+    finally:
+        release_lock(state_dir, info)
+
+
+def cmd_rescan(args):
+    state_dir = os.path.abspath(args.state)
+    state = load_state(state_dir)
+    state["_state_dir"] = state_dir
+    info = acquire_lock(state_dir)
+    try:
+        stage = args.stage
+        if stage not in STAGES:
+            eprint("rescan: unknown stage %r" % stage)
+            sys.exit(EXIT_USAGE)
+        idx = STAGES.index(stage)
+        for later in STAGES[idx:]:
+            if stage_status(state, later) in ("applied", "applied-with-refusals", "done"):
+                if later != stage:
+                    eprint("rescan: stage %s is already applied; undo it (and every "
+                           "later applied stage) first" % later)
+                    sys.exit(EXIT_USAGE)
+                eprint("rescan: stage %s is already applied; undo --to %s first" % (stage, stage))
+                sys.exit(EXIT_USAGE)
+        if stage in ("intake",):
+            do_scan_intake(state)
+        elif stage == "repair":
+            do_scan_repair(state)
+        else:
+            do_scan_sibling(state, stage, args.opts or [])
+        save_state(state_dir, state)
+    finally:
+        release_lock(state_dir, info)
+
+
+# ----------------------------------------------------------------- scan / dry-run / apply dispatch
+
+def cmd_scan(args):
+    state_dir = os.path.abspath(args.state)
+    state = load_state(state_dir)
+    state["_state_dir"] = state_dir
+    info = acquire_lock(state_dir)
+    try:
+        stage = args.stage
+        if stage not in STAGES:
+            eprint("scan: unknown stage %r" % stage)
+            sys.exit(EXIT_USAGE)
+        if stage_status(state, stage) in ("applied", "applied-with-refusals", "done"):
+            eprint("scan: stage %s is already applied; undo --to %s first" % (stage, stage))
+            sys.exit(EXIT_USAGE)
+        # section 3.3: warn when the previous output changed under our feet
+        idx = STAGES.index(stage)
+        if idx > 0:
+            prev = STAGES[idx - 1]
+            out_fg = state["stages"].get(prev, {}).get("apply", {}).get("output_fingerprint")
+            if out_fg and out_fg != input_fingerprint(stage_roots(state, stage)):
+                msg = ("%s: inputs changed since %s applied "
+                       "(still syncing or edited by hand); continuing, but a re-scan "
+                       "of %s may be needed" % (stage, prev, prev))
+                eprint("warning: " + msg)
+                state.setdefault("warnings", []).append(
+                    {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "message": msg})
+        if stage == "intake":
+            do_scan_intake(state)
+        elif stage == "repair":
+            do_scan_repair(state)
+        else:
+            do_scan_sibling(state, stage, args.opts or [])
+        save_state(state_dir, state)
+    finally:
+        release_lock(state_dir, info)
+
+
+def cmd_dryrun(args):
+    state_dir = os.path.abspath(args.state)
+    state = load_state(state_dir)
+    state["_state_dir"] = state_dir
+    info = acquire_lock(state_dir)
+    try:
+        stage = args.stage
+        if stage not in STAGES:
+            eprint("dry-run: unknown stage %r" % stage)
+            sys.exit(EXIT_USAGE)
+        if stage_status(state, stage) in ("applied", "applied-with-refusals", "done"):
+            eprint("dry-run: stage %s is already applied" % stage)
+            sys.exit(EXIT_USAGE)
+        if stage == "intake":
+            if not check_fresh(state, stage):
+                save_state(state_dir, state)
+                sys.exit(EXIT_STALE)
+            do_dryrun_intake(state)
+        elif stage == "repair":
+            if not check_fresh(state, stage):
+                save_state(state_dir, state)
+                sys.exit(EXIT_STALE)
+            do_dryrun_repair(state)
+        else:
+            do_dryrun_sibling(state, stage, args.opts or [])
+        save_state(state_dir, state)
+    finally:
+        release_lock(state_dir, info)
+
+
+def cmd_apply(args):
+    state_dir = os.path.abspath(args.state)
+    state = load_state(state_dir)
+    state["_state_dir"] = state_dir
+    info = acquire_lock(state_dir)
+    try:
+        stage = args.stage
+        if stage not in STAGES:
+            eprint("apply: unknown stage %r" % stage)
+            sys.exit(EXIT_USAGE)
+        if not args.confirm:
+            eprint("apply: --confirm TOKEN is required (only an explicit yes applies)")
+            sys.exit(EXIT_TOKEN)
+        if stage_status(state, stage) in ("applied", "done"):
+            eprint("apply: stage %s is already applied" % stage)
+            sys.exit(EXIT_USAGE)
+        ok, prev = prev_stages_ok(state, stage)
+        if not ok:
+            eprint("apply: previous stage %s is not applied|skipped|done; refusing" % prev)
+            sys.exit(EXIT_TOKEN)
+        if stage in STAGES and state["stages"].get(stage, {}).get("status") not in \
+                ("dry-run", "scanned", "failed", "stale", "applied-with-refusals"):
+            eprint("apply: run scan and dry-run for %s first" % stage)
+            sys.exit(EXIT_TOKEN)
+        if not check_fresh(state, stage):
+            save_state(state_dir, state)
+            sys.exit(EXIT_STALE)
+        check_space(state, stage)
+        check_token(state, stage, args.confirm)
+        if stage == "intake":
+            do_apply_intake(state)
+        elif stage == "repair":
+            do_apply_repair(state)
+        else:
+            do_apply_sibling(state, stage)
+        save_state(state_dir, state)
+    finally:
+        release_lock(state_dir, info)
+
+
+# ----------------------------------------------------------------- status / next / report
+
+def shareable_summary(state):
+    """Counts only: no filenames, folder names, dates, GPS or labels (section 7.6)."""
+    out = {"tool": TOOL, "version": VERSION, "stages": {}}
+    for stage in STAGES:
+        rec = state["stages"].get(stage, {})
+        info = {"status": rec.get("status", "todo")}
+        scan = rec.get("scan", {})
+        if isinstance(scan.get("counts"), dict):
+            info["counts"] = scan["counts"]
+        if rec.get("apply", {}).get("counts"):
+            info["applied_counts"] = {k: v for k, v in rec["apply"]["counts"].items()}
+        out["stages"][stage] = info
+    return out
+
+
+def cmd_status(args):
+    state_dir = os.path.abspath(args.state)
+    state = load_state(state_dir)
+    if args.json:
+        if args.shareable:
+            print(json.dumps(shareable_summary(state), indent=2, sort_keys=True))
+        else:
+            state = dict(state)
+            state.pop("_state_dir", None)
+            print(json.dumps(state, indent=2, sort_keys=True))
+        return
+    if args.shareable:
+        for stage in STAGES:
+            rec = state["stages"].get(stage, {})
+            print("%-10s %s" % (stage, rec.get("status", "todo")))
+        return
+    print("state: %s  lock: %s" % (state_dir, lock_status(state_dir)))
+    for stage in STAGES:
+        rec = state["stages"].get(stage, {})
+        print("%-10s %-20s %s" % (stage, rec.get("status", "todo"),
+                                  rec.get("scan", {}).get("counts", "")))
+    print("next: %s" % next_step(state))
+
+
+def next_step(state):
+    for stage in STAGES:
+        st = stage_status(state, stage)
+        if st in ("applied", "skipped", "done", "applied-with-refusals"):
+            continue
+        if st in ("todo", "failed", "stale"):
+            return "scan %s" % stage
+        if st == "scanned":
+            return "dry-run %s" % stage
+        if st == "dry-run":
+            return "apply %s --confirm TOKEN (only after the user said yes)" % stage
+    return "report (all stages applied or skipped)"
+
+
+def cmd_next(args):
+    state_dir = os.path.abspath(args.state)
+    state = load_state(state_dir)
+    print(next_step(state))
+
+
+def stage_counts_for_report(state, stage):
+    """Counts for the final report (never filenames)."""
+    rec = state["stages"].get(stage, {})
+    out = {"status": rec.get("status", "todo")}
+    counts = rec.get("scan", {}).get("counts")
+    if isinstance(counts, dict):
+        out["scan_counts"] = counts
+    if isinstance(rec.get("apply", {}).get("counts"), dict):
+        out["apply_counts"] = rec["apply"]["counts"]
+    if rec.get("skip"):
+        out["skip_reason"] = rec["skip"].get("reason")
+    return out
+
+
+def cmd_report(args):
+    state_dir = os.path.abspath(args.state)
+    state = load_state(state_dir)
+    cfg = state["config"]
+    rep = {"tool": TOOL, "version": VERSION,
+           "stages": {s: stage_counts_for_report(state, s) for s in STAGES}}
+    if args.shareable:
+        print(json.dumps(rep, indent=2, sort_keys=True))
+        return
+    rep["journals"] = {}
+    for stage, sub in (("dedup", "02-dedup"), ("organize", "03-organize"),
+                       ("sensitive", "04-sensitive"), ("convert", "05-convert")):
+        pdir = os.path.join(state_dir, "plans", sub)
+        for name in ("journal.jsonl", "mapping.csv", "plan.json"):
+            cand = os.path.join(pdir, name)
+            if os.path.isfile(cand):
+                rep["journals"].setdefault(stage, []).append(
+                    os.path.join("plans", sub, name))
+    rep["undo"] = "undo --to STAGE reverses convert -> sensitive -> organize -> dedup"
+    rep["cleanup_by_hand"] = [cfg.get("work"), "WORK/<label>/_duplicados",
+                              "media-convert-backup next to DEST"]
+    rep["deleted"] = "nothing was deleted by media-consolidate"
+    print(json.dumps(rep, indent=2, sort_keys=True))
+
+
+# ----------------------------------------------------------------- undo
+
+UNDO_ORDER = ["convert", "sensitive", "organize", "dedup"]  # strictly reverse
+
+
+def undo_argv(state, stage, dry):
+    """Sibling undo argv for a stage (section 4.1 table)."""
+    skill = STAGE_SKILL[stage]
+    py = pick_python(state, skill)
+    pdir = plan_dir(state, stage)
+    if stage == "convert":
+        undo = sibling_script(state, skill, "undo.py")
+        argv = [py, "-I", undo, pdir]
+    else:
+        undo = sibling_script(state, skill, "undo.py")
+        journal = os.path.join(pdir, "journal.jsonl")
+        argv = [py, "-I", undo, journal]
+    if dry:
+        argv.append("--dry-run")
+    return argv
+
+
+def undo_targets(state, to_stage):
+    """Applied stages at and after TO, in strictly reverse order (section 4.1)."""
+    idx = STAGES.index(to_stage)
+    wanted = [s for s in UNDO_ORDER if STAGES.index(s) >= idx]
+    return [s for s in wanted
+            if stage_status(state, s) in ("applied", "applied-with-refusals")]
+
+
+def cmd_undo(args):
+    state_dir = os.path.abspath(args.state)
+    state = load_state(state_dir)
+    state["_state_dir"] = state_dir
+    if args.to not in STAGES:
+        eprint("undo: unknown stage %r" % args.to)
+        sys.exit(EXIT_USAGE)
+    if not args.dry_run and not args.confirm:
+        eprint("undo: pass --dry-run or --confirm TOKEN")
+        sys.exit(EXIT_USAGE)
+    if args.dry_run and args.confirm:
+        eprint("undo: --dry-run and --confirm exclude each other")
+        sys.exit(EXIT_USAGE)
+    info = acquire_lock(state_dir)
+    try:
+        targets = undo_targets(state, args.to)
+        if args.dry_run:
+            if not targets:
+                print("nothing to undo (no applied stage at or after %s)" % args.to)
+                return
+            outputs = []
+            for stage in targets:
+                argv = undo_argv(state, stage, dry=True)
+                proc = run_sibling(state, stage, argv)
+                outputs.append(proc.stdout or "")
+                print("--- %s undo dry-run ---" % stage)
+                print(proc.stdout or "")
+            token = sha256_bytes(("undo-to-" + args.to + "\n").encode()
+                                 + "\n".join(outputs).encode())[:8]
+            state["pending_undo"] = {"to": args.to, "token": token,
+                                     "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+            save_state(state_dir, state)
+            print("CONFIRM TOKEN: %s" % token)
+            return
+        pending = state.get("pending_undo") or {}
+        if pending.get("to") != args.to or pending.get("token") != args.confirm:
+            eprint("undo: token does not match the current undo dry-run; refusing")
+            sys.exit(EXIT_TOKEN)
+        for stage in targets:
+            argv = undo_argv(state, stage, dry=False)
+            proc = run_sibling(state, stage, argv)
+            rec = state["stages"].setdefault(stage, {})
+            if proc.returncode != 0:
+                rec["undo"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                               "exit": proc.returncode}
+                set_status(state, stage, "failed")
+                save_state(state_dir, state)
+                # stop at the first refused stage (4.1): later stages are
+                # already undone; earlier ones stay untouched
+                eprint("undo stopped at %s (a unit was refused); earlier stages untouched"
+                       % stage)
+                sys.exit(EXIT_PARTIAL if proc.returncode == 1 else 1)
+            rec["undo"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 0}
+            set_status(state, stage, "undone")
+            # undoing N invalidates every later merely-scanned plan
+            mark_later_scanned_stale(state, stage)
+            print("%s undone" % stage)
+        state.pop("pending_undo", None)
+        save_state(state_dir, state)
+    finally:
+        release_lock(state_dir, info)
+
+
+# ----------------------------------------------------------------- main
+
+def build_parser():
+    ap = argparse.ArgumentParser(prog="consolidate.py", description=__doc__.splitlines()[0])
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    p = sub.add_parser("init")
+    p.add_argument("--state", required=True)
+    p.add_argument("--source", action="append", default=[])
+    p.add_argument("--dest")
+    p.add_argument("--tz")
+    p.add_argument("--work")
+    p.add_argument("--work-mode", choices=["copy", "in-place"])
+    p.add_argument("--reference", action="append", default=[])
+    p.add_argument("--min-age", type=float)
+    p.add_argument("--skip", action="append", default=[])
+    p.add_argument("--skills-dir", action="append", default=[])
+
+    p = sub.add_parser("doctor")
+    p.add_argument("--state", required=True)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--install", action="store_true")
+    p.add_argument("--yes", action="store_true")
+    p.add_argument("--all", action="store_true")
+
+    p = sub.add_parser("status")
+    p.add_argument("--state", required=True)
+    p.add_argument("--json", action="store_true")
+    p.add_argument("--shareable", action="store_true")
+
+    p = sub.add_parser("next")
+    p.add_argument("--state", required=True)
+
+    for name in ("scan", "dry-run", "rescan"):
+        p = sub.add_parser(name)
+        p.add_argument("--state", required=True)
+        p.add_argument("stage")
+
+    p = sub.add_parser("apply")
+    p.add_argument("--state", required=True)
+    p.add_argument("stage")
+    p.add_argument("--confirm")
+
+    p = sub.add_parser("skip")
+    p.add_argument("--state", required=True)
+    p.add_argument("stage")
+    p.add_argument("--reason")
+
+    p = sub.add_parser("undo")
+    p.add_argument("--state", required=True)
+    p.add_argument("--to", required=True)
+    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--confirm")
+
+    p = sub.add_parser("report")
+    p.add_argument("--state", required=True)
+    p.add_argument("--shareable", action="store_true")
+    return ap
+
+
+def main(argv=None):
+    # passthrough stage options are parsed manually (after the STAGE word)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    ap = build_parser()
+    if len(raw) >= 2 and raw[0] in ("scan", "dry-run", "rescan") and "--state" in raw:
+        # isolate our flags from sibling-bound stage options
+        try:
+            si = raw.index("--state")
+            state_dir = raw[si + 1]
+        except IndexError:
+            ap.parse_args(raw)
+            return 2
+        rest = raw[:si] + raw[si + 2:]
+        cmd = rest[0]
+        if len(rest) < 2 or rest[1].startswith("--"):
+            eprint("%s: a STAGE is required" % cmd)
+            return EXIT_USAGE
+        stage, opts = rest[1], rest[2:]
+        opts = [o for o in opts if o != "--"]  # allow an explicit `--` separator
+        args = ap.parse_args([cmd, "--state", state_dir, stage])
+        args.opts = opts
+    else:
+        args = ap.parse_args(raw)
+        if getattr(args, "cmd", None) in ("scan", "dry-run", "rescan"):
+            args.opts = []
+    if args.cmd == "init":
+        cmd_init(args)
+    elif args.cmd == "doctor":
+        cmd_doctor(args)
+    elif args.cmd == "status":
+        cmd_status(args)
+    elif args.cmd == "next":
+        cmd_next(args)
+    elif args.cmd == "scan":
+        cmd_scan(args)
+    elif args.cmd == "dry-run":
+        cmd_dryrun(args)
+    elif args.cmd == "apply":
+        cmd_apply(args)
+    elif args.cmd == "skip":
+        cmd_skip(args)
+    elif args.cmd == "rescan":
+        cmd_rescan(args)
+    elif args.cmd == "undo":
+        cmd_undo(args)
+    elif args.cmd == "report":
+        cmd_report(args)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

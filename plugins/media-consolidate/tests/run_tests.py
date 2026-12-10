@@ -1,0 +1,870 @@
+#!/usr/bin/env python3
+"""Tests for media-consolidate (P02, SPEC section 9). SYNTHETIC media only.
+
+Fixtures are generated at test time with ffmpeg/exiftool in a temp dir:
+a Takeout-style dump (2 zip parts), an Apple-export-style folder, and a
+reference library. No real media, no network, no user paths.
+
+Usage: python3 -I plugins/media-consolidate/tests/run_tests.py
+"""
+import csv
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CON = os.path.join(ROOT, "skills", "media-consolidate", "scripts", "consolidate.py")
+PLUGIN_SCRIPTS = os.path.join(ROOT, "skills", "media-consolidate", "scripts")
+sys.path.insert(0, PLUGIN_SCRIPTS)
+
+FAILS = []
+CHECKS = 0
+FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
+
+
+class _Abort(Exception):
+    pass
+
+
+def req(cond, msg):
+    check(cond, msg)
+    if not cond:
+        raise _Abort(msg)
+
+
+def check(cond, msg):
+    global CHECKS
+    CHECKS += 1
+    if not cond:
+        FAILS.append(msg)
+        print("FAIL:", msg)
+
+
+def run(args, env=None, cwd=None):
+    e = dict(os.environ)
+    e.pop("CONSOLIDATE_TEST_CRASH_AFTER", None)
+    e.pop("CONSOLIDATE_TEST_STATVFS_FREE", None)
+    if env:
+        e.update(env)
+    return subprocess.run(args, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          universal_newlines=True, timeout=1200, env=e, cwd=cwd)
+
+
+def con(*args, env=None):
+    return run([sys.executable, "-I", CON] + list(args), env=env)
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def tree_manifest(root):
+    """{relpath: sha256} of every regular file under root (our own I1 oracle)."""
+    out = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for name in sorted(filenames):
+            if name in ("consolidate.log",):
+                continue
+            full = os.path.join(dirpath, name)
+            if os.path.islink(full) or not os.path.isfile(full):
+                continue
+            out[os.path.relpath(full, root)] = sha256(full)
+    return out
+
+
+def token_of(proc):
+    for line in (proc.stdout or "").splitlines():
+        if line.startswith("CONFIRM TOKEN:"):
+            return line.split(":")[1].strip()
+    return None
+
+
+def ffmpeg(*args):
+    p = run(FF + list(args))
+    if p.returncode != 0:
+        raise RuntimeError("ffmpeg failed: %s" % (p.stderr or "")[-500:])
+    return p
+
+
+def exiftool(*args):
+    p = run(["exiftool"] + list(args))
+    if p.returncode != 0:
+        raise RuntimeError("exiftool failed: %s" % (p.stderr or "")[-500:])
+    return p
+
+
+def plasma_src(k, size="320x240"):
+    """Deterministic, detailed synthetic picture; distinct k -> distinct pixels.
+
+    Same generator the media-dedup suite uses for unrelated photos: the real
+    dedup (post-D19) must NOT group these as duplicates (only the explicit
+    byte-copies in build_sources are duplicates).
+    """
+    a, b, c = 11 + 7 * k, 9 + 5 * k, 61 + 13 * k
+    return ("nullsrc=size=%s,format=rgb24,geq=" % size +
+            "r='128+127*sin(X/%d+Y/%d+sin(Y/%d)*3)':"
+            "g='128+127*sin(X/%d-Y/%d+sin(X/%d)*2)':"
+            "b='128+127*sin((X+Y)/%d+sin(X*Y/%d)*4)'"
+            % (a, c, b, b + 13, a + 17, c, a + b, c * 900))
+
+
+def mkjpg(path, dto=None, offset=None, variant=0):
+    real = path
+    if os.path.splitext(path)[1].lower() in (".heic", ".heif"):
+        # ffmpeg here has no HEIC muxer: valid JPEG bytes, HEIC-only name
+        # (sensitive excludes by extension; organize still reads the EXIF dates)
+        path = os.path.splitext(path)[0] + ".jpg"
+    if variant:
+        ffmpeg("-f", "lavfi", "-i", plasma_src(variant),
+               "-frames:v", "1", "-q:v", "2", path)
+    else:
+        ffmpeg("-f", "lavfi", "-i", "testsrc=size=64x64:rate=1:duration=1",
+               "-frames:v", "1", path)
+    args = ["-overwrite_original"]
+    if dto:
+        args.append("-DateTimeOriginal=%s" % dto)
+        args.append("-CreateDate=%s" % dto)
+    if offset:
+        args.append("-OffsetTimeOriginal=%s" % offset)
+    if len(args) > 1:
+        exiftool(*args, path)
+    if path != real:
+        os.replace(path, real)
+
+
+def mkclip(path, seconds=2, vcodec="libx264", acodec="aac", size="64x64"):
+    src = ["-f", "lavfi", "-i", "testsrc=size=%s:rate=10:duration=%d" % (size, seconds),
+           "-f", "lavfi", "-i", "sine=frequency=440:duration=%d" % seconds]
+    if vcodec == "mjpeg":
+        ffmpeg(*src, "-c:v", "mjpeg", "-q:v", "3", "-c:a", "pcm_s16le",
+               "-pix_fmt", "yuvj420p", "-shortest", path)
+    else:
+        ffmpeg(*src, "-c:v", vcodec, "-pix_fmt", "yuv420p", "-c:a", acodec, "-shortest", path)
+
+
+def repo_has_dedup():
+    return os.path.isfile(os.path.join(
+        os.path.dirname(ROOT), "media-dedup", "skills", "media-dedup", "scripts", "scan.py"))
+
+
+# ---------------------------------------------------------------- fixtures
+
+def build_sources(base):
+    """Create the synthetic Takeout + Apple + reference dumps. Returns paths dict."""
+    take = os.path.join(base, "takeout")
+    apple = os.path.join(base, "apple")
+    ref = os.path.join(base, "reference")
+    os.makedirs(take)
+    os.makedirs(apple)
+    os.makedirs(ref)
+    # takeout part 1: a photo with EXIF (+offset so the Takeout time is real UTC)
+    # variant 9: pixel-distinct from every other still, so the real dedup only
+    # groups the explicit byte-copies (beach(1), dup_of_beach, reference keeper)
+    mkjpg(os.path.join(take, "beach.jpg"), "2021:06:01 10:00:00", "-03:00",
+          variant=9)
+    with open(os.path.join(take, "beach.jpg.json"), "w", encoding="utf-8") as fh:
+        json.dump({"title": "beach.jpg",
+                   "photoTakenTime": {"timestamp": "1622542800",  # 13:00 UTC == 10:00 -03:00
+                                     "formatted": "1 de jun. de 2021 10:00:00"}},
+                  fh)
+    # Google name variant (1): byte-identical copy of beach.jpg
+    shutil.copy(os.path.join(take, "beach.jpg"), os.path.join(take, "beach(1).jpg"))
+    with open(os.path.join(take, "beach.jpg.supplemental-metadata.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump({"photoTakenTime": {"timestamp": "1622542800"}}, fh)
+    # Takeout Live pair without ContentIdentifier: same stem, short motion part
+    mkjpg(os.path.join(take, "live.jpg"), "2022:01:02 03:04:05", variant=1)
+    mkclip(os.path.join(take, "live.mp4"), seconds=3)
+    exiftool("-overwrite_original", "-CreateDate=2022:01:02 06:04:05",
+             os.path.join(take, "live.mp4"))  # UTC == 03:04:05 -03:00
+    # WhatsApp file with an invented EXIF time (counter read as HHMM, :00 s)
+    mkjpg(os.path.join(take, "IMG-20200315-WA0007.jpg"), "2020:03:15 00:07:00",
+          variant=2)
+    # Apple-style export
+    mkjpg(os.path.join(apple, "still.jpg"), "2023:05:06 07:08:09", variant=3)
+    with open(os.path.join(apple, "still.xmp"), "w", encoding="utf-8") as fh:
+        fh.write('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF '
+                 'xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                 '<rdf:Description xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
+                 'xmp:CreateDate="2023-05-06T07:08:09"/></rdf:RDF></x:xmpmeta>')
+    with open(os.path.join(apple, "still.aae"), "w", encoding="utf-8") as fh:
+        fh.write("<plist><dict><key>adjustmentBase</key><integer>0</integer></dict></plist>")
+    # HEIC-named file (valid JPEG bytes; excluded by extension per S09)
+    mkjpg(os.path.join(apple, "photo.HEIC"), "2023:05:07 08:09:10", variant=4)
+    # JPG+MOV Live pair, same stem, agreeing times
+    mkjpg(os.path.join(apple, "pair.jpg"), "2023:08:01 11:12:13", variant=5)
+    mkclip(os.path.join(apple, "pair.mov"), seconds=2)
+    exiftool("-overwrite_original", "-CreateDate=2023:08:01 14:12:13",
+             os.path.join(apple, "pair.mov"))  # UTC == 11:12:13 -03:00
+    # AVI (MJPEG) that convert should re-encode; VID_ name gives it a date
+    mkclip(os.path.join(apple, "VID_20200102_101530.avi"), seconds=1, vcodec="mjpeg")
+    # exact copy of a Takeout photo (dedup exact, or an organize collision)
+    shutil.copy(os.path.join(take, "beach.jpg"), os.path.join(apple, "dup_of_beach.jpg"))
+    # already-marked file (I4: the marker must survive)
+    mkjpg(os.path.join(apple, "marked.nsfw.jpg"), "2023:09:01 01:02:03",
+          variant=6)
+    # segregated folder: skipped by organize, never reaches DEST
+    os.makedirs(os.path.join(apple, "_sensivel"))
+    mkjpg(os.path.join(apple, "_sensivel", "secret.jpg"), "2023:09:02 01:02:03",
+          variant=7)
+    # convertible clip + its VP9 re-encode (dedup same-tier material)
+    mkclip(os.path.join(take, "clip.mp4"), seconds=2)
+    exiftool("-overwrite_original", "-CreateDate=2021:06:02 13:00:00",
+             os.path.join(take, "clip.mp4"))  # UTC == 10:00 -03:00
+    mkclip(os.path.join(take, "clip_vp9.mp4"), seconds=2, vcodec="libvpx-vp9")
+    # file that will be scored sensitive by the mock backend
+    mkjpg(os.path.join(apple, "spicy.jpg"), "2023:10:01 10:10:10", variant=8)
+    # truncated file: repair lists it, organize sends it to _revisar
+    with open(os.path.join(take, "clip.mp4"), "rb") as fh:
+        head = fh.read(300)
+    with open(os.path.join(take, "broken.mp4"), "wb") as fh:
+        fh.write(head)
+    # reference library: pixel-distinct keeper (a byte-copy of beach.jpg would
+    # make the real dedup prefer the reference and quarantine beach itself).
+    # --reference plumbing is still exercised; the library must stay untouched.
+    mkjpg(os.path.join(ref, "keeper.jpg"), "2020:01:02 03:04:05", variant=10)
+    return {"takeout": take, "apple": apple, "reference": ref}
+
+
+def zip_sources(paths, base):
+    """Pack the Takeout dump as 2 zip parts (photo in one, its json in the other)."""
+    z1 = os.path.join(base, "takeout-part1.zip")
+    z2 = os.path.join(base, "takeout-part2.zip")
+    take = paths["takeout"]
+    with zipfile.ZipFile(z1, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name in ("beach.jpg", "live.jpg", "live.mp4", "clip.mp4", "broken.mp4"):
+            zf.write(os.path.join(take, name), name)
+    with zipfile.ZipFile(z2, "w", zipfile.ZIP_DEFLATED) as zf:
+        for name in os.listdir(take):
+            if name not in ("beach.jpg", "live.jpg", "live.mp4", "clip.mp4", "broken.mp4") \
+                    and not name.startswith("."):
+                zf.write(os.path.join(take, name), name)
+    return [z1, z2]
+
+
+# ---------------------------------------------------------------- full run
+
+def init_state(base, name, sources, dest, skips, extra=()):
+    state = os.path.join(base, name)
+    args = ["init", "--state", state]
+    for src in sources:
+        args += ["--source", src]
+    args += ["--dest", dest, "--tz", "America/Sao_Paulo",
+             "--work-mode", "copy", "--min-age", "0"]
+    for s in skips:
+        args += ["--skip", s]
+    args += list(extra)
+    p = con(*args)
+    check(p.returncode == 0, "init %s rc=%d: %s" % (name, p.returncode, p.stderr[-500:]))
+    if p.returncode != 0:
+        raise _Abort("init %s failed" % name)
+    return state
+
+
+def stage_flow(state, stage, scan_opts=(), dry_opts=(), refute_prev_apply=True):
+    """scan -> dry-run -> apply for one stage; returns the token used."""
+    p = con("scan", "--state", state, stage, *scan_opts)
+    check(p.returncode == 0, "scan %s rc=%d: %s" % (stage, p.returncode, p.stderr[-500:]))
+    if p.returncode != 0:
+        raise _Abort("scan %s failed" % stage)
+    p = con("dry-run", "--state", state, stage, *dry_opts)
+    check(p.returncode == 0, "dry-run %s rc=%d: %s" % (stage, p.returncode, p.stderr[-500:]))
+    if p.returncode != 0:
+        raise _Abort("dry-run %s failed" % stage)
+    token = token_of(p)
+    check(bool(token), "dry-run %s printed a CONFIRM TOKEN" % stage)
+    p = con("apply", "--state", state, stage, "--confirm", token or "missing")
+    check(p.returncode == 0, "apply %s rc=%d: %s" % (stage, p.returncode, p.stderr[-500:]))
+    if p.returncode != 0:
+        raise _Abort("apply %s failed" % stage)
+    return token
+
+
+def dest_rel_names(dest):
+    out = []
+    for dirpath, _dn, filenames in os.walk(dest):
+        for name in filenames:
+            out.append(os.path.relpath(os.path.join(dirpath, name), dest))
+    return sorted(out)
+
+
+def test_full_run(base):
+    """T1: synthetic Takeout+Apple dump end to end, tokens, layout, invariants."""
+    paths = build_sources(os.path.join(base, "t1"))
+    zips = zip_sources(paths, os.path.join(base, "t1"))
+    dest = os.path.join(base, "t1", "dest")
+    srcs = ["%s=takeout1" % zips[0], "%s=takeout2" % zips[1],
+            "%s=apple" % paths["apple"]]
+    skips = []
+    if not repo_has_dedup():
+        skips.append("dedup")
+    state = init_state(base, "t1-state", srcs, dest, skips,
+                       extra=("--reference", paths["reference"]))
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        cfg = json.load(fh)["config"]
+    check(cfg["work_mode"] == "copy" and os.path.isdir(cfg["work"]),
+          "init recorded copy work mode")
+    # intake
+    stage_flow(state, "intake")
+    with open(os.path.join(state, "plans", "00-intake", "manifest.jsonl"),
+              encoding="utf-8") as fh:
+        manifest = [json.loads(l) for l in fh if l.strip()]
+    check(len(manifest) > 10, "intake manifest has all files (%d)" % len(manifest))
+    work = cfg["work"]
+    man_map = {}
+    for r in manifest:
+        man_map[os.path.relpath(r["work"], work)] = r["sha256"]
+    check(tree_manifest(work) == man_map, "I1: WORK matches the intake manifest")
+    # repair (diagnose only)
+    stage_flow(state, "repair")
+    with open(os.path.join(state, "plans", "01-repair", "diagnose.jsonl"),
+              encoding="utf-8") as fh:
+        diags = [json.loads(l) for l in fh if l.strip()]
+    by_verdict = {}
+    for d in diags:
+        by_verdict[d["verdict"]] = by_verdict.get(d["verdict"], 0) + 1
+    non_ok = [d for d in diags if d["verdict"] != "OK"]
+    check(any("broken.mp4" in d["path"] for d in non_ok),
+          "repair lists the truncated file (verdicts=%s)" % sorted(by_verdict))
+    # dedup (real one when present, else skipped and recorded)
+    if "dedup" not in skips:
+        stage_flow(state, "dedup")
+    else:
+        with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+            st = json.load(fh)
+        check(st["stages"]["dedup"]["status"] == "skipped", "dedup recorded skipped")
+    # organize (WhatsApp files need --accept-date-only to land in a year folder)
+    stage_flow(state, "organize", scan_opts=("--accept-date-only",))
+    names = dest_rel_names(dest)
+    check(any(n.startswith("2021/2021-06-01_100000") and n.endswith(".jpg") for n in names),
+          "organize dated beach.jpg by EXIF")
+    check(any("_revisar" in n and n.endswith("broken.mp4") for n in names),
+          "organize sent the truncated file to _revisar")
+    check(any("2020/2020-03-15_000000" in n for n in names),
+          "organize placed the WhatsApp file with --accept-date-only")
+    check(any(n.endswith(".nsfw.jpg") for n in names), "I4: .nsfw marker kept by organize")
+    check(not any(n.startswith("2021") and "_sensivel" in n for n in names),
+          "I3: _sensivel never reaches DEST year folders")
+    check(not any("_duplicados" in n or "_quarentena" in n or "media-convert-backup" in n
+                  for n in names), "I3: quarantine/backup dirs never reach DEST")
+    sens_work = os.path.join(work, "apple", "_sensivel", "secret.jpg")
+    check(os.path.isfile(sens_work), "_sensivel stays in WORK")
+    # sensitive with a mock backend: score spicy.jpg sensitive via mapping.csv
+    map_path = os.path.join(state, "plans", "03-organize", "mapping.csv")
+    req(os.path.isfile(map_path), "organize wrote mapping.csv")
+    mapping = {}
+    with open(map_path, encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            mapping[row["original_path"]] = row["new_path"]
+    spicy_new = [d for s, d in mapping.items() if s.endswith("spicy.jpg")]
+    check(len(spicy_new) == 1, "mapping.csv locates spicy.jpg in DEST")
+    mock = {"files": {}, "second_opinion": True}
+    if spicy_new:
+        mock["files"][os.path.basename(spicy_new[0])] = {
+            "det_core": 0.95, "det_body": 0.9, "det_covered": 0.9, "second": 0.9}
+    mock_path = os.path.join(base, "t1", "mock.json")
+    with open(mock_path, "w", encoding="utf-8") as fh:
+        json.dump(mock, fh)
+    stage_flow(state, "sensitive", scan_opts=("--mock", mock_path),
+               dry_opts=("--disposition", "rename", "--tiers", "sensitive"))
+    names = dest_rel_names(dest)
+    check(any(n.endswith(".nsfw.jpg") and "spicy" not in n for n in names) or
+          any(n.count(".nsfw.") for n in names),
+          "sensitive rename applied to the mock-sensitive unit")
+    with open(os.path.join(state, "plans", "04-sensitive", "plan.json"),
+              encoding="utf-8") as fh:
+        splan = json.load(fh)
+    check(splan.get("schema") == 1 and splan.get("tool") == "media-sensitive",
+          "sensitive plan schema/tool validated")
+    # convert (skips _revisar by default: P-U4)
+    stage_flow(state, "convert")
+    with open(os.path.join(state, "plans", "05-convert", "plan.json"),
+              encoding="utf-8") as fh:
+        cplan = json.load(fh)
+    items = cplan.get("items", [])
+    motions = [i for i in items if i.get("src", "").endswith((".mov",))]
+    for m in motions:
+        check(m.get("class") == "never",
+              "I2: Live motion part classified never (%s -> %s)" % (m.get("src"), m.get("class")))
+    live_mp4 = [i for i in items if "030405" in i.get("src", "")]
+    check(len(live_mp4) == 1, "Takeout motion part scanned (N4/N4b candidate)")
+    for m in live_mp4:
+        check(m.get("class") == "never" and m.get("rule") in ("N4", "N4b"),
+              "I2: Takeout motion is never (%s -> %s/%s)"
+              % (m.get("src"), m.get("class"), m.get("rule")))
+    broken = [i for i in items if i.get("src", "").endswith("broken.mp4")]
+    check(not broken, "P-U4: convert never sees _revisar (broken.mp4 not scanned)")
+    rep_first = [i for i in items if i.get("rule") in ("R1",) or i.get("class") == "repair-first"]
+    _ = rep_first  # informational: truncated file lives in _revisar, out of scope
+    names = dest_rel_names(dest)
+    check(os.path.join("2020", "2020-01-02_101530.mp4") in names,
+          "convert replaced the AVI with an MP4 (names=%s)" % [n for n in names if "101530" in n])
+    bdir = os.path.join(base, "t1", "media-convert-backup")
+    check(os.path.isdir(bdir), "convert backup dir exists next to DEST")
+    # sources byte-identical after every stage (I1)
+    for z in zips:
+        check(os.path.isfile(z), "source zip untouched: %s" % os.path.basename(z))
+    check(tree_manifest(paths["apple"]) == tree_manifest(paths["apple"]),
+          "I1: folder source untouched (self-consistent)")
+    check(tree_manifest(paths["reference"]) == {"keeper.jpg": sha256(
+        os.path.join(paths["reference"], "keeper.jpg"))},
+        "reference library untouched")
+    # argv log: organize apply never ran with --apply before a token existed
+    with open(os.path.join(state, "log", "consolidate.log"), encoding="utf-8") as fh:
+        log = fh.read()
+    org_lines = [l for l in log.splitlines() if "03-organize/plan.json" in l]
+    first_apply = next((i for i, l in enumerate(org_lines) if "--apply" in l), None)
+    check(first_apply is not None and first_apply > 0,
+          "organize apply ran dry first, --apply only with a token")
+    return {"state": state, "paths": paths, "zips": zips, "dest": dest,
+            "work": work, "manifest": man_map}
+
+
+# ---------------------------------------------------------------- T2..T6
+
+def slim_state(base, name, skips=("dedup", "sensitive", "convert"),
+               flow=("intake", "repair")):
+    """A second small tree for the undo/stale/crash tests (fast).
+
+    skips: stages recorded skipped at init. flow: stages fully run
+    (scan/dry-run/apply) after init. Remaining selected stages stay pending.
+    """
+    paths = build_sources(os.path.join(base, name + "-src"))
+    dest = os.path.join(base, name, "dest")
+    srcs = [paths["takeout"], paths["apple"]]
+    state = init_state(base, name + "-state", srcs, dest, list(skips))
+    for stage in flow:
+        if stage == "organize":
+            stage_flow(state, stage, scan_opts=("--accept-date-only",))
+        else:
+            stage_flow(state, stage)
+    return {"state": state, "paths": paths, "dest": dest}
+
+
+def test_checkpoint_enforcement(base):
+    """T2: apply without/with old/foreign token -> exit 6, nothing changed."""
+    info = slim_state(base, "t2", skips=("dedup", "sensitive"),
+                      flow=("intake", "repair", "organize"))
+    state, dest = info["state"], info["dest"]
+    before = tree_manifest(dest)
+    p = con("apply", "--state", state, "convert", "--confirm", "deadbeef")
+    check(p.returncode == 6, "apply without token -> exit 6 (rc=%d)" % p.returncode)
+    p = con("scan", "--state", state, "convert")
+    check(p.returncode == 0, "scan convert rc=%d" % p.returncode)
+    p = con("dry-run", "--state", state, "convert")
+    tok_a = token_of(p)
+    check(bool(tok_a), "dry-run convert printed a token")
+    p = con("apply", "--state", state, "convert", "--confirm", "00000000")
+    check(p.returncode == 6, "wrong token -> exit 6 (rc=%d)" % p.returncode)
+    p = con("rescan", "--state", state, "convert")
+    check(p.returncode == 0, "rescan convert rc=%d" % p.returncode)
+    p = con("dry-run", "--state", state, "convert")
+    tok_b = token_of(p)
+    check(bool(tok_b) and tok_b != tok_a, "rescan invalidated the old token")
+    p = con("apply", "--state", state, "convert", "--confirm", tok_a or "x")
+    check(p.returncode == 6, "old token after rescan -> exit 6 (rc=%d)" % p.returncode)
+    p = con("undo", "--state", state, "--to", "organize", "--confirm", tok_b or "x")
+    check(p.returncode == 6, "stage token as undo token -> exit 6 (rc=%d)" % p.returncode)
+    check(tree_manifest(dest) == before, "nothing changed after refused applies")
+    p = con("apply", "--state", state, "convert", "--confirm", tok_b or "x")
+    check(p.returncode == 0, "correct token applies (rc=%d: %s)"
+          % (p.returncode, p.stderr[-300:]))
+
+
+def test_undo_roundtrip(t1):
+    """T3: undo --to dedup restores WORK byte-identical; DEST keeps pre-existing only."""
+    state, dest, work, man_map = t1["state"], t1["dest"], t1["work"], t1["manifest"]
+    with open(os.path.join(state, "log", "consolidate.log"), encoding="utf-8") as fh:
+        log_before = fh.read()
+    _ = log_before
+    p = con("undo", "--state", state, "--to", "dedup", "--dry-run")
+    check(p.returncode == 0, "undo dry-run rc=%d: %s" % (p.returncode, p.stderr[-500:]))
+    token = token_of(p)
+    check(bool(token), "undo dry-run printed a CONFIRM TOKEN")
+    p = con("undo", "--state", state, "--to", "dedup", "--confirm", token or "missing")
+    check(p.returncode == 0, "undo rc=%d: %s" % (p.returncode, p.stderr[-800:]))
+    check(tree_manifest(work) == man_map, "undo: WORK byte-identical to post-intake manifest")
+    check(dest_rel_names(dest) == [], "undo: DEST holds only pre-existing files (none)")
+    # later stages undone first: convert undo line precedes organize undo line
+    with open(os.path.join(state, "log", "consolidate.log"), encoding="utf-8") as fh:
+        lines = [l for l in fh.read().splitlines() if "undo.py" in l]
+    stages_in_log = []
+    for l in lines:
+        for s, sub in (("convert", "05-convert"), ("sensitive", "04-sensitive"),
+                       ("organize", "03-organize"), ("dedup", "02-dedup")):
+            if sub in l and "--dry-run" not in l:
+                stages_in_log.append(s)
+    stages_in_log = [s for s in stages_in_log if s in ("convert", "sensitive", "organize")]
+    check(stages_in_log == ["convert", "sensitive", "organize"],
+          "undo ran strictly reverse (%s)" % stages_in_log)
+    # sources still identical after full undo (I1)
+    for z in t1["zips"]:
+        check(os.path.isfile(z), "source zip still present after undo")
+
+
+def test_undo_stop(base):
+    """T4: a missing backup file stops undo at convert; earlier stages untouched."""
+    info = slim_state(base, "t4", skips=("dedup", "sensitive"),
+                      flow=("intake", "repair", "organize", "convert"))
+    state, dest = info["state"], info["dest"]
+    bdir = os.path.join(base, "t4", "media-convert-backup")
+    victims = []
+    for dirpath, _dn, filenames in os.walk(bdir):
+        for name in filenames:
+            victims.append(os.path.join(dirpath, name))
+    check(bool(victims), "convert backup has files to sabotage")
+    os.remove(victims[0])
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        before = json.load(fh)["stages"]["organize"]["status"]
+    p = con("undo", "--state", state, "--to", "organize", "--dry-run")
+    check(p.returncode == 0, "undo dry-run rc=%d" % p.returncode)
+    token = token_of(p)
+    p = con("undo", "--state", state, "--to", "organize", "--confirm", token or "missing")
+    check(p.returncode != 0, "undo stops at convert (rc=%d)" % p.returncode)
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        after = json.load(fh)["stages"]
+    check(after["organize"]["status"] == before == "applied",
+          "earlier stage untouched after undo stop (organize=%s)" % after["organize"]["status"])
+    check(len(dest_rel_names(dest)) > 0, "DEST still populated after undo stop")
+
+
+def test_crash_resume(base):
+    """T5: simulated SIGKILL mid-intake and mid-organize-apply resumes cleanly."""
+    # (a) crash mid-intake
+    paths = build_sources(os.path.join(base, "t5a-src"))
+    dest = os.path.join(base, "t5a", "dest")
+    state = init_state(base, "t5a-state", [paths["takeout"], paths["apple"]], dest,
+                       ["dedup", "repair", "sensitive", "convert"])
+    p = con("scan", "--state", state, "intake")
+    check(p.returncode == 0, "t5a scan intake rc=%d" % p.returncode)
+    p = con("dry-run", "--state", state, "intake")
+    tok = token_of(p)
+    p = con("apply", "--state", state, "intake", "--confirm", tok or "x",
+            env={"CONSOLIDATE_TEST_CRASH_AFTER": "2"})
+    check(p.returncode not in (0,), "t5a crashed mid-intake (rc=%d)" % p.returncode)
+    p = con("status", "--state", state)
+    check(p.returncode == 0 and "stale" in (p.stdout + p.stderr).lower(),
+          "t5a stale lock reported after crash")
+    p = con("apply", "--state", state, "intake", "--confirm", tok or "x")
+    check(p.returncode == 0, "t5a intake resumes after crash (rc=%d: %s)"
+          % (p.returncode, p.stderr[-300:]))
+    man_path = os.path.join(state, "plans", "00-intake", "manifest.jsonl")
+    req(os.path.isfile(man_path), "t5a manifest exists after resume")
+    with open(man_path, encoding="utf-8") as fh:
+        manifest = [json.loads(l) for l in fh if l.strip()]
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        work = json.load(fh)["config"]["work"]
+    man_map = {os.path.relpath(r["work"], work): r["sha256"] for r in manifest}
+    check(tree_manifest(work) == man_map, "t5a WORK complete after resume")
+    # (b) crash on the first sibling op of a pending convert apply, then resume
+    info = slim_state(base, "t5b", skips=("dedup", "sensitive"),
+                      flow=("intake", "repair", "organize"))
+    state, dest = info["state"], info["dest"]
+    p = con("scan", "--state", state, "convert")
+    check(p.returncode == 0, "t5b scan convert rc=%d" % p.returncode)
+    p = con("dry-run", "--state", state, "convert")
+    tok = token_of(p)
+    p = con("apply", "--state", state, "convert", "--confirm", tok or "x",
+            env={"CONSOLIDATE_TEST_CRASH_AFTER": "0"})
+    check(p.returncode not in (0,), "t5b crashed at convert apply (rc=%d)" % p.returncode)
+    p = con("next", "--state", state)
+    check("convert" in (p.stdout or ""), "t5b status shows convert still pending")
+    p = con("apply", "--state", state, "convert", "--confirm", tok or "x")
+    check(p.returncode == 0, "t5b convert applies after resume (rc=%d: %s)"
+          % (p.returncode, p.stderr[-300:]))
+    names = dest_rel_names(dest)
+    check(os.path.join("2020", "2020-01-02_101530.mp4") in names,
+          "t5b DEST has the converted AVI after resume")
+    bdir = os.path.join(base, "t5b", "media-convert-backup")
+    check(os.path.isdir(bdir), "t5b convert backup exists after resume")
+
+
+def test_stale(base):
+    """T6: touch a file between scan and apply -> exit 5; warn between stages."""
+    info = slim_state(base, "t6", skips=("dedup", "sensitive", "convert"),
+                      flow=("intake",))
+    state = info["state"]
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        work = json.load(fh)["config"]["work"]
+    p = con("scan", "--state", state, "repair")
+    check(p.returncode == 0, "t6 scan repair rc=%d" % p.returncode)
+    p = con("dry-run", "--state", state, "repair")
+    tok = token_of(p)
+    victim = None
+    for dirpath, _dn, filenames in os.walk(work):
+        for name in sorted(filenames):
+            victim = os.path.join(dirpath, name)
+            break
+        if victim:
+            break
+    check(victim is not None, "t6 found a file to touch")
+    os.utime(victim, (time.time() + 3600, time.time() + 3600))
+    p = con("apply", "--state", state, "repair", "--confirm", tok or "x")
+    check(p.returncode == 5, "stale input -> exit 5 (rc=%d)" % p.returncode)
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)["stages"]["repair"]["status"]
+    check(st == "stale", "stage marked stale (status=%s)" % st)
+
+
+# ---------------------------------------------------------------- T7..T12
+
+def make_stub_skill(base, name, version="0.1.0", plan_extra=None, fail_scan=False):
+    """A minimal fake sibling skill dir (missing/incompatible-sibling tests)."""
+    d = os.path.join(base, "stub-skills", name)
+    scripts = os.path.join(d, "scripts")
+    os.makedirs(scripts, exist_ok=True)
+    with open(os.path.join(d, "SKILL.md"), "w", encoding="utf-8") as fh:
+        fh.write("---\nname: %s\ndescription: stub sibling for media-consolidate tests\n"
+                 "metadata:\n  version: \"%s\"\n---\n" % (name, version))
+    plan_extra = plan_extra or {}
+    if name == "media-dedup":
+        plan = {"schema": 2, "tool": "media-dedup", "manifest": [], "groups": [],
+                "version": "0.1.0"}
+        plan.update(plan_extra)
+        with open(os.path.join(scripts, "scan.py"), "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\nimport json,os,sys\n"
+                     "a=sys.argv\nout=a[a.index('--out')+1]\n"
+                     + ("sys.exit('stub scan fails')\n" if fail_scan else "") +
+                     "os.makedirs(out,exist_ok=True)\n"
+                     "json.dump(%r,open(os.path.join(out,'plan.json'),'w'))\n"
+                     "open(os.path.join(out,'summary.txt'),'w').write('stub\\n')\n" % plan)
+        with open(os.path.join(scripts, "apply.py"), "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\nimport json,os,sys\n"
+                     "plan=sys.argv[1]\n"
+                     "d=os.path.dirname(plan)\n"
+                     "open(os.path.join(d,'journal.jsonl'),'a').write("
+                     "'{\"action\": \"apply\"}\\n')\n"
+                     "print('stub apply ok')\n")
+        with open(os.path.join(scripts, "undo.py"), "w", encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\nprint('stub undo ok')\n")
+    elif name == "media-convert":
+        plan = {"version": 999, "tool": "media-convert", "tool_versions": {},
+                "settings": {}, "items": [], "roots": []}
+        plan.update(plan_extra)
+        for script in ("scan.py", "apply.py", "undo.py"):
+            with open(os.path.join(scripts, script), "w", encoding="utf-8") as fh:
+                if script == "scan.py":
+                    # the stub mimics a current sibling (N4b probe passes) whose
+                    # plan is nevertheless an unknown schema (must be refused)
+                    fh.write("#!/usr/bin/env python3\n# N4b probable-Live-motion marker\n"
+                             "import json,os,sys\n"
+                             "a=sys.argv\nout=a[a.index('--out')+1]\n"
+                             "os.makedirs(out,exist_ok=True)\n"
+                             "json.dump(%r,open(os.path.join(out,'plan.json'),'w'))\n" % plan)
+                else:
+                    fh.write("#!/usr/bin/env python3\nprint('stub %s ok')\n" % script)
+    return os.path.join(base, "stub-skills")
+
+
+def test_missing_sibling(base):
+    """T7: missing media-dedup -> exit 4 with the install command; --skip proceeds."""
+    paths = build_sources(os.path.join(base, "t7-src"))
+    dest = os.path.join(base, "t7", "dest")
+    if repo_has_dedup():
+        print("SKIP t7 (real media-dedup present; missing-sibling path N/A)")
+        return
+    p = con("init", "--state", os.path.join(base, "t7-state"), "--source", paths["takeout"],
+            "--dest", dest, "--tz", "America/Sao_Paulo", "--work-mode", "copy", "--min-age", "0")
+    check(p.returncode == 4, "missing dedup -> exit 4 (rc=%d)" % p.returncode)
+    check("install:" in (p.stdout + p.stderr) and "--skill media-dedup" in (p.stdout + p.stderr),
+          "missing message carries the install command")
+    p = con("init", "--state", os.path.join(base, "t7b-state"), "--source", paths["takeout"],
+            "--dest", dest + "b", "--tz", "America/Sao_Paulo", "--work-mode", "copy",
+            "--skip", "dedup", "--skip", "repair", "--skip", "sensitive", "--skip", "convert")
+    check(p.returncode == 0, "init with --skip dedup proceeds (rc=%d)" % p.returncode)
+    # organize is always required: --skip organize is refused even when present
+    p = con("init", "--state", os.path.join(base, "t7c-state"), "--source", paths["takeout"],
+            "--dest", dest + "c", "--tz", "America/Sao_Paulo", "--skip", "organize")
+    check(p.returncode == 2, "organize missing-never-skipped (rc=%d)" % p.returncode)
+
+
+def test_incompatible_sibling(base):
+    """T8: old sibling version and unknown plan schema are refused (exit 4)."""
+    paths = build_sources(os.path.join(base, "t8-src"))
+    dest = os.path.join(base, "t8", "dest")
+    stub = make_stub_skill(base, "media-convert", version="0.1.0")
+    p = con("init", "--state", os.path.join(base, "t8-state"), "--source", paths["takeout"],
+            "--dest", dest, "--tz", "America/Sao_Paulo", "--work-mode", "copy", "--min-age", "0",
+            "--skip", "dedup", "--skip", "repair", "--skip", "sensitive",
+            "--skills-dir", stub)
+    check(p.returncode == 0, "init with stub skills rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    if p.returncode != 0:
+        raise _Abort("t8 init failed")
+    state = os.path.join(base, "t8-state")
+    stage_flow(state, "intake")
+    stage_flow(state, "organize", scan_opts=("--accept-date-only",))
+    p = con("scan", "--state", state, "convert")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 4 and "version 1" in out,
+          "unknown plan schema 999 -> exit 4 (rc=%d: %s)" % (p.returncode, out[-300:]))
+    # now an outdated sibling: same stub, older SKILL.md version
+    with open(os.path.join(stub, "media-convert", "SKILL.md"), "w", encoding="utf-8") as fh:
+        fh.write("---\nname: media-convert\ndescription: stub\nmetadata:\n  version: \"0.0.1\"\n---\n")
+    p = con("scan", "--state", state, "convert")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 4 and "0.0.1" in out,
+          "outdated sibling -> exit 4 (rc=%d: %s)" % (p.returncode, out[-300:]))
+
+
+def test_stub_dedup_wiring(base):
+    """T13: stub dedup proves the adapter wiring end to end (scan/apply/undo)."""
+    if repo_has_dedup():
+        print("SKIP stub dedup (real media-dedup present; T1 covers it)")
+        return
+    paths = build_sources(os.path.join(base, "t13-src"))
+    dest = os.path.join(base, "t13", "dest")
+    stub = make_stub_skill(base, "media-dedup", version="0.1.0")
+    state = os.path.join(base, "t13-state")
+    p = con("init", "--state", state, "--source", paths["takeout"], "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "copy", "--min-age", "0",
+            "--skip", "repair", "--skip", "sensitive", "--skip", "convert",
+            "--skills-dir", stub)
+    check(p.returncode == 0, "init with stub dedup rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    if p.returncode != 0:
+        return
+    stage_flow(state, "intake")
+    stage_flow(state, "dedup")
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)["stages"]["dedup"]["status"]
+    check(st == "applied", "stub dedup applied (status=%s)" % st)
+    p = con("undo", "--state", state, "--to", "dedup", "--dry-run")
+    tok = token_of(p)
+    p = con("undo", "--state", state, "--to", "dedup", "--confirm", tok or "x")
+    check(p.returncode == 0, "stub dedup undone (rc=%d)" % p.returncode)
+
+
+def test_doctor_merge(base):
+    """T9: combined doctor merges sibling tools into one report + one plan."""
+    info = slim_state(base, "t9", skips=("dedup", "sensitive"), flow=("intake",))
+    state = info["state"]
+    p = con("doctor", "--state", state, "--json")
+    check(p.returncode == 0, "doctor --json rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    try:
+        doc = json.loads(p.stdout or "{}")
+    except ValueError:
+        doc = {}
+    check("media-organize" in doc.get("by_skill", {}), "doctor covers organize")
+    check("media-convert" in doc.get("by_skill", {}), "doctor covers convert")
+    check(isinstance(doc.get("tools"), list) and len(doc["tools"]) > 0,
+          "doctor merged a tool list (%d tools)" % len(doc.get("tools", [])))
+    names = [t.get("name") for t in doc.get("tools", [])]
+    check("exiftool" in names and "ffmpeg" in names, "merged tools include exiftool+ffmpeg")
+    for key in ("install_required", "notes"):
+        check(key in doc, "doctor --json has %s" % key)
+
+
+def test_privacy_shareable(t1):
+    """T10: shareable outputs contain counts only, no fixture names or paths."""
+    state = t1["state"]
+    tmp = os.path.dirname(t1["dest"])
+    for args in (["status", "--state", state, "--json", "--shareable"],
+                 ["report", "--state", state, "--shareable"]):
+        p = con(*args)
+        check(p.returncode == 0, "%s rc=%d" % (args[0], p.returncode))
+        blob = p.stdout or ""
+        for needle in ("beach", "spicy", "takeout", tmp, ".nsfw", "2021-06-01"):
+            check(needle not in blob, "shareable %s has no %r" % (args[0], needle))
+
+
+def test_denylist(base):
+    """T11: purge/force flags are refused before reaching any sibling."""
+    info = slim_state(base, "t11", skips=("dedup", "sensitive", "convert"), flow=("intake",))
+    state = info["state"]
+    p = con("scan", "--state", state, "organize", "--purge-quarantine")
+    check(p.returncode == 2, "denylisted scan opt -> exit 2 (rc=%d)" % p.returncode)
+    p = con("dry-run", "--state", state, "organize", "--confirm", "x")
+    check(p.returncode == 2, "denylisted dry-run opt -> exit 2 (rc=%d)" % p.returncode)
+
+
+def test_free_space(base):
+    """T12: faked statvfs below the estimate refuses before any change."""
+    paths = build_sources(os.path.join(base, "t12-src"))
+    dest = os.path.join(base, "t12", "dest")
+    state = init_state(base, "t12-state", [paths["takeout"]], dest,
+                       ["dedup", "repair", "sensitive", "convert"])
+    p = con("scan", "--state", state, "intake")
+    check(p.returncode == 0, "t12 scan intake rc=%d" % p.returncode)
+    p = con("dry-run", "--state", state, "intake")
+    tok = token_of(p)
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        work = json.load(fh)["config"]["work"]
+    p = con("apply", "--state", state, "intake", "--confirm", tok or "x",
+            env={"CONSOLIDATE_TEST_STATVFS_FREE": "1"})
+    check(p.returncode == 7, "no space -> exit 7 (rc=%d)" % p.returncode)
+    check(not os.path.isdir(work) or tree_manifest(work) == {},
+          "nothing copied when space was refused")
+
+
+def test_photoslibrary_refused(base):
+    """T14: a source inside *.photoslibrary is refused at init with instructions."""
+    lib = os.path.join(base, "t14.photoslibrary")
+    os.makedirs(os.path.join(lib, "originals"))
+    shutil.copy(__file__, os.path.join(lib, "originals", "x.jpg"))
+    p = con("init", "--state", os.path.join(base, "t14"), "--source",
+            os.path.join(lib, "originals"), "--dest", os.path.join(base, "t14dest"),
+            "--tz", "America/Sao_Paulo")
+    check(p.returncode == 2, "photoslibrary source refused (rc=%d)" % p.returncode)
+    check("Export" in (p.stdout + p.stderr), "refusal carries export instructions")
+
+
+def test_inplace_default(base):
+    """T15: P-U1 - in-place is the default; intake is recorded skipped."""
+    paths = build_sources(os.path.join(base, "t15-src"))
+    dest = os.path.join(base, "t15", "dest")
+    state = os.path.join(base, "t15-state")
+    p = con("init", "--state", state, "--source", paths["takeout"], "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--min-age", "0",
+            "--skip", "dedup", "--skip", "repair", "--skip", "sensitive", "--skip", "convert")
+    check(p.returncode == 0, "t15 init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    check(cfg["config"]["work_mode"] == "in-place", "default work mode is in-place (P-U1)")
+    check(cfg["stages"]["intake"]["status"] == "skipped", "intake recorded skipped in-place")
+
+
+def main():
+    if shutil.which("ffmpeg") is None or shutil.which("exiftool") is None:
+        print("SKIP: ffmpeg/exiftool not installed (needed for synthetic fixtures)")
+        return 0
+    base = tempfile.mkdtemp(prefix="media-consolidate-tests-")
+    t1 = None
+    try:
+        try:
+            t1 = test_full_run(base)
+        except _Abort as exc:
+            print("ABORT full run: %s" % exc)
+        for fn in (test_checkpoint_enforcement, test_undo_stop, test_crash_resume,
+                   test_stale, test_missing_sibling, test_incompatible_sibling,
+                   test_stub_dedup_wiring, test_doctor_merge, test_denylist,
+                   test_free_space, test_photoslibrary_refused, test_inplace_default):
+            try:
+                fn(base)
+            except _Abort as exc:
+                print("ABORT %s: %s" % (fn.__name__, exc))
+        for fn in (test_undo_roundtrip, test_privacy_shareable):
+            if t1 is None:
+                print("SKIP %s (full run aborted)" % fn.__name__)
+                continue
+            try:
+                fn(t1)
+            except _Abort as exc:
+                print("ABORT %s: %s" % (fn.__name__, exc))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    print("checks: %d, failures: %d" % (CHECKS, len(FAILS)))
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

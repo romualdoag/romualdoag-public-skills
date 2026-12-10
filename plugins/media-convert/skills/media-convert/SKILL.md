@@ -16,7 +16,7 @@ Status: scan (C02) + apply/undo (C03) + quality report (C04). Every converted it
 check. Below the provisional thresholds the item is still applied and the warning is listed in the apply summary,
 `quality.csv` and the journal (D4). `--quality-sample N` is opt-in. See `references/quality.md`.
 
-Pipeline position: `media-repair -> media-organize -> media-dedup -> media-sensitive -> media-convert`
+Pipeline position: `media-repair -> media-dedup -> media-organize -> media-sensitive -> media-convert`
 (convert runs last; a changed extension keeps the stem: `X.AVI` -> `X.mp4`).
 
 ## Golden rules

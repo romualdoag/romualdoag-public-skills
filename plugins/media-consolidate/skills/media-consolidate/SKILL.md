@@ -1,0 +1,114 @@
+---
+name: media-consolidate
+description: Consolidate several photo/video dumps (Google Takeout, Apple Photos exports, old backups, phone dumps) into one deduplicated, correctly dated library by running the sibling skills in a fixed order with a user checkpoint before every stage. Use when the user wants to merge or consolidate libraries. Plan, dry-run token, apply, full reverse undo; never deletes.
+license: MIT
+compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; Windows via WSL.
+metadata:
+  author: romualdoag
+  version: "0.1.0"
+  repository: https://github.com/romualdoag/romualdoag-public-skills
+---
+
+# Media consolidate (scan, dry-run, apply, undo)
+
+One entry point that turns several photo/video dumps into one library
+`DEST/YYYY/YYYY-MM-DD_HHMMSS.ext`, by running the sibling skills in a fixed
+order with a user checkpoint between every stage.
+
+```
+0 intake  ->  1 repair (diagnose)  ->  2 dedup  ->  3 organize  ->
+4 sensitive  ->  5 convert
+```
+
+`media-consolidate` is a **thin state machine**: it has **no media logic of
+its own** - no hashing for similarity, no date reading, no decoding, no
+classification, no conversion. Every media decision is made by a sibling
+script called through `subprocess` (argument list, never `shell=True`). It
+**never auto-applies** (each mutation needs the confirmation token that only
+the stage's own dry-run prints), **never deletes** user media, and the only
+files it writes itself are its state folder plus, in copy mode, the verified
+copies of the sources.
+
+Stage contracts, fingerprints, undo order and the test plan live in the repo:
+`plugins/media-consolidate/SPEC.md`, `plan/DECISIONS.md` (user decisions,
+do not re-ask). Per-stage details: [references/stages.md](references/stages.md).
+
+## Golden rules
+
+1. **Sources are read-only** (copy mode) or a disposable copy the user
+   confirmed (in-place mode, the default per user decision P-U1). Stages only
+   ever touch the work area, `STATE` and `DEST`.
+2. **Work directly on the given folders by default** (`--work-mode in-place`;
+   P-U1). `--work-mode copy` first makes SHA-256-verified copies into
+   `WORK/`; the sources are then never touched again.
+3. **Plan -> dry-run -> explicit yes -> apply.** Silence, an unsure answer,
+   or a yes given before the dry-run was shown is not a yes. The token is the
+   first 8 hex of SHA-256(plan bytes + dry-run bytes + stage name).
+4. **Never invent data.** Uncertain files go to a review list for the user.
+5. **Undo is strictly reverse**: convert -> sensitive -> organize -> dedup,
+   and it stops at the first refused stage.
+6. **Refuse `*.photoslibrary`** anywhere (source, reference, work, dest) with
+   the export instructions; refuse stale plans, changed inputs (exit 5) and
+   token mismatches (exit 6) instead of guessing.
+7. Combined doctor first: one report, one install plan, one yes - except the
+   sensitive models/venv, which need their own consent at that stage (P-U3).
+
+## Workflow (ask in pt-BR, one question at a time)
+
+1. **Sources**: which folders / Takeout zips / Apple exports; label each.
+   Refuse `*.photoslibrary` with the export instructions.
+2. **Destination**: new folder or an existing library (existing becomes a
+   dedup `--reference`; it never loses a file). Same disk as the work area?
+3. **State folder + work area** (default `<dest disk>/media-work/`), and work
+   mode (in-place default; copy if the folders are the only copy).
+4. **Time zone** for UTC sources (default the computer's).
+5. **Extra reference folders** (curated libraries that must never lose a file).
+6. **Backup**: is there another copy of the sources? (Asked once.)
+7. **Stages**: all (default) or which to skip (organize cannot be skipped;
+   convert skips `_revisar/` until dates are resolved, P-U4).
+8. **Doctor**: `consolidate.py doctor --state STATE` - one combined report
+   plus install plan, one yes (`--install --yes`).
+9. Then per stage, in order:
+
+```bash
+consolidate.py init --state STATE --source PATH[=LABEL] ... --dest DEST --tz TZ \
+  [--work DIR] [--work-mode copy|in-place] [--reference DIR ...] \
+  [--min-age MIN] [--skip STAGE ...] [--skills-dir DIR ...]
+consolidate.py doctor --state STATE [--json]   # merge sibling doctors, ask once
+consolidate.py status --state STATE            # stages, next action
+consolidate.py next --state STATE
+consolidate.py scan --state STATE STAGE [stage options]
+# show the sibling report (report.html / review.csv); ask the stage questions
+consolidate.py dry-run --state STATE STAGE [stage options]  # prints CONFIRM TOKEN
+# ASK "Apply now?" - only an explicit yes counts
+consolidate.py apply --state STATE STAGE --confirm TOKEN
+consolidate.py report --state STATE            # final counts, journals, cleanup hints
+```
+
+Stage questions: intake - copy into the work area? repair - N files look
+broken: repair now (playbook per file) or continue as-is? dedup - walk a
+sample of groups in `report.html`; keepers OK? any folder as reference?
+organize - review list -> `recover_dates.py` -> approve dates (overrides) ->
+re-scan -> apply? sensitive - model download consent (AGPL disclosed),
+disposition (rename pre-selected), tiers. convert - accept the recorded
+defaults (replace, AAC, keep interlaced, warn on low quality)?
+
+10. **Final report**: counts per stage, where journals are, what can be
+    undone, what the user may delete by hand later (`WORK`, `_duplicados`,
+    `media-convert-backup`) - and that nothing was deleted.
+
+## Reference
+
+```bash
+consolidate.py skip --state STATE STAGE --reason TEXT
+consolidate.py rescan --state STATE STAGE
+consolidate.py undo --state STATE --to STAGE [--dry-run | --confirm TOKEN]
+consolidate.py report --state STATE [--shareable]
+consolidate.py status --state STATE [--json] [--shareable]  # shareable: counts only
+bash scripts/check_prereqs.sh --json   # this skill needs python3 only
+```
+
+Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibling partial refusal,
+4 missing/incompatible sibling, 5 stale, 6 token mismatch / missing approval,
+7 not enough space, 8 locked. The plugin-layout discovery (Claude Code
+marketplace cache) is UNVERIFIED - `--skills-dir` is the documented fallback.
