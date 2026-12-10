@@ -60,6 +60,33 @@ def item_state(records):
     return st
 
 
+def latest_convert_records(plan_dir):
+    """The last 'convert' record of every item that reached the quality stage (done or rejected), in journal order."""
+    last = {}
+    for r in read_journal(plan_dir):
+        if r.get("op") == "convert" and r.get("status") in ("done", "rejected"):
+            last[r["id"]] = r
+    return list(last.values())
+
+
+QUALITY_COLS = ["frames", "sampled_segments", "ssim_mean", "ssim_min", "ssim_p1", "psnr_y_mean", "psnr_y_min", "psnr_y_p1",
+                "vmaf", "vmaf_mean", "vmaf_hmean", "vmaf_min", "vmaf_p1", "remux_bit_exact", "error"]
+
+
+def write_quality_csv(plan_dir):
+    """quality.csv: one row per item that was measured (rebuilt from the journal, so resumed runs stay complete)."""
+    rows = [r for r in latest_convert_records(plan_dir) if r.get("verdicts")]
+    with open(os.path.join(plan_dir, "quality.csv"), "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["id", "src", "class", "status", "quality"] + QUALITY_COLS + ["messages"])
+        for r in rows:
+            m = r.get("metrics") or {}
+            msgs = [x for x in (r.get("warnings") or []) if x.startswith("quality")] + \
+                [x for x in (r.get("failures") or []) if x.startswith("quality")]
+            w.writerow([r["id"], r["src"], r.get("class", ""), r["status"], r["verdicts"].get("quality", "")] +
+                       [m.get(c, "") for c in QUALITY_COLS] + [" | ".join(msgs)])
+
+
 def write_mapping(plan_dir):
     """mapping.csv: every converted (and not undone) file, old path -> new path."""
     recs = read_journal(plan_dir)
