@@ -106,9 +106,13 @@ you can look at (or show the user) to recognise the event. Details:
 
 ### 4. Apply (only after the user approves the plan)
 ```bash
-python3 -I scripts/apply.py PLAN_DIR/plan.json --mode copy [--set-file-date] [--dry-run]
+python3 -I scripts/apply.py PLAN_DIR/plan.json --mode copy [--set-file-date]   # dry-run: prints, writes nothing
+python3 -I scripts/apply.py PLAN_DIR/plan.json --mode copy --apply              # executes
 ```
-Writes `journal.jsonl` and `mapping.csv` (old path, new path, SHA-256).
+Dry-run is the default (like every sibling skill): without `--apply` nothing is
+written - not even the journal. `--dry-run` is accepted as an explicit spelling
+of the default; `--apply` with `--dry-run` is refused.
+Writes `journal.jsonl` and `mapping.csv` (old path, new path, SHA-256) on `--apply`.
 Re-running continues where it stopped.
 
 ### 5. Undo (if asked)

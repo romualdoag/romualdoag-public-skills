@@ -23,7 +23,7 @@ VID_20140612_101530.mp4 (XMP 3 h errado)                     ->  2014/2014-06-12
 
 ```
 scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrides.csv
-        -> apply.py (copy|move, journal + mapping.csv) -> undo.py
+        -> apply.py (dry-run padrão; --apply executa, journal + mapping.csv) -> undo.py
 ```
 
 - **Datas:** XMP do Fotos > JSON do Takeout > EXIF > chaves Apple > QuickTime
@@ -86,5 +86,5 @@ outros. Nenhuma mídia pessoal é usada ou versionada.
 ## Segurança
 
 Sem hooks, sem MCP, sem rede. Scripts em Python stdlib; `scan.py` e
-`recover_dates.py` só leem; `apply.py` nunca sobrescreve, verifica cópias por
+`recover_dates.py` só leem; `apply.py` só executa com `--apply` (sem a flag é dry-run), nunca sobrescreve, verifica cópias por
 SHA-256 e registra tudo para `undo.py`.

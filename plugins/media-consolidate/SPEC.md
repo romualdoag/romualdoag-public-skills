@@ -80,8 +80,9 @@ review list; user-approved dates -> `plans/03-organize/overrides.csv` -> re-scan
 **`--mode move`**: `WORK` is our own verified copy and the sources are the backup, so the
 "move only with a backup" rule holds and no third copy is needed. Existing `.nsfw` markers are kept
 (O03); `_sensivel/` in a source is skipped unless the user agrees to `--include-sensitive`.
-**Warning: organize `apply.py` applies unless `--dry-run` is passed** (no `--apply` flag, unlike the other
-siblings). The orchestrator always runs it with `--dry-run` first and only drops the flag with a token.
+**Dry-run is the default for organize `apply.py` (G3, #63): without `--apply` it only
+prints the plan, like every other sibling. The orchestrator runs the bare command for
+dry-run and adds `--apply` only with a token.**
 
 **Stage 4 sensitive.** `fetch_models.py` (consent + AGPL disclosure, its own question), then
 `scan.py DEST --out plans/04-sensitive --tz TZ --min-age M`. Scan skips `_revisar`, `_duplicados`,
@@ -130,8 +131,8 @@ Each stage is the same five-step loop. The orchestrator stops at every `ASK`.
    tool versions, input fingerprint (section 3.3). Prints a SHORT summary (counts only).
 2. **present** - the agent shows the stage summary (table below) and opens the report the sibling
    produced (`report.html` / `review.csv`). ASK: the stage questions.
-3. **dry-run** - `consolidate.py dry-run STAGE`: sibling dry-run (organize `--dry-run`; others without
-   `--apply`). Output saved to `plans/NN-stage/dryrun.txt`; prints `CONFIRM TOKEN: <8 hex>` =
+3. **dry-run** - `consolidate.py dry-run STAGE`: sibling dry-run (every sibling dry-runs
+   without `--apply`). Output saved to `plans/NN-stage/dryrun.txt`; prints `CONFIRM TOKEN: <8 hex>` =
    first 8 hex of SHA-256(plan.json bytes + dryrun.txt bytes + stage name).
 4. **ASK** "Apply now?" - only an explicit yes in the conversation counts ("sim", "pode aplicar").
    Silence, "ok I guess", a yes to a different question, or a yes given before the dry-run was shown
@@ -299,7 +300,7 @@ script's `--help`/usage text or a file's presence, never by guessing.
 |---|---|---|---|---|---|
 | repair | n/a | n/a | n/a | n/a | n/a |
 | dedup | float minutes (`10`) | `--out DIR` | `apply.py plan.json` | `+ --apply` | `journal.jsonl` |
-| organize | integer minutes (`10`) | `--out DIR` | `apply.py plan.json --mode move --dry-run` | same without `--dry-run` | `journal.jsonl` |
+| organize | integer minutes (`10`) | `--out DIR` | `apply.py plan.json --mode move` (default) | `+ --apply` | `journal.jsonl` |
 | sensitive | float minutes (`10`) | `--out DIR` | `apply.py plan.json --disposition D --tiers T` | `+ --apply` | `journal.jsonl` |
 | convert | duration string (`10m`) | `--out DIR` | `apply.py PLAN_DIR` | `+ --apply` | `PLAN_DIR` |
 All siblings are run as `<python> -I <script>`; sensitive with the interpreter its doctor selected
@@ -426,7 +427,7 @@ Checks:
    listed by repair and `repair-first` in convert; Live/HEIC excluded by sensitive; Live motion `never`
    in convert (invariant I2, including the unpaired Takeout motion case); sources SHA-identical (I1).
 2. Checkpoint enforcement: apply without token, with an old token after rescan, with a token from
-   another stage -> exit 6, nothing changed. Organize apply is never called without `--dry-run`
+   another stage -> exit 6, nothing changed. Organize apply is never called with `--apply`
    before a token exists (argv log assertion).
 3. Full undo round trip: `undo --to dedup` -> WORK tree byte-identical to the post-intake manifest;
    `DEST` holds only pre-existing files; later stages undone first (argv order assertion).
@@ -478,8 +479,8 @@ resumes correctly; invariant I2 counted (Live units whose motion part was planne
 - G2 convert scan has no folder skip list -> skip `_sensivel/`, `_duplicados/`, `_revisar/`,
   `_quarentena/`, `media-convert-backup/` (today consolidate avoids it by passing explicit roots);
   sensitive scan should also skip `media-convert-backup/`.
-- G3 organize `apply.py` applies by default (no `--apply`): align with the other siblings
-  (dry-run default) - consolidate works around it, a direct user of organize does not get that guard.
+- G3 organize `apply.py` applied by default (no `--apply`): aligned with the other siblings
+  (dry-run default, fixed by #63) - consolidate calls the bare command for dry-run, `+ --apply` with a token.
 - G4 Live motion without ContentIdentifier that organize does not pair (invariant I2 risk).
 - G5 no sibling accepts an exclude list for `repair-first` files (only needed if the user wants it).
 
