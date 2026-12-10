@@ -230,13 +230,13 @@ _H = r"(?P<H>[01]\d|2[0-3])"
 _MI = r"(?P<M>[0-5]\d)"
 _S = r"(?P<S>[0-5]\d)"
 # Google Photos download names: `YYYYMMDD_HHMMSS_HEX8`, UTC. Re-downloads and duplicates add a
-# prefix (`3_`, `Copy of 3_`, `Copy of Copy of 3_`) or a suffix (`(2)`); match the core anywhere in
-# the stem, bounded by start/`_`/space before and end/`(n)` after (the `.nsfw` marker is stripped
-# first). `(?<![A-Za-z]_)` keeps `IMG_<date>_<time>_<hex8>`-style camera names out.
+# prefix (`3_`, `Copy of 3_`, `Copy of Copy of 3_`) or suffixes (`(2)`, `(1)(2)`, `.1`); match the
+# core anywhere in the stem, bounded by start/`_`/space before and end/`(n)`/`.n` after (the `.nsfw`
+# marker is stripped first). `(?<![A-Za-z]_)` keeps `IMG_<date>_<time>_<hex8>`-style camera names out.
 GOOGLE_NAME_NOTE = "Google Photos download name (UTC)"
 FILENAME_PATTERNS = [
     (r"(?:^|(?<=[_ ]))(?<![A-Za-z]_)" + _Y + _MO + _D + "_" + _H + _MI + _S
-     + r"_[0-9A-F]{8}(?:\s?\(\d+\))?$",
+     + r"_[0-9A-F]{8}(?:\s?\(\d+\)|\.\d+)*$",
      True, True, "medium", GOOGLE_NAME_NOTE),
     (r"^PXL_" + _Y + _MO + _D + "_" + _H + _MI + _S + r"(?P<ms>\d{3})?",
      True, True, "medium", "Google Pixel name (UTC)"),

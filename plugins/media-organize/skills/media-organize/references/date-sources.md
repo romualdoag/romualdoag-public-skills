@@ -24,7 +24,7 @@ downloads reset them.
 
 | Pattern | Example | Time zone |
 |---|---|---|
-| Google Photos download | `20090105_120000_ABCDEF12.mp4`; also `3_...`, `Copy of 3_...`, `Copy of Copy of 3_...`, `...ABCDEF12(2)`, with or without `.nsfw` | UTC |
+| Google Photos download | `20090105_120000_ABCDEF12.mp4`; also `3_...`, `Copy of 3_...`, `Copy of Copy of 3_...`, `...ABCDEF12(2)`, `...ABCDEF12(1)(2)`, `...ABCDEF12.1`, with or without `.nsfw` | UTC |
 | Pixel | `PXL_20230812_005706479.jpg` (ms used for ordering) | UTC |
 | WhatsApp | `IMG-20200315-WA0031.jpg` | date only (receiving phone), counter orders the day |
 | Unix timestamp | `RPReplay_Final1700000000.mp4` (iOS screen recording), `1700000000.mp4` | UTC |
@@ -32,8 +32,9 @@ downloads reset them.
 | Separated | `2012-11-02 23.58.26.mp4` (Dropbox), `signal-2020-10-26-163832.jpg`, `2016_01_30_11_49_15.mp4` | local |
 | Date only | `holiday 2019-07-04.jpg` | date only |
 
-The Google core is matched anywhere in the stem, bounded by start/`_`/space before and
-end/`(n)` after (not after a letter+`_` such as `IMG_`). A Google-shaped name is **always UTC**,
+The Google core is matched anywhere in the stem, bounded by start/`_`/space before (but not
+a letter+`_` such as `IMG_`) and by the end of the stem after, where any run of `(n)` / ` (n)`
+counters and `.N` suffixes may follow (`(1)(2)`, `.1`, `(1).1`). A Google-shaped name is **always UTC**,
 is never evidence that "the device wrote local time" in the QuickTime CreateDate (the name was
 derived from that very value), and is not a separate consensus vote when the QuickTime raw time
 equals it (same origin = one vote); an XMP/Takeout date therefore wins over them.

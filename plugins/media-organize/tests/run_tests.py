@@ -210,7 +210,8 @@ def google_tests(w):
     r = {}
     core = "20090105_120000_ABCDEF12"
     names = {"prefix": f"3_{core}", "copy": f"Copy of 3_{core}", "copy2": f"Copy of Copy of 3_{core}",
-             "paren": f"{core}(2)", "nsfw": f"3_{core}.nsfw"}
+             "paren": f"{core}(2)", "nsfw": f"3_{core}.nsfw",
+             "dbl": f"{core}(1)(2)", "dotn": f"{core}.1"}  # O14 residue
     for tz, xmp, want in ((TZ, "2009-01-05T10:00:00-02:00", "2009/2009-01-05_100000"),
                           ("Asia/Kolkata", "2009-01-05T17:30:00+05:30", "2009/2009-01-05_173000")):
         lib, dest = f"{w}/glib_{tz[:4]}", f"{w}/gdest_{tz[:4]}"
@@ -252,12 +253,17 @@ def google_unit_tests():
              for n in (f"{core}.mp4", f"3_{core}.mp4", f"Copy of 3_{core}.mp4", f"Copy of Copy of 3_{core}.mp4",
                        f"{core}(2).mp4", f"{core} (2).mp4", f"3_{core}.nsfw.mp4", f"{core}(12).nsfw.mp4"))
     r["O05 unit: Google variants recognised"] = ok
+    r["O14 unit: (n)(m) double counters and .N suffix recognised as Google/UTC"] = all(
+        (x := ml.date_from_filename(n)) and x[3] == note and str(x[0]) == "2009-01-05 12:00:00"
+        for n in (f"{core}(1)(2).mp4", f"{core} (1)(2).mp4", f"{core}.1.mp4", f"{core}.12.mp4",
+                  f"3_{core}(1).1.mp4", f"Copy of {core}.2(1).nsfw.mp4"))
     x = ml.date_from_filename(f"3_{core}.mp4", ml.tzinfo("America/Sao_Paulo"))
     r["O05 unit: converted as UTC"] = str(x[0]) == "2009-01-05 10:00:00"
     notgoogle = {
         f"IMG_{core}.mp4": "camera", "IMG_20190509_154733.jpg": "camera", "VID_20140612_101530.mp4": "camera",
         f"x{core}.mp4": "camera", f"{core}_x.mp4": "camera", "20090105_120000_ABCDEF1234.mp4": "camera",
-        "20090105_120000.mp4": "camera", "Screenshot_20190919-053857.jpg": "camera"}
+        "20090105_120000.mp4": "camera", "Screenshot_20190919-053857.jpg": "camera",
+        f"{core}(1)x.mp4": "camera", f"{core}.1x.mp4": "camera", f"IMG_{core}(1)(2).mp4": "camera"}
     r["O05 unit: other patterns not captured by Google rule"] = all(
         (y := ml.date_from_filename(n)) and y[3] != note and "local" in y[3] for n in notgoogle)
     y = ml.date_from_filename("PXL_20230812_005706479.jpg")
