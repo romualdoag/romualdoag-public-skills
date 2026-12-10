@@ -34,6 +34,16 @@ def main(argv=None):
     for r in recs:
         if r.get("action") == "apply":
             ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")
+    plan_path = os.path.join(os.path.dirname(journal), "plan.json")
+    excluded = set()
+    if os.path.exists(plan_path):
+        with open(plan_path, encoding="utf-8") as fh:
+            excluded = ap.exclusion.excluded_paths(json.load(fh))
+    for r in recs:
+        if r.get("action") == "apply" and ap.excluded_problems([r["src"], r["dst"]], excluded):
+            print("REFUSED - the journal lists a Live Photo/HEIC file (%s); nothing was restored: %s" % (
+                ap.exclusion.REASON, r["src"]))
+            return 1
     bad, ok_units, ok_files = [], 0, 0
     with open(journal, "a", encoding="utf-8") as jf:
         for uid, rs in units.items():
