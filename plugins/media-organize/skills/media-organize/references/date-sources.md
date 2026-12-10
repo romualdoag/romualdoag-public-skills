@@ -10,7 +10,7 @@ converted with `--tz` (IANA zone, DST-aware via `zoneinfo`).
 | 3 | EXIF | `DateTimeOriginal` + `SubSecTimeOriginal` (+`OffsetTimeOriginal`) | local | high |
 | 4 | Apple QuickTime | `Keys:CreationDate` (`com.apple.quicktime.creationdate`) | local + offset | high |
 | 5 | Embedded CreateDate | `ExifIFD:CreateDate`, `XMP-xmp:CreateDate` (stills) | local | medium |
-| 6 | QuickTime CreateDate | `QuickTime:CreateDate` (videos) | UTC by spec -> local; **local** when it equals a camera filename time (many Android phones) | medium |
+| 6 | QuickTime CreateDate | `QuickTime:CreateDate` (videos) | UTC by spec -> local; **local** when it equals a *camera* (non-Google) filename time (many Android phones) | medium |
 | 7 | Filename | see below | per pattern | medium/low |
 | 7b | GPS | `GPSDateStamp`+`GPSTimeStamp` | UTC -> local | medium |
 | 8 | Folder | Apple "Moments" `Lisboa, 3 de junho de 2015`, `May 9, 2013` | date only | low |
@@ -22,13 +22,19 @@ downloads reset them.
 
 | Pattern | Example | Time zone |
 |---|---|---|
-| Google Photos download | `20090105_120000_ABCDEF12.mp4` | UTC |
+| Google Photos download | `20090105_120000_ABCDEF12.mp4`; also `3_...`, `Copy of 3_...`, `Copy of Copy of 3_...`, `...ABCDEF12(2)`, with or without `.nsfw` | UTC |
 | Pixel | `PXL_20230812_005706479.jpg` (ms used for ordering) | UTC |
 | WhatsApp | `IMG-20200315-WA0031.jpg` | date only (receiving phone), counter orders the day |
 | Unix timestamp | `RPReplay_Final1700000000.mp4` (iOS screen recording), `1700000000.mp4` | UTC |
 | Camera/phone | `IMG_20190509_154733.jpg`, `VID_20140612_101530.mp4`, `Screenshot_20190919-053857.jpg`, `BURST20190216172030` | local |
 | Separated | `2012-11-02 23.58.26.mp4` (Dropbox), `signal-2020-10-26-163832.jpg`, `2016_01_30_11_49_15.mp4` | local |
 | Date only | `holiday 2019-07-04.jpg` | date only |
+
+The Google core is matched anywhere in the stem, bounded by start/`_`/space before and
+end/`(n)` after (not after a letter+`_` such as `IMG_`). A Google-shaped name is **always UTC**,
+is never evidence that "the device wrote local time" in the QuickTime CreateDate (the name was
+derived from that very value), and is not a separate consensus vote when the QuickTime raw time
+equals it (same origin = one vote); an XMP/Takeout date therefore wins over them.
 
 Digits are anchored, so `IMG_1234`, `DSC_12345678` are not dates.
 
