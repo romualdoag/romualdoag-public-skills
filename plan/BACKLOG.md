@@ -73,7 +73,7 @@ comparison when both have audio; thresholds re-calibrated SEPARATELY on syntheti
 (synthetic must never loosen real thresholds; worst SAME synthetic 19.42 recorded); results summarised without names in DEVLOG.
 Note: open anomaly `worst SAME max_tile 19.42 > 10` on synthetic - investigate before closing.
 
-**D03 - apply.py / undo.py** - tier M - deps: D02 - status: todo
+**D03 - apply.py / undo.py** - tier M - deps: D02 - status: done (PR #25; plan schema 2 with sha manifest; group-level refusals)
 files: `plugins/media-dedup/skills/media-dedup/scripts/apply.py`, `plugins/media-dedup/skills/media-dedup/scripts/undo.py`
 DoD: moves non-keepers WITH sidecars and Live Photo partner to `QUARANTINE/<relative path>`
 (default `_duplicados/` next to each root), never reference files, SHA-256 verified, journal +
