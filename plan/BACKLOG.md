@@ -177,7 +177,7 @@ no crash; 87.5% ok / 11.5% low / 1% undated; `_revisar` 12.5%; `--min-age` whole
 39 hand-checked samples: 12 wrong AND silent -> cards O05-O08 below (counts only; private notes outside repo).
 Re-run A02 after O05+O06+O07 and compare.
 
-**O05 - Google download name variants** - tier M - deps: none - status: todo
+**O05 - Google download name variants** - tier M - deps: none - status: done (PR #24; real-library DoD metrics pending A02 re-run)
 `N_YYYYMMDD_HHMMSS_HEX8`, `Copy of N_...`, `..._HEX8(n)` fall to the generic local-time pattern -> ~9.5% of
 groups silently shifted by the tz offset (also override correct XMP/Takeout via consensus). Match the Google
 pattern anywhere in the stem (+ optional `(n)`) as UTC; never use it as "device wrote local time" evidence.
