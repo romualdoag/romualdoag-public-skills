@@ -1,5 +1,12 @@
 # "Same content" thresholds
 
+In plain words: a pair is moved only when it is **exact** (identical bytes) or **same** (the
+same picture/video after re-encoding, resizing, format conversion or EXIF rotation). Anything
+that looks alike but fails a check - bursts, crops, brightness/colour edits, local edits,
+trimmed or re-dubbed videos - is **related** and is only listed. The thresholds below were
+measured to keep wrong "same" matches out; a miss is safe, a wrong match is not. Ranking of
+the copy to keep: [keeper.md](keeper.md).
+
 Two files are **same** only when every check below passes. Otherwise a pair that looks
 alike is reported as **related**, and related pairs are never moved. The numbers come from
 `tests/calibrate.py`. Synthetic and real sources were calibrated **separately**, and
