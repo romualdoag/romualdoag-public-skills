@@ -136,6 +136,12 @@ DoD (as built): FAIL if exiftool diff loses non-allowlisted tags; keep rotation,
 files: `plugins/media-convert/skills/media-convert/references/parity-allowlist.tsv`, `plugins/media-convert/skills/media-convert/scripts/apply.py`, `plugins/media-convert/skills/media-convert/scripts/parity.py`
 DoD: L-tier review of allowlist (shrink `always`), `field_order` HEVC interlaced, `--extract-bitmap-subs` implemented or removed, `apple_playable` gate (swift or skip with reason), fixtures #6/#7/#11/#17 green, GPS/Keys from AVI/MKV covered, rotation 90/270 fixed.
 
+**C07 - Live Photo protection without ContentIdentifier (user request 2026-12-10)** - tier M - deps: C06 - status: doing
+New never-touch rule N4b: a video <= 4.0 s (allow 4.5 s for rounding) with a same-stem still (jpg/jpeg/heic/heif, incl.
+Takeout `(n)`/`Copy of` variants) in the same folder, OR whose Takeout JSON/metadata marks it as a motion photo, is never
+remuxed/re-encoded even when Keys:ContentIdentifier was stripped (Google Takeout exports Live motion as MP4). DoD:
+fixtures MP4 3 s + same-stem JPG without CI -> never; 3 s MP4 alone -> normal rules; 10 s MP4 + same-stem JPG -> normal.
+
 **C04 - quality report** - tier M - deps: C06 - status: done (PR #26; left for C05: README pt-BR, report.html quality section, broken-colour-matrix test; severe floors WARN per D4)
 files: `plugins/media-convert/skills/media-convert/scripts/apply.py` (`quality_hook`), `plugins/media-convert/skills/media-convert/references/quality.md`
 DoD: SSIM/PSNR/VMAF as warnings (thresholds with primary source, `~6 VMAF ~= 1 JND` replaced); `quality_hook` returns ok/warn/fail (not `not_run`); sampled-segments rule superseded by SPEC §5.2 full-length default + `--quality-sample` + resume; E1 `size_grew` WARN / >2.0 review + `--accept-growth` tested.
@@ -271,6 +277,7 @@ DoD: fixtures-only gate that unblocks lanes without the sample library.
 **A01 dedup audit** - tier L - deps: D08, U1 - status: todo
 files: `DEDUP_PLAN/report.html` (user library, read-only)
 DoD: full scan, sample >= 20 groups and >= 20 related pairs visually, measure files/GB/time, list FP/FN -> new cards.
+**A03 must also count** Takeout/Apple short MP4/MOV motion parts that lost Keys:ContentIdentifier (same-stem still present) and confirm N4/N4b classify them never-touch.
 **A02 organize audit** - tier L - deps: O02, U1 - status: todo
 DoD: as A01 for dates (Takeout + Apple export), `--min-age` whole-group verified.
 **A03 convert audit** - tier L - deps: C04, U1 - status: todo
