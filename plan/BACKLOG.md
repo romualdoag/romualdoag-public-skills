@@ -124,6 +124,17 @@ Same ffmpeg 7.1.6 passed on PR #27 and failed on PR #29 (VP9 fixture: expected s
 fixture encode is nondeterministic (libvpx threads/row-mt) or the verdict sits on a threshold edge; a real re-encode must
 never be borderline. Fix the root cause (deterministic fixture AND margin report), add a repeat-N test.
 
+**D12 - dedup performance without losing thoroughness** - tier M (L review) - deps: A01 - status: todo
+files: `plugins/media-dedup/skills/media-dedup/scripts/scan.py`, `simlib.py`, tests
+context: A01 full scan of ~124k files took ~13 h; a 9k-file sub-scan > 1 h. Hash phase uses a ThreadPoolExecutor,
+so ffmpeg runs in parallel but the pure-Python DCT/pHash and tile/audio math are GIL-bound (one core); the
+verification phase (same_video / image verify per candidate pair) is fully sequential.
+DoD: ProcessPoolExecutor (spawn-safe) for hashing AND for verifying candidate pairs; deterministic merge order
+(plan bytes identical to the sequential run - test); persistent cache reused across runs (skip unchanged files by
+size+mtime+sha); report per-phase timings in summary; no threshold/algorithm change; measure speed-up on a
+synthetic 2k-file library and on A01's sub-scan.
+Same idea later for organize (exiftool batching already parallel?) and sensitive/convert per-file loops (X03).
+
 **D06 - 10+ improvement loops** - tier M (researcher + implementer pairs) - deps: D05 - status: todo
 files: `plugins/media-dedup/DEVLOG.md`, `plugins/media-dedup/tests/run_tests.py`
 DoD: valid loop = primary source + licence + gap + change + test (counter in check_repo.py); confront with: Czkawka/similario (MIT), vid_dup_finder_lib, vPDQ/PDQ (BSD), imagededup
