@@ -274,6 +274,39 @@ def strip_nsfw_marker(name):
     return re.sub(r"\.nsfw(?=\.)", "", name, count=1, flags=re.I)
 
 
+# WhatsApp writes an EXIF DateTimeOriginal whose HH:MM is its own file counter (WA0012 -> 00:12)
+# with :00 seconds; only the day is real (references/date-sources.md "WhatsApp invented time").
+WA_INVENTED_FLAG = "wa_invented_time"
+WA_NAME_RE = re.compile(r"(?<![A-Za-z])(?:IMG|VID)-" + _Y + _MO + _D + r"-WA(?P<n>\d{4})(?!\d)")
+
+
+def wa_counter_times(n):
+    """(hour, minute) pairs the WhatsApp app is known to derive from counter `n` (0..9999):
+    the four digits read as HHMM (WA0012 -> 00:12, WA0130 -> 01:30) and the counter read as
+    minutes since midnight (n=75 -> 01:15, only n < 1440). Invalid clock values are dropped."""
+    out = set()
+    h, m = divmod(int(n), 100)
+    if h < 24 and m < 60:
+        out.add((h, m))
+    if int(n) < 1440:
+        out.add(divmod(int(n), 60))
+    return out
+
+
+def wa_invented(name, naive):
+    """True when `naive` (an EXIF-style local time) is the time WhatsApp invented for file
+    `name`: same day as the name, seconds == 0 and HH:MM in wa_counter_times(counter)."""
+    m = WA_NAME_RE.search(os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[0])
+    if not m or naive is None:
+        return False
+    try:
+        day = dt.date(int(m.group("y")), int(m.group("m")), int(m.group("d")))
+    except ValueError:
+        return False
+    return (naive.date() == day and naive.second == 0 and naive.microsecond == 0
+            and (naive.hour, naive.minute) in wa_counter_times(m.group("n")))
+
+
 def date_from_filename(name, tz=None):
     stem = os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[0]
     # Unix timestamps in names (iOS screen recordings RPReplay_Final<unix>, many apps): UTC
@@ -561,6 +594,13 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     if fd:
         add("folder name", "low", fd, "", "date only (Apple Photos moment / album)", "folder")
 
+    # WhatsApp names its files IMG-YYYYMMDD-WAnnnn and writes an EXIF time that is only the
+    # counter (HH:MM == counter, :00): drop every in-file/sidecar/Takeout time that is that
+    # invented value; a real time from any origin then wins as usual, else the day is kept.
+    wa_dropped = [c for c in cands if c["source"] not in ("filename", "folder name")
+                  and wa_invented(media_path, c["datetime"])]
+    if wa_dropped:
+        cands = [c for c in cands if c not in wa_dropped]
     for c in cands:
         c["rejected"] = _candidate_rejection(c["source"], c["datetime"], meta, floor)
         if c["rejected"]:
@@ -623,6 +663,11 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                 else:
                     flags.append(f"conflict: disagrees with {c['source']} ({c['datetime']:%Y-%m-%d %H:%M}) "
                                  f"by {delta / 86400:.1f} days")
+    wa_flag = bool(wa_dropped and chosen and chosen["source"] == "filename"
+                   and WA_NAME_RE.search(os.path.basename(media_path))
+                   and not chosen_has_time(chosen))
+    if wa_flag:
+        flags.append(WA_INVENTED_FLAG)
     status = "ok"
     uuid_name = re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
                              os.path.splitext(strip_nsfw_marker(os.path.basename(media_path)))[0])
@@ -632,6 +677,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                      "only date may have been invented by the service that re-encoded it")
     if chosen is None:
         status = "suspicious" if cands else "undated"
+    elif wa_flag and not any(f.startswith(("uncorroborated", "conflict")) for f in flags):
+        status = "ok"  # the real day, placeholder 000000 (U3): stays in the year folder
     elif chosen["confidence"] == "low" or not chosen_has_time(chosen) or \
             any(f.startswith(("uncorroborated", "conflict")) for f in flags):
         status = "low-confidence"
@@ -640,6 +687,7 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             "source": chosen["source"] if chosen else None,
             "confidence": chosen["confidence"] if chosen else None,
             "status": status, "flags": flags, "floor_year": floor,
+            "wa_invented_time": wa_flag,
             "candidates": [{**c, "datetime": c["datetime"].isoformat(sep=" ")} for c in cands]}
 
 

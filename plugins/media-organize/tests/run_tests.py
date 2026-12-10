@@ -393,6 +393,93 @@ def consensus_tests(w):
     return r
 
 
+def wa_tests(w):
+    """O09: WhatsApp invented EXIF time (HH:MM == WA counter, :00) -> YYYY-MM-DD_000000_NNNN."""
+    import datetime as dt
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ml_wa", f"{SCRIPTS}/medialib.py")
+    ml = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ml)
+    D = dt.datetime
+    r = {}
+    r["O09 unit: WA0012 -> 00:12, WA1530 -> 15:30 (HHMM), WA0075 -> 01:15 (minutes form)"] = (
+        ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 15, 0, 12, 0))
+        and ml.wa_invented("IMG-20200315-WA1530.jpg", D(2020, 3, 15, 15, 30, 0))
+        and ml.wa_invented("IMG-20200315-WA0075.jpg", D(2020, 3, 15, 1, 15, 0)))
+    r["O09 unit: seconds / other day / other minute / invalid clock / non-WA name -> not invented"] = not (
+        ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 15, 0, 12, 1))
+        or ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 16, 0, 12, 0))
+        or ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 15, 0, 13, 0))
+        or ml.wa_invented("IMG-20200315-WA9999.jpg", D(2020, 3, 15, 23, 59, 0))
+        or ml.wa_invented("IMG_20200315_001200.jpg", D(2020, 3, 15, 0, 12, 0)))
+    lib, dest = f"{w}/walib", f"{w}/wadest"
+    fx = {  # name -> DateTimeOriginal
+        "a/IMG-20200315-WA0012.jpg": "2020:03:15 00:12:00",
+        "b/IMG-20200316-WA0030.jpg": "2020:03:16 00:30:00",
+        "b/IMG-20200316-WA0005.jpg": "2020:03:16 00:05:00",
+        "b/IMG-20200316-WA0101.jpg": "2020:03:16 01:01:00",
+        "c/IMG-20200317-WA0012.jpg": "2020:03:17 14:22:31",  # real time, not the pattern
+        "d/IMG-20200318-WA0012.jpg": "2020:03:18 00:12:00",  # + sidecar with a real time
+        "e/IMG-20200319-WA0007 (1).jpg": "2020:03:19 00:07:00",
+        "e/IMG-20200319-WA0008.nsfw.jpg": "2020:03:19 00:08:00",
+        "e/Copy of IMG-20200319-WA0009.jpg": "2020:03:19 00:09:00",
+        "f/IMG-20200320-WA0012.jpg": "2020:03:21 00:12:00",  # EXIF day differs from the name
+    }
+    for n, t in fx.items():
+        jpg(f"{lib}/{n}")
+        exif(f"{lib}/{n}", f"-DateTimeOriginal={t}")
+    xmp_sidecar(f"{lib}/d/IMG-20200318-WA0012.xmp", "2020-03-18T09:41:07-03:00")
+    vid(f"{lib}/v/VID-20200322-WA0021.mp4")
+    exif(f"{lib}/v/VID-20200322-WA0021.mp4", "-Keys:CreationDate=2020:03:22 00:21:00-03:00")
+    vid(f"{lib}/v/VID-20200323-WA0022.mp4")  # no time at all
+    plan, out = run_scan(lib, dest, f"{w}/waplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+
+    def inv(k):
+        return dates[k]["flags"] == ["wa_invented_time"] and dates[k]["wa_invented_time"]
+    k = "a/IMG-20200315-WA0012.jpg"
+    r["O09 pattern image -> 2020-03-15_000000_0001, flag, year folder, status ok"] = (
+        ops[k] == "2020/2020-03-15_000000_0001.jpg" and inv(k) and dates[k]["status"] == "ok")
+    r["O09 three WA images of one day ordered by counter"] = (
+        ops["b/IMG-20200316-WA0005.jpg"] == "2020/2020-03-16_000000_0001.jpg"
+        and ops["b/IMG-20200316-WA0030.jpg"] == "2020/2020-03-16_000000_0002.jpg"
+        and ops["b/IMG-20200316-WA0101.jpg"] == "2020/2020-03-16_000000_0003.jpg")
+    k = "c/IMG-20200317-WA0012.jpg"
+    r["O09 real (non-pattern) EXIF time: unchanged behaviour, no flag"] = (
+        ops[k] == "2020/2020-03-17_142231.jpg" and not dates[k]["flags"])
+    k = "d/IMG-20200318-WA0012.jpg"
+    r["O09 XMP sidecar with a real time wins, no flag"] = (
+        ops[k] == "2020/2020-03-18_094107.jpg" and not dates[k]["flags"])
+    r["O09 ' (1)', .nsfw and 'Copy of' variants"] = (
+        ops["e/IMG-20200319-WA0007 (1).jpg"] == "2020/2020-03-19_000000_0001.jpg"
+        and ops["e/IMG-20200319-WA0008.nsfw.jpg"] == "2020/2020-03-19_000000_0002.nsfw.jpg"
+        and ops["e/Copy of IMG-20200319-WA0009.jpg"] == "2020/2020-03-19_000000_0003.jpg"
+        and inv("e/IMG-20200319-WA0007 (1).jpg") and inv("e/IMG-20200319-WA0008.nsfw.jpg")
+        and inv("e/Copy of IMG-20200319-WA0009.jpg"))
+    r["O09 pattern time on another day than the name is not 'invented'"] = (
+        "wa_invented_time" not in dates["f/IMG-20200320-WA0012.jpg"]["flags"])
+    k = "v/VID-20200322-WA0021.mp4"
+    r["O09 VID- variant: Keys:CreationDate equal to the pattern -> day only, flagged"] = (
+        ops[k] == "2020/2020-03-22_000000_0001.mp4" and inv(k))
+    k = "v/VID-20200323-WA0022.mp4"
+    r["O09 VID- with no EXIF time: not flagged (date-only review as before)"] = (
+        ops[k].startswith("_revisar") and not dates[k]["flags"])
+    summ = open(f"{w}/waplan/summary.txt").read()
+    plan_csv = open(f"{w}/waplan/plan.csv").read()
+    r["O09 summary count + plan.csv invented_time column"] = (
+        "WhatsApp invented time" in summ and "invented_time" in plan_csv.splitlines()[0]
+        and "wa_invented_time" in plan_csv)
+    r["O09 flagged files are not in review.csv"] = \
+        "IMG-20200315-WA0012" not in open(f"{w}/waplan/review.csv").read()
+    before = tree(lib)
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/waplan/plan.json", "--mode", "move"])
+    r["O09 apply moved files to the planned names"] = os.path.exists(f"{dest}/2020/2020-03-15_000000_0001.jpg")
+    sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/waplan/journal.jsonl"])
+    r["O09 undo restores every original path"] = tree(lib) == before
+    return r
+
+
 def grouping_tests(w):
     """O06: a unit is one capture (references/grouping.md), not one file stem.
     Each fixture is built so that only the rule under test can separate/join it."""
@@ -693,6 +780,7 @@ def main():
     loops.update(google_unit_tests())
     loops.update(google_tests(w))
     loops.update(grouping_tests(w))
+    loops.update(wa_tests(w))
     loops.update(consensus_unit_tests())
     loops.update(consensus_tests(w))
     for name, ok in loops.items():

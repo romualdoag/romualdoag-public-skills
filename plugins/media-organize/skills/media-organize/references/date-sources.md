@@ -62,7 +62,25 @@ Flags that send a file to review:
 Informational only: an XMP sidecar date that differs from the embedded EXIF
 (the user adjusted it in Photos - the sidecar wins).
 
-## Origins: one vote per clock
+## WhatsApp invented time (`wa_invented_time`)
+
+WhatsApp names media `IMG-YYYYMMDD-WAnnnn` / `VID-...` and writes an EXIF
+`DateTimeOriginal` whose HH:MM is its own counter with `:00` seconds (WA0012 -> 00:12).
+Only the day is real. A candidate (EXIF/CreateDate/Keys, XMP sidecar, Takeout, QuickTime)
+is **invented** when ALL hold: the name is WhatsApp-shaped (`IMG|VID`, 4-digit counter,
+`.nsfw`, ` (n)` and `Copy of` variants included); its date equals the filename date;
+seconds == 0 (no sub-seconds); and (HH, MM) is either the counter digits read as HHMM
+(`WA0130` -> 01:30; needs HH < 24, MM < 60) or the counter read as minutes since midnight
+(`WA0075` -> 01:15; counter < 1440). Anything else is a real time and behaves as before.
+
+Invented candidates are dropped before choosing; if another origin gives a time (sidecar,
+Takeout, QuickTime, a non-pattern EXIF) it wins as usual, no flag. If nothing else is left,
+the filename day is used: status `ok`, name `YYYY-MM-DD_000000_NNNN` (the `_NNNN` is always
+written, ordered by WA counter then name), year folder, flag `wa_invented_time`.
+`000000` is a documented placeholder, not a capture time. Files with no EXIF time keep the
+old date-only behaviour (`_revisar`, or `--accept-date-only`).
+
+## Origins: one vote per clock## Origins: one vote per clock
 
 Sources that were written from the same clock (or copied from one another) are
 **one** piece of evidence, however many tags carry them. Every candidate gets an

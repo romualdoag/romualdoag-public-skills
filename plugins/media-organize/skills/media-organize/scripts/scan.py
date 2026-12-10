@@ -552,7 +552,8 @@ def main():
             ex_cache[folder] = existing_index(folder, src_set)
         existing = ex_cache[folder].get(base_l)  # None / 0 (bare) / n
         gs.sort(key=order_key)
-        if existing is None and len(gs) == 1:
+        invented = any(g["date"].get("wa_invented_time") for g in gs)
+        if existing is None and len(gs) == 1 and not invented:  # invented: always _NNNN
             gs[0]["final"] = gs[0]["base"]
             continue
         start = 1 if existing is None else max(existing, 1) + 1
@@ -635,17 +636,20 @@ def main():
         json.dump(plan, f, indent=1, ensure_ascii=False)
     with open(os.path.join(out, "plan.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["src", "dst", "role", "date", "source", "confidence", "status", "flags"])
+        w.writerow(["src", "dst", "role", "date", "source", "confidence", "status", "flags",
+                    "invented_time"])
         for op in ops:
             d = gi[op["group"]]["date"]
             w.writerow([op["src"], op["dst"], op["role"],
                         d["datetime"].isoformat(sep=" ") if d["datetime"] else "", d["source"],
-                        d["confidence"], d["status"], " | ".join(d["flags"])])
+                        d["confidence"], d["status"], " | ".join(d["flags"]),
+                        "yes" if d.get("wa_invented_time") else ""])
     with open(os.path.join(out, "review.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["path", "status", "best_guess", "best_source", "flags", "candidates",
                     "floor_year", "approved_datetime"])
-        for g in review + [g for g in planned if g not in review and g["date"]["flags"]]:
+        for g in review + [g for g in planned if g not in review and
+                           [f for f in g["date"]["flags"] if f != ml.WA_INVENTED_FLAG]]:
             d = g["date"]
             cands = "; ".join(f"{c['source']}={c['datetime']}" + (f" [{c['rejected']}]"
                                                                    if c.get("rejected") else "")
@@ -672,6 +676,11 @@ def main():
              "target folders: " + ", ".join(f"{k}={v}" for k, v in sorted(years.items())),
              f"review needed: {len(review)} (see review.csv)",
              f"skipped: {len(placeholders)} cloud placeholder(s), {len(fresh)} still changing"]
+    n_wa = sum(1 for g in planned if g["date"].get("wa_invented_time"))
+    if n_wa:
+        lines.append(f"WhatsApp invented time (flag {ml.WA_INVENTED_FLAG}): {n_wa} group(s) - only "
+                     "the day is real, named YYYY-MM-DD_000000_NNNN by WA counter "
+                     "(000000 is a placeholder, not a capture time); see plan.csv invented_time")
     n_nsfw = sum(1 for g in planned if g["nsfw"])
     if n_nsfw:
         lines.append(f"units carrying the .nsfw marker (kept in the new names): {n_nsfw}")
