@@ -41,6 +41,7 @@ date that is wrong by days or years.
 | # | Edge | Joins when | Tolerance |
 |---|---|---|---|
 | E1 | **Live Photo** still (`jpg/jpeg/heic/heif`) <-> video (`mov/mp4`), same folder | (a) both have a Live ID and they are **equal**: exactly these two files carry it in the folder (any stem), or, for same-folder copies, one still and one video with the same core name and copy marker (see below); or (b) same stem, at most one side has a Live ID, and both evidence times agree | (a) times must not contradict: unknown on one side, video from 4 s before to 2 s after the still, or a whole quarter-hour offset <= 14 h (+-2 s; UTC/local mix-up). (b) <= 2 s, no offset allowance |
+| E1c | **Takeout Live Photo** still (`jpg/jpeg/heic/heif`) <-> short video (`mov/mp4`), same stem, same folder | neither side has a Live ID, the video is short (<= 4.5 s, the same evidence `media-convert` rule N4b uses: Takeout strips the ID and the clocks disagree), each side has exactly one candidate of this type, and the known evidence times do not contradict | unknown on either side is fine; <= 2 s, or a whole quarter-hour offset <= 14 h (UTC/local mix-up). Far-apart times (years, not hours) stay separate |
 | E2 | **RAW + rendition** (`dng/cr2/...` <-> `jpg/jpeg/heic/heif/tif/tiff`) | same stem, both have an evidence time | <= 1 s (same shutter, same clock) |
 | E3 | **Apple edited render** `IMG_E1234.*` -> original `IMG_1234.*` of the same kind (still -> still, video -> video) | the name matches and the times do not contradict (unknown on one side is fine: Apple renders often lose EXIF) | <= 2 s |
 | E4 | **Edited copy** `<stem>-edited`, `-editado`, `-editada` (+ optional `(n)`) -> original `<stem>.*` of the same kind | the name matches AND the copy has its own evidence time that agrees (Takeout copies can be unrelated re-uploads; no time -> separate, review) | <= 2 s |
@@ -59,6 +60,20 @@ independently. With an equal Live ID the video may therefore start up to
 2 s after it; a 6 s gap is two captures. The after-side stays tight because
 nothing in the recording model puts the video start after the shutter.
 
+**Short motion without a Live ID (G4).** Google Takeout strips the
+`ContentIdentifier` from Live/motion videos, and the remaining clocks often
+disagree (Takeout json vs camera clock, or no time at all on the video), so E1b
+cannot fire. `media-convert` already treats such a file as a probable Live
+motion part (rule N4b: <= 4.5 s video + same-stem still); organize pairs them the
+same way (E1c) so the unit keeps one name and convert/sensitive see the same
+pair. Both sides must be ID-free (a video that still carries an ID pairs only
+via E1a, never by stem alone), the duration must be known and <= 4.5 s, the
+pair must be unique - two stills for one short video, or a second candidate of
+any type on either side, link nothing - and the known evidence times must not
+contradict (unknown on either side is fine; otherwise <= 2 s or a whole
+quarter-hour offset <= 14 h, the UTC/local mix-up allowance E1a already uses).
+A 3-year gap is two captures, not clock slop: it stays separate.
+
 **Same-folder copies (O15).** When 3-4 files share one Live ID
 (`IMG_1.HEIC`, `IMG_1(1).HEIC`, `IMG_1.MP4`, `IMG_1(1).MP4`), the name decides:
 the copy key is the stem without a trailing `(n)` / ` (n)` counter and without
@@ -71,7 +86,7 @@ nothing. There is no transitive merge: edges link single files, never groups.
 
 Separate units, always:
 - same stem + different Live IDs;
-- same stem + evidence times beyond tolerance (or missing on either side, unless E1a/E3);
+- same stem + evidence times beyond tolerance (or missing on either side, unless E1a/E1c/E3);
 - same stem + different media kinds without a Live ID / RAW relation
   (HEIC/JPG + PNG screenshot, JPG + HEIC copy, MOV + MP4);
 - a candidate that is not unique.
