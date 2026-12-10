@@ -1,8 +1,10 @@
 # AGENTS.md - working on romualdoag-public-skills
 
 Contract for ANY coding agent (Claude Code, Codex, opencode, Cursor, Gemini CLI, Hermes...).
-Read this, then `HANDOFF.md` (state) and `plan/BACKLOG.md` (tasks). Pick ONE task card,
-do it, meet its Definition of Done, update the card. The user writes in Brazilian
+Read this, then `HANDOFF.md` (state). Tasks are GitHub issues on the board
+https://github.com/users/romualdoag/projects/1 . Pick ONE Todo issue whose deps are done, move it to
+In Progress, read it with `gh issue view <N>`, meet its Definition of Done, open a PR with `Closes #<N>`.
+Never track status in repo files (`plan/BACKLOG.md` is only a pointer). The user writes in Brazilian
 Portuguese; answer them in pt-BR. Code, comments and SKILL.md are in English.
 
 ## What this repo is

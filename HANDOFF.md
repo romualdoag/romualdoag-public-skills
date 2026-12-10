@@ -1,7 +1,9 @@
 # HANDOFF - START HERE (state as of 2026-12-10)
 
 Any agent/model: read this file, then `AGENTS.md` (contract), `plan/DECISIONS.md` (every user
-decision, do not re-ask), `plan/BACKLOG.md` (cards), `plan/ROADMAP.md` (order). The user writes in
+decision, do not re-ask), `plan/ROADMAP.md` (order). **Work items (cards) live in GitHub, not in files:**
+board https://github.com/users/romualdoag/projects/1 , issues https://github.com/romualdoag/romualdoag-public-skills/issues
+(`gh issue view <N>`; PR with `Closes #<N>`). `plan/BACKLOG.md` is only a pointer + ID->issue map. The user writes in
 Brazilian Portuguese: answer in pt-BR. Code, comments, SKILL.md, plan files: English.
 
 Goal: portable Agent Skills (open `SKILL.md` format) that consolidate several personal photo/video
@@ -50,8 +52,8 @@ opensuse (asserts doctor refusal without Packman), macos.
 - Private audit notes live only on the user's machine (scratchpad `audit-A02/`, `audit-A01/`); never copy
   names/paths from them into the repo.
 
-## 4. In flight at hand-off (check `gh pr list` first)
-If a PR below is open: review it (privacy grep, CI green, DoD), merge, set the card status in BACKLOG.
+## 4. In flight at hand-off (check `gh pr list` and the board's In Progress column first)
+If a PR is open: review it (privacy grep, CI green, DoD), merge, move its issue to Done.
 - `task/O10-O14-date-fixes` - one PR, one commit per card (WhatsApp anchoring incl. user decision "HHMM only",
   UTC filename patterns, `Z` offset, ambiguous Takeout best guess, Google name residue).
 - `task/C07-live-no-ci` - rule N4b: short video + same-stem still is never converted even without ContentIdentifier.

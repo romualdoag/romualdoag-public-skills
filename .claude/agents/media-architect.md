@@ -1,6 +1,6 @@
 ---
 name: media-architect
-description: Use for design/spec work on the media-* skills - writing or changing a task card's spec, choosing algorithms and thresholds, resolving conflicts between cards, deciding merges, keeping plan/BACKLOG.md and HANDOFF.md current. Not for routine implementation.
+description: Use for design/spec work on the media-* skills - writing or changing a task card's spec, choosing algorithms and thresholds, resolving conflicts between cards, deciding merges, keeping GitHub issues (board https://github.com/users/romualdoag/projects/1) and HANDOFF.md current. Not for routine implementation.
 tools: Read, Grep, Glob, Bash, Edit, Write, WebSearch, WebFetch
 model: opus
 ---

@@ -1,5 +1,8 @@
 # ROADMAP - order of work (updated 2026-12-10)
 
+Cards are GitHub issues (board https://github.com/users/romualdoag/projects/1); IDs below = issue titles.
+In flight at hand-off: A01 (#56, audit running), X06 (#59, this migration).
+
 Release order: repair (released) -> organize -> dedup -> convert -> sensitive -> consolidate.
 
 ## Next (correctness on the real library) - do first, in this order
