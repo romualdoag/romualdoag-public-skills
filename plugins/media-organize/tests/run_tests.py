@@ -898,6 +898,32 @@ def main():
     fails += not ok
     print(f"{'PASS' if ok else 'FAIL'}  apply refuses a stale plan (source changed)")
 
+    # G1: plan.json carries schema 1 + tool; apply refuses missing/unknown schema
+    planS, _ = run_scan(lib, dest, f"{w}/plan_schema")
+    ok = planS.get("schema") == 1 and planS.get("tool") == "media-organize"
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  scan writes schema 1 + tool into plan.json")
+    import copy as _copy
+    noschema = _copy.deepcopy(planS)
+    noschema.pop("schema", None)
+    noschema.pop("tool", None)
+    json.dump(noschema, open(f"{w}/plan_schema/plan_noschema.json", "w"))
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py",
+            f"{w}/plan_schema/plan_noschema.json"], ok=False)
+    ok = p.returncode != 0 and "schema" in (p.stderr + p.stdout) \
+        and "scan.py" in (p.stderr + p.stdout) and tree(dest) == before_dest
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  apply refuses a plan without a schema key")
+    future = _copy.deepcopy(planS)
+    future["schema"] = 999
+    json.dump(future, open(f"{w}/plan_schema/plan_future.json", "w"))
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py",
+            f"{w}/plan_schema/plan_future.json"], ok=False)
+    ok = p.returncode != 0 and "999" in (p.stderr + p.stdout) \
+        and "update media-organize" in (p.stderr + p.stdout) and tree(dest) == before_dest
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  apply refuses a plan with an unknown schema")
+
     # ---------------- improvement loops (see DEVLOG.md) ----------------
     lib2, dest2 = f"{w}/lib2", f"{w}/dest2"
     # L1 Takeout bracket swap + an -edited copy must NOT borrow the original's json date

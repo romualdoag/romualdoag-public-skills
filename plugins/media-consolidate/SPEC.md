@@ -287,7 +287,7 @@ Read `metadata.version` from each SKILL.md; read the plan after scan and check t
 |---|---|---|---|
 | media-repair | 0.1.0 | none (`diagnose.py --json` object per file) | `--json` |
 | media-dedup | 0.1.0 | `schema == 2` and `manifest`, `groups` present | apply `--reference`, `--quarantine` |
-| media-organize | 0.1.0 | **no schema key**: detect by `operations` + `groups` + `dest` keys (gap G1: add `schema: 1`) | `--min-age`, `--include-sensitive`, `.nsfw` (O03); `search-plan` cap when O01 lands |
+| media-organize | 0.1.0 | `schema == 1` and `tool == "media-organize"` | `--min-age`, `--include-sensitive`, `.nsfw` (O03); `search-plan` cap when O01 lands |
 | media-sensitive | 0.2.0 | `tool == "media-sensitive"` and `schema == 1` | S09 exclusion (`exclusion.py` present) |
 | media-convert | 0.1.0 | `version == 1` and `tool_versions` present | N4b (C07) - detected by version bump in P02 |
 A plan whose schema is unknown or newer -> refuse "update media-consolidate". An older sibling than
@@ -474,7 +474,7 @@ resumes correctly; invariant I2 counted (Live units whose motion part was planne
 `never` = 0; Live/HEIC analysed by sensitive = 0); findings become new cards; DEVLOG has counts only.
 
 ### Gaps found while specifying (sibling cards for the architect to file; not P02 scope)
-- G1 organize `plan.json` has no `schema` key -> add `"schema": 1, "tool": "media-organize"`.
+- G1 organize `plan.json` has no `schema` key -> add `"schema": 1, "tool": "media-organize"` (closed by #61: scan writes both; apply refuses a missing key or an unknown schema).
 - G2 convert scan has no folder skip list -> skip `_sensivel/`, `_duplicados/`, `_revisar/`,
   `_quarentena/`, `media-convert-backup/` (today consolidate avoids it by passing explicit roots);
   sensitive scan should also skip `media-convert-backup/`.
