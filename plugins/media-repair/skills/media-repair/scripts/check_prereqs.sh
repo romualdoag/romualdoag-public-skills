@@ -6,10 +6,19 @@
 # Usage:
 #   bash check_prereqs.sh                 # human table
 #   bash check_prereqs.sh --json          # machine-readable (for agents)
-#   bash check_prereqs.sh --print-install # ONE command that installs everything missing
-#   bash check_prereqs.sh --install [--yes] [--all]   # run it (asks first; --all = optional too)
+#   bash check_prereqs.sh --print-install # the plan: manual steps, prerequisite steps, install command
+#   bash check_prereqs.sh --install [--yes] [--all]   # run the plan (asks first; --all = optional too)
 # Exit code: 0 all required ok, 1 something required is missing.
-# Override detection for testing: DOCTOR_PM=apt|dnf|pacman|zypper|apk|brew|winget
+# Testing: DOCTOR_PM=apt|dnf|pacman|zypper|apk|brew|brew-missing|winget|none simulates a package
+#          manager; DOCTOR_DRYRUN=1 makes --install print the plan and run NOTHING.
+# Check column of requirements.tsv: a shell snippet that must START with `command -v <bin>`
+# (or call a capability probe defined here). Exit 0 = ok, 77 = unknown (could not test), else missing.
+#          DOCTOR_PYVER=3.15 simulates the default python3 version for the onnxruntime row (and makes its
+#          probe report "not installed"); DOCTOR_PY_CANDIDATES="/path/py1 /path/py2" replaces the search for other interpreters.
+# onnxruntime row (media-sensitive): MEDIA_SENSITIVE_PYTHON=<interpreter> selects the interpreter that has
+#          numpy+onnxruntime; otherwise python3, then the skill venv in the user cache, are probed.
+# Never run by --install: the Homebrew installer and the Packman setup (printed for the user only).
+# Fedora: --install first enables RPM Fusion (shown in the plan), then installs the full ffmpeg.
 
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -19,10 +28,16 @@ for a in "$@"; do
   case "$a" in
     --json) mode="json" ;; --print-install) mode="print" ;; --install) mode="install" ;;
     --yes) yes=1 ;; --all) all=1 ;;
-    -h|--help) sed -n '2,13p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
   esac
 done
 
+# Arch installs perl tools (exiftool) in /usr/bin/vendor_perl, which only login shells (/etc/profile.d)
+# add to PATH; non-login shells (containers, CI, agents) would report exiftool missing right after install.
+for d in /usr/bin/vendor_perl /usr/bin/site_perl /usr/bin/core_perl; do
+  [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$PATH:$d" ;; esac
+done
+export PATH
 os="$(uname -s 2>/dev/null || echo unknown)"
 distro=""
 [ -r /etc/os-release ] && distro="$(. /etc/os-release; echo "${ID:-} ${ID_LIKE:-}")"
@@ -36,31 +51,109 @@ detect_pm() {
 }
 pm="$(detect_pm)"
 SUDO=""
-if [ "$(id -u 2>/dev/null || echo 0)" != "0" ] && [ "$pm" != "brew" ] && [ "$pm" != "winget" ]; then
+if [ "$(id -u 2>/dev/null || echo 0)" != "0" ] && [ "$pm" != "brew" ] && [ "$pm" != "brew-missing" ] && [ "$pm" != "winget" ]; then
   command -v sudo >/dev/null 2>&1 && SUDO="sudo "
 fi
 
 col() {  # column index by package manager (requirements.tsv layout)
-  case "$1" in brew) echo 5 ;; apt) echo 6 ;; dnf) echo 7 ;; pacman) echo 8 ;; zypper) echo 9 ;;
+  case "$1" in brew|brew-missing) echo 5 ;; apt) echo 6 ;; dnf) echo 7 ;; pacman) echo 8 ;; zypper) echo 9 ;;
     apk) echo 10 ;; winget) echo 11 ;; *) echo 0 ;; esac
 }
-install_prefix() {
-  case "$1" in
-    brew) echo "brew install" ;; apt) echo "${SUDO}apt-get install -y" ;; dnf) echo "${SUDO}dnf install -y" ;;
-    pacman) echo "${SUDO}pacman -S --needed --noconfirm" ;; zypper) echo "${SUDO}zypper install -y" ;;
-    apk) echo "${SUDO}apk add" ;; winget) echo "winget install -e --id" ;; *) echo "" ;;
-  esac
+
+# ---- capability probes (exported so requirements.tsv checks can call them) ----
+# heic-decode: generate a tiny HEVC still with the heic brand in a private temp dir, then decode it.
+# Exit 0 = decodes, 1 = cannot decode, 77 = cannot generate a sample (encoder missing) -> unknown.
+# Limit: this proves the HEVC decoder and brand sniffing; a real camera HEIC (tiled grid) also depends
+# on the ffmpeg version, so the HEIC steps of the skills still verify each file.
+probe_heic() {
+  command -v ffmpeg >/dev/null 2>&1 || return 1
+  ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libx265 || return 77
+  local d rc=77
+  d="$(mktemp -d "${TMPDIR:-/tmp}/doctor-heic.XXXXXX" 2>/dev/null)" || return 77
+  if ffmpeg -nostdin -v error -y -f lavfi -i color=c=gray:s=64x64 -frames:v 1 -pix_fmt yuv420p \
+       -c:v libx265 -x265-params log-level=error -f mp4 -brand heic "$d/probe.heic" >/dev/null 2>&1 \
+     && [ -s "$d/probe.heic" ]; then
+    if ffmpeg -nostdin -v error -i "$d/probe.heic" -frames:v 1 -f null - >/dev/null 2>&1; then
+      echo "decodes a generated HEVC/heic sample"; rc=0
+    else rc=1; fi
+  fi
+  rm -rf "$d"
+  return $rc
+}
+export -f probe_heic
+
+# ---- onnxruntime / numpy for media-sensitive (a pip package: must live in the skill's own venv) ----
+# Wheel range of onnxruntime, hardcoded so the doctor needs no network. Checked 2026-12-09 against
+# https://pypi.org/pypi/onnxruntime/json : release 1.32.0 declares Python 3.11-3.14 (requires_python >=3.11);
+# older releases cover 3.9 (last: 1.19.2) and 3.10 (last: 1.23.2). Python 3.15 and newer: no wheel.
+# Update ONNX_PY_MAX_MINOR and the pins when PyPI adds a Python version.
+ONNX_PY_MIN_MINOR=9
+ONNX_PY_MAX_MINOR=14
+onnx_pin_for_minor() {  # python minor version -> onnxruntime pin ("" = no wheel)
+  case "$1" in 9) echo 1.19.2 ;; 10) echo 1.23.2 ;; 11|12|13|14) echo 1.32.0 ;; *) echo "" ;; esac
+}
+onnx_cache_dir() {
+  if [ -n "${XDG_CACHE_HOME:-}" ]; then echo "$XDG_CACHE_HOME/media-sensitive"
+  elif [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then echo "$HOME/Library/Caches/media-sensitive"
+  else echo "$HOME/.cache/media-sensitive"; fi
+}
+py_minor() {  # "3.15" -> 15 ; interpreter path -> its minor ("" when not Python 3)
+  local v="$1"
+  case "$v" in 3.*) ;; *) v="$("$1" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null </dev/null)" ;; esac
+  case "$v" in 3.[0-9]|3.[0-9][0-9]) echo "${v#3.}" ;; *) echo "" ;; esac
+}
+# Exit 0 = numpy+onnxruntime importable by MEDIA_SENSITIVE_PYTHON, else python3, else the cache venv.
+probe_onnxruntime() {
+  local py out
+  [ -n "${DOCTOR_PYVER:-}" ] && return 1
+  if [ -n "${MEDIA_SENSITIVE_PYTHON:-}" ]; then
+    py="$(command -v "$MEDIA_SENSITIVE_PYTHON" 2>/dev/null)" || return 1
+  else
+    if command -v python3 >/dev/null 2>&1 && out="$(python3 -c 'import onnxruntime, numpy; print(onnxruntime.__version__)' 2>/dev/null </dev/null)"; then
+      echo "$out"; return 0
+    fi
+    py="$(onnx_cache_dir)/venv/bin/python"
+    [ -x "$py" ] || return 1
+  fi
+  out="$("$py" -c 'import onnxruntime, numpy; print(onnxruntime.__version__)' 2>/dev/null </dev/null)" || return 1
+  echo "$out (via $py)"
+}
+export -f onnx_cache_dir probe_onnxruntime
+
+# ---- pure-bash JSON helpers (no python3 needed) ----
+jstr() {  # JSON string from $1; non-ASCII/control bytes are dropped so output is always valid
+  local s
+  s="$(printf '%s' "$1" | LC_ALL=C tr -cd '\11\12\15\40-\176')"
+  s=${s//\\/\\\\}; s=${s//\"/\\\"}; s=${s//$'\t'/\\t}; s=${s//$'\n'/\\n}; s=${s//$'\r'/\\r}
+  printf '"%s"' "$s"
+}
+jlist() {  # JSON list from newline-separated $1 (empty -> [])
+  local line first=1
+  printf '['
+  while IFS= read -r line; do
+    [ -z "$line" ] && continue
+    [ $first -eq 0 ] && printf ','
+    first=0; jstr "$line"
+  done <<EOF
+$1
+EOF
+  printf ']'
 }
 
-rows=(); missing_req=(); missing_opt=(); pkgs_req=(); pkgs_opt=(); notes=(); failed_req=0
+r_name=(); r_level=(); r_status=(); r_purpose=(); r_ver=(); r_url=()
+missing_req=(); missing_opt=(); pkgs_req=(); pkgs_opt=(); notes=(); failed_req=0
 c="$(col "$pm")"
 while IFS=$'\t' read -r name level check purpose brew apt dnf pacman zypper apk winget url note; do
   case "$name" in ''|\#*) continue ;; esac
-  if bash -c "$check" >/dev/null 2>&1; then
-    status="ok"
-    ver="$(bash -c "$check" 2>/dev/null | head -n1 | cut -c1-60)"
+  out="$(bash -c "$check" 2>/dev/null </dev/null)"; rc=$?
+  ver=""
+  if [ $rc -eq 0 ]; then
+    status="ok"; ver="$(printf '%s\n' "$out" | head -n1 | cut -c1-60)"
+  elif [ $rc -eq 77 ]; then
+    status="unknown"
+    notes+=("$name: could not be tested on this machine (no way to generate a sample); treat as unverified")
   else
-    status="missing"; ver=""
+    status="missing"
     pkg=""
     if [ "$c" != 0 ]; then pkg="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' "$brew" "$apt" "$dnf" "$pacman" "$zypper" "$apk" "$winget" | cut -f$((c - 4)))"; fi
     if [ "$level" = "required" ]; then
@@ -72,65 +165,165 @@ while IFS=$'\t' read -r name level check purpose brew apt dnf pacman zypper apk 
     fi
     [ -n "$note" ] && [ "$note" != "-" ] && notes+=("$name: $note")
   fi
-  rows+=("$name|$level|$status|$purpose|$ver|$url")
+  r_name+=("$name"); r_level+=("$level"); r_status+=("$status"); r_purpose+=("$purpose"); r_ver+=("$ver"); r_url+=("$url")
 done < "$REQ"
 
-uniq_words() { printf '%s\n' "$@" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' '; }
-cmd_req=""; cmd_all=""
-if [ ${#pkgs_req[@]} -gt 0 ]; then cmd_req="$(install_prefix "$pm") $(uniq_words "${pkgs_req[@]}")"; fi
-if [ ${#pkgs_req[@]} -gt 0 ] || [ ${#pkgs_opt[@]} -gt 0 ]; then
-  cmd_all="$(install_prefix "$pm") $(uniq_words "${pkgs_req[@]:-}" "${pkgs_opt[@]:-}")"
-fi
-pre=""
-case "$pm" in
-  brew-missing) pre='/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"   # Homebrew (https://brew.sh), then re-run this check' ;;
-  dnf) printf '%s\n' "${pkgs_req[@]:-}" "${pkgs_opt[@]:-}" | grep -q '^ffmpeg$' && \
-       pre="${SUDO}dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-\$(rpm -E %fedora).noarch.rpm   # RPM Fusion: full ffmpeg (Fedora's ffmpeg-free lacks libx264)" ;;
-  zypper) printf '%s\n' "${pkgs_req[@]:-}" "${pkgs_opt[@]:-}" | grep -q '^ffmpeg' && \
-       pre="# openSUSE: add the Packman repository for a full ffmpeg (https://en.opensuse.org/Additional_package_repositories#Packman)" ;;
-  none) pre="# no supported package manager found - install the tools from the URLs listed (Windows: use WSL Ubuntu)" ;;
-esac
+# When the onnxruntime row is missing: explain the interpreter situation and build the venv recipe.
+onnx_venv_cmd=""
+onnx_hint() {
+  local venv defmin="" defpy="" m p cand pin best="" bestmin=-1 others="" seen=" "
+  venv="$(onnx_cache_dir)/venv"
+  if [ -n "${DOCTOR_PYVER:-}" ]; then defmin="$(py_minor "$DOCTOR_PYVER")"; defpy="python3"
+  elif command -v python3 >/dev/null 2>&1; then defmin="$(py_minor python3)"; defpy="python3"; fi
+  if [ -n "$defpy" ] && [ -n "$defmin" ] && [ "$defmin" -ge $ONNX_PY_MIN_MINOR ] && [ "$defmin" -le $ONNX_PY_MAX_MINOR ]; then
+    best="$defpy"; bestmin="$defmin"
+    notes+=("onnxruntime: python3 (3.$defmin) has a wheel but numpy/onnxruntime are not installed in it; keep them out of system Python and use the skill venv")
+  else
+    if [ -z "$defpy" ]; then notes+=("onnxruntime: python3 not found")
+    else notes+=("onnxruntime: python3 is 3.$defmin, which has no onnxruntime wheel (supported: 3.$ONNX_PY_MIN_MINOR-3.$ONNX_PY_MAX_MINOR); the scan needs another interpreter")
+    fi
+    if [ -n "${DOCTOR_PY_CANDIDATES:-}" ]; then cand="$DOCTOR_PY_CANDIDATES"
+    else
+      cand=""
+      for m in 14 13 12 11 10 9; do
+        for p in "$(command -v python3.$m 2>/dev/null)" "/opt/homebrew/opt/python@3.$m/bin/python3.$m" "/usr/local/opt/python@3.$m/bin/python3.$m"; do
+          [ -n "$p" ] && cand="$cand $p"
+        done
+      done
+      cand="$cand /usr/bin/python3"
+    fi
+    for p in $cand; do
+      [ -x "$p" ] || continue
+      m="$(py_minor "$p")"
+      [ -n "$m" ] && [ "$m" -ge $ONNX_PY_MIN_MINOR ] && [ "$m" -le $ONNX_PY_MAX_MINOR ] || continue
+      case "$seen" in *" $m "*) continue ;; esac   # one interpreter per minor version
+      seen="$seen$m "
+      others="${others:+$others, }3.$m=$p"
+      if [ "$m" -gt "$bestmin" ]; then best="$p"; bestmin="$m"; fi
+    done
+    if [ -n "$others" ]; then notes+=("onnxruntime: compatible interpreters found: $others")
+    else notes+=("onnxruntime: no compatible interpreter (3.$ONNX_PY_MIN_MINOR-3.$ONNX_PY_MAX_MINOR) found; install one first (macOS: brew install python@3.13; Debian/Ubuntu: apt install python3.12-venv; Fedora: dnf install python3.12) and re-run")
+    fi
+  fi
+  if [ -n "$best" ]; then
+    pin="$(onnx_pin_for_minor "$bestmin")"
+    printf -v onnx_venv_cmd '%q -m venv %q && %q/bin/pip install numpy onnxruntime==%s' "$best" "$venv" "$venv" "$pin"
+    notes+=("onnxruntime: venv recipe (the skill's own environment, not system Python): $onnx_venv_cmd ; then run the scan with MEDIA_SENSITIVE_PYTHON=$venv/bin/python (scan.py also finds this venv by itself)")
+  fi
+}
+for i in "${!r_name[@]}"; do
+  [ "${r_name[$i]}" = onnxruntime ] && [ "${r_status[$i]}" = missing ] && onnx_hint
+done
 
-json_escape() { python3 -c 'import json,sys;print(json.dumps(sys.stdin.read().rstrip("\n")))' 2>/dev/null || printf '"%s"' "$(cat | sed 's/"/\\"/g')"; }
+uniq_words() { printf '%s\n' "$@" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' ' | sed 's/ *$//'; }
+
+# compute_plan PREFIX PKG...  -> sets PREFIX_cmd, PREFIX_pre (steps --install runs, one per line),
+# PREFIX_manual (steps only the user may run, one per line), PREFIX_block (reason --install refuses).
+compute_plan() {
+  local pfx="$1"; shift
+  local pkgs cmd="" pre="" manual="" block="" p
+  pkgs="$(uniq_words "$@")"
+  if [ -n "$pkgs" ]; then
+    case "$pm" in
+      brew|brew-missing) cmd="brew install $pkgs" ;;
+      apt) cmd="${SUDO}apt-get install -y $pkgs" ;;
+      dnf) cmd="${SUDO}dnf install -y $pkgs" ;;
+      pacman) cmd="${SUDO}pacman -S --needed --noconfirm $pkgs" ;;
+      zypper) cmd="${SUDO}zypper install -y $pkgs" ;;
+      apk) cmd="${SUDO}apk add $pkgs" ;;
+      winget) for p in $pkgs; do cmd="${cmd:+$cmd && }winget install -e --id $p"; done ;;
+    esac
+    case " $pkgs " in
+      *" ffmpeg "*)
+        if [ "$pm" = pacman ]; then
+          # Arch's ffmpeg needs the virtual package "jack"; with two providers pacman asks (even with
+          # --noconfirm it stops without a TTY). Name the provider: keep jack2 if installed, else pipewire-jack.
+          if ! pacman -Q pipewire-jack >/dev/null 2>&1 && ! pacman -Q jack2 >/dev/null 2>&1; then
+            cmd="${SUDO}pacman -S --needed --noconfirm $pkgs pipewire-jack"
+          elif pacman -Q jack2 >/dev/null 2>&1 && ! pacman -Q pipewire-jack >/dev/null 2>&1; then
+            cmd="${SUDO}pacman -S --needed --noconfirm $pkgs jack2"
+          fi
+        elif [ "$pm" = dnf ]; then
+          # Fedora's ffmpeg-free has no libx264: RPM Fusion's full ffmpeg must come first and replace it.
+          if ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then
+            pre="${SUDO}dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-\$(rpm -E %fedora).noarch.rpm"
+          fi
+          cmd="${SUDO}dnf install -y --allowerasing $pkgs"
+        elif [ "$pm" = zypper ]; then
+          if ! { command -v zypper >/dev/null 2>&1 && zypper lr 2>/dev/null | grep -qi packman; }; then
+            manual="# openSUSE Tumbleweed (Leap: use .../packman/suse/openSUSE_Leap_<version>/):
+${SUDO}zypper addrepo -cfp 90 https://ftp.gwdg.de/pub/linux/misc/packman/suse/openSUSE_Tumbleweed/ packman
+${SUDO}zypper dup --from packman --allow-vendor-change"
+            block="openSUSE's own ffmpeg lacks H.264/H.265/AAC codecs. Add the Packman repository first (manual steps above, run them yourself), then re-run this script."
+          fi
+        fi ;;
+    esac
+  fi
+  case "$pm" in
+    brew-missing) manual='/bin/bash -c "$(curl -fsSL https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh)"   # Homebrew (https://brew.sh); this script never runs it'
+      block="Homebrew is not installed. Install it yourself (manual step above), then re-run this script." ;;
+    none) manual="# no supported package manager found - install the tools from the URLs listed (Windows: use WSL Ubuntu)"
+      block="no supported package manager found." ;;
+  esac
+  printf -v "${pfx}_cmd" '%s' "$cmd"; printf -v "${pfx}_pre" '%s' "$pre"
+  printf -v "${pfx}_manual" '%s' "$manual"; printf -v "${pfx}_block" '%s' "$block"
+}
+compute_plan req "${pkgs_req[@]:-}"
+compute_plan all "${pkgs_req[@]:-}" "${pkgs_opt[@]:-}"
+# The skill venv is part of the "all" plan only (onnxruntime is recommended, not required).
+[ -n "$onnx_venv_cmd" ] && all_cmd="${all_cmd:+$all_cmd && }$onnx_venv_cmd"
+
+if [ $all -eq 1 ]; then sel=all; else sel=req; fi
+sel_cmd="${sel}_cmd"; sel_pre="${sel}_pre"; sel_manual="${sel}_manual"; sel_block="${sel}_block"
 
 case "$mode" in
   json)
-    printf '{"os":"%s","distro":"%s","package_manager":"%s","required_ok":%s,"tools":[' "$os" "$distro" "$pm" "$([ $failed_req -eq 0 ] && echo true || echo false)"
-    first=1
-    for r in "${rows[@]}"; do
-      IFS='|' read -r n l s p v u <<<"$r"
-      [ $first -eq 0 ] && printf ','
-      first=0
-      printf '{"name":"%s","level":"%s","status":"%s","purpose":%s,"version":%s,"url":"%s"}' "$n" "$l" "$s" "$(printf '%s' "$p" | json_escape)" "$(printf '%s' "$v" | json_escape)" "$u"
+    printf '{"os":%s,"distro":%s,"package_manager":%s,"required_ok":%s,"tools":[' "$(jstr "$os")" "$(jstr "$distro")" "$(jstr "$pm")" "$([ $failed_req -eq 0 ] && echo true || echo false)"
+    i=0
+    while [ $i -lt ${#r_name[@]} ]; do
+      [ $i -gt 0 ] && printf ','
+      printf '{"name":%s,"level":%s,"status":%s,"purpose":%s,"version":%s,"url":%s}' \
+        "$(jstr "${r_name[$i]}")" "$(jstr "${r_level[$i]}")" "$(jstr "${r_status[$i]}")" "$(jstr "${r_purpose[$i]}")" "$(jstr "${r_ver[$i]}")" "$(jstr "${r_url[$i]}")"
+      i=$((i + 1))
     done
-    printf '],"prerequisite_step":%s,"install_required":%s,"install_all":%s,"notes":%s}\n' \
-      "$(printf '%s' "$pre" | json_escape)" "$(printf '%s' "$cmd_req" | json_escape)" "$(printf '%s' "$cmd_all" | json_escape)" \
-      "$(printf '%s\n' "${notes[@]:-}" | json_escape)"
+    printf '],"prerequisite_steps":%s,"manual_steps":%s,"install_required":%s,"install_all":%s,"install_blocked":%s,"notes":%s}\n' \
+      "$(jlist "$all_pre")" "$(jlist "$all_manual")" "$(jstr "$req_cmd")" "$(jstr "$all_cmd")" "$(jstr "$all_block")" "$(jlist "$(printf '%s\n' "${notes[@]:-}")")"
     ;;
   print)
-    [ -n "$pre" ] && echo "$pre"
-    if [ $all -eq 1 ]; then echo "${cmd_all:-# nothing to install}"; else echo "${cmd_req:-# required tools already installed}"; fi
+    [ -n "${!sel_manual}" ] && echo "${!sel_manual}"
+    [ -n "${!sel_pre}" ] && echo "${!sel_pre}"
+    if [ -n "${!sel_cmd}" ]; then echo "${!sel_cmd}"
+    elif [ $all -eq 1 ]; then echo "# nothing to install"; else echo "# required tools already installed"; fi
     ;;
   install)
-    cmd="$cmd_req"; [ $all -eq 1 ] && cmd="$cmd_all"
-    if [ -z "$cmd" ]; then echo "nothing to install"; exit $failed_req; fi
-    [ -n "$pre" ] && { echo "first: $pre"; echo "(run that step yourself, then re-run this script)"; [ "$pm" = brew-missing ] || [ "$pm" = none ] && exit 1; }
-    echo "will run: $cmd"
+    if [ -z "${!sel_cmd}" ] && [ -z "${!sel_block}" ]; then echo "nothing to install"; exit $failed_req; fi
+    if [ -n "${!sel_block}" ]; then
+      [ -n "${!sel_manual}" ] && printf 'manual step(s) (never run by this script):\n%s\n' "${!sel_manual}"
+      echo "REFUSING to install: ${!sel_block}"
+      exit 1
+    fi
+    echo "plan:"
+    if [ -n "${!sel_pre}" ]; then printf '  1. %s\n  2. %s\n' "${!sel_pre}" "${!sel_cmd}"; else printf '  1. %s\n' "${!sel_cmd}"; fi
+    if [ -n "${DOCTOR_DRYRUN:-}" ]; then echo "dry-run: nothing executed"; exit 0; fi
     if [ $yes -eq 0 ]; then
       printf "proceed? [y/N] "; read -r ans
       case "$ans" in y|Y|yes|s|S|sim) ;; *) echo "cancelled"; exit 1 ;; esac
     fi
     if [ "$pm" = "apt" ]; then ${SUDO}apt-get update -qq || true; fi
-    # shellcheck disable=SC2086
-    eval "$cmd" && exec bash "$0"
+    if [ -n "${!sel_pre}" ]; then eval "${!sel_pre}" || { echo "prerequisite step failed; stopping"; exit 1; }; fi
+    eval "${!sel_cmd}" && exec bash "$0"
     ;;
   *)
     echo "prerequisites for $(basename "$(dirname "$HERE")")  (os=$os${distro:+, $distro}, package manager=$pm)"
     echo
-    for r in "${rows[@]}"; do
-      IFS='|' read -r n l s p v u <<<"$r"
-      if [ "$s" = ok ]; then printf "  [ok]      %-12s %-11s %s\n" "$n" "$l" "$v"
-      else printf "  [MISSING] %-12s %-11s %s\n" "$n" "$l" "$p"; fi
+    i=0
+    while [ $i -lt ${#r_name[@]} ]; do
+      case "${r_status[$i]}" in
+        ok) printf "  [ok]      %-12s %-11s %s\n" "${r_name[$i]}" "${r_level[$i]}" "${r_ver[$i]}" ;;
+        unknown) printf "  [unknown] %-12s %-11s %s\n" "${r_name[$i]}" "${r_level[$i]}" "${r_purpose[$i]}" ;;
+        *) printf "  [MISSING] %-12s %-11s %s\n" "${r_name[$i]}" "${r_level[$i]}" "${r_purpose[$i]}" ;;
+      esac
+      i=$((i + 1))
     done
     echo
     for n in "${notes[@]:-}"; do [ -n "$n" ] && echo "  note: $n"; done
@@ -140,12 +333,13 @@ case "$mode" in
       echo "RESULT: required tools ok."
     fi
     [ ${#missing_opt[@]} -gt 0 ] && echo "        optional missing: ${missing_opt[*]} (only needed by some steps)"
-    if [ -n "$cmd_req$cmd_all$pre" ]; then
+    if [ -n "$req_cmd$all_cmd$all_manual" ]; then
       echo
       echo "To fix (show this to the user and ask before running):"
-      [ -n "$pre" ] && echo "  $pre"
-      [ -n "$cmd_req" ] && echo "  required:  $cmd_req"
-      [ -n "$cmd_all" ] && [ "$cmd_all" != "$cmd_req" ] && echo "  + optional: $cmd_all"
+      [ -n "$all_manual" ] && printf '%s\n' "$all_manual" | sed 's/^/  /'
+      [ -n "$all_pre" ] && printf '%s\n' "$all_pre" | sed 's/^/  /'
+      [ -n "$req_cmd" ] && echo "  required:  $req_cmd"
+      [ -n "$all_cmd" ] && [ "$all_cmd" != "$req_cmd" ] && echo "  + optional: $all_cmd"
       echo "  or: bash $0 --install [--all]"
     fi
     ;;

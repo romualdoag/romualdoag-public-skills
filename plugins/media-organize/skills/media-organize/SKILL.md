@@ -37,9 +37,14 @@ decision explained.
 
 ### 0. Prerequisites
 ```bash
-bash scripts/check_prereqs.sh
+bash scripts/check_prereqs.sh --json
 ```
-Show missing tools with the printed install line and ask before installing.
+Read `required_ok`, `tools`, `notes`. If something is missing: show the user
+`prerequisite_steps` + `install_required` (or `install_all` for the optional tools too), ask,
+and only after a yes run `bash scripts/check_prereqs.sh --install --yes` (add `--all` for optional).
+If `install_blocked` is set (Homebrew or Packman missing) show `manual_steps` to the user: the
+script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's ffmpeg-free lacks
+libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
 
 ### 1. Prepare sources
 - **Google Takeout:** extract **all** zip parts into one folder first (a photo's
@@ -58,7 +63,17 @@ Options: `--tz` (zone used to convert UTC sources; default the computer's),
 `--layout keep` (rename in the current folders instead of `DEST/YYYY/`),
 `--accept-date-only` (WhatsApp-style date-without-time -> `_000000`),
 `--video-local` (treat QuickTime dates as local), `--min-age N`,
-`--overrides overrides.csv` (dates approved by the user).
+`--overrides overrides.csv` (dates approved by the user), `--include-sensitive`.
+
+Sensitive material (made by `media-sensitive`):
+- A file named `<stem>.nsfw.<ext>` keeps the marker: `YYYY-MM-DD_HHMMSS_0001.nsfw.<ext>`.
+  If ANY member of a unit (XMP/AAE/Takeout json, Live Photo partner) carries it, the whole
+  unit gets it (`.nsfw.jpg.json` for Takeout json). The marker never affects the date,
+  sequence numbers or collision checks; undo restores the exact original names.
+- Everything under a `_sensivel/` folder is SKIPPED by default (counted in `summary.txt`).
+  `--include-sensitive` organises it into `DEST/_sensivel/YYYY/` (undated:
+  `DEST/_sensivel/_revisar/`), keeping the segregation. `_sensivel/_quarentena/` is never
+  touched. Ask the user before using the flag.
 
 Read `PLAN_DIR/summary.txt` with the user: status counts, date sources,
 sequence suffixes, target years, skipped files, warnings.

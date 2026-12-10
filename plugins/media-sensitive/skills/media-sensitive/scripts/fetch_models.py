@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Download and verify the pinned models for media-sensitive (the ONLY step that uses the network).
+
+Usage:
+  fetch_models.py [--models-dir DIR] [--manifest models.json] [--only NAME ...]
+                  [--yes] [--offline] [--allow-unpinned] [--list] [--verify]
+
+  (no flags)         download the default models (detector + second opinion) after showing
+                     licences/sizes and asking for confirmation
+  --yes              skip the question (use only after the user agreed)
+  --offline          never touch the network; only verify what is already cached
+  --verify           verify cached files against their pinned SHA-256 and exit
+  --list             show the manifest and the cache state
+  --allow-unpinned   also accept entries without a published SHA-256 (prints a warning)
+  --models-dir DIR   default: $XDG_CACHE_HOME/media-sensitive/models, or
+                     ~/Library/Caches/media-sensitive/models on macOS, or ~/.cache/... elsewhere
+
+Weights are never stored in the repo. A file whose SHA-256 differs from the pin is deleted and
+refused. Entries with status "planned" are not downloadable yet.
+Exit code: 0 ok, 1 refused/failed, 2 usage.
+"""
+import argparse
+import hashlib
+import json
+import os
+import sys
+import urllib.parse
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_MANIFEST = os.path.join(HERE, "models.json")
+ALLOWED_SCHEMES = ("https", "file")  # file:// exists for offline tests with local fake models
+
+
+def default_models_dir():
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        base = xdg
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Caches")
+    else:
+        base = os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "media-sensitive", "models")
+
+
+def load_manifest(path=DEFAULT_MANIFEST):
+    with open(path, encoding="utf-8") as fh:
+        return json.load(fh)["models"]
+
+
+def model_path(models_dir, entry):
+    return os.path.join(models_dir, entry["name"], entry["filename"])
+
+
+def sha256_file(path, chunk=1 << 20):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(chunk), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def verify_file(path, sha256, size=None):
+    """Return (ok, reason). A missing pin is never ok."""
+    if not sha256:
+        return False, "no pinned SHA-256"
+    if not os.path.isfile(path):
+        return False, "file missing"
+    if size is not None and os.path.getsize(path) != size:
+        return False, "size %d != pinned %d" % (os.path.getsize(path), size)
+    got = sha256_file(path)
+    if got != sha256:
+        return False, "SHA-256 mismatch (got %s)" % got
+    return True, "ok"
+
+
+def cached_ok(models_dir, entry):
+    return verify_file(model_path(models_dir, entry), entry.get("sha256"), entry.get("size"))
+
+
+def download(url, dest, sha256, size=None):
+    """Stream to dest.part, verify, then rename. Raises ValueError on any mismatch."""
+    scheme = urllib.parse.urlparse(url).scheme
+    if scheme not in ALLOWED_SCHEMES:
+        raise ValueError("refusing URL scheme %r" % scheme)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    part = dest + ".part"
+    h = hashlib.sha256()
+    total = 0
+    req = urllib.request.Request(url, headers={"User-Agent": "media-sensitive-fetch"})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+            for block in iter(lambda: resp.read(1 << 20), b""):
+                h.update(block)
+                total += len(block)
+                out.write(block)
+        if size is not None and total != size:
+            raise ValueError("size %d != pinned %d" % (total, size))
+        if sha256 and h.hexdigest() != sha256:
+            raise ValueError("SHA-256 mismatch (got %s, pinned %s)" % (h.hexdigest(), sha256))
+        os.replace(part, dest)
+    except Exception:
+        if os.path.exists(part):
+            os.remove(part)
+        raise
+
+
+def fmt_size(n):
+    return "unknown size" if n is None else "%.1f MB" % (n / 1e6)
+
+
+def select(models, only):
+    if only:
+        names = {m["name"] for m in models}
+        for n in only:
+            if n not in names:
+                sys.exit("unknown model %r (known: %s)" % (n, ", ".join(sorted(names))))
+        return [m for m in models if m["name"] in only]
+    return [m for m in models if m.get("default")]
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--models-dir")
+    ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
+    ap.add_argument("--only", nargs="+")
+    ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--offline", action="store_true")
+    ap.add_argument("--allow-unpinned", action="store_true")
+    ap.add_argument("--list", action="store_true")
+    ap.add_argument("--verify", action="store_true")
+    a = ap.parse_args(argv)
+    mdir = a.models_dir or default_models_dir()
+    models = load_manifest(a.manifest)
+
+    if a.list:
+        print("models dir: %s" % mdir)
+        for m in models:
+            ok, why = cached_ok(mdir, m) if m.get("sha256") else (False, "unpinned")
+            print("  %-26s %-15s %-8s %-12s %s | cache: %s" % (
+                m["name"], m["role"], m.get("status", "ready"), fmt_size(m.get("size")),
+                m["licence"].split(" (")[0], "ok" if ok else why))
+        return 0
+
+    chosen = select(models, a.only)
+    if a.verify or a.offline:
+        bad = 0
+        for m in chosen:
+            ok, why = cached_ok(mdir, m)
+            print("%-26s %s" % (m["name"], "ok" if ok else "NOT READY: " + why))
+            bad += 0 if ok else 1
+        if bad:
+            print("Missing/invalid models. Run without --offline to download them "
+                  "(ask the user first): python3 %s" % os.path.abspath(__file__))
+        return 1 if bad else 0
+
+    todo = []
+    for m in chosen:
+        if m.get("status", "ready") != "ready":
+            print("REFUSED %s: status %r - not usable yet (%s)" % (m["name"], m.get("status"), m["disclosure"]))
+            return 1
+        if not m.get("sha256"):
+            if not a.allow_unpinned:
+                print("REFUSED %s: no published SHA-256. Pass --allow-unpinned only if you accept "
+                      "an unverified file." % m["name"])
+                return 1
+            print("WARNING %s: downloading WITHOUT integrity pin (--allow-unpinned)" % m["name"], file=sys.stderr)
+        if not m.get("urls"):
+            print("REFUSED %s: no download URL" % m["name"])
+            return 1
+        ok, _ = cached_ok(mdir, m) if m.get("sha256") else (False, "")
+        if not ok:
+            todo.append(m)
+    if not todo:
+        print("All selected models are already cached and verified in %s" % mdir)
+        return 0
+
+    print("Models to download into %s:" % mdir)
+    for m in todo:
+        print("\n- %s (%s, %s)\n  licence: %s\n  %s\n  from: %s" % (
+            m["name"], m["role"], fmt_size(m.get("size")), m["licence"], m["disclosure"], m["urls"][0]))
+    if not a.yes:
+        if not sys.stdin.isatty():
+            print("\nNot a terminal and --yes not given: nothing downloaded. Ask the user, then rerun with --yes.")
+            return 1
+        if input("\nDownload these files? [y/N] ").strip().lower() not in ("y", "yes", "s", "sim"):
+            print("Cancelled.")
+            return 1
+    for m in todo:
+        dest = model_path(mdir, m)
+        last = None
+        for url in m["urls"]:
+            try:
+                print("downloading %s ..." % m["name"])
+                download(url, dest, m.get("sha256"), m.get("size"))
+                last = None
+                break
+            except (ValueError, OSError) as exc:
+                last = "%s: %s" % (url, exc)
+        if last:
+            print("FAILED %s: %s" % (m["name"], last))
+            return 1
+        print("verified %s" % m["name"])
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

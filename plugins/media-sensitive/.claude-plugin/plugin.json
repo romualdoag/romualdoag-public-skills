@@ -1,0 +1,7 @@
+{
+  "name": "media-sensitive",
+  "version": "0.2.0",
+  "description": "Local, read-only scan that flags photos/videos that may contain adult sexual content so you can review them before sharing or exporting a library. Two-model agreement for 'sensitive', blurred report thumbnails, nothing leaves your machine. Apply (rename .nsfw, _sensivel/ folder, quarantine) and undo included.",
+  "license": "MIT",
+  "keywords": ["photos", "videos", "nsfw", "privacy", "onnx", "review", "local-only"]
+}

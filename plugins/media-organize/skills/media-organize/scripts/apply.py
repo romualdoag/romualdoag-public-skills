@@ -28,6 +28,9 @@ import shutil
 import sys
 from collections import OrderedDict
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import medialib as ml  # noqa: E402
+
 
 def sha256(path):
     h = hashlib.sha256()
@@ -110,6 +113,12 @@ def main():
     groups = OrderedDict()
     for op in plan["operations"]:
         groups.setdefault(op["group"], []).append(op)
+
+    # never touch a Photos library: sources, destinations, destination root (also via symlinks)
+    ml.refuse_if_photos_library(plan.get("dest"), what="plan destination")
+    for op in plan["operations"]:
+        ml.refuse_if_photos_library(op["src"], what="source")
+        ml.refuse_if_photos_library(op["dst"], what="destination")
 
     # pre-flight: sources unchanged, targets free
     problems = []

@@ -1,0 +1,6 @@
+{
+  "_note": "Maps each canonical file in shared/ to the skills whose scripts/ folder must hold a copy. media-dedup will be added here when branch wip/media-dedup merges (its check_prereqs.sh is the same doctor). requirements.tsv is per-skill and is NOT shared.",
+  "medialib.py": ["media-organize", "media-repair", "media-sensitive", "media-convert"],
+  "check_prereqs.sh": ["media-organize", "media-repair", "media-sensitive", "media-convert"],
+  "apple_playable.swift": ["media-repair", "media-convert"]
+}

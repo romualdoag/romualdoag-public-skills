@@ -1,0 +1,61 @@
+# media-sensitive
+
+Varredura **local e somente-leitura** que sinaliza fotos e vídeos com possível conteúdo sexual
+adulto, para você revisar antes de compartilhar, exportar ou reimportar uma biblioteca.
+
+**Estado (0.2.0):** scan (S02) + aplicar/desfazer (S03). Depois de revisar o relatório, a skill
+sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, mover para
+`_sensivel/`, ou quarentena).
+
+## O que faz
+- Detector de nudez (NudeNet 320n, ONNX) + segunda opinião (ViT int8, ONNX). `sensivel` só quando
+  os dois concordam; um modelo sozinho ou qualquer dúvida vai para `revisar`.
+- Vídeos: quadros em mudanças de cena + 20 pontos igualmente espaçados; `sensivel` exige >= 2
+  quadros (>= 1 s de distância) ou um quadro muito forte.
+- Live Photos, sidecars e HEIC tratados em conjunto; ignora placeholders de nuvem, arquivos
+  recentes (< 10 min) e `*.photoslibrary`.
+- Saídas em pasta separada: `plan.json`, `report.csv`, `report.html` (miniaturas **borradas**),
+  `summary.txt`, `review.csv`.
+- Nenhuma rede durante o scan; pesos baixados uma vez, com SHA-256 fixado, no cache do usuário.
+
+## Uso
+```bash
+bash plugins/media-sensitive/skills/media-sensitive/scripts/check_prereqs.sh
+python3 plugins/media-sensitive/skills/media-sensitive/scripts/fetch_models.py     # pergunta antes
+python3 plugins/media-sensitive/skills/media-sensitive/scripts/scan.py FOTOS --out ~/relatorio
+python3 -I plugins/media-sensitive/tests/run_tests.py
+```
+
+## Aplicar e desfazer
+```bash
+S=plugins/media-sensitive/skills/media-sensitive/scripts
+python3 $S/apply.py RELATORIO/plan.json --disposition rename            # simulação (padrão)
+python3 $S/apply.py RELATORIO/plan.json --disposition rename --apply
+python3 $S/apply.py RELATORIO/plan.json --disposition move --dest DESTINO --tiers sensitive,review --apply
+python3 $S/apply.py RELATORIO/plan.json --disposition quarantine --dest DESTINO --only review.csv --apply
+python3 $S/undo.py RELATORIO/journal.jsonl
+python3 $S/apply.py --purge-quarantine --journal RELATORIO/journal.jsonl   # lista + token; apagar: --yes --confirm TOKEN
+```
+- `rename`: `foto.nsfw.jpg`; sidecars e par de Live Photo recebem o mesmo marcador; idempotente.
+- `move`: `DESTINO/_sensivel/AAAA/` (ou `sem-data/`), unidade junta, permissões herdadas.
+- `quarantine`: `DESTINO/_sensivel/_quarentena/<caminho relativo>`; exclusão definitiva só com
+  `--purge-quarantine` + `--yes` + token impresso pela ferramenta; nunca é o padrão.
+- Recusa plano desatualizado (tamanho, data ou SHA-256), `*.photoslibrary`, pastas de referência
+  (`--reference`) e colisões de nome; nunca sobrescreve; verifica SHA-256 após cada operação;
+  grava `journal.jsonl` e `mapping.csv`. `undo.py` recusa a unidade cujo arquivo mudou depois.
+
+## Limites
+Ferramenta de triagem, não veredito: falsos positivos (praia, bebês, arte, médico) e falsos
+negativos (desenhos, vídeos longos). Limiares provisórios até a calibração (S04). Leia
+`skills/media-sensitive/references/ethics-limits.md` (inclui o que fazer se suspeitar de conteúdo
+sexual envolvendo criança: parar e denunciar às autoridades) e `privacy.md` (licença AGPL-3.0 do NudeNet).
+
+## Instalação
+
+Pelo instalador do repositório: `./install.sh --agent all --skill media-sensitive`
+ou, no Claude Code:
+```
+/plugin marketplace add romualdoag/romualdoag-public-skills
+/plugin install media-sensitive --marketplace romualdoag/romualdoag-public-skills
+```
+Detalhes por cliente: [README principal](../../README.md#instalação).

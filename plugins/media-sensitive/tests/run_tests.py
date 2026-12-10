@@ -1,0 +1,748 @@
+#!/usr/bin/env python3
+"""Offline tests for media-sensitive. SYNTHETIC files only (ffmpeg test patterns), mock classifier.
+
+Usage: python3 -I tests/run_tests.py
+No network, no model weights, no numpy needed (numpy/real-model checks skip gracefully).
+"""
+import csv
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPTS = os.path.join(ROOT, "skills", "media-sensitive", "scripts")
+sys.path.insert(0, SCRIPTS)
+import apply as ap  # noqa: E402
+import fetch_models as fm  # noqa: E402
+import frames as fr  # noqa: E402
+import tiers  # noqa: E402
+
+FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
+passed, failed = 0, []
+
+
+def check(name, cond, detail=""):
+    global passed
+    if cond:
+        passed += 1
+        print("ok   %s" % name)
+    else:
+        failed.append(name)
+        print("FAIL %s %s" % (name, detail))
+
+
+def sh(cmd, env=None):
+    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+
+def old(path, minutes=60):
+    t = time.time() - minutes * 60
+    os.utime(path, (t, t))
+
+
+def img(path, src="testsrc2=size=160x120"):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    r = sh(FF + ["-f", "lavfi", "-i", src, "-frames:v", "1", path])
+    assert r.returncode == 0, r.stderr
+    old(path)
+
+
+def vid(path, dur=3, src=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    src = src or "testsrc2=size=96x64:rate=5:duration=%d" % dur
+    r = sh(FF + ["-f", "lavfi", "-i", src, "-c:v", "libx264", "-pix_fmt", "yuv420p", path])
+    assert r.returncode == 0, r.stderr
+    old(path)
+
+
+def scan(roots, out, mock=None, extra=()):
+    cmd = [sys.executable, "-I", os.path.join(SCRIPTS, "scan.py")] + list(roots) + ["--out", out]
+    if mock:
+        cmd += ["--mock", mock]
+    return sh(cmd + list(extra))
+
+
+def write_json(path, data):
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(data, fh)
+    return path
+
+
+def plan_of(out):
+    with open(os.path.join(out, "plan.json"), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def tier_of(plan, basename):
+    for u in plan["units"]:
+        if any(os.path.basename(f["path"]) == basename for f in u["files"]):
+            return u["tier"]
+    return None
+
+
+def tree(root):
+    snap = []
+    for d, dirs, files in os.walk(root):
+        for n in sorted(dirs + files):
+            p = os.path.join(d, n)
+            st = os.stat(p)
+            snap.append((p, st.st_size, st.st_mtime_ns))
+    return sorted(snap)
+
+
+def gradient(path):
+    """Sum of absolute horizontal gradients of a grey decode (high = sharp)."""
+    p = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", path, "-vf", "scale=128:96,format=gray",
+                        "-f", "rawvideo", "-"], capture_output=True)
+    b = p.stdout
+    return sum(abs(b[i] - b[i - 1]) for i in range(1, len(b)) if i % 128)
+
+
+def main():
+    work = tempfile.mkdtemp(prefix="ms-tests-")
+    try:
+        run(work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print("\n%d passed, %d failed" % (passed, len(failed)))
+    if failed:
+        print("failed: " + ", ".join(failed))
+    return 1 if failed else 0
+
+
+def run(work):
+    th = tiers.thresholds()
+
+    # ---- tier rules ------------------------------------------------------------------
+    ft = lambda core=0, second=None, body=0, cov=0: tiers.frame_tier(
+        {"det_core": core, "det_body": body, "det_covered": cov, "second": second}, th)
+    check("tier: both models agree -> sensitive", ft(0.7, 0.6) == "sensitive")
+    check("tier: detector alone -> review", ft(0.7, 0.1) == "review")
+    check("tier: second opinion alone -> review", ft(0.0, 0.9) == "review")
+    check("tier: second opinion missing -> never sensitive", ft(0.99, None) == "review")
+    check("tier: very strong detector + weak second -> sensitive", ft(0.9, 0.35) == "sensitive")
+    check("tier: nothing -> safe", ft(0.05, 0.1) == "safe")
+    check("tier: body region -> review only", ft(0, 0.9, body=0.9) == "review" and ft(0, 0.2, body=0.6) == "review")
+    check("tier: covered + moderate second -> review", ft(0, 0.45, cov=0.6) == "review")
+    strict, lenient = tiers.thresholds(0.4, 0.2), tiers.thresholds(0.8, 0.5)
+    f = {"det_core": 0.5, "second": 0.5}
+    check("tier: --sensitive-at/--review-at move the thresholds",
+          tiers.frame_tier(f, strict) == "sensitive" and tiers.frame_tier(f, lenient) == "review")
+    mk = lambda tier, t, core=0.7: {"tier": tier, "t": t, "det_core": core}
+    check("video: 1 weak hit frame -> review", tiers.unit_tier([mk("sensitive", 1), mk("safe", 2)], th, True)[0] == "review")
+    check("video: 2 hit frames >= 1 s apart -> sensitive",
+          tiers.unit_tier([mk("sensitive", 1), mk("sensitive", 2.5)], th, True)[0] == "sensitive")
+    check("video: 2 hit frames < 1 s apart -> review",
+          tiers.unit_tier([mk("sensitive", 1), mk("sensitive", 1.3)], th, True)[0] == "review")
+    check("video: 1 very strong frame -> sensitive", tiers.unit_tier([mk("sensitive", 1, 0.9)], th, True)[0] == "sensitive")
+    check("image: single hit stays sensitive", tiers.unit_tier([mk("sensitive", 0)], th, False)[0] == "sensitive")
+
+    # ---- sampling --------------------------------------------------------------------
+    even = fr.even_points(100.0, 20)
+    check("sampling: 20 midpoints", len(even) == 20 and abs(even[0] - 2.5) < 1e-9 and abs(even[-1] - 97.5) < 1e-9)
+    merged = fr.merge_sample_times(even, [2.6, 10.0, 10.2, 50.0], 100.0, window=0.5, after_cut=0.0)
+    check("sampling: scene frames within 0.5 s of an instant are dropped, others kept once",
+          sum(1 for t in merged if t not in even) == 2 and 10.0 in merged and 10.2 not in merged
+          and 2.6 not in merged and 50.0 in merged)
+    check("sampling: strobe clip is capped", len(fr.merge_sample_times(even, [i * 0.6 for i in range(1, 500)], 300.0,
+                                                                          cap=60)) <= 20 + 60)
+
+    # ---- fixtures + scan -------------------------------------------------------------
+    lib = os.path.join(work, "lib")
+    img(os.path.join(lib, "a_agree.jpg"))
+    img(os.path.join(lib, "b_detonly.jpg"))
+    img(os.path.join(lib, "c_secondonly.jpg"))
+    img(os.path.join(lib, "d_nosecond.jpg"), "color=c=blue:size=160x120")
+    img(os.path.join(lib, "e_clean.jpg"), "color=c=green:size=160x120")
+    img(os.path.join(lib, "live", "IMG_0001.jpg"))
+    vid(os.path.join(lib, "live", "IMG_0001.mov"), 2)
+    with open(os.path.join(lib, "live", "IMG_0001.xmp"), "w") as fh:
+        fh.write("<x/>")
+    old(os.path.join(lib, "live", "IMG_0001.xmp"))
+    vid(os.path.join(lib, "v_weak.mp4"), 3)
+    vid(os.path.join(lib, "v_two.mp4"), 3)
+    vid(os.path.join(lib, "v_close.mp4"), 3)
+    multi = os.path.join(lib, "v_scenes.mp4")  # 30 s, two hard cuts at 12 s and 24 s
+    if True:
+        r = sh(FF + ["-filter_complex", "color=c=red:s=96x64:r=5:d=12[a];color=c=blue:s=96x64:r=5:d=12[b];"
+                     "color=c=yellow:s=96x64:r=5:d=6[c];[a][b][c]concat=n=3:v=1:a=0[o]", "-map", "[o]",
+                     "-c:v", "libx264", "-pix_fmt", "yuv420p", multi])
+        assert r.returncode == 0, r.stderr
+        old(multi)
+    open(os.path.join(lib, "notes.txt"), "w").write("not media")
+    os.makedirs(os.path.join(lib, "Old.photoslibrary", "originals"))
+    img(os.path.join(lib, "Old.photoslibrary", "originals", "p.jpg"))
+    young = os.path.join(lib, "young.jpg")
+    img(young)
+    os.utime(young, None)  # modified just now
+
+    mock = write_json(os.path.join(work, "mock.json"), {"files": {
+        "a_agree.jpg": {"det_core": 0.8, "second": 0.7},
+        "b_detonly.jpg": {"det_core": 0.8, "second": 0.1},
+        "c_secondonly.jpg": {"det_core": 0.0, "second": 0.9},
+        "d_nosecond.jpg": {"det_core": 0.95},
+        "e_clean.jpg": {"det_core": 0.02, "second": 0.05},
+        "IMG_0001.jpg": {"det_core": 0.1, "second": 0.1},
+        "IMG_0001.mov": {"default": {}, "frames": {"4": {"det_core": 0.7, "second": 0.6}}},
+        "v_weak.mp4": {"default": {}, "frames": {"3": {"det_core": 0.7, "second": 0.6}}},
+        "v_two.mp4": {"default": {}, "frames": {"3": {"det_core": 0.7, "second": 0.6},
+                                                 "10": {"det_core": 0.7, "second": 0.6}}},
+        "v_close.mp4": {"default": {}, "frames": {"3": {"det_core": 0.7, "second": 0.6},
+                                                   "5": {"det_core": 0.7, "second": 0.6}}},
+        "v_scenes.mp4": {"default": {"det_core": 0.01, "second": 0.01}},
+    }})
+    before = tree(lib)
+    out1 = os.path.join(work, "out1")
+    r = scan([lib], out1, mock, ["--min-age", "10"])
+    check("scan runs with the mock backend", r.returncode == 0, r.stderr[-300:])
+    plan = plan_of(out1)
+    check("scan: both models agree -> sensitive", tier_of(plan, "a_agree.jpg") == "sensitive")
+    check("scan: detector alone -> review", tier_of(plan, "b_detonly.jpg") == "review")
+    check("scan: second opinion alone -> review", tier_of(plan, "c_secondonly.jpg") == "review")
+    check("scan: second opinion missing for the file -> review, not sensitive", tier_of(plan, "d_nosecond.jpg") == "review")
+    check("scan: clean image -> safe", tier_of(plan, "e_clean.jpg") == "safe")
+    check("video: 1 weak hit frame -> review", tier_of(plan, "v_weak.mp4") == "review")
+    check("video: 2 hit frames -> sensitive", tier_of(plan, "v_two.mp4") == "sensitive")
+    check("video: 2 hit frames < 1 s apart -> review", tier_of(plan, "v_close.mp4") == "review")
+    live = [u for u in plan["units"] if any(f["path"].endswith("IMG_0001.jpg") for f in u["files"])]
+    check("Live Photo: still + video + sidecar form ONE unit",
+          len(live) == 1 and len(live[0]["files"]) == 2 and len(live[0]["sidecars"]) == 1)
+    check("Live Photo: unit takes the most severe member tier (one weak video frame -> review)",
+          live and live[0]["tier"] == "review")
+    sc = [u for u in plan["units"] if u["files"][0]["path"].endswith("v_scenes.mp4")][0]
+    ts = [f["t"] for f in sc["frames"]]
+    even30 = fr.even_points(30.0, 20)
+    extra = [t for t in ts if all(abs(t - e) > 1e-3 for e in even30)]
+    check("sampling: video has 20 even points + the 2 scene frames, sorted",
+          len(ts) == 22 and ts == sorted(ts) and len(extra) == 2, "n=%d extra=%s" % (len(ts), extra))
+    check("sampling: scene frames sit just after the cuts (12 s, 24 s)",
+          len(extra) == 2 and abs(extra[0] - 12.08) < 0.3 and abs(extra[1] - 24.08) < 0.3, str(extra))
+    skipped = {os.path.basename(s["path"]): s["reason"] for s in plan["skipped"]}
+    check("young file (< --min-age) skipped", "young.jpg" in skipped and "modified less" in skipped["young.jpg"])
+    check("*.photoslibrary content skipped", not any("photoslibrary" in u["files"][0]["path"] for u in plan["units"])
+          and any("Photos library" in s["reason"] for s in plan["skipped"]))
+    check("scan never writes inside the scanned root", tree(lib) == before)
+
+    # thumbnails
+    t_img = [u for u in plan["units"] if u["files"][0]["path"].endswith("a_agree.jpg")][0]
+    thumb = os.path.join(out1, t_img["thumb"] or "missing")
+    check("blurred thumbnail exists for flagged files", os.path.isfile(thumb))
+    check("no thumbnail for safe files", [u for u in plan["units"] if u["tier"] == "safe" and u["thumb"]] == [])
+    if os.path.isfile(thumb):
+        out_nb = os.path.join(work, "out_noblur")
+        r2 = scan([lib], out_nb, mock, ["--no-blur"])
+        thumb_nb = os.path.join(out_nb, plan_of(out_nb)["units"][0]["thumb"])
+        check("--no-blur prints a warning", "NOT be blurred" in r2.stderr)
+        check("blurred thumbnail differs from the unblurred one and has far less detail",
+              hashlib.sha256(open(thumb, "rb").read()).digest() != hashlib.sha256(open(thumb_nb, "rb").read()).digest()
+              and gradient(thumb) < 0.6 * gradient(thumb_nb), "%s vs %s" % (gradient(thumb), gradient(thumb_nb)))
+        check("--no-blur report carries a visible warning", "NOT blurred" in open(os.path.join(out_nb, "report.html")).read())
+    html_text = open(os.path.join(out1, "report.html"), encoding="utf-8").read()
+    check("report.html lists flagged files and uses relative blurred thumbs", "thumbs/" in html_text and "a_agree.jpg" in html_text)
+    with open(os.path.join(out1, "review.csv"), newline="", encoding="utf-8") as fh:
+        rows = list(csv.reader(fh))
+    check("review.csv holds only `review` units (+ decision column)",
+          rows[0][-1].startswith("decision") and all(r[0] == "review" for r in rows[1:]) and len(rows) > 1)
+    check("summary.txt and report.csv written", os.path.getsize(os.path.join(out1, "summary.txt")) > 0
+          and os.path.isfile(os.path.join(out1, "report.csv")))
+
+    # determinism
+    out2 = os.path.join(work, "out2")
+    scan([lib], out2, mock, ["--min-age", "10"])
+    check("plan.json is deterministic",
+          open(os.path.join(out1, "plan.json"), "rb").read() == open(os.path.join(out2, "plan.json"), "rb").read())
+
+    # refusals
+    r = scan([os.path.join(lib, "Old.photoslibrary")], os.path.join(work, "o3"), mock)
+    check("refuses a *.photoslibrary root", r.returncode != 0 and "Photos library" in (r.stderr + r.stdout))
+    r = scan([lib], os.path.join(lib, "out_inside"), mock)
+    check("refuses --out inside a scanned root", r.returncode != 0 and not os.path.exists(os.path.join(lib, "out_inside")))
+    r = scan([lib], os.path.join(work, "o4"), None, ["--models-dir", os.path.join(work, "no-models")])
+    check("without models/onnxruntime: exits 3 with the doctor command, scans nothing",
+          r.returncode == 3 and "check_prereqs.sh" in r.stderr and "fetch_models.py" in r.stderr
+          and not os.path.exists(os.path.join(work, "o4", "plan.json")))
+    r = scan([lib], os.path.join(work, "o5"), mock, ["--no-second-opinion"])
+    check("--no-second-opinion: nothing can be sensitive",
+          r.returncode == 0 and all(u["tier"] != "sensitive" for u in plan_of(os.path.join(work, "o5"))["units"]))
+    nm = write_json(os.path.join(work, "mock_nosec.json"), {"second_opinion": False, "files": {
+        "a_agree.jpg": {"det_core": 0.99, "second": 0.99}}})
+    scan([lib], os.path.join(work, "o6"), nm)
+    check("second opinion unavailable -> no sensitive tier, only review", tier_of(plan_of(os.path.join(work, "o6")), "a_agree.jpg") == "review")
+
+    # ---- fetch_models ------------------------------------------------------------------
+    blob = os.path.join(work, "fake.onnx")
+    open(blob, "wb").write(b"tiny fake model" * 10)
+    good = hashlib.sha256(open(blob, "rb").read()).hexdigest()
+    size = os.path.getsize(blob)
+    uri = "file://" + blob
+
+    def manifest(sha, status="ready", sz=size, urls=None):
+        return write_json(os.path.join(work, "m.json"), {"models": [{
+            "name": "fake", "role": "detector", "default": True, "status": status, "filename": "fake.onnx",
+            "urls": [uri] if urls is None else urls, "sha256": sha, "size": sz, "licence": "TEST", "disclosure": "test"}]})
+    fetch = lambda m, d, *x: sh([sys.executable, "-I", os.path.join(SCRIPTS, "fetch_models.py"), "--manifest", m,
+                                 "--models-dir", d] + list(x))
+    d1 = os.path.join(work, "cache1")
+    r = fetch(manifest("0" * 64), d1, "--yes")
+    check("fetch: SHA-256 mismatch is refused and nothing is left in the cache",
+          r.returncode == 1 and "mismatch" in r.stdout and not os.path.exists(os.path.join(d1, "fake", "fake.onnx"))
+          and not os.path.exists(os.path.join(d1, "fake", "fake.onnx.part")))
+    r = fetch(manifest(None), d1, "--yes")
+    check("fetch: entry without a published hash is refused", r.returncode == 1 and "REFUSED" in r.stdout
+          and not os.path.exists(os.path.join(d1, "fake", "fake.onnx")))
+    r = fetch(manifest(None, sz=None), d1, "--yes", "--allow-unpinned")
+    check("fetch: --allow-unpinned downloads with a warning", r.returncode == 0 and "WITHOUT integrity" in r.stderr)
+    shutil.rmtree(d1)
+    r = fetch(manifest(good, status="planned"), d1, "--yes")
+    check("fetch: planned entries are refused", r.returncode == 1 and "REFUSED" in r.stdout)
+    r = fetch(manifest(good), d1)
+    check("fetch: without --yes and without a terminal nothing is downloaded", r.returncode == 1 and not os.path.exists(d1))
+    r = fetch(manifest(good), d1, "--yes", "--offline")
+    check("fetch: --offline never downloads", r.returncode == 1 and not os.path.exists(os.path.join(d1, "fake")))
+    r = fetch(manifest(good), d1, "--yes")
+    check("fetch: pinned file downloads and verifies; licence shown first",
+          r.returncode == 0 and "licence: TEST" in r.stdout and os.path.isfile(os.path.join(d1, "fake", "fake.onnx")))
+    check("fetch: cached file passes --offline verification", fetch(manifest(good), d1, "--offline").returncode == 0)
+    with open(os.path.join(d1, "fake", "fake.onnx"), "ab") as fh:
+        fh.write(b"x")
+    check("fetch: tampered cache file is detected", fetch(manifest(good), d1, "--verify").returncode == 1)
+    check("fetch: https only (no http)", "refusing URL scheme" in str(
+        subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, %r); import fetch_models as f; "
+                        "f.download('http://example.invalid/x', %r, None)" % (SCRIPTS, os.path.join(work, "x")),
+                        ], capture_output=True, text=True).stderr))
+    mj = fm.load_manifest()
+    nn = [m for m in mj if m["name"] == "nudenet-320n"][0]
+    check("models.json: NudeNet 320n pinned with the researched hash and AGPL disclosure",
+          nn["sha256"] == "c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f"
+          and "AGPL" in nn["licence"] and nn["size"] == 12150158)
+    check("models.json: every default entry is pinned or explicitly null", all(
+        (m["sha256"] is None) or len(m["sha256"]) == 64 for m in mj))
+    env = dict(os.environ, XDG_CACHE_HOME=os.path.join(work, "xdg"))
+    p = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, %r); import fetch_models as f; "
+                        "print(f.default_models_dir())" % SCRIPTS], capture_output=True, text=True, env=env)
+    check("cache dir honours XDG_CACHE_HOME", p.stdout.strip() == os.path.join(work, "xdg", "media-sensitive", "models"))
+
+    # ---- numpy / real model (skip gracefully) ----------------------------------------------
+    try:
+        import numpy as np
+        import classify
+        out = np.zeros((1, 22, 5), dtype=np.float32)
+        for k, (cx, cy, w, h, cls, sc) in enumerate([(50, 50, 20, 20, 4, 0.9), (52, 50, 20, 20, 4, 0.8),
+                                                      (200, 200, 30, 30, 1, 0.99), (150, 80, 20, 20, 2, 0.6)]):
+            out[0, :4, k] = [cx, cy, w, h]
+            out[0, 4 + cls, k] = sc
+        best = classify.decode_yolo(out)
+        res = classify.summarize(best)
+        check("decode: NMS merges overlapping boxes, keeps best score per class",
+              abs(best.get("FEMALE_GENITALIA_EXPOSED", 0) - 0.9) < 1e-6 and len(best) == 3)
+        check("decode: FACE_* never reaches the summary", res["top"] != "FACE_FEMALE" and abs(res["det_core"] - 0.9) < 1e-6
+              and abs(res["det_body"] - 0.6) < 1e-6)
+    except ImportError:
+        print("skip numpy decode test (numpy not installed)")
+    try:
+        import onnxruntime  # noqa: F401
+        import numpy  # noqa: F401
+        import classify
+        classify.RealBackend(fm.default_models_dir())
+        have = True
+    except Exception:
+        have = False
+    if have:
+        o7 = os.path.join(work, "o7")
+        r = sh([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib, "--out", o7])
+        check("real models: scan runs on synthetic files without flagging them sensitive",
+              r.returncode == 0 and all(u["tier"] != "sensitive" for u in plan_of(o7)["units"]), r.stderr[-300:])
+    else:
+        print("skip real-model test (onnxruntime or verified weights absent)")
+
+    apply_tests(work)
+    date_tests(work)
+
+
+# ---- apply / undo ----------------------------------------------------------------------------
+def sha_of(path):
+    with open(path, "rb") as fh:
+        return hashlib.sha256(fh.read()).hexdigest()
+
+
+def snap(root):
+    """{relative path: sha256} of every file under root."""
+    out = {}
+    for d, _, files in os.walk(root):
+        for n in files:
+            p = os.path.join(d, n)
+            out[os.path.relpath(p, root)] = sha_of(p)
+    return out
+
+
+def put(root, rel, data):
+    p = os.path.join(root, rel)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, "wb") as fh:
+        fh.write(data)
+    old(p)
+    return p
+
+
+def frec(root, rel, role):
+    p = os.path.join(root, rel)
+    st = os.stat(p)
+    return {"path": p, "rel": rel, "role": role, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+            "sha256": sha_of(p)}
+
+
+def mkplan(path, root, units, references=()):
+    us = []
+    for i, (tier, files, sides, extra) in enumerate(units):
+        u = {"id": "u%d" % i, "tier": tier, "files": [frec(root, f, r) for f, r in files],
+             "sidecars": [frec(root, s, "sidecar") for s in sides], "frames": [], "notes": []}
+        u.update(extra)
+        us.append(u)
+    plan = {"schema": 1, "tool": "media-sensitive", "version": "t", "settings": {"references": list(references)},
+            "summary": {}, "units": us, "skipped": []}
+    write_json(path, plan)
+    return plan
+
+
+def run_apply(args):
+    return sh([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py")] + args)
+
+
+def run_undo(args):
+    return sh([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py")] + args)
+
+
+def token_of(r):
+    t = [l.split()[-1] for l in r.stdout.splitlines() if "Confirmation token" in l]
+    return t[0] if t else None
+
+
+def apply_tests(work):
+    def world(name):
+        w = os.path.join(work, name)
+        lib, out = os.path.join(w, "lib"), os.path.join(w, "out")
+        os.makedirs(out)
+        put(lib, "2021/IMG_0001.heic", b"still-1")
+        put(lib, "2021/IMG_0001.mov", b"live-1")
+        put(lib, "2021/IMG_0001.xmp", b"<x1/>")
+        put(lib, "2021/IMG_0001.heic.json", b"{}")
+        put(lib, "misc/solo.jpg", b"solo")
+        put(lib, "misc/review.jpg", b"rev")
+        put(lib, "misc/clean.jpg", b"clean")
+        units = [("sensitive", [("2021/IMG_0001.heic", "image"), ("2021/IMG_0001.mov", "video")],
+                  ["2021/IMG_0001.xmp", "2021/IMG_0001.heic.json"], {"capture_date": "2021-05-01T12:00:00"}),
+                 ("sensitive", [("misc/solo.jpg", "image")], [], {}),
+                 ("review", [("misc/review.jpg", "image")], [], {}),
+                 ("safe", [("misc/clean.jpg", "image")], [], {})]
+        plan = os.path.join(out, "plan.json")
+        mkplan(plan, lib, units)
+        return lib, out, plan, os.path.join(w, "dest")
+
+    # dry run changes nothing
+    lib, out, plan, dest = world("a1")
+    before = snap(lib)
+    jr = os.path.join(out, "journal.jsonl")
+    r = run_apply([plan, "--disposition", "rename"])
+    check("dry run is the default: prints the plan, changes nothing",
+          r.returncode == 0 and "[dry-run]" in r.stdout and snap(lib) == before and not os.path.exists(jr),
+          r.stdout + r.stderr)
+    run_apply([plan, "--disposition", "quarantine", "--dest", dest])
+    check("dry run (quarantine) creates nothing", snap(lib) == before and not os.path.exists(dest))
+    r = run_apply([plan])
+    check("disposition is mandatory (the agent must ask)", r.returncode != 0)
+
+    # rename
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    after = snap(lib)
+    check("rename: every unit member gets .nsfw (still, Live Photo video, xmp, json sidecar)",
+          r.returncode == 0 and all(k in after for k in (
+              "2021/IMG_0001.nsfw.heic", "2021/IMG_0001.nsfw.mov", "2021/IMG_0001.nsfw.xmp",
+              "2021/IMG_0001.nsfw.heic.json", "misc/solo.nsfw.jpg")), r.stdout + r.stderr)
+    check("rename: only the selected tier (sensitive) is touched",
+          "misc/review.jpg" in after and "misc/clean.jpg" in after and len(after) == len(before))
+    check("rename: content byte-identical", sorted(after.values()) == sorted(before.values()))
+    check("journal.jsonl and mapping.csv written",
+          os.path.isfile(jr) and os.path.isfile(os.path.join(out, "mapping.csv"))
+          and sum(1 for _ in open(os.path.join(out, "mapping.csv"))) == 6)
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("rename is idempotent: second run changes nothing, no .nsfw.nsfw",
+          r.returncode == 0 and snap(lib) == after and not any(".nsfw.nsfw" in k for k in snap(lib)), r.stdout)
+    plan2 = os.path.join(out, "plan2.json")  # a plan made AFTER the rename (names already marked)
+    mkplan(plan2, lib, [("sensitive", [("misc/solo.nsfw.jpg", "image")], [], {})])
+    r = run_apply([plan2, "--disposition", "rename", "--apply", "--journal", os.path.join(out, "j2.jsonl")])
+    check("rename: already-marked name is left alone", r.returncode == 0 and snap(lib) == after, r.stdout)
+    r = run_undo([jr])
+    check("undo of rename: byte-identical round trip", r.returncode == 0 and snap(lib) == before, r.stdout)
+    r = run_undo([jr])
+    check("undo twice is harmless", r.returncode == 0 and snap(lib) == before)
+
+    run_apply([plan, "--disposition", "rename", "--tiers", "sensitive,review", "--apply"])
+    check("--tiers sensitive,review includes review but never safe",
+          "misc/review.nsfw.jpg" in snap(lib) and "misc/clean.jpg" in snap(lib))
+    run_undo([jr])
+
+    only = os.path.join(out, "review.csv")
+    with open(only, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["tier", "path", "decision (keep / sensitive)"])
+        w.writerow(["review", os.path.join(lib, "misc", "review.jpg"), "sensitive"])
+        w.writerow(["review", os.path.join(lib, "misc", "solo.jpg"), "keep"])
+    run_apply([plan, "--disposition", "rename", "--only", only, "--apply"])
+    s = snap(lib)
+    check("--only: exactly the rows the user marked `sensitive`",
+          "misc/review.nsfw.jpg" in s and "misc/solo.jpg" in s and "2021/IMG_0001.heic" in s)
+    run_undo([jr])
+    check("undo after --only restores everything", snap(lib) == before)
+
+    # move
+    r = run_apply([plan, "--disposition", "move", "--dest", dest, "--apply"])
+    ds = snap(dest)
+    check("move: unit kept together under _sensivel/<capture year>/, sidecars included",
+          r.returncode == 0 and all(k in ds for k in (
+              "_sensivel/2021/IMG_0001.heic", "_sensivel/2021/IMG_0001.mov", "_sensivel/2021/IMG_0001.xmp",
+              "_sensivel/2021/IMG_0001.heic.json")), r.stdout)
+    check("move: no capture date in the plan -> sem-data (never invented)", "_sensivel/sem-data/solo.jpg" in ds)
+    check("move: originals gone, others untouched",
+          "2021/IMG_0001.heic" not in snap(lib) and "misc/review.jpg" in snap(lib))
+    check("move: folder permissions inherited (no 0700)",
+          (os.stat(os.path.join(dest, "_sensivel")).st_mode & 0o777) == (os.stat(dest).st_mode & 0o777))
+    r = run_undo([jr])
+    check("undo of move: byte-identical, destination folders removed",
+          r.returncode == 0 and snap(lib) == before and not os.path.exists(os.path.join(dest, "_sensivel")), r.stdout)
+
+    # quarantine + purge
+    r = run_apply([plan, "--disposition", "quarantine", "--dest", dest, "--apply"])
+    ds = snap(dest)
+    check("quarantine: _sensivel/_quarentena/<relative path>, sidecars included",
+          r.returncode == 0 and all(k in ds for k in (
+              "_sensivel/_quarentena/2021/IMG_0001.heic", "_sensivel/_quarentena/2021/IMG_0001.xmp",
+              "_sensivel/_quarentena/2021/IMG_0001.mov", "_sensivel/_quarentena/misc/solo.jpg")), r.stdout)
+    r = run_undo([jr])
+    check("undo of quarantine: byte-identical", snap(lib) == before and r.returncode == 0, r.stdout)
+    run_apply([plan, "--disposition", "quarantine", "--dest", dest, "--apply"])
+    r = run_apply(["--purge-quarantine", "--journal", jr])
+    tok = token_of(r)
+    check("purge without --yes lists, prints a token and deletes nothing",
+          r.returncode == 2 and tok and len(snap(dest)) == 5, r.stdout)
+    r = run_apply(["--purge-quarantine", "--journal", jr, "--yes"])
+    check("purge with --yes but no token -> refused, nothing deleted",
+          r.returncode == 1 and len(snap(dest)) == 5, r.stdout)
+    r = run_apply(["--purge-quarantine", "--journal", jr, "--yes", "--confirm", "deadbeef"])
+    check("purge with a wrong token -> refused", r.returncode == 1 and len(snap(dest)) == 5)
+    r = run_apply(["--purge-quarantine", "--journal", jr, "--confirm", tok])
+    check("purge with a token but no --yes -> refused", r.returncode == 2 and len(snap(dest)) == 5)
+    stray = put(dest, "_sensivel/_quarentena/not_in_journal.jpg", b"stray")
+    tok = token_of(run_apply(["--purge-quarantine", "--journal", jr]))
+    r = run_apply(["--purge-quarantine", "--journal", jr, "--yes", "--confirm", tok])
+    check("purge deletes only journal-recorded files (a stray file is kept)",
+          r.returncode == 0 and os.path.exists(stray) and len(snap(dest)) == 1, r.stdout)
+    r = run_undo([jr])
+    check("undo after purge reports what cannot be restored",
+          "cannot be restored" in r.stdout and "solo.jpg" in r.stdout and "heic" in r.stdout, r.stdout)
+
+    # a quarantined file modified afterwards is never purged and blocks its unit's undo
+    lib, out, plan, dest = world("a2")
+    jr = os.path.join(out, "journal.jsonl")
+    run_apply([plan, "--disposition", "quarantine", "--dest", dest, "--apply"])
+    q = os.path.join(dest, "_sensivel", "_quarentena", "misc", "solo.jpg")
+    with open(q, "ab") as fh:
+        fh.write(b"edited")
+    tok = token_of(run_apply(["--purge-quarantine", "--journal", jr]))
+    run_apply(["--purge-quarantine", "--journal", jr, "--yes", "--confirm", tok])
+    check("purge never deletes a file changed since quarantine", os.path.exists(q))
+    r = run_undo([jr])
+    check("undo refuses a unit whose target changed since apply (kept, listed)",
+          r.returncode == 1 and "changed since apply" in r.stdout and os.path.exists(q), r.stdout)
+
+    # collisions
+    lib, out, plan, dest = world("a3")
+    put(lib, "misc/solo.nsfw.jpg", b"someone else")
+    put(lib, "2021/IMG_0001.nsfw.xmp", b"occupied")
+    before = snap(lib)
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("collision: both units refused and listed, nothing overwritten or half-renamed",
+          r.returncode == 3 and "REFUSED 2" in r.stdout and snap(lib) == before, r.stdout)
+    os.remove(os.path.join(lib, "misc", "solo.nsfw.jpg"))
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    s = snap(lib)
+    check("collision: only the colliding unit is refused, the other one proceeds",
+          r.returncode == 3 and "misc/solo.nsfw.jpg" in s and "2021/IMG_0001.heic" in s, r.stdout)
+    put(dest, "_sensivel/sem-data/review.jpg", b"x")
+    r = run_apply([plan, "--disposition", "move", "--dest", dest, "--tiers", "sensitive,review", "--apply"])
+    check("move collision refuses the unit, never overwrites",
+          r.returncode == 3 and sha_of(os.path.join(dest, "_sensivel", "sem-data", "review.jpg")) ==
+          hashlib.sha256(b"x").hexdigest() and "misc/review.jpg" in snap(lib), r.stdout)
+
+    # stale plan
+    lib, out, plan, dest = world("a4")
+    put(lib, "misc/solo.jpg", b"edited!")  # size changed
+    before = snap(lib)
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("stale plan (size changed): whole run refused, nothing touched",
+          r.returncode == 1 and "stale" in r.stdout and snap(lib) == before and
+          not os.path.exists(os.path.join(out, "journal.jsonl")), r.stdout)
+    lib, out, plan, dest = world("a5")
+    p = os.path.join(lib, "misc", "solo.jpg")
+    put(lib, "misc/solo.jpg", b"SOLO")  # same size, different bytes
+    os.utime(p, ns=(json.load(open(plan))["units"][1]["files"][0]["mtime_ns"],) * 2)
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("stale plan (same size and mtime, different bytes): caught by SHA-256",
+          r.returncode == 1 and "content changed" in r.stdout and os.path.exists(p), r.stdout)
+    lib, out, plan, dest = world("a6")
+    os.remove(os.path.join(lib, "misc", "solo.jpg"))
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("stale plan (file missing) refused", r.returncode == 1 and "missing" in r.stdout)
+
+    # photoslibrary + reference folders
+    w = os.path.join(work, "a7")
+    lib, out = os.path.join(w, "lib"), os.path.join(w, "out")
+    os.makedirs(out)
+    put(lib, "Old.photoslibrary/originals/p.jpg", b"p")
+    put(lib, "ref/r.jpg", b"r")
+    put(lib, "ok/o.jpg", b"o")
+    plan = os.path.join(out, "plan.json")
+    mkplan(plan, lib, [("sensitive", [("Old.photoslibrary/originals/p.jpg", "image")], [], {})])
+    before = snap(lib)
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("*.photoslibrary path refused", r.returncode == 1 and "Photos library" in r.stdout and snap(lib) == before)
+    mkplan(plan, lib, [("sensitive", [("ref/r.jpg", "image")], [], {}), ("sensitive", [("ok/o.jpg", "image")], [], {})])
+    r = run_apply([plan, "--disposition", "rename", "--reference", os.path.join(lib, "ref"), "--apply"])
+    check("reference folder never touched (run refused)",
+          r.returncode == 1 and "reference folder" in r.stdout and snap(lib) == before)
+    mkplan(plan, lib, [("sensitive", [("ok/o.jpg", "image")], [], {})], references=[os.path.join(lib, "ok")])
+    r = run_apply([plan, "--disposition", "rename", "--apply"])
+    check("reference folders recorded in the plan settings are honoured", r.returncode == 1 and snap(lib) == before)
+    r = run_apply([plan, "--disposition", "move", "--dest", os.path.join(lib, "Old.photoslibrary"), "--apply"])
+    check("--dest inside a Photos library refused", r.returncode != 0 and snap(lib) == before)
+    r = run_apply([plan, "--disposition", "rename", "--tiers", "safe"])
+    check("--tiers refuses `safe`", r.returncode != 0)
+
+
+
+XMP = ('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+       '<rdf:Description xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" photoshop:DateCreated="%s"/>'
+       '</rdf:RDF></x:xmpmeta>')
+
+
+def date_tests(work):
+    """S03b: capture date in scan.py (medialib.resolve_date) -> move lands in YYYY/; atomic no-overwrite."""
+    if not shutil.which("exiftool"):
+        print("skip date tests (exiftool absent)")
+        return
+    w = os.path.join(work, "dt")
+    lib, out, dest = os.path.join(w, "lib"), os.path.join(w, "out"), os.path.join(w, "dest")
+    d = os.path.join(lib, "box")
+    img(os.path.join(d, "exif_only.jpg"))
+    img(os.path.join(d, "sidecar_wins.jpg"))
+    img(os.path.join(d, "IMG_20210501_123456.jpg"))
+    img(os.path.join(d, "nodate.jpg"))
+    for f, v in (("exif_only.jpg", "2020:06:07 08:09:10"), ("sidecar_wins.jpg", "2019:01:02 03:04:05")):
+        r = sh(["exiftool", "-q", "-overwrite_original", "-DateTimeOriginal=" + v, os.path.join(d, f)])
+        assert r.returncode == 0, r.stderr
+        old(os.path.join(d, f))
+    side = os.path.join(d, "sidecar_wins.xmp")
+    with open(side, "w", encoding="utf-8") as fh:
+        fh.write(XMP % "2022-03-04T10:11:12")
+    old(side)
+    names = ("exif_only", "sidecar_wins", "IMG_20210501_123456", "nodate")
+    mock = write_json(os.path.join(w, "mock.json"), {"files": {
+        n + ".jpg": {"det_core": 0.8, "second": 0.7} for n in names}})
+    r = scan([lib], out, mock, ["--tz", "UTC"])
+    check("date: scan runs", r.returncode == 0, r.stderr[-300:])
+    plan = plan_of(out)
+    by = {os.path.basename(u["files"][0]["path"]): u for u in plan["units"]}
+    check("date: capture_date from EXIF", by["exif_only.jpg"]["capture_date"] == "2020-06-07T08:09:10"
+          and by["exif_only.jpg"]["date_source"] == "EXIF DateTimeOriginal", str(by["exif_only.jpg"]["capture_date"]))
+    check("date: XMP sidecar wins over EXIF", by["sidecar_wins.jpg"]["capture_date"] == "2022-03-04T10:11:12"
+          and by["sidecar_wins.jpg"]["date_source"].startswith("sidecar"), str(by["sidecar_wins.jpg"]))
+    check("date: from filename", by["IMG_20210501_123456.jpg"]["capture_date"] == "2021-05-01T12:34:56"
+          and by["IMG_20210501_123456.jpg"]["date_source"] == "filename", str(by["IMG_20210501_123456.jpg"]))
+    check("date: none -> null (never invented, mtime ignored)",
+          by["nodate.jpg"]["capture_date"] is None and by["nodate.jpg"]["date_source"] is None)
+    r = sh([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), os.path.join(out, "plan.json"),
+            "--disposition", "move", "--dest", dest, "--apply"])
+    got = {os.path.relpath(os.path.join(dd, f), dest) for dd, _, fs in os.walk(dest) for f in fs}
+    want = {"_sensivel/2020/exif_only.jpg", "_sensivel/2022/sidecar_wins.jpg", "_sensivel/2022/sidecar_wins.xmp",
+            "_sensivel/2021/IMG_20210501_123456.jpg", "_sensivel/sem-data/nodate.jpg"}
+    check("date: move files units under YYYY/ (sem-data/ when unknown)", r.returncode == 0 and want <= got,
+          r.stdout + r.stderr + str(sorted(got)))
+
+    # atomic no-overwrite: the destination appears between the check and the write
+    w2 = os.path.join(work, "dt2")
+    real_same, real_sha = ap.same_device, ap.sha256
+
+    def fresh(name):
+        src, dst = os.path.join(w2, name, "src.bin"), os.path.join(w2, name, "out", "dst.bin")
+        os.makedirs(os.path.dirname(src))
+        with open(src, "wb") as fh:
+            fh.write(b"source")
+        return src, dst, hashlib.sha256(b"source").hexdigest()
+
+    def squat(dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "wb") as fh:
+            fh.write(b"someone else")
+
+    def intact(src, dst):
+        return open(src, "rb").read() == b"source" and open(dst, "rb").read() == b"someone else" \
+            and not [f for f in os.listdir(os.path.dirname(dst)) if f.endswith("-tmp")]
+
+    src, dst, dg = fresh("link")
+    ap.same_device = lambda a, b: (squat(dst), True)[1]
+    try:
+        ap.move_file(src, dst, dg)
+        ok = False
+    except RuntimeError:
+        ok = intact(src, dst)
+    finally:
+        ap.same_device = real_same
+    check("no-overwrite: dst appears before os.link -> refused, nothing lost", ok)
+
+    src, dst, dg = fresh("copy")
+    ap.same_device = lambda a, b: False
+    calls = []
+    ap.sha256 = lambda p: (calls.append(p), squat(dst) if len(calls) == 1 else None, real_sha(p))[2]
+    try:
+        ap.move_file(src, dst, dg)
+        ok = False
+    except RuntimeError:
+        ok = intact(src, dst)
+    finally:
+        ap.same_device, ap.sha256 = real_same, real_sha
+    check("no-overwrite: dst appears during the copy path -> refused, tmp cleaned", ok)
+
+    src, dst, dg = fresh("nolink")
+    real_link = os.link
+
+    def nolink(a, b):
+        raise OSError(1, "Operation not permitted")
+    os.link = nolink
+    try:
+        ap.move_file(src, dst, dg)
+    finally:
+        os.link = real_link
+    check("no hard links (EPERM): falls back to exclusive copy, verified, source removed",
+          open(dst, "rb").read() == b"source" and not os.path.exists(src)
+          and os.listdir(os.path.dirname(dst)) == ["dst.bin"])
+
+    src, dst, dg = fresh("plain")
+    ap.move_file(src, dst, dg)
+    check("move_file same device: link + verify + unlink", open(dst, "rb").read() == b"source"
+          and not os.path.exists(src) and os.stat(dst).st_nlink == 1)
+
+
+def photos_guard():
+    guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
+                           capture_output=True, text=True)
+    print(guard.stdout, end="")
+    check("X01 Photos-library guard tests (test_photos_guard.py)", guard.returncode == 0, guard.stdout[-800:])
+
+
+if __name__ == "__main__":
+    photos_guard()
+    sys.exit(main())

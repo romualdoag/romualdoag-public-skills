@@ -35,6 +35,8 @@ import sys
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import medialib as ml  # noqa: E402
 
 
 def sha256(path):
@@ -74,6 +76,11 @@ def main():
         print(__doc__)
         sys.exit(2)
     orig, fixed = (os.path.abspath(p) for p in pos)
+    # never write inside a Photos library (original, repair, backup folder), also through symlinks
+    ml.refuse_if_photos_library(pos[0], orig, what="ORIGINAL")
+    ml.refuse_if_photos_library(pos[1], fixed, what="FIXED")
+    if opt.get("--backup-dir") and opt["--backup-dir"] is not True:
+        ml.refuse_if_photos_library(opt["--backup-dir"], what="--backup-dir")
     if "--no-backup" in opt and "--backup-dir" in opt:
         die("use either --backup-dir or --no-backup", 2)
     for p in (orig, fixed):
@@ -110,6 +117,7 @@ def main():
     backup = None
     if "--no-backup" not in opt:
         bdir = os.path.abspath(opt.get("--backup-dir") or os.path.join(folder, "media-repair-backup"))
+        ml.refuse_if_photos_library(bdir, what="backup folder")
         backup = os.path.join(bdir, f"{stamp}__{os.path.basename(orig)}")
 
     st = os.stat(orig)

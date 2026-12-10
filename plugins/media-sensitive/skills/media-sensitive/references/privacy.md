@@ -1,0 +1,21 @@
+# Privacy
+
+- The scan is local. `scan.py` and `classify.py` never open a network connection. The only
+  network use is `fetch_models.py`, run once, after the user agrees, and `--offline` disables it.
+- No upload, no telemetry, no cloud API. Frames are decoded by ffmpeg into a temporary folder that is
+  deleted at the end of the run.
+- Model weights are never in this repository. They live in the user cache
+  (`$XDG_CACHE_HOME/media-sensitive/models`, or `~/Library/Caches/...` on macOS) and are checked
+  against a pinned SHA-256 on every load.
+- Nothing is written inside the scanned folders. Reports go to `--out`. `plan.json`, `report.csv`
+  and `review.csv` contain full paths of flagged files; `report.html` and `thumbs/` contain
+  blurred previews (medium blur). Treat the whole output folder as private; do not sync or share it.
+- `--no-blur` writes recognisable thumbnails: use only if the user asks, and delete them afterwards.
+- No face recognition, no age estimation, no identity, no gender features: FACE_* detector classes
+  are discarded and never reported.
+
+## Licence disclosure (shown before download)
+The NudeNet 320n detector weights: upstream metadata says MIT, the shipped LICENSE is AGPL-3.0, and the
+weights derive from AGPL-3.0 YOLOv8, so the licence status is unclear. This project neither
+bundles nor redistributes them; they run locally for the owner only. Legal confirmation is the
+user's. The second-opinion model (AdamCodd ViT) is Apache-2.0.
