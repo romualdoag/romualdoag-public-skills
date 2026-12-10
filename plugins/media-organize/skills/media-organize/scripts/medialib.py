@@ -566,18 +566,19 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                 # the best guess stays on the camera clock (review). An exact quarter-hour
                 # difference (+ JSON geo) would fit a trip abroad, but the zone cannot be checked
                 # without a coordinates -> zone database: review, implied offset in the flag.
-                add(src, "high", takeout_utc, "", "the file has no offset: wall clock or UTC unknown",
-                    "cloud", ambiguous=True)
+                c_amb = add(src, "high", takeout_utc, "", "the file has no offset: wall clock or UTC "
+                            "unknown", "cloud", ambiguous=True, alt=as_utc)
                 diff = (camera_clock[0] - takeout_utc).total_seconds()
                 implied = ""
                 if _tz_shaped(diff, tol=0):
                     m_ = int(round(diff / 60))
                     implied = (f"; camera clock - photoTakenTime = {'-' if m_ < 0 else '+'}"
                                f"{abs(m_) // 60:02d}:{abs(m_) % 60:02d} (a trip abroad? not verifiable)")
-                flags.append(f"conflict: Takeout photoTakenTime is ambiguous - the file has no UTC "
-                             f"offset and neither reading matches the camera clock (wall clock "
-                             f"{takeout_utc:%Y-%m-%d %H:%M}, UTC->local {as_utc:%Y-%m-%d %H:%M})"
-                             + implied)
+                # flagged after the WhatsApp step (a shifted copy of a WhatsApp time is settled there)
+                c_amb["ambiguous_flag"] = (
+                    f"conflict: Takeout photoTakenTime is ambiguous - the file has no UTC "
+                    f"offset and neither reading matches the camera clock (wall clock "
+                    f"{takeout_utc:%Y-%m-%d %H:%M}, UTC->local {as_utc:%Y-%m-%d %H:%M})" + implied)
     # 3. EXIF capture time (local)
     if r_dto:
         sub = str(tag(meta, "SubSecTimeOriginal") or r_dto[2] or "")
@@ -631,12 +632,14 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         for c in cands:
             if not c["source"].startswith(("sidecar", "takeout")) or c["origin"] == "camera":
                 continue
-            shift = {e["source"]: (c["datetime"] - e["datetime"]).total_seconds() for e in cam}
-            e = next((e for e in cam if shift[e["source"]] != 0 and shift[e["source"]] % 3600 == 0
-                      and abs(shift[e["source"]]) <= 14 * 3600), None)
-            if e:
-                h = int(shift[e["source"]] // 3600)
-                c.update(wa_copy_of=e["source"], origin="camera",
+            # an ambiguous Takeout value is tried with both readings (wall clock, UTC->local)
+            hits = [(e, r, (r - e["datetime"]).total_seconds())
+                    for r in [c["datetime"]] + ([c["alt"]] if c.get("alt") else []) for e in cam]
+            hits = [x for x in hits if x[2] != 0 and x[2] % 3600 == 0 and abs(x[2]) <= 14 * 3600]
+            if hits:  # prefer the 1 h reading (the DST class)
+                e, reading, sec = min(hits, key=lambda x: abs(x[2]))
+                h = int(sec // 3600)
+                c.update(wa_copy_of=e["source"], wa_shift_h=h, wa_copy_dt=reading, origin="camera",
                          note=(c["note"] + " - " if c["note"] else "") +
                          f"WhatsApp: {e['source']} shifted by {h:+d} h (same mm:ss), a copy, not a clock")
     # WhatsApp names its files IMG-YYYYMMDD-WAnnnn and writes an EXIF time that is only the
@@ -649,6 +652,15 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     wa_dropped += [c for c in cands if c.get("wa_copy_of") in dropped_src and c not in wa_dropped]
     if wa_dropped:
         cands = [c for c in cands if c not in wa_dropped]
+
+    def wa_settled(c):
+        """a +-1 h copy of a real WhatsApp in-file time, on the filename day (the DST class)"""
+        return bool(wa_day) and abs(c.get("wa_shift_h") or 0) == 1 and \
+            c["wa_copy_dt"].date() == wa_day and \
+            any(e["source"] == c["wa_copy_of"] and e["datetime"].date() == wa_day for e in cands)
+    for c in cands:
+        if c.get("ambiguous_flag") and not wa_settled(c):
+            flags.append(c["ambiguous_flag"])
     for c in cands:
         c["rejected"] = _candidate_rejection(c["source"], c["datetime"], meta, floor)
         if c["rejected"]:
@@ -706,9 +718,10 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             chosen = guess
 
     def wa_pair(a, b):
-        """a WhatsApp in-file time and its whole-hour-shifted copy, both on the filename day"""
-        return bool(wa_day) and a["datetime"].date() == wa_day == b["datetime"].date() and (
-            a.get("wa_copy_of") == b["source"] or b.get("wa_copy_of") == a["source"])
+        """a real WhatsApp in-file time and its +-1 h copy, both on the filename day: not a
+        conflict (larger whole-hour shifts are the UTC/local mix-up and stay a conflict)"""
+        return (a.get("wa_copy_of") == b["source"] and wa_settled(a)) or \
+            (b.get("wa_copy_of") == a["source"] and wa_settled(b))
     # cross-check: strongest valid vs others (> 1 day apart)
     if chosen:
         for c in cands:
@@ -755,7 +768,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             "confidence": chosen["confidence"] if chosen else None,
             "status": status, "flags": flags, "floor_year": floor,
             "wa_invented_time": wa_flag,
-            "candidates": [{**c, "datetime": c["datetime"].isoformat(sep=" ")} for c in cands]}
+            "candidates": [{k: v.isoformat(sep=" ") if isinstance(v, dt.datetime) else v
+                            for k, v in c.items()} for c in cands]}
 
 
 def chosen_has_time(c):

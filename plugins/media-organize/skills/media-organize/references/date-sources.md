@@ -107,13 +107,17 @@ Rules, in order:
 1. **Shifted copy.** A sidecar or Takeout value that equals an in-file camera-clock time
    (EXIF `DateTimeOriginal`, Keys, embedded `CreateDate`) shifted by a whole number of hours
    (1-14 h, identical mm:ss) is a copy of it: origin `camera`, never an independent vote. The
-   in-file value must exist; a sidecar is never declared a copy on its own.
+   in-file value must exist; a sidecar is never declared a copy on its own. A Takeout value
+   whose meaning is ambiguous (see "Takeout semantics") is tried with both readings.
 2. **Copy of an invented time** (the in-file value is the WA counter, see above): the copy is
    invented too and is dropped -> `YYYY-MM-DD_000000_NNNN`, flag `wa_invented_time`, ok.
-3. **Copy of a real time, both on the filename day:** the sidecar keeps its priority (its
-   time is used) and the 1 h difference is **not** a `conflict` (the candidate note records
-   the shift). This settles the DST-season class; the order inside the day can move by the
-   shift, the day cannot.
+3. **±1 h copy of a real time, both on the filename day:** the sidecar keeps its priority
+   (its time is used) and the 1 h difference is **not** a `conflict` (the candidate note
+   records the shift; no flag, so the file is not listed in `review.csv`). An ambiguous
+   Takeout value settled this way stays unchosen (the in-file time is used) and its
+   "ambiguous" conflict is not raised. This settles the DST-season class; the order inside
+   the day can move by 1 h, the day cannot. **Only exactly 1 h**: a 2-14 h shift of a real
+   time is the classic UTC/local mix-up and stays a `conflict: timezone?` review.
 4. **Anchor guard:** if the chosen date is not the filename day (a copy across midnight, an
    unrelated sidecar time the evening before, a sidecar > 1 day away that the user may have
    adjusted on purpose), the file goes to review with

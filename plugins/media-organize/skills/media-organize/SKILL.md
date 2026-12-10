@@ -74,7 +74,8 @@ sequence, ordered by WA counter then name), stay in the year folder, and carry t
 `wa_invented_time` (`plan.csv` column `invented_time`, count in `summary.txt`). `000000` is a
 placeholder, never a capture time. A real time from any other origin (sidecar, Takeout,
 QuickTime, a non-pattern EXIF time) wins and the file is not flagged. The filename day is the
-anchor: a date on another day (midnight-crossing sidecar, a sidecar days away) always goes to
+anchor: a sidecar/Takeout 1 h from a real WhatsApp time on that day is a DST copy (no
+conflict); a date on another day (midnight-crossing sidecar, a sidecar days away) always goes to
 review with the best guess on the filename day (`references/date-sources.md`).
 
 Sensitive material (made by `media-sensitive`):

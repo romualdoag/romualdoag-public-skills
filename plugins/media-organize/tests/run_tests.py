@@ -507,12 +507,21 @@ def wa_anchor_tests(w):
         "f/IMG-20200405-WA0009.jpg": (None, "2020-03-28T09:41:07-03:00"),
         # unrelated sidecar time the evening before: never silent
         "e/IMG-20200406-WA0010.jpg": (None, "2020-04-05T23:47:13-03:00"),
+        # guard: a 3 h shift of a real time is the UTC/local mix-up, not the DST class -> review
+        "g/IMG-20200407-WA0011.jpg": ("2020:04:07 14:22:31", "2020-04-07T17:22:31-03:00"),
+        # Takeout json instead of a sidecar (no offset: the value matches neither reading)
+        "t/IMG-20200408-WA0012.jpg": ("2020:04:08 00:12:00", None),  # Takeout = invented + 2 h as UTC
+        "u/IMG-20200409-WA0013.jpg": ("2020:04:09 14:22:31", None),  # Takeout = real + 1 h (UTC reading)
     }
+    tko = {"t/IMG-20200408-WA0012.jpg": "2020-04-08 02:12:00", "u/IMG-20200409-WA0013.jpg": "2020-04-09 18:22:31"}
     for n, (t, side) in fx.items():
         jpg(f"{lib}/{n}")
         if t:
             exif(f"{lib}/{n}", f"-DateTimeOriginal={t}")
-        xmp_sidecar(f"{lib}/{os.path.splitext(n)[0]}.xmp", side)
+        if side:
+            xmp_sidecar(f"{lib}/{os.path.splitext(n)[0]}.xmp", side)
+        if n in tko:
+            json.dump({"photoTakenTime": {"timestamp": _ts(tko[n])}}, open(f"{lib}/{n}.json", "w"))
     plan, _ = run_scan(lib, dest, f"{w}/wancplan")
     ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
     dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
@@ -542,6 +551,15 @@ def wa_anchor_tests(w):
         "days away" in " ".join(dates["f/IMG-20200405-WA0009.jpg"]["flags"])
     r["O10 unrelated sidecar the evening before -> review, never silent"] = \
         review_on_day("e/IMG-20200406-WA0010.jpg", "2020-04-06", "filename")
+    k = "g/IMG-20200407-WA0011.jpg"
+    r["O10 guard: 3 h shifted sidecar of a real time stays a tz conflict (review)"] = (
+        ops[k].startswith("_revisar/") and any(f.startswith("conflict: timezone?") for f in dates[k]["flags"]))
+    k = "t/IMG-20200408-WA0012.jpg"
+    r["O10 Takeout shifted copy of the invented time -> placeholder, ok (no ambiguous conflict)"] = (
+        ops[k] == "2020/2020-04-08_000000_0001.jpg" and dates[k]["flags"] == ["wa_invented_time"])
+    k = "u/IMG-20200409-WA0013.jpg"
+    r["O10 Takeout 1 h copy of a real time on the filename day -> ok, EXIF time"] = (
+        ops[k] == "2020/2020-04-09_142231.jpg" and dates[k]["status"] == "ok" and not dates[k]["flags"])
     return r
 
 
