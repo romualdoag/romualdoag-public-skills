@@ -1,18 +1,20 @@
 # Date sources, timezones and validation
 
 All names use the **local wall-clock time of capture**. UTC sources are
-converted with `--tz` (IANA zone, DST-aware via `zoneinfo`).
+converted with the **file's own offset** when it has one, else a reliable
+GPS-derived offset, else `--tz` (IANA zone, DST-aware via `zoneinfo`) - see
+"Offsets" below.
 
 | # | Source | Tag / origin | Timezone | Confidence |
 |---|---|---|---|---|
 | 1 | XMP sidecar | `photoshop:DateCreated`, `exif:DateTimeOriginal`, `xmp:CreateDate` (Apple Photos export, osxphotos, Lightroom) | local (+offset) - reflects dates the user adjusted | high |
-| 2 | Google Takeout json | `photoTakenTime.timestamp` (own sidecar only) | UTC -> local | high |
+| 2 | Google Takeout json | `photoTakenTime.timestamp` (own sidecar only) | depends on the file's offset - see "Takeout semantics" | high |
 | 3 | EXIF | `DateTimeOriginal` + `SubSecTimeOriginal` (+`OffsetTimeOriginal`) | local | high |
 | 4 | Apple QuickTime | `Keys:CreationDate` (`com.apple.quicktime.creationdate`) | local + offset | high |
 | 5 | Embedded CreateDate | `ExifIFD:CreateDate`, `XMP-xmp:CreateDate` (stills) | local | medium |
-| 6 | QuickTime CreateDate | `QuickTime:CreateDate` (videos) | UTC by spec -> local; **local** when it equals a *camera* (non-Google) filename time (many Android phones) | medium |
+| 6 | QuickTime CreateDate | `QuickTime:CreateDate` (videos) | UTC by spec -> local (file offset > `--tz`); **local** when it equals a *camera* (non-Google) filename time (many Android phones) | medium |
 | 7 | Filename | see below | per pattern | medium/low |
-| 7b | GPS | `GPSDateStamp`+`GPSTimeStamp` | UTC -> local | medium |
+| 7b | GPS | `GPSDateStamp`+`GPSTimeStamp` | UTC -> local (file offset > `--tz`) | medium |
 | 8 | Folder | Apple "Moments" `Lisboa, 3 de junho de 2015`, `May 9, 2013` | date only | low |
 
 File-system times (mtime/birthtime) are **never** used: copies, syncs and
@@ -60,10 +62,85 @@ Flags that send a file to review:
 Informational only: an XMP sidecar date that differs from the embedded EXIF
 (the user adjusted it in Photos - the sidecar wins).
 
-**Consensus:** when two independent sources agree (±2 min) against the
-first-priority one, they win (e.g. Apple Photos interpreted a phone's local
-QuickTime time as UTC and wrote an XMP 3 h off; QuickTime + filename agree).
-The file is organised and listed in `review.csv` as "corrected by consensus".
+## Origins: one vote per clock
+
+Sources that were written from the same clock (or copied from one another) are
+**one** piece of evidence, however many tags carry them. Every candidate gets an
+`origin`; consensus counts **distinct origins**, never tags.
+
+| Origin | Candidates | Why they are one vote |
+|---|---|---|
+| `sidecar` | XMP sidecar next to the file | written by Apple Photos/Lightroom/osxphotos, may hold a user adjustment |
+| `camera` | EXIF `DateTimeOriginal`, embedded `CreateDate` (EXIF or XMP **inside** the file), Apple `Keys:CreationDate` | the camera/phone wall clock, written at capture in several tags |
+| `device-utc` | `QuickTime:CreateDate` (either reading: UTC or device-local) | the device clock stored in the movie header |
+| `cloud` | Takeout `photoTakenTime` **that differs** from every in-file time | Google's own value (a date edited in Google Photos) |
+| `filename` | camera/app names (`IMG_YYYYMMDD_hhmmss`, `VID_...`, Dropbox, Pixel, Unix) | written by the app as a separate record |
+| `gps` | `GPSDateStamp`+`GPSTimeStamp` | satellite time, independent of the device clock |
+
+Derived copies are **not** a vote of their own (`dependent`): they join the origin
+they were copied from and are never chosen while that origin has a valid candidate.
+- A Google download name whose time equals the QuickTime raw value (Google derived
+  the name from it) -> `device-utc`.
+- A Takeout `photoTakenTime` that, read with its semantics below, equals an in-file
+  time (Google copied it from the file) -> that candidate's origin. The in-file
+  candidate is chosen (it also carries sub-seconds).
+- GPS converted with an offset derived from GPS itself -> `camera` (it equals the
+  camera clock by construction).
+
+**Consensus:** when >= 2 independent **origins** agree (±2 min) against the
+first-priority source, and more origins agree with them than with it, they win
+(e.g. Apple Photos interpreted a phone's local QuickTime time as UTC and wrote an
+XMP 3 h off; QuickTime device-local + camera filename agree). The file is organised
+and listed in `review.csv` as "corrected by consensus". EXIF `DateTimeOriginal` +
+`CreateDate` (+ in-file XMP) are one origin, so they can **not** outvote a sidecar:
+the sidecar stays, and the difference is flagged (tz-shaped -> `conflict`, review;
+> 1 day -> informational "adjusted by the user").
+
+Guard: a group made only of UTC values converted with the **assumed** `--tz` (no
+file offset) never overrides a local-clock source when the difference is
+tz-shaped (whole quarter hour, <= 14 h) - that is a trip abroad, not proof. It
+is flagged as `conflict` instead.
+
+## Offsets
+
+UTC sources (Takeout when it is real UTC, QuickTime `CreateDate` read as UTC, GPS,
+UTC filename patterns) are converted with the first offset found:
+
+1. **The file's own offset** (exact for that capture, so travel photos keep the
+   local time of the place): `OffsetTimeOriginal` > `OffsetTimeDigitized` >
+   `OffsetTime` (describes `ModifyDate`, last because an editor may have rewritten
+   it) > the offset in Apple `Keys:CreationDate` > the offset of an XMP date
+   inside the file. Accepted: `±HH:MM`/`±HHMM`, multiple of 15 min, <= 14 h.
+   The XMP **sidecar** offset is never used (Apple Photos writes the library zone
+   there, and its value may itself be a UTC/local mix-up).
+2. **GPS-derived offset**, only when the file has no offset: camera clock
+   (`DateTimeOriginal`, itself valid - not a sentinel, clock reset or below the
+   format floor) minus GPS UTC, accepted when it is within ±90 s of a whole quarter
+   hour and <= 14 h. A derived offset of 0 is accepted only when `--tz` is UTC at
+   that moment (otherwise the camera clock may simply be kept on UTC). It is the
+   offset of the camera clock, so converted UTC sources land on the same wall clock
+   as the EXIF time that names the file. GPS itself then becomes `dependent`.
+3. **`--tz`** (IANA zone, DST-aware). Values converted this way are marked
+   "assumed tz" and cannot win a tz-shaped consensus (guard above).
+
+The offset used and where it came from is written in each candidate's `note`.
+
+## Takeout semantics (`photoTakenTime`)
+
+Google writes `photoTakenTime` as a Unix timestamp, but what it means depends on
+the file:
+
+| File | Meaning | Local time used |
+|---|---|---|
+| has an offset (rule 1 or 2 above) | real UTC | `timestamp` + that offset |
+| camera clock (EXIF/Keys/embedded CreateDate, or a QuickTime device-local time) **without** offset | Google stored the **wall clock as if it were UTC** (the A02 audit: ~91% of such pairs exactly the library offset apart) - or real UTC when Google knew the zone | the reading that equals the camera clock: wall clock first, then UTC + `--tz` |
+| no camera clock (PNG, WhatsApp, videos with only `QuickTime:CreateDate`) | real UTC | `timestamp` + `--tz` (or the file offset) |
+
+When the file has a camera clock but no offset and **neither** reading equals it,
+the meaning cannot be known: the Takeout value keeps its priority (read as wall
+clock) and the file goes to review with
+`conflict: Takeout photoTakenTime is ambiguous ...` (both readings listed). Never
+guess.
 
 ## Order inside one second
 

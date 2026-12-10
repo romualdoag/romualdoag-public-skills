@@ -59,7 +59,8 @@ libx264). A `heic-decode` status of `unknown` means it could not be tested: say 
 ```bash
 python3 -I scripts/scan.py SRC [SRC ...] --dest DEST --out PLAN_DIR --tz America/Sao_Paulo
 ```
-Options: `--tz` (zone used to convert UTC sources; default the computer's),
+Options: `--tz` (zone used to convert UTC sources when the file has no offset of its own
+and no reliable GPS-derived one; default the computer's),
 `--layout keep` (rename in the current folders instead of `DEST/YYYY/`),
 `--accept-date-only` (WhatsApp-style date-without-time -> `_000000`),
 `--video-local` (treat QuickTime dates as local), `--min-age N`,
@@ -113,13 +114,16 @@ Priority (first valid wins, then cross-checked):
 XMP sidecar (Apple Photos/Lightroom, user-adjusted) > Takeout `photoTakenTime`
 > EXIF `DateTimeOriginal`+SubSec > Apple `Keys:CreationDate` > embedded CreateDate
 > QuickTime `CreateDate` (UTC -> local; local if it equals a camera filename)
+(UTC sources use the file's own `OffsetTimeOriginal`/Keys offset first, then a GPS-derived
+offset, then `--tz`; Takeout is wall clock stored as UTC when the file has EXIF without offset)
 > filename (pattern-specific timezone) > GPS time > folder name (date only).
 
 Rejected: sentinels (1970, 1904, 2036, year < 1901), future dates, camera clock
 resets, dates older than the format allows (portrait full-HD video before
 2011...). Flagged for review: conflicts between sources (> 1 day, or whole-hour
 timezone differences), and "uncorroborated" dates on re-encoded files.
-Two agreeing independent sources override a third (consensus). Full table:
+Two agreeing independent **origins** override a third (consensus); tags written from the
+same clock (EXIF DateTimeOriginal + CreateDate + in-file XMP) are one vote. Full table:
 [references/date-sources.md](references/date-sources.md).
 
 ## What travels together (one unit = one capture)

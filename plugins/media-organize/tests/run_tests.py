@@ -274,6 +274,119 @@ def google_unit_tests():
     return r
 
 
+def _ts(iso_utc):
+    """'2021-07-01 09:00:00' (UTC) -> Unix timestamp string, computed, never by hand."""
+    import calendar
+    import datetime as dt
+    return str(calendar.timegm(dt.datetime.fromisoformat(iso_utc).timetuple()))
+
+
+def consensus_unit_tests():
+    """O07 on resolve_date directly: origins (one vote per clock), file offsets, Takeout meaning.
+    Keys are the exact `exiftool -j -G1 -n` names (the e2e test proves them on real files)."""
+    sys.path.insert(0, os.path.join(SCRIPTS))
+    import datetime as dt
+    import medialib as ml
+    tz = ml.tzinfo(TZ)  # 2021: Sao Paulo has no DST, -03:00
+    utc = dt.datetime.fromisoformat
+    r = {}
+
+    def res(name, meta, side=None, tko=None):
+        return ml.resolve_date(f"/x/{name}", meta, side, tko, tz)
+
+    def clean(d, when, src_prefix):
+        return (str(d["datetime"]) == when and d["status"] == "ok" and not d["flags"]
+                and d["source"].startswith(src_prefix))
+
+    # travel photo: OffsetTimeOriginal +01:00, Takeout and GPS are real UTC
+    trip = {"ExifIFD:DateTimeOriginal": "2021:07:01 10:00:00", "ExifIFD:OffsetTimeOriginal": "+01:00",
+            "GPS:GPSDateStamp": "2021:07:01", "GPS:GPSTimeStamp": "09:00:00"}
+    d = res("a.jpg", trip, tko=utc("2021-07-01 09:00:00"))
+    r["O07 unit: travel offset +01:00 -> EXIF local time, Takeout/GPS agree, ok"] = clean(
+        d, "2021-07-01 10:00:00", "EXIF DateTimeOriginal")
+    # EXIF without offset: Takeout holds the wall clock stored as if UTC
+    wall = {"ExifIFD:DateTimeOriginal": "2021:07:01 10:00:00"}
+    d = res("b.jpg", wall, tko=utc("2021-07-01 10:00:00"))
+    r["O07 unit: no offset, Takeout = wall clock as UTC -> EXIF wins, no conflict"] = clean(
+        d, "2021-07-01 10:00:00", "EXIF DateTimeOriginal")
+    d = res("b.jpg", wall, tko=utc("2021-07-01 13:00:00"))
+    r["O07 unit: no offset, Takeout = real UTC (--tz) -> EXIF wins, no conflict"] = clean(
+        d, "2021-07-01 10:00:00", "EXIF DateTimeOriginal")
+    d = res("b.jpg", wall, tko=utc("2021-07-01 10:20:00"))
+    r["O07 unit: no offset, Takeout matches neither reading -> ambiguous review"] = (
+        d["status"] == "low-confidence" and any("Takeout photoTakenTime is ambiguous" in f for f in d["flags"]))
+    # Takeout of a file WITHOUT camera clock stays real UTC -> --tz (fixture #11 / L1 behaviour)
+    d = res("c.png", {}, tko=utc("2021-07-01 13:00:00"))
+    r["O07 unit: no camera clock -> Takeout is UTC via --tz"] = clean(
+        d, "2021-07-01 10:00:00", "takeout photoTakenTime")
+    # DTO + CreateDate (+ in-file XMP) are ONE origin: they cannot outvote a sidecar
+    cam = {"ExifIFD:DateTimeOriginal": "2021:07:01 10:00:00", "ExifIFD:CreateDate": "2021:07:01 10:00:00",
+           "XMP-xmp:CreateDate": "2021:07:01 10:00:00"}
+    for label, side in (("3 h", "2021-07-01T07:00:00-03:00"), ("2 days", "2021-07-03T10:00:00-03:00")):
+        d = res("d.jpg", cam, {"XMP-photoshop:DateCreated": side})
+        r[f"O07 unit: DTO+CreateDate+XMP-in-file cannot outvote a sidecar ({label})"] = (
+            d["source"].startswith("sidecar") and str(d["datetime"]) == side[:19].replace("T", " ")
+            and not any("consensus" in f for f in d["flags"]))
+    # QuickTime UTC + the file's own offset tag
+    d = res("e.mp4", {"QuickTime:CreateDate": "2021:07:01 08:00:00", "ExifIFD:OffsetTimeOriginal": "+02:00"})
+    r["O07 unit: QuickTime UTC + OffsetTimeOriginal +02:00 -> correct local"] = clean(
+        d, "2021-07-01 10:00:00", "QuickTime CreateDate (UTC)")
+    d = res("f.mov", {"QuickTime:CreateDate": "2021:07:01 08:00:00", "Keys:CreationDate": "2021:07:01 10:00:00+02:00"})
+    r["O07 unit: QuickTime UTC + Keys offset agree, no tz conflict"] = clean(
+        d, "2021-07-01 10:00:00", "QuickTime Keys:CreationDate")
+    # GPS-derived offset (no offset tag): converts Takeout; GPS itself is not a 2nd vote
+    g = {"ExifIFD:DateTimeOriginal": "2021:07:01 10:00:00",
+         "GPS:GPSDateStamp": "2021:07:01", "GPS:GPSTimeStamp": "08:00:00"}
+    d = res("g.jpg", g, tko=utc("2021-07-01 08:00:00"))
+    gps = next(c for c in d["candidates"] if c["source"].startswith("GPS"))
+    r["O07 unit: GPS-derived offset converts Takeout; GPS dependent"] = clean(
+        d, "2021-07-01 10:00:00", "EXIF DateTimeOriginal") and gps.get("dependent") is True
+    # guard: two UTC origins converted with the ASSUMED --tz never silently override the camera clock
+    gd = {"ExifIFD:DateTimeOriginal": "2021:07:01 10:00:00", "ExifIFD:CreateDate": "2021:07:01 10:00:00",
+          "GPS:GPSDateStamp": "2021:07:01", "GPS:GPSTimeStamp": "08:02:00"}  # stale fix: unreliable
+    d = res("PXL_20210701_080030000.jpg", gd)
+    r["O07 unit: assumed-tz UTC pair cannot override camera clock (review instead)"] = (
+        d["source"] == "EXIF DateTimeOriginal" and str(d["datetime"]) == "2021-07-01 10:00:00"
+        and d["status"] == "low-confidence" and not any("consensus" in f for f in d["flags"]))
+    # offsets: malformed/blank never used
+    r["O07 unit: parse_offset"] = (ml.parse_offset("+01:00") == 60 and ml.parse_offset("-0330") == -210
+                                   and ml.parse_offset("   :  ") is None and ml.parse_offset("+15:00") is None
+                                   and ml.parse_offset("+01:07") is None and ml.parse_offset(None) is None)
+    return r
+
+
+def consensus_tests(w):
+    """O07 end to end: tags written by exiftool, read by scan.py (proves the real tag names)."""
+    r = {}
+    lib = f"{w}/olib"
+    jpg(f"{lib}/trip/T.jpg")
+    exif(f"{lib}/trip/T.jpg", "-DateTimeOriginal=2021:07:01 10:00:00", "-OffsetTimeOriginal=+01:00",
+         "-GPSDateStamp=2021:07:01", "-GPSTimeStamp=09:00:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2021-07-01 09:00:00")}}, open(f"{lib}/trip/T.jpg.json", "w"))
+    jpg(f"{lib}/wall/W.jpg")
+    exif(f"{lib}/wall/W.jpg", "-DateTimeOriginal=2021:08:01 10:00:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2021-08-01 10:00:00")}}, open(f"{lib}/wall/W.jpg.json", "w"))
+    jpg(f"{lib}/side/S.jpg")
+    exif(f"{lib}/side/S.jpg", "-DateTimeOriginal=2021:09:01 10:00:00", "-CreateDate=2021:09:01 10:00:00",
+         "-XMP-xmp:CreateDate=2021:09:01 10:00:00")
+    xmp_sidecar(f"{lib}/side/S.xmp", "2021-09-03T10:00:00-03:00")
+    vid(f"{lib}/mov/V.mp4")
+    exif(f"{lib}/mov/V.mp4", "-QuickTime:CreateDate=2021:10:01 08:00:00", "-Keys:CreationDate=2021:10:01 10:00:00+02:00")
+    plan, _ = run_scan(lib, f"{w}/odest", f"{w}/oplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], f"{w}/odest") for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    r["O07 e2e: travel +01:00 + Takeout UTC -> EXIF local, ok"] = (
+        ops.get("trip/T.jpg") == "2021/2021-07-01_100000.jpg" and not dates["trip/T.jpg"]["flags"])
+    r["O07 e2e: wall-clock-as-UTC Takeout -> EXIF, ok"] = (
+        ops.get("wall/W.jpg") == "2021/2021-08-01_100000.jpg" and not dates["wall/W.jpg"]["flags"])
+    r["O07 e2e: DTO+CreateDate+XMP-in-file do not outvote the sidecar"] = (
+        ops.get("side/S.jpg") == "2021/2021-09-03_100000.jpg"
+        and not any("consensus" in f for f in dates["side/S.jpg"]["flags"]))
+    r["O07 e2e: QuickTime UTC + Keys offset -> local, no conflict"] = (
+        ops.get("mov/V.mp4") == "2021/2021-10-01_100000.mp4" and not dates["mov/V.mp4"]["flags"])
+    return r
+
+
 def grouping_tests(w):
     """O06: a unit is one capture (references/grouping.md), not one file stem.
     Each fixture is built so that only the rule under test can separate/join it."""
@@ -574,6 +687,8 @@ def main():
     loops.update(google_unit_tests())
     loops.update(google_tests(w))
     loops.update(grouping_tests(w))
+    loops.update(consensus_unit_tests())
+    loops.update(consensus_tests(w))
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
