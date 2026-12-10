@@ -199,7 +199,7 @@ files: `shared/medialib.py` (+sync), organize tests. DoD: 3 fixtures above plan 
 after stem grouping). Same stem + different Live ID -> separate groups; no transitive Live-ID merge; each file keeps
 its own Takeout JSON. files: organize `scan.py`, tests. DoD: fixtures plan separately, 0 orphan JSON; A02 re-run 0 mixed groups.
 
-**O07 - consensus independence + OffsetTimeOriginal + Takeout semantics** - tier L spec, M impl - deps: O05 - status: doing
+**O07 - consensus independence + OffsetTimeOriginal + Takeout semantics** - tier L spec, M impl - deps: O05 - status: done (PR #30; real-library metric pending A02 re-run)
 Same-origin sources = one vote (EXIF DTO/CreateDate/XMP-in-file; QuickTime raw/name-derived); apply
 OffsetTimeOriginal to UTC sources; EXIF without offset -> Takeout photoTakenTime is wall clock stored as UTC.
 files: `shared/medialib.py`, `references/date-sources.md`, tests. DoD: travel-offset, wall-clock-as-UTC and
