@@ -4,7 +4,7 @@
 Usage:
   python3 -I apply.py PLAN_DIR|PLAN_DIR/plan.json [--apply] [--dry-run]
         [--only ID,...] [--limit N] [--backup-dir DIR] [--output replace|beside]
-        [--accept-growth] [--ffmpeg PATH] [--ffprobe PATH]
+        [--accept-growth] [--quality-sample N] [--ffmpeg PATH] [--ffprobe PATH]
 
 Per item (class remux / reencode): stale-plan refusal (size, mtime, SHA-256, tool versions,
 *.photoslibrary, reference folders) -> free space -> encode to a hidden temp file in the target
@@ -15,7 +15,9 @@ Linux or without swift) -> size guard -> commit. ANY failed check removes the te
 original untouched and journals `rejected`. In replace mode the original is MOVED to
 BACKUP/<same relative tree> (never deleted). Journal: PLAN_DIR/journal.jsonl, mapping.csv.
 Exit codes: 0 ok, 1 some items rejected/refused/failed, 2 usage error or stale tool versions.
-The visual quality metrics (SSIM/PSNR/VMAF) are card C04: `quality_hook()` is the extension point.
+Quality (C04, quality.py): full-length SSIM/PSNR (+VMAF with libvmaf) for re-encodes, decoded stream hashes for
+remuxes; below threshold = applied with a WARN (D4), never silent. --quality-sample N limits it to N 10 s segments.
+Results: journal `metrics`, PLAN_DIR/quality.csv, PLAN_DIR/metrics/<id>.frames.csv.gz and the end-of-run summary.
 """
 import argparse
 import json
@@ -32,13 +34,15 @@ import convio as io_  # noqa: E402
 import convlib as cl  # noqa: E402
 import medialib as ml  # noqa: E402
 import parity as par  # noqa: E402
+import quality as qual  # noqa: E402
 import scan as sc  # noqa: E402
 
 GIB = 1 << 30
 QT_FAMILY = {"MP4", "MOV", "M4V", "3GP", "3G2"}
 # Test seam (tests set these in-process; never set by the CLI). after_restore(tmp_path) may damage
 # the temp file to prove the gates block it; apple_playable(tmp_path) replaces the AVFoundation call.
-HOOKS = {"after_restore": None, "apple_playable": None}
+# build_cmd(cmd) -> cmd lets a test degrade the encode (e.g. CRF 51); libvmaf (True/False) forces VMAF detection.
+HOOKS = {"after_restore": None, "apple_playable": None, "build_cmd": None, "libvmaf": None}
 
 
 def log(*a):
@@ -157,6 +161,32 @@ def audio_bitrate(ch):
     return "128k" if ch <= 1 else "256k" if ch == 2 else "384k" if ch < 6 else "512k"
 
 
+def video_chain(item, st, v):
+    """The deterministic video filter chain of a re-encode. quality.py runs the SAME chain on the
+    reference, so the metrics measure encode loss only (SPEC 5.2)."""
+    prof = item.get("profile") or "compat"
+    full = (v.get("pix_fmt") or "").startswith("yuvj") or v.get("color_range") == "pc"
+    bwdif = cl.is_interlaced(v) and st["deinterlace"] == "bwdif"
+    keep_il = cl.is_interlaced(v) and not bwdif
+    filters = []
+    if bwdif:
+        filters.append("bwdif=mode=send_field:parity=auto:deint=interlaced")
+    if int(v["width"]) % 2 or int(v["height"]) % 2:
+        filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
+    tenbit = prof == "hevc" and (cl.bit_depth(v) > 8 or cl.is_hdr(v))
+    pix = "yuv420p10le" if tenbit else "yuv420p"
+    scale = []
+    if full:
+        scale += ["in_range=pc", "out_range=pc"]
+    if keep_il:
+        # chroma conversion (DV 4:1:1, 4:2:2 -> 4:2:0) must work per field, or colours of the two fields mix
+        scale.append("interl=1")
+    if scale:
+        filters.append("scale=" + ":".join(scale))
+    filters.append("format=" + pix)
+    return {"filters": filters, "pix": pix, "full": full, "keep_il": keep_il, "bwdif": bwdif}
+
+
 def build_cmd(ffmpeg, src, tmp, item, st, probe):
     v = cl.main_video(probe)
     cmd = [ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-y", "-noautorotate", "-i", src,
@@ -173,24 +203,9 @@ def build_cmd(ffmpeg, src, tmp, item, st, probe):
         cmd += ["-c:v", "copy", "-tag:v", "hvc1" if codec == "hevc" else "avc1"]
     else:
         prof = item.get("profile") or "compat"
-        full = (v.get("pix_fmt") or "").startswith("yuvj") or v.get("color_range") == "pc"
-        bwdif = cl.is_interlaced(v) and st["deinterlace"] == "bwdif"
-        keep_il = cl.is_interlaced(v) and not bwdif
-        if bwdif:
-            filters.append("bwdif=mode=send_field:parity=auto:deint=interlaced")
-        if int(v["width"]) % 2 or int(v["height"]) % 2:
-            filters.append("pad=ceil(iw/2)*2:ceil(ih/2)*2")
-        tenbit = prof == "hevc" and (cl.bit_depth(v) > 8 or cl.is_hdr(v))
-        pix = "yuv420p10le" if tenbit else "yuv420p"
-        scale = []
-        if full:
-            scale += ["in_range=pc", "out_range=pc"]
-        if keep_il:
-            # chroma conversion (DV 4:1:1, 4:2:2 -> 4:2:0) must work per field, or colours of the two fields mix
-            scale.append("interl=1")
-        if scale:
-            filters.append("scale=" + ":".join(scale))
-        filters.append("format=" + pix)
+        ch = video_chain(item, st, v)
+        full, keep_il, pix = ch["full"], ch["keep_il"], ch["pix"]
+        filters = ch["filters"]
         cmd += ["-vf", ",".join(filters)]
         if prof == "hevc":
             xp = ["log-level=error"]
@@ -253,15 +268,27 @@ def restore_metadata(src, tmp, src_meta, out_meta):
 
 
 # --------------------------------------------------------------------------- the quality hook
-def quality_hook(item, src, tmp, src_probe, out_probe, settings, logs_dir):
-    """Extension point for card C04 (SSIM/PSNR/VMAF). Return {'status': 'not_run'|'ok'|'warn'|'fail',
-    'metrics': {...}, 'messages': [...]}. 'fail' always blocks; 'warn' blocks only when
-    settings['quality_warning_policy'] != 'warn' (user decision D4: apply and warn)."""
+def quality_hook(item, src, tmp, src_probe, out_probe, settings, logs_dir, ffmpeg="ffmpeg", plan_dir=None,
+                 sample=0, out_frames=None):
+    """C04: returns {'status': 'ok'|'warn'|'fail', 'metrics': {...}, 'messages': [...]} (see quality.py).
+    'fail' always blocks; 'warn' blocks only when settings['quality_warning_policy'] != 'warn' (D4)."""
+    sv = cl.main_video(src_probe) or {}
+    ov = cl.main_video(out_probe) or {}
+    kw = {"ffmpeg": ffmpeg, "plan_dir": plan_dir, "sample": sample, "expected_frames": out_frames,
+          "hdr": cl.is_hdr(sv) or cl.is_hdr(ov), "height": int(ov.get("height") or 0),
+          "duration": float((src_probe.get("format") or {}).get("duration") or 0) or None,
+          "libvmaf": HOOKS.get("libvmaf")}
     try:
-        import quality  # noqa: F401  (C04 module, not present yet)
-    except ImportError:
-        return {"status": "not_run", "metrics": {}, "messages": ["quality metrics arrive with card C04"]}
-    return quality.run(item, src, tmp, src_probe, out_probe, settings, logs_dir)  # pragma: no cover
+        if item["class"] == "reencode":
+            ch = video_chain(item, settings, sv)
+            kw.update(ref_filters=",".join(ch["filters"]), pix=ch["pix"])
+        else:
+            kw["copied_audio"] = [i for i, a in enumerate(cl.streams(src_probe, "audio"))
+                                  if cl.audio_action(a, settings) == "copy"]
+        return qual.run(item, src, tmp, src_probe, out_probe, settings, logs_dir, **kw)
+    except Exception as e:  # a metric that cannot run is a WARN with its reason, never a silent pass
+        return {"status": "warn", "metrics": {"error": repr(e)},
+                "messages": ["quality metrics NOT computed: %r" % (e,)]}
 
 
 # --------------------------------------------------------------------------- structural checks
@@ -531,6 +558,8 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
         return dict(base, status="rejected", failures=["source probe failed"])
     os.makedirs(ctx["logs"], exist_ok=True)
     cmd = build_cmd(ffmpeg, src, tmp, item, st, sp)
+    if HOOKS.get("build_cmd"):
+        cmd = HOOKS["build_cmd"](cmd)
     p = run(cmd)
     with open(os.path.join(ctx["logs"], item["id"] + ".ffmpeg.log"), "w", encoding="utf-8") as fh:
         fh.write(" ".join(cmd) + "\n\n" + p.stderr)
@@ -589,7 +618,12 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
     mfails, added = par.meta_parity(src_meta, out_meta, mctx, ctx["allowlist"])
     side_fails, side_done = extract_sidecars(ctx, src, sp, side, times) if side else ([], [])
     apple = apple_check(tmp)
-    q = quality_hook(item, src, tmp, sp, op, st, ctx["logs"])
+    if sfails or mfails or side_fails or apple["status"] == "FAIL":
+        q = {"status": "not_run", "metrics": {}, "messages": ["item rejected by the earlier checks"]}
+    else:
+        ov_ = cl.main_video(op)
+        q = quality_hook(item, src, tmp, sp, op, st, ctx["logs"], ffmpeg=ffmpeg, plan_dir=ctx["plan_dir"],
+                         sample=ctx["args"].quality_sample, out_frames=opk[ov_["index"]]["n"])
     failures = sfails + mfails + side_fails
     if apple["status"] == "FAIL":
         failures.append("apple_playable: " + apple["detail"])
@@ -602,7 +636,7 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
                               "subtitle_sidecars": ("PASS" if not side_fails else "FAIL") if side else "n/a",
                               "apple_playable": apple["status"] if apple["status"] != "skipped"
                               else "skipped (%s)" % apple["detail"],
-                              "quality": q["status"]},
+                              "quality": q["status"] if q["status"] != "not_run" else "skipped (%s)" % q["messages"][0]},
                  "apple_playable_detail": apple["detail"],
                  "metrics": q.get("metrics", {}), "warnings": warnings, "times": tstat,
                  "tags_added": added[:50]})
@@ -671,6 +705,32 @@ def commit(ctx, item, base, src, target, tmp, backup, times, side=(), side_done=
 
 
 # --------------------------------------------------------------------------- main
+def quality_summary(plan_dir):
+    """The quality section of the apply summary: every item with its verdict; WARN lines are never hidden."""
+    rows = io_.latest_convert_records(plan_dir)
+    rows = [r for r in rows if r.get("verdicts")]
+    if not rows:
+        return
+    log("quality (thresholds PROVISIONAL, calibrated in audit A03; details in quality.csv):")
+    warns = 0
+    for r in rows:
+        m, q = r.get("metrics") or {}, r["verdicts"]["quality"]
+        if "remux_bit_exact" in m:
+            desc = "remux stream hash %s" % ("equal" if m["remux_bit_exact"] else "DIFFERS")
+        elif "ssim_mean" in m:
+            desc = "SSIM %.4f PSNR-Y %.2f dB (1%% low %.2f) VMAF %s" % (
+                m["ssim_mean"], m["psnr_y_mean"], m["psnr_y_p1"],
+                ("%.1f" % m["vmaf_mean"]) if "vmaf_mean" in m else m.get("vmaf", "n/a"))
+        else:
+            desc = m.get("error", "")
+        log("  [%s] %s %s  %s" % (r["id"], q.upper(), r["src"], desc))
+        for w in r.get("warnings") or []:
+            if w.startswith("quality warning"):
+                warns += 1
+                log("      WARN " + w[len("quality warning: "):])
+    log("quality warnings: %d item(s)%s" % (warns, " - applied anyway (D4); originals are in the backup" if warns else ""))
+
+
 def parse_args(argv):
     ap = argparse.ArgumentParser(description="media-convert apply (dry-run unless --apply)")
     ap.add_argument("plan")
@@ -681,6 +741,8 @@ def parse_args(argv):
     ap.add_argument("--output", choices=["replace", "beside"])
     ap.add_argument("--backup-dir")
     ap.add_argument("--accept-growth", action="store_true")
+    ap.add_argument("--quality-sample", type=int, default=0, metavar="N",
+                    help="opt-in: compare only N segments of 10 s instead of every frame")
     ap.add_argument("--ffmpeg")
     ap.add_argument("--ffprobe")
     return ap.parse_args(argv)
@@ -744,6 +806,8 @@ def main(argv=None):
             log("    -> %s%s" % (rec["status"], ": " + "; ".join(rec.get("failures", [rec.get("reason", "")])) if rec["status"] != "done" else ""))
     if not dry:
         io_.write_mapping(plan_dir)
+        io_.write_quality_csv(plan_dir)
+        quality_summary(plan_dir)
     log("summary: " + ", ".join("%s=%d" % kv for kv in sorted(counts.items())))
     bad = sum(counts.get(k, 0) for k in ("rejected", "refused", "failed"))
     return 1 if bad else 0
