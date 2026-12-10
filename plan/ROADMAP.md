@@ -6,7 +6,7 @@ In flight at hand-off: A01 (#56, audit running), X06 (#59, this migration).
 Release order: repair (released) -> organize -> dedup -> convert -> sensitive -> consolidate.
 
 ## Next (correctness on the real library) - do first, in this order
-1. Finish in-flight PRs (HANDOFF §4): O10-O14, C07, P01 spec, A01 audit -> turn A01 findings into D-cards.
+1. A01 audit (#56) -> turn findings into issues; D12 performance (#41) before any new full dedup run.
 2. Organize: re-run A02 (measure O10-O15 targets) -> O08 perf + filename masking -> O01 dedup plan as `--search`
    -> O02 Takeout split parts / edited copies / orphan XMP -> O04 osxphotos guide.
 3. Dedup: fix A01 findings -> D10 (tiled HEIC/thumb parity) -> X05 -> merge `wip/media-dedup` into main

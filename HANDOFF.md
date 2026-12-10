@@ -31,11 +31,11 @@ github.com/romualdoag/romualdoag-public-skills.
 | Skill | State | Tests | What is missing (cards) |
 |---|---|---|---|
 | media-repair | released | `run_tests.py` pass | R01 gate; DEVLOG missing |
-| media-organize | scan/apply/undo, O03 O05 O06 O07 O09 O15 merged | `run_tests.py` pass | O10-O14 (PR in flight, see §4), O01, O02, O08, O04, A02 re-run, loops, R01 |
-| media-dedup | **branch `wip/media-dedup`** (not in main): scan/apply/undo, D01-D05 + D11 merged there | 182 checks pass, CI green | A01 audit (in flight), D06 loops, D07, D10, X05; then merge wip -> main |
-| media-convert | scan/apply/undo, parity gate, quality report (C01-C04, C06) | 377 checks pass | C07 (in flight), C05 docs/loops, A03 audit, R01 |
-| media-sensitive | scan/apply/undo, real models validated on benign input, Live/HEIC excluded (S09) | 129 pass | S04 calibration (needs user labelling), S05, S06, S07, S08, R01 |
-| media-consolidate | planned orchestrator (user request) | - | P01 spec (in flight), P02, P03 |
+| media-organize | scan/apply/undo, O03 O05-O07 O09-O15 merged | `run_tests.py` pass | A02 re-run #52, O08 #53, O01 #51, O02 #54, O04 #55, G1 #61, G3 #63, G4 #64, loops, R01 #60 |
+| media-dedup | **branch `wip/media-dedup`** (not in main): scan/apply/undo, D01-D05 + D11 merged there | 182 checks pass, CI green | A01 #56 (running), D12 perf #41, D10 #44, X05 #38; merge wip -> main; D06 #42, D07 #43 |
+| media-convert | scan/apply/undo, parity gate, quality report (C01-C04, C06) | 377 checks pass | A03 audit #57, C05 #45, G2 #62, R01 #60 (C07 N4b merged) |
+| media-sensitive | scan/apply/undo, real models validated on benign input, Live/HEIC excluded (S09) | 129 pass | S08 #48, S04 #46 (user labelling), S07 #50, S05 #47, S06 #49, R01 #60 |
+| media-consolidate | SPEC merged (P01 #36); user decisions P-U1..U4 in DECISIONS | - | P02 #39, P03 #40, G5 #65 |
 
 Shared infra (main): `shared/` canonical `medialib.py`, `check_prereqs.sh`, `apple_playable.swift`
 synced by `tools/sync_shared.py` per `shared/targets.json`; `tests/check_repo.py` (consistency, doctor,
@@ -54,11 +54,9 @@ opensuse (asserts doctor refusal without Packman), macos.
 
 ## 4. In flight at hand-off (check `gh pr list` and the board's In Progress column first)
 If a PR is open: review it (privacy grep, CI green, DoD), merge, move its issue to Done.
-- `task/O10-O14-date-fixes` - one PR, one commit per card (WhatsApp anchoring incl. user decision "HHMM only",
-  UTC filename patterns, `Z` offset, ambiguous Takeout best guess, Google name residue).
-- `task/C07-live-no-ci` - rule N4b: short video + same-stem still is never converted even without ContentIdentifier.
-- `task/P01-consolidate-spec` - `media-consolidate` SPEC (orchestrator) + open user decisions.
-- A01 dedup real-library audit (read-only, no PR; produces counts + proposed cards).
+- A01 dedup real-library audit (#56): read-only, was in its sub-scan phase at hand-off (full scan ~13 h done; outputs in
+  the private `audit-A01/` folder). If its agent is gone, re-run per the issue; turn findings into new issues.
+- Everything else from this session is merged (last PRs: #35 O10-O14, #36 P01, #37 C07).
 Stale remote branches of merged PRs may remain (`task/O15-*`, `task/S09-*`, `task/plan-*`): safe to delete.
 
 ## 5. How to work (multi-agent protocol, learned in practice)
