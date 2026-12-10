@@ -213,7 +213,7 @@ files phase < 2 s; plan byte-identical.
 Takeout part (20.7%): match across `Takeout */<service>/<album>/` or warn with counts; recognise
 `-editada/-edited/-editado` (suggest original's date only); album `metadados.json` is not an orphan sidecar;
 warn on XMP without media; summary must not print real filenames in its WARNING lines.
-**U3 answered 2026-12-09:** WhatsApp images whose EXIF time = WA counter -> name `YYYY-MM-DD_000000_NNNN` (order by WA counter), flag "invented time" in the report, stays in the year folder (not `_revisar`). Card O09 (tier M, deps O05): implement + fixture.
+**U3 answered 2026-12-09:** WhatsApp images whose EXIF time = WA counter -> name `YYYY-MM-DD_000000_NNNN` (order by WA counter), flag "invented time" in the report, stays in the year folder (not `_revisar`). Card O09 (tier M, deps O05): done (PR #32; rule: name date == time date, :00 no subsec, HH:MM == counter as HHMM or minutes-since-midnight).
 
 **O03 - preserve `.nsfw` marker** - tier M - deps: O01 - status: done (PR #15; exception: built before O01, re-verify on O01 merge; `_sensivel/_quarentena/` always skipped)
 files: `plugins/media-organize/skills/media-organize/scripts/scan.py`, `plugins/media-organize/skills/media-organize/scripts/apply.py`
