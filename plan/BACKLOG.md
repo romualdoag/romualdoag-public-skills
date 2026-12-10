@@ -319,6 +319,13 @@ DoD: dedup/organize/sensitive/convert reuse hashes; `--min-age`/placeholder skip
 **X04 installer + install-docs correctness (6-agent validation 2026-12-09)** - tier S/M - deps: T01 - status: done (PR #19; Cursor/Copilot paths still to verify against their docs)
 files: `install.sh`, `README.md`, `plugins/*/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`
 DoD: README versions match plugin.json (sensitive 0.2.0, convert apply/undo exist); every plugin README has install line `/plugin install <name> --marketplace romualdoag/romualdoag-public-skills`; `--dir` table lists Cursor (`.cursor/skills/`, `~/.cursor/skills/`) + VSCode Copilot (`.github/skills/`, `~/.copilot/skills/`), `Muse` marked unverified; codex/agents same-folder note + no legacy `~/.codex/skills` by default; `detect codex` unified with `~/.agents`; dry-run prefixes `[dry-run]` on `removed`/`old copy`; `--skill` unknown errors exit != 0; `--dir` normalized before dedup; backup timestamp collision-proof; `--uninstall` documented as move-to-backup with purge path; manual `cp -R` warns about silent merge (prefer `--force`); Gemini/`npx` stay `unverified` until functional test (X02). From X02: BUG `--agent X --dir D` also writes into X's home folder - `--dir` must be the only target; `$HERMES_HOME` unverified; optional `hermes:project` -> `<project>/.hermes/skills/`.
+**X06 - migrate backlog to GitHub Issues + Project (user approved 2026-12-10)** - tier M - deps: in-flight PRs merged - status: todo
+Every open card -> one public Issue (title `<ID> - <title>`, body = context/files/DoD, labels `tier:S|M|L`,
+`lane:<lane>`, `status` via Project column); Project board columns Todo / In progress / In review / Done.
+Then: delete plan/BACKLOG.md (keep DECISIONS/RISKS/ROADMAP/SPECs/research in repo), HANDOFF + AGENTS point to the
+board, agents use `gh issue view N` and PRs say `Closes #N`; never edit status files. Privacy: issue text must pass
+the same grep (no names/paths/real data). Needs `gh auth refresh -s project` by the user (Projects v2 scope).
+
 **R01 release gate** - tier L (`media-gatekeeper`) - deps: last card of each skill + X01 + X03 + X04 - status: todo
 files: per skill `tests/run_tests.py`, `.claude-plugin/marketplace.json`, `README.md`
 DoD per skill: tests green + `claude plugin validate` (where applicable) + privacy grep (staged+untracked+binary) empty + DEVLOG/README/HANDOFF updated + gatekeeper APPROVE recorded in PR + `security-audit` pass (required before public release).
