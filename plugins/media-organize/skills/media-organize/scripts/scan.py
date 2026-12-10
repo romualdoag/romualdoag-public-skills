@@ -665,7 +665,8 @@ def main():
         op["size"], op["mtime"] = st.st_size, st.st_mtime
 
     gi = {g["main"]: g for g in planned}
-    plan = {"created": dt.datetime.now().isoformat(timespec="seconds"), "dest": dest,
+    plan = {"schema": 1, "tool": "media-organize",
+            "created": dt.datetime.now().isoformat(timespec="seconds"), "dest": dest,
             "sources": [os.path.abspath(s) for s in a["src"]], "tz": a["tz"],
             "video_utc": a["video_utc"], "operations": ops,
             "groups": [{"main": g["main"], "members": g["members"], "sidecars": g["sidecars"],

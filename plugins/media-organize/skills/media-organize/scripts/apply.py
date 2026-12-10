@@ -101,6 +101,13 @@ def main():
     limit = int(args[args.index("--limit") + 1]) if "--limit" in args else None
 
     plan = json.load(open(plan_path, encoding="utf-8"))
+    if plan.get("tool") != "media-organize" or plan.get("schema") != 1:
+        if "schema" not in plan:
+            sys.exit("refusing plan without a 'schema' key (made by an older scan.py): "
+                     "re-run scan.py to make a new plan, then review it before applying")
+        sys.exit(f"refusing plan with unsupported schema {plan.get('schema')!r} "
+                 f"(tool={plan.get('tool')!r}; this apply.py handles media-organize schema 1): "
+                 "update media-organize and re-run scan.py")
     journal = os.path.join(os.path.dirname(plan_path), "journal.jsonl")
     done_dst = set()
     if os.path.exists(journal):
