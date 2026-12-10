@@ -2122,6 +2122,58 @@ def g5_unit_exclusion(w):
     return r
 
 
+def dedup_search_tests(w):
+    """O01: recover_dates.py --search accepts a media-dedup plan.json (schema 2).
+
+    Fixture: an undated file (suspect) + a dedup group member with a good date;
+    the member's capture date must show up as a suggestion in recovery.csv.
+    Fails on the old code: it walked the .json path as a folder, found nothing,
+    and reported confidence 'none'.
+    """
+    r = {}
+    lib6 = f"{w}/lib6"
+    suspect = f"{lib6}/suspect.jpg"
+    good = f"{lib6}/good/IMG_good.jpg"
+    jpg(suspect, "red")  # no EXIF at all -> undated -> review
+    jpg(good, "blue")
+    exif(good, "-DateTimeOriginal=2021:06:07 08:09:10")
+    before = tree(lib6)
+    run_scan(lib6, f"{w}/dest6", f"{w}/plan6")
+    rev = list(csv.DictReader(open(f"{w}/plan6/review.csv", encoding="utf-8")))
+    r["O01 suspect is in review.csv"] = any(x["path"] == os.path.abspath(suspect) for x in rev)
+    # synthetic dedup plan.json (schema 2, only the keys recover_dates reads)
+    dplan = {"created": "2026-01-01T00:00:00", "roots": [lib6], "schema": 2, "manifest": {},
+             "reference": None,
+             "groups": [{"tier": "exact", "keeper": os.path.abspath(good), "members": [
+                 {"path": os.path.abspath(good), "keep": True, "keeper": True,
+                  "dto": "2021-06-07 08:09:10"},
+                 {"path": os.path.abspath(suspect), "keep": False, "keeper": False, "dto": ""}],
+                 "metadata_hints": []}],
+             "related": [], "skipped": [], "files": {}}
+    os.makedirs(f"{w}/dedup_plan", exist_ok=True)
+    json.dump(dplan, open(f"{w}/dedup_plan/plan.json", "w"))
+    # without --search: nothing suggests a date
+    sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", f"{w}/plan6",
+        "--tz", TZ, "--no-ocr"])
+    rec0 = {x["path"]: x for x in csv.DictReader(open(f"{w}/plan6/recovery.csv", encoding="utf-8"))}
+    r["O01 no suggestion without --search"] = rec0[os.path.abspath(suspect)]["confidence"] == "none"
+    # with the dedup plan: the member's date is suggested (never applied)
+    sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", f"{w}/plan6",
+        "--tz", TZ, "--no-ocr", "--search", f"{w}/dedup_plan/plan.json"])
+    rec = {x["path"]: x for x in csv.DictReader(open(f"{w}/plan6/recovery.csv", encoding="utf-8"))}
+    row = rec.get(os.path.abspath(suspect), {})
+    r["O01 dedup member date suggested"] = row.get("suggested_datetime", "").startswith("2021-06-07 08:09:10")
+    r["O01 suggestion is high confidence"] = row.get("confidence") == "high"
+    r["O01 evidence names the dedup member"] = ("dedup group member" in row.get("evidence", "")
+                                                and "IMG_good.jpg" in row.get("evidence", ""))
+    r["O01 nothing auto-applied"] = tree(lib6) == before and row.get("approved_datetime", "") == ""
+    # a bogus --search .json is refused instead of silently ignored
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", f"{w}/plan6",
+            "--search", f"{w}/dedup_plan/missing.json"], ok=False)
+    r["O01 missing plan.json is refused"] = p.returncode != 0
+    return r
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
@@ -2330,6 +2382,7 @@ def main():
     jpg(f"{lib2}/t/IMG_7777.jpg")
     _, outA2 = run_scan(lib2, dest2 + "x", f"{w}/planA2")
     loops["L12 warns about missing Takeout json"] = "extract ALL Takeout zip parts" in outA2
+    loops.update(dedup_search_tests(w))
     loops.update(nsfw_tests(w))
     loops.update(dryrun_default_tests(w))
     loops.update(google_unit_tests())

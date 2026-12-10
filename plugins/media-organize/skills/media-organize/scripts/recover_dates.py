@@ -2,12 +2,15 @@
 """Look for evidence of the real capture date of files sent to review. READ-ONLY.
 
 Usage:
-  python3 -I recover_dates.py PLAN_DIR [--search DIR ...] [--tz NAME] [--no-ocr]
-                              [--sheets]
+  python3 -I recover_dates.py PLAN_DIR [--search DIR-or-DEDUP_PLAN.json ...] [--tz NAME]
+                              [--no-ocr] [--sheets]
 
 For every row of PLAN_DIR/review.csv it gathers:
   1. copies of the same content in other libraries (--search), with their dates
-     (exact bytes, or for videos: same duration + same frames);
+     (exact bytes, or for videos: same duration + same frames). Each --search
+     argument is either a library folder or a media-dedup plan.json (schema 2):
+     every file is then also matched against its dedup group members, whose
+     capture dates are used as evidence;
   2. dates in the filename (Unix timestamps, camera patterns) - already in review.csv;
   3. OCR of dates printed in the first seconds of videos / in images
      (needs an ffmpeg with the 'ocr' filter, e.g. Homebrew ffmpeg-full);
@@ -84,6 +87,76 @@ def frames_sig(path, duration, n=3, size=16):
 
 def sig_distance(a, b):
     return sum(abs(x - y) for fa, fb in zip(a, b) for x, y in zip(fa, fb)) / (len(a) * len(a[0]))
+
+
+def parse_dto(s):
+    """Parse a media-dedup member capture date ("YYYY-MM-DD HH:MM[:SS]"). None if unusable."""
+    if not s or not isinstance(s, str):
+        return None
+    try:
+        d = dt.datetime.fromisoformat(s.strip())
+    except ValueError:
+        return None
+    if not (1990 <= d.year <= dt.datetime.now().year):
+        return None
+    return d
+
+
+def load_dedup_members(plan_paths):
+    """Map every absolute file path to its dedup group siblings.
+
+    Returns {abspath: [(sibling_abspath, tier, dto), ...]}. Plans that cannot
+    be read, are not JSON objects with a "groups" list, or are named *.json
+    without existing are fatal: silently ignoring them could lose evidence.
+    """
+    members = defaultdict(list)
+    for plan_path in plan_paths:
+        if not os.path.isfile(plan_path):
+            print(f"error: --search plan not found: {plan_path}", file=sys.stderr)
+            sys.exit(2)
+        try:
+            with open(plan_path, encoding="utf-8") as f:
+                dplan = json.load(f)
+        except (OSError, ValueError) as e:
+            print(f"error: cannot read dedup plan {plan_path}: {e}", file=sys.stderr)
+            sys.exit(2)
+        if not isinstance(dplan, dict) or not isinstance(dplan.get("groups"), list):
+            print(f"error: {plan_path} is not a dedup plan (no 'groups' list) - "
+                  f"pass a media-dedup plan.json or a library folder", file=sys.stderr)
+            sys.exit(2)
+        if "schema" in dplan and dplan["schema"] != 2:
+            print(f"warning: {plan_path} has schema {dplan['schema']!r} (expected 2); "
+                  f"trying anyway", file=sys.stderr)
+        for g in dplan["groups"]:
+            if not isinstance(g, dict):
+                continue
+            tier = g.get("tier", "?")
+            mbrs = g.get("members") or []
+            paths = [m.get("path") for m in mbrs if isinstance(m, dict) and m.get("path")]
+            for m in mbrs:
+                if not isinstance(m, dict) or not m.get("path"):
+                    continue
+                key = os.path.abspath(m["path"])
+                for sp in paths:
+                    if os.path.abspath(sp) == key:
+                        continue
+                    sib = next((x for x in mbrs if x.get("path") == sp), {})
+                    members[key].append((os.path.abspath(sp), tier, sib.get("dto", "")))
+    return members
+
+
+def split_search(search):
+    """Split --search arguments into (library folders, dedup plan.json files)."""
+    dirs, plans = [], []
+    for p in search:
+        if p.lower().endswith(".json"):
+            if not os.path.isfile(p):
+                print(f"error: --search plan not found: {p}", file=sys.stderr)
+                sys.exit(2)
+            plans.append(p)
+        else:
+            dirs.append(p)
+    return dirs, plans
 
 
 def ocr_dates(path, is_video):
@@ -168,10 +241,18 @@ def main():
             folder_dates[os.path.dirname(g["main"])].append(g["date"]["datetime"])
 
     # index of the search libraries (size -> paths; duration for videos)
+    # plus dedup group members from any --search plan.json
+    search_dirs, plan_files = split_search(search)
+    dedup_members = load_dedup_members(plan_files)
+    if plan_files:
+        print(f"loaded {len(plan_files)} dedup plan(s): "
+              f"{sum(len(v) for v in dedup_members.values())} group membership(s) ...",
+              file=sys.stderr)
     by_size, videos = defaultdict(list), []
-    if search:
-        print(f"indexing {len(search)} search folder(s) ...", file=sys.stderr)
-        for root in search:
+    vid_meta = {}
+    if search_dirs:
+        print(f"indexing {len(search_dirs)} search folder(s) ...", file=sys.stderr)
+        for root in search_dirs:
             for d, dirs, files in os.walk(root):
                 dirs[:] = [x for x in dirs if not x.startswith(".") and not x.lower().endswith(".photoslibrary")]
                 for f in files:
@@ -192,7 +273,7 @@ def main():
         is_video = os.path.splitext(path)[1].lower().lstrip(".") in ml.VIDEO_EXT
         sugg = []
         # 1. same content elsewhere
-        if search:
+        if search_dirs:
             size = os.path.getsize(path)
             h = None
             for other in by_size.get(size, []):
@@ -220,6 +301,13 @@ def main():
                 info = ml.resolve_date(other, meta.get(os.path.abspath(other), {}), {}, None, tz)
                 if info["datetime"] and info["status"] == "ok":
                     content.append((info["datetime"], f"{kind}: {other} ({info['source']})"))
+        # 1b. dedup group members: their capture dates are evidence for the same
+        # content (a suggestion only - never applied; the user approves via overrides.csv)
+        if dedup_members:
+            for sib, tier, dto in dedup_members.get(os.path.abspath(path), []):
+                d = parse_dto(dto)
+                if d and not any(os.path.abspath(s) == sib for s, _ in sugg):
+                    content.append((d, f"dedup group member ({tier}): {sib}"))
         # 3. OCR
         ocr = ocr_dates(path, is_video) if use_ocr else []
         # 4. neighbours
