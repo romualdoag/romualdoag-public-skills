@@ -1,0 +1,467 @@
+#!/usr/bin/env python3
+"""media-dedup test suite (card D04). SYNTHETIC media only, generated with ffmpeg/exiftool in a
+temp dir; nothing outside the temp dir is touched.
+
+Usage: python3 -I plugins/media-dedup/tests/run_tests.py
+
+Part 1: the unit-test modules (test_keeper, test_verify, test_apply), each in its own process.
+Part 2: an end-to-end library with one folder per case. scan.py classifies every pair as
+        same (one duplicate group), related (review list, never moved) or different (neither), and
+        picks a keeper; the suite asserts both, case by case.
+Part 3: apply.py / undo.py on that library: only non-keepers move, every other file stays
+        byte-identical, undo restores the whole tree (SHA-256 + mtime) and a second undo is a no-op.
+
+KNOWN_RISK marks a case that references/thresholds.md documents as an open risk (an edit at the
+noise floor of HEIC/JPEG conversion). The assertion pins the CURRENT behaviour so a threshold or
+algorithm change shows up here; it is not a statement that the behaviour is desirable.
+
+A fixture is skipped ONLY when this ffmpeg build lacks the encoder it needs. The reason is printed
+and counted; nothing is skipped silently. Dependent pairs are then not asserted.
+"""
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "media-dedup", "scripts")
+FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
+STAMP = 1_600_000_000          # every fixture gets this mtime: ties are broken by the keeper rule, not by creation order
+
+FAILS = []
+SKIPS = []
+CHECKS = 0
+RESULTS = []                   # (case, expected, observed, keeper) for the final table
+
+
+def check(cond, msg):
+    global CHECKS
+    CHECKS += 1
+    if not cond:
+        FAILS.append(msg)
+        print("FAIL:", msg)
+
+
+def skip(what, why):
+    SKIPS.append((what, why))
+    print(f"SKIP: {what}: {why}")
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def ff(*args):
+    r = run(FF + list(args))
+    if r.returncode != 0:
+        raise RuntimeError("ffmpeg failed: " + " ".join(args) + "\n" + r.stderr)
+
+
+def exif(*args):
+    r = run(["exiftool", "-overwrite_original", "-q", "-q"] + list(args))
+    if r.returncode != 0:
+        raise RuntimeError("exiftool failed: " + " ".join(args) + "\n" + r.stdout + r.stderr)
+
+
+_ENC = None
+
+
+def encoders():
+    global _ENC
+    if _ENC is None:
+        out = run(["ffmpeg", "-hide_banner", "-encoders"]).stdout
+        _ENC = {ln.split()[1] for ln in out.splitlines() if len(ln.split()) > 1 and ln.startswith(" V") or
+                ln.startswith(" A")}
+        _ENC |= {ln.split()[1] for ln in out.splitlines() if len(ln.split()) > 1}
+    return _ENC
+
+
+def sha(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def tree(root):
+    """{relative path: (sha256, mtime_ns)} of every file under root."""
+    out = {}
+    for d, _, fs in os.walk(root):
+        for f in fs:
+            p = os.path.join(d, f)
+            out[os.path.relpath(p, root)] = (sha(p), os.stat(p).st_mtime_ns)
+    return out
+
+
+# ------------------------------------------------------------------ Part 1: existing unit tests
+def part1():
+    for mod in ("test_keeper.py", "test_verify.py", "test_apply.py"):
+        r = run([sys.executable, "-I", os.path.join(HERE, mod)])
+        tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
+        check(r.returncode == 0, f"{mod} failed:\n" + "\n".join(tail))
+        print(f"{mod}: {'ok' if r.returncode == 0 else 'FAILED'}  ({tail[-1] if tail else ''})")
+
+
+# ------------------------------------------------------------------ Part 2: fixture library
+def plasma(k):
+    """A deterministic, detailed, colourful synthetic picture; k picks the frequencies."""
+    a, b, c = 11 + 7 * k, 9 + 5 * k, 61 + 13 * k
+    return (f"nullsrc=size=1280x960,format=rgb24,geq="
+            f"r='128+127*sin(X/{a}+Y/{c}+sin(Y/{b})*3)':"
+            f"g='128+127*sin(X/{b + 13}-Y/{a + 17}+sin(X/{c})*2)':"
+            f"b='128+127*sin((X+Y)/{a + b}+sin(X*Y/{c * 900})*4)'")
+
+
+def photo(path, k, *vf, q="2"):
+    """JPEG of plasma k (optionally filtered), written with the mjpeg encoder."""
+    args = ["-f", "lavfi", "-i", plasma(k), "-frames:v", "1"]
+    if vf:
+        args += ["-vf", ",".join(vf)]
+    ff(*(args + ["-q:v", q, path]))
+
+
+def derive(src, dst, *vf, q="2"):
+    args = ["-i", src]
+    if vf:
+        args += ["-vf", ",".join(vf)]
+    ff(*(args + ["-frames:v", "1", "-q:v", q, dst]))
+
+
+SPEECH = ("anoisesrc=d=8:c=pink:a=0.5:seed=3,volume='0.1+0.9*abs(sin(2*PI*0.37*t))"
+          "*abs(sin(2*PI*3.3*t))':eval=frame,lowpass=f=3400")
+OTHER = ("anoisesrc=d=8:c=pink:a=0.4:seed=7,volume='0.15+0.85*abs(sin(2*PI*0.83*t))"
+         "*abs(sin(2*PI*2.9*t))':eval=frame,lowpass=f=3000")
+
+
+def video(path, src="testsrc2=size=480x270:rate=30", audio=SPEECH, seconds=8, vf=None, ss=None, crf="14"):
+    args = []
+    if ss:
+        args += ["-ss", str(ss)]
+    args += ["-f", "lavfi", "-i", src, "-f", "lavfi", "-i", audio, "-t", str(seconds)]
+    if vf:
+        args += ["-vf", vf]
+    ff(*(args + ["-c:v", "libx264", "-crf", crf, "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k",
+                 "-shortest", path]))
+
+
+def build(lib, ref):
+    """Create every fixture. Returns CASES: list of dicts
+    {id, a, b, expect ('same'|'related'|'different'), keeper (basename of the expected keeper or None),
+     risk (None or text), note}. Relative paths are inside `lib` (or `ref`)."""
+    cases = []
+    enc = encoders()
+
+    def folder(n):
+        d = os.path.join(lib, n)
+        os.makedirs(d)
+        return d
+
+    def case(cid, a, b, expect, keeper=None, risk=None, root=None):
+        cases.append({"id": cid, "a": a, "b": b, "expect": expect, "keeper": keeper, "risk": risk,
+                      "root": root or lib})
+
+    # ---- photos --------------------------------------------------------------------------
+    d = folder("exact")
+    photo(d + "/orig.jpg", 1)
+    shutil.copy2(d + "/orig.jpg", d + "/orig_copy.jpg")
+    case("exact copy", d + "/orig.jpg", d + "/orig_copy.jpg", "same", "orig.jpg")
+
+    d = folder("reencode")
+    photo(d + "/orig.jpg", 2)
+    derive(d + "/orig.jpg", d + "/orig_q12.jpg", q="12")
+    with open(d + "/orig_q12.jpg.xmp", "w") as f:
+        f.write("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")          # sidecar of the loser: must travel with it
+    case("re-encode (JPEG q12)", d + "/orig.jpg", d + "/orig_q12.jpg", "same", "orig.jpg")
+
+    d = folder("resize")
+    photo(d + "/orig.jpg", 3)
+    derive(d + "/orig.jpg", d + "/half.jpg", "scale=640:480", q="3")
+    case("resize (half)", d + "/orig.jpg", d + "/half.jpg", "same", "orig.jpg")
+
+    d = folder("heic")
+    photo(d + "/orig.jpg", 4)
+    if "libx265" in enc:
+        ff("-i", d + "/orig.jpg", "-frames:v", "1", "-c:v", "libx265", "-crf", "12",
+           "-x265-params", "log-level=error", "-pix_fmt", "yuv420p", "-f", "mp4", "-brand", "heic",
+           d + "/orig.heic")
+        case("HEIC vs JPEG", d + "/orig.jpg", d + "/orig.heic", "same", "orig.heic",
+             risk="KNOWN_RISK tonal bias of a smooth HEIC can exceed 3 and make it related (references/thresholds.md); "
+                  "on this detailed fixture it is same, and the HEIC is the keeper (current keeper rule)")
+    else:
+        skip("HEIC vs JPEG", "this ffmpeg has no libx265 encoder (cannot write a HEIC)")
+
+    d = folder("rotated")
+    photo(d + "/upright.jpg", 5)
+    derive(d + "/upright.jpg", d + "/sideways.jpg", "transpose=2")      # pixels turned 90 deg ccw ...
+    exif("-Orientation#=6", d + "/sideways.jpg")                       # ... tag says: show rotated 90 cw
+    case("EXIF-rotated", d + "/upright.jpg", d + "/sideways.jpg", "same", "upright.jpg")
+
+    d = folder("whatsapp")
+    photo(d + "/IMG_0001.jpg", 6)
+    exif("-Make=SynthCam", "-Model=Fixture 1", "-DateTimeOriginal=2001:02:03 04:05:06",
+         "-GPSLatitude=10.5", "-GPSLatitudeRef=N", "-GPSLongitude=20.5", "-GPSLongitudeRef=E", d + "/IMG_0001.jpg")
+    ff("-i", d + "/IMG_0001.jpg", "-vf", "scale=800:600", "-map_metadata", "-1", "-frames:v", "1",
+       "-q:v", "6", d + "/IMG-20010203-WA0001.jpg")
+    case("WhatsApp resend (scaled, no EXIF)", d + "/IMG_0001.jpg", d + "/IMG-20010203-WA0001.jpg", "same",
+         "IMG_0001.jpg")
+
+    d = folder("burst")
+    photo(d + "/b1.jpg", 7)
+    derive(d + "/b1.jpg", d + "/b2.jpg", "crop=iw-20:ih-12:20:12,pad=iw+20:ih+12:0:0", q="2")   # next frame of a burst
+    for n, sub in (("b1", "100"), ("b2", "400")):
+        exif("-Make=SynthCam", "-Model=Fixture 1", "-DateTimeOriginal=2001:02:03 04:05:06",
+             f"-SubSecTimeOriginal={sub}", f"{d}/{n}.jpg")
+    case("burst pair (EXIF times differ)", d + "/b1.jpg", d + "/b2.jpg", "related")
+
+    d = folder("crop")
+    photo(d + "/orig.jpg", 8)
+    derive(d + "/orig.jpg", d + "/crop5.jpg", "crop=iw*0.9:ih*0.9")                       # 5 % off every side
+    case("crop 5 %", d + "/orig.jpg", d + "/crop5.jpg", "related")
+
+    d = folder("bw")
+    photo(d + "/orig.jpg", 9)
+    derive(d + "/orig.jpg", d + "/bw.jpg", "hue=s=0")
+    case("black & white", d + "/orig.jpg", d + "/bw.jpg", "related")
+
+    d = folder("bright")
+    photo(d + "/orig.jpg", 10)
+    derive(d + "/orig.jpg", d + "/plus6.jpg", "eq=brightness=0.06")
+    derive(d + "/orig.jpg", d + "/plus3.jpg", "eq=brightness=0.03")
+    case("brightness +6 %", d + "/orig.jpg", d + "/plus6.jpg", "related")
+    case("brightness +3 %", d + "/orig.jpg", d + "/plus3.jpg", "related",
+         risk="KNOWN_RISK +3 % passes as same on 2/30 real photos (references/thresholds.md)")
+
+    d = folder("localedit")
+    photo(d + "/orig.jpg", 11)
+    derive(d + "/orig.jpg", d + "/edit.jpg", "drawbox=x=iw*0.3:y=ih*0.3:w=iw*0.35:h=ih*0.35:color=white:t=fill")
+    case("local edit (12 % box)", d + "/orig.jpg", d + "/edit.jpg", "related")
+
+    d = folder("patch")
+    photo(d + "/orig.jpg", 12)
+    derive(d + "/orig.jpg", d + "/patch.jpg", "drawbox=x=iw*0.45:y=ih*0.45:w=iw*0.05:h=ih*0.05:color=gray:t=fill")
+    case("small grey patch (0.25 %)", d + "/orig.jpg", d + "/patch.jpg", "related",
+         risk="KNOWN_RISK a 0.25 % grey patch passes as same on 4/30 real photos (references/thresholds.md)")
+
+    d = folder("unrelated")
+    photo(d + "/x.jpg", 13)
+    ff("-f", "lavfi", "-i", "mandelbrot=size=1280x960:start_scale=2.5", "-frames:v", "1", "-q:v", "2", d + "/y.jpg")
+    case("different pictures", d + "/x.jpg", d + "/y.jpg", "different")
+
+    # ---- Live Photo: still + same-stem mov, in two folders (second is a re-encoded copy) -----
+    d = folder("live_a")
+    photo(d + "/IMG_7001.jpg", 15)
+    if "libx264" in enc:
+        video(d + "/IMG_7001.mov", seconds=2, audio="anullsrc=r=44100:cl=mono")
+        d2 = folder("live_b")
+        derive(d + "/IMG_7001.jpg", d2 + "/IMG_7001.jpg", q="14")
+        video(d2 + "/IMG_7001.mov", seconds=2, audio="anullsrc=r=44100:cl=mono")
+        case("Live Photo pair (still + mov)", d + "/IMG_7001.jpg", d2 + "/IMG_7001.jpg", "same",
+             "live_a/IMG_7001.jpg")
+    else:
+        skip("Live Photo pair", "this ffmpeg has no libx264 encoder")
+
+    # ---- reference folder: master lives in ref/, its copy in lib/ ----------------------------
+    d = folder("refcase")
+    photo(ref + "/master.jpg", 16)
+    shutil.copy2(ref + "/master.jpg", d + "/master_copy.jpg")
+    derive(ref + "/master.jpg", d + "/master_q10.jpg", q="10")
+    case("reference folder (exact + re-encode)", ref + "/master.jpg", d + "/master_copy.jpg", "same",
+         "master.jpg", root=ref)
+    case("reference folder (re-encode)", ref + "/master.jpg", d + "/master_q10.jpg", "same", "master.jpg",
+         root=ref)
+
+    # ---- videos ---------------------------------------------------------------------------
+    if "libx264" not in enc:
+        for n in ("exact video", "VP9 re-encode", "time-shifted video", "trimmed video",
+                  "same first seconds, different content"):
+            skip(n, "this ffmpeg has no libx264 encoder")
+        return cases
+    d = folder("video")
+    vsrc = "mandelbrot=size=480x270:rate=30"
+    video(d + "/clip.mp4", src=vsrc)
+    if "libvpx-vp9" in enc:
+        ff("-i", d + "/clip.mp4", "-c:v", "libvpx-vp9", "-crf", "36", "-b:v", "0", "-row-mt", "1",
+           "-c:a", "aac", "-b:a", "128k", d + "/clip_vp9.mkv")
+        case("VP9 re-encode of video", d + "/clip.mp4", d + "/clip_vp9.mkv", "same", "clip.mp4")
+    else:
+        skip("VP9 re-encode of video", "this ffmpeg has no libvpx-vp9 encoder")
+    ff("-ss", "0.0667", "-i", d + "/clip.mp4", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+       "-c:a", "aac", "-b:a", "128k", d + "/clip_shift.mp4")
+    case("time-shifted video (2 frames)", d + "/clip.mp4", d + "/clip_shift.mp4", "same", "clip.mp4")
+    ff("-i", d + "/clip.mp4", "-t", "4.5", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p",
+       "-c:a", "aac", "-b:a", "128k", d + "/clip_trim.mp4")
+    case("trimmed video (first 4.5 s)", d + "/clip.mp4", d + "/clip_trim.mp4", "related")
+
+    d = folder("videoprefix")
+    # identical first 3 s (same source, same audio), different last 5 s: not the same recording
+    ff("-f", "lavfi", "-i", "testsrc2=size=480x270:rate=30", "-f", "lavfi", "-i", SPEECH, "-t", "8",
+       "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", d + "/p1.mp4")
+    ff("-f", "lavfi", "-i", "testsrc2=size=480x270:rate=30", "-f", "lavfi", "-i", SPEECH, "-t", "8",
+       "-vf", "drawbox=x=0:y=0:w=iw:h=ih:color=red@0.9:t=fill:enable='gte(t,3)',"
+              "hue=h=90:enable='gte(t,3)'", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p",
+       "-c:a", "aac", "-b:a", "128k", d + "/p2.mp4")
+    case("same first seconds, different content", d + "/p1.mp4", d + "/p2.mp4", "related")
+    return cases
+
+
+def classify(plan):
+    """({path: group index}, {frozenset(a, b)} related pairs, {group index: keeper path})."""
+    gidx, keepers = {}, {}
+    for n, g in enumerate(plan["groups"]):
+        keepers[n] = g["keeper"]
+        for m in g["members"]:
+            gidx[m["path"]] = n
+    rel = {frozenset((r["a"], r["b"])) for r in plan["related"]}
+    return gidx, rel, keepers
+
+
+def observe(c, gidx, rel, keepers):
+    a, b = c["a"], c["b"]
+    if a in gidx and b in gidx and gidx[a] == gidx[b]:
+        return "same", keepers[gidx[a]]
+    if frozenset((a, b)) in rel:
+        return "related", None
+    return "different", None
+
+
+def part2_and_3():
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_suite_"))
+    try:
+        lib, ref, out = tmp + "/lib", tmp + "/ref", tmp + "/out"
+        os.makedirs(lib)
+        os.makedirs(ref)
+        cases = build(lib, ref)
+        # fixed mtime on everything so only the keeper rule decides ties
+        for base in (lib, ref):
+            for dd, _, fs in os.walk(base):
+                for f in fs:
+                    os.utime(os.path.join(dd, f), (STAMP, STAMP))
+        before = tree(tmp)
+
+        r = run([sys.executable, "-I", SCRIPTS + "/scan.py", lib, "--reference", ref, "--out", out,
+                 "--min-age", "0", "--no-thumbs", "--workers", "2"])
+        check(r.returncode == 0, "scan.py failed: " + r.stdout[-300:] + r.stderr[-600:])
+        if r.returncode != 0:
+            return
+        check(tree(lib) == {k[4:]: v for k, v in before.items() if k.startswith("lib" + os.sep)} and
+              tree(ref) == {k[4:]: v for k, v in before.items() if k.startswith("ref" + os.sep)},
+              "scan changed the library")
+        with open(out + "/plan.json") as f:
+            plan = json.load(f)
+        gidx, rel, keepers = classify(plan)
+
+        print(f"\n{'case':44} {'expected':10} {'observed':10} keeper")
+        for c in cases:
+            got, keeper = observe(c, gidx, rel, keepers)
+            kn = os.path.relpath(keeper, c["root"]) if keeper and c["keeper"] else (
+                os.path.basename(keeper) if keeper else "-")
+            tag = " [KNOWN_RISK]" if c["risk"] else ""
+            print(f"{c['id']:44} {c['expect']:10} {got:10} {kn}{tag}")
+            RESULTS.append((c["id"], c["expect"], got, kn))
+            check(got == c["expect"], f"{c['id']}: expected {c['expect']}, got {got}" +
+                  (f"  ({c['risk']})" if c["risk"] else ""))
+            if c["keeper"] and c["expect"] == "same" and got == "same":
+                want = c["keeper"]
+                check(keeper.endswith(os.sep + want) or os.path.basename(keeper) == want,
+                      f"{c['id']}: keeper should be {want}, got {os.path.relpath(keeper, tmp)}")
+
+        extra_checks(tmp, lib, ref, plan, cases)
+
+        # ---- Part 3: apply / undo --------------------------------------------------------
+        planp = out + "/plan.json"
+        mid = tree(tmp)
+        r = run([sys.executable, "-I", SCRIPTS + "/apply.py", planp])
+        check(r.returncode == 0 and "[dry-run]" in r.stdout, "apply.py dry-run: " + r.stdout[-300:] + r.stderr[-300:])
+        check({k: v for k, v in tree(tmp).items() if not k.startswith("out")} ==
+              {k: v for k, v in mid.items() if not k.startswith("out")}, "dry-run changed files")
+
+        losers = [m["path"] for g in plan["groups"] for m in g["members"] if not m["keep"]]
+        keepers_all = [g["keeper"] for g in plan["groups"]]
+        companions = [s for g in plan["groups"] for m in g["members"] if not m["keep"]
+                      for s in list(m["sidecars"]) + list(m["live"])]
+        check(len(losers) >= 8, f"expected many losers, got {len(losers)}")
+        before_lib = tree(lib)
+        before_ref = tree(ref)
+        r = run([sys.executable, "-I", SCRIPTS + "/apply.py", planp, "--apply"])
+        check(r.returncode == 0, "apply.py --apply failed: " + r.stdout[-400:] + r.stderr[-400:])
+        for p in losers + companions:
+            check(not os.path.exists(p), f"loser still in place: {os.path.relpath(p, tmp)}")
+            q = os.path.join(lib, "_duplicados", os.path.relpath(p, lib)) if p.startswith(lib + os.sep) else None
+            check(q is not None and os.path.isfile(q), f"loser not quarantined: {os.path.relpath(p, tmp)}")
+        after_lib = tree(lib)
+        for k, v in before_lib.items():
+            if os.path.join(lib, k) in losers + companions:
+                continue
+            check(after_lib.get(k) == v, f"untouched file changed by apply: {k}")
+        check(tree(ref) == before_ref, "reference folder was modified by apply")
+        for p in keepers_all:
+            check(os.path.isfile(p), f"keeper missing after apply: {os.path.relpath(p, tmp)}")
+        # a related pair and a "different" pair are never moved
+        for c in cases:
+            if c["expect"] in ("related", "different"):
+                for p in (c["a"], c["b"]):
+                    check(os.path.isfile(p), f"{c['id']}: file moved although {c['expect']}: {os.path.relpath(p, tmp)}")
+        applied = tree(lib)
+        r = run([sys.executable, "-I", SCRIPTS + "/apply.py", planp, "--apply"])
+        check(r.returncode == 0 and "0 group(s)" in r.stdout, "second apply is not a no-op: " + r.stdout[-200:])
+        check(tree(lib) == applied, "second apply changed files")
+
+        r = run([sys.executable, "-I", SCRIPTS + "/undo.py", out + "/journal.jsonl"])
+        check(r.returncode == 0, "undo.py failed: " + r.stdout[-400:] + r.stderr[-400:])
+        restored = tree(tmp)
+        for k, v in before.items():
+            check(restored.get(k) == v, f"undo did not restore byte-identical (sha+mtime): {k}")
+        check(not os.path.exists(lib + "/_duplicados"), "empty quarantine folder left after undo")
+        check(not [k for k in restored if k not in before and not k.startswith("out" + os.sep)],
+              "undo left extra files in the library")
+        check(run([sys.executable, "-I", SCRIPTS + "/undo.py", out + "/journal.jsonl"]).returncode == 0,
+              "second undo should be a no-op")
+        check({k: v for k, v in tree(tmp).items() if not k.startswith("out" + os.sep)} ==
+              {k: v for k, v in restored.items() if not k.startswith("out" + os.sep)}, "second undo changed files")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def extra_checks(tmp, lib, ref, plan, cases):
+    """Plan-level assertions beyond the pair table."""
+    by_path = {m["path"]: m for g in plan["groups"] for m in g["members"]}
+    # sidecar travels with its (loser) unit
+    q12 = lib + "/reencode/orig_q12.jpg"
+    check(by_path[q12]["sidecars"] == [q12 + ".xmp"], "sidecar of the re-encoded loser not in the plan")
+    # reference folder: members under ref are never moved, and are always the keeper of their group
+    refm = [m for m in by_path.values() if m["path"].startswith(ref + os.sep)]
+    check(refm and all(m["keep"] and m["reference"] for m in refm), "reference files must be keep+reference")
+    # Live Photo: the still is the unit, its mov is a companion (no separate video unit)
+    live = [m for m in by_path.values() if m["path"].endswith("IMG_7001.jpg")]
+    if live:
+        check(len(live) == 2 and all(len(m["live"]) == 1 and m["live"][0].endswith("IMG_7001.mov") for m in live),
+              "Live Photo mov should travel with its still")
+        check(not any(p.endswith(".mov") for p in by_path), "Live Photo mov must not be a unit of its own")
+    # every group member reports a reason; exact tier only for byte-identical files
+    exact = [g for g in plan["groups"] if g["tier"] == "exact"]
+    check(len(exact) >= 1 and any(m["path"].endswith("orig_copy.jpg") for g in exact for m in g["members"]),
+          "exact copy should be tier exact")
+    check(all(m["reason"] for g in plan["groups"] for m in g["members"]), "a member has no keeper reason")
+
+
+def main():
+    for tool in ("ffmpeg", "ffprobe", "exiftool"):
+        if not shutil.which(tool):
+            print(f"FAIL: {tool} not found (run the doctor: scripts/check_prereqs.sh)")
+            return 1
+    t0 = time.time()
+    part1()
+    part2_and_3()
+    print(f"\n{CHECKS} checks, {len(FAILS)} failure(s), {len(SKIPS)} skipped fixture(s), {time.time() - t0:.0f}s")
+    for what, why in SKIPS:
+        print(f"  skipped: {what}: {why}")
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
