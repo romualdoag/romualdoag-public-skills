@@ -204,6 +204,10 @@ estimation, no identity.
   D4 quality metrics below threshold = apply and WARN only (structural failures - decode errors,
   duration/frame/timestamp mismatch, metadata parity - still block, per SPEC section 5).
 
+- **media-sensitive scope (user, 2026-12-10):** Live Photo units (still + motion) and HEIC/HEIF files are NEVER
+  analysed by media-sensitive: scan skips them before decoding (no frames, no thumbnails, no model input), lists them
+  as `excluded (user rule: Live Photo/HEIC)` with a count in summary, and apply never touches them. Card S09.
+
 ## 9. Session 2026-12-09 (late) - dedup audit + multi-agent framework
 - Dedup run 2 (time-aligned check, ~3.2k units, ~11 min) found 100 groups / 614 related vs run 1's
   111 / 391: 49 pairs run 1 had grouped were lost. Cause: the alignment window sampled at 10 fps

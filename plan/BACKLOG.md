@@ -174,6 +174,12 @@ media-sensitive scan.py has its own stem grouping with the weakness fixed by O06
 capture-unit builder into shared/medialib.py (or reuse it) so sensitive dispositions never drag an unrelated
 same-stem file along. DoD: O06 grouping fixtures pass in media-sensitive too.
 
+**S09 - never analyse Live Photo / HEIC (user rule 2026-12-10)** - tier M - deps: none - status: doing
+scan.py excludes every Live Photo unit (still + motion, by ContentIdentifier or pairing) and every HEIC/HEIF file
+before any decode/model/thumbnail; reported as excluded with counts; apply/undo refuse them; SKILL.md + README state
+the rule. DoD: fixtures (HEIC, JPG+MOV Live pair, HEIC Live pair, plain JPG/MP4) -> only plain files analysed;
+mock classifier never receives excluded frames (assert call log).
+
 **S06 - agent-assisted tie-break (opt-in)** - tier L spec, M impl - deps: S04 - status: todo
 files: `plugins/media-sensitive/skills/media-sensitive/scripts/scan.py` (`--export-review`), `plugins/media-sensitive/skills/media-sensitive/SKILL.md`
 DoD: `--export-review` writes 384px hit frames + `review_queue.json`; host vision writes `agent_verdicts.json` (adult|not_adult|abstain + confidence + model id); OFF by default; remote-model consent per run; verdicts only suggest, never apply; `abstain`/refusal keeps `review`; minor concern -> STOP per ethics-limits; temp deleted; test with fake verdicts file.
