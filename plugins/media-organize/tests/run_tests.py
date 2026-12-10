@@ -352,6 +352,10 @@ def main():
             print("      ", k, "->", v)
         print("       ignored:", ign, "\n       in-place ops:", opsB)
 
+    guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
+                           capture_output=True, text=True)
+    print(guard.stdout, end="")
+    fails += guard.returncode != 0
     print(f"\n{fails} failure(s)   workdir: {w}")
     sys.exit(1 if fails else 0)
 

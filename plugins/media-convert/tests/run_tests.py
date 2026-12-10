@@ -754,5 +754,9 @@ if __name__ == "__main__":
     doctor_test()
     real_tests()
     convert_tests()
+    guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
+                           capture_output=True, text=True)
+    print(guard.stdout, end="")
+    check(guard.returncode == 0, "X01 Photos-library guard tests (test_photos_guard.py)")
     print("%d checks, %d failed" % (CHECKS, len(FAILS)))
     sys.exit(1 if FAILS else 0)

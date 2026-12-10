@@ -63,7 +63,7 @@ def is_placeholder(path):
 
 
 def in_photoslibrary(path):
-    return any(part.lower().endswith(".photoslibrary") for part in os.path.abspath(path).split(os.sep))
+    return ml.is_in_photos_library(path)
 
 
 def walk(roots, skipped):

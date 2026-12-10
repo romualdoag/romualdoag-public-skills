@@ -20,6 +20,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convio as io_  # noqa: E402
+import medialib as ml  # noqa: E402
 
 
 def same_dev(a, b):
@@ -87,6 +88,9 @@ def main(argv=None):
     if os.path.isfile(plan_dir):
         plan_dir = os.path.dirname(os.path.abspath(plan_dir))
     recs = io_.read_journal(plan_dir)
+    for r in recs:
+        if r.get("op") == "convert":
+            ml.refuse_if_photos_library(r.get("src"), r.get("target"), r.get("backup"), what="journal path")
     state = io_.item_state(recs)
     only = set(a.only.split(",")) if a.only else None
     todo = [r for r in recs if r.get("op") == "convert" and r.get("status") == "done"

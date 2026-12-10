@@ -17,6 +17,9 @@ import os
 import shutil
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import medialib as ml  # noqa: E402
+
 
 def sha256(path):
     h = hashlib.sha256()
@@ -33,6 +36,10 @@ def main():
     journal = os.path.abspath(sys.argv[1])
     dry = "--dry-run" in sys.argv
     recs = [json.loads(l) for l in open(journal, encoding="utf-8") if l.strip()]
+    for r in recs:
+        if r.get("action") == "apply":
+            ml.refuse_if_photos_library(r["src"], what="journal source")
+            ml.refuse_if_photos_library(r["dst"], what="journal destination")
     undone = {r["dst"] for r in recs if r.get("action") == "undo"}
     todo = [r for r in recs if r.get("action") == "apply" and r["dst"] not in undone]
     kept, ok, dirs = [], 0, set()
