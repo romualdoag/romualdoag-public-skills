@@ -468,8 +468,11 @@ Thresholds (policy; calibrated in A03 on real files; the plan records the values
 rules per file. It writes:
 - `PLAN_DIR/plan.json`;
 - `report.csv`;
-- `report.html` (class counts, per-file reason, planned losses, estimated work);
-- `summary.txt`;
+- `report.html` (class counts, per-file reason, planned losses, estimated work, a `quality`
+  section with the D4 thresholds from the plan settings, and a per-item `quality` column that
+  reads `pending (measured at apply time)`; apply re-renders it with the verdict of every
+  measured item, see §5.2);
+- `summary.txt` (includes the provisional quality thresholds);
 - `review.csv`.
 
 `plan.json` (keys sorted, deterministic; the same input gives the same bytes apart from

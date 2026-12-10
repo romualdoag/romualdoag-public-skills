@@ -21,7 +21,9 @@ run: scan skips them by default and records `include_excluded: false` in the pla
 settings. Pass `--include-excluded` to scan them anyway.
 
 Writes only to PLAN_DIR: plan.json (deterministic: sorted keys, only `created` varies),
-report.csv, review.csv, report.html, summary.txt. The decision table lives in convlib.py
+report.csv, review.csv, report.html (class counts, per-file reason, planned losses, estimated work,
+a quality section with the D4 thresholds, and a per-item quality column: `pending` at scan time,
+the apply verdict afterwards), summary.txt. The decision table lives in convlib.py
 (SPEC section 1, first match wins); every item carries its rule id and a reason.
 """
 import argparse
@@ -538,9 +540,73 @@ def _finish(item, d):
 CLASSES = ["never", "keep", "remux", "reencode", "review", "repair-first"]
 
 
-def write_reports(plan, out):
-    os.makedirs(out, exist_ok=True)
+def quality_section_lines(plan):
+    """Human-readable quality policy block (C05): thresholds from the plan settings (D4)."""
+    th = (plan.get("settings") or {}).get("thresholds") or {}
+    lines = ["quality (measured at apply time, full length; thresholds PROVISIONAL, calibrated in audit A03):"]
+    for key, label in (("ssim_mean", "SSIM mean"), ("psnr_mean", "PSNR-Y mean"),
+                       ("psnr_p1", "PSNR-Y 1% low"), ("vmaf_mean", "VMAF mean (SDR)"),
+                       ("vmaf_p1", "VMAF 1% low (SDR)")):
+        t = th.get(key) or {}
+        lines.append("  %s: WARN below %s%s" % (label, t.get("warn"), "" if t.get("fail") is None else "; floor %s" % t.get("fail")))
+    lines += ["D4: below a WARN threshold the item is still applied and the warning is listed",
+              "(apply summary, quality.csv, journal); structural and metadata-parity failures still block.",
+              "VMAF needs libvmaf in the selected ffmpeg, else it is recorded as 'skipped (no libvmaf)'.",
+              "After apply this report shows the per-item verdict; numbers live in quality.csv",
+              "and the per-frame files under metrics/."]
+    return lines
+
+
+def render_report_html(plan, quality_map=None):
+    """Full report.html text. quality_map {id: verdict + detail} (apply time); None = scan time (pending)."""
+    e = html.escape
+    cols = ["id", "src", "class", "rule", "reason", "target", "profile", "size", "duration",
+            "planned_changes", "planned_losses", "flags", "quality"]
+
+    def row(it, quality_map=None):
+        q = (quality_map or {}).get(it["id"], "pending (measured at apply time)")
+        return [it["id"], it["src"], it["class"], it["rule"], it["reason"], it["target"] or "",
+                it["profile"] or "", it["size"] if it["size"] is not None else "",
+                (it["video"] or {}).get("duration") or "", "; ".join(it["planned_changes"]),
+                "; ".join(it["planned_losses"]), "; ".join(it["flags"]), q]
+
     items = plan["items"]
+    by_cls = {c: [i for i in items if i["class"] == c] for c in CLASSES}
+    by_rule = {}
+    for it in items:
+        by_rule[it["rule"]] = by_rule.get(it["rule"], 0) + 1
+    work = [i for i in items if i["class"] in ("remux", "reencode")]
+    work_bytes = sum(i["size"] or 0 for i in work)
+    re_secs = sum((i["video"] or {}).get("duration") or 0 for i in by_cls["reencode"])
+    s = plan["settings"]
+    lines = ["media-convert scan summary (read-only plan; nothing was changed)",
+             "files considered: %d" % len(items), ""]
+    lines += ["%-13s %d" % (c, len(by_cls[c])) for c in CLASSES]
+    lines += ["", "by rule: " + ", ".join("%s=%d" % kv for kv in sorted(by_rule.items())), "",
+              "to write: %d files, %.2f GiB; re-encode media time: %.1f h" % (
+                  len(work), work_bytes / 2 ** 30, re_secs / 3600.0),
+              "settings: profile=%s output=%s deinterlace=%s ac3=%s quality warnings=%s" % (
+                  s["profile"], s["output"], s["deinterlace"], s["ac3"], s["quality_warning_policy"]),
+              "quality thresholds (PROVISIONAL, audit A03): " + ", ".join(
+                  "%s WARN<%s%s" % (k, (s.get("thresholds") or {}).get(k, {}).get("warn"),
+                                     ("/floor %s" % (s.get("thresholds") or {}).get(k, {}).get("fail"))
+                                     if (s.get("thresholds") or {}).get(k, {}).get("fail") is not None else "")
+                  for k in ("ssim_mean", "psnr_mean", "psnr_p1")),
+              "next: review report.html / review.csv, then run apply (not part of this release)"]
+    parts = ["<!doctype html><meta charset='utf-8'><title>media-convert plan</title>",
+             "<style>body{font:14px sans-serif}td,th{border:1px solid #bbb;padding:2px 6px}"
+             "table{border-collapse:collapse}</style><h1>media-convert plan</h1><pre>%s</pre>"
+             % e("\n".join(lines)),
+             "<h2>quality</h2><pre>%s</pre>" % e("\n".join(quality_section_lines(plan))),
+             "<table><tr>" + "".join("<th>%s</th>" % e(c) for c in cols) + "</tr>"]
+    for it in items:
+        parts.append("<tr>" + "".join("<td>%s</td>" % e(str(x)) for x in row(it, quality_map)) + "</tr>")
+    parts.append("</table>")
+    return "\n".join(parts), "\n".join(lines)
+
+
+def write_reports(plan, out, quality_map=None):
+    os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as fh:
         json.dump(plan, fh, sort_keys=True, indent=1, ensure_ascii=False)
         fh.write("\n")
@@ -552,6 +618,7 @@ def write_reports(plan, out):
                 it["profile"] or "", it["size"] if it["size"] is not None else "",
                 (it["video"] or {}).get("duration") or "", "; ".join(it["planned_changes"]),
                 "; ".join(it["planned_losses"]), "; ".join(it["flags"])]
+    items = plan["items"]
     for name, sel in (("report.csv", items),
                       ("review.csv", [i for i in items if i["class"] in ("review", "repair-first")])):
         with open(os.path.join(out, name), "w", newline="", encoding="utf-8") as fh:
@@ -575,19 +642,17 @@ def write_reports(plan, out):
                   len(work), work_bytes / 2 ** 30, re_secs / 3600.0),
               "settings: profile=%s output=%s deinterlace=%s ac3=%s quality warnings=%s" % (
                   s["profile"], s["output"], s["deinterlace"], s["ac3"], s["quality_warning_policy"]),
+              "quality thresholds (PROVISIONAL, audit A03): " + ", ".join(
+                  "%s WARN<%s%s" % (k, (s.get("thresholds") or {}).get(k, {}).get("warn"),
+                                     ("/floor %s" % (s.get("thresholds") or {}).get(k, {}).get("fail"))
+                                     if (s.get("thresholds") or {}).get(k, {}).get("fail") is not None else "")
+                  for k in ("ssim_mean", "psnr_mean", "psnr_p1")),
               "next: review report.html / review.csv, then run apply (not part of this release)"]
     with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
-    e = html.escape
-    parts = ["<!doctype html><meta charset='utf-8'><title>media-convert plan</title>",
-             "<style>body{font:14px sans-serif}td,th{border:1px solid #bbb;padding:2px 6px}"
-             "table{border-collapse:collapse}</style><h1>media-convert plan</h1><pre>%s</pre>"
-             % e("\n".join(lines)), "<table><tr>" + "".join("<th>%s</th>" % e(c) for c in cols) + "</tr>"]
-    for it in items:
-        parts.append("<tr>" + "".join("<td>%s</td>" % e(str(x)) for x in row(it)) + "</tr>")
-    parts.append("</table>")
+    html_text, _ = render_report_html(plan, quality_map)
     with open(os.path.join(out, "report.html"), "w", encoding="utf-8") as fh:
-        fh.write("\n".join(parts) + "\n")
+        fh.write(html_text + "\n")
     return "\n".join(lines)
 
 

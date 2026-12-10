@@ -9,6 +9,8 @@ Part 4 (C03): apply.py / undo.py end to end, parity gate, stale plan, undo round
 Part 6 (C04): quality.py (full-length SSIM/PSNR/VMAF, remux stream hashes, thresholds as WARN), size growth rules.
 Part 5 (C06): allowlist guard, V6 interlaced->HEVC, HDR side data, fixtures #6 #7 #11 #17, rotation 180/270,
         MKV/AVI tags, Apple playability gate, bitmap-subtitle .mks sidecars.
+Part 7 (C05): docs (README D1-D4 + N4/N4b + quality, SPEC/SKILL report pointers), report.html quality
+        section at scan time + per-item verdicts after apply, broken colour-matrix parity FAIL, moov order.
 """
 import copy
 import json
@@ -1460,6 +1462,126 @@ def n4b_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def c05_docs():
+    """C05 docs: README documents D1-D4 + N4/N4b + the quality section; SPEC/SKILL point at report.html quality."""
+    readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+    for needle in ("D1", "D2", "D3", "D4", "N4b", "quality.csv", "SSIM", "media-convert-backup",
+                   "0,985", "report.html", "size_grew", "--accept-growth"):
+        check(needle in readme, "C05 README documents %r" % needle)
+    spec = open(os.path.join(ROOT, "SPEC.md"), encoding="utf-8").read()
+    check("per-item `quality` column" in spec and "pending (measured at apply time)" in spec,
+          "C05 SPEC 6.1 documents the report.html quality section")
+    skill = open(os.path.join(ROOT, "skills", "media-convert", "SKILL.md"), encoding="utf-8").read()
+    check("report.html" in skill and "quality" in skill, "C05 SKILL points at the report.html quality section")
+    check("só faz o **plano" not in readme, "C05 README no longer claims scan-only (apply/undo exist)")
+
+
+def c05_decide():
+    """C05 pure: HD sources plan CRF 18 (ffmpeg wiki H.264 guidance), SD stays CRF 17."""
+    hd = mk(video=vstream(codec_name="mpeg4", profile="Simple Profile", codec_tag_string="mp4v",
+                          width=1920, height=1080))
+    d = D(hd, {"File:FileType": "AVI"})
+    check((d.cls, d.rule) == ("reencode", "E1") and any("crf 18" in c for c in d.planned_changes),
+          "C05 HD re-encode plans crf 18: %s" % (d.planned_changes,))
+
+
+def c05_colour():
+    """C05: a broken colour matrix (wrong primaries/transfer/space/range tag) FAILs stream parity."""
+    import parity as par
+    base = {"codec_type": "video", "index": 0, "width": 640, "height": 360,
+            "codec_name": "h264", "pix_fmt": "yuv420p",
+            "color_primaries": "bt709", "color_transfer": "bt709",
+            "color_space": "bt709", "color_range": "tv"}
+    src = {"streams": [dict(base)], "format": {}, "chapters": []}
+    check(par.stream_parity(src, json.loads(json.dumps(src)), {}) == [], "C05 colour: identical tags pass")
+    for key, bad in (("color_primaries", "bt2020"), ("color_transfer", "smpte2084"),
+                     ("color_space", "bt2020nc"), ("color_range", "pc")):
+        out = json.loads(json.dumps(src))
+        out["streams"][0][key] = bad
+        f = par.stream_parity(src, out, {})
+        check(any(key in x for x in f), "C05 colour: wrong %s (%s) fails: %s" % (key, bad, f))
+    dropped = json.loads(json.dumps(src))
+    dropped["streams"][0].pop("color_primaries")
+    check(any("color_primaries" in x for x in par.stream_parity(src, dropped, {})),
+          "C05 colour: a dropped primaries tag fails (never silently untagged)")
+    untagged = {"streams": [{"codec_type": "video", "index": 0, "width": 64, "height": 48}],
+                "format": {}, "chapters": []}
+    check(par.stream_parity(untagged, json.loads(json.dumps(untagged)), {}) == [],
+          "C05 colour: untagged sources stay untagged (tags are never invented)")
+    # real probe: tag a real file bt709, mutate one tag -> FAIL (the broken-matrix fixture)
+    tmp = tempfile.mkdtemp(prefix="mc-c05-colour-")
+    try:
+        tagged = os.path.join(tmp, "tagged.mp4")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc=s=160x90:r=10:d=1", "-c:v", "libx264",
+                 "-pix_fmt", "yuv420p",
+                 "-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1",
+                 tagged])
+        old(tagged)
+        p = probe(tagged)
+        v = vstream_of(p)
+        check((v.get("color_primaries"), v.get("color_transfer"), v.get("color_space")) ==
+              ("bt709", "bt709", "bt709"), "C05 colour fixture carries bt709 tags: %s" %
+              {k: v.get(k) for k in ("color_primaries", "color_transfer", "color_space")})
+        broken = json.loads(json.dumps(p))
+        for s_ in broken["streams"]:
+            if s_.get("codec_type") == "video":
+                s_["color_primaries"] = "bt2020"  # wrong primaries tag, as a broken matrix writes
+        f = par.stream_parity(p, broken, {})
+        check(any("color_primaries" in x for x in f), "C05 colour: wrong primaries tag on a real probe fails")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def c05_report_scan():
+    """C05: scan-time report.html carries the quality section + a pending per-item column."""
+    tmp = tempfile.mkdtemp(prefix="mc-c05-rep-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        make(os.path.join(lib, "clip.mkv"), ["-c:v", "libx264", "-pix_fmt", "yuv420p"],
+             w=160, h=90, r=10, d=1)
+        old(os.path.join(lib, "clip.mkv"))
+        out = os.path.join(tmp, "plan")
+        plan = scan([lib], out)
+        html_text = open(os.path.join(out, "report.html"), encoding="utf-8").read()
+        check("<h2>quality</h2>" in html_text and "SSIM mean" in html_text,
+              "C05 report.html has the quality section")
+        check("<th>quality</th>" in html_text and "pending (measured at apply time)" in html_text,
+              "C05 report.html has the pending per-item quality column")
+        check("quality thresholds (PROVISIONAL" in open(os.path.join(out, "summary.txt"), encoding="utf-8").read(),
+              "C05 summary.txt lists the provisional thresholds")
+        check("thresholds" in plan["settings"] and "ssim_mean" in plan["settings"]["thresholds"],
+              "C05 plan settings carry the thresholds")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def c05_report_apply():
+    """C05: apply re-renders report.html with the per-item quality verdict; output is faststart."""
+    import apply as ap
+    tmp = tempfile.mkdtemp(prefix="mc-c05-apply-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        make(os.path.join(lib, "clip.mkv"), ["-c:v", "mpeg4", "-c:a", "aac"], w=160, h=90, r=10, d=2)
+        old(os.path.join(lib, "clip.mkv"))
+        pd = os.path.join(tmp, "plan")
+        scan([lib], pd)
+        before = open(os.path.join(pd, "report.html"), encoding="utf-8").read()
+        check("pending (measured at apply time)" in before, "C05 pre-apply report shows quality pending")
+        r = run_apply(pd, "--apply")
+        check(r.returncode == 0, "C05 apply exit 0: " + r.stderr[-200:] + r.stdout[-200:])
+        after = open(os.path.join(pd, "report.html"), encoding="utf-8").read()
+        check("pending (measured at apply time)" not in after and "OK SSIM" in after,
+              "C05 post-apply report shows the per-item quality verdict")
+        check("quality.csv" in os.listdir(pd) and "ssim_mean" in open(os.path.join(pd, "quality.csv")).read(),
+              "C05 quality.csv written with the metrics")
+        outs = [os.path.join(lib, f) for f in os.listdir(lib) if f.endswith(".mp4")]
+        check(len(outs) == 1 and ap.moov_before_mdat(outs[0]), "C05 converted MP4 is faststart (moov before mdat)")
+    finally:
+        for k in ap.HOOKS:
+            ap.HOOKS[k] = None
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def g2_excludes():
     """G2: scan skips _sensivel/, _duplicados/, media-convert-backup/ by default
     (case-insensitive, at any depth); --include-excluded opts back in. Synthetic only."""
@@ -1509,6 +1631,11 @@ if __name__ == "__main__":
     c04_real()
     n4b_tests()
     g2_excludes()
+    c05_docs()
+    c05_decide()
+    c05_colour()
+    c05_report_scan()
+    c05_report_apply()
     guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
                            capture_output=True, text=True)
     print(guard.stdout, end="")

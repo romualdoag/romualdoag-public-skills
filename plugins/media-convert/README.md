@@ -2,30 +2,72 @@
 
 Skill portável (Agent Skills / `SKILL.md`) que leva uma biblioteca de vídeos a um padrão tocável em
 qualquer lugar (H.264 + AAC em MP4; HEVC Main 10 para HDR/10 bits), **sem perda visível** e **sem perder
-metadados**. Esta versão (0.1.0) só faz o **plano, somente leitura**: `scan.py` analisa cada vídeo e
-classifica em `never`, `keep`, `remux`, `reencode`, `review` ou `repair-first`, com o id da regra e o motivo.
-A conversão (`apply`/`undo`) vem nas próximas versões.
+metadados**. O `scan.py` (somente leitura) analisa cada vídeo e classifica em `never`, `keep`, `remux`,
+`reencode`, `review` ou `repair-first`, com o id da regra e o motivo. Depois de revisar o plano,
+o `apply.py` converte (com portão de paridade de metadados e verificações estruturais) e o `undo.py`
+desfaz. Originais nunca são apagados: vão para `media-convert-backup/` com a mesma árvore de pastas.
 
-> English: read-only probe + decision engine for a video library; apply/undo come later.
+> English: read-only probe + decision engine for a video library, plus a gated apply/undo converter.
 
 ## Uso
 
 ```bash
 bash plugins/media-convert/skills/media-convert/scripts/check_prereqs.sh --json
 python3 -I plugins/media-convert/skills/media-convert/scripts/scan.py PASTA --out PLANO
+# revise PLANO/report.html e PLANO/review.csv, depois:
+python3 -I plugins/media-convert/skills/media-convert/scripts/apply.py PLANO        # simulação (dry-run)
+python3 -I plugins/media-convert/skills/media-convert/scripts/apply.py PLANO --apply
 ```
 
-Gera `plan.json` (determinístico), `report.csv`, `review.csv`, `report.html` e `summary.txt`.
-Nunca toca: Live Photos, Dolby Vision, vídeo espacial, câmera lenta (> 61 fps), arquivos com identificador
-Apple, `*.photoslibrary`, pastas de referência, placeholders de nuvem e arquivos recentes (`--min-age`).
-Também não toca a parte de movimento de Live Photos exportada pelo Google Takeout sem identificador (regra N4b): vídeo de até 4,5 s com foto de mesmo nome na pasta, ou marcado como foto em movimento.
+Gera `plan.json` (determinístico), `report.csv`, `review.csv`, `report.html` (com seção de qualidade
+e veredito por item após o apply), `summary.txt`, e após o apply `quality.csv` mais os arquivos por
+quadro em `metrics/`.
 
-Decisões do usuário já aplicadas como padrão: substituir com original em `media-convert-backup/`;
-AC-3 vira AAC; entrelaçado é mantido (`--deinterlace bwdif` é opcional); avisos de qualidade aplicam e avisam.
+## Decisões aplicadas como padrão (D1–D4)
+
+| Id | Decisão | Flag para mudar |
+|---|---|---|
+| D1 | substituir (`replace`): o original vai para `media-convert-backup/`, nunca é apagado | `--output beside` (gera `<nome>.conv.mp4` ao lado) |
+| D2 | AC-3/E-AC-3 viram AAC 256k/512k | `--ac3 copy` (mantém AC-3, que passa a ser conforme) |
+| D3 | entrelaçado é mantido (H.264 entrelaçado); `bwdif` é opcional e dobra os quadros | `--deinterlace bwdif` |
+| D4 | avisos de qualidade aplicam e avisam (WARN); falhas estruturais/paridade bloqueiam | limiares em `thresholds` do plano; `quality_warning_policy` |
+
+Perfil padrão: H.264 High CRF 18 (17 para altura ≤ 576) preset `slow` + AAC em MP4 com `faststart`;
+HDR/10 bits força HEVC Main 10 (`hvc1`), nunca reduz para 8 bits nem faz tone-mapping silencioso.
+
+## O que nunca é tocado
+
+Live Photos (N4, com `ContentIdentifier`) e provável Live/motion do Google Takeout sem identificador
+(N4b: vídeo de até 4,5 s com foto de mesmo nome na pasta, ou marcado como foto em movimento);
+Dolby Vision (N5), vídeo espacial (N6), câmera lenta (> 61 fps, N7), arquivos com identificador Apple
+(N8), `*.photoslibrary` (N1), pastas de referência (N2), placeholders de nuvem e arquivos recentes
+(`--min-age`, N3). Interrompidos/inclassificáveis vão para `repair-first` (media-repair diagnostica).
 
 Legendas bitmap (DVD/PGS/DVB) só com `--extract-bitmap-subs`: vão para `<nome>.<idioma>.mks` ao lado do MP4
 (cópia exata, verificada, desfeita pelo undo). Vídeo entrelaçado nunca vira HEVC (regra V6). No macOS, cada arquivo
 novo passa pelo teste de reprodução do AVFoundation; no Linux esse teste aparece como `skipped`.
+
+## Qualidade (D4)
+
+Cada reencode mede SSIM e PSNR em **todos os quadros** (e VMAF quando o ffmpeg tem `libvmaf`;
+sem `libvmaf` fica registrado como `skipped (no libvmaf)`). Remux confere hash do vídeo decodificado
+(bit-exato). Abaixo do limiar, o item **é aplicado com aviso** (lista no resumo do apply, em
+`quality.csv` e no journal); abaixo do piso severo, mesma coisa enquanto `quality_warning_policy`
+for `warn`. O que nunca passa em silêncio: paridade de metadados, decodificação, duração/quadros/
+timestamps, ordem de campos, HDR, `moov` antes de `mdat`.
+
+| Métrica | Aviso abaixo de | Piso severo abaixo de |
+|---|---|---|
+| SSIM médio | 0,985 | 0,95 |
+| PSNR-Y médio | 40 dB | 32 dB |
+| PSNR-Y 1 % pior | 34 dB | 25 dB |
+| VMAF médio (só SDR) | 93 | — |
+| VMAF 1 % pior (só SDR) | 85 | — |
+
+Limiares **provisórios** (a auditoria A03 calibra com arquivos reais). Reencode maior que a fonte
+ganha o aviso `size_grew` (até 2x; acima disso só com `--accept-growth`). Detalhes em
+[`references/quality.md`](skills/media-convert/references/quality.md) e na tabela de decisão
+[`references/decision-table.md`](skills/media-convert/references/decision-table.md).
 
 Testes: `python3 -I plugins/media-convert/tests/run_tests.py` (somente arquivos sintéticos).
 Especificação: [SPEC.md](SPEC.md).

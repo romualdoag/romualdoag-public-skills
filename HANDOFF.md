@@ -33,7 +33,7 @@ github.com/romualdoag/romualdoag-public-skills.
 | media-repair | released | `run_tests.py` pass | R01 gate; DEVLOG missing |
 | media-organize | scan/apply/undo, O03 O05-O07 O09-O15 merged | `run_tests.py` pass | A02 re-run #52, O08 #53, O01 #51, O02 #54, O04 #55, G1 #61, G3 #63, G4 #64, loops, R01 #60 |
 | media-dedup | **branch `wip/media-dedup`** (not in main): scan/apply/undo, D01-D05 + D11 merged there | 182 checks pass, CI green | **#70 critical FP first**, #41 perf, #71, #72, #73, #44, #38, #74, #75; then merge wip -> main; #42, #43 |
-| media-convert | scan/apply/undo, parity gate, quality report (C01-C04, C06) | 377 checks pass | A03 audit #57, C05 #45, G2 #62, R01 #60 (C07 N4b merged) |
+| media-convert | scan/apply/undo, parity gate, quality report (C01-C04, C06) | 434 checks pass | A03 audit #57, C05 #45, G2 #62, R01 #60 (C07 N4b merged) |
 | media-sensitive | scan/apply/undo, real models validated on benign input, Live/HEIC excluded (S09) | 129 pass | S08 #48, S04 #46 (user labelling), S07 #50, S05 #47, S06 #49, R01 #60 |
 | media-consolidate | SPEC merged (P01 #36); user decisions P-U1..U4 in DECISIONS | - | P02 #39, P03 #40, G5 #65 |
 
