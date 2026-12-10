@@ -31,9 +31,11 @@ import datetime as dt
 import hashlib
 import html
 import json
+import math
 import os
 import re
 import sqlite3
+import subprocess
 import sys
 from collections import defaultdict
 
@@ -41,7 +43,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 import simlib as sl  # noqa: E402
 
-CACHE_VERSION = 4  # 4: two-stage decode (exact chroma), 9 video pHash points
+CACHE_VERSION = 5  # 4: two-stage decode (exact chroma), 9 video pHash points; 5: video durations
+#                    exiftool could not parse (MKV on exiftool 13.25) were 0 -> cached pHashes all frame 0
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_duplicados", "_revisar"}
 IMAGE_EXT = ml.MEDIA_EXT - ml.VIDEO_EXT
@@ -197,6 +200,56 @@ def sha256(path, partial=False):
 
 
 # ------------------------------------------------------------------ metadata
+_HMS = re.compile(r"^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$")
+
+
+def parse_duration(v):
+    """Seconds from an exiftool Duration value, or None. Accepts a number, "8.021",
+    "8.02 s" and "[H:]MM:SS(.fffffffff)". Why: exiftool 13.25 (Debian stable) reports a
+    Matroska file's duration ONLY as the tag string "00:00:08.021000000", even with -n;
+    float() of it failed, the video got duration 0 and a true re-encode was classified
+    "different" (card D11)."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return float(v) if v > 0 and math.isfinite(v) else None
+    t = str(v).strip()
+    if t.endswith(" s"):
+        t = t[:-2].strip()
+    try:
+        x = float(t)
+        return x if x > 0 and math.isfinite(x) else None
+    except ValueError:
+        pass
+    mm = _HMS.match(t)
+    if not mm:
+        return None
+    x = int(mm.group(1) or 0) * 3600 + int(mm.group(2)) * 60 + float(mm.group(3))
+    return x if x > 0 else None
+
+
+def media_duration(m):
+    """Duration (s) from an exiftool row: the first parsable "*:Duration" in key order (a
+    numeric container value or a tag string - whichever this exiftool version emits)."""
+    for k, v in m.items():
+        if k.split(":", 1)[-1] == "Duration":
+            x = parse_duration(v)
+            if x:
+                return x
+    return 0.0
+
+
+def ffprobe_duration(path):
+    """Container duration from ffprobe (s), 0.0 if unknown. Fallback when exiftool gives
+    none: a video without a duration is never compared, so a silent 0 hides duplicates."""
+    try:
+        p = subprocess.run([sl.FFPROBE, "-v", "error", "-show_entries", "format=duration", "-of",
+                            "csv=p=0", path], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired):
+        return 0.0
+    return parse_duration(p.stdout.strip()) or 0.0
+
+
 def describe(u, meta):
     m = meta.get(os.path.abspath(u["path"]), {})
     w = ml.tag(m, "ImageWidth")
@@ -212,10 +265,9 @@ def describe(u, meta):
     rot = ml.tag(m, "Rotation")
     if (str(orient) in ("5", "6", "7", "8")) or (str(rot) in ("90", "270", "-90")):
         w, h = h, w
-    try:
-        dur = float(ml.tag(m, "Duration") or 0)
-    except (TypeError, ValueError):
-        dur = 0.0
+    dur = media_duration(m)
+    if not dur and ext(u["path"]) in ml.VIDEO_EXT:
+        dur = ffprobe_duration(u["path"])
     dto = ml.parse_dt(ml.tag(m, "ExifIFD:DateTimeOriginal", "DateTimeOriginal", "Keys:CreationDate"))
     u.update({
         "w": w, "h": h, "pixels": w * h, "duration": dur,

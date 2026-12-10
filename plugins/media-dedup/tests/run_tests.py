@@ -55,8 +55,16 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
+# Every fixture is encoded single-threaded and bit-exact, so the same ffmpeg build writes the
+# same bytes on every run and every runner: x264/libvpx output depends on the thread count
+# (runners differ in cores), and the Matroska/MP4 muxers write a random UID / encoder string
+# otherwise (card D11). Applied as output options, just before the output path.
+DETERMINISTIC = ["-threads", "1", "-fflags", "+bitexact", "-flags", "+bitexact"]
+
+
 def ff(*args):
-    r = run(FF + list(args))
+    args = list(args)
+    r = run(FF + args[:-1] + DETERMINISTIC + args[-1:])
     if r.returncode != 0:
         raise RuntimeError("ffmpeg failed: " + " ".join(args) + "\n" + r.stderr)
 
@@ -136,6 +144,12 @@ SPEECH = ("anoisesrc=d=8:c=pink:a=0.5:seed=3,volume='0.1+0.9*abs(sin(2*PI*0.37*t
           "*abs(sin(2*PI*3.3*t))':eval=frame,lowpass=f=3400")
 OTHER = ("anoisesrc=d=8:c=pink:a=0.4:seed=7,volume='0.15+0.85*abs(sin(2*PI*0.83*t))"
          "*abs(sin(2*PI*2.9*t))':eval=frame,lowpass=f=3000")
+
+
+# VP9 re-encode fixture: libvpx fixed to one deterministic configuration (no row/tile
+# multithreading, fixed deadline and speed) - card D11.
+VP9_ARGS = ["-c:v", "libvpx-vp9", "-crf", "36", "-b:v", "0", "-deadline", "good", "-cpu-used", "4",
+            "-row-mt", "0", "-tile-columns", "0", "-frame-parallel", "0"]
 
 
 def video(path, src="testsrc2=size=480x270:rate=30", audio=SPEECH, seconds=8, vf=None, ss=None, crf="14"):
@@ -285,8 +299,7 @@ def build(lib, ref):
     vsrc = "mandelbrot=size=480x270:rate=30"
     video(d + "/clip.mp4", src=vsrc)
     if "libvpx-vp9" in enc:
-        ff("-i", d + "/clip.mp4", "-c:v", "libvpx-vp9", "-crf", "36", "-b:v", "0", "-row-mt", "1",
-           "-c:a", "aac", "-b:a", "128k", d + "/clip_vp9.mkv")
+        ff("-i", d + "/clip.mp4", *VP9_ARGS, "-c:a", "aac", "-b:a", "128k", d + "/clip_vp9.mkv")
         case("VP9 re-encode of video", d + "/clip.mp4", d + "/clip_vp9.mkv", "same", "clip.mp4")
     else:
         skip("VP9 re-encode of video", "this ffmpeg has no libvpx-vp9 encoder")
@@ -371,6 +384,9 @@ def part2_and_3():
                       f"{c['id']}: keeper should be {want}, got {os.path.relpath(keeper, tmp)}")
 
         extra_checks(tmp, lib, ref, plan, cases)
+        for c in cases:
+            if c["id"] == "VP9 re-encode of video":
+                repeat_check(c["a"], c["b"])
 
         # ---- Part 3: apply / undo --------------------------------------------------------
         planp = out + "/plan.json"
@@ -447,6 +463,63 @@ def extra_checks(tmp, lib, ref, plan, cases):
     check(len(exact) >= 1 and any(m["path"].endswith("orig_copy.jpg") for g in exact for m in g["members"]),
           "exact copy should be tier exact")
     check(all(m["reason"] for g in plan["groups"] for m in g["members"]), "a member has no keeper reason")
+
+
+REPEAT_N = 5
+REPEAT_MAX_RATIO = 0.75   # a true re-encode must not be borderline: worst value/threshold ratio
+
+
+def _pair_measure(scan, sl, ml, a, b):
+    """Everything same_video() decides on, for one pair, from scratch (no cache): metadata,
+    pHash fingerprints computed on 2 threads like scan.py, per-point pixel metrics, audio."""
+    import concurrent.futures as cf
+    meta = ml.exiftool_json([a, b])
+    units = []
+    for p in (a, b):
+        u = {"path": p, "root": os.path.dirname(p), "size": os.path.getsize(p), "kind": "video",
+             "sidecars": [], "live": []}
+        scan.describe(u, meta)
+        units.append(u)
+    with cf.ThreadPoolExecutor(2) as ex:
+        for u, vh in zip(units, ex.map(lambda u: sl.video_hashes(u["path"], u["duration"]), units)):
+            u["feat"] = {"vid": [list(x) if x else None for x in vh]}
+    A, B = units
+    scan._AUDIO.clear()
+    ok, why = scan.same_video(A, B)
+    _, _, det = sl.verify_video_frames(a, b, (A["w"], A["h"]), (B["w"], B["h"]), A["duration"],
+                                       B["duration"], all_points=True)
+    fa, fb = scan.audio_of(A), scan.audio_of(B)
+    return {"same": ok, "why": why, "durations": [A["duration"], B["duration"]],
+            "phash": [A["feat"]["vid"], B["feat"]["vid"]],
+            "points": [[f, r.get("max_tile"), r.get("mean"), r.get("bias"), r.get("lag")] for f, r in det],
+            "audio": sl.compare_audio(fa, fb) if fa and fb else None}
+
+
+def repeat_check(a, b):
+    """Card D11: the VP9 re-encode pair, measured REPEAT_N times from scratch, must give the
+    identical verdict and identical metrics (scan determinism), and a clear margin."""
+    sys.path.insert(0, SCRIPTS)
+    import medialib as ml
+    import scan
+    import simlib as sl
+    runs = [_pair_measure(scan, sl, ml, a, b) for _ in range(REPEAT_N)]
+    r0 = runs[0]
+    same = all(json.dumps(r, sort_keys=True) == json.dumps(r0, sort_keys=True) for r in runs)
+    check(same, f"VP9 pair: {REPEAT_N} repeated measurements differ (scan is nondeterministic)")
+    check(r0["same"], f"VP9 pair: not same in the repeat check: {r0['why']}")
+    worst = max([max(p[1] / sl.VIDEO_MAX_TILE, p[2] / sl.VIDEO_MEAN, p[3] / sl.VIDEO_BIAS)
+                 for p in r0["points"] if p[1] is not None] or [9.9])
+    au = r0["audio"] or {}
+    print(f"\nVP9 fixture sha256 {sha(a)[:16]} / {sha(b)[:16]}")
+    print(f"VP9 repeat x{REPEAT_N}: identical={same} same={r0['same']} durations={r0['durations']} "
+          f"worst frame ratio {worst:.2f} (max tile {max(p[1] for p in r0['points'] if p[1] is not None)}, "
+          f"mean {max(p[2] for p in r0['points'] if p[2] is not None)}, "
+          f"bias {max(p[3] for p in r0['points'] if p[3] is not None)}); audio ncc {au.get('ncc')} "
+          f"min window {au.get('min_window_ncc')} level dev {au.get('level_dev_db')}")
+    check(worst <= REPEAT_MAX_RATIO, f"VP9 pair is borderline: worst frame ratio {worst:.2f} > {REPEAT_MAX_RATIO}")
+    check(au.get("ncc") is not None and au["ncc"] >= sl.AUDIO_SAME_NCC + 0.03 and
+          au.get("min_window_ncc") is not None and au["min_window_ncc"] >= sl.AUDIO_SAME_WIN_NCC + 0.05,
+          f"VP9 pair audio is borderline: {au}")
 
 
 def main():
