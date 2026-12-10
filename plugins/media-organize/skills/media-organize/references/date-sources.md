@@ -185,6 +185,25 @@ UTC filename patterns) are converted with the first offset found:
 3. **`--tz`** (IANA zone, DST-aware). Values converted this way are marked
    "assumed tz" and cannot win a tz-shaped consensus (guard above).
 
+### `OffsetTimeOriginal` = `Z` (camera clock on UTC)
+
+When the first non-empty `OffsetTime*` tag (`Original` > `Digitized` > `OffsetTime`) is the
+literal `Z`, the camera clock **itself** is UTC. It is never read as a `+00:00` local offset:
+that would keep a UTC time as the local name, a silent zone-offset shift (A02b: 328 files
+that are visible reviews today would become silent 3 h shifts).
+- EXIF `DateTimeOriginal` and the embedded `CreateDate` (when they carry no offset of their
+  own, or `Z`) are converted UTC -> local like every UTC source, with the next real offset
+  tag if the file has one, else `--tz` (marked "assumed tz").
+- The GPS-derived offset is **skipped**: camera clock minus GPS is 0 by construction, which
+  says nothing about the local zone, and the standard library has no coordinates -> zone
+  lookup. A GPS time equal (±90 s) to the converted camera clock confirms it and joins the
+  `camera` origin as a dependent copy; a GPS time that disagrees is a normal conflict.
+- A Takeout `photoTakenTime` is then compared with the **converted** camera clock.
+- A **written** `+00:00` is a real offset (London/Lisbon in winter) and is used as such.
+  (`exiftool` print-converts `Z` to `+00:00` when writing; the raw `Z` is read with `-n`.)
+- Out of scope: a trailing `Z` inside `Keys:CreationDate` or an in-file XMP date is still
+  read as offset 0 by `parse_dt`; no such file has been seen in the audits.
+
 The offset used and where it came from is written in each candidate's `note`.
 
 ## Takeout semantics (`photoTakenTime`)

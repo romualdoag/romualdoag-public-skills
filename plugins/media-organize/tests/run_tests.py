@@ -567,6 +567,40 @@ def utc_name_tests(w):
     return r
 
 
+def z_offset_tests(w):
+    """O12: OffsetTimeOriginal "Z" = the camera clock is UTC -> converted to local, never +00:00 local.
+    exiftool turns "Z" into "+00:00" when it print-converts, so the raw value is written with `#=`."""
+    r = {}
+    lib, dest = f"{w}/zlib", f"{w}/zdest"
+    jpg(f"{lib}/g/Z.jpg")  # 2021: Sao Paulo -03:00, no DST
+    exif(f"{lib}/g/Z.jpg", "-DateTimeOriginal=2021:07:01 13:00:00", "-OffsetTimeOriginal#=Z",
+         "-GPSDateStamp=2021:07:01", "-GPSTimeStamp=13:00:00")
+    jpg(f"{lib}/n/Z.jpg")
+    exif(f"{lib}/n/Z.jpg", "-DateTimeOriginal=2021:07:02 13:00:00", "-OffsetTimeOriginal#=Z")
+    jpg(f"{lib}/t/Z.jpg")
+    exif(f"{lib}/t/Z.jpg", "-DateTimeOriginal=2021:07:03 13:00:00", "-CreateDate=2021:07:03 13:00:00",
+         "-OffsetTimeOriginal#=Z")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2021-07-03 13:00:00")}}, open(f"{lib}/t/Z.jpg.json", "w"))
+    jpg(f"{lib}/u/P.jpg")  # a written +00:00 is a real offset (London/Lisbon winter): kept as local
+    exif(f"{lib}/u/P.jpg", "-DateTimeOriginal=2021:07:04 13:00:00", "-OffsetTimeOriginal=+00:00",
+         "-GPSDateStamp=2021:07:04", "-GPSTimeStamp=13:00:00")
+    raw = sh(["exiftool", "-s3", "-n", "-OffsetTimeOriginal", f"{lib}/g/Z.jpg"]).stdout.strip()
+    plan, _ = run_scan(lib, dest, f"{w}/zplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+
+    def ok(k, want):
+        return ops.get(k) == want and dates[k]["status"] == "ok" and not dates[k]["flags"]
+    r["O12 fixture really carries OffsetTimeOriginal 'Z'"] = raw == "Z"
+    r["O12 Z + GPS: UTC camera clock -> local, ok; GPS not a 2nd vote"] = ok(
+        "g/Z.jpg", "2021/2021-07-01_100000.jpg") and next(
+        c for c in dates["g/Z.jpg"]["candidates"] if c["source"].startswith("GPS")).get("dependent") is True
+    r["O12 Z without GPS: converted with --tz, ok"] = ok("n/Z.jpg", "2021/2021-07-02_100000.jpg")
+    r["O12 Z + CreateDate + Takeout real UTC: one local time, ok"] = ok("t/Z.jpg", "2021/2021-07-03_100000.jpg")
+    r["O12 written +00:00 stays a real offset (local 13:00)"] = ok("u/P.jpg", "2021/2021-07-04_130000.jpg")
+    return r
+
+
 def grouping_tests(w):
     """O06: a unit is one capture (references/grouping.md), not one file stem.
     Each fixture is built so that only the rule under test can separate/join it."""
@@ -905,6 +939,7 @@ def main():
     loops.update(wa_tests(w))
     loops.update(wa_anchor_tests(w))
     loops.update(utc_name_tests(w))
+    loops.update(z_offset_tests(w))
     loops.update(consensus_unit_tests())
     loops.update(consensus_tests(w))
     for name, ok in loops.items():

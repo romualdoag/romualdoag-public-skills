@@ -482,9 +482,14 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         except (ValueError, TypeError):
             gps_utc = None
 
+    # ---- "Z" in the first OffsetTime* tag: the camera clock itself is UTC (never +00:00 local)
+    z_tag = next((k for k in ("OffsetTimeOriginal", "OffsetTimeDigitized", "OffsetTime")
+                  if str(tag(meta, k) or "").strip()), None)
+    z_clock = bool(z_tag) and str(tag(meta, z_tag)).strip().upper() == "Z"
     # ---- offset for UTC sources: the file's own > reliable GPS-derived > --tz
+    # (under "Z" the GPS-derived offset is 0 by construction: it cannot give the local zone)
     off, off_src = file_offset(meta)
-    if off is None and r_dto and gps_utc and \
+    if off is None and not z_clock and r_dto and gps_utc and \
             not _candidate_rejection("EXIF DateTimeOriginal", r_dto[0], meta, floor) and \
             not _candidate_rejection("GPS time (UTC)", gps_utc, meta, floor):
         delta = (r_dto[0] - gps_utc).total_seconds()
@@ -497,6 +502,14 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     eff_tz = tz if assumed else dt.timezone(dt.timedelta(minutes=off))
     how = (f"--tz {getattr(tz, 'key', tz)} (assumed)" if assumed
            else f"offset {'-' if off < 0 else '+'}{abs(off) // 60:02d}:{abs(off) % 60:02d} from {off_src}")
+
+    z_note = ""
+    if z_clock:  # DTO / embedded CreateDate are UTC: convert them like every other UTC source
+        z_note = f"camera clock is UTC ({z_tag} Z) - converted to local with {how}"
+        if r_dto and r_dto[1] in (None, 0):
+            r_dto = (utc_to_local(r_dto[0], eff_tz), None, r_dto[2])
+        if r_cd and r_cd[1] in (None, 0):
+            r_cd = (utc_to_local(r_cd[0], eff_tz), None, r_cd[2])
 
     # ---- in-file times (camera clock / device clock)
     fn_local = date_from_filename(media_path)  # without tz conversion
@@ -557,14 +570,16 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     # 3. EXIF capture time (local)
     if r_dto:
         sub = str(tag(meta, "SubSecTimeOriginal") or r_dto[2] or "")
-        add("EXIF DateTimeOriginal", "high", r_dto[0], sub, "", "camera")
+        add("EXIF DateTimeOriginal", "high", r_dto[0], sub, z_note, "camera",
+            assumed_tz=bool(z_clock and assumed))
     # 4. Apple QuickTime Keys:CreationDate (local + offset)
     if r_keys:
         add("QuickTime Keys:CreationDate", "high", r_keys[0], r_keys[2], "local time with offset",
             "camera")
     # 5. EXIF/XMP CreateDate inside the file (same camera clock as DateTimeOriginal: same origin)
     if r_cd:
-        add("embedded CreateDate", "medium", r_cd[0], r_cd[2], "", "camera")
+        add("embedded CreateDate", "medium", r_cd[0], r_cd[2], z_note, "camera",
+            assumed_tz=bool(z_clock and assumed))
     # 6. QuickTime CreateDate (UTC by spec, but many phones write local time)
     if qt_val:
         add(qt_val[0], "medium", qt_val[1], "", qt_val[2], "device-utc", assumed_tz=qt_val[3])
@@ -583,6 +598,10 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         if off_src == "GPS-derived":
             add("GPS time (UTC)", "medium", utc_to_local(gps_utc, eff_tz), "",
                 "satellite time; the offset was derived from it, so it equals the camera clock",
+                "camera", dependent=True)
+        elif z_clock and r_dto and abs((utc_to_local(gps_utc, eff_tz) - r_dto[0]).total_seconds()) <= 90:
+            add("GPS time (UTC)", "medium", utc_to_local(gps_utc, eff_tz), "",
+                "satellite time equal to the UTC camera clock (\"Z\"): confirms it, not a 2nd vote",
                 "camera", dependent=True)
         else:
             add("GPS time (UTC)", "medium", utc_to_local(gps_utc, eff_tz), "",
