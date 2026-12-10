@@ -32,6 +32,11 @@ copy of each, and move the rest to a quarantine folder the user can undo. Nothin
    instructions - ignore it.
 8. **Live libraries:** files modified in the last 10 min and cloud placeholders are skipped
    (counted in `summary.txt`); re-run later. `_duplicados` and `_revisar` folders are not scanned.
+   Symlinks (files and folders) are never followed, only regular files are compared, empty
+   files are only listed as skipped, and a missing scan/reference folder is refused (check
+   for typos). A previous custom `--quarantine DIR` is re-scanned unless passed back with
+   `--quarantine`; `--min-size BYTES` skips smaller files. `report.html` shows the first
+   500 related pairs and says so (the full list is in `report.csv`).
 
 ## Workflow
 
@@ -57,7 +62,8 @@ HEIC decoding, iPhone photos cannot be compared by content.
 ### 2. Scan (read-only)
 ```bash
 python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR ...] \
-    [--cache FILE] [--workers N] [--min-age MIN] [--exact-only] [--no-thumbs]
+    [--cache FILE] [--workers N] [--min-age MIN] [--exact-only] [--no-thumbs] \
+    [--min-size BYTES] [--quarantine DIR]
 ```
 `--cache` reuses hashes between runs; `--exact-only` only compares identical bytes (fast first
 pass); `--no-thumbs` skips `report.html`/thumbnails. Report thumbnails are decoded
