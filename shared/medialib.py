@@ -562,11 +562,22 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                 add(src, "high", as_utc, "", f"real UTC converted to local with {how}" + copy,
                     o_utc, dependent=(o_utc == "camera"))
             else:
+                # meaning unknown: never chosen while the camera clock is valid, never a vote;
+                # the best guess stays on the camera clock (review). An exact quarter-hour
+                # difference (+ JSON geo) would fit a trip abroad, but the zone cannot be checked
+                # without a coordinates -> zone database: review, implied offset in the flag.
                 add(src, "high", takeout_utc, "", "the file has no offset: wall clock or UTC unknown",
-                    "cloud")
+                    "cloud", ambiguous=True)
+                diff = (camera_clock[0] - takeout_utc).total_seconds()
+                implied = ""
+                if _tz_shaped(diff, tol=0):
+                    m_ = int(round(diff / 60))
+                    implied = (f"; camera clock - photoTakenTime = {'-' if m_ < 0 else '+'}"
+                               f"{abs(m_) // 60:02d}:{abs(m_) % 60:02d} (a trip abroad? not verifiable)")
                 flags.append(f"conflict: Takeout photoTakenTime is ambiguous - the file has no UTC "
                              f"offset and neither reading matches the camera clock (wall clock "
-                             f"{takeout_utc:%Y-%m-%d %H:%M}, UTC->local {as_utc:%Y-%m-%d %H:%M})")
+                             f"{takeout_utc:%Y-%m-%d %H:%M}, UTC->local {as_utc:%Y-%m-%d %H:%M})"
+                             + implied)
     # 3. EXIF capture time (local)
     if r_dto:
         sub = str(tag(meta, "SubSecTimeOriginal") or r_dto[2] or "")
@@ -643,13 +654,13 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         if c["rejected"]:
             flags.append(f"{c['source']}: {c['rejected']}")
     valid_all = [c for c in cands if not c["rejected"]]
-    # a dependent copy is chosen only when nothing independent is valid
-    chosen = next((c for c in valid_all if not c.get("dependent")), None) or \
-        next(iter(valid_all), None)
+    # a dependent copy (or an ambiguous Takeout value) is chosen only when nothing else is valid
+    chosen = next((c for c in valid_all if not c.get("dependent") and not c.get("ambiguous")), None) \
+        or next(iter(valid_all), None)
     # consensus: if >=2 other ORIGINS agree (+-2 min) against the chosen one, follow them
     if chosen:
         valid = [c for c in valid_all if c["confidence"] in ("high", "medium")
-                 and not c.get("dependent")]
+                 and not c.get("dependent") and not c.get("ambiguous")]
 
         def agree(a, b):
             return abs((a["datetime"] - b["datetime"]).total_seconds()) <= 120

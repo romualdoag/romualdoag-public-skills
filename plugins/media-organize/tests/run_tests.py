@@ -601,6 +601,32 @@ def z_offset_tests(w):
     return r
 
 
+def ambiguous_takeout_tests(w):
+    """O13: an ambiguous Takeout photoTakenTime never becomes the best guess: the camera clock does."""
+    r = {}
+    lib, dest = f"{w}/alib", f"{w}/adest"
+    # 2021, Sao Paulo -03:00; camera 10:00 without offset. Takeout 06:00 (+4 h) and 18:00 (-8 h):
+    # neither the wall-clock (06:00/18:00) nor the UTC reading (03:00/15:00) equals 10:00.
+    for k, tko in (("p4", "2021-07-01 06:00:00"), ("m8", "2021-07-01 18:00:00")):
+        jpg(f"{lib}/{k}/A.jpg")
+        exif(f"{lib}/{k}/A.jpg", "-DateTimeOriginal=2021:07:01 10:00:00", "-GPSLatitude=10", "-GPSLatitudeRef=N",
+             "-GPSLongitude=20", "-GPSLongitudeRef=E")
+        json.dump({"photoTakenTime": {"timestamp": _ts(tko)},
+                   "geoData": {"latitude": 10.0, "longitude": 20.0}}, open(f"{lib}/{k}/A.jpg.json", "w"))
+    plan, _ = run_scan(lib, dest, f"{w}/aplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row for row in csv.DictReader(open(f"{w}/aplan/review.csv"))}
+    for k, implied in (("p4", "+04:00"), ("m8", "-08:00")):
+        d = dates[f"{k}/A.jpg"]
+        r[f"O13 ambiguous Takeout {implied}: review, best guess = camera clock 10:00, offset in flag"] = (
+            ops[f"{k}/A.jpg"].startswith("_revisar/") and d["status"] == "low-confidence"
+            and str(d["datetime"]) == "2021-07-01 10:00:00" and d["source"] == "EXIF DateTimeOriginal"
+            and rev[f"{k}/A.jpg"]["best_guess"] == "2021-07-01 10:00:00"
+            and any("ambiguous" in f and implied in f for f in d["flags"]))
+    return r
+
+
 def grouping_tests(w):
     """O06: a unit is one capture (references/grouping.md), not one file stem.
     Each fixture is built so that only the rule under test can separate/join it."""
@@ -940,6 +966,7 @@ def main():
     loops.update(wa_anchor_tests(w))
     loops.update(utc_name_tests(w))
     loops.update(z_offset_tests(w))
+    loops.update(ambiguous_takeout_tests(w))
     loops.update(consensus_unit_tests())
     loops.update(consensus_tests(w))
     for name, ok in loops.items():

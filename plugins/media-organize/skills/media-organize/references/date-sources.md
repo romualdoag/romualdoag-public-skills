@@ -218,10 +218,19 @@ the file:
 | no camera clock (PNG, WhatsApp, videos with only `QuickTime:CreateDate`) | real UTC | `timestamp` + `--tz` (or the file offset) |
 
 When the file has a camera clock but no offset and **neither** reading equals it,
-the meaning cannot be known: the Takeout value keeps its priority (read as wall
-clock) and the file goes to review with
-`conflict: Takeout photoTakenTime is ambiguous ...` (both readings listed). Never
-guess.
+the meaning cannot be known: the file goes to review with
+`conflict: Takeout photoTakenTime is ambiguous ...` (both readings listed). The Takeout
+value is marked `ambiguous`: it is never chosen while a camera-clock candidate is valid
+and never votes in a consensus, so the **best guess stays on the camera clock** (shown in
+`review.csv`), not on a reading nobody can confirm.
+
+Travel? When camera clock minus `photoTakenTime` is an exact quarter hour (e.g. +04:00,
+-08:00) the camera may have been set to the local time abroad while Google stored real UTC.
+That is **not** accepted as `ok`, even with JSON/EXIF geo: the zone of a coordinate cannot
+be checked without a time-zone database (stdlib only), and the same difference also fits a
+camera left on another zone. The implied offset is appended to the flag
+(`camera clock - photoTakenTime = +04:00 (a trip abroad? not verifiable)`) so the user can
+approve it quickly. Never guess.
 
 ## Order inside one second
 
