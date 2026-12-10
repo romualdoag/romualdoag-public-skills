@@ -55,8 +55,10 @@ detect() {  # client seems installed?
 }
 
 skills=()
-while IFS= read -r f; do skills+=("$(dirname "$f")"); done \
-  < <(find "$REPO/plugins" -mindepth 4 -maxdepth 4 -path '*/skills/*/SKILL.md' | sort)
+# plain glob (sorted by the shell): no dependency on find/sort, which minimal containers may lack
+for f in "$REPO"/plugins/*/skills/*/SKILL.md; do
+  [ -f "$f" ] && skills+=("$(dirname "$f")")
+done
 
 agents=(); dirs=(); only=""; link=0; force=0; dry=0; uninstall=0; scope="user"
 while [ $# -gt 0 ]; do
