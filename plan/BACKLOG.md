@@ -62,6 +62,20 @@ DoD: on py3.15 (no wheel) doctor prints compatible interpreter + venv hint inste
 version (D11: Debian 13.25 only emits text `Matroska:Duration`). Give callers an explicit group priority + typed parse
 (number / "N s" / "[H:]MM:SS.f"); test with rows captured from exiftool 13.25 and 13.6x.
 
+## consolidate lane (orchestrator skill, user request 2026-12-10)
+**P01 - media-consolidate spec** - tier L - deps: none - status: todo
+New skill `media-consolidate`: one entry point that runs repair -> dedup -> organize -> sensitive -> convert
+(order from plan/PIPELINE-takeout-apple.md) with a USER CHECKPOINT between stages (each stage = scan -> show
+summary/report -> ask -> apply; never auto-applies). Spec: `plugins/media-consolidate/SPEC.md` - stage contracts
+(inputs/outputs of each skill's plan.json/journal), resumable state file (`consolidate.json`: stage, plan paths,
+journals, decisions), skip/re-run a stage, sibling-skill discovery (installed side by side in any client; refuse with
+install hint if missing), doctor aggregation (one combined `--json`), global safety (sources read-only, working area,
+`*.photoslibrary`, --min-age, free space), full undo order (reverse stages), what the agent asks the user per stage.
+**P02 - implementation** - tier M - deps: P01, D06 merge of media-dedup to main - status: todo
+`scripts/consolidate.py` (state machine, no media logic of its own - only calls sibling scripts), SKILL.md, tests with
+a synthetic Takeout+Apple dump end to end (each stage applied + full undo round trip), README pt-BR, registration.
+**P03 - audit on the real library** - tier L - deps: P02, A01-A03 - status: todo
+
 ## dedup lane (branch wip/media-dedup has scan.py/simlib.py only; nothing in main yet)
 **D01 - keeper ranking + determinism** - tier L (spec) then M - deps: T01 - status: done (PR #2)
 files: `plugins/media-dedup/skills/media-dedup/scripts/scan.py`
