@@ -150,6 +150,38 @@ def vunit(path):
 
 
 @unittest.skipUnless(HAVE, "needs ffmpeg + ffprobe")
+class Duration(unittest.TestCase):
+    """Card D11: exiftool 13.25 (Debian stable) reports an MKV duration only as the tag
+    string "00:00:08.021000000", even with -n; it used to become 0 -> "no duration"."""
+
+    def test_formats(self):
+        for v, want in ((8.021, 8.021), (8, 8.0), ("8.021", 8.021), ("8.02 s", 8.02),
+                        ("00:00:08.021000000", 8.021), ("0:01:02.5", 62.5), ("01:02", 62.0),
+                        ("1:00:00", 3600.0)):
+            self.assertAlmostEqual(scan.parse_duration(v), want, places=6, msg=repr(v))
+        for v in (None, "", 0, "0", "0:00:00", "n/a", "N/A", True, -1, float("nan")):
+            self.assertIsNone(scan.parse_duration(v), repr(v))
+
+    def test_row_debian_mkv(self):
+        # the exact exiftool 13.25 row of the VP9 fixture (only the tag string, no Info:Duration)
+        self.assertAlmostEqual(scan.media_duration({"Matroska:Duration": "00:00:08.021000000"}), 8.021)
+        # newer exiftool: numeric Info:Duration, plus a per-track string; either order works
+        self.assertAlmostEqual(scan.media_duration({"Track1:Duration": "00:00:02.000000000",
+                                                    "Info:Duration": 2}), 2.0)
+        self.assertEqual(scan.media_duration({"QuickTime:Duration": "n/a"}), 0.0)
+
+    @unittest.skipUnless(HAVE, "ffmpeg/ffprobe missing")
+    def test_ffprobe_fallback(self):
+        d = tempfile.mkdtemp(prefix="dedup_dur_")
+        try:
+            p = os.path.join(d, "x.mkv")
+            ff("-f", "lavfi", "-i", "testsrc2=size=64x48:rate=10", "-t", "2", "-c:v", "ffv1", p)
+            self.assertAlmostEqual(scan.ffprobe_duration(p), 2.0, places=1)
+            self.assertEqual(scan.ffprobe_duration(os.path.join(d, "missing.mkv")), 0.0)
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
+
 class Videos(Tmp):
     @classmethod
     def setUpClass(cls):
