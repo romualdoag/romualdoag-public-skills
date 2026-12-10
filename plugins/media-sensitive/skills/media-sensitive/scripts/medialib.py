@@ -1,0 +1,521 @@
+"""Shared helpers for the media-* skills (standard library only).
+
+- exiftool batch reading (one process for many files)
+- capture-date resolution with source + confidence
+- sidecar / Live Photo grouping helpers
+
+This file is copied verbatim into each skill that needs it so that every skill
+folder stays self-contained (portable Agent Skills). Keep the copies identical
+(tests/check_shared.py in the repo verifies it).
+"""
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import unicodedata
+
+try:
+    from zoneinfo import ZoneInfo
+except ImportError:  # pragma: no cover
+    ZoneInfo = None
+
+MEDIA_EXT = {
+    # images
+    "jpg", "jpeg", "jpe", "heic", "heif", "png", "gif", "webp", "tif", "tiff", "bmp", "avif",
+    "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw",
+    # video
+    "mp4", "mov", "m4v", "3gp", "3g2", "avi", "mkv", "webm", "mts", "m2ts", "mpg", "mpeg",
+    "wmv", "flv", "dv", "vob", "insv", "lrv",
+}
+VIDEO_EXT = {"mp4", "mov", "m4v", "3gp", "3g2", "avi", "mkv", "webm", "mts", "m2ts", "mpg",
+             "mpeg", "wmv", "flv", "dv", "vob", "insv", "lrv"}
+RAW_EXT = {"dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw"}
+SIDECAR_EXT = {"xmp", "aae", "json"}
+
+EXIF_TAGS = [
+    "-time:all", "-ContentIdentifier", "-MediaGroupUUID", "-BurstUUID", "-RunTimeValue",
+    "-RunTimeScale", "-Make", "-Model", "-Software", "-HandlerDescription", "-ImageWidth",
+    "-ImageHeight", "-CompressorID", "-VideoCodec", "-Duration", "-FileType", "-MIMEType",
+    "-Orientation", "-Rotation", "-GPSLatitude", "-GPSLongitude", "-GPSDateStamp", "-GPSTimeStamp", "-BitsPerSample",
+    "-AvgBitrate", "-ColorTransfer?", "-ImageSize",
+]
+
+BAD_DATE_EXACT = {"1970-01-01 00:00:00", "1904-01-01 00:00:00", "2036-01-01 23:59:59",
+                  "1980-01-01 00:00:00", "2000-01-01 00:00:00"}
+CLOCK_RESET_DAYS = {(2000, 1, 1), (2001, 1, 1), (2002, 1, 1), (2010, 1, 1), (2015, 1, 1)}
+
+
+# ------------------------------------------------------------ Photos library guard
+def photos_library_hit(path):
+    """Return the first form of `path` (as given, absolute, or symlink-resolved) that has a path
+    component ending in ".photoslibrary" (case-insensitive), else None. Works for paths that do
+    not exist yet (realpath resolves the existing prefix), so destinations are covered too."""
+    if path is None:
+        return None
+    path = os.fspath(path)
+    forms = [path, os.path.abspath(path), os.path.realpath(path)]
+    for form in forms:
+        parts = form.replace("\\", "/").split("/")
+        if any(p.lower().endswith(".photoslibrary") for p in parts):
+            return form
+    return None
+
+
+def is_in_photos_library(path):
+    return photos_library_hit(path) is not None
+
+
+def refuse_if_photos_library(*paths, what="path"):
+    """Exit with code 1 and a clear message if ANY path is inside a *.photoslibrary bundle.
+    Call it for every source, destination, backup and quarantine folder BEFORE touching anything."""
+    import sys
+    for p in paths:
+        hit = photos_library_hit(p)
+        if hit:
+            sys.stderr.write("REFUSED: %s is inside a Photos library (*.photoslibrary), which is "
+                             "managed by Photos.app and is never modified: %s\n" % (what, p))
+            sys.exit(1)
+
+
+# --------------------------------------------------------------------- exiftool
+def exiftool_json(paths, extra=None, chunk=500):
+    """Read metadata for many files with as few exiftool runs as possible.
+    Returns {abs_path: {group:tag: value}}."""
+    if not shutil.which("exiftool"):
+        raise RuntimeError("exiftool not found - run check_prereqs.sh")
+    out = {}
+    paths = list(paths)
+    for i in range(0, len(paths), chunk):
+        part = paths[i:i + chunk]
+        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".args",
+                                         encoding="utf-8") as af:
+            for p in part:
+                af.write(p + "\n")
+            argfile = af.name
+        try:
+            cmd = ["exiftool", "-j", "-G1", "-n", "-charset", "filename=utf8",
+                   "-api", "LargeFileSupport=1", "-q", "-q"] + (extra or EXIF_TAGS) + ["-@", argfile]
+            p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+            try:
+                rows = json.loads(p.stdout) if p.stdout.strip() else []
+            except json.JSONDecodeError:
+                rows = []
+            for r in rows:
+                out[os.path.abspath(r.get("SourceFile", ""))] = r
+        finally:
+            os.unlink(argfile)
+    return out
+
+
+def tag(meta, *names):
+    """First non-empty value among tag names (with or without group prefix)."""
+    for n in names:
+        if ":" in n:
+            v = meta.get(n)
+            if v not in (None, "", "0000:00:00 00:00:00"):
+                return v
+        else:
+            for k, v in meta.items():
+                if k.split(":", 1)[-1] == n and v not in (None, "", "0000:00:00 00:00:00"):
+                    return v
+    return None
+
+
+# --------------------------------------------------------------------- dates
+_DT_RE = re.compile(r"(\d{4})[:\-](\d{2})[:\-](\d{2})[ T](\d{2}):(\d{2}):(\d{2})(\.\d+)?"
+                    r"\s*(Z|[+\-]\d{2}:?\d{2})?")
+
+
+def parse_dt(value):
+    """'2013:05:09 09:30:32.12-03:00' -> (naive datetime, tz-offset minutes or None, subsec str)."""
+    if value is None:
+        return None
+    m = _DT_RE.search(str(value))
+    if not m:
+        return None
+    y, mo, d, h, mi, s = (int(x) for x in m.groups()[:6])
+    try:
+        naive = dt.datetime(y, mo, d, h, mi, s)
+    except ValueError:
+        return None
+    off = None
+    if m.group(8):
+        z = m.group(8)
+        if z == "Z":
+            off = 0
+        else:
+            sign = -1 if z[0] == "-" else 1
+            z = z[1:].replace(":", "")
+            off = sign * (int(z[:2]) * 60 + int(z[2:]))
+    sub = (m.group(7) or "").lstrip(".")
+    return naive, off, sub
+
+
+def tzinfo(name):
+    if name in (None, "", "local"):
+        return dt.datetime.now().astimezone().tzinfo
+    if ZoneInfo is None:
+        raise RuntimeError("zoneinfo not available (Python >= 3.9 required)")
+    return ZoneInfo(name)
+
+
+def utc_to_local(naive_utc, tz):
+    return naive_utc.replace(tzinfo=dt.timezone.utc).astimezone(tz).replace(tzinfo=None)
+
+
+def is_bad_date(naive, now=None):
+    if naive is None:
+        return "missing"
+    s = naive.strftime("%Y-%m-%d %H:%M:%S")
+    if s in BAD_DATE_EXACT:
+        return f"sentinel date {s}"
+    if naive.year < 1901:
+        return "year before 1901"
+    if naive.year in (1900, 1901) and naive.month == 1 and naive.day == 1:
+        return "sentinel date (1900/1901-01-01)"
+    now = now or dt.datetime.now()
+    if naive > now + dt.timedelta(days=2):
+        return "date in the future"
+    return None
+
+
+# minimum plausible year by codec / container (digital capture cannot be older)
+CODEC_FLOOR = {"vp09": 2013, "vp9": 2013, "av01": 2018, "av1": 2018, "hvc1": 2013, "hev1": 2013,
+               "hevc": 2013, "avc1": 2003, "h264": 2003, "heic": 2015, "heif": 2015}
+
+
+TRANSCODER_HINTS = ("google", "whatsapp", "telegram", "lavf", "handbrake", "ffmpeg", "youtube")
+
+
+def is_transcoded(meta):
+    """True when the file was re-encoded by a service/tool (codec says nothing about capture)."""
+    for k in ("HandlerDescription", "Encoder", "Software", "CompressorName"):
+        v = str(tag(meta, k) or "").lower()
+        if any(h in v for h in TRANSCODER_HINTS):
+            return True
+    return False
+
+
+def plausibility_floor(ext, meta):
+    """Earliest year this file could have been captured (None if unknown)."""
+    floors = []
+    codec = str(tag(meta, "CompressorID", "VideoCodec") or "").lower()
+    # the codec dates the ENCODING, not the capture: only trust it for camera-native files
+    if codec in CODEC_FLOOR and not is_transcoded(meta):
+        floors.append(CODEC_FLOOR[codec])
+    if ext in CODEC_FLOOR:
+        floors.append(CODEC_FLOOR[ext])
+    w, h = tag(meta, "ImageWidth"), tag(meta, "ImageHeight")
+    try:
+        w, h = int(w), int(h)
+        if ext in VIDEO_EXT and w * h >= 1920 * 1080:
+            # landscape full HD: camcorders/action cams (~2005+); portrait full HD: phones (~2011+)
+            floors.append(2011 if h > w else 2005)
+    except (TypeError, ValueError):
+        pass
+    if tag(meta, "Make") and ext not in RAW_EXT:
+        floors.append(1995)  # digital camera EXIF
+    return max(floors) if floors else None
+
+
+# filename patterns: (regex, has_time, is_utc, confidence, note) - first match wins.
+# Digit runs are anchored with lookarounds so random numbers are not read as dates.
+_Y = r"(?P<y>(?:19[89]|20[0-9])\d)"
+_MO = r"(?P<m>0[1-9]|1[0-2])"
+_D = r"(?P<d>0[1-9]|[12]\d|3[01])"
+_H = r"(?P<H>[01]\d|2[0-3])"
+_MI = r"(?P<M>[0-5]\d)"
+_S = r"(?P<S>[0-5]\d)"
+FILENAME_PATTERNS = [
+    (r"^" + _Y + _MO + _D + "_" + _H + _MI + _S + r"_[0-9A-F]{8}$",
+     True, True, "medium", "Google Photos download name (UTC)"),
+    (r"^PXL_" + _Y + _MO + _D + "_" + _H + _MI + _S + r"(?P<ms>\d{3})?",
+     True, True, "medium", "Google Pixel name (UTC)"),
+    (r"(?:IMG|VID|AUD|PTT|STK)-" + _Y + _MO + _D + r"-WA(?P<n>\d{4})", False, False,
+     "medium", "WhatsApp: date the receiving phone saved it, no time; WA counter orders the day"),
+    (r"(?<!\d)" + _Y + _MO + _D + r"[-_ T]?" + _H + _MI + _S + r"(?P<ms>\d{3})?(?!\d)", True, False, "medium",
+     "YYYYMMDD[_-]hhmmss in filename (camera/phone local time)"),
+    (r"(?<!\d)" + _Y + r"[-_.]" + _MO + r"[-_.]" + _D + r"[-_ .T]" + _H + r"[-_.:h]?" + _MI
+     + r"[-_.:m]?" + _S + r"(?!\d)", True, False, "medium",
+     "YYYY-MM-DD hh.mm.ss style in filename (Dropbox/signal/screenshots, local time)"),
+    (r"(?<!\d)" + _Y + r"-" + _MO + r"-" + _D + r"(?!\d)", False, False, "low", "date only in filename"),
+]
+
+PT_MONTHS = {"janeiro": 1, "fevereiro": 2, "março": 3, "marco": 3, "abril": 4, "maio": 5,
+             "junho": 6, "julho": 7, "agosto": 8, "setembro": 9, "outubro": 10,
+             "novembro": 11, "dezembro": 12}
+EN_MONTHS = {m.lower(): i for i, m in enumerate(
+    ["January", "February", "March", "April", "May", "June", "July", "August", "September",
+     "October", "November", "December"], 1)}
+
+
+UNIX_NAME_RE = re.compile(r"(?:RPReplay_Final|^|[_\-])(?P<ts>1[0-9]{9})(?P<ms>[0-9]{3})?(?:$|[_\-. ])")
+
+
+NSFW_MARKER = ".nsfw"  # written by media-sensitive: <stem>.nsfw.<ext>
+
+
+def has_nsfw_marker(name):
+    """True when a file name carries the media-sensitive marker (`x.nsfw.jpg`, `x.nsfw.jpg.json`)."""
+    return NSFW_MARKER + "." in os.path.basename(name).lower()
+
+
+def strip_nsfw_marker(name):
+    """Remove the first `.nsfw` that precedes another dot (`x.nsfw.jpg` -> `x.jpg`)."""
+    return re.sub(r"\.nsfw(?=\.)", "", name, count=1, flags=re.I)
+
+
+def date_from_filename(name, tz=None):
+    stem = os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[0]
+    # Unix timestamps in names (iOS screen recordings RPReplay_Final<unix>, many apps): UTC
+    m = UNIX_NAME_RE.search(stem)
+    if m and not re.search(r"(19|20)\d{6}[_\-]\d{6}", stem):
+        ts = int(m.group("ts"))
+        if 946684800 <= ts <= 4102444800:  # 2000..2100
+            utc = dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None)
+            local = utc_to_local(utc, tz) if tz else utc
+            return local, True, "medium", "Unix timestamp in filename (UTC converted to local)", None
+    for rx, has_time, is_utc, conf, note in FILENAME_PATTERNS:
+        m = re.search(rx, stem)
+        if not m:
+            continue
+        g = m.groupdict()
+        try:
+            if has_time:
+                d = dt.datetime(int(g["y"]), int(g["m"]), int(g["d"]),
+                                int(g["H"]), int(g["M"]), int(g["S"]))
+            else:
+                d = dt.datetime(int(g["y"]), int(g["m"]), int(g["d"]))
+        except ValueError:
+            continue
+        if is_utc and tz:
+            d = utc_to_local(d, tz)
+        return d, has_time, conf, note, g.get("n") or g.get("ms")
+    return None
+
+
+def date_from_folder(path):
+    """Apple Photos 'Moments' folders: 'Lisboa, 3 de junho de 2015' / 'May 9, 2013'."""
+    folder = unicodedata.normalize("NFC", os.path.basename(os.path.dirname(path))).lower()
+    m = re.search(r"(\d{1,2}) de ([a-zç]+) de (\d{4})", folder)
+    if m and m.group(2) in PT_MONTHS:
+        try:
+            return dt.datetime(int(m.group(3)), PT_MONTHS[m.group(2)], int(m.group(1)))
+        except ValueError:
+            return None
+    m = re.search(r"([a-z]+) (\d{1,2}), (\d{4})", folder)
+    if m and m.group(1) in EN_MONTHS:
+        try:
+            return dt.datetime(int(m.group(3)), EN_MONTHS[m.group(1)], int(m.group(2)))
+        except ValueError:
+            return None
+    return None
+
+
+# --------------------------------------------------------------------- Takeout
+def takeout_json_for(media_path, siblings):
+    """Find the Google Takeout sidecar that belongs to THIS file (never a related one).
+
+    Mirrors GooglePhotosTakeoutHelper / Neo "own sidecar" strategies:
+      name.ext.supplemental-metadata.json (current exports) and name.ext.json (older)
+      bracket swap   image(1).jpg -> image.jpg(1).json / image.jpg.supplemental-metadata(1).json
+      truncation     sidecar names cut at 51 chars (e.g. .supplemental-met.json, .suppl.json)
+      no extension   name.json for files uploaded without one
+      Pixel motion   PXL_x.MP.jpg -> PXL_x.MP.json
+    Heuristic matches (-edited copies, other extension) are NOT returned: a related
+    photo's date must not be applied to this file (GPTH Neo issue #139)."""
+    base = nfc(os.path.basename(media_path))
+    stem, ext = os.path.splitext(base)
+    m = re.match(r"^(.*?)(\(\d+\))$", stem)
+    counter = m.group(2) if m else ""
+    core = (m.group(1) if m else stem) + ext
+    jsons = {nfc(s).lower(): s for s in siblings if s.lower().endswith(".json")}
+    wanted = [f"{core}.supplemental-metadata{counter}.json", f"{core}{counter}.json",
+              f"{base}.supplemental-metadata.json", f"{base}.json", f"{stem}.json"]
+    if base.lower().endswith(".mp.jpg"):
+        wanted.append(base[:-4] + ".json")
+    for w in wanted:
+        if w.lower() in jsons:
+            return jsons[w.lower()]
+    # truncated sidecars: "<core>.supplemental-metadata" or "<core>" cut short (<= 51 chars total)
+    for full_target in ((core + ".supplemental-metadata").lower(), core.lower()):
+        for low, orig in jsons.items():
+            st = low[:-5]
+            if counter and st.endswith(counter.lower()):
+                st = st[: -len(counter)]
+            elif counter:
+                continue
+            # the cut must keep the whole media name, or be a long (>= 40 chars) truncated name
+            if full_target.startswith(st) and st != full_target and \
+                    (st.startswith(core.lower() + ".") or (len(st) >= 40 and len(low) >= 46)):
+                return orig
+    return None
+
+
+def read_takeout_time(json_path):
+    try:
+        with open(json_path, encoding="utf-8") as f:
+            data = json.load(f)
+        ts = int(data["photoTakenTime"]["timestamp"])
+        if ts <= 0:
+            return None
+        return dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None)
+    except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+# --------------------------------------------------------------------- resolution
+def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True):
+    """Return a dict: {datetime, subsec, source, confidence, flags[], candidates[]}.
+    `datetime` is local wall-clock time of capture (naive)."""
+    ext = os.path.splitext(media_path)[1].lower().lstrip(".")
+    cands = []
+
+    def add(src, conf, d, sub="", note=""):
+        if d is not None:
+            cands.append({"source": src, "confidence": conf, "datetime": d, "subsec": sub,
+                          "note": note})
+
+    # 1. Apple Photos / Lightroom XMP sidecar (user-adjusted date, local + offset)
+    for k in ("XMP-photoshop:DateCreated", "XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate"):
+        r = parse_dt(sidecar_meta.get(k)) if sidecar_meta else None
+        if r:
+            add(f"sidecar {k}", "high", r[0], r[2], "local time from XMP sidecar")
+            break
+    # 2. Google Takeout JSON (UTC)
+    if takeout_utc:
+        add("takeout photoTakenTime", "high", utc_to_local(takeout_utc, tz), "",
+            "UTC converted to local")
+    # 3. EXIF capture time (local)
+    r = parse_dt(tag(meta, "ExifIFD:DateTimeOriginal", "DateTimeOriginal"))
+    if r:
+        sub = str(tag(meta, "SubSecTimeOriginal") or r[2] or "")
+        add("EXIF DateTimeOriginal", "high", r[0], sub)
+    # 4. Apple QuickTime Keys:CreationDate (local + offset)
+    r = parse_dt(tag(meta, "Keys:CreationDate", "QuickTime:CreationDate", "ItemList:CreationDate"))
+    if r:
+        add("QuickTime Keys:CreationDate", "high", r[0], r[2], "local time with offset")
+    # 5. EXIF/XMP CreateDate inside the file
+    r = parse_dt(tag(meta, "ExifIFD:CreateDate", "XMP-xmp:CreateDate", "XMP-photoshop:DateCreated"))
+    if r and ext not in VIDEO_EXT:
+        add("embedded CreateDate", "medium", r[0], r[2])
+    # 6. QuickTime CreateDate (UTC by spec, but many phones write local time)
+    r = parse_dt(tag(meta, "QuickTime:CreateDate", "Track1:MediaCreateDate"))
+    fn_local = date_from_filename(media_path)  # without tz conversion
+    device_local = bool(r and fn_local and fn_local[1] and "UTC" not in fn_local[3]
+                        and abs((r[0] - fn_local[0]).total_seconds()) <= 2)
+    if r and ext in VIDEO_EXT:
+        if device_local:
+            add("QuickTime CreateDate (device wrote local time)", "medium", r[0], "",
+                "raw value equals the camera filename time, so it is local, not UTC")
+        elif video_utc:
+            add("QuickTime CreateDate (UTC)", "medium", utc_to_local(r[0], tz), "",
+                "UTC converted to local (same as Apple Photos)")
+        else:
+            add("QuickTime CreateDate (as local)", "medium", r[0])
+    # 7. filename
+    fn = date_from_filename(media_path, tz)
+    if fn:
+        d, has_time, conf, note, _ = fn
+        add("filename", conf if has_time else "low", d, "", note)
+    # 7b. GPS time (always UTC, set by satellites - a camera clock check)
+    gd, gt = tag(meta, "GPSDateStamp"), tag(meta, "GPSTimeStamp")
+    if gd and gt:
+        try:
+            y, mo, d = (int(x) for x in str(gd).replace("-", ":").split(":")[:3])
+            hh, mm, ss = (int(float(x)) for x in str(gt).split(":")[:3])
+            add("GPS time (UTC)", "medium", utc_to_local(dt.datetime(y, mo, d, hh, mm, ss), tz), "",
+                "satellite time converted to local")
+        except (ValueError, TypeError):
+            pass
+    # 8. folder name (date only)
+    fd = date_from_folder(media_path)
+    if fd:
+        add("folder name", "low", fd, "", "date only (Apple Photos moment / album)")
+
+    flags = []
+    floor = plausibility_floor(ext, meta)
+    chosen = None
+    for c in cands:
+        bad = is_bad_date(c["datetime"])
+        if not bad and tag(meta, "Make") and \
+                (c["datetime"].year, c["datetime"].month, c["datetime"].day) in CLOCK_RESET_DAYS \
+                and c["source"] not in ("filename", "folder name", "GPS time (UTC)"):
+            bad = "camera clock reset default date"
+        if not bad and floor and c["datetime"].year < floor:
+            bad = f"before {floor}, impossible for this format/codec"
+        c["rejected"] = bad
+        if bad:
+            flags.append(f"{c['source']}: {bad}")
+        elif chosen is None:
+            chosen = c
+    # consensus: if >=2 other medium/high sources agree (+-2 min) against the chosen one, follow them
+    if chosen:
+        valid = [c for c in cands if not c["rejected"] and c["confidence"] in ("high", "medium")]
+
+        def agree(a, b):
+            return abs((a["datetime"] - b["datetime"]).total_seconds()) <= 120
+        mine = [c for c in valid if agree(c, chosen)]
+        best = max(([c for c in valid if agree(c, o)] for o in valid), key=len, default=[])
+        if len(best) >= 2 and len(best) > len(mine) and not agree(best[0], chosen):
+            flags.append(f"corrected by consensus: {chosen['source']} said "
+                         f"{chosen['datetime']:%Y-%m-%d %H:%M}, but "
+                         + " + ".join(c["source"] for c in best)
+                         + f" agree on {best[0]['datetime']:%Y-%m-%d %H:%M}")
+            overridden = chosen
+            chosen = dict(best[0], confidence="medium",
+                          source=" + ".join(c["source"] for c in best))
+            for c in cands:
+                if agree(c, overridden):
+                    c["overridden"] = True
+    # cross-check: strongest valid vs others (> 1 day apart)
+    if chosen:
+        for c in cands:
+            if c is chosen or c["rejected"] or c.get("overridden") or c["source"] in ("folder name",) \
+                    or c["source"] in chosen["source"].split(" + "):
+                continue
+            delta = abs((c["datetime"] - chosen["datetime"]).total_seconds())
+            hours = delta / 3600
+            if 0.9 < hours <= 14.1 and abs(hours - round(hours)) * 3600 <= 90 \
+                    and c["confidence"] != "low":
+                flags.append(f"conflict: timezone? {c['source']} says {c['datetime']:%Y-%m-%d %H:%M} "
+                             f"({round(hours)} h apart) - one of them is UTC treated as local or "
+                             f"vice-versa")
+            elif delta > 86400 and c["confidence"] != "low":
+                if chosen["source"].startswith("sidecar") and c["source"] != "filename":
+                    # Apple Photos / Lightroom sidecars carry dates the user adjusted on purpose
+                    flags.append(f"info: sidecar date differs from {c['source']} "
+                                 f"({c['datetime']:%Y-%m-%d %H:%M}) - probably adjusted by the user")
+                else:
+                    flags.append(f"conflict: disagrees with {c['source']} ({c['datetime']:%Y-%m-%d %H:%M}) "
+                                 f"by {delta / 86400:.1f} days")
+    status = "ok"
+    uuid_name = re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
+                             os.path.splitext(strip_nsfw_marker(os.path.basename(media_path)))[0])
+    if chosen and is_transcoded(meta) and not tag(meta, "Make") and not date_from_filename(media_path) \
+            and (uuid_name or chosen["source"].startswith("QuickTime")):
+        flags.append("uncorroborated: re-encoded file, no camera data, no date in name - the "
+                     "only date may have been invented by the service that re-encoded it")
+    if chosen is None:
+        status = "suspicious" if cands else "undated"
+    elif chosen["confidence"] == "low" or not chosen_has_time(chosen) or \
+            any(f.startswith(("uncorroborated", "conflict")) for f in flags):
+        status = "low-confidence"
+    return {"datetime": chosen["datetime"] if chosen else None,
+            "subsec": chosen["subsec"] if chosen else "",
+            "source": chosen["source"] if chosen else None,
+            "confidence": chosen["confidence"] if chosen else None,
+            "status": status, "flags": flags, "floor_year": floor,
+            "candidates": [{**c, "datetime": c["datetime"].isoformat(sep=" ")} for c in cands]}
+
+
+def chosen_has_time(c):
+    return c["source"] not in ("folder name",) and not (
+        c["source"] == "filename" and c["datetime"].time() == dt.time(0, 0))
+
+
+def nfc(s):
+    return unicodedata.normalize("NFC", s)

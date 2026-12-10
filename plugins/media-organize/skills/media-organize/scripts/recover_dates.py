@@ -173,7 +173,7 @@ def main():
         print(f"indexing {len(search)} search folder(s) ...", file=sys.stderr)
         for root in search:
             for d, dirs, files in os.walk(root):
-                dirs[:] = [x for x in dirs if not x.startswith(".") and not x.endswith(".photoslibrary")]
+                dirs[:] = [x for x in dirs if not x.startswith(".") and not x.lower().endswith(".photoslibrary")]
                 for f in files:
                     p = os.path.join(d, f)
                     e = os.path.splitext(f)[1].lower().lstrip(".")

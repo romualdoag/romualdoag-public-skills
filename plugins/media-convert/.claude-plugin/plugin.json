@@ -1,0 +1,7 @@
+{
+  "name": "media-convert",
+  "version": "0.1.0",
+  "description": "Plan how to bring a personal video library to one widely playable standard (H.264/AAC MP4, HEVC for HDR/10-bit) without visible quality loss or metadata loss. Read-only scan with a rule-id decision table; apply and undo come in later releases.",
+  "license": "MIT",
+  "keywords": ["video", "convert", "ffmpeg", "h264", "hevc", "remux", "exiftool", "metadata"]
+}

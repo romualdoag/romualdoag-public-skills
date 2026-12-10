@@ -93,6 +93,75 @@ def tree(d):
     return sorted(os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) for f in fs)
 
 
+def nsfw_tests(w):
+    """O03: the `.nsfw` marker (media-sensitive) survives organising; `_sensivel/` handling."""
+    r = {}
+    lib, dest = f"{w}/nlib", f"{w}/ndest"
+    ts = ("-DateTimeOriginal=%s",)
+
+    def mk(path, when):
+        jpg(path); exif(path, f"-DateTimeOriginal={when}")
+
+    mk(f"{lib}/a/P1.nsfw.jpg", "2022:02:02 02:02:02")
+    mk(f"{lib}/a/IMG_0200.JPG", "2021:03:04 12:00:00")           # Live Photo: only the video is marked
+    vid(f"{lib}/a/IMG_0200.nsfw.MOV")
+    xmp_sidecar(f"{lib}/a/IMG_0200.xmp", "2021-03-04T12:00:00")  # unmarked sidecar joins the unit
+    jpg(f"{lib}/t/T1.nsfw.jpg")                                    # Takeout json named after the marked file
+    json.dump({"photoTakenTime": {"timestamp": "1600000000"}}, open(f"{lib}/t/T1.nsfw.jpg.json", "w"))
+    jpg(f"{lib}/t/T2.nsfw.jpg")                                    # json NOT marked, media marked
+    json.dump({"photoTakenTime": {"timestamp": "1500000000"}}, open(f"{lib}/t/T2.jpg.json", "w"))
+    mk(f"{lib}/c/X.jpg", "2023:03:03 03:03:03")                    # same second, one marked
+    mk(f"{lib}/c/Y.nsfw.jpg", "2023:03:03 03:03:03")
+    mk(f"{lib}/c2/Z.jpg", "2024:04:04 04:04:04")                   # existing marked name in dest
+    mk(f"{dest}/2024/2024-04-04_040404.nsfw.jpg", "2024:04:04 04:04:04")
+    vid(f"{lib}/f/20090105_120000_ABCDEF12.nsfw.mp4")
+    exif(f"{lib}/f/20090105_120000_ABCDEF12.nsfw.mp4", "-QuickTime:CreateDate=2009:01:05 12:00:00")
+    mk(f"{lib}/s/ok.jpg", "2021:01:01 01:01:01")
+    mk(f"{lib}/s/_sensivel/S1.jpg", "2021:01:01 01:01:01")
+    mk(f"{lib}/s/_sensivel/_quarentena/Q.jpg", "2021:01:02 01:01:01")
+    jpg(f"{lib}/s/_sensivel/nodate.png")
+    before = tree(lib)
+
+    plan, out = run_scan(lib, dest, f"{w}/nplan")
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    r["O03 marker kept on a single file"] = m.get("a/P1.nsfw.jpg") == "2022/2022-02-02_020202.nsfw.jpg"
+    r["O03 unit propagation (Live partner + unmarked sidecar)"] = (
+        m.get("a/IMG_0200.JPG") == "2021/2021-03-04_120000.nsfw.jpg"
+        and m.get("a/IMG_0200.nsfw.MOV") == "2021/2021-03-04_120000.nsfw.mov"
+        and m.get("a/IMG_0200.xmp") == "2021/2021-03-04_120000.nsfw.xmp")
+    r["O03 Takeout json follows the marked name"] = (
+        m.get("t/T1.nsfw.jpg") == "2020/2020-09-13_092640.nsfw.jpg"
+        and m.get("t/T1.nsfw.jpg.json") == "2020/2020-09-13_092640.nsfw.jpg.json")
+    t2 = m.get("t/T2.nsfw.jpg", "")
+    r["O03 unmarked Takeout json gets the unit marker"] = (
+        t2.endswith(".nsfw.jpg") and m.get("t/T2.jpg.json") == t2 + ".json")
+    r["O03 sequence ignores the marker (X before Y by unmarked name)"] = (
+        m.get("c/X.jpg") == "2023/2023-03-03_030303_0001.jpg"
+        and m.get("c/Y.nsfw.jpg") == "2023/2023-03-03_030303_0002.nsfw.jpg")
+    r["O03 existing marked name in dest counts as taken"] = (
+        m.get("c2/Z.jpg") == "2024/2024-04-04_040404_0002.jpg")
+    r["O03 filename date parsed with marker"] = (
+        m.get("f/20090105_120000_ABCDEF12.nsfw.mp4") == "2009/2009-01-05_100000.nsfw.mp4")
+    r["O03 _sensivel skipped by default and reported"] = (
+        m.get("s/ok.jpg") == "2021/2021-01-01_010101.jpg"
+        and not any(k.startswith("s/_sensivel") for k in m) and "_sensivel" in out)
+
+    plan2, _ = run_scan(lib, dest, f"{w}/nplan2", ["--include-sensitive"])
+    m2 = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan2["operations"]}
+    r["O03 --include-sensitive segregates into DEST/_sensivel/YYYY"] = (
+        m2.get("s/_sensivel/S1.jpg") == "_sensivel/2021/2021-01-01_010101.jpg"
+        and m2.get("s/ok.jpg") == "2021/2021-01-01_010101.jpg"
+        and m2.get("s/_sensivel/nodate.png") == "_sensivel/_revisar/nodate.png")
+    r["O03 _quarentena never touched"] = not any("_quarentena" in k for k in m2)
+
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/nplan2/plan.json", "--mode", "move"])
+    r["O03 apply move writes marked names"] = os.path.exists(f"{dest}/2022/2022-02-02_020202.nsfw.jpg") \
+        and os.path.exists(f"{dest}/_sensivel/2021/2021-01-01_010101.jpg")
+    sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/nplan2/journal.jsonl"])
+    r["O03 undo restores exact original names"] = tree(lib) == before
+    return r
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
@@ -274,6 +343,7 @@ def main():
     jpg(f"{lib2}/t/IMG_7777.jpg")
     _, outA2 = run_scan(lib2, dest2 + "x", f"{w}/planA2")
     loops["L12 warns about missing Takeout json"] = "extract ALL Takeout zip parts" in outA2
+    loops.update(nsfw_tests(w))
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
@@ -282,6 +352,10 @@ def main():
             print("      ", k, "->", v)
         print("       ignored:", ign, "\n       in-place ops:", opsB)
 
+    guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
+                           capture_output=True, text=True)
+    print(guard.stdout, end="")
+    fails += guard.returncode != 0
     print(f"\n{fails} failure(s)   workdir: {w}")
     sys.exit(1 if fails else 0)
 

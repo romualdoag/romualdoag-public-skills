@@ -36,6 +36,12 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
   impressa, nome, vizinhos, folha de miniaturas. Nada é aplicado sem aprovação.
 - **Sequência** `_0001…` só quando há mais de um arquivo no mesmo segundo,
   ordenada por fração de segundo, rajada, contador do nome.
+- **Material sensível (media-sensitive):** arquivo `<nome>.nsfw.<ext>` mantém o
+  marcador (`2021-05-01_120000_0001.nsfw.jpg`); se qualquer membro da unidade
+  (sidecar, JSON do Takeout, parceiro Live Photo) tiver o marcador, a unidade
+  inteira recebe. O marcador não altera data, sequência nem colisões. Pastas
+  `_sensivel/` são **ignoradas por padrão** (contadas no resumo); com
+  `--include-sensitive` vão para `DEST/_sensivel/AAAA/`. `_quarentena/` nunca é tocada.
 - **Bibliotecas vivas:** pula arquivos (e grupos) alterados nos últimos 10 min
   e placeholders do iCloud; rodadas incrementais.
 
@@ -48,7 +54,8 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
 ## Instalação
 
 Pelo instalador do repositório: `./install.sh --agent all --skill media-organize`
-ou, no Claude Code, `/plugin install media-organize@romualdoag-public-skills`.
+ou, no Claude Code, `/plugin marketplace add romualdoag/romualdoag-public-skills`
+e `/plugin install media-organize --marketplace romualdoag/romualdoag-public-skills`.
 
 ## Testes
 

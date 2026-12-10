@@ -24,7 +24,7 @@ old backups). The user speaks Brazilian Portuguese.
 |---|---|
 | media-repair | released on main, tests pass (`tests/run_tests.py`, UNTRUNC=~/src/untrunc/untrunc) |
 | media-organize | released on main, 12 loops, 46 checks pass |
-| media-dedup | WIP (branch wip/media-dedup): scan.py + simlib.py + medialib.py; D01 keeper, D02 verification (512-px photos, all video points at one offset, decoded audio; references/thresholds.md) |
+| media-dedup | WIP (branch wip/media-dedup): scan.py + simlib.py + medialib.py only |
 | media-convert | not started |
 
 Dev layout: `plugins/<name>/{.claude-plugin,skills/<name>/{SKILL.md,scripts,references},tests}`;
@@ -88,3 +88,131 @@ HDR->SDR needs zscale (macOS: `brew install ffmpeg-full`, installed, tested OK; 
 - Photos library guard in media-repair replace_original.py (documented, not enforced)
 - guide: Apple Photos export -> fix -> re-import (osxphotos)
 - `npx skills add` never tested; Gemini CLI path unverified; "Muse" client unidentified
+
+## 6. Cross-cutting improvements (deep research, plan-only)
+- Requirements doctor: fix the 5 TODOs in §1 (real-Linux test matrix incl.
+  Debian/Fedora/Alpine; `command -v` guard for every check; real HEIC decode
+  test instead of demuxer grep; `--json` `notes` as a list; output without
+  python3), then add `tests/check_shared.py`: `check_prereqs.sh` and
+  `medialib.py` byte-identical across skills, `requirements.tsv` schema check,
+  marketplace.json + README table sync check.
+- Safety everywhere: Photos-library guard enforced in code (every mutating
+  script refuses inside `*.photoslibrary`, not just documented); stale-plan
+  refusal (plan hash + mtime); deterministic output (sorted walk, fixed key
+  order in plan.json, documented tie-breaks); shared cache format
+  (sqlite: path, size, mtime, sha, tool versions) so dedup/organize/sensitive
+  reuse hashes instead of re-reading terabytes.
+- Scale baseline: record files/GB/wall-time per skill run in each DEVLOG
+  (sample library is ~7k files / ~17 GB and still syncing, so every scan keeps
+  `--min-age` whole-group skip + cloud-placeholder skip).
+- Publish hygiene: synthetic fixtures only; `security-audit` before any new
+  skill code is published; keep the 10+-loops + DEVLOG rule per skill.
+- Client matrix: test `npx skills add`, verify Gemini CLI skill path, identify
+  the "Muse" client entry before claiming support.
+
+## 7. New skill: media-sensitive (adult-content flagging) — development plan
+Goal: flag files that may contain adult sexual content so the user can review
+and quarantine them BEFORE sharing, exporting or re-importing a library.
+Read-only scan first; quarantine only after approval; undo always available.
+Local-only: no uploads, no network calls during scan (`--offline` fails closed
+if weights are missing). Never deletes. No face recognition, no age
+estimation, no identity.
+
+- Model (spike first, then pin): default candidate is an ONNX nudity detector
+  (YOLO-style, exposed-vs-covered classes with boxes and scores, CPU via
+  ONNX Runtime) for explainable per-region evidence; optional second opinion
+  from a CLIP-embedding safety classifier for drawings/memes edge cases.
+  Weights are downloaded once with hash pinning into the user cache, never
+  bundled in the repo. Confront with: NudeNet-family, OpenNSFW2-family,
+  LAION CLIP-based safety classifier, nsfwjs, on-device ideas only from
+  Apple Sensitive Content Warning / Android SafetyCore, restricted-content
+  handling in Immich/Google Photos (ideas only).
+- Design (mirrors the other skills): `scan.py` decodes via ffmpeg (handles
+  HEIC/tiled grids, video frames at several fractions of duration, Live Photo
+  units via medialib) and aggregates per-file scores (max + mean, exposed vs
+  suggestive); tiers `sensitive` / `review` / `safe` with tunable thresholds
+  (`--sensitive-at`, `--review-at`); outputs `plan.json`, `report.csv`,
+  `report.html` (BLURRED thumbnails by default; unblurred only behind an
+  explicit flag with a warning), `summary.txt`, `review.csv`.
+  `apply.py` executes the disposition the user chose after review: (a) move to
+  a dedicated adult folder inside the organized tree (`DEST/_privado/YYYY/...`,
+  year structure preserved, excluded from sharing/export by default);
+  (b) keep in place but rename with a documented marker the organize skill
+  recognizes and preserves; (c) remove — staged as quarantine first
+  (reversible via undo), permanent deletion only as a separate explicit step
+  with double confirmation, never the default. Every mode runs with sidecars,
+  journal, sha verification, stale-plan refusal, never from reference folders;
+  `undo.py` restores. Reuses the `check_prereqs.sh` +
+  `requirements.tsv` + `medialib.py` pattern (ML packages are
+  `recommended`, base scan still runs and reports them missing).
+- Calibration (`tests/calibrate.py`): thresholds tuned on downloaded public
+  test sets at test time (never committed) plus committed synthetic edge
+  cases that must land in `review`, never `sensitive` (swimwear/underwear,
+  beach, baby, medical, art, skin-tone gradients across tones to catch bias,
+  memes/drawings). Pipeline tests use a mocked classifier so they run
+  offline; the real-model test skips gracefully without weights.
+- Docs: `SKILL.md` + `references/thresholds.md`, `references/privacy.md`,
+  `references/ethics-limits.md` (plain-language accuracy limits, false
+  positives/negatives, and: if suspected child sexual content appears — stop,
+  do not copy/share/investigate, report to local authorities), integration
+  order (run after dedup, before sharing/export/convert; organize warns on
+  unreviewed sensitive). 10+ loops + DEVLOG, synthetic-only proof.
+- Open decisions for the user: default disposition (dedicated adult folder vs
+  rename-marker vs quarantine-for-removal); quarantine folder name (`_privado/`
+  vs `_sensivel/`); rename marker format (must stay organize-compatible);
+  default thresholds (strict vs balanced); video frame count vs speed;
+  second-opinion classifier yes/no; report blur strength; `0700` quarantine
+  default yes/no.
+
+## 8. Decisions recorded (plan-only, no installs)
+- Improved the plan (sections 6-7) without installing anything; committed and
+  pushed this HANDOFF update only. No skill code, weights or library files
+  touched. Next: user answers the open decisions in §7, then work starts on
+  the `media-dedup` TODOs (§2) before any new-skill code.
+- Disposition rule (§7): after review the skill always asks what to do with
+  the flagged files — dedicated adult folder in the organized tree,
+  rename-with-marker, or remove (staged: quarantine first, permanent delete
+  only explicit + double-confirmed, never default).
+
+- **U2 answered (2026-12-09) - media-sensitive decisions:**
+  1. Pre-selected disposition after review: **rename with marker** (the skill
+     still always asks; folder and quarantine remain available).
+  2. Dedicated/quarantine folder name: **`_sensivel/`**.
+  3. Rename marker: **`.nsfw` before the extension**
+     (`2021-05-01_120000_0001.nsfw.jpg`). media-organize must recognise and
+     preserve it (sequence/collision logic ignores the marker; sidecars and
+     Live Photo partner get the same marker).
+  4. Default thresholds: **balanced** (uncertain -> `review`, never `sensitive`).
+  5. Video sampling: **scene changes + 20 evenly spaced points**.
+  6. Second-opinion CLIP classifier: **yes, on by default**.
+  7. Report thumbnails: **medium blur** (unblurred only behind explicit flag).
+  8. `0700` on `_sensivel/`: **no** - inherit parent permissions.
+
+- **S01 architect decisions (2026-12-09, PR #4, plan/research/S01-sensitive-models.md):**
+  primary = NudeNet 320n ONNX (sha256 pinned, run with own numpy+onnxruntime code);
+  second opinion = CLIP ViT-B/32 ONNX + LAION head, converted LOCALLY on the user's
+  machine (no hosting by us); fallback second opinion = AdamCodd ViT int8. Weights are
+  never bundled; the AGPL-3.0 licence of NudeNet is disclosed in SKILL.md/privacy.md
+  and shown before download. `sensitive` requires both models to agree; either alone
+  -> `review`; second opinion missing -> no `sensitive` tier, only `review`. Video tier =
+  max frame tier, `sensitive` needs >= 2 hit frames or one very strong frame (replaces
+  "max + mean" in section 7). Python 3.9 gets onnxruntime 1.19.2 (doctor pins per version).
+
+- **media-convert decisions (2026-12-09, spec PR #7):** D1 output = replace + original moved to
+  `media-convert-backup/` (same tree, never deleted); D2 AC-3/E-AC-3 -> AAC 256k/512k;
+  D3 interlaced MPEG-2/DV = KEEP interlaced (no deinterlace by default; bwdif only opt-in);
+  D4 quality metrics below threshold = apply and WARN only (structural failures - decode errors,
+  duration/frame/timestamp mismatch, metadata parity - still block, per SPEC section 5).
+
+## 9. Session 2026-12-09 (late) - dedup audit + multi-agent framework
+- Dedup run 2 (time-aligned check, ~3.2k units, ~11 min) found 100 groups / 614 related vs run 1's
+  111 / 391: 49 pairs run 1 had grouped were lost. Cause: the alignment window sampled at 10 fps
+  and skipped the exact counterpart frame. Fixed on `wip/media-dedup` (native-rate window + exact
+  instant; synthetic re-encode/shift/unrelated checks pass). Needs a re-run + visual audit (card A01).
+- Visual audit so far: a grouped pair was truly identical; "related: frame differs" pairs were
+  the same video shifted in time (false negatives) - addressed by the alignment.
+- The sample library was moved away from ~/Documents by the user; audits wait for its new path (U1).
+- Multi-agent framework added: `AGENTS.md` (contract for any client), `CLAUDE.md` (imports it),
+  `.claude/agents/` (6 roles with fixed models: opus = architect/auditor/gatekeeper,
+  sonnet = implementer/researcher, haiku = chores), `plan/BACKLOG.md` (cards with tier, lane,
+  deps, files, DoD). Start with T01 (shared lane), D01 (dedup) and S01 (research) in parallel.

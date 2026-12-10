@@ -1,0 +1,462 @@
+#!/usr/bin/env python3
+"""Apply the disposition the user chose for files flagged by scan.py. Dry run by default.
+
+Usage:
+  apply.py PLAN_DIR/plan.json --disposition rename|move|quarantine [--tiers sensitive[,review]]
+           [--only review.csv] [--dest DIR] [--reference DIR ...] [--journal FILE] [--apply]
+  apply.py --purge-quarantine --journal FILE [--yes --confirm TOKEN]
+
+Dispositions (the agent ALWAYS asks the user first; rename is the pre-selected suggestion):
+  rename      <stem>.nsfw.<ext> in place; every unit member (sidecars, Live Photo partner) gets the
+              same marker. Idempotent: a name that already carries the marker is left alone.
+  move        DEST/_sensivel/YYYY/<name> (YYYY from the plan's capture date, else `sem-data`);
+              a unit stays together. Folder permissions are inherited (no chmod).
+  quarantine  DEST/_sensivel/_quarentena/<path relative to the scanned root>; reversible.
+
+Selection: units of the plan whose tier is in --tiers (default: sensitive only), or exactly the rows
+of --only (a review.csv edited by the user: rows whose last `decision` column is `sensitive`, or
+every row if the file has no decision column). `safe` units are never touched.
+
+Safety: dry run unless --apply; refuses the whole run if a selected file changed since the scan
+(missing, size, mtime or SHA-256); refuses *.photoslibrary and --reference folders; never overwrites
+(a unit with a target collision is refused and listed, other units proceed); every move/rename is
+verified by SHA-256 and a failing unit is rolled back; journal.jsonl + mapping.csv are written next
+to the plan; undo.py reverses it.
+
+Permanent deletion is a separate command: --purge-quarantine. Without --yes it only lists and prints
+a confirmation token. With --yes it also needs --confirm TOKEN (or typing the token when a terminal
+is attached). It only ever deletes files the journal recorded as quarantined, still byte-identical.
+Exit codes: 0 ok, 1 refused (stale plan, forbidden path, bad token), 2 usage, 3 some units refused.
+"""
+import argparse
+import csv
+import datetime as dt
+import errno
+import hashlib
+import json
+import os
+import re
+import shutil
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import medialib as ml  # noqa: E402
+
+MARKER = ".nsfw"
+FOLDER = "_sensivel"
+QUARANTINE = "_quarentena"
+NO_DATE = "sem-data"
+TIERS = ("sensitive", "review")
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def now():
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def in_photoslibrary(path):
+    return ml.is_in_photos_library(path)
+
+
+def is_under(path, folder):
+    path, folder = os.path.abspath(path), os.path.abspath(folder)
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def read_journal(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def live_records(recs):
+    """apply records not yet undone or purged (matched by dst, newest wins)."""
+    state = {}
+    for r in recs:
+        if r.get("action") == "apply":
+            state[r["dst"]] = r
+        elif r.get("action") in ("undo", "purge"):
+            state.pop(r["dst"], None)
+    return state
+
+
+def write_mapping(journal):
+    status = {}
+    for r in read_journal(journal):
+        if r.get("action") == "apply":
+            status[r["dst"]] = ("applied", r)
+        elif r.get("action") == "undo" and r["dst"] in status:
+            status[r["dst"]] = ("undone", status[r["dst"]][1])
+        elif r.get("action") == "purge" and r["dst"] in status:
+            status[r["dst"]] = ("purged", status[r["dst"]][1])
+    with open(os.path.join(os.path.dirname(journal), "mapping.csv"), "w", newline="", encoding="utf-8") as mf:
+        w = csv.writer(mf)
+        w.writerow(["original_path", "new_path", "sha256", "disposition", "time", "status"])
+        for dst, (st, r) in status.items():
+            w.writerow([r["src"], dst, r["sha256"], r["disposition"], r["time"], st])
+
+
+# ---- naming ---------------------------------------------------------------------------------
+def mark(name):
+    """Insert .nsfw before the extension; a name already marked is returned unchanged."""
+    stem, ext = os.path.splitext(name)
+    if ext.lower() == MARKER or stem.lower().endswith(MARKER):
+        return name
+    return stem + MARKER + ext
+
+
+def renamed_basenames(unit_files):
+    """{path: new basename}. Sidecars named after a member's FULL name (IMG.jpg.xmp, IMG.jpg.json,
+    IMG.jpg.supplemental-metadata.json) follow that member's marked name so the pairing survives."""
+    members = [os.path.basename(f["path"]) for f in unit_files if f["role"] != "sidecar"]
+    out = {}
+    for f in unit_files:
+        base = os.path.basename(f["path"])
+        new = None
+        if f["role"] == "sidecar":
+            for m in sorted(members, key=len, reverse=True):
+                if base.startswith(m + "."):
+                    new = mark(m) + base[len(m):]
+                    break
+        out[f["path"]] = new or mark(base)
+    return out
+
+
+def capture_year(unit):
+    d = unit.get("capture_date") or unit.get("date")
+    if isinstance(d, dict):
+        d = d.get("datetime")
+    m = re.match(r"^(\d{4})-\d{2}", d) if isinstance(d, str) else None
+    return m.group(1) if m else NO_DATE
+
+
+def safe_rel(rel):
+    rel = os.path.normpath(rel)
+    if os.path.isabs(rel) or rel == ".." or rel.startswith(".." + os.sep):
+        raise ValueError("unsafe relative path in plan: %s" % rel)
+    return rel
+
+
+def plan_targets(unit, disposition, dest):
+    """[(file record, destination path)] for one unit."""
+    files = unit["files"] + unit["sidecars"]
+    if disposition == "rename":
+        names = renamed_basenames(files)
+        return [(f, os.path.join(os.path.dirname(f["path"]), names[f["path"]])) for f in files]
+    if disposition == "move":
+        base = os.path.join(dest, FOLDER, capture_year(unit))
+        return [(f, os.path.join(base, os.path.basename(f["path"]))) for f in files]
+    base = os.path.join(dest, FOLDER, QUARANTINE)
+    return [(f, os.path.join(base, safe_rel(f["rel"]))) for f in files]
+
+
+# ---- file operations ------------------------------------------------------------------------
+def same_device(a, d):
+    try:
+        return os.stat(a).st_dev == os.stat(d).st_dev
+    except OSError:
+        return False
+
+
+def _link_noclobber(src, dst):
+    """Atomically create dst as a second name of src; fails if dst exists. Returns False when the
+    filesystem cannot hard-link (caller falls back to copying). FileExistsError propagates."""
+    try:
+        os.link(src, dst)
+        return True
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK,
+                         errno.EACCES, errno.ENOSYS):
+            return False
+        raise
+
+
+def _copy_excl(src, dst):
+    with open(src, "rb") as fi, open(dst, "xb") as fo:
+        shutil.copyfileobj(fi, fo, 1 << 20)
+        fo.flush()
+        os.fsync(fo.fileno())
+
+
+def move_file(src, dst, digest):
+    """Never overwrites (atomic: os.link fails if dst exists, even if it appears mid-run); verifies
+    SHA-256 at the destination before the source is removed. Raises on failure."""
+    ml.refuse_if_photos_library(src, what="source")
+    ml.refuse_if_photos_library(dst, what="destination")
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.lexists(dst):
+        raise RuntimeError("target exists: %s" % dst)
+    try:
+        if same_device(src, os.path.dirname(dst)) and _link_noclobber(src, dst):
+            if sha256(dst) != digest:
+                os.unlink(dst)
+                raise RuntimeError("SHA-256 differs after move: %s" % dst)
+            os.unlink(src)
+            return
+        tmp = dst + ".media-sensitive-tmp"
+        try:
+            _copy_excl(src, tmp)  # 'x': never reuses a stray tmp
+        except FileExistsError:
+            raise RuntimeError("temporary file exists: %s" % tmp)
+        try:
+            shutil.copystat(src, tmp)
+            if sha256(tmp) != digest:
+                raise RuntimeError("copy verification failed: %s" % src)
+            linked = _link_noclobber(tmp, dst)
+        finally:
+            os.unlink(tmp)
+        if not linked:  # no hard links here (e.g. exFAT): exclusive create of dst itself
+            _copy_excl(src, dst)
+            shutil.copystat(src, dst)
+            if sha256(dst) != digest:
+                os.unlink(dst)  # we created it just now
+                raise RuntimeError("copy verification failed: %s" % src)
+        os.unlink(src)
+    except FileExistsError:
+        raise RuntimeError("target exists: %s" % dst)
+
+
+def prune_empty(folder, stop):
+    d, stop = os.path.abspath(folder), os.path.abspath(stop)
+    while d.startswith(stop.rstrip(os.sep) + os.sep) and os.path.isdir(d) and not os.listdir(d):
+        os.rmdir(d)
+        d = os.path.dirname(d)
+
+
+# ---- selection ------------------------------------------------------------------------------
+def select_units(plan, tiers, only):
+    units = plan["units"]
+    if not only:
+        return [u for u in units if u["tier"] in tiers]
+    with open(only, newline="", encoding="utf-8") as fh:
+        rows = list(csv.reader(fh))
+    if not rows or "path" not in rows[0]:
+        sys.exit("--only: the CSV needs a header with a `path` column (use the scan's review.csv)")
+    pi = rows[0].index("path")
+    di = len(rows[0]) - 1 if rows[0][-1].lower().startswith("decision") else None
+    wanted = [r[pi] for r in rows[1:] if r and (di is None or r[di].strip().lower() == "sensitive")]
+    by_main = {u["files"][0]["path"]: u for u in units}
+    out = []
+    for p in wanted:
+        if p not in by_main:
+            sys.exit("--only: not a unit of this plan: %s" % p)
+        if by_main[p]["tier"] == "safe":
+            sys.exit("--only: refusing a `safe` unit: %s" % p)
+        out.append(by_main[p])
+    return out
+
+
+def preflight(unit, journal_live, refs):
+    """Problems make the whole run refuse (nothing is changed)."""
+    problems = []
+    by_src = {r["src"]: r for r in journal_live.values()}
+    for f in unit["files"] + unit["sidecars"]:
+        p = f["path"]
+        if in_photoslibrary(p):
+            problems.append("refusing a Photos library path: %s" % p)
+        for ref in refs:
+            if is_under(p, ref):
+                problems.append("file is inside a reference folder (never touched): %s" % p)
+        if p in by_src and os.path.exists(by_src[p]["dst"]) and not os.path.exists(p):
+            continue  # applied by an earlier run
+        if not os.path.exists(p):
+            problems.append("missing since the scan (stale plan): %s" % p)
+            continue
+        st = os.stat(p)
+        if st.st_size != f["size"] or st.st_mtime_ns != f["mtime_ns"]:
+            problems.append("size/mtime changed since the scan (stale plan): %s" % p)
+        elif sha256(p) != f["sha256"]:
+            problems.append("content changed since the scan (stale plan): %s" % p)
+    return problems
+
+
+# ---- purge ----------------------------------------------------------------------------------
+def purge(a):
+    if not a.journal:
+        sys.exit("--purge-quarantine needs --journal FILE")
+    journal = os.path.abspath(a.journal)
+    live = live_records(read_journal(journal))
+    cands, notes = [], []
+    for dst, r in sorted(live.items()):
+        if r.get("disposition") != "quarantine":
+            continue
+        root = r.get("quarantine_root")
+        if not root or not is_under(dst, root) or in_photoslibrary(dst):
+            notes.append("not inside the journal's quarantine folder, never deleted: %s" % dst)
+        elif not os.path.isfile(dst):
+            notes.append("already gone: %s" % dst)
+        elif sha256(dst) != r["sha256"]:
+            notes.append("changed since quarantine, never deleted: %s" % dst)
+        else:
+            cands.append(dst)
+    token = hashlib.sha256(("purge\n" + "\n".join("%s %s" % (d, live[d]["sha256"]) for d in cands)).encode(
+        "utf-8", "surrogateescape")).hexdigest()[:8]
+    print("quarantined files recorded in the journal and still intact: %d" % len(cands))
+    for d in cands:
+        print("  " + d)
+    for n in notes:
+        print("  note: " + n)
+    if not cands:
+        print("nothing to purge")
+        return 0
+    print("PERMANENT DELETION - this cannot be undone. Confirmation token: %s" % token)
+    if not a.yes:
+        print("Not deleted. To delete, re-run with --yes --confirm %s" % token)
+        return 2
+    given = a.confirm
+    if given is None and sys.stdin.isatty():
+        given = input("Type the token to confirm: ").strip()
+    if given != token:
+        print("REFUSED: missing or wrong confirmation token. Nothing was deleted.")
+        return 1
+    with open(journal, "a", encoding="utf-8") as jf:
+        for d in cands:
+            os.remove(d)
+            jf.write(json.dumps({"action": "purge", "dst": d, "sha256": live[d]["sha256"], "time": now()},
+                                ensure_ascii=False) + "\n")
+            jf.flush()
+            prune_empty(os.path.dirname(d), live[d]["quarantine_root"])
+    write_mapping(journal)
+    print("purged %d file(s); undo can no longer restore them" % len(cands))
+    return 0
+
+
+# ---- main -----------------------------------------------------------------------------------
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("plan", nargs="?")
+    ap.add_argument("--disposition", choices=("rename", "move", "quarantine"))
+    ap.add_argument("--tiers", default="sensitive")
+    ap.add_argument("--only")
+    ap.add_argument("--dest")
+    ap.add_argument("--reference", action="append", default=[])
+    ap.add_argument("--journal")
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--purge-quarantine", action="store_true")
+    ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--confirm")
+    a = ap.parse_args(argv)
+    if a.purge_quarantine:
+        return purge(a)
+    if not a.plan or not a.disposition:
+        ap.error("plan and --disposition are required (ask the user which disposition to use)")
+    if a.apply and a.dry_run:
+        ap.error("--apply and --dry-run are mutually exclusive")
+    tiers = [t.strip() for t in a.tiers.split(",") if t.strip()]
+    if not tiers or any(t not in TIERS for t in tiers):
+        ap.error("--tiers accepts only: sensitive, review")
+    refs = [os.path.abspath(r) for r in a.reference]
+    dest = os.path.abspath(a.dest) if a.dest else None
+    if a.disposition in ("move", "quarantine"):
+        if not dest:
+            ap.error("--dest is required for move and quarantine")
+        ml.refuse_if_photos_library(a.dest, dest, what="--dest")
+        if any(is_under(dest, r) for r in refs):
+            sys.exit("refusing --dest inside a Photos library or a reference folder: %s" % dest)
+
+    plan_path = os.path.abspath(a.plan)
+    with open(plan_path, encoding="utf-8") as fh:
+        plan = json.load(fh)
+    if plan.get("tool") != "media-sensitive" or plan.get("schema") != 1:
+        sys.exit("not a media-sensitive plan.json (schema 1)")
+    refs += [os.path.abspath(r) for r in plan.get("settings", {}).get("references", [])]
+    journal = os.path.abspath(a.journal) if a.journal else os.path.join(os.path.dirname(plan_path), "journal.jsonl")
+    live = live_records(read_journal(journal))
+    for r in live.values():
+        ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")
+    units = select_units(plan, tiers, a.only)
+
+    problems = []
+    for u in units:
+        problems += preflight(u, live, refs)
+    if problems:
+        print("REFUSED - nothing was changed. Re-run scan.py if the plan is stale:\n  " + "\n  ".join(problems[:30]))
+        if len(problems) > 30:
+            print("  ... and %d more" % (len(problems) - 30))
+        return 1
+
+    refused, todo, claimed = [], [], {}
+    for u in units:
+        try:
+            pairs = plan_targets(u, a.disposition, dest)
+        except ValueError as e:
+            refused.append((u, str(e)))
+            continue
+        # skip files already marked / already in place, and files moved by an earlier run
+        pairs = [(f, d) for f, d in pairs if f["path"] != d and os.path.exists(f["path"])]
+        keys = [d.casefold() for _, d in pairs]
+        why = "two members of the unit map to the same target" if len(set(keys)) != len(keys) else None
+        for (f, d), k in zip(pairs, keys):
+            if os.path.lexists(d):
+                why = "target already exists: %s" % d
+            elif k in claimed:
+                why = "target also wanted by another unit (%s): %s" % (claimed[k], d)
+        if why:
+            refused.append((u, why))
+        elif pairs:
+            for k in keys:
+                claimed[k] = u["files"][0]["path"]
+            todo.append((u, pairs))
+
+    quarantine_root = os.path.join(dest, FOLDER, QUARANTINE) if a.disposition == "quarantine" else None
+    n_units = n_files = 0
+    jf = open(journal, "a", encoding="utf-8") if a.apply else None
+    try:
+        for u, pairs in todo:
+            if not a.apply:
+                for f, d in pairs:
+                    print("[dry-run] %s %s -> %s" % (a.disposition, f["path"], d))
+                n_units += 1
+                n_files += len(pairs)
+                continue
+            done = []
+            try:
+                for f, d in pairs:
+                    move_file(f["path"], d, f["sha256"])
+                    done.append((f, d))
+            except Exception as e:  # noqa: BLE001 - roll the unit back
+                for f, d in reversed(done):
+                    move_file(d, f["path"], f["sha256"])
+                refused.append((u, "failed and rolled back: %s" % e))
+                continue
+            for f, d in done:
+                rec = {"action": "apply", "disposition": a.disposition, "unit": u["id"], "role": f["role"],
+                       "src": f["path"], "dst": d, "sha256": f["sha256"], "size": f["size"], "time": now()}
+                if dest:
+                    rec["dest_root"] = os.path.join(dest, FOLDER)
+                if quarantine_root:
+                    rec["quarantine_root"] = quarantine_root
+                jf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            jf.flush()
+            n_units += 1
+            n_files += len(done)
+    finally:
+        if jf:
+            jf.close()
+    if a.apply:
+        write_mapping(journal)
+    print("%s: %d unit(s), %d file(s), disposition=%s" % ("applied" if a.apply else "would apply (dry run; add --apply)",
+                                                           n_units, n_files, a.disposition))
+    if a.apply:
+        print("journal: %s  (undo: python3 -I undo.py %s)" % (journal, journal))
+    if refused:
+        print("REFUSED %d unit(s):" % len(refused))
+        for u, why in refused:
+            print("  %s: %s" % (u["files"][0]["path"], why))
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

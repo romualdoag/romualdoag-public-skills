@@ -1,0 +1,55 @@
+name: tests
+
+on:
+  push:
+    branches: [main, "wip/**"]
+  pull_request:
+    branches: [main, "wip/**"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: ${{ matrix.image }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    container:
+      image: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: debian:stable
+          - image: ubuntu:latest
+          - image: fedora:latest
+          - image: archlinux:latest
+          - image: alpine:latest
+          # openSUSE's ffmpeg lacks codecs without the Packman repo, a manual step the doctor
+          # refuses to run by design; that job asserts the refusal instead of the install.
+          - image: opensuse/tumbleweed
+            expect_refusal: "1"
+    env:
+      CI_EXPECT_DOCTOR_REFUSAL: ${{ matrix.expect_refusal || '0' }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Bootstrap (bash + git only)
+        shell: sh
+        run: sh tests/ci/bootstrap.sh
+      - name: Doctor --install --yes --all, plugin tests, repo checks
+        shell: bash
+        run: bash tests/ci/run.sh
+
+  macos:
+    name: macos-latest
+    runs-on: macos-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Doctor --install --yes --all, plugin tests, repo checks
+        run: bash tests/ci/run.sh
