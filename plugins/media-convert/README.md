@@ -24,3 +24,13 @@ AC-3 vira AAC; entrelaçado é mantido (`--deinterlace bwdif` é opcional); avis
 
 Testes: `python3 -I plugins/media-convert/tests/run_tests.py` (somente arquivos sintéticos).
 Especificação: [SPEC.md](SPEC.md).
+
+## Instalação
+
+Pelo instalador do repositório: `./install.sh --agent all --skill media-convert`
+ou, no Claude Code:
+```
+/plugin marketplace add romualdoag/romualdoag-public-skills
+/plugin install media-convert --marketplace romualdoag/romualdoag-public-skills
+```
+Detalhes por cliente: [README principal](../../README.md#instalação).

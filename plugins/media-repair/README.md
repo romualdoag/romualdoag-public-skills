@@ -73,7 +73,7 @@ cd romualdoag-public-skills && ./install.sh --agent all --skill media-repair
 ou, no Claude Code, como plugin:
 ```
 /plugin marketplace add romualdoag/romualdoag-public-skills
-/plugin install media-repair@romualdoag-public-skills
+/plugin install media-repair --marketplace romualdoag/romualdoag-public-skills
 ```
 Detalhes por cliente: [README principal](../../README.md#instalação).
 

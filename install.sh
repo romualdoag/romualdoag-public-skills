@@ -8,12 +8,15 @@
 #   ./install.sh                               # list skills and detected clients
 #   ./install.sh --agent codex                 # all skills -> Codex
 #   ./install.sh --agent all --skill media-repair
-#   ./install.sh --dir /path/to/skills         # any other client (e.g. Muse)
+#   ./install.sh --dir /path/to/skills         # any other client; --dir is then the ONLY target
 #   ./install.sh --agent opencode --link       # symlink instead of copy (git pull updates it)
 #   ./install.sh --agent hermes --project      # project-level folder (current dir) when supported
 #   ./install.sh --agent claude --uninstall
 # Options: --force (replace an existing copy; the old one goes to ~/.local/share/romualdoag-public-skills/backups/)
-#          --dry-run (print what would happen)
+#          --dry-run (print what would happen; every line is prefixed "[dry-run]", nothing is written)
+# --uninstall MOVES the installed copy to that backup folder (nothing is deleted);
+#          to purge for good, delete the backup folder yourself afterwards.
+# --agent X --dir D installs ONLY into D (X is only validated). Exit codes: 0 ok, 2 bad usage.
 
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,14 +27,14 @@ target_dir() {
   case "$agent:$scope" in
     claude:user)    echo "$HOME/.claude/skills" ;;
     claude:project) echo "$PWD/.claude/skills" ;;
-    codex:user)     echo "$HOME/.agents/skills" ;;          # Codex (current docs); legacy: ~/.codex/skills
+    codex:user)     echo "$HOME/.agents/skills" ;;          # same folder as "agents"; legacy ~/.codex/skills is NOT used
     codex:project)  echo "$PWD/.agents/skills" ;;
     agents:user)    echo "$HOME/.agents/skills" ;;          # shared .agents convention (Codex, opencode, others)
     agents:project) echo "$PWD/.agents/skills" ;;
     opencode:user)  echo "${XDG_CONFIG_HOME:-$HOME/.config}/opencode/skills" ;;
     opencode:project) echo "$PWD/.opencode/skills" ;;
     hermes:user)    echo "${HERMES_HOME:-$HOME/.hermes}/skills" ;;
-    hermes:project) echo "" ;;
+    hermes:project) echo "$PWD/.hermes/skills" ;;  # only read after `hermes skills trust`
     gemini:user)    echo "$HOME/.gemini/skills" ;;
     gemini:project) echo "$PWD/.gemini/skills" ;;
     *) echo "" ;;
@@ -42,7 +45,7 @@ KNOWN="claude codex opencode hermes gemini agents"
 detect() {  # client seems installed?
   case "$1" in
     claude)   command -v claude >/dev/null 2>&1 || [ -d "$HOME/.claude" ] ;;
-    codex)    command -v codex >/dev/null 2>&1 || [ -d "$HOME/.codex" ] ;;
+    codex)    command -v codex >/dev/null 2>&1 || [ -d "$HOME/.agents" ] ;;
     opencode) command -v opencode >/dev/null 2>&1 || [ -d "${XDG_CONFIG_HOME:-$HOME/.config}/opencode" ] ;;
     hermes)   command -v hermes >/dev/null 2>&1 || [ -d "${HERMES_HOME:-$HOME/.hermes}" ] ;;
     gemini)   command -v gemini >/dev/null 2>&1 || [ -d "$HOME/.gemini" ] ;;
@@ -65,10 +68,22 @@ while [ $# -gt 0 ]; do
     --skill) shift; only="${1:?--skill needs a name}" ;;
     --link) link=1 ;; --force) force=1 ;; --dry-run) dry=1 ;;
     --uninstall) uninstall=1 ;; --project) scope="project" ;;
-    -h|--help) sed -n '2,20p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift
+done
+
+if [ -n "$only" ]; then
+  found=0
+  for s in "${skills[@]}"; do [ "$(basename "$s")" = "$only" ] && found=1; done
+  if [ $found -eq 0 ]; then
+    echo "unknown skill: $only (available: $(for s in "${skills[@]}"; do printf '%s ' "$(basename "$s")"; done))" >&2
+    exit 2
+  fi
+fi
+for a in ${agents[@]+"${agents[@]}"}; do
+  case " $KNOWN " in *" $a "*) ;; *) echo "unknown agent: $a (known: $KNOWN)" >&2; exit 2 ;; esac
 done
 
 if [ ${#agents[@]} -eq 0 ] && [ ${#dirs[@]} -eq 0 ]; then
@@ -83,22 +98,42 @@ if [ ${#agents[@]} -eq 0 ] && [ ${#dirs[@]} -eq 0 ]; then
   exit 0
 fi
 
-for a in "${agents[@]}"; do
-  d="$(target_dir "$a" "$scope")"
-  [ -n "$d" ] || { echo "no $scope-level skills folder known for '$a' (use --dir)" >&2; exit 2; }
-  dirs+=("$d")
-done
+# --dir given -> it is the ONLY target (agents were only validated above)
+if [ ${#dirs[@]} -eq 0 ]; then
+  for a in "${agents[@]}"; do
+    d="$(target_dir "$a" "$scope")"
+    [ -n "$d" ] || { echo "no $scope-level skills folder known for '$a' (use --dir)" >&2; exit 2; }
+    dirs+=("$d")
+  done
+fi
 
+DRY=""; [ $dry -eq 1 ] && DRY="[dry-run] "
 run() { if [ $dry -eq 1 ]; then echo "  [dry-run] $*"; else "$@"; fi; }
-# backups go OUTSIDE the skills folder, otherwise clients would load them as a duplicate skill
-BACKUPS="${XDG_DATA_HOME:-$HOME/.local/share}/romualdoag-public-skills/backups/$(date +%Y%m%d-%H%M%S)"
+# normalize a folder: absolute, no trailing slash, no "." / ".." / "//" (resolves symlinks when it exists)
+norm() {
+  local p="$1" out="" seg
+  case "$p" in "~") p="$HOME" ;; "~/"*) p="$HOME/${p#\~/}" ;; esac
+  case "$p" in /*) ;; *) p="$PWD/$p" ;; esac
+  if [ -d "$p" ]; then (cd -P "$p" && pwd); return; fi
+  local IFS=/
+  for seg in $p; do
+    case "$seg" in ""|.) ;; ..) out="${out%/*}" ;; *) out="$out/$seg" ;; esac
+  done
+  echo "${out:-/}"
+}
+# backups go OUTSIDE the skills folder, otherwise clients would load them as a duplicate skill.
+# One folder per run (timestamp + pid); a numeric suffix keeps repeated backups from ever colliding.
+BACKUP_ROOT="${XDG_DATA_HOME:-$HOME/.local/share}/romualdoag-public-skills/backups/$(date +%Y%m%d-%H%M%S)-$$"
 backup() {  # $1 = installed skill path
-  local to="$BACKUPS/$(echo "$(dirname "$1")" | tr '/' '_')"
-  run mkdir -p "$to"; run mv "$1" "$to/"; echo "         old copy -> $to/$(basename "$1")"
+  local flat to i=1
+  flat="$(dirname "$1" | tr '/' '_')"; to="$BACKUP_ROOT/$flat"
+  while [ -e "$to/$(basename "$1")" ] || [ -L "$to/$(basename "$1")" ]; do to="$BACKUP_ROOT/$flat.$i"; i=$((i + 1)); done
+  run mkdir -p "$to"; run mv "$1" "$to/"; echo "         ${DRY}old copy -> $to/$(basename "$1")"
 }
 # de-duplicate target folders (e.g. codex and agents share ~/.agents/skills)
 uniq_dirs=()
 for d in "${dirs[@]}"; do
+  d="$(norm "$d")"
   case " ${uniq_dirs[*]:-} " in *" $d "*) ;; *) uniq_dirs+=("$d") ;; esac
 done
 dirs=("${uniq_dirs[@]}")
@@ -110,18 +145,18 @@ for d in "${dirs[@]}"; do
     dest="$d/$name"
     if [ $uninstall -eq 1 ]; then
       if [ -L "$dest" ] || [ -d "$dest" ]; then
-        echo "removed  $dest"; backup "$dest"
+        echo "${DRY}removed  $dest"; backup "$dest"
       fi
       continue
     fi
     if [ -e "$dest" ] || [ -L "$dest" ]; then
-      if [ $force -eq 0 ]; then echo "exists   $dest  (use --force to replace; the old copy is backed up)"; continue; fi
+      if [ $force -eq 0 ]; then echo "${DRY}exists   $dest  (use --force to replace; the old copy is backed up)"; continue; fi
       backup "$dest"
     fi
     run mkdir -p "$d"
     if [ $link -eq 1 ]; then run ln -s "$s" "$dest"; else run cp -R "$s" "$dest"; fi
-    echo "$([ $dry -eq 1 ] && echo '[dry-run] ')installed $name -> $dest$([ $link -eq 1 ] && echo ' (symlink)')"
+    echo "${DRY}installed $name -> $dest$([ $link -eq 1 ] && echo ' (symlink)')"
     n=$((n + 1))
   done
 done
-[ $uninstall -eq 1 ] || echo "done: $n install(s). Restart the client so it rescans its skills folder."
+[ $uninstall -eq 1 ] || echo "${DRY}done: $n install(s). Restart the client so it rescans its skills folder."

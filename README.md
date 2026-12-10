@@ -17,8 +17,8 @@ CLI e qualquer cliente compatível com
 |---|---|---|
 | [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 0.1.0 - testes 17/17 |
 | [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 0.1.0 - testes 46/46 |
-| [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - nesta versão só o plano somente leitura, com regra e motivo por arquivo | 0.1.0 - scan (C02) |
-| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 0.1.0 (scan; apply/undo na S03) |
+| [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - plano somente leitura com regra e motivo por arquivo, depois `apply` (cópia verificada, nunca sobrescreve) e `undo` | 0.1.0 - scan, apply, undo |
+| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 0.2.0 - scan, apply, undo |
 
 ## Instalação
 
@@ -36,14 +36,22 @@ cd romualdoag-public-skills
 ./install.sh                          # lista skills e clientes detectados
 ./install.sh --agent all              # instala em todos os clientes detectados
 ./install.sh --agent codex --skill media-repair
-./install.sh --dir ~/caminho/skills   # qualquer outro cliente (Muse: unverified - ask user)
+./install.sh --dir ~/caminho/skills   # qualquer outro cliente; --dir é o ÚNICO destino (Muse: unverified - ask user)
+./install.sh --agent claude --dry-run # mostra tudo com prefixo [dry-run], sem escrever nada
 ./install.sh --agent opencode --link  # symlink: `git pull` já atualiza
 ```
 Não baixa nem executa nada: só copia (ou cria symlink de) pastas. Nunca
 sobrescreve sem `--force`, e mesmo assim guarda a versão anterior em
 `~/.local/share/romualdoag-public-skills/backups/` (fora da pasta de skills,
 para o cliente não carregar duplicada). `--project` instala no projeto atual,
-`--uninstall` remove, `--dry-run` mostra o que faria.
+`--uninstall` **move** a cópia instalada para a mesma pasta de backup (nada é
+apagado; para descartar de vez, apague você mesmo essa pasta de backup).
+`--dry-run` mostra o que faria, com prefixo `[dry-run]`, sem escrever nada.
+`--agent X --dir D` instala **só** em `D` (o agente só é validado). Skill
+inexistente em `--skill` termina com erro (código 2). Pastas `--dir` são
+normalizadas (`/x`, `/x/` e `/x/./` são a mesma). Cada backup vai para uma
+pasta própria (data, hora e PID, com sufixo numérico se preciso), então nunca
+se sobrescrevem.
 
 ### Onde cada cliente procura
 
@@ -58,15 +66,20 @@ instalado na sua pasta real.
 | OpenAI Codex | `codex` | `~/.agents/skills/` | [learn.chatgpt.com/docs/build-skills](https://learn.chatgpt.com/docs/build-skills) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent codex && find $T -name SKILL.md` | verificado: 4 SKILL.md |
 | opencode | `opencode` | `~/.config/opencode/skills/` | [opencode.ai/docs/skills](https://opencode.ai/docs/skills) | `T=$(mktemp -d) && env -u XDG_CONFIG_HOME HOME=$T ./install.sh --agent opencode && find $T -name SKILL.md` | verificado: 4 SKILL.md |
 | Hermes Agent | `hermes` | `~/.hermes/skills/` | [hermesagent.com/docs/user-guide/features/skills](https://hermesagent.com/docs/user-guide/features/skills) | `T=$(mktemp -d) && env -u HERMES_HOME HOME=$T ./install.sh --agent hermes && find $T -name SKILL.md` | verificado: 4 SKILL.md; `$HERMES_HOME` unverified |
-| Gemini CLI | `gemini` | `~/.gemini/skills/` | [geminicli.com/docs/cli/skills](https://geminicli.com/docs/cli/skills/) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent gemini && find $T -name SKILL.md` | verificado: 4 SKILL.md |
+| Gemini CLI (cópia verificada; carga pelo cliente unverified até X02) | `gemini` | `~/.gemini/skills/` | [geminicli.com/docs/cli/skills](https://geminicli.com/docs/cli/skills/) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent gemini && find $T -name SKILL.md` | verificado: 4 SKILL.md |
 | Alias `.agents` (Codex, opencode, outros) | `agents` | `~/.agents/skills/` | [Codex](https://learn.chatgpt.com/docs/build-skills) e [opencode](https://opencode.ai/docs/skills) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent agents && find $T -name SKILL.md` | verificado: 4 SKILL.md |
 | Muse | `--dir PATH` | desconhecido | nenhuma fonte oficial encontrada | - | unverified - ask user |
+| Cursor | `--dir PATH` | `~/.cursor/skills/` (projeto: `.cursor/skills/`) | a conferir na documentação do cliente | `./install.sh --dir ~/.cursor/skills --dry-run` | só `--dir`; carga pelo cliente não testada |
+| VS Code Copilot | `--dir PATH` | `~/.copilot/skills/` (projeto: `.github/skills/`) | a conferir na documentação do cliente | `./install.sh --dir ~/.copilot/skills --dry-run` | só `--dir`; carga pelo cliente não testada |
 | Qualquer outro cliente | `--dir PATH` | a pasta de skills do cliente | - | `./install.sh --dir "$(mktemp -d)"` | instalador copia; cliente não testado |
 
 Pastas de projeto (`--project`) só valem onde a fonte oficial confirma:
 Claude Code `.claude/skills/`, Codex `.agents/skills/`, opencode `.opencode/skills/`,
-Gemini `.gemini/skills/`. Hermes lê `<projeto>/.hermes/skills/` só depois de
-`hermes skills trust`, e o instalador não cobre isso.
+Gemini `.gemini/skills/`, Hermes `.hermes/skills/` (o Hermes só a lê depois de
+`hermes skills trust`; o instalador não faz isso por você).
+
+Codex e `agents` usam a **mesma** pasta (`~/.agents/skills/`), então
+`--agent all` instala uma vez só; o caminho legado `~/.codex/skills/` não é usado.
 
 Reinicie o cliente depois de instalar.
 
@@ -77,15 +90,17 @@ cita) e a variável `$HERMES_HOME` (a página consultada não a menciona).
 
 ```
 /plugin marketplace add romualdoag/romualdoag-public-skills
-/plugin install media-repair@romualdoag-public-skills
+/plugin install media-repair --marketplace romualdoag/romualdoag-public-skills
 ```
 
 ### Outras opções
 
-- **Manual:** `cp -R plugins/<plugin>/skills/<skill> <pasta-de-skills-do-cliente>/`
+- **Manual:** `cp -R plugins/<plugin>/skills/<skill> <pasta-de-skills-do-cliente>/`. Atenção: se a pasta
+  da skill já existir, o `cp -R` mescla/aninha em silêncio e mistura versões; prefira `./install.sh --force`
+  (guarda a cópia antiga em backup).
 - **[`npx skills`](https://github.com/vercel-labs/skills)** (instalador da
   comunidade para dezenas de clientes): `npx skills add romualdoag/romualdoag-public-skills`.
-  *unverified: não executado nem testado com este repositório*; executa código de terceiros do npm.
+  *unverified: não executado nem testado com este repositório (continua assim até um teste funcional, card X02)*; executa código de terceiros do npm.
 
 ## Princípios de todas as skills deste repositório
 
