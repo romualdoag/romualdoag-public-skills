@@ -500,12 +500,14 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
 
     # ---- in-file times (camera clock / device clock)
     fn_local = date_from_filename(media_path)  # without tz conversion
-    # a Google-shaped name is UTC and was derived FROM the QuickTime raw time: never evidence
-    # that the device wrote local time, and not an independent vote either
-    google_name = bool(fn_local and fn_local[3] == GOOGLE_NAME_NOTE)
-    device_local = bool(r_qt and fn_local and fn_local[1] and not google_name
+    # a UTC-pattern name (Google download, Pixel PXL_, Unix timestamp) holds UTC: when the
+    # QuickTime raw time equals it, the device wrote UTC (as the spec says) and the name was
+    # derived from that same clock - never evidence that the device wrote local time, and not
+    # an independent vote either. Only a local-time camera pattern can prove "device local".
+    utc_name = bool(fn_local and fn_local[1] and "UTC" in fn_local[3])
+    device_local = bool(r_qt and fn_local and fn_local[1] and not utc_name
                         and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
-    name_from_qt = bool(r_qt and google_name and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
+    name_from_qt = bool(r_qt and utc_name and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
     qt_val = None
     if r_qt:
         if device_local:

@@ -539,6 +539,34 @@ def wa_anchor_tests(w):
     return r
 
 
+def utc_name_tests(w):
+    """O11: Unix-timestamp and Pixel names are UTC; a QuickTime raw time equal to them is UTC too."""
+    r = {}
+    lib, dest = f"{w}/ulib", f"{w}/udest"
+    fx = {"u/RPReplay_Final1700000000.mp4": "2023:11:14 22:13:20",  # raw == Unix name (UTC)
+          "u/1700100000.mp4": "2023:11:16 02:00:00",
+          "p/PXL_20230812_005706479.mp4": "2023:08:12 00:57:06"}  # raw == Pixel name (UTC)
+    for n, t in fx.items():
+        vid(f"{lib}/{n}"); exif(f"{lib}/{n}", f"-QuickTime:CreateDate={t}")
+    plan, _ = run_scan(lib, dest, f"{w}/uplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+
+    def utc_ok(k, want):
+        d = dates[k]
+        fn = next(c for c in d["candidates"] if c["source"] == "filename")
+        return (ops[k] == want and d["status"] == "ok" and not d["flags"]
+                and not any("device wrote local" in c["source"] for c in d["candidates"])
+                and fn.get("dependent") is True and fn["origin"] == "device-utc")
+    r["O11 RPReplay Unix name == QuickTime raw -> UTC->local, ok, one vote"] = utc_ok(
+        "u/RPReplay_Final1700000000.mp4", "2023/2023-11-14_191320.mp4")
+    r["O11 bare Unix name == QuickTime raw -> UTC->local, ok"] = utc_ok(
+        "u/1700100000.mp4", "2023/2023-11-15_230000.mp4")
+    r["O11 PXL video name == QuickTime raw -> UTC->local, ok"] = utc_ok(
+        "p/PXL_20230812_005706479.mp4", "2023/2023-08-11_215706.mp4")
+    return r
+
+
 def grouping_tests(w):
     """O06: a unit is one capture (references/grouping.md), not one file stem.
     Each fixture is built so that only the rule under test can separate/join it."""
@@ -876,6 +904,7 @@ def main():
     loops.update(grouping_tests(w))
     loops.update(wa_tests(w))
     loops.update(wa_anchor_tests(w))
+    loops.update(utc_name_tests(w))
     loops.update(consensus_unit_tests())
     loops.update(consensus_tests(w))
     for name, ok in loops.items():

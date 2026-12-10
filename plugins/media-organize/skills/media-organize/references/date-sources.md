@@ -12,7 +12,7 @@ GPS-derived offset, else `--tz` (IANA zone, DST-aware via `zoneinfo`) - see
 | 3 | EXIF | `DateTimeOriginal` + `SubSecTimeOriginal` (+`OffsetTimeOriginal`) | local | high |
 | 4 | Apple QuickTime | `Keys:CreationDate` (`com.apple.quicktime.creationdate`) | local + offset | high |
 | 5 | Embedded CreateDate | `ExifIFD:CreateDate`, `XMP-xmp:CreateDate` (stills) | local | medium |
-| 6 | QuickTime CreateDate | `QuickTime:CreateDate` (videos) | UTC by spec -> local (file offset > `--tz`); **local** when it equals a *camera* (non-Google) filename time (many Android phones) | medium |
+| 6 | QuickTime CreateDate | `QuickTime:CreateDate` (videos) | UTC by spec -> local (file offset > `--tz`); **local** when it equals a *local-time* camera filename time (many Android phones) - never a UTC pattern (Google, Pixel, Unix) | medium |
 | 7 | Filename | see below | per pattern | medium/low |
 | 7b | GPS | `GPSDateStamp`+`GPSTimeStamp` | UTC -> local (file offset > `--tz`) | medium |
 | 8 | Folder | Apple "Moments" `Lisboa, 3 de junho de 2015`, `May 9, 2013` | date only | low |
@@ -37,6 +37,15 @@ end/`(n)` after (not after a letter+`_` such as `IMG_`). A Google-shaped name is
 is never evidence that "the device wrote local time" in the QuickTime CreateDate (the name was
 derived from that very value), and is not a separate consensus vote when the QuickTime raw time
 equals it (same origin = one vote); an XMP/Takeout date therefore wins over them.
+
+The same holds for **every UTC pattern** (Google download, Pixel `PXL_`, Unix timestamp):
+when the QuickTime raw time equals the name read as UTC, the device wrote UTC (as the
+QuickTime spec says) and the name came from that clock. The raw value is converted
+UTC -> local like any QuickTime time, the name is compared with it **after** the same
+conversion, and it joins the `device-utc` origin as a dependent copy (one vote).
+"Device wrote local time" needs a local-time pattern (`VID_YYYYMMDD_hhmmss`, Dropbox...).
+Before O11 an `RPReplay_Final<unix>` or `PXL_` video whose raw time equalled its name was read
+as device-local, shifted by the zone offset and sent to tz review.
 
 Digits are anchored, so `IMG_1234`, `DSC_12345678` are not dates.
 
