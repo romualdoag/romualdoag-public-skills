@@ -27,6 +27,12 @@ date that is wrong by days or years.
    mismatch would split true pairs or join false ones). Sentinels/bad dates
    are ignored. XMP sidecars are not used here (they are user-adjusted and are
    assigned only after units exist).
+   Two files are compared **like with like**: Takeout json vs Takeout json when
+   both have one (both UTC - `--tz` and travel do not matter), else camera clock
+   vs camera clock (DTO / `Keys:CreationDate`), else the camera clock vs the
+   Takeout time converted with `--tz`. (A HEIC shot abroad carries the local
+   clock there; its MP4 often has only the json: comparing those two would
+   split a true pair by the travel offset.)
 3. **Live ID** = Apple `ContentIdentifier` (still: MakerNotes; video:
    `Keys:ContentIdentifier`) or `MediaGroupUUID`.
 

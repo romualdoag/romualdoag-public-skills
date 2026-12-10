@@ -175,40 +175,47 @@ def collect(files):
     return dirs, others
 
 
-def evidence_time(p, meta, takeout_utc, tz):
-    """Capture time written AT capture, for grouping only (never names, folders, XMP or
-    QuickTime CreateDate, whose UTC/local meaning depends on the device)."""
+def evidence_times(p, meta, takeout_utc, tz):
+    """Capture times written AT capture, for grouping only (never names, folders, XMP or
+    QuickTime CreateDate, whose UTC/local meaning depends on the device).
+    {"local": camera wall clock, "utc": own Takeout time, "mixed": local, else Takeout
+    converted with --tz} - any of them None when unknown."""
     m = meta.get(os.path.abspath(p), {})
     vals = [ml.tag(m, "ExifIFD:DateTimeOriginal", "DateTimeOriginal"),
             ml.tag(m, "Keys:CreationDate", "QuickTime:CreationDate", "ItemList:CreationDate")]
     if ext_of(p) not in ml.VIDEO_EXT:
         vals.append(ml.tag(m, "ExifIFD:CreateDate", "XMP-xmp:CreateDate", "XMP-photoshop:DateCreated"))
+    local = None
     for v in vals:
         r = ml.parse_dt(v)
         if r and not ml.is_bad_date(r[0]):
-            return r[0]
-    if takeout_utc:
-        d = ml.utc_to_local(takeout_utc, tz)
-        if not ml.is_bad_date(d):
-            return d
-    return None
+            local = r[0]
+            break
+    utc = takeout_utc if takeout_utc and not ml.is_bad_date(takeout_utc) else None
+    return {"local": local, "utc": utc,
+            "mixed": local or (ml.utc_to_local(utc, tz) if utc else None)}
 
 
 def _delta(a, b):
-    return abs((a["t"] - b["t"]).total_seconds())
+    """Seconds between two files' capture times, comparing like with like: Takeout vs
+    Takeout (both UTC: --tz and travel do not matter), else camera clock vs camera clock,
+    else mixed. None when either side has no capture time."""
+    for k in ("utc", "local", "mixed"):
+        if a["t"][k] is not None and b["t"][k] is not None:
+            return abs((a["t"][k] - b["t"][k]).total_seconds())
+    return None
 
 
 def _agree(a, b, tol):
-    return a["t"] is not None and b["t"] is not None and _delta(a, b) <= tol
+    d = _delta(a, b)
+    return d is not None and d <= tol
 
 
 def _contradict(a, b, tol, tz_ok=False):
     """Both times known and incompatible. tz_ok: a whole quarter-hour offset <= 14 h is a
     UTC/local mix-up, not a different capture."""
-    if a["t"] is None or b["t"] is None:
-        return False
     d = _delta(a, b)
-    if d <= tol:
+    if d is None or d <= tol:
         return False
     return not (tz_ok and d <= 14 * 3600 + tol and abs(d - round(d / 900) * 900) <= tol)
 
@@ -319,7 +326,7 @@ def build_units(dirs, meta, tz):
         amb_json = claim_takeout_jsons(atoms, list(side))
         for a in atoms:
             tko = ml.read_takeout_time(os.path.join(d, a["takeout_name"])) if a["takeout_name"] else None
-            a["t"] = evidence_time(a["path"], meta, tko, tz)
+            a["t"] = evidence_times(a["path"], meta, tko, tz)
         # 1. originals pair among themselves (edited variants kept apart)
         dir_units = [{"atoms": c, "edited": []} for c in pair_atoms([a for a in atoms if not a["edited"]])]
         # 2. an edited variant joins the ONE unit holding its original (E3 Apple, E4 copies)

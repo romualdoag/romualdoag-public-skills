@@ -65,6 +65,17 @@ def apple_still(path, cid, dto=None, color="red"):
     assert got == cid, f"fixture: ContentIdentifier not written to {path} ({got!r})"
 
 
+def raw_file(path, dto):
+    """Synthetic RAW: a TIFF (DNG is TIFF-based) named .DNG with DateTimeOriginal."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tif = path + ".tmp.tif"
+    sh(FF + ["-f", "lavfi", "-i", "color=gray:size=64x48", "-frames:v", "1", tif])
+    os.replace(tif, path)
+    exif(path, f"-DateTimeOriginal={dto}")
+    got = sh(["exiftool", "-s3", "-DateTimeOriginal", path]).stdout.strip()
+    assert got == dto, f"fixture: DateTimeOriginal not written to {path} ({got!r})"
+
+
 def live_video(path, cid=None, created=None):
     """Synthetic Live Photo motion part: Keys:ContentIdentifier + Keys:CreationDate (local+offset)."""
     vid(path)
@@ -295,6 +306,17 @@ def grouping_tests(w):
         (vid if name.endswith(".mp4") else jpg)(f"{lib}/t/{name}")
         with open(f"{lib}/t/{name}.supplemental-metadata.json", "w") as f:
             json.dump({"photoTakenTime": {"timestamp": str(ts)}}, f)
+    # Takeout Live pair shot abroad: still DTO = local clock there (UTC+1), MP4 has only its json.
+    # Same UTC instant; comparing DTO with json->--tz would see 4 h and split the pair
+    jpg(f"{lib}/t/IMG_6200.jpg"); exif(f"{lib}/t/IMG_6200.jpg", "-DateTimeOriginal=2017:07:14 03:40:00")
+    vid(f"{lib}/t/IMG_6200.mp4")
+    for name in ("IMG_6200.jpg", "IMG_6200.mp4"):
+        with open(f"{lib}/t/{name}.supplemental-metadata.json", "w") as f:
+            json.dump({"photoTakenTime": {"timestamp": "1500000000"}}, f)
+    # RAW + JPEG of one shutter (same second) -> 1 unit; RAW 1 year off the JPEG -> 2 units
+    for stem, raw_dto in (("IMG_8000", "2016:04:04 04:04:04"), ("IMG_8001", "2017:04:04 04:04:04")):
+        raw_file(f"{lib}/r/{stem}.DNG", raw_dto)
+        jpg(f"{lib}/r/{stem}.JPG"); exif(f"{lib}/r/{stem}.JPG", "-DateTimeOriginal=2016:04:04 04:04:04")
     # chaining: old stem grouping + Live-ID linking of ANOTHER stem merged these 5 files
     apple_still(f"{lib}/g/IMG_7000.JPG", "00000000-0000-0000-0000-00000000000E", "2018:06:06 06:06:06")
     live_video(f"{lib}/g/IMG_7000.MOV", "00000000-0000-0000-0000-00000000000E", "2018:06:06 06:06:06-03:00")
@@ -339,6 +361,15 @@ def grouping_tests(w):
         unit_of("t/IMG_6100.jpg") == ["t/IMG_6100.jpg", "t/IMG_6100.mp4"]
         and m.get("t/IMG_6100.jpg.supplemental-metadata.json") == "2014/2014-05-13_135320.jpg.json"
         and m.get("t/IMG_6100.mp4.supplemental-metadata.json") == "2014/2014-05-13_135320.mp4.json")
+    r["O06 Takeout Live pair abroad (json vs json, not DTO vs json) -> 1 unit"] = (
+        unit_of("t/IMG_6200.jpg") == ["t/IMG_6200.jpg", "t/IMG_6200.mp4"])
+    r["O06 RAW + JPEG same second -> 1 unit"] = (
+        unit_of("r/IMG_8000.JPG") == ["r/IMG_8000.DNG", "r/IMG_8000.JPG"]
+        and m.get("r/IMG_8000.DNG") == "2016/2016-04-04_040404_0001.dng"   # shares the second with
+        and m.get("r/IMG_8000.JPG") == "2016/2016-04-04_040404_0001.jpg")  # IMG_8001.JPG (_0002)
+    r["O06 RAW + JPEG 1 year apart -> 2 units"] = (
+        unit_of("r/IMG_8001.JPG") == ["r/IMG_8001.JPG"]
+        and m.get("r/IMG_8001.DNG") == "2017/2017-04-04_040404.dng")
     gunits = sorted(u for u in units if u[0].startswith("g/"))
     r["O06 no Live-ID chaining (exact split, max 2 media per unit)"] = (
         max(len(u) for u in gunits) <= 2
