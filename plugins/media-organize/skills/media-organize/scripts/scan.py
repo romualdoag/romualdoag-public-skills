@@ -220,18 +220,11 @@ def _agree(a, b, tol):
 
 
 def video_duration_s(m):
-    """Video length in seconds from exiftool metadata. exiftool_json runs with
-    `-n`, so Duration is usually already a number of seconds; plain '3.2 s'
-    text is accepted too. None when unknown (never guessed)."""
-    v = ml.tag(m, "Duration")
-    if v is None:
-        return None
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        pass
-    mt = re.match(r"\s*(\d+(?:\.\d+)?)\s*s", str(v), re.I)
-    return float(mt.group(1)) if mt else None
+    """Video length in seconds from exiftool metadata, or None when unknown (never
+    guessed). Explicit group order + typed parse (X05): numeric `Info:Duration` on
+    newer exiftool and text `Matroska:Duration` ("00:00:08.021000000") on 13.25 give
+    the same value."""
+    return ml.tag(m, "Duration", kind="duration")
 
 
 def _contradict(a, b, tol, tz_ok=False):

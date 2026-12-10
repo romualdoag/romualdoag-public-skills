@@ -690,6 +690,88 @@ def ambiguous_takeout_tests(w):
     return r
 
 
+def x05_tag_tests():
+    """X05: medialib.tag() resolves bare names through an explicit group order with a
+    typed parse, so the same file gives identical values on exiftool 13.25 (text-only
+    `Matroska:Duration`) and 13.6x (also numeric `Info:Duration`). Fixture rows are
+    hand-written JSON modelled on a real `exiftool -j -G1 -n` capture (13.25, verified
+    during development: MKV `Matroska:Duration` text, `Track1:ImageWidth/Height`
+    numbers; MP4 `QuickTime:Duration` number, `Composite:Rotation`, zero-date
+    `QuickTime:CreateDate`). Fails on the previous medialib.py (no groups/kind, HMS
+    text unparsable: checked via a sabotage run against `git show HEAD:...`)."""
+    sys.path.insert(0, os.path.join(SCRIPTS))
+    import medialib as ml
+    import scan as org_scan
+    r = {}
+    # 13.25-style MKV row: duration ONLY as HMS text.
+    mkv1325 = {"SourceFile": "clip.mkv", "Matroska:Duration": "00:00:02.000000000",
+               "Track1:ImageWidth": 320, "Track1:ImageHeight": 240,
+               "Track1:TrackCreateDate": "2021:07:01 10:00:00"}
+    # 13.6x-style row for the same file: extra numeric key, different key order.
+    mkv136x = {"SourceFile": "clip.mkv", "ExifTool:ExifToolVersion": 13.61,
+               "Composite:ImageSize": "320x240", "Track1:ImageHeight": 240,
+               "Info:Duration": 2, "Track1:ImageWidth": 320,
+               "Matroska:Duration": "00:00:02.000000000",
+               "Track1:TrackCreateDate": "2021:07:01 10:00:00"}
+    # MP4 rows: zero-date QuickTime:CreateDate (sentinel, skipped), rotation.
+    mp41325 = {"SourceFile": "clip.mp4", "QuickTime:CreateDate": "0000:00:00 00:00:00",
+               "Keys:CreationDate": "2021:07:01 10:00:00+02:00",
+               "QuickTime:Duration": 2, "Track1:ImageWidth": 640,
+               "Track1:ImageHeight": 480, "Composite:Rotation": 90}
+    mp4136x = {"SourceFile": "clip.mp4", "Composite:Rotation": 90,
+               "Track1:ImageHeight": 480, "Info:Duration": 2.0,
+               "Keys:CreationDate": "2021:07:01 10:00:00+02:00",
+               "Track1:ImageWidth": 640, "QuickTime:Duration": 2,
+               "QuickTime:CreateDate": "0000:00:00 00:00:00",
+               "File:ImageWidth": 640, "Composite:ImageSize": "640x480"}
+    vals = lambda m: (ml.tag(m, "Duration", kind="duration"),
+                      ml.tag(m, "CreationDate", kind="datetime") or ml.tag(m, "TrackCreateDate", kind="datetime"),
+                      ml.tag(m, "ImageWidth", kind="num"),
+                      ml.tag(m, "ImageHeight", kind="num"),
+                      ml.tag(m, "Rotation", kind="num"))
+    r["X05 unit: Duration/CreateDate/ImageWidth/Height/Rotation identical 13.25 vs 13.6x"] = (
+        vals(mkv1325) == vals(mkv136x) == (2.0, (ml.parse_dt("2021:07:01 10:00:00")[0], None, ""), 320, 240, None)
+        and vals(mp41325) == vals(mp4136x)
+        == (2.0, (ml.parse_dt("2021:07:01 10:00:00+02:00")[0], 120, ""), 640, 480, 90))
+    rev = lambda m: dict(reversed(list(m.items())))
+    r["X05 unit: identical values under reversed key order"] = (
+        vals(rev(mkv1325)) == vals(mkv1325) and vals(rev(mkv136x)) == vals(mkv136x)
+        and vals(rev(mp41325)) == vals(mp41325) and vals(rev(mp4136x)) == vals(mp4136x))
+    r["X05 unit: group priority (Info over Matroska text)"] = (
+        ml.tag(mkv136x, "Duration") == 2 and ml.tag(mkv1325, "Duration") == "00:00:02.000000000"
+        and ml.tag(mkv136x, "Duration", groups=("Matroska",)) == "00:00:02.000000000")
+    r["X05 unit: zero-date sentinel skipped, Keys:CreationDate wins"] = (
+        ml.tag(mp41325, "CreationDate") == "2021:07:01 10:00:00+02:00")
+    r["X05 unit: Track* wildcard prefers Track1, sorted"] = (
+        ml.tag({"Track2:MediaCreateDate": "2021:07:02 10:00:00",
+                "Track1:MediaCreateDate": "2021:07:01 10:00:00"}, "MediaCreateDate")
+        == "2021:07:01 10:00:00")
+    r["X05 unit: scan.video_duration_s parses 13.25 HMS text"] = (
+        org_scan.video_duration_s(mkv1325) == 2.0 and org_scan.video_duration_s(mkv136x) == 2.0
+        and org_scan.video_duration_s({}) is None and org_scan.video_duration_s({"Info:Duration": 0}) is None)
+    r["X05 unit: parse_duration numbers, N s, HMS, rejects"] = (
+        ml.parse_duration(8.021) == 8.021 and ml.parse_duration("8.02 s") == 8.02
+        and ml.parse_duration("00:00:08.021000000") == 8.021 and ml.parse_duration("1:02:03") == 3723.0
+        and all(ml.parse_duration(v) is None for v in ("x", "", 0, -3, "00:00:00", None, True, float("nan"))))
+    r["X05 unit: kind num/str/datetime, unparsable falls through"] = (
+        ml.tag(mkv1325, "ImageWidth", kind="num") == 320
+        and ml.tag(mkv1325, "ImageWidth", kind="str") == "320"
+        and ml.tag(mkv1325, "TrackCreateDate", kind="datetime")[0].isoformat(sep=" ") == "2021-07-01 10:00:00"
+        and ml.tag({"Matroska:Duration": "junk", "Duration": "1.5"}, "Duration", kind="duration") == 1.5)
+    legacy = {"MakerNotes:ContentIdentifier": "LIVE-1", "DateTimeOriginal": "2020:05:06 07:08:09"}
+    r["X05 unit: legacy signature unchanged, exotic groups still found"] = (
+        ml.tag(legacy, "ExifIFD:DateTimeOriginal", "DateTimeOriginal") == "2020:05:06 07:08:09"
+        and ml.tag({"Foo:Make": "Bar"}, "Make") == "Bar"
+        and ml.tag(legacy, "ContentIdentifier") == "LIVE-1")
+    try:
+        ml.tag({}, "Duration", kind="bogus")
+        bad_kind = False
+    except ValueError:
+        bad_kind = True
+    r["X05 unit: unknown kind raises ValueError"] = bad_kind
+    return r
+
+
 def grouping_tests(w):
     """O06: a unit is one capture (references/grouping.md), not one file stem.
     Each fixture is built so that only the rule under test can separate/join it."""
@@ -1110,6 +1192,7 @@ def main():
     loops.update(ambiguous_takeout_tests(w))
     loops.update(consensus_unit_tests())
     loops.update(consensus_tests(w))
+    loops.update(x05_tag_tests())
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
