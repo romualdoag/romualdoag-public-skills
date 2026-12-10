@@ -79,7 +79,7 @@ DoD: moves non-keepers WITH sidecars and Live Photo partner to `QUARANTINE/<rela
 (default `_duplicados/` next to each root), never reference files, SHA-256 verified, journal +
 mapping.csv, refuses stale plans (size/mtime/sha) and `*.photoslibrary`, idempotent, undo restores.
 
-**D04 - synthetic test suite** - tier M - deps: D03 - status: todo
+**D04 - synthetic test suite** - tier M - deps: D03 - status: done (PR #27; 178 checks, 21 cases)
 files: `plugins/media-dedup/tests/run_tests.py`
 DoD: fixtures: exact copy, re-encode, resize, HEIC vs JPEG, EXIF-rotated, VP9 re-encode of video,
 time-shifted video, trimmed video (related only), burst pair (related only), crop, B&W, brightness,
