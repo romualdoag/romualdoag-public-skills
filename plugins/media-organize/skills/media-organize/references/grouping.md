@@ -1,0 +1,77 @@
+# Grouping: one unit = one capture
+
+`scan.py` renames every file of a **unit** to the same base name
+(`YYYY-MM-DD_HHMMSS`). A unit must therefore hold exactly one capture: the
+photo/video itself plus the files that are provably *the same moment* (Live
+Photo motion part, RAW of a JPEG, edited render) and the sidecars that describe
+them. Sharing a file name is NOT evidence: camera counters restart
+(`IMG_1234.HEIC` of one year + unrelated `IMG_1234.MP4` of another), screenshots
+(`IMG_1234.PNG`) reuse the counter of photos, and Takeout folders mix both.
+
+**Ambiguity -> separate units, never merge.** A file left alone is still
+organised by its own date; a file merged into the wrong unit silently takes a
+date that is wrong by days or years.
+
+## Building blocks
+
+1. **Atom** = one media file + the sidecars it owns. Grouping first reads the
+   metadata of every media file (exiftool, read-only), then pairs atoms. Atoms
+   are linked by typed edges; each atom has **at most one edge of each type**,
+   so units can never chain (max: RAW + still + Live video + edited renders).
+2. **Capture time for grouping** ("evidence time") - only sources written at
+   capture, never names or folders (two files with the same stem have the same
+   name-derived date by construction, so it proves nothing):
+   EXIF `DateTimeOriginal`, Apple `Keys:CreationDate`, embedded `CreateDate`
+   (stills), the file's **own** Takeout `photoTakenTime`. QuickTime
+   `CreateDate` is NOT used (UTC or local depending on the device: a `--tz`
+   mismatch would split true pairs or join false ones). Sentinels/bad dates
+   are ignored. XMP sidecars are not used here (they are user-adjusted and are
+   assigned only after units exist).
+3. **Live ID** = Apple `ContentIdentifier` (still: MakerNotes; video:
+   `Keys:ContentIdentifier`) or `MediaGroupUUID`.
+
+## Edges (positive evidence)
+
+| # | Edge | Joins when | Tolerance |
+|---|---|---|---|
+| E1 | **Live Photo** still (`jpg/jpeg/heic/heif`) <-> video (`mov/mp4`), same folder | (a) both have a Live ID, they are **equal**, and exactly these two files carry it in the folder (any stem); or (b) same stem, at most one side has a Live ID, and both evidence times agree | (a) times must not contradict: unknown on one side, <= 2 s, or a whole quarter-hour offset <= 14 h (+-2 s; UTC/local mix-up). (b) <= 2 s, no offset allowance |
+| E2 | **RAW + rendition** (`dng/cr2/...` <-> `jpg/jpeg/heic/heif/tif/tiff`) | same stem, both have an evidence time | <= 1 s (same shutter, same clock) |
+| E3 | **Apple edited render** `IMG_E1234.*` -> original `IMG_1234.*` of the same kind (still -> still, video -> video) | the name matches and the times do not contradict (unknown on one side is fine: Apple renders often lose EXIF) | <= 2 s |
+| E4 | **Edited copy** `<stem>-edited`, `-editado`, `-editada` (+ optional `(n)`) -> original `<stem>.*` of the same kind | the name matches AND the copy has its own evidence time that agrees (Takeout copies can be unrelated re-uploads; no time -> separate, review) | <= 2 s |
+
+Pairing is **mutual and unique**: an edge is accepted only if each side has
+exactly one candidate of that type. Two candidates (two videos with the same
+stem and time, two stills with one Live ID, a duplicate copy) -> no edge.
+A Live ID shared by more than two files, by two stills or by two videos links
+nothing. There is no transitive merge: edges link single files, never groups.
+
+Separate units, always:
+- same stem + different Live IDs;
+- same stem + evidence times beyond tolerance (or missing on either side, unless E1a/E3);
+- same stem + different media kinds without a Live ID / RAW relation
+  (HEIC/JPG + PNG screenshot, JPG + HEIC copy, MOV + MP4);
+- a candidate that is not unique.
+
+## Sidecars
+
+| Sidecar | Owner |
+|---|---|
+| Takeout json | exactly the file it names (`medialib.takeout_json_for`, own-name strategies only). A json claimed by several files: the one whose full name (with extension) it carries; otherwise nobody (reported as ambiguous). Every json keeps its own file's extension in the new name: `<final>.mp4.json`, `<final>_edit.jpg.json`. |
+| `name.ext.xmp` (osxphotos) | that file |
+| `<stem>.xmp`, `<stem>.aae`, Apple `IMG_O1234.aae` | all atoms with that stem; if they ended in ONE unit -> that unit; else the single still (image) among them; else nobody (reported as ambiguous, never guessed) |
+
+A sidecar that names no file is reported as `orphan sidecar` (as before).
+Nothing assigned is ever dropped: every scanned file appears exactly once in the
+plan (operation or `ignored` with a reason).
+
+## Unit date and names
+
+- Main file: non-RAW still, then RAW, then video (then path).
+- The unit date is resolved from the main file with the unit's XMP and the main
+  file's own Takeout json (falls back to a partner's json only inside a unit,
+  i.e. after the partner proved the same capture).
+- Members: `<final>.<ext>`; edited renders/copies: `<final>_edit.<ext>`; each
+  sidecar follows its owner (`<final>.xmp`, `<final>.jpg.xmp`, `<final>_edit.aae`).
+- `--min-age` holds back the whole final unit if any of its files is fresh.
+
+`media-sensitive` still groups by stem in its own `scan.py` (follow-up).

@@ -121,3 +121,14 @@ resets, dates older than the format allows (portrait full-HD video before
 timezone differences), and "uncorroborated" dates on re-encoded files.
 Two agreeing independent sources override a third (consensus). Full table:
 [references/date-sources.md](references/date-sources.md).
+
+## What travels together (one unit = one capture)
+
+A shared file name is NOT evidence: camera counters restart and screenshots
+reuse them. Files join one unit (and one new name) only with positive evidence:
+equal Live Photo ID still+video, or same stem with capture times <= 2 s apart;
+RAW + JPEG/HEIC of the same stem and second; edited variants (`IMG_E1234`,
+`-edited/-editado/-editada` with an agreeing time); sidecars that name the file.
+Every Takeout json stays with exactly the file it names. Ambiguous cases become
+separate units, and ambiguous sidecars are listed in `ignored` (attach by hand).
+Rules and tolerances: [references/grouping.md](references/grouping.md).

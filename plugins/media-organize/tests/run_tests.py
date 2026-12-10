@@ -8,6 +8,7 @@ runs scan.py, checks every planned name, then apply/undo in copy and move mode.
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -47,6 +48,35 @@ def xmp_sidecar(path, iso):
         f'<photoshop:DateCreated>{iso}</photoshop:DateCreated></rdf:Description></rdf:RDF></x:xmpmeta>')
 
 
+def apple_still(path, cid, dto=None, color="red"):
+    """Synthetic Live Photo still: a JPEG with a minimal Apple MakerNotes block holding
+    ContentIdentifier (tag 0x0011), the Live ID real HEIC/JPG stills carry."""
+    jpg(path, color)
+    raw = cid.encode() + b"\0"
+    mn = (b"Apple iOS\0\x00\x01MM" + struct.pack(">H", 1)
+          + struct.pack(">HHII", 0x0011, 2, len(raw), 32) + struct.pack(">I", 0) + raw)
+    mnf = path + ".mn.tmp"
+    with open(mnf, "wb") as f:
+        f.write(mn)
+    exif(path, "-Make=Apple", "-Model=iPhone", f"-MakerNotes<={mnf}",
+         *([f"-DateTimeOriginal={dto}"] if dto else []))
+    os.unlink(mnf)
+    got = sh(["exiftool", "-s3", "-ContentIdentifier", path]).stdout.strip()
+    assert got == cid, f"fixture: ContentIdentifier not written to {path} ({got!r})"
+
+
+def live_video(path, cid=None, created=None):
+    """Synthetic Live Photo motion part: Keys:ContentIdentifier + Keys:CreationDate (local+offset)."""
+    vid(path)
+    tags = ([f"-Keys:ContentIdentifier={cid}"] if cid else []) + \
+        ([f"-Keys:CreationDate={created}"] if created else [])
+    if tags:
+        exif(path, *tags)
+    if cid:
+        got = sh(["exiftool", "-s3", "-ContentIdentifier", path]).stdout.strip()
+        assert got == cid, f"fixture: ContentIdentifier not written to {path} ({got!r})"
+
+
 def build(lib):
     # 1-2: burst, same second, sub-seconds decide the order (named reversed on purpose)
     jpg(f"{lib}/cam/B.jpg", "blue"); exif(f"{lib}/cam/B.jpg", "-DateTimeOriginal=2020:01:02 10:00:00", "-SubSecTimeOriginal=50")
@@ -56,9 +86,9 @@ def build(lib):
     # 4: Apple Photos export - XMP sidecar wins over EXIF, sidecar travels
     jpg(f"{lib}/export/IMG_0001.JPG"); exif(f"{lib}/export/IMG_0001.JPG", "-DateTimeOriginal=2019:05:05 05:05:05")
     xmp_sidecar(f"{lib}/export/IMG_0001.xmp", "2019-05-06T07:08:09-03:00")
-    # 5: Live Photo by stem: still + MOV share one name
-    jpg(f"{lib}/live/IMG_0100.JPG"); exif(f"{lib}/live/IMG_0100.JPG", "-DateTimeOriginal=2021:03:04 12:00:00")
-    vid(f"{lib}/live/IMG_0100.MOV")
+    # 5: Live Photo: still + MOV with the same Live ID (O06: a shared stem alone is no evidence)
+    apple_still(f"{lib}/live/IMG_0100.JPG", "00000000-0000-0000-0000-000000000100", "2021:03:04 12:00:00")
+    live_video(f"{lib}/live/IMG_0100.MOV", "00000000-0000-0000-0000-000000000100", "2021:03:04 12:00:00-03:00")
     # 6: video with QuickTime CreateDate in UTC; Jan 2009 Sao Paulo had DST (-02:00)
     vid(f"{lib}/vid/GOPR0001.MP4"); exif(f"{lib}/vid/GOPR0001.MP4", "-QuickTime:CreateDate=2009:01:03 10:04:39")
     # 7: Google Photos download name is UTC
@@ -103,8 +133,9 @@ def nsfw_tests(w):
         jpg(path); exif(path, f"-DateTimeOriginal={when}")
 
     mk(f"{lib}/a/P1.nsfw.jpg", "2022:02:02 02:02:02")
-    mk(f"{lib}/a/IMG_0200.JPG", "2021:03:04 12:00:00")           # Live Photo: only the video is marked
-    vid(f"{lib}/a/IMG_0200.nsfw.MOV")
+    # Live Photo (same Live ID): only the video is marked
+    apple_still(f"{lib}/a/IMG_0200.JPG", "00000000-0000-0000-0000-000000000200", "2021:03:04 12:00:00")
+    live_video(f"{lib}/a/IMG_0200.nsfw.MOV", "00000000-0000-0000-0000-000000000200")
     xmp_sidecar(f"{lib}/a/IMG_0200.xmp", "2021-03-04T12:00:00")  # unmarked sidecar joins the unit
     jpg(f"{lib}/t/T1.nsfw.jpg")                                    # Takeout json named after the marked file
     json.dump({"photoTakenTime": {"timestamp": "1600000000"}}, open(f"{lib}/t/T1.nsfw.jpg.json", "w"))
@@ -229,6 +260,101 @@ def google_unit_tests():
     r["O05 unit: camera-local video still device-local"] = (
         any("device wrote local" in c["source"] for c in d["candidates"])
         and str(d["datetime"]) == "2014-06-12 10:15:30")
+    return r
+
+
+def grouping_tests(w):
+    """O06: a unit is one capture (references/grouping.md), not one file stem.
+    Each fixture is built so that only the rule under test can separate/join it."""
+    r = {}
+    lib, dest = f"{w}/glib", f"{w}/gdest"
+    # same stem, times 1 s apart (the time rule alone would join) but DIFFERENT Live IDs
+    apple_still(f"{lib}/a/IMG_1000.JPG", "00000000-0000-0000-0000-00000000000A", "2022:05:05 10:00:00")
+    live_video(f"{lib}/a/IMG_1000.MP4", "00000000-0000-0000-0000-00000000000B", "2022:05:05 10:00:01-03:00")
+    # same stem and SAME Live ID, but 3 years apart (only time separates them)
+    apple_still(f"{lib}/b/IMG_2000.JPG", "00000000-0000-0000-0000-00000000000C", "2019:01:01 08:00:00")
+    live_video(f"{lib}/b/IMG_2000.MOV", "00000000-0000-0000-0000-00000000000C", "2022:01:01 08:00:00-03:00")
+    # JPG + PNG screenshot, same stem and even the same time (only the media kind separates)
+    jpg(f"{lib}/c/IMG_3000.JPG"); exif(f"{lib}/c/IMG_3000.JPG", "-DateTimeOriginal=2021:07:07 07:07:07")
+    jpg(f"{lib}/c/IMG_3000.PNG"); exif(f"{lib}/c/IMG_3000.PNG", "-DateTimeOriginal=2021:07:07 07:07:07")
+    # true Live pair
+    apple_still(f"{lib}/d/IMG_4000.JPG", "00000000-0000-0000-0000-00000000000D", "2021:08:08 08:08:08")
+    live_video(f"{lib}/d/IMG_4000.MOV", "00000000-0000-0000-0000-00000000000D", "2021:08:08 08:08:08-03:00")
+    # edited copy: agreeing capture time (different file time) joins; contradicting one does not
+    jpg(f"{lib}/e/IMG_5000.jpg"); exif(f"{lib}/e/IMG_5000.jpg", "-DateTimeOriginal=2020:02:02 02:02:02")
+    jpg(f"{lib}/e/IMG_5000-edited.jpg", "yellow")
+    exif(f"{lib}/e/IMG_5000-edited.jpg", "-DateTimeOriginal=2020:02:02 02:02:02")
+    os.utime(f"{lib}/e/IMG_5000-edited.jpg", (1_600_000_000, 1_600_000_000))
+    jpg(f"{lib}/e/IMG_5001.jpg"); exif(f"{lib}/e/IMG_5001.jpg", "-DateTimeOriginal=2020:03:03 03:03:03")
+    jpg(f"{lib}/e/IMG_5001-editada.jpg", "yellow")
+    exif(f"{lib}/e/IMG_5001-editada.jpg", "-DateTimeOriginal=2021:03:03 03:03:03")
+    # Takeout: same stem, each file with its OWN json 3 years apart -> 2 units, 0 orphan json;
+    # Takeout Live pair without Live IDs but equal json times -> 1 unit, both jsons travel
+    for name, ts in (("IMG_6000.jpg", 1500000000), ("IMG_6000.mp4", 1594608000),
+                     ("IMG_6100.jpg", 1400000000), ("IMG_6100.mp4", 1400000000)):
+        (vid if name.endswith(".mp4") else jpg)(f"{lib}/t/{name}")
+        with open(f"{lib}/t/{name}.supplemental-metadata.json", "w") as f:
+            json.dump({"photoTakenTime": {"timestamp": str(ts)}}, f)
+    # chaining: old stem grouping + Live-ID linking of ANOTHER stem merged these 5 files
+    apple_still(f"{lib}/g/IMG_7000.JPG", "00000000-0000-0000-0000-00000000000E", "2018:06:06 06:06:06")
+    live_video(f"{lib}/g/IMG_7000.MOV", "00000000-0000-0000-0000-00000000000E", "2018:06:06 06:06:06-03:00")
+    jpg(f"{lib}/g/IMG_7000.PNG")
+    live_video(f"{lib}/g/IMG_7000.MP4", "00000000-0000-0000-0000-00000000000F", "2020:09:09 09:09:09-03:00")
+    apple_still(f"{lib}/g/IMG_7999.JPG", "00000000-0000-0000-0000-00000000000F", "2020:09:09 09:09:09")
+    xmp_sidecar(f"{lib}/g/IMG_7000.xmp", "2018-06-06T06:06:06-03:00")  # stem names 2 separate stills
+    before = tree(lib)
+
+    plan, _ = run_scan(lib, dest, f"{w}/gplan")
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", [])) for g in plan["groups"]]
+    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+
+    def unit_of(rel):
+        return next((u for u in units if rel in u), None)
+    r["O06 same stem + different Live IDs -> 2 units"] = (
+        unit_of("a/IMG_1000.JPG") == ["a/IMG_1000.JPG"] and unit_of("a/IMG_1000.MP4") == ["a/IMG_1000.MP4"]
+        and m.get("a/IMG_1000.MP4") == "2022/2022-05-05_100001.mp4")
+    r["O06 same stem 3 years apart -> 2 units, own dates"] = (
+        unit_of("b/IMG_2000.JPG") == ["b/IMG_2000.JPG"]
+        and m.get("b/IMG_2000.JPG") == "2019/2019-01-01_080000.jpg"
+        and m.get("b/IMG_2000.MOV") == "2022/2022-01-01_080000.mov")
+    r["O06 JPG + PNG same stem -> 2 units"] = (
+        unit_of("c/IMG_3000.JPG") == ["c/IMG_3000.JPG"] and unit_of("c/IMG_3000.PNG") == ["c/IMG_3000.PNG"])
+    r["O06 true Live pair -> 1 unit"] = (
+        unit_of("d/IMG_4000.JPG") == ["d/IMG_4000.JPG", "d/IMG_4000.MOV"]
+        and m.get("d/IMG_4000.MOV") == "2021/2021-08-08_080808.mov")
+    r["O06 edited copy (agreeing time) -> same unit as _edit"] = (
+        unit_of("e/IMG_5000.jpg") == ["e/IMG_5000-edited.jpg", "e/IMG_5000.jpg"]
+        and m.get("e/IMG_5000-edited.jpg") == "2020/2020-02-02_020202_edit.jpg")
+    r["O06 edited copy with contradicting time -> own unit"] = (
+        unit_of("e/IMG_5001-editada.jpg") == ["e/IMG_5001-editada.jpg"]
+        and m.get("e/IMG_5001-editada.jpg") == "2021/2021-03-03_030303.jpg")
+    r["O06 each file keeps its own Takeout json (0 orphan json)"] = (
+        not any(k.endswith(".json") for k in ign)
+        and unit_of("t/IMG_6000.jpg") == ["t/IMG_6000.jpg"]
+        and m.get("t/IMG_6000.jpg.supplemental-metadata.json") == "2017/2017-07-13_234000.jpg.json"
+        and m.get("t/IMG_6000.mp4") == "2020/2020-07-12_234000.mp4"
+        and m.get("t/IMG_6000.mp4.supplemental-metadata.json") == "2020/2020-07-12_234000.mp4.json")
+    r["O06 Takeout Live pair (equal json times) -> 1 unit, both jsons travel"] = (
+        unit_of("t/IMG_6100.jpg") == ["t/IMG_6100.jpg", "t/IMG_6100.mp4"]
+        and m.get("t/IMG_6100.jpg.supplemental-metadata.json") == "2014/2014-05-13_135320.jpg.json"
+        and m.get("t/IMG_6100.mp4.supplemental-metadata.json") == "2014/2014-05-13_135320.mp4.json")
+    gunits = sorted(u for u in units if u[0].startswith("g/"))
+    r["O06 no Live-ID chaining (exact split, max 2 media per unit)"] = (
+        max(len(u) for u in gunits) <= 2
+        and gunits == [["g/IMG_7000.JPG", "g/IMG_7000.MOV"], ["g/IMG_7000.MP4", "g/IMG_7999.JPG"],
+                       ["g/IMG_7000.PNG"]])
+    r["O06 stem XMP of 2 separate stills -> reported, never guessed"] = (
+        "g/IMG_7000.xmp" not in m and "ambiguous sidecar" in ign.get("g/IMG_7000.xmp", ""))
+    srcs = [os.path.relpath(o["src"], lib) for o in plan["operations"]] + list(ign)
+    r["O06 every scanned file planned exactly once"] = sorted(srcs) == before
+
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/gplan/plan.json", "--mode", "move"])
+    moved = not os.path.exists(f"{lib}/t/IMG_6000.mp4.supplemental-metadata.json")
+    sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/gplan/journal.jsonl"])
+    r["O06 apply move + undo round trip unchanged"] = moved and tree(lib) == before and not tree(dest)
+    if not all(r.values()):
+        print("       O06 units:", units, "\n       O06 ignored:", ign)
     return r
 
 
@@ -416,6 +542,7 @@ def main():
     loops.update(nsfw_tests(w))
     loops.update(google_unit_tests())
     loops.update(google_tests(w))
+    loops.update(grouping_tests(w))
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")

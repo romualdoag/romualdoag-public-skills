@@ -32,7 +32,9 @@ file group falls on the same second, every one of them gets _0001, _0002, ...
 (ordered by sub-second, burst order, original name). A name already present in
 DEST is never reused: an existing bare name counts as the first of its second.
 Sidecars (.xmp/.aae/Takeout .json) and Live Photo / RAW+JPEG pairs travel with
-their main file and share its new name.
+their main file and share its new name - but only with positive evidence of ONE
+capture (Live ID, matching capture times, edited-variant names); a shared stem
+alone never groups files (references/grouping.md).
 Files whose date is suspicious or unknown go to DEST/_revisar/ with their
 original name (see references/date-recovery.md).
 """
@@ -130,95 +132,265 @@ def ext_of(p):
     return os.path.splitext(p)[1].lower().lstrip(".")
 
 
-def build_groups(files):
-    """Group media with sidecars, Live Photo videos and RAW/JPEG siblings."""
+# ---- grouping: one unit = one capture (references/grouping.md) ----------------------
+LIVE_STILL = {"jpg", "jpeg", "heic", "heif"}
+LIVE_VIDEO = {"mov", "mp4"}
+RENDITION = {"jpg", "jpeg", "heic", "heif", "tif", "tiff"}
+LIVE_TOL = 2   # s, Live Photo still vs motion part (same capture clock)
+RAW_TOL = 1    # s, RAW vs in-camera JPEG/HEIC (same shutter)
+EDIT_TOL = 2   # s, edited render/copy vs original (renders keep the capture time)
+EDITED_COPY_RE = re.compile(r"^(?P<core>.+?)-(?:edited|editado|editada)(?P<n>\(\d+\))?$", re.I)
+APPLE_EDIT_RE = re.compile(r"^img_e(\d+)$", re.I)
+
+
+def base_stem(p):
+    """Lower-case NFC stem without the .nsfw marker: the key files of one capture share."""
+    return ml.nfc(os.path.splitext(ml.strip_nsfw_marker(os.path.basename(p)))[0]).lower()
+
+
+def edited_of(p):
+    """(original stem, 'apple'|'copy') for edited variants, else None."""
+    st = base_stem(p)
+    m = APPLE_EDIT_RE.match(st)
+    if m:
+        return f"img_{m.group(1)}", "apple"
+    m = EDITED_COPY_RE.match(st)
+    if m:
+        return m.group("core") + (m.group("n") or ""), "copy"
+    return None
+
+
+def collect(files):
+    """Split scanned files per folder into media, sidecars and non-media (no metadata needed)."""
     by_dir = defaultdict(list)
     for root, p in files:
         by_dir[os.path.dirname(p)].append((root, p))
-    groups, others = [], []
+    dirs, others = {}, []
     for d, items in by_dir.items():
-        names = [os.path.basename(p) for _, p in items]
-        media = [(r, p) for r, p in items if ext_of(p) in ml.MEDIA_EXT]
-        side = {os.path.basename(p): (r, p) for r, p in items if ext_of(p) in ml.SIDECAR_EXT}
-        used_side = set()
-        stem_map = defaultdict(list)
-        for r, p in media:
-            stem_map[ml.nfc(os.path.splitext(ml.strip_nsfw_marker(os.path.basename(p)))[0]).lower()
-                     ].append((r, p))
-        for stem, members in stem_map.items():
-            # image first (Live Photo still / JPEG of RAW), then RAW, then video
-            members.sort(key=lambda rp: (ext_of(rp[1]) in ml.VIDEO_EXT, ext_of(rp[1]) in ml.RAW_EXT,
-                                         rp[1]))
-            g = {"dir": d, "root": members[0][0], "main": members[0][1],
-                 "members": [p for _, p in members], "sidecars": [], "takeout": None}
-            for _, p in members:
-                b = os.path.basename(p)
-                st = os.path.splitext(b)[0]
-                ost = re.sub(r"^IMG_(\d+)$", r"IMG_O\1", st)
-                cands = [f"{st}.xmp", f"{b}.xmp", f"{st}.XMP", f"{b}.XMP", f"{st}.aae",
-                         f"{st}.AAE", f"{ost}.AAE", f"{ost}.aae"]
-                if ml.has_nsfw_marker(b):  # sidecars may not carry the marker (partial marking)
-                    ub = ml.strip_nsfw_marker(b)
-                    ust = os.path.splitext(ub)[0]
-                    uost = re.sub(r"^IMG_(\d+)$", r"IMG_O\1", ust)
-                    cands += [f"{ust}.xmp", f"{ub}.xmp", f"{ust}.XMP", f"{ub}.XMP", f"{ust}.aae",
-                              f"{ust}.AAE", f"{uost}.AAE", f"{uost}.aae"]
-                for cand in cands:
-                    if cand in side and cand not in used_side:
-                        g["sidecars"].append(side[cand][1])
-                        used_side.add(cand)
-                tj = ml.takeout_json_for(p, names)
-                if not tj and ml.has_nsfw_marker(b):
-                    tj = ml.takeout_json_for(os.path.join(d, ml.strip_nsfw_marker(b)), names)
-                if tj and tj not in used_side and g["takeout"] is None:
-                    g["takeout"] = os.path.join(d, tj)
-                    used_side.add(tj)
-            groups.append(g)
-        # Apple edited renders IMG_E1234.JPG travel with IMG_1234 as "<name>_edit"
-        by_stem = {os.path.splitext(ml.strip_nsfw_marker(os.path.basename(g["main"])))[0].lower(): g
-                   for g in groups if g["dir"] == d}
-        for g in [g for g in groups if g["dir"] == d]:
-            st = os.path.splitext(ml.strip_nsfw_marker(os.path.basename(g["main"])))[0]
-            m = re.match(r"^IMG_E(\d+)$", st, re.I)
-            if m and f"img_{m.group(1)}" in by_stem and by_stem[f"img_{m.group(1)}"] is not g:
-                orig = by_stem[f"img_{m.group(1)}"]
-                orig.setdefault("edited", []).extend(g["members"])
-                orig["sidecars"] += g["sidecars"]
-                g["merged_into"] = orig
-        groups[:] = [g for g in groups if "merged_into" not in g]
-        for name, (r, p) in side.items():
-            if name not in used_side:
-                others.append((r, p, "orphan sidecar"))
-        for r, p in items:
-            e = ext_of(p)
-            if e not in ml.MEDIA_EXT and e not in ml.SIDECAR_EXT:
-                others.append((r, p, "not media"))
-    return groups, others
+        dirs[d] = {"media": [(r, p) for r, p in items if ext_of(p) in ml.MEDIA_EXT],
+                   "side": {os.path.basename(p): (r, p) for r, p in items
+                            if ext_of(p) in ml.SIDECAR_EXT}}
+        others += [(r, p, "not media") for r, p in items
+                   if ext_of(p) not in ml.MEDIA_EXT and ext_of(p) not in ml.SIDECAR_EXT]
+    return dirs, others
 
 
-def link_live_photos(groups, meta):
-    """Merge a still and a video that share Apple ContentIdentifier (different stems)."""
-    by_cid = defaultdict(list)
-    for g in groups:
-        for p in g["members"]:
-            cid = ml.tag(meta.get(p, {}), "ContentIdentifier", "MediaGroupUUID")
-            if cid:
-                by_cid[(g["dir"], str(cid))].append(g)
-    merged = set()
-    for key, gs in by_cid.items():
-        gs = [g for g in {id(x): x for x in gs}.values()]
-        if len(gs) < 2:
+def evidence_time(p, meta, takeout_utc, tz):
+    """Capture time written AT capture, for grouping only (never names, folders, XMP or
+    QuickTime CreateDate, whose UTC/local meaning depends on the device)."""
+    m = meta.get(os.path.abspath(p), {})
+    vals = [ml.tag(m, "ExifIFD:DateTimeOriginal", "DateTimeOriginal"),
+            ml.tag(m, "Keys:CreationDate", "QuickTime:CreationDate", "ItemList:CreationDate")]
+    if ext_of(p) not in ml.VIDEO_EXT:
+        vals.append(ml.tag(m, "ExifIFD:CreateDate", "XMP-xmp:CreateDate", "XMP-photoshop:DateCreated"))
+    for v in vals:
+        r = ml.parse_dt(v)
+        if r and not ml.is_bad_date(r[0]):
+            return r[0]
+    if takeout_utc:
+        d = ml.utc_to_local(takeout_utc, tz)
+        if not ml.is_bad_date(d):
+            return d
+    return None
+
+
+def _delta(a, b):
+    return abs((a["t"] - b["t"]).total_seconds())
+
+
+def _agree(a, b, tol):
+    return a["t"] is not None and b["t"] is not None and _delta(a, b) <= tol
+
+
+def _contradict(a, b, tol, tz_ok=False):
+    """Both times known and incompatible. tz_ok: a whole quarter-hour offset <= 14 h is a
+    UTC/local mix-up, not a different capture."""
+    if a["t"] is None or b["t"] is None:
+        return False
+    d = _delta(a, b)
+    if d <= tol:
+        return False
+    return not (tz_ok and d <= 14 * 3600 + tol and abs(d - round(d / 900) * 900) <= tol)
+
+
+def _unique_pairs(cands):
+    """Accept an edge only when both ends have exactly one candidate of this type."""
+    n = defaultdict(int)
+    for a, b in cands:
+        n[a] += 1
+        n[b] += 1
+    return [(a, b) for a, b in cands if n[a] == 1 and n[b] == 1]
+
+
+def main_order(a):
+    """Main file of a unit: non-RAW still, then RAW, then video."""
+    return (a["ext"] in ml.VIDEO_EXT, a["ext"] in ml.RAW_EXT, a["path"])
+
+
+def pair_atoms(pool):
+    """Live Photo (E1) and RAW+rendition (E2) edges between single files -> components.
+    Each atom has at most one edge of each type, so a unit never chains."""
+    cand_live, cand_raw = set(), set()
+    by_cid, by_stem = defaultdict(list), defaultdict(list)
+    for i, a in enumerate(pool):
+        by_stem[a["stem"]].append(i)
+        if a["cid"]:
+            by_cid[a["cid"]].append(i)
+    for xs in by_cid.values():  # E1a: equal Live ID carried by exactly one still + one video
+        if len(xs) != 2:
             continue
-        gs.sort(key=lambda g: ext_of(g["main"]) in ml.VIDEO_EXT)
-        head = gs[0]
-        for g in gs[1:]:
-            if id(g) in merged:
+        s = [i for i in xs if pool[i]["ext"] in LIVE_STILL]
+        v = [i for i in xs if pool[i]["ext"] in LIVE_VIDEO]
+        if len(s) == 1 and len(v) == 1 and not _contradict(pool[s[0]], pool[v[0]], LIVE_TOL, tz_ok=True):
+            cand_live.add((s[0], v[0]))
+    for xs in by_stem.values():
+        for s in (i for i in xs if pool[i]["ext"] in LIVE_STILL):
+            for v in (i for i in xs if pool[i]["ext"] in LIVE_VIDEO):  # E1b: same stem + same time
+                if not (pool[s]["cid"] and pool[v]["cid"]) and _agree(pool[s], pool[v], LIVE_TOL):
+                    cand_live.add((s, v))
+        for r in (i for i in xs if pool[i]["ext"] in ml.RAW_EXT):
+            for j in (i for i in xs if pool[i]["ext"] in RENDITION):  # E2
+                if _agree(pool[r], pool[j], RAW_TOL):
+                    cand_raw.add((r, j))
+    parent = list(range(len(pool)))
+
+    def find(x):
+        while parent[x] != x:
+            x = parent[x]
+        return x
+    for cands in (cand_live, cand_raw):  # typed edges: a file never takes two of one type
+        for a, b in _unique_pairs(sorted(cands)):
+            parent[find(a)] = find(b)
+    comps = defaultdict(list)
+    for i, a in enumerate(pool):
+        comps[find(i)].append(a)
+    return [sorted(c, key=main_order) for c in comps.values()]
+
+
+def claim_takeout_jsons(atoms, names):
+    """Each Takeout json belongs to exactly the file it names; shared claims -> the file whose
+    full name it carries, else nobody (returned as ambiguous)."""
+    claims = defaultdict(list)
+    for a in atoms:
+        p = a["path"]
+        tj = ml.takeout_json_for(p, names)
+        if not tj and ml.has_nsfw_marker(os.path.basename(p)):
+            tj = ml.takeout_json_for(os.path.join(os.path.dirname(p),
+                                                  ml.strip_nsfw_marker(os.path.basename(p))), names)
+        if tj:
+            claims[tj].append(a)
+    ambiguous = []
+    for tj, xs in sorted(claims.items()):
+        if len(xs) > 1:
+            low = ml.nfc(tj).lower()
+            xs = [a for a in xs if any(low.startswith(ml.nfc(b).lower() + ".") for b in
+                                       (os.path.basename(a["path"]),
+                                        ml.strip_nsfw_marker(os.path.basename(a["path"]))))]
+        if len(xs) == 1:
+            xs[0]["takeout_name"] = tj
+        else:
+            ambiguous.append(tj)
+    return ambiguous
+
+
+def sidecar_claimants(name, atoms):
+    """Atoms a .xmp/.aae sidecar may belong to: exact `name.ext.xmp`, else by stem."""
+    inner = os.path.splitext(ml.nfc(ml.strip_nsfw_marker(name)).lower())[0]
+    exact = [a for a in atoms
+             if ml.nfc(ml.strip_nsfw_marker(os.path.basename(a["path"]))).lower() == inner]
+    if exact:
+        return exact
+    st = re.sub(r"^img_o(\d+)$", r"img_\1", inner)  # Apple IMG_O1234.AAE -> IMG_1234
+    return [a for a in atoms if a["stem"] == st]
+
+
+def build_units(dirs, meta, tz):
+    """Units of one capture each (see references/grouping.md). Returns (units, others)."""
+    units, others = [], []
+    for d, info in dirs.items():
+        side = info["side"]
+        atoms = []
+        for r, p in info["media"]:
+            m = meta.get(os.path.abspath(p), {})
+            cid = ml.tag(m, "ContentIdentifier", "MediaGroupUUID")
+            atoms.append({"path": p, "root": r, "stem": base_stem(p), "ext": ext_of(p),
+                          "video": ext_of(p) in ml.VIDEO_EXT, "cid": str(cid) if cid else None,
+                          "edited": edited_of(p), "takeout_name": None, "sidecars": []})
+        amb_json = claim_takeout_jsons(atoms, list(side))
+        for a in atoms:
+            tko = ml.read_takeout_time(os.path.join(d, a["takeout_name"])) if a["takeout_name"] else None
+            a["t"] = evidence_time(a["path"], meta, tko, tz)
+        # 1. originals pair among themselves (edited variants kept apart)
+        dir_units = [{"atoms": c, "edited": []} for c in pair_atoms([a for a in atoms if not a["edited"]])]
+        # 2. an edited variant joins the ONE unit holding its original (E3 Apple, E4 copies)
+        idx = defaultdict(list)
+        for u in dir_units:
+            for a in u["atoms"]:
+                idx[(a["stem"], a["video"])].append((u, a))
+        leftover = []
+        for e in sorted((a for a in atoms if a["edited"]), key=lambda a: a["path"]):
+            core, how = e["edited"]
+            if how == "apple":  # renders often lose EXIF: unknown time is fine, a different one is not
+                ok = [u for u, a in idx[(core, e["video"])] if not _contradict(e, a, EDIT_TOL)]
+            else:  # Takeout/editor copies may be re-uploads: require an agreeing own time
+                ok = [u for u, a in idx[(core, e["video"])] if _agree(e, a, EDIT_TOL)]
+            us = {id(u): u for u in ok}
+            if len(us) == 1:
+                next(iter(us.values()))["edited"].append(e)
+            else:
+                leftover.append(e)
+        # 3. edited files without a unique original stand alone (still paired by E1/E2)
+        dir_units += [{"atoms": c, "edited": []} for c in pair_atoms(leftover)]
+        unit_of = {}
+        for u in dir_units:
+            for a in u["atoms"] + u["edited"]:
+                unit_of[a["path"]] = id(u)
+        # 4. XMP/AAE sidecars: their own file, or the single unit / still they can belong to
+        used = {a["takeout_name"] for a in atoms if a["takeout_name"]} | set(amb_json)
+        for name in sorted(side):
+            if name in used or ext_of(name) == "json":
                 continue
-            head["members"] += g["members"]
-            head["sidecars"] += g["sidecars"]
-            head["takeout"] = head["takeout"] or g["takeout"]
-            merged.add(id(g))
-    return [g for g in groups if id(g) not in merged]
+            cl = sidecar_claimants(name, atoms)
+            if not cl:
+                continue
+            owner = None
+            if len({unit_of[a["path"]] for a in cl}) == 1:
+                owner = sorted(cl, key=lambda a: (bool(a["edited"]),) + main_order(a))[0]
+            else:
+                stills = [a for a in cl if not a["video"]]
+                owner = stills[0] if len(stills) == 1 else None
+            used.add(name)
+            if owner is None:
+                others.append((side[name][0], side[name][1],
+                               "ambiguous sidecar: its name matches several separate captures "
+                               "(references/grouping.md) - attach it by hand"))
+            else:
+                owner["sidecars"].append(side[name][1])
+        for name in amb_json:
+            others.append((side[name][0], side[name][1],
+                           "ambiguous Takeout json: several files claim it - attach it by hand"))
+        for name, (r, p) in side.items():
+            if name not in used:
+                others.append((r, p, "orphan sidecar"))
+        for u in dir_units:
+            members, edited = u["atoms"], sorted(u["edited"], key=lambda a: a["path"])
+            main = members[0]
+            alls = members + edited
+            tk = {a["path"]: os.path.join(d, a["takeout_name"]) for a in alls if a["takeout_name"]}
+            units.append({
+                "dir": d, "root": main["root"], "main": main["path"],
+                "members": [a["path"] for a in members], "edited": [a["path"] for a in edited],
+                "sidecars": [s for a in alls for s in a["sidecars"]],
+                "owner": {s: a["path"] for a in alls for s in a["sidecars"]},
+                "takeouts": tk,
+                # unit date: the main file's own json; a partner's only after it proved the capture
+                "takeout": tk.get(main["path"]) or next((tk[a["path"]] for a in members
+                                                         if a["path"] in tk), None)})
+    return units, others
+
+
+def unit_files(g):
+    return g["members"] + g["edited"] + g["sidecars"] + list(g["takeouts"].values())
 
 
 def load_overrides(path):
@@ -295,16 +467,23 @@ def main():
             fresh.append((root, p))
         else:
             files.append((root, p))
-    groups, others = build_groups(files + fresh)
+    # metadata first: units are formed from capture evidence (references/grouping.md).
+    # Reading a fresh file is harmless; the whole final unit waits if any file is fresh.
+    dirs, others = collect(files + fresh)
+    paths = [p for info in dirs.values() for _, p in info["media"]] + \
+            [p for info in dirs.values() for _, p in info["side"].values() if ext_of(p) == "xmp"]
+    print(f"reading metadata of {len(paths)} files with exiftool ...", file=sys.stderr)
+    meta = ml.exiftool_json(paths)
+    groups, side_others = build_units(dirs, meta, tz)
+    others += side_others
     fresh_set = {p for _, p in fresh}
-    waiting = [g for g in groups if fresh_set & set(g["members"] + g["sidecars"]
-                                                    + ([g["takeout"]] if g["takeout"] else []))]
-    groups = [g for g in groups if g not in waiting]
+    root_of = {p: r for r, p in files + fresh}
+    waiting = [g for g in groups if fresh_set & set(unit_files(g))]
+    groups = [g for g in groups if not (fresh_set & set(unit_files(g)))]
     others = [o for o in others if o[1] not in fresh_set]
-    fresh = [(g["root"], p) for g in waiting for p in g["members"] + g["sidecars"]
-             + ([g["takeout"]] if g["takeout"] else [])] + \
-        [(r, p) for r, p in fresh if not any(p in g["members"] + g["sidecars"] for g in waiting)
-         and p not in {g["takeout"] for g in waiting}]
+    wait_files = list(dict.fromkeys([p for g in waiting for p in unit_files(g)]
+                                    + [p for _, p in fresh]))
+    fresh = [(root_of[p], p) for p in wait_files]
     others += [(r, p, f"inside {SENSITIVE_DIR}/ - skipped (use --include-sensitive to organise it "
                       "into DEST/_sensivel/; _quarentena/ is never touched)")
                for r, p in sens_skipped]
@@ -312,21 +491,17 @@ def main():
                       "trigger the download)") for r, p in placeholders]
     others += [(r, p, f"modified less than {a['min_age']:g} min ago (or part of a group that "
                       "is) - still syncing/extracting? re-run later") for r, p in fresh]
-    paths = [p for g in groups for p in g["members"]] + \
-            [s for g in groups for s in g["sidecars"] if s.lower().endswith(".xmp")]
-    print(f"reading metadata of {len(paths)} files with exiftool ...", file=sys.stderr)
-    meta = ml.exiftool_json(paths)
-    groups = link_live_photos(groups, meta)
     overrides = load_overrides(a["overrides"])
     for g in groups:  # marker on ANY member of the unit marks the whole unit
-        g["nsfw"] = any(ml.has_nsfw_marker(x) for x in g["members"] + g["sidecars"]
-                        + g.get("edited", []) + ([g["takeout"]] if g["takeout"] else []))
+        g["nsfw"] = any(ml.has_nsfw_marker(x) for x in unit_files(g))
         g["sensitive"] = is_sensitive(g["main"])
 
     planned = []
     for g in groups:
         m = meta.get(os.path.abspath(g["main"]), {})
-        xmp = next((s for s in g["sidecars"] if s.lower().endswith(".xmp")), None)
+        xmps = [s for s in g["sidecars"] if s.lower().endswith(".xmp")]
+        xmp = next((s for s in xmps if g["owner"][s] == g["main"]), None) or \
+            next((s for s in xmps if g["owner"][s] in g["members"]), None)
         smeta = meta.get(os.path.abspath(xmp), {}) if xmp else {}
         tko = ml.read_takeout_time(g["takeout"]) if g["takeout"] else None
         info = ml.resolve_date(g["main"], m, smeta, tko, tz, a["video_utc"])
@@ -404,43 +579,35 @@ def main():
         return t
 
     for g in planned:
-        d = g["date"]
         mk = ml.NSFW_MARKER if g["nsfw"] else ""
-        for p in g["members"]:
+        edited = set(g["edited"])
+
+        def prefix(p, g=g, edited=edited):  # each file is named after its OWN role in the unit
+            return g["final"] + ("_edit" if p in edited else "")
+        for p in g["members"] + g["edited"]:
             e = ext_of(p)
-            name = f"{g['final']}{mk}.{e}" if g.get("final") else os.path.basename(p)
-            ops.append({"group": g["main"], "role": "main" if p == g["main"] else "pair",
+            name = f"{prefix(p)}{mk}.{e}" if g.get("final") else os.path.basename(p)
+            ops.append({"group": g["main"], "role": "edited" if p in edited else
+                        ("main" if p == g["main"] else "pair"),
                         "src": p, "dst": target(g["folder"], name, p)})
-        for p in g.get("edited", []):
-            e = ext_of(p)
-            name = f"{g['final']}_edit{mk}.{e}" if g.get("final") else os.path.basename(p)
-            ops.append({"group": g["main"], "role": "edited", "src": p,
-                        "dst": target(g["folder"], name, p)})
         for s in g["sidecars"]:
-            b = ml.strip_nsfw_marker(os.path.basename(s))
             if g.get("final"):
-                stem = os.path.splitext(ml.strip_nsfw_marker(os.path.basename(g["main"])))[0]
-                m_e = re.match(r"^IMG_[EO](\d+)(\..*)$", b, re.I)
-                if m_e and stem.lower() == f"img_{m_e.group(1)}":
-                    rest = ("_edit" if b[4].upper() == "E" else "") + m_e.group(2)
-                    stem = None
-                rest = rest if stem is None else (b[len(stem):] if b.lower().startswith(stem.lower())
-                                                  else os.path.splitext(b)[1])
+                owner = g["owner"][s]
+                b = ml.strip_nsfw_marker(os.path.basename(s))
+                stem = os.path.splitext(ml.strip_nsfw_marker(os.path.basename(owner)))[0]
+                rest = b[len(stem):] if b.lower().startswith(stem.lower() + ".") \
+                    else os.path.splitext(b)[1]  # IMG_O1234.AAE -> .aae
                 rest = rest.lower() if rest.count(".") == 1 else \
                     "." + ".".join(x.lower() for x in rest.split(".")[1:])
-                if rest.startswith("_edit"):
-                    name = g["final"] + "_edit" + mk + rest[5:]
-                else:
-                    name = g["final"] + mk + rest
+                name = prefix(owner) + mk + rest
             else:
                 name = os.path.basename(s)
             ops.append({"group": g["main"], "role": "sidecar", "src": s,
-                        "dst": target(g["folder"], name, p)})
-        if g["takeout"]:
-            name = (g["final"] + mk + "." + ext_of(g["main"]) + ".json") if g.get("final") \
-                else os.path.basename(g["takeout"])
-            ops.append({"group": g["main"], "role": "takeout-json", "src": g["takeout"],
-                        "dst": target(g["folder"], name, p)})
+                        "dst": target(g["folder"], name, s)})
+        for p, tj in g["takeouts"].items():  # each json keeps ITS file's extension
+            name = f"{prefix(p)}{mk}.{ext_of(p)}.json" if g.get("final") else os.path.basename(tj)
+            ops.append({"group": g["main"], "role": "takeout-json", "src": tj,
+                        "dst": target(g["folder"], name, tj)})
     ops = [op for op in ops if op["src"] != op["dst"]]
     for op in ops:
         st = os.stat(op["src"])
@@ -451,7 +618,8 @@ def main():
             "sources": [os.path.abspath(s) for s in a["src"]], "tz": a["tz"],
             "video_utc": a["video_utc"], "operations": ops,
             "groups": [{"main": g["main"], "members": g["members"], "sidecars": g["sidecars"],
-                        "takeout": g["takeout"], "final": g.get("final"),
+                        "edited": g["edited"], "takeout": g["takeout"],
+                        "takeouts": g["takeouts"], "final": g.get("final"),
                         "nsfw": g["nsfw"], "sensitive": g["sensitive"],
                         "date": {**g["date"], "datetime": g["date"]["datetime"].isoformat(sep=" ")
                                  if g["date"]["datetime"] else None}} for g in planned],
@@ -480,8 +648,9 @@ def main():
                         best["source"] if best else "", " | ".join(d["flags"]), cands,
                         d["floor_year"] or "", ""])
 
-    takeout_dirs = {g["dir"] for g in planned if g["takeout"]}
-    no_json = [g["main"] for g in planned if g["dir"] in takeout_dirs and not g["takeout"]]
+    takeout_dirs = {g["dir"] for g in planned if g["takeouts"]}
+    no_json = [p for g in planned if g["dir"] in takeout_dirs
+               for p in g["members"] if p not in g["takeouts"]]
     # ---- summary -------------------------------------------------------------------
     from collections import Counter
     src_c = Counter(g["date"]["source"] or "-" for g in planned)
