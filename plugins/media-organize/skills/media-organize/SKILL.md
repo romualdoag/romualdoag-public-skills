@@ -70,7 +70,9 @@ and no reliable GPS-derived one; default the computer's),
 `--layout keep` (rename in the current folders instead of `DEST/YYYY/`),
 `--accept-date-only` (WhatsApp-style date-without-time -> `_000000`),
 `--video-local` (treat QuickTime dates as local), `--min-age N`,
-`--overrides overrides.csv` (dates approved by the user), `--include-sensitive`.
+`--overrides overrides.csv` (dates approved by the user), `--include-sensitive`,
+`--cache FILE` (shared metadata cache; default under the user cache dir, reuses reads
+across runs - a young file or a cloud placeholder holds back its WHOLE capture unit).
 
 WhatsApp invented time: `IMG-/VID-YYYYMMDD-WAnnnn` files whose EXIF time is the app's own
 counter (same day, seconds 00, HH:MM = counter digits as HHMM) have only a real day. A

@@ -135,6 +135,50 @@ def tree(d):
     return sorted(os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) for f in fs)
 
 
+def x03_tests(w):
+    """X03 (#58): shared metadata cache + a placeholder holds back its WHOLE unit."""
+    r = {}
+    lib = f"{w}/xlib"
+    # Live pair: dated still + same-stem video placeholder (never read: no metadata)
+    jpg(f"{lib}/pair/IMG_9000.JPG")
+    exif(f"{lib}/pair/IMG_9000.JPG", "-DateTimeOriginal=2022:06:06 06:06:06")
+    stub = f"{lib}/pair/IMG_9000.MOV"
+    os.makedirs(os.path.dirname(stub), exist_ok=True)
+    open(stub, "wb").close()
+    os.truncate(stub, 5_000_000)
+    if os.stat(stub).st_blocks == 0:
+        p = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", f"{w}/xdest",
+                "--out", f"{w}/xplan", "--tz", TZ, "--min-age", "0"], ok=False)
+        plan = json.load(open(f"{w}/xplan/plan.json"))
+        ops = {os.path.relpath(o["src"], lib) for o in plan["operations"]}
+        ign = {os.path.relpath(i["path"], lib) for i in plan["ignored"]}
+        r["X03 placeholder video holds back the whole Live pair"] = (
+            p.returncode == 0 and not ops and {"pair/IMG_9000.JPG", "pair/IMG_9000.MOV"} <= ign)
+        r["X03 placeholder reason names the whole unit"] = (
+            any("whole unit" in i["reason"] for i in plan["ignored"]))
+    else:
+        print("SKIP X03 placeholder pair (this FS allocates blocks on truncate)")
+        r["X03 placeholder video holds back the whole Live pair (FS allocates: skipped)"] = True
+        r["X03 placeholder reason names the whole unit (FS allocates: skipped)"] = True
+    # the shared cache: a second scan of the unchanged library re-reads nothing
+    clib = f"{w}/xclib"
+    jpg(f"{clib}/A.jpg")
+    exif(f"{clib}/A.jpg", "-DateTimeOriginal=2020:01:02 10:00:00")
+    cc = f"{w}/xcache.sqlite3"
+    outs = []
+    for i in ("xc1", "xc2"):
+        outs.append(sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", clib, "--dest", f"{w}/xcdest",
+                        "--out", f"{w}/{i}", "--tz", TZ, "--min-age", "0",
+                        "--cache", cc]).stderr)
+    p1 = json.load(open(f"{w}/xc1/plan.json"))
+    p2 = json.load(open(f"{w}/xc2/plan.json"))
+    r["X03 cached second scan plans identically"] = (
+        p1["operations"] == p2["operations"] and p1["ignored"] == p2["ignored"])
+    r["X03 second scan re-reads 0 files from the cache"] = (
+        " 0 hits" in outs[0] and " 0 misses" in outs[1])
+    return r
+
+
 def dryrun_default_tests(w):
     """G3: apply.py is dry-run unless --apply (same guard as the other siblings)."""
     r = {}
@@ -1650,6 +1694,7 @@ def main():
     loops.update(o08_unit_tests())
     loops.update(o08_summary_tests(w))
     loops.update(takeout_parts_tests(w))
+    loops.update(x03_tests(w))
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")

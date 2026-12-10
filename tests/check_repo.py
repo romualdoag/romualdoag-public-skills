@@ -164,6 +164,13 @@ def check_doctor():
         fail(msg)
 
 
+def check_shared_cache():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_shared_cache
+    for msg in test_shared_cache.run_all():
+        fail(msg)
+
+
 def check_install():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import test_install
@@ -198,6 +205,7 @@ def check_medialib_real():
 def main():
     check_shared_copies()
     check_doctor()
+    check_shared_cache()
     check_install()
     check_medialib_real()
     check_install_docs()

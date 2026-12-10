@@ -11,13 +11,18 @@ folder stays self-contained (portable Agent Skills). Keep the copies identical
 (tests/check_shared.py in the repo verifies it).
 """
 import datetime as dt
+import hashlib
 import json
 import math
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unicodedata
 from collections import defaultdict
 
@@ -1466,8 +1471,32 @@ def build_units(dirs, meta, tz, no_read=frozenset(), roots=None):
                 next(iter(us.values()))["edited"].append(e)
             else:
                 leftover.append(e)
-        # 3. edited files without a unique original stand alone (still paired by E1/E2)
+        # 3. edited files without a unique original stand alone (still paired by E1/E2).
+        # Placeholders pair separately in 3b (they were never read: no evidence times).
+        ph_left = [e for e in leftover if os.path.abspath(e["path"]) in no_read]
+        leftover = [e for e in leftover if os.path.abspath(e["path"]) not in no_read]
         dir_units += [{"atoms": c, "edited": []} for c in pair_atoms(leftover)]
+        if no_read:
+            # 3b. placeholders were never read: attach each lone placeholder atom to
+            # the one same-stem unit in its folder (ambiguous ones stand alone).
+            full = [u for u in dir_units if not (len(u["atoms"]) == 1 and not u["edited"]
+                                                 and os.path.abspath(u["atoms"][0]["path"]) in no_read)]
+            orphans = ([u for u in dir_units if len(u["atoms"]) == 1 and not u["edited"]
+                       and os.path.abspath(u["atoms"][0]["path"]) in no_read]
+                       + [{"atoms": [e], "edited": []} for e in ph_left])
+            by_stem = defaultdict(list)
+            for u in full:
+                for x in u["atoms"] + u["edited"]:
+                    by_stem[x["stem"]].append(u)
+            for u in orphans:
+                x = u["atoms"][0]
+                hosts = {id(h): h for h in by_stem.get(x["stem"], [])}
+                if len(hosts) == 1:
+                    host = next(iter(hosts.values()))
+                    (host["edited"] if x["edited"] else host["atoms"]).append(x)
+                else:
+                    full.append(u)
+            dir_units = full
         unit_of = {}
         for u in dir_units:
             for a in u["atoms"] + u["edited"]:
@@ -1525,3 +1554,242 @@ def build_units(dirs, meta, tz, no_read=frozenset(), roots=None):
 
 def unit_files(g):
     return g["members"] + g["edited"] + g["sidecars"] + list(g["takeouts"].values())
+# --------------------------------------------------------------------- cloud / freshness
+SF_DATALESS = 0x40000000  # macOS: iCloud Drive / File Provider placeholder not downloaded
+
+
+def is_placeholder(path, st=None):
+    """True when `path` is a cloud placeholder, not a fully local file: the macOS
+    dataless flag, or a sparse stub (bytes promised but no block on disk). Reading
+    one would trigger a download (or fail), so scans skip it - always the whole
+    capture unit (see unit_skip_reason), never just the file."""
+    try:
+        st = os.stat(path) if st is None else st
+    except OSError:
+        return False
+    if getattr(st, "st_flags", 0) & SF_DATALESS:
+        return True
+    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0
+
+
+def unit_skip_reason(paths, now=None, min_age_s=0):
+    """Whole-unit gate shared by every scan: None when every member of the capture
+    unit is present, fully local and older than `min_age_s`, else a human-readable
+    reason naming the culprit. A Live Photo still+video, a RAW+JPEG pair or a file
+    with its sidecars is ONE capture: when any member is still syncing (young) or
+    a cloud placeholder, the unit waits together instead of being split across runs.
+    Missing files are ignored (other rules report them)."""
+    if now is None:
+        now = time.time()
+    young = None
+    for p in sorted(set(paths)):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if is_placeholder(p, st):
+            return ("cloud placeholder not downloaded (%s) - the whole unit waits "
+                    "(reading it would trigger the download)" % os.path.basename(p))
+        if min_age_s and now - st.st_mtime < min_age_s and young is None:
+            young = p
+    if young is not None:
+        mins = min_age_s / 60.0
+        return ("modified less than %g min ago (or part of a unit that was) (%s) - "
+                "still syncing/extracting? re-run later" % (mins, os.path.basename(young)))
+    return None
+
+
+# --------------------------------------------------------------------- shared content cache
+# One sqlite cache shared by every skill (X03): expensive per-file work (SHA-256,
+# exiftool rows, perceptual hashes) is done once per (content, tool versions) and
+# reused by every later scan. Keyed by (realpath, size, mtime_ns) + the versions of
+# the tools that produced the value: any change invalidates. Thread-safe (dedup
+# hashes in a worker pool). Standard library only.
+SHARED_CACHE_VERSION = 1
+
+
+def default_cache_path():
+    """The shared cache file every scan uses unless `--cache FILE` overrides it."""
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        base = xdg
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Caches")
+    else:
+        base = os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "media-tools", "shared-cache.sqlite3")
+
+
+_EXIFTOOL_VERSION = None
+
+
+def exiftool_version():
+    """`exiftool -ver` (None when exiftool is missing); cached per process."""
+    global _EXIFTOOL_VERSION
+    if _EXIFTOOL_VERSION is None:
+        try:
+            p = subprocess.run(["exiftool", "-ver"], capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL)
+            _EXIFTOOL_VERSION = p.stdout.strip() or "unknown" if p.returncode == 0 else None
+        except OSError:
+            _EXIFTOOL_VERSION = None
+    return _EXIFTOOL_VERSION
+
+
+class SharedCache:
+    """sqlite key/value store: (path, size, mtime_ns, versions, key) -> JSON value.
+
+    `versions` (a dict of tool versions) scopes the entry: a row is a hit only when
+    size, mtime_ns AND versions still match, so newer tools never read stale values.
+    `key` namespaces the payload ('sha256', 'exiftool:<tags>', 'phash', ...).
+    `path=None` keeps everything in memory (tests); otherwise the file (and its
+    parent folders) is created on first use. `stats` counts hits/misses per key."""
+
+    def __init__(self, path=None):
+        self.path = path
+        self.lock = threading.Lock()
+        self.db = None
+        self.stats = {"hit": {}, "miss": {}}
+        if path:
+            parent = os.path.dirname(os.path.abspath(path))
+            os.makedirs(parent, exist_ok=True)
+            self.db = sqlite3.connect(path, check_same_thread=False)
+            self.db.execute(
+                "CREATE TABLE IF NOT EXISTS media_cache (path TEXT NOT NULL, size INTEGER NOT NULL, "
+                "mtime_ns INTEGER NOT NULL, versions TEXT NOT NULL DEFAULT '', "
+                "key TEXT NOT NULL DEFAULT '', value TEXT NOT NULL, "
+                "PRIMARY KEY (path, versions, key))")
+
+    @staticmethod
+    def _flat_versions(versions):
+        return json.dumps(versions or {}, sort_keys=True)
+
+    def _count(self, kind, key):
+        self.stats[kind][key] = self.stats[kind].get(key, 0) + 1
+
+    def get(self, path, key, versions=None):
+        """The cached value, or None (miss: absent, file changed, or versions differ)."""
+        real = os.path.realpath(path)
+        try:
+            st = os.stat(real)
+        except OSError:
+            return None
+        if self.db is None:
+            return None
+        with self.lock:
+            row = self.db.execute(
+                "SELECT size, mtime_ns, value FROM media_cache "
+                "WHERE path=? AND versions=? AND key=?",
+                (real, self._flat_versions(versions), key)).fetchone()
+        if row is None or (row[0], row[1]) != (st.st_size, st.st_mtime_ns):
+            with self.lock:
+                self._count("miss", key)
+            return None
+        try:
+            value = json.loads(row[2])
+        except ValueError:
+            with self.lock:
+                self._count("miss", key)
+            return None
+        with self.lock:
+            self._count("hit", key)
+        return value
+
+    def put(self, path, key, value, versions=None):
+        if self.db is None:
+            return
+        real = os.path.realpath(path)
+        try:
+            st = os.stat(real)
+        except OSError:
+            return
+        with self.lock:
+            self.db.execute(
+                "INSERT OR REPLACE INTO media_cache VALUES (?,?,?,?,?,?)",
+                (real, st.st_size, st.st_mtime_ns, self._flat_versions(versions),
+                 key, json.dumps(value)))
+
+    def commit(self):
+        if self.db is not None:
+            with self.lock:
+                self.db.commit()
+
+    def close(self):
+        if self.db is not None:
+            with self.lock:
+                try:
+                    self.db.commit()
+                finally:
+                    self.db.close()
+            self.db = None
+
+    def misses(self, prefix=""):
+        """Misses for one key (or key prefix, e.g. 'exiftool')."""
+        return sum(n for k, n in self.stats["miss"].items() if k.startswith(prefix))
+
+    def hits(self, prefix=""):
+        return sum(n for k, n in self.stats["hit"].items() if k.startswith(prefix))
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_cached(cache, path, versions=None):
+    """Content hash, from the shared cache when the file has not changed."""
+    if cache is None:
+        return sha256_file(path)
+    got = cache.get(path, "sha256", versions)
+    if got is None:
+        got = sha256_file(path)
+        cache.put(path, "sha256", got, versions)
+    return got
+
+
+# exiftool always reports these pseudo-tags, but they describe the READING, not the
+# content: atime changes on every read, so cached rows must not carry them (a cached
+# row would otherwise never equal a fresh one). No scan uses them for decisions.
+VOLATILE_TAGS = frozenset({"System:FileAccessDate", "System:FileInodeChangeDate"})
+
+
+def _stable_row(row):
+    return {k: v for k, v in row.items() if k not in VOLATILE_TAGS}
+
+
+def _exif_key(extra):
+    tags = list(extra) if extra is not None else list(EXIF_TAGS)
+    return "exiftool:" + hashlib.sha1(json.dumps(tags).encode()).hexdigest()[:12]
+
+
+def exiftool_json_cached(cache, paths, versions=None, extra=None):
+    """exiftool_json() with the shared cache in front: only files the cache does not
+    know (new, changed, or read with other tool versions) are really re-read.
+    Returns {abspath: row} like exiftool_json."""
+    if cache is None:
+        return exiftool_json(paths, extra=extra)
+    key = _exif_key(extra)
+    if versions is None:
+        versions = {"exiftool": exiftool_version() or "unknown"}
+    out, miss = {}, []
+    seen = set()
+    for p in paths:
+        real = os.path.realpath(p)
+        if real in seen:
+            continue
+        seen.add(real)
+        row = cache.get(p, key, versions)
+        if row is None:
+            miss.append(p)
+        else:
+            out[os.path.abspath(p)] = row
+    if miss:
+        for abspath, row in exiftool_json(miss, extra=extra).items():
+            row = _stable_row(row)
+            cache.put(abspath, key, row, versions)
+            out[abspath] = row
+    cache.commit()
+    return out

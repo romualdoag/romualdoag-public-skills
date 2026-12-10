@@ -39,8 +39,12 @@ Without libx265, 10-bit/HDR items are marked `review` ("BLOCKED: libx265 missing
 
 ### 1. Scan
 ```bash
-python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR]... [--min-age 10m] [--include-excluded]
+python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR]... [--min-age 10m] [--include-excluded] [--cache FILE]
 ```
+A second scan of an unchanged library reuses the shared content cache (default under the
+user cache dir, `--cache` overrides it): file hashes and metadata are barely re-read.
+A young file or a cloud placeholder holds back its WHOLE capture unit (the video with its
+same-stem stills and Takeout json), which is then planned as `never`/`N3`.
 Scan skips `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter case, at any
 depth) by default; `--include-excluded` scans them anyway. The choice is recorded as
 `include_excluded` in the plan settings.

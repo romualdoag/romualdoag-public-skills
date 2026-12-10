@@ -257,6 +257,29 @@ def run(work):
     check("plan.json is deterministic",
           open(os.path.join(out1, "plan.json"), "rb").read() == open(os.path.join(out2, "plan.json"), "rb").read())
 
+    # ---- X03 shared cache + whole-unit skip ------------------------------------------
+    cc = os.path.join(work, "shared.sqlite3")
+    r1 = scan([lib], os.path.join(work, "outc1"), mock, ["--min-age", "10", "--cache", cc])
+    check("X03: scan accepts --cache", r1.returncode == 0, r1.stderr[-300:])
+    r = scan([lib], os.path.join(work, "outc2"), mock, ["--min-age", "10", "--cache", cc])
+    c1 = open(os.path.join(work, "outc1/plan.json"), "rb").read()
+    c2 = open(os.path.join(work, "outc2/plan.json"), "rb").read()
+    check("X03: cached second scan plans identically", r.returncode == 0 and c1 == c2)
+    check("X03: second scan re-hashes 0 files",
+          " 0 hits" in r1.stderr and " 0 misses" in r.stderr, r.stderr[-300:])
+    pair = os.path.join(lib, "pair")
+    vid(os.path.join(pair, "P.mp4"), 2)  # vid() ages the file: settled
+    img(os.path.join(pair, "P.jpg"))     # img() ages too: touch it back to now
+    os.utime(os.path.join(pair, "P.jpg"), None)
+    r = scan([lib], os.path.join(work, "outc3"), mock, ["--min-age", "10", "--cache", cc])
+    plan3 = plan_of(os.path.join(work, "outc3"))
+    in_units = [os.path.basename(f["path"]) for u in plan3["units"] for f in u["files"]]
+    skipped3 = {os.path.basename(s["path"]): s["reason"] for s in plan3["skipped"]}
+    check("X03: young still holds back the whole pair (video not scanned)",
+          r.returncode == 0 and "P.mp4" not in in_units and "P.jpg" not in in_units
+          and "P.mp4" in skipped3 and "P.jpg" in skipped3
+          and "P.jpg" in skipped3["P.mp4"], str(sorted(skipped3)))
+
     # refusals
     r = scan([os.path.join(lib, "Old.photoslibrary")], os.path.join(work, "o3"), mock)
     check("refuses a *.photoslibrary root", r.returncode != 0 and "Photos library" in (r.stderr + r.stdout))
