@@ -247,7 +247,7 @@ Best guess stays on the camera clock; decide (spec) whether an exact quarter-hou
 DoD: +4 h and -8 h fixtures; 41 real units no longer misleading.
 **O14 - Google name variants residue** - tier M - deps: none - status: todo
 Double counters `(n)(m)` and `.N` suffix. DoD: added to O05 fixtures; 0 Google-shaped device-local.
-**O15 - Live pairing tolerance + same-folder copies** - tier M - deps: none - status: todo
+**O15 - Live pairing tolerance + same-folder copies** - tier M - deps: none - status: done (PR #33; real metric pending A02 re-run)
 Equal Live ID: accept video starting up to ~4 s before the still; when copies share an ID, pair one still with one video
 by name/counter. DoD: 151 over-split pairs -> ~0, mixed captures stay 0. (scan.py pair_atoms, grouping.md)
 O08 (perf) also: drop the whole-group `g not in review` membership test; mask real filenames in summary WARNING lines.
