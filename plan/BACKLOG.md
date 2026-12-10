@@ -197,7 +197,7 @@ DoD: as A01 for dates (Takeout + Apple export), `--min-age` whole-group verified
 DoD: as A01 for CRF 18/20, GPS/Keys in Photos/Google Photos, FileCreateDate Linux, HDR10 round-trip.
 
 ## cross-cutting
-**X01 Photos-library guard in code** - tier M - deps: none - status: todo
+**X01 Photos-library guard in code** - tier M - deps: none - status: done (PR #20)
 files: `plugins/media-repair/skills/media-repair/scripts/replace_original.py`, every `scripts/apply.py`
 DoD: refuses paths inside `*.photoslibrary`, test injects path and verifies REFUSED + nothing touched.
 **X02 client matrix** - tier S - deps: T01 - status: done (PR #18)
