@@ -48,6 +48,38 @@ BAD_DATE_EXACT = {"1970-01-01 00:00:00", "1904-01-01 00:00:00", "2036-01-01 23:5
 CLOCK_RESET_DAYS = {(2000, 1, 1), (2001, 1, 1), (2002, 1, 1), (2010, 1, 1), (2015, 1, 1)}
 
 
+# ------------------------------------------------------------ Photos library guard
+def photos_library_hit(path):
+    """Return the first form of `path` (as given, absolute, or symlink-resolved) that has a path
+    component ending in ".photoslibrary" (case-insensitive), else None. Works for paths that do
+    not exist yet (realpath resolves the existing prefix), so destinations are covered too."""
+    if path is None:
+        return None
+    path = os.fspath(path)
+    forms = [path, os.path.abspath(path), os.path.realpath(path)]
+    for form in forms:
+        parts = form.replace("\\", "/").split("/")
+        if any(p.lower().endswith(".photoslibrary") for p in parts):
+            return form
+    return None
+
+
+def is_in_photos_library(path):
+    return photos_library_hit(path) is not None
+
+
+def refuse_if_photos_library(*paths, what="path"):
+    """Exit with code 1 and a clear message if ANY path is inside a *.photoslibrary bundle.
+    Call it for every source, destination, backup and quarantine folder BEFORE touching anything."""
+    import sys
+    for p in paths:
+        hit = photos_library_hit(p)
+        if hit:
+            sys.stderr.write("REFUSED: %s is inside a Photos library (*.photoslibrary), which is "
+                             "managed by Photos.app and is never modified: %s\n" % (what, p))
+            sys.exit(1)
+
+
 # --------------------------------------------------------------------- exiftool
 def exiftool_json(paths, extra=None, chunk=500):
     """Read metadata for many files with as few exiftool runs as possible.
@@ -223,8 +255,21 @@ EN_MONTHS = {m.lower(): i for i, m in enumerate(
 UNIX_NAME_RE = re.compile(r"(?:RPReplay_Final|^|[_\-])(?P<ts>1[0-9]{9})(?P<ms>[0-9]{3})?(?:$|[_\-. ])")
 
 
+NSFW_MARKER = ".nsfw"  # written by media-sensitive: <stem>.nsfw.<ext>
+
+
+def has_nsfw_marker(name):
+    """True when a file name carries the media-sensitive marker (`x.nsfw.jpg`, `x.nsfw.jpg.json`)."""
+    return NSFW_MARKER + "." in os.path.basename(name).lower()
+
+
+def strip_nsfw_marker(name):
+    """Remove the first `.nsfw` that precedes another dot (`x.nsfw.jpg` -> `x.jpg`)."""
+    return re.sub(r"\.nsfw(?=\.)", "", name, count=1, flags=re.I)
+
+
 def date_from_filename(name, tz=None):
-    stem = os.path.splitext(os.path.basename(name))[0]
+    stem = os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[0]
     # Unix timestamps in names (iOS screen recordings RPReplay_Final<unix>, many apps): UTC
     m = UNIX_NAME_RE.search(stem)
     if m and not re.search(r"(19|20)\d{6}[_\-]\d{6}", stem):
@@ -449,7 +494,7 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                                  f"by {delta / 86400:.1f} days")
     status = "ok"
     uuid_name = re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
-                             os.path.splitext(os.path.basename(media_path))[0])
+                             os.path.splitext(strip_nsfw_marker(os.path.basename(media_path)))[0])
     if chosen and is_transcoded(meta) and not tag(meta, "Make") and not date_from_filename(media_path) \
             and (uuid_name or chosen["source"].startswith("QuickTime")):
         flags.append("uncorroborated: re-encoded file, no camera data, no date in name - the "

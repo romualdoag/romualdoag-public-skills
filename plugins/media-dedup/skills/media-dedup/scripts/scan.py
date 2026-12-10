@@ -618,7 +618,18 @@ def main():
         rel.append({"a": units[i]["path"], "b": units[j]["path"], "why": why})
     rel.sort(key=lambda r: (r["a"], r["b"], r["why"]))
 
+    # identity of every file apply.py may touch (members, sidecars, Live Photo partners) so a stale
+    # plan is detected by size + mtime + SHA-256, not just size/mtime
+    manifest = {}
+    for g in out_groups:
+        for mbr in g["members"]:
+            for p in [mbr["path"]] + list(mbr["sidecars"]) + list(mbr["live"]):
+                if p not in manifest:
+                    st = os.stat(p)
+                    manifest[p] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha256(p)}
+
     plan = {"created": dt.datetime.now().isoformat(timespec="seconds"), "roots": a["roots"],
+            "schema": 2, "manifest": manifest,
             "reference": a["ref"], "groups": out_groups, "related": rel,
             "skipped": [{"path": p, "reason": r} for p, r in skipped],
             "files": {u["path"]: [u["size"], u["mtime"]] for u in units}}
