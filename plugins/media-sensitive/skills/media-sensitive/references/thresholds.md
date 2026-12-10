@@ -40,7 +40,7 @@ anything. The CLIP entries stay in `models.json` as `planned`.
 ## Real-model validation (card S02b)
 Environment: Python 3.9.6 venv, numpy 2.0.2, onnxruntime 1.19.2 (the doctor's rule for 3.9); macOS
 arm64 CPU, ffmpeg 9.1. The newest system Python (3.15) has no onnxruntime wheel at all, so the
-skill must be run with an older interpreter there (3.14 has a wheel; the doctor's "3.11+: latest" hint is wrong for 3.15 - to be fixed by the architect). Both pinned SHA-256 values matched on download and were cross-checked: the NudeNet `320n.onnx` inside the PyPI 3.4.2 sdist has the same SHA-256 as the pin (second independent source), and the Hugging Face LFS oid published by the hub API for `onnx/model_quantized.onnx` equals the ViT pin (`model_uint8.onnx` is the same blob).
+skill must be run with an older interpreter there (3.14 has a wheel; the doctor knows the 3.9-3.14 wheel range and prints a venv recipe with a compatible interpreter). Both pinned SHA-256 values matched on download and were cross-checked: the NudeNet `320n.onnx` inside the PyPI 3.4.2 sdist has the same SHA-256 as the pin (second independent source), and the Hugging Face LFS oid published by the hub API for `onnx/model_quantized.onnx` equals the ViT pin (`model_uint8.onnx` is the same blob).
 Re-run with `tests/test_real_models.py` (skips cleanly without onnxruntime/models).
 
 Verified:

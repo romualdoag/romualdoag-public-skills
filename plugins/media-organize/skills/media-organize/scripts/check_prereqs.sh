@@ -13,6 +13,10 @@
 #          manager; DOCTOR_DRYRUN=1 makes --install print the plan and run NOTHING.
 # Check column of requirements.tsv: a shell snippet that must START with `command -v <bin>`
 # (or call a capability probe defined here). Exit 0 = ok, 77 = unknown (could not test), else missing.
+#          DOCTOR_PYVER=3.15 simulates the default python3 version for the onnxruntime row (and makes its
+#          probe report "not installed"); DOCTOR_PY_CANDIDATES="/path/py1 /path/py2" replaces the search for other interpreters.
+# onnxruntime row (media-sensitive): MEDIA_SENSITIVE_PYTHON=<interpreter> selects the interpreter that has
+#          numpy+onnxruntime; otherwise python3, then the skill venv in the user cache, are probed.
 # Never run by --install: the Homebrew installer and the Packman setup (printed for the user only).
 # Fedora: --install first enables RPM Fusion (shown in the plan), then installs the full ffmpeg.
 
@@ -24,7 +28,7 @@ for a in "$@"; do
   case "$a" in
     --json) mode="json" ;; --print-install) mode="print" ;; --install) mode="install" ;;
     --yes) yes=1 ;; --all) all=1 ;;
-    -h|--help) sed -n '2,17p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
   esac
 done
 
@@ -78,6 +82,44 @@ probe_heic() {
 }
 export -f probe_heic
 
+# ---- onnxruntime / numpy for media-sensitive (a pip package: must live in the skill's own venv) ----
+# Wheel range of onnxruntime, hardcoded so the doctor needs no network. Checked 2026-12-09 against
+# https://pypi.org/pypi/onnxruntime/json : release 1.32.0 declares Python 3.11-3.14 (requires_python >=3.11);
+# older releases cover 3.9 (last: 1.19.2) and 3.10 (last: 1.23.2). Python 3.15 and newer: no wheel.
+# Update ONNX_PY_MAX_MINOR and the pins when PyPI adds a Python version.
+ONNX_PY_MIN_MINOR=9
+ONNX_PY_MAX_MINOR=14
+onnx_pin_for_minor() {  # python minor version -> onnxruntime pin ("" = no wheel)
+  case "$1" in 9) echo 1.19.2 ;; 10) echo 1.23.2 ;; 11|12|13|14) echo 1.32.0 ;; *) echo "" ;; esac
+}
+onnx_cache_dir() {
+  if [ -n "${XDG_CACHE_HOME:-}" ]; then echo "$XDG_CACHE_HOME/media-sensitive"
+  elif [ "$(uname -s 2>/dev/null)" = "Darwin" ]; then echo "$HOME/Library/Caches/media-sensitive"
+  else echo "$HOME/.cache/media-sensitive"; fi
+}
+py_minor() {  # "3.15" -> 15 ; interpreter path -> its minor ("" when not Python 3)
+  local v="$1"
+  case "$v" in 3.*) ;; *) v="$("$1" -c 'import sys; print("%d.%d" % sys.version_info[:2])' 2>/dev/null </dev/null)" ;; esac
+  case "$v" in 3.[0-9]|3.[0-9][0-9]) echo "${v#3.}" ;; *) echo "" ;; esac
+}
+# Exit 0 = numpy+onnxruntime importable by MEDIA_SENSITIVE_PYTHON, else python3, else the cache venv.
+probe_onnxruntime() {
+  local py out
+  [ -n "${DOCTOR_PYVER:-}" ] && return 1
+  if [ -n "${MEDIA_SENSITIVE_PYTHON:-}" ]; then
+    py="$(command -v "$MEDIA_SENSITIVE_PYTHON" 2>/dev/null)" || return 1
+  else
+    if command -v python3 >/dev/null 2>&1 && out="$(python3 -c 'import onnxruntime, numpy; print(onnxruntime.__version__)' 2>/dev/null </dev/null)"; then
+      echo "$out"; return 0
+    fi
+    py="$(onnx_cache_dir)/venv/bin/python"
+    [ -x "$py" ] || return 1
+  fi
+  out="$("$py" -c 'import onnxruntime, numpy; print(onnxruntime.__version__)' 2>/dev/null </dev/null)" || return 1
+  echo "$out (via $py)"
+}
+export -f onnx_cache_dir probe_onnxruntime
+
 # ---- pure-bash JSON helpers (no python3 needed) ----
 jstr() {  # JSON string from $1; non-ASCII/control bytes are dropped so output is always valid
   local s
@@ -125,6 +167,53 @@ while IFS=$'\t' read -r name level check purpose brew apt dnf pacman zypper apk 
   fi
   r_name+=("$name"); r_level+=("$level"); r_status+=("$status"); r_purpose+=("$purpose"); r_ver+=("$ver"); r_url+=("$url")
 done < "$REQ"
+
+# When the onnxruntime row is missing: explain the interpreter situation and build the venv recipe.
+onnx_venv_cmd=""
+onnx_hint() {
+  local venv defmin="" defpy="" m p cand pin best="" bestmin=-1 others="" seen=" "
+  venv="$(onnx_cache_dir)/venv"
+  if [ -n "${DOCTOR_PYVER:-}" ]; then defmin="$(py_minor "$DOCTOR_PYVER")"; defpy="python3"
+  elif command -v python3 >/dev/null 2>&1; then defmin="$(py_minor python3)"; defpy="python3"; fi
+  if [ -n "$defpy" ] && [ -n "$defmin" ] && [ "$defmin" -ge $ONNX_PY_MIN_MINOR ] && [ "$defmin" -le $ONNX_PY_MAX_MINOR ]; then
+    best="$defpy"; bestmin="$defmin"
+    notes+=("onnxruntime: python3 (3.$defmin) has a wheel but numpy/onnxruntime are not installed in it; keep them out of system Python and use the skill venv")
+  else
+    if [ -z "$defpy" ]; then notes+=("onnxruntime: python3 not found")
+    else notes+=("onnxruntime: python3 is 3.$defmin, which has no onnxruntime wheel (supported: 3.$ONNX_PY_MIN_MINOR-3.$ONNX_PY_MAX_MINOR); the scan needs another interpreter")
+    fi
+    if [ -n "${DOCTOR_PY_CANDIDATES:-}" ]; then cand="$DOCTOR_PY_CANDIDATES"
+    else
+      cand=""
+      for m in 14 13 12 11 10 9; do
+        for p in "$(command -v python3.$m 2>/dev/null)" "/opt/homebrew/opt/python@3.$m/bin/python3.$m" "/usr/local/opt/python@3.$m/bin/python3.$m"; do
+          [ -n "$p" ] && cand="$cand $p"
+        done
+      done
+      cand="$cand /usr/bin/python3"
+    fi
+    for p in $cand; do
+      [ -x "$p" ] || continue
+      m="$(py_minor "$p")"
+      [ -n "$m" ] && [ "$m" -ge $ONNX_PY_MIN_MINOR ] && [ "$m" -le $ONNX_PY_MAX_MINOR ] || continue
+      case "$seen" in *" $m "*) continue ;; esac   # one interpreter per minor version
+      seen="$seen$m "
+      others="${others:+$others, }3.$m=$p"
+      if [ "$m" -gt "$bestmin" ]; then best="$p"; bestmin="$m"; fi
+    done
+    if [ -n "$others" ]; then notes+=("onnxruntime: compatible interpreters found: $others")
+    else notes+=("onnxruntime: no compatible interpreter (3.$ONNX_PY_MIN_MINOR-3.$ONNX_PY_MAX_MINOR) found; install one first (macOS: brew install python@3.13; Debian/Ubuntu: apt install python3.12-venv; Fedora: dnf install python3.12) and re-run")
+    fi
+  fi
+  if [ -n "$best" ]; then
+    pin="$(onnx_pin_for_minor "$bestmin")"
+    printf -v onnx_venv_cmd '%q -m venv %q && %q/bin/pip install numpy onnxruntime==%s' "$best" "$venv" "$venv" "$pin"
+    notes+=("onnxruntime: venv recipe (the skill's own environment, not system Python): $onnx_venv_cmd ; then run the scan with MEDIA_SENSITIVE_PYTHON=$venv/bin/python (scan.py also finds this venv by itself)")
+  fi
+}
+for i in "${!r_name[@]}"; do
+  [ "${r_name[$i]}" = onnxruntime ] && [ "${r_status[$i]}" = missing ] && onnx_hint
+done
 
 uniq_words() { printf '%s\n' "$@" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' ' | sed 's/ *$//'; }
 
@@ -181,6 +270,8 @@ ${SUDO}zypper dup --from packman --allow-vendor-change"
 }
 compute_plan req "${pkgs_req[@]:-}"
 compute_plan all "${pkgs_req[@]:-}" "${pkgs_opt[@]:-}"
+# The skill venv is part of the "all" plan only (onnxruntime is recommended, not required).
+[ -n "$onnx_venv_cmd" ] && all_cmd="${all_cmd:+$all_cmd && }$onnx_venv_cmd"
 
 if [ $all -eq 1 ]; then sel=all; else sel=req; fi
 sel_cmd="${sel}_cmd"; sel_pre="${sel}_pre"; sel_manual="${sel}_manual"; sel_block="${sel}_block"

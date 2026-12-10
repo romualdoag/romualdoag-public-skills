@@ -217,6 +217,71 @@ def check_real_skills(fail, tmp):
             fail("doctor: %s heic probe left temp files: %r" % (os.path.relpath(f, ROOT), left))
 
 
+def fake_python(tmp, minor):
+    """An executable that answers the doctor's version query like Python 3.<minor> (nothing is installed)."""
+    d = os.path.join(tmp, "fakepy%d" % minor)
+    os.makedirs(d, exist_ok=True)
+    f = os.path.join(d, "python3.%d" % minor)
+    with open(f, "w") as fh:
+        fh.write("#!/bin/sh\necho 3.%d\n" % minor)
+    os.chmod(f, 0o755)
+    return f
+
+
+def check_onnx_python(fail, tmp):
+    """onnxruntime row: per-version wheel rule, compatible interpreters, venv recipe (all simulated)."""
+    script = os.path.join(ROOT, "plugins", "media-sensitive", "skills", "media-sensitive", "scripts", "check_prereqs.sh")
+    cache = os.path.join(tmp, "cache")
+    fakes = {m: fake_python(tmp, m) for m in (9, 10, 13, 15)}
+    venv = os.path.join(cache, "media-sensitive", "venv")
+
+    def doctor(pyver, cands, args=("--json",)):
+        env = {"DOCTOR_PYVER": pyver, "DOCTOR_PY_CANDIDATES": " ".join(cands), "XDG_CACHE_HOME": cache,
+               "DOCTOR_PM": "brew", "MEDIA_SENSITIVE_PYTHON": ""}
+        rc, out, _ = run(script, list(args), env)
+        return out
+
+    def notes_of(out):
+        return "\n".join(json.loads(out)["notes"])
+
+    # (default version, candidates, expected interpreter, expected pin)
+    cases = [
+        ("3.9", [], "python3", "1.19.2"),
+        ("3.10", [], "python3", "1.23.2"),
+        ("3.15", [fakes[9], fakes[13]], fakes[13], "1.32.0"),     # no wheel: best compatible interpreter
+        ("3.15", [fakes[9], fakes[15]], fakes[9], "1.19.2"),      # 3.15 candidate is not compatible
+        ("3.15", [fakes[10]], fakes[10], "1.23.2"),
+    ]
+    for pyver, cands, py, pin in cases:
+        out = doctor(pyver, cands)
+        n = notes_of(out)
+        want = "%s -m venv %s && %s/bin/pip install numpy onnxruntime==%s" % (py, venv, venv, pin)
+        if want not in n:
+            fail("onnx py%s %r: recipe %r missing in notes: %s" % (pyver, cands, want, n))
+        if "3.11+: latest" in n:
+            fail("onnx py%s: stale '3.11+: latest' hint" % pyver)
+        if pyver == "3.15":
+            if "no onnxruntime wheel" not in n or "compatible interpreters found" not in n:
+                fail("onnx py3.15: wheel/compatible-interpreter hint missing: %s" % n)
+            if fakes[15] in n.split("compatible interpreters found:")[1].split("\n")[0]:
+                fail("onnx py3.15: incompatible interpreter listed as compatible")
+        data = json.loads(out)
+        if "MEDIA_SENSITIVE_PYTHON" not in n or want.replace("\\", "") not in data["install_all"]:
+            fail("onnx py%s: install_all lacks the venv step or notes lack MEDIA_SENSITIVE_PYTHON" % pyver)
+        if "venv" in data["install_required"]:
+            fail("onnx py%s: venv must not be part of install_required" % pyver)
+    # nothing compatible at all -> no recipe, explicit instruction
+    out = doctor("3.15", [fakes[15]])
+    n = notes_of(out)
+    if "no compatible interpreter" not in n or "-m venv" in n or "-m venv" in json.loads(out)["install_all"]:
+        fail("onnx py3.15 without alternatives: expected 'no compatible interpreter' and no recipe: %s" % n)
+    # the venv step is a plan only: DRYRUN executes nothing and creates no venv
+    rc, out, _ = run(script, ["--install", "--all"], {"DOCTOR_PYVER": "3.9", "DOCTOR_PM": "brew", "DOCTOR_DRYRUN": "1",
+                                                     "XDG_CACHE_HOME": cache, "MEDIA_SENSITIVE_PYTHON": ""})
+    if "-m venv" not in out or "dry-run: nothing executed" not in out or os.path.exists(venv):
+        fail("onnx --install --all dry-run: venv step missing or something was created: %r" % out[-300:])
+
+
 def run_all():
     failures = []
     tmp = tempfile.mkdtemp(prefix="doctor-test-")
@@ -226,6 +291,7 @@ def run_all():
         check_install_behaviour(failures.append, tmp)
         check_no_python(failures.append, tmp)
         check_real_skills(failures.append, tmp)
+        check_onnx_python(failures.append, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return failures
