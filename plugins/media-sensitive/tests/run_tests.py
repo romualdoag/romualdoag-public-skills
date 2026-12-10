@@ -103,6 +103,38 @@ def gradient(path):
     return sum(abs(b[i] - b[i - 1]) for i in range(1, len(b)) if i % 128)
 
 
+def g5_exclude_list(work):
+    """G5: --exclude-list FILE skips the listed files (repair-first from media-repair)
+    with the reason, before any grouping, decode or model call. Synthetic only."""
+    lib = os.path.join(work, "g5lib")
+    img(os.path.join(lib, "keep.jpg"))
+    img(os.path.join(lib, "broken.jpg"))
+    m = write_json(os.path.join(work, "g5mock.json"), {"files": {
+        "keep.jpg": {"det_core": 0.02, "second": 0.05},
+        "broken.jpg": {"det_core": 0.02, "second": 0.05}}})
+    r = scan([lib], os.path.join(work, "g5out0"), m, ["--min-age", "10"])
+    check("G5 without --exclude-list: both files are scanned",
+          r.returncode == 0 and tier_of(plan_of(os.path.join(work, "g5out0")), "broken.jpg") == "safe")
+    excl = os.path.join(work, "g5excl.txt")
+    open(excl, "w").write("# repair-first files from media-repair\n\n%s\n" % os.path.join(lib, "broken.jpg"))
+    out = os.path.join(work, "g5out")
+    r = scan([lib], out, m, ["--min-age", "10", "--exclude-list", excl])
+    plan = plan_of(out)
+    skipped = {os.path.basename(s["path"]): s["reason"] for s in plan["skipped"]}
+    check("G5 listed file is skipped with the reason (never grouped or analysed)",
+          r.returncode == 0 and tier_of(plan, "broken.jpg") is None
+          and "broken.jpg" in skipped and "repair-first" in skipped["broken.jpg"]
+          and "--exclude-list" in skipped["broken.jpg"])
+    check("G5 unlisted file is still scanned", tier_of(plan, "keep.jpg") == "safe")
+    check("G5 plan records the exclude list", plan["settings"].get("exclude_list") == os.path.realpath(excl))
+    check("G5 summary groups the excluded reason",
+          "repair-first" in open(os.path.join(out, "summary.txt")).read())
+    r = scan([lib], os.path.join(work, "g5out-missing"), m,
+             ["--exclude-list", os.path.join(work, "nope.txt")])
+    check("G5 missing list file is refused",
+          r.returncode != 0 and "--exclude-list not found" in (r.stderr + r.stdout))
+
+
 def main():
     work = tempfile.mkdtemp(prefix="ms-tests-")
     os.environ["XDG_CACHE_HOME"] = os.path.join(work, "xdg")  # P7: never the real user cache
@@ -305,6 +337,7 @@ def run(work):
         "a_agree.jpg": {"det_core": 0.99, "second": 0.99}}})
     scan([lib], os.path.join(work, "o6"), nm)
     check("second opinion unavailable -> no sensitive tier, only review", tier_of(plan_of(os.path.join(work, "o6")), "a_agree.jpg") == "review")
+    g5_exclude_list(work)
 
     # ---- fetch_models ------------------------------------------------------------------
     blob = os.path.join(work, "fake.onnx")

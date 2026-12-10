@@ -7,6 +7,7 @@ Usage:
                      [--overrides overrides.csv] [--layout year|keep]
                      [--accept-date-only] [--min-age MINUTES] [--include-sensitive]
                      [--cache FILE]
+                     [--exclude-list FILE]
 
 --min-age (default 10): skip files modified in the last N minutes - they may still
 be syncing (iCloud) or extracting (Takeout). Re-run later; finished files are kept.
@@ -16,6 +17,10 @@ present and settled, so runs never split a capture in two.
 --cache (default: the shared metadata cache under the user cache dir,
 medialib.default_cache_path(); pass "" to disable): expensive reads (exiftool rows)
 are reused across scans - an unchanged library is barely re-read on the second run.
+--exclude-list FILE: skip the listed files (one path per line, `#` comments allowed)
+  - e.g. files media-repair flagged `repair-first`. Skipped files are counted in
+  the summary and listed in plan.json `ignored` with the reason; nothing about
+  them is planned or dated.
 --accept-date-only: organise files whose only evidence is a date without time
 (WhatsApp IMG-YYYYMMDD-WAnnnn, "holiday 2019-07-04.jpg") as YYYY-MM-DD_000000,
 ordered by the WhatsApp counter / original name. Default: send them to review.
@@ -65,7 +70,7 @@ SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseven
 def parse_args(argv):
     a = {"src": [], "dest": None, "out": None, "tz": "local", "video_utc": True,
          "overrides": None, "layout": "year", "date_only": False, "min_age": 10.0,
-         "include_sensitive": False, "cache": ml.default_cache_path()}
+         "include_sensitive": False, "cache": ml.default_cache_path(), "exclude_list": None}
     it = iter(argv)
     for x in it:
         if x == "--dest":
@@ -88,6 +93,8 @@ def parse_args(argv):
             a["cache"] = next(it) or None
         elif x == "--min-age":
             a["min_age"] = float(next(it))
+        elif x == "--exclude-list":
+            a["exclude_list"] = next(it)
         elif x.startswith("--"):
             sys.exit(f"unknown option {x}")
         else:
@@ -250,7 +257,18 @@ def main():
     files, placeholders, fresh = [], [], []
     now = dt.datetime.now().timestamp()
     sens_skipped = []
+    excluded = []
+    exclude_set = set()
+    exclude_src = None
+    if a["exclude_list"]:
+        exclude_src = os.path.abspath(a["exclude_list"])
+        if not os.path.isfile(exclude_src):
+            sys.exit(f"--exclude-list not found: {a['exclude_list']}")
+        exclude_set = ml.load_exclude_list(exclude_src)
     for root, p in walk(a["src"]):
+        if ml.is_excluded(p, exclude_set):
+            excluded.append((root, p))
+            continue
         if is_sensitive(p) and (in_dir(p, QUARANTINE_DIR) or not a["include_sensitive"]):
             sens_skipped.append((root, p))
             continue
@@ -328,6 +346,7 @@ def main():
                       "into DEST/_sensivel/; _quarentena/ is never touched)")
                for r, p in sens_skipped]
     others += [(r, p, reason) for r, p, reason in ph_wait]
+    others += [(r, p, ml.EXCLUDE_LIST_REASON) for r, p in excluded]
     others += [(r, p, f"modified less than {a['min_age']:g} min ago (or part of a group that "
                       "is) - still syncing/extracting? re-run later") for r, p in fresh]
     overrides = load_overrides(a["overrides"])
@@ -459,6 +478,7 @@ def main():
             "created": dt.datetime.now().isoformat(timespec="seconds"), "dest": dest,
             "sources": [os.path.abspath(s) for s in a["src"]], "tz": a["tz"],
             "video_utc": a["video_utc"], "operations": ops,
+            "exclude_list": exclude_src,
             "groups": [{"main": g["main"], "members": g["members"], "sidecars": g["sidecars"],
                         "edited": g["edited"], "takeout": g["takeout"],
                         "takeouts": g["takeouts"], "final": g.get("final"),
@@ -538,6 +558,9 @@ def main():
              tfolders_line,
              f"review needed: {len(review)} (see review.csv)",
              f"skipped: {n_ph} cloud placeholder(s), {len(fresh)} still changing"]
+    if excluded:
+        lines.append(f"excluded: {len(excluded)} file(s) via --exclude-list "
+                     "(repair-first: fix with media-repair first)")
     n_wa = sum(1 for g in planned if g["date"].get("wa_invented_time"))
     if n_wa:
         lines.append(f"WhatsApp invented time (flag {ml.WA_INVENTED_FLAG}): {n_wa} group(s) - only "

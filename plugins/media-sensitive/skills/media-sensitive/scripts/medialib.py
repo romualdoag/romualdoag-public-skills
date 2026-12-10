@@ -1967,3 +1967,52 @@ def exiftool_json_cached(cache, paths, versions=None, extra=None, min_age_s=0):
             for a in by_real[real]:
                 out[a] = row
     return out
+
+
+# ------------------------------------------------------- --exclude-list (G5)
+# Shared `--exclude-list FILE` for every scan (organize, dedup, sensitive,
+# convert): one path per line. Files media-repair flagged `repair-first` can be
+# listed here so sibling scans skip them instead of planning work on broken
+# input. Skipped files are reported with EXCLUDE_LIST_REASON.
+EXCLUDE_LIST_REASON = "excluded by --exclude-list (repair-first: fix with media-repair first)"
+
+
+def load_exclude_list(path):
+    """Read an exclude-list file, return a set of normalized absolute paths.
+
+    Blank lines and `#` comments are skipped. `~` is expanded. Relative entries
+    resolve against the list file's own directory (absolute paths recommended).
+    Both the absolute and the symlink-resolved (realpath) form of every entry
+    are stored, so scans match files however they were walked to.
+    Raises FileNotFoundError when the list file does not exist.
+    """
+    base = os.path.dirname(os.path.abspath(path))
+    out = set()
+    with open(os.path.abspath(path), encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if not line or line.startswith("#"):
+                continue
+            line = os.path.expanduser(line)
+            if not os.path.isabs(line):
+                line = os.path.join(base, line)
+            ap = os.path.abspath(os.path.normpath(line))
+            try:
+                rp = os.path.realpath(ap)
+            except OSError:
+                rp = ap
+            out.update((ap, os.path.normcase(ap), rp, os.path.normcase(rp)))
+    return out
+
+
+def is_excluded(path, exclude_set):
+    """True when `path` is listed in a set from load_exclude_list()."""
+    if not exclude_set:
+        return False
+    ap = os.path.abspath(path)
+    try:
+        rp = os.path.realpath(path)
+    except OSError:
+        rp = ap
+    return ap in exclude_set or os.path.normcase(ap) in exclude_set or \
+        rp in exclude_set or os.path.normcase(rp) in exclude_set

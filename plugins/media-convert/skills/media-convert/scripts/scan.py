@@ -7,7 +7,7 @@ Usage:
         [--crf N] [--preset slow|slower|veryslow] [--min-saving 0.10]
         [--output replace|beside] [--backup-dir NAME] [--deinterlace keep|bwdif]
         [--ac3 aac|copy] [--sdr-copy] [--drop-data-streams] [--extract-bitmap-subs]
-        [--include-excluded] [--drop-hdr10plus] [--allow-lossy-from-master]
+        [--include-excluded] [--exclude-list FILE] [--drop-hdr10plus] [--allow-lossy-from-master]
         [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City]
 
 ffmpeg/ffprobe: --ffmpeg/--ffprobe, else env MEDIA_CONVERT_FFMPEG / MEDIA_CONVERT_FFPROBE,
@@ -25,6 +25,9 @@ Folders `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter cas
 at any depth) are quarantine/output areas of sibling skills and of a previous convert
 run: scan skips them by default and records `include_excluded: false` in the plan
 settings. Pass `--include-excluded` to scan them anyway.
+`--exclude-list FILE` skips the listed files (one path per line, `#` comments
+allowed) - e.g. files media-repair flagged `repair-first`. They are recorded as
+`never` items (rule N0) with the reason, so no probe, decode or plan touches them.
 
 Writes only to PLAN_DIR: plan.json (deterministic: sorted keys, only `created` varies),
 report.csv, review.csv, report.html (class counts, per-file reason, planned losses, estimated work,
@@ -119,6 +122,8 @@ def parse_args(argv):
     ap.add_argument("--extract-bitmap-subs", action="store_true")
     ap.add_argument("--include-excluded", action="store_true",
                     help="also scan default-excluded folders (_sensivel/, _duplicados/, media-convert-backup/)")
+    ap.add_argument("--exclude-list", default=None,
+                    help="skip files listed here (one path per line), e.g. repair-first files from media-repair")
     ap.add_argument("--drop-hdr10plus", action="store_true")
     ap.add_argument("--allow-lossy-from-master", action="store_true")
     ap.add_argument("--ffmpeg")
@@ -136,6 +141,7 @@ def build_settings(a):
         "drop_data_streams": a.drop_data_streams, "extract_bitmap_subs": a.extract_bitmap_subs,
         "drop_hdr10plus": a.drop_hdr10plus, "allow_lossy_from_master": a.allow_lossy_from_master,
         "include_excluded": a.include_excluded, "min_age_s": a.min_age, "tz": a.tz,
+        "exclude_list": os.path.abspath(a.exclude_list) if a.exclude_list else None,
     })
     if a.crf is not None:  # --crf N: base CRF of the profile in use; the SD variant stays one lower
         st["crf_h264"] = a.crf
@@ -373,6 +379,13 @@ def scan(a):
 
     entries = sorted(walk(roots, st["backup_dir"], st["include_excluded"]),
                      key=lambda e: (e[0], nfc(os.path.relpath(e[3], e[1]))))
+    # G5: files the user listed (e.g. repair-first from media-repair) are recorded
+    # as never/N0 items with the reason - no probe, decode or plan touches them.
+    exclude_set = set()
+    if st["exclude_list"]:
+        if not os.path.isfile(st["exclude_list"]):
+            sys.exit("--exclude-list not found: %s" % a.exclude_list)
+        exclude_set = ml.load_exclude_list(st["exclude_list"])
     # target-collision pre-pass: two sources -> same target name, or target already on disk
     counts = {}
     for _i, _r, kind, p in entries:
@@ -511,6 +524,13 @@ def scan(a):
                          "pts_count": None, "sidecars_renamed": []})
             items.append(_finish(item, d))
             continue
+        if ml.is_excluded(p, exclude_set):
+            d = cl.Decision("never", "N0", ml.EXCLUDE_LIST_REASON, None, [], [], [])
+            item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
+                         "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
+                         "pts_count": None, "sidecars_renamed": []})
+            items.append(_finish(item, d))
+            continue
         ctx, stt = pre[p]
         meta = metas.get(p, {})
         bt = getattr(stt, "st_birthtime", None)
@@ -615,6 +635,9 @@ def summary_lines(plan, after_apply=False):
         lines = ["media-convert scan summary (read-only plan; nothing was changed)"]
     lines += ["files considered: %d" % len(items), ""]
     lines += ["%-13s %d" % (c, len(by_cls[c])) for c in CLASSES]
+    n_excl = sum(1 for it in items if it["rule"] == "N0")
+    if n_excl:
+        lines += ["excluded via --exclude-list: %d (repair-first: fix with media-repair first)" % n_excl]
     lines += ["", "by rule: " + ", ".join("%s=%d" % kv for kv in sorted(by_rule.items())), "",
               "to write: %d files, %.2f GiB; re-encode media time: %.1f h" % (
                   len(work), work_bytes / 2 ** 30, re_secs / 3600.0),

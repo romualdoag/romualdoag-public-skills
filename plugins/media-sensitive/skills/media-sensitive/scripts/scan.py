@@ -11,6 +11,8 @@ Usage:
   --cache FILE     the shared content cache (default: the shared cache under the user cache
                    dir, medialib.default_cache_path(); pass "" to disable). File hashes are
                    reused across scans - a second scan of an unchanged library re-hashes 0 files.
+  --exclude-list FILE  skip the listed files (one path per line, `#` comments allowed) -
+                       e.g. repair-first files from media-repair; reported as skipped with the reason
   --sensitive-at X     detector score needed for `sensitive` (default 0.60; lower = stricter)
   --review-at X        detector score needed for `review` (default 0.35)
   --no-second-opinion  run the detector alone: NOTHING can then be `sensitive`, only `review`
@@ -597,6 +599,8 @@ def main(argv=None):
     ap.add_argument("--min-age", type=float, default=10.0)
     ap.add_argument("--cache", default=ml.default_cache_path(),
                     help="shared content cache (default: %(default)s; pass \"\" to disable)")
+    ap.add_argument("--exclude-list", default=None,
+                    help="skip files listed here (one path per line), e.g. repair-first files from media-repair")
     ap.add_argument("--sensitive-at", type=float)
     ap.add_argument("--review-at", type=float)
     ap.add_argument("--no-second-opinion", action="store_true")
@@ -679,6 +683,21 @@ def main(argv=None):
     files, placeholders, fresh = [], set(), set()
     for root, p in walk(roots, skipped):
         files.append((root, p))
+    # G5: files the user listed (e.g. repair-first from media-repair) are skipped
+    # with the reason before any grouping, decode or model call.
+    exclude_src = None
+    if a.exclude_list:
+        exclude_src = os.path.realpath(a.exclude_list)
+        if not os.path.isfile(exclude_src):
+            sys.exit("--exclude-list not found: %s" % a.exclude_list)
+        exclude_set = ml.load_exclude_list(exclude_src)
+        kept = []
+        for r, p in files:
+            if ml.is_excluded(p, exclude_set):
+                skipped.append({"path": p, "reason": ml.EXCLUDE_LIST_REASON})
+            else:
+                kept.append((r, p))
+        files = kept
     # User rule: Live Photo units and HEIC/HEIF files are excluded BEFORE any decode, frame, thumbnail
     # or model call (only metadata/headers are read).
     try:
@@ -759,6 +778,7 @@ def main(argv=None):
     second_on = not a.no_second_opinion and (backend.name != "mock" or backend.second_on)
     settings = {"thresholds": {k: round(v, 4) for k, v in sorted(th.items())},
                 "min_age_min": a.min_age, "even_points": a.even_points, "scene_threshold": a.scene_threshold,
+                "exclude_list": exclude_src,
                 "second_opinion": second_on,
                 "blur": not a.no_blur, "roots": sorted(roots), "classifier": backend.info,
                 "provisional_thresholds": True,

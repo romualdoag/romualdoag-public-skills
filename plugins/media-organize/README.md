@@ -57,6 +57,9 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
   inteira recebe. O marcador não altera data, sequência nem colisões. Pastas
   `_sensivel/` são **ignoradas por padrão** (contadas no resumo); com
   `--include-sensitive` vão para `DEST/_sensivel/AAAA/`. `_quarentena/` nunca é tocada.
+- **Lista de exclusão:** com `--exclude-list ARQUIVO` (um caminho por linha) o scan
+  pula esses arquivos - por exemplo, os que o media-repair marcou como `repair-first`.
+  Eles aparecem em `ignored` no `plan.json` com o motivo e na contagem do `summary.txt`.
 - **Bibliotecas vivas:** pula arquivos (e grupos) alterados nos últimos 10 min
   e placeholders do iCloud; rodadas incrementais.
 - **Takeout em partes:** passe todas as partes (`Takeout`, `Takeout (1)`…): o

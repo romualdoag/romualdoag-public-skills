@@ -59,3 +59,5 @@ Research notes behind the sources are summarised in the plugin README.
 Corrections made to the tests themselves: two expected UTC->local values were
 computed wrongly by hand (the code was right) - fixed after checking with
 `datetime.fromtimestamp`.
+
+| 29 | media-consolidate SPEC gap G5 (#65) + sibling convention | no shared way to skip files media-repair flagged `repair-first`: every scan planned broken input the user already knew about | shared `medialib.load_exclude_list()` / `is_excluded()` + `EXCLUDE_LIST_REASON`; `scan.py --exclude-list FILE` (one path per line, `#` comments; missing file refused): listed files never enter units/metadata, land in `plan.json ignored` with the reason, counted in `summary.txt`, list path recorded as `exclude_list` | `run_tests.py g5_tests` (6 checks: both planned without the flag, listed file unplanned + in `ignored` with the reason, `exclude_list` recorded, summary count, missing file refused); the listed-file checks fail on the previous `scan.py` (sabotage run against `git show origin/main:...`: `unknown option --exclude-list`) |

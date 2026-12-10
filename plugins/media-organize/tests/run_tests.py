@@ -1499,6 +1499,32 @@ def takeout_parts_tests(w):
         and dH.get("source") == "folder name" and dH.get("status") == "low-confidence"
         and rev.get("loc3/Viagem Olinda, 7 de abril de 2018/H.jpg", {}).get("best_guess")
         == "2018-04-07 00:00:00")
+def g5_tests(w):
+    """G5: --exclude-list FILE skips the listed files (repair-first from
+    media-repair). The listed file is reported in plan.json `ignored` with the
+    reason, counted in summary.txt, and never planned or dated. A missing list
+    file is refused. Comments and blank lines in the list are ignored."""
+    r = {}
+    lib, dest = f"{w}/g5lib", f"{w}/g5dest"
+    jpg(f"{lib}/keep.jpg"); exif(f"{lib}/keep.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    jpg(f"{lib}/broken.jpg"); exif(f"{lib}/broken.jpg", "-DateTimeOriginal=2021:05:05 05:05:06")
+    plain, _ = run_scan(lib, dest, f"{w}/g5plan0")
+    m0 = {os.path.relpath(o["src"], lib) for o in plain["operations"]}
+    excl = f"{w}/g5excl.txt"
+    open(excl, "w").write("# repair-first files from media-repair\n\n" + f"{lib}/broken.jpg\n")
+    plan, out = run_scan(lib, dest, f"{w}/g5plan", ["--exclude-list", excl])
+    m = {os.path.relpath(o["src"], lib) for o in plan["operations"]}
+    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", dest, "--out", f"{w}/g5plan_missing",
+            "--tz", TZ, "--min-age", "0", "--exclude-list", f"{w}/no-such-list.txt"], ok=False)
+    r["G5 without --exclude-list both files are planned"] = {"keep.jpg", "broken.jpg"} <= m0
+    r["G5 listed file is not planned"] = "broken.jpg" not in m and "keep.jpg" in m
+    r["G5 listed file reported in ignored with the reason"] = (
+        "broken.jpg" in ign and "repair-first" in ign["broken.jpg"] and "--exclude-list" in ign["broken.jpg"])
+    r["G5 plan.json records the exclude list"] = plan.get("exclude_list") == os.path.abspath(excl)
+    r["G5 summary counts the excluded file"] = "excluded: 1 file(s) via --exclude-list" in out
+    r["G5 missing list file is refused"] = (p.returncode != 0
+                                            and "--exclude-list not found" in (p.stderr + p.stdout))
     return r
 
 
@@ -1716,6 +1742,7 @@ def main():
     loops.update(google_tests(w))
     loops.update(grouping_tests(w))
     loops.update(g4_tests(w))
+    loops.update(g5_tests(w))
     loops.update(wa_tests(w))
     loops.update(wa_anchor_tests(w))
     loops.update(utc_name_tests(w))

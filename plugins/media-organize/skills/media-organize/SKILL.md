@@ -79,6 +79,8 @@ and no reliable GPS-derived one; default the computer's),
 across runs - a young file or a cloud placeholder holds back its WHOLE capture unit).
 The cache stores file paths with sizes and full exiftool rows (dates, GPS) - no media
 bytes; `--cache ""` disables it.
+`--exclude-list FILE` (skip listed paths, e.g. repair-first files from
+media-repair; reported in `ignored` with the reason).
 
 WhatsApp invented time: `IMG-/VID-YYYYMMDD-WAnnnn` files whose EXIF time is the app's own
 counter (same day, seconds 00, HH:MM = counter digits as HHMM) have only a real day. A
