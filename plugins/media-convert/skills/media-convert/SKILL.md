@@ -51,14 +51,15 @@ Show the user `summary.txt`, then walk `review.csv` and `report.html`. Same inpu
 | quality warnings | `warn` | D4: metrics below threshold apply and warn; structural failures still block (setting `quality_warning_policy`) |
 | `--profile compat\|hevc` | `compat` | H.264 CRF 18 (17 for height <= 576) or HEVC CRF 20; HDR/10-bit force HEVC Main 10 |
 | `--recompress` | off | opt-in rule E2 (compliant H.264 -> HEVC, size guard later) |
-| `--allow-lossy-from-master`, `--drop-data-streams`, `--extract-bitmap-subs`, `--drop-hdr10plus` | off | waive V1 / V2 / V3 / V4; the loss is listed in `planned_losses` |
+| `--allow-lossy-from-master`, `--drop-data-streams`, `--drop-hdr10plus` | off | waive V1 / V2 / V4; the loss is listed in `planned_losses` |
+| `--extract-bitmap-subs` | off | waive V3: DVD/PGS/DVB bitmap subtitles are copied bit-exact into `<stem>.<lang>.mks` next to the MP4 (one file per language, verified packet by packet, removed by undo); `xsub` stays V3 |
 
 ### 2. Reading the plan
 Each item has `class`, `rule` (first match wins), `reason`, `planned_changes`, `planned_losses`, `flags`.
 Rule ids: N1 photoslibrary, N2 reference folder, N3 placeholder / too young, N4 Live Photo motion,
 N5 Dolby Vision, N6 spatial, N7 > 61 fps, N8 Apple content identifier, R1 repair-first, K1 keep,
-V1 master, V2 uncarryable data stream, V3 bitmap subtitles, V4 HDR10+, V5 name collision,
-M1 remux, E1 re-encode, E2 optional recompress. Details: `references/decision-table.md`.
+V1 master, V2 uncarryable data stream, V3 bitmap subtitles, V4 HDR10+, V6 interlaced -> HEVC (libx265 cannot
+encode interlaced; use `--profile compat` or `--deinterlace bwdif`), V5 name collision, M1 remux, E1 re-encode, E2 optional recompress. Details: `references/decision-table.md`.
 
 ### 3. Review, apply, undo
 Ask the user, in this order, and do not continue without an answer:
@@ -76,7 +77,10 @@ Ask the user, in this order, and do not continue without an answer:
 What apply checks before it replaces anything (any failure keeps the original and removes the temp file):
 stale plan (size, mtime, SHA-256, ffmpeg/ffprobe/exiftool versions), *.photoslibrary / reference folders, free space
 (2x size + 1 GiB), full decode without errors, codec/tag/pix_fmt, duration within one frame, packet count and
-timestamps, bit-exact video for remux, `moov` before `mdat`, and the metadata parity gate
+timestamps, field order on the stream AND on decoded frames, HDR mastering display / content light level,
+bit-exact video for remux, `moov` before `mdat`, verified `.mks` subtitle sidecars, the macOS AVFoundation
+playability gate (`scripts/apple_playable.swift`; on Linux or without `swift` it is reported as skipped, never as
+passed), and the metadata parity gate
 (`references/parity-allowlist.tsv`, `references/metadata.md`): any lost or changed tag outside the allowlist, any lost
 stream, language, chapter or rotation is a FAIL. File mtime and (macOS) birth time are restored; on Linux birth time
 cannot be set and is reported as skipped.

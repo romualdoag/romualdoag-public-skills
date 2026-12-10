@@ -52,6 +52,8 @@ HEVC_PROFILES_OK = {"Main", "Main 10"}
 HDR_TRANSFERS = {"smpte2084", "arib-std-b67"}
 MASTER_CODECS = {"prores", "ffv1", "rawvideo", "huffyuv", "utvideo", "dnxhd", "cfhd", "v210"}
 BITMAP_SUBS = {"dvd_subtitle", "hdmv_pgs_subtitle", "dvb_subtitle", "xsub"}
+# bitmap codecs the Matroska muxer stores (S_VOBSUB, S_HDMV/PGS, S_DVBSUB); xsub has no Matroska codec id
+MKS_BITMAP_SUBS = {"dvd_subtitle", "hdmv_pgs_subtitle", "dvb_subtitle"}
 TEXT_SUBS = {"subrip", "srt", "ass", "ssa", "webvtt", "text", "subviewer", "subviewer1", "microdvd",
              "jacosub", "realtext", "sami", "stl", "vplayer", "mpl2", "pjs"}
 INTERLACED = {"tt", "bb", "tb", "bt"}
@@ -182,12 +184,40 @@ def uncarryable(probe):
     return out
 
 
+def bitmap_sidecars(probe, stem):
+    """Bitmap subtitle streams grouped by language -> [{'name': '<stem>.<lang>.mks', 'stream_indices': [...],
+    'subtitle_indices': [...]}] in first-appearance order (deterministic). One sidecar per language; several
+    tracks of the same language share it (a .mks holds any number of tracks, in source order)."""
+    groups = collections.OrderedDict()
+    for n, s in enumerate(streams(probe, "subtitle")):
+        if s.get("codec_name") not in BITMAP_SUBS:
+            continue
+        lang = re.sub(r"[^A-Za-z0-9-]", "", str((s.get("tags") or {}).get("language") or "")).lower() or "und"
+        g = groups.setdefault(lang, {"name": "%s.%s.mks" % (stem, lang), "stream_indices": [],
+                                     "subtitle_indices": []})
+        g["stream_indices"].append(s.get("index"))
+        g["subtitle_indices"].append(n)
+    return list(groups.values())
+
+
 def has_mebx(probe):
     return any(s.get("codec_tag_string") == "mebx" for s in streams(probe, "data"))
 
 
 def is_interlaced(v):
     return (v.get("field_order") or "") in INTERLACED
+
+
+def field_order_from_frames(flags):
+    """flags: [(interlaced_frame, top_field_first)] of the first decoded frames. Some demuxers (AVI with DV,
+    for one) leave the stream field_order `unknown` although every frame is interlaced. Returns 'tt'/'bb' when
+    ALL sampled frames are interlaced with one polarity, else None (mixed or progressive: not guessed)."""
+    if not flags or not all(i for i, _t in flags):
+        return None
+    tff = {bool(t) for _i, t in flags}
+    if len(tff) != 1:
+        return None
+    return "tt" if tff.pop() else "bb"
 
 
 def duration_of(probe, meta):
@@ -325,11 +355,19 @@ def decide(probe, meta, ctx, settings=None):
             return _d("review", "V2", "cannot be carried: %s; --drop-data-streams to drop" % ", ".join(bad))
         planned_losses += ["dropped " + b for b in bad]
     bitmap = [s for s in subs if s.get("codec_name") in BITMAP_SUBS]
+    sidecar_changes = []
     if bitmap:
         if not st["extract_bitmap_subs"]:
             return _d("review", "V3", "bitmap subtitles (%s) cannot go in MP4; --extract-bitmap-subs"
                       % bitmap[0].get("codec_name"))
-        planned_losses.append("bitmap subtitles extracted to .mks sidecar")
+        unsupported = sorted({s.get("codec_name") for s in bitmap} - MKS_BITMAP_SUBS)
+        if unsupported:
+            return _d("review", "V3", "bitmap subtitles (%s) cannot be copied into a Matroska .mks sidecar"
+                      % ", ".join(unsupported))
+        # not a loss: the tracks are copied bit-exact next to the MP4 (verified at apply time)
+        for g in bitmap_sidecars(probe, "<stem>"):
+            sidecar_changes.append("bitmap subtitles %s -> sidecar %s (bit-exact copy)" % (
+                ",".join("s%d" % i for i in g["subtitle_indices"]), g["name"]))
 
     # would the video be re-encoded? (K1 failed, so only M1 decides between remux and re-encode)
     m1 = (not recompress) and v_ok(v)
@@ -338,12 +376,20 @@ def decide(probe, meta, ctx, settings=None):
         if not st["drop_hdr10plus"]:
             return _d("review", "V4", "HDR10+ dynamic metadata would be lost; --drop-hdr10plus")
         planned_losses.append("HDR10+ dynamic metadata dropped")
+    if reencode and is_interlaced(v) and st["deinterlace"] != "bwdif":
+        prof = "hevc" if recompress else target_profile(v, st)[0]
+        if prof == "hevc":
+            hint = ("--deinterlace bwdif (10-bit/HDR sources must stay HEVC)" if (bit_depth(v) > 8 or is_hdr(v))
+                    else "--profile compat (H.264 keeps it interlaced) or --deinterlace bwdif")
+            return _d("review", "V6", "interlaced source (%s) would be re-encoded to HEVC, which ffmpeg/libx265 can "
+                      "only write as progressive frames (field order lost, combing baked in); %s"
+                      % (v.get("field_order"), hint))
     if ctx.get("target_collision"):
         return _d("review", "V5", "target file name already exists or two sources map to it (never overwrite)")
 
     flags = []
     if m1:
-        ch = ["video copy (bit-exact)"] + plan_audio(probe, st) + plan_subs(probe)
+        ch = ["video copy (bit-exact)"] + plan_audio(probe, st) + plan_subs(probe) + sidecar_changes
         if ftype not in CONTAINER_OK_TYPES:
             ch.insert(0, "container %s -> mp4" % (ftype or "?"))
         if not tag_ok(v):
@@ -359,7 +405,7 @@ def decide(probe, meta, ctx, settings=None):
         prof = "hevc"
         ch, fl = plan_video(v, prof, st)
         return _d("reencode", "E2", "optional --recompress of a compliant H.264 file (size guard %.2f applies)"
-                  % (1 - st["min_saving"]), prof, ch + plan_audio(probe, st) + plan_subs(probe), planned_losses, fl)
+                  % (1 - st["min_saving"]), prof, ch + plan_audio(probe, st) + plan_subs(probe) + sidecar_changes, planned_losses, fl)
 
     prof, forced = target_profile(v, st)
     ch, fl = plan_video(v, prof, st)
@@ -367,7 +413,7 @@ def decide(probe, meta, ctx, settings=None):
     if forced:
         why += "; " + forced
     return _d("reencode", "E1", why.replace("  ", " "), prof,
-              ch + plan_audio(probe, st) + plan_subs(probe), planned_losses, fl)
+              ch + plan_audio(probe, st) + plan_subs(probe) + sidecar_changes, planned_losses, fl)
 
 
 def _tag(meta, name):

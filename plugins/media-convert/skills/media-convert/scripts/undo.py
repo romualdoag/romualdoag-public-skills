@@ -8,7 +8,7 @@ Per converted item:
     item is refused and reported (you changed it, nothing is lost);
   - the original is restored from the backup only if the backup still matches `backup_sha256`
     (times restored); the original path must be free (or be the converted file itself);
-  - renamed sidecars are renamed back;
+  - renamed sidecars are renamed back; extracted bitmap-subtitle `.mks` sidecars are removed (same SHA rule);
   - `beside` items: only the new file is removed (same SHA rule), the original was never moved.
 Each success appends an `undo` line, so running undo twice is a no-op.
 Exit codes: 0 ok, 1 some items refused, 2 usage error.
@@ -33,10 +33,18 @@ def undo_item(rec, dry):
         return "refused", "converted file is gone: " + target
     if io_.sha256_file(target) != rec["target_sha256"]:
         return "refused", "converted file changed since conversion, kept: " + target
+    subs = rec.get("subtitle_sidecars") or []  # [[path, sha256]] of extracted bitmap-subtitle .mks files
+    for path, sha in subs:
+        if not os.path.isfile(path):
+            return "refused", "subtitle sidecar is gone: " + path
+        if io_.sha256_file(path) != sha:
+            return "refused", "subtitle sidecar changed since conversion, kept: " + path
     if rec["mode"] == "beside":
         if dry:
-            return "dry", "would remove %s" % target
+            return "dry", "would remove %s%s" % (target, "".join(" + " + p for p, _h in subs))
         os.remove(target)
+        for path, _sha in subs:
+            os.remove(path)
         return "undone", "removed %s (original untouched)" % target
     if not backup or not os.path.isfile(backup):
         return "refused", "backup is missing: %s" % backup
@@ -70,6 +78,8 @@ def undo_item(rec, dry):
         os.remove(aside)
     elif os.path.exists(target):
         os.remove(target)
+    for path, _sha in subs:
+        os.remove(path)
     for old, new in rec.get("sidecars", []):
         d = os.path.dirname(src)
         o, n = os.path.join(d, old), os.path.join(d, new)
@@ -90,7 +100,8 @@ def main(argv=None):
     recs = io_.read_journal(plan_dir)
     for r in recs:
         if r.get("op") == "convert":
-            ml.refuse_if_photos_library(r.get("src"), r.get("target"), r.get("backup"), what="journal path")
+            ml.refuse_if_photos_library(r.get("src"), r.get("target"), r.get("backup"),
+                                        *[p for p, _h in r.get("subtitle_sidecars") or []], what="journal path")
     state = io_.item_state(recs)
     only = set(a.only.split(",")) if a.only else None
     todo = [r for r in recs if r.get("op") == "convert" and r.get("status") == "done"

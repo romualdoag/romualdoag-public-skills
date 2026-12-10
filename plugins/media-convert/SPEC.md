@@ -71,8 +71,9 @@ differ from the median delta by more than one time-base tick. `r_frame_rate !=
 avg_frame_rate` is only a hint and must not be used alone. The full PTS list is stored as a
 SHA-256 (`pts_digest`) and a count, and the converter compares them afterwards (§5.1).
 
-**Interlaced**: `field_order in {"tt","bb","tb","bt"}`. `progressive` or `unknown` counts as
-progressive.
+**Interlaced**: `field_order in {"tt","bb","tb","bt"}`. `progressive` counts as progressive. When the
+container reports `unknown` (DV in AVI), the first 12 decoded frames decide: all `interlaced_frame=1` with one
+`top_field_first` value gives `tt`/`bb`; anything else stays progressive (card C06).
 
 **HDR kind**: `smpte2084` = PQ/HDR10, `arib-std-b67` = HLG. HDR10+ is present when the first
 frame's `side_data_list` holds `HDR Dynamic Metadata SMPTE2094-40 (HDR10+)`. Read it with
@@ -96,9 +97,10 @@ frame=side_data_list -of json`; the same probe returns `Mastering display metada
 | K1 | V_OK and TAG_OK and CONT_OK and every audio stream is A_OK and every subtitle is S_OK (data streams of any kind allowed) | keep | already the standard. A missing `faststart` alone is **not** a reason to rewrite: the gain is near zero and every rewrite risks metadata |
 | V1 | lossless or mezzanine source: `codec_name in {"prores","ffv1","rawvideo","huffyuv","utvideo","dnxhd","cfhd","v210"}`, or `h264` with `profile == "High 4:4:4 Predictive"` and `qp 0` | review | a deliberate master; turning it into a lossy file is the user's call (`--allow-lossy-from-master`) |
 | V2 | a data stream that is not DATA_OK (`mebx`, `gpmd`, unknown) or an attachment, and the class would otherwise be remux/reencode | review | it cannot be carried; dropping it needs `--drop-data-streams` (the loss is listed per file) |
-| V3 | bitmap subtitles (`dvd_subtitle`, `hdmv_pgs_subtitle`, `dvb_subtitle`, `xsub`) | review | MP4 cannot hold them; `--extract-bitmap-subs` writes them to a `<stem>.<lang>.mks` sidecar first |
+| V3 | bitmap subtitles (`dvd_subtitle`, `hdmv_pgs_subtitle`, `dvb_subtitle`, `xsub`) | review | MP4 cannot hold them; `--extract-bitmap-subs` writes them to a `<stem>.<lang>.mks` sidecar (one per language, bit-exact copy verified per packet, journaled, undone; see references/metadata.md). `xsub` has no Matroska codec id and stays V3 |
 | V4 | HDR10+ dynamic metadata present and the video would be re-encoded | review | dynamic metadata would be lost (`--drop-hdr10plus`) |
-| V5 | the target file name already exists (extension change), or two sources map to the same target | review | never overwrite (AGENTS.md rule 3) |
+| V6 | (card C06; evaluated after V4, before V5) the source is interlaced, it would be re-encoded, the target profile is `hevc` (forced 10-bit/HDR, `--profile hevc`, or E2) and `--deinterlace bwdif` is not set | review | ffmpeg/libx265 can only write progressive frames: every tested variant (`-flags +ildct+ilme`, `interlace=tff`, `field=1`, `-field_order tt`) gave `interlaced_frame=0` and only a container `tb` tag, so the field order would be lost. The reason names `--profile compat` (8-bit) or `--deinterlace bwdif` |
+| V5 | the target file name, or a planned `.mks` subtitle sidecar, already exists (extension change), or two sources map to the same target | review | never overwrite (AGENTS.md rule 3) |
 | M1 | V_OK, but not TAG_OK, or not CONT_OK (`matroska`, `mpegts`/`.mts`/`.m2ts`, `avi`, `flv`, `3gp` holding H.264/HEVC), or some audio stream is not A_OK, or some subtitle is a text format other than `mov_text` (`subrip`, `ass`, `webvtt`, `text`) | remux | the video bitstream is already standard; only the box or tag changes, so quality is untouched. Interlaced H.264 (AVCHD 1080i) is remuxed, not re-encoded, and flagged `interlaced` in the report |
 | E1 | everything else with a decodable video stream: `mpeg2video`, `mpeg1video`, `mpeg4` (Part 2, Xvid/DivX), `msmpeg4v*`, `wmv1/2/3`, `vc1`, `mjpeg`, `dvvideo`, `h263`, `flv1`, `vp8`, `vp9`, `av1`, `theora`, `svq1/3`, `cinepak`, `indeo*`, H.264 High 10 / 4:2:2 / level > 5.2, HEVC Rext (4:2:2 / 4:4:4), H.264 with HDR transfer | reencode | not playable everywhere; a visually lossless re-encode is the only way to the standard |
 | E2 | K1 matched, the user passed `--recompress` (opt-in space saving with `--profile hevc`), and the source is not HEVC | reencode | optional; subject to the size guard (§3). Never applied by default |
@@ -336,6 +338,11 @@ References: exiftool `-tagsFromFile` [E1], FAQ on file dates [E2], QuickTime tag
 
 ### 4.3 Allowlist (tags allowed to differ)
 
+> Card C06 (L review) tightened this seed: `always` rows that can hold user content now have value or
+> operation conditions, zero dates may only take the source's own CreateDate, and two `meta` box rows were
+> added. The current rows and the reason for each are in `references/metadata.md`; the table below is the
+> C01 seed, kept for history.
+
 Kept as data in `references/parity-allowlist.tsv`
 (`pattern  kind  condition  reason`). The C01 seed, every row observed in the local diff:
 
@@ -408,9 +415,12 @@ must-match, in case a future rule lets such a file through.
 - The stream and metadata parity of §4 passes.
 - `moov` comes before `mdat` (top-level box walk); this must hold after exiftool too
   (verified locally).
-- macOS with `swift` available: `apple_playable.swift TMP` (reused from media-repair) must
-  return `isPlayable: true`. If `swift` is missing this check is reported as skipped, not
-  passed.
+- macOS with `swift` available: `apple_playable.swift TMP` (shared with media-repair through
+  `shared/`) must exit 0 with `isPlayable: true`, no `error`, and every video/audio track playable.
+  If `swift` is missing, or on Linux, this check is reported as `skipped (<reason>)`, not passed.
+- Re-encode: the first decoded frames' `interlaced_frame`/`top_field_first` match the planned field
+  order (the stream tag alone is not trusted). HDR: first-frame mastering display and content light
+  level equal in SEI units (card C06).
 
 ### 5.2 Visual metrics (re-encode only; remux is bit-exact and skips them)
 
@@ -607,7 +617,7 @@ reason)`.
 | 8 | Live Photo pair | MOV 3 s HEVC + `Keys:ContentIdentifier` + same-stem JPEG | N4 never |
 | 9 | Live-like MOV with ContentIdentifier but MPEG-4 Part 2 | as 8, `-c:v mpeg4` | N4 never (rule order beats E1) |
 | 10 | MPEG-2 interlaced 720x576 in `.mpg`, mp2 audio | `-c:v mpeg2video -flags +ilme+ildct -top 1 -c:a mp2` | E1 compat CRF 17; bwdif → 50p; frame count ×2; AAC |
-| 11 | DV in AVI | `-c:v dvvideo -s 720x480 -pix_fmt yuv411p -c:a pcm_s16le` | E1; PCM → AAC; SAR kept |
+| 11 | DV in AVI | `-c:v dvvideo -s 720x480 -pix_fmt yuv411p -c:a pcm_s16le` (+ `setsar=10/11,setfield=bff -flags +ildct`) | E1; PCM → AAC; SAR kept; stays interlaced `bb` (field order read from frames, chroma scaled per field) |
 | 12 | MJPEG full range, odd size 641x361, AVI | `-c:v mjpeg -pix_fmt yuvj420p -s 641x361` | E1; pad to 642x362, range pc kept |
 | 13 | already HEVC hvc1 MP4, AAC | libx265 Main | K1 keep |
 | 14 | audio-less H.264 MKV | `-an` | M1 remux; output has 0 audio streams |
