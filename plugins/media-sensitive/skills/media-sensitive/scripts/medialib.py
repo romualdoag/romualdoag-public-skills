@@ -10,6 +10,7 @@ folder stays self-contained (portable Agent Skills). Keep the copies identical
 """
 import datetime as dt
 import json
+import math
 import os
 import re
 import shutil
@@ -110,17 +111,175 @@ def exiftool_json(paths, extra=None, chunk=500):
     return out
 
 
-def tag(meta, *names):
-    """First non-empty value among tag names (with or without group prefix)."""
+# Explicit group priority for bare tag names (X05). exiftool emits the same value
+# under different groups depending on its version (e.g. 13.25 reports a Matroska
+# duration ONLY as text `Matroska:Duration`, newer versions also emit numeric
+# `Info:Duration`), so scanning keys in row order is version-dependent. tag()
+# resolves bare names through this table (callers may pass groups= to override).
+# An entry ending in "*" matches a group prefix ("Track*" covers Track1, Track2,
+# ...) resolved in sorted key order, so it stays deterministic.
+TAG_GROUPS = {
+    "Duration": ("Info", "Matroska", "QuickTime", "Track*", "MPEG", "ASF", "RIFF", "File", "Composite"),
+    "CreateDate": ("Keys", "QuickTime", "ItemList", "ExifIFD", "EXIF",
+                   "XMP-xmp", "XMP-photoshop", "Composite"),
+    "CreationDate": ("Keys", "QuickTime", "ItemList"),
+    "DateTimeOriginal": ("ExifIFD", "EXIF", "XMP-exif", "IPTC", "Composite"),
+    "MediaCreateDate": ("Track*", "QuickTime"),
+    "TrackCreateDate": ("Track*", "QuickTime"),
+    "ImageWidth": ("ExifIFD", "EXIF", "IFD0", "PNG", "JFIF", "File", "Composite"),
+    "ImageHeight": ("ExifIFD", "EXIF", "IFD0", "PNG", "JFIF", "File", "Composite"),
+    "SourceImageWidth": ("Track*", "QuickTime"),
+    "SourceImageHeight": ("Track*", "QuickTime"),
+    "ImageSize": ("Composite", "File"),
+    "Rotation": ("Composite", "QuickTime", "EXIF"),
+    "Orientation": ("EXIF", "ExifIFD", "IFD0", "Composite"),
+    "Make": ("EXIF", "ExifIFD", "IFD0"),
+    "Model": ("EXIF", "ExifIFD", "IFD0"),
+    "LensModel": ("EXIF", "ExifIFD", "MakerNotes", "Composite"),
+    "CompressorID": ("QuickTime", "Matroska", "Track*", "File"),
+    "VideoCodec": ("QuickTime", "Matroska", "Track*", "File"),
+    "FileType": ("File",),
+    "BitsPerSample": ("EXIF", "ExifIFD", "PNG", "File", "Composite"),
+    "GPSDateStamp": ("GPS", "EXIF", "ExifIFD", "Composite"),
+    "GPSTimeStamp": ("GPS", "EXIF", "ExifIFD", "Composite"),
+    "GPSLatitude": ("GPS", "EXIF", "ExifIFD", "Composite"),
+    "GPSLongitude": ("GPS", "EXIF", "ExifIFD", "Composite"),
+    "OffsetTimeOriginal": ("EXIF", "ExifIFD"),
+    "OffsetTimeDigitized": ("EXIF", "ExifIFD"),
+    "OffsetTime": ("EXIF", "ExifIFD"),
+    "SubSecTimeOriginal": ("EXIF", "ExifIFD"),
+    "ContentIdentifier": ("Keys", "MakerNotes"),
+    "MediaGroupUUID": ("Keys", "MakerNotes"),
+    "BurstUUID": ("Keys", "MakerNotes"),
+    "RunTimeValue": ("Keys",),
+    "RunTimeScale": ("Keys",),
+    "HandlerDescription": ("QuickTime", "Matroska", "Track*", "File"),
+    "Encoder": ("QuickTime", "Matroska", "Track*", "EXIF", "File"),
+    "Software": ("EXIF", "ExifIFD", "QuickTime", "File"),
+    "CompressorName": ("QuickTime", "File"),
+}
+
+_EMPTY_TAG_VALUES = (None, "", "0000:00:00 00:00:00")
+
+
+def _tag_non_empty(value):
+    return value not in _EMPTY_TAG_VALUES
+
+
+def _bare_candidates(meta, name, groups):
+    """Non-empty values for bare tag `name` in priority order: the `groups` in order
+    (deterministic), then the unprefixed key, then a row-order scan (last resort
+    for groups with no listed priority)."""
+    for g in groups or ():
+        if g.endswith("*"):
+            prefix = g[:-1]
+            for k in sorted(meta):
+                grp, sep, base = k.partition(":")
+                if sep and grp.startswith(prefix) and base == name and _tag_non_empty(meta[k]):
+                    yield meta[k]
+        else:
+            v = meta.get(g + ":" + name)
+            if _tag_non_empty(v):
+                yield v
+    v = meta.get(name)
+    if _tag_non_empty(v):
+        yield v
+    for k, v in meta.items():
+        if k.split(":", 1)[-1] == name and _tag_non_empty(v):
+            yield v
+
+
+_DURATION_HMS_RE = re.compile(r"^(?:(\d+):)?(\d{1,3}):(\d{1,2}(?:\.\d+)?)$")
+
+
+def parse_duration(value):
+    """Seconds from an exiftool Duration value, or None. Accepts a number, "8.02 s"
+    and "[H:]MM:SS(.fffffffff)". Why: exiftool 13.25 (Debian stable) reports a
+    Matroska file's duration ONLY as the tag string "00:00:08.021000000", even with
+    -n; float() of it failed, the video got duration 0 and a true re-encode was
+    classified "different" (media-dedup card D11)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v if v > 0 and math.isfinite(v) else None
+    t = str(value).strip()
+    if t.lower().endswith(" s"):
+        t = t[:-2].strip()
+    try:
+        v = float(t)
+        return v if v > 0 and math.isfinite(v) else None
+    except ValueError:
+        pass
+    m = _DURATION_HMS_RE.match(t)
+    if not m:
+        return None
+    v = int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return v if v > 0 else None
+
+
+def _to_number(value):
+    """int/float from an exiftool value ("320" -> 320, "8.021" -> 8.021, "8.02 s" ->
+    8.02), or None when unparsable. Zero is a valid result (Rotation 0)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return (int(v) if v.is_integer() else v) if math.isfinite(v) else None
+    t = str(value).strip()
+    if t.lower().endswith(" s"):
+        t = t[:-2].strip()
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    if not math.isfinite(v):
+        return None
+    return int(v) if v.is_integer() else v
+
+
+def _coerce(value, kind):
+    if kind == "str":
+        return str(value)
+    if kind == "num":
+        return _to_number(value)
+    if kind == "duration":
+        return parse_duration(value)
+    if kind == "datetime":
+        return parse_dt(value)
+    raise ValueError("kind must be one of str/num/duration/datetime, got %r" % (kind,))
+
+
+def tag(meta, *names, groups=None, kind=None):
+    """First non-empty value among tag names (with or without group prefix).
+
+    A bare name resolves through an explicit group priority (the `groups` tuple,
+    defaulting to TAG_GROUPS[name]) instead of exiftool's row order, so the same
+    file gives the same value on exiftool 13.25 and 13.6x. Names that already
+    carry a group ("ExifIFD:DateTimeOriginal") are exact lookups, tried first in
+    argument order. Without `groups`/`kind` the call behaves exactly as before.
+
+    kind=None returns the raw value; "str"/"num"/"duration" (seconds, float) /
+    "datetime" (a parse_dt() tuple) return the parsed value, skipping values that
+    do not parse (then trying the next name)."""
+    if kind is not None and kind not in ("str", "num", "duration", "datetime"):
+        raise ValueError("kind must be one of str/num/duration/datetime, got %r" % (kind,))
     for n in names:
         if ":" in n:
-            v = meta.get(n)
-            if v not in (None, "", "0000:00:00 00:00:00"):
-                return v
+            cands = (meta.get(n),) if _tag_non_empty(meta.get(n)) else ()
         else:
-            for k, v in meta.items():
-                if k.split(":", 1)[-1] == n and v not in (None, "", "0000:00:00 00:00:00"):
-                    return v
+            order = groups if groups is not None else TAG_GROUPS.get(n)
+            if order:
+                cands = _bare_candidates(meta, n, order)
+            else:
+                cands = (item for k, item in meta.items()
+                         if k.split(":", 1)[-1] == n and _tag_non_empty(item))
+        for v in cands:
+            if kind is None:
+                return v
+            parsed = _coerce(v, kind)
+            if parsed is not None:
+                return parsed
     return None
 
 
