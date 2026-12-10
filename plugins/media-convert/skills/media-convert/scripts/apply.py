@@ -140,16 +140,16 @@ X_COLOR = {"color_primaries": "-color_primaries", "color_transfer": "-color_trc"
 
 def mastering_params(hdr):
     md, cll = (hdr or {}).get("mastering_display"), (hdr or {}).get("content_light_level")
-    if not md:
-        return ""
-    def c(k): return int(round(frac(md[k]) * 50000))
-    def l(k): return int(round(frac(md[k]) * 10000))
-    s = "master-display=G(%d,%d)B(%d,%d)R(%d,%d)WP(%d,%d)L(%d,%d)" % (
-        c("green_x"), c("green_y"), c("blue_x"), c("blue_y"), c("red_x"), c("red_y"),
-        c("white_point_x"), c("white_point_y"), l("max_luminance"), l("min_luminance"))
-    if cll:
-        s += ":max-cll=%d,%d" % (cll.get("max_content", 0), cll.get("max_average", 0))
-    return s
+    parts = []
+    if md:
+        def c(k): return int(round(frac(md[k]) * 50000))
+        def l(k): return int(round(frac(md[k]) * 10000))
+        parts.append("master-display=G(%d,%d)B(%d,%d)R(%d,%d)WP(%d,%d)L(%d,%d)" % (
+            c("green_x"), c("green_y"), c("blue_x"), c("blue_y"), c("red_x"), c("red_y"),
+            c("white_point_x"), c("white_point_y"), l("max_luminance"), l("min_luminance")))
+    if cll:  # CLL is carried even without a mastering display (both are optional SEI)
+        parts.append("max-cll=%d,%d" % (cll.get("max_content", 0), cll.get("max_average", 0)))
+    return ":".join(parts)
 
 
 def audio_bitrate(ch):

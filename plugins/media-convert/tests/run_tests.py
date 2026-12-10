@@ -790,6 +790,19 @@ def c06_pure():
     check(ok == [], "zero track date filled from the source movie date passes: %s" % ok)
     bad = par.meta_parity(base, dict(base, **{"Track1:MediaCreateDate": "2026:01:01 10:00:00"}), {})[0]
     check(bad and "MediaCreateDate" in bad[0], "zero track date turned into an invented date fails")
+    real = {"Track1:HandlerType": "vide", "Track1:MediaCreateDate": "2001:02:03 04:05:06", "QuickTime:CreateDate": "2001:02:03 04:05:06"}
+    check(par.meta_parity(real, dict(real, **{"Track1:MediaCreateDate": "2001:02:03 04:05:06"}), {})[0] == [] and
+          par.meta_parity(real, dict(real, **{"Track1:MediaCreateDate": "2002:02:03 04:05:06"}), {"video_transcoded": True})[0],
+          "a real (non-zero) track date must match even after a re-encode")
+    lang = {"Track1:HandlerType": "soun", "Track1:MediaLanguageCode": "por"}
+    check(par.meta_parity(lang, dict(lang, **{"Track1:MediaLanguageCode": "und"}), {"audio_transcoded": True})[0],
+          "a real track language may not become und")
+    check(par.meta_parity({"Track1:HandlerType": "soun", "Track1:MediaLanguageCode": 32767},
+                          {"Track1:HandlerType": "soun", "Track1:MediaLanguageCode": "und"}, {})[0] == [],
+          "unset language sentinel 32767 -> und is allowed")
+    import apply as ap
+    check(ap.mastering_params({"content_light_level": {"max_content": 1000, "max_average": 400}}) == "max-cll=1000,400",
+          "CLL is carried even without a mastering display")
     # 3. hdlr names: muxer defaults may change, a user track name may not
     hs = {"Track1:HandlerType": "soun", "Track1:HandlerDescription": "Core Media Audio"}
     check(par.meta_parity(hs, dict(hs, **{"Track1:HandlerDescription": "SoundHandler"}), {})[0] == [],
@@ -1012,6 +1025,11 @@ def c06_real():
         for n, j in sorted(done.items()):
             v = j.get("verdicts", {}).get("apple_playable", "")
             check(v == "PASS" if mac else v.startswith("skipped ("), "%s: apple_playable verdict %r" % (n, v))
+        if mac:  # the real swift call must also say FAIL: AVFoundation cannot open Matroska
+            r_ = ap.apple_check(pgs0)
+            check(r_["status"] == "FAIL", "real AVFoundation gate rejects an MKV: %s" % r_)
+        else:
+            check(ap.apple_check(pgs0)["status"] == "skipped", "Apple gate is skipped (not passed) off macOS / without swift")
         out = lambda n: os.path.join(lib, os.path.splitext(n)[0] + ".mp4")  # noqa: E731
         if "c6_hdr10_h264.mp4" in done:
             v6 = vstream_of(probe(out("c6_hdr10_h264.mp4")))

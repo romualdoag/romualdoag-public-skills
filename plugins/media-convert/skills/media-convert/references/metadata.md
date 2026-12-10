@@ -31,7 +31,11 @@ stream check, or (c) changed by a planned operation named in the plan (container
 retag). `always` is reserved for (a) and for (b) fields that never hold user content. Anything that can carry user
 metadata - dates, GPS, rotation, Apple Keys (including `ContentIdentifier` / Live Photo pairing), camera make and
 model, XMP, title / description / keywords, track names, chapters, languages - is never allowlisted.
-`tests/run_tests.py` (`c06_pure`) asserts that no row fnmatches a list of such protected keys.
+`tests/run_tests.py` (`c06_pure`) asserts that no row fnmatches a list of such protected keys. Two row families
+touch dates and languages on purpose, and only for an UNSET source value: `zero_date` (source date
+`0000:00:00 00:00:00` -> zero or the source's own CreateDate) and `und_language` (`32767`/empty -> `und`). A real
+source date or language must match; `c06_pure` and the C03 parity tests assert both (`por` -> `und` FAILS, a
+changed non-zero track date FAILS even after a re-encode).
 
 Changes in C06 (before -> after):
 
