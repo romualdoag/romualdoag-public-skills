@@ -37,6 +37,25 @@ import medialib as ml  # noqa: E402
 
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd"}
 STILL_EXT = {"jpg", "jpeg", "jpe", "heic", "heif"}
+
+# N4b motion-photo markers (exiftool tag base names, case-insensitive; the value must not be 0/empty).
+# Google: XMP-GCamera MotionPhoto / MicroVideo (+ their Version/Offset), Container directory item
+# semantic "MotionPhoto". Samsung: EmbeddedVideoType / EmbeddedVideoFile / MotionPhoto_Data (trailer).
+# Takeout JSON: any key that contains one of MOTION_JSON_KEYS (best effort: Takeout JSON has no
+# documented motion field, so this only catches exports that carry one).
+MOTION_TAGS = {"motionphoto", "motionphotoversion", "microvideo", "microvideoversion", "microvideooffset",
+               "embeddedvideotype", "embeddedvideofile", "motionphoto_data"}
+MOTION_JSON_KEYS = ("motionphoto", "microvideo")
+
+
+def cl_marks_motion(meta):
+    for k, v in (meta or {}).items():
+        base = k.split(":", 1)[-1].casefold()
+        if v in (None, "", 0, "0", False):
+            continue
+        if base in MOTION_TAGS or (base.endswith("semantic") and "motionphoto" in str(v).casefold()):
+            return True
+    return False
 SF_DATALESS = 0x40000000  # macOS: iCloud placeholder not downloaded
 PLAN_VERSION = 1
 
@@ -288,6 +307,31 @@ def sidecar_moves(abs_src, abs_target, settings):
 
 
 # --------------------------------------------------------------------------- main scan
+def still_key(name):
+    """(core, copy markers, counter) of a name: `Copy of ` prefixes and a trailing `(n)` / ` (n)`
+    are Takeout/Photos duplicate markers; two names pair only when core AND markers agree."""
+    stem = nfc(os.path.splitext(name)[0]).casefold().strip()
+    copies = 0
+    while stem.startswith("copy of "):
+        stem, copies = stem[8:].lstrip(), copies + 1
+    m = re.match(r"^(.*?)\s?\((\d+)\)$", stem)
+    return (m.group(1), copies, m.group(2)) if m else (stem, copies, "")
+
+
+def same_stem_stills(p):
+    d, name = os.path.split(p)
+    try:
+        siblings = sorted(os.listdir(d), key=nfc)
+    except OSError:
+        return [], []
+    key = still_key(name)
+    return [os.path.join(d, n) for n in siblings if ext_of(n) in STILL_EXT and still_key(n) == key], siblings
+
+
+def motion_still_exists(p):
+    return bool(same_stem_stills(p)[0])
+
+
 def scan(a):
     st = build_settings(a)
     ffmpeg = a.ffmpeg or os.environ.get("MEDIA_CONVERT_FFMPEG") or "ffmpeg"
@@ -361,6 +405,35 @@ def scan(a):
                 still_cache[s] = ml.tag(got.get(os.path.abspath(s), {}), "ContentIdentifier", "MediaGroupUUID")
         return any(still_cache.get(s) == cid for s in stills)
 
+    motion_cache = {}
+
+    def motion_still_pair(p):
+        return motion_still_exists(p)
+
+    def json_marks_motion(path, siblings):
+        j = ml.takeout_json_for(path, siblings)
+        if not j:
+            return False
+        try:
+            with open(os.path.join(os.path.dirname(path), j), encoding="utf-8") as fh:
+                txt = fh.read().casefold()
+        except (OSError, UnicodeError):
+            return False
+        return any(k in txt for k in MOTION_JSON_KEYS)
+
+    def motion_marker(p, meta):
+        if cl_marks_motion(meta):
+            return True
+        stills, siblings = same_stem_stills(p)
+        if json_marks_motion(p, siblings):
+            return True
+        todo = [s for s in stills if s not in motion_cache]
+        if todo:
+            got = ml.exiftool_json(todo, extra=["-a"])
+            for s in todo:
+                motion_cache[s] = cl_marks_motion(got.get(os.path.abspath(s), {})) or json_marks_motion(s, siblings)
+        return any(motion_cache.get(s) for s in stills)
+
     items = []
     for i, root, kind, p in entries:
         rel = nfc(os.path.relpath(p, root))
@@ -403,6 +476,8 @@ def scan(a):
         sub_collision = any(os.path.lexists(os.path.join(root, g["name"])) for g in subs_out)
         ctx = dict(ctx)
         ctx.update({"has_still_pair": lambda p=p, m=meta: has_still_pair(p, m),
+                    "motion_still_pair": lambda p=p: motion_still_pair(p),
+                    "motion_marker": lambda p=p, m=meta: motion_marker(p, m),
                     "decode_stderr": lambda p=p: decode_stderr(ffmpeg, p),
                     "hdr10plus": bool(hdr.get("hdr10plus")), "target_collision": collides(p) or sub_collision})
         d = cl.decide(probe, meta, ctx, st)

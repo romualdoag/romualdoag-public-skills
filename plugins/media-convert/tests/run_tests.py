@@ -1375,6 +1375,91 @@ def c04_real():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def n4b_tests():
+    """C07: probable Live/motion photo without ContentIdentifier (rule N4b), synthetic files only."""
+    tmp = tempfile.mkdtemp(prefix="mc-n4b-")
+    h264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1"]
+
+    def still(path, *exif):
+        sh(FF + ["-f", "lavfi", "-i", "color=red:size=64x48", "-frames:v", "1", path])
+        if exif:
+            sh(["exiftool", "-q", "-overwrite_original"] + list(exif) + [path], ok=False)
+
+    def run(sub, setup):
+        lib = os.path.join(tmp, sub, "lib")
+        os.makedirs(lib)
+        setup(lib)
+        for f in os.listdir(lib):
+            old(os.path.join(lib, f))
+        plan = scan([lib], os.path.join(tmp, sub, "plan"))
+        return lib, {os.path.basename(it["src"]): it for it in plan["items"]}
+
+    def want(its, name, cls, rule):
+        it = its[name]
+        check((it["class"], it["rule"]) == (cls, rule), "N4b fixture %s: got %s/%s, want %s/%s" % (name, it["class"], it["rule"], cls, rule))
+
+    try:
+        # pure decide(): order and boundaries
+        short = mk(); short["format"]["duration"] = "3.0"
+        edge = mk(); edge["format"]["duration"] = "4.5"
+        over = mk(); over["format"]["duration"] = "4.6"
+        d = D(short, MP4, {"motion_still_pair": True})
+        check((d.cls, d.rule, d.reason) == ("never", "N4b", "probable Live/motion photo without ContentIdentifier"), "N4b decide: %s" % (d,))
+        expect(D(edge, MP4, {"motion_still_pair": True}), "never", "N4b", "N4b 4.5 s boundary")
+        expect(D(over, MP4, {"motion_still_pair": True}), "keep", "K1", "N4b 4.6 s is not motion by length")
+        expect(D(short), "keep", "K1", "N4b short alone = normal rules")
+        expect(D(over, MP4, {"motion_marker": True}), "never", "N4b", "N4b marker needs no still/duration")
+        expect(D(short, MP4, {"motion_still_pair": lambda: True}), "never", "N4b", "N4b lazy ctx")
+        cid = {"File:FileType": "MOV", "Keys:ContentIdentifier": "SYNTHETIC-ID"}
+        expect(D(short, cid, {"motion_still_pair": True}), "never", "N4", "N4 wins over N4b")
+        expect(D(short, MP4, {"motion_still_pair": True, "photoslibrary": True}), "never", "N1", "N1 before N4b")
+
+        def setup(lib):
+            j = lambda n: os.path.join(lib, n)
+            make(j("IMG_1.mp4"), h264); still(j("IMG_1.JPG"))             # same stem, case-insensitive
+            make(j("IMG_2(1).mp4"), h264); still(j("IMG_2(1).jpg"))       # Takeout counter
+            make(j("IMG_3 (1).mp4"), h264); still(j("IMG_3(1).jpg"))      # ` (n)` vs `(n)`
+            make(j("Copy of IMG_4.mp4"), h264); still(j("Copy of IMG_4.jpeg"))
+            make(j("IMG_5.mp4"), h264); still(j("IMG_5(1).jpg"))          # different copy marker: no pair
+            make(j("IMG_6.mp4"), h264)                                    # alone
+            make(j("IMG_7.mp4"), h264, d=10); still(j("IMG_7.jpg"))       # long + still: normal rules
+            make(j("IMG_8.mp4"), h264, d=10); still(j("IMG_8.jpg"), "-XMP-GCamera:MotionPhoto=1")
+            make(j("IMG_9.mp4"), h264, d=10)
+            with open(j("IMG_9.mp4.supplemental-metadata.json"), "w") as fh:
+                json.dump({"title": "IMG_9.mp4", "MicroVideo": 1}, fh)
+            make(j("IMG_11.mov"), h264)                                   # CI: still N4
+            sh(["exiftool", "-q", "-overwrite_original", "-Keys:ContentIdentifier=00000000-TEST-0000-0000-0000000000AA", j("IMG_11.mov")], ok=False)
+            still(j("IMG_11.jpg"))
+        lib, its = run("a", setup)
+        for n in ("IMG_1.mp4", "IMG_2(1).mp4", "IMG_3 (1).mp4", "Copy of IMG_4.mp4", "IMG_8.mp4", "IMG_9.mp4"):
+            want(its, n, "never", "N4b")
+        for n in ("IMG_5.mp4", "IMG_6.mp4", "IMG_7.mp4"):
+            want(its, n, "keep", "K1")
+        want(its, "IMG_11.mov", "never", "N4")
+
+        # apply refuses an N4b item from a hand-edited plan (class forged; then class and rule forged)
+        with open(os.path.join(tmp, "a", "plan", "plan.json"), encoding="utf-8") as fh:
+            base = json.load(fh)
+        for label, edit in (("class only", lambda it: it.update({"class": "remux", "target": "IMG_1.mkv"})),
+                            ("class and rule", lambda it: it.update({"class": "remux", "rule": "M1", "target": "IMG_1.mkv"}))):
+            pj = json.loads(json.dumps(base))
+            pj["items"] = [it for it in pj["items"] if it["src"] == "IMG_1.mp4"]
+            edit(pj["items"][0])
+            pdx = os.path.join(tmp, "a", "edit-" + label.replace(" ", "-"))
+            os.makedirs(pdx)
+            with open(os.path.join(pdx, "plan.json"), "w") as fh:
+                json.dump(pj, fh)
+            before = os.stat(os.path.join(lib, "IMG_1.mp4")).st_mtime_ns
+            r = run_apply(pdx, "--apply")
+            j = journal(pdx)[-1]
+            check(r.returncode == 1 and j["status"] == "refused" and ("N4b" in j["reason"] or "never applied" in j["reason"]),
+                  "apply refuses N4b (%s): %s" % (label, j))
+            check(os.stat(os.path.join(lib, "IMG_1.mp4")).st_mtime_ns == before and not os.path.exists(os.path.join(lib, "IMG_1.mkv")),
+                  "N4b refusal leaves the files alone (%s)" % label)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -1387,6 +1472,7 @@ if __name__ == "__main__":
     c06_real()
     c04_pure()
     c04_real()
+    n4b_tests()
     guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
                            capture_output=True, text=True)
     print(guard.stdout, end="")

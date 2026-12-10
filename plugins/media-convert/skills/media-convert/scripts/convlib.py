@@ -5,7 +5,7 @@ that needs I/O (decode test, HDR10+ side data) arrives in `ctx`, either as a val
 zero-argument callable that is only called when the rule order actually reaches it.
 
 Rules are evaluated top to bottom, FIRST MATCH WINS:
-  N1..N8  never touch      R1 repair-first      K1 keep
+  N1..N8 (+N4b)  never touch      R1 repair-first      K1 keep
   V1..V5  review           M1 remux             E1/E2 reencode
 Rule ids are written to plan.json together with a human `reason`.
 """
@@ -284,6 +284,7 @@ def plan_subs(probe):
 
 
 # --------------------------------------------------------------------------- the decision
+MOTION_MAX_S = 4.5  # N4b: Live motion is ~3 s (1.5 s before + after the shot); 4.5 s allows for rounding
 def decide(probe, meta, ctx, settings=None):
     """Return a Decision. See module docstring. `probe` may be None (probe failed)."""
     st = dict(DEFAULT_SETTINGS)
@@ -311,6 +312,10 @@ def decide(probe, meta, ctx, settings=None):
         dur = duration_of(probe, meta)
         if cid and (_lazy(ctx.get("has_still_pair")) or (dur is not None and dur <= 4.0) or has_mebx(probe)):
             return _d("never", "N4", "Live Photo motion part (ContentIdentifier + still/short/mebx)")
+        # N4b: Takeout strips ContentIdentifier from Live/motion videos, so pair by name and length
+        if ((dur is not None and dur <= MOTION_MAX_S and _lazy(ctx.get("motion_still_pair")))
+                or _lazy(ctx.get("motion_marker"))):
+            return _d("never", "N4b", "probable Live/motion photo without ContentIdentifier")
         for s in streams(probe, "video"):
             if any("DOVI configuration record" in t for t in side_types(s)):
                 return _d("never", "N5", "Dolby Vision (RPU not carried by ffmpeg)")

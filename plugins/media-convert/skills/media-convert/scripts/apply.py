@@ -367,6 +367,11 @@ def refuse_reason(ctx, item, abs_src):
             return "inside a reference folder"
     if item["class"] not in ("remux", "reencode"):
         return "class %s is never applied" % item["class"]
+    if str(item.get("rule", "")).startswith("N"):  # hand-edited plan: a never-touch rule (N1-N8, N4b) cannot be applied
+        return "rule %s is never applied" % item["rule"]
+    d = (item.get("video") or {}).get("duration")
+    if isinstance(d, (int, float)) and d <= cl.MOTION_MAX_S and sc.motion_still_exists(abs_src):
+        return "probable Live/motion photo without ContentIdentifier (rule N4b); plan is inconsistent, scan again"
     if not item.get("target"):
         return "plan item has no target"
     if not os.path.isfile(abs_src) or os.path.islink(abs_src):

@@ -18,6 +18,7 @@ python3 -I plugins/media-convert/skills/media-convert/scripts/scan.py PASTA --ou
 Gera `plan.json` (determinístico), `report.csv`, `review.csv`, `report.html` e `summary.txt`.
 Nunca toca: Live Photos, Dolby Vision, vídeo espacial, câmera lenta (> 61 fps), arquivos com identificador
 Apple, `*.photoslibrary`, pastas de referência, placeholders de nuvem e arquivos recentes (`--min-age`).
+Também não toca a parte de movimento de Live Photos exportada pelo Google Takeout sem identificador (regra N4b): vídeo de até 4,5 s com foto de mesmo nome na pasta, ou marcado como foto em movimento.
 
 Decisões do usuário já aplicadas como padrão: substituir com original em `media-convert-backup/`;
 AC-3 vira AAC; entrelaçado é mantido (`--deinterlace bwdif` é opcional); avisos de qualidade aplicam e avisam.

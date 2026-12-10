@@ -58,7 +58,7 @@ Show the user `summary.txt`, then walk `review.csv` and `report.html`. Same inpu
 
 ### 2. Reading the plan
 Each item has `class`, `rule` (first match wins), `reason`, `planned_changes`, `planned_losses`, `flags`.
-Rule ids: N1 photoslibrary, N2 reference folder, N3 placeholder / too young, N4 Live Photo motion,
+Rule ids: N1 photoslibrary, N2 reference folder, N3 placeholder / too young, N4 Live Photo motion (N4b: same, but Takeout stripped the ContentIdentifier: short video + same-stem still or a motion-photo marker),
 N5 Dolby Vision, N6 spatial, N7 > 61 fps, N8 Apple content identifier, R1 repair-first, K1 keep,
 V1 master, V2 uncarryable data stream, V3 bitmap subtitles, V4 HDR10+, V6 interlaced -> HEVC (libx265 cannot
 encode interlaced; use `--profile compat` or `--deinterlace bwdif`), V5 name collision, M1 remux, E1 re-encode, E2 optional recompress. Details: `references/decision-table.md`.
