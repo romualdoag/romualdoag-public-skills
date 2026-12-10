@@ -16,6 +16,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apply as ap  # noqa: E402
+import medialib as ml  # noqa: E402
 
 
 def main(argv=None):
@@ -30,6 +31,9 @@ def main(argv=None):
     units = {}
     for r in ap.live_records(recs).values():
         units.setdefault(r["unit"], []).append(r)
+    for r in recs:
+        if r.get("action") == "apply":
+            ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")
     bad, ok_units, ok_files = [], 0, 0
     with open(journal, "a", encoding="utf-8") as jf:
         for uid, rs in units.items():

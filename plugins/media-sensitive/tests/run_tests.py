@@ -736,5 +736,13 @@ def date_tests(work):
           and not os.path.exists(src) and os.stat(dst).st_nlink == 1)
 
 
+def photos_guard():
+    guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
+                           capture_output=True, text=True)
+    print(guard.stdout, end="")
+    check("X01 Photos-library guard tests (test_photos_guard.py)", guard.returncode == 0, guard.stdout[-800:])
+
+
 if __name__ == "__main__":
+    photos_guard()
     sys.exit(main())

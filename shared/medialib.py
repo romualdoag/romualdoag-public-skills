@@ -48,6 +48,38 @@ BAD_DATE_EXACT = {"1970-01-01 00:00:00", "1904-01-01 00:00:00", "2036-01-01 23:5
 CLOCK_RESET_DAYS = {(2000, 1, 1), (2001, 1, 1), (2002, 1, 1), (2010, 1, 1), (2015, 1, 1)}
 
 
+# ------------------------------------------------------------ Photos library guard
+def photos_library_hit(path):
+    """Return the first form of `path` (as given, absolute, or symlink-resolved) that has a path
+    component ending in ".photoslibrary" (case-insensitive), else None. Works for paths that do
+    not exist yet (realpath resolves the existing prefix), so destinations are covered too."""
+    if path is None:
+        return None
+    path = os.fspath(path)
+    forms = [path, os.path.abspath(path), os.path.realpath(path)]
+    for form in forms:
+        parts = form.replace("\\", "/").split("/")
+        if any(p.lower().endswith(".photoslibrary") for p in parts):
+            return form
+    return None
+
+
+def is_in_photos_library(path):
+    return photos_library_hit(path) is not None
+
+
+def refuse_if_photos_library(*paths, what="path"):
+    """Exit with code 1 and a clear message if ANY path is inside a *.photoslibrary bundle.
+    Call it for every source, destination, backup and quarantine folder BEFORE touching anything."""
+    import sys
+    for p in paths:
+        hit = photos_library_hit(p)
+        if hit:
+            sys.stderr.write("REFUSED: %s is inside a Photos library (*.photoslibrary), which is "
+                             "managed by Photos.app and is never modified: %s\n" % (what, p))
+            sys.exit(1)
+
+
 # --------------------------------------------------------------------- exiftool
 def exiftool_json(paths, extra=None, chunk=500):
     """Read metadata for many files with as few exiftool runs as possible.

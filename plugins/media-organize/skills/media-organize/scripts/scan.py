@@ -102,12 +102,12 @@ def is_placeholder(path):
 def walk(roots):
     for root in roots:
         root = os.path.abspath(root)
-        if ".photoslibrary" in root:
+        if ml.is_in_photos_library(root):
             sys.exit(f"refusing to scan inside a Photos library: {root} "
                      "(export the originals first, see SKILL.md)")
         for d, dirs, files in os.walk(root):
             dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")
-                             and not x.endswith(".photoslibrary"))
+                             and not x.lower().endswith(".photoslibrary"))
             for f in sorted(files):
                 if f.startswith(".") or f.startswith("._"):
                     continue

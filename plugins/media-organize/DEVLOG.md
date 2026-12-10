@@ -24,6 +24,7 @@ Research notes behind the sources are summarised in the plugin README.
 | 11 | ExifTool `-P` / Elodie | file dates must survive the copy | verified (copy2); `--set-file-date` optional | L11 |
 | 12 | User context: iCloud syncing, multi-day Takeout | half-synced files and split zip parts | `--min-age` (default 10 min) applied to whole groups; warning for Takeout media without json | L12 (3 checks) |
 | 13 | media-sensitive (U2 decision 3): `.nsfw` rename marker and `_sensivel/` folder | organize would drop the marker, mis-parse filename dates and mix segregated files into `DEST/YYYY` | marker kept on every unit member, ignored by date/sequence/collision logic; `_sensivel/` skipped unless `--include-sensitive`, then `DEST/_sensivel/YYYY/` | O03 (12 checks in run_tests.py) |
+| 14 | Photos-library guard in code (X01) | only `scan.py` checked, case-sensitively; `apply.py`/`undo.py` would write into or delete from a bundle if a plan/journal pointed there | one shared helper `medialib.refuse_if_photos_library` (as given, absolute and symlink-resolved, case-insensitive) checks every source, destination and journal path before anything is touched; scan/recover_dates skip bundles case-insensitively | `tests/test_photos_guard.py` (synthetic `X.photoslibrary`: source, destination, symlink into it, mixed case; asserts REFUSED + sha256/mtime of every fixture unchanged; mutation-checked) |
 
 Corrections made to the tests themselves: two expected UTC->local values were
 computed wrongly by hand (the code was right) - fixed after checking with

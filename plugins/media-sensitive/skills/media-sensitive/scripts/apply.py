@@ -39,6 +39,9 @@ import re
 import shutil
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import medialib as ml  # noqa: E402
+
 MARKER = ".nsfw"
 FOLDER = "_sensivel"
 QUARANTINE = "_quarentena"
@@ -59,7 +62,7 @@ def now():
 
 
 def in_photoslibrary(path):
-    return any(p.lower().endswith(".photoslibrary") for p in os.path.abspath(path).split(os.sep))
+    return ml.is_in_photos_library(path)
 
 
 def is_under(path, folder):
@@ -188,6 +191,8 @@ def _copy_excl(src, dst):
 def move_file(src, dst, digest):
     """Never overwrites (atomic: os.link fails if dst exists, even if it appears mid-run); verifies
     SHA-256 at the destination before the source is removed. Raises on failure."""
+    ml.refuse_if_photos_library(src, what="source")
+    ml.refuse_if_photos_library(dst, what="destination")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if os.path.lexists(dst):
         raise RuntimeError("target exists: %s" % dst)
@@ -356,7 +361,8 @@ def main(argv=None):
     if a.disposition in ("move", "quarantine"):
         if not dest:
             ap.error("--dest is required for move and quarantine")
-        if in_photoslibrary(dest) or any(is_under(dest, r) for r in refs):
+        ml.refuse_if_photos_library(a.dest, dest, what="--dest")
+        if any(is_under(dest, r) for r in refs):
             sys.exit("refusing --dest inside a Photos library or a reference folder: %s" % dest)
 
     plan_path = os.path.abspath(a.plan)
@@ -367,6 +373,8 @@ def main(argv=None):
     refs += [os.path.abspath(r) for r in plan.get("settings", {}).get("references", [])]
     journal = os.path.abspath(a.journal) if a.journal else os.path.join(os.path.dirname(plan_path), "journal.jsonl")
     live = live_records(read_journal(journal))
+    for r in live.values():
+        ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")
     units = select_units(plan, tiers, a.only)
 
     problems = []

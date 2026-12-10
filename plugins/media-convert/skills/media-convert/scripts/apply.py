@@ -28,6 +28,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convio as io_  # noqa: E402
 import convlib as cl  # noqa: E402
+import medialib as ml  # noqa: E402
 import parity as par  # noqa: E402
 import scan as sc  # noqa: E402
 
@@ -324,7 +325,7 @@ def sc_is_annexb(path):
 # --------------------------------------------------------------------------- the per item flow
 def refuse_reason(ctx, item, abs_src):
     st, plan = ctx["settings"], ctx["plan"]
-    if any(c.lower().endswith(".photoslibrary") for c in abs_src.split(os.sep)):
+    if ml.is_in_photos_library(abs_src):
         return "inside a *.photoslibrary package"
     for r in plan.get("references", []):
         if sc.under(abs_src, r):
@@ -353,6 +354,8 @@ def process(ctx, item):
     base = {"op": "convert", "id": item["id"], "src": src, "target": target, "rule": item["rule"],
             "class": item["class"], "mode": st["output"], "tool_versions": plan["tool_versions"]}
     why = refuse_reason(ctx, item, src)
+    if why is None and ml.is_in_photos_library(target):
+        why = "target inside a *.photoslibrary package"
     if why is None and any(k in cl.BITMAP_SUBS for k in (item.get("video") or {}).get("subtitles", [])):
         why = "bitmap subtitle extraction (.mks sidecar) is not implemented in this release"
     if why:
@@ -369,6 +372,8 @@ def process(ctx, item):
         backup = os.path.join(bdir, item["src"])
         if os.path.lexists(backup):
             return dict(base, status="refused", reason="backup path already exists (never overwritten)")
+    if backup and ml.is_in_photos_library(backup):
+        return dict(base, status="refused", reason="backup folder inside a *.photoslibrary package")
     if target != src and os.path.lexists(target):
         return dict(base, status="refused", reason="target exists (never overwrite)")
     folder = os.path.dirname(target)
