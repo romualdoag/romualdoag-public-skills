@@ -12,7 +12,7 @@ GPS-derived offset, else `--tz` (IANA zone, DST-aware via `zoneinfo`) - see
 | 3 | EXIF | `DateTimeOriginal` + `SubSecTimeOriginal` (+`OffsetTimeOriginal`) | local | high |
 | 4 | Apple QuickTime | `Keys:CreationDate` (`com.apple.quicktime.creationdate`) | local + offset | high |
 | 5 | Embedded CreateDate | `ExifIFD:CreateDate`, `XMP-xmp:CreateDate` (stills) | local | medium |
-| 6 | QuickTime CreateDate | `QuickTime:CreateDate` (videos) | UTC by spec -> local (file offset > `--tz`); **local** when it equals a *camera* (non-Google) filename time (many Android phones) | medium |
+| 6 | QuickTime CreateDate | `QuickTime:CreateDate` (videos) | UTC by spec -> local (file offset > `--tz`); **local** when it equals a *local-time* camera filename time (many Android phones) - never a UTC pattern (Google, Pixel, Unix) | medium |
 | 7 | Filename | see below | per pattern | medium/low |
 | 7b | GPS | `GPSDateStamp`+`GPSTimeStamp` | UTC -> local (file offset > `--tz`) | medium |
 | 8 | Folder | Apple "Moments" `Lisboa, 3 de junho de 2015`, `May 9, 2013` | date only | low |
@@ -24,7 +24,7 @@ downloads reset them.
 
 | Pattern | Example | Time zone |
 |---|---|---|
-| Google Photos download | `20090105_120000_ABCDEF12.mp4`; also `3_...`, `Copy of 3_...`, `Copy of Copy of 3_...`, `...ABCDEF12(2)`, with or without `.nsfw` | UTC |
+| Google Photos download | `20090105_120000_ABCDEF12.mp4`; also `3_...`, `Copy of 3_...`, `Copy of Copy of 3_...`, `...ABCDEF12(2)`, `...ABCDEF12(1)(2)`, `...ABCDEF12.1`, with or without `.nsfw` | UTC |
 | Pixel | `PXL_20230812_005706479.jpg` (ms used for ordering) | UTC |
 | WhatsApp | `IMG-20200315-WA0031.jpg` | date only (receiving phone), counter orders the day |
 | Unix timestamp | `RPReplay_Final1700000000.mp4` (iOS screen recording), `1700000000.mp4` | UTC |
@@ -32,11 +32,21 @@ downloads reset them.
 | Separated | `2012-11-02 23.58.26.mp4` (Dropbox), `signal-2020-10-26-163832.jpg`, `2016_01_30_11_49_15.mp4` | local |
 | Date only | `holiday 2019-07-04.jpg` | date only |
 
-The Google core is matched anywhere in the stem, bounded by start/`_`/space before and
-end/`(n)` after (not after a letter+`_` such as `IMG_`). A Google-shaped name is **always UTC**,
+The Google core is matched anywhere in the stem, bounded by start/`_`/space before (but not
+a letter+`_` such as `IMG_`) and by the end of the stem after, where any run of `(n)` / ` (n)`
+counters and `.N` suffixes may follow (`(1)(2)`, `.1`, `(1).1`). A Google-shaped name is **always UTC**,
 is never evidence that "the device wrote local time" in the QuickTime CreateDate (the name was
 derived from that very value), and is not a separate consensus vote when the QuickTime raw time
 equals it (same origin = one vote); an XMP/Takeout date therefore wins over them.
+
+The same holds for **every UTC pattern** (Google download, Pixel `PXL_`, Unix timestamp):
+when the QuickTime raw time equals the name read as UTC, the device wrote UTC (as the
+QuickTime spec says) and the name came from that clock. The raw value is converted
+UTC -> local like any QuickTime time, the name is compared with it **after** the same
+conversion, and it joins the `device-utc` origin as a dependent copy (one vote).
+"Device wrote local time" needs a local-time pattern (`VID_YYYYMMDD_hhmmss`, Dropbox...).
+Before O11 an `RPReplay_Final<unix>` or `PXL_` video whose raw time equalled its name was read
+as device-local, shifted by the zone offset and sent to tz review.
 
 Digits are anchored, so `IMG_1234`, `DSC_12345678` are not dates.
 
@@ -69,9 +79,11 @@ WhatsApp names media `IMG-YYYYMMDD-WAnnnn` / `VID-...` and writes an EXIF
 Only the day is real. A candidate (EXIF/CreateDate/Keys, XMP sidecar, Takeout, QuickTime)
 is **invented** when ALL hold: the name is WhatsApp-shaped (`IMG|VID`, 4-digit counter,
 `.nsfw`, ` (n)` and `Copy of` variants included); its date equals the filename date;
-seconds == 0 (no sub-seconds); and (HH, MM) is either the counter digits read as HHMM
-(`WA0130` -> 01:30; needs HH < 24, MM < 60) or the counter read as minutes since midnight
-(`WA0075` -> 01:15; counter < 1440). Anything else is a real time and behaves as before.
+seconds == 0 (no sub-seconds); and (HH, MM) is the counter digits read as HHMM
+(`WA0130` -> 01:30; needs HH < 24, MM < 60). Anything else is a real time and behaves as
+before. The "minutes since midnight" reading (`WA0075` -> 01:15) is **not** used (user
+decision 2026-12-10: the timeline keeps the HHMM pattern only), so `WA0075` at 01:15:00 is a
+real time.
 
 Invented candidates are dropped before choosing; if another origin gives a time (sidecar,
 Takeout, QuickTime, a non-pattern EXIF) it wins as usual, no flag. If nothing else is left,
@@ -80,7 +92,41 @@ written, ordered by WA counter then name), year folder, flag `wa_invented_time`.
 `000000` is a documented placeholder, not a capture time. Files with no EXIF time keep the
 old date-only behaviour (`_revisar`, or `--accept-date-only`).
 
-## Origins: one vote per clock## Origins: one vote per clock
+## WhatsApp anchoring (filename day)
+
+WhatsApp strips the sender's metadata; the name date is the day the receiving phone saved
+the file, so for `IMG|VID|AUD|PTT|STK-YYYYMMDD-WAnnnn` names **the filename day is the anchor**.
+
+Evidence (A02b real-library re-audit, counts only): 2,978 WhatsApp files had an XMP sidecar
+exactly 1 h away from the in-file time, all in one Nov-Feb DST season (an export re-reading the
+WhatsApp time with another DST rule), and 10 sidecars just before midnight moved the date to
+the previous day silently. A non-pattern WhatsApp EXIF time is kept as a real time (it is not
+declared invented), but a sidecar derived from it is not a second clock.
+
+Rules, in order:
+1. **Shifted copy.** A sidecar or Takeout value that equals an in-file camera-clock time
+   (EXIF `DateTimeOriginal`, Keys, embedded `CreateDate`) shifted by a whole number of hours
+   (1-14 h, identical mm:ss) is a copy of it: origin `camera`, never an independent vote. The
+   in-file value must exist; a sidecar is never declared a copy on its own. A Takeout value
+   whose meaning is ambiguous (see "Takeout semantics") is tried with both readings.
+2. **Copy of an invented time** (the in-file value is the WA counter, see above): the copy is
+   invented too and is dropped -> `YYYY-MM-DD_000000_NNNN`, flag `wa_invented_time`, ok.
+3. **±1 h copy of a real time, both on the filename day:** the sidecar keeps its priority
+   (its time is used) and the 1 h difference is **not** a `conflict` (the candidate note
+   records the shift; no flag, so the file is not listed in `review.csv`). An ambiguous
+   Takeout value settled this way stays unchosen (the in-file time is used) and its
+   "ambiguous" conflict is not raised. This settles the DST-season class; the order inside
+   the day can move by 1 h, the day cannot. **Only exactly 1 h**: a 2-14 h shift of a real
+   time is the classic UTC/local mix-up and stays a `conflict: timezone?` review.
+4. **Anchor guard:** if the chosen date is not the filename day (a copy across midnight, an
+   unrelated sidecar time the evening before, a sidecar > 1 day away that the user may have
+   adjusted on purpose), the file goes to review with
+   `conflict: WhatsApp name day YYYY-MM-DD is the anchor, ...` (`(N days away)` when > 1 day).
+   The best guess shown in `review.csv` stays on the filename day: the highest-priority valid
+   candidate on that day, else the filename day itself. No date off the filename day is ever
+   output silently.
+
+## Origins: one vote per clock
 
 Sources that were written from the same clock (or copied from one another) are
 **one** piece of evidence, however many tags carry them. Every candidate gets an
@@ -144,6 +190,25 @@ UTC filename patterns) are converted with the first offset found:
 3. **`--tz`** (IANA zone, DST-aware). Values converted this way are marked
    "assumed tz" and cannot win a tz-shaped consensus (guard above).
 
+### `OffsetTimeOriginal` = `Z` (camera clock on UTC)
+
+When the first non-empty `OffsetTime*` tag (`Original` > `Digitized` > `OffsetTime`) is the
+literal `Z`, the camera clock **itself** is UTC. It is never read as a `+00:00` local offset:
+that would keep a UTC time as the local name, a silent zone-offset shift (A02b: 328 files
+that are visible reviews today would become silent 3 h shifts).
+- EXIF `DateTimeOriginal` and the embedded `CreateDate` (when they carry no offset of their
+  own, or `Z`) are converted UTC -> local like every UTC source, with the next real offset
+  tag if the file has one, else `--tz` (marked "assumed tz").
+- The GPS-derived offset is **skipped**: camera clock minus GPS is 0 by construction, which
+  says nothing about the local zone, and the standard library has no coordinates -> zone
+  lookup. A GPS time equal (±90 s) to the converted camera clock confirms it and joins the
+  `camera` origin as a dependent copy; a GPS time that disagrees is a normal conflict.
+- A Takeout `photoTakenTime` is then compared with the **converted** camera clock.
+- A **written** `+00:00` is a real offset (London/Lisbon in winter) and is used as such.
+  (`exiftool` print-converts `Z` to `+00:00` when writing; the raw `Z` is read with `-n`.)
+- Out of scope: a trailing `Z` inside `Keys:CreationDate` or an in-file XMP date is still
+  read as offset 0 by `parse_dt`; no such file has been seen in the audits.
+
 The offset used and where it came from is written in each candidate's `note`.
 
 ## Takeout semantics (`photoTakenTime`)
@@ -158,10 +223,19 @@ the file:
 | no camera clock (PNG, WhatsApp, videos with only `QuickTime:CreateDate`) | real UTC | `timestamp` + `--tz` (or the file offset) |
 
 When the file has a camera clock but no offset and **neither** reading equals it,
-the meaning cannot be known: the Takeout value keeps its priority (read as wall
-clock) and the file goes to review with
-`conflict: Takeout photoTakenTime is ambiguous ...` (both readings listed). Never
-guess.
+the meaning cannot be known: the file goes to review with
+`conflict: Takeout photoTakenTime is ambiguous ...` (both readings listed). The Takeout
+value is marked `ambiguous`: it is never chosen while a camera-clock candidate is valid
+and never votes in a consensus, so the **best guess stays on the camera clock** (shown in
+`review.csv`), not on a reading nobody can confirm.
+
+Travel? When camera clock minus `photoTakenTime` is an exact quarter hour (e.g. +04:00,
+-08:00) the camera may have been set to the local time abroad while Google stored real UTC.
+That is **not** accepted as `ok`, even with JSON/EXIF geo: the zone of a coordinate cannot
+be checked without a time-zone database (stdlib only), and the same difference also fits a
+camera left on another zone. The implied offset is appended to the flag
+(`camera clock - photoTakenTime = +04:00 (a trip abroad? not verifiable)`) so the user can
+approve it quickly. Never guess.
 
 ## Order inside one second
 

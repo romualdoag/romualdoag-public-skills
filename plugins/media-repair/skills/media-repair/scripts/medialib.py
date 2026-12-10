@@ -230,13 +230,13 @@ _H = r"(?P<H>[01]\d|2[0-3])"
 _MI = r"(?P<M>[0-5]\d)"
 _S = r"(?P<S>[0-5]\d)"
 # Google Photos download names: `YYYYMMDD_HHMMSS_HEX8`, UTC. Re-downloads and duplicates add a
-# prefix (`3_`, `Copy of 3_`, `Copy of Copy of 3_`) or a suffix (`(2)`); match the core anywhere in
-# the stem, bounded by start/`_`/space before and end/`(n)` after (the `.nsfw` marker is stripped
-# first). `(?<![A-Za-z]_)` keeps `IMG_<date>_<time>_<hex8>`-style camera names out.
+# prefix (`3_`, `Copy of 3_`, `Copy of Copy of 3_`) or suffixes (`(2)`, `(1)(2)`, `.1`); match the
+# core anywhere in the stem, bounded by start/`_`/space before and end/`(n)`/`.n` after (the `.nsfw`
+# marker is stripped first). `(?<![A-Za-z]_)` keeps `IMG_<date>_<time>_<hex8>`-style camera names out.
 GOOGLE_NAME_NOTE = "Google Photos download name (UTC)"
 FILENAME_PATTERNS = [
     (r"(?:^|(?<=[_ ]))(?<![A-Za-z]_)" + _Y + _MO + _D + "_" + _H + _MI + _S
-     + r"_[0-9A-F]{8}(?:\s?\(\d+\))?$",
+     + r"_[0-9A-F]{8}(?:\s?\(\d+\)|\.\d+)*$",
      True, True, "medium", GOOGLE_NAME_NOTE),
     (r"^PXL_" + _Y + _MO + _D + "_" + _H + _MI + _S + r"(?P<ms>\d{3})?",
      True, True, "medium", "Google Pixel name (UTC)"),
@@ -281,16 +281,12 @@ WA_NAME_RE = re.compile(r"(?<![A-Za-z])(?:IMG|VID)-" + _Y + _MO + _D + r"-WA(?P<
 
 
 def wa_counter_times(n):
-    """(hour, minute) pairs the WhatsApp app is known to derive from counter `n` (0..9999):
-    the four digits read as HHMM (WA0012 -> 00:12, WA0130 -> 01:30) and the counter read as
-    minutes since midnight (n=75 -> 01:15, only n < 1440). Invalid clock values are dropped."""
-    out = set()
+    """(hour, minute) pairs the WhatsApp app derives from counter `n` (0..9999): the four digits
+    read as HHMM (WA0012 -> 00:12, WA0130 -> 01:30). Invalid clock values (HH >= 24 or MM >= 60)
+    give nothing. The "minutes since midnight" reading (WA0075 -> 01:15) is NOT used (user
+    decision 2026-12-10): such a time is kept as a real time."""
     h, m = divmod(int(n), 100)
-    if h < 24 and m < 60:
-        out.add((h, m))
-    if int(n) < 1440:
-        out.add(divmod(int(n), 60))
-    return out
+    return {(h, m)} if h < 24 and m < 60 else set()
 
 
 def wa_invented(name, naive):
@@ -486,9 +482,14 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         except (ValueError, TypeError):
             gps_utc = None
 
+    # ---- "Z" in the first OffsetTime* tag: the camera clock itself is UTC (never +00:00 local)
+    z_tag = next((k for k in ("OffsetTimeOriginal", "OffsetTimeDigitized", "OffsetTime")
+                  if str(tag(meta, k) or "").strip()), None)
+    z_clock = bool(z_tag) and str(tag(meta, z_tag)).strip().upper() == "Z"
     # ---- offset for UTC sources: the file's own > reliable GPS-derived > --tz
+    # (under "Z" the GPS-derived offset is 0 by construction: it cannot give the local zone)
     off, off_src = file_offset(meta)
-    if off is None and r_dto and gps_utc and \
+    if off is None and not z_clock and r_dto and gps_utc and \
             not _candidate_rejection("EXIF DateTimeOriginal", r_dto[0], meta, floor) and \
             not _candidate_rejection("GPS time (UTC)", gps_utc, meta, floor):
         delta = (r_dto[0] - gps_utc).total_seconds()
@@ -502,14 +503,24 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     how = (f"--tz {getattr(tz, 'key', tz)} (assumed)" if assumed
            else f"offset {'-' if off < 0 else '+'}{abs(off) // 60:02d}:{abs(off) % 60:02d} from {off_src}")
 
+    z_note = ""
+    if z_clock:  # DTO / embedded CreateDate are UTC: convert them like every other UTC source
+        z_note = f"camera clock is UTC ({z_tag} Z) - converted to local with {how}"
+        if r_dto and r_dto[1] in (None, 0):
+            r_dto = (utc_to_local(r_dto[0], eff_tz), None, r_dto[2])
+        if r_cd and r_cd[1] in (None, 0):
+            r_cd = (utc_to_local(r_cd[0], eff_tz), None, r_cd[2])
+
     # ---- in-file times (camera clock / device clock)
     fn_local = date_from_filename(media_path)  # without tz conversion
-    # a Google-shaped name is UTC and was derived FROM the QuickTime raw time: never evidence
-    # that the device wrote local time, and not an independent vote either
-    google_name = bool(fn_local and fn_local[3] == GOOGLE_NAME_NOTE)
-    device_local = bool(r_qt and fn_local and fn_local[1] and not google_name
+    # a UTC-pattern name (Google download, Pixel PXL_, Unix timestamp) holds UTC: when the
+    # QuickTime raw time equals it, the device wrote UTC (as the spec says) and the name was
+    # derived from that same clock - never evidence that the device wrote local time, and not
+    # an independent vote either. Only a local-time camera pattern can prove "device local".
+    utc_name = bool(fn_local and fn_local[1] and "UTC" in fn_local[3])
+    device_local = bool(r_qt and fn_local and fn_local[1] and not utc_name
                         and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
-    name_from_qt = bool(r_qt and google_name and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
+    name_from_qt = bool(r_qt and utc_name and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
     qt_val = None
     if r_qt:
         if device_local:
@@ -551,22 +562,36 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                 add(src, "high", as_utc, "", f"real UTC converted to local with {how}" + copy,
                     o_utc, dependent=(o_utc == "camera"))
             else:
-                add(src, "high", takeout_utc, "", "the file has no offset: wall clock or UTC unknown",
-                    "cloud")
-                flags.append(f"conflict: Takeout photoTakenTime is ambiguous - the file has no UTC "
-                             f"offset and neither reading matches the camera clock (wall clock "
-                             f"{takeout_utc:%Y-%m-%d %H:%M}, UTC->local {as_utc:%Y-%m-%d %H:%M})")
+                # meaning unknown: never chosen while the camera clock is valid, never a vote;
+                # the best guess stays on the camera clock (review). An exact quarter-hour
+                # difference (+ JSON geo) would fit a trip abroad, but the zone cannot be checked
+                # without a coordinates -> zone database: review, implied offset in the flag.
+                c_amb = add(src, "high", takeout_utc, "", "the file has no offset: wall clock or UTC "
+                            "unknown", "cloud", ambiguous=True, alt=as_utc)
+                diff = (camera_clock[0] - takeout_utc).total_seconds()
+                implied = ""
+                if _tz_shaped(diff, tol=0):
+                    m_ = int(round(diff / 60))
+                    implied = (f"; camera clock - photoTakenTime = {'-' if m_ < 0 else '+'}"
+                               f"{abs(m_) // 60:02d}:{abs(m_) % 60:02d} (a trip abroad? not verifiable)")
+                # flagged after the WhatsApp step (a shifted copy of a WhatsApp time is settled there)
+                c_amb["ambiguous_flag"] = (
+                    f"conflict: Takeout photoTakenTime is ambiguous - the file has no UTC "
+                    f"offset and neither reading matches the camera clock (wall clock "
+                    f"{takeout_utc:%Y-%m-%d %H:%M}, UTC->local {as_utc:%Y-%m-%d %H:%M})" + implied)
     # 3. EXIF capture time (local)
     if r_dto:
         sub = str(tag(meta, "SubSecTimeOriginal") or r_dto[2] or "")
-        add("EXIF DateTimeOriginal", "high", r_dto[0], sub, "", "camera")
+        add("EXIF DateTimeOriginal", "high", r_dto[0], sub, z_note, "camera",
+            assumed_tz=bool(z_clock and assumed))
     # 4. Apple QuickTime Keys:CreationDate (local + offset)
     if r_keys:
         add("QuickTime Keys:CreationDate", "high", r_keys[0], r_keys[2], "local time with offset",
             "camera")
     # 5. EXIF/XMP CreateDate inside the file (same camera clock as DateTimeOriginal: same origin)
     if r_cd:
-        add("embedded CreateDate", "medium", r_cd[0], r_cd[2], "", "camera")
+        add("embedded CreateDate", "medium", r_cd[0], r_cd[2], z_note, "camera",
+            assumed_tz=bool(z_clock and assumed))
     # 6. QuickTime CreateDate (UTC by spec, but many phones write local time)
     if qt_val:
         add(qt_val[0], "medium", qt_val[1], "", qt_val[2], "device-utc", assumed_tz=qt_val[3])
@@ -586,6 +611,10 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             add("GPS time (UTC)", "medium", utc_to_local(gps_utc, eff_tz), "",
                 "satellite time; the offset was derived from it, so it equals the camera clock",
                 "camera", dependent=True)
+        elif z_clock and r_dto and abs((utc_to_local(gps_utc, eff_tz) - r_dto[0]).total_seconds()) <= 90:
+            add("GPS time (UTC)", "medium", utc_to_local(gps_utc, eff_tz), "",
+                "satellite time equal to the UTC camera clock (\"Z\"): confirms it, not a 2nd vote",
+                "camera", dependent=True)
         else:
             add("GPS time (UTC)", "medium", utc_to_local(gps_utc, eff_tz), "",
                 f"satellite time converted to local with {how}", "gps", assumed_tz=assumed)
@@ -594,25 +623,56 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     if fd:
         add("folder name", "low", fd, "", "date only (Apple Photos moment / album)", "folder")
 
+    # WhatsApp names: the filename day is the anchor (date-sources.md "WhatsApp anchoring").
+    # A sidecar/Takeout value equal to an in-file time shifted by whole hours (same mm:ss) is a
+    # tz/DST-shifted COPY of it (Apple Photos re-reading the WhatsApp time), not a second clock.
+    wa_day = fn_local[0].date() if fn_local and fn_local[3].startswith("WhatsApp") else None
+    if wa_day:
+        cam = [c for c in cands if c["origin"] == "camera" and not c.get("dependent")]
+        for c in cands:
+            if not c["source"].startswith(("sidecar", "takeout")) or c["origin"] == "camera":
+                continue
+            # an ambiguous Takeout value is tried with both readings (wall clock, UTC->local)
+            hits = [(e, r, (r - e["datetime"]).total_seconds())
+                    for r in [c["datetime"]] + ([c["alt"]] if c.get("alt") else []) for e in cam]
+            hits = [x for x in hits if x[2] != 0 and x[2] % 3600 == 0 and abs(x[2]) <= 14 * 3600]
+            if hits:  # prefer the 1 h reading (the DST class)
+                e, reading, sec = min(hits, key=lambda x: abs(x[2]))
+                h = int(sec // 3600)
+                c.update(wa_copy_of=e["source"], wa_shift_h=h, wa_copy_dt=reading, origin="camera",
+                         note=(c["note"] + " - " if c["note"] else "") +
+                         f"WhatsApp: {e['source']} shifted by {h:+d} h (same mm:ss), a copy, not a clock")
     # WhatsApp names its files IMG-YYYYMMDD-WAnnnn and writes an EXIF time that is only the
-    # counter (HH:MM == counter, :00): drop every in-file/sidecar/Takeout time that is that
-    # invented value; a real time from any origin then wins as usual, else the day is kept.
+    # counter (HH:MM == counter as HHMM, :00): drop every in-file/sidecar/Takeout time that is that
+    # invented value, and every whole-hour-shifted copy of it; a real time from any origin then
+    # wins as usual, else the day is kept.
     wa_dropped = [c for c in cands if c["source"] not in ("filename", "folder name")
                   and wa_invented(media_path, c["datetime"])]
+    dropped_src = {c["source"] for c in wa_dropped}
+    wa_dropped += [c for c in cands if c.get("wa_copy_of") in dropped_src and c not in wa_dropped]
     if wa_dropped:
         cands = [c for c in cands if c not in wa_dropped]
+
+    def wa_settled(c):
+        """a +-1 h copy of a real WhatsApp in-file time, on the filename day (the DST class)"""
+        return bool(wa_day) and abs(c.get("wa_shift_h") or 0) == 1 and \
+            c["wa_copy_dt"].date() == wa_day and \
+            any(e["source"] == c["wa_copy_of"] and e["datetime"].date() == wa_day for e in cands)
+    for c in cands:
+        if c.get("ambiguous_flag") and not wa_settled(c):
+            flags.append(c["ambiguous_flag"])
     for c in cands:
         c["rejected"] = _candidate_rejection(c["source"], c["datetime"], meta, floor)
         if c["rejected"]:
             flags.append(f"{c['source']}: {c['rejected']}")
     valid_all = [c for c in cands if not c["rejected"]]
-    # a dependent copy is chosen only when nothing independent is valid
-    chosen = next((c for c in valid_all if not c.get("dependent")), None) or \
-        next(iter(valid_all), None)
+    # a dependent copy (or an ambiguous Takeout value) is chosen only when nothing else is valid
+    chosen = next((c for c in valid_all if not c.get("dependent") and not c.get("ambiguous")), None) \
+        or next(iter(valid_all), None)
     # consensus: if >=2 other ORIGINS agree (+-2 min) against the chosen one, follow them
     if chosen:
         valid = [c for c in valid_all if c["confidence"] in ("high", "medium")
-                 and not c.get("dependent")]
+                 and not c.get("dependent") and not c.get("ambiguous")]
 
         def agree(a, b):
             return abs((a["datetime"] - b["datetime"]).total_seconds()) <= 120
@@ -642,11 +702,31 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                          + f" agree on {best[0]['datetime']:%Y-%m-%d %H:%M}, but only after a "
                          f"conversion with the assumed --tz (the file has no offset) - "
                          f"{chosen['source']} says {chosen['datetime']:%Y-%m-%d %H:%M}")
+    # WhatsApp anchor: a date off the filename day is never chosen silently (midnight-crossing
+    # sidecars, user-adjusted dates > 1 day away): review, best guess kept on the filename day
+    if wa_day and chosen and chosen["datetime"].date() != wa_day:
+        days = abs((chosen["datetime"].date() - wa_day).days)
+        flags.append(f"conflict: WhatsApp name day {wa_day:%Y-%m-%d} is the anchor, but "
+                     f"{chosen['source']} says {chosen['datetime']:%Y-%m-%d %H:%M} "
+                     + (f"({days} days away)" if days > 1 else "(the day before/after)"))
+        on_day = [c for c in valid_all if c["datetime"].date() == wa_day]
+        guess = next((c for c in on_day if not c.get("dependent")), None) or next(iter(on_day), None)
+        if guess:
+            for c in cands:
+                if c["source"] in chosen["source"].split(" + "):
+                    c["overridden"] = True
+            chosen = guess
+
+    def wa_pair(a, b):
+        """a real WhatsApp in-file time and its +-1 h copy, both on the filename day: not a
+        conflict (larger whole-hour shifts are the UTC/local mix-up and stay a conflict)"""
+        return (a.get("wa_copy_of") == b["source"] and wa_settled(a)) or \
+            (b.get("wa_copy_of") == a["source"] and wa_settled(b))
     # cross-check: strongest valid vs others (> 1 day apart)
     if chosen:
         for c in cands:
             if c is chosen or c["rejected"] or c.get("overridden") or c["source"] in ("folder name",) \
-                    or c["source"] in chosen["source"].split(" + "):
+                    or c["source"] in chosen["source"].split(" + ") or wa_pair(c, chosen):
                 continue
             delta = abs((c["datetime"] - chosen["datetime"]).total_seconds())
             hours = delta / 3600
@@ -688,7 +768,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             "confidence": chosen["confidence"] if chosen else None,
             "status": status, "flags": flags, "floor_year": floor,
             "wa_invented_time": wa_flag,
-            "candidates": [{**c, "datetime": c["datetime"].isoformat(sep=" ")} for c in cands]}
+            "candidates": [{k: v.isoformat(sep=" ") if isinstance(v, dt.datetime) else v
+                            for k, v in c.items()} for c in cands]}
 
 
 def chosen_has_time(c):

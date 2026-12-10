@@ -67,12 +67,16 @@ and no reliable GPS-derived one; default the computer's),
 `--overrides overrides.csv` (dates approved by the user), `--include-sensitive`.
 
 WhatsApp invented time: `IMG-/VID-YYYYMMDD-WAnnnn` files whose EXIF time is the app's own
-counter (same day, seconds 00, HH:MM = counter digits as HHMM, or counter as minutes since
-midnight) have only a real day. They are named `YYYY-MM-DD_000000_NNNN` (always with the
+counter (same day, seconds 00, HH:MM = counter digits as HHMM) have only a real day. A
+sidecar/Takeout time that is that value shifted by whole hours is a copy and is dropped too.
+They are named `YYYY-MM-DD_000000_NNNN` (always with the
 sequence, ordered by WA counter then name), stay in the year folder, and carry the flag
 `wa_invented_time` (`plan.csv` column `invented_time`, count in `summary.txt`). `000000` is a
 placeholder, never a capture time. A real time from any other origin (sidecar, Takeout,
-QuickTime, a non-pattern EXIF time) wins and the file is not flagged.
+QuickTime, a non-pattern EXIF time) wins and the file is not flagged. The filename day is the
+anchor: a sidecar/Takeout 1 h from a real WhatsApp time on that day is a DST copy (no
+conflict); a date on another day (midnight-crossing sidecar, a sidecar days away) always goes to
+review with the best guess on the filename day (`references/date-sources.md`).
 
 Sensitive material (made by `media-sensitive`):
 - A file named `<stem>.nsfw.<ext>` keeps the marker: `YYYY-MM-DD_HHMMSS_0001.nsfw.<ext>`.

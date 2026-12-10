@@ -44,7 +44,11 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
   na pasta do ano (não em `_revisar`) e recebem o aviso `wa_invented_time` (coluna
   `invented_time` no `plan.csv` e contagem no `summary.txt`). `000000` é só um
   marcador, não uma hora de captura. Uma hora real (XMP, Takeout, QuickTime, EXIF fora
-  do padrão) tem prioridade e dispensa o aviso.
+  do padrão) tem prioridade e dispensa o aviso. Só vale a leitura HHMM do contador
+  (WA0075 às 01:15 é hora real). O dia do nome é a âncora: XMP/Takeout que é a hora do
+  arquivo deslocada em horas inteiras é cópia (descartada se a hora era inventada; com
+  1 h no mesmo dia, sem conflito); uma data fora do dia do nome vai sempre para revisão,
+  com sugestão no dia do nome.
 - **Sequência** `_0001…` só quando há mais de um arquivo no mesmo segundo,
   ordenada por fração de segundo, rajada, contador do nome.
 - **Material sensível (media-sensitive):** arquivo `<nome>.nsfw.<ext>` mantém o

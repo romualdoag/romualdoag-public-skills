@@ -697,9 +697,12 @@ def main():
             cands = "; ".join(f"{c['source']}={c['datetime']}" + (f" [{c['rejected']}]"
                                                                    if c.get("rejected") else "")
                               for c in d["candidates"])
-            best = next((c for c in d["candidates"]), None)
-            w.writerow([g["main"], d["status"], best["datetime"] if best else "",
-                        best["source"] if best else "", " | ".join(d["flags"]), cands,
+            # the resolver's best guess (WhatsApp day anchor, camera clock for ambiguous Takeout),
+            # else the first candidate
+            first = next((c for c in d["candidates"]), None)
+            guess = d["datetime"] or (first["datetime"] if first else "")
+            gsrc = d["source"] if d["datetime"] else (first["source"] if first else "")
+            w.writerow([g["main"], d["status"], guess, gsrc, " | ".join(d["flags"]), cands,
                         d["floor_year"] or "", ""])
 
     takeout_dirs = {g["dir"] for g in planned if g["takeouts"]}
