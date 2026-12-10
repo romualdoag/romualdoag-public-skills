@@ -363,6 +363,7 @@ def run(work):
     apply_tests(work)
     date_tests(work)
     exclusion_tests(work)
+    grouping_tests(work)
 
 
 # ---- apply / undo ----------------------------------------------------------------------------
@@ -832,6 +833,88 @@ def exclusion_tests(work):
     r = run_undo([jr])
     check("excl: undo refuses an excluded path in the journal", r.returncode == 1 and "REFUSED" in r.stdout, r.stdout)
     check("excl: Live/HEIC files never changed", all(snap(root).get(n) == before[n] for n in excl_names))
+
+
+# ---- S08: one unit = one capture (shared builder, same rules as media-organize) ------
+def grouping_tests(work):
+    """Same stem is NOT evidence: files of different captures stay separate, provable
+    pairs (short same-stem motion part, equal Takeout times, agreeing edited copy)
+    stay together. All fixtures are S09-safe (no ContentIdentifier, no HEIC)."""
+    lib = os.path.join(work, "grp_lib")
+    out = os.path.join(work, "grp_out")
+
+    def still(path, dto):
+        img(path)
+        if dto:
+            r = sh(["exiftool", "-q", "-overwrite_original", "-DateTimeOriginal=" + dto, path])
+            assert r.returncode == 0, r.stderr
+            old(path)
+
+    def motion(path, dur, dto=None):
+        vid(path, dur=dur)
+        if dto:
+            r = sh(["exiftool", "-q", "-overwrite_original", "-DateTimeOriginal=" + dto, path])
+            assert r.returncode == 0, r.stderr
+            old(path)
+
+    def takeout_pair(d, stem, ts_still, ts_video, dur=3):
+        s, v = os.path.join(d, stem + ".jpg"), os.path.join(d, stem + ".mp4")
+        img(s)
+        old(s)
+        vid(v, dur=dur)
+        for p, ts in ((s, ts_still), (v, ts_video)):
+            with open(p + ".supplemental-metadata.json", "w", encoding="utf-8") as fh:
+                json.dump({"photoTakenTime": {"timestamp": str(ts)}}, fh)
+            old(p + ".supplemental-metadata.json")
+
+    # same stem, 3 years apart (both timed) -> 2 units; kind rule: JPG + PNG -> 2 units
+    still(os.path.join(lib, "a", "S1a.jpg"), "2022:05:05 10:00:00")
+    motion(os.path.join(lib, "a", "S1a.mp4"), dur=6, dto="2019:01:01 08:00:00")
+    still(os.path.join(lib, "a", "S3.JPG"), "2021:07:07 07:07:07")
+    still(os.path.join(lib, "a", "S3.PNG"), "2021:07:07 07:07:07")
+    # short same-stem motion part without any capture time -> 1 unit (E1c)
+    still(os.path.join(lib, "b", "S1b.jpg"), "2022:05:05 10:00:00")
+    motion(os.path.join(lib, "b", "S1b.mp4"), dur=3)
+    # Takeout: same stem, own jsons 3 years apart -> 2 units; equal json times -> 1 unit
+    takeout_pair(os.path.join(lib, "t"), "T6", 1500000000, 1594608000)
+    takeout_pair(os.path.join(lib, "t"), "T7", 1400000000, 1400000000)
+    # edited copy with agreeing capture time joins; contradicting one stands alone
+    still(os.path.join(lib, "e", "E5.jpg"), "2020:02:02 02:02:02")
+    still(os.path.join(lib, "e", "E5-edited.jpg"), "2020:02:02 02:02:02")
+    still(os.path.join(lib, "e", "E6.jpg"), "2020:03:03 03:03:03")
+    still(os.path.join(lib, "e", "E6-editada.jpg"), "2021:03:03 03:03:03")
+
+    names = ["S1a.jpg", "S1a.mp4", "S3.JPG", "S3.PNG", "S1b.jpg", "S1b.mp4",
+             "T6.jpg", "T6.mp4", "T7.jpg", "T7.mp4",
+             "E5.jpg", "E5-edited.jpg", "E6.jpg", "E6-editada.jpg"]
+    mock = write_json(os.path.join(work, "grp_mock.json"),
+                      {"files": {n: {"det_core": 0.0, "second": 0.0} for n in names}})
+    r = scan([lib], out, mock, ["--min-age", "0"])
+    check("S08: scan runs", r.returncode == 0, r.stderr[-300:] + r.stdout[-300:])
+    plan = plan_of(out)
+    units = [sorted(os.path.basename(f["path"]) for f in u["files"]) for u in plan["units"]]
+
+    def unit_of(base):
+        found = [u for u in units if base in u]
+        return found[0] if len(found) == 1 else found
+
+    check("S08: same stem 3 years apart -> 2 units", unit_of("S1a.jpg") == ["S1a.jpg"]
+          and unit_of("S1a.mp4") == ["S1a.mp4"], str(units))
+    check("S08: JPG + PNG same stem and time -> 2 units (kind rule)", unit_of("S3.JPG") == ["S3.JPG"]
+          and unit_of("S3.PNG") == ["S3.PNG"], str(units))
+    check("S08: short same-stem motion part, no Live ID -> 1 unit",
+          unit_of("S1b.jpg") == ["S1b.jpg", "S1b.mp4"], str(units))
+    check("S08: Takeout same stem, own jsons 3 years apart -> 2 units",
+          unit_of("T6.jpg") == ["T6.jpg"] and unit_of("T6.mp4") == ["T6.mp4"], str(units))
+    check("S08: Takeout pair with equal json times -> 1 unit",
+          unit_of("T7.jpg") == ["T7.jpg", "T7.mp4"], str(units))
+    check("S08: edited copy with agreeing time -> same unit",
+          unit_of("E5.jpg") == ["E5-edited.jpg", "E5.jpg"], str(units))
+    check("S08: edited copy with contradicting time -> own unit",
+          unit_of("E6-editada.jpg") == ["E6-editada.jpg"] and unit_of("E6.jpg") == ["E6.jpg"],
+          str(units))
+    check("S08: every scanned file in exactly one unit",
+          sorted(b for u in units for b in u) == sorted(names), str(units))
 
 
 if __name__ == "__main__":

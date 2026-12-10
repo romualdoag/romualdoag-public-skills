@@ -113,4 +113,6 @@ plan (operation or `ignored` with a reason).
   sidecar follows its owner (`<final>.xmp`, `<final>.jpg.xmp`, `<final>_edit.aae`).
 - `--min-age` holds back the whole final unit if any of its files is fresh.
 
-`media-sensitive` still groups by stem in its own `scan.py` (follow-up).
+`media-sensitive` groups by capture with the same shared builder in its own
+`scan.py` (S08), after the S09 Live/HEIC exclusion (which stays stem-based and
+fail-closed).
