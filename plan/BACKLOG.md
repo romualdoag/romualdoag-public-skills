@@ -57,6 +57,11 @@ DoD: archlinux:latest CI job green (provider named explicitly, DOCTOR_PM=pacman 
 files: `shared/check_prereqs.sh`, `plugins/media-sensitive/skills/media-sensitive/scripts/requirements.tsv`, `tests/test_doctor.py`
 DoD: on py3.15 (no wheel) doctor prints compatible interpreter + venv hint instead of `3.11+: latest`; matrix test py3.9/3.10/3.15 passes. Note: `thresholds.md` hint `3.11+: latest` is wrong for 3.15.
 
+**X05 - medialib.tag(): explicit group order** - tier M - deps: none - status: todo
+`tag()` returns the first key ending in the name in exiftool's key order, so text-vs-numeric variants differ by exiftool
+version (D11: Debian 13.25 only emits text `Matroska:Duration`). Give callers an explicit group priority + typed parse
+(number / "N s" / "[H:]MM:SS.f"); test with rows captured from exiftool 13.25 and 13.6x.
+
 ## dedup lane (branch wip/media-dedup has scan.py/simlib.py only; nothing in main yet)
 **D01 - keeper ranking + determinism** - tier L (spec) then M - deps: T01 - status: done (PR #2)
 files: `plugins/media-dedup/skills/media-dedup/scripts/scan.py`
@@ -90,7 +95,7 @@ files: `plugins/media-dedup/skills/media-dedup/SKILL.md`, `plugins/media-dedup/s
 DoD: SKILL.md workflow (plan, review report.html, apply, undo), references/thresholds.md,
 references/keeper.md; README pt-BR; plugin registered and validated (`claude plugin validate`).
 
-**D11 - VP9 re-encode flips same->different on debian CI (flaky)** - tier L - deps: D04 - status: todo
+**D11 - VP9 re-encode flips same->different on debian CI (flaky)** - tier L - deps: D04 - status: done (PR #31; root cause: exiftool 13.25 text-only Matroska:Duration -> duration 0; deterministic fixtures + repeat check)
 Same ffmpeg 7.1.6 passed on PR #27 and failed on PR #29 (VP9 fixture: expected same, got different). Find whether the
 fixture encode is nondeterministic (libvpx threads/row-mt) or the verdict sits on a threshold edge; a real re-encode must
 never be borderline. Fix the root cause (deterministic fixture AND margin report), add a repeat-N test.
