@@ -76,6 +76,9 @@ Stale remote branches of merged PRs may remain (`task/O15-*`, `task/S09-*`, `tas
   long-running shells (check `ps` for stuck processes); "flaky" CI was a real exiftool-version bug (D11) -
   always find the root cause; Debian ships exiftool 13.25 (text-only durations), ubuntu ffmpeg 8.0.1
   cannot decode its own libopus.
+- Dev Mac: default python3 is 3.15 (no onnxruntime wheel; media-sensitive venv uses /usr/bin/python3 3.9);
+  `ffmpeg-full` (keg-only, `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`, select with `MEDIA_CONVERT_FFMPEG`)
+  has zscale/libvmaf/ocr; libplacebo needs Vulkan (failed). Model weights are in the user cache.
 
 ## 6. Commands
 ```bash
