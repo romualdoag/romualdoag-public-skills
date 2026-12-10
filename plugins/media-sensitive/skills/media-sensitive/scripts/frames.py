@@ -9,6 +9,11 @@ import subprocess
 
 FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
 MAX_SIDE = 1024
+DENSE_CAP = 600  # max dense sample instants per video (see dense_times; also documented in references/thresholds.md)
+
+
+class DenseCapExceeded(ValueError):
+    pass
 GRID_EXT = {"heic", "heif"}  # tiled (grid) images: decode WITHOUT -vf, downscale in a 2nd pass
 SCALE = ("scale=w='min(%d,iw)':h='min(%d,ih)':force_original_aspect_ratio=decrease:"
          "force_divisible_by=2" % (MAX_SIDE, MAX_SIDE))
@@ -30,6 +35,23 @@ def probe_duration(path):
 def even_points(duration, n=20):
     """Midpoints of n equal segments (first/last frames are often black or fades)."""
     return [(i + 0.5) * duration / n for i in range(n)]
+
+
+def dense_times(duration, rate):
+    """Uniform midpoints of 1/rate-second slices (rate = samples per second).
+
+    Dense mode replaces the fixed even_points grid so short events in long videos are not
+    missed. Raises DenseCapExceeded when the grid would hold more than DENSE_CAP instants:
+    the caller must refuse the run (never silently truncate the rate)."""
+    if not rate or rate <= 0:
+        raise ValueError("--dense needs a positive rate (samples per second), got %r" % (rate,))
+    n = max(1, int(round(duration * rate)))
+    if n > DENSE_CAP:
+        raise DenseCapExceeded(
+            "%d dense instants (%.1f s at %g/s) exceed the cap of %d: lower --dense, "
+            "use a shorter video, or run the default scene + 20-point sampling" %
+            (n, duration, rate, DENSE_CAP))
+    return [(i + 0.5) / rate for i in range(n)]
 
 
 def scene_times(path, threshold=0.3, timeout=3600):

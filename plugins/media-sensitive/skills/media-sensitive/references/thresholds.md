@@ -28,14 +28,24 @@ Sampling: ffmpeg scene changes (`gt(scene,0.3)`, taken 0.08 s after the cut, at 
 midpoints of equal segments; scene frames within 0.5 s of an existing instant are dropped.
 Known blind spot: a short event inside a long single-shot video can fall between sample points.
 
+Dense sampling (`--dense RATE`, S07): RATE uniform instants per second INSTEAD of the 20
+midpoints (scene frames are still merged the same way, so cuts are never lost). Use it for
+long single-shot videos where the default grid could miss a short event. Cost is ~1-3 s per
+frame (int8 ViT on CPU), so a 10 min video at 1/s is hours: dense is opt-in, never default.
+Documented cap: a video needing more than 600 dense instants is REFUSED before any decode
+(`frames.DENSE_CAP`; lower RATE or use the default sampling). The rate is recorded in
+`plan.json` settings (`dense_rate`). The video tier rule is unchanged: `sensitive` still
+needs >= 2 hit frames >= 1 s apart or one very strong frame.
+
 ## Second opinion: why ViT and not CLIP + LAION head
 The preferred second opinion (CLIP ViT-B/32 + LAION head) needs the head, a TensorFlow SavedModel,
 converted locally. Parsing the SavedModel variable shards without TensorFlow needs the exact
 AutoKeras architecture and could not be validated here (no TensorFlow, no weights in the
 development environment), so it was NOT implemented. The documented fallback is used instead:
 AdamCodd ViT-base int8 ONNX (Apache-2.0, pinned SHA-256). Its preprocessing is now verified (see
-below); the int8-vs-fp32 drift is still unmeasured and S04 must calibrate before the thresholds mean
-anything. The CLIP entries stay in `models.json` as `planned`.
+below). The int8-vs-fp32 drift was measured in S07 (table below); whether it matters for the
+thresholds is S04's call during calibration on labelled data. The CLIP entries stay in
+`models.json` as `planned`.
 
 ## Real-model validation (card S02b)
 Environment: Python 3.9.6 venv, numpy 2.0.2, onnxruntime 1.19.2 (the doctor's rule for 3.9); macOS
@@ -65,5 +75,31 @@ median 2.8 s; a later run on a quieter machine gave 1.2-1.6 s (median 1.4 s). De
 frame video therefore costs about a minute. fp32 ViT speed is unmeasured.
 
 NOT verified: any positive behaviour of the second opinion and of the exposed classes (no explicit
-images were used, by design), int8 vs fp32 drift, real photos, HEIC. Thresholds stay provisional
+images were used, by design), real photos, HEIC. Thresholds stay provisional
 until S04 calibrates them on data.
+
+## Quant drift int8 vs fp32 (card S07)
+Same upstream repo (`AdamCodd/vit-base-nsfw-detector`), two files: the pinned int8
+`onnx/model_quantized.onnx` (the scan's second opinion) and the fp32 `onnx/model.onnx`
+(`models.json` `adamcodd-vit-fp32`, drift reference only, never loaded by the scan; pin
+measured 2026-12-10 from a single download, no second source yet). Re-run with
+`python3 scripts/quant_drift.py` (needs the skill venv + both files cached). Guarded by
+`tests/test_real_models.py` (`DRIFT_BOUND = 0.05`).
+
+Environment: Python 3.13.5, numpy 2.5.3, onnxruntime 1.32.0, Linux x86_64 CPU. Synthetic
+benign inputs only (no explicit images, by design; no user media):
+
+| input | int8 | fp32 | |drift| |
+|---|---|---|---|
+| black | 0.272215 | 0.275545 | 0.003331 |
+| white | 0.193632 | 0.201929 | 0.008297 |
+| skin_tone_solid | 0.115807 | 0.123569 | 0.007761 |
+| skin_tone_gradient | 0.175864 | 0.172240 | 0.003624 |
+| test_pattern | 0.012895 | 0.014681 | 0.001786 |
+| noise | 0.009309 | 0.011540 | 0.002231 |
+
+max |drift| = 0.0083, mean = 0.0045 (n=6). Every benign score stays far below the 0.70 review
+rule in both precisions, and the drift is two orders of magnitude below the 0.20 gap between
+the `sensitive` second-opinion cut (0.50) and the `review` cut (0.70) — but only S04, on
+labelled near-cutoff data, can say whether the drift moves any real verdict. Thresholds
+unchanged (still provisional).

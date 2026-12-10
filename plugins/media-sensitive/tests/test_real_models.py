@@ -27,6 +27,7 @@ SCRIPTS = os.path.join(ROOT, "skills", "media-sensitive", "scripts")
 sys.path.insert(0, SCRIPTS)
 import fetch_models as fm  # noqa: E402
 import frames as fr  # noqa: E402
+import quant_drift as qd  # noqa: E402
 
 passed, failed, skipped = 0, [], []
 
@@ -247,14 +248,53 @@ def test_models(work, mdir):
     print("INFO detector %.0f ms/image, ViT int8 %.0f ms/image" % (td * 1000, ts2 * 1000))
 
 
+# ---------------------------------------------------------------- quant drift (S07)
+# Regression guard on scripts/quant_drift.py: int8 vs fp32 second-opinion scores on the
+# same synthetic benign inputs must stay within 0.05 (measured max 2026-12-10 was 0.0083;
+# the bound is 6x looser on purpose). Whether that drift matters for thresholds is S04's
+# call, not this test's. Skips cleanly when either model is not cached.
+DRIFT_BOUND = 0.05
+
+
+def test_quant_drift(work, mdir):
+    import numpy as np
+    models = {m["name"]: m for m in fm.load_manifest()}
+    e8, e32 = models.get("adamcodd-vit-int8"), models.get("adamcodd-vit-fp32")
+    if e8 is None or e32 is None:
+        skip("quant drift", "int8/fp32 entries missing in models.json")
+        return
+    for e in (e8, e32):
+        ok, why = fm.cached_ok(mdir, e)
+        if not ok:
+            skip("quant drift", "%s not cached/verified: %s" % (e["name"], why))
+            return
+    pre = e8["preprocess"]
+    s8 = qd.load_session(fm.model_path(mdir, e8))
+    s32 = qd.load_session(fm.model_path(mdir, e32))
+    worst = 0.0
+    for name, src in qd.SYNTHETIC:
+        png = os.path.join(work, "drift_" + name + ".png")
+        r = ffmpeg("-f", "lavfi", "-i", src, "-frames:v", "1", png)
+        if r.returncode:
+            check("drift fixture %s" % name, False, r.stderr)
+            continue
+        d = abs(qd.second_score(s8, np, png, pre) - qd.second_score(s32, np, png, pre))
+        worst = max(worst, d)
+        check("drift %-18s |int8-fp32| = %.4f < %.2f" % (name, d, DRIFT_BOUND), d < DRIFT_BOUND, "")
+    check("quant drift stays within %.2f on all %d synthetic inputs (worst %.4f)" %
+          (DRIFT_BOUND, len(qd.SYNTHETIC), worst), worst < DRIFT_BOUND, "")
+
+
 def main():
     with tempfile.TemporaryDirectory(prefix="ms-real-") as work:
         test_orientation(work)
         mdir, why = models_ready()
         if mdir is None:
             skip("real-model checks", why)
+            skip("quant drift", why)
         else:
             test_models(work, mdir)
+            test_quant_drift(work, mdir)
     print("\n%d passed, %d failed, %d skipped" % (passed, len(failed), len(skipped)))
     if failed:
         print("failed:", ", ".join(failed))

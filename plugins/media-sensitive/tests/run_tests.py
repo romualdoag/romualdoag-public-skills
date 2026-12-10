@@ -152,6 +152,23 @@ def run(work):
     check("sampling: strobe clip is capped", len(fr.merge_sample_times(even, [i * 0.6 for i in range(1, 500)], 300.0,
                                                                           cap=60)) <= 20 + 60)
 
+    # ---- dense sampling (S07) --------------------------------------------------------
+    dt = fr.dense_times(10.0, 2.0)
+    check("dense: 10 s at 2/s = 20 midpoints of 0.5 s slices",
+          len(dt) == 20 and abs(dt[0] - 0.25) < 1e-9 and abs(dt[-1] - 9.75) < 1e-9)
+    try:
+        fr.dense_times(700.0, 1.0)
+        capped = False
+    except fr.DenseCapExceeded:
+        capped = True
+    check("dense: a grid over DENSE_CAP is refused, never silently truncated", capped)
+    try:
+        fr.dense_times(10.0, 0)
+        bad_rate = False
+    except ValueError:
+        bad_rate = True
+    check("dense: a non-positive rate is refused", bad_rate)
+
     # ---- fixtures + scan -------------------------------------------------------------
     lib = os.path.join(work, "lib")
     img(os.path.join(lib, "a_agree.jpg"))
@@ -167,6 +184,11 @@ def run(work):
     vid(os.path.join(lib, "v_weak.mp4"), 3)
     vid(os.path.join(lib, "v_two.mp4"), 3)
     vid(os.path.join(lib, "v_close.mp4"), 3)
+    # static colour clip: no scene cuts, so a dense scan yields exactly the dense grid
+    r = sh(FF + ["-f", "lavfi", "-i", "color=c=red:size=96x64:rate=5:duration=4",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", os.path.join(lib, "v_static.mp4")])
+    assert r.returncode == 0, r.stderr
+    old(os.path.join(lib, "v_static.mp4"))
     multi = os.path.join(lib, "v_scenes.mp4")  # 30 s, two hard cuts at 12 s and 24 s
     if True:
         r = sh(FF + ["-filter_complex", "color=c=red:s=96x64:r=5:d=12[a];color=c=blue:s=96x64:r=5:d=12[b];"
@@ -195,6 +217,7 @@ def run(work):
         "v_close.mp4": {"default": {}, "frames": {"3": {"det_core": 0.7, "second": 0.6},
                                                    "5": {"det_core": 0.7, "second": 0.6}}},
         "v_scenes.mp4": {"default": {"det_core": 0.01, "second": 0.01}},
+        "v_static.mp4": {"default": {"det_core": 0.01, "second": 0.01}},
     }})
     before = tree(lib)
     out1 = os.path.join(work, "out1")
@@ -222,6 +245,29 @@ def run(work):
           len(ts) == 22 and ts == sorted(ts) and len(extra) == 2, "n=%d extra=%s" % (len(ts), extra))
     check("sampling: scene frames sit just after the cuts (12 s, 24 s)",
           len(extra) == 2 and abs(extra[0] - 12.08) < 0.3 and abs(extra[1] - 24.08) < 0.3, str(extra))
+
+    # ---- dense mode scan (S07) --------------------------------------------------------
+    outd = os.path.join(work, "out_dense")
+    r = scan([lib], outd, mock, ["--min-age", "10", "--dense", "2"])
+    check("scan --dense 2 runs", r.returncode == 0, r.stderr[-300:])
+    if r.returncode == 0:
+        pd = plan_of(outd)
+        check("scan --dense records the rate in the plan settings", pd["settings"].get("dense_rate") == 2.0)
+        st = [u for u in pd["units"] if u["files"][0]["path"].endswith("v_static.mp4")][0]
+        ts = [frow["t"] for frow in st["frames"]]
+        check("scan --dense: static 4 s clip at 2/s yields exactly the 8-point grid",
+              st["n_frames"] == 8 and len(ts) == 8 and abs(ts[0] - 0.25) < 1e-3
+              and abs(ts[-1] - 3.75) < 1e-3
+              and all(abs(b - a - 0.5) < 1e-3 for a, b in zip(ts, ts[1:])), str(ts))
+        sc = [u for u in pd["units"] if u["files"][0]["path"].endswith("v_scenes.mp4")][0]
+        grid = fr.dense_times(30.0, 2.0)
+        got = sorted(frow["t"] for frow in sc["frames"])
+        check("scan --dense: scene cuts are still merged on top of the dense grid",
+              all(any(abs(t - g) < 1e-3 for t in got) for g in grid) and len(got) >= len(grid),
+              "n=%d" % len(got))
+        check("scan --dense leaves the scanned tree untouched", tree(lib) == before)
+    r = scan([lib], os.path.join(work, "out_dense_bad"), mock, ["--min-age", "10", "--dense", "0"])
+    check("scan --dense 0 is refused", r.returncode != 0, r.stderr[-200:] + r.stdout[-200:])
     skipped = {os.path.basename(s["path"]): s["reason"] for s in plan["skipped"]}
     check("young file (< --min-age) skipped", "young.jpg" in skipped and "modified less" in skipped["young.jpg"])
     check("*.photoslibrary content skipped", not any("photoslibrary" in u["files"][0]["path"] for u in plan["units"])

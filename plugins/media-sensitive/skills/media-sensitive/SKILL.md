@@ -47,7 +47,8 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    unclear upstream) and asks before downloading into the user cache, verifying SHA-256. Use
    `--yes` only after the user agreed; `--offline` never uses the network.
 3. **Scan** - `python3 scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
-   `--sensitive-at`, `--review-at`, `--min-age`, `--no-second-opinion` (nothing can then be
+   `--sensitive-at`, `--review-at`, `--min-age`, `--even-points` (`--dense RATE` for uniform
+   dense video sampling instead, cap 600/video), `--no-second-opinion` (nothing can then be
    `sensitive`), `--no-blur`. Outputs: `plan.json`, `report.csv`, `report.html`, `summary.txt`,
    `review.csv`, `thumbs/`.
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
