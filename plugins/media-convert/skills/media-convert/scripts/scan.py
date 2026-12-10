@@ -7,12 +7,18 @@ Usage:
         [--crf N] [--preset slow|slower|veryslow] [--min-saving 0.10]
         [--output replace|beside] [--backup-dir NAME] [--deinterlace keep|bwdif]
         [--ac3 aac|copy] [--sdr-copy] [--drop-data-streams] [--extract-bitmap-subs]
-        [--drop-hdr10plus] [--allow-lossy-from-master]
+        [--include-excluded] [--drop-hdr10plus] [--allow-lossy-from-master]
         [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City]
 
 ffmpeg/ffprobe: --ffmpeg/--ffprobe, else env MEDIA_CONVERT_FFMPEG / MEDIA_CONVERT_FFPROBE,
 else `ffmpeg`/`ffprobe` on PATH.
 --min-age: plain number = minutes, or Ns/Nm/Nh/Nd. Default 10m.
+--include-excluded: also descend into the default-excluded folders below.
+
+Folders `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter case,
+at any depth) are quarantine/output areas of sibling skills and of a previous convert
+run: scan skips them by default and records `include_excluded: false` in the plan
+settings. Pass `--include-excluded` to scan them anyway.
 
 Writes only to PLAN_DIR: plan.json (deterministic: sorted keys, only `created` varies),
 report.csv, review.csv, report.html, summary.txt. The decision table lives in convlib.py
@@ -36,6 +42,11 @@ import convlib as cl  # noqa: E402
 import medialib as ml  # noqa: E402
 
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd"}
+# G2: quarantine/output folders of sibling skills and of a previous convert run.
+# Skipped by default (matched case-insensitively, at any depth) unless
+# --include-excluded is given. The backup folder is also skipped when --backup-dir
+# renames it (walk compares against settings["backup_dir"] too).
+DEFAULT_EXCLUDED_DIRS = frozenset({"_sensivel", "_duplicados", "media-convert-backup"})
 STILL_EXT = {"jpg", "jpeg", "jpe", "heic", "heif"}
 
 # N4b motion-photo markers (exiftool tag base names, case-insensitive; the value must not be 0/empty).
@@ -94,6 +105,8 @@ def parse_args(argv):
     ap.add_argument("--sdr-copy", action="store_true")
     ap.add_argument("--drop-data-streams", action="store_true")
     ap.add_argument("--extract-bitmap-subs", action="store_true")
+    ap.add_argument("--include-excluded", action="store_true",
+                    help="also scan default-excluded folders (_sensivel/, _duplicados/, media-convert-backup/)")
     ap.add_argument("--drop-hdr10plus", action="store_true")
     ap.add_argument("--allow-lossy-from-master", action="store_true")
     ap.add_argument("--ffmpeg")
@@ -110,7 +123,7 @@ def build_settings(a):
         "recompress": a.recompress, "sdr_copy": a.sdr_copy,
         "drop_data_streams": a.drop_data_streams, "extract_bitmap_subs": a.extract_bitmap_subs,
         "drop_hdr10plus": a.drop_hdr10plus, "allow_lossy_from_master": a.allow_lossy_from_master,
-        "min_age_s": a.min_age, "tz": a.tz,
+        "include_excluded": a.include_excluded, "min_age_s": a.min_age, "tz": a.tz,
     })
     if a.crf is not None:  # --crf N: base CRF of the profile in use; the SD variant stays one lower
         st["crf_h264"] = a.crf
@@ -218,9 +231,11 @@ def is_placeholder(st):
     return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0
 
 
-def walk(roots, backup_name):
+def walk(roots, backup_name, include_excluded=False):
     """Yield (root_idx, root_abs, kind, abs_path); kind is 'file' or 'photoslibrary'.
-    Never follows symlinks; never descends into *.photoslibrary (reported once)."""
+    Never follows symlinks; never descends into *.photoslibrary (reported once).
+    The configured backup folder and DEFAULT_EXCLUDED_DIRS (case-insensitive) are
+    skipped unless include_excluded is True."""
     for i, root in enumerate(roots):
         root = os.path.abspath(root)
         comps = root.split(os.sep)
@@ -233,7 +248,9 @@ def walk(roots, backup_name):
                 full = os.path.join(d, x)
                 if x.lower().endswith(".photoslibrary"):
                     yield i, root, "photoslibrary", full
-                elif x in SKIP_DIRS or x == backup_name or x.startswith(".") or os.path.islink(full):
+                elif x in SKIP_DIRS or x.startswith(".") or os.path.islink(full):
+                    continue
+                elif not include_excluded and (x == backup_name or x.casefold() in DEFAULT_EXCLUDED_DIRS):
                     continue
                 else:
                     keep.append(x)
@@ -346,7 +363,7 @@ def scan(a):
         if not os.path.isdir(r):
             sys.exit("not a directory: %s" % r)
 
-    entries = sorted(walk(roots, st["backup_dir"]),
+    entries = sorted(walk(roots, st["backup_dir"], st["include_excluded"]),
                      key=lambda e: (e[0], nfc(os.path.relpath(e[3], e[1]))))
     # target-collision pre-pass: two sources -> same target name, or target already on disk
     counts = {}

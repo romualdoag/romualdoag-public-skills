@@ -1460,6 +1460,41 @@ def n4b_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def g2_excludes():
+    """G2: scan skips _sensivel/, _duplicados/, media-convert-backup/ by default
+    (case-insensitive, at any depth); --include-excluded opts back in. Synthetic only."""
+    tmp = tempfile.mkdtemp(prefix="mc-g2-")
+    h264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1"]
+    try:
+        lib = os.path.join(tmp, "lib")
+        excluded = ["_sensivel", "_DUPLICADOS", "media-convert-backup",
+                    "Media-Convert-Backup", os.path.join("sub", "_Sensivel")]
+        for d in excluded + ["ok"]:
+            make(os.path.join(lib, d, "clip.mov"), h264, w=160, h=90, r=10, d=1)
+            old(os.path.join(lib, d, "clip.mov"))
+        plan = scan([lib], os.path.join(tmp, "plan"))
+        srcs = sorted(it["src"] for it in plan["items"])
+        check(srcs == ["ok/clip.mov"], "G2 default excludes skip _sensivel/_duplicados/backup (any case, any depth): got %s" % (srcs,))
+        check(plan["settings"].get("include_excluded") is False,
+              "G2 plan records include_excluded=false: got %r" % (plan["settings"].get("include_excluded"),))
+        full = scan([lib], os.path.join(tmp, "plan-full"), "--include-excluded")
+        got = sorted(it["src"] for it in full["items"])
+        # Derive the expectation from the files actually on disk: on a
+        # case-insensitive filesystem media-convert-backup/ and
+        # Media-Convert-Backup/ are the same directory, so hardcoding 6 breaks there.
+        want = []
+        for d, _ds, fs in os.walk(lib):
+            for f in fs:
+                if f.endswith(".mov"):
+                    want.append(os.path.relpath(os.path.join(d, f), lib))
+        want.sort()
+        check(got == want and len(want) >= 5, "G2 --include-excluded scans everything: got %s" % (got,))
+        check(full["settings"].get("include_excluded") is True,
+              "G2 plan records include_excluded=true")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -1473,6 +1508,7 @@ if __name__ == "__main__":
     c04_pure()
     c04_real()
     n4b_tests()
+    g2_excludes()
     guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
                            capture_output=True, text=True)
     print(guard.stdout, end="")

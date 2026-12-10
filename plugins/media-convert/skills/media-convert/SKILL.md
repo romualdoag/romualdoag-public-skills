@@ -39,8 +39,11 @@ Without libx265, 10-bit/HDR items are marked `review` ("BLOCKED: libx265 missing
 
 ### 1. Scan
 ```bash
-python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR]... [--min-age 10m]
+python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR]... [--min-age 10m] [--include-excluded]
 ```
+Scan skips `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter case, at any
+depth) by default; `--include-excluded` scans them anyway. The choice is recorded as
+`include_excluded` in the plan settings.
 Show the user `summary.txt`, then walk `review.csv` and `report.html`. Same input gives the same
 `plan.json` bytes except the `created` line.
 
@@ -55,6 +58,7 @@ Show the user `summary.txt`, then walk `review.csv` and `report.html`. Same inpu
 | `--recompress` | off | opt-in rule E2 (compliant H.264 -> HEVC, size guard later) |
 | `--allow-lossy-from-master`, `--drop-data-streams`, `--drop-hdr10plus` | off | waive V1 / V2 / V4; the loss is listed in `planned_losses` |
 | `--extract-bitmap-subs` | off | waive V3: DVD/PGS/DVB bitmap subtitles are copied bit-exact into `<stem>.<lang>.mks` next to the MP4 (one file per language, verified packet by packet, removed by undo); `xsub` stays V3 |
+| `--include-excluded` | off | scan the default-excluded folders `_sensivel/`, `_duplicados/`, `media-convert-backup/` (skipped otherwise, any case, any depth) |
 
 ### 2. Reading the plan
 Each item has `class`, `rule` (first match wins), `reason`, `planned_changes`, `planned_losses`, `flags`.
