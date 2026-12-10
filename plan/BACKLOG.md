@@ -40,3 +40,9 @@ Finished cards up to 2026-12-10 are in git history of this file (`git log -p pla
 | G3 | #63 | organize apply defaults to dry-run | tier:M | organize |
 | G4 | #64 | pair Takeout Live motion without ContentIdentifier in organize | tier:M | organize |
 | G5 | #65 | shared exclude list for repair-first files | tier:M | shared |
+| D13 | #70 | 'same' tier must not chain or merge template documents (CRITICAL) | tier:L | dedup |
+| D14 | #71 | Takeout JSON matcher across parts and counter suffixes | tier:M | dedup |
+| D15 | #72 | keeper policy for identical copies across sources | tier:L | dedup |
+| D16 | #73 | Live-partner pairing guard in dedup | tier:M | dedup |
+| D17 | #74 | video frame-mean near-misses (calibration) | tier:L | dedup |
+| D18 | #75 | related-pairs report ordering/UX | tier:M | dedup |
