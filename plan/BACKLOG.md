@@ -159,6 +159,11 @@ DoD: scan (read-only, blurred report) -> user-filled labelling CSV -> tune `det_
 files: `plugins/media-sensitive/skills/media-sensitive/references/privacy.md`, `plugins/media-sensitive/skills/media-sensitive/references/ethics-limits.md`, `plugins/media-sensitive/DEVLOG.md`
 DoD: privacy/ethics enforced by tests (stop-and-report path, blurred default, no age estimation, temp-frame deletion); 10 valid loops; README pt-BR.
 
+**S08 - media-sensitive: group by capture** - tier M - deps: O06 - status: todo
+media-sensitive scan.py has its own stem grouping with the weakness fixed by O06 in organize; move the O06
+capture-unit builder into shared/medialib.py (or reuse it) so sensitive dispositions never drag an unrelated
+same-stem file along. DoD: O06 grouping fixtures pass in media-sensitive too.
+
 **S06 - agent-assisted tie-break (opt-in)** - tier L spec, M impl - deps: S04 - status: todo
 files: `plugins/media-sensitive/skills/media-sensitive/scripts/scan.py` (`--export-review`), `plugins/media-sensitive/skills/media-sensitive/SKILL.md`
 DoD: `--export-review` writes 384px hit frames + `review_queue.json`; host vision writes `agent_verdicts.json` (adult|not_adult|abstain + confidence + model id); OFF by default; remote-model consent per run; verdicts only suggest, never apply; `abstain`/refusal keeps `review`; minor concern -> STOP per ethics-limits; temp deleted; test with fake verdicts file.
@@ -184,12 +189,12 @@ pattern anywhere in the stem (+ optional `(n)`) as UTC; never use it as "device 
 files: `shared/medialib.py` (+sync), organize tests. DoD: 3 fixtures above plan to XMP/UTC->local; A02 re-run:
 0 Google-shaped names with source device-local; same-SHA date disagreement < 1% (baseline 11.8%).
 
-**O06 - group by capture, not by stem** - tier L spec, M impl - deps: none - status: todo
+**O06 - group by capture, not by stem** - tier L spec, M impl - deps: none - status: done (PR #28; references/grouping.md; real-library metric pending A02 re-run)
 54% of multi-file groups mix different captures (reused camera counters HEIC+MP4, HEIC/JPG+PNG; Live-ID chaining
 after stem grouping). Same stem + different Live ID -> separate groups; no transitive Live-ID merge; each file keeps
 its own Takeout JSON. files: organize `scan.py`, tests. DoD: fixtures plan separately, 0 orphan JSON; A02 re-run 0 mixed groups.
 
-**O07 - consensus independence + OffsetTimeOriginal + Takeout semantics** - tier L spec, M impl - deps: O05 - status: todo
+**O07 - consensus independence + OffsetTimeOriginal + Takeout semantics** - tier L spec, M impl - deps: O05 - status: doing
 Same-origin sources = one vote (EXIF DTO/CreateDate/XMP-in-file; QuickTime raw/name-derived); apply
 OffsetTimeOriginal to UTC sources; EXIF without offset -> Takeout photoTakenTime is wall clock stored as UTC.
 files: `shared/medialib.py`, `references/date-sources.md`, tests. DoD: travel-offset, wall-clock-as-UTC and
