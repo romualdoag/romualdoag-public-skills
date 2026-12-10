@@ -67,7 +67,7 @@ version (D11: Debian 13.25 only emits text `Matroska:Duration`). Give callers an
 (number / "N s" / "[H:]MM:SS.f"); test with rows captured from exiftool 13.25 and 13.6x.
 
 ## consolidate lane (orchestrator skill, user request 2026-12-10)
-**P01 - media-consolidate spec** - tier L - deps: none - status: todo
+**P01 - media-consolidate spec** - tier L - deps: none - status: done (PR #36, plugins/media-consolidate/SPEC.md; user decisions P-U1..U4 in DECISIONS.md - SPEC section 11 defaulted P-U1 to copy: P02 must follow DECISIONS)
 New skill `media-consolidate`: one entry point that runs repair -> dedup -> organize -> sensitive -> convert
 (order from plan/PIPELINE-takeout-apple.md) with a USER CHECKPOINT between stages (each stage = scan -> show
 summary/report -> ask -> apply; never auto-applies). Spec: `plugins/media-consolidate/SPEC.md` - stage contracts
@@ -78,6 +78,12 @@ install hint if missing), doctor aggregation (one combined `--json`), global saf
 **P02 - implementation** - tier M - deps: P01, D06 merge of media-dedup to main - status: todo
 `scripts/consolidate.py` (state machine, no media logic of its own - only calls sibling scripts), SKILL.md, tests with
 a synthetic Takeout+Apple dump end to end (each stage applied + full undo round trip), README pt-BR, registration.
+**P-gaps from the P01 spec (file as cards / issues):**
+- G1 organize plan.json has no schema key (add `schema: 1`, check in consolidate).
+- G2 convert scan has no skip list for `_sensivel/`, `_duplicados/`, `media-convert-backup/` (add default excludes).
+- G3 organize apply.py applies by default (make `--dry-run` default + `--apply`, like the other skills; update docs/tests).
+- G4 Takeout Live motion without ContentIdentifier not paired by organize gets a different name -> N4b/S09 lose the pairing (fixture in P02; fix in organize pairing).
+- G5 no exclude list for `repair-first` files across skills (shared `--exclude-list FILE`).
 **P03 - audit on the real library** - tier L - deps: P02, A01-A03 - status: todo
 
 ## dedup lane (branch wip/media-dedup has scan.py/simlib.py only; nothing in main yet)

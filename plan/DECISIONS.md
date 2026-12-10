@@ -62,3 +62,7 @@ Format: decision - date - where implemented.
 ## media-consolidate (user 2026-12-10)
 - Name `media-consolidate`; runs repair -> dedup -> organize -> sensitive -> convert with a user checkpoint
   between stages; no media logic of its own; resumable; full reverse undo (P01-P03).
+- P-U1 (2026-12-10): NO working-area copy by default - stages work directly on the given folders (user says they
+  are already a copy); every stage still plan -> dry-run -> confirm -> apply with undo. Copy mode stays an option.
+- P-U2: repair diagnose decodes the WHOLE video. P-U3: sensitive stage is in the default flow, asks before installing
+  the venv / downloading models, skippable. P-U4: convert skips `_revisar/` until the user resolves those dates.
