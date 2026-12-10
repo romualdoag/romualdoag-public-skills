@@ -200,15 +200,15 @@ DoD: as A01 for CRF 18/20, GPS/Keys in Photos/Google Photos, FileCreateDate Linu
 **X01 Photos-library guard in code** - tier M - deps: none - status: todo
 files: `plugins/media-repair/skills/media-repair/scripts/replace_original.py`, every `scripts/apply.py`
 DoD: refuses paths inside `*.photoslibrary`, test injects path and verifies REFUSED + nothing touched.
-**X02 client matrix** - tier S - deps: T01 - status: todo
+**X02 client matrix** - tier S - deps: T01 - status: done (PR #18)
 files: `install.sh`, `README.md`
 DoD: table client -> folder -> verify command -> result; README claims only verified; `npx skills add` / Gemini path / `Muse` resolved or marked unverified.
 **X03 shared cache + whole-group skip** - tier M - deps: T01 - status: todo
 files: `shared/medialib.py` (cache `sqlite(path,size,mtime,sha,tool_versions)`), `plugins/*/skills/*/scripts/scan.py`
 DoD: dedup/organize/sensitive/convert reuse hashes; `--min-age`/placeholder skips whole Live Photo/sidecar unit (partial-group test fails if split).
-**X04 installer + install-docs correctness (6-agent validation 2026-12-09)** - tier S/M - deps: T01 - status: todo
+**X04 installer + install-docs correctness (6-agent validation 2026-12-09)** - tier S/M - deps: T01 - status: doing
 files: `install.sh`, `README.md`, `plugins/*/.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`
-DoD: README versions match plugin.json (sensitive 0.2.0, convert apply/undo exist); every plugin README has install line `/plugin install <name> --marketplace romualdoag/romualdoag-public-skills`; `--dir` table lists Cursor (`.cursor/skills/`, `~/.cursor/skills/`) + VSCode Copilot (`.github/skills/`, `~/.copilot/skills/`), `Muse` marked unverified; codex/agents same-folder note + no legacy `~/.codex/skills` by default; `detect codex` unified with `~/.agents`; dry-run prefixes `[dry-run]` on `removed`/`old copy`; `--skill` unknown errors exit != 0; `--dir` normalized before dedup; backup timestamp collision-proof; `--uninstall` documented as move-to-backup with purge path; manual `cp -R` warns about silent merge (prefer `--force`); Gemini/`npx` stay `unverified` until functional test (X02).
+DoD: README versions match plugin.json (sensitive 0.2.0, convert apply/undo exist); every plugin README has install line `/plugin install <name> --marketplace romualdoag/romualdoag-public-skills`; `--dir` table lists Cursor (`.cursor/skills/`, `~/.cursor/skills/`) + VSCode Copilot (`.github/skills/`, `~/.copilot/skills/`), `Muse` marked unverified; codex/agents same-folder note + no legacy `~/.codex/skills` by default; `detect codex` unified with `~/.agents`; dry-run prefixes `[dry-run]` on `removed`/`old copy`; `--skill` unknown errors exit != 0; `--dir` normalized before dedup; backup timestamp collision-proof; `--uninstall` documented as move-to-backup with purge path; manual `cp -R` warns about silent merge (prefer `--force`); Gemini/`npx` stay `unverified` until functional test (X02). From X02: BUG `--agent X --dir D` also writes into X's home folder - `--dir` must be the only target; `$HERMES_HOME` unverified; optional `hermes:project` -> `<project>/.hermes/skills/`.
 **R01 release gate** - tier L (`media-gatekeeper`) - deps: last card of each skill + X01 + X03 + X04 - status: todo
 files: per skill `tests/run_tests.py`, `.claude-plugin/marketplace.json`, `README.md`
 DoD per skill: tests green + `claude plugin validate` (where applicable) + privacy grep (staged+untracked+binary) empty + DEVLOG/README/HANDOFF updated + gatekeeper APPROVE recorded in PR + `security-audit` pass (required before public release).
