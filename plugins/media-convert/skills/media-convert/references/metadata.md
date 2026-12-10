@@ -44,6 +44,7 @@ Changes in C06 (before -> after):
 | `Track*:HandlerDescription` | always | `handler_default` | the hdlr name can be a user track name; only muxer defaults (`VideoHandler`, `SoundHandle`, `Core Media Video`, `... Handler`, `GoPro AVC`...) may change. An unknown default fails closed (rejected) |
 | `Track*:HandlerClass`, `Track*:HandlerVendorID` | always | `container_changed` | QuickTime-only hdlr fields (`mhlr`/`dhlr`, `appl`); an MP4 has none |
 | `Track*:VendorID`, `Track*:LayoutFlags`, `Track*:PurchaseFileFormat` | always | `container_changed\|transcoded` | QuickTime sample-description fields; they change only with the container or a rewrite of that track |
+| `Track*:AudioChannelTypes`, `AudioChannelBitmap`, `NumChannelDescriptions` | (missing: failed on Linux CI) | `container_changed\|transcoded` | same `chan` atom as LayoutFlags under older exiftool names |
 | zero-date rows (`QuickTime:ModifyDate`, `Track*:Track/Media Create/ModifyDate`) | source zero -> anything | source zero -> zero or the source's own `QuickTime:CreateDate` | never accept an invented date (conversion time) |
 | `Track*:CompressorID` | transcoded | `transcoded\|retagged` | `hev1`->`hvc1` / `avc3`->`avc1` remux (fixture #7) changes the fourcc on purpose |
 | `QuickTime:HandlerType`, `QuickTime:HandlerVendorID` (movie `meta` box) | (failed) | `meta_box` | iTunes list (`mdir`) vs Keys (`mdta`) box format; only those values, every tag inside is compared by name |
@@ -65,7 +66,7 @@ Every row and its reason:
 | `Track*:VendorID` | container_changed\|transcoded | sample-description vendor of the writing muxer/encoder |
 | `Track*:HandlerClass`, `Track*:HandlerVendorID` | container_changed | QuickTime-only hdlr fields |
 | `Track*:HandlerDescription` | handler_default | muxer default hdlr names only |
-| `Track*:LayoutFlags` | container_changed\|transcoded | QuickTime `chan` atom; the channel layout is checked by ffprobe |
+| `Track*:LayoutFlags`, `Track*:AudioChannelTypes`, `Track*:AudioChannelBitmap`, `Track*:NumChannelDescriptions` | container_changed\|transcoded | QuickTime `chan` atom fields (names differ between exiftool versions: CI with exiftool 13.25/13.50 reported the last three for an ffmpeg-written MOV with mp2 audio); the channel layout is checked by ffprobe |
 | `Track*:PurchaseFileFormat` | container_changed\|transcoded | QuickTime sound-description fourcc |
 | `Track*:GraphicsMode`, `Track*:OpColor` | always | `vmhd` rendering hint (copy mode), no user content |
 | `Track*:MediaHeaderVersion` | always | `mdhd` version (32/64-bit times), no user content |

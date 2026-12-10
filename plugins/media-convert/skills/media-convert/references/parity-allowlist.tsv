@@ -43,6 +43,9 @@ Track*:HandlerClass	container_changed	QuickTime-only hdlr component type (mhlr/d
 Track*:HandlerVendorID	container_changed	QuickTime-only hdlr manufacturer field
 Track*:HandlerDescription	handler_default	only muxer default names (VideoHandler, Core Media Video...)
 Track*:LayoutFlags	container_changed|transcoded	QuickTime chan atom; the channel layout is checked by ffprobe
+Track*:AudioChannelTypes	container_changed|transcoded	QuickTime chan atom layout tag (older exiftool name); layout checked by ffprobe
+Track*:AudioChannelBitmap	container_changed|transcoded	QuickTime chan atom channel bitmap; layout checked by ffprobe
+Track*:NumChannelDescriptions	container_changed|transcoded	QuickTime chan atom description count; layout checked by ffprobe
 Track*:PurchaseFileFormat	container_changed|transcoded	QuickTime sound description fourcc
 Track*:GraphicsMode	always	vmhd rendering hint (copy mode), no user content
 Track*:OpColor	always	vmhd rendering hint (copy mode), no user content

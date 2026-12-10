@@ -961,9 +961,17 @@ def c06_real():
         expect_rule["c11_dv.avi"] = ("reencode", "E1")
         # #17 VP9 + Opus WebM
         if " libvpx-vp9 " in enc and " libopus " in enc:
-            make(os.path.join(lib, "c17_vp9.webm"), ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "40", "-deadline", "realtime"],
-                 audio=("-c:a", "libopus"), d=2)
-            expect_rule["c17_vp9.webm"] = ("reencode", "E1")
+            # CRF 20: a starved VP9 source would make the H.264 CRF 18 output > 2x and trip the E1 growth review
+            w17 = os.path.join(lib, "c17_vp9.webm")
+            make(w17, ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "20", "-deadline", "realtime", "-cpu-used", "8",
+                       "-ar", "48000"], audio=("-c:a", "libopus"), d=2)
+            import scan as sc_
+            err = sc_.decode_stderr("ffmpeg", w17)
+            if err:  # seen on one distro build: its own libopus output fails its own Opus decoder
+                print("skip: fixture #17: this ffmpeg cannot decode its own VP9/Opus output (%s)" % err.splitlines()[0][:120])
+                os.remove(w17)
+            else:
+                expect_rule["c17_vp9.webm"] = ("reencode", "E1")
         else:
             print("skip: fixture #17 needs libvpx-vp9 + libopus")
         # rotation 180/270 through remux (MOV, mp2 -> AAC) and re-encode (MPEG-4 Part 2)
