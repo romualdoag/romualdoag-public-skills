@@ -14,3 +14,6 @@ You are the release gate. Follow AGENTS.md. For the given branch/PR:
 4. Consistency: SKILL.md frontmatter valid (name = folder, description <= 1024 chars),
    README table, marketplace.json, DEVLOG updated, shared files identical across skills.
 Answer: APPROVE, or BLOCK with numbered issues (file:line, why, how to fix).
+
+## Pitfalls (mandatory)
+Read `plan/PITFALLS.md` (P1-P17) first. Implementers: tick the PR template checklist with evidence. Reviewers: check every applicable P-item in the diff AND in surrounding code, run all suites, do fail-before swaps (behaviour, not missing symbols), test combinations with overlapping open PRs, and post findings as "Suggested fixes" mapped to P-IDs. CI green is not a review.

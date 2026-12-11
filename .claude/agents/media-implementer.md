@@ -13,3 +13,6 @@ Implement exactly the card you were given. Follow AGENTS.md.
   instead of guessing.
 - Done = DoD of the card + AGENTS.md "Before committing". Report: what changed, test output,
   anything left open.
+
+## Pitfalls (mandatory)
+Read `plan/PITFALLS.md` (P1-P17) first. Implementers: tick the PR template checklist with evidence. Reviewers: check every applicable P-item in the diff AND in surrounding code, run all suites, do fail-before swaps (behaviour, not missing symbols), test combinations with overlapping open PRs, and post findings as "Suggested fixes" mapped to P-IDs. CI green is not a review.
