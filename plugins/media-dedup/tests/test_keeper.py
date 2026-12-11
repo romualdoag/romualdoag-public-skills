@@ -144,6 +144,14 @@ class RankingRules(unittest.TestCase):
         self.assertEqual(winner([a, b]), "/m/IMG_1.jpg")
         self.assertEqual(scan.keeper_compare(a, b, [], True)[0], "source name")
 
+    def test_sidecar_date_beats_dateless(self):
+        # a parseable sidecar timestamp counts as a capture date at step 5 too.
+        a = unit("/m/a.jpg", size=9999)
+        b = unit("/m/b.jpg", size=10, sidecars=["/m/b.jpg.json"], sidecar_score=2,
+                 sidecar_date=True)
+        self.assertEqual(winner([a, b]), "/m/b.jpg")
+        self.assertEqual(scan.keeper_compare(b, a, [], True)[0], "capture date present")
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("exiftool"), "needs ffmpeg + exiftool")
 class EndToEnd(unittest.TestCase):
@@ -227,7 +235,11 @@ class EndToEnd(unittest.TestCase):
         reasons = {m["path"]: m["reason"] for m in g["members"]}
         self.assertTrue(reasons[os.path.join(self.lib, "a", "img.jpg")].startswith(
             "less metadata"), reasons)
-        self.assertEqual(g["metadata_hints"], [])
+        # the keeper holds the richer sidecar, so no date/GPS/people curation is
+        # at risk; sidecar_hints may still note the loser's extra sidecar file.
+        self.assertFalse(any(h.startswith(("GPS from ", "capture date from ",
+                                            "people/face tags from "))
+                             for h in g["metadata_hints"]), g["metadata_hints"])
 
     def test_loser_people_tags_are_flagged_not_silently_lost(self):
         # dated+GPS keeper vs stripped loser with a rich Takeout JSON: the keeper
