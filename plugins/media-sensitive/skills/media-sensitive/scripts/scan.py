@@ -102,8 +102,13 @@ def file_rec(path, root, role):
             "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha256_of(path)}
 
 
-def build_groups(files):
-    """Group by directory + stem: Live Photo still+video, RAW+JPEG and sidecars travel together."""
+def stem_groups(files):
+    """Group by directory + stem: used ONLY for the S09 exclusion (fail-closed).
+
+    Any file carrying a Live Photo ContentIdentifier excludes its whole
+    folder+stem unit (still AND motion file plus sidecars): a same-stem still
+    whose own metadata carries no ID is still never analysed. The scan itself
+    groups by capture instead (shared builder, one unit = one capture)."""
     by_dir = defaultdict(list)
     for root, p in files:
         by_dir[os.path.dirname(p)].append((root, p))
@@ -152,7 +157,7 @@ def find_excluded(files):
         elif exclusion.content_id(m):
             why[p] = "Live Photo (Apple ContentIdentifier %s)" % exclusion.content_id(m)
     # a unit (same directory + stem: JPG+MOV, HEIC+MOV, sidecars) is excluded as a whole
-    for g in build_groups(files):
+    for g in stem_groups(files):
         hit = [m for m in g["members"] if m in why]
         if not hit:
             if any(m in unreadable for m in g["members"]):
@@ -167,47 +172,16 @@ def find_excluded(files):
     return out, unreadable
 
 
-def link_live_photos(groups):
-    """Merge a still and a video that share an Apple ContentIdentifier but have different names.
-    Only directories holding both image-only and video-only groups are inspected with exiftool."""
-    by_dir = defaultdict(list)
-    for g in groups:
-        by_dir[g["dir"]].append(g)
-    merged = set()
-    for d, gs in by_dir.items():
-        imgs = [g for g in gs if all(ext_of(p) not in ml.VIDEO_EXT for p in g["members"])]
-        vids = [g for g in gs if all(ext_of(p) in ml.VIDEO_EXT for p in g["members"])]
-        if not imgs or not vids:
-            continue
-        meta = ml.exiftool_json([p for g in imgs + vids for p in g["members"]],
-                                extra=["-ContentIdentifier", "-MediaGroupUUID"])
-        by_cid = defaultdict(list)
-        for g in imgs + vids:
-            for p in g["members"]:
-                cid = ml.tag(meta.get(p, {}), "ContentIdentifier", "MediaGroupUUID")
-                if cid:
-                    by_cid[str(cid)].append(g)
-        for cid, cg in by_cid.items():
-            uniq = list({id(x): x for x in cg}.values())
-            if len(uniq) < 2:
-                continue
-            head = sorted(uniq, key=lambda g: ext_of(g["members"][0]) in ml.VIDEO_EXT)[0]
-            for g in uniq:
-                if g is not head and id(g) not in merged and id(head) not in merged:
-                    head["members"] += g["members"]
-                    head["sidecars"] += g["sidecars"]
-                    merged.add(id(g))
-    return [g for g in groups if id(g) not in merged]
-
-
 def resolve_capture(g, meta, tz):
     """Capture date of one unit via medialib.resolve_date (same priority as media-organize:
     XMP sidecar > Takeout JSON > EXIF > QuickTime keys > ... > filename). Only a result whose
     status is `ok` is recorded; suspicious, low-confidence or missing dates stay null (never invented).
-    Returns (iso local datetime or None, source or None)."""
+    The unit comes from the shared capture builder: sidecars are already assigned to the
+    capture they describe, and `takeout` is the main file's own json (a partner's only after
+    it proved the same capture). Returns (iso local datetime or None, source or None)."""
     main = g["members"][0]
     xmp = next((s for s in g["sidecars"] if s.lower().endswith(".xmp")), None)
-    tj = next((s for s in g["sidecars"] if s.lower().endswith(".json")), None)
+    tj = g.get("takeout")
     tko = ml.read_takeout_time(tj) if tj else None
     info = ml.resolve_date(main, meta.get(os.path.abspath(main), {}),
                            meta.get(os.path.abspath(xmp), {}) if xmp else {}, tko, tz)
@@ -497,10 +471,35 @@ def main(argv=None):
                 placeholders.add(p)
             elif a.min_age and now - os.stat(p).st_mtime < a.min_age * 60:
                 fresh.add(p)
-    groups = link_live_photos(build_groups(files))
+    groups = []
     units_in = []
-    for g in sorted(groups, key=lambda g: g["members"][0]):
-        allp = g["members"] + g["sidecars"]
+    tz = ml.tzinfo(a.tz)
+    dirs, _ = ml.collect(files)
+    # metadata first: capture units are formed from capture evidence (same rules as
+    # media-organize, references/grouping.md in that skill). exiftool_json runs with
+    # `-n`, so Duration arrives numeric; Takeout times come from the claimed sidecars.
+    # P1: placeholders and fresh files are NEVER read (a read would trigger the
+    # cloud download, or catch a half-written file). They still join their unit
+    # with empty metadata, and the whole unit waits below.
+    noread = {os.path.abspath(p) for p in placeholders | fresh}
+    paths = [p for info in dirs.values() for _, p in info["media"]
+             if os.path.abspath(p) not in noread] + \
+            [p for info in dirs.values() for _, p in info["side"].values()
+             if p.lower().endswith(".xmp") and os.path.abspath(p) not in noread]
+    try:
+        meta = ml.exiftool_json(paths)
+    except RuntimeError as exc:
+        sys.stderr.write("WARNING: %s - embedded dates unavailable; only filename dates are used.\n" % exc)
+        meta = {}
+    raw_units, side_others = ml.build_units(dirs, meta, tz, no_read=noread)
+    for g in sorted(raw_units, key=lambda g: g["main"]):
+        g = {"dir": g["dir"], "root": g["root"], "members": g["members"] + g["edited"],
+             "sidecars": g["sidecars"], "takeout": g["takeout"], "takeouts": g["takeouts"]}
+        groups.append(g)
+    for _, p, reason in side_others:
+        skipped.append({"path": p, "reason": reason})
+    for g in groups:
+        allp = g["members"] + g["sidecars"] + list(g["takeouts"].values())
         if any(p in placeholders for p in allp):
             for p in g["members"]:
                 skipped.append({"path": p, "reason": "cloud placeholder not downloaded (reading would trigger the download)"})
@@ -511,14 +510,8 @@ def main(argv=None):
             continue
         units_in.append(g)
 
-    tz = ml.tzinfo(a.tz)
-    paths = [p for g in units_in for p in g["members"]] + \
-            [s for g in units_in for s in g["sidecars"] if s.lower().endswith(".xmp")]
-    try:
-        meta = ml.exiftool_json(paths)
-    except RuntimeError as exc:
-        sys.stderr.write("WARNING: %s - embedded dates unavailable; only filename dates are used.\n" % exc)
-        meta = {}
+    # meta was already read above (grouping needs the same capture evidence); reuse it
+    # for the capture dates.
     work = tempfile.mkdtemp(prefix="media-sensitive-")
     units = []
     try:
@@ -529,7 +522,10 @@ def main(argv=None):
             res["capture_date"], res["date_source"] = resolve_capture(g, meta, tz)
             res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image")
                             for p in g["members"]]
-            res["sidecars"] = [file_rec(p, g["root"], "sidecar") for p in g["sidecars"]]
+            # P2: the Takeout json travels with the unit (apply renames/moves
+            # files + sidecars together; a json left behind would orphan geo data).
+            res["sidecars"] = [file_rec(p, g["root"], "sidecar")
+                               for p in sorted(set(g["sidecars"]) | set(g["takeouts"].values()))]
             units.append(res)
     finally:
         shutil.rmtree(work, ignore_errors=True)

@@ -363,6 +363,9 @@ def run(work):
     apply_tests(work)
     date_tests(work)
     exclusion_tests(work)
+    grouping_tests(work)
+    placeholder_noread_tests(work)
+    takeout_sidecar_tests(work)
 
 
 # ---- apply / undo ----------------------------------------------------------------------------
@@ -832,6 +835,259 @@ def exclusion_tests(work):
     r = run_undo([jr])
     check("excl: undo refuses an excluded path in the journal", r.returncode == 1 and "REFUSED" in r.stdout, r.stdout)
     check("excl: Live/HEIC files never changed", all(snap(root).get(n) == before[n] for n in excl_names))
+
+
+# ---- S08: one unit = one capture (shared builder, same rules as media-organize) ------
+def grouping_tests(work):
+    """Same stem is NOT evidence: files of different captures stay separate, provable
+    pairs (short same-stem motion part, equal Takeout times, agreeing edited copy)
+    stay together. All fixtures are S09-safe (no ContentIdentifier, no HEIC)."""
+    lib = os.path.join(work, "grp_lib")
+    out = os.path.join(work, "grp_out")
+
+    def still(path, dto):
+        img(path)
+        if dto:
+            r = sh(["exiftool", "-q", "-overwrite_original", "-DateTimeOriginal=" + dto, path])
+            assert r.returncode == 0, r.stderr
+            old(path)
+
+    def motion(path, dur, dto=None):
+        vid(path, dur=dur)
+        if dto:
+            r = sh(["exiftool", "-q", "-overwrite_original", "-DateTimeOriginal=" + dto, path])
+            assert r.returncode == 0, r.stderr
+            old(path)
+
+    def takeout_pair(d, stem, ts_still, ts_video, dur=3):
+        s, v = os.path.join(d, stem + ".jpg"), os.path.join(d, stem + ".mp4")
+        img(s)
+        old(s)
+        vid(v, dur=dur)
+        for p, ts in ((s, ts_still), (v, ts_video)):
+            with open(p + ".supplemental-metadata.json", "w", encoding="utf-8") as fh:
+                json.dump({"photoTakenTime": {"timestamp": str(ts)}}, fh)
+            old(p + ".supplemental-metadata.json")
+
+    # same stem, 3 years apart (both timed) -> 2 units; kind rule: JPG + PNG -> 2 units
+    still(os.path.join(lib, "a", "S1a.jpg"), "2022:05:05 10:00:00")
+    motion(os.path.join(lib, "a", "S1a.mp4"), dur=6, dto="2019:01:01 08:00:00")
+    still(os.path.join(lib, "a", "S3.JPG"), "2021:07:07 07:07:07")
+    still(os.path.join(lib, "a", "S3.PNG"), "2021:07:07 07:07:07")
+    # short same-stem motion part without any capture time -> 1 unit (E1c)
+    still(os.path.join(lib, "b", "S1b.jpg"), "2022:05:05 10:00:00")
+    motion(os.path.join(lib, "b", "S1b.mp4"), dur=3)
+    # Takeout: same stem, own jsons 3 years apart -> 2 units; equal json times -> 1 unit
+    takeout_pair(os.path.join(lib, "t"), "T6", 1500000000, 1594608000)
+    takeout_pair(os.path.join(lib, "t"), "T7", 1400000000, 1400000000)
+    # edited copy with agreeing capture time joins; contradicting one stands alone
+    still(os.path.join(lib, "e", "E5.jpg"), "2020:02:02 02:02:02")
+    still(os.path.join(lib, "e", "E5-edited.jpg"), "2020:02:02 02:02:02")
+    still(os.path.join(lib, "e", "E6.jpg"), "2020:03:03 03:03:03")
+    still(os.path.join(lib, "e", "E6-editada.jpg"), "2021:03:03 03:03:03")
+
+    names = ["S1a.jpg", "S1a.mp4", "S3.JPG", "S3.PNG", "S1b.jpg", "S1b.mp4",
+             "T6.jpg", "T6.mp4", "T7.jpg", "T7.mp4",
+             "E5.jpg", "E5-edited.jpg", "E6.jpg", "E6-editada.jpg"]
+    mock = write_json(os.path.join(work, "grp_mock.json"),
+                      {"files": {n: {"det_core": 0.0, "second": 0.0} for n in names}})
+    r = scan([lib], out, mock, ["--min-age", "0"])
+    check("S08: scan runs", r.returncode == 0, r.stderr[-300:] + r.stdout[-300:])
+    plan = plan_of(out)
+    units = [sorted(os.path.basename(f["path"]) for f in u["files"]) for u in plan["units"]]
+
+    def unit_of(base):
+        found = [u for u in units if base in u]
+        return found[0] if len(found) == 1 else found
+
+    check("S08: same stem 3 years apart -> 2 units", unit_of("S1a.jpg") == ["S1a.jpg"]
+          and unit_of("S1a.mp4") == ["S1a.mp4"], str(units))
+    check("S08: JPG + PNG same stem and time -> 2 units (kind rule)", unit_of("S3.JPG") == ["S3.JPG"]
+          and unit_of("S3.PNG") == ["S3.PNG"], str(units))
+    check("S08: short same-stem motion part, no Live ID -> 1 unit",
+          unit_of("S1b.jpg") == ["S1b.jpg", "S1b.mp4"], str(units))
+    check("S08: Takeout same stem, own jsons 3 years apart -> 2 units",
+          unit_of("T6.jpg") == ["T6.jpg"] and unit_of("T6.mp4") == ["T6.mp4"], str(units))
+    check("S08: Takeout pair with equal json times -> 1 unit",
+          unit_of("T7.jpg") == ["T7.jpg", "T7.mp4"], str(units))
+    check("S08: edited copy with agreeing time -> same unit",
+          unit_of("E5.jpg") == ["E5-edited.jpg", "E5.jpg"], str(units))
+    check("S08: edited copy with contradicting time -> own unit",
+          unit_of("E6-editada.jpg") == ["E6-editada.jpg"] and unit_of("E6.jpg") == ["E6.jpg"],
+          str(units))
+    check("S08: every scanned file in exactly one unit",
+          sorted(b for u in units for b in u) == sorted(names), str(units))
+
+
+# ---- P1/P3: placeholders and fresh files are never read --------------------------------
+def _sparse_base(work):
+    """A temp dir on a filesystem that reports st_blocks == 0 for sparse files
+    (tmpfs; ZFS reports 1 - environmental, like O06 L8). None if nowhere found."""
+    for cand in (tempfile.gettempdir(), "/tmp", "/dev/shm"):
+        try:
+            d = tempfile.mkdtemp(prefix="ms-sparse-", dir=cand)
+        except OSError:
+            continue
+        f = os.path.join(d, "probe")
+        try:
+            with open(f, "wb"):
+                pass
+            os.truncate(f, 2 << 20)
+            st = os.lstat(f)
+        except OSError:
+            st = None
+        finally:
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        if st is not None and st.st_size > 0 and getattr(st, "st_blocks", 1) == 0:
+            return d
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    return None
+
+
+def placeholder_noread_tests(work):
+    """P1: cloud placeholders (sparse dataless files) are never passed to exiftool
+    (a read would trigger the download); P3: fresh files are not read for grouping
+    either, and the whole unit waits. A logging exiftool shim in PATH records every
+    argfile: the placeholder must appear 0 times while a normal file is read (so a
+    broken shim cannot fake the pass). Fails on the previous scan.py (placeholders
+    went into `paths`). The placeholder needs a filesystem that reports st_blocks
+    == 0 for sparse files; when none is found the placeholder assertions are
+    skipped as environmental (like O06 L8)."""
+    if not shutil.which("exiftool"):
+        check("P1: exiftool present for the no-read test", False, "exiftool not found")
+        return
+    real_exif = shutil.which("exiftool")
+    sparse_base = _sparse_base(work)
+    sparse_ok = sparse_base is not None
+    lib_base = sparse_base or work
+    lib = os.path.join(lib_base, "noread_lib")
+    out = os.path.join(work, "noread_out")
+    os.makedirs(lib, exist_ok=True)
+    normal = os.path.join(lib, "N.jpg")
+    img(normal)
+    r = sh(["exiftool", "-q", "-overwrite_original", "-DateTimeOriginal=2021:06:06 06:06:06", normal])
+    assert r.returncode == 0, r.stderr
+    old(normal)
+    ph = os.path.join(lib, "PH.jpg")
+    with open(ph, "wb"):
+        pass
+    os.truncate(ph, 2 << 20)  # all-hole sparse stub, like an undownloaded placeholder
+    old(ph)
+    st = os.lstat(ph)
+    if not sparse_ok or not (st.st_size > 0 and getattr(st, "st_blocks", 1) == 0):
+        sparse_ok = False
+        os.unlink(ph)  # no sparse support here: do not pollute the run
+    young = os.path.join(lib, "young.jpg")
+    img(young)
+    os.utime(young, None)  # modified just now -> fresh under --min-age
+    shimdir = os.path.join(work, "shim")
+    os.makedirs(shimdir, exist_ok=True)
+    log = os.path.join(work, "exiftool.log")
+    # NB: exiftool_json passes "-@" and the argfile as two arguments.
+    with open(os.path.join(shimdir, "exiftool"), "w", encoding="utf-8") as fh:
+        fh.write('#!/bin/sh\nprev=""\nfor a in "$@"; do\n'
+                 '  if [ "$prev" = "-@" ]; then cat "$a" >> "$MS_EXIFLOG" 2>/dev/null; fi\n'
+                 '  prev="$a"\ndone\n'
+                 'exec "%s" "$@"\n' % real_exif)
+    os.chmod(os.path.join(shimdir, "exiftool"), 0o755)
+    with open(log, "w", encoding="utf-8"):
+        pass
+    mock = write_json(os.path.join(work, "noread_mock.json"),
+                      {"files": {"N.jpg": {"det_core": 0.9, "second": 0.9},
+                                 "young.jpg": {"det_core": 0.0, "second": 0.0}}})
+    # NB: HOME is left alone (the exiftool wrapper resolves its perl libs via
+    # $HOME); XDG_CACHE_HOME points at temp so nothing lands in the real cache.
+    env = dict(os.environ, PATH=shimdir + os.pathsep + os.environ.get("PATH", ""),
+               MS_EXIFLOG=log, XDG_CACHE_HOME=os.path.join(work, "noread_home"))
+    r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib,
+                        "--out", out, "--mock", mock, "--min-age", "60"],
+                       capture_output=True, text=True, env=env)
+    check("P1: scan runs with the logging exiftool shim", r.returncode == 0,
+          r.stderr[-300:] + r.stdout[-300:])
+    if r.returncode != 0:
+        if sparse_base:
+            shutil.rmtree(sparse_base, ignore_errors=True)
+        return
+    with open(log, encoding="utf-8") as fh:
+        seen = fh.read()
+    check("P1: normal file is read by exiftool (the shim observes reads)", "N.jpg" in seen, seen[-300:])
+    if sparse_ok:
+        check("P1: placeholder passed to exiftool 0 times", "PH.jpg" not in seen, seen[-500:])
+    else:
+        check("P1: placeholder never read (SKIPPED: no sparse-capable FS found)", True)
+    plan = plan_of(out)
+    units = [os.path.basename(f["path"]) for u in plan["units"] for f in u["files"]]
+    if sparse_ok:
+        check("P1: placeholder unit waits (not analysed)", "PH.jpg" not in units, str(units))
+        sk = {s["path"]: s["reason"] for s in plan.get("skipped", [])}
+        check("P1: placeholder skipped as not downloaded",
+              any("PH.jpg" in p and "download" in sk[p] for p in sk), str(sk))
+    check("P3: fresh unit waits (not analysed, whole unit held back)", "young.jpg" not in units, str(units))
+    sk = {os.path.basename(s["path"]): s["reason"] for s in plan.get("skipped", [])}
+    check("P3: fresh file skipped with the min-age reason", "modified less" in sk.get("young.jpg", ""), str(sk))
+    check("P3: fresh file read at most once (S09 exclusion only, never for grouping)",
+          seen.count("young.jpg") <= 1, "%d read(s)" % seen.count("young.jpg"))
+    if sparse_base:
+        shutil.rmtree(sparse_base, ignore_errors=True)
+
+
+# ---- P2: the Takeout json travels with the unit -----------------------------------------
+def takeout_sidecar_tests(work):
+    """P2: the Takeout .json is part of the unit's sidecars, so apply renames/moves
+    it with the photo (geo data never orphaned). End-to-end: scan a jpg+json pair,
+    then apply rename and move. Fails on the previous scan.py (res["sidecars"] only
+    listed g["sidecars"], takeouts dropped, so the json stayed behind)."""
+    def world(tag, stem):
+        lib = os.path.join(work, tag + "_lib")
+        out = os.path.join(work, tag + "_out")
+        os.makedirs(lib, exist_ok=True)
+        photo = os.path.join(lib, stem + ".jpg")
+        img(photo)
+        r = sh(["exiftool", "-q", "-overwrite_original",
+                "-DateTimeOriginal=2021:05:01 12:00:00", photo])
+        assert r.returncode == 0, r.stderr
+        old(photo)
+        with open(photo + ".json", "w", encoding="utf-8") as fh:
+            json.dump({"photoTakenTime": {"timestamp": "1620000000"}}, fh)
+        old(photo + ".json")
+        mock = write_json(os.path.join(work, tag + "_mock.json"),
+                          {"files": {stem + ".jpg": {"det_core": 0.9, "second": 0.9}}})
+        return lib, out, mock
+
+    lib, out, mock = world("tk", "IMG_0001")
+    r = scan([lib], out, mock, ["--min-age", "0"])
+    check("P2: scan runs on the jpg+json pair", r.returncode == 0, r.stderr[-300:] + r.stdout[-300:])
+    if r.returncode != 0:
+        return
+    plan = plan_of(out)
+    sides = [os.path.basename(f["path"]) for u in plan["units"] for f in u.get("sidecars", [])]
+    check("P2: Takeout json listed in the unit sidecars", "IMG_0001.jpg.json" in sides, str(sides))
+    r = run_apply([os.path.join(out, "plan.json"), "--disposition", "rename", "--apply"])
+    check("P2: rename applies", r.returncode == 0, r.stdout[-300:] + r.stderr[-300:])
+    check("P2: rename marks the json with the photo (IMG_0001.nsfw.jpg.json exists)",
+          os.path.isfile(os.path.join(lib, "IMG_0001.nsfw.jpg"))
+          and os.path.isfile(os.path.join(lib, "IMG_0001.nsfw.jpg.json")), str(os.listdir(lib)))
+
+    lib2, out2, mock2 = world("tkm", "IMG_0002")
+    r = scan([lib2], out2, mock2, ["--min-age", "0"])
+    check("P2: scan runs for the move world", r.returncode == 0, r.stderr[-300:] + r.stdout[-300:])
+    if r.returncode != 0:
+        return
+    dest = os.path.join(work, "tk_dest")
+    r = run_apply([os.path.join(out2, "plan.json"), "--disposition", "move",
+                   "--dest", dest, "--apply"])
+    check("P2: move applies", r.returncode == 0, r.stdout[-300:] + r.stderr[-300:])
+    moved = [os.path.join(d, n) for d, _, files in os.walk(dest) for n in files]
+    check("P2: move carries the photo and its json to the same folder",
+          any(n == "IMG_0002.jpg" for n in (os.path.basename(p) for p in moved))
+          and any(n == "IMG_0002.jpg.json" for n in (os.path.basename(p) for p in moved))
+          and len({os.path.dirname(p) for p in moved}) == 1, str(moved))
 
 
 if __name__ == "__main__":

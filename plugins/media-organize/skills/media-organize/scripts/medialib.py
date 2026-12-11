@@ -3,6 +3,8 @@
 - exiftool batch reading (one process for many files)
 - capture-date resolution with source + confidence
 - sidecar / Live Photo grouping helpers
+- capture-unit builder: one unit = one capture (references/grouping.md in
+  media-organize; used by media-organize and media-sensitive)
 
 This file is copied verbatim into each skill that needs it so that every skill
 folder stays self-contained (portable Agent Skills). Keep the copies identical
@@ -17,6 +19,7 @@ import shutil
 import subprocess
 import tempfile
 import unicodedata
+from collections import defaultdict
 
 try:
     from zoneinfo import ZoneInfo
@@ -938,3 +941,344 @@ def chosen_has_time(c):
 
 def nfc(s):
     return unicodedata.normalize("NFC", s)
+
+
+# ---- capture units: one unit = one capture (references/grouping.md) ------------
+# Shared by media-organize and media-sensitive (S08): scan.py renames / reports
+# every file of a unit together, so a unit must hold exactly one capture: the
+# photo/video itself plus the files that are provably *the same moment* (Live
+# Photo motion part, RAW of a JPEG, edited render) and the sidecars that describe
+# them. Sharing a file name is NOT evidence. Ambiguity -> separate units, never
+# merge.
+LIVE_STILL = {"jpg", "jpeg", "heic", "heif"}
+LIVE_VIDEO = {"mov", "mp4"}
+RENDITION = {"jpg", "jpeg", "heic", "heif", "tif", "tiff"}
+LIVE_TOL = 2   # s, Live Photo still vs motion part (same capture clock)
+LIVE_BEFORE = 4  # s, equal Live ID only: the motion part may START this long before the still
+MOTION_MAX_S = 4.5  # s, Takeout Live/motion part without ContentIdentifier (same evidence as convert N4b)
+RAW_TOL = 1    # s, RAW vs in-camera JPEG/HEIC (same shutter)
+EDIT_TOL = 2   # s, edited render/copy vs original (renders keep the capture time)
+EDITED_COPY_RE = re.compile(r"^(?P<core>.+?)-(?:edited|editado|editada)(?P<n>\(\d+\))?$", re.I)
+APPLE_EDIT_RE = re.compile(r"^img_e(\d+)$", re.I)
+
+
+def _ext(p):
+    return os.path.splitext(p)[1].lower().lstrip(".")
+
+
+def base_stem(p):
+    """Lower-case NFC stem without the .nsfw marker: the key files of one capture share."""
+    return nfc(os.path.splitext(strip_nsfw_marker(os.path.basename(p)))[0]).lower()
+
+
+def edited_of(p):
+    """(original stem, 'apple'|'copy') for edited variants, else None."""
+    st = base_stem(p)
+    m = APPLE_EDIT_RE.match(st)
+    if m:
+        return f"img_{m.group(1)}", "apple"
+    m = EDITED_COPY_RE.match(st)
+    if m:
+        return m.group("core") + (m.group("n") or ""), "copy"
+    return None
+
+
+def collect(files):
+    """Split scanned files per folder into media, sidecars and non-media (no metadata needed)."""
+    by_dir = defaultdict(list)
+    for root, p in files:
+        by_dir[os.path.dirname(p)].append((root, p))
+    dirs, others = {}, []
+    for d, items in by_dir.items():
+        dirs[d] = {"media": [(r, p) for r, p in items if _ext(p) in MEDIA_EXT],
+                   "side": {os.path.basename(p): (r, p) for r, p in items
+                            if _ext(p) in SIDECAR_EXT}}
+        others += [(r, p, "not media") for r, p in items
+                   if _ext(p) not in MEDIA_EXT and _ext(p) not in SIDECAR_EXT]
+    return dirs, others
+
+
+def evidence_times(p, meta, takeout_utc, tz):
+    """Capture times written AT capture, for grouping only (never names, folders, XMP or
+    QuickTime CreateDate, whose UTC/local meaning depends on the device).
+    {"local": camera wall clock, "utc": own Takeout time, "mixed": local, else Takeout
+    converted with --tz} - any of them None when unknown."""
+    m = meta.get(os.path.abspath(p), {})
+    vals = [tag(m, "ExifIFD:DateTimeOriginal", "DateTimeOriginal"),
+            tag(m, "Keys:CreationDate", "QuickTime:CreationDate", "ItemList:CreationDate")]
+    if _ext(p) not in VIDEO_EXT:
+        vals.append(tag(m, "ExifIFD:CreateDate", "XMP-xmp:CreateDate", "XMP-photoshop:DateCreated"))
+    local = None
+    for v in vals:
+        r = parse_dt(v)
+        if r and not is_bad_date(r[0]):
+            local = r[0]
+            break
+    utc = takeout_utc if takeout_utc and not is_bad_date(takeout_utc) else None
+    return {"local": local, "utc": utc,
+            "mixed": local or (utc_to_local(utc, tz) if utc else None)}
+
+
+def _signed(a, b):
+    """b minus a in seconds, comparing like with like: Takeout vs Takeout (both UTC: --tz
+    and travel do not matter), else camera clock vs camera clock, else mixed. None when
+    either side has no capture time."""
+    for k in ("utc", "local", "mixed"):
+        if a["t"][k] is not None and b["t"][k] is not None:
+            return (b["t"][k] - a["t"][k]).total_seconds()
+    return None
+
+
+def _delta(a, b):
+    d = _signed(a, b)
+    return None if d is None else abs(d)
+
+
+def times_agree(a, b, tol):
+    d = _delta(a, b)
+    return d is not None and d <= tol
+
+
+def video_duration_s(m):
+    """Video length in seconds from exiftool metadata, or None when unknown (never
+    guessed). Explicit group order + typed parse (X05): numeric `Info:Duration` on
+    newer exiftool and text `Matroska:Duration` ("00:00:08.021000000") on 13.25 give
+    the same value."""
+    return tag(m, "Duration", kind="duration")
+
+
+def times_contradict(a, b, tol, tz_ok=False):
+    """Both times known and incompatible. tz_ok: a whole quarter-hour offset <= 14 h is a
+    UTC/local mix-up, not a different capture."""
+    d = _delta(a, b)
+    if d is None or d <= tol:
+        return False
+    return not (tz_ok and d <= 14 * 3600 + tol and abs(d - round(d / 900) * 900) <= tol)
+
+
+def live_contradict(still, video):
+    """Equal Live ID: the video may start up to LIVE_BEFORE s before the still (Apple records
+    ~1.5 s before and ~1.5 s after the shutter) but at most LIVE_TOL s after it. Else as
+    times_contradict(tz_ok=True): a whole quarter-hour offset <= 14 h is a UTC/local mix-up."""
+    d = _signed(still, video)
+    if d is None or -LIVE_BEFORE <= d <= LIVE_TOL:
+        return False
+    return not (abs(d) <= 14 * 3600 + LIVE_TOL and abs(abs(d) - round(abs(d) / 900) * 900) <= LIVE_TOL)
+
+
+COPY_PREFIX_RE = re.compile(r"^(?:copy of |copia de |cópia de )+", re.I)
+COUNTER_RE = re.compile(r"^(?P<core>.*?)(?: ?\((?P<n>\d+)\))$")
+
+
+def copy_key(stem):
+    """(core, copy marker) of a same-folder copy name: `img_1`, `img_1(1)`, `img_1 (1)` and
+    `copy of img_1` share the core; the marker tells the copies apart."""
+    cp = bool(COPY_PREFIX_RE.match(stem))
+    stem = COPY_PREFIX_RE.sub("", stem)
+    m = COUNTER_RE.match(stem)
+    return (m.group("core"), (cp, int(m.group("n")))) if m else (stem, (cp, 0))
+
+
+def _live_id_pairs(pool, xs):
+    """(still, video) edges among the files sharing ONE Live ID in a folder. Exactly one still
+    + one video: that pair (any stem). Copies (several stills/videos): one still with one
+    video only when core name AND copy marker are equal and unique on both sides; the rest
+    stay single. Never more than one still + one video, never a chain."""
+    S = [i for i in xs if pool[i]["ext"] in LIVE_STILL]
+    V = [i for i in xs if pool[i]["ext"] in LIVE_VIDEO]
+    if len(xs) == 2 and len(S) == 1 and len(V) == 1:
+        pairs = [(S[0], V[0])]
+    else:
+        ks, kv = defaultdict(list), defaultdict(list)
+        for i in S:
+            ks[copy_key(pool[i]["stem"])].append(i)
+        for i in V:
+            kv[copy_key(pool[i]["stem"])].append(i)
+        pairs = [(a[0], kv[k][0]) for k, a in ks.items() if len(a) == 1 and len(kv.get(k, ())) == 1]
+    return [(s, v) for s, v in pairs if not live_contradict(pool[s], pool[v])]
+
+
+def _unique_pairs(cands):
+    """Accept an edge only when both ends have exactly one candidate of this type."""
+    n = defaultdict(int)
+    for a, b in cands:
+        n[a] += 1
+        n[b] += 1
+    return [(a, b) for a, b in cands if n[a] == 1 and n[b] == 1]
+
+
+def main_order(a):
+    """Main file of a unit: non-RAW still, then RAW, then video."""
+    return (a["ext"] in VIDEO_EXT, a["ext"] in RAW_EXT, a["path"])
+
+
+def pair_atoms(pool):
+    """Live Photo (E1) and RAW+rendition (E2) edges between single files -> components.
+    Each atom has at most one edge of each type, so a unit never chains."""
+    cand_live, cand_raw = set(), set()
+    by_cid, by_stem = defaultdict(list), defaultdict(list)
+    for i, a in enumerate(pool):
+        by_stem[a["stem"]].append(i)
+        if a["cid"]:
+            by_cid[a["cid"]].append(i)
+    for xs in by_cid.values():  # E1a: equal Live ID (see _live_id_pairs)
+        cand_live.update(_live_id_pairs(pool, xs))
+    for xs in by_stem.values():
+        for s in (i for i in xs if pool[i]["ext"] in LIVE_STILL):
+            for v in (i for i in xs if pool[i]["ext"] in LIVE_VIDEO):  # E1b: same stem + same time
+                if not (pool[s]["cid"] and pool[v]["cid"]) and times_agree(pool[s], pool[v], LIVE_TOL):
+                    cand_live.add((s, v))
+        for s in (i for i in xs if pool[i]["ext"] in LIVE_STILL):  # E1c: Takeout motion without Live ID
+            for v in (i for i in xs if pool[i]["ext"] in LIVE_VIDEO):
+                if (pool[s]["cid"] is None and pool[v]["cid"] is None
+                        and pool[v]["dur"] is not None and pool[v]["dur"] <= MOTION_MAX_S
+                        and not times_contradict(pool[s], pool[v], LIVE_TOL, tz_ok=True)):
+                    cand_live.add((s, v))
+        for r in (i for i in xs if pool[i]["ext"] in RAW_EXT):
+            for j in (i for i in xs if pool[i]["ext"] in RENDITION):  # E2
+                if times_agree(pool[r], pool[j], RAW_TOL):
+                    cand_raw.add((r, j))
+    parent = list(range(len(pool)))
+
+    def find(x):
+        while parent[x] != x:
+            x = parent[x]
+        return x
+    for cands in (cand_live, cand_raw):  # typed edges: a file never takes two of one type
+        for a, b in _unique_pairs(sorted(cands)):
+            parent[find(a)] = find(b)
+    comps = defaultdict(list)
+    for i, a in enumerate(pool):
+        comps[find(i)].append(a)
+    return [sorted(c, key=main_order) for c in comps.values()]
+
+
+def claim_takeout_jsons(atoms, names):
+    """Each Takeout json belongs to exactly the file it names; shared claims -> the file whose
+    full name (with extension) it carries, else nobody (returned as ambiguous)."""
+    claims = defaultdict(list)
+    for a in atoms:
+        p = a["path"]
+        tj = takeout_json_for(p, names)
+        if not tj and has_nsfw_marker(os.path.basename(p)):
+            tj = takeout_json_for(os.path.join(os.path.dirname(p),
+                                                  strip_nsfw_marker(os.path.basename(p))), names)
+        if tj:
+            claims[tj].append(a)
+    ambiguous = []
+    for tj, xs in sorted(claims.items()):
+        if len(xs) > 1:
+            low = nfc(tj).lower()
+            xs = [a for a in xs if any(low.startswith(nfc(b).lower() + ".") for b in
+                                       (os.path.basename(a["path"]),
+                                        strip_nsfw_marker(os.path.basename(a["path"]))))]
+        if len(xs) == 1:
+            xs[0]["takeout_name"] = tj
+        else:
+            ambiguous.append(tj)
+    return ambiguous
+
+
+def sidecar_claimants(name, atoms):
+    """Atoms a .xmp/.aae sidecar may belong to: exact `name.ext.xmp`, else by stem."""
+    inner = os.path.splitext(nfc(strip_nsfw_marker(name)).lower())[0]
+    exact = [a for a in atoms
+             if nfc(strip_nsfw_marker(os.path.basename(a["path"]))).lower() == inner]
+    if exact:
+        return exact
+    st = re.sub(r"^img_o(\d+)$", r"img_\1", inner)  # Apple IMG_O1234.AAE -> IMG_1234
+    return [a for a in atoms if a["stem"] == st]
+
+
+def build_units(dirs, meta, tz, no_read=frozenset()):
+    """Units of one capture each (see references/grouping.md). Returns (units, others).
+    `no_read`: absolute paths whose content must not be touched (cloud placeholders,
+    fresh files) - their Takeout times are skipped (None), so they group with empty
+    evidence and the caller holds the whole unit back (P1). Empty by default."""
+    units, others = [], []
+    for d, info in dirs.items():
+        side = info["side"]
+        atoms = []
+        for r, p in info["media"]:
+            m = meta.get(os.path.abspath(p), {})
+            cid = tag(m, "ContentIdentifier", "MediaGroupUUID")
+            atoms.append({"path": p, "root": r, "stem": base_stem(p), "ext": _ext(p),
+                          "video": _ext(p) in VIDEO_EXT, "cid": str(cid) if cid else None,
+                          "dur": video_duration_s(m),
+                          "edited": edited_of(p), "takeout_name": None, "sidecars": []})
+        amb_json = claim_takeout_jsons(atoms, list(side))
+        for a in atoms:
+            tj = os.path.join(d, a["takeout_name"]) if a["takeout_name"] else None
+            tko = read_takeout_time(tj) if tj and os.path.abspath(tj) not in no_read else None
+            a["t"] = evidence_times(a["path"], meta, tko, tz)
+        # 1. originals pair among themselves (edited variants kept apart)
+        dir_units = [{"atoms": c, "edited": []} for c in pair_atoms([a for a in atoms if not a["edited"]])]
+        # 2. an edited variant joins the ONE unit holding its original (E3 Apple, E4 copies)
+        idx = defaultdict(list)
+        for u in dir_units:
+            for a in u["atoms"]:
+                idx[(a["stem"], a["video"])].append((u, a))
+        leftover = []
+        for e in sorted((a for a in atoms if a["edited"]), key=lambda a: a["path"]):
+            core, how = e["edited"]
+            if how == "apple":  # renders often lose EXIF: unknown time is fine, a different one is not
+                ok = [u for u, a in idx[(core, e["video"])] if not times_contradict(e, a, EDIT_TOL)]
+            else:  # Takeout/editor copies may be re-uploads: require an agreeing own time
+                ok = [u for u, a in idx[(core, e["video"])] if times_agree(e, a, EDIT_TOL)]
+            us = {id(u): u for u in ok}
+            if len(us) == 1:
+                next(iter(us.values()))["edited"].append(e)
+            else:
+                leftover.append(e)
+        # 3. edited files without a unique original stand alone (still paired by E1/E2)
+        dir_units += [{"atoms": c, "edited": []} for c in pair_atoms(leftover)]
+        unit_of = {}
+        for u in dir_units:
+            for a in u["atoms"] + u["edited"]:
+                unit_of[a["path"]] = id(u)
+        # 4. XMP/AAE sidecars: their own file, or the single unit / still they can belong to
+        used = {a["takeout_name"] for a in atoms if a["takeout_name"]} | set(amb_json)
+        for name in sorted(side):
+            if name in used or _ext(name) == "json":
+                continue
+            cl = sidecar_claimants(name, atoms)
+            if not cl:
+                continue
+            owner = None
+            if len({unit_of[a["path"]] for a in cl}) == 1:
+                owner = sorted(cl, key=lambda a: (bool(a["edited"]),) + main_order(a))[0]
+            else:
+                stills = [a for a in cl if not a["video"]]
+                owner = stills[0] if len(stills) == 1 else None
+            used.add(name)
+            if owner is None:
+                others.append((side[name][0], side[name][1],
+                               "ambiguous sidecar: its name matches several separate captures "
+                               "(references/grouping.md) - attach it by hand"))
+            else:
+                owner["sidecars"].append(side[name][1])
+        for name in amb_json:
+            others.append((side[name][0], side[name][1],
+                           "ambiguous Takeout json: several files claim it - attach it by hand"))
+        for name, (r, p) in side.items():
+            if name not in used:
+                others.append((r, p, "orphan sidecar"))
+        for u in dir_units:
+            members, edited = u["atoms"], sorted(u["edited"], key=lambda a: a["path"])
+            main = members[0]
+            alls = members + edited
+            tk = {a["path"]: os.path.join(d, a["takeout_name"]) for a in alls if a["takeout_name"]}
+            units.append({
+                "dir": d, "root": main["root"], "main": main["path"],
+                "members": [a["path"] for a in members], "edited": [a["path"] for a in edited],
+                "sidecars": [s for a in alls for s in a["sidecars"]],
+                "owner": {s: a["path"] for a in alls for s in a["sidecars"]},
+                "takeouts": tk,
+                # unit date: the main file's own json; a partner's only after it proved the capture
+                "takeout": tk.get(main["path"]) or next((tk[a["path"]] for a in members
+                                                         if a["path"] in tk), None)})
+    return units, others
+
+
+def unit_files(g):
+    return g["members"] + g["edited"] + g["sidecars"] + list(g["takeouts"].values())
