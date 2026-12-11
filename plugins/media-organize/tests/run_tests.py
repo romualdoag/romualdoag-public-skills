@@ -1050,16 +1050,25 @@ def o08_summary_tests(w):
     (it is pasted into PRs; the affected files stay in plan.json/plan.csv)."""
     r = {}
     lib, dest = f"{w}/libO08", f"{w}/destO08"
-    jpg(f"{lib}/t1/o08covered.jpg")
-    json.dump({"photoTakenTime": {"timestamp": "1600000000"}},
-              open(f"{lib}/t1/o08covered.jpg.supplemental-metadata.json", "w"))
-    jpg(f"{lib}/t1/o08exposed.jpg")
+    for t in ("t1", "t2", "t3"):
+        jpg(f"{lib}/{t}/o08covered.jpg")
+        json.dump({"photoTakenTime": {"timestamp": "1600000000"}},
+                  open(f"{lib}/{t}/o08covered.jpg.supplemental-metadata.json", "w"))
+    for t in ("t1", "t2"):  # t3 fully covered: old code counted it as affected, new code must not
+        jpg(f"{lib}/{t}/o08exposed.jpg")
     run_scan(lib, dest, f"{w}/planO08")
     summ = open(f"{w}/planO08/summary.txt").read()
     r["O08 WARNING counts missing Takeout json"] = (
-        "WARNING" in summ and "1 file(s)" in summ and "extract ALL Takeout zip parts" in summ)
+        "WARNING" in summ and "2 file(s)" in summ and "extract ALL Takeout zip parts" in summ)
+    r["O08 WARNING folder count covers only folders with json-less files"] = (
+        "(2 folder(s) affected)" in summ)
     r["O08 summary.txt holds no input filename"] = (
         "o08exposed" not in summ and "o08covered" not in summ)
+    plan, out = run_scan(lib, dest, f"{w}/planO08keep", ["--layout", "keep"])
+    summk = open(f"{w}/planO08keep/summary.txt").read()
+    r["O08 keep layout prints target-folder count, not album names"] = (
+        "target folders: 4 (see plan.csv)" in summk
+        and "o08exposed" not in summk and "t1" not in summk.split("target folders:")[1])
     return r
 
 

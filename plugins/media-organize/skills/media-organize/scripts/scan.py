@@ -421,18 +421,25 @@ def main():
     takeout_dirs = {g["dir"] for g in planned if g["takeouts"]}
     no_json = [p for g in planned if g["dir"] in takeout_dirs
                for p in g["members"] if p not in g["takeouts"]]
+    no_json_dirs = {os.path.dirname(p) for p in no_json}
     # ---- summary -------------------------------------------------------------------
     from collections import Counter
     src_c = Counter(g["date"]["source"] or "-" for g in planned)
     st_c = Counter(g["date"]["status"] for g in planned)
     seq = sum(1 for g in planned if g.get("final") and re.search(r"_\d{4}$", g["final"]))
     years = Counter(os.path.basename(g["folder"]) for g in planned)
+    if a["layout"] == "keep":
+        # privacy (F2): keep-layout target folders mirror the user's source album/
+        # folder names - summary.txt is pasted into PRs, so print a count only.
+        tfolders_line = f"target folders: {len(years)} (see plan.csv)"
+    else:
+        tfolders_line = "target folders: " + ", ".join(f"{k}={v}" for k, v in sorted(years.items()))
     lines = [f"files scanned: {len(files)}   groups (photo/video + sidecars): {len(planned)}",
              f"operations: {len(ops)}   ignored: {len(others)}",
              "status: " + ", ".join(f"{k}={v}" for k, v in st_c.most_common()),
              "date source: " + ", ".join(f"{k}={v}" for k, v in src_c.most_common()),
              f"groups with sequence suffix (same second): {seq}",
-             "target folders: " + ", ".join(f"{k}={v}" for k, v in sorted(years.items())),
+             tfolders_line,
              f"review needed: {len(review)} (see review.csv)",
              f"skipped: {len(placeholders)} cloud placeholder(s), {len(fresh)} still changing"]
     n_wa = sum(1 for g in planned if g["date"].get("wa_invented_time"))
@@ -455,10 +462,14 @@ def main():
         # stdout are pasted into PRs; the affected files are in plan.json/plan.csv).
         lines.append(f"WARNING: {len(no_json)} file(s) in Google Takeout folder(s) have no .json - "
                      "extract ALL Takeout zip parts into the same folder before organising "
-                     f"({len(takeout_dirs)} folder(s) affected)")
+                     f"({len(no_json_dirs)} folder(s) affected)")
     open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print("\n".join(lines))
-    print(f"\nplan written to {out}/ (plan.json, plan.csv, review.csv, summary.txt)")
+    # privacy (F3): only summary.txt is safe to paste elsewhere - the plan path
+    # itself is the user's local directory, so collapse $HOME to ~ on stdout.
+    home = os.path.expanduser("~")
+    out_shown = ("~" + out[len(home):]) if out.startswith(home + os.sep) else out
+    print(f"\nplan written to {out_shown}/ (plan.json, plan.csv, review.csv, summary.txt)")
 
 
 if __name__ == "__main__":
