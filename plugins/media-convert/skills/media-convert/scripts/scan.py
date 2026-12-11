@@ -25,9 +25,13 @@ Folders `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter cas
 at any depth) are quarantine/output areas of sibling skills and of a previous convert
 run: scan skips them by default and records `include_excluded: false` in the plan
 settings. Pass `--include-excluded` to scan them anyway.
-`--exclude-list FILE` skips the listed files (one path per line, `#` comments
-allowed) - e.g. files media-repair flagged `repair-first`. They are recorded as
+`--exclude-list FILE` holds back the listed files (one path per line, `#` comments
+allowed; a CSV with a `path` column, e.g. consolidate's repair-list.csv, is
+accepted directly; matching is NFC + case-insensitive) - e.g. files
+media-repair flagged `repair-first`. They are recorded as
 `never` items (rule N0) with the reason, so no probe, decode or plan touches them.
+A listed still does not exempt its motion partner (N4/N4b pair by siblings on
+disk). Entries matching nothing are reported as `exclude_list_unmatched`.
 
 Writes only to PLAN_DIR: plan.json (deterministic: sorted keys, only `created` varies),
 report.csv, review.csv, report.html (class counts, per-file reason, planned losses, estimated work,
@@ -386,6 +390,16 @@ def scan(a):
         if not os.path.isfile(st["exclude_list"]):
             sys.exit("--exclude-list not found: %s" % a.exclude_list)
         exclude_set = ml.load_exclude_list(st["exclude_list"])
+    # Entries matching nothing are never silently ignored (reported in the
+    # plan settings and summary). A listed still does NOT exempt its motion
+    # partner: N4/N4b pair by siblings on disk, so the video stays `never`.
+    # For matching purposes the scan "sees" the sibling stills it consults for
+    # N4b, not just the video files it plans.
+    seen = [p for _, _, k, p in entries if k == "file"]
+    for p in list(seen):
+        seen += same_stem_stills(p)[0]
+    st["exclude_list_unmatched"] = len(ml.find_unmatched_excludes(st["exclude_list"], seen)) \
+        if st["exclude_list"] else 0
     # target-collision pre-pass: two sources -> same target name, or target already on disk
     counts = {}
     for _i, _r, kind, p in entries:
@@ -638,6 +652,9 @@ def summary_lines(plan, after_apply=False):
     n_excl = sum(1 for it in items if it["rule"] == "N0")
     if n_excl:
         lines += ["excluded via --exclude-list: %d (repair-first: fix with media-repair first)" % n_excl]
+    if s.get("exclude_list") and s.get("exclude_list_unmatched"):
+        lines += ["WARNING: %d --exclude-list entrie(s) matched nothing "
+                  "(see plan.json settings exclude_list_unmatched)" % s["exclude_list_unmatched"]]
     lines += ["", "by rule: " + ", ".join("%s=%d" % kv for kv in sorted(by_rule.items())), "",
               "to write: %d files, %.2f GiB; re-encode media time: %.1f h" % (
                   len(work), work_bytes / 2 ** 30, re_secs / 3600.0),

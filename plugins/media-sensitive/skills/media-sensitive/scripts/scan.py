@@ -11,8 +11,13 @@ Usage:
   --cache FILE     the shared content cache (default: the shared cache under the user cache
                    dir, medialib.default_cache_path(); pass "" to disable). File hashes are
                    reused across scans - a second scan of an unchanged library re-hashes 0 files.
-  --exclude-list FILE  skip the listed files (one path per line, `#` comments allowed) -
-                       e.g. repair-first files from media-repair; reported as skipped with the reason
+  --exclude-list FILE  hold back the listed files' WHOLE capture units (one path per
+                       line, `#` comments allowed; a CSV with a `path` column, e.g.
+                       consolidate's repair-list.csv, is accepted directly; matching is
+                       NFC + case-insensitive) - e.g. repair-first files from
+                       media-repair; reported as skipped with the reason. Runs AFTER
+                       the Live/HEIC exclusion, so a listed still never leaks its
+                       motion part into the models.
   --sensitive-at X     detector score needed for `sensitive` (default 0.60; lower = stricter)
   --review-at X        detector score needed for `review` (default 0.35)
   --no-second-opinion  run the detector alone: NOTHING can then be `sensitive`, only `review`
@@ -513,6 +518,9 @@ def write_outputs(out, units, skipped, excluded, settings, a):
              "  safe        : %d" % counts["safe"],
              "skipped       : %d" % len(skipped),
              "excluded      : %d  (%s: never analysed, never touched)" % (len(excluded), exclusion.REASON), ""]
+    if settings["exclude_list"] and settings["exclude_list_unmatched"]:
+        lines.append("WARNING: %d --exclude-list entrie(s) matched nothing "
+                     "(see plan.json exclude_list_unmatched)" % settings["exclude_list_unmatched"])
     for k in sorted({s["reason"] for s in skipped}):
         lines.append("  - %s: %d" % (k, sum(1 for s in skipped if s["reason"] == k)))
     if settings["second_opinion"] is False:
@@ -683,21 +691,18 @@ def main(argv=None):
     files, placeholders, fresh = [], set(), set()
     for root, p in walk(roots, skipped):
         files.append((root, p))
-    # G5: files the user listed (e.g. repair-first from media-repair) are skipped
-    # with the reason before any grouping, decode or model call.
+    # G5: files the user listed (e.g. repair-first from media-repair). Loaded
+    # here, applied per whole unit AFTER the S09 exclusion below: S09 runs on
+    # the full walk first, so a listed still never leaks its motion part into
+    # the models; a listed file then holds back its entire capture unit.
     exclude_src = None
+    exclude_set = set()
     if a.exclude_list:
-        exclude_src = os.path.realpath(a.exclude_list)
+        exclude_src = os.path.abspath(a.exclude_list)
         if not os.path.isfile(exclude_src):
             sys.exit("--exclude-list not found: %s" % a.exclude_list)
         exclude_set = ml.load_exclude_list(exclude_src)
-        kept = []
-        for r, p in files:
-            if ml.is_excluded(p, exclude_set):
-                skipped.append({"path": p, "reason": ml.EXCLUDE_LIST_REASON})
-            else:
-                kept.append((r, p))
-        files = kept
+    walked_paths = [p for _, p in files]
     # User rule: Live Photo units and HEIC/HEIF files are excluded BEFORE any decode, frame, thumbnail
     # or model call (only metadata/headers are read).
     try:
@@ -752,8 +757,13 @@ def main(argv=None):
             for p in g["members"]:
                 skipped.append({"path": p, "reason": reason})
             continue
-        units_in.append(g)
+        if exclude_set and any(ml.is_excluded(p, exclude_set) for p in allp):
+            for p in g["members"] + g["sidecars"]:
+                skipped.append({"path": p, "reason": ml.EXCLUDE_LIST_REASON})
+            continue
+        units_in.append(g)  # (placeholder/fresh/exclude-list holdbacks `continue` above)
 
+    unmatched = ml.find_unmatched_excludes(exclude_src, walked_paths) if exclude_src else []
     # meta was already read above (grouping needs the same capture evidence); reuse it
     # for the capture dates.
     work = tempfile.mkdtemp(prefix="media-sensitive-")
@@ -779,6 +789,7 @@ def main(argv=None):
     settings = {"thresholds": {k: round(v, 4) for k, v in sorted(th.items())},
                 "min_age_min": a.min_age, "even_points": a.even_points, "scene_threshold": a.scene_threshold,
                 "exclude_list": exclude_src,
+                "exclude_list_unmatched": len(unmatched),
                 "second_opinion": second_on,
                 "blur": not a.no_blur, "roots": sorted(roots), "classifier": backend.info,
                 "provisional_thresholds": True,

@@ -55,9 +55,12 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    cloud placeholder holds back its WHOLE unit). This skill caches hashes only (file paths
    with sizes and SHA-256 - never exiftool rows, dates or GPS); `--cache ""` disables it,
    deleting `<cache dir>/media-tools/shared-cache.sqlite3*` wipes it. `--exclude-list FILE`
-   (skip listed paths, e.g. repair-first files from media-repair; reported in `skipped`
-   with the reason). Outputs: `plan.json`, `report.csv`, `report.html`, `summary.txt`,
-   `review.csv`, `thumbs/`.
+   (hold back listed paths' WHOLE capture units, e.g. repair-first files from
+   media-repair - applied AFTER the Live/HEIC exclusion, so a listed still never
+   leaks its motion part into the models; NFC + case-insensitive, repair-list.csv
+   accepted; reported in `skipped` with the reason, unmatched entries counted as
+   `exclude_list_unmatched`). Outputs: `plan.json`, `report.csv`, `report.html`,
+   `summary.txt`, `review.csv`, `thumbs/`.
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos).
