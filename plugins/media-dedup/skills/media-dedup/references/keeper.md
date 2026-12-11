@@ -14,19 +14,48 @@ Order (the first difference decides; later steps only break ties):
 | 2 | Pixels (width x height) | more | "fewer pixels A < B" |
 | 3 | Bit depth | higher | "lower bit depth" |
 | 4 | Camera original (not re-encoded by a service/tool: Google, WhatsApp, Telegram, ffmpeg/Lavf, HandBrake, YouTube in the encoder tags) | original | "re-encoded by a service/tool (not the camera original)" |
-| 5 | Codec class | higher | "lower codec class" |
-| 6 | Bitrate (video) or file size (image) - **only when all members share one codec** | higher | "lower bitrate" / "smaller file" |
-| 7 | Live Photo pair present | yes | "no Live Photo pair" |
-| 8 | Metadata richness (capture date, GPS, camera make, ... + a sidecar) | richer | "less metadata" |
-| 9 | Capture date | older (a missing date loses) | "later or missing capture date" |
-| 10 | Path, lexicographic | first | "path sorts later (final tie-break)" |
+| 5 | Capture date present (embedded EXIF or a parseable sidecar timestamp) | present | "no capture date (the other copy is dated)" |
+| 6 | Codec class, from the real file type (exiftool `FileType`), not the extension | higher | "lower codec class" |
+| 7 | Bitrate (video) or file size (image) - **only when all members share one codec** | higher | "lower bitrate" / "smaller file" |
+| 8 | Live Photo pair present | yes | "no Live Photo pair" |
+| 9 | Metadata richness (embedded date, GPS, camera make, ... + sidecar contents) | richer | "less metadata N < M" |
+| 10 | Capture date | older (a missing date loses) | "later or missing capture date" |
+| 11 | Clean file name (no Takeout/Drive `(N)` duplicate counter) | clean | "duplicate-counter suffix in the file name (Takeout/Drive copy)" |
+| 12 | Path, lexicographic | first | "path sorts later (final tie-break)" |
 
 Codec class: PNG / TIFF / RAW (DNG, CR2, CR3, NEF, ARW, ...) = 3; HEIC / HEIF / JPEG = 2;
-other images = 1. Video: ProRes / FFV1 / other lossless = 3; HEVC or H.264 that was not
-transcoded = 2; anything else, or transcoded = 1.
+other images = 1. The image format is the real file type (exiftool `FileType`, i.e. the
+file's magic), never the extension: a JPEG renamed to `.png` is still class 2 and never
+outranks a real `.jpg` on codec grounds. Video: ProRes / FFV1 / other lossless = 3; HEVC
+or H.264 that was not transcoded = 2; anything else, or transcoded = 1.
+
+Sidecar contents count at step 9, on top of the embedded score (capture date, GPS,
+camera make, model, lens). Each sidecar file adds presence (+1: the copy carries curation
+someone kept), plus:
+
+| Sidecar | +1 | +1 | +2 |
+|---|---|---|---|
+| Takeout `.json` | capture timestamp (`photoTakenTime`) | non-zero `geoData` (or `geoDataExif` when `geoData` is zeroed; either axis alone counts, only `0, 0` is unknown) | non-empty people/face tags (`people`, `faceRegions`, ...) |
+| `.xmp` / `.aae` | parseable capture-date value (`CreateDate`, `DateCreated`, `DateTimeOriginal`; empty tags and `0000:00:00` do not count) | GPS tags with a numeric value | non-empty person/face-region tags (`PersonDisplayName`, non-empty `RegionList`, ...; prose or tool names do not count) |
+
+So for byte-identical copies (same embedded metadata by construction) the copy with the
+richest sidecar wins: dates, places and people/face tags decide instead of path order.
+Unreadable or huge (> 256 KiB) sidecars only count presence; they never break the scan.
+
+Source preference at step 11 is deliberately narrow and stable: a stem ending in a
+Takeout/Drive duplicate counter (`IMG_1(1).jpg`) sorts after the clean name
+(`IMG_1.jpg`), so the original name wins over a bulk re-saved duplicate. A trailing
+`(YYYY)` year is part of the name, not a counter: `Photo (2023).jpg` beats its copy
+`Photo (2023)(1).jpg`. Everything else falls through to the lexicographic path
+(step 12), which is deterministic but carries no quality meaning.
 
 A file under a reference folder always stays where it is, even when it is not the ranked
 keeper: it is shown as "reference folder - never moved".
+
+Curation the keeper lacks is never lost silently: the plan lists it under `metadata
+hints` (GPS, capture date - embedded or from a sidecar - and people/face tags from a
+loser's sidecar). Merging those values into the keeper is opt-in (see D07); here they
+are only reported.
 
 ## Examples
 
@@ -34,23 +63,30 @@ keeper: it is shown as "reference folder - never moved".
    at step 2 ("fewer pixels 1600x1200 < 4032x3024").
 2. **Same pixels, one re-encoded by a service.** Two 1920x1080 videos, one tagged by a
    transcoder: it loses at step 4.
-3. **Lossless vs lossy.** A PNG export and a JPEG with equal pixels: the PNG (class 3) wins at
-   step 5.
-4. **HEIC vs JPEG, same pixels.** Both class 2 but different codecs, so step 6 is skipped (a
-   JPEG's size is not comparable with a HEIC's); metadata (8), older capture date (9), then
-   path (10) decide.
+3. **Dated copy vs bigger dateless copy.** A dated JPEG (smaller, lower codec class) vs a
+   dateless PNG of the same picture: the PNG loses at step 5 ("no capture date (the other
+   copy is dated)") - file size and codec class no longer let a bulk re-save win.
+4. **HEIC vs JPEG, same pixels.** Both class 2 but different codecs, so step 7 is skipped (a
+   JPEG's size is not comparable with a HEIC's); Live Photo (8), metadata (9), older
+   capture date (10), then clean name (11) and path (12) decide.
 5. **Two H.264 camera originals, same pixels.** One codec in the whole group, so the higher
-   bitrate wins at step 6.
-6. **Exact copies** in two folders: everything ties until metadata/date; usually the path
-   decides (step 10). Harmless, the bytes are identical.
-7. **Reference.** The import folder holds a 4032x3024 original and the reference library a
+   bitrate wins at step 7.
+6. **Exact copies** in two folders: everything embedded ties, so the richest sidecar wins
+   (step 9) - e.g. the copy whose Takeout JSON has people/face tags. Then the clean name
+   (11) and the path (12) decide. Harmless either way, the bytes are identical.
+7. **Mislabelled extension.** A JPEG renamed to `.png` vs the real `.jpg`: both report
+   `FileType` JPEG, so step 6 ties and the extension lie changes nothing.
+8. **Reference.** The import folder holds a 4032x3024 original and the reference library a
    2048x1536 copy: the reference file stays and the larger original is quarantined. If the
    user prefers the larger file, do not pass that folder as `--reference`.
 
 ## Limits
 
-- Step 6 is group-level on purpose: a pairwise bitrate rule is not transitive and made the
+- Step 7 is group-level on purpose: a pairwise bitrate rule is not transitive and made the
   keeper depend on order.
-- Metadata is not merged into the keeper. When a duplicate has a capture date or GPS the
-  keeper lacks, the plan lists it under `metadata hints` for the user to handle.
+- Metadata is not merged into the keeper. When a duplicate has a capture date, GPS or
+  people/face tags the keeper lacks, the plan lists it under `metadata hints` for the user
+  to handle (opt-in merge is D07).
 - "Camera original" relies on encoder tags; a stripped file cannot be told from an original.
+- Step 11 only recognises `(N)` counters; other bulk-copy renames still fall through to
+  the path tie-break.

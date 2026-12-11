@@ -1,6 +1,6 @@
 ---
 name: media-dedup
-description: Find duplicate photos and videos by CONTENT, not by name - identical bytes, or the same picture/video re-encoded, resized, converted (HEIC vs JPEG), recompressed (WhatsApp, Google) or EXIF-rotated - and quarantine the redundant copies. Every group gets one keeper chosen by an explicit, explained rule (reference folder, most pixels, bit depth, camera original, codec, bitrate, Live Photo, metadata, older date); sidecars (.xmp/.aae/Takeout .json) and Live Photo partners move together. Bursts, edits, crops, filters and trimmed videos are only listed as "related", never moved. Use when the user wants to find or remove duplicate/similar photos or videos, merge libraries, or free space safely. Plan -> review report.html -> apply to _duplicados/ -> undo; never deletes, never touches reference folders.
+description: Find duplicate photos and videos by CONTENT, not by name - identical bytes, or the same picture/video re-encoded, resized, converted (HEIC vs JPEG), recompressed (WhatsApp, Google) or EXIF-rotated - and quarantine the redundant copies. Every group gets one keeper chosen by an explicit, explained rule (reference folder, most pixels, bit depth, camera original, dated copy, real codec, bitrate, Live Photo, richer metadata incl. sidecar people tags, older date, clean file name); sidecars (.xmp/.aae/Takeout .json) and Live Photo partners move together. Bursts, edits, crops, filters and trimmed videos are only listed as "related", never moved. Use when the user wants to find or remove duplicate/similar photos or videos, merge libraries, or free space safely. Plan -> review report.html -> apply to _duplicados/ -> undo; never deletes, never touches reference folders.
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; ffmpeg able to read HEIC is recommended. scripts/check_prereqs.sh checks them.
 metadata:
@@ -100,8 +100,8 @@ In each exact/same group: green = keeper, red = goes to quarantine, with the **r
 loser lost (e.g. "fewer pixels 1600x1200 < 4032x3024", "re-encoded by a service/tool (not the
 camera original)"). Walk the user through a sample, especially mixed-format groups (HEIC + JPEG,
 video re-encodes). The ranking is in [references/keeper.md](references/keeper.md).
-Also check `summary.txt`: `metadata hints` (the keeper lacks a date/GPS a duplicate has - the
-data is not merged; tell the user) and `skipped` files.
+Also check `summary.txt`: `metadata hints` (the keeper lacks a date/GPS/people tags a
+duplicate has - the data is not merged; tell the user) and `skipped` files.
 If the user disagrees with a keeper, scan again with the preferred folder as `--reference`.
 Do not edit `plan.json` by hand: a changed plan is refused as stale. If the user does not
 want a group moved, do not apply that plan as is: re-scan without those files/folders.
