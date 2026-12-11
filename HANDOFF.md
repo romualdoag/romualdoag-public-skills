@@ -39,8 +39,8 @@ github.com/romualdoag/romualdoag-public-skills.
 
 Shared infra (main): `shared/` canonical `medialib.py`, `check_prereqs.sh`, `apple_playable.swift`
 synced by `tools/sync_shared.py` per `shared/targets.json`; `tests/check_repo.py` (consistency, doctor,
-installer tests); GitHub Actions matrix: debian, ubuntu, fedora(+RPM Fusion), archlinux, alpine,
-opensuse (asserts doctor refusal without Packman), macos.
+installer tests); GitHub Actions: PRs/pushes run ubuntu + macos only (fast); the full distro matrix (debian, fedora+RPM Fusion,
+archlinux, alpine, opensuse refusal) runs on manual dispatch `gh workflow run tests -f full_matrix=true` (required for R01).
 
 ## 3. Real-library evidence (counts only; details private)
 - Sample library: path in `~/media-skills-handoff-private.md` (NOT in repo). ~124k files / 139 GB:
