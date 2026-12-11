@@ -629,6 +629,441 @@ def repeat_check(a, b):
           f"VP9 pair audio is borderline: {au}")
 
 
+# ------------------------------------------------------------------ Part 4: Takeout JSON across parts (D14)
+def takeout_cross_part_tests():
+    """D14: Takeout .json matcher across sibling parts + counter spellings (dedup side).
+
+    Units attach their sidecar even when it lives in the sibling Takeout part at the same
+    album-relative path, or carries a counter in the other spelling; the sidecar `title`
+    field is the fallback; a json belonging to another file is never attached (P4); the
+    json decides the keeper of an exact group. Every check below FAILS on the old code
+    (verified: the old matcher never looks outside the media's own folder and folds no
+    space counters); the two `stays orphan` guards pass there too (regression guards).
+    """
+    sys.path.insert(0, SCRIPTS)
+    import medialib as ml
+    import scan
+    # direct matcher behaviour: space-counter spellings the old matcher misses
+    check(ml.takeout_json_for("IMG_S (1).jpg", ["IMG_S.jpg.supplemental-metadata (1).json"])
+          == "IMG_S.jpg.supplemental-metadata (1).json", "D14 space-counter sidecar not matched")
+    check(ml.takeout_json_for("IMG_S(1).jpg", ["IMG_S.jpg.supplemental-metadata (1).json"])
+          == "IMG_S.jpg.supplemental-metadata (1).json", "D14 space-counter sidecar (other spelling) not matched")
+    check(ml.takeout_json_for("IMG_A.jpg", ["IMG_B.jpg.supplemental-metadata.json"]) is None,
+          "D14 matcher attached another file's json")
+    check(ml.takeout_title_matches("IMG_T.jpg", "IMG_T.jpg")
+          and not ml.takeout_title_matches("IMG_T.jpg", "IMG_U.jpg"),
+          "D14 title fallback does not name the file")
+    # review round: real-name parens are not counters, folding only unifies (digits)
+    check(ml.takeout_json_for("Photo (2023).jpg", ["Photo (2023).jpg.supplemental-met.json"])
+          == "Photo (2023).jpg.supplemental-met.json",
+          "D14 truncated sidecar keeps real-name (2023) parens")
+    check(ml.takeout_json_for("DUP(1).jpg", ["DUP.jpg.supplemental-met.json"]) is None,
+          "D14 DUP(1).jpg does not steal DUP.jpg's truncated sidecar")
+    check(not ml.takeout_title_matches("Trip (Paris).jpg", "Trip(Paris).jpg"),
+          "D14 Trip (Paris) vs Trip(Paris) stay distinct")
+    check(ml.takeout_title_matches("img_s (1).JPG", "IMG_S(1).jpg")
+          and ml.takeout_title_matches("CAF\u00c9 (1).jpg", "CAFE\u0301(1).jpg"),
+          "D14 title match unifies counter space, case, NFC")
+    # review round: one json, several claimants -> the carrier of the full name, else nobody
+    check(ml.takeout_resolve_claims({"X.jpg.supplemental-metadata.json": ["a/X.jpg", "a/X(1).jpg"]})
+          == {"a/X.jpg": "X.jpg.supplemental-metadata.json"},
+          "D14 shared json goes to the carrier of the full name")
+    check(ml.takeout_resolve_claims({"X.jpg.supplemental-metadata.json": ["a/X(1).jpg", "a/X(2).jpg"]})
+          == {}, "D14 shared json with no name carrier attaches to nobody")
+
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_takeout_"))
+    try:
+        # review round: the key is the path below the NEAREST Takeout* folder, () at the root
+        kb1 = ml.takeout_album_key(os.path.join(tmp, "TakeoutBackup", "Takeout", "Google Fotos", "Album"))
+        kb2 = ml.takeout_album_key(os.path.join(tmp, "TakeoutBackup", "Takeout (1)", "Google Fotos", "Album"))
+        check(kb1 == kb2 == ("google fotos", "album"),
+              f"D14 outer takeout* ancestor cannot split parts (got {kb1} vs {kb2})")
+        check(ml.takeout_album_key(os.path.join(tmp, "Takeout")) == (),
+              "D14 Takeout root shares the () key")
+        check(ml.takeout_album_key(os.path.join(tmp, "plain")) is None,
+              "D14 non-Takeout folders stay out of cross-part matching")
+        lib, out = tmp + "/lib", tmp + "/out"
+        partA = lib + "/Takeout/Google Fotos"
+        partB = lib + "/Takeout (1)/Google Fotos"
+        partB2 = lib + "/Takeout (2)/Google Fotos"
+
+        def tjson(path, title, ts="1000000000"):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"title": title, "photoTakenTime": {"timestamp": ts}}, f)
+
+        os.makedirs(partA + "/AlbumA")
+        photo(partA + "/AlbumA/IMG_A.jpg", 21)
+        os.makedirs(partB + "/AlbumA")
+        tjson(partB + "/AlbumA/IMG_A.jpg.supplemental-metadata.json", "IMG_A.jpg")
+
+        os.makedirs(partA + "/AlbumC")
+        photo(partA + "/AlbumC/IMG_C(1).jpg", 22)
+        os.makedirs(partB + "/AlbumC")
+        tjson(partB + "/AlbumC/IMG_C.jpg.supplemental-metadata(1).json", "IMG_C(1).jpg")
+
+        os.makedirs(partA + "/AlbumT")
+        photo(partA + "/AlbumT/IMG_T.jpg", 23)
+        os.makedirs(partB + "/AlbumT")
+        tjson(partB + "/AlbumT/cut-past-recognition.json", "IMG_T.jpg")
+
+        os.makedirs(partA + "/AlbumD")
+        photo(partA + "/AlbumD/DUP(1).jpg", 24)
+        os.makedirs(partB + "/AlbumD")
+        tjson(partB + "/AlbumD/DUP.jpg.supplemental-metadata.json", "DUP.jpg")
+
+        os.makedirs(partA + "/AlbumM")
+        photo(partA + "/AlbumM/AMB.jpg", 25)
+        os.makedirs(partB + "/AlbumM")
+        os.makedirs(partB2 + "/AlbumM")
+        tjson(partB + "/AlbumM/AMB.jpg.supplemental-metadata.json", "AMB.jpg", "1000000000")
+        tjson(partB2 + "/AlbumM/AMB.jpg.supplemental-metadata.json", "AMB.jpg", "1222222222")
+
+        os.makedirs(partA + "/AlbumI")
+        photo(partA + "/AlbumI/ID.jpg", 26)
+        os.makedirs(partB + "/AlbumI")
+        os.makedirs(partB2 + "/AlbumI")
+        tjson(partB + "/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg", "1000000000")
+        tjson(partB2 + "/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg", "1000000000")
+
+        os.makedirs(lib + "/plain")
+        photo(lib + "/plain/IMG_S (1).jpg", 27)
+        tjson(lib + "/plain/IMG_S.jpg.supplemental-metadata (1).json", "IMG_S (1).jpg")
+
+        os.makedirs(partA + "/AlbumK")
+        photo(partA + "/AlbumK/K.jpg", 28)
+        os.makedirs(partA + "/AlbumJ")
+        shutil.copy2(partA + "/AlbumK/K.jpg", partA + "/AlbumJ/J.jpg")
+        os.makedirs(partB + "/AlbumK")
+        tjson(partB + "/AlbumK/K.jpg.supplemental-metadata.json", "K.jpg")
+
+        # both exact copies carry their own cross-part json (same timestamp):
+        # keeper falls through to the path, the loser still takes its json along
+        os.makedirs(partA + "/AlbumL")
+        photo(partA + "/AlbumL/L.jpg", 29)
+        os.makedirs(partA + "/AlbumN")
+        shutil.copy2(partA + "/AlbumL/L.jpg", partA + "/AlbumN/N.jpg")
+        os.makedirs(partB + "/AlbumL")
+        os.makedirs(partB + "/AlbumN")
+        tjson(partB + "/AlbumL/L.jpg.supplemental-metadata.json", "L.jpg", "1000000000")
+        tjson(partB + "/AlbumN/N.jpg.supplemental-metadata.json", "N.jpg", "1000000000")
+
+        # review round: own-folder `title` fallback (Takeout and non-Takeout alike)
+        os.makedirs(partA + "/AlbumO")
+        photo(partA + "/AlbumO/OWN.jpg", 30)
+        tjson(partA + "/AlbumO/cut-past-recognition.json", "OWN.jpg")
+
+        os.makedirs(lib + "/plain2")
+        photo(lib + "/plain2/IMG_Q.jpg", 31)
+        tjson(lib + "/plain2/cut-past-recognition.json", "IMG_Q.jpg")
+        # non-Takeout folders stay isolated across directories
+        photo(lib + "/plain2/OTHER.jpg", 32)
+        tjson(lib + "/plain/OTHER.jpg.supplemental-metadata.json", "OTHER.jpg")
+
+        # review round: an outer ancestor merely starting with `takeout` cannot split parts
+        nestA = lib + "/TakeoutBackup/Takeout/Google Fotos"
+        nestB = lib + "/TakeoutBackup/Takeout (1)/Google Fotos"
+        os.makedirs(nestA + "/AlbumB")
+        photo(nestA + "/AlbumB/B.jpg", 33)
+        os.makedirs(nestB + "/AlbumB")
+        tjson(nestB + "/AlbumB/B.jpg.supplemental-metadata.json", "B.jpg")
+
+        # review round: files directly under the Takeout root share the () key
+        photo(lib + "/Takeout/ROOT.jpg", 34)
+        tjson(lib + "/Takeout (1)/ROOT.jpg.supplemental-metadata.json", "ROOT.jpg")
+
+        # review round: truncated sidecar whose stem ends in real-name parens
+        longstem = "A very long photo name from the trip of the year 1999 (2023)"
+        os.makedirs(partA + "/AlbumY")
+        photo(partA + "/AlbumY/" + longstem + ".jpg", 35)
+        tjson(partA + "/AlbumY/" + longstem + ".jpg.supplemental-met.json", longstem + ".jpg")
+
+        # review round: an exact filename match beats a conflicting `title` twin
+        os.makedirs(partA + "/AlbumW")
+        photo(partA + "/AlbumW/W.jpg", 36)
+        os.makedirs(partB + "/AlbumW")
+        os.makedirs(partB2 + "/AlbumW")
+        tjson(partB + "/AlbumW/W.jpg.supplemental-metadata.json", "W.jpg", "1000000000")
+        tjson(partB2 + "/AlbumW/cut-past-recognition.json", "W.jpg", "1333333333")
+
+        for base in (lib,):
+            for dd, _, fs in os.walk(base):
+                for f in fs:
+                    os.utime(os.path.join(dd, f), (STAMP, STAMP))
+
+        files = []
+        for d, _, fs in os.walk(lib):
+            for f in sorted(fs):
+                p = os.path.join(d, f)
+                st = os.stat(p)
+                files.append((lib, p, st.st_size, float(st.st_mtime)))
+        units, _tq = scan.build_units(files)
+        got = {os.path.relpath(u["path"], lib): sorted(os.path.relpath(s, lib) for s in u["sidecars"])
+               for u in units}
+        exp = {
+            "Takeout/Google Fotos/AlbumA/IMG_A.jpg":
+                ["Takeout (1)/Google Fotos/AlbumA/IMG_A.jpg.supplemental-metadata.json"],
+            "Takeout/Google Fotos/AlbumC/IMG_C(1).jpg":
+                ["Takeout (1)/Google Fotos/AlbumC/IMG_C.jpg.supplemental-metadata(1).json"],
+            "Takeout/Google Fotos/AlbumT/IMG_T.jpg":
+                ["Takeout (1)/Google Fotos/AlbumT/cut-past-recognition.json"],
+            "Takeout/Google Fotos/AlbumD/DUP(1).jpg": [],
+            "Takeout/Google Fotos/AlbumM/AMB.jpg": [],
+            "Takeout/Google Fotos/AlbumI/ID.jpg":
+                ["Takeout (1)/Google Fotos/AlbumI/ID.jpg.supplemental-metadata.json",
+                 "Takeout (2)/Google Fotos/AlbumI/ID.jpg.supplemental-metadata.json"],
+            "plain/IMG_S (1).jpg": ["plain/IMG_S.jpg.supplemental-metadata (1).json"],
+            "Takeout/Google Fotos/AlbumK/K.jpg":
+                ["Takeout (1)/Google Fotos/AlbumK/K.jpg.supplemental-metadata.json"],
+            "Takeout/Google Fotos/AlbumJ/J.jpg": [],
+            "Takeout/Google Fotos/AlbumL/L.jpg":
+                ["Takeout (1)/Google Fotos/AlbumL/L.jpg.supplemental-metadata.json"],
+            "Takeout/Google Fotos/AlbumN/N.jpg":
+                ["Takeout (1)/Google Fotos/AlbumN/N.jpg.supplemental-metadata.json"],
+            "Takeout/Google Fotos/AlbumO/OWN.jpg":
+                ["Takeout/Google Fotos/AlbumO/cut-past-recognition.json"],
+            "plain2/IMG_Q.jpg": ["plain2/cut-past-recognition.json"],
+            "plain2/OTHER.jpg": [],
+            "TakeoutBackup/Takeout/Google Fotos/AlbumB/B.jpg":
+                ["TakeoutBackup/Takeout (1)/Google Fotos/AlbumB/B.jpg.supplemental-metadata.json"],
+            "Takeout/ROOT.jpg": ["Takeout (1)/ROOT.jpg.supplemental-metadata.json"],
+            "Takeout/Google Fotos/AlbumY/" + longstem + ".jpg":
+                ["Takeout/Google Fotos/AlbumY/" + longstem + ".jpg.supplemental-met.json"],
+            "Takeout/Google Fotos/AlbumW/W.jpg":
+                ["Takeout (1)/Google Fotos/AlbumW/W.jpg.supplemental-metadata.json"],
+        }
+        for rel, want in sorted(exp.items()):
+            check(got.get(rel) == want, f"D14 sidecars of {rel}: got {got.get(rel)}, want {want}")
+        # the conflicting `title` twin stays unclaimed once the exact match wins
+        taken = [s for u in units for s in u["sidecars"]]
+        check(os.path.join(partB2, "AlbumW/cut-past-recognition.json") not in taken,
+              f"D14 conflicting title twin attached: {taken}")
+
+        # end to end: the cross-part json decides the keeper of the exact K/J group
+        # (J has none, K keeps); the L/N group shows the other side (both carry one:
+        # keeper falls through to the path, the loser takes its json along to
+        # quarantine). Both jsons travel in the plan manifest; undo restores all.
+        r = run([sys.executable, "-I", SCRIPTS + "/scan.py", lib, "--out", out,
+                 "--min-age", "0", "--no-thumbs", "--workers", "2"])
+        check(r.returncode == 0, "D14 scan.py failed: " + r.stdout[-300:] + r.stderr[-600:])
+        if r.returncode != 0:
+            return
+        with open(out + "/plan.json", encoding="utf-8") as f:
+            plan = json.load(f)
+        kjpg = next((m for g in plan["groups"] for m in g["members"]
+                     if m["path"].endswith("/AlbumK/K.jpg")), None)
+        check(kjpg is not None, "D14 K.jpg is in no duplicate group")
+        if kjpg is not None:
+            grp = next(g for g in plan["groups"] if any(m["path"] == kjpg["path"] for m in g["members"]))
+            check(grp["keeper"].endswith("/AlbumK/K.jpg"),
+                  f"D14 keeper should be the copy with the Takeout json, got {grp['keeper']}")
+            check(kjpg["sidecars"] == [os.path.join(partB, "AlbumK/K.jpg.supplemental-metadata.json")],
+                  f"D14 K.jpg sidecars in plan: {kjpg['sidecars']}")
+            check(os.path.join(partB, "AlbumK/K.jpg.supplemental-metadata.json") in plan["manifest"],
+                  "D14 cross-part json missing from the plan manifest")
+        mjpg = next((m for g in plan["groups"] for m in g["members"]
+                     if m["path"].endswith("/AlbumN/N.jpg")), None)
+        check(mjpg is not None, "D14 N.jpg is in no duplicate group")
+        if mjpg is not None:
+            grp = next(g for g in plan["groups"] if any(m["path"] == mjpg["path"] for m in g["members"]))
+            check(grp["keeper"].endswith("/AlbumL/L.jpg"),
+                  f"D14 keeper should fall through to the path when both carry a json, got {grp['keeper']}")
+            check(mjpg["sidecars"] == [os.path.join(partB, "AlbumN/N.jpg.supplemental-metadata.json")],
+                  f"D14 N.jpg sidecars in plan: {mjpg['sidecars']}")
+        r = run([sys.executable, "-I", SCRIPTS + "/apply.py", out + "/plan.json", "--apply"])
+        check(r.returncode == 0, "D14 apply.py --apply failed: " + r.stdout[-400:] + r.stderr[-400:])
+        # keeper K.jpg and its cross-part json stay in place; bare loser J.jpg is quarantined
+        check(os.path.isfile(partA + "/AlbumK/K.jpg")
+              and os.path.isfile(partB + "/AlbumK/K.jpg.supplemental-metadata.json"),
+              "D14 keeper K.jpg or its cross-part json was moved")
+        check(os.path.isfile(lib + "/_duplicados/Takeout/Google Fotos/AlbumJ/J.jpg"),
+              "D14 loser J.jpg not quarantined")
+        # loser N.jpg takes its cross-part json along to quarantine, verified by SHA-256
+        check(os.path.isfile(lib + "/_duplicados/Takeout/Google Fotos/AlbumN/N.jpg"),
+              "D14 loser N.jpg not quarantined")
+        check(os.path.isfile(lib + "/_duplicados/Takeout (1)/Google Fotos/AlbumN/N.jpg.supplemental-metadata.json"),
+              "D14 cross-part json not quarantined with its loser")
+        r = run([sys.executable, "-I", SCRIPTS + "/undo.py", out + "/journal.jsonl"])
+        check(r.returncode == 0, "D14 undo.py failed: " + r.stdout[-400:] + r.stderr[-400:])
+        check(os.path.isfile(partA + "/AlbumN/N.jpg")
+              and os.path.isfile(partB + "/AlbumN/N.jpg.supplemental-metadata.json"),
+              "D14 undo did not restore the loser and its cross-part json")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ Part 4b: Takeout matcher round 2 (PR #95 review)
+def takeout_round2_tests():
+    """Regression tests for the round-2 review findings (all reproduced before fixing).
+
+    H1: a `X.jpg.supplemental-metadata(1).json` sidecar belongs to `X(1).jpg`;
+        the `title` fallback must not hand it to `X.jpg`, in the same folder or
+        across parts (one sidecar -> one file, GPTH Neo #139).
+    H2: a truncated sidecar cut before the counter keeps no counter: `X(1).jpg`
+        must not match `X.jpg`'s cut sidecar.
+    M1: only a real `Takeout` / `Takeout (N)` export root counts: an album called
+        `Takeout pizza` and a `takeout-old` folder stay out of cross-part matching.
+    M2: a literal Windows ` (N)` name (`IMG (2).jpg`) is not a Takeout counter and
+        must not match Takeout's `IMG(2).jpg` sidecar (a wrong date is worse
+        than none).
+    M4: a filename match in a sibling part beats an own-folder `title` fallback.
+    L1: unreadable sidecars never crash the scan (deep nesting) and huge JSON
+        files are not parsed.
+    L2: P4 skips are surfaced (build_units reports cross-part attach/ambiguous).
+    L3: byte-identical sidecar copies in several parts are all claimed and travel
+        with their unit.
+    L4: both counter spellings stay visible to the matcher (no folded twin hides
+        the other).
+    """
+    sys.path.insert(0, SCRIPTS)
+    import medialib as ml
+    import scan
+
+    def wbin(path, k=100):
+        with open(path, "wb") as f:
+            f.write(bytes(((k + i) % 251 for i in range(k))))
+
+    def wjson(path, title, ts="1000000000"):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"title": title, "photoTakenTime": {"timestamp": ts}}, f)
+
+    def units_of(lib):
+        files = []
+        for d, _, fs in os.walk(lib):
+            for f in sorted(fs):
+                p = os.path.join(d, f)
+                st = os.stat(p)
+                files.append((lib, p, st.st_size, float(st.st_mtime)))
+        r = scan.build_units(files)
+        if isinstance(r, tuple):  # post-fix: (units, stats)
+            return r
+        return r, {}
+
+    # H1: the counter carrier wins the shared sidecar
+    check(ml.takeout_resolve_claims(
+        {"X.jpg.supplemental-metadata(1).json": ["a/X(1).jpg", "a/X.jpg"]})
+        == {"a/X(1).jpg": "X.jpg.supplemental-metadata(1).json"},
+        "R2 H1 duplicate sidecar goes to its (1) carrier, not the bare original")
+
+    # H1 same-folder end to end: title twin must not steal the dup's sidecar
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_r2_"))
+    try:
+        d = tmp + "/lib/Takeout/AlbumH"
+        os.makedirs(d)
+        wbin(d + "/X.jpg", 100)
+        wbin(d + "/X(1).jpg", 101)
+        wjson(d + "/X.jpg.supplemental-metadata(1).json", "X.jpg")
+        units, _st = units_of(tmp + "/lib")
+        got = {os.path.basename(u["path"]): sorted(os.path.basename(s) for s in u["sidecars"])
+               for u in units}
+        check(got.get("X(1).jpg") == ["X.jpg.supplemental-metadata(1).json"]
+              and got.get("X.jpg") == [],
+              f"R2 H1 same-folder title fallback keeps the dup sidecar (got {got})")
+
+        # H1b cross-part: one sidecar is never attached to two units
+        lib = tmp + "/lib2"
+        os.makedirs(lib + "/Takeout/Album")
+        os.makedirs(lib + "/Takeout (1)/Album")
+        wbin(lib + "/Takeout/Album/X.jpg", 102)
+        wbin(lib + "/Takeout/Album/X(1).jpg", 103)
+        wjson(lib + "/Takeout (1)/Album/X.jpg.supplemental-metadata(1).json", "X.jpg")
+        units, _st = units_of(lib)
+        takes = sorted(u.get("takeout") or "" for u in units)
+        check(len([t for t in takes if t]) <= 1
+              and not any(u["path"].endswith("/X.jpg") and u.get("takeout") for u in units),
+              f"R2 H1 one sidecar attaches to at most one unit (got {takes})")
+
+        # H2: long-name truncation keeps the counter requirement
+        lstem = "H" * 55
+        cut = lstem[:46] + ".json"
+        check(ml.takeout_json_for(lstem + ".jpg", [cut]) == cut,
+              "R2 H2 bare file still matches its own cut sidecar")
+        check(ml.takeout_json_for(lstem + "(1).jpg", [cut]) is None,
+              "R2 H2 counter file must not match the bare file's cut sidecar")
+
+        # M1: albums and folders merely starting with `takeout` stay out
+        check(ml.takeout_album_key(os.path.join(tmp, "Takeout", "Google Fotos", "Takeout pizza"))
+              == ("google fotos", "takeout pizza"),
+              "R2 M1 album named `Takeout pizza` is an album, not the export root")
+        check(ml.takeout_album_key(os.path.join(tmp, "takeout-old", "plain")) is None,
+              "R2 M1 takeout-old is not a Takeout tree")
+        check(ml.takeout_album_key(os.path.join(tmp, "Takeout (12)", "Google Fotos")) == ("google fotos",),
+              "R2 M1 Takeout (N) roots still match")
+
+        # M2: literal Windows ` (N)` names are not Takeout counters
+        check(ml.takeout_json_for("IMG (2).jpg", ["IMG.jpg.supplemental-metadata(2).json"]) is None,
+              "R2 M2 literal `IMG (2).jpg` must not take IMG(2).jpg's sidecar")
+        check(ml.takeout_json_for("IMG_S (1).jpg", ["IMG_S.jpg.supplemental-metadata (1).json"])
+              == "IMG_S.jpg.supplemental-metadata (1).json",
+              "R2 M2 same-spacing counter sidecar still matches")
+
+        # M4: cross-part filename match beats own-folder title fallback
+        lib4 = tmp + "/lib4"
+        os.makedirs(lib4 + "/Takeout/AlbumW")
+        os.makedirs(lib4 + "/Takeout (1)/AlbumW")
+        wbin(lib4 + "/Takeout/AlbumW/W.jpg", 104)
+        wjson(lib4 + "/Takeout/AlbumW/cut-past-recognition.json", "W.jpg", "1333333333")
+        wjson(lib4 + "/Takeout (1)/AlbumW/W.jpg.supplemental-metadata.json", "W.jpg")
+        units, _st = units_of(lib4)
+        w = next(u for u in units if u["path"].endswith("W.jpg"))
+        check((w.get("takeout") or "").endswith("Takeout (1)/AlbumW/W.jpg.supplemental-metadata.json"),
+              f"R2 M4 exact cross-part match beats local title twin (got {w.get('takeout')})")
+        taken = [s for u in units for s in u["sidecars"]]
+        check(os.path.join(lib4, "Takeout/AlbumW/cut-past-recognition.json") not in taken,
+              "R2 M4 losing local title twin stays unclaimed")
+
+        # L2 + P4: two different-byte name matches in sibling parts attach nothing
+        # and the skip is reported instead of silently dropped
+        libq = tmp + "/libq"
+        for sub in ("Takeout/AlbumQ", "Takeout (1)/AlbumQ", "Takeout (2)/AlbumQ"):
+            os.makedirs(libq + "/" + sub)
+        wbin(libq + "/Takeout/AlbumQ/Q.jpg", 105)
+        wjson(libq + "/Takeout (1)/AlbumQ/Q.jpg.supplemental-metadata.json", "Q.jpg", "1000000000")
+        wjson(libq + "/Takeout (2)/AlbumQ/Q.jpg.supplemental-metadata.json", "Q.jpg", "1222222222")
+        units, stats = units_of(libq)
+        q = next(u for u in units if u["path"].endswith("Q.jpg"))
+        check(q.get("takeout") is None and q["sidecars"] == [],
+              f"R2 P4 conflicting cross-part sidecars attach nothing (got {q.get('takeout')})")
+        check(stats.get("cross_ambiguous", 0) >= 1,
+              f"R2 L2 P4 skips are reported, not dropped (got {stats})")
+
+        # L3: byte-identical copies in every part are all claimed and travel along
+        libi = tmp + "/libi"
+        for sub in ("Takeout/AlbumI", "Takeout (1)/AlbumI", "Takeout (2)/AlbumI"):
+            os.makedirs(libi + "/" + sub)
+        wbin(libi + "/Takeout/AlbumI/ID.jpg", 106)
+        wjson(libi + "/Takeout (1)/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg")
+        wjson(libi + "/Takeout (2)/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg")
+        units, _st = units_of(libi)
+        unit = next(u for u in units if u["path"].endswith("ID.jpg"))
+        check(sorted(os.path.relpath(s, libi) for s in unit["sidecars"]) ==
+              ["Takeout (1)/AlbumI/ID.jpg.supplemental-metadata.json",
+               "Takeout (2)/AlbumI/ID.jpg.supplemental-metadata.json"],
+              f"R2 L3 identical copies all travel with the unit (got {unit['sidecars']})")
+
+        # L1: hostile sidecars never crash the scan and huge files are not parsed
+        deep = tmp + "/deep.json"
+        with open(deep, "w", encoding="utf-8") as f:
+            f.write("[" * 20000 + "]" * 20000)
+        check(ml.read_takeout_title(deep) is None,
+              "R2 L1 deeply nested JSON must not raise")
+        big = tmp + "/big.json"
+        with open(big, "w", encoding="utf-8") as f:
+            f.write('{"title": "' + "B" * (2 * 1024 * 1024) + '"}')
+        try:
+            check(ml.read_takeout_title(big) is None,
+                  "R2 L1 oversized JSON is skipped, not fully parsed")
+        except MemoryError:
+            check(False, "R2 L1 oversized JSON is skipped, not fully parsed (MemoryError)")
+
+        # L4: both counter spellings stay visible (no folded twin hides the other)
+        pre = ml.takeout_precompute(["X.jpg.supplemental-metadata (1).json",
+                                     "X.jpg.supplemental-metadata(1).json"])
+        check(sum(len(v) for v in pre[1].values()) == 2,
+              "R2 L4 folded index keeps both counter spellings")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -637,6 +1072,8 @@ def main():
     t0 = time.time()
     part1()
     part2_and_3()
+    takeout_cross_part_tests()
+    takeout_round2_tests()
     print(f"\n{CHECKS} checks, {len(FAILS)} failure(s), {len(SKIPS)} skipped fixture(s), {time.time() - t0:.0f}s")
     for what, why in SKIPS:
         print(f"  skipped: {what}: {why}")

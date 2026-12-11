@@ -237,8 +237,184 @@ def _sidecar_names(known, low, b, st):
     return out
 
 
+def _same_bytes(paths):
+    """True when every existing file in `paths` has identical SHA-256 bytes."""
+    digest = None
+    for p in paths:
+        h = hashlib.sha256()
+        try:
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        except OSError:
+            return False
+        if digest is None:
+            digest = h.hexdigest()
+        elif h.hexdigest() != digest:
+            return False
+    return digest is not None
+
+
+def claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed, precomp):
+    """A photo's .json is often in the sibling Takeout part (another `Takeout *` zip
+    extracted next to this one). Settle every still-needy unit in a fixed order so a
+    filename match always beats a sidecar-`title` fallback for the same unit:
+
+      1. cross-part NAME: units with no sidecar try the still-unclaimed jsons of
+         folders sharing their album key, by file name (one lookup per folder and
+         basename over a precomputed index, not needy x sidecars);
+      2. own-folder TITLE: the sidecar FILE name carries no usable name (cut past
+         recognition), so fall back to the sidecar `title` field, still in the
+         media's own folder. Exactly one title twin attaches (P4);
+      3. cross-part TITLE: same fallback in the sibling parts; a title claimed by
+         several units attaches to nobody (P4).
+
+    A json claimed by several units goes to the one whose full name it carries,
+    else to nobody; a unit matching several jsons takes them only when every copy
+    is byte-identical (overlapping extracts: all copies travel with the unit),
+    else nothing (P4). Every attached sidecar lands in `claimed`, so one sidecar
+    never serves two files. Returns {cross_matched, cross_ambiguous,
+    own_title_matched}: P4 skips are reported, not silently dropped."""
+    stats = {"cross_matched": 0, "cross_ambiguous": 0, "own_title_matched": 0}
+    titles = {}
+
+    def title_of(d, n):
+        if (d, n) not in titles:
+            titles[(d, n)] = ml.read_takeout_title(os.path.join(d, n))
+        return titles[(d, n)]
+
+    def attach(upath, keys):
+        u = by_path[upath]
+        for od, tj in keys:
+            u["sidecars"].append(os.path.join(od, tj))
+            claimed.add((od, tj))
+        u["takeout"] = os.path.join(*keys[0])
+
+    by_path = {u["path"]: u for u in units}
+    by_key = defaultdict(list)
+    for d, k in dir_key.items():
+        if k is not None:
+            by_key[k].append(d)
+    json_names = {d: sorted(n for n in names if n.lower().endswith(".json"))
+                  for d, names in names_by_dir.items()}
+
+    def settle_name(per_unit):
+        for upath, keys in sorted(per_unit.items()):
+            keys = sorted(set(keys))
+            if any(k in claimed for k in keys):
+                continue
+            u = by_path[upath]
+            if u.get("takeout"):
+                continue
+            if len(keys) > 1 and not _same_bytes([os.path.join(d, n) for d, n in keys]):
+                stats["cross_ambiguous"] += 1
+                continue
+            attach(upath, keys)
+            stats["cross_matched"] += 1
+
+    # phase 1: cross-part NAME matches
+    if by_key:
+        needy = sorted((u for u in units
+                        if not u.get("takeout") and dir_key.get(os.path.dirname(u["path"])) is not None),
+                       key=lambda u: os.path.normpath(u["path"]))
+        for key in sorted(by_key):
+            ods = sorted(by_key[key])
+            by_base = defaultdict(list)
+            for u in needy:
+                if dir_key.get(os.path.dirname(u["path"])) == key:
+                    by_base[os.path.basename(u["path"])].append(u["path"])
+            if not by_base:
+                continue
+            claims = defaultdict(list)  # (dir, json name) -> [unit path]
+            for od in ods:
+                skip = {n for (dd, n) in claimed if dd == od}
+                pre = precomp.get(od)
+                if pre is None:
+                    continue
+                for b in sorted(by_base):
+                    paths = [p for p in by_base[b] if os.path.dirname(p) != od]
+                    if not paths:
+                        continue
+                    tj = ml.takeout_json_for_precomputed(paths[0], pre, skip)
+                    if tj:
+                        claims[(od, tj)].extend(paths)
+            per_unit = defaultdict(list)  # unit path -> [(dir, json)]
+            for (od, tj), paths in sorted(claims.items()):
+                for upath in ml.takeout_resolve_claims({tj: sorted(set(paths))}):
+                    per_unit[upath].append((od, tj))
+                # shared claims the name-carry rule cannot settle stay without a json (P4)
+            settle_name(per_unit)
+
+    # phase 2: own-folder TITLE fallback for units still without a sidecar
+    units_by_dir = defaultdict(list)
+    for u in units:
+        if not u.get("takeout"):
+            units_by_dir[os.path.dirname(u["path"])].append(u)
+    for d in sorted(units_by_dir):
+        claims = defaultdict(list)  # json name -> [unit path]
+        for u in units_by_dir[d]:
+            b = os.path.basename(u["path"])
+            tjs = [n for n in json_names.get(d, [])
+                   if (d, n) not in claimed and ml.takeout_title_matches(b, title_of(d, n))]
+            if len(tjs) == 1:
+                claims[tjs[0]].append(u["path"])
+        for tj, paths in sorted(claims.items()):
+            if (d, tj) in claimed:
+                continue
+            paths = sorted(set(paths))
+            if len(paths) == 1 and not by_path[paths[0]].get("takeout"):
+                attach(paths[0], [(d, tj)])
+                stats["own_title_matched"] += 1
+            # several units sharing one title twin attach to nobody (P4)
+
+    # phase 3: cross-part TITLE fallback for units still without a sidecar
+    if by_key:
+        needy = sorted((u for u in units
+                        if not u.get("takeout") and dir_key.get(os.path.dirname(u["path"])) is not None),
+                       key=lambda u: os.path.normpath(u["path"]))
+        if needy:
+            needy_by_fold = defaultdict(list)
+            for u in needy:
+                needy_by_fold[ml._takeout_fold(os.path.basename(u["path"]))].append(u)
+            claims = defaultdict(list)  # (dir, json name) -> [unit path]
+            for key in sorted(by_key):
+                ods = sorted(by_key[key])
+                for od in ods:
+                    for n in json_names.get(od, []):
+                        if (od, n) in claimed:
+                            continue
+                        t = title_of(od, n)
+                        if not t:
+                            continue
+                        for u in needy_by_fold.get(ml._takeout_fold(t), []):
+                            ud = os.path.dirname(u["path"])
+                            if ud == od or dir_key.get(ud) != key:
+                                continue
+                            if u.get("takeout"):
+                                continue
+                            claims[(od, n)].append(u["path"])
+            per_unit = defaultdict(list)
+            for (od, n), paths in sorted(claims.items()):
+                paths = sorted(set(paths))
+                if (od, n) in claimed:
+                    continue
+                if len(paths) == 1:
+                    per_unit[paths[0]].append((od, n))
+                else:
+                    stats["cross_ambiguous"] += 1
+            settle_name(per_unit)
+    return stats
+
+
 def build_units(files):
     """A unit = main media + its sidecars (+ the same-stem video candidate).
+
+    Takeout .json sidecars are claimed by file name first (own folder, then sibling
+    Takeout parts sharing the album-relative path below `Takeout*/`), then by the
+    sidecar's `title` field (own folder first, then sibling parts). A filename match
+    always beats a `title` fallback for the same unit, and a claimed sidecar is never
+    reused. A json claimed by several files attaches to nobody unless it names one
+    of them (P4). Returns (units, stats) with the cross-part attach/ambiguous counts.
 
     Every same-stem video starts attached to the first still; guard_live_units
     (once durations and ContentIdentifiers are known) splits the ones that are
@@ -246,9 +422,15 @@ def build_units(files):
     by_dir = defaultdict(list)
     for root, p, size, mtime in files:
         by_dir[os.path.dirname(p)].append((root, p, size, mtime))
+    names_by_dir = {d: [os.path.basename(p) for _, p, _, _ in items]
+                    for d, items in by_dir.items()}
+    dir_key = {d: ml.takeout_album_key(d) for d in by_dir}
+    precomp = {d: ml.takeout_precompute(names) for d, names in names_by_dir.items()}
+    claimed = set()  # (dir, json basename) already attached to a unit
     units = []
-    for d, items in by_dir.items():
-        names = [os.path.basename(p) for _, p, _, _ in items]
+    for d in sorted(by_dir):
+        items = by_dir[d]
+        names = names_by_dir[d]
         media = [it for it in items if ext(it[1]) in ml.MEDIA_EXT]
         side = {os.path.basename(p): p for _, p, _, _ in items
                 if ext(p) in ml.SIDECAR_EXT or ml.nfc(os.path.basename(p)).lower().endswith(".xmp")}
@@ -261,12 +443,15 @@ def build_units(files):
         by_stem = defaultdict(list)
         for it in media:
             by_stem[ml.nfc(os.path.splitext(os.path.basename(it[1]))[0]).lower()].append(it)
-        for stem, its in by_stem.items():
+        pend = []  # (item, xmp/aae sidecars, live extras) in deterministic order
+        claims = defaultdict(list)  # json name -> [media path], name matches only
+        for stem in sorted(by_stem):
+            its = by_stem[stem]
             imgs = [i for i in its if ext(i[1]) in IMAGE_EXT]
             vids = [i for i in its if ext(i[1]) in ml.VIDEO_EXT]
             live = bool(imgs and vids)
             mains = imgs if live else its  # Live Photo: the still represents the pair
-            claimed = set()  # sidecar file: owned at most once per stem (H1/M1/M2)
+            claimed_side = set()  # xmp/aae file: owned at most once per stem (H1/M1/M2)
             for it in mains:
                 root, p, size, mtime = it
                 b = os.path.basename(p)
@@ -274,18 +459,28 @@ def build_units(files):
                 sc = []
                 for n in _sidecar_names(side, side_low, b, st):
                     nl = ml.nfc(n).lower()
-                    if nl in claimed:
+                    if nl in claimed_side:
                         continue  # another main already owns this exact file
-                    claimed.add(nl)
+                    claimed_side.add(nl)
                     sc.append(side[n])
-                tj = ml.takeout_json_for(p, names)
+                tj = ml.takeout_json_for_precomputed(p, precomp[d])
                 if tj:
-                    sc.append(os.path.join(d, tj))
+                    claims[tj].append(p)
                 extra = [v[1] for v in vids] if live and it is mains[0] else []
-                units.append({"root": root, "path": p, "size": size, "mtime": mtime,
-                              "kind": "video" if ext(p) in ml.VIDEO_EXT else "image",
-                              "sidecars": sc, "live": extra})
-    return units
+                pend.append((it, sc, extra))
+        resolved = ml.takeout_resolve_claims(claims)
+        for it, sc, extra in pend:
+            root, p, size, mtime = it
+            tj = resolved.get(p)
+            if tj:
+                sc.append(os.path.join(d, tj))
+                claimed.add((d, tj))
+            units.append({"root": root, "path": p, "size": size, "mtime": mtime,
+                          "kind": "video" if ext(p) in ml.VIDEO_EXT else "image",
+                          "sidecars": sc, "live": extra,
+                          "takeout": os.path.join(d, tj) if tj else None})
+    stats = claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed, precomp)
+    return units, stats
 
 
 def live_cid(m):
@@ -874,7 +1069,7 @@ def main():
     excl = [a["quarantine"]] if a["quarantine"] else []
     files, skipped = walk(a["roots"], a["min_age"], a["min_size"], excl)
     files = list({f[1]: f for f in files}.values())  # a reference nested in a root is walked twice
-    units = build_units(files)
+    units, tq = build_units(files)
     units.sort(key=pathkey)  # no dependence on walk order
     print(f"{len(files)} files, {len(units)} media units; reading metadata ...", file=sys.stderr)
     live_paths = list(dict.fromkeys(p for u in units for p in u["live"]))
@@ -1129,7 +1324,9 @@ def main():
              f"related (review only, never moved): {len(rel)} pair(s)",
              f"metadata hints (keeper lacks date/GPS a duplicate has): "
              f"{sum(1 for g in out_groups if g['metadata_hints'])}",
-             f"skipped: {len(skipped)} (cloud placeholders / still syncing)"]
+             f"skipped: {len(skipped)} (cloud placeholders / still syncing)",
+             f"takeout: {tq['cross_matched']} cross-part + {tq['own_title_matched']} own-folder title attached, "
+             f"{tq['cross_ambiguous']} ambiguous (P4, left unattached)"]
     open(os.path.join(out, "summary.txt"), "w").write("\n".join(lines) + "\n")
     print("\n".join(lines))
     print(f"\nplan: {out}/plan.json  report: {out}/report.html, report.csv")

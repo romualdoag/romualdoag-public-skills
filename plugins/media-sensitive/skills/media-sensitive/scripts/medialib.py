@@ -9,6 +9,7 @@ folder stays self-contained (portable Agent Skills). Keep the copies identical
 (tests/check_shared.py in the repo verifies it).
 """
 import datetime as dt
+import functools
 import json
 import os
 import re
@@ -316,43 +317,219 @@ def date_from_folder(path):
 
 
 # --------------------------------------------------------------------- Takeout
+TAKEOUT_ROOT_RE = re.compile(r"^takeout(\s*\(\d+\))?$", re.I)
+
+
+def takeout_album_key(dirpath):
+    """Album-relative key shared by sibling Takeout parts: the path below the nearest
+    real `Takeout` / `Takeout (N)` export root, so `Takeout/Google Fotos/Album` and
+    `Takeout (1)/Google Fotos/Album` share `('google fotos', 'album')`. Only an
+    exact root name counts: an album merely starting with `takeout`
+    (e.g. `Takeout pizza`) is an album, and a folder like `takeout-old` is not a
+    Takeout tree. The nearest match wins so an outer `TakeoutBackup/` ancestor
+    cannot split sibling parts. () for files directly under a root (all roots
+    share it). None outside a Takeout tree: only Takeout parts ever match across
+    folders."""
+    parts = [nfc(p).lower() for p in os.path.abspath(dirpath).split(os.sep)]
+    for i in range(len(parts) - 1, -1, -1):
+        if TAKEOUT_ROOT_RE.match(parts[i]):
+            return tuple(parts[i + 1:])
+    return None
+
+
+_TAKEOUT_COUNTER_RE = re.compile(r"^(?P<prefix>.*?)(?P<counter>\s*\(\d+\))?$")
+
+
+def _split_takeout_counter(stem):
+    """`'IMG_A (1)'` -> `('IMG_A', ' (1)')`; `'IMG_A'` -> `('IMG_A', '')`."""
+    m = _TAKEOUT_COUNTER_RE.match(stem)
+    if not m:  # unreachable: every group is optional, but keep ty happy
+        return stem, ""
+    return m.group("prefix"), (m.group("counter") or "")
+
+
+@functools.lru_cache(maxsize=65536)
+def _takeout_fold(name):
+    """NFC lower-case with the ` (1)` / `(1)` counter spellings unified: Google writes
+    both, and zips disagree on the space. Only whitespace directly before a
+    parenthesized counter `(digits)` is collapsed, so distinct names such as
+    `Trip (Paris).jpg` and `Trip(Paris).jpg` stay distinct. Cached: cross-part
+    matching folds every sidecar once per folder instead of once per needy file."""
+    return re.sub(r"\s+(\(\d+\))", r"\1", nfc(name).lower())
+
+
+def takeout_precompute(siblings):
+    """Folded index over one folder's sidecar names, built once and reused for every
+    media file in (and across parts into) that folder: `exact` maps the plain
+    lower-cased name to its file, `folded` maps the counter-spacing-unified name
+    to every file spelling it (both `(1)` twins stay visible), `stems` maps each
+    folded `.json` stem back to its folded name for the truncation search."""
+    exact = {}
+    folded = {}
+    for s in sorted(siblings):
+        if not s.lower().endswith(".json"):
+            continue
+        exact.setdefault(nfc(s).lower(), s)
+        folded.setdefault(_takeout_fold(s), []).append(s)
+    stems = {flow[:-5]: flow for flow in folded}
+    return (exact, folded, stems)
+
+
 def takeout_json_for(media_path, siblings):
     """Find the Google Takeout sidecar that belongs to THIS file (never a related one).
 
     Mirrors GooglePhotosTakeoutHelper / Neo "own sidecar" strategies:
       name.ext.supplemental-metadata.json (current exports) and name.ext.json (older)
       bracket swap   image(1).jpg -> image.jpg(1).json / image.jpg.supplemental-metadata(1).json
+      space counters image (1).jpg <-> image.jpg.supplemental-metadata (1).json (both spellings match)
       truncation     sidecar names cut at 51 chars (e.g. .supplemental-met.json, .suppl.json)
       no extension   name.json for files uploaded without one
       Pixel motion   PXL_x.MP.jpg -> PXL_x.MP.json
     Heuristic matches (-edited copies, other extension) are NOT returned: a related
-    photo's date must not be applied to this file (GPTH Neo issue #139)."""
+    photo's date must not be applied to this file (GPTH Neo issue #139).
+
+    A space counter in the MEDIA name (`IMG (2).jpg`) is usually literal (Windows),
+    not a Takeout duplicate: only the same spacing is tried, never the other one.
+    Matching is by file name; when the sidecar FILE name carries no usable name (cut
+    past recognition), use takeout_title_matches on read_takeout_title instead."""
+    return takeout_json_for_precomputed(media_path, takeout_precompute(siblings))
+
+
+def takeout_json_for_precomputed(media_path, pre, skip=()):
+    """takeout_json_for against a takeout_precompute index; `skip` holds sidecar
+    basenames already claimed elsewhere, so cross-part matching never reuses them.
+    The truncation search enumerates prefixes of each target name (plus the counter
+    twin) instead of scanning every sidecar per file: those stems are exactly the
+    sidecars that can match, so needy x sidecars stays a dict-lookup loop."""
+    exact, folded, stems = pre
+    skip = set(skip)
     base = nfc(os.path.basename(media_path))
     stem, ext = os.path.splitext(base)
-    m = re.match(r"^(.*?)(\(\d+\))$", stem)
-    counter = m.group(2) if m else ""
-    core = (m.group(1) if m else stem) + ext
-    jsons = {nfc(s).lower(): s for s in siblings if s.lower().endswith(".json")}
+    prefix, counter = _split_takeout_counter(stem)
+    core = prefix + ext
+    space_counter = bool(counter) and counter.startswith(" ")
+    if counter:
+        dm = re.search(r"\d+", counter)
+        digits = dm.group(0) if dm else ""
+        # M2: a space counter in the media name is likely literal; reaching for
+        # the other spelling attached another photo's date (round-2 fix).
+        other = "" if space_counter else " (%s)" % digits
+    else:
+        other = ""
+    # the pre-space-counter order is kept first: whenever the old matcher returned a
+    # file, the new one returns the same file (extra spellings only fire on old misses)
     wanted = [f"{core}.supplemental-metadata{counter}.json", f"{core}{counter}.json",
               f"{base}.supplemental-metadata.json", f"{base}.json", f"{stem}.json"]
     if base.lower().endswith(".mp.jpg"):
         wanted.append(base[:-4] + ".json")
     for w in wanted:
-        if w.lower() in jsons:
-            return jsons[w.lower()]
-    # truncated sidecars: "<core>.supplemental-metadata" or "<core>" cut short (<= 51 chars total)
-    for full_target in ((core + ".supplemental-metadata").lower(), core.lower()):
-        for low, orig in jsons.items():
-            st = low[:-5]
-            if counter and st.endswith(counter.lower()):
-                st = st[: -len(counter)]
-            elif counter:
+        hit = exact.get(w.lower())
+        if hit is not None and hit not in skip:
+            return hit
+    if counter and other:
+        wanted += [f"{core}.supplemental-metadata{other}.json", f"{core}{other}.json",
+                   f"{base}.supplemental-metadata{counter}.json",
+                   f"{base}.supplemental-metadata{other}.json"]
+    if not space_counter:
+        # the fold pass unifies counter spacings; a space-counter media name must
+        # not reach across to the other spelling (M2), its exact hits are above.
+        for w in wanted:
+            cands = folded.get(_takeout_fold(w))
+            if cands:
+                for c in cands:
+                    if c not in skip:
+                        return c
+    # truncated sidecars: "<stem>.supplemental-metadata" or "<stem>" cut short (<= 51 chars total)
+    # core targets strip a trailing counter spelling (dup counters); full-stem targets
+    # cover real-name parens such as `Photo (2023).jpg`, whose `(2023)` also parses as
+    # a counter but must be kept. Each target only matches stems carrying its own name
+    # prefix, and a counter media only matches stems that kept its counter, so
+    # `DUP(1).jpg` still cannot steal `DUP.jpg`'s sidecar.
+    fold_counter = _takeout_fold(counter) if counter else ""
+    targets = [(_takeout_fold(core + ".supplemental-metadata"), _takeout_fold(core) + ".", True),
+               (_takeout_fold(core), _takeout_fold(core) + ".", True),
+               (_takeout_fold(base + ".supplemental-metadata"), _takeout_fold(base) + ".", False),
+               (_takeout_fold(base), _takeout_fold(base) + ".", False)]
+    for full_target, need_prefix, strippable in targets:
+        hit = None
+        n = len(full_target)
+        for k in range(n + 1):
+            if counter and strippable:
+                # a dup counter only matches stems that kept it (as the tail):
+                # `DUP(1).jpg` cannot take `DUP.jpg`'s cut sidecar (H2).
+                cands = [full_target[:k] + fold_counter]
+            elif counter and fold_counter not in full_target[:k]:
+                # full-stem targets keep real-name parens, but a cut that lost a
+                # real dup counter belongs to the bare file, not to `(N)` (H2).
                 continue
-            # the cut must keep the whole media name, or be a long (>= 40 chars) truncated name
-            if full_target.startswith(st) and st != full_target and \
-                    (st.startswith(core.lower() + ".") or (len(st) >= 40 and len(low) >= 46)):
-                return orig
+            else:
+                cands = [full_target[:k]]
+            for st in cands:
+                flow = stems.get(st)
+                if flow is None:
+                    continue
+                # the cut must keep the whole media name, or be a long (>= 40 chars) truncated name
+                if st != full_target and \
+                        (st.startswith(need_prefix) or (len(st) >= 40 and len(flow) >= 46)):
+                    for orig in folded[flow]:
+                        if orig in skip:
+                            continue
+                        if space_counter and counter.lower() not in nfc(orig).lower():
+                            continue
+                        cand = (flow, orig)
+                        if hit is None or cand < hit:
+                            hit = cand
+        if hit is not None:
+            return hit[1]
     return None
+
+
+def takeout_resolve_claims(claims):
+    """`{json name: [media paths]}` -> `{media path: json name}`: one sidecar attaches to
+    one file. A json claimed by several files goes to the file it actually names
+    (verified by re-matching, so a `X.jpg...(1).json` sidecar goes to `X(1).jpg`,
+    never to the bare `X.jpg` whose `title` fallback also claimed it), else to
+    nobody (P4: ambiguity attaches nothing). Only name claims belong here: title
+    fallbacks are settled separately and never overrule a name match."""
+    out = {}
+    for tj, paths in claims.items():
+        if len(paths) == 1:
+            out[paths[0]] = tj
+            continue
+        own = [p for p in paths if takeout_json_for(p, [tj]) == tj]
+        if len(own) == 1:
+            out[own[0]] = tj
+    return out
+
+
+_TAKEOUT_JSON_MAX_BYTES = 1 << 20
+
+
+def read_takeout_title(json_path):
+    """The `title` field of a Takeout sidecar (the media file name it belongs to), or None
+    when the file has none or is unreadable. Never raises. Files over 1 MiB are not
+    parsed at all: real sidecars are ~1 KiB, anything bigger is not one."""
+    try:
+        if os.path.getsize(json_path) > _TAKEOUT_JSON_MAX_BYTES:
+            return None
+    except OSError:
+        return None
+    try:
+        with open(json_path, encoding="utf-8") as f:
+            data = json.load(f)
+        title = data.get("title") if isinstance(data, dict) else None
+        return title if isinstance(title, str) and title.strip() else None
+    except (OSError, ValueError, RecursionError, MemoryError):
+        return None
+
+
+def takeout_title_matches(media_basename, title):
+    """True when a sidecar `title` names exactly this media file (counter spacing
+    ` (1)` vs `(1)` unified, NFC, case-insensitive): the fallback when the sidecar FILE
+    name carries no usable name."""
+    if not title:
+        return False
+    return _takeout_fold(media_basename) == _takeout_fold(title)
 
 
 def read_takeout_time(json_path):
