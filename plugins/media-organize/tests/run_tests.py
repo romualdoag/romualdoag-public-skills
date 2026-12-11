@@ -631,36 +631,49 @@ def utc_name_tests(w):
 
 
 def z_offset_tests(w):
-    """O12: OffsetTimeOriginal "Z" = the camera clock is UTC -> converted to local, never +00:00 local.
+    """O16 (revises O12): OffsetTimeOriginal "Z" = offset +00:00 local (iOS writes it when the local
+    zone is UTC+0), never a UTC camera clock to shift with --tz. GPS UTC disagreeing with the camera
+    clock by a whole hour != 0 -> review with a "Z" reason, never silent.
     exiftool turns "Z" into "+00:00" when it print-converts, so the raw value is written with `#=`."""
     r = {}
     lib, dest = f"{w}/zlib", f"{w}/zdest"
-    jpg(f"{lib}/g/Z.jpg")  # 2021: Sao Paulo -03:00, no DST
-    exif(f"{lib}/g/Z.jpg", "-DateTimeOriginal=2021:07:01 13:00:00", "-OffsetTimeOriginal#=Z",
-         "-GPSDateStamp=2021:07:01", "-GPSTimeStamp=13:00:00")
+    jpg(f"{lib}/g/Z.jpg")  # iPhone in a UTC+0 zone: GPS UTC == camera clock (--tz Sao Paulo is -03:00)
+    exif(f"{lib}/g/Z.jpg", "-Make=Apple", "-Model=iPhone", "-DateTimeOriginal=2021:07:01 13:00:00",
+         "-OffsetTimeOriginal#=Z", "-GPSDateStamp=2021:07:01", "-GPSTimeStamp=13:00:00")
     jpg(f"{lib}/n/Z.jpg")
     exif(f"{lib}/n/Z.jpg", "-DateTimeOriginal=2021:07:02 13:00:00", "-OffsetTimeOriginal#=Z")
     jpg(f"{lib}/t/Z.jpg")
     exif(f"{lib}/t/Z.jpg", "-DateTimeOriginal=2021:07:03 13:00:00", "-CreateDate=2021:07:03 13:00:00",
          "-OffsetTimeOriginal#=Z")
     json.dump({"photoTakenTime": {"timestamp": _ts("2021-07-03 13:00:00")}}, open(f"{lib}/t/Z.jpg.json", "w"))
+    jpg(f"{lib}/x/Z.jpg")  # "Z" but GPS UTC 3 h later than the camera clock: not +00:00 local
+    exif(f"{lib}/x/Z.jpg", "-Make=Apple", "-DateTimeOriginal=2021:07:05 13:00:00", "-OffsetTimeOriginal#=Z",
+         "-GPSDateStamp=2021:07:05", "-GPSTimeStamp=16:00:00")
     jpg(f"{lib}/u/P.jpg")  # a written +00:00 is a real offset (London/Lisbon winter): kept as local
     exif(f"{lib}/u/P.jpg", "-DateTimeOriginal=2021:07:04 13:00:00", "-OffsetTimeOriginal=+00:00",
          "-GPSDateStamp=2021:07:04", "-GPSTimeStamp=13:00:00")
-    raw = sh(["exiftool", "-s3", "-n", "-OffsetTimeOriginal", f"{lib}/g/Z.jpg"]).stdout.strip()
+    raw = [sh(["exiftool", "-s3", "-n", "-OffsetTimeOriginal", f"{lib}/{k}/Z.jpg"]).stdout.strip() for k in "gx"]
     plan, _ = run_scan(lib, dest, f"{w}/zplan")
     ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
     dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row for row in csv.DictReader(open(f"{w}/zplan/review.csv"))}
 
     def ok(k, want):
         return ops.get(k) == want and dates[k]["status"] == "ok" and not dates[k]["flags"]
-    r["O12 fixture really carries OffsetTimeOriginal 'Z'"] = raw == "Z"
-    r["O12 Z + GPS: UTC camera clock -> local, ok; GPS not a 2nd vote"] = ok(
-        "g/Z.jpg", "2021/2021-07-01_100000.jpg") and next(
-        c for c in dates["g/Z.jpg"]["candidates"] if c["source"].startswith("GPS")).get("dependent") is True
-    r["O12 Z without GPS: converted with --tz, ok"] = ok("n/Z.jpg", "2021/2021-07-02_100000.jpg")
-    r["O12 Z + CreateDate + Takeout real UTC: one local time, ok"] = ok("t/Z.jpg", "2021/2021-07-03_100000.jpg")
-    r["O12 written +00:00 stays a real offset (local 13:00)"] = ok("u/P.jpg", "2021/2021-07-04_130000.jpg")
+    r["O16 fixtures really carry OffsetTimeOriginal 'Z'"] = raw == ["Z", "Z"]
+    r["O16 Z + GPS == photo time + Apple: local time unchanged, ok, no flag"] = ok(
+        "g/Z.jpg", "2021/2021-07-01_130000.jpg") and dates["g/Z.jpg"]["source"] == "EXIF DateTimeOriginal"
+    r["O16 Z without GPS: time unchanged, ok"] = ok("n/Z.jpg", "2021/2021-07-02_130000.jpg")
+    r["O16 Z + CreateDate + Takeout real UTC (+00:00): one local time, ok"] = ok(
+        "t/Z.jpg", "2021/2021-07-03_130000.jpg")
+    dx = dates["x/Z.jpg"]
+    r["O16 Z + GPS 3 h apart: review with the Z reason, best guess = camera clock"] = (
+        ops["x/Z.jpg"].startswith("_revisar/") and dx["status"] == "low-confidence"
+        and str(dx["datetime"]) == "2021-07-05 13:00:00"
+        and rev["x/Z.jpg"]["best_guess"] == "2021-07-05 13:00:00"
+        and any('"Z"' in f and "-03:00" in f for f in dx["flags"]))
+    r["O16 written +00:00 stays a real offset (local 13:00), no Z flag"] = ok(
+        "u/P.jpg", "2021/2021-07-04_130000.jpg")
     return r
 
 
