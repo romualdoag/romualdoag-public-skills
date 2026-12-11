@@ -382,6 +382,38 @@ class Videos(Tmp):
         ok, why = scan.same_video(self.u_orig, vunit(p))
         self.assertTrue(ok, why)
 
+    def test_vp9_two_generation_chain_is_same_and_bright6_keeps_margin(self):
+        # D17 decision (references/thresholds.md): VIDEO_MEAN stays 4.0, no
+        # codec-aware exception. A second VP9 generation (Takeout-of-Takeout shape)
+        # is "same" with margin, while a whole-clip +6 % brightness DIFF from the
+        # same VP9 keeps a mean margin >= 1.5x. Fail-before: with VIDEO_MEAN raised
+        # to 6 (the rejected alternative) the margin assertion fails.
+        if " libvpx-vp9 " not in subprocess.run(
+                ["ffmpeg", "-hide_banner", "-encoders"],
+                capture_output=True, text=True).stdout:
+            self.skipTest("no libvpx-vp9 encoder")
+        self.assertEqual(sl.VIDEO_MEAN, 4.0)  # D17 pins the threshold
+        g1 = self.p("vp9g1.webm")
+        ff("-i", self.orig, "-c:v", "libvpx-vp9", "-crf", "40", "-b:v", "0",
+           "-c:a", "libopus", "-b:a", "64k", g1)
+        g2 = self.p("vp9g2.webm")
+        ff("-i", g1, "-c:v", "libvpx-vp9", "-crf", "40", "-b:v", "0",
+           "-c:a", "libopus", "-b:a", "64k", g2)
+        ok, why = scan.same_video(vunit(g1), vunit(g2))
+        self.assertTrue(ok, why)
+        b6 = self.p("vp9bright6.webm")
+        ff("-i", g1, "-vf", "eq=brightness=0.06", "-c:v", "libvpx-vp9", "-crf", "20",
+           "-b:v", "0", "-c:a", "copy", b6)
+        ok, why = scan.same_video(vunit(g1), vunit(b6))
+        self.assertFalse(ok, why)
+        ug, ub = vunit(g1), vunit(b6)
+        ok, why, det = sl.verify_video_frames(g1, b6, (640, 360), (640, 360),
+                                              ug["duration"], ub["duration"],
+                                              all_points=True)
+        worst = max(c["mean"] for _, c in det)
+        self.assertGreaterEqual(worst / sl.VIDEO_MEAN, 1.5,
+                                f"DIFF mean margin {worst / sl.VIDEO_MEAN:.2f}x < 1.5x")
+
     def test_black_vs_white_is_not_same(self):
         # both near-uniform: "uninformative", yet they must not match
         a = make_video(self.p("black.mp4"), "color=c=black:size=640x360:rate=30", None, 4)

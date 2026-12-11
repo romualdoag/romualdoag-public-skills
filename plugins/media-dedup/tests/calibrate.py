@@ -14,7 +14,8 @@ minutes are skipped because a sync may still be writing them). Output never show
 names or paths of the sample ("image #k", "video #k").
 
 For each source it builds variants that MUST count as the same content (re-encodes,
-resizes, 4:2:0 JPEG, HEIC, EXIF rotation; video re-encodes, VP9/Opus, scaling, a shift
+resizes, 4:2:0 JPEG, HEIC, EXIF rotation; video re-encodes, VP9/Opus incl. a second
+VP9 generation, scaling, a shift
 of a few frames, audio re-encode and gain) and variants that must NOT (crop, B&W,
 brightness, contrast, local edits, burst neighbour, real rotation; edited middle,
 replaced/muted/overlaid/stripped audio) and prints every measurement, the verdict and,
@@ -51,7 +52,7 @@ IMG_LIMIT = ["crop_2pct", "brightness_3pct", "contrast_8pct", "small_local_edit"
 
 def expect_img(name):
     return "same" if name in IMG_SAME else "limit" if name in IMG_LIMIT else "diff"
-VID_SAME = ["h264_crf28", "vp9_opus", "half_scale", "shift_2_frames", "audio_mp3", "audio_gain_4db"]
+VID_SAME = ["h264_crf28", "vp9_opus", "vp9_gen2", "half_scale", "shift_2_frames", "audio_mp3", "audio_gain_4db"]
 VID_DIFF = ["middle_edit_1s", "edit_at_40pct", "brightness_6pct", "black_white", "audio_replaced", "audio_muted_1s", "audio_overlay_6db",
             "audio_stripped"]
 # a second soundtrack mixed 12 dB under the original: envelope-based audio comparison
@@ -326,6 +327,16 @@ def make_videos(src, w, max_s, other_audio):
     if has_encoder("libvpx-vp9"):
         ff("vp9_opus", ["-c:v", "libvpx-vp9", "-crf", "40", "-b:v", "0", "-row-mt", "1"]
            + (["-c:a", "libopus", "-b:a", "64k"] if has_a else []))
+        # D17: second VP9 generation (re-encode of the VP9 copy, Takeout-of-Takeout
+        # shape). Two independent same-master VP9 encodes are byte-identical (the
+        # encoder is deterministic), so only the chained generation is informative.
+        # Audio is copied: this variant measures video generation loss (audio
+        # re-encode is already covered by audio_mp3/audio_gain_4db; a second Opus
+        # generation would trip the audio level-deviation check instead).
+        gen2 = os.path.join(w, "vp9_gen2.webm")
+        run(["-i", v["vp9_opus"], "-c:v", "libvpx-vp9", "-crf", "40", "-b:v", "0", "-row-mt", "1"]
+            + acopy + [gen2])
+        v["vp9_gen2"] = gen2
     ff("half_scale", ["-vf", "scale=trunc(iw/4)*2:trunc(ih/4)*2", "-c:v", "libx264", "-crf", "20",
                       "-pix_fmt", "yuv420p"] + acopy)
     # starts 2 frames later (re-upload cut): content shifted, duration 0.07 s shorter
