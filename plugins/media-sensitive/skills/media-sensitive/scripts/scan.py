@@ -17,13 +17,17 @@ Usage:
   --scene-threshold X  ffmpeg scene-change threshold (default 0.3)
   --tz ZONE            time zone for UTC-based date sources (default: local; e.g. America/Sao_Paulo)
   --mock FILE          classifier scores from a JSON file (tests only; see classify.py)
-  --export-review DIR  OPT-IN agent tie-break export (S06, off by default): writes 384 px
+  --export-review DIR  OPT-IN agent tie-break export (S06, off by default): writes size px
                        UNBLURRED hit frames + review_queue.json for `review` units where the
-                       two local models disagree. Requires --tie-break-provider. The export
-                       folder is private: delete it after merging the verdicts.
+                       two local models disagree. Requires --tie-break-provider. Needs the
+                       local second opinion (with --no-second-opinion nothing can disagree,
+                       so the queue is empty). The export folder is private (the queue lists
+                       local file paths): delete it after merging the verdicts.
   --tie-break-provider NAME  remote vision provider that will see the exported frames
                        (e.g. the host agent model). Named in the per-run consent text.
-  --review-size N      longest side of exported tie-break frames (default 384)
+                       Blank/whitespace-only names are refused.
+  --review-size N      longest side of exported tie-break frames (default 384, 1..1024;
+                       smaller sources are never upscaled, output sides stay even)
 
 Interpreter: onnxruntime has no wheel for the newest Python versions, so the scan re-runs itself with
 $MEDIA_SENSITIVE_PYTHON if set, else with the skill venv created by the doctor
@@ -302,26 +306,56 @@ def frame_disagree(f, th):
     return tiers.frame_tier(f, th) == "review"
 
 
-def is_disagree_unit(unit, th):
-    """A `review` unit where the two local models disagree on at least one frame."""
+def is_disagree_unit(unit, th, second_on=True):
+    """A `review` unit where the two local models disagree on at least one frame.
+
+    Disagreement needs two opinions: with `--no-second-opinion` (or a mock
+    without second scores) only the detector ran, so nothing counts as
+    disagreeing and the unit stays local.
+    """
+    if not second_on:
+        return False
     if unit.get("tier") != "review" or not unit.get("frames"):
         return False
     return any(frame_disagree(f, th) for f in unit["frames"])
 
 
-def export_tie_break(units, th, export_dir, provider, size=384):
-    """Write 384 px hit frames + review_queue.json for disagreeing `review` units.
+def _inside(root, path):
+    """True when path equals root or lives under it.
+
+    Case-insensitive on purpose: on case-insensitive filesystems (macOS,
+    exFAT/NTFS mounts) `Export` and `export` are the same folder, so an
+    exact-case guard could let the export land inside a scanned root.
+    `root == "/"` matches every absolute path (everything is inside `/`).
+    """
+    r, p = root.casefold(), path.casefold()
+    if p == r:
+        return True
+    return p.startswith(r if r.endswith(os.sep) else r + os.sep)
+
+
+def export_tie_break(units, th, export_dir, provider, size=384, second_on=True):
+    """Write `size` px hit frames + review_queue.json for disagreeing `review` units.
 
     Only units the scan already analysed (never excluded Live/HEIC, never skipped)
     are exported. Returns the queue list. Frames that cannot be re-extracted are
-    skipped; a unit with no exportable frame is left out of the queue.
+    skipped; a unit with no exportable frame is left out of the queue (with a
+    stderr warning). Stale `frames/*.jpg` from a previous export into the same
+    directory are removed first. Without the local second opinion (`second_on`
+    false) no unit can disagree, so the queue is empty.
     """
     os.makedirs(export_dir, exist_ok=True)
     frames_dir = os.path.join(export_dir, "frames")
     os.makedirs(frames_dir, exist_ok=True)
+    for n in sorted(os.listdir(frames_dir)):
+        if n.lower().endswith(".jpg"):
+            try:
+                os.remove(os.path.join(frames_dir, n))
+            except OSError:
+                pass
     queue = []
     for u in sorted(units, key=lambda u: u["files"][0]["path"]):
-        if not is_disagree_unit(u, th):
+        if not is_disagree_unit(u, th, second_on):
             continue
         by_base = {}
         for f in u["files"]:
@@ -351,6 +385,8 @@ def export_tie_break(units, th, export_dir, provider, size=384):
                 except OSError:
                     pass
         if not exported:
+            sys.stderr.write("warning: tie-break export skipped unit %s: "
+                             "no frame could be re-extracted\n" % u["id"])
             continue
         queue.append({"id": u["id"], "tier": u["tier"], "reason": u["reason"],
                       "capture_date": u.get("capture_date"),
@@ -517,16 +553,17 @@ def main(argv=None):
             sys.exit("refusing to scan inside a Photos library: %s (export the originals first)" % r)
     out = os.path.realpath(a.out)
     for r in roots:
-        if out == r or out.startswith(r + os.sep):
+        if _inside(r, out):
             sys.exit("--out must be OUTSIDE the scanned folders (nothing is written there): %s" % out)
+    provider = (a.tie_break_provider or "").strip()
     export_dir = os.path.realpath(a.export_review) if a.export_review else None
-    if export_dir and not a.tie_break_provider:
+    if export_dir and not provider:
         sys.exit("--export-review needs --tie-break-provider (name the remote provider in the per-run consent)")
     if a.tie_break_provider and not export_dir:
         sys.exit("--tie-break-provider needs --export-review (opt-in export directory)")
     if export_dir:
         for r in roots:
-            if export_dir == r or export_dir.startswith(r + os.sep):
+            if _inside(r, export_dir):
                 sys.exit("--export-review must be OUTSIDE the scanned folders: %s" % export_dir)
         if (a.review_size or 0) <= 0 or (a.review_size or 0) > 1024:
             sys.exit("--review-size must be 1..1024")
@@ -632,19 +669,28 @@ def main(argv=None):
         shutil.rmtree(work, ignore_errors=True)
     units.sort(key=lambda u: u["files"][0]["path"])
     skipped.sort(key=lambda s: (s["path"], s["reason"]))
+    second_on = not a.no_second_opinion and (backend.name != "mock" or backend.second_on)
     settings = {"thresholds": {k: round(v, 4) for k, v in sorted(th.items())},
                 "min_age_min": a.min_age, "even_points": a.even_points, "scene_threshold": a.scene_threshold,
-                "second_opinion": not a.no_second_opinion and (backend.name != "mock" or backend.second_on),
+                "second_opinion": second_on,
                 "blur": not a.no_blur, "roots": sorted(roots), "classifier": backend.info,
                 "provisional_thresholds": True,
-                "tie_break": {"exported": bool(export_dir), "provider": a.tie_break_provider,
-                              "size": a.review_size if export_dir else None}}
+                "tie_break": {"exported": bool(export_dir), "provider": provider or None,
+                              "size": a.review_size if export_dir else None,
+                              "second_opinion": second_on if export_dir else None}}
     write_outputs(out, units, skipped, excluded, settings, a)
     if export_dir:
-        queue = export_tie_break(units, th, export_dir, a.tie_break_provider, a.review_size)
-        print("tie-break export: %d disagreeing review unit(s) -> %s (provider: %s). "
-              "Keep it private; delete it after merging the verdicts." % (
-                  len(queue), os.path.join(export_dir, "review_queue.json"), a.tie_break_provider))
+        queue = export_tie_break(units, th, export_dir, provider, a.review_size,
+                                 second_on)
+        if second_on:
+            print("tie-break export: %d disagreeing review unit(s) -> %s (provider: %s). "
+                  "Keep it private; delete it after merging the verdicts." % (
+                      len(queue), os.path.join(export_dir, "review_queue.json"), provider))
+        else:
+            print("tie-break export: skipped (no local second opinion, so no unit can "
+                  "disagree): wrote an empty queue to %s; %d review unit(s) stay local." % (
+                      os.path.join(export_dir, "review_queue.json"),
+                      sum(1 for u in units if u["tier"] == "review")))
     s = {t: sum(1 for u in units if u["tier"] == t) for t in ("sensitive", "review", "safe")}
     print("scanned %d unit(s): %d sensitive, %d review, %d safe; %d skipped; %d excluded (Live Photo/HEIC, not analysed). Report: %s" % (
         len(units), s["sensitive"], s["review"], s["safe"], len(skipped), len(excluded), os.path.join(out, "report.html")))

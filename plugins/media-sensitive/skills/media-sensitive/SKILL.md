@@ -56,17 +56,25 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
 5. **Tie-break (opt-in, only if the user asks)** - `review` units where the two local
    models disagree can get a second opinion from the host agent's model. The skill
    never calls any API: `scan.py --export-review EXPORTDIR --tie-break-provider NAME`
-   (both required, EXPORTDIR outside every scanned root) writes 384 px UNBLURRED hit
-   frames (`--review-size N`) + `review_queue.json` (schema 1, consent text, provider,
-   units) for disagreeing `review` units only. Show the user the per-run consent
-   (frames leave this machine, provider named, folder private, delete after merge;
-   if a minor is suspected: STOP, report, do not export). The host agent shows the
-   frames to the named provider and writes `agent_verdicts.json`
-   (`adult|not_adult|abstain`, confidence, model id per unit id). Then
+   (both required, EXPORTDIR outside every scanned root; blank provider names are
+   refused) writes size px UNBLURRED hit frames (`--review-size N`, default 384;
+   smaller sources are never upscaled, sides stay even) + `review_queue.json`
+   (schema 1, consent text, provider, units with local file paths) for disagreeing
+   `review` units only. It needs the local second opinion: with `--no-second-opinion`
+   nothing can disagree, so the queue is empty (single-model `review` units stay
+   local). Show the user the per-run consent (frames leave this machine, provider
+   named, folder private, delete after merge; if a minor is suspected: STOP, report,
+   do not export). The host agent shows the frames to the named provider and writes
+   `agent_verdicts.json` (`adult|not_adult|abstain`, numeric confidence 0..1,
+   model id per unit id). Then
    `python3 scripts/merge_tie_break.py EXPORTDIR/review_queue.json agent_verdicts.json [--delete-export]`
    writes `tie_break_suggestions.json` (`suggest_sensitive|suggest_safe|stays_review`;
-   `abstain` keeps `review`) and never rewrites `plan.json`: verdicts only suggest,
-   the user still decides in `review.csv`. Delete the export folder after merging.
+   `abstain` or a missing verdict keeps `review`) and never rewrites `plan.json`:
+   verdicts only suggest, the user still decides in `review.csv`. Bad verdicts
+   (unknown/duplicate/unhashable ids, bad verdict, non-numeric or out-of-range
+   confidence, empty model) are refused with exit 2. `--delete-export` removes the
+   private frames and `review_queue.json` (local paths) and keeps only the
+   suggestions. Record the suggestions, then delete the export folder.
 6. **Ask the user (always, one question at a time; never assume)**:
    - Disposition: (a) **rename** with `.nsfw` before the extension (pre-selected suggestion),
      (b) **move** to `_sensivel/YYYY/` under a destination root, (c) **quarantine** in

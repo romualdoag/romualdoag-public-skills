@@ -19,8 +19,9 @@ Rules:
 - Every verdict id must exist in the queue; unknown ids, duplicate ids,
   bad verdicts, out-of-range confidence or an empty model are refused.
 - Queue units without a verdict keep `review` (missing is not an error).
-- `--delete-export` removes the `frames/` dir after a successful merge
-  (the export is private: delete it after merging the verdicts).
+- `--delete-export` removes the `frames/` dir and `review_queue.json`
+  (private local paths) after a successful merge; only
+  `tie_break_suggestions.json` stays.
 - If you suspect sexual content involving a child: STOP, do not export,
   share or keep investigating; report to your local authorities.
 
@@ -31,6 +32,7 @@ import json
 import os
 import shutil
 import sys
+from typing import NoReturn
 
 VERDICTS = ("adult", "not_adult", "abstain")
 SUGGESTION = {"adult": "suggest_sensitive", "not_adult": "suggest_safe",
@@ -40,6 +42,12 @@ SUGGESTION = {"adult": "suggest_sensitive", "not_adult": "suggest_safe",
 def load_json(path):
     with open(path, encoding="utf-8") as fh:
         return json.load(fh)
+
+
+def refuse(msg) -> NoReturn:
+    """Refuse loudly: same message style as before, but exit 2 (see docstring)."""
+    sys.stderr.write("%s\n" % msg)
+    raise SystemExit(2)
 
 
 def main(argv=None):
@@ -53,42 +61,45 @@ def main(argv=None):
     try:
         queue = load_json(a.queue)
     except (OSError, ValueError) as exc:
-        sys.exit("cannot read review queue %s: %s" % (a.queue, exc))
+        refuse("cannot read review queue %s: %s" % (a.queue, exc))
     if not isinstance(queue, dict) or queue.get("schema") != 1 \
             or not isinstance(queue.get("units"), list):
-        sys.exit("refusing %s: not a media-sensitive-tie-break queue (schema 1)" % a.queue)
+        refuse("refusing %s: not a media-sensitive-tie-break queue (schema 1)" % a.queue)
     queued = {}
     for u in queue["units"]:
-        if not isinstance(u, dict) or not u.get("id"):
-            sys.exit("refusing %s: queue has a unit without an id" % a.queue)
+        if not isinstance(u, dict) or not isinstance(u.get("id"), str) or not u["id"]:
+            refuse("refusing %s: queue has a unit without a string id" % a.queue)
         if u["id"] in queued:
-            sys.exit("refusing %s: duplicate queue id %r" % (a.queue, u["id"]))
+            refuse("refusing %s: duplicate queue id %r" % (a.queue, u["id"]))
         queued[u["id"]] = u
 
     try:
         doc = load_json(a.verdicts)
     except (OSError, ValueError) as exc:
-        sys.exit("cannot read verdicts %s: %s" % (a.verdicts, exc))
+        refuse("cannot read verdicts %s: %s" % (a.verdicts, exc))
     verdicts = doc.get("verdicts") if isinstance(doc, dict) else None
     if not isinstance(verdicts, list):
-        sys.exit("refusing %s: need {\"verdicts\": [...]}" % a.verdicts)
+        refuse("refusing %s: need {\"verdicts\": [...]}" % a.verdicts)
     seen, suggestions = set(), []
     for v in verdicts:
         if not isinstance(v, dict):
-            sys.exit("refusing %s: every verdict must be an object" % a.verdicts)
+            refuse("refusing %s: every verdict must be an object" % a.verdicts)
         vid, verdict = v.get("id"), v.get("verdict")
         conf, model = v.get("confidence"), v.get("model")
+        if not isinstance(vid, str) or not vid:
+            refuse("refusing %s: every verdict needs a string unit id" % a.verdicts)
         if vid in seen:
-            sys.exit("refusing %s: duplicate verdict id %r" % (a.verdicts, vid))
+            refuse("refusing %s: duplicate verdict id %r" % (a.verdicts, vid))
         seen.add(vid)
         if vid not in queued:
-            sys.exit("refusing %s: unknown unit id %r (not in the review queue)" % (a.verdicts, vid))
+            refuse("refusing %s: unknown unit id %r (not in the review queue)" % (a.verdicts, vid))
         if verdict not in VERDICTS:
-            sys.exit("refusing %s: id %r needs verdict adult|not_adult|abstain" % (a.verdicts, vid))
-        if not isinstance(conf, (int, float)) or not 0.0 <= float(conf) <= 1.0:
-            sys.exit("refusing %s: id %r needs confidence 0..1" % (a.verdicts, vid))
+            refuse("refusing %s: id %r needs verdict adult|not_adult|abstain" % (a.verdicts, vid))
+        if isinstance(conf, bool) or not isinstance(conf, (int, float)) \
+                or not 0.0 <= float(conf) <= 1.0:
+            refuse("refusing %s: id %r needs confidence 0..1 (a number, not true/false)" % (a.verdicts, vid))
         if not isinstance(model, str) or not model.strip():
-            sys.exit("refusing %s: id %r needs a model id" % (a.verdicts, vid))
+            refuse("refusing %s: id %r needs a model id" % (a.verdicts, vid))
         suggestions.append({"id": vid, "suggestion": SUGGESTION[verdict],
                             "verdict": verdict, "confidence": float(conf),
                             "model": model.strip()})
@@ -107,8 +118,23 @@ def main(argv=None):
         json.dump(out, fh, indent=1, sort_keys=True, ensure_ascii=False)
         fh.write("\n")
     if a.delete_export:
-        frames_dir = os.path.join(os.path.dirname(os.path.abspath(a.queue)), "frames")
-        shutil.rmtree(frames_dir, ignore_errors=True)
+        export_root = os.path.dirname(os.path.abspath(a.queue))
+        problems = []
+        try:
+            shutil.rmtree(os.path.join(export_root, "frames"))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            problems.append("frames: %s" % exc)
+        try:
+            os.remove(os.path.abspath(a.queue))
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            problems.append("review_queue.json: %s" % exc)
+        if problems:
+            refuse("merged %d verdict(s) but could not delete the private export (%s)" %
+                   (len(verdicts), "; ".join(problems)))
     counts = {}
     for s in suggestions:
         counts[s["suggestion"]] = counts.get(s["suggestion"], 0) + 1

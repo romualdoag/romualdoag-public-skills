@@ -383,10 +383,12 @@ def tie_break_tests(work):
     img(os.path.join(lib, "s_agree.jpg"))
     img(os.path.join(lib, "e_clean.jpg"))
     vid(os.path.join(lib, "v_agree_review.mp4"), 3)
+    put(lib, "hot.heic", HEIC_BYTES)  # excluded before decode even with hot scores
     mock = write_json(os.path.join(work, "tb_mock.json"), {"files": {
         "d_dis.jpg": {"det_core": 0.8, "second": 0.1},
         "s_agree.jpg": {"det_core": 0.8, "second": 0.7},
         "e_clean.jpg": {"det_core": 0.02, "second": 0.05},
+        "hot.heic": {"det_core": 0.9, "second": 0.9},
         "v_agree_review.mp4": {"default": {"det_core": 0.01, "second": 0.01},
                                "frames": {"3": {"det_core": 0.7, "second": 0.6}}},
     }})
@@ -403,6 +405,8 @@ def tie_break_tests(work):
     check("tie-break: clean image is safe", tier_of(plan0, "e_clean.jpg") == "safe")
     check("tie-break: single weak video hit is review (agree, not disagree)",
           tier_of(plan0, "v_agree_review.mp4") == "review")
+    check("tie-break: hot HEIC is excluded before decode (never a unit)",
+          tier_of(plan0, "hot.heic") is None)
     check("tie-break: OFF by default (no review_queue.json, no export)",
           not os.path.exists(os.path.join(out0, "review_queue.json"))
           and plan0["settings"].get("tie_break", {}).get("exported") is False)
@@ -444,6 +448,9 @@ def tie_break_tests(work):
     check("tie-break: sensitive/safe/agree-review units are never queued",
           bybase.get("s_agree.jpg") not in qids and bybase.get("e_clean.jpg") not in qids
           and bybase.get("v_agree_review.mp4") not in qids)
+    check("tie-break: excluded HEIC is never queued",
+          all(os.path.basename(f) != "hot.heic"
+              for u in queue.get("units", []) for f in u["files"]))
     check("tie-break: queued units are a subset of plan review units",
           all(tier_of(plan1, os.path.basename(f)) == "review"
               for u in queue.get("units", []) for f in [u["files"][0]]))
@@ -492,16 +499,199 @@ def tie_break_tests(work):
           and tier_of(plan_of(out1), "d_dis.jpg") == "review")
     bad = write_json(os.path.join(work, "tb_bad.json"), {"verdicts": [
         {"id": qid, "verdict": "maybe", "confidence": 0.9, "model": "host-model-1"}]})
-    check("tie-break: bad verdict is refused",
-          sh([sys.executable, "-I", MERGE, qpath, bad]).returncode != 0)
+    check("tie-break: bad verdict is refused with exit 2",
+          sh([sys.executable, "-I", MERGE, qpath, bad]).returncode == 2)
     unk = write_json(os.path.join(work, "tb_unk.json"), {"verdicts": [
         {"id": "no-such-unit", "verdict": "adult", "confidence": 0.9, "model": "host-model-1"}]})
-    check("tie-break: unknown id is refused",
-          sh([sys.executable, "-I", MERGE, qpath, unk]).returncode != 0)
+    check("tie-break: unknown id is refused with exit 2",
+          sh([sys.executable, "-I", MERGE, qpath, unk]).returncode == 2)
     r = sh([sys.executable, "-I", MERGE, qpath, good, "--delete-export"])
-    check("tie-break: --delete-export removes the private frames",
+    check("tie-break: --delete-export removes private frames and queue, keeps suggestions",
           r.returncode == 0 and not os.path.isdir(os.path.join(exp, "frames"))
-          and os.path.isfile(qpath))
+          and not os.path.isfile(qpath)
+          and os.path.isfile(sugg_path))
+
+    # ---- advisor round: video end-to-end, gating, guards, merge edges ---------------
+    def fbdims(path):
+        pr = sh(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=width,height", "-of", "csv=p=0", path])
+        try:
+            return [int(x) for x in pr.stdout.strip().split(",")[:2]]
+        except (ValueError, IndexError):
+            return None
+
+    lib2 = os.path.join(work, "tb_lib2")
+    img(os.path.join(lib2, "d2_dis.jpg"))
+    vid(os.path.join(lib2, "v2_dis.mp4"), 3)
+    mock2 = write_json(os.path.join(work, "tb_mock2.json"), {"files": {
+        "d2_dis.jpg": {"det_core": 0.8, "second": 0.1},
+        "v2_dis.mp4": {"default": {"det_core": 0.8, "second": 0.1}},
+    }})
+    exp2 = os.path.join(work, "tb_export2")
+    stale = os.path.join(exp2, "frames", "stale_0.jpg")
+    img(stale)  # previous-run leftover: the next export must clear it
+    out2 = os.path.join(work, "tb_out2")
+    r = scan([lib2], out2, mock2, ["--min-age", "0", "--export-review", exp2,
+                                   "--tie-break-provider", "host-model"])
+    check("tie-break: image+video disagree export runs", r.returncode == 0, r.stderr[-300:])
+    q2 = json.load(open(os.path.join(exp2, "review_queue.json"), encoding="utf-8")) \
+        if r.returncode == 0 else {}
+    plan2 = plan_of(out2) if r.returncode == 0 else {"units": []}
+    ids2 = {}
+    for u in plan2["units"]:
+        for f in u["files"]:
+            ids2[os.path.basename(f["path"])] = u["id"]
+    check("tie-break: image and video disagree units are queued",
+          sorted(u["id"] for u in q2.get("units", [])) == sorted(ids2.values()), str(q2.get("units", [])))
+    vunit = next((u for u in q2.get("units", []) if u["id"] == ids2.get("v2_dis.mp4")), {})
+    vframes = [os.path.join(exp2, f["image"]) for f in vunit.get("frames", [])]
+    check("tie-break: video frames exported via the video seek path (1..3, non-empty)",
+          1 <= len(vframes) <= 3
+          and all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in vframes))
+    vdims = [fbdims(p) for p in vframes]
+    check("tie-break: video frames are low-res and even-sided",
+          vdims and all(d and max(d) <= 384 and d[0] % 2 == 0 and d[1] % 2 == 0 for d in vdims),
+          str(vdims))
+    check("tie-break: stale frames from a previous export are cleared",
+          not os.path.isfile(stale))
+    check("tie-break: settings record the stripped provider",
+          plan2.get("settings", {}).get("tie_break", {}).get("provider") == "host-model")
+
+    out3 = os.path.join(work, "tb_out3")
+    exp3 = os.path.join(work, "tb_export3")
+    r = scan([lib], out3, mock, ["--min-age", "0", "--export-review", exp3,
+                                 "--tie-break-provider", "host-model", "--no-second-opinion"])
+    q3 = json.load(open(os.path.join(exp3, "review_queue.json"), encoding="utf-8")) \
+        if r.returncode == 0 else None
+    check("tie-break: no second opinion -> empty queue, review stays local",
+          r.returncode == 0 and q3 is not None and q3.get("units") == []
+          and "no local second opinion" in r.stdout
+          and tier_of(plan_of(out3), "d_dis.jpg") == "review", r.stdout[-300:] + r.stderr[-300:])
+
+    for bad_size in ("0", "-1", "1025"):
+        r = scan([lib], os.path.join(work, "tb_out_sz"), mock,
+                 ["--min-age", "0", "--export-review", os.path.join(work, "tb_exp_sz"),
+                  "--tie-break-provider", "host-model", "--review-size", bad_size])
+        check("tie-break: --review-size %s is refused" % bad_size, r.returncode != 0)
+    r = scan([lib], os.path.join(work, "tb_out_ws"), mock,
+             ["--min-age", "0", "--export-review", os.path.join(work, "tb_exp_ws"),
+              "--tie-break-provider", "   "])
+    check("tie-break: whitespace-only provider is refused", r.returncode != 0)
+    link = os.path.join(work, "tb_link")
+    if not os.path.lexists(link):
+        os.symlink(lib, link)
+    r = scan([lib], os.path.join(work, "tb_out_link"), mock,
+             ["--min-age", "0", "--export-review", os.path.join(link, "inner"),
+              "--tie-break-provider", "host-model"])
+    check("tie-break: symlinked export inside a root is refused", r.returncode != 0)
+
+    exp_odd = os.path.join(work, "tb_export_odd")
+    r = scan([lib], os.path.join(work, "tb_out_odd"), mock,
+             ["--min-age", "0", "--export-review", exp_odd,
+              "--tie-break-provider", "host-model", "--review-size", "385"])
+    qodd = json.load(open(os.path.join(exp_odd, "review_queue.json"), encoding="utf-8")) \
+        if r.returncode == 0 else {}
+    if not isinstance(qodd, dict):
+        qodd = {}
+    odd = [fbdims(os.path.join(exp_odd, f["image"]))
+           for u in qodd.get("units", []) for f in u["frames"]]
+    check("tie-break: odd review size accepted, frames capped and even-sided",
+          r.returncode == 0 and odd
+          and all(d and max(d) <= 385 and d[0] % 2 == 0 and d[1] % 2 == 0 for d in odd),
+          str(odd))
+    small_src = os.path.join(work, "small_src.jpg")
+    img(small_src)  # 160x120
+    o_noscale = os.path.join(work, "small_noscale.jpg")
+    check("tie-break: small sources are never upscaled",
+          fr.export_review_frame(small_src, 0.0, False, o_noscale, 384)
+          and fbdims(o_noscale) == [160, 120], str(fbdims(o_noscale)))
+
+    hand = os.path.join(work, "tb_hand")
+    os.makedirs(os.path.join(hand, "frames"), exist_ok=True)
+    qhand = write_json(os.path.join(hand, "review_queue.json"),
+                       {"schema": 1, "tool": "t", "units": [{"id": "u1"}, {"id": "u2"}]})
+    partial = write_json(os.path.join(work, "tb_partial.json"), {"verdicts": [
+        {"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "m1"}]})
+    r = sh([sys.executable, "-I", MERGE, qhand, partial])
+    sugg = json.load(open(os.path.join(hand, "tie_break_suggestions.json"), encoding="utf-8")) \
+        if r.returncode == 0 else {}
+    smap = {s["id"]: s for s in sugg.get("suggestions", [])}
+    check("tie-break: missing verdict keeps stays_review",
+          r.returncode == 0 and smap.get("u1", {}).get("suggestion") == "suggest_sensitive"
+          and smap.get("u2", {}).get("suggestion") == "stays_review"
+          and smap.get("u2", {}).get("verdict") == "abstain"
+          and smap.get("u2", {}).get("confidence") == 0.0
+          and smap.get("u2", {}).get("model") == "none (no verdict)")
+    check("tie-break: suggestions carry schema/tool/queue/model/verdict and are id-sorted",
+          sugg.get("schema") == 1 and sugg.get("tool") == "media-sensitive-tie-break-suggestions"
+          and sugg.get("queue") == os.path.abspath(qhand)
+          and smap.get("u1", {}).get("model") == "m1"
+          and smap.get("u1", {}).get("verdict") == "adult"
+          and smap.get("u1", {}).get("confidence") == 0.9
+          and [s["id"] for s in sugg.get("suggestions", [])] == ["u1", "u2"])
+
+    bad_verdicts = {
+        "bool confidence true": [{"id": "u1", "verdict": "adult", "confidence": True, "model": "m"}],
+        "bool confidence false": [{"id": "u1", "verdict": "adult", "confidence": False, "model": "m"}],
+        "NaN confidence": [{"id": "u1", "verdict": "adult", "confidence": float("nan"), "model": "m"}],
+        "confidence above 1": [{"id": "u1", "verdict": "adult", "confidence": 1.5, "model": "m"}],
+        "negative confidence": [{"id": "u1", "verdict": "adult", "confidence": -0.1, "model": "m"}],
+        "missing confidence": [{"id": "u1", "verdict": "adult", "model": "m"}],
+        "string confidence": [{"id": "u1", "verdict": "adult", "confidence": "0.9", "model": "m"}],
+        "empty model": [{"id": "u1", "verdict": "adult", "confidence": 0.9, "model": ""}],
+        "whitespace model": [{"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "  "}],
+        "duplicate verdict ids": [{"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "m"},
+                                  {"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "m"}],
+        "unhashable verdict id": [{"id": ["u1"], "verdict": "adult", "confidence": 0.9, "model": "m"}],
+        "missing verdict id": [{"verdict": "adult", "confidence": 0.9, "model": "m"}],
+        "empty verdict id": [{"id": "", "verdict": "adult", "confidence": 0.9, "model": "m"}],
+        "non-object verdict": ["u1"],
+    }
+    for name, vlist in bad_verdicts.items():
+        p = write_json(os.path.join(work, "tb_rv.json"), {"verdicts": vlist})
+        r = sh([sys.executable, "-I", MERGE, qhand, p])
+        check("tie-break: %s refused with exit 2, no traceback" % name,
+              r.returncode == 2 and "Traceback" not in r.stderr, r.stderr[-200:])
+    bad_queues = {
+        "unit without id": {"schema": 1, "units": [{"tier": "review"}]},
+        "unhashable queue id": {"schema": 1, "units": [{"id": ["u1"]}]},
+        "empty queue id": {"schema": 1, "units": [{"id": ""}]},
+        "duplicate queue ids": {"schema": 1, "units": [{"id": "u1"}, {"id": "u1"}]},
+        "wrong schema": {"schema": 2, "units": []},
+        "units not a list": {"schema": 1, "units": {}},
+        "verdicts not a list": None,
+    }
+    for name, qdoc in bad_queues.items():
+        qf = write_json(os.path.join(work, "tb_rq.json"), qdoc if qdoc is not None else {"schema": 1, "units": []})
+        vf = write_json(os.path.join(work, "tb_rv2.json"),
+                        {"verdicts": {}} if qdoc is None
+                        else {"verdicts": [{"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "m"}]})
+        r = sh([sys.executable, "-I", MERGE, qf, vf])
+        check("tie-break: %s refused with exit 2, no traceback" % name,
+              r.returncode == 2 and "Traceback" not in r.stderr, r.stderr[-200:])
+    with open(os.path.join(work, "tb_malformed.json"), "w", encoding="utf-8") as fh:
+        fh.write("{not json")
+    r = sh([sys.executable, "-I", MERGE, qhand, os.path.join(work, "tb_malformed.json")])
+    check("tie-break: malformed verdicts JSON refused with exit 2", r.returncode == 2)
+
+    he = os.path.join(work, "tb_he")
+    os.makedirs(os.path.join(he, "frames"), exist_ok=True)
+    img(os.path.join(he, "frames", "x_0.jpg"))
+    qhe = write_json(os.path.join(he, "review_queue.json"), {"schema": 1, "units": [{"id": "u1"}]})
+    vg = write_json(os.path.join(work, "tb_vg.json"), {"verdicts": [
+        {"id": "u1", "verdict": "not_adult", "confidence": 0.8, "model": "m"}]})
+    r = sh([sys.executable, "-I", MERGE, qhe, vg, "--delete-export"])
+    check("tie-break: --delete-export removes frames+queue, keeps suggestions",
+          r.returncode == 0 and not os.path.exists(os.path.join(he, "frames"))
+          and not os.path.isfile(qhe)
+          and os.path.isfile(os.path.join(he, "tie_break_suggestions.json")))
+    he2 = os.path.join(work, "tb_he2")
+    os.makedirs(he2, exist_ok=True)  # no frames/ dir at all
+    qhe2 = write_json(os.path.join(he2, "review_queue.json"), {"schema": 1, "units": [{"id": "u1"}]})
+    r = sh([sys.executable, "-I", MERGE, qhe2, vg, "--delete-export"])
+    check("tie-break: --delete-export with no frames dir still merges",
+          r.returncode == 0 and not os.path.isfile(qhe2)
+          and os.path.isfile(os.path.join(he2, "tie_break_suggestions.json")))
 
 
 # ---- apply / undo ----------------------------------------------------------------------------

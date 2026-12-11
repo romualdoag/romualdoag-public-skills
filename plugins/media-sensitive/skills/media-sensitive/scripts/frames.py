@@ -91,7 +91,8 @@ def export_review_frame(src, t, is_video, dst_jpg, size=384):
     private and must be deleted after the verdicts are merged. Returns True on
     success. Never reads Live Photo/HEIC units (the caller excludes them first).
     """
-    vf = ("scale=w='if(gt(iw,ih),%d,-2)':h='if(gt(iw,ih),-2,%d)'" % (size, size))
+    vf = ("scale=w='min(iw,%d)':h='min(ih,%d)':force_original_aspect_ratio=decrease:"
+          "force_divisible_by=2" % (size, size))
     if is_video:
         cmd = FF + ["-ss", "%.3f" % float(t or 0.0), "-i", src,
                "-frames:v", "1", "-an", "-vf", vf, "-q:v", "4", dst_jpg]
