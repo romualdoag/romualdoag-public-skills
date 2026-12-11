@@ -78,7 +78,8 @@ CACHE_VERSION = 5  # 4: two-stage decode (exact chroma), 9 video pHash points; 5
 # A failed decode (None) is NEVER cached: a missing decoder or transient error must be
 # retried on the next run, not replayed forever.
 VERDICT_VERSION = (f"{CACHE_VERSION}:ph{sl.SAME_PHASH}:loc{sl.LOCAL_MAX}:"
-                   f"inf{sl.INFORMATIVE_STD}:au1")
+                   f"inf{sl.INFORMATIVE_STD}:au1:"
+                   f"meanD{sl.SAME_MEAN_DARK}:al1")
 FEATURE_CHUNK = 256    # feature tasks per process-pool batch (bounded memory, periodic cache commit)
 VERIFY_CHUNK = 512     # image/video verification pairs per process-pool batch
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
@@ -1193,8 +1194,13 @@ def _image_after_compare(A, B, d, c):
     decode failed). Pure function of its arguments: the worker result and the
     serial retry lead to the same verdict."""
     if c and c["same"]:
+        extra = ""
+        if c.get("dark"):
+            extra += " (dark-frame mean relaxed)"
+        if c.get("local_aligned"):
+            extra += " (local detail aligned)"
         return "same", (f"pHash {d}, tiles max {c['max_tile']} mean {c['mean']} bias {c['bias']} "
-                        f"@ {c['size']}, local detail {c['local']} @ {c['local_size']}")
+                        f"@ {c['size']}, local detail {c['local']} @ {c['local_size']}{extra}")
     if c and c["local_veto"] and c["local"] is None:
         # never measured (P8): the native-size decode failed - not proven the same
         return "related", (f"looks alike at {c['size']} (tiles max {c['max_tile']}) but local detail "
