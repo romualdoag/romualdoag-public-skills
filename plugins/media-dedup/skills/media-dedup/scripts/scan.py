@@ -63,6 +63,15 @@ SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseven
              "_duplicados", "_revisar"}
 IMAGE_EXT = ml.MEDIA_EXT - ml.VIDEO_EXT
 
+# Live-partner pairing guard (card D16; organize E1a/E1c, convert N4b): a same-stem
+# video is the still's motion part only with positive evidence - an equal Apple
+# ContentIdentifier on both sides, or (neither side carries one and) a short known
+# duration (<= LIVE_MAX_S) with exactly one still and one video sharing the stem.
+# Anything else (long or unknown duration, several stills or videos on the stem,
+# a one-sided or mismatched ID) stays a unit of its own: ambiguity attaches
+# nothing (P4), so an unrelated video is never quarantined with a still (A01).
+LIVE_MAX_S = 4.5  # s, Takeout Live/motion part ceiling (same evidence convert N4b uses)
+
 
 # ------------------------------------------------------------------ args / walk
 def parse_args(argv):
@@ -179,7 +188,11 @@ def ext(p):
 
 
 def build_units(files):
-    """A unit = main media + its sidecars (+ Live Photo video with the same stem)."""
+    """A unit = main media + its sidecars (+ the same-stem video candidate).
+
+    Every same-stem video starts attached to the first still; guard_live_units
+    (once durations and ContentIdentifiers are known) splits the ones that are
+    not Live motion parts back into units of their own."""
     by_dir = defaultdict(list)
     for root, p, size, mtime in files:
         by_dir[os.path.dirname(p)].append((root, p, size, mtime))
@@ -210,6 +223,93 @@ def build_units(files):
                               "kind": "video" if ext(p) in ml.VIDEO_EXT else "image",
                               "sidecars": sc, "live": extra})
     return units
+
+
+def live_cid(m):
+    """Apple ContentIdentifier of an exiftool row, or None."""
+    v = ml.tag(m, "ContentIdentifier", "MediaGroupUUID")
+    return str(v) if v not in (None, "") else None
+
+
+def live_video_duration(m, path):
+    """Known video duration (s) for the Live guard, 0.0 when unknown."""
+    d = media_duration(m)
+    if not d and ext(path) in ml.VIDEO_EXT:
+        d = ffprobe_duration(path)
+    return d or 0.0
+
+
+def should_attach_live(n_imgs, n_vids, still_cid, video_cid, video_dur):
+    """True only for a unique still+video pair with Live evidence: an equal Apple
+    ContentIdentifier on both sides, or (neither side carries one and) a short known
+    duration (<= LIVE_MAX_S). Anything else is ambiguous and attaches nothing."""
+    if n_imgs != 1 or n_vids != 1:
+        return False
+    if still_cid or video_cid:
+        return bool(still_cid and video_cid and still_cid == video_cid)
+    return bool(video_dur) and video_dur <= LIVE_MAX_S
+
+
+def guard_live_units(units, meta):
+    """Split same-stem videos that are not Live motion parts into units of their own.
+
+    build_units attaches every same-stem video to the first still before metadata is
+    known. Here durations and ContentIdentifiers are known, so each candidate is
+    re-checked with should_attach_live (duration + uniqueness, organize E1a/E1c):
+    a rejected video becomes a unit of its own with its own sidecars, the still
+    keeps the rest. Returns the number of splits."""
+    groups = defaultdict(list)
+    for i, u in enumerate(units):
+        groups[(os.path.dirname(u["path"]),
+                ml.nfc(os.path.splitext(os.path.basename(u["path"]))[0]).lower())].append(i)
+    dir_names = {}
+    splits = 0
+    newcomers = []
+    for u in units:
+        if not u["live"]:
+            continue
+        key = (os.path.dirname(u["path"]),
+               ml.nfc(os.path.splitext(os.path.basename(u["path"]))[0]).lower())
+        members = groups[key]
+        n_imgs = sum(1 for i in members if units[i]["kind"] == "image")
+        attached = list(u["live"])
+        n_vids = len(attached) + sum(1 for i in members if units[i]["kind"] == "video")
+        still_cid = live_cid(meta.get(os.path.abspath(u["path"]), {}))
+        keep = []
+        for v in attached:
+            vm = meta.get(os.path.abspath(v), {})
+            if should_attach_live(n_imgs, n_vids, still_cid, live_cid(vm),
+                                  live_video_duration(vm, v)):
+                keep.append(v)
+                continue
+            d = os.path.dirname(v)
+            if d not in dir_names:
+                try:
+                    dir_names[d] = set(os.listdir(d))
+                except OSError:
+                    dir_names[d] = set()
+            names = dir_names[d]
+            b = os.path.basename(v)
+            st = os.path.splitext(b)[0]
+            sc = [os.path.join(d, c) for c in
+                  (f"{st}.xmp", f"{b}.xmp", f"{st}.XMP", f"{b}.XMP", f"{st}.aae", f"{st}.AAE")
+                  if c in names]
+            tj = ml.takeout_json_for(v, names)
+            if tj:
+                sc.append(os.path.join(d, tj))
+            try:
+                st_v = os.stat(v)
+            except OSError:
+                continue  # vanished mid-scan; the plan manifest stat fails loudly below
+            newcomers.append({"root": u["root"], "path": v, "size": st_v.st_size,
+                              "mtime": st_v.st_mtime, "kind": "video",
+                              "sidecars": sc, "live": []})
+            splits += 1
+        u["live"] = keep
+    for u in newcomers:
+        describe(u, meta)
+        units.append(u)
+    return splits
 
 
 # ------------------------------------------------------------------ cache
@@ -673,9 +773,16 @@ def main():
     units = build_units(files)
     units.sort(key=pathkey)  # no dependence on walk order
     print(f"{len(files)} files, {len(units)} media units; reading metadata ...", file=sys.stderr)
-    meta = ml.exiftool_json([u["path"] for u in units])
+    live_paths = list(dict.fromkeys(p for u in units for p in u["live"]))
+    meta = ml.exiftool_json([u["path"] for u in units] + live_paths)
     for u in units:
         describe(u, meta)
+    n_split = guard_live_units(units, meta)
+    if n_split:
+        print(f"live guard: {n_split} same-stem video(s) are not motion parts "
+              f"(> {LIVE_MAX_S:g} s, unknown duration, ambiguous stem or Live ID) - "
+              f"units of their own", file=sys.stderr)
+        units.sort(key=pathkey)  # newcomers appended unsorted
     idx = {u["path"]: i for i, u in enumerate(units)}
 
     # ---- exact: byte-identical classes (SHA-256 equality is transitive, so union-find is exact here)
