@@ -101,7 +101,7 @@ loser lost (e.g. "fewer pixels 1600x1200 < 4032x3024", "re-encoded by a service/
 camera original)"). Walk the user through a sample, especially mixed-format groups (HEIC + JPEG,
 video re-encodes). The ranking is in [references/keeper.md](references/keeper.md).
 Also check `summary.txt`: `metadata hints` (the keeper lacks a date/GPS/people tags a
-duplicate has - the data is not merged; tell the user) and `skipped` files.
+duplicate has - by default the data is not merged; offer `--merge-metadata`, below) and `skipped` files.
 If the user disagrees with a keeper, scan again with the preferred folder as `--reference`.
 Do not edit `plan.json` by hand: a changed plan is refused as stale. If the user does not
 want a group moved, do not apply that plan as is: re-scan without those files/folders.
@@ -117,12 +117,22 @@ overwriting. A group is **refused whole** (nothing of it moves) when any of its 
 keeper changed since the scan; the run then exits 3 and lists them - re-scan, do not force.
 Writes `journal.jsonl` + `mapping.csv` next to the plan. Re-running is safe (idempotent).
 
+**Opt-in metadata merge:** with `--merge-metadata`, when a quarantined loser carries a
+capture date or GPS the keeper lacks, that data is copied into `<keeper>.xmp` (created or
+extended via exiftool - the media file itself is never modified) and journaled. Conflicting
+dates are never merged (reported, the group still quarantines normally), video donors only
+contribute GPS (their dates are UTC-ambiguous), and reference keepers are never touched.
+Offer it when the review shows metadata hints; without the flag nothing is written next
+to the keeper.
+
 ### 5. Undo (if asked)
 ```bash
 python3 -I scripts/undo.py PLAN_DIR/journal.jsonl [--dry-run]
 ```
 Restores each unit to its original path; refuses a unit whose quarantined file changed or
-whose original path is now occupied (listed, left untouched). Only the user deletes
+whose original path is now occupied (listed, left untouched). A merge sidecar is restored
+too: one the merge created is removed again, one it extended gets its prior tags back.
+Only the user deletes
 `_duplicados/`, and only when sure - this skill never does.
 
 ### 6. Report

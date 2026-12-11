@@ -6,16 +6,48 @@ Usage: python3 -I undo.py PLAN_DIR/journal.jsonl [--dry-run]
 Each unit (a duplicate plus its sidecars / Live Photo partner) is restored as a whole, back to its
 original path. A unit is REFUSED (left untouched, listed) when any of its files is missing from the
 quarantine, changed since apply (SHA-256 differs) or when something now occupies an original path.
-Empty quarantine folders are removed. The journal records every undo; re-running is safe.
+Empty quarantine folders are removed.
+
+`--merge-metadata` sidecars are restored too: an XMP sidecar the merge created is removed again;
+one it extended gets its prior tags back (tags that were absent are deleted). A merge whose sidecar
+changed since the merge is REFUSED and kept. The journal records every undo; re-running is safe.
 Exit codes: 0 ok, 1 some unit could not be restored, 2 usage.
 """
 import json
 import os
+import shutil
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import apply as ap  # noqa: E402
 import medialib as ml  # noqa: E402
+
+
+def undo_merge(rec, dry):
+    """Restore one xmp-merge record. Returns None on success, else the refusal reason."""
+    xmp = rec["xmp"]
+    if not os.path.exists(xmp):
+        return "missing: %s" % xmp
+    if ap.sha256(xmp) != rec["sha_after"]:
+        return "changed since merge, kept: %s" % xmp
+    if dry:
+        return None
+    if rec.get("prior_sha") is None:
+        # the merge created this sidecar: remove it again
+        os.unlink(xmp)
+        return None
+    if shutil.which("exiftool") is None:
+        return "exiftool not found for %s (run check_prereqs.sh)" % xmp
+    # the merge extended an existing sidecar: put the prior tags back
+    cmd = ["exiftool", "-overwrite_original", "-q", "-q"]
+    for xtag, value in (rec.get("prior_tags") or {}).items():
+        cmd.append("-%s=%s" % (xtag, value) if value not in (None, "") else "-%s=" % xtag)
+    cmd.append(os.path.abspath(xmp))
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0:
+        return "exiftool restore failed for %s: %s" % (xmp, (p.stderr or p.stdout).strip()[-300:])
+    return None
 
 
 def main(argv=None):
@@ -32,11 +64,32 @@ def main(argv=None):
     for r in recs:
         if r.get("action") == "apply":
             ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")
+        elif r.get("action") == "xmp-merge":
+            ml.refuse_if_photos_library(r["keeper"], r["xmp"], what="journal path")
     bad, ok_units, ok_files = [], 0, 0
     # A dry run must not touch anything: the journal is opened for append only when an
     # undo will really be recorded (fclones documents the same --dry-run contract).
     jf = open(journal, "a", encoding="utf-8") if not dry else None
     try:
+        merges = ap.merged_live(recs)
+        for keeper, rec in sorted(merges.items()):
+            why = undo_merge(rec, dry)
+            if why:
+                bad.append("merge of %s not restored - %s" % (keeper, why))
+                continue
+            if dry:
+                print("[dry-run] unmerge %s (prior %s)" % (
+                    rec["xmp"], "absent - would remove" if rec.get("prior_sha") is None
+                    else "sidecar - would restore prior tags"))
+                ok_units += 1
+                ok_files += 1
+                continue
+            assert jf is not None  # only a real undo opens the journal for append
+            jf.write(json.dumps({"action": "undo", "dst": rec["xmp"], "src": keeper,
+                                 "merge": keeper, "time": ap.now()}, ensure_ascii=False) + "\n")
+            jf.flush()
+            ok_units += 1
+            ok_files += 1
         for uid, rs in units.items():
             why = None
             for r in rs:
