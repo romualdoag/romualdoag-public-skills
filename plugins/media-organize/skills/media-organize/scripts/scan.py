@@ -238,7 +238,7 @@ def main():
             [p for info in dirs.values() for _, p in info["side"].values() if ext_of(p) == "xmp"]
     print(f"reading metadata of {len(paths)} files with exiftool ...", file=sys.stderr)
     meta = ml.exiftool_json(paths)
-    groups, side_others = ml.build_units(dirs, meta, tz)
+    groups, side_others, xstats = ml.build_units(dirs, meta, tz)
     others += side_others
     fresh_set = {p for _, p in fresh}
     root_of = {p: r for r, p in files + fresh}
@@ -418,7 +418,8 @@ def main():
             w.writerow([g["main"], d["status"], guess, gsrc, " | ".join(d["flags"]), cands,
                         d["floor_year"] or "", ""])
 
-    takeout_dirs = {g["dir"] for g in planned if g["takeouts"]}
+    takeout_dirs = {g["dir"] for g in planned if g["takeouts"]} | \
+        {d for d in dirs if ml.album_key(d) is not None}
     no_json = [p for g in planned if g["dir"] in takeout_dirs
                for p in g["members"] if p not in g["takeouts"]]
     no_json_dirs = {os.path.dirname(p) for p in no_json}
@@ -463,6 +464,18 @@ def main():
         lines.append(f"WARNING: {len(no_json)} file(s) in Google Takeout folder(s) have no .json - "
                      "extract ALL Takeout zip parts into the same folder before organising "
                      f"({len(no_json_dirs)} folder(s) affected)")
+    if any(xstats.values()):
+        lines.append("Takeout sibling parts matched by album path: "
+                     f"{xstats['xjson']} json(s), {xstats['xlive']} Live partner(s), "
+                     f"{xstats['xedit']} edited file(s) joined with the original")
+    nx_orphan = sum(1 for _, p, r in others if ext_of(p) in ("xmp", "aae")
+                    and r.startswith("orphan sidecar"))
+    nx_amb = sum(1 for _, p, r in others if ext_of(p) in ("xmp", "aae")
+                 and r.startswith("ambiguous sidecar"))
+    if nx_orphan + nx_amb:
+        lines.append(f"WARNING: {nx_orphan + nx_amb} XMP/AAE sidecar(s) with no media file "
+                     f"({nx_orphan} orphan, {nx_amb} ambiguous: naming several captures) - "
+                     "attach them by hand, see plan.json \"ignored\"")
     open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print("\n".join(lines))
     # privacy (F3): only summary.txt is safe to paste elsewhere - the plan path

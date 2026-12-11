@@ -491,7 +491,7 @@ def main(argv=None):
     except RuntimeError as exc:
         sys.stderr.write("WARNING: %s - embedded dates unavailable; only filename dates are used.\n" % exc)
         meta = {}
-    raw_units, side_others = ml.build_units(dirs, meta, tz, no_read=noread)
+    raw_units, side_others, _ = ml.build_units(dirs, meta, tz, no_read=noread)
     for g in sorted(raw_units, key=lambda g: g["main"]):
         g = {"dir": g["dir"], "root": g["root"], "members": g["members"] + g["edited"],
              "sidecars": g["sidecars"], "takeout": g["takeout"], "takeouts": g["takeouts"]}

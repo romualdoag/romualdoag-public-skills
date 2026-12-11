@@ -1072,6 +1072,142 @@ def o08_summary_tests(w):
     return r
 
 
+def takeout_parts_tests(w):
+    """O02: real Takeout exports split across `Takeout *` part folders.
+    JSON / Live partner found in the OTHER part by album-relative path
+    (`Takeout */<service>/<album>/`), or a summary warning with counts;
+    `-edited/-editado/-editada` copies suggest the original's date only; album
+    `metadados.json` is not an orphan sidecar; XMP without media is warned;
+    summary WARNING lines never print real filenames; locale (pt-BR/en Moments)
+    folder names are only weak evidence."""
+    r = {}
+    lib, dest = f"{w}/tklib", f"{w}/tkdest"
+    A = f"{lib}/parts/Takeout/Google Fotos/AlbumA"
+    B = f"{lib}/parts/Takeout (1)/Google Fotos/AlbumA"
+    C = f"{lib}/parts/Takeout/Google Fotos/AlbumB"
+    D = f"{lib}/parts/Takeout (2)/Google Fotos/AlbumB"
+    E = f"{lib}/parts/Takeout/Google Fotos/AlbumC"
+    F = f"{lib}/parts/Takeout (1)/Google Fotos/AlbumC"
+    for d in (A, B, C, D, E, F):
+        os.makedirs(d, exist_ok=True)
+    # media in one part, its Takeout json in the sibling part (wall clock as UTC)
+    jpg(f"{A}/IMG_A.jpg")
+    exif(f"{A}/IMG_A.jpg", "-DateTimeOriginal=2020:01:02 03:04:05")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-01-02 03:04:05")}},
+              open(f"{B}/IMG_A.jpg.json", "w"))
+    open(f"{A}/metadados.json", "w").write('{"title": "AlbumA"}')
+    open(f"{C}/metadata.json", "w").write('{"title": "AlbumB"}')
+    xmp_sidecar(f"{B}/stray.xmp", "2020-01-01T00:00:00-03:00")  # names no media file
+    jpg(f"{A}/lonely.jpg")
+    exif(f"{A}/lonely.jpg", "-DateTimeOriginal=2019:02:02 02:02:02")
+    # Live Photo split across parts: still here, short motion part there
+    jpg(f"{C}/IMG_B.jpg")
+    exif(f"{C}/IMG_B.jpg", "-DateTimeOriginal=2021:06:06 06:06:06")
+    vid(f"{D}/IMG_B.mp4")
+    # edited copy in the sibling part: joins the original, dated by the original only
+    jpg(f"{E}/IMG_C.jpg")
+    exif(f"{E}/IMG_C.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    jpg(f"{F}/IMG_C-edited.jpg", "yellow")
+    exif(f"{F}/IMG_C-edited.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    jpg(f"{E}/IMG_D.jpg")
+    exif(f"{E}/IMG_D.jpg", "-DateTimeOriginal=2022:07:07 07:07:07")
+    jpg(f"{F}/IMG_D-editado.jpg", "yellow")
+    exif(f"{F}/IMG_D-editado.jpg", "-DateTimeOriginal=2022:07:07 07:07:07")
+    # space counter: `-editada (1)` is the edited copy of an `X (1)` original
+    S = f"{lib}/same"
+    jpg(f"{S}/IMG_E (1).jpg")
+    exif(f"{S}/IMG_E (1).jpg", "-DateTimeOriginal=2022:08:08 08:08:08")
+    jpg(f"{S}/IMG_E-editada (1).jpg", "yellow")
+    exif(f"{S}/IMG_E-editada (1).jpg", "-DateTimeOriginal=2022:08:08 08:08:08")
+    # locale folder names: pt-BR and en Moments styles
+    jpg(f"{lib}/loc/Viagem Lisboa, 3 de junho de 2015/F.jpg")
+    exif(f"{lib}/loc/Viagem Lisboa, 3 de junho de 2015/F.jpg",
+         "-DateTimeOriginal=2020:06:06 06:06:06")
+    jpg(f"{lib}/loc2/May 9, 2013/G.jpg")
+
+    plan, out = run_scan(lib, dest, f"{w}/tkplan")
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+         for o in plan["operations"]}
+    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", []))
+             for g in plan["groups"]]
+    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+    groups = {os.path.relpath(g["main"], lib): g for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row
+           for row in csv.DictReader(open(f"{w}/tkplan/review.csv"))}
+    warns = [ln for ln in out.splitlines() if ln.startswith("WARNING")]
+    names = ("IMG_A.jpg", "IMG_A.jpg.json", "metadados.json", "metadata.json", "stray.xmp",
+             "lonely.jpg", "IMG_B.jpg", "IMG_B.mp4", "IMG_C-edited.jpg",
+             "IMG_D-editado.jpg", "IMG_E-editada (1).jpg")
+
+    def unit_of(rel):
+        return next((u for u in units if rel in u), None)
+
+    def same_base(a, b):
+        return os.path.splitext(m.get(a, ""))[0] == os.path.splitext(m.get(b, ""))[0] != ""
+
+    gA = groups.get("parts/Takeout/Google Fotos/AlbumA/IMG_A.jpg", {})
+    r["O02 json in the sibling part is matched by album path"] = (
+        "Takeout (1)" in (gA.get("takeout") or "")
+        and m.get("parts/Takeout (1)/Google Fotos/AlbumA/IMG_A.jpg.json")
+        == "2020/2020-01-02_030405.jpg.json"
+        and m.get("parts/Takeout/Google Fotos/AlbumA/IMG_A.jpg")
+        == "2020/2020-01-02_030405.jpg")
+    r["O02 Live partner in the sibling part -> 1 unit, same final name"] = (
+        unit_of("parts/Takeout/Google Fotos/AlbumB/IMG_B.jpg")
+        == unit_of("parts/Takeout (2)/Google Fotos/AlbumB/IMG_B.mp4")
+        and same_base("parts/Takeout/Google Fotos/AlbumB/IMG_B.jpg",
+                      "parts/Takeout (2)/Google Fotos/AlbumB/IMG_B.mp4"))
+    gC = groups.get("parts/Takeout/Google Fotos/AlbumC/IMG_C.jpg", {})
+    r["O02 -edited copy in the sibling part joins, dated by the original only"] = (
+        unit_of("parts/Takeout (1)/Google Fotos/AlbumC/IMG_C-edited.jpg")
+        == sorted(["parts/Takeout/Google Fotos/AlbumC/IMG_C.jpg",
+                   "parts/Takeout (1)/Google Fotos/AlbumC/IMG_C-edited.jpg"])
+        and m.get("parts/Takeout (1)/Google Fotos/AlbumC/IMG_C-edited.jpg")
+        == "2021/2021-05-05_050505_edit.jpg"
+        and str(gC.get("date", {}).get("datetime")) == "2021-05-05 05:05:05")
+    gD = groups.get("parts/Takeout/Google Fotos/AlbumC/IMG_D.jpg", {})
+    r["O02 -editado copy in the sibling part joins, dated by the original only"] = (
+        unit_of("parts/Takeout (1)/Google Fotos/AlbumC/IMG_D-editado.jpg")
+        == sorted(["parts/Takeout/Google Fotos/AlbumC/IMG_D.jpg",
+                   "parts/Takeout (1)/Google Fotos/AlbumC/IMG_D-editado.jpg"])
+        and m.get("parts/Takeout (1)/Google Fotos/AlbumC/IMG_D-editado.jpg")
+        == "2022/2022-07-07_070707_edit.jpg"
+        and str(gD.get("date", {}).get("datetime")) == "2022-07-07 07:07:07")
+    r["O02 -editada (1) copy (space counter) joins its (1) original"] = (
+        unit_of("same/IMG_E-editada (1).jpg")
+        == sorted(["same/IMG_E (1).jpg", "same/IMG_E-editada (1).jpg"])
+        and m.get("same/IMG_E-editada (1).jpg") == "2022/2022-08-08_080808_edit.jpg")
+    r["O02 album metadados.json is not an orphan sidecar"] = (
+        "album metadata" in ign.get("parts/Takeout/Google Fotos/AlbumA/metadados.json", "")
+        and "orphan sidecar" not in ign.get("parts/Takeout/Google Fotos/AlbumA/metadados.json", "")
+        and "album metadata" in ign.get("parts/Takeout/Google Fotos/AlbumB/metadata.json", ""))
+    r["O02 XMP without media is warned (counts), file stays in ignored"] = (
+        "orphan sidecar" in ign.get("parts/Takeout (1)/Google Fotos/AlbumA/stray.xmp", "")
+        and any("XMP/AAE" in ln for ln in warns)
+        and not any("stray.xmp" in ln for ln in warns))
+    r["O02 missing json warns with counts (L12 text kept)"] = (
+        "extract ALL Takeout zip parts" in out
+        and m.get("parts/Takeout/Google Fotos/AlbumA/lonely.jpg")
+        == "2019/2019-02-02_020202.jpg")
+    r["O02 WARNING lines never print real filenames"] = (
+        bool(warns) and not any("(e.g." in ln for ln in warns)
+        and not any(nm in ln for ln in warns for nm in names))
+    r["O02 sibling-part matches are counted in the summary"] = (
+        "Takeout sibling parts matched by album path: 1 json(s), 1 Live partner(s), "
+        "2 edited file(s) joined with the original" in out)
+    dF = groups.get("loc/Viagem Lisboa, 3 de junho de 2015/F.jpg", {}).get("date", {})
+    r["O02 locale folder never overrides real evidence (pt-BR Moments)"] = (
+        m.get("loc/Viagem Lisboa, 3 de junho de 2015/F.jpg") == "2020/2020-06-06_060606.jpg"
+        and dF.get("source") == "EXIF DateTimeOriginal"
+        and not any("folder" in f for f in dF.get("flags", [])))
+    dG = groups.get("loc2/May 9, 2013/G.jpg", {}).get("date", {})
+    r["O02 locale folder is only weak evidence (en Moments, date-only)"] = (
+        m.get("loc2/May 9, 2013/G.jpg") == "_revisar/G.jpg"
+        and dG.get("source") == "folder name" and dG.get("status") == "low-confidence"
+        and rev.get("loc2/May 9, 2013/G.jpg", {}).get("best_guess") == "2013-05-09 00:00:00")
+    return r
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
@@ -1295,6 +1431,7 @@ def main():
     loops.update(x05_tag_tests())
     loops.update(o08_unit_tests())
     loops.update(o08_summary_tests(w))
+    loops.update(takeout_parts_tests(w))
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
