@@ -266,9 +266,10 @@ def tag(meta, *names, groups=None, kind=None):
     file gives the same value on exiftool 13.25 and 13.6x. Names that already
     carry a group ("ExifIFD:DateTimeOriginal") are exact lookups, tried first in
     argument order. A bare name without `groups` resolves through TAG_GROUPS[name]
-    (explicit order), not exiftool's row order: on the real files checked so far
-    this returns the same value as the old row scan, but the order is now pinned
-    down instead of version-dependent.
+    (explicit order), not exiftool's row order: where the old row scan depended
+    on the exiftool version, this order is pinned - and it intentionally differs
+    from the old scan on stale EXIF dimensions (File wins) and S/W GPS
+    (signed Composite wins).
 
     kind=None returns the raw value; "str"/"num"/"duration" (seconds, float) /
     "datetime" (a parse_dt() tuple) return the parsed value, skipping values that

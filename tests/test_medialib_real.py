@@ -3,16 +3,19 @@
 
 Two parts (Python 3.9+ standard library only, synthetic files only):
 
-  A. fixture rows (no tools needed): a decoded/File dimension beats a stale EXIF
-     one, a signed Composite GPS value beats the unsigned GPS one, bare CreateDate
-     prefers Keys over QuickTime, Software resolves deterministically, Duration
-     prefers Info over Matroska over QuickTime over Track*, Matroska dimensions
-     and GPS zero resolve. These fail on the pre-X07 medialib because of
-     BEHAVIOUR (checked with a sabotage run: the same assertions against
-     `git show origin/main:shared/medialib.py`).
+  A. fixture rows (no tools needed): a decoded/File dimension beats a stale
+     EXIF/ExifIFD/IFD0/PNG one, a signed Composite GPS value beats the unsigned
+     GPS one (float and kind='num'; bare GPS used when Composite is absent),
+     bare CreateDate prefers Keys over QuickTime over ItemList over ExifIFD
+     over EXIF, Software prefers EXIF over ExifIFD over IFD0 over QuickTime
+     over Keys over File, Duration prefers Info over Matroska over QuickTime
+     over Track*, Matroska dimensions and GPS zero resolve. These fail on the
+     pre-X07 medialib because of BEHAVIOUR (checked with a sabotage run: the
+     same assertions against `git show origin/main:shared/medialib.py`).
 
   B. real tools (ffmpeg + ffprobe + exiftool; the whole part is SKIPPED when any
-     of them is missing): generates an MKV, an MP4 and a MOV plus JPEGs with and
+     of them is missing): generates an MKV, an MP4 and a MOV (builtin mpeg4
+     encoder, so LGPL-only ffmpeg builds without libx264 work too) plus JPEGs
      without EXIF size, reads them with ml.exiftool_json, and asserts that
      tag(..., kind='duration') matches ffprobe's format=duration (tolerance
      0.05 s, about one frame) and that tag() dimensions match the decoded size.
@@ -41,7 +44,7 @@ DUR_TOL = 0.05  # seconds (~1 frame at 30 fps); review asked for <= 0.05 vs ffpr
 TOOLS = ("ffmpeg", "ffprobe", "exiftool")
 
 
-def _have_tools():
+def _missing_tools():
     return [t for t in TOOLS if not shutil.which(t)]
 
 
@@ -56,13 +59,14 @@ def _row(rows, path):
 
 def fixture_checks(fail):
     """Part A: preferences that fail on the pre-X07 group order (behaviour)."""
-    stale = {"IFD0:ImageWidth": 999, "IFD0:ImageHeight": 999,
-             "File:ImageWidth": 640, "File:ImageHeight": 480}
-    _check(fail, "X07 fixture: decoded File size beats stale EXIF size",
-           ml.tag(stale, "ImageWidth", kind="num") == 640
-           and ml.tag(stale, "ImageHeight", kind="num") == 480
-           and ml.tag(stale, "ImageWidth") == 640,
-           repr(ml.tag(stale, "ImageWidth")))
+    for _grp in ("IFD0", "ExifIFD", "EXIF", "PNG"):
+        _stale = {_grp + ":ImageWidth": 999, _grp + ":ImageHeight": 999,
+                  "File:ImageWidth": 640, "File:ImageHeight": 480}
+        _check(fail, "X07 fixture: decoded File size beats stale %s size" % _grp,
+               ml.tag(_stale, "ImageWidth", kind="num") == 640
+               and ml.tag(_stale, "ImageHeight", kind="num") == 480
+               and ml.tag(_stale, "ImageWidth") == 640,
+               repr(ml.tag(_stale, "ImageWidth")))
     vid = {"Track1:ImageWidth": 320, "Track1:ImageHeight": 240}
     _check(fail, "X07 fixture: video dimensions resolve via Track*",
            ml.tag(vid, "ImageWidth", kind="num") == 320
@@ -78,6 +82,22 @@ def fixture_checks(fail):
     _check(fail, "X07 fixture: Duration prefers Info over Matroska over QuickTime over Track*",
            ml.tag(dur, "Duration", kind="duration") == 4,
            repr(ml.tag(dur, "Duration")))
+    _check(fail, "X07 fixture: Duration prefers Matroska over QuickTime",
+           ml.tag({"QuickTime:Duration": 2,
+                   "Matroska:Duration": "00:00:03.021000000"},
+                  "Duration", kind="duration") is not None
+           and abs(ml.tag({"QuickTime:Duration": 2,
+                           "Matroska:Duration": "00:00:03.021000000"},
+                          "Duration", kind="duration") - 3.021) < 0.001,
+           repr(ml.tag({"QuickTime:Duration": 2,
+                        "Matroska:Duration": "00:00:03.021000000"}, "Duration")))
+    _check(fail, "X07 fixture: Duration prefers QuickTime over Track*",
+           ml.tag({"Track1:Duration": 1, "QuickTime:Duration": 2},
+                  "Duration", kind="duration") == 2
+           and ml.tag({"Track2:Duration": 1, "QuickTime:Duration": 2},
+                      "Duration", kind="duration") == 2,
+           repr(ml.tag({"Track1:Duration": 1,
+                        "QuickTime:Duration": 2}, "Duration")))
     old = {"Matroska:Duration": "00:00:08.021000000"}
     parsed = ml.tag(old, "Duration", kind="duration")
     _check(fail, "X07 fixture: 13.25 text-only Matroska duration parses",
@@ -88,7 +108,9 @@ def fixture_checks(fail):
              "Composite:GPSLatitude": -10, "Composite:GPSLongitude": -20}
     _check(fail, "X07 fixture: signed Composite GPS beats unsigned GPS",
            float(ml.tag(south, "GPSLatitude")) == -10
-           and float(ml.tag(south, "GPSLongitude")) == -20,
+           and float(ml.tag(south, "GPSLongitude")) == -20
+           and ml.tag(south, "GPSLatitude", kind="num") == -10
+           and ml.tag(south, "GPSLongitude", kind="num") == -20,
            repr(ml.tag(south, "GPSLatitude")))
     north = {"GPS:GPSLatitude": 10, "GPS:GPSLatitudeRef": "N",
              "Composite:GPSLatitude": 10}
@@ -101,6 +123,14 @@ def fixture_checks(fail):
            ml.tag(zero, "GPSLatitude", kind="num") == 0
            and ml.tag(zero, "GPSLongitude", kind="num") == 0,
            repr(ml.tag(zero, "GPSLatitude")))
+    _check(fail, "X07 fixture: GPS value used when Composite is absent",
+           ml.tag({"GPS:GPSLatitude": 10, "GPS:GPSLatitudeRef": "S"},
+                  "GPSLatitude") == 10
+           and ml.tag({"GPS:GPSLatitude": 10, "GPS:GPSLatitudeRef": "S"},
+                      "GPSLatitude", kind="num") == 10
+           and ml.tag({"GPS:GPSLongitude": 20, "GPS:GPSLongitudeRef": "W"},
+                      "GPSLongitude", kind="num") == 20,
+           repr(ml.tag({"GPS:GPSLatitude": 10}, "GPSLatitude")))
     dates = {"QuickTime:CreateDate": "2020:01:01 00:00:00",
              "Keys:CreateDate": "2021:07:01 10:00:00+02:00"}
     _check(fail, "X07 fixture: bare CreateDate prefers Keys over QuickTime",
@@ -108,11 +138,41 @@ def fixture_checks(fail):
            and ml.tag(dates, "CreateDate", kind="datetime")[0].isoformat(sep=" ")
            == "2021-07-01 10:00:00",
            repr(ml.tag(dates, "CreateDate")))
+    _check(fail, "X07 fixture: CreateDate prefers QuickTime over ItemList over ExifIFD over EXIF",
+           ml.tag({"QuickTime:CreateDate": "2020:01:01 00:00:00",
+                   "ItemList:CreateDate": "2021:06:01 00:00:00"},
+                  "CreateDate") == "2020:01:01 00:00:00"
+           and ml.tag({"ItemList:CreateDate": "2021:06:01 00:00:00",
+                       "ExifIFD:CreateDate": "2021:01:01 00:00:00"},
+                      "CreateDate") == "2021:06:01 00:00:00"
+           and ml.tag({"ExifIFD:CreateDate": "2021:01:01 00:00:00",
+                       "EXIF:CreateDate": "2020:06:01 00:00:00"},
+                      "CreateDate") == "2021:01:01 00:00:00",
+           repr(ml.tag({"ItemList:CreateDate": "2021:06:01 00:00:00",
+                        "ExifIFD:CreateDate": "2021:01:01 00:00:00"}, "CreateDate")))
     soft = {"File:Software": "file-soft", "Keys:Software": "keys-soft",
             "IFD0:Software": "ifd0-soft"}
     _check(fail, "X07 fixture: Software resolves deterministically (IFD0 first)",
            ml.tag(soft, "Software") == "ifd0-soft",
            repr(ml.tag(soft, "Software")))
+    _check(fail, "X07 fixture: Software prefers EXIF over ExifIFD over IFD0",
+           ml.tag({"EXIF:Software": "exif-soft",
+                   "ExifIFD:Software": "exififd-soft",
+                   "IFD0:Software": "ifd0-soft"}, "Software") == "exif-soft"
+           and ml.tag({"ExifIFD:Software": "exififd-soft",
+                       "IFD0:Software": "ifd0-soft"},
+                      "Software") == "exififd-soft",
+           repr(ml.tag({"EXIF:Software": "exif-soft",
+                        "ExifIFD:Software": "exififd-soft"}, "Software")))
+    _check(fail, "X07 fixture: Software prefers QuickTime over Keys over File",
+           ml.tag({"QuickTime:Software": "qt-soft",
+                   "Keys:Software": "keys-soft",
+                   "File:Software": "file-soft"}, "Software") == "qt-soft"
+           and ml.tag({"Keys:Software": "keys-soft",
+                       "File:Software": "file-soft"},
+                      "Software") == "keys-soft",
+           repr(ml.tag({"Keys:Software": "keys-soft",
+                        "File:Software": "file-soft"}, "Software")))
 
 
 def _run(cmd, fail, name):
@@ -133,7 +193,7 @@ def _make_clip(path, size, fail):
     cmd = ["ffmpeg", "-y", "-v", "error",
            "-f", "lavfi", "-i", "testsrc=size=%dx%d:rate=30:duration=2" % (w, h),
            "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
-           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+           "-c:v", "mpeg4", "-pix_fmt", "yuv420p", "-c:a", "aac",
            "-shortest", path]
     return _run(cmd, fail, "X07 real: generate %s" % os.path.basename(path)) is not None
 
@@ -162,6 +222,11 @@ def real_checks(fail, tmp):
     if _run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
              "-i", "testsrc=size=640x480:rate=1:duration=1",
              "-frames:v", "1", still], fail, "X07 real: generate still.jpg") is None:
+        return
+    still_png = os.path.join(tmp, "still.png")
+    if _run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc=size=640x480:rate=1:duration=1",
+             "-frames:v", "1", still_png], fail, "X07 real: generate still.png") is None:
         return
     stale = os.path.join(tmp, "stale.jpg")
     shutil.copyfile(still, stale)
@@ -209,7 +274,7 @@ def real_checks(fail, tmp):
             "X07 real: write Rotation") is None:
         return
 
-    paths = [os.path.join(tmp, n) for n in list(clips) + ["still.jpg", "stale.jpg",
+    paths = [os.path.join(tmp, n) for n in list(clips) + ["still.jpg", "still.png", "stale.jpg",
                                                           "gps.jpg", "gpsNE.jpg", "gps0.jpg",
                                                           "date.jpg", "soft.jpg",
                                                           "cdate.mp4", "rot.mp4"]]
@@ -241,6 +306,11 @@ def real_checks(fail, tmp):
            ml.tag(rs, "ImageWidth", kind="num") == 640
            and ml.tag(rs, "ImageHeight", kind="num") == 480,
            "got %r x %r" % (ml.tag(rs, "ImageWidth"), ml.tag(rs, "ImageHeight")))
+    rp = _row(rows, still_png)
+    _check(fail, "X07 real: PNG without EXIF size reads decoded size",
+           ml.tag(rp, "ImageWidth", kind="num") == 640
+           and ml.tag(rp, "ImageHeight", kind="num") == 480,
+           "got %r x %r" % (ml.tag(rp, "ImageWidth"), ml.tag(rp, "ImageHeight")))
     rst = _row(rows, stale)
     _check(fail, "X07 real: stale EXIF 999 loses to decoded size",
            ml.tag(rst, "ImageWidth") == 640
@@ -254,6 +324,11 @@ def real_checks(fail, tmp):
         lat, lon = None, None
     _check(fail, "X07 real: signed GPS (S/W negative) wins",
            lat == -10 and lon == -20, "got %r, %r" % (lat, lon))
+    _check(fail, "X07 real: signed GPS (S/W negative) wins via kind=num",
+           ml.tag(rg, "GPSLatitude", kind="num") == -10
+           and ml.tag(rg, "GPSLongitude", kind="num") == -20,
+           "got %r, %r" % (ml.tag(rg, "GPSLatitude", kind="num"),
+                           ml.tag(rg, "GPSLongitude", kind="num")))
     rg2 = _row(rows, gpsne)
     try:
         nlat, nlon = float(ml.tag(rg2, "GPSLatitude")), float(ml.tag(rg2, "GPSLongitude"))
@@ -298,7 +373,7 @@ def run_all():
     """Return [failure messages] (empty = pass). Real-tool part skips cleanly."""
     failures = []
     fixture_checks(failures.append)
-    missing = _have_tools()
+    missing = _missing_tools()
     if missing:
         print("test_medialib_real: SKIP real exiftool checks (missing: %s)"
               % ", ".join(missing))
