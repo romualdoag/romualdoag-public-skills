@@ -31,6 +31,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
@@ -132,6 +133,10 @@ def decode_timed(path, w, h, t, pix="rgb24"):
 # hashing and verification, so the user reviews the picture that was compared.
 THUMB_WIDTH = 240     # default thumbnail width; height follows the displayed aspect
 THUMB_JPEG_Q = "2"    # mjpeg quality of report thumbnails (detail: mean ~0.75, max ~21)
+# Bump when the thumbnail pipeline changes (decode flags, scaling, encoder):
+# scan.py hashes this into the thumbnail filename so a re-scan never reuses a
+# thumbnail made by an older pipeline (stale-cache review of another picture).
+THUMB_VERSION = "2"
 
 
 def native_size(path, t=None):
@@ -139,8 +144,10 @@ def native_size(path, t=None):
 
     Decodes one frame at native size to PNG with the stage-1 flags and NO -vf, so
     EXIF orientation, tiled HEIC grids and display-matrix rotation are applied by
-    the decoder exactly as in the verify pipeline. Only the PNG header is parsed;
-    pixels are discarded. ffprobe cannot do this: it reports coded dimensions and
+    the decoder exactly as in the verify pipeline. Only the first 33 bytes (the
+    PNG header carrying width/height) are read; the encoder is then stopped
+    instead of piping - and holding in memory - a whole native-size PNG for 24
+    bytes of dimensions. ffprobe cannot do this: it reports coded dimensions and
     exposes neither EXIF orientation nor the rotation side data on every build."""
     cmd = [FFMPEG, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "error", "-threads", "1"]
     if t is not None:
@@ -148,16 +155,32 @@ def native_size(path, t=None):
     cmd += ["-i", path, "-frames:v", "1", "-an", "-sws_flags", SWS_CONVERT,
             "-pix_fmt", "rgb24", "-c:v", "png", "-f", "image2pipe", "-"]
     try:
-        p = subprocess.run(cmd, capture_output=True, timeout=600)
-    except (OSError, subprocess.TimeoutExpired):
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
         return None
-    if p.returncode != 0:
-        return None
-    out = p.stdout
+    stop = threading.Timer(600, p.kill)
+    try:
+        stop.start()
+        assert p.stdout is not None  # stdout=PIPE above
+        try:
+            head = p.stdout.read(33)
+        except OSError:
+            head = b""
+    finally:
+        try:
+            p.stdout.close()
+        except OSError:
+            pass
+        try:
+            p.kill()
+        except OSError:
+            pass
+        p.wait()
+        stop.cancel()
     # PNG signature (8) + IHDR chunk: length (4) + "IHDR" (4) + width/height (4 BE each)
-    if len(out) < 33 or out[:8] != b"\x89PNG\r\n\x1a\n" or out[12:16] != b"IHDR":
+    if len(head) < 33 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
         return None
-    w, h = struct.unpack(">II", out[16:24])
+    w, h = struct.unpack(">II", head[16:24])
     return (w, h) if w > 0 and h > 0 else None
 
 

@@ -345,10 +345,12 @@ class ThumbParity(Tmp):
 
     The old thumbnails ran a separate single-step `ffmpeg -vf scale` command, which
     differed from the two-stage pipeline by up to 24 levels on high-frequency
-    detail (see test_legacy_single_step_diverges_on_detail) and can take another
-    path for tiled HEIC and rotated inputs. These tests fail on the old code (no
-    shared helper: write_thumbnail/thumbnail_pixels do not exist) and pass on the
-    new one; the legacy pin documents the old divergence on any ffmpeg build."""
+    detail (see test_legacy_single_step_diverges_on_detail) and cannot even build
+    its filtergraph for tiled HEIC (see test_tiled_heic_grid_parity). These tests
+    fail on the old code (no shared helper: write_thumbnail/thumbnail_pixels do
+    not exist) and pass on the new one; the legacy pins document the old
+    divergence on any ffmpeg build. The tiled-HEIC fixtures are real iPhone-style
+    grids built with macOS `sips`, which is why those tests skip off macOS."""
 
     WIDTH = 120
     # where the red marker ends up in the DISPLAYED picture (EXIF standard)
@@ -456,19 +458,106 @@ class ThumbParity(Tmp):
         self.assertEqual(len(old), len(new))
         self.assertGreaterEqual(max(abs(x - y) for x, y in zip(old, new)), 8)
 
-    def test_tiled_heic_parity_or_documented_skip(self):
-        muxers = subprocess.run(["ffmpeg", "-hide_banner", "-muxers"], capture_output=True,
-                                text=True).stdout
-        if "heif" not in muxers:
-            self.skipTest("this ffmpeg cannot mux heif, so no tiled-HEIC (iPhone grid) "
-                          "fixture can be built; parity holds by construction - stage 1 "
-                          "of the shared pipeline uses no -vf, the path verification "
-                          "already uses for HEIC (card D02a)")
+    def test_tiled_heic_grid_parity(self):
+        # Real iPhone-style tiled HEIC: `sips -s format heic` of a 1600x1200 PNG
+        # writes a 512x512 tile grid. The new pipeline decodes it (stage 1 uses
+        # no -vf, the path verification already uses for HEIC); the old
+        # single-step `ffmpeg -vf scale` path cannot build its filtergraph here
+        # at all (exit 234: "Simple and complex filtering cannot be used
+        # together"), so the old report had NO thumbnail for iPhone photos.
+        if shutil.which("sips") is None:
+            self.skipTest("needs macOS sips to build a real tiled-HEIC fixture")
+        big = self.p("big.png")
+        if not os.path.exists(big):
+            ff("-f", "lavfi", "-i", "testsrc2=size=1600x1200:rate=30", "-frames:v", "1",
+               "-vf", "drawbox=x=0:y=0:w=400:h=300:color=red:t=fill", big)
         src = self.p("tiled.heic")
-        subprocess.run([FF[0], "-nostdin", "-v", "error", "-y", "-i", self.p("marker.png"),
-                        "-frames:v", "1", "-c:v", "libx265", "-crf", "20",
-                        "-x265-params", "log-level=error", "-f", "heif", src], check=True)
-        self.check_parity(src, self.WIDTH, None, (640, 480), "TL")
+        subprocess.run(["sips", "-s", "format", "heic", big, "--out", src],
+                       check=True, capture_output=True)
+        self.assert_legacy_single_step_fails(src)
+        self.check_parity(src, self.WIDTH, None, (1600, 1200), "TL")
+
+    def test_tiled_heic_irot_grid_parity(self):
+        # The same tile grid, but converted from a JPEG carrying EXIF Orientation
+        # 6: sips keeps the rotation as an irot box, so the displayed picture is
+        # transposed (1200x1600) with the red marker top-right - exactly what the
+        # compared frames see, and what the old report could never thumbnail.
+        if shutil.which("sips") is None:
+            self.skipTest("needs macOS sips to build a real tiled-HEIC fixture")
+        big = self.p("big.png")
+        if not os.path.exists(big):
+            ff("-f", "lavfi", "-i", "testsrc2=size=1600x1200:rate=30", "-frames:v", "1",
+               "-vf", "drawbox=x=0:y=0:w=400:h=300:color=red:t=fill", big)
+        src_jpg = self.p("big6.jpg")
+        if not os.path.exists(src_jpg):
+            ff("-i", big, "-q:v", "2", src_jpg)
+            subprocess.run(["exiftool", "-q", "-overwrite_original",
+                            "-Orientation#=6", src_jpg], check=True)
+        src = self.p("irot.heic")
+        subprocess.run(["sips", "-s", "format", "heic", src_jpg, "--out", src],
+                       check=True, capture_output=True)
+        self.assert_legacy_single_step_fails(src)
+        self.check_parity(src, self.WIDTH, None, (1200, 1600), "TR")
+
+    def assert_legacy_single_step_fails(self, src):
+        # Pins the D10 motivation on tiled HEIC: the old
+        # `ffmpeg -vf scale=WxH` thumbnail path exits non-zero here (exit 234 on
+        # the ffmpeg the review used). If ffmpeg ever learns this filtergraph,
+        # relax to a divergence assertion like test_legacy_single_step_diverges_on_detail.
+        raw = self.p("legacy_" + os.path.basename(src) + ".raw")
+        p = subprocess.run([FF[0], "-nostdin", "-v", "error", "-y", "-i", src,
+                            "-frames:v", "1", "-vf", "scale=240:-2",
+                            "-pix_fmt", "rgb24", "-f", "rawvideo", raw])
+        self.assertNotEqual(p.returncode, 0, src)
+
+    def test_write_html_thumb_and_no_preview(self):
+        # scan.py write_html is otherwise never executed (every suite scan runs
+        # with --no-thumbs): a group with a rotated image and an undecodable
+        # file renders a thumbnail with the DISPLAYED dims, and a visible
+        # "(no preview)" marker instead of a broken/absent image.
+        out = self.p("plan")
+        os.makedirs(out, exist_ok=True)
+        bad = self.p("broken.jpg")
+        with open(bad, "wb") as f:
+            f.write(b"not an image")
+        src = self.p("o6.jpg")  # EXIF 6: displayed 480x640, red top-right
+        groups = [{"tier": "same", "metadata_hints": [],
+                   "members": [{"path": src, "keep": True, "w": 480, "h": 640,
+                                "size": os.path.getsize(src), "codec": "jpg",
+                                "dto": None, "gps": False, "why": "test"},
+                               {"path": bad, "keep": False, "w": 0, "h": 0,
+                                "size": 3, "codec": "jpg", "dto": None,
+                                "gps": False, "why": "test"}]}]
+        scan.write_html(out, groups, [])
+        with open(os.path.join(out, "report.html"), encoding="utf-8") as f:
+            rep = f.read()
+        names = os.listdir(os.path.join(out, "thumbs"))
+        self.assertEqual(len(names), 1)
+        self.assertEqual(self.dims(os.path.join(out, "thumbs", names[0])),
+                         sl.thumb_size(480, 640))   # write_html uses THUMB_WIDTH
+        self.assertEqual(rep.count("<img"), 1)   # none for the broken file
+        self.assertIn("(no preview)", rep)
+
+    def test_write_html_restamps_changed_source(self):
+        # The thumbnail name carries the pipeline version + source size and
+        # mtime: replacing a file at the same path must invalidate the cached
+        # thumbnail, so a re-scan shows the new picture, not the old one.
+        out = self.p("plan2")
+        os.makedirs(out, exist_ok=True)
+        src = self.p("changing.jpg")
+        shutil.copy(self.p("base.jpg"), src)
+        groups = [{"tier": "same", "metadata_hints": [],
+                   "members": [{"path": src, "keep": True, "w": 640, "h": 480,
+                                "size": os.path.getsize(src), "codec": "jpg",
+                                "dto": None, "gps": False, "why": "test"}]}]
+        scan.write_html(out, groups, [])
+        first = os.listdir(os.path.join(out, "thumbs"))
+        self.assertEqual(len(first), 1)
+        shutil.copy(self.p("marker.png"), src)   # different bytes, size, mtime
+        scan.write_html(out, groups, [])
+        second = os.listdir(os.path.join(out, "thumbs"))
+        self.assertEqual(len(second), 2)
+        self.assertNotEqual(first, second)
 
 
 @unittest.skipUnless(HAVE and shutil.which("exiftool"), "needs ffmpeg + exiftool")
