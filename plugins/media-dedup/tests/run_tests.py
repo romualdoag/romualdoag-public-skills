@@ -4,7 +4,8 @@ temp dir; nothing outside the temp dir is touched.
 
 Usage: python3 -I plugins/media-dedup/tests/run_tests.py
 
-Part 1: the unit-test modules (test_keeper, test_verify, test_apply, test_grouping), each in its own process.
+Part 1: the unit-test modules (test_keeper, test_verify, test_apply, test_grouping,
+        test_d06_loops, test_live_guard, test_related_report), each in its own process.
 Part 2: an end-to-end library with one folder per case. scan.py classifies every pair as
         same (one duplicate group), related (review list, never moved) or different (neither), and
         picks a keeper; the suite asserts both, case by case.
@@ -109,7 +110,8 @@ def tree(root):
 
 # ------------------------------------------------------------------ Part 1: existing unit tests
 def part1():
-    for mod in ("test_keeper.py", "test_verify.py", "test_apply.py", "test_grouping.py", "test_d06_loops.py", "test_live_guard.py"):
+    for mod in ("test_keeper.py", "test_verify.py", "test_apply.py", "test_grouping.py",
+                "test_d06_loops.py", "test_live_guard.py", "test_related_report.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
         check(r.returncode == 0, f"{mod} failed:\n" + "\n".join(tail))
