@@ -56,6 +56,12 @@ orchestrator loops over every media file in `WORK/` and stores one line per file
 a line whose `(size, mtime)` still matches is not re-run. Default flags: none (first 10 min decoded);
 `--full` if the user chooses thorough mode (correctness rule: offered, not hidden). Output:
 `plans/01-repair/summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files, local only).
+`repair-list.csv` has a header with at least a `path` column holding absolute `WORK/` paths
+(one row per non-OK file, e.g. `path,verdict,findings`); it can be passed DIRECTLY as
+`--exclude-list FILE` to the organize, sensitive and convert scans (the list reader accepts
+a CSV with a `path` column, matching NFC + case-insensitively), so repair-first files are
+held out of every later plan until fixed. (media-dedup lives on `wip/media-dedup` and does
+not accept the list yet - tracked on its merge card.)
 Fixing is NOT automated: the agent offers the media-repair playbooks file by file (the repair
 skill writes `*_fixed.*` copies; `replace_original.py` only on explicit request, with backup).
 How the result feeds later stages - honest statement of today's code:
@@ -64,8 +70,10 @@ How the result feeds later stages - honest statement of today's code:
   file still group (harmless: both are equally broken). No exclude flag exists, none is needed;
 - organize: renames broken files like any other; the list stays in `consolidate.json` so the final
   report can say "N files are known broken, see repair-list.csv".
-- Gap (not P02): no sibling accepts an exclude list; if the user wants broken files kept out of
-  `DEST`, the agent moves nothing by itself - it tells the user to repair first or accept.
+- Gap closed by G5 (#65, not P02): organize, sensitive and convert all accept `--exclude-list`
+  (a listed file holds back its whole capture unit); if the user wants broken files kept out of
+  `DEST`, the agent passes `plans/01-repair/repair-list.csv` straight through - it moves nothing
+  by itself, it tells the user to repair first or accept.
 
 **Stage 2 dedup.** `scan.py WORK/<label>... --out plans/02-dedup [--reference R...] --min-age M`.
 Outputs `plan.json` (schema 2 + manifest), `report.html`, `report.csv`, `summary.txt`. Apply with the same

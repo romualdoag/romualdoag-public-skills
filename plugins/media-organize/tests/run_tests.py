@@ -14,6 +14,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unicodedata
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "skills", "media-organize", "scripts")
@@ -1502,6 +1503,89 @@ def takeout_parts_tests(w):
     return r
 
 
+def g5_tests(w):
+    """G5: --exclude-list FILE skips the listed files (repair-first from
+    media-repair). The listed file is reported in plan.json `ignored` with the
+    reason, counted in summary.txt, and never planned or dated. A missing list
+    file is refused. Comments and blank lines in the list are ignored."""
+    r = {}
+    lib, dest = f"{w}/g5lib", f"{w}/g5dest"
+    jpg(f"{lib}/keep.jpg"); exif(f"{lib}/keep.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    jpg(f"{lib}/broken.jpg"); exif(f"{lib}/broken.jpg", "-DateTimeOriginal=2021:05:05 05:05:06")
+    plain, _ = run_scan(lib, dest, f"{w}/g5plan0")
+    m0 = {os.path.relpath(o["src"], lib) for o in plain["operations"]}
+    excl = f"{w}/g5excl.txt"
+    open(excl, "w").write("# repair-first files from media-repair\n\n" + f"{lib}/broken.jpg\n")
+    plan, out = run_scan(lib, dest, f"{w}/g5plan", ["--exclude-list", excl])
+    m = {os.path.relpath(o["src"], lib) for o in plan["operations"]}
+    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", dest, "--out", f"{w}/g5plan_missing",
+            "--tz", TZ, "--min-age", "0", "--exclude-list", f"{w}/no-such-list.txt"], ok=False)
+    r["G5 without --exclude-list both files are planned"] = {"keep.jpg", "broken.jpg"} <= m0
+    r["G5 listed file is not planned"] = "broken.jpg" not in m and "keep.jpg" in m
+    r["G5 listed file reported in ignored with the reason"] = (
+        "broken.jpg" in ign and "repair-first" in ign["broken.jpg"] and "--exclude-list" in ign["broken.jpg"])
+    r["G5 plan.json records the exclude list"] = plan.get("exclude_list") == os.path.abspath(excl)
+    r["G5 summary counts the excluded file"] = "excluded: 1 file(s) via --exclude-list" in out
+    r["G5 missing list file is refused"] = (p.returncode != 0
+                                            and "--exclude-list not found" in (p.stderr + p.stdout))
+    return r
+
+
+def g5_unit_exclusion(w):
+    """G5 fixes: a listed file holds back its WHOLE capture unit (Live partner +
+    XMP sidecar travel with the listed still); matching is NFC + case-insensitive;
+    a repair-list.csv `path` column is accepted; entries matching nothing are
+    reported. Behavioural: the no-flag baseline proves every fixture file would
+    be planned without the list, so the with-list assertions fail on behaviour
+    (not on flag rejection) when the holdback regresses."""
+    r = {}
+    lib, dest = f"{w}/g5u_lib", f"{w}/g5u_dest"
+    cid = "00000000-0000-0000-0000-0000000009A4"
+    apple_still(f"{lib}/IMG_0004.jpg", cid, "2021:05:05 05:05:06")
+    live_video(f"{lib}/IMG_0004.mov", cid, "2021:05:05 05:05:06-03:00")
+    xmp_sidecar(f"{lib}/IMG_0004.xmp", "2021-05-05T05:05:06-03:00")
+    jpg(f"{lib}/keep.jpg"); exif(f"{lib}/keep.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    nfd = unicodedata.normalize("NFD", "café.jpg")
+    nfc = unicodedata.normalize("NFC", "café.jpg")
+    assert nfd != nfc
+    jpg(f"{lib}/{nfd}"); exif(f"{lib}/{nfd}", "-DateTimeOriginal=2021:05:05 05:05:07")
+    jpg(f"{lib}/case.jpg"); exif(f"{lib}/case.jpg", "-DateTimeOriginal=2021:05:05 05:05:08")
+    plain, _ = run_scan(lib, dest, f"{w}/g5u_plan0")
+    m0 = {os.path.basename(o["src"]) for o in plain["operations"]}
+    unit = {"IMG_0004.jpg", "IMG_0004.mov", "IMG_0004.xmp"}
+    r["G5 baseline (no list) plans the Live unit with its sidecar"] = unit <= m0
+    r["G5 baseline (no list) plans the NFC/case fixtures"] = \
+        {os.path.basename(nfd), "case.jpg", "keep.jpg"} <= m0
+    excl = f"{w}/g5u_excl.txt"
+    open(excl, "w").write("# repair-first files from media-repair\n\n%s\n%s\n%s\n/missing/ghost.jpg\n" % (
+        f"{lib}/IMG_0004.jpg", os.path.join(lib, nfc), f"{lib}/CASE.JPG"))
+    plan, out = run_scan(lib, dest, f"{w}/g5u_plan", ["--exclude-list", excl])
+    m = {os.path.basename(o["src"]) for o in plan["operations"]}
+    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+    r["G5 listed still holds back its whole unit (still + motion + XMP)"] = \
+        not (unit & m) and unit <= {os.path.basename(p) for p in ign}
+    r["G5 every held-back unit file keeps the reason"] = all(
+        "repair-first" in ign[p] and "--exclude-list" in ign[p]
+        for p in ign if os.path.basename(p) in unit)
+    r["G5 NFC list entry matches the NFD file on disk"] = \
+        nfd in ign and "repair-first" in ign[nfd]
+    r["G5 matching is case-insensitive"] = \
+        "case.jpg" in ign and "repair-first" in ign["case.jpg"]
+    r["G5 unlisted file is still planned"] = "keep.jpg" in m
+    r["G5 summary counts every held-back file"] = \
+        "excluded: 5 file(s) via --exclude-list" in out
+    r["G5 plan reports the unmatched entry count"] = plan.get("exclude_list_unmatched") == 1
+    r["G5 summary warns about the unmatched entry"] = "matched nothing" in out
+    csvp = f"{w}/g5u_repair.csv"
+    open(csvp, "w").write("path,verdict,findings\n%s,R1,decode errors\n" % f"{lib}/keep.jpg")
+    plan2, _ = run_scan(lib, dest, f"{w}/g5u_plancsv", ["--exclude-list", csvp])
+    m2 = {os.path.basename(o["src"]) for o in plan2["operations"]}
+    r["G5 repair-list.csv path column is accepted as an exclude list"] = \
+        "keep.jpg" not in m2 and plan2.get("exclude_list_unmatched") == 0
+    return r
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
@@ -1716,6 +1800,8 @@ def main():
     loops.update(google_tests(w))
     loops.update(grouping_tests(w))
     loops.update(g4_tests(w))
+    loops.update(g5_tests(w))
+    loops.update(g5_unit_exclusion(w))
     loops.update(wa_tests(w))
     loops.update(wa_anchor_tests(w))
     loops.update(utc_name_tests(w))

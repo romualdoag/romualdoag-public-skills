@@ -19,7 +19,9 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   `user rule: Live Photo/HEIC`) e na contagem do `summary.txt`, sem miniatura no relatório, e
   `apply.py`/`undo.py` recusam esses arquivos mesmo que o `review.csv` seja editado.
 - Sidecars tratados junto da unidade; ignora placeholders de nuvem, arquivos
-  recentes (< 10 min) e `*.photoslibrary`.
+  recentes (< 10 min) e `*.photoslibrary`. Com `--exclude-list ARQUIVO` (um caminho
+  por linha) o scan pula esses arquivos - por exemplo, os que o media-repair marcou
+  como `repair-first` (aparecem em `skipped` com o motivo).
 - Saídas em pasta separada: `plan.json`, `report.csv`, `report.html` (miniaturas **borradas**),
   `summary.txt`, `review.csv`.
 - Nenhuma rede durante o scan; pesos baixados uma vez, com SHA-256 fixado, no cache do usuário.

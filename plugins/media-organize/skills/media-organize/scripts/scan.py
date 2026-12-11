@@ -7,6 +7,7 @@ Usage:
                      [--overrides overrides.csv] [--layout year|keep]
                      [--accept-date-only] [--min-age MINUTES] [--include-sensitive]
                      [--cache FILE]
+                     [--exclude-list FILE]
 
 --min-age (default 10): skip files modified in the last N minutes - they may still
 be syncing (iCloud) or extracting (Takeout). Re-run later; finished files are kept.
@@ -16,6 +17,13 @@ present and settled, so runs never split a capture in two.
 --cache (default: the shared metadata cache under the user cache dir,
 medialib.default_cache_path(); pass "" to disable): expensive reads (exiftool rows)
 are reused across scans - an unchanged library is barely re-read on the second run.
+--exclude-list FILE: hold back the listed files' WHOLE capture units (one path per
+  line, `#` comments allowed; a CSV with a `path` column, e.g. consolidate's
+  repair-list.csv, is accepted directly; matching is NFC + case-insensitive)
+  - e.g. files media-repair flagged `repair-first`. Held-back files are counted
+  in the summary and listed in plan.json `ignored` with the reason; nothing
+  about them is planned or dated. Entries matching nothing are reported as
+  `exclude_list_unmatched` (plan + summary).
 --accept-date-only: organise files whose only evidence is a date without time
 (WhatsApp IMG-YYYYMMDD-WAnnnn, "holiday 2019-07-04.jpg") as YYYY-MM-DD_000000,
 ordered by the WhatsApp counter / original name. Default: send them to review.
@@ -65,7 +73,7 @@ SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseven
 def parse_args(argv):
     a = {"src": [], "dest": None, "out": None, "tz": "local", "video_utc": True,
          "overrides": None, "layout": "year", "date_only": False, "min_age": 10.0,
-         "include_sensitive": False, "cache": ml.default_cache_path()}
+         "include_sensitive": False, "cache": ml.default_cache_path(), "exclude_list": None}
     it = iter(argv)
     for x in it:
         if x == "--dest":
@@ -88,6 +96,8 @@ def parse_args(argv):
             a["cache"] = next(it) or None
         elif x == "--min-age":
             a["min_age"] = float(next(it))
+        elif x == "--exclude-list":
+            a["exclude_list"] = next(it)
         elif x.startswith("--"):
             sys.exit(f"unknown option {x}")
         else:
@@ -248,9 +258,21 @@ def main():
     os.makedirs(out, exist_ok=True)
 
     files, placeholders, fresh = [], [], []
+    walked = []
     now = dt.datetime.now().timestamp()
     sens_skipped = []
+    excluded = []
+    exclude_set = set()
+    exclude_src = None
+    if a["exclude_list"]:
+        exclude_src = os.path.abspath(a["exclude_list"])
+        if not os.path.isfile(exclude_src):
+            sys.exit(f"--exclude-list not found: {a['exclude_list']}")
+        exclude_set = ml.load_exclude_list(exclude_src)
     for root, p in walk(a["src"]):
+        walked.append(p)
+        if ml.is_excluded(p, exclude_set):
+            excluded.append((root, p))
         if is_sensitive(p) and (in_dir(p, QUARANTINE_DIR) or not a["include_sensitive"]):
             sens_skipped.append((root, p))
             continue
@@ -294,6 +316,42 @@ def main():
               file=sys.stderr)
     groups, side_others, xstats = ml.build_units(dirs, meta, tz, no_read=ph_set, roots=roots)
     others += side_others
+    # G5: a listed file holds back its WHOLE capture unit (Live partner, XMP/AAE
+    # sidecars, edited variants, Takeout jsons) - same rule as min-age and
+    # placeholders, never just the listed file. Standalone holdback (no
+    # dependency on ml.unit_skip_reason()): it runs on the grouped units before
+    # the freshness/placeholder split below. Listed files that formed no unit
+    # (not media, orphan sidecars) are still reported with the reason.
+    excl_paths = {os.path.abspath(p) for _, p in excluded}
+    held = [g for g in groups
+            if excl_paths & {os.path.abspath(p) for p in ml.unit_files(g)}]
+    groups = [g for g in groups
+              if not (excl_paths & {os.path.abspath(p) for p in ml.unit_files(g)})]
+    held_files = {os.path.abspath(p) for g in held for p in ml.unit_files(g)}
+    root_of = {os.path.abspath(p): r for r, p in files + fresh + placeholders}
+    if held_files:
+        others = [o for o in others if os.path.abspath(o[1]) not in held_files]
+        placeholders = [(r, p) for r, p in placeholders
+                        if os.path.abspath(p) not in held_files]
+        fresh = [(r, p) for r, p in fresh if os.path.abspath(p) not in held_files]
+        sens_skipped = [(r, p) for r, p in sens_skipped
+                        if os.path.abspath(p) not in held_files]
+        for g in held:
+            for p in ml.unit_files(g):
+                others.append((root_of.get(os.path.abspath(p), g["root"]), p,
+                               ml.EXCLUDE_LIST_REASON))
+    leftover = [(r, p) for r, p in excluded
+                if os.path.abspath(p) not in held_files]
+    if leftover:
+        skip = {os.path.abspath(p) for _, p in leftover}
+        others = [o for o in others if os.path.abspath(o[1]) not in skip]
+        placeholders = [(r, p) for r, p in placeholders
+                        if os.path.abspath(p) not in skip]
+        fresh = [(r, p) for r, p in fresh if os.path.abspath(p) not in skip]
+        sens_skipped = [(r, p) for r, p in sens_skipped
+                        if os.path.abspath(p) not in skip]
+        others += [(r, p, ml.EXCLUDE_LIST_REASON) for r, p in leftover]
+    unmatched = ml.find_unmatched_excludes(exclude_src, walked) if exclude_src else []
     fresh_set = {os.path.abspath(p) for _, p in fresh}
     waiting_fresh, waiting_ph = [], []
     for g in groups:
@@ -459,6 +517,8 @@ def main():
             "created": dt.datetime.now().isoformat(timespec="seconds"), "dest": dest,
             "sources": [os.path.abspath(s) for s in a["src"]], "tz": a["tz"],
             "video_utc": a["video_utc"], "operations": ops,
+            "exclude_list": exclude_src,
+            "exclude_list_unmatched": len(unmatched),
             "groups": [{"main": g["main"], "members": g["members"], "sidecars": g["sidecars"],
                         "edited": g["edited"], "takeout": g["takeout"],
                         "takeouts": g["takeouts"], "final": g.get("final"),
@@ -538,6 +598,13 @@ def main():
              tfolders_line,
              f"review needed: {len(review)} (see review.csv)",
              f"skipped: {n_ph} cloud placeholder(s), {len(fresh)} still changing"]
+    n_excl = sum(1 for _, _, r in others if r == ml.EXCLUDE_LIST_REASON)
+    if exclude_src:
+        lines.append(f"excluded: {n_excl} file(s) via --exclude-list "
+                     "(repair-first: fix with media-repair first)")
+        if unmatched:
+            lines.append(f"WARNING: {len(unmatched)} --exclude-list entrie(s) matched "
+                         "nothing (see plan.json exclude_list_unmatched)")
     n_wa = sum(1 for g in planned if g["date"].get("wa_invented_time"))
     if n_wa:
         lines.append(f"WhatsApp invented time (flag {ml.WA_INVENTED_FLAG}): {n_wa} group(s) - only "

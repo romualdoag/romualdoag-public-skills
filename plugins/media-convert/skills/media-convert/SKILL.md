@@ -51,7 +51,12 @@ A young file or a cloud placeholder holds back its WHOLE capture unit (the video
 same-stem stills and Takeout json), which is then planned as `never`/`N3`.
 Scan skips `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter case, at any
 depth) by default; `--include-excluded` scans them anyway. The choice is recorded as
-`include_excluded` in the plan settings.
+`include_excluded` in the plan settings. `--exclude-list FILE` holds back the listed files
+(one path per line; NFC + case-insensitive; a CSV with a `path` column, e.g. consolidate's
+repair-list.csv, is accepted directly; e.g. repair-first files from media-repair): each
+becomes a `never` item (rule N0) with the reason, and the file is recorded as `exclude_list`
+in the settings; a listed still does not exempt its motion partner (N4/N4b pair by siblings
+on disk). Entries matching nothing are counted as `exclude_list_unmatched`.
 Show the user `summary.txt`, then walk `review.csv` and `report.html`. `report.html` carries a `quality` section
 (the D4 thresholds) and a per-item quality column (`n/a` for never-touch classes, `pending` at scan time,
 the final item status afterwards — `REJECTED`/`REFUSED`/`FAILED` with reasons, `not run` for skipped items;
@@ -70,10 +75,11 @@ numbers in `quality.csv`). Same input gives the same
 | `--allow-lossy-from-master`, `--drop-data-streams`, `--drop-hdr10plus` | off | waive V1 / V2 / V4; the loss is listed in `planned_losses` |
 | `--extract-bitmap-subs` | off | waive V3: DVD/PGS/DVB bitmap subtitles are copied bit-exact into `<stem>.<lang>.mks` next to the MP4 (one file per language, verified packet by packet, removed by undo); `xsub` stays V3 |
 | `--include-excluded` | off | scan the default-excluded folders `_sensivel/`, `_duplicados/`, `media-convert-backup/` (skipped otherwise, any case, any depth) |
+| `--exclude-list FILE` | off | hold back the listed files (repair-first from media-repair); each is a `never` item, rule N0, with the reason; a listed still keeps its motion partner N4/N4b; unmatched entries counted |
 
 ### 2. Reading the plan
 Each item has `class`, `rule` (first match wins), `reason`, `planned_changes`, `planned_losses`, `flags`.
-Rule ids: N1 photoslibrary, N2 reference folder, N3 placeholder / too young, N4 Live Photo motion (N4b: same, but Takeout stripped the ContentIdentifier: short video + same-stem still or a motion-photo marker),
+Rule ids: N0 listed in `--exclude-list` (repair-first, skipped before any probe), N1 photoslibrary, N2 reference folder, N3 placeholder / too young, N4 Live Photo motion (N4b: same, but Takeout stripped the ContentIdentifier: short video + same-stem still or a motion-photo marker),
 N5 Dolby Vision, N6 spatial, N7 > 61 fps, N8 Apple content identifier, R1 repair-first, K1 keep,
 V1 master, V2 uncarryable data stream, V3 bitmap subtitles, V4 HDR10+, V6 interlaced -> HEVC (libx265 cannot
 encode interlaced; use `--profile compat` or `--deinterlace bwdif`), V5 name collision, M1 remux, E1 re-encode, E2 optional recompress. Details: `references/decision-table.md`.

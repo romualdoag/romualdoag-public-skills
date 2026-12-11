@@ -1823,6 +1823,67 @@ def g2_excludes():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def g5_exclude_list():
+    """G5: --exclude-list FILE records each listed file as a never/N0 item with the
+    reason; nothing about it is probed, decoded or planned. A listed still does
+    not exempt its motion partner: the short video stays N4b `never` (siblings
+    pair on disk, review finding 2). Entries matching nothing are reported.
+    Synthetic only."""
+    tmp = tempfile.mkdtemp(prefix="mc-g5-")
+    h264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1"]
+    try:
+        lib = os.path.join(tmp, "lib")
+        for name in ("ok.mov", "broken.mov"):
+            make(os.path.join(lib, name), h264, w=160, h=90, r=10, d=1)
+            old(os.path.join(lib, name))
+        # short video + same-stem still: a probable Live/motion part (N4b)
+        make(os.path.join(lib, "clip.mp4"), h264, w=160, h=90, r=10, d=3)
+        sh(FF + ["-f", "lavfi", "-i", "color=red:size=64x48", "-frames:v", "1",
+                 os.path.join(lib, "clip.jpg")])
+        for f in os.listdir(lib):
+            old(os.path.join(lib, f))
+        base = scan([lib], os.path.join(tmp, "plan"))
+        bsrc = {it["src"]: it for it in base["items"]}
+        check(sorted(bsrc) == ["broken.mov", "clip.mp4", "ok.mov"]
+              and not [it for it in base["items"] if it["rule"] == "N0"]
+              and (bsrc["clip.mp4"]["class"], bsrc["clip.mp4"]["rule"]) == ("never", "N4b"),
+              "G5 without --exclude-list: all videos scanned, short+still is N4b, nothing is N0")
+        excl = os.path.join(tmp, "excl.txt")
+        with open(excl, "w") as fh:
+            fh.write("# repair-first files from media-repair\n\n%s\n%s\n%s\n" % (
+                os.path.join(lib, "broken.mov"), os.path.join(lib, "clip.jpg"),
+                os.path.join(tmp, "ghost.jpg")))
+        plan = scan([lib], os.path.join(tmp, "plan-x"), "--exclude-list", excl)
+        by_src = {it["src"]: it for it in plan["items"]}
+        bad = by_src["broken.mov"]
+        check(bad["class"] == "never" and bad["rule"] == "N0"
+              and "repair-first" in bad["reason"] and "--exclude-list" in bad["reason"]
+              and bad["target"] is None and bad["size"] is None,
+              "G5 listed file is a never/N0 item with the reason (nothing probed or planned)")
+        check(by_src["ok.mov"]["rule"] != "N0",
+              "G5 unlisted file is still scanned normally: %s/%s"
+              % (by_src["ok.mov"]["class"], by_src["ok.mov"]["rule"]))
+        check((by_src["clip.mp4"]["class"], by_src["clip.mp4"]["rule"]) == ("never", "N4b"),
+              "G5 listed still does not exempt its motion partner: video stays N4b never, got %s/%s"
+              % (by_src["clip.mp4"]["class"], by_src["clip.mp4"]["rule"]))
+        check(plan["settings"].get("exclude_list") == os.path.abspath(excl),
+              "G5 plan records the exclude list")
+        summary = open(os.path.join(tmp, "plan-x", "summary.txt")).read()
+        check("excluded via --exclude-list: 1" in summary,
+              "G5 summary counts the excluded file")
+        check(plan["settings"].get("exclude_list_unmatched") == 1
+              and "matched nothing" in summary,
+              "G5 ghost entry reported as unmatched (the listed still matched as N4b evidence)")
+        try:
+            scan([lib], os.path.join(tmp, "plan-missing"), "--exclude-list",
+                 os.path.join(tmp, "nope.txt"))
+            check(False, "G5 missing list file is refused")
+        except RuntimeError as e:
+            check("--exclude-list not found" in str(e), "G5 missing list file is refused")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -1846,6 +1907,7 @@ if __name__ == "__main__":
         c05_report_scan()
         c05_refused_failed()
         c05_report_apply()
+        g5_exclude_list()
         guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
                                capture_output=True, text=True)
         print(guard.stdout, end="")

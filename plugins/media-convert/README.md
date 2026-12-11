@@ -22,6 +22,8 @@ python3 -I plugins/media-convert/skills/media-convert/scripts/apply.py PLANO --a
 Gera `plan.json` (determinístico), `report.csv`, `review.csv`, `report.html` (com seção de qualidade
 e veredito por item após o apply), `summary.txt`, e após o apply `quality.csv` mais os arquivos por
 quadro em `metrics/`.
+Com `--exclude-list ARQUIVO` (um caminho por linha) o scan pula esses arquivos - por exemplo, os que o
+media-repair marcou como `repair-first`: cada um vira um item `never` (regra N0) com o motivo.
 
 ## Decisões aplicadas como padrão (D1–D4)
 

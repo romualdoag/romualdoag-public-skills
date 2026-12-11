@@ -50,12 +50,17 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    `--yes` only after the user agreed; `--offline` never uses the network.
 3. **Scan** - `python3 scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
    `--sensitive-at`, `--review-at`, `--min-age`, `--no-second-opinion` (nothing can then be
-   `sensitive`), `--no-blur`, `--cache FILE` (shared content cache; default under the user
+   `--sensitive`), `--no-blur`, `--cache FILE` (shared content cache; default under the user
    cache dir - a second scan of an unchanged library re-hashes 0 files; a young file or a
    cloud placeholder holds back its WHOLE unit). This skill caches hashes only (file paths
    with sizes and SHA-256 - never exiftool rows, dates or GPS); `--cache ""` disables it,
-   deleting `<cache dir>/media-tools/shared-cache.sqlite3*` wipes it. Outputs: `plan.json`, `report.csv`, `report.html`, `summary.txt`,
-   `review.csv`, `thumbs/`.
+   deleting `<cache dir>/media-tools/shared-cache.sqlite3*` wipes it. `--exclude-list FILE`
+   (hold back listed paths' WHOLE capture units, e.g. repair-first files from
+   media-repair - applied AFTER the Live/HEIC exclusion, so a listed still never
+   leaks its motion part into the models; NFC + case-insensitive, repair-list.csv
+   accepted; reported in `skipped` with the reason, unmatched entries counted as
+   `exclude_list_unmatched`). Outputs: `plan.json`, `report.csv`, `report.html`,
+   `summary.txt`, `review.csv`, `thumbs/`.
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos).

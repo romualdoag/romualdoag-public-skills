@@ -10,6 +10,7 @@ This file is copied verbatim into each skill that needs it so that every skill
 folder stays self-contained (portable Agent Skills). Keep the copies identical
 (tests/check_shared.py in the repo verifies it).
 """
+import csv
 import datetime as dt
 import hashlib
 import json
@@ -1967,3 +1968,90 @@ def exiftool_json_cached(cache, paths, versions=None, extra=None, min_age_s=0):
             for a in by_real[real]:
                 out[a] = row
     return out
+
+
+# ------------------------------------------------------- --exclude-list (G5)
+# Shared `--exclude-list FILE` for every scan (organize, dedup, sensitive,
+# convert): one path per line. Files media-repair flagged `repair-first` can be
+# listed here so sibling scans skip them instead of planning work on broken
+# input. Skipped files are reported with EXCLUDE_LIST_REASON.
+EXCLUDE_LIST_REASON = "excluded by --exclude-list (repair-first: fix with media-repair first)"
+
+
+def _exclude_keys(path):
+    """Every match key for one filesystem path: NFC abspath + realpath, each
+    also in casefolded form. os.path.normcase is a no-op on macOS, so compare
+    case-insensitively everywhere instead: fail-closed for an exclusion list
+    (a case variant still refers to plausibly the same file)."""
+    ap = nfc(os.path.abspath(path))
+    try:
+        rp = nfc(os.path.realpath(path))
+    except OSError:
+        rp = ap
+    return {ap, ap.casefold(), rp, rp.casefold()}
+
+
+def _split_exclude_rows(path):
+    """Raw entries of an exclude-list file: one path per line (`#` comments and
+    blank lines ignored), or a CSV with a `path` column - that is
+    media-consolidate's repair-list.csv, usable here directly. Only the first
+    non-blank, non-comment line decides: when it parses as a header naming a
+    `path` column, that column is read; otherwise every line is a path."""
+    with open(os.path.abspath(path), encoding="utf-8") as fh:
+        rows = [ln.strip() for ln in fh]
+    rows = [r for r in rows if r and not r.startswith("#")]
+    if not rows:
+        return []
+    cols = next(csv.reader([rows[0]]))
+    idx = next((i for i, c in enumerate(cols) if c.strip().casefold() == "path"), None)
+    if idx is None:
+        return rows
+    out = []
+    for row in csv.reader(rows[1:]):
+        if len(row) > idx and row[idx].strip():
+            out.append(row[idx].strip())
+    return out
+
+
+def _expand_exclude_entry(line, base):
+    line = os.path.expanduser(line)
+    if not os.path.isabs(line):
+        line = os.path.join(base, line)
+    return _exclude_keys(os.path.normpath(line))
+
+
+def load_exclude_list(path):
+    """Read an exclude-list file, return a set of normalized match keys.
+
+    Blank lines and `#` comments are skipped. `~` is expanded. Relative entries
+    resolve against the list file's own directory (absolute paths recommended).
+    A CSV with a `path` column (media-consolidate's repair-list.csv) is
+    accepted directly. Both sides (list entries and walked paths) are matched
+    NFC-normalized and case-insensitively (see _exclude_keys), so an NFC entry
+    matches an NFD file on disk and vice versa.
+    Raises FileNotFoundError when the list file does not exist.
+    """
+    base = os.path.dirname(os.path.abspath(path))
+    out = set()
+    for line in _split_exclude_rows(path):
+        out.update(_expand_exclude_entry(line, base))
+    return out
+
+
+def is_excluded(path, exclude_set):
+    """True when `path` is listed in a set from load_exclude_list()."""
+    if not exclude_set:
+        return False
+    return bool(_exclude_keys(os.path.normpath(path)) & exclude_set)
+
+
+def find_unmatched_excludes(path, scanned_paths):
+    """Raw list entries matching none of scanned_paths (NFC + case-insensitive
+    on both sides). A list that matches nothing is never silently ignored: the
+    scans report the count in summary.txt and as `exclude_list_unmatched`."""
+    scanned_keys = set()
+    for p in scanned_paths:
+        scanned_keys.update(_exclude_keys(os.path.normpath(p)))
+    base = os.path.dirname(os.path.abspath(path))
+    return [line for line in _split_exclude_rows(path)
+            if not (_expand_exclude_entry(line, base) & scanned_keys)]

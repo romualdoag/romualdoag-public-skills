@@ -103,6 +103,90 @@ def gradient(path):
     return sum(abs(b[i] - b[i - 1]) for i in range(1, len(b)) if i % 128)
 
 
+def g5_exclude_list(work):
+    """G5: --exclude-list FILE skips the listed files (repair-first from media-repair)
+    with the reason, before any grouping, decode or model call. Synthetic only."""
+    lib = os.path.join(work, "g5lib")
+    img(os.path.join(lib, "keep.jpg"))
+    img(os.path.join(lib, "broken.jpg"))
+    m = write_json(os.path.join(work, "g5mock.json"), {"files": {
+        "keep.jpg": {"det_core": 0.02, "second": 0.05},
+        "broken.jpg": {"det_core": 0.02, "second": 0.05}}})
+    r = scan([lib], os.path.join(work, "g5out0"), m, ["--min-age", "10"])
+    check("G5 without --exclude-list: both files are scanned",
+          r.returncode == 0 and tier_of(plan_of(os.path.join(work, "g5out0")), "broken.jpg") == "safe")
+    excl = os.path.join(work, "g5excl.txt")
+    open(excl, "w").write("# repair-first files from media-repair\n\n%s\n" % os.path.join(lib, "broken.jpg"))
+    out = os.path.join(work, "g5out")
+    r = scan([lib], out, m, ["--min-age", "10", "--exclude-list", excl])
+    plan = plan_of(out)
+    skipped = {os.path.basename(s["path"]): s["reason"] for s in plan["skipped"]}
+    check("G5 listed file is skipped with the reason (never grouped or analysed)",
+          r.returncode == 0 and tier_of(plan, "broken.jpg") is None
+          and "broken.jpg" in skipped and "repair-first" in skipped["broken.jpg"]
+          and "--exclude-list" in skipped["broken.jpg"])
+    check("G5 unlisted file is still scanned", tier_of(plan, "keep.jpg") == "safe")
+    check("G5 plan records the exclude list", plan["settings"].get("exclude_list") == os.path.abspath(excl))
+    check("G5 summary groups the excluded reason",
+          "repair-first" in open(os.path.join(out, "summary.txt")).read())
+    r = scan([lib], os.path.join(work, "g5out-missing"), m,
+             ["--exclude-list", os.path.join(work, "nope.txt")])
+    check("G5 missing list file is refused",
+          r.returncode != 0 and "--exclude-list not found" in (r.stderr + r.stdout))
+
+
+def g5_unit_holdback(work):
+    """G5 fixes. S09-first: a listed HEIC never leaks its motion part into the
+    models - the pair is excluded as a Live/HEIC unit with 0 frames analysed
+    (review finding 1). Whole-unit: a listed still holds back its same-stem
+    motion partner, also with 0 frames (finding 2). Behavioural: the mocks are
+    hot, so any analysed file would score `sensitive`; the no-flag baseline
+    proves the pair would be analysed without the list."""
+    lib = os.path.join(work, "g5ulib")
+    hot = {"det_core": 0.9, "second": 0.9}
+    cold = {"det_core": 0.02, "second": 0.05}
+    put(lib, "liveh.heic", HEIC_BYTES)                       # listed HEIC + plain .mov
+    vid(os.path.join(lib, "liveh.mov"), dur=2)               # (no ContentIdentifier of its own)
+    old(os.path.join(lib, "liveh.mov"))
+    img(os.path.join(lib, "livej.jpg"))                      # listed still + same-stem motion
+    vid(os.path.join(lib, "livej.mov"), dur=2)               # (no ContentIdentifier: not an S09 unit)
+    img(os.path.join(lib, "keep.jpg"))
+    m = write_json(os.path.join(work, "g5umock.json"), {"call_log": os.path.join(work, "g5ucalls.jsonl"),
+                     "files": {"liveh.mov": hot, "livej.jpg": hot, "livej.mov": hot, "keep.jpg": cold}})
+    r = scan([lib], os.path.join(work, "g5uout0"), m, ["--min-age", "0"])
+    check("G5 baseline (no list): the motion pair is analysed and hot",
+          r.returncode == 0 and tier_of(plan_of(os.path.join(work, "g5uout0")), "livej.mov") == "sensitive",
+          r.stdout + r.stderr)
+    excl = os.path.join(work, "g5uexcl.txt")
+    open(excl, "w").write("%s\n%s\n/missing/ghost.jpg\n" % (
+        os.path.join(lib, "liveh.heic"), os.path.join(lib, "livej.jpg")))
+    if os.path.exists(os.path.join(work, "g5ucalls.jsonl")):
+        os.unlink(os.path.join(work, "g5ucalls.jsonl"))
+    out = os.path.join(work, "g5uout")
+    r = scan([lib], out, m, ["--min-age", "0", "--exclude-list", excl])
+    plan = plan_of(out)
+    with open(os.path.join(work, "g5ucalls.jsonl"), encoding="utf-8") as fh:
+        keys = {json.loads(l)["key"] for l in fh if l.strip()}
+    ex = {os.path.basename(e["path"]) for e in plan["excluded"]}
+    skipped = {os.path.basename(s["path"]): s["reason"] for s in plan["skipped"]}
+    check("G5 listed HEIC: motion part excluded as an S09 unit, 0 frames analysed",
+          r.returncode == 0 and {"liveh.heic", "liveh.mov"} <= ex
+          and "liveh.mov" not in keys and "liveh.heic" not in keys,
+          "excluded=%s calls=%s" % (sorted(ex), sorted(keys)))
+    check("G5 listed still holds back its motion partner, 0 frames analysed",
+          tier_of(plan, "livej.mov") is None and tier_of(plan, "livej.jpg") is None
+          and "livej.mov" not in keys and "livej.jpg" not in keys
+          and "repair-first" in skipped.get("livej.jpg", "")
+          and "--exclude-list" in skipped.get("livej.jpg", "")
+          and "repair-first" in skipped.get("livej.mov", ""),
+          "skipped=%s calls=%s" % (sorted(skipped), sorted(keys)))
+    check("G5 unlisted file is still scanned", tier_of(plan, "keep.jpg") == "safe")
+    check("G5 plan reports the unmatched entry count",
+          plan["settings"].get("exclude_list_unmatched") == 1)
+    check("G5 summary warns about the unmatched entry",
+          "matched nothing" in open(os.path.join(out, "summary.txt")).read())
+
+
 def main():
     work = tempfile.mkdtemp(prefix="ms-tests-")
     os.environ["XDG_CACHE_HOME"] = os.path.join(work, "xdg")  # P7: never the real user cache
@@ -305,6 +389,8 @@ def run(work):
         "a_agree.jpg": {"det_core": 0.99, "second": 0.99}}})
     scan([lib], os.path.join(work, "o6"), nm)
     check("second opinion unavailable -> no sensitive tier, only review", tier_of(plan_of(os.path.join(work, "o6")), "a_agree.jpg") == "review")
+    g5_exclude_list(work)
+    g5_unit_holdback(work)
 
     # ---- fetch_models ------------------------------------------------------------------
     blob = os.path.join(work, "fake.onnx")
