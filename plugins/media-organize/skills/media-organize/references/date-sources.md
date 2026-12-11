@@ -107,7 +107,9 @@ declared invented), but a sidecar derived from it is not a second clock.
 
 Rules, in order:
 1. **Shifted copy.** A sidecar or Takeout value that equals an in-file camera-clock time
-   (EXIF `DateTimeOriginal`, Keys, embedded `CreateDate`) shifted by a whole number of hours
+   (EXIF `DateTimeOriginal`, Keys, embedded `CreateDate` - or the invented QuickTime
+   `:04`/`:00` value, which anchors copies of itself before being dropped) shifted by
+   a whole number of hours
    (1-14 h, identical mm:ss) is a copy of it: origin `camera`, never an independent vote. The
    in-file value must exist; a sidecar is never declared a copy on its own. A Takeout value
    whose meaning is ambiguous (see "Takeout semantics") is tried with both readings.
