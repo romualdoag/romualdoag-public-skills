@@ -6,6 +6,11 @@ on:
   pull_request:
     branches: [main, "wip/**"]
   workflow_dispatch:
+    inputs:
+      full_matrix:
+        description: "Also run debian, fedora, archlinux, alpine, opensuse (slow; use before a release)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -24,16 +29,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - image: debian:stable
-          - image: ubuntu:latest
-          - image: fedora:latest
-          - image: archlinux:latest
-          - image: alpine:latest
-          # openSUSE's ffmpeg lacks codecs without the Packman repo, a manual step the doctor
-          # refuses to run by design; that job asserts the refusal instead of the install.
-          - image: opensuse/tumbleweed
-            expect_refusal: "1"
+        # PRs and pushes: ubuntu only (+ the macos job) to keep CI fast. The full distro matrix runs
+        # only on a manual dispatch with full_matrix=true (e.g. before a release, R01).
+        # openSUSE's ffmpeg lacks codecs without Packman, a manual step the doctor refuses by design;
+        # that job asserts the refusal instead of the install.
+        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.full_matrix && '[{"image":"ubuntu:latest"},{"image":"debian:stable"},{"image":"fedora:latest"},{"image":"archlinux:latest"},{"image":"alpine:latest"},{"image":"opensuse/tumbleweed","expect_refusal":"1"}]' || '[{"image":"ubuntu:latest"}]') }}
     env:
       CI_EXPECT_DOCTOR_REFUSAL: ${{ matrix.expect_refusal || '0' }}
     steps:
