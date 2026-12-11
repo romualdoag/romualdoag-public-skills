@@ -518,6 +518,44 @@ def consensus_tests(w):
     return r
 
 
+def o21_gps_and_quarter_hour_tests(w):
+    """O21: a chosen date a non-whole-hour quarter-hour gap (<= 14 h) from the camera
+    clock is flagged, never silent; a GPS-derived offset contradicting Takeout is
+    ignored (stale GPS stamp)."""
+    r = {}
+    lib, dest = f"{w}/o21lib", f"{w}/o21dest"
+    # A: chosen Takeout 10 h 15 min from the camera clock (real file offset, so the
+    # Takeout meaning is real UTC and it wins) -> conflict, review.
+    jpg(f"{lib}/a/G.jpg")
+    exif(f"{lib}/a/G.jpg", "-DateTimeOriginal=2020:01:02 12:00:00", "-OffsetTimeOriginal=-03:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-01-03 01:15:00")}},
+              open(f"{lib}/a/G.jpg.json", "w"))
+    # B: stale GPS (-02:15) contradicting Takeout (real UTC, true -03:00) -> GPS offset
+    # ignored; Takeout converts with --tz onto the camera clock, best guess stays there.
+    jpg(f"{lib}/b/H.jpg")
+    exif(f"{lib}/b/H.jpg", "-DateTimeOriginal=2020:01:02 12:00:00",
+         "-GPSDateStamp=2020:01:02", "-GPSTimeStamp=14:15:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-01-02 15:00:00")}},
+              open(f"{lib}/b/H.jpg.json", "w"))
+    plan, _ = run_scan(lib, dest, f"{w}/o21plan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+           for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row
+           for row in csv.DictReader(open(f"{w}/o21plan/review.csv"))}
+    da = dates["a/G.jpg"]
+    r["O21 chosen value 10 h 15 min from the camera clock -> flagged/review"] = (
+        ops.get("a/G.jpg", "").startswith("_revisar/")
+        and da["status"] == "low-confidence"
+        and any("10 h 15 min" in f for f in da["flags"]))
+    db = dates["b/H.jpg"]
+    r["O21 GPS-derived offset contradicting Takeout -> GPS offset ignored"] = (
+        any("GPS-derived" in f and "ignored" in f for f in db["flags"])
+        and rev["b/H.jpg"]["best_guess"] == "2020-01-02 12:00:00"
+        and db["source"] == "EXIF DateTimeOriginal")
+    return r
+
+
 def wa_tests(w):
     """O09: WhatsApp invented EXIF time (HH:MM == WA counter, :00) -> YYYY-MM-DD_000000_NNNN."""
     import datetime as dt
@@ -2275,6 +2313,7 @@ def main():
     loops.update(ambiguous_takeout_tests(w))
     loops.update(consensus_unit_tests())
     loops.update(consensus_tests(w))
+    loops.update(o21_gps_and_quarter_hour_tests(w))
     loops.update(x05_tag_tests())
     loops.update(o08_unit_tests())
     loops.update(o08_summary_tests(w))
