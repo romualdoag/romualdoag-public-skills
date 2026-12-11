@@ -701,7 +701,6 @@ def x05_tag_tests():
     text unparsable: checked via a sabotage run against `git show HEAD:...`)."""
     sys.path.insert(0, os.path.join(SCRIPTS))
     import medialib as ml
-    import scan as org_scan
     r = {}
     # 13.25-style MKV row: duration ONLY as HMS text.
     mkv1325 = {"SourceFile": "clip.mkv", "Matroska:Duration": "00:00:02.000000000",
@@ -746,9 +745,9 @@ def x05_tag_tests():
         ml.tag({"Track2:MediaCreateDate": "2021:07:02 10:00:00",
                 "Track1:MediaCreateDate": "2021:07:01 10:00:00"}, "MediaCreateDate")
         == "2021:07:01 10:00:00")
-    r["X05 unit: scan.video_duration_s parses 13.25 HMS text"] = (
-        org_scan.video_duration_s(mkv1325) == 2.0 and org_scan.video_duration_s(mkv136x) == 2.0
-        and org_scan.video_duration_s({}) is None and org_scan.video_duration_s({"Info:Duration": 0}) is None)
+    r["X05 unit: ml.video_duration_s parses 13.25 HMS text"] = (
+        ml.video_duration_s(mkv1325) == 2.0 and ml.video_duration_s(mkv136x) == 2.0
+        and ml.video_duration_s({}) is None and ml.video_duration_s({"Info:Duration": 0}) is None)
     r["X05 unit: parse_duration numbers, N s, HMS, rejects"] = (
         ml.parse_duration(8.021) == 8.021 and ml.parse_duration("8.02 s") == 8.02
         and ml.parse_duration("00:00:08.021000000") == 8.021 and ml.parse_duration("1:02:03") == 3723.0

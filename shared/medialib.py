@@ -1040,18 +1040,11 @@ def times_agree(a, b, tol):
 
 
 def video_duration_s(m):
-    """Video length in seconds from exiftool metadata. exiftool_json runs with
-    `-n`, so Duration is usually already a number of seconds; plain '3.2 s'
-    text is accepted too. None when unknown (never guessed)."""
-    v = tag(m, "Duration")
-    if v is None:
-        return None
-    try:
-        return float(v)
-    except (TypeError, ValueError):
-        pass
-    mt = re.match(r"\s*(\d+(?:\.\d+)?)\s*s", str(v), re.I)
-    return float(mt.group(1)) if mt else None
+    """Video length in seconds from exiftool metadata, or None when unknown (never
+    guessed). Explicit group order + typed parse (X05): numeric `Info:Duration` on
+    newer exiftool and text `Matroska:Duration` ("00:00:08.021000000") on 13.25 give
+    the same value."""
+    return tag(m, "Duration", kind="duration")
 
 
 def times_contradict(a, b, tol, tz_ok=False):
@@ -1197,8 +1190,11 @@ def sidecar_claimants(name, atoms):
     return [a for a in atoms if a["stem"] == st]
 
 
-def build_units(dirs, meta, tz):
-    """Units of one capture each (see references/grouping.md). Returns (units, others)."""
+def build_units(dirs, meta, tz, no_read=frozenset()):
+    """Units of one capture each (see references/grouping.md). Returns (units, others).
+    `no_read`: absolute paths whose content must not be touched (cloud placeholders,
+    fresh files) - their Takeout times are skipped (None), so they group with empty
+    evidence and the caller holds the whole unit back (P1). Empty by default."""
     units, others = [], []
     for d, info in dirs.items():
         side = info["side"]
@@ -1212,7 +1208,8 @@ def build_units(dirs, meta, tz):
                           "edited": edited_of(p), "takeout_name": None, "sidecars": []})
         amb_json = claim_takeout_jsons(atoms, list(side))
         for a in atoms:
-            tko = read_takeout_time(os.path.join(d, a["takeout_name"])) if a["takeout_name"] else None
+            tj = os.path.join(d, a["takeout_name"]) if a["takeout_name"] else None
+            tko = read_takeout_time(tj) if tj and os.path.abspath(tj) not in no_read else None
             a["t"] = evidence_times(a["path"], meta, tko, tz)
         # 1. originals pair among themselves (edited variants kept apart)
         dir_units = [{"atoms": c, "edited": []} for c in pair_atoms([a for a in atoms if not a["edited"]])]

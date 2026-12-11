@@ -478,14 +478,20 @@ def main(argv=None):
     # metadata first: capture units are formed from capture evidence (same rules as
     # media-organize, references/grouping.md in that skill). exiftool_json runs with
     # `-n`, so Duration arrives numeric; Takeout times come from the claimed sidecars.
-    paths = [p for info in dirs.values() for _, p in info["media"]] + \
-            [p for info in dirs.values() for _, p in info["side"].values() if p.lower().endswith(".xmp")]
+    # P1: placeholders and fresh files are NEVER read (a read would trigger the
+    # cloud download, or catch a half-written file). They still join their unit
+    # with empty metadata, and the whole unit waits below.
+    noread = {os.path.abspath(p) for p in placeholders | fresh}
+    paths = [p for info in dirs.values() for _, p in info["media"]
+             if os.path.abspath(p) not in noread] + \
+            [p for info in dirs.values() for _, p in info["side"].values()
+             if p.lower().endswith(".xmp") and os.path.abspath(p) not in noread]
     try:
         meta = ml.exiftool_json(paths)
     except RuntimeError as exc:
         sys.stderr.write("WARNING: %s - embedded dates unavailable; only filename dates are used.\n" % exc)
         meta = {}
-    raw_units, side_others = ml.build_units(dirs, meta, tz)
+    raw_units, side_others = ml.build_units(dirs, meta, tz, no_read=noread)
     for g in sorted(raw_units, key=lambda g: g["main"]):
         g = {"dir": g["dir"], "root": g["root"], "members": g["members"] + g["edited"],
              "sidecars": g["sidecars"], "takeout": g["takeout"], "takeouts": g["takeouts"]}
@@ -516,7 +522,10 @@ def main(argv=None):
             res["capture_date"], res["date_source"] = resolve_capture(g, meta, tz)
             res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image")
                             for p in g["members"]]
-            res["sidecars"] = [file_rec(p, g["root"], "sidecar") for p in g["sidecars"]]
+            # P2: the Takeout json travels with the unit (apply renames/moves
+            # files + sidecars together; a json left behind would orphan geo data).
+            res["sidecars"] = [file_rec(p, g["root"], "sidecar")
+                               for p in sorted(set(g["sidecars"]) | set(g["takeouts"].values()))]
             units.append(res)
     finally:
         shutil.rmtree(work, ignore_errors=True)
