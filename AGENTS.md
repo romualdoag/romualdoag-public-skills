@@ -7,7 +7,9 @@ In Progress, read it with `gh issue view <N>`, meet its Definition of Done, open
 Never track status in repo files (`plan/BACKLOG.md` is only a pointer).
 Before starting, check the issue's native dependencies ("Blocked by" in the sidebar, or
 `gh api repos/romualdoag/romualdoag-public-skills/issues/<N>/dependencies/blocked_by -q '.[].number'`):
-never start an issue whose blockers are open, and never run two issues of the same `lane:` (same files) in parallel. The user writes in Brazilian
+never start an issue whose blockers are open, and never run two issues of the same `lane:` (same files) in parallel.
+Before coding AND before reviewing, read `plan/PITFALLS.md` (mistakes already made here, IDs P1-P17);
+the PR template asks which pitfalls apply and how they are covered. The user writes in Brazilian
 Portuguese; answer them in pt-BR. Code, comments and SKILL.md are in English.
 
 ## What this repo is

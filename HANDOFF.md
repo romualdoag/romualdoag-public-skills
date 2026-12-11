@@ -1,7 +1,7 @@
 # HANDOFF - START HERE (state as of 2026-12-10)
 
 Any agent/model: read this file, then `AGENTS.md` (contract), `plan/DECISIONS.md` (every user
-decision, do not re-ask), `plan/ROADMAP.md` (order). **Work items (cards) live in GitHub, not in files:**
+decision, do not re-ask), `plan/ROADMAP.md` (order), `plan/PITFALLS.md` (mistakes already made - P1-P17). **Work items (cards) live in GitHub, not in files:**
 board https://github.com/users/romualdoag/projects/1 , issues https://github.com/romualdoag/romualdoag-public-skills/issues
 (`gh issue view <N>`; PR with `Closes #<N>`). `plan/BACKLOG.md` is only a pointer + ID->issue map. The user writes in
 Brazilian Portuguese: answer in pt-BR. Code, comments, SKILL.md, plan files: English.
