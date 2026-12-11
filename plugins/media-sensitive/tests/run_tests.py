@@ -105,6 +105,7 @@ def gradient(path):
 
 def main():
     work = tempfile.mkdtemp(prefix="ms-tests-")
+    os.environ["XDG_CACHE_HOME"] = os.path.join(work, "xdg")  # P7: never the real user cache
     try:
         run(work)
     finally:
@@ -279,6 +280,14 @@ def run(work):
           r.returncode == 0 and "P.mp4" not in in_units and "P.jpg" not in in_units
           and "P.mp4" in skipped3 and "P.jpg" in skipped3
           and "P.jpg" in skipped3["P.mp4"], str(sorted(skipped3)))
+    # the same verdict with the cache disabled: the gate is behavioural, not cache-made
+    r = scan([lib], os.path.join(work, "outc4"), mock, ["--min-age", "10", "--cache", ""])
+    plan4 = plan_of(os.path.join(work, "outc4"))
+    in_units4 = [os.path.basename(f["path"]) for u in plan4["units"] for f in u["files"]]
+    skipped4 = {os.path.basename(s["path"]): s["reason"] for s in plan4["skipped"]}
+    check("X03: whole-unit wait with the cache disabled",
+          r.returncode == 0 and "P.mp4" not in in_units4 and "P.jpg" not in in_units4
+          and "P.jpg" in skipped4.get("P.mp4", ""), str(sorted(skipped4)))
 
     # refusals
     r = scan([os.path.join(lib, "Old.photoslibrary")], os.path.join(work, "o3"), mock)

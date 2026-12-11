@@ -111,9 +111,9 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def file_rec(path, root, role, cache=None):
+def file_rec(path, root, role, cache=None, min_age_s=0):
     st = os.stat(path)
-    h = ml.sha256_cached(cache, path) if cache is not None else sha256_of(path)
+    h = ml.sha256_cached(cache, path, min_age_s=min_age_s) if cache is not None else sha256_of(path)
     return {"path": path, "rel": os.path.relpath(path, root), "role": role,
             "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": h}
 
@@ -746,10 +746,10 @@ def main(argv=None):
             res["id"] = uid
             res["capture_date"], res["date_source"] = resolve_capture(g, meta, tz)
             res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image",
-                                      cache) for p in g["members"]]
+                                      cache, a.min_age * 60) for p in g["members"]]
             # P2: the Takeout json travels with the unit (apply renames/moves
             # files + sidecars together; a json left behind would orphan geo data).
-            res["sidecars"] = [file_rec(p, g["root"], "sidecar", cache)
+            res["sidecars"] = [file_rec(p, g["root"], "sidecar", cache, a.min_age * 60)
                                for p in sorted(set(g["sidecars"]) | set(g["takeouts"].values()))]
             units.append(res)
     finally:
@@ -783,9 +783,10 @@ def main(argv=None):
                       sum(1 for u in units if u["tier"] == "review")))
     s = {t: sum(1 for u in units if u["tier"] == t) for t in ("sensitive", "review", "safe")}
     if cache is not None:
+        pruned = cache.prune(roots)
         cache.commit()
-        sys.stderr.write("content cache: sha256 %d hits %d misses (%s)\n"
-                         % (cache.hits("sha256"), cache.misses("sha256"), a.cache))
+        sys.stderr.write("content cache: sha256 %d hits %d misses, pruned %d (%s)\n"
+                         % (cache.hits("sha256"), cache.misses("sha256"), pruned, a.cache))
         cache.close()
     print("scanned %d unit(s): %d sensitive, %d review, %d safe; %d skipped; %d excluded (Live Photo/HEIC, not analysed). Report: %s" % (
         len(units), s["sensitive"], s["review"], s["safe"], len(skipped), len(excluded), os.path.join(out, "report.html")))

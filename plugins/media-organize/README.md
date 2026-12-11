@@ -60,10 +60,15 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
 - **Bibliotecas vivas:** pula arquivos (e grupos) alterados nos últimos 10 min
   e placeholders do iCloud; rodadas incrementais.
 - **Takeout em partes:** passe todas as partes (`Takeout`, `Takeout (1)`…): o
- `.json`, o parceiro Live ou a cópia `-edited/-editado/-editada` é procurado
- na parte irmã do mesmo export pelo caminho do álbum; sem JSON, o resumo avisa com contagens
- (sem nomes de arquivo). `metadados.json` do álbum não é sidecar órfão; XMP
- sem mídia recebe aviso com contagens.
+`.json`, o parceiro Live ou a cópia `-edited/-editado/-editada` é procurado
+na parte irmã do mesmo export pelo caminho do álbum; sem JSON, o resumo avisa com contagens
+(sem nomes de arquivo). `metadados.json` do álbum não é sidecar órfão; XMP
+sem mídia recebe aviso com contagens.
+- **Cache persistente:** a segunda passada reaproveita o cache de conteúdo
+  (`--cache FILE`; padrão no cache do usuário, `medialib.default_cache_path()`).
+  Ele guarda caminhos com tamanhos e linhas exiftool (datas, GPS quando houver)
+  - nenhum byte de mídia. `--cache ""` desliga; apagar
+  `media-tools/shared-cache.sqlite3*` limpa.
 
 ## Pré-requisitos
 

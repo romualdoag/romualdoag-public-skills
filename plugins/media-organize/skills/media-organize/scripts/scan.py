@@ -288,7 +288,7 @@ def main():
              if ext_of(p) == "xmp" and os.path.abspath(p) not in ph_set]
     cache = ml.SharedCache(a["cache"]) if a["cache"] else None
     print(f"reading metadata of {len(paths)} files with exiftool ...", file=sys.stderr)
-    meta = ml.exiftool_json_cached(cache, paths)
+    meta = ml.exiftool_json_cached(cache, paths, min_age_s=a["min_age"] * 60)
     if cache is not None:
         print("metadata cache: %d hits, %d misses (%s)" % (cache.hits(), cache.misses(), a["cache"]),
               file=sys.stderr)
@@ -527,6 +527,9 @@ def main():
         tfolders_line = f"target folders: {len(years)} (see plan.csv)"
     else:
         tfolders_line = "target folders: " + ", ".join(f"{k}={v}" for k, v in sorted(years.items()))
+    # the placeholder count is placeholders only: ph_wait also holds the settled
+    # members of units that wait because of one placeholder (X03)
+    n_ph = sum(1 for _r, p, _rr in ph_wait if os.path.abspath(p) in ph_set)
     lines = [f"files scanned: {len(files)}   groups (photo/video + sidecars): {len(planned)}",
              f"operations: {len(ops)}   ignored: {len(others)}",
              "status: " + ", ".join(f"{k}={v}" for k, v in st_c.most_common()),
@@ -534,7 +537,7 @@ def main():
              f"groups with sequence suffix (same second): {seq}",
              tfolders_line,
              f"review needed: {len(review)} (see review.csv)",
-             f"skipped: {len(ph_wait)} cloud placeholder(s), {len(fresh)} still changing"]
+             f"skipped: {n_ph} cloud placeholder(s), {len(fresh)} still changing"]
     n_wa = sum(1 for g in planned if g["date"].get("wa_invented_time"))
     if n_wa:
         lines.append(f"WhatsApp invented time (flag {ml.WA_INVENTED_FLAG}): {n_wa} group(s) - only "
@@ -585,6 +588,7 @@ def main():
                      "see references/apple-photos.md)")
     open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     if cache is not None:
+        cache.prune(a["src"])
         cache.close()
     print("\n".join(lines))
     # privacy (F3): only summary.txt is safe to paste elsewhere - the plan path

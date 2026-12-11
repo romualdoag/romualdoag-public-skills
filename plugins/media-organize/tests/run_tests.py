@@ -13,6 +13,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "skills", "media-organize", "scripts")
@@ -164,6 +165,8 @@ def x03_tests(w):
     clib = f"{w}/xclib"
     jpg(f"{clib}/A.jpg")
     exif(f"{clib}/A.jpg", "-DateTimeOriginal=2020:01:02 10:00:00")
+    t_old = time.time() - 3600  # settled: young files are read but never stored
+    os.utime(f"{clib}/A.jpg", (t_old, t_old))
     cc = f"{w}/xcache.sqlite3"
     outs = []
     for i in ("xc1", "xc2"):
@@ -176,6 +179,37 @@ def x03_tests(w):
         p1["operations"] == p2["operations"] and p1["ignored"] == p2["ignored"])
     r["X03 second scan re-reads 0 files from the cache"] = (
         " 0 hits" in outs[0] and " 0 misses" in outs[1])
+    # P6: two scans in parallel share one cache file - both succeed, same plan
+    cc2 = f"{w}/xcache2.sqlite3"
+    procs = [subprocess.Popen([sys.executable, "-I", f"{SCRIPTS}/scan.py", clib,
+                               "--dest", f"{w}/xcdest", "--out", f"{w}/xp{i}",
+                               "--tz", TZ, "--min-age", "0", "--cache", cc2],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             for i in (1, 2)]
+    for p in procs:
+        p.wait()
+    q1 = json.load(open(f"{w}/xp1/plan.json")) if procs[0].returncode == 0 else None
+    q2 = json.load(open(f"{w}/xp2/plan.json")) if procs[1].returncode == 0 else None
+    r["X03 two scans in parallel share one cache file"] = (
+        [p.returncode for p in procs] == [0, 0] and q1 is not None
+        and q1["operations"] == q2["operations"] and q1["ignored"] == q2["ignored"])
+    # whole-unit gate with the cache disabled: same verdict, and summary.txt
+    # counts placeholders only (not the settled members held back with them)
+    if os.stat(stub).st_blocks == 0:
+        pnc = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", f"{w}/xdestnc",
+                  "--out", f"{w}/xplannc", "--tz", TZ, "--min-age", "0", "--cache", ""],
+                 ok=False)
+        nplan = json.load(open(f"{w}/xplannc/plan.json"))
+        nops = {os.path.relpath(o["src"], lib) for o in nplan["operations"]}
+        summary = open(f"{w}/xplannc/summary.txt").read()
+        r["X03 whole-unit wait with the cache disabled"] = (
+            pnc.returncode == 0 and not nops
+            and any("whole unit" in i["reason"] for i in nplan["ignored"]))
+        r["X03 summary counts placeholders, not held-back members"] = (
+            "skipped: 1 cloud placeholder(s)" in summary)
+    else:
+        r["X03 whole-unit wait with the cache disabled (FS allocates: skipped)"] = True
+        r["X03 summary counts placeholders, not held-back members (FS allocates: skipped)"] = True
     return r
 
 
@@ -1471,6 +1505,7 @@ def takeout_parts_tests(w):
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
+    os.environ["XDG_CACHE_HOME"] = os.path.join(w, "xdg-cache")  # P7: never the real user cache
     if os.listdir(w):
         w = tempfile.mkdtemp(prefix="run-", dir=w)
     lib, dest = f"{w}/lib", f"{w}/dest"

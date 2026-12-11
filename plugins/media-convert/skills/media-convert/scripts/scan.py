@@ -30,7 +30,10 @@ Writes only to PLAN_DIR: plan.json (deterministic: sorted keys, only `created` v
 report.csv, review.csv, report.html (class counts, per-file reason, planned losses, estimated work,
 a quality section with the D4 thresholds, and a per-item quality column: `n/a` for
 never-touch classes, `pending` for convertible items at scan time, the final item status
-after apply), summary.txt. The decision table lives in convlib.py
+after apply), summary.txt - plus the shared content cache
+(see --cache above: a sqlite file of file paths with sizes, SHA-256 hashes and
+exiftool rows, i.e. dates and GPS when the file has them; no media bytes).
+Pass --cache "" to disable it. The decision table lives in convlib.py
 (SPEC section 1, first match wins); every item carries its rule id and a reason.
 """
 import argparse
@@ -439,7 +442,8 @@ def scan(a):
             unit_wait[p] = r
     need_meta = [p for p in need_meta if p not in unit_wait]
     try:
-        metas = ml.exiftool_json_cached(cache, need_meta, extra=["-a"])
+        metas = ml.exiftool_json_cached(cache, need_meta, extra=["-a"],
+                                        min_age_s=st["min_age_s"])
     except RuntimeError as e:
         sys.exit(str(e))
 
@@ -460,7 +464,8 @@ def scan(a):
             return False
         todo = [s for s in stills if s not in still_cache]
         if todo:
-            got = ml.exiftool_json_cached(cache, todo, extra=["-a"])
+            got = ml.exiftool_json_cached(cache, todo, extra=["-a"],
+                                          min_age_s=st["min_age_s"])
             for s in todo:
                 still_cache[s] = ml.tag(got.get(os.path.abspath(s), {}), "ContentIdentifier", "MediaGroupUUID")
         return any(still_cache.get(s) == cid for s in stills)
@@ -489,7 +494,8 @@ def scan(a):
             return True
         todo = [s for s in stills if s not in motion_cache]
         if todo:
-            got = ml.exiftool_json_cached(cache, todo, extra=["-a"])
+            got = ml.exiftool_json_cached(cache, todo, extra=["-a"],
+                                          min_age_s=st["min_age_s"])
             for s in todo:
                 motion_cache[s] = cl_marks_motion(got.get(os.path.abspath(s), {})) or json_marks_motion(s, siblings)
         return any(motion_cache.get(s) for s in stills)
@@ -550,7 +556,7 @@ def scan(a):
             if subs_out:
                 item["subtitle_sidecars"] = subs_out
             item["sidecars_renamed"] = sidecar_moves(p, abs_t, st)
-            item["sha256"] = ml.sha256_cached(cache, p)
+            item["sha256"] = ml.sha256_cached(cache, p, min_age_s=st["min_age_s"])
             item["video"] = video_summary(probe, hdr)
             pa = cl.pts_analysis(packet_pts(ffprobe, p))
             item["vfr"], item["pts_digest"], item["pts_count"] = pa["vfr"], pa["pts_digest"], pa["count"]
@@ -566,10 +572,11 @@ def scan(a):
     for n, it in enumerate(items, 1):
         it["id"] = "%06d" % n
     if cache is not None:
+        pruned = cache.prune(roots)
         cache.commit()
-        print("content cache: sha256 %d hits %d misses, exiftool %d hits %d misses (%s)"
+        print("content cache: sha256 %d hits %d misses, exiftool %d hits %d misses, pruned %d (%s)"
               % (cache.hits("sha256"), cache.misses("sha256"), cache.hits("exiftool"),
-                 cache.misses("exiftool"), a.cache), file=sys.stderr)
+                 cache.misses("exiftool"), pruned, a.cache), file=sys.stderr)
         cache.close()
     plan = {"version": PLAN_VERSION,
             "created": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),

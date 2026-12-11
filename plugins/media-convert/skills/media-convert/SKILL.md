@@ -21,7 +21,10 @@ Pipeline position: `media-repair -> media-organize -> media-dedup -> media-sensi
 
 ## Golden rules
 1. **Not touching a file is a valid, often the best, outcome.** Most files end as `keep` or `never`.
-2. **Scan is read-only.** It writes only to `--out PLAN_DIR`. `apply.py` is a dry-run unless you pass `--apply`.
+2. **Scan is read-only.** It writes only to `--out PLAN_DIR` plus the shared content cache
+(`--cache FILE`, default under the user cache dir): file paths with sizes, SHA-256 hashes and
+exiftool rows (dates, GPS when the file has them) - no media bytes. Pass `--cache ""` to disable
+it; delete `<cache dir>/media-tools/shared-cache.sqlite3*` to wipe it. `apply.py` is a dry-run unless you pass `--apply`.
 3. **Correctness over speed:** every candidate is probed and fully decoded (`ffmpeg -xerror -f null`)
    before it can be planned; a broken file is `repair-first`, never converted.
 4. **Never invent data.** Cases the spec refuses to guess are `review`, with the loss named.
@@ -42,7 +45,8 @@ Without libx265, 10-bit/HDR items are marked `review` ("BLOCKED: libx265 missing
 python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR]... [--min-age 10m] [--include-excluded] [--cache FILE]
 ```
 A second scan of an unchanged library reuses the shared content cache (default under the
-user cache dir, `--cache` overrides it): file hashes and metadata are barely re-read.
+user cache dir, `--cache` overrides it, `--cache ""` disables it): file hashes and metadata are barely re-read.
+The cache stores file paths with sizes, hashes and full exiftool rows (dates, GPS) - no media bytes.
 A young file or a cloud placeholder holds back its WHOLE capture unit (the video with its
 same-stem stills and Takeout json), which is then planned as `never`/`N3`.
 Scan skips `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter case, at any

@@ -27,7 +27,8 @@ in `plan.json` under `excluded` (reason `user rule: Live Photo/HEIC`), counted i
 thumbnail in `report.html`, and `apply.py`/`undo.py` refuse them even if `review.csv` or the plan is
 edited. Tell the user these files were left out; never offer to analyse them. exiftool is required.
 
-1. Read-only: never writes inside the scanned folders; refuses `*.photoslibrary`; skips cloud
+1. Read-only: never writes inside the scanned folders (reports go to `--out`, plus the
+   shared content cache below); refuses `*.photoslibrary`; skips cloud
    placeholders and files modified in the last 10 minutes (`--min-age`) - always the whole
    unit, never just the file.
 2. Never guess: without onnxruntime/numpy and verified models the scan stops and prints the fix.
@@ -51,7 +52,9 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    `--sensitive-at`, `--review-at`, `--min-age`, `--no-second-opinion` (nothing can then be
    `sensitive`), `--no-blur`, `--cache FILE` (shared content cache; default under the user
    cache dir - a second scan of an unchanged library re-hashes 0 files; a young file or a
-   cloud placeholder holds back its WHOLE unit). Outputs: `plan.json`, `report.csv`, `report.html`, `summary.txt`,
+   cloud placeholder holds back its WHOLE unit). This skill caches hashes only (file paths
+   with sizes and SHA-256 - never exiftool rows, dates or GPS); `--cache ""` disables it,
+   deleting `<cache dir>/media-tools/shared-cache.sqlite3*` wipes it. Outputs: `plan.json`, `report.csv`, `report.html`, `summary.txt`,
    `review.csv`, `thumbs/`.
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short

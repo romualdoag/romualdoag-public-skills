@@ -246,13 +246,219 @@ def t_unit_skip(fail, tmp):
 
 
 def t_default_path(fail, tmp):
+    prev = os.environ.get("XDG_CACHE_HOME")
     os.environ["XDG_CACHE_HOME"] = tmp
     try:
         p = ml.default_cache_path()
     finally:
-        del os.environ["XDG_CACHE_HOME"]
+        if prev is None:
+            del os.environ["XDG_CACHE_HOME"]
+        else:
+            os.environ["XDG_CACHE_HOME"] = prev
     if p != os.path.join(tmp, "media-tools", "shared-cache.sqlite3"):
         fail("default cache path must live under XDG_CACHE_HOME, got %r" % (p,))
+
+
+def t_change_during_read(fail, tmp):
+    p = os.path.join(tmp, "grow.bin")
+    _w(p, b"A" * 100)
+    _old(p)
+    c = ml.SharedCache(os.path.join(tmp, "c.sqlite3"))
+    if ml.sha256_cached(c, p) != hashlib.sha256(b"A" * 100).hexdigest():
+        fail("setup: first hash must be of the file content")
+    with open(p, "ab") as fh:
+        fh.write(b"C" * 50)
+    _old(p)  # settled, so only the mid-read guard can save this entry
+    mid = hashlib.sha256(b"A" * 100 + b"C" * 50).hexdigest()
+    orig = ml.sha256_file
+
+    def sneaky(path):
+        h = orig(path)
+        with open(path, "ab") as fh:  # the file grows AFTER it was hashed
+            fh.write(b"B" * 100)
+        return h
+
+    ml.sha256_file = sneaky
+    try:
+        got = ml.sha256_cached(c, p)
+    finally:
+        ml.sha256_file = orig
+    if got != mid:
+        fail("hash must come from the bytes that were read, got %r" % (got,))
+    if c.get(p, "sha256") is not None:
+        fail("a file that changed while it was hashed must not be cached (TOCTOU)")
+    final = hashlib.sha256(b"A" * 100 + b"C" * 50 + b"B" * 100).hexdigest()
+    if ml.sha256_cached(c, p) != final:
+        fail("after a mid-read change the next hash must reflect the new content")
+    c.close()
+
+
+def t_same_size_same_mtime(fail, tmp):
+    p = os.path.join(tmp, "same.bin")
+    _w(p, b"A" * 100)
+    _old(p)
+    c = ml.SharedCache(os.path.join(tmp, "c.sqlite3"))
+    h1 = ml.sha256_cached(c, p)
+    before = os.stat(p)
+    with open(p, "r+b") as fh:  # same size, new content
+        fh.seek(0)
+        fh.write(b"B")
+    os.utime(p, (before.st_atime, before.st_mtime))  # ... with the mtime restored
+    if ml.sha256_cached(c, p) == h1:
+        fail("same-size edit with restored mtime must miss (ctime/inode guard)")
+    c.close()
+
+
+def t_young_never_stored(fail, tmp):
+    p = os.path.join(tmp, "young.bin")
+    _w(p)  # mtime is now: still syncing/extracting
+    c = ml.SharedCache(os.path.join(tmp, "c.sqlite3"))
+    if c.put(p, "k", "v") is not False:
+        fail("put of a young file must refuse (return False), not store")
+    h = ml.sha256_cached(c, p)
+    if c.get(p, "sha256") is not None:
+        fail("the hash of a young file must be computed but never stored")
+    if c.hits("sha256") != 0:
+        fail("young file reads must never be hits, stats %r" % (c.stats,))
+    _old(p)  # settled: caching works again
+    ml.sha256_cached(c, p)
+    if c.get(p, "sha256") != h:
+        fail("settled files must be cached")
+    c.close()
+
+
+def t_parallel_scans(fail, tmp):
+    db = os.path.join(tmp, "c.sqlite3")
+    errs = []
+
+    def holder():
+        try:
+            c = ml.SharedCache(db)
+            p = os.path.join(tmp, "hold.bin")
+            _w(p)
+            _old(p)
+            c.put(p, "k", "v")
+            time.sleep(6)  # hold the write transaction open, like a long scan
+            c.commit()
+            c.close()
+        except Exception as exc:  # noqa: BLE001
+            errs.append("holder: %r" % (exc,))
+
+    def writer():
+        try:
+            time.sleep(0.5)
+            c = ml.SharedCache(db)
+            p = os.path.join(tmp, "w.bin")
+            _w(p)
+            _old(p)
+            c.put(p, "k2", "v2")  # must wait on the lock, never crash
+            c.commit()
+            if c.get(p, "k2") != "v2":
+                errs.append("writer: entry lost")
+            c.close()
+        except Exception as exc:  # noqa: BLE001
+            errs.append("writer: %r" % (exc,))
+
+    th = threading.Thread(target=holder)
+    tw = threading.Thread(target=writer)
+    th.start()
+    tw.start()
+    th.join(60)
+    tw.join(60)
+    if th.is_alive() or tw.is_alive():
+        fail("parallel scans deadlocked")
+    if errs:
+        fail("two scans sharing one cache file must not fail: %r" % (errs,))
+
+
+def t_degrade_no_crash(fail, tmp):
+    c = ml.SharedCache(tmp)  # a directory, not a file: unusable
+    if not c.degraded:
+        fail("an unusable cache path must degrade, not crash")
+    if c.get(os.path.join(tmp, "nope"), "k") is not None:
+        fail("a degraded cache must always miss")
+    if c.put(os.path.join(tmp, "nope"), "k", "v") is not False:
+        fail("a degraded cache must refuse puts")
+    c.commit()
+    c.close()  # must not raise
+    if c.prune([tmp]) != 0:
+        fail("prune on a degraded cache must be a no-op")
+    c2 = ml.SharedCache(os.path.join("/proc", "no-such-dir-x03", "c.sqlite3"))
+    if not c2.degraded:
+        fail("an unwritable cache dir must degrade, not crash")
+    c2.close()
+
+
+def t_wal_mode(fail, tmp):
+    c = ml.SharedCache(os.path.join(tmp, "c.sqlite3"))
+    try:
+        mode = c.db.execute("PRAGMA journal_mode").fetchone()[0].lower()
+    except (sqlite3.Error, TypeError):
+        mode = "?"
+    if mode != "wal":
+        fail("cache must run in WAL mode for concurrent scans, got %r" % (mode,))
+    c.close()
+
+
+def t_prune(fail, tmp):
+    db = os.path.join(tmp, "c.sqlite3")
+    keep = os.path.join(tmp, "keep.bin")
+    _w(keep)
+    _old(keep)
+    gone = os.path.join(tmp, "gone.bin")
+    _w(gone)
+    _old(gone)
+    other_roots = [os.path.join(tmp, "unmounted")]  # never scanned: prune must not touch it
+    c = ml.SharedCache(db)
+    c.put(keep, "k", "v")
+    c.put(gone, "k", "v")
+    c.db.execute(  # a pre-version row (no _shared_cache marker): stale by definition
+        "INSERT OR REPLACE INTO media_cache "
+        "(path, size, mtime_ns, ctime_ns, ino, dev, versions, key, value) "
+        "VALUES (?,?,?,?,?,?,?,?,?)",
+        (os.path.realpath(keep),) + ml.SharedCache._stat_tuple(os.stat(keep)) + ("{}", "oldkey", '"old"'))
+    c.commit()
+    os.unlink(gone)
+    n = c.prune([tmp])
+    if n != 2:
+        fail("prune must drop the missing-file row and the stale-version row, dropped %d" % n)
+    if c.get(keep, "k") != "v":
+        fail("prune must keep live rows")
+    if c.db.execute("SELECT COUNT(*) FROM media_cache WHERE key='oldkey'").fetchone()[0] != 0:
+        fail("stale-version rows must be deleted, not just missed")
+    if c.db.execute("SELECT COUNT(*) FROM media_cache WHERE path=?", (os.path.realpath(gone),)).fetchone()[0] != 0:
+        fail("rows of missing files must be deleted")
+    if c.prune(other_roots) != 0:
+        fail("prune limited to other roots must not touch this library's rows")
+    c.close()
+
+
+def t_symlink_exif(fail, tmp):
+    if not shutil.which("exiftool") or not shutil.which("ffmpeg"):
+        print("skip symlink exif cache test (no exiftool/ffmpeg)")
+        return
+    import subprocess
+    p = os.path.join(tmp, "e.jpg")
+    r = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y",
+                        "-f", "lavfi", "-i", "color=red:size=32x24", "-frames:v", "1", p],
+                       capture_output=True)
+    if r.returncode != 0:
+        print("skip symlink exif cache test (no ffmpeg)")
+        return
+    _old(p)
+    link = os.path.join(tmp, "link.jpg")
+    try:
+        os.symlink(p, link)
+    except OSError:
+        return  # no symlinks here: skip
+    c = ml.SharedCache(os.path.join(tmp, "c.sqlite3"))
+    rows = ml.exiftool_json_cached(c, [p, link])
+    ap, al = os.path.abspath(p), os.path.abspath(link)
+    if ap not in rows or al not in rows:
+        fail("symlink and target must BOTH resolve (got %r)" % (sorted(rows),))
+    elif rows[ap] != rows[al]:
+        fail("symlink and target must share the same row")
+    c.close()
 
 
 def run_all():
@@ -263,6 +469,8 @@ def run_all():
         failures.append("test_shared_cache: " + msg)
 
     tmp = tempfile.mkdtemp(prefix="shared-cache-test-")
+    prev_xdg = os.environ.get("XDG_CACHE_HOME")
+    os.environ["XDG_CACHE_HOME"] = os.path.join(tmp, "xdg")  # P7: never the real user cache
     try:
         t_cache_roundtrip(fail, tmp)
         t_invalidate_on_change(fail, tmp)
@@ -275,7 +483,19 @@ def run_all():
         t_exiftool_cached(fail, tmp)
         t_unit_skip(fail, tmp)
         t_default_path(fail, tmp)
+        t_change_during_read(fail, tmp)
+        t_same_size_same_mtime(fail, tmp)
+        t_young_never_stored(fail, tmp)
+        t_parallel_scans(fail, tmp)
+        t_degrade_no_crash(fail, tmp)
+        t_wal_mode(fail, tmp)
+        t_prune(fail, tmp)
+        t_symlink_exif(fail, tmp)
     finally:
+        if prev_xdg is None:
+            del os.environ["XDG_CACHE_HOME"]
+        else:
+            os.environ["XDG_CACHE_HOME"] = prev_xdg
         shutil.rmtree(tmp, ignore_errors=True)
     return failures
 

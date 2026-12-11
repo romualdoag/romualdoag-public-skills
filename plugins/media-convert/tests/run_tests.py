@@ -1440,6 +1440,15 @@ def x03_tests():
         w = ({os.path.basename(i["src"]): i for i in plan5["items"]} if plan5 else {}).get("u_long.mov")
         check(w is not None and w["class"] != "never",
               "X03: settled unit is still planned, got %s" % (w and (w["class"], w["rule"]),))
+        # the same whole-unit verdict with the cache disabled: the gate is behavioural
+        os.utime(still, None)
+        p6 = run(os.path.join(tmp, "p6"), "--cache", "", "--min-age", "10")
+        plan6 = plan_of(p6, os.path.join(tmp, "p6"))
+        z = ({os.path.basename(i["src"]): i for i in plan6["items"]} if plan6 else {}).get("u_long.mov")
+        check(z is not None and (z["class"], z["rule"]) == ("never", "N3")
+              and "capture unit waits" in z["reason"],
+              "X03: whole-unit wait with the cache disabled, got %s"
+              % (z and (z["class"], z["rule"], z["reason"]),))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -1818,26 +1827,30 @@ if __name__ == "__main__":
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
             sys.exit("missing tool: " + tool)
-    mocked_rules()
-    c06_pure()
-    doctor_test()
-    real_tests()
-    convert_tests()
-    c06_real()
-    c04_pure()
-    c04_real()
-    n4b_tests()
-    x03_tests()
-    g2_excludes()
-    c05_docs()
-    c05_decide()
-    c05_colour()
-    c05_report_scan()
-    c05_refused_failed()
-    c05_report_apply()
-    guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
-                           capture_output=True, text=True)
-    print(guard.stdout, end="")
-    check(guard.returncode == 0, "X01 Photos-library guard tests (test_photos_guard.py)")
+    os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-xdg-")  # P7: never the real user cache
+    try:
+        mocked_rules()
+        c06_pure()
+        doctor_test()
+        real_tests()
+        convert_tests()
+        c06_real()
+        c04_pure()
+        c04_real()
+        n4b_tests()
+        x03_tests()
+        g2_excludes()
+        c05_docs()
+        c05_decide()
+        c05_colour()
+        c05_report_scan()
+        c05_refused_failed()
+        c05_report_apply()
+        guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
+                               capture_output=True, text=True)
+        print(guard.stdout, end="")
+        check(guard.returncode == 0, "X01 Photos-library guard tests (test_photos_guard.py)")
+    finally:
+        shutil.rmtree(os.environ["XDG_CACHE_HOME"], ignore_errors=True)
     print("%d checks, %d failed" % (CHECKS, len(FAILS)))
     sys.exit(1 if FAILS else 0)
