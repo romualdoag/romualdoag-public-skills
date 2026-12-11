@@ -89,11 +89,14 @@ instead of fixing dates by hand.
 - AAE edit history does not re-import as editable history; the exported
   render is a new photo. Export the edited renders too if the look matters.
 - XMP sidecars do not re-import dates into Photos reliably: the file's own
-  EXIF is what Photos reads back. If re-import matters, stamp approved
-  dates into the organised **copies** first
-  (`exiftool -XMP-photoshop:DateCreated=... FILE.xmp` only on copies,
-  never on originals - see
-  [date-recovery.md](date-recovery.md)), then import.
+  EXIF is what Photos reads back. If re-import matters, stamp the approved
+  date into the EXIF of the organised **copy** itself first
+  (`exiftool -overwrite_original "-EXIF:DateTimeOriginal=YYYY:MM:DD HH:MM:SS" "-EXIF:CreateDate=YYYY:MM:DD HH:MM:SS" COPY.jpg`
+  only on copies, never on originals), then import. Writing the date into
+  the sidecar is not enough here: that leaves the copy's EXIF (the date
+  Photos reads) unchanged. (Without re-import, keep
+  the date in the copy's XMP sidecar instead of touching bytes - see
+  [date-recovery.md](date-recovery.md).)
 - iCloud: import with sync on duplicates everything to every device.
   Import small, verify, then continue.
 
