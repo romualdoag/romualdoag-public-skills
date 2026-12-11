@@ -971,6 +971,107 @@ def g4_tests(w):
     return r
 
 
+def o08_unit_tests():
+    """O08: scan performance - set membership instead of quadratic list scans.
+
+    review_csv_rows: 60k groups must select the review.csv rows in < 2 s
+    (the old `g not in review` compared dicts, O(planned x review)).
+    partition_by_freshness: 20k young files must split waiting/ready in < 2 s.
+    Both are checked byte-identical against the naive selection on a sample.
+    """
+    import time as _time
+    sys.path.insert(0, SCRIPTS)
+    import scan as _scan
+    r = {}
+    rows_fn = getattr(_scan, "review_csv_rows", None)
+    part_fn = getattr(_scan, "partition_by_freshness", None)
+    r["O08 review_csv_rows helper exists (set-based, not quadratic)"] = callable(rows_fn)
+    r["O08 partition_by_freshness helper exists (set-based)"] = callable(part_fn)
+    if not callable(rows_fn) or not callable(part_fn):
+        return r  # old code: nothing below can pass
+    inv = _scan.ml.WA_INVENTED_FLAG
+
+    def fake_group(i, flags=(), n_members=1):
+        members = [f"/lib/g/img_{i:05d}_{j}.jpg" for j in range(n_members)]
+        return {"main": members[0], "members": members, "edited": [], "sidecars": [],
+                "takeouts": {}, "dir": "/lib/g",
+                "date": {"flags": list(flags), "status": "ok", "datetime": None,
+                         "source": "filename", "confidence": "low", "candidates": [],
+                         "floor_year": ""}}
+
+    # correctness on a sample: identical rows (order + membership) to the naive scan
+    small = [fake_group(i, ["tz conflict"] if i % 7 == 0 else [inv] if i % 13 == 0 else [])
+             for i in range(300)]
+    small_review = small[::11]
+    ref = small_review + [g for g in small if g not in small_review
+                          and [f for f in g["date"]["flags"] if f != inv]]
+    got = rows_fn(small, small_review)
+    r["O08 review rows match the naive selection (order + membership)"] = (
+        [g["main"] for g in got] == [g["main"] for g in ref])
+    fresh_small = {f"/lib/g/img_{i:05d}_0.jpg" for i in range(0, 300, 3)}
+    wref = [g for g in small if fresh_small & set(_scan.ml.unit_files(g))]
+    rref = [g for g in small if not (fresh_small & set(_scan.ml.unit_files(g)))]
+    wgot, rgot = part_fn(small, fresh_small)
+    r["O08 waiting/ready split matches the naive filter"] = (
+        [g["main"] for g in wgot] == [g["main"] for g in wref]
+        and [g["main"] for g in rgot] == [g["main"] for g in rref])
+
+    # timing on synthetic scale (idle run; exiftool-free, fabricated units)
+    planned = [fake_group(i, ["tz conflict"] if i % 7 == 0 else [inv] if i % 13 == 0 else [],
+                          n_members=2 if i % 5 == 0 else 1)
+               for i in range(60000)]
+    review = planned[::11]
+    t0 = _time.perf_counter()
+    rows = rows_fn(planned, review)
+    dt = _time.perf_counter() - t0
+    print(f"      O08 timing: review_csv_rows(60k groups) = {dt:.3f} s, rows={len(rows)}")
+    review_ids = {id(g) for g in review}
+    expect = len(review) + sum(1 for g in planned if id(g) not in review_ids
+                               and [f for f in g["date"]["flags"] if f != inv])
+    r[f"O08 60k groups review phase < 2 s ({dt:.2f} s), rows identical ({len(rows)})"] = (
+        dt < 2.0 and len(rows) == expect
+        and all(rows[i] is review[i] for i in range(len(review))))
+    groups = [fake_group(i, n_members=2) for i in range(25000)]
+    fresh = {f"/lib/g/img_{i:05d}_{i % 2}.jpg" for i in range(20000)}
+    t0 = _time.perf_counter()
+    waiting, ready = part_fn(groups, fresh)
+    dt2 = _time.perf_counter() - t0
+    print(f"      O08 timing: partition_by_freshness(20k young files) = {dt2:.3f} s, "
+          f"waiting={len(waiting)}")
+    r[f"O08 20k young files waiting phase < 2 s ({dt2:.2f} s)"] = (
+        dt2 < 2.0 and len(waiting) == 20000 and len(ready) == 5000
+        and all(fresh & set(_scan.ml.unit_files(g)) for g in waiting)
+        and not any(fresh & set(_scan.ml.unit_files(g)) for g in ready))
+    return r
+
+
+def o08_summary_tests(w):
+    """O08: summary.txt carries counts + category, never input filenames
+    (it is pasted into PRs; the affected files stay in plan.json/plan.csv)."""
+    r = {}
+    lib, dest = f"{w}/libO08", f"{w}/destO08"
+    for t in ("t1", "t2", "t3"):
+        jpg(f"{lib}/{t}/o08covered.jpg")
+        json.dump({"photoTakenTime": {"timestamp": "1600000000"}},
+                  open(f"{lib}/{t}/o08covered.jpg.supplemental-metadata.json", "w"))
+    for t in ("t1", "t2"):  # t3 fully covered: old code counted it as affected, new code must not
+        jpg(f"{lib}/{t}/o08exposed.jpg")
+    run_scan(lib, dest, f"{w}/planO08")
+    summ = open(f"{w}/planO08/summary.txt").read()
+    r["O08 WARNING counts missing Takeout json"] = (
+        "WARNING" in summ and "2 file(s)" in summ and "extract ALL Takeout zip parts" in summ)
+    r["O08 WARNING folder count covers only folders with json-less files"] = (
+        "(2 folder(s) affected)" in summ)
+    r["O08 summary.txt holds no input filename"] = (
+        "o08exposed" not in summ and "o08covered" not in summ)
+    plan, out = run_scan(lib, dest, f"{w}/planO08keep", ["--layout", "keep"])
+    summk = open(f"{w}/planO08keep/summary.txt").read()
+    r["O08 keep layout prints target-folder count, not album names"] = (
+        "target folders: 4 (see plan.csv)" in summk
+        and "o08exposed" not in summk and "t1" not in summk.split("target folders:")[1])
+    return r
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
@@ -1192,6 +1293,8 @@ def main():
     loops.update(consensus_unit_tests())
     loops.update(consensus_tests(w))
     loops.update(x05_tag_tests())
+    loops.update(o08_unit_tests())
+    loops.update(o08_summary_tests(w))
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")

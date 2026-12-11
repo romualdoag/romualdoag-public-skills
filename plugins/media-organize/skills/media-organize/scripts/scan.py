@@ -139,6 +139,24 @@ def ext_of(p):
 
 
 
+def partition_by_freshness(groups, fresh_set):
+    """Split units into (waiting, ready): a unit waits when ANY of its files is still
+    fresh (syncing/extracting). One set intersection per unit, the split itself on ids
+    in a set - never a second scan per unit."""
+    waiting = [g for g in groups if fresh_set & set(ml.unit_files(g))]
+    waiting_ids = {id(g) for g in waiting}
+    return waiting, [g for g in groups if id(g) not in waiting_ids]
+
+
+def review_csv_rows(planned, review):
+    """review.csv rows: every review unit plus any other unit carrying a non-invented
+    flag. Membership on ids in a set - never `g in review` (quadratic dict equality)."""
+    review_ids = {id(g) for g in review}
+    extra = [g for g in planned if id(g) not in review_ids
+             and [f for f in g["date"]["flags"] if f != ml.WA_INVENTED_FLAG]]
+    return review + extra
+
+
 def load_overrides(path):
     out = {}
     if not path:
@@ -224,8 +242,7 @@ def main():
     others += side_others
     fresh_set = {p for _, p in fresh}
     root_of = {p: r for r, p in files + fresh}
-    waiting = [g for g in groups if fresh_set & set(ml.unit_files(g))]
-    groups = [g for g in groups if not (fresh_set & set(ml.unit_files(g)))]
+    waiting, groups = partition_by_freshness(groups, fresh_set)
     others = [o for o in others if o[1] not in fresh_set]
     wait_files = list(dict.fromkeys([p for g in waiting for p in ml.unit_files(g)]
                                     + [p for _, p in fresh]))
@@ -388,8 +405,7 @@ def main():
         w = csv.writer(f)
         w.writerow(["path", "status", "best_guess", "best_source", "flags", "candidates",
                     "floor_year", "approved_datetime"])
-        for g in review + [g for g in planned if g not in review and
-                           [f for f in g["date"]["flags"] if f != ml.WA_INVENTED_FLAG]]:
+        for g in review_csv_rows(planned, review):
             d = g["date"]
             cands = "; ".join(f"{c['source']}={c['datetime']}" + (f" [{c['rejected']}]"
                                                                    if c.get("rejected") else "")
@@ -405,18 +421,25 @@ def main():
     takeout_dirs = {g["dir"] for g in planned if g["takeouts"]}
     no_json = [p for g in planned if g["dir"] in takeout_dirs
                for p in g["members"] if p not in g["takeouts"]]
+    no_json_dirs = {os.path.dirname(p) for p in no_json}
     # ---- summary -------------------------------------------------------------------
     from collections import Counter
     src_c = Counter(g["date"]["source"] or "-" for g in planned)
     st_c = Counter(g["date"]["status"] for g in planned)
     seq = sum(1 for g in planned if g.get("final") and re.search(r"_\d{4}$", g["final"]))
     years = Counter(os.path.basename(g["folder"]) for g in planned)
+    if a["layout"] == "keep":
+        # privacy (F2): keep-layout target folders mirror the user's source album/
+        # folder names - summary.txt is pasted into PRs, so print a count only.
+        tfolders_line = f"target folders: {len(years)} (see plan.csv)"
+    else:
+        tfolders_line = "target folders: " + ", ".join(f"{k}={v}" for k, v in sorted(years.items()))
     lines = [f"files scanned: {len(files)}   groups (photo/video + sidecars): {len(planned)}",
              f"operations: {len(ops)}   ignored: {len(others)}",
              "status: " + ", ".join(f"{k}={v}" for k, v in st_c.most_common()),
              "date source: " + ", ".join(f"{k}={v}" for k, v in src_c.most_common()),
              f"groups with sequence suffix (same second): {seq}",
-             "target folders: " + ", ".join(f"{k}={v}" for k, v in sorted(years.items())),
+             tfolders_line,
              f"review needed: {len(review)} (see review.csv)",
              f"skipped: {len(placeholders)} cloud placeholder(s), {len(fresh)} still changing"]
     n_wa = sum(1 for g in planned if g["date"].get("wa_invented_time"))
@@ -435,12 +458,18 @@ def main():
         lines.append(f"sensitive units organised into DEST/{SENSITIVE_DIR}/: "
                      f"{sum(1 for g in planned if g['sensitive'])}")
     if no_json:
-        lines.append(f"WARNING: {len(no_json)} file(s) in Google Takeout folders have no .json - "
+        # privacy: counts + category only - never a real filename (summary.txt and
+        # stdout are pasted into PRs; the affected files are in plan.json/plan.csv).
+        lines.append(f"WARNING: {len(no_json)} file(s) in Google Takeout folder(s) have no .json - "
                      "extract ALL Takeout zip parts into the same folder before organising "
-                     f"(e.g. {os.path.basename(no_json[0])})")
+                     f"({len(no_json_dirs)} folder(s) affected)")
     open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print("\n".join(lines))
-    print(f"\nplan written to {out}/ (plan.json, plan.csv, review.csv, summary.txt)")
+    # privacy (F3): only summary.txt is safe to paste elsewhere - the plan path
+    # itself is the user's local directory, so collapse $HOME to ~ on stdout.
+    home = os.path.expanduser("~")
+    out_shown = ("~" + out[len(home):]) if out.startswith(home + os.sep) else out
+    print(f"\nplan written to {out_shown}/ (plan.json, plan.csv, review.csv, summary.txt)")
 
 
 if __name__ == "__main__":
