@@ -4,7 +4,14 @@
 Usage:
   python3 -I scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR ...]
                      [--cache FILE] [--workers N] [--min-age MIN] [--exact-only]
-                     [--no-thumbs]
+                     [--no-thumbs] [--min-size BYTES] [--quarantine DIR]
+
+Walk notes: symlinks (files and folders) are never followed (a symlinked scan root
+is refused), only regular files are
+compared, empty (0-byte) files are only listed as skipped, and a previous custom
+--quarantine DIR can be excluded with that same flag (the default _duplicados/ is
+always skipped). Missing scan folders are refused (a typo'd --reference must never
+silently drop protection).
 
 Tiers:
   exact    identical bytes (size -> partial hash -> SHA-256)
@@ -41,6 +48,7 @@ import math
 import os
 import re
 import sqlite3
+import stat
 import subprocess
 import sys
 from collections import defaultdict
@@ -59,7 +67,7 @@ IMAGE_EXT = ml.MEDIA_EXT - ml.VIDEO_EXT
 # ------------------------------------------------------------------ args / walk
 def parse_args(argv):
     a = {"roots": [], "out": None, "ref": [], "cache": None, "workers": os.cpu_count() or 4,
-         "min_age": 10.0, "exact_only": False, "thumbs": True}
+         "min_age": 10.0, "exact_only": False, "thumbs": True, "min_size": 0, "quarantine": None}
     i = 0
     while i < len(argv):
         x = argv[i]
@@ -76,6 +84,10 @@ def parse_args(argv):
             a["workers"] = int(argv[i + 1]); i += 2; continue
         if x == "--min-age":
             a["min_age"] = float(argv[i + 1]); i += 2; continue
+        if x == "--min-size":
+            a["min_size"] = max(0, int(argv[i + 1])); i += 2; continue
+        if x == "--quarantine":
+            a["quarantine"] = os.path.abspath(argv[i + 1]); i += 2; continue
         if x == "--exact-only":
             a["exact_only"] = True
         elif x == "--no-thumbs":
@@ -92,22 +104,65 @@ def parse_args(argv):
     return a
 
 
-def walk(roots, min_age):
+def walk(roots, min_age, min_size=0, exclude=()):
     now = dt.datetime.now().timestamp()
+    # realpath (not abspath): a relative root and a symlinked parent must still match
+    # an excluded dir spelled differently (e.g. /var/... vs /private/var/...).
+    excl = [os.path.realpath(e) for e in exclude]
     files, skipped = [], []
     for root in roots:
         if ".photoslibrary" in root:
             sys.exit(f"refusing to scan inside a Photos library: {root} (export originals first)")
+        if os.path.islink(root):
+            skipped.append((root, "symlink (not followed: scan the target folder instead)"))
+            continue
+        rr = os.path.realpath(root)
+        if any(rr == e or rr.startswith(e + os.sep) for e in excl):
+            skipped.append((root, "inside --quarantine (scan output, not media)"))
+            continue
         for d, dirs, fs in os.walk(root):
+            # Prune excluded subtrees (a --quarantine inside a root): record the directory
+            # once instead of descending and reporting every file under it.
+            for sub in sorted(dirs):
+                full = os.path.join(d, sub)
+                rf = os.path.realpath(full)
+                if any(rf == e or rf.startswith(e + os.sep) for e in excl):
+                    skipped.append((full, "inside --quarantine (scan output, not media)"))
+                    dirs.remove(sub)
             dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")
                              and not x.endswith(".photoslibrary"))
+            for sub in sorted(dirs):
+                if os.path.islink(os.path.join(d, sub)):
+                    skipped.append((os.path.join(d, sub), "symlinked folder (not descended into)"))
+            # rd resolves a symlinked ancestor once per directory, so the per-file
+            # exclusion check below is a lexical join (no stat storm on big trees).
+            rd = os.path.realpath(d)
             for f in sorted(fs):
                 if f.startswith("."):
                     continue
                 p = os.path.join(d, f)
+                rp = rd + os.sep + f
+                if any(rp == e or rp.startswith(e + os.sep) for e in excl):
+                    skipped.append((p, "inside --quarantine (scan output, not media)"))
+                    continue
+                # One lstat (never follows): a symlink can never pass as a regular file,
+                # and there is no islink-then-stat window for a swap attack.
                 try:
-                    st = os.stat(p)
+                    st = os.lstat(p)
                 except OSError:
+                    skipped.append((p, "unreadable or vanished during the scan"))
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    skipped.append((p, "symlink (not followed: scan the target folder instead)"))
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    skipped.append((p, "not a regular file (fifo, socket or device: nothing to compare)"))
+                    continue
+                if st.st_size == 0:
+                    skipped.append((p, "empty file (0 bytes, nothing to compare)"))
+                    continue
+                if min_size and st.st_size < min_size:
+                    skipped.append((p, f"smaller than --min-size {min_size} bytes"))
                     continue
                 if getattr(st, "st_flags", 0) & 0x40000000 or \
                         (st.st_size > 0 and getattr(st, "st_blocks", 1) == 0):
@@ -254,6 +309,55 @@ def ffprobe_duration(path):
     except (OSError, subprocess.TimeoutExpired):
         return 0.0
     return parse_duration(p.stdout.strip()) or 0.0
+
+
+def tool_versions():
+    """ffmpeg / ffprobe / exiftool version strings in plan.json, plus the ffmpeg build
+    configuration line, so an audit re-run can reproduce the exact tool setup."""
+    out = {}
+    probes = (("ffmpeg", ["-hide_banner", "-version"]),
+              ("ffprobe", ["-version"]),
+              ("exiftool", ["-ver"]))
+    for exe, args in probes:
+        try:
+            p = subprocess.run([exe] + args, capture_output=True, text=True, timeout=60)
+        except OSError:
+            out[exe] = "missing"
+            continue
+        except (subprocess.TimeoutExpired, ValueError):
+            # Timeout, or output undecodable in the active locale (UnicodeDecodeError
+            # is a ValueError): the tool ran but produced nothing usable.
+            out[exe] = "unknown"
+            continue
+        lines = (p.stdout or "").strip().splitlines()
+        if not lines or p.returncode != 0:
+            out[exe] = "unknown"
+            continue
+        first = lines[0].strip()
+        if exe == "ffmpeg":
+            cfg = next((ln.strip() for ln in lines[1:]
+                        if ln.strip().startswith("configuration:")), "")
+            out[exe] = first + (" | " + cfg if cfg else "")
+        else:
+            out[exe] = first
+    return out
+
+
+def sidecar_hints(keeper, members):
+    """Hint strings for sidecars the keeper lacks. Ratings/labels often live only in a
+    loser's XMP, so the plan must say so before the user deletes the quarantine.
+    Compared per sidecar: a keeper holding any other sidecar (e.g. its own .aae)
+    must not silence a warning about the loser's .xmp."""
+    hints = []
+    have = set(keeper.get("sidecars") or [])
+    for m in members:
+        if m.get("keeper") or not m.get("sidecars"):
+            continue
+        for sc in m["sidecars"]:
+            if sc not in have:
+                hints.append(f"sidecar {sc} from {m['path']} the keeper lacks "
+                              f"(ratings/labels may live there - merge before deleting the quarantine)")
+    return hints
 
 
 def describe(u, meta):
@@ -556,9 +660,15 @@ def main():
     out = os.path.abspath(a["out"])
     if any(out == r or out.startswith(r + os.sep) for r in a["roots"]):
         sys.exit("--out must be outside the scanned folders")
+    for r in a["roots"]:
+        if os.path.islink(r):
+            sys.exit(f"scan path is a symlink (never followed: pass the target folder instead): {r}")
+        if not os.path.isdir(r):
+            sys.exit(f"scan path is not a directory: {r} (typo? a --reference folder must exist)")
     os.makedirs(out, exist_ok=True)
     cache = Cache(a["cache"] or os.path.join(out, "cache.sqlite"))
-    files, skipped = walk(a["roots"], a["min_age"])
+    excl = [a["quarantine"]] if a["quarantine"] else []
+    files, skipped = walk(a["roots"], a["min_age"], a["min_size"], excl)
     files = list({f[1]: f for f in files}.values())  # a reference nested in a root is walked twice
     units = build_units(files)
     units.sort(key=pathkey)  # no dependence on walk order
@@ -740,6 +850,9 @@ def main():
         out_groups.append({"tier": "exact" if len(group) == 1 else "same", "keeper": keep["path"],
                            "members": members, "metadata_hints": merge})
     out_groups.sort(key=lambda g: os.path.normpath(g["keeper"]))
+    for g in out_groups:  # sidecars the keeper lacks (ratings/labels may live in a loser)
+        km = next(m for m in g["members"] if m["keeper"])
+        g["metadata_hints"].extend(sidecar_hints(km, g["members"]))
 
     # related: every pair of classes that looks alike but is not in one final group, including
     # "same" pairs split by the clique rule (reported, never moved)
@@ -773,6 +886,10 @@ def main():
 
     plan = {"created": dt.datetime.now().isoformat(timespec="seconds"), "roots": a["roots"],
             "schema": 2, "manifest": manifest,
+            "scan_options": {"exact_only": a["exact_only"], "min_age_min": a["min_age"],
+                             "min_size_bytes": a["min_size"], "workers": a["workers"],
+                             "quarantine": a["quarantine"]},
+            "tool_versions": tool_versions(),
             "reference": a["ref"], "groups": out_groups, "related": rel,
             "skipped": [{"path": p, "reason": r} for p, r in skipped],
             "files": {u["path"]: [u["size"], u["mtime"]] for u in units}}
@@ -837,7 +954,10 @@ def write_html(out, groups, rel):
             "@media(prefers-color-scheme:dark){body{background:#111;color:#ddd}.g{background:#1b1b1b;border-color:#333}}"
             "</style><h1>media-dedup report</h1>"
             f"<p>{len(groups)} group(s). Green = keep, red = quarantine after approval. "
-            f"{len(rel)} related pair(s) at the end (never moved).</p>"]
+            f"{len(rel)} related pair(s) at the end (never moved)."
+            + (f" Showing the first 500 of {len(rel)} - see report.csv for the full list."
+               if len(rel) > 500 else "")
+            + "</p>"]
     for n, g in enumerate(groups, 1):
         rows.append(f"<div class=g><b>#{n} {g['tier']}</b>")
         for m in g["members"]:

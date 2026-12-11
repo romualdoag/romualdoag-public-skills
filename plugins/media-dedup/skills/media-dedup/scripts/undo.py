@@ -33,7 +33,10 @@ def main(argv=None):
         if r.get("action") == "apply":
             ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")
     bad, ok_units, ok_files = [], 0, 0
-    with open(journal, "a", encoding="utf-8") as jf:
+    # A dry run must not touch anything: the journal is opened for append only when an
+    # undo will really be recorded (fclones documents the same --dry-run contract).
+    jf = open(journal, "a", encoding="utf-8") if not dry else None
+    try:
         for uid, rs in units.items():
             why = None
             for r in rs:
@@ -71,6 +74,9 @@ def main(argv=None):
             jf.flush()
             ok_units += 1
             ok_files += len(done)
+    finally:
+        if jf is not None:
+            jf.close()
     if not dry:
         ap.write_mapping(journal)
     print("%s: %d unit(s), %d file(s)" % ("would restore" if dry else "restored", ok_units, ok_files))
