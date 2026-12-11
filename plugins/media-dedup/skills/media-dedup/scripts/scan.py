@@ -618,8 +618,10 @@ def guard_live_units(units, meta, walked=None):
 
 
 # ------------------------------------------------------------------ content cache
-# Payload versions for this scan's SharedCache entries: perceptual-feature and
-# hash entries are only reused when the decode/hash pipeline is unchanged.
+# Payload versions for this scan's SharedCache entries: perceptual-feature
+# entries are only reused when the decode pipeline is unchanged, but the
+# byte-content hashes ("part", "sha256") are pipeline-independent and stay
+# unversioned so every skill shares them.
 VERSIONS = {"dedup": CACHE_VERSION}
 
 
@@ -631,11 +633,11 @@ def part_hash(u, cache, min_age_s=0):
         st0 = os.stat(os.path.realpath(u["path"]))
     except OSError:
         return sha256(u["path"], True)
-    got = cache.get(u["path"], "part", VERSIONS)
+    got = cache.get(u["path"], "part", None)
     if got is not None:
         return got
     h = sha256(u["path"], True)
-    cache.put_if_unchanged(u["path"], "part", h, VERSIONS, st0, min_age_s)
+    cache.put_if_unchanged(u["path"], "part", h, None, st0, min_age_s)
     return h
 
 
@@ -1142,7 +1144,7 @@ def main():
                 continue
             full = defaultdict(list)
             for i in sub:
-                hh = ml.sha256_cached(cache, units[i]["path"], VERSIONS, min_age_s)
+                hh = ml.sha256_cached(cache, units[i]["path"], None, min_age_s)
                 units[i]["sha256"] = hh
                 full[hh].append(i)
             for hh, g in full.items():
@@ -1323,7 +1325,7 @@ def main():
                 if p not in manifest:
                     st = os.stat(p)
                     manifest[p] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
-                                   "sha256": ml.sha256_cached(cache, p, VERSIONS, min_age_s)}
+                                   "sha256": ml.sha256_cached(cache, p, None, min_age_s)}
 
     plan = {"created": dt.datetime.now().isoformat(timespec="seconds"), "roots": a["roots"],
             "schema": 2, "manifest": manifest,

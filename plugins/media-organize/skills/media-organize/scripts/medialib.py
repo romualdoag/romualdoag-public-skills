@@ -777,18 +777,22 @@ def default_cache_path():
 
 
 _EXIFTOOL_VERSION = None
+_EXIFTOOL_PROBED = False
 
 
 def exiftool_version():
-    """`exiftool -ver` (None when exiftool is missing); cached per process."""
-    global _EXIFTOOL_VERSION
-    if _EXIFTOOL_VERSION is None:
+    """`exiftool -ver` (None when exiftool is missing); cached per process,
+    including the missing-binary case (no re-spawn on every call)."""
+    global _EXIFTOOL_VERSION, _EXIFTOOL_PROBED
+    if _EXIFTOOL_VERSION is None and not _EXIFTOOL_PROBED:
         try:
             p = subprocess.run(["exiftool", "-ver"], capture_output=True, text=True,
                                stdin=subprocess.DEVNULL)
             _EXIFTOOL_VERSION = p.stdout.strip() or "unknown" if p.returncode == 0 else None
         except OSError:
             _EXIFTOOL_VERSION = None
+        finally:
+            _EXIFTOOL_PROBED = True
     return _EXIFTOOL_VERSION
 
 
@@ -818,13 +822,22 @@ class SharedCache:
         if path:
             try:
                 parent = os.path.dirname(os.path.abspath(path))
+                made_parent = not os.path.isdir(parent)
                 os.makedirs(parent, exist_ok=True)
+                if made_parent:
+                    os.chmod(parent, 0o700)
                 self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+                os.chmod(path, 0o600)
                 with self.lock:
                     self.db.execute("PRAGMA journal_mode=WAL;")
                     self.db.execute("PRAGMA busy_timeout=30000;")
                     self._ensure_schema()
                     self.db.commit()
+                for suffix in ("-wal", "-shm"):
+                    try:
+                        os.chmod(path + suffix, 0o600)
+                    except OSError:
+                        pass
             except (OSError, sqlite3.Error) as exc:
                 self._degrade("cannot use cache %s (%s)" % (path, exc))
 
@@ -874,10 +887,6 @@ class SharedCache:
 
     def get(self, path, key, versions=None):
         """The cached value, or None (miss: absent, file changed, or versions differ)."""
-        if self.db is None:
-            with self.lock:
-                self._count("miss", key)
-            return None
         real = os.path.realpath(path)
         try:
             st = os.stat(real)
@@ -885,17 +894,19 @@ class SharedCache:
             with self.lock:
                 self._count("miss", key)
             return None
-        try:
-            with self.lock:
+        with self.lock:
+            if self.db is None:
+                self._count("miss", key)
+                return None
+            try:
                 row = self.db.execute(
                     "SELECT size, mtime_ns, ctime_ns, ino, dev, value FROM media_cache "
                     "WHERE path=? AND versions=? AND key=?",
                     (real, self._flat_versions(versions), key)).fetchone()
-        except sqlite3.Error as exc:
-            with self.lock:
+            except sqlite3.Error as exc:
                 self._degrade("read failed (%s)" % exc)
                 self._count("miss", key)
-            return None
+                return None
         if row is None or tuple(row[:5]) != self._stat_tuple(st):
             with self.lock:
                 self._count("miss", key)
@@ -927,8 +938,6 @@ class SharedCache:
         """Store `value` against `st0`, but only when a fresh stat still matches
         it (size, mtime_ns, ctime_ns, ino, dev): a file that changed while it
         was being hashed/read is never cached (TOCTOU). Returns True if stored."""
-        if self.db is None:
-            return False
         real = os.path.realpath(path)
         try:
             if time.time() - st0.st_mtime < RACY_WINDOW_S:
@@ -944,8 +953,10 @@ class SharedCache:
             payload = json.dumps(value)
         except (TypeError, ValueError):
             return False
-        try:
-            with self.lock:
+        with self.lock:
+            if self.db is None:
+                return False
+            try:
                 self.db.execute(
                     "INSERT OR REPLACE INTO media_cache "
                     "(path, size, mtime_ns, ctime_ns, ino, dev, versions, key, value) "
@@ -954,10 +965,9 @@ class SharedCache:
                 self._pending += 1
                 if self._pending >= _COMMIT_EVERY:
                     self._commit_locked()
-        except sqlite3.Error as exc:
-            with self.lock:
+            except sqlite3.Error as exc:
                 self._degrade("write failed (%s)" % exc)
-            return False
+                return False
         return True
 
     def _commit_locked(self):
@@ -965,35 +975,37 @@ class SharedCache:
         self._pending = 0
 
     def commit(self):
-        if self.db is not None:
-            with self.lock:
-                try:
-                    self._commit_locked()
-                except sqlite3.Error as exc:
-                    self._degrade("commit failed (%s)" % exc)
+        with self.lock:
+            if self.db is None:
+                return
+            try:
+                self._commit_locked()
+            except sqlite3.Error as exc:
+                self._degrade("commit failed (%s)" % exc)
 
     def close(self):
-        if self.db is not None:
-            with self.lock:
-                try:
-                    self._commit_locked()
-                except sqlite3.Error:
-                    pass
-                try:
-                    self.db.close()
-                except sqlite3.Error:
-                    pass
-                self.db = None
+        with self.lock:
+            if self.db is None:
+                return
+            try:
+                self._commit_locked()
+            except sqlite3.Error:
+                pass
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                pass
+            self.db = None
 
     def prune(self, roots=None):
         """Delete stale rows: entries whose versions predate SHARED_CACHE_VERSION
         and entries whose file is gone (the missing-path sweep is limited to
         `roots` when given, so a temporarily unmounted library is never wiped).
         Runs once per scan; returns the number of rows deleted."""
-        if self.db is None:
-            return 0
-        try:
-            with self.lock:
+        with self.lock:
+            if self.db is None:
+                return 0
+            try:
                 stale = 0
                 for rowid, versions in self.db.execute("SELECT rowid, versions FROM media_cache").fetchall():
                     try:
@@ -1009,17 +1021,16 @@ class SharedCache:
                     prefixes = None
                 gone = 0
                 for (p,) in self.db.execute("SELECT DISTINCT path FROM media_cache").fetchall():
-                    if prefixes is not None and not any(p == r or p.startswith(r + os.sep) for r in prefixes):
+                    if prefixes is not None and not any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for r in prefixes):
                         continue
                     if not os.path.exists(p):
                         self.db.execute("DELETE FROM media_cache WHERE path=?", (p,))
                         gone += 1
                 self._commit_locked()
                 return stale + gone
-        except sqlite3.Error as exc:
-            with self.lock:
+            except sqlite3.Error as exc:
                 self._degrade("prune failed (%s)" % exc)
-            return 0
+                return 0
 
     def misses(self, prefix=""):
         """Misses for one key (or key prefix, e.g. 'exiftool')."""
@@ -1084,7 +1095,7 @@ def exiftool_json_cached(cache, paths, versions=None, extra=None, min_age_s=0):
     that changed mid-read - or for a file that is still young - is used but
     never stored."""
     if cache is None:
-        return exiftool_json(paths, extra=extra)
+        return {p: _stable_row(row) for p, row in exiftool_json(paths, extra=extra).items()}
     key = _exif_key(extra)
     if versions is None:
         versions = {"exiftool": exiftool_version() or "unknown"}
@@ -1103,7 +1114,7 @@ def exiftool_json_cached(cache, paths, versions=None, extra=None, min_age_s=0):
             miss[real] = abspaths[0]
         else:
             for a in abspaths:
-                out[a] = row
+                out[a] = dict(row)
     if miss:
         rows = exiftool_json(list(miss.values()), extra=extra)
         for real, rep in miss.items():
@@ -1113,5 +1124,5 @@ def exiftool_json_cached(cache, paths, versions=None, extra=None, min_age_s=0):
             row = _stable_row(row)
             cache.put_if_unchanged(rep, key, row, versions, st0[real], min_age_s)
             for a in by_real[real]:
-                out[a] = row
+                out[a] = dict(row)
     return out
