@@ -320,14 +320,16 @@ TAKEOUT_ROOT_RE = re.compile(r"^takeout", re.I)
 
 
 def takeout_album_key(dirpath):
-    """Album-relative key shared by sibling Takeout parts: the path below the first
+    """Album-relative key shared by sibling Takeout parts: the path below the nearest
     `Takeout*` folder, so `Takeout/Google Fotos/Album` and `Takeout (1)/Google Fotos/Album`
-    share `('google fotos', 'album')`. None outside a Takeout tree: only Takeout parts
-    ever match across folders."""
+    share `('google fotos', 'album')`. The nearest match wins so an outer ancestor that
+    merely starts with `takeout` (e.g. `TakeoutBackup/`) cannot split sibling parts.
+    () for files directly under a `Takeout*/` root (all roots share it). None outside
+    a Takeout tree: only Takeout parts ever match across folders."""
     parts = [nfc(p).lower() for p in os.path.abspath(dirpath).split(os.sep)]
-    for i, p in enumerate(parts):
-        if TAKEOUT_ROOT_RE.match(p):
-            return tuple(parts[i + 1:]) or None
+    for i in range(len(parts) - 1, -1, -1):
+        if TAKEOUT_ROOT_RE.match(parts[i]):
+            return tuple(parts[i + 1:])
     return None
 
 
@@ -344,8 +346,10 @@ def _split_takeout_counter(stem):
 
 def _takeout_fold(name):
     """NFC lower-case with the ` (1)` / `(1)` counter spellings unified: Google writes
-    both, and zips disagree on the space. Only collapses whitespace before `(`."""
-    return re.sub(r"\s+\(", "(", nfc(name).lower())
+    both, and zips disagree on the space. Only whitespace directly before a
+    parenthesized counter `(digits)` is collapsed, so distinct names such as
+    `Trip (Paris).jpg` and `Trip(Paris).jpg` stay distinct."""
+    return re.sub(r"\s+(\(\d+\))", r"\1", nfc(name).lower())
 
 
 def takeout_json_for(media_path, siblings):
@@ -375,7 +379,7 @@ def takeout_json_for(media_path, siblings):
         other = ""
     jsons = {nfc(s).lower(): s for s in siblings if s.lower().endswith(".json")}
     folded = {}
-    for s in siblings:
+    for s in sorted(siblings):
         if s.lower().endswith(".json"):
             folded.setdefault(_takeout_fold(s), s)
     # the pre-space-counter order is kept first: whenever the old matcher returned a
@@ -394,17 +398,26 @@ def takeout_json_for(media_path, siblings):
     for w in wanted:
         if _takeout_fold(w) in folded:
             return folded[_takeout_fold(w)]
-    # truncated sidecars: "<core>.supplemental-metadata" or "<core>" cut short (<= 51 chars total)
-    for full_target in (_takeout_fold(core + ".supplemental-metadata"), _takeout_fold(core)):
+    # truncated sidecars: "<stem>.supplemental-metadata" or "<stem>" cut short (<= 51 chars total)
+    # core targets strip a trailing counter spelling (dup counters); full-stem targets
+    # cover real-name parens such as `Photo (2023).jpg`, whose `(2023)` also parses as
+    # a counter but must be kept. Each target only matches stems carrying its own name
+    # prefix, so `DUP(1).jpg` still cannot steal `DUP.jpg`'s sidecar.
+    fold_counter = _takeout_fold(counter) if counter else ""
+    targets = [(_takeout_fold(core + ".supplemental-metadata"), _takeout_fold(core) + ".", True),
+               (_takeout_fold(core), _takeout_fold(core) + ".", True),
+               (_takeout_fold(base + ".supplemental-metadata"), _takeout_fold(base) + ".", False),
+               (_takeout_fold(base), _takeout_fold(base) + ".", False)]
+    for full_target, need_prefix, strippable in targets:
         for flow, orig in folded.items():
             st = flow[:-5]
-            if counter and st.endswith(_takeout_fold(counter)):
-                st = st[: -len(_takeout_fold(counter))]
-            elif counter:
+            if counter and strippable and st.endswith(fold_counter):
+                st = st[: -len(fold_counter)]
+            elif counter and strippable:
                 continue
             # the cut must keep the whole media name, or be a long (>= 40 chars) truncated name
             if full_target.startswith(st) and st != full_target and \
-                    (st.startswith(_takeout_fold(core) + ".") or (len(st) >= 40 and len(flow) >= 46)):
+                    (st.startswith(need_prefix) or (len(st) >= 40 and len(flow) >= 46)):
                 return orig
     return None
 

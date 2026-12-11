@@ -282,6 +282,7 @@ def claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed):
         return titles[(d, n)]
 
     claims = defaultdict(list)  # (dir, json name) -> [unit path]
+    title_claims = defaultdict(list)  # same, but matched only by sidecar `title`
     for u in needy:
         p = u["path"]
         base = os.path.basename(p)
@@ -298,13 +299,19 @@ def claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed):
                 continue
             for n in sibs:
                 if ml.takeout_title_matches(base, title_of(od, n)):
-                    claims[(od, n)].append(p)
+                    title_claims[(od, n)].append(p)
     per_unit = defaultdict(list)  # unit path -> [(dir, json)]
     ambiguous = 0
     for key, paths in sorted(claims.items()):
         for upath in ml.takeout_resolve_claims({key[1]: paths}):
             per_unit[upath].append(key)
         # shared claims the name-carry rule cannot settle stay without a json (P4)
+    for key, paths in sorted(title_claims.items()):
+        for upath in ml.takeout_resolve_claims({key[1]: paths}):
+            if upath not in per_unit:
+                # a filename match always beats a `title` fallback: a title twin with
+                # different bytes must not discard the exact sidecar (P4)
+                per_unit[upath].append(key)
     by_path = {u["path"]: u for u in units}
     matched = 0
     for upath, keys in sorted(per_unit.items()):
@@ -313,8 +320,6 @@ def claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed):
             ambiguous += 1
             continue
         od, tj = keys[0]
-        if (od, tj) in claimed:
-            continue
         u = by_path[upath]
         u["sidecars"].append(os.path.join(od, tj))
         u["takeout"] = os.path.join(od, tj)
@@ -328,7 +333,8 @@ def build_units(files):
 
     Takeout .json sidecars are claimed by file name first (own folder, then sibling
     Takeout parts sharing the album-relative path below `Takeout*/`), then by the
-    sidecar's `title` field. A json claimed by several files attaches to nobody unless
+    sidecar's `title` field (own folder first, then sibling parts). A filename match always beats a `title` fallback for the
+    same unit. A json claimed by several files attaches to nobody unless
     it carries one claimant's full name (P4).
 
     Every same-stem video starts attached to the first still; guard_live_units
@@ -359,6 +365,13 @@ def build_units(files):
             by_stem[ml.nfc(os.path.splitext(os.path.basename(it[1]))[0]).lower()].append(it)
         pend = []  # (item, xmp/aae sidecars, live extras) in deterministic order
         claims = defaultdict(list)  # json name -> [media path]
+        titles = {}
+
+        def title_of(n):
+            if n not in titles:
+                titles[n] = ml.read_takeout_title(os.path.join(d, n))
+            return titles[n]
+
         for stem in sorted(by_stem):
             its = by_stem[stem]
             imgs = [i for i in its if ext(i[1]) in IMAGE_EXT]
@@ -380,6 +393,15 @@ def build_units(files):
                 tj = ml.takeout_json_for(p, names)
                 if tj:
                     claims[tj].append(p)
+                else:
+                    # the sidecar FILE name carries no usable name (cut past
+                    # recognition): fall back to the sidecar `title` field, still in
+                    # the media's own folder. Exactly one title twin attaches (P4).
+                    tjs = [n for n in sorted(names)
+                           if n.lower().endswith(".json")
+                           and ml.takeout_title_matches(b, title_of(n))]
+                    if len(tjs) == 1:
+                        claims[tjs[0]].append(p)
                 extra = [v[1] for v in vids] if live and it is mains[0] else []
                 pend.append((it, sc, extra))
         resolved = ml.takeout_resolve_claims(claims)

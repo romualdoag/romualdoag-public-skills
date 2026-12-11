@@ -653,9 +653,35 @@ def takeout_cross_part_tests():
     check(ml.takeout_title_matches("IMG_T.jpg", "IMG_T.jpg")
           and not ml.takeout_title_matches("IMG_T.jpg", "IMG_U.jpg"),
           "D14 title fallback does not name the file")
+    # review round: real-name parens are not counters, folding only unifies (digits)
+    check(ml.takeout_json_for("Photo (2023).jpg", ["Photo (2023).jpg.supplemental-met.json"])
+          == "Photo (2023).jpg.supplemental-met.json",
+          "D14 truncated sidecar keeps real-name (2023) parens")
+    check(ml.takeout_json_for("DUP(1).jpg", ["DUP.jpg.supplemental-met.json"]) is None,
+          "D14 DUP(1).jpg does not steal DUP.jpg's truncated sidecar")
+    check(not ml.takeout_title_matches("Trip (Paris).jpg", "Trip(Paris).jpg"),
+          "D14 Trip (Paris) vs Trip(Paris) stay distinct")
+    check(ml.takeout_title_matches("img_s (1).JPG", "IMG_S(1).jpg")
+          and ml.takeout_title_matches("CAF\u00c9 (1).jpg", "CAFE\u0301(1).jpg"),
+          "D14 title match unifies counter space, case, NFC")
+    # review round: one json, several claimants -> the carrier of the full name, else nobody
+    check(ml.takeout_resolve_claims({"X.jpg.supplemental-metadata.json": ["a/X.jpg", "a/X(1).jpg"]})
+          == {"a/X.jpg": "X.jpg.supplemental-metadata.json"},
+          "D14 shared json goes to the carrier of the full name")
+    check(ml.takeout_resolve_claims({"X.jpg.supplemental-metadata.json": ["a/X(1).jpg", "a/X(2).jpg"]})
+          == {}, "D14 shared json with no name carrier attaches to nobody")
 
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_takeout_"))
     try:
+        # review round: the key is the path below the NEAREST Takeout* folder, () at the root
+        kb1 = ml.takeout_album_key(os.path.join(tmp, "TakeoutBackup", "Takeout", "Google Fotos", "Album"))
+        kb2 = ml.takeout_album_key(os.path.join(tmp, "TakeoutBackup", "Takeout (1)", "Google Fotos", "Album"))
+        check(kb1 == kb2 == ("google fotos", "album"),
+              f"D14 outer takeout* ancestor cannot split parts (got {kb1} vs {kb2})")
+        check(ml.takeout_album_key(os.path.join(tmp, "Takeout")) == (),
+              "D14 Takeout root shares the () key")
+        check(ml.takeout_album_key(os.path.join(tmp, "plain")) is None,
+              "D14 non-Takeout folders stay out of cross-part matching")
         lib, out = tmp + "/lib", tmp + "/out"
         partA = lib + "/Takeout/Google Fotos"
         partB = lib + "/Takeout (1)/Google Fotos"
@@ -721,6 +747,44 @@ def takeout_cross_part_tests():
         tjson(partB + "/AlbumL/L.jpg.supplemental-metadata.json", "L.jpg", "1000000000")
         tjson(partB + "/AlbumN/N.jpg.supplemental-metadata.json", "N.jpg", "1000000000")
 
+        # review round: own-folder `title` fallback (Takeout and non-Takeout alike)
+        os.makedirs(partA + "/AlbumO")
+        photo(partA + "/AlbumO/OWN.jpg", 30)
+        tjson(partA + "/AlbumO/cut-past-recognition.json", "OWN.jpg")
+
+        os.makedirs(lib + "/plain2")
+        photo(lib + "/plain2/IMG_Q.jpg", 31)
+        tjson(lib + "/plain2/cut-past-recognition.json", "IMG_Q.jpg")
+        # non-Takeout folders stay isolated across directories
+        photo(lib + "/plain2/OTHER.jpg", 32)
+        tjson(lib + "/plain/OTHER.jpg.supplemental-metadata.json", "OTHER.jpg")
+
+        # review round: an outer ancestor merely starting with `takeout` cannot split parts
+        nestA = lib + "/TakeoutBackup/Takeout/Google Fotos"
+        nestB = lib + "/TakeoutBackup/Takeout (1)/Google Fotos"
+        os.makedirs(nestA + "/AlbumB")
+        photo(nestA + "/AlbumB/B.jpg", 33)
+        os.makedirs(nestB + "/AlbumB")
+        tjson(nestB + "/AlbumB/B.jpg.supplemental-metadata.json", "B.jpg")
+
+        # review round: files directly under the Takeout root share the () key
+        photo(lib + "/Takeout/ROOT.jpg", 34)
+        tjson(lib + "/Takeout (1)/ROOT.jpg.supplemental-metadata.json", "ROOT.jpg")
+
+        # review round: truncated sidecar whose stem ends in real-name parens
+        longstem = "A very long photo name from the trip of the year 1999 (2023)"
+        os.makedirs(partA + "/AlbumY")
+        photo(partA + "/AlbumY/" + longstem + ".jpg", 35)
+        tjson(partA + "/AlbumY/" + longstem + ".jpg.supplemental-met.json", longstem + ".jpg")
+
+        # review round: an exact filename match beats a conflicting `title` twin
+        os.makedirs(partA + "/AlbumW")
+        photo(partA + "/AlbumW/W.jpg", 36)
+        os.makedirs(partB + "/AlbumW")
+        os.makedirs(partB2 + "/AlbumW")
+        tjson(partB + "/AlbumW/W.jpg.supplemental-metadata.json", "W.jpg", "1000000000")
+        tjson(partB2 + "/AlbumW/cut-past-recognition.json", "W.jpg", "1333333333")
+
         for base in (lib,):
             for dd, _, fs in os.walk(base):
                 for f in fs:
@@ -754,9 +818,24 @@ def takeout_cross_part_tests():
                 ["Takeout (1)/Google Fotos/AlbumL/L.jpg.supplemental-metadata.json"],
             "Takeout/Google Fotos/AlbumN/N.jpg":
                 ["Takeout (1)/Google Fotos/AlbumN/N.jpg.supplemental-metadata.json"],
+            "Takeout/Google Fotos/AlbumO/OWN.jpg":
+                ["Takeout/Google Fotos/AlbumO/cut-past-recognition.json"],
+            "plain2/IMG_Q.jpg": ["plain2/cut-past-recognition.json"],
+            "plain2/OTHER.jpg": [],
+            "TakeoutBackup/Takeout/Google Fotos/AlbumB/B.jpg":
+                ["TakeoutBackup/Takeout (1)/Google Fotos/AlbumB/B.jpg.supplemental-metadata.json"],
+            "Takeout/ROOT.jpg": ["Takeout (1)/ROOT.jpg.supplemental-metadata.json"],
+            "Takeout/Google Fotos/AlbumY/" + longstem + ".jpg":
+                ["Takeout/Google Fotos/AlbumY/" + longstem + ".jpg.supplemental-met.json"],
+            "Takeout/Google Fotos/AlbumW/W.jpg":
+                ["Takeout (1)/Google Fotos/AlbumW/W.jpg.supplemental-metadata.json"],
         }
         for rel, want in sorted(exp.items()):
             check(got.get(rel) == want, f"D14 sidecars of {rel}: got {got.get(rel)}, want {want}")
+        # the conflicting `title` twin stays unclaimed once the exact match wins
+        taken = [s for u in units for s in u["sidecars"]]
+        check(os.path.join(partB2, "AlbumW/cut-past-recognition.json") not in taken,
+              f"D14 conflicting title twin attached: {taken}")
 
         # end to end: the cross-part json decides the keeper of the exact K/J group
         # (J has none, K keeps); the L/N group shows the other side (both carry one:
