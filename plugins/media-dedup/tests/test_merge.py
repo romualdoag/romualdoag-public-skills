@@ -167,9 +167,15 @@ class MergeTests(unittest.TestCase):
         self.assertIn("keep me", r.stdout)
 
     def test_conflicting_dates_are_not_merged(self):
-        """Keeper date D1 + loser date D2 -> date reported, never merged; GPS still merges."""
+        """Keeper date D1 + loser date D2 -> date reported, never merged; GPS still merges.
+
+        The loser carries no Make (not a second camera original), so the scan
+        burst guard stays off and the pair groups; the apply layer then refuses
+        the date (two camera originals with different dates never group at all:
+        the scanner lists them as related, never moved).
+        """
         exif("-Make=SynthCam", "-DateTimeOriginal=2001:02:03 04:05:06", self.root + "/keeper.jpg")
-        exif("-Make=SynthCam", "-DateTimeOriginal=2005:06:07 08:09:10",
+        exif("-Make=", "-DateTimeOriginal=2005:06:07 08:09:10",
              "-GPSLatitude=10.5", "-GPSLatitudeRef=N",
              "-GPSLongitude=20.5", "-GPSLongitudeRef=E",
              self.root + "/small.jpg")
