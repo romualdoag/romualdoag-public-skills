@@ -406,8 +406,10 @@ class UndoDryRun(Tmp):
 
 
 class ReportNotice(Tmp):
-    """D06-09: report.html says when the related list is truncated (side-by-side
-    review must show what is hidden, PhotoSweeper-style)."""
+    """D06-09/D18: report.html never hides related pairs (side-by-side review
+    must show nothing hidden, PhotoSweeper-style). D06-09 announced the old
+    500-pair truncation; D18 removed the cap (risk order, series collapse,
+    pagination), so every pair stays reachable and there is no notice."""
 
     def _write(self, n_rel):
         out = self.p("out")
@@ -426,13 +428,15 @@ class ReportNotice(Tmp):
         with open(os.path.join(out, "report.html"), encoding="utf-8") as fh:
             return fh.read()
 
-    def test_truncation_is_announced(self):
+    def test_nothing_is_truncated(self):
+        # D18: the 500 cap is gone - all 501 pairs are reachable, paginated.
         html = self._write(501)
-        self.assertIn("first 500 of 501", html)
-        self.assertIn("report.csv", html)
+        self.assertNotIn("first 500", html)
+        self.assertEqual(html.count("<div class=m>") // 2, 501)
+        self.assertIn("data-pg=", html)
 
     def test_exactly_500_has_no_notice(self):
-        # Advisor F6: the boundary (rel[:500] shows all 500) must stay silent.
+        # Advisor F6: the old truncation boundary stays silent.
         html = self._write(500)
         self.assertNotIn("first 500", html)
 

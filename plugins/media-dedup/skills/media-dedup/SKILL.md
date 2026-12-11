@@ -35,8 +35,10 @@ copy of each, and move the rest to a quarantine folder the user can undo. Nothin
    Symlinks (files and folders) are never followed, only regular files are compared, empty
    files are only listed as skipped, and a missing scan/reference folder is refused (check
    for typos). A previous custom `--quarantine DIR` is re-scanned unless passed back with
-   `--quarantine`; `--min-size BYTES` skips smaller files. `report.html` shows the first
-   500 related pairs and says so (the full list is in `report.csv`).
+   `--quarantine`; `--min-size BYTES` skips smaller files. `report.html` orders
+   related pairs by risk (closest to "same" first), collapses template-like
+   series into one expandable row each, and paginates the rest (the full list
+   is in `report.csv`).
 
 ## Workflow
 
@@ -85,7 +87,10 @@ Open `PLAN_DIR/report.html` (or show `summary.txt` + `report.csv`). Explain the 
   offset, and their decoded audio. Every file in a group was compared directly with the
   keeper and with every other member - groups never chain (A like B, B like C, A not like C).
 - **related** - looks alike but is NOT the same (burst neighbour, crop, filter, B&W,
-  brightness, local edit, trimmed or re-dubbed video). Listed at the end, **never moved**.
+  brightness, local edit, trimmed or re-dubbed video). Listed at the end, **never moved**,
+  ordered by risk (closest to "same" first); template-like clusters collapse into one
+  expandable row per series, the rest paginate (nothing is cut). `report.csv` keeps
+  every pair with its risk and series.
   Offer to look at them; the user may keep both or handle them by hand.
 
 In each exact/same group: green = keeper, red = goes to quarantine, with the **reason** each

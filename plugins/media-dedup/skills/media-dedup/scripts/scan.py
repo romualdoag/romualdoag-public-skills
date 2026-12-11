@@ -1060,6 +1060,99 @@ def rank_group(group_units, refs):
     return sorted(group_units, key=lambda u: keeper_sort_key(u, refs, use_rate)), use_rate
 
 
+# ------------------------------------------------------------------ related report
+# Issue #75: at library scale the related list had thousands of pairs but report.html
+# showed only the first 500, sorted by path. Related pairs are now ordered by RISK
+# (closest to "same" first), template series (many files all related to each other,
+# e.g. the same card layout with different text: pHash close but every tile differs)
+# collapse into one expandable block, and the html paginates instead of capping.
+# report.csv keeps every pair. Risk/series are derived from the pair's own "why"
+# (plus its paths), so old plans without the keys still render.
+RELATED_PAGE_SIZE = 100   # flat (non-series) pairs per html page; every pair stays reachable
+SERIES_MIN_MEMBERS = 4    # a connected related component this big collapses into one block
+
+_RELATED_PHASH_RE = re.compile(r"\(pHash (\d+)\)")
+_RELATED_TILE_RE = re.compile(r"(\d+) tile\(s\) differ \(max ([\d.]+), mean ([\d.]+), tonal bias ([\d.]+)\)")
+
+
+def related_category(why):
+    """Coarse kind of a related pair, used to keep series homogeneous."""
+    if why.startswith("separate shots"):
+        return "burst"
+    if why.startswith("looks alike but"):
+        return "edit"
+    if "framing/aspect" in why:
+        return "framing"
+    if why.startswith("similar picture"):
+        return "similar"
+    if why.startswith("same scenes"):
+        return "trim"
+    if why.startswith("video looks alike"):
+        return "videolook"
+    return "other"
+
+
+def related_risk(why):
+    """Higher = closer to "same" = review first. Pure function of the pair's "why"."""
+    m = _RELATED_TILE_RE.search(why)
+    if m:
+        mx, mean, bias = float(m.group(2)), float(m.group(3)), float(m.group(4))
+        close = max(mx / sl.SAME_MAX_TILE, mean / sl.SAME_MEAN, bias / sl.SAME_BIAS, 1.0)
+        return round(0.6 / close, 4)
+    m = _RELATED_PHASH_RE.search(why)
+    if m:
+        base = max(0.0, 1.0 - int(m.group(1)) / 16.0)
+        if "framing/aspect" in why:
+            base *= 0.6
+        return round(min(base, 0.6), 4)
+    if why.startswith("separate shots"):
+        return 0.05
+    if why.startswith("same scenes"):
+        return 0.5
+    if why.startswith("video looks alike"):
+        if "audio" in why and "frame" not in why:
+            return 0.6
+        if "frame" in why:
+            return 0.35
+        return 0.4
+    return 0.3
+
+
+def assign_series(rel):
+    """{(a, b): series_id} for pairs in a large homogeneous related component.
+
+    Union-find over the related graph, edges kept within one category so a burst
+    cluster never merges with an edit cluster through a shared file. Components
+    with >= SERIES_MIN_MEMBERS members collapse into one expandable html block
+    (S1, S2, ... ordered by size, then first path). Deterministic.
+    """
+    parent = {}
+
+    def find(x):
+        parent.setdefault(x, x)
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    for r in rel:
+        c = related_category(r["why"])
+        a, b = find((c, r["a"])), find((c, r["b"]))
+        if a != b:
+            parent[max(a, b)] = min(a, b)
+    members = defaultdict(set)
+    comp_of = {}
+    for r in rel:
+        k = find((related_category(r["why"]), r["a"]))
+        comp_of[(r["a"], r["b"])] = k
+        members[k].add(r["a"])
+        members[k].add(r["b"])
+    big = sorted((k for k, m in members.items() if len(m) >= SERIES_MIN_MEMBERS),
+                 key=lambda k: (-len(members[k]), sorted(members[k])[0]))
+    ids = {k: f"S{i + 1}" for i, k in enumerate(big)}
+    return {pair: ids[k] for pair, k in comp_of.items() if k in ids}
+
+
 # ------------------------------------------------------------------ main
 def main():
     a = parse_args(sys.argv[1:])
@@ -1314,7 +1407,12 @@ def main():
                     if units[i]["kind"] == "video":   # shorter video first (as before D13)
                         k = tuple(sorted(k, key=lambda n: (units[n]["duration"], n)))
                     rel.append({"a": units[k[0]]["path"], "b": units[k[1]]["path"], "why": why})
-    rel.sort(key=lambda r: (r["a"], r["b"], r["why"]))
+    series_of = assign_series(rel)
+    for r in rel:
+        r["risk"] = related_risk(r["why"])
+        s = series_of.get((r["a"], r["b"]))
+        r["series"] = s
+    rel.sort(key=lambda r: (-r["risk"], r["a"], r["b"], r["why"]))
 
     # identity of every file apply.py may touch (members, sidecars, Live Photo partners) so a stale
     # plan is detected by size + mtime + SHA-256, not just size/mtime
@@ -1341,14 +1439,15 @@ def main():
     with open(os.path.join(out, "report.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["group", "tier", "action", "path", "resolution", "size_bytes", "duration",
-                    "codec", "capture_date", "gps", "reason", "evidence"])
+                    "codec", "capture_date", "gps", "reason", "evidence", "risk", "series"])
         for n, g in enumerate(out_groups, 1):
             for mbr in g["members"]:
                 w.writerow([n, g["tier"], "KEEP" if mbr["keep"] else "quarantine", mbr["path"],
                             f"{mbr['w']}x{mbr['h']}", mbr["size"], mbr["duration"] or "", mbr["codec"],
-                            mbr["dto"], mbr["gps"], mbr["why"], " | ".join(mbr["evidence"])])
+                            mbr["dto"], mbr["gps"], mbr["why"], " | ".join(mbr["evidence"]), "", ""])
         for r in rel:
-            w.writerow(["", "related", "review", r["a"], "", "", "", "", "", "", r["why"], r["b"]])
+            w.writerow(["", "related", "review", r["a"], "", "", "", "", "", "", r["why"], r["b"],
+                        f"{r['risk']:.3f}", r["series"] or ""])
     if a["thumbs"]:
         write_html(out, out_groups, rel)
     if cache is not None:
@@ -1366,7 +1465,11 @@ def main():
              f"duplicate groups: {len(out_groups)} (exact {sum(g['tier'] == 'exact' for g in out_groups)}, "
              f"same content {sum(g['tier'] == 'same' for g in out_groups)})",
              f"to quarantine after approval: {n_q} files, {freed / 1e6:.1f} MB",
-             f"related (review only, never moved): {len(rel)} pair(s)",
+             f"related (review only, never moved): {len(rel)} pair(s), "
+             f"in {len({r['series'] for r in rel if r['series']})} series + "
+             f"{sum(1 for r in rel if not r['series'])} single pair(s)",
+             f"related risk order: highest {max((r['risk'] for r in rel), default=0):.3f}, "
+             f"lowest {min((r['risk'] for r in rel), default=0):.3f}",
              f"metadata hints (keeper lacks date/GPS a duplicate has): "
              f"{sum(1 for g in out_groups if g['metadata_hints'])}",
              f"skipped: {len(skipped)} (cloud placeholders / still syncing)",
@@ -1380,6 +1483,35 @@ def main():
 def write_html(out, groups, rel):
     tdir = os.path.join(out, "thumbs")
     os.makedirs(tdir, exist_ok=True)
+
+    shown = [dict(r) for r in rel]
+    for r in shown:
+        r.setdefault("risk", related_risk(r["why"]))
+    if any("series" not in r for r in shown):
+        series_of = assign_series(shown)
+        for r in shown:
+            r.setdefault("series", series_of.get((r["a"], r["b"])))
+
+    def pair_row(r):
+        ta, tb = thumb(r["a"]), thumb(r["b"])
+        ia = f"<img loading='lazy' decoding='async' src='{ta}'>" if ta else "<span class=np>(no preview)</span>"
+        ib = f"<img loading='lazy' decoding='async' src='{tb}'>" if tb else "<span class=np>(no preview)</span>"
+        sid = f" [{e(r['series'])}]" if r["series"] else ""
+        return (f"<div class='g rp'><div class=m>{ia}{e(r['a'])}</div>"
+                f"<div class=m>{ib}{e(r['b'])}</div>"
+                f"<p>risk {r['risk']:.3f}{sid} - {e(r['why'])}</p></div>")
+
+    series = defaultdict(list)
+    for r in shown:
+        if r["series"]:
+            series[r["series"]].append(r)
+    order = lambda r: (-r["risk"], r["a"], r["b"], r["why"])
+    flat = sorted((r for r in shown if not r["series"]), key=order)
+    for v in series.values():
+        v.sort(key=order)
+    series_ids = sorted(series, key=lambda s: (-max(r["risk"] for r in series[s]),
+                                               int(s[1:]) if s[1:].isdigit() else 0, s))
+    npages = max(1, (len(flat) + RELATED_PAGE_SIZE - 1) // RELATED_PAGE_SIZE)
 
     def thumb(path):
         # Through the shared decode helper (card D10): the same two-stage pipeline as
@@ -1399,18 +1531,20 @@ def write_html(out, groups, rel):
             sl.write_thumbnail(path, t, t=1.0 if ext(path) in ml.VIDEO_EXT else None)
         return "thumbs/" + name if os.path.exists(t) else None
     e = html.escape
+    n_series_pairs = sum(len(v) for v in series.values())
     rows = ["<!doctype html><meta charset=utf-8><title>media-dedup report</title><style>"
             "body{font:14px system-ui;margin:16px;background:#fafafa;color:#222}"
             ".g{background:#fff;border:1px solid #ddd;border-radius:8px;padding:12px;margin:12px 0}"
             ".m{display:inline-block;vertical-align:top;width:250px;margin:4px;font-size:12px;word-break:break-all}"
             ".k{outline:3px solid #2a2}.q{outline:3px solid #c33;opacity:.85}img{max-width:240px;display:block}.np{color:#999;font-style:italic}"
-            "@media(prefers-color-scheme:dark){body{background:#111;color:#ddd}.g{background:#1b1b1b;border-color:#333}}"
+            "summary{cursor:pointer;font-weight:bold}"
+            ".pager{position:sticky;top:0;background:#fafafa;padding:8px 0}"
+            "@media(prefers-color-scheme:dark){body{background:#111;color:#ddd}.g{background:#1b1b1b;border-color:#333}.pager{background:#111}}"
             "</style><h1>media-dedup report</h1>"
             f"<p>{len(groups)} group(s). Green = keep, red = quarantine after approval. "
-            f"{len(rel)} related pair(s) at the end (never moved)."
-            + (f" Showing the first 500 of {len(rel)} - see report.csv for the full list."
-               if len(rel) > 500 else "")
-            + "</p>"]
+            f"{len(rel)} related pair(s) at the end (never moved), ordered by risk "
+            f"(closest to 'same' first): {len(series)} template series "
+            f"({n_series_pairs} pairs, collapsed below) + {len(flat)} single pair(s).</p>"]
     for n, g in enumerate(groups, 1):
         rows.append(f"<div class=g><b>#{n} {g['tier']}</b>")
         for m in g["members"]:
@@ -1424,13 +1558,29 @@ def write_html(out, groups, rel):
             rows.append("<p>Metadata hint: " + e("; ".join(g["metadata_hints"])) + "</p>")
         rows.append("</div>")
     if rel:
-        rows.append("<h2>Related (review only)</h2>")
-        for r in rel[:500]:
-            ta, tb = thumb(r["a"]), thumb(r["b"])
-            ia = f"<img src='{ta}'>" if ta else "<span class=np>(no preview)</span>"
-            ib = f"<img src='{tb}'>" if tb else "<span class=np>(no preview)</span>"
-            rows.append(f"<div class=g><div class=m>{ia}{e(r['a'])}</div>"
-                        f"<div class=m>{ib}{e(r['b'])}</div><p>{e(r['why'])}</p></div>")
+        rows.append("<h2>Related (review only, never moved - closest to 'same' first)</h2>")
+        for sid in series_ids:
+            members = sorted({p for r in series[sid] for p in (r["a"], r["b"])})
+            top = max(r["risk"] for r in series[sid])
+            rows.append(f"<details class=g><summary>{e(sid)}: {len(members)} files, "
+                        f"{len(series[sid])} pairs (highest risk {top:.3f}) - click to expand</summary>")
+            rows.append("<p>" + "<br>".join(e(p) for p in members) + "</p>")
+            for r in series[sid]:
+                rows.append(pair_row(r))
+            rows.append("</details>")
+        if flat:
+            rows.append(f"<div class=pager><button onclick='show(pg-1)'>&lt; prev</button> "
+                        f"<span id=pgn></span> "
+                        f"<button onclick='show(pg+1)'>next &gt;</button></div>")
+            for i, r in enumerate(flat):
+                rows.append(f"<div data-pg={i // RELATED_PAGE_SIZE}>" + pair_row(r) + "</div>")
+            rows.append("<script>"
+                        f"let pg=0;const PGS={npages};"
+                        "function show(n){pg=(n+PGS)%PGS;"
+                        "document.querySelectorAll('[data-pg]').forEach(d=>{"
+                        "d.style.display=d.getAttribute('data-pg')==pg?'':'none'});"
+                        "document.getElementById('pgn').textContent=(pg+1)+' / '+PGS;}"
+                        "show(0);</script>")
     open(os.path.join(out, "report.html"), "w", encoding="utf-8").write("\n".join(rows))
 
 
