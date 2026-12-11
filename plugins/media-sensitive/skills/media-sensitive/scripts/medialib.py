@@ -982,7 +982,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         conflict (larger whole-hour shifts are the UTC/local mix-up and stay a conflict).
         O20: the copy rule settles against EVERY camera-origin tag carrying the same
         clock value (DateTimeOriginal, Keys:CreationDate, embedded CreateDate), not
-        only the one the copy was recorded against."""
+        only the one the copy was recorded against. "Same clock" tolerates a small
+        skew (+-2 min, as in same_as_in_file/agree): the tags are one clock read twice."""
         if (a.get("wa_copy_of") == b["source"] and wa_settled(a)) or \
                 (b.get("wa_copy_of") == a["source"] and wa_settled(b)):
             return True
@@ -992,7 +993,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             if other.get("origin") != "camera":
                 continue
             orig = next((e for e in cands if e["source"] == copy["wa_copy_of"]), None)
-            if orig is not None and other is not orig and other["datetime"] == orig["datetime"]:
+            if orig is not None and other is not orig and \
+                    abs((other["datetime"] - orig["datetime"]).total_seconds()) <= 120:
                 return True
         return False
     # cross-check: strongest valid vs others (> 1 day apart)

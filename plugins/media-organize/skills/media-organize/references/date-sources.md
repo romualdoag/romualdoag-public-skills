@@ -140,8 +140,8 @@ Rules, in order:
    (its time is used) and the 1 h difference is **not** a `conflict` (the candidate note
    records the shift; no flag, so the file is not listed in `review.csv`). The settlement
    covers every camera-origin tag carrying the same clock value (O20: `DateTimeOriginal`,
-   Keys and embedded `CreateDate` with the same time do not conflict with the copy
-   either). An ambiguous
+   Keys and embedded `CreateDate` with the same time - up to 2 min skew, one clock
+   read twice - do not conflict with the copy either). An ambiguous
    Takeout value settled this way stays unchosen (the in-file time is used) and its
    "ambiguous" conflict is not raised. This settles the DST-season class; the order inside
    the day can move by 1 h, the day cannot. **Only exactly 1 h**: a 2-14 h shift of a real
