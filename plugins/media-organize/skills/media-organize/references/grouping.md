@@ -87,10 +87,20 @@ nothing. There is no transitive merge: edges link single files, never groups.
 **Across Takeout parts (O02).** A real export arrives as several `Takeout *`
 zips whose `<service>/<album>/` folders repeat in every part (`Takeout/Google
 Fotos/Beach` in part 1 and in part 2). Folders below the first `Takeout*`
-component with the same relative path are *sibling parts*: a photo's `.json`,
-its Live partner or its `-edited/-editado/-editada` copy is matched there when
-the own folder has none. Only exact own-name json matches travel across parts;
-the album key never merges anything on its own. Live still+video pairs follow
+component whose (export root, relative path) pair matches are *sibling parts*:
+the export root is the folder that CONTAINS the `Takeout*` folder, so two
+different exports with the same album name never match. Only real Takeout root
+names count (`Takeout`, `Takeout (n)`, `Takeout-n`), only below the scan root.
+A photo's `.json`, its Live partner or its `-edited/-editado/-editada` copy is
+matched there when the own folder has none. Only exact own-name json forms
+travel across parts (`name.ext.json`, `name.ext.supplemental-metadata.json`,
+with the `(n)` counter / bracket-swap forms) - never the `stem.json`
+heuristic, never truncation, never a json already ambiguous in its own folder.
+Matching is two-pass over the whole key group: a candidate attaches only when
+the file has exactly one candidate AND that json has exactly one claimant
+(in-folder claims count); otherwise nobody attaches and the file is counted in
+the summary ambiguous line (counts, never names). The album key never merges
+anything on its own. Live still+video pairs follow
 E1a (equal Live ID, times not contradicting) or E1c (no Live ID either side,
 short video, known times not contradicting), exactly one still and one video
 per stem; edited copies follow E4 with the same time rule, join the original's

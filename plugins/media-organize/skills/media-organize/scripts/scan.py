@@ -46,7 +46,7 @@ import json
 import os
 import re
 import sys
-from collections import defaultdict
+from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
@@ -208,6 +208,32 @@ def existing_index(dest_dir, sources=frozenset()):
     return idx
 
 
+def edited_original_guess(g, planned, dir_key):
+    """best_guess for an undated edited copy: the original's date, suggestion only.
+
+    The original may stand in the same folder or in a sibling Takeout part; the
+    guess is a suggestion for review.csv (never a datetime): (datetime, source)
+    when every dated candidate agrees, else None."""
+    if g["date"]["datetime"] or not ml.edited_of(g["main"]):
+        return None
+    core = ml.edited_of(g["main"])[0]
+    main_video = ext_of(g["main"]) in ml.VIDEO_EXT
+    gkey = dir_key.get(g["dir"])
+    got = set()
+    for h in planned:
+        if h is g:
+            continue
+        if h["dir"] != g["dir"] and (gkey is None or dir_key.get(h["dir"]) != gkey):
+            continue
+        hit = [p for p in h["members"] if p not in h["edited"]
+               and ml.base_stem(p) == core and (ext_of(p) in ml.VIDEO_EXT) == main_video]
+        if hit and h["date"]["datetime"]:
+            got.add(h["date"]["datetime"])
+    if len(got) == 1:
+        return next(iter(got)), "original of edited copy (suggestion)"
+    return None
+
+
 def main():
     a = parse_args(sys.argv[1:])
     tz = ml.tzinfo(a["tz"])
@@ -233,12 +259,22 @@ def main():
             files.append((root, p))
     # metadata first: units are formed from capture evidence (references/grouping.md).
     # Reading a fresh file is harmless; the whole final unit waits if any file is fresh.
+    # Nested/overlapping sources walk the same file twice: scan it once.
+    seen, unique = set(), []
+    for r, p in files + fresh:
+        if os.path.abspath(p) not in seen:
+            seen.add(os.path.abspath(p))
+            unique.append((r, p))
+    fresh_set0 = {p for _, p in fresh}
+    files = [rp for rp in unique if rp[1] not in fresh_set0]
+    fresh = [rp for rp in unique if rp[1] in fresh_set0]
+    roots = [os.path.abspath(s) for s in a["src"]]
     dirs, others = ml.collect(files + fresh)
     paths = [p for info in dirs.values() for _, p in info["media"]] + \
             [p for info in dirs.values() for _, p in info["side"].values() if ext_of(p) == "xmp"]
     print(f"reading metadata of {len(paths)} files with exiftool ...", file=sys.stderr)
     meta = ml.exiftool_json(paths)
-    groups, side_others, xstats = ml.build_units(dirs, meta, tz)
+    groups, side_others, xstats = ml.build_units(dirs, meta, tz, roots=roots)
     others += side_others
     fresh_set = {p for _, p in fresh}
     root_of = {p: r for r, p in files + fresh}
@@ -372,6 +408,7 @@ def main():
             name = f"{prefix(p)}{mk}.{ext_of(p)}.json" if g.get("final") else os.path.basename(tj)
             ops.append({"group": g["main"], "role": "takeout-json", "src": tj,
                         "dst": target(g["folder"], name, tj)})
+    noop = [op["src"] for op in ops if op["src"] == op["dst"]]
     ops = [op for op in ops if op["src"] != op["dst"]]
     for op in ops:
         st = os.stat(op["src"])
@@ -401,6 +438,7 @@ def main():
                         d["datetime"].isoformat(sep=" ") if d["datetime"] else "", d["source"],
                         d["confidence"], d["status"], " | ".join(d["flags"]),
                         "yes" if d.get("wa_invented_time") else ""])
+    dir_key = {d: ml.album_key(d, roots) for d in dirs}
     with open(os.path.join(out, "review.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["path", "status", "best_guess", "best_source", "flags", "candidates",
@@ -411,20 +449,34 @@ def main():
                                                                    if c.get("rejected") else "")
                               for c in d["candidates"])
             # the resolver's best guess (WhatsApp day anchor, camera clock for ambiguous Takeout),
-            # else the first candidate
+            # else the first candidate; an undated edited copy suggests its original's date
             first = next((c for c in d["candidates"]), None)
             guess = d["datetime"] or (first["datetime"] if first else "")
             gsrc = d["source"] if d["datetime"] else (first["source"] if first else "")
+            if not guess:
+                sug = edited_original_guess(g, planned, dir_key)
+                if sug:
+                    guess, gsrc = sug
             w.writerow([g["main"], d["status"], guess, gsrc, " | ".join(d["flags"]), cands,
                         d["floor_year"] or "", ""])
 
     takeout_dirs = {g["dir"] for g in planned if g["takeouts"]} | \
-        {d for d in dirs if ml.album_key(d) is not None}
+        {d for d in dirs if ml.album_key(d, roots) is not None}
     no_json = [p for g in planned if g["dir"] in takeout_dirs
                for p in g["members"] if p not in g["takeouts"]]
     no_json_dirs = {os.path.dirname(p) for p in no_json}
+    # every scanned file appears exactly once: an operation, a no-op in-place
+    # rename, or `ignored` with a reason (references/grouping.md)
+    seen = Counter(os.path.abspath(p) for p in
+                   [op["src"] for op in ops] + noop + [p for _, p, _ in others])
+    scanned = Counter(os.path.abspath(p) for _, p in
+                      files + fresh + placeholders + sens_skipped)
+    dupes = sorted(p for p, n in seen.items() if n > 1)
+    missing = sorted(set(scanned) - set(seen))
+    extra = sorted(set(seen) - set(scanned))
+    assert not dupes and not missing and not extra, \
+        f"partition broken: dupes={dupes[:5]} missing={missing[:5]} extra={extra[:5]}"
     # ---- summary -------------------------------------------------------------------
-    from collections import Counter
     src_c = Counter(g["date"]["source"] or "-" for g in planned)
     st_c = Counter(g["date"]["status"] for g in planned)
     seq = sum(1 for g in planned if g.get("final") and re.search(r"_\d{4}$", g["final"]))
@@ -464,10 +516,14 @@ def main():
         lines.append(f"WARNING: {len(no_json)} file(s) in Google Takeout folder(s) have no .json - "
                      "extract ALL Takeout zip parts into the same folder before organising "
                      f"({len(no_json_dirs)} folder(s) affected)")
-    if any(xstats.values()):
+    if xstats["xjson"] or xstats["xlive"] or xstats["xedit"]:
         lines.append("Takeout sibling parts matched by album path: "
                      f"{xstats['xjson']} json(s), {xstats['xlive']} Live partner(s), "
                      f"{xstats['xedit']} edited file(s) joined with the original")
+    if xstats["xamb"]:
+        lines.append(f"Takeout sibling parts ambiguous: {xstats['xamb']} file(s) with several "
+                     "candidates left unmatched (counts only) - attach them by hand, "
+                     "see plan.json \"ignored\"")
     nx_orphan = sum(1 for _, p, r in others if ext_of(p) in ("xmp", "aae")
                     and r.startswith("orphan sidecar"))
     nx_amb = sum(1 for _, p, r in others if ext_of(p) in ("xmp", "aae")

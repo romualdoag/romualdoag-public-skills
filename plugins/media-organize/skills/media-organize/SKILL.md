@@ -49,7 +49,8 @@ libx264). A `heic-decode` status of `unknown` means it could not be tested: say 
 ### 1. Prepare sources
 - **Google Takeout:** pass **all** zip parts (or one folder with them extracted
  side by side): a photo's `.json`, its Live partner or its `-edited` copy is
- matched in the sibling part by album path (`Takeout */<service>/<album>/`),
+ matched in the sibling part of the same export by album path
+ (`<export>/Takeout */<service>/<album>/`, never across different exports),
  otherwise the scan warns with counts. Album `metadados.json` is album metadata,
  never an orphan sidecar; unattached XMP/AAE sidecars are warned with counts.
 - **Apple Photos:** export originals + XMP (see rule 3). The XMP holds the date

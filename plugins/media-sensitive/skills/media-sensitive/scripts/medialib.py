@@ -961,23 +961,36 @@ EDIT_TOL = 2   # s, edited render/copy vs original (renders keep the capture tim
 EDITED_COPY_RE = re.compile(r"^(?P<core>.+?)-(?:edited|editado|editada)(?P<n>\s*\(\d+\))?$", re.I)
 APPLE_EDIT_RE = re.compile(r"^img_e(\d+)$", re.I)
 
-TAKEOUT_ROOT_RE = re.compile(r"^takeout", re.I)
+TAKEOUT_PART_RE = re.compile(r"^takeout(?:\s*\(\d+\)|-\d+)?$", re.I)
+
+
+def album_key(dirpath, roots):
+    """Album key shared by sibling Takeout parts: (export root, path below Takeout*).
+
+    The export root is the folder that CONTAINS the `Takeout*` folder, so
+    `parts/Takeout` + `parts/Takeout (1)` share `('parts', ('google fotos', 'album'))`
+    but two different exports (`accA/Takeout` vs `accB/Takeout`) never match, even
+    with Google's default album names. Only real Takeout root names match
+    (`Takeout`, `Takeout (n)`, `Takeout-n`): a library that merely lives under e.g.
+    `.../takeout_backup/...` is not a Takeout tree, and folders above the scan root
+    never count. None outside a Takeout tree: only Takeout parts ever match across
+    folders."""
+    d = os.path.abspath(dirpath)
+    for r in roots:
+        r = os.path.abspath(r)
+        if d == r or not d.startswith(r + os.sep):
+            continue
+        below = os.path.relpath(d, r).split(os.sep)
+        for i, comp in enumerate(below):
+            if TAKEOUT_PART_RE.match(nfc(comp)):
+                export = os.path.join(r, *below[:i]) if i else r
+                return (nfc(export).lower(),
+                        tuple(nfc(c).lower() for c in below[i + 1:]))
+    return None
 
 # Album-level sidecars Google Takeout writes next to the media (pt-BR / EN):
 # they describe the album, not a photo, so they are never an orphan sidecar.
 ALBUM_METADATA_NAMES = {"metadados.json", "metadata.json"}
-
-
-def album_key(dirpath):
-    """Album-relative key shared by sibling Takeout parts: the path below the
-    first `Takeout*` folder, so `Takeout/Google Fotos/Album` and
-    `Takeout (1)/Google Fotos/Album` share `('google fotos', 'album')`.
-    None outside a Takeout tree: only Takeout parts ever match across folders."""
-    parts = [nfc(p).lower() for p in os.path.abspath(dirpath).split(os.sep)]
-    for i, p in enumerate(parts):
-        if TAKEOUT_ROOT_RE.match(p):
-            return tuple(parts[i + 1:]) or None
-    return None
 
 
 def _ext(p):
@@ -1208,35 +1221,84 @@ def sidecar_claimants(name, atoms):
     return [a for a in atoms if a["stem"] == st]
 
 
+def takeout_json_exact(media_path, sibs_lower):
+    """The Takeout json that names exactly THIS file: `name.ext.json` /
+    `name.ext.supplemental-metadata.json` (+ the `(n)` counter / bracket-swap
+    forms Google writes for duplicate names). Never the `stem.json`
+    no-extension heuristic, never truncation: across parts a wrong json is a
+    wrong date attached with status ok (grouping.md). `sibs_lower` maps
+    lower-cased sibling names to their real names (built once per folder)."""
+    base = nfc(os.path.basename(media_path))
+    stem, ext = os.path.splitext(base)
+    m = re.match(r"^(.*?)(\(\d+\))$", stem)
+    counter = m.group(2) if m else ""
+    core = (m.group(1) if m else stem) + ext
+    for w in (f"{core}.supplemental-metadata{counter}.json", f"{core}{counter}.json",
+              f"{base}.supplemental-metadata.json", f"{base}.json"):
+        if w.lower() in sibs_lower:
+            return sibs_lower[w.lower()]
+    return None
+
+
 def claim_cross_part_takeouts(ctx):
     """A photo's .json is often in the sibling Takeout part (another `Takeout *`
     zip extracted next to this one): match atoms that found no json in their own
-    folder against still-unclaimed jsons of folders with the same album key
-    (`Takeout */<service>/<album>/`). Returns the number of matches."""
-    matched = 0
+    folder against the exact own-name jsons of folders with the same album key
+    ((export root, path below `Takeout*`)). Two passes over the whole key group:
+    attach only when the atom has exactly one candidate AND that json has exactly
+    one claimant (in-folder claims count too); otherwise nothing is attached and
+    the atom is counted as ambiguous. Jsons already ambiguous in their own folder
+    never travel. Returns (matched, ambiguous)."""
     by_key = defaultdict(list)
     for d, c in ctx.items():
         if c["key"] is not None:
             by_key[c["key"]].append(d)
-    claimed = {(d, n) for d, c in ctx.items() for n in c["used_json"]}
-    for d, c in sorted(ctx.items()):
+    sibmaps = {}  # sibling jsons, built once per folder, minus own ambiguous ones
+    for d, c in ctx.items():
         if c["key"] is None:
             continue
-        for a in sorted(c["atoms"], key=lambda a: a["path"]):
+        sibmaps[d] = {nfc(n).lower(): n for n in c["side"]
+                      if n.lower().endswith(".json") and n not in c["amb"]}
+    by_atom = defaultdict(list)  # (dir, path) -> [(sibling dir, json)]
+    by_json = defaultdict(list)  # (sibling dir, json) -> [(dir, path)]
+    for d, c in ctx.items():
+        if c["key"] is None:
+            continue
+        for a in c["atoms"]:
             if a["takeout_name"]:
                 continue
-            for od in sorted(by_key[c["key"]]):
+            got = set()
+            for od in by_key[c["key"]]:
                 if od == d:
                     continue
-                sibs = [n for n in ctx[od]["side"] if n.lower().endswith(".json")]
-                tj = takeout_json_for(a["path"], sibs)
-                if tj and (od, tj) not in claimed:
-                    a["takeout_name"], a["takeout_dir"] = tj, od
-                    claimed.add((od, tj))
-                    ctx[od]["used_json"].add(tj)
-                    matched += 1
-                    break
-    return matched
+                sm = sibmaps.get(od)
+                if not sm:
+                    continue
+                tj = takeout_json_exact(a["path"], sm)
+                if not tj and has_nsfw_marker(os.path.basename(a["path"])):
+                    tj = takeout_json_exact(os.path.join(
+                        os.path.dirname(a["path"]),
+                        strip_nsfw_marker(os.path.basename(a["path"]))), sm)
+                if tj:
+                    got.add((od, tj))
+            for od, tj in got:
+                by_atom[(d, a["path"])].append((od, tj))
+                by_json[(od, tj)].append((d, a["path"]))
+    for od, c in ctx.items():  # in-folder claims also own the json: they block rivals
+        for a in c["atoms"]:
+            if a["takeout_name"]:
+                by_json[(od, a["takeout_name"])].append((od, a["path"]))
+    matched, ambiguous = 0, 0
+    for (d, p), lst in sorted(by_atom.items()):
+        if len(lst) == 1 and len(by_json[lst[0]]) == 1:
+            od, tj = lst[0]
+            a = next(x for x in ctx[d]["atoms"] if x["path"] == p)
+            a["takeout_name"], a["takeout_dir"] = tj, od
+            ctx[od]["used_json"].add(tj)
+            matched += 1
+        else:
+            ambiguous += 1
+    return matched, ambiguous
 
 
 def merge_cross_part_units(units, atoms_by_path, dir_key):
@@ -1334,14 +1396,18 @@ def merge_cross_part_units(units, atoms_by_path, dir_key):
     return live_joins, edited_joins
 
 
-def build_units(dirs, meta, tz, no_read=frozenset()):
+def build_units(dirs, meta, tz, no_read=frozenset(), roots=None):
     """Units of one capture each (see references/grouping.md).
     Returns (units, others, stats) with sibling-part match counts.
     `no_read`: absolute paths whose content must not be touched (cloud placeholders,
     fresh files) - their Takeout times are skipped (None), so they group with empty
-    evidence and the caller holds the whole unit back (P1). Empty by default."""
+    evidence and the caller holds the whole unit back (P1). Empty by default.
+    `roots`: scan roots for the album key (export root, path below `Takeout*`);
+    sibling Takeout parts match only below the same export root. None disables
+    cross-part matching (shared use by media-sensitive)."""
     units, others = [], []
     ctx, atoms_by_path = {}, {}
+    roots = [os.path.abspath(r) for r in (roots or [])]
     for d, info in dirs.items():
         side = info["side"]
         atoms = []
@@ -1355,9 +1421,9 @@ def build_units(dirs, meta, tz, no_read=frozenset()):
                           "sidecars": []})
             atoms_by_path[p] = atoms[-1]
         amb_json = claim_takeout_jsons(atoms, list(side))
-        ctx[d] = {"side": side, "atoms": atoms, "amb": amb_json, "key": album_key(d),
+        ctx[d] = {"side": side, "atoms": atoms, "amb": amb_json, "key": album_key(d, roots),
                   "used_json": {a["takeout_name"] for a in atoms if a["takeout_name"]}}
-    xjson = claim_cross_part_takeouts(ctx)
+    xjson, xamb = claim_cross_part_takeouts(ctx)
     for d, c in ctx.items():
         # Takeout times are grouping evidence: read them after every claim,
         # including matches from the sibling part.
@@ -1442,7 +1508,7 @@ def build_units(dirs, meta, tz, no_read=frozenset()):
                                                          if a["path"] in tk), None)})
     dir_key = {d: c["key"] for d, c in ctx.items()}
     xlive, xedit = merge_cross_part_units(units, atoms_by_path, dir_key)
-    return units, others, {"xjson": xjson, "xlive": xlive, "xedit": xedit}
+    return units, others, {"xjson": xjson, "xlive": xlive, "xedit": xedit, "xamb": xamb}
 
 
 def unit_files(g):

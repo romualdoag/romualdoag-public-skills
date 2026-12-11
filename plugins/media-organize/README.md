@@ -61,7 +61,7 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
   e placeholders do iCloud; rodadas incrementais.
 - **Takeout em partes:** passe todas as partes (`Takeout`, `Takeout (1)`…): o
  `.json`, o parceiro Live ou a cópia `-edited/-editado/-editada` é procurado
- na parte irmã pelo caminho do álbum; sem JSON, o resumo avisa com contagens
+ na parte irmã do mesmo export pelo caminho do álbum; sem JSON, o resumo avisa com contagens
  (sem nomes de arquivo). `metadados.json` do álbum não é sidecar órfão; XMP
  sem mídia recebe aviso com contagens.
 
