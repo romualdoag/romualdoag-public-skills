@@ -30,6 +30,7 @@ downloads reset them.
 | Unix timestamp | `RPReplay_Final1700000000.mp4` (iOS screen recording), `1700000000.mp4` | UTC |
 | Camera/phone | `IMG_20190509_154733.jpg`, `VID_20140612_101530.mp4`, `Screenshot_20190919-053857.jpg`, `BURST20190216172030` | local |
 | Separated | `2012-11-02 23.58.26.mp4` (Dropbox), `signal-2020-10-26-163832.jpg`, `2016_01_30_11_49_15.mp4` | local |
+| Separated with "at" | `2020-01-02 at 14.03.22.jpg` (macOS screenshots) | local |
 | Date only | `holiday 2019-07-04.jpg` | date only |
 
 The Google core is matched anywhere in the stem, bounded by start/`_`/space before (but not
