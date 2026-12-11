@@ -316,23 +316,70 @@ def date_from_folder(path):
 
 
 # --------------------------------------------------------------------- Takeout
+TAKEOUT_ROOT_RE = re.compile(r"^takeout", re.I)
+
+
+def takeout_album_key(dirpath):
+    """Album-relative key shared by sibling Takeout parts: the path below the first
+    `Takeout*` folder, so `Takeout/Google Fotos/Album` and `Takeout (1)/Google Fotos/Album`
+    share `('google fotos', 'album')`. None outside a Takeout tree: only Takeout parts
+    ever match across folders."""
+    parts = [nfc(p).lower() for p in os.path.abspath(dirpath).split(os.sep)]
+    for i, p in enumerate(parts):
+        if TAKEOUT_ROOT_RE.match(p):
+            return tuple(parts[i + 1:]) or None
+    return None
+
+
+_TAKEOUT_COUNTER_RE = re.compile(r"^(?P<prefix>.*?)(?P<counter>\s*\(\d+\))?$")
+
+
+def _split_takeout_counter(stem):
+    """`'IMG_A (1)'` -> `('IMG_A', ' (1)')`; `'IMG_A'` -> `('IMG_A', '')`."""
+    m = _TAKEOUT_COUNTER_RE.match(stem)
+    if not m:  # unreachable: every group is optional, but keep ty happy
+        return stem, ""
+    return m.group("prefix"), (m.group("counter") or "")
+
+
+def _takeout_fold(name):
+    """NFC lower-case with the ` (1)` / `(1)` counter spellings unified: Google writes
+    both, and zips disagree on the space. Only collapses whitespace before `(`."""
+    return re.sub(r"\s+\(", "(", nfc(name).lower())
+
+
 def takeout_json_for(media_path, siblings):
     """Find the Google Takeout sidecar that belongs to THIS file (never a related one).
 
     Mirrors GooglePhotosTakeoutHelper / Neo "own sidecar" strategies:
       name.ext.supplemental-metadata.json (current exports) and name.ext.json (older)
       bracket swap   image(1).jpg -> image.jpg(1).json / image.jpg.supplemental-metadata(1).json
+      space counters image (1).jpg <-> image.jpg.supplemental-metadata (1).json (both spellings match)
       truncation     sidecar names cut at 51 chars (e.g. .supplemental-met.json, .suppl.json)
       no extension   name.json for files uploaded without one
       Pixel motion   PXL_x.MP.jpg -> PXL_x.MP.json
     Heuristic matches (-edited copies, other extension) are NOT returned: a related
-    photo's date must not be applied to this file (GPTH Neo issue #139)."""
+    photo's date must not be applied to this file (GPTH Neo issue #139).
+
+    Matching is by file name; when the sidecar FILE name carries no usable name (cut
+    past recognition), use takeout_title_matches on read_takeout_title instead."""
     base = nfc(os.path.basename(media_path))
     stem, ext = os.path.splitext(base)
-    m = re.match(r"^(.*?)(\(\d+\))$", stem)
-    counter = m.group(2) if m else ""
-    core = (m.group(1) if m else stem) + ext
+    prefix, counter = _split_takeout_counter(stem)
+    core = prefix + ext
+    if counter:
+        dm = re.search(r"\d+", counter)
+        digits = dm.group(0) if dm else ""
+        other = "(%s)" % digits if counter.startswith(" ") else " (%s)" % digits
+    else:
+        other = ""
     jsons = {nfc(s).lower(): s for s in siblings if s.lower().endswith(".json")}
+    folded = {}
+    for s in siblings:
+        if s.lower().endswith(".json"):
+            folded.setdefault(_takeout_fold(s), s)
+    # the pre-space-counter order is kept first: whenever the old matcher returned a
+    # file, the new one returns the same file (extra spellings only fire on old misses)
     wanted = [f"{core}.supplemental-metadata{counter}.json", f"{core}{counter}.json",
               f"{base}.supplemental-metadata.json", f"{base}.json", f"{stem}.json"]
     if base.lower().endswith(".mp.jpg"):
@@ -340,19 +387,63 @@ def takeout_json_for(media_path, siblings):
     for w in wanted:
         if w.lower() in jsons:
             return jsons[w.lower()]
+    if counter:
+        wanted += [f"{core}.supplemental-metadata{other}.json", f"{core}{other}.json",
+                   f"{base}.supplemental-metadata{counter}.json",
+                   f"{base}.supplemental-metadata{other}.json"]
+    for w in wanted:
+        if _takeout_fold(w) in folded:
+            return folded[_takeout_fold(w)]
     # truncated sidecars: "<core>.supplemental-metadata" or "<core>" cut short (<= 51 chars total)
-    for full_target in ((core + ".supplemental-metadata").lower(), core.lower()):
-        for low, orig in jsons.items():
-            st = low[:-5]
-            if counter and st.endswith(counter.lower()):
-                st = st[: -len(counter)]
+    for full_target in (_takeout_fold(core + ".supplemental-metadata"), _takeout_fold(core)):
+        for flow, orig in folded.items():
+            st = flow[:-5]
+            if counter and st.endswith(_takeout_fold(counter)):
+                st = st[: -len(_takeout_fold(counter))]
             elif counter:
                 continue
             # the cut must keep the whole media name, or be a long (>= 40 chars) truncated name
             if full_target.startswith(st) and st != full_target and \
-                    (st.startswith(core.lower() + ".") or (len(st) >= 40 and len(low) >= 46)):
+                    (st.startswith(_takeout_fold(core) + ".") or (len(st) >= 40 and len(flow) >= 46)):
                 return orig
     return None
+
+
+def takeout_resolve_claims(claims):
+    """`{json name: [media paths]}` -> `{media path: json name}`: one sidecar attaches to
+    one file. A json claimed by several files goes to the file whose full name it carries
+    (`X.jpg...json` -> `X.jpg`), else to nobody (P4: ambiguity attaches nothing)."""
+    out = {}
+    for tj, paths in claims.items():
+        if len(paths) == 1:
+            out[paths[0]] = tj
+            continue
+        low = _takeout_fold(tj)
+        own = [p for p in paths if low.startswith(_takeout_fold(os.path.basename(p)) + ".")]
+        if len(own) == 1:
+            out[own[0]] = tj
+    return out
+
+
+def read_takeout_title(json_path):
+    """The `title` field of a Takeout sidecar (the media file name it belongs to), or None
+    when the file has none or is unreadable. Never raises."""
+    try:
+        with open(json_path, encoding="utf-8") as f:
+            data = json.load(f)
+        title = data.get("title") if isinstance(data, dict) else None
+        return title if isinstance(title, str) and title.strip() else None
+    except (OSError, ValueError):
+        return None
+
+
+def takeout_title_matches(media_basename, title):
+    """True when a sidecar `title` names exactly this media file (counter spacing
+    ` (1)` vs `(1)` unified, NFC, case-insensitive): the fallback when the sidecar FILE
+    name carries no usable name."""
+    if not title:
+        return False
+    return _takeout_fold(media_basename) == _takeout_fold(title)
 
 
 def read_takeout_time(json_path):

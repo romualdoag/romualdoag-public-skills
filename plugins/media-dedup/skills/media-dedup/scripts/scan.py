@@ -237,8 +237,99 @@ def _sidecar_names(known, low, b, st):
     return out
 
 
+def _same_bytes(paths):
+    """True when every existing file in `paths` has identical SHA-256 bytes."""
+    digest = None
+    for p in paths:
+        h = hashlib.sha256()
+        try:
+            with open(p, "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+        except OSError:
+            return False
+        if digest is None:
+            digest = h.hexdigest()
+        elif h.hexdigest() != digest:
+            return False
+    return digest is not None
+
+
+def claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed):
+    """A photo's .json is often in the sibling Takeout part (another `Takeout *` zip
+    extracted next to this one): units that found no json in their own folder try the
+    still-unclaimed jsons of folders with the same album key
+    (`Takeout */<service>/<album>/`), by file name first, then by the sidecar `title`
+    field. A json claimed by several units goes to the one whose full name it carries,
+    else to nobody; a unit matching several jsons takes one only when every copy is
+    byte-identical (overlapping extracts), else nothing (P4). Returns (matched, ambiguous)."""
+    by_key = defaultdict(list)
+    for d, k in dir_key.items():
+        if k is not None:
+            by_key[k].append(d)
+    if not by_key:
+        return 0, 0
+    needy = sorted((u for u in units
+                    if not u.get("takeout") and dir_key.get(os.path.dirname(u["path"])) is not None),
+                   key=lambda u: os.path.normpath(u["path"]))
+    if not needy:
+        return 0, 0
+    titles = {}
+
+    def title_of(d, n):
+        if (d, n) not in titles:
+            titles[(d, n)] = ml.read_takeout_title(os.path.join(d, n))
+        return titles[(d, n)]
+
+    claims = defaultdict(list)  # (dir, json name) -> [unit path]
+    for u in needy:
+        p = u["path"]
+        base = os.path.basename(p)
+        for od in sorted(by_key[dir_key[os.path.dirname(p)]]):
+            if od == os.path.dirname(p):
+                continue
+            sibs = sorted(n for n in names_by_dir.get(od, [])
+                          if n.lower().endswith(".json") and (od, n) not in claimed)
+            if not sibs:
+                continue
+            tj = ml.takeout_json_for(p, sibs)
+            if tj:
+                claims[(od, tj)].append(p)
+                continue
+            for n in sibs:
+                if ml.takeout_title_matches(base, title_of(od, n)):
+                    claims[(od, n)].append(p)
+    per_unit = defaultdict(list)  # unit path -> [(dir, json)]
+    ambiguous = 0
+    for key, paths in sorted(claims.items()):
+        for upath in ml.takeout_resolve_claims({key[1]: paths}):
+            per_unit[upath].append(key)
+        # shared claims the name-carry rule cannot settle stay without a json (P4)
+    by_path = {u["path"]: u for u in units}
+    matched = 0
+    for upath, keys in sorted(per_unit.items()):
+        keys = sorted(set(keys))
+        if len(keys) > 1 and not _same_bytes([os.path.join(d, n) for d, n in keys]):
+            ambiguous += 1
+            continue
+        od, tj = keys[0]
+        if (od, tj) in claimed:
+            continue
+        u = by_path[upath]
+        u["sidecars"].append(os.path.join(od, tj))
+        u["takeout"] = os.path.join(od, tj)
+        claimed.add((od, tj))
+        matched += 1
+    return matched, ambiguous
+
+
 def build_units(files):
     """A unit = main media + its sidecars (+ the same-stem video candidate).
+
+    Takeout .json sidecars are claimed by file name first (own folder, then sibling
+    Takeout parts sharing the album-relative path below `Takeout*/`), then by the
+    sidecar's `title` field. A json claimed by several files attaches to nobody unless
+    it carries one claimant's full name (P4).
 
     Every same-stem video starts attached to the first still; guard_live_units
     (once durations and ContentIdentifiers are known) splits the ones that are
@@ -246,9 +337,14 @@ def build_units(files):
     by_dir = defaultdict(list)
     for root, p, size, mtime in files:
         by_dir[os.path.dirname(p)].append((root, p, size, mtime))
+    names_by_dir = {d: [os.path.basename(p) for _, p, _, _ in items]
+                    for d, items in by_dir.items()}
+    dir_key = {d: ml.takeout_album_key(d) for d in by_dir}
+    claimed = set()  # (dir, json basename) already attached to a unit
     units = []
-    for d, items in by_dir.items():
-        names = [os.path.basename(p) for _, p, _, _ in items]
+    for d in sorted(by_dir):
+        items = by_dir[d]
+        names = names_by_dir[d]
         media = [it for it in items if ext(it[1]) in ml.MEDIA_EXT]
         side = {os.path.basename(p): p for _, p, _, _ in items
                 if ext(p) in ml.SIDECAR_EXT or ml.nfc(os.path.basename(p)).lower().endswith(".xmp")}
@@ -261,7 +357,10 @@ def build_units(files):
         by_stem = defaultdict(list)
         for it in media:
             by_stem[ml.nfc(os.path.splitext(os.path.basename(it[1]))[0]).lower()].append(it)
-        for stem, its in by_stem.items():
+        pend = []  # (item, xmp/aae sidecars, live extras) in deterministic order
+        claims = defaultdict(list)  # json name -> [media path]
+        for stem in sorted(by_stem):
+            its = by_stem[stem]
             imgs = [i for i in its if ext(i[1]) in IMAGE_EXT]
             vids = [i for i in its if ext(i[1]) in ml.VIDEO_EXT]
             live = bool(imgs and vids)
@@ -280,11 +379,21 @@ def build_units(files):
                     sc.append(side[n])
                 tj = ml.takeout_json_for(p, names)
                 if tj:
-                    sc.append(os.path.join(d, tj))
+                    claims[tj].append(p)
                 extra = [v[1] for v in vids] if live and it is mains[0] else []
-                units.append({"root": root, "path": p, "size": size, "mtime": mtime,
-                              "kind": "video" if ext(p) in ml.VIDEO_EXT else "image",
-                              "sidecars": sc, "live": extra})
+                pend.append((it, sc, extra))
+        resolved = ml.takeout_resolve_claims(claims)
+        for it, sc, extra in pend:
+            root, p, size, mtime = it
+            tj = resolved.get(p)
+            if tj:
+                sc.append(os.path.join(d, tj))
+                claimed.add((d, tj))
+            units.append({"root": root, "path": p, "size": size, "mtime": mtime,
+                          "kind": "video" if ext(p) in ml.VIDEO_EXT else "image",
+                          "sidecars": sc, "live": extra,
+                          "takeout": os.path.join(d, tj) if tj else None})
+    claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed)
     return units
 
 

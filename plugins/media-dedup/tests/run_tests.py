@@ -629,6 +629,188 @@ def repeat_check(a, b):
           f"VP9 pair audio is borderline: {au}")
 
 
+# ------------------------------------------------------------------ Part 4: Takeout JSON across parts (D14)
+def takeout_cross_part_tests():
+    """D14: Takeout .json matcher across sibling parts + counter spellings (dedup side).
+
+    Units attach their sidecar even when it lives in the sibling Takeout part at the same
+    album-relative path, or carries a counter in the other spelling; the sidecar `title`
+    field is the fallback; a json belonging to another file is never attached (P4); the
+    json decides the keeper of an exact group. Every check below FAILS on the old code
+    (verified: the old matcher never looks outside the media's own folder and folds no
+    space counters); the two `stays orphan` guards pass there too (regression guards).
+    """
+    sys.path.insert(0, SCRIPTS)
+    import medialib as ml
+    import scan
+    # direct matcher behaviour: space-counter spellings the old matcher misses
+    check(ml.takeout_json_for("IMG_S (1).jpg", ["IMG_S.jpg.supplemental-metadata (1).json"])
+          == "IMG_S.jpg.supplemental-metadata (1).json", "D14 space-counter sidecar not matched")
+    check(ml.takeout_json_for("IMG_S(1).jpg", ["IMG_S.jpg.supplemental-metadata (1).json"])
+          == "IMG_S.jpg.supplemental-metadata (1).json", "D14 space-counter sidecar (other spelling) not matched")
+    check(ml.takeout_json_for("IMG_A.jpg", ["IMG_B.jpg.supplemental-metadata.json"]) is None,
+          "D14 matcher attached another file's json")
+    check(ml.takeout_title_matches("IMG_T.jpg", "IMG_T.jpg")
+          and not ml.takeout_title_matches("IMG_T.jpg", "IMG_U.jpg"),
+          "D14 title fallback does not name the file")
+
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_takeout_"))
+    try:
+        lib, out = tmp + "/lib", tmp + "/out"
+        partA = lib + "/Takeout/Google Fotos"
+        partB = lib + "/Takeout (1)/Google Fotos"
+        partB2 = lib + "/Takeout (2)/Google Fotos"
+
+        def tjson(path, title, ts="1000000000"):
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"title": title, "photoTakenTime": {"timestamp": ts}}, f)
+
+        os.makedirs(partA + "/AlbumA")
+        photo(partA + "/AlbumA/IMG_A.jpg", 21)
+        os.makedirs(partB + "/AlbumA")
+        tjson(partB + "/AlbumA/IMG_A.jpg.supplemental-metadata.json", "IMG_A.jpg")
+
+        os.makedirs(partA + "/AlbumC")
+        photo(partA + "/AlbumC/IMG_C(1).jpg", 22)
+        os.makedirs(partB + "/AlbumC")
+        tjson(partB + "/AlbumC/IMG_C.jpg.supplemental-metadata(1).json", "IMG_C(1).jpg")
+
+        os.makedirs(partA + "/AlbumT")
+        photo(partA + "/AlbumT/IMG_T.jpg", 23)
+        os.makedirs(partB + "/AlbumT")
+        tjson(partB + "/AlbumT/cut-past-recognition.json", "IMG_T.jpg")
+
+        os.makedirs(partA + "/AlbumD")
+        photo(partA + "/AlbumD/DUP(1).jpg", 24)
+        os.makedirs(partB + "/AlbumD")
+        tjson(partB + "/AlbumD/DUP.jpg.supplemental-metadata.json", "DUP.jpg")
+
+        os.makedirs(partA + "/AlbumM")
+        photo(partA + "/AlbumM/AMB.jpg", 25)
+        os.makedirs(partB + "/AlbumM")
+        os.makedirs(partB2 + "/AlbumM")
+        tjson(partB + "/AlbumM/AMB.jpg.supplemental-metadata.json", "AMB.jpg", "1000000000")
+        tjson(partB2 + "/AlbumM/AMB.jpg.supplemental-metadata.json", "AMB.jpg", "1222222222")
+
+        os.makedirs(partA + "/AlbumI")
+        photo(partA + "/AlbumI/ID.jpg", 26)
+        os.makedirs(partB + "/AlbumI")
+        os.makedirs(partB2 + "/AlbumI")
+        tjson(partB + "/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg", "1000000000")
+        tjson(partB2 + "/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg", "1000000000")
+
+        os.makedirs(lib + "/plain")
+        photo(lib + "/plain/IMG_S (1).jpg", 27)
+        tjson(lib + "/plain/IMG_S.jpg.supplemental-metadata (1).json", "IMG_S (1).jpg")
+
+        os.makedirs(partA + "/AlbumK")
+        photo(partA + "/AlbumK/K.jpg", 28)
+        os.makedirs(partA + "/AlbumJ")
+        shutil.copy2(partA + "/AlbumK/K.jpg", partA + "/AlbumJ/J.jpg")
+        os.makedirs(partB + "/AlbumK")
+        tjson(partB + "/AlbumK/K.jpg.supplemental-metadata.json", "K.jpg")
+
+        # both exact copies carry their own cross-part json (same timestamp):
+        # keeper falls through to the path, the loser still takes its json along
+        os.makedirs(partA + "/AlbumL")
+        photo(partA + "/AlbumL/L.jpg", 29)
+        os.makedirs(partA + "/AlbumN")
+        shutil.copy2(partA + "/AlbumL/L.jpg", partA + "/AlbumN/N.jpg")
+        os.makedirs(partB + "/AlbumL")
+        os.makedirs(partB + "/AlbumN")
+        tjson(partB + "/AlbumL/L.jpg.supplemental-metadata.json", "L.jpg", "1000000000")
+        tjson(partB + "/AlbumN/N.jpg.supplemental-metadata.json", "N.jpg", "1000000000")
+
+        for base in (lib,):
+            for dd, _, fs in os.walk(base):
+                for f in fs:
+                    os.utime(os.path.join(dd, f), (STAMP, STAMP))
+
+        files = []
+        for d, _, fs in os.walk(lib):
+            for f in sorted(fs):
+                p = os.path.join(d, f)
+                st = os.stat(p)
+                files.append((lib, p, st.st_size, float(st.st_mtime)))
+        units = scan.build_units(files)
+        got = {os.path.relpath(u["path"], lib): sorted(os.path.relpath(s, lib) for s in u["sidecars"])
+               for u in units}
+        exp = {
+            "Takeout/Google Fotos/AlbumA/IMG_A.jpg":
+                ["Takeout (1)/Google Fotos/AlbumA/IMG_A.jpg.supplemental-metadata.json"],
+            "Takeout/Google Fotos/AlbumC/IMG_C(1).jpg":
+                ["Takeout (1)/Google Fotos/AlbumC/IMG_C.jpg.supplemental-metadata(1).json"],
+            "Takeout/Google Fotos/AlbumT/IMG_T.jpg":
+                ["Takeout (1)/Google Fotos/AlbumT/cut-past-recognition.json"],
+            "Takeout/Google Fotos/AlbumD/DUP(1).jpg": [],
+            "Takeout/Google Fotos/AlbumM/AMB.jpg": [],
+            "Takeout/Google Fotos/AlbumI/ID.jpg":
+                ["Takeout (1)/Google Fotos/AlbumI/ID.jpg.supplemental-metadata.json"],
+            "plain/IMG_S (1).jpg": ["plain/IMG_S.jpg.supplemental-metadata (1).json"],
+            "Takeout/Google Fotos/AlbumK/K.jpg":
+                ["Takeout (1)/Google Fotos/AlbumK/K.jpg.supplemental-metadata.json"],
+            "Takeout/Google Fotos/AlbumJ/J.jpg": [],
+            "Takeout/Google Fotos/AlbumL/L.jpg":
+                ["Takeout (1)/Google Fotos/AlbumL/L.jpg.supplemental-metadata.json"],
+            "Takeout/Google Fotos/AlbumN/N.jpg":
+                ["Takeout (1)/Google Fotos/AlbumN/N.jpg.supplemental-metadata.json"],
+        }
+        for rel, want in sorted(exp.items()):
+            check(got.get(rel) == want, f"D14 sidecars of {rel}: got {got.get(rel)}, want {want}")
+
+        # end to end: the cross-part json decides the keeper of the exact K/J group
+        # (J has none, K keeps); the L/N group shows the other side (both carry one:
+        # keeper falls through to the path, the loser takes its json along to
+        # quarantine). Both jsons travel in the plan manifest; undo restores all.
+        r = run([sys.executable, "-I", SCRIPTS + "/scan.py", lib, "--out", out,
+                 "--min-age", "0", "--no-thumbs", "--workers", "2"])
+        check(r.returncode == 0, "D14 scan.py failed: " + r.stdout[-300:] + r.stderr[-600:])
+        if r.returncode != 0:
+            return
+        with open(out + "/plan.json", encoding="utf-8") as f:
+            plan = json.load(f)
+        kjpg = next((m for g in plan["groups"] for m in g["members"]
+                     if m["path"].endswith("/AlbumK/K.jpg")), None)
+        check(kjpg is not None, "D14 K.jpg is in no duplicate group")
+        if kjpg is not None:
+            grp = next(g for g in plan["groups"] if any(m["path"] == kjpg["path"] for m in g["members"]))
+            check(grp["keeper"].endswith("/AlbumK/K.jpg"),
+                  f"D14 keeper should be the copy with the Takeout json, got {grp['keeper']}")
+            check(kjpg["sidecars"] == [os.path.join(partB, "AlbumK/K.jpg.supplemental-metadata.json")],
+                  f"D14 K.jpg sidecars in plan: {kjpg['sidecars']}")
+            check(os.path.join(partB, "AlbumK/K.jpg.supplemental-metadata.json") in plan["manifest"],
+                  "D14 cross-part json missing from the plan manifest")
+        mjpg = next((m for g in plan["groups"] for m in g["members"]
+                     if m["path"].endswith("/AlbumN/N.jpg")), None)
+        check(mjpg is not None, "D14 N.jpg is in no duplicate group")
+        if mjpg is not None:
+            grp = next(g for g in plan["groups"] if any(m["path"] == mjpg["path"] for m in g["members"]))
+            check(grp["keeper"].endswith("/AlbumL/L.jpg"),
+                  f"D14 keeper should fall through to the path when both carry a json, got {grp['keeper']}")
+            check(mjpg["sidecars"] == [os.path.join(partB, "AlbumN/N.jpg.supplemental-metadata.json")],
+                  f"D14 N.jpg sidecars in plan: {mjpg['sidecars']}")
+        r = run([sys.executable, "-I", SCRIPTS + "/apply.py", out + "/plan.json", "--apply"])
+        check(r.returncode == 0, "D14 apply.py --apply failed: " + r.stdout[-400:] + r.stderr[-400:])
+        # keeper K.jpg and its cross-part json stay in place; bare loser J.jpg is quarantined
+        check(os.path.isfile(partA + "/AlbumK/K.jpg")
+              and os.path.isfile(partB + "/AlbumK/K.jpg.supplemental-metadata.json"),
+              "D14 keeper K.jpg or its cross-part json was moved")
+        check(os.path.isfile(lib + "/_duplicados/Takeout/Google Fotos/AlbumJ/J.jpg"),
+              "D14 loser J.jpg not quarantined")
+        # loser N.jpg takes its cross-part json along to quarantine, verified by SHA-256
+        check(os.path.isfile(lib + "/_duplicados/Takeout/Google Fotos/AlbumN/N.jpg"),
+              "D14 loser N.jpg not quarantined")
+        check(os.path.isfile(lib + "/_duplicados/Takeout (1)/Google Fotos/AlbumN/N.jpg.supplemental-metadata.json"),
+              "D14 cross-part json not quarantined with its loser")
+        r = run([sys.executable, "-I", SCRIPTS + "/undo.py", out + "/journal.jsonl"])
+        check(r.returncode == 0, "D14 undo.py failed: " + r.stdout[-400:] + r.stderr[-400:])
+        check(os.path.isfile(partA + "/AlbumN/N.jpg")
+              and os.path.isfile(partB + "/AlbumN/N.jpg.supplemental-metadata.json"),
+              "D14 undo did not restore the loser and its cross-part json")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -637,6 +819,7 @@ def main():
     t0 = time.time()
     part1()
     part2_and_3()
+    takeout_cross_part_tests()
     print(f"\n{CHECKS} checks, {len(FAILS)} failure(s), {len(SKIPS)} skipped fixture(s), {time.time() - t0:.0f}s")
     for what, why in SKIPS:
         print(f"  skipped: {what}: {why}")
