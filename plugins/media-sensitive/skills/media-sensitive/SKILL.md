@@ -53,7 +53,21 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos).
-5. **Ask the user (always, one question at a time; never assume)**:
+5. **Tie-break (opt-in, only if the user asks)** - `review` units where the two local
+   models disagree can get a second opinion from the host agent's model. The skill
+   never calls any API: `scan.py --export-review EXPORTDIR --tie-break-provider NAME`
+   (both required, EXPORTDIR outside every scanned root) writes 384 px UNBLURRED hit
+   frames (`--review-size N`) + `review_queue.json` (schema 1, consent text, provider,
+   units) for disagreeing `review` units only. Show the user the per-run consent
+   (frames leave this machine, provider named, folder private, delete after merge;
+   if a minor is suspected: STOP, report, do not export). The host agent shows the
+   frames to the named provider and writes `agent_verdicts.json`
+   (`adult|not_adult|abstain`, confidence, model id per unit id). Then
+   `python3 scripts/merge_tie_break.py EXPORTDIR/review_queue.json agent_verdicts.json [--delete-export]`
+   writes `tie_break_suggestions.json` (`suggest_sensitive|suggest_safe|stays_review`;
+   `abstain` keeps `review`) and never rewrites `plan.json`: verdicts only suggest,
+   the user still decides in `review.csv`. Delete the export folder after merging.
+6. **Ask the user (always, one question at a time; never assume)**:
    - Disposition: (a) **rename** with `.nsfw` before the extension (pre-selected suggestion),
      (b) **move** to `_sensivel/YYYY/` under a destination root, (c) **quarantine** in
      `_sensivel/_quarentena/` (for later removal).
@@ -61,15 +75,15 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
      `review.csv` (decision column `sensitive`) and you pass `--only review.csv`.
    - For (b)/(c): the destination root `--dest` (never inside a Photos library or a reference folder).
    - Reference folders to protect (`--reference DIR`, repeatable).
-6. **Dry run** - `python3 scripts/apply.py OUT/plan.json --disposition rename --tiers sensitive`
+7. **Dry run** - `python3 scripts/apply.py OUT/plan.json --disposition rename --tiers sensitive`
    prints every rename/move and changes nothing. Show it and get an explicit OK.
-7. **Apply** - same command plus `--apply`. Writes `journal.jsonl` and `mapping.csv` next to the plan.
+8. **Apply** - same command plus `--apply`. Writes `journal.jsonl` and `mapping.csv` next to the plan.
    Stale plans (size, mtime or SHA-256 changed) refuse the whole run: re-scan. A unit whose target
    already exists is refused and listed; others proceed (exit 3). Rename is idempotent. Every
    rename/move is SHA-256 verified; a failing unit is rolled back.
-8. **Undo** - `python3 scripts/undo.py OUT/journal.jsonl [--dry-run]` restores units whole and
+9. **Undo** - `python3 scripts/undo.py OUT/journal.jsonl [--dry-run]` restores units whole and
    refuses any unit whose file changed since apply.
-9. **Purge (only if the user asks to delete for good)** - never default, separate command:
+10. **Purge (only if the user asks to delete for good)** - never default, separate command:
    `apply.py --purge-quarantine --journal OUT/journal.jsonl` lists the quarantined files and prints a
    token; deleting needs `--yes --confirm TOKEN` (the user must see and approve the list first).
    It only deletes files the journal recorded, still byte-identical. After a purge, undo reports
@@ -81,4 +95,4 @@ frames at least 1 s apart or one very strong frame; a lone weak hit becomes `rev
 
 ## Files
 `scripts/scan.py`, `apply.py`, `undo.py`, `fetch_models.py`, `classify.py`, `frames.py`, `tiers.py`, `models.json`,
-`check_prereqs.sh`, `medialib.py` (shared copy); tests in `tests/run_tests.py`.
+`merge_tie_break.py`, `check_prereqs.sh`, `medialib.py` (shared copy); tests in `tests/run_tests.py`.
