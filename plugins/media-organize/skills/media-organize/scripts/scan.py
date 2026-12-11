@@ -6,9 +6,16 @@ Usage:
                      [--tz America/Sao_Paulo|local] [--video-local]
                      [--overrides overrides.csv] [--layout year|keep]
                      [--accept-date-only] [--min-age MINUTES] [--include-sensitive]
+                     [--cache FILE]
 
 --min-age (default 10): skip files modified in the last N minutes - they may still
 be syncing (iCloud) or extracting (Takeout). Re-run later; finished files are kept.
+A young file or a cloud placeholder holds back its WHOLE capture unit (Live Photo
+still+video, RAW+JPEG, sidecars): the unit is planned only when every member is
+present and settled, so runs never split a capture in two.
+--cache (default: the shared metadata cache under the user cache dir,
+medialib.default_cache_path(); pass "" to disable): expensive reads (exiftool rows)
+are reused across scans - an unchanged library is barely re-read on the second run.
 --accept-date-only: organise files whose only evidence is a date without time
 (WhatsApp IMG-YYYYMMDD-WAnnnn, "holiday 2019-07-04.jpg") as YYYY-MM-DD_000000,
 ordered by the WhatsApp counter / original name. Default: send them to review.
@@ -58,7 +65,7 @@ SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseven
 def parse_args(argv):
     a = {"src": [], "dest": None, "out": None, "tz": "local", "video_utc": True,
          "overrides": None, "layout": "year", "date_only": False, "min_age": 10.0,
-         "include_sensitive": False}
+         "include_sensitive": False, "cache": ml.default_cache_path()}
     it = iter(argv)
     for x in it:
         if x == "--dest":
@@ -77,6 +84,8 @@ def parse_args(argv):
             a["date_only"] = True
         elif x == "--include-sensitive":
             a["include_sensitive"] = True
+        elif x == "--cache":
+            a["cache"] = next(it) or None
         elif x == "--min-age":
             a["min_age"] = float(next(it))
         elif x.startswith("--"):
@@ -89,17 +98,9 @@ def parse_args(argv):
     return a
 
 
-SF_DATALESS = 0x40000000  # macOS: iCloud Drive / File Provider placeholder not downloaded
-
-
 def is_placeholder(path):
-    try:
-        st = os.stat(path)
-    except OSError:
-        return False
-    if getattr(st, "st_flags", 0) & SF_DATALESS:
-        return True
-    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0  # sparse cloud stub
+    # shared helper (X03): macOS dataless flag or a sparse cloud stub.
+    return ml.is_placeholder(path)
 
 
 def walk(roots):
@@ -139,7 +140,6 @@ def ext_of(p):
 # O04: names that look like Apple Photos exports. Camera dumps reuse IMG_/VID_
 # too, so this is only a heuristic for the missing-XMP WARNING (counts, no names).
 APPLE_EXPORT_RE = re.compile(r"^(img_[eo]?\d+|vid_\d+)$", re.I)
-
 
 
 def partition_by_freshness(groups, fresh_set):
@@ -268,29 +268,66 @@ def main():
         if os.path.abspath(p) not in seen:
             seen.add(os.path.abspath(p))
             unique.append((r, p))
-    fresh_set0 = {p for _, p in fresh}
-    files = [rp for rp in unique if rp[1] not in fresh_set0]
-    fresh = [rp for rp in unique if rp[1] in fresh_set0]
+    fresh_set0 = {os.path.abspath(p) for _, p in fresh}
+    files = [rp for rp in unique if os.path.abspath(rp[1]) not in fresh_set0]
+    fresh = [rp for rp in unique if os.path.abspath(rp[1]) in fresh_set0]
     roots = [os.path.abspath(s) for s in a["src"]]
+    # Placeholders join the grouping but are never read (reading one would download
+    # it): a unit holding one waits as a whole (X03).
     dirs, others = ml.collect(files + fresh)
-    paths = [p for info in dirs.values() for _, p in info["media"]] + \
-            [p for info in dirs.values() for _, p in info["side"].values() if ext_of(p) == "xmp"]
+    ph_set = {os.path.abspath(p) for _, p in placeholders}
+    for root, p in placeholders:
+        info = dirs.setdefault(os.path.dirname(p), {"media": [], "side": {}})
+        if ext_of(p) in ml.MEDIA_EXT:
+            info["media"].append((root, p))
+        elif ext_of(p) in ml.SIDECAR_EXT:
+            info["side"].setdefault(os.path.basename(p), (root, p))
+    paths = [p for info in dirs.values() for _, p in info["media"]
+             if os.path.abspath(p) not in ph_set] + \
+            [p for info in dirs.values() for _, p in info["side"].values()
+             if ext_of(p) == "xmp" and os.path.abspath(p) not in ph_set]
+    cache = ml.SharedCache(a["cache"]) if a["cache"] else None
     print(f"reading metadata of {len(paths)} files with exiftool ...", file=sys.stderr)
-    meta = ml.exiftool_json(paths)
-    groups, side_others, xstats = ml.build_units(dirs, meta, tz, roots=roots)
+    meta = ml.exiftool_json_cached(cache, paths, min_age_s=a["min_age"] * 60)
+    if cache is not None:
+        print("metadata cache: %d hits, %d misses (%s)" % (cache.hits(), cache.misses(), a["cache"]),
+              file=sys.stderr)
+    groups, side_others, xstats = ml.build_units(dirs, meta, tz, no_read=ph_set, roots=roots)
     others += side_others
-    fresh_set = {p for _, p in fresh}
-    root_of = {p: r for r, p in files + fresh}
-    waiting, groups = partition_by_freshness(groups, fresh_set)
-    others = [o for o in others if o[1] not in fresh_set]
-    wait_files = list(dict.fromkeys([p for g in waiting for p in ml.unit_files(g)]
-                                    + [p for _, p in fresh]))
+    fresh_set = {os.path.abspath(p) for _, p in fresh}
+    waiting_fresh, waiting_ph = [], []
+    for g in groups:
+        uf = {os.path.abspath(p) for p in ml.unit_files(g)}
+        if uf & ph_set:
+            waiting_ph.append(g)
+        elif uf & fresh_set:
+            waiting_fresh.append(g)
+    skip_ids = {id(w) for w in waiting_fresh + waiting_ph}
+    groups = [g for g in groups if id(g) not in skip_ids]
+    covered = {os.path.abspath(p) for g in waiting_fresh + waiting_ph for p in ml.unit_files(g)}
+    others = [o for o in others if os.path.abspath(o[1]) not in covered]
+    # a placeholder sidecar no unit claimed is still a placeholder, not just an orphan
+    others = [(r, p, ml.unit_skip_reason([p])) if os.path.abspath(p) in ph_set else (r, p, rr)
+              for r, p, rr in others]
+    root_of = {os.path.abspath(p): r for r, p in files + fresh + placeholders}
+    wait_files = list(dict.fromkeys([p for g in waiting_fresh for p in ml.unit_files(g)]
+                                    + [p for _, p in fresh if os.path.abspath(p) not in covered]))
     fresh = [(root_of[p], p) for p in wait_files]
+    ph_seen, ph_wait = set(), []
+    for g in waiting_ph:
+        for p in ml.unit_files(g):
+            if os.path.abspath(p) not in ph_seen:
+                ph_seen.add(os.path.abspath(p))
+                ph_wait.append((root_of.get(os.path.abspath(p), g["root"]), p,
+                                ml.unit_skip_reason(ml.unit_files(g))))
+    for r, p in placeholders:
+        if os.path.abspath(p) not in ph_seen and os.path.abspath(p) not in covered:
+            ph_seen.add(os.path.abspath(p))
+            ph_wait.append((r, p, ml.unit_skip_reason([p])))
     others += [(r, p, f"inside {SENSITIVE_DIR}/ - skipped (use --include-sensitive to organise it "
                       "into DEST/_sensivel/; _quarentena/ is never touched)")
                for r, p in sens_skipped]
-    others += [(r, p, "cloud placeholder not downloaded - download it first (reading would "
-                      "trigger the download)") for r, p in placeholders]
+    others += [(r, p, reason) for r, p, reason in ph_wait]
     others += [(r, p, f"modified less than {a['min_age']:g} min ago (or part of a group that "
                       "is) - still syncing/extracting? re-run later") for r, p in fresh]
     overrides = load_overrides(a["overrides"])
@@ -490,6 +527,9 @@ def main():
         tfolders_line = f"target folders: {len(years)} (see plan.csv)"
     else:
         tfolders_line = "target folders: " + ", ".join(f"{k}={v}" for k, v in sorted(years.items()))
+    # the placeholder count is placeholders only: ph_wait also holds the settled
+    # members of units that wait because of one placeholder (X03)
+    n_ph = sum(1 for _r, p, _rr in ph_wait if os.path.abspath(p) in ph_set)
     lines = [f"files scanned: {len(files)}   groups (photo/video + sidecars): {len(planned)}",
              f"operations: {len(ops)}   ignored: {len(others)}",
              "status: " + ", ".join(f"{k}={v}" for k, v in st_c.most_common()),
@@ -497,7 +537,7 @@ def main():
              f"groups with sequence suffix (same second): {seq}",
              tfolders_line,
              f"review needed: {len(review)} (see review.csv)",
-             f"skipped: {len(placeholders)} cloud placeholder(s), {len(fresh)} still changing"]
+             f"skipped: {n_ph} cloud placeholder(s), {len(fresh)} still changing"]
     n_wa = sum(1 for g in planned if g["date"].get("wa_invented_time"))
     if n_wa:
         lines.append(f"WhatsApp invented time (flag {ml.WA_INVENTED_FLAG}): {n_wa} group(s) - only "
@@ -547,6 +587,9 @@ def main():
                      "(re-export with 'Export IPTC as XMP' or osxphotos with XMP sidecars; "
                      "see references/apple-photos.md)")
     open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    if cache is not None:
+        cache.prune(a["src"])
+        cache.close()
     print("\n".join(lines))
     # privacy (F3): only summary.txt is safe to paste elsewhere - the plan path
     # itself is the user's local directory, so collapse $HOME to ~ on stdout.

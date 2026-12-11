@@ -1377,6 +1377,82 @@ def c04_real():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def x03_tests():
+    """X03 (#58): shared content cache (second scan re-hashes 0 files) + a young or
+    placeholder member holds back its WHOLE capture unit (video + same-stem still)."""
+    tmp = tempfile.mkdtemp(prefix="mconv-x03-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        make(os.path.join(lib, "a_reenc.avi"), ["-c:v", "mpeg4"], d=2)
+        make(os.path.join(lib, "b_keep.mp4"), ["-c:v", "libx264", "-pix_fmt", "yuv420p"], d=2)
+        for root, _d, files in os.walk(lib):
+            for f in files:
+                old(os.path.join(root, f))
+        cc = os.path.join(tmp, "shared.sqlite3")
+
+        def run(out, *args):
+            return subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib,
+                                   "--out", out] + list(args), capture_output=True, text=True)
+
+        def plan_of(p, out):
+            if p.returncode != 0:
+                return None
+            with open(os.path.join(out, "plan.json")) as fh:
+                return json.load(fh)
+
+        p1 = run(os.path.join(tmp, "p1"), "--cache", cc, "--min-age", "0")
+        check(p1.returncode == 0, "X03: scan accepts --cache: " + p1.stderr[-200:])
+        p2 = run(os.path.join(tmp, "p2"), "--cache", cc, "--min-age", "0")
+        plan1, plan2 = plan_of(p1, os.path.join(tmp, "p1")), plan_of(p2, os.path.join(tmp, "p2"))
+        same = plan1 is not None and plan2 is not None and \
+            [{k: v for k, v in it.items()} for it in plan1["items"]] == \
+            [{k: v for k, v in it.items()} for it in plan2["items"]]
+        check(p2.returncode == 0 and same, "X03: cached second scan plans identically")
+        check(" 0 hits" in p1.stderr and " 0 misses" in p2.stderr,
+              "X03: second scan re-hashes 0 files (no sha256/exiftool misses): " + p2.stderr[-200:])
+        # whole-unit gate: an old video with a young same-stem still waits as a whole
+        make(os.path.join(lib, "u_long.mov"), ["-c:v", "libx264", "-pix_fmt", "yuv420p"], d=6)
+        old(os.path.join(lib, "u_long.mov"))
+        still = os.path.join(lib, "u_long.jpg")
+        sh(FF + ["-f", "lavfi", "-i", "color=blue:size=64x48", "-frames:v", "1", still])
+        p3 = run(os.path.join(tmp, "p3"), "--cache", cc, "--min-age", "10")
+        plan3 = plan_of(p3, os.path.join(tmp, "p3"))
+        got = {os.path.basename(i["src"]): i for i in plan3["items"]} if plan3 else {}
+        u = got.get("u_long.mov")
+        check(u is not None and (u["class"], u["rule"]) == ("never", "N3")
+              and "capture unit waits" in u["reason"] and "u_long.jpg" in u["reason"],
+              "X03: old video + young still -> whole unit waits (never/N3), got %s"
+              % (u and (u["class"], u["rule"], u["reason"]),))
+        # the reverse: a young video names the same whole-unit reason (not the per-file one)
+        os.utime(os.path.join(lib, "u_long.mov"), None)
+        old(still)
+        p4 = run(os.path.join(tmp, "p4"), "--cache", cc, "--min-age", "10")
+        plan4 = plan_of(p4, os.path.join(tmp, "p4"))
+        v = ({os.path.basename(i["src"]): i for i in plan4["items"]} if plan4 else {}).get("u_long.mov")
+        check(v is not None and (v["class"], v["rule"]) == ("never", "N3")
+              and "capture unit waits" in v["reason"],
+              "X03: young video + old still -> whole unit waits (never/N3), got %s"
+              % (v and (v["class"], v["rule"], v["reason"]),))
+        # control: both settled -> the video is planned (the gate does not over-block)
+        old(os.path.join(lib, "u_long.mov"))
+        p5 = run(os.path.join(tmp, "p5"), "--cache", cc, "--min-age", "10")
+        plan5 = plan_of(p5, os.path.join(tmp, "p5"))
+        w = ({os.path.basename(i["src"]): i for i in plan5["items"]} if plan5 else {}).get("u_long.mov")
+        check(w is not None and w["class"] != "never",
+              "X03: settled unit is still planned, got %s" % (w and (w["class"], w["rule"]),))
+        # the same whole-unit verdict with the cache disabled: the gate is behavioural
+        os.utime(still, None)
+        p6 = run(os.path.join(tmp, "p6"), "--cache", "", "--min-age", "10")
+        plan6 = plan_of(p6, os.path.join(tmp, "p6"))
+        z = ({os.path.basename(i["src"]): i for i in plan6["items"]} if plan6 else {}).get("u_long.mov")
+        check(z is not None and (z["class"], z["rule"]) == ("never", "N3")
+              and "capture unit waits" in z["reason"],
+              "X03: whole-unit wait with the cache disabled, got %s"
+              % (z and (z["class"], z["rule"], z["reason"]),))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def n4b_tests():
     """C07: probable Live/motion photo without ContentIdentifier (rule N4b), synthetic files only."""
     tmp = tempfile.mkdtemp(prefix="mc-n4b-")
@@ -1751,25 +1827,30 @@ if __name__ == "__main__":
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
             sys.exit("missing tool: " + tool)
-    mocked_rules()
-    c06_pure()
-    doctor_test()
-    real_tests()
-    convert_tests()
-    c06_real()
-    c04_pure()
-    c04_real()
-    n4b_tests()
-    g2_excludes()
-    c05_docs()
-    c05_decide()
-    c05_colour()
-    c05_report_scan()
-    c05_refused_failed()
-    c05_report_apply()
-    guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
-                           capture_output=True, text=True)
-    print(guard.stdout, end="")
-    check(guard.returncode == 0, "X01 Photos-library guard tests (test_photos_guard.py)")
+    os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-xdg-")  # P7: never the real user cache
+    try:
+        mocked_rules()
+        c06_pure()
+        doctor_test()
+        real_tests()
+        convert_tests()
+        c06_real()
+        c04_pure()
+        c04_real()
+        n4b_tests()
+        x03_tests()
+        g2_excludes()
+        c05_docs()
+        c05_decide()
+        c05_colour()
+        c05_report_scan()
+        c05_refused_failed()
+        c05_report_apply()
+        guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
+                               capture_output=True, text=True)
+        print(guard.stdout, end="")
+        check(guard.returncode == 0, "X01 Photos-library guard tests (test_photos_guard.py)")
+    finally:
+        shutil.rmtree(os.environ["XDG_CACHE_HOME"], ignore_errors=True)
     print("%d checks, %d failed" % (CHECKS, len(FAILS)))
     sys.exit(1 if FAILS else 0)

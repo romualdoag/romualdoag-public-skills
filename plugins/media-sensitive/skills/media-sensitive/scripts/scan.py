@@ -7,7 +7,10 @@ Usage:
   --out DIR            where plan.json, report.csv, report.html, summary.txt, review.csv and thumbs/
                        are written (must be OUTSIDE every scanned root; nothing is ever written
                        inside the roots)
-  --min-age MIN        skip files (and their whole group) modified in the last MIN minutes (default 10)
+  --min-age MIN    skip files (and their whole group) modified in the last MIN minutes (default 10)
+  --cache FILE     the shared content cache (default: the shared cache under the user cache
+                   dir, medialib.default_cache_path(); pass "" to disable). File hashes are
+                   reused across scans - a second scan of an unchanged library re-hashes 0 files.
   --sensitive-at X     detector score needed for `sensitive` (default 0.60; lower = stricter)
   --review-at X        detector score needed for `review` (default 0.35)
   --no-second-opinion  run the detector alone: NOTHING can then be `sensitive`, only `review`
@@ -75,13 +78,8 @@ def ext_of(p):
 
 
 def is_placeholder(path):
-    try:
-        st = os.stat(path)
-    except OSError:
-        return False
-    if getattr(st, "st_flags", 0) & SF_DATALESS:
-        return True
-    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0
+    # shared helper (X03): macOS dataless flag or a sparse cloud stub.
+    return ml.is_placeholder(path)
 
 
 def in_photoslibrary(path):
@@ -113,10 +111,11 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def file_rec(path, root, role):
+def file_rec(path, root, role, cache=None, min_age_s=0):
     st = os.stat(path)
+    h = ml.sha256_cached(cache, path, min_age_s=min_age_s) if cache is not None else sha256_of(path)
     return {"path": path, "rel": os.path.relpath(path, root), "role": role,
-            "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha256_of(path)}
+            "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": h}
 
 
 def stem_groups(files):
@@ -596,6 +595,8 @@ def main(argv=None):
     ap.add_argument("roots", nargs="+")
     ap.add_argument("--out", required=True)
     ap.add_argument("--min-age", type=float, default=10.0)
+    ap.add_argument("--cache", default=ml.default_cache_path(),
+                    help="shared content cache (default: %(default)s; pass \"\" to disable)")
     ap.add_argument("--sensitive-at", type=float)
     ap.add_argument("--review-at", type=float)
     ap.add_argument("--no-second-opinion", action="store_true")
@@ -674,6 +675,7 @@ def main(argv=None):
 
     skipped = []
     now = time.time()
+    cache = ml.SharedCache(a.cache) if a.cache else None
     files, placeholders, fresh = [], set(), set()
     for root, p in walk(roots, skipped):
         files.append((root, p))
@@ -724,13 +726,12 @@ def main(argv=None):
         skipped.append({"path": p, "reason": reason})
     for g in groups:
         allp = g["members"] + g["sidecars"] + list(g["takeouts"].values())
-        if any(p in placeholders for p in allp):
+        # X03 whole-unit gate (shared helper): a young member or a cloud placeholder
+        # holds back the whole unit, so runs never split a capture in two.
+        reason = ml.unit_skip_reason(allp, now, a.min_age * 60)
+        if reason is not None:
             for p in g["members"]:
-                skipped.append({"path": p, "reason": "cloud placeholder not downloaded (reading would trigger the download)"})
-            continue
-        if any(p in fresh for p in allp):
-            for p in g["members"]:
-                skipped.append({"path": p, "reason": "modified less than %g min ago (or part of a group that was)" % a.min_age})
+                skipped.append({"path": p, "reason": reason})
             continue
         units_in.append(g)
 
@@ -744,11 +745,11 @@ def main(argv=None):
             res = scan_group(g, uid, backend, th, a, work, thumbs_dir)
             res["id"] = uid
             res["capture_date"], res["date_source"] = resolve_capture(g, meta, tz)
-            res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image")
-                            for p in g["members"]]
+            res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image",
+                                      cache, a.min_age * 60) for p in g["members"]]
             # P2: the Takeout json travels with the unit (apply renames/moves
             # files + sidecars together; a json left behind would orphan geo data).
-            res["sidecars"] = [file_rec(p, g["root"], "sidecar")
+            res["sidecars"] = [file_rec(p, g["root"], "sidecar", cache, a.min_age * 60)
                                for p in sorted(set(g["sidecars"]) | set(g["takeouts"].values()))]
             units.append(res)
     finally:
@@ -781,6 +782,12 @@ def main(argv=None):
                       os.path.join(export_dir, "review_queue.json"),
                       sum(1 for u in units if u["tier"] == "review")))
     s = {t: sum(1 for u in units if u["tier"] == t) for t in ("sensitive", "review", "safe")}
+    if cache is not None:
+        pruned = cache.prune(roots)
+        cache.commit()
+        sys.stderr.write("content cache: sha256 %d hits %d misses, pruned %d (%s)\n"
+                         % (cache.hits("sha256"), cache.misses("sha256"), pruned, a.cache))
+        cache.close()
     print("scanned %d unit(s): %d sensitive, %d review, %d safe; %d skipped; %d excluded (Live Photo/HEIC, not analysed). Report: %s" % (
         len(units), s["sensitive"], s["review"], s["safe"], len(skipped), len(excluded), os.path.join(out, "report.html")))
     return 0

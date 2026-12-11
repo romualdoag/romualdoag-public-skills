@@ -13,6 +13,12 @@ Usage:
 ffmpeg/ffprobe: --ffmpeg/--ffprobe, else env MEDIA_CONVERT_FFMPEG / MEDIA_CONVERT_FFPROBE,
 else `ffmpeg`/`ffprobe` on PATH.
 --min-age: plain number = minutes, or Ns/Nm/Nh/Nd. Default 10m.
+--cache FILE: the shared content cache (default: the shared cache under the user cache
+dir, medialib.default_cache_path(); pass "" to disable). File hashes and exiftool rows
+are reused across scans - a second scan of an unchanged library re-hashes 0 files.
+A young file or a cloud placeholder holds back its WHOLE capture unit (a video with
+its same-stem stills and Takeout json): the unit is planned only when every member is
+present and settled, so runs never split a capture in two.
 --include-excluded: also descend into the default-excluded folders below.
 
 Folders `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter case,
@@ -24,13 +30,15 @@ Writes only to PLAN_DIR: plan.json (deterministic: sorted keys, only `created` v
 report.csv, review.csv, report.html (class counts, per-file reason, planned losses, estimated work,
 a quality section with the D4 thresholds, and a per-item quality column: `n/a` for
 never-touch classes, `pending` for convertible items at scan time, the final item status
-after apply), summary.txt. The decision table lives in convlib.py
+after apply), summary.txt - plus the shared content cache
+(see --cache above: a sqlite file of file paths with sizes, SHA-256 hashes and
+exiftool rows, i.e. dates and GPS when the file has them; no media bytes).
+Pass --cache "" to disable it. The decision table lives in convlib.py
 (SPEC section 1, first match wins); every item carries its rule id and a reason.
 """
 import argparse
 import csv
 import datetime as dt
-import hashlib
 import html
 import json
 import os
@@ -70,7 +78,6 @@ def cl_marks_motion(meta):
         if base in MOTION_TAGS or (base.endswith("semantic") and "motionphoto" in str(v).casefold()):
             return True
     return False
-SF_DATALESS = 0x40000000  # macOS: iCloud placeholder not downloaded
 PLAN_VERSION = 1
 
 
@@ -96,6 +103,8 @@ def parse_args(argv):
     ap.add_argument("--out", required=True)
     ap.add_argument("--reference", action="append", default=[])
     ap.add_argument("--min-age", type=parse_age, default=600.0)
+    ap.add_argument("--cache", default=ml.default_cache_path(),
+                    help="shared content cache (default: %(default)s; pass \"\" to disable)")
     ap.add_argument("--profile", choices=["compat", "hevc"], default="compat")
     ap.add_argument("--recompress", action="store_true")
     ap.add_argument("--crf", type=int)
@@ -218,20 +227,16 @@ def decode_stderr(ffmpeg, path):
 
 
 def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    # shared helper (X03): plain hashing; scans use ml.sha256_cached instead.
+    return ml.sha256_file(path)
 
 
 # --------------------------------------------------------------------------- walking
 def is_placeholder(st):
+    # shared helper (X03): macOS dataless flag, sparse stub, or empty file.
     if st.st_size == 0:
         return True
-    if getattr(st, "st_flags", 0) & SF_DATALESS:
-        return True
-    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0
+    return ml.is_placeholder(None, st)
 
 
 def walk(roots, backup_name, include_excluded=False):
@@ -383,6 +388,7 @@ def scan(a):
     now = dt.datetime.now().timestamp()
     metas = {}
     file_paths = [p for _i, _r, k, p in entries if k == "file"]
+    cache = ml.SharedCache(a.cache) if a.cache else None
 
     def pre_ctx(p, root):
         stt = os.stat(p)
@@ -398,8 +404,46 @@ def scan(a):
         pre[p] = (ctx, stt)
         if cl.decide(None, {}, ctx, st).rule not in ("N2", "N3"):
             need_meta.append(p)
+    # X03 whole-unit gate: a capture unit (the video with its same-stem stills and
+    # Takeout json) waits together when any member is young or a cloud placeholder,
+    # so runs never plan half a capture. Units blocked here skip the metadata read.
+    sib_cache = {}
+
+    def siblings(p):
+        d = os.path.dirname(p)
+        if d not in sib_cache:
+            try:
+                sib_cache[d] = sorted(os.listdir(d), key=nfc)
+            except OSError:
+                sib_cache[d] = []
+        return sib_cache[d]
+
+    def unit_members(p):
+        key = still_key(os.path.basename(p))
+        members = [p]
+        for n in siblings(p):
+            full = os.path.join(os.path.dirname(p), n)
+            if full != p and ext_of(n) in STILL_EXT and still_key(n) == key:
+                members.append(full)
+        for n in (os.path.basename(p) + ext for ext in (".xmp", ".aae")):
+            if n in siblings(p):
+                members.append(os.path.join(os.path.dirname(p), n))
+        tj = ml.takeout_json_for(p, siblings(p))
+        if tj:
+            members.append(os.path.join(os.path.dirname(p), tj))
+        return members
+
+    unit_wait = {}
+    for i, root, kind, p in entries:
+        if kind != "file":
+            continue
+        r = ml.unit_skip_reason(unit_members(p), now, st["min_age_s"])
+        if r is not None:
+            unit_wait[p] = r
+    need_meta = [p for p in need_meta if p not in unit_wait]
     try:
-        metas = ml.exiftool_json(need_meta, extra=["-a"])
+        metas = ml.exiftool_json_cached(cache, need_meta, extra=["-a"],
+                                        min_age_s=st["min_age_s"])
     except RuntimeError as e:
         sys.exit(str(e))
 
@@ -420,7 +464,8 @@ def scan(a):
             return False
         todo = [s for s in stills if s not in still_cache]
         if todo:
-            got = ml.exiftool_json(todo, extra=["-a"])
+            got = ml.exiftool_json_cached(cache, todo, extra=["-a"],
+                                          min_age_s=st["min_age_s"])
             for s in todo:
                 still_cache[s] = ml.tag(got.get(os.path.abspath(s), {}), "ContentIdentifier", "MediaGroupUUID")
         return any(still_cache.get(s) == cid for s in stills)
@@ -449,7 +494,8 @@ def scan(a):
             return True
         todo = [s for s in stills if s not in motion_cache]
         if todo:
-            got = ml.exiftool_json(todo, extra=["-a"])
+            got = ml.exiftool_json_cached(cache, todo, extra=["-a"],
+                                          min_age_s=st["min_age_s"])
             for s in todo:
                 motion_cache[s] = cl_marks_motion(got.get(os.path.abspath(s), {})) or json_marks_motion(s, siblings)
         return any(motion_cache.get(s) for s in stills)
@@ -474,6 +520,10 @@ def scan(a):
                      "sidecars_renamed": []})
         pre_d = cl.decide(None, {}, ctx, st)
         probe = None
+        if p in unit_wait and pre_d.rule != "N2":
+            # the unit waits as a whole: name the culprit member (X03)
+            pre_d = pre_d._replace(cls="never", rule="N3",
+                                   reason="capture unit waits: " + unit_wait[p])
         if pre_d.rule in ("N2", "N3"):
             items.append(_finish(item, pre_d))
             continue
@@ -506,7 +556,7 @@ def scan(a):
             if subs_out:
                 item["subtitle_sidecars"] = subs_out
             item["sidecars_renamed"] = sidecar_moves(p, abs_t, st)
-            item["sha256"] = sha256_file(p)
+            item["sha256"] = ml.sha256_cached(cache, p, min_age_s=st["min_age_s"])
             item["video"] = video_summary(probe, hdr)
             pa = cl.pts_analysis(packet_pts(ffprobe, p))
             item["vfr"], item["pts_digest"], item["pts_count"] = pa["vfr"], pa["pts_digest"], pa["count"]
@@ -521,6 +571,13 @@ def scan(a):
 
     for n, it in enumerate(items, 1):
         it["id"] = "%06d" % n
+    if cache is not None:
+        pruned = cache.prune(roots)
+        cache.commit()
+        print("content cache: sha256 %d hits %d misses, exiftool %d hits %d misses, pruned %d (%s)"
+              % (cache.hits("sha256"), cache.misses("sha256"), cache.hits("exiftool"),
+                 cache.misses("exiftool"), pruned, a.cache), file=sys.stderr)
+        cache.close()
     plan = {"version": PLAN_VERSION,
             "created": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "tool_versions": versions, "settings": st,
