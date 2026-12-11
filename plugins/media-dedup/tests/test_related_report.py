@@ -59,7 +59,9 @@ class ReportSized(unittest.TestCase):
         tmp = tempfile.mkdtemp(prefix="dedup_relrep_")
         try:
             rel = make_big_rel()
-            scan.write_html(tmp, [], [dict(r) for r in rel])
+            scan.write_html(tmp, [], rel)
+            self.assertTrue(all(set(r) == {"a", "b", "why"} for r in rel),
+                            "write_html mutated its input pairs")
             with open(os.path.join(tmp, "report.html"), encoding="utf-8") as f:
                 page = f.read()
             # pair rows use bare <div class=m> (group member cells are quoted);
@@ -82,6 +84,143 @@ class ReportSized(unittest.TestCase):
             # every pair's files are named somewhere in the page
             for r in rel:
                 self.assertIn(r["a"], page)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_flat_pagination_page_sizes(self):
+        tmp = tempfile.mkdtemp(prefix="dedup_relpg_")
+        try:
+            scan.write_html(tmp, [], make_big_rel())
+            with open(os.path.join(tmp, "report.html"), encoding="utf-8") as f:
+                page = f.read()
+            self.assertEqual(page.count("<div data-pg=0>"), 100,
+                             "first flat page must hold 100 pairs")
+            self.assertEqual(page.count("<div data-pg=1>"), 65,
+                             "second flat page must hold the remaining 65 pairs")
+            self.assertNotIn("<div data-pg=2>", page)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class RelatedRiskBranches(unittest.TestCase):
+    def test_tile_branch_capped_at_point_six(self):
+        just_over = ("looks alike but 1 tile(s) differ (max 10.10, mean 4.10, "
+                     "tonal bias 3.10) - edited/filtered/HDR version?")
+        self.assertLessEqual(scan.related_risk(just_over), 0.6)
+        far = ("looks alike but 64 tile(s) differ (max 58.30, mean 22.10, "
+               "tonal bias 9.40) - edited/filtered/HDR version?")
+        self.assertLess(scan.related_risk(far), scan.related_risk(just_over))
+
+    def test_phash_branch_never_outranks_tile(self):
+        closest = ("looks alike but 1 tile(s) differ (max 10.00, mean 4.00, "
+                   "tonal bias 3.00) - edited/filtered/HDR version?")
+        self.assertEqual(scan.related_risk(closest), 0.6)
+        for d in range(0, 13):
+            self.assertLessEqual(scan.related_risk(f"similar picture (pHash {d})"),
+                                 scan.related_risk(closest),
+                                 f"pHash {d} outranks the closest tile near-miss")
+
+    def test_framing_aspect_factor(self):
+        self.assertAlmostEqual(
+            scan.related_risk("similar picture, different framing/aspect (pHash 10)"),
+            round((1.0 - 10 / 16.0) * 0.6, 4))
+
+    def test_named_branches(self):
+        self.assertEqual(scan.related_risk(
+            "separate shots (capture times a vs b) - burst or retake"), 0.05)
+        self.assertEqual(scan.related_risk("same scenes, different length (trimmed?)"), 0.5)
+        self.assertEqual(scan.related_risk(
+            "video looks alike but audio: only one copy has sound"), 0.6)
+        self.assertEqual(scan.related_risk(
+            "video looks alike but frames differ (pHash)"), 0.35)
+        self.assertEqual(scan.related_risk("video looks alike (trimmed?)"), 0.4)
+        self.assertEqual(scan.related_risk(
+            "looks alike at 640px (tiles max 8.20) but local detail differs - review"), 0.3)
+
+
+class AssignSeriesUnits(unittest.TestCase):
+    def test_small_component_stays_flat(self):
+        rel = [{"a": "/lib/a.jpg", "b": p, "why": NEAR_WHY} for p in ("/lib/b.jpg", "/lib/c.jpg")]
+        rel.append({"a": "/lib/b.jpg", "b": "/lib/c.jpg", "why": NEAR_WHY})
+        self.assertEqual(scan.assign_series(rel), {})
+
+    def test_threshold_boundary(self):
+        files = [f"/lib/t{i}.jpg" for i in range(4)]
+        rel = [{"a": files[x], "b": files[y], "why": NEAR_WHY}
+               for x in range(4) for y in range(x + 1, 4)]
+        got = scan.assign_series(rel)
+        self.assertEqual(len(got), 6)
+        self.assertEqual(set(got.values()), {"S1"})
+
+    def test_category_isolation(self):
+        burst = ("separate shots (capture times 2020:01:01 10:00:00.000 vs "
+                 "2020:01:01 10:00:01.000) - burst or retake")
+        rel = ([{"a": f"/lib/b{i}.jpg", "b": "/lib/d.jpg", "why": burst} for i in range(3)]
+               + [{"a": "/lib/d.jpg", "b": f"/lib/e{i}.jpg", "why": NEAR_WHY} for i in range(3)])
+        got = scan.assign_series(rel)
+        burst_ids = {got[("/lib/b%i.jpg" % i, "/lib/d.jpg")] for i in range(3)}
+        edit_ids = {got[("/lib/d.jpg", "/lib/e%i.jpg" % i)] for i in range(3)}
+        self.assertEqual(len(burst_ids), 1, "burst star must share one series")
+        self.assertEqual(len(edit_ids), 1, "edit star must share one series")
+        self.assertNotEqual(next(iter(burst_ids)), next(iter(edit_ids)),
+                            "a shared file must not merge burst and edit components")
+
+    def test_empty(self):
+        self.assertEqual(scan.assign_series([]), {})
+
+
+class SeriesDisplayOrder(unittest.TestCase):
+    def test_eleven_series_sort_numerically(self):
+        rel = []
+        for i in range(11):
+            files = [f"/lib/s{i:02d}_{j}.jpg" for j in range(4)]
+            for x in range(4):
+                for y in range(x + 1, 4):
+                    rel.append({"a": files[x], "b": files[y], "why": NEAR_WHY})
+        tmp = tempfile.mkdtemp(prefix="dedup_relorder_")
+        try:
+            scan.write_html(tmp, [], rel)
+            with open(os.path.join(tmp, "report.html"), encoding="utf-8") as f:
+                page = f.read()
+            order = re.findall(r"<summary>(S\d+):", page)
+            self.assertEqual(order, [f"S{i}" for i in range(1, 12)],
+                             f"series display order is not numeric: {order}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ReportHTMLDetails(unittest.TestCase):
+    def test_related_images_lazy(self):
+        tmp = tempfile.mkdtemp(prefix="dedup_rellazy_")
+        try:
+            srcs = []
+            for n in range(2):
+                p = os.path.join(tmp, f"f{n}.jpg")
+                open(p, "wb").close()
+                srcs.append(p)
+            real_thumb = scan.sl.write_thumbnail
+            scan.sl.write_thumbnail = lambda path, dest, **kw: open(dest, "wb").close()
+            try:
+                scan.write_html(tmp, [], [{"a": srcs[0], "b": srcs[1], "why": NEAR_WHY}])
+            finally:
+                scan.sl.write_thumbnail = real_thumb
+            with open(os.path.join(tmp, "report.html"), encoding="utf-8") as f:
+                page = f.read()
+            imgs = re.findall(r"<img [^>]*>", page)
+            self.assertEqual(len(imgs), 2, f"expected 2 related images, got {imgs}")
+            for img in imgs:
+                self.assertIn("loading='lazy'", img, f"related image is eager: {img}")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_empty_rel_renders_no_pager(self):
+        tmp = tempfile.mkdtemp(prefix="dedup_relempty_")
+        try:
+            scan.write_html(tmp, [], [])
+            with open(os.path.join(tmp, "report.html"), encoding="utf-8") as f:
+                page = f.read()
+            self.assertNotIn("data-pg=", page)
+            self.assertNotIn("<details", page)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
@@ -145,6 +284,10 @@ class TemplateSeriesEndToEnd(unittest.TestCase):
             risks = [x["risk"] for x in plan["related"]]
             self.assertEqual(risks, sorted(risks, reverse=True),
                              "plan.json related pairs are not ordered by risk")
+            with open(os.path.join(out, "summary.txt"), encoding="utf-8") as f:
+                summary = f.read()
+            self.assertIn(f"highest {max(risks):.3f}", summary)
+            self.assertIn(f"lowest {min(risks):.3f}", summary)
             with open(os.path.join(out, "report.csv"), encoding="utf-8") as f:
                 rows = list(csv.reader(f))
             csv_rel = [w for w in rows[1:] if w[1] == "related"]

@@ -1104,7 +1104,7 @@ def related_risk(why):
         base = max(0.0, 1.0 - int(m.group(1)) / 16.0)
         if "framing/aspect" in why:
             base *= 0.6
-        return round(base, 4)
+        return round(min(base, 0.6), 4)
     if why.startswith("separate shots"):
         return 0.05
     if why.startswith("same scenes"):
@@ -1468,8 +1468,8 @@ def main():
              f"related (review only, never moved): {len(rel)} pair(s), "
              f"in {len({r['series'] for r in rel if r['series']})} series + "
              f"{sum(1 for r in rel if not r['series'])} single pair(s)",
-             f"related risk order: highest {max([r['risk'] for r in rel] + [0]):.3f}, "
-             f"lowest {min([r['risk'] for r in rel] + [0]):.3f}",
+             f"related risk order: highest {max((r['risk'] for r in rel), default=0):.3f}, "
+             f"lowest {min((r['risk'] for r in rel), default=0):.3f}",
              f"metadata hints (keeper lacks date/GPS a duplicate has): "
              f"{sum(1 for g in out_groups if g['metadata_hints'])}",
              f"skipped: {len(skipped)} (cloud placeholders / still syncing)",
@@ -1484,30 +1484,33 @@ def write_html(out, groups, rel):
     tdir = os.path.join(out, "thumbs")
     os.makedirs(tdir, exist_ok=True)
 
-    for r in rel:
+    shown = [dict(r) for r in rel]
+    for r in shown:
         r.setdefault("risk", related_risk(r["why"]))
-    series_of = assign_series(rel)
-    for r in rel:
-        r.setdefault("series", series_of.get((r["a"], r["b"])))
+    if any("series" not in r for r in shown):
+        series_of = assign_series(shown)
+        for r in shown:
+            r.setdefault("series", series_of.get((r["a"], r["b"])))
 
     def pair_row(r):
         ta, tb = thumb(r["a"]), thumb(r["b"])
-        ia = f"<img src='{ta}'>" if ta else "<span class=np>(no preview)</span>"
-        ib = f"<img src='{tb}'>" if tb else "<span class=np>(no preview)</span>"
+        ia = f"<img loading='lazy' decoding='async' src='{ta}'>" if ta else "<span class=np>(no preview)</span>"
+        ib = f"<img loading='lazy' decoding='async' src='{tb}'>" if tb else "<span class=np>(no preview)</span>"
         sid = f" [{e(r['series'])}]" if r["series"] else ""
         return (f"<div class='g rp'><div class=m>{ia}{e(r['a'])}</div>"
                 f"<div class=m>{ib}{e(r['b'])}</div>"
                 f"<p>risk {r['risk']:.3f}{sid} - {e(r['why'])}</p></div>")
 
     series = defaultdict(list)
-    for r in rel:
+    for r in shown:
         if r["series"]:
             series[r["series"]].append(r)
     order = lambda r: (-r["risk"], r["a"], r["b"], r["why"])
-    flat = sorted((r for r in rel if not r["series"]), key=order)
+    flat = sorted((r for r in shown if not r["series"]), key=order)
     for v in series.values():
         v.sort(key=order)
-    series_ids = sorted(series, key=lambda s: (-max(r["risk"] for r in series[s]), s))
+    series_ids = sorted(series, key=lambda s: (-max(r["risk"] for r in series[s]),
+                                               int(s[1:]) if s[1:].isdigit() else 0, s))
     npages = max(1, (len(flat) + RELATED_PAGE_SIZE - 1) // RELATED_PAGE_SIZE)
 
     def thumb(path):
