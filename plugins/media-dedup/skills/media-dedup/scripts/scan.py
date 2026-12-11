@@ -38,9 +38,11 @@ DIRECTLY with the keeper and with every other member (A~B and B~C with A != C ne
 and C together); a same pair left out this way is listed as related.
 
 In every exact/same group one keeper is chosen (see keeper_compare): reference folder >
-most pixels > bit depth > camera original (not re-encoded) > codec class > bitrate/size
-(same codec only) > Live Photo > richer metadata > older capture date > lexicographic
-path. Output is deterministic (sorted, sort_keys); each loser records why it lost.
+most pixels > bit depth > camera original (not re-encoded) > capture date present >
+codec class (real file type, not the extension) > bitrate/size (same codec only) >
+Live Photo > richer metadata (sidecar contents count) > older capture date >
+clean file name (no duplicate counter) > lexicographic path. Output is deterministic
+(sorted, sort_keys); each loser records why it lost.
 
 Outputs in PLAN_DIR: plan.json, report.csv, report.html (+ thumbs/), summary.txt.
 Nothing is moved here - apply.py does that after approval.
@@ -861,6 +863,7 @@ def describe(u, meta):
     u.update({
         "w": w, "h": h, "pixels": w * h, "duration": dur,
         "codec": str(ml.tag(m, "CompressorID", "VideoCodec", "FileType") or ""),
+        "filetype": str(ml.tag(m, "FileType") or ""),
         "bitdepth": int(float(str(ml.tag(m, "BitsPerSample") or 8).split()[0] or 8)),
         "transcoded": ml.is_transcoded(m),
         "make": str(ml.tag(m, "Make") or ""), "model": str(ml.tag(m, "Model") or ""),
@@ -869,7 +872,12 @@ def describe(u, meta):
         "gps": bool(ml.tag(m, "GPSLatitude")),
         "meta_score": sum(bool(x) for x in (dto, ml.tag(m, "GPSLatitude"), ml.tag(m, "Make"),
                                              ml.tag(m, "Model"), ml.tag(m, "LensModel"))),
+        "sidecar_score": 0, "sidecar_date": False, "sidecar_geo": False,
+        "sidecar_people": False,
     })
+    sc_score, sc_date, sc_geo, sc_people = sidecar_flags(u["sidecars"])
+    u.update({"sidecar_score": sc_score, "sidecar_date": sc_date, "sidecar_geo": sc_geo,
+              "sidecar_people": sc_people})
 
 
 def aspect(u):
@@ -1250,10 +1258,11 @@ def video_pair(A, B):
 
 
 # ------------------------------------------------------------------ keeper
-# Codec class (component 5 of the keeper rule): lossless / original-camera codec before
-# re-encoded. Images by file extension: PNG/TIFF/RAW = 3, HEIC/HEIF/JPEG = 2, other = 1.
-# Videos by codec: ProRes/lossless = 3; HEVC/H.264 NOT transcoded (camera original) = 2;
-# anything else (or transcoded) = 1.
+# Keeper components (the full rule lives in references/keeper.md): reference folder >
+# pixels > bit depth > camera original > capture date PRESENT > codec class (from the
+# real file type, not the extension) > bitrate/size (same codec only) > Live Photo >
+# metadata richness (sidecar contents count) > older capture date > clean file name
+# (no duplicate counter) > lexicographic path.
 CODEC_CLASS_IMAGE = {**{e: 3 for e in ("png", "tif", "tiff", "dng", "cr2", "cr3", "nef", "nrw",
                                        "arw", "orf", "rw2", "raf", "pef", "srw")},
                      "heic": 2, "heif": 2, "jpg": 2, "jpeg": 2}
@@ -1261,18 +1270,120 @@ CODEC_CLASS_VIDEO_LOSSLESS = ("prores", "apch", "apcn", "apcs", "apco", "ap4h", 
                               "ffv1", "huffyuv", "ffvh", "utvideo", "ffv1")
 CODEC_CLASS_VIDEO_CAMERA = ("hevc", "hvc1", "hev1", "h264", "avc1", "avc", "h.264", "h.265")
 
+# exiftool FileType -> normalized extension. A JPEG renamed to .png still reports
+# FileType JPEG, so the extension of a mislabelled copy never outranks the real thing.
+FILETYPE_IMAGE_EXT = {
+    "JPEG": "jpg", "JPG": "jpg", "JPE": "jpg",
+    "PNG": "png", "TIFF": "tif", "TIF": "tif",
+    "HEIC": "heic", "HEIF": "heic",
+    "GIF": "gif", "BMP": "bmp", "WEBP": "webp", "AVIF": "avif",
+    "DNG": "dng", "CR2": "cr2", "CR3": "cr3", "NEF": "nef", "NRW": "nrw",
+    "ARW": "arw", "ORF": "orf", "RW2": "rw2", "RAF": "raf", "PEF": "pef", "SRW": "srw",
+}
+
+# Takeout/Drive duplicate counters: "IMG_1(1).jpg" is the copy, "IMG_1.jpg" the name
+# the camera or the user gave. Sorting the clean name first is stable and favours the
+# original over a bulk re-saved duplicate.
+COUNTER_SUFFIX_RE = re.compile(r"\(\d+\)$")
+
+SIDECAR_MAX_READ = 262144  # sidecars are small text files; a bigger file only counts presence
+
+# a people/face signal in a sidecar key or tag: "people", "PersonDisplayName",
+# "faceRegions" match; "surface"/"interface" must not (letter boundaries).
+_PEOPLE_RE = re.compile(r"(?<![a-z])(people|persons?|faces?|facial)(?![a-z])", re.IGNORECASE)
+
+
+def _split_camel(s):
+    return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s)
+
+
+def _json_has_people(data):
+    stack = [data]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, dict):
+            for k, v in cur.items():
+                if _PEOPLE_RE.search(_split_camel(str(k))) and v not in (None, "", [], {}, 0, 0.0):
+                    return True
+                stack.append(v)
+        elif isinstance(cur, list):
+            stack.extend(cur)
+    return False
+
+
+def sidecar_flags(paths):
+    """(score, has_date, has_geo, has_people) summed over the unit's sidecar files.
+
+    Presence alone counts 1 (the copy carries curation someone kept). A Takeout JSON
+    adds for a capture timestamp, non-zero geoData and non-empty people/face tags; an
+    XMP/AAE sidecar adds for capture-date, GPS and person/face-region tags. Unreadable
+    or huge files only count presence - they never break the scan.
+    """
+    score = 0
+    has_date = has_geo = has_people = False
+    for p in paths or []:
+        score += 1
+        try:
+            if os.path.getsize(p) > SIDECAR_MAX_READ:
+                continue
+            if p.lower().endswith(".json"):
+                with open(p, encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    continue
+                if ml.read_takeout_time(p) is not None:
+                    score += 1
+                    has_date = True
+                geo = data.get("geoData") or data.get("geoDataExif") or {}
+                if isinstance(geo, dict):
+                    try:
+                        if float(geo.get("latitude") or 0) != 0.0 and \
+                                float(geo.get("longitude") or 0) != 0.0:
+                            score += 1
+                            has_geo = True
+                    except (ValueError, TypeError):
+                        pass
+                if _json_has_people(data):
+                    score += 2
+                    has_people = True
+            else:  # .xmp / .aae
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    text = f.read(SIDECAR_MAX_READ)
+                if re.search(r"(?<![a-zA-Z])(CreateDate|DateCreated|creationDate|"
+                             r"DateTimeOriginal)(?![a-zA-Z])", text):
+                    score += 1
+                    has_date = True
+                if "GPSLatitude" in text or "GPSLongitude" in text:
+                    score += 1
+                    has_geo = True
+                if "PersonDisplayName" in text or "RegionList" in text or \
+                        _PEOPLE_RE.search(_split_camel(text)):
+                    score += 2
+                    has_people = True
+        except (OSError, ValueError, TypeError):
+            continue
+    return score, has_date, has_geo, has_people
+
+
+def real_image_ext(u):
+    """Image format from the real file type (exiftool FileType), not the extension."""
+    ft = str(u.get("filetype") or "").strip().upper()
+    if ft in FILETYPE_IMAGE_EXT:
+        return FILETYPE_IMAGE_EXT[ft]
+    return ext(u["path"])
+
 
 def codec_id(u):
     """Codec identity used to decide whether bitrate/size are comparable."""
     if u["kind"] == "image":
-        e = ext(u["path"])
+        e = real_image_ext(u)
         return {"jpeg": "jpg", "tiff": "tif", "heif": "heic"}.get(e, e)
     return u["codec"].lower().strip()
 
 
 def codec_class(u):
     if u["kind"] == "image":
-        return CODEC_CLASS_IMAGE.get(ext(u["path"]), 1)
+        return CODEC_CLASS_IMAGE.get(real_image_ext(u), 1)
     c = u["codec"].lower().strip()
     if any(c.startswith(x) for x in CODEC_CLASS_VIDEO_LOSSLESS):
         return 3
@@ -1294,7 +1405,7 @@ def rate(u):
 
 
 def meta_richness(u):
-    return u["meta_score"] + bool(u["sidecars"])
+    return u["meta_score"] + u.get("sidecar_score", 1 if u["sidecars"] else 0)
 
 
 def capture_ts(u):
@@ -1315,17 +1426,25 @@ def same_codec_group(group_units):
     return len({codec_id(u) for u in group_units}) == 1
 
 
+def has_counter_suffix(path):
+    """True when the file stem ends in a Takeout/Drive duplicate counter (N)."""
+    return bool(COUNTER_SUFFIX_RE.search(os.path.splitext(os.path.basename(path))[0]))
+
+
 def keeper_sort_key(u, refs, use_rate):
     """Ascending tuple: sorted(units, key=...) puts the keeper FIRST. Most important first;
     bigger-is-better values are negated, so only older date and path compare ascending."""
     ts = capture_ts(u)
+    has_date = bool(u["dto"]) or bool(u.get("sidecar_date"))
     return (-is_reference(u, refs), -u["pixels"], -u["bitdepth"], -(not u["transcoded"]),
-            -codec_class(u), -(rate(u) if use_rate else 0), -bool(u["live"]),
-            -meta_richness(u), ts is None, ts or 0.0, pathkey(u))
+            -has_date, -codec_class(u), -(rate(u) if use_rate else 0), -bool(u["live"]),
+            -meta_richness(u), ts is None, ts or 0.0, has_counter_suffix(u["path"]),
+            pathkey(u))
 
 
-KEY_NAMES = ["reference", "pixels", "bit depth", "camera original", "codec class", "bitrate/size",
-             "Live Photo", "metadata", "capture date", "capture date", "path"]
+KEY_NAMES = ["reference", "pixels", "bit depth", "camera original", "capture date present",
+             "codec class", "bitrate/size", "Live Photo", "metadata", "capture date",
+             "capture date", "source name", "path"]
 
 
 def keeper_compare(win, lose, refs, use_rate):
@@ -1342,6 +1461,7 @@ def keeper_compare(win, lose, refs, use_rate):
         "pixels": f"fewer pixels {lose['w']}x{lose['h']} < {win['w']}x{win['h']}",
         "bit depth": f"lower bit depth {lose['bitdepth']} < {win['bitdepth']}",
         "camera original": "re-encoded by a service/tool (not the camera original)",
+        "capture date present": "no capture date (the other copy is dated)",
         "codec class": f"lower codec class {codec_class(lose)} < {codec_class(win)} "
                        f"({codec_id(lose) or '?'} vs {codec_id(win) or '?'})",
         "bitrate/size": (f"lower bitrate {rate(lose) / 1e6:.2f} < {rate(win) / 1e6:.2f} Mbit/s"
@@ -1349,6 +1469,7 @@ def keeper_compare(win, lose, refs, use_rate):
         "Live Photo": "no Live Photo pair",
         "metadata": f"less metadata {meta_richness(lose)} < {meta_richness(win)}",
         "capture date": "later or missing capture date",
+        "source name": "duplicate-counter suffix in the file name (Takeout/Drive copy)",
         "path": "path sorts later (final tie-break)",
     }
     return name, reasons[name]
@@ -1876,6 +1997,7 @@ def main():
                 return f"identical bytes sha256 {units[r1]['sha256'][:12]}"
             return verdict(r1, r2)[1]
         members = []
+        loser_flags = {}
         for u in sorted(ranked, key=pathkey):
             i = idx[u["path"]]
             is_ref = is_reference(u, a["ref"])
@@ -1883,21 +2005,36 @@ def main():
                 reason = "keeper"
                 ev = sorted({edge(kr, rep(idx[o["path"]])) for o in ranked if o is not keep})[:2]
             else:
-                reason = "reference folder - never moved" if is_ref else keeper_compare(keep, u, a["ref"], use_rate)[1]
+                if is_ref:
+                    reason = "reference folder - never moved"
+                else:
+                    _, reason = keeper_compare(keep, u, a["ref"], use_rate)
                 ev = [edge(kr, rep(i))]     # the loser's DIRECT verification against the keeper
+            if u is not keep and not is_ref:
+                loser_flags[u["path"]] = u
             members.append({"path": u["path"], "keep": u is keep or is_ref, "reference": is_ref,
                             "keeper": u is keep, "reason": reason, "why": reason,
                             "evidence": ev, "w": u["w"], "h": u["h"], "size": u["size"],
                             "duration": u["duration"], "codec": u["codec"], "dto": u["dto"],
                             "gps": u["gps"], "transcoded": u["transcoded"], "make": u["make"],
-                            "sidecars": u["sidecars"], "live": u["live"], "root": u["root"]})
+                            "sidecars": u["sidecars"], "live": u["live"], "root": u["root"],
+                            "sidecar_people": u["sidecar_people"]})
+        # Flag curation the keeper lacks so it is never lost silently: embedded tags or
+        # sidecar contents (Takeout JSON geoData/people, XMP regions). Merging them
+        # into the keeper is D07's opt-in job; here they are only reported.
+        keep_geo = keep["gps"] or keep["sidecar_geo"]
+        keep_date = bool(keep["dto"]) or keep["sidecar_date"]
+        keep_people = keep["sidecar_people"]
         merge = []
         for mbr in members:
             if not mbr["keep"]:
-                if mbr["gps"] and not keep["gps"]:
+                u = loser_flags.get(mbr["path"], {})
+                if (mbr["gps"] or u.get("sidecar_geo")) and not keep_geo:
                     merge.append(f"GPS from {mbr['path']}")
-                if mbr["dto"] and not keep["dto"]:
+                if (mbr["dto"] or u.get("sidecar_date")) and not keep_date:
                     merge.append(f"capture date from {mbr['path']}")
+                if u.get("sidecar_people") and not keep_people:
+                    merge.append(f"people/face tags from {mbr['path']}")
         out_groups.append({"tier": "exact" if len(group) == 1 else "same", "keeper": keep["path"],
                            "members": members, "metadata_hints": merge})
     out_groups.sort(key=lambda g: os.path.normpath(g["keeper"]))
@@ -1987,7 +2124,7 @@ def main():
              f"{sum(1 for r in rel if not r['series'])} single pair(s)",
              f"related risk order: highest {max((r['risk'] for r in rel), default=0):.3f}, "
              f"lowest {min((r['risk'] for r in rel), default=0):.3f}",
-             f"metadata hints (keeper lacks date/GPS a duplicate has): "
+             f"metadata hints (keeper lacks date/GPS/people tags a duplicate has): "
              f"{sum(1 for g in out_groups if g['metadata_hints'])}",
              f"skipped: {len(skipped)} (cloud placeholders / still syncing)",
              f"takeout: {tq['cross_matched']} cross-part + {tq['own_title_matched']} own-folder title attached, "

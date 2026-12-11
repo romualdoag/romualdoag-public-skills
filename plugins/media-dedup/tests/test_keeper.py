@@ -19,11 +19,15 @@ FF = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
 
 def unit(path, **kw):
     u = {"path": path, "kind": "image", "w": 100, "h": 100, "pixels": 10000, "bitdepth": 8,
-         "transcoded": False, "codec": "", "size": 1000, "duration": 0.0, "live": [],
-         "meta_score": 0, "sidecars": [], "dto": ""}
+         "transcoded": False, "codec": "", "filetype": "", "size": 1000, "duration": 0.0,
+         "live": [], "meta_score": 0, "sidecars": [], "dto": "",
+         "sidecar_date": False, "sidecar_geo": False, "sidecar_people": False}
     u.update(kw)
     if "pixels" not in kw and ("w" in kw or "h" in kw):
         u["pixels"] = u["w"] * u["h"]
+    if "sidecar_score" not in kw:
+        # presence-only default, like describe() for an unreadable sidecar
+        u["sidecar_score"] = 1 if u["sidecars"] else 0
     return u
 
 
@@ -95,6 +99,51 @@ class RankingRules(unittest.TestCase):
         for perm in (us, us[::-1], [us[1], us[2], us[0]]):
             self.assertEqual(winner(perm), "/m/a.jpg")
 
+    def test_dated_beats_dateless_despite_bigger_rate(self):
+        # same codec: the bigger file used to win even with no capture date; a
+        # capture date now outranks bitrate/size.
+        a = unit("/m/a.mp4", kind="video", codec="avc1", duration=10.0, size=5_000_000)
+        b = unit("/m/b.mp4", kind="video", codec="avc1", duration=10.0, size=1_000_000,
+                 dto="2020-05-06 07:08:09")
+        self.assertEqual(winner([a, b]), "/m/b.mp4")
+        self.assertEqual(scan.keeper_compare(b, a, [], True)[0], "capture date present")
+
+    def test_dated_jpeg_beats_dateless_png(self):
+        # a capture date now outranks codec class.
+        a = unit("/m/a.png", filetype="PNG", size=9999)
+        b = unit("/m/b.jpg", filetype="JPEG", size=10, dto="2021-01-02 03:04:05")
+        self.assertEqual(winner([a, b]), "/m/b.jpg")
+        self.assertEqual(scan.keeper_compare(b, a, [], True)[0], "capture date present")
+
+    def test_mislabelled_extension_uses_real_filetype(self):
+        # same JPEG bytes, one renamed to .png: the extension must not decide.
+        a = unit("/m/a.jpg", filetype="JPEG")
+        b = unit("/m/z.png", filetype="JPEG")
+        self.assertEqual(winner([a, b]), "/m/a.jpg")
+        self.assertEqual(scan.keeper_compare(a, b, [], True)[0], "path")
+
+    def test_real_png_still_beats_jpeg(self):
+        # the fix only stops lying extensions: a real PNG still outranks a JPEG.
+        a = unit("/m/a.jpg", filetype="JPEG")
+        b = unit("/m/z.png", filetype="PNG")
+        self.assertEqual(winner([a, b]), "/m/z.png")
+        self.assertEqual(scan.keeper_compare(b, a, [], True)[0], "codec class")
+
+    def test_people_sidecar_beats_plain_sidecar(self):
+        # a Takeout JSON with people/face tags outranks a plain sidecar.
+        a = unit("/m/a.jpg", meta_score=3, sidecars=["/m/a.jpg.json"], sidecar_score=1)
+        b = unit("/m/z.jpg", meta_score=3, sidecars=["/m/z.jpg.json"], sidecar_score=4,
+                 sidecar_people=True)
+        self.assertEqual(winner([a, b]), "/m/z.jpg")
+        self.assertEqual(scan.keeper_compare(b, a, [], True)[0], "metadata")
+
+    def test_counter_suffix_loses_on_tie(self):
+        # identical copies: the clean file name beats the Takeout/Drive counter copy.
+        a = unit("/m/IMG_1.jpg")
+        b = unit("/m/IMG_1(1).jpg")
+        self.assertEqual(winner([a, b]), "/m/IMG_1.jpg")
+        self.assertEqual(scan.keeper_compare(a, b, [], True)[0], "source name")
+
 
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("exiftool"), "needs ffmpeg + exiftool")
 class EndToEnd(unittest.TestCase):
@@ -153,6 +202,93 @@ class EndToEnd(unittest.TestCase):
         self.assertTrue(all(m["keep"] for m in g["members"] if m["path"] == ref))
         self.assertEqual(len(g["members"]), 2)
         self.assertIn(big, [m["path"] for m in g["members"]])
+
+    def test_people_json_wins_and_hints_flag_loser_tags(self):
+        # identical bytes: the copy whose Takeout JSON carries people/face tags wins.
+        src = self.img("tmp/src.jpg", "640x480", q=2)
+        for d in ("a", "z"):
+            os.makedirs(os.path.join(self.lib, d))
+            shutil.copyfile(src, os.path.join(self.lib, d, "img.jpg"))
+        shutil.rmtree(os.path.join(self.lib, "tmp"))
+        plain = {"title": "img.jpg", "photoTakenTime": {"timestamp": "1600000000"},
+                 "geoData": {"latitude": 0.0, "longitude": 0.0}}
+        rich = {"title": "img.jpg", "photoTakenTime": {"timestamp": "1600000000"},
+                "geoData": {"latitude": 10.5, "longitude": 20.5},
+                "people": [{"name": "Test Person"}]}
+        with open(os.path.join(self.lib, "a", "img.jpg.json"), "w") as f:
+            json.dump(plain, f)
+        with open(os.path.join(self.lib, "z", "img.jpg.json"), "w") as f:
+            json.dump(rich, f)
+        plan, _, _ = self.scan()
+        self.assertEqual(len(plan["groups"]), 1)
+        g = plan["groups"][0]
+        self.assertEqual(g["tier"], "exact")
+        self.assertEqual(g["keeper"], os.path.join(self.lib, "z", "img.jpg"))
+        reasons = {m["path"]: m["reason"] for m in g["members"]}
+        self.assertTrue(reasons[os.path.join(self.lib, "a", "img.jpg")].startswith(
+            "less metadata"), reasons)
+        self.assertEqual(g["metadata_hints"], [])
+
+    def test_loser_people_tags_are_flagged_not_silently_lost(self):
+        # dated+GPS keeper vs stripped loser with a rich Takeout JSON: the keeper
+        # stays, but the loser's people tags must appear in metadata_hints.
+        src = self.img("tmp/src.jpg", "640x480", q=2)
+        for d in ("e", "f"):
+            os.makedirs(os.path.join(self.lib, d))
+            shutil.copyfile(src, os.path.join(self.lib, d, "keep.jpg"))
+        shutil.rmtree(os.path.join(self.lib, "tmp"))
+        keeper = os.path.join(self.lib, "e", "keep.jpg")
+        loser = os.path.join(self.lib, "f", "keep.jpg")
+        subprocess.run(["exiftool", "-overwrite_original", "-q", "-q",
+                        "-DateTimeOriginal=2020:05:06 07:08:09",
+                        "-GPSLatitude=10.5", "-GPSLatitudeRef=N",
+                        "-GPSLongitude=20.5", "-GPSLongitudeRef=E", keeper], check=True)
+        subprocess.run(["exiftool", "-overwrite_original", "-q", "-q", "-all=", loser],
+                       check=True)
+        rich = {"title": "keep.jpg", "photoTakenTime": {"timestamp": "1600000000"},
+                "geoData": {"latitude": 10.5, "longitude": 20.5},
+                "people": [{"name": "Test Person"}]}
+        with open(loser + ".json", "w") as f:
+            json.dump(rich, f)
+        plan, _, _ = self.scan()
+        self.assertEqual(len(plan["groups"]), 1)
+        g = plan["groups"][0]
+        self.assertEqual(g["keeper"], keeper)
+        self.assertTrue(any(h.startswith("people/face tags from ") and h.endswith("keep.jpg")
+                            for h in g["metadata_hints"]), g["metadata_hints"])
+
+    def test_mislabelled_extension_does_not_win(self):
+        # same JPEG bytes under a .png name: FileType (not the extension) decides,
+        # so the copies tie on codec class and the earlier path keeps.
+        src = self.img("tmp/src.jpg", "640x480", q=2)
+        os.makedirs(os.path.join(self.lib, "a"))
+        os.makedirs(os.path.join(self.lib, "z"))
+        good = os.path.join(self.lib, "a", "pic.jpg")
+        bad = os.path.join(self.lib, "z", "pic.png")
+        shutil.copyfile(src, good)
+        shutil.copyfile(src, bad)  # JPEG bytes, .png name
+        shutil.rmtree(os.path.join(self.lib, "tmp"))
+        plan, _, _ = self.scan()
+        self.assertEqual(len(plan["groups"]), 1)
+        g = plan["groups"][0]
+        self.assertEqual(g["tier"], "exact")
+        self.assertEqual(g["keeper"], good)
+        reasons = {m["path"]: m["reason"] for m in g["members"]}
+        self.assertFalse(reasons[bad].startswith("lower codec class"), reasons)
+
+    def test_dated_copy_beats_bigger_dateless_copy(self):
+        # same picture: a dated JPEG (smaller, lower codec class) beats a dateless
+        # PNG because a capture date now outranks codec class and bitrate/size.
+        big = self.img("a/big.png", "640x480")
+        small = self.img("z/small.jpg", "640x480", q=12)
+        subprocess.run(["exiftool", "-overwrite_original", "-q", "-q",
+                        "-DateTimeOriginal=2021:01:02 03:04:05", small], check=True)
+        plan, _, _ = self.scan()
+        self.assertEqual(len(plan["groups"]), 1)
+        g = plan["groups"][0]
+        self.assertEqual(g["keeper"], small)
+        reasons = {m["path"]: m["reason"] for m in g["members"]}
+        self.assertEqual(reasons[big], "no capture date (the other copy is dated)")
 
     def test_live_photo_wins_tie_then_lexicographic_and_deterministic(self):
         src = self.img("tmp/src.jpg", "640x480", q=2)
