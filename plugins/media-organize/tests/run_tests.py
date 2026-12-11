@@ -908,6 +908,31 @@ def wa_anchor_tests(w):
     return r
 
 
+def o20_copy_rule_all_camera_tags_tests(w):
+    """O20: the O10 rule-3 copy settlement covers every camera-origin tag, not only
+    DateTimeOriginal. A sidecar +1 h from both DateTimeOriginal and embedded
+    CreateDate (same value) -> sidecar time, ok, no tz-conflict flag."""
+    r = {}
+    lib, dest = f"{w}/o20lib", f"{w}/o20dest"
+    jpg(f"{lib}/c/IMG-20200403-WA0007.jpg")
+    exif(f"{lib}/c/IMG-20200403-WA0007.jpg", "-DateTimeOriginal=2020:04:03 14:22:31",
+         "-CreateDate=2020:04:03 14:22:31")
+    xmp_sidecar(f"{lib}/c/IMG-20200403-WA0007.xmp", "2020-04-03T15:22:31-03:00")
+    plan, _ = run_scan(lib, dest, f"{w}/o20plan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+           for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib)
+           for row in csv.DictReader(open(f"{w}/o20plan/review.csv"))}
+    k = "c/IMG-20200403-WA0007.jpg"
+    r["O20 sidecar +1 h from DTO and CreateDate -> no tz conflict"] = (
+        ops.get(k) == "2020/2020-04-03_152231.jpg"
+        and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k]["source"].startswith("sidecar")
+        and k not in rev)
+    return r
+
+
 def utc_name_tests(w):
     """O11: Unix-timestamp and Pixel names are UTC; a QuickTime raw time equal to them is UTC too."""
     r = {}
@@ -2188,6 +2213,7 @@ def main():
     loops.update(o18_wa_video_tests(w))
     loops.update(o19_takeout_renamed_wa_tests(w))
     loops.update(wa_anchor_tests(w))
+    loops.update(o20_copy_rule_all_camera_tags_tests(w))
     loops.update(utc_name_tests(w))
     loops.update(apple_tests(w))
     loops.update(apple_guide_tests())

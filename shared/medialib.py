@@ -979,9 +979,22 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
 
     def wa_pair(a, b):
         """a real WhatsApp in-file time and its +-1 h copy, both on the filename day: not a
-        conflict (larger whole-hour shifts are the UTC/local mix-up and stay a conflict)"""
-        return (a.get("wa_copy_of") == b["source"] and wa_settled(a)) or \
-            (b.get("wa_copy_of") == a["source"] and wa_settled(b))
+        conflict (larger whole-hour shifts are the UTC/local mix-up and stay a conflict).
+        O20: the copy rule settles against EVERY camera-origin tag carrying the same
+        clock value (DateTimeOriginal, Keys:CreationDate, embedded CreateDate), not
+        only the one the copy was recorded against."""
+        if (a.get("wa_copy_of") == b["source"] and wa_settled(a)) or \
+                (b.get("wa_copy_of") == a["source"] and wa_settled(b)):
+            return True
+        for copy, other in ((a, b), (b, a)):
+            if not copy.get("wa_copy_of") or not wa_settled(copy):
+                continue
+            if other.get("origin") != "camera":
+                continue
+            orig = next((e for e in cands if e["source"] == copy["wa_copy_of"]), None)
+            if orig is not None and other is not orig and other["datetime"] == orig["datetime"]:
+                return True
+        return False
     # cross-check: strongest valid vs others (> 1 day apart)
     if chosen:
         for c in cands:
