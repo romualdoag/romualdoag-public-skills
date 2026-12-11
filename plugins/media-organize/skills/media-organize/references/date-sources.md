@@ -177,7 +177,8 @@ UTC filename patterns) are converted with the first offset found:
    local time of the place): `OffsetTimeOriginal` > `OffsetTimeDigitized` >
    `OffsetTime` (describes `ModifyDate`, last because an editor may have rewritten
    it) > the offset in Apple `Keys:CreationDate` > the offset of an XMP date
-   inside the file. Accepted: `±HH:MM`/`±HHMM`, multiple of 15 min, <= 14 h.
+   inside the file. Accepted: `±HH:MM`/`±HHMM`, multiple of 15 min, <= 14 h, and `Z`
+   (= `+00:00`, see below).
    The XMP **sidecar** offset is never used (Apple Photos writes the library zone
    there, and its value may itself be a UTC/local mix-up).
 2. **GPS-derived offset**, only when the file has no offset: camera clock
@@ -190,24 +191,30 @@ UTC filename patterns) are converted with the first offset found:
 3. **`--tz`** (IANA zone, DST-aware). Values converted this way are marked
    "assumed tz" and cannot win a tz-shaped consensus (guard above).
 
-### `OffsetTimeOriginal` = `Z` (camera clock on UTC)
+### `OffsetTimeOriginal` = `Z` (offset +00:00 local, O16)
 
-When the first non-empty `OffsetTime*` tag (`Original` > `Digitized` > `OffsetTime`) is the
-literal `Z`, the camera clock **itself** is UTC. It is never read as a `+00:00` local offset:
-that would keep a UTC time as the local name, a silent zone-offset shift (A02b: 328 files
-that are visible reviews today would become silent 3 h shifts).
-- EXIF `DateTimeOriginal` and the embedded `CreateDate` (when they carry no offset of their
-  own, or `Z`) are converted UTC -> local like every UTC source, with the next real offset
-  tag if the file has one, else `--tz` (marked "assumed tz").
-- The GPS-derived offset is **skipped**: camera clock minus GPS is 0 by construction, which
-  says nothing about the local zone, and the standard library has no coordinates -> zone
-  lookup. A GPS time equal (±90 s) to the converted camera clock confirms it and joins the
-  `camera` origin as a dependent copy; a GPS time that disagrees is a normal conflict.
-- A Takeout `photoTakenTime` is then compared with the **converted** camera clock.
-- A **written** `+00:00` is a real offset (London/Lisbon in winter) and is used as such.
-  (`exiftool` print-converts `Z` to `+00:00` when writing; the raw `Z` is read with `-n`.)
-- Out of scope: a trailing `Z` inside `Keys:CreationDate` or an in-file XMP date is still
-  read as offset 0 by `parse_dt`; no such file has been seen in the audits.
+A literal `Z` in an `OffsetTime*` tag (`Original` > `Digitized` > `OffsetTime`, same order as
+every offset) is the offset **+00:00**, exactly like a written `+00:00`: iOS writes `Z` when the
+local zone is UTC+0 (London/Lisbon in winter). The camera time is already local and is used as
+is; UTC sources (GPS, Takeout real UTC, QuickTime UTC) are converted with +00:00.
+
+Evidence (A02c, #52, counts only): 377 units / 434 files with `Z`, all one phone model that
+writes ordinary non-zero offsets elsewhere; the 324 geotagged ones are in a UTC+0 region in
+winter with GPS UTC == `DateTimeOriginal`. O12 had read `Z` as "camera clock on UTC" and
+shifted them all by the assumed `--tz` offset, status ok, no flag - 377 silent 3 h errors.
+
+Guard (never silent): when the offset came from a `Z` tag and the camera clock
+(`DateTimeOriginal`, valid) minus GPS UTC (valid) is a whole quarter hour != 0, <= 14 h
+(±90 s) - evidence that the clock is not +00:00 local after all (a camera kept on UTC, a wrong
+`Z`) - the file goes to review with
+`conflict: timezone? OffsetTimeOriginal is "Z" (+00:00 local), but camera clock minus GPS UTC = +HH:MM ...`.
+The best guess stays on the camera clock. Quarter hours are included (not only whole hours) so
++05:30-style zones are caught too. A written `+00:00` has no special guard (the generic
+`timezone?` cross-check against the GPS candidate still applies to both).
+- `exiftool` print-converts `Z` to `+00:00` when writing; the raw `Z` is read and written with
+  `-n` / `#=` (test fixtures use `-OffsetTimeOriginal#=Z`).
+- A trailing `Z` inside `Keys:CreationDate` or an in-file XMP date is read as offset 0 by
+  `parse_dt` - consistent with the rule above.
 
 The offset used and where it came from is written in each candidate's `note`.
 
