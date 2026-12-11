@@ -1553,11 +1553,15 @@ def c05_colour():
         scan([lib], pd)
 
         def _retag_broken_colour(path):
+            # Re-encode with bt2020 primaries via -x264-params (not a stream copy): a fresh
+            # encode sets BOTH the container colr atom and the bitstream VUI, so every
+            # ffprobe (container-first or bitstream-first) reports the mis-tagged primaries.
             st = os.stat(path)  # keep dates: the break under test is the colour tag, not the mtime
             out = path + ".retag.mp4"
-            sh(FF + ["-i", path, "-c", "copy",
-                     "-bsf:v", "h264_metadata=colour_primaries=9",  # 9 = bt2020: the broken matrix
-                     "-movflags", "+faststart", out])
+            sh(FF + ["-i", path, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                     "-pix_fmt", "yuv420p",
+                     "-x264-params", "colorprim=bt2020:transfer=bt709:colormatrix=bt709",
+                     "-c:a", "copy", "-movflags", "+faststart", out])
             os.replace(out, path)
             os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
         ap.HOOKS["after_restore"] = _retag_broken_colour
