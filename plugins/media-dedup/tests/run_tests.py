@@ -108,7 +108,7 @@ def tree(root):
 
 # ------------------------------------------------------------------ Part 1: existing unit tests
 def part1():
-    for mod in ("test_keeper.py", "test_verify.py", "test_apply.py", "test_grouping.py", "test_d06_loops.py"):
+    for mod in ("test_keeper.py", "test_verify.py", "test_apply.py", "test_grouping.py", "test_d06_loops.py", "test_live_guard.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
         check(r.returncode == 0, f"{mod} failed:\n" + "\n".join(tail))
@@ -324,6 +324,15 @@ def build(lib, ref):
         video(d + "/LG_CID.mp4", src=lsrc, audio="anullsrc=r=44100:cl=mono", seconds=3)
         exif("-QuickTime:ContentIdentifier=LG-ONLY-VIDEO-SIDE", d + "/LG_CID.mp4")
         shutil.copy2(d + "/LG_CID.jpg", d + "/LG_CID_COPY.jpg")
+        # stem-shared sidecars of a rejected video: they must travel with the
+        # split video unit, never stay duplicated on the still (D16 ownership).
+        with open(d + "/LG_LONG.xmp", "w") as f:
+            f.write("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")
+        with open(d + "/LG_LONG.aae", "w") as f:
+            f.write("aae placeholder")
+        with open(d + "/LG_LONG.mp4.supplemental-metadata.json", "w") as f:
+            json.dump({"photoTakenTime": {"timestamp": "1600000000"}}, f)
+        shutil.copy2(d + "/LG_LONG.mp4", d + "/LG_LONG_COPY.mp4")
     else:
         skip("D16 Live-partner guard", "this ffmpeg has no libx264 encoder")
 
@@ -533,6 +542,20 @@ def extra_checks(tmp, lib, ref, plan, cases):
               "D16: short video with a one-sided Live ID must be a unit of its own")
         check(live_of(lg + "/LG_CID.jpg") == [],
               "D16: still must not pair with a video whose Live ID it does not share")
+        # D16 split sidecars travel with the rejected video, never duplicated on the still.
+        g_vid = [g for g in plan["groups"]
+                 if {m["path"] for m in g["members"]} >= {lg + "/LG_LONG.mp4", lg + "/LG_LONG_COPY.mp4"}]
+        check(len(g_vid) == 1, "D16: the split 10 s video and its copy must group together")
+        if g_vid:
+            m_orig = [m for m in g_vid[0]["members"] if m["path"] == lg + "/LG_LONG.mp4"][0]
+            check(sorted(os.path.basename(p) for p in m_orig["sidecars"]) ==
+                  ["LG_LONG.aae", "LG_LONG.mp4.supplemental-metadata.json", "LG_LONG.xmp"],
+                  "D16: rejected video must own the stem-shared sidecars, got %r" % (m_orig["sidecars"],))
+            m_copy = [m for m in g_vid[0]["members"] if m["path"] == lg + "/LG_LONG_COPY.mp4"][0]
+            check(m_copy["sidecars"] == [],
+                  "D16: the video copy must not own the other video's sidecars")
+            check(by_path[lg + "/LG_LONG.jpg"]["sidecars"] == [],
+                  "D16: still must not keep sidecars handed to the split video")
 
 
 REPEAT_N = 5

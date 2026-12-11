@@ -187,6 +187,25 @@ def ext(p):
     return os.path.splitext(p)[1].lower().lstrip(".")
 
 
+def _sidecar_names(known, low, b, st):
+    """On-disk sidecar basenames for stem `st` / file `b`, in candidate order.
+
+    Exact match first, else a case-insensitive (NFC) hit for mixed-case
+    extensions (e.g. `.Xmp`) on case-insensitive filesystems; each file at
+    most once, so a mixed-case sidecar is never attached twice.
+    `known` holds exact on-disk names (a set or dict), `low` maps
+    nfc(name).lower() -> exact on-disk name.
+    """
+    out, seen = [], set()
+    for c in (f"{st}.xmp", f"{b}.xmp", f"{st}.XMP", f"{b}.XMP",
+              f"{st}.aae", f"{st}.AAE"):
+        name = c if c in known else low.get(ml.nfc(c).lower())
+        if name is not None and name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out
+
+
 def build_units(files):
     """A unit = main media + its sidecars (+ the same-stem video candidate).
 
@@ -201,6 +220,7 @@ def build_units(files):
         names = [os.path.basename(p) for _, p, _, _ in items]
         media = [it for it in items if ext(it[1]) in ml.MEDIA_EXT]
         side = {os.path.basename(p): p for _, p, _, _ in items if ext(p) in ml.SIDECAR_EXT}
+        side_low = {ml.nfc(c).lower(): c for c in side}
         by_stem = defaultdict(list)
         for it in media:
             by_stem[ml.nfc(os.path.splitext(os.path.basename(it[1]))[0]).lower()].append(it)
@@ -213,8 +233,7 @@ def build_units(files):
                 root, p, size, mtime = it
                 b = os.path.basename(p)
                 st = os.path.splitext(b)[0]
-                sc = [side[c] for c in (f"{st}.xmp", f"{b}.xmp", f"{st}.XMP", f"{b}.XMP",
-                                        f"{st}.aae", f"{st}.AAE") if c in side]
+                sc = [side[n] for n in _sidecar_names(side, side_low, b, st)]
                 tj = ml.takeout_json_for(p, names)
                 if tj:
                     sc.append(os.path.join(d, tj))
@@ -256,13 +275,15 @@ def guard_live_units(units, meta):
     build_units attaches every same-stem video to the first still before metadata is
     known. Here durations and ContentIdentifiers are known, so each candidate is
     re-checked with should_attach_live (duration + uniqueness, organize E1a/E1c):
-    a rejected video becomes a unit of its own with its own sidecars, the still
-    keeps the rest. Returns the number of splits."""
+    a rejected video becomes a unit of its own with its own sidecars (removed
+    from the still, so no sidecar is owned twice); a video that vanished
+    mid-scan fails loudly. Returns the number of splits."""
     groups = defaultdict(list)
     for i, u in enumerate(units):
         groups[(os.path.dirname(u["path"]),
                 ml.nfc(os.path.splitext(os.path.basename(u["path"]))[0]).lower())].append(i)
     dir_names = {}
+    dir_lows = {}
     splits = 0
     newcomers = []
     for u in units:
@@ -285,22 +306,26 @@ def guard_live_units(units, meta):
             d = os.path.dirname(v)
             if d not in dir_names:
                 try:
-                    dir_names[d] = set(os.listdir(d))
+                    listing = os.listdir(d)
                 except OSError:
-                    dir_names[d] = set()
-            names = dir_names[d]
+                    listing = []
+                dir_names[d] = set(listing)
+                dir_lows[d] = {ml.nfc(c).lower(): c for c in listing}
+            names, low = dir_names[d], dir_lows[d]
             b = os.path.basename(v)
             st = os.path.splitext(b)[0]
-            sc = [os.path.join(d, c) for c in
-                  (f"{st}.xmp", f"{b}.xmp", f"{st}.XMP", f"{b}.XMP", f"{st}.aae", f"{st}.AAE")
-                  if c in names]
+            sc = [os.path.join(d, n) for n in _sidecar_names(names, low, b, st)]
             tj = ml.takeout_json_for(v, names)
             if tj:
                 sc.append(os.path.join(d, tj))
             try:
                 st_v = os.stat(v)
             except OSError:
-                continue  # vanished mid-scan; the plan manifest stat fails loudly below
+                raise FileNotFoundError(
+                    f"live guard: video vanished mid-scan: {v} (re-run scan.py)")
+            if sc:
+                gone = set(sc)
+                u["sidecars"] = [p for p in u["sidecars"] if p not in gone]
             newcomers.append({"root": u["root"], "path": v, "size": st_v.st_size,
                               "mtime": st_v.st_mtime, "kind": "video",
                               "sidecars": sc, "live": []})
