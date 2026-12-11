@@ -6,7 +6,8 @@ Usage:
                      [--cache FILE] [--workers N] [--min-age MIN] [--exact-only]
                      [--no-thumbs] [--min-size BYTES] [--quarantine DIR]
 
-Walk notes: symlinks (files and folders) are never followed, only regular files are
+Walk notes: symlinks (files and folders) are never followed (a symlinked scan root
+is refused), only regular files are
 compared, empty (0-byte) files are only listed as skipped, and a previous custom
 --quarantine DIR can be excluded with that same flag (the default _duplicados/ is
 always skipped). Missing scan folders are refused (a typo'd --reference must never
@@ -105,31 +106,54 @@ def parse_args(argv):
 
 def walk(roots, min_age, min_size=0, exclude=()):
     now = dt.datetime.now().timestamp()
-    excl = [os.path.abspath(e) for e in exclude]
+    # realpath (not abspath): a relative root and a symlinked parent must still match
+    # an excluded dir spelled differently (e.g. /var/... vs /private/var/...).
+    excl = [os.path.realpath(e) for e in exclude]
     files, skipped = [], []
     for root in roots:
         if ".photoslibrary" in root:
             sys.exit(f"refusing to scan inside a Photos library: {root} (export originals first)")
+        if os.path.islink(root):
+            skipped.append((root, "symlink (not followed: scan the target folder instead)"))
+            continue
+        rr = os.path.realpath(root)
+        if any(rr == e or rr.startswith(e + os.sep) for e in excl):
+            skipped.append((root, "inside --quarantine (scan output, not media)"))
+            continue
         for d, dirs, fs in os.walk(root):
+            # Prune excluded subtrees (a --quarantine inside a root): record the directory
+            # once instead of descending and reporting every file under it.
+            for sub in sorted(dirs):
+                full = os.path.join(d, sub)
+                rf = os.path.realpath(full)
+                if any(rf == e or rf.startswith(e + os.sep) for e in excl):
+                    skipped.append((full, "inside --quarantine (scan output, not media)"))
+                    dirs.remove(sub)
+            dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")
+                             and not x.endswith(".photoslibrary"))
             for sub in sorted(dirs):
                 if os.path.islink(os.path.join(d, sub)):
                     skipped.append((os.path.join(d, sub), "symlinked folder (not descended into)"))
-            dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")
-                             and not x.endswith(".photoslibrary"))
+            # rd resolves a symlinked ancestor once per directory, so the per-file
+            # exclusion check below is a lexical join (no stat storm on big trees).
+            rd = os.path.realpath(d)
             for f in sorted(fs):
                 if f.startswith("."):
                     continue
                 p = os.path.join(d, f)
-                if any(p == e or p.startswith(e + os.sep) for e in excl):
+                rp = rd + os.sep + f
+                if any(rp == e or rp.startswith(e + os.sep) for e in excl):
                     skipped.append((p, "inside --quarantine (scan output, not media)"))
                     continue
-                if os.path.islink(p):
-                    skipped.append((p, "symlink (not followed: scan the target folder instead)"))
-                    continue
+                # One lstat (never follows): a symlink can never pass as a regular file,
+                # and there is no islink-then-stat window for a swap attack.
                 try:
-                    st = os.stat(p)
+                    st = os.lstat(p)
                 except OSError:
                     skipped.append((p, "unreadable or vanished during the scan"))
+                    continue
+                if stat.S_ISLNK(st.st_mode):
+                    skipped.append((p, "symlink (not followed: scan the target folder instead)"))
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     skipped.append((p, "not a regular file (fifo, socket or device: nothing to compare)"))
@@ -288,31 +312,51 @@ def ffprobe_duration(path):
 
 
 def tool_versions():
-    """First lines of `ffmpeg -version` / `exiftool -ver`: recorded in plan.json so an
-    audit can tell which tools produced a report (re-run A01 needs the exact setup)."""
+    """ffmpeg / ffprobe / exiftool version strings in plan.json, plus the ffmpeg build
+    configuration line, so an audit re-run can reproduce the exact tool setup."""
     out = {}
-    for exe, args in (("ffmpeg", ["-hide_banner", "-version"]), ("exiftool", ["-ver"])):
+    probes = (("ffmpeg", ["-hide_banner", "-version"]),
+              ("ffprobe", ["-version"]),
+              ("exiftool", ["-ver"]))
+    for exe, args in probes:
         try:
             p = subprocess.run([exe] + args, capture_output=True, text=True, timeout=60)
-            lines = (p.stdout or "").strip().splitlines()
-            out[exe] = lines[0].strip() if lines and p.returncode == 0 else "unknown"
-        except (OSError, subprocess.TimeoutExpired):
+        except OSError:
             out[exe] = "missing"
+            continue
+        except (subprocess.TimeoutExpired, ValueError):
+            # Timeout, or output undecodable in the active locale (UnicodeDecodeError
+            # is a ValueError): the tool ran but produced nothing usable.
+            out[exe] = "unknown"
+            continue
+        lines = (p.stdout or "").strip().splitlines()
+        if not lines or p.returncode != 0:
+            out[exe] = "unknown"
+            continue
+        first = lines[0].strip()
+        if exe == "ffmpeg":
+            cfg = next((ln.strip() for ln in lines[1:]
+                        if ln.strip().startswith("configuration:")), "")
+            out[exe] = first + (" | " + cfg if cfg else "")
+        else:
+            out[exe] = first
     return out
 
 
 def sidecar_hints(keeper, members):
     """Hint strings for sidecars the keeper lacks. Ratings/labels often live only in a
-    loser's XMP, so the plan must say so before the user deletes the quarantine."""
+    loser's XMP, so the plan must say so before the user deletes the quarantine.
+    Compared per sidecar: a keeper holding any other sidecar (e.g. its own .aae)
+    must not silence a warning about the loser's .xmp."""
     hints = []
-    if not keeper.get("sidecars"):
-        for m in members:
-            if m.get("keeper") or not m.get("sidecars"):
-                continue
-            for sc in m["sidecars"]:
-                if sc not in keeper.get("sidecars", []):
-                    hints.append(f"sidecar {sc} from {m['path']} the keeper lacks "
-                                  f"(ratings/labels may live there - merge before deleting the quarantine)")
+    have = set(keeper.get("sidecars") or [])
+    for m in members:
+        if m.get("keeper") or not m.get("sidecars"):
+            continue
+        for sc in m["sidecars"]:
+            if sc not in have:
+                hints.append(f"sidecar {sc} from {m['path']} the keeper lacks "
+                              f"(ratings/labels may live there - merge before deleting the quarantine)")
     return hints
 
 
@@ -617,6 +661,8 @@ def main():
     if any(out == r or out.startswith(r + os.sep) for r in a["roots"]):
         sys.exit("--out must be outside the scanned folders")
     for r in a["roots"]:
+        if os.path.islink(r):
+            sys.exit(f"scan path is a symlink (never followed: pass the target folder instead): {r}")
         if not os.path.isdir(r):
             sys.exit(f"scan path is not a directory: {r} (typo? a --reference folder must exist)")
     os.makedirs(out, exist_ok=True)
