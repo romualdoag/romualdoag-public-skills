@@ -2,8 +2,10 @@
 """media-dedup D16 live-partner guard tests (card #73).
 
 should_attach_live branches (duration + uniqueness + Live ID), guard sidecar
-ownership (a split video takes its sidecars, the still keeps no copy), mixed-case
-sidecar discovery, and loud failure on a video that vanishes mid-scan.
+ownership (a split video takes only its file-level sidecars, the still keeps
+its stem-level edits and no file is owned twice), mixed-case sidecar
+discovery, walked-set filtering, and loud failure on a video that vanishes
+mid-scan.
 
 Pure unit tests (temp dir + crafted metadata); no ffmpeg needed.
 Run: python3 -I plugins/media-dedup/tests/test_live_guard.py
@@ -77,29 +79,81 @@ class GuardSidecars(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
     def test_split_moves_sidecars_without_dual_ownership(self):
+        # H1 (fixed): the still keeps its stem-level edits (STILL.xmp/.aae);
+        # a split video takes only its own file-level sidecars ({video}.xmp +
+        # its Takeout JSON). Before the fix the guard moved STILL.xmp/.aae to
+        # the newcomer, so a quarantined duplicate dragged the keeper's
+        # adjustments with it (probe: newcomer ['STILL.aae', 'STILL.xmp']).
         d = os.path.join(self.tmp, "own")
         os.makedirs(d)
         mkfile(d, "STILL.jpg")
         mkfile(d, "STILL.mp4")
-        mkfile(d, "STILL.xmp")
-        mkfile(d, "STILL.aae")
+        mkfile(d, "STILL.xmp")   # the still's own edits: the still keeps them (H1)
+        mkfile(d, "STILL.aae")   # either way; the split video must not take them
         mkfile(d, "STILL.jpg.xmp")  # still-specific ({b}.xmp): stays with the still
+        mkfile(d, "STILL.mp4.xmp")  # video-specific ({b}.xmp): travels with the split
         mkfile(d, "STILL.mp4.supplemental-metadata.json", "{}")
         units = units_for(d, ["STILL.jpg", "STILL.xmp", "STILL.aae", "STILL.jpg.xmp",
                               "STILL.mp4.supplemental-metadata.json", "STILL.mp4"])
+        # NOTE: STILL.mp4.xmp is on disk but NOT in the walked set (like a
+        # min_age-skipped file): the guard must not attach it (M6). The
+        # walked-name variant below covers the in-walk handover.
         still = units[0]
         self.assertEqual(still["live"], [os.path.join(d, "STILL.mp4")])
         meta = meta_for(d, {"STILL.jpg": {},
                             "STILL.mp4": {"Duration": 10.0}})  # long: must split
-        self.assertEqual(scan.guard_live_units(units, meta), 1)
+        walked = {os.path.abspath(os.path.join(d, n)) for n in
+                  ("STILL.jpg", "STILL.xmp", "STILL.aae", "STILL.jpg.xmp",
+                   "STILL.mp4.supplemental-metadata.json", "STILL.mp4")}
+        self.assertEqual(scan.guard_live_units(units, meta, walked=walked), 1)
         newcomer = [u for u in units if u["path"].endswith("STILL.mp4")][0]
         self.assertEqual(sorted(os.path.basename(p) for p in newcomer["sidecars"]),
-                         ["STILL.aae", "STILL.mp4.supplemental-metadata.json", "STILL.xmp"])
-        self.assertEqual([os.path.basename(p) for p in still["sidecars"]], ["STILL.jpg.xmp"])
+                         ["STILL.mp4.supplemental-metadata.json"])
+        self.assertEqual(sorted(os.path.basename(p) for p in still["sidecars"]),
+                         ["STILL.aae", "STILL.jpg.xmp", "STILL.xmp"])
         self.assertEqual(set(still["sidecars"]) & set(newcomer["sidecars"]), set())
         self.assertEqual(still["live"], [])
 
+    def test_split_takes_video_specific_xmp_when_walked(self):
+        # Companion to the above: when {video}.xmp IS in the walked set, the
+        # split newcomer takes it (plus its Takeout JSON), still no stem-level
+        # files.
+        d = os.path.join(self.tmp, "own2")
+        os.makedirs(d)
+        mkfile(d, "V.jpg")
+        mkfile(d, "V.mp4")
+        mkfile(d, "V.mp4.xmp")
+        mkfile(d, "V.mp4.supplemental-metadata.json", "{}")
+        units = units_for(d, ["V.jpg", "V.mp4.xmp", "V.mp4.supplemental-metadata.json", "V.mp4"])
+        self.assertEqual(units[0]["sidecars"], [])  # video owns nothing at build
+        meta = meta_for(d, {"V.jpg": {}, "V.mp4": {"Duration": 10.0}})
+        walked = {os.path.abspath(os.path.join(d, n)) for n in
+                  ("V.jpg", "V.mp4.xmp", "V.mp4.supplemental-metadata.json", "V.mp4")}
+        self.assertEqual(scan.guard_live_units(units, meta, walked=walked), 1)
+        newcomer = [u for u in units if u["path"].endswith("V.mp4")][0]
+        self.assertEqual(sorted(os.path.basename(p) for p in newcomer["sidecars"]),
+                         ["V.mp4.supplemental-metadata.json", "V.mp4.xmp"])
+
+    def test_split_sidecars_come_from_the_walked_set(self):
+        # M6: a sidecar that appears on disk between the walk and the guard
+        # must not be attached to the newcomer (its abspath is not in `walked`).
+        d = os.path.join(self.tmp, "walked")
+        os.makedirs(d)
+        mkfile(d, "K.jpg")
+        mkfile(d, "K.mp4")
+        units = units_for(d, ["K.jpg", "K.mp4"])
+        meta = meta_for(d, {"K.jpg": {}, "K.mp4": {"Duration": 10.0}})
+        mkfile(d, "K.mp4.xmp")  # lands on disk after the walk
+        walked = {os.path.abspath(os.path.join(d, n)) for n in ("K.jpg", "K.mp4")}
+        self.assertEqual(scan.guard_live_units(units, meta, walked=walked), 1)
+        newcomer = [u for u in units if u["path"].endswith("K.mp4")][0]
+        self.assertEqual(newcomer["sidecars"], [])
+
     def test_mixed_case_sidecars_are_discovered_once(self):
+        # M.Xmp/M.Aae are the still's own stem-level edits discovered via the
+        # case-insensitive fallback; the still keeps them, the split video
+        # takes nothing (H1). Exactly-once is asserted by the still owning
+        # each file once (no dupes inside its list).
         d = os.path.join(self.tmp, "mixed")
         os.makedirs(d)
         mkfile(d, "M.jpg")
@@ -112,10 +166,45 @@ class GuardSidecars(unittest.TestCase):
         meta = meta_for(d, {"M.jpg": {}, "M.mp4": {"Duration": 10.0}})
         self.assertEqual(scan.guard_live_units(units, meta), 1)
         newcomer = [u for u in units if u["path"].endswith("M.mp4")][0]
-        self.assertEqual(sorted(os.path.basename(p) for p in newcomer["sidecars"]),
+        self.assertEqual(newcomer["sidecars"], [])
+        self.assertEqual(sorted(os.path.basename(p) for p in units[0]["sidecars"]),
                          ["M.Aae", "M.Xmp"])
-        self.assertEqual(units[0]["sidecars"], [])
-        self.assertEqual(len(newcomer["sidecars"]), len(set(newcomer["sidecars"])))
+        self.assertEqual(len(units[0]["sidecars"]), len(set(units[0]["sidecars"])))
+
+    def test_two_stills_share_one_stem_sidecar_once(self):
+        # M1: build_units must not hand the same stem sidecar to both stills.
+        d = os.path.join(self.tmp, "amb2")
+        os.makedirs(d)
+        mkfile(d, "LG_AMBIG.JPG")
+        mkfile(d, "LG_AMBIG.jpeg")
+        mkfile(d, "LG_AMBIG.mp4")
+        mkfile(d, "LG_AMBIG.xmp")
+        units = units_for(d, ["LG_AMBIG.JPG", "LG_AMBIG.jpeg", "LG_AMBIG.xmp", "LG_AMBIG.mp4"])
+        owners = [u for u in units
+                  if any(p.endswith("LG_AMBIG.xmp") for p in u["sidecars"])]
+        self.assertEqual(len(owners), 1)
+        meta = meta_for(d, {"LG_AMBIG.JPG": {}, "LG_AMBIG.jpeg": {},
+                            "LG_AMBIG.mp4": {"Duration": 2.0}})
+        self.assertEqual(scan.guard_live_units(units, meta), 1)
+        owners = [u for u in units
+                  if any(p.endswith("LG_AMBIG.xmp") for p in u["sidecars"])]
+        self.assertEqual(len(owners), 1)  # the split video takes none of it
+        self.assertTrue(owners[0]["path"].endswith(".JPG"))
+
+    def test_case_variants_share_one_sidecar_once(self):
+        # M2: on a case-sensitive fs only the exact-case main owns PHOTO.xmp.
+        # (The photo.JPG request resolves through the stem fallback to the
+        # same file, so the caller's claimed-set gives it to the first main;
+        # either way it is owned exactly once.)
+        d = os.path.join(self.tmp, "case")
+        os.makedirs(d)
+        mkfile(d, "photo.JPG")
+        mkfile(d, "PHOTO.jpg")
+        mkfile(d, "PHOTO.xmp")
+        units = units_for(d, ["photo.JPG", "PHOTO.jpg", "PHOTO.xmp"])
+        owners = [u for u in units
+                  if any(p.endswith("PHOTO.xmp") for p in u["sidecars"])]
+        self.assertEqual(len(owners), 1)
 
     def test_two_videos_on_one_stem_both_split(self):
         d = os.path.join(self.tmp, "amb")
@@ -143,6 +232,19 @@ class GuardSidecars(unittest.TestCase):
         with self.assertRaises(FileNotFoundError) as cm:
             scan.guard_live_units(units, meta)
         self.assertIn(v, str(cm.exception))
+
+    def test_vanished_short_video_fails_loudly_instead_of_attaching(self):
+        # M5b: the exists-check runs before the duration verdict, so a vanished
+        # 2 s video is loud, never a ghost attached to the still.
+        d = os.path.join(self.tmp, "gone2")
+        os.makedirs(d)
+        mkfile(d, "W.jpg")
+        w = mkfile(d, "W.mp4")
+        units = units_for(d, ["W.jpg", "W.mp4"])
+        os.remove(w)
+        meta = meta_for(d, {"W.jpg": {}, "W.mp4": {"Duration": 2.0}})
+        with self.assertRaises(FileNotFoundError):
+            scan.guard_live_units(units, meta)
 
 
 if __name__ == "__main__":
