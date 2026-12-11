@@ -958,8 +958,39 @@ LIVE_BEFORE = 4  # s, equal Live ID only: the motion part may START this long be
 MOTION_MAX_S = 4.5  # s, Takeout Live/motion part without ContentIdentifier (same evidence as convert N4b)
 RAW_TOL = 1    # s, RAW vs in-camera JPEG/HEIC (same shutter)
 EDIT_TOL = 2   # s, edited render/copy vs original (renders keep the capture time)
-EDITED_COPY_RE = re.compile(r"^(?P<core>.+?)-(?:edited|editado|editada)(?P<n>\(\d+\))?$", re.I)
+EDITED_COPY_RE = re.compile(r"^(?P<core>.+?)-(?:edited|editado|editada)(?P<n>\s*\(\d+\))?$", re.I)
 APPLE_EDIT_RE = re.compile(r"^img_e(\d+)$", re.I)
+
+TAKEOUT_PART_RE = re.compile(r"^takeout(?:\s*\(\d+\)|-\d+)?$", re.I)
+
+
+def album_key(dirpath, roots):
+    """Album key shared by sibling Takeout parts: (export root, path below Takeout*).
+
+    The export root is the folder that CONTAINS the `Takeout*` folder, so
+    `parts/Takeout` + `parts/Takeout (1)` share `('parts', ('google fotos', 'album'))`
+    but two different exports (`accA/Takeout` vs `accB/Takeout`) never match, even
+    with Google's default album names. Only real Takeout root names match
+    (`Takeout`, `Takeout (n)`, `Takeout-n`): a library that merely lives under e.g.
+    `.../takeout_backup/...` is not a Takeout tree, and folders above the scan root
+    never count. None outside a Takeout tree: only Takeout parts ever match across
+    folders."""
+    d = os.path.abspath(dirpath)
+    for r in roots:
+        r = os.path.abspath(r)
+        if d == r or not d.startswith(r + os.sep):
+            continue
+        below = os.path.relpath(d, r).split(os.sep)
+        for i, comp in enumerate(below):
+            if TAKEOUT_PART_RE.match(nfc(comp)):
+                export = os.path.join(r, *below[:i]) if i else r
+                return (nfc(export).lower(),
+                        tuple(nfc(c).lower() for c in below[i + 1:]))
+    return None
+
+# Album-level sidecars Google Takeout writes next to the media (pt-BR / EN):
+# they describe the album, not a photo, so they are never an orphan sidecar.
+ALBUM_METADATA_NAMES = {"metadados.json", "metadata.json"}
 
 
 def _ext(p):
@@ -1190,12 +1221,193 @@ def sidecar_claimants(name, atoms):
     return [a for a in atoms if a["stem"] == st]
 
 
-def build_units(dirs, meta, tz, no_read=frozenset()):
-    """Units of one capture each (see references/grouping.md). Returns (units, others).
+def takeout_json_exact(media_path, sibs_lower):
+    """The Takeout json that names exactly THIS file: `name.ext.json` /
+    `name.ext.supplemental-metadata.json` (+ the `(n)` counter / bracket-swap
+    forms Google writes for duplicate names). Never the `stem.json`
+    no-extension heuristic, never truncation: across parts a wrong json is a
+    wrong date attached with status ok (grouping.md). `sibs_lower` maps
+    lower-cased sibling names to their real names (built once per folder)."""
+    base = nfc(os.path.basename(media_path))
+    stem, ext = os.path.splitext(base)
+    m = re.match(r"^(.*?)(\(\d+\))$", stem)
+    counter = m.group(2) if m else ""
+    core = (m.group(1) if m else stem) + ext
+    for w in (f"{core}.supplemental-metadata{counter}.json", f"{core}{counter}.json",
+              f"{base}.supplemental-metadata.json", f"{base}.json"):
+        if w.lower() in sibs_lower:
+            return sibs_lower[w.lower()]
+    return None
+
+
+def claim_cross_part_takeouts(ctx):
+    """A photo's .json is often in the sibling Takeout part (another `Takeout *`
+    zip extracted next to this one): match atoms that found no json in their own
+    folder against the exact own-name jsons of folders with the same album key
+    ((export root, path below `Takeout*`)). Two passes over the whole key group:
+    attach only when the atom has exactly one candidate AND that json has exactly
+    one claimant (in-folder claims count too); otherwise nothing is attached and
+    the atom is counted as ambiguous. Jsons already ambiguous in their own folder
+    never travel. Returns (matched, ambiguous)."""
+    by_key = defaultdict(list)
+    for d, c in ctx.items():
+        if c["key"] is not None:
+            by_key[c["key"]].append(d)
+    sibmaps = {}  # sibling jsons, built once per folder, minus own ambiguous ones
+    for d, c in ctx.items():
+        if c["key"] is None:
+            continue
+        sibmaps[d] = {nfc(n).lower(): n for n in c["side"]
+                      if n.lower().endswith(".json") and n not in c["amb"]}
+    by_atom = defaultdict(list)  # (dir, path) -> [(sibling dir, json)]
+    by_json = defaultdict(list)  # (sibling dir, json) -> [(dir, path)]
+    for d, c in ctx.items():
+        if c["key"] is None:
+            continue
+        for a in c["atoms"]:
+            if a["takeout_name"]:
+                continue
+            got = set()
+            for od in by_key[c["key"]]:
+                if od == d:
+                    continue
+                sm = sibmaps.get(od)
+                if not sm:
+                    continue
+                tj = takeout_json_exact(a["path"], sm)
+                if not tj and has_nsfw_marker(os.path.basename(a["path"])):
+                    tj = takeout_json_exact(os.path.join(
+                        os.path.dirname(a["path"]),
+                        strip_nsfw_marker(os.path.basename(a["path"]))), sm)
+                if tj:
+                    got.add((od, tj))
+            for od, tj in got:
+                by_atom[(d, a["path"])].append((od, tj))
+                by_json[(od, tj)].append((d, a["path"]))
+    for od, c in ctx.items():  # in-folder claims also own the json: they block rivals
+        for a in c["atoms"]:
+            if a["takeout_name"]:
+                by_json[(od, a["takeout_name"])].append((od, a["path"]))
+    matched, ambiguous = 0, 0
+    for (d, p), lst in sorted(by_atom.items()):
+        if len(lst) == 1 and len(by_json[lst[0]]) == 1:
+            od, tj = lst[0]
+            a = next(x for x in ctx[d]["atoms"] if x["path"] == p)
+            a["takeout_name"], a["takeout_dir"] = tj, od
+            ctx[od]["used_json"].add(tj)
+            matched += 1
+        else:
+            ambiguous += 1
+    return matched, ambiguous
+
+
+def merge_cross_part_units(units, atoms_by_path, dir_key):
+    """Join units split across sibling Takeout parts by album-relative path.
+    A still in one part and its Live partner / `-edited` copy in another part
+    share the stem and the `<service>/<album>/` path below `Takeout*`: they are
+    one capture. The unit date always stays the original's: edited copies only
+    join, they never date (grouping.md E4). Returns (live_joins, edited_joins)."""
+    live_joins, edited_joins = 0, 0
+    single = [u for u in units if len(u["members"]) == 1 and not u["edited"]]
+    by_key_stem = defaultdict(list)
+    for u in single:
+        k = dir_key.get(u["dir"])
+        if k is None:
+            continue
+        a = atoms_by_path[u["members"][0]]
+        if not a["edited"]:
+            by_key_stem[(k, a["stem"])].append(u)
+    gone = set()
+    for (k, stem), us in sorted(by_key_stem.items(), key=lambda kv: kv[0]):
+        stills = [u for u in us if not atoms_by_path[u["members"][0]]["video"]]
+        videos = [u for u in us if atoms_by_path[u["members"][0]]["video"]]
+        if len(stills) != 1 or len(videos) != 1:
+            continue
+        su, vu = stills[0], videos[0]
+        if id(vu) in gone or vu["dir"] == su["dir"]:
+            continue
+        sa = atoms_by_path[su["members"][0]]
+        va = atoms_by_path[vu["members"][0]]
+        if sa["ext"] not in LIVE_STILL or sa["ext"] in RAW_EXT \
+                or va["ext"] not in LIVE_VIDEO:
+            continue
+        if sa["cid"] is None and va["cid"] is None:
+            if not (va["dur"] is not None and va["dur"] <= MOTION_MAX_S
+                    and not times_contradict(sa, va, LIVE_TOL, tz_ok=True)):
+                continue
+        elif not (sa["cid"] and sa["cid"] == va["cid"]
+                  and not live_contradict(sa, va)):
+            continue
+        tk = dict(su["takeouts"])
+        tk.update(vu["takeouts"])
+        members = sorted(su["members"] + vu["members"],
+                         key=lambda p: main_order(atoms_by_path[p]))
+        main = members[0]
+        su.update({"members": members, "main": main,
+                   "sidecars": su["sidecars"] + vu["sidecars"],
+                   "owner": {**su["owner"], **vu["owner"]}, "takeouts": tk,
+                   "takeout": tk.get(main) or next((tk[p] for p in members
+                                                    if p in tk), None)})
+        gone.add(id(vu))
+        live_joins += 1
+    units[:] = [u for u in units if id(u) not in gone]
+    # edited copies whose original stands in a sibling part: same E4 time rule
+    # as same-folder copies (Apple renders: no contradiction; other copies: an
+    # agreeing own time), joined with the original - never the other way round.
+    targets = defaultdict(list)
+    for u in units:
+        k = dir_key.get(u["dir"])
+        if k is None:
+            continue
+        for p in u["members"]:
+            a = atoms_by_path[p]
+            if not a["edited"]:
+                targets[(k, a["stem"], a["video"])].append(u)
+    for u in list(units):
+        if len(u["members"]) != 1 or u["edited"]:
+            continue
+        e = u["members"][0]
+        ea = atoms_by_path[e]
+        if not ea["edited"]:
+            continue
+        core, how = ea["edited"]
+        k = dir_key.get(u["dir"])
+        cands = [t for t in targets.get((k, core, ea["video"]), [])
+                 if t is not u and t["dir"] != u["dir"]]
+        cands = [t for t in cands
+                 if sum(1 for p in t["members"] if atoms_by_path[p]["stem"] == core
+                        and not atoms_by_path[p]["edited"]) == 1]
+        if len(cands) != 1:
+            continue
+        t = cands[0]
+        oa = next(atoms_by_path[p] for p in t["members"]
+                  if atoms_by_path[p]["stem"] == core and not atoms_by_path[p]["edited"])
+        ok = not times_contradict(ea, oa, EDIT_TOL) if how == "apple" else times_agree(ea, oa, EDIT_TOL)
+        if not ok:
+            continue
+        t["edited"] = sorted(t["edited"] + [e])
+        t["sidecars"] += u["sidecars"]
+        t["owner"].update(u["owner"])
+        if ea["takeout_name"]:
+            t["takeouts"][e] = os.path.join(ea.get("takeout_dir") or u["dir"],
+                                            ea["takeout_name"])
+        units.remove(u)
+        edited_joins += 1
+    return live_joins, edited_joins
+
+
+def build_units(dirs, meta, tz, no_read=frozenset(), roots=None):
+    """Units of one capture each (see references/grouping.md).
+    Returns (units, others, stats) with sibling-part match counts.
     `no_read`: absolute paths whose content must not be touched (cloud placeholders,
     fresh files) - their Takeout times are skipped (None), so they group with empty
-    evidence and the caller holds the whole unit back (P1). Empty by default."""
+    evidence and the caller holds the whole unit back (P1). Empty by default.
+    `roots`: scan roots for the album key (export root, path below `Takeout*`);
+    sibling Takeout parts match only below the same export root. None disables
+    cross-part matching (shared use by media-sensitive)."""
     units, others = [], []
+    ctx, atoms_by_path = {}, {}
+    roots = [os.path.abspath(r) for r in (roots or [])]
     for d, info in dirs.items():
         side = info["side"]
         atoms = []
@@ -1205,12 +1417,24 @@ def build_units(dirs, meta, tz, no_read=frozenset()):
             atoms.append({"path": p, "root": r, "stem": base_stem(p), "ext": _ext(p),
                           "video": _ext(p) in VIDEO_EXT, "cid": str(cid) if cid else None,
                           "dur": video_duration_s(m),
-                          "edited": edited_of(p), "takeout_name": None, "sidecars": []})
+                          "edited": edited_of(p), "takeout_name": None, "takeout_dir": d,
+                          "sidecars": []})
+            atoms_by_path[p] = atoms[-1]
         amb_json = claim_takeout_jsons(atoms, list(side))
-        for a in atoms:
-            tj = os.path.join(d, a["takeout_name"]) if a["takeout_name"] else None
-            tko = read_takeout_time(tj) if tj and os.path.abspath(tj) not in no_read else None
+        ctx[d] = {"side": side, "atoms": atoms, "amb": amb_json, "key": album_key(d, roots),
+                  "used_json": {a["takeout_name"] for a in atoms if a["takeout_name"]}}
+    xjson, xamb = claim_cross_part_takeouts(ctx)
+    for d, c in ctx.items():
+        # Takeout times are grouping evidence: read them after every claim,
+        # including matches from the sibling part.
+        for a in c["atoms"]:
+            tj = os.path.join(a["takeout_dir"], a["takeout_name"]) \
+                if a["takeout_name"] else None
+            tko = read_takeout_time(tj) \
+                if tj and os.path.abspath(tj) not in no_read else None
             a["t"] = evidence_times(a["path"], meta, tko, tz)
+    for d, c in ctx.items():
+        side, atoms, amb_json = c["side"], c["atoms"], c["amb"]
         # 1. originals pair among themselves (edited variants kept apart)
         dir_units = [{"atoms": c, "edited": []} for c in pair_atoms([a for a in atoms if not a["edited"]])]
         # 2. an edited variant joins the ONE unit holding its original (E3 Apple, E4 copies)
@@ -1237,7 +1461,7 @@ def build_units(dirs, meta, tz, no_read=frozenset()):
             for a in u["atoms"] + u["edited"]:
                 unit_of[a["path"]] = id(u)
         # 4. XMP/AAE sidecars: their own file, or the single unit / still they can belong to
-        used = {a["takeout_name"] for a in atoms if a["takeout_name"]} | set(amb_json)
+        used = set(c["used_json"]) | set(amb_json)
         for name in sorted(side):
             if name in used or _ext(name) == "json":
                 continue
@@ -1262,12 +1486,17 @@ def build_units(dirs, meta, tz, no_read=frozenset()):
                            "ambiguous Takeout json: several files claim it - attach it by hand"))
         for name, (r, p) in side.items():
             if name not in used:
-                others.append((r, p, "orphan sidecar"))
+                if nfc(name).lower() in ALBUM_METADATA_NAMES:
+                    others.append((r, p, "takeout album metadata (describes the album, "
+                                        "not a media file - no date is read from it)"))
+                else:
+                    others.append((r, p, "orphan sidecar"))
         for u in dir_units:
             members, edited = u["atoms"], sorted(u["edited"], key=lambda a: a["path"])
             main = members[0]
             alls = members + edited
-            tk = {a["path"]: os.path.join(d, a["takeout_name"]) for a in alls if a["takeout_name"]}
+            tk = {a["path"]: os.path.join(a["takeout_dir"], a["takeout_name"])
+                  for a in alls if a["takeout_name"]}
             units.append({
                 "dir": d, "root": main["root"], "main": main["path"],
                 "members": [a["path"] for a in members], "edited": [a["path"] for a in edited],
@@ -1277,7 +1506,9 @@ def build_units(dirs, meta, tz, no_read=frozenset()):
                 # unit date: the main file's own json; a partner's only after it proved the capture
                 "takeout": tk.get(main["path"]) or next((tk[a["path"]] for a in members
                                                          if a["path"] in tk), None)})
-    return units, others
+    dir_key = {d: c["key"] for d, c in ctx.items()}
+    xlive, xedit = merge_cross_part_units(units, atoms_by_path, dir_key)
+    return units, others, {"xjson": xjson, "xlive": xlive, "xedit": xedit, "xamb": xamb}
 
 
 def unit_files(g):

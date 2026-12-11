@@ -84,6 +84,29 @@ single units (2 stills + 1 video -> 1 pair + 1 single); no name match ->
 all separate. A unit never holds more than one still + one video.
 nothing. There is no transitive merge: edges link single files, never groups.
 
+**Across Takeout parts (O02).** A real export arrives as several `Takeout *`
+zips whose `<service>/<album>/` folders repeat in every part (`Takeout/Google
+Fotos/Beach` in part 1 and in part 2). Folders below the first `Takeout*`
+component whose (export root, relative path) pair matches are *sibling parts*:
+the export root is the folder that CONTAINS the `Takeout*` folder, so two
+different exports with the same album name never match. Only real Takeout root
+names count (`Takeout`, `Takeout (n)`, `Takeout-n`), only below the scan root.
+A photo's `.json`, its Live partner or its `-edited/-editado/-editada` copy is
+matched there when the own folder has none. Only exact own-name json forms
+travel across parts (`name.ext.json`, `name.ext.supplemental-metadata.json`,
+with the `(n)` counter / bracket-swap forms) - never the `stem.json`
+heuristic, never truncation, never a json already ambiguous in its own folder.
+Matching is two-pass over the whole key group: a candidate attaches only when
+the file has exactly one candidate AND that json has exactly one claimant
+(in-folder claims count); otherwise nobody attaches and the file is counted in
+the summary ambiguous line (counts, never names). The album key never merges
+anything on its own. Live still+video pairs follow
+E1a (equal Live ID, times not contradicting) or E1c (no Live ID either side,
+short video, known times not contradicting), exactly one still and one video
+per stem; edited copies follow E4 with the same time rule, join the original's
+unit and never date it - the unit date stays the original's. Anything left
+without a json is warned about (counts, never filenames) instead of guessed.
+
 Separate units, always:
 - same stem + different Live IDs;
 - same stem + evidence times beyond tolerance (or missing on either side, unless E1a/E1c/E3);
@@ -99,7 +122,11 @@ Separate units, always:
 | `name.ext.xmp` (osxphotos) | that file |
 | `<stem>.xmp`, `<stem>.aae`, Apple `IMG_O1234.aae` | all atoms with that stem; if they ended in ONE unit -> that unit; else the single still (image) among them; else nobody (reported as ambiguous, never guessed) |
 
-A sidecar that names no file is reported as `orphan sidecar` (as before).
+A sidecar that names no file is reported as `orphan sidecar` (as before);
+an unattached `.xmp`/`.aae` is also counted in the summary `WARNING` (counts only).
+The album-level `metadados.json` / `metadata.json` Takeout writes next to the
+media describes the album, not a photo: it is listed in `ignored` as album
+metadata, never as an orphan sidecar, and no date is read from it.
 Nothing assigned is ever dropped: every scanned file appears exactly once in the
 plan (operation or `ignored` with a reason).
 

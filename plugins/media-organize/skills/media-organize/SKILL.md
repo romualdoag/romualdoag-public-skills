@@ -47,8 +47,12 @@ script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's f
 libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
 
 ### 1. Prepare sources
-- **Google Takeout:** extract **all** zip parts into one folder first (a photo's
-  `.json` is often in another part). The scan warns when jsons are missing.
+- **Google Takeout:** pass **all** zip parts (or one folder with them extracted
+ side by side): a photo's `.json`, its Live partner or its `-edited` copy is
+ matched in the sibling part of the same export by album path
+ (`<export>/Takeout */<service>/<album>/`, never across different exports),
+ otherwise the scan warns with counts. Album `metadados.json` is album metadata,
+ never an orphan sidecar; unattached XMP/AAE sidecars are warned with counts.
 - **Apple Photos:** export originals + XMP (see rule 3). The XMP holds the date
   as shown/adjusted in Photos.
 - Several libraries can be passed at once; the plan names them consistently.
@@ -148,7 +152,9 @@ A shared file name is NOT evidence: camera counters restart and screenshots
 reuse them. Files join one unit (and one new name) only with positive evidence:
 equal Live Photo ID still+video, or same stem with capture times <= 2 s apart;
 RAW + JPEG/HEIC of the same stem and second; edited variants (`IMG_E1234`,
-`-edited/-editado/-editada` with an agreeing time); sidecars that name the file.
-Every Takeout json stays with exactly the file it names. Ambiguous cases become
+`-edited/-editado/-editada` with an agreeing time, also from a sibling Takeout
+part - the unit date stays the original's); sidecars that name the file.
+Every Takeout json stays with exactly the file it names (matched across sibling
+parts when needed). Ambiguous cases become
 separate units, and ambiguous sidecars are listed in `ignored` (attach by hand).
 Rules and tolerances: [references/grouping.md](references/grouping.md).
