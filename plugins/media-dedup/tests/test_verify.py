@@ -234,7 +234,16 @@ class TextResaveRecovery(Tmp):
                                    ffargs=("-q:v", "5"))
             c = sl.compare_frames(self.src, other, (600, 900), self.dims(other))
             self.assertFalse(c["same"], (ch, c))
-            self.assertGreater(c["local"], sl.LOCAL_MAX, (ch, c))
+            # Rejected either at the tiles or by the aligned veto - never promoted to
+            # same. Which stage rejects a given field varies with the JPEG encoder
+            # (ffmpeg 9 rejects the card field on tonal bias alone), so pin the
+            # verdict, not the stage; the veto path itself is pinned when reached.
+            tile_rejected = (c["max_tile"] > sl.SAME_MAX_TILE or c["mean"] > sl.SAME_MEAN
+                             or c["bias"] > sl.SAME_BIAS)
+            vetoed = bool(c.get("local_veto")) and (c.get("local") or 0.0) > sl.LOCAL_MAX
+            self.assertTrue(tile_rejected or vetoed, (ch, c))
+            if c.get("local") is not None:
+                self.assertGreater(c["local"], sl.LOCAL_MAX, (ch, c))
 
 
 @unittest.skipUnless(HAVE, "needs ffmpeg + ffprobe")
