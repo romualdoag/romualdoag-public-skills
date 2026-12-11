@@ -721,23 +721,28 @@ def write_html(out, groups, rel):
     os.makedirs(tdir, exist_ok=True)
 
     def thumb(path):
-        name = hashlib.sha1(path.encode()).hexdigest()[:16] + ".jpg"
+        # Through the shared decode helper (card D10): the same two-stage pipeline as
+        # hashing/verification, so the reviewed thumbnail cannot differ in orientation
+        # or content from what was compared. Videos use the frame at 1 s, like before.
+        # The name carries the thumbnail-pipeline version plus the source size and
+        # mtime: a re-scan into an existing PLAN_DIR never reuses a thumbnail made
+        # by an older pipeline, nor one of a file replaced at the same path.
+        try:
+            st = os.stat(path)
+        except OSError:
+            return None
+        key = f"{sl.THUMB_VERSION}|{st.st_size}|{st.st_mtime_ns}|{path}"
+        name = hashlib.sha1(key.encode()).hexdigest()[:16] + ".jpg"
         t = os.path.join(tdir, name)
         if not os.path.exists(t):
-            import subprocess
-            is_vid = ext(path) in ml.VIDEO_EXT
-            subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y"] + (["-ss", "1"] if is_vid else [])
-                           + ["-i", path, "-frames:v", "1", "-vf", "scale=240:-2", t], capture_output=True)
-            if not os.path.exists(t) and is_vid:
-                subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", path, "-frames:v", "1",
-                                "-vf", "scale=240:-2", t], capture_output=True)
-        return "thumbs/" + name
+            sl.write_thumbnail(path, t, t=1.0 if ext(path) in ml.VIDEO_EXT else None)
+        return "thumbs/" + name if os.path.exists(t) else None
     e = html.escape
     rows = ["<!doctype html><meta charset=utf-8><title>media-dedup report</title><style>"
             "body{font:14px system-ui;margin:16px;background:#fafafa;color:#222}"
             ".g{background:#fff;border:1px solid #ddd;border-radius:8px;padding:12px;margin:12px 0}"
             ".m{display:inline-block;vertical-align:top;width:250px;margin:4px;font-size:12px;word-break:break-all}"
-            ".k{outline:3px solid #2a2}.q{outline:3px solid #c33;opacity:.85}img{max-width:240px;display:block}"
+            ".k{outline:3px solid #2a2}.q{outline:3px solid #c33;opacity:.85}img{max-width:240px;display:block}.np{color:#999;font-style:italic}"
             "@media(prefers-color-scheme:dark){body{background:#111;color:#ddd}.g{background:#1b1b1b;border-color:#333}}"
             "</style><h1>media-dedup report</h1>"
             f"<p>{len(groups)} group(s). Green = keep, red = quarantine after approval. "
@@ -745,7 +750,9 @@ def write_html(out, groups, rel):
     for n, g in enumerate(groups, 1):
         rows.append(f"<div class=g><b>#{n} {g['tier']}</b>")
         for m in g["members"]:
-            rows.append(f"<div class='m {'k' if m['keep'] else 'q'}'><img src='{thumb(m['path'])}'>"
+            th = thumb(m["path"])
+            img = f"<img src='{th}'>" if th else "<span class=np>(no preview)</span>"
+            rows.append(f"<div class='m {'k' if m['keep'] else 'q'}'>{img}"
                         f"<b>{'KEEP' if m['keep'] else 'quarantine'}</b> {m['w']}x{m['h']}, "
                         f"{m['size'] / 1e6:.2f} MB {e(m['codec'])}<br>{e(m['dto'] or 'no date')}"
                         f"{' GPS' if m['gps'] else ''}<br>{e(m['path'])}<br><i>{e(m['why'])}</i></div>")
@@ -755,8 +762,11 @@ def write_html(out, groups, rel):
     if rel:
         rows.append("<h2>Related (review only)</h2>")
         for r in rel[:500]:
-            rows.append(f"<div class=g><div class=m><img src='{thumb(r['a'])}'>{e(r['a'])}</div>"
-                        f"<div class=m><img src='{thumb(r['b'])}'>{e(r['b'])}</div><p>{e(r['why'])}</p></div>")
+            ta, tb = thumb(r["a"]), thumb(r["b"])
+            ia = f"<img src='{ta}'>" if ta else "<span class=np>(no preview)</span>"
+            ib = f"<img src='{tb}'>" if tb else "<span class=np>(no preview)</span>"
+            rows.append(f"<div class=g><div class=m>{ia}{e(r['a'])}</div>"
+                        f"<div class=m>{ib}{e(r['b'])}</div><p>{e(r['why'])}</p></div>")
     open(os.path.join(out, "report.html"), "w", encoding="utf-8").write("\n".join(rows))
 
 

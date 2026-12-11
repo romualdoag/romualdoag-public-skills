@@ -60,7 +60,9 @@ python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR ...] 
     [--cache FILE] [--workers N] [--min-age MIN] [--exact-only] [--no-thumbs]
 ```
 `--cache` reuses hashes between runs; `--exact-only` only compares identical bytes (fast first
-pass); `--no-thumbs` skips `report.html`/thumbnails. Writes `plan.json`, `report.csv`,
+pass); `--no-thumbs` skips `report.html`/thumbnails. Report thumbnails are decoded
+through the same pipeline as the comparison (EXIF orientation and video rotation
+applied), so the reviewed picture is the compared one. Writes `plan.json`, `report.csv`,
 `report.html` (+ `thumbs/`) and `summary.txt`. Comparing every file by content takes time on
 big libraries: tell the user, do not shortcut.
 

@@ -338,6 +338,229 @@ class Audio(Tmp):
 
 
 @unittest.skipUnless(HAVE and shutil.which("exiftool"), "needs ffmpeg + exiftool")
+class ThumbParity(Tmp):
+    """Card D10: report.html thumbnails go through the same decode helper as hashing
+    and verification (simlib.write_thumbnail -> thumbnail_pixels -> decode), so the
+    reviewed thumbnail has the same aspect/orientation as the compared frame.
+
+    The old thumbnails ran a separate single-step `ffmpeg -vf scale` command, which
+    differed from the two-stage pipeline by up to 24 levels on high-frequency
+    detail (see test_legacy_single_step_diverges_on_detail) and cannot even build
+    its filtergraph for tiled HEIC (see test_tiled_heic_grid_parity). These tests
+    fail on the old code (no shared helper: write_thumbnail/thumbnail_pixels do
+    not exist) and pass on the new one; the legacy pins document the old
+    divergence on any ffmpeg build. The tiled-HEIC fixtures are real iPhone-style
+    grids built with macOS `sips`, which is why those tests skip off macOS."""
+
+    WIDTH = 120
+    # where the red marker ends up in the DISPLAYED picture (EXIF standard)
+    RED_CORNER = {1: "TL", 2: "TR", 3: "BR", 4: "BL", 5: "TL", 6: "TR", 7: "BR", 8: "BL"}
+    SWAP = {5, 6, 7, 8}   # EXIF orientations whose displayed picture is transposed
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        ff("-f", "lavfi", "-i", "testsrc2=size=640x480:rate=30", "-frames:v", "1",
+           os.path.join(cls.tmp, "detail.png"))
+        # asymmetric markers: the red box moves with orientation/rotation, the
+        # texture separates the two-stage decode from a single-step scale
+        ff("-i", os.path.join(cls.tmp, "detail.png"), "-vf",
+           "drawbox=x=0:y=0:w=160:h=120:color=red:t=fill,"
+           "drawbox=x=480:y=360:w=160:h=120:color=blue:t=fill",
+           os.path.join(cls.tmp, "marker.png"))
+        ff("-i", os.path.join(cls.tmp, "marker.png"), "-q:v", "2",
+           os.path.join(cls.tmp, "base.jpg"))
+        for o in range(1, 9):
+            p = os.path.join(cls.tmp, f"o{o}.jpg")
+            shutil.copy(os.path.join(cls.tmp, "base.jpg"), p)
+            subprocess.run(["exiftool", "-q", "-overwrite_original", f"-Orientation#={o}", p],
+                           check=True)
+        ff("-loop", "1", "-framerate", "30", "-i", os.path.join(cls.tmp, "marker.png"),
+           "-f", "lavfi", "-i", SPEECH, "-t", "4", "-c:v", "libx264", "-crf", "12",
+           "-pix_fmt", "yuv420p", "-c:a", "aac", "-shortest", os.path.join(cls.tmp, "clip.mp4"))
+        shutil.copy(os.path.join(cls.tmp, "clip.mp4"), os.path.join(cls.tmp, "rot90.mp4"))
+        subprocess.run(["exiftool", "-q", "-overwrite_original", "-Rotation=90",
+                        os.path.join(cls.tmp, "rot90.mp4")], check=True)
+        ff("-i", os.path.join(cls.tmp, "clip.mp4"), "-vf", "transpose=1",
+           "-c:v", "libx264", "-crf", "12", "-pix_fmt", "yuv420p", "-c:a", "copy",
+           os.path.join(cls.tmp, "portrait.mp4"))
+        ff("-i", os.path.join(cls.tmp, "clip.mp4"), "-t", "0.5", "-c", "copy",
+           os.path.join(cls.tmp, "short.mp4"))
+
+    def dims(self, path):
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height",
+                              "-of", "csv=p=0", path], capture_output=True, text=True)
+        return tuple(int(x) for x in out.stdout.strip().split(",")[:2])
+
+    def redness(self, px, w, h, which):
+        # mean(R - max(G, B)) over the core of one corner (away from box edges)
+        x0 = 0 if "L" in which else w - w // 5
+        y0 = 0 if "T" in which else h - h // 5
+        s, n = 0.0, 0
+        for y in range(y0 + 2, min(h, y0 + h // 5 - 2)):
+            for x in range(x0 + 2, min(w, x0 + w // 5 - 2)):
+                i = (y * w + x) * 3
+                s += px[i] - max(px[i + 1], px[i + 2])
+                n += 1
+        return s / n
+
+    def meanabs(self, a, b):
+        return sum(abs(x - y) for x, y in zip(a, b)) / len(a)
+
+    def check_parity(self, src, width, t, displayed, red):
+        self.assertEqual(sl.native_size(src, t), displayed, src)
+        dst = self.p("th_" + os.path.basename(src) + ".jpg")
+        size = sl.write_thumbnail(src, dst, width=width, t=t)
+        self.assertEqual(size, sl.thumb_size(*displayed, width), src)
+        self.assertEqual(self.dims(dst), size, src)     # same aspect/orientation
+        th = sl.decode(dst, *size, "rgb24")
+        ref = sl.decode(src, *size, "rgb24", t)
+        self.assertIsNotNone(th, src)
+        self.assertIsNotNone(ref, src)
+        # JPEG q2 noise only (detail: full mean ~1): the old single-step path
+        # differed from the verify decode by up to 24 levels here
+        self.assertLessEqual(self.meanabs(th, ref), 3.0, src)
+        self.assertGreater(self.redness(th, *size, red), 100, src)   # marker corner
+        self.assertGreater(self.redness(ref, *size, red), 100, src)
+
+    def test_orientations_1_to_8(self):
+        for o in range(1, 9):
+            displayed = (480, 640) if o in self.SWAP else (640, 480)
+            self.check_parity(self.p(f"o{o}.jpg"), self.WIDTH, None, displayed,
+                              self.RED_CORNER[o])
+
+    def test_display_matrix_rotated_video(self):
+        # Rotation=90 metadata (no re-encode) must thumbnail like the pixel-rotated
+        # re-encode: portrait aspect, red marker top-right in both
+        for name in ("rot90.mp4", "portrait.mp4"):
+            self.check_parity(self.p(name), self.WIDTH, 1.0, (480, 640), "TR")
+        px_r = sl.decode(self.p("rot90.mp4"), 90, 120, "rgb24", 1.0)
+        px_p = sl.decode(self.p("portrait.mp4"), 90, 120, "rgb24", 1.0)
+        self.assertLessEqual(self.meanabs(px_r, px_p), 6.0, "metadata vs pixel rotation")
+
+    def test_short_video_falls_back_to_first_frame(self):
+        dst = self.p("th_short.jpg")
+        size = sl.write_thumbnail(self.p("short.mp4"), dst, width=self.WIDTH, t=1.0)
+        self.assertEqual(size, sl.thumb_size(640, 480, self.WIDTH))
+        self.assertEqual(self.dims(dst), size)
+
+    def test_legacy_single_step_diverges_on_detail(self):
+        # Pins the D10 motivation on any ffmpeg build: the old
+        # `ffmpeg -vf scale=WxH` thumbnail path is NOT the verify pipeline (up to 24
+        # levels here). If ffmpeg ever unifies the paths, delete this test.
+        raw = self.p("legacy.raw")
+        subprocess.run([FF[0], "-nostdin", "-v", "error", "-y", "-i", self.p("marker.png"),
+                        "-frames:v", "1", "-vf", "scale=120:90", "-pix_fmt", "rgb24",
+                        "-f", "rawvideo", raw], check=True)
+        with open(raw, "rb") as f:
+            old = f.read()
+        new = sl.decode(self.p("marker.png"), 120, 90, "rgb24")
+        self.assertEqual(len(old), len(new))
+        self.assertGreaterEqual(max(abs(x - y) for x, y in zip(old, new)), 8)
+
+    def test_tiled_heic_grid_parity(self):
+        # Real iPhone-style tiled HEIC: `sips -s format heic` of a 1600x1200 PNG
+        # writes a 512x512 tile grid. The new pipeline decodes it (stage 1 uses
+        # no -vf, the path verification already uses for HEIC); the old
+        # single-step `ffmpeg -vf scale` path cannot build its filtergraph here
+        # at all (exit 234: "Simple and complex filtering cannot be used
+        # together"), so the old report had NO thumbnail for iPhone photos.
+        if shutil.which("sips") is None:
+            self.skipTest("needs macOS sips to build a real tiled-HEIC fixture")
+        big = self.p("big.png")
+        if not os.path.exists(big):
+            ff("-f", "lavfi", "-i", "testsrc2=size=1600x1200:rate=30", "-frames:v", "1",
+               "-vf", "drawbox=x=0:y=0:w=400:h=300:color=red:t=fill", big)
+        src = self.p("tiled.heic")
+        subprocess.run(["sips", "-s", "format", "heic", big, "--out", src],
+                       check=True, capture_output=True)
+        self.assert_legacy_single_step_fails(src)
+        self.check_parity(src, self.WIDTH, None, (1600, 1200), "TL")
+
+    def test_tiled_heic_irot_grid_parity(self):
+        # The same tile grid, but converted from a JPEG carrying EXIF Orientation
+        # 6: sips keeps the rotation as an irot box, so the displayed picture is
+        # transposed (1200x1600) with the red marker top-right - exactly what the
+        # compared frames see, and what the old report could never thumbnail.
+        if shutil.which("sips") is None:
+            self.skipTest("needs macOS sips to build a real tiled-HEIC fixture")
+        big = self.p("big.png")
+        if not os.path.exists(big):
+            ff("-f", "lavfi", "-i", "testsrc2=size=1600x1200:rate=30", "-frames:v", "1",
+               "-vf", "drawbox=x=0:y=0:w=400:h=300:color=red:t=fill", big)
+        src_jpg = self.p("big6.jpg")
+        if not os.path.exists(src_jpg):
+            ff("-i", big, "-q:v", "2", src_jpg)
+            subprocess.run(["exiftool", "-q", "-overwrite_original",
+                            "-Orientation#=6", src_jpg], check=True)
+        src = self.p("irot.heic")
+        subprocess.run(["sips", "-s", "format", "heic", src_jpg, "--out", src],
+                       check=True, capture_output=True)
+        self.assert_legacy_single_step_fails(src)
+        self.check_parity(src, self.WIDTH, None, (1200, 1600), "TR")
+
+    def assert_legacy_single_step_fails(self, src):
+        # Pins the D10 motivation on tiled HEIC: the old
+        # `ffmpeg -vf scale=WxH` thumbnail path exits non-zero here (exit 234 on
+        # the ffmpeg the review used). If ffmpeg ever learns this filtergraph,
+        # relax to a divergence assertion like test_legacy_single_step_diverges_on_detail.
+        raw = self.p("legacy_" + os.path.basename(src) + ".raw")
+        p = subprocess.run([FF[0], "-nostdin", "-v", "error", "-y", "-i", src,
+                            "-frames:v", "1", "-vf", "scale=240:-2",
+                            "-pix_fmt", "rgb24", "-f", "rawvideo", raw])
+        self.assertNotEqual(p.returncode, 0, src)
+
+    def test_write_html_thumb_and_no_preview(self):
+        # scan.py write_html is otherwise never executed (every suite scan runs
+        # with --no-thumbs): a group with a rotated image and an undecodable
+        # file renders a thumbnail with the DISPLAYED dims, and a visible
+        # "(no preview)" marker instead of a broken/absent image.
+        out = self.p("plan")
+        os.makedirs(out, exist_ok=True)
+        bad = self.p("broken.jpg")
+        with open(bad, "wb") as f:
+            f.write(b"not an image")
+        src = self.p("o6.jpg")  # EXIF 6: displayed 480x640, red top-right
+        groups = [{"tier": "same", "metadata_hints": [],
+                   "members": [{"path": src, "keep": True, "w": 480, "h": 640,
+                                "size": os.path.getsize(src), "codec": "jpg",
+                                "dto": None, "gps": False, "why": "test"},
+                               {"path": bad, "keep": False, "w": 0, "h": 0,
+                                "size": 3, "codec": "jpg", "dto": None,
+                                "gps": False, "why": "test"}]}]
+        scan.write_html(out, groups, [])
+        with open(os.path.join(out, "report.html"), encoding="utf-8") as f:
+            rep = f.read()
+        names = os.listdir(os.path.join(out, "thumbs"))
+        self.assertEqual(len(names), 1)
+        self.assertEqual(self.dims(os.path.join(out, "thumbs", names[0])),
+                         sl.thumb_size(480, 640))   # write_html uses THUMB_WIDTH
+        self.assertEqual(rep.count("<img"), 1)   # none for the broken file
+        self.assertIn("(no preview)", rep)
+
+    def test_write_html_restamps_changed_source(self):
+        # The thumbnail name carries the pipeline version + source size and
+        # mtime: replacing a file at the same path must invalidate the cached
+        # thumbnail, so a re-scan shows the new picture, not the old one.
+        out = self.p("plan2")
+        os.makedirs(out, exist_ok=True)
+        src = self.p("changing.jpg")
+        shutil.copy(self.p("base.jpg"), src)
+        groups = [{"tier": "same", "metadata_hints": [],
+                   "members": [{"path": src, "keep": True, "w": 640, "h": 480,
+                                "size": os.path.getsize(src), "codec": "jpg",
+                                "dto": None, "gps": False, "why": "test"}]}]
+        scan.write_html(out, groups, [])
+        first = os.listdir(os.path.join(out, "thumbs"))
+        self.assertEqual(len(first), 1)
+        shutil.copy(self.p("marker.png"), src)   # different bytes, size, mtime
+        scan.write_html(out, groups, [])
+        second = os.listdir(os.path.join(out, "thumbs"))
+        self.assertEqual(len(second), 2)
+        self.assertNotEqual(first, second)
+
+
+@unittest.skipUnless(HAVE and shutil.which("exiftool"), "needs ffmpeg + exiftool")
 class ScanVideos(Tmp):
     def test_scan_tiers(self):
         lib = self.p("lib")

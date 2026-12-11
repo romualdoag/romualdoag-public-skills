@@ -25,10 +25,13 @@ Thresholds and margins: references/thresholds.md (tests/calibrate.py).
 """
 import array
 import math
+import os
 import re
+import struct
 import subprocess
 import sys
 import tempfile
+import threading
 
 FFMPEG = "ffmpeg"
 FFPROBE = "ffprobe"
@@ -119,6 +122,104 @@ def decode_timed(path, w, h, t, pix="rgb24"):
     if len(out) != n or not ts:   # showinfo may also log the frame after (-frames:v stops later)
         return None, None
     return out, ts[0]
+
+
+# ------------------------------------------------------------------ report thumbnails
+# report.html thumbnails used to run a separate single-step `ffmpeg -vf scale`
+# command. That path differed from the verify pipeline: chroma/scaling noise (up to
+# 24 levels on high-frequency detail) and, worse, any -vf breaks the filtergraph
+# ffmpeg builds for tiled (iPhone grid) HEIC, while the two-stage pipeline below
+# decodes it (card D02a). Thumbnails now go through the same decode helper as
+# hashing and verification, so the user reviews the picture that was compared.
+THUMB_WIDTH = 240     # default thumbnail width; height follows the displayed aspect
+THUMB_JPEG_Q = "2"    # mjpeg quality of report thumbnails (detail: mean ~0.75, max ~21)
+# Bump when the thumbnail pipeline changes (decode flags, scaling, encoder):
+# scan.py hashes this into the thumbnail filename so a re-scan never reuses a
+# thumbnail made by an older pipeline (stale-cache review of another picture).
+THUMB_VERSION = "2"
+
+
+def native_size(path, t=None):
+    """Displayed (w, h) of one frame, or None if it cannot be decoded.
+
+    Decodes one frame at native size to PNG with the stage-1 flags and NO -vf, so
+    EXIF orientation, tiled HEIC grids and display-matrix rotation are applied by
+    the decoder exactly as in the verify pipeline. Only the first 33 bytes (the
+    PNG header carrying width/height) are read; the encoder is then stopped
+    instead of piping - and holding in memory - a whole native-size PNG for 24
+    bytes of dimensions. ffprobe cannot do this: it reports coded dimensions and
+    exposes neither EXIF orientation nor the rotation side data on every build."""
+    cmd = [FFMPEG, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "error", "-threads", "1"]
+    if t is not None:
+        cmd += ["-ss", f"{max(0.0, t):.3f}"]
+    cmd += ["-i", path, "-frames:v", "1", "-an", "-sws_flags", SWS_CONVERT,
+            "-pix_fmt", "rgb24", "-c:v", "png", "-f", "image2pipe", "-"]
+    try:
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return None
+    stop = threading.Timer(600, p.kill)
+    try:
+        stop.start()
+        assert p.stdout is not None  # stdout=PIPE above
+        try:
+            head = p.stdout.read(33)
+        except OSError:
+            head = b""
+    finally:
+        try:
+            p.stdout.close()
+        except OSError:
+            pass
+        try:
+            p.kill()
+        except OSError:
+            pass
+        p.wait()
+        stop.cancel()
+    # PNG signature (8) + IHDR chunk: length (4) + "IHDR" (4) + width/height (4 BE each)
+    if len(head) < 33 or head[:8] != b"\x89PNG\r\n\x1a\n" or head[12:16] != b"IHDR":
+        return None
+    w, h = struct.unpack(">II", head[16:24])
+    return (w, h) if w > 0 and h > 0 else None
+
+
+def thumb_size(dw, dh, width=THUMB_WIDTH):
+    """Thumbnail (w, h) preserving the displayed aspect; both dimensions even."""
+    return max(2, int(round(width / 2) * 2)), max(2, int(round(dh * width / dw / 2) * 2))
+
+
+def thumbnail_pixels(path, width=THUMB_WIDTH, t=None):
+    """Raw rgb24 pixels of the report thumbnail + its (w, h), or (None, None).
+
+    The size comes from native_size() (what the decoder displays) and the pixels
+    from decode() (the exact two-stage verify pipeline), so hash, verify and
+    thumbnail cannot disagree on orientation or content. When t is past the end
+    (a video shorter than the thumbnail offset) the first frame is used instead."""
+    size = native_size(path, t) if t is not None else native_size(path)
+    tt = t
+    if size is None and t is not None:
+        size, tt = native_size(path), None
+    if size is None:
+        return None, None
+    tw, th = thumb_size(*size, width)
+    px = decode(path, tw, th, "rgb24", tt)
+    return (px, (tw, th)) if px else (None, None)
+
+
+def write_thumbnail(path, dest, width=THUMB_WIDTH, t=None):
+    """Write dest as a JPEG report thumbnail; (w, h) of the thumbnail or None."""
+    px, size = thumbnail_pixels(path, width, t)
+    if not px:
+        return None
+    tw, th = size
+    cmd = [FFMPEG, "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
+           "-s", f"{tw}x{th}", "-i", "-", "-q:v", THUMB_JPEG_Q, dest]
+    try:
+        p = subprocess.run(cmd, input=px, capture_output=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return size if p.returncode == 0 and os.path.exists(dest) else None
 
 
 def phash_from(px):
