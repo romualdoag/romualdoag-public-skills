@@ -15,6 +15,7 @@ Exit codes: 0 ok, 1 some unit could not be restored, 2 usage.
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 
@@ -36,11 +37,13 @@ def undo_merge(rec, dry):
         # the merge created this sidecar: remove it again
         os.unlink(xmp)
         return None
+    if shutil.which("exiftool") is None:
+        return "exiftool not found for %s (run check_prereqs.sh)" % xmp
     # the merge extended an existing sidecar: put the prior tags back
     cmd = ["exiftool", "-overwrite_original", "-q", "-q"]
     for xtag, value in (rec.get("prior_tags") or {}).items():
         cmd.append("-%s=%s" % (xtag, value) if value not in (None, "") else "-%s=" % xtag)
-    cmd.append(xmp)
+    cmd.append(os.path.abspath(xmp))
     p = subprocess.run(cmd, capture_output=True, text=True)
     if p.returncode != 0:
         return "exiftool restore failed for %s: %s" % (xmp, (p.stderr or p.stdout).strip()[-300:])
@@ -70,16 +73,18 @@ def main(argv=None):
     try:
         merges = ap.merged_live(recs)
         for keeper, rec in sorted(merges.items()):
+            why = undo_merge(rec, dry)
+            if why:
+                bad.append("merge of %s not restored - %s" % (keeper, why))
+                continue
             if dry:
                 print("[dry-run] unmerge %s (prior %s)" % (
                     rec["xmp"], "absent - would remove" if rec.get("prior_sha") is None
                     else "sidecar - would restore prior tags"))
                 ok_units += 1
+                ok_files += 1
                 continue
-            why = undo_merge(rec, dry)
-            if why:
-                bad.append("merge of %s not restored - %s" % (keeper, why))
-                continue
+            assert jf is not None  # only a real undo opens the journal for append
             jf.write(json.dumps({"action": "undo", "dst": rec["xmp"], "src": keeper,
                                  "merge": keeper, "time": ap.now()}, ensure_ascii=False) + "\n")
             jf.flush()

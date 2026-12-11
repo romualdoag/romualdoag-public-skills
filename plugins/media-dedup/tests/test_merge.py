@@ -147,7 +147,7 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(run("undo.py", self.out + "/journal.jsonl").returncode, 0)
 
     def test_merge_extends_existing_xmp_and_undo_restores_prior_tags(self):
-        """A pre-existing keeper sidecar keeps its tags; the merge only adds, undo restores."""
+        """A pre-existing empty keeper sidecar is extended; undo restores absence."""
         ex(self.root + "/keeper.jpg.xmp", title="keep me")
         self.scan()
         self.assertEqual(self.group()["keeper"], self.root + "/keeper.jpg")
@@ -165,6 +165,22 @@ class MergeTests(unittest.TestCase):
         r = subprocess.run(["exiftool", "-j", "-Title", self.root + "/keeper.jpg.xmp"],
                            capture_output=True, text=True)
         self.assertIn("keep me", r.stdout)
+
+    def test_merge_never_overwrites_existing_sidecar_tags(self):
+        """A keeper XMP that already has GPS/date keeps it; nothing is merged."""
+        subprocess.run(["exiftool", "-overwrite_original", "-q", "-q",
+                        "-XMP-exif:GPSLatitude=1.0", "-XMP-exif:GPSLongitude=2.0",
+                        "-XMP-exif:DateTimeOriginal=1999:01:02 03:04:05",
+                        self.root + "/keeper.jpg.xmp"], check=True)
+        self.scan()
+        res = run("apply.py", self.plan_path, "--apply", "--merge-metadata")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("already has", res.stdout)
+        tags = exif_read(self.root + "/keeper.jpg.xmp")
+        self.assertAlmostEqual(float(tags["GPSLatitude"]), 1.0, places=4)
+        self.assertIn("1999:01:02", str(tags["DateTimeOriginal"]))
+        self.assertNotIn('"action": "xmp-merge"',
+                         open(self.out + "/journal.jsonl").read())
 
     def test_conflicting_dates_are_not_merged(self):
         """Keeper date D1 + loser date D2 -> date reported, never merged; GPS still merges.
@@ -211,6 +227,190 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(before, tree(ref))
         self.assertFalse(os.path.exists(ref + "/master.jpg.xmp"))
         self.assertTrue(os.path.isfile(self.root + "/_duplicados/keeper.jpg"))
+
+    def _scan_two_losers(self):
+        """Keeper + two GPS losers (one dated re-encode to pin the group)."""
+        ff("-y", "-i", self.root + "/small.jpg", "-vf", "scale=800:600", "-q:v", "5",
+           self.root + "/mid.jpg")
+        exif("-Make=SynthCam", "-DateTimeOriginal=2001:02:03 04:05:06",
+             "-GPSLatitude=10.5", "-GPSLatitudeRef=N",
+             "-GPSLongitude=20.5", "-GPSLongitudeRef=E",
+             self.root + "/mid.jpg")
+        return self.scan()
+
+    def test_conflicting_gps_losers_are_not_merged(self):
+        """Two losers with disagreeing GPS -> conflict reported, GPS not merged."""
+        self._scan_two_losers()
+        exif("-Make=SynthCam", "-DateTimeOriginal=2001:02:03 04:05:06",
+             "-GPSLatitude=30.0", "-GPSLatitudeRef=N",
+             "-GPSLongitude=40.0", "-GPSLongitudeRef=E",
+             self.root + "/small.jpg")
+        gs = [g for g in self.scan()["groups"]
+              if any(m["path"].endswith("keeper.jpg") for m in g["members"])]
+        self.assertEqual(len(gs), 1)
+        losers = [m for m in gs[0]["members"] if not m.get("keep")]
+        self.assertEqual(len(losers), 2, [m["path"] for m in gs[0]["members"]])
+        res = run("apply.py", self.plan_path, "--apply", "--merge-metadata")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("[merge conflict]", res.stdout)
+        self.assertIn("losers disagree on GPS", res.stdout)
+        # date still merges; the disputed GPS is left out entirely
+        tags = exif_read(self.root + "/keeper.jpg.xmp")
+        self.assertIn("2001:02:03", str(tags.get("DateTimeOriginal", "")))
+        self.assertNotIn("GPSLatitude", tags)
+
+    def test_keeper_gps_disagreement_is_reported(self):
+        """Keeper GPS + different loser GPS -> conflict reported, GPS not merged."""
+        exif("-Make=SynthCam", "-GPSLatitude=10.5", "-GPSLatitudeRef=N",
+             "-GPSLongitude=20.5", "-GPSLongitudeRef=E",
+             self.root + "/keeper.jpg")
+        exif("-Make=", "-GPSLatitude=30.0", "-GPSLatitudeRef=N",
+             "-GPSLongitude=40.0", "-GPSLongitudeRef=E",
+             self.root + "/small.jpg")
+        gs = [g for g in self.scan()["groups"]
+              if any(m["path"].endswith("keeper.jpg") for m in g["members"])]
+        self.assertEqual(len(gs), 1)
+        self.assertEqual([bool(m.get("keep")) for m in gs[0]["members"]].count(True), 1)
+        res = run("apply.py", self.plan_path, "--apply", "--merge-metadata")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("[merge conflict]", res.stdout)
+        self.assertIn("keeper has GPS", res.stdout)
+        # date still merges; the disputed GPS is left out entirely
+        tags = exif_read(self.root + "/keeper.jpg.xmp")
+        self.assertIn("2001:02:03", str(tags.get("DateTimeOriginal", "")))
+        self.assertNotIn("GPSLatitude", tags)
+
+    def test_video_donor_contributes_gps_but_not_date(self):
+        """A video loser's GPS merges at plan level; its date stays out (UTC)."""
+        import sys
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import apply as ap
+            import unittest.mock as mock
+            g = {"members": [{"path": "/k.mp4", "keeper": True, "keep": True,
+                              "dto": "", "gps": False},
+                             {"path": "/d.mp4", "keep": False, "dto": "2001-02-03 04:05:06",
+                              "gps": True}]}
+            dm = {"/d.mp4": {"GPS:GPSLatitude": 10.5, "GPS:GPSLongitude": 20.5},
+                  "/k.mp4": {}}
+            with mock.patch.object(ap, "is_video", return_value=True):
+                ops, notes = ap.plan_merge(g, dm)
+            self.assertEqual(ops, {"gps": "/d.mp4"})
+            self.assertTrue(any("UTC-ambiguous" in t for _, t in notes))
+            self.assertNotIn("date", ops)
+        finally:
+            sys.path.remove(SCRIPTS)
+            sys.modules.pop("apply", None)
+
+    def test_southern_western_gps_round_trip(self):
+        """S/W donor coords arrive negative; undo removes the created sidecar."""
+        exif("-GPSLatitude=10.5", "-GPSLatitudeRef=S",
+             "-GPSLongitude=20.5", "-GPSLongitudeRef=W",
+             self.root + "/small.jpg")
+        self.scan()
+        res = run("apply.py", self.plan_path, "--apply", "--merge-metadata")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        tags = exif_read(self.root + "/keeper.jpg.xmp")
+        self.assertAlmostEqual(float(tags["GPSLatitude"]), -10.5, places=4)
+        self.assertAlmostEqual(float(tags["GPSLongitude"]), -20.5, places=4)
+        self.assertEqual(run("undo.py", self.out + "/journal.jsonl").returncode, 0)
+        self.assertFalse(os.path.exists(self.root + "/keeper.jpg.xmp"))
+
+    def test_undo_refuses_tampered_or_missing_sidecar(self):
+        """undo.py --dry-run validates: a changed/missing sidecar exits nonzero."""
+        self.scan()
+        res = run("apply.py", self.plan_path, "--apply", "--merge-metadata")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        xmp = self.root + "/keeper.jpg.xmp"
+        with open(xmp, "ab") as fh:
+            fh.write(b"tamper")
+        dry = run("undo.py", self.out + "/journal.jsonl", "--dry-run")
+        self.assertNotEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+        self.assertIn("changed since merge", dry.stdout + dry.stderr)
+        self.assertEqual(run("undo.py", self.out + "/journal.jsonl").returncode, 1)
+        self.assertIn("changed since merge",
+                      run("undo.py", self.out + "/journal.jsonl", "--dry-run").stdout)
+        os.unlink(xmp)
+        missing = run("undo.py", self.out + "/journal.jsonl", "--dry-run")
+        self.assertNotEqual(missing.returncode, 0, missing.stdout + missing.stderr)
+        self.assertIn("missing", missing.stdout + missing.stderr)
+
+    def test_undo_reports_missing_exiftool_cleanly(self):
+        """undo of an extended sidecar without exiftool refuses instead of crashing."""
+        self.scan()
+        res = run("apply.py", self.plan_path, "--apply", "--merge-metadata")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        import pathlib
+        journal = pathlib.Path(self.out + "/journal.jsonl").read_text()
+        rec = [json.loads(line) for line in journal.splitlines()
+               if '"xmp-merge"' in line][0]
+        rec["prior_sha"] = "dead"
+        rec["prior_tags"] = {}
+        import hashlib
+        rec["sha_after"] = hashlib.sha256(
+            pathlib.Path(self.root + "/keeper.jpg.xmp").read_bytes()).hexdigest()
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import apply as ap
+            import undo as u
+            old = os.environ.get("PATH", "")
+            os.environ["PATH"] = self.tmp  # no exiftool here
+            try:
+                self.assertIn("exiftool", u.undo_merge(rec, False))
+            finally:
+                os.environ["PATH"] = old
+        finally:
+            sys.path.remove(SCRIPTS)
+            for m in ("apply", "undo"):
+                sys.modules.pop(m, None)
+
+    def test_partial_rerun_merges_from_quarantine(self):
+        """A donor quarantined by a crashed first run still merges on re-run."""
+        self.scan()
+        first = run("apply.py", self.plan_path, "--apply", "--merge-metadata")
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        self.assertTrue(os.path.isfile(self.root + "/keeper.jpg.xmp"))
+        # simulate a crash AFTER the moves but BEFORE the merge journal write:
+        # the merge record is dropped while the loser stays quarantined
+        journal = self.out + "/journal.jsonl"
+        lines = [json.loads(ln) for ln in open(journal).read().splitlines()]
+        dropped = [ln for ln in lines if ln.get("action") != "xmp-merge"]
+        self.assertLess(len(dropped), len(lines))
+        open(journal, "w").write("".join(json.dumps(r) + "\n" for r in dropped))
+        os.unlink(self.root + "/keeper.jpg.xmp")
+        res = run("apply.py", self.plan_path, "--apply", "--merge-metadata")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertIn("[merge]", res.stdout)
+        self.assertTrue(os.path.isfile(self.root + "/keeper.jpg.xmp"))
+        self.assertEqual(run("undo.py", journal).returncode, 0)
+        self.assertFalse(os.path.exists(self.root + "/keeper.jpg.xmp"))
+
+    def test_failed_merge_leaves_no_sidecar(self):
+        """A merge that fails half-way is rolled back: no stray XMP remains."""
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import apply as ap
+            orig = ap.run_merge
+
+            def boom(xmp, gps_donor, dto_value):
+                open(xmp, "wb").write(b"partial")
+                raise RuntimeError("simulated exiftool fail")
+
+            ap.run_merge = boom
+            keeper = os.path.join(self.tmp, "k.jpg")
+            try:
+                ap._apply_merge({"keeper": keeper}, {"date": ("/d", "2001-02-03 04:05:06")},
+                                [("u", "media", "/d", "/q/d", "/q")], __import__("io").StringIO(), {})
+            except RuntimeError:
+                pass
+            else:
+                self.fail("expected RuntimeError")
+            finally:
+                ap.run_merge = orig
+            self.assertFalse(os.path.exists(keeper + ".xmp"))
+        finally:
+            sys.path.remove(SCRIPTS)
+            sys.modules.pop("apply", None)
 
 
 def ex(path, title):
