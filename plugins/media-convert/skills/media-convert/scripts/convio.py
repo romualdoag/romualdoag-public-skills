@@ -61,10 +61,12 @@ def item_state(records):
 
 
 def latest_convert_records(plan_dir):
-    """The last 'convert' record of every item that reached the quality stage (done or rejected), in journal order."""
+    """The last 'convert' record of every item with a terminal status (done, rejected,
+    refused or failed), in journal order. Callers that only want measured items must
+    filter on `verdicts` (refused/failed-before-measure records carry none)."""
     last = {}
     for r in read_journal(plan_dir):
-        if r.get("op") == "convert" and r.get("status") in ("done", "rejected"):
+        if r.get("op") == "convert" and r.get("status") in ("done", "rejected", "refused", "failed"):
             last[r["id"]] = r
     return list(last.values())
 
