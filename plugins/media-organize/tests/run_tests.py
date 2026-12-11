@@ -630,6 +630,88 @@ def utc_name_tests(w):
     return r
 
 
+def apple_tests(w):
+    """O04: an Apple Photos export without its XMP loses the adjusted date; the scan warns."""
+    r = {}
+    lib, dest = f"{w}/applelib", f"{w}/appledest"
+    # same EXIF on both; only one ships the XMP with the adjusted date
+    jpg(f"{lib}/with/IMG_0401.JPG")
+    exif(f"{lib}/with/IMG_0401.JPG", "-DateTimeOriginal=2019:05:05 05:05:05")
+    xmp_sidecar(f"{lib}/with/IMG_0401.xmp", "2019-05-06T07:08:09-03:00")
+    jpg(f"{lib}/without/IMG_0402.JPG")
+    exif(f"{lib}/without/IMG_0402.JPG", "-DateTimeOriginal=2019:05:05 05:05:05")
+    # osxphotos form: name.ext.xmp attaches to that file (distinct dates: no dedup suffix)
+    jpg(f"{lib}/osx/IMG_0403.JPG")
+    exif(f"{lib}/osx/IMG_0403.JPG", "-DateTimeOriginal=2019:05:07 05:05:05")
+    xmp_sidecar(f"{lib}/osx/IMG_0403.JPG.xmp", "2019-05-08T07:08:09-03:00")
+    # uppercase .XMP attaches too
+    jpg(f"{lib}/upper/IMG_0404.JPG")
+    exif(f"{lib}/upper/IMG_0404.JPG", "-DateTimeOriginal=2019:05:09 05:05:05")
+    xmp_sidecar(f"{lib}/upper/IMG_0404.XMP", "2019-05-10T07:08:09-03:00")
+    # remaining APPLE_EXPORT_RE variants without XMP still warn: edited render,
+    # IMG_O name, video (Keys:CreationDate carries its local time)
+    jpg(f"{lib}/erender/IMG_E0405.JPG")
+    exif(f"{lib}/erender/IMG_E0405.JPG", "-DateTimeOriginal=2019:05:11 05:05:05")
+    jpg(f"{lib}/oflag/IMG_O0409.JPG")
+    exif(f"{lib}/oflag/IMG_O0409.JPG", "-DateTimeOriginal=2019:05:13 05:05:05")
+    live_video(f"{lib}/clip/VID_0406.MP4", created="2019:05:12 05:05:05-03:00")
+    # a non-Apple name without XMP never warns
+    jpg(f"{lib}/plain/DSC_0001.JPG")
+    exif(f"{lib}/plain/DSC_0001.JPG", "-DateTimeOriginal=2019:05:14 05:05:05")
+    plan, out = run_scan(lib, dest, f"{w}/appleplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    warns = [ln for ln in out.splitlines() if ln.startswith("WARNING")]
+    r["O04 XMP sidecar wins over EXIF (adjusted date kept)"] = (
+        ops.get("with/IMG_0401.JPG") == "2019/2019-05-06_070809.jpg")
+    r["O04 without XMP the EXIF date is used (adjustment lost)"] = (
+        ops.get("without/IMG_0402.JPG") == "2019/2019-05-05_050505.jpg"
+        and dates["without/IMG_0402.JPG"]["status"] == "ok")
+    r["O04 loss demo: same EXIF, different organised date with/without XMP"] = (
+        ops.get("with/IMG_0401.JPG") != ops.get("without/IMG_0402.JPG"))
+    r["O04 osxphotos name.ext.xmp attaches (adjusted date kept)"] = (
+        ops.get("osx/IMG_0403.JPG") == "2019/2019-05-08_070809.jpg"
+        and dates["osx/IMG_0403.JPG"]["source"].startswith("sidecar XMP"))
+    r["O04 uppercase .XMP attaches (adjusted date kept)"] = (
+        ops.get("upper/IMG_0404.JPG") == "2019/2019-05-10_070809.jpg")
+    r["O04 IMG_E render without XMP warns, EXIF date used"] = (
+        ops.get("erender/IMG_E0405.JPG") == "2019/2019-05-11_050505.jpg")
+    r["O04 IMG_O name without XMP warns, EXIF date used"] = (
+        ops.get("oflag/IMG_O0409.JPG") == "2019/2019-05-13_050505.jpg")
+    r["O04 VID_ video without XMP warns, own clock used"] = (
+        ops.get("clip/VID_0406.MP4") == "2019/2019-05-12_050505.mp4")
+    r["O04 non-Apple name without XMP is organised, never warned"] = (
+        ops.get("plain/DSC_0001.JPG") == "2019/2019-05-14_050505.jpg")
+    r["O04 summary warns about the Apple exports without XMP"] = (
+        "look like Apple Photos exports without an XMP sidecar" in out
+        and "4 file(s)" in out)
+    r["O04 warning carries a count, never a file name"] = (
+        bool([ln for ln in warns if "look like Apple" in ln])
+        and not any(nm in ln for ln in warns
+                    for nm in ("IMG_0401", "IMG_0402", "IMG_0403", "IMG_0404",
+                                "IMG_E0405", "VID_0406", "IMG_O0409", "DSC_0001")))
+    # zero-warning case: every IMG_/VID_ ships its XMP -> no Apple line at all
+    zlib, zdest = f"{w}/appleoklib", f"{w}/appleokdest"
+    jpg(f"{zlib}/IMG_0410.JPG")
+    exif(f"{zlib}/IMG_0410.JPG", "-DateTimeOriginal=2019:05:05 05:05:05")
+    xmp_sidecar(f"{zlib}/IMG_0410.xmp", "2019-05-06T07:08:09-03:00")
+    _, zout = run_scan(zlib, zdest, f"{w}/appleokplan")
+    r["O04 no warning when every Apple export ships its XMP"] = (
+        "look like Apple Photos exports" not in zout)
+    return r
+
+
+def apple_guide_tests():
+    """O04: the re-import guide must stamp EXIF on the organised copy, never the sidecar."""
+    r = {}
+    guide = open(os.path.join(
+        ROOT, "skills", "media-organize", "references", "apple-photos.md")).read()
+    reimport = guide.split("## Re-import caveats")[1].split("## Troubleshooting")[0]
+    r["O04 guide re-import stamps the media copy's EXIF, not FILE.xmp"] = (
+        "EXIF:DateTimeOriginal" in reimport and "FILE.xmp" not in reimport)
+    return r
+
+
 def z_offset_tests(w):
     """O16 (revises O12): OffsetTimeOriginal "Z" = offset +00:00 local (iOS writes it when the local
     zone is UTC+0), never a UTC camera clock to shift with --tz. GPS UTC disagreeing with the camera
@@ -1558,6 +1640,8 @@ def main():
     loops.update(wa_tests(w))
     loops.update(wa_anchor_tests(w))
     loops.update(utc_name_tests(w))
+    loops.update(apple_tests(w))
+    loops.update(apple_guide_tests())
     loops.update(z_offset_tests(w))
     loops.update(ambiguous_takeout_tests(w))
     loops.update(consensus_unit_tests())

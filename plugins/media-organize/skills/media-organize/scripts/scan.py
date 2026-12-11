@@ -136,6 +136,9 @@ def ext_of(p):
 # ---- grouping: one unit = one capture (references/grouping.md) ----------------------
 # The unit builder lives in medialib (shared copy) so media-sensitive follows the same
 # rules (S08): ml.collect / ml.build_units / ml.unit_files.
+# O04: names that look like Apple Photos exports. Camera dumps reuse IMG_/VID_
+# too, so this is only a heuristic for the missing-XMP WARNING (counts, no names).
+APPLE_EXPORT_RE = re.compile(r"^(img_[eo]?\d+|vid_\d+)$", re.I)
 
 
 
@@ -532,6 +535,17 @@ def main():
         lines.append(f"WARNING: {nx_orphan + nx_amb} XMP/AAE sidecar(s) with no media file "
                      f"({nx_orphan} orphan, {nx_amb} ambiguous: naming several captures) - "
                      "attach them by hand, see plan.json \"ignored\"")
+    # O04: Apple Photos exports without their XMP lose the adjusted date (sidecar
+    # wins over EXIF). Names are only a heuristic (cameras reuse IMG_/VID_), so the
+    # line carries a count, never file names. See references/apple-photos.md.
+    n_apple_no_xmp = sum(1 for g in planned
+                         if APPLE_EXPORT_RE.match(ml.base_stem(g["main"]))
+                         and not any(s.lower().endswith(".xmp") for s in g["sidecars"]))
+    if n_apple_no_xmp:
+        lines.append(f"WARNING: {n_apple_no_xmp} file(s) look like Apple Photos exports "
+                     "without an XMP sidecar - user-adjusted dates may be lost "
+                     "(re-export with 'Export IPTC as XMP' or osxphotos with XMP sidecars; "
+                     "see references/apple-photos.md)")
     open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print("\n".join(lines))
     # privacy (F3): only summary.txt is safe to paste elsewhere - the plan path
