@@ -43,7 +43,10 @@ IMG_DIFF = ["crop_5pct", "black_white", "brightness_6pct", "local_edit", "burst_
 # LIMIT: edits at or below the noise floor of legitimate conversions (HEIC/JPEG, resize).
 # Measured and printed with margins, but not counted as WRONG: rejecting them reliably
 # would also reject true duplicates. Documented in references/thresholds.md.
-IMG_LIMIT = ["crop_2pct", "brightness_3pct", "contrast_8pct", "small_local_edit"]
+IMG_LIMIT = ["crop_2pct", "brightness_3pct", "contrast_8pct", "small_local_edit",
+             # D13 review: very low-quality re-encodes of a high-detail picture can exceed the
+             # local-detail veto (safe miss -> related); measured, not counted
+             "heavy_q16", "heavy_q15_pad1", "heavy_q20_plus1px", "heavy_q31"]
 
 
 def expect_img(name):
@@ -102,6 +105,10 @@ def make_images(src, w):
     # burst neighbour: camera moved ~1.5 % between shots (shifted framing, same size)
     ff("burst_next", ["-vf", "crop=iw*0.985:ih*0.985:iw*0.015:ih*0.0,scale=iw/0.985:ih/0.985", "-q:v", "2"])
     ff("rotated_pixels", ["-vf", "transpose=1", "-q:v", "2"])
+    ff("heavy_q16", ["-q:v", "16"])
+    ff("heavy_q15_pad1", ["-vf", "pad=iw+1:ih+1:0:0:white", "-q:v", "15"])
+    ff("heavy_q20_plus1px", ["-vf", "scale=iw+1:ih+1", "-q:v", "20"])
+    ff("heavy_q31", ["-q:v", "31"])
     pre = os.path.join(w, "prerot.jpg")
     run(["-i", src, "-vf", "transpose=2", "-q:v", "2", pre])
     if shutil.which("exiftool"):
@@ -229,6 +236,7 @@ def calibrate_text(work, stats):
         src = ti.receipt(os.path.join(w, "src.png"), W, H, scale)
         ref = ti.derive(src, os.path.join(w, "ref.jpg"), ffargs=("-q:v", "2"))
         v = {}
+        faint_pairs = {}
 
         def dv(name, ext, *vf, ffargs=()):
             v[name] = ti.derive(src, os.path.join(w, f"{name}.{ext}"), *vf, ffargs=ffargs)
@@ -253,6 +261,12 @@ def calibrate_text(work, stats):
         dv("plus1_bilinear_q5", "jpg", f"scale={W + 1}:{H + 1}:flags=bilinear", ffargs=("-q:v", "5"))
         dv("crop1_topleft", "png", "crop=iw-1:ih-1:1:1")
         dv("pad1", "png", "pad=iw+1:ih+1:0:0:white")
+        if scale == 3:   # KNOWN_RISK: faint ink (contrast below ~40 luma levels) - LIMIT
+            for k in (50, 40, 35, 25):
+                fa = ti.receipt_faint(os.path.join(w, f"faint{k}.png"), k, W, H, scale)
+                fb = ti.receipt_faint(os.path.join(w, f"faint{k}_amount.png"), k, W, H, scale,
+                                      amount="$ 1,284.60", total="$ 1,297.50")
+                faint_pairs[f"faint_ink_{k}"] = (fa, fb)
         for field, ch in TXT_FIELDS.items():
             p = ti.receipt(os.path.join(w, f"src_{field}.png"), W, H, scale, **ch)
             v[f"{field}_q5"] = ti.derive(p, os.path.join(w, f"{field}_q5.jpg"), ffargs=("-q:v", "5"))
@@ -266,6 +280,8 @@ def calibrate_text(work, stats):
               f"{'local':>7s} {'size':>9s} {'native':>9s} verdict")
         for name, path in v.items():
             measure_img(ref, rd, rh, name, path, expect_txt(name, scale), stats, kind=f"txt{scale}")
+        for name, (fa, fb) in faint_pairs.items():
+            measure_img(fa, dims(fa), sl.image_hashes(fa), name, fb, "limit", stats, kind=f"txt{scale}")
 
 
 # ------------------------------------------------------------------ videos

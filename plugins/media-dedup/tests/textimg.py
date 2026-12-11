@@ -126,6 +126,17 @@ def receipt(path, w=600, h=900, scale=3, *extra_vf, ffargs=(), **changes):
     return write(path, receipt_lines(f), w, h, scale, *extra_vf, ffargs=ffargs)
 
 
+def receipt_faint(path, contrast, w=600, h=900, scale=3, **changes):
+    """The receipt with ALL text in one grey `contrast` luma levels below the background (faint
+    secondary/disabled UI text, watermarks, light timestamps) - the KNOWN_RISK of the local-detail
+    veto (references/thresholds.md)."""
+    f = dict(RECEIPT_FIELDS)
+    f.update(changes)
+    ink = 250 - contrast
+    lines = [(t, (ink, ink, ink) if c else None) for t, c in receipt_lines(f)]
+    return write(path, lines, w, h, scale)
+
+
 def derive(src, dst, *vf, ffargs=()):
     """Re-save an existing picture (resize, crop, pad, re-encode)."""
     cmd = ["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", src]

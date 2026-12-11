@@ -404,6 +404,10 @@ def image_pair(A, B):
         if c and c["same"]:
             return "same", (f"pHash {d}, tiles max {c['max_tile']} mean {c['mean']} bias {c['bias']} "
                             f"@ {c['size']}, local detail {c['local']} @ {c['local_size']}")
+        if c and c["local_veto"] and c["local"] is None:
+            # never measured (P8): the native-size decode failed - not proven the same
+            return "related", (f"looks alike at {c['size']} (tiles max {c['max_tile']}) but local detail "
+                               f"not verified (decode at native size failed; local detail n/a) - review")
         if c and c["local_veto"]:
             return "related", (f"looks alike at {c['size']} (tiles max {c['max_tile']}) but local detail "
                                f"differs at {c['local_size'] or 'native size'} (block {c['local']} > "

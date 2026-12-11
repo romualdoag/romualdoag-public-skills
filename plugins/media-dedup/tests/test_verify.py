@@ -143,6 +143,41 @@ class TextDocuments(Tmp):
             self.assertTrue(c["same"], (name, c))
             self.assertLessEqual(c.get("local") or 0.0, 1.5, (name, c))   # LOCAL_MAX 3: margin x2
 
+    def test_faint_text_known_risk(self):
+        """KNOWN_RISK (references/thresholds.md, Local detail LIMIT): the veto tolerance is an
+        absolute 32 luma levels, so two receipts with different amounts printed in FAINT ink
+        (25 levels below the background) still pass as same. This pins the CURRENT behaviour
+        so a change shows up here; it is not a statement that it is desirable. Normal ink
+        (100 levels) is rejected."""
+        for contrast, expect_same in ((100, False), (25, True)):
+            a = self.ti.receipt_faint(self.p(f"faint{contrast}.png"), contrast)
+            b = self.ti.receipt_faint(self.p(f"faint{contrast}_amount.png"), contrast,
+                                      amount="$ 1,284.60", total="$ 1,297.50")
+            c = sl.compare_frames(a, b, (600, 900), (600, 900))
+            self.assertEqual(c["same"], expect_same, (contrast, c))
+
+    def test_decode_failure_is_reported_as_not_verified(self):
+        """P8: when the native-size decode fails the pair is related and the evidence says the
+        local detail was NOT measured (n/a) - never a measured difference like 'block None > 3'."""
+        b = self.ti.derive(self.src, self.p("same_q5.jpg"), ffargs=("-q:v", "5"))
+        units = []
+        for p in (self.src, b):
+            u = {"path": p, "w": 600, "h": 900, "pixels": 600 * 900, "kind": "image", "transcoded": False,
+                 "make": "", "dto": "", "subsec": ""}
+            h = sl.image_hashes(p)
+            u["feat"] = {"img": list(h)}
+            units.append(u)
+        orig = sl.local_detail
+        try:
+            sl.local_detail = lambda *a, **k: None        # what a failed native-size decode returns
+            verdict, why = scan.image_pair(*units)
+        finally:
+            sl.local_detail = orig
+        self.assertEqual(verdict, "related", why)
+        self.assertNotIn("None", why)
+        self.assertIn("not verified", why)
+        self.assertIn("n/a", why)
+
     def test_envelope_ignores_one_pixel_shift_but_not_new_ink(self):
         w, h = 40, 40
         a = bytearray([240] * (w * h))

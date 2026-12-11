@@ -152,7 +152,7 @@ print), scale 1 = 7-px glyphs.
 
 | set | variants | local detail | ratio to 3 |
 |---|---|---|---|
-| SAME photos (mandelbrot, testsrc2, gradients) | q12, half, 480 px, PNG, 4:2:0, HEIC, EXIF-rotated | worst 0.84 (q12) | x0.28 |
+| SAME photos, **D02 set only** (mandelbrot, testsrc2, gradients) | q12, half, 480 px, PNG, 4:2:0, HEIC, EXIF-rotated | worst 0.84 (q12) | x0.28 |
 | SAME text, scale 1-3 | q12, 4:2:0, half, 0.66x + q6, +1 px, -1 px, +1 px width + q4, +1 px lanczos, 1-px pad, `sips` +1 px | worst 0.61 (q12, scale 1); every +-1 px variant 0.00 | x0.20 |
 | SAME text, extra (LIMIT below) | q20 (very low quality), bilinear +1 px + q5 | worst 1.88 (q20, scale 3), 0.50 | x0.63 |
 | DIFF text, scale 3 | amount, date, ID, fee (9->8, 9->6), card digit; at full size (q5) and +1 px | weakest 37.67 (fee 9->8, +1 px) | x12.6 |
@@ -168,6 +168,23 @@ LIMIT (measured, not counted):
 - **Scale 1 (7-px glyphs, 1-px strokes):** changed digits rejected 7/12 at full size / +1 px
   (closest 4.00, x1.33); fee 9->8 / 9->6 pass (the changed font pixels touch unchanged ink);
   0/6 at half size. Text this small is below what a 1-px alignment tolerance can separate.
+- **KNOWN_RISK - faint text (unsafe direction, not a regression: the 512-px check let these
+  through before D13 too).** The tolerance is an absolute 32 luma levels, so a difference in
+  ink that is only slightly darker than the background is not seen. Two receipts with
+  different amounts, all text drawn N levels below the background (scale 3): N = 100 -> 38.47,
+  50 -> 9.56, 40 -> 3.78 (rejected); **35 -> 0.89 and 25 -> 0.00 pass as same**. Grey secondary
+  or disabled UI text, watermarks and light timestamps fall in this range. Differences only in
+  **colour** (same luma) are not checked at all (luma only). Pinned as
+  `test_verify.TextDocuments.test_faint_text_known_risk`; the tolerance is NOT lowered, because
+  that would turn more heavy re-encodes of detailed photos into misses (next item).
+- **Very low-quality re-encodes of a high-detail photo (safe direction: related, never moved).**
+  "No new miss on re-encode" holds for the D02 set (q12 and better). On the mandelbrot source
+  (1600x1200, vs a q2 copy): q16 1.02, q15 + 1-px pad 2.06, q20 + 1 px 2.62 pass; **q31 4.38 is
+  related**. The reviewer's run (mandelbrot 1200x900 / 2000x1500): q16 2.00, q15 + 1-px pad 2.52
+  same; **q20 + 1 px 3.86 and q31 4.42 related**; this branch reproduced q20 + 1 px 3.84 / 3.39
+  and q31 3.56 / 3.80 (all related). testsrc2 stays <= 1.62 and the gradient 0.00 at the same
+  settings. Mechanism: high-frequency detail + heavy quantisation, the same as the open "real
+  photos" risk below. Rows `heavy_*` in `calibrate.py` (LIMIT).
 - **Pre-existing tile/bias misses on text re-saves** (not caused by this rule): a top-left 1-px
   crop shifts the 8x8 tiles (max tile 15.7-24.6), q20 and HEIC of 7-px text shift a tile's tone
   (bias 3.06 / 3.31), bilinear +1 px + q5 of 14-px text reaches max tile 11.26. Their local
@@ -186,8 +203,18 @@ are an open risk for a new false "related" (a safe miss); the audit re-run on th
 **Cost.** One extra native-size decode of both files and a pure-Python pass over every pixel:
 about 0.4 s for a 600x900 pair and 4-7 s for a 12 MP pair (about 140 MB extra memory). It runs
 for every image pair that passes the tiles - inside a cluster of k near-identical copies that
-is k(k-1)/2 pairs (clique grouping), so the cost is (veto per pair) x k(k-1)/2 per cluster
-(see issue #41).
+is k(k-1)/2 pairs (clique grouping), so the cost is (veto per pair) x k(k-1)/2 per cluster -
+**quadratic in the cluster size**. Measured (600x900 text, all same): 4 copies 2.3 s, 8 copies
+10.6 s, 12 copies 26.2 s (about 0.38 s per pair); one 12 MP pair 5.2 s, 24 MP (capped at 16 MP)
+7.2 s. The burst guard needs camera Make + capture date on both files, so screenshots and
+documents always reach the veto. Tracked in issue #41 (bounds that keep correctness: memoised
+native decode/envelopes per file and size, early exit once one block exceeds the limit,
+persistent pair-verdict cache; any cap must send the overflow to related, never to same).
+
+A file that cannot be decoded at its own size is reported as "local detail not verified ...
+n/a" (related), never as a measured difference. Edge effects: besides the 2-px border, up to
+3 px at the right/bottom edge that do not fill a 4-px half-block are not measured, and pictures
+under 12 px on a side return 0 (negligible).
 
 ## Grouping (card D13)
 
