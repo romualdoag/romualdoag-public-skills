@@ -63,6 +63,15 @@ SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseven
              "_duplicados", "_revisar"}
 IMAGE_EXT = ml.MEDIA_EXT - ml.VIDEO_EXT
 
+# Live-partner pairing guard (card D16; organize E1a/E1c, convert N4b): a same-stem
+# video is the still's motion part only with positive evidence - an equal Apple
+# ContentIdentifier on both sides, or (neither side carries one and) a short known
+# duration (<= LIVE_MAX_S) with exactly one still and one video sharing the stem.
+# Anything else (long or unknown duration, several stills or videos on the stem,
+# a one-sided or mismatched ID) stays a unit of its own: ambiguity attaches
+# nothing (P4), so an unrelated video is never quarantined with a still (A01).
+LIVE_MAX_S = 4.5  # s, Takeout Live/motion part ceiling (same evidence convert N4b uses)
+
 
 # ------------------------------------------------------------------ args / walk
 def parse_args(argv):
@@ -178,8 +187,62 @@ def ext(p):
     return os.path.splitext(p)[1].lower().lstrip(".")
 
 
+def _sidecar_names(known, low, b, st):
+    """On-disk sidecar basenames for stem `st` / file `b`, in candidate order.
+
+    Exact match first, else a case-insensitive (NFC) hit for mixed-case
+    extensions (e.g. `.Xmp`); each call returns each file at most once, never
+    attaching the same file twice within one call. Cross-unit ownership is
+    enforced by the callers: build_units claims a name only for the first main
+    carrying it, guard_live_units passes a stem no on-disk file can equal so
+    the split video gets only its file-level names ({video}.xmp/{video}.XMP +
+    its Takeout JSON), never the still's stem-level edits. `known` holds exact
+    on-disk names (a set or dict), `low` maps nfc(name).lower() -> exact
+    on-disk name. Callers needing "claimed once across MANY mains"
+    (build_units' per-stem loop) must ALSO dedupe the call results against
+    each other: _sidecar_names alone cannot see the other call. Rationale: on
+    case-sensitive filesystems two DIFFERENT mains can legitimately request
+    the same lowercase key (M2: photo.JPG + PHOTO.jpg -> PHOTO.xmp); without
+    the caller's claimed-set the second call re-attaches it and the file ends
+    up owned twice.
+    """
+    out, seen = [], set()
+    for c in (f"{b}.xmp", f"{b}.XMP", f"{st}.xmp", f"{st}.XMP",
+              f"{st}.aae", f"{st}.AAE"):
+        name = c if c in known else None
+        if name is None:
+            cand = low.get(ml.nfc(c).lower())
+            # Lowercase fallback only when CAND is this file's name modulo
+            # ASCII case (same length: M.jpg -> M.Xmp). A longer foreign
+            # sidecar (M2: photo.JPG vs PHOTO.jpg.xmp) also lowercases equal
+            # but is never claimed here; it resolves through its own owner's
+            # exact candidate instead. Stem candidates keep the plain fallback
+            # (their name cannot contain another file's basename + ".xmp").
+            if cand is None:
+                continue
+            if c.startswith(b + "."):
+                # Per-file fallback only for a case-variant of THIS file's own
+                # sidecar: drop the trailing ".xmp" (4 chars, either case) and
+                # require it to equal THIS basename modulo case.
+                # M.jpg -> M.Xmp passes ("m.jpg" == "m.jpg"); a foreign file
+                # (M2: photo.JPG vs PHOTO.jpg.xmp) fails ("photo.jpg" !=
+                # "photo.jpg" with the other file's ".jpg" still inside).
+                if ml.nfc(cand[:-4]).lower() != ml.nfc(b).lower():
+                    continue
+            name = cand
+        if name in seen:
+            continue
+        seen.add(name)
+        out.append(name)
+    return out
+
+
 def build_units(files):
-    """A unit = main media + its sidecars (+ Live Photo video with the same stem)."""
+    """A unit = main media + its sidecars (+ the same-stem video candidate).
+
+    Every same-stem video starts attached to the first still; guard_live_units
+    (once durations and ContentIdentifiers are known) splits the ones that are
+    not Live motion parts back into units of their own."""
     by_dir = defaultdict(list)
     for root, p, size, mtime in files:
         by_dir[os.path.dirname(p)].append((root, p, size, mtime))
@@ -187,7 +250,14 @@ def build_units(files):
     for d, items in by_dir.items():
         names = [os.path.basename(p) for _, p, _, _ in items]
         media = [it for it in items if ext(it[1]) in ml.MEDIA_EXT]
-        side = {os.path.basename(p): p for _, p, _, _ in items if ext(p) in ml.SIDECAR_EXT}
+        side = {os.path.basename(p): p for _, p, _, _ in items
+                if ext(p) in ml.SIDECAR_EXT or ml.nfc(os.path.basename(p)).lower().endswith(".xmp")}
+        side_low = {ml.nfc(c).lower(): c for c in side}
+        # A per-file XMP (PHOTO.jpg.xmp, STILL.mp4.xmp) describes its own
+        # file's rendering, never the stem: only its owner may claim it, via
+        # its exact {b}.xmp candidate. Foreign same-stem files can never take
+        # it through the lowercase fallback (M2: photo.JPG -/-> PHOTO.jpg.xmp);
+        # enforced in _sidecar_names + the claimed-set below.
         by_stem = defaultdict(list)
         for it in media:
             by_stem[ml.nfc(os.path.splitext(os.path.basename(it[1]))[0]).lower()].append(it)
@@ -196,12 +266,18 @@ def build_units(files):
             vids = [i for i in its if ext(i[1]) in ml.VIDEO_EXT]
             live = bool(imgs and vids)
             mains = imgs if live else its  # Live Photo: the still represents the pair
+            claimed = set()  # sidecar file: owned at most once per stem (H1/M1/M2)
             for it in mains:
                 root, p, size, mtime = it
                 b = os.path.basename(p)
                 st = os.path.splitext(b)[0]
-                sc = [side[c] for c in (f"{st}.xmp", f"{b}.xmp", f"{st}.XMP", f"{b}.XMP",
-                                        f"{st}.aae", f"{st}.AAE") if c in side]
+                sc = []
+                for n in _sidecar_names(side, side_low, b, st):
+                    nl = ml.nfc(n).lower()
+                    if nl in claimed:
+                        continue  # another main already owns this exact file
+                    claimed.add(nl)
+                    sc.append(side[n])
                 tj = ml.takeout_json_for(p, names)
                 if tj:
                     sc.append(os.path.join(d, tj))
@@ -210,6 +286,134 @@ def build_units(files):
                               "kind": "video" if ext(p) in ml.VIDEO_EXT else "image",
                               "sidecars": sc, "live": extra})
     return units
+
+
+def live_cid(m):
+    """Apple ContentIdentifier of an exiftool row, or None."""
+    v = ml.tag(m, "ContentIdentifier", "MediaGroupUUID")
+    return str(v) if v not in (None, "") else None
+
+
+def live_video_duration(m, path):
+    """Known video duration (s) for the Live guard, 0.0 when unknown."""
+    d = media_duration(m)
+    if not d and ext(path) in ml.VIDEO_EXT:
+        d = ffprobe_duration(path)
+    return d or 0.0
+
+
+def should_attach_live(n_imgs, n_vids, still_cid, video_cid, video_dur):
+    """True only for a unique still+video pair with Live evidence: an equal Apple
+    ContentIdentifier on both sides, or (neither side carries one and) a short known
+    duration (<= LIVE_MAX_S). Anything else is ambiguous and attaches nothing."""
+    if n_imgs != 1 or n_vids != 1:
+        return False
+    if still_cid or video_cid:
+        return bool(still_cid and video_cid and still_cid == video_cid)
+    return bool(video_dur) and video_dur <= LIVE_MAX_S
+
+
+def guard_live_units(units, meta, walked=None):
+    """Split same-stem videos that are not Live motion parts into units of their own.
+
+    build_units attaches every same-stem video to the first still before metadata is
+    known. Here durations and ContentIdentifiers are known, so each candidate is
+    re-checked with should_attach_live (duration + uniqueness, organize E1a/E1c):
+    a rejected video becomes a unit of its own carrying only its file-level
+    sidecars ({video}.xmp/{video}.XMP + its own Takeout JSON) - the still keeps
+    its stem-level edits ({still}.xmp/{still}.aae) either way (P4), so a
+    quarantined duplicate can never drag the keeper's adjustments with it. An
+    attached video goes through os.stat first: one that vanished mid-scan -
+    attached or not - fails loudly. `walked` is the set of files the walk saw
+    (defaults to every media/sidecar path already on the units); a vanished
+    file is silent only when the walk itself skipped it (min_age, placeholder),
+    so per-folder listdir can never smuggle back an out-of-set file. Exists
+    checks run BEFORE the duration/CID verdict so a vanished video can never
+    pass as attached (or be judged on a stale row). Returns the number of splits.
+
+    NOTE on `walked=None` (unit tests): the default derives the set from the
+    units, so a per-file sidecar build_units already placed on a unit counts
+    as walked. Videos never own sidecars at build time, so the guard's
+    per-video hit uses the same rule production does: only in-walk files.
+    """
+    groups = defaultdict(list)
+    for i, u in enumerate(units):
+        groups[(os.path.dirname(u["path"]),
+                ml.nfc(os.path.splitext(os.path.basename(u["path"]))[0]).lower())].append(i)
+    dir_names = {}
+    dir_lows = {}
+    splits = 0
+    newcomers = []
+    for u in units:
+        if not u["live"]:
+            continue
+        key = (os.path.dirname(u["path"]),
+               ml.nfc(os.path.splitext(os.path.basename(u["path"]))[0]).lower())
+        members = groups[key]
+        n_imgs = sum(1 for i in members if units[i]["kind"] == "image")
+        attached = list(u["live"])
+        n_vids = len(attached) + sum(1 for i in members if units[i]["kind"] == "video")
+        still_cid = live_cid(meta.get(os.path.abspath(u["path"]), {}))
+        if walked is None:
+            walked = set()
+            for x in units:
+                walked.add(os.path.abspath(x["path"]))
+                walked.update(os.path.abspath(p) for p in x["sidecars"])
+                walked.update(os.path.abspath(p) for p in x["live"])
+        keep = []
+        for v in attached:
+            try:
+                st_v = os.stat(v)  # before the verdict: never attach a ghost (M5b)
+            except OSError:
+                if os.path.abspath(v) in walked:
+                    raise FileNotFoundError(
+                        f"live guard: video vanished mid-scan: {v} (re-run scan.py)")
+                # The walk itself skipped it (placeholder/min_age): drop quietly.
+                continue
+            vm = meta.get(os.path.abspath(v), {})
+            if should_attach_live(n_imgs, n_vids, still_cid, live_cid(vm),
+                                  live_video_duration(vm, v)):
+                keep.append(v)
+                continue
+            d = os.path.dirname(v)
+            if d not in dir_names:
+                try:
+                    listing = os.listdir(d)
+                except OSError:
+                    listing = []
+                dir_names[d] = set(listing)
+                dir_lows[d] = {ml.nfc(c).lower(): c for c in listing}
+            names, low = dir_names[d], dir_lows[d]
+            b = os.path.basename(v)
+            b_low = ml.nfc(b).lower()
+            # The split video's own sidecars: {video}.xmp (+ case variants) and
+            # its Takeout JSON. Matched directly (exact, else the lowercase
+            # hit only when it is THIS file's name modulo case, exactly like
+            # _sidecar_names' per-file branch), never through stem candidates:
+            # stem-level names ({still}.xmp/.aae) stay with the still either
+            # way (H1/P4). Only in-walk files pass (M6).
+            sc = []
+            hit = b + ".xmp" if b + ".xmp" in names else None
+            if hit is None:
+                cand = low.get(b_low + ".xmp")
+                if cand is not None and ml.nfc(cand[:-4]).lower() == b_low:
+                    hit = cand
+            if hit is not None and os.path.abspath(os.path.join(d, hit)) in walked:
+                sc.append(os.path.join(d, hit))
+            tj = ml.takeout_json_for(v, names)
+            if tj is not None and os.path.abspath(os.path.join(d, tj)) not in walked:
+                tj = None  # same walked-set rule as above (M6)
+            if tj:
+                sc.append(os.path.join(d, tj))
+            newcomers.append({"root": u["root"], "path": v, "size": st_v.st_size,
+                              "mtime": st_v.st_mtime, "kind": "video",
+                              "sidecars": sc, "live": []})
+            splits += 1
+        u["live"] = keep
+    for u in newcomers:
+        describe(u, meta)
+        units.append(u)
+    return splits
 
 
 # ------------------------------------------------------------------ cache
@@ -673,9 +877,16 @@ def main():
     units = build_units(files)
     units.sort(key=pathkey)  # no dependence on walk order
     print(f"{len(files)} files, {len(units)} media units; reading metadata ...", file=sys.stderr)
-    meta = ml.exiftool_json([u["path"] for u in units])
+    live_paths = list(dict.fromkeys(p for u in units for p in u["live"]))
+    meta = ml.exiftool_json([u["path"] for u in units] + live_paths)
     for u in units:
         describe(u, meta)
+    n_split = guard_live_units(units, meta, walked={os.path.abspath(f[1]) for f in files})
+    if n_split:
+        print(f"live guard: {n_split} same-stem video(s) are not motion parts "
+              f"(> {LIVE_MAX_S:g} s, unknown duration, ambiguous stem or Live ID) - "
+              f"units of their own", file=sys.stderr)
+        units.sort(key=pathkey)  # newcomers appended unsorted
     idx = {u["path"]: i for i, u in enumerate(units)}
 
     # ---- exact: byte-identical classes (SHA-256 equality is transitive, so union-find is exact here)

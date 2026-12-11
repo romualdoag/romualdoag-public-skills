@@ -108,7 +108,7 @@ def tree(root):
 
 # ------------------------------------------------------------------ Part 1: existing unit tests
 def part1():
-    for mod in ("test_keeper.py", "test_verify.py", "test_apply.py", "test_grouping.py", "test_d06_loops.py"):
+    for mod in ("test_keeper.py", "test_verify.py", "test_apply.py", "test_grouping.py", "test_d06_loops.py", "test_live_guard.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
         check(r.returncode == 0, f"{mod} failed:\n" + "\n".join(tail))
@@ -301,6 +301,46 @@ def build(lib, ref):
     else:
         skip("Live Photo pair", "this ffmpeg has no libx264 encoder")
 
+    # ---- D16 Live-partner guard: duration + uniqueness (+ Live ID) -------------------------
+    # Same-stem videos that are not motion parts must stay units of their own:
+    # a 10 s video never attaches, a 3 s one does, two stills + one video attach
+    # to neither, and a one-sided ContentIdentifier never pairs. Exact copies give
+    # every still a duplicate group so extra_checks can read its live list.
+    d = folder("live_guard")
+    if "libx264" in enc:
+        lsrc = "testsrc2=size=320x240:rate=15"
+        photo(d + "/LG_LONG.jpg", 21)
+        video(d + "/LG_LONG.mp4", src=lsrc, audio="anullsrc=r=44100:cl=mono", seconds=10)
+        shutil.copy2(d + "/LG_LONG.jpg", d + "/LG_LONG_COPY.jpg")
+        photo(d + "/LG_SHORT.jpg", 22)
+        video(d + "/LG_SHORT.mp4", src=lsrc, seconds=3)
+        shutil.copy2(d + "/LG_SHORT.jpg", d + "/LG_SHORT_COPY.jpg")
+        photo(d + "/LG_AMBIG.JPG", 23)
+        photo(d + "/LG_AMBIG.jpeg", 24)
+        video(d + "/LG_AMBIG.mp4", src=lsrc, audio=OTHER, seconds=3)
+        shutil.copy2(d + "/LG_AMBIG.JPG", d + "/LG_AMBIG_COPY.jpg")
+        shutil.copy2(d + "/LG_AMBIG.jpeg", d + "/LG_AMBIG_C2.jpg")
+        photo(d + "/LG_CID.jpg", 25)
+        video(d + "/LG_CID.mp4", src=lsrc, audio="anullsrc=r=44100:cl=mono", seconds=3)
+        exif("-QuickTime:ContentIdentifier=LG-ONLY-VIDEO-SIDE", d + "/LG_CID.mp4")
+        shutil.copy2(d + "/LG_CID.jpg", d + "/LG_CID_COPY.jpg")
+        # Sidecars of a rejected video: the still keeps its stem-level edits
+        # (LG_LONG.xmp/.aae, H1/P4); the split video unit carries only its own
+        # file-level sidecars ({video}.xmp + its Takeout JSON).
+        with open(d + "/LG_LONG.xmp", "w") as f:
+            f.write("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")
+        with open(d + "/LG_LONG.aae", "w") as f:
+            f.write("aae placeholder")
+        with open(d + "/LG_LONG.jpg.xmp", "w") as f:
+            f.write("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")
+        with open(d + "/LG_LONG.mp4.xmp", "w") as f:
+            f.write("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")
+        with open(d + "/LG_LONG.mp4.supplemental-metadata.json", "w") as f:
+            json.dump({"photoTakenTime": {"timestamp": "1600000000"}}, f)
+        shutil.copy2(d + "/LG_LONG.mp4", d + "/LG_LONG_COPY.mp4")
+    else:
+        skip("D16 Live-partner guard", "this ffmpeg has no libx264 encoder")
+
     # ---- reference folder: master lives in ref/, its copy in lib/ ----------------------------
     d = folder("refcase")
     photo(ref + "/master.jpg", 16)
@@ -485,6 +525,51 @@ def extra_checks(tmp, lib, ref, plan, cases):
     check(len(exact) >= 1 and any(m["path"].endswith("orig_copy.jpg") for g in exact for m in g["members"]),
           "exact copy should be tier exact")
     check(all(m["reason"] for g in plan["groups"] for m in g["members"]), "a member has no keeper reason")
+    # D16 Live-partner guard: duration + uniqueness (+ Live ID). Every guard still has
+    # an exact copy, so it is a group member (live list visible); an attached video is
+    # no unit (absent from plan files), a rejected one is (present).
+    lg = lib + "/live_guard"
+    # M4: the stills always exist (photo() needs no encoder), so their absence
+    # is a failure, not a skip. Video assertions stay encoder-gated: without
+    # libx264 the videos were never created (fixture section skips them).
+    check((lg + "/LG_LONG.jpg") in plan["files"],
+          "D16: guard still LG_LONG.jpg must be a unit (fixture always created)")
+    check((lg + "/LG_SHORT.jpg") in plan["files"],
+          "D16: guard still LG_SHORT.jpg must be a unit (fixture always created)")
+    if (lg + "/LG_LONG.jpg") in plan["files"] and (lg + "/LG_CID.mp4") in plan["files"]:
+        live_of = lambda p: (by_path.get(p) or {}).get("live")
+        check(lg + "/LG_LONG.mp4" in plan["files"],
+              "D16: 10 s same-stem video must be a unit of its own (not a Live partner)")
+        check(live_of(lg + "/LG_LONG.jpg") == [],
+              "D16: still must not attach a 10 s same-stem video")
+        check(live_of(lg + "/LG_SHORT.jpg") == [lg + "/LG_SHORT.mp4"],
+              "D16: 3 s same-stem video must attach to its still")
+        check(lg + "/LG_SHORT.mp4" not in plan["files"],
+              "D16: attached motion part must not be a unit of its own")
+        check(lg + "/LG_AMBIG.mp4" in plan["files"],
+              "D16: video with two same-stem stills must be a unit of its own")
+        check(live_of(lg + "/LG_AMBIG.JPG") == [] and live_of(lg + "/LG_AMBIG.jpeg") == [],
+              "D16: two same-stem stills must attach the video to neither")
+        check(lg + "/LG_CID.mp4" in plan["files"],
+              "D16: short video with a one-sided Live ID must be a unit of its own")
+        check(live_of(lg + "/LG_CID.jpg") == [],
+              "D16: still must not pair with a video whose Live ID it does not share")
+        # D16 split sidecars: the still keeps its stem-level edits, the split
+        # video carries only its file-level sidecars - never owned twice.
+        g_vid = [g for g in plan["groups"]
+                 if {m["path"] for m in g["members"]} >= {lg + "/LG_LONG.mp4", lg + "/LG_LONG_COPY.mp4"}]
+        check(len(g_vid) == 1, "D16: the split 10 s video and its copy must group together")
+        if g_vid:
+            m_orig = [m for m in g_vid[0]["members"] if m["path"] == lg + "/LG_LONG.mp4"][0]
+            check(sorted(os.path.basename(p) for p in m_orig["sidecars"]) ==
+                  ["LG_LONG.mp4.supplemental-metadata.json", "LG_LONG.mp4.xmp"],
+                  "D16: rejected video must own only its file-level sidecars, got %r" % (m_orig["sidecars"],))
+            m_copy = [m for m in g_vid[0]["members"] if m["path"] == lg + "/LG_LONG_COPY.mp4"][0]
+            check(m_copy["sidecars"] == [],
+                  "D16: the video copy must not own the other video's sidecars")
+            still_sc = sorted(os.path.basename(p) for p in by_path[lg + "/LG_LONG.jpg"]["sidecars"])
+            check(still_sc == ["LG_LONG.aae", "LG_LONG.jpg.xmp", "LG_LONG.xmp"],
+                  "D16: still must keep its own edits after the split, got %r" % (still_sc,))
 
 
 REPEAT_N = 5
