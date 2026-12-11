@@ -82,6 +82,19 @@ probe_heic() {
 }
 export -f probe_heic
 
+# ---- ffmpeg >= 4.3 for media-sensitive (export_review_frame needs force_divisible_by) ----
+# Prints nothing; exit 0 when the ffmpeg on PATH reports major.minor >= 4.3.
+probe_ffmpeg_min() {
+  command -v ffmpeg >/dev/null 2>&1 || return 1
+  v="$(ffmpeg -version 2>/dev/null | head -n1)" || return 1
+  case "$v" in "ffmpeg version "*) ;; *) return 1 ;; esac
+  v="${v#ffmpeg version }"
+  major="${v%%.*}"; rest="${v#*.}"; minor="${rest%%[^0-9]*}"
+  case "$major$minor" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$major" -gt 4 ] || { [ "$major" -eq 4 ] && [ "$minor" -ge 3 ]; }
+}
+export -f probe_ffmpeg_min
+
 # ---- onnxruntime / numpy for media-sensitive (a pip package: must live in the skill's own venv) ----
 # Wheel range of onnxruntime, hardcoded so the doctor needs no network. Checked 2026-12-09 against
 # https://pypi.org/pypi/onnxruntime/json : release 1.32.0 declares Python 3.11-3.14 (requires_python >=3.11);
