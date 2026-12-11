@@ -979,7 +979,7 @@ EDIT_TOL = 2   # s, edited render/copy vs original (renders keep the capture tim
 EDITED_COPY_RE = re.compile(r"^(?P<core>.+?)-(?:edited|editado|editada)(?P<n>\s*\(\d+\))?$", re.I)
 APPLE_EDIT_RE = re.compile(r"^img_e(\d+)$", re.I)
 
-TAKEOUT_PART_RE = re.compile(r"^takeout(?:\s*\(\d+\)|-\d+)?$", re.I)
+TAKEOUT_PART_RE = re.compile(r"^takeout(?:\s*\(\d+\)|-\d+|\s+\d{1,3})?$", re.I)
 
 
 def album_key(dirpath, roots):
@@ -989,9 +989,13 @@ def album_key(dirpath, roots):
     `parts/Takeout` + `parts/Takeout (1)` share `('parts', ('google fotos', 'album'))`
     but two different exports (`accA/Takeout` vs `accB/Takeout`) never match, even
     with Google's default album names. Only real Takeout root names match
-    (`Takeout`, `Takeout (n)`, `Takeout-n`): a library that merely lives under e.g.
+    (`Takeout`, `Takeout (n)`, `Takeout-n`, `Takeout N` with N = 1-3 digits as
+    macOS Archive Utility writes `Takeout 2`, `Takeout 3`; a 4-digit `Takeout 2019`
+    is a user folder, never a part): a library that merely lives under e.g.
     `.../takeout_backup/...` is not a Takeout tree, and folders above the scan root
-    never count. None outside a Takeout tree: only Takeout parts ever match across
+    never count. The `Takeout*` folder itself (no service child below it) is not
+    a part either: only folders below it (service/album) ever match across
+    folders. None outside a Takeout tree: only Takeout parts ever match across
     folders."""
     d = os.path.abspath(dirpath)
     for r in roots:
@@ -1001,6 +1005,8 @@ def album_key(dirpath, roots):
         below = os.path.relpath(d, r).split(os.sep)
         for i, comp in enumerate(below):
             if TAKEOUT_PART_RE.match(nfc(comp)):
+                if i + 1 >= len(below):
+                    return None
                 export = os.path.join(r, *below[:i]) if i else r
                 return (nfc(export).lower(),
                         tuple(nfc(c).lower() for c in below[i + 1:]))

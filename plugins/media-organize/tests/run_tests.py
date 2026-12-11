@@ -1503,6 +1503,61 @@ def takeout_parts_tests(w):
     return r
 
 
+def o17_takeout_n_tests(w):
+    """O17: macOS Archive Utility parts `Takeout 2` / `Takeout 3` match by album path;
+    `Takeout 2019` (user folder) and a `Takeout*` folder itself (no service child)
+    never match (P4, both directions)."""
+    r = {}
+    lib, dest = f"{w}/o17lib", f"{w}/o17dest"
+    A = f"{lib}/parts/Takeout 2/Google Fotos/AlbumN"
+    B = f"{lib}/parts/Takeout 3/Google Fotos/AlbumN"
+    for d in (A, B):
+        os.makedirs(d, exist_ok=True)
+    # media in Takeout 2, its Takeout json in the sibling Takeout 3 (wall clock as UTC)
+    jpg(f"{A}/IMG_N.jpg")
+    exif(f"{A}/IMG_N.jpg", "-DateTimeOriginal=2020:01:02 03:04:05")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-01-02 03:04:05")}},
+              open(f"{B}/IMG_N.jpg.json", "w"))
+    # user folder Takeout 2019: same album name, must never match the real part
+    U = f"{lib}/parts/Takeout 2019/Google Fotos/AlbumN"
+    os.makedirs(U, exist_ok=True)
+    jpg(f"{U}/IMG_U.jpg")
+    exif(f"{U}/IMG_U.jpg", "-DateTimeOriginal=2021:02:03 04:05:06")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2021-02-03 04:05:06")}},
+              open(f"{A}/IMG_U.jpg.json", "w"))
+    # Takeout* folder itself (no service child below it): never a part, both directions
+    S2 = f"{lib}/loose/Takeout 2"
+    S3 = f"{lib}/loose/Takeout 3"
+    for d in (S2, S3):
+        os.makedirs(d, exist_ok=True)
+    jpg(f"{S2}/IMG_Q.jpg")
+    exif(f"{S2}/IMG_Q.jpg", "-DateTimeOriginal=2022:03:04 05:06:07")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2022-03-04 05:06:07")}},
+              open(f"{S3}/IMG_Q.jpg.json", "w"))
+
+    plan, _ = run_scan(lib, dest, f"{w}/o17plan")
+    groups = {os.path.relpath(g["main"], lib): g for g in plan["groups"]}
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+         for o in plan["operations"]}
+    gN = groups.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_N.jpg", {})
+    r["O17 Takeout 2/3 siblings with a service child match"] = (
+        "Takeout 3" in (gN.get("takeout") or "")
+        and m.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_N.jpg")
+        == "2020/2020-01-02_030405.jpg"
+        and m.get("parts/Takeout 3/Google Fotos/AlbumN/IMG_N.jpg.json")
+        == "2020/2020-01-02_030405.jpg.json")
+    gU = groups.get("parts/Takeout 2019/Google Fotos/AlbumN/IMG_U.jpg", {})
+    r["O17 Takeout 2019 user folder never matches (P4)"] = (
+        not gU.get("takeout")
+        and m.get("parts/Takeout 2019/Google Fotos/AlbumN/IMG_U.jpg")
+        == "2021/2021-02-03_040506.jpg")
+    gQ = groups.get("loose/Takeout 2/IMG_Q.jpg", {})
+    r["O17 Takeout* folder itself never matches (no service child, P4)"] = (
+        not gQ.get("takeout")
+        and m.get("loose/Takeout 2/IMG_Q.jpg") == "2022/2022-03-04_050607.jpg")
+    return r
+
+
 def g5_tests(w):
     """G5: --exclude-list FILE skips the listed files (repair-first from
     media-repair). The listed file is reported in plan.json `ignored` with the
@@ -1815,6 +1870,7 @@ def main():
     loops.update(o08_unit_tests())
     loops.update(o08_summary_tests(w))
     loops.update(takeout_parts_tests(w))
+    loops.update(o17_takeout_n_tests(w))
     loops.update(x03_tests(w))
     for name, ok in loops.items():
         fails += not ok
