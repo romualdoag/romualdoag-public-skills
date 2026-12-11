@@ -19,7 +19,9 @@ Verification: both pictures resized to a common size (long side <= 512 px and <=
 the smaller picture), compared tile by tile (8x8 grid) in RGB - mean absolute and signed
 difference per tile.
 "Same content" needs EVERY tile to match, so crops, edits, filters and burst
-neighbours fail. Videos: every verification point 10..90 % must match at ONE common
+neighbours fail. Still images that pass then get a native-resolution local-detail veto
+(local_detail): same-template documents whose digits/amounts differ look identical at
+512 px. Videos: every verification point 10..90 % must match at ONE common
 time offset (verify_video_frames), and the decoded audio must match too (compare_audio).
 Thresholds and margins: references/thresholds.md (tests/calibrate.py).
 """
@@ -361,13 +363,114 @@ def _verdict(mx, mean, tiles, bias, size, limits=None):
 
 
 def compare_frames(path_a, path_b, dims_a, dims_b, t_a=None, t_b=None):
-    """Tile comparison of two images (or two video frames). Returns dict or None."""
+    """Tile comparison of two images (or two video frames). Returns dict or None.
+    Still images (t_a/t_b None) that pass the tiles also go through the native-resolution
+    local-detail veto (local_detail): `local` = its value, `local_size` = the size it ran at;
+    above LOCAL_MAX the pair is not "same" (`local_veto` True)."""
     w, h = common_size(dims_a, dims_b)
     a = decode(path_a, w, h, "rgb24", t_a)
     b = decode(path_b, w, h, "rgb24", t_b)
     if not a or not b:
         return None
-    return _verdict(*tile_diff(a, b, w, h), f"{w}x{h}")
+    v = _verdict(*tile_diff(a, b, w, h), f"{w}x{h}")
+    v["local"], v["local_size"], v["local_veto"] = None, None, False
+    if v["same"] and t_a is None and t_b is None:
+        loc = local_detail(path_a, path_b, dims_a, dims_b)
+        if loc is None:      # could not decode at native size: not proven the same
+            v["same"] = False
+            v["local_veto"] = True
+        else:
+            v["local"], v["local_size"] = round(loc[0], 2), loc[1]
+            if loc[0] > LOCAL_MAX:
+                v["same"] = False
+                v["local_veto"] = True
+    return v
+
+
+# ------------------------------------------------------------------ native-resolution local detail
+# Why (card D13, audit A01): the 512-px / 8x8-tile check averages a changed digit away - two
+# receipts from one template that differ only in an amount reached max tile 4-6 (limit 10).
+# This check looks at the full detail BOTH files hold (the smaller file's native size) in
+# small blocks, and is used ONLY to veto "same".
+# Robust to a 1-px size difference / sub-pixel shift: a pixel only counts where it lies
+# OUTSIDE the 3x3 min..max envelope of the other picture (a shift of <= 1 px or an
+# interpolation between neighbours stays inside it; ink where the other copy has none
+# within 1 px does not). Codec ringing near edges is absorbed by a tolerance of
+# LOCAL_TOL + LOCAL_RANGE_K * (local range of the envelope). Symmetric (both directions).
+# Numbers and margins: references/thresholds.md "Local detail".
+LOCAL_TOL = 32          # luma levels (0..255) every pixel may leave the envelope by
+LOCAL_RANGE_K = 0.5     # + this fraction of the envelope's own range (edges ring more)
+LOCAL_BLOCK = 8         # block side (px, native); blocks overlap by half
+LOCAL_BORDER = 2        # px ignored at each edge (a 1-px pad/crop changes the outermost row)
+LOCAL_MAX = 3.0         # max block mean of the excess; above -> not the same picture
+LOCAL_MAX_PIXELS = 16_000_000   # larger pictures are area-averaged to this many pixels
+
+
+def local_size(dims_a, dims_b, max_pixels=LOCAL_MAX_PIXELS):
+    """The smaller picture's own size (its full detail), capped at max_pixels."""
+    (wa, ha), (wb, hb) = dims_a, dims_b
+    w, h = (wa, ha) if wa * ha <= wb * hb else (wb, hb)
+    if w * h > max_pixels:
+        s = math.sqrt(max_pixels / (w * h))
+        w, h = int(w * s), int(h * s)
+    return max(1, w), max(1, h)
+
+
+def _env(px, w, h, f):
+    """3x3 max (f=max) or min (f=min) of a gray buffer, edges replicated (separable)."""
+    rows = []
+    for y in range(h):
+        r = px[y * w:(y + 1) * w]
+        rows.append(bytes(map(f, r[:1] + r[:-1], r, r[1:] + r[-1:])))
+    out = bytearray()
+    for y in range(h):
+        out += bytes(map(f, rows[max(0, y - 1)], rows[y], rows[min(h - 1, y + 1)]))
+    return bytes(out)
+
+
+def _excess(a, da, ea, b, db, eb):
+    """How far each picture leaves the other's 3x3 envelope beyond the tolerance (0..255)."""
+    ka, kb = (db - eb) * LOCAL_RANGE_K + LOCAL_TOL, (da - ea) * LOCAL_RANGE_K + LOCAL_TOL
+    return int(max(0, b - da - kb, ea - b - kb, a - db - ka, eb - a - ka))
+
+
+def local_excess(a, b, w, h, block=LOCAL_BLOCK, border=LOCAL_BORDER):
+    """Largest mean excess over all block x block windows (stride block/2, border ignored)
+    of two gray buffers of the same size."""
+    if w < block + 2 * border or h < block + 2 * border:
+        return 0.0
+    da, ea, db, eb = _env(a, w, h, max), _env(a, w, h, min), _env(b, w, h, max), _env(b, w, h, min)
+    ex = bytes(map(_excess, a, da, ea, b, db, eb))
+    c = block // 2
+    x0, y0 = border, border
+    nx, ny = (w - 2 * border) // c, (h - 2 * border) // c
+    cells = []                       # sum of every c x c cell
+    for cy in range(ny):
+        acc = [0] * nx
+        for y in range(y0 + cy * c, y0 + (cy + 1) * c):
+            base = y * w + x0
+            for cx in range(nx):
+                acc[cx] += sum(ex[base + cx * c:base + (cx + 1) * c])
+        cells.append(acc)
+    best = 0
+    for cy in range(ny - 1):
+        r0, r1 = cells[cy], cells[cy + 1]
+        for cx in range(nx - 1):
+            s = r0[cx] + r0[cx + 1] + r1[cx] + r1[cx + 1]
+            if s > best:
+                best = s
+    return best / (block * block)
+
+
+def local_detail(path_a, path_b, dims_a, dims_b):
+    """(local excess, "WxH") of two still images at the smaller one's native size, or None
+    when either cannot be decoded."""
+    w, h = local_size(dims_a, dims_b)
+    a = decode(path_a, w, h, "gray")
+    b = decode(path_b, w, h, "gray")
+    if not a or not b:
+        return None
+    return local_excess(a, b, w, h), f"{w}x{h}"
 
 
 # ------------------------------------------------------------------ video verification

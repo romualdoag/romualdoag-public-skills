@@ -17,10 +17,13 @@ scan.py (só leitura) -> report.html / report.csv / summary.txt -> você revisa
 ```
 
 - **exact:** bytes idênticos. **same:** mesma imagem/vídeo em outro arquivo (mesma proporção,
-  pHash próximo e *todos* os blocos da imagem iguais em cor; vídeo: todos os pontos de 10 a
-  90 % no mesmo deslocamento de tempo, e o áudio decodificado confere). **related:** parecido,
-  mas **não** igual (rajada, recorte, filtro, P&B, brilho, edição local, vídeo cortado) -
-  só listado, **nunca movido**.
+  pHash próximo, *todos* os blocos da imagem iguais em cor e nenhum detalhe diferente na
+  resolução original - dois comprovantes do mesmo modelo com valores diferentes não são
+  "same"; vídeo: todos os pontos de 10 a 90 % no mesmo deslocamento de tempo, e o áudio
+  decodificado confere). Cada arquivo de um grupo foi comparado diretamente com o que fica e
+  com todos os outros membros: grupos nunca se encadeiam. **related:** parecido, mas **não**
+  igual (rajada, recorte, filtro, P&B, brilho, edição local, documento do mesmo modelo com
+  outros números, vídeo cortado) - só listado, **nunca movido**.
 - **Qual cópia fica:** pasta de referência > mais pixels > profundidade de bits > original da
   câmera (não reencodado) > codec > bitrate/tamanho (mesmo codec) > Live Photo > mais metadados >
   data de captura mais antiga > caminho. Cada perdedor mostra o motivo. Detalhes:

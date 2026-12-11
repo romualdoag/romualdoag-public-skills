@@ -123,6 +123,113 @@ LIMIT on real photos (measured, not decided). These pass as "same" in N of 30:
 They are at the noise floor of HEIC/JPEG conversion. Separating them reliably would also
 split true duplicates.
 
+## Local detail (photos, card D13)
+
+**Why.** The 512-px / 8x8-tile check averages small text away. In the audit of a real
+library, 10 of 75 image "same" groups (18 of 136 losers) were screenshots or documents from
+one template (receipts, confirmations, bulletins, app menus) that differed only in amounts,
+dates or IDs. A changed amount moved the worst tile by 4-6 (limit 10). A plain native-resolution
+difference is not usable either: identical text images whose sizes differ by 1 px reached
+22.7-42.3 per 16x16 block, the same range as the different documents (>= 24.8).
+
+**Rule.** It runs only on still images that already passed every check above, and it can only
+turn "same" into "related" (a veto).
+1. Both files are decoded to luma at the **smaller file's own size** (the full detail both
+   hold; area average; pictures above 16 MP are averaged down to 16 MP).
+2. A pixel counts only where it lies **outside the 3x3 min..max envelope** of the other picture,
+   by more than `32 + 0.5 x (envelope max - min)`. A shift of up to 1 px, or an interpolated
+   value between neighbours, stays inside the envelope; ink where the other copy has no ink
+   within 1 px does not. The `0.5 x range` part absorbs codec ringing next to edges. Both
+   directions are checked.
+3. The excess is averaged over 8x8-px blocks (overlapping by half; 2 px at each edge ignored).
+4. **Largest block mean <= 3** -> still same. Above 3 -> related ("local detail differs").
+   A file that cannot be decoded at its own size is not proven the same (related).
+
+**Calibration** (`tests/calibrate.py`, synthetic only; numbers are the largest block mean).
+Text sources are receipts from one template (`tests/textimg.py`, 600x900): font scale 3 =
+21-px glyphs with 3-px strokes (phone-screenshot body text), scale 2 = 14-px glyphs (small
+print), scale 1 = 7-px glyphs.
+
+| set | variants | local detail | ratio to 3 |
+|---|---|---|---|
+| SAME photos, **D02 set only** (mandelbrot, testsrc2, gradients) | q12, half, 480 px, PNG, 4:2:0, HEIC, EXIF-rotated | worst 0.84 (q12) | x0.28 |
+| SAME text, scale 1-3 | q12, 4:2:0, half, 0.66x + q6, +1 px, -1 px, +1 px width + q4, +1 px lanczos, 1-px pad, `sips` +1 px | worst 0.61 (q12, scale 1); every +-1 px variant 0.00 | x0.20 |
+| SAME text, extra (LIMIT below) | q20 (very low quality), bilinear +1 px + q5 | worst 1.88 (q20, scale 3), 0.50 | x0.63 |
+| DIFF text, scale 3 | amount, date, ID, fee (9->8, 9->6), card digit; at full size (q5) and +1 px | weakest 37.67 (fee 9->8, +1 px) | x12.6 |
+| DIFF text, scale 2 | same fields | weakest 14.58 (fee 9->8, +1 px) | x4.86 |
+
+So the threshold sits between a SAME worst of 1.88 (0.84 without the extreme q20 re-encode) and
+a DIFF weakest of 14.58. The A01 1-px case (22.7-42.3 with a plain difference) is 0.00 here.
+
+LIMIT (measured, not counted):
+- **Changed digits compared at half size** (one copy is half the other): scale 3: rejected
+  6/6 (closest: fee 9->8, 3.69, x1.23); scale 2: rejected 4/6 (date 4.16, x1.39); the two
+  fee changes (9->8, 9->6) pass at 0.00 - at half size their strokes are 1 px wide.
+- **Scale 1 (7-px glyphs, 1-px strokes):** changed digits rejected 7/12 at full size / +1 px
+  (closest 4.00, x1.33); fee 9->8 / 9->6 pass (the changed font pixels touch unchanged ink);
+  0/6 at half size. Text this small is below what a 1-px alignment tolerance can separate.
+- **KNOWN_RISK - faint text (unsafe direction, not a regression: the 512-px check let these
+  through before D13 too).** The tolerance is an absolute 32 luma levels, so a difference in
+  ink that is only slightly darker than the background is not seen. Two receipts with
+  different amounts, all text drawn N levels below the background (scale 3): N = 100 -> 38.47,
+  50 -> 9.56, 40 -> 3.78 (rejected); **35 -> 0.89 and 25 -> 0.00 pass as same**. Grey secondary
+  or disabled UI text, watermarks and light timestamps fall in this range. Differences only in
+  **colour** (same luma) are not checked at all (luma only). Pinned as
+  `test_verify.TextDocuments.test_faint_text_known_risk`; the tolerance is NOT lowered, because
+  that would turn more heavy re-encodes of detailed photos into misses (next item).
+- **Very low-quality re-encodes of a high-detail photo (safe direction: related, never moved).**
+  "No new miss on re-encode" holds for the D02 set (q12 and better). On the mandelbrot source
+  (1600x1200, vs a q2 copy): q16 1.02, q15 + 1-px pad 2.06, q20 + 1 px 2.62 pass; **q31 4.38 is
+  related**. The reviewer's run (mandelbrot 1200x900 / 2000x1500): q16 2.00, q15 + 1-px pad 2.52
+  same; **q20 + 1 px 3.86 and q31 4.42 related**; this branch reproduced q20 + 1 px 3.84 / 3.39
+  and q31 3.56 / 3.80 (all related). testsrc2 stays <= 1.62 and the gradient 0.00 at the same
+  settings. Mechanism: high-frequency detail + heavy quantisation, the same as the open "real
+  photos" risk below. Rows `heavy_*` in `calibrate.py` (LIMIT).
+- **Pre-existing tile/bias misses on text re-saves** (not caused by this rule): a top-left 1-px
+  crop shifts the 8x8 tiles (max tile 15.7-24.6), q20 and HEIC of 7-px text shift a tile's tone
+  (bias 3.06 / 3.31), bilinear +1 px + q5 of 14-px text reaches max tile 11.26. Their local
+  detail is 0.00-1.88. Safe misses (related); tile/bias thresholds unchanged.
+
+**Behaviour change on the photo LIMIT rows.** The veto also rejects small local edits the
+tiles let through: the 0.25 % grey patch is now rejected on 3/3 synthetic photos (closest
+6.36, x2.12; before D13 it passed on 4/30 real photos), and the 1.5 % burst shift / 2 % crop
+of a detailed picture reach 88-164. On the smooth gradient the burst shift stays 0.00 (no
+detail to compare - still caught by the tonal bias). No threshold of the tile check moved.
+
+**Not measured on real photos yet.** Sensor noise and HEIC re-encodes of real camera photos
+are an open risk for a new false "related" (a safe miss); the audit re-run on the real sample
+(issue #70) measures it. `local detail` is printed in each same pair's evidence.
+
+**Cost.** One extra native-size decode of both files and a pure-Python pass over every pixel:
+about 0.4 s for a 600x900 pair and 4-7 s for a 12 MP pair (about 140 MB extra memory). It runs
+for every image pair that passes the tiles - inside a cluster of k near-identical copies that
+is k(k-1)/2 pairs (clique grouping), so the cost is (veto per pair) x k(k-1)/2 per cluster -
+**quadratic in the cluster size**. Measured (600x900 text, all same): 4 copies 2.3 s, 8 copies
+10.6 s, 12 copies 26.2 s (about 0.38 s per pair); one 12 MP pair 5.2 s, 24 MP (capped at 16 MP)
+7.2 s. The burst guard needs camera Make + capture date on both files, so screenshots and
+documents always reach the veto. Tracked in issue #41 (bounds that keep correctness: memoised
+native decode/envelopes per file and size, early exit once one block exceeds the limit,
+persistent pair-verdict cache; any cap must send the overflow to related, never to same).
+
+A file that cannot be decoded at its own size is reported as "local detail not verified ...
+n/a" (related), never as a measured difference. Edge effects: besides the 2-px border, up to
+3 px at the right/bottom edge that do not fill a 4-px half-block are not measured, and pictures
+under 12 px on a side return 0 (negligible).
+
+## Grouping (card D13)
+
+Groups are **not transitive**. A "same" pair only proposes a component; inside it, the keeper
+is chosen first (keeper.md) and the other files join in keeper-rank order **only if each one
+is verified same directly with the keeper and with every member admitted before it**. Pairs
+never compared during the candidate search are compared on demand with the same full checks.
+Byte-identical files form one class (identical bytes, no comparison needed). Files left out
+form the next group with the next-best keeper. A chain A~B~C with A != C therefore never puts
+A and C in one group, whichever of them is the keeper, and the same-but-left-out pair is listed
+as related ("not grouped: ... chained match"). Each loser's evidence is its own check against
+the keeper. Cost: every pair inside a group is verified (k files -> k(k-1)/2 checks), and video
+pairs already linked through a third copy are no longer skipped (fixture library: 14.5 s ->
+23.9 s, mostly one extra `same_video`).
+
 ## Videos
 
 Pixel verification runs at **every** point 10 %, 20 % ... 90 %. Points are added so that no
