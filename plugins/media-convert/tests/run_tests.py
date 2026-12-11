@@ -1553,16 +1553,29 @@ def c05_colour():
         scan([lib], pd)
 
         def _retag_broken_colour(path):
-            # Re-encode with bt2020 primaries via -x264-params (not a stream copy): a fresh
-            # encode sets BOTH the container colr atom and the bitstream VUI, so every
-            # ffprobe (container-first or bitstream-first) reports the mis-tagged primaries.
+            # Mis-tag the converted output's primaries as bt2020 through EVERY layer, so
+            # every ffprobe (container-first like macOS 9.1, or bitstream-first) reports it:
+            # 1. copy to MPEG-TS with the VUI forced to bt2020 (TS carries no colr atom,
+            #    so no stale container tag survives to be propagated);
+            # 2. re-encode that TS with bt2020 in x264-params AND the bsf (fresh encode).
+            # mtime is kept: the break under test is the colour tag, not the dates.
             st = os.stat(path)  # keep dates: the break under test is the colour tag, not the mtime
-            out = path + ".retag.mp4"
-            sh(FF + ["-i", path, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-                     "-pix_fmt", "yuv420p",
-                     "-x264-params", "colorprim=bt2020:transfer=bt709:colormatrix=bt709",
-                     "-c:a", "copy", "-movflags", "+faststart", out])
-            os.replace(out, path)
+            mid, out = path + ".mid.ts", path + ".retag.mp4"
+            try:
+                sh(FF + ["-i", path, "-c", "copy",
+                         "-bsf:v", "h264_metadata=colour_primaries=9", "-f", "mpegts", mid])
+                sh(FF + ["-i", mid, "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
+                         "-pix_fmt", "yuv420p",
+                         "-x264-params", "colorprim=bt2020:transfer=bt709:colormatrix=bt709",
+                         "-bsf:v", "h264_metadata=colour_primaries=9",
+                         "-c:a", "copy", "-movflags", "+faststart", out])
+                got = vstream_of(probe(out)).get("color_primaries")
+                print("C05 hook retagged probe primaries: %s" % got)
+                os.replace(out, path)
+            finally:
+                for f in (mid, out):
+                    if os.path.lexists(f):
+                        os.remove(f)
             os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
         ap.HOOKS["after_restore"] = _retag_broken_colour
         rc = ap.main([pd, "--apply"])
