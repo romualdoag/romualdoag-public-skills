@@ -153,6 +153,104 @@ class RankingRules(unittest.TestCase):
         self.assertEqual(scan.keeper_compare(b, a, [], True)[0], "capture date present")
 
 
+class SidecarFlags(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="keeper_flags_")
+        self.n = 0
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def mk(self, suffix, content):
+        self.n += 1
+        p = os.path.join(self.tmp, f"s{self.n}{suffix}")
+        with open(p, "w", encoding="utf-8") as f:
+            f.write(content)
+        return p
+
+    def test_geo_exif_fallback_when_geo_zeroed(self):
+        p = self.mk(".json", json.dumps({"title": "a.jpg",
+            "geoData": {"latitude": 0.0, "longitude": 0.0},
+            "geoDataExif": {"latitude": 10.5, "longitude": 20.5}}))
+        score, _, has_geo, _ = scan.sidecar_flags([p])
+        self.assertTrue(has_geo)
+        self.assertGreaterEqual(score, 2)
+
+    def test_equator_and_meridian_count_as_geo(self):
+        for lat, lon in ((0.0, 20.5), (10.5, 0.0)):
+            p = self.mk(".json", json.dumps({"geoData": {"latitude": lat, "longitude": lon}}))
+            _, _, has_geo, _ = scan.sidecar_flags([p])
+            self.assertTrue(has_geo, f"lat={lat} lon={lon}")
+
+    def test_null_island_is_not_geo(self):
+        p = self.mk(".json", json.dumps({"geoData": {"latitude": 0.0, "longitude": 0.0}}))
+        self.assertFalse(scan.sidecar_flags([p])[2])
+
+    def test_xmp_empty_tags_do_not_count(self):
+        p = self.mk(".xmp", "<x:xmpmeta xmlns:x='adobe:ns:meta/'><rdf:RDF xmlns:rdf='x'>"
+            "<rdf:Description><xmp:CreateDate/><exif:GPSLatitude/>"
+            "<mwg-rs:RegionList/></rdf:Description></rdf:RDF></x:xmpmeta>")
+        self.assertEqual(scan.sidecar_flags([p]), (1, False, False, False))
+
+    def test_xmp_zero_date_does_not_count(self):
+        p = self.mk(".xmp", "<x:xmpmeta><rdf:Description>"
+            "<exif:DateTimeOriginal>0000:00:00 00:00:00</exif:DateTimeOriginal>"
+            "</rdf:Description></x:xmpmeta>")
+        self.assertFalse(scan.sidecar_flags([p])[1])
+
+    def test_xmp_prose_and_tool_names_are_not_people(self):
+        for body in ("<dc:description>people walking in the park</dc:description>",
+                      "<xmp:CreatorTool>FaceTime</xmp:CreatorTool>"):
+            p = self.mk(".xmp", f"<x:xmpmeta><rdf:Description>{body}</rdf:Description></x:xmpmeta>")
+            self.assertFalse(scan.sidecar_flags([p])[3], body)
+
+    def test_xmp_real_date_geo_people_count(self):
+        p = self.mk(".xmp", "<x:xmpmeta><rdf:Description>"
+            "<xmp:CreateDate>2021:05:06 07:08:09</xmp:CreateDate>"
+            "<exif:GPSLatitude>10.5</exif:GPSLatitude>"
+            "<Iptc4xmpCore:PersonInImage>Test Person</Iptc4xmpCore:PersonInImage>"
+            "</rdf:Description></x:xmpmeta>")
+        score, has_date, has_geo, has_people = scan.sidecar_flags([p])
+        self.assertTrue(has_date and has_geo and has_people)
+        self.assertEqual(score, 1 + 1 + 1 + 2)
+
+    def test_aae_empty_faces_key_does_not_count(self):
+        p = self.mk(".aae", "<?xml version='1.0'?><plist><dict>"
+            "<key>faces</key><array/></dict></plist>")
+        self.assertFalse(scan.sidecar_flags([p])[3])
+
+    def test_aae_nonempty_faces_key_counts(self):
+        p = self.mk(".aae", "<?xml version='1.0'?><plist><dict>"
+            "<key>faces</key><array><string>Test Person</string></array></dict></plist>")
+        self.assertTrue(scan.sidecar_flags([p])[3])
+
+    def test_malformed_and_huge_sidecars_are_presence_only(self):
+        bad = self.mk(".json", '{"title": ')
+        self.assertEqual(scan.sidecar_flags([bad]), (1, False, False, False))
+        big = self.mk(".xmp", "x" * (scan.SIDECAR_MAX_READ + 8))
+        self.assertEqual(scan.sidecar_flags([big]), (1, False, False, False))
+
+    def test_json_empty_people_values_do_not_count(self):
+        for doc in ({"people": []}, {"people": [{"name": ""}]}, {"surface": ["x"]}):
+            p = self.mk(".json", json.dumps(doc))
+            self.assertFalse(scan.sidecar_flags([p])[3], doc)
+
+
+class CounterSuffix(unittest.TestCase):
+    def test_year_parens_are_a_clean_name(self):
+        self.assertFalse(scan.has_counter_suffix("/z/Photo (2023).jpg"))
+        self.assertTrue(scan.has_counter_suffix("/a/Photo (2023)(1).jpg"))
+        self.assertFalse(scan.has_counter_suffix("/m/IMG_1.jpg"))
+        self.assertTrue(scan.has_counter_suffix("/m/IMG_1(1).jpg"))
+        self.assertTrue(scan.has_counter_suffix("/m/IMG_1 (1).jpg"))
+
+    def test_year_named_original_beats_its_counter_copy(self):
+        a = unit("/a/Photo (2023)(1).jpg")
+        b = unit("/z/Photo (2023).jpg")
+        self.assertEqual(winner([a, b]), "/z/Photo (2023).jpg")
+        self.assertEqual(scan.keeper_compare(b, a, [], True)[0], "source name")
+
+
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("exiftool"), "needs ffmpeg + exiftool")
 class EndToEnd(unittest.TestCase):
     def setUp(self):

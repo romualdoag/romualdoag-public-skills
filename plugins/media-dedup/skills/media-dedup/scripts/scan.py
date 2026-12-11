@@ -1283,8 +1283,11 @@ FILETYPE_IMAGE_EXT = {
 
 # Takeout/Drive duplicate counters: "IMG_1(1).jpg" is the copy, "IMG_1.jpg" the name
 # the camera or the user gave. Sorting the clean name first is stable and favours the
-# original over a bulk re-saved duplicate.
+# original over a bulk re-saved duplicate. A trailing (YYYY) year is part of a real
+# name ("Photo (2023).jpg"), never a counter: only the copy ("Photo (2023)(1).jpg")
+# sorts after the original.
 COUNTER_SUFFIX_RE = re.compile(r"\(\d+\)$")
+_YEAR_PARENS_RE = re.compile(r"\((?:19|20)\d{2}\)$")
 
 SIDECAR_MAX_READ = 262144  # sidecars are small text files; a bigger file only counts presence
 
@@ -1292,9 +1295,31 @@ SIDECAR_MAX_READ = 262144  # sidecars are small text files; a bigger file only c
 # "faceRegions" match; "surface"/"interface" must not (letter boundaries).
 _PEOPLE_RE = re.compile(r"(?<![a-z])(people|persons?|faces?|facial)(?![a-z])", re.IGNORECASE)
 
+# XMP/AAE capture-date and GPS keys (attribute or element form, plist sibling form).
+_DATE_KEYS = ("CreateDate", "DateCreated", "creationDate", "DateTimeOriginal")
+_GPS_KEYS = ("GPSLatitude", "GPSLongitude")
+_REGIONLIST_RE = re.compile(r"<[^>]*RegionList[^>]*>(.*?)</[^>]*RegionList[^>]*>", re.DOTALL)
+
 
 def _split_camel(s):
     return re.sub(r"(?<=[a-z])(?=[A-Z])", " ", s)
+
+
+def _has_value(v):
+    """True when a sidecar value carries something (a name, a coordinate, tags)."""
+    if v is None:
+        return False
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, (int, float)):
+        return v != 0
+    if isinstance(v, str):
+        return v.strip() != ""
+    if isinstance(v, dict):
+        return any(_has_value(x) for x in v.values())
+    if isinstance(v, (list, tuple)):
+        return any(_has_value(x) for x in v)
+    return True
 
 
 def _json_has_people(data):
@@ -1303,7 +1328,7 @@ def _json_has_people(data):
         cur = stack.pop()
         if isinstance(cur, dict):
             for k, v in cur.items():
-                if _PEOPLE_RE.search(_split_camel(str(k))) and v not in (None, "", [], {}, 0, 0.0):
+                if _PEOPLE_RE.search(_split_camel(str(k))) and _has_value(v):
                     return True
                 stack.append(v)
         elif isinstance(cur, list):
@@ -1311,13 +1336,111 @@ def _json_has_people(data):
     return False
 
 
+def _geo_has_coords(*candidates):
+    """True when any Takeout geo block carries a real coordinate.
+
+    Google writes 0.0/0.0 for unknown, so (0, 0) is Null Island, not a place;
+    either axis alone still counts (the Equator and the Meridian are real).
+    """
+    for geo in candidates:
+        if not isinstance(geo, dict):
+            continue
+        try:
+            lat = float(geo.get("latitude") or 0)
+            lon = float(geo.get("longitude") or 0)
+        except (ValueError, TypeError):
+            continue
+        if lat != 0.0 or lon != 0.0:
+            return True
+    return False
+
+
+def _xmp_values(text, key):
+    """Candidate values for an XMP key: attribute values and element text."""
+    vals = re.findall(r"(?<![A-Za-z0-9_.-])" + key + r"\s*=\s*\"([^\"]*)\"", text)
+    vals += re.findall(r"(?<![A-Za-z0-9_.-])" + key + r"\s*=\s*'([^']*)'", text)
+    vals += re.findall(r"<[^>]*?(?<![A-Za-z0-9_.-])" + key + r"[^>]*?>([^<]*)<", text)
+    return vals
+
+
+def _plist_values(text, key):
+    """Candidate values for a plist/AAE `<key>` sibling (dates, coords, faces)."""
+    vals = []
+    for m in re.finditer(r"<key>\s*" + key + r"\s*</key>", text):
+        nm = re.match(r"\s*<([A-Za-z0-9_.-]+)([^>]*)>", text[m.end():])
+        if not nm or nm.group(2).strip().endswith("/"):
+            continue
+        rest = text[m.end() + nm.end():]
+        close = "</" + nm.group(1) + ">"
+        inner = rest[:rest.find(close)] if close in rest else rest[:2000]
+        vals.append(re.sub(r"<[^>]*>", "", inner))
+    return vals
+
+
+def _is_date_value(v):
+    v = v.strip()
+    if not v:
+        return False
+    if ml.parse_dt(v) is not None:
+        return True
+    try:
+        if float(v) > 0:  # numeric timestamp (Takeout/AAE style)
+            return True
+    except ValueError:
+        pass
+    m = re.search(r"([1-9]\d{3})[:\-](\d{2})[:\-](\d{2})", v)  # date-only YYYY-MM-DD
+    if m:
+        try:
+            dt.date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            return True
+        except ValueError:
+            pass
+    return False
+
+
+def _is_geo_value(v):
+    try:
+        return any(float(n) != 0.0 for n in re.findall(r"[-+]?\d+(?:\.\d+)?", v))
+    except ValueError:
+        return False
+
+
+def _xmp_has_people(text):
+    for m in _REGIONLIST_RE.finditer(text):  # a non-empty region list is faces
+        if m.group(1).strip():
+            return True
+    names = set(re.findall(r"<\s*/?\s*([A-Za-z0-9_:.-]+)", text))
+    names.update(re.findall(r"([A-Za-z0-9_:.-]+)\s*=", text))
+    for name in names:
+        base = name.split(":")[-1]
+        if not _PEOPLE_RE.search(_split_camel(base)):
+            continue
+        if any(v.strip() and v.strip() not in ("0", "0.0")
+               for v in _xmp_values(text, base)):
+            return True
+    for m in re.finditer(r"<key>([^<]*)</key>", text):  # AAE plist keys
+        if not _PEOPLE_RE.search(_split_camel(m.group(1).strip())):
+            continue
+        nm = re.match(r"\s*<([A-Za-z0-9_.-]+)([^>]*)>", text[m.end():])
+        if not nm or nm.group(2).strip().endswith("/"):
+            continue
+        rest = text[m.end() + nm.end():]
+        close = "</" + nm.group(1) + ">"
+        inner = rest[:rest.find(close)] if close in rest else rest[:2000]
+        inner_text = re.sub(r"<[^>]*>", "", inner).strip()
+        if inner_text and inner_text not in ("0", "0.0", "false", "False"):
+            return True
+    return False
+
+
 def sidecar_flags(paths):
     """(score, has_date, has_geo, has_people) summed over the unit's sidecar files.
 
     Presence alone counts 1 (the copy carries curation someone kept). A Takeout JSON
-    adds for a capture timestamp, non-zero geoData and non-empty people/face tags; an
-    XMP/AAE sidecar adds for capture-date, GPS and person/face-region tags. Unreadable
-    or huge files only count presence - they never break the scan.
+    adds for a capture timestamp, non-zero geoData (or geoDataExif when geoData is
+    zeroed/unknown) and non-empty people/face tags; an XMP/AAE sidecar adds for a
+    parseable capture-date value, numeric GPS values and non-empty person/face-region
+    tags. Unreadable or huge files only count presence - they never break the scan.
     """
     score = 0
     has_date = has_geo = has_people = False
@@ -1334,30 +1457,24 @@ def sidecar_flags(paths):
                 if ml.read_takeout_time(p) is not None:
                     score += 1
                     has_date = True
-                geo = data.get("geoData") or data.get("geoDataExif") or {}
-                if isinstance(geo, dict):
-                    try:
-                        if float(geo.get("latitude") or 0) != 0.0 and \
-                                float(geo.get("longitude") or 0) != 0.0:
-                            score += 1
-                            has_geo = True
-                    except (ValueError, TypeError):
-                        pass
+                if _geo_has_coords(data.get("geoData"), data.get("geoDataExif")):
+                    score += 1
+                    has_geo = True
                 if _json_has_people(data):
                     score += 2
                     has_people = True
             else:  # .xmp / .aae
                 with open(p, encoding="utf-8", errors="replace") as f:
                     text = f.read(SIDECAR_MAX_READ)
-                if re.search(r"(?<![a-zA-Z])(CreateDate|DateCreated|creationDate|"
-                             r"DateTimeOriginal)(?![a-zA-Z])", text):
+                if any(_is_date_value(v) for k in _DATE_KEYS
+                       for v in _xmp_values(text, k) + _plist_values(text, k)):
                     score += 1
                     has_date = True
-                if "GPSLatitude" in text or "GPSLongitude" in text:
+                if any(_is_geo_value(v) for k in _GPS_KEYS
+                       for v in _xmp_values(text, k) + _plist_values(text, k)):
                     score += 1
                     has_geo = True
-                if "PersonDisplayName" in text or "RegionList" in text or \
-                        _PEOPLE_RE.search(_split_camel(text)):
+                if _xmp_has_people(text):
                     score += 2
                     has_people = True
         except (OSError, ValueError, TypeError):
@@ -1428,7 +1545,10 @@ def same_codec_group(group_units):
 
 def has_counter_suffix(path):
     """True when the file stem ends in a Takeout/Drive duplicate counter (N)."""
-    return bool(COUNTER_SUFFIX_RE.search(os.path.splitext(os.path.basename(path))[0]))
+    stem = os.path.splitext(os.path.basename(path))[0]
+    if _YEAR_PARENS_RE.search(stem):
+        return False
+    return bool(COUNTER_SUFFIX_RE.search(stem))
 
 
 def keeper_sort_key(u, refs, use_rate):

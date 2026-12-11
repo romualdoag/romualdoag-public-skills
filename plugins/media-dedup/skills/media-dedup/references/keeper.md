@@ -35,8 +35,8 @@ someone kept), plus:
 
 | Sidecar | +1 | +1 | +2 |
 |---|---|---|---|
-| Takeout `.json` | capture timestamp (`photoTakenTime`) | non-zero `geoData` | non-empty people/face tags (`people`, `faceRegions`, ...) |
-| `.xmp` / `.aae` | capture-date tag (`CreateDate`, `DateCreated`, `DateTimeOriginal`) | GPS tags | person/face-region tags (`PersonDisplayName`, `RegionList`, ...) |
+| Takeout `.json` | capture timestamp (`photoTakenTime`) | non-zero `geoData` (or `geoDataExif` when `geoData` is zeroed; either axis alone counts, only `0, 0` is unknown) | non-empty people/face tags (`people`, `faceRegions`, ...) |
+| `.xmp` / `.aae` | parseable capture-date value (`CreateDate`, `DateCreated`, `DateTimeOriginal`; empty tags and `0000:00:00` do not count) | GPS tags with a numeric value | non-empty person/face-region tags (`PersonDisplayName`, non-empty `RegionList`, ...; prose or tool names do not count) |
 
 So for byte-identical copies (same embedded metadata by construction) the copy with the
 richest sidecar wins: dates, places and people/face tags decide instead of path order.
@@ -44,9 +44,10 @@ Unreadable or huge (> 256 KiB) sidecars only count presence; they never break th
 
 Source preference at step 11 is deliberately narrow and stable: a stem ending in a
 Takeout/Drive duplicate counter (`IMG_1(1).jpg`) sorts after the clean name
-(`IMG_1.jpg`), so the original name wins over a bulk re-saved duplicate. Everything
-else falls through to the lexicographic path (step 12), which is deterministic but
-carries no quality meaning.
+(`IMG_1.jpg`), so the original name wins over a bulk re-saved duplicate. A trailing
+`(YYYY)` year is part of the name, not a counter: `Photo (2023).jpg` beats its copy
+`Photo (2023)(1).jpg`. Everything else falls through to the lexicographic path
+(step 12), which is deterministic but carries no quality meaning.
 
 A file under a reference folder always stays where it is, even when it is not the ranked
 keeper: it is shown as "reference folder - never moved".
