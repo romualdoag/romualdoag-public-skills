@@ -624,7 +624,9 @@ def main():
         # privacy: counts + category only - never a real filename (summary.txt and
         # stdout are pasted into PRs; the affected files are in plan.json/plan.csv).
         lines.append(f"WARNING: {len(no_json)} file(s) in Google Takeout folder(s) have no .json - "
-                     "extract ALL Takeout zip parts into the same folder before organising "
+                     "extract ALL Takeout zip parts beside each other (sibling `Takeout *` folders "
+                     "under the same export root, e.g. `Takeout`, `Takeout 2` / `Takeout (1)`) "
+                     "before organising "
                      f"({len(no_json_dirs)} folder(s) affected)")
     if xstats["xjson"] or xstats["xlive"] or xstats["xedit"]:
         lines.append("Takeout sibling parts matched by album path: "

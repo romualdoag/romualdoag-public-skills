@@ -1503,6 +1503,161 @@ def takeout_parts_tests(w):
     return r
 
 
+def o17_takeout_n_tests(w):
+    """O17: macOS Archive Utility parts `Takeout`, `Takeout 2` / `Takeout 3`
+    match by album path (both directions); `Takeout 10` / `Takeout 999`
+    match but `Takeout 1000` (user folder) never does; Live partners and
+    `-edited` copies join across `Takeout 2` / `Takeout 3`; a `Takeout*`
+    folder itself (no service child) never matches (P4, both directions);
+    the no-json WARNING tells users to extract parts beside each other."""
+    r = {}
+    lib, dest = f"{w}/o17lib", f"{w}/o17dest"
+
+    def wj(path, obj):
+        with open(path, "w") as f:
+            json.dump(obj, f)
+
+    A = f"{lib}/parts/Takeout 2/Google Fotos/AlbumN"
+    B = f"{lib}/parts/Takeout 3/Google Fotos/AlbumN"
+    T0 = f"{lib}/parts/Takeout/Google Fotos/AlbumN"
+    for d in (A, B, T0):
+        os.makedirs(d, exist_ok=True)
+    # media in Takeout 2, its Takeout json in the sibling Takeout 3 (wall clock as UTC)
+    jpg(f"{A}/IMG_N.jpg")
+    exif(f"{A}/IMG_N.jpg", "-DateTimeOriginal=2020:01:02 03:04:05")
+    wj(f"{B}/IMG_N.jpg.json", {"photoTakenTime": {"timestamp": _ts("2020-01-02 03:04:05")}})
+    # unnumbered part 1 (`Takeout`, as macOS names the first archive) <-> `Takeout 2`
+    jpg(f"{T0}/IMG_T.jpg")
+    exif(f"{T0}/IMG_T.jpg", "-DateTimeOriginal=2020:01:03 03:04:05")
+    wj(f"{A}/IMG_T.jpg.json", {"photoTakenTime": {"timestamp": _ts("2020-01-03 03:04:05")}})
+    jpg(f"{A}/IMG_T2.jpg")
+    exif(f"{A}/IMG_T2.jpg", "-DateTimeOriginal=2020:01:04 03:04:05")
+    wj(f"{T0}/IMG_T2.jpg.json", {"photoTakenTime": {"timestamp": _ts("2020-01-04 03:04:05")}})
+    # Live still in Takeout 2, short motion part in Takeout 3 (same pattern as O02 C/D)
+    jpg(f"{A}/IMG_L.jpg")
+    exif(f"{A}/IMG_L.jpg", "-DateTimeOriginal=2021:06:06 06:06:06")
+    vid(f"{B}/IMG_L.mp4")
+    # -edited copy in the sibling part: joins the original, dated by the original only
+    jpg(f"{A}/IMG_E.jpg")
+    exif(f"{A}/IMG_E.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    jpg(f"{B}/IMG_E-edited.jpg", "yellow")
+    exif(f"{B}/IMG_E-edited.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    # user folder Takeout 2019: same album name, must never match the real part
+    U = f"{lib}/parts/Takeout 2019/Google Fotos/AlbumN"
+    os.makedirs(U, exist_ok=True)
+    jpg(f"{U}/IMG_U.jpg")
+    exif(f"{U}/IMG_U.jpg", "-DateTimeOriginal=2021:02:03 04:05:06")
+    wj(f"{A}/IMG_U.jpg.json", {"photoTakenTime": {"timestamp": _ts("2021-02-03 04:05:06")}})
+    # ... and the reverse direction: media in the real part, json in the user folder
+    jpg(f"{A}/IMG_V.jpg")
+    exif(f"{A}/IMG_V.jpg", "-DateTimeOriginal=2023:04:05 06:07:08")
+    wj(f"{U}/IMG_V.jpg.json", {"photoTakenTime": {"timestamp": _ts("2023-04-05 06:07:08")}})
+    # 2-3 digit parts match; a 4-digit `Takeout 1000` is a user folder, never a part
+    D10 = f"{lib}/bnd/Takeout 10/Google Fotos/AlbumB"
+    D999 = f"{lib}/bnd/Takeout 999/Google Fotos/AlbumB"
+    D1000 = f"{lib}/bnd/Takeout 1000/Google Fotos/AlbumB"
+    for d in (D10, D999, D1000):
+        os.makedirs(d, exist_ok=True)
+    jpg(f"{D10}/IMG_B.jpg")
+    exif(f"{D10}/IMG_B.jpg", "-DateTimeOriginal=2022:01:02 03:04:05")
+    wj(f"{D999}/IMG_B.jpg.json", {"photoTakenTime": {"timestamp": _ts("2022-01-02 03:04:05")}})
+    jpg(f"{D10}/IMG_C.jpg")
+    exif(f"{D10}/IMG_C.jpg", "-DateTimeOriginal=2022:02:03 04:05:06")
+    wj(f"{D1000}/IMG_C.jpg.json", {"photoTakenTime": {"timestamp": _ts("2022-02-03 04:05:06")}})
+    jpg(f"{D1000}/IMG_D.jpg")
+    exif(f"{D1000}/IMG_D.jpg", "-DateTimeOriginal=2022:04:05 06:07:08")
+    wj(f"{D10}/IMG_D.jpg.json", {"photoTakenTime": {"timestamp": _ts("2022-04-05 06:07:08")}})
+    # Takeout* folder itself (no service child below it): never a part, both directions
+    S2 = f"{lib}/loose/Takeout 2"
+    S3 = f"{lib}/loose/Takeout 3"
+    for d in (S2, S3):
+        os.makedirs(d, exist_ok=True)
+    jpg(f"{S2}/IMG_Q.jpg")
+    exif(f"{S2}/IMG_Q.jpg", "-DateTimeOriginal=2022:03:04 05:06:07")
+    wj(f"{S3}/IMG_Q.jpg.json", {"photoTakenTime": {"timestamp": _ts("2022-03-04 05:06:07")}})
+    jpg(f"{S3}/IMG_R.jpg")
+    exif(f"{S3}/IMG_R.jpg", "-DateTimeOriginal=2022:05:06 07:08:09")
+    wj(f"{S2}/IMG_R.jpg.json", {"photoTakenTime": {"timestamp": _ts("2022-05-06 07:08:09")}})
+    # one file with no json anywhere in a Takeout tree triggers the WARNING below
+    jpg(f"{A}/IMG_W.jpg")
+    exif(f"{A}/IMG_W.jpg", "-DateTimeOriginal=2024:06:07 08:09:10")
+
+    plan, out = run_scan(lib, dest, f"{w}/o17plan")
+    groups = {os.path.relpath(g["main"], lib): g for g in plan["groups"]}
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+         for o in plan["operations"]}
+    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", []))
+             for g in plan["groups"]]
+
+    def unit_of(rel):
+        return next((u for u in units if rel in u), None)
+
+    gN = groups.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_N.jpg", {})
+    r["O17 Takeout 2/3 siblings with a service child match"] = (
+        "Takeout 3" in (gN.get("takeout") or "")
+        and m.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_N.jpg")
+        == "2020/2020-01-02_030405.jpg"
+        and m.get("parts/Takeout 3/Google Fotos/AlbumN/IMG_N.jpg.json")
+        == "2020/2020-01-02_030405.jpg.json")
+    gT = groups.get("parts/Takeout/Google Fotos/AlbumN/IMG_T.jpg", {})
+    gT2 = groups.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_T2.jpg", {})
+    r["O17 unnumbered Takeout (part 1) matches Takeout 2, both directions"] = (
+        "Takeout 2" in (gT.get("takeout") or "")
+        and m.get("parts/Takeout/Google Fotos/AlbumN/IMG_T.jpg")
+        == "2020/2020-01-03_030405.jpg"
+        and "Takeout" in (gT2.get("takeout") or "")
+        and m.get("parts/Takeout/Google Fotos/AlbumN/IMG_T2.jpg.json")
+        == "2020/2020-01-04_030405.jpg.json")
+    gB = groups.get("bnd/Takeout 10/Google Fotos/AlbumB/IMG_B.jpg", {})
+    gC = groups.get("bnd/Takeout 10/Google Fotos/AlbumB/IMG_C.jpg", {})
+    gD = groups.get("bnd/Takeout 1000/Google Fotos/AlbumB/IMG_D.jpg", {})
+    r["O17 Takeout 10/999 match; Takeout 1000 never a part"] = (
+        "Takeout 999" in (gB.get("takeout") or "")
+        and m.get("bnd/Takeout 999/Google Fotos/AlbumB/IMG_B.jpg.json")
+        == "2022/2022-01-02_030405.jpg.json"
+        and not gC.get("takeout")
+        and m.get("bnd/Takeout 10/Google Fotos/AlbumB/IMG_C.jpg")
+        == "2022/2022-02-03_040506.jpg"
+        and not gD.get("takeout")
+        and m.get("bnd/Takeout 1000/Google Fotos/AlbumB/IMG_D.jpg")
+        == "2022/2022-04-05_060708.jpg")
+    r["O17 Live partner across Takeout 2/3 joins into 1 unit"] = (
+        unit_of("parts/Takeout 2/Google Fotos/AlbumN/IMG_L.jpg")
+        == unit_of("parts/Takeout 3/Google Fotos/AlbumN/IMG_L.mp4")
+        and os.path.splitext(m.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_L.jpg", ""))[0]
+        == os.path.splitext(m.get("parts/Takeout 3/Google Fotos/AlbumN/IMG_L.mp4", ""))[0] != "")
+    gE = groups.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_E.jpg", {})
+    r["O17 -edited copy across Takeout 2/3 joins, dated by the original"] = (
+        unit_of("parts/Takeout 3/Google Fotos/AlbumN/IMG_E-edited.jpg")
+        == sorted(["parts/Takeout 2/Google Fotos/AlbumN/IMG_E.jpg",
+                   "parts/Takeout 3/Google Fotos/AlbumN/IMG_E-edited.jpg"])
+        and m.get("parts/Takeout 3/Google Fotos/AlbumN/IMG_E-edited.jpg")
+        == "2021/2021-05-05_050505_edit.jpg"
+        and str(gE.get("date", {}).get("datetime")) == "2021-05-05 05:05:05")
+    gU = groups.get("parts/Takeout 2019/Google Fotos/AlbumN/IMG_U.jpg", {})
+    gV = groups.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_V.jpg", {})
+    r["O17 Takeout 2019 user folder never matches (P4, both directions)"] = (
+        not gU.get("takeout")
+        and m.get("parts/Takeout 2019/Google Fotos/AlbumN/IMG_U.jpg")
+        == "2021/2021-02-03_040506.jpg"
+        and not gV.get("takeout")
+        and m.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_V.jpg")
+        == "2023/2023-04-05_060708.jpg")
+    gQ = groups.get("loose/Takeout 2/IMG_Q.jpg", {})
+    gR = groups.get("loose/Takeout 3/IMG_R.jpg", {})
+    r["O17 Takeout* folder itself never matches (no service child, P4, both directions)"] = (
+        not gQ.get("takeout")
+        and m.get("loose/Takeout 2/IMG_Q.jpg") == "2022/2022-03-04_050607.jpg"
+        and not gR.get("takeout")
+        and m.get("loose/Takeout 3/IMG_R.jpg") == "2022/2022-05-06_070809.jpg")
+    r["O17 no-json WARNING tells users to extract parts beside each other"] = (
+        "beside each other" in out
+        and "sibling `Takeout *` folders" in out
+        and m.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_W.jpg")
+        == "2024/2024-06-07_080910.jpg")
+    return r
+
+
 def g5_tests(w):
     """G5: --exclude-list FILE skips the listed files (repair-first from
     media-repair). The listed file is reported in plan.json `ignored` with the
@@ -1815,6 +1970,7 @@ def main():
     loops.update(o08_unit_tests())
     loops.update(o08_summary_tests(w))
     loops.update(takeout_parts_tests(w))
+    loops.update(o17_takeout_n_tests(w))
     loops.update(x03_tests(w))
     for name, ok in loops.items():
         fails += not ok

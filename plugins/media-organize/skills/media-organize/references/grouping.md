@@ -90,7 +90,10 @@ Fotos/Beach` in part 1 and in part 2). Folders below the first `Takeout*`
 component whose (export root, relative path) pair matches are *sibling parts*:
 the export root is the folder that CONTAINS the `Takeout*` folder, so two
 different exports with the same album name never match. Only real Takeout root
-names count (`Takeout`, `Takeout (n)`, `Takeout-n`), only below the scan root.
+names count (`Takeout`, `Takeout (n)`, `Takeout-n`, `Takeout N` with 1-3 digits
+as macOS Archive Utility writes `Takeout 2`, `Takeout 3` - a 4-digit `Takeout 2019`
+is a user folder, never a part; the `Takeout*` folder itself without a service
+child below it is not a part either), only below the scan root.
 A photo's `.json`, its Live partner or its `-edited/-editado/-editada` copy is
 matched there when the own folder has none. Only exact own-name json forms
 travel across parts (`name.ext.json`, `name.ext.supplemental-metadata.json`,
