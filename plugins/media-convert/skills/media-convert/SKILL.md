@@ -45,7 +45,8 @@ Scan skips `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter 
 depth) by default; `--include-excluded` scans them anyway. The choice is recorded as
 `include_excluded` in the plan settings.
 Show the user `summary.txt`, then walk `review.csv` and `report.html`. `report.html` carries a `quality` section
-(the D4 thresholds) and a per-item quality column (`pending` at scan time, the apply verdict afterwards;
+(the D4 thresholds) and a per-item quality column (`n/a` for never-touch classes, `pending` at scan time,
+the final item status afterwards — `REJECTED`/`REFUSED`/`FAILED` with reasons, `not run` for skipped items;
 numbers in `quality.csv`). Same input gives the same
 `plan.json` bytes except the `created` line.
 

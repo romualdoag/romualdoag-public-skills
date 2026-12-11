@@ -712,8 +712,14 @@ def commit(ctx, item, base, src, target, tmp, backup, times, side=(), side_done=
 
 # --------------------------------------------------------------------------- main
 def quality_desc(r):
-    """One-line per-item quality verdict for the summary and report.html (C05)."""
-    m, q = r.get("metrics") or {}, r["verdicts"]["quality"]
+    """One-line per-item verdict for the summary and report.html (C05).
+
+    Shows the item's FINAL status first: a rejected/refused/failed item never reads
+    as plain `OK ...` even when its quality metrics alone passed (e.g. an exiftool
+    restore note rejects an item whose SSIM was fine). Every FAIL verdict is listed.
+    """
+    v = r.get("verdicts") or {}
+    m, q = r.get("metrics") or {}, v.get("quality", "?")
     if "remux_bit_exact" in m:
         desc = "remux stream hash %s" % ("equal" if m["remux_bit_exact"] else "DIFFERS")
     elif "ssim_mean" in m:
@@ -722,18 +728,43 @@ def quality_desc(r):
             ("%.1f" % m["vmaf_mean"]) if "vmaf_mean" in m else m.get("vmaf", "n/a"))
     else:
         desc = m.get("error", "")
-    return "%s %s" % (q.upper(), desc)
+    status = str(r.get("status", "?"))
+    if status != "done":
+        fails = sorted(k for k, vv in v.items() if vv == "FAIL")
+        tag = " (%s)" % ", ".join("%s FAIL" % k for k in fails) if fails else ""
+        return "%s%s - quality %s %s" % (status.upper(), tag, str(q).upper(), desc)
+    return "%s %s" % (str(q).upper(), desc)
+
+
+def build_quality_map(plan, records):
+    """Plan item id -> report.html quality cell (C05, pure: no I/O, unit-tested).
+
+    `records` are journal convert records (any status). Items with verdicts show
+    `quality_desc` (final status first); refused/failed/rejected-before-measure show
+    `STATUS: reason`; items the run never processed show `n/a (class X)` for
+    never-touch classes and `not run` for convertible ones.
+    """
+    latest = {}
+    for r in records:
+        if r.get("op", "convert") == "convert" and r.get("id") is not None:
+            latest[r["id"]] = r
+    qmap = {}
+    for it in plan["items"]:
+        r = latest.get(it["id"])
+        if r is None:
+            qmap[it["id"]] = ("n/a (class %s)" % it["class"] if it["class"] not in ("remux", "reencode")
+                              else "not run")
+        elif r.get("verdicts"):
+            qmap[it["id"]] = quality_desc(r)
+        else:
+            why = (r.get("failures") or [r.get("reason", "")])[0]
+            qmap[it["id"]] = "%s: %s" % (str(r.get("status", "?")).upper(), str(why)[:200])
+    return qmap
 
 
 def refresh_report_html(plan_dir, plan):
     """Re-render report.html with the per-item quality verdicts (C05). Never touches plan.json."""
-    qmap = {}
-    for r in io_.latest_convert_records(plan_dir):
-        if r.get("verdicts"):
-            qmap[r["id"]] = quality_desc(r)
-        else:  # rejected before the quality stage (e.g. size guard): measured nothing
-            why = (r.get("failures") or [r.get("reason", "")])[0]
-            qmap[r["id"]] = "%s (not measured: %s)" % (str(r.get("status", "?")).upper(), str(why)[:100])
+    qmap = build_quality_map(plan, io_.latest_convert_records(plan_dir))
     html_text, _ = sc.render_report_html(plan, qmap)
     with open(os.path.join(plan_dir, "report.html"), "w", encoding="utf-8") as fh:
         fh.write(html_text + "\n")
@@ -741,8 +772,7 @@ def refresh_report_html(plan_dir, plan):
 
 def quality_summary(plan_dir):
     """The quality section of the apply summary: every item with its verdict; WARN lines are never hidden."""
-    rows = [r for r in io_.latest_convert_records(plan_dir)]
-    rows = [r for r in rows if r.get("verdicts")]
+    rows = [r for r in io_.latest_convert_records(plan_dir) if r.get("verdicts")]
     if not rows:
         return
     log("quality (thresholds PROVISIONAL, calibrated in audit A03; details in quality.csv):")
@@ -832,8 +862,11 @@ def main(argv=None):
     if not dry:
         io_.write_mapping(plan_dir)
         io_.write_quality_csv(plan_dir)
-        refresh_report_html(plan_dir, plan)
-        quality_summary(plan_dir)
+        quality_summary(plan_dir)  # first: the D4 WARN lines must print even if the refresh below fails
+        try:
+            refresh_report_html(plan_dir, plan)
+        except OSError as e:
+            log("warning: report.html refresh failed (%s); quality.csv and the journal are complete" % e)
     log("summary: " + ", ".join("%s=%d" % kv for kv in sorted(counts.items())))
     bad = sum(counts.get(k, 0) for k in ("rejected", "refused", "failed"))
     return 1 if bad else 0

@@ -1466,13 +1466,18 @@ def c05_docs():
     """C05 docs: README documents D1-D4 + N4/N4b + the quality section; SPEC/SKILL point at report.html quality."""
     readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
     for needle in ("D1", "D2", "D3", "D4", "N4b", "quality.csv", "SSIM", "media-convert-backup",
-                   "0,985", "report.html", "size_grew", "--accept-growth"):
+                   "references/quality.md", "report.html", "size_grew", "--accept-growth"):
         check(needle in readme, "C05 README documents %r" % needle)
+    # thresholds live in references/quality.md + the plan settings (A03 calibrates them): never hardcoded here
+    check("0,985" not in readme and "0.985" not in readme,
+          "C05 README carries no hardcoded thresholds (points at references/quality.md)")
     spec = open(os.path.join(ROOT, "SPEC.md"), encoding="utf-8").read()
-    check("per-item `quality` column" in spec and "pending (measured at apply time)" in spec,
-          "C05 SPEC 6.1 documents the report.html quality section")
+    check("per-item `quality` column" in spec and "pending (measured at apply time)" in spec
+          and "n/a (class X)" in spec and "not part of this release" not in spec,
+          "C05 SPEC 6.1 documents the report.html quality column (n/a, pending, final status)")
     skill = open(os.path.join(ROOT, "skills", "media-convert", "SKILL.md"), encoding="utf-8").read()
-    check("report.html" in skill and "quality" in skill, "C05 SKILL points at the report.html quality section")
+    check("report.html" in skill and "quality" in skill and "not run" in skill,
+          "C05 SKILL points at the report.html quality column")
     check("só faz o **plano" not in readme, "C05 README no longer claims scan-only (apply/undo exist)")
 
 
@@ -1530,6 +1535,46 @@ def c05_colour():
         check(any("color_primaries" in x for x in f), "C05 colour: wrong primaries tag on a real probe fails")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+    # end-to-end: a converted output whose primaries are re-tagged is REJECTED by apply's
+    # parity gate, and the report cell shows the final status (never plain OK).
+    import apply as ap
+    tmp = tempfile.mkdtemp(prefix="mc-c05-colour-e2e-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        src = os.path.join(lib, "clip.mkv")
+        make(src, ["-c:v", "libx264", "-pix_fmt", "yuv420p",
+                   "-bsf:v", "h264_metadata=colour_primaries=1:transfer_characteristics=1:matrix_coefficients=1"],
+             w=160, h=90, r=10, d=1)
+        old(src)
+        v = vstream_of(probe(src))
+        check(v.get("color_primaries") == "bt709", "C05 colour e2e fixture carries bt709 tags: %s" %
+              {k: v.get(k) for k in ("color_primaries", "color_transfer", "color_space")})
+        pd = os.path.join(tmp, "plan")
+        scan([lib], pd)
+
+        def _retag_broken_colour(path):
+            st = os.stat(path)  # keep dates: the break under test is the colour tag, not the mtime
+            out = path + ".retag.mp4"
+            sh(FF + ["-i", path, "-c", "copy",
+                     "-bsf:v", "h264_metadata=colour_primaries=9",  # 9 = bt2020: the broken matrix
+                     "-movflags", "+faststart", out])
+            os.replace(out, path)
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+        ap.HOOKS["after_restore"] = _retag_broken_colour
+        rc = ap.main([pd, "--apply"])
+        check(rc == 1, "C05 colour e2e apply exits 1 (rejected): rc=%s" % (rc,))
+        recs = [x for x in journal(pd) if x.get("op") == "convert"]
+        check(len(recs) == 1 and recs[0]["status"] == "rejected" and
+              any("color_primaries" in x for x in recs[0].get("failures", [])),
+              "C05 colour e2e mis-tagged output rejected with a color_primaries failure: %s" % (recs,))
+        html_text = open(os.path.join(pd, "report.html"), encoding="utf-8").read()
+        check("REJECTED" in html_text and "structural FAIL" in html_text
+              and "REJECTED (structural FAIL" in html_text,
+              "C05 colour e2e report cell shows the final status REJECTED (structural FAIL)")
+    finally:
+        for k in ap.HOOKS:
+            ap.HOOKS[k] = None
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def c05_report_scan():
@@ -1540,6 +1585,9 @@ def c05_report_scan():
         make(os.path.join(lib, "clip.mkv"), ["-c:v", "libx264", "-pix_fmt", "yuv420p"],
              w=160, h=90, r=10, d=1)
         old(os.path.join(lib, "clip.mkv"))
+        make(os.path.join(lib, "x.photoslibrary", "inside.mp4"),
+             ["-c:v", "libx264", "-pix_fmt", "yuv420p"], w=160, h=90, r=10, d=1)
+        old(os.path.join(lib, "x.photoslibrary", "inside.mp4"))
         out = os.path.join(tmp, "plan")
         plan = scan([lib], out)
         html_text = open(os.path.join(out, "report.html"), encoding="utf-8").read()
@@ -1547,11 +1595,68 @@ def c05_report_scan():
               "C05 report.html has the quality section")
         check("<th>quality</th>" in html_text and "pending (measured at apply time)" in html_text,
               "C05 report.html has the pending per-item quality column")
+        check("n/a (class never)" in html_text,
+              "C05 report.html never-touch items read n/a, not pending")
         check("quality thresholds (PROVISIONAL" in open(os.path.join(out, "summary.txt"), encoding="utf-8").read(),
               "C05 summary.txt lists the provisional thresholds")
         check("thresholds" in plan["settings"] and "ssim_mean" in plan["settings"]["thresholds"],
               "C05 plan settings carry the thresholds")
+        check("not part of this release" not in html_text,
+              "C05 scan report drops the stale not-part-of-this-release claim")
     finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def c05_refused_failed():
+    """C05 e2e: refused / rejected-before-measure / failed items read STATUS + reason (P8)."""
+    import apply as ap
+    tmp = tempfile.mkdtemp(prefix="mc-c05-ref-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        make(os.path.join(lib, "clipA.mkv"), ["-c:v", "mpeg4", "-c:a", "aac"], w=160, h=90, r=10, d=2)
+        old(os.path.join(lib, "clipA.mkv"))
+        make(os.path.join(lib, "clipB.mkv"), ["-c:v", "mpeg4", "-c:a", "aac"], w=160, h=90, r=10, d=2)
+        old(os.path.join(lib, "clipB.mkv"))
+        pd = os.path.join(tmp, "plan")
+        scan([lib], pd)
+        with open(os.path.join(pd, "plan.json"), encoding="utf-8") as fh:
+            bdir = json.load(fh)["settings"]["backup_dir"]
+        refused_target = os.path.join(lib, bdir, "clipB.mkv")
+        os.makedirs(os.path.dirname(refused_target), exist_ok=True)
+        with open(refused_target, "wb") as fh:
+            fh.write(b"occupied")
+        ap.HOOKS["build_cmd"] = lambda cmd: ["false"]  # ffmpeg fails -> rejected before measure
+        rc = ap.main([pd, "--apply"])
+        check(rc == 1, "C05 refused run exits 1: rc=%s" % (rc,))
+        recs = {x["id"]: x for x in journal(pd) if x.get("op") == "convert"}
+        ids = {i["src"]: i["id"] for i in json.load(open(os.path.join(pd, "plan.json")))["items"]}
+        check(recs.get(ids["clipB.mkv"], {}).get("status") == "refused",
+              "C05 pre-created backup refuses clipB: %s" % (recs.get(ids["clipB.mkv"]),))
+        check(recs.get(ids["clipA.mkv"], {}).get("status") == "rejected" and
+              not recs[ids["clipA.mkv"]].get("verdicts"),
+              "C05 ffmpeg failure rejects clipA before measure: %s" % (recs.get(ids["clipA.mkv"]),))
+        html_text = open(os.path.join(pd, "report.html"), encoding="utf-8").read()
+        check("REFUSED: backup path already exists" in html_text,
+              "C05 report cell carries the refused reason")
+        check("REJECTED: ffmpeg failed" in html_text,
+              "C05 report cell carries the rejected-before-measure reason")
+        # a crash after the encode (here: a raising hook) journalises `failed`, also with a cell
+        ap.HOOKS["build_cmd"] = None
+
+        def _boom(path):
+            raise RuntimeError("synthetic hook boom")
+        ap.HOOKS["after_restore"] = _boom
+        rc = ap.main([pd, "--apply"])
+        check(rc == 1, "C05 hook-boom run exits 1: rc=%s" % (rc,))
+        recs = {x["id"]: x for x in journal(pd) if x.get("op") == "convert"}
+        check(recs.get(ids["clipA.mkv"], {}).get("status") == "failed",
+              "C05 raising hook fails clipA: %s" % (recs.get(ids["clipA.mkv"]),))
+        html_text = open(os.path.join(pd, "report.html"), encoding="utf-8").read()
+        check("FAILED:" in html_text and "synthetic hook boom" in html_text,
+              "C05 report cell carries the failed reason")
+    finally:
+        for k in ap.HOOKS:
+            ap.HOOKS[k] = None
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -1561,17 +1666,25 @@ def c05_report_apply():
     tmp = tempfile.mkdtemp(prefix="mc-c05-apply-")
     try:
         lib = os.path.join(tmp, "lib")
-        make(os.path.join(lib, "clip.mkv"), ["-c:v", "mpeg4", "-c:a", "aac"], w=160, h=90, r=10, d=2)
-        old(os.path.join(lib, "clip.mkv"))
+        make(os.path.join(lib, "clip1.mkv"), ["-c:v", "mpeg4", "-c:a", "aac"], w=160, h=90, r=10, d=2)
+        old(os.path.join(lib, "clip1.mkv"))
+        make(os.path.join(lib, "clip2.mkv"), ["-c:v", "mpeg4", "-c:a", "aac"], w=160, h=90, r=10, d=2)
+        old(os.path.join(lib, "clip2.mkv"))
         pd = os.path.join(tmp, "plan")
-        scan([lib], pd)
+        plan = scan([lib], pd)
         before = open(os.path.join(pd, "report.html"), encoding="utf-8").read()
         check("pending (measured at apply time)" in before, "C05 pre-apply report shows quality pending")
-        r = run_apply(pd, "--apply")
+        only = plan["items"][0]["id"]
+        r = run_apply(pd, "--apply", "--only", only)
         check(r.returncode == 0, "C05 apply exit 0: " + r.stderr[-200:] + r.stdout[-200:])
         after = open(os.path.join(pd, "report.html"), encoding="utf-8").read()
         check("pending (measured at apply time)" not in after and "OK SSIM" in after,
               "C05 post-apply report shows the per-item quality verdict")
+        check("after apply" in after,
+              "C05 post-apply report block is titled after apply")
+        check("not run" in after, "C05 post-apply report marks the --only-skipped item not run")
+        check("nothing was changed" not in after and "not part of this release" not in after,
+              "C05 post-apply report drops the stale scan-only claims")
         check("quality.csv" in os.listdir(pd) and "ssim_mean" in open(os.path.join(pd, "quality.csv")).read(),
               "C05 quality.csv written with the metrics")
         outs = [os.path.join(lib, f) for f in os.listdir(lib) if f.endswith(".mp4")]
@@ -1635,6 +1748,7 @@ if __name__ == "__main__":
     c05_decide()
     c05_colour()
     c05_report_scan()
+    c05_refused_failed()
     c05_report_apply()
     guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
                            capture_output=True, text=True)

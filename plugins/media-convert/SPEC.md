@@ -470,8 +470,9 @@ rules per file. It writes:
 - `report.csv`;
 - `report.html` (class counts, per-file reason, planned losses, estimated work, a `quality`
   section with the D4 thresholds from the plan settings, and a per-item `quality` column that
-  reads `pending (measured at apply time)`; apply re-renders it with the verdict of every
-  measured item, see §5.2);
+  reads `n/a (class X)` for never-touch classes and `pending (measured at apply time)` for
+  convertible items; apply re-renders it with the final status of every item — `REJECTED` /
+  `REFUSED` / `FAILED` with reasons, `not run` for items the run skipped — see §5.2);
 - `summary.txt` (includes the provisional quality thresholds);
 - `review.csv`.
 

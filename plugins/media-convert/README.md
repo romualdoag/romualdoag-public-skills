@@ -27,10 +27,10 @@ quadro em `metrics/`.
 
 | Id | Decisão | Flag para mudar |
 |---|---|---|
-| D1 | substituir (`replace`): o original vai para `media-convert-backup/`, nunca é apagado | `--output beside` (gera `<nome>.conv.mp4` ao lado) |
-| D2 | AC-3/E-AC-3 viram AAC 256k/512k | `--ac3 copy` (mantém AC-3, que passa a ser conforme) |
+| D1 | substituir (`replace`): o original vai para `media-convert-backup/`, nunca é apagado | `--output beside` (gera `<nome>.conv.mp4` ao lado para `.mp4`, `<nome>.mp4` para outras extensões) |
+| D2 | AC-3/E-AC-3 viram AAC 128k mono / 256k estéreo / 384k 3–5 canais / 512k 5.1+ | `--ac3 copy` (mantém AC-3, que passa a ser conforme) |
 | D3 | entrelaçado é mantido (H.264 entrelaçado); `bwdif` é opcional e dobra os quadros | `--deinterlace bwdif` |
-| D4 | avisos de qualidade aplicam e avisam (WARN); falhas estruturais/paridade bloqueiam | limiares em `thresholds` do plano; `quality_warning_policy` |
+| D4 | avisos de qualidade aplicam e avisam (WARN); falhas estruturais/paridade bloqueiam | sem flag CLI (só nas configurações do plano: `thresholds`, `quality_warning_policy`) |
 
 Perfil padrão: H.264 High CRF 18 (17 para altura ≤ 576) preset `slow` + AAC em MP4 com `faststart`;
 HDR/10 bits força HEVC Main 10 (`hvc1`), nunca reduz para 8 bits nem faz tone-mapping silencioso.
@@ -56,18 +56,11 @@ sem `libvmaf` fica registrado como `skipped (no libvmaf)`). Remux confere hash d
 for `warn`. O que nunca passa em silêncio: paridade de metadados, decodificação, duração/quadros/
 timestamps, ordem de campos, HDR, `moov` antes de `mdat`.
 
-| Métrica | Aviso abaixo de | Piso severo abaixo de |
-|---|---|---|
-| SSIM médio | 0,985 | 0,95 |
-| PSNR-Y médio | 40 dB | 32 dB |
-| PSNR-Y 1 % pior | 34 dB | 25 dB |
-| VMAF médio (só SDR) | 93 | — |
-| VMAF 1 % pior (só SDR) | 85 | — |
-
-Limiares **provisórios** (a auditoria A03 calibra com arquivos reais). Reencode maior que a fonte
-ganha o aviso `size_grew` (até 2x; acima disso só com `--accept-growth`). Detalhes em
-[`references/quality.md`](skills/media-convert/references/quality.md) e na tabela de decisão
-[`references/decision-table.md`](skills/media-convert/references/decision-table.md).
+Os limiares (SSIM/PSNR/VMAF, WARN e pisos) são **provisórios** — a auditoria A03 calibra com arquivos
+reais — e vivem nas configurações do plano (`thresholds`, mesma fonte do relatório); a referência é
+[`references/quality.md`](skills/media-convert/references/quality.md). Reencode maior que a fonte
+ganha o aviso `size_grew` (até 2x; acima disso só com `--accept-growth`). Detalhes também na tabela
+de decisão [`references/decision-table.md`](skills/media-convert/references/decision-table.md).
 
 Testes: `python3 -I plugins/media-convert/tests/run_tests.py` (somente arquivos sintéticos).
 Especificação: [SPEC.md](SPEC.md).
