@@ -10,12 +10,17 @@ folder stays self-contained (portable Agent Skills). Keep the copies identical
 """
 import datetime as dt
 import functools
+import hashlib
 import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
+import sys
 import tempfile
+import threading
+import time
 import unicodedata
 
 try:
@@ -696,3 +701,428 @@ def chosen_has_time(c):
 
 def nfc(s):
     return unicodedata.normalize("NFC", s)
+
+# --------------------------------------------------------------------- cloud / freshness
+SF_DATALESS = 0x40000000  # macOS: iCloud Drive / File Provider placeholder not downloaded
+
+
+def is_placeholder(path, st=None):
+    """True when `path` is a cloud placeholder, not a fully local file: the macOS
+    dataless flag, or a sparse stub (bytes promised but no block on disk). Reading
+    one would trigger a download (or fail), so scans skip it - always the whole
+    capture unit (see unit_skip_reason), never just the file."""
+    try:
+        st = os.stat(path) if st is None else st
+    except OSError:
+        return False
+    if getattr(st, "st_flags", 0) & SF_DATALESS:
+        return True
+    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0
+
+
+def unit_skip_reason(paths, now=None, min_age_s=0):
+    """Whole-unit gate shared by every scan: None when every member of the capture
+    unit is present, fully local and older than `min_age_s`, else a human-readable
+    reason naming the culprit. A Live Photo still+video, a RAW+JPEG pair or a file
+    with its sidecars is ONE capture: when any member is still syncing (young) or
+    a cloud placeholder, the unit waits together instead of being split across runs.
+    Missing files are ignored (other rules report them)."""
+    if now is None:
+        now = time.time()
+    young = None
+    for p in sorted(set(paths)):
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if is_placeholder(p, st):
+            return ("cloud placeholder not downloaded (%s) - the whole unit waits "
+                    "(reading it would trigger the download)" % os.path.basename(p))
+        if min_age_s and now - st.st_mtime < min_age_s and young is None:
+            young = p
+    if young is not None:
+        mins = min_age_s / 60.0
+        return ("modified less than %g min ago (or part of a unit that was) (%s) - "
+                "still syncing/extracting? re-run later" % (mins, os.path.basename(young)))
+    return None
+
+
+# --------------------------------------------------------------------- shared content cache
+# One sqlite cache shared by every skill (X03): expensive per-file work (SHA-256,
+# exiftool rows, perceptual hashes) is done once per (content, tool versions) and
+# reused by every later scan. Each entry is keyed by the file's realpath and is a
+# hit only when size, mtime_ns, ctime_ns, inode AND device still match, plus the
+# tool versions: userland cannot set ctime, so a same-size edit that restores the
+# mtime (touch -r / cp -p) still misses. Thread-safe (dedup hashes in a worker
+# pool) and multi-process safe (WAL + short transactions + busy timeout).
+# Standard library only.
+SHARED_CACHE_VERSION = 1
+# Files modified more recently than this are never stored: a file that changes
+# while it is being read must never become a cache entry (TOCTOU). Scans also
+# pass their own --min-age so settling files are read but never stored.
+RACY_WINDOW_S = 2.0
+_COMMIT_EVERY = 50  # commit the write transaction after this many puts
+
+
+def default_cache_path():
+    """The shared cache file every scan uses unless `--cache FILE` overrides it."""
+    xdg = os.environ.get("XDG_CACHE_HOME")
+    if xdg:
+        base = xdg
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Caches")
+    else:
+        base = os.path.join(os.path.expanduser("~"), ".cache")
+    return os.path.join(base, "media-tools", "shared-cache.sqlite3")
+
+
+_EXIFTOOL_VERSION = None
+_EXIFTOOL_PROBED = False
+
+
+def exiftool_version():
+    """`exiftool -ver` (None when exiftool is missing); cached per process,
+    including the missing-binary case (no re-spawn on every call)."""
+    global _EXIFTOOL_VERSION, _EXIFTOOL_PROBED
+    if _EXIFTOOL_VERSION is None and not _EXIFTOOL_PROBED:
+        try:
+            p = subprocess.run(["exiftool", "-ver"], capture_output=True, text=True,
+                               stdin=subprocess.DEVNULL)
+            _EXIFTOOL_VERSION = p.stdout.strip() or "unknown" if p.returncode == 0 else None
+        except OSError:
+            _EXIFTOOL_VERSION = None
+        finally:
+            _EXIFTOOL_PROBED = True
+    return _EXIFTOOL_VERSION
+
+
+class SharedCache:
+    """sqlite key/value store: (realpath, versions, key) -> JSON value.
+
+    `versions` (a dict of tool versions) scopes the entry, with
+    `SHARED_CACHE_VERSION` folded in: old rows go stale on any cache-format
+    change. A row is a hit only when size, mtime_ns, ctime_ns, inode and device
+    still match, so newer tools and any file change never read stale values.
+    `key` namespaces the payload ('sha256', 'exiftool:<tags>', 'phash', ...).
+    `path=None` disables the cache: `get` always misses and `put` stores
+    nothing (tests, `--cache ""` scans); `stats` still counts hits/misses.
+
+    Concurrency: WAL mode + a 30 s busy timeout + a commit every _COMMIT_EVERY
+    puts, so two scans can share one file. Any sqlite/OS error degrades to
+    "no cache" with one stderr warning - a cache must never fail a scan."""
+
+    def __init__(self, path=None):
+        self.path = path
+        self.lock = threading.RLock()
+        self.db = None
+        self.degraded = False
+        self._warned = False
+        self._pending = 0
+        self.stats = {"hit": {}, "miss": {}}
+        if path:
+            try:
+                parent = os.path.dirname(os.path.abspath(path))
+                made_parent = not os.path.isdir(parent)
+                os.makedirs(parent, exist_ok=True)
+                if made_parent:
+                    os.chmod(parent, 0o700)
+                self.db = sqlite3.connect(path, timeout=30, check_same_thread=False)
+                os.chmod(path, 0o600)
+                with self.lock:
+                    self.db.execute("PRAGMA journal_mode=WAL;")
+                    self.db.execute("PRAGMA busy_timeout=30000;")
+                    self._ensure_schema()
+                    self.db.commit()
+                for suffix in ("-wal", "-shm"):
+                    try:
+                        os.chmod(path + suffix, 0o600)
+                    except OSError:
+                        pass
+            except (OSError, sqlite3.Error) as exc:
+                self._degrade("cannot use cache %s (%s)" % (path, exc))
+
+    def _ensure_schema(self):
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS media_cache (path TEXT NOT NULL, size INTEGER NOT NULL, "
+            "mtime_ns INTEGER NOT NULL, ctime_ns INTEGER NOT NULL DEFAULT 0, "
+            "ino INTEGER NOT NULL DEFAULT 0, dev INTEGER NOT NULL DEFAULT 0, "
+            "versions TEXT NOT NULL DEFAULT '', key TEXT NOT NULL DEFAULT '', "
+            "value TEXT NOT NULL, PRIMARY KEY (path, versions, key))")
+        cols = {r[1] for r in self.db.execute("PRAGMA table_info(media_cache)")}
+        for col in ("ctime_ns", "ino", "dev"):
+            if col not in cols:
+                self.db.execute("ALTER TABLE media_cache ADD COLUMN %s INTEGER NOT NULL DEFAULT 0" % col)
+
+    def _warn(self, msg):
+        if not self._warned:
+            self._warned = True
+            print("shared cache warning: %s - continuing without cache" % msg, file=sys.stderr)
+
+    def _degrade(self, msg):
+        """Drop the database (already holding the lock, or single-threaded init):
+        every later call is a miss/no-op with no further warnings."""
+        self._warn(msg)
+        try:
+            if self.db is not None:
+                self.db.close()
+        except sqlite3.Error:
+            pass
+        finally:
+            self.db = None
+            self.degraded = True
+
+    @staticmethod
+    def _flat_versions(versions):
+        merged = dict(versions or {})
+        merged["_shared_cache"] = SHARED_CACHE_VERSION
+        return json.dumps(merged, sort_keys=True)
+
+    @staticmethod
+    def _stat_tuple(st):
+        return (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0),
+                getattr(st, "st_ino", 0), getattr(st, "st_dev", 0))
+
+    def _count(self, kind, key):
+        self.stats[kind][key] = self.stats[kind].get(key, 0) + 1
+
+    def get(self, path, key, versions=None):
+        """The cached value, or None (miss: absent, file changed, or versions differ)."""
+        real = os.path.realpath(path)
+        try:
+            st = os.stat(real)
+        except OSError:
+            with self.lock:
+                self._count("miss", key)
+            return None
+        with self.lock:
+            if self.db is None:
+                self._count("miss", key)
+                return None
+            try:
+                row = self.db.execute(
+                    "SELECT size, mtime_ns, ctime_ns, ino, dev, value FROM media_cache "
+                    "WHERE path=? AND versions=? AND key=?",
+                    (real, self._flat_versions(versions), key)).fetchone()
+            except sqlite3.Error as exc:
+                self._degrade("read failed (%s)" % exc)
+                self._count("miss", key)
+                return None
+        if row is None or tuple(row[:5]) != self._stat_tuple(st):
+            with self.lock:
+                self._count("miss", key)
+            return None
+        try:
+            value = json.loads(row[5])
+        except ValueError:
+            with self.lock:
+                self._count("miss", key)
+            return None
+        with self.lock:
+            self._count("hit", key)
+        return value
+
+    def put(self, path, key, value, versions=None, min_age_s=0):
+        """Store `value` for the file's current stat. Returns True when stored;
+        False when the file is young (younger than RACY_WINDOW_S or `min_age_s`,
+        i.e. still syncing/extracting), missing, or the cache is disabled or
+        degraded. Young files are read but never stored."""
+        if self.db is None:
+            return False
+        try:
+            st0 = os.stat(os.path.realpath(path))
+        except OSError:
+            return False
+        return self.put_if_unchanged(path, key, value, versions, st0, min_age_s)
+
+    def put_if_unchanged(self, path, key, value, versions, st0, min_age_s=0):
+        """Store `value` against `st0`, but only when a fresh stat still matches
+        it (size, mtime_ns, ctime_ns, ino, dev): a file that changed while it
+        was being hashed/read is never cached (TOCTOU). Returns True if stored."""
+        real = os.path.realpath(path)
+        try:
+            if time.time() - st0.st_mtime < RACY_WINDOW_S:
+                return False
+            if min_age_s and time.time() - st0.st_mtime < min_age_s:
+                return False
+            st1 = os.stat(real)
+        except OSError:
+            return False
+        if self._stat_tuple(st1) != self._stat_tuple(st0):
+            return False
+        try:
+            payload = json.dumps(value)
+        except (TypeError, ValueError):
+            return False
+        with self.lock:
+            if self.db is None:
+                return False
+            try:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO media_cache "
+                    "(path, size, mtime_ns, ctime_ns, ino, dev, versions, key, value) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (real,) + self._stat_tuple(st1) + (self._flat_versions(versions), key, payload))
+                self._pending += 1
+                if self._pending >= _COMMIT_EVERY:
+                    self._commit_locked()
+            except sqlite3.Error as exc:
+                self._degrade("write failed (%s)" % exc)
+                return False
+        return True
+
+    def _commit_locked(self):
+        self.db.commit()
+        self._pending = 0
+
+    def commit(self):
+        with self.lock:
+            if self.db is None:
+                return
+            try:
+                self._commit_locked()
+            except sqlite3.Error as exc:
+                self._degrade("commit failed (%s)" % exc)
+
+    def close(self):
+        with self.lock:
+            if self.db is None:
+                return
+            try:
+                self._commit_locked()
+            except sqlite3.Error:
+                pass
+            try:
+                self.db.close()
+            except sqlite3.Error:
+                pass
+            self.db = None
+
+    def prune(self, roots=None):
+        """Delete stale rows: entries whose versions predate SHARED_CACHE_VERSION
+        and entries whose file is gone (the missing-path sweep is limited to
+        `roots` when given, so a temporarily unmounted library is never wiped).
+        Runs once per scan; returns the number of rows deleted."""
+        with self.lock:
+            if self.db is None:
+                return 0
+            try:
+                stale = 0
+                for rowid, versions in self.db.execute("SELECT rowid, versions FROM media_cache").fetchall():
+                    try:
+                        v = json.loads(versions)
+                    except ValueError:
+                        v = None
+                    if not isinstance(v, dict) or v.get("_shared_cache") != SHARED_CACHE_VERSION:
+                        self.db.execute("DELETE FROM media_cache WHERE rowid=?", (rowid,))
+                        stale += 1
+                if roots is not None:
+                    prefixes = [os.path.realpath(r) for r in roots]
+                else:
+                    prefixes = None
+                gone = 0
+                for (p,) in self.db.execute("SELECT DISTINCT path FROM media_cache").fetchall():
+                    if prefixes is not None and not any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for r in prefixes):
+                        continue
+                    if not os.path.exists(p):
+                        self.db.execute("DELETE FROM media_cache WHERE path=?", (p,))
+                        gone += 1
+                self._commit_locked()
+                return stale + gone
+            except sqlite3.Error as exc:
+                self._degrade("prune failed (%s)" % exc)
+                return 0
+
+    def misses(self, prefix=""):
+        """Misses for one key (or key prefix, e.g. 'exiftool')."""
+        return sum(n for k, n in self.stats["miss"].items() if k.startswith(prefix))
+
+    def hits(self, prefix=""):
+        return sum(n for k, n in self.stats["hit"].items() if k.startswith(prefix))
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def sha256_cached(cache, path, versions=None, min_age_s=0):
+    """Content hash, from the shared cache when the file has not changed.
+
+    Young files (younger than RACY_WINDOW_S or `min_age_s`) are always hashed
+    but never stored; a file that changed while it was hashed is not stored
+    either (the stat is compared before and after the read)."""
+    if cache is None:
+        return sha256_file(path)
+    try:
+        st0 = os.stat(os.path.realpath(path))
+    except OSError:
+        st0 = None
+    if st0 is not None:
+        got = cache.get(path, "sha256", versions)
+        if got is not None:
+            return got
+    got = sha256_file(path)
+    if st0 is not None:
+        cache.put_if_unchanged(path, "sha256", got, versions, st0, min_age_s)
+    return got
+
+
+# exiftool always reports these pseudo-tags, but they describe the READING, not the
+# content: atime changes on every read, so cached rows must not carry them (a cached
+# row would otherwise never equal a fresh one). No scan uses them for decisions.
+VOLATILE_TAGS = frozenset({"System:FileAccessDate", "System:FileInodeChangeDate"})
+
+
+def _stable_row(row):
+    return {k: v for k, v in row.items() if k not in VOLATILE_TAGS}
+
+
+def _exif_key(extra):
+    tags = list(extra) if extra is not None else list(EXIF_TAGS)
+    return "exiftool:" + hashlib.sha1(json.dumps(tags).encode()).hexdigest()[:12]
+
+
+def exiftool_json_cached(cache, paths, versions=None, extra=None, min_age_s=0):
+    """exiftool_json() with the shared cache in front: only files the cache does not
+    know (new, changed, or read with other tool versions) are really re-read.
+    Returns {abspath: row} like exiftool_json: every input path gets its own key,
+    so a symlink and its target resolve to the same row under both keys.
+
+    Each file is stat'ed before the read and re-stat'ed after: a row for a file
+    that changed mid-read - or for a file that is still young - is used but
+    never stored."""
+    if cache is None:
+        return {p: _stable_row(row) for p, row in exiftool_json(paths, extra=extra).items()}
+    key = _exif_key(extra)
+    if versions is None:
+        versions = {"exiftool": exiftool_version() or "unknown"}
+    by_real = {}
+    for p in paths:
+        a = os.path.abspath(p)
+        by_real.setdefault(os.path.realpath(p), []).append(a)
+    out, miss, st0 = {}, {}, {}
+    for real, abspaths in by_real.items():
+        row = cache.get(abspaths[0], key, versions)
+        if row is None:
+            try:
+                st0[real] = os.stat(real)
+            except OSError:
+                continue  # vanished mid-scan: no row, like a direct read would give
+            miss[real] = abspaths[0]
+        else:
+            for a in abspaths:
+                out[a] = dict(row)
+    if miss:
+        rows = exiftool_json(list(miss.values()), extra=extra)
+        for real, rep in miss.items():
+            row = rows.get(rep)
+            if row is None:
+                continue
+            row = _stable_row(row)
+            cache.put_if_unchanged(rep, key, row, versions, st0[real], min_age_s)
+            for a in by_real[real]:
+                out[a] = dict(row)
+    return out

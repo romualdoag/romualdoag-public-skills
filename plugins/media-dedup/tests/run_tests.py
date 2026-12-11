@@ -21,6 +21,7 @@ and counted; nothing is skipped silently. Dependent pairs are then not asserted.
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1064,17 +1065,321 @@ def takeout_round2_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ------------------------------------------------------------------ Part 4c: whole-unit skip + shared cache (#88)
+def part4_unit_skip():
+    """X03 follow-up (#88): a Live pair with one young member is skipped WHOLE -
+    the still is not hashed, grouped or moved - and a second scan of the
+    unchanged library re-hashes 0 files. Fails on the pre-#88 scan, where the
+    still was grouped with byte-identical copies while its .mov waited alone."""
+    if "libx264" not in encoders():
+        skip("whole-unit skip (Live pair)", "this ffmpeg has no libx264 encoder")
+        return
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_unitskip_"))
+    try:
+        lib, out = tmp + "/lib", tmp + "/out"
+        os.makedirs(lib)
+        photo(lib + "/still.jpg", 21)
+        shutil.copy2(lib + "/still.jpg", lib + "/still_copy.jpg")
+        photo(lib + "/IMG_8001.jpg", 21)  # byte-identical still, but Live-paired
+        video(lib + "/IMG_8001.mov", seconds=2, audio="anullsrc=r=44100:cl=mono")
+        for p in (lib + "/still.jpg", lib + "/still_copy.jpg", lib + "/IMG_8001.jpg"):
+            os.utime(p, (STAMP, STAMP))
+        # the .mov keeps its fresh mtime: the young member of the Live unit
+
+        def scan1():
+            return run([sys.executable, "-I", SCRIPTS + "/scan.py", lib, "--out", out,
+                        "--min-age", "10", "--no-thumbs", "--workers", "2"])
+
+        r = scan1()
+        check(r.returncode == 0, "unit-skip scan.py failed: " + r.stdout[-300:] + r.stderr[-600:])
+        if r.returncode != 0:
+            return
+        with open(out + "/plan.json") as f:
+            plan = json.load(f)
+        skipped = {s["path"]: s["reason"] for s in plan["skipped"]}
+        reason = skipped.get(lib + "/IMG_8001.jpg", "")
+        check("IMG_8001.mov" in reason and "unit" in reason,
+              f"Live still not skipped whole (reason: {reason!r})")
+        grouped = [m["path"] for g in plan["groups"] for m in g["members"]]
+        check(lib + "/IMG_8001.jpg" not in grouped and lib + "/IMG_8001.mov" not in grouped,
+              "young Live pair leaked into a duplicate group")
+        dup = [g for g in plan["groups"]
+               if {m["path"] for m in g["members"]} == {lib + "/still.jpg", lib + "/still_copy.jpg"}]
+        check(len(dup) == 1 and dup[0]["tier"] == "exact",
+              "the ageing duplicate pair should still group exact")
+        misses1 = [int(n) for n in re.findall(r"(\d+) misses", r.stderr)]
+        check(sum(misses1) > 0, f"first scan should hash (misses: {misses1})")
+        check(os.path.isfile(os.environ["XDG_CACHE_HOME"] + "/media-tools/shared-cache.sqlite3"),
+              "shared cache not written to the temp XDG_CACHE_HOME")
+        check(not os.path.exists(out + "/cache.sqlite"),
+              "per-plan cache.sqlite should be gone (shared cache now)")
+
+        r = scan1()
+        check(r.returncode == 0, "re-scan failed: " + r.stderr[-600:])
+        misses2 = [int(n) for n in re.findall(r"(\d+) misses", r.stderr)]
+        check(misses2 and sum(misses2) == 0,
+              f"second scan of the unchanged library re-hashed (misses: {misses2})")
+        with open(out + "/plan.json") as f:
+            plan2 = json.load(f)
+        plan.pop("created", None)
+        plan2.pop("created", None)
+        check(plan == plan2, "re-scan plan differs (minus created)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ------------------------------------------------------------------ Part 5: shared-cache edges + unit gate (#106 round)
+def part5_cache_edges():
+    """Advisor-round edges for #88, no ffmpeg needed: a young sidecar holds back
+    its still, sparse stubs read as placeholders, same-size restored-mtime edits
+    invalidate via ctime, racy/min-age files are read but never stored, a disabled
+    cache is a quiet miss, prune drops stale-version/missing rows (scoped by roots,
+    including roots=["/"]), an unwritable path degrades quietly, concurrent
+    degradation never raises, fresh caches are 0600/0700, exiftool rows are stable
+    with and without cache, symlink rows are independent dicts, sha256 rows stay
+    unversioned (shared cross-skill), and an orphan-only scan exercises the
+    per-file skipped loop with --cache ""."""
+    sys.path.insert(0, SCRIPTS)
+    import medialib as ml
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_cacheedges_"))
+    try:
+        old = 1_600_000_000
+        now = time.time()
+        still = tmp + "/IMG_9001.jpg"
+        open(still, "wb").write(b"\xff\xd8" + b"0" * 5000)
+        side = tmp + "/IMG_9001.xmp"
+        open(side, "wb").write(b"<xmp/>")
+        for p in (still, side):
+            os.utime(p, (old, old))
+        check(ml.unit_skip_reason([still, side], now, 600) is None,
+              "aged unit should not wait")
+        os.utime(side, (now, now))
+        reason = ml.unit_skip_reason([still, side], now, 600)
+        check(reason is not None and "unit" in reason and "IMG_9001.xmp" in reason,
+              f"young sidecar should hold back the whole unit (reason: {reason!r})")
+        stub = tmp + "/cloud.jpg"
+        open(stub, "wb").write(b"tiny")
+        os.utime(stub, (old, old))
+
+        class FakeStub:
+            st_size = 1 << 20
+            st_blocks = 0
+            st_flags = 0
+
+        check(ml.is_placeholder(stub, FakeStub()), "sparse stub not detected as cloud placeholder")
+        import unittest.mock as mock
+        real_stat = os.stat
+
+        def fake_stat(p, *a, **k):
+            if os.path.realpath(p) == os.path.realpath(stub):
+                return FakeStub()
+            return real_stat(p, *a, **k)
+
+        with mock.patch.object(os, "stat", side_effect=fake_stat):
+            r = ml.unit_skip_reason([stub], now, 0)
+        check(r is not None and "placeholder" in r,
+              f"placeholder should gate the unit ({r!r})")
+
+        cpath = tmp + "/cache/shared-cache.sqlite3"
+        c = ml.SharedCache(cpath)
+        f = tmp + "/doc.bin"
+        open(f, "wb").write(b"A" * 1000)
+        os.utime(f, (old, old))
+        h = ml.sha256_cached(c, f)
+        check(c.get(f, "sha256") == h, "sha256 not cached")
+        real = os.path.realpath(f)
+        stored_ctime = c.db.execute("SELECT ctime_ns FROM media_cache WHERE path=?",
+                                    (real,)).fetchone()[0]
+        i = 0
+        while os.stat(f).st_ctime_ns == stored_ctime and i < 500:
+            with open(f, "r+b") as fh:
+                fh.write(bytes([(i + 66) % 256]) * 1000)
+            os.utime(f, (old, old))
+            i += 1
+        check(os.stat(f).st_ctime_ns != stored_ctime, "test setup: clock never advanced")
+        check(c.get(f, "sha256") is None,
+              "same-size restored-mtime edit must invalidate via ctime")
+        fresh = tmp + "/fresh.bin"
+        open(fresh, "wb").write(b"F" * 100)
+        st0 = os.stat(fresh)
+        check(c.put(fresh, "k", "v", None) is False, "racy file must not be stored")
+        check(c.put(fresh, "k", "v", None, 3600) is False,
+              "min-age file must not be stored")
+        dis = ml.SharedCache(None)
+        check(dis.get(f, "sha256") is None and dis.put(f, "k", "v", None) is False,
+              "disabled cache must miss/no-store")
+        check(dis.prune([tmp]) == 0, "disabled prune must be 0")
+        dis.commit()
+        dis.close()
+        with c.lock:
+            c.db.execute("INSERT OR REPLACE INTO media_cache VALUES (?,?,?,?,?,?,?,?,?)",
+                         (real, 1, 2, 3, 4, 5, '{"other": 1}', "stalekey", '"v"'))
+            c.db.commit()
+        missing = tmp + "/gone.bin"
+        open(missing, "wb").write(b"m")
+        os.utime(missing, (old, old))
+        c.put(missing, "k", "v", None)
+        c.commit()
+        os.remove(missing)
+        outside = os.path.realpath(tempfile.mkdtemp(prefix="dedup_outside_"))
+        out_missing = outside + "/gone2.bin"
+        open(out_missing, "wb").write(b"m")
+        os.utime(out_missing, (old, old))
+        c.put(out_missing, "k", "v", None)
+        c.commit()
+        os.remove(out_missing)
+        out_keep = outside + "/keep.bin"
+        open(out_keep, "wb").write(b"m")
+        os.utime(out_keep, (old, old))
+        c.put(out_keep, "k", "v", None)
+        c.commit()
+        check(c.prune([tmp]) == 2, "prune should drop the stale-version + missing rows")
+        check(c.get(out_keep, "k") == "v", "prune must not touch paths outside roots")
+        check(c.prune(["/"]) == 1, "roots=['/'] must sweep every missing path")
+        bad = ml.SharedCache("/proc/dedup-nope/x.sqlite3")
+        check(bad.degraded and bad.get(f, "k") is None and bad.put(f, "k", "v", None) is False,
+              "unwritable cache must degrade quietly")
+        bad.commit()
+        bad.close()
+        check(bad.prune([tmp]) == 0, "degraded prune must be 0")
+        c2 = ml.SharedCache(tmp + "/race.sqlite3")
+        open(fresh, "ab").write(b"1")
+        os.utime(fresh, (old, old))
+        st0 = os.stat(fresh)
+        c2.put(fresh, "sha256", "v", None)
+        c2.commit()
+        real_lock = c2.lock
+
+        class FlakyLock:
+            def __enter__(self):
+                if c2.db is not None:
+                    c2.db.close()
+                    c2.db = None
+                return real_lock.__enter__()
+
+            def __exit__(self, *a):
+                return real_lock.__exit__(*a)
+
+        c2.lock = FlakyLock()
+        try:
+            check(c2.get(fresh, "sha256") is None, "degrade mid-get must be a miss")
+            check(c2.put_if_unchanged(fresh, "sha256", "v", None, st0) is False,
+                  "degrade mid-put must refuse")
+            c2.commit()
+            c2.close()
+        except AttributeError as e:
+            check(False, f"concurrent degrade raised AttributeError: {e}")
+        finally:
+            c2.lock = real_lock
+        import stat as statmod
+        check(statmod.S_IMODE(os.stat(cpath).st_mode) == 0o600,
+              "cache file must be 0600, got %s" % oct(statmod.S_IMODE(os.stat(cpath).st_mode)))
+        check(statmod.S_IMODE(os.stat(os.path.dirname(cpath)).st_mode) == 0o700,
+              "cache dir must be 0700")
+        import subprocess as sp
+        calls = []
+        orig_run = sp.run
+
+        def boom(*a, **k):
+            calls.append(1)
+            raise OSError("no exiftool")
+
+        ml._EXIFTOOL_VERSION = None
+        ml._EXIFTOOL_PROBED = False
+        sp.run = boom
+        try:
+            check(ml.exiftool_version() is None, "missing exiftool must read as None")
+            ml.exiftool_version()
+            ml.exiftool_version()
+        finally:
+            sp.run = orig_run
+            ml._EXIFTOOL_VERSION = None
+            ml._EXIFTOOL_PROBED = False
+        check(len(calls) == 1, f"missing exiftool re-spawned {len(calls)}x, want 1")
+        real_reader = ml.exiftool_json
+
+        def fake(paths, extra=None):
+            return {os.path.abspath(p): {"Make": "X", "System:FileAccessDate": "t",
+                                         "System:FileInodeChangeDate": "t"} for p in paths}
+
+        ml.exiftool_json = fake
+        try:
+            row = ml.exiftool_json_cached(None, [f])[os.path.abspath(f)]
+            check("System:FileAccessDate" not in row and "System:FileInodeChangeDate" not in row,
+                  "cache=None must strip volatile tags too")
+            link = tmp + "/link.bin"
+            try:
+                os.symlink(f, link)
+            except OSError:
+                link = None
+            if link is None:
+                skip("symlink rows", "cannot create symlinks here")
+            else:
+                seeded = ml.SharedCache(tmp + "/sym.sqlite3")
+                out = ml.exiftool_json_cached(seeded, [f, link], versions={"t": 1})
+                a1, a2 = os.path.abspath(f), os.path.abspath(link)
+                check(out[a1] == out[a2] and out[a1] is not out[a2],
+                      "symlink rows must be equal but independent dicts")
+                out[a1]["Make"] = "MUT"
+                check(out[a2]["Make"] == "X", "mutating one symlink row leaked into the other")
+                check("System:FileAccessDate" not in out[a2], "cached rows must be stable")
+                seeded.close()
+        finally:
+            ml.exiftool_json = real_reader
+        check(ml.sha256_cached(c, f) is not None, "cross-skill sha256 read failed")
+        hits_before = c.hits("sha256")
+        ml.sha256_cached(c, f)
+        check(c.hits("sha256") == hits_before + 1, "unversioned sha256 must hit across callers")
+        c.commit()
+        import sqlite3
+        rows = sqlite3.connect(cpath).execute(
+            "SELECT versions FROM media_cache WHERE key='sha256'").fetchall()
+        check(rows and all(json.loads(v[0]) == {"_shared_cache": 1} for v in rows),
+              f"sha256 rows must be unversioned, got {rows}")
+        c.close()
+        lib, out = tmp + "/lib", tmp + "/out"
+        os.makedirs(lib)
+        open(lib + "/notes.txt", "w").write("hello")
+        os.utime(lib + "/notes.txt", (old, old))
+        young_txt = lib + "/syncing.txt"
+        open(young_txt, "w").write("sync")
+        r = run([sys.executable, "-I", SCRIPTS + "/scan.py", lib, "--out", out,
+                 "--min-age", "10", "--no-thumbs", "--cache", ""])
+        check(r.returncode == 0, "orphan-only scan with --cache '' failed: " + r.stderr[-400:])
+        if r.returncode == 0:
+            plan = json.load(open(out + "/plan.json"))
+            sk = {s["path"]: s["reason"] for s in plan["skipped"]}
+            check(young_txt in sk and "sync" in sk[young_txt],
+                  f"young orphan must be skipped as syncing ({sk})")
+            check(lib + "/notes.txt" not in sk, "aged orphan must not be skipped")
+            check("skipped: 1" in open(out + "/summary.txt").read(), "summary skipped count wrong")
+        shutil.rmtree(outside, ignore_errors=True)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
             print(f"FAIL: {tool} not found (run the doctor: scripts/check_prereqs.sh)")
             return 1
-    t0 = time.time()
-    part1()
-    part2_and_3()
-    takeout_cross_part_tests()
-    takeout_round2_tests()
-    print(f"\n{CHECKS} checks, {len(FAILS)} failure(s), {len(SKIPS)} skipped fixture(s), {time.time() - t0:.0f}s")
+    # P7: the scan's default cache lives under the user cache dir - point it at a
+    # temp dir for the whole suite (inherited by every scan/test subprocess), so
+    # no test ever writes to the real user cache. NOTE: HOME is left alone - the
+    # exiftool wrapper on this machine resolves its perl script via $HOME.
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_suite_xdg_"))
+    os.environ["XDG_CACHE_HOME"] = tmp + "/xdg"
+    try:
+        t0 = time.time()
+        part1()
+        part2_and_3()
+        takeout_cross_part_tests()
+        takeout_round2_tests()
+        part4_unit_skip()
+        part5_cache_edges()
+        print(f"\n{CHECKS} checks, {len(FAILS)} failure(s), {len(SKIPS)} skipped fixture(s), {time.time() - t0:.0f}s")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     for what, why in SKIPS:
         print(f"  skipped: {what}: {why}")
     return 1 if FAILS else 0
