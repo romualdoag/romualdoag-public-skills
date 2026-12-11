@@ -608,6 +608,49 @@ def wa_tests(w):
     return r
 
 
+def o18_wa_video_tests(w):
+    """O18: WhatsApp videos invent time as QuickTime HH:MM == counter with :04 seconds
+    (local time) -> YYYY-MM-DD_000000_NNNN, ok, flag wa_invented_time, no anchor review.
+    Other seconds values are unchanged."""
+    import datetime as dt
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ml_o18", f"{SCRIPTS}/medialib.py")
+    ml = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ml)
+    D = dt.datetime
+    r = {}
+    r["O18 unit: video :04 with counter HH:MM is invented"] = bool(
+        ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 4))
+        and ml.wa_invented("VID-20200315-WA0031.mov", D(2020, 3, 15, 0, 31, 4)))
+    r["O18 unit: photo :04 is NOT invented, :05 never is"] = not (
+        ml.wa_invented("IMG-20200315-WA0031.jpg", D(2020, 3, 15, 0, 31, 4))
+        or ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 5))
+        or ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 0, 1)))
+    lib, dest = f"{w}/o18lib", f"{w}/o18dest"
+    vid(f"{lib}/v/VID-20200315-WA0031.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0031.mp4", "-QuickTime:CreateDate=2020:03:15 00:31:04")
+    vid(f"{lib}/v/VID-20200315-WA0032.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0032.mp4", "-QuickTime:CreateDate=2020:03:15 00:32:05")
+    plan, _ = run_scan(lib, dest, f"{w}/o18plan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+           for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib)
+           for row in csv.DictReader(open(f"{w}/o18plan/review.csv"))}
+    k = "v/VID-20200315-WA0031.mp4"
+    r["O18 WA video :04 -> placeholder, ok, flagged, no anchor review"] = (
+        ops.get(k) == "2020/2020-03-15_000000_0001.mp4"
+        and dates[k]["status"] == "ok"
+        and dates[k]["flags"] == ["wa_invented_time"]
+        and dates[k].get("wa_invented_time") is True
+        and k not in rev)
+    k2 = "v/VID-20200315-WA0032.mp4"
+    r["O18 other seconds (:05) unchanged, never a placeholder"] = (
+        "wa_invented_time" not in dates[k2]["flags"]
+        and not ops.get(k2, "").endswith("_000000_0001.mp4"))
+    return r
+
+
 def wa_anchor_tests(w):
     """O10: the WhatsApp filename day is the anchor; whole-hour-shifted sidecars are copies."""
     r = {}
@@ -1958,6 +2001,7 @@ def main():
     loops.update(g5_tests(w))
     loops.update(g5_unit_exclusion(w))
     loops.update(wa_tests(w))
+    loops.update(o18_wa_video_tests(w))
     loops.update(wa_anchor_tests(w))
     loops.update(utc_name_tests(w))
     loops.update(apple_tests(w))

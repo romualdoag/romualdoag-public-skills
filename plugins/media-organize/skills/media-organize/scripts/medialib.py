@@ -453,6 +453,8 @@ def strip_nsfw_marker(name):
 
 # WhatsApp writes an EXIF DateTimeOriginal whose HH:MM is its own file counter (WA0012 -> 00:12)
 # with :00 seconds; only the day is real (references/date-sources.md "WhatsApp invented time").
+# WhatsApp videos write the same counter into QuickTime:CreateDate with :04 seconds,
+# in local time (O18).
 WA_INVENTED_FLAG = "wa_invented_time"
 WA_NAME_RE = re.compile(r"(?<![A-Za-z])(?:IMG|VID)-" + _Y + _MO + _D + r"-WA(?P<n>\d{4})(?!\d)")
 
@@ -468,7 +470,9 @@ def wa_counter_times(n):
 
 def wa_invented(name, naive):
     """True when `naive` (an EXIF-style local time) is the time WhatsApp invented for file
-    `name`: same day as the name, seconds == 0 and HH:MM in wa_counter_times(counter)."""
+    `name`: same day as the name, no sub-seconds, HH:MM in wa_counter_times(counter),
+    and seconds == 0 (stills and videos) or seconds == 4 (videos only: QuickTime
+    CreateDate written in local time with :04, O18)."""
     m = WA_NAME_RE.search(os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[0])
     if not m or naive is None:
         return False
@@ -476,8 +480,16 @@ def wa_invented(name, naive):
         day = dt.date(int(m.group("y")), int(m.group("m")), int(m.group("d")))
     except ValueError:
         return False
-    return (naive.date() == day and naive.second == 0 and naive.microsecond == 0
-            and (naive.hour, naive.minute) in wa_counter_times(m.group("n")))
+    if naive.date() != day or naive.microsecond != 0:
+        return False
+    if (naive.hour, naive.minute) not in wa_counter_times(m.group("n")):
+        return False
+    if naive.second == 0:
+        return True
+    if naive.second == 4:
+        ext = os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[1].lower().lstrip(".")
+        return ext in VIDEO_EXT
+    return False
 
 
 def date_from_filename(name, tz=None):
@@ -706,11 +718,19 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     device_local = bool(r_qt and fn_local and fn_local[1] and not utc_name
                         and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
     name_from_qt = bool(r_qt and utc_name and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
+    # WhatsApp videos write the counter into QuickTime:CreateDate as HH:MM with :04
+    # seconds in LOCAL time (O18): never UTC-convert the raw value, so wa_invented
+    # sees the counter and drops it. The invented value is not a camera clock.
+    wa_qt_local = bool(is_video and r_qt and wa_invented(media_path, r_qt[0]))
     qt_val = None
     if r_qt:
         if device_local:
             qt_val = ("QuickTime CreateDate (device wrote local time)", r_qt[0],
                       "raw value equals the camera filename time, so it is local, not UTC", False)
+        elif wa_qt_local:
+            qt_val = ("QuickTime CreateDate (WhatsApp invented time, local)", r_qt[0],
+                      "raw HH:MM equals the WA counter with :04 seconds, so it is local, not UTC",
+                      False)
         elif video_utc:
             qt_val = ("QuickTime CreateDate (UTC)", utc_to_local(r_qt[0], eff_tz),
                       f"UTC converted to local with {how}", assumed)
@@ -823,9 +843,10 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                          note=(c["note"] + " - " if c["note"] else "") +
                          f"WhatsApp: {e['source']} shifted by {h:+d} h (same mm:ss), a copy, not a clock")
     # WhatsApp names its files IMG-YYYYMMDD-WAnnnn and writes an EXIF time that is only the
-    # counter (HH:MM == counter as HHMM, :00): drop every in-file/sidecar/Takeout time that is that
-    # invented value, and every whole-hour-shifted copy of it; a real time from any origin then
-    # wins as usual, else the day is kept.
+    # counter (HH:MM == counter as HHMM, :00; videos: QuickTime with :04, local): drop
+    # every in-file/sidecar/Takeout time that is that invented value, and every
+    # whole-hour-shifted copy of it; a real time from any origin then wins as usual,
+    # else the day is kept.
     wa_dropped = [c for c in cands if c["source"] not in ("filename", "folder name")
                   and wa_invented(media_path, c["datetime"])]
     dropped_src = {c["source"] for c in wa_dropped}

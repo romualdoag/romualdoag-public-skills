@@ -76,10 +76,12 @@ Informational only: an XMP sidecar date that differs from the embedded EXIF
 
 WhatsApp names media `IMG-YYYYMMDD-WAnnnn` / `VID-...` and writes an EXIF
 `DateTimeOriginal` whose HH:MM is its own counter with `:00` seconds (WA0012 -> 00:12).
-Only the day is real. A candidate (EXIF/CreateDate/Keys, XMP sidecar, Takeout, QuickTime)
+WhatsApp videos write the same counter into `QuickTime:CreateDate` with `:04` seconds,
+in local time (O18). Only the day is real. A candidate (EXIF/CreateDate/Keys, XMP sidecar, Takeout, QuickTime)
 is **invented** when ALL hold: the name is WhatsApp-shaped (`IMG|VID`, 4-digit counter,
 `.nsfw`, ` (n)` and `Copy of` variants included); its date equals the filename date;
-seconds == 0 (no sub-seconds); and (HH, MM) is the counter digits read as HHMM
+seconds == 0 (no sub-seconds) - or seconds == 4 for video files (the QuickTime `:04`
+form, local time, never UTC-converted); and (HH, MM) is the counter digits read as HHMM
 (`WA0130` -> 01:30; needs HH < 24, MM < 60). Anything else is a real time and behaves as
 before. The "minutes since midnight" reading (`WA0075` -> 01:15) is **not** used (user
 decision 2026-12-10: the timeline keeps the HHMM pattern only), so `WA0075` at 01:15:00 is a
