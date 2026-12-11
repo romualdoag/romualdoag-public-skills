@@ -65,8 +65,11 @@ python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR ...] 
     [--cache FILE] [--workers N] [--min-age MIN] [--exact-only] [--no-thumbs] \
     [--min-size BYTES] [--quarantine DIR]
 ```
-`--cache` reuses hashes between runs; `--exact-only` only compares identical bytes (fast first
-pass); `--no-thumbs` skips `report.html`/thumbnails. Report thumbnails are decoded
+`--cache FILE` (shared content cache; default under the user cache dir, reuses reads
+across runs - a young file or a cloud placeholder holds back its WHOLE capture unit).
+The cache stores file paths with sizes, hashes, perceptual fingerprints and full exiftool
+rows (dates, GPS) - no media bytes; `--cache ""` disables it. `--exact-only` only compares
+identical bytes (fast first pass); `--no-thumbs` skips `report.html`/thumbnails. Report thumbnails are decoded
 through the same pipeline as the comparison (EXIF orientation and video rotation
 applied), so the reviewed picture is the compared one. Writes `plan.json`, `report.csv`,
 `report.html` (+ `thumbs/`) and `summary.txt`. Comparing every file by content takes time on

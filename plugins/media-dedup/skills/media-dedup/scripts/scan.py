@@ -13,6 +13,13 @@ compared, empty (0-byte) files are only listed as skipped, and a previous custom
 always skipped). Missing scan folders are refused (a typo'd --reference must never
 silently drop protection).
 
+--cache: shared content cache (default: the user cache dir file from
+  medialib.default_cache_path(); pass "" to disable). File paths with sizes,
+  SHA-256/partial hashes, perceptual features and exiftool rows (dates, GPS when
+  present) - no media bytes. A young file or a cloud placeholder is never
+  stored, and holds back its WHOLE capture unit (still + Live video + sidecars):
+  the unit waits together instead of being split across runs.
+
 Tiers:
   exact    identical bytes (size -> partial hash -> SHA-256)
   same     the same picture/video in another file (re-encoded, resized, HEIC vs
@@ -47,7 +54,6 @@ import json
 import math
 import os
 import re
-import sqlite3
 import stat
 import subprocess
 import sys
@@ -75,7 +81,8 @@ LIVE_MAX_S = 4.5  # s, Takeout Live/motion part ceiling (same evidence convert N
 
 # ------------------------------------------------------------------ args / walk
 def parse_args(argv):
-    a = {"roots": [], "out": None, "ref": [], "cache": None, "workers": os.cpu_count() or 4,
+    a = {"roots": [], "out": None, "ref": [], "cache": ml.default_cache_path(),
+         "workers": os.cpu_count() or 4,
          "min_age": 10.0, "exact_only": False, "thumbs": True, "min_size": 0, "quarantine": None}
     i = 0
     while i < len(argv):
@@ -113,8 +120,13 @@ def parse_args(argv):
     return a
 
 
-def walk(roots, min_age, min_size=0, exclude=()):
-    now = dt.datetime.now().timestamp()
+def walk(roots, min_age=None, min_size=0, exclude=()):
+    """Hardened walk: symlinks never followed, only regular non-empty files listed
+    (plus --min-size / --quarantine exclusion). Freshness (min_age) and cloud
+    placeholders are NOT decided here: they wait for the WHOLE capture unit gate
+    after build_units (see main), so a young Live video or sidecar still holds
+    back its still - never just itself. min_age is accepted for compatibility
+    and ignored."""
     # realpath (not abspath): a relative root and a symlinked parent must still match
     # an excluded dir spelled differently (e.g. /var/... vs /private/var/...).
     excl = [os.path.realpath(e) for e in exclude]
@@ -173,13 +185,7 @@ def walk(roots, min_age, min_size=0, exclude=()):
                 if min_size and st.st_size < min_size:
                     skipped.append((p, f"smaller than --min-size {min_size} bytes"))
                     continue
-                if getattr(st, "st_flags", 0) & 0x40000000 or \
-                        (st.st_size > 0 and getattr(st, "st_blocks", 1) == 0):
-                    skipped.append((p, "cloud placeholder not downloaded"))
-                elif min_age and now - st.st_mtime < min_age * 60:
-                    skipped.append((p, f"modified < {min_age:g} min ago (still syncing?)"))
-                else:
-                    files.append((root, p, st.st_size, st.st_mtime))
+                files.append((root, p, st.st_size, st.st_mtime))
     return files, skipped
 
 
@@ -611,36 +617,26 @@ def guard_live_units(units, meta, walked=None):
     return splits
 
 
-# ------------------------------------------------------------------ cache
-class Cache:
-    def __init__(self, path):
-        import threading
-        self.lock = threading.Lock()
-        self.db = None
-        if path:
-            os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-            self.db = sqlite3.connect(path, check_same_thread=False)
-            self.db.execute("CREATE TABLE IF NOT EXISTS f (path TEXT, size INT, mtime REAL, "
-                            "v INT, field TEXT, value TEXT, PRIMARY KEY (path, field))")
+# ------------------------------------------------------------------ content cache
+# Payload versions for this scan's SharedCache entries: perceptual-feature and
+# hash entries are only reused when the decode/hash pipeline is unchanged.
+VERSIONS = {"dedup": CACHE_VERSION}
 
-    def get(self, u, field):
-        if not self.db:
-            return None
-        with self.lock:
-            r = self.db.execute("SELECT value FROM f WHERE path=? AND field=? AND size=? AND mtime=? "
-                                "AND v=?", (u["path"], field, u["size"], u["mtime"], CACHE_VERSION)).fetchone()
-        return json.loads(r[0]) if r else None
 
-    def put(self, u, field, value):
-        if self.db:
-            with self.lock:
-                self.db.execute("INSERT OR REPLACE INTO f VALUES (?,?,?,?,?,?)",
-                                (u["path"], u["size"], u["mtime"], CACHE_VERSION, field, json.dumps(value)))
-
-    def commit(self):
-        if self.db:
-            with self.lock:
-                self.db.commit()
+def part_hash(u, cache, min_age_s=0):
+    """First+last 64 KB fingerprint, cached with stat-before/stat-after discipline."""
+    if cache is None:
+        return sha256(u["path"], True)
+    try:
+        st0 = os.stat(os.path.realpath(u["path"]))
+    except OSError:
+        return sha256(u["path"], True)
+    got = cache.get(u["path"], "part", VERSIONS)
+    if got is not None:
+        return got
+    h = sha256(u["path"], True)
+    cache.put_if_unchanged(u["path"], "part", h, VERSIONS, st0, min_age_s)
+    return h
 
 
 def sha256(path, partial=False):
@@ -797,17 +793,26 @@ def aspect(u):
 
 
 # ------------------------------------------------------------------ perceptual features
-def features(u, cache):
-    c = cache.get(u, "feat")
-    if c is not None:
-        return c
+def features(u, cache, min_age_s=0):
+    if cache is not None:
+        try:
+            st0 = os.stat(os.path.realpath(u["path"]))
+        except OSError:
+            st0 = None
+        if st0 is not None:
+            c = cache.get(u["path"], "feat", VERSIONS)
+            if c is not None:
+                return c
+    else:
+        st0 = None
     if u["kind"] == "image":
         h = sl.image_hashes(u["path"])
         f = {"img": list(h) if h else None}
     else:
         vh = sl.video_hashes(u["path"], u["duration"])
         f = {"vid": [list(x) if x else None for x in vh]}
-    cache.put(u, "feat", f)
+    if cache is not None and st0 is not None:
+        cache.put_if_unchanged(u["path"], "feat", f, VERSIONS, st0, min_age_s)
     return f
 
 
@@ -1065,15 +1070,45 @@ def main():
         if not os.path.isdir(r):
             sys.exit(f"scan path is not a directory: {r} (typo? a --reference folder must exist)")
     os.makedirs(out, exist_ok=True)
-    cache = Cache(a["cache"] or os.path.join(out, "cache.sqlite"))
+    min_age_s = a["min_age"] * 60
+    now = dt.datetime.now().timestamp()
+    cache = ml.SharedCache(a["cache"]) if a["cache"] else None
     excl = [a["quarantine"]] if a["quarantine"] else []
     files, skipped = walk(a["roots"], a["min_age"], a["min_size"], excl)
     files = list({f[1]: f for f in files}.values())  # a reference nested in a root is walked twice
     units, tq = build_units(files)
     units.sort(key=pathkey)  # no dependence on walk order
+    # Whole-unit gate (#88, same verdict text as the other scans): a capture
+    # unit (still + Live video + sidecars) waits together when any member is
+    # young or a cloud placeholder, so runs never split or half-hash a capture.
+    # Blocked units skip the metadata read and every hash below. Files no unit
+    # claims keep the old per-file verdict.
+    gated, skipped = [], skipped
+    for u in units:
+        reason = ml.unit_skip_reason([u["path"]] + u["sidecars"] + u["live"], now, min_age_s)
+        if reason is None:
+            gated.append(u)
+        else:
+            skipped.append((u["path"], reason))
+    covered = {p for u in units for p in [u["path"]] + u["sidecars"] + u["live"]}
+    for _, p, _, _ in files:
+        if p in covered:
+            continue
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        if ml.is_placeholder(p, st):
+            skipped.append((p, "cloud placeholder not downloaded"))
+        elif min_age_s and now - st.st_mtime < min_age_s:
+            skipped.append((p, f"modified < {a['min_age']:g} min ago (still syncing?)"))
+    units = gated
     print(f"{len(files)} files, {len(units)} media units; reading metadata ...", file=sys.stderr)
     live_paths = list(dict.fromkeys(p for u in units for p in u["live"]))
-    meta = ml.exiftool_json([u["path"] for u in units] + live_paths)
+    if cache is not None:
+        meta = ml.exiftool_json_cached(cache, [u["path"] for u in units] + live_paths, min_age_s=min_age_s)
+    else:
+        meta = ml.exiftool_json([u["path"] for u in units] + live_paths)
     for u in units:
         describe(u, meta)
     n_split = guard_live_units(units, meta, walked={os.path.abspath(f[1]) for f in files})
@@ -1101,23 +1136,21 @@ def main():
             continue
         part = defaultdict(list)
         for i in ids:
-            part[cache.get(units[i], "p") or sha256(units[i]["path"], True)].append(i)
+            part[part_hash(units[i], cache, min_age_s)].append(i)
         for ph, sub in part.items():
-            for i in sub:
-                cache.put(units[i], "p", ph)
             if len(sub) < 2:
                 continue
             full = defaultdict(list)
             for i in sub:
-                hh = cache.get(units[i], "s") or sha256(units[i]["path"])
-                cache.put(units[i], "s", hh)
+                hh = ml.sha256_cached(cache, units[i]["path"], VERSIONS, min_age_s)
                 units[i]["sha256"] = hh
                 full[hh].append(i)
             for hh, g in full.items():
                 g = sorted(g)
                 for i in g[1:]:
                     cls[rep(i)] = rep(g[0])
-    cache.commit()
+    if cache is not None:
+        cache.commit()
     members_of = defaultdict(list)          # class representative -> unit indices
     for i in range(len(units)):
         members_of[rep(i)].append(i)
@@ -1143,9 +1176,10 @@ def main():
         # ---- perceptual features (parallel)
         print(f"computing perceptual hashes with {a['workers']} workers ...", file=sys.stderr)
         with cf.ThreadPoolExecutor(a["workers"]) as ex:
-            for u, f in zip(units, ex.map(lambda u: features(u, cache), units)):
+            for u, f in zip(units, ex.map(lambda u: features(u, cache, min_age_s), units)):
                 u["feat"] = f
-        cache.commit()
+        if cache is not None:
+            cache.commit()
         # ---- images: candidates from a multi-index on 8 bytes of the pHash
         imgs = [i for i in members_of if units[i]["kind"] == "image" and units[i]["feat"].get("img")]
         chunks = defaultdict(set)
@@ -1288,7 +1322,8 @@ def main():
             for p in [mbr["path"]] + list(mbr["sidecars"]) + list(mbr["live"]):
                 if p not in manifest:
                     st = os.stat(p)
-                    manifest[p] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha256(p)}
+                    manifest[p] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                   "sha256": ml.sha256_cached(cache, p, VERSIONS, min_age_s)}
 
     plan = {"created": dt.datetime.now().isoformat(timespec="seconds"), "roots": a["roots"],
             "schema": 2, "manifest": manifest,
@@ -1314,6 +1349,14 @@ def main():
             w.writerow(["", "related", "review", r["a"], "", "", "", "", "", "", r["why"], r["b"]])
     if a["thumbs"]:
         write_html(out, out_groups, rel)
+    if cache is not None:
+        pruned = cache.prune(a["roots"])
+        print(f"content cache: sha256 {cache.hits('sha256')} hits {cache.misses('sha256')} misses, "
+              f"partial {cache.hits('part')} hits {cache.misses('part')} misses, "
+              f"features {cache.hits('feat')} hits {cache.misses('feat')} misses, "
+              f"exiftool {cache.hits('exiftool')} hits {cache.misses('exiftool')} misses, "
+              f"pruned {pruned} ({a['cache']})", file=sys.stderr)
+        cache.close()
     n_q = sum(1 for g in out_groups for m in g["members"] if not m["keep"])
     freed = sum(m["size"] for g in out_groups for m in g["members"] if not m["keep"])
     lines = [f"scanned: {len(files)} files, {len(units)} media units ({sum(u['kind'] == 'image' for u in units)} "

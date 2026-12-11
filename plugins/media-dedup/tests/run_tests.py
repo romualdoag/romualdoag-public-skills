@@ -21,6 +21,7 @@ and counted; nothing is skipped silently. Dependent pairs are then not asserted.
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -1064,17 +1065,90 @@ def takeout_round2_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ------------------------------------------------------------------ Part 4c: whole-unit skip + shared cache (#88)
+def part4_unit_skip():
+    """X03 follow-up (#88): a Live pair with one young member is skipped WHOLE -
+    the still is not hashed, grouped or moved - and a second scan of the
+    unchanged library re-hashes 0 files. Fails on the pre-#88 scan, where the
+    still was grouped with byte-identical copies while its .mov waited alone."""
+    if "libx264" not in encoders():
+        skip("whole-unit skip (Live pair)", "this ffmpeg has no libx264 encoder")
+        return
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_unitskip_"))
+    try:
+        lib, out = tmp + "/lib", tmp + "/out"
+        os.makedirs(lib)
+        photo(lib + "/still.jpg", 21)
+        shutil.copy2(lib + "/still.jpg", lib + "/still_copy.jpg")
+        photo(lib + "/IMG_8001.jpg", 21)  # byte-identical still, but Live-paired
+        video(lib + "/IMG_8001.mov", seconds=2, audio="anullsrc=r=44100:cl=mono")
+        for p in (lib + "/still.jpg", lib + "/still_copy.jpg", lib + "/IMG_8001.jpg"):
+            os.utime(p, (STAMP, STAMP))
+        # the .mov keeps its fresh mtime: the young member of the Live unit
+
+        def scan1():
+            return run([sys.executable, "-I", SCRIPTS + "/scan.py", lib, "--out", out,
+                        "--min-age", "10", "--no-thumbs", "--workers", "2"])
+
+        r = scan1()
+        check(r.returncode == 0, "unit-skip scan.py failed: " + r.stdout[-300:] + r.stderr[-600:])
+        if r.returncode != 0:
+            return
+        with open(out + "/plan.json") as f:
+            plan = json.load(f)
+        skipped = {s["path"]: s["reason"] for s in plan["skipped"]}
+        reason = skipped.get(lib + "/IMG_8001.jpg", "")
+        check("IMG_8001.mov" in reason and "unit" in reason,
+              f"Live still not skipped whole (reason: {reason!r})")
+        grouped = [m["path"] for g in plan["groups"] for m in g["members"]]
+        check(lib + "/IMG_8001.jpg" not in grouped and lib + "/IMG_8001.mov" not in grouped,
+              "young Live pair leaked into a duplicate group")
+        dup = [g for g in plan["groups"]
+               if {m["path"] for m in g["members"]} == {lib + "/still.jpg", lib + "/still_copy.jpg"}]
+        check(len(dup) == 1 and dup[0]["tier"] == "exact",
+              "the ageing duplicate pair should still group exact")
+        misses1 = [int(n) for n in re.findall(r"(\d+) misses", r.stderr)]
+        check(sum(misses1) > 0, f"first scan should hash (misses: {misses1})")
+        check(os.path.isfile(os.environ["XDG_CACHE_HOME"] + "/media-tools/shared-cache.sqlite3"),
+              "shared cache not written to the temp XDG_CACHE_HOME")
+        check(not os.path.exists(out + "/cache.sqlite"),
+              "per-plan cache.sqlite should be gone (shared cache now)")
+
+        r = scan1()
+        check(r.returncode == 0, "re-scan failed: " + r.stderr[-600:])
+        misses2 = [int(n) for n in re.findall(r"(\d+) misses", r.stderr)]
+        check(misses2 and sum(misses2) == 0,
+              f"second scan of the unchanged library re-hashed (misses: {misses2})")
+        with open(out + "/plan.json") as f:
+            plan2 = json.load(f)
+        plan.pop("created", None)
+        plan2.pop("created", None)
+        check(plan == plan2, "re-scan plan differs (minus created)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
             print(f"FAIL: {tool} not found (run the doctor: scripts/check_prereqs.sh)")
             return 1
-    t0 = time.time()
-    part1()
-    part2_and_3()
-    takeout_cross_part_tests()
-    takeout_round2_tests()
-    print(f"\n{CHECKS} checks, {len(FAILS)} failure(s), {len(SKIPS)} skipped fixture(s), {time.time() - t0:.0f}s")
+    # P7: the scan's default cache lives under the user cache dir - point it at a
+    # temp dir for the whole suite (inherited by every scan/test subprocess), so
+    # no test ever writes to the real user cache. NOTE: HOME is left alone - the
+    # exiftool wrapper on this machine resolves its perl script via $HOME.
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_suite_xdg_"))
+    os.environ["XDG_CACHE_HOME"] = tmp + "/xdg"
+    try:
+        t0 = time.time()
+        part1()
+        part2_and_3()
+        takeout_cross_part_tests()
+        takeout_round2_tests()
+        part4_unit_skip()
+        print(f"\n{CHECKS} checks, {len(FAILS)} failure(s), {len(SKIPS)} skipped fixture(s), {time.time() - t0:.0f}s")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     for what, why in SKIPS:
         print(f"  skipped: {what}: {why}")
     return 1 if FAILS else 0

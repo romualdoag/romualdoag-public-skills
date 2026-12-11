@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Card D13 (audit A01): the 'same' tier must not chain and must not merge same-template
-documents. Runs scan.py end to end on small SYNTHETIC libraries in a temp dir (HOME and cache
-pointed there too) and asserts on plan.json.
+documents. Runs scan.py end to end on small SYNTHETIC libraries in a temp dir (the
+shared cache pointed there too via XDG_CACHE_HOME) and asserts on plan.json.
 
 - chain A~B~C with A != C: no group holds both A and C, whichever file is the keeper, and the
   file left out is listed as related;
@@ -39,7 +39,9 @@ def scan(tmp, lib, ref=None):
         for d, _, fs in os.walk(base):
             for f in fs:
                 os.utime(os.path.join(d, f), (STAMP, STAMP))
-    env = dict(os.environ, HOME=tmp, XDG_CACHE_HOME=os.path.join(tmp, "xdg"))
+    # P7: the shared cache goes to the temp dir via XDG_CACHE_HOME. HOME is left
+    # alone: some exiftool installs resolve their helpers via $HOME.
+    env = dict(os.environ, XDG_CACHE_HOME=os.path.join(tmp, "xdg"))
     cmd = [sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib, "--out", out, "--min-age", "0",
            "--no-thumbs", "--workers", "2"]
     if ref:
