@@ -289,12 +289,19 @@ Measured on synthetic VP9 re-encode chains (3 clips: moving testsrc2, moving man
 near-static still with sensor noise; `tests/calibrate.py` plus a D17 probe of VP9
 chains and VP9-built DIFF variants):
 
-- Two independent same-master VP9 CRF 40 encodes are byte-identical (the encoder is
-  deterministic): mean 0.0 on all 3 clips.
+- Two same-master VP9 CRF 40 encodes are pixel-identical (mean 0.0 on all 3 clips)
+  but NOT byte-identical: the Matroska muxer writes a fresh UID / encoder string
+  per file (verified: same size, different SHA-256, even with `-threads 1`), so no
+  cross-version/thread stability is claimed - only the chained generation is informative.
 - Second VP9 generation (VP9 of the VP9 copy, Takeout-of-Takeout shape): worst mean
   3.20 (mandelbrot, ratio x0.80), 0.52 (testsrc2), 2.45 (static, where VP9 smooths
   the sensor noise). All pass at mean <= 4. `calibrate.py` now builds this `vp9_gen2`
-  SAME variant on every run.
+  SAME variant on every run, with audio re-encoded to Opus like the real shape
+  (measured Opus-of-Opus still compares same: ncc 0.99, level dev 1.6 dB).
+- Cross-encoder SAME (`vp9_xcode`: the H.264 CRF 28 copy re-encoded to VP9, the
+  Apple-vs-Takeout shape): worst mean ~0.9, safely SAME. It tracks the A01 gap
+  without reproducing it (real pairs carry extra grade/scale/HDR tone-map
+  differences, so those pairs stay `related`, never moved - the safe direction).
 - Cross-master / cross-CRF / half-scale VP9 pairs (the Apple-vs-Takeout shape):
   worst mean 0.61. The A01 near-misses (4.1-5.8) do not reproduce on synthetic
   chains; real copies carry extra differences (grade, scale, HDR tone-map), so those
@@ -311,8 +318,11 @@ on both synthetic and real numbers:
 
 So any raise to 5+ breaks the gate while no synthetic SAME needs it (worst 3.20).
 Guard: `test_verify.py::Videos::test_vp9_two_generation_chain_is_same_and_bright6_keeps_margin`
-pins VIDEO_MEAN == 4.0 and the >= 1.5x DIFF margin; it fails with VIDEO_MEAN = 6
+pins VIDEO_MEAN == 4.0, asserts the cumulative 2-generation chain (orig -> g2) is
+same - not just the 1-generation delta (g1 -> g2) - and the >= 1.5x DIFF mean margin;
+it fails with VIDEO_MEAN = 5 (7.44 / 5 = 1.49x) and 6 (1.24x)
 (checked by mutating the constant: FAIL before, OK after restoring).
+max_tile (1.20x) is excluded from the guard by design: below 1.5x even at mean 4.
 
 Rerun note (ffmpeg 7.1.5, Debian): this run's H.264 CRF 28 of the mandelbrot clip
 reaches max tile 10.40 (x1.04, mean 3.10) - above the 9.53 recorded earlier

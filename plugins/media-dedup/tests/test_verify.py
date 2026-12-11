@@ -385,13 +385,20 @@ class Videos(Tmp):
     def test_vp9_two_generation_chain_is_same_and_bright6_keeps_margin(self):
         # D17 decision (references/thresholds.md): VIDEO_MEAN stays 4.0, no
         # codec-aware exception. A second VP9 generation (Takeout-of-Takeout shape)
-        # is "same" with margin, while a whole-clip +6 % brightness DIFF from the
-        # same VP9 keeps a mean margin >= 1.5x. Fail-before: with VIDEO_MEAN raised
-        # to 6 (the rejected alternative) the margin assertion fails.
-        if " libvpx-vp9 " not in subprocess.run(
-                ["ffmpeg", "-hide_banner", "-encoders"],
-                capture_output=True, text=True).stdout:
+        # is "same" with margin, measured BOTH as the 1-generation delta (g1 -> g2)
+        # and as the cumulative 2-generation chain (orig -> g2), while a whole-clip
+        # +6 % brightness DIFF from the same VP9 keeps a mean margin >= 1.5x.
+        # Fail-before: with VIDEO_MEAN raised to 5 the margin assertion fails
+        # (worst 7.44 / 5 = 1.49x; at 6: 1.24x). max_tile (1.20x) is excluded from
+        # the guard by design: it sits below 1.5x even at mean 4, so brightness is
+        # a mean-decided DIFF. b6 uses the same CRF 40 as the chain (measured
+        # CRF 20 vs 40: mean 7.44 vs 7.47, same verdict).
+        enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
+                             capture_output=True, text=True).stdout
+        if " libvpx-vp9 " not in enc:
             self.skipTest("no libvpx-vp9 encoder")
+        if " libopus " not in enc:
+            self.skipTest("no libopus encoder")
         self.assertEqual(sl.VIDEO_MEAN, 4.0)  # D17 pins the threshold
         g1 = self.p("vp9g1.webm")
         ff("-i", self.orig, "-c:v", "libvpx-vp9", "-crf", "40", "-b:v", "0",
@@ -399,18 +406,22 @@ class Videos(Tmp):
         g2 = self.p("vp9g2.webm")
         ff("-i", g1, "-c:v", "libvpx-vp9", "-crf", "40", "-b:v", "0",
            "-c:a", "libopus", "-b:a", "64k", g2)
-        ok, why = scan.same_video(vunit(g1), vunit(g2))
-        self.assertTrue(ok, why)
+        ok12, why12 = scan.same_video(vunit(g1), vunit(g2))
+        self.assertTrue(ok12, why12)
+        ok02, why02 = scan.same_video(self.u_orig, vunit(g2))
+        self.assertTrue(ok02, why02)  # cumulative 2-generation loss, not just g1 -> g2
         b6 = self.p("vp9bright6.webm")
-        ff("-i", g1, "-vf", "eq=brightness=0.06", "-c:v", "libvpx-vp9", "-crf", "20",
+        ff("-i", g1, "-vf", "eq=brightness=0.06", "-c:v", "libvpx-vp9", "-crf", "40",
            "-b:v", "0", "-c:a", "copy", b6)
-        ok, why = scan.same_video(vunit(g1), vunit(b6))
-        self.assertFalse(ok, why)
+        ok_b6, why_b6 = scan.same_video(vunit(g1), vunit(b6))
+        self.assertFalse(ok_b6, why_b6)
         ug, ub = vunit(g1), vunit(b6)
-        ok, why, det = sl.verify_video_frames(g1, b6, (640, 360), (640, 360),
+        vok, vwhy, det = sl.verify_video_frames(g1, b6, (640, 360), (640, 360),
                                               ug["duration"], ub["duration"],
                                               all_points=True)
-        worst = max(c["mean"] for _, c in det)
+        self.assertFalse(vok, vwhy)
+        self.assertTrue(det, "no frame details measured")
+        worst = max(c["mean"] for _, c in det if c["mean"] is not None)
         self.assertGreaterEqual(worst / sl.VIDEO_MEAN, 1.5,
                                 f"DIFF mean margin {worst / sl.VIDEO_MEAN:.2f}x < 1.5x")
 
