@@ -496,6 +496,27 @@ def wa_invented(name, naive, subsec=""):
     return False
 
 
+def wa_takeout_renamed(media_path, meta):
+    """True when Takeout renamed a WhatsApp file and the WA counter was lost (O19).
+
+    Google Takeout renames some WhatsApp images to `<date>(<n>).jpg`: the name
+    carries no WA counter, but the file keeps `Software=WhatsApp`, an invented
+    `:00` capture time and no camera `Make`. The day is right, the time is
+    invented: such files get the same U3 placeholder treatment. A real camera
+    photo (a `Make`, or no WhatsApp `Software`) is never affected."""
+    stem = os.path.splitext(strip_nsfw_marker(os.path.basename(media_path)))[0]
+    if WA_NAME_RE.search(stem):
+        return False  # the counter survived: the U3 rule handles it
+    if not date_from_filename(media_path):
+        return False  # no date in the name: the day cannot be confirmed
+    sw = str(tag(meta, "Software") or "")
+    if "whatsapp" not in sw.lower():
+        return False
+    if tag(meta, "Make"):
+        return False
+    return True
+
+
 def date_from_filename(name, tz=None):
     stem = os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[0]
     # Unix timestamps in names (iOS screen recordings RPReplay_Final<unix>, many apps): UTC
@@ -862,6 +883,21 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                   and wa_invented(media_path, c["datetime"], c.get("subsec"))]
     dropped_src = {c["source"] for c in wa_dropped}
     wa_dropped += [c for c in cands if c.get("wa_copy_of") in dropped_src and c not in wa_dropped]
+    # Takeout-renamed WhatsApp files (O19): no WA counter in the name, but Software
+    # says WhatsApp and there is no camera Make. The in-file :00 capture time (no
+    # sub-seconds, same day as the name) is invented: drop it so a real time from
+    # another origin wins, else the filename day is kept as a U3 placeholder.
+    wa_renamed = wa_takeout_renamed(media_path, meta)
+    wa_renamed_dropped = []
+    if wa_renamed and fn_local:
+        wa_renamed_dropped = [
+            c for c in cands
+            if c["source"] not in ("filename", "folder name")
+            and c["origin"] in ("camera", "device-utc")
+            and c["datetime"].date() == fn_local[0].date()
+            and c["datetime"].second == 0 and c["datetime"].microsecond == 0
+            and not c.get("subsec")]
+        wa_dropped += [c for c in wa_renamed_dropped if c not in wa_dropped]
     if wa_dropped:
         cands = [c for c in cands if c not in wa_dropped]
 
@@ -955,9 +991,10 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                 else:
                     flags.append(f"conflict: disagrees with {c['source']} ({c['datetime']:%Y-%m-%d %H:%M}) "
                                  f"by {delta / 86400:.1f} days")
-    wa_flag = bool(wa_dropped and chosen and chosen["source"] == "filename"
-                   and WA_NAME_RE.search(os.path.basename(media_path))
-                   and not chosen_has_time(chosen))
+    wa_flag = bool(chosen and chosen["source"] == "filename"
+                   and not chosen_has_time(chosen)
+                   and ((wa_dropped and WA_NAME_RE.search(os.path.basename(media_path)))
+                        or (wa_renamed_dropped and wa_renamed)))
     if wa_flag:
         flags.append(WA_INVENTED_FLAG)
     status = "ok"

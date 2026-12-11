@@ -703,6 +703,45 @@ def o18_wa_video_tests(w):
         ops.get(k) == "2020/2020-03-15_000000_0004.mp4"
         and dates[k]["flags"] == ["wa_invented_time"] and dates[k]["status"] == "ok"
         and k not in rev)
+
+
+def o19_takeout_renamed_wa_tests(w):
+    """O19: Takeout-renamed WhatsApp files (`<date>(<n>).jpg`, counter lost) with
+    Software=WhatsApp, :00, no Make -> YYYY-MM-DD_000000_NNNN + flag, never ok
+    with the invented time. A real camera photo with :00 and a Make is untouched."""
+    import datetime as dt
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ml_o19", f"{SCRIPTS}/medialib.py")
+    ml = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ml)
+    r = {}
+    r["O19 unit: WA-renamed profile detected"] = bool(
+        ml.wa_takeout_renamed("2020-01-02(1).jpg", {"Software": "WhatsApp"}))
+    r["O19 unit: Make / non-WA software / WA counter / dateless never match"] = not (
+        ml.wa_takeout_renamed("2020-01-02(1).jpg", {"Software": "WhatsApp", "Make": "Canon"})
+        or ml.wa_takeout_renamed("2020-01-02(1).jpg", {"Software": "Adobe"})
+        or ml.wa_takeout_renamed("IMG-20200315-WA0031.jpg", {"Software": "WhatsApp"})
+        or ml.wa_takeout_renamed("photo.jpg", {"Software": "WhatsApp"}))
+    lib, dest = f"{w}/o19lib", f"{w}/o19dest"
+    jpg(f"{lib}/t/2020-01-02(1).jpg")
+    exif(f"{lib}/t/2020-01-02(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:01:02 12:34:00")
+    jpg(f"{lib}/t/2020-01-02(2).jpg")
+    exif(f"{lib}/t/2020-01-02(2).jpg", "-Software=WhatsApp", "-Make=Canon",
+         "-DateTimeOriginal=2020:01:02 13:34:00")
+    plan, _ = run_scan(lib, dest, f"{w}/o19plan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+           for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    k = "t/2020-01-02(1).jpg"
+    r["O19 Takeout-renamed WA time -> placeholder + flag, never ok with 12:34"] = (
+        ops.get(k) == "2020/2020-01-02_000000_0001.jpg"
+        and dates[k]["status"] == "ok"
+        and dates[k]["flags"] == ["wa_invented_time"]
+        and dates[k].get("wa_invented_time") is True)
+    k2 = "t/2020-01-02(2).jpg"
+    r["O19 real camera photo with :00 and a Make is untouched"] = (
+        ops.get(k2) == "2020/2020-01-02_133400.jpg"
+        and "wa_invented_time" not in dates[k2]["flags"])
     return r
 
 
@@ -2057,6 +2096,7 @@ def main():
     loops.update(g5_unit_exclusion(w))
     loops.update(wa_tests(w))
     loops.update(o18_wa_video_tests(w))
+    loops.update(o19_takeout_renamed_wa_tests(w))
     loops.update(wa_anchor_tests(w))
     loops.update(utc_name_tests(w))
     loops.update(apple_tests(w))
