@@ -11,11 +11,17 @@ Tiers:
   same     the same picture/video in another file (re-encoded, resized, HEIC vs
            JPEG, rotated by EXIF): same aspect ratio, pHash distance <= 6 and EVERY
            tile of an 8x8 grid matching in colour, without a tonal shift, at a
-           common size (long side <= 512 px, <= half the smaller file); videos: same duration (+-1 %), pHash frame set, EVERY
+           common size (long side <= 512 px, <= half the smaller file), and no local
+           detail difference at the smaller file's native size (same-template documents
+           with other digits fail here); videos: same duration (+-1 %), pHash frame set, EVERY
            verification point 10..90 % matching at one common time offset, and the
            decoded audio matching (or both silent/without audio).
   related  similar but NOT the same (bursts, edits, crops, filters, HDR/normal,
            trimmed videos) - reported only, never moved.
+
+Groups are not transitive (card D13): a file joins a group only when it is verified same
+DIRECTLY with the keeper and with every other member (A~B and B~C with A != C never puts A
+and C together); a same pair left out this way is listed as related.
 
 In every exact/same group one keeper is chosen (see keeper_compare): reference folder >
 most pixels > bit depth > camera original (not re-encoded) > codec class > bitrate/size
@@ -376,6 +382,59 @@ def burst_guard(a, b):
     return (a["dto"], a["subsec"]) != (b["dto"], b["subsec"])
 
 
+def image_pair(A, B):
+    """Every check two still images go through: ("same", evidence), ("related", why) or
+    ("different", ""). Used for candidate pairs AND for the on-demand direct checks of the
+    grouping, so a member is never admitted on a weaker test than a candidate edge."""
+    fa, fb = (A.get("feat") or {}).get("img"), (B.get("feat") or {}).get("img")
+    if not fa or not fb:
+        return "different", ""
+    d = sl.ham(fa[0], fb[0])
+    if d > 12:
+        return "different", ""
+    if not A["pixels"] or not B["pixels"] or abs(aspect(A) - aspect(B)) > 0.02 * max(aspect(A), aspect(B)):
+        if d <= 8:
+            return "related", f"similar picture, different framing/aspect (pHash {d})"
+        return "different", ""
+    if burst_guard(A, B):
+        return "related", (f"separate shots (capture times {A['dto']}.{A['subsec']} vs "
+                           f"{B['dto']}.{B['subsec']}) - burst or retake")
+    if d <= sl.SAME_PHASH:
+        c = sl.compare_frames(A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]))
+        if c and c["same"]:
+            return "same", (f"pHash {d}, tiles max {c['max_tile']} mean {c['mean']} bias {c['bias']} "
+                            f"@ {c['size']}, local detail {c['local']} @ {c['local_size']}")
+        if c and c["local_veto"]:
+            return "related", (f"looks alike at {c['size']} (tiles max {c['max_tile']}) but local detail "
+                               f"differs at {c['local_size'] or 'native size'} (block {c['local']} > "
+                               f"{sl.LOCAL_MAX:g}) - same template with different text/digits, or a small edit?")
+        if c:
+            return "related", (f"looks alike but {c['bad_tiles']} tile(s) differ "
+                               f"(max {c['max_tile']}, mean {c['mean']}, tonal bias {c['bias']}) - "
+                               f"edited/filtered/HDR version?")
+    return "related", f"similar picture (pHash {d})"
+
+
+def video_pair(A, B):
+    """Every check two videos go through (see image_pair). The shorter video is always A
+    (related_video and the verification points are taken from A)."""
+    if (A["duration"], pathkey(A)) > (B["duration"], pathkey(B)):
+        A, B = B, A
+    if not (A.get("feat") or {}).get("vid") or not (B.get("feat") or {}).get("vid"):
+        return "different", ""
+    if abs(B["duration"] - A["duration"]) > max(0.3, 0.01 * max(A["duration"], B["duration"])):
+        if related_video(A, B):
+            return "related", "same scenes, different length (trimmed/edited copy?)"
+        return "different", ""
+    ok, why = same_video(A, B)
+    if ok:
+        return "same", f"video: duration {A['duration']:.2f}/{B['duration']:.2f}s, {why}"
+    if why.startswith(("frame", "only", "audio")):
+        if why.startswith("audio") or related_video(A, B):
+            return "related", f"video looks alike but {why}"
+    return "different", ""
+
+
 # ------------------------------------------------------------------ keeper
 # Codec class (component 5 of the keeper rule): lossless / original-camera codec before
 # re-encoded. Images by file extension: PNG/TIFF/RAW = 3, HEIC/HEIF/JPEG = 2, other = 1.
@@ -505,21 +564,15 @@ def main():
         describe(u, meta)
     idx = {u["path"]: i for i, u in enumerate(units)}
 
-    parent = list(range(len(units)))
+    # ---- exact: byte-identical classes (SHA-256 equality is transitive, so union-find is exact here)
+    cls = list(range(len(units)))
 
-    def find(i):
-        while parent[i] != i:
-            parent[i] = parent[parent[i]]
-            i = parent[i]
+    def rep(i):
+        while cls[i] != i:
+            cls[i] = cls[cls[i]]
+            i = cls[i]
         return i
-    edges = {}  # (i, j) -> (tier, evidence)
 
-    def link(i, j, tier, ev):
-        i, j = min(i, j), max(i, j)
-        edges[(i, j)] = (tier, ev)
-        parent[find(i)] = find(j)
-
-    # ---- exact
     by_size = defaultdict(list)
     for i, u in enumerate(units):
         by_size[u["size"]].append(i)
@@ -541,11 +594,31 @@ def main():
                 units[i]["sha256"] = hh
                 full[hh].append(i)
             for hh, g in full.items():
+                g = sorted(g)
                 for i in g[1:]:
-                    link(g[0], i, "exact", f"identical bytes sha256 {hh[:12]}")
+                    cls[rep(i)] = rep(g[0])
     cache.commit()
+    members_of = defaultdict(list)          # class representative -> unit indices
+    for i in range(len(units)):
+        members_of[rep(i)].append(i)
 
-    related = []
+    # ---- pair verdicts between classes (memoised: computed once per pair of classes)
+    verdicts = {}                           # (rep a, rep b), a < b -> (verdict, text)
+
+    def verdict(i, j):
+        x, y = sorted((rep(i), rep(j)))
+        if x == y:
+            return "same", "identical bytes"
+        if (x, y) not in verdicts:
+            A, B = units[x], units[y]
+            if A["kind"] != B["kind"] or a["exact_only"]:
+                verdicts[(x, y)] = ("different", "")
+            elif A["kind"] == "image":
+                verdicts[(x, y)] = image_pair(A, B)
+            else:
+                verdicts[(x, y)] = video_pair(A, B)
+        return verdicts[(x, y)]
+
     if not a["exact_only"]:
         # ---- perceptual features (parallel)
         print(f"computing perceptual hashes with {a['workers']} workers ...", file=sys.stderr)
@@ -553,8 +626,8 @@ def main():
             for u, f in zip(units, ex.map(lambda u: features(u, cache), units)):
                 u["feat"] = f
         cache.commit()
-        # ---- images: aspect buckets + multi-index on 8 bytes of the pHash
-        imgs = [i for i, u in enumerate(units) if u["kind"] == "image" and u["feat"].get("img")]
+        # ---- images: candidates from a multi-index on 8 bytes of the pHash
+        imgs = [i for i in members_of if units[i]["kind"] == "image" and units[i]["feat"].get("img")]
         chunks = defaultdict(set)
         for i in imgs:
             ph = units[i]["feat"]["img"][0]
@@ -568,84 +641,88 @@ def main():
                     for y in range(x + 1, len(ids)):
                         cand.add((ids[x], ids[y]))
         for i, j in sorted(cand):
-            if find(i) == find(j) and (min(i, j), max(i, j)) in edges:
-                continue
-            A, B = units[i], units[j]
-            d = sl.ham(A["feat"]["img"][0], B["feat"]["img"][0])
-            if d > 12:
-                continue
-            if not A["pixels"] or not B["pixels"] or abs(aspect(A) - aspect(B)) > 0.02 * max(aspect(A), aspect(B)):
-                if d <= 8:
-                    related.append((i, j, f"similar picture, different framing/aspect (pHash {d})"))
-                continue
-            if burst_guard(A, B):
-                related.append((i, j, f"separate shots (capture times {A['dto']}.{A['subsec']} vs "
-                                      f"{B['dto']}.{B['subsec']}) - burst or retake"))
-                continue
-            if d <= sl.SAME_PHASH:
-                c = sl.compare_frames(A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]))
-                if c and c["same"]:
-                    link(i, j, "same", f"pHash {d}, tiles max {c['max_tile']} mean {c['mean']} "
-                                         f"bias {c['bias']} @ {c['size']}")
-                    continue
-                if c:
-                    related.append((i, j, f"looks alike but {c['bad_tiles']} tile(s) differ "
-                                          f"(max {c['max_tile']}, mean {c['mean']}, tonal bias {c['bias']}) - "
-                                          f"edited/filtered/HDR version?"))
-                    continue
-            related.append((i, j, f"similar picture (pHash {d})"))
-        # ---- videos: aspect + duration buckets
-        vids = [i for i, u in enumerate(units) if u["kind"] == "video" and u["feat"].get("vid")]
+            verdict(i, j)
+        # ---- videos: aspect + duration buckets (every pair verified directly - no transitive skip)
+        vids = [i for i in members_of if units[i]["kind"] == "video" and units[i]["feat"].get("vid")]
         vb = defaultdict(list)
         for i in vids:
             vb[round(aspect(units[i]), 1)].append(i)
         for ids in vb.values():
-            ids.sort(key=lambda i: units[i]["duration"])
+            ids.sort(key=lambda i: (units[i]["duration"], i))
             for x in range(len(ids)):
                 for y in range(x + 1, len(ids)):
                     A, B = units[ids[x]], units[ids[y]]
-                    if B["duration"] - A["duration"] > max(0.3, 0.01 * B["duration"]):
-                        if related_video(A, B):
-                            related.append((ids[x], ids[y], "same scenes, different length "
-                                                            "(trimmed/edited copy?)"))
-                        if B["duration"] > A["duration"] * 3 + 5:
-                            break
-                        continue
-                    if find(ids[x]) == find(ids[y]):
-                        continue
-                    ok, why = same_video(A, B)
-                    if ok:
-                        link(ids[x], ids[y], "same", f"video: duration {A['duration']:.2f}/{B['duration']:.2f}s, {why}")
-                    elif why.startswith(("frame", "only", "audio")):
-                        if why.startswith("audio") or related_video(A, B):
-                            related.append((ids[x], ids[y], f"video looks alike but {why}"))
+                    verdict(ids[x], ids[y])
+                    if B["duration"] > A["duration"] * 3 + 5:
+                        break
 
-    # ---- groups
-    groups = defaultdict(list)
-    for i in range(len(units)):
-        groups[find(i)].append(i)
+    # ---- groups (card D13): no transitive grouping. A "same" edge only proposes a component;
+    # a group is built around its keeper and a class joins only if it is verified "same" DIRECTLY
+    # with the keeper AND with every member admitted before it (clique). A chain A~B~C with
+    # A != C therefore never puts A and C in one group, whichever of them is the keeper.
+    comp = {r: r for r in members_of}
+
+    def croot(r):
+        while comp[r] != r:
+            comp[r] = comp[comp[r]]
+            r = comp[r]
+        return r
+    for (x, y), (v, _) in sorted(verdicts.items()):
+        if v == "same":
+            comp[croot(x)] = croot(y)
+    components = defaultdict(list)
+    for r in sorted(members_of):
+        components[croot(r)].append(r)
+
+    final = []                              # list of lists of class representatives
+    for root in sorted(components):
+        remaining = components[root]
+        while remaining:
+            if len(remaining) == 1:
+                final.append(remaining)
+                break
+            ranked, _ = rank_group([units[i] for r in remaining for i in members_of[r]], a["ref"])
+            order = []
+            for u in ranked:                # classes in the order of their best-ranked unit
+                r = rep(idx[u["path"]])
+                if r not in order:
+                    order.append(r)
+            group = [order[0]]
+            for r in order[1:]:
+                if all(verdict(r, g)[0] == "same" for g in group):
+                    group.append(r)
+            final.append(group)
+            remaining = [r for r in remaining if r not in group]
+
+    group_of = {}
     out_groups = []
-    for gid, ids in groups.items():
+    for gn, group in enumerate(final):
+        ids = [i for r in group for i in members_of[r]]
+        for r in group:
+            group_of[r] = gn
         if len(ids) < 2:
             continue
         ranked, use_rate = rank_group([units[i] for i in ids], a["ref"])
         keep = ranked[0]
-        ids_set = set(ids)
-        tiers = {edges[k][0] for k in edges if k[0] in ids_set and k[1] in ids_set}
+        kr = rep(idx[keep["path"]])
+
+        def edge(r1, r2):
+            if r1 == r2:
+                return f"identical bytes sha256 {units[r1]['sha256'][:12]}"
+            return verdict(r1, r2)[1]
         members = []
         for u in sorted(ranked, key=pathkey):
             i = idx[u["path"]]
             is_ref = is_reference(u, a["ref"])
-            ev = sorted(edges[k][1] for k in sorted(edges) if i in k and k[0] in ids_set and k[1] in ids_set)
             if u is keep:
                 reason = "keeper"
-            elif is_ref:
-                reason = "reference folder - never moved"
+                ev = sorted({edge(kr, rep(idx[o["path"]])) for o in ranked if o is not keep})[:2]
             else:
-                _, reason = keeper_compare(keep, u, a["ref"], use_rate)
+                reason = "reference folder - never moved" if is_ref else keeper_compare(keep, u, a["ref"], use_rate)[1]
+                ev = [edge(kr, rep(i))]     # the loser's DIRECT verification against the keeper
             members.append({"path": u["path"], "keep": u is keep or is_ref, "reference": is_ref,
                             "keeper": u is keep, "reason": reason, "why": reason,
-                            "evidence": ev[:2], "w": u["w"], "h": u["h"], "size": u["size"],
+                            "evidence": ev, "w": u["w"], "h": u["h"], "size": u["size"],
                             "duration": u["duration"], "codec": u["codec"], "dto": u["dto"],
                             "gps": u["gps"], "transcoded": u["transcoded"], "make": u["make"],
                             "sidecars": u["sidecars"], "live": u["live"], "root": u["root"]})
@@ -656,18 +733,28 @@ def main():
                     merge.append(f"GPS from {mbr['path']}")
                 if mbr["dto"] and not keep["dto"]:
                     merge.append(f"capture date from {mbr['path']}")
-        out_groups.append({"tier": "exact" if tiers == {"exact"} else "same", "keeper": keep["path"],
+        out_groups.append({"tier": "exact" if len(group) == 1 else "same", "keeper": keep["path"],
                            "members": members, "metadata_hints": merge})
     out_groups.sort(key=lambda g: os.path.normpath(g["keeper"]))
 
+    # related: every pair of classes that looks alike but is not in one final group, including
+    # "same" pairs split by the clique rule (reported, never moved)
     rel = []
     seen = set()
-    for i, j, why in related:
-        k = (min(i, j), max(i, j))
-        if k in seen or find(i) == find(j):
+    for (x, y), (v, why) in sorted(verdicts.items()):
+        if v == "different" or group_of[x] == group_of[y]:
             continue
-        seen.add(k)
-        rel.append({"a": units[i]["path"], "b": units[j]["path"], "why": why})
+        if v == "same":
+            why = (f"looks the same ({why}), but not grouped: not the same as every member of the "
+                   f"other's group (chained match) - review")
+        for i in members_of[x]:
+            for j in members_of[y]:
+                k = (min(i, j), max(i, j))
+                if k not in seen:
+                    seen.add(k)
+                    if units[i]["kind"] == "video":   # shorter video first (as before D13)
+                        k = tuple(sorted(k, key=lambda n: (units[n]["duration"], n)))
+                    rel.append({"a": units[k[0]]["path"], "b": units[k[1]]["path"], "why": why})
     rel.sort(key=lambda r: (r["a"], r["b"], r["why"]))
 
     # identity of every file apply.py may touch (members, sidecars, Live Photo partners) so a stale

@@ -70,8 +70,11 @@ big libraries: tell the user, do not shortcut.
 Open `PLAN_DIR/report.html` (or show `summary.txt` + `report.csv`). Explain the three levels:
 - **exact** - identical bytes (a plain copy).
 - **same** - the same picture/video in another file: same aspect, matching perceptual hash and
-  every tile of the picture matching in colour (no brightness/colour shift); videos also
-  match at every checkpoint (10-90 %) at one common time offset, and their decoded audio.
+  every tile of the picture matching in colour (no brightness/colour shift), and photos also
+  match in fine detail at full resolution (two receipts from one template with other amounts
+  are related, not same); videos also match at every checkpoint (10-90 %) at one common time
+  offset, and their decoded audio. Every file in a group was compared directly with the
+  keeper and with every other member - groups never chain (A like B, B like C, A not like C).
 - **related** - looks alike but is NOT the same (burst neighbour, crop, filter, B&W,
   brightness, local edit, trimmed or re-dubbed video). Listed at the end, **never moved**.
   Offer to look at them; the user may keep both or handle them by hand.

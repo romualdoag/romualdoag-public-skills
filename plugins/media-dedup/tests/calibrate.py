@@ -6,7 +6,8 @@ Usage:
   python3 -I tests/calibrate.py --sample-from LIBRARY [--images 30] [--videos 10]
                                 [--seed 1] [--min-age 10] [--max-video-s 20] --work DIR
 
-Without MEDIA/--sample-from it uses synthetic ffmpeg sources. With --sample-from it
+Without MEDIA/--sample-from it uses synthetic ffmpeg sources plus synthetic text documents
+(receipts from one template with changed digits, card D13; rendered by tests/textimg.py). With --sample-from it
 picks a random sample of photos/videos from LIBRARY (read-only: files are COPIED with
 `cp` into --work, which must be outside LIBRARY; files modified in the last --min-age
 minutes are skipped because a sync may still be writing them). Output never shows file
@@ -132,11 +133,33 @@ def chroma(path, d):
 MONO_CHROMA = 4.0   # below this the source is (nearly) black and white: a B&W copy is the same
 
 
-def criteria_img(ph, c):
+def criteria_img(ph, c, local):
     """value / threshold per criterion (> 1 rejects)."""
     return {"phash": ph / sl.SAME_PHASH if sl.SAME_PHASH else 0.0,
             "max_tile": c["max_tile"] / sl.SAME_MAX_TILE, "mean": c["mean"] / sl.SAME_MEAN,
-            "bias": c["bias"] / sl.SAME_BIAS}
+            "bias": c["bias"] / sl.SAME_BIAS, "local": local / sl.LOCAL_MAX}
+
+
+def measure_img(ref, rd, rh, name, path, exp, stats, kind="img"):
+    """One variant: every criterion measured (the local-detail value too, even when the tiles
+    already reject), printed, and added to stats."""
+    h = sl.image_hashes(path)
+    pd = dims(path)
+    c = sl.compare_frames(ref, path, rd, pd)
+    loc = sl.local_detail(ref, path, rd, pd)
+    if not c or not h or loc is None:
+        print(f"{name:18s} decode failed")
+        return
+    ph = sl.ham(rh[0], h[0])
+    same = c["same"] and ph <= sl.SAME_PHASH
+    ok = same == (exp == "same")
+    tag = ("OK" if ok else "WRONG") if exp != "limit" else ("rejected" if not same else "passes")
+    print(f"{name:18s} {exp:6s} {ph:5d} {c['max_tile']:8.2f} {c['mean']:6.2f} {c['bias']:6.2f} "
+          f"{loc[0]:7.2f} {c['size']:>9s} {loc[1]:>9s} {tag}")
+    stats.setdefault((kind, exp, name), []).append((criteria_img(ph, c, loc[0]), ok,
+                                                    {"phash": ph, "max_tile": c["max_tile"],
+                                                     "mean": c["mean"], "bias": c["bias"],
+                                                     "local": round(loc[0], 2)}))
 
 
 def calibrate_images(sources, work, label, stats):
@@ -154,28 +177,95 @@ def calibrate_images(sources, work, label, stats):
         chr_ = chroma(ref, rd)
         print(f"\n== {label} #{k} ({rd[0]}x{rd[1]}, chroma {chr_:.1f})")
         print(f"{'variant':18s} {'expect':6s} {'phash':>5s} {'maxTile':>8s} {'mean':>6s} {'bias':>6s} "
-              f"{'size':>9s} verdict")
+              f"{'local':>7s} {'size':>9s} {'native':>9s} verdict")
         for name, path in v.items():
             if name == "ref":
                 continue
-            h = sl.image_hashes(path)
-            c = sl.compare_frames(ref, path, rd, dims(path))
-            if not c or not h:
-                print(f"{name:18s} decode failed")
-                continue
-            ph = sl.ham(rh[0], h[0])
             exp = expect_img(name)
             if name == "black_white" and chr_ is not None and chr_ < MONO_CHROMA:
                 print(f"{name:18s} n/a    (source already nearly monochrome, chroma {chr_:.1f})")
                 continue
-            same = c["same"] and ph <= sl.SAME_PHASH
-            ok = same == (exp == "same")
-            tag = ("OK" if ok else "WRONG") if exp != "limit" else ("rejected" if not same else "passes")
-            print(f"{name:18s} {exp:6s} {ph:5d} {c['max_tile']:8.2f} {c['mean']:6.2f} {c['bias']:6.2f} "
-                  f"{c['size']:>9s} {tag}")
-            stats.setdefault(("img", exp, name), []).append((criteria_img(ph, c), ok,
-                                                             {"phash": ph, "max_tile": c["max_tile"],
-                                                              "mean": c["mean"], "bias": c["bias"]}))
+            measure_img(ref, rd, rh, name, path, exp, stats)
+
+
+# ------------------------------------------------------------------ text documents (card D13)
+# Same-template documents (receipts) whose digits differ must NOT be same; the identical
+# document re-saved (re-encoded, resized, +-1 px, 1-px crop/pad) must stay same. Sources are
+# rendered by textimg.py (5x7 bitmap font drawn at `scale` px per font pixel: 3 -> 21-px glyphs
+# with 3-px strokes, like phone-screenshot body text; 2 -> 14-px small print; 1 -> 7-px glyphs).
+TXT_SAME = ["q12", "jpeg_420", "half", "whatsapp_066", "plus1px", "minus1px", "plus1w_q4",
+            "plus1_lanczos", "pad1", "sips_plus1"]
+# Re-saves the 512-px TILE/BIAS check (unchanged by D13) already rejects on some of these
+# sources: a top-left 1-px crop shifts the 8x8 tiles (max tile 15-25), q20 / HEIC of 7-px text
+# shift a tile's tone (bias 3.06 / 3.31), bilinear +1 px + q5 of small print (max tile 11.3).
+# Safe misses, measured and printed (their local detail is printed too), not counted.
+TXT_TILE_LIMIT = ["crop1_topleft", "q20", "heic", "plus1_bilinear_q5"]
+TXT_FIELDS = {"amount": dict(amount="$ 1,284.60", total="$ 1,297.50"), "date": dict(date="04/02/2001 14:05"),
+              "id": dict(id="TX 4417 2093 8811"), "fee": dict(fee="$ 12.80"), "fee_6": dict(fee="$ 12.60"),
+              "card": dict(card="**** 5528")}
+TXT_SCALES = (3, 2, 1)
+
+
+def expect_txt(name, scale):
+    """SAME variants must pass. Changed digits at full size / +1 px must fail for scale >= 2;
+    compared at half size (the smaller copy is half) and at scale 1 they are LIMIT (strokes of
+    <= 1.5 px: below what a 1-px alignment tolerance can separate) - measured, not counted."""
+    if name in TXT_TILE_LIMIT:
+        return "limit"
+    if name in TXT_SAME:
+        return "same"
+    if scale == 1 or name.endswith("_half"):
+        return "limit"
+    return "diff"
+
+
+def calibrate_text(work, stats):
+    sys.path.insert(0, HERE)
+    import textimg as ti
+    for scale in TXT_SCALES:
+        w = os.path.join(work, f"txt{scale}")
+        os.makedirs(w, exist_ok=True)
+        W, H = 600, 900
+        src = ti.receipt(os.path.join(w, "src.png"), W, H, scale)
+        ref = ti.derive(src, os.path.join(w, "ref.jpg"), ffargs=("-q:v", "2"))
+        v = {}
+
+        def dv(name, ext, *vf, ffargs=()):
+            v[name] = ti.derive(src, os.path.join(w, f"{name}.{ext}"), *vf, ffargs=ffargs)
+        dv("q12", "jpg", ffargs=("-q:v", "12"))
+        dv("q20", "jpg", ffargs=("-q:v", "20"))
+        dv("jpeg_420", "jpg", ffargs=("-pix_fmt", "yuvj420p", "-q:v", "3"))
+        if shutil.which("sips"):
+            out = os.path.join(w, "heic.heic")
+            subprocess.run(["sips", "-s", "format", "heic", src, "--out", out], capture_output=True)
+            if os.path.exists(out):
+                v["heic"] = out
+            out = os.path.join(w, "sips_plus1.png")
+            subprocess.run(["sips", "-Z", str(max(W, H) + 1), src, "--out", out], capture_output=True)
+            if os.path.exists(out):
+                v["sips_plus1"] = out
+        dv("half", "jpg", "scale=iw/2:-2", ffargs=("-q:v", "3"))
+        dv("whatsapp_066", "jpg", "scale=iw*0.66:-2", ffargs=("-q:v", "6"))
+        dv("plus1px", "png", f"scale={W + 1}:{H + 1}")
+        dv("minus1px", "png", f"scale={W - 1}:{H - 1}")
+        dv("plus1w_q4", "jpg", f"scale={W + 1}:{H}", ffargs=("-q:v", "4"))
+        dv("plus1_lanczos", "png", f"scale={W + 1}:{H + 1}:flags=lanczos")
+        dv("plus1_bilinear_q5", "jpg", f"scale={W + 1}:{H + 1}:flags=bilinear", ffargs=("-q:v", "5"))
+        dv("crop1_topleft", "png", "crop=iw-1:ih-1:1:1")
+        dv("pad1", "png", "pad=iw+1:ih+1:0:0:white")
+        for field, ch in TXT_FIELDS.items():
+            p = ti.receipt(os.path.join(w, f"src_{field}.png"), W, H, scale, **ch)
+            v[f"{field}_q5"] = ti.derive(p, os.path.join(w, f"{field}_q5.jpg"), ffargs=("-q:v", "5"))
+            v[f"{field}_plus1"] = ti.derive(p, os.path.join(w, f"{field}_plus1.jpg"), f"scale={W + 1}:{H + 1}",
+                                            ffargs=("-q:v", "4"))
+            v[f"{field}_half"] = ti.derive(p, os.path.join(w, f"{field}_half.jpg"), "scale=iw/2:-2",
+                                           ffargs=("-q:v", "3"))
+        rh, rd = sl.image_hashes(ref), dims(ref)
+        print(f"\n== text document, font scale {scale} ({W}x{H})")
+        print(f"{'variant':18s} {'expect':6s} {'phash':>5s} {'maxTile':>8s} {'mean':>6s} {'bias':>6s} "
+              f"{'local':>7s} {'size':>9s} {'native':>9s} verdict")
+        for name, path in v.items():
+            measure_img(ref, rd, rh, name, path, expect_txt(name, scale), stats, kind=f"txt{scale}")
 
 
 # ------------------------------------------------------------------ videos
@@ -340,7 +430,9 @@ def calibrate_videos(sources, work, label, stats, max_s):
 def summary(stats):
     print("\n================ SUMMARY")
     print(f"thresholds: image/frame max_tile <= {sl.SAME_MAX_TILE}, mean <= {sl.SAME_MEAN}, "
-          f"bias <= {sl.SAME_BIAS}, pHash <= {sl.SAME_PHASH} @ long side <= {sl.COMPARE_CAP} px "
+          f"bias <= {sl.SAME_BIAS}, pHash <= {sl.SAME_PHASH} @ long side <= {sl.COMPARE_CAP} px; "
+          f"still images: local detail <= {sl.LOCAL_MAX} @ native size (tol {sl.LOCAL_TOL} + "
+          f"{sl.LOCAL_RANGE_K} x range, {sl.LOCAL_BLOCK}-px blocks) "
           f"(and <= half the smaller file); video frames max_tile <= {sl.VIDEO_MAX_TILE}, mean <= "
           f"{sl.VIDEO_MEAN}, bias <= {sl.VIDEO_BIAS} at one common offset +-{sl.ALIGN_TOL_FRAMES:g} frame; audio ncc >= {sl.AUDIO_SAME_NCC}, window ncc >= "
           f"{sl.AUDIO_SAME_WIN_NCC}, spectral <= {sl.AUDIO_SAME_SPEC}, level dev <= {sl.AUDIO_SAME_LEVEL_DB} dB, "
@@ -352,7 +444,7 @@ def summary(stats):
         if exp != "limit":
             wrong += sum(not ok for _, ok, _ in rows)
         vals = [r[2] for r in rows]
-        keys = [k for k in ("phash", "max_tile", "mean", "bias") if k in vals[0]]
+        keys = [k for k in ("phash", "max_tile", "mean", "bias", "local") if k in vals[0]]
         ratios = sorted(max(c.values()) for c, _, _ in rows)
         if exp == "same":
             line = ", ".join(f"worst {k} {max(v[k] for v in vals):.2f}" for k in keys)
@@ -471,6 +563,7 @@ def main():
             run(["-f", "lavfi", "-i", lav, "-frames:v", "1", out])
             srcs.append(out)
         calibrate_images(srcs, work, "synthetic image", stats)
+        calibrate_text(work, stats)
         if not flags["--no-video"]:
             vsrc = []
             speech = ("anoisesrc=d=12:c=pink:a=0.5:seed=3,volume='0.1+0.9*abs(sin(2*PI*0.37*t))"

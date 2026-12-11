@@ -4,7 +4,7 @@ temp dir; nothing outside the temp dir is touched.
 
 Usage: python3 -I plugins/media-dedup/tests/run_tests.py
 
-Part 1: the unit-test modules (test_keeper, test_verify, test_apply), each in its own process.
+Part 1: the unit-test modules (test_keeper, test_verify, test_apply, test_grouping), each in its own process.
 Part 2: an end-to-end library with one folder per case. scan.py classifies every pair as
         same (one duplicate group), related (review list, never moved) or different (neither), and
         picks a keeper; the suite asserts both, case by case.
@@ -108,7 +108,7 @@ def tree(root):
 
 # ------------------------------------------------------------------ Part 1: existing unit tests
 def part1():
-    for mod in ("test_keeper.py", "test_verify.py", "test_apply.py"):
+    for mod in ("test_keeper.py", "test_verify.py", "test_apply.py", "test_grouping.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
         check(r.returncode == 0, f"{mod} failed:\n" + "\n".join(tail))
@@ -265,6 +265,28 @@ def build(lib, ref):
     photo(d + "/x.jpg", 13)
     ff("-f", "lavfi", "-i", "mandelbrot=size=1280x960:start_scale=2.5", "-frames:v", "1", "-q:v", "2", d + "/y.jpg")
     case("different pictures", d + "/x.jpg", d + "/y.jpg", "different")
+
+    # ---- card D13: same-template documents and chained matches -------------------------------
+    sys.path.insert(0, HERE)
+    import textimg as ti
+    d = folder("template")
+    ti.receipt(d + "/receipt.png")
+    ti.receipt(d + "/receipt_other_amount.png", amount="$ 1,284.60", total="$ 1,297.50")
+    ti.derive(d + "/receipt.png", d + "/receipt_601x901.png", "scale=601:901")
+    # paired with the keeper of the re-save group (receipt.png itself is a loser there and moves)
+    case("same template, other amount (D13)", d + "/receipt_601x901.png", d + "/receipt_other_amount.png",
+         "related")
+    case("text image re-saved +1 px (D13)", d + "/receipt.png", d + "/receipt_601x901.png", "same",
+         "receipt_601x901.png")
+    d = folder("chain")
+    # A lives in the reference folder, so A is the keeper whatever the PNG sizes are (the
+    # middle-keeper case is in test_grouping.py)
+    ff("-f", "lavfi", "-i", "testsrc2=size=960x720", "-frames:v", "1", ref + "/chain_a.png")
+    for n, k in (("b", 2), ("c", 4)):     # uniform +2 / +4 levels: A~B and B~C same, A~C not
+        ff("-i", ref + "/chain_a.png", "-vf", f"lutrgb=r=val+{k}:g=val+{k}:b=val+{k}", "-frames:v", "1",
+           d + f"/chain_{n}.png")
+    case("chain A~B~C, A != C: never one group (D13)", ref + "/chain_a.png", d + "/chain_c.png", "related",
+         root=ref)
 
     # ---- Live Photo: still + same-stem mov, in two folders (second is a re-encoded copy) -----
     d = folder("live_a")

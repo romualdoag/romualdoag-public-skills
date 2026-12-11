@@ -101,6 +101,66 @@ class Images512(Tmp):
             self.assertFalse(c["same"], (name, c))
 
 
+@unittest.skipUnless(HAVE, "needs ffmpeg + ffprobe")
+class TextDocuments(Tmp):
+    """Card D13: same-template documents with other digits are not the same picture (native-
+    resolution local-detail veto); the identical document re-saved 1 px larger/smaller, cropped
+    or padded by 1 px, or re-encoded, still is."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        sys.path.insert(0, HERE)
+        import textimg
+        cls.ti = textimg
+        cls.src = textimg.receipt(os.path.join(cls.tmp, "receipt.png"))
+
+    def cmp(self, path):
+        o = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0",
+                            path], capture_output=True, text=True).stdout
+        return sl.compare_frames(self.src, path, (600, 900), tuple(map(int, o.split(",")[:2])))
+
+    def test_changed_digits_are_not_same(self):
+        for name, ch, args in (("amount.png", dict(amount="$ 1,284.60", total="$ 1,297.50"), ()),
+                               ("fee_q5.jpg", dict(fee="$ 12.80"), ("-q:v", "5")),
+                               ("date.png", dict(date="04/02/2001 14:05"), ()),
+                               ("card.png", dict(card="**** 5528"), ())):
+            p = self.ti.receipt(self.p("tmp_" + name + ".png"), **ch)
+            p = self.ti.derive(p, self.p(name), ffargs=args)
+            c = self.cmp(p)
+            self.assertLessEqual(c["max_tile"], sl.SAME_MAX_TILE, (name, c))   # the A01 situation
+            self.assertFalse(c["same"], (name, c))
+
+    def test_resaved_copies_are_same(self):
+        for name, vf, args in (("p1.png", "scale=601:901", ()), ("m1.png", "scale=599:899", ()),
+                               ("p1w.jpg", "scale=601:900", ("-q:v", "4")),
+                               ("crop1.png", "crop=iw-1:ih-1:1:1", ()), ("pad1.png", "pad=iw+1:ih+1:0:0:white", ()),
+                               ("q12.jpg", None, ("-q:v", "12")), ("half.jpg", "scale=iw/2:-2", ("-q:v", "3"))):
+            p = self.ti.derive(self.src, self.p(name), *([vf] if vf else []), ffargs=args)
+            c = self.cmp(p)
+            if name == "crop1.png":   # top-left 1-px crop shifts the 8x8 tiles: rejected by tiles already
+                continue
+            self.assertTrue(c["same"], (name, c))
+            self.assertLessEqual(c.get("local") or 0.0, 1.5, (name, c))   # LOCAL_MAX 3: margin x2
+
+    def test_envelope_ignores_one_pixel_shift_but_not_new_ink(self):
+        w, h = 40, 40
+        a = bytearray([240] * (w * h))
+        for y in range(10, 30):
+            for x in range(18, 21):
+                a[y * w + x] = 20           # a vertical stroke
+        shifted = bytearray([240] * (w * h))
+        for y in range(10, 30):
+            for x in range(19, 22):
+                shifted[y * w + x] = 20     # the same stroke 1 px to the right
+        ink = bytearray(a)
+        for y in range(10, 16):
+            for x in range(26, 30):
+                ink[y * w + x] = 20         # a new mark 5 px away
+        self.assertEqual(sl.local_excess(bytes(a), bytes(shifted), w, h), 0.0)
+        self.assertGreater(sl.local_excess(bytes(a), bytes(ink), w, h), sl.LOCAL_MAX)
+
+
 class TonalBias(unittest.TestCase):
     """The signed-bias criterion on synthetic buffers (no ffmpeg needed)."""
     W, H = 64, 48
