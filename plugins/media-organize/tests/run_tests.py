@@ -706,6 +706,135 @@ def o18_wa_video_tests(w):
     return r
 
 
+def o19_takeout_renamed_wa_tests(w):
+    """O19: Takeout-renamed WhatsApp files (`<date>(<n>).jpg`, counter lost) with
+    Software=WhatsApp, :00, no Make -> YYYY-MM-DD_000000_NNNN + flag, never ok
+    with the invented time. A real camera photo with :00 and a Make is untouched."""
+    import datetime as dt
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ml_o19", f"{SCRIPTS}/medialib.py")
+    ml = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ml)
+    r = {}
+    r["O19 unit: WA-renamed profile detected"] = bool(
+        ml.wa_takeout_renamed("2020-01-02(1).jpg", {"Software": "WhatsApp"}))
+    r["O19 unit: .nsfw marker does not hide the WA-renamed profile"] = bool(
+        ml.wa_takeout_renamed("2020-01-02(1).nsfw.jpg", {"Software": "WhatsApp"}))
+    r["O19 unit: Make / non-WA software / WA counter / dateless never match"] = not (
+        ml.wa_takeout_renamed("2020-01-02(1).jpg", {"Software": "WhatsApp", "Make": "Canon"})
+        or ml.wa_takeout_renamed("2020-01-02(1).jpg", {"Software": "Adobe"})
+        or ml.wa_takeout_renamed("IMG-20200315-WA0031.jpg", {"Software": "WhatsApp"})
+        or ml.wa_takeout_renamed("photo.jpg", {"Software": "WhatsApp"}))
+    r["O19 unit: timestamped names are not WA-renamed (they carry a clock)"] = not (
+        ml.wa_takeout_renamed("2020-01-02_12-34-00.jpg", {"Software": "WhatsApp"})
+        or ml.wa_takeout_renamed("PXL_20200102_153400.jpg", {"Software": "WhatsApp"})
+        or ml.wa_takeout_renamed("20200102_123400_ABCDEF12.jpg", {"Software": "WhatsApp"})
+        or ml.wa_takeout_renamed("2020-01-02_000000_0001.jpg", {"Software": "WhatsApp"}))
+    lib, dest = f"{w}/o19lib", f"{w}/o19dest"
+    jpg(f"{lib}/t/2020-01-02(1).jpg")
+    exif(f"{lib}/t/2020-01-02(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:01:02 12:34:00")
+    jpg(f"{lib}/t/2020-01-02(2).jpg")
+    exif(f"{lib}/t/2020-01-02(2).jpg", "-Software=WhatsApp", "-Make=Canon",
+         "-DateTimeOriginal=2020:01:02 13:34:00")
+    # shifted copies of the invented time are copies, not clocks (fail without the fix)
+    jpg(f"{lib}/s/2020-02-03(1).jpg")
+    exif(f"{lib}/s/2020-02-03(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:03 12:34:00")
+    xmp_sidecar(f"{lib}/s/2020-02-03(1).xmp", "2020-02-03T13:34:00-03:00")
+    jpg(f"{lib}/m/2020-02-04(1).jpg")
+    exif(f"{lib}/m/2020-02-04(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:04 00:12:00")
+    xmp_sidecar(f"{lib}/m/2020-02-04(1).xmp", "2020-02-03T23:12:00-03:00")
+    jpg(f"{lib}/a/2020-02-05(1).jpg")
+    exif(f"{lib}/a/2020-02-05(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:05 12:34:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-02-05 13:34:00")}},
+              open(f"{lib}/a/2020-02-05(1).jpg.json", "w"))
+    # a real time from another origin wins, no invented flag (guard, passes both)
+    jpg(f"{lib}/r/2020-02-06(1).jpg")
+    exif(f"{lib}/r/2020-02-06(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:06 12:34:00")
+    xmp_sidecar(f"{lib}/r/2020-02-06(1).xmp", "2020-02-06T14:22:31-03:00")
+    # negatives: the rule only drops :00 without sub-seconds on the filename day
+    jpg(f"{lib}/n/2020-02-07(1).jpg")
+    exif(f"{lib}/n/2020-02-07(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:07 12:34:56")
+    jpg(f"{lib}/b/2020-02-08(1).jpg")
+    exif(f"{lib}/b/2020-02-08(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:08 12:34:00",
+         "-SubSecTimeOriginal=123")
+    jpg(f"{lib}/d/2020-02-09(1).jpg")
+    exif(f"{lib}/d/2020-02-09(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:12 12:34:00")
+    # a timestamped filename carries its own clock: EXIF :00 stays (fail without the fix)
+    jpg(f"{lib}/c/2020-02-10_12-34-00.jpg")
+    exif(f"{lib}/c/2020-02-10_12-34-00.jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:10 12:34:00")
+    # device-utc (video QuickTime CreateDate) :00 on the day is invented too
+    vid(f"{lib}/v/2020-02-11(1).mov")
+    exif(f"{lib}/v/2020-02-11(1).mov", "-Software=WhatsApp", "-QuickTime:CreateDate=2020:02:11 12:34:00")
+    # the .nsfw marker does not change the date
+    jpg(f"{lib}/w/2020-02-12(1).nsfw.jpg")
+    exif(f"{lib}/w/2020-02-12(1).nsfw.jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:12 12:34:00")
+    plan, _ = run_scan(lib, dest, f"{w}/o19plan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+           for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row
+           for row in csv.DictReader(open(f"{w}/o19plan/review.csv"))}
+    k = "t/2020-01-02(1).jpg"
+    r["O19 Takeout-renamed WA time -> placeholder + flag, never ok with 12:34"] = (
+        ops.get(k) == "2020/2020-01-02_000000_0001.jpg"
+        and dates[k]["status"] == "ok"
+        and dates[k]["flags"] == ["wa_invented_time"]
+        and dates[k].get("wa_invented_time") is True)
+    k2 = "t/2020-01-02(2).jpg"
+    r["O19 real camera photo with :00 and a Make is untouched"] = (
+        ops.get(k2) == "2020/2020-01-02_133400.jpg"
+        and "wa_invented_time" not in dates[k2]["flags"])
+    k = "s/2020-02-03(1).jpg"
+    r["O19 +1 h sidecar copy of the invented time -> placeholder + flag"] = (
+        ops.get(k) == "2020/2020-02-03_000000_0001.jpg"
+        and dates[k]["status"] == "ok"
+        and dates[k]["flags"] == ["wa_invented_time"])
+    k = "m/2020-02-04(1).jpg"
+    r["O19 midnight-crossing sidecar copy of the invented time -> filename day placeholder"] = (
+        ops.get(k) == "2020/2020-02-04_000000_0001.jpg"
+        and dates[k]["flags"] == ["wa_invented_time"])
+    k = "a/2020-02-05(1).jpg"
+    r["O19 Takeout copy of the invented time -> placeholder, ok (no ambiguous conflict)"] = (
+        ops.get(k) == "2020/2020-02-05_000000_0001.jpg"
+        and dates[k]["status"] == "ok"
+        and dates[k]["flags"] == ["wa_invented_time"])
+    k = "r/2020-02-06(1).jpg"
+    r["O19 real sidecar time wins over the invented one, no flag"] = (
+        ops.get(k) == "2020/2020-02-06_142231.jpg"
+        and dates[k]["status"] == "ok"
+        and "wa_invented_time" not in dates[k]["flags"]
+        and dates[k]["source"].startswith("sidecar"))
+    k = "n/2020-02-07(1).jpg"
+    r["O19 non-:00 EXIF is a real time, kept"] = (
+        ops.get(k) == "2020/2020-02-07_123456.jpg"
+        and "wa_invented_time" not in dates[k]["flags"])
+    k = "b/2020-02-08(1).jpg"
+    r["O19 EXIF with sub-seconds is a real time, kept"] = (
+        ops.get(k) == "2020/2020-02-08_123400.jpg"
+        and "wa_invented_time" not in dates[k]["flags"])
+    k = "d/2020-02-09(1).jpg"
+    r["O19 EXIF off the filename day -> review, best guess on the filename day"] = (
+        ops.get(k, "").startswith("_revisar/")
+        and dates[k]["status"] == "low-confidence"
+        and any(f.startswith("conflict: WhatsApp name day 2020-02-09") for f in dates[k]["flags"])
+        and "wa_invented_time" not in dates[k]["flags"]
+        and rev[k]["best_guess"].startswith("2020-02-09"))
+    k = "c/2020-02-10_12-34-00.jpg"
+    r["O19 timestamped filename keeps its :00 EXIF (not WA-renamed)"] = (
+        ops.get(k) == "2020/2020-02-10_123400.jpg"
+        and dates[k]["source"] == "EXIF DateTimeOriginal"
+        and "wa_invented_time" not in dates[k]["flags"])
+    k = "v/2020-02-11(1).mov"
+    r["O19 device-utc :00 on the day is invented too -> placeholder + flag"] = (
+        ops.get(k) == "2020/2020-02-11_000000_0001.mov"
+        and dates[k]["flags"] == ["wa_invented_time"])
+    k = "w/2020-02-12(1).nsfw.jpg"
+    r["O19 .nsfw marker keeps the placeholder + flag"] = (
+        ops.get(k) == "2020/2020-02-12_000000_0001.nsfw.jpg"
+        and dates[k]["flags"] == ["wa_invented_time"])
+    return r
+
+
 def wa_anchor_tests(w):
     """O10: the WhatsApp filename day is the anchor; whole-hour-shifted sidecars are copies."""
     r = {}
@@ -2057,6 +2186,7 @@ def main():
     loops.update(g5_unit_exclusion(w))
     loops.update(wa_tests(w))
     loops.update(o18_wa_video_tests(w))
+    loops.update(o19_takeout_renamed_wa_tests(w))
     loops.update(wa_anchor_tests(w))
     loops.update(utc_name_tests(w))
     loops.update(apple_tests(w))

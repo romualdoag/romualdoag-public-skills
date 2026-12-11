@@ -94,6 +94,27 @@ written, ordered by WA counter then name), year folder, flag `wa_invented_time`.
 `000000` is a documented placeholder, not a capture time. Files with no EXIF time keep the
 old date-only behaviour (`_revisar`, or `--accept-date-only`).
 
+### Takeout-renamed WhatsApp files (counter lost, O19)
+
+Google Takeout renames some WhatsApp images to `<date>(<n>).jpg` (e.g.
+`2020-01-02(1).jpg`): the WA counter is gone from the name, but the file keeps
+`Software=WhatsApp`, an invented `:00` capture time and no camera `Make`. The day is
+right, the time is invented. Such a file (no WA counter in the name, a date-only name
+with no clock, `Software` saying WhatsApp, no `Make`) gets the same U3 treatment: an
+in-file `:00` capture time with no sub-seconds on the filename day is dropped
+(`device-utc` QuickTime times too); a real time from another origin wins as usual,
+else the filename day is kept as `YYYY-MM-DD_000000_NNNN`, status
+`ok`, flag `wa_invented_time`, year folder, ordered by name (the counter is unknown).
+Timestamped names (`YYYY-MM-DD hh.mm.ss`, Pixel/PXL, Google download, organised
+`YYYY-MM-DD_HHMMSS`) carry their own clock and are never WA-renamed. The filename day
+is the anchor exactly as for WA-counter names (see below): a whole-hour-shifted
+sidecar/Takeout copy of the invented time is dropped with it (even across midnight),
+and a date off the filename day goes to review with the anchor conflict.
+A real camera photo (`:00` seconds with a `Make`, or no WhatsApp `Software`) is untouched.
+When dedup keeps the Takeout-renamed copy instead of the same-SHA WhatsApp-named one, the
+placeholder survives with it: the keeper policy prefers the WA-named copy's metadata
+(see the media-dedup track, D15).
+
 ## WhatsApp anchoring (filename day)
 
 WhatsApp strips the sender's metadata; the name date is the day the receiving phone saved
