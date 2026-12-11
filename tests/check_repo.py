@@ -10,6 +10,8 @@ Checks:
   5. doctor tests (tests/test_doctor.py): requirements.tsv checks start with `command -v`,
      DOCTOR_PM simulation of every package manager, JSON validity, RPM Fusion/Packman handling
   6. installer tests (tests/test_install.py) and install docs (README versions, install lines)
+  7. medialib tag tests (tests/test_medialib_real.py): X07 fixture preferences +
+     real exiftool/ffmpeg/ffprobe round-trip (skipped when tools are missing)
 Python 3.9+ standard library only.
 """
 import filecmp
@@ -186,10 +188,18 @@ def check_install_docs():
                 fail("plugins/%s/README.md lacks install line: %s" % (name, line))
 
 
+def check_medialib_real():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_medialib_real
+    for msg in test_medialib_real.run_all():
+        fail(msg)
+
+
 def main():
     check_shared_copies()
     check_doctor()
     check_install()
+    check_medialib_real()
     check_install_docs()
     check_skills()
     check_catalogs()

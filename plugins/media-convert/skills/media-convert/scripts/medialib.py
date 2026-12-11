@@ -120,7 +120,10 @@ def exiftool_json(paths, extra=None, chunk=500):
 # `Info:Duration`), so scanning keys in row order is version-dependent. tag()
 # resolves bare names through this table (callers may pass groups= to override).
 # An entry ending in "*" matches a group prefix ("Track*" covers Track1, Track2,
-# ...) resolved in sorted key order, so it stays deterministic.
+# ...) resolved in sorted key order, so it stays deterministic. Order rationale
+# (X07): "File" (the decoded/file-header size) beats EXIF dimensions, whose stale
+# values survive edits; the signed "Composite" GPS value beats the unsigned "GPS"
+# one (with -n the hemisphere sits in a separate Ref tag).
 TAG_GROUPS = {
     "Duration": ("Info", "Matroska", "QuickTime", "Track*", "MPEG", "ASF", "RIFF", "File", "Composite"),
     "CreateDate": ("Keys", "QuickTime", "ItemList", "ExifIFD", "EXIF",
@@ -129,8 +132,8 @@ TAG_GROUPS = {
     "DateTimeOriginal": ("ExifIFD", "EXIF", "XMP-exif", "IPTC", "Composite"),
     "MediaCreateDate": ("Track*", "QuickTime"),
     "TrackCreateDate": ("Track*", "QuickTime"),
-    "ImageWidth": ("ExifIFD", "EXIF", "IFD0", "PNG", "JFIF", "File", "Composite"),
-    "ImageHeight": ("ExifIFD", "EXIF", "IFD0", "PNG", "JFIF", "File", "Composite"),
+    "ImageWidth": ("File", "ExifIFD", "EXIF", "IFD0", "PNG", "JFIF", "Track*", "Composite"),
+    "ImageHeight": ("File", "ExifIFD", "EXIF", "IFD0", "PNG", "JFIF", "Track*", "Composite"),
     "SourceImageWidth": ("Track*", "QuickTime"),
     "SourceImageHeight": ("Track*", "QuickTime"),
     "ImageSize": ("Composite", "File"),
@@ -145,8 +148,8 @@ TAG_GROUPS = {
     "BitsPerSample": ("EXIF", "ExifIFD", "PNG", "File", "Composite"),
     "GPSDateStamp": ("GPS", "EXIF", "ExifIFD", "Composite"),
     "GPSTimeStamp": ("GPS", "EXIF", "ExifIFD", "Composite"),
-    "GPSLatitude": ("GPS", "EXIF", "ExifIFD", "Composite"),
-    "GPSLongitude": ("GPS", "EXIF", "ExifIFD", "Composite"),
+    "GPSLatitude": ("Composite", "GPS", "EXIF", "ExifIFD"),
+    "GPSLongitude": ("Composite", "GPS", "EXIF", "ExifIFD"),
     "OffsetTimeOriginal": ("EXIF", "ExifIFD"),
     "OffsetTimeDigitized": ("EXIF", "ExifIFD"),
     "OffsetTime": ("EXIF", "ExifIFD"),
@@ -158,7 +161,7 @@ TAG_GROUPS = {
     "RunTimeScale": ("Keys",),
     "HandlerDescription": ("QuickTime", "Matroska", "Track*", "File"),
     "Encoder": ("QuickTime", "Matroska", "Track*", "EXIF", "File"),
-    "Software": ("EXIF", "ExifIFD", "QuickTime", "File"),
+    "Software": ("EXIF", "ExifIFD", "IFD0", "QuickTime", "Keys", "File"),
     "CompressorName": ("QuickTime", "File"),
 }
 
@@ -260,7 +263,10 @@ def tag(meta, *names, groups=None, kind=None):
     defaulting to TAG_GROUPS[name]) instead of exiftool's row order, so the same
     file gives the same value on exiftool 13.25 and 13.6x. Names that already
     carry a group ("ExifIFD:DateTimeOriginal") are exact lookups, tried first in
-    argument order. Without `groups`/`kind` the call behaves exactly as before.
+    argument order. A bare name without `groups` resolves through TAG_GROUPS[name]
+    (explicit order), not exiftool's row order: on the real files checked so far
+    this returns the same value as the old row scan, but the order is now pinned
+    down instead of version-dependent.
 
     kind=None returns the raw value; "str"/"num"/"duration" (seconds, float) /
     "datetime" (a parse_dt() tuple) return the parsed value, skipping values that
