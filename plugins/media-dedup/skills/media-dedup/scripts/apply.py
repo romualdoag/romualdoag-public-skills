@@ -12,6 +12,12 @@ reference folder (the plan's own plus every --reference). Nothing is ever delete
   DIR/<path relative to its scanned root>                        (--quarantine DIR)
 and undo.py puts them back.
 
+With --merge-metadata (opt-in): when a quarantined loser has a capture date or GPS the keeper
+lacks, that data is copied into the keeper's XMP sidecar (<keeper>.xmp, created or extended
+via exiftool - the media file itself is never modified) and journaled; undo.py removes or
+restores the sidecar. Conflicting dates are NEVER merged (the conflict is reported and the
+group still quarantines normally). Reference keepers are never touched.
+
 Safety: dry run unless --apply; every selected file (and each group's keeper) must still match the plan
 (exists, size, mtime, SHA-256) - a group that fails is REFUSED WHOLE (nothing of it moves) and listed, other
 groups proceed; a keeper that vanished or changed refuses its group; never overwrites (os.link is atomic and
@@ -28,6 +34,7 @@ import hashlib
 import json
 import os
 import shutil
+import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -35,6 +42,24 @@ import medialib as ml  # noqa: E402
 
 QUARANTINE = "_duplicados"
 TMP = ".media-dedup-tmp"
+
+# ---- opt-in metadata merge (card D07) ---------------------------------------------------
+# GPS tags copied from the donor loser into the keeper's XMP sidecar (donor tag ->
+# XMP tag). Written with explicit XMP-exif: targets: the plain GPS: group is not writable
+# into an XMP file, and EXIF:DateTimeOriginal alone cannot create one (verified against
+# exiftool 13.25). Refs (N/S, E/W) are derived from the coordinates by exiftool.
+MERGE_GPS_COPY = (
+    ("GPSLatitude", "XMP-exif:GPSLatitude"),
+    ("GPSLongitude", "XMP-exif:GPSLongitude"),
+    ("GPSAltitude", "XMP-exif:GPSAltitude"),
+    ("GPSDateStamp", "XMP-exif:GPSDateStamp"),
+    ("GPSTimeStamp", "XMP-exif:GPSTimeStamp"),
+)
+MERGE_DATE_XMP = "XMP-exif:DateTimeOriginal"
+# Two donor GPS readings must agree this closely (degrees, ~10 cm) or they conflict.
+GPS_TOL = 1e-6
+# Tag set for merge reads: the shared default plus GPSAltitude (a merged field).
+MERGE_EXTRA = ml.EXIF_TAGS + ["-GPSAltitude"]
 
 
 def sha256(path):
@@ -70,6 +95,169 @@ def live_records(recs):
         elif r.get("action") == "undo":
             state.pop(r["dst"], None)
     return state
+
+
+def merged_live(recs):
+    """Live xmp-merge records keyed by keeper (an "undo" with a "merge" key clears one)."""
+    state = {}
+    for r in recs:
+        if r.get("action") == "xmp-merge" and r.get("keeper"):
+            state[r["keeper"]] = r
+        elif r.get("action") == "undo" and r.get("merge"):
+            state.pop(r["merge"], None)
+    return state
+
+
+def is_video(path):
+    return os.path.splitext(path)[1].lower().lstrip(".") in ml.VIDEO_EXT
+
+
+def donor_coords(meta):
+    """(lat, lon) floats from a -n exiftool row, or None when unusable."""
+    try:
+        lat = float(ml.tag(meta, "GPSLatitude"))
+        lon = float(ml.tag(meta, "GPSLongitude"))
+    except (TypeError, ValueError):
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None
+    return (lat, lon)
+
+
+def plan_merge(g, donor_meta):
+    """Decide the metadata merge for one group.
+
+    Returns (ops, notes). ops is {"date": (donor, "YYYY-MM-DD HH:MM:SS"), "gps": donor}
+    (keys present only when that field merges); notes are (kind, text) with kind "conflict"
+    (data exists on both sides and disagrees: never merged) or "skip" (nothing to merge, or
+    merging it would be unsafe). Decisions come from the plan's own dto/gps (the files were
+    verified unchanged since the scan), donor_meta is the fresh exiftool read used for GPS
+    agreement.
+    """
+    keepers = [m for m in g["members"] if m.get("keeper")]
+    keeper = keepers[0] if len(keepers) == 1 else None
+    if keeper is None:
+        return {}, []
+    losers = [m for m in g["members"] if not m["keep"] and not m.get("reference")]
+    ops, notes = {}, []
+    if keeper.get("reference"):
+        return {}, [("skip", "keeper is in a reference folder (never touched)")]
+    # ---- capture date: only merged when the keeper has none ---------------------------
+    # The plan dto is local wall-clock time for stills (EXIF DateTimeOriginal); a video
+    # donor dto may be a UTC timestamp, which must never be written as sidecar "local"
+    # time, so video donors only contribute GPS.
+    if not keeper.get("dto"):
+        dated = [(m["path"], m["dto"]) for m in losers if m.get("dto")]
+        stills = [(p, d) for p, d in dated if not is_video(p)]
+        if dated and not stills:
+            notes.append(("skip", "capture date only on video donors (UTC-ambiguous, not merged)"))
+        elif len(set(d for _, d in stills)) > 1:
+            notes.append(("conflict", "losers disagree on capture date (%s, not merged)"
+                           % ", ".join(sorted("%s from %s" % (d, os.path.basename(p))
+                                              for p, d in stills))))
+        elif stills:
+            ops["date"] = stills[0]
+    else:
+        for m in losers:
+            if m.get("dto") and m["dto"] != keeper["dto"]:
+                notes.append(("conflict", "keeper has capture date %s but %s has %s (not merged)"
+                               % (keeper["dto"], os.path.basename(m["path"]), m["dto"])))
+                break
+    # ---- GPS: only merged when the keeper has none ------------------------------------
+    if not keeper.get("gps"):
+        gps_donors = [m["path"] for m in losers
+                      if m.get("gps") and donor_coords(donor_meta.get(m["path"], {}))]
+        coords = [donor_coords(donor_meta.get(p, {})) for p in gps_donors]
+        if gps_donors and len({(round(la / GPS_TOL), round(lo / GPS_TOL))
+                               for la, lo in coords}) > 1:
+            notes.append(("conflict", "losers disagree on GPS (%s, not merged)"
+                           % ", ".join(os.path.basename(p) for p in gps_donors)))
+        elif gps_donors:
+            ops["gps"] = gps_donors[0]
+        elif any(m.get("gps") for m in losers):
+            notes.append(("skip", "loser GPS is unreadable (not merged)"))
+    return ops, notes
+
+
+def keeper_xmp(keeper):
+    return keeper + ".xmp"
+
+
+def prior_tags(xmp):
+    """Current values of the tags a merge may overwrite (None = tag absent)."""
+    if not os.path.exists(xmp):
+        return None
+    meta = ml.exiftool_json([xmp], extra=MERGE_EXTRA).get(os.path.abspath(xmp), {})
+    out = {}
+    for dtag, xtag in MERGE_GPS_COPY:
+        out[xtag] = ml.tag(meta, dtag)
+    out[MERGE_DATE_XMP] = ml.tag(meta, "DateTimeOriginal")
+    json.dumps(out)  # must stay journal-serialisable
+    return out
+
+
+def _merge_lines(g, ops):
+    """Human-readable [(kind, detail)] for an ops dict from plan_merge (for logs)."""
+    lines = []
+    if "date" in ops:
+        donor, dto = ops["date"]
+        lines.append(("date", "capture date %s from %s" % (dto, os.path.basename(donor))))
+    if "gps" in ops:
+        lines.append(("gps", "GPS from %s" % os.path.basename(ops["gps"])))
+    return lines
+
+
+def run_merge(xmp, gps_donor, dto_value):
+    """Copy the donor's GPS and/or a capture date into the keeper's XMP sidecar.
+
+    Never touches the media file. Creates the sidecar when absent, extends it when
+    present. Raises RuntimeError when exiftool refuses.
+    """
+    if not shutil.which("exiftool"):
+        raise RuntimeError("exiftool not found - run check_prereqs.sh")
+    cmd = ["exiftool", "-overwrite_original", "-q", "-q"]
+    if gps_donor is not None:
+        meta = ml.exiftool_json([gps_donor], extra=MERGE_EXTRA).get(os.path.abspath(gps_donor), {})
+        cmd += ["-tagsFromFile", gps_donor]
+        for dtag, xtag in MERGE_GPS_COPY:
+            if ml.tag(meta, dtag) not in (None, ""):
+                cmd.append("-%s<%s" % (xtag, dtag))
+    if dto_value is not None:
+        # Plan dto "YYYY-MM-DD HH:MM:SS" -> EXIF "YYYY:MM:DD HH:MM:SS"; exiftool
+        # normalises it to ISO on write, which parse_dt (and media-organize) reads back.
+        cmd.append("-%s=%s" % (MERGE_DATE_XMP, dto_value.replace("-", ":", 2)))
+    cmd.append(xmp)
+    ml.refuse_if_photos_library(xmp, what="merge destination")
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0 or not os.path.exists(xmp):
+        raise RuntimeError("exiftool merge failed for %s: %s" % (xmp, (p.stderr or p.stdout).strip()[-300:]))
+
+
+def _apply_merge(g, ops, done, jf):
+    """Execute a planned merge after the group's moves; journal the xmp-merge record."""
+    keeper = g["keeper"]
+    xmp = keeper_xmp(keeper)
+    prior = prior_tags(xmp)
+    prior_sha = sha256(xmp) if os.path.exists(xmp) else None
+    dst_of = {src: dst for _, _, src, dst, _ in done}
+    gps_donor = dto_value = None
+    merged = {}
+    if "gps" in ops:
+        if ops["gps"] not in dst_of:
+            raise RuntimeError("donor no longer tracked: %s" % ops["gps"])
+        gps_donor = dst_of[ops["gps"]]
+        merged["gps"] = {"from": ops["gps"]}
+    if "date" in ops:
+        donor_src, dto_value = ops["date"]
+        if donor_src not in dst_of:
+            raise RuntimeError("donor no longer tracked: %s" % donor_src)
+        merged["date"] = {"from": donor_src, "value": dto_value}
+    run_merge(xmp, gps_donor, dto_value)
+    jf.write(json.dumps({"action": "xmp-merge", "unit": "merge:" + keeper, "keeper": keeper,
+                         "xmp": xmp, "prior_sha": prior_sha, "prior_tags": prior,
+                         "merged": merged, "sha_after": sha256(xmp), "time": now()},
+                        ensure_ascii=False) + "\n")
+    jf.flush()
 
 
 def write_mapping(journal):
@@ -241,9 +429,15 @@ def main(argv=None):
     ap.add_argument("--journal")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--merge-metadata", action="store_true",
+                    help="also copy a capture date/GPS the keeper lacks from a quarantined "
+                         "loser into <keeper>.xmp (created/extended via exiftool, journaled, "
+                         "undone by undo.py); conflicting dates are reported, never merged")
     a = ap.parse_args(argv)
     if a.apply and a.dry_run:
         ap.error("--apply and --dry-run are mutually exclusive")
+    if a.merge_metadata and not shutil.which("exiftool"):
+        sys.exit("exiftool not found (required for --merge-metadata): run check_prereqs.sh")
     plan_path = os.path.abspath(a.plan)
     ml.refuse_if_photos_library(plan_path, what="plan")
     with open(plan_path, encoding="utf-8") as fh:
@@ -280,20 +474,40 @@ def main(argv=None):
             todo.append((gi, g, jobs))
 
     n_groups = n_files = 0
+    n_merged, n_conflicts = 0, 0
     jf = open(journal, "a", encoding="utf-8") if a.apply else None
     try:
         for gi, g, jobs in todo:
+            merge_ops, merge_notes, donor_meta = {}, [], {}
+            if a.merge_metadata:
+                keepers = [m for m in g["members"] if m.get("keeper")]
+                keeper = keepers[0]["path"] if len(keepers) == 1 else None
+                if keeper is not None and keeper not in merged_live(read_journal(journal)):
+                    losers = [m["path"] for m in g["members"]
+                              if not m["keep"] and not m.get("reference")]
+                    if losers:
+                        donor_meta = ml.exiftool_json(losers, extra=MERGE_EXTRA)
+                    merge_ops, merge_notes = plan_merge(g, donor_meta)
             if not a.apply:
                 for _, role, src, dst, _ in jobs:
                     print("[dry-run] quarantine (%s) %s -> %s" % (role, src, dst))
+                if a.merge_metadata:
+                    for _, detail in _merge_lines(g, merge_ops):
+                        print("[dry-run] merge metadata into %s: %s" % (keeper_xmp(g["keeper"]), detail))
+                    for kind, text in merge_notes:
+                        print("[merge %s] group of %s: %s" % (kind, g["keeper"], text))
                 n_groups += 1
                 n_files += len(jobs)
+                n_merged += 1 if merge_ops else 0
+                n_conflicts += sum(1 for kind, _ in merge_notes if kind == "conflict")
                 continue
             done = []
             try:
                 for j in jobs:
                     move_file(j[2], j[3], plan["manifest"][j[2]]["sha256"])
                     done.append(j)
+                if merge_ops:
+                    _apply_merge(g, merge_ops, done, jf)
             except Exception as e:  # noqa: BLE001 - roll the group back
                 for j in reversed(done):
                     move_file(j[3], j[2], plan["manifest"][j[2]]["sha256"])
@@ -308,6 +522,14 @@ def main(argv=None):
             jf.flush()
             n_groups += 1
             n_files += len(done)
+            if merge_ops:
+                n_merged += 1
+                print("[merge] %s: %s" % (keeper_xmp(g["keeper"]),
+                                          "; ".join(d for _, d in _merge_lines(g, merge_ops))))
+            for kind, text in merge_notes:
+                print("[merge %s] group of %s: %s" % (kind, g["keeper"], text))
+                if kind == "conflict":
+                    n_conflicts += 1
     finally:
         if jf:
             jf.close()
@@ -315,6 +537,9 @@ def main(argv=None):
         write_mapping(journal)
     print("%s: %d group(s), %d file(s) to quarantine" % (
         "applied" if a.apply else "would apply (dry run; add --apply)", n_groups, n_files))
+    if a.merge_metadata:
+        print("metadata merge: %d group(s) merged into <keeper>.xmp, %d conflict(s) reported (never merged)" % (
+            n_merged, n_conflicts))
     if a.apply:
         print("journal: %s  (undo: python3 -I undo.py %s)" % (journal, journal))
     if refused:
