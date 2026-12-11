@@ -57,14 +57,28 @@ import re
 import stat
 import subprocess
 import sys
+import time
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 import simlib as sl  # noqa: E402
 
+try:
+    from concurrent.futures.process import BrokenProcessPool as _BrokenPool
+except ImportError:  # pragma: no cover - very old Pythons
+    _BrokenPool = ()
+
 CACHE_VERSION = 5  # 4: two-stage decode (exact chroma), 9 video pHash points; 5: video durations
 #                    exiftool could not parse (MKV on exiftool 13.25) were 0 -> cached pHashes all frame 0
+# Verdict cache version: coupled to CACHE_VERSION and to every threshold that feeds a
+# verdict, so a threshold bump or fingerprint change can never serve stale verdicts.
+# A failed decode (None) is NEVER cached: a missing decoder or transient error must be
+# retried on the next run, not replayed forever.
+VERDICT_VERSION = (f"{CACHE_VERSION}:ph{sl.SAME_PHASH}:loc{sl.LOCAL_MAX}:"
+                   f"inf{sl.INFORMATIVE_STD}:au1")
+FEATURE_CHUNK = 256    # feature tasks per process-pool batch (bounded memory, periodic cache commit)
+VERIFY_CHUNK = 512     # image/video verification pairs per process-pool batch
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_duplicados", "_revisar"}
 IMAGE_EXT = ml.MEDIA_EXT - ml.VIDEO_EXT
@@ -624,6 +638,74 @@ def guard_live_units(units, meta, walked=None):
 # unversioned so every skill shares them.
 VERSIONS = {"dedup": CACHE_VERSION}
 
+# D12 short field names ("p"/"s"/"feat") mapped onto the shared keys
+# ("part"/"sha256"/"feat"): the threaded exact phase and the seeded test
+# fixtures use the short names, the shared readers (part_hash,
+# sha256_cached, features) use the long ones - both hit the same rows.
+_FIELD_KEY = {"p": "part", "s": "sha256", "feat": "feat"}
+
+
+class Cache(ml.SharedCache):
+    """Shared content cache + persistent pair-verdict table (card D12).
+
+    File-level rows (part/sha256/feat/exiftool) live in the shared
+    media_cache table, so every skill reuses them; pair verdicts (image
+    compare_frames and video same_video outcomes, which cost decodes) live
+    in a `v` table in the SAME file, keyed on both files' identity plus
+    VERDICT_VERSION. A rerun or a killed run resumes instead of
+    recomputing. A failed decode (None) is never stored: the next run
+    retries it instead of replaying the failure.
+    """
+
+    def __init__(self, path):
+        super().__init__(path or None)
+        if self.db is not None:
+            with self.lock:
+                self.db.execute("CREATE TABLE IF NOT EXISTS v "
+                                "(key TEXT PRIMARY KEY, v INT, value TEXT)")
+                self.db.commit()
+
+    # -- D12 unit-dict API (threaded exact phase, streaming feature phase,
+    # -- tests): get/put take the unit dict and the short field name. The
+    # -- shared (path, key, versions) API stays available for part_hash,
+    # -- features and sha256_cached.
+    def get(self, path_or_unit, key=None, versions=None):
+        if isinstance(path_or_unit, dict):
+            return super().get(path_or_unit["path"], _FIELD_KEY[key],
+                               VERSIONS if key == "feat" else None)
+        return super().get(path_or_unit, key, versions)
+
+    def put(self, path_or_unit, key=None, value=None, versions=None, min_age_s=0):
+        if isinstance(path_or_unit, dict):
+            return super().put(path_or_unit["path"], _FIELD_KEY[key], value,
+                               VERSIONS if key == "feat" else None)
+        return super().put(path_or_unit, key, value, versions, min_age_s)
+
+    # -- verdict cache: pair outcomes that cost decodes (image compare_frames, video
+    # -- same_video). Keyed on both files' identity (path+size+mtime, like features) plus
+    # -- VERDICT_VERSION, so same files + same code always give the same verdict back.
+    # -- The key is a JSON tuple (never parsed, only compared): paths containing colons
+    # -- or quotes cannot collide the way a naive ":".join could.
+    @staticmethod
+    def vkey(kind, a, b):
+        x, y = sorted(((a["path"], a["size"], a["mtime"]), (b["path"], b["size"], b["mtime"])))
+        return kind + ":" + json.dumps([x, y], separators=(",", ":"))
+
+    def vget(self, key):
+        """(found, value): found is False on a cache miss. Failed decodes (None)
+        are never stored, so a miss also means 'retry the decode'."""
+        if not self.db:
+            return False, None
+        with self.lock:
+            r = self.db.execute("SELECT value FROM v WHERE key=? AND v=?", (key, VERDICT_VERSION)).fetchone()
+        return (True, json.loads(r[0])) if r else (False, None)
+
+    def vput(self, key, value):
+        if self.db:
+            with self.lock:
+                self.db.execute("INSERT OR REPLACE INTO v VALUES (?,?,?)",
+                                (key, VERDICT_VERSION, json.dumps(value)))
+
 
 def part_hash(u, cache, min_age_s=0):
     """First+last 64 KB fingerprint, cached with stat-before/stat-after discipline."""
@@ -828,18 +910,60 @@ def informative(fr):
 _AUDIO = {}
 
 
+def audio_features_of(path):
+    """Decoded-audio features of one file (memoised in audio_of): None = no audio stream or no sound."""
+    f = None
+    if sl.has_audio_stream(path):
+        samples = sl.decode_audio(path)
+        if samples:
+            f = sl.audio_features(samples)
+            if not sl.audible(f):
+                f = None
+    return f
+
+
 def audio_of(u):
     """Decoded-audio features of a unit (memoised): None = no audio stream or no sound."""
     if u["path"] not in _AUDIO:
-        f = None
-        if sl.has_audio_stream(u["path"]):
-            samples = sl.decode_audio(u["path"])
-            if samples:
-                f = sl.audio_features(samples)
-                if not sl.audible(f):
-                    f = None
-        _AUDIO[u["path"]] = f
+        _AUDIO[u["path"]] = audio_features_of(u["path"])
     return _AUDIO[u["path"]]
+
+
+def _video_prefilter(a, b):
+    """Cheap gates of same_video (duration, informative frames, pHash hits) - pure
+    metadata/integer math on the cached fingerprints, no decodes. Returns (True, None)
+    when full pixel+audio verification is needed, else (False, why) exactly as
+    same_video would return."""
+    if not a["duration"] or not b["duration"]:
+        return False, "no duration"
+    if abs(a["duration"] - b["duration"]) > max(0.3, 0.01 * max(a["duration"], b["duration"])):
+        return False, "different duration"
+    fa = [x for x in a["feat"]["vid"] if informative(x)]
+    fb = [x for x in b["feat"]["vid"] if informative(x)]
+    if len(fa) < 2 or len(fb) < 2:
+        return False, "not enough informative frames"
+    hits = sum(1 for x in fa if any(sl.ham(x[0], y[0]) <= sl.SAME_PHASH + 4 for y in fb))
+    if hits / len(fa) < 0.6:
+        return False, "frames differ (pHash)"
+    return True, None
+
+
+def _video_verify_data(path_a, path_b, dims_a, dims_b, dur_a, dur_b, aud_a, aud_b):
+    """Pixel verification at EVERY point 10..90 % at one common time offset, then the
+    decoded audio. Pure function of its arguments (no globals): the expensive half of
+    same_video, safe to run in a worker process. Returns (same, why)."""
+    ok, why, _ = sl.verify_video_frames(path_a, path_b, dims_a, dims_b, dur_a, dur_b)
+    if not ok:
+        return False, why
+    aa, ab = aud_a, aud_b
+    if aa is None and ab is None:
+        return True, f"same frames (time-aligned, {why}); no sound in either"
+    if (aa is None) != (ab is None):
+        return False, "audio: only one copy has sound (muted/stripped or dubbed copy?)"
+    c = sl.compare_audio(aa, ab)
+    if not c["same"]:
+        return False, "audio differs: " + sl.describe_audio_cmp(c)
+    return True, f"same frames (time-aligned, {why}); same audio ({sl.describe_audio_cmp(c)})"
 
 
 def same_video(a, b):
@@ -873,6 +997,148 @@ def same_video(a, b):
     return True, f"same frames (time-aligned, {why}); same audio ({sl.describe_audio_cmp(c)})"
 
 
+# ------------------------------------------------------------------ parallel workers
+# Every worker below is a module-level function of plain data (spawn-safe: no
+# closures, no shared cache/DB handles, no module globals). The parent keeps the
+# sqlite cache and the verdicts dict; workers only compute. Application of results
+# stays serial in a fixed pair order, so --workers 1 and --workers N give
+# byte-identical plans.
+
+def _feat_task(payload):
+    """Perceptual fingerprint of one unit. payload: (path, kind, duration)."""
+    path, kind, duration = payload
+    if kind == "image":
+        h = sl.image_hashes(path)
+        return {"img": list(h) if h else None}
+    vh = sl.video_hashes(path, duration)
+    return {"vid": [list(x) if x else None for x in vh]}
+
+
+def _img_verify_task(payload):
+    """Tile comparison of one image pair. payload: (path_a, path_b, dims_a, dims_b).
+    Returns the compare_frames dict or None (decode failed)."""
+    pa, pb, da, db = payload
+    return sl.compare_frames(pa, pb, tuple(da), tuple(db))
+
+
+def _audio_task(path):
+    """Decoded-audio features of one file (None = no audio stream or no sound)."""
+    return audio_features_of(path)
+
+
+def _vid_verify_task(payload):
+    """Full video verification of one pair. payload: (path_a, path_b, dims_a, dims_b,
+    dur_a, dur_b, aud_a, aud_b). Returns [same, why]."""
+    pa, pb, da, db, dua, dub, aud_a, aud_b = payload
+    ok, why = _video_verify_data(pa, pb, tuple(da), tuple(db), dua, dub, aud_a, aud_b)
+    return [ok, why]
+
+
+def _pool(workers):
+    """A process pool, or None when workers <= 1 (serial path, same results)."""
+    if workers is not None and workers > 1:
+        return cf.ProcessPoolExecutor(max_workers=workers)
+    return None
+
+
+class _PoolBroken(Exception):
+    """The process pool died mid-batch (worker crash/OOM). The batch is retried on
+    a fresh pool; only if that dies too does the scan degrade to serial."""
+
+
+_FAILED = object()  # one task raised: genuine per-file failure, not a pool problem
+
+
+def _reset_pool(pool, workers):
+    try:
+        pool.shutdown(cancel_futures=True)
+    except Exception:
+        pass
+    return _pool(workers)
+
+
+def _map(pool, fn, tasks, chunksize=1):
+    """executor.map when pooled, builtin map when serial - same order either way.
+
+    Per-task errors become _FAILED (one bad file never discards its batch); a dead
+    pool raises _PoolBroken so the caller can recreate it. A worker None (failed
+    decode) is a normal result, not an error.
+    """
+    if pool is None:
+        out = []
+        for t in tasks:
+            try:
+                out.append(fn(t))
+            except Exception:
+                out.append(_FAILED)
+        return out
+    try:
+        futs = [pool.submit(fn, t) for t in tasks]
+    except Exception:
+        raise _PoolBroken()
+    out = []
+    for f in futs:
+        try:
+            out.append(f.result())
+        except _BrokenPool:
+            raise _PoolBroken()
+        except Exception:
+            out.append(_FAILED)
+    return out
+
+
+class _Pool:
+    """Process pool with per-task errors and auto-recreate on breakage.
+
+    map() preserves task order. A _FAILED entry means that one task raised (retry
+    it serially or record a non-same verdict); the pool itself stays usable. When
+    the pool dies, it is recreated and the batch retried once; if the fresh pool
+    dies too, the scan degrades to serial for the rest of the run instead of
+    crashing or silently skipping work.
+    """
+
+    def __init__(self, workers):
+        self.workers = workers
+        self.pool = _pool(workers)
+
+    def map(self, fn, tasks, chunksize=1):
+        try:
+            return _map(self.pool, fn, tasks, chunksize)
+        except _PoolBroken:
+            pass
+        self.pool = _reset_pool(self.pool, self.workers)
+        try:
+            return _map(self.pool, fn, tasks, chunksize)
+        except _PoolBroken:
+            pass
+        try:
+            self.pool.shutdown(cancel_futures=True)
+        except Exception:
+            pass
+        self.pool = None
+        return _map(None, fn, tasks, chunksize)
+
+    def shutdown(self):
+        if self.pool is not None:
+            try:
+                self.pool.shutdown()
+            except Exception:
+                pass
+            self.pool = None
+
+
+def _progress(msg, done, total=None, _state={}):
+    """Throttled stderr progress (every ~5 s or at 100 %): never into plan.json.
+
+    total=None means 'unknown yet' (streaming phases): print on throttle only,
+    the caller prints the exact final line with total=done at the end.
+    """
+    now = time.monotonic()
+    if (total is not None and done >= total) or now - _state.get(msg, 0.0) > 5:
+        _state[msg] = now
+        print(f"{msg}: {done}" + (f"/{total}" if total is not None else ""), file=sys.stderr)
+
+
 def related_video(a, b):
     """Trimmed/edited copies: a majority of frames of one appear in the other."""
     fa = [x for x in a["feat"]["vid"] if informative(x)]
@@ -892,10 +1158,10 @@ def burst_guard(a, b):
     return (a["dto"], a["subsec"]) != (b["dto"], b["subsec"])
 
 
-def image_pair(A, B):
-    """Every check two still images go through: ("same", evidence), ("related", why) or
-    ("different", ""). Used for candidate pairs AND for the on-demand direct checks of the
-    grouping, so a member is never admitted on a weaker test than a candidate edge."""
+def _image_gates(A, B):
+    """Cheap gates of image_pair (fingerprints, framing, burst, pHash band): no
+    decodes. Returns (verdict, why) when decided, else (None, d) meaning the pair
+    needs a tile comparison (compare_frames)."""
     fa, fb = (A.get("feat") or {}).get("img"), (B.get("feat") or {}).get("img")
     if not fa or not fb:
         return "different", ""
@@ -909,31 +1175,70 @@ def image_pair(A, B):
     if burst_guard(A, B):
         return "related", (f"separate shots (capture times {A['dto']}.{A['subsec']} vs "
                            f"{B['dto']}.{B['subsec']}) - burst or retake")
-    if d <= sl.SAME_PHASH:
-        c = sl.compare_frames(A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]))
-        if c and c["same"]:
-            return "same", (f"pHash {d}, tiles max {c['max_tile']} mean {c['mean']} bias {c['bias']} "
-                            f"@ {c['size']}, local detail {c['local']} @ {c['local_size']}")
-        if c and c["local_veto"] and c["local"] is None:
-            # never measured (P8): the native-size decode failed - not proven the same
-            return "related", (f"looks alike at {c['size']} (tiles max {c['max_tile']}) but local detail "
-                               f"not verified (decode at native size failed; local detail n/a) - review")
-        if c and c["local_veto"]:
-            return "related", (f"looks alike at {c['size']} (tiles max {c['max_tile']}) but local detail "
-                               f"differs at {c['local_size'] or 'native size'} (block {c['local']} > "
-                               f"{sl.LOCAL_MAX:g}) - same template with different text/digits, or a small edit?")
-        if c:
-            return "related", (f"looks alike but {c['bad_tiles']} tile(s) differ "
-                               f"(max {c['max_tile']}, mean {c['mean']}, tonal bias {c['bias']}) - "
-                               f"edited/filtered/HDR version?")
+    if d > sl.SAME_PHASH:
+        return "related", f"similar picture (pHash {d})"
+    return None, d
+
+
+def _image_after_compare(A, B, d, c):
+    """Verdict from a tile comparison (compare_frames dict, or None when the
+    decode failed). Pure function of its arguments: the worker result and the
+    serial retry lead to the same verdict."""
+    if c and c["same"]:
+        return "same", (f"pHash {d}, tiles max {c['max_tile']} mean {c['mean']} bias {c['bias']} "
+                        f"@ {c['size']}, local detail {c['local']} @ {c['local_size']}")
+    if c and c["local_veto"] and c["local"] is None:
+        # never measured (P8): the native-size decode failed - not proven the same
+        return "related", (f"looks alike at {c['size']} (tiles max {c['max_tile']}) but local detail "
+                           f"not verified (decode at native size failed; local detail n/a) - review")
+    if c and c["local_veto"]:
+        return "related", (f"looks alike at {c['size']} (tiles max {c['max_tile']}) but local detail "
+                           f"differs at {c['local_size'] or 'native size'} (block {c['local']} > "
+                           f"{sl.LOCAL_MAX:g}) - same template with different text/digits, or a small edit?")
+    if c:
+        return "related", (f"looks alike but {c['bad_tiles']} tile(s) differ "
+                           f"(max {c['max_tile']}, mean {c['mean']}, tonal bias {c['bias']}) - "
+                           f"edited/filtered/HDR version?")
+    # decode failed: similar fingerprints but nothing proven - review, and never
+    # cached, so a fixed decoder or file is retried on the next run
     return "related", f"similar picture (pHash {d})"
+
+
+def image_pair(A, B):
+    """Every check two still images go through: ("same", evidence), ("related", why) or
+    ("different", ""). Used for candidate pairs AND for the on-demand direct checks of the
+    grouping, so a member is never admitted on a weaker test than a candidate edge."""
+    g = _image_gates(A, B)
+    if g[0] is not None:
+        return g
+    _, d = g
+    c = sl.compare_frames(A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]))
+    return _image_after_compare(A, B, d, c)
+
+
+def _video_ordered(A, B):
+    """Shorter video first (pathkey tiebreak), like video_pair: verification points
+    and related checks always come from the shorter copy."""
+    if (A["duration"], pathkey(A)) > (B["duration"], pathkey(B)):
+        return B, A
+    return A, B
+
+
+def _video_after_verify(A, B, ok, why):
+    """Verdict from a finished pixel+audio verification. Pure function of its
+    arguments: pooled and serial verification lead to the same verdict."""
+    if ok:
+        return "same", f"video: duration {A['duration']:.2f}/{B['duration']:.2f}s, {why}"
+    if why.startswith(("frame", "only", "audio")):
+        if why.startswith("audio") or related_video(A, B):
+            return "related", f"video looks alike but {why}"
+    return "different", ""
 
 
 def video_pair(A, B):
     """Every check two videos go through (see image_pair). The shorter video is always A
     (related_video and the verification points are taken from A)."""
-    if (A["duration"], pathkey(A)) > (B["duration"], pathkey(B)):
-        A, B = B, A
+    A, B = _video_ordered(A, B)
     if not (A.get("feat") or {}).get("vid") or not (B.get("feat") or {}).get("vid"):
         return "different", ""
     if abs(B["duration"] - A["duration"]) > max(0.3, 0.01 * max(A["duration"], B["duration"])):
@@ -941,12 +1246,7 @@ def video_pair(A, B):
             return "related", "same scenes, different length (trimmed/edited copy?)"
         return "different", ""
     ok, why = same_video(A, B)
-    if ok:
-        return "same", f"video: duration {A['duration']:.2f}/{B['duration']:.2f}s, {why}"
-    if why.startswith(("frame", "only", "audio")):
-        if why.startswith("audio") or related_video(A, B):
-            return "related", f"video looks alike but {why}"
-    return "different", ""
+    return _video_after_verify(A, B, ok, why)
 
 
 # ------------------------------------------------------------------ keeper
@@ -1154,6 +1454,10 @@ def assign_series(rel):
 
 
 # ------------------------------------------------------------------ main
+def _now():
+    return time.perf_counter()
+
+
 def main():
     a = parse_args(sys.argv[1:])
     out = os.path.abspath(a["out"])
@@ -1167,7 +1471,9 @@ def main():
     os.makedirs(out, exist_ok=True)
     min_age_s = a["min_age"] * 60
     now = dt.datetime.now().timestamp()
-    cache = ml.SharedCache(a["cache"]) if a["cache"] else None
+    cache = Cache(a["cache"])
+    t_phase = {}
+    t0 = _now()
     excl = [a["quarantine"]] if a["quarantine"] else []
     files, skipped = walk(a["roots"], a["min_age"], a["min_size"], excl)
     files = list({f[1]: f for f in files}.values())  # a reference nested in a root is walked twice
@@ -1198,9 +1504,10 @@ def main():
         elif min_age_s and now - st.st_mtime < min_age_s:
             skipped.append((p, f"modified < {a['min_age']:g} min ago (still syncing?)"))
     units = gated
+    t_phase["walk"] = _now() - t0
     print(f"{len(files)} files, {len(units)} media units; reading metadata ...", file=sys.stderr)
     live_paths = list(dict.fromkeys(p for u in units for p in u["live"]))
-    if cache is not None:
+    if cache.db is not None:
         meta = ml.exiftool_json_cached(cache, [u["path"] for u in units] + live_paths, min_age_s=min_age_s)
     else:
         meta = ml.exiftool_json([u["path"] for u in units] + live_paths)
@@ -1212,6 +1519,9 @@ def main():
               f"(> {LIVE_MAX_S:g} s, unknown duration, ambiguous stem or Live ID) - "
               f"units of their own", file=sys.stderr)
         units.sort(key=pathkey)  # newcomers appended unsorted
+    t_phase["metadata"] = _now() - t0
+    n_img = sum(u["kind"] == "image" for u in units)
+    n_vid = sum(u["kind"] == "video" for u in units)
     idx = {u["path"]: i for i, u in enumerate(units)}
 
     # ---- exact: byte-identical classes (SHA-256 equality is transitive, so union-find is exact here)
@@ -1223,29 +1533,55 @@ def main():
             i = cls[i]
         return i
 
+    # ---- exact (hashing is I/O-bound: threads; grouping stays serial, same order)
+    t0 = _now()
     by_size = defaultdict(list)
     for i, u in enumerate(units):
         by_size[u["size"]].append(i)
-    for size, ids in by_size.items():
-        if len(ids) < 2 or size == 0:
-            continue
-        part = defaultdict(list)
-        for i in ids:
-            part[part_hash(units[i], cache, min_age_s)].append(i)
-        for ph, sub in part.items():
-            if len(sub) < 2:
+    with cf.ThreadPoolExecutor(a["workers"]) as ex:
+        for size, ids in by_size.items():
+            if len(ids) < 2 or size == 0:
                 continue
-            full = defaultdict(list)
-            for i in sub:
-                hh = ml.sha256_cached(cache, units[i]["path"], None, min_age_s)
-                units[i]["sha256"] = hh
-                full[hh].append(i)
-            for hh, g in full.items():
-                g = sorted(g)
-                for i in g[1:]:
-                    cls[rep(i)] = rep(g[0])
-    if cache is not None:
-        cache.commit()
+            # cached rows first, the rest hashed in threads. A computed value
+            # is used even when the cache refuses to store it (a young file is
+            # read but never stored), exactly like part_hash/sha256_cached.
+            ph_of = {}
+            for i in ids:
+                ph_of[i] = cache.get(units[i], "p")
+            need = [i for i in ids if ph_of[i] is None]
+            for i, ph in zip(need, ex.map(lambda i: sha256(units[i]["path"], True), need)):
+                cache.put(units[i], "p", ph)
+                ph_of[i] = cache.get(units[i], "p")
+                if ph_of[i] is None:
+                    ph_of[i] = ph  # young file: computed but never stored
+            part = defaultdict(list)
+            for i in ids:
+                part[ph_of[i]].append(i)
+            for ph, sub in part.items():
+                if len(sub) < 2:
+                    continue
+                hh_of = {}
+                for i in sub:
+                    hh_of[i] = cache.get(units[i], "s")
+                need = [i for i in sub if hh_of[i] is None]
+                for i, hh in zip(need, ex.map(lambda i: sha256(units[i]["path"]), need)):
+                    cache.put(units[i], "s", hh)
+                    hh_of[i] = cache.get(units[i], "s")
+                    if hh_of[i] is None:
+                        hh_of[i] = hh  # young file: computed but never stored
+                full = defaultdict(list)
+                for i in sub:
+                    hh = hh_of[i]
+                    units[i]["sha256"] = hh
+                    full[hh].append(i)
+                for hh, g in full.items():
+                    g = sorted(g)
+                    for i in g[1:]:
+                        cls[rep(i)] = rep(g[0])
+            # incremental commit: a killed run resumes instead of rehashing everything
+            cache.commit()
+    cache.commit()
+    t_phase["exact"] = _now() - t0
     members_of = defaultdict(list)          # class representative -> unit indices
     for i in range(len(units)):
         members_of[rep(i)].append(i)
@@ -1267,48 +1603,228 @@ def main():
                 verdicts[(x, y)] = video_pair(A, B)
         return verdicts[(x, y)]
 
+    vstat = {"img_hit": 0, "img_new": 0, "vid_hit": 0, "vid_new": 0,
+             "aud_new": 0, "img_pairs": 0, "vid_pairs": 0}
     if not a["exact_only"]:
-        # ---- perceptual features (parallel)
+        # ---- perceptual features (CPU-bound DCT/tile math: processes, not threads;
+        # ---- the ffmpeg decodes already ran in parallel, the pure-Python math did not)
+        t0 = _now()
         print(f"computing perceptual hashes with {a['workers']} workers ...", file=sys.stderr)
-        with cf.ThreadPoolExecutor(a["workers"]) as ex:
-            for u, f in zip(units, ex.map(lambda u: features(u, cache, min_age_s), units)):
-                u["feat"] = f
-        if cache is not None:
-            cache.commit()
-        # ---- images: candidates from a multi-index on 8 bytes of the pHash
-        imgs = [i for i in members_of if units[i]["kind"] == "image" and units[i]["feat"].get("img")]
-        chunks = defaultdict(set)
-        for i in imgs:
-            ph = units[i]["feat"]["img"][0]
+        for u in units:
+            u["feat"] = cache.get(u, "feat")
+        missing = [i for i, u in enumerate(units) if u["feat"] is None]
+        pool = _Pool(a["workers"])
+        try:
+            for s in range(0, len(missing), FEATURE_CHUNK):
+                blk = missing[s:s + FEATURE_CHUNK]
+                tasks = [(units[i]["path"], units[i]["kind"], units[i]["duration"]) for i in blk]
+                res = pool.map(_feat_task, tasks, chunksize=4)
+                for i, f in zip(blk, res):
+                    if f is _FAILED:
+                        # worker died on this file (not a decode miss): one serial
+                        # retry, then fail loud like the old serial path did
+                        f = _feat_task((units[i]["path"], units[i]["kind"], units[i]["duration"]))
+                    units[i]["feat"] = f
+                    cache.put(units[i], "feat", f)
+                cache.commit()
+                _progress("fingerprints", len(units) - len(missing) + s + len(blk), len(units))
+        finally:
+            pool.shutdown()
+        t_phase["features"] = _now() - t0
+        # ---- images: aspect buckets + multi-index on 8 bytes of the pHash.
+        # ---- The old code materialised every candidate pair in one set (~30M pairs,
+        # ---- GBs of RAM on a real library). Buckets stream here instead: each bucket
+        # ---- yields its pairs in lex order, each pair is handled exactly once (in the
+        # ---- smallest bucket containing it), and only pairs needing a tile comparison
+        # ---- go to the process pool in bounded batches. Results land in verdicts, the
+        # ---- same dict the serial grouping reads, so --workers 1 and --workers N give
+        # ---- byte-identical plans (grouping and related are built downstream, sorted).
+        t0 = _now()
+        reps = [r for r in members_of
+                if units[r]["kind"] == "image" and (units[r]["feat"] or {}).get("img")]
+        key8 = {}
+        for r in reps:
+            ph = units[r]["feat"]["img"][0]
+            key8[r] = tuple((ph >> (8 * k)) & 0xFF for k in range(8))
+        buckets = {}
+        for r in reps:
             for k in range(8):
-                chunks[(k, (ph >> (8 * k)) & 0xFF)].add(i)
-        cand = set()
-        for ids in chunks.values():
-            if len(ids) > 1 and len(ids) < 5000:
-                ids = sorted(ids)
-                for x in range(len(ids)):
-                    for y in range(x + 1, len(ids)):
-                        cand.add((ids[x], ids[y]))
-        for i, j in sorted(cand):
-            verdict(i, j)
-        # ---- videos: aspect + duration buckets (every pair verified directly - no transitive skip)
-        vids = [i for i in members_of if units[i]["kind"] == "video" and units[i]["feat"].get("vid")]
+                buckets.setdefault((k, key8[r][k]), []).append(r)
+        included = {bk: sorted(ids) for bk, ids in buckets.items() if 1 < len(ids) < 5000}
+        pool = _Pool(a["workers"])
+        try:
+            print(f"comparing images with {a['workers']} workers ...", file=sys.stderr)
+            n_pairs = 0
+            batch = []  # (x, y, key, d)
+            n_vk = len(included)
+
+            def flush_img():
+                if not batch:
+                    return
+                tasks = [(units[x]["path"], units[y]["path"],
+                          (units[x]["w"], units[x]["h"]), (units[y]["w"], units[y]["h"]))
+                         for (x, y, _, _) in batch]
+                res = pool.map(_img_verify_task, tasks, chunksize=4)
+                for (x, y, key, d), c in zip(batch, res):
+                    if c is _FAILED:
+                        # worker died on this file (not a decode miss): one serial
+                        # retry, then fail loud like the old serial path did
+                        A, B = units[x], units[y]
+                        c = sl.compare_frames(A["path"], B["path"],
+                                              (A["w"], A["h"]), (B["w"], B["h"]))
+                    if c is None:
+                        # failed decode: similar fingerprints but nothing proven.
+                        # Never recomputed here (that was a double decode) and never
+                        # cached, so a fixed decoder or file is retried next run.
+                        verdicts[(x, y)] = _image_after_compare(units[x], units[y], d, None)
+                        continue
+                    cache.vput(key, c)
+                    vstat["img_new"] += 1
+                    verdicts[(x, y)] = _image_after_compare(units[x], units[y], d, c)
+                batch.clear()
+                cache.commit()
+
+            n_done = 0
+            for bk in sorted(included):
+                n_done += 1
+                ids = included[bk]
+                for xi in range(len(ids)):
+                    x = ids[xi]
+                    kx = key8[x]
+                    for yi in range(xi + 1, len(ids)):
+                        y = ids[yi]
+                        ky = key8[y]
+                        # exactly-once: handle the pair in its smallest included bucket
+                        first = None
+                        for k in range(8):
+                            if kx[k] == ky[k] and (k, kx[k]) in included:
+                                first = (k, kx[k])
+                                break
+                        if first != bk:
+                            continue
+                        n_pairs += 1
+                        A, B = units[x], units[y]
+                        g = _image_gates(A, B)
+                        if g[0] is not None:
+                            verdicts[(x, y)] = g
+                            continue
+                        _, d = g
+                        key = Cache.vkey("img", A, B)
+                        found, c = cache.vget(key)
+                        if found and c is None:
+                            found = False  # never trust a stored decode failure: retry it
+                        if found:
+                            vstat["img_hit"] += 1
+                            verdicts[(x, y)] = _image_after_compare(A, B, d, c)
+                        else:
+                            batch.append((x, y, key, d))
+                            if len(batch) >= VERIFY_CHUNK:
+                                flush_img()
+                _progress("image buckets", n_done, n_vk)
+            if batch:
+                flush_img()
+            vstat["img_pairs"] = n_pairs
+        finally:
+            pool.shutdown()
+        t_phase["images"] = _now() - t0
+        # ---- videos: aspect + duration buckets. Cheap gates (duration window,
+        # ---- informative frames, pHash hits) run serially in the original
+        # ---- nested-loop order; audio fingerprints and pixel verification run in the
+        # ---- process pool in bounded chunks, then results land in verdicts in order.
+        # ---- Same order, same decisions, byte-identical plan.
+        t0 = _now()
+        vreps = [r for r in members_of
+                 if units[r]["kind"] == "video" and (units[r]["feat"] or {}).get("vid")]
         vb = defaultdict(list)
-        for i in vids:
-            vb[round(aspect(units[i]), 1)].append(i)
-        for ids in vb.values():
-            ids.sort(key=lambda i: (units[i]["duration"], i))
-            for x in range(len(ids)):
-                for y in range(x + 1, len(ids)):
-                    A, B = units[ids[x]], units[ids[y]]
-                    verdict(ids[x], ids[y])
-                    if B["duration"] > A["duration"] * 3 + 5:
-                        break
+        for r in vreps:
+            vb[round(aspect(units[r]), 1)].append(r)
+        pool = _Pool(a["workers"])
+        try:
+            print(f"comparing videos with {a['workers']} workers ...", file=sys.stderr)
+            n_vpairs = 0
+            for ids in vb.values():
+                ids.sort(key=lambda r: (units[r]["duration"], r))
+                # x-slices bound the visit list (a bucket of N same-duration videos has
+                # ~N^2/2 gated pairs); slices run in the original nested-loop order,
+                # so decisions are unchanged.
+                for xs in range(0, len(ids), VERIFY_CHUNK):
+                    visit = []  # (x, y) in the original nested-loop order
+                    for x in range(xs, min(len(ids), xs + VERIFY_CHUNK)):
+                        for y in range(x + 1, len(ids)):
+                            A0, B0 = units[ids[x]], units[ids[y]]
+                            visit.append((ids[x], ids[y]))
+                            if B0["duration"] > A0["duration"] * 3 + 5:
+                                break
+                    for s in range(0, len(visit), VERIFY_CHUNK):
+                        blk = visit[s:s + VERIFY_CHUNK]
+                        pending = []  # (xy, A, B, key)
+                        for x, y in blk:
+                            xy = (x, y) if x < y else (y, x)
+                            A, B = _video_ordered(units[x], units[y])
+                            if not (A.get("feat") or {}).get("vid") or not (B.get("feat") or {}).get("vid"):
+                                verdicts[xy] = ("different", "")
+                            elif abs(B["duration"] - A["duration"]) > max(0.3, 0.01 * max(A["duration"], B["duration"])):
+                                if related_video(A, B):
+                                    verdicts[xy] = ("related", "same scenes, different length (trimmed/edited copy?)")
+                                else:
+                                    verdicts[xy] = ("different", "")
+                            else:
+                                need, why = _video_prefilter(A, B)
+                                if not need:
+                                    verdicts[xy] = _video_after_verify(A, B, False, why)
+                                else:
+                                    key = Cache.vkey("vid", A, B)
+                                    found, v = cache.vget(key)
+                                    if found:
+                                        vstat["vid_hit"] += 1
+                                        verdicts[xy] = _video_after_verify(A, B, v[0], v[1])
+                                    else:
+                                        pending.append((xy, A, B, key))
+                        if pending:
+                            need_aud = set()
+                            for xy, A, B, key in pending:
+                                if A["path"] not in _AUDIO:
+                                    need_aud.add(A["path"])
+                                if B["path"] not in _AUDIO:
+                                    need_aud.add(B["path"])
+                            if need_aud:
+                                aud_paths = sorted(need_aud)
+                                res = pool.map(_audio_task, aud_paths, chunksize=1)
+                                for pp, ff in zip(aud_paths, res):
+                                    if ff is _FAILED:
+                                        ff = audio_features_of(pp)
+                                    _AUDIO[pp] = ff
+                                vstat["aud_new"] += len(aud_paths)
+                            tasks = [(A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]),
+                                      A["duration"], B["duration"],
+                                      _AUDIO[A["path"]], _AUDIO[B["path"]])
+                                     for xy, A, B, key in pending]
+                            res = pool.map(_vid_verify_task, tasks, chunksize=1)
+                            for (xy, A, B, key), r in zip(pending, res):
+                                if r is _FAILED:
+                                    # worker died on this pair: one serial retry,
+                                    # then fail loud like the old serial path did
+                                    r = list(_video_verify_data(
+                                        A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]),
+                                        A["duration"], B["duration"],
+                                        _AUDIO[A["path"]], _AUDIO[B["path"]]))
+                                cache.vput(key, r)
+                                vstat["vid_new"] += 1
+                                verdicts[xy] = _video_after_verify(A, B, r[0], r[1])
+                        n_vpairs += len(blk)
+                        cache.commit()
+                        _progress("video pairs", n_vpairs)
+            _progress("video pairs", n_vpairs, n_vpairs)
+            vstat["vid_pairs"] = n_vpairs
+        finally:
+            pool.shutdown()
+        t_phase["videos"] = _now() - t0
 
     # ---- groups (card D13): no transitive grouping. A "same" edge only proposes a component;
     # a group is built around its keeper and a class joins only if it is verified "same" DIRECTLY
     # with the keeper AND with every member admitted before it (clique). A chain A~B~C with
     # A != C therefore never puts A and C in one group, whichever of them is the keeper.
+    t0 = _now()
     comp = {r: r for r in members_of}
 
     def croot(r):
@@ -1450,7 +1966,8 @@ def main():
                         f"{r['risk']:.3f}", r["series"] or ""])
     if a["thumbs"]:
         write_html(out, out_groups, rel)
-    if cache is not None:
+    t_phase["groups"] = _now() - t0
+    if cache.db is not None:
         pruned = cache.prune(a["roots"])
         print(f"content cache: sha256 {cache.hits('sha256')} hits {cache.misses('sha256')} misses, "
               f"partial {cache.hits('part')} hits {cache.misses('part')} misses, "
@@ -1460,8 +1977,8 @@ def main():
         cache.close()
     n_q = sum(1 for g in out_groups for m in g["members"] if not m["keep"])
     freed = sum(m["size"] for g in out_groups for m in g["members"] if not m["keep"])
-    lines = [f"scanned: {len(files)} files, {len(units)} media units ({sum(u['kind'] == 'image' for u in units)} "
-             f"images, {sum(u['kind'] == 'video' for u in units)} videos)",
+    lines = [f"scanned: {len(files)} files, {len(units)} media units ({n_img} "
+             f"images, {n_vid} videos)",
              f"duplicate groups: {len(out_groups)} (exact {sum(g['tier'] == 'exact' for g in out_groups)}, "
              f"same content {sum(g['tier'] == 'same' for g in out_groups)})",
              f"to quarantine after approval: {n_q} files, {freed / 1e6:.1f} MB",
@@ -1474,7 +1991,16 @@ def main():
              f"{sum(1 for g in out_groups if g['metadata_hints'])}",
              f"skipped: {len(skipped)} (cloud placeholders / still syncing)",
              f"takeout: {tq['cross_matched']} cross-part + {tq['own_title_matched']} own-folder title attached, "
-             f"{tq['cross_ambiguous']} ambiguous (P4, left unattached)"]
+             f"{tq['cross_ambiguous']} ambiguous (P4, left unattached)",
+             f"workers: {a['workers']} (process pool; --workers 1 runs the same steps serially)",
+             f"phase timings (s): " + ", ".join(f"{k} {t_phase.get(k, 0.0):.1f}"
+                                                for k in ("walk", "metadata", "exact", "features",
+                                                          "images", "videos", "groups")),
+             f"pairs compared: {vstat['img_pairs']} image / {vstat['vid_pairs']} video "
+             f"(tile verifications computed {vstat['img_new']}, video verifications computed "
+             f"{vstat['vid_new']}, audio fingerprints decoded {vstat['aud_new']})",
+             f"verdict cache: {vstat['img_hit']} image + {vstat['vid_hit']} video hits "
+             f"(reruns resume instead of recomputing)"]
     open(os.path.join(out, "summary.txt"), "w").write("\n".join(lines) + "\n")
     print("\n".join(lines))
     print(f"\nplan: {out}/plan.json  report: {out}/report.html, report.csv")
