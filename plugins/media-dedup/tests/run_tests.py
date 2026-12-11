@@ -796,7 +796,7 @@ def takeout_cross_part_tests():
                 p = os.path.join(d, f)
                 st = os.stat(p)
                 files.append((lib, p, st.st_size, float(st.st_mtime)))
-        units = scan.build_units(files)
+        units, _tq = scan.build_units(files)
         got = {os.path.relpath(u["path"], lib): sorted(os.path.relpath(s, lib) for s in u["sidecars"])
                for u in units}
         exp = {
@@ -809,7 +809,8 @@ def takeout_cross_part_tests():
             "Takeout/Google Fotos/AlbumD/DUP(1).jpg": [],
             "Takeout/Google Fotos/AlbumM/AMB.jpg": [],
             "Takeout/Google Fotos/AlbumI/ID.jpg":
-                ["Takeout (1)/Google Fotos/AlbumI/ID.jpg.supplemental-metadata.json"],
+                ["Takeout (1)/Google Fotos/AlbumI/ID.jpg.supplemental-metadata.json",
+                 "Takeout (2)/Google Fotos/AlbumI/ID.jpg.supplemental-metadata.json"],
             "plain/IMG_S (1).jpg": ["plain/IMG_S.jpg.supplemental-metadata (1).json"],
             "Takeout/Google Fotos/AlbumK/K.jpg":
                 ["Takeout (1)/Google Fotos/AlbumK/K.jpg.supplemental-metadata.json"],
@@ -890,6 +891,179 @@ def takeout_cross_part_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+# ------------------------------------------------------------------ Part 4b: Takeout matcher round 2 (PR #95 review)
+def takeout_round2_tests():
+    """Regression tests for the round-2 review findings (all reproduced before fixing).
+
+    H1: a `X.jpg.supplemental-metadata(1).json` sidecar belongs to `X(1).jpg`;
+        the `title` fallback must not hand it to `X.jpg`, in the same folder or
+        across parts (one sidecar -> one file, GPTH Neo #139).
+    H2: a truncated sidecar cut before the counter keeps no counter: `X(1).jpg`
+        must not match `X.jpg`'s cut sidecar.
+    M1: only a real `Takeout` / `Takeout (N)` export root counts: an album called
+        `Takeout pizza` and a `takeout-old` folder stay out of cross-part matching.
+    M2: a literal Windows ` (N)` name (`IMG (2).jpg`) is not a Takeout counter and
+        must not match Takeout's `IMG(2).jpg` sidecar (a wrong date is worse
+        than none).
+    M4: a filename match in a sibling part beats an own-folder `title` fallback.
+    L1: unreadable sidecars never crash the scan (deep nesting) and huge JSON
+        files are not parsed.
+    L2: P4 skips are surfaced (build_units reports cross-part attach/ambiguous).
+    L3: byte-identical sidecar copies in several parts are all claimed and travel
+        with their unit.
+    L4: both counter spellings stay visible to the matcher (no folded twin hides
+        the other).
+    """
+    sys.path.insert(0, SCRIPTS)
+    import medialib as ml
+    import scan
+
+    def wbin(path, k=100):
+        with open(path, "wb") as f:
+            f.write(bytes(((k + i) % 251 for i in range(k))))
+
+    def wjson(path, title, ts="1000000000"):
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump({"title": title, "photoTakenTime": {"timestamp": ts}}, f)
+
+    def units_of(lib):
+        files = []
+        for d, _, fs in os.walk(lib):
+            for f in sorted(fs):
+                p = os.path.join(d, f)
+                st = os.stat(p)
+                files.append((lib, p, st.st_size, float(st.st_mtime)))
+        r = scan.build_units(files)
+        if isinstance(r, tuple):  # post-fix: (units, stats)
+            return r
+        return r, {}
+
+    # H1: the counter carrier wins the shared sidecar
+    check(ml.takeout_resolve_claims(
+        {"X.jpg.supplemental-metadata(1).json": ["a/X(1).jpg", "a/X.jpg"]})
+        == {"a/X(1).jpg": "X.jpg.supplemental-metadata(1).json"},
+        "R2 H1 duplicate sidecar goes to its (1) carrier, not the bare original")
+
+    # H1 same-folder end to end: title twin must not steal the dup's sidecar
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_r2_"))
+    try:
+        d = tmp + "/lib/Takeout/AlbumH"
+        os.makedirs(d)
+        wbin(d + "/X.jpg", 100)
+        wbin(d + "/X(1).jpg", 101)
+        wjson(d + "/X.jpg.supplemental-metadata(1).json", "X.jpg")
+        units, _st = units_of(tmp + "/lib")
+        got = {os.path.basename(u["path"]): sorted(os.path.basename(s) for s in u["sidecars"])
+               for u in units}
+        check(got.get("X(1).jpg") == ["X.jpg.supplemental-metadata(1).json"]
+              and got.get("X.jpg") == [],
+              f"R2 H1 same-folder title fallback keeps the dup sidecar (got {got})")
+
+        # H1b cross-part: one sidecar is never attached to two units
+        lib = tmp + "/lib2"
+        os.makedirs(lib + "/Takeout/Album")
+        os.makedirs(lib + "/Takeout (1)/Album")
+        wbin(lib + "/Takeout/Album/X.jpg", 102)
+        wbin(lib + "/Takeout/Album/X(1).jpg", 103)
+        wjson(lib + "/Takeout (1)/Album/X.jpg.supplemental-metadata(1).json", "X.jpg")
+        units, _st = units_of(lib)
+        takes = sorted(u.get("takeout") or "" for u in units)
+        check(len([t for t in takes if t]) <= 1
+              and not any(u["path"].endswith("/X.jpg") and u.get("takeout") for u in units),
+              f"R2 H1 one sidecar attaches to at most one unit (got {takes})")
+
+        # H2: long-name truncation keeps the counter requirement
+        lstem = "H" * 55
+        cut = lstem[:46] + ".json"
+        check(ml.takeout_json_for(lstem + ".jpg", [cut]) == cut,
+              "R2 H2 bare file still matches its own cut sidecar")
+        check(ml.takeout_json_for(lstem + "(1).jpg", [cut]) is None,
+              "R2 H2 counter file must not match the bare file's cut sidecar")
+
+        # M1: albums and folders merely starting with `takeout` stay out
+        check(ml.takeout_album_key(os.path.join(tmp, "Takeout", "Google Fotos", "Takeout pizza"))
+              == ("google fotos", "takeout pizza"),
+              "R2 M1 album named `Takeout pizza` is an album, not the export root")
+        check(ml.takeout_album_key(os.path.join(tmp, "takeout-old", "plain")) is None,
+              "R2 M1 takeout-old is not a Takeout tree")
+        check(ml.takeout_album_key(os.path.join(tmp, "Takeout (12)", "Google Fotos")) == ("google fotos",),
+              "R2 M1 Takeout (N) roots still match")
+
+        # M2: literal Windows ` (N)` names are not Takeout counters
+        check(ml.takeout_json_for("IMG (2).jpg", ["IMG.jpg.supplemental-metadata(2).json"]) is None,
+              "R2 M2 literal `IMG (2).jpg` must not take IMG(2).jpg's sidecar")
+        check(ml.takeout_json_for("IMG_S (1).jpg", ["IMG_S.jpg.supplemental-metadata (1).json"])
+              == "IMG_S.jpg.supplemental-metadata (1).json",
+              "R2 M2 same-spacing counter sidecar still matches")
+
+        # M4: cross-part filename match beats own-folder title fallback
+        lib4 = tmp + "/lib4"
+        os.makedirs(lib4 + "/Takeout/AlbumW")
+        os.makedirs(lib4 + "/Takeout (1)/AlbumW")
+        wbin(lib4 + "/Takeout/AlbumW/W.jpg", 104)
+        wjson(lib4 + "/Takeout/AlbumW/cut-past-recognition.json", "W.jpg", "1333333333")
+        wjson(lib4 + "/Takeout (1)/AlbumW/W.jpg.supplemental-metadata.json", "W.jpg")
+        units, _st = units_of(lib4)
+        w = next(u for u in units if u["path"].endswith("W.jpg"))
+        check((w.get("takeout") or "").endswith("Takeout (1)/AlbumW/W.jpg.supplemental-metadata.json"),
+              f"R2 M4 exact cross-part match beats local title twin (got {w.get('takeout')})")
+        taken = [s for u in units for s in u["sidecars"]]
+        check(os.path.join(lib4, "Takeout/AlbumW/cut-past-recognition.json") not in taken,
+              "R2 M4 losing local title twin stays unclaimed")
+
+        # L2 + P4: two different-byte name matches in sibling parts attach nothing
+        # and the skip is reported instead of silently dropped
+        libq = tmp + "/libq"
+        for sub in ("Takeout/AlbumQ", "Takeout (1)/AlbumQ", "Takeout (2)/AlbumQ"):
+            os.makedirs(libq + "/" + sub)
+        wbin(libq + "/Takeout/AlbumQ/Q.jpg", 105)
+        wjson(libq + "/Takeout (1)/AlbumQ/Q.jpg.supplemental-metadata.json", "Q.jpg", "1000000000")
+        wjson(libq + "/Takeout (2)/AlbumQ/Q.jpg.supplemental-metadata.json", "Q.jpg", "1222222222")
+        units, stats = units_of(libq)
+        q = next(u for u in units if u["path"].endswith("Q.jpg"))
+        check(q.get("takeout") is None and q["sidecars"] == [],
+              f"R2 P4 conflicting cross-part sidecars attach nothing (got {q.get('takeout')})")
+        check(stats.get("cross_ambiguous", 0) >= 1,
+              f"R2 L2 P4 skips are reported, not dropped (got {stats})")
+
+        # L3: byte-identical copies in every part are all claimed and travel along
+        libi = tmp + "/libi"
+        for sub in ("Takeout/AlbumI", "Takeout (1)/AlbumI", "Takeout (2)/AlbumI"):
+            os.makedirs(libi + "/" + sub)
+        wbin(libi + "/Takeout/AlbumI/ID.jpg", 106)
+        wjson(libi + "/Takeout (1)/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg")
+        wjson(libi + "/Takeout (2)/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg")
+        units, _st = units_of(libi)
+        unit = next(u for u in units if u["path"].endswith("ID.jpg"))
+        check(sorted(os.path.relpath(s, libi) for s in unit["sidecars"]) ==
+              ["Takeout (1)/AlbumI/ID.jpg.supplemental-metadata.json",
+               "Takeout (2)/AlbumI/ID.jpg.supplemental-metadata.json"],
+              f"R2 L3 identical copies all travel with the unit (got {unit['sidecars']})")
+
+        # L1: hostile sidecars never crash the scan and huge files are not parsed
+        deep = tmp + "/deep.json"
+        with open(deep, "w", encoding="utf-8") as f:
+            f.write("[" * 20000 + "]" * 20000)
+        check(ml.read_takeout_title(deep) is None,
+              "R2 L1 deeply nested JSON must not raise")
+        big = tmp + "/big.json"
+        with open(big, "w", encoding="utf-8") as f:
+            f.write('{"title": "' + "B" * (2 * 1024 * 1024) + '"}')
+        try:
+            check(ml.read_takeout_title(big) is None,
+                  "R2 L1 oversized JSON is skipped, not fully parsed")
+        except MemoryError:
+            check(False, "R2 L1 oversized JSON is skipped, not fully parsed (MemoryError)")
+
+        # L4: both counter spellings stay visible (no folded twin hides the other)
+        pre = ml.takeout_precompute(["X.jpg.supplemental-metadata (1).json",
+                                     "X.jpg.supplemental-metadata(1).json"])
+        check(sum(len(v) for v in pre[1].values()) == 2,
+              "R2 L4 folded index keeps both counter spellings")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -899,6 +1073,7 @@ def main():
     part1()
     part2_and_3()
     takeout_cross_part_tests()
+    takeout_round2_tests()
     print(f"\n{CHECKS} checks, {len(FAILS)} failure(s), {len(SKIPS)} skipped fixture(s), {time.time() - t0:.0f}s")
     for what, why in SKIPS:
         print(f"  skipped: {what}: {why}")

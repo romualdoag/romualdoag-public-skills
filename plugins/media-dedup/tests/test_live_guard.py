@@ -33,7 +33,8 @@ def mkfile(d, name, content="x"):
 
 def units_for(d, names):
     """build_units over real files (sizes/mtimes are placeholders; the guard re-stats)."""
-    return scan.build_units([(d, os.path.join(d, n), 8, 1.0) for n in names])
+    r = scan.build_units([(d, os.path.join(d, n), 8, 1.0) for n in names])
+    return r[0] if isinstance(r, tuple) else r  # round 2: (units, stats)
 
 
 def meta_for(d, rows):
