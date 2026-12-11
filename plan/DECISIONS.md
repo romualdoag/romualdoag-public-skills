@@ -17,14 +17,14 @@ Format: decision - date - where implemented.
   `uncorroborated` -> review.
 - One vote per clock ORIGIN (sidecar, camera, device-utc, cloud, filename, gps); copies are `dependent` (O07).
 - File's own offset first (OffsetTimeOriginal > Digitized > OffsetTime > Keys > in-file XMP), then GPS-derived,
-  then `--tz` (O07). `Z` offset = camera clock is UTC, convert to local; never +00:00 local (O12).
+  then `--tz` (O07). `Z` offset: REVISED 2026-12-11 after A02c (#52): iOS writes `Z` for local offset +00:00, so `Z` = +00:00 local; GPS time disagreeing with the photo time by whole hours -> review, never silent (O16 #97; O12's shift caused 377 silent 3 h errors).
 - Takeout photoTakenTime: real UTC if file has an offset; wall clock stored as UTC if EXIF without offset;
   neither matches -> review (O07). Best guess stays on the camera clock (O13).
 - Google download names `YYYYMMDD_HHMMSS_HEX8` (any prefix/suffix/copy marker) are UTC, never device-local
   evidence (O05, O14).
 - U3 WhatsApp `IMG/VID-YYYYMMDD-WAnnnn`: EXIF time equal to the counter read as **HHMM** (only), :00 s = invented ->
   `YYYY-MM-DD_000000_NNNN`, ordered by counter, flag `wa_invented_time`, year folder (O09; HHMM-only 2026-12-10, O10).
-  Filename date is the anchor; nothing silently leaves that day (O10).
+  Filename date is the anchor; nothing silently leaves that day (O10). Extended 2026-12-11 (architect, from A02c): WhatsApp videos whose QuickTime HH:MM is the counter with `:04` s are invented too (O18 #99); files renamed by Takeout without the WA counter but with `Software=WhatsApp`, `:00` s and no camera Make get the same placeholder + flag, counter taken from a same-SHA WA-named copy when present (O19 #100).
 - Unit = one capture: join only with positive evidence (Live ID, RAW+JPEG <= 1 s, edited variant, sidecar);
   Live video may start up to 4 s before the still (O06, O15).
 - `.nsfw` marker preserved; `_sensivel/` skipped unless `--include-sensitive`; `_sensivel/_quarentena/` always skipped (O03).
