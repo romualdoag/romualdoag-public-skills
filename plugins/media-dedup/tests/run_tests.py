@@ -111,7 +111,8 @@ def tree(root):
 # ------------------------------------------------------------------ Part 1: existing unit tests
 def part1():
     for mod in ("test_keeper.py", "test_verify.py", "test_apply.py", "test_grouping.py",
-                "test_d06_loops.py", "test_live_guard.py", "test_related_report.py"):
+                "test_d06_loops.py", "test_live_guard.py", "test_related_report.py",
+                "test_parallel.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
         check(r.returncode == 0, f"{mod} failed:\n" + "\n".join(tail))
