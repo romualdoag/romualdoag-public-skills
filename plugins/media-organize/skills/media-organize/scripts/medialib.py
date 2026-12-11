@@ -453,6 +453,8 @@ def strip_nsfw_marker(name):
 
 # WhatsApp writes an EXIF DateTimeOriginal whose HH:MM is its own file counter (WA0012 -> 00:12)
 # with :00 seconds; only the day is real (references/date-sources.md "WhatsApp invented time").
+# WhatsApp videos write the same counter into QuickTime:CreateDate with :04 seconds,
+# in local time (O18).
 WA_INVENTED_FLAG = "wa_invented_time"
 WA_NAME_RE = re.compile(r"(?<![A-Za-z])(?:IMG|VID)-" + _Y + _MO + _D + r"-WA(?P<n>\d{4})(?!\d)")
 
@@ -466,9 +468,13 @@ def wa_counter_times(n):
     return {(h, m)} if h < 24 and m < 60 else set()
 
 
-def wa_invented(name, naive):
+def wa_invented(name, naive, subsec=""):
     """True when `naive` (an EXIF-style local time) is the time WhatsApp invented for file
-    `name`: same day as the name, seconds == 0 and HH:MM in wa_counter_times(counter)."""
+    `name`: same day as the name, no sub-seconds, HH:MM in wa_counter_times(counter),
+    and seconds == 0 (stills and videos) or seconds == 4 (videos only: QuickTime
+    CreateDate written in local time with :04, O18). `subsec` is the fractional-seconds
+    part parse_dt() splits off (EXIF SubSecTimeOriginal, fractional ISO offsets): any
+    nonzero digit means a real capture, never invented."""
     m = WA_NAME_RE.search(os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[0])
     if not m or naive is None:
         return False
@@ -476,8 +482,18 @@ def wa_invented(name, naive):
         day = dt.date(int(m.group("y")), int(m.group("m")), int(m.group("d")))
     except ValueError:
         return False
-    return (naive.date() == day and naive.second == 0 and naive.microsecond == 0
-            and (naive.hour, naive.minute) in wa_counter_times(m.group("n")))
+    if naive.date() != day or naive.microsecond != 0:
+        return False
+    if any(d != "0" for d in re.sub(r"\D", "", str(subsec or ""))):
+        return False
+    if (naive.hour, naive.minute) not in wa_counter_times(m.group("n")):
+        return False
+    if naive.second == 0:
+        return True
+    if naive.second == 4:
+        ext = os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[1].lower().lstrip(".")
+        return ext in VIDEO_EXT
+    return False
 
 
 def date_from_filename(name, tz=None):
@@ -706,11 +722,21 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     device_local = bool(r_qt and fn_local and fn_local[1] and not utc_name
                         and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
     name_from_qt = bool(r_qt and utc_name and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
+    # WhatsApp videos write the counter into QuickTime:CreateDate as HH:MM with :04
+    # seconds in LOCAL time (O18): never UTC-convert the raw value, so wa_invented
+    # sees the counter and drops it. The invented value is not a camera clock, but it
+    # anchors shifted-copy detection below (a whole-hour-shifted sidecar/Takeout copy
+    # of it is a copy of the invented time, dropped with it).
+    wa_qt_local = bool(is_video and r_qt and wa_invented(media_path, r_qt[0], r_qt[2]))
     qt_val = None
     if r_qt:
         if device_local:
             qt_val = ("QuickTime CreateDate (device wrote local time)", r_qt[0],
                       "raw value equals the camera filename time, so it is local, not UTC", False)
+        elif wa_qt_local:
+            qt_val = ("QuickTime CreateDate (WhatsApp invented time, local)", r_qt[0],
+                      f"raw HH:MM equals the WA counter with :{r_qt[0].second:02d} seconds, "
+                      "so it is local, not UTC", False)
         elif video_utc:
             qt_val = ("QuickTime CreateDate (UTC)", utc_to_local(r_qt[0], eff_tz),
                       f"UTC converted to local with {how}", assumed)
@@ -778,7 +804,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         add("embedded CreateDate", "medium", r_cd[0], r_cd[2], "", "camera", assumed_tz=False)
     # 6. QuickTime CreateDate (UTC by spec, but many phones write local time)
     if qt_val:
-        add(qt_val[0], "medium", qt_val[1], "", qt_val[2], "device-utc", assumed_tz=qt_val[3])
+        add(qt_val[0], "medium", qt_val[1], r_qt[2] if r_qt else "", qt_val[2], "device-utc",
+            assumed_tz=qt_val[3])
     # 7. filename (UTC patterns converted with the same offset as every other UTC source)
     fn = date_from_filename(media_path, eff_tz)
     if fn:
@@ -808,7 +835,11 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     # tz/DST-shifted COPY of it (Apple Photos re-reading the WhatsApp time), not a second clock.
     wa_day = fn_local[0].date() if fn_local and fn_local[3].startswith("WhatsApp") else None
     if wa_day:
-        cam = [c for c in cands if c["origin"] == "camera" and not c.get("dependent")]
+        # the invented QuickTime value is dropped below, but it still anchors copy
+        # detection: without it a shifted copy of the :04 time is never recognised.
+        wa_qt_src = qt_val[0] if (wa_qt_local and qt_val) else None
+        cam = [c for c in cands
+               if (c["origin"] == "camera" or c["source"] == wa_qt_src) and not c.get("dependent")]
         for c in cands:
             if not c["source"].startswith(("sidecar", "takeout")) or c["origin"] == "camera":
                 continue
@@ -823,11 +854,12 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                          note=(c["note"] + " - " if c["note"] else "") +
                          f"WhatsApp: {e['source']} shifted by {h:+d} h (same mm:ss), a copy, not a clock")
     # WhatsApp names its files IMG-YYYYMMDD-WAnnnn and writes an EXIF time that is only the
-    # counter (HH:MM == counter as HHMM, :00): drop every in-file/sidecar/Takeout time that is that
-    # invented value, and every whole-hour-shifted copy of it; a real time from any origin then
-    # wins as usual, else the day is kept.
+    # counter (HH:MM == counter as HHMM, :00; videos: QuickTime with :04, local): drop
+    # every in-file/sidecar/Takeout time that is that invented value, and every
+    # whole-hour-shifted copy of it; a real time from any origin then wins as usual,
+    # else the day is kept.
     wa_dropped = [c for c in cands if c["source"] not in ("filename", "folder name")
-                  and wa_invented(media_path, c["datetime"])]
+                  and wa_invented(media_path, c["datetime"], c.get("subsec"))]
     dropped_src = {c["source"] for c in wa_dropped}
     wa_dropped += [c for c in cands if c.get("wa_copy_of") in dropped_src and c not in wa_dropped]
     if wa_dropped:

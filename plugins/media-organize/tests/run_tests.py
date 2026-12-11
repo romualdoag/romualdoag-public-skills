@@ -557,6 +557,10 @@ def wa_tests(w):
         jpg(f"{lib}/{n}")
         exif(f"{lib}/{n}", f"-DateTimeOriginal={t}")
     xmp_sidecar(f"{lib}/d/IMG-20200318-WA0012.xmp", "2020-03-18T09:41:07-03:00")
+    # sub-seconds make a pattern time real (invented needs no sub-seconds)
+    jpg(f"{lib}/g/IMG-20200321-WA0012.jpg")
+    exif(f"{lib}/g/IMG-20200321-WA0012.jpg", "-DateTimeOriginal=2020:03:21 00:12:00",
+         "-SubSecTimeOriginal=50")
     vid(f"{lib}/v/VID-20200322-WA0021.mp4")
     exif(f"{lib}/v/VID-20200322-WA0021.mp4", "-Keys:CreationDate=2020:03:22 00:21:00-03:00")
     vid(f"{lib}/v/VID-20200323-WA0022.mp4")  # no time at all
@@ -579,6 +583,9 @@ def wa_tests(w):
     k = "d/IMG-20200318-WA0012.jpg"
     r["O09 XMP sidecar with a real time wins, no flag"] = (
         ops[k] == "2020/2020-03-18_094107.jpg" and not dates[k]["flags"])
+    k = "g/IMG-20200321-WA0012.jpg"
+    r["O09 pattern time with SubSecTimeOriginal is real, never a placeholder"] = (
+        ops[k] == "2020/2020-03-21_001200.jpg" and "wa_invented_time" not in dates[k]["flags"])
     r["O09 ' (1)', .nsfw and 'Copy of' variants"] = (
         ops["e/IMG-20200319-WA0007 (1).jpg"] == "2020/2020-03-19_000000_0001.jpg"
         and ops["e/IMG-20200319-WA0008.nsfw.jpg"] == "2020/2020-03-19_000000_0002.nsfw.jpg"
@@ -605,6 +612,97 @@ def wa_tests(w):
     r["O09 apply moved files to the planned names"] = os.path.exists(f"{dest}/2020/2020-03-15_000000_0001.jpg")
     sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/waplan/journal.jsonl"])
     r["O09 undo restores every original path"] = tree(lib) == before
+    return r
+
+
+def o18_wa_video_tests(w):
+    """O18: WhatsApp videos invent time as QuickTime HH:MM == counter with :04 seconds
+    (local time) -> YYYY-MM-DD_000000_NNNN, ok, flag wa_invented_time, no anchor review.
+    Other seconds values are unchanged."""
+    import datetime as dt
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ml_o18", f"{SCRIPTS}/medialib.py")
+    ml = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ml)
+    D = dt.datetime
+    r = {}
+    r["O18 unit: video :04 with counter HH:MM is invented"] = bool(
+        ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 4))
+        and ml.wa_invented("VID-20200315-WA0031.mov", D(2020, 3, 15, 0, 31, 4)))
+    r["O18 unit: photo :04 is NOT invented, :05 never is"] = not (
+        ml.wa_invented("IMG-20200315-WA0031.jpg", D(2020, 3, 15, 0, 31, 4))
+        or ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 5))
+        or ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 0, 1)))
+    r["O18 unit: sub-seconds make a pattern time real"] = (
+        not ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 4), "50")
+        and not ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 4), "500000")
+        and not ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 15, 0, 12, 0), "20")
+        and ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 4), "")
+        and ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 4), "000"))
+    lib, dest = f"{w}/o18lib", f"{w}/o18dest"
+    vid(f"{lib}/v/VID-20200315-WA0031.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0031.mp4", "-QuickTime:CreateDate=2020:03:15 00:31:04")
+    vid(f"{lib}/v/VID-20200315-WA0032.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0032.mp4", "-QuickTime:CreateDate=2020:03:15 00:32:05")
+    # HIGH: whole-hour-shifted copies of the invented :04 time (O10 rule 2)
+    vid(f"{lib}/v/VID-20200315-WA0033.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0033.mp4", "-QuickTime:CreateDate=2020:03:15 00:33:04")
+    xmp_sidecar(f"{lib}/v/VID-20200315-WA0033.xmp", "2020-03-15T01:33:04-03:00")
+    vid(f"{lib}/v/VID-20200315-WA0034.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0034.mp4", "-QuickTime:CreateDate=2020:03:15 00:34:04")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-03-15 04:34:04")}},
+              open(f"{lib}/v/VID-20200315-WA0034.mp4.json", "w"))
+    # a real non-pattern in-file time wins over the invented :04 value, no flag
+    vid(f"{lib}/v/VID-20200315-WA0035.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0035.mp4", "-QuickTime:CreateDate=2020:03:15 00:35:04",
+         "-Keys:CreationDate=2020:03:15 14:22:31-03:00")
+    # MEDIUM: sub-seconds make a pattern time real (docs: invented needs no sub-seconds)
+    vid(f"{lib}/v/VID-20200315-WA0036.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0036.mp4", "-Keys:CreationDate=2020:03:15 00:36:04.5-03:00")
+    # LOW: the :00 counter form on video is invented too (wa_qt_local covers seconds == 0)
+    vid(f"{lib}/v/VID-20200315-WA0037.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0037.mp4", "-QuickTime:CreateDate=2020:03:15 00:37:00")
+    plan, _ = run_scan(lib, dest, f"{w}/o18plan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+           for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib)
+           for row in csv.DictReader(open(f"{w}/o18plan/review.csv"))}
+    k = "v/VID-20200315-WA0031.mp4"
+    r["O18 WA video :04 -> placeholder, ok, flagged, no anchor review"] = (
+        ops.get(k) == "2020/2020-03-15_000000_0001.mp4"
+        and dates[k]["status"] == "ok"
+        and dates[k]["flags"] == ["wa_invented_time"]
+        and dates[k].get("wa_invented_time") is True
+        and k not in rev)
+    k2 = "v/VID-20200315-WA0032.mp4"
+    r["O18 other seconds (:05) unchanged, never a placeholder"] = (
+        "wa_invented_time" not in dates[k2]["flags"]
+        and not ops.get(k2, "").endswith("_000000_0001.mp4"))
+    k = "v/VID-20200315-WA0033.mp4"
+    r["O18 +1 h sidecar copy of the invented :04 time is dropped -> placeholder, ok"] = (
+        ops.get(k) == "2020/2020-03-15_000000_0002.mp4"
+        and dates[k]["flags"] == ["wa_invented_time"] and dates[k]["status"] == "ok"
+        and k not in rev)
+    k = "v/VID-20200315-WA0034.mp4"
+    r["O18 +1 h Takeout copy of the invented :04 time is dropped -> placeholder, ok"] = (
+        ops.get(k) == "2020/2020-03-15_000000_0003.mp4"
+        and dates[k]["flags"] == ["wa_invented_time"] and dates[k]["status"] == "ok"
+        and k not in rev)
+    k = "v/VID-20200315-WA0035.mp4"
+    r["O18 real Keys time wins over the invented :04 value, no flag"] = (
+        ops.get(k) == "2020/2020-03-15_142231.mp4"
+        and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k].get("wa_invented_time") is not True)
+    k = "v/VID-20200315-WA0036.mp4"
+    r["O18 pattern time with sub-seconds is real, never a placeholder"] = (
+        ops.get(k) == "2020/2020-03-15_003604.mp4"
+        and "wa_invented_time" not in dates[k]["flags"])
+    k = "v/VID-20200315-WA0037.mp4"
+    r["O18 video :00 counter form is invented too -> placeholder, ok, flagged"] = (
+        ops.get(k) == "2020/2020-03-15_000000_0004.mp4"
+        and dates[k]["flags"] == ["wa_invented_time"] and dates[k]["status"] == "ok"
+        and k not in rev)
     return r
 
 
@@ -1958,6 +2056,7 @@ def main():
     loops.update(g5_tests(w))
     loops.update(g5_unit_exclusion(w))
     loops.update(wa_tests(w))
+    loops.update(o18_wa_video_tests(w))
     loops.update(wa_anchor_tests(w))
     loops.update(utc_name_tests(w))
     loops.update(apple_tests(w))
