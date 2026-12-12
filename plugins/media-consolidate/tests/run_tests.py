@@ -408,7 +408,7 @@ def test_full_run(base):
     rep_first = [i for i in items if i.get("rule") in ("R1",) or i.get("class") == "repair-first"]
     _ = rep_first  # informational: truncated file lives in _revisar, out of scope
     names = dest_rel_names(dest)
-    check(os.path.join("2020", "2020-01-02_101530.mp4") in names,
+    check("2020/2020-01-02_101530.mp4" in names,
           "convert replaced the AVI with an MP4 (names=%s)" % [n for n in names if "101530" in n])
     bdir = os.path.join(base, "t1", "media-convert-backup")
     check(os.path.isdir(bdir), "convert backup dir exists next to DEST")
@@ -423,7 +423,7 @@ def test_full_run(base):
     # argv log: organize apply never ran with --apply before a token existed
     with open(os.path.join(state, "log", "consolidate.log"), encoding="utf-8") as fh:
         log = fh.read()
-    org_lines = [l for l in log.splitlines() if "03-organize/plan.json" in l]
+    org_lines = [l for l in log.splitlines() if "03-organize/plan.json" in l.replace(os.sep, "/")]
     first_apply = next((i for i, l in enumerate(org_lines) if "--apply" in l), None)
     check(first_apply is not None and first_apply > 0,
           "organize apply ran dry first, --apply only with a token")
@@ -584,7 +584,7 @@ def test_crash_resume(base):
     check(p.returncode == 0, "t5b convert applies after resume (rc=%d: %s)"
           % (p.returncode, p.stderr[-300:]))
     names = dest_rel_names(dest)
-    check(os.path.join("2020", "2020-01-02_101530.mp4") in names,
+    check("2020/2020-01-02_101530.mp4" in names,
           "t5b DEST has the converted AVI after resume")
     bdir = os.path.join(base, "t5b", "media-convert-backup")
     check(os.path.isdir(bdir), "t5b convert backup exists after resume")

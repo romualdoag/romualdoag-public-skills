@@ -57,7 +57,8 @@ jobs:
   windows:
     name: windows-latest
     runs-on: windows-latest
-    timeout-minutes: 45
+    # Full toolchain download (~10 min cold, cached after) + full suites + onnx venv.
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash # Git Bash (ships with the image)

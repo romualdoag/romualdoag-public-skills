@@ -445,7 +445,7 @@ def part2_and_3():
             check(got == c["expect"], f"{c['id']}: expected {c['expect']}, got {got}" +
                   (f"  ({c['risk']})" if c["risk"] else ""))
             if c["keeper"] and c["expect"] == "same" and got == "same":
-                want = c["keeper"]
+                want = c["keeper"].replace("/", os.sep)
                 check(keeper.endswith(os.sep + want) or os.path.basename(keeper) == want,
                       f"{c['id']}: keeper should be {want}, got {os.path.relpath(keeper, tmp)}")
 
@@ -861,9 +861,9 @@ def takeout_cross_part_tests():
             grp = next(g for g in plan["groups"] if any(m["path"] == kjpg["path"] for m in g["members"]))
             check(grp["keeper"].endswith(os.path.join("AlbumK", "K.jpg")),
                   f"D14 keeper should be the copy with the Takeout json, got {grp['keeper']}")
-            check(kjpg["sidecars"] == [os.path.join(partB, "AlbumK/K.jpg.supplemental-metadata.json")],
+            check(kjpg["sidecars"] == [os.path.join(partB, "AlbumK", "K.jpg.supplemental-metadata.json")],
                   f"D14 K.jpg sidecars in plan: {kjpg['sidecars']}")
-            check(os.path.join(partB, "AlbumK/K.jpg.supplemental-metadata.json") in plan["manifest"],
+            check(os.path.join(partB, "AlbumK", "K.jpg.supplemental-metadata.json") in plan["manifest"],
                   "D14 cross-part json missing from the plan manifest")
         mjpg = next((m for g in plan["groups"] for m in g["members"]
                      if m["path"].endswith(os.path.join("AlbumN", "N.jpg"))), None)
@@ -872,7 +872,7 @@ def takeout_cross_part_tests():
             grp = next(g for g in plan["groups"] if any(m["path"] == mjpg["path"] for m in g["members"]))
             check(grp["keeper"].endswith(os.path.join("AlbumL", "L.jpg")),
                   f"D14 keeper should fall through to the path when both carry a json, got {grp['keeper']}")
-            check(mjpg["sidecars"] == [os.path.join(partB, "AlbumN/N.jpg.supplemental-metadata.json")],
+            check(mjpg["sidecars"] == [os.path.join(partB, "AlbumN", "N.jpg.supplemental-metadata.json")],
                   f"D14 N.jpg sidecars in plan: {mjpg['sidecars']}")
         r = run([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), os.path.join(out, "plan.json"), "--apply"])
         check(r.returncode == 0, "D14 apply.py --apply failed: " + r.stdout[-400:] + r.stderr[-400:])
@@ -1245,7 +1245,10 @@ def part5_cache_edges():
         c.commit()
         check(c.prune([tmp]) == 2, "prune should drop the stale-version + missing rows")
         check(c.get(out_keep, "k") == "v", "prune must not touch paths outside roots")
-        check(c.prune(["/"]) == 1, "roots=['/'] must sweep every missing path")
+        # "/" is only the whole machine on POSIX: on Windows the checkout (D:)
+        # and Temp (C:) live on different drives, so sweep the tmp filesystem root.
+        fsroot = os.path.splitdrive(os.path.realpath(tmp))[0] + os.sep
+        check(c.prune([fsroot]) == 1, "roots=[filesystem root] must sweep every missing path")
         blocker = os.path.join(tmp, "not-a-dir")
         open(blocker, "wb").write(b"x")  # a file, not a dir: fails on every OS
         bad = ml.SharedCache(os.path.join(blocker, "x.sqlite3"))
