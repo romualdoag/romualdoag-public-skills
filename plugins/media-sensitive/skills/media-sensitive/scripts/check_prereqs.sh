@@ -89,6 +89,9 @@ probe_ffmpeg_min() {
   v="$(ffmpeg -version 2>/dev/null | head -n1)" || return 1
   case "$v" in "ffmpeg version "*) ;; *) return 1 ;; esac
   v="${v#ffmpeg version }"
+  # git/snapshot builds report "n9.1" (Arch): drop a leading non-digit run.
+  _nondigits="${v%%[0-9]*}"
+  v=${v#"$_nondigits"}
   major="${v%%.*}"; rest="${v#*.}"; minor="${rest%%[^0-9]*}"
   case "$major$minor" in ''|*[!0-9]*) return 1 ;; esac
   [ "$major" -gt 4 ] || { [ "$major" -eq 4 ] && [ "$minor" -ge 3 ]; }

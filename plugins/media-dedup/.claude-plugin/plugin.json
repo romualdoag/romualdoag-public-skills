@@ -1,0 +1,7 @@
+{
+  "name": "media-dedup",
+  "version": "0.1.0",
+  "description": "Find duplicate photos/videos by content (exact bytes, or the same picture/video re-encoded, resized, HEIC vs JPEG, rotated), choose one keeper per group by an explicit rule, and quarantine the rest in _duplicados/. Related items (bursts, edits, crops) are only reported. Plan, review, apply, undo; never deletes, never touches reference folders.",
+  "license": "MIT",
+  "keywords": ["photos", "videos", "duplicates", "dedup", "perceptual-hash", "ffmpeg", "exiftool"]
+}

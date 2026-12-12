@@ -1,0 +1,737 @@
+#!/usr/bin/env python3
+"""Move the duplicates chosen by scan.py to a quarantine folder. Dry run by default.
+
+Usage:
+  apply.py PLAN_DIR/plan.json [--quarantine DIR] [--reference DIR ...] [--journal FILE]
+           [--dry-run | --apply]
+
+What moves: the NON-keepers of `exact` / `same` groups, each together with its sidecars (.xmp, .aae,
+Takeout .json) and its Live Photo partner. Never moved: keepers, `related` pairs, anything under a
+reference folder (the plan's own plus every --reference). Nothing is ever deleted: duplicates go to
+  <scanned root>/_duplicados/<path relative to that root>      (default), or
+  DIR/<path relative to its scanned root>                        (--quarantine DIR)
+and undo.py puts them back.
+
+With --merge-metadata (opt-in): when a quarantined loser has a capture date or GPS the keeper
+lacks, that data is copied into the keeper's XMP sidecar (<keeper>.xmp, created or extended
+via exiftool - the media file itself is never modified) and journaled; undo.py removes or
+restores the sidecar. Conflicting dates are NEVER merged (the conflict is reported and the
+group still quarantines normally). Reference keepers are never touched.
+
+Safety: dry run unless --apply; every selected file (and each group's keeper) must still match the plan
+(exists, size, mtime, SHA-256) - a group that fails is REFUSED WHOLE (nothing of it moves) and listed, other
+groups proceed; a keeper that vanished or changed refuses its group; never overwrites (os.link is atomic and
+fails if the target exists); every move is verified by SHA-256 and a group that fails is rolled back;
+refuses *.photoslibrary; re-running is idempotent (files the journal shows as moved are skipped).
+Journal: journal.jsonl + mapping.csv next to the plan (or --journal).
+Exit codes: 0 ok, 1 refused (bad plan / forbidden path), 2 usage, 3 some groups refused.
+"""
+import argparse
+import csv
+import datetime as dt
+import errno
+import hashlib
+import json
+import math
+import os
+import shutil
+import subprocess
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import medialib as ml  # noqa: E402
+
+QUARANTINE = "_duplicados"
+TMP = ".media-dedup-tmp"
+
+# ---- opt-in metadata merge (card D07) ---------------------------------------------------
+# GPS tags copied from the donor loser into the keeper's XMP sidecar (donor tag ->
+# XMP tag). Written with explicit XMP-exif: targets: the plain GPS: group is not writable
+# into an XMP file, and EXIF:DateTimeOriginal alone cannot create one (verified against
+# exiftool 13.25). Refs (N/S, E/W) are derived from the coordinates by exiftool.
+MERGE_GPS_COPY = (
+    ("GPSLatitude", "XMP-exif:GPSLatitude"),
+    ("GPSLongitude", "XMP-exif:GPSLongitude"),
+    ("GPSAltitude", "XMP-exif:GPSAltitude"),
+    ("GPSDateStamp", "XMP-exif:GPSDateStamp"),
+    ("GPSTimeStamp", "XMP-exif:GPSTimeStamp"),
+)
+MERGE_DATE_XMP = "XMP-exif:DateTimeOriginal"
+# Two donor GPS readings must agree this closely (degrees, ~10 cm) or they conflict.
+GPS_TOL = 1e-6
+# Tag set for merge reads: the shared default plus GPSAltitude (a merged field).
+MERGE_EXTRA = ml.EXIF_TAGS + ["-GPSAltitude"]
+
+
+def sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def now():
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def is_under(path, folder):
+    path, folder = os.path.abspath(path), os.path.abspath(folder)
+    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+
+
+def read_journal(path):
+    if not os.path.exists(path):
+        return []
+    with open(path, encoding="utf-8") as fh:
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def live_records(recs):
+    """apply records not yet undone, keyed by destination (newest wins)."""
+    state = {}
+    for r in recs:
+        if r.get("action") == "apply":
+            state[r["dst"]] = r
+        elif r.get("action") == "undo":
+            state.pop(r["dst"], None)
+    return state
+
+
+def merged_live(recs):
+    """Live xmp-merge records keyed by keeper (an "undo" with a "merge" key clears one)."""
+    state = {}
+    for r in recs:
+        if r.get("action") == "xmp-merge" and r.get("keeper"):
+            state[r["keeper"]] = r
+        elif r.get("action") == "undo" and r.get("merge"):
+            state.pop(r["merge"], None)
+    return state
+
+
+def is_video(path):
+    return os.path.splitext(path)[1].lower().lstrip(".") in ml.VIDEO_EXT
+
+
+def donor_coords(meta):
+    """(lat, lon) floats from a -n exiftool row, or None when unusable."""
+    try:
+        lat = float(ml.tag(meta, "GPSLatitude"))
+        lon = float(ml.tag(meta, "GPSLongitude"))
+    except (TypeError, ValueError):
+        return None
+    if not (-90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0):
+        return None
+    return (lat, lon)
+
+
+def _dm_get(donor_meta, path):
+    """Fresh exiftool row for a plan path (keys are absolute; tolerate either)."""
+    return donor_meta.get(os.path.abspath(path), donor_meta.get(path, {}))
+
+
+def _gps_agree(coords):
+    """All (lat, lon) readings within GPS_TOL degrees of the first (Euclidean).
+
+    Grid bucketing (round(c/TOL)) splits readings 1e-10 degrees apart across a
+    .5 boundary and groups readings ~1e-6 apart in one bucket; a distance check
+    is the actual agreement test.
+    """
+    if len(coords) < 2:
+        return True
+    la0, lo0 = coords[0]
+    return all(math.hypot(la - la0, lo - lo0) <= GPS_TOL for la, lo in coords[1:])
+
+
+def plan_merge(g, donor_meta):
+    """Decide the metadata merge for one group.
+
+    Returns (ops, notes). ops is {"date": (donor, "YYYY-MM-DD HH:MM:SS"), "gps": donor}
+    (keys present only when that field merges); notes are (kind, text) with kind "conflict"
+    (data exists on both sides and disagrees: never merged) or "skip" (nothing to merge, or
+    merging it would be unsafe). Decisions come from the plan's own dto/gps (the files were
+    verified unchanged since the scan), donor_meta is the fresh exiftool read used for GPS
+    agreement.
+    """
+    keepers = [m for m in g["members"] if m.get("keeper")]
+    keeper = keepers[0] if len(keepers) == 1 else None
+    if keeper is None:
+        return {}, []
+    losers = [m for m in g["members"] if not m["keep"] and not m.get("reference")]
+    ops, notes = {}, []
+    if keeper.get("reference"):
+        return {}, [("skip", "keeper is in a reference folder (never touched)")]
+    # ---- capture date: only merged when the keeper has none ---------------------------
+    # The plan dto is local wall-clock time for stills (EXIF DateTimeOriginal); a video
+    # donor dto may be a UTC timestamp, which must never be written as sidecar "local"
+    # time, so video donors only contribute GPS.
+    if not keeper.get("dto"):
+        dated = [(m["path"], m["dto"]) for m in losers if m.get("dto")]
+        stills = [(p, d) for p, d in dated if not is_video(p)]
+        if dated and not stills:
+            notes.append(("skip", "capture date only on video donors (UTC-ambiguous, not merged)"))
+        elif len(set(d for _, d in stills)) > 1:
+            notes.append(("conflict", "losers disagree on capture date (%s, not merged)"
+                           % ", ".join(sorted("%s from %s" % (d, os.path.basename(p))
+                                              for p, d in stills))))
+        elif stills:
+            ops["date"] = stills[0]
+    else:
+        for m in losers:
+            if m.get("dto") and m["dto"] != keeper["dto"]:
+                notes.append(("conflict", "keeper has capture date %s but %s has %s (not merged)"
+                               % (keeper["dto"], os.path.basename(m["path"]), m["dto"])))
+                break
+    # ---- GPS: only merged when the keeper lacks it; disagreements reported ----
+    if not keeper.get("gps"):
+        gps_donors = [m["path"] for m in losers
+                      if m.get("gps") and donor_coords(_dm_get(donor_meta, m["path"]))]
+        coords = [donor_coords(_dm_get(donor_meta, p)) for p in gps_donors]
+        if gps_donors and not _gps_agree(coords):
+            notes.append(("conflict", "losers disagree on GPS (%s, not merged)"
+                           % ", ".join(os.path.basename(p) for p in gps_donors)))
+        elif gps_donors:
+            ops["gps"] = gps_donors[0]
+        elif any(m.get("gps") for m in losers):
+            notes.append(("skip", "loser GPS is unreadable (not merged)"))
+    else:
+        kcoords = donor_coords(_dm_get(donor_meta, keeper["path"]))
+        if kcoords is not None:
+            for m in losers:
+                if not m.get("gps"):
+                    continue
+                c = donor_coords(_dm_get(donor_meta, m["path"]))
+                if c is None:
+                    continue
+                if math.hypot(c[0] - kcoords[0], c[1] - kcoords[1]) > GPS_TOL:
+                    notes.append(("conflict", "keeper has GPS but %s has a different GPS (not merged)"
+                                   % os.path.basename(m["path"])))
+                    break
+    return ops, notes
+
+
+def keeper_xmp(keeper):
+    return keeper + ".xmp"
+
+
+def prior_tags(xmp):
+    """Current values of the tags a merge may overwrite (None = tag absent)."""
+    if not os.path.exists(xmp):
+        return None
+    meta = ml.exiftool_json([xmp], extra=MERGE_EXTRA).get(os.path.abspath(xmp), {})
+    out = {}
+    for dtag, xtag in MERGE_GPS_COPY:
+        out[xtag] = ml.tag(meta, dtag)
+    out[MERGE_DATE_XMP] = ml.tag(meta, "DateTimeOriginal")
+    json.dumps(out)  # must stay journal-serialisable
+    return out
+
+
+def _xmp_has_gps(prior):
+    return (prior is not None
+            and prior.get("XMP-exif:GPSLatitude") is not None
+            and prior.get("XMP-exif:GPSLongitude") is not None)
+
+
+def _xmp_has_date(prior):
+    return prior is not None and prior.get(MERGE_DATE_XMP) is not None
+
+
+def _sidecar_guard(xmp, ops):
+    """Which merge fields survive the keeper's existing sidecar.
+
+    A pre-existing <keeper>.xmp is never silently overwritten: a capture date
+    or GPS it already carries is kept and reported as a skip. Returns
+    (use_gps, use_date, notes).
+    """
+    use_gps, use_date = "gps" in ops, "date" in ops
+    if not use_gps and not use_date:
+        return False, False, []
+    prior = prior_tags(xmp)
+    if prior is None:
+        return use_gps, use_date, []
+    notes = []
+    if use_gps and _xmp_has_gps(prior):
+        notes.append(("skip", "keeper sidecar already has GPS (not overwritten)"))
+        use_gps = False
+    if use_date and _xmp_has_date(prior):
+        notes.append(("skip", "keeper sidecar already has a capture date (not overwritten)"))
+        use_date = False
+    return use_gps, use_date, notes
+
+
+def _merge_lines(g, ops):
+    """Human-readable [(kind, detail)] for an ops dict from plan_merge (for logs)."""
+    lines = []
+    if "date" in ops:
+        donor, dto = ops["date"]
+        lines.append(("date", "capture date %s from %s" % (dto, os.path.basename(donor))))
+    if "gps" in ops:
+        lines.append(("gps", "GPS from %s" % os.path.basename(ops["gps"])))
+    return lines
+
+
+def run_merge(xmp, gps_donor, dto_value):
+    """Copy the donor's GPS and/or a capture date into the keeper's XMP sidecar.
+
+    Never touches the media file. Creates the sidecar when absent, extends it when
+    present. Returns the list of XMP tags written. Raises RuntimeError when exiftool
+    refuses.
+    """
+    if not shutil.which("exiftool"):
+        raise RuntimeError("exiftool not found - run check_prereqs.sh")
+    cmd = ["exiftool", "-overwrite_original", "-q", "-q"]
+    written = []
+    if gps_donor is not None:
+        gps_donor = os.path.abspath(gps_donor)
+        meta = ml.exiftool_json([gps_donor], extra=MERGE_EXTRA).get(gps_donor, {})
+        cmd += ["-tagsFromFile", gps_donor]
+        for dtag, xtag in MERGE_GPS_COPY:
+            if ml.tag(meta, dtag) not in (None, ""):
+                cmd.append("-%s<%s" % (xtag, dtag))
+                written.append(xtag)
+    if dto_value is not None:
+        # Plan dto "YYYY-MM-DD HH:MM:SS" -> EXIF "YYYY:MM:DD HH:MM:SS"; exiftool
+        # normalises it to ISO on write, which parse_dt (and media-organize) reads back.
+        cmd.append("-%s=%s" % (MERGE_DATE_XMP, dto_value.replace("-", ":", 2)))
+        written.append(MERGE_DATE_XMP)
+    xmp = os.path.abspath(xmp)
+    ml.refuse_if_photos_library(xmp, what="merge destination")
+    cmd.append(xmp)
+    p = subprocess.run(cmd, capture_output=True, text=True)
+    if p.returncode != 0 or not os.path.exists(xmp):
+        raise RuntimeError("exiftool merge failed for %s: %s" % (xmp, (p.stderr or p.stdout).strip()[-300:]))
+    return written
+
+
+def _apply_merge(g, ops, done, jf, moved=None):
+    """Execute a planned merge after the group's moves; journal the xmp-merge record.
+
+    `moved` maps original paths to quarantine destinations from earlier runs, so a
+    donor quarantined by a previous partial run still resolves. Returns
+    (merged, notes): merged is the journaled {field: {...}} (None when the sidecar
+    already covered everything and nothing was written); notes report sidecar
+    skips. A failed merge restores the sidecar (removes it when the merge created
+    it) before re-raising, so a rolled-back group leaves no sidecar trace.
+    """
+    keeper = g["keeper"]
+    xmp = keeper_xmp(keeper)
+    prior = prior_tags(xmp)
+    prior_sha = sha256(xmp) if os.path.exists(xmp) else None
+    combined = dict(moved or {})
+    combined.update({src: dst for _, _, src, dst, _ in done})
+
+    def resolve(src):
+        if src in combined:
+            return combined[src]
+        raise RuntimeError("donor no longer tracked: %s" % src)
+
+    use_gps, use_date, notes = True, True, []
+    if prior is not None:
+        if "gps" in ops and _xmp_has_gps(prior):
+            notes.append(("skip", "keeper sidecar already has GPS (not overwritten)"))
+            use_gps = False
+        if "date" in ops and _xmp_has_date(prior):
+            notes.append(("skip", "keeper sidecar already has a capture date (not overwritten)"))
+            use_date = False
+    use_gps = use_gps and "gps" in ops
+    use_date = use_date and "date" in ops
+    if not use_gps and not use_date:
+        return None, notes
+    gps_donor = resolve(ops["gps"]) if use_gps else None
+    dto_value = None
+    if use_date:
+        donor_src, dto_value = ops["date"]
+        resolve(donor_src)
+    if os.path.exists(xmp):
+        with open(xmp, "rb") as fh:
+            xmp_backup = fh.read()
+    else:
+        xmp_backup = None
+    try:
+        written = run_merge(xmp, gps_donor, dto_value)
+        if not written:
+            if xmp_backup is None and os.path.exists(xmp):
+                os.unlink(xmp)
+            return None, notes + [("skip", "donor tags unreadable at merge time (not merged)")]
+        prior_record = {t: prior[t] for t in written if prior is not None and t in prior}
+        if prior is None:
+            prior_record = None
+        merged = {}
+        if use_gps:
+            merged["gps"] = {"from": ops["gps"]}
+        if use_date:
+            merged["date"] = {"from": ops["date"][0], "value": ops["date"][1]}
+        jf.write(json.dumps({"action": "xmp-merge", "unit": "merge:" + keeper, "keeper": keeper,
+                         "xmp": xmp, "prior_sha": prior_sha, "prior_tags": prior_record,
+                         "merged": merged, "sha_after": sha256(xmp), "time": now()},
+                        ensure_ascii=False) + "\n")
+        jf.flush()
+    except Exception:
+        try:
+            if xmp_backup is None:
+                if os.path.exists(xmp):
+                    os.unlink(xmp)
+            else:
+                with open(xmp, "wb") as fh:
+                    fh.write(xmp_backup)
+        except OSError:
+            pass
+        raise
+    return merged, notes
+
+
+def write_mapping(journal):
+    status = {}
+    for r in read_journal(journal):
+        if r.get("action") == "apply":
+            status[r["dst"]] = ("quarantined", r)
+        elif r.get("action") == "undo" and r["dst"] in status:
+            status[r["dst"]] = ("restored", status[r["dst"]][1])
+    with open(os.path.join(os.path.dirname(journal), "mapping.csv"), "w", newline="", encoding="utf-8") as mf:
+        w = csv.writer(mf)
+        w.writerow(["original_path", "quarantine_path", "sha256", "role", "keeper", "time", "status"])
+        for dst, (st, r) in status.items():
+            w.writerow([r["src"], dst, r["sha256"], r["role"], r["keeper"], r["time"], st])
+
+
+# ---- file operations --------------------------------------------------------------------------
+def same_device(a, d):
+    try:
+        return os.stat(a).st_dev == os.stat(d).st_dev
+    except OSError:
+        return False
+
+
+def _link_noclobber(src, dst):
+    """Atomically create dst as a second name of src; fails if dst exists. False when the filesystem
+    cannot hard-link (caller falls back to copying). FileExistsError propagates."""
+    try:
+        os.link(src, dst)
+        return True
+    except FileExistsError:
+        raise
+    except OSError as exc:
+        if exc.errno in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK,
+                         errno.EACCES, errno.ENOSYS):
+            return False
+        raise
+
+
+def _copy_excl(src, dst):
+    with open(src, "rb") as fi, open(dst, "xb") as fo:
+        shutil.copyfileobj(fi, fo, 1 << 20)
+        fo.flush()
+        os.fsync(fo.fileno())
+
+
+def move_file(src, dst, digest):
+    """Never overwrites; verifies SHA-256 at the destination before the source is removed."""
+    ml.refuse_if_photos_library(src, what="source")
+    ml.refuse_if_photos_library(dst, what="destination")
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if os.path.lexists(dst):
+        raise RuntimeError("target exists: %s" % dst)
+    try:
+        if same_device(src, os.path.dirname(dst)) and _link_noclobber(src, dst):
+            if sha256(dst) != digest:
+                os.unlink(dst)
+                raise RuntimeError("SHA-256 differs after move: %s" % dst)
+            os.unlink(src)
+            return
+        tmp = dst + TMP
+        try:
+            _copy_excl(src, tmp)
+        except FileExistsError:
+            raise RuntimeError("temporary file exists: %s" % tmp)
+        try:
+            shutil.copystat(src, tmp)
+            if sha256(tmp) != digest:
+                raise RuntimeError("copy verification failed: %s" % src)
+            linked = _link_noclobber(tmp, dst)
+        finally:
+            os.unlink(tmp)
+        if not linked:
+            _copy_excl(src, dst)
+            shutil.copystat(src, dst)
+            if sha256(dst) != digest:
+                os.unlink(dst)
+                raise RuntimeError("copy verification failed: %s" % src)
+        os.unlink(src)
+    except FileExistsError:
+        raise RuntimeError("target exists: %s" % dst)
+
+
+def prune_empty(folder, stop):
+    d, stop = os.path.abspath(folder), os.path.abspath(stop)
+    while d.startswith(stop.rstrip(os.sep) + os.sep) and os.path.isdir(d) and not os.listdir(d):
+        os.rmdir(d)
+        d = os.path.dirname(d)
+
+
+# ---- plan analysis ----------------------------------------------------------------------------
+def check_file(path, manifest):
+    """None if the file still matches the plan, else the reason."""
+    m = manifest.get(path)
+    if m is None:
+        return "not in the plan's manifest (re-run scan.py): %s" % path
+    if not os.path.exists(path):
+        return "missing since the scan (stale plan): %s" % path
+    st = os.stat(path)
+    if st.st_size != m["size"] or st.st_mtime_ns != m["mtime_ns"]:
+        return "size/mtime changed since the scan (stale plan): %s" % path
+    if sha256(path) != m["sha256"]:
+        return "content changed since the scan (stale plan): %s" % path
+    return None
+
+
+def quarantine_target(path, root, qdir):
+    rel = os.path.normpath(os.path.relpath(path, root))
+    if os.path.isabs(rel) or rel == ".." or rel.startswith(".." + os.sep):
+        raise ValueError("file is outside its scanned root: %s" % path)
+    qroot = qdir if qdir else os.path.join(root, QUARANTINE)
+    return os.path.join(qroot, rel), qroot
+
+
+def analyse_group(gi, g, plan, refs, qdir, live, already_moved=None):
+    """-> (jobs, problems). jobs = [(unit_id, role, src, dst, quarantine_root)] for files still to move.
+
+    already_moved maps original -> quarantine paths found on disk where a file is
+    gone from its original spot but its expected quarantine target exists (a
+    crashed first run, or a hand-dropped journal record). The caller seeds the
+    merge resolver with it so a donor quarantined by an earlier run still
+    resolves even when no job remains for this run.
+    """
+    manifest = plan["manifest"]
+    done_srcs = {r["src"] for r in live.values()}
+    keepers = [m for m in g["members"] if m.get("keeper")]
+    losers = [m for m in g["members"] if not m["keep"] and not m.get("keeper") and not m.get("reference")]
+    problems, jobs, pending = [], [], []
+    protected = {m["path"] for m in g["members"] if m["keep"] or m.get("keeper") or m.get("reference")}
+    for m in g["members"]:
+        for p in [m["path"]] + list(m["sidecars"]) + list(m["live"]):
+            if ml.photos_library_hit(p):
+                problems.append("refusing a Photos library path: %s" % p)
+    for m in losers:
+        files = [("media", m["path"])] + [("sidecar", p) for p in m["sidecars"]] + [("live", p) for p in m["live"]]
+        for role, p in files:
+            if any(is_under(p, r) for r in refs):
+                problems.append("file is inside a reference folder (never touched): %s" % p)
+            if p in protected:
+                problems.append("a file to move is also a protected keeper/reference: %s" % p)
+        # files the journal shows as already moved are done; anything else must still be here.
+        # a file gone from its original whose expected quarantine target exists on
+        # disk is also done (a crashed first run, or a dropped journal record) -
+        # but recorded for the merge resolver so the donor still resolves later.
+        todo_here = []
+        for role, p in files:
+            if os.path.lexists(p):
+                todo_here.append((role, p))
+                continue
+            try:
+                expected, _ = quarantine_target(p, m["root"], qdir)
+            except ValueError:
+                todo_here.append((role, p))
+                continue
+            if p in done_srcs and os.path.lexists(expected):
+                if already_moved is not None:
+                    already_moved[p] = expected
+            else:
+                todo_here.append((role, p))
+        pending.append((m, todo_here))
+    if not any(pend for _, pend in pending):
+        return [], problems  # nothing left to do: idempotent re-run
+    if len(keepers) != 1:
+        problems.append("group has no single keeper in the plan")
+    for k in keepers:
+        why = check_file(k["path"], manifest)
+        if why:
+            problems.append("keeper problem, group refused: " + why)
+    for m, pend in pending:
+        for role, p in pend:
+            why = check_file(p, manifest)
+            if why:
+                problems.append(why)
+                continue
+            try:
+                dst, qroot = quarantine_target(p, m["root"], qdir)
+            except ValueError as e:
+                problems.append(str(e))
+                continue
+            if os.path.lexists(dst):
+                problems.append("target already exists: %s" % dst)
+            jobs.append(("g%d:%s" % (gi, m["path"]), role, p, dst, qroot))
+    keys = [j[3].casefold() for j in jobs]
+    if len(set(keys)) != len(keys):
+        problems.append("two files of the group map to the same quarantine path")
+    return jobs, problems
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("plan")
+    ap.add_argument("--quarantine")
+    ap.add_argument("--reference", action="append", default=[])
+    ap.add_argument("--journal")
+    ap.add_argument("--apply", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--merge-metadata", action="store_true",
+                    help="also copy a capture date/GPS the keeper lacks from a quarantined "
+                         "loser into <keeper>.xmp (created/extended via exiftool, journaled, "
+                         "undone by undo.py); conflicting dates are reported, never merged")
+    a = ap.parse_args(argv)
+    if a.apply and a.dry_run:
+        ap.error("--apply and --dry-run are mutually exclusive")
+    if a.merge_metadata and not shutil.which("exiftool"):
+        sys.exit("exiftool not found (required for --merge-metadata): run check_prereqs.sh")
+    plan_path = os.path.abspath(a.plan)
+    ml.refuse_if_photos_library(plan_path, what="plan")
+    with open(plan_path, encoding="utf-8") as fh:
+        plan = json.load(fh)
+    if plan.get("schema") != 2 or "manifest" not in plan or "groups" not in plan:
+        sys.exit("plan.json has no integrity manifest (schema 2): re-run scan.py with this version")
+    refs = [os.path.abspath(r) for r in a.reference] + [os.path.abspath(r) for r in plan.get("reference", [])]
+    qdir = os.path.abspath(a.quarantine) if a.quarantine else None
+    if qdir:
+        ml.refuse_if_photos_library(qdir, what="--quarantine")
+        if any(is_under(qdir, r) for r in refs):
+            sys.exit("refusing --quarantine inside a reference folder: %s" % qdir)
+    for r in plan["roots"]:
+        ml.refuse_if_photos_library(r, what="scanned root")
+    journal = os.path.abspath(a.journal) if a.journal else os.path.join(os.path.dirname(plan_path), "journal.jsonl")
+    live = live_records(read_journal(journal))
+    for r in live.values():
+        ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")
+    moved = {r["src"]: r["dst"] for r in live.values()}
+    merged_keepers = set(merged_live(read_journal(journal)))
+
+    todo, refused, claimed = [], [], {}
+    merge_only = []  # (gi, g): everything moved already, but the merge is missing
+    for gi, g in enumerate(plan["groups"]):
+        if g["tier"] not in ("exact", "same"):
+            continue
+        already_moved = {}
+        jobs, problems = analyse_group(gi, g, plan, refs, qdir, live, already_moved)
+        moved.update(already_moved)
+        for j in jobs:
+            k = j[3].casefold()
+            if k in claimed:
+                problems.append("quarantine path also wanted by another group: %s" % j[3])
+        if problems:
+            refused.append((g["keeper"], problems))
+        elif jobs:
+            for j in jobs:
+                claimed[j[3].casefold()] = gi
+            todo.append((gi, g, jobs))
+        elif already_moved and a.merge_metadata:
+            # nothing left to move, but a merge-grade donor sits in quarantine
+            # with no journaled merge (crashed first run): still eligible
+            keepers = [m for m in g["members"] if m.get("keeper")]
+            keeper = keepers[0]["path"] if len(keepers) == 1 else None
+            if keeper is not None and keeper not in merged_keepers:
+                merge_only.append((gi, g))
+
+    n_groups = n_files = 0
+    n_merged, n_conflicts = 0, 0
+    jf = open(journal, "a", encoding="utf-8") if a.apply else None
+    try:
+        for gi, g, jobs in todo + [(gi, g, []) for gi, g in merge_only]:
+            merge_ops, merge_notes, donor_meta = {}, [], {}
+            if a.merge_metadata:
+                keepers = [m for m in g["members"] if m.get("keeper")]
+                keeper = keepers[0]["path"] if len(keepers) == 1 else None
+                if keeper is not None and keeper not in merged_keepers:
+                    losers = [m["path"] for m in g["members"]
+                              if not m["keep"] and not m.get("reference")]
+                    km = keepers[0]
+                    query = [p for p in losers if os.path.exists(moved.get(p, p))]
+                    if km.get("gps") and os.path.exists(keeper):
+                        query.append(keeper)
+                    if query:
+                        raw = ml.exiftool_json(
+                            [moved.get(p, p) for p in query], extra=MERGE_EXTRA)
+                        by_live = {os.path.abspath(moved.get(p, p)):
+                                   raw.get(os.path.abspath(moved.get(p, p)), {})
+                                   for p in query}
+                        donor_meta = {os.path.abspath(p):
+                                      by_live.get(os.path.abspath(moved.get(p, p)), {})
+                                      for p in query}
+                    merge_ops, merge_notes = plan_merge(g, donor_meta)
+            if not a.apply:
+                for _, role, src, dst, _ in jobs:
+                    print("[dry-run] quarantine (%s) %s -> %s" % (role, src, dst))
+                shown = {}
+                if a.merge_metadata:
+                    use_gps, use_date, side_skips = _sidecar_guard(
+                        keeper_xmp(g["keeper"]), merge_ops)
+                    shown = {}
+                    if use_gps and "gps" in merge_ops:
+                        shown["gps"] = merge_ops["gps"]
+                    if use_date and "date" in merge_ops:
+                        shown["date"] = merge_ops["date"]
+                    for _, detail in _merge_lines(g, shown):
+                        print("[dry-run] merge metadata into %s: %s" % (keeper_xmp(g["keeper"]), detail))
+                    for kind, text in list(merge_notes) + side_skips:
+                        print("[merge %s] group of %s: %s" % (kind, g["keeper"], text))
+                n_groups += 1
+                n_files += len(jobs)
+                n_merged += 1 if shown else 0
+                n_conflicts += sum(1 for kind, _ in merge_notes if kind == "conflict")
+                continue
+            done = []
+            merged = None
+            try:
+                for j in jobs:
+                    move_file(j[2], j[3], plan["manifest"][j[2]]["sha256"])
+                    done.append(j)
+                if merge_ops:
+                    merged, extra_notes = _apply_merge(g, merge_ops, done, jf, moved)
+                    merge_notes.extend(extra_notes)
+            except Exception as e:  # noqa: BLE001 - roll the group back
+                for j in reversed(done):
+                    move_file(j[3], j[2], plan["manifest"][j[2]]["sha256"])
+                    prune_empty(os.path.dirname(j[3]), os.path.dirname(j[4]))
+                refused.append((g["keeper"], ["failed and rolled back: %s" % e]))
+                continue
+            for unit, role, src, dst, qroot in done:
+                m = plan["manifest"][src]
+                jf.write(json.dumps({"action": "apply", "unit": unit, "role": role, "keeper": g["keeper"],
+                                     "src": src, "dst": dst, "sha256": m["sha256"], "size": m["size"],
+                                     "quarantine_root": qroot, "time": now()}, ensure_ascii=False) + "\n")
+            jf.flush()
+            n_groups += 1
+            n_files += len(done)
+            if merged:
+                merged_keepers.add(g["keeper"])
+                n_merged += 1
+                shown = {k: merge_ops[k] for k in merged if k in merge_ops}
+                print("[merge] %s: %s" % (keeper_xmp(g["keeper"]),
+                                          "; ".join(d for _, d in _merge_lines(g, shown))))
+            for kind, text in merge_notes:
+                print("[merge %s] group of %s: %s" % (kind, g["keeper"], text))
+                if kind == "conflict":
+                    n_conflicts += 1
+    finally:
+        if jf:
+            jf.close()
+    if a.apply:
+        write_mapping(journal)
+    print("%s: %d group(s), %d file(s) to quarantine" % (
+        "applied" if a.apply else "would apply (dry run; add --apply)", n_groups, n_files))
+    if a.merge_metadata:
+        print("metadata merge: %d group(s) merged into <keeper>.xmp, %d conflict(s) reported (never merged)" % (
+            n_merged, n_conflicts))
+    if a.apply:
+        print("journal: %s  (undo: python3 -I undo.py %s)" % (journal, journal))
+    if refused:
+        print("REFUSED %d group(s) - nothing of them was moved:" % len(refused))
+        for keeper, probs in refused:
+            print("  group of %s:" % keeper)
+            for p in probs[:10]:
+                print("    " + p)
+        return 3
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
