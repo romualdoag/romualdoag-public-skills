@@ -69,19 +69,26 @@ def run(script, args, env_extra=None, path=None, stdin=""):
 
 
 def tool_dir(tmp, names):
-    """A PATH holding only symlinks to `names` (so python3/rpm/zypper/... are absent)."""
+    """A PATH holding only links to `names` (so python3/rpm/zypper/... are absent)."""
     d = os.path.join(tmp, "bin")
     os.makedirs(d, exist_ok=True)
     for n in names:
         src = shutil.which(n)
-        if src and not os.path.exists(os.path.join(d, n)):
-            try:
-                os.symlink(src, os.path.join(d, n))
+        if not src:
+            continue
+        # Windows: keep the source extension (bash.exe, not bash). Extensionless
+        # copies/hardlinks do not execute from a restricted PATH under MSYS, so
+        # even `dirname` (used for HERE) breaks and the fixture TSV is missed.
+        dst = os.path.join(d, n + (os.path.splitext(src)[1] if os.name == "nt" else ""))
+        if os.path.exists(dst):
+            continue
+        try:
+            os.symlink(src, dst)
+        except OSError:
+            try:  # no symlink privilege (Windows without dev mode): hardlink, then copy
+                os.link(src, dst)
             except OSError:
-                try:  # no symlink privilege (Windows without dev mode): hardlink, then copy
-                    os.link(src, os.path.join(d, n))
-                except OSError:
-                    shutil.copy2(src, os.path.join(d, n))
+                shutil.copy2(src, dst)
     return d
 
 
@@ -110,12 +117,17 @@ def check_tsv_static(fail):
 def check_simulations(fail, tmp):
     script = make_fixture(tmp)
     tools = tool_dir(tmp, BASIC_TOOLS + ["bash"])
+    rc, out, err = run(script, ["--print-install"], {"DOCTOR_PM": "brew"})
+    if rc != 1 or "brew install" not in out:
+        fail("doctor[fixture-sanity]: full-PATH run must show install lines: rc=%s out=%r err=%r"
+             % (rc, out, err[-500:]))
+        return
     for pm, prefix in PM_PREFIX.items():
         rc, out, err = run(script, ["--print-install"], {"DOCTOR_PM": pm}, path=tools)
         lines = [ln for ln in out.splitlines() if ln.strip()]
         install = [ln for ln in lines if re.search(prefix, ln)]
         if rc != 1 or not install:
-            fail("doctor[%s]: --print-install rc=%s out=%r" % (pm, rc, out))
+            fail("doctor[%s]: --print-install rc=%s out=%r err=%r" % (pm, rc, out, err[-300:]))
             continue
         if pm == "zypper":
             if not any("packman" in ln.lower() and "addrepo" in ln for ln in lines):
@@ -159,16 +171,16 @@ def check_simulations(fail, tmp):
             if not isinstance(data.get(key), list):
                 fail("doctor[%s]: %s must be a list" % (pm, key))
     # --all adds optional packages
-    rc, out, _ = run(script, ["--print-install", "--all"], {"DOCTOR_PM": "apt"}, path=tools)
+    rc, out, err = run(script, ["--print-install", "--all"], {"DOCTOR_PM": "apt"}, path=tools)
     if "mediainfo" not in out:
-        fail("doctor[apt]: --print-install --all lacks optional mediainfo: %r" % out)
+        fail("doctor[apt]: --print-install --all lacks optional mediainfo: out=%r err=%r" % (out, err[-300:]))
     rc, out, _ = run(script, ["--print-install"], {"DOCTOR_PM": "apt"}, path=tools)
     if "mediainfo" in out:
         fail("doctor[apt]: required-only plan must not contain optional mediainfo")
     # winget: one id per command, non-interactive (CI has no TTY for source agreements)
-    rc, out, _ = run(script, ["--print-install"], {"DOCTOR_PM": "winget"}, path=tools)
+    rc, out, err = run(script, ["--print-install"], {"DOCTOR_PM": "winget"}, path=tools)
     if out.count("winget install -e --id") != 2 or "Gyan" in out and "ffmpeg" in out:
-        fail("doctor[winget]: expected one winget command per package: %r" % out)
+        fail("doctor[winget]: expected one winget command per package: out=%r err=%r" % (out, err[-300:]))
     for cmd in [ln for ln in out.splitlines() if "winget install" in ln]:
         for flag in ("--accept-source-agreements", "--accept-package-agreements"):
             if flag not in cmd:
@@ -179,24 +191,24 @@ def check_install_behaviour(fail, tmp):
     script = make_fixture(os.path.join(tmp, "inst"))
     tools = tool_dir(tmp, BASIC_TOOLS + ["bash"])
     # dnf: plan shows RPM Fusion step 1, install step 2; dry run executes nothing
-    rc, out, _ = run(script, ["--install", "--yes"], {"DOCTOR_PM": "dnf", "DOCTOR_DRYRUN": "1"}, path=tools)
+    rc, out, err = run(script, ["--install", "--yes"], {"DOCTOR_PM": "dnf", "DOCTOR_DRYRUN": "1"}, path=tools)
     if rc != 0 or "1. " not in out or "rpmfusion" not in out.split("2. ")[0] or "--allowerasing" not in out:
-        fail("doctor[dnf]: --install plan must list RPM Fusion first: rc=%s %r" % (rc, out))
+        fail("doctor[dnf]: --install plan must list RPM Fusion first: rc=%s out=%r err=%r" % (rc, out, err[-300:]))
     # zypper without Packman: refuse, install nothing
-    rc, out, _ = run(script, ["--install", "--yes"], {"DOCTOR_PM": "zypper", "DOCTOR_DRYRUN": "1"}, path=tools)
+    rc, out, err = run(script, ["--install", "--yes"], {"DOCTOR_PM": "zypper", "DOCTOR_DRYRUN": "1"}, path=tools)
     if rc != 1 or "REFUSING" not in out or "Packman" not in out or "dry-run" in out:
-        fail("doctor[zypper]: --install must refuse until Packman is present: rc=%s %r" % (rc, out))
+        fail("doctor[zypper]: --install must refuse until Packman is present: rc=%s out=%r err=%r" % (rc, out, err[-300:]))
     # Homebrew missing: refuse, print the installer but never run it
-    rc, out, _ = run(script, ["--install", "--yes"], {"DOCTOR_PM": "brew-missing", "DOCTOR_DRYRUN": "1"}, path=tools)
+    rc, out, err = run(script, ["--install", "--yes"], {"DOCTOR_PM": "brew-missing", "DOCTOR_DRYRUN": "1"}, path=tools)
     if rc != 1 or "REFUSING" not in out or "install.sh" not in out or "dry-run" in out:
-        fail("doctor[brew-missing]: must print Homebrew installer and refuse: rc=%s %r" % (rc, out))
-    rc, out, _ = run(script, ["--print-install"], {"DOCTOR_PM": "brew-missing"}, path=tools)
+        fail("doctor[brew-missing]: must print Homebrew installer and refuse: rc=%s out=%r err=%r" % (rc, out, err[-300:]))
+    rc, out, err = run(script, ["--print-install"], {"DOCTOR_PM": "brew-missing"}, path=tools)
     if "Homebrew/install" not in out or "brew install" not in out:
-        fail("doctor[brew-missing]: --print-install must show installer then brew install: %r" % out)
+        fail("doctor[brew-missing]: --print-install must show installer then brew install: out=%r err=%r" % (out, err[-300:]))
     # no --yes and no stdin answer: cancelled, nothing run
-    rc, out, _ = run(script, ["--install"], {"DOCTOR_PM": "apt"}, path=tools, stdin="")
+    rc, out, err = run(script, ["--install"], {"DOCTOR_PM": "apt"}, path=tools, stdin="")
     if rc != 1 or "cancelled" not in out:
-        fail("doctor[apt]: --install without confirmation must cancel: rc=%s %r" % (rc, out))
+        fail("doctor[apt]: --install without confirmation must cancel: rc=%s out=%r err=%r" % (rc, out, err[-300:]))
 
 
 def check_no_python(fail, tmp):
