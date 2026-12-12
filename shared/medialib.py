@@ -716,6 +716,28 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         # 0 is only trusted where --tz is UTC too (some cameras keep their clock on UTC)
         if abs(q) <= 14 * 3600 and abs(delta - q) <= 90 and (q != 0 or tz_at == dt.timedelta(0)):
             off, off_src = int(q // 60), "GPS-derived"
+    if off_src == "GPS-derived" and off is not None:
+        # O21: a stale GPS stamp hours from the capture can still land within 90 s
+        # of a quarter hour and yield a bogus offset. Corroborate with Takeout and
+        # QuickTime when present: the offset must map at least one reading onto
+        # the camera clock (real-UTC conversion), or a raw value must equal the
+        # camera clock itself (wall-clock/device-local reading). Otherwise the GPS
+        # stamp disagrees with an independent clock: ignore it (--tz instead), so a
+        # Takeout time converted with a bogus offset can never win silently.
+        _off = int(off)
+
+        def _off_ok(utc_val, raw_val):
+            conv = (utc_val + dt.timedelta(minutes=_off)
+                    if utc_val is not None else None)
+            return any(v is not None and r_dto
+                       and abs((v - r_dto[0]).total_seconds()) <= 120
+                       for v in (conv, raw_val))
+        if ((takeout_utc is not None and not _off_ok(takeout_utc, takeout_utc))
+                or (r_qt is not None and not _off_ok(r_qt[0], r_qt[0]))):
+            flags.append(f"conflict: GPS-derived offset "
+                         f"{'-' if _off < 0 else '+'}{abs(_off) // 60:02d}:{abs(_off) % 60:02d} "
+                         f"disagrees with Takeout/QuickTime (stale GPS stamp?) - ignored")
+            off, off_src = None, None
     assumed = off is None
     eff_tz = tz if assumed else dt.timezone(dt.timedelta(minutes=off))
     how = (f"--tz {getattr(tz, 'key', tz)} (assumed)" if assumed
@@ -1009,6 +1031,14 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                     and c["confidence"] != "low":
                 flags.append(f"conflict: timezone? {c['source']} says {c['datetime']:%Y-%m-%d %H:%M} "
                              f"({round(hours)} h apart) - one of them is UTC treated as local or "
+                             f"vice-versa")
+            elif _tz_shaped(delta) and c["confidence"] != "low":
+                # O21: a quarter-hour-shaped gap that is not a whole number of hours
+                # (e.g. 10 h 15 min from a stale GPS-derived offset) is never chosen
+                # silently either: only exact clock agreement is ok.
+                hh, mm = divmod(int(round(delta / 60)), 60)
+                flags.append(f"conflict: timezone? {c['source']} says {c['datetime']:%Y-%m-%d %H:%M} "
+                             f"({hh} h {mm:02d} min apart) - one of them is UTC treated as local or "
                              f"vice-versa")
             elif delta > 86400 and c["confidence"] != "low":
                 if chosen["source"].startswith("sidecar") and c["source"] != "filename":

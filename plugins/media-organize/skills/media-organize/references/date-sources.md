@@ -63,8 +63,10 @@ Rejected candidates (the next source is used, the reason is recorded):
   2009 GoPro clip is still a 2009 clip.
 
 Flags that send a file to review:
-- `conflict`: another medium/high source differs by > 1 day, or by a whole number
-  of hours (1-14 h: a UTC/local mix-up);
+- `conflict`: another medium/high source differs by > 1 day, by a whole number
+  of hours (1-14 h: a UTC/local mix-up), or by a quarter-hour-shaped gap that is not
+  a whole number of hours (O21: e.g. 10 h 15 min from a stale GPS-derived offset -
+  never chosen silently);
 - `uncorroborated`: re-encoded by a service (Google/WhatsApp/ffmpeg handler),
   no camera data and no date in the name - the only date may have been invented
   during re-encoding.
@@ -216,6 +218,13 @@ UTC filename patterns) are converted with the first offset found:
    that moment (otherwise the camera clock may simply be kept on UTC). It is the
    offset of the camera clock, so converted UTC sources land on the same wall clock
    as the EXIF time that names the file. GPS itself then becomes `dependent`.
+   O21: a stale GPS stamp can still be quarter-hour-close and yield a bogus offset
+   (seen: -02:15 with Takeout 10 h 15 min from the camera clock). The derived offset
+   is corroborated with Takeout and QuickTime when present: it must map at least one
+   reading onto the camera clock (real-UTC conversion) or a raw value must equal the
+   camera clock (wall-clock/device-local reading). Otherwise it is ignored (`--tz`
+   instead) with `conflict: GPS-derived offset ... disagrees with Takeout/QuickTime
+   (stale GPS stamp?) - ignored`.
 3. **`--tz`** (IANA zone, DST-aware). Values converted this way are marked
    "assumed tz" and cannot win a tz-shaped consensus (guard above).
 
