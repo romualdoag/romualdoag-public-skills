@@ -44,6 +44,9 @@ import zipfile
 TOOL = "media-consolidate"
 VERSION = "0.1.0"
 SCHEMA = 1
+# Explicit bash path: a bare "bash" lets Windows resolve System32\bash.exe
+# (the WSL launcher) before PATH, running the sibling doctors under the wrong shell.
+BASH = shutil.which("bash") or "bash"
 
 STAGES = ["intake", "repair", "dedup", "organize", "sensitive", "convert"]
 PLAN_SUBDIR = {
@@ -1546,7 +1549,7 @@ def cmd_doctor(args):
             doctor = os.path.join(skill_dir, "scripts", "check_prereqs.sh")
             if not os.path.isfile(doctor):
                 continue
-            proc = subprocess.run(["bash", doctor, "--json"], stdout=subprocess.PIPE,
+            proc = subprocess.run([BASH, doctor, "--json"], stdout=subprocess.PIPE,
                                   stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
             try:
                 data = json.loads(proc.stdout or "{}")
@@ -1595,7 +1598,7 @@ def cmd_doctor(args):
                 if skill_dir is None:
                     continue
                 doctor = os.path.join(skill_dir, "scripts", "check_prereqs.sh")
-                argv = ["bash", doctor, "--install", "--yes"] + (["--all"] if args.all else [])
+                argv = [BASH, doctor, "--install", "--yes"] + (["--all"] if args.all else [])
                 proc = run_sibling(state, "doctor", argv, log_note=skill)
                 print(proc.stdout or "")
             # re-check without holding this lock twice (release; the recursive

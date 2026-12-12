@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Prerequisite doctor for this skill (macOS + Linux; Windows via WSL).
+# Prerequisite doctor for this skill (macOS + Linux + native Windows under Git Bash; WSL also works).
 # Reads requirements.tsv next to this script. Never installs unless --install
 # is given AND confirmed (or --yes after the user agreed).
 #
@@ -11,6 +11,7 @@
 # Exit code: 0 all required ok, 1 something required is missing.
 # Testing: DOCTOR_PM=apt|dnf|pacman|zypper|apk|brew|brew-missing|winget|none simulates a package
 #          manager; DOCTOR_DRYRUN=1 makes --install print the plan and run NOTHING.
+#          DOCTOR_UNAME=MINGW64_NT-... simulates Git Bash on Windows (venv paths use Scripts/).
 # Check column of requirements.tsv: a shell snippet that must START with `command -v <bin>`
 # (or call a capability probe defined here). Exit 0 = ok, 77 = unknown (could not test), else missing.
 #          DOCTOR_PYVER=3.15 simulates the default python3 version for the onnxruntime row (and makes its
@@ -38,7 +39,10 @@ for d in /usr/bin/vendor_perl /usr/bin/site_perl /usr/bin/core_perl; do
   [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$PATH:$d" ;; esac
 done
 export PATH
-os="$(uname -s 2>/dev/null || echo unknown)"
+my_uname() {  # uname -s, honouring the DOCTOR_UNAME test hook (MINGW* = Git Bash on Windows)
+  if [ -n "${DOCTOR_UNAME:-}" ]; then echo "$DOCTOR_UNAME"; else uname -s 2>/dev/null || echo unknown; fi
+}
+os="$(my_uname)"
 distro=""
 [ -r /etc/os-release ] && distro="$(. /etc/os-release; echo "${ID:-} ${ID_LIKE:-}")"
 detect_pm() {
@@ -49,6 +53,12 @@ detect_pm() {
   done
   echo none
 }
+venv_bindir() {  # where a venv keeps its executables: Scripts on Windows, bin elsewhere
+  # (self-contained: capability probes run in child shells that only inherit exported functions)
+  local u="${DOCTOR_UNAME:-$(uname -s 2>/dev/null || echo unknown)}"
+  case "$u" in MINGW*|MSYS*|CYGWIN*) echo Scripts ;; *) echo bin ;; esac
+}
+export -f venv_bindir
 pm="$(detect_pm)"
 SUDO=""
 if [ "$(id -u 2>/dev/null || echo 0)" != "0" ] && [ "$pm" != "brew" ] && [ "$pm" != "brew-missing" ] && [ "$pm" != "winget" ]; then
@@ -128,7 +138,7 @@ probe_onnxruntime() {
     if command -v python3 >/dev/null 2>&1 && out="$(python3 -c 'import onnxruntime, numpy; print(onnxruntime.__version__)' 2>/dev/null </dev/null)"; then
       echo "$out"; return 0
     fi
-    py="$(onnx_cache_dir)/venv/bin/python"
+    py="$(onnx_cache_dir)/venv/$(venv_bindir)/python"
     [ -x "$py" ] || return 1
   fi
   out="$("$py" -c 'import onnxruntime, numpy; print(onnxruntime.__version__)' 2>/dev/null </dev/null)" || return 1
@@ -223,8 +233,8 @@ onnx_hint() {
   fi
   if [ -n "$best" ]; then
     pin="$(onnx_pin_for_minor "$bestmin")"
-    printf -v onnx_venv_cmd '%q -m venv %q && %q/bin/pip install numpy onnxruntime==%s' "$best" "$venv" "$venv" "$pin"
-    notes+=("onnxruntime: venv recipe (the skill's own environment, not system Python): $onnx_venv_cmd ; then run the scan with MEDIA_SENSITIVE_PYTHON=$venv/bin/python (scan.py also finds this venv by itself)")
+    printf -v onnx_venv_cmd '%q -m venv %q && %q/'"$(venv_bindir)"'/pip install numpy onnxruntime==%s' "$best" "$venv" "$venv" "$pin"
+    notes+=("onnxruntime: venv recipe (the skill's own environment, not system Python): $onnx_venv_cmd ; then run the scan with MEDIA_SENSITIVE_PYTHON=$venv/$(venv_bindir)/python (scan.py also finds this venv by itself)")
   fi
 }
 for i in "${!r_name[@]}"; do
@@ -247,7 +257,7 @@ compute_plan() {
       pacman) cmd="${SUDO}pacman -S --needed --noconfirm $pkgs" ;;
       zypper) cmd="${SUDO}zypper install -y $pkgs" ;;
       apk) cmd="${SUDO}apk add $pkgs" ;;
-      winget) for p in $pkgs; do cmd="${cmd:+$cmd && }winget install -e --id $p"; done ;;
+      winget) for p in $pkgs; do cmd="${cmd:+$cmd && }winget install -e --id $p --silent --accept-source-agreements --accept-package-agreements"; done ;; # headless CI/run --install --yes: never prompt
     esac
     case " $pkgs " in
       *" ffmpeg "*)

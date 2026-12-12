@@ -12,6 +12,8 @@ Checks:
   6. installer tests (tests/test_install.py) and install docs (README versions, install lines)
   7. medialib tag tests (tests/test_medialib_real.py): X07 fixture preferences +
      real exiftool/ffmpeg/ffprobe round-trip (skipped when tools are missing)
+  8. Windows layout tests (tests/test_windows_paths.py): Takeout + iCloud Photos
+     root formats, spaces in paths, mixed separators (synthetic fixtures only)
 Python 3.9+ standard library only.
 """
 import filecmp
@@ -202,12 +204,20 @@ def check_medialib_real():
         fail(msg)
 
 
+def check_windows_paths():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_windows_paths
+    for msg in test_windows_paths.run_all():
+        fail(msg)
+
+
 def main():
     check_shared_copies()
     check_doctor()
     check_shared_cache()
     check_install()
     check_medialib_real()
+    check_windows_paths()
     check_install_docs()
     check_skills()
     check_catalogs()

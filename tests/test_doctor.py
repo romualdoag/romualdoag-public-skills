@@ -45,7 +45,7 @@ def make_fixture(tmp, rows=SYN_ROWS):
     d = os.path.join(tmp, "scripts")
     os.makedirs(d, exist_ok=True)
     shutil.copy(DOCTOR, os.path.join(d, "check_prereqs.sh"))
-    with open(os.path.join(d, "requirements.tsv"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(d, "requirements.tsv"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(HEADER)
         for name, level, check, purpose, pk, url, note in rows:
             fh.write("\t".join([name, level, check, purpose] + pk + [url, note]) + "\n")
@@ -59,18 +59,36 @@ def run(script, args, env_extra=None, path=None, stdin=""):
     if path is not None:
         env["PATH"] = path
     env.update(env_extra or {})
-    p = subprocess.run([BASH, script] + args, env=env, input=stdin, capture_output=True, text=True, timeout=120)
+    # Invoke via cwd + ./basename: BASH_SOURCE then carries no drive letter
+    # or backslashes, so the script's dirname()/HERE resolution works on
+    # every shell (Git Bash on Windows mangles `C:\...` argv paths).
+    script_dir, script_base = os.path.split(os.path.abspath(script))
+    p = subprocess.run([BASH, "./" + script_base] + args, env=env, input=stdin,
+                       capture_output=True, text=True, timeout=120, cwd=script_dir)
     return p.returncode, p.stdout, p.stderr
 
 
 def tool_dir(tmp, names):
-    """A PATH holding only symlinks to `names` (so python3/rpm/zypper/... are absent)."""
+    """A PATH holding only links to `names` (so python3/rpm/zypper/... are absent)."""
     d = os.path.join(tmp, "bin")
     os.makedirs(d, exist_ok=True)
     for n in names:
         src = shutil.which(n)
-        if src and not os.path.exists(os.path.join(d, n)):
-            os.symlink(src, os.path.join(d, n))
+        if not src:
+            continue
+        # Windows: keep the source extension (bash.exe, not bash). Extensionless
+        # copies/hardlinks do not execute from a restricted PATH under MSYS, so
+        # even `dirname` (used for HERE) breaks and the fixture TSV is missed.
+        dst = os.path.join(d, n + (os.path.splitext(src)[1] if os.name == "nt" else ""))
+        if os.path.exists(dst):
+            continue
+        try:
+            os.symlink(src, dst)
+        except OSError:
+            try:  # no symlink privilege (Windows without dev mode): hardlink, then copy
+                os.link(src, dst)
+            except OSError:
+                shutil.copy2(src, dst)
     return d
 
 
@@ -99,12 +117,17 @@ def check_tsv_static(fail):
 def check_simulations(fail, tmp):
     script = make_fixture(tmp)
     tools = tool_dir(tmp, BASIC_TOOLS + ["bash"])
+    rc, out, err = run(script, ["--print-install"], {"DOCTOR_PM": "brew"})
+    if rc != 1 or "brew install" not in out:
+        fail("doctor[fixture-sanity]: full-PATH run must show install lines: rc=%s out=%r err=%r"
+             % (rc, out, err[-500:]))
+        return
     for pm, prefix in PM_PREFIX.items():
         rc, out, err = run(script, ["--print-install"], {"DOCTOR_PM": pm}, path=tools)
         lines = [ln for ln in out.splitlines() if ln.strip()]
         install = [ln for ln in lines if re.search(prefix, ln)]
         if rc != 1 or not install:
-            fail("doctor[%s]: --print-install rc=%s out=%r" % (pm, rc, out))
+            fail("doctor[%s]: --print-install rc=%s out=%r err=%r" % (pm, rc, out, err[-300:]))
             continue
         if pm == "zypper":
             if not any("packman" in ln.lower() and "addrepo" in ln for ln in lines):
@@ -148,40 +171,44 @@ def check_simulations(fail, tmp):
             if not isinstance(data.get(key), list):
                 fail("doctor[%s]: %s must be a list" % (pm, key))
     # --all adds optional packages
-    rc, out, _ = run(script, ["--print-install", "--all"], {"DOCTOR_PM": "apt"}, path=tools)
+    rc, out, err = run(script, ["--print-install", "--all"], {"DOCTOR_PM": "apt"}, path=tools)
     if "mediainfo" not in out:
-        fail("doctor[apt]: --print-install --all lacks optional mediainfo: %r" % out)
+        fail("doctor[apt]: --print-install --all lacks optional mediainfo: out=%r err=%r" % (out, err[-300:]))
     rc, out, _ = run(script, ["--print-install"], {"DOCTOR_PM": "apt"}, path=tools)
     if "mediainfo" in out:
         fail("doctor[apt]: required-only plan must not contain optional mediainfo")
-    # winget: one id per command
-    rc, out, _ = run(script, ["--print-install"], {"DOCTOR_PM": "winget"}, path=tools)
+    # winget: one id per command, non-interactive (CI has no TTY for source agreements)
+    rc, out, err = run(script, ["--print-install"], {"DOCTOR_PM": "winget"}, path=tools)
     if out.count("winget install -e --id") != 2 or "Gyan" in out and "ffmpeg" in out:
-        fail("doctor[winget]: expected one winget command per package: %r" % out)
+        fail("doctor[winget]: expected one winget command per package: out=%r err=%r" % (out, err[-300:]))
+    for cmd in [ln for ln in out.splitlines() if "winget install" in ln]:
+        for flag in ("--accept-source-agreements", "--accept-package-agreements"):
+            if flag not in cmd:
+                fail("doctor[winget]: %r lacks non-interactive %s" % (cmd, flag))
 
 
 def check_install_behaviour(fail, tmp):
     script = make_fixture(os.path.join(tmp, "inst"))
     tools = tool_dir(tmp, BASIC_TOOLS + ["bash"])
     # dnf: plan shows RPM Fusion step 1, install step 2; dry run executes nothing
-    rc, out, _ = run(script, ["--install", "--yes"], {"DOCTOR_PM": "dnf", "DOCTOR_DRYRUN": "1"}, path=tools)
+    rc, out, err = run(script, ["--install", "--yes"], {"DOCTOR_PM": "dnf", "DOCTOR_DRYRUN": "1"}, path=tools)
     if rc != 0 or "1. " not in out or "rpmfusion" not in out.split("2. ")[0] or "--allowerasing" not in out:
-        fail("doctor[dnf]: --install plan must list RPM Fusion first: rc=%s %r" % (rc, out))
+        fail("doctor[dnf]: --install plan must list RPM Fusion first: rc=%s out=%r err=%r" % (rc, out, err[-300:]))
     # zypper without Packman: refuse, install nothing
-    rc, out, _ = run(script, ["--install", "--yes"], {"DOCTOR_PM": "zypper", "DOCTOR_DRYRUN": "1"}, path=tools)
+    rc, out, err = run(script, ["--install", "--yes"], {"DOCTOR_PM": "zypper", "DOCTOR_DRYRUN": "1"}, path=tools)
     if rc != 1 or "REFUSING" not in out or "Packman" not in out or "dry-run" in out:
-        fail("doctor[zypper]: --install must refuse until Packman is present: rc=%s %r" % (rc, out))
+        fail("doctor[zypper]: --install must refuse until Packman is present: rc=%s out=%r err=%r" % (rc, out, err[-300:]))
     # Homebrew missing: refuse, print the installer but never run it
-    rc, out, _ = run(script, ["--install", "--yes"], {"DOCTOR_PM": "brew-missing", "DOCTOR_DRYRUN": "1"}, path=tools)
+    rc, out, err = run(script, ["--install", "--yes"], {"DOCTOR_PM": "brew-missing", "DOCTOR_DRYRUN": "1"}, path=tools)
     if rc != 1 or "REFUSING" not in out or "install.sh" not in out or "dry-run" in out:
-        fail("doctor[brew-missing]: must print Homebrew installer and refuse: rc=%s %r" % (rc, out))
-    rc, out, _ = run(script, ["--print-install"], {"DOCTOR_PM": "brew-missing"}, path=tools)
+        fail("doctor[brew-missing]: must print Homebrew installer and refuse: rc=%s out=%r err=%r" % (rc, out, err[-300:]))
+    rc, out, err = run(script, ["--print-install"], {"DOCTOR_PM": "brew-missing"}, path=tools)
     if "Homebrew/install" not in out or "brew install" not in out:
-        fail("doctor[brew-missing]: --print-install must show installer then brew install: %r" % out)
+        fail("doctor[brew-missing]: --print-install must show installer then brew install: out=%r err=%r" % (out, err[-300:]))
     # no --yes and no stdin answer: cancelled, nothing run
-    rc, out, _ = run(script, ["--install"], {"DOCTOR_PM": "apt"}, path=tools, stdin="")
+    rc, out, err = run(script, ["--install"], {"DOCTOR_PM": "apt"}, path=tools, stdin="")
     if rc != 1 or "cancelled" not in out:
-        fail("doctor[apt]: --install without confirmation must cancel: rc=%s %r" % (rc, out))
+        fail("doctor[apt]: --install without confirmation must cancel: rc=%s out=%r err=%r" % (rc, out, err[-300:]))
 
 
 def check_no_python(fail, tmp):
@@ -222,9 +249,14 @@ def fake_python(tmp, minor):
     d = os.path.join(tmp, "fakepy%d" % minor)
     os.makedirs(d, exist_ok=True)
     f = os.path.join(d, "python3.%d" % minor)
-    with open(f, "w") as fh:
+    with open(f, "w", newline="\n") as fh:  # LF even on Windows: the kernel parses #! lines
         fh.write("#!/bin/sh\necho 3.%d\n" % minor)
     os.chmod(f, 0o755)
+    if os.name == "nt":
+        # native chmod only clears the readonly flag: the execute ACE Git Bash
+        # checks ([ -x ], shebang exec) must come from chmod inside MSYS.
+        subprocess.run([BASH, "-c", 'chmod +x "$1"', "_", f.replace(os.sep, "/")],
+                       capture_output=True, timeout=60)
     return f
 
 
@@ -232,12 +264,15 @@ def check_onnx_python(fail, tmp):
     """onnxruntime row: per-version wheel rule, compatible interpreters, venv recipe (all simulated)."""
     script = os.path.join(ROOT, "plugins", "media-sensitive", "skills", "media-sensitive", "scripts", "check_prereqs.sh")
     cache = os.path.join(tmp, "cache")
-    fakes = {m: fake_python(tmp, m) for m in (9, 10, 13, 15)}
+    # forward slashes: recipe strings (%q-quoted) stay identical on every OS
+    fscache = cache.replace(os.sep, "/")
+    fakes = {m: fake_python(tmp, m).replace(os.sep, "/") for m in (9, 10, 13, 15)}
     venv = os.path.join(cache, "media-sensitive", "venv")
+    fvenv = fscache + "/media-sensitive/venv"
 
     def doctor(pyver, cands, args=("--json",)):
-        env = {"DOCTOR_PYVER": pyver, "DOCTOR_PY_CANDIDATES": " ".join(cands), "XDG_CACHE_HOME": cache,
-               "DOCTOR_PM": "brew", "MEDIA_SENSITIVE_PYTHON": ""}
+        env = {"DOCTOR_PYVER": pyver, "DOCTOR_PY_CANDIDATES": " ".join(cands), "XDG_CACHE_HOME": fscache,
+               "DOCTOR_PM": "brew", "DOCTOR_UNAME": "Linux", "MEDIA_SENSITIVE_PYTHON": ""}
         rc, out, _ = run(script, list(args), env)
         return out
 
@@ -255,7 +290,7 @@ def check_onnx_python(fail, tmp):
     for pyver, cands, py, pin in cases:
         out = doctor(pyver, cands)
         n = notes_of(out)
-        want = "%s -m venv %s && %s/bin/pip install numpy onnxruntime==%s" % (py, venv, venv, pin)
+        want = "%s -m venv %s && %s/bin/pip install numpy onnxruntime==%s" % (py, fvenv, fvenv, pin)
         if want not in n:
             fail("onnx py%s %r: recipe %r missing in notes: %s" % (pyver, cands, want, n))
         if "3.11+: latest" in n:
@@ -282,6 +317,35 @@ def check_onnx_python(fail, tmp):
         fail("onnx --install --all dry-run: venv step missing or something was created: %r" % out[-300:])
 
 
+def check_windows_venv(fail, tmp):
+    """Windows (DOCTOR_UNAME=MINGW*): the onnx venv recipe must use Scripts/, not bin/."""
+    script = os.path.join(ROOT, "plugins", "media-sensitive", "skills", "media-sensitive", "scripts", "check_prereqs.sh")
+    cache = os.path.join(tmp, "wincache")
+    # forward slashes: recipe strings (%q-quoted) stay identical on every OS
+    fscache = cache.replace(os.sep, "/")
+    fakes = {m: fake_python(tmp, m).replace(os.sep, "/") for m in (9, 13)}
+    fvenv = fscache + "/media-sensitive/venv"
+
+    def notes_of(out):
+        return "\n".join(json.loads(out)["notes"])
+
+    env = {"DOCTOR_PYVER": "3.15", "DOCTOR_PY_CANDIDATES": " ".join([fakes[9], fakes[13]]),
+           "XDG_CACHE_HOME": fscache, "DOCTOR_PM": "winget", "MEDIA_SENSITIVE_PYTHON": "",
+           "DOCTOR_UNAME": "MINGW64_NT-10.0-26100"}
+    rc, out, _ = run(script, ["--json"], env)
+    n = notes_of(out)
+    want = "%s -m venv %s && %s/Scripts/pip install numpy onnxruntime==1.32.0" % (fakes[13], fvenv, fvenv)
+    if want not in n:
+        fail("onnx windows: expected a Scripts/ venv recipe, got: %s" % n)
+    if "/bin/pip install" in n or "/bin/python" in n:
+        fail("onnx windows: venv recipe must not use bin/ on Windows: %s" % n)
+    # POSIX control: the same inputs under a Linux uname keep bin/
+    env2 = dict(env, DOCTOR_UNAME="Linux")
+    n2 = notes_of(run(script, ["--json"], env2)[1])
+    if "/bin/pip install" not in n2:
+        fail("onnx posix: venv recipe must still use bin/: %s" % n2)
+
+
 def run_all():
     failures = []
     tmp = tempfile.mkdtemp(prefix="doctor-test-")
@@ -292,6 +356,7 @@ def run_all():
         check_no_python(failures.append, tmp)
         check_real_skills(failures.append, tmp)
         check_onnx_python(failures.append, tmp)
+        check_windows_venv(failures.append, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return failures

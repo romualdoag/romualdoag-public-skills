@@ -372,14 +372,17 @@ def snapshot(base, skip=()):
 
 
 def doctor_test():
-    p = subprocess.run(["bash", os.path.join(SCRIPTS, "check_prereqs.sh"), "--json"], capture_output=True, text=True)
+    # explicit bash path: a bare "bash" lets Windows resolve System32\bash.exe
+    # (the WSL launcher) before PATH, running the doctor under the wrong shell.
+    bash = shutil.which("bash") or "bash"
+    p = subprocess.run([bash, os.path.join(SCRIPTS, "check_prereqs.sh"), "--json"], capture_output=True, text=True)
     try:
         data = json.loads(p.stdout)
         names = {t["name"] for t in data["tools"]}
         check({"ffmpeg", "ffprobe", "libx264", "libx265", "libvmaf", "zscale", "exiftool", "setfile", "swift"} <= names,
               "doctor lists the SPEC 7.1 rows")
     except ValueError:
-        check(False, "doctor --json is not valid JSON")
+        check(False, "doctor --json is not valid JSON: %r" % p.stdout[:200])
 
 
 # ----------------------------------------------------------------- C03: apply / undo
@@ -1801,7 +1804,7 @@ def g2_excludes():
             make(os.path.join(lib, d, "clip.mov"), h264, w=160, h=90, r=10, d=1)
             old(os.path.join(lib, d, "clip.mov"))
         plan = scan([lib], os.path.join(tmp, "plan"))
-        srcs = sorted(it["src"] for it in plan["items"])
+        srcs = sorted(it["src"].replace(os.sep, "/") for it in plan["items"])
         check(srcs == ["ok/clip.mov"], "G2 default excludes skip _sensivel/_duplicados/backup (any case, any depth): got %s" % (srcs,))
         check(plan["settings"].get("include_excluded") is False,
               "G2 plan records include_excluded=false: got %r" % (plan["settings"].get("include_excluded"),))

@@ -3,6 +3,15 @@
 # bash (it is the doctor's interpreter) and git. python3, ffmpeg, exiftool... are left to the
 # doctor's own --install path, which is what the CI exercises.
 set -eu
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    # Windows runner (Git Bash): bash/git come with the image, python + the media
+    # tools are provisioned by tests/ci/windows.sh (portable builds via GITHUB_PATH:
+    # winget installs would not reach this shell's PATH). Nothing to do here.
+    echo "bootstrap: Windows runner has bash/git (see tests/ci/windows.sh)"
+    exit 0
+    ;;
+esac
 if [ "$(uname -s)" = "Darwin" ]; then echo "bootstrap: macOS runner has bash/git"; exit 0; fi
 if command -v apt-get >/dev/null 2>&1; then
   export DEBIAN_FRONTEND=noninteractive

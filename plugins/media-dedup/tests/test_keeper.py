@@ -268,7 +268,7 @@ class EndToEnd(unittest.TestCase):
         if not os.path.exists(master):
             subprocess.run(FF + ["-f", "lavfi", "-i", "mandelbrot=size=640x480:start_scale=2.5",
                                  "-frames:v", "1", master], check=True)
-        p = os.path.join(root or self.lib, rel)
+        p = os.path.join(root or self.lib, *rel.split("/"))
         os.makedirs(os.path.dirname(p), exist_ok=True)
         subprocess.run(FF + ["-i", master, "-vf", "scale=" + size.replace("x", ":")]
                        + (["-q:v", str(q)] if q else []) + [p], check=True)

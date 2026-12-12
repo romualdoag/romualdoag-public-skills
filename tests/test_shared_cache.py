@@ -212,14 +212,16 @@ def t_unit_skip(fail, tmp):
     if ml.unit_skip_reason([b], min_age_s=0) is not None:
         fail("min_age 0 disables the freshness gate")
     # pure sparse stub = cloud placeholder (needs a FS that reports holes as 0 blocks:
-    # tmpfs works; some copy-on-write datasets always report 1 - then skip gracefully)
+    # tmpfs works; some copy-on-write datasets always report 1 - then skip gracefully.
+    # Windows has no st_blocks at all: the sparse half of this test is skipped there.
     stub_dir = tmp
-    for cand in ("/tmp", "/dev/shm"):
+    sparse_cands = [tempfile.gettempdir()] if os.name == "nt" else ["/tmp", "/dev/shm"]
+    for cand in sparse_cands:
         try:
             probe = os.path.join(cand, "x03blocks%d" % os.getpid())
             open(probe, "wb").close()
             os.truncate(probe, 5_000_000)
-            zero = os.stat(probe).st_blocks == 0
+            zero = getattr(os.stat(probe), "st_blocks", 1) == 0
             os.unlink(probe)
             if zero:
                 stub_dir = tempfile.mkdtemp(prefix="x03stub-", dir=cand)
@@ -229,7 +231,7 @@ def t_unit_skip(fail, tmp):
     s = os.path.join(stub_dir, "stub.mov")
     with open(s, "wb") as fh:
         fh.truncate(5_000_000)
-    if os.stat(s).st_blocks == 0:
+    if getattr(os.stat(s), "st_blocks", 1) == 0:
         if not ml.is_placeholder(s):
             fail("sparse stub must count as a cloud placeholder")
         r = ml.unit_skip_reason([a, s], min_age_s=0)
@@ -294,6 +296,12 @@ def t_change_during_read(fail, tmp):
 
 
 def t_same_size_same_mtime(fail, tmp):
+    if os.name == "nt":
+        # Windows st_ctime is the birth time, not the change time: a same-size edit
+        # with a restored mtime leaves the whole guard tuple unchanged, so the
+        # ctime/inode guard cannot fire there. Skipped (POSIX-only behaviour).
+        print("skip same-size same-mtime test (Windows st_ctime is birthtime)")
+        return
     p = os.path.join(tmp, "same.bin")
     _w(p, b"A" * 100)
     _old(p)
@@ -371,6 +379,38 @@ def t_parallel_scans(fail, tmp):
         fail("two scans sharing one cache file must not fail: %r" % (errs,))
 
 
+def t_huge_stat(fail, tmp):
+    # Windows NTFS file ids use the full unsigned 64 bits: the stat tuple must
+    # fit the SQLite INTEGER range or every cache write crashes (OverflowError).
+    import unittest.mock as mock
+    p = os.path.join(tmp, "huge.bin")
+    _w(p)
+    _old(p)
+    real = os.stat(p)
+
+    class Huge:
+        st_size = real.st_size
+        st_mtime = real.st_mtime
+        st_mtime_ns = real.st_mtime_ns
+        st_ctime_ns = getattr(real, "st_ctime_ns", 0)
+        st_ino = 1 << 70
+        st_dev = 1 << 70
+
+    tup = ml.SharedCache._stat_tuple(Huge())
+    if any(v > (1 << 63) - 1 for v in tup):
+        fail("stat tuple exceeds SQLite INTEGER: %r" % (tup,))
+    c = ml.SharedCache(os.path.join(tmp, "c.sqlite3"))
+    with mock.patch.object(os, "stat", return_value=Huge()):
+        try:
+            ok = c.put(p, "k", "v")
+        except OverflowError as exc:
+            fail("cache put with huge file ids raised OverflowError: %s" % exc)
+            ok = None
+        if ok is not True or c.get(p, "k") != "v":
+            fail("cache must round-trip files with huge file ids")
+    c.close()
+
+
 def t_degrade_no_crash(fail, tmp):
     c = ml.SharedCache(tmp)  # a directory, not a file: unusable
     if not c.degraded:
@@ -383,7 +423,9 @@ def t_degrade_no_crash(fail, tmp):
     c.close()  # must not raise
     if c.prune([tmp]) != 0:
         fail("prune on a degraded cache must be a no-op")
-    c2 = ml.SharedCache(os.path.join("/proc", "no-such-dir-x03", "c.sqlite3"))
+    blocker = os.path.join(tmp, "not-a-dir")
+    _w(blocker)  # a regular file: building a cache dir under it fails on every OS
+    c2 = ml.SharedCache(os.path.join(blocker, "c.sqlite3"))
     if not c2.degraded:
         fail("an unwritable cache dir must degrade, not crash")
     c2.close()
@@ -483,6 +525,7 @@ def run_all():
         t_exiftool_cached(fail, tmp)
         t_unit_skip(fail, tmp)
         t_default_path(fail, tmp)
+        t_huge_stat(fail, tmp)
         t_change_during_read(fail, tmp)
         t_same_size_same_mtime(fail, tmp)
         t_young_never_stored(fail, tmp)

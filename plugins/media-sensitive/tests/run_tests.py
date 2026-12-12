@@ -397,7 +397,8 @@ def run(work):
     open(blob, "wb").write(b"tiny fake model" * 10)
     good = hashlib.sha256(open(blob, "rb").read()).hexdigest()
     size = os.path.getsize(blob)
-    uri = "file://" + blob
+    from pathlib import Path
+    uri = Path(blob).as_uri()  # file:///C:/... on Windows (a bare "file://" + backslashes is no URI)
 
     def manifest(sha, status="ready", sz=size, urls=None):
         return write_json(os.path.join(work, "m.json"), {"models": [{
@@ -834,13 +835,17 @@ def tie_break_tests(work):
     check("tie-break: whitespace-only provider is refused",
           r.returncode != 0 and "needs --tie-break-provider" in (r.stderr + r.stdout))
     link = os.path.join(work, "tb_link")
-    if not os.path.lexists(link):
-        os.symlink(lib, link)
-    r = scan([lib], os.path.join(work, "tb_out_link"), mock,
-             ["--min-age", "0", "--export-review", os.path.join(link, "inner"),
-              "--tie-break-provider", "host-model"])
-    check("tie-break: symlinked export inside a root is refused",
-          r.returncode != 0 and "OUTSIDE" in (r.stderr + r.stdout))
+    try:
+        if not os.path.lexists(link):
+            os.symlink(lib, link)
+    except OSError:
+        print("skip tie-break symlinked export test (cannot create symlinks here)")
+    else:
+        r = scan([lib], os.path.join(work, "tb_out_link"), mock,
+                 ["--min-age", "0", "--export-review", os.path.join(link, "inner"),
+                  "--tie-break-provider", "host-model"])
+        check("tie-break: symlinked export inside a root is refused",
+              r.returncode != 0 and "OUTSIDE" in (r.stderr + r.stdout))
 
     exp_odd = os.path.join(work, "tb_export_odd")
     r = scan([lib], os.path.join(work, "tb_out_odd"), mock,
@@ -1010,15 +1015,19 @@ def tie_break_tests(work):
     # M3: a symlinked frames/ refuses BEFORE anything is recorded
     m3 = os.path.join(work, "tb_m3")
     os.makedirs(os.path.join(m3, "real"), exist_ok=True)
-    os.symlink(os.path.join(m3, "real"), os.path.join(m3, "frames"))
-    tb_marker(m3)
-    qm3 = write_json(os.path.join(m3, "review_queue.json"),
-                     {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"id": "u1"}]})
-    r = sh([sys.executable, "-I", MERGE, qm3, vg, "--delete-export"])
-    check("tie-break: --delete-export refuses a symlinked frames dir (nothing recorded)",
-          r.returncode == 2 and "Traceback" not in r.stderr
-          and not os.path.isfile(os.path.join(m3, "tie_break_suggestions.json"))
-          and os.path.isfile(qm3), r.stderr[-200:])
+    try:
+        os.symlink(os.path.join(m3, "real"), os.path.join(m3, "frames"))
+    except OSError:
+        print("skip tie-break symlinked frames test (cannot create symlinks here)")
+    else:
+        tb_marker(m3)
+        qm3 = write_json(os.path.join(m3, "review_queue.json"),
+                         {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"id": "u1"}]})
+        r = sh([sys.executable, "-I", MERGE, qm3, vg, "--delete-export"])
+        check("tie-break: --delete-export refuses a symlinked frames dir (nothing recorded)",
+              r.returncode == 2 and "Traceback" not in r.stderr
+              and not os.path.isfile(os.path.join(m3, "tie_break_suggestions.json"))
+              and os.path.isfile(qm3), r.stderr[-200:])
     # unknown files in frames/ are preserved; only tool-named frames are removed
     hp = os.path.join(work, "tb_hp")
     os.makedirs(os.path.join(hp, "frames"), exist_ok=True)
@@ -1043,17 +1052,17 @@ def sha_of(path):
 
 
 def snap(root):
-    """{relative path: sha256} of every file under root."""
+    """{relative path (forward slashes): sha256} of every file under root."""
     out = {}
     for d, _, files in os.walk(root):
         for n in files:
             p = os.path.join(d, n)
-            out[os.path.relpath(p, root)] = sha_of(p)
+            out[os.path.relpath(p, root).replace(os.sep, "/")] = sha_of(p)
     return out
 
 
 def put(root, rel, data):
-    p = os.path.join(root, rel)
+    p = os.path.join(root, *rel.split("/"))  # canonical separators (a bare join keeps mixed `a/b` on Windows)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p, "wb") as fh:
         fh.write(data)
@@ -1062,9 +1071,9 @@ def put(root, rel, data):
 
 
 def frec(root, rel, role):
-    p = os.path.join(root, rel)
+    p = os.path.join(root, *rel.split("/"))  # canonical separators (a bare join keeps mixed `a/b` on Windows)
     st = os.stat(p)
-    return {"path": p, "rel": rel, "role": role, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+    return {"path": p, "rel": os.path.relpath(p, root), "role": role, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
             "sha256": sha_of(p)}
 
 
@@ -1338,7 +1347,7 @@ def date_tests(work):
           by["nodate.jpg"]["capture_date"] is None and by["nodate.jpg"]["date_source"] is None)
     r = sh([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), os.path.join(out, "plan.json"),
             "--disposition", "move", "--dest", dest, "--apply"])
-    got = {os.path.relpath(os.path.join(dd, f), dest) for dd, _, fs in os.walk(dest) for f in fs}
+    got = {os.path.relpath(os.path.join(dd, f), dest).replace(os.sep, "/") for dd, _, fs in os.walk(dest) for f in fs}
     want = {"_sensivel/2020/exif_only.jpg", "_sensivel/2022/sidecar_wins.jpg", "_sensivel/2022/sidecar_wins.xmp",
             "_sensivel/2021/IMG_20210501_123456.jpg", "_sensivel/sem-data/nodate.jpg"}
     check("date: move files units under YYYY/ (sem-data/ when unknown)", r.returncode == 0 and want <= got,
@@ -1626,7 +1635,12 @@ def placeholder_noread_tests(work):
     broken shim cannot fake the pass). Fails on the previous scan.py (placeholders
     went into `paths`). The placeholder needs a filesystem that reports st_blocks
     == 0 for sparse files; when none is found the placeholder assertions are
-    skipped as environmental (like O06 L8)."""
+    skipped as environmental (like O06 L8). The logging shim is a POSIX shell
+    script intercepted via PATH: on Windows executables need an extension, so the
+    whole no-read test is skipped there with a reason."""
+    if os.name == "nt":
+        print("skip P1/P3 no-read test (PATH shell-shim interception is POSIX-only)")
+        return
     if not shutil.which("exiftool"):
         check("P1: exiftool present for the no-read test", False, "exiftool not found")
         return

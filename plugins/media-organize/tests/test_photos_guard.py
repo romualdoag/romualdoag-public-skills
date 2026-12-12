@@ -48,8 +48,11 @@ def fixture(tmp):
         with open(p, "wb") as fh:
             fh.write(data)
     os.makedirs(os.path.join(tmp, "lib", "Y.PhotosLibrary"), exist_ok=True)
-    os.symlink(os.path.dirname(a), os.path.join(tmp, "link"))
-    return a, b
+    try:
+        os.symlink(os.path.dirname(a), os.path.join(tmp, "link"))
+    except OSError:
+        return a, b, False  # no symlink privilege (Windows without dev mode): symlink cases skip
+    return a, b, True
 
 
 def run(script, *args):
@@ -86,7 +89,9 @@ def plan(tmp, ops, dest):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="x01-organize-") as tmp:
-        a, b = fixture(tmp)
+        a, b, have_link = fixture(tmp)
+        if not have_link:
+            print("SKIP symlink cases (cannot create symlinks here)")
         dest = os.path.join(tmp, "dest")
         os.makedirs(dest)
         lib = os.path.join(tmp, "lib")
@@ -97,6 +102,8 @@ def main():
             "destination via symlink into library": (b, os.path.join(tmp, "link", "new.jpg"), dest),
             "plan destination root inside library": (b, os.path.join(dest, "b.jpg"), os.path.join(lib, "X.photoslibrary")),
         }
+        if not have_link:
+            cases = {k: v for k, v in cases.items() if "symlink" not in k}
         for mode in ("copy", "move"):
             for label, (src, dst, root) in cases.items():
                 pj = plan(tmp, [(src, dst)], root)
@@ -107,10 +114,13 @@ def main():
         jd = os.path.join(tmp, "jr")
         os.makedirs(jd)
         j = os.path.join(jd, "journal.jsonl")
-        for label, rec in {
+        undo_cases = {
             "undo copy: dst inside library": {"action": "apply", "mode": "copy", "src": b, "dst": a, "sha256": sha(a), "dest_root": os.path.dirname(a)},
             "undo move: src via symlink into library": {"action": "apply", "mode": "move", "src": os.path.join(tmp, "link", "back.jpg"), "dst": b, "sha256": sha(b)},
-        }.items():
+        }
+        if not have_link:
+            undo_cases = {k: v for k, v in undo_cases.items() if "symlink" not in k}
+        for label, rec in undo_cases.items():
             with open(j, "w") as fh:
                 fh.write(json.dumps(rec) + "\n")
             before = snap(tmp, skip=(j,))
