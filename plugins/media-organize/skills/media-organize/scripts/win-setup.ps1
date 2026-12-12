@@ -90,22 +90,32 @@ if (-not $Py) {
 # Installed GLOBALLY (no --user): the skills run as `py -I scripts\...`, and
 # isolated mode ignores user site-packages, so a --user tzdata would verify
 # here yet stay invisible to scan.py (ModuleNotFoundError in the smoke step).
+# Covered for $Py AND for the `py`-launcher default when they differ: CI has
+# setup-python's `python` (3.12) plus the image's `py` (newest), and the
+# documented user command is `py -I`, so both interpreters need the package.
 if (-not $fail) {
     $probe = "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')"
-    $null = Invoke-Native { & $Py -I -c $probe }
-    $tzOk = ($script:LASTNATIVE -eq 0)
-    if (-not $tzOk -and -not $VerifyOnly) {
-        Say "installing tzdata (no --user: py -I ignores user site-packages)..."
-        $null = Invoke-Native { & $Py -m pip install --disable-pip-version-check tzdata }
-        if ($script:LASTNATIVE -ne 0) {
-            Say "global pip install refused; trying --user (needs a writable global site for py -I)..."
-            $null = Invoke-Native { & $Py -m pip install --disable-pip-version-check --user tzdata }
+    $interps = @($Py)
+    $pyCmd = Get-Command "py" -ErrorAction SilentlyContinue
+    if ($pyCmd) {
+        $pyExe = (Invoke-Native { & py -c "import sys; print(sys.executable)" } | Select-Object -First 1)
+        if ($script:LASTNATIVE -eq 0 -and $pyExe) {
+            $pyExe = ([string]$pyExe).Trim()
+            if ($pyExe -and $pyExe -ine $Py) { $interps += $pyExe }
         }
-        $null = Invoke-Native { & $Py -I -c $probe }
-        $tzOk = ($script:LASTNATIVE -eq 0)
     }
-    if ($tzOk) { Say "tzdata ok: zoneinfo America/Sao_Paulo resolves" }
-    else { Fail "tzdata missing (run without -VerifyOnly so it is pip-installed globally, or: py -m pip install tzdata)" }
+    foreach ($interp in $interps) {
+        $null = Invoke-Native { & $interp -I -c $probe }
+        $tzOk = ($script:LASTNATIVE -eq 0)
+        if (-not $tzOk -and -not $VerifyOnly) {
+            Say "installing tzdata for $interp (no --user: py -I ignores user site-packages)..."
+            $null = Invoke-Native { & $interp -m pip install --disable-pip-version-check tzdata }
+            $null = Invoke-Native { & $interp -I -c $probe }
+            $tzOk = ($script:LASTNATIVE -eq 0)
+        }
+        if ($tzOk) { Say "tzdata ok ($interp): zoneinfo America/Sao_Paulo resolves" }
+        else { Fail "tzdata missing for $interp (run without -VerifyOnly, or: $interp -m pip install tzdata)" }
+    }
 }
 
 function Find-Curl {
