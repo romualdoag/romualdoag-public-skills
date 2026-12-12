@@ -45,7 +45,11 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    other compatible interpreters and prints `<py> -m venv <cache>/media-sensitive/venv && <venv>/bin/pip
    install numpy onnxruntime==<pin>`; `--install --yes --all` runs it (after the user agreed). The
    scan then uses that venv automatically, or the interpreter in `MEDIA_SENSITIVE_PYTHON`.
-2. **Models** - `python3 scripts/fetch_models.py` shows sizes and licences (NudeNet is AGPL-3.0 /
+   Native Windows without Git Bash/WSL: skip the doctor (it needs bash) and follow
+   `QUICKSTART-WINDOWS.md` instead — one `win-setup.ps1` run installs the same
+   numpy/onnxruntime pins (no admin), then `win-setup.ps1 -VerifyOnly` is the check.
+2. **Models** - `python3 scripts/fetch_models.py` (`py -I scripts\fetch_models.py` on native
+   Windows, no bash needed: stdlib only) shows sizes and licences (NudeNet is AGPL-3.0 /
    unclear upstream) and asks before downloading into the user cache, verifying SHA-256. Use
    `--yes` only after the user agreed; `--offline` never uses the network.
 3. **Scan** - `python3 scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:

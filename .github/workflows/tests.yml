@@ -81,8 +81,9 @@ jobs:
     name: windows-native (pwsh only, no bash)
     runs-on: windows-latest
     # The whole job runs under pwsh: no `shell: bash` step anywhere. It proves
-    # the documented native path (QUICKSTART-WINDOWS.md: python.org `py` +
-    # portable exiftool/ffmpeg, no Git Bash/WSL/admin) works end to end.
+    # the documented native paths (the QUICKSTART-WINDOWS.md files: python.org
+    # `py` + portable exiftool/ffmpeg, `py -I` scans, no Git Bash/WSL/admin)
+    # work end to end.
     timeout-minutes: 60
     defaults:
       run:
@@ -129,3 +130,38 @@ jobs:
           $full = Get-Content (Join-Path $env:RUNNER_TEMP "win-native-full-dir.txt")
           $env:PATH = "$full;" + $env:PATH
           py -I plugins/media-organize/tests/run_tests.py
+      - name: Cache sensitive models (hash-pinned, ~100 MB once)
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ${{ runner.temp }}/win-native-cache
+          key: win-native-sensitive-models-v1-${{ hashFiles('plugins/media-sensitive/skills/media-sensitive/scripts/models.json') }}
+      - name: Sensitive setup (py deps + hash-verified models, no bash)
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/win-native-cache
+        run: |
+          powershell -NoProfile -ExecutionPolicy Bypass -File plugins/media-sensitive/skills/media-sensitive/scripts/win-setup.ps1 -WithModels
+          if ($LASTEXITCODE -ne 0) { throw "sensitive win-setup -WithModels failed" }
+          powershell -NoProfile -ExecutionPolicy Bypass -File plugins/media-sensitive/skills/media-sensitive/scripts/win-setup.ps1 -VerifyOnly
+          if ($LASTEXITCODE -ne 0) { throw "sensitive win-setup -VerifyOnly failed" }
+      - name: Sensitive real-model suite + scan smoke (native, no bash)
+        env:
+          XDG_CACHE_HOME: ${{ runner.temp }}/win-native-cache
+        run: |
+          $ErrorActionPreference = "Stop"
+          $full = Get-Content (Join-Path $env:RUNNER_TEMP "win-native-full-dir.txt")
+          $env:PATH = "$full;" + $env:PATH
+          py -I plugins/media-sensitive/tests/test_real_models.py
+          if ($LASTEXITCODE -ne 0) { throw "test_real_models failed" }
+          py -I plugins/media-sensitive/tests/run_tests.py
+          if ($LASTEXITCODE -ne 0) { throw "media-sensitive mock suite failed" }
+          $w = Join-Path $env:RUNNER_TEMP "win-sensitive-smoke"
+          if (Test-Path $w) { Remove-Item -Recurse -Force $w }
+          New-Item -ItemType Directory -Force -Path "$w\\src", "$w\\plan" | Out-Null
+          ffmpeg -nostdin -hide_banner -v error -y -f lavfi -i color=gray:size=320x240 -frames:v 1 "$w\\src\\plain.jpg"
+          if ($LASTEXITCODE -ne 0) { throw "smoke fixture: ffmpeg failed" }
+          py -I plugins/media-sensitive/skills/media-sensitive/scripts/scan.py "$w\\src" --out "$w\\plan" --min-age 0 --cache ""
+          if ($LASTEXITCODE -ne 0) { throw "smoke: sensitive scan.py failed" }
+          $plan = Get-Content "$w\\plan\\plan.json" -Raw | ConvertFrom-Json
+          if ($plan.summary.units -lt 1) { throw "smoke: expected >= 1 scanned unit" }
+          if ($plan.summary.sensitive -ne 0) { throw ("smoke: benign fixture must never be sensitive, got: " + ($plan.summary | ConvertTo-Json -Compress)) }
+          Write-Host ("sensitive smoke ok: units=" + $plan.summary.units + " sensitive=0")

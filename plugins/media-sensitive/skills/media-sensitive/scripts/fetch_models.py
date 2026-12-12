@@ -13,7 +13,9 @@ Usage:
   --list             show the manifest and the cache state
   --allow-unpinned   also accept entries without a published SHA-256 (prints a warning)
   --models-dir DIR   default: $XDG_CACHE_HOME/media-sensitive/models, or
-                     ~/Library/Caches/media-sensitive/models on macOS, or ~/.cache/... elsewhere
+                     ~/Library/Caches/media-sensitive/models on macOS,
+                     %LOCALAPPDATA%/media-sensitive/models on native Windows,
+                     or ~/.cache/... elsewhere (100% stdlib: runs on `py` with no bash/WSL)
 
 Weights are never stored in the repo. A file whose SHA-256 differs from the pin is deleted and
 refused. Entries with status "planned" are not downloadable yet.
@@ -38,6 +40,11 @@ def default_models_dir():
         base = xdg
     elif sys.platform == "darwin":
         base = os.path.join(os.path.expanduser("~"), "Library", "Caches")
+    elif sys.platform == "win32":
+        # Native Windows (no bash/WSL): the per-user cache root is %LOCALAPPDATA%,
+        # not ~/.cache (which has no meaning there). $XDG_CACHE_HOME still wins
+        # when set (CI redirects the cache with it).
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     else:
         base = os.path.join(os.path.expanduser("~"), ".cache")
     return os.path.join(base, "media-sensitive", "models")

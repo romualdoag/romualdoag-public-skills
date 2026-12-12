@@ -28,6 +28,7 @@ sys.path.insert(0, os.path.join(ROOT, "plugins", "media-sensitive", "skills",
                                 "media-sensitive", "scripts"))
 import medialib as ml  # noqa: E402
 import scan as sens_scan  # noqa: E402
+import fetch_models as sens_fm  # noqa: E402
 
 
 def _w(path, data=b"x" * 200):
@@ -137,6 +138,35 @@ def t_venv_python_path(fail, tmp):
         fail("venv python on POSIX must stay venv/bin/python, got %r" % (got,))
 
 
+def t_fetch_models_dir(fail, tmp):
+    """fetch_models default dir: %LOCALAPPDATA% on native Windows (no ~/.cache
+    there); $XDG_CACHE_HOME still wins when set (CI redirects with it);
+    POSIX behaviour unchanged."""
+    prev_xdg = os.environ.get("XDG_CACHE_HOME")
+    try:
+        os.environ.pop("XDG_CACHE_HOME", None)
+        fake_local = os.path.join(tmp, "LocalApp")
+        with mock.patch.object(sys, "platform", "win32"):
+            with mock.patch.dict(os.environ, {"LOCALAPPDATA": fake_local}):
+                got = sens_fm.default_models_dir()
+        if got != os.path.join(fake_local, "media-sensitive", "models"):
+            fail("fetch_models dir on win32 must be %%LOCALAPPDATA%%/media-sensitive/models, got %r" % (got,))
+        with mock.patch.object(sys, "platform", "win32"):
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME": os.path.join(tmp, "xdg2")}):
+                got = sens_fm.default_models_dir()
+        if got != os.path.join(tmp, "xdg2", "media-sensitive", "models"):
+            fail("XDG_CACHE_HOME must win over LOCALAPPDATA on win32, got %r" % (got,))
+        with mock.patch.object(sys, "platform", "linux"):
+            got = sens_fm.default_models_dir()
+        if got != os.path.join(os.path.expanduser("~"), ".cache", "media-sensitive", "models"):
+            fail("fetch_models dir on POSIX must stay ~/.cache-based, got %r" % (got,))
+    finally:
+        if prev_xdg is None:
+            os.environ.pop("XDG_CACHE_HOME", None)
+        else:
+            os.environ["XDG_CACHE_HOME"] = prev_xdg
+
+
 def run_all():
     """Run every check; return a list of failure messages (like test_doctor)."""
     failures = []
@@ -152,6 +182,7 @@ def run_all():
         t_icloud_pairs(fail, tmp)
         t_separators(fail, tmp)
         t_venv_python_path(fail, tmp)
+        t_fetch_models_dir(fail, tmp)
     finally:
         if prev_xdg is None:
             del os.environ["XDG_CACHE_HOME"]
