@@ -59,7 +59,10 @@ def run(script, args, env_extra=None, path=None, stdin=""):
     if path is not None:
         env["PATH"] = path
     env.update(env_extra or {})
-    p = subprocess.run([BASH, script] + args, env=env, input=stdin, capture_output=True, text=True, timeout=120)
+    # Git Bash dirname() chokes on C:\-style argv[0]: the fixture script would
+    # then miss its requirements.tsv. Forward slashes are valid on every OS.
+    script_fwd = script.replace(os.sep, "/")
+    p = subprocess.run([BASH, script_fwd] + args, env=env, input=stdin, capture_output=True, text=True, timeout=120)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -242,12 +245,15 @@ def check_onnx_python(fail, tmp):
     """onnxruntime row: per-version wheel rule, compatible interpreters, venv recipe (all simulated)."""
     script = os.path.join(ROOT, "plugins", "media-sensitive", "skills", "media-sensitive", "scripts", "check_prereqs.sh")
     cache = os.path.join(tmp, "cache")
-    fakes = {m: fake_python(tmp, m) for m in (9, 10, 13, 15)}
+    # forward slashes: recipe strings (%q-quoted) stay identical on every OS
+    fscache = cache.replace(os.sep, "/")
+    fakes = {m: fake_python(tmp, m).replace(os.sep, "/") for m in (9, 10, 13, 15)}
     venv = os.path.join(cache, "media-sensitive", "venv")
+    fvenv = fscache + "/media-sensitive/venv"
 
     def doctor(pyver, cands, args=("--json",)):
-        env = {"DOCTOR_PYVER": pyver, "DOCTOR_PY_CANDIDATES": " ".join(cands), "XDG_CACHE_HOME": cache,
-               "DOCTOR_PM": "brew", "MEDIA_SENSITIVE_PYTHON": ""}
+        env = {"DOCTOR_PYVER": pyver, "DOCTOR_PY_CANDIDATES": " ".join(cands), "XDG_CACHE_HOME": fscache,
+               "DOCTOR_PM": "brew", "DOCTOR_UNAME": "Linux", "MEDIA_SENSITIVE_PYTHON": ""}
         rc, out, _ = run(script, list(args), env)
         return out
 
@@ -265,7 +271,7 @@ def check_onnx_python(fail, tmp):
     for pyver, cands, py, pin in cases:
         out = doctor(pyver, cands)
         n = notes_of(out)
-        want = "%s -m venv %s && %s/bin/pip install numpy onnxruntime==%s" % (py, venv, venv, pin)
+        want = "%s -m venv %s && %s/bin/pip install numpy onnxruntime==%s" % (py, fvenv, fvenv, pin)
         if want not in n:
             fail("onnx py%s %r: recipe %r missing in notes: %s" % (pyver, cands, want, n))
         if "3.11+: latest" in n:

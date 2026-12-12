@@ -31,16 +31,16 @@ AGENTS = {
 
 
 def skill_files(base):
-    """Relative paths of every SKILL.md below base (sorted)."""
+    """Relative paths of every SKILL.md below base (sorted, '/' separators)."""
     out = []
     for dp, _dn, fn in os.walk(base):
         if "SKILL.md" in fn:
-            out.append(os.path.relpath(os.path.join(dp, "SKILL.md"), base))
+            out.append(os.path.relpath(os.path.join(dp, "SKILL.md"), base).replace(os.sep, "/"))
     return sorted(out)
 
 
 def expected(folder):
-    return sorted(os.path.join(folder, s, "SKILL.md") for s in SKILLS)
+    return sorted(os.path.join(folder, s, "SKILL.md").replace(os.sep, "/") for s in SKILLS)
 
 
 def all_entries(base):
@@ -112,7 +112,7 @@ def run_all():
             d = os.path.join(e.tmp, "custom")
             rc, out, err = e.run("--agent", agent, "--dir", d)
             check(rc == 0, "--agent %s --dir exit %s: %s" % (agent, rc, err))
-            check(skill_files(d) == sorted(os.path.join(s, "SKILL.md") for s in SKILLS),
+            check(skill_files(d) == sorted("%s/SKILL.md" % s for s in SKILLS),
                   "--agent %s --dir: wrong content in --dir: %s" % (agent, skill_files(d)))
             check(not os.listdir(e.home), "--agent %s --dir also wrote into HOME: %s"
                   % (agent, os.listdir(e.home)))

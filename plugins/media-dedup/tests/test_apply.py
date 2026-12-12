@@ -102,7 +102,7 @@ class ApplyTests(unittest.TestCase):
         kn, dn = os.path.basename(keeper), os.path.basename(dup)
         before = tree(self.tmp)
         keeper_before = before[os.path.join("lib", kn)]
-        related_before = before["lib/b.jpg"]
+        related_before = before[os.path.join("lib", "b.jpg")]
         res = run("apply.py", self.plan_path, "--apply")
         self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
         for n in (dn, "a_small.jpg", "a_small.jpg.xmp", "a_small.mov"):
@@ -221,11 +221,20 @@ class ApplyTests(unittest.TestCase):
         self.assertFalse(os.path.exists(lib))
         # a plan whose files live inside a Photos library is refused too
         with open(self.plan_path) as f:
-            txt = f.read()
+            plan = json.load(f)
+        new_root = os.path.join(self.tmp, "Y.photoslibrary", "originals")
+        def _rewrite(o):
+            if isinstance(o, str):
+                return o.replace(self.root, new_root)
+            if isinstance(o, list):
+                return [_rewrite(x) for x in o]
+            if isinstance(o, dict):
+                return {k: _rewrite(v) for k, v in o.items()}
+            return o
         bad = os.path.join(self.tmp, "bad")
         os.makedirs(bad)
         with open(os.path.join(bad, "plan.json"), "w") as f:
-            f.write(txt.replace(self.root, os.path.join(self.tmp, "Y.photoslibrary", "originals")))
+            json.dump(_rewrite(plan), f)
         res = run("apply.py", os.path.join(bad, "plan.json"), "--apply")
         self.assertEqual(res.returncode, 1, res.stdout + res.stderr)
         self.assertIn("REFUSED", res.stderr)

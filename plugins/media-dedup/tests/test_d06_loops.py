@@ -141,10 +141,10 @@ class WalkHardening(Tmp):
         cwd = os.getcwd()
         os.chdir(os.path.join(self.tmp, "lib"))
         try:
-            files, _ = scan.walk(["."], 0, exclude=["./_q"])
+            files, _ = scan.walk(["."], 0, exclude=[os.path.join(".", "_q")])
         finally:
             os.chdir(cwd)
-        self.assertEqual([f[1] for f in files], ["./keep.jpg"])
+        self.assertEqual([f[1] for f in files], [os.path.join(".", "keep.jpg")])
 
     def test_quarantine_subtree_is_pruned_not_listed(self):
         # Advisor F1: dirs[:] never pruned the excluded tree, so every file under
@@ -212,7 +212,7 @@ class ScanArgs(Tmp):
         a = scan.parse_args(["/r", "--out", "/o", "--min-size", "1024",
                              "--quarantine", "/q"])
         self.assertEqual(a["min_size"], 1024)
-        self.assertEqual(a["quarantine"], "/q")
+        self.assertEqual(a["quarantine"], os.path.abspath("/q"))
 
     def test_negative_min_size_becomes_zero(self):
         a = scan.parse_args(["/r", "--out", "/o", "--min-size", "-5"])

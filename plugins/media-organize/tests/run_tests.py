@@ -239,12 +239,14 @@ def dryrun_default_tests(w):
     want = {"A.jpg": "2020/2020-01-02_100000.jpg", "B.jpg": "2020/2020-01-02_100005.jpg"}
     # bare apply prints the plan but writes nothing: no files, no journal, no mapping
     p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json", "--mode", "copy"])
+    out = p.stdout.replace(os.sep, "/")  # apply prints native paths; want uses '/'
+    libf, destf = lib.replace(os.sep, "/"), dest.replace(os.sep, "/")
     r["G3 bare apply changes nothing (dry-run default)"] = (
         (not os.path.exists(dest) or tree(dest) == [])
         and not os.path.exists(f"{w}/g3plan/journal.jsonl")
         and not os.path.exists(f"{w}/g3plan/mapping.csv")
-        and "dry run; add --apply" in p.stdout
-        and all(f"[dry-run] copy {lib}/{s} -> {dest}/{d}" in p.stdout for s, d in want.items()))
+        and "dry run; add --apply" in out
+        and all(f"[dry-run] copy {libf}/{s} -> {destf}/{d}" in out for s, d in want.items()))
     # explicit --dry-run is the same default
     p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json", "--dry-run"])
     r["G3 explicit --dry-run writes nothing"] = (
@@ -1442,8 +1444,9 @@ def grouping_tests(w):
     r["O15 ambiguous names -> all separate"] = all(
         unit_of(f"l/{n}") == [f"l/{n}"] for n in ("IMG_9400.JPG", "IMG_9401.JPG", "IMG_9402.MOV"))
     r["O15 max 1 still + 1 video per unit"] = all(len(u) <= 2 for u in lu)
-    srcs = [os.path.relpath(o["src"], lib) for o in plan["operations"]] + list(ign)
-    r["O06 every scanned file planned exactly once"] = sorted(srcs) == before
+    srcs = [_rel(o["src"], lib) for o in plan["operations"]] + list(ign)
+    r["O06 every scanned file planned exactly once"] = (
+        sorted(srcs) == sorted(p.replace(os.sep, "/") for p in before))
 
     sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/gplan/plan.json", "--mode", "move", "--apply"])
     moved = not os.path.exists(f"{lib}/t/IMG_6000.mp4.supplemental-metadata.json")

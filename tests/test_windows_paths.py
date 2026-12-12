@@ -4,8 +4,9 @@
 The user's library lives at `C:\\Users\\...\\Pictures\\Takeout` and
 `C:\\Users\\...\\Pictures\\iCloud Photos\\Photos`. These tests pin that the
 shared code handles that layout: directory names with spaces, mixed path
-separators (backslash vs `/`), nested Takeout albums with `.json` sidecars,
-and flat iCloud Photos folders with same-stem HEIC+MOV pairs.
+separators (backslash vs `/`), nested Takeout albums (locale folder
+`Google Fotos`, `Photos from <year>`) with `.supplemental-metadata.json`
+sidecars, and flat iCloud Photos folders with same-stem HEIC+MOV pairs.
 
 SYNTHETIC fixtures only, in a temp dir. Only the directory LAYOUT is mimicked;
 no tools are needed and nothing here touches real content (format, never data).
@@ -42,12 +43,13 @@ def _old(path, minutes=60):
 
 def _roots(tmp):
     """The two real-world root layouts (synthetic): Takeout albums + iCloud Photos."""
-    takeout = os.path.join(tmp, "Takeout", "Google Photos", "Photos from 2023")
+    takeout = os.path.join(tmp, "Takeout", "Google Fotos", "Photos from 2023")
     photo = os.path.join(takeout, "PXL_20230607_101530.jpg")
     _w(photo)
-    _w(photo + ".json", b'{"photoTakenTime": {"timestamp": "1686126330"}}')
+    _w(photo + ".supplemental-metadata.json",
+       b'{"photoTakenTime": {"timestamp": "1686126330"}}')
     _old(photo)
-    _old(photo + ".json")
+    _old(photo + ".supplemental-metadata.json")
     icloud = os.path.join(tmp, "iCloud Photos", "Photos")
     still = os.path.join(icloud, "IMG_0001.HEIC")
     movie = os.path.join(icloud, "IMG_0001.MOV")
@@ -64,9 +66,9 @@ def t_takeout_layout(fail, tmp):
     for d, _dn, fs in os.walk(os.path.join(tmp, "Takeout")):
         for f in fs:
             found.add(os.path.relpath(os.path.join(d, f), tmp))
-    photo = os.path.join("Takeout", "Google Photos", "Photos from 2023",
+    photo = os.path.join("Takeout", "Google Fotos", "Photos from 2023",
                           "PXL_20230607_101530.jpg")
-    if photo + ".json" not in found or photo not in found:
+    if photo + ".supplemental-metadata.json" not in found or photo not in found:
         fail("takeout layout: photo + .json sidecar must be found through spaces: %r" % (sorted(found),))
     if " " not in photo:
         fail("test setup: fixture must contain a space (iCloud Photos)")
@@ -75,7 +77,7 @@ def t_takeout_layout(fail, tmp):
     h = ml.sha256_cached(c, p)
     if ml.sha256_cached(c, p) != h or c.hits("sha256") != 1:
         fail("takeout layout: cache must hit through a path with spaces")
-    if ml.unit_skip_reason([p, p + ".json"], min_age_s=60) is not None:
+    if ml.unit_skip_reason([p, p + ".supplemental-metadata.json"], min_age_s=60) is not None:
         fail("takeout layout: an aged photo + sidecar unit must not wait")
     c.close()
 
