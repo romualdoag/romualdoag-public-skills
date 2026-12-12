@@ -276,8 +276,9 @@ def run_all():
             print("SKIP --link checks (no symlink privilege here)")
         if not can_symlink:
             return failures
-        e.run("--dir", lk, "--link")
-        check(all(os.path.islink(os.path.join(lk, s)) for s in SKILLS), "--link did not create symlinks")
+        rc, out, err = e.run("--dir", lk, "--link")
+        check(all(os.path.islink(os.path.join(lk, s)) for s in SKILLS),
+              "--link did not create symlinks: rc=%s err=%r out=%r" % (rc, err[-500:], out[-500:]))
         rc, _o, err = e.run("--dir", lk, "--force")
         check(rc == 0 and not any(os.path.islink(os.path.join(lk, s)) for s in SKILLS),
               "--force over symlinks failed")

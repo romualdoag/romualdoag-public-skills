@@ -69,26 +69,31 @@ def run(script, args, env_extra=None, path=None, stdin=""):
 
 
 def tool_dir(tmp, names):
-    """A PATH holding only links to `names` (so python3/rpm/zypper/... are absent)."""
+    """A PATH holding only `names` (so python3/rpm/zypper/... are absent).
+
+    POSIX: symlinks. Windows: `#!/bin/sh` shims (`exec <real tool>`) with the
+    execute bit set from inside MSYS. Symlinks/copies/hardlinks of PE binaries
+    do not execute reliably from a restricted PATH under Git Bash (even
+    `dirname` misbehaves, which blanked HERE and hid the fixture TSV), while
+    shims reuse the mechanism tests/ci/windows.sh proves for python3.
+    """
     d = os.path.join(tmp, "bin")
     os.makedirs(d, exist_ok=True)
     for n in names:
         src = shutil.which(n)
-        if not src:
+        if not src or os.path.exists(os.path.join(d, n)):
             continue
-        # Windows: keep the source extension (bash.exe, not bash). Extensionless
-        # copies/hardlinks do not execute from a restricted PATH under MSYS, so
-        # even `dirname` (used for HERE) breaks and the fixture TSV is missed.
-        dst = os.path.join(d, n + (os.path.splitext(src)[1] if os.name == "nt" else ""))
-        if os.path.exists(dst):
-            continue
-        try:
-            os.symlink(src, dst)
-        except OSError:
-            try:  # no symlink privilege (Windows without dev mode): hardlink, then copy
-                os.link(src, dst)
-            except OSError:
-                shutil.copy2(src, dst)
+        if os.name == "nt":
+            with open(os.path.join(d, n), "w", encoding="utf-8", newline="\n") as fh:
+                fh.write('#!/bin/sh\n')
+                fh.write('exec "%s" "$@"\n' % src.replace(os.sep, "/"))
+        else:
+            os.symlink(src, os.path.join(d, n))
+    if os.name == "nt":
+        # Native chmod only clears the readonly flag: the execute bit Git Bash
+        # checks must come from chmod inside MSYS.
+        subprocess.run([BASH, "-c", 'chmod +x "$1"/*', "_", d.replace(os.sep, "/")],
+                       capture_output=True, timeout=60)
     return d
 
 
