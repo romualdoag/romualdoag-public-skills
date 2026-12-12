@@ -21,6 +21,12 @@ powershell -ExecutionPolicy Bypass -File .\win-setup.ps1
 powershell -ExecutionPolicy Bypass -File .\win-setup.ps1 -VerifyOnly
 ```
 
+O script provisiona **todo** interpretador utilizável: `python` primeiro e o
+alvo do lançador `py` quando for outro binário. Atenção: `py` escolhe o Python
+**mais novo** da máquina — se `py --version` mostrar 3.15+, troque `py` pelo
+3.9–3.14 nos comandos abaixo (`py -3.12`, `python`...), pois 3.15+ não tem
+wheel de onnxruntime.
+
 Instala globalmente (sem `--user`: o skill roda como `py -I`, e o modo
 isolado ignora site-packages de usuário) `numpy` + o `onnxruntime` pinado
 para o seu Python (3.9: 1.19.2; 3.10: 1.23.2; 3.11–3.14: 1.32.0) + `tzdata`

@@ -7,7 +7,8 @@
 .DESCRIPTION
   Checks Python (>= 3.9), installs the pinned numpy + onnxruntime wheels plus
   tzdata (Windows has no system zoneinfo database and the scan resolves
-  --tz through it)
+  --tz through it) into every usable interpreter (`python` plus the
+  `py`-launcher default when they differ)
   globally (no --user: the skill runs as `py -I scripts\...` and isolated
   mode ignores user site-packages, so a --user install would verify here
   yet stay invisible to the scan), verifies ffmpeg/ffprobe/exiftool are on
@@ -97,37 +98,53 @@ if (-not $Py) {
 # tzdata rides along because Windows ships no system zoneinfo database and the
 # scan resolves --tz (e.g. America/Sao_Paulo) through ZoneInfo (same lesson as
 # media-organize's win-setup.ps1).
-$Pin = ""
+# Every usable interpreter is provisioned: `python` first (in CI that is
+# setup-python's pinned 3.12) plus the `py`-launcher default when it is a
+# different binary. `py` picks the NEWEST interpreter on the box, which may be
+# a 3.15+ with no onnxruntime wheel at all: that one is skipped with a note and
+# the user calls the older interpreter explicitly (QUICKSTART-WINDOWS step 1).
+$Interps = @($Py)
+$pyCmd = Get-Command "py" -ErrorAction SilentlyContinue
+if ($pyCmd) {
+    $pyExe = (Invoke-Native { & py -c "import sys; print(sys.executable)" } | Select-Object -First 1)
+    if ($script:LASTNATIVE -eq 0 -and $pyExe) {
+        $pyExe = ([string]$pyExe).Trim()
+        if ($pyExe -and $pyExe -ine $Py) { $Interps += $pyExe }
+    }
+}
+$probe = "import numpy, onnxruntime; print('onnxruntime ' + onnxruntime.__version__)"
+$tzprobe = "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')"
+$haveDeps = $false
 if (-not $fail) {
-    $ver = Invoke-Native { & $Py -c "import sys; print(sys.version.split()[0])" }
-    $Pin = Onnx-Pin (([string]$ver).Trim())
-    if (-not $Pin) {
-        Fail "python $ver has no onnxruntime wheel (supported: 3.9-3.14); install another interpreter first"
-    } else {
-        $probe = "import numpy, onnxruntime; print('onnxruntime ' + onnxruntime.__version__)"
-        $tzprobe = "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')"
-        $got = Invoke-Native { & $Py -I -c $probe }
+    foreach ($interp in $Interps) {
+        $ver = Invoke-Native { & $interp -c "import sys; print(sys.version.split()[0])" }
+        $ver = ([string]$ver).Trim()
+        if ($script:LASTNATIVE -ne 0 -or -not $ver) { Say "skipping $interp (does not run)"; continue }
+        $pin = Onnx-Pin $ver
+        if (-not $pin) { Say "skipping $interp (python $ver has no onnxruntime wheel, supported 3.9-3.14)"; continue }
+        $got = Invoke-Native { & $interp -I -c $probe }
         $depsOk = ($script:LASTNATIVE -eq 0 -and $got)
-        $null = Invoke-Native { & $Py -I -c $tzprobe }
+        $null = Invoke-Native { & $interp -I -c $tzprobe }
         $tzOk = ($script:LASTNATIVE -eq 0)
+        if (-not ($depsOk -and $tzOk) -and -not $VerifyOnly) {
+            Say "installing numpy + onnxruntime==$pin + tzdata for $interp (global: py -I ignores user site-packages)..."
+            $null = Invoke-Native { & $interp -m pip install --disable-pip-version-check "numpy" "onnxruntime==$pin" "tzdata" }
+            if ($script:LASTNATIVE -ne 0) { Say "${interp}: pip install failed (see above)"; continue }
+            $got = Invoke-Native { & $interp -I -c $probe }
+            $depsOk = ($script:LASTNATIVE -eq 0 -and $got)
+            $null = Invoke-Native { & $interp -I -c $tzprobe }
+            $tzOk = ($script:LASTNATIVE -eq 0)
+        }
         if ($depsOk -and $tzOk) {
-            Say ((("py deps ok: " + $got).Trim()) + "; tzdata ok: zoneinfo America/Sao_Paulo resolves")
+            $haveDeps = $true
+            Say ((("py deps ok ($interp): " + $got).Trim()) + "; tzdata ok: zoneinfo America/Sao_Paulo resolves")
         } elseif ($VerifyOnly) {
-            Fail "numpy/onnxruntime/tzdata not importable (run without -VerifyOnly to install numpy + onnxruntime==$Pin + tzdata)"
+            Say "${interp}: numpy/onnxruntime/tzdata not importable"
         } else {
-            Say "installing numpy + onnxruntime==$Pin + tzdata (global: py -I ignores user site-packages)..."
-            $null = Invoke-Native { & $Py -m pip install --disable-pip-version-check "numpy" "onnxruntime==$Pin" "tzdata" }
-            if ($script:LASTNATIVE -ne 0) { Fail "pip install numpy onnxruntime==$Pin tzdata failed" }
-            else {
-                $got = Invoke-Native { & $Py -I -c $probe }
-                $depsOk = ($script:LASTNATIVE -eq 0 -and $got)
-                $null = Invoke-Native { & $Py -I -c $tzprobe }
-                $tzOk = ($script:LASTNATIVE -eq 0)
-                if (-not $depsOk -or -not $tzOk) { Fail "numpy/onnxruntime/tzdata still not importable after install" }
-                else { Say ((("py deps ok: " + $got).Trim()) + "; tzdata ok") }
-            }
+            Say "${interp}: numpy/onnxruntime/tzdata still not importable after install"
         }
     }
+    if (-not $haveDeps) { Fail "no interpreter with numpy/onnxruntime/tzdata (supported: 3.9-3.14; use -VerifyOnly to check, else install one: https://www.python.org/downloads/)" }
 }
 
 # --- 3. ffmpeg/ffprobe/exiftool (the scan decodes and reads metadata with them) ---

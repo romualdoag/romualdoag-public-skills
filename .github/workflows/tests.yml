@@ -150,16 +150,22 @@ jobs:
           $ErrorActionPreference = "Stop"
           $full = Get-Content (Join-Path $env:RUNNER_TEMP "win-native-full-dir.txt")
           $env:PATH = "$full;" + $env:PATH
-          py -I plugins/media-sensitive/tests/test_real_models.py
+          # `python` (setup-python's pinned 3.12), never bare `py`: the launcher
+          # picks the newest interpreter on the box (3.15 here), which has no
+          # onnxruntime wheel. test_real_models skips cleanly without models,
+          # so fail loudly on the skip marker instead of a silent green.
+          $realOut = (python -I plugins/media-sensitive/tests/test_real_models.py) | Out-String
+          Write-Host $realOut
           if ($LASTEXITCODE -ne 0) { throw "test_real_models failed" }
-          py -I plugins/media-sensitive/tests/run_tests.py
+          if ($realOut -match "SKIP real-model checks") { throw "test_real_models skipped: the pinned models were not exercised" }
+          python -I plugins/media-sensitive/tests/run_tests.py
           if ($LASTEXITCODE -ne 0) { throw "media-sensitive mock suite failed" }
           $w = Join-Path $env:RUNNER_TEMP "win-sensitive-smoke"
           if (Test-Path $w) { Remove-Item -Recurse -Force $w }
           New-Item -ItemType Directory -Force -Path "$w\\src", "$w\\plan" | Out-Null
           ffmpeg -nostdin -hide_banner -v error -y -f lavfi -i color=gray:size=320x240 -frames:v 1 "$w\\src\\plain.jpg"
           if ($LASTEXITCODE -ne 0) { throw "smoke fixture: ffmpeg failed" }
-          py -I plugins/media-sensitive/skills/media-sensitive/scripts/scan.py "$w\\src" --out "$w\\plan" --min-age 0 --cache ""
+          python -I plugins/media-sensitive/skills/media-sensitive/scripts/scan.py "$w\\src" --out "$w\\plan" --min-age 0 --cache ""
           if ($LASTEXITCODE -ne 0) { throw "smoke: sensitive scan.py failed" }
           $plan = Get-Content "$w\\plan\\plan.json" -Raw | ConvertFrom-Json
           if ($plan.summary.units -lt 1) { throw "smoke: expected >= 1 scanned unit" }
