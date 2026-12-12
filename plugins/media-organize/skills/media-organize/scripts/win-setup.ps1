@@ -87,17 +87,25 @@ if (-not $Py) {
 }
 
 # --- 2. tzdata (zoneinfo America/Sao_Paulo; Windows ships no tz database) ---
+# Installed GLOBALLY (no --user): the skills run as `py -I scripts\...`, and
+# isolated mode ignores user site-packages, so a --user tzdata would verify
+# here yet stay invisible to scan.py (ModuleNotFoundError in the smoke step).
 if (-not $fail) {
-    $null = Invoke-Native { & $Py -c "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')" }
+    $probe = "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')"
+    $null = Invoke-Native { & $Py -I -c $probe }
     $tzOk = ($script:LASTNATIVE -eq 0)
     if (-not $tzOk -and -not $VerifyOnly) {
-        Say "installing tzdata (pip --user, no admin)..."
-        $null = Invoke-Native { & $Py -m pip install --disable-pip-version-check --user tzdata }
-        $null = Invoke-Native { & $Py -c "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')" }
+        Say "installing tzdata (no --user: py -I ignores user site-packages)..."
+        $null = Invoke-Native { & $Py -m pip install --disable-pip-version-check tzdata }
+        if ($script:LASTNATIVE -ne 0) {
+            Say "global pip install refused; trying --user (needs a writable global site for py -I)..."
+            $null = Invoke-Native { & $Py -m pip install --disable-pip-version-check --user tzdata }
+        }
+        $null = Invoke-Native { & $Py -I -c $probe }
         $tzOk = ($script:LASTNATIVE -eq 0)
     }
     if ($tzOk) { Say "tzdata ok: zoneinfo America/Sao_Paulo resolves" }
-    else { Fail "tzdata missing (run without -VerifyOnly so it is pip-installed, or: py -m pip install --user tzdata)" }
+    else { Fail "tzdata missing (run without -VerifyOnly so it is pip-installed globally, or: py -m pip install tzdata)" }
 }
 
 function Find-Curl {
