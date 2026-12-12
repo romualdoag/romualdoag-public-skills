@@ -44,9 +44,13 @@ SEVEN="$(command -v 7z 2>/dev/null || true)"
 if [ ! -x "$SEVEN" ] && ! command -v 7z >/dev/null 2>&1; then
   say "7z not found ($SEVEN)"; fail=1
 else
-  say "downloading Gyan ffmpeg full build..."
-  curl -sSL --retry 3 --max-time 600 -o "$WORK/ffmpeg.7z" "$FFMPEG_URL" \
-    || { say "ffmpeg download failed"; fail=1; }
+  if [ -f "$WORK/ffmpeg.7z" ]; then
+    say "reusing cached ffmpeg full build (actions/cache)"
+  else
+    say "downloading Gyan ffmpeg full build..."
+    curl -sSL --retry 3 --max-time 600 -o "$WORK/ffmpeg.7z" "$FFMPEG_URL" \
+      || { say "ffmpeg download failed"; fail=1; }
+  fi
   if [ $fail -eq 0 ]; then
     "$SEVEN" x -y -o"$WORK/ff" "$WORK/ffmpeg.7z" >/dev/null || { say "ffmpeg extraction failed"; fail=1; }
     FFBIN="$(echo "$WORK"/ff/ffmpeg-*-full_build/bin)"
@@ -71,9 +75,12 @@ if [ $fail -eq 0 ]; then
   if [ $fail -eq 0 ]; then
     mkdir -p "$WORK/ex" && "$SEVEN" x -y -o"$WORK/ex" "$WORK/exif.zip" >/dev/null \
       || { say "exiftool extraction failed"; fail=1; }
-    EXE="$(echo "$WORK"/ex/exiftool-*/exiftool\(-k\).exe)"
+    EXEDIR="$(echo "$WORK"/ex/exiftool-*)"
+    EXE="$EXEDIR/exiftool(-k).exe"
     if [ ! -f "$EXE" ]; then say "exiftool(-k).exe not found in the zip"; fail=1; else
+      # the PAR exe needs its exiftool_files/ support dir next to it: ship both
       cp "$EXE" "$WORK/bin/exiftool.exe"
+      cp -r "$EXEDIR/exiftool_files" "$WORK/bin/"
       exiftool -ver || { say "exiftool does not run"; fail=1; }
     fi
   fi
