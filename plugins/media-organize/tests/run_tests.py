@@ -138,6 +138,12 @@ def tree(d):
     return sorted(os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) for f in fs)
 
 
+def _sparse_unsupported_reason():
+    if os.name == "nt":
+        return "Windows has no st_blocks: sparse placeholders are undetectable there"
+    return "this FS allocates blocks on truncate"
+
+
 def x03_tests(w):
     """X03 (#58): shared metadata cache + a placeholder holds back its WHOLE unit."""
     r = {}
@@ -149,7 +155,7 @@ def x03_tests(w):
     os.makedirs(os.path.dirname(stub), exist_ok=True)
     open(stub, "wb").close()
     os.truncate(stub, 5_000_000)
-    if os.stat(stub).st_blocks == 0:
+    if getattr(os.stat(stub), "st_blocks", 1) == 0:
         p = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", f"{w}/xdest",
                 "--out", f"{w}/xplan", "--tz", TZ, "--min-age", "0"], ok=False)
         plan = json.load(open(f"{w}/xplan/plan.json"))
@@ -160,7 +166,7 @@ def x03_tests(w):
         r["X03 placeholder reason names the whole unit"] = (
             any("whole unit" in i["reason"] for i in plan["ignored"]))
     else:
-        print("SKIP X03 placeholder pair (this FS allocates blocks on truncate)")
+        print("SKIP X03 placeholder pair (%s)" % _sparse_unsupported_reason())
         r["X03 placeholder video holds back the whole Live pair (FS allocates: skipped)"] = True
         r["X03 placeholder reason names the whole unit (FS allocates: skipped)"] = True
     # the shared cache: a second scan of the unchanged library re-reads nothing
@@ -197,7 +203,7 @@ def x03_tests(w):
         and q1["operations"] == q2["operations"] and q1["ignored"] == q2["ignored"])
     # whole-unit gate with the cache disabled: same verdict, and summary.txt
     # counts placeholders only (not the settled members held back with them)
-    if os.stat(stub).st_blocks == 0:
+    if getattr(os.stat(stub), "st_blocks", 1) == 0:
         pnc = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", f"{w}/xdestnc",
                   "--out", f"{w}/xplannc", "--tz", TZ, "--min-age", "0", "--cache", ""],
                  ok=False)
@@ -2382,7 +2388,12 @@ def dedup_fixes_tests(w):
     link = f"{w}/linklib"
     if os.path.islink(link) or os.path.exists(link):
         os.unlink(link)
-    os.symlink(lib, link)
+    try:
+        os.symlink(lib, link)
+    except OSError:
+        r["O01 symlinked plan paths still match (no symlink privilege: skipped)"] = True
+        print("SKIP O01 symlinked plan paths (cannot create symlinks here)")
+        return r
     lg, lsu = os.path.abspath(f"{link}/good/IMG_good.jpg"), os.path.abspath(f"{link}/suspect.jpg")
     write_dedup_plan(f"{w}/dp7link/plan.json", link, [group("exact", lg, (lg, "2021-06-07 08:09:10"),
                                                                 (lsu, ""))],
@@ -2543,10 +2554,18 @@ def main():
         '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
         '<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">'
         '<xmp:CreateDate>2017-07-07T07:07:07</xmp:CreateDate></rdf:Description></rdf:RDF></x:xmpmeta>')
-    # L8 sparse stub (stands in for an iCloud placeholder) must be skipped, never read
+    # L8 sparse stub (stands in for an iCloud placeholder) must be skipped, never read.
+    # Needs a filesystem that reports holes as 0 blocks; without sparse-block reporting
+    # (Windows has no st_blocks; some filesystems allocate on truncate) the detector
+    # cannot work, so the stub is dropped and L8 is skipped instead of failing.
     os.makedirs(f"{lib2}/cloud", exist_ok=True)
-    with open(f"{lib2}/cloud/IMG_9999.HEIC", "wb") as f:
+    l8_stub = f"{lib2}/cloud/IMG_9999.HEIC"
+    with open(l8_stub, "wb") as f:
         f.truncate(5_000_000)
+    l8_supported = getattr(os.stat(l8_stub), "st_blocks", 1) == 0
+    if not l8_supported:
+        print("SKIP L8 cloud placeholder (%s)" % _sparse_unsupported_reason())
+        os.unlink(l8_stub)
     planA, _ = run_scan(lib2, dest2, f"{w}/planA", ["--accept-date-only"])
     mA = {os.path.relpath(o["src"], lib2): os.path.relpath(o["dst"], dest2) for o in planA["operations"]}
     ign = {os.path.relpath(i["path"], lib2): i["reason"] for i in planA["ignored"]}
@@ -2567,7 +2586,8 @@ def main():
         "L9 AAE travels": mA.get("e/IMG_O0200.AAE") == "2022/2022-02-02_020202.aae",
         "L10 osxphotos .JPG.xmp": mA.get("o/IMG_0300.JPG") == "2017/2017-07-07_070707.jpg"
                                   and mA.get("o/IMG_0300.JPG.xmp") == "2017/2017-07-07_070707.jpg.xmp",
-        "L8 cloud placeholder skipped": "cloud/IMG_9999.HEIC" in ign and "cloud/IMG_9999.HEIC" not in mA,
+        "L8 cloud placeholder skipped" + ("" if l8_supported else " (no sparse-block reporting: skipped)"):
+            ("cloud/IMG_9999.HEIC" in ign and "cloud/IMG_9999.HEIC" not in mA) if l8_supported else True,
     }
     # L7 mapping.csv, L11 file dates preserved in copy mode
     sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planA/plan.json", "--apply"])

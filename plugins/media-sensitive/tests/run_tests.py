@@ -834,13 +834,17 @@ def tie_break_tests(work):
     check("tie-break: whitespace-only provider is refused",
           r.returncode != 0 and "needs --tie-break-provider" in (r.stderr + r.stdout))
     link = os.path.join(work, "tb_link")
-    if not os.path.lexists(link):
-        os.symlink(lib, link)
-    r = scan([lib], os.path.join(work, "tb_out_link"), mock,
-             ["--min-age", "0", "--export-review", os.path.join(link, "inner"),
-              "--tie-break-provider", "host-model"])
-    check("tie-break: symlinked export inside a root is refused",
-          r.returncode != 0 and "OUTSIDE" in (r.stderr + r.stdout))
+    try:
+        if not os.path.lexists(link):
+            os.symlink(lib, link)
+    except OSError:
+        print("skip tie-break symlinked export test (cannot create symlinks here)")
+    else:
+        r = scan([lib], os.path.join(work, "tb_out_link"), mock,
+                 ["--min-age", "0", "--export-review", os.path.join(link, "inner"),
+                  "--tie-break-provider", "host-model"])
+        check("tie-break: symlinked export inside a root is refused",
+              r.returncode != 0 and "OUTSIDE" in (r.stderr + r.stdout))
 
     exp_odd = os.path.join(work, "tb_export_odd")
     r = scan([lib], os.path.join(work, "tb_out_odd"), mock,
@@ -1010,15 +1014,19 @@ def tie_break_tests(work):
     # M3: a symlinked frames/ refuses BEFORE anything is recorded
     m3 = os.path.join(work, "tb_m3")
     os.makedirs(os.path.join(m3, "real"), exist_ok=True)
-    os.symlink(os.path.join(m3, "real"), os.path.join(m3, "frames"))
-    tb_marker(m3)
-    qm3 = write_json(os.path.join(m3, "review_queue.json"),
-                     {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"id": "u1"}]})
-    r = sh([sys.executable, "-I", MERGE, qm3, vg, "--delete-export"])
-    check("tie-break: --delete-export refuses a symlinked frames dir (nothing recorded)",
-          r.returncode == 2 and "Traceback" not in r.stderr
-          and not os.path.isfile(os.path.join(m3, "tie_break_suggestions.json"))
-          and os.path.isfile(qm3), r.stderr[-200:])
+    try:
+        os.symlink(os.path.join(m3, "real"), os.path.join(m3, "frames"))
+    except OSError:
+        print("skip tie-break symlinked frames test (cannot create symlinks here)")
+    else:
+        tb_marker(m3)
+        qm3 = write_json(os.path.join(m3, "review_queue.json"),
+                         {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"id": "u1"}]})
+        r = sh([sys.executable, "-I", MERGE, qm3, vg, "--delete-export"])
+        check("tie-break: --delete-export refuses a symlinked frames dir (nothing recorded)",
+              r.returncode == 2 and "Traceback" not in r.stderr
+              and not os.path.isfile(os.path.join(m3, "tie_break_suggestions.json"))
+              and os.path.isfile(qm3), r.stderr[-200:])
     # unknown files in frames/ are preserved; only tool-named frames are removed
     hp = os.path.join(work, "tb_hp")
     os.makedirs(os.path.join(hp, "frames"), exist_ok=True)
@@ -1626,7 +1634,12 @@ def placeholder_noread_tests(work):
     broken shim cannot fake the pass). Fails on the previous scan.py (placeholders
     went into `paths`). The placeholder needs a filesystem that reports st_blocks
     == 0 for sparse files; when none is found the placeholder assertions are
-    skipped as environmental (like O06 L8)."""
+    skipped as environmental (like O06 L8). The logging shim is a POSIX shell
+    script intercepted via PATH: on Windows executables need an extension, so the
+    whole no-read test is skipped there with a reason."""
+    if os.name == "nt":
+        print("skip P1/P3 no-read test (PATH shell-shim interception is POSIX-only)")
+        return
     if not shutil.which("exiftool"):
         check("P1: exiftool present for the no-read test", False, "exiftool not found")
         return

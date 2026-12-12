@@ -578,6 +578,14 @@ def _cache_dir():
     return os.path.join(base, "media-sensitive")
 
 
+def _doctor_venv_python(cache_dir=None):
+    """The doctor venv's interpreter: venv/Scripts/python.exe on Windows, venv/bin/python elsewhere."""
+    base = cache_dir if cache_dir is not None else _cache_dir()
+    if os.name == "nt":
+        return os.path.join(base, "venv", "Scripts", "python.exe")
+    return os.path.join(base, "venv", "bin", "python")
+
+
 def _maybe_reexec(argv):
     """Switch to MEDIA_SENSITIVE_PYTHON, or to the doctor's venv when this interpreter has no onnxruntime."""
     if os.environ.get("MEDIA_SENSITIVE_REEXEC"):
@@ -589,7 +597,7 @@ def _maybe_reexec(argv):
             import onnxruntime  # noqa: F401
             return
         except ImportError:
-            target = os.path.join(_cache_dir(), "venv", "bin", "python")
+            target = _doctor_venv_python()
             if not os.access(target, os.X_OK):
                 return  # the backend loader prints the fix
     elif not os.path.isabs(target):

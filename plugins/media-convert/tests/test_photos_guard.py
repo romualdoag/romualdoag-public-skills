@@ -48,8 +48,11 @@ def fixture(tmp):
         with open(p, "wb") as fh:
             fh.write(data)
     os.makedirs(os.path.join(tmp, "lib", "Y.PhotosLibrary"), exist_ok=True)
-    os.symlink(os.path.dirname(a), os.path.join(tmp, "link"))
-    return a, b
+    try:
+        os.symlink(os.path.dirname(a), os.path.join(tmp, "link"))
+    except OSError:
+        return a, b, False  # no symlink privilege (Windows without dev mode): symlink cases skip
+    return a, b, True
 
 
 def run(script, *args):
@@ -97,7 +100,9 @@ def main():
         print("SKIP  ffmpeg/ffprobe/exiftool missing")
         return 0
     with tempfile.TemporaryDirectory(prefix="x01-convert-") as tmp:
-        a, b = fixture(tmp)
+        a, b, have_link = fixture(tmp)
+        if not have_link:
+            print("SKIP symlink cases (cannot create symlinks here)")
         lib, ok = os.path.join(tmp, "lib"), os.path.join(tmp, "ok")
         cases = [
             ("source inside library", "lib/X.photoslibrary/originals/a.jpg", "ok/a.mp4", None),
@@ -107,6 +112,8 @@ def main():
             ("backup folder inside library", "ok/b.jpg", "ok/b.mp4", {"backup_dir": os.path.join(lib, "Y.PhotosLibrary", "bk")}),
             ("backup folder via symlink", "ok/b.jpg", "ok/b.mp4", {"backup_dir": os.path.join(tmp, "link", "bk")}),
         ]
+        if not have_link:
+            cases = [c for c in cases if "symlink" not in c[0]]
         for label, src, tgt, st in cases:
             pd = mkplan(tmp, src, tgt, st)
             before = snap(lib, ok)
@@ -118,11 +125,14 @@ def main():
             refused("apply %s" % label, rc, out, before, snap(lib, ok), word="photoslibrary")
         pd = os.path.join(tmp, "plan")
         jp = os.path.join(pd, "journal.jsonl")
-        for label, rec in (
+        undo_cases = (
             ("undo: target inside library", {"src": b, "target": a, "backup": None}),
             ("undo: backup inside library", {"src": b, "target": b, "backup": a}),
             ("undo: src via symlink into library", {"src": os.path.join(tmp, "link", "a.jpg"), "target": b, "backup": None}),
-        ):
+        )
+        if not have_link:
+            undo_cases = [c for c in undo_cases if "symlink" not in c[0]]
+        for label, rec in undo_cases:
             rec.update({"op": "convert", "status": "done", "id": "u1", "mode": "beside",
                         "target_sha256": sha(rec["target"]), "backup_sha256": None, "src_sha256": None})
             with open(jp, "w") as fh:

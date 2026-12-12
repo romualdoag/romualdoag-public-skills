@@ -70,7 +70,13 @@ def tool_dir(tmp, names):
     for n in names:
         src = shutil.which(n)
         if src and not os.path.exists(os.path.join(d, n)):
-            os.symlink(src, os.path.join(d, n))
+            try:
+                os.symlink(src, os.path.join(d, n))
+            except OSError:
+                try:  # no symlink privilege (Windows without dev mode): hardlink, then copy
+                    os.link(src, os.path.join(d, n))
+                except OSError:
+                    shutil.copy2(src, os.path.join(d, n))
     return d
 
 
@@ -154,10 +160,14 @@ def check_simulations(fail, tmp):
     rc, out, _ = run(script, ["--print-install"], {"DOCTOR_PM": "apt"}, path=tools)
     if "mediainfo" in out:
         fail("doctor[apt]: required-only plan must not contain optional mediainfo")
-    # winget: one id per command
+    # winget: one id per command, non-interactive (CI has no TTY for source agreements)
     rc, out, _ = run(script, ["--print-install"], {"DOCTOR_PM": "winget"}, path=tools)
     if out.count("winget install -e --id") != 2 or "Gyan" in out and "ffmpeg" in out:
         fail("doctor[winget]: expected one winget command per package: %r" % out)
+    for cmd in [ln for ln in out.splitlines() if "winget install" in ln]:
+        for flag in ("--accept-source-agreements", "--accept-package-agreements"):
+            if flag not in cmd:
+                fail("doctor[winget]: %r lacks non-interactive %s" % (cmd, flag))
 
 
 def check_install_behaviour(fail, tmp):
@@ -222,7 +232,7 @@ def fake_python(tmp, minor):
     d = os.path.join(tmp, "fakepy%d" % minor)
     os.makedirs(d, exist_ok=True)
     f = os.path.join(d, "python3.%d" % minor)
-    with open(f, "w") as fh:
+    with open(f, "w", newline="\n") as fh:  # LF even on Windows: the kernel parses #! lines
         fh.write("#!/bin/sh\necho 3.%d\n" % minor)
     os.chmod(f, 0o755)
     return f
@@ -282,6 +292,34 @@ def check_onnx_python(fail, tmp):
         fail("onnx --install --all dry-run: venv step missing or something was created: %r" % out[-300:])
 
 
+def check_windows_venv(fail, tmp):
+    """Windows (DOCTOR_UNAME=MINGW*): the onnx venv recipe must use Scripts/, not bin/."""
+    script = os.path.join(ROOT, "plugins", "media-sensitive", "skills", "media-sensitive", "scripts", "check_prereqs.sh")
+    cache = os.path.join(tmp, "wincache")
+    fakes = {m: fake_python(tmp, m) for m in (9, 13)}
+    venv = os.path.join(cache, "media-sensitive", "venv")
+
+    def notes_of(out):
+        return "\n".join(json.loads(out)["notes"])
+
+    env = {"DOCTOR_PYVER": "3.15", "DOCTOR_PY_CANDIDATES": " ".join([fakes[9], fakes[13]]),
+           "XDG_CACHE_HOME": cache, "DOCTOR_PM": "winget", "MEDIA_SENSITIVE_PYTHON": "",
+           "DOCTOR_UNAME": "MINGW64_NT-10.0-26100"}
+    rc, out, _ = run(script, ["--json"], env)
+    n = notes_of(out)
+    want = "%s -m venv %s && %s/pip install numpy onnxruntime==1.32.0" % (fakes[13], venv, os.path.join(venv, "Scripts"))
+    if want not in n:
+        fail("onnx windows: expected a Scripts/ venv recipe, got: %s" % n)
+    if "/bin/pip install" in n or "/bin/python" in n:
+        fail("onnx windows: venv recipe must not use bin/ on Windows: %s" % n)
+    # POSIX control: same inputs without the override keep bin/
+    env2 = dict(env)
+    del env2["DOCTOR_UNAME"]
+    n2 = notes_of(run(script, ["--json"], env2)[1])
+    if "/bin/pip install" not in n2:
+        fail("onnx posix: venv recipe must still use bin/: %s" % n2)
+
+
 def run_all():
     failures = []
     tmp = tempfile.mkdtemp(prefix="doctor-test-")
@@ -292,6 +330,7 @@ def run_all():
         check_no_python(failures.append, tmp)
         check_real_skills(failures.append, tmp)
         check_onnx_python(failures.append, tmp)
+        check_windows_venv(failures.append, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return failures

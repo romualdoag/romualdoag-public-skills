@@ -27,6 +27,22 @@ FF = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
 HAVE_TOOLS = bool(shutil.which("ffmpeg") and shutil.which("exiftool"))
 
 
+def _can_symlink():
+    """Whether this machine lets us create symlinks (Windows needs dev mode or elevation)."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="symlink-probe-") as d:
+            src = os.path.join(d, "s")
+            with open(src, "w") as fh:
+                fh.write("x")
+            os.symlink(src, os.path.join(d, "l"))
+        return True
+    except OSError:
+        return False
+
+
+HAVE_SYMLINK = _can_symlink()
+
+
 def ff(*args):
     subprocess.run(FF + list(args), check=True)
 
@@ -49,6 +65,7 @@ class Tmp(unittest.TestCase):
 class WalkHardening(Tmp):
     """D06-01/02/03/04/05: walk() classifies instead of following, hanging or hiding."""
 
+    @unittest.skipUnless(HAVE_SYMLINK, "needs symlink privilege")
     def test_file_symlink_is_skipped_not_followed(self):
         target = self.real("target.jpg")
         link = self.p("link.jpg")
@@ -59,6 +76,7 @@ class WalkHardening(Tmp):
         self.assertIn(link, by_path)
         self.assertIn("symlink", by_path[link].lower())
 
+    @unittest.skipUnless(HAVE_SYMLINK, "needs symlink privilege")
     def test_symlinked_folder_is_not_descended_into(self):
         content = self.p("content-outside-scan")
         os.makedirs(content)
@@ -71,6 +89,7 @@ class WalkHardening(Tmp):
         self.assertEqual(files, [])
         self.assertTrue(any("symlink" in r for _, r in skipped))
 
+    @unittest.skipUnless(HAVE_SYMLINK, "needs symlink privilege")
     def test_dangling_symlink_is_reported_not_silent(self):
         link = self.p("dangling.jpg")
         os.symlink(self.p("no-such-target.jpg"), link)
@@ -142,6 +161,7 @@ class WalkHardening(Tmp):
         self.assertEqual(len(q_entries), 1)
         self.assertEqual(q_entries[0][0], q)
 
+    @unittest.skipUnless(HAVE_SYMLINK, "needs symlink privilege")
     def test_symlinked_root_is_not_followed(self):
         # Advisor F4: os.walk follows root itself even when it is a symlink.
         outside = self.p("outside")
@@ -154,6 +174,7 @@ class WalkHardening(Tmp):
         self.assertEqual(files, [])
         self.assertTrue(any("symlink" in r for _, r in skipped))
 
+    @unittest.skipUnless(HAVE_SYMLINK, "needs symlink privilege")
     def test_symlinked_hidden_dir_is_silently_ignored(self):
         # Advisor F7: a symlinked .git was recorded in skipped while a plain .git
         # is silently ignored. Hidden/skip dirs are filtered before symlink noting.
@@ -234,6 +255,7 @@ class ScanArgs(Tmp):
         self.assertIn("--reference", r.stderr)
         self.assertFalse(os.path.exists(self.p("out")))
 
+    @unittest.skipUnless(HAVE_SYMLINK, "needs symlink privilege")
     def test_symlinked_root_is_refused(self):
         # Advisor F4: a symlinked scan root must be refused, never descended into.
         outside = self.p("outside")

@@ -1193,15 +1193,20 @@ def part5_cache_edges():
         real = os.path.realpath(f)
         stored_ctime = c.db.execute("SELECT ctime_ns FROM media_cache WHERE path=?",
                                     (real,)).fetchone()[0]
-        i = 0
-        while os.stat(f).st_ctime_ns == stored_ctime and i < 500:
-            with open(f, "r+b") as fh:
-                fh.write(bytes([(i + 66) % 256]) * 1000)
-            os.utime(f, (old, old))
-            i += 1
-        check(os.stat(f).st_ctime_ns != stored_ctime, "test setup: clock never advanced")
-        check(c.get(f, "sha256") is None,
-              "same-size restored-mtime edit must invalidate via ctime")
+        if os.name == "nt":
+            # Windows st_ctime is the birth time, not the change time: rewriting the
+            # file never moves it, so the setup loop below cannot terminate there.
+            skip("ctime invalidation", "Windows st_ctime is birthtime")
+        else:
+            i = 0
+            while os.stat(f).st_ctime_ns == stored_ctime and i < 500:
+                with open(f, "r+b") as fh:
+                    fh.write(bytes([(i + 66) % 256]) * 1000)
+                os.utime(f, (old, old))
+                i += 1
+            check(os.stat(f).st_ctime_ns != stored_ctime, "test setup: clock never advanced")
+            check(c.get(f, "sha256") is None,
+                  "same-size restored-mtime edit must invalidate via ctime")
         fresh = tmp + "/fresh.bin"
         open(fresh, "wb").write(b"F" * 100)
         st0 = os.stat(fresh)
@@ -1239,7 +1244,9 @@ def part5_cache_edges():
         check(c.prune([tmp]) == 2, "prune should drop the stale-version + missing rows")
         check(c.get(out_keep, "k") == "v", "prune must not touch paths outside roots")
         check(c.prune(["/"]) == 1, "roots=['/'] must sweep every missing path")
-        bad = ml.SharedCache("/proc/dedup-nope/x.sqlite3")
+        blocker = tmp + "/not-a-dir"
+        open(blocker, "wb").write(b"x")  # a file, not a dir: fails on every OS
+        bad = ml.SharedCache(blocker + "/x.sqlite3")
         check(bad.degraded and bad.get(f, "k") is None and bad.put(f, "k", "v", None) is False,
               "unwritable cache must degrade quietly")
         bad.commit()
@@ -1275,10 +1282,14 @@ def part5_cache_edges():
         finally:
             c2.lock = real_lock
         import stat as statmod
-        check(statmod.S_IMODE(os.stat(cpath).st_mode) == 0o600,
-              "cache file must be 0600, got %s" % oct(statmod.S_IMODE(os.stat(cpath).st_mode)))
-        check(statmod.S_IMODE(os.stat(os.path.dirname(cpath)).st_mode) == 0o700,
-              "cache dir must be 0700")
+        if os.name == "nt":
+            # Windows chmod is a read-only-flag toggle: no 0600/0700 permission bits exist.
+            skip("cache file/dir modes", "Windows has no POSIX permission bits")
+        else:
+            check(statmod.S_IMODE(os.stat(cpath).st_mode) == 0o600,
+                  "cache file must be 0600, got %s" % oct(statmod.S_IMODE(os.stat(cpath).st_mode)))
+            check(statmod.S_IMODE(os.stat(os.path.dirname(cpath)).st_mode) == 0o700,
+                  "cache dir must be 0700")
         import subprocess as sp
         calls = []
         orig_run = sp.run
