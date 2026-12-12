@@ -103,8 +103,93 @@ def gradient(path):
     return sum(abs(b[i] - b[i - 1]) for i in range(1, len(b)) if i % 128)
 
 
+def g5_exclude_list(work):
+    """G5: --exclude-list FILE skips the listed files (repair-first from media-repair)
+    with the reason, before any grouping, decode or model call. Synthetic only."""
+    lib = os.path.join(work, "g5lib")
+    img(os.path.join(lib, "keep.jpg"))
+    img(os.path.join(lib, "broken.jpg"))
+    m = write_json(os.path.join(work, "g5mock.json"), {"files": {
+        "keep.jpg": {"det_core": 0.02, "second": 0.05},
+        "broken.jpg": {"det_core": 0.02, "second": 0.05}}})
+    r = scan([lib], os.path.join(work, "g5out0"), m, ["--min-age", "10"])
+    check("G5 without --exclude-list: both files are scanned",
+          r.returncode == 0 and tier_of(plan_of(os.path.join(work, "g5out0")), "broken.jpg") == "safe")
+    excl = os.path.join(work, "g5excl.txt")
+    open(excl, "w").write("# repair-first files from media-repair\n\n%s\n" % os.path.join(lib, "broken.jpg"))
+    out = os.path.join(work, "g5out")
+    r = scan([lib], out, m, ["--min-age", "10", "--exclude-list", excl])
+    plan = plan_of(out)
+    skipped = {os.path.basename(s["path"]): s["reason"] for s in plan["skipped"]}
+    check("G5 listed file is skipped with the reason (never grouped or analysed)",
+          r.returncode == 0 and tier_of(plan, "broken.jpg") is None
+          and "broken.jpg" in skipped and "repair-first" in skipped["broken.jpg"]
+          and "--exclude-list" in skipped["broken.jpg"])
+    check("G5 unlisted file is still scanned", tier_of(plan, "keep.jpg") == "safe")
+    check("G5 plan records the exclude list", plan["settings"].get("exclude_list") == os.path.abspath(excl))
+    check("G5 summary groups the excluded reason",
+          "repair-first" in open(os.path.join(out, "summary.txt")).read())
+    r = scan([lib], os.path.join(work, "g5out-missing"), m,
+             ["--exclude-list", os.path.join(work, "nope.txt")])
+    check("G5 missing list file is refused",
+          r.returncode != 0 and "--exclude-list not found" in (r.stderr + r.stdout))
+
+
+def g5_unit_holdback(work):
+    """G5 fixes. S09-first: a listed HEIC never leaks its motion part into the
+    models - the pair is excluded as a Live/HEIC unit with 0 frames analysed
+    (review finding 1). Whole-unit: a listed still holds back its same-stem
+    motion partner, also with 0 frames (finding 2). Behavioural: the mocks are
+    hot, so any analysed file would score `sensitive`; the no-flag baseline
+    proves the pair would be analysed without the list."""
+    lib = os.path.join(work, "g5ulib")
+    hot = {"det_core": 0.9, "second": 0.9}
+    cold = {"det_core": 0.02, "second": 0.05}
+    put(lib, "liveh.heic", HEIC_BYTES)                       # listed HEIC + plain .mov
+    vid(os.path.join(lib, "liveh.mov"), dur=2)               # (no ContentIdentifier of its own)
+    old(os.path.join(lib, "liveh.mov"))
+    img(os.path.join(lib, "livej.jpg"))                      # listed still + same-stem motion
+    vid(os.path.join(lib, "livej.mov"), dur=2)               # (no ContentIdentifier: not an S09 unit)
+    img(os.path.join(lib, "keep.jpg"))
+    m = write_json(os.path.join(work, "g5umock.json"), {"call_log": os.path.join(work, "g5ucalls.jsonl"),
+                     "files": {"liveh.mov": hot, "livej.jpg": hot, "livej.mov": hot, "keep.jpg": cold}})
+    r = scan([lib], os.path.join(work, "g5uout0"), m, ["--min-age", "0"])
+    check("G5 baseline (no list): the motion pair is analysed and hot",
+          r.returncode == 0 and tier_of(plan_of(os.path.join(work, "g5uout0")), "livej.mov") == "sensitive",
+          r.stdout + r.stderr)
+    excl = os.path.join(work, "g5uexcl.txt")
+    open(excl, "w").write("%s\n%s\n/missing/ghost.jpg\n" % (
+        os.path.join(lib, "liveh.heic"), os.path.join(lib, "livej.jpg")))
+    if os.path.exists(os.path.join(work, "g5ucalls.jsonl")):
+        os.unlink(os.path.join(work, "g5ucalls.jsonl"))
+    out = os.path.join(work, "g5uout")
+    r = scan([lib], out, m, ["--min-age", "0", "--exclude-list", excl])
+    plan = plan_of(out)
+    with open(os.path.join(work, "g5ucalls.jsonl"), encoding="utf-8") as fh:
+        keys = {json.loads(l)["key"] for l in fh if l.strip()}
+    ex = {os.path.basename(e["path"]) for e in plan["excluded"]}
+    skipped = {os.path.basename(s["path"]): s["reason"] for s in plan["skipped"]}
+    check("G5 listed HEIC: motion part excluded as an S09 unit, 0 frames analysed",
+          r.returncode == 0 and {"liveh.heic", "liveh.mov"} <= ex
+          and "liveh.mov" not in keys and "liveh.heic" not in keys,
+          "excluded=%s calls=%s" % (sorted(ex), sorted(keys)))
+    check("G5 listed still holds back its motion partner, 0 frames analysed",
+          tier_of(plan, "livej.mov") is None and tier_of(plan, "livej.jpg") is None
+          and "livej.mov" not in keys and "livej.jpg" not in keys
+          and "repair-first" in skipped.get("livej.jpg", "")
+          and "--exclude-list" in skipped.get("livej.jpg", "")
+          and "repair-first" in skipped.get("livej.mov", ""),
+          "skipped=%s calls=%s" % (sorted(skipped), sorted(keys)))
+    check("G5 unlisted file is still scanned", tier_of(plan, "keep.jpg") == "safe")
+    check("G5 plan reports the unmatched entry count",
+          plan["settings"].get("exclude_list_unmatched") == 1)
+    check("G5 summary warns about the unmatched entry",
+          "matched nothing" in open(os.path.join(out, "summary.txt")).read())
+
+
 def main():
     work = tempfile.mkdtemp(prefix="ms-tests-")
+    os.environ["XDG_CACHE_HOME"] = os.path.join(work, "xdg")  # P7: never the real user cache
     try:
         run(work)
     finally:
@@ -257,6 +342,37 @@ def run(work):
     check("plan.json is deterministic",
           open(os.path.join(out1, "plan.json"), "rb").read() == open(os.path.join(out2, "plan.json"), "rb").read())
 
+    # ---- X03 shared cache + whole-unit skip ------------------------------------------
+    cc = os.path.join(work, "shared.sqlite3")
+    r1 = scan([lib], os.path.join(work, "outc1"), mock, ["--min-age", "10", "--cache", cc])
+    check("X03: scan accepts --cache", r1.returncode == 0, r1.stderr[-300:])
+    r = scan([lib], os.path.join(work, "outc2"), mock, ["--min-age", "10", "--cache", cc])
+    c1 = open(os.path.join(work, "outc1/plan.json"), "rb").read()
+    c2 = open(os.path.join(work, "outc2/plan.json"), "rb").read()
+    check("X03: cached second scan plans identically", r.returncode == 0 and c1 == c2)
+    check("X03: second scan re-hashes 0 files",
+          " 0 hits" in r1.stderr and " 0 misses" in r.stderr, r.stderr[-300:])
+    pair = os.path.join(lib, "pair")
+    vid(os.path.join(pair, "P.mp4"), 2)  # vid() ages the file: settled
+    img(os.path.join(pair, "P.jpg"))     # img() ages too: touch it back to now
+    os.utime(os.path.join(pair, "P.jpg"), None)
+    r = scan([lib], os.path.join(work, "outc3"), mock, ["--min-age", "10", "--cache", cc])
+    plan3 = plan_of(os.path.join(work, "outc3"))
+    in_units = [os.path.basename(f["path"]) for u in plan3["units"] for f in u["files"]]
+    skipped3 = {os.path.basename(s["path"]): s["reason"] for s in plan3["skipped"]}
+    check("X03: young still holds back the whole pair (video not scanned)",
+          r.returncode == 0 and "P.mp4" not in in_units and "P.jpg" not in in_units
+          and "P.mp4" in skipped3 and "P.jpg" in skipped3
+          and "P.jpg" in skipped3["P.mp4"], str(sorted(skipped3)))
+    # the same verdict with the cache disabled: the gate is behavioural, not cache-made
+    r = scan([lib], os.path.join(work, "outc4"), mock, ["--min-age", "10", "--cache", ""])
+    plan4 = plan_of(os.path.join(work, "outc4"))
+    in_units4 = [os.path.basename(f["path"]) for u in plan4["units"] for f in u["files"]]
+    skipped4 = {os.path.basename(s["path"]): s["reason"] for s in plan4["skipped"]}
+    check("X03: whole-unit wait with the cache disabled",
+          r.returncode == 0 and "P.mp4" not in in_units4 and "P.jpg" not in in_units4
+          and "P.jpg" in skipped4.get("P.mp4", ""), str(sorted(skipped4)))
+
     # refusals
     r = scan([os.path.join(lib, "Old.photoslibrary")], os.path.join(work, "o3"), mock)
     check("refuses a *.photoslibrary root", r.returncode != 0 and "Photos library" in (r.stderr + r.stdout))
@@ -273,6 +389,8 @@ def run(work):
         "a_agree.jpg": {"det_core": 0.99, "second": 0.99}}})
     scan([lib], os.path.join(work, "o6"), nm)
     check("second opinion unavailable -> no sensitive tier, only review", tier_of(plan_of(os.path.join(work, "o6")), "a_agree.jpg") == "review")
+    g5_exclude_list(work)
+    g5_unit_holdback(work)
 
     # ---- fetch_models ------------------------------------------------------------------
     blob = os.path.join(work, "fake.onnx")
@@ -362,6 +480,560 @@ def run(work):
 
     apply_tests(work)
     date_tests(work)
+    exclusion_tests(work)
+    grouping_tests(work)
+    placeholder_noread_tests(work)
+    takeout_sidecar_tests(work)
+    tie_break_tests(work)
+
+
+# ---- S06 opt-in agent tie-break ---------------------------------------------------------
+def tie_break_tests(work):
+    """S06: opt-in export of disagreeing review units + suggest-only merge.
+
+    Fails on the previous scan.py because disagreeing review units stay local:
+    there is no review_queue.json and no suggest-only merge (behaviour gap,
+    not a missing symbol). Verified against origin/main (see PR notes).
+    """
+    MERGE = os.path.join(SCRIPTS, "merge_tie_break.py")
+    lib = os.path.join(work, "tb_lib")
+    img(os.path.join(lib, "d_dis.jpg"))
+    img(os.path.join(lib, "s_agree.jpg"))
+    img(os.path.join(lib, "e_clean.jpg"))
+    vid(os.path.join(lib, "v_agree_review.mp4"), 3)
+    put(lib, "hot.heic", HEIC_BYTES)  # excluded before decode even with hot scores
+    mock = write_json(os.path.join(work, "tb_mock.json"), {"files": {
+        "d_dis.jpg": {"det_core": 0.8, "second": 0.1},
+        "s_agree.jpg": {"det_core": 0.8, "second": 0.7},
+        "e_clean.jpg": {"det_core": 0.02, "second": 0.05},
+        "hot.heic": {"det_core": 0.9, "second": 0.9},
+        "v_agree_review.mp4": {"default": {"det_core": 0.01, "second": 0.01},
+                               "frames": {"3": {"det_core": 0.7, "second": 0.6}}},
+    }})
+    before = tree(lib)
+
+    out0 = os.path.join(work, "tb_out0")
+    r = scan([lib], out0, mock, ["--min-age", "0"])
+    check("tie-break: scan runs on the tie-break fixtures", r.returncode == 0, r.stderr[-300:])
+    if r.returncode != 0:
+        return
+    plan0 = plan_of(out0)
+    check("tie-break: disagree image is review", tier_of(plan0, "d_dis.jpg") == "review")
+    check("tie-break: agreeing image is sensitive", tier_of(plan0, "s_agree.jpg") == "sensitive")
+    check("tie-break: clean image is safe", tier_of(plan0, "e_clean.jpg") == "safe")
+    check("tie-break: single weak video hit is review (agree, not disagree)",
+          tier_of(plan0, "v_agree_review.mp4") == "review")
+    check("tie-break: hot HEIC is excluded before decode (never a unit)",
+          tier_of(plan0, "hot.heic") is None)
+    check("tie-break: OFF by default (no review_queue.json, no export)",
+          not os.path.exists(os.path.join(out0, "review_queue.json"))
+          and plan0["settings"].get("tie_break", {}).get("exported") is False)
+    check("tie-break: scan never writes inside the scanned root", tree(lib) == before)
+
+    exp = os.path.join(work, "tb_export")
+    r = scan([lib], os.path.join(work, "tb_out_noexp"), mock,
+             ["--min-age", "0", "--export-review", exp])
+    check("tie-break: --export-review needs --tie-break-provider",
+          r.returncode != 0 and "needs --tie-break-provider" in (r.stderr + r.stdout))
+    r = scan([lib], os.path.join(work, "tb_out_nodir"), mock,
+             ["--min-age", "0", "--tie-break-provider", "host-model"])
+    check("tie-break: --tie-break-provider needs --export-review",
+          r.returncode != 0 and "needs --export-review" in (r.stderr + r.stdout))
+    r = scan([lib], os.path.join(work, "tb_out_empty"), mock,
+             ["--min-age", "0", "--export-review", "", "--tie-break-provider", "host-model"])
+    check("tie-break: empty --export-review is refused (not silently skipped)",
+          r.returncode != 0 and "needs a directory" in (r.stderr + r.stdout))
+    r = scan([lib], os.path.join(work, "tb_out_wsdir"), mock,
+             ["--min-age", "0", "--export-review", "   ", "--tie-break-provider", "host-model"])
+    check("tie-break: whitespace-only --export-review is refused",
+          r.returncode != 0 and "needs a directory" in (r.stderr + r.stdout))
+    r = scan([lib], os.path.join(lib, "tb_inside"), mock,
+             ["--min-age", "0", "--export-review", os.path.join(lib, "tb_inside"),
+              "--tie-break-provider", "host-model"])
+    check("tie-break: export dir inside a scanned root is refused",
+          r.returncode != 0 and "OUTSIDE" in (r.stderr + r.stdout))
+    # H1: the scanned root itself must not sit inside the export dir either
+    h1 = os.path.join(work, "tb_h1")
+    h1lib = os.path.join(h1, "frames")
+    img(os.path.join(h1lib, "keep.jpg"))
+    h1mock = write_json(os.path.join(work, "tb_h1mock.json"), {"files": {
+        "keep.jpg": {"det_core": 0.8, "second": 0.1}}})
+    r = scan([h1lib], os.path.join(work, "tb_h1out"), h1mock,
+             ["--min-age", "0", "--export-review", h1, "--tie-break-provider", "host-model"])
+    check("tie-break: export dir containing a scanned root is refused (root intact)",
+          r.returncode != 0 and "must not contain" in (r.stderr + r.stdout)
+          and os.path.isfile(os.path.join(h1lib, "keep.jpg")), (r.stderr + r.stdout)[-200:])
+    # M4: the export dir is not part of a Photos library, nor of --out
+    r = scan([lib], os.path.join(work, "tb_out_ph"), mock,
+             ["--min-age", "0", "--export-review", os.path.join(work, "Lib.photoslibrary", "exp"),
+              "--tie-break-provider", "host-model"])
+    check("tie-break: export dir inside a Photos library is refused",
+          r.returncode != 0 and "Photos library" in (r.stderr + r.stdout)
+          and not os.path.exists(os.path.join(work, "Lib.photoslibrary", "exp")),
+          (r.stderr + r.stdout)[-200:])
+    outx = os.path.join(work, "tb_outx")
+    r = scan([lib], outx, mock,
+             ["--min-age", "0", "--export-review", os.path.join(outx, "exp"),
+              "--tie-break-provider", "host-model"])
+    check("tie-break: export dir inside --out is refused",
+          r.returncode != 0 and "must not overlap" in (r.stderr + r.stdout),
+          (r.stderr + r.stdout)[-200:])
+    # L7: an unusable export dir fails cleanly, before the scan writes anything
+    afile = os.path.join(work, "tb_afile")
+    open(afile, "w").write("in the way")
+    o7 = os.path.join(work, "tb_out_file")
+    r = scan([lib], o7, mock,
+             ["--min-age", "0", "--export-review", afile, "--tie-break-provider", "host-model"])
+    check("tie-break: unusable export dir fails without a traceback",
+          r.returncode != 0 and "Traceback" not in r.stderr, r.stderr[-200:])
+
+    out1 = os.path.join(work, "tb_out1")
+    r = scan([lib], out1, mock, ["--min-age", "0", "--export-review", exp,
+                                 "--tie-break-provider", "host-model"])
+    check("tie-break: export scan runs", r.returncode == 0, r.stderr[-300:])
+    if r.returncode != 0:
+        return
+    qpath = os.path.join(exp, "review_queue.json")
+    check("tie-break: review_queue.json written outside the library", os.path.isfile(qpath))
+    queue = json.load(open(qpath, encoding="utf-8")) if os.path.isfile(qpath) else {}
+    qids = [u["id"] for u in queue.get("units", [])]
+    check("tie-break: queue schema/provider/consent/size",
+          queue.get("schema") == 2 and queue.get("provider") == "host-model"
+          and "OPT-IN" in queue.get("consent", "") and queue.get("size") == 384
+          and "child" in queue.get("consent", "").lower())
+    check("tie-break: queue carries no local paths (ids + frame images only)",
+          queue.get("units") and all(set(u.keys()) == {"id", "frames"} for u in queue["units"])
+          and all(set(f.keys()) == {"image", "t"} for u in queue["units"] for f in u["frames"]),
+          str([sorted(u.keys()) for u in queue.get("units", [])]))
+    srcdoc = json.load(open(os.path.join(exp, "review_sources.json"), encoding="utf-8")) \
+        if os.path.isfile(os.path.join(exp, "review_sources.json")) else {}
+    check("tie-break: local-only sources file maps ids to file paths (never sent)",
+          sorted(s.get("id") for s in srcdoc.get("units", [])) == sorted(qids)
+          and all(s.get("files") for s in srcdoc.get("units", [])),
+          str(srcdoc.get("units", []))[:200])
+    check("tie-break: consent names what leaves vs what stays local",
+          "review_sources.json" in queue.get("consent", "")
+          and "file paths" in queue.get("consent", ""))
+    plan1 = plan_of(out1)
+    bybase = {}
+    for u in plan1["units"]:
+        for f in u["files"]:
+            bybase[os.path.basename(f["path"])] = u["id"]
+    check("tie-break: only the disagreeing review unit is queued",
+          len(qids) == 1 and qids[0] == bybase.get("d_dis.jpg"), str(qids))
+    check("tie-break: sensitive/safe/agree-review units are never queued",
+          bybase.get("s_agree.jpg") not in qids and bybase.get("e_clean.jpg") not in qids
+          and bybase.get("v_agree_review.mp4") not in qids)
+    check("tie-break: excluded HEIC is never queued",
+          "hot.heic" not in [os.path.basename(f) for s in srcdoc.get("units", [])
+                             for f in s.get("files", [])])
+    check("tie-break: queued units are a subset of plan review units",
+          all(next(u["tier"] for u in plan1["units"] if u["id"] == qid) == "review" for qid in qids))
+    frames = queue.get("units", [{}])[0].get("frames", []) if qids else []
+    hit_ts = {f["t"] for u in plan1["units"] if u["id"] in qids
+              for f in u["frames"] if f["tier"] != "safe"}
+    check("tie-break: queued frames are hit frames (1..3, instants match the plan)",
+          1 <= len(frames) <= 3 and all(f["t"] in hit_ts for f in frames), str(frames))
+    imgs = [os.path.join(exp, f["image"]) for f in frames]
+    check("tie-break: exported frames exist and are non-empty",
+          imgs and all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in imgs))
+    sizes_ok = True
+    for p in imgs:
+        pr = sh(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=width,height", "-of", "csv=p=0", p])
+        try:
+            w, h = [int(x) for x in pr.stdout.strip().split(",")[:2]]
+            sizes_ok = sizes_ok and max(w, h) <= 384 and max(w, h) > 0
+        except (ValueError, IndexError):
+            sizes_ok = False
+    check("tie-break: exported frames are low-res (longest side <= 384)", sizes_ok)
+    check("tie-break: export never writes inside the scanned root", tree(lib) == before)
+
+    qid = qids[0] if qids else "missing"
+    good = write_json(os.path.join(work, "tb_verdicts.json"), {"verdicts": [
+        {"id": qid, "verdict": "adult", "confidence": 0.9, "model": "host-model-1"}]})
+    r = sh([sys.executable, "-I", MERGE, qpath, good])
+    check("tie-break: merge suggests (adult -> suggest_sensitive)", r.returncode == 0, r.stderr[-300:])
+    sugg_path = os.path.join(exp, "tie_break_suggestions.json")
+    sugg = json.load(open(sugg_path, encoding="utf-8")) if os.path.isfile(sugg_path) else {}
+    smap = {s["id"]: s["suggestion"] for s in sugg.get("suggestions", [])}
+    check("tie-break: adult suggests sensitive, plan tier unchanged",
+          smap.get(qid) == "suggest_sensitive"
+          and tier_of(plan_of(out1), "d_dis.jpg") == "review")
+    abst = write_json(os.path.join(work, "tb_abstain.json"), {"verdicts": [
+        {"id": qid, "verdict": "abstain", "confidence": 0.5, "model": "host-model-1"}]})
+    r = sh([sys.executable, "-I", MERGE, qpath, abst])
+    sugg = json.load(open(sugg_path, encoding="utf-8")) if r.returncode == 0 else {}
+    smap = {s["id"]: s["suggestion"] for s in sugg.get("suggestions", [])}
+    check("tie-break: abstain keeps review", r.returncode == 0 and smap.get(qid) == "stays_review")
+    safev = write_json(os.path.join(work, "tb_safe.json"), {"verdicts": [
+        {"id": qid, "verdict": "not_adult", "confidence": 0.8, "model": "host-model-1"}]})
+    r = sh([sys.executable, "-I", MERGE, qpath, safev])
+    sugg = json.load(open(sugg_path, encoding="utf-8")) if r.returncode == 0 else {}
+    smap = {s["id"]: s["suggestion"] for s in sugg.get("suggestions", [])}
+    check("tie-break: not_adult suggests safe (still suggest-only)",
+          r.returncode == 0 and smap.get(qid) == "suggest_safe"
+          and tier_of(plan_of(out1), "d_dis.jpg") == "review")
+    offv = write_json(os.path.join(work, "tb_off.json"), {"verdicts": [
+        {"id": qid, "verdict": "adult", "confidence": 0.9, "model": "other-provider-x"}]})
+    r = sh([sys.executable, "-I", MERGE, qpath, offv])
+    check("tie-break: verdict from an unconsented provider merges with a warning",
+          r.returncode == 0 and "does not mention" in r.stderr, r.stderr[-200:])
+    onv = write_json(os.path.join(work, "tb_on.json"), {"verdicts": [
+        {"id": qid, "verdict": "adult", "confidence": 0.9, "model": "host-model-2"}]})
+    r = sh([sys.executable, "-I", MERGE, qpath, onv])
+    check("tie-break: verdict from the consented provider merges quietly",
+          r.returncode == 0 and "does not mention" not in r.stderr, r.stderr[-200:])
+    bad = write_json(os.path.join(work, "tb_bad.json"), {"verdicts": [
+        {"id": qid, "verdict": "maybe", "confidence": 0.9, "model": "host-model-1"}]})
+    check("tie-break: bad verdict is refused with exit 2",
+          sh([sys.executable, "-I", MERGE, qpath, bad]).returncode == 2)
+    unk = write_json(os.path.join(work, "tb_unk.json"), {"verdicts": [
+        {"id": "no-such-unit", "verdict": "adult", "confidence": 0.9, "model": "host-model-1"}]})
+    check("tie-break: unknown id is refused with exit 2",
+          sh([sys.executable, "-I", MERGE, qpath, unk]).returncode == 2)
+    r = sh([sys.executable, "-I", MERGE, qpath, good, "--delete-export"])
+    check("tie-break: --delete-export removes private frames and queue, keeps suggestions",
+          r.returncode == 0 and not os.path.isdir(os.path.join(exp, "frames"))
+          and not os.path.isfile(qpath)
+          and os.path.isfile(sugg_path))
+
+    # ---- advisor round: video end-to-end, gating, guards, merge edges ---------------
+    def fbdims(path):
+        pr = sh(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=width,height", "-of", "csv=p=0", path])
+        try:
+            return [int(x) for x in pr.stdout.strip().split(",")[:2]]
+        except (ValueError, IndexError):
+            return None
+
+    lib2 = os.path.join(work, "tb_lib2")
+    img(os.path.join(lib2, "d2_dis.jpg"))
+    vid(os.path.join(lib2, "v2_dis.mp4"), 3)
+    mock2 = write_json(os.path.join(work, "tb_mock2.json"), {"files": {
+        "d2_dis.jpg": {"det_core": 0.8, "second": 0.1},
+        "v2_dis.mp4": {"default": {"det_core": 0.02, "second": 0.05},
+                       "frames": {"15": {"det_core": 0.8, "second": 0.1}}},
+    }})
+    exp2 = os.path.join(work, "tb_export2")
+    stale = os.path.join(exp2, "frames", "%s_0.jpg" % ("9" * 16))
+    img(stale)  # previous-run leftover: the next export must clear it
+    keep = os.path.join(exp2, "frames", "user.jpg")
+    img(keep)  # a user file that happens to sit in frames/: never touched
+    out2 = os.path.join(work, "tb_out2")
+    r = scan([lib2], out2, mock2, ["--min-age", "0", "--export-review", exp2,
+                                   "--tie-break-provider", "host-model"])
+    check("tie-break: image+video disagree export runs", r.returncode == 0, r.stderr[-300:])
+    q2 = json.load(open(os.path.join(exp2, "review_queue.json"), encoding="utf-8")) \
+        if r.returncode == 0 else {}
+    plan2 = plan_of(out2) if r.returncode == 0 else {"units": []}
+    ids2 = {}
+    for u in plan2["units"]:
+        for f in u["files"]:
+            ids2[os.path.basename(f["path"])] = u["id"]
+    check("tie-break: image and video disagree units are queued",
+          sorted(u["id"] for u in q2.get("units", [])) == sorted(ids2.values()), str(q2.get("units", [])))
+    vunit = next((u for u in q2.get("units", []) if u["id"] == ids2.get("v2_dis.mp4")), {})
+    vframes = [os.path.join(exp2, f["image"]) for f in vunit.get("frames", [])]
+    check("tie-break: video frames exported via the video seek path (1..3, non-empty)",
+          1 <= len(vframes) <= 3
+          and all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in vframes))
+    vdims = [fbdims(p) for p in vframes]
+    check("tie-break: video frames are low-res and even-sided",
+          vdims and all(d and max(d) <= 384 and d[0] % 2 == 0 and d[1] % 2 == 0 for d in vdims),
+          str(vdims))
+    check("tie-break: stale frames from a previous export are cleared",
+          not os.path.isfile(stale))
+    check("tie-break: user files sitting in frames/ are never touched",
+          os.path.isfile(keep))
+    check("tie-break: settings record the stripped provider",
+          plan2.get("settings", {}).get("tie_break", {}).get("provider") == "host-model")
+    # M5: the queued video frame pins the hit instant (an export ignoring t would fail here)
+    vpath = os.path.join(lib2, "v2_dis.mp4")
+    vdur = fr.probe_duration(vpath)
+    vtimes = fr.merge_sample_times(fr.even_points(vdur, 20), fr.scene_times(vpath, 0.3), vdur)
+    check("tie-break: queued video frame carries the hit instant, not t=0",
+          len(vunit.get("frames", [])) == 1
+          and abs(vunit["frames"][0]["t"] - vtimes[15]) < 1e-6, str(vunit.get("frames")))
+    if vunit.get("frames"):
+        exp_img = os.path.join(exp2, vunit["frames"][0]["image"])
+        a_tmp, b_tmp = os.path.join(work, "m5a.jpg"), os.path.join(work, "m5b.jpg")
+        fr.export_review_frame(vpath, vunit["frames"][0]["t"], True, a_tmp, 384)
+        fr.export_review_frame(vpath, 0.0, True, b_tmp, 384)
+        check("tie-break: exported video frame matches the hit instant (not t=0 content)",
+              open(exp_img, "rb").read() == open(a_tmp, "rb").read()
+              and open(exp_img, "rb").read() != open(b_tmp, "rb").read())
+    # M1: only genuine model disagreement is queued (agreement stays local)
+    lib3 = os.path.join(work, "tb_lib3")
+    for n in ("agree_hi.jpg", "body_hi.jpg", "nosec.jpg", "lukewarm.jpg", "d3_dis.jpg"):
+        img(os.path.join(lib3, n))
+    mock3 = write_json(os.path.join(work, "tb_mock3.json"), {"files": {
+        "agree_hi.jpg": {"det_core": 0.55, "second": 0.9},
+        "body_hi.jpg": {"det_core": 0.0, "det_body": 0.6, "second": 0.9},
+        "nosec.jpg": {"det_core": 0.8},
+        "lukewarm.jpg": {"det_core": 0.4, "second": 0.45},
+        "d3_dis.jpg": {"det_core": 0.8, "second": 0.1},
+    }})
+    exp3b = os.path.join(work, "tb_export3b")
+    r = scan([lib3], os.path.join(work, "tb_out3b"), mock3,
+             ["--min-age", "0", "--export-review", exp3b, "--tie-break-provider", "host-model"])
+    q3b = json.load(open(os.path.join(exp3b, "review_queue.json"), encoding="utf-8")) \
+        if r.returncode == 0 else {}
+    plan3b = plan_of(os.path.join(work, "tb_out3b")) if r.returncode == 0 else {"units": []}
+    ids3 = {}
+    for u in plan3b["units"]:
+        for f in u["files"]:
+            ids3[os.path.basename(f["path"])] = u["id"]
+    check("tie-break: agreeing models stay local (both suggestive, body+second, missing second)",
+          r.returncode == 0
+          and sorted(u["id"] for u in q3b.get("units", []))
+          == sorted([ids3["lukewarm.jpg"], ids3["d3_dis.jpg"]]),
+          str([u["id"] for u in q3b.get("units", [])]))
+    # M2: re-exporting invalidates stale suggestions from an earlier merge
+    m2lib, m2exp = os.path.join(work, "tb_m2lib"), os.path.join(work, "tb_m2exp")
+    img(os.path.join(m2lib, "w.jpg"))
+    m2mock = write_json(os.path.join(work, "tb_m2mock.json"), {"files": {
+        "w.jpg": {"det_core": 0.8, "second": 0.1}}})
+    r = scan([m2lib], os.path.join(work, "tb_m2out"), m2mock,
+             ["--min-age", "0", "--export-review", m2exp, "--tie-break-provider", "host-model"])
+    m2q = os.path.join(m2exp, "review_queue.json")
+    m2sugg = os.path.join(m2exp, "tie_break_suggestions.json")
+    m2qid = json.load(open(m2q, encoding="utf-8"))["units"][0]["id"] if r.returncode == 0 else "?"
+    m2v = write_json(os.path.join(work, "tb_m2v.json"), {"verdicts": [
+        {"id": m2qid, "verdict": "adult", "confidence": 0.9, "model": "host-model-1"}]})
+    r2 = sh([sys.executable, "-I", MERGE, m2q, m2v])
+    check("tie-break: merge records the queue digest (suggestions tied to the queue)",
+          r2.returncode == 0
+          and json.load(open(m2sugg, encoding="utf-8")).get("queue_sha256")
+          == hashlib.sha256(open(m2q, "rb").read()).hexdigest())
+    r = scan([m2lib], os.path.join(work, "tb_m2out2"), m2mock,
+             ["--min-age", "0", "--export-review", m2exp, "--tie-break-provider", "host-model"])
+    check("tie-break: re-export removes stale suggestions from an earlier merge",
+          r.returncode == 0 and not os.path.isfile(m2sugg), r.stderr[-200:])
+
+    out3 = os.path.join(work, "tb_out3")
+    exp3 = os.path.join(work, "tb_export3")
+    r = scan([lib], out3, mock, ["--min-age", "0", "--export-review", exp3,
+                                 "--tie-break-provider", "host-model", "--no-second-opinion"])
+    q3 = json.load(open(os.path.join(exp3, "review_queue.json"), encoding="utf-8")) \
+        if r.returncode == 0 else None
+    check("tie-break: no second opinion -> empty queue, review stays local",
+          r.returncode == 0 and q3 is not None and q3.get("units") == []
+          and "no local second opinion" in r.stdout
+          and tier_of(plan_of(out3), "d_dis.jpg") == "review", r.stdout[-300:] + r.stderr[-300:])
+
+    for bad_size in ("0", "-1", "1", "15", "1025"):
+        r = scan([lib], os.path.join(work, "tb_out_sz"), mock,
+                 ["--min-age", "0", "--export-review", os.path.join(work, "tb_exp_sz"),
+                  "--tie-break-provider", "host-model", "--review-size", bad_size])
+        check("tie-break: --review-size %s is refused" % bad_size,
+              r.returncode != 0 and "16..1024" in (r.stderr + r.stdout))
+    r = scan([lib], os.path.join(work, "tb_out_ws"), mock,
+             ["--min-age", "0", "--export-review", os.path.join(work, "tb_exp_ws"),
+              "--tie-break-provider", "   "])
+    check("tie-break: whitespace-only provider is refused",
+          r.returncode != 0 and "needs --tie-break-provider" in (r.stderr + r.stdout))
+    link = os.path.join(work, "tb_link")
+    if not os.path.lexists(link):
+        os.symlink(lib, link)
+    r = scan([lib], os.path.join(work, "tb_out_link"), mock,
+             ["--min-age", "0", "--export-review", os.path.join(link, "inner"),
+              "--tie-break-provider", "host-model"])
+    check("tie-break: symlinked export inside a root is refused",
+          r.returncode != 0 and "OUTSIDE" in (r.stderr + r.stdout))
+
+    exp_odd = os.path.join(work, "tb_export_odd")
+    r = scan([lib], os.path.join(work, "tb_out_odd"), mock,
+             ["--min-age", "0", "--export-review", exp_odd,
+              "--tie-break-provider", "host-model", "--review-size", "385"])
+    qodd = json.load(open(os.path.join(exp_odd, "review_queue.json"), encoding="utf-8")) \
+        if r.returncode == 0 else {}
+    if not isinstance(qodd, dict):
+        qodd = {}
+    odd = [fbdims(os.path.join(exp_odd, f["image"]))
+           for u in qodd.get("units", []) for f in u["frames"]]
+    check("tie-break: odd review size accepted, frames capped and even-sided",
+          r.returncode == 0 and odd
+          and all(d and max(d) <= 385 and d[0] % 2 == 0 and d[1] % 2 == 0 for d in odd),
+          str(odd))
+    small_src = os.path.join(work, "small_src.jpg")
+    img(small_src)  # 160x120
+    o_noscale = os.path.join(work, "small_noscale.jpg")
+    check("tie-break: small sources are never upscaled",
+          fr.export_review_frame(small_src, 0.0, False, o_noscale, 384)
+          and fbdims(o_noscale) == [160, 120], str(fbdims(o_noscale)))
+    # L2: every hit candidate is tried, not just the first 3 (flaky extractions don't drop the unit)
+    import scan as scmod
+    l2img = os.path.join(work, "l2.jpg")
+    img(l2img)
+    real_exp = fr.export_review_frame
+    l2calls = []
+    def flaky_exp(src, t, is_video, dst, size=384):
+        l2calls.append(t)
+        if len(l2calls) <= 3:
+            return False
+        return real_exp(src, t, is_video, dst, size)
+    fr.export_review_frame = flaky_exp
+    try:
+        l2unit = {"id": "l2unit", "tier": "review", "reason": "t",
+                  "files": [{"path": l2img}],
+                  "frames": [{"file": "l2.jpg", "t": float(i), "det_core": 0.8,
+                              "second": 0.1, "tier": "review"} for i in range(5)]}
+        l2q = scmod.export_tie_break([l2unit], tiers.thresholds(),
+                                     os.path.join(work, "tb_l2exp"), "p", 64, True)
+    finally:
+        fr.export_review_frame = real_exp
+    check("tie-break: a unit survives when the first 3 extractions fail (all candidates tried)",
+          len(l2q) == 1 and 1 <= len(l2q[0]["frames"]) <= 3 and len(l2calls) == 5,
+          "calls=%s queued=%s" % (len(l2calls), len(l2q)))
+
+    hand = os.path.join(work, "tb_hand")
+    os.makedirs(os.path.join(hand, "frames"), exist_ok=True)
+    qhand = write_json(os.path.join(hand, "review_queue.json"),
+                       {"schema": 1, "tool": "media-sensitive-tie-break",
+                        "units": [{"id": "u1"}, {"id": "u2"}]})
+    partial = write_json(os.path.join(work, "tb_partial.json"), {"verdicts": [
+        {"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "m1"}]})
+    r = sh([sys.executable, "-I", MERGE, qhand, partial])
+    sugg = json.load(open(os.path.join(hand, "tie_break_suggestions.json"), encoding="utf-8")) \
+        if r.returncode == 0 else {}
+    smap = {s["id"]: s for s in sugg.get("suggestions", [])}
+    check("tie-break: missing verdict keeps stays_review",
+          r.returncode == 0 and smap.get("u1", {}).get("suggestion") == "suggest_sensitive"
+          and smap.get("u2", {}).get("suggestion") == "stays_review"
+          and smap.get("u2", {}).get("verdict") == "abstain"
+          and smap.get("u2", {}).get("confidence") == 0.0
+          and smap.get("u2", {}).get("model") == "none (no verdict)")
+    check("tie-break: suggestions carry schema/tool/queue-sha/model/verdict and are id-sorted",
+          sugg.get("schema") == 1 and sugg.get("tool") == "media-sensitive-tie-break-suggestions"
+          and "queue" not in sugg
+          and sugg.get("queue_name") == os.path.basename(qhand)
+          and sugg.get("queue_sha256") == hashlib.sha256(open(qhand, "rb").read()).hexdigest()
+          and smap.get("u1", {}).get("model") == "m1"
+          and smap.get("u1", {}).get("verdict") == "adult"
+          and smap.get("u1", {}).get("confidence") == 0.9
+          and [s["id"] for s in sugg.get("suggestions", [])] == ["u1", "u2"])
+
+    bad_verdicts = {
+        "bool confidence true": [{"id": "u1", "verdict": "adult", "confidence": True, "model": "m"}],
+        "bool confidence false": [{"id": "u1", "verdict": "adult", "confidence": False, "model": "m"}],
+        "NaN confidence": [{"id": "u1", "verdict": "adult", "confidence": float("nan"), "model": "m"}],
+        "confidence above 1": [{"id": "u1", "verdict": "adult", "confidence": 1.5, "model": "m"}],
+        "negative confidence": [{"id": "u1", "verdict": "adult", "confidence": -0.1, "model": "m"}],
+        "missing confidence": [{"id": "u1", "verdict": "adult", "model": "m"}],
+        "string confidence": [{"id": "u1", "verdict": "adult", "confidence": "0.9", "model": "m"}],
+        "empty model": [{"id": "u1", "verdict": "adult", "confidence": 0.9, "model": ""}],
+        "whitespace model": [{"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "  "}],
+        "duplicate verdict ids": [{"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "m"},
+                                  {"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "m"}],
+        "unhashable verdict id": [{"id": ["u1"], "verdict": "adult", "confidence": 0.9, "model": "m"}],
+        "missing verdict id": [{"verdict": "adult", "confidence": 0.9, "model": "m"}],
+        "empty verdict id": [{"id": "", "verdict": "adult", "confidence": 0.9, "model": "m"}],
+        "non-object verdict": ["u1"],
+    }
+    for name, vlist in bad_verdicts.items():
+        p = write_json(os.path.join(work, "tb_rv.json"), {"verdicts": vlist})
+        r = sh([sys.executable, "-I", MERGE, qhand, p])
+        check("tie-break: %s refused with exit 2, no traceback" % name,
+              r.returncode == 2 and "Traceback" not in r.stderr, r.stderr[-200:])
+    bad_queues = {
+        "unit without id": {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"tier": "review"}]},
+        "unhashable queue id": {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"id": ["u1"]}]},
+        "empty queue id": {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"id": ""}]},
+        "duplicate queue ids": {"schema": 1, "tool": "media-sensitive-tie-break",
+                               "units": [{"id": "u1"}, {"id": "u1"}]},
+        "wrong tool": {"schema": 1, "tool": "other-tool", "units": [{"id": "u1"}]},
+        "missing tool": {"schema": 1, "units": [{"id": "u1"}]},
+        "wrong schema": {"schema": 3, "tool": "media-sensitive-tie-break", "units": []},
+        "units not a list": {"schema": 1, "tool": "media-sensitive-tie-break", "units": {}},
+        "verdicts not a list": None,
+    }
+    for name, qdoc in bad_queues.items():
+        qf = write_json(os.path.join(work, "tb_rq.json"), qdoc if qdoc is not None else
+                        {"schema": 1, "tool": "media-sensitive-tie-break", "units": []})
+        vf = write_json(os.path.join(work, "tb_rv2.json"),
+                        {"verdicts": {}} if qdoc is None
+                        else {"verdicts": [{"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "m"}]})
+        r = sh([sys.executable, "-I", MERGE, qf, vf])
+        check("tie-break: %s refused with exit 2, no traceback" % name,
+              r.returncode == 2 and "Traceback" not in r.stderr, r.stderr[-200:])
+    with open(os.path.join(work, "tb_malformed.json"), "w", encoding="utf-8") as fh:
+        fh.write("{not json")
+    r = sh([sys.executable, "-I", MERGE, qhand, os.path.join(work, "tb_malformed.json")])
+    check("tie-break: malformed verdicts JSON refused with exit 2", r.returncode == 2)
+    hugev = write_json(os.path.join(work, "tb_huge.json"), {"verdicts": [
+        {"id": "u1", "verdict": "adult", "confidence": 10 ** 400, "model": "m"}]})
+    r = sh([sys.executable, "-I", MERGE, qhand, hugev])
+    check("tie-break: huge integer confidence refused with exit 2, no traceback",
+          r.returncode == 2 and "Traceback" not in r.stderr, r.stderr[-200:])
+
+    def tb_marker(d):
+        return write_json(os.path.join(d, ".tie-break-export"),
+                          {"tool": "media-sensitive-tie-break", "version": "t"})
+
+    he = os.path.join(work, "tb_he")
+    os.makedirs(os.path.join(he, "frames"), exist_ok=True)
+    img(os.path.join(he, "frames", "%s_0.jpg" % ("b" * 16)))
+    tb_marker(he)
+    qhe = write_json(os.path.join(he, "review_queue.json"),
+                     {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"id": "u1"}]})
+    vg = write_json(os.path.join(work, "tb_vg.json"), {"verdicts": [
+        {"id": "u1", "verdict": "not_adult", "confidence": 0.8, "model": "m"}]})
+    r = sh([sys.executable, "-I", MERGE, qhe, vg, "--delete-export"])
+    check("tie-break: --delete-export removes frames+queue, keeps suggestions",
+          r.returncode == 0 and not os.path.exists(os.path.join(he, "frames"))
+          and not os.path.isfile(qhe)
+          and os.path.isfile(os.path.join(he, "tie_break_suggestions.json")))
+    he2 = os.path.join(work, "tb_he2")
+    os.makedirs(he2, exist_ok=True)  # no frames/ dir at all
+    tb_marker(he2)
+    qhe2 = write_json(os.path.join(he2, "review_queue.json"),
+                      {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"id": "u1"}]})
+    r = sh([sys.executable, "-I", MERGE, qhe2, vg, "--delete-export"])
+    check("tie-break: --delete-export with no frames dir still merges",
+          r.returncode == 0 and not os.path.isfile(qhe2)
+          and os.path.isfile(os.path.join(he2, "tie_break_suggestions.json")))
+
+    # H2: a queue without the tie-break tool is not an export dir: refuse, delete nothing
+    evil = os.path.join(work, "tb_evil")
+    os.makedirs(os.path.join(evil, "frames", "sub"), exist_ok=True)
+    open(os.path.join(evil, "frames", "keep.jpg"), "w").write("precious")
+    open(os.path.join(evil, "frames", "sub", "deep.txt"), "w").write("precious")
+    qevil = write_json(os.path.join(evil, "review_queue.json"), {"schema": 1, "units": []})
+    vevil = write_json(os.path.join(work, "tb_vevil.json"), {"verdicts": []})
+    r = sh([sys.executable, "-I", MERGE, qevil, vevil, "--delete-export"])
+    check("tie-break: --delete-export refuses a queue without the tie-break tool (frames intact)",
+          r.returncode == 2 and "Traceback" not in r.stderr
+          and os.path.isfile(os.path.join(evil, "frames", "keep.jpg"))
+          and os.path.isfile(os.path.join(evil, "frames", "sub", "deep.txt"))
+          and os.path.isfile(qevil), r.stderr[-200:])
+    # M3: a symlinked frames/ refuses BEFORE anything is recorded
+    m3 = os.path.join(work, "tb_m3")
+    os.makedirs(os.path.join(m3, "real"), exist_ok=True)
+    os.symlink(os.path.join(m3, "real"), os.path.join(m3, "frames"))
+    tb_marker(m3)
+    qm3 = write_json(os.path.join(m3, "review_queue.json"),
+                     {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"id": "u1"}]})
+    r = sh([sys.executable, "-I", MERGE, qm3, vg, "--delete-export"])
+    check("tie-break: --delete-export refuses a symlinked frames dir (nothing recorded)",
+          r.returncode == 2 and "Traceback" not in r.stderr
+          and not os.path.isfile(os.path.join(m3, "tie_break_suggestions.json"))
+          and os.path.isfile(qm3), r.stderr[-200:])
+    # unknown files in frames/ are preserved; only tool-named frames are removed
+    hp = os.path.join(work, "tb_hp")
+    os.makedirs(os.path.join(hp, "frames"), exist_ok=True)
+    img(os.path.join(hp, "frames", "%s_0.jpg" % ("c" * 16)))
+    open(os.path.join(hp, "frames", "keep.jpg"), "w").write("precious")
+    tb_marker(hp)
+    qhp = write_json(os.path.join(hp, "review_queue.json"),
+                     {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"id": "u1"}]})
+    r = sh([sys.executable, "-I", MERGE, qhp, vg, "--delete-export"])
+    check("tie-break: --delete-export preserves unknown files in frames/",
+          r.returncode == 0
+          and not os.path.isfile(os.path.join(hp, "frames", "%s_0.jpg" % ("c" * 16)))
+          and os.path.isfile(os.path.join(hp, "frames", "keep.jpg"))
+          and not os.path.isfile(qhp)
+          and os.path.isfile(os.path.join(hp, "tie_break_suggestions.json")), r.stderr[-200:])
 
 
 # ---- apply / undo ----------------------------------------------------------------------------
@@ -427,15 +1099,15 @@ def apply_tests(work):
         w = os.path.join(work, name)
         lib, out = os.path.join(w, "lib"), os.path.join(w, "out")
         os.makedirs(out)
-        put(lib, "2021/IMG_0001.heic", b"still-1")
+        put(lib, "2021/IMG_0001.jpg", b"still-1")
         put(lib, "2021/IMG_0001.mov", b"live-1")
         put(lib, "2021/IMG_0001.xmp", b"<x1/>")
-        put(lib, "2021/IMG_0001.heic.json", b"{}")
+        put(lib, "2021/IMG_0001.jpg.json", b"{}")
         put(lib, "misc/solo.jpg", b"solo")
         put(lib, "misc/review.jpg", b"rev")
         put(lib, "misc/clean.jpg", b"clean")
-        units = [("sensitive", [("2021/IMG_0001.heic", "image"), ("2021/IMG_0001.mov", "video")],
-                  ["2021/IMG_0001.xmp", "2021/IMG_0001.heic.json"], {"capture_date": "2021-05-01T12:00:00"}),
+        units = [("sensitive", [("2021/IMG_0001.jpg", "image"), ("2021/IMG_0001.mov", "video")],
+                  ["2021/IMG_0001.xmp", "2021/IMG_0001.jpg.json"], {"capture_date": "2021-05-01T12:00:00"}),
                  ("sensitive", [("misc/solo.jpg", "image")], [], {}),
                  ("review", [("misc/review.jpg", "image")], [], {}),
                  ("safe", [("misc/clean.jpg", "image")], [], {})]
@@ -461,8 +1133,8 @@ def apply_tests(work):
     after = snap(lib)
     check("rename: every unit member gets .nsfw (still, Live Photo video, xmp, json sidecar)",
           r.returncode == 0 and all(k in after for k in (
-              "2021/IMG_0001.nsfw.heic", "2021/IMG_0001.nsfw.mov", "2021/IMG_0001.nsfw.xmp",
-              "2021/IMG_0001.nsfw.heic.json", "misc/solo.nsfw.jpg")), r.stdout + r.stderr)
+              "2021/IMG_0001.nsfw.jpg", "2021/IMG_0001.nsfw.mov", "2021/IMG_0001.nsfw.xmp",
+              "2021/IMG_0001.nsfw.jpg.json", "misc/solo.nsfw.jpg")), r.stdout + r.stderr)
     check("rename: only the selected tier (sensitive) is touched",
           "misc/review.jpg" in after and "misc/clean.jpg" in after and len(after) == len(before))
     check("rename: content byte-identical", sorted(after.values()) == sorted(before.values()))
@@ -495,7 +1167,7 @@ def apply_tests(work):
     run_apply([plan, "--disposition", "rename", "--only", only, "--apply"])
     s = snap(lib)
     check("--only: exactly the rows the user marked `sensitive`",
-          "misc/review.nsfw.jpg" in s and "misc/solo.jpg" in s and "2021/IMG_0001.heic" in s)
+          "misc/review.nsfw.jpg" in s and "misc/solo.jpg" in s and "2021/IMG_0001.jpg" in s)
     run_undo([jr])
     check("undo after --only restores everything", snap(lib) == before)
 
@@ -504,11 +1176,11 @@ def apply_tests(work):
     ds = snap(dest)
     check("move: unit kept together under _sensivel/<capture year>/, sidecars included",
           r.returncode == 0 and all(k in ds for k in (
-              "_sensivel/2021/IMG_0001.heic", "_sensivel/2021/IMG_0001.mov", "_sensivel/2021/IMG_0001.xmp",
-              "_sensivel/2021/IMG_0001.heic.json")), r.stdout)
+              "_sensivel/2021/IMG_0001.jpg", "_sensivel/2021/IMG_0001.mov", "_sensivel/2021/IMG_0001.xmp",
+              "_sensivel/2021/IMG_0001.jpg.json")), r.stdout)
     check("move: no capture date in the plan -> sem-data (never invented)", "_sensivel/sem-data/solo.jpg" in ds)
     check("move: originals gone, others untouched",
-          "2021/IMG_0001.heic" not in snap(lib) and "misc/review.jpg" in snap(lib))
+          "2021/IMG_0001.jpg" not in snap(lib) and "misc/review.jpg" in snap(lib))
     check("move: folder permissions inherited (no 0700)",
           (os.stat(os.path.join(dest, "_sensivel")).st_mode & 0o777) == (os.stat(dest).st_mode & 0o777))
     r = run_undo([jr])
@@ -520,7 +1192,7 @@ def apply_tests(work):
     ds = snap(dest)
     check("quarantine: _sensivel/_quarentena/<relative path>, sidecars included",
           r.returncode == 0 and all(k in ds for k in (
-              "_sensivel/_quarentena/2021/IMG_0001.heic", "_sensivel/_quarentena/2021/IMG_0001.xmp",
+              "_sensivel/_quarentena/2021/IMG_0001.jpg", "_sensivel/_quarentena/2021/IMG_0001.xmp",
               "_sensivel/_quarentena/2021/IMG_0001.mov", "_sensivel/_quarentena/misc/solo.jpg")), r.stdout)
     r = run_undo([jr])
     check("undo of quarantine: byte-identical", snap(lib) == before and r.returncode == 0, r.stdout)
@@ -543,7 +1215,7 @@ def apply_tests(work):
           r.returncode == 0 and os.path.exists(stray) and len(snap(dest)) == 1, r.stdout)
     r = run_undo([jr])
     check("undo after purge reports what cannot be restored",
-          "cannot be restored" in r.stdout and "solo.jpg" in r.stdout and "heic" in r.stdout, r.stdout)
+          "cannot be restored" in r.stdout and "solo.jpg" in r.stdout and "IMG_0001" in r.stdout, r.stdout)
 
     # a quarantined file modified afterwards is never purged and blocks its unit's undo
     lib, out, plan, dest = world("a2")
@@ -571,7 +1243,7 @@ def apply_tests(work):
     r = run_apply([plan, "--disposition", "rename", "--apply"])
     s = snap(lib)
     check("collision: only the colliding unit is refused, the other one proceeds",
-          r.returncode == 3 and "misc/solo.nsfw.jpg" in s and "2021/IMG_0001.heic" in s, r.stdout)
+          r.returncode == 3 and "misc/solo.nsfw.jpg" in s and "2021/IMG_0001.jpg" in s, r.stdout)
     put(dest, "_sensivel/sem-data/review.jpg", b"x")
     r = run_apply([plan, "--disposition", "move", "--dest", dest, "--tiers", "sensitive,review", "--apply"])
     check("move collision refuses the unit, never overwrites",
@@ -741,6 +1413,349 @@ def photos_guard():
                            capture_output=True, text=True)
     print(guard.stdout, end="")
     check("X01 Photos-library guard tests (test_photos_guard.py)", guard.returncode == 0, guard.stdout[-800:])
+
+
+
+
+# ---- Live Photo / HEIC exclusion (user rule 2026-12-10) -----------------------------------------
+HEIC_BYTES = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic" + b"\0" * 64
+
+
+def exclusion_tests(work):
+    root = os.path.join(work, "excl_lib")
+    out = os.path.join(work, "excl_out")
+    log = os.path.join(work, "excl_calls.jsonl")
+    put(root, "pic.heic", HEIC_BYTES)
+    put(root, "UPPER.HEIC", HEIC_BYTES)
+    put(root, "renamed.jpg", HEIC_BYTES)            # HEIC content, .jpg name
+    img(os.path.join(root, "livej.jpg"))             # JPG + MOV Live pair
+    vid(os.path.join(root, "livej.mov"), dur=2)
+    sh(["exiftool", "-q", "-overwrite_original", "-Keys:ContentIdentifier=AAAA-1111", os.path.join(root, "livej.mov")])
+    old(os.path.join(root, "livej.mov"))
+    put(root, "liveh.heic", HEIC_BYTES)              # HEIC + MOV Live pair
+    vid(os.path.join(root, "liveh.mov"), dur=2)
+    sh(["exiftool", "-q", "-overwrite_original", "-Keys:ContentIdentifier=BBBB-2222", os.path.join(root, "liveh.mov")])
+    old(os.path.join(root, "liveh.mov"))
+    vid(os.path.join(root, "orphan_motion.mov"), dur=2)  # motion file whose still is elsewhere
+    sh(["exiftool", "-q", "-overwrite_original", "-Keys:ContentIdentifier=CCCC-3333", os.path.join(root, "orphan_motion.mov")])
+    old(os.path.join(root, "orphan_motion.mov"))
+    img(os.path.join(root, "plain.jpg"))
+    vid(os.path.join(root, "plain.mp4"), dur=2)
+    plain, excl_names = {"plain.jpg", "plain.mp4"}, ["pic.heic", "UPPER.HEIC", "renamed.jpg", "livej.jpg",
+                                                     "livej.mov", "liveh.heic", "liveh.mov", "orphan_motion.mov"]
+    hot = {"det_core": 0.9, "second": 0.9}
+    mock = write_json(os.path.join(work, "excl_mock.json"), {"call_log": log,
+                      "files": {n: hot for n in excl_names + sorted(plain)}})
+    before = snap(root)
+    r = scan([root], out, mock=mock)
+    check("excl: scan ok", r.returncode == 0, r.stdout + r.stderr)
+    with open(log, encoding="utf-8") as fh:
+        calls = [json.loads(l) for l in fh if l.strip()]
+    keys = {c["key"] for c in calls}
+    check("excl: classifier only saw plain files", keys == plain, str(keys))
+    check("excl: plain files reached the classifier", len(calls) >= 2)
+    plan = plan_of(out)
+    ex = {os.path.basename(e["path"]): e for e in plan["excluded"]}
+    check("excl: every Live/HEIC file listed as excluded", sorted(ex) == sorted(excl_names), str(sorted(ex)))
+    check("excl: reason string", all(e["reason"] == "user rule: Live Photo/HEIC" for e in ex.values()))
+    check("excl: renamed HEIC caught by content", "content" in ex["renamed.jpg"]["detail"])
+    check("excl: plan summary count", plan["summary"]["excluded"] == len(excl_names))
+    unit_names = {os.path.basename(f["path"]) for u in plan["units"] for f in u["files"]}
+    check("excl: only plain files are units", unit_names == plain, str(unit_names))
+    thumbs = os.listdir(os.path.join(out, "thumbs"))
+    ids = {u["id"] for u in plan["units"]}
+    check("excl: thumbnails only for plain units", len(thumbs) >= 1 and all(t[:-4] in ids for t in thumbs), str(thumbs))
+    with open(os.path.join(out, "summary.txt"), encoding="utf-8") as fh:
+        summ = fh.read()
+    check("excl: summary.txt count", "excluded      : %d" % len(excl_names) in summ, summ)
+    with open(os.path.join(out, "report.html"), encoding="utf-8") as fh:
+        html_ = fh.read()
+    check("excl: report.html has no excluded file or thumb", not any(n in html_ for n in excl_names)
+          and html_.count("<img") == len(thumbs))
+    check("excl: scan left the library untouched", snap(root) == before)
+
+    # apply/undo refuse excluded paths even if the plan or review.csv is edited
+    heic = os.path.join(root, "pic.heic")
+    forged = os.path.join(work, "forged_plan.json")
+    mkplan(forged, root, [("sensitive", [("pic.heic", "image")], [], {})])      # no `excluded` list at all
+    r = run_apply([forged, "--disposition", "rename", "--apply"])
+    check("excl: apply refuses a HEIC forged into the plan", r.returncode == 1 and "never touched" in r.stdout, r.stdout)
+    forged2 = os.path.join(work, "forged_plan2.json")
+    p2 = mkplan(forged2, root, [("sensitive", [("livej.jpg", "image"), ("livej.mov", "video")], [], {})])
+    p2["excluded"] = [{"path": os.path.join(root, "livej.jpg"), "reason": "x"}]
+    write_json(forged2, p2)
+    r = run_apply([forged2, "--disposition", "rename", "--apply"])
+    check("excl: apply refuses a plan-listed excluded file", r.returncode == 1, r.stdout)
+    r = run_apply([os.path.join(out, "plan.json"), "--disposition", "rename", "--tiers", "sensitive,review", "--apply"])
+    check("excl: real plan applies only plain files (no excluded unit exists)", r.returncode == 0 and
+          all(not os.path.exists(os.path.join(root, n)) is False for n in excl_names), r.stdout)
+    csvp = os.path.join(work, "edited_review.csv")
+    with open(csvp, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["tier", "path", "decision (keep / sensitive)"])
+        w.writerow(["review", os.path.join(root, "liveh.mov"), "sensitive"])
+    r = run_apply([os.path.join(out, "plan.json"), "--disposition", "rename", "--only", csvp, "--apply"])
+    check("excl: review.csv row of an excluded file is refused", r.returncode == 1 and "excluded" in r.stdout, r.stdout + r.stderr)
+    jr = os.path.join(work, "excl_journal.jsonl")
+    with open(jr, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"action": "apply", "unit": "u", "src": heic, "dst": heic + ".x", "sha256": "0",
+                             "disposition": "rename", "role": "image", "time": "t"}) + "\n")
+    r = run_undo([jr])
+    check("excl: undo refuses an excluded path in the journal", r.returncode == 1 and "REFUSED" in r.stdout, r.stdout)
+    check("excl: Live/HEIC files never changed", all(snap(root).get(n) == before[n] for n in excl_names))
+
+
+# ---- S08: one unit = one capture (shared builder, same rules as media-organize) ------
+def grouping_tests(work):
+    """Same stem is NOT evidence: files of different captures stay separate, provable
+    pairs (short same-stem motion part, equal Takeout times, agreeing edited copy)
+    stay together. All fixtures are S09-safe (no ContentIdentifier, no HEIC)."""
+    lib = os.path.join(work, "grp_lib")
+    out = os.path.join(work, "grp_out")
+
+    def still(path, dto):
+        img(path)
+        if dto:
+            r = sh(["exiftool", "-q", "-overwrite_original", "-DateTimeOriginal=" + dto, path])
+            assert r.returncode == 0, r.stderr
+            old(path)
+
+    def motion(path, dur, dto=None):
+        vid(path, dur=dur)
+        if dto:
+            r = sh(["exiftool", "-q", "-overwrite_original", "-DateTimeOriginal=" + dto, path])
+            assert r.returncode == 0, r.stderr
+            old(path)
+
+    def takeout_pair(d, stem, ts_still, ts_video, dur=3):
+        s, v = os.path.join(d, stem + ".jpg"), os.path.join(d, stem + ".mp4")
+        img(s)
+        old(s)
+        vid(v, dur=dur)
+        for p, ts in ((s, ts_still), (v, ts_video)):
+            with open(p + ".supplemental-metadata.json", "w", encoding="utf-8") as fh:
+                json.dump({"photoTakenTime": {"timestamp": str(ts)}}, fh)
+            old(p + ".supplemental-metadata.json")
+
+    # same stem, 3 years apart (both timed) -> 2 units; kind rule: JPG + PNG -> 2 units
+    still(os.path.join(lib, "a", "S1a.jpg"), "2022:05:05 10:00:00")
+    motion(os.path.join(lib, "a", "S1a.mp4"), dur=6, dto="2019:01:01 08:00:00")
+    still(os.path.join(lib, "a", "S3.JPG"), "2021:07:07 07:07:07")
+    still(os.path.join(lib, "a", "S3.PNG"), "2021:07:07 07:07:07")
+    # short same-stem motion part without any capture time -> 1 unit (E1c)
+    still(os.path.join(lib, "b", "S1b.jpg"), "2022:05:05 10:00:00")
+    motion(os.path.join(lib, "b", "S1b.mp4"), dur=3)
+    # Takeout: same stem, own jsons 3 years apart -> 2 units; equal json times -> 1 unit
+    takeout_pair(os.path.join(lib, "t"), "T6", 1500000000, 1594608000)
+    takeout_pair(os.path.join(lib, "t"), "T7", 1400000000, 1400000000)
+    # edited copy with agreeing capture time joins; contradicting one stands alone
+    still(os.path.join(lib, "e", "E5.jpg"), "2020:02:02 02:02:02")
+    still(os.path.join(lib, "e", "E5-edited.jpg"), "2020:02:02 02:02:02")
+    still(os.path.join(lib, "e", "E6.jpg"), "2020:03:03 03:03:03")
+    still(os.path.join(lib, "e", "E6-editada.jpg"), "2021:03:03 03:03:03")
+
+    names = ["S1a.jpg", "S1a.mp4", "S3.JPG", "S3.PNG", "S1b.jpg", "S1b.mp4",
+             "T6.jpg", "T6.mp4", "T7.jpg", "T7.mp4",
+             "E5.jpg", "E5-edited.jpg", "E6.jpg", "E6-editada.jpg"]
+    mock = write_json(os.path.join(work, "grp_mock.json"),
+                      {"files": {n: {"det_core": 0.0, "second": 0.0} for n in names}})
+    r = scan([lib], out, mock, ["--min-age", "0"])
+    check("S08: scan runs", r.returncode == 0, r.stderr[-300:] + r.stdout[-300:])
+    plan = plan_of(out)
+    units = [sorted(os.path.basename(f["path"]) for f in u["files"]) for u in plan["units"]]
+
+    def unit_of(base):
+        found = [u for u in units if base in u]
+        return found[0] if len(found) == 1 else found
+
+    check("S08: same stem 3 years apart -> 2 units", unit_of("S1a.jpg") == ["S1a.jpg"]
+          and unit_of("S1a.mp4") == ["S1a.mp4"], str(units))
+    check("S08: JPG + PNG same stem and time -> 2 units (kind rule)", unit_of("S3.JPG") == ["S3.JPG"]
+          and unit_of("S3.PNG") == ["S3.PNG"], str(units))
+    check("S08: short same-stem motion part, no Live ID -> 1 unit",
+          unit_of("S1b.jpg") == ["S1b.jpg", "S1b.mp4"], str(units))
+    check("S08: Takeout same stem, own jsons 3 years apart -> 2 units",
+          unit_of("T6.jpg") == ["T6.jpg"] and unit_of("T6.mp4") == ["T6.mp4"], str(units))
+    check("S08: Takeout pair with equal json times -> 1 unit",
+          unit_of("T7.jpg") == ["T7.jpg", "T7.mp4"], str(units))
+    check("S08: edited copy with agreeing time -> same unit",
+          unit_of("E5.jpg") == ["E5-edited.jpg", "E5.jpg"], str(units))
+    check("S08: edited copy with contradicting time -> own unit",
+          unit_of("E6-editada.jpg") == ["E6-editada.jpg"] and unit_of("E6.jpg") == ["E6.jpg"],
+          str(units))
+    check("S08: every scanned file in exactly one unit",
+          sorted(b for u in units for b in u) == sorted(names), str(units))
+
+
+# ---- P1/P3: placeholders and fresh files are never read --------------------------------
+def _sparse_base(work):
+    """A temp dir on a filesystem that reports st_blocks == 0 for sparse files
+    (tmpfs; ZFS reports 1 - environmental, like O06 L8). None if nowhere found."""
+    for cand in (tempfile.gettempdir(), "/tmp", "/dev/shm"):
+        try:
+            d = tempfile.mkdtemp(prefix="ms-sparse-", dir=cand)
+        except OSError:
+            continue
+        f = os.path.join(d, "probe")
+        try:
+            with open(f, "wb"):
+                pass
+            os.truncate(f, 2 << 20)
+            st = os.lstat(f)
+        except OSError:
+            st = None
+        finally:
+            try:
+                os.unlink(f)
+            except OSError:
+                pass
+        if st is not None and st.st_size > 0 and getattr(st, "st_blocks", 1) == 0:
+            return d
+        try:
+            os.rmdir(d)
+        except OSError:
+            pass
+    return None
+
+
+def placeholder_noread_tests(work):
+    """P1: cloud placeholders (sparse dataless files) are never passed to exiftool
+    (a read would trigger the download); P3: fresh files are not read for grouping
+    either, and the whole unit waits. A logging exiftool shim in PATH records every
+    argfile: the placeholder must appear 0 times while a normal file is read (so a
+    broken shim cannot fake the pass). Fails on the previous scan.py (placeholders
+    went into `paths`). The placeholder needs a filesystem that reports st_blocks
+    == 0 for sparse files; when none is found the placeholder assertions are
+    skipped as environmental (like O06 L8)."""
+    if not shutil.which("exiftool"):
+        check("P1: exiftool present for the no-read test", False, "exiftool not found")
+        return
+    real_exif = shutil.which("exiftool")
+    sparse_base = _sparse_base(work)
+    sparse_ok = sparse_base is not None
+    lib_base = sparse_base or work
+    lib = os.path.join(lib_base, "noread_lib")
+    out = os.path.join(work, "noread_out")
+    os.makedirs(lib, exist_ok=True)
+    normal = os.path.join(lib, "N.jpg")
+    img(normal)
+    r = sh(["exiftool", "-q", "-overwrite_original", "-DateTimeOriginal=2021:06:06 06:06:06", normal])
+    assert r.returncode == 0, r.stderr
+    old(normal)
+    ph = os.path.join(lib, "PH.jpg")
+    with open(ph, "wb"):
+        pass
+    os.truncate(ph, 2 << 20)  # all-hole sparse stub, like an undownloaded placeholder
+    old(ph)
+    st = os.lstat(ph)
+    if not sparse_ok or not (st.st_size > 0 and getattr(st, "st_blocks", 1) == 0):
+        sparse_ok = False
+        os.unlink(ph)  # no sparse support here: do not pollute the run
+    young = os.path.join(lib, "young.jpg")
+    img(young)
+    os.utime(young, None)  # modified just now -> fresh under --min-age
+    shimdir = os.path.join(work, "shim")
+    os.makedirs(shimdir, exist_ok=True)
+    log = os.path.join(work, "exiftool.log")
+    # NB: exiftool_json passes "-@" and the argfile as two arguments.
+    with open(os.path.join(shimdir, "exiftool"), "w", encoding="utf-8") as fh:
+        fh.write('#!/bin/sh\nprev=""\nfor a in "$@"; do\n'
+                 '  if [ "$prev" = "-@" ]; then cat "$a" >> "$MS_EXIFLOG" 2>/dev/null; fi\n'
+                 '  prev="$a"\ndone\n'
+                 'exec "%s" "$@"\n' % real_exif)
+    os.chmod(os.path.join(shimdir, "exiftool"), 0o755)
+    with open(log, "w", encoding="utf-8"):
+        pass
+    mock = write_json(os.path.join(work, "noread_mock.json"),
+                      {"files": {"N.jpg": {"det_core": 0.9, "second": 0.9},
+                                 "young.jpg": {"det_core": 0.0, "second": 0.0}}})
+    # NB: HOME is left alone (the exiftool wrapper resolves its perl libs via
+    # $HOME); XDG_CACHE_HOME points at temp so nothing lands in the real cache.
+    env = dict(os.environ, PATH=shimdir + os.pathsep + os.environ.get("PATH", ""),
+               MS_EXIFLOG=log, XDG_CACHE_HOME=os.path.join(work, "noread_home"))
+    r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib,
+                        "--out", out, "--mock", mock, "--min-age", "60"],
+                       capture_output=True, text=True, env=env)
+    check("P1: scan runs with the logging exiftool shim", r.returncode == 0,
+          r.stderr[-300:] + r.stdout[-300:])
+    if r.returncode != 0:
+        if sparse_base:
+            shutil.rmtree(sparse_base, ignore_errors=True)
+        return
+    with open(log, encoding="utf-8") as fh:
+        seen = fh.read()
+    check("P1: normal file is read by exiftool (the shim observes reads)", "N.jpg" in seen, seen[-300:])
+    if sparse_ok:
+        check("P1: placeholder passed to exiftool 0 times", "PH.jpg" not in seen, seen[-500:])
+    else:
+        check("P1: placeholder never read (SKIPPED: no sparse-capable FS found)", True)
+    plan = plan_of(out)
+    units = [os.path.basename(f["path"]) for u in plan["units"] for f in u["files"]]
+    if sparse_ok:
+        check("P1: placeholder unit waits (not analysed)", "PH.jpg" not in units, str(units))
+        sk = {s["path"]: s["reason"] for s in plan.get("skipped", [])}
+        check("P1: placeholder skipped as not downloaded",
+              any("PH.jpg" in p and "download" in sk[p] for p in sk), str(sk))
+    check("P3: fresh unit waits (not analysed, whole unit held back)", "young.jpg" not in units, str(units))
+    sk = {os.path.basename(s["path"]): s["reason"] for s in plan.get("skipped", [])}
+    check("P3: fresh file skipped with the min-age reason", "modified less" in sk.get("young.jpg", ""), str(sk))
+    check("P3: fresh file read at most once (S09 exclusion only, never for grouping)",
+          seen.count("young.jpg") <= 1, "%d read(s)" % seen.count("young.jpg"))
+    if sparse_base:
+        shutil.rmtree(sparse_base, ignore_errors=True)
+
+
+# ---- P2: the Takeout json travels with the unit -----------------------------------------
+def takeout_sidecar_tests(work):
+    """P2: the Takeout .json is part of the unit's sidecars, so apply renames/moves
+    it with the photo (geo data never orphaned). End-to-end: scan a jpg+json pair,
+    then apply rename and move. Fails on the previous scan.py (res["sidecars"] only
+    listed g["sidecars"], takeouts dropped, so the json stayed behind)."""
+    def world(tag, stem):
+        lib = os.path.join(work, tag + "_lib")
+        out = os.path.join(work, tag + "_out")
+        os.makedirs(lib, exist_ok=True)
+        photo = os.path.join(lib, stem + ".jpg")
+        img(photo)
+        r = sh(["exiftool", "-q", "-overwrite_original",
+                "-DateTimeOriginal=2021:05:01 12:00:00", photo])
+        assert r.returncode == 0, r.stderr
+        old(photo)
+        with open(photo + ".json", "w", encoding="utf-8") as fh:
+            json.dump({"photoTakenTime": {"timestamp": "1620000000"}}, fh)
+        old(photo + ".json")
+        mock = write_json(os.path.join(work, tag + "_mock.json"),
+                          {"files": {stem + ".jpg": {"det_core": 0.9, "second": 0.9}}})
+        return lib, out, mock
+
+    lib, out, mock = world("tk", "IMG_0001")
+    r = scan([lib], out, mock, ["--min-age", "0"])
+    check("P2: scan runs on the jpg+json pair", r.returncode == 0, r.stderr[-300:] + r.stdout[-300:])
+    if r.returncode != 0:
+        return
+    plan = plan_of(out)
+    sides = [os.path.basename(f["path"]) for u in plan["units"] for f in u.get("sidecars", [])]
+    check("P2: Takeout json listed in the unit sidecars", "IMG_0001.jpg.json" in sides, str(sides))
+    r = run_apply([os.path.join(out, "plan.json"), "--disposition", "rename", "--apply"])
+    check("P2: rename applies", r.returncode == 0, r.stdout[-300:] + r.stderr[-300:])
+    check("P2: rename marks the json with the photo (IMG_0001.nsfw.jpg.json exists)",
+          os.path.isfile(os.path.join(lib, "IMG_0001.nsfw.jpg"))
+          and os.path.isfile(os.path.join(lib, "IMG_0001.nsfw.jpg.json")), str(os.listdir(lib)))
+
+    lib2, out2, mock2 = world("tkm", "IMG_0002")
+    r = scan([lib2], out2, mock2, ["--min-age", "0"])
+    check("P2: scan runs for the move world", r.returncode == 0, r.stderr[-300:] + r.stdout[-300:])
+    if r.returncode != 0:
+        return
+    dest = os.path.join(work, "tk_dest")
+    r = run_apply([os.path.join(out2, "plan.json"), "--disposition", "move",
+                   "--dest", dest, "--apply"])
+    check("P2: move applies", r.returncode == 0, r.stdout[-300:] + r.stderr[-300:])
+    moved = [os.path.join(d, n) for d, _, files in os.walk(dest) for n in files]
+    check("P2: move carries the photo and its json to the same folder",
+          any(n == "IMG_0002.jpg" for n in (os.path.basename(p) for p in moved))
+          and any(n == "IMG_0002.jpg.json" for n in (os.path.basename(p) for p in moved))
+          and len({os.path.dirname(p) for p in moved}) == 1, str(moved))
 
 
 if __name__ == "__main__":

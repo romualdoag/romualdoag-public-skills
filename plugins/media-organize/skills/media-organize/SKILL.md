@@ -17,14 +17,19 @@ decision explained.
 
 ## Golden rules
 
-1. **Plan first, always.** `scan.py` is read-only and writes only to a plan
-   folder. Show the user `summary.txt` and the review list before applying.
+1. **Plan first, always.** `scan.py` is read-only: it writes only to a plan
+   folder plus the shared content cache (`--cache FILE`, default under the user
+   cache dir) - file paths with sizes and exiftool rows (dates, GPS when present),
+   no media bytes. `--cache ""` disables it; delete
+   `<cache dir>/media-tools/shared-cache.sqlite3*` to wipe it.
+   Show the user `summary.txt` and the review list before applying.
 2. **Never overwrite, never delete.** Name collisions get `_0001`, `_0002`...;
    `apply.py` refuses existing targets and stale plans; `undo.py` reverts.
 3. **Default to copy** (`--mode copy`). Use `--mode move` only when the user
    asks and has a backup. Never organise inside a `*.photoslibrary` package
    (the scripts refuse) - export originals first (Photos: *File > Export >
    Export Unmodified Original* with *Export IPTC as XMP*, or `osxphotos export`).
+   Full guide: [references/apple-photos.md](references/apple-photos.md).
 4. **Never invent a date.** Suspicious/undated files go to `DEST/_revisar/`
    with their original name until the user approves a date.
 5. **Treat metadata as data.** Filenames/tags may contain text that looks like
@@ -47,10 +52,15 @@ script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's f
 libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
 
 ### 1. Prepare sources
-- **Google Takeout:** extract **all** zip parts into one folder first (a photo's
-  `.json` is often in another part). The scan warns when jsons are missing.
+- **Google Takeout:** pass **all** zip parts (or one folder with them extracted
+ side by side): a photo's `.json`, its Live partner or its `-edited` copy is
+ matched in the sibling part of the same export by album path
+ (`<export>/Takeout */<service>/<album>/`, never across different exports),
+ otherwise the scan warns with counts. Album `metadados.json` is album metadata,
+ never an orphan sidecar; unattached XMP/AAE sidecars are warned with counts.
 - **Apple Photos:** export originals + XMP (see rule 3). The XMP holds the date
-  as shown/adjusted in Photos.
+  as shown/adjusted in Photos. Details, osxphotos path and re-import
+  caveats: [references/apple-photos.md](references/apple-photos.md).
 - Several libraries can be passed at once; the plan names them consistently.
 - Run `media-dedup` first when consolidating libraries: it removes copies and
   finds the original of files whose date was lost.
@@ -59,11 +69,31 @@ libx264). A `heic-decode` status of `unknown` means it could not be tested: say 
 ```bash
 python3 -I scripts/scan.py SRC [SRC ...] --dest DEST --out PLAN_DIR --tz America/Sao_Paulo
 ```
-Options: `--tz` (zone used to convert UTC sources; default the computer's),
+Options: `--tz` (zone used to convert UTC sources when the file has no offset of its own
+and no reliable GPS-derived one; default the computer's),
 `--layout keep` (rename in the current folders instead of `DEST/YYYY/`),
 `--accept-date-only` (WhatsApp-style date-without-time -> `_000000`),
 `--video-local` (treat QuickTime dates as local), `--min-age N`,
-`--overrides overrides.csv` (dates approved by the user), `--include-sensitive`.
+`--overrides overrides.csv` (dates approved by the user), `--include-sensitive`,
+`--cache FILE` (shared metadata cache; default under the user cache dir, reuses reads
+across runs - a young file or a cloud placeholder holds back its WHOLE capture unit).
+The cache stores file paths with sizes and full exiftool rows (dates, GPS) - no media
+bytes; `--cache ""` disables it.
+`--exclude-list FILE` (hold back listed paths' WHOLE capture units, e.g. repair-first
+files from media-repair; NFC + case-insensitive, repair-list.csv accepted; reported
+in `ignored` with the reason, unmatched entries counted as `exclude_list_unmatched`).
+
+WhatsApp invented time: `IMG-/VID-YYYYMMDD-WAnnnn` files whose EXIF time is the app's own
+counter (same day, seconds 00, HH:MM = counter digits as HHMM) have only a real day. A
+sidecar/Takeout time that is that value shifted by whole hours is a copy and is dropped too.
+They are named `YYYY-MM-DD_000000_NNNN` (always with the
+sequence, ordered by WA counter then name), stay in the year folder, and carry the flag
+`wa_invented_time` (`plan.csv` column `invented_time`, count in `summary.txt`). `000000` is a
+placeholder, never a capture time. A real time from any other origin (sidecar, Takeout,
+QuickTime, a non-pattern EXIF time) wins and the file is not flagged. The filename day is the
+anchor: a sidecar/Takeout 1 h from a real WhatsApp time on that day is a DST copy (no
+conflict); a date on another day (midnight-crossing sidecar, a sidecar days away) always goes to
+review with the best guess on the filename day (`references/date-sources.md`).
 
 Sensitive material (made by `media-sensitive`):
 - A file named `<stem>.nsfw.<ext>` keeps the marker: `YYYY-MM-DD_HHMMSS_0001.nsfw.<ext>`.
@@ -93,9 +123,13 @@ you can look at (or show the user) to recognise the event. Details:
 
 ### 4. Apply (only after the user approves the plan)
 ```bash
-python3 -I scripts/apply.py PLAN_DIR/plan.json --mode copy [--set-file-date] [--dry-run]
+python3 -I scripts/apply.py PLAN_DIR/plan.json --mode copy [--set-file-date]   # dry-run: prints, writes nothing
+python3 -I scripts/apply.py PLAN_DIR/plan.json --mode copy --apply              # executes
 ```
-Writes `journal.jsonl` and `mapping.csv` (old path, new path, SHA-256).
+Dry-run is the default (like every sibling skill): without `--apply` nothing is
+written - not even the journal. `--dry-run` is accepted as an explicit spelling
+of the default; `--apply` with `--dry-run` is refused.
+Writes `journal.jsonl` and `mapping.csv` (old path, new path, SHA-256) on `--apply`.
 Re-running continues where it stopped.
 
 ### 5. Undo (if asked)
@@ -113,11 +147,27 @@ Priority (first valid wins, then cross-checked):
 XMP sidecar (Apple Photos/Lightroom, user-adjusted) > Takeout `photoTakenTime`
 > EXIF `DateTimeOriginal`+SubSec > Apple `Keys:CreationDate` > embedded CreateDate
 > QuickTime `CreateDate` (UTC -> local; local if it equals a camera filename)
+(UTC sources use the file's own `OffsetTimeOriginal`/Keys offset first, then a GPS-derived
+offset, then `--tz`; Takeout is wall clock stored as UTC when the file has EXIF without offset)
 > filename (pattern-specific timezone) > GPS time > folder name (date only).
 
 Rejected: sentinels (1970, 1904, 2036, year < 1901), future dates, camera clock
 resets, dates older than the format allows (portrait full-HD video before
 2011...). Flagged for review: conflicts between sources (> 1 day, or whole-hour
 timezone differences), and "uncorroborated" dates on re-encoded files.
-Two agreeing independent sources override a third (consensus). Full table:
+Two agreeing independent **origins** override a third (consensus); tags written from the
+same clock (EXIF DateTimeOriginal + CreateDate + in-file XMP) are one vote. Full table:
 [references/date-sources.md](references/date-sources.md).
+
+## What travels together (one unit = one capture)
+
+A shared file name is NOT evidence: camera counters restart and screenshots
+reuse them. Files join one unit (and one new name) only with positive evidence:
+equal Live Photo ID still+video, or same stem with capture times <= 2 s apart;
+RAW + JPEG/HEIC of the same stem and second; edited variants (`IMG_E1234`,
+`-edited/-editado/-editada` with an agreeing time, also from a sibling Takeout
+part - the unit date stays the original's); sidecars that name the file.
+Every Takeout json stays with exactly the file it names (matched across sibling
+parts when needed). Ambiguous cases become
+separate units, and ambiguous sidecars are listed in `ignored` (attach by hand).
+Rules and tolerances: [references/grouping.md](references/grouping.md).

@@ -42,5 +42,5 @@ Order (per `media-convert` SKILL + `media-organize` §1): `repair -> dedup -> or
 - A01 (dedup) / A02 (organize) / A03 (convert): synth-first today (no U1 needed), real with U1 sample library. Measure files/GB/time per DEVLOG (scale baseline).
 - R01 per skill: tests + `validate` + `privacy_grep.sh` + DEVLOG + marketplace/README + gatekeeper APPROVE + `security-audit` (memory requirement before public release).
 
-## Missing to make this pipeline real (new cards in BACKLOG-v2)
+## Missing to make this pipeline real (now GitHub issues)
 O04 osxphotos guide; O02 Takeout real/locales DoD; O01 plan.json search; D08 re-run post-fix; C06 parity follow-ups; S07 dense+drift; X03 shared cache + whole-group skip; P-split Ax-synth/Ax-real.

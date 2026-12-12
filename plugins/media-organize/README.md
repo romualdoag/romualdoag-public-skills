@@ -23,17 +23,32 @@ VID_20140612_101530.mp4 (XMP 3 h errado)                     ->  2014/2014-06-12
 
 ```
 scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrides.csv
-        -> apply.py (copy|move, journal + mapping.csv) -> undo.py
+        -> apply.py (dry-run padrão; --apply executa, journal + mapping.csv) -> undo.py
 ```
 
 - **Datas:** XMP do Fotos > JSON do Takeout > EXIF > chaves Apple > QuickTime
   (UTC->local, ou local quando bate com o nome) > nome do arquivo (fuso por
-  padrão) > GPS > pasta. Tabela em [date-sources.md](skills/media-organize/references/date-sources.md).
+  padrão) > GPS > pasta. Fontes UTC usam o fuso do próprio arquivo
+  (`OffsetTimeOriginal`/chaves Apple), depois o derivado do GPS, e só então `--tz`;
+  o Takeout de foto com EXIF sem fuso é o relógio local gravado como UTC. Tags do
+  mesmo relógio (EXIF DateTimeOriginal + CreateDate + XMP interno) contam como um
+  único voto no consenso. Tabela em [date-sources.md](skills/media-organize/references/date-sources.md).
 - **Datas rejeitadas:** sentinelas (1970, 1904…), futuro, relógio resetado,
   impossíveis para o formato. **Conflitos** (>1 dia ou horas exatas de fuso)
   e datas "sem corroboração" vão para revisão.
 - **Recuperação:** cópias do mesmo conteúdo em outras bibliotecas, OCR de data
   impressa, nome, vizinhos, folha de miniaturas. Nada é aplicado sem aprovação.
+- **WhatsApp (hora inventada):** `IMG-AAAAMMDD-WAnnnn`/`VID-...` costumam trazer um
+  EXIF cuja hora:minuto é o próprio contador (WA0012 -> 00:12, segundos 00): só o dia
+  é real. Esses arquivos viram `AAAA-MM-DD_000000_NNNN` (NNNN pelo contador WA), ficam
+  na pasta do ano (não em `_revisar`) e recebem o aviso `wa_invented_time` (coluna
+  `invented_time` no `plan.csv` e contagem no `summary.txt`). `000000` é só um
+  marcador, não uma hora de captura. Uma hora real (XMP, Takeout, QuickTime, EXIF fora
+  do padrão) tem prioridade e dispensa o aviso. Só vale a leitura HHMM do contador
+  (WA0075 às 01:15 é hora real). O dia do nome é a âncora: XMP/Takeout que é a hora do
+  arquivo deslocada em horas inteiras é cópia (descartada se a hora era inventada; com
+  1 h no mesmo dia, sem conflito); uma data fora do dia do nome vai sempre para revisão,
+  com sugestão no dia do nome.
 - **Sequência** `_0001…` só quando há mais de um arquivo no mesmo segundo,
   ordenada por fração de segundo, rajada, contador do nome.
 - **Material sensível (media-sensitive):** arquivo `<nome>.nsfw.<ext>` mantém o
@@ -42,8 +57,25 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
   inteira recebe. O marcador não altera data, sequência nem colisões. Pastas
   `_sensivel/` são **ignoradas por padrão** (contadas no resumo); com
   `--include-sensitive` vão para `DEST/_sensivel/AAAA/`. `_quarentena/` nunca é tocada.
+- **Lista de exclusão:** com `--exclude-list ARQUIVO` (um caminho por linha) o scan
+  segura a UNIDADE inteira de cada arquivo listado - por exemplo, os que o media-repair
+  marcou como `repair-first` (parceiro Live Photo e sidecars XMP/AAE viajam junto).
+  Aceita CSV com coluna `path` (o `repair-list.csv` do consolidate) e compara sem
+  diferenciar acentos/maiúsculas (NFC + case-insensitive). Eles aparecem em `ignored`
+  no `plan.json` com o motivo e na contagem do `summary.txt`; entradas sem
+  correspondência são reportadas (`exclude_list_unmatched`).
 - **Bibliotecas vivas:** pula arquivos (e grupos) alterados nos últimos 10 min
   e placeholders do iCloud; rodadas incrementais.
+- **Takeout em partes:** passe todas as partes (`Takeout`, `Takeout (1)`…): o
+`.json`, o parceiro Live ou a cópia `-edited/-editado/-editada` é procurado
+na parte irmã do mesmo export pelo caminho do álbum; sem JSON, o resumo avisa com contagens
+(sem nomes de arquivo). `metadados.json` do álbum não é sidecar órfão; XMP
+sem mídia recebe aviso com contagens.
+- **Cache persistente:** a segunda passada reaproveita o cache de conteúdo
+  (`--cache FILE`; padrão no cache do usuário, `medialib.default_cache_path()`).
+  Ele guarda caminhos com tamanhos e linhas exiftool (datas, GPS quando houver)
+  - nenhum byte de mídia. `--cache ""` desliga; apagar
+  `media-tools/shared-cache.sqlite3*` limpa.
 
 ## Pré-requisitos
 
@@ -71,5 +103,5 @@ outros. Nenhuma mídia pessoal é usada ou versionada.
 ## Segurança
 
 Sem hooks, sem MCP, sem rede. Scripts em Python stdlib; `scan.py` e
-`recover_dates.py` só leem; `apply.py` nunca sobrescreve, verifica cópias por
+`recover_dates.py` só leem; `apply.py` só executa com `--apply` (sem a flag é dry-run), nunca sobrescreve, verifica cópias por
 SHA-256 e registra tudo para `undo.py`.

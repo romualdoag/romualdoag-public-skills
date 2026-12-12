@@ -5,12 +5,16 @@ Usage: python3 -I tests/run_tests.py [WORKDIR]
 Builds a fake library (ffmpeg test patterns + exiftool-written metadata),
 runs scan.py, checks every planned name, then apply/undo in copy and move mode.
 """
+import csv
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import time
+import unicodedata
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "skills", "media-organize", "scripts")
@@ -30,9 +34,9 @@ def jpg(path, color="red"):
     sh(FF + ["-f", "lavfi", "-i", f"color={color}:size=64x48", "-frames:v", "1", path])
 
 
-def vid(path, size="320x240"):
+def vid(path, size="320x240", dur=1):
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    sh(FF + ["-f", "lavfi", "-i", f"testsrc2=size={size}:duration=1", "-c:v", "libx264",
+    sh(FF + ["-f", "lavfi", "-i", f"testsrc2=size={size}:duration={dur}", "-c:v", "libx264",
              "-pix_fmt", "yuv420p", path])
 
 
@@ -47,6 +51,46 @@ def xmp_sidecar(path, iso):
         f'<photoshop:DateCreated>{iso}</photoshop:DateCreated></rdf:Description></rdf:RDF></x:xmpmeta>')
 
 
+def apple_still(path, cid, dto=None, color="red"):
+    """Synthetic Live Photo still: a JPEG with a minimal Apple MakerNotes block holding
+    ContentIdentifier (tag 0x0011), the Live ID real HEIC/JPG stills carry."""
+    jpg(path, color)
+    raw = cid.encode() + b"\0"
+    mn = (b"Apple iOS\0\x00\x01MM" + struct.pack(">H", 1)
+          + struct.pack(">HHII", 0x0011, 2, len(raw), 32) + struct.pack(">I", 0) + raw)
+    mnf = path + ".mn.tmp"
+    with open(mnf, "wb") as f:
+        f.write(mn)
+    exif(path, "-Make=Apple", "-Model=iPhone", f"-MakerNotes<={mnf}",
+         *([f"-DateTimeOriginal={dto}"] if dto else []))
+    os.unlink(mnf)
+    got = sh(["exiftool", "-s3", "-ContentIdentifier", path]).stdout.strip()
+    assert got == cid, f"fixture: ContentIdentifier not written to {path} ({got!r})"
+
+
+def raw_file(path, dto):
+    """Synthetic RAW: a TIFF (DNG is TIFF-based) named .DNG with DateTimeOriginal."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tif = path + ".tmp.tif"
+    sh(FF + ["-f", "lavfi", "-i", "color=gray:size=64x48", "-frames:v", "1", tif])
+    os.replace(tif, path)
+    exif(path, f"-DateTimeOriginal={dto}")
+    got = sh(["exiftool", "-s3", "-DateTimeOriginal", path]).stdout.strip()
+    assert got == dto, f"fixture: DateTimeOriginal not written to {path} ({got!r})"
+
+
+def live_video(path, cid=None, created=None):
+    """Synthetic Live Photo motion part: Keys:ContentIdentifier + Keys:CreationDate (local+offset)."""
+    vid(path)
+    tags = ([f"-Keys:ContentIdentifier={cid}"] if cid else []) + \
+        ([f"-Keys:CreationDate={created}"] if created else [])
+    if tags:
+        exif(path, *tags)
+    if cid:
+        got = sh(["exiftool", "-s3", "-ContentIdentifier", path]).stdout.strip()
+        assert got == cid, f"fixture: ContentIdentifier not written to {path} ({got!r})"
+
+
 def build(lib):
     # 1-2: burst, same second, sub-seconds decide the order (named reversed on purpose)
     jpg(f"{lib}/cam/B.jpg", "blue"); exif(f"{lib}/cam/B.jpg", "-DateTimeOriginal=2020:01:02 10:00:00", "-SubSecTimeOriginal=50")
@@ -56,9 +100,9 @@ def build(lib):
     # 4: Apple Photos export - XMP sidecar wins over EXIF, sidecar travels
     jpg(f"{lib}/export/IMG_0001.JPG"); exif(f"{lib}/export/IMG_0001.JPG", "-DateTimeOriginal=2019:05:05 05:05:05")
     xmp_sidecar(f"{lib}/export/IMG_0001.xmp", "2019-05-06T07:08:09-03:00")
-    # 5: Live Photo by stem: still + MOV share one name
-    jpg(f"{lib}/live/IMG_0100.JPG"); exif(f"{lib}/live/IMG_0100.JPG", "-DateTimeOriginal=2021:03:04 12:00:00")
-    vid(f"{lib}/live/IMG_0100.MOV")
+    # 5: Live Photo: still + MOV with the same Live ID (O06: a shared stem alone is no evidence)
+    apple_still(f"{lib}/live/IMG_0100.JPG", "00000000-0000-0000-0000-000000000100", "2021:03:04 12:00:00")
+    live_video(f"{lib}/live/IMG_0100.MOV", "00000000-0000-0000-0000-000000000100", "2021:03:04 12:00:00-03:00")
     # 6: video with QuickTime CreateDate in UTC; Jan 2009 Sao Paulo had DST (-02:00)
     vid(f"{lib}/vid/GOPR0001.MP4"); exif(f"{lib}/vid/GOPR0001.MP4", "-QuickTime:CreateDate=2009:01:03 10:04:39")
     # 7: Google Photos download name is UTC
@@ -93,6 +137,122 @@ def tree(d):
     return sorted(os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) for f in fs)
 
 
+def x03_tests(w):
+    """X03 (#58): shared metadata cache + a placeholder holds back its WHOLE unit."""
+    r = {}
+    lib = f"{w}/xlib"
+    # Live pair: dated still + same-stem video placeholder (never read: no metadata)
+    jpg(f"{lib}/pair/IMG_9000.JPG")
+    exif(f"{lib}/pair/IMG_9000.JPG", "-DateTimeOriginal=2022:06:06 06:06:06")
+    stub = f"{lib}/pair/IMG_9000.MOV"
+    os.makedirs(os.path.dirname(stub), exist_ok=True)
+    open(stub, "wb").close()
+    os.truncate(stub, 5_000_000)
+    if os.stat(stub).st_blocks == 0:
+        p = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", f"{w}/xdest",
+                "--out", f"{w}/xplan", "--tz", TZ, "--min-age", "0"], ok=False)
+        plan = json.load(open(f"{w}/xplan/plan.json"))
+        ops = {os.path.relpath(o["src"], lib) for o in plan["operations"]}
+        ign = {os.path.relpath(i["path"], lib) for i in plan["ignored"]}
+        r["X03 placeholder video holds back the whole Live pair"] = (
+            p.returncode == 0 and not ops and {"pair/IMG_9000.JPG", "pair/IMG_9000.MOV"} <= ign)
+        r["X03 placeholder reason names the whole unit"] = (
+            any("whole unit" in i["reason"] for i in plan["ignored"]))
+    else:
+        print("SKIP X03 placeholder pair (this FS allocates blocks on truncate)")
+        r["X03 placeholder video holds back the whole Live pair (FS allocates: skipped)"] = True
+        r["X03 placeholder reason names the whole unit (FS allocates: skipped)"] = True
+    # the shared cache: a second scan of the unchanged library re-reads nothing
+    clib = f"{w}/xclib"
+    jpg(f"{clib}/A.jpg")
+    exif(f"{clib}/A.jpg", "-DateTimeOriginal=2020:01:02 10:00:00")
+    t_old = time.time() - 3600  # settled: young files are read but never stored
+    os.utime(f"{clib}/A.jpg", (t_old, t_old))
+    cc = f"{w}/xcache.sqlite3"
+    outs = []
+    for i in ("xc1", "xc2"):
+        outs.append(sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", clib, "--dest", f"{w}/xcdest",
+                        "--out", f"{w}/{i}", "--tz", TZ, "--min-age", "0",
+                        "--cache", cc]).stderr)
+    p1 = json.load(open(f"{w}/xc1/plan.json"))
+    p2 = json.load(open(f"{w}/xc2/plan.json"))
+    r["X03 cached second scan plans identically"] = (
+        p1["operations"] == p2["operations"] and p1["ignored"] == p2["ignored"])
+    r["X03 second scan re-reads 0 files from the cache"] = (
+        " 0 hits" in outs[0] and " 0 misses" in outs[1])
+    # P6: two scans in parallel share one cache file - both succeed, same plan
+    cc2 = f"{w}/xcache2.sqlite3"
+    procs = [subprocess.Popen([sys.executable, "-I", f"{SCRIPTS}/scan.py", clib,
+                               "--dest", f"{w}/xcdest", "--out", f"{w}/xp{i}",
+                               "--tz", TZ, "--min-age", "0", "--cache", cc2],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+             for i in (1, 2)]
+    for p in procs:
+        p.wait()
+    q1 = json.load(open(f"{w}/xp1/plan.json")) if procs[0].returncode == 0 else None
+    q2 = json.load(open(f"{w}/xp2/plan.json")) if procs[1].returncode == 0 else None
+    r["X03 two scans in parallel share one cache file"] = (
+        [p.returncode for p in procs] == [0, 0] and q1 is not None
+        and q1["operations"] == q2["operations"] and q1["ignored"] == q2["ignored"])
+    # whole-unit gate with the cache disabled: same verdict, and summary.txt
+    # counts placeholders only (not the settled members held back with them)
+    if os.stat(stub).st_blocks == 0:
+        pnc = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", f"{w}/xdestnc",
+                  "--out", f"{w}/xplannc", "--tz", TZ, "--min-age", "0", "--cache", ""],
+                 ok=False)
+        nplan = json.load(open(f"{w}/xplannc/plan.json"))
+        nops = {os.path.relpath(o["src"], lib) for o in nplan["operations"]}
+        summary = open(f"{w}/xplannc/summary.txt").read()
+        r["X03 whole-unit wait with the cache disabled"] = (
+            pnc.returncode == 0 and not nops
+            and any("whole unit" in i["reason"] for i in nplan["ignored"]))
+        r["X03 summary counts placeholders, not held-back members"] = (
+            "skipped: 1 cloud placeholder(s)" in summary)
+    else:
+        r["X03 whole-unit wait with the cache disabled (FS allocates: skipped)"] = True
+        r["X03 summary counts placeholders, not held-back members (FS allocates: skipped)"] = True
+    return r
+
+
+def dryrun_default_tests(w):
+    """G3: apply.py is dry-run unless --apply (same guard as the other siblings)."""
+    r = {}
+    lib, dest = f"{w}/g3lib", f"{w}/g3dest"
+    jpg(f"{lib}/A.jpg"); exif(f"{lib}/A.jpg", "-DateTimeOriginal=2020:01:02 10:00:00")
+    jpg(f"{lib}/B.jpg"); exif(f"{lib}/B.jpg", "-DateTimeOriginal=2020:01:02 10:00:05")
+    run_scan(lib, dest, f"{w}/g3plan")
+    want = {"A.jpg": "2020/2020-01-02_100000.jpg", "B.jpg": "2020/2020-01-02_100005.jpg"}
+    # bare apply prints the plan but writes nothing: no files, no journal, no mapping
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json", "--mode", "copy"])
+    r["G3 bare apply changes nothing (dry-run default)"] = (
+        (not os.path.exists(dest) or tree(dest) == [])
+        and not os.path.exists(f"{w}/g3plan/journal.jsonl")
+        and not os.path.exists(f"{w}/g3plan/mapping.csv")
+        and "dry run; add --apply" in p.stdout
+        and all(f"[dry-run] copy {lib}/{s} -> {dest}/{d}" in p.stdout for s, d in want.items()))
+    # explicit --dry-run is the same default
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json", "--dry-run"])
+    r["G3 explicit --dry-run writes nothing"] = (
+        (not os.path.exists(dest) or tree(dest) == [])
+        and not os.path.exists(f"{w}/g3plan/journal.jsonl")
+        and "dry run; add --apply" in p.stdout)
+    # --apply and --dry-run together are refused, nothing written
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json",
+            "--apply", "--dry-run"], ok=False)
+    r["G3 --apply with --dry-run is refused"] = (
+        p.returncode != 0 and "mutually exclusive" in (p.stderr + p.stdout)
+        and (not os.path.exists(dest) or tree(dest) == []))
+    # --apply executes: files land, journal + mapping are written
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json",
+            "--mode", "copy", "--apply"])
+    r["G3 --apply executes the plan"] = (
+        (os.path.exists(dest) and tree(dest) == sorted(want.values()))
+        and os.path.exists(f"{w}/g3plan/journal.jsonl")
+        and os.path.exists(f"{w}/g3plan/mapping.csv")
+        and "applied:" in p.stdout and "2 file(s)" in p.stdout)
+    return r
+
+
 def nsfw_tests(w):
     """O03: the `.nsfw` marker (media-sensitive) survives organising; `_sensivel/` handling."""
     r = {}
@@ -103,8 +263,9 @@ def nsfw_tests(w):
         jpg(path); exif(path, f"-DateTimeOriginal={when}")
 
     mk(f"{lib}/a/P1.nsfw.jpg", "2022:02:02 02:02:02")
-    mk(f"{lib}/a/IMG_0200.JPG", "2021:03:04 12:00:00")           # Live Photo: only the video is marked
-    vid(f"{lib}/a/IMG_0200.nsfw.MOV")
+    # Live Photo (same Live ID): only the video is marked
+    apple_still(f"{lib}/a/IMG_0200.JPG", "00000000-0000-0000-0000-000000000200", "2021:03:04 12:00:00")
+    live_video(f"{lib}/a/IMG_0200.nsfw.MOV", "00000000-0000-0000-0000-000000000200")
     xmp_sidecar(f"{lib}/a/IMG_0200.xmp", "2021-03-04T12:00:00")  # unmarked sidecar joins the unit
     jpg(f"{lib}/t/T1.nsfw.jpg")                                    # Takeout json named after the marked file
     json.dump({"photoTakenTime": {"timestamp": "1600000000"}}, open(f"{lib}/t/T1.nsfw.jpg.json", "w"))
@@ -154,7 +315,7 @@ def nsfw_tests(w):
         and m2.get("s/_sensivel/nodate.png") == "_sensivel/_revisar/nodate.png")
     r["O03 _quarentena never touched"] = not any("_quarentena" in k for k in m2)
 
-    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/nplan2/plan.json", "--mode", "move"])
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/nplan2/plan.json", "--mode", "move", "--apply"])
     r["O03 apply move writes marked names"] = os.path.exists(f"{dest}/2022/2022-02-02_020202.nsfw.jpg") \
         and os.path.exists(f"{dest}/_sensivel/2021/2021-01-01_010101.jpg")
     sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/nplan2/journal.jsonl"])
@@ -162,9 +323,1809 @@ def nsfw_tests(w):
     return r
 
 
+def google_tests(w):
+    """O05: Google download-name variants are UTC, never 'device wrote local time', never a 2nd vote."""
+    r = {}
+    core = "20090105_120000_ABCDEF12"
+    names = {"prefix": f"3_{core}", "copy": f"Copy of 3_{core}", "copy2": f"Copy of Copy of 3_{core}",
+             "paren": f"{core}(2)", "nsfw": f"3_{core}.nsfw",
+             "dbl": f"{core}(1)(2)", "dotn": f"{core}.1"}  # O14 residue
+    for tz, xmp, want in ((TZ, "2009-01-05T10:00:00-02:00", "2009/2009-01-05_100000"),
+                          ("Asia/Kolkata", "2009-01-05T17:30:00+05:30", "2009/2009-01-05_173000")):
+        lib, dest = f"{w}/glib_{tz[:4]}", f"{w}/gdest_{tz[:4]}"
+        for k, stem in names.items():
+            p = f"{lib}/{k}/{stem}.mp4"
+            vid(p); exif(p, "-QuickTime:CreateDate=2009:01:05 12:00:00")  # raw UTC == name time
+            xmp_sidecar(f"{lib}/{k}/{stem.replace('.nsfw', '')}.xmp", xmp)
+        sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", dest, "--out", f"{w}/gplan_{tz[:4]}",
+            "--tz", tz, "--min-age", "0"])
+        plan = json.load(open(f"{w}/gplan_{tz[:4]}/plan.json"))
+        mains = {os.path.basename(os.path.dirname(g["main"])): g for g in plan["groups"]}
+        ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+        for k, stem in names.items():
+            g = mains[k]["date"]
+            r[f"O05 {k} [{tz[:4]}] plans to XMP/UTC->local, ok, no device-local"] = (
+                g["status"] == "ok" and os.path.splitext(ops[f"{k}/{stem}.mp4"])[0].startswith(want)
+                and g["source"].startswith("sidecar") and not g["flags"]
+                and not any("device wrote local" in c["source"] for c in g["candidates"]))
+    # no XMP: the UTC name + QuickTime raw agree -> UTC converted, still not device-local
+    lib = f"{w}/glib_nox"
+    p = f"{lib}/Copy of 3_{core}.mp4"
+    vid(p); exif(p, "-QuickTime:CreateDate=2009:01:05 12:00:00")
+    plan, _ = run_scan(lib, f"{w}/gdest_nox", f"{w}/gplan_nox")
+    g = plan["groups"][0]["date"]
+    r["O05 no XMP: UTC->local, not device-local"] = (
+        g["datetime"] == "2009-01-05 10:00:00" and g["status"] == "ok"
+        and not any("device wrote local" in c["source"] for c in g["candidates"]))
+    return r
+
+
+def google_unit_tests():
+    """O05 negative tests on the shared filename logic (no ffmpeg needed)."""
+    sys.path.insert(0, os.path.join(SCRIPTS))
+    import medialib as ml
+    r = {}
+    note = ml.GOOGLE_NAME_NOTE
+    core = "20090105_120000_ABCDEF12"
+    ok = all((x := ml.date_from_filename(n)) and x[3] == note and str(x[0]) == "2009-01-05 12:00:00"
+             for n in (f"{core}.mp4", f"3_{core}.mp4", f"Copy of 3_{core}.mp4", f"Copy of Copy of 3_{core}.mp4",
+                       f"{core}(2).mp4", f"{core} (2).mp4", f"3_{core}.nsfw.mp4", f"{core}(12).nsfw.mp4"))
+    r["O05 unit: Google variants recognised"] = ok
+    r["O14 unit: (n)(m) double counters and .N suffix recognised as Google/UTC"] = all(
+        (x := ml.date_from_filename(n)) and x[3] == note and str(x[0]) == "2009-01-05 12:00:00"
+        for n in (f"{core}(1)(2).mp4", f"{core} (1)(2).mp4", f"{core}.1.mp4", f"{core}.12.mp4",
+                  f"3_{core}(1).1.mp4", f"Copy of {core}.2(1).nsfw.mp4"))
+    x = ml.date_from_filename(f"3_{core}.mp4", ml.tzinfo("America/Sao_Paulo"))
+    r["O05 unit: converted as UTC"] = str(x[0]) == "2009-01-05 10:00:00"
+    notgoogle = {
+        f"IMG_{core}.mp4": "camera", "IMG_20190509_154733.jpg": "camera", "VID_20140612_101530.mp4": "camera",
+        f"x{core}.mp4": "camera", f"{core}_x.mp4": "camera", "20090105_120000_ABCDEF1234.mp4": "camera",
+        "20090105_120000.mp4": "camera", "Screenshot_20190919-053857.jpg": "camera",
+        f"{core}(1)x.mp4": "camera", f"{core}.1x.mp4": "camera", f"IMG_{core}(1)(2).mp4": "camera"}
+    r["O05 unit: other patterns not captured by Google rule"] = all(
+        (y := ml.date_from_filename(n)) and y[3] != note and "local" in y[3] for n in notgoogle)
+    y = ml.date_from_filename("PXL_20230812_005706479.jpg")
+    r["O05 unit: PXL still Pixel/UTC"] = y[3].startswith("Google Pixel") and y[4] == "479"
+    y = ml.date_from_filename("IMG-20200315-WA0031.jpg")
+    r["O05 unit: WhatsApp unchanged"] = y[1] is False and y[4] == "0031"
+    y = ml.date_from_filename("RPReplay_Final1700000000.mp4")
+    r["O05 unit: Unix timestamp unchanged"] = y[3].startswith("Unix timestamp")
+    # camera-local QuickTime stays device-local (regression guard for the unchanged logic)
+    meta = {"QuickTime:CreateDate": "2014:06:12 10:15:30"}
+    d = ml.resolve_date("/x/VID_20140612_101530.mp4", meta, None, None, ml.tzinfo("America/Sao_Paulo"))
+    r["O05 unit: camera-local video still device-local"] = (
+        any("device wrote local" in c["source"] for c in d["candidates"])
+        and str(d["datetime"]) == "2014-06-12 10:15:30")
+    return r
+
+
+def _ts(iso_utc):
+    """'2021-07-01 09:00:00' (UTC) -> Unix timestamp string, computed, never by hand."""
+    import calendar
+    import datetime as dt
+    return str(calendar.timegm(dt.datetime.fromisoformat(iso_utc).timetuple()))
+
+
+def consensus_unit_tests():
+    """O07 on resolve_date directly: origins (one vote per clock), file offsets, Takeout meaning.
+    Keys are the exact `exiftool -j -G1 -n` names (the e2e test proves them on real files)."""
+    sys.path.insert(0, os.path.join(SCRIPTS))
+    import datetime as dt
+    import medialib as ml
+    tz = ml.tzinfo(TZ)  # 2021: Sao Paulo has no DST, -03:00
+    utc = dt.datetime.fromisoformat
+    r = {}
+
+    def res(name, meta, side=None, tko=None):
+        return ml.resolve_date(f"/x/{name}", meta, side, tko, tz)
+
+    def clean(d, when, src_prefix):
+        return (str(d["datetime"]) == when and d["status"] == "ok" and not d["flags"]
+                and d["source"].startswith(src_prefix))
+
+    # travel photo: OffsetTimeOriginal +01:00, Takeout and GPS are real UTC
+    trip = {"ExifIFD:DateTimeOriginal": "2021:07:01 10:00:00", "ExifIFD:OffsetTimeOriginal": "+01:00",
+            "GPS:GPSDateStamp": "2021:07:01", "GPS:GPSTimeStamp": "09:00:00"}
+    d = res("a.jpg", trip, tko=utc("2021-07-01 09:00:00"))
+    r["O07 unit: travel offset +01:00 -> EXIF local time, Takeout/GPS agree, ok"] = clean(
+        d, "2021-07-01 10:00:00", "EXIF DateTimeOriginal")
+    # EXIF without offset: Takeout holds the wall clock stored as if UTC
+    wall = {"ExifIFD:DateTimeOriginal": "2021:07:01 10:00:00"}
+    d = res("b.jpg", wall, tko=utc("2021-07-01 10:00:00"))
+    r["O07 unit: no offset, Takeout = wall clock as UTC -> EXIF wins, no conflict"] = clean(
+        d, "2021-07-01 10:00:00", "EXIF DateTimeOriginal")
+    d = res("b.jpg", wall, tko=utc("2021-07-01 13:00:00"))
+    r["O07 unit: no offset, Takeout = real UTC (--tz) -> EXIF wins, no conflict"] = clean(
+        d, "2021-07-01 10:00:00", "EXIF DateTimeOriginal")
+    d = res("b.jpg", wall, tko=utc("2021-07-01 10:20:00"))
+    r["O07 unit: no offset, Takeout matches neither reading -> ambiguous review"] = (
+        d["status"] == "low-confidence" and any("Takeout photoTakenTime is ambiguous" in f for f in d["flags"]))
+    # Takeout of a file WITHOUT camera clock stays real UTC -> --tz (fixture #11 / L1 behaviour)
+    d = res("c.png", {}, tko=utc("2021-07-01 13:00:00"))
+    r["O07 unit: no camera clock -> Takeout is UTC via --tz"] = clean(
+        d, "2021-07-01 10:00:00", "takeout photoTakenTime")
+    # re-encoded video whose Takeout equals the QuickTime header: same origin, Takeout stays chosen
+    d = res("clip.mp4", {"QuickTime:CreateDate": "2021:07:01 13:00:00",
+                         "QuickTime:HandlerDescription": "ISO Media file produced by Google Inc."},
+            tko=utc("2021-07-01 13:00:00"))
+    r["O07 unit: Google video + own Takeout = QuickTime -> Takeout chosen, ok (not uncorroborated)"] = clean(
+        d, "2021-07-01 10:00:00", "takeout photoTakenTime")
+    # DTO + CreateDate (+ in-file XMP) are ONE origin: they cannot outvote a sidecar
+    cam = {"ExifIFD:DateTimeOriginal": "2021:07:01 10:00:00", "ExifIFD:CreateDate": "2021:07:01 10:00:00",
+           "XMP-xmp:CreateDate": "2021:07:01 10:00:00"}
+    for label, side in (("3 h", "2021-07-01T07:00:00-03:00"), ("2 days", "2021-07-03T10:00:00-03:00")):
+        d = res("d.jpg", cam, {"XMP-photoshop:DateCreated": side})
+        r[f"O07 unit: DTO+CreateDate+XMP-in-file cannot outvote a sidecar ({label})"] = (
+            d["source"].startswith("sidecar") and str(d["datetime"]) == side[:19].replace("T", " ")
+            and not any("consensus" in f for f in d["flags"]))
+    # QuickTime UTC + the file's own offset tag
+    d = res("e.mp4", {"QuickTime:CreateDate": "2021:07:01 08:00:00", "ExifIFD:OffsetTimeOriginal": "+02:00"})
+    r["O07 unit: QuickTime UTC + OffsetTimeOriginal +02:00 -> correct local"] = clean(
+        d, "2021-07-01 10:00:00", "QuickTime CreateDate (UTC)")
+    d = res("f.mov", {"QuickTime:CreateDate": "2021:07:01 08:00:00", "Keys:CreationDate": "2021:07:01 10:00:00+02:00"})
+    r["O07 unit: QuickTime UTC + Keys offset agree, no tz conflict"] = clean(
+        d, "2021-07-01 10:00:00", "QuickTime Keys:CreationDate")
+    # GPS-derived offset (no offset tag): converts Takeout; GPS itself is not a 2nd vote
+    g = {"ExifIFD:DateTimeOriginal": "2021:07:01 10:00:00",
+         "GPS:GPSDateStamp": "2021:07:01", "GPS:GPSTimeStamp": "08:00:00"}
+    d = res("g.jpg", g, tko=utc("2021-07-01 08:00:00"))
+    gps = next(c for c in d["candidates"] if c["source"].startswith("GPS"))
+    r["O07 unit: GPS-derived offset converts Takeout; GPS dependent"] = clean(
+        d, "2021-07-01 10:00:00", "EXIF DateTimeOriginal") and gps.get("dependent") is True
+    # guard: two UTC origins converted with the ASSUMED --tz never silently override the camera clock
+    gd = {"ExifIFD:DateTimeOriginal": "2021:07:01 10:00:00", "ExifIFD:CreateDate": "2021:07:01 10:00:00",
+          "GPS:GPSDateStamp": "2021:07:01", "GPS:GPSTimeStamp": "08:02:00"}  # stale fix: unreliable
+    d = res("PXL_20210701_080030000.jpg", gd)
+    r["O07 unit: assumed-tz UTC pair cannot override camera clock (review instead)"] = (
+        d["source"] == "EXIF DateTimeOriginal" and str(d["datetime"]) == "2021-07-01 10:00:00"
+        and d["status"] == "low-confidence" and not any("consensus" in f for f in d["flags"]))
+    # offsets: malformed/blank never used
+    r["O07 unit: parse_offset"] = (ml.parse_offset("+01:00") == 60 and ml.parse_offset("-0330") == -210
+                                   and ml.parse_offset("   :  ") is None and ml.parse_offset("+15:00") is None
+                                   and ml.parse_offset("+01:07") is None and ml.parse_offset(None) is None)
+    return r
+
+
+def consensus_tests(w):
+    """O07 end to end: tags written by exiftool, read by scan.py (proves the real tag names)."""
+    r = {}
+    lib = f"{w}/olib"
+    jpg(f"{lib}/trip/T.jpg")
+    exif(f"{lib}/trip/T.jpg", "-DateTimeOriginal=2021:07:01 10:00:00", "-OffsetTimeOriginal=+01:00",
+         "-GPSDateStamp=2021:07:01", "-GPSTimeStamp=09:00:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2021-07-01 09:00:00")}}, open(f"{lib}/trip/T.jpg.json", "w"))
+    jpg(f"{lib}/wall/W.jpg")
+    exif(f"{lib}/wall/W.jpg", "-DateTimeOriginal=2021:08:01 10:00:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2021-08-01 10:00:00")}}, open(f"{lib}/wall/W.jpg.json", "w"))
+    jpg(f"{lib}/side/S.jpg")
+    exif(f"{lib}/side/S.jpg", "-DateTimeOriginal=2021:09:01 10:00:00", "-CreateDate=2021:09:01 10:00:00",
+         "-XMP-xmp:CreateDate=2021:09:01 10:00:00")
+    xmp_sidecar(f"{lib}/side/S.xmp", "2021-09-03T10:00:00-03:00")
+    vid(f"{lib}/mov/V.mp4")
+    exif(f"{lib}/mov/V.mp4", "-QuickTime:CreateDate=2021:10:01 08:00:00", "-Keys:CreationDate=2021:10:01 10:00:00+02:00")
+    plan, _ = run_scan(lib, f"{w}/odest", f"{w}/oplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], f"{w}/odest") for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    r["O07 e2e: travel +01:00 + Takeout UTC -> EXIF local, ok"] = (
+        ops.get("trip/T.jpg") == "2021/2021-07-01_100000.jpg" and not dates["trip/T.jpg"]["flags"])
+    r["O07 e2e: wall-clock-as-UTC Takeout -> EXIF, ok"] = (
+        ops.get("wall/W.jpg") == "2021/2021-08-01_100000.jpg" and not dates["wall/W.jpg"]["flags"])
+    r["O07 e2e: DTO+CreateDate+XMP-in-file do not outvote the sidecar"] = (
+        ops.get("side/S.jpg") == "2021/2021-09-03_100000.jpg"
+        and not any("consensus" in f for f in dates["side/S.jpg"]["flags"]))
+    r["O07 e2e: QuickTime UTC + Keys offset -> local, no conflict"] = (
+        ops.get("mov/V.mp4") == "2021/2021-10-01_100000.mp4" and not dates["mov/V.mp4"]["flags"])
+    return r
+
+
+def o21_gps_and_quarter_hour_tests(w):
+    """O21: a chosen date a non-whole-hour quarter-hour gap (<= 14 h) from the camera
+    clock is flagged, never silent; a GPS-derived offset contradicting Takeout is
+    ignored (stale GPS stamp)."""
+    r = {}
+    lib, dest = f"{w}/o21lib", f"{w}/o21dest"
+    # A: chosen Takeout 10 h 15 min from the camera clock (real file offset, so the
+    # Takeout meaning is real UTC and it wins) -> conflict, review.
+    jpg(f"{lib}/a/G.jpg")
+    exif(f"{lib}/a/G.jpg", "-DateTimeOriginal=2020:01:02 12:00:00", "-OffsetTimeOriginal=-03:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-01-03 01:15:00")}},
+              open(f"{lib}/a/G.jpg.json", "w"))
+    # B: stale GPS (-02:15) contradicting Takeout (real UTC, true -03:00) -> GPS offset
+    # ignored; Takeout converts with --tz onto the camera clock, best guess stays there.
+    jpg(f"{lib}/b/H.jpg")
+    exif(f"{lib}/b/H.jpg", "-DateTimeOriginal=2020:01:02 12:00:00",
+         "-GPSDateStamp=2020:01:02", "-GPSTimeStamp=14:15:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-01-02 15:00:00")}},
+              open(f"{lib}/b/H.jpg.json", "w"))
+    plan, _ = run_scan(lib, dest, f"{w}/o21plan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+           for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row
+           for row in csv.DictReader(open(f"{w}/o21plan/review.csv"))}
+    da = dates["a/G.jpg"]
+    r["O21 chosen value 10 h 15 min from the camera clock -> flagged/review"] = (
+        ops.get("a/G.jpg", "").startswith("_revisar/")
+        and da["status"] == "low-confidence"
+        and any("10 h 15 min" in f for f in da["flags"]))
+    db = dates["b/H.jpg"]
+    r["O21 GPS-derived offset contradicting Takeout -> GPS offset ignored"] = (
+        any("GPS-derived" in f and "ignored" in f for f in db["flags"])
+        and rev["b/H.jpg"]["best_guess"] == "2020-01-02 12:00:00"
+        and db["source"] == "EXIF DateTimeOriginal")
+    return r
+
+
+def wa_tests(w):
+    """O09: WhatsApp invented EXIF time (HH:MM == WA counter, :00) -> YYYY-MM-DD_000000_NNNN."""
+    import datetime as dt
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ml_wa", f"{SCRIPTS}/medialib.py")
+    ml = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ml)
+    D = dt.datetime
+    r = {}
+    r["O09 unit: WA0012 -> 00:12, WA1530 -> 15:30 (HHMM)"] = (
+        ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 15, 0, 12, 0))
+        and ml.wa_invented("IMG-20200315-WA1530.jpg", D(2020, 3, 15, 15, 30, 0)))
+    # user decision 2026-12-10: only the HHMM reading; "minutes since midnight" is a real time
+    r["O10 unit: WA0075 with 01:15:00 is NOT invented (minutes form dropped)"] = not (
+        ml.wa_invented("IMG-20200315-WA0075.jpg", D(2020, 3, 15, 1, 15, 0))
+        or ml.wa_invented("IMG-20200315-WA0090.jpg", D(2020, 3, 15, 1, 30, 0)))
+    r["O09 unit: seconds / other day / other minute / invalid clock / non-WA name -> not invented"] = not (
+        ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 15, 0, 12, 1))
+        or ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 16, 0, 12, 0))
+        or ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 15, 0, 13, 0))
+        or ml.wa_invented("IMG-20200315-WA9999.jpg", D(2020, 3, 15, 23, 59, 0))
+        or ml.wa_invented("IMG_20200315_001200.jpg", D(2020, 3, 15, 0, 12, 0)))
+    lib, dest = f"{w}/walib", f"{w}/wadest"
+    fx = {  # name -> DateTimeOriginal
+        "a/IMG-20200315-WA0012.jpg": "2020:03:15 00:12:00",
+        "b/IMG-20200316-WA0030.jpg": "2020:03:16 00:30:00",
+        "b/IMG-20200316-WA0005.jpg": "2020:03:16 00:05:00",
+        "b/IMG-20200316-WA0101.jpg": "2020:03:16 01:01:00",
+        "c/IMG-20200317-WA0012.jpg": "2020:03:17 14:22:31",  # real time, not the pattern
+        "d/IMG-20200318-WA0012.jpg": "2020:03:18 00:12:00",  # + sidecar with a real time
+        "e/IMG-20200319-WA0007 (1).jpg": "2020:03:19 00:07:00",
+        "e/IMG-20200319-WA0008.nsfw.jpg": "2020:03:19 00:08:00",
+        "e/Copy of IMG-20200319-WA0009.jpg": "2020:03:19 00:09:00",
+        "f/IMG-20200320-WA0012.jpg": "2020:03:21 00:12:00",  # EXIF day differs from the name
+    }
+    for n, t in fx.items():
+        jpg(f"{lib}/{n}")
+        exif(f"{lib}/{n}", f"-DateTimeOriginal={t}")
+    xmp_sidecar(f"{lib}/d/IMG-20200318-WA0012.xmp", "2020-03-18T09:41:07-03:00")
+    # sub-seconds make a pattern time real (invented needs no sub-seconds)
+    jpg(f"{lib}/g/IMG-20200321-WA0012.jpg")
+    exif(f"{lib}/g/IMG-20200321-WA0012.jpg", "-DateTimeOriginal=2020:03:21 00:12:00",
+         "-SubSecTimeOriginal=50")
+    vid(f"{lib}/v/VID-20200322-WA0021.mp4")
+    exif(f"{lib}/v/VID-20200322-WA0021.mp4", "-Keys:CreationDate=2020:03:22 00:21:00-03:00")
+    vid(f"{lib}/v/VID-20200323-WA0022.mp4")  # no time at all
+    plan, out = run_scan(lib, dest, f"{w}/waplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+
+    def inv(k):
+        return dates[k]["flags"] == ["wa_invented_time"] and dates[k]["wa_invented_time"]
+    k = "a/IMG-20200315-WA0012.jpg"
+    r["O09 pattern image -> 2020-03-15_000000_0001, flag, year folder, status ok"] = (
+        ops[k] == "2020/2020-03-15_000000_0001.jpg" and inv(k) and dates[k]["status"] == "ok")
+    r["O09 three WA images of one day ordered by counter"] = (
+        ops["b/IMG-20200316-WA0005.jpg"] == "2020/2020-03-16_000000_0001.jpg"
+        and ops["b/IMG-20200316-WA0030.jpg"] == "2020/2020-03-16_000000_0002.jpg"
+        and ops["b/IMG-20200316-WA0101.jpg"] == "2020/2020-03-16_000000_0003.jpg")
+    k = "c/IMG-20200317-WA0012.jpg"
+    r["O09 real (non-pattern) EXIF time: unchanged behaviour, no flag"] = (
+        ops[k] == "2020/2020-03-17_142231.jpg" and not dates[k]["flags"])
+    k = "d/IMG-20200318-WA0012.jpg"
+    r["O09 XMP sidecar with a real time wins, no flag"] = (
+        ops[k] == "2020/2020-03-18_094107.jpg" and not dates[k]["flags"])
+    k = "g/IMG-20200321-WA0012.jpg"
+    r["O09 pattern time with SubSecTimeOriginal is real, never a placeholder"] = (
+        ops[k] == "2020/2020-03-21_001200.jpg" and "wa_invented_time" not in dates[k]["flags"])
+    r["O09 ' (1)', .nsfw and 'Copy of' variants"] = (
+        ops["e/IMG-20200319-WA0007 (1).jpg"] == "2020/2020-03-19_000000_0001.jpg"
+        and ops["e/IMG-20200319-WA0008.nsfw.jpg"] == "2020/2020-03-19_000000_0002.nsfw.jpg"
+        and ops["e/Copy of IMG-20200319-WA0009.jpg"] == "2020/2020-03-19_000000_0003.jpg"
+        and inv("e/IMG-20200319-WA0007 (1).jpg") and inv("e/IMG-20200319-WA0008.nsfw.jpg")
+        and inv("e/Copy of IMG-20200319-WA0009.jpg"))
+    r["O09 pattern time on another day than the name is not 'invented'"] = (
+        "wa_invented_time" not in dates["f/IMG-20200320-WA0012.jpg"]["flags"])
+    k = "v/VID-20200322-WA0021.mp4"
+    r["O09 VID- variant: Keys:CreationDate equal to the pattern -> day only, flagged"] = (
+        ops[k] == "2020/2020-03-22_000000_0001.mp4" and inv(k))
+    k = "v/VID-20200323-WA0022.mp4"
+    r["O09 VID- with no EXIF time: not flagged (date-only review as before)"] = (
+        ops[k].startswith("_revisar") and not dates[k]["flags"])
+    summ = open(f"{w}/waplan/summary.txt").read()
+    plan_csv = open(f"{w}/waplan/plan.csv").read()
+    r["O09 summary count + plan.csv invented_time column"] = (
+        "WhatsApp invented time" in summ and "invented_time" in plan_csv.splitlines()[0]
+        and "wa_invented_time" in plan_csv)
+    r["O09 flagged files are not in review.csv"] = \
+        "IMG-20200315-WA0012" not in open(f"{w}/waplan/review.csv").read()
+    before = tree(lib)
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/waplan/plan.json", "--mode", "move", "--apply"])
+    r["O09 apply moved files to the planned names"] = os.path.exists(f"{dest}/2020/2020-03-15_000000_0001.jpg")
+    sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/waplan/journal.jsonl"])
+    r["O09 undo restores every original path"] = tree(lib) == before
+    return r
+
+
+def o18_wa_video_tests(w):
+    """O18: WhatsApp videos invent time as QuickTime HH:MM == counter with :04 seconds
+    (local time) -> YYYY-MM-DD_000000_NNNN, ok, flag wa_invented_time, no anchor review.
+    Other seconds values are unchanged."""
+    import datetime as dt
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ml_o18", f"{SCRIPTS}/medialib.py")
+    ml = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ml)
+    D = dt.datetime
+    r = {}
+    r["O18 unit: video :04 with counter HH:MM is invented"] = bool(
+        ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 4))
+        and ml.wa_invented("VID-20200315-WA0031.mov", D(2020, 3, 15, 0, 31, 4)))
+    r["O18 unit: photo :04 is NOT invented, :05 never is"] = not (
+        ml.wa_invented("IMG-20200315-WA0031.jpg", D(2020, 3, 15, 0, 31, 4))
+        or ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 5))
+        or ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 0, 1)))
+    r["O18 unit: sub-seconds make a pattern time real"] = (
+        not ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 4), "50")
+        and not ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 4), "500000")
+        and not ml.wa_invented("IMG-20200315-WA0012.jpg", D(2020, 3, 15, 0, 12, 0), "20")
+        and ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 4), "")
+        and ml.wa_invented("VID-20200315-WA0031.mp4", D(2020, 3, 15, 0, 31, 4), "000"))
+    lib, dest = f"{w}/o18lib", f"{w}/o18dest"
+    vid(f"{lib}/v/VID-20200315-WA0031.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0031.mp4", "-QuickTime:CreateDate=2020:03:15 00:31:04")
+    vid(f"{lib}/v/VID-20200315-WA0032.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0032.mp4", "-QuickTime:CreateDate=2020:03:15 00:32:05")
+    # HIGH: whole-hour-shifted copies of the invented :04 time (O10 rule 2)
+    vid(f"{lib}/v/VID-20200315-WA0033.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0033.mp4", "-QuickTime:CreateDate=2020:03:15 00:33:04")
+    xmp_sidecar(f"{lib}/v/VID-20200315-WA0033.xmp", "2020-03-15T01:33:04-03:00")
+    vid(f"{lib}/v/VID-20200315-WA0034.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0034.mp4", "-QuickTime:CreateDate=2020:03:15 00:34:04")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-03-15 04:34:04")}},
+              open(f"{lib}/v/VID-20200315-WA0034.mp4.json", "w"))
+    # a real non-pattern in-file time wins over the invented :04 value, no flag
+    vid(f"{lib}/v/VID-20200315-WA0035.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0035.mp4", "-QuickTime:CreateDate=2020:03:15 00:35:04",
+         "-Keys:CreationDate=2020:03:15 14:22:31-03:00")
+    # MEDIUM: sub-seconds make a pattern time real (docs: invented needs no sub-seconds)
+    vid(f"{lib}/v/VID-20200315-WA0036.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0036.mp4", "-Keys:CreationDate=2020:03:15 00:36:04.5-03:00")
+    # LOW: the :00 counter form on video is invented too (wa_qt_local covers seconds == 0)
+    vid(f"{lib}/v/VID-20200315-WA0037.mp4")
+    exif(f"{lib}/v/VID-20200315-WA0037.mp4", "-QuickTime:CreateDate=2020:03:15 00:37:00")
+    plan, _ = run_scan(lib, dest, f"{w}/o18plan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+           for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib)
+           for row in csv.DictReader(open(f"{w}/o18plan/review.csv"))}
+    k = "v/VID-20200315-WA0031.mp4"
+    r["O18 WA video :04 -> placeholder, ok, flagged, no anchor review"] = (
+        ops.get(k) == "2020/2020-03-15_000000_0001.mp4"
+        and dates[k]["status"] == "ok"
+        and dates[k]["flags"] == ["wa_invented_time"]
+        and dates[k].get("wa_invented_time") is True
+        and k not in rev)
+    k2 = "v/VID-20200315-WA0032.mp4"
+    r["O18 other seconds (:05) unchanged, never a placeholder"] = (
+        "wa_invented_time" not in dates[k2]["flags"]
+        and not ops.get(k2, "").endswith("_000000_0001.mp4"))
+    k = "v/VID-20200315-WA0033.mp4"
+    r["O18 +1 h sidecar copy of the invented :04 time is dropped -> placeholder, ok"] = (
+        ops.get(k) == "2020/2020-03-15_000000_0002.mp4"
+        and dates[k]["flags"] == ["wa_invented_time"] and dates[k]["status"] == "ok"
+        and k not in rev)
+    k = "v/VID-20200315-WA0034.mp4"
+    r["O18 +1 h Takeout copy of the invented :04 time is dropped -> placeholder, ok"] = (
+        ops.get(k) == "2020/2020-03-15_000000_0003.mp4"
+        and dates[k]["flags"] == ["wa_invented_time"] and dates[k]["status"] == "ok"
+        and k not in rev)
+    k = "v/VID-20200315-WA0035.mp4"
+    r["O18 real Keys time wins over the invented :04 value, no flag"] = (
+        ops.get(k) == "2020/2020-03-15_142231.mp4"
+        and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k].get("wa_invented_time") is not True)
+    k = "v/VID-20200315-WA0036.mp4"
+    r["O18 pattern time with sub-seconds is real, never a placeholder"] = (
+        ops.get(k) == "2020/2020-03-15_003604.mp4"
+        and "wa_invented_time" not in dates[k]["flags"])
+    k = "v/VID-20200315-WA0037.mp4"
+    r["O18 video :00 counter form is invented too -> placeholder, ok, flagged"] = (
+        ops.get(k) == "2020/2020-03-15_000000_0004.mp4"
+        and dates[k]["flags"] == ["wa_invented_time"] and dates[k]["status"] == "ok"
+        and k not in rev)
+    return r
+
+
+def o19_takeout_renamed_wa_tests(w):
+    """O19: Takeout-renamed WhatsApp files (`<date>(<n>).jpg`, counter lost) with
+    Software=WhatsApp, :00, no Make -> YYYY-MM-DD_000000_NNNN + flag, never ok
+    with the invented time. A real camera photo with :00 and a Make is untouched."""
+    import datetime as dt
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ml_o19", f"{SCRIPTS}/medialib.py")
+    ml = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ml)
+    r = {}
+    r["O19 unit: WA-renamed profile detected"] = bool(
+        ml.wa_takeout_renamed("2020-01-02(1).jpg", {"Software": "WhatsApp"}))
+    r["O19 unit: .nsfw marker does not hide the WA-renamed profile"] = bool(
+        ml.wa_takeout_renamed("2020-01-02(1).nsfw.jpg", {"Software": "WhatsApp"}))
+    r["O19 unit: Make / non-WA software / WA counter / dateless never match"] = not (
+        ml.wa_takeout_renamed("2020-01-02(1).jpg", {"Software": "WhatsApp", "Make": "Canon"})
+        or ml.wa_takeout_renamed("2020-01-02(1).jpg", {"Software": "Adobe"})
+        or ml.wa_takeout_renamed("IMG-20200315-WA0031.jpg", {"Software": "WhatsApp"})
+        or ml.wa_takeout_renamed("photo.jpg", {"Software": "WhatsApp"}))
+    r["O19 unit: timestamped names are not WA-renamed (they carry a clock)"] = not (
+        ml.wa_takeout_renamed("2020-01-02_12-34-00.jpg", {"Software": "WhatsApp"})
+        or ml.wa_takeout_renamed("PXL_20200102_153400.jpg", {"Software": "WhatsApp"})
+        or ml.wa_takeout_renamed("20200102_123400_ABCDEF12.jpg", {"Software": "WhatsApp"})
+        or ml.wa_takeout_renamed("2020-01-02_000000_0001.jpg", {"Software": "WhatsApp"}))
+    lib, dest = f"{w}/o19lib", f"{w}/o19dest"
+    jpg(f"{lib}/t/2020-01-02(1).jpg")
+    exif(f"{lib}/t/2020-01-02(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:01:02 12:34:00")
+    jpg(f"{lib}/t/2020-01-02(2).jpg")
+    exif(f"{lib}/t/2020-01-02(2).jpg", "-Software=WhatsApp", "-Make=Canon",
+         "-DateTimeOriginal=2020:01:02 13:34:00")
+    # shifted copies of the invented time are copies, not clocks (fail without the fix)
+    jpg(f"{lib}/s/2020-02-03(1).jpg")
+    exif(f"{lib}/s/2020-02-03(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:03 12:34:00")
+    xmp_sidecar(f"{lib}/s/2020-02-03(1).xmp", "2020-02-03T13:34:00-03:00")
+    jpg(f"{lib}/m/2020-02-04(1).jpg")
+    exif(f"{lib}/m/2020-02-04(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:04 00:12:00")
+    xmp_sidecar(f"{lib}/m/2020-02-04(1).xmp", "2020-02-03T23:12:00-03:00")
+    jpg(f"{lib}/a/2020-02-05(1).jpg")
+    exif(f"{lib}/a/2020-02-05(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:05 12:34:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-02-05 13:34:00")}},
+              open(f"{lib}/a/2020-02-05(1).jpg.json", "w"))
+    # a real time from another origin wins, no invented flag (guard, passes both)
+    jpg(f"{lib}/r/2020-02-06(1).jpg")
+    exif(f"{lib}/r/2020-02-06(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:06 12:34:00")
+    xmp_sidecar(f"{lib}/r/2020-02-06(1).xmp", "2020-02-06T14:22:31-03:00")
+    # negatives: the rule only drops :00 without sub-seconds on the filename day
+    jpg(f"{lib}/n/2020-02-07(1).jpg")
+    exif(f"{lib}/n/2020-02-07(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:07 12:34:56")
+    jpg(f"{lib}/b/2020-02-08(1).jpg")
+    exif(f"{lib}/b/2020-02-08(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:08 12:34:00",
+         "-SubSecTimeOriginal=123")
+    jpg(f"{lib}/d/2020-02-09(1).jpg")
+    exif(f"{lib}/d/2020-02-09(1).jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:12 12:34:00")
+    # a timestamped filename carries its own clock: EXIF :00 stays (fail without the fix)
+    jpg(f"{lib}/c/2020-02-10_12-34-00.jpg")
+    exif(f"{lib}/c/2020-02-10_12-34-00.jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:10 12:34:00")
+    # device-utc (video QuickTime CreateDate) :00 on the day is invented too
+    vid(f"{lib}/v/2020-02-11(1).mov")
+    exif(f"{lib}/v/2020-02-11(1).mov", "-Software=WhatsApp", "-QuickTime:CreateDate=2020:02:11 12:34:00")
+    # the .nsfw marker does not change the date
+    jpg(f"{lib}/w/2020-02-12(1).nsfw.jpg")
+    exif(f"{lib}/w/2020-02-12(1).nsfw.jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:12 12:34:00")
+    plan, _ = run_scan(lib, dest, f"{w}/o19plan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+           for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row
+           for row in csv.DictReader(open(f"{w}/o19plan/review.csv"))}
+    k = "t/2020-01-02(1).jpg"
+    r["O19 Takeout-renamed WA time -> placeholder + flag, never ok with 12:34"] = (
+        ops.get(k) == "2020/2020-01-02_000000_0001.jpg"
+        and dates[k]["status"] == "ok"
+        and dates[k]["flags"] == ["wa_invented_time"]
+        and dates[k].get("wa_invented_time") is True)
+    k2 = "t/2020-01-02(2).jpg"
+    r["O19 real camera photo with :00 and a Make is untouched"] = (
+        ops.get(k2) == "2020/2020-01-02_133400.jpg"
+        and "wa_invented_time" not in dates[k2]["flags"])
+    k = "s/2020-02-03(1).jpg"
+    r["O19 +1 h sidecar copy of the invented time -> placeholder + flag"] = (
+        ops.get(k) == "2020/2020-02-03_000000_0001.jpg"
+        and dates[k]["status"] == "ok"
+        and dates[k]["flags"] == ["wa_invented_time"])
+    k = "m/2020-02-04(1).jpg"
+    r["O19 midnight-crossing sidecar copy of the invented time -> filename day placeholder"] = (
+        ops.get(k) == "2020/2020-02-04_000000_0001.jpg"
+        and dates[k]["flags"] == ["wa_invented_time"])
+    k = "a/2020-02-05(1).jpg"
+    r["O19 Takeout copy of the invented time -> placeholder, ok (no ambiguous conflict)"] = (
+        ops.get(k) == "2020/2020-02-05_000000_0001.jpg"
+        and dates[k]["status"] == "ok"
+        and dates[k]["flags"] == ["wa_invented_time"])
+    k = "r/2020-02-06(1).jpg"
+    r["O19 real sidecar time wins over the invented one, no flag"] = (
+        ops.get(k) == "2020/2020-02-06_142231.jpg"
+        and dates[k]["status"] == "ok"
+        and "wa_invented_time" not in dates[k]["flags"]
+        and dates[k]["source"].startswith("sidecar"))
+    k = "n/2020-02-07(1).jpg"
+    r["O19 non-:00 EXIF is a real time, kept"] = (
+        ops.get(k) == "2020/2020-02-07_123456.jpg"
+        and "wa_invented_time" not in dates[k]["flags"])
+    k = "b/2020-02-08(1).jpg"
+    r["O19 EXIF with sub-seconds is a real time, kept"] = (
+        ops.get(k) == "2020/2020-02-08_123400.jpg"
+        and "wa_invented_time" not in dates[k]["flags"])
+    k = "d/2020-02-09(1).jpg"
+    r["O19 EXIF off the filename day -> review, best guess on the filename day"] = (
+        ops.get(k, "").startswith("_revisar/")
+        and dates[k]["status"] == "low-confidence"
+        and any(f.startswith("conflict: WhatsApp name day 2020-02-09") for f in dates[k]["flags"])
+        and "wa_invented_time" not in dates[k]["flags"]
+        and rev[k]["best_guess"].startswith("2020-02-09"))
+    k = "c/2020-02-10_12-34-00.jpg"
+    r["O19 timestamped filename keeps its :00 EXIF (not WA-renamed)"] = (
+        ops.get(k) == "2020/2020-02-10_123400.jpg"
+        and dates[k]["source"] == "EXIF DateTimeOriginal"
+        and "wa_invented_time" not in dates[k]["flags"])
+    k = "v/2020-02-11(1).mov"
+    r["O19 device-utc :00 on the day is invented too -> placeholder + flag"] = (
+        ops.get(k) == "2020/2020-02-11_000000_0001.mov"
+        and dates[k]["flags"] == ["wa_invented_time"])
+    k = "w/2020-02-12(1).nsfw.jpg"
+    r["O19 .nsfw marker keeps the placeholder + flag"] = (
+        ops.get(k) == "2020/2020-02-12_000000_0001.nsfw.jpg"
+        and dates[k]["flags"] == ["wa_invented_time"])
+    return r
+
+
+def wa_anchor_tests(w):
+    """O10: the WhatsApp filename day is the anchor; whole-hour-shifted sidecars are copies."""
+    r = {}
+    lib, dest = f"{w}/wanc", f"{w}/wancdest"
+    fx = {  # name -> (DateTimeOriginal or None, XMP sidecar or None)
+        # sidecar = invented EXIF - 1 h, crosses midnight (silently the day before on the old code)
+        "m/IMG-20200401-WA0012.jpg": ("2020:04:01 00:12:00", "2020-03-31T23:12:00-03:00"),
+        # sidecar = invented EXIF + 1 h on the same day (silent 16:30 on the old code)
+        "h/IMG-20200402-WA1530.jpg": ("2020:04:02 15:30:00", "2020-04-02T16:30:00-03:00"),
+        # real EXIF + its 1 h DST-shifted copy in the sidecar, same day: settled, sidecar time
+        "d/IMG-20200403-WA0007.jpg": ("2020:04:03 14:22:31", "2020-04-03T15:22:31-03:00"),
+        # real EXIF just after midnight, its shifted copy the day before: review, guess on the day
+        "x/IMG-20200404-WA0008.jpg": ("2020:04:04 00:20:31", "2020-04-03T23:20:31-03:00"),
+        # sidecar > 1 day from the filename day, nothing else: review, guess = filename day
+        "f/IMG-20200405-WA0009.jpg": (None, "2020-03-28T09:41:07-03:00"),
+        # unrelated sidecar time the evening before: never silent
+        "e/IMG-20200406-WA0010.jpg": (None, "2020-04-05T23:47:13-03:00"),
+        # guard: a 3 h shift of a real time is the UTC/local mix-up, not the DST class -> review
+        "g/IMG-20200407-WA0011.jpg": ("2020:04:07 14:22:31", "2020-04-07T17:22:31-03:00"),
+        # Takeout json instead of a sidecar (no offset: the value matches neither reading)
+        "t/IMG-20200408-WA0012.jpg": ("2020:04:08 00:12:00", None),  # Takeout = invented + 2 h as UTC
+        "u/IMG-20200409-WA0013.jpg": ("2020:04:09 14:22:31", None),  # Takeout = real + 1 h (UTC reading)
+    }
+    tko = {"t/IMG-20200408-WA0012.jpg": "2020-04-08 02:12:00", "u/IMG-20200409-WA0013.jpg": "2020-04-09 18:22:31"}
+    for n, (t, side) in fx.items():
+        jpg(f"{lib}/{n}")
+        if t:
+            exif(f"{lib}/{n}", f"-DateTimeOriginal={t}")
+        if side:
+            xmp_sidecar(f"{lib}/{os.path.splitext(n)[0]}.xmp", side)
+        if n in tko:
+            json.dump({"photoTakenTime": {"timestamp": _ts(tko[n])}}, open(f"{lib}/{n}.json", "w"))
+    plan, _ = run_scan(lib, dest, f"{w}/wancplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row
+           for row in csv.DictReader(open(f"{w}/wancplan/review.csv"))}
+
+    def review_on_day(k, day, src_prefix):
+        d = dates[k]
+        return (ops[k].startswith("_revisar/") and d["status"] == "low-confidence"
+                and any(f.startswith("conflict: WhatsApp name day") for f in d["flags"])
+                and str(d["datetime"]).startswith(day) and rev[k]["best_guess"].startswith(day)
+                and rev[k]["best_source"].startswith(src_prefix))
+    k = "m/IMG-20200401-WA0012.jpg"
+    r["O10 midnight: shifted copy of the invented time is dropped -> filename day placeholder"] = (
+        ops[k] == "2020/2020-04-01_000000_0001.jpg" and dates[k]["flags"] == ["wa_invented_time"])
+    k = "h/IMG-20200402-WA1530.jpg"
+    r["O10 +1 h copy of the invented time is dropped -> filename day placeholder"] = (
+        ops[k] == "2020/2020-04-02_000000_0001.jpg" and dates[k]["flags"] == ["wa_invented_time"])
+    k = "d/IMG-20200403-WA0007.jpg"
+    r["O10 DST 1 h class: real EXIF + shifted sidecar on the filename day -> sidecar time, ok"] = (
+        ops[k] == "2020/2020-04-03_152231.jpg" and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k]["source"].startswith("sidecar"))
+    r["O10 midnight-crossing copy of a real time -> review, best guess on the filename day"] = \
+        review_on_day("x/IMG-20200404-WA0008.jpg", "2020-04-04 00:20:31", "EXIF")
+    r["O10 sidecar > 1 day from the filename day -> review, guess = filename day"] = \
+        review_on_day("f/IMG-20200405-WA0009.jpg", "2020-04-05", "filename") and \
+        "days away" in " ".join(dates["f/IMG-20200405-WA0009.jpg"]["flags"])
+    r["O10 unrelated sidecar the evening before -> review, never silent"] = \
+        review_on_day("e/IMG-20200406-WA0010.jpg", "2020-04-06", "filename")
+    k = "g/IMG-20200407-WA0011.jpg"
+    r["O10 guard: 3 h shifted sidecar of a real time stays a tz conflict (review)"] = (
+        ops[k].startswith("_revisar/") and any(f.startswith("conflict: timezone?") for f in dates[k]["flags"]))
+    k = "t/IMG-20200408-WA0012.jpg"
+    r["O10 Takeout shifted copy of the invented time -> placeholder, ok (no ambiguous conflict)"] = (
+        ops[k] == "2020/2020-04-08_000000_0001.jpg" and dates[k]["flags"] == ["wa_invented_time"])
+    k = "u/IMG-20200409-WA0013.jpg"
+    r["O10 Takeout 1 h copy of a real time on the filename day -> ok, EXIF time"] = (
+        ops[k] == "2020/2020-04-09_142231.jpg" and dates[k]["status"] == "ok" and not dates[k]["flags"])
+    return r
+
+
+def o20_copy_rule_all_camera_tags_tests(w):
+    """O20: the O10 rule-3 copy settlement covers every camera-origin tag, not only
+    DateTimeOriginal. A sidecar +1 h from both DateTimeOriginal and embedded
+    CreateDate (same value) -> sidecar time, ok, no tz-conflict flag. The
+    settlement tolerates a small skew between the camera tags (same clock read
+    twice, +-2 min, as elsewhere); larger shifts stay conflicts."""
+    r = {}
+    lib, dest = f"{w}/o20lib", f"{w}/o20dest"
+    jpg(f"{lib}/c/IMG-20200403-WA0007.jpg")
+    exif(f"{lib}/c/IMG-20200403-WA0007.jpg", "-DateTimeOriginal=2020:04:03 14:22:31",
+         "-CreateDate=2020:04:03 14:22:31")
+    xmp_sidecar(f"{lib}/c/IMG-20200403-WA0007.xmp", "2020-04-03T15:22:31-03:00")
+    # 1 s skew between the two camera tags: same clock, still settled
+    jpg(f"{lib}/s/IMG-20200403-WA0008.jpg")
+    exif(f"{lib}/s/IMG-20200403-WA0008.jpg", "-DateTimeOriginal=2020:04:03 10:05:06",
+         "-CreateDate=2020:04:03 10:05:07")
+    xmp_sidecar(f"{lib}/s/IMG-20200403-WA0008.xmp", "2020-04-03T11:05:06-03:00")
+    # QuickTime Keys:CreationDate carries the same clock (video): settled too
+    vid(f"{lib}/k/VID-20200403-WA0009.mp4")
+    exif(f"{lib}/k/VID-20200403-WA0009.mp4", "-DateTimeOriginal=2020:04:03 09:08:07",
+         "-Keys:CreationDate=2020:04:03 09:08:07-03:00")
+    xmp_sidecar(f"{lib}/k/VID-20200403-WA0009.xmp", "2020-04-03T10:08:07-03:00")
+    # ambiguous Takeout +1 h copy (UTC reading) alongside both camera tags
+    jpg(f"{lib}/t/IMG-20200403-WA0010.jpg")
+    exif(f"{lib}/t/IMG-20200403-WA0010.jpg", "-DateTimeOriginal=2020:04:03 16:40:00",
+         "-CreateDate=2020:04:03 16:40:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-04-03 20:40:00")}},
+              open(f"{lib}/t/IMG-20200403-WA0010.jpg.json", "w"))
+    # guard: CreateDate on a different clock still conflicts
+    jpg(f"{lib}/n1/IMG-20200403-WA0011.jpg")
+    exif(f"{lib}/n1/IMG-20200403-WA0011.jpg", "-DateTimeOriginal=2020:04:03 08:00:00",
+         "-CreateDate=2020:04:03 10:00:00")
+    xmp_sidecar(f"{lib}/n1/IMG-20200403-WA0011.xmp", "2020-04-03T09:00:00-03:00")
+    # guard: a 2 h shift of a real time is the UTC/local mix-up, not the DST class
+    jpg(f"{lib}/n2/IMG-20200403-WA0012.jpg")
+    exif(f"{lib}/n2/IMG-20200403-WA0012.jpg", "-DateTimeOriginal=2020:04:03 07:30:00",
+         "-CreateDate=2020:04:03 07:30:00")
+    xmp_sidecar(f"{lib}/n2/IMG-20200403-WA0012.xmp", "2020-04-03T09:30:00-03:00")
+    plan, _ = run_scan(lib, dest, f"{w}/o20plan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+           for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib)
+           for row in csv.DictReader(open(f"{w}/o20plan/review.csv"))}
+    k = "c/IMG-20200403-WA0007.jpg"
+    r["O20 sidecar +1 h from DTO and CreateDate -> no tz conflict"] = (
+        ops.get(k) == "2020/2020-04-03_152231.jpg"
+        and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k]["source"].startswith("sidecar")
+        and k not in rev)
+    k = "s/IMG-20200403-WA0008.jpg"
+    r["O20 1 s skew between DTO and CreateDate -> still settled, no tz conflict"] = (
+        ops.get(k) == "2020/2020-04-03_110506.jpg"
+        and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k]["source"].startswith("sidecar")
+        and k not in rev)
+    k = "k/VID-20200403-WA0009.mp4"
+    r["O20 Keys:CreationDate with the same clock -> settled, no tz conflict"] = (
+        ops.get(k) == "2020/2020-04-03_100807.mp4"
+        and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k]["source"].startswith("sidecar")
+        and k not in rev)
+    k = "t/IMG-20200403-WA0010.jpg"
+    r["O20 ambiguous Takeout +1 h copy with both camera tags -> EXIF time, ok"] = (
+        ops.get(k) == "2020/2020-04-03_164000.jpg"
+        and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k]["source"].startswith("EXIF")
+        and k not in rev)
+    k = "n1/IMG-20200403-WA0011.jpg"
+    r["O20 guard: CreateDate on a different clock still raises a tz conflict"] = (
+        ops.get(k, "").startswith("_revisar/")
+        and any(f.startswith("conflict: timezone?") for f in dates[k]["flags"]))
+    k = "n2/IMG-20200403-WA0012.jpg"
+    r["O20 guard: 2 h shift with both camera tags stays a tz conflict"] = (
+        ops.get(k, "").startswith("_revisar/")
+        and any(f.startswith("conflict: timezone?") for f in dates[k]["flags"]))
+    return r
+
+
+def utc_name_tests(w):
+    """O11: Unix-timestamp and Pixel names are UTC; a QuickTime raw time equal to them is UTC too."""
+    r = {}
+    lib, dest = f"{w}/ulib", f"{w}/udest"
+    fx = {"u/RPReplay_Final1700000000.mp4": "2023:11:14 22:13:20",  # raw == Unix name (UTC)
+          "u/1700100000.mp4": "2023:11:16 02:00:00",
+          "p/PXL_20230812_005706479.mp4": "2023:08:12 00:57:06"}  # raw == Pixel name (UTC)
+    for n, t in fx.items():
+        vid(f"{lib}/{n}"); exif(f"{lib}/{n}", f"-QuickTime:CreateDate={t}")
+    plan, _ = run_scan(lib, dest, f"{w}/uplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+
+    def utc_ok(k, want):
+        d = dates[k]
+        fn = next(c for c in d["candidates"] if c["source"] == "filename")
+        return (ops[k] == want and d["status"] == "ok" and not d["flags"]
+                and not any("device wrote local" in c["source"] for c in d["candidates"])
+                and fn.get("dependent") is True and fn["origin"] == "device-utc")
+    r["O11 RPReplay Unix name == QuickTime raw -> UTC->local, ok, one vote"] = utc_ok(
+        "u/RPReplay_Final1700000000.mp4", "2023/2023-11-14_191320.mp4")
+    r["O11 bare Unix name == QuickTime raw -> UTC->local, ok"] = utc_ok(
+        "u/1700100000.mp4", "2023/2023-11-15_230000.mp4")
+    r["O11 PXL video name == QuickTime raw -> UTC->local, ok"] = utc_ok(
+        "p/PXL_20230812_005706479.mp4", "2023/2023-08-11_215706.mp4")
+    return r
+
+
+def apple_tests(w):
+    """O04: an Apple Photos export without its XMP loses the adjusted date; the scan warns."""
+    r = {}
+    lib, dest = f"{w}/applelib", f"{w}/appledest"
+    # same EXIF on both; only one ships the XMP with the adjusted date
+    jpg(f"{lib}/with/IMG_0401.JPG")
+    exif(f"{lib}/with/IMG_0401.JPG", "-DateTimeOriginal=2019:05:05 05:05:05")
+    xmp_sidecar(f"{lib}/with/IMG_0401.xmp", "2019-05-06T07:08:09-03:00")
+    jpg(f"{lib}/without/IMG_0402.JPG")
+    exif(f"{lib}/without/IMG_0402.JPG", "-DateTimeOriginal=2019:05:05 05:05:05")
+    # osxphotos form: name.ext.xmp attaches to that file (distinct dates: no dedup suffix)
+    jpg(f"{lib}/osx/IMG_0403.JPG")
+    exif(f"{lib}/osx/IMG_0403.JPG", "-DateTimeOriginal=2019:05:07 05:05:05")
+    xmp_sidecar(f"{lib}/osx/IMG_0403.JPG.xmp", "2019-05-08T07:08:09-03:00")
+    # uppercase .XMP attaches too
+    jpg(f"{lib}/upper/IMG_0404.JPG")
+    exif(f"{lib}/upper/IMG_0404.JPG", "-DateTimeOriginal=2019:05:09 05:05:05")
+    xmp_sidecar(f"{lib}/upper/IMG_0404.XMP", "2019-05-10T07:08:09-03:00")
+    # remaining APPLE_EXPORT_RE variants without XMP still warn: edited render,
+    # IMG_O name, video (Keys:CreationDate carries its local time)
+    jpg(f"{lib}/erender/IMG_E0405.JPG")
+    exif(f"{lib}/erender/IMG_E0405.JPG", "-DateTimeOriginal=2019:05:11 05:05:05")
+    jpg(f"{lib}/oflag/IMG_O0409.JPG")
+    exif(f"{lib}/oflag/IMG_O0409.JPG", "-DateTimeOriginal=2019:05:13 05:05:05")
+    live_video(f"{lib}/clip/VID_0406.MP4", created="2019:05:12 05:05:05-03:00")
+    # a non-Apple name without XMP never warns
+    jpg(f"{lib}/plain/DSC_0001.JPG")
+    exif(f"{lib}/plain/DSC_0001.JPG", "-DateTimeOriginal=2019:05:14 05:05:05")
+    plan, out = run_scan(lib, dest, f"{w}/appleplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    warns = [ln for ln in out.splitlines() if ln.startswith("WARNING")]
+    r["O04 XMP sidecar wins over EXIF (adjusted date kept)"] = (
+        ops.get("with/IMG_0401.JPG") == "2019/2019-05-06_070809.jpg")
+    r["O04 without XMP the EXIF date is used (adjustment lost)"] = (
+        ops.get("without/IMG_0402.JPG") == "2019/2019-05-05_050505.jpg"
+        and dates["without/IMG_0402.JPG"]["status"] == "ok")
+    r["O04 loss demo: same EXIF, different organised date with/without XMP"] = (
+        ops.get("with/IMG_0401.JPG") != ops.get("without/IMG_0402.JPG"))
+    r["O04 osxphotos name.ext.xmp attaches (adjusted date kept)"] = (
+        ops.get("osx/IMG_0403.JPG") == "2019/2019-05-08_070809.jpg"
+        and dates["osx/IMG_0403.JPG"]["source"].startswith("sidecar XMP"))
+    r["O04 uppercase .XMP attaches (adjusted date kept)"] = (
+        ops.get("upper/IMG_0404.JPG") == "2019/2019-05-10_070809.jpg")
+    r["O04 IMG_E render without XMP warns, EXIF date used"] = (
+        ops.get("erender/IMG_E0405.JPG") == "2019/2019-05-11_050505.jpg")
+    r["O04 IMG_O name without XMP warns, EXIF date used"] = (
+        ops.get("oflag/IMG_O0409.JPG") == "2019/2019-05-13_050505.jpg")
+    r["O04 VID_ video without XMP warns, own clock used"] = (
+        ops.get("clip/VID_0406.MP4") == "2019/2019-05-12_050505.mp4")
+    r["O04 non-Apple name without XMP is organised, never warned"] = (
+        ops.get("plain/DSC_0001.JPG") == "2019/2019-05-14_050505.jpg")
+    r["O04 summary warns about the Apple exports without XMP"] = (
+        "look like Apple Photos exports without an XMP sidecar" in out
+        and "4 file(s)" in out)
+    r["O04 warning carries a count, never a file name"] = (
+        bool([ln for ln in warns if "look like Apple" in ln])
+        and not any(nm in ln for ln in warns
+                    for nm in ("IMG_0401", "IMG_0402", "IMG_0403", "IMG_0404",
+                                "IMG_E0405", "VID_0406", "IMG_O0409", "DSC_0001")))
+    # zero-warning case: every IMG_/VID_ ships its XMP -> no Apple line at all
+    zlib, zdest = f"{w}/appleoklib", f"{w}/appleokdest"
+    jpg(f"{zlib}/IMG_0410.JPG")
+    exif(f"{zlib}/IMG_0410.JPG", "-DateTimeOriginal=2019:05:05 05:05:05")
+    xmp_sidecar(f"{zlib}/IMG_0410.xmp", "2019-05-06T07:08:09-03:00")
+    _, zout = run_scan(zlib, zdest, f"{w}/appleokplan")
+    r["O04 no warning when every Apple export ships its XMP"] = (
+        "look like Apple Photos exports" not in zout)
+    return r
+
+
+def apple_guide_tests():
+    """O04: the re-import guide must stamp EXIF on the organised copy, never the sidecar."""
+    r = {}
+    guide = open(os.path.join(
+        ROOT, "skills", "media-organize", "references", "apple-photos.md")).read()
+    reimport = guide.split("## Re-import caveats")[1].split("## Troubleshooting")[0]
+    r["O04 guide re-import stamps the media copy's EXIF, not FILE.xmp"] = (
+        "EXIF:DateTimeOriginal" in reimport and "FILE.xmp" not in reimport)
+    return r
+
+
+def z_offset_tests(w):
+    """O16 (revises O12): OffsetTimeOriginal "Z" = offset +00:00 local (iOS writes it when the local
+    zone is UTC+0), never a UTC camera clock to shift with --tz. GPS UTC disagreeing with the camera
+    clock by a whole hour != 0 -> review with a "Z" reason, never silent.
+    exiftool turns "Z" into "+00:00" when it print-converts, so the raw value is written with `#=`."""
+    r = {}
+    lib, dest = f"{w}/zlib", f"{w}/zdest"
+    jpg(f"{lib}/g/Z.jpg")  # iPhone in a UTC+0 zone: GPS UTC == camera clock (--tz Sao Paulo is -03:00)
+    exif(f"{lib}/g/Z.jpg", "-Make=Apple", "-Model=iPhone", "-DateTimeOriginal=2021:07:01 13:00:00",
+         "-OffsetTimeOriginal#=Z", "-GPSDateStamp=2021:07:01", "-GPSTimeStamp=13:00:00")
+    jpg(f"{lib}/n/Z.jpg")
+    exif(f"{lib}/n/Z.jpg", "-DateTimeOriginal=2021:07:02 13:00:00", "-OffsetTimeOriginal#=Z")
+    jpg(f"{lib}/t/Z.jpg")
+    exif(f"{lib}/t/Z.jpg", "-DateTimeOriginal=2021:07:03 13:00:00", "-CreateDate=2021:07:03 13:00:00",
+         "-OffsetTimeOriginal#=Z")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2021-07-03 13:00:00")}}, open(f"{lib}/t/Z.jpg.json", "w"))
+    jpg(f"{lib}/x/Z.jpg")  # "Z" but GPS UTC 3 h later than the camera clock: not +00:00 local
+    exif(f"{lib}/x/Z.jpg", "-Make=Apple", "-DateTimeOriginal=2021:07:05 13:00:00", "-OffsetTimeOriginal#=Z",
+         "-GPSDateStamp=2021:07:05", "-GPSTimeStamp=16:00:00")
+    jpg(f"{lib}/u/P.jpg")  # a written +00:00 is a real offset (London/Lisbon winter): kept as local
+    exif(f"{lib}/u/P.jpg", "-DateTimeOriginal=2021:07:04 13:00:00", "-OffsetTimeOriginal=+00:00",
+         "-GPSDateStamp=2021:07:04", "-GPSTimeStamp=13:00:00")
+    raw = [sh(["exiftool", "-s3", "-n", "-OffsetTimeOriginal", f"{lib}/{k}/Z.jpg"]).stdout.strip() for k in "gx"]
+    plan, _ = run_scan(lib, dest, f"{w}/zplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row for row in csv.DictReader(open(f"{w}/zplan/review.csv"))}
+
+    def ok(k, want):
+        return ops.get(k) == want and dates[k]["status"] == "ok" and not dates[k]["flags"]
+    r["O16 fixtures really carry OffsetTimeOriginal 'Z'"] = raw == ["Z", "Z"]
+    r["O16 Z + GPS == photo time + Apple: local time unchanged, ok, no flag"] = ok(
+        "g/Z.jpg", "2021/2021-07-01_130000.jpg") and dates["g/Z.jpg"]["source"] == "EXIF DateTimeOriginal"
+    r["O16 Z without GPS: time unchanged, ok"] = ok("n/Z.jpg", "2021/2021-07-02_130000.jpg")
+    r["O16 Z + CreateDate + Takeout real UTC (+00:00): one local time, ok"] = ok(
+        "t/Z.jpg", "2021/2021-07-03_130000.jpg")
+    dx = dates["x/Z.jpg"]
+    r["O16 Z + GPS 3 h apart: review with the Z reason, best guess = camera clock"] = (
+        ops["x/Z.jpg"].startswith("_revisar/") and dx["status"] == "low-confidence"
+        and str(dx["datetime"]) == "2021-07-05 13:00:00"
+        and rev["x/Z.jpg"]["best_guess"] == "2021-07-05 13:00:00"
+        and any('"Z"' in f and "-03:00" in f for f in dx["flags"]))
+    r["O16 written +00:00 stays a real offset (local 13:00), no Z flag"] = ok(
+        "u/P.jpg", "2021/2021-07-04_130000.jpg")
+    return r
+
+
+def ambiguous_takeout_tests(w):
+    """O13: an ambiguous Takeout photoTakenTime never becomes the best guess: the camera clock does."""
+    r = {}
+    lib, dest = f"{w}/alib", f"{w}/adest"
+    # 2021, Sao Paulo -03:00; camera 10:00 without offset. Takeout 06:00 (+4 h) and 18:00 (-8 h):
+    # neither the wall-clock (06:00/18:00) nor the UTC reading (03:00/15:00) equals 10:00.
+    for k, tko in (("p4", "2021-07-01 06:00:00"), ("m8", "2021-07-01 18:00:00")):
+        jpg(f"{lib}/{k}/A.jpg")
+        exif(f"{lib}/{k}/A.jpg", "-DateTimeOriginal=2021:07:01 10:00:00", "-GPSLatitude=10", "-GPSLatitudeRef=N",
+             "-GPSLongitude=20", "-GPSLongitudeRef=E")
+        json.dump({"photoTakenTime": {"timestamp": _ts(tko)},
+                   "geoData": {"latitude": 10.0, "longitude": 20.0}}, open(f"{lib}/{k}/A.jpg.json", "w"))
+    plan, _ = run_scan(lib, dest, f"{w}/aplan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row for row in csv.DictReader(open(f"{w}/aplan/review.csv"))}
+    for k, implied in (("p4", "+04:00"), ("m8", "-08:00")):
+        d = dates[f"{k}/A.jpg"]
+        r[f"O13 ambiguous Takeout {implied}: review, best guess = camera clock 10:00, offset in flag"] = (
+            ops[f"{k}/A.jpg"].startswith("_revisar/") and d["status"] == "low-confidence"
+            and str(d["datetime"]) == "2021-07-01 10:00:00" and d["source"] == "EXIF DateTimeOriginal"
+            and rev[f"{k}/A.jpg"]["best_guess"] == "2021-07-01 10:00:00"
+            and any("ambiguous" in f and implied in f for f in d["flags"]))
+    return r
+
+
+def x05_tag_tests():
+    """X05: medialib.tag() resolves bare names through an explicit group order with a
+    typed parse, so the same file gives identical values on exiftool 13.25 (text-only
+    `Matroska:Duration`) and 13.6x (also numeric `Info:Duration`). Fixture rows are
+    hand-written JSON modelled on a real `exiftool -j -G1 -n` capture (13.25, verified
+    during development: MKV `Matroska:Duration` text, `Track1:ImageWidth/Height`
+    numbers; MP4 `QuickTime:Duration` number, `Composite:Rotation`, zero-date
+    `QuickTime:CreateDate`). Fails on the previous medialib.py (no groups/kind, HMS
+    text unparsable: checked via a sabotage run against `git show HEAD:...`)."""
+    sys.path.insert(0, os.path.join(SCRIPTS))
+    import medialib as ml
+    r = {}
+    # 13.25-style MKV row: duration ONLY as HMS text.
+    mkv1325 = {"SourceFile": "clip.mkv", "Matroska:Duration": "00:00:02.000000000",
+               "Track1:ImageWidth": 320, "Track1:ImageHeight": 240,
+               "Track1:TrackCreateDate": "2021:07:01 10:00:00"}
+    # 13.6x-style row for the same file: extra numeric key, different key order.
+    mkv136x = {"SourceFile": "clip.mkv", "ExifTool:ExifToolVersion": 13.61,
+               "Composite:ImageSize": "320x240", "Track1:ImageHeight": 240,
+               "Info:Duration": 2, "Track1:ImageWidth": 320,
+               "Matroska:Duration": "00:00:02.000000000",
+               "Track1:TrackCreateDate": "2021:07:01 10:00:00"}
+    # MP4 rows: zero-date QuickTime:CreateDate (sentinel, skipped), rotation.
+    mp41325 = {"SourceFile": "clip.mp4", "QuickTime:CreateDate": "0000:00:00 00:00:00",
+               "Keys:CreationDate": "2021:07:01 10:00:00+02:00",
+               "QuickTime:Duration": 2, "Track1:ImageWidth": 640,
+               "Track1:ImageHeight": 480, "Composite:Rotation": 90}
+    mp4136x = {"SourceFile": "clip.mp4", "Composite:Rotation": 90,
+               "Track1:ImageHeight": 480, "Info:Duration": 2.0,
+               "Keys:CreationDate": "2021:07:01 10:00:00+02:00",
+               "Track1:ImageWidth": 640, "QuickTime:Duration": 2,
+               "QuickTime:CreateDate": "0000:00:00 00:00:00",
+               "File:ImageWidth": 640, "Composite:ImageSize": "640x480"}
+    vals = lambda m: (ml.tag(m, "Duration", kind="duration"),
+                      ml.tag(m, "CreationDate", kind="datetime") or ml.tag(m, "TrackCreateDate", kind="datetime"),
+                      ml.tag(m, "ImageWidth", kind="num"),
+                      ml.tag(m, "ImageHeight", kind="num"),
+                      ml.tag(m, "Rotation", kind="num"))
+    r["X05 unit: Duration/CreateDate/ImageWidth/Height/Rotation identical 13.25 vs 13.6x"] = (
+        vals(mkv1325) == vals(mkv136x) == (2.0, (ml.parse_dt("2021:07:01 10:00:00")[0], None, ""), 320, 240, None)
+        and vals(mp41325) == vals(mp4136x)
+        == (2.0, (ml.parse_dt("2021:07:01 10:00:00+02:00")[0], 120, ""), 640, 480, 90))
+    rev = lambda m: dict(reversed(list(m.items())))
+    r["X05 unit: identical values under reversed key order"] = (
+        vals(rev(mkv1325)) == vals(mkv1325) and vals(rev(mkv136x)) == vals(mkv136x)
+        and vals(rev(mp41325)) == vals(mp41325) and vals(rev(mp4136x)) == vals(mp4136x))
+    r["X05 unit: group priority (Info over Matroska text)"] = (
+        ml.tag(mkv136x, "Duration") == 2 and ml.tag(mkv1325, "Duration") == "00:00:02.000000000"
+        and ml.tag(mkv136x, "Duration", groups=("Matroska",)) == "00:00:02.000000000")
+    r["X05 unit: zero-date sentinel skipped, Keys:CreationDate wins"] = (
+        ml.tag(mp41325, "CreationDate") == "2021:07:01 10:00:00+02:00")
+    r["X05 unit: Track* wildcard prefers Track1, sorted"] = (
+        ml.tag({"Track2:MediaCreateDate": "2021:07:02 10:00:00",
+                "Track1:MediaCreateDate": "2021:07:01 10:00:00"}, "MediaCreateDate")
+        == "2021:07:01 10:00:00")
+    r["X05 unit: ml.video_duration_s parses 13.25 HMS text"] = (
+        ml.video_duration_s(mkv1325) == 2.0 and ml.video_duration_s(mkv136x) == 2.0
+        and ml.video_duration_s({}) is None and ml.video_duration_s({"Info:Duration": 0}) is None)
+    r["X05 unit: parse_duration numbers, N s, HMS, rejects"] = (
+        ml.parse_duration(8.021) == 8.021 and ml.parse_duration("8.02 s") == 8.02
+        and ml.parse_duration("00:00:08.021000000") == 8.021 and ml.parse_duration("1:02:03") == 3723.0
+        and all(ml.parse_duration(v) is None for v in ("x", "", 0, -3, "00:00:00", None, True, float("nan"))))
+    r["X05 unit: kind num/str/datetime, unparsable falls through"] = (
+        ml.tag(mkv1325, "ImageWidth", kind="num") == 320
+        and ml.tag(mkv1325, "ImageWidth", kind="str") == "320"
+        and ml.tag(mkv1325, "TrackCreateDate", kind="datetime")[0].isoformat(sep=" ") == "2021-07-01 10:00:00"
+        and ml.tag({"Matroska:Duration": "junk", "Duration": "1.5"}, "Duration", kind="duration") == 1.5)
+    legacy = {"MakerNotes:ContentIdentifier": "LIVE-1", "DateTimeOriginal": "2020:05:06 07:08:09"}
+    r["X05 unit: legacy signature unchanged, exotic groups still found"] = (
+        ml.tag(legacy, "ExifIFD:DateTimeOriginal", "DateTimeOriginal") == "2020:05:06 07:08:09"
+        and ml.tag({"Foo:Make": "Bar"}, "Make") == "Bar"
+        and ml.tag(legacy, "ContentIdentifier") == "LIVE-1")
+    try:
+        ml.tag({}, "Duration", kind="bogus")
+        bad_kind = False
+    except ValueError:
+        bad_kind = True
+    r["X05 unit: unknown kind raises ValueError"] = bad_kind
+    return r
+
+
+def grouping_tests(w):
+    """O06: a unit is one capture (references/grouping.md), not one file stem.
+    Each fixture is built so that only the rule under test can separate/join it."""
+    r = {}
+    lib, dest = f"{w}/glib", f"{w}/gdest"
+    # same stem, times 1 s apart (the time rule alone would join) but DIFFERENT Live IDs
+    apple_still(f"{lib}/a/IMG_1000.JPG", "00000000-0000-0000-0000-00000000000A", "2022:05:05 10:00:00")
+    live_video(f"{lib}/a/IMG_1000.MP4", "00000000-0000-0000-0000-00000000000B", "2022:05:05 10:00:01-03:00")
+    # same stem and SAME Live ID, but 3 years apart (only time separates them)
+    apple_still(f"{lib}/b/IMG_2000.JPG", "00000000-0000-0000-0000-00000000000C", "2019:01:01 08:00:00")
+    live_video(f"{lib}/b/IMG_2000.MOV", "00000000-0000-0000-0000-00000000000C", "2022:01:01 08:00:00-03:00")
+    # JPG + PNG screenshot, same stem and even the same time (only the media kind separates)
+    jpg(f"{lib}/c/IMG_3000.JPG"); exif(f"{lib}/c/IMG_3000.JPG", "-DateTimeOriginal=2021:07:07 07:07:07")
+    jpg(f"{lib}/c/IMG_3000.PNG"); exif(f"{lib}/c/IMG_3000.PNG", "-DateTimeOriginal=2021:07:07 07:07:07")
+    # true Live pair
+    apple_still(f"{lib}/d/IMG_4000.JPG", "00000000-0000-0000-0000-00000000000D", "2021:08:08 08:08:08")
+    live_video(f"{lib}/d/IMG_4000.MOV", "00000000-0000-0000-0000-00000000000D", "2021:08:08 08:08:08-03:00")
+    # edited copy: agreeing capture time (different file time) joins; contradicting one does not
+    jpg(f"{lib}/e/IMG_5000.jpg"); exif(f"{lib}/e/IMG_5000.jpg", "-DateTimeOriginal=2020:02:02 02:02:02")
+    jpg(f"{lib}/e/IMG_5000-edited.jpg", "yellow")
+    exif(f"{lib}/e/IMG_5000-edited.jpg", "-DateTimeOriginal=2020:02:02 02:02:02")
+    os.utime(f"{lib}/e/IMG_5000-edited.jpg", (1_600_000_000, 1_600_000_000))
+    jpg(f"{lib}/e/IMG_5001.jpg"); exif(f"{lib}/e/IMG_5001.jpg", "-DateTimeOriginal=2020:03:03 03:03:03")
+    jpg(f"{lib}/e/IMG_5001-editada.jpg", "yellow")
+    exif(f"{lib}/e/IMG_5001-editada.jpg", "-DateTimeOriginal=2021:03:03 03:03:03")
+    # Takeout: same stem, each file with its OWN json 3 years apart -> 2 units, 0 orphan json;
+    # Takeout Live pair without Live IDs but equal json times -> 1 unit, both jsons travel
+    for name, ts in (("IMG_6000.jpg", 1500000000), ("IMG_6000.mp4", 1594608000),
+                     ("IMG_6100.jpg", 1400000000), ("IMG_6100.mp4", 1400000000)):
+        (vid if name.endswith(".mp4") else jpg)(f"{lib}/t/{name}")
+        with open(f"{lib}/t/{name}.supplemental-metadata.json", "w") as f:
+            json.dump({"photoTakenTime": {"timestamp": str(ts)}}, f)
+    # Takeout Live pair shot abroad: still DTO = local clock there (UTC+1), MP4 has only its json.
+    # Same UTC instant; comparing DTO with json->--tz would see 4 h and split the pair
+    jpg(f"{lib}/t/IMG_6200.jpg"); exif(f"{lib}/t/IMG_6200.jpg", "-DateTimeOriginal=2017:07:14 03:40:00")
+    vid(f"{lib}/t/IMG_6200.mp4")
+    for name in ("IMG_6200.jpg", "IMG_6200.mp4"):
+        with open(f"{lib}/t/{name}.supplemental-metadata.json", "w") as f:
+            json.dump({"photoTakenTime": {"timestamp": "1500000000"}}, f)
+    # RAW + JPEG of one shutter (same second) -> 1 unit; RAW 1 year off the JPEG -> 2 units
+    for stem, raw_dto in (("IMG_8000", "2016:04:04 04:04:04"), ("IMG_8001", "2017:04:04 04:04:04")):
+        raw_file(f"{lib}/r/{stem}.DNG", raw_dto)
+        jpg(f"{lib}/r/{stem}.JPG"); exif(f"{lib}/r/{stem}.JPG", "-DateTimeOriginal=2016:04:04 04:04:04")
+    # chaining: old stem grouping + Live-ID linking of ANOTHER stem merged these 5 files
+    apple_still(f"{lib}/g/IMG_7000.JPG", "00000000-0000-0000-0000-00000000000E", "2018:06:06 06:06:06")
+    live_video(f"{lib}/g/IMG_7000.MOV", "00000000-0000-0000-0000-00000000000E", "2018:06:06 06:06:06-03:00")
+    jpg(f"{lib}/g/IMG_7000.PNG")
+    live_video(f"{lib}/g/IMG_7000.MP4", "00000000-0000-0000-0000-00000000000F", "2020:09:09 09:09:09-03:00")
+    apple_still(f"{lib}/g/IMG_7999.JPG", "00000000-0000-0000-0000-00000000000F", "2020:09:09 09:09:09")
+    xmp_sidecar(f"{lib}/g/IMG_7000.xmp", "2018-06-06T06:06:06-03:00")  # stem names 2 separate stills
+    # O15: equal Live ID, video starts 3.5 s / 6 s BEFORE the still, or 3 s AFTER it
+    for stem, vt in (("IMG_9100", "2022:05:05 10:00:00.5"), ("IMG_9101", "2022:05:05 09:59:58"),
+                     ("IMG_9102", "2022:05:05 10:00:07")):
+        n = stem[-2:]
+        apple_still(f"{lib}/l/{stem}.JPG",
+                    f"00000000-0000-0000-0000-0000000015{n}", "2022:05:05 10:00:04")
+        live_video(f"{lib}/l/{stem}.MOV", f"00000000-0000-0000-0000-0000000015{n}", vt + "-03:00")
+    # O15: same-folder copies share one ID: 2 stills + 2 videos with (1) counters
+    for nm, c in (("IMG_9200", "red"), ("IMG_9200(1)", "blue")):
+        apple_still(f"{lib}/l/{nm}.JPG", "00000000-0000-0000-0000-000000001520", "2022:06:06 10:00:00", c)
+        live_video(f"{lib}/l/{nm}.MOV", "00000000-0000-0000-0000-000000001520", "2022:06:06 10:00:00-03:00")
+    # O15: 2 stills + 1 video with one ID -> the video pairs by name, the other still stays single
+    for nm in ("IMG_9300", "IMG_9300 (1)"):
+        apple_still(f"{lib}/l/{nm}.JPG", "00000000-0000-0000-0000-000000001530", "2022:07:07 10:00:00")
+    live_video(f"{lib}/l/IMG_9300.MOV", "00000000-0000-0000-0000-000000001530", "2022:07:07 10:00:00-03:00")
+    # O15: ambiguous names (2 stills + 1 video, none matches) -> all separate
+    for nm in ("IMG_9400", "IMG_9401"):
+        apple_still(f"{lib}/l/{nm}.JPG", "00000000-0000-0000-0000-000000001540", "2022:08:08 10:00:00")
+    live_video(f"{lib}/l/IMG_9402.MOV", "00000000-0000-0000-0000-000000001540", "2022:08:08 10:00:00-03:00")
+    before = tree(lib)
+
+    plan, _ = run_scan(lib, dest, f"{w}/gplan")
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", [])) for g in plan["groups"]]
+    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+
+    def unit_of(rel):
+        return next((u for u in units if rel in u), None)
+    r["O06 same stem + different Live IDs -> 2 units"] = (
+        unit_of("a/IMG_1000.JPG") == ["a/IMG_1000.JPG"] and unit_of("a/IMG_1000.MP4") == ["a/IMG_1000.MP4"]
+        and m.get("a/IMG_1000.MP4") == "2022/2022-05-05_100001.mp4")
+    r["O06 same stem 3 years apart -> 2 units, own dates"] = (
+        unit_of("b/IMG_2000.JPG") == ["b/IMG_2000.JPG"]
+        and m.get("b/IMG_2000.JPG") == "2019/2019-01-01_080000.jpg"
+        and m.get("b/IMG_2000.MOV") == "2022/2022-01-01_080000.mov")
+    r["O06 JPG + PNG same stem -> 2 units"] = (
+        unit_of("c/IMG_3000.JPG") == ["c/IMG_3000.JPG"] and unit_of("c/IMG_3000.PNG") == ["c/IMG_3000.PNG"])
+    r["O06 true Live pair -> 1 unit"] = (
+        unit_of("d/IMG_4000.JPG") == ["d/IMG_4000.JPG", "d/IMG_4000.MOV"]
+        and m.get("d/IMG_4000.MOV") == "2021/2021-08-08_080808.mov")
+    r["O06 edited copy (agreeing time) -> same unit as _edit"] = (
+        unit_of("e/IMG_5000.jpg") == ["e/IMG_5000-edited.jpg", "e/IMG_5000.jpg"]
+        and m.get("e/IMG_5000-edited.jpg") == "2020/2020-02-02_020202_edit.jpg")
+    r["O06 edited copy with contradicting time -> own unit"] = (
+        unit_of("e/IMG_5001-editada.jpg") == ["e/IMG_5001-editada.jpg"]
+        and m.get("e/IMG_5001-editada.jpg") == "2021/2021-03-03_030303.jpg")
+    r["O06 each file keeps its own Takeout json (0 orphan json)"] = (
+        not any(k.endswith(".json") for k in ign)
+        and unit_of("t/IMG_6000.jpg") == ["t/IMG_6000.jpg"]
+        and m.get("t/IMG_6000.jpg.supplemental-metadata.json") == "2017/2017-07-13_234000.jpg.json"
+        and m.get("t/IMG_6000.mp4") == "2020/2020-07-12_234000.mp4"
+        and m.get("t/IMG_6000.mp4.supplemental-metadata.json") == "2020/2020-07-12_234000.mp4.json")
+    r["O06 Takeout Live pair (equal json times) -> 1 unit, both jsons travel"] = (
+        unit_of("t/IMG_6100.jpg") == ["t/IMG_6100.jpg", "t/IMG_6100.mp4"]
+        and m.get("t/IMG_6100.jpg.supplemental-metadata.json") == "2014/2014-05-13_135320.jpg.json"
+        and m.get("t/IMG_6100.mp4.supplemental-metadata.json") == "2014/2014-05-13_135320.mp4.json")
+    r["O06 Takeout Live pair abroad (json vs json, not DTO vs json) -> 1 unit"] = (
+        unit_of("t/IMG_6200.jpg") == ["t/IMG_6200.jpg", "t/IMG_6200.mp4"])
+    r["O06 RAW + JPEG same second -> 1 unit"] = (
+        unit_of("r/IMG_8000.JPG") == ["r/IMG_8000.DNG", "r/IMG_8000.JPG"]
+        and m.get("r/IMG_8000.DNG") == "2016/2016-04-04_040404_0001.dng"   # shares the second with
+        and m.get("r/IMG_8000.JPG") == "2016/2016-04-04_040404_0001.jpg")  # IMG_8001.JPG (_0002)
+    r["O06 RAW + JPEG 1 year apart -> 2 units"] = (
+        unit_of("r/IMG_8001.JPG") == ["r/IMG_8001.JPG"]
+        and m.get("r/IMG_8001.DNG") == "2017/2017-04-04_040404.dng")
+    gunits = sorted(u for u in units if u[0].startswith("g/"))
+    r["O06 no Live-ID chaining (exact split, max 2 media per unit)"] = (
+        max(len(u) for u in gunits) <= 2
+        and gunits == [["g/IMG_7000.JPG", "g/IMG_7000.MOV"], ["g/IMG_7000.MP4", "g/IMG_7999.JPG"],
+                       ["g/IMG_7000.PNG"]])
+    r["O06 stem XMP of 2 separate stills -> reported, never guessed"] = (
+        "g/IMG_7000.xmp" not in m and "ambiguous sidecar" in ign.get("g/IMG_7000.xmp", ""))
+    lu = sorted(u for u in units if u[0].startswith("l/"))
+    r["O15 video 3.5 s before the still (equal Live ID) -> 1 unit"] = (
+        unit_of("l/IMG_9100.JPG") == ["l/IMG_9100.JPG", "l/IMG_9100.MOV"])
+    r["O15 video 6 s before the still -> 1 unit (O22: the window is 6 s)"] = (
+        unit_of("l/IMG_9101.JPG") == ["l/IMG_9101.JPG", "l/IMG_9101.MOV"])
+    r["O15 video 3 s AFTER the still -> 2 units (after-side stays tight)"] = (
+        unit_of("l/IMG_9102.JPG") == ["l/IMG_9102.JPG"] and unit_of("l/IMG_9102.MOV") == ["l/IMG_9102.MOV"])
+    r["O15 2 stills + 2 videos, (1) counters -> 2 correct pairs"] = (
+        unit_of("l/IMG_9200.JPG") == ["l/IMG_9200.JPG", "l/IMG_9200.MOV"]
+        and unit_of("l/IMG_9200(1).JPG") == ["l/IMG_9200(1).JPG", "l/IMG_9200(1).MOV"])
+    r["O15 2 stills + 1 video -> 1 pair (by name) + 1 single"] = (
+        unit_of("l/IMG_9300.JPG") == ["l/IMG_9300.JPG", "l/IMG_9300.MOV"]
+        and unit_of("l/IMG_9300 (1).JPG") == ["l/IMG_9300 (1).JPG"])
+    r["O15 ambiguous names -> all separate"] = all(
+        unit_of(f"l/{n}") == [f"l/{n}"] for n in ("IMG_9400.JPG", "IMG_9401.JPG", "IMG_9402.MOV"))
+    r["O15 max 1 still + 1 video per unit"] = all(len(u) <= 2 for u in lu)
+    srcs = [os.path.relpath(o["src"], lib) for o in plan["operations"]] + list(ign)
+    r["O06 every scanned file planned exactly once"] = sorted(srcs) == before
+
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/gplan/plan.json", "--mode", "move", "--apply"])
+    moved = not os.path.exists(f"{lib}/t/IMG_6000.mp4.supplemental-metadata.json")
+    sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{w}/gplan/journal.jsonl"])
+    r["O06 apply move + undo round trip unchanged"] = moved and tree(lib) == before and not tree(dest)
+    if not all(r.values()):
+        print("       O06 units:", units, "\n       O06 ignored:", ign)
+    return r
+
+
+def o22_at_names_and_live_window_tests(w):
+    """O22: `<date> at HH.MM.SS` names keep their time (macOS screenshots); an equal-
+    Live-ID video 5 s before the still pairs (the window is 6 s), a 7 s gap stays split."""
+    r = {}
+    lib, dest = f"{w}/o22lib", f"{w}/o22dest"
+    jpg(f"{lib}/n/2020-01-02 at 14.03.22.jpg")
+    jpg(f"{lib}/n/2020-01-02 at 25.00.00.jpg")  # invalid hour: date only, review
+    apple_still(f"{lib}/m/IMG_9500.JPG", "00000000-0000-0000-0000-000000002200", "2022:05:05 10:00:04")
+    live_video(f"{lib}/m/IMG_9500.MOV", "00000000-0000-0000-0000-000000002200", "2022:05:05 09:59:59-03:00")
+    apple_still(f"{lib}/m/IMG_9501.JPG", "00000000-0000-0000-0000-000000002201", "2022:05:05 10:00:04")
+    live_video(f"{lib}/m/IMG_9501.MOV", "00000000-0000-0000-0000-000000002201", "2022:05:05 09:59:57-03:00")
+
+    plan, _ = run_scan(lib, dest, f"{w}/o22plan")
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+         for o in plan["operations"]}
+    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", []))
+             for g in plan["groups"]]
+
+    def unit_of(rel):
+        return next((u for u in units if rel in u), None)
+
+    def same_base(a, b):
+        return os.path.splitext(m.get(a, ""))[0] == os.path.splitext(m.get(b, ""))[0] != ""
+
+    r["O22 '<date> at HH.MM.SS' name keeps its time"] = (
+        m.get("n/2020-01-02 at 14.03.22.jpg") == "2020/2020-01-02_140322.jpg")
+    r["O22 invalid hour in 'at' name stays date-only (review)"] = (
+        m.get("n/2020-01-02 at 25.00.00.jpg", "").startswith("_revisar/"))
+    r["O22 Live video 5 s before the still (equal ID) -> 1 unit, same final name"] = (
+        unit_of("m/IMG_9500.JPG") == ["m/IMG_9500.JPG", "m/IMG_9500.MOV"]
+        and same_base("m/IMG_9500.JPG", "m/IMG_9500.MOV"))
+    r["O22 Live video 7 s before the still -> 2 units"] = (
+        unit_of("m/IMG_9501.JPG") == ["m/IMG_9501.JPG"]
+        and unit_of("m/IMG_9501.MOV") == ["m/IMG_9501.MOV"])
+    return r
+
+
+def g4_tests(w):
+    """G4: a Takeout Live motion MP4 without ContentIdentifier pairs with its
+    still (E1c, references/grouping.md): short (<= 4.5 s, the convert N4b
+    evidence), same stem, no Live ID on either side, unique candidate."""
+    r = {}
+    lib, dest = f"{w}/hlib", f"{w}/hdest"
+    # no Live ID anywhere and the video carries no capture time: E1b cannot fire
+    jpg(f"{lib}/h/IMG_9500.jpg"); exif(f"{lib}/h/IMG_9500.jpg", "-DateTimeOriginal=2021:09:09 09:09:09")
+    vid(f"{lib}/h/IMG_9500.mp4", dur=3)
+    # same stem but a long video: not a motion part, stays separate
+    jpg(f"{lib}/h/IMG_9501.jpg"); exif(f"{lib}/h/IMG_9501.jpg", "-DateTimeOriginal=2021:09:09 10:10:10")
+    vid(f"{lib}/h/IMG_9501.mp4", dur=6)
+    # two stills for one short video: ambiguous, nothing pairs
+    jpg(f"{lib}/h/IMG_9502.JPG"); exif(f"{lib}/h/IMG_9502.JPG", "-DateTimeOriginal=2021:09:09 11:11:11")
+    jpg(f"{lib}/h/IMG_9502.jpeg"); exif(f"{lib}/h/IMG_9502.jpeg", "-DateTimeOriginal=2021:09:09 11:11:11")
+    vid(f"{lib}/h/IMG_9502.mp4", dur=3)
+    # Takeout jsons 1 h apart (E1b misses by far) + short video: E1c pairs
+    jpg(f"{lib}/k/IMG_9600.jpg")
+    json.dump({"photoTakenTime": {"timestamp": "1500000000"}},
+              open(f"{lib}/k/IMG_9600.jpg.supplemental-metadata.json", "w"))
+    vid(f"{lib}/k/IMG_9600.mp4", dur=3)
+    json.dump({"photoTakenTime": {"timestamp": "1500003600"}},
+              open(f"{lib}/k/IMG_9600.mp4.supplemental-metadata.json", "w"))
+
+    plan, _ = run_scan(lib, dest, f"{w}/hplan")
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", [])) for g in plan["groups"]]
+
+    def unit_of(rel):
+        return next((u for u in units if rel in u), None)
+
+    def same_base(a, b):
+        return os.path.splitext(m.get(a, ""))[0] == os.path.splitext(m.get(b, ""))[0] != ""
+
+    r["G4 short motion without Live ID -> 1 unit, same final name"] = (
+        unit_of("h/IMG_9500.jpg") == ["h/IMG_9500.jpg", "h/IMG_9500.mp4"]
+        and m.get("h/IMG_9500.jpg") == "2021/2021-09-09_090909.jpg"
+        and same_base("h/IMG_9500.jpg", "h/IMG_9500.mp4"))
+    r["G4 long video same stem -> 2 units"] = (
+        unit_of("h/IMG_9501.jpg") == ["h/IMG_9501.jpg"]
+        and unit_of("h/IMG_9501.mp4") == ["h/IMG_9501.mp4"]
+        and m.get("h/IMG_9501.mp4") == "_revisar/IMG_9501.mp4")
+    r["G4 two stills + one short video -> all separate"] = all(
+        unit_of(f"h/{n}") == [f"h/{n}"] for n in ("IMG_9502.JPG", "IMG_9502.jpeg", "IMG_9502.mp4"))
+    r["G4 Takeout jsons 1 h apart + short video -> 1 unit, same final name"] = (
+        unit_of("k/IMG_9600.jpg") == ["k/IMG_9600.jpg", "k/IMG_9600.mp4"]
+        and same_base("k/IMG_9600.jpg", "k/IMG_9600.mp4"))
+    return r
+
+
+def o08_unit_tests():
+    """O08: scan performance - set membership instead of quadratic list scans.
+
+    review_csv_rows: 60k groups must select the review.csv rows in < 2 s
+    (the old `g not in review` compared dicts, O(planned x review)).
+    partition_by_freshness: 20k young files must split waiting/ready in < 2 s.
+    Both are checked byte-identical against the naive selection on a sample.
+    """
+    import time as _time
+    sys.path.insert(0, SCRIPTS)
+    import scan as _scan
+    r = {}
+    rows_fn = getattr(_scan, "review_csv_rows", None)
+    part_fn = getattr(_scan, "partition_by_freshness", None)
+    r["O08 review_csv_rows helper exists (set-based, not quadratic)"] = callable(rows_fn)
+    r["O08 partition_by_freshness helper exists (set-based)"] = callable(part_fn)
+    if not callable(rows_fn) or not callable(part_fn):
+        return r  # old code: nothing below can pass
+    inv = _scan.ml.WA_INVENTED_FLAG
+
+    def fake_group(i, flags=(), n_members=1):
+        members = [f"/lib/g/img_{i:05d}_{j}.jpg" for j in range(n_members)]
+        return {"main": members[0], "members": members, "edited": [], "sidecars": [],
+                "takeouts": {}, "dir": "/lib/g",
+                "date": {"flags": list(flags), "status": "ok", "datetime": None,
+                         "source": "filename", "confidence": "low", "candidates": [],
+                         "floor_year": ""}}
+
+    # correctness on a sample: identical rows (order + membership) to the naive scan
+    small = [fake_group(i, ["tz conflict"] if i % 7 == 0 else [inv] if i % 13 == 0 else [])
+             for i in range(300)]
+    small_review = small[::11]
+    ref = small_review + [g for g in small if g not in small_review
+                          and [f for f in g["date"]["flags"] if f != inv]]
+    got = rows_fn(small, small_review)
+    r["O08 review rows match the naive selection (order + membership)"] = (
+        [g["main"] for g in got] == [g["main"] for g in ref])
+    fresh_small = {f"/lib/g/img_{i:05d}_0.jpg" for i in range(0, 300, 3)}
+    wref = [g for g in small if fresh_small & set(_scan.ml.unit_files(g))]
+    rref = [g for g in small if not (fresh_small & set(_scan.ml.unit_files(g)))]
+    wgot, rgot = part_fn(small, fresh_small)
+    r["O08 waiting/ready split matches the naive filter"] = (
+        [g["main"] for g in wgot] == [g["main"] for g in wref]
+        and [g["main"] for g in rgot] == [g["main"] for g in rref])
+
+    # timing on synthetic scale (idle run; exiftool-free, fabricated units)
+    planned = [fake_group(i, ["tz conflict"] if i % 7 == 0 else [inv] if i % 13 == 0 else [],
+                          n_members=2 if i % 5 == 0 else 1)
+               for i in range(60000)]
+    review = planned[::11]
+    t0 = _time.perf_counter()
+    rows = rows_fn(planned, review)
+    dt = _time.perf_counter() - t0
+    print(f"      O08 timing: review_csv_rows(60k groups) = {dt:.3f} s, rows={len(rows)}")
+    review_ids = {id(g) for g in review}
+    expect = len(review) + sum(1 for g in planned if id(g) not in review_ids
+                               and [f for f in g["date"]["flags"] if f != inv])
+    r[f"O08 60k groups review phase < 2 s ({dt:.2f} s), rows identical ({len(rows)})"] = (
+        dt < 2.0 and len(rows) == expect
+        and all(rows[i] is review[i] for i in range(len(review))))
+    groups = [fake_group(i, n_members=2) for i in range(25000)]
+    fresh = {f"/lib/g/img_{i:05d}_{i % 2}.jpg" for i in range(20000)}
+    t0 = _time.perf_counter()
+    waiting, ready = part_fn(groups, fresh)
+    dt2 = _time.perf_counter() - t0
+    print(f"      O08 timing: partition_by_freshness(20k young files) = {dt2:.3f} s, "
+          f"waiting={len(waiting)}")
+    r[f"O08 20k young files waiting phase < 2 s ({dt2:.2f} s)"] = (
+        dt2 < 2.0 and len(waiting) == 20000 and len(ready) == 5000
+        and all(fresh & set(_scan.ml.unit_files(g)) for g in waiting)
+        and not any(fresh & set(_scan.ml.unit_files(g)) for g in ready))
+    return r
+
+
+def o08_summary_tests(w):
+    """O08: summary.txt carries counts + category, never input filenames
+    (it is pasted into PRs; the affected files stay in plan.json/plan.csv)."""
+    r = {}
+    lib, dest = f"{w}/libO08", f"{w}/destO08"
+    for t in ("t1", "t2", "t3"):
+        jpg(f"{lib}/{t}/o08covered.jpg")
+        json.dump({"photoTakenTime": {"timestamp": "1600000000"}},
+                  open(f"{lib}/{t}/o08covered.jpg.supplemental-metadata.json", "w"))
+    for t in ("t1", "t2"):  # t3 fully covered: old code counted it as affected, new code must not
+        jpg(f"{lib}/{t}/o08exposed.jpg")
+    run_scan(lib, dest, f"{w}/planO08")
+    summ = open(f"{w}/planO08/summary.txt").read()
+    r["O08 WARNING counts missing Takeout json"] = (
+        "WARNING" in summ and "2 file(s)" in summ and "extract ALL Takeout zip parts" in summ)
+    r["O08 WARNING folder count covers only folders with json-less files"] = (
+        "(2 folder(s) affected)" in summ)
+    r["O08 summary.txt holds no input filename"] = (
+        "o08exposed" not in summ and "o08covered" not in summ)
+    plan, out = run_scan(lib, dest, f"{w}/planO08keep", ["--layout", "keep"])
+    summk = open(f"{w}/planO08keep/summary.txt").read()
+    r["O08 keep layout prints target-folder count, not album names"] = (
+        "target folders: 4 (see plan.csv)" in summk
+        and "o08exposed" not in summk and "t1" not in summk.split("target folders:")[1])
+    return r
+
+
+def takeout_parts_tests(w):
+    """O02: real Takeout exports split across `Takeout *` part folders.
+    JSON / Live partner found in the OTHER part by export root + album path
+    (two exports with the same album name never match); ambiguous candidates
+    (json in two parts, two photos for one json, json ambiguous at home) attach
+    to nobody and are counted; across parts only exact own-name json forms
+    travel; every scanned file appears exactly once; an undated `-edited` copy
+    suggests the original's date; `metadados.json` is not an orphan sidecar;
+    XMP without media is warned; summary WARNING lines never print real
+    filenames; locale (pt-BR/en Moments) folder names are only weak evidence."""
+    r = {}
+    lib, dest = f"{w}/tklib", f"{w}/tkdest"
+    A = f"{lib}/parts/Takeout/Google Fotos/AlbumA"
+    B = f"{lib}/parts/Takeout (1)/Google Fotos/AlbumA"
+    C = f"{lib}/parts/Takeout/Google Fotos/AlbumB"
+    D = f"{lib}/parts/Takeout (2)/Google Fotos/AlbumB"
+    E = f"{lib}/parts/Takeout/Google Fotos/AlbumC"
+    F = f"{lib}/parts/Takeout (1)/Google Fotos/AlbumC"
+    for d in (A, B, C, D, E, F):
+        os.makedirs(d, exist_ok=True)
+    # media in one part, its Takeout json in the sibling part (wall clock as UTC)
+    jpg(f"{A}/IMG_A.jpg")
+    exif(f"{A}/IMG_A.jpg", "-DateTimeOriginal=2020:01:02 03:04:05")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-01-02 03:04:05")}},
+              open(f"{B}/IMG_A.jpg.json", "w"))
+    open(f"{A}/metadados.json", "w").write('{"title": "AlbumA"}')
+    open(f"{C}/metadata.json", "w").write('{"title": "AlbumB"}')
+    xmp_sidecar(f"{B}/stray.xmp", "2020-01-01T00:00:00-03:00")  # names no media file
+    jpg(f"{A}/lonely.jpg")
+    exif(f"{A}/lonely.jpg", "-DateTimeOriginal=2019:02:02 02:02:02")
+    # Live Photo split across parts: still here, short motion part there
+    jpg(f"{C}/IMG_B.jpg")
+    exif(f"{C}/IMG_B.jpg", "-DateTimeOriginal=2021:06:06 06:06:06")
+    vid(f"{D}/IMG_B.mp4")
+    # edited copy in the sibling part: joins the original, dated by the original only
+    jpg(f"{E}/IMG_C.jpg")
+    exif(f"{E}/IMG_C.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    jpg(f"{F}/IMG_C-edited.jpg", "yellow")
+    exif(f"{F}/IMG_C-edited.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    jpg(f"{E}/IMG_D.jpg")
+    exif(f"{E}/IMG_D.jpg", "-DateTimeOriginal=2022:07:07 07:07:07")
+    jpg(f"{F}/IMG_D-editado.jpg", "yellow")
+    exif(f"{F}/IMG_D-editado.jpg", "-DateTimeOriginal=2022:07:07 07:07:07")
+    # space counter: `-editada (1)` is the edited copy of an `X (1)` original
+    S = f"{lib}/same"
+    jpg(f"{S}/IMG_E (1).jpg")
+    exif(f"{S}/IMG_E (1).jpg", "-DateTimeOriginal=2022:08:08 08:08:08")
+    jpg(f"{S}/IMG_E-editada (1).jpg", "yellow")
+    exif(f"{S}/IMG_E-editada (1).jpg", "-DateTimeOriginal=2022:08:08 08:08:08")
+    # B1/B2: a SECOND export (accB) with Google's default album name - its json and
+    # its motion part must never attach to the other export's (accA) files, while
+    # the json still matches the photo of its OWN export in the sibling part
+    A1 = f"{lib}/accA/Takeout/Google Fotos/Photos from 2019"
+    B1 = f"{lib}/accB/Takeout/Google Fotos/Photos from 2019"
+    B1b = f"{lib}/accB/Takeout (1)/Google Fotos/Photos from 2019"
+    for d in (A1, B1, B1b):
+        os.makedirs(d, exist_ok=True)
+    jpg(f"{A1}/IMG_0001.jpg")
+    jpg(f"{B1}/IMG_0001.jpg")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2019-03-03 09:00:00")}},
+              open(f"{B1b}/IMG_0001.jpg.json", "w"))
+    jpg(f"{A1}/IMG_0002.jpg")
+    vid(f"{B1b}/IMG_0002.mp4")
+    # B3: one photo with its json in TWO sibling parts -> ambiguous, attaches to neither
+    ONE, ONE1, ONE2 = (f"{lib}/one/Takeout/Google Fotos/Alb",
+                       f"{lib}/one/Takeout (1)/Google Fotos/Alb",
+                       f"{lib}/one/Takeout (2)/Google Fotos/Alb")
+    for d in (ONE, ONE1, ONE2):
+        os.makedirs(d, exist_ok=True)
+    jpg(f"{ONE}/IMG_X.jpg")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2018-05-05 05:05:05")}},
+              open(f"{ONE1}/IMG_X.jpg.json", "w"))
+    json.dump({"photoTakenTime": {"timestamp": _ts("2017-04-04 04:04:04")}},
+              open(f"{ONE2}/IMG_X.jpg.json", "w"))
+    # B3b: two photos in different parts racing for ONE json -> attaches to neither
+    MC, MC1, MC2 = (f"{lib}/mc/Takeout/Alb", f"{lib}/mc/Takeout (1)/Alb",
+                    f"{lib}/mc/Takeout (2)/Alb")
+    for d in (MC, MC1, MC2):
+        os.makedirs(d, exist_ok=True)
+    jpg(f"{MC}/IMG_W.jpg")
+    jpg(f"{MC1}/IMG_W.jpg")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2016-06-06 06:06:06")}},
+              open(f"{MC2}/IMG_W.jpg.json", "w"))
+    # B4/B5: a json ambiguous in its own folder (claimed by the .jpg AND the .mp4
+    # via the stem.json form) is never re-claimed across parts - and across parts
+    # only exact own-name forms travel, never the stem.json heuristic
+    TW, TW1 = f"{lib}/two/Takeout/Google Fotos/Alb", f"{lib}/two/Takeout (1)/Google Fotos/Alb"
+    for d in (TW, TW1):
+        os.makedirs(d, exist_ok=True)
+    jpg(f"{TW1}/IMG_Y.jpg")
+    vid(f"{TW1}/IMG_Y.mp4", dur=6)
+    json.dump({"photoTakenTime": {"timestamp": _ts("2016-06-06 06:06:06")}},
+              open(f"{TW1}/IMG_Y.json", "w"))
+    jpg(f"{TW}/IMG_Y.png")
+    # the exact supplemental-metadata.json form still travels across parts
+    SUP, SUP1 = f"{lib}/sup/Takeout/Google Fotos/Alb", f"{lib}/sup/Takeout (1)/Google Fotos/Alb"
+    for d in (SUP, SUP1):
+        os.makedirs(d, exist_ok=True)
+    jpg(f"{SUP}/IMG_S.jpg")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-04-04 04:04:04")}},
+              open(f"{SUP1}/IMG_S.jpg.supplemental-metadata.json", "w"))
+    # undated -edited copy (sibling part): stays separate, suggests the original's date
+    ED, ED1 = f"{lib}/ed/Takeout/Google Fotos/Alb", f"{lib}/ed/Takeout (1)/Google Fotos/Alb"
+    for d in (ED, ED1):
+        os.makedirs(d, exist_ok=True)
+    jpg(f"{ED}/IMG_P.jpg")
+    exif(f"{ED}/IMG_P.jpg", "-DateTimeOriginal=2021:09:09 09:09:09")
+    jpg(f"{ED1}/IMG_P-edited.jpg")
+    # locale folder names: pt-BR and en Moments styles
+    jpg(f"{lib}/loc/Viagem Lisboa, 3 de junho de 2015/F.jpg")
+    exif(f"{lib}/loc/Viagem Lisboa, 3 de junho de 2015/F.jpg",
+         "-DateTimeOriginal=2020:06:06 06:06:06")
+    jpg(f"{lib}/loc2/May 9, 2013/G.jpg")
+    # pt-BR locale folder WITHOUT exif: the folder date is weak evidence only
+    jpg(f"{lib}/loc3/Viagem Olinda, 7 de abril de 2018/H.jpg")
+
+    plan, out = run_scan(lib, dest, f"{w}/tkplan")
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+         for o in plan["operations"]}
+    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", []))
+             for g in plan["groups"]]
+    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+    groups = {os.path.relpath(g["main"], lib): g for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib): row
+           for row in csv.DictReader(open(f"{w}/tkplan/review.csv"))}
+    warns = [ln for ln in out.splitlines() if ln.startswith("WARNING")]
+    names = ("IMG_A.jpg", "IMG_A.jpg.json", "metadados.json", "metadata.json", "stray.xmp",
+             "lonely.jpg", "IMG_B.jpg", "IMG_B.mp4", "IMG_C-edited.jpg",
+             "IMG_D-editado.jpg", "IMG_E-editada (1).jpg", "IMG_0001.jpg",
+             "IMG_0001.jpg.json", "IMG_0002.jpg", "IMG_0002.mp4", "IMG_X.jpg",
+             "IMG_X.jpg.json", "IMG_W.jpg", "IMG_W.jpg.json", "IMG_Y.jpg", "IMG_Y.mp4",
+             "IMG_Y.json", "IMG_Y.png", "IMG_S.jpg", "IMG_S.jpg.supplemental-metadata.json",
+             "IMG_P.jpg", "IMG_P-edited.jpg", "H.jpg", "Photos from 2019")
+
+    def unit_of(rel):
+        return next((u for u in units if rel in u), None)
+
+    def same_base(a, b):
+        return os.path.splitext(m.get(a, ""))[0] == os.path.splitext(m.get(b, ""))[0] != ""
+
+    gA = groups.get("parts/Takeout/Google Fotos/AlbumA/IMG_A.jpg", {})
+    r["O02 json in the sibling part is matched by album path"] = (
+        "Takeout (1)" in (gA.get("takeout") or "")
+        and m.get("parts/Takeout (1)/Google Fotos/AlbumA/IMG_A.jpg.json")
+        == "2020/2020-01-02_030405.jpg.json"
+        and m.get("parts/Takeout/Google Fotos/AlbumA/IMG_A.jpg")
+        == "2020/2020-01-02_030405.jpg")
+    r["O02 Live partner in the sibling part -> 1 unit, same final name"] = (
+        unit_of("parts/Takeout/Google Fotos/AlbumB/IMG_B.jpg")
+        == unit_of("parts/Takeout (2)/Google Fotos/AlbumB/IMG_B.mp4")
+        and same_base("parts/Takeout/Google Fotos/AlbumB/IMG_B.jpg",
+                      "parts/Takeout (2)/Google Fotos/AlbumB/IMG_B.mp4"))
+    gC = groups.get("parts/Takeout/Google Fotos/AlbumC/IMG_C.jpg", {})
+    r["O02 -edited copy in the sibling part joins, dated by the original only"] = (
+        unit_of("parts/Takeout (1)/Google Fotos/AlbumC/IMG_C-edited.jpg")
+        == sorted(["parts/Takeout/Google Fotos/AlbumC/IMG_C.jpg",
+                   "parts/Takeout (1)/Google Fotos/AlbumC/IMG_C-edited.jpg"])
+        and m.get("parts/Takeout (1)/Google Fotos/AlbumC/IMG_C-edited.jpg")
+        == "2021/2021-05-05_050505_edit.jpg"
+        and str(gC.get("date", {}).get("datetime")) == "2021-05-05 05:05:05")
+    gD = groups.get("parts/Takeout/Google Fotos/AlbumC/IMG_D.jpg", {})
+    r["O02 -editado copy in the sibling part joins, dated by the original only"] = (
+        unit_of("parts/Takeout (1)/Google Fotos/AlbumC/IMG_D-editado.jpg")
+        == sorted(["parts/Takeout/Google Fotos/AlbumC/IMG_D.jpg",
+                   "parts/Takeout (1)/Google Fotos/AlbumC/IMG_D-editado.jpg"])
+        and m.get("parts/Takeout (1)/Google Fotos/AlbumC/IMG_D-editado.jpg")
+        == "2022/2022-07-07_070707_edit.jpg"
+        and str(gD.get("date", {}).get("datetime")) == "2022-07-07 07:07:07")
+    r["O02 -editada (1) copy (space counter) joins its (1) original"] = (
+        unit_of("same/IMG_E-editada (1).jpg")
+        == sorted(["same/IMG_E (1).jpg", "same/IMG_E-editada (1).jpg"])
+        and m.get("same/IMG_E-editada (1).jpg") == "2022/2022-08-08_080808_edit.jpg")
+    r["O02 album metadados.json is not an orphan sidecar"] = (
+        "album metadata" in ign.get("parts/Takeout/Google Fotos/AlbumA/metadados.json", "")
+        and "orphan sidecar" not in ign.get("parts/Takeout/Google Fotos/AlbumA/metadados.json", "")
+        and "album metadata" in ign.get("parts/Takeout/Google Fotos/AlbumB/metadata.json", ""))
+    r["O02 XMP without media is warned (counts), file stays in ignored"] = (
+        "orphan sidecar" in ign.get("parts/Takeout (1)/Google Fotos/AlbumA/stray.xmp", "")
+        and any("XMP/AAE" in ln for ln in warns)
+        and not any("stray.xmp" in ln for ln in warns))
+    r["O02 missing json warns with counts (L12 text kept)"] = (
+        "extract ALL Takeout zip parts" in out
+        and m.get("parts/Takeout/Google Fotos/AlbumA/lonely.jpg")
+        == "2019/2019-02-02_020202.jpg")
+    r["O02 WARNING lines never print real filenames"] = (
+        bool(warns) and not any("(e.g." in ln for ln in warns)
+        and not any(nm in ln for ln in warns for nm in names))
+    r["O02 sibling-part matches are counted in the summary"] = (
+        "Takeout sibling parts matched by album path: 3 json(s), 1 Live partner(s), "
+        "2 edited file(s) joined with the original" in out)
+    gA1 = groups.get("accA/Takeout/Google Fotos/Photos from 2019/IMG_0001.jpg", {})
+    gB1 = groups.get("accB/Takeout/Google Fotos/Photos from 2019/IMG_0001.jpg", {})
+    r["O02 json from ANOTHER export never attaches (B1)"] = (
+        not gA1.get("takeout")
+        and "accA/Takeout/Google Fotos/Photos from 2019/IMG_0001.jpg" in rev
+        and str(gB1.get("date", {}).get("datetime")) == "2019-03-03 06:00:00"
+        and "Takeout (1)" in (gB1.get("takeout") or "")
+        and m.get("accB/Takeout/Google Fotos/Photos from 2019/IMG_0001.jpg")
+        == "2019/2019-03-03_060000.jpg")
+    r["O02 Live partner from ANOTHER export never merges (B2)"] = (
+        unit_of("accA/Takeout/Google Fotos/Photos from 2019/IMG_0002.jpg")
+        != unit_of("accB/Takeout (1)/Google Fotos/Photos from 2019/IMG_0002.mp4"))
+    gX = groups.get("one/Takeout/Google Fotos/Alb/IMG_X.jpg", {})
+    r["O02 json in TWO sibling parts attaches to neither (B3)"] = (
+        not gX.get("takeout")
+        and "one/Takeout/Google Fotos/Alb/IMG_X.jpg" in rev
+        and "orphan sidecar" in ign.get("one/Takeout (1)/Google Fotos/Alb/IMG_X.jpg.json", "")
+        and "orphan sidecar" in ign.get("one/Takeout (2)/Google Fotos/Alb/IMG_X.jpg.json", ""))
+    r["O02 two photos racing for ONE json attach to neither (B3)"] = (
+        not groups.get("mc/Takeout/Alb/IMG_W.jpg", {}).get("takeout")
+        and not groups.get("mc/Takeout (1)/Alb/IMG_W.jpg", {}).get("takeout")
+        and "orphan sidecar" in ign.get("mc/Takeout (2)/Alb/IMG_W.jpg.json", ""))
+    r["O02 ambiguous cross-part matches are counted, never named (B3)"] = (
+        "Takeout sibling parts ambiguous: 3 file(s) with several candidates left "
+        "unmatched (counts only)" in out
+        and not any(nm in ln for ln in out.splitlines() if "mbiguous" in ln for nm in names))
+    gY = groups.get("two/Takeout/Google Fotos/Alb/IMG_Y.png", {})
+    r["O02 json ambiguous at home is never re-claimed across parts (B4/B5)"] = (
+        not gY.get("takeout")
+        and ign.get("two/Takeout (1)/Google Fotos/Alb/IMG_Y.json", "")
+        == "ambiguous Takeout json: several files claim it - attach it by hand"
+        and not any(o["src"].endswith("two/Takeout (1)/Google Fotos/Alb/IMG_Y.json")
+                    for o in plan["operations"]))
+    gS = groups.get("sup/Takeout/Google Fotos/Alb/IMG_S.jpg", {})
+    r["O02 exact supplemental-metadata.json still travels across parts"] = (
+        "Takeout (1)" in (gS.get("takeout") or "")
+        and str(gS.get("date", {}).get("datetime")) == "2020-04-04 01:04:04"
+        and m.get("sup/Takeout/Google Fotos/Alb/IMG_S.jpg") == "2020/2020-04-04_010404.jpg")
+    allp = [os.path.relpath(o["src"], lib) for o in plan["operations"]] + \
+        [os.path.relpath(i["path"], lib) for i in plan["ignored"]]
+    r["O02 every scanned file appears exactly once in the plan"] = (
+        len(allp) == len(set(allp)) and sorted(allp) == sorted(tree(lib)))
+    rP = rev.get("ed/Takeout (1)/Google Fotos/Alb/IMG_P-edited.jpg", {})
+    r["O02 undated -edited copy suggests the original's date"] = (
+        rP.get("best_guess") == "2021-09-09 09:09:09"
+        and rP.get("best_source") == "original of edited copy (suggestion)"
+        and unit_of("ed/Takeout (1)/Google Fotos/Alb/IMG_P-edited.jpg")
+        != unit_of("ed/Takeout/Google Fotos/Alb/IMG_P.jpg"))
+    dF = groups.get("loc/Viagem Lisboa, 3 de junho de 2015/F.jpg", {}).get("date", {})
+    r["O02 locale folder never overrides real evidence (pt-BR Moments)"] = (
+        m.get("loc/Viagem Lisboa, 3 de junho de 2015/F.jpg") == "2020/2020-06-06_060606.jpg"
+        and dF.get("source") == "EXIF DateTimeOriginal"
+        and not any("folder" in f for f in dF.get("flags", [])))
+    dG = groups.get("loc2/May 9, 2013/G.jpg", {}).get("date", {})
+    r["O02 locale folder is only weak evidence (en Moments, date-only)"] = (
+        m.get("loc2/May 9, 2013/G.jpg") == "_revisar/G.jpg"
+        and dG.get("source") == "folder name" and dG.get("status") == "low-confidence"
+        and rev.get("loc2/May 9, 2013/G.jpg", {}).get("best_guess") == "2013-05-09 00:00:00")
+    dH = groups.get("loc3/Viagem Olinda, 7 de abril de 2018/H.jpg", {}).get("date", {})
+    r["O02 pt-BR locale folder without EXIF is only weak evidence"] = (
+        m.get("loc3/Viagem Olinda, 7 de abril de 2018/H.jpg") == "_revisar/H.jpg"
+        and dH.get("source") == "folder name" and dH.get("status") == "low-confidence"
+        and rev.get("loc3/Viagem Olinda, 7 de abril de 2018/H.jpg", {}).get("best_guess")
+        == "2018-04-07 00:00:00")
+    return r
+
+
+def o17_takeout_n_tests(w):
+    """O17: macOS Archive Utility parts `Takeout`, `Takeout 2` / `Takeout 3`
+    match by album path (both directions); `Takeout 10` / `Takeout 999`
+    match but `Takeout 1000` (user folder) never does; Live partners and
+    `-edited` copies join across `Takeout 2` / `Takeout 3`; a `Takeout*`
+    folder itself (no service child) never matches (P4, both directions);
+    the no-json WARNING tells users to extract parts beside each other."""
+    r = {}
+    lib, dest = f"{w}/o17lib", f"{w}/o17dest"
+
+    def wj(path, obj):
+        with open(path, "w") as f:
+            json.dump(obj, f)
+
+    A = f"{lib}/parts/Takeout 2/Google Fotos/AlbumN"
+    B = f"{lib}/parts/Takeout 3/Google Fotos/AlbumN"
+    T0 = f"{lib}/parts/Takeout/Google Fotos/AlbumN"
+    for d in (A, B, T0):
+        os.makedirs(d, exist_ok=True)
+    # media in Takeout 2, its Takeout json in the sibling Takeout 3 (wall clock as UTC)
+    jpg(f"{A}/IMG_N.jpg")
+    exif(f"{A}/IMG_N.jpg", "-DateTimeOriginal=2020:01:02 03:04:05")
+    wj(f"{B}/IMG_N.jpg.json", {"photoTakenTime": {"timestamp": _ts("2020-01-02 03:04:05")}})
+    # unnumbered part 1 (`Takeout`, as macOS names the first archive) <-> `Takeout 2`
+    jpg(f"{T0}/IMG_T.jpg")
+    exif(f"{T0}/IMG_T.jpg", "-DateTimeOriginal=2020:01:03 03:04:05")
+    wj(f"{A}/IMG_T.jpg.json", {"photoTakenTime": {"timestamp": _ts("2020-01-03 03:04:05")}})
+    jpg(f"{A}/IMG_T2.jpg")
+    exif(f"{A}/IMG_T2.jpg", "-DateTimeOriginal=2020:01:04 03:04:05")
+    wj(f"{T0}/IMG_T2.jpg.json", {"photoTakenTime": {"timestamp": _ts("2020-01-04 03:04:05")}})
+    # Live still in Takeout 2, short motion part in Takeout 3 (same pattern as O02 C/D)
+    jpg(f"{A}/IMG_L.jpg")
+    exif(f"{A}/IMG_L.jpg", "-DateTimeOriginal=2021:06:06 06:06:06")
+    vid(f"{B}/IMG_L.mp4")
+    # -edited copy in the sibling part: joins the original, dated by the original only
+    jpg(f"{A}/IMG_E.jpg")
+    exif(f"{A}/IMG_E.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    jpg(f"{B}/IMG_E-edited.jpg", "yellow")
+    exif(f"{B}/IMG_E-edited.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    # user folder Takeout 2019: same album name, must never match the real part
+    U = f"{lib}/parts/Takeout 2019/Google Fotos/AlbumN"
+    os.makedirs(U, exist_ok=True)
+    jpg(f"{U}/IMG_U.jpg")
+    exif(f"{U}/IMG_U.jpg", "-DateTimeOriginal=2021:02:03 04:05:06")
+    wj(f"{A}/IMG_U.jpg.json", {"photoTakenTime": {"timestamp": _ts("2021-02-03 04:05:06")}})
+    # ... and the reverse direction: media in the real part, json in the user folder
+    jpg(f"{A}/IMG_V.jpg")
+    exif(f"{A}/IMG_V.jpg", "-DateTimeOriginal=2023:04:05 06:07:08")
+    wj(f"{U}/IMG_V.jpg.json", {"photoTakenTime": {"timestamp": _ts("2023-04-05 06:07:08")}})
+    # 2-3 digit parts match; a 4-digit `Takeout 1000` is a user folder, never a part
+    D10 = f"{lib}/bnd/Takeout 10/Google Fotos/AlbumB"
+    D999 = f"{lib}/bnd/Takeout 999/Google Fotos/AlbumB"
+    D1000 = f"{lib}/bnd/Takeout 1000/Google Fotos/AlbumB"
+    for d in (D10, D999, D1000):
+        os.makedirs(d, exist_ok=True)
+    jpg(f"{D10}/IMG_B.jpg")
+    exif(f"{D10}/IMG_B.jpg", "-DateTimeOriginal=2022:01:02 03:04:05")
+    wj(f"{D999}/IMG_B.jpg.json", {"photoTakenTime": {"timestamp": _ts("2022-01-02 03:04:05")}})
+    jpg(f"{D10}/IMG_C.jpg")
+    exif(f"{D10}/IMG_C.jpg", "-DateTimeOriginal=2022:02:03 04:05:06")
+    wj(f"{D1000}/IMG_C.jpg.json", {"photoTakenTime": {"timestamp": _ts("2022-02-03 04:05:06")}})
+    jpg(f"{D1000}/IMG_D.jpg")
+    exif(f"{D1000}/IMG_D.jpg", "-DateTimeOriginal=2022:04:05 06:07:08")
+    wj(f"{D10}/IMG_D.jpg.json", {"photoTakenTime": {"timestamp": _ts("2022-04-05 06:07:08")}})
+    # Takeout* folder itself (no service child below it): never a part, both directions
+    S2 = f"{lib}/loose/Takeout 2"
+    S3 = f"{lib}/loose/Takeout 3"
+    for d in (S2, S3):
+        os.makedirs(d, exist_ok=True)
+    jpg(f"{S2}/IMG_Q.jpg")
+    exif(f"{S2}/IMG_Q.jpg", "-DateTimeOriginal=2022:03:04 05:06:07")
+    wj(f"{S3}/IMG_Q.jpg.json", {"photoTakenTime": {"timestamp": _ts("2022-03-04 05:06:07")}})
+    jpg(f"{S3}/IMG_R.jpg")
+    exif(f"{S3}/IMG_R.jpg", "-DateTimeOriginal=2022:05:06 07:08:09")
+    wj(f"{S2}/IMG_R.jpg.json", {"photoTakenTime": {"timestamp": _ts("2022-05-06 07:08:09")}})
+    # one file with no json anywhere in a Takeout tree triggers the WARNING below
+    jpg(f"{A}/IMG_W.jpg")
+    exif(f"{A}/IMG_W.jpg", "-DateTimeOriginal=2024:06:07 08:09:10")
+
+    plan, out = run_scan(lib, dest, f"{w}/o17plan")
+    groups = {os.path.relpath(g["main"], lib): g for g in plan["groups"]}
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+         for o in plan["operations"]}
+    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", []))
+             for g in plan["groups"]]
+
+    def unit_of(rel):
+        return next((u for u in units if rel in u), None)
+
+    gN = groups.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_N.jpg", {})
+    r["O17 Takeout 2/3 siblings with a service child match"] = (
+        "Takeout 3" in (gN.get("takeout") or "")
+        and m.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_N.jpg")
+        == "2020/2020-01-02_030405.jpg"
+        and m.get("parts/Takeout 3/Google Fotos/AlbumN/IMG_N.jpg.json")
+        == "2020/2020-01-02_030405.jpg.json")
+    gT = groups.get("parts/Takeout/Google Fotos/AlbumN/IMG_T.jpg", {})
+    gT2 = groups.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_T2.jpg", {})
+    r["O17 unnumbered Takeout (part 1) matches Takeout 2, both directions"] = (
+        "Takeout 2" in (gT.get("takeout") or "")
+        and m.get("parts/Takeout/Google Fotos/AlbumN/IMG_T.jpg")
+        == "2020/2020-01-03_030405.jpg"
+        and "Takeout" in (gT2.get("takeout") or "")
+        and m.get("parts/Takeout/Google Fotos/AlbumN/IMG_T2.jpg.json")
+        == "2020/2020-01-04_030405.jpg.json")
+    gB = groups.get("bnd/Takeout 10/Google Fotos/AlbumB/IMG_B.jpg", {})
+    gC = groups.get("bnd/Takeout 10/Google Fotos/AlbumB/IMG_C.jpg", {})
+    gD = groups.get("bnd/Takeout 1000/Google Fotos/AlbumB/IMG_D.jpg", {})
+    r["O17 Takeout 10/999 match; Takeout 1000 never a part"] = (
+        "Takeout 999" in (gB.get("takeout") or "")
+        and m.get("bnd/Takeout 999/Google Fotos/AlbumB/IMG_B.jpg.json")
+        == "2022/2022-01-02_030405.jpg.json"
+        and not gC.get("takeout")
+        and m.get("bnd/Takeout 10/Google Fotos/AlbumB/IMG_C.jpg")
+        == "2022/2022-02-03_040506.jpg"
+        and not gD.get("takeout")
+        and m.get("bnd/Takeout 1000/Google Fotos/AlbumB/IMG_D.jpg")
+        == "2022/2022-04-05_060708.jpg")
+    r["O17 Live partner across Takeout 2/3 joins into 1 unit"] = (
+        unit_of("parts/Takeout 2/Google Fotos/AlbumN/IMG_L.jpg")
+        == unit_of("parts/Takeout 3/Google Fotos/AlbumN/IMG_L.mp4")
+        and os.path.splitext(m.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_L.jpg", ""))[0]
+        == os.path.splitext(m.get("parts/Takeout 3/Google Fotos/AlbumN/IMG_L.mp4", ""))[0] != "")
+    gE = groups.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_E.jpg", {})
+    r["O17 -edited copy across Takeout 2/3 joins, dated by the original"] = (
+        unit_of("parts/Takeout 3/Google Fotos/AlbumN/IMG_E-edited.jpg")
+        == sorted(["parts/Takeout 2/Google Fotos/AlbumN/IMG_E.jpg",
+                   "parts/Takeout 3/Google Fotos/AlbumN/IMG_E-edited.jpg"])
+        and m.get("parts/Takeout 3/Google Fotos/AlbumN/IMG_E-edited.jpg")
+        == "2021/2021-05-05_050505_edit.jpg"
+        and str(gE.get("date", {}).get("datetime")) == "2021-05-05 05:05:05")
+    gU = groups.get("parts/Takeout 2019/Google Fotos/AlbumN/IMG_U.jpg", {})
+    gV = groups.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_V.jpg", {})
+    r["O17 Takeout 2019 user folder never matches (P4, both directions)"] = (
+        not gU.get("takeout")
+        and m.get("parts/Takeout 2019/Google Fotos/AlbumN/IMG_U.jpg")
+        == "2021/2021-02-03_040506.jpg"
+        and not gV.get("takeout")
+        and m.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_V.jpg")
+        == "2023/2023-04-05_060708.jpg")
+    gQ = groups.get("loose/Takeout 2/IMG_Q.jpg", {})
+    gR = groups.get("loose/Takeout 3/IMG_R.jpg", {})
+    r["O17 Takeout* folder itself never matches (no service child, P4, both directions)"] = (
+        not gQ.get("takeout")
+        and m.get("loose/Takeout 2/IMG_Q.jpg") == "2022/2022-03-04_050607.jpg"
+        and not gR.get("takeout")
+        and m.get("loose/Takeout 3/IMG_R.jpg") == "2022/2022-05-06_070809.jpg")
+    r["O17 no-json WARNING tells users to extract parts beside each other"] = (
+        "beside each other" in out
+        and "sibling `Takeout *` folders" in out
+        and m.get("parts/Takeout 2/Google Fotos/AlbumN/IMG_W.jpg")
+        == "2024/2024-06-07_080910.jpg")
+    return r
+
+
+def g5_tests(w):
+    """G5: --exclude-list FILE skips the listed files (repair-first from
+    media-repair). The listed file is reported in plan.json `ignored` with the
+    reason, counted in summary.txt, and never planned or dated. A missing list
+    file is refused. Comments and blank lines in the list are ignored."""
+    r = {}
+    lib, dest = f"{w}/g5lib", f"{w}/g5dest"
+    jpg(f"{lib}/keep.jpg"); exif(f"{lib}/keep.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    jpg(f"{lib}/broken.jpg"); exif(f"{lib}/broken.jpg", "-DateTimeOriginal=2021:05:05 05:05:06")
+    plain, _ = run_scan(lib, dest, f"{w}/g5plan0")
+    m0 = {os.path.relpath(o["src"], lib) for o in plain["operations"]}
+    excl = f"{w}/g5excl.txt"
+    open(excl, "w").write("# repair-first files from media-repair\n\n" + f"{lib}/broken.jpg\n")
+    plan, out = run_scan(lib, dest, f"{w}/g5plan", ["--exclude-list", excl])
+    m = {os.path.relpath(o["src"], lib) for o in plan["operations"]}
+    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", dest, "--out", f"{w}/g5plan_missing",
+            "--tz", TZ, "--min-age", "0", "--exclude-list", f"{w}/no-such-list.txt"], ok=False)
+    r["G5 without --exclude-list both files are planned"] = {"keep.jpg", "broken.jpg"} <= m0
+    r["G5 listed file is not planned"] = "broken.jpg" not in m and "keep.jpg" in m
+    r["G5 listed file reported in ignored with the reason"] = (
+        "broken.jpg" in ign and "repair-first" in ign["broken.jpg"] and "--exclude-list" in ign["broken.jpg"])
+    r["G5 plan.json records the exclude list"] = plan.get("exclude_list") == os.path.abspath(excl)
+    r["G5 summary counts the excluded file"] = "excluded: 1 file(s) via --exclude-list" in out
+    r["G5 missing list file is refused"] = (p.returncode != 0
+                                            and "--exclude-list not found" in (p.stderr + p.stdout))
+    return r
+
+
+def g5_unit_exclusion(w):
+    """G5 fixes: a listed file holds back its WHOLE capture unit (Live partner +
+    XMP sidecar travel with the listed still); matching is NFC + case-insensitive;
+    a repair-list.csv `path` column is accepted; entries matching nothing are
+    reported. Behavioural: the no-flag baseline proves every fixture file would
+    be planned without the list, so the with-list assertions fail on behaviour
+    (not on flag rejection) when the holdback regresses."""
+    r = {}
+    lib, dest = f"{w}/g5u_lib", f"{w}/g5u_dest"
+    cid = "00000000-0000-0000-0000-0000000009A4"
+    apple_still(f"{lib}/IMG_0004.jpg", cid, "2021:05:05 05:05:06")
+    live_video(f"{lib}/IMG_0004.mov", cid, "2021:05:05 05:05:06-03:00")
+    xmp_sidecar(f"{lib}/IMG_0004.xmp", "2021-05-05T05:05:06-03:00")
+    jpg(f"{lib}/keep.jpg"); exif(f"{lib}/keep.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+    nfd = unicodedata.normalize("NFD", "café.jpg")
+    nfc = unicodedata.normalize("NFC", "café.jpg")
+    assert nfd != nfc
+    jpg(f"{lib}/{nfd}"); exif(f"{lib}/{nfd}", "-DateTimeOriginal=2021:05:05 05:05:07")
+    jpg(f"{lib}/case.jpg"); exif(f"{lib}/case.jpg", "-DateTimeOriginal=2021:05:05 05:05:08")
+    plain, _ = run_scan(lib, dest, f"{w}/g5u_plan0")
+    m0 = {os.path.basename(o["src"]) for o in plain["operations"]}
+    unit = {"IMG_0004.jpg", "IMG_0004.mov", "IMG_0004.xmp"}
+    r["G5 baseline (no list) plans the Live unit with its sidecar"] = unit <= m0
+    r["G5 baseline (no list) plans the NFC/case fixtures"] = \
+        {os.path.basename(nfd), "case.jpg", "keep.jpg"} <= m0
+    excl = f"{w}/g5u_excl.txt"
+    open(excl, "w").write("# repair-first files from media-repair\n\n%s\n%s\n%s\n/missing/ghost.jpg\n" % (
+        f"{lib}/IMG_0004.jpg", os.path.join(lib, nfc), f"{lib}/CASE.JPG"))
+    plan, out = run_scan(lib, dest, f"{w}/g5u_plan", ["--exclude-list", excl])
+    m = {os.path.basename(o["src"]) for o in plan["operations"]}
+    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+    r["G5 listed still holds back its whole unit (still + motion + XMP)"] = \
+        not (unit & m) and unit <= {os.path.basename(p) for p in ign}
+    r["G5 every held-back unit file keeps the reason"] = all(
+        "repair-first" in ign[p] and "--exclude-list" in ign[p]
+        for p in ign if os.path.basename(p) in unit)
+    r["G5 NFC list entry matches the NFD file on disk"] = \
+        nfd in ign and "repair-first" in ign[nfd]
+    r["G5 matching is case-insensitive"] = \
+        "case.jpg" in ign and "repair-first" in ign["case.jpg"]
+    r["G5 unlisted file is still planned"] = "keep.jpg" in m
+    r["G5 summary counts every held-back file"] = \
+        "excluded: 5 file(s) via --exclude-list" in out
+    r["G5 plan reports the unmatched entry count"] = plan.get("exclude_list_unmatched") == 1
+    r["G5 summary warns about the unmatched entry"] = "matched nothing" in out
+    csvp = f"{w}/g5u_repair.csv"
+    open(csvp, "w").write("path,verdict,findings\n%s,R1,decode errors\n" % f"{lib}/keep.jpg")
+    plan2, _ = run_scan(lib, dest, f"{w}/g5u_plancsv", ["--exclude-list", csvp])
+    m2 = {os.path.basename(o["src"]) for o in plan2["operations"]}
+    r["G5 repair-list.csv path column is accepted as an exclude list"] = \
+        "keep.jpg" not in m2 and plan2.get("exclude_list_unmatched") == 0
+    return r
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
+    os.environ["XDG_CACHE_HOME"] = os.path.join(w, "xdg-cache")  # P7: never the real user cache
     if os.listdir(w):
         w = tempfile.mkdtemp(prefix="run-", dir=w)
     lib, dest = f"{w}/lib", f"{w}/dest"
@@ -223,12 +2184,12 @@ def main():
 
     # apply (copy) + undo
     before_src, before_dest = tree(lib), tree(dest)
-    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json", "--mode", "copy"])
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json", "--mode", "copy", "--apply"])
     after = tree(dest)
     ok = tree(lib) == before_src and all(v in after for v in expect.values())
     fails += not ok
     print(f"{'PASS' if ok else 'FAIL'}  apply --mode copy: originals untouched, {len(after)} files in dest")
-    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json"])
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json", "--apply"])
     ok = "applied: 0 group" in p.stdout
     fails += not ok
     print(f"{'PASS' if ok else 'FAIL'}  apply is idempotent (second run does nothing)")
@@ -240,7 +2201,7 @@ def main():
     # apply (move) + undo
     plan3, _ = run_scan(lib, dest, f"{w}/plan3")
     sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan3/plan.json", "--mode", "move",
-        "--set-file-date"])
+        "--set-file-date", "--apply"])
     moved_ok = not os.path.exists(f"{lib}/cam/A.jpg") and os.path.exists(f"{dest}/2020/2020-01-02_100000_0001.jpg")
     import datetime as dt
     t = os.stat(f"{dest}/2020/2020-01-02_100000_0001.jpg").st_mtime
@@ -254,10 +2215,36 @@ def main():
     plan4, _ = run_scan(lib, dest, f"{w}/plan4")
     with open(f"{lib}/cam/C.JPG", "ab") as f:
         f.write(b"x")
-    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan4/plan.json"], ok=False)
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan4/plan.json", "--apply"], ok=False)
     ok = p.returncode != 0 and "changed since scan" in p.stdout and tree(dest) == before_dest
     fails += not ok
     print(f"{'PASS' if ok else 'FAIL'}  apply refuses a stale plan (source changed)")
+
+    # G1: plan.json carries schema 1 + tool; apply refuses missing/unknown schema
+    planS, _ = run_scan(lib, dest, f"{w}/plan_schema")
+    ok = planS.get("schema") == 1 and planS.get("tool") == "media-organize"
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  scan writes schema 1 + tool into plan.json")
+    import copy as _copy
+    noschema = _copy.deepcopy(planS)
+    noschema.pop("schema", None)
+    noschema.pop("tool", None)
+    json.dump(noschema, open(f"{w}/plan_schema/plan_noschema.json", "w"))
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py",
+            f"{w}/plan_schema/plan_noschema.json"], ok=False)
+    ok = p.returncode != 0 and "schema" in (p.stderr + p.stdout) \
+        and "scan.py" in (p.stderr + p.stdout) and tree(dest) == before_dest
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  apply refuses a plan without a schema key")
+    future = _copy.deepcopy(planS)
+    future["schema"] = 999
+    json.dump(future, open(f"{w}/plan_schema/plan_future.json", "w"))
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py",
+            f"{w}/plan_schema/plan_future.json"], ok=False)
+    ok = p.returncode != 0 and "999" in (p.stderr + p.stdout) \
+        and "update media-organize" in (p.stderr + p.stdout) and tree(dest) == before_dest
+    fails += not ok
+    print(f"{'PASS' if ok else 'FAIL'}  apply refuses a plan with an unknown schema")
 
     # ---------------- improvement loops (see DEVLOG.md) ----------------
     lib2, dest2 = f"{w}/lib2", f"{w}/dest2"
@@ -311,7 +2298,7 @@ def main():
         "L8 cloud placeholder skipped": "cloud/IMG_9999.HEIC" in ign and "cloud/IMG_9999.HEIC" not in mA,
     }
     # L7 mapping.csv, L11 file dates preserved in copy mode
-    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planA/plan.json"])
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planA/plan.json", "--apply"])
     src_t = os.stat(f"{lib2}/e/IMG_0200.JPG").st_mtime
     dst_t = os.stat(f"{dest2}/2022/2022-02-02_020202.jpg").st_mtime
     mp = open(f"{w}/planA/mapping.csv").read()
@@ -322,7 +2309,7 @@ def main():
     jpg(f"{lib3}/2024/2024-01-01_000000.JPG"); exif(f"{lib3}/2024/2024-01-01_000000.JPG", "-DateTimeOriginal=2024:01:01 00:00:00")
     planB, _ = run_scan(lib3, lib3, f"{w}/planB")
     opsB = [(os.path.relpath(o["src"], lib3), os.path.relpath(o["dst"], lib3)) for o in planB["operations"]]
-    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planB/plan.json", "--mode", "move"])
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planB/plan.json", "--mode", "move", "--apply"])
     loops["L6 in-place case-only rename"] = opsB == [("2024/2024-01-01_000000.JPG", "2024/2024-01-01_000000.jpg")] \
         and os.listdir(f"{lib3}/2024") == ["2024-01-01_000000.jpg"]
     # L12 files still arriving (iCloud sync / Takeout extraction) are skipped by default
@@ -344,6 +2331,33 @@ def main():
     _, outA2 = run_scan(lib2, dest2 + "x", f"{w}/planA2")
     loops["L12 warns about missing Takeout json"] = "extract ALL Takeout zip parts" in outA2
     loops.update(nsfw_tests(w))
+    loops.update(dryrun_default_tests(w))
+    loops.update(google_unit_tests())
+    loops.update(google_tests(w))
+    loops.update(grouping_tests(w))
+    loops.update(o22_at_names_and_live_window_tests(w))
+    loops.update(g4_tests(w))
+    loops.update(g5_tests(w))
+    loops.update(g5_unit_exclusion(w))
+    loops.update(wa_tests(w))
+    loops.update(o18_wa_video_tests(w))
+    loops.update(o19_takeout_renamed_wa_tests(w))
+    loops.update(wa_anchor_tests(w))
+    loops.update(o20_copy_rule_all_camera_tags_tests(w))
+    loops.update(utc_name_tests(w))
+    loops.update(apple_tests(w))
+    loops.update(apple_guide_tests())
+    loops.update(z_offset_tests(w))
+    loops.update(ambiguous_takeout_tests(w))
+    loops.update(consensus_unit_tests())
+    loops.update(consensus_tests(w))
+    loops.update(o21_gps_and_quarter_hour_tests(w))
+    loops.update(x05_tag_tests())
+    loops.update(o08_unit_tests())
+    loops.update(o08_summary_tests(w))
+    loops.update(takeout_parts_tests(w))
+    loops.update(o17_takeout_n_tests(w))
+    loops.update(x03_tests(w))
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")

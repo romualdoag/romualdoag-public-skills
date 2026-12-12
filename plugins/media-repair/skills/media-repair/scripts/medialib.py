@@ -3,15 +3,19 @@
 - exiftool batch reading (one process for many files)
 - capture-date resolution with source + confidence
 - sidecar / Live Photo grouping helpers
+- capture-unit builder: one unit = one capture (references/grouping.md in
+  media-organize; used by media-organize and media-sensitive)
 
 This file is copied verbatim into each skill that needs it so that every skill
 folder stays self-contained (portable Agent Skills). Keep the copies identical
 (tests/check_shared.py in the repo verifies it).
 """
+import csv
 import datetime as dt
 import functools
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -22,6 +26,7 @@ import tempfile
 import threading
 import time
 import unicodedata
+from collections import defaultdict
 
 try:
     from zoneinfo import ZoneInfo
@@ -116,17 +121,184 @@ def exiftool_json(paths, extra=None, chunk=500):
     return out
 
 
-def tag(meta, *names):
-    """First non-empty value among tag names (with or without group prefix)."""
+# Explicit group priority for bare tag names (X05). exiftool emits the same value
+# under different groups depending on its version (e.g. 13.25 reports a Matroska
+# duration ONLY as text `Matroska:Duration`, newer versions also emit numeric
+# `Info:Duration`), so scanning keys in row order is version-dependent. tag()
+# resolves bare names through this table (callers may pass groups= to override).
+# An entry ending in "*" matches a group prefix ("Track*" covers Track1, Track2,
+# ...) resolved in sorted key order, so it stays deterministic. Order rationale
+# (X07): "File" (the decoded/file-header size) beats EXIF dimensions, whose stale
+# values survive edits; the signed "Composite" GPS value beats the unsigned "GPS"
+# one (with -n the hemisphere sits in a separate Ref tag).
+TAG_GROUPS = {
+    "Duration": ("Info", "Matroska", "QuickTime", "Track*", "MPEG", "ASF", "RIFF", "File", "Composite"),
+    "CreateDate": ("Keys", "QuickTime", "ItemList", "ExifIFD", "EXIF",
+                   "XMP-xmp", "XMP-photoshop", "Composite"),
+    "CreationDate": ("Keys", "QuickTime", "ItemList"),
+    "DateTimeOriginal": ("ExifIFD", "EXIF", "XMP-exif", "IPTC", "Composite"),
+    "MediaCreateDate": ("Track*", "QuickTime"),
+    "TrackCreateDate": ("Track*", "QuickTime"),
+    "ImageWidth": ("File", "ExifIFD", "EXIF", "IFD0", "PNG", "JFIF", "Track*", "Matroska",
+                   "RIFF", "ASF", "Composite"),
+    "ImageHeight": ("File", "ExifIFD", "EXIF", "IFD0", "PNG", "JFIF", "Track*", "Matroska",
+                    "RIFF", "ASF", "Composite"),
+    "SourceImageWidth": ("Track*", "QuickTime"),
+    "SourceImageHeight": ("Track*", "QuickTime"),
+    "ImageSize": ("Composite", "File"),
+    "Rotation": ("Composite", "QuickTime", "EXIF"),
+    "Orientation": ("EXIF", "ExifIFD", "IFD0", "Composite"),
+    "Make": ("EXIF", "ExifIFD", "IFD0"),
+    "Model": ("EXIF", "ExifIFD", "IFD0"),
+    "LensModel": ("EXIF", "ExifIFD", "MakerNotes", "Composite"),
+    "CompressorID": ("QuickTime", "Matroska", "Track*", "File"),
+    "VideoCodec": ("QuickTime", "Matroska", "Track*", "File"),
+    "FileType": ("File",),
+    "BitsPerSample": ("EXIF", "ExifIFD", "PNG", "File", "Composite"),
+    "GPSDateStamp": ("GPS", "EXIF", "ExifIFD", "Composite"),
+    "GPSTimeStamp": ("GPS", "EXIF", "ExifIFD", "Composite"),
+    "GPSLatitude": ("Composite", "GPS", "EXIF", "ExifIFD"),
+    "GPSLongitude": ("Composite", "GPS", "EXIF", "ExifIFD"),
+    "OffsetTimeOriginal": ("EXIF", "ExifIFD"),
+    "OffsetTimeDigitized": ("EXIF", "ExifIFD"),
+    "OffsetTime": ("EXIF", "ExifIFD"),
+    "SubSecTimeOriginal": ("EXIF", "ExifIFD"),
+    "ContentIdentifier": ("Keys", "MakerNotes"),
+    "MediaGroupUUID": ("Keys", "MakerNotes"),
+    "BurstUUID": ("Keys", "MakerNotes"),
+    "RunTimeValue": ("Keys",),
+    "RunTimeScale": ("Keys",),
+    "HandlerDescription": ("QuickTime", "Matroska", "Track*", "File"),
+    "Encoder": ("QuickTime", "Matroska", "Track*", "EXIF", "File"),
+    "Software": ("EXIF", "ExifIFD", "IFD0", "QuickTime", "Keys", "File"),
+    "CompressorName": ("QuickTime", "File"),
+}
+
+_EMPTY_TAG_VALUES = (None, "", "0000:00:00 00:00:00")
+
+
+def _tag_non_empty(value):
+    return value not in _EMPTY_TAG_VALUES
+
+
+def _bare_candidates(meta, name, groups):
+    """Non-empty values for bare tag `name` in priority order: the `groups` in order
+    (deterministic), then the unprefixed key, then a row-order scan (last resort
+    for groups with no listed priority)."""
+    for g in groups or ():
+        if g.endswith("*"):
+            prefix = g[:-1]
+            for k in sorted(meta):
+                grp, sep, base = k.partition(":")
+                if sep and grp.startswith(prefix) and base == name and _tag_non_empty(meta[k]):
+                    yield meta[k]
+        else:
+            v = meta.get(g + ":" + name)
+            if _tag_non_empty(v):
+                yield v
+    v = meta.get(name)
+    if _tag_non_empty(v):
+        yield v
+    for k, v in meta.items():
+        if k.split(":", 1)[-1] == name and _tag_non_empty(v):
+            yield v
+
+
+_DURATION_HMS_RE = re.compile(r"^(?:(\d+):)?(\d{1,3}):(\d{1,2}(?:\.\d+)?)$")
+
+
+def parse_duration(value):
+    """Seconds from an exiftool Duration value, or None. Accepts a number, "8.02 s"
+    and "[H:]MM:SS(.fffffffff)". Why: exiftool 13.25 (Debian stable) reports a
+    Matroska file's duration ONLY as the tag string "00:00:08.021000000", even with
+    -n; float() of it failed, the video got duration 0 and a true re-encode was
+    classified "different" (media-dedup card D11)."""
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return v if v > 0 and math.isfinite(v) else None
+    t = str(value).strip()
+    if t.lower().endswith(" s"):
+        t = t[:-2].strip()
+    try:
+        v = float(t)
+        return v if v > 0 and math.isfinite(v) else None
+    except ValueError:
+        pass
+    m = _DURATION_HMS_RE.match(t)
+    if not m:
+        return None
+    v = int(m.group(1) or 0) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return v if v > 0 else None
+
+
+def _to_number(value):
+    """int/float from an exiftool value ("320" -> 320, "8.021" -> 8.021, "8.02 s" ->
+    8.02), or None when unparsable. Zero is a valid result (Rotation 0)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        v = float(value)
+        return (int(v) if v.is_integer() else v) if math.isfinite(v) else None
+    t = str(value).strip()
+    if t.lower().endswith(" s"):
+        t = t[:-2].strip()
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    if not math.isfinite(v):
+        return None
+    return int(v) if v.is_integer() else v
+
+
+def _coerce(value, kind):
+    if kind == "str":
+        return str(value)
+    if kind == "num":
+        return _to_number(value)
+    if kind == "duration":
+        return parse_duration(value)
+    if kind == "datetime":
+        return parse_dt(value)
+    raise ValueError("kind must be one of str/num/duration/datetime, got %r" % (kind,))
+
+
+def tag(meta, *names, groups=None, kind=None):
+    """First non-empty value among tag names (with or without group prefix).
+
+    A bare name resolves through an explicit group priority (the `groups` tuple,
+    defaulting to TAG_GROUPS[name]) instead of exiftool's row order, so the same
+    file gives the same value on exiftool 13.25 and 13.6x. Names that already
+    carry a group ("ExifIFD:DateTimeOriginal") are exact lookups, tried first in
+    argument order. A bare name without `groups` resolves through TAG_GROUPS[name]
+    (explicit order), not exiftool's row order: where the old row scan depended
+    on the exiftool version, this order is pinned - and it intentionally differs
+    from the old scan on stale EXIF dimensions (File wins) and S/W GPS
+    (signed Composite wins).
+
+    kind=None returns the raw value; "str"/"num"/"duration" (seconds, float) /
+    "datetime" (a parse_dt() tuple) return the parsed value, skipping values that
+    do not parse (then trying the next name)."""
+    if kind is not None and kind not in ("str", "num", "duration", "datetime"):
+        raise ValueError("kind must be one of str/num/duration/datetime, got %r" % (kind,))
     for n in names:
         if ":" in n:
-            v = meta.get(n)
-            if v not in (None, "", "0000:00:00 00:00:00"):
-                return v
+            cands = (meta.get(n),) if _tag_non_empty(meta.get(n)) else ()
         else:
-            for k, v in meta.items():
-                if k.split(":", 1)[-1] == n and v not in (None, "", "0000:00:00 00:00:00"):
-                    return v
+            order = groups if groups is not None else TAG_GROUPS.get(n)
+            if order:
+                cands = _bare_candidates(meta, n, order)
+            else:
+                cands = (item for k, item in meta.items()
+                         if k.split(":", 1)[-1] == n and _tag_non_empty(item))
+        for v in cands:
+            if kind is None:
+                return v
+            parsed = _coerce(v, kind)
+            if parsed is not None:
+                return parsed
     return None
 
 
@@ -235,9 +407,15 @@ _D = r"(?P<d>0[1-9]|[12]\d|3[01])"
 _H = r"(?P<H>[01]\d|2[0-3])"
 _MI = r"(?P<M>[0-5]\d)"
 _S = r"(?P<S>[0-5]\d)"
+# Google Photos download names: `YYYYMMDD_HHMMSS_HEX8`, UTC. Re-downloads and duplicates add a
+# prefix (`3_`, `Copy of 3_`, `Copy of Copy of 3_`) or suffixes (`(2)`, `(1)(2)`, `.1`); match the
+# core anywhere in the stem, bounded by start/`_`/space before and end/`(n)`/`.n` after (the `.nsfw`
+# marker is stripped first). `(?<![A-Za-z]_)` keeps `IMG_<date>_<time>_<hex8>`-style camera names out.
+GOOGLE_NAME_NOTE = "Google Photos download name (UTC)"
 FILENAME_PATTERNS = [
-    (r"^" + _Y + _MO + _D + "_" + _H + _MI + _S + r"_[0-9A-F]{8}$",
-     True, True, "medium", "Google Photos download name (UTC)"),
+    (r"(?:^|(?<=[_ ]))(?<![A-Za-z]_)" + _Y + _MO + _D + "_" + _H + _MI + _S
+     + r"_[0-9A-F]{8}(?:\s?\(\d+\)|\.\d+)*$",
+     True, True, "medium", GOOGLE_NAME_NOTE),
     (r"^PXL_" + _Y + _MO + _D + "_" + _H + _MI + _S + r"(?P<ms>\d{3})?",
      True, True, "medium", "Google Pixel name (UTC)"),
     (r"(?:IMG|VID|AUD|PTT|STK)-" + _Y + _MO + _D + r"-WA(?P<n>\d{4})", False, False,
@@ -247,6 +425,9 @@ FILENAME_PATTERNS = [
     (r"(?<!\d)" + _Y + r"[-_.]" + _MO + r"[-_.]" + _D + r"[-_ .T]" + _H + r"[-_.:h]?" + _MI
      + r"[-_.:m]?" + _S + r"(?!\d)", True, False, "medium",
      "YYYY-MM-DD hh.mm.ss style in filename (Dropbox/signal/screenshots, local time)"),
+    (r"(?<!\d)" + _Y + r"[-_.]" + _MO + r"[-_.]" + _D + r" at " + _H + r"\." + _MI
+     + r"\." + _S + r"(?!\d)", True, False, "medium",
+     "YYYY-MM-DD at hh.mm.ss style in filename (macOS screenshots, local time)"),
     (r"(?<!\d)" + _Y + r"-" + _MO + r"-" + _D + r"(?!\d)", False, False, "low", "date only in filename"),
 ]
 
@@ -272,6 +453,75 @@ def has_nsfw_marker(name):
 def strip_nsfw_marker(name):
     """Remove the first `.nsfw` that precedes another dot (`x.nsfw.jpg` -> `x.jpg`)."""
     return re.sub(r"\.nsfw(?=\.)", "", name, count=1, flags=re.I)
+
+
+# WhatsApp writes an EXIF DateTimeOriginal whose HH:MM is its own file counter (WA0012 -> 00:12)
+# with :00 seconds; only the day is real (references/date-sources.md "WhatsApp invented time").
+# WhatsApp videos write the same counter into QuickTime:CreateDate with :04 seconds,
+# in local time (O18).
+WA_INVENTED_FLAG = "wa_invented_time"
+WA_NAME_RE = re.compile(r"(?<![A-Za-z])(?:IMG|VID)-" + _Y + _MO + _D + r"-WA(?P<n>\d{4})(?!\d)")
+
+
+def wa_counter_times(n):
+    """(hour, minute) pairs the WhatsApp app derives from counter `n` (0..9999): the four digits
+    read as HHMM (WA0012 -> 00:12, WA0130 -> 01:30). Invalid clock values (HH >= 24 or MM >= 60)
+    give nothing. The "minutes since midnight" reading (WA0075 -> 01:15) is NOT used (user
+    decision 2026-12-10): such a time is kept as a real time."""
+    h, m = divmod(int(n), 100)
+    return {(h, m)} if h < 24 and m < 60 else set()
+
+
+def wa_invented(name, naive, subsec=""):
+    """True when `naive` (an EXIF-style local time) is the time WhatsApp invented for file
+    `name`: same day as the name, no sub-seconds, HH:MM in wa_counter_times(counter),
+    and seconds == 0 (stills and videos) or seconds == 4 (videos only: QuickTime
+    CreateDate written in local time with :04, O18). `subsec` is the fractional-seconds
+    part parse_dt() splits off (EXIF SubSecTimeOriginal, fractional ISO offsets): any
+    nonzero digit means a real capture, never invented."""
+    m = WA_NAME_RE.search(os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[0])
+    if not m or naive is None:
+        return False
+    try:
+        day = dt.date(int(m.group("y")), int(m.group("m")), int(m.group("d")))
+    except ValueError:
+        return False
+    if naive.date() != day or naive.microsecond != 0:
+        return False
+    if any(d != "0" for d in re.sub(r"\D", "", str(subsec or ""))):
+        return False
+    if (naive.hour, naive.minute) not in wa_counter_times(m.group("n")):
+        return False
+    if naive.second == 0:
+        return True
+    if naive.second == 4:
+        ext = os.path.splitext(strip_nsfw_marker(os.path.basename(name)))[1].lower().lstrip(".")
+        return ext in VIDEO_EXT
+    return False
+
+
+def wa_takeout_renamed(media_path, meta):
+    """True when Takeout renamed a WhatsApp file and the WA counter was lost (O19).
+
+    Google Takeout renames some WhatsApp images to `<date>(<n>).jpg`: the name
+    carries no WA counter, but the file keeps `Software=WhatsApp`, an invented
+    `:00` capture time and no camera `Make`. The day is right, the time is
+    invented: such files get the same U3 placeholder treatment. A real camera
+    photo (a `Make`, or no WhatsApp `Software`) is never affected."""
+    stem = os.path.splitext(strip_nsfw_marker(os.path.basename(media_path)))[0]
+    if WA_NAME_RE.search(stem):
+        return False  # the counter survived: the U3 rule handles it
+    fn = date_from_filename(media_path)
+    if not fn or fn[1]:
+        return False  # no date in the name, or the name carries a time: only date-only
+    # `<date>(<n>).jpg` names carry no clock (O19); timestamped names (camera/phone
+    # local time, UTC download/Pixel names, organised YYYY-MM-DD_HHMMSS) keep theirs
+    sw = str(tag(meta, "Software") or "")
+    if "whatsapp" not in sw.lower():
+        return False
+    if tag(meta, "Make"):
+        return False
+    return True
 
 
 def date_from_filename(name, tz=None):
@@ -322,6 +572,49 @@ def date_from_folder(path):
 
 
 # --------------------------------------------------------------------- Takeout
+def takeout_json_for(media_path, siblings):
+    """Find the Google Takeout sidecar that belongs to THIS file (never a related one).
+
+    Mirrors GooglePhotosTakeoutHelper / Neo "own sidecar" strategies:
+      name.ext.supplemental-metadata.json (current exports) and name.ext.json (older)
+      bracket swap   image(1).jpg -> image.jpg(1).json / image.jpg.supplemental-metadata(1).json
+      space counters image (1).jpg <-> image.jpg.supplemental-metadata (1).json (both spellings match)
+      truncation     sidecar names cut at 51 chars (e.g. .supplemental-met.json, .suppl.json)
+      no extension   name.json for files uploaded without one
+      Pixel motion   PXL_x.MP.jpg -> PXL_x.MP.json
+    Heuristic matches (-edited copies, other extension) are NOT returned: a related
+    photo's date must not be applied to this file (GPTH Neo issue #139).
+
+    A space counter in the MEDIA name (`IMG (2).jpg`) is usually literal (Windows),
+    not a Takeout duplicate: only the same spacing is tried, never the other one.
+    Matching is by file name; when the sidecar FILE name carries no usable name (cut
+    past recognition), use takeout_title_matches on read_takeout_title instead.
+
+    Implemented via the D14 precomputed matcher below (counter-spacing unification,
+    truncation with dup-counter guards); whenever the pre-D14 matcher returned a
+    file, this returns the same file - the extra spellings only fire on old misses.
+    """
+    return takeout_json_for_precomputed(media_path, takeout_precompute(siblings))
+
+
+def read_takeout_time(json_path):
+    try:
+        with open(json_path, encoding="utf-8") as f:
+            data = json.load(f)
+        ts = int(data["photoTakenTime"]["timestamp"])
+        if ts <= 0:
+            return None
+        return dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None)
+    except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
+        return None
+
+
+# --------------------------------------- Takeout cross-part matcher (D14, #71) --
+# Shared with media-dedup (scan.py): folded index + claim resolution + `title`
+# fallback for sidecars whose FILE name carries no usable name, and the
+# album-relative key that joins sibling Takeout parts. Behaviour is pinned by
+# plugins/media-dedup/tests/run_tests.py (D14 cases); the organize-side exact
+# matcher above (takeout_json_exact / claim_cross_part_takeouts) is untouched.
 TAKEOUT_ROOT_RE = re.compile(r"^takeout(\s*\(\d+\))?$", re.I)
 
 
@@ -378,26 +671,6 @@ def takeout_precompute(siblings):
         folded.setdefault(_takeout_fold(s), []).append(s)
     stems = {flow[:-5]: flow for flow in folded}
     return (exact, folded, stems)
-
-
-def takeout_json_for(media_path, siblings):
-    """Find the Google Takeout sidecar that belongs to THIS file (never a related one).
-
-    Mirrors GooglePhotosTakeoutHelper / Neo "own sidecar" strategies:
-      name.ext.supplemental-metadata.json (current exports) and name.ext.json (older)
-      bracket swap   image(1).jpg -> image.jpg(1).json / image.jpg.supplemental-metadata(1).json
-      space counters image (1).jpg <-> image.jpg.supplemental-metadata (1).json (both spellings match)
-      truncation     sidecar names cut at 51 chars (e.g. .supplemental-met.json, .suppl.json)
-      no extension   name.json for files uploaded without one
-      Pixel motion   PXL_x.MP.jpg -> PXL_x.MP.json
-    Heuristic matches (-edited copies, other extension) are NOT returned: a related
-    photo's date must not be applied to this file (GPTH Neo issue #139).
-
-    A space counter in the MEDIA name (`IMG (2).jpg`) is usually literal (Windows),
-    not a Takeout duplicate: only the same spacing is tried, never the other one.
-    Matching is by file name; when the sidecar FILE name carries no usable name (cut
-    past recognition), use takeout_title_matches on read_takeout_title instead."""
-    return takeout_json_for_precomputed(media_path, takeout_precompute(siblings))
 
 
 def takeout_json_for_precomputed(media_path, pre, skip=()):
@@ -501,7 +774,11 @@ def takeout_resolve_claims(claims):
         if len(paths) == 1:
             out[paths[0]] = tj
             continue
-        own = [p for p in paths if takeout_json_for(p, [tj]) == tj]
+        # re-match with the same D14 matcher (takeout_json_for on the wip branch
+        # is exactly this precomputed composition; the main-branch homonym kept
+        # the older in-folder semantics and must not be used here).
+        own = [p for p in paths
+               if takeout_json_for_precomputed(p, takeout_precompute([tj])) == tj]
         if len(own) == 1:
             out[own[0]] = tj
     return out
@@ -537,112 +814,356 @@ def takeout_title_matches(media_basename, title):
     return _takeout_fold(media_basename) == _takeout_fold(title)
 
 
-def read_takeout_time(json_path):
-    try:
-        with open(json_path, encoding="utf-8") as f:
-            data = json.load(f)
-        ts = int(data["photoTakenTime"]["timestamp"])
-        if ts <= 0:
-            return None
-        return dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None)
-    except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
-        return None
-
-
 # --------------------------------------------------------------------- resolution
+_OFFSET_RE = re.compile(r"\s*([+\-])(\d{2}):?(\d{2})\s*")
+
+
+def parse_offset(value):
+    """'+01:00' / '-0330' -> minutes; None for blanks, malformed or implausible offsets."""
+    m = _OFFSET_RE.fullmatch(str(value)) if value not in (None, "") else None
+    if not m or int(m.group(3)) >= 60:
+        return None
+    mins = (int(m.group(2)) * 60 + int(m.group(3))) * (-1 if m.group(1) == "-" else 1)
+    return mins if abs(mins) <= 14 * 60 and mins % 15 == 0 else None
+
+
+def file_offset(meta):
+    """The file's own UTC offset as (minutes, source) or (None, None).
+    OffsetTimeOriginal > OffsetTimeDigitized > OffsetTime > Keys:CreationDate > in-file XMP.
+    A literal "Z" in an OffsetTime* tag is offset +00:00 local (iOS writes it when the local
+    zone is UTC+0, e.g. London/Lisbon in winter) - O16, date-sources.md."""
+    for k in ("OffsetTimeOriginal", "OffsetTimeDigitized", "OffsetTime"):
+        v = tag(meta, k)
+        o = 0 if str(v or "").strip().upper() == "Z" else parse_offset(v)
+        if o is not None:
+            return o, k
+    for keys, label in ((("Keys:CreationDate", "QuickTime:CreationDate", "ItemList:CreationDate"),
+                         "Keys:CreationDate"),
+                        (("XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate", "XMP-photoshop:DateCreated"),
+                         "in-file XMP date")):
+        r = parse_dt(tag(meta, *keys))
+        if r and r[1] is not None and abs(r[1]) <= 14 * 60 and r[1] % 15 == 0:
+            return r[1], label
+    return None, None
+
+
+def _tz_shaped(seconds, tol=90):
+    """A whole quarter hour <= 14 h (+-tol): the signature of a UTC/local or zone mix-up."""
+    s = abs(seconds)
+    q = round(s / 900) * 900
+    return 0 < q <= 14 * 3600 and abs(s - q) <= tol
+
+
+def _candidate_rejection(src, d, meta, floor):
+    bad = is_bad_date(d)
+    if not bad and tag(meta, "Make") and (d.year, d.month, d.day) in CLOCK_RESET_DAYS \
+            and src not in ("filename", "folder name", "GPS time (UTC)"):
+        bad = "camera clock reset default date"
+    if not bad and floor and d.year < floor:
+        bad = f"before {floor}, impossible for this format/codec"
+    return bad
+
+
 def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True):
     """Return a dict: {datetime, subsec, source, confidence, flags[], candidates[]}.
-    `datetime` is local wall-clock time of capture (naive)."""
+    `datetime` is local wall-clock time of capture (naive).
+    Origins (one vote per clock), offsets and Takeout semantics: references/date-sources.md."""
     ext = os.path.splitext(media_path)[1].lower().lstrip(".")
+    is_video = ext in VIDEO_EXT
+    floor = plausibility_floor(ext, meta)
     cands = []
+    flags = []
 
-    def add(src, conf, d, sub="", note=""):
-        if d is not None:
-            cands.append({"source": src, "confidence": conf, "datetime": d, "subsec": sub,
-                          "note": note})
+    def add(src, conf, d, sub="", note="", origin="", **extra):
+        if d is None:
+            return None
+        cands.append(dict({"source": src, "confidence": conf, "datetime": d, "subsec": sub,
+                           "note": note, "origin": origin}, **extra))
+        return cands[-1]
 
-    # 1. Apple Photos / Lightroom XMP sidecar (user-adjusted date, local + offset)
-    for k in ("XMP-photoshop:DateCreated", "XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate"):
-        r = parse_dt(sidecar_meta.get(k)) if sidecar_meta else None
-        if r:
-            add(f"sidecar {k}", "high", r[0], r[2], "local time from XMP sidecar")
-            break
-    # 2. Google Takeout JSON (UTC)
-    if takeout_utc:
-        add("takeout photoTakenTime", "high", utc_to_local(takeout_utc, tz), "",
-            "UTC converted to local")
-    # 3. EXIF capture time (local)
-    r = parse_dt(tag(meta, "ExifIFD:DateTimeOriginal", "DateTimeOriginal"))
-    if r:
-        sub = str(tag(meta, "SubSecTimeOriginal") or r[2] or "")
-        add("EXIF DateTimeOriginal", "high", r[0], sub)
-    # 4. Apple QuickTime Keys:CreationDate (local + offset)
-    r = parse_dt(tag(meta, "Keys:CreationDate", "QuickTime:CreationDate", "ItemList:CreationDate"))
-    if r:
-        add("QuickTime Keys:CreationDate", "high", r[0], r[2], "local time with offset")
-    # 5. EXIF/XMP CreateDate inside the file
-    r = parse_dt(tag(meta, "ExifIFD:CreateDate", "XMP-xmp:CreateDate", "XMP-photoshop:DateCreated"))
-    if r and ext not in VIDEO_EXT:
-        add("embedded CreateDate", "medium", r[0], r[2])
-    # 6. QuickTime CreateDate (UTC by spec, but many phones write local time)
-    r = parse_dt(tag(meta, "QuickTime:CreateDate", "Track1:MediaCreateDate"))
-    fn_local = date_from_filename(media_path)  # without tz conversion
-    device_local = bool(r and fn_local and fn_local[1] and "UTC" not in fn_local[3]
-                        and abs((r[0] - fn_local[0]).total_seconds()) <= 2)
-    if r and ext in VIDEO_EXT:
-        if device_local:
-            add("QuickTime CreateDate (device wrote local time)", "medium", r[0], "",
-                "raw value equals the camera filename time, so it is local, not UTC")
-        elif video_utc:
-            add("QuickTime CreateDate (UTC)", "medium", utc_to_local(r[0], tz), "",
-                "UTC converted to local (same as Apple Photos)")
-        else:
-            add("QuickTime CreateDate (as local)", "medium", r[0])
-    # 7. filename
-    fn = date_from_filename(media_path, tz)
-    if fn:
-        d, has_time, conf, note, _ = fn
-        add("filename", conf if has_time else "low", d, "", note)
-    # 7b. GPS time (always UTC, set by satellites - a camera clock check)
+    # ---- parse everything first: the offset and the Takeout meaning need the whole picture
+    r_dto = parse_dt(tag(meta, "ExifIFD:DateTimeOriginal", "DateTimeOriginal"))
+    r_keys = parse_dt(tag(meta, "Keys:CreationDate", "QuickTime:CreationDate", "ItemList:CreationDate"))
+    r_cd = None if is_video else \
+        parse_dt(tag(meta, "ExifIFD:CreateDate", "XMP-xmp:CreateDate", "XMP-photoshop:DateCreated"))
+    r_qt = parse_dt(tag(meta, "QuickTime:CreateDate", "Track1:MediaCreateDate")) if is_video else None
+    gps_utc = None
     gd, gt = tag(meta, "GPSDateStamp"), tag(meta, "GPSTimeStamp")
     if gd and gt:
         try:
             y, mo, d = (int(x) for x in str(gd).replace("-", ":").split(":")[:3])
             hh, mm, ss = (int(float(x)) for x in str(gt).split(":")[:3])
-            add("GPS time (UTC)", "medium", utc_to_local(dt.datetime(y, mo, d, hh, mm, ss), tz), "",
-                "satellite time converted to local")
+            gps_utc = dt.datetime(y, mo, d, hh, mm, ss)
         except (ValueError, TypeError):
-            pass
+            gps_utc = None
+
+    # ---- offset for UTC sources: the file's own > reliable GPS-derived > --tz
+    # ("Z" in an OffsetTime* tag is +00:00 local, see file_offset)
+    off, off_src = file_offset(meta)
+    z_offset = bool(off_src and off_src.startswith("OffsetTime")) and \
+        str(tag(meta, off_src) or "").strip().upper() == "Z"
+    if off is None and r_dto and gps_utc and \
+            not _candidate_rejection("EXIF DateTimeOriginal", r_dto[0], meta, floor) and \
+            not _candidate_rejection("GPS time (UTC)", gps_utc, meta, floor):
+        delta = (r_dto[0] - gps_utc).total_seconds()
+        q = round(delta / 900) * 900
+        tz_at = gps_utc.replace(tzinfo=dt.timezone.utc).astimezone(tz).utcoffset()
+        # 0 is only trusted where --tz is UTC too (some cameras keep their clock on UTC)
+        if abs(q) <= 14 * 3600 and abs(delta - q) <= 90 and (q != 0 or tz_at == dt.timedelta(0)):
+            off, off_src = int(q // 60), "GPS-derived"
+    if off_src == "GPS-derived" and off is not None:
+        # O21: a stale GPS stamp hours from the capture can still land within 90 s
+        # of a quarter hour and yield a bogus offset. Corroborate with Takeout and
+        # QuickTime when present: the offset must map at least one reading onto
+        # the camera clock (real-UTC conversion), or a raw value must equal the
+        # camera clock itself (wall-clock/device-local reading). Otherwise the GPS
+        # stamp disagrees with an independent clock: ignore it (--tz instead), so a
+        # Takeout time converted with a bogus offset can never win silently.
+        _off = int(off)
+
+        def _off_ok(utc_val, raw_val):
+            conv = (utc_val + dt.timedelta(minutes=_off)
+                    if utc_val is not None else None)
+            return any(v is not None and r_dto
+                       and abs((v - r_dto[0]).total_seconds()) <= 120
+                       for v in (conv, raw_val))
+        if ((takeout_utc is not None and not _off_ok(takeout_utc, takeout_utc))
+                or (r_qt is not None and not _off_ok(r_qt[0], r_qt[0]))):
+            flags.append(f"conflict: GPS-derived offset "
+                         f"{'-' if _off < 0 else '+'}{abs(_off) // 60:02d}:{abs(_off) % 60:02d} "
+                         f"disagrees with Takeout/QuickTime (stale GPS stamp?) - ignored")
+            off, off_src = None, None
+    assumed = off is None
+    eff_tz = tz if assumed else dt.timezone(dt.timedelta(minutes=off))
+    how = (f"--tz {getattr(tz, 'key', tz)} (assumed)" if assumed
+           else f"offset {'-' if off < 0 else '+'}{abs(off) // 60:02d}:{abs(off) % 60:02d} from {off_src}")
+
+    if z_offset:
+        how += " (\"Z\" = +00:00 local, as iOS writes it)"
+    # "Z" guard: camera clock minus GPS UTC = a whole (quarter) hour != 0 is evidence that the
+    # clock is not on +00:00 local after all (e.g. a camera kept on UTC, or a wrong "Z"):
+    # never silent - review with the reason (decided after A02c, O16 #97)
+    if z_offset and r_dto and gps_utc and \
+            not _candidate_rejection("EXIF DateTimeOriginal", r_dto[0], meta, floor) and \
+            not _candidate_rejection("GPS time (UTC)", gps_utc, meta, floor):
+        z_delta = (r_dto[0] - gps_utc).total_seconds()
+        if _tz_shaped(z_delta):
+            zm = int(round(z_delta / 900)) * 15
+            flags.append(f"conflict: timezone? {off_src} is \"Z\" (+00:00 local), but camera clock "
+                         f"minus GPS UTC = {'-' if zm < 0 else '+'}{abs(zm) // 60:02d}:{abs(zm) % 60:02d}"
+                         f" - the camera clock may not be +00:00 local time")
+
+    # ---- in-file times (camera clock / device clock)
+    fn_local = date_from_filename(media_path)  # without tz conversion
+    # a UTC-pattern name (Google download, Pixel PXL_, Unix timestamp) holds UTC: when the
+    # QuickTime raw time equals it, the device wrote UTC (as the spec says) and the name was
+    # derived from that same clock - never evidence that the device wrote local time, and not
+    # an independent vote either. Only a local-time camera pattern can prove "device local".
+    utc_name = bool(fn_local and fn_local[1] and "UTC" in fn_local[3])
+    device_local = bool(r_qt and fn_local and fn_local[1] and not utc_name
+                        and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
+    name_from_qt = bool(r_qt and utc_name and abs((r_qt[0] - fn_local[0]).total_seconds()) <= 2)
+    # WhatsApp videos write the counter into QuickTime:CreateDate as HH:MM with :04
+    # seconds in LOCAL time (O18): never UTC-convert the raw value, so wa_invented
+    # sees the counter and drops it. The invented value is not a camera clock, but it
+    # anchors shifted-copy detection below (a whole-hour-shifted sidecar/Takeout copy
+    # of it is a copy of the invented time, dropped with it).
+    wa_qt_local = bool(is_video and r_qt and wa_invented(media_path, r_qt[0], r_qt[2]))
+    qt_val = None
+    if r_qt:
+        if device_local:
+            qt_val = ("QuickTime CreateDate (device wrote local time)", r_qt[0],
+                      "raw value equals the camera filename time, so it is local, not UTC", False)
+        elif wa_qt_local:
+            qt_val = ("QuickTime CreateDate (WhatsApp invented time, local)", r_qt[0],
+                      f"raw HH:MM equals the WA counter with :{r_qt[0].second:02d} seconds, "
+                      "so it is local, not UTC", False)
+        elif video_utc:
+            qt_val = ("QuickTime CreateDate (UTC)", utc_to_local(r_qt[0], eff_tz),
+                      f"UTC converted to local with {how}", assumed)
+        else:
+            qt_val = ("QuickTime CreateDate (as local)", r_qt[0], "", False)
+    camera_clock = [x[0] for x in (r_dto, r_keys, r_cd) if x] + ([r_qt[0]] if device_local else [])
+    in_file = [(x[0], "camera") for x in (r_dto, r_keys, r_cd) if x] + \
+        ([(qt_val[1], "device-utc")] if qt_val else [])
+
+    def same_as_in_file(d):
+        return next((o for v, o in in_file if abs((v - d).total_seconds()) <= 120), None)
+
+    # 1. Apple Photos / Lightroom XMP sidecar (user-adjusted date, local + offset)
+    for k in ("XMP-photoshop:DateCreated", "XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate"):
+        r = parse_dt(sidecar_meta.get(k)) if sidecar_meta else None
+        if r:
+            add(f"sidecar {k}", "high", r[0], r[2], "local time from XMP sidecar", "sidecar")
+            break
+    # 2. Google Takeout json: its meaning depends on the file's offset (date-sources.md)
+    if takeout_utc:
+        src, copy = "takeout photoTakenTime", " - Google's copy of the in-file time"
+        if not assumed or not camera_clock:
+            local = utc_to_local(takeout_utc, eff_tz)
+            o = same_as_in_file(local)
+            add(src, "high", local, "", f"real UTC converted to local with {how}" + (copy if o else ""),
+                o or "cloud", dependent=(o == "camera"))
+        else:
+            as_utc = utc_to_local(takeout_utc, tz)
+            o_wall, o_utc = same_as_in_file(takeout_utc), same_as_in_file(as_utc)
+            if o_wall:
+                add(src, "high", takeout_utc, "", "wall clock stored as UTC (the file has no offset)"
+                    + copy, o_wall, dependent=(o_wall == "camera"))
+            elif o_utc:
+                add(src, "high", as_utc, "", f"real UTC converted to local with {how}" + copy,
+                    o_utc, dependent=(o_utc == "camera"))
+            else:
+                # meaning unknown: never chosen while the camera clock is valid, never a vote;
+                # the best guess stays on the camera clock (review). An exact quarter-hour
+                # difference (+ JSON geo) would fit a trip abroad, but the zone cannot be checked
+                # without a coordinates -> zone database: review, implied offset in the flag.
+                c_amb = add(src, "high", takeout_utc, "", "the file has no offset: wall clock or UTC "
+                            "unknown", "cloud", ambiguous=True, alt=as_utc)
+                diff = (camera_clock[0] - takeout_utc).total_seconds()
+                implied = ""
+                if _tz_shaped(diff, tol=0):
+                    m_ = int(round(diff / 60))
+                    implied = (f"; camera clock - photoTakenTime = {'-' if m_ < 0 else '+'}"
+                               f"{abs(m_) // 60:02d}:{abs(m_) % 60:02d} (a trip abroad? not verifiable)")
+                # flagged after the WhatsApp step (a shifted copy of a WhatsApp time is settled there)
+                c_amb["ambiguous_flag"] = (
+                    f"conflict: Takeout photoTakenTime is ambiguous - the file has no UTC "
+                    f"offset and neither reading matches the camera clock (wall clock "
+                    f"{takeout_utc:%Y-%m-%d %H:%M}, UTC->local {as_utc:%Y-%m-%d %H:%M})" + implied)
+    # 3. EXIF capture time (local)
+    if r_dto:
+        sub = str(tag(meta, "SubSecTimeOriginal") or r_dto[2] or "")
+        add("EXIF DateTimeOriginal", "high", r_dto[0], sub,
+            f"local time; {off_src} \"Z\" = +00:00" if z_offset else "", "camera", assumed_tz=False)
+    # 4. Apple QuickTime Keys:CreationDate (local + offset)
+    if r_keys:
+        add("QuickTime Keys:CreationDate", "high", r_keys[0], r_keys[2], "local time with offset",
+            "camera")
+    # 5. EXIF/XMP CreateDate inside the file (same camera clock as DateTimeOriginal: same origin)
+    if r_cd:
+        add("embedded CreateDate", "medium", r_cd[0], r_cd[2], "", "camera", assumed_tz=False)
+    # 6. QuickTime CreateDate (UTC by spec, but many phones write local time)
+    if qt_val:
+        add(qt_val[0], "medium", qt_val[1], r_qt[2] if r_qt else "", qt_val[2], "device-utc",
+            assumed_tz=qt_val[3])
+    # 7. filename (UTC patterns converted with the same offset as every other UTC source)
+    fn = date_from_filename(media_path, eff_tz)
+    if fn:
+        d, has_time, conf, note, _ = fn
+        fn_utc = "UTC" in note
+        c = add("filename", conf if has_time else "low", d, "",
+                note + (f" - converted with {how}" if fn_utc else ""), "filename",
+                assumed_tz=fn_utc and assumed)
+        if name_from_qt:  # same origin as the QuickTime candidate: one vote
+            c.update(dependent=True, origin="device-utc")
+    # 7b. GPS time (always UTC, set by satellites - a camera clock check)
+    if gps_utc:
+        if off_src == "GPS-derived":
+            add("GPS time (UTC)", "medium", utc_to_local(gps_utc, eff_tz), "",
+                "satellite time; the offset was derived from it, so it equals the camera clock",
+                "camera", dependent=True)
+        else:
+            add("GPS time (UTC)", "medium", utc_to_local(gps_utc, eff_tz), "",
+                f"satellite time converted to local with {how}", "gps", assumed_tz=assumed)
     # 8. folder name (date only)
     fd = date_from_folder(media_path)
     if fd:
-        add("folder name", "low", fd, "", "date only (Apple Photos moment / album)")
+        add("folder name", "low", fd, "", "date only (Apple Photos moment / album)", "folder")
 
-    flags = []
-    floor = plausibility_floor(ext, meta)
-    chosen = None
+    # WhatsApp names: the filename day is the anchor (date-sources.md "WhatsApp anchoring").
+    # A sidecar/Takeout value equal to an in-file time shifted by whole hours (same mm:ss) is a
+    # tz/DST-shifted COPY of it (Apple Photos re-reading the WhatsApp time), not a second clock.
+    # Takeout-renamed files (O19: `<date>(<n>).jpg`, counter lost) anchor the same way: the
+    # name still carries the right day, only the clock is invented.
+    wa_renamed = wa_takeout_renamed(media_path, meta)
+    wa_day = (fn_local[0].date() if fn_local and (fn_local[3].startswith("WhatsApp") or wa_renamed)
+              else None)
+    if wa_day:
+        # the invented QuickTime value is dropped below, but it still anchors copy
+        # detection: without it a shifted copy of the :04 time is never recognised.
+        wa_qt_src = qt_val[0] if (wa_qt_local and qt_val) else None
+        cam = [c for c in cands
+               if (c["origin"] == "camera" or c["source"] == wa_qt_src) and not c.get("dependent")]
+        for c in cands:
+            if not c["source"].startswith(("sidecar", "takeout")) or c["origin"] == "camera":
+                continue
+            # an ambiguous Takeout value is tried with both readings (wall clock, UTC->local)
+            hits = [(e, r, (r - e["datetime"]).total_seconds())
+                    for r in [c["datetime"]] + ([c["alt"]] if c.get("alt") else []) for e in cam]
+            hits = [x for x in hits if x[2] != 0 and x[2] % 3600 == 0 and abs(x[2]) <= 14 * 3600]
+            if hits:  # prefer the 1 h reading (the DST class)
+                e, reading, sec = min(hits, key=lambda x: abs(x[2]))
+                h = int(sec // 3600)
+                c.update(wa_copy_of=e["source"], wa_shift_h=h, wa_copy_dt=reading, origin="camera",
+                         note=(c["note"] + " - " if c["note"] else "") +
+                         f"WhatsApp: {e['source']} shifted by {h:+d} h (same mm:ss), a copy, not a clock")
+    # WhatsApp names its files IMG-YYYYMMDD-WAnnnn and writes an EXIF time that is only the
+    # counter (HH:MM == counter as HHMM, :00; videos: QuickTime with :04, local): drop
+    # every in-file/sidecar/Takeout time that is that invented value, and every
+    # whole-hour-shifted copy of it; a real time from any origin then wins as usual,
+    # else the day is kept.
+    wa_dropped = [c for c in cands if c["source"] not in ("filename", "folder name")
+                  and wa_invented(media_path, c["datetime"], c.get("subsec"))]
+    dropped_src = {c["source"] for c in wa_dropped}
+    wa_dropped += [c for c in cands if c.get("wa_copy_of") in dropped_src and c not in wa_dropped]
+    # Takeout-renamed WhatsApp files (O19): no WA counter in the name, but Software
+    # says WhatsApp and there is no camera Make. The in-file :00 capture time (no
+    # sub-seconds, same day as the name) is invented: drop it so a real time from
+    # another origin wins, else the filename day is kept as a U3 placeholder.
+    wa_renamed_dropped = []
+    if wa_renamed and fn_local:
+        wa_renamed_dropped = [
+            c for c in cands
+            if c["source"] not in ("filename", "folder name")
+            and c["origin"] in ("camera", "device-utc")
+            and c["datetime"].date() == fn_local[0].date()
+            and c["datetime"].second == 0 and c["datetime"].microsecond == 0
+            and not c.get("subsec")]
+        wa_dropped += [c for c in wa_renamed_dropped if c not in wa_dropped]
+        # shifted copies of a dropped renamed time (e.g. a sidecar holding the invented
+        # time - 1 h across midnight, a different date so the day filter missed it) are
+        # copies, not clocks: drop them like the WA-counter rule does above.
+        dropped_src = {c["source"] for c in wa_dropped}
+        wa_dropped += [c for c in cands if c.get("wa_copy_of") in dropped_src
+                       and c not in wa_dropped]
+    if wa_dropped:
+        cands = [c for c in cands if c not in wa_dropped]
+
+    def wa_settled(c):
+        """a +-1 h copy of a real WhatsApp in-file time, on the filename day (the DST class)"""
+        return bool(wa_day) and abs(c.get("wa_shift_h") or 0) == 1 and \
+            c["wa_copy_dt"].date() == wa_day and \
+            any(e["source"] == c["wa_copy_of"] and e["datetime"].date() == wa_day for e in cands)
     for c in cands:
-        bad = is_bad_date(c["datetime"])
-        if not bad and tag(meta, "Make") and \
-                (c["datetime"].year, c["datetime"].month, c["datetime"].day) in CLOCK_RESET_DAYS \
-                and c["source"] not in ("filename", "folder name", "GPS time (UTC)"):
-            bad = "camera clock reset default date"
-        if not bad and floor and c["datetime"].year < floor:
-            bad = f"before {floor}, impossible for this format/codec"
-        c["rejected"] = bad
-        if bad:
-            flags.append(f"{c['source']}: {bad}")
-        elif chosen is None:
-            chosen = c
-    # consensus: if >=2 other medium/high sources agree (+-2 min) against the chosen one, follow them
+        if c.get("ambiguous_flag") and not wa_settled(c):
+            flags.append(c["ambiguous_flag"])
+    for c in cands:
+        c["rejected"] = _candidate_rejection(c["source"], c["datetime"], meta, floor)
+        if c["rejected"]:
+            flags.append(f"{c['source']}: {c['rejected']}")
+    valid_all = [c for c in cands if not c["rejected"]]
+    # a dependent copy (or an ambiguous Takeout value) is chosen only when nothing else is valid
+    chosen = next((c for c in valid_all if not c.get("dependent") and not c.get("ambiguous")), None) \
+        or next(iter(valid_all), None)
+    # consensus: if >=2 other ORIGINS agree (+-2 min) against the chosen one, follow them
     if chosen:
-        valid = [c for c in cands if not c["rejected"] and c["confidence"] in ("high", "medium")]
+        valid = [c for c in valid_all if c["confidence"] in ("high", "medium")
+                 and not c.get("dependent") and not c.get("ambiguous")]
 
         def agree(a, b):
             return abs((a["datetime"] - b["datetime"]).total_seconds()) <= 120
+
+        def origins(group):
+            return len({c["origin"] for c in group})
         mine = [c for c in valid if agree(c, chosen)]
-        best = max(([c for c in valid if agree(c, o)] for o in valid), key=len, default=[])
-        if len(best) >= 2 and len(best) > len(mine) and not agree(best[0], chosen):
+        best = max(([c for c in valid if agree(c, o)] for o in valid), key=origins, default=[])
+        # UTC values converted with the ASSUMED --tz cannot prove a tz-shaped difference
+        tz_guess = bool(best) and all(c.get("assumed_tz") for c in best) and \
+            not chosen.get("assumed_tz") and \
+            _tz_shaped((best[0]["datetime"] - chosen["datetime"]).total_seconds())
+        if origins(best) >= 2 and origins(best) > origins(mine) and not agree(best[0], chosen) \
+                and not tz_guess:
             flags.append(f"corrected by consensus: {chosen['source']} said "
                          f"{chosen['datetime']:%Y-%m-%d %H:%M}, but "
                          + " + ".join(c["source"] for c in best)
@@ -653,11 +1174,51 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             for c in cands:
                 if agree(c, overridden):
                     c["overridden"] = True
+        elif tz_guess and origins(best) >= 2 and origins(best) > origins(mine):
+            flags.append(f"conflict: timezone? " + " + ".join(c["source"] for c in best)
+                         + f" agree on {best[0]['datetime']:%Y-%m-%d %H:%M}, but only after a "
+                         f"conversion with the assumed --tz (the file has no offset) - "
+                         f"{chosen['source']} says {chosen['datetime']:%Y-%m-%d %H:%M}")
+    # WhatsApp anchor: a date off the filename day is never chosen silently (midnight-crossing
+    # sidecars, user-adjusted dates > 1 day away): review, best guess kept on the filename day
+    if wa_day and chosen and chosen["datetime"].date() != wa_day:
+        days = abs((chosen["datetime"].date() - wa_day).days)
+        flags.append(f"conflict: WhatsApp name day {wa_day:%Y-%m-%d} is the anchor, but "
+                     f"{chosen['source']} says {chosen['datetime']:%Y-%m-%d %H:%M} "
+                     + (f"({days} days away)" if days > 1 else "(the day before/after)"))
+        on_day = [c for c in valid_all if c["datetime"].date() == wa_day]
+        guess = next((c for c in on_day if not c.get("dependent")), None) or next(iter(on_day), None)
+        if guess:
+            for c in cands:
+                if c["source"] in chosen["source"].split(" + "):
+                    c["overridden"] = True
+            chosen = guess
+
+    def wa_pair(a, b):
+        """a real WhatsApp in-file time and its +-1 h copy, both on the filename day: not a
+        conflict (larger whole-hour shifts are the UTC/local mix-up and stay a conflict).
+        O20: the copy rule settles against EVERY camera-origin tag carrying the same
+        clock value (DateTimeOriginal, Keys:CreationDate, embedded CreateDate), not
+        only the one the copy was recorded against. "Same clock" tolerates a small
+        skew (+-2 min, as in same_as_in_file/agree): the tags are one clock read twice."""
+        if (a.get("wa_copy_of") == b["source"] and wa_settled(a)) or \
+                (b.get("wa_copy_of") == a["source"] and wa_settled(b)):
+            return True
+        for copy, other in ((a, b), (b, a)):
+            if not copy.get("wa_copy_of") or not wa_settled(copy):
+                continue
+            if other.get("origin") != "camera":
+                continue
+            orig = next((e for e in cands if e["source"] == copy["wa_copy_of"]), None)
+            if orig is not None and other is not orig and \
+                    abs((other["datetime"] - orig["datetime"]).total_seconds()) <= 120:
+                return True
+        return False
     # cross-check: strongest valid vs others (> 1 day apart)
     if chosen:
         for c in cands:
             if c is chosen or c["rejected"] or c.get("overridden") or c["source"] in ("folder name",) \
-                    or c["source"] in chosen["source"].split(" + "):
+                    or c["source"] in chosen["source"].split(" + ") or wa_pair(c, chosen):
                 continue
             delta = abs((c["datetime"] - chosen["datetime"]).total_seconds())
             hours = delta / 3600
@@ -665,6 +1226,14 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                     and c["confidence"] != "low":
                 flags.append(f"conflict: timezone? {c['source']} says {c['datetime']:%Y-%m-%d %H:%M} "
                              f"({round(hours)} h apart) - one of them is UTC treated as local or "
+                             f"vice-versa")
+            elif _tz_shaped(delta) and c["confidence"] != "low":
+                # O21: a quarter-hour-shaped gap that is not a whole number of hours
+                # (e.g. 10 h 15 min from a stale GPS-derived offset) is never chosen
+                # silently either: only exact clock agreement is ok.
+                hh, mm = divmod(int(round(delta / 60)), 60)
+                flags.append(f"conflict: timezone? {c['source']} says {c['datetime']:%Y-%m-%d %H:%M} "
+                             f"({hh} h {mm:02d} min apart) - one of them is UTC treated as local or "
                              f"vice-versa")
             elif delta > 86400 and c["confidence"] != "low":
                 if chosen["source"].startswith("sidecar") and c["source"] != "filename":
@@ -674,6 +1243,12 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                 else:
                     flags.append(f"conflict: disagrees with {c['source']} ({c['datetime']:%Y-%m-%d %H:%M}) "
                                  f"by {delta / 86400:.1f} days")
+    wa_flag = bool(chosen and chosen["source"] == "filename"
+                   and not chosen_has_time(chosen)
+                   and ((wa_dropped and WA_NAME_RE.search(os.path.basename(media_path)))
+                        or (wa_renamed_dropped and wa_renamed)))
+    if wa_flag:
+        flags.append(WA_INVENTED_FLAG)
     status = "ok"
     uuid_name = re.fullmatch(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}",
                              os.path.splitext(strip_nsfw_marker(os.path.basename(media_path)))[0])
@@ -683,6 +1258,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                      "only date may have been invented by the service that re-encoded it")
     if chosen is None:
         status = "suspicious" if cands else "undated"
+    elif wa_flag and not any(f.startswith(("uncorroborated", "conflict")) for f in flags):
+        status = "ok"  # the real day, placeholder 000000 (U3): stays in the year folder
     elif chosen["confidence"] == "low" or not chosen_has_time(chosen) or \
             any(f.startswith(("uncorroborated", "conflict")) for f in flags):
         status = "low-confidence"
@@ -691,7 +1268,9 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             "source": chosen["source"] if chosen else None,
             "confidence": chosen["confidence"] if chosen else None,
             "status": status, "flags": flags, "floor_year": floor,
-            "candidates": [{**c, "datetime": c["datetime"].isoformat(sep=" ")} for c in cands]}
+            "wa_invented_time": wa_flag,
+            "candidates": [{k: v.isoformat(sep=" ") if isinstance(v, dt.datetime) else v
+                            for k, v in c.items()} for c in cands]}
 
 
 def chosen_has_time(c):
@@ -702,6 +1281,609 @@ def chosen_has_time(c):
 def nfc(s):
     return unicodedata.normalize("NFC", s)
 
+
+# ---- capture units: one unit = one capture (references/grouping.md) ------------
+# Shared by media-organize and media-sensitive (S08): scan.py renames / reports
+# every file of a unit together, so a unit must hold exactly one capture: the
+# photo/video itself plus the files that are provably *the same moment* (Live
+# Photo motion part, RAW of a JPEG, edited render) and the sidecars that describe
+# them. Sharing a file name is NOT evidence. Ambiguity -> separate units, never
+# merge.
+LIVE_STILL = {"jpg", "jpeg", "heic", "heif"}
+LIVE_VIDEO = {"mov", "mp4"}
+RENDITION = {"jpg", "jpeg", "heic", "heif", "tif", "tiff"}
+LIVE_TOL = 2   # s, Live Photo still vs motion part (same capture clock)
+LIVE_BEFORE = 6  # s, equal Live ID only: the motion part may START this long before the still
+MOTION_MAX_S = 4.5  # s, Takeout Live/motion part without ContentIdentifier (same evidence as convert N4b)
+RAW_TOL = 1    # s, RAW vs in-camera JPEG/HEIC (same shutter)
+EDIT_TOL = 2   # s, edited render/copy vs original (renders keep the capture time)
+EDITED_COPY_RE = re.compile(r"^(?P<core>.+?)-(?:edited|editado|editada)(?P<n>\s*\(\d+\))?$", re.I)
+APPLE_EDIT_RE = re.compile(r"^img_e(\d+)$", re.I)
+
+TAKEOUT_PART_RE = re.compile(r"^takeout(?:\s*\(\d+\)|-\d+|\s+\d{1,3})?$", re.I)
+
+
+def album_key(dirpath, roots):
+    """Album key shared by sibling Takeout parts: (export root, path below Takeout*).
+
+    The export root is the folder that CONTAINS the `Takeout*` folder, so
+    `parts/Takeout` + `parts/Takeout (1)` share `('parts', ('google fotos', 'album'))`
+    but two different exports (`accA/Takeout` vs `accB/Takeout`) never match, even
+    with Google's default album names. Only real Takeout root names match
+    (`Takeout`, `Takeout (n)`, `Takeout-n`, `Takeout N` with N = 1-3 digits as
+    macOS Archive Utility writes `Takeout 2`, `Takeout 3`; a 4-digit `Takeout 2019`
+    is a user folder, never a part): a library that merely lives under e.g.
+    `.../takeout_backup/...` is not a Takeout tree, and folders above the scan root
+    never count. The `Takeout*` folder itself (no service child below it) is not
+    a part either: only folders below it (service/album) ever match across
+    folders. None outside a Takeout tree: only Takeout parts ever match across
+    folders."""
+    d = os.path.abspath(dirpath)
+    for r in roots:
+        r = os.path.abspath(r)
+        if d == r or not d.startswith(r + os.sep):
+            continue
+        below = os.path.relpath(d, r).split(os.sep)
+        for i, comp in enumerate(below):
+            if TAKEOUT_PART_RE.match(nfc(comp)):
+                if i + 1 >= len(below):
+                    return None
+                export = os.path.join(r, *below[:i]) if i else r
+                return (nfc(export).lower(),
+                        tuple(nfc(c).lower() for c in below[i + 1:]))
+    return None
+
+# Album-level sidecars Google Takeout writes next to the media (pt-BR / EN):
+# they describe the album, not a photo, so they are never an orphan sidecar.
+ALBUM_METADATA_NAMES = {"metadados.json", "metadata.json"}
+
+
+def _ext(p):
+    return os.path.splitext(p)[1].lower().lstrip(".")
+
+
+def base_stem(p):
+    """Lower-case NFC stem without the .nsfw marker: the key files of one capture share."""
+    return nfc(os.path.splitext(strip_nsfw_marker(os.path.basename(p)))[0]).lower()
+
+
+def edited_of(p):
+    """(original stem, 'apple'|'copy') for edited variants, else None."""
+    st = base_stem(p)
+    m = APPLE_EDIT_RE.match(st)
+    if m:
+        return f"img_{m.group(1)}", "apple"
+    m = EDITED_COPY_RE.match(st)
+    if m:
+        return m.group("core") + (m.group("n") or ""), "copy"
+    return None
+
+
+def collect(files):
+    """Split scanned files per folder into media, sidecars and non-media (no metadata needed)."""
+    by_dir = defaultdict(list)
+    for root, p in files:
+        by_dir[os.path.dirname(p)].append((root, p))
+    dirs, others = {}, []
+    for d, items in by_dir.items():
+        dirs[d] = {"media": [(r, p) for r, p in items if _ext(p) in MEDIA_EXT],
+                   "side": {os.path.basename(p): (r, p) for r, p in items
+                            if _ext(p) in SIDECAR_EXT}}
+        others += [(r, p, "not media") for r, p in items
+                   if _ext(p) not in MEDIA_EXT and _ext(p) not in SIDECAR_EXT]
+    return dirs, others
+
+
+def evidence_times(p, meta, takeout_utc, tz):
+    """Capture times written AT capture, for grouping only (never names, folders, XMP or
+    QuickTime CreateDate, whose UTC/local meaning depends on the device).
+    {"local": camera wall clock, "utc": own Takeout time, "mixed": local, else Takeout
+    converted with --tz} - any of them None when unknown."""
+    m = meta.get(os.path.abspath(p), {})
+    vals = [tag(m, "ExifIFD:DateTimeOriginal", "DateTimeOriginal"),
+            tag(m, "Keys:CreationDate", "QuickTime:CreationDate", "ItemList:CreationDate")]
+    if _ext(p) not in VIDEO_EXT:
+        vals.append(tag(m, "ExifIFD:CreateDate", "XMP-xmp:CreateDate", "XMP-photoshop:DateCreated"))
+    local = None
+    for v in vals:
+        r = parse_dt(v)
+        if r and not is_bad_date(r[0]):
+            local = r[0]
+            break
+    utc = takeout_utc if takeout_utc and not is_bad_date(takeout_utc) else None
+    return {"local": local, "utc": utc,
+            "mixed": local or (utc_to_local(utc, tz) if utc else None)}
+
+
+def _signed(a, b):
+    """b minus a in seconds, comparing like with like: Takeout vs Takeout (both UTC: --tz
+    and travel do not matter), else camera clock vs camera clock, else mixed. None when
+    either side has no capture time."""
+    for k in ("utc", "local", "mixed"):
+        if a["t"][k] is not None and b["t"][k] is not None:
+            return (b["t"][k] - a["t"][k]).total_seconds()
+    return None
+
+
+def _delta(a, b):
+    d = _signed(a, b)
+    return None if d is None else abs(d)
+
+
+def times_agree(a, b, tol):
+    d = _delta(a, b)
+    return d is not None and d <= tol
+
+
+def video_duration_s(m):
+    """Video length in seconds from exiftool metadata, or None when unknown (never
+    guessed). Explicit group order + typed parse (X05): numeric `Info:Duration` on
+    newer exiftool and text `Matroska:Duration` ("00:00:08.021000000") on 13.25 give
+    the same value."""
+    return tag(m, "Duration", kind="duration")
+
+
+def times_contradict(a, b, tol, tz_ok=False):
+    """Both times known and incompatible. tz_ok: a whole quarter-hour offset <= 14 h is a
+    UTC/local mix-up, not a different capture."""
+    d = _delta(a, b)
+    if d is None or d <= tol:
+        return False
+    return not (tz_ok and d <= 14 * 3600 + tol and abs(d - round(d / 900) * 900) <= tol)
+
+
+def live_contradict(still, video):
+    """Equal Live ID: the video may start up to LIVE_BEFORE s before the still (Apple records
+    ~1.5 s before and ~1.5 s after the shutter; A02c showed real pairs starting 5 s
+    before - Takeout json 1 s resolution plus independent clock rounding - so the
+    window is 6 s, O22) but at most LIVE_TOL s after it. Else as
+    times_contradict(tz_ok=True): a whole quarter-hour offset <= 14 h is a UTC/local mix-up."""
+    d = _signed(still, video)
+    if d is None or -LIVE_BEFORE <= d <= LIVE_TOL:
+        return False
+    return not (abs(d) <= 14 * 3600 + LIVE_TOL and abs(abs(d) - round(abs(d) / 900) * 900) <= LIVE_TOL)
+
+
+COPY_PREFIX_RE = re.compile(r"^(?:copy of |copia de |cópia de )+", re.I)
+COUNTER_RE = re.compile(r"^(?P<core>.*?)(?: ?\((?P<n>\d+)\))$")
+
+
+def copy_key(stem):
+    """(core, copy marker) of a same-folder copy name: `img_1`, `img_1(1)`, `img_1 (1)` and
+    `copy of img_1` share the core; the marker tells the copies apart."""
+    cp = bool(COPY_PREFIX_RE.match(stem))
+    stem = COPY_PREFIX_RE.sub("", stem)
+    m = COUNTER_RE.match(stem)
+    return (m.group("core"), (cp, int(m.group("n")))) if m else (stem, (cp, 0))
+
+
+def _live_id_pairs(pool, xs):
+    """(still, video) edges among the files sharing ONE Live ID in a folder. Exactly one still
+    + one video: that pair (any stem). Copies (several stills/videos): one still with one
+    video only when core name AND copy marker are equal and unique on both sides; the rest
+    stay single. Never more than one still + one video, never a chain."""
+    S = [i for i in xs if pool[i]["ext"] in LIVE_STILL]
+    V = [i for i in xs if pool[i]["ext"] in LIVE_VIDEO]
+    if len(xs) == 2 and len(S) == 1 and len(V) == 1:
+        pairs = [(S[0], V[0])]
+    else:
+        ks, kv = defaultdict(list), defaultdict(list)
+        for i in S:
+            ks[copy_key(pool[i]["stem"])].append(i)
+        for i in V:
+            kv[copy_key(pool[i]["stem"])].append(i)
+        pairs = [(a[0], kv[k][0]) for k, a in ks.items() if len(a) == 1 and len(kv.get(k, ())) == 1]
+    return [(s, v) for s, v in pairs if not live_contradict(pool[s], pool[v])]
+
+
+def _unique_pairs(cands):
+    """Accept an edge only when both ends have exactly one candidate of this type."""
+    n = defaultdict(int)
+    for a, b in cands:
+        n[a] += 1
+        n[b] += 1
+    return [(a, b) for a, b in cands if n[a] == 1 and n[b] == 1]
+
+
+def main_order(a):
+    """Main file of a unit: non-RAW still, then RAW, then video."""
+    return (a["ext"] in VIDEO_EXT, a["ext"] in RAW_EXT, a["path"])
+
+
+def pair_atoms(pool):
+    """Live Photo (E1) and RAW+rendition (E2) edges between single files -> components.
+    Each atom has at most one edge of each type, so a unit never chains."""
+    cand_live, cand_raw = set(), set()
+    by_cid, by_stem = defaultdict(list), defaultdict(list)
+    for i, a in enumerate(pool):
+        by_stem[a["stem"]].append(i)
+        if a["cid"]:
+            by_cid[a["cid"]].append(i)
+    for xs in by_cid.values():  # E1a: equal Live ID (see _live_id_pairs)
+        cand_live.update(_live_id_pairs(pool, xs))
+    for xs in by_stem.values():
+        for s in (i for i in xs if pool[i]["ext"] in LIVE_STILL):
+            for v in (i for i in xs if pool[i]["ext"] in LIVE_VIDEO):  # E1b: same stem + same time
+                if not (pool[s]["cid"] and pool[v]["cid"]) and times_agree(pool[s], pool[v], LIVE_TOL):
+                    cand_live.add((s, v))
+        for s in (i for i in xs if pool[i]["ext"] in LIVE_STILL):  # E1c: Takeout motion without Live ID
+            for v in (i for i in xs if pool[i]["ext"] in LIVE_VIDEO):
+                if (pool[s]["cid"] is None and pool[v]["cid"] is None
+                        and pool[v]["dur"] is not None and pool[v]["dur"] <= MOTION_MAX_S
+                        and not times_contradict(pool[s], pool[v], LIVE_TOL, tz_ok=True)):
+                    cand_live.add((s, v))
+        for r in (i for i in xs if pool[i]["ext"] in RAW_EXT):
+            for j in (i for i in xs if pool[i]["ext"] in RENDITION):  # E2
+                if times_agree(pool[r], pool[j], RAW_TOL):
+                    cand_raw.add((r, j))
+    parent = list(range(len(pool)))
+
+    def find(x):
+        while parent[x] != x:
+            x = parent[x]
+        return x
+    for cands in (cand_live, cand_raw):  # typed edges: a file never takes two of one type
+        for a, b in _unique_pairs(sorted(cands)):
+            parent[find(a)] = find(b)
+    comps = defaultdict(list)
+    for i, a in enumerate(pool):
+        comps[find(i)].append(a)
+    return [sorted(c, key=main_order) for c in comps.values()]
+
+
+def claim_takeout_jsons(atoms, names):
+    """Each Takeout json belongs to exactly the file it names; shared claims -> the file whose
+    full name (with extension) it carries, else nobody (returned as ambiguous)."""
+    claims = defaultdict(list)
+    for a in atoms:
+        p = a["path"]
+        tj = takeout_json_for(p, names)
+        if not tj and has_nsfw_marker(os.path.basename(p)):
+            tj = takeout_json_for(os.path.join(os.path.dirname(p),
+                                                  strip_nsfw_marker(os.path.basename(p))), names)
+        if tj:
+            claims[tj].append(a)
+    ambiguous = []
+    for tj, xs in sorted(claims.items()):
+        if len(xs) > 1:
+            low = nfc(tj).lower()
+            xs = [a for a in xs if any(low.startswith(nfc(b).lower() + ".") for b in
+                                       (os.path.basename(a["path"]),
+                                        strip_nsfw_marker(os.path.basename(a["path"]))))]
+        if len(xs) == 1:
+            xs[0]["takeout_name"] = tj
+        else:
+            ambiguous.append(tj)
+    return ambiguous
+
+
+def sidecar_claimants(name, atoms):
+    """Atoms a .xmp/.aae sidecar may belong to: exact `name.ext.xmp`, else by stem."""
+    inner = os.path.splitext(nfc(strip_nsfw_marker(name)).lower())[0]
+    exact = [a for a in atoms
+             if nfc(strip_nsfw_marker(os.path.basename(a["path"]))).lower() == inner]
+    if exact:
+        return exact
+    st = re.sub(r"^img_o(\d+)$", r"img_\1", inner)  # Apple IMG_O1234.AAE -> IMG_1234
+    return [a for a in atoms if a["stem"] == st]
+
+
+def takeout_json_exact(media_path, sibs_lower):
+    """The Takeout json that names exactly THIS file: `name.ext.json` /
+    `name.ext.supplemental-metadata.json` (+ the `(n)` counter / bracket-swap
+    forms Google writes for duplicate names). Never the `stem.json`
+    no-extension heuristic, never truncation: across parts a wrong json is a
+    wrong date attached with status ok (grouping.md). `sibs_lower` maps
+    lower-cased sibling names to their real names (built once per folder)."""
+    base = nfc(os.path.basename(media_path))
+    stem, ext = os.path.splitext(base)
+    m = re.match(r"^(.*?)(\(\d+\))$", stem)
+    counter = m.group(2) if m else ""
+    core = (m.group(1) if m else stem) + ext
+    for w in (f"{core}.supplemental-metadata{counter}.json", f"{core}{counter}.json",
+              f"{base}.supplemental-metadata.json", f"{base}.json"):
+        if w.lower() in sibs_lower:
+            return sibs_lower[w.lower()]
+    return None
+
+
+def claim_cross_part_takeouts(ctx):
+    """A photo's .json is often in the sibling Takeout part (another `Takeout *`
+    zip extracted next to this one): match atoms that found no json in their own
+    folder against the exact own-name jsons of folders with the same album key
+    ((export root, path below `Takeout*`)). Two passes over the whole key group:
+    attach only when the atom has exactly one candidate AND that json has exactly
+    one claimant (in-folder claims count too); otherwise nothing is attached and
+    the atom is counted as ambiguous. Jsons already ambiguous in their own folder
+    never travel. Returns (matched, ambiguous)."""
+    by_key = defaultdict(list)
+    for d, c in ctx.items():
+        if c["key"] is not None:
+            by_key[c["key"]].append(d)
+    sibmaps = {}  # sibling jsons, built once per folder, minus own ambiguous ones
+    for d, c in ctx.items():
+        if c["key"] is None:
+            continue
+        sibmaps[d] = {nfc(n).lower(): n for n in c["side"]
+                      if n.lower().endswith(".json") and n not in c["amb"]}
+    by_atom = defaultdict(list)  # (dir, path) -> [(sibling dir, json)]
+    by_json = defaultdict(list)  # (sibling dir, json) -> [(dir, path)]
+    for d, c in ctx.items():
+        if c["key"] is None:
+            continue
+        for a in c["atoms"]:
+            if a["takeout_name"]:
+                continue
+            got = set()
+            for od in by_key[c["key"]]:
+                if od == d:
+                    continue
+                sm = sibmaps.get(od)
+                if not sm:
+                    continue
+                tj = takeout_json_exact(a["path"], sm)
+                if not tj and has_nsfw_marker(os.path.basename(a["path"])):
+                    tj = takeout_json_exact(os.path.join(
+                        os.path.dirname(a["path"]),
+                        strip_nsfw_marker(os.path.basename(a["path"]))), sm)
+                if tj:
+                    got.add((od, tj))
+            for od, tj in got:
+                by_atom[(d, a["path"])].append((od, tj))
+                by_json[(od, tj)].append((d, a["path"]))
+    for od, c in ctx.items():  # in-folder claims also own the json: they block rivals
+        for a in c["atoms"]:
+            if a["takeout_name"]:
+                by_json[(od, a["takeout_name"])].append((od, a["path"]))
+    matched, ambiguous = 0, 0
+    for (d, p), lst in sorted(by_atom.items()):
+        if len(lst) == 1 and len(by_json[lst[0]]) == 1:
+            od, tj = lst[0]
+            a = next(x for x in ctx[d]["atoms"] if x["path"] == p)
+            a["takeout_name"], a["takeout_dir"] = tj, od
+            ctx[od]["used_json"].add(tj)
+            matched += 1
+        else:
+            ambiguous += 1
+    return matched, ambiguous
+
+
+def merge_cross_part_units(units, atoms_by_path, dir_key):
+    """Join units split across sibling Takeout parts by album-relative path.
+    A still in one part and its Live partner / `-edited` copy in another part
+    share the stem and the `<service>/<album>/` path below `Takeout*`: they are
+    one capture. The unit date always stays the original's: edited copies only
+    join, they never date (grouping.md E4). Returns (live_joins, edited_joins)."""
+    live_joins, edited_joins = 0, 0
+    single = [u for u in units if len(u["members"]) == 1 and not u["edited"]]
+    by_key_stem = defaultdict(list)
+    for u in single:
+        k = dir_key.get(u["dir"])
+        if k is None:
+            continue
+        a = atoms_by_path[u["members"][0]]
+        if not a["edited"]:
+            by_key_stem[(k, a["stem"])].append(u)
+    gone = set()
+    for (k, stem), us in sorted(by_key_stem.items(), key=lambda kv: kv[0]):
+        stills = [u for u in us if not atoms_by_path[u["members"][0]]["video"]]
+        videos = [u for u in us if atoms_by_path[u["members"][0]]["video"]]
+        if len(stills) != 1 or len(videos) != 1:
+            continue
+        su, vu = stills[0], videos[0]
+        if id(vu) in gone or vu["dir"] == su["dir"]:
+            continue
+        sa = atoms_by_path[su["members"][0]]
+        va = atoms_by_path[vu["members"][0]]
+        if sa["ext"] not in LIVE_STILL or sa["ext"] in RAW_EXT \
+                or va["ext"] not in LIVE_VIDEO:
+            continue
+        if sa["cid"] is None and va["cid"] is None:
+            if not (va["dur"] is not None and va["dur"] <= MOTION_MAX_S
+                    and not times_contradict(sa, va, LIVE_TOL, tz_ok=True)):
+                continue
+        elif not (sa["cid"] and sa["cid"] == va["cid"]
+                  and not live_contradict(sa, va)):
+            continue
+        tk = dict(su["takeouts"])
+        tk.update(vu["takeouts"])
+        members = sorted(su["members"] + vu["members"],
+                         key=lambda p: main_order(atoms_by_path[p]))
+        main = members[0]
+        su.update({"members": members, "main": main,
+                   "sidecars": su["sidecars"] + vu["sidecars"],
+                   "owner": {**su["owner"], **vu["owner"]}, "takeouts": tk,
+                   "takeout": tk.get(main) or next((tk[p] for p in members
+                                                    if p in tk), None)})
+        gone.add(id(vu))
+        live_joins += 1
+    units[:] = [u for u in units if id(u) not in gone]
+    # edited copies whose original stands in a sibling part: same E4 time rule
+    # as same-folder copies (Apple renders: no contradiction; other copies: an
+    # agreeing own time), joined with the original - never the other way round.
+    targets = defaultdict(list)
+    for u in units:
+        k = dir_key.get(u["dir"])
+        if k is None:
+            continue
+        for p in u["members"]:
+            a = atoms_by_path[p]
+            if not a["edited"]:
+                targets[(k, a["stem"], a["video"])].append(u)
+    for u in list(units):
+        if len(u["members"]) != 1 or u["edited"]:
+            continue
+        e = u["members"][0]
+        ea = atoms_by_path[e]
+        if not ea["edited"]:
+            continue
+        core, how = ea["edited"]
+        k = dir_key.get(u["dir"])
+        cands = [t for t in targets.get((k, core, ea["video"]), [])
+                 if t is not u and t["dir"] != u["dir"]]
+        cands = [t for t in cands
+                 if sum(1 for p in t["members"] if atoms_by_path[p]["stem"] == core
+                        and not atoms_by_path[p]["edited"]) == 1]
+        if len(cands) != 1:
+            continue
+        t = cands[0]
+        oa = next(atoms_by_path[p] for p in t["members"]
+                  if atoms_by_path[p]["stem"] == core and not atoms_by_path[p]["edited"])
+        ok = not times_contradict(ea, oa, EDIT_TOL) if how == "apple" else times_agree(ea, oa, EDIT_TOL)
+        if not ok:
+            continue
+        t["edited"] = sorted(t["edited"] + [e])
+        t["sidecars"] += u["sidecars"]
+        t["owner"].update(u["owner"])
+        if ea["takeout_name"]:
+            t["takeouts"][e] = os.path.join(ea.get("takeout_dir") or u["dir"],
+                                            ea["takeout_name"])
+        units.remove(u)
+        edited_joins += 1
+    return live_joins, edited_joins
+
+
+def build_units(dirs, meta, tz, no_read=frozenset(), roots=None):
+    """Units of one capture each (see references/grouping.md).
+    Returns (units, others, stats) with sibling-part match counts.
+    `no_read`: absolute paths whose content must not be touched (cloud placeholders,
+    fresh files) - their Takeout times are skipped (None), so they group with empty
+    evidence and the caller holds the whole unit back (P1). Empty by default.
+    `roots`: scan roots for the album key (export root, path below `Takeout*`);
+    sibling Takeout parts match only below the same export root. None disables
+    cross-part matching (shared use by media-sensitive)."""
+    units, others = [], []
+    ctx, atoms_by_path = {}, {}
+    roots = [os.path.abspath(r) for r in (roots or [])]
+    for d, info in dirs.items():
+        side = info["side"]
+        atoms = []
+        for r, p in info["media"]:
+            m = meta.get(os.path.abspath(p), {})
+            cid = tag(m, "ContentIdentifier", "MediaGroupUUID")
+            atoms.append({"path": p, "root": r, "stem": base_stem(p), "ext": _ext(p),
+                          "video": _ext(p) in VIDEO_EXT, "cid": str(cid) if cid else None,
+                          "dur": video_duration_s(m),
+                          "edited": edited_of(p), "takeout_name": None, "takeout_dir": d,
+                          "sidecars": []})
+            atoms_by_path[p] = atoms[-1]
+        amb_json = claim_takeout_jsons(atoms, list(side))
+        ctx[d] = {"side": side, "atoms": atoms, "amb": amb_json, "key": album_key(d, roots),
+                  "used_json": {a["takeout_name"] for a in atoms if a["takeout_name"]}}
+    xjson, xamb = claim_cross_part_takeouts(ctx)
+    for d, c in ctx.items():
+        # Takeout times are grouping evidence: read them after every claim,
+        # including matches from the sibling part.
+        for a in c["atoms"]:
+            tj = os.path.join(a["takeout_dir"], a["takeout_name"]) \
+                if a["takeout_name"] else None
+            tko = read_takeout_time(tj) \
+                if tj and os.path.abspath(tj) not in no_read else None
+            a["t"] = evidence_times(a["path"], meta, tko, tz)
+    for d, c in ctx.items():
+        side, atoms, amb_json = c["side"], c["atoms"], c["amb"]
+        # 1. originals pair among themselves (edited variants kept apart)
+        dir_units = [{"atoms": c, "edited": []} for c in pair_atoms([a for a in atoms if not a["edited"]])]
+        # 2. an edited variant joins the ONE unit holding its original (E3 Apple, E4 copies)
+        idx = defaultdict(list)
+        for u in dir_units:
+            for a in u["atoms"]:
+                idx[(a["stem"], a["video"])].append((u, a))
+        leftover = []
+        for e in sorted((a for a in atoms if a["edited"]), key=lambda a: a["path"]):
+            core, how = e["edited"]
+            if how == "apple":  # renders often lose EXIF: unknown time is fine, a different one is not
+                ok = [u for u, a in idx[(core, e["video"])] if not times_contradict(e, a, EDIT_TOL)]
+            else:  # Takeout/editor copies may be re-uploads: require an agreeing own time
+                ok = [u for u, a in idx[(core, e["video"])] if times_agree(e, a, EDIT_TOL)]
+            us = {id(u): u for u in ok}
+            if len(us) == 1:
+                next(iter(us.values()))["edited"].append(e)
+            else:
+                leftover.append(e)
+        # 3. edited files without a unique original stand alone (still paired by E1/E2).
+        # Placeholders pair separately in 3b (they were never read: no evidence times).
+        ph_left = [e for e in leftover if os.path.abspath(e["path"]) in no_read]
+        leftover = [e for e in leftover if os.path.abspath(e["path"]) not in no_read]
+        dir_units += [{"atoms": c, "edited": []} for c in pair_atoms(leftover)]
+        if no_read:
+            # 3b. placeholders were never read: attach each lone placeholder atom to
+            # the one same-stem unit in its folder (ambiguous ones stand alone).
+            full = [u for u in dir_units if not (len(u["atoms"]) == 1 and not u["edited"]
+                                                 and os.path.abspath(u["atoms"][0]["path"]) in no_read)]
+            orphans = ([u for u in dir_units if len(u["atoms"]) == 1 and not u["edited"]
+                       and os.path.abspath(u["atoms"][0]["path"]) in no_read]
+                       + [{"atoms": [e], "edited": []} for e in ph_left])
+            by_stem = defaultdict(list)
+            for u in full:
+                for x in u["atoms"] + u["edited"]:
+                    by_stem[x["stem"]].append(u)
+            for u in orphans:
+                x = u["atoms"][0]
+                hosts = {id(h): h for h in by_stem.get(x["stem"], [])}
+                if len(hosts) == 1:
+                    host = next(iter(hosts.values()))
+                    (host["edited"] if x["edited"] else host["atoms"]).append(x)
+                else:
+                    full.append(u)
+            dir_units = full
+        unit_of = {}
+        for u in dir_units:
+            for a in u["atoms"] + u["edited"]:
+                unit_of[a["path"]] = id(u)
+        # 4. XMP/AAE sidecars: their own file, or the single unit / still they can belong to
+        used = set(c["used_json"]) | set(amb_json)
+        for name in sorted(side):
+            if name in used or _ext(name) == "json":
+                continue
+            cl = sidecar_claimants(name, atoms)
+            if not cl:
+                continue
+            owner = None
+            if len({unit_of[a["path"]] for a in cl}) == 1:
+                owner = sorted(cl, key=lambda a: (bool(a["edited"]),) + main_order(a))[0]
+            else:
+                stills = [a for a in cl if not a["video"]]
+                owner = stills[0] if len(stills) == 1 else None
+            used.add(name)
+            if owner is None:
+                others.append((side[name][0], side[name][1],
+                               "ambiguous sidecar: its name matches several separate captures "
+                               "(references/grouping.md) - attach it by hand"))
+            else:
+                owner["sidecars"].append(side[name][1])
+        for name in amb_json:
+            others.append((side[name][0], side[name][1],
+                           "ambiguous Takeout json: several files claim it - attach it by hand"))
+        for name, (r, p) in side.items():
+            if name not in used:
+                if nfc(name).lower() in ALBUM_METADATA_NAMES:
+                    others.append((r, p, "takeout album metadata (describes the album, "
+                                        "not a media file - no date is read from it)"))
+                else:
+                    others.append((r, p, "orphan sidecar"))
+        for u in dir_units:
+            members, edited = u["atoms"], sorted(u["edited"], key=lambda a: a["path"])
+            main = members[0]
+            alls = members + edited
+            tk = {a["path"]: os.path.join(a["takeout_dir"], a["takeout_name"])
+                  for a in alls if a["takeout_name"]}
+            units.append({
+                "dir": d, "root": main["root"], "main": main["path"],
+                "members": [a["path"] for a in members], "edited": [a["path"] for a in edited],
+                "sidecars": [s for a in alls for s in a["sidecars"]],
+                "owner": {s: a["path"] for a in alls for s in a["sidecars"]},
+                "takeouts": tk,
+                # unit date: the main file's own json; a partner's only after it proved the capture
+                "takeout": tk.get(main["path"]) or next((tk[a["path"]] for a in members
+                                                         if a["path"] in tk), None)})
+    dir_key = {d: c["key"] for d, c in ctx.items()}
+    xlive, xedit = merge_cross_part_units(units, atoms_by_path, dir_key)
+    return units, others, {"xjson": xjson, "xlive": xlive, "xedit": xedit, "xamb": xamb}
+
+
+def unit_files(g):
+    return g["members"] + g["edited"] + g["sidecars"] + list(g["takeouts"].values())
 # --------------------------------------------------------------------- cloud / freshness
 SF_DATALESS = 0x40000000  # macOS: iCloud Drive / File Provider placeholder not downloaded
 
@@ -938,6 +2120,8 @@ class SharedCache:
         """Store `value` against `st0`, but only when a fresh stat still matches
         it (size, mtime_ns, ctime_ns, ino, dev): a file that changed while it
         was being hashed/read is never cached (TOCTOU). Returns True if stored."""
+        if self.db is None:
+            return False
         real = os.path.realpath(path)
         try:
             if time.time() - st0.st_mtime < RACY_WINDOW_S:
@@ -1002,6 +2186,8 @@ class SharedCache:
         and entries whose file is gone (the missing-path sweep is limited to
         `roots` when given, so a temporarily unmounted library is never wiped).
         Runs once per scan; returns the number of rows deleted."""
+        if self.db is None:
+            return 0
         with self.lock:
             if self.db is None:
                 return 0
@@ -1126,3 +2312,90 @@ def exiftool_json_cached(cache, paths, versions=None, extra=None, min_age_s=0):
             for a in by_real[real]:
                 out[a] = dict(row)
     return out
+
+
+# ------------------------------------------------------- --exclude-list (G5)
+# Shared `--exclude-list FILE` for every scan (organize, dedup, sensitive,
+# convert): one path per line. Files media-repair flagged `repair-first` can be
+# listed here so sibling scans skip them instead of planning work on broken
+# input. Skipped files are reported with EXCLUDE_LIST_REASON.
+EXCLUDE_LIST_REASON = "excluded by --exclude-list (repair-first: fix with media-repair first)"
+
+
+def _exclude_keys(path):
+    """Every match key for one filesystem path: NFC abspath + realpath, each
+    also in casefolded form. os.path.normcase is a no-op on macOS, so compare
+    case-insensitively everywhere instead: fail-closed for an exclusion list
+    (a case variant still refers to plausibly the same file)."""
+    ap = nfc(os.path.abspath(path))
+    try:
+        rp = nfc(os.path.realpath(path))
+    except OSError:
+        rp = ap
+    return {ap, ap.casefold(), rp, rp.casefold()}
+
+
+def _split_exclude_rows(path):
+    """Raw entries of an exclude-list file: one path per line (`#` comments and
+    blank lines ignored), or a CSV with a `path` column - that is
+    media-consolidate's repair-list.csv, usable here directly. Only the first
+    non-blank, non-comment line decides: when it parses as a header naming a
+    `path` column, that column is read; otherwise every line is a path."""
+    with open(os.path.abspath(path), encoding="utf-8") as fh:
+        rows = [ln.strip() for ln in fh]
+    rows = [r for r in rows if r and not r.startswith("#")]
+    if not rows:
+        return []
+    cols = next(csv.reader([rows[0]]))
+    idx = next((i for i, c in enumerate(cols) if c.strip().casefold() == "path"), None)
+    if idx is None:
+        return rows
+    out = []
+    for row in csv.reader(rows[1:]):
+        if len(row) > idx and row[idx].strip():
+            out.append(row[idx].strip())
+    return out
+
+
+def _expand_exclude_entry(line, base):
+    line = os.path.expanduser(line)
+    if not os.path.isabs(line):
+        line = os.path.join(base, line)
+    return _exclude_keys(os.path.normpath(line))
+
+
+def load_exclude_list(path):
+    """Read an exclude-list file, return a set of normalized match keys.
+
+    Blank lines and `#` comments are skipped. `~` is expanded. Relative entries
+    resolve against the list file's own directory (absolute paths recommended).
+    A CSV with a `path` column (media-consolidate's repair-list.csv) is
+    accepted directly. Both sides (list entries and walked paths) are matched
+    NFC-normalized and case-insensitively (see _exclude_keys), so an NFC entry
+    matches an NFD file on disk and vice versa.
+    Raises FileNotFoundError when the list file does not exist.
+    """
+    base = os.path.dirname(os.path.abspath(path))
+    out = set()
+    for line in _split_exclude_rows(path):
+        out.update(_expand_exclude_entry(line, base))
+    return out
+
+
+def is_excluded(path, exclude_set):
+    """True when `path` is listed in a set from load_exclude_list()."""
+    if not exclude_set:
+        return False
+    return bool(_exclude_keys(os.path.normpath(path)) & exclude_set)
+
+
+def find_unmatched_excludes(path, scanned_paths):
+    """Raw list entries matching none of scanned_paths (NFC + case-insensitive
+    on both sides). A list that matches nothing is never silently ignored: the
+    scans report the count in summary.txt and as `exclude_list_unmatched`."""
+    scanned_keys = set()
+    for p in scanned_paths:
+        scanned_keys.update(_exclude_keys(os.path.normpath(p)))
+    base = os.path.dirname(os.path.abspath(path))
+    return [line for line in _split_exclude_rows(path)
+            if not (_expand_exclude_entry(line, base) & scanned_keys)]

@@ -83,6 +83,25 @@ def make_thumb(src_png, out_jpg, blur=True, size=256, sigma=10):
     return p.returncode == 0 and os.path.isfile(out_jpg)
 
 
+def export_review_frame(src, t, is_video, dst_jpg, size=384):
+    """Export one UNBLURRED low-res frame for the opt-in agent tie-break (S06).
+
+    Longest side is scaled to `size` px, aspect kept. The caller must have the
+    user's per-run consent naming the remote provider; the export folder is
+    private and must be deleted after the verdicts are merged. Returns True on
+    success. Never reads Live Photo/HEIC units (the caller excludes them first).
+    """
+    vf = ("scale=w='min(iw,%d)':h='min(ih,%d)':force_original_aspect_ratio=decrease:"
+          "force_divisible_by=2" % (size, size))
+    if is_video:
+        cmd = FF + ["-ss", "%.3f" % float(t or 0.0), "-i", src,
+               "-frames:v", "1", "-an", "-vf", vf, "-q:v", "4", dst_jpg]
+    else:
+        cmd = FF + ["-i", src, "-frames:v", "1", "-an", "-vf", vf, "-q:v", "4", dst_jpg]
+    p = run(cmd, 300)
+    return p.returncode == 0 and os.path.isfile(dst_jpg) and os.path.getsize(dst_jpg) > 0
+
+
 def raw_rgb(png, width, height, pad_square=False):
     """Decode a PNG to raw rgb24 bytes at width x height. pad_square pads right/bottom with black
     to a square first (NudeNet reference behaviour) so the aspect ratio is kept."""

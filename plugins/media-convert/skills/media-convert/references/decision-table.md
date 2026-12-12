@@ -8,6 +8,7 @@ First match wins, top to bottom. Source of truth: plugins/media-convert/SPEC.md 
 | N2 | never | under a `--reference` folder |
 | N3 | never | cloud placeholder / size 0, or modified less than `--min-age` ago |
 | N4 | never | `ContentIdentifier` and (still with same stem or same identifier, or duration <= 4 s, or `mebx` track) |
+| N4b | never | no `ContentIdentifier`, but duration <= 4.5 s and a same-stem still (jpg/jpeg/jpe/heic/heif; `(n)`, ` (n)`, `Copy of ` markers must match), or a motion-photo marker (Google `MotionPhoto`/`MicroVideo` XMP, Samsung `EmbeddedVideoType`/`EmbeddedVideoFile`/`MotionPhoto_Data`, Takeout JSON key). Reason: "probable Live/motion photo without ContentIdentifier" |
 | N5 | never | Dolby Vision configuration record |
 | N6 | never | `view_ids_available` (non-empty), Stereo 3D side data, or a `vexu` tag (best effort, unverified on real files) |
 | N7 | never | avg frame rate > 61 |

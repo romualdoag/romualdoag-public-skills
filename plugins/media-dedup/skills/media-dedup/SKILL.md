@@ -151,3 +151,14 @@ the next skill at the kept files, not at `_duplicados/`.
 Read-only scan; dry run by default; whole-group refusal on any stale file (size, mtime,
 SHA-256); atomic no-overwrite moves verified by hash; rollback on failure; journal + undo;
 reference folders and `*.photoslibrary` never touched; no network, no hooks, no MCP.
+
+## Known limits
+
+- Edits at or below the HEIC/JPEG conversion noise floor (+3 % brightness, +8 %
+  contrast, 2 % crop, tiny local patches) can pass as `same`; separating them reliably
+  would also split true duplicates. Full table in [references/thresholds.md](references/thresholds.md).
+- The video pixel check samples checkpoints up to 5 s apart: an edit falling entirely
+  between two checkpoints is not seen by the pixel check (decoded-audio comparison is
+  the backstop).
+- Faint-text template documents are a pinned `KNOWN_RISK` in the test suite: the
+  tolerance is deliberately not lowered, because it would split true duplicates.

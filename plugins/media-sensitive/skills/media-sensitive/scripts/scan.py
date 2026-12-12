@@ -7,7 +7,17 @@ Usage:
   --out DIR            where plan.json, report.csv, report.html, summary.txt, review.csv and thumbs/
                        are written (must be OUTSIDE every scanned root; nothing is ever written
                        inside the roots)
-  --min-age MIN        skip files (and their whole group) modified in the last MIN minutes (default 10)
+  --min-age MIN    skip files (and their whole group) modified in the last MIN minutes (default 10)
+  --cache FILE     the shared content cache (default: the shared cache under the user cache
+                   dir, medialib.default_cache_path(); pass "" to disable). File hashes are
+                   reused across scans - a second scan of an unchanged library re-hashes 0 files.
+  --exclude-list FILE  hold back the listed files' WHOLE capture units (one path per
+                       line, `#` comments allowed; a CSV with a `path` column, e.g.
+                       consolidate's repair-list.csv, is accepted directly; matching is
+                       NFC + case-insensitive) - e.g. repair-first files from
+                       media-repair; reported as skipped with the reason. Runs AFTER
+                       the Live/HEIC exclusion, so a listed still never leaks its
+                       motion part into the models.
   --sensitive-at X     detector score needed for `sensitive` (default 0.60; lower = stricter)
   --review-at X        detector score needed for `review` (default 0.35)
   --no-second-opinion  run the detector alone: NOTHING can then be `sensitive`, only `review`
@@ -17,6 +27,23 @@ Usage:
   --scene-threshold X  ffmpeg scene-change threshold (default 0.3)
   --tz ZONE            time zone for UTC-based date sources (default: local; e.g. America/Sao_Paulo)
   --mock FILE          classifier scores from a JSON file (tests only; see classify.py)
+  --export-review DIR  OPT-IN agent tie-break export (S06, off by default): writes size px
+                       UNBLURRED hit frames + review_queue.json for `review` units where the
+                       two local models genuinely disagree (one says review, the other says
+                       safe; units both models find suggestive stay local). Requires
+                       --tie-break-provider. Needs the local second opinion (with
+                       --no-second-opinion nothing can disagree, so the queue is empty).
+                       review_queue.json carries only unit ids + frame images/instants; the
+                       local file paths live in review_sources.json (same folder, never send
+                       it anywhere). The export folder is private: delete it after merging
+                       the verdicts. DIR must be outside every scanned root, outside --out
+                       and outside any *.photoslibrary; no scanned root may sit inside DIR
+                       either.
+  --tie-break-provider NAME  remote vision provider that will see the exported frames
+                       (e.g. the host agent model). Named in the per-run consent text.
+                       Blank/whitespace-only names are refused.
+  --review-size N      longest side of exported tie-break frames (default 384, 16..1024;
+                       smaller sources are never upscaled, output sides stay even)
 
 Interpreter: onnxruntime has no wheel for the newest Python versions, so the scan re-runs itself with
 $MEDIA_SENSITIVE_PYTHON if set, else with the skill venv created by the doctor
@@ -42,6 +69,7 @@ from collections import defaultdict
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import classify  # noqa: E402
+import exclusion  # noqa: E402
 import frames as fr  # noqa: E402
 import medialib as ml  # noqa: E402
 import tiers  # noqa: E402
@@ -57,13 +85,8 @@ def ext_of(p):
 
 
 def is_placeholder(path):
-    try:
-        st = os.stat(path)
-    except OSError:
-        return False
-    if getattr(st, "st_flags", 0) & SF_DATALESS:
-        return True
-    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0
+    # shared helper (X03): macOS dataless flag or a sparse cloud stub.
+    return ml.is_placeholder(path)
 
 
 def in_photoslibrary(path):
@@ -95,14 +118,20 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def file_rec(path, root, role):
+def file_rec(path, root, role, cache=None, min_age_s=0):
     st = os.stat(path)
+    h = ml.sha256_cached(cache, path, min_age_s=min_age_s) if cache is not None else sha256_of(path)
     return {"path": path, "rel": os.path.relpath(path, root), "role": role,
-            "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha256_of(path)}
+            "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": h}
 
 
-def build_groups(files):
-    """Group by directory + stem: Live Photo still+video, RAW+JPEG and sidecars travel together."""
+def stem_groups(files):
+    """Group by directory + stem: used ONLY for the S09 exclusion (fail-closed).
+
+    Any file carrying a Live Photo ContentIdentifier excludes its whole
+    folder+stem unit (still AND motion file plus sidecars): a same-stem still
+    whose own metadata carries no ID is still never analysed. The scan itself
+    groups by capture instead (shared builder, one unit = one capture)."""
     by_dir = defaultdict(list)
     for root, p in files:
         by_dir[os.path.dirname(p)].append((root, p))
@@ -134,47 +163,48 @@ def build_groups(files):
     return groups
 
 
-def link_live_photos(groups):
-    """Merge a still and a video that share an Apple ContentIdentifier but have different names.
-    Only directories holding both image-only and video-only groups are inspected with exiftool."""
-    by_dir = defaultdict(list)
-    for g in groups:
-        by_dir[g["dir"]].append(g)
-    merged = set()
-    for d, gs in by_dir.items():
-        imgs = [g for g in gs if all(ext_of(p) not in ml.VIDEO_EXT for p in g["members"])]
-        vids = [g for g in gs if all(ext_of(p) in ml.VIDEO_EXT for p in g["members"])]
-        if not imgs or not vids:
+def find_excluded(files):
+    """Return ([{path, rel, reason, detail}], unreadable paths). Reads metadata/headers only."""
+    roots = {p: r for r, p in files}
+    media = [p for _, p in files if ext_of(p) in ml.MEDIA_EXT and not is_placeholder(p)]
+    meta = ml.exiftool_json(media, extra=["-FileType", "-MIMEType", "-ContentIdentifier", "-MediaGroupUUID"]) \
+        if media else {}
+    why, unreadable = {}, set()
+    for p in media:
+        m = meta.get(os.path.abspath(p))
+        h = exclusion.heic_reason(p, m)
+        if h:
+            why[p] = h
+        elif m is None:
+            unreadable.add(p)
+        elif exclusion.content_id(m):
+            why[p] = "Live Photo (Apple ContentIdentifier %s)" % exclusion.content_id(m)
+    # a unit (same directory + stem: JPG+MOV, HEIC+MOV, sidecars) is excluded as a whole
+    for g in stem_groups(files):
+        hit = [m for m in g["members"] if m in why]
+        if not hit:
+            if any(m in unreadable for m in g["members"]):
+                unreadable.update(g["members"])  # cannot rule out a Live pair: the whole unit waits
             continue
-        meta = ml.exiftool_json([p for g in imgs + vids for p in g["members"]],
-                                extra=["-ContentIdentifier", "-MediaGroupUUID"])
-        by_cid = defaultdict(list)
-        for g in imgs + vids:
-            for p in g["members"]:
-                cid = ml.tag(meta.get(p, {}), "ContentIdentifier", "MediaGroupUUID")
-                if cid:
-                    by_cid[str(cid)].append(g)
-        for cid, cg in by_cid.items():
-            uniq = list({id(x): x for x in cg}.values())
-            if len(uniq) < 2:
-                continue
-            head = sorted(uniq, key=lambda g: ext_of(g["members"][0]) in ml.VIDEO_EXT)[0]
-            for g in uniq:
-                if g is not head and id(g) not in merged and id(head) not in merged:
-                    head["members"] += g["members"]
-                    head["sidecars"] += g["sidecars"]
-                    merged.add(id(g))
-    return [g for g in groups if id(g) not in merged]
+        for m in g["members"] + g["sidecars"]:
+            if m not in why:
+                why[m] = "unit member of an excluded file (%s)" % os.path.basename(hit[0])
+        unreadable -= set(g["members"])
+    out = [{"path": p, "rel": os.path.relpath(p, roots[p]), "reason": exclusion.REASON, "detail": d}
+           for p, d in sorted(why.items())]
+    return out, unreadable
 
 
 def resolve_capture(g, meta, tz):
     """Capture date of one unit via medialib.resolve_date (same priority as media-organize:
     XMP sidecar > Takeout JSON > EXIF > QuickTime keys > ... > filename). Only a result whose
     status is `ok` is recorded; suspicious, low-confidence or missing dates stay null (never invented).
-    Returns (iso local datetime or None, source or None)."""
+    The unit comes from the shared capture builder: sidecars are already assigned to the
+    capture they describe, and `takeout` is the main file's own json (a partner's only after
+    it proved the same capture). Returns (iso local datetime or None, source or None)."""
     main = g["members"][0]
     xmp = next((s for s in g["sidecars"] if s.lower().endswith(".xmp")), None)
-    tj = next((s for s in g["sidecars"] if s.lower().endswith(".json")), None)
+    tj = g.get("takeout")
     tko = ml.read_takeout_time(tj) if tj else None
     info = ml.resolve_date(main, meta.get(os.path.abspath(main), {}),
                            meta.get(os.path.abspath(xmp), {}) if xmp else {}, tko, tz)
@@ -271,14 +301,187 @@ def evidence_label(unit):
     return "second opinion only" if unit["tier"] != "safe" else "-"
 
 
-def write_outputs(out, units, skipped, settings, a):
+TIE_BREAK_SCHEMA = 2
+TIE_BREAK_CONSENT = (
+    "OPT-IN agent tie-break export (S06): only the low-res UNBLURRED frame images "
+    "(frames/*.jpg), their unit ids and per-frame instants leave this machine and "
+    "will be seen by the remote provider named below. Everything else - original "
+    "file paths and names, capture dates, reasons and scores - stays in "
+    "review_sources.json on this machine and must never be pasted to the provider: "
+    "send only the contents of frames/. Keep the export folder private and "
+    "delete it after merging the verdicts. If you suspect sexual content involving a child: "
+    "STOP - do not export, copy, share or keep investigating; report to your local authorities. "
+    "The agent never calls any API; only the host agent, with your per-run consent, may show "
+    "these frames to the named provider. Verdicts only suggest - the user decides."
+)
+
+
+def _det_says_review(f, th):
+    return (f.get("det_core") or 0.0) >= th["rev_det"] or \
+        (f.get("det_body") or 0.0) >= th["rev_body"]
+
+
+def _sec_says_review(f, th):
+    s = f.get("second")
+    return s is not None and s >= th["rev_second"]
+
+
+def frame_disagree(f, th):
+    """One uncertain frame where the two local models genuinely disagree.
+
+    `review` alone is not disagreement: a frame both models find suggestive
+    (a high detector score together with a high second score that still lands
+    under the `sensitive` bar) is agreement, even though its tier is `review`.
+    Disagreement needs two opinions pointing different ways - the detector at
+    or above its review bar while the second opinion stays below its own bar,
+    or vice versa (each model is judged by its own bar: 0.35 vs 0.70 by
+    default). A frame with no second score cannot disagree - only one opinion
+    exists - and neither can a frame the tier rules don't call `review`.
+    """
+    if f.get("second") is None:
+        return False
+    if tiers.frame_tier(f, th) != "review":
+        return False
+    return _det_says_review(f, th) != _sec_says_review(f, th)
+
+
+def is_disagree_unit(unit, th, second_on=True):
+    """A `review` unit with at least one genuinely disagreeing frame (see
+    `frame_disagree`): one model finds it suggestive, the other does not.
+
+    Disagreement needs two opinions: with `--no-second-opinion` (or a mock
+    without second scores) only the detector ran, so nothing counts as
+    disagreeing and the unit stays local.
+    """
+    if not second_on:
+        return False
+    if unit.get("tier") != "review" or not unit.get("frames"):
+        return False
+    return any(frame_disagree(f, th) for f in unit["frames"])
+
+
+def _inside(root, path):
+    """True when path equals root or lives under it.
+
+    Case-insensitive on purpose: on case-insensitive filesystems (macOS,
+    exFAT/NTFS mounts) `Export` and `export` are the same folder, so an
+    exact-case guard could let the export land inside a scanned root.
+    `root == "/"` matches every absolute path (everything is inside `/`).
+    """
+    r, p = root.casefold(), path.casefold()
+    if p == r:
+        return True
+    return p.startswith(r if r.endswith(os.sep) else r + os.sep)
+
+
+EXPORT_FRAME_RE = r"^[0-9a-f]{16}_[0-9]+\.jpg$"
+
+
+def _is_tool_frame(name):
+    return re.match(EXPORT_FRAME_RE, name.lower()) is not None
+
+
+def export_tie_break(units, th, export_dir, provider, size=384, second_on=True):
+    """Write `size` px hit frames + review_queue.json for disagreeing `review` units.
+
+    Only units the scan already analysed (never excluded Live/HEIC, never skipped)
+    are exported. `review_queue.json` carries only unit ids plus frame images and
+    instants - the minimum the host agent needs. The local file paths, capture
+    dates, reasons and scores go to `review_sources.json` in the same folder
+    (local only: never send that file anywhere). A `.tie-break-export` marker
+    identifies the folder as a tool export, so a later `--delete-export` can
+    refuse anything else. Re-exporting into the same directory clears stale tool
+    frames (files named `<unit-id>_<n>.jpg` only - anything else living in
+    `frames/` is left alone) and any stale `tie_break_suggestions.json` from an
+    earlier merge. Every hit candidate is tried until 3 frames per unit are
+    exported; frames that cannot be re-extracted are skipped, and a unit with no
+    exportable frame is left out of the queue (with a stderr warning). Without
+    the local second opinion (`second_on` false) no unit can disagree, so the
+    queue is empty.
+    """
+    os.makedirs(export_dir, exist_ok=True)
+    frames_dir = os.path.join(export_dir, "frames")
+    os.makedirs(frames_dir, exist_ok=True)
+    for n in sorted(os.listdir(frames_dir)):
+        if _is_tool_frame(n):
+            try:
+                os.remove(os.path.join(frames_dir, n))
+            except OSError:
+                pass
+    stale_sugg = os.path.join(export_dir, "tie_break_suggestions.json")
+    try:
+        if os.path.isfile(stale_sugg):
+            os.remove(stale_sugg)
+    except OSError:
+        pass
+    with open(os.path.join(export_dir, ".tie-break-export"), "w", encoding="utf-8") as fh:
+        json.dump({"tool": "media-sensitive-tie-break", "version": VERSION}, fh)
+        fh.write("\n")
+    queue, sources = [], []
+    for u in sorted(units, key=lambda u: u["files"][0]["path"]):
+        if not is_disagree_unit(u, th, second_on):
+            continue
+        by_base = {}
+        for f in u["files"]:
+            by_base.setdefault(os.path.basename(f["path"]), f["path"])
+        cands = sorted((f for f in u["frames"] if f["tier"] != "safe"),
+                       key=lambda f: (-tiers.RANK[f["tier"]], -(f["det_core"] or 0.0))) or \
+            sorted(u["frames"], key=lambda f: -(f["det_core"] or 0.0))
+        exported, full = [], []
+        for f in cands:
+            if len(exported) >= 3:
+                break
+            src = by_base.get(f["file"])
+            if not src or not os.path.isfile(src):
+                continue
+            is_video = ext_of(src) in ml.VIDEO_EXT
+            dst = os.path.join(frames_dir, "%s_%d.jpg" % (u["id"], len(exported)))
+            try:
+                ok = fr.export_review_frame(src, f.get("t") or 0.0, is_video, dst, size)
+            except Exception:
+                ok = False
+            if ok:
+                exported.append({"image": "frames/%s" % os.path.basename(dst),
+                                 "t": f["t"]})
+                full.append({"image": "frames/%s" % os.path.basename(dst),
+                             "file": f["file"], "t": f["t"],
+                             "det_core": f["det_core"], "second": f["second"],
+                             "tier": f["tier"]})
+            elif os.path.exists(dst):
+                try:
+                    os.remove(dst)
+                except OSError:
+                    pass
+        if not exported:
+            sys.stderr.write("warning: tie-break export skipped unit %s: "
+                             "no frame could be re-extracted\n" % u["id"])
+            continue
+        queue.append({"id": u["id"], "frames": exported})
+        sources.append({"id": u["id"], "tier": u["tier"], "reason": u["reason"],
+                        "capture_date": u.get("capture_date"),
+                        "files": [f["path"] for f in u["files"]],
+                        "frames": full})
+    doc = {"schema": TIE_BREAK_SCHEMA, "tool": "media-sensitive-tie-break",
+           "version": VERSION, "provider": provider, "consent": TIE_BREAK_CONSENT,
+           "size": size, "units": queue}
+    with open(os.path.join(export_dir, "review_queue.json"), "w", encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=1, sort_keys=True, ensure_ascii=False)
+        fh.write("\n")
+    with open(os.path.join(export_dir, "review_sources.json"), "w", encoding="utf-8") as fh:
+        json.dump({"schema": 1, "tool": "media-sensitive-tie-break-sources",
+                   "units": sources}, fh, indent=1, sort_keys=True, ensure_ascii=False)
+        fh.write("\n")
+    return queue
+
+
+def write_outputs(out, units, skipped, excluded, settings, a):
     counts = defaultdict(int)
     for u in units:
         counts[u["tier"]] += 1
     plan = {"schema": 1, "tool": "media-sensitive", "version": VERSION, "settings": settings,
             "summary": {"units": len(units), "sensitive": counts["sensitive"], "review": counts["review"],
-                        "safe": counts["safe"], "skipped": len(skipped)},
-            "units": units, "skipped": skipped}
+                        "safe": counts["safe"], "skipped": len(skipped), "excluded": len(excluded)},
+            "units": units, "skipped": skipped, "excluded": excluded}
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as fh:
         json.dump(plan, fh, indent=1, sort_keys=True, ensure_ascii=False)
         fh.write("\n")
@@ -313,7 +516,11 @@ def write_outputs(out, units, skipped, settings, a):
              "  sensitive   : %d  (both models agree)" % counts["sensitive"],
              "  review      : %d  (one model, or uncertain, or not decodable)" % counts["review"],
              "  safe        : %d" % counts["safe"],
-             "skipped       : %d" % len(skipped), ""]
+             "skipped       : %d" % len(skipped),
+             "excluded      : %d  (%s: never analysed, never touched)" % (len(excluded), exclusion.REASON), ""]
+    if settings["exclude_list"] and settings["exclude_list_unmatched"]:
+        lines.append("WARNING: %d --exclude-list entrie(s) matched nothing "
+                     "(see plan.json exclude_list_unmatched)" % settings["exclude_list_unmatched"])
     for k in sorted({s["reason"] for s in skipped}):
         lines.append("  - %s: %d" % (k, sum(1 for s in skipped if s["reason"] == k)))
     if settings["second_opinion"] is False:
@@ -350,9 +557,11 @@ def write_outputs(out, units, skipped, settings, a):
            "padding:.6em;border:1px solid #ccc;border-radius:6px}.card.sensitive{border-color:#b00}"
            ".card.review{border-color:#c80}img{max-width:256px;max-height:256px}.nothumb{width:128px;"
            "color:#777}.warn{color:#b00;font-weight:bold}code{word-break:break-all}</style></head><body>"
-           "<h1>media-sensitive report</h1><p>%d sensitive, %d review, %d safe, %d skipped. "
+           "<h1>media-sensitive report</h1><p>%d sensitive, %d review, %d safe, %d skipped, "
+           "%d excluded (%s: not analysed, no preview). "
            "Previews are blurred. Screening aid only: expect mistakes.</p>%s%s</body></html>" % (
-               counts["sensitive"], counts["review"], counts["safe"], len(skipped), banner,
+               counts["sensitive"], counts["review"], counts["safe"], len(skipped), len(excluded),
+               esc(exclusion.REASON), banner,
                "\n".join(cards) or "<p>Nothing flagged.</p>"))
     with open(os.path.join(out, "report.html"), "w", encoding="utf-8") as fh:
         fh.write(doc)
@@ -396,6 +605,10 @@ def main(argv=None):
     ap.add_argument("roots", nargs="+")
     ap.add_argument("--out", required=True)
     ap.add_argument("--min-age", type=float, default=10.0)
+    ap.add_argument("--cache", default=ml.default_cache_path(),
+                    help="shared content cache (default: %(default)s; pass \"\" to disable)")
+    ap.add_argument("--exclude-list", default=None,
+                    help="skip files listed here (one path per line), e.g. repair-first files from media-repair")
     ap.add_argument("--sensitive-at", type=float)
     ap.add_argument("--review-at", type=float)
     ap.add_argument("--no-second-opinion", action="store_true")
@@ -405,6 +618,9 @@ def main(argv=None):
     ap.add_argument("--scene-threshold", type=float, default=0.3)
     ap.add_argument("--tz", default="local")
     ap.add_argument("--mock")
+    ap.add_argument("--export-review", default=None)
+    ap.add_argument("--tie-break-provider", default=None)
+    ap.add_argument("--review-size", type=int, default=384)
     a = ap.parse_args(argv)
     if not a.mock:
         _maybe_reexec(sys.argv[1:] if argv is None else argv)
@@ -417,8 +633,39 @@ def main(argv=None):
             sys.exit("refusing to scan inside a Photos library: %s (export the originals first)" % r)
     out = os.path.realpath(a.out)
     for r in roots:
-        if out == r or out.startswith(r + os.sep):
+        if _inside(r, out):
             sys.exit("--out must be OUTSIDE the scanned folders (nothing is written there): %s" % out)
+    provider = (a.tie_break_provider or "").strip()
+    if a.export_review is not None and not a.export_review.strip():
+        sys.exit("--export-review needs a directory (got an empty value)")
+    export_dir = os.path.realpath(a.export_review) if (a.export_review or "").strip() else None
+    if export_dir and not provider:
+        sys.exit("--export-review needs --tie-break-provider (name the remote provider in the per-run consent)")
+    if a.tie_break_provider and not export_dir:
+        sys.exit("--tie-break-provider needs --export-review (opt-in export directory)")
+    if export_dir:
+        for r in roots:
+            if _inside(r, export_dir):
+                sys.exit("--export-review must be OUTSIDE the scanned folders: %s" % export_dir)
+            if _inside(export_dir, r):
+                sys.exit("--export-review must not contain a scanned root: %s" % r)
+        if ml.photos_library_hit(export_dir):
+            sys.exit("refusing --export-review inside a Photos library (*.photoslibrary), "
+                     "which is managed by Photos.app and is never modified: %s" % export_dir)
+        if _inside(out, export_dir) or _inside(export_dir, out):
+            sys.exit("--export-review must not overlap --out (keep the private export "
+                     "separate from the report): %s" % export_dir)
+        if (a.review_size or 0) < 16 or (a.review_size or 0) > 1024:
+            sys.exit("--review-size must be 16..1024")
+        try:
+            frames_probe = os.path.join(export_dir, "frames")
+            os.makedirs(frames_probe, exist_ok=True)
+            probe = os.path.join(frames_probe, ".tie-break-write-test")
+            with open(probe, "w", encoding="utf-8") as fh:
+                fh.write("ok")
+            os.remove(probe)
+        except OSError as exc:
+            sys.exit("cannot use --export-review %s: %s" % (export_dir, exc))
 
     try:
         backend = classify.load_backend(a.mock, a.models_dir, second_opinion=not a.no_second_opinion)
@@ -440,37 +687,85 @@ def main(argv=None):
 
     skipped = []
     now = time.time()
+    cache = ml.SharedCache(a.cache) if a.cache else None
     files, placeholders, fresh = [], set(), set()
     for root, p in walk(roots, skipped):
         files.append((root, p))
+    # G5: files the user listed (e.g. repair-first from media-repair). Loaded
+    # here, applied per whole unit AFTER the S09 exclusion below: S09 runs on
+    # the full walk first, so a listed still never leaks its motion part into
+    # the models; a listed file then holds back its entire capture unit.
+    exclude_src = None
+    exclude_set = set()
+    if a.exclude_list:
+        exclude_src = os.path.abspath(a.exclude_list)
+        if not os.path.isfile(exclude_src):
+            sys.exit("--exclude-list not found: %s" % a.exclude_list)
+        exclude_set = ml.load_exclude_list(exclude_src)
+    walked_paths = [p for _, p in files]
+    # User rule: Live Photo units and HEIC/HEIF files are excluded BEFORE any decode, frame, thumbnail
+    # or model call (only metadata/headers are read).
+    try:
+        excluded, unreadable = find_excluded(files)
+    except RuntimeError as exc:
+        sys.stderr.write("Cannot scan: %s\nWithout exiftool the Live Photo/HEIC exclusion cannot be "
+                         "verified, so nothing was scanned.\n" % exc)
+        return 3
+    excl_paths = {e["path"] for e in excluded}
+    for p in sorted(unreadable):
+        skipped.append({"path": p, "reason": "metadata unreadable: Live Photo/HEIC exclusion cannot be verified"})
+    files = [(r, p) for r, p in files if p not in excl_paths and p not in unreadable]
     for root, p in files:
         if ext_of(p) in ml.MEDIA_EXT or ext_of(p) in ml.SIDECAR_EXT:
             if is_placeholder(p):
                 placeholders.add(p)
             elif a.min_age and now - os.stat(p).st_mtime < a.min_age * 60:
                 fresh.add(p)
-    groups = link_live_photos(build_groups(files))
+    groups = []
     units_in = []
-    for g in sorted(groups, key=lambda g: g["members"][0]):
-        allp = g["members"] + g["sidecars"]
-        if any(p in placeholders for p in allp):
-            for p in g["members"]:
-                skipped.append({"path": p, "reason": "cloud placeholder not downloaded (reading would trigger the download)"})
-            continue
-        if any(p in fresh for p in allp):
-            for p in g["members"]:
-                skipped.append({"path": p, "reason": "modified less than %g min ago (or part of a group that was)" % a.min_age})
-            continue
-        units_in.append(g)
-
     tz = ml.tzinfo(a.tz)
-    paths = [p for g in units_in for p in g["members"]] + \
-            [s for g in units_in for s in g["sidecars"] if s.lower().endswith(".xmp")]
+    dirs, _ = ml.collect(files)
+    # metadata first: capture units are formed from capture evidence (same rules as
+    # media-organize, references/grouping.md in that skill). exiftool_json runs with
+    # `-n`, so Duration arrives numeric; Takeout times come from the claimed sidecars.
+    # P1: placeholders and fresh files are NEVER read (a read would trigger the
+    # cloud download, or catch a half-written file). They still join their unit
+    # with empty metadata, and the whole unit waits below.
+    noread = {os.path.abspath(p) for p in placeholders | fresh}
+    paths = [p for info in dirs.values() for _, p in info["media"]
+             if os.path.abspath(p) not in noread] + \
+            [p for info in dirs.values() for _, p in info["side"].values()
+             if p.lower().endswith(".xmp") and os.path.abspath(p) not in noread]
     try:
         meta = ml.exiftool_json(paths)
     except RuntimeError as exc:
         sys.stderr.write("WARNING: %s - embedded dates unavailable; only filename dates are used.\n" % exc)
         meta = {}
+    raw_units, side_others, _ = ml.build_units(dirs, meta, tz, no_read=noread)
+    for g in sorted(raw_units, key=lambda g: g["main"]):
+        g = {"dir": g["dir"], "root": g["root"], "members": g["members"] + g["edited"],
+             "sidecars": g["sidecars"], "takeout": g["takeout"], "takeouts": g["takeouts"]}
+        groups.append(g)
+    for _, p, reason in side_others:
+        skipped.append({"path": p, "reason": reason})
+    for g in groups:
+        allp = g["members"] + g["sidecars"] + list(g["takeouts"].values())
+        # X03 whole-unit gate (shared helper): a young member or a cloud placeholder
+        # holds back the whole unit, so runs never split a capture in two.
+        reason = ml.unit_skip_reason(allp, now, a.min_age * 60)
+        if reason is not None:
+            for p in g["members"]:
+                skipped.append({"path": p, "reason": reason})
+            continue
+        if exclude_set and any(ml.is_excluded(p, exclude_set) for p in allp):
+            for p in g["members"] + g["sidecars"]:
+                skipped.append({"path": p, "reason": ml.EXCLUDE_LIST_REASON})
+            continue
+        units_in.append(g)  # (placeholder/fresh/exclude-list holdbacks `continue` above)
+
+    unmatched = ml.find_unmatched_excludes(exclude_src, walked_paths) if exclude_src else []
+    # meta was already read above (grouping needs the same capture evidence); reuse it
+    # for the capture dates.
     work = tempfile.mkdtemp(prefix="media-sensitive-")
     units = []
     try:
@@ -479,23 +774,53 @@ def main(argv=None):
             res = scan_group(g, uid, backend, th, a, work, thumbs_dir)
             res["id"] = uid
             res["capture_date"], res["date_source"] = resolve_capture(g, meta, tz)
-            res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image")
-                            for p in g["members"]]
-            res["sidecars"] = [file_rec(p, g["root"], "sidecar") for p in g["sidecars"]]
+            res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image",
+                                      cache, a.min_age * 60) for p in g["members"]]
+            # P2: the Takeout json travels with the unit (apply renames/moves
+            # files + sidecars together; a json left behind would orphan geo data).
+            res["sidecars"] = [file_rec(p, g["root"], "sidecar", cache, a.min_age * 60)
+                               for p in sorted(set(g["sidecars"]) | set(g["takeouts"].values()))]
             units.append(res)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     units.sort(key=lambda u: u["files"][0]["path"])
     skipped.sort(key=lambda s: (s["path"], s["reason"]))
+    second_on = not a.no_second_opinion and (backend.name != "mock" or backend.second_on)
     settings = {"thresholds": {k: round(v, 4) for k, v in sorted(th.items())},
                 "min_age_min": a.min_age, "even_points": a.even_points, "scene_threshold": a.scene_threshold,
-                "second_opinion": not a.no_second_opinion and (backend.name != "mock" or backend.second_on),
+                "exclude_list": exclude_src,
+                "exclude_list_unmatched": len(unmatched),
+                "second_opinion": second_on,
                 "blur": not a.no_blur, "roots": sorted(roots), "classifier": backend.info,
-                "provisional_thresholds": True}
-    write_outputs(out, units, skipped, settings, a)
+                "provisional_thresholds": True,
+                "tie_break": {"exported": bool(export_dir), "provider": provider or None,
+                              "size": a.review_size if export_dir else None,
+                              "second_opinion": second_on if export_dir else None}}
+    write_outputs(out, units, skipped, excluded, settings, a)
+    if export_dir:
+        try:
+            queue = export_tie_break(units, th, export_dir, provider, a.review_size,
+                                     second_on)
+        except OSError as exc:
+            sys.exit("tie-break export failed: %s" % exc)
+        if second_on:
+            print("tie-break export: %d disagreeing review unit(s) -> %s (provider: %s). "
+                  "Keep it private; delete it after merging the verdicts." % (
+                      len(queue), os.path.join(export_dir, "review_queue.json"), provider))
+        else:
+            print("tie-break export: skipped (no local second opinion, so no unit can "
+                  "disagree): wrote an empty queue to %s; %d review unit(s) stay local." % (
+                      os.path.join(export_dir, "review_queue.json"),
+                      sum(1 for u in units if u["tier"] == "review")))
     s = {t: sum(1 for u in units if u["tier"] == t) for t in ("sensitive", "review", "safe")}
-    print("scanned %d unit(s): %d sensitive, %d review, %d safe; %d skipped. Report: %s" % (
-        len(units), s["sensitive"], s["review"], s["safe"], len(skipped), os.path.join(out, "report.html")))
+    if cache is not None:
+        pruned = cache.prune(roots)
+        cache.commit()
+        sys.stderr.write("content cache: sha256 %d hits %d misses, pruned %d (%s)\n"
+                         % (cache.hits("sha256"), cache.misses("sha256"), pruned, a.cache))
+        cache.close()
+    print("scanned %d unit(s): %d sensitive, %d review, %d safe; %d skipped; %d excluded (Live Photo/HEIC, not analysed). Report: %s" % (
+        len(units), s["sensitive"], s["review"], s["safe"], len(skipped), len(excluded), os.path.join(out, "report.html")))
     return 0
 
 

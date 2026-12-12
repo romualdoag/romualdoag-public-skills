@@ -40,6 +40,7 @@ import shutil
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import exclusion  # noqa: E402
 import medialib as ml  # noqa: E402
 
 MARKER = ".nsfw"
@@ -234,8 +235,33 @@ def prune_empty(folder, stop):
 
 
 # ---- selection ------------------------------------------------------------------------------
+def excluded_problems(paths, excluded):
+    """User rule: Live Photo/HEIC files are never touched. Checks the plan's `excluded` list and,
+    independently, the file itself (extension, header, ContentIdentifier) in case the plan was edited."""
+    probs = []
+    for p in paths:
+        if p in excluded or os.path.realpath(p) in excluded:
+            probs.append("excluded by the plan (%s), never touched: %s" % (exclusion.REASON, p))
+        elif exclusion.ext_of(p) in exclusion.HEIF_EXT or (os.path.isfile(p) and exclusion.heif_by_header(p)):
+            probs.append("HEIC/HEIF file (%s), never touched: %s" % (exclusion.REASON, p))
+    live = [p for p in paths if p not in excluded and os.path.realpath(p) not in excluded and os.path.isfile(p) and not probs_has(probs, p)
+            and exclusion.ext_of(p) in ml.MEDIA_EXT]
+    if live and shutil.which("exiftool"):
+        meta = ml.exiftool_json(live, extra=["-FileType", "-MIMEType", "-ContentIdentifier", "-MediaGroupUUID"])
+        for p in live:
+            m = meta.get(os.path.abspath(p)) or {}
+            if exclusion.heic_reason(p, m) or exclusion.content_id(m):
+                probs.append("Live Photo/HEIC content (%s), never touched: %s" % (exclusion.REASON, p))
+    return probs
+
+
+def probs_has(probs, p):
+    return any(x.endswith(": " + p) for x in probs)
+
+
 def select_units(plan, tiers, only):
     units = plan["units"]
+    excluded = exclusion.excluded_paths(plan)
     if not only:
         return [u for u in units if u["tier"] in tiers]
     with open(only, newline="", encoding="utf-8") as fh:
@@ -248,6 +274,9 @@ def select_units(plan, tiers, only):
     by_main = {u["files"][0]["path"]: u for u in units}
     out = []
     for p in wanted:
+        if p in excluded or os.path.realpath(p) in excluded:
+            print("REFUSED - %s: %s is excluded and can never be applied" % (exclusion.REASON, p))
+            sys.exit(1)
         if p not in by_main:
             sys.exit("--only: not a unit of this plan: %s" % p)
         if by_main[p]["tier"] == "safe":
@@ -378,7 +407,9 @@ def main(argv=None):
     units = select_units(plan, tiers, a.only)
 
     problems = []
+    excl = exclusion.excluded_paths(plan)
     for u in units:
+        problems += excluded_problems([f["path"] for f in u["files"] + u["sidecars"]], excl)
         problems += preflight(u, live, refs)
     if problems:
         print("REFUSED - nothing was changed. Re-run scan.py if the plan is stale:\n  " + "\n  ".join(problems[:30]))

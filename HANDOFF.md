@@ -1,218 +1,92 @@
-# HANDOFF - state and remaining work (2026-12-09)
+# HANDOFF - START HERE (state as of 2026-12-10)
 
-Read this first (any agent/model). Goal: portable Agent Skills to consolidate and organise
-several personal photo/video libraries (Apple Photos exports with .xmp, iCloud, Google Takeout,
-old backups). The user speaks Brazilian Portuguese.
+Any agent/model: read this file, then `AGENTS.md` (contract), `plan/DECISIONS.md` (every user
+decision, do not re-ask), `plan/ROADMAP.md` (order), `plan/PITFALLS.md` (mistakes already made - P1-P17). **Work items (cards) live in GitHub, not in files:**
+board https://github.com/users/romualdoag/projects/1 , issues https://github.com/romualdoag/romualdoag-public-skills/issues
+(`gh issue view <N>`; PR with `Closes #<N>`). `plan/BACKLOG.md` is only a pointer + ID->issue map. The user writes in
+Brazilian Portuguese: answer in pt-BR. Code, comments, SKILL.md, plan files: English.
 
-## Rules agreed with the user (do not re-ask)
-- Correct results matter more than runtime/hardware. Do not optimise at the cost of accuracy.
-- Development phase: sample libraries are READ-ONLY. Never alter them.
-- Plan -> review -> apply -> undo. Never overwrite/delete. Never touch *.photoslibrary.
-- Names: local capture time `YYYY-MM-DD_HHMMSS.ext`; `_0001..` ONLY on same-second collision.
-  Folders by year only (`YYYY/`).
-- Duplicates (100% same content): keep highest definition, losers to quarantine with undo.
-- Conversion must keep ALL original metadata.
-- Suspicious dates: gather evidence, user approves; never auto-apply.
-- Must run on macOS AND Linux; missing requirements must be trivial for an agent to fix.
-- Must work in Claude Code, Codex, opencode, Hermes, etc. (open SKILL.md format).
-- At least 10 improvement loops per skill, confronted with similar projects; keep a DEVLOG.md.
-- Publish only synthetic examples: no personal names, dates, places or paths in the repo.
-- Commits: GitHub noreply e-mail (already set in repo config).
+Goal: portable Agent Skills (open `SKILL.md` format) that consolidate several personal photo/video
+libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups) into one
+deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
+github.com/romualdoag/romualdoag-public-skills.
 
-## Status
-| Skill | State |
-|---|---|
-| media-repair | released on main, tests pass (`tests/run_tests.py`, UNTRUNC=~/src/untrunc/untrunc) |
-| media-organize | released on main, 12 loops, 46 checks pass |
-| media-dedup | WIP (branch wip/media-dedup): scan.py + simlib.py + medialib.py only |
-| media-convert | not started |
+## 1. Rules agreed with the user (do not re-ask)
+- Correct results matter more than runtime/hardware. Thorough checks by default; speed only opt-in.
+- User media is READ-ONLY during development. Never write, rename or delete inside a user library.
+  Never touch `*.photoslibrary` (enforced in code since X01).
+- Plan -> review -> apply -> undo. Never overwrite, never delete by default; journal + SHA-256.
+- Never invent data (dates, duplicates, labels). Uncertain -> review list for the user.
+- Names `YYYY-MM-DD_HHMMSS.ext` (local capture time), `_NNNN` only on same-second collision; folders `YYYY/`.
+- Duplicates: keep the best version, losers to `_duplicados/` quarantine with undo, never deleted.
+- Conversion keeps ALL original metadata; Live Photo motion files are never converted.
+- macOS AND Linux; requirements fixed by each skill's doctor (`check_prereqs.sh --json`), install only after asking.
+- Works in Claude Code, Codex, opencode, Hermes, Gemini CLI (`install.sh --agent ...`).
+- >= 10 improvement loops per skill confronted with existing projects, logged in `DEVLOG.md`.
+- Repo contains only synthetic examples: no personal names, dates, places, paths. Run the privacy grep.
+- Be autonomous on the workflow (review, merge, launch next card); when the user says "wait", finish
+  running work only. Ask only for user-owned decisions (installs, real-library actions, product choices).
 
-Dev layout: `plugins/<name>/{.claude-plugin,skills/<name>/{SKILL.md,scripts,references},tests}`;
-add to `.claude-plugin/marketplace.json` + README table; `claude plugin validate plugins/<name>`;
-`install.sh` discovers skills automatically.
+## 2. Status per skill (main unless noted)
+| Skill | State | Tests | What is missing (cards) |
+|---|---|---|---|
+| media-repair | released | `run_tests.py` pass | R01 gate; DEVLOG missing |
+| media-organize | scan/apply/undo, O03 O05-O07 O09-O15 merged | `run_tests.py` pass | A02 re-run #52, O08 #53, O01 #51, O02 #54, O04 #55, G1 #61, G3 #63, G4 #64, loops, R01 #60 |
+| media-dedup | **branch `wip/media-dedup`** (not in main): scan/apply/undo, D01-D05 + D11 merged there | 182 checks pass, CI green | **#70 critical FP first**, #41 perf, #71, #72, #73, #44, #38, #74, #75; then merge wip -> main; #42, #43 |
+| media-convert | scan/apply/undo, parity gate, quality report (C01-C04, C06) | 377 checks pass | A03 audit #57, C05 #45, G2 #62, R01 #60 (C07 N4b merged) |
+| media-sensitive | scan/apply/undo, real models validated on benign input, Live/HEIC excluded (S09) | 129 pass | S08 #48, S04 #46 (user labelling), S07 #50, S05 #47, S06 #49, R01 #60 |
+| media-consolidate | SPEC merged (P01 #36); user decisions P-U1..U4 in DECISIONS | - | P02 #39, P03 #40, G5 #65 |
 
-## 1. Requirements doctor (WIP, branch)
-New `scripts/check_prereqs.sh` + `scripts/requirements.tsv` (table/--json/--print-install/
---install [--all] [--yes]; brew, apt, dnf, pacman, zypper, apk, winget; `DOCTOR_PM=` to simulate).
-Same script copied into media-repair, media-organize, media-dedup.
-TODO:
-- test on real Linux (container/VM: Debian, Fedora, Alpine); only simulated on macOS so far
-- check commands must start with `command -v` or fail properly (pipes gave false "ok")
-- `heic-decode` check is too weak (matches mov,mp4); test by really decoding a HEIC
-- --json: `notes` is a newline string, should be a list; check output without python3
-- SKILL.md/prerequisites.md of repair still mention old flags (--video/--image...) -> update;
-  add "run --json, show install command, ask, run --install --yes" to every SKILL.md
-- add test that `scripts/check_prereqs.sh` and `medialib.py` copies are identical across skills
+Shared infra (main): `shared/` canonical `medialib.py`, `check_prereqs.sh`, `apple_playable.swift`
+synced by `tools/sync_shared.py` per `shared/targets.json`; `tests/check_repo.py` (consistency, doctor,
+installer tests); GitHub Actions: PRs/pushes run ubuntu + macos only (fast); the full distro matrix (debian, fedora+RPM Fusion,
+archlinux, alpine, opensuse refusal) runs on manual dispatch `gh workflow run tests -f full_matrix=true` (required for R01).
 
-## 2. media-dedup
-Done: exact (size->partial->SHA-256); pHash/dHash (stdlib, ffmpeg decode, handles EXIF rotation
-and tiled HEIC with `-s`, not `-vf`); 8x8 RGB tile verification (max<=10, mean<=4); videos:
-duration +-1% + frame pHash set + time-aligned verification (compare_aligned); burst guard;
-keeper ranking; reference folders; Live Photo/sidecar units; plan.json, report.csv/html; cache.
-Audit on a real library (~2.6k units): run 1 found 111 groups, 391 related pairs.
-Visual check: grouped video pair was truly the same; "related: frame differs" pairs were also the
-SAME video shifted in time -> led to compare_aligned (run 2 results not yet audited).
-TODO:
-- audit run 2: sample groups AND related pairs visually (contact sheets); look for false positives
-- re-run tests/calibrate.py: SAME_PHASH defined but verify it is enough; calibration showed
-  brightness +6% / small crops can pass tiles on low-detail images (synthetic gradients/testsrc),
-  and HEIC of synthetic content reached max tile 19 (> 10): calibrate on more real photos
-- compare at higher resolution (cap 256 -> 512+) since speed is not a concern; more video frames,
-  verify >= 5 moments; compare audio (decoded hash) for videos
-- keeper "tie (first found)" must be deterministic; "higher bitrate" is wrong across codecs
-  (VP9 re-encode vs H.264 original): rank not-transcoded and codec before bitrate
-- clips with differing content but same first seconds; WhatsApp resends; trimmed copies
-- scripts to write: apply.py (move losers to _duplicados/ with sidecars, journal, verify sha,
-  never move reference files, refuse stale plan), undo.py, tests/run_tests.py, SKILL.md,
-  references, README, DEVLOG, plugin.json; optional metadata merge into keeper (opt-in)
-- 10+ loops vs Czkawka, Video Duplicate Finder (AGPL: ideas only), vPDQ, imagededup,
-  similario, Apple Photos/Immich keeper rules
+## 3. Real-library evidence (counts only; details private)
+- Sample library: path in `~/media-skills-handoff-private.md` (NOT in repo). ~124k files / 139 GB:
+  flat Apple export with XMP + Takeout parts 3 and 4 (pt-BR), ~9.6 GB byte-identical duplicates.
+- A02 organize baseline -> A02b after O05-O07: wrong+silent in 39 hand samples 12 -> 0; ok 87.5% -> 90.9%;
+  review 12.5% -> 9.2%; mixed-capture groups 54% -> 0. Remaining issues = cards O10-O15 (O15 merged).
+- D02 dedup calibration: 30 real photos + 10 clips, 0 wrong verdicts with final thresholds (one HEIC safely
+  "related"). Thresholds + margins in `plugins/media-dedup/skills/media-dedup/references/thresholds.md`.
+- Private audit notes live only on the user's machine (scratchpad `audit-A02/`, `audit-A01/`); never copy
+  names/paths from them into the repo.
 
-## 3. media-organize follow-ups
-- re-audit on the bigger library (read-only): scan.py with --min-age; check the review list
-- folder dates / "Moments" in other locales; Takeout not yet tested on a real export
-- use media-dedup results as `--search` input for recover_dates.py
+## 4. In flight at hand-off (check `gh pr list` and the board's In Progress column first)
+If a PR is open: review it (privacy grep, CI green, DoD), merge, move its issue to Done.
+- Nothing in flight. A01 (#56) closed: exact tier sound; **"same" tier merges different template documents (#70, CRITICAL - fix before any real dedup apply)**; full scan does not finish at 62k units (#41); Takeout JSON across parts (#71), keeper policy (#72), Live-partner guard (#73), video near-misses (#74), report UX (#75).
+- Last PRs this session: #35 O10-O14, #36 P01, #37 C07, #66-#69 G1-G4 (by another model, reviewed + merged).
+Stale remote branches of merged PRs may remain (`task/O15-*`, `task/S09-*`, `task/plan-*`): safe to delete.
 
-## 4. media-convert (design agreed)
-H.264 High 8-bit + AAC MP4 (CRF 18, preset slow) default; HEVC Main10 hvc1 optional for 4K/HDR;
-never re-encode compatible files; remux when only container/tag; do not touch Live Photo, Dolby
-Vision, spatial, slow-mo; keep original if output bigger and original was compatible.
-Metadata: `-map_metadata 0 -movflags use_metadata_tags`, then exiftool `-tagsFromFile` (exclude
-junk Keys:MajorBrand/MinorVersion/CompatibleBrands), keep rotation (`-noautorotate`), file dates;
-FAIL if metadata diff (exiftool -j -G1 -a -n) loses anything unexpected. VMAF/SSIM as warning.
-HDR->SDR needs zscale (macOS: `brew install ffmpeg-full`, installed, tested OK; keg-only path
-/opt/homebrew/opt/ffmpeg-full/bin; libplacebo needs Vulkan, failed). Backup + atomic replace
-(reuse media-repair replace_original.py).
+## 5. How to work (multi-agent protocol, learned in practice)
+- One card = one branch `task/<ID>-<slug>` = one git worktree = one PR. Cards in the same lane touch the
+  same files: run them sequentially (several medialib date cards -> one agent, one commit per card).
+- Tiers: S = Haiku (mechanical), M = Sonnet (implement a specified card), L = Opus (spec, calibration,
+  real-data audits, security review). In Claude Code the `.claude/agents/*` role files exist, but when they
+  are not offered as agent types use a general-purpose agent with `model` set and paste the role rules.
+- Every agent prompt must say: read AGENTS.md + the card; DoD = tests + `python3 -I tests/check_repo.py`
+  + `python3 tools/sync_shared.py --check` + privacy grep + DEVLOG row + PR + `gh pr checks --watch` green;
+  never merge; never edit plan/; never use `git stash` (shared across worktrees); never touch user media.
+- Gatekeeper (orchestrator) before merge: privacy grep on `gh pr diff`, look at any added delete/move/exec
+  code, CI green (do not merge while CI is pending), then `gh pr merge N --squash --delete-branch`, update card.
+- New cards with a measurable real-library target must say how to measure it (re-run A01/A02/A03).
+- Gotchas seen: the session cwd can reset to $HOME (worktree creation then fails - `cd` into the repo);
+  rate limits/network drops stop agents (resume with SendMessage, work is saved); agents may leave
+  long-running shells (check `ps` for stuck processes); "flaky" CI was a real exiftool-version bug (D11) -
+  always find the root cause; Debian ships exiftool 13.25 (text-only durations), ubuntu ffmpeg 8.0.1
+  cannot decode its own libopus.
+- Dev Mac: default python3 is 3.15 (no onnxruntime wheel; media-sensitive venv uses /usr/bin/python3 3.9);
+  `ffmpeg-full` (keg-only, `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`, select with `MEDIA_CONVERT_FFMPEG`)
+  has zscale/libvmaf/ocr; libplacebo needs Vulkan (failed). Model weights are in the user cache.
 
-## 5. Other open items
-- Photos library guard in media-repair replace_original.py (documented, not enforced)
-- guide: Apple Photos export -> fix -> re-import (osxphotos)
-- `npx skills add` never tested; Gemini CLI path unverified; "Muse" client unidentified
+## 6. Commands
+```bash
+python3 -I plugins/<name>/tests/run_tests.py      # synthetic tests
+python3 -I tests/check_repo.py                    # repo consistency + doctor + installer tests
+python3 tools/sync_shared.py [--check]            # after editing shared/*
+bash plugins/<name>/skills/<name>/scripts/check_prereqs.sh --json
+claude plugin validate plugins/<name> && claude plugin validate .
+git diff --cached | grep -inE '/Users/|/home/[a-z]|@gmail|Backup Fotos|Documents/'   # must be empty
+```
 
-## 6. Cross-cutting improvements (deep research, plan-only)
-- Requirements doctor: fix the 5 TODOs in §1 (real-Linux test matrix incl.
-  Debian/Fedora/Alpine; `command -v` guard for every check; real HEIC decode
-  test instead of demuxer grep; `--json` `notes` as a list; output without
-  python3), then add `tests/check_shared.py`: `check_prereqs.sh` and
-  `medialib.py` byte-identical across skills, `requirements.tsv` schema check,
-  marketplace.json + README table sync check.
-- Safety everywhere: Photos-library guard enforced in code (every mutating
-  script refuses inside `*.photoslibrary`, not just documented); stale-plan
-  refusal (plan hash + mtime); deterministic output (sorted walk, fixed key
-  order in plan.json, documented tie-breaks); shared cache format
-  (sqlite: path, size, mtime, sha, tool versions) so dedup/organize/sensitive
-  reuse hashes instead of re-reading terabytes.
-- Scale baseline: record files/GB/wall-time per skill run in each DEVLOG
-  (sample library is ~7k files / ~17 GB and still syncing, so every scan keeps
-  `--min-age` whole-group skip + cloud-placeholder skip).
-- Publish hygiene: synthetic fixtures only; `security-audit` before any new
-  skill code is published; keep the 10+-loops + DEVLOG rule per skill.
-- Client matrix: test `npx skills add`, verify Gemini CLI skill path, identify
-  the "Muse" client entry before claiming support.
-
-## 7. New skill: media-sensitive (adult-content flagging) — development plan
-Goal: flag files that may contain adult sexual content so the user can review
-and quarantine them BEFORE sharing, exporting or re-importing a library.
-Read-only scan first; quarantine only after approval; undo always available.
-Local-only: no uploads, no network calls during scan (`--offline` fails closed
-if weights are missing). Never deletes. No face recognition, no age
-estimation, no identity.
-
-- Model (spike first, then pin): default candidate is an ONNX nudity detector
-  (YOLO-style, exposed-vs-covered classes with boxes and scores, CPU via
-  ONNX Runtime) for explainable per-region evidence; optional second opinion
-  from a CLIP-embedding safety classifier for drawings/memes edge cases.
-  Weights are downloaded once with hash pinning into the user cache, never
-  bundled in the repo. Confront with: NudeNet-family, OpenNSFW2-family,
-  LAION CLIP-based safety classifier, nsfwjs, on-device ideas only from
-  Apple Sensitive Content Warning / Android SafetyCore, restricted-content
-  handling in Immich/Google Photos (ideas only).
-- Design (mirrors the other skills): `scan.py` decodes via ffmpeg (handles
-  HEIC/tiled grids, video frames at several fractions of duration, Live Photo
-  units via medialib) and aggregates per-file scores (max + mean, exposed vs
-  suggestive); tiers `sensitive` / `review` / `safe` with tunable thresholds
-  (`--sensitive-at`, `--review-at`); outputs `plan.json`, `report.csv`,
-  `report.html` (BLURRED thumbnails by default; unblurred only behind an
-  explicit flag with a warning), `summary.txt`, `review.csv`.
-  `apply.py` executes the disposition the user chose after review: (a) move to
-  a dedicated adult folder inside the organized tree (`DEST/_privado/YYYY/...`,
-  year structure preserved, excluded from sharing/export by default);
-  (b) keep in place but rename with a documented marker the organize skill
-  recognizes and preserves; (c) remove — staged as quarantine first
-  (reversible via undo), permanent deletion only as a separate explicit step
-  with double confirmation, never the default. Every mode runs with sidecars,
-  journal, sha verification, stale-plan refusal, never from reference folders;
-  `undo.py` restores. Reuses the `check_prereqs.sh` +
-  `requirements.tsv` + `medialib.py` pattern (ML packages are
-  `recommended`, base scan still runs and reports them missing).
-- Calibration (`tests/calibrate.py`): thresholds tuned on downloaded public
-  test sets at test time (never committed) plus committed synthetic edge
-  cases that must land in `review`, never `sensitive` (swimwear/underwear,
-  beach, baby, medical, art, skin-tone gradients across tones to catch bias,
-  memes/drawings). Pipeline tests use a mocked classifier so they run
-  offline; the real-model test skips gracefully without weights.
-- Docs: `SKILL.md` + `references/thresholds.md`, `references/privacy.md`,
-  `references/ethics-limits.md` (plain-language accuracy limits, false
-  positives/negatives, and: if suspected child sexual content appears — stop,
-  do not copy/share/investigate, report to local authorities), integration
-  order (run after dedup, before sharing/export/convert; organize warns on
-  unreviewed sensitive). 10+ loops + DEVLOG, synthetic-only proof.
-- Open decisions for the user: default disposition (dedicated adult folder vs
-  rename-marker vs quarantine-for-removal); quarantine folder name (`_privado/`
-  vs `_sensivel/`); rename marker format (must stay organize-compatible);
-  default thresholds (strict vs balanced); video frame count vs speed;
-  second-opinion classifier yes/no; report blur strength; `0700` quarantine
-  default yes/no.
-
-## 8. Decisions recorded (plan-only, no installs)
-- Improved the plan (sections 6-7) without installing anything; committed and
-  pushed this HANDOFF update only. No skill code, weights or library files
-  touched. Next: user answers the open decisions in §7, then work starts on
-  the `media-dedup` TODOs (§2) before any new-skill code.
-- Disposition rule (§7): after review the skill always asks what to do with
-  the flagged files — dedicated adult folder in the organized tree,
-  rename-with-marker, or remove (staged: quarantine first, permanent delete
-  only explicit + double-confirmed, never default).
-
-- **U2 answered (2026-12-09) - media-sensitive decisions:**
-  1. Pre-selected disposition after review: **rename with marker** (the skill
-     still always asks; folder and quarantine remain available).
-  2. Dedicated/quarantine folder name: **`_sensivel/`**.
-  3. Rename marker: **`.nsfw` before the extension**
-     (`2021-05-01_120000_0001.nsfw.jpg`). media-organize must recognise and
-     preserve it (sequence/collision logic ignores the marker; sidecars and
-     Live Photo partner get the same marker).
-  4. Default thresholds: **balanced** (uncertain -> `review`, never `sensitive`).
-  5. Video sampling: **scene changes + 20 evenly spaced points**.
-  6. Second-opinion CLIP classifier: **yes, on by default**.
-  7. Report thumbnails: **medium blur** (unblurred only behind explicit flag).
-  8. `0700` on `_sensivel/`: **no** - inherit parent permissions.
-
-- **S01 architect decisions (2026-12-09, PR #4, plan/research/S01-sensitive-models.md):**
-  primary = NudeNet 320n ONNX (sha256 pinned, run with own numpy+onnxruntime code);
-  second opinion = CLIP ViT-B/32 ONNX + LAION head, converted LOCALLY on the user's
-  machine (no hosting by us); fallback second opinion = AdamCodd ViT int8. Weights are
-  never bundled; the AGPL-3.0 licence of NudeNet is disclosed in SKILL.md/privacy.md
-  and shown before download. `sensitive` requires both models to agree; either alone
-  -> `review`; second opinion missing -> no `sensitive` tier, only `review`. Video tier =
-  max frame tier, `sensitive` needs >= 2 hit frames or one very strong frame (replaces
-  "max + mean" in section 7). Python 3.9 gets onnxruntime 1.19.2 (doctor pins per version).
-
-- **media-convert decisions (2026-12-09, spec PR #7):** D1 output = replace + original moved to
-  `media-convert-backup/` (same tree, never deleted); D2 AC-3/E-AC-3 -> AAC 256k/512k;
-  D3 interlaced MPEG-2/DV = KEEP interlaced (no deinterlace by default; bwdif only opt-in);
-  D4 quality metrics below threshold = apply and WARN only (structural failures - decode errors,
-  duration/frame/timestamp mismatch, metadata parity - still block, per SPEC section 5).
-
-## 9. Session 2026-12-09 (late) - dedup audit + multi-agent framework
-- Dedup run 2 (time-aligned check, ~3.2k units, ~11 min) found 100 groups / 614 related vs run 1's
-  111 / 391: 49 pairs run 1 had grouped were lost. Cause: the alignment window sampled at 10 fps
-  and skipped the exact counterpart frame. Fixed on `wip/media-dedup` (native-rate window + exact
-  instant; synthetic re-encode/shift/unrelated checks pass). Needs a re-run + visual audit (card A01).
-- Visual audit so far: a grouped pair was truly identical; "related: frame differs" pairs were
-  the same video shifted in time (false negatives) - addressed by the alignment.
-- The sample library was moved away from ~/Documents by the user; audits wait for its new path (U1).
-- Multi-agent framework added: `AGENTS.md` (contract for any client), `CLAUDE.md` (imports it),
-  `.claude/agents/` (6 roles with fixed models: opus = architect/auditor/gatekeeper,
-  sonnet = implementer/researcher, haiku = chores), `plan/BACKLOG.md` (cards with tier, lane,
-  deps, files, DoD). Start with T01 (shared lane), D01 (dedup) and S01 (research) in parallel.
+History of earlier sessions is in git log and in each plugin's `DEVLOG.md`.

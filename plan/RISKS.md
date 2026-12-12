@@ -1,16 +1,22 @@
-# RISKS - program risks (from S01 §8 + audits)
+# RISKS - open program risks (updated 2026-12-10)
 
 ## P0 - safety / privacy / data loss
-- R1 CSAM: never download NSFW datasets; S06 `--export-review` must have per-run consent, temp frames deleted, `abstain` keeps `review`, minor concern -> STOP + ethics-limits.md. No test yet.
-- R2 Photos library write: `media-repair replace_original.py` has no `*.photoslibrary` enforce (only documented). X01 must close before any real-library apply.
-- R3 Silent metadata loss: convert parity allowlist seeded from 1 MOV, `always` too broad; `rotation 90 vs 270`, `field_order HEVC`, `GPS/Keys` from AVI/MKV, bitmap-subs `not implemented`. Needs C06 L-review.
-- R4 Thresholds provisional: sensitive `0.60/0.85/0.50/0.30` validated only on solid colors + 1 benign portrait; dedup `SAME_MAX_TILE 10` fails synthetic (`19.42`) but separates reals (`<=3.3`). Never loosen real thresholds to pass synthetics.
-- R5 Quant drift: `int8 vs fp32 NOT verified` (thresholds.md, models.json). Calibrate before pinning quantized model.
-- R6 Supply chain: NudeNet PyPI MIT vs repo AGPL-3.0 + YOLOv8 AGPL; mirror `deepghs` self-labels Apache-2.0 (does not override upstream). Use bytes only, licence = upstream AGPL/unclear, consent prompt before download. CLIP head conversion needs TF (never in repo) - hosting decision pending (asset release vs generate-at-install).
+- R1 CSAM: never download NSFW datasets; S04 calibrates on the user's own library with user labels; S06
+  export needs per-run consent, temp frames deleted, minor concern -> STOP (ethics-limits.md). No S06 code yet.
+- R3 Silent metadata loss in convert: allowlist L-reviewed and protected-key test added (C06); remaining:
+  EXIF/GPS blocks inside old AVIs cannot be written to MP4 (items rejected, not lost); real-file parity only
+  proven on synthetic fixtures until A03.
+- R4 Sensitive thresholds provisional (benign-only validation, S02b); int8 vs fp32 drift unmeasured (S07).
+- R6 Supply chain: NudeNet licence AGPL-3.0 (disclosed, bytes pinned by SHA-256, never redistributed).
+- R12 Shared medialib is used by 4 skills: every date/grouping change must keep all plugin suites green
+  (DoD enforces it); `medialib.tag()` picks the first matching key in exiftool order (X05).
 
 ## P1 - correctness / scale
-- R7 Dedup coverage: 5 video points miss short events; no decoded-audio comparison; tiled-HEIC decode path differs between `simlib -s` and `report -vf`; VP9 vs H264 bitrate fallback decides by `path`.
-- R8 Whole-group skip: `--min-age` + cloud-placeholder filter per file in dedup/convert, breaks Live Photo units. Must skip whole unit (sensitive/organize already do).
-- R9 Shared cache: no shared `sqlite(path,size,mtime,sha,tool_versions)` - every run re-hashes TBs.
-- R10 Scale: 7k files / 17GB syncing library; no `files/GB/wall-time` baseline per DEVLOG; VMAF full-length = overnight without `--quality-sample` + resume.
-- R11 Release: R01 has no checklist; `security-audit` required before public release (memory) not in R01 DoD; client matrix (`npx skills add`, Gemini path, `Muse`) unverified but claimed in README.
+- R7 Dedup: edits falling between two check points (max 5 s apart) are not seen by the pixel check; audio
+  window-NCC margin tight (0.880 vs 0.826 at 0.85); featureless bursts without EXIF can pass as same;
+  +3 % brightness / small patches pass as same on some real photos (thresholds.md).
+- R8 Whole-unit skip for live-sync libraries is done in organize/sensitive; dedup/convert still per file (X03).
+- R9 No shared hash cache across skills (X03): every run re-hashes the library.
+- R10 Scale: organize scan of 124k files = 10.5 min on an idle machine; dedup full scan time unknown until A01;
+  VMAF full length is slow (use `--quality-sample` only if the user accepts sampling).
+- R11 Release: R01 checklist + security review not run for any skill yet; `npx skills add`, Muse unverified.

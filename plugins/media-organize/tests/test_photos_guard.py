@@ -79,7 +79,8 @@ def plan(tmp, ops, dest):
         operations.append({"group": "g%d" % i, "src": src, "dst": dst, "size": st.st_size, "mtime": st.st_mtime})
     pj = os.path.join(d, "plan.json")
     with open(pj, "w") as fh:
-        json.dump({"dest": dest, "groups": groups, "operations": operations}, fh)
+        json.dump({"schema": 1, "tool": "media-organize",
+                   "dest": dest, "groups": groups, "operations": operations}, fh)
     return pj
 
 

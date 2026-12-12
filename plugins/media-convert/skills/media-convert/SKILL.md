@@ -11,15 +11,20 @@ metadata:
 
 # Media convert
 
-Status: scan (C02) + apply/undo (C03). SSIM/PSNR/VMAF quality metrics arrive with card C04
-(`quality_hook` in apply.py is the extension point; until then quality is reported `not_run`).
+Status: scan (C02) + apply/undo (C03) + quality report (C04). Every converted item gets full-length SSIM/PSNR
+(VMAF when ffmpeg has libvmaf; set `MEDIA_CONVERT_FFMPEG` to an ffmpeg-full) or, for a remux, a stream-hash equality
+check. Below the provisional thresholds the item is still applied and the warning is listed in the apply summary,
+`quality.csv` and the journal (D4). `--quality-sample N` is opt-in. See `references/quality.md`.
 
 Pipeline position: `media-repair -> media-organize -> media-dedup -> media-sensitive -> media-convert`
 (convert runs last; a changed extension keeps the stem: `X.AVI` -> `X.mp4`).
 
 ## Golden rules
 1. **Not touching a file is a valid, often the best, outcome.** Most files end as `keep` or `never`.
-2. **Scan is read-only.** It writes only to `--out PLAN_DIR`. `apply.py` is a dry-run unless you pass `--apply`.
+2. **Scan is read-only.** It writes only to `--out PLAN_DIR` plus the shared content cache
+(`--cache FILE`, default under the user cache dir): file paths with sizes, SHA-256 hashes and
+exiftool rows (dates, GPS when the file has them) - no media bytes. Pass `--cache ""` to disable
+it; delete `<cache dir>/media-tools/shared-cache.sqlite3*` to wipe it. `apply.py` is a dry-run unless you pass `--apply`.
 3. **Correctness over speed:** every candidate is probed and fully decoded (`ffmpeg -xerror -f null`)
    before it can be planned; a broken file is `repair-first`, never converted.
 4. **Never invent data.** Cases the spec refuses to guess are `review`, with the loss named.
@@ -37,9 +42,25 @@ Without libx265, 10-bit/HDR items are marked `review` ("BLOCKED: libx265 missing
 
 ### 1. Scan
 ```bash
-python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR]... [--min-age 10m]
+python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR]... [--min-age 10m] [--include-excluded] [--cache FILE]
 ```
-Show the user `summary.txt`, then walk `review.csv` and `report.html`. Same input gives the same
+A second scan of an unchanged library reuses the shared content cache (default under the
+user cache dir, `--cache` overrides it, `--cache ""` disables it): file hashes and metadata are barely re-read.
+The cache stores file paths with sizes, hashes and full exiftool rows (dates, GPS) - no media bytes.
+A young file or a cloud placeholder holds back its WHOLE capture unit (the video with its
+same-stem stills and Takeout json), which is then planned as `never`/`N3`.
+Scan skips `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter case, at any
+depth) by default; `--include-excluded` scans them anyway. The choice is recorded as
+`include_excluded` in the plan settings. `--exclude-list FILE` holds back the listed files
+(one path per line; NFC + case-insensitive; a CSV with a `path` column, e.g. consolidate's
+repair-list.csv, is accepted directly; e.g. repair-first files from media-repair): each
+becomes a `never` item (rule N0) with the reason, and the file is recorded as `exclude_list`
+in the settings; a listed still does not exempt its motion partner (N4/N4b pair by siblings
+on disk). Entries matching nothing are counted as `exclude_list_unmatched`.
+Show the user `summary.txt`, then walk `review.csv` and `report.html`. `report.html` carries a `quality` section
+(the D4 thresholds) and a per-item quality column (`n/a` for never-touch classes, `pending` at scan time,
+the final item status afterwards — `REJECTED`/`REFUSED`/`FAILED` with reasons, `not run` for skipped items;
+numbers in `quality.csv`). Same input gives the same
 `plan.json` bytes except the `created` line.
 
 ### Plan parameters (defaults are the user's final decisions, HANDOFF section 8)
@@ -53,10 +74,12 @@ Show the user `summary.txt`, then walk `review.csv` and `report.html`. Same inpu
 | `--recompress` | off | opt-in rule E2 (compliant H.264 -> HEVC, size guard later) |
 | `--allow-lossy-from-master`, `--drop-data-streams`, `--drop-hdr10plus` | off | waive V1 / V2 / V4; the loss is listed in `planned_losses` |
 | `--extract-bitmap-subs` | off | waive V3: DVD/PGS/DVB bitmap subtitles are copied bit-exact into `<stem>.<lang>.mks` next to the MP4 (one file per language, verified packet by packet, removed by undo); `xsub` stays V3 |
+| `--include-excluded` | off | scan the default-excluded folders `_sensivel/`, `_duplicados/`, `media-convert-backup/` (skipped otherwise, any case, any depth) |
+| `--exclude-list FILE` | off | hold back the listed files (repair-first from media-repair); each is a `never` item, rule N0, with the reason; a listed still keeps its motion partner N4/N4b; unmatched entries counted |
 
 ### 2. Reading the plan
 Each item has `class`, `rule` (first match wins), `reason`, `planned_changes`, `planned_losses`, `flags`.
-Rule ids: N1 photoslibrary, N2 reference folder, N3 placeholder / too young, N4 Live Photo motion,
+Rule ids: N0 listed in `--exclude-list` (repair-first, skipped before any probe), N1 photoslibrary, N2 reference folder, N3 placeholder / too young, N4 Live Photo motion (N4b: same, but Takeout stripped the ContentIdentifier: short video + same-stem still or a motion-photo marker),
 N5 Dolby Vision, N6 spatial, N7 > 61 fps, N8 Apple content identifier, R1 repair-first, K1 keep,
 V1 master, V2 uncarryable data stream, V3 bitmap subtitles, V4 HDR10+, V6 interlaced -> HEVC (libx265 cannot
 encode interlaced; use `--profile compat` or `--deinterlace bwdif`), V5 name collision, M1 remux, E1 re-encode, E2 optional recompress. Details: `references/decision-table.md`.

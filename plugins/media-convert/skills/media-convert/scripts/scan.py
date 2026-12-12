@@ -7,21 +7,45 @@ Usage:
         [--crf N] [--preset slow|slower|veryslow] [--min-saving 0.10]
         [--output replace|beside] [--backup-dir NAME] [--deinterlace keep|bwdif]
         [--ac3 aac|copy] [--sdr-copy] [--drop-data-streams] [--extract-bitmap-subs]
-        [--drop-hdr10plus] [--allow-lossy-from-master]
+        [--include-excluded] [--exclude-list FILE] [--drop-hdr10plus] [--allow-lossy-from-master]
         [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City]
 
 ffmpeg/ffprobe: --ffmpeg/--ffprobe, else env MEDIA_CONVERT_FFMPEG / MEDIA_CONVERT_FFPROBE,
 else `ffmpeg`/`ffprobe` on PATH.
 --min-age: plain number = minutes, or Ns/Nm/Nh/Nd. Default 10m.
+--cache FILE: the shared content cache (default: the shared cache under the user cache
+dir, medialib.default_cache_path(); pass "" to disable). File hashes and exiftool rows
+are reused across scans - a second scan of an unchanged library re-hashes 0 files.
+A young file or a cloud placeholder holds back its WHOLE capture unit (a video with
+its same-stem stills and Takeout json): the unit is planned only when every member is
+present and settled, so runs never split a capture in two.
+--include-excluded: also descend into the default-excluded folders below.
+
+Folders `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter case,
+at any depth) are quarantine/output areas of sibling skills and of a previous convert
+run: scan skips them by default and records `include_excluded: false` in the plan
+settings. Pass `--include-excluded` to scan them anyway.
+`--exclude-list FILE` holds back the listed files (one path per line, `#` comments
+allowed; a CSV with a `path` column, e.g. consolidate's repair-list.csv, is
+accepted directly; matching is NFC + case-insensitive) - e.g. files
+media-repair flagged `repair-first`. They are recorded as
+`never` items (rule N0) with the reason, so no probe, decode or plan touches them.
+A listed still does not exempt its motion partner (N4/N4b pair by siblings on
+disk). Entries matching nothing are reported as `exclude_list_unmatched`.
 
 Writes only to PLAN_DIR: plan.json (deterministic: sorted keys, only `created` varies),
-report.csv, review.csv, report.html, summary.txt. The decision table lives in convlib.py
+report.csv, review.csv, report.html (class counts, per-file reason, planned losses, estimated work,
+a quality section with the D4 thresholds, and a per-item quality column: `n/a` for
+never-touch classes, `pending` for convertible items at scan time, the final item status
+after apply), summary.txt - plus the shared content cache
+(see --cache above: a sqlite file of file paths with sizes, SHA-256 hashes and
+exiftool rows, i.e. dates and GPS when the file has them; no media bytes).
+Pass --cache "" to disable it. The decision table lives in convlib.py
 (SPEC section 1, first match wins); every item carries its rule id and a reason.
 """
 import argparse
 import csv
 import datetime as dt
-import hashlib
 import html
 import json
 import os
@@ -36,8 +60,31 @@ import convlib as cl  # noqa: E402
 import medialib as ml  # noqa: E402
 
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd"}
+# G2: quarantine/output folders of sibling skills and of a previous convert run.
+# Skipped by default (matched case-insensitively, at any depth) unless
+# --include-excluded is given. The backup folder is also skipped when --backup-dir
+# renames it (walk compares against settings["backup_dir"] too).
+DEFAULT_EXCLUDED_DIRS = frozenset({"_sensivel", "_duplicados", "media-convert-backup"})
 STILL_EXT = {"jpg", "jpeg", "jpe", "heic", "heif"}
-SF_DATALESS = 0x40000000  # macOS: iCloud placeholder not downloaded
+
+# N4b motion-photo markers (exiftool tag base names, case-insensitive; the value must not be 0/empty).
+# Google: XMP-GCamera MotionPhoto / MicroVideo (+ their Version/Offset), Container directory item
+# semantic "MotionPhoto". Samsung: EmbeddedVideoType / EmbeddedVideoFile / MotionPhoto_Data (trailer).
+# Takeout JSON: any key that contains one of MOTION_JSON_KEYS (best effort: Takeout JSON has no
+# documented motion field, so this only catches exports that carry one).
+MOTION_TAGS = {"motionphoto", "motionphotoversion", "microvideo", "microvideoversion", "microvideooffset",
+               "embeddedvideotype", "embeddedvideofile", "motionphoto_data"}
+MOTION_JSON_KEYS = ("motionphoto", "microvideo")
+
+
+def cl_marks_motion(meta):
+    for k, v in (meta or {}).items():
+        base = k.split(":", 1)[-1].casefold()
+        if v in (None, "", 0, "0", False):
+            continue
+        if base in MOTION_TAGS or (base.endswith("semantic") and "motionphoto" in str(v).casefold()):
+            return True
+    return False
 PLAN_VERSION = 1
 
 
@@ -63,6 +110,8 @@ def parse_args(argv):
     ap.add_argument("--out", required=True)
     ap.add_argument("--reference", action="append", default=[])
     ap.add_argument("--min-age", type=parse_age, default=600.0)
+    ap.add_argument("--cache", default=ml.default_cache_path(),
+                    help="shared content cache (default: %(default)s; pass \"\" to disable)")
     ap.add_argument("--profile", choices=["compat", "hevc"], default="compat")
     ap.add_argument("--recompress", action="store_true")
     ap.add_argument("--crf", type=int)
@@ -75,6 +124,10 @@ def parse_args(argv):
     ap.add_argument("--sdr-copy", action="store_true")
     ap.add_argument("--drop-data-streams", action="store_true")
     ap.add_argument("--extract-bitmap-subs", action="store_true")
+    ap.add_argument("--include-excluded", action="store_true",
+                    help="also scan default-excluded folders (_sensivel/, _duplicados/, media-convert-backup/)")
+    ap.add_argument("--exclude-list", default=None,
+                    help="skip files listed here (one path per line), e.g. repair-first files from media-repair")
     ap.add_argument("--drop-hdr10plus", action="store_true")
     ap.add_argument("--allow-lossy-from-master", action="store_true")
     ap.add_argument("--ffmpeg")
@@ -91,7 +144,8 @@ def build_settings(a):
         "recompress": a.recompress, "sdr_copy": a.sdr_copy,
         "drop_data_streams": a.drop_data_streams, "extract_bitmap_subs": a.extract_bitmap_subs,
         "drop_hdr10plus": a.drop_hdr10plus, "allow_lossy_from_master": a.allow_lossy_from_master,
-        "min_age_s": a.min_age, "tz": a.tz,
+        "include_excluded": a.include_excluded, "min_age_s": a.min_age, "tz": a.tz,
+        "exclude_list": os.path.abspath(a.exclude_list) if a.exclude_list else None,
     })
     if a.crf is not None:  # --crf N: base CRF of the profile in use; the SD variant stays one lower
         st["crf_h264"] = a.crf
@@ -183,25 +237,23 @@ def decode_stderr(ffmpeg, path):
 
 
 def sha256_file(path):
-    h = hashlib.sha256()
-    with open(path, "rb") as fh:
-        for chunk in iter(lambda: fh.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
+    # shared helper (X03): plain hashing; scans use ml.sha256_cached instead.
+    return ml.sha256_file(path)
 
 
 # --------------------------------------------------------------------------- walking
 def is_placeholder(st):
+    # shared helper (X03): macOS dataless flag, sparse stub, or empty file.
     if st.st_size == 0:
         return True
-    if getattr(st, "st_flags", 0) & SF_DATALESS:
-        return True
-    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0
+    return ml.is_placeholder(None, st)
 
 
-def walk(roots, backup_name):
+def walk(roots, backup_name, include_excluded=False):
     """Yield (root_idx, root_abs, kind, abs_path); kind is 'file' or 'photoslibrary'.
-    Never follows symlinks; never descends into *.photoslibrary (reported once)."""
+    Never follows symlinks; never descends into *.photoslibrary (reported once).
+    The configured backup folder and DEFAULT_EXCLUDED_DIRS (case-insensitive) are
+    skipped unless include_excluded is True."""
     for i, root in enumerate(roots):
         root = os.path.abspath(root)
         comps = root.split(os.sep)
@@ -214,7 +266,9 @@ def walk(roots, backup_name):
                 full = os.path.join(d, x)
                 if x.lower().endswith(".photoslibrary"):
                     yield i, root, "photoslibrary", full
-                elif x in SKIP_DIRS or x == backup_name or x.startswith(".") or os.path.islink(full):
+                elif x in SKIP_DIRS or x.startswith(".") or os.path.islink(full):
+                    continue
+                elif not include_excluded and (x == backup_name or x.casefold() in DEFAULT_EXCLUDED_DIRS):
                     continue
                 else:
                     keep.append(x)
@@ -288,6 +342,31 @@ def sidecar_moves(abs_src, abs_target, settings):
 
 
 # --------------------------------------------------------------------------- main scan
+def still_key(name):
+    """(core, copy markers, counter) of a name: `Copy of ` prefixes and a trailing `(n)` / ` (n)`
+    are Takeout/Photos duplicate markers; two names pair only when core AND markers agree."""
+    stem = nfc(os.path.splitext(name)[0]).casefold().strip()
+    copies = 0
+    while stem.startswith("copy of "):
+        stem, copies = stem[8:].lstrip(), copies + 1
+    m = re.match(r"^(.*?)\s?\((\d+)\)$", stem)
+    return (m.group(1), copies, m.group(2)) if m else (stem, copies, "")
+
+
+def same_stem_stills(p):
+    d, name = os.path.split(p)
+    try:
+        siblings = sorted(os.listdir(d), key=nfc)
+    except OSError:
+        return [], []
+    key = still_key(name)
+    return [os.path.join(d, n) for n in siblings if ext_of(n) in STILL_EXT and still_key(n) == key], siblings
+
+
+def motion_still_exists(p):
+    return bool(same_stem_stills(p)[0])
+
+
 def scan(a):
     st = build_settings(a)
     ffmpeg = a.ffmpeg or os.environ.get("MEDIA_CONVERT_FFMPEG") or "ffmpeg"
@@ -302,8 +381,25 @@ def scan(a):
         if not os.path.isdir(r):
             sys.exit("not a directory: %s" % r)
 
-    entries = sorted(walk(roots, st["backup_dir"]),
+    entries = sorted(walk(roots, st["backup_dir"], st["include_excluded"]),
                      key=lambda e: (e[0], nfc(os.path.relpath(e[3], e[1]))))
+    # G5: files the user listed (e.g. repair-first from media-repair) are recorded
+    # as never/N0 items with the reason - no probe, decode or plan touches them.
+    exclude_set = set()
+    if st["exclude_list"]:
+        if not os.path.isfile(st["exclude_list"]):
+            sys.exit("--exclude-list not found: %s" % a.exclude_list)
+        exclude_set = ml.load_exclude_list(st["exclude_list"])
+    # Entries matching nothing are never silently ignored (reported in the
+    # plan settings and summary). A listed still does NOT exempt its motion
+    # partner: N4/N4b pair by siblings on disk, so the video stays `never`.
+    # For matching purposes the scan "sees" the sibling stills it consults for
+    # N4b, not just the video files it plans.
+    seen = [p for _, _, k, p in entries if k == "file"]
+    for p in list(seen):
+        seen += same_stem_stills(p)[0]
+    st["exclude_list_unmatched"] = len(ml.find_unmatched_excludes(st["exclude_list"], seen)) \
+        if st["exclude_list"] else 0
     # target-collision pre-pass: two sources -> same target name, or target already on disk
     counts = {}
     for _i, _r, kind, p in entries:
@@ -319,6 +415,7 @@ def scan(a):
     now = dt.datetime.now().timestamp()
     metas = {}
     file_paths = [p for _i, _r, k, p in entries if k == "file"]
+    cache = ml.SharedCache(a.cache) if a.cache else None
 
     def pre_ctx(p, root):
         stt = os.stat(p)
@@ -334,8 +431,46 @@ def scan(a):
         pre[p] = (ctx, stt)
         if cl.decide(None, {}, ctx, st).rule not in ("N2", "N3"):
             need_meta.append(p)
+    # X03 whole-unit gate: a capture unit (the video with its same-stem stills and
+    # Takeout json) waits together when any member is young or a cloud placeholder,
+    # so runs never plan half a capture. Units blocked here skip the metadata read.
+    sib_cache = {}
+
+    def siblings(p):
+        d = os.path.dirname(p)
+        if d not in sib_cache:
+            try:
+                sib_cache[d] = sorted(os.listdir(d), key=nfc)
+            except OSError:
+                sib_cache[d] = []
+        return sib_cache[d]
+
+    def unit_members(p):
+        key = still_key(os.path.basename(p))
+        members = [p]
+        for n in siblings(p):
+            full = os.path.join(os.path.dirname(p), n)
+            if full != p and ext_of(n) in STILL_EXT and still_key(n) == key:
+                members.append(full)
+        for n in (os.path.basename(p) + ext for ext in (".xmp", ".aae")):
+            if n in siblings(p):
+                members.append(os.path.join(os.path.dirname(p), n))
+        tj = ml.takeout_json_for(p, siblings(p))
+        if tj:
+            members.append(os.path.join(os.path.dirname(p), tj))
+        return members
+
+    unit_wait = {}
+    for i, root, kind, p in entries:
+        if kind != "file":
+            continue
+        r = ml.unit_skip_reason(unit_members(p), now, st["min_age_s"])
+        if r is not None:
+            unit_wait[p] = r
+    need_meta = [p for p in need_meta if p not in unit_wait]
     try:
-        metas = ml.exiftool_json(need_meta, extra=["-a"])
+        metas = ml.exiftool_json_cached(cache, need_meta, extra=["-a"],
+                                        min_age_s=st["min_age_s"])
     except RuntimeError as e:
         sys.exit(str(e))
 
@@ -356,10 +491,41 @@ def scan(a):
             return False
         todo = [s for s in stills if s not in still_cache]
         if todo:
-            got = ml.exiftool_json(todo, extra=["-a"])
+            got = ml.exiftool_json_cached(cache, todo, extra=["-a"],
+                                          min_age_s=st["min_age_s"])
             for s in todo:
                 still_cache[s] = ml.tag(got.get(os.path.abspath(s), {}), "ContentIdentifier", "MediaGroupUUID")
         return any(still_cache.get(s) == cid for s in stills)
+
+    motion_cache = {}
+
+    def motion_still_pair(p):
+        return motion_still_exists(p)
+
+    def json_marks_motion(path, siblings):
+        j = ml.takeout_json_for(path, siblings)
+        if not j:
+            return False
+        try:
+            with open(os.path.join(os.path.dirname(path), j), encoding="utf-8") as fh:
+                txt = fh.read().casefold()
+        except (OSError, UnicodeError):
+            return False
+        return any(k in txt for k in MOTION_JSON_KEYS)
+
+    def motion_marker(p, meta):
+        if cl_marks_motion(meta):
+            return True
+        stills, siblings = same_stem_stills(p)
+        if json_marks_motion(p, siblings):
+            return True
+        todo = [s for s in stills if s not in motion_cache]
+        if todo:
+            got = ml.exiftool_json_cached(cache, todo, extra=["-a"],
+                                          min_age_s=st["min_age_s"])
+            for s in todo:
+                motion_cache[s] = cl_marks_motion(got.get(os.path.abspath(s), {})) or json_marks_motion(s, siblings)
+        return any(motion_cache.get(s) for s in stills)
 
     items = []
     for i, root, kind, p in entries:
@@ -367,6 +533,13 @@ def scan(a):
         item = {"src": rel, "root": i}
         if kind == "photoslibrary":
             d = cl.decide(None, {}, {"photoslibrary": True}, st)
+            item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
+                         "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
+                         "pts_count": None, "sidecars_renamed": []})
+            items.append(_finish(item, d))
+            continue
+        if ml.is_excluded(p, exclude_set):
+            d = cl.Decision("never", "N0", ml.EXCLUDE_LIST_REASON, None, [], [], [])
             item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
                          "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
                          "pts_count": None, "sidecars_renamed": []})
@@ -381,6 +554,10 @@ def scan(a):
                      "sidecars_renamed": []})
         pre_d = cl.decide(None, {}, ctx, st)
         probe = None
+        if p in unit_wait and pre_d.rule != "N2":
+            # the unit waits as a whole: name the culprit member (X03)
+            pre_d = pre_d._replace(cls="never", rule="N3",
+                                   reason="capture unit waits: " + unit_wait[p])
         if pre_d.rule in ("N2", "N3"):
             items.append(_finish(item, pre_d))
             continue
@@ -403,6 +580,8 @@ def scan(a):
         sub_collision = any(os.path.lexists(os.path.join(root, g["name"])) for g in subs_out)
         ctx = dict(ctx)
         ctx.update({"has_still_pair": lambda p=p, m=meta: has_still_pair(p, m),
+                    "motion_still_pair": lambda p=p: motion_still_pair(p),
+                    "motion_marker": lambda p=p, m=meta: motion_marker(p, m),
                     "decode_stderr": lambda p=p: decode_stderr(ffmpeg, p),
                     "hdr10plus": bool(hdr.get("hdr10plus")), "target_collision": collides(p) or sub_collision})
         d = cl.decide(probe, meta, ctx, st)
@@ -411,7 +590,7 @@ def scan(a):
             if subs_out:
                 item["subtitle_sidecars"] = subs_out
             item["sidecars_renamed"] = sidecar_moves(p, abs_t, st)
-            item["sha256"] = sha256_file(p)
+            item["sha256"] = ml.sha256_cached(cache, p, min_age_s=st["min_age_s"])
             item["video"] = video_summary(probe, hdr)
             pa = cl.pts_analysis(packet_pts(ffprobe, p))
             item["vfr"], item["pts_digest"], item["pts_count"] = pa["vfr"], pa["pts_digest"], pa["count"]
@@ -426,6 +605,13 @@ def scan(a):
 
     for n, it in enumerate(items, 1):
         it["id"] = "%06d" % n
+    if cache is not None:
+        pruned = cache.prune(roots)
+        cache.commit()
+        print("content cache: sha256 %d hits %d misses, exiftool %d hits %d misses, pruned %d (%s)"
+              % (cache.hits("sha256"), cache.misses("sha256"), cache.hits("exiftool"),
+                 cache.misses("exiftool"), pruned, a.cache), file=sys.stderr)
+        cache.close()
     plan = {"version": PLAN_VERSION,
             "created": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "tool_versions": versions, "settings": st,
@@ -446,9 +632,105 @@ def _finish(item, d):
 CLASSES = ["never", "keep", "remux", "reencode", "review", "repair-first"]
 
 
-def write_reports(plan, out):
-    os.makedirs(out, exist_ok=True)
+def summary_lines(plan, after_apply=False):
+    """Shared scan-summary block (C05): one helper, no drift between report.html and summary.txt."""
     items = plan["items"]
+    by_cls = {c: [i for i in items if i["class"] == c] for c in CLASSES}
+    by_rule = {}
+    for it in items:
+        by_rule[it["rule"]] = by_rule.get(it["rule"], 0) + 1
+    work = [i for i in items if i["class"] in ("remux", "reencode")]
+    work_bytes = sum(i["size"] or 0 for i in work)
+    re_secs = sum((i["video"] or {}).get("duration") or 0 for i in by_cls["reencode"])
+    s = plan["settings"]
+    if after_apply:
+        lines = ["media-convert scan summary (after apply; per-item results in the quality column below)"]
+    else:
+        lines = ["media-convert scan summary (read-only plan; nothing was changed)"]
+    lines += ["files considered: %d" % len(items), ""]
+    lines += ["%-13s %d" % (c, len(by_cls[c])) for c in CLASSES]
+    n_excl = sum(1 for it in items if it["rule"] == "N0")
+    if n_excl:
+        lines += ["excluded via --exclude-list: %d (repair-first: fix with media-repair first)" % n_excl]
+    if s.get("exclude_list") and s.get("exclude_list_unmatched"):
+        lines += ["WARNING: %d --exclude-list entrie(s) matched nothing "
+                  "(see plan.json settings exclude_list_unmatched)" % s["exclude_list_unmatched"]]
+    lines += ["", "by rule: " + ", ".join("%s=%d" % kv for kv in sorted(by_rule.items())), "",
+              "to write: %d files, %.2f GiB; re-encode media time: %.1f h" % (
+                  len(work), work_bytes / 2 ** 30, re_secs / 3600.0),
+              "settings: profile=%s output=%s deinterlace=%s ac3=%s quality warnings=%s" % (
+                  s["profile"], s["output"], s["deinterlace"], s["ac3"], s["quality_warning_policy"]),
+              "quality thresholds (PROVISIONAL, audit A03): " + ", ".join(
+                  "%s WARN<%s%s" % (k, (s.get("thresholds") or {}).get(k, {}).get("warn"),
+                                     ("/floor %s" % (s.get("thresholds") or {}).get(k, {}).get("fail"))
+                                     if (s.get("thresholds") or {}).get(k, {}).get("fail") is not None else "")
+                  for k in ("ssim_mean", "psnr_mean", "psnr_p1")),
+              "next: review report.html / review.csv, then run apply"]
+    return lines
+
+
+def quality_section_lines(plan):
+    """Human-readable quality policy block (C05): thresholds from the plan settings (D4)."""
+    th = (plan.get("settings") or {}).get("thresholds") or {}
+    lines = ["quality (measured at apply time, full length; thresholds PROVISIONAL, calibrated in audit A03):"]
+    for key, label in (("ssim_mean", "SSIM mean"), ("psnr_mean", "PSNR-Y mean"),
+                       ("psnr_p1", "PSNR-Y 1% low"), ("vmaf_mean", "VMAF mean (SDR)"),
+                       ("vmaf_p1", "VMAF 1% low (SDR)")):
+        t = th.get(key) or {}
+        lines.append("  %s: WARN below %s%s" % (label, t.get("warn"), "" if t.get("fail") is None else "; floor %s" % t.get("fail")))
+    lines += ["D4: below a WARN threshold the item is still applied and the warning is listed",
+              "(apply summary, quality.csv, journal); structural and metadata-parity failures still block.",
+              "VMAF needs libvmaf in the selected ffmpeg, else it is recorded as 'skipped (no libvmaf)'.",
+              "After apply this report shows the per-item verdict; numbers live in quality.csv",
+              "and the per-frame files under metrics/."]
+    return lines
+
+
+def scan_time_cell(it):
+    """Quality column at scan time (C05): never-touch classes will never be measured."""
+    if it["class"] not in ("remux", "reencode"):
+        return "n/a (class %s)" % it["class"]
+    return "pending (measured at apply time)"
+
+
+def render_report_html(plan, quality_map=None):
+    """Full report.html text. quality_map {id: verdict + detail}; None = scan time.
+
+    After apply (quality_map given) the summary block is titled "after apply" and no
+    longer claims "nothing was changed"; the stale "(not part of this release)"
+    parenthetical is gone in both modes (apply exists).
+    """
+    after_apply = quality_map is not None
+    e = html.escape
+    cols = ["id", "src", "class", "rule", "reason", "target", "profile", "size", "duration",
+            "planned_changes", "planned_losses", "flags", "quality"]
+
+    def row(it, quality_map=None):
+        if quality_map is None:
+            q = scan_time_cell(it)
+        else:
+            q = quality_map.get(it["id"], scan_time_cell(it) if it["class"] not in ("remux", "reencode") else "not run")
+        return [it["id"], it["src"], it["class"], it["rule"], it["reason"], it["target"] or "",
+                it["profile"] or "", it["size"] if it["size"] is not None else "",
+                (it["video"] or {}).get("duration") or "", "; ".join(it["planned_changes"]),
+                "; ".join(it["planned_losses"]), "; ".join(it["flags"]), q]
+
+    lines = summary_lines(plan, after_apply=after_apply)
+    items = plan["items"]
+    parts = ["<!doctype html><meta charset='utf-8'><title>media-convert plan</title>",
+             "<style>body{font:14px sans-serif}td,th{border:1px solid #bbb;padding:2px 6px}"
+             "table{border-collapse:collapse}</style><h1>media-convert plan</h1><pre>%s</pre>"
+             % e("\n".join(lines)),
+             "<h2>quality</h2><pre>%s</pre>" % e("\n".join(quality_section_lines(plan))),
+             "<table><tr>" + "".join("<th>%s</th>" % e(c) for c in cols) + "</tr>"]
+    for it in items:
+        parts.append("<tr>" + "".join("<td>%s</td>" % e(str(x)) for x in row(it, quality_map)) + "</tr>")
+    parts.append("</table>")
+    return "\n".join(parts), "\n".join(lines)
+
+
+def write_reports(plan, out, quality_map=None):
+    os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as fh:
         json.dump(plan, fh, sort_keys=True, indent=1, ensure_ascii=False)
         fh.write("\n")
@@ -460,6 +742,7 @@ def write_reports(plan, out):
                 it["profile"] or "", it["size"] if it["size"] is not None else "",
                 (it["video"] or {}).get("duration") or "", "; ".join(it["planned_changes"]),
                 "; ".join(it["planned_losses"]), "; ".join(it["flags"])]
+    items = plan["items"]
     for name, sel in (("report.csv", items),
                       ("review.csv", [i for i in items if i["class"] in ("review", "repair-first")])):
         with open(os.path.join(out, name), "w", newline="", encoding="utf-8") as fh:
@@ -467,35 +750,12 @@ def write_reports(plan, out):
             w.writerow(cols)
             for it in sel:
                 w.writerow(row(it))
-    by_cls = {c: [i for i in items if i["class"] == c] for c in CLASSES}
-    by_rule = {}
-    for it in items:
-        by_rule[it["rule"]] = by_rule.get(it["rule"], 0) + 1
-    work = [i for i in items if i["class"] in ("remux", "reencode")]
-    work_bytes = sum(i["size"] or 0 for i in work)
-    re_secs = sum((i["video"] or {}).get("duration") or 0 for i in by_cls["reencode"])
-    s = plan["settings"]
-    lines = ["media-convert scan summary (read-only plan; nothing was changed)",
-             "files considered: %d" % len(items), ""]
-    lines += ["%-13s %d" % (c, len(by_cls[c])) for c in CLASSES]
-    lines += ["", "by rule: " + ", ".join("%s=%d" % kv for kv in sorted(by_rule.items())), "",
-              "to write: %d files, %.2f GiB; re-encode media time: %.1f h" % (
-                  len(work), work_bytes / 2 ** 30, re_secs / 3600.0),
-              "settings: profile=%s output=%s deinterlace=%s ac3=%s quality warnings=%s" % (
-                  s["profile"], s["output"], s["deinterlace"], s["ac3"], s["quality_warning_policy"]),
-              "next: review report.html / review.csv, then run apply (not part of this release)"]
+    lines = summary_lines(plan, after_apply=quality_map is not None)
     with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
-    e = html.escape
-    parts = ["<!doctype html><meta charset='utf-8'><title>media-convert plan</title>",
-             "<style>body{font:14px sans-serif}td,th{border:1px solid #bbb;padding:2px 6px}"
-             "table{border-collapse:collapse}</style><h1>media-convert plan</h1><pre>%s</pre>"
-             % e("\n".join(lines)), "<table><tr>" + "".join("<th>%s</th>" % e(c) for c in cols) + "</tr>"]
-    for it in items:
-        parts.append("<tr>" + "".join("<td>%s</td>" % e(str(x)) for x in row(it)) + "</tr>")
-    parts.append("</table>")
+    html_text, _ = render_report_html(plan, quality_map)
     with open(os.path.join(out, "report.html"), "w", encoding="utf-8") as fh:
-        fh.write("\n".join(parts) + "\n")
+        fh.write(html_text + "\n")
     return "\n".join(lines)
 
 

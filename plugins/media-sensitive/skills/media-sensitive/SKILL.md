@@ -1,6 +1,6 @@
 ---
 name: media-sensitive
-description: Flag photos and videos that may contain adult sexual content so the owner can review them before sharing, exporting or re-importing a library. Local and read-only - no uploads, no network during the scan. A nudity detector plus a second-opinion classifier must AGREE before a file is called sensitive; anything uncertain goes to a review list. Report thumbnails are blurred. Handles HEIC, Live Photos, sidecars and videos (scene changes plus 20 evenly spaced frames). Use when the user wants to find, review or separate sensitive/NSFW/adult media in a personal library. After review it applies the disposition the user chooses (rename with .nsfw marker, move to _sensivel/, or quarantine; permanent purge only with double confirmation) with journal, SHA-256 verification and undo.
+description: Flag photos and videos that may contain adult sexual content so the owner can review them before sharing, exporting or re-importing a library. Local and read-only - no uploads, no network during the scan. A nudity detector plus a second-opinion classifier must AGREE before a file is called sensitive; anything uncertain goes to a review list. Report thumbnails are blurred. Handles sidecars and videos (scene changes plus 20 evenly spaced frames); Live Photos and HEIC/HEIF files are NEVER analysed (user rule). Use when the user wants to find, review or separate sensitive/NSFW/adult media in a personal library. After review it applies the disposition the user chooses (rename with .nsfw marker, move to _sensivel/, or quarantine; permanent purge only with double confirmation) with journal, SHA-256 verification and undo.
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; numpy + onnxruntime (recommended) and one-time verified model downloads for the real scan. scripts/check_prereqs.sh checks them.
 metadata:
@@ -16,8 +16,21 @@ Screening aid, not a verdict. Read `references/ethics-limits.md` before the firs
 reads files and writes a report to a folder OUTSIDE the library.
 
 ## Golden rules
-1. Read-only: never writes inside the scanned folders; refuses `*.photoslibrary`; skips cloud
-   placeholders and files modified in the last 10 minutes (`--min-age`).
+
+**Exclusion rule (user, 2026-12-10): Live Photo and HEIC are never analysed.** Before any decode, frame
+sampling, thumbnail or model call, `scan.py` excludes (1) every HEIC/HEIF file - by extension
+(case-insensitive), by the `ftyp` header and by exiftool FileType/MIMEType, so a HEIC renamed `.jpg` is
+caught - and (2) every Live Photo unit, still AND motion file: any file carrying an Apple
+ContentIdentifier/MediaGroupUUID plus every file of the same folder+stem unit (JPG+MOV, HEIC+MOV) and
+its sidecars. Files whose metadata cannot be read are skipped, not analysed. Excluded files are listed
+in `plan.json` under `excluded` (reason `user rule: Live Photo/HEIC`), counted in `summary.txt`, have no
+thumbnail in `report.html`, and `apply.py`/`undo.py` refuse them even if `review.csv` or the plan is
+edited. Tell the user these files were left out; never offer to analyse them. exiftool is required.
+
+1. Read-only: never writes inside the scanned folders (reports go to `--out`, plus the
+   shared content cache below); refuses `*.photoslibrary`; skips cloud
+   placeholders and files modified in the last 10 minutes (`--min-age`) - always the whole
+   unit, never just the file.
 2. Never guess: without onnxruntime/numpy and verified models the scan stops and prints the fix.
 3. `sensitive` only when both models agree; one model alone, or any doubt, is `review`.
 4. Blurred thumbnails by default. `--no-blur` only if the user explicitly asks (it warns).
@@ -37,12 +50,56 @@ reads files and writes a report to a folder OUTSIDE the library.
    `--yes` only after the user agreed; `--offline` never uses the network.
 3. **Scan** - `python3 scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
    `--sensitive-at`, `--review-at`, `--min-age`, `--no-second-opinion` (nothing can then be
-   `sensitive`), `--no-blur`. Outputs: `plan.json`, `report.csv`, `report.html`, `summary.txt`,
-   `review.csv`, `thumbs/`.
+   `--sensitive`), `--no-blur`, `--cache FILE` (shared content cache; default under the user
+   cache dir - a second scan of an unchanged library re-hashes 0 files; a young file or a
+   cloud placeholder holds back its WHOLE unit). This skill caches hashes only (file paths
+   with sizes and SHA-256 - never exiftool rows, dates or GPS); `--cache ""` disables it,
+   deleting `<cache dir>/media-tools/shared-cache.sqlite3*` wipes it. `--exclude-list FILE`
+   (hold back listed paths' WHOLE capture units, e.g. repair-first files from
+   media-repair - applied AFTER the Live/HEIC exclusion, so a listed still never
+   leaks its motion part into the models; NFC + case-insensitive, repair-list.csv
+   accepted; reported in `skipped` with the reason, unmatched entries counted as
+   `exclude_list_unmatched`). Outputs: `plan.json`, `report.csv`, `report.html`,
+   `summary.txt`, `review.csv`, `thumbs/`.
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos).
-5. **Ask the user (always, one question at a time; never assume)**:
+5. **Tie-break (opt-in, only if the user asks)** - `review` units where the two local
+   models genuinely disagree can get a second opinion from the host agent's model:
+   one model finds the frame suggestive, the other does not (units both models
+   find suggestive stay local, even as `review`). The skill
+   never calls any API: `scan.py --export-review EXPORTDIR --tie-break-provider NAME`
+   (both required and non-blank; EXPORTDIR outside every scanned root, outside
+   `--out` and outside any Photos library; no scanned root may sit inside
+   EXPORTDIR either) writes size px UNBLURRED hit frames (`--review-size N`,
+   default 384, 16..1024; smaller sources are never upscaled, sides stay even)
+   + `review_queue.json` (schema 2, consent text, provider, units with ids +
+   frame images/instants only) + `review_sources.json` (local-only map of ids
+   to file paths, capture dates, reasons and scores: never send this file
+   anywhere) + a `.tie-break-export` marker, for disagreeing `review` units
+   only. It needs the local second opinion: with `--no-second-opinion`
+   nothing can disagree, so the queue is empty (single-model `review` units stay
+   local). Show the user the per-run consent (only frame images, unit ids and
+   instants leave this machine; file paths, names, dates and scores stay local;
+   provider named, folder private, delete after merge; if a minor is suspected:
+   STOP, report, do not export). The host agent shows only `frames/` to the
+   named provider and writes `agent_verdicts.json` (`adult|not_adult|abstain`,
+   numeric confidence 0..1, model id per unit id). Then
+   `python3 scripts/merge_tie_break.py EXPORTDIR/review_queue.json agent_verdicts.json [--delete-export]`
+   writes `tie_break_suggestions.json` (`suggest_sensitive|suggest_safe|stays_review`;
+   `abstain` or a missing verdict keeps `review`, and the file carries the queue
+   digest `queue_sha256` instead of any local path) and never rewrites `plan.json`:
+   verdicts only suggest, the user still decides in `review.csv`. The queue must
+   carry `"tool": "media-sensitive-tie-break"`. Bad verdicts
+   (unknown/duplicate/unhashable ids, bad verdict, non-numeric, unrepresentable
+   or out-of-range confidence, empty model) are refused with exit 2; a model
+   that does not mention the consented provider merges with a warning.
+   `--delete-export` needs the marker, refuses a symlinked `frames/`, removes
+   only tool-named frames (anything else in `frames/` is preserved) plus the
+   queue and sources files, and deletes before recording: a failed cleanup
+   refuses with exit 2 and records nothing. Record the suggestions, then delete
+   the export folder.
+6. **Ask the user (always, one question at a time; never assume)**:
    - Disposition: (a) **rename** with `.nsfw` before the extension (pre-selected suggestion),
      (b) **move** to `_sensivel/YYYY/` under a destination root, (c) **quarantine** in
      `_sensivel/_quarentena/` (for later removal).
@@ -50,15 +107,15 @@ reads files and writes a report to a folder OUTSIDE the library.
      `review.csv` (decision column `sensitive`) and you pass `--only review.csv`.
    - For (b)/(c): the destination root `--dest` (never inside a Photos library or a reference folder).
    - Reference folders to protect (`--reference DIR`, repeatable).
-6. **Dry run** - `python3 scripts/apply.py OUT/plan.json --disposition rename --tiers sensitive`
+7. **Dry run** - `python3 scripts/apply.py OUT/plan.json --disposition rename --tiers sensitive`
    prints every rename/move and changes nothing. Show it and get an explicit OK.
-7. **Apply** - same command plus `--apply`. Writes `journal.jsonl` and `mapping.csv` next to the plan.
+8. **Apply** - same command plus `--apply`. Writes `journal.jsonl` and `mapping.csv` next to the plan.
    Stale plans (size, mtime or SHA-256 changed) refuse the whole run: re-scan. A unit whose target
    already exists is refused and listed; others proceed (exit 3). Rename is idempotent. Every
    rename/move is SHA-256 verified; a failing unit is rolled back.
-8. **Undo** - `python3 scripts/undo.py OUT/journal.jsonl [--dry-run]` restores units whole and
+9. **Undo** - `python3 scripts/undo.py OUT/journal.jsonl [--dry-run]` restores units whole and
    refuses any unit whose file changed since apply.
-9. **Purge (only if the user asks to delete for good)** - never default, separate command:
+10. **Purge (only if the user asks to delete for good)** - never default, separate command:
    `apply.py --purge-quarantine --journal OUT/journal.jsonl` lists the quarantined files and prints a
    token; deleting needs `--yes --confirm TOKEN` (the user must see and approve the list first).
    It only deletes files the journal recorded, still byte-identical. After a purge, undo reports
@@ -70,4 +127,4 @@ frames at least 1 s apart or one very strong frame; a lone weak hit becomes `rev
 
 ## Files
 `scripts/scan.py`, `apply.py`, `undo.py`, `fetch_models.py`, `classify.py`, `frames.py`, `tiers.py`, `models.json`,
-`check_prereqs.sh`, `medialib.py` (shared copy); tests in `tests/run_tests.py`.
+`merge_tie_break.py`, `check_prereqs.sh`, `medialib.py` (shared copy); tests in `tests/run_tests.py`.
