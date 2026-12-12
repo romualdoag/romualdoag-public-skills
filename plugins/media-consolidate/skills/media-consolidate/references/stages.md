@@ -1,0 +1,94 @@
+# Stage contracts (what feeds the next stage)
+
+Authoritative: `plugins/media-consolidate/SPEC.md` section 1. This file is the
+short operator version. User decisions (P-U1..P-U4) override the SPEC default
+where noted.
+
+## 0 intake (consolidate itself)
+
+Inputs: folders and/or Takeout `.zip`/`.tgz` parts. In **copy mode** every
+Takeout part is extracted into ONE folder `WORK/<label>/` (a photo's `.json`
+is often in another part); folders are copied file by file (`copy2` to
+`<name>.consolidate-part`, fsync, SHA-256 compare, atomic rename). Skipped and
+counted: cloud placeholders, files younger than `--min-age`, anything inside
+`*.photoslibrary` (the whole source is refused). Zip-slip/tar-slip members
+are refused. Output: `plans/00-intake/plan.json`, `summary.txt`, and after
+apply `manifest.jsonl` (source, work path, size, mtime, sha256). Never writes
+into a source. In **in-place mode** (P-U1 default) intake is recorded skipped
+and the stages work directly on the given folders.
+
+## 1 repair (diagnose only, P-U2: whole-video decode)
+
+`diagnose.py` takes ONE file and has no plan/journal/undo, so the
+orchestrator loops over every media file in the work roots and stores one
+line per file in `plans/01-repair/diagnose.jsonl` (path, size, mtime, verdict,
+explanation) with `--json --full` (the whole video, not just 10 minutes).
+Resumable: a line whose `(size, mtime)` still matches is not re-run. Output:
+`summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files).
+Fixing is NOT automated: the media-repair playbooks apply file by file.
+Honest statement of today's code: convert recomputes repair itself (R1
+`repair-first`); dedup needs no exclude list (a broken byte-copy still groups
+as `exact`, harmless); organize renames broken files like any other; the
+final report says how many are known broken.
+
+## 2 dedup
+
+`scan.py WORK/<label>... --out plans/02-dedup [--reference R...] --min-age M`
+(float minutes). Outputs `plan.json` (schema 2 + manifest), `report.html`,
+`report.csv`, `summary.txt`. Apply adds `--apply` (same `--reference` list);
+losers with sidecars + Live partner go to `WORK/<label>/_duplicados/<rel>`.
+Needs media-dedup on `main` (or `--skills-dir` to it); otherwise `init`
+refuses with the install command unless the stage is skipped (warn: duplicates
+get `_0001` names, no date evidence from copies).
+
+## 3 organize
+
+`scan.py WORK/<label>... --dest DEST --out plans/03-organize --tz TZ
+--min-age M` (integer minutes). `recover_dates.py` for the review list;
+user-approved dates -> `overrides.csv` -> re-scan. Apply uses `--mode move`
+(the work area is our own verified copy, or the user's confirmed disposable
+copy). Existing `.nsfw` markers are kept (O03); `_sensivel/` in a source is
+skipped unless `--include-sensitive`. Dry-run is the default (G3): the bare
+command only prints, `+ --apply` executes with a token.
+
+## 4 sensitive (P-U3: in the default flow, asks before installs)
+
+`fetch_models.py` (consent + AGPL disclosure, its own question), then
+`scan.py DEST --out plans/04-sensitive --tz TZ --min-age M` (float minutes).
+Scan skips `_revisar`, `_duplicados`, `_sensivel` and never analyses Live
+Photo units or HEIC/HEIF (S09) - shown as excluded counts, never offered.
+Tests use `--mock` (test-only passthrough, no models). Apply with
+`--disposition rename|move|quarantine --tiers ... --dest DEST [--reference
+...]`; the disposition/tiers are chosen at `dry-run` time and recorded as the
+stage decision. Never `--purge-quarantine` (denylisted).
+
+## 5 convert (P-U4: skips `_revisar/` until dates are resolved)
+
+`scan.py <roots> --out plans/05-convert --min-age 10m [--reference R...]`
+where `<roots>` is the explicit list of `DEST/YYYY/` folders (plus
+`DEST/_revisar/` only with `--include-revisar` at scan time). `_sensivel/`,
+`_duplicados`, `media-convert-backup` are skipped by the sibling itself (G2).
+Apply defaults are the recorded ones (replace, AAC, keep interlace, warn);
+backup goes to `media-convert-backup/` next to `DEST`. Space estimate:
+planned bytes + 2x the largest item + 1 GiB margin.
+
+## Invariants (each one is a test in `tests/run_tests.py`)
+
+- I1 sources are byte-identical (SHA-256 manifest) after every stage and
+  after full undo (copy mode).
+- I2 Live still + motion end in DEST with the same name stem; convert still
+  classifies the motion part `never`; sensitive still excludes the unit.
+- I3 nothing under `_duplicados/`, `_sensivel/`, `_quarentena/`,
+  `media-convert-backup/` is scanned by a later stage.
+- I4 a `.nsfw` unit keeps the marker on every member through organize re-runs.
+
+## Sibling discovery and versions
+
+First hit wins: `--skills-dir` / `MEDIA_SKILLS_DIR`, side by side with this
+skill, the Claude Code plugin layout (UNVERIFIED - `--skills-dir` is the
+documented fallback), then the repo checkout. Minimum versions: repair 0.1.0,
+dedup 0.1.0, organize 0.1.0, sensitive 0.2.0, convert 0.1.0. Plan checks:
+dedup schema 2 + manifest/groups; organize schema 1 + tool media-organize;
+sensitive schema 1 + tool media-sensitive; convert version 1 + tool_versions.
+Capabilities are probed from script text / file presence (`--min-age`,
+`--include-sensitive`, `.nsfw`, S09 `exclusion.py`, N4b rule), never guessed.
