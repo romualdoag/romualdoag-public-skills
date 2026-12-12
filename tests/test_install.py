@@ -63,7 +63,10 @@ class Env:
                if k not in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "HERMES_HOME")}
         env["HOME"] = self.home
         env.update(extra_env or {})
-        p = subprocess.run(["bash", INSTALL] + list(args), cwd=self.cwd, env=env,
+        # explicit bash path: a bare "bash" lets Windows resolve System32\bash.exe
+        # (the WSL launcher) before PATH, running install.sh under the wrong shell.
+        bash = shutil.which("bash") or "bash"
+        p = subprocess.run([bash, INSTALL] + list(args), cwd=self.cwd, env=env,
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
         return p.returncode, p.stdout, p.stderr
 
