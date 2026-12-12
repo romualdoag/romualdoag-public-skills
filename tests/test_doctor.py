@@ -45,7 +45,7 @@ def make_fixture(tmp, rows=SYN_ROWS):
     d = os.path.join(tmp, "scripts")
     os.makedirs(d, exist_ok=True)
     shutil.copy(DOCTOR, os.path.join(d, "check_prereqs.sh"))
-    with open(os.path.join(d, "requirements.tsv"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(d, "requirements.tsv"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(HEADER)
         for name, level, check, purpose, pk, url, note in rows:
             fh.write("\t".join([name, level, check, purpose] + pk + [url, note]) + "\n")
@@ -59,10 +59,12 @@ def run(script, args, env_extra=None, path=None, stdin=""):
     if path is not None:
         env["PATH"] = path
     env.update(env_extra or {})
-    # Git Bash dirname() chokes on C:\-style argv[0]: the fixture script would
-    # then miss its requirements.tsv. Forward slashes are valid on every OS.
-    script_fwd = script.replace(os.sep, "/")
-    p = subprocess.run([BASH, script_fwd] + args, env=env, input=stdin, capture_output=True, text=True, timeout=120)
+    # Invoke via cwd + ./basename: BASH_SOURCE then carries no drive letter
+    # or backslashes, so the script's dirname()/HERE resolution works on
+    # every shell (Git Bash on Windows mangles `C:\...` argv paths).
+    script_dir, script_base = os.path.split(os.path.abspath(script))
+    p = subprocess.run([BASH, "./" + script_base] + args, env=env, input=stdin,
+                       capture_output=True, text=True, timeout=120, cwd=script_dir)
     return p.returncode, p.stdout, p.stderr
 
 
@@ -238,6 +240,11 @@ def fake_python(tmp, minor):
     with open(f, "w", newline="\n") as fh:  # LF even on Windows: the kernel parses #! lines
         fh.write("#!/bin/sh\necho 3.%d\n" % minor)
     os.chmod(f, 0o755)
+    if os.name == "nt":
+        # native chmod only clears the readonly flag: the execute ACE Git Bash
+        # checks ([ -x ], shebang exec) must come from chmod inside MSYS.
+        subprocess.run([BASH, "-c", 'chmod +x "$1"', "_", f.replace(os.sep, "/")],
+                       capture_output=True, timeout=60)
     return f
 
 
@@ -302,25 +309,26 @@ def check_windows_venv(fail, tmp):
     """Windows (DOCTOR_UNAME=MINGW*): the onnx venv recipe must use Scripts/, not bin/."""
     script = os.path.join(ROOT, "plugins", "media-sensitive", "skills", "media-sensitive", "scripts", "check_prereqs.sh")
     cache = os.path.join(tmp, "wincache")
-    fakes = {m: fake_python(tmp, m) for m in (9, 13)}
-    venv = os.path.join(cache, "media-sensitive", "venv")
+    # forward slashes: recipe strings (%q-quoted) stay identical on every OS
+    fscache = cache.replace(os.sep, "/")
+    fakes = {m: fake_python(tmp, m).replace(os.sep, "/") for m in (9, 13)}
+    fvenv = fscache + "/media-sensitive/venv"
 
     def notes_of(out):
         return "\n".join(json.loads(out)["notes"])
 
     env = {"DOCTOR_PYVER": "3.15", "DOCTOR_PY_CANDIDATES": " ".join([fakes[9], fakes[13]]),
-           "XDG_CACHE_HOME": cache, "DOCTOR_PM": "winget", "MEDIA_SENSITIVE_PYTHON": "",
+           "XDG_CACHE_HOME": fscache, "DOCTOR_PM": "winget", "MEDIA_SENSITIVE_PYTHON": "",
            "DOCTOR_UNAME": "MINGW64_NT-10.0-26100"}
     rc, out, _ = run(script, ["--json"], env)
     n = notes_of(out)
-    want = "%s -m venv %s && %s/pip install numpy onnxruntime==1.32.0" % (fakes[13], venv, os.path.join(venv, "Scripts"))
+    want = "%s -m venv %s && %s/Scripts/pip install numpy onnxruntime==1.32.0" % (fakes[13], fvenv, fvenv)
     if want not in n:
         fail("onnx windows: expected a Scripts/ venv recipe, got: %s" % n)
     if "/bin/pip install" in n or "/bin/python" in n:
         fail("onnx windows: venv recipe must not use bin/ on Windows: %s" % n)
-    # POSIX control: same inputs without the override keep bin/
-    env2 = dict(env)
-    del env2["DOCTOR_UNAME"]
+    # POSIX control: the same inputs under a Linux uname keep bin/
+    env2 = dict(env, DOCTOR_UNAME="Linux")
     n2 = notes_of(run(script, ["--json"], env2)[1])
     if "/bin/pip install" not in n2:
         fail("onnx posix: venv recipe must still use bin/: %s" % n2)

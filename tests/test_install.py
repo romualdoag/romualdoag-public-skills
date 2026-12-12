@@ -20,6 +20,19 @@ SKILLS = sorted(os.path.basename(os.path.dirname(p)) for p in
 BACKUP_REL = ".local/share/romualdoag-public-skills/backups"
 
 # agent -> (user-level folder relative to HOME, project-level folder relative to cwd)
+def _sh(p):
+    """Native path -> Git-Bash spelling (/c/...) for argv/env of POSIX scripts.
+
+    install.sh's norm() treats anything not starting with `/` as relative, so
+    a native `C:\\...` --dir would land inside the cwd; the MSYS spelling keeps
+    it absolute. Identity on POSIX.
+    """
+    fwd = p.replace(os.sep, "/")
+    if len(fwd) >= 2 and fwd[1] == ":" and fwd[0].isalpha():
+        return "/" + fwd[0].lower() + fwd[2:]
+    return fwd
+
+
 AGENTS = {
     "claude": (".claude/skills", ".claude/skills"),
     "codex": (".agents/skills", ".agents/skills"),
@@ -59,6 +72,20 @@ class Env:
         os.makedirs(self.cwd)
 
     def run(self, *args, extra_env=None):
+        # --dir values go to a POSIX script: pass the Git-Bash spelling so a
+        # native `C:\...` path stays absolute (install.sh norm() treats any
+        # non-`/` path as relative). Reads below still use the native path:
+        # both spellings address the same directory.
+        fixed = []
+        want_path = False
+        for a in args:
+            if want_path:
+                a = _sh(a)
+                want_path = False
+            if a == "--dir":
+                want_path = True
+            fixed.append(a)
+        args = fixed
         env = {k: v for k, v in os.environ.items()
                if k not in ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "HERMES_HOME")}
         env["HOME"] = self.home
@@ -129,8 +156,8 @@ def run_all():
     try:
         cfg = os.path.join(e.tmp, "cfg")
         hh = os.path.join(e.tmp, "hh")
-        e.run("--agent", "opencode", extra_env={"XDG_CONFIG_HOME": cfg})
-        e.run("--agent", "hermes", extra_env={"HERMES_HOME": hh})
+        e.run("--agent", "opencode", extra_env={"XDG_CONFIG_HOME": _sh(cfg)})
+        e.run("--agent", "hermes", extra_env={"HERMES_HOME": _sh(hh)})
         check(skill_files(cfg) == expected("opencode/skills"), "XDG_CONFIG_HOME not honoured")
         check(skill_files(hh) == expected("skills"), "HERMES_HOME not honoured")
         check(skill_files(e.home) == [], "env overrides also wrote into HOME")
@@ -238,6 +265,17 @@ def run_all():
               "flattened-name collision lost a backup: %d" % len(e.backups()))
         # symlink install, then replace it
         lk = os.path.join(e.tmp, "lnk")
+        try:
+            probe = os.path.join(e.tmp, "symlink-probe-target")
+            open(probe, "w").write("x")
+            os.symlink(probe, os.path.join(e.tmp, "symlink-probe-link"))
+            os.unlink(os.path.join(e.tmp, "symlink-probe-link"))
+            can_symlink = True
+        except OSError:
+            can_symlink = False
+            print("SKIP --link checks (no symlink privilege here)")
+        if not can_symlink:
+            return failures
         e.run("--dir", lk, "--link")
         check(all(os.path.islink(os.path.join(lk, s)) for s in SKILLS), "--link did not create symlinks")
         rc, _o, err = e.run("--dir", lk, "--force")
