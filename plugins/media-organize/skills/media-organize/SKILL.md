@@ -112,10 +112,13 @@ sequence suffixes, target years, skipped files, warnings.
 `PLAN_DIR/review.csv` lists `suspicious`, `undated`, `low-confidence` and
 `conflict` items with every candidate date and why it was rejected. Then:
 ```bash
-python3 -I scripts/recover_dates.py PLAN_DIR --tz America/Sao_Paulo [--search OTHER_LIBRARY ...] [--sheets]
+python3 -I scripts/recover_dates.py PLAN_DIR --tz America/Sao_Paulo [--search OTHER_LIBRARY-or-DEDUP_PLAN.json ...] [--sheets]
 ```
 It looks for the same content in other libraries, dates printed in the image
-(OCR), dates in names, and neighbouring files; `--sheets` makes contact sheets
+(OCR), dates in names, and neighbouring files; `--search` also accepts a
+`media-dedup` plan.json (schema 2): every review item is matched against its
+dedup group members and their capture dates are used as evidence (suggestion
+only - nothing is ever auto-applied). `--sheets` makes contact sheets
 you can look at (or show the user) to recognise the event. Details:
 [references/date-recovery.md](references/date-recovery.md).
 **Propose, don't apply:** write the dates the user approves into

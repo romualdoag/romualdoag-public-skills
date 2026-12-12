@@ -14,7 +14,7 @@ Typical cases:
 
 | Evidence | How | Confidence |
 |---|---|---|
-| Same content in another library | `--search DIR...`: identical bytes, or same duration + aspect + matching frames for videos; the other copy's date is resolved with the same rules | high |
+| Same content in another library | `--search DIR...`: identical bytes, or same duration + aspect + matching frames for videos (the other copy's date is resolved with the same rules); `--search DEDUP_PLAN.json`: a `media-dedup` plan.json (schema 2, other schemas are refused) whose group members' capture dates are used as evidence — entries changed since the dedup scan (size/mtime/sha256) are skipped, members that disagree are reported as a conflict, a sibling that still exists is re-resolved with the same rules (raw `dto` is only a medium fallback) | `exact`: high; `same`: medium (visual match, verify — never `related`) |
 | Date printed in the picture | OCR (`ffmpeg` with the `ocr` filter - Homebrew `ffmpeg-full`) on the first seconds of videos / on images; dd/mm/yyyy and yyyy-mm-dd | medium |
 | Name | Unix timestamps (`RPReplay_Final…`), camera patterns | medium |
 | Neighbours | date range of good files in the same source folder/album | hint only |

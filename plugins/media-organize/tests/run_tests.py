@@ -6,6 +6,7 @@ Builds a fake library (ffmpeg test patterns + exiftool-written metadata),
 runs scan.py, checks every planned name, then apply/undo in copy and move mode.
 """
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -2122,6 +2123,277 @@ def g5_unit_exclusion(w):
     return r
 
 
+def dedup_search_tests(w):
+    """O01: recover_dates.py --search accepts a media-dedup plan.json (schema 2).
+
+    Fixture: an undated file (suspect) + a dedup group member with a good date;
+    the member's capture date must show up as a suggestion in recovery.csv.
+    Fails on the old code: it walked the .json path as a folder, found nothing,
+    and reported confidence 'none'.
+    """
+    r = {}
+    lib6 = f"{w}/lib6"
+    suspect = f"{lib6}/suspect.jpg"
+    good = f"{lib6}/good/IMG_good.jpg"
+    jpg(suspect, "red")  # no EXIF at all -> undated -> review
+    jpg(good, "blue")
+    exif(good, "-DateTimeOriginal=2021:06:07 08:09:10")
+    before = tree(lib6)
+    run_scan(lib6, f"{w}/dest6", f"{w}/plan6")
+    rev = list(csv.DictReader(open(f"{w}/plan6/review.csv", encoding="utf-8")))
+    r["O01 suspect is in review.csv"] = any(x["path"] == os.path.abspath(suspect) for x in rev)
+    # synthetic dedup plan.json (schema 2, only the keys recover_dates reads)
+    dplan = {"created": "2026-01-01T00:00:00", "roots": [lib6], "schema": 2, "manifest": {},
+             "reference": None,
+             "groups": [{"tier": "exact", "keeper": os.path.abspath(good), "members": [
+                 {"path": os.path.abspath(good), "keep": True, "keeper": True,
+                  "dto": "2021-06-07 08:09:10"},
+                 {"path": os.path.abspath(suspect), "keep": False, "keeper": False, "dto": ""}],
+                 "metadata_hints": []}],
+             "related": [], "skipped": [], "files": {}}
+    os.makedirs(f"{w}/dedup_plan", exist_ok=True)
+    json.dump(dplan, open(f"{w}/dedup_plan/plan.json", "w"))
+    # without --search: nothing suggests a date
+    sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", f"{w}/plan6",
+        "--tz", TZ, "--no-ocr"])
+    rec0 = {x["path"]: x for x in csv.DictReader(open(f"{w}/plan6/recovery.csv", encoding="utf-8"))}
+    r["O01 no suggestion without --search"] = rec0[os.path.abspath(suspect)]["confidence"] == "none"
+    # with the dedup plan: the member's date is suggested (never applied)
+    sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", f"{w}/plan6",
+        "--tz", TZ, "--no-ocr", "--search", f"{w}/dedup_plan/plan.json"])
+    rec = {x["path"]: x for x in csv.DictReader(open(f"{w}/plan6/recovery.csv", encoding="utf-8"))}
+    row = rec.get(os.path.abspath(suspect), {})
+    r["O01 dedup member date suggested"] = row.get("suggested_datetime", "").startswith("2021-06-07 08:09:10")
+    r["O01 suggestion is high confidence"] = row.get("confidence") == "high"
+    r["O01 evidence names the dedup member"] = ("dedup group member" in row.get("evidence", "")
+                                                and "IMG_good.jpg" in row.get("evidence", ""))
+    r["O01 nothing auto-applied"] = tree(lib6) == before and row.get("approved_datetime", "") == ""
+    # a bogus --search .json is refused instead of silently ignored
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", f"{w}/plan6",
+            "--search", f"{w}/dedup_plan/missing.json"], ok=False)
+    r["O01 missing plan.json is refused"] = p.returncode != 0
+    return r
+
+
+def file_sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_dedup_plan(path, lib, groups, roots=None, schema=2):
+    """Synthetic media-dedup plan.json (schema 2) with real files/manifest records.
+
+    Every member path that exists on disk gets its current size+mtime recorded
+    in `files` and size+mtime_ns+sha256 in `manifest`, like the real scan.py;
+    `schema=None` writes a plan without a schema key.
+    """
+    files, manifest = {}, {}
+    for g in groups:
+        for m in g.get("members", []):
+            p = m.get("path", "")
+            if p and os.path.exists(p):
+                st = os.stat(p)
+                files.setdefault(p, [st.st_size, st.st_mtime])
+                manifest.setdefault(p, {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                        "sha256": file_sha(p)})
+    dplan = {"created": "2026-01-01T00:00:00", "roots": roots if roots is not None else [lib],
+             "schema": schema, "manifest": manifest, "reference": None,
+             "groups": groups, "related": [], "skipped": [], "files": files}
+    if schema is None:
+        del dplan["schema"]
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    json.dump(dplan, open(path, "w"))
+    return dplan
+
+
+def run_recover(plan_dir, *search, ok=True):
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", plan_dir,
+            "--tz", TZ, "--no-ocr", *(("--search", *search) if search else [])], ok=ok)
+    rec = {}
+    rp = os.path.join(plan_dir, "recovery.csv")
+    if os.path.exists(rp):
+        rec = {x["path"]: x for x in csv.DictReader(open(rp, encoding="utf-8"))}
+    return p, rec
+
+
+def dedup_fixes_tests(w):
+    """O01 review fixes: stale plans, tier confidence, re-resolved dates, match warnings.
+
+    Each fixture fails on the old code for a behavioural reason (old code
+    trusted the raw dto at high confidence, ignored files/manifest, and said
+    nothing when nothing matched): stale siblings were still suggested, `same`
+    and `related` suggested at high, the dto won over the sibling's real EXIF
+    date, the first member won over disagreeing members, and foreign plans and
+    missing/wrong schemas passed silently.
+    """
+    r = {}
+
+    def group(tier, keeper, *members):
+        ms = [{"path": keeper, "keep": True, "keeper": True, "dto": members[0][1]}]
+        ms += [{"path": p, "keep": False, "keeper": False, "dto": d} for p, d in members[1:]]
+        return {"tier": tier, "keeper": keeper, "members": ms, "metadata_hints": []}
+
+    # --- F1: a sibling changed since the dedup scan is skipped and counted ---
+    lib = f"{w}/lib7stale"
+    suspect, good = f"{lib}/suspect.jpg", f"{lib}/good/IMG_good.jpg"
+    jpg(suspect, "red"); jpg(good, "blue")
+    exif(good, "-DateTimeOriginal=2021:06:07 08:09:10")
+    run_scan(lib, f"{w}/dest7stale", f"{w}/plan7stale")
+    ag, asu = os.path.abspath(good), os.path.abspath(suspect)
+    write_dedup_plan(f"{w}/dp7stale/plan.json", lib, [group("exact", ag, (ag, "2021-06-07 08:09:10"),
+                                                             (asu, ""))])
+    open(good, "wb").write(os.urandom(2048))  # sabotage: replaced after the dedup scan
+    p, rec = run_recover(f"{w}/plan7stale", f"{w}/dp7stale/plan.json")
+    row = rec.get(asu, {})
+    r["O01 stale sibling is skipped, not suggested"] = \
+        row.get("confidence") == "none" and row.get("suggested_datetime", "") == ""
+    r["O01 stale entries are counted on stderr"] = \
+        "1 stale dedup entries ignored - re-run media-dedup scan" in p.stderr
+    r["O01 matched review items are reported"] = "matched 1 of 1 review items" in p.stderr
+
+    # --- F1b: same size + same mtime, different bytes: only sha256 catches it ---
+    lib = f"{w}/lib7sha"
+    suspect, good = f"{lib}/suspect.jpg", f"{lib}/good/IMG_good.jpg"
+    jpg(suspect, "red"); jpg(good, "blue")
+    exif(good, "-DateTimeOriginal=2021:06:07 08:09:10")
+    run_scan(lib, f"{w}/dest7sha", f"{w}/plan7sha")
+    ag, asu = os.path.abspath(good), os.path.abspath(suspect)
+    write_dedup_plan(f"{w}/dp7sha/plan.json", lib, [group("exact", ag, (ag, "2021-06-07 08:09:10"),
+                                                          (asu, ""))])
+    st = os.stat(good)
+    open(good, "wb").write(b"\x00" * st.st_size)  # same size, garbage content
+    os.utime(good, ns=(st.st_atime_ns, st.st_mtime_ns))  # same mtime back
+    p, rec = run_recover(f"{w}/plan7sha", f"{w}/dp7sha/plan.json")
+    row = rec.get(asu, {})
+    r["O01 sha256 catches same-size same-mtime rewrite"] = \
+        row.get("confidence") == "none" and "stale dedup entries ignored" in p.stderr
+
+    # --- F2: `same` is medium (visual match), `related` is never evidence ---
+    lib = f"{w}/lib7tier"
+    suspect, good = f"{lib}/suspect.jpg", f"{lib}/good/IMG_good.jpg"
+    jpg(suspect, "red"); jpg(good, "blue")
+    exif(good, "-DateTimeOriginal=2021:06:07 08:09:10")
+    run_scan(lib, f"{w}/dest7tier", f"{w}/plan7tier")
+    ag, asu = os.path.abspath(good), os.path.abspath(suspect)
+    write_dedup_plan(f"{w}/dp7same/plan.json", lib, [group("same", ag, (ag, "2021-06-07 08:09:10"),
+                                                             (asu, ""))])
+    _, rec = run_recover(f"{w}/plan7tier", f"{w}/dp7same/plan.json")
+    row = rec.get(asu, {})
+    r["O01 same tier suggests at medium"] = row.get("confidence") == "medium" \
+        and row.get("suggested_datetime", "").startswith("2021-06-07 08:09:10")
+    r["O01 same tier evidence says visual match, verify"] = \
+        "visual match, verify" in row.get("evidence", "")
+    write_dedup_plan(f"{w}/dp7rel/plan.json", lib, [group("related", ag, (ag, "2021-06-07 08:09:10"),
+                                                              (asu, ""))])
+    _, rec = run_recover(f"{w}/plan7tier", f"{w}/dp7rel/plan.json")
+    r["O01 related tier is never suggested"] = rec.get(asu, {}).get("confidence") == "none"
+
+    # --- F3a: the sibling's real EXIF date wins over a wrong dto ---
+    lib = f"{w}/lib7re"
+    suspect, good = f"{lib}/suspect.jpg", f"{lib}/good/IMG_good.jpg"
+    jpg(suspect, "red"); jpg(good, "blue")
+    exif(good, "-DateTimeOriginal=2022:02:02 02:02:02")
+    run_scan(lib, f"{w}/dest7re", f"{w}/plan7re")
+    ag, asu = os.path.abspath(good), os.path.abspath(suspect)
+    write_dedup_plan(f"{w}/dp7re/plan.json", lib, [group("exact", ag, (ag, "2020-01-01 00:00:00"),
+                                                           (asu, ""))])
+    _, rec = run_recover(f"{w}/plan7re", f"{w}/dp7re/plan.json")
+    row = rec.get(asu, {})
+    r["O01 sibling EXIF date wins over dto"] = \
+        row.get("suggested_datetime", "").startswith("2022-02-02 02:02:02")
+    r["O01 re-resolved exact stays high"] = row.get("confidence") == "high"
+
+    # --- F3b: sibling gone from disk: dto fallback at medium ---
+    lib = f"{w}/lib7dto"
+    suspect = f"{lib}/suspect.jpg"
+    jpg(suspect, "red")
+    run_scan(lib, f"{w}/dest7dto", f"{w}/plan7dto")
+    asu = os.path.abspath(suspect)
+    gone = os.path.abspath(f"{lib}/gone/IMG_gone.jpg")  # never created
+    write_dedup_plan(f"{w}/dp7dto/plan.json", lib, [group("exact", gone, (gone, "2021-06-07 08:09:10"),
+                                                               (asu, ""))])
+    _, rec = run_recover(f"{w}/plan7dto", f"{w}/dp7dto/plan.json")
+    row = rec.get(asu, {})
+    r["O01 missing sibling falls back to dto at medium"] = \
+        row.get("suggested_datetime", "").startswith("2021-06-07 08:09:10") \
+        and row.get("confidence") == "medium"
+
+    # --- F3c: members that disagree by > 2 s are a conflict, not the first ---
+    lib = f"{w}/lib7conf"
+    suspect = f"{lib}/suspect.jpg"
+    g1, g2 = f"{lib}/g1/IMG_1.jpg", f"{lib}/g2/IMG_2.jpg"
+    jpg(suspect, "red"); jpg(g1, "blue"); jpg(g2, "green")
+    exif(g1, "-DateTimeOriginal=2021:01:01 00:00:00")
+    exif(g2, "-DateTimeOriginal=2021:01:01 00:00:10")
+    run_scan(lib, f"{w}/dest7conf", f"{w}/plan7conf")
+    asu, a1, a2 = os.path.abspath(suspect), os.path.abspath(g1), os.path.abspath(g2)
+    write_dedup_plan(f"{w}/dp7conf/plan.json", lib,
+                     [{"tier": "exact", "keeper": a1, "members": [
+                         {"path": a1, "keep": True, "keeper": True, "dto": "2021-01-01 00:00:00"},
+                         {"path": a2, "keep": False, "keeper": False, "dto": "2021-01-01 00:00:10"},
+                         {"path": asu, "keep": False, "keeper": False, "dto": ""}],
+                       "metadata_hints": []}])
+    _, rec = run_recover(f"{w}/plan7conf", f"{w}/dp7conf/plan.json")
+    row = rec.get(asu, {})
+    r["O01 disagreeing members are a conflict, not a suggestion"] = \
+        row.get("confidence") == "none" and "conflict" in row.get("evidence", "")
+
+    # --- F4a: a plan from another library matches nothing and warns ---
+    lib = f"{w}/lib7zero"
+    suspect = f"{lib}/suspect.jpg"
+    jpg(suspect, "red")
+    run_scan(lib, f"{w}/dest7zero", f"{w}/plan7zero")
+    asu = os.path.abspath(suspect)
+    write_dedup_plan(f"{w}/dp7zero/plan.json", f"{w}/otherlib",
+                     [group("exact", f"{w}/otherlib/keep.jpg",
+                            (f"{w}/otherlib/keep.jpg", "2021-06-07 08:09:10"),
+                            (f"{w}/otherlib/suspect.jpg", ""))],
+                     roots=[f"{w}/otherlib"])
+    p, rec = run_recover(f"{w}/plan7zero", f"{w}/dp7zero/plan.json")
+    r["O01 zero matches are reported"] = "matched 0 of 1 review items" in p.stderr
+    r["O01 zero matches warn"] = "warning" in p.stderr and "another library" in p.stderr
+    r["O01 foreign roots warn"] = "do not overlap" in p.stderr
+    r["O01 foreign plan suggests nothing"] = rec.get(asu, {}).get("confidence") == "none"
+
+    # --- F4b: plans without schema 2 are refused ---
+    lib = f"{w}/lib7schema"
+    suspect, good = f"{lib}/suspect.jpg", f"{lib}/good/IMG_good.jpg"
+    jpg(suspect, "red"); jpg(good, "blue")
+    exif(good, "-DateTimeOriginal=2021:06:07 08:09:10")
+    run_scan(lib, f"{w}/dest7schema", f"{w}/plan7schema")
+    ag, asu = os.path.abspath(good), os.path.abspath(suspect)
+    g = [group("exact", ag, (ag, "2021-06-07 08:09:10"), (asu, ""))]
+    write_dedup_plan(f"{w}/dp7noschema/plan.json", lib, g, schema=None)
+    p, _ = run_recover(f"{w}/plan7schema", f"{w}/dp7noschema/plan.json", ok=False)
+    r["O01 plan without schema is refused"] = p.returncode != 0 and "refusing" in p.stderr
+    write_dedup_plan(f"{w}/dp7future/plan.json", lib, g, schema=999)
+    p, _ = run_recover(f"{w}/plan7schema", f"{w}/dp7future/plan.json", ok=False)
+    r["O01 plan with unknown schema is refused"] = p.returncode != 0 and "refusing" in p.stderr
+
+    # --- F4c: symlinked mounts match via realpath ---
+    lib = f"{w}/lib7link"
+    suspect, good = f"{lib}/suspect.jpg", f"{lib}/good/IMG_good.jpg"
+    jpg(suspect, "red"); jpg(good, "blue")
+    exif(good, "-DateTimeOriginal=2021:06:07 08:09:10")
+    run_scan(lib, f"{w}/dest7link", f"{w}/plan7link")
+    link = f"{w}/linklib"
+    if os.path.islink(link) or os.path.exists(link):
+        os.unlink(link)
+    os.symlink(lib, link)
+    lg, lsu = os.path.abspath(f"{link}/good/IMG_good.jpg"), os.path.abspath(f"{link}/suspect.jpg")
+    write_dedup_plan(f"{w}/dp7link/plan.json", link, [group("exact", lg, (lg, "2021-06-07 08:09:10"),
+                                                                (lsu, ""))],
+                     roots=[link])
+    p, rec = run_recover(f"{w}/plan7link", f"{w}/dp7link/plan.json")
+    row = rec.get(os.path.abspath(suspect), {})
+    r["O01 symlinked plan paths still match"] = \
+        row.get("suggested_datetime", "").startswith("2021-06-07 08:09:10")
+    return r
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
@@ -2330,6 +2602,8 @@ def main():
     jpg(f"{lib2}/t/IMG_7777.jpg")
     _, outA2 = run_scan(lib2, dest2 + "x", f"{w}/planA2")
     loops["L12 warns about missing Takeout json"] = "extract ALL Takeout zip parts" in outA2
+    loops.update(dedup_search_tests(w))
+    loops.update(dedup_fixes_tests(w))
     loops.update(nsfw_tests(w))
     loops.update(dryrun_default_tests(w))
     loops.update(google_unit_tests())

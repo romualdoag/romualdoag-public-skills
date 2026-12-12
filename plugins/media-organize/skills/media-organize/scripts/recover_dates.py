@@ -2,12 +2,15 @@
 """Look for evidence of the real capture date of files sent to review. READ-ONLY.
 
 Usage:
-  python3 -I recover_dates.py PLAN_DIR [--search DIR ...] [--tz NAME] [--no-ocr]
-                              [--sheets]
+  python3 -I recover_dates.py PLAN_DIR [--search DIR-or-DEDUP_PLAN.json ...] [--tz NAME]
+                              [--no-ocr] [--sheets]
 
 For every row of PLAN_DIR/review.csv it gathers:
   1. copies of the same content in other libraries (--search), with their dates
-     (exact bytes, or for videos: same duration + same frames);
+     (exact bytes, or for videos: same duration + same frames). Each --search
+     argument is either a library folder or a media-dedup plan.json (schema 2):
+     every file is then also matched against its dedup group members, whose
+     capture dates are used as evidence;
   2. dates in the filename (Unix timestamps, camera patterns) - already in review.csv;
   3. OCR of dates printed in the first seconds of videos / in images
      (needs an ffmpeg with the 'ocr' filter, e.g. Homebrew ffmpeg-full);
@@ -84,6 +87,142 @@ def frames_sig(path, duration, n=3, size=16):
 
 def sig_distance(a, b):
     return sum(abs(x - y) for fa, fb in zip(a, b) for x, y in zip(fa, fb)) / (len(a) * len(a[0]))
+
+
+def parse_dto(s):
+    """Parse a media-dedup member capture date ("YYYY-MM-DD HH:MM[:SS]"). None if unusable."""
+    if not s or not isinstance(s, str):
+        return None
+    try:
+        d = dt.datetime.fromisoformat(s.strip())
+    except ValueError:
+        return None
+    if not (1990 <= d.year <= dt.datetime.now().year):
+        return None
+    return d
+
+
+def plan_entry_fresh(path, files, manifest):
+    """Check a dedup-plan record against the file on disk.
+
+    Compares the current size + mtime with the plan's `files` entry and, when
+    the path is in `manifest`, with size + mtime_ns + sha256. Returns
+    (True, "") when fresh, (False, reason) on any mismatch. Paths recorded in
+    neither index (minimal hand-written plans) are unstamped and assumed fresh.
+    """
+    rec, mani = files.get(path), manifest.get(path)
+    if rec is None and mani is None:
+        return True, ""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False, "missing from disk (deleted or moved since the dedup scan)"
+    if rec is not None:
+        try:
+            size, mtime = rec
+        except (TypeError, ValueError):
+            size, mtime = None, None
+        if size is not None and st.st_size != size:
+            return False, f"size changed since the dedup scan ({size} -> {st.st_size})"
+        if mtime is not None and abs(st.st_mtime - float(mtime)) > 1:
+            return False, "mtime changed since the dedup scan"
+    if isinstance(mani, dict):
+        if "size" in mani and st.st_size != mani["size"]:
+            return False, f"size changed since the dedup scan ({mani['size']} -> {st.st_size})"
+        if "mtime_ns" in mani and st.st_mtime_ns != mani["mtime_ns"]:
+            return False, "mtime changed since the dedup scan"
+        if mani.get("sha256") and sha256(path) != mani["sha256"]:
+            return False, "content changed since the dedup scan (sha256)"
+    return True, ""
+
+
+def _paths_overlap(roots, sources):
+    """True when any dedup root equals or nests with any organize source."""
+    for r in roots:
+        for s in sources:
+            if r == s or r.startswith(s + os.sep) or s.startswith(r + os.sep):
+                return True
+    return False
+
+
+def load_dedup_members(plan_paths):
+    """Map every absolute file path to its dedup group siblings.
+
+    Returns (members, meta): members is {realpath: [(sibling_realpath, tier,
+    dto), ...]} (realpath on both sides so symlinked mounts still match);
+    meta holds the merged `files` / `manifest` freshness indexes (keyed by
+    realpath), the plans' `roots` and the plan paths. Only `exact` and `same`
+    tiers become evidence - `related` pairs are separate shots (see #70) and
+    never date evidence. Plans that cannot be read, are not JSON objects with
+    a "groups" list, or do not carry exactly `"schema": 2` are fatal:
+    silently ignoring them could lose evidence (or invent it from another
+    tool's format).
+    """
+    members = defaultdict(list)
+    files, manifest, roots = {}, {}, []
+    for plan_path in plan_paths:
+        if not os.path.isfile(plan_path):
+            print(f"error: --search plan not found: {plan_path}", file=sys.stderr)
+            sys.exit(2)
+        try:
+            with open(plan_path, encoding="utf-8") as f:
+                dplan = json.load(f)
+        except (OSError, ValueError) as e:
+            print(f"error: cannot read dedup plan {plan_path}: {e}", file=sys.stderr)
+            sys.exit(2)
+        if not isinstance(dplan, dict) or not isinstance(dplan.get("groups"), list):
+            print(f"error: {plan_path} is not a dedup plan (no 'groups' list) - "
+                  f"pass a media-dedup plan.json or a library folder", file=sys.stderr)
+            sys.exit(2)
+        if dplan.get("schema") != 2:
+            if "schema" not in dplan:
+                print(f"error: refusing dedup plan without a 'schema' key: {plan_path} "
+                      f"(made by an older media-dedup scan.py): re-run the media-dedup "
+                      f"scan.py to make a new plan", file=sys.stderr)
+            else:
+                print(f"error: refusing dedup plan with unsupported schema {dplan['schema']!r}: "
+                      f"{plan_path} (this recover_dates.py handles media-dedup schema 2): "
+                      f"update media-organize and re-run the media-dedup scan.py", file=sys.stderr)
+            sys.exit(2)
+        for p, rec in (dplan.get("files") or {}).items():
+            files[os.path.realpath(p)] = rec
+        for p, rec in (dplan.get("manifest") or {}).items():
+            manifest[os.path.realpath(p)] = rec
+        roots.extend(dplan.get("roots") or [])
+        for g in dplan["groups"]:
+            if not isinstance(g, dict):
+                continue
+            tier = g.get("tier", "?")
+            if tier not in ("exact", "same"):
+                continue  # `related` pairs are separate shots - never date evidence
+            mbrs = g.get("members") or []
+            paths = [m.get("path") for m in mbrs if isinstance(m, dict) and m.get("path")]
+            for m in mbrs:
+                if not isinstance(m, dict) or not m.get("path"):
+                    continue
+                key = os.path.realpath(m["path"])
+                for sp in paths:
+                    rsp = os.path.realpath(sp)
+                    if rsp == key:
+                        continue
+                    sib = next((x for x in mbrs if x.get("path") == sp), {})
+                    members[key].append((rsp, tier, sib.get("dto", "")))
+    return members, {"files": files, "manifest": manifest, "roots": roots,
+                     "plans": list(plan_paths)}
+
+
+def split_search(search):
+    """Split --search arguments into (library folders, dedup plan.json files)."""
+    dirs, plans = [], []
+    for p in search:
+        if p.lower().endswith(".json"):
+            if not os.path.isfile(p):
+                print(f"error: --search plan not found: {p}", file=sys.stderr)
+                sys.exit(2)
+            plans.append(p)
+        else:
+            dirs.append(p)
+    return dirs, plans
 
 
 def ocr_dates(path, is_video):
@@ -168,10 +307,31 @@ def main():
             folder_dates[os.path.dirname(g["main"])].append(g["date"]["datetime"])
 
     # index of the search libraries (size -> paths; duration for videos)
+    # plus dedup group members from any --search plan.json
+    search_dirs, plan_files = split_search(search)
+    dedup_members, dedup_meta = load_dedup_members(plan_files)
+    matched, stale = 0, 0
+    if plan_files:
+        print(f"loaded {len(plan_files)} dedup plan(s): "
+              f"{sum(len(v) for v in dedup_members.values())} group membership(s) ...",
+              file=sys.stderr)
+        matched = sum(1 for r in rows if os.path.realpath(r["path"]) in dedup_members)
+        print(f"matched {matched} of {len(rows)} review items in the dedup plan(s)",
+              file=sys.stderr)
+        if matched == 0:
+            print("warning: matched 0 review items in the dedup plan(s) - the plan "
+                  "may be from another library or mount point", file=sys.stderr)
+        org_sources = [os.path.realpath(s) for s in plan.get("sources", [])]
+        dedup_roots = [os.path.realpath(rt) for rt in dedup_meta["roots"]]
+        if dedup_roots and org_sources and not _paths_overlap(dedup_roots, org_sources):
+            print(f"warning: dedup plan roots {dedup_meta['roots']} do not overlap "
+                  f"the organize plan sources {plan.get('sources', [])} - the plan "
+                  f"may be from another library", file=sys.stderr)
     by_size, videos = defaultdict(list), []
-    if search:
-        print(f"indexing {len(search)} search folder(s) ...", file=sys.stderr)
-        for root in search:
+    vid_meta = {}
+    if search_dirs:
+        print(f"indexing {len(search_dirs)} search folder(s) ...", file=sys.stderr)
+        for root in search_dirs:
             for d, dirs, files in os.walk(root):
                 dirs[:] = [x for x in dirs if not x.startswith(".") and not x.lower().endswith(".photoslibrary")]
                 for f in files:
@@ -186,13 +346,26 @@ def main():
                     if e in ml.VIDEO_EXT:
                         videos.append(p)
         vid_meta = {p: probe(p) for p in videos}
+    # re-resolve every dedup sibling that still exists with the same date rules
+    # the folder --search path uses (raw dto is only a medium fallback below)
+    sib_resolved = {}
+    if plan_files:
+        sib_paths = sorted({sib for v in dedup_members.values() for sib, _, _ in v
+                            if os.path.exists(sib)})
+        if sib_paths:
+            sib_meta = ml.exiftool_json(sib_paths)
+            for sib in sib_paths:
+                info = ml.resolve_date(sib, sib_meta.get(os.path.abspath(sib), {}),
+                                       {}, None, tz)
+                sib_resolved[sib] = info \
+                    if (info["datetime"] and info["status"] == "ok") else None
     out_rows = []
     for r in rows:
         path = r["path"]
         is_video = os.path.splitext(path)[1].lower().lstrip(".") in ml.VIDEO_EXT
         sugg = []
         # 1. same content elsewhere
-        if search:
+        if search_dirs:
             size = os.path.getsize(path)
             h = None
             for other in by_size.get(size, []):
@@ -219,7 +392,70 @@ def main():
             for kind, other in sugg:
                 info = ml.resolve_date(other, meta.get(os.path.abspath(other), {}), {}, None, tz)
                 if info["datetime"] and info["status"] == "ok":
-                    content.append((info["datetime"], f"{kind}: {other} ({info['source']})"))
+                    content.append((info["datetime"], f"{kind}: {other} ({info['source']})", "high"))
+        # 1b. dedup group members: their capture dates are evidence for the same
+        # content (a suggestion only - never applied; the user approves via
+        # overrides.csv). Stale entries (size/mtime/sha changed since the dedup
+        # scan) are skipped and counted; `same`-tier siblings are only a visual
+        # match (medium, see #70), never `related`; a sibling that still exists
+        # is re-resolved with the same rules as folder search (raw dto is only
+        # a medium fallback); members that disagree by more than 2 s are
+        # reported as a conflict instead of taking the first.
+        dedup_note, conflict_items = "", []
+        if dedup_members:
+            rkey = os.path.realpath(path)
+            sibs = dedup_members.get(rkey, [])
+            if sibs and (rkey in dedup_meta["files"] or rkey in dedup_meta["manifest"]):
+                if not os.path.exists(rkey):
+                    stale += 1
+                    dedup_note = ("dedup entries stale (review file deleted or moved "
+                                  "since the dedup scan) - re-run media-dedup scan")
+                    sibs = []
+                else:
+                    fresh, why_stale = plan_entry_fresh(rkey, dedup_meta["files"],
+                                                        dedup_meta["manifest"])
+                    if not fresh:
+                        stale += 1
+                        dedup_note = (f"dedup entries stale ({why_stale}) - "
+                                      f"re-run media-dedup scan")
+                        sibs = []
+            if sibs:
+                sugg_paths = {os.path.realpath(s) for s, _ in sugg}
+                cands = []
+                for sib, tier, dto in sibs:
+                    if sib in sugg_paths:
+                        continue  # already counted via folder search
+                    if os.path.exists(sib):
+                        fresh, why_stale = plan_entry_fresh(sib, dedup_meta["files"],
+                                                            dedup_meta["manifest"])
+                        if not fresh:
+                            stale += 1
+                            continue
+                        info = sib_resolved.get(sib)
+                        if info is not None:
+                            ev = f"dedup group member ({tier}): {sib} ({info['source']})"
+                            if tier == "same":
+                                ev += " - visual match, verify"
+                            cands.append((info["datetime"], ev,
+                                          "high" if tier == "exact" else "medium"))
+                            continue
+                    d = parse_dto(dto)
+                    if d:
+                        ev = f"dedup group member ({tier}): {sib} (dto)"
+                        if tier == "same":
+                            ev += " - visual match, verify"
+                        cands.append((d, ev, "medium"))
+                if len(cands) >= 2:
+                    ordered = sorted(cands, key=lambda c: (c[0], c[1]))
+                    spread = (ordered[-1][0] - ordered[0][0]).total_seconds()
+                    if spread > 2:
+                        dedup_note = (f"conflict: dedup members disagree by {spread:.0f}s "
+                                      f"({ordered[0][1]} vs {ordered[-1][1]}) - verify visually")
+                        conflict_items = [f"{d} {ev}" for d, ev, _ in ordered]
+                    else:
+                        content.append(ordered[0])
+                elif cands:
+                    content.append(cands[0])
         # 3. OCR
         ocr = ocr_dates(path, is_video) if use_ocr else []
         # 4. neighbours
@@ -229,7 +465,7 @@ def main():
                                                            os.path.basename(path) + ".jpg")) \
             if sheets else ""
         if content:
-            best, conf, why = content[0][0], "high", content[0][1]
+            best, conf, why = content[0][0], content[0][2], content[0][1]
         elif ocr:
             best, conf, why = ocr[0][0], "medium", f"OCR text '{ocr[0][1]}'"
         elif r.get("best_source") == "filename" or "filename" in r.get("flags", ""):
@@ -238,10 +474,16 @@ def main():
             conf, why = "medium", "date in filename"
         else:
             best, conf, why = "", "none", "no evidence found - ask the user (see sheet) or keep in _revisar"
+        if dedup_note:
+            if conf == "none":
+                why = dedup_note
+            elif dedup_note.startswith("conflict:"):
+                why = f"{why} | {dedup_note}"
         out_rows.append({"path": path, "status": r["status"], "current_date": r["best_guess"],
                          "suggested_datetime": str(best)[:19], "confidence": conf, "evidence": why,
                          "ocr": " | ".join(f"{d:%Y-%m-%d %H:%M} '{t}'" for d, t in ocr),
-                         "same_content": " | ".join(f"{d} {w}" for d, w in content),
+                         "same_content": " | ".join([f"{d} {w}" for d, w, _ in content]
+                                                    + conflict_items),
                          "neighbours": neighbour, "sheet": sheet, "approved_datetime": ""})
     out = os.path.join(plan_dir, "recovery.csv")
     with open(out, "w", newline="", encoding="utf-8") as f:
@@ -251,6 +493,9 @@ def main():
     from collections import Counter
     c = Counter(r["confidence"] for r in out_rows)
     print(f"{len(out_rows)} item(s): " + ", ".join(f"{k}={v}" for k, v in c.most_common()))
+    if stale:
+        print(f"{stale} stale dedup entries ignored - re-run media-dedup scan",
+              file=sys.stderr)
     print(f"OCR: {'on (' + OCR_FFMPEG + ')' if OCR_FFMPEG and use_ocr else 'off'}")
     print(f"written: {out}\nApprove by filling approved_datetime and passing the file to "
           f"scan.py --overrides.")
