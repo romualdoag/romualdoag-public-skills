@@ -8,6 +8,9 @@
   Checks Python (>= 3.9, python.org build with the `py` launcher), installs the
   tzdata package (Windows has no system zoneinfo database), downloads the
   pinned portable exiftool + ffmpeg builds and verifies every tool runs.
+  exiftool tries a Brazilian mirror first (fallback: the default SourceForge
+  redirector), downloads show curl progress with retry/timeout, and tools that
+  already exist and run are never downloaded again.
   Run once per machine, then follow QUICKSTART-WINDOWS.md:
       powershell -ExecutionPolicy Bypass -File scripts\win-setup.ps1
       $env:PATH = "$env:LOCALAPPDATA\media-tools\bin;" + $env:PATH
@@ -41,13 +44,28 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Pinned portable builds. exiftool comes from downloads.sourceforge.net (a pure
-# mirror redirector): the /download page serves an HTML interstitial to some
-# user agents (Windows PowerShell 5.1's Invoke-WebRequest gets that page, and
-# Expand-Archive then dies with "End of Central Directory record not found").
-$ExifUrl = "https://downloads.sourceforge.net/project/exiftool/exiftool-13.68_64.zip"
-$FfmpegEssentialsUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
-$FfmpegFullUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
+# Pinned portable builds.
+# exiftool: Brazilian mirror first, default redirector as fallback. The
+# redirector (downloads.sourceforge.net) picks a mirror per region, but one
+# slow pick stalls the whole setup with no visible progress and no failover
+# (reported: 5+ min stuck on a 1 Gbps link in Brasil). sinalbr is a live BR
+# mirror (verified HTTP 200 for this file; the redirector itself currently
+# answers from there in BR). ufpr.dl was considered and rejected: it no longer
+# resolves (NXDOMAIN), so listing it first would add a guaranteed DNS failure
+# to every run.
+$ExiftoolUrls = @(
+    "https://sinalbr.dl.sourceforge.net/project/exiftool/exiftool-13.68_64.zip",
+    "https://downloads.sourceforge.net/project/exiftool/exiftool-13.68_64.zip"
+)
+# ffmpeg: Gyan publishes only via gyan.dev (single host, no regional mirrors),
+# so resilience there is retry/timeout/visible-progress + skip-if-present
+# through the same multi-URL downloader, for both variants.
+$FfmpegEssentialsUrls = @(
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+)
+$FfmpegFullUrls = @(
+    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
+)
 
 $fail = $false
 function Say([string]$m) { Write-Host "win-setup: $m" }
@@ -129,15 +147,57 @@ function Find-Curl {
     return $null
 }
 
-function Get-Portable([string]$url, [string]$destFile) {
-    if (Test-Path $destFile) { Say ("reusing " + (Split-Path $destFile -Leaf)); return }
-    Say "downloading $url ..."
-    $null = Invoke-Native { & $script:Curl -sSL --retry 3 --max-time 600 -o $destFile $url }
-    if ($script:LASTNATIVE -ne 0 -or -not (Test-Path $destFile)) { throw "download failed: $url" }
-    if ((Get-Item $destFile).Length -lt 1000000) {
-        Remove-Item -Force $destFile
-        throw "got a tiny file - an HTML error page, not the tool ($url)"
+function Invoke-CurlDownload {
+    # One curl attempt with VISIBLE progress. No -s/--silent on purpose:
+    # --progress-bar goes to stderr, which is let through so a stalled mirror
+    # is obvious instead of a silent hang. $ErrorActionPreference drops to
+    # Continue just for this call (5.1 + "Stop" would promote curl's stderr to
+    # a terminating NativeCommandError); the exit code is the only verdict.
+    param([string]$Url, [string]$DestFile)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try {
+        & $script:Curl -L --fail --progress-bar `
+            --retry 5 --retry-all-errors --retry-delay 5 `
+            --connect-timeout 30 --max-time 900 `
+            -o $DestFile $Url
+        $code = $LASTEXITCODE
+    } finally { $ErrorActionPreference = $prev }
+    return $code
+}
+
+function Get-Portable([string[]]$Urls, [string]$DestFile) {
+    # Try each mirror in order; the first complete file wins. A zip already on
+    # disk (CI cache / previous run) is reused only when it looks whole, so a
+    # partial download from a killed run is redownloaded, not unzipped.
+    $leaf = Split-Path $DestFile -Leaf
+    if (Test-Path $DestFile) {
+        if ((Get-Item $DestFile).Length -ge 1000000) { Say ("reusing " + $leaf); return }
+        Say ("discarding partial " + $leaf + ", redownloading...")
+        Remove-Item -Force $DestFile
     }
+    $tried = @()
+    foreach ($url in $Urls) {
+        $tried += $url
+        Say ("downloading " + $url + " ...")
+        $code = Invoke-CurlDownload -Url $url -DestFile $DestFile
+        if ($code -eq 0 -and (Test-Path $DestFile) -and ((Get-Item $DestFile).Length -ge 1000000)) {
+            Say ("saved " + $leaf)
+            return
+        }
+        Say ("mirror failed (curl exit " + $code + "), trying next...")
+        if (Test-Path $DestFile) { Remove-Item -Force $DestFile }
+    }
+    throw ("download failed for " + $leaf + " (tried: " + ($tried -join ", ") + ")")
+}
+
+function Test-ExeOk {
+    # Skip-if-present probe: the .exe exists AND runs (exit 0). For exiftool
+    # this also proves exiftool_files/ sits beside it (-ver needs that dir).
+    param([string]$ExePath, [string[]]$ToolArgs)
+    if (-not (Test-Path $ExePath)) { return $false }
+    $null = Invoke-Native { & $ExePath @ToolArgs }
+    return ($script:LASTNATIVE -eq 0)
 }
 
 function Find-SevenZip {
@@ -155,54 +215,60 @@ $tmp = $DownloadDir
 if (-not $VerifyOnly -and -not $fail) {
     New-Item -ItemType Directory -Force -Path $ToolsDir, $tmp | Out-Null
 
-    Get-Portable $ExifUrl (Join-Path $tmp "exiftool.zip")
-    $exDir = Join-Path $tmp "ex"
-    if (-not (Test-Path (Join-Path $ToolsDir "exiftool.exe"))) {
+    $exiftoolExe = Join-Path $ToolsDir "exiftool.exe"
+    if (Test-ExeOk $exiftoolExe @("-ver")) {
+        Say "exiftool already installed and runs, skipping download"
+    } else {
+        Get-Portable $ExiftoolUrls (Join-Path $tmp "exiftool.zip")
+        $exDir = Join-Path $tmp "ex"
         if (Test-Path $exDir) { Remove-Item -Recurse -Force $exDir }
         Expand-Archive -Path (Join-Path $tmp "exiftool.zip") -DestinationPath $exDir -Force
         $exe = Get-ChildItem -Path $exDir -Recurse -Filter "exiftool(-k).exe" | Select-Object -First 1
         if (-not $exe) { Fail "exiftool(-k).exe not found in the zip"; }
         else {
-            Copy-Item $exe.FullName (Join-Path $ToolsDir "exiftool.exe") -Force
+            Copy-Item $exe.FullName $exiftoolExe -Force
             $support = Join-Path $exe.DirectoryName "exiftool_files"
             if (Test-Path $support) { Copy-Item $support (Join-Path $ToolsDir "exiftool_files") -Recurse -Force }
         }
     }
 
     $ffDir = Join-Path $tmp "ff"
-    if (-not ((Test-Path (Join-Path $ToolsDir "ffmpeg.exe")) -and (Test-Path (Join-Path $ToolsDir "ffprobe.exe")))) {
-        if ($Variant -eq "Full") {
-            $seven = Find-SevenZip
-            if (-not $seven) { Fail "7-Zip not found (needed for the Full .7z build; use -Variant Essentials or install 7-Zip)" }
-            else {
-                Get-Portable $FfmpegFullUrl (Join-Path $tmp "ffmpeg.7z")
-                if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
-                $null = Invoke-Native { & $seven x -y ("-o" + $ffDir) (Join-Path $tmp "ffmpeg.7z") }
-                if ($script:LASTNATIVE -ne 0) { Fail "7z extraction failed" }
-                else {
-                    $bin = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-                    if (-not $bin) { Fail "unexpected ffmpeg layout under $ffDir" }
-                    else {
-                        Copy-Item (Join-Path $bin.DirectoryName "ffmpeg.exe") $ToolsDir -Force
-                        Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") $ToolsDir -Force
-                    }
-                }
-            }
-        } else {
-            Get-Portable $FfmpegEssentialsUrl (Join-Path $tmp "ffmpeg.zip")
+    $ffmpegExe = Join-Path $ToolsDir "ffmpeg.exe"
+    $ffprobeExe = Join-Path $ToolsDir "ffprobe.exe"
+    $ffOk = ((Test-ExeOk $ffmpegExe @("-hide_banner", "-version")) -and (Test-ExeOk $ffprobeExe @("-hide_banner", "-version")))
+    if ($ffOk) {
+        Say "ffmpeg/ffprobe already installed and run, skipping download"
+    } elseif ($Variant -eq "Full") {
+        $seven = Find-SevenZip
+        if (-not $seven) { Fail "7-Zip not found (needed for the Full .7z build; use -Variant Essentials or install 7-Zip)" }
+        else {
+            Get-Portable $FfmpegFullUrls (Join-Path $tmp "ffmpeg.7z")
             if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
-            Expand-Archive -Path (Join-Path $tmp "ffmpeg.zip") -DestinationPath $ffDir -Force
-            $bin = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-            if ($bin) {
-                Copy-Item (Join-Path $bin.DirectoryName "ffmpeg.exe") $ToolsDir -Force
-                if (Test-Path (Join-Path $bin.DirectoryName "ffprobe.exe")) {
+            $null = Invoke-Native { & $seven x -y ("-o" + $ffDir) (Join-Path $tmp "ffmpeg.7z") }
+            if ($script:LASTNATIVE -ne 0) { Fail "7z extraction failed" }
+            else {
+                $bin = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+                if (-not $bin) { Fail "unexpected ffmpeg layout under $ffDir" }
+                else {
+                    Copy-Item (Join-Path $bin.DirectoryName "ffmpeg.exe") $ToolsDir -Force
                     Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") $ToolsDir -Force
                 }
             }
         }
-        if (-not (Test-Path (Join-Path $ToolsDir "ffmpeg.exe"))) { Fail "ffmpeg.exe was not provisioned" }
-        if (-not (Test-Path (Join-Path $ToolsDir "ffprobe.exe"))) { Fail "ffprobe.exe was not provisioned" }
+    } else {
+        Get-Portable $FfmpegEssentialsUrls (Join-Path $tmp "ffmpeg.zip")
+        if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
+        Expand-Archive -Path (Join-Path $tmp "ffmpeg.zip") -DestinationPath $ffDir -Force
+        $bin = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+        if ($bin) {
+            Copy-Item (Join-Path $bin.DirectoryName "ffmpeg.exe") $ToolsDir -Force
+            if (Test-Path (Join-Path $bin.DirectoryName "ffprobe.exe")) {
+                Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") $ToolsDir -Force
+            }
+        }
     }
+    if (-not (Test-ExeOk $ffmpegExe @("-hide_banner", "-version"))) { Fail "ffmpeg.exe was not provisioned" }
+    if (-not (Test-ExeOk $ffprobeExe @("-hide_banner", "-version"))) { Fail "ffprobe.exe was not provisioned" }
 }
 
 # --- 4. verify what runs (with $ToolsDir first, like the persisted PATH will be) ---
