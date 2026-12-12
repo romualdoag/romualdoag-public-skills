@@ -2152,6 +2152,35 @@ def g5_unit_exclusion(w):
     return r
 
 
+def windows_native_tests():
+    """Native Windows without Git Bash/WSL: `--out` on another drive than
+    `--src` (library on D:, plan on C:) must not crash scan.py.
+    os.path.commonpath raises ValueError across drives there; the guard must
+    read it as "outside". Fails on the old inline check (uncaught ValueError /
+    no helper)."""
+    import importlib.util
+    import unittest.mock as mock
+    sys.path.insert(0, SCRIPTS)
+    spec = importlib.util.spec_from_file_location(
+        "org_scan_win_native", os.path.join(SCRIPTS, "scan.py"))
+    sc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sc)
+    r = {}
+    r["WIN-NATIVE unit: --out inside --src is still refused"] = \
+        sc.out_inside_src("/lib", "/lib/plan")
+    r["WIN-NATIVE unit: --out next to --src is accepted"] = \
+        not sc.out_inside_src("/lib", "/plans/p1")
+    with mock.patch("os.path.commonpath",
+                     side_effect=ValueError("Paths don't have the same drive")):
+        try:
+            cross = sc.out_inside_src("D:\\Fotos", "C:\\plan")
+        except ValueError:
+            cross = "crashed"
+    r["WIN-NATIVE unit: src/out on different drives -> outside, no crash"] = \
+        cross is False
+    return r
+
+
 def dedup_search_tests(w):
     """O01: recover_dates.py --search accepts a media-dedup plan.json (schema 2).
 
@@ -2670,6 +2699,7 @@ def main():
     loops.update(consensus_unit_tests())
     loops.update(consensus_tests(w))
     loops.update(o21_gps_and_quarter_hour_tests(w))
+    loops.update(windows_native_tests())
     loops.update(x05_tag_tests())
     loops.update(o08_unit_tests())
     loops.update(o08_summary_tests(w))

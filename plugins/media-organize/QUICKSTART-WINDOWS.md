@@ -1,0 +1,49 @@
+# QUICKSTART-Windows (nativo, sem Git Bash/WSL/admin)
+
+Só Python oficial + ferramentas portáteis (deszipar, sem instalar).
+
+## 1. Requisitos
+
+- Python de https://www.python.org/downloads/ (marque **Add python.exe to PATH**).
+  Confere no PowerShell: `py --version` (precisa 3.9+).
+- Este plugin (pasta `scripts/` com `scan.py` e `win-setup.ps1`).
+
+## 2. Uma vez por máquina
+
+No PowerShell, dentro da pasta `scripts/` do skill:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\win-setup.ps1
+$env:PATH = "$env:LOCALAPPDATA\media-tools\bin;" + $env:PATH
+powershell -ExecutionPolicy Bypass -File .\win-setup.ps1 -VerifyOnly
+```
+
+O script baixa exiftool + ffmpeg portáteis (só deszipa em
+`%LOCALAPPDATA%\media-tools\bin`, sem admin), instala `tzdata` via pip
+(`--user`) e confere que tudo roda. Para valer depois de reiniciar, ponha essa
+pasta no PATH do usuário uma vez (Configurações > variáveis de ambiente).
+
+## 3. Organizar (sempre leitura antes: planejar → revisar → aplicar)
+
+```powershell
+py -I scripts\scan.py FOTOS --dest ORGANIZADAS --out PLANO --tz America/Sao_Paulo
+```
+
+- Use `py -I` (não `python3`, que não existe no Windows).
+- Caminhos com espaço vão entre aspas: `"D:\Minhas fotos"`.
+- Biblioteca num drive e plano noutro (ex. `D:\Fotos`, `C:\Plano`): funciona.
+- Arquivos novos (ainda sincronizando) são pulados; rode de novo depois.
+- O `check_prereqs.sh`/`run.sh` do repo exigem bash — no Windows nativo pule o
+  doctor e use o `-VerifyOnly` acima.
+- `apply.py --mode link` (symlinks) pede Modo de Desenvolvedor ou PowerShell
+  como admin; `--mode copy` (padrão) não precisa de nada.
+
+## Problemas comuns
+
+| Erro | Causa e conserto |
+|---|---|
+| `exiftool not found` | pasta do passo 2 fora do PATH; rode o `$env:PATH = ...` de novo |
+| `ZoneInfoNotFoundError` / tzdata | rode o `win-setup.ps1` sem `-VerifyOnly` (instala `tzdata`) |
+| travou em `proceed?` / `bash` | você chamou um `.sh` — no Windows nativo use só `py` + o `.ps1` |
+
+Mais detalhes do fluxo (revisar, aplicar, desfazer): `skills/media-organize/SKILL.md`.

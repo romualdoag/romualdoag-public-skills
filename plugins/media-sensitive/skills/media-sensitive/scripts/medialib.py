@@ -96,7 +96,8 @@ def exiftool_json(paths, extra=None, chunk=500):
     """Read metadata for many files with as few exiftool runs as possible.
     Returns {abs_path: {group:tag: value}}."""
     if not shutil.which("exiftool"):
-        raise RuntimeError("exiftool not found - run check_prereqs.sh")
+        raise RuntimeError("exiftool not found (macOS/Linux: bash scripts/check_prereqs.sh;"
+                           " native Windows without Git Bash/WSL: QUICKSTART-WINDOWS.md)")
     out = {}
     paths = list(paths)
     for i in range(0, len(paths), chunk):

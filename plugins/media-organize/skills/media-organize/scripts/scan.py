@@ -247,13 +247,23 @@ def edited_original_guess(g, planned, dir_key):
     return None
 
 
+def out_inside_src(src_abs, out_abs):
+    """True when the plan folder is inside a source folder. os.path.commonpath
+    raises ValueError for paths on different drives (native Windows: the library
+    on D:, the plan on C:) - those can never contain each other, so False."""
+    try:
+        return os.path.commonpath([src_abs, out_abs]) == src_abs
+    except ValueError:
+        return False
+
+
 def main():
     a = parse_args(sys.argv[1:])
     tz = ml.tzinfo(a["tz"])
     dest = os.path.abspath(a["dest"])
     out = os.path.abspath(a["out"])
     for s in a["src"]:
-        if os.path.commonpath([os.path.abspath(s), out]) == os.path.abspath(s):
+        if out_inside_src(os.path.abspath(s), out):
             sys.exit("--out must be outside the source folders")
     os.makedirs(out, exist_ok=True)
 

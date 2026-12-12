@@ -1,0 +1,183 @@
+#Requires -Version 5.1
+<#
+.SYNOPSIS
+  One-time setup for the media-* skills on native Windows: no Git Bash, no WSL,
+  no admin, nothing installed - portable tools are only unzipped into $ToolsDir.
+
+.DESCRIPTION
+  Checks Python (>= 3.9, python.org build with the `py` launcher), installs the
+  tzdata package (Windows has no system zoneinfo database), downloads the
+  pinned portable exiftool + ffmpeg builds and verifies every tool runs.
+  Run once per machine, then follow QUICKSTART-WINDOWS.md:
+      powershell -ExecutionPolicy Bypass -File scripts\win-setup.ps1
+      $env:PATH = "$env:LOCALAPPDATA\media-tools\bin;" + $env:PATH
+      py -I scripts\scan.py SRC --dest DEST --out PLAN --tz America/Sao_Paulo
+  Nothing in this script needs bash, WSL or administrator rights.
+
+.PARAMETER ToolsDir
+  Folder the portable .exe files are copied to. Default: %LOCALAPPDATA%\media-tools\bin.
+
+.PARAMETER DownloadDir
+  Folder the downloaded zips are kept in (reused across runs; point the CI
+  cache at it). Default: %TEMP%\media-tools-setup.
+
+.PARAMETER Variant
+  Essentials (default): ffmpeg-release-essentials.zip, unzips with built-in
+  Expand-Archive, no extra software needed. Full: the Gyan full build (.7z,
+  same one the Linux/macOS CI uses: libx264/libx265/full filters) - needs
+  7-Zip on PATH (winget install 7zip.7zip, or https://www.7-zip.org).
+
+.PARAMETER VerifyOnly
+  Do not download anything: only check PATH + versions (like check_prereqs.sh
+  on macOS/Linux) and exit 1 when something required is missing.
+#>
+[CmdletBinding()]
+param(
+    [string]$ToolsDir = (Join-Path $env:LOCALAPPDATA "media-tools\bin"),
+    [string]$DownloadDir = (Join-Path ([System.IO.Path]::GetTempPath()) "media-tools-setup"),
+    [ValidateSet("Essentials", "Full")][string]$Variant = "Essentials",
+    [switch]$VerifyOnly
+)
+
+$ErrorActionPreference = "Stop"
+
+# Pinned portable builds (same versions the bash CI uses in tests/ci/windows.sh).
+$ExifUrl = "https://sourceforge.net/projects/exiftool/files/exiftool-13.68_64.zip/download"
+$FfmpegEssentialsUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+$FfmpegFullUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
+
+$fail = $false
+function Say([string]$m) { Write-Host "win-setup: $m" }
+function Fail([string]$m) { $script:fail = $true; Write-Host "win-setup: MISSING: $m" }
+
+# --- 1. Python (python.org build: `py` launcher; Microsoft Store python also works) ---
+$Py = $null
+foreach ($cand in @("py", "python", "python3")) {
+    $cmd = Get-Command $cand -ErrorAction SilentlyContinue
+    if ($cmd -and $cmd.Source) { $script:Py = $cmd.Source; break }
+}
+if (-not $Py) {
+    Fail "no Python on PATH (install https://www.python.org/downloads/ and tick 'Add python.exe to PATH')"
+} else {
+    # NOTE: a native command failing does NOT throw (even with
+    # $ErrorActionPreference = "Stop"), so every call below is judged by $LASTEXITCODE.
+    & $Py -c "import sys; assert sys.version_info >= (3, 9)" 2>$null
+    if ($LASTEXITCODE -ne 0) {
+        Fail "python at $Py is older than 3.9"
+    } else {
+        & $Py -c "import sys; print(sys.version.split()[0])" 2>$null | ForEach-Object { Say ("python ok: " + $_.Trim()) }
+    }
+}
+
+# --- 2. tzdata (zoneinfo America/Sao_Paulo; Windows ships no tz database) ---
+if (-not $fail) {
+    & $Py -c "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')" 2>$null
+    $tzOk = ($LASTEXITCODE -eq 0)
+    if (-not $tzOk -and -not $VerifyOnly) {
+        Say "installing tzdata (pip --user, no admin)..."
+        & $Py -m pip install --disable-pip-version-check --user tzdata
+        & $Py -c "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')" 2>$null
+        $tzOk = ($LASTEXITCODE -eq 0)
+    }
+    if ($tzOk) { Say "tzdata ok: zoneinfo America/Sao_Paulo resolves" }
+    else { Fail "tzdata missing (run without -VerifyOnly so it is pip-installed, or: py -m pip install --user tzdata)" }
+}
+
+function Get-Portable([string]$url, [string]$destFile) {
+    if (Test-Path $destFile) { Say ("reusing " + (Split-Path $destFile -Leaf)); return }
+    Say "downloading $url ..."
+    $tries = 0
+    while ($tries -lt 3) {
+        $tries++
+        try {
+            Invoke-WebRequest -Uri $url -OutFile $destFile -UseBasicParsing
+            return
+        } catch {
+            if ($tries -ge 3) { throw }
+            Start-Sleep -Seconds 5
+        }
+    }
+}
+
+function Find-SevenZip {
+    $z = Get-Command "7z" -ErrorAction SilentlyContinue
+    if ($z -and $z.Source) { return $z.Source }
+    $pf = Join-Path $env:ProgramFiles "7-Zip\7z.exe"
+    if (Test-Path $pf) { return $pf }
+    return $null
+}
+
+# --- 3. exiftool + ffmpeg/ffprobe (portable: unzip only) ---
+$tmp = $DownloadDir
+if (-not $VerifyOnly) {
+    New-Item -ItemType Directory -Force -Path $ToolsDir, $tmp | Out-Null
+
+    Get-Portable $ExifUrl (Join-Path $tmp "exiftool.zip")
+    $exDir = Join-Path $tmp "ex"
+    if (-not (Test-Path (Join-Path $ToolsDir "exiftool.exe"))) {
+        if (Test-Path $exDir) { Remove-Item -Recurse -Force $exDir }
+        Expand-Archive -Path (Join-Path $tmp "exiftool.zip") -DestinationPath $exDir -Force
+        $exe = Get-ChildItem -Path $exDir -Recurse -Filter "exiftool(-k).exe" | Select-Object -First 1
+        if (-not $exe) { Fail "exiftool(-k).exe not found in the zip"; }
+        else {
+            Copy-Item $exe.FullName (Join-Path $ToolsDir "exiftool.exe") -Force
+            $support = Join-Path $exe.DirectoryName "exiftool_files"
+            if (Test-Path $support) { Copy-Item $support (Join-Path $ToolsDir "exiftool_files") -Recurse -Force }
+        }
+    }
+
+    $ffDir = Join-Path $tmp "ff"
+    if (-not ((Test-Path (Join-Path $ToolsDir "ffmpeg.exe")) -and (Test-Path (Join-Path $ToolsDir "ffprobe.exe")))) {
+        if ($Variant -eq "Full") {
+            $seven = Find-SevenZip
+            if (-not $seven) { Fail "7-Zip not found (needed for the Full .7z build; use -Variant Essentials or install 7-Zip)" }
+            else {
+                Get-Portable $FfmpegFullUrl (Join-Path $tmp "ffmpeg.7z")
+                if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
+                & $seven x -y ("-o" + $ffDir) (Join-Path $tmp "ffmpeg.7z") | Out-Null
+                $bin = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+                if ($bin) {
+                    Copy-Item (Join-Path $bin.DirectoryName "ffmpeg.exe") $ToolsDir -Force
+                    Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") $ToolsDir -Force
+                }
+            }
+        } else {
+            Get-Portable $FfmpegEssentialsUrl (Join-Path $tmp "ffmpeg.zip")
+            if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
+            Expand-Archive -Path (Join-Path $tmp "ffmpeg.zip") -DestinationPath $ffDir -Force
+            $bin = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+            if ($bin) {
+                Copy-Item (Join-Path $bin.DirectoryName "ffmpeg.exe") $ToolsDir -Force
+                if (Test-Path (Join-Path $bin.DirectoryName "ffprobe.exe")) {
+                    Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") $ToolsDir -Force
+                }
+            }
+        }
+        if (-not (Test-Path (Join-Path $ToolsDir "ffmpeg.exe"))) { Fail "ffmpeg.exe was not provisioned" }
+        if (-not (Test-Path (Join-Path $ToolsDir "ffprobe.exe"))) { Fail "ffprobe.exe was not provisioned" }
+    }
+}
+
+# --- 4. verify what runs (with $ToolsDir first, like the persisted PATH will be) ---
+$env:PATH = "$ToolsDir;" + $env:PATH
+foreach ($t in @("exiftool", "ffmpeg", "ffprobe")) {
+    $c = Get-Command $t -ErrorAction SilentlyContinue
+    if ($c) {
+        if ($t -eq "exiftool") { $v = (& $t -ver 2>$null) }
+        else { $v = ((& $t -hide_banner -version 2>$null) | Select-Object -First 1) }
+        if ($LASTEXITCODE -ne 0 -or -not $v) { Fail "$t does not run ($($c.Source))" }
+        else { Say ("$t ok: " + $v) }
+    } elseif ($t -eq "ffmpeg" -or $t -eq "exiftool") {
+        Fail "$t not on PATH"
+    } else {
+        Say "ffprobe not on PATH (optional; needed only by recover_dates.py --search)"
+    }
+}
+
+if ($fail) { Say "setup FAILED"; exit 1 }
+Say "setup ok. Tools live in: $ToolsDir"
+if (-not $VerifyOnly) {
+    Say 'make them permanent for this session: $env:PATH = "' + $ToolsDir + ';" + $env:PATH'
+    Say "to keep them after reboot, prepend $ToolsDir to the user PATH once (Settings > environment variables)."
+}
+exit 0
