@@ -72,6 +72,9 @@ class Env:
         os.makedirs(self.cwd)
 
     def run(self, *args, extra_env=None):
+        # MSYS `ln -s` must create native symlinks (or fail loudly): the
+        # default fallback can silently produce non-links. POSIX ignores MSYS.
+        os.environ.setdefault("MSYS", "winsymlinks:nativestrict")
         # --dir values go to a POSIX script: pass the Git-Bash spelling so a
         # native `C:\...` path stays absolute (install.sh norm() treats any
         # non-`/` path as relative). Reads below still use the native path:
@@ -277,8 +280,12 @@ def run_all():
         if not can_symlink:
             return failures
         rc, out, err = e.run("--dir", lk, "--link")
-        check(all(os.path.islink(os.path.join(lk, s)) for s in SKILLS),
-              "--link did not create symlinks: rc=%s err=%r out=%r" % (rc, err[-500:], out[-500:]))
+        got = {s: (os.path.islink(os.path.join(lk, s)),
+                   os.path.isdir(os.path.join(lk, s)),
+                   os.path.isfile(os.path.join(lk, s)))
+               for s in SKILLS}
+        check(all(v[0] for v in got.values()),
+              "--link did not create symlinks: rc=%s err=%r entries=%r" % (rc, err[-500:], got))
         rc, _o, err = e.run("--dir", lk, "--force")
         check(rc == 0 and not any(os.path.islink(os.path.join(lk, s)) for s in SKILLS),
               "--force over symlinks failed")
