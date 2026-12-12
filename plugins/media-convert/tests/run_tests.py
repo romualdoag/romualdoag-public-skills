@@ -1804,7 +1804,7 @@ def g2_excludes():
             make(os.path.join(lib, d, "clip.mov"), h264, w=160, h=90, r=10, d=1)
             old(os.path.join(lib, d, "clip.mov"))
         plan = scan([lib], os.path.join(tmp, "plan"))
-        srcs = sorted(it["src"] for it in plan["items"])
+        srcs = sorted(it["src"].replace(os.sep, "/") for it in plan["items"])
         check(srcs == ["ok/clip.mov"], "G2 default excludes skip _sensivel/_duplicados/backup (any case, any depth): got %s" % (srcs,))
         check(plan["settings"].get("include_excluded") is False,
               "G2 plan records include_excluded=false: got %r" % (plan["settings"].get("include_excluded"),))

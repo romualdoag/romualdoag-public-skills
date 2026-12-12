@@ -295,7 +295,7 @@ def dest_rel_names(dest):
     out = []
     for dirpath, _dn, filenames in os.walk(dest):
         for name in filenames:
-            out.append(os.path.relpath(os.path.join(dirpath, name), dest))
+            out.append(os.path.relpath(os.path.join(dirpath, name), dest).replace(os.sep, "/"))
     return sorted(out)
 
 

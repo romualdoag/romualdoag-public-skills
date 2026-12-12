@@ -280,8 +280,8 @@ class PlanMetadata(Tmp):
     def test_plan_has_scan_options_and_tool_versions(self):
         root = self.p("lib")
         os.makedirs(root)
-        ff("-f", "lavfi", "-i", "testsrc2=size=64x64", "-frames:v", "1", root + "/a.png")
-        shutil.copy2(root + "/a.png", root + "/b.png")
+        ff("-f", "lavfi", "-i", "testsrc2=size=64x64", "-frames:v", "1", os.path.join(root, "a.png"))
+        shutil.copy2(os.path.join(root, "a.png"), os.path.join(root, "b.png"))
         out = self.p("out")
         r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"),
                             root, "--out", out, "--exact-only", "--no-thumbs",
@@ -304,11 +304,11 @@ class PlanMetadata(Tmp):
         # copy out of groups/files; the dir is recorded once in skipped.
         root = self.p("lib")
         os.makedirs(root)
-        ff("-f", "lavfi", "-i", "testsrc2=size=64x64", "-frames:v", "1", root + "/a.png")
-        shutil.copy2(root + "/a.png", root + "/b.png")
+        ff("-f", "lavfi", "-i", "testsrc2=size=64x64", "-frames:v", "1", os.path.join(root, "a.png"))
+        shutil.copy2(os.path.join(root, "a.png"), os.path.join(root, "b.png"))
         q = os.path.join(root, "prev_q")
         os.makedirs(q)
-        shutil.copy2(root + "/a.png", q + "/c.png")
+        shutil.copy2(os.path.join(root, "a.png"), os.path.join(q, "c.png"))
         out = self.p("out")
         r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"),
                             root, "--out", out, "--exact-only", "--no-thumbs",

@@ -75,7 +75,7 @@ class ScanCase(unittest.TestCase):
     lib = ""  # set by subclasses (fixture library root)
 
     def scan(self, workers, out, cache=None, thumbs=False):
-        args = [sys.executable, "-I", SCRIPTS + "/scan.py", self.lib, "--out", out,
+        args = [sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), self.lib, "--out", out,
                 "--min-age", "0", "--workers", str(workers)]
         if not thumbs:
             args += ["--no-thumbs"]
@@ -115,17 +115,17 @@ class ParallelScan(ScanCase):
         cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_parallel_"))
         lib = cls.lib = os.path.join(cls.tmp, "lib")
         os.makedirs(lib)
-        ff("-f", "lavfi", "-i", plasma(1), "-frames:v", "1", "-q:v", "2", lib + "/a.jpg")
-        shutil.copy2(lib + "/a.jpg", lib + "/b.jpg")                       # exact copy
-        ff("-i", lib + "/a.jpg", "-vf", "scale=160:120", "-frames:v", "1",
-           "-q:v", "3", lib + "/c.jpg")                                    # resize = same
-        ff("-f", "lavfi", "-i", plasma(9), "-frames:v", "1", "-q:v", "2", lib + "/d.jpg")
+        ff("-f", "lavfi", "-i", plasma(1), "-frames:v", "1", "-q:v", "2", os.path.join(lib, "a.jpg"))
+        shutil.copy2(os.path.join(lib, "a.jpg"), os.path.join(lib, "b.jpg"))                       # exact copy
+        ff("-i", os.path.join(lib, "a.jpg"), "-vf", "scale=160:120", "-frames:v", "1",
+           "-q:v", "3", os.path.join(lib, "c.jpg"))                                    # resize = same
+        ff("-f", "lavfi", "-i", plasma(9), "-frames:v", "1", "-q:v", "2", os.path.join(lib, "d.jpg"))
         ff("-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30",
            "-f", "lavfi", "-i", SPEECH, "-t", "3",
            "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-b:a", "128k", "-shortest", lib + "/v1.mp4")
-        ff("-i", lib + "/v1.mp4", "-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p",
-           "-c:a", "aac", "-b:a", "128k", lib + "/v2.mp4")                  # re-encode = same
+           "-c:a", "aac", "-b:a", "128k", "-shortest", os.path.join(lib, "v1.mp4"))
+        ff("-i", os.path.join(lib, "v1.mp4"), "-c:v", "libx264", "-crf", "23", "-pix_fmt", "yuv420p",
+           "-c:a", "aac", "-b:a", "128k", os.path.join(lib, "v2.mp4"))                  # re-encode = same
         for dd, _, fs in os.walk(cls.tmp):
             for f in fs:
                 os.utime(os.path.join(dd, f), (STAMP, STAMP))
@@ -135,7 +135,7 @@ class ParallelScan(ScanCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def test_workers_1_vs_n_identical(self):
-        o1, on = self.tmp + "/o1", self.tmp + "/on"
+        o1, on = os.path.join(self.tmp, "o1"), os.path.join(self.tmp, "on")
         r = self.scan(1, o1)
         self.assertEqual(r.returncode, 0, "workers 1 scan failed:\n" + r.stderr[-2000:])
         r = self.scan(3, on)
@@ -149,8 +149,8 @@ class ParallelScan(ScanCase):
         self.assertTrue(any(g["tier"] == "same" for g in p1["groups"]), "expected a same group")
 
     def test_verdict_cache_resume(self):
-        out1, out2 = self.tmp + "/r1", self.tmp + "/r2"
-        cache = self.tmp + "/warm.sqlite"
+        out1, out2 = os.path.join(self.tmp, "r1"), os.path.join(self.tmp, "r2")
+        cache = os.path.join(self.tmp, "warm.sqlite")
         r = self.scan(3, out1, cache)
         self.assertEqual(r.returncode, 0, "first scan failed:\n" + r.stderr[-2000:])
         p1, _, _, _ = self.load(out1)
@@ -169,7 +169,7 @@ class ParallelScan(ScanCase):
         self.assertEqual(vid_new, 0, "resume run recomputed video verifications")
 
     def test_summary_reports_phases(self):
-        out = self.tmp + "/s"
+        out = os.path.join(self.tmp, "s")
         r = self.scan(2, out)
         self.assertEqual(r.returncode, 0, "scan failed:\n" + r.stderr[-2000:])
         _, s, _, _ = self.load(out)
@@ -189,13 +189,13 @@ class RelatedAndDecodeFailure(ScanCase):
         lib = cls.lib = os.path.join(cls.tmp, "lib")
         os.makedirs(lib)
         ff("-f", "lavfi", "-i", plasma(4, "640x480"), "-frames:v", "1",
-           "-q:v", "2", lib + "/a.jpg")
-        shutil.copy2(lib + "/a.jpg", lib + "/b.jpg")                       # exact copy
-        ff("-i", lib + "/a.jpg", "-vf", "eq=brightness=0.25", "-frames:v", "1",
-           "-q:v", "2", lib + "/bright.jpg")                               # related (tiles differ)
-        with open(lib + "/a.jpg", "rb") as f:
+           "-q:v", "2", os.path.join(lib, "a.jpg"))
+        shutil.copy2(os.path.join(lib, "a.jpg"), os.path.join(lib, "b.jpg"))                       # exact copy
+        ff("-i", os.path.join(lib, "a.jpg"), "-vf", "eq=brightness=0.25", "-frames:v", "1",
+           "-q:v", "2", os.path.join(lib, "bright.jpg"))                               # related (tiles differ)
+        with open(os.path.join(lib, "a.jpg"), "rb") as f:
             head = f.read(700)                                             # dims survive, decode fails
-        with open(lib + "/trunc.jpg", "wb") as f:
+        with open(os.path.join(lib, "trunc.jpg"), "wb") as f:
             f.write(head)
         for dd, _, fs in os.walk(cls.tmp):
             for f in fs:
@@ -205,11 +205,11 @@ class RelatedAndDecodeFailure(ScanCase):
         sys.path.insert(0, SCRIPTS)
         import simlib as sl
         from scan import Cache
-        h = sl.image_hashes(lib + "/a.jpg")
-        st = os.stat(lib + "/trunc.jpg")
+        h = sl.image_hashes(os.path.join(lib, "a.jpg"))
+        st = os.stat(os.path.join(lib, "trunc.jpg"))
         cache = cls.cache = os.path.join(cls.tmp, "seed.sqlite")
         c = Cache(cache)
-        c.put({"path": lib + "/trunc.jpg", "size": st.st_size, "mtime": st.st_mtime},
+        c.put({"path": os.path.join(lib, "trunc.jpg"), "size": st.st_size, "mtime": st.st_mtime},
               "feat", {"img": list(h)})
         c.commit()
 
@@ -226,7 +226,7 @@ class RelatedAndDecodeFailure(ScanCase):
             db.close()
 
     def test_related_and_none_verdicts(self):
-        out = self.tmp + "/o1"
+        out = os.path.join(self.tmp, "o1")
         r = self.scan(3, out, self.cache)
         self.assertEqual(r.returncode, 0, "scan failed:\n" + r.stderr[-2000:])
         p, _, _, _ = self.load(out)
@@ -243,16 +243,16 @@ class RelatedAndDecodeFailure(ScanCase):
         self.assertEqual(self.null_rows(), 0, "a failed decode (None) was cached")
 
     def test_none_is_retried_not_replayed(self):
-        self.scan(3, self.tmp + "/o1", self.cache)
-        r = self.scan(3, self.tmp + "/o2", self.cache)
+        self.scan(3, os.path.join(self.tmp, "o1"), self.cache)
+        r = self.scan(3, os.path.join(self.tmp, "o2"), self.cache)
         self.assertEqual(r.returncode, 0, "resume scan failed:\n" + r.stderr[-2000:])
-        p1, _, _, _ = self.load(self.tmp + "/o1")
-        p2, s2, _, _ = self.load(self.tmp + "/o2")
+        p1, _, _, _ = self.load(os.path.join(self.tmp, "o1"))
+        p2, s2, _, _ = self.load(os.path.join(self.tmp, "o2"))
         self.assertPlansEqual(p1, p2)
         self.assertEqual(self.null_rows(), 0, "a failed decode (None) was cached on rerun")
 
     def test_report_lists_related(self):
-        out = self.tmp + "/rep"
+        out = os.path.join(self.tmp, "rep")
         r = self.scan(1, out, thumbs=True)
         self.assertEqual(r.returncode, 0, "scan failed:\n" + r.stderr[-2000:])
         with open(os.path.join(out, "report.csv"), newline="", encoding="utf-8") as f:
@@ -293,21 +293,21 @@ class MultiBatchImages(ScanCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def test_multibatch_identical_and_resume(self):
-        cache = self.tmp + "/warm.sqlite"
-        r = self.scan(1, self.tmp + "/o1", cache)
+        cache = os.path.join(self.tmp, "warm.sqlite")
+        r = self.scan(1, os.path.join(self.tmp, "o1"), cache)
         self.assertEqual(r.returncode, 0, "workers 1 scan failed:\n" + r.stderr[-2000:])
-        r = self.scan(3, self.tmp + "/o3", cache)
+        r = self.scan(3, os.path.join(self.tmp, "o3"), cache)
         self.assertEqual(r.returncode, 0, "workers 3 scan failed:\n" + r.stderr[-2000:])
-        p1, s1, _, _ = self.load(self.tmp + "/o1")
-        p3, s3, _, _ = self.load(self.tmp + "/o3")
+        p1, s1, _, _ = self.load(os.path.join(self.tmp, "o1"))
+        p3, s3, _, _ = self.load(os.path.join(self.tmp, "o3"))
         self.assertPlansEqual(p1, p3)
         img_pairs, img_new, _, _, _, _, _ = self.summary_counts(s1)
         self.assertEqual(img_pairs, self.N * (self.N - 1) // 2,
                          "streaming should visit every pair exactly once")
         self.assertGreater(img_new, 512, "expected more than one VERIFY_CHUNK batch")
-        r = self.scan(3, self.tmp + "/o3r", cache)
+        r = self.scan(3, os.path.join(self.tmp, "o3r"), cache)
         self.assertEqual(r.returncode, 0, "resume scan failed:\n" + r.stderr[-2000:])
-        pr, sr, _, _ = self.load(self.tmp + "/o3r")
+        pr, sr, _, _ = self.load(os.path.join(self.tmp, "o3r"))
         self.assertPlansEqual(p1, pr)
         _, img_new_r, img_hit_r, _, _, _, _ = self.summary_counts(sr)
         self.assertEqual(img_new_r, 0, "resume recomputed verifications")

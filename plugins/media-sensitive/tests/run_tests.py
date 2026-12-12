@@ -397,7 +397,8 @@ def run(work):
     open(blob, "wb").write(b"tiny fake model" * 10)
     good = hashlib.sha256(open(blob, "rb").read()).hexdigest()
     size = os.path.getsize(blob)
-    uri = "file://" + blob
+    from pathlib import Path
+    uri = Path(blob).as_uri()  # file:///C:/... on Windows (a bare "file://" + backslashes is no URI)
 
     def manifest(sha, status="ready", sz=size, urls=None):
         return write_json(os.path.join(work, "m.json"), {"models": [{
@@ -1051,17 +1052,17 @@ def sha_of(path):
 
 
 def snap(root):
-    """{relative path: sha256} of every file under root."""
+    """{relative path (forward slashes): sha256} of every file under root."""
     out = {}
     for d, _, files in os.walk(root):
         for n in files:
             p = os.path.join(d, n)
-            out[os.path.relpath(p, root)] = sha_of(p)
+            out[os.path.relpath(p, root).replace(os.sep, "/")] = sha_of(p)
     return out
 
 
 def put(root, rel, data):
-    p = os.path.join(root, rel)
+    p = os.path.join(root, *rel.split("/"))  # canonical separators (a bare join keeps mixed `a/b` on Windows)
     os.makedirs(os.path.dirname(p), exist_ok=True)
     with open(p, "wb") as fh:
         fh.write(data)
@@ -1070,9 +1071,9 @@ def put(root, rel, data):
 
 
 def frec(root, rel, role):
-    p = os.path.join(root, rel)
+    p = os.path.join(root, *rel.split("/"))  # canonical separators (a bare join keeps mixed `a/b` on Windows)
     st = os.stat(p)
-    return {"path": p, "rel": rel, "role": role, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+    return {"path": p, "rel": os.path.relpath(p, root), "role": role, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
             "sha256": sha_of(p)}
 
 
@@ -1346,7 +1347,7 @@ def date_tests(work):
           by["nodate.jpg"]["capture_date"] is None and by["nodate.jpg"]["date_source"] is None)
     r = sh([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), os.path.join(out, "plan.json"),
             "--disposition", "move", "--dest", dest, "--apply"])
-    got = {os.path.relpath(os.path.join(dd, f), dest) for dd, _, fs in os.walk(dest) for f in fs}
+    got = {os.path.relpath(os.path.join(dd, f), dest).replace(os.sep, "/") for dd, _, fs in os.walk(dest) for f in fs}
     want = {"_sensivel/2020/exif_only.jpg", "_sensivel/2022/sidecar_wins.jpg", "_sensivel/2022/sidecar_wins.xmp",
             "_sensivel/2021/IMG_20210501_123456.jpg", "_sensivel/sem-data/nodate.jpg"}
     check("date: move files units under YYYY/ (sem-data/ when unknown)", r.returncode == 0 and want <= got,
