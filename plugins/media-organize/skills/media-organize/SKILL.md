@@ -50,6 +50,9 @@ and only after a yes run `bash scripts/check_prereqs.sh --install --yes` (add `-
 If `install_blocked` is set (Homebrew or Packman missing) show `manual_steps` to the user: the
 script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's ffmpeg-free lacks
 libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
+Native Windows without Git Bash/WSL: skip the doctor (it needs bash) and follow
+`QUICKSTART-WINDOWS.md` instead — one `win-setup.ps1` run provisions the same
+portable tools (no admin), then `win-setup.ps1 -VerifyOnly` is the check.
 
 ### 1. Prepare sources
 - **Google Takeout:** pass **all** zip parts (or one folder with them extracted
@@ -69,6 +72,9 @@ libx264). A `heic-decode` status of `unknown` means it could not be tested: say 
 ```bash
 python3 -I scripts/scan.py SRC [SRC ...] --dest DEST --out PLAN_DIR --tz America/Sao_Paulo
 ```
+Native Windows (PowerShell, no Git Bash/WSL): `py -I scripts\scan.py ...` with
+`\` separators (quote paths with spaces); sources and plan may live on
+different drives. See `QUICKSTART-WINDOWS.md`.
 Options: `--tz` (zone used to convert UTC sources when the file has no offset of its own
 and no reliable GPS-derived one; default the computer's),
 `--layout keep` (rename in the current folders instead of `DEST/YYYY/`),
