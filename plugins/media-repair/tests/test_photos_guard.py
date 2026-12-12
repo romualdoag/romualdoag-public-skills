@@ -97,6 +97,20 @@ def main():
         # no false positive: ordinary paths get past the guard (and fail later for other reasons)
         rc, out = run("replace_original.py", b, os.path.join(tmp, "ok", "missing.jpg"), "--expect-sha256", h)
         check("Photos library" not in out, "replace_original: ordinary paths are not flagged")
+        # scan.py is read-only but must still refuse library roots (X01, R-PROG #129)
+        with tempfile.TemporaryDirectory(prefix="x01-scan-out-") as outd:
+            before = snap(tmp)
+            rc, out = run("scan.py", os.path.join(lib, "X.photoslibrary"), "--out",
+                           os.path.join(outd, "o"))
+            refused("scan root inside library", rc, out, before, snap(tmp))
+            before = snap(tmp)
+            rc, out = run("scan.py", os.path.join(tmp, "ok"), "--out",
+                           os.path.join(lib, "Y.PhotosLibrary", "o"))
+            refused("scan --out inside library", rc, out, before, snap(tmp))
+        before = snap(tmp)
+        rc, out = run("scan.py", os.path.join(tmp, "ok"), "--out", os.path.join(tmp, "scan-ok"))
+        check(rc == 0 and "Photos library" not in out,
+              "scan: ordinary paths are not flagged (rc %s)" % rc)
     return finish()
 
 

@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""Batch triage of a media folder with scripts/diagnose.py (read-only).
+
+Usage:
+    python3 -I scan.py ROOT... --out DIR [--jobs N] [--full | --fast] [--apple]
+                     [--min-age MINUTES] [--cache FILE | --no-cache]
+
+Walks every ROOT, runs diagnose.py on every media file and stores one line per
+file in <DIR>/diagnose.jsonl (path, size, mtime, sha256, verdict, findings),
+plus <DIR>/summary.txt, <DIR>/stats.json and <DIR>/repair-list.csv (non-OK
+files, local only: it contains file names).
+
+Resumable (the issue #129 bug it fixes): a previous diagnose.jsonl line whose
+(size, mtime) still matches is kept as-is instead of being re-run, and the
+journal is always rewritten atomically (temp file + rename), so re-running
+never loses lines.
+
+Cost controls, in order:
+  1. cloud placeholders (macOS dataless / sparse stubs) and files younger
+     than --min-age (default 10 min) are skipped BEFORE any read - reading a
+     placeholder would trigger an iCloud download;
+  2. --fast runs diagnose.py in two-pass mode (cheap sniff/ffprobe/header for
+     all, full decode only for video/audio/suspects; verdicts unchanged);
+  3. results are cached in the shared X03 cache (shared/medialib.py
+     SharedCache, keyed by realpath+size+mtime_ns+ctime_ns+inode+device+tool
+     versions), so an unchanged tree re-diagnoses 0 files.
+
+Progress (including an ETA) goes to stderr, throttled to ~1 line/s, so stdout
+stays quiet for scripts. workers default to 4 (--jobs 1 is the sequential
+fallback). Never writes outside --out; refuses any path inside a
+*.photoslibrary bundle. Python 3.9+ standard library only.
+"""
+import concurrent.futures as cf
+import csv
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import medialib as ml  # noqa: E402
+
+CACHE_KEY = "repair:diagnose:1"
+SF_DATALESS = 0x40000000  # macOS: iCloud Drive / File Provider placeholder not downloaded
+PROGRESS_EVERY_S = 1.0
+
+
+def parse(argv):
+    roots, opt, i = [], {"jobs": 4, "min_age": 10.0, "cache": None, "no_cache": False}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("--out", "--jobs", "--min-age", "--cache"):
+            if i + 1 >= len(argv):
+                sys.exit(f"{a} needs a value")
+            opt[a[2:].replace("-", "_")] = argv[i + 1]
+            i += 2
+        elif a in ("--full", "--fast", "--apple", "--no-cache"):
+            opt[a[2:].replace("-", "_")] = True
+            i += 1
+        elif a.startswith("--"):
+            sys.exit(f"unknown option: {a}\n{__doc__}")
+        else:
+            roots.append(a)
+            i += 1
+    return roots, opt
+
+
+def tool_versions():
+    """ffmpeg/ffprobe/diagnose versions that scope the shared-cache entries."""
+    def first(cmd):
+        try:
+            p = subprocess.run([cmd, "-version"], capture_output=True, text=True,
+                               timeout=60, stdin=subprocess.DEVNULL)
+            line = (p.stdout or "").splitlines()
+            return line[0].strip()[:120] if line and p.returncode == 0 else "unknown"
+        except OSError:
+            return "missing"
+
+    try:
+        with open(os.path.join(HERE, "diagnose.py"), "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()[:16]
+    except OSError:
+        digest = "unknown"
+    return {"ffmpeg": first("ffmpeg"), "ffprobe": first("ffprobe"), "diagnose": digest}
+
+
+def is_placeholder(path):
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    if getattr(st, "st_flags", 0) & SF_DATALESS:
+        return True
+    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0  # sparse cloud stub
+
+
+def walk(roots):
+    for root in roots:
+        root = os.path.abspath(root)
+        if ml.is_in_photos_library(root):
+            sys.exit(f"REFUSED: refusing to scan inside a Photos library: {root} "
+                     "(export the originals first, see SKILL.md)")
+        for d, dirs, files in os.walk(root):
+            dirs[:] = sorted(x for x in dirs if not x.startswith(".")
+                             and not x.lower().endswith(".photoslibrary"))
+            for f in sorted(files):
+                if f.startswith(".") or f.startswith("._"):
+                    continue
+                yield os.path.join(d, f)
+
+
+def fmt_dur(s):
+    s = max(0, int(round(s)))
+    h, s = divmod(s, 3600)
+    m, s = divmod(s, 60)
+    if h:
+        return f"~{h}h{m:02d}m"
+    if m:
+        return f"~{m}m{s:02d}s"
+    return f"~{s}s"
+
+
+def main():
+    roots, opt = parse(sys.argv[1:])
+    if not roots or not opt.get("out"):
+        print(__doc__.strip())
+        sys.exit(2)
+    if opt.get("full") and opt.get("fast"):
+        sys.exit("use either --full or --fast")
+    try:
+        jobs = int(opt["jobs"])
+        min_age = float(opt["min_age"])
+    except ValueError:
+        sys.exit("--jobs takes an integer, --min-age minutes (0 disables it)")
+    if jobs < 1:
+        sys.exit("--jobs must be >= 1 (1 = sequential fallback)")
+    if min_age < 0:
+        sys.exit("--min-age must be >= 0")
+    out = os.path.abspath(opt["out"])
+    for r in roots:
+        if os.path.commonpath([os.path.abspath(r), out]) == os.path.abspath(r):
+            sys.exit("--out must be outside the source folders")
+    ml.refuse_if_photos_library(*roots, out, what="scan root/--out")
+    if opt.get("cache"):
+        ml.refuse_if_photos_library(opt["cache"], what="--cache")
+    cache_path = None if opt["no_cache"] or opt.get("cache") == "" else \
+        (opt["cache"] or ml.default_cache_path())
+
+    os.makedirs(out, exist_ok=True)
+    cache = ml.SharedCache(cache_path)
+    versions = tool_versions()
+    min_age_s = min_age * 60
+
+    prev = {}
+    jl_path = os.path.join(out, "diagnose.jsonl")
+    if os.path.isfile(jl_path):
+        with open(jl_path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and rec.get("path"):
+                    prev[os.path.abspath(rec["path"])] = rec
+
+    media = [p for p in (os.path.abspath(p) for p in walk(roots))
+             if os.path.isfile(p)
+             and os.path.splitext(p)[1].lower().lstrip(".") in ml.MEDIA_EXT]
+    total = len(media)
+    records, todo = {}, []
+    skipped_ph, skipped_fresh, reused = 0, 0, 0
+    hits_before = cache.hits()
+    now = time.time()
+    for path in media:
+        try:
+            st = os.stat(path)
+        except OSError as exc:
+            records[path] = {"path": path, "verdict": "ERROR",
+                             "explanation": f"cannot stat: {exc}", "findings": []}
+            continue
+        base = {"path": path, "size": st.st_size, "mtime": st.st_mtime,
+                "mtime_ns": st.st_mtime_ns}
+        if is_placeholder(path):
+            records[path] = dict(base, verdict="SKIPPED",
+                                 skip="cloud placeholder not downloaded - download it first "
+                                      "(reading would trigger the download)",
+                                 findings=[])
+            skipped_ph += 1
+        elif min_age and now - st.st_mtime < min_age_s:
+            records[path] = dict(base, verdict="SKIPPED",
+                                 skip=f"modified less than {min_age:g} min ago (min-age) - "
+                                      "still syncing/extracting? re-run later",
+                                 findings=[])
+            skipped_fresh += 1
+        else:
+            old = prev.get(path)
+            if old and old.get("size") == st.st_size and (
+                    old.get("mtime_ns") == st.st_mtime_ns or
+                    (old.get("mtime_ns") is None and old.get("mtime") == st.st_mtime)):
+                records[path] = old
+                reused += 1
+            else:
+                # stale or missing resume line: the shared cache still knows this
+                # content (keyed by stat + tool versions); only then re-diagnose.
+                got = cache.get(path, CACHE_KEY, versions)
+                if isinstance(got, dict) and got.get("verdict"):
+                    got["path"] = path
+                    records[path] = got
+                else:
+                    todo.append((path, st))
+
+    diag_flags = ["--json"]
+    if opt.get("full"):
+        diag_flags.append("--full")
+    if opt.get("fast"):
+        diag_flags.append("--fast")
+    if opt.get("apple"):
+        diag_flags.append("--apple")
+
+    def run_one(item):
+        path, _st0 = item
+        cmd = [sys.executable, "-I", os.path.join(HERE, "diagnose.py"), path] + diag_flags
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
+            data = json.loads(p.stdout) if p.returncode == 0 and p.stdout.strip() else None
+            if not isinstance(data, dict) or not data.get("verdict"):
+                return path, {"path": path, "verdict": "ERROR",
+                              "explanation": ("diagnose.py failed: " +
+                                              (p.stderr or p.stdout or "no output")[-300:]),
+                              "findings": []}
+            return path, data
+        except Exception as exc:  # noqa: BLE001 - one bad file must not kill the scan
+            return path, {"path": path, "verdict": "ERROR",
+                          "explanation": f"diagnose.py crashed: {exc}"[:300], "findings": []}
+
+    done = len(records)
+    t0, last = time.time(), 0.0
+
+    def progress(force=False):
+        nonlocal last
+        t = time.time()
+        if not force and (t - last < PROGRESS_EVERY_S and done < total):
+            return
+        last = t
+        el = max(t - t0, 1e-6)
+        rate = done / el
+        eta = fmt_dur((total - done) / rate) if rate > 0 and done < total else "~0s"
+        pct = 100.0 * done / total if total else 100.0
+        mode = "fast" if opt.get("fast") else ("full" if opt.get("full") else "default")
+        print(f"repair scan [{done}/{total}] {pct:.0f}% {rate:.1f} files/s ETA {eta} "
+              f"({mode}, {jobs} jobs)", file=sys.stderr, flush=True)
+
+    progress(force=True)
+    diagnosed = 0
+    if todo:
+        with cf.ThreadPoolExecutor(max_workers=jobs) as pool:
+            futs = {pool.submit(run_one, item): item for item in todo}
+            for fut in cf.as_completed(futs):
+                path, st0 = futs[fut]
+                _path, data = fut.result()
+                if data.get("verdict") not in ("ERROR", "SKIPPED"):
+                    data["path"] = path
+                    data["size"], data["mtime"], data["mtime_ns"] = \
+                        st0.st_size, st0.st_mtime, st0.st_mtime_ns
+                    try:
+                        data["sha256"] = ml.sha256_cached(cache, path, None, min_age_s)
+                    except OSError:
+                        pass
+                    cache.put_if_unchanged(path, CACHE_KEY, data, versions, st0, min_age_s)
+                    diagnosed += 1
+                else:
+                    data.update(path=path, size=st0.st_size, mtime=st0.st_mtime,
+                                mtime_ns=st0.st_mtime_ns)
+                records[path] = data
+                done += 1
+                progress()
+    progress(force=True)
+
+    cache_hits = cache.hits() - hits_before
+    cache.commit()
+    try:
+        cache.prune([os.path.abspath(r) for r in roots])
+    except Exception:  # noqa: BLE001 - pruning must never fail a scan
+        pass
+    cache.close()
+
+    ordered = [records[p] for p in media if p in records]
+    tmp = os.path.join(out, ".diagnose.jsonl.tmp")
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for rec in ordered:
+            fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    os.replace(tmp, jl_path)
+
+    counts: dict = {}
+    for rec in ordered:
+        counts[rec.get("verdict", "?")] = counts.get(rec.get("verdict", "?"), 0) + 1
+    stats = {"roots": [os.path.abspath(r) for r in roots], "total": total,
+             "diagnosed": diagnosed, "reused": reused, "cache_hits": cache_hits,
+             "skipped_placeholder": skipped_ph, "skipped_fresh": skipped_fresh,
+             "verdicts": counts, "jobs": jobs,
+             "mode": "fast" if opt.get("fast") else ("full" if opt.get("full") else "default"),
+             "min_age_min": min_age,
+             "elapsed_s": round(time.time() - t0, 1)}
+    with open(os.path.join(out, "stats.json"), "w", encoding="utf-8") as fh:
+        json.dump(stats, fh, indent=2, ensure_ascii=False)
+    with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
+        fh.write(f"repair scan of {total} media file(s) in {fmt_dur(time.time() - t0).lstrip('~')} "
+                 f"({stats['mode']}, {jobs} jobs)\n")
+        for v in sorted(counts):
+            fh.write(f"  {v:16s} {counts[v]}\n")
+        fh.write(f"  {'diagnosed':16s} {diagnosed}\n")
+        fh.write(f"  {'resumed (prev run)':16s} {reused}\n")
+        fh.write(f"  {'cache hits':16s} {cache_hits}\n")
+        fh.write(f"  {'skipped placeholder':16s} {skipped_ph}\n")
+        fh.write(f"  {'skipped fresh':16s} {skipped_fresh}\n")
+        fh.write("repair-list.csv lists the non-OK files (local only).\n")
+    with open(os.path.join(out, "repair-list.csv"), "w", encoding="utf-8", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["path", "verdict", "size", "sha256", "findings"])
+        for rec in ordered:
+            if rec.get("verdict") not in ("OK", "SKIPPED"):
+                w.writerow([rec.get("path"), rec.get("verdict"), rec.get("size"),
+                            rec.get("sha256", ""),
+                            " | ".join(rec.get("findings", []) or [])[:2000]])
+    print(f"wrote {out} ({total} files: {diagnosed} diagnosed, {reused} resumed, "
+          f"{cache_hits} cache hits, {skipped_ph + skipped_fresh} skipped)")
+
+
+if __name__ == "__main__":
+    main()

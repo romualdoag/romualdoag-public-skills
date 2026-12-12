@@ -5,10 +5,13 @@ Usage:
     python3 -I replace_original.py ORIGINAL FIXED --expect-sha256 HASH
                                    [--backup-dir DIR | --no-backup]
                                    [--keep-mtime] [--apple] [--dry-run]
+                                   [--from-jsonl diagnose.jsonl]
 
 Safety gates (all must pass, otherwise nothing is touched):
   1. FIXED is re-diagnosed with diagnose.py and must give VERDICT: OK
-     (with --apple, AVFoundation must also report it playable).
+     (with --apple, AVFoundation must also report it playable) - or, with
+     --from-jsonl, a fresh diagnose.jsonl line for FIXED (same path, size,
+     mtime and sha256, VERDICT: OK) is accepted instead of re-decoding.
   2. ORIGINAL must still have the SHA-256 recorded before the repair
      (--expect-sha256), so a file that changed meanwhile is never clobbered.
   3. ORIGINAL and FIXED must be different files.
@@ -56,7 +59,7 @@ def parse(argv):
     pos, opt, i = [], {}, 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--expect-sha256", "--backup-dir"):
+        if a in ("--expect-sha256", "--backup-dir", "--from-jsonl"):
             if i + 1 >= len(argv):
                 die(f"{a} needs a value", 2)
             opt[a] = argv[i + 1]
@@ -68,6 +71,44 @@ def parse(argv):
             pos.append(a)
         i += 1
     return pos, opt
+
+
+def jsonl_verdict(path, fixed, fixed_sha):
+    """A fresh diagnose.jsonl OK line for FIXED, or None.
+
+    Fresh means: same absolute path, same size and mtime (ns when recorded),
+    same sha256 as the file on disk right now, VERDICT: OK."""
+    try:
+        st = os.stat(fixed)
+    except OSError:
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                if os.path.abspath(rec.get("path", "")) != fixed:
+                    continue
+                if rec.get("verdict") != "OK" or rec.get("sha256") != fixed_sha:
+                    return None  # a line exists but does not vouch for THIS file
+                if rec.get("size") != st.st_size:
+                    return None
+                if rec.get("mtime_ns") is not None:
+                    if rec.get("mtime_ns") != st.st_mtime_ns:
+                        return None
+                elif rec.get("mtime") != st.st_mtime:
+                    return None
+                return rec
+    except OSError:
+        return None
+    return None
 
 
 def main():
@@ -90,16 +131,30 @@ def main():
         die("ORIGINAL and FIXED are the same file", 2)
 
     # gate 1: the repair must verify
-    cmd = [sys.executable, "-I", os.path.join(HERE, "diagnose.py"), fixed, "--json"]
-    if "--apple" in opt:
-        cmd.append("--apple")
-    p = subprocess.run(cmd, capture_output=True, text=True)
-    try:
-        verdict = json.loads(p.stdout)["verdict"]
-    except (json.JSONDecodeError, KeyError):
-        die("could not diagnose FIXED: " + (p.stderr or p.stdout)[-300:])
-    if verdict != "OK":
-        die(f"FIXED is not verified (VERDICT: {verdict}); keep both files and repair further")
+    fixed_sha_now = sha256(fixed)
+    via = None
+    if "--from-jsonl" in opt:
+        if opt["--from-jsonl"] is True:
+            die("--from-jsonl needs a file", 2)
+        ml.refuse_if_photos_library(opt["--from-jsonl"], what="--from-jsonl")
+        hit = jsonl_verdict(opt["--from-jsonl"], fixed, fixed_sha_now)
+        if hit is None:
+            die(f"no fresh VERDICT: OK line for FIXED with this sha256 in "
+                f"{opt['--from-jsonl']}; run scripts/scan.py first (or drop --from-jsonl "
+                "to re-diagnose)")
+        via = f"diagnose.jsonl:{os.path.basename(opt['--from-jsonl'])}"
+        verdict = "OK"
+    else:
+        cmd = [sys.executable, "-I", os.path.join(HERE, "diagnose.py"), fixed, "--json"]
+        if "--apple" in opt:
+            cmd.append("--apple")
+        p = subprocess.run(cmd, capture_output=True, text=True)
+        try:
+            verdict = json.loads(p.stdout)["verdict"]
+        except (json.JSONDecodeError, KeyError):
+            die("could not diagnose FIXED: " + (p.stderr or p.stdout)[-300:])
+        if verdict != "OK":
+            die(f"FIXED is not verified (VERDICT: {verdict}); keep both files and repair further")
 
     # gate 2: the original must be exactly what was diagnosed
     actual = sha256(orig)
@@ -122,8 +177,10 @@ def main():
 
     st = os.stat(orig)
     record = {"time": stamp, "original": orig, "original_sha256": actual,
-              "fixed": fixed, "fixed_sha256": sha256(fixed), "backup": backup,
+              "fixed": fixed, "fixed_sha256": fixed_sha_now, "backup": backup,
               "keep_mtime": bool(opt.get("--keep-mtime"))}
+    if via:
+        record["verified_via"] = via
     if "--dry-run" in opt:
         record["dry_run"] = True
         print(json.dumps(record, ensure_ascii=False))

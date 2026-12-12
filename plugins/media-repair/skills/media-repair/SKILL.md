@@ -85,6 +85,25 @@ The last line is `VERDICT: <CODE>`. Pick the playbook:
 Also read the `finding:` lines - e.g. a high share of zero bytes, extension
 that does not match the content, index pointing past end-of-file.
 
+### 2b. Batch triage of a folder (read-only)
+```bash
+python3 -I scripts/scan.py WORK/ --out plans/01-repair [--fast] [--jobs 4] [--min-age 10]
+```
+Runs `diagnose.py` on every media file and writes `diagnose.jsonl` (one line
+per file: path, size, mtime, sha256, verdict, findings) plus `summary.txt`,
+`stats.json` and `repair-list.csv` (non-OK files, local only: it contains
+file names). Re-running is cheap and safe:
+- **resume**: lines whose `(size, mtime)` still matches are kept, never
+  re-run; the journal is rewritten atomically, so lines are never lost;
+- **skips before any read**: cloud placeholders (reading one would trigger
+  a download) and files younger than `--min-age` minutes (default 10);
+- **fast path**: `--fast` decodes only videos, audio and suspect files
+  (verdicts unchanged); `--full` decodes everything;
+- **cache**: results live in the shared cache (`~/.cache/media-tools/`,
+  `--cache FILE` / `--no-cache`), so an unchanged tree re-diagnoses 0 files.
+Progress with ETA goes to stderr (`--jobs 1` is the sequential fallback).
+Refuses any path inside a `*.photoslibrary` bundle.
+
 ### 3. Repair
 Follow the playbook. Escalate from least to most invasive:
 **rename → remux (`-c copy`) → targeted re-encode → specialist tool (untrunc) → carving (PhotoRec)**.
@@ -118,10 +137,14 @@ current conversation - "fix them in place", "overwrite", "substituir"). Ask
 if unclear. Use the script, never `cp`/`mv`/ffmpeg `-y`:
 ```bash
 python3 -I scripts/replace_original.py "ORIGINAL" COPY_fixed.ext \
-        --expect-sha256 <hash from step 1> [--apple] [--keep-mtime] [--dry-run]
+        --expect-sha256 <hash from step 1> [--apple] [--keep-mtime] [--dry-run] \
+        [--from-jsonl plans/01-repair/diagnose.jsonl]
 ```
 It refuses unless the repair re-verifies as `VERDICT: OK` and the original
-still has the hash recorded in step 1. It keeps a verified backup in
+still has the hash recorded in step 1. With `--from-jsonl`, a fresh `OK` line
+for the repair (same path, size, mtime and sha256, from `scripts/scan.py`)
+counts as the re-verification, so a known-good file is not decoded twice.
+It keeps a verified backup in
 `media-repair-backup/` next to the original (plus `replace-log.jsonl`) and
 swaps the file atomically under the same name. Use `--no-backup` only if the
 user explicitly declines a backup; `--backup-dir DIR` to put it elsewhere.

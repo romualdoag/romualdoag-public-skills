@@ -196,8 +196,278 @@ CASES = [
 ]
 
 
+SCAN = os.path.join(os.path.dirname(DIAG), "scan.py")
+
+
+def diagnose_fast(path):
+    p = subprocess.run([sys.executable, "-I", DIAG, path, "--json", "--fast"],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError(f"diagnose --fast failed for {path}:\n{p.stderr}")
+    return json.loads(p.stdout)
+
+
+def run_scan(*args):
+    return subprocess.run([sys.executable, "-I", SCAN, *args],
+                          capture_output=True, text=True)
+
+
+def scan_records(out):
+    recs = {}
+    with open(os.path.join(out, "diagnose.jsonl"), encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line:
+                r = json.loads(line)
+                recs[r["path"]] = r
+    return recs
+
+
+def scan_stats(out):
+    with open(os.path.join(out, "stats.json"), encoding="utf-8") as fh:
+        return json.load(fh)
+
+
+def backdate(path, age_s=120):
+    t = __import__("time").time() - age_s
+    os.utime(path, (t, t))
+
+
+def test_fast_parity(w):
+    """--fast must not change any verdict on the 11 synthetic cases (R-PROG #129).
+
+    Fails on the pre-#129 code: diagnose.py ignores the unknown --fast flag, so the
+    fast_path marker is absent (the fast path is proven real, not a no-op, by the
+    decode_skipped check on healthy still images)."""
+    results = []
+    cases = list(enumerate(CASES))
+    for i, (name, fx, expect, _fix, _out) in cases:
+        d = os.path.join(w, f"parity-{i}")
+        os.makedirs(d, exist_ok=True)
+        try:
+            src = fx(d)
+            full = diagnose(src)
+            fast = diagnose_fast(src)
+            ok = full["verdict"] == fast["verdict"] == expect and fast.get("fast_path") is True
+            results.append((f"fast parity: {name}" + ("" if ok else
+                             f" (full={full['verdict']} fast={fast['verdict']} expect={expect} "
+                             f"fast_path={fast.get('fast_path')})"), ok))
+        except Exception as e:  # noqa: BLE001
+            results.append((f"fast parity: {name} ({e})", False))
+    # healthy still images: fast mode must skip the decode and still say OK
+    try:
+        d = os.path.join(w, "parity-stills")
+        os.makedirs(d, exist_ok=True)
+        stills = {
+            "healthy JPEG": ["-f", "lavfi", "-i", "testsrc2=size=640x480", "-frames:v", "1",
+                             "-q:v", "2"],
+            "healthy PNG": ["-f", "lavfi", "-i", "testsrc2=size=320x240", "-frames:v", "1"],
+        }
+        skipped_any = False
+        for name, args in stills.items():
+            leaf = "still.jpg" if "JPEG" in name else "still.png"
+            p = os.path.join(d, leaf)
+            if not os.path.isfile(p):
+                sh(FF + args + [p])
+            full = diagnose(p)
+            fast = diagnose_fast(p)
+            ok = full["verdict"] == fast["verdict"] == "OK" and fast.get("fast_path") is True
+            skipped_any = skipped_any or fast.get("decode_skipped") is True
+            results.append((f"fast parity: {name}" + ("" if ok else
+                             f" (full={full['verdict']} fast={fast['verdict']})"), ok))
+        results.append(("fast path: decode skipped for at least one healthy still image",
+                        skipped_any))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"fast parity: healthy stills ({e})", False))
+    return results
+
+
+def _scan_fixtures(w, tag):
+    """Small synthetic library for the scan tests: healthy clip, truncated photo, zeroed file."""
+    import shutil as _shutil
+    src = os.path.join(w, f"scanlib-{tag}")
+    os.makedirs(src, exist_ok=True)
+    build = os.path.join(w, f"scanbuild-{tag}")
+    os.makedirs(build, exist_ok=True)
+    _shutil.copy(fx_ok(build), os.path.join(src, "keep.mp4"))
+    _shutil.copy(fx_truncated_jpg(build), os.path.join(src, "cut.jpg"))
+    _shutil.copy(fx_zeroed(build), os.path.join(src, "empty.mp4"))
+    for p in sorted(os.listdir(src)):
+        backdate(os.path.join(src, p))
+    return src
+
+
+def test_scan_resume(w):
+    """scan.py resume: the 2nd run keeps lines whose (size, mtime) still match (R-PROG #129).
+
+    Fails on the pre-#129 code: there is no scan.py, so lines are lost by definition
+    (the issue's `open(diagnose.jsonl, "w")` + `continue` pattern drops them)."""
+    results = []
+    try:
+        src = _scan_fixtures(w, "resume")
+        out = os.path.join(w, "scanout-resume")
+        r1 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0",
+                      "--cache", os.path.join(w, "cache-resume.sqlite3"))
+        ok = r1.returncode == 0
+        results.append(("scan: first run exits 0", ok))
+        if not ok:
+            return results
+        recs1 = scan_records(out)
+        results.append(("scan: 3 lines in diagnose.jsonl", len(recs1) == 3))
+        # change exactly one file (new size + new mtime)
+        changed = os.path.join(src, "cut.jpg")
+        with open(changed, "ab") as fh:
+            fh.write(b"\x00" * 1000)
+        backdate(changed, age_s=30)
+        r2 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0",
+                      "--cache", os.path.join(w, "cache-resume.sqlite3"))
+        results.append(("scan: second run exits 0", r2.returncode == 0))
+        recs2 = scan_records(out)
+        results.append(("scan: resume keeps all 3 lines (no line loss)", len(recs2) == 3))
+        same = [p for p in recs1 if p in recs2 and recs1[p] == recs2[p]]
+        results.append(("scan: unchanged files keep identical records", len(same) == 2))
+        st = scan_stats(out)
+        results.append(("scan: 2nd run re-diagnosed only the changed file",
+                        st.get("diagnosed") == 1 and st.get("reused") == 2))
+        results.append(("scan: progress on stderr with counter and ETA",
+                        "repair scan [3/3]" in r2.stderr and "ETA" in r2.stderr))
+        v = {r["verdict"] for r in recs2.values()}
+        results.append(("scan: verdicts preserved (OK/TRUNCATED/ZEROED)", v == {"OK", "TRUNCATED", "ZEROED"}))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"scan: resume ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
+def test_scan_cache(w):
+    """scan.py + shared cache: the 2nd run over an unchanged tree re-diagnoses 0 files."""
+    results = []
+    try:
+        src = _scan_fixtures(w, "cache")
+        out = os.path.join(w, "scanout-cache")
+        cache = os.path.join(w, "cache-scan.sqlite3")
+        r1 = run_scan(src, "--out", out, "--jobs", "2", "--min-age", "0", "--cache", cache)
+        results.append(("scan: first run exits 0", r1.returncode == 0))
+        if r1.returncode != 0:
+            return results
+        st1 = scan_stats(out)
+        results.append(("scan: first run diagnosed 3 files", st1.get("diagnosed") == 3))
+        # fresh --out, same cache: resume cannot help, the shared cache must
+        out2 = os.path.join(w, "scanout-cache2")
+        r2 = run_scan(src, "--out", out2, "--jobs", "2", "--min-age", "0", "--cache", cache)
+        st2 = scan_stats(out2)
+        results.append(("scan: second run exits 0", r2.returncode == 0))
+        results.append(("scan: second run re-diagnoses 0 files (cache hits)",
+                        st2.get("diagnosed") == 0 and st2.get("cache_hits") == 3))
+        recs1 = scan_records(out)
+        recs2 = scan_records(out2)
+        same = [p for p in recs1 if p in recs2 and recs1[p].get("verdict") == recs2[p].get("verdict")
+                and recs1[p].get("sha256") == recs2[p].get("sha256")]
+        results.append(("scan: cached run keeps verdicts and hashes", len(same) == 3))
+        results.append(("scan: cache file created", os.path.isfile(cache)))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"scan: cache ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
+def test_scan_skips(w):
+    """scan.py skips cloud placeholders and fresh (min-age) files before any read."""
+    results = []
+    try:
+        src = os.path.join(w, "scanlib-skips")
+        os.makedirs(src, exist_ok=True)
+        import shutil as _shutil
+        build = os.path.join(w, "scanbuild-skips")
+        os.makedirs(build, exist_ok=True)
+        _shutil.copy(fx_ok(build), os.path.join(src, "keep.mp4"))
+        backdate(os.path.join(src, "keep.mp4"))
+        stub = os.path.join(src, "cloud.mov")
+        with open(stub, "wb") as fh:
+            fh.truncate(50_000_000)  # sparse: size > 0, no blocks -> placeholder
+        st = os.stat(stub)
+        out = os.path.join(w, "scanout-skips")
+        r = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "10",
+                     "--no-cache", "--fast")
+        results.append(("scan: skips run exits 0", r.returncode == 0))
+        if r.returncode != 0:
+            return results
+        recs = scan_records(out)
+        stt = scan_stats(out)
+        if st.st_size > 0 and getattr(st, "st_blocks", 1) == 0:
+            ph = recs.get(os.path.abspath(stub), {})
+            results.append(("scan: sparse stub skipped as placeholder",
+                            ph.get("verdict") == "SKIPPED" and "placeholder" in ph.get("skip", "")))
+            results.append(("scan: placeholder counted", stt.get("skipped_placeholder") == 1))
+        else:
+            print("SKIP  scan: filesystem materialises sparse files (no placeholder test)")
+        fresh = os.path.join(src, "fresh.mp4")
+        _shutil.copy(os.path.join(src, "keep.mp4"), fresh)  # mtime = now -> min-age
+        r2 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "10", "--no-cache")
+        recs2 = scan_records(out)
+        fr = recs2.get(os.path.abspath(fresh), {})
+        results.append(("scan: fresh file skipped by min-age",
+                        fr.get("verdict") == "SKIPPED" and "min-age" in fr.get("skip", "")))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"scan: skips ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
+def test_replace_from_jsonl(w):
+    """replace_original.py --from-jsonl: a fresh OK line replaces; a stale sha is refused."""
+    import hashlib
+    results = []
+    try:
+        rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
+        h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()  # noqa: E731
+        d = os.path.join(w, "replace-jsonl")
+        os.makedirs(d, exist_ok=True)
+        orig = os.path.join(d, "clip with spaces?.mp4")
+        import shutil as _shutil
+        build = os.path.join(w, "replacebuild-jsonl")
+        os.makedirs(build, exist_ok=True)
+        _shutil.copy(fx_vp9(build), orig)
+        fixed = os.path.join(d, "clip_fixed.mp4")
+        fix_incompatible(orig, fixed)
+        backdate(fixed)
+        r = run_scan(d, "--out", os.path.join(w, "scanout-jsonl"), "--jobs", "1",
+                     "--min-age", "0", "--no-cache")
+        results.append(("scan: fixture scan exits 0", r.returncode == 0))
+        if r.returncode != 0:
+            return results
+        jl = os.path.join(w, "scanout-jsonl", "diagnose.jsonl")
+        h0 = h(orig)
+        run = lambda *a: subprocess.run([sys.executable, "-I", rep, *a],
+                                        capture_output=True, text=True)
+        p = run(orig, fixed, "--expect-sha256", h0, "--from-jsonl", jl, "--no-backup")
+        try:
+            info = json.loads(p.stdout.splitlines()[0]) if p.returncode == 0 else {}
+        except (ValueError, IndexError):
+            info = {}
+        results.append(("replace: --from-jsonl replaces without re-decode",
+                        p.returncode == 0 and h(orig) == h(fixed)
+                        and info.get("verified_via", "").startswith("diagnose.jsonl")))
+        # stale line: same path, wrong sha -> must refuse, original untouched
+        h1 = h(orig)
+        bad_lines = []
+        with open(jl, encoding="utf-8") as fh:
+            for line in fh:
+                r_ = json.loads(line)
+                if os.path.abspath(r_.get("path", "")) == os.path.abspath(fixed):
+                    r_["sha256"] = "0" * 64
+                bad_lines.append(json.dumps(r_))
+        bad_jl = os.path.join(w, "stale.jsonl")
+        open(bad_jl, "w").write("\n".join(bad_lines) + "\n")
+        orig2 = os.path.join(d, "second.mp4")
+        _shutil.copy(fx_vp9(build), orig2)
+        p2 = run(orig2, fixed, "--expect-sha256", h(orig2), "--from-jsonl", bad_jl, "--no-backup")
+        results.append(("replace: stale jsonl line is refused",
+                        p2.returncode != 0 and h(orig2) != h(fixed)))
+        _ = h1
+    except Exception as e:  # noqa: BLE001
+        results.append((f"replace: --from-jsonl ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
 def test_replace(w):
-    """replace_original.py: gates, backup, atomic swap, mtime."""
     import hashlib
     rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
     h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
@@ -287,6 +557,23 @@ def main():
         except Exception as e:  # noqa: BLE001
             fails += 1
             print(f"ERROR {name}: {e}")
+    print()
+    for name, ok in test_fast_parity(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_scan_resume(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_scan_cache(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_scan_skips(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_replace_from_jsonl(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
     print()
     for name, ok in test_replace(w):
         fails += not ok

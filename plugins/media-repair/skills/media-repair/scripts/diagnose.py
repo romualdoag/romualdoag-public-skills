@@ -2,10 +2,15 @@
 """Read-only triage for media files that "look corrupted".
 
 Usage:
-    python3 -I diagnose.py FILE [--json] [--full] [--apple]
+    python3 -I diagnose.py FILE [--json] [--full] [--apple] [--fast]
 
 Never writes to FILE. Uses only the Python standard library plus the
 ffprobe/ffmpeg binaries (and, optionally, jpeginfo / pngcheck / swift).
+
+--fast is the two-pass fast path used by scripts/scan.py: the zero check is
+sampled on large files and the ffmpeg decode is skipped for still images with
+clean structural checks. Videos, audio and suspect files still decode fully,
+so the verdict is unchanged (tests/run_tests.py asserts parity).
 
 Prints a human summary ending in one line:
     VERDICT: <CODE> - <short explanation>
@@ -40,6 +45,15 @@ APPLE_AUDIO_OK = {"aac", "mp3", "alac", "ac3", "eac3", "pcm_s16le", "pcm_s16be",
 # opus/flac play in recent macOS only inside some containers; treat as warning-free.
 
 MP4_CONTAINERS = ("mov", "mp4", "m4a", "3gp", "3g2", "mj2")
+
+# --fast (two-pass triage): files up to this size are still read fully for the
+# zero check; larger files are sampled (first/last 2 MiB + spread windows).
+_SAMPLE_TARGET = 8 << 20
+# Signatures whose damage classes are all caught by structural checks (EOI
+# marker, chunk CRCs, RIFF size), so --fast may skip the ffmpeg decode when no
+# finding was recorded. Video always decodes (temporal damage is the common
+# case) and so does audio (cheap, and bit damage is only visible in decode).
+STILL_SIGS = {"jpeg", "png", "gif", "tiff", "heic", "webp", "bmp"}
 
 
 def run(cmd, timeout=600):
@@ -152,17 +166,39 @@ def png_crc_errors(path):
     return bad
 
 
-def zero_ratio(path, size):
+def zero_ratio(path, size, sample=False):
     if size == 0:
         return 1.0
-    zeros = 0
+    if not sample or size <= _SAMPLE_TARGET:
+        zeros = 0
+        with open(path, "rb") as f:
+            while True:
+                b = f.read(1 << 20)
+                if not b:
+                    break
+                zeros += b.count(0)
+        return zeros / size
+    # sampled: first/last 2 MiB + spread 1 MiB windows (fast path for large files)
+    spans = [(0, 2 << 20), (max(0, size - (2 << 20)), min(size, 2 << 20))]
+    span = size - 4 * (1 << 20)
+    for k in range(4):
+        off = (1 << 20) + (span * (k + 1)) // 5
+        spans.append((off, min(1 << 20, size - off)))
+    zeros, total = 0, 0
     with open(path, "rb") as f:
-        while True:
-            b = f.read(1 << 20)
-            if not b:
-                break
-            zeros += b.count(0)
-    return zeros / size
+        for off, n in spans:
+            if n <= 0:
+                continue
+            f.seek(off)
+            left = n
+            while left > 0:
+                b = f.read(min(left, 1 << 20))
+                if not b:
+                    break
+                zeros += b.count(0)
+                total += len(b)
+                left -= len(b)
+    return zeros / total if total else 1.0
 
 
 def ffprobe(path):
@@ -223,8 +259,9 @@ def main():
          "streams": [], "verdict": None, "explanation": "", "next_steps": []}
     find = r["findings"].append
 
-    zr = zero_ratio(path, size)
+    zr = zero_ratio(path, size, sample="--fast" in flags)
     r["zero_ratio"] = round(zr, 4)
+    r["fast_path"] = "--fast" in flags
     if size == 0 or zr > 0.98:
         r["verdict"], r["explanation"] = "ZEROED", (
             "file is empty or (almost) entirely zero bytes; the data is not in this copy")
@@ -326,7 +363,18 @@ def main():
                 find("pngcheck: " + (out or err).strip().replace(path, "FILE")[-300:])
 
     # ---- full decode -----------------------------------------------------
-    drc, errs = decode_test(path, "--full" in flags)
+    # --fast skips it only for clean still images (see STILL_SIGS): every video,
+    # every audio file and every file with a finding still decodes fully.
+    skip_decode = ("--fast" in flags and sig in STILL_SIGS and not r["findings"]
+                   and not any(k in r for k in ("truncated_by_atoms", "truncated_by_index",
+                                                "bad_header", "png_errors")))
+    if skip_decode:
+        r["decode_skipped"] = True
+        drc, errs = 0, []
+    else:
+        if "--fast" in flags:
+            r["decode_skipped"] = False
+        drc, errs = decode_test(path, "--full" in flags)
     r["decode_error_lines"] = len(errs)
     r["decode_errors_sample"] = errs[:8]
 
