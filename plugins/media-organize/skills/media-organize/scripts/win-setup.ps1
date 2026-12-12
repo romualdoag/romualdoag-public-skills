@@ -100,22 +100,25 @@ if (-not $fail) {
     else { Fail "tzdata missing (run without -VerifyOnly so it is pip-installed, or: py -m pip install --user tzdata)" }
 }
 
+function Find-Curl {
+    # curl.exe ships with Windows 10 1803+ (System32) and follows SourceForge
+    # mirrors fine - the same tool the bash CI uses. 5.1's Invoke-WebRequest
+    # gets an HTML interstitial there instead of the file.
+    $c = Get-Command "curl.exe" -ErrorAction SilentlyContinue
+    if ($c -and $c.Source) { return $c.Source }
+    $sys = Join-Path $env:SystemRoot "System32\curl.exe"
+    if (Test-Path $sys) { return $sys }
+    return $null
+}
+
 function Get-Portable([string]$url, [string]$destFile) {
     if (Test-Path $destFile) { Say ("reusing " + (Split-Path $destFile -Leaf)); return }
     Say "downloading $url ..."
-    $tries = 0
-    while ($tries -lt 3) {
-        $tries++
-        try {
-            Invoke-WebRequest -Uri $url -OutFile $destFile -UseBasicParsing
-            if ((Get-Item $destFile).Length -lt 1000000) {
-                throw "got a tiny file - an HTML error page, not the tool"
-            }
-            return
-        } catch {
-            if ($tries -ge 3) { throw }
-            Start-Sleep -Seconds 5
-        }
+    $null = Invoke-Native { & $script:Curl -sSL --retry 3 --max-time 600 -o $destFile $url }
+    if ($script:LASTNATIVE -ne 0 -or -not (Test-Path $destFile)) { throw "download failed: $url" }
+    if ((Get-Item $destFile).Length -lt 1000000) {
+        Remove-Item -Force $destFile
+        throw "got a tiny file - an HTML error page, not the tool ($url)"
     }
 }
 
@@ -128,8 +131,10 @@ function Find-SevenZip {
 }
 
 # --- 3. exiftool + ffmpeg/ffprobe (portable: unzip only) ---
+$script:Curl = Find-Curl
+if (-not $script:Curl) { Fail "curl.exe not found (ships with Windows 10 1803+ in System32)" }
 $tmp = $DownloadDir
-if (-not $VerifyOnly) {
+if (-not $VerifyOnly -and -not $fail) {
     New-Item -ItemType Directory -Force -Path $ToolsDir, $tmp | Out-Null
 
     Get-Portable $ExifUrl (Join-Path $tmp "exiftool.zip")
