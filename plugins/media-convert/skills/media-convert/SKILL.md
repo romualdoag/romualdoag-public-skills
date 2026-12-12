@@ -63,6 +63,11 @@ the final item status afterwards — `REJECTED`/`REFUSED`/`FAILED` with reasons,
 numbers in `quality.csv`). Same input gives the same
 `plan.json` bytes except the `created` line.
 
+Progress: both `scan.py` and `apply.py` accept `--progress on|off` (default `on`). Counters
+(`[scan 3/4] probe 12/128`), per-item `[apply 3/12]`, intra-encode `%` with ETA (time-based, so
+VFR/bwdif stay honest) and phase heartbeats go to **stderr only** — stdout, `plan.json` and the
+journal are byte-identical on/off. Use `--progress off` when piping stderr.
+
 ### Plan parameters (defaults are the user's final decisions, HANDOFF section 8)
 | Flag | Default | Meaning |
 |---|---|---|

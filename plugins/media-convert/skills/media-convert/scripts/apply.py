@@ -5,6 +5,7 @@ Usage:
   python3 -I apply.py PLAN_DIR|PLAN_DIR/plan.json [--apply] [--dry-run]
         [--only ID,...] [--limit N] [--backup-dir DIR] [--output replace|beside]
         [--accept-growth] [--quality-sample N] [--ffmpeg PATH] [--ffprobe PATH]
+        [--progress on|off]
 
 Per item (class remux / reencode): stale-plan refusal (size, mtime, SHA-256, tool versions,
 *.photoslibrary, reference folders) -> free space -> encode to a hidden temp file in the target
@@ -21,6 +22,7 @@ Results: journal `metrics`, PLAN_DIR/quality.csv, PLAN_DIR/metrics/<id>.frames.c
 per-item quality column in PLAN_DIR/report.html, and the end-of-run summary.
 """
 import argparse
+import contextlib
 import json
 import math
 import os
@@ -29,6 +31,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convio as io_  # noqa: E402
@@ -48,6 +52,219 @@ HOOKS = {"after_restore": None, "apple_playable": None, "build_cmd": None, "libv
 
 def log(*a):
     print(*a, flush=True)
+
+
+def elog(*a):
+    print(*a, file=sys.stderr, flush=True)
+
+
+# --------------------------------------------------------------------------- stderr progress (C-PROG #127)
+# Local copy (never shared/): counts and percents only, never filenames beyond
+# the item id. stdout, plan.json and the journal are contracts: progress only
+# goes to stderr (see --progress), so they are byte-identical on/off.
+PROGRESS_EVERY_S = 15.0   # throttled intra-encode lines (encode passes run minutes-hours)
+HEARTBEAT_EVERY_S = 60.0  # "still working" while one silent phase blocks
+
+
+class _Heartbeat(threading.Thread):
+    """Daemon `still working` line while a phase blocks (joined by _phase)."""
+
+    def __init__(self, msg_fn, every_s=HEARTBEAT_EVERY_S):
+        super().__init__(daemon=True)
+        self._msg_fn, self._every = msg_fn, every_s
+        # NOTE: never name this `_stop`: threading.Thread already has a _stop()
+        # method and join() calls it (TypeError on some Pythons, e.g. 3.12).
+        self._stop_event = threading.Event()
+
+    def run(self):
+        while not self._stop_event.wait(self._every):
+            try:
+                elog(self._msg_fn())
+            except Exception:
+                break
+
+    def close(self):
+        self._stop_event.set()
+        self.join(timeout=10)
+
+
+@contextlib.contextmanager
+def _phase(enabled, label, every_s=HEARTBEAT_EVERY_S):
+    """Announce a long silent phase on stderr + heartbeat until it ends."""
+    t0 = time.monotonic()
+    hb = None
+    if enabled:
+        elog("[%s] start" % label)
+        hb = _Heartbeat(lambda: "[%s] still working (%ds elapsed)" % (label, int(time.monotonic() - t0)),
+                        every_s)
+        hb.start()
+    try:
+        yield
+    finally:
+        if hb is not None:
+            hb.close()
+            elog("[%s] done in %ds" % (label, int(time.monotonic() - t0)))
+
+
+def parse_progress_values(text):
+    """Parse one ffmpeg `-progress` dump -> (out_time_s|None, frame|None, speed|None, finished bool).
+
+    `out_time_us`/`out_time_ms` are microseconds despite the ms name (ffmpeg quirk);
+    values may be `N/A` while the encoder is starting. Last block wins. Pure: unit-tested.
+    """
+    out_us, frame, speed, end = None, None, None, False
+    out_time = None
+    for line in (text or "").splitlines():
+        if "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        k, v = k.strip(), v.strip()
+        if k in ("out_time_us", "out_time_ms"):
+            if v not in ("", "N/A"):
+                try:
+                    out_us = int(v)
+                except ValueError:
+                    pass
+        elif k == "out_time":
+            out_time = v
+        elif k == "frame":
+            try:
+                frame = int(v)
+            except ValueError:
+                pass
+        elif k == "speed":
+            m = re.match(r"^([0-9.]+)x$", v)
+            if m:
+                try:
+                    speed = float(m.group(1))
+                except ValueError:
+                    pass
+        elif k == "progress" and v == "end":
+            end = True
+    if out_us is None and out_time not in (None, "", "N/A"):
+        m = re.match(r"^(-?\d+):(\d\d):(\d\d(?:\.\d+)?)$", out_time)
+        if m:
+            try:
+                out_us = int((int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))) * 1e6)
+            except ValueError:
+                pass
+    out_s = out_us / 1e6 if out_us is not None and out_us >= 0 else None
+    return out_s, frame, speed, end
+
+
+def _fmt_eta(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "~%ds" % seconds
+    if seconds < 3600:
+        return "~%dm%02ds" % (seconds // 60, seconds % 60)
+    return "~%dh%02dm" % (seconds // 3600, (seconds % 3600) // 60)
+
+
+def _encode_line(item_id, out_s, duration_s, frame, speed, elapsed_s, finished=False):
+    """One stderr intra-encode line. % is time-based (VFR/bwdif: frame counts lie)."""
+    head = "[apply %s] encode " % item_id
+    if duration_s and duration_s > 0:
+        if out_s is None:
+            return head + "starting (%.1fs total)" % duration_s
+        pct = 100.0 if finished else min(99.9, 100.0 * out_s / duration_s)
+        tail = "%.1f/%.1fs (%.0f%%" % (out_s, duration_s, pct)
+        if not finished and speed and elapsed_s > 1 and out_s > 0:
+            rate = out_s / elapsed_s
+            if rate > 0:
+                tail += ", ETA %s" % _fmt_eta((duration_s - out_s) / rate)
+        if speed:
+            tail += ", %.1fx" % speed
+        if frame is not None:
+            tail += ", %d frames" % frame
+        return head + tail + ")"
+    parts = []
+    if out_s is not None:
+        parts.append("%.1fs elapsed" % out_s)
+    else:
+        parts.append("%.0fs elapsed" % elapsed_s)
+    if speed:
+        parts.append("%.1fx" % speed)
+    if frame is not None:
+        parts.append("%d frames" % frame)
+    return head + "%s (no duration: time only)" % ", ".join(parts)
+
+
+def run_encode_with_progress(cmd, prog_path, item_id, duration_s, enabled=True,
+                             every_s=PROGRESS_EVERY_S):
+    """Run the ffmpeg encode, streaming stderr to a file (never a pipe: no deadlock)
+    and polling ffmpeg's `-progress` file for throttled stderr % + ETA lines.
+
+    Returns (returncode, stderr_text). Removes the progress file. First and last
+    encode lines always emit; middles are throttled. stdout stays empty.
+    """
+    if os.path.lexists(prog_path):
+        os.remove(prog_path)
+    err_path = prog_path + ".stderr"
+    if os.path.lexists(err_path):
+        os.remove(err_path)
+    t0 = time.monotonic()
+    last_emit = 0.0
+    emitted_first = False
+    try:
+        with open(err_path, "wb") as ef:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                    stderr=ef)
+            try:
+                while True:
+                    rc = proc.poll()
+                    try:
+                        with open(prog_path, encoding="utf-8", errors="replace") as fh:
+                            vals = parse_progress_values(fh.read())
+                    except OSError:
+                        vals = (None, None, None, False)
+                    out_s, frame, speed, _end = vals
+                    now = time.monotonic()
+                    finished = rc is not None
+                    if finished:
+                        out_s, frame, speed = _final_progress(prog_path, out_s, frame, speed)
+                    if enabled and (not emitted_first or finished or now - last_emit >= every_s):
+                        elog(_encode_line(item_id, out_s, duration_s, frame, speed,
+                                          now - t0, finished=finished))
+                        last_emit = now
+                        emitted_first = True
+                    if finished:
+                        break
+                    time.sleep(1.0)
+            finally:
+                if proc.poll() is None:
+                    proc.wait()
+                rc = proc.returncode
+    finally:
+        for p in (prog_path,):
+            try:
+                if os.path.lexists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+    try:
+        with open(err_path, encoding="utf-8", errors="replace") as fh:
+            err = fh.read()
+    except OSError:
+        err = ""
+    try:
+        if os.path.lexists(err_path):
+            os.remove(err_path)
+    except OSError:
+        pass
+    return rc, err
+
+
+def _final_progress(prog_path, out_s, frame, speed):
+    """Re-read the -progress file after the process ended (last block may say `end`)."""
+    try:
+        with open(prog_path, encoding="utf-8", errors="replace") as fh:
+            vals = parse_progress_values(fh.read())
+    except OSError:
+        return out_s, frame, speed
+    return vals[0] if vals[0] is not None else out_s, \
+        vals[1] if vals[1] is not None else frame, \
+        vals[2] if vals[2] is not None else speed
 
 
 def run(cmd, **kw):
@@ -566,11 +783,22 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
     cmd = build_cmd(ffmpeg, src, tmp, item, st, sp)
     if HOOKS.get("build_cmd"):
         cmd = HOOKS["build_cmd"](cmd)
-    p = run(cmd)
+    # -progress goes AFTER the build_cmd hook: the seam sees the same cmd as before,
+    # and only this call site learns the progress file. -nostdin/atomicity/overwrite
+    # rules are untouched; stderr streams to a file (no pipe, no deadlock).
+    prog_on = ctx.get("progress", True)
+    prog_path = os.path.join(ctx["logs"], item["id"] + ".ffmpeg.progress")
+    duration_s = (item.get("video") or {}).get("duration")
+    try:
+        duration_s = float(duration_s) if duration_s else None
+    except (TypeError, ValueError):
+        duration_s = None
+    rc, err = run_encode_with_progress(cmd + ["-progress", prog_path], prog_path, item["id"],
+                                       duration_s, enabled=prog_on)
     with open(os.path.join(ctx["logs"], item["id"] + ".ffmpeg.log"), "w", encoding="utf-8") as fh:
-        fh.write(" ".join(cmd) + "\n\n" + p.stderr)
-    if p.returncode != 0:
-        return dict(base, status="rejected", failures=["ffmpeg failed: " + (p.stderr.strip().splitlines() or ["?"])[-1][:200]])
+        fh.write(" ".join(cmd) + "\n\n" + err)
+    if rc != 0:
+        return dict(base, status="rejected", failures=["ffmpeg failed: " + (err.strip().splitlines() or ["?"])[-1][:200]])
     out_size = os.path.getsize(tmp)
     warnings = []
     ratio = out_size / float(item["size"])
@@ -594,42 +822,45 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
     if not op:
         return dict(base, status="rejected", failures=notes + ["output probe failed"])
     out_meta = exif_meta(tmp)
-    spk, opk = packets(ffprobe, src), packets(ffprobe, tmp)
-    sfails = list(notes)
-    try:
-        sfails += structural_checks(ctx, item, st, src, tmp, sp, op, spk, opk)
-    except (KeyError, ValueError) as e:  # a probe shape we did not expect is a failed check, never a pass
-        sfails.append("structural check error: %r" % (e,))
-    sv = cl.main_video(sp)
-    fps = cl.parse_rate(sv.get("avg_frame_rate")) or 25.0
-    auds = cl.streams(sp, "audio")
-    sr = float(auds[0].get("sample_rate") or 48000) if auds else 48000.0
-    prof = item.get("profile") or "compat"
-    pix = {"yuv420p10le"} if (item["class"] == "reencode" and prof == "hevc" and (cl.bit_depth(sv) > 8 or cl.is_hdr(sv))) \
-        else {"yuv420p", "yuvj420p"} if item["class"] == "reencode" else {sv.get("pix_fmt")}
-    sctx = {"bwdif": ctx["bwdif"](item, sv), "expected_pix_fmts": pix,
-            "padded": item["class"] == "reencode" and (int(sv["width"]) % 2 or int(sv["height"]) % 2),
-            "bitmap": cl.BITMAP_SUBS, "drop_bitmap_subs": bool(side)}
-    if item["class"] == "reencode":
-        sctx["out_frame_flags"] = sc.frame_flags(ffprobe, tmp)
-    if cl.is_hdr(sv) or cl.is_hdr(cl.main_video(op) or {}):
-        sctx["src_hdr"], sctx["out_hdr"] = hdr_side_data(ffprobe, src), hdr_side_data(ffprobe, tmp)
-    sfails += par.stream_parity(sp, op, sctx)
-    mctx = {"container_changed": src_meta.get("File:FileType") != out_meta.get("File:FileType"),
-            "duration_tol": 1.0 / fps + 1152.0 / sr + 0.001,
-            "video_transcoded": item["class"] == "reencode", "padded": sctx["padded"],
-            "video_retagged": item["class"] == "remux" and sv.get("codec_tag_string") in ("hev1", "avc3"),
-            "audio_transcoded": any(cl.audio_action(x, st) != "copy" for x in auds),
-            "src_foreign": str(src_meta.get("File:FileType", "")).upper() not in QT_FAMILY}
-    mfails, added = par.meta_parity(src_meta, out_meta, mctx, ctx["allowlist"])
-    side_fails, side_done = extract_sidecars(ctx, src, sp, side, times) if side else ([], [])
-    apple = apple_check(tmp)
+    with _phase(prog_on, "apply %s checks" % item["id"]):
+        spk, opk = packets(ffprobe, src), packets(ffprobe, tmp)
+        sfails = list(notes)
+        try:
+            sfails += structural_checks(ctx, item, st, src, tmp, sp, op, spk, opk)
+        except (KeyError, ValueError) as e:  # a probe shape we did not expect is a failed check, never a pass
+            sfails.append("structural check error: %r" % (e,))
+        sv = cl.main_video(sp)
+        fps = cl.parse_rate(sv.get("avg_frame_rate")) or 25.0
+        auds = cl.streams(sp, "audio")
+        sr = float(auds[0].get("sample_rate") or 48000) if auds else 48000.0
+        prof = item.get("profile") or "compat"
+        pix = {"yuv420p10le"} if (item["class"] == "reencode" and prof == "hevc" and (cl.bit_depth(sv) > 8 or cl.is_hdr(sv))) \
+            else {"yuv420p", "yuvj420p"} if item["class"] == "reencode" else {sv.get("pix_fmt")}
+        sctx = {"bwdif": ctx["bwdif"](item, sv), "expected_pix_fmts": pix,
+                "padded": item["class"] == "reencode" and (int(sv["width"]) % 2 or int(sv["height"]) % 2),
+                "bitmap": cl.BITMAP_SUBS, "drop_bitmap_subs": bool(side)}
+        if item["class"] == "reencode":
+            sctx["out_frame_flags"] = sc.frame_flags(ffprobe, tmp)
+        if cl.is_hdr(sv) or cl.is_hdr(cl.main_video(op) or {}):
+            sctx["src_hdr"], sctx["out_hdr"] = hdr_side_data(ffprobe, src), hdr_side_data(ffprobe, tmp)
+        sfails += par.stream_parity(sp, op, sctx)
+        mctx = {"container_changed": src_meta.get("File:FileType") != out_meta.get("File:FileType"),
+                "duration_tol": 1.0 / fps + 1152.0 / sr + 0.001,
+                "video_transcoded": item["class"] == "reencode", "padded": sctx["padded"],
+                "video_retagged": item["class"] == "remux" and sv.get("codec_tag_string") in ("hev1", "avc3"),
+                "audio_transcoded": any(cl.audio_action(x, st) != "copy" for x in auds),
+                "src_foreign": str(src_meta.get("File:FileType", "")).upper() not in QT_FAMILY}
+        mfails, added = par.meta_parity(src_meta, out_meta, mctx, ctx["allowlist"])
+        side_fails, side_done = extract_sidecars(ctx, src, sp, side, times) if side else ([], [])
+    with _phase(prog_on, "apply %s apple-gate" % item["id"]):
+        apple = apple_check(tmp)
     if sfails or mfails or side_fails or apple["status"] == "FAIL":
         q = {"status": "not_run", "metrics": {}, "messages": ["item rejected by the earlier checks"]}
     else:
         ov_ = cl.main_video(op)
-        q = quality_hook(item, src, tmp, sp, op, st, ctx["logs"], ffmpeg=ffmpeg, plan_dir=ctx["plan_dir"],
-                         sample=ctx["args"].quality_sample, out_frames=opk[ov_["index"]]["n"])
+        with _phase(prog_on, "apply %s quality" % item["id"]):
+            q = quality_hook(item, src, tmp, sp, op, st, ctx["logs"], ffmpeg=ffmpeg, plan_dir=ctx["plan_dir"],
+                             sample=ctx["args"].quality_sample, out_frames=opk[ov_["index"]]["n"])
     failures = sfails + mfails + side_fails
     if apple["status"] == "FAIL":
         failures.append("apple_playable: " + apple["detail"])
@@ -648,7 +879,8 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
                  "tags_added": added[:50]})
     if failures:
         return dict(base, status="rejected", failures=failures)
-    return commit(ctx, item, base, src, target, tmp, backup, times, side, side_done)
+    with _phase(prog_on, "apply %s commit" % item["id"]):
+        return commit(ctx, item, base, src, target, tmp, backup, times, side, side_done)
 
 
 def _link_new(tmp, final):
@@ -800,6 +1032,8 @@ def parse_args(argv):
                     help="opt-in: compare only N segments of 10 s instead of every frame")
     ap.add_argument("--ffmpeg")
     ap.add_argument("--ffprobe")
+    ap.add_argument("--progress", choices=["on", "off"], default="on",
+                    help="stderr progress counters (i/N per item, %% intra-encode, phase heartbeats); 'off' silences stderr, journal/stdout identical either way")
     return ap.parse_args(argv)
 
 
@@ -829,14 +1063,16 @@ def main(argv=None):
                 k, now_v.get(k), plan["tool_versions"].get(k)), file=sys.stderr)
             return 2
     dry = not a.apply
+    prog_on = getattr(a, "progress", "on") == "on"
     ctx = {"plan": plan, "settings": st, "args": a, "dry": dry, "plan_dir": plan_dir, "ffmpeg": ffmpeg,
            "ffprobe": ffprobe, "logs": os.path.join(plan_dir, "logs"), "allowlist": par.load_allowlist(),
+           "progress": prog_on,
            "bwdif": lambda item, sv: item["class"] == "reencode" and cl.is_interlaced(sv) and st["deinterlace"] == "bwdif"}
     state = io_.item_state(io_.read_journal(plan_dir))
     only = set(a.only.split(",")) if a.only else None
     todo = [i for i in plan["items"] if i["class"] in ("remux", "reencode") and (not only or i["id"] in only)]
     log("%s: %d candidate item(s)" % ("DRY-RUN (nothing is written; use --apply)" if dry else "APPLY", len(todo)))
-    counts, done_n = {}, 0
+    counts, done_n, shown_n = {}, 0, 0
     for item in todo:
         if a.limit is not None and done_n >= a.limit:
             break
@@ -849,6 +1085,10 @@ def main(argv=None):
                 item["id"], item["src"]))
             counts["refused"] = counts.get("refused", 0) + 1
             continue
+        shown_n += 1
+        t0 = time.monotonic()
+        if prog_on:
+            elog("[apply %d/%d] [%s] start %s %s" % (shown_n, len(todo), item["id"], item["class"], item["rule"]))
         log("[%s] %s %s (%s)" % (item["id"], item["class"], item["src"], item["rule"]))
         try:
             rec = process(ctx, item)
@@ -856,6 +1096,9 @@ def main(argv=None):
             rec = {"op": "convert", "id": item["id"], "src": item["src"], "status": "failed", "failures": [repr(e)]}
         counts[rec["status"]] = counts.get(rec["status"], 0) + 1
         done_n += 1
+        if prog_on:
+            elog("[apply %d/%d] [%s] finished (%s, %ds)" % (shown_n, len(todo), item["id"], rec["status"],
+                                                            int(time.monotonic() - t0)))
         if rec["status"] != "dry-run":
             io_.append_journal(plan_dir, rec)
             log("    -> %s%s" % (rec["status"], ": " + "; ".join(rec.get("failures", [rec.get("reason", "")])) if rec["status"] != "done" else ""))
