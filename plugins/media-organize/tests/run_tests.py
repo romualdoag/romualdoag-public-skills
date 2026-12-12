@@ -908,6 +908,85 @@ def wa_anchor_tests(w):
     return r
 
 
+def o20_copy_rule_all_camera_tags_tests(w):
+    """O20: the O10 rule-3 copy settlement covers every camera-origin tag, not only
+    DateTimeOriginal. A sidecar +1 h from both DateTimeOriginal and embedded
+    CreateDate (same value) -> sidecar time, ok, no tz-conflict flag. The
+    settlement tolerates a small skew between the camera tags (same clock read
+    twice, +-2 min, as elsewhere); larger shifts stay conflicts."""
+    r = {}
+    lib, dest = f"{w}/o20lib", f"{w}/o20dest"
+    jpg(f"{lib}/c/IMG-20200403-WA0007.jpg")
+    exif(f"{lib}/c/IMG-20200403-WA0007.jpg", "-DateTimeOriginal=2020:04:03 14:22:31",
+         "-CreateDate=2020:04:03 14:22:31")
+    xmp_sidecar(f"{lib}/c/IMG-20200403-WA0007.xmp", "2020-04-03T15:22:31-03:00")
+    # 1 s skew between the two camera tags: same clock, still settled
+    jpg(f"{lib}/s/IMG-20200403-WA0008.jpg")
+    exif(f"{lib}/s/IMG-20200403-WA0008.jpg", "-DateTimeOriginal=2020:04:03 10:05:06",
+         "-CreateDate=2020:04:03 10:05:07")
+    xmp_sidecar(f"{lib}/s/IMG-20200403-WA0008.xmp", "2020-04-03T11:05:06-03:00")
+    # QuickTime Keys:CreationDate carries the same clock (video): settled too
+    vid(f"{lib}/k/VID-20200403-WA0009.mp4")
+    exif(f"{lib}/k/VID-20200403-WA0009.mp4", "-DateTimeOriginal=2020:04:03 09:08:07",
+         "-Keys:CreationDate=2020:04:03 09:08:07-03:00")
+    xmp_sidecar(f"{lib}/k/VID-20200403-WA0009.xmp", "2020-04-03T10:08:07-03:00")
+    # ambiguous Takeout +1 h copy (UTC reading) alongside both camera tags
+    jpg(f"{lib}/t/IMG-20200403-WA0010.jpg")
+    exif(f"{lib}/t/IMG-20200403-WA0010.jpg", "-DateTimeOriginal=2020:04:03 16:40:00",
+         "-CreateDate=2020:04:03 16:40:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2020-04-03 20:40:00")}},
+              open(f"{lib}/t/IMG-20200403-WA0010.jpg.json", "w"))
+    # guard: CreateDate on a different clock still conflicts
+    jpg(f"{lib}/n1/IMG-20200403-WA0011.jpg")
+    exif(f"{lib}/n1/IMG-20200403-WA0011.jpg", "-DateTimeOriginal=2020:04:03 08:00:00",
+         "-CreateDate=2020:04:03 10:00:00")
+    xmp_sidecar(f"{lib}/n1/IMG-20200403-WA0011.xmp", "2020-04-03T09:00:00-03:00")
+    # guard: a 2 h shift of a real time is the UTC/local mix-up, not the DST class
+    jpg(f"{lib}/n2/IMG-20200403-WA0012.jpg")
+    exif(f"{lib}/n2/IMG-20200403-WA0012.jpg", "-DateTimeOriginal=2020:04:03 07:30:00",
+         "-CreateDate=2020:04:03 07:30:00")
+    xmp_sidecar(f"{lib}/n2/IMG-20200403-WA0012.xmp", "2020-04-03T09:30:00-03:00")
+    plan, _ = run_scan(lib, dest, f"{w}/o20plan")
+    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+           for o in plan["operations"]}
+    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {os.path.relpath(row["path"], lib)
+           for row in csv.DictReader(open(f"{w}/o20plan/review.csv"))}
+    k = "c/IMG-20200403-WA0007.jpg"
+    r["O20 sidecar +1 h from DTO and CreateDate -> no tz conflict"] = (
+        ops.get(k) == "2020/2020-04-03_152231.jpg"
+        and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k]["source"].startswith("sidecar")
+        and k not in rev)
+    k = "s/IMG-20200403-WA0008.jpg"
+    r["O20 1 s skew between DTO and CreateDate -> still settled, no tz conflict"] = (
+        ops.get(k) == "2020/2020-04-03_110506.jpg"
+        and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k]["source"].startswith("sidecar")
+        and k not in rev)
+    k = "k/VID-20200403-WA0009.mp4"
+    r["O20 Keys:CreationDate with the same clock -> settled, no tz conflict"] = (
+        ops.get(k) == "2020/2020-04-03_100807.mp4"
+        and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k]["source"].startswith("sidecar")
+        and k not in rev)
+    k = "t/IMG-20200403-WA0010.jpg"
+    r["O20 ambiguous Takeout +1 h copy with both camera tags -> EXIF time, ok"] = (
+        ops.get(k) == "2020/2020-04-03_164000.jpg"
+        and dates[k]["status"] == "ok" and not dates[k]["flags"]
+        and dates[k]["source"].startswith("EXIF")
+        and k not in rev)
+    k = "n1/IMG-20200403-WA0011.jpg"
+    r["O20 guard: CreateDate on a different clock still raises a tz conflict"] = (
+        ops.get(k, "").startswith("_revisar/")
+        and any(f.startswith("conflict: timezone?") for f in dates[k]["flags"]))
+    k = "n2/IMG-20200403-WA0012.jpg"
+    r["O20 guard: 2 h shift with both camera tags stays a tz conflict"] = (
+        ops.get(k, "").startswith("_revisar/")
+        and any(f.startswith("conflict: timezone?") for f in dates[k]["flags"]))
+    return r
+
+
 def utc_name_tests(w):
     """O11: Unix-timestamp and Pixel names are UTC; a QuickTime raw time equal to them is UTC too."""
     r = {}
@@ -2188,6 +2267,7 @@ def main():
     loops.update(o18_wa_video_tests(w))
     loops.update(o19_takeout_renamed_wa_tests(w))
     loops.update(wa_anchor_tests(w))
+    loops.update(o20_copy_rule_all_camera_tags_tests(w))
     loops.update(utc_name_tests(w))
     loops.update(apple_tests(w))
     loops.update(apple_guide_tests())
