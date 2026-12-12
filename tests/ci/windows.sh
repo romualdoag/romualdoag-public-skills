@@ -69,7 +69,7 @@ if [ $fail -eq 0 ]; then
   curl -sSL --retry 3 --max-time 300 -o "$WORK/exif.zip" "$EXIF_URL" \
     || { say "exiftool download failed"; fail=1; }
   if [ $fail -eq 0 ]; then
-    mkdir -p "$WORK/ex" && (cd "$WORK/ex" && unzip -q -o "$WORK/exif.zip") \
+    mkdir -p "$WORK/ex" && "$SEVEN" x -y -o"$WORK/ex" "$WORK/exif.zip" >/dev/null \
       || { say "exiftool extraction failed"; fail=1; }
     EXE="$(echo "$WORK"/ex/exiftool-*/exiftool\(-k\).exe)"
     if [ ! -f "$EXE" ]; then say "exiftool(-k).exe not found in the zip"; fail=1; else
