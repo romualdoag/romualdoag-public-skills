@@ -1414,8 +1414,8 @@ def grouping_tests(w):
     lu = sorted(u for u in units if u[0].startswith("l/"))
     r["O15 video 3.5 s before the still (equal Live ID) -> 1 unit"] = (
         unit_of("l/IMG_9100.JPG") == ["l/IMG_9100.JPG", "l/IMG_9100.MOV"])
-    r["O15 video 6 s before the still -> 2 units"] = (
-        unit_of("l/IMG_9101.JPG") == ["l/IMG_9101.JPG"] and unit_of("l/IMG_9101.MOV") == ["l/IMG_9101.MOV"])
+    r["O15 video 6 s before the still -> 1 unit (O22: the window is 6 s)"] = (
+        unit_of("l/IMG_9101.JPG") == ["l/IMG_9101.JPG", "l/IMG_9101.MOV"])
     r["O15 video 3 s AFTER the still -> 2 units (after-side stays tight)"] = (
         unit_of("l/IMG_9102.JPG") == ["l/IMG_9102.JPG"] and unit_of("l/IMG_9102.MOV") == ["l/IMG_9102.MOV"])
     r["O15 2 stills + 2 videos, (1) counters -> 2 correct pairs"] = (
@@ -1436,6 +1436,43 @@ def grouping_tests(w):
     r["O06 apply move + undo round trip unchanged"] = moved and tree(lib) == before and not tree(dest)
     if not all(r.values()):
         print("       O06 units:", units, "\n       O06 ignored:", ign)
+    return r
+
+
+def o22_at_names_and_live_window_tests(w):
+    """O22: `<date> at HH.MM.SS` names keep their time (macOS screenshots); an equal-
+    Live-ID video 5 s before the still pairs (the window is 6 s), a 7 s gap stays split."""
+    r = {}
+    lib, dest = f"{w}/o22lib", f"{w}/o22dest"
+    jpg(f"{lib}/n/2020-01-02 at 14.03.22.jpg")
+    jpg(f"{lib}/n/2020-01-02 at 25.00.00.jpg")  # invalid hour: date only, review
+    apple_still(f"{lib}/m/IMG_9500.JPG", "00000000-0000-0000-0000-000000002200", "2022:05:05 10:00:04")
+    live_video(f"{lib}/m/IMG_9500.MOV", "00000000-0000-0000-0000-000000002200", "2022:05:05 09:59:59-03:00")
+    apple_still(f"{lib}/m/IMG_9501.JPG", "00000000-0000-0000-0000-000000002201", "2022:05:05 10:00:04")
+    live_video(f"{lib}/m/IMG_9501.MOV", "00000000-0000-0000-0000-000000002201", "2022:05:05 09:59:57-03:00")
+
+    plan, _ = run_scan(lib, dest, f"{w}/o22plan")
+    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+         for o in plan["operations"]}
+    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", []))
+             for g in plan["groups"]]
+
+    def unit_of(rel):
+        return next((u for u in units if rel in u), None)
+
+    def same_base(a, b):
+        return os.path.splitext(m.get(a, ""))[0] == os.path.splitext(m.get(b, ""))[0] != ""
+
+    r["O22 '<date> at HH.MM.SS' name keeps its time"] = (
+        m.get("n/2020-01-02 at 14.03.22.jpg") == "2020/2020-01-02_140322.jpg")
+    r["O22 invalid hour in 'at' name stays date-only (review)"] = (
+        m.get("n/2020-01-02 at 25.00.00.jpg", "").startswith("_revisar/"))
+    r["O22 Live video 5 s before the still (equal ID) -> 1 unit, same final name"] = (
+        unit_of("m/IMG_9500.JPG") == ["m/IMG_9500.JPG", "m/IMG_9500.MOV"]
+        and same_base("m/IMG_9500.JPG", "m/IMG_9500.MOV"))
+    r["O22 Live video 7 s before the still -> 2 units"] = (
+        unit_of("m/IMG_9501.JPG") == ["m/IMG_9501.JPG"]
+        and unit_of("m/IMG_9501.MOV") == ["m/IMG_9501.MOV"])
     return r
 
 
@@ -2298,6 +2335,7 @@ def main():
     loops.update(google_unit_tests())
     loops.update(google_tests(w))
     loops.update(grouping_tests(w))
+    loops.update(o22_at_names_and_live_window_tests(w))
     loops.update(g4_tests(w))
     loops.update(g5_tests(w))
     loops.update(g5_unit_exclusion(w))

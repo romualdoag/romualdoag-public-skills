@@ -424,6 +424,9 @@ FILENAME_PATTERNS = [
     (r"(?<!\d)" + _Y + r"[-_.]" + _MO + r"[-_.]" + _D + r"[-_ .T]" + _H + r"[-_.:h]?" + _MI
      + r"[-_.:m]?" + _S + r"(?!\d)", True, False, "medium",
      "YYYY-MM-DD hh.mm.ss style in filename (Dropbox/signal/screenshots, local time)"),
+    (r"(?<!\d)" + _Y + r"[-_.]" + _MO + r"[-_.]" + _D + r" at " + _H + r"\." + _MI
+     + r"\." + _S + r"(?!\d)", True, False, "medium",
+     "YYYY-MM-DD at hh.mm.ss style in filename (macOS screenshots, local time)"),
     (r"(?<!\d)" + _Y + r"-" + _MO + r"-" + _D + r"(?!\d)", False, False, "low", "date only in filename"),
 ]
 
@@ -1098,7 +1101,7 @@ LIVE_STILL = {"jpg", "jpeg", "heic", "heif"}
 LIVE_VIDEO = {"mov", "mp4"}
 RENDITION = {"jpg", "jpeg", "heic", "heif", "tif", "tiff"}
 LIVE_TOL = 2   # s, Live Photo still vs motion part (same capture clock)
-LIVE_BEFORE = 4  # s, equal Live ID only: the motion part may START this long before the still
+LIVE_BEFORE = 6  # s, equal Live ID only: the motion part may START this long before the still
 MOTION_MAX_S = 4.5  # s, Takeout Live/motion part without ContentIdentifier (same evidence as convert N4b)
 RAW_TOL = 1    # s, RAW vs in-camera JPEG/HEIC (same shutter)
 EDIT_TOL = 2   # s, edited render/copy vs original (renders keep the capture time)
@@ -1239,7 +1242,9 @@ def times_contradict(a, b, tol, tz_ok=False):
 
 def live_contradict(still, video):
     """Equal Live ID: the video may start up to LIVE_BEFORE s before the still (Apple records
-    ~1.5 s before and ~1.5 s after the shutter) but at most LIVE_TOL s after it. Else as
+    ~1.5 s before and ~1.5 s after the shutter; A02c showed real pairs starting 5 s
+    before - Takeout json 1 s resolution plus independent clock rounding - so the
+    window is 6 s, O22) but at most LIVE_TOL s after it. Else as
     times_contradict(tz_ok=True): a whole quarter-hour offset <= 14 h is a UTC/local mix-up."""
     d = _signed(still, video)
     if d is None or -LIVE_BEFORE <= d <= LIVE_TOL:
