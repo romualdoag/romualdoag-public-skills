@@ -143,8 +143,9 @@ skipped files, metadata hints, where the plan, journal and mapping are.
 
 Recommended: **dedup -> organize** (then `media-sensitive` / `media-convert` on the result).
 Removing copies first means organize renames each picture once and creates no `_0001`
-sequences for duplicates; `media-organize` can also recover missing dates from copies. Point
-the next skill at the kept files, not at `_duplicados/`.
+sequences for duplicates; `media-organize`'s `recover_dates.py --search` also accepts this
+plan's `plan.json` (schema 2), so review items can borrow capture dates from their dedup
+group members as suggestions. Point the next skill at the kept files, not at `_duplicados/`.
 
 ## Safety summary
 
