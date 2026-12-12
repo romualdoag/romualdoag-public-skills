@@ -41,8 +41,11 @@ param(
 
 $ErrorActionPreference = "Stop"
 
-# Pinned portable builds (same versions the bash CI uses in tests/ci/windows.sh).
-$ExifUrl = "https://sourceforge.net/projects/exiftool/files/exiftool-13.68_64.zip/download"
+# Pinned portable builds. exiftool comes from downloads.sourceforge.net (a pure
+# mirror redirector): the /download page serves an HTML interstitial to some
+# user agents (Windows PowerShell 5.1's Invoke-WebRequest gets that page, and
+# Expand-Archive then dies with "End of Central Directory record not found").
+$ExifUrl = "https://downloads.sourceforge.net/project/exiftool/exiftool-13.68_64.zip"
 $FfmpegEssentialsUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
 $FfmpegFullUrl = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
 
@@ -105,6 +108,9 @@ function Get-Portable([string]$url, [string]$destFile) {
         $tries++
         try {
             Invoke-WebRequest -Uri $url -OutFile $destFile -UseBasicParsing
+            if ((Get-Item $destFile).Length -lt 1000000) {
+                throw "got a tiny file - an HTML error page, not the tool"
+            }
             return
         } catch {
             if ($tries -ge 3) { throw }
