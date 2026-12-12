@@ -5,7 +5,7 @@ Só Python oficial + ferramentas portáteis (deszipar, sem instalar).
 ## 1. Requisitos
 
 - Python de https://www.python.org/downloads/ (marque **Add python.exe to PATH**).
-  Confere no PowerShell: `py --version` (precisa 3.9+).
+  Confere no PowerShell: `py -c "import sys; print(sys.version)"` (precisa 3.9+).
 - Este plugin (pasta `scripts/` com `scan.py` e `win-setup.ps1`).
 
 ## 2. Uma vez por máquina

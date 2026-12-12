@@ -50,34 +50,48 @@ $fail = $false
 function Say([string]$m) { Write-Host "win-setup: $m" }
 function Fail([string]$m) { $script:fail = $true; Write-Host "win-setup: MISSING: $m" }
 
+function Invoke-Native {
+    # Run a native .exe so its stderr can never abort the script: Windows
+    # PowerShell 5.1 + $ErrorActionPreference = "Stop" promotes native stderr
+    # to a terminating NativeCommandError (even with 2>$null). Stdout passes
+    # through (assign it at the call site); the exit code lands in
+    # $script:LASTNATIVE - every caller judges that, never $LASTEXITCODE.
+    param([scriptblock]$Cmd)
+    $prev = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    try { & $Cmd 2>$null } finally { $ErrorActionPreference = $prev }
+    $script:LASTNATIVE = $LASTEXITCODE
+}
+
 # --- 1. Python (python.org build: `py` launcher; Microsoft Store python also works) ---
+# `python` first: in CI it is setup-python's pinned interpreter, while the `py`
+# launcher picks whatever is newest on the machine.
 $Py = $null
-foreach ($cand in @("py", "python", "python3")) {
+foreach ($cand in @("python", "python3", "py")) {
     $cmd = Get-Command $cand -ErrorAction SilentlyContinue
     if ($cmd -and $cmd.Source) { $script:Py = $cmd.Source; break }
 }
 if (-not $Py) {
     Fail "no Python on PATH (install https://www.python.org/downloads/ and tick 'Add python.exe to PATH')"
 } else {
-    # NOTE: a native command failing does NOT throw (even with
-    # $ErrorActionPreference = "Stop"), so every call below is judged by $LASTEXITCODE.
-    & $Py -c "import sys; assert sys.version_info >= (3, 9)" 2>$null
-    if ($LASTEXITCODE -ne 0) {
+    $null = Invoke-Native { & $Py -c "import sys; assert sys.version_info >= (3, 9)" }
+    if ($script:LASTNATIVE -ne 0) {
         Fail "python at $Py is older than 3.9"
     } else {
-        & $Py -c "import sys; print(sys.version.split()[0])" 2>$null | ForEach-Object { Say ("python ok: " + $_.Trim()) }
+        $ver = Invoke-Native { & $Py -c "import sys; print(sys.version.split()[0])" }
+        Say ("python ok: " + $ver).Trim()
     }
 }
 
 # --- 2. tzdata (zoneinfo America/Sao_Paulo; Windows ships no tz database) ---
 if (-not $fail) {
-    & $Py -c "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')" 2>$null
-    $tzOk = ($LASTEXITCODE -eq 0)
+    $null = Invoke-Native { & $Py -c "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')" }
+    $tzOk = ($script:LASTNATIVE -eq 0)
     if (-not $tzOk -and -not $VerifyOnly) {
         Say "installing tzdata (pip --user, no admin)..."
-        & $Py -m pip install --disable-pip-version-check --user tzdata
-        & $Py -c "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')" 2>$null
-        $tzOk = ($LASTEXITCODE -eq 0)
+        $null = Invoke-Native { & $Py -m pip install --disable-pip-version-check --user tzdata }
+        $null = Invoke-Native { & $Py -c "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')" }
+        $tzOk = ($script:LASTNATIVE -eq 0)
     }
     if ($tzOk) { Say "tzdata ok: zoneinfo America/Sao_Paulo resolves" }
     else { Fail "tzdata missing (run without -VerifyOnly so it is pip-installed, or: py -m pip install --user tzdata)" }
@@ -134,11 +148,15 @@ if (-not $VerifyOnly) {
             else {
                 Get-Portable $FfmpegFullUrl (Join-Path $tmp "ffmpeg.7z")
                 if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
-                & $seven x -y ("-o" + $ffDir) (Join-Path $tmp "ffmpeg.7z") | Out-Null
-                $bin = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
-                if ($bin) {
-                    Copy-Item (Join-Path $bin.DirectoryName "ffmpeg.exe") $ToolsDir -Force
-                    Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") $ToolsDir -Force
+                $null = Invoke-Native { & $seven x -y ("-o" + $ffDir) (Join-Path $tmp "ffmpeg.7z") }
+                if ($script:LASTNATIVE -ne 0) { Fail "7z extraction failed" }
+                else {
+                    $bin = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1
+                    if (-not $bin) { Fail "unexpected ffmpeg layout under $ffDir" }
+                    else {
+                        Copy-Item (Join-Path $bin.DirectoryName "ffmpeg.exe") $ToolsDir -Force
+                        Copy-Item (Join-Path $bin.DirectoryName "ffprobe.exe") $ToolsDir -Force
+                    }
                 }
             }
         } else {
@@ -163,9 +181,9 @@ $env:PATH = "$ToolsDir;" + $env:PATH
 foreach ($t in @("exiftool", "ffmpeg", "ffprobe")) {
     $c = Get-Command $t -ErrorAction SilentlyContinue
     if ($c) {
-        if ($t -eq "exiftool") { $v = (& $t -ver 2>$null) }
-        else { $v = ((& $t -hide_banner -version 2>$null) | Select-Object -First 1) }
-        if ($LASTEXITCODE -ne 0 -or -not $v) { Fail "$t does not run ($($c.Source))" }
+        if ($t -eq "exiftool") { $v = Invoke-Native { & $t -ver } }
+        else { $v = (Invoke-Native { & $t -hide_banner -version } | Select-Object -First 1) }
+        if ($script:LASTNATIVE -ne 0 -or -not $v) { Fail "$t does not run ($($c.Source))" }
         else { Say ("$t ok: " + $v) }
     } elseif ($t -eq "ffmpeg" -or $t -eq "exiftool") {
         Fail "$t not on PATH"
