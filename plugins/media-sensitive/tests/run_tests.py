@@ -187,6 +187,65 @@ def g5_unit_holdback(work):
           "matched nothing" in open(os.path.join(out, "summary.txt")).read())
 
 
+def progress_tests(work):
+    """S-PROG (#128): --progress on/off. stderr carries `walk:`, `exiftool:
+    batch i/k` and per-unit `unidades: [i/N]` lines (counters only, never
+    paths - P12); stdout and plan.json are byte-identical in both modes.
+    Fails on the previous scan.py (no --progress flag: argparse exits 2)."""
+    lib = os.path.join(work, "prog_lib")
+    names = ["p%02d.jpg" % n for n in range(6)]
+    for n in names:
+        img(os.path.join(lib, n))
+    mock = write_json(os.path.join(work, "prog_mock.json"), {"files": {
+        n: {"det_core": 0.02, "second": 0.05} for n in names}})
+    out_on, out_off = os.path.join(work, "prog_on"), os.path.join(work, "prog_off")
+    r_on = scan([lib], out_on, mock, ["--min-age", "0", "--progress", "on"])
+    r_off = scan([lib], out_off, mock, ["--min-age", "0", "--progress", "off"])
+    check("progress: --progress on runs", r_on.returncode == 0, r_on.stderr[-300:])
+    check("progress: --progress off runs", r_off.returncode == 0, r_off.stderr[-300:])
+    if r_on.returncode != 0 or r_off.returncode != 0:
+        return
+    n_units = len(plan_of(out_on)["units"])
+    check("progress: walk line on stderr", "walk: 6 files" in r_on.stderr, r_on.stderr[-300:])
+    check("progress: exiftool batch line on stderr",
+          "exiftool: batch 1/1" in r_on.stderr, r_on.stderr[-300:])
+    check("progress: per-unit [i/N] lines with ETA on stderr",
+          ("unidades: [%d/%d]" % (n_units, n_units)) in r_on.stderr
+          and "ETA ~" in r_on.stderr, r_on.stderr[-500:])
+    check("progress: off mode is silent (no progress lines)",
+          "unidades:" not in r_off.stderr and "walk:" not in r_off.stderr
+          and "exiftool:" not in r_off.stderr, r_off.stderr[-300:])
+    check("progress: stdout identical in both modes",
+          r_on.stdout.replace(out_on, "<OUT>") == r_off.stdout.replace(out_off, "<OUT>"),
+          repr(r_on.stdout[-200:]) + " vs " + repr(r_off.stdout[-200:]))
+    check("progress: plan.json identical in both modes",
+          open(os.path.join(out_on, "plan.json"), "rb").read()
+          == open(os.path.join(out_off, "plan.json"), "rb").read())
+    prog_lines = [l for l in r_on.stderr.splitlines()
+                  if l.startswith(("walk:", "exiftool:", "unidades:", "heartbeat:", "done:"))]
+    check("progress: P12 - no scanned paths leak into progress lines",
+          prog_lines and all("prog_lib" not in l for l in prog_lines),
+          str(prog_lines[-3:]))
+    check("progress: default is on (no flag -> unidades lines)",
+          "unidades:" in scan([lib], os.path.join(work, "prog_def"), mock,
+                              ["--min-age", "0"]).stderr)
+    # heartbeat unit: fires inside long phases, stderr-only, counters only
+    import scan as scmod
+    seen = []
+    prog = scmod._Progress(True)
+    prog._emit = seen.append
+    prog.state = "[3/25]"
+    prog.heartbeat_start("unidades", interval=0.01)
+    deadline = time.time() + 10
+    while time.time() < deadline and not any(l.startswith("heartbeat:") for l in seen):
+        time.sleep(0.01)
+    prog.heartbeat_stop()
+    check("progress: heartbeat fires inside long phases (stderr, counters only)",
+          any(l.startswith("heartbeat: unidades [3/25]") for l in seen), str(seen[-2:]))
+    check("progress: _fmt_dur renders ETA durations", scmod._fmt_dur(45) == "45s"
+          and scmod._fmt_dur(190) == "3m10s" and scmod._fmt_dur(3720) == "1h02m")
+
+
 def main():
     work = tempfile.mkdtemp(prefix="ms-tests-")
     os.environ["XDG_CACHE_HOME"] = os.path.join(work, "xdg")  # P7: never the real user cache
@@ -391,6 +450,7 @@ def run(work):
     check("second opinion unavailable -> no sensitive tier, only review", tier_of(plan_of(os.path.join(work, "o6")), "a_agree.jpg") == "review")
     g5_exclude_list(work)
     g5_unit_holdback(work)
+    progress_tests(work)
 
     # ---- fetch_models ------------------------------------------------------------------
     blob = os.path.join(work, "fake.onnx")
