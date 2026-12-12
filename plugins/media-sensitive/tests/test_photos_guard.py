@@ -48,8 +48,11 @@ def fixture(tmp):
         with open(p, "wb") as fh:
             fh.write(data)
     os.makedirs(os.path.join(tmp, "lib", "Y.PhotosLibrary"), exist_ok=True)
-    os.symlink(os.path.dirname(a), os.path.join(tmp, "link"))
-    return a, b
+    try:
+        os.symlink(os.path.dirname(a), os.path.join(tmp, "link"))
+    except OSError:
+        return a, b, False  # no symlink privilege (Windows without dev mode): symlink cases skip
+    return a, b, True
 
 
 def run(script, *args):
@@ -84,7 +87,9 @@ def mkplan(tmp, path):
 
 def main():
     with tempfile.TemporaryDirectory(prefix="x01-sensitive-") as tmp:
-        a, b = fixture(tmp)
+        a, b, have_link = fixture(tmp)
+        if not have_link:
+            print("SKIP symlink cases (cannot create symlinks here)")
         lib = os.path.join(tmp, "lib")
         dest = os.path.join(tmp, "dest")
         os.makedirs(dest)
@@ -95,6 +100,8 @@ def main():
             ("move, --dest inside library (case-insensitive)", b, ["--disposition", "move", "--dest", os.path.join(lib, "Y.PhotosLibrary")]),
             ("quarantine, --dest via symlink", b, ["--disposition", "quarantine", "--dest", os.path.join(tmp, "link")]),
         ]
+        if not have_link:
+            cases = [c for c in cases if "symlink" not in c[0]]
         for label, src, extra in cases:
             pj = mkplan(tmp, src)
             before = snap(tmp, skip=(pj,))

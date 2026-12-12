@@ -258,7 +258,7 @@ class TemplateSeriesEndToEnd(unittest.TestCase):
                 variants.append(p)
             for p in [base] + variants:
                 os.utime(p, (1_600_000_000, 1_600_000_000))
-            r = subprocess.run([sys.executable, "-I", SCRIPTS + "/scan.py", lib,
+            r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib,
                                 "--out", out, "--min-age", "0", "--workers", "2"],
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, "scan.py failed: " + r.stderr[-2000:])

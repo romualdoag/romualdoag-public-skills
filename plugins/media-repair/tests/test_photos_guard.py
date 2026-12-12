@@ -48,8 +48,11 @@ def fixture(tmp):
         with open(p, "wb") as fh:
             fh.write(data)
     os.makedirs(os.path.join(tmp, "lib", "Y.PhotosLibrary"), exist_ok=True)
-    os.symlink(os.path.dirname(a), os.path.join(tmp, "link"))
-    return a, b
+    try:
+        os.symlink(os.path.dirname(a), os.path.join(tmp, "link"))
+    except OSError:
+        return a, b, False  # no symlink privilege (Windows without dev mode): symlink cases skip
+    return a, b, True
 
 
 def run(script, *args):
@@ -71,7 +74,9 @@ def finish():
 
 def main():
     with tempfile.TemporaryDirectory(prefix="x01-repair-") as tmp:
-        a, b = fixture(tmp)
+        a, b, have_link = fixture(tmp)
+        if not have_link:
+            print("SKIP symlink cases (cannot create symlinks here)")
         link = os.path.join(tmp, "link", "a.jpg")
         lib = os.path.join(tmp, "lib")
         h = sha(b)
@@ -83,6 +88,8 @@ def main():
             "--backup-dir inside library (case-insensitive)": (b, b, ["--backup-dir", os.path.join(lib, "Y.PhotosLibrary", "bk")]),
             "--backup-dir via symlink": (b, b, ["--backup-dir", os.path.join(tmp, "link", "bk")]),
         }
+        if not have_link:
+            cases = {k: v for k, v in cases.items() if "symlink" not in k}
         for label, (o, f, extra) in cases.items():
             before = snap(tmp)
             rc, out = run("replace_original.py", o, f, "--expect-sha256", h, *extra)

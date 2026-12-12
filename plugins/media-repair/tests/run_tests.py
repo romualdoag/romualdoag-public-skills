@@ -204,7 +204,9 @@ def test_replace(w):
     run = lambda *a: subprocess.run([sys.executable, "-I", rep, *a], capture_output=True, text=True)
     d = os.path.join(w, "replace")
     os.makedirs(d, exist_ok=True)
-    orig = os.path.join(d, "clip with spaces?.mp4")
+    # `?` is a glob char (quoting probe) but illegal in Windows names; `[1]` is both there.
+    tricky = "clip with spaces?.mp4" if os.name != "nt" else "clip with spaces[1].mp4"
+    orig = os.path.join(d, tricky)
     shutil.copy(fx_vp9(w), orig)
     os.utime(orig, (1_600_000_000, 1_600_000_000))
     fixed = os.path.join(w, "replace_fixed.mp4")

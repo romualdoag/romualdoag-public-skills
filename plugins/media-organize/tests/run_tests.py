@@ -138,6 +138,20 @@ def tree(d):
     return sorted(os.path.relpath(os.path.join(r, f), d) for r, _, fs in os.walk(d) for f in fs)
 
 
+def _rel(path, base):
+    """Plan-relative path with forward slashes (Windows relpath uses backslashes).
+
+    Every plan-derived key compared against a `/`-literal in this suite goes
+    through here. On POSIX it is the identity function."""
+    return os.path.relpath(path, base).replace(os.sep, "/")
+
+
+def _sparse_unsupported_reason():
+    if os.name == "nt":
+        return "Windows has no st_blocks: sparse placeholders are undetectable there"
+    return "this FS allocates blocks on truncate"
+
+
 def x03_tests(w):
     """X03 (#58): shared metadata cache + a placeholder holds back its WHOLE unit."""
     r = {}
@@ -149,18 +163,18 @@ def x03_tests(w):
     os.makedirs(os.path.dirname(stub), exist_ok=True)
     open(stub, "wb").close()
     os.truncate(stub, 5_000_000)
-    if os.stat(stub).st_blocks == 0:
+    if getattr(os.stat(stub), "st_blocks", 1) == 0:
         p = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", f"{w}/xdest",
                 "--out", f"{w}/xplan", "--tz", TZ, "--min-age", "0"], ok=False)
         plan = json.load(open(f"{w}/xplan/plan.json"))
-        ops = {os.path.relpath(o["src"], lib) for o in plan["operations"]}
-        ign = {os.path.relpath(i["path"], lib) for i in plan["ignored"]}
+        ops = {_rel(o["src"], lib) for o in plan["operations"]}
+        ign = {_rel(i["path"], lib) for i in plan["ignored"]}
         r["X03 placeholder video holds back the whole Live pair"] = (
             p.returncode == 0 and not ops and {"pair/IMG_9000.JPG", "pair/IMG_9000.MOV"} <= ign)
         r["X03 placeholder reason names the whole unit"] = (
             any("whole unit" in i["reason"] for i in plan["ignored"]))
     else:
-        print("SKIP X03 placeholder pair (this FS allocates blocks on truncate)")
+        print("SKIP X03 placeholder pair (%s)" % _sparse_unsupported_reason())
         r["X03 placeholder video holds back the whole Live pair (FS allocates: skipped)"] = True
         r["X03 placeholder reason names the whole unit (FS allocates: skipped)"] = True
     # the shared cache: a second scan of the unchanged library re-reads nothing
@@ -197,12 +211,12 @@ def x03_tests(w):
         and q1["operations"] == q2["operations"] and q1["ignored"] == q2["ignored"])
     # whole-unit gate with the cache disabled: same verdict, and summary.txt
     # counts placeholders only (not the settled members held back with them)
-    if os.stat(stub).st_blocks == 0:
+    if getattr(os.stat(stub), "st_blocks", 1) == 0:
         pnc = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", f"{w}/xdestnc",
                   "--out", f"{w}/xplannc", "--tz", TZ, "--min-age", "0", "--cache", ""],
                  ok=False)
         nplan = json.load(open(f"{w}/xplannc/plan.json"))
-        nops = {os.path.relpath(o["src"], lib) for o in nplan["operations"]}
+        nops = {_rel(o["src"], lib) for o in nplan["operations"]}
         summary = open(f"{w}/xplannc/summary.txt").read()
         r["X03 whole-unit wait with the cache disabled"] = (
             pnc.returncode == 0 and not nops
@@ -225,12 +239,14 @@ def dryrun_default_tests(w):
     want = {"A.jpg": "2020/2020-01-02_100000.jpg", "B.jpg": "2020/2020-01-02_100005.jpg"}
     # bare apply prints the plan but writes nothing: no files, no journal, no mapping
     p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json", "--mode", "copy"])
+    out = p.stdout.replace(os.sep, "/")  # apply prints native paths; want uses '/'
+    libf, destf = lib.replace(os.sep, "/"), dest.replace(os.sep, "/")
     r["G3 bare apply changes nothing (dry-run default)"] = (
         (not os.path.exists(dest) or tree(dest) == [])
         and not os.path.exists(f"{w}/g3plan/journal.jsonl")
         and not os.path.exists(f"{w}/g3plan/mapping.csv")
-        and "dry run; add --apply" in p.stdout
-        and all(f"[dry-run] copy {lib}/{s} -> {dest}/{d}" in p.stdout for s, d in want.items()))
+        and "dry run; add --apply" in out
+        and all(f"[dry-run] copy {libf}/{s} -> {destf}/{d}" in out for s, d in want.items()))
     # explicit --dry-run is the same default
     p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json", "--dry-run"])
     r["G3 explicit --dry-run writes nothing"] = (
@@ -247,7 +263,7 @@ def dryrun_default_tests(w):
     p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/g3plan/plan.json",
             "--mode", "copy", "--apply"])
     r["G3 --apply executes the plan"] = (
-        (os.path.exists(dest) and tree(dest) == sorted(want.values()))
+        (os.path.exists(dest) and sorted(k.replace(os.sep, "/") for k in tree(dest)) == sorted(want.values()))
         and os.path.exists(f"{w}/g3plan/journal.jsonl")
         and os.path.exists(f"{w}/g3plan/mapping.csv")
         and "applied:" in p.stdout and "2 file(s)" in p.stdout)
@@ -285,7 +301,7 @@ def nsfw_tests(w):
     before = tree(lib)
 
     plan, out = run_scan(lib, dest, f"{w}/nplan")
-    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    m = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
     r["O03 marker kept on a single file"] = m.get("a/P1.nsfw.jpg") == "2022/2022-02-02_020202.nsfw.jpg"
     r["O03 unit propagation (Live partner + unmarked sidecar)"] = (
         m.get("a/IMG_0200.JPG") == "2021/2021-03-04_120000.nsfw.jpg"
@@ -309,7 +325,7 @@ def nsfw_tests(w):
         and not any(k.startswith("s/_sensivel") for k in m) and "_sensivel" in out)
 
     plan2, _ = run_scan(lib, dest, f"{w}/nplan2", ["--include-sensitive"])
-    m2 = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan2["operations"]}
+    m2 = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan2["operations"]}
     r["O03 --include-sensitive segregates into DEST/_sensivel/YYYY"] = (
         m2.get("s/_sensivel/S1.jpg") == "_sensivel/2021/2021-01-01_010101.jpg"
         and m2.get("s/ok.jpg") == "2021/2021-01-01_010101.jpg"
@@ -342,7 +358,7 @@ def google_tests(w):
             "--tz", tz, "--min-age", "0"])
         plan = json.load(open(f"{w}/gplan_{tz[:4]}/plan.json"))
         mains = {os.path.basename(os.path.dirname(g["main"])): g for g in plan["groups"]}
-        ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+        ops = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
         for k, stem in names.items():
             g = mains[k]["date"]
             r[f"O05 {k} [{tz[:4]}] plans to XMP/UTC->local, ok, no device-local"] = (
@@ -505,8 +521,8 @@ def consensus_tests(w):
     vid(f"{lib}/mov/V.mp4")
     exif(f"{lib}/mov/V.mp4", "-QuickTime:CreateDate=2021:10:01 08:00:00", "-Keys:CreationDate=2021:10:01 10:00:00+02:00")
     plan, _ = run_scan(lib, f"{w}/odest", f"{w}/oplan")
-    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], f"{w}/odest") for o in plan["operations"]}
-    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    ops = {_rel(o["src"], lib): _rel(o["dst"], f"{w}/odest") for o in plan["operations"]}
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
     r["O07 e2e: travel +01:00 + Takeout UTC -> EXIF local, ok"] = (
         ops.get("trip/T.jpg") == "2021/2021-07-01_100000.jpg" and not dates["trip/T.jpg"]["flags"])
     r["O07 e2e: wall-clock-as-UTC Takeout -> EXIF, ok"] = (
@@ -539,10 +555,10 @@ def o21_gps_and_quarter_hour_tests(w):
     json.dump({"photoTakenTime": {"timestamp": _ts("2020-01-02 15:00:00")}},
               open(f"{lib}/b/H.jpg.json", "w"))
     plan, _ = run_scan(lib, dest, f"{w}/o21plan")
-    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest)
            for o in plan["operations"]}
-    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
-    rev = {os.path.relpath(row["path"], lib): row
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {_rel(row["path"], lib): row
            for row in csv.DictReader(open(f"{w}/o21plan/review.csv"))}
     da = dates["a/G.jpg"]
     r["O21 chosen value 10 h 15 min from the camera clock -> flagged/review"] = (
@@ -604,8 +620,8 @@ def wa_tests(w):
     exif(f"{lib}/v/VID-20200322-WA0021.mp4", "-Keys:CreationDate=2020:03:22 00:21:00-03:00")
     vid(f"{lib}/v/VID-20200323-WA0022.mp4")  # no time at all
     plan, out = run_scan(lib, dest, f"{w}/waplan")
-    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
-    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
 
     def inv(k):
         return dates[k]["flags"] == ["wa_invented_time"] and dates[k]["wa_invented_time"]
@@ -702,10 +718,10 @@ def o18_wa_video_tests(w):
     vid(f"{lib}/v/VID-20200315-WA0037.mp4")
     exif(f"{lib}/v/VID-20200315-WA0037.mp4", "-QuickTime:CreateDate=2020:03:15 00:37:00")
     plan, _ = run_scan(lib, dest, f"{w}/o18plan")
-    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest)
            for o in plan["operations"]}
-    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
-    rev = {os.path.relpath(row["path"], lib)
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {_rel(row["path"], lib)
            for row in csv.DictReader(open(f"{w}/o18plan/review.csv"))}
     k = "v/VID-20200315-WA0031.mp4"
     r["O18 WA video :04 -> placeholder, ok, flagged, no anchor review"] = (
@@ -808,10 +824,10 @@ def o19_takeout_renamed_wa_tests(w):
     jpg(f"{lib}/w/2020-02-12(1).nsfw.jpg")
     exif(f"{lib}/w/2020-02-12(1).nsfw.jpg", "-Software=WhatsApp", "-DateTimeOriginal=2020:02:12 12:34:00")
     plan, _ = run_scan(lib, dest, f"{w}/o19plan")
-    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest)
            for o in plan["operations"]}
-    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
-    rev = {os.path.relpath(row["path"], lib): row
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {_rel(row["path"], lib): row
            for row in csv.DictReader(open(f"{w}/o19plan/review.csv"))}
     k = "t/2020-01-02(1).jpg"
     r["O19 Takeout-renamed WA time -> placeholder + flag, never ok with 12:34"] = (
@@ -907,9 +923,9 @@ def wa_anchor_tests(w):
         if n in tko:
             json.dump({"photoTakenTime": {"timestamp": _ts(tko[n])}}, open(f"{lib}/{n}.json", "w"))
     plan, _ = run_scan(lib, dest, f"{w}/wancplan")
-    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
-    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
-    rev = {os.path.relpath(row["path"], lib): row
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {_rel(row["path"], lib): row
            for row in csv.DictReader(open(f"{w}/wancplan/review.csv"))}
 
     def review_on_day(k, day, src_prefix):
@@ -986,10 +1002,10 @@ def o20_copy_rule_all_camera_tags_tests(w):
          "-CreateDate=2020:04:03 07:30:00")
     xmp_sidecar(f"{lib}/n2/IMG-20200403-WA0012.xmp", "2020-04-03T09:30:00-03:00")
     plan, _ = run_scan(lib, dest, f"{w}/o20plan")
-    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest)
            for o in plan["operations"]}
-    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
-    rev = {os.path.relpath(row["path"], lib)
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {_rel(row["path"], lib)
            for row in csv.DictReader(open(f"{w}/o20plan/review.csv"))}
     k = "c/IMG-20200403-WA0007.jpg"
     r["O20 sidecar +1 h from DTO and CreateDate -> no tz conflict"] = (
@@ -1036,8 +1052,8 @@ def utc_name_tests(w):
     for n, t in fx.items():
         vid(f"{lib}/{n}"); exif(f"{lib}/{n}", f"-QuickTime:CreateDate={t}")
     plan, _ = run_scan(lib, dest, f"{w}/uplan")
-    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
-    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
 
     def utc_ok(k, want):
         d = dates[k]
@@ -1083,8 +1099,8 @@ def apple_tests(w):
     jpg(f"{lib}/plain/DSC_0001.JPG")
     exif(f"{lib}/plain/DSC_0001.JPG", "-DateTimeOriginal=2019:05:14 05:05:05")
     plan, out = run_scan(lib, dest, f"{w}/appleplan")
-    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
-    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
     warns = [ln for ln in out.splitlines() if ln.startswith("WARNING")]
     r["O04 XMP sidecar wins over EXIF (adjusted date kept)"] = (
         ops.get("with/IMG_0401.JPG") == "2019/2019-05-06_070809.jpg")
@@ -1160,9 +1176,9 @@ def z_offset_tests(w):
          "-GPSDateStamp=2021:07:04", "-GPSTimeStamp=13:00:00")
     raw = [sh(["exiftool", "-s3", "-n", "-OffsetTimeOriginal", f"{lib}/{k}/Z.jpg"]).stdout.strip() for k in "gx"]
     plan, _ = run_scan(lib, dest, f"{w}/zplan")
-    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
-    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
-    rev = {os.path.relpath(row["path"], lib): row for row in csv.DictReader(open(f"{w}/zplan/review.csv"))}
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {_rel(row["path"], lib): row for row in csv.DictReader(open(f"{w}/zplan/review.csv"))}
 
     def ok(k, want):
         return ops.get(k) == want and dates[k]["status"] == "ok" and not dates[k]["flags"]
@@ -1196,9 +1212,9 @@ def ambiguous_takeout_tests(w):
         json.dump({"photoTakenTime": {"timestamp": _ts(tko)},
                    "geoData": {"latitude": 10.0, "longitude": 20.0}}, open(f"{lib}/{k}/A.jpg.json", "w"))
     plan, _ = run_scan(lib, dest, f"{w}/aplan")
-    ops = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
-    dates = {os.path.relpath(g["main"], lib): g["date"] for g in plan["groups"]}
-    rev = {os.path.relpath(row["path"], lib): row for row in csv.DictReader(open(f"{w}/aplan/review.csv"))}
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {_rel(row["path"], lib): row for row in csv.DictReader(open(f"{w}/aplan/review.csv"))}
     for k, implied in (("p4", "+04:00"), ("m8", "-08:00")):
         d = dates[f"{k}/A.jpg"]
         r[f"O13 ambiguous Takeout {implied}: review, best guess = camera clock 10:00, offset in flag"] = (
@@ -1362,9 +1378,9 @@ def grouping_tests(w):
     before = tree(lib)
 
     plan, _ = run_scan(lib, dest, f"{w}/gplan")
-    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
-    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", [])) for g in plan["groups"]]
-    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+    m = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
+    units = [sorted(_rel(p, lib) for p in g["members"] + g.get("edited", [])) for g in plan["groups"]]
+    ign = {_rel(i["path"], lib): i["reason"] for i in plan["ignored"]}
 
     def unit_of(rel):
         return next((u for u in units if rel in u), None)
@@ -1428,8 +1444,9 @@ def grouping_tests(w):
     r["O15 ambiguous names -> all separate"] = all(
         unit_of(f"l/{n}") == [f"l/{n}"] for n in ("IMG_9400.JPG", "IMG_9401.JPG", "IMG_9402.MOV"))
     r["O15 max 1 still + 1 video per unit"] = all(len(u) <= 2 for u in lu)
-    srcs = [os.path.relpath(o["src"], lib) for o in plan["operations"]] + list(ign)
-    r["O06 every scanned file planned exactly once"] = sorted(srcs) == before
+    srcs = [_rel(o["src"], lib) for o in plan["operations"]] + list(ign)
+    r["O06 every scanned file planned exactly once"] = (
+        sorted(srcs) == sorted(p.replace(os.sep, "/") for p in before))
 
     sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/gplan/plan.json", "--mode", "move", "--apply"])
     moved = not os.path.exists(f"{lib}/t/IMG_6000.mp4.supplemental-metadata.json")
@@ -1453,9 +1470,9 @@ def o22_at_names_and_live_window_tests(w):
     live_video(f"{lib}/m/IMG_9501.MOV", "00000000-0000-0000-0000-000000002201", "2022:05:05 09:59:57-03:00")
 
     plan, _ = run_scan(lib, dest, f"{w}/o22plan")
-    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+    m = {_rel(o["src"], lib): _rel(o["dst"], dest)
          for o in plan["operations"]}
-    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", []))
+    units = [sorted(_rel(p, lib) for p in g["members"] + g.get("edited", []))
              for g in plan["groups"]]
 
     def unit_of(rel):
@@ -1502,8 +1519,8 @@ def g4_tests(w):
               open(f"{lib}/k/IMG_9600.mp4.supplemental-metadata.json", "w"))
 
     plan, _ = run_scan(lib, dest, f"{w}/hplan")
-    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
-    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", [])) for g in plan["groups"]]
+    m = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
+    units = [sorted(_rel(p, lib) for p in g["members"] + g.get("edited", [])) for g in plan["groups"]]
 
     def unit_of(rel):
         return next((u for u in units if rel in u), None)
@@ -1745,13 +1762,13 @@ def takeout_parts_tests(w):
     jpg(f"{lib}/loc3/Viagem Olinda, 7 de abril de 2018/H.jpg")
 
     plan, out = run_scan(lib, dest, f"{w}/tkplan")
-    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+    m = {_rel(o["src"], lib): _rel(o["dst"], dest)
          for o in plan["operations"]}
-    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", []))
+    units = [sorted(_rel(p, lib) for p in g["members"] + g.get("edited", []))
              for g in plan["groups"]]
-    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
-    groups = {os.path.relpath(g["main"], lib): g for g in plan["groups"]}
-    rev = {os.path.relpath(row["path"], lib): row
+    ign = {_rel(i["path"], lib): i["reason"] for i in plan["ignored"]}
+    groups = {_rel(g["main"], lib): g for g in plan["groups"]}
+    rev = {_rel(row["path"], lib): row
            for row in csv.DictReader(open(f"{w}/tkplan/review.csv"))}
     warns = [ln for ln in out.splitlines() if ln.startswith("WARNING")]
     names = ("IMG_A.jpg", "IMG_A.jpg.json", "metadados.json", "metadata.json", "stray.xmp",
@@ -1965,10 +1982,10 @@ def o17_takeout_n_tests(w):
     exif(f"{A}/IMG_W.jpg", "-DateTimeOriginal=2024:06:07 08:09:10")
 
     plan, out = run_scan(lib, dest, f"{w}/o17plan")
-    groups = {os.path.relpath(g["main"], lib): g for g in plan["groups"]}
-    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest)
+    groups = {_rel(g["main"], lib): g for g in plan["groups"]}
+    m = {_rel(o["src"], lib): _rel(o["dst"], dest)
          for o in plan["operations"]}
-    units = [sorted(os.path.relpath(p, lib) for p in g["members"] + g.get("edited", []))
+    units = [sorted(_rel(p, lib) for p in g["members"] + g.get("edited", []))
              for g in plan["groups"]]
 
     def unit_of(rel):
@@ -2050,12 +2067,12 @@ def g5_tests(w):
     jpg(f"{lib}/keep.jpg"); exif(f"{lib}/keep.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
     jpg(f"{lib}/broken.jpg"); exif(f"{lib}/broken.jpg", "-DateTimeOriginal=2021:05:05 05:05:06")
     plain, _ = run_scan(lib, dest, f"{w}/g5plan0")
-    m0 = {os.path.relpath(o["src"], lib) for o in plain["operations"]}
+    m0 = {_rel(o["src"], lib) for o in plain["operations"]}
     excl = f"{w}/g5excl.txt"
     open(excl, "w").write("# repair-first files from media-repair\n\n" + f"{lib}/broken.jpg\n")
     plan, out = run_scan(lib, dest, f"{w}/g5plan", ["--exclude-list", excl])
-    m = {os.path.relpath(o["src"], lib) for o in plan["operations"]}
-    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+    m = {_rel(o["src"], lib) for o in plan["operations"]}
+    ign = {_rel(i["path"], lib): i["reason"] for i in plan["ignored"]}
     p = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", dest, "--out", f"{w}/g5plan_missing",
             "--tz", TZ, "--min-age", "0", "--exclude-list", f"{w}/no-such-list.txt"], ok=False)
     r["G5 without --exclude-list both files are planned"] = {"keep.jpg", "broken.jpg"} <= m0
@@ -2086,32 +2103,44 @@ def g5_unit_exclusion(w):
     nfd = unicodedata.normalize("NFD", "café.jpg")
     nfc = unicodedata.normalize("NFC", "café.jpg")
     assert nfd != nfc
-    jpg(f"{lib}/{nfd}"); exif(f"{lib}/{nfd}", "-DateTimeOriginal=2021:05:05 05:05:07")
+    if os.name == "nt":
+        # Windows: NFD names do not survive the trip to CLI tools (ffmpeg/exiftool
+        # argv encoding mangles the combining mark), so the NFD fixture and its
+        # assertions are skipped; NFC/case coverage below still runs.
+        print("SKIP G5 NFD filename (CLI argv encoding mangles NFD on Windows)")
+        nfd = None
+    else:
+        jpg(f"{lib}/{nfd}"); exif(f"{lib}/{nfd}", "-DateTimeOriginal=2021:05:05 05:05:07")
     jpg(f"{lib}/case.jpg"); exif(f"{lib}/case.jpg", "-DateTimeOriginal=2021:05:05 05:05:08")
     plain, _ = run_scan(lib, dest, f"{w}/g5u_plan0")
     m0 = {os.path.basename(o["src"]) for o in plain["operations"]}
     unit = {"IMG_0004.jpg", "IMG_0004.mov", "IMG_0004.xmp"}
     r["G5 baseline (no list) plans the Live unit with its sidecar"] = unit <= m0
     r["G5 baseline (no list) plans the NFC/case fixtures"] = \
-        {os.path.basename(nfd), "case.jpg", "keep.jpg"} <= m0
+        ({"case.jpg", "keep.jpg"} if nfd is None else {os.path.basename(nfd), "case.jpg", "keep.jpg"}) <= m0
     excl = f"{w}/g5u_excl.txt"
-    open(excl, "w").write("# repair-first files from media-repair\n\n%s\n%s\n%s\n/missing/ghost.jpg\n" % (
-        f"{lib}/IMG_0004.jpg", os.path.join(lib, nfc), f"{lib}/CASE.JPG"))
+    excl_lines = [f"{lib}/IMG_0004.jpg", f"{lib}/CASE.JPG"]
+    if nfd is not None:
+        excl_lines.insert(1, os.path.join(lib, nfc))
+    open(excl, "w").write("# repair-first files from media-repair\n\n" + "\n".join(excl_lines) + "\n/missing/ghost.jpg\n")
     plan, out = run_scan(lib, dest, f"{w}/g5u_plan", ["--exclude-list", excl])
     m = {os.path.basename(o["src"]) for o in plan["operations"]}
-    ign = {os.path.relpath(i["path"], lib): i["reason"] for i in plan["ignored"]}
+    ign = {_rel(i["path"], lib): i["reason"] for i in plan["ignored"]}
     r["G5 listed still holds back its whole unit (still + motion + XMP)"] = \
         not (unit & m) and unit <= {os.path.basename(p) for p in ign}
     r["G5 every held-back unit file keeps the reason"] = all(
         "repair-first" in ign[p] and "--exclude-list" in ign[p]
         for p in ign if os.path.basename(p) in unit)
-    r["G5 NFC list entry matches the NFD file on disk"] = \
-        nfd in ign and "repair-first" in ign[nfd]
+    if nfd is None:
+        r["G5 NFC list entry matches the NFD file on disk (no NFD file on Windows: skipped)"] = True
+    else:
+        r["G5 NFC list entry matches the NFD file on disk"] = \
+            nfd in ign and "repair-first" in ign[nfd]
     r["G5 matching is case-insensitive"] = \
         "case.jpg" in ign and "repair-first" in ign["case.jpg"]
     r["G5 unlisted file is still planned"] = "keep.jpg" in m
     r["G5 summary counts every held-back file"] = \
-        "excluded: 5 file(s) via --exclude-list" in out
+        ("excluded: %d file(s) via --exclude-list" % (5 if nfd is not None else 4)) in out
     r["G5 plan reports the unmatched entry count"] = plan.get("exclude_list_unmatched") == 1
     r["G5 summary warns about the unmatched entry"] = "matched nothing" in out
     csvp = f"{w}/g5u_repair.csv"
@@ -2382,7 +2411,12 @@ def dedup_fixes_tests(w):
     link = f"{w}/linklib"
     if os.path.islink(link) or os.path.exists(link):
         os.unlink(link)
-    os.symlink(lib, link)
+    try:
+        os.symlink(lib, link)
+    except OSError:
+        r["O01 symlinked plan paths still match (no symlink privilege: skipped)"] = True
+        print("SKIP O01 symlinked plan paths (cannot create symlinks here)")
+        return r
     lg, lsu = os.path.abspath(f"{link}/good/IMG_good.jpg"), os.path.abspath(f"{link}/suspect.jpg")
     write_dedup_plan(f"{w}/dp7link/plan.json", link, [group("exact", lg, (lg, "2021-06-07 08:09:10"),
                                                                 (lsu, ""))],
@@ -2405,7 +2439,7 @@ def main():
     os.makedirs(f"{dest}/2018")
     jpg(f"{dest}/2018/2018-08-08_080808.jpg", "white")  # pre-existing bare name
     plan, out = run_scan(lib, dest, f"{w}/plan")
-    m = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan["operations"]}
+    m = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
     long = "a_very_long_file_name_from_google_photos_takeout"
     expect = {
         "cam/A.jpg": "2020/2020-01-02_100000_0001.jpg",
@@ -2440,7 +2474,7 @@ def main():
                         f"{lib}/rec/RPReplay_Final1700000000.mp4,2023-11-14 19:13:20\n"
                         f"{lib}/wa/IMG-20200315-WA0031.jpg,2020-03-15\n")
     plan2, _ = run_scan(lib, dest, f"{w}/plan2", ["--overrides", ov])
-    m2 = {os.path.relpath(o["src"], lib): os.path.relpath(o["dst"], dest) for o in plan2["operations"]}
+    m2 = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan2["operations"]}
     for src, want in {"rec/RPReplay_Final1700000000.mp4": "2023/2023-11-14_191320.mp4",
                       "wa/IMG-20200315-WA0031.jpg": "2020/2020-03-15_000000.jpg"}.items():
         ok = m2.get(src) == want
@@ -2458,7 +2492,8 @@ def main():
     before_src, before_dest = tree(lib), tree(dest)
     sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json", "--mode", "copy", "--apply"])
     after = tree(dest)
-    ok = tree(lib) == before_src and all(v in after for v in expect.values())
+    after_names = {k.replace(os.sep, "/") for k in after}  # `/`-literals below match on every OS
+    ok = tree(lib) == before_src and all(v in after_names for v in expect.values())
     fails += not ok
     print(f"{'PASS' if ok else 'FAIL'}  apply --mode copy: originals untouched, {len(after)} files in dest")
     p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/plan/plan.json", "--apply"])
@@ -2543,13 +2578,21 @@ def main():
         '<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
         '<rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/">'
         '<xmp:CreateDate>2017-07-07T07:07:07</xmp:CreateDate></rdf:Description></rdf:RDF></x:xmpmeta>')
-    # L8 sparse stub (stands in for an iCloud placeholder) must be skipped, never read
+    # L8 sparse stub (stands in for an iCloud placeholder) must be skipped, never read.
+    # Needs a filesystem that reports holes as 0 blocks; without sparse-block reporting
+    # (Windows has no st_blocks; some filesystems allocate on truncate) the detector
+    # cannot work, so the stub is dropped and L8 is skipped instead of failing.
     os.makedirs(f"{lib2}/cloud", exist_ok=True)
-    with open(f"{lib2}/cloud/IMG_9999.HEIC", "wb") as f:
+    l8_stub = f"{lib2}/cloud/IMG_9999.HEIC"
+    with open(l8_stub, "wb") as f:
         f.truncate(5_000_000)
+    l8_supported = getattr(os.stat(l8_stub), "st_blocks", 1) == 0
+    if not l8_supported:
+        print("SKIP L8 cloud placeholder (%s)" % _sparse_unsupported_reason())
+        os.unlink(l8_stub)
     planA, _ = run_scan(lib2, dest2, f"{w}/planA", ["--accept-date-only"])
-    mA = {os.path.relpath(o["src"], lib2): os.path.relpath(o["dst"], dest2) for o in planA["operations"]}
-    ign = {os.path.relpath(i["path"], lib2): i["reason"] for i in planA["ignored"]}
+    mA = {_rel(o["src"], lib2): _rel(o["dst"], dest2) for o in planA["operations"]}
+    ign = {_rel(i["path"], lib2): i["reason"] for i in planA["ignored"]}
     loops = {
         "L1 takeout bracket swap": mA.get("t/image(1).jpg") == "2017/2017-07-13_234000.jpg",
         "L1 bracket-swapped json travels": mA.get("t/image.jpg(1).json") == "2017/2017-07-13_234000.jpg.json",
@@ -2567,7 +2610,8 @@ def main():
         "L9 AAE travels": mA.get("e/IMG_O0200.AAE") == "2022/2022-02-02_020202.aae",
         "L10 osxphotos .JPG.xmp": mA.get("o/IMG_0300.JPG") == "2017/2017-07-07_070707.jpg"
                                   and mA.get("o/IMG_0300.JPG.xmp") == "2017/2017-07-07_070707.jpg.xmp",
-        "L8 cloud placeholder skipped": "cloud/IMG_9999.HEIC" in ign and "cloud/IMG_9999.HEIC" not in mA,
+        "L8 cloud placeholder skipped" + ("" if l8_supported else " (no sparse-block reporting: skipped)"):
+            ("cloud/IMG_9999.HEIC" in ign and "cloud/IMG_9999.HEIC" not in mA) if l8_supported else True,
     }
     # L7 mapping.csv, L11 file dates preserved in copy mode
     sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planA/plan.json", "--apply"])
@@ -2580,7 +2624,7 @@ def main():
     lib3 = f"{w}/lib3"
     jpg(f"{lib3}/2024/2024-01-01_000000.JPG"); exif(f"{lib3}/2024/2024-01-01_000000.JPG", "-DateTimeOriginal=2024:01:01 00:00:00")
     planB, _ = run_scan(lib3, lib3, f"{w}/planB")
-    opsB = [(os.path.relpath(o["src"], lib3), os.path.relpath(o["dst"], lib3)) for o in planB["operations"]]
+    opsB = [(_rel(o["src"], lib3), _rel(o["dst"], lib3)) for o in planB["operations"]]
     sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{w}/planB/plan.json", "--mode", "move", "--apply"])
     loops["L6 in-place case-only rename"] = opsB == [("2024/2024-01-01_000000.JPG", "2024/2024-01-01_000000.jpg")] \
         and os.listdir(f"{lib3}/2024") == ["2024-01-01_000000.jpg"]

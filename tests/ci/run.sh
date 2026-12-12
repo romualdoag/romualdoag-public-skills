@@ -5,6 +5,10 @@
 set -u
 cd "$(dirname "$0")/../.."
 fail=0
+# The suite calls `python3`; GitHub's Windows image only guarantees `python`
+# (setup-python), so fall back to it. windows.sh provides a python3 shim, but
+# run.sh must also work on a bare user machine with only `python` on PATH.
+PYBIN="$(command -v python3 2>/dev/null || command -v python 2>/dev/null || echo python3)"
 # Arch installs perl tools (exiftool) in /usr/bin/vendor_perl, which only login shells (/etc/profile.d)
 # add to PATH; non-login shells (containers, CI, agents) would report exiftool missing right after install.
 for d in /usr/bin/vendor_perl /usr/bin/site_perl /usr/bin/core_perl; do
@@ -46,7 +50,7 @@ if [ $refused -eq 0 ]; then
     t="plugins/$p/tests/run_tests.py"
     [ -e "$t" ] || { echo "FAIL ($p): no $t"; fail=1; continue; }
     echo "::group::tests ($p)"
-    python3 -I "$t" || { echo "FAIL ($p): tests"; fail=1; }
+    "$PYBIN" -I "$t" || { echo "FAIL ($p): tests"; fail=1; }
     echo "::endgroup::"
   done
 else
@@ -54,8 +58,8 @@ else
 fi
 
 echo "::group::repo consistency"
-if command -v python3 >/dev/null 2>&1; then
-  python3 -I tests/check_repo.py || { echo "FAIL: tests/check_repo.py"; fail=1; }
+if command -v "$PYBIN" >/dev/null 2>&1; then
+  "$PYBIN" -I tests/check_repo.py || { echo "FAIL: tests/check_repo.py"; fail=1; }
 else
   echo "FAIL: python3 missing after doctor run"; fail=1
 fi

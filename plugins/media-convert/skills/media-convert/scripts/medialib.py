@@ -1939,6 +1939,9 @@ def unit_skip_reason(paths, now=None, min_age_s=0):
 # pool) and multi-process safe (WAL + short transactions + busy timeout).
 # Standard library only.
 SHARED_CACHE_VERSION = 1
+# SQLite INTEGER is signed 64-bit: Windows file ids (st_ino) do not fit, so the
+# stat tuple masks them down (POSIX ids already fit: masking is a no-op there).
+_SQLITE_INT_MAX = (1 << 63) - 1
 # Files modified more recently than this are never stored: a file that changes
 # while it is being read must never become a cache entry (TOCTOU). Scans also
 # pass their own --min-age so settling files are read but never stored.
@@ -2061,8 +2064,13 @@ class SharedCache:
 
     @staticmethod
     def _stat_tuple(st):
+        # ino/dev keep only the low 63 bits: NTFS file ids use the full unsigned
+        # 64 bits, which Python refuses to bind to SQLite INTEGER (OverflowError).
+        # POSIX ids already fit, so masking is a no-op there; the entry key still
+        # starts with (path, size, mtime_ns, ctime_ns), so identity is unaffected.
         return (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0),
-                getattr(st, "st_ino", 0), getattr(st, "st_dev", 0))
+                getattr(st, "st_ino", 0) & _SQLITE_INT_MAX,
+                getattr(st, "st_dev", 0) & _SQLITE_INT_MAX)
 
     def _count(self, kind, key):
         self.stats[kind][key] = self.stats[kind].get(key, 0) + 1
@@ -2149,7 +2157,7 @@ class SharedCache:
                 self._pending += 1
                 if self._pending >= _COMMIT_EVERY:
                     self._commit_locked()
-            except sqlite3.Error as exc:
+            except (sqlite3.Error, OverflowError) as exc:
                 self._degrade("write failed (%s)" % exc)
                 return False
         return True

@@ -115,7 +115,9 @@ def part1():
                 "test_parallel.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
-        check(r.returncode == 0, f"{mod} failed:\n" + "\n".join(tail))
+        # full output on failure (CI-only failures are undebuggable from a tail)
+        detail = "" if r.returncode == 0 else "\n" + (r.stdout + r.stderr).strip()[-6000:]
+        check(r.returncode == 0, f"{mod} failed:\n" + "\n".join(tail) + detail)
         print(f"{mod}: {'ok' if r.returncode == 0 else 'FAILED'}  ({tail[-1] if tail else ''})")
 
 
@@ -185,122 +187,122 @@ def build(lib, ref):
 
     # ---- photos --------------------------------------------------------------------------
     d = folder("exact")
-    photo(d + "/orig.jpg", 1)
-    shutil.copy2(d + "/orig.jpg", d + "/orig_copy.jpg")
-    case("exact copy", d + "/orig.jpg", d + "/orig_copy.jpg", "same", "orig.jpg")
+    photo(os.path.join(d, "orig.jpg"), 1)
+    shutil.copy2(os.path.join(d, "orig.jpg"), os.path.join(d, "orig_copy.jpg"))
+    case("exact copy", os.path.join(d, "orig.jpg"), os.path.join(d, "orig_copy.jpg"), "same", "orig.jpg")
 
     d = folder("reencode")
-    photo(d + "/orig.jpg", 2)
-    derive(d + "/orig.jpg", d + "/orig_q12.jpg", q="12")
-    with open(d + "/orig_q12.jpg.xmp", "w") as f:
+    photo(os.path.join(d, "orig.jpg"), 2)
+    derive(os.path.join(d, "orig.jpg"), os.path.join(d, "orig_q12.jpg"), q="12")
+    with open(os.path.join(d, "orig_q12.jpg.xmp"), "w") as f:
         f.write("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")          # sidecar of the loser: must travel with it
-    case("re-encode (JPEG q12)", d + "/orig.jpg", d + "/orig_q12.jpg", "same", "orig.jpg")
+    case("re-encode (JPEG q12)", os.path.join(d, "orig.jpg"), os.path.join(d, "orig_q12.jpg"), "same", "orig.jpg")
 
     d = folder("resize")
-    photo(d + "/orig.jpg", 3)
-    derive(d + "/orig.jpg", d + "/half.jpg", "scale=640:480", q="3")
-    case("resize (half)", d + "/orig.jpg", d + "/half.jpg", "same", "orig.jpg")
+    photo(os.path.join(d, "orig.jpg"), 3)
+    derive(os.path.join(d, "orig.jpg"), os.path.join(d, "half.jpg"), "scale=640:480", q="3")
+    case("resize (half)", os.path.join(d, "orig.jpg"), os.path.join(d, "half.jpg"), "same", "orig.jpg")
 
     d = folder("heic")
-    photo(d + "/orig.jpg", 4)
+    photo(os.path.join(d, "orig.jpg"), 4)
     if "libx265" in enc:
-        ff("-i", d + "/orig.jpg", "-frames:v", "1", "-c:v", "libx265", "-crf", "12",
+        ff("-i", os.path.join(d, "orig.jpg"), "-frames:v", "1", "-c:v", "libx265", "-crf", "12",
            "-x265-params", "log-level=error", "-pix_fmt", "yuv420p", "-f", "mp4", "-brand", "heic",
-           d + "/orig.heic")
-        case("HEIC vs JPEG", d + "/orig.jpg", d + "/orig.heic", "same", "orig.heic",
+           os.path.join(d, "orig.heic"))
+        case("HEIC vs JPEG", os.path.join(d, "orig.jpg"), os.path.join(d, "orig.heic"), "same", "orig.heic",
              risk="KNOWN_RISK tonal bias of a smooth HEIC can exceed 3 and make it related (references/thresholds.md); "
                   "on this detailed fixture it is same, and the HEIC is the keeper (current keeper rule)")
     else:
         skip("HEIC vs JPEG", "this ffmpeg has no libx265 encoder (cannot write a HEIC)")
 
     d = folder("rotated")
-    photo(d + "/upright.jpg", 5)
-    derive(d + "/upright.jpg", d + "/sideways.jpg", "transpose=2")      # pixels turned 90 deg ccw ...
-    exif("-Orientation#=6", d + "/sideways.jpg")                       # ... tag says: show rotated 90 cw
-    case("EXIF-rotated", d + "/upright.jpg", d + "/sideways.jpg", "same", "upright.jpg")
+    photo(os.path.join(d, "upright.jpg"), 5)
+    derive(os.path.join(d, "upright.jpg"), os.path.join(d, "sideways.jpg"), "transpose=2")      # pixels turned 90 deg ccw ...
+    exif("-Orientation#=6", os.path.join(d, "sideways.jpg"))                       # ... tag says: show rotated 90 cw
+    case("EXIF-rotated", os.path.join(d, "upright.jpg"), os.path.join(d, "sideways.jpg"), "same", "upright.jpg")
 
     d = folder("whatsapp")
-    photo(d + "/IMG_0001.jpg", 6)
+    photo(os.path.join(d, "IMG_0001.jpg"), 6)
     exif("-Make=SynthCam", "-Model=Fixture 1", "-DateTimeOriginal=2001:02:03 04:05:06",
-         "-GPSLatitude=10.5", "-GPSLatitudeRef=N", "-GPSLongitude=20.5", "-GPSLongitudeRef=E", d + "/IMG_0001.jpg")
-    ff("-i", d + "/IMG_0001.jpg", "-vf", "scale=800:600", "-map_metadata", "-1", "-frames:v", "1",
-       "-q:v", "6", d + "/IMG-20010203-WA0001.jpg")
-    case("WhatsApp resend (scaled, no EXIF)", d + "/IMG_0001.jpg", d + "/IMG-20010203-WA0001.jpg", "same",
+         "-GPSLatitude=10.5", "-GPSLatitudeRef=N", "-GPSLongitude=20.5", "-GPSLongitudeRef=E", os.path.join(d, "IMG_0001.jpg"))
+    ff("-i", os.path.join(d, "IMG_0001.jpg"), "-vf", "scale=800:600", "-map_metadata", "-1", "-frames:v", "1",
+       "-q:v", "6", os.path.join(d, "IMG-20010203-WA0001.jpg"))
+    case("WhatsApp resend (scaled, no EXIF)", os.path.join(d, "IMG_0001.jpg"), os.path.join(d, "IMG-20010203-WA0001.jpg"), "same",
          "IMG_0001.jpg")
 
     d = folder("burst")
-    photo(d + "/b1.jpg", 7)
-    derive(d + "/b1.jpg", d + "/b2.jpg", "crop=iw-20:ih-12:20:12,pad=iw+20:ih+12:0:0", q="2")   # next frame of a burst
+    photo(os.path.join(d, "b1.jpg"), 7)
+    derive(os.path.join(d, "b1.jpg"), os.path.join(d, "b2.jpg"), "crop=iw-20:ih-12:20:12,pad=iw+20:ih+12:0:0", q="2")   # next frame of a burst
     for n, sub in (("b1", "100"), ("b2", "400")):
         exif("-Make=SynthCam", "-Model=Fixture 1", "-DateTimeOriginal=2001:02:03 04:05:06",
              f"-SubSecTimeOriginal={sub}", f"{d}/{n}.jpg")
-    case("burst pair (EXIF times differ)", d + "/b1.jpg", d + "/b2.jpg", "related")
+    case("burst pair (EXIF times differ)", os.path.join(d, "b1.jpg"), os.path.join(d, "b2.jpg"), "related")
 
     d = folder("crop")
-    photo(d + "/orig.jpg", 8)
-    derive(d + "/orig.jpg", d + "/crop5.jpg", "crop=iw*0.9:ih*0.9")                       # 5 % off every side
-    case("crop 5 %", d + "/orig.jpg", d + "/crop5.jpg", "related")
+    photo(os.path.join(d, "orig.jpg"), 8)
+    derive(os.path.join(d, "orig.jpg"), os.path.join(d, "crop5.jpg"), "crop=iw*0.9:ih*0.9")                       # 5 % off every side
+    case("crop 5 %", os.path.join(d, "orig.jpg"), os.path.join(d, "crop5.jpg"), "related")
 
     d = folder("bw")
-    photo(d + "/orig.jpg", 9)
-    derive(d + "/orig.jpg", d + "/bw.jpg", "hue=s=0")
-    case("black & white", d + "/orig.jpg", d + "/bw.jpg", "related")
+    photo(os.path.join(d, "orig.jpg"), 9)
+    derive(os.path.join(d, "orig.jpg"), os.path.join(d, "bw.jpg"), "hue=s=0")
+    case("black & white", os.path.join(d, "orig.jpg"), os.path.join(d, "bw.jpg"), "related")
 
     d = folder("bright")
-    photo(d + "/orig.jpg", 10)
-    derive(d + "/orig.jpg", d + "/plus6.jpg", "eq=brightness=0.06")
-    derive(d + "/orig.jpg", d + "/plus3.jpg", "eq=brightness=0.03")
-    case("brightness +6 %", d + "/orig.jpg", d + "/plus6.jpg", "related")
-    case("brightness +3 %", d + "/orig.jpg", d + "/plus3.jpg", "related",
+    photo(os.path.join(d, "orig.jpg"), 10)
+    derive(os.path.join(d, "orig.jpg"), os.path.join(d, "plus6.jpg"), "eq=brightness=0.06")
+    derive(os.path.join(d, "orig.jpg"), os.path.join(d, "plus3.jpg"), "eq=brightness=0.03")
+    case("brightness +6 %", os.path.join(d, "orig.jpg"), os.path.join(d, "plus6.jpg"), "related")
+    case("brightness +3 %", os.path.join(d, "orig.jpg"), os.path.join(d, "plus3.jpg"), "related",
          risk="KNOWN_RISK +3 % passes as same on 2/30 real photos (references/thresholds.md)")
 
     d = folder("localedit")
-    photo(d + "/orig.jpg", 11)
-    derive(d + "/orig.jpg", d + "/edit.jpg", "drawbox=x=iw*0.3:y=ih*0.3:w=iw*0.35:h=ih*0.35:color=white:t=fill")
-    case("local edit (12 % box)", d + "/orig.jpg", d + "/edit.jpg", "related")
+    photo(os.path.join(d, "orig.jpg"), 11)
+    derive(os.path.join(d, "orig.jpg"), os.path.join(d, "edit.jpg"), "drawbox=x=iw*0.3:y=ih*0.3:w=iw*0.35:h=ih*0.35:color=white:t=fill")
+    case("local edit (12 % box)", os.path.join(d, "orig.jpg"), os.path.join(d, "edit.jpg"), "related")
 
     d = folder("patch")
-    photo(d + "/orig.jpg", 12)
-    derive(d + "/orig.jpg", d + "/patch.jpg", "drawbox=x=iw*0.45:y=ih*0.45:w=iw*0.05:h=ih*0.05:color=gray:t=fill")
-    case("small grey patch (0.25 %)", d + "/orig.jpg", d + "/patch.jpg", "related",
+    photo(os.path.join(d, "orig.jpg"), 12)
+    derive(os.path.join(d, "orig.jpg"), os.path.join(d, "patch.jpg"), "drawbox=x=iw*0.45:y=ih*0.45:w=iw*0.05:h=ih*0.05:color=gray:t=fill")
+    case("small grey patch (0.25 %)", os.path.join(d, "orig.jpg"), os.path.join(d, "patch.jpg"), "related",
          risk="KNOWN_RISK a 0.25 % grey patch passes as same on 4/30 real photos (references/thresholds.md)")
 
     d = folder("unrelated")
-    photo(d + "/x.jpg", 13)
-    ff("-f", "lavfi", "-i", "mandelbrot=size=1280x960:start_scale=2.5", "-frames:v", "1", "-q:v", "2", d + "/y.jpg")
-    case("different pictures", d + "/x.jpg", d + "/y.jpg", "different")
+    photo(os.path.join(d, "x.jpg"), 13)
+    ff("-f", "lavfi", "-i", "mandelbrot=size=1280x960:start_scale=2.5", "-frames:v", "1", "-q:v", "2", os.path.join(d, "y.jpg"))
+    case("different pictures", os.path.join(d, "x.jpg"), os.path.join(d, "y.jpg"), "different")
 
     # ---- card D13: same-template documents and chained matches -------------------------------
     sys.path.insert(0, HERE)
     import textimg as ti
     d = folder("template")
-    ti.receipt(d + "/receipt.png")
-    ti.receipt(d + "/receipt_other_amount.png", amount="$ 1,284.60", total="$ 1,297.50")
-    ti.derive(d + "/receipt.png", d + "/receipt_601x901.png", "scale=601:901")
+    ti.receipt(os.path.join(d, "receipt.png"))
+    ti.receipt(os.path.join(d, "receipt_other_amount.png"), amount="$ 1,284.60", total="$ 1,297.50")
+    ti.derive(os.path.join(d, "receipt.png"), os.path.join(d, "receipt_601x901.png"), "scale=601:901")
     # paired with the keeper of the re-save group (receipt.png itself is a loser there and moves)
-    case("same template, other amount (D13)", d + "/receipt_601x901.png", d + "/receipt_other_amount.png",
+    case("same template, other amount (D13)", os.path.join(d, "receipt_601x901.png"), os.path.join(d, "receipt_other_amount.png"),
          "related")
-    case("text image re-saved +1 px (D13)", d + "/receipt.png", d + "/receipt_601x901.png", "same",
+    case("text image re-saved +1 px (D13)", os.path.join(d, "receipt.png"), os.path.join(d, "receipt_601x901.png"), "same",
          "receipt_601x901.png")
     d = folder("chain")
     # A lives in the reference folder, so A is the keeper whatever the PNG sizes are (the
     # middle-keeper case is in test_grouping.py)
-    ff("-f", "lavfi", "-i", "testsrc2=size=960x720", "-frames:v", "1", ref + "/chain_a.png")
+    ff("-f", "lavfi", "-i", "testsrc2=size=960x720", "-frames:v", "1", os.path.join(ref, "chain_a.png"))
     for n, k in (("b", 2), ("c", 4)):     # uniform +2 / +4 levels: A~B and B~C same, A~C not
-        ff("-i", ref + "/chain_a.png", "-vf", f"lutrgb=r=val+{k}:g=val+{k}:b=val+{k}", "-frames:v", "1",
+        ff("-i", os.path.join(ref, "chain_a.png"), "-vf", f"lutrgb=r=val+{k}:g=val+{k}:b=val+{k}", "-frames:v", "1",
            d + f"/chain_{n}.png")
-    case("chain A~B~C, A != C: never one group (D13)", ref + "/chain_a.png", d + "/chain_c.png", "related",
+    case("chain A~B~C, A != C: never one group (D13)", os.path.join(ref, "chain_a.png"), os.path.join(d, "chain_c.png"), "related",
          root=ref)
 
     # ---- Live Photo: still + same-stem mov, in two folders (second is a re-encoded copy) -----
     d = folder("live_a")
-    photo(d + "/IMG_7001.jpg", 15)
+    photo(os.path.join(d, "IMG_7001.jpg"), 15)
     if "libx264" in enc:
-        video(d + "/IMG_7001.mov", seconds=2, audio="anullsrc=r=44100:cl=mono")
+        video(os.path.join(d, "IMG_7001.mov"), seconds=2, audio="anullsrc=r=44100:cl=mono")
         d2 = folder("live_b")
-        derive(d + "/IMG_7001.jpg", d2 + "/IMG_7001.jpg", q="14")
-        video(d2 + "/IMG_7001.mov", seconds=2, audio="anullsrc=r=44100:cl=mono")
-        case("Live Photo pair (still + mov)", d + "/IMG_7001.jpg", d2 + "/IMG_7001.jpg", "same",
+        derive(os.path.join(d, "IMG_7001.jpg"), os.path.join(d2, "IMG_7001.jpg"), q="14")
+        video(os.path.join(d2, "IMG_7001.mov"), seconds=2, audio="anullsrc=r=44100:cl=mono")
+        case("Live Photo pair (still + mov)", os.path.join(d, "IMG_7001.jpg"), os.path.join(d2, "IMG_7001.jpg"), "same",
              "live_a/IMG_7001.jpg")
     else:
         skip("Live Photo pair", "this ffmpeg has no libx264 encoder")
@@ -313,46 +315,46 @@ def build(lib, ref):
     d = folder("live_guard")
     if "libx264" in enc:
         lsrc = "testsrc2=size=320x240:rate=15"
-        photo(d + "/LG_LONG.jpg", 21)
-        video(d + "/LG_LONG.mp4", src=lsrc, audio="anullsrc=r=44100:cl=mono", seconds=10)
-        shutil.copy2(d + "/LG_LONG.jpg", d + "/LG_LONG_COPY.jpg")
-        photo(d + "/LG_SHORT.jpg", 22)
-        video(d + "/LG_SHORT.mp4", src=lsrc, seconds=3)
-        shutil.copy2(d + "/LG_SHORT.jpg", d + "/LG_SHORT_COPY.jpg")
-        photo(d + "/LG_AMBIG.JPG", 23)
-        photo(d + "/LG_AMBIG.jpeg", 24)
-        video(d + "/LG_AMBIG.mp4", src=lsrc, audio=OTHER, seconds=3)
-        shutil.copy2(d + "/LG_AMBIG.JPG", d + "/LG_AMBIG_COPY.jpg")
-        shutil.copy2(d + "/LG_AMBIG.jpeg", d + "/LG_AMBIG_C2.jpg")
-        photo(d + "/LG_CID.jpg", 25)
-        video(d + "/LG_CID.mp4", src=lsrc, audio="anullsrc=r=44100:cl=mono", seconds=3)
-        exif("-QuickTime:ContentIdentifier=LG-ONLY-VIDEO-SIDE", d + "/LG_CID.mp4")
-        shutil.copy2(d + "/LG_CID.jpg", d + "/LG_CID_COPY.jpg")
+        photo(os.path.join(d, "LG_LONG.jpg"), 21)
+        video(os.path.join(d, "LG_LONG.mp4"), src=lsrc, audio="anullsrc=r=44100:cl=mono", seconds=10)
+        shutil.copy2(os.path.join(d, "LG_LONG.jpg"), os.path.join(d, "LG_LONG_COPY.jpg"))
+        photo(os.path.join(d, "LG_SHORT.jpg"), 22)
+        video(os.path.join(d, "LG_SHORT.mp4"), src=lsrc, seconds=3)
+        shutil.copy2(os.path.join(d, "LG_SHORT.jpg"), os.path.join(d, "LG_SHORT_COPY.jpg"))
+        photo(os.path.join(d, "LG_AMBIG.JPG"), 23)
+        photo(os.path.join(d, "LG_AMBIG.jpeg"), 24)
+        video(os.path.join(d, "LG_AMBIG.mp4"), src=lsrc, audio=OTHER, seconds=3)
+        shutil.copy2(os.path.join(d, "LG_AMBIG.JPG"), os.path.join(d, "LG_AMBIG_COPY.jpg"))
+        shutil.copy2(os.path.join(d, "LG_AMBIG.jpeg"), os.path.join(d, "LG_AMBIG_C2.jpg"))
+        photo(os.path.join(d, "LG_CID.jpg"), 25)
+        video(os.path.join(d, "LG_CID.mp4"), src=lsrc, audio="anullsrc=r=44100:cl=mono", seconds=3)
+        exif("-QuickTime:ContentIdentifier=LG-ONLY-VIDEO-SIDE", os.path.join(d, "LG_CID.mp4"))
+        shutil.copy2(os.path.join(d, "LG_CID.jpg"), os.path.join(d, "LG_CID_COPY.jpg"))
         # Sidecars of a rejected video: the still keeps its stem-level edits
         # (LG_LONG.xmp/.aae, H1/P4); the split video unit carries only its own
         # file-level sidecars ({video}.xmp + its Takeout JSON).
-        with open(d + "/LG_LONG.xmp", "w") as f:
+        with open(os.path.join(d, "LG_LONG.xmp"), "w") as f:
             f.write("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")
-        with open(d + "/LG_LONG.aae", "w") as f:
+        with open(os.path.join(d, "LG_LONG.aae"), "w") as f:
             f.write("aae placeholder")
-        with open(d + "/LG_LONG.jpg.xmp", "w") as f:
+        with open(os.path.join(d, "LG_LONG.jpg.xmp"), "w") as f:
             f.write("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")
-        with open(d + "/LG_LONG.mp4.xmp", "w") as f:
+        with open(os.path.join(d, "LG_LONG.mp4.xmp"), "w") as f:
             f.write("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")
-        with open(d + "/LG_LONG.mp4.supplemental-metadata.json", "w") as f:
+        with open(os.path.join(d, "LG_LONG.mp4.supplemental-metadata.json"), "w") as f:
             json.dump({"photoTakenTime": {"timestamp": "1600000000"}}, f)
-        shutil.copy2(d + "/LG_LONG.mp4", d + "/LG_LONG_COPY.mp4")
+        shutil.copy2(os.path.join(d, "LG_LONG.mp4"), os.path.join(d, "LG_LONG_COPY.mp4"))
     else:
         skip("D16 Live-partner guard", "this ffmpeg has no libx264 encoder")
 
     # ---- reference folder: master lives in ref/, its copy in lib/ ----------------------------
     d = folder("refcase")
-    photo(ref + "/master.jpg", 16)
-    shutil.copy2(ref + "/master.jpg", d + "/master_copy.jpg")
-    derive(ref + "/master.jpg", d + "/master_q10.jpg", q="10")
-    case("reference folder (exact + re-encode)", ref + "/master.jpg", d + "/master_copy.jpg", "same",
+    photo(os.path.join(ref, "master.jpg"), 16)
+    shutil.copy2(os.path.join(ref, "master.jpg"), os.path.join(d, "master_copy.jpg"))
+    derive(os.path.join(ref, "master.jpg"), os.path.join(d, "master_q10.jpg"), q="10")
+    case("reference folder (exact + re-encode)", os.path.join(ref, "master.jpg"), os.path.join(d, "master_copy.jpg"), "same",
          "master.jpg", root=ref)
-    case("reference folder (re-encode)", ref + "/master.jpg", d + "/master_q10.jpg", "same", "master.jpg",
+    case("reference folder (re-encode)", os.path.join(ref, "master.jpg"), os.path.join(d, "master_q10.jpg"), "same", "master.jpg",
          root=ref)
 
     # ---- videos ---------------------------------------------------------------------------
@@ -363,28 +365,28 @@ def build(lib, ref):
         return cases
     d = folder("video")
     vsrc = "mandelbrot=size=480x270:rate=30"
-    video(d + "/clip.mp4", src=vsrc)
+    video(os.path.join(d, "clip.mp4"), src=vsrc)
     if "libvpx-vp9" in enc:
-        ff("-i", d + "/clip.mp4", *VP9_ARGS, "-c:a", "aac", "-b:a", "128k", d + "/clip_vp9.mkv")
-        case("VP9 re-encode of video", d + "/clip.mp4", d + "/clip_vp9.mkv", "same", "clip.mp4")
+        ff("-i", os.path.join(d, "clip.mp4"), *VP9_ARGS, "-c:a", "aac", "-b:a", "128k", os.path.join(d, "clip_vp9.mkv"))
+        case("VP9 re-encode of video", os.path.join(d, "clip.mp4"), os.path.join(d, "clip_vp9.mkv"), "same", "clip.mp4")
     else:
         skip("VP9 re-encode of video", "this ffmpeg has no libvpx-vp9 encoder")
-    ff("-ss", "0.0667", "-i", d + "/clip.mp4", "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
-       "-c:a", "aac", "-b:a", "128k", d + "/clip_shift.mp4")
-    case("time-shifted video (2 frames)", d + "/clip.mp4", d + "/clip_shift.mp4", "same", "clip.mp4")
-    ff("-i", d + "/clip.mp4", "-t", "4.5", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p",
-       "-c:a", "aac", "-b:a", "128k", d + "/clip_trim.mp4")
-    case("trimmed video (first 4.5 s)", d + "/clip.mp4", d + "/clip_trim.mp4", "related")
+    ff("-ss", "0.0667", "-i", os.path.join(d, "clip.mp4"), "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p",
+       "-c:a", "aac", "-b:a", "128k", os.path.join(d, "clip_shift.mp4"))
+    case("time-shifted video (2 frames)", os.path.join(d, "clip.mp4"), os.path.join(d, "clip_shift.mp4"), "same", "clip.mp4")
+    ff("-i", os.path.join(d, "clip.mp4"), "-t", "4.5", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p",
+       "-c:a", "aac", "-b:a", "128k", os.path.join(d, "clip_trim.mp4"))
+    case("trimmed video (first 4.5 s)", os.path.join(d, "clip.mp4"), os.path.join(d, "clip_trim.mp4"), "related")
 
     d = folder("videoprefix")
     # identical first 3 s (same source, same audio), different last 5 s: not the same recording
     ff("-f", "lavfi", "-i", "testsrc2=size=480x270:rate=30", "-f", "lavfi", "-i", SPEECH, "-t", "8",
-       "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", d + "/p1.mp4")
+       "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "128k", os.path.join(d, "p1.mp4"))
     ff("-f", "lavfi", "-i", "testsrc2=size=480x270:rate=30", "-f", "lavfi", "-i", SPEECH, "-t", "8",
        "-vf", "drawbox=x=0:y=0:w=iw:h=ih:color=red@0.9:t=fill:enable='gte(t,3)',"
               "hue=h=90:enable='gte(t,3)'", "-c:v", "libx264", "-crf", "14", "-pix_fmt", "yuv420p",
-       "-c:a", "aac", "-b:a", "128k", d + "/p2.mp4")
-    case("same first seconds, different content", d + "/p1.mp4", d + "/p2.mp4", "related")
+       "-c:a", "aac", "-b:a", "128k", os.path.join(d, "p2.mp4"))
+    case("same first seconds, different content", os.path.join(d, "p1.mp4"), os.path.join(d, "p2.mp4"), "related")
     return cases
 
 
@@ -411,7 +413,7 @@ def observe(c, gidx, rel, keepers):
 def part2_and_3():
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_suite_"))
     try:
-        lib, ref, out = tmp + "/lib", tmp + "/ref", tmp + "/out"
+        lib, ref, out = os.path.join(tmp, "lib"), os.path.join(tmp, "ref"), os.path.join(tmp, "out")
         os.makedirs(lib)
         os.makedirs(ref)
         cases = build(lib, ref)
@@ -422,7 +424,7 @@ def part2_and_3():
                     os.utime(os.path.join(dd, f), (STAMP, STAMP))
         before = tree(tmp)
 
-        r = run([sys.executable, "-I", SCRIPTS + "/scan.py", lib, "--reference", ref, "--out", out,
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib, "--reference", ref, "--out", out,
                  "--min-age", "0", "--no-thumbs", "--workers", "2"])
         check(r.returncode == 0, "scan.py failed: " + r.stdout[-300:] + r.stderr[-600:])
         if r.returncode != 0:
@@ -430,7 +432,7 @@ def part2_and_3():
         check(tree(lib) == {k[4:]: v for k, v in before.items() if k.startswith("lib" + os.sep)} and
               tree(ref) == {k[4:]: v for k, v in before.items() if k.startswith("ref" + os.sep)},
               "scan changed the library")
-        with open(out + "/plan.json") as f:
+        with open(os.path.join(out, "plan.json")) as f:
             plan = json.load(f)
         gidx, rel, keepers = classify(plan)
 
@@ -445,7 +447,7 @@ def part2_and_3():
             check(got == c["expect"], f"{c['id']}: expected {c['expect']}, got {got}" +
                   (f"  ({c['risk']})" if c["risk"] else ""))
             if c["keeper"] and c["expect"] == "same" and got == "same":
-                want = c["keeper"]
+                want = c["keeper"].replace("/", os.sep)
                 check(keeper.endswith(os.sep + want) or os.path.basename(keeper) == want,
                       f"{c['id']}: keeper should be {want}, got {os.path.relpath(keeper, tmp)}")
 
@@ -455,9 +457,9 @@ def part2_and_3():
                 repeat_check(c["a"], c["b"])
 
         # ---- Part 3: apply / undo --------------------------------------------------------
-        planp = out + "/plan.json"
+        planp = os.path.join(out, "plan.json")
         mid = tree(tmp)
-        r = run([sys.executable, "-I", SCRIPTS + "/apply.py", planp])
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), planp])
         check(r.returncode == 0 and "[dry-run]" in r.stdout, "apply.py dry-run: " + r.stdout[-300:] + r.stderr[-300:])
         check({k: v for k, v in tree(tmp).items() if not k.startswith("out")} ==
               {k: v for k, v in mid.items() if not k.startswith("out")}, "dry-run changed files")
@@ -469,7 +471,7 @@ def part2_and_3():
         check(len(losers) >= 8, f"expected many losers, got {len(losers)}")
         before_lib = tree(lib)
         before_ref = tree(ref)
-        r = run([sys.executable, "-I", SCRIPTS + "/apply.py", planp, "--apply"])
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), planp, "--apply"])
         check(r.returncode == 0, "apply.py --apply failed: " + r.stdout[-400:] + r.stderr[-400:])
         for p in losers + companions:
             check(not os.path.exists(p), f"loser still in place: {os.path.relpath(p, tmp)}")
@@ -489,19 +491,19 @@ def part2_and_3():
                 for p in (c["a"], c["b"]):
                     check(os.path.isfile(p), f"{c['id']}: file moved although {c['expect']}: {os.path.relpath(p, tmp)}")
         applied = tree(lib)
-        r = run([sys.executable, "-I", SCRIPTS + "/apply.py", planp, "--apply"])
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), planp, "--apply"])
         check(r.returncode == 0 and "0 group(s)" in r.stdout, "second apply is not a no-op: " + r.stdout[-200:])
         check(tree(lib) == applied, "second apply changed files")
 
-        r = run([sys.executable, "-I", SCRIPTS + "/undo.py", out + "/journal.jsonl"])
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), os.path.join(out, "journal.jsonl")])
         check(r.returncode == 0, "undo.py failed: " + r.stdout[-400:] + r.stderr[-400:])
         restored = tree(tmp)
         for k, v in before.items():
             check(restored.get(k) == v, f"undo did not restore byte-identical (sha+mtime): {k}")
-        check(not os.path.exists(lib + "/_duplicados"), "empty quarantine folder left after undo")
+        check(not os.path.exists(os.path.join(lib, "_duplicados")), "empty quarantine folder left after undo")
         check(not [k for k in restored if k not in before and not k.startswith("out" + os.sep)],
               "undo left extra files in the library")
-        check(run([sys.executable, "-I", SCRIPTS + "/undo.py", out + "/journal.jsonl"]).returncode == 0,
+        check(run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), os.path.join(out, "journal.jsonl")]).returncode == 0,
               "second undo should be a no-op")
         check({k: v for k, v in tree(tmp).items() if not k.startswith("out" + os.sep)} ==
               {k: v for k, v in restored.items() if not k.startswith("out" + os.sep)}, "second undo changed files")
@@ -513,7 +515,7 @@ def extra_checks(tmp, lib, ref, plan, cases):
     """Plan-level assertions beyond the pair table."""
     by_path = {m["path"]: m for g in plan["groups"] for m in g["members"]}
     # sidecar travels with its (loser) unit
-    q12 = lib + "/reencode/orig_q12.jpg"
+    q12 = os.path.join(lib, "reencode", "orig_q12.jpg")
     check(by_path[q12]["sidecars"] == [q12 + ".xmp"], "sidecar of the re-encoded loser not in the plan")
     # reference folder: members under ref are never moved, and are always the keeper of their group
     refm = [m for m in by_path.values() if m["path"].startswith(ref + os.sep)]
@@ -532,46 +534,46 @@ def extra_checks(tmp, lib, ref, plan, cases):
     # D16 Live-partner guard: duration + uniqueness (+ Live ID). Every guard still has
     # an exact copy, so it is a group member (live list visible); an attached video is
     # no unit (absent from plan files), a rejected one is (present).
-    lg = lib + "/live_guard"
+    lg = os.path.join(lib, "live_guard")
     # M4: the stills always exist (photo() needs no encoder), so their absence
     # is a failure, not a skip. Video assertions stay encoder-gated: without
     # libx264 the videos were never created (fixture section skips them).
-    check((lg + "/LG_LONG.jpg") in plan["files"],
+    check((os.path.join(lg, "LG_LONG.jpg")) in plan["files"],
           "D16: guard still LG_LONG.jpg must be a unit (fixture always created)")
-    check((lg + "/LG_SHORT.jpg") in plan["files"],
+    check((os.path.join(lg, "LG_SHORT.jpg")) in plan["files"],
           "D16: guard still LG_SHORT.jpg must be a unit (fixture always created)")
-    if (lg + "/LG_LONG.jpg") in plan["files"] and (lg + "/LG_CID.mp4") in plan["files"]:
+    if (os.path.join(lg, "LG_LONG.jpg")) in plan["files"] and (os.path.join(lg, "LG_CID.mp4")) in plan["files"]:
         live_of = lambda p: (by_path.get(p) or {}).get("live")
-        check(lg + "/LG_LONG.mp4" in plan["files"],
+        check(os.path.join(lg, "LG_LONG.mp4") in plan["files"],
               "D16: 10 s same-stem video must be a unit of its own (not a Live partner)")
-        check(live_of(lg + "/LG_LONG.jpg") == [],
+        check(live_of(os.path.join(lg, "LG_LONG.jpg")) == [],
               "D16: still must not attach a 10 s same-stem video")
-        check(live_of(lg + "/LG_SHORT.jpg") == [lg + "/LG_SHORT.mp4"],
+        check(live_of(os.path.join(lg, "LG_SHORT.jpg")) == [os.path.join(lg, "LG_SHORT.mp4")],
               "D16: 3 s same-stem video must attach to its still")
-        check(lg + "/LG_SHORT.mp4" not in plan["files"],
+        check(os.path.join(lg, "LG_SHORT.mp4") not in plan["files"],
               "D16: attached motion part must not be a unit of its own")
-        check(lg + "/LG_AMBIG.mp4" in plan["files"],
+        check(os.path.join(lg, "LG_AMBIG.mp4") in plan["files"],
               "D16: video with two same-stem stills must be a unit of its own")
-        check(live_of(lg + "/LG_AMBIG.JPG") == [] and live_of(lg + "/LG_AMBIG.jpeg") == [],
+        check(live_of(os.path.join(lg, "LG_AMBIG.JPG")) == [] and live_of(os.path.join(lg, "LG_AMBIG.jpeg")) == [],
               "D16: two same-stem stills must attach the video to neither")
-        check(lg + "/LG_CID.mp4" in plan["files"],
+        check(os.path.join(lg, "LG_CID.mp4") in plan["files"],
               "D16: short video with a one-sided Live ID must be a unit of its own")
-        check(live_of(lg + "/LG_CID.jpg") == [],
+        check(live_of(os.path.join(lg, "LG_CID.jpg")) == [],
               "D16: still must not pair with a video whose Live ID it does not share")
         # D16 split sidecars: the still keeps its stem-level edits, the split
         # video carries only its file-level sidecars - never owned twice.
         g_vid = [g for g in plan["groups"]
-                 if {m["path"] for m in g["members"]} >= {lg + "/LG_LONG.mp4", lg + "/LG_LONG_COPY.mp4"}]
+                 if {m["path"] for m in g["members"]} >= {os.path.join(lg, "LG_LONG.mp4"), os.path.join(lg, "LG_LONG_COPY.mp4")}]
         check(len(g_vid) == 1, "D16: the split 10 s video and its copy must group together")
         if g_vid:
-            m_orig = [m for m in g_vid[0]["members"] if m["path"] == lg + "/LG_LONG.mp4"][0]
+            m_orig = [m for m in g_vid[0]["members"] if m["path"] == os.path.join(lg, "LG_LONG.mp4")][0]
             check(sorted(os.path.basename(p) for p in m_orig["sidecars"]) ==
                   ["LG_LONG.mp4.supplemental-metadata.json", "LG_LONG.mp4.xmp"],
                   "D16: rejected video must own only its file-level sidecars, got %r" % (m_orig["sidecars"],))
-            m_copy = [m for m in g_vid[0]["members"] if m["path"] == lg + "/LG_LONG_COPY.mp4"][0]
+            m_copy = [m for m in g_vid[0]["members"] if m["path"] == os.path.join(lg, "LG_LONG_COPY.mp4")][0]
             check(m_copy["sidecars"] == [],
                   "D16: the video copy must not own the other video's sidecars")
-            still_sc = sorted(os.path.basename(p) for p in by_path[lg + "/LG_LONG.jpg"]["sidecars"])
+            still_sc = sorted(os.path.basename(p) for p in by_path[os.path.join(lg, "LG_LONG.jpg")]["sidecars"])
             check(still_sc == ["LG_LONG.aae", "LG_LONG.jpg.xmp", "LG_LONG.xmp"],
                   "D16: still must keep its own edits after the split, got %r" % (still_sc,))
 
@@ -686,108 +688,108 @@ def takeout_cross_part_tests():
               "D14 Takeout root shares the () key")
         check(ml.takeout_album_key(os.path.join(tmp, "plain")) is None,
               "D14 non-Takeout folders stay out of cross-part matching")
-        lib, out = tmp + "/lib", tmp + "/out"
-        partA = lib + "/Takeout/Google Fotos"
-        partB = lib + "/Takeout (1)/Google Fotos"
-        partB2 = lib + "/Takeout (2)/Google Fotos"
+        lib, out = os.path.join(tmp, "lib"), os.path.join(tmp, "out")
+        partA = os.path.join(lib, "Takeout", "Google Fotos")
+        partB = os.path.join(lib, "Takeout (1)", "Google Fotos")
+        partB2 = os.path.join(lib, "Takeout (2)", "Google Fotos")
 
         def tjson(path, title, ts="1000000000"):
             with open(path, "w", encoding="utf-8") as f:
                 json.dump({"title": title, "photoTakenTime": {"timestamp": ts}}, f)
 
-        os.makedirs(partA + "/AlbumA")
-        photo(partA + "/AlbumA/IMG_A.jpg", 21)
-        os.makedirs(partB + "/AlbumA")
-        tjson(partB + "/AlbumA/IMG_A.jpg.supplemental-metadata.json", "IMG_A.jpg")
+        os.makedirs(os.path.join(partA, "AlbumA"))
+        photo(os.path.join(partA, "AlbumA", "IMG_A.jpg"), 21)
+        os.makedirs(os.path.join(partB, "AlbumA"))
+        tjson(os.path.join(partB, "AlbumA", "IMG_A.jpg.supplemental-metadata.json"), "IMG_A.jpg")
 
-        os.makedirs(partA + "/AlbumC")
-        photo(partA + "/AlbumC/IMG_C(1).jpg", 22)
-        os.makedirs(partB + "/AlbumC")
-        tjson(partB + "/AlbumC/IMG_C.jpg.supplemental-metadata(1).json", "IMG_C(1).jpg")
+        os.makedirs(os.path.join(partA, "AlbumC"))
+        photo(os.path.join(partA, "AlbumC", "IMG_C(1).jpg"), 22)
+        os.makedirs(os.path.join(partB, "AlbumC"))
+        tjson(os.path.join(partB, "AlbumC", "IMG_C.jpg.supplemental-metadata(1).json"), "IMG_C(1).jpg")
 
-        os.makedirs(partA + "/AlbumT")
-        photo(partA + "/AlbumT/IMG_T.jpg", 23)
-        os.makedirs(partB + "/AlbumT")
-        tjson(partB + "/AlbumT/cut-past-recognition.json", "IMG_T.jpg")
+        os.makedirs(os.path.join(partA, "AlbumT"))
+        photo(os.path.join(partA, "AlbumT", "IMG_T.jpg"), 23)
+        os.makedirs(os.path.join(partB, "AlbumT"))
+        tjson(os.path.join(partB, "AlbumT", "cut-past-recognition.json"), "IMG_T.jpg")
 
-        os.makedirs(partA + "/AlbumD")
-        photo(partA + "/AlbumD/DUP(1).jpg", 24)
-        os.makedirs(partB + "/AlbumD")
-        tjson(partB + "/AlbumD/DUP.jpg.supplemental-metadata.json", "DUP.jpg")
+        os.makedirs(os.path.join(partA, "AlbumD"))
+        photo(os.path.join(partA, "AlbumD", "DUP(1).jpg"), 24)
+        os.makedirs(os.path.join(partB, "AlbumD"))
+        tjson(os.path.join(partB, "AlbumD", "DUP.jpg.supplemental-metadata.json"), "DUP.jpg")
 
-        os.makedirs(partA + "/AlbumM")
-        photo(partA + "/AlbumM/AMB.jpg", 25)
-        os.makedirs(partB + "/AlbumM")
-        os.makedirs(partB2 + "/AlbumM")
-        tjson(partB + "/AlbumM/AMB.jpg.supplemental-metadata.json", "AMB.jpg", "1000000000")
-        tjson(partB2 + "/AlbumM/AMB.jpg.supplemental-metadata.json", "AMB.jpg", "1222222222")
+        os.makedirs(os.path.join(partA, "AlbumM"))
+        photo(os.path.join(partA, "AlbumM", "AMB.jpg"), 25)
+        os.makedirs(os.path.join(partB, "AlbumM"))
+        os.makedirs(os.path.join(partB2, "AlbumM"))
+        tjson(os.path.join(partB, "AlbumM", "AMB.jpg.supplemental-metadata.json"), "AMB.jpg", "1000000000")
+        tjson(os.path.join(partB2, "AlbumM", "AMB.jpg.supplemental-metadata.json"), "AMB.jpg", "1222222222")
 
-        os.makedirs(partA + "/AlbumI")
-        photo(partA + "/AlbumI/ID.jpg", 26)
-        os.makedirs(partB + "/AlbumI")
-        os.makedirs(partB2 + "/AlbumI")
-        tjson(partB + "/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg", "1000000000")
-        tjson(partB2 + "/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg", "1000000000")
+        os.makedirs(os.path.join(partA, "AlbumI"))
+        photo(os.path.join(partA, "AlbumI", "ID.jpg"), 26)
+        os.makedirs(os.path.join(partB, "AlbumI"))
+        os.makedirs(os.path.join(partB2, "AlbumI"))
+        tjson(os.path.join(partB, "AlbumI", "ID.jpg.supplemental-metadata.json"), "ID.jpg", "1000000000")
+        tjson(os.path.join(partB2, "AlbumI", "ID.jpg.supplemental-metadata.json"), "ID.jpg", "1000000000")
 
-        os.makedirs(lib + "/plain")
-        photo(lib + "/plain/IMG_S (1).jpg", 27)
-        tjson(lib + "/plain/IMG_S.jpg.supplemental-metadata (1).json", "IMG_S (1).jpg")
+        os.makedirs(os.path.join(lib, "plain"))
+        photo(os.path.join(lib, "plain", "IMG_S (1).jpg"), 27)
+        tjson(os.path.join(lib, "plain", "IMG_S.jpg.supplemental-metadata (1).json"), "IMG_S (1).jpg")
 
-        os.makedirs(partA + "/AlbumK")
-        photo(partA + "/AlbumK/K.jpg", 28)
-        os.makedirs(partA + "/AlbumJ")
-        shutil.copy2(partA + "/AlbumK/K.jpg", partA + "/AlbumJ/J.jpg")
-        os.makedirs(partB + "/AlbumK")
-        tjson(partB + "/AlbumK/K.jpg.supplemental-metadata.json", "K.jpg")
+        os.makedirs(os.path.join(partA, "AlbumK"))
+        photo(os.path.join(partA, "AlbumK", "K.jpg"), 28)
+        os.makedirs(os.path.join(partA, "AlbumJ"))
+        shutil.copy2(os.path.join(partA, "AlbumK", "K.jpg"), os.path.join(partA, "AlbumJ", "J.jpg"))
+        os.makedirs(os.path.join(partB, "AlbumK"))
+        tjson(os.path.join(partB, "AlbumK", "K.jpg.supplemental-metadata.json"), "K.jpg")
 
         # both exact copies carry their own cross-part json (same timestamp):
         # keeper falls through to the path, the loser still takes its json along
-        os.makedirs(partA + "/AlbumL")
-        photo(partA + "/AlbumL/L.jpg", 29)
-        os.makedirs(partA + "/AlbumN")
-        shutil.copy2(partA + "/AlbumL/L.jpg", partA + "/AlbumN/N.jpg")
-        os.makedirs(partB + "/AlbumL")
-        os.makedirs(partB + "/AlbumN")
-        tjson(partB + "/AlbumL/L.jpg.supplemental-metadata.json", "L.jpg", "1000000000")
-        tjson(partB + "/AlbumN/N.jpg.supplemental-metadata.json", "N.jpg", "1000000000")
+        os.makedirs(os.path.join(partA, "AlbumL"))
+        photo(os.path.join(partA, "AlbumL", "L.jpg"), 29)
+        os.makedirs(os.path.join(partA, "AlbumN"))
+        shutil.copy2(os.path.join(partA, "AlbumL", "L.jpg"), os.path.join(partA, "AlbumN", "N.jpg"))
+        os.makedirs(os.path.join(partB, "AlbumL"))
+        os.makedirs(os.path.join(partB, "AlbumN"))
+        tjson(os.path.join(partB, "AlbumL", "L.jpg.supplemental-metadata.json"), "L.jpg", "1000000000")
+        tjson(os.path.join(partB, "AlbumN", "N.jpg.supplemental-metadata.json"), "N.jpg", "1000000000")
 
         # review round: own-folder `title` fallback (Takeout and non-Takeout alike)
-        os.makedirs(partA + "/AlbumO")
-        photo(partA + "/AlbumO/OWN.jpg", 30)
-        tjson(partA + "/AlbumO/cut-past-recognition.json", "OWN.jpg")
+        os.makedirs(os.path.join(partA, "AlbumO"))
+        photo(os.path.join(partA, "AlbumO", "OWN.jpg"), 30)
+        tjson(os.path.join(partA, "AlbumO", "cut-past-recognition.json"), "OWN.jpg")
 
-        os.makedirs(lib + "/plain2")
-        photo(lib + "/plain2/IMG_Q.jpg", 31)
-        tjson(lib + "/plain2/cut-past-recognition.json", "IMG_Q.jpg")
+        os.makedirs(os.path.join(lib, "plain2"))
+        photo(os.path.join(lib, "plain2", "IMG_Q.jpg"), 31)
+        tjson(os.path.join(lib, "plain2", "cut-past-recognition.json"), "IMG_Q.jpg")
         # non-Takeout folders stay isolated across directories
-        photo(lib + "/plain2/OTHER.jpg", 32)
-        tjson(lib + "/plain/OTHER.jpg.supplemental-metadata.json", "OTHER.jpg")
+        photo(os.path.join(lib, "plain2", "OTHER.jpg"), 32)
+        tjson(os.path.join(lib, "plain", "OTHER.jpg.supplemental-metadata.json"), "OTHER.jpg")
 
         # review round: an outer ancestor merely starting with `takeout` cannot split parts
-        nestA = lib + "/TakeoutBackup/Takeout/Google Fotos"
-        nestB = lib + "/TakeoutBackup/Takeout (1)/Google Fotos"
-        os.makedirs(nestA + "/AlbumB")
-        photo(nestA + "/AlbumB/B.jpg", 33)
-        os.makedirs(nestB + "/AlbumB")
-        tjson(nestB + "/AlbumB/B.jpg.supplemental-metadata.json", "B.jpg")
+        nestA = os.path.join(lib, "TakeoutBackup", "Takeout", "Google Fotos")
+        nestB = os.path.join(lib, "TakeoutBackup", "Takeout (1)", "Google Fotos")
+        os.makedirs(os.path.join(nestA, "AlbumB"))
+        photo(os.path.join(nestA, "AlbumB", "B.jpg"), 33)
+        os.makedirs(os.path.join(nestB, "AlbumB"))
+        tjson(os.path.join(nestB, "AlbumB", "B.jpg.supplemental-metadata.json"), "B.jpg")
 
         # review round: files directly under the Takeout root share the () key
-        photo(lib + "/Takeout/ROOT.jpg", 34)
-        tjson(lib + "/Takeout (1)/ROOT.jpg.supplemental-metadata.json", "ROOT.jpg")
+        photo(os.path.join(lib, "Takeout", "ROOT.jpg"), 34)
+        tjson(os.path.join(lib, "Takeout (1)", "ROOT.jpg.supplemental-metadata.json"), "ROOT.jpg")
 
         # review round: truncated sidecar whose stem ends in real-name parens
         longstem = "A very long photo name from the trip of the year 1999 (2023)"
-        os.makedirs(partA + "/AlbumY")
-        photo(partA + "/AlbumY/" + longstem + ".jpg", 35)
-        tjson(partA + "/AlbumY/" + longstem + ".jpg.supplemental-met.json", longstem + ".jpg")
+        os.makedirs(os.path.join(partA, "AlbumY"))
+        photo(os.path.join(partA, "AlbumY", longstem + ".jpg"), 35)
+        tjson(os.path.join(partA, "AlbumY", longstem + ".jpg.supplemental-met.json"), longstem + ".jpg")
 
         # review round: an exact filename match beats a conflicting `title` twin
-        os.makedirs(partA + "/AlbumW")
-        photo(partA + "/AlbumW/W.jpg", 36)
-        os.makedirs(partB + "/AlbumW")
-        os.makedirs(partB2 + "/AlbumW")
-        tjson(partB + "/AlbumW/W.jpg.supplemental-metadata.json", "W.jpg", "1000000000")
-        tjson(partB2 + "/AlbumW/cut-past-recognition.json", "W.jpg", "1333333333")
+        os.makedirs(os.path.join(partA, "AlbumW"))
+        photo(os.path.join(partA, "AlbumW", "W.jpg"), 36)
+        os.makedirs(os.path.join(partB, "AlbumW"))
+        os.makedirs(os.path.join(partB2, "AlbumW"))
+        tjson(os.path.join(partB, "AlbumW", "W.jpg.supplemental-metadata.json"), "W.jpg", "1000000000")
+        tjson(os.path.join(partB2, "AlbumW", "cut-past-recognition.json"), "W.jpg", "1333333333")
 
         for base in (lib,):
             for dd, _, fs in os.walk(base):
@@ -801,7 +803,8 @@ def takeout_cross_part_tests():
                 st = os.stat(p)
                 files.append((lib, p, st.st_size, float(st.st_mtime)))
         units, _tq = scan.build_units(files)
-        got = {os.path.relpath(u["path"], lib): sorted(os.path.relpath(s, lib) for s in u["sidecars"])
+        got = {os.path.relpath(u["path"], lib).replace(os.sep, "/"): sorted(
+                   os.path.relpath(s, lib).replace(os.sep, "/") for s in u["sidecars"])
                for u in units}
         exp = {
             "Takeout/Google Fotos/AlbumA/IMG_A.jpg":
@@ -839,57 +842,57 @@ def takeout_cross_part_tests():
             check(got.get(rel) == want, f"D14 sidecars of {rel}: got {got.get(rel)}, want {want}")
         # the conflicting `title` twin stays unclaimed once the exact match wins
         taken = [s for u in units for s in u["sidecars"]]
-        check(os.path.join(partB2, "AlbumW/cut-past-recognition.json") not in taken,
+        check(os.path.join(partB2, "AlbumW", "cut-past-recognition.json") not in taken,
               f"D14 conflicting title twin attached: {taken}")
 
         # end to end: the cross-part json decides the keeper of the exact K/J group
         # (J has none, K keeps); the L/N group shows the other side (both carry one:
         # keeper falls through to the path, the loser takes its json along to
         # quarantine). Both jsons travel in the plan manifest; undo restores all.
-        r = run([sys.executable, "-I", SCRIPTS + "/scan.py", lib, "--out", out,
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib, "--out", out,
                  "--min-age", "0", "--no-thumbs", "--workers", "2"])
         check(r.returncode == 0, "D14 scan.py failed: " + r.stdout[-300:] + r.stderr[-600:])
         if r.returncode != 0:
             return
-        with open(out + "/plan.json", encoding="utf-8") as f:
+        with open(os.path.join(out, "plan.json"), encoding="utf-8") as f:
             plan = json.load(f)
         kjpg = next((m for g in plan["groups"] for m in g["members"]
-                     if m["path"].endswith("/AlbumK/K.jpg")), None)
+                     if m["path"].endswith(os.path.join("AlbumK", "K.jpg"))), None)
         check(kjpg is not None, "D14 K.jpg is in no duplicate group")
         if kjpg is not None:
             grp = next(g for g in plan["groups"] if any(m["path"] == kjpg["path"] for m in g["members"]))
-            check(grp["keeper"].endswith("/AlbumK/K.jpg"),
+            check(grp["keeper"].endswith(os.path.join("AlbumK", "K.jpg")),
                   f"D14 keeper should be the copy with the Takeout json, got {grp['keeper']}")
-            check(kjpg["sidecars"] == [os.path.join(partB, "AlbumK/K.jpg.supplemental-metadata.json")],
+            check(kjpg["sidecars"] == [os.path.join(partB, "AlbumK", "K.jpg.supplemental-metadata.json")],
                   f"D14 K.jpg sidecars in plan: {kjpg['sidecars']}")
-            check(os.path.join(partB, "AlbumK/K.jpg.supplemental-metadata.json") in plan["manifest"],
+            check(os.path.join(partB, "AlbumK", "K.jpg.supplemental-metadata.json") in plan["manifest"],
                   "D14 cross-part json missing from the plan manifest")
         mjpg = next((m for g in plan["groups"] for m in g["members"]
-                     if m["path"].endswith("/AlbumN/N.jpg")), None)
+                     if m["path"].endswith(os.path.join("AlbumN", "N.jpg"))), None)
         check(mjpg is not None, "D14 N.jpg is in no duplicate group")
         if mjpg is not None:
             grp = next(g for g in plan["groups"] if any(m["path"] == mjpg["path"] for m in g["members"]))
-            check(grp["keeper"].endswith("/AlbumL/L.jpg"),
+            check(grp["keeper"].endswith(os.path.join("AlbumL", "L.jpg")),
                   f"D14 keeper should fall through to the path when both carry a json, got {grp['keeper']}")
-            check(mjpg["sidecars"] == [os.path.join(partB, "AlbumN/N.jpg.supplemental-metadata.json")],
+            check(mjpg["sidecars"] == [os.path.join(partB, "AlbumN", "N.jpg.supplemental-metadata.json")],
                   f"D14 N.jpg sidecars in plan: {mjpg['sidecars']}")
-        r = run([sys.executable, "-I", SCRIPTS + "/apply.py", out + "/plan.json", "--apply"])
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), os.path.join(out, "plan.json"), "--apply"])
         check(r.returncode == 0, "D14 apply.py --apply failed: " + r.stdout[-400:] + r.stderr[-400:])
         # keeper K.jpg and its cross-part json stay in place; bare loser J.jpg is quarantined
-        check(os.path.isfile(partA + "/AlbumK/K.jpg")
-              and os.path.isfile(partB + "/AlbumK/K.jpg.supplemental-metadata.json"),
+        check(os.path.isfile(os.path.join(partA, "AlbumK", "K.jpg"))
+              and os.path.isfile(os.path.join(partB, "AlbumK", "K.jpg.supplemental-metadata.json")),
               "D14 keeper K.jpg or its cross-part json was moved")
-        check(os.path.isfile(lib + "/_duplicados/Takeout/Google Fotos/AlbumJ/J.jpg"),
+        check(os.path.isfile(os.path.join(lib, "_duplicados", "Takeout", "Google Fotos", "AlbumJ", "J.jpg")),
               "D14 loser J.jpg not quarantined")
         # loser N.jpg takes its cross-part json along to quarantine, verified by SHA-256
-        check(os.path.isfile(lib + "/_duplicados/Takeout/Google Fotos/AlbumN/N.jpg"),
+        check(os.path.isfile(os.path.join(lib, "_duplicados", "Takeout", "Google Fotos", "AlbumN", "N.jpg")),
               "D14 loser N.jpg not quarantined")
-        check(os.path.isfile(lib + "/_duplicados/Takeout (1)/Google Fotos/AlbumN/N.jpg.supplemental-metadata.json"),
+        check(os.path.isfile(os.path.join(lib, "_duplicados", "Takeout (1)", "Google Fotos", "AlbumN", "N.jpg.supplemental-metadata.json")),
               "D14 cross-part json not quarantined with its loser")
-        r = run([sys.executable, "-I", SCRIPTS + "/undo.py", out + "/journal.jsonl"])
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), os.path.join(out, "journal.jsonl")])
         check(r.returncode == 0, "D14 undo.py failed: " + r.stdout[-400:] + r.stderr[-400:])
-        check(os.path.isfile(partA + "/AlbumN/N.jpg")
-              and os.path.isfile(partB + "/AlbumN/N.jpg.supplemental-metadata.json"),
+        check(os.path.isfile(os.path.join(partA, "AlbumN", "N.jpg"))
+              and os.path.isfile(os.path.join(partB, "AlbumN", "N.jpg.supplemental-metadata.json")),
               "D14 undo did not restore the loser and its cross-part json")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -951,12 +954,12 @@ def takeout_round2_tests():
     # H1 same-folder end to end: title twin must not steal the dup's sidecar
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_r2_"))
     try:
-        d = tmp + "/lib/Takeout/AlbumH"
+        d = os.path.join(tmp, "lib", "Takeout", "AlbumH")
         os.makedirs(d)
-        wbin(d + "/X.jpg", 100)
-        wbin(d + "/X(1).jpg", 101)
-        wjson(d + "/X.jpg.supplemental-metadata(1).json", "X.jpg")
-        units, _st = units_of(tmp + "/lib")
+        wbin(os.path.join(d, "X.jpg"), 100)
+        wbin(os.path.join(d, "X(1).jpg"), 101)
+        wjson(os.path.join(d, "X.jpg.supplemental-metadata(1).json"), "X.jpg")
+        units, _st = units_of(os.path.join(tmp, "lib"))
         got = {os.path.basename(u["path"]): sorted(os.path.basename(s) for s in u["sidecars"])
                for u in units}
         check(got.get("X(1).jpg") == ["X.jpg.supplemental-metadata(1).json"]
@@ -964,16 +967,16 @@ def takeout_round2_tests():
               f"R2 H1 same-folder title fallback keeps the dup sidecar (got {got})")
 
         # H1b cross-part: one sidecar is never attached to two units
-        lib = tmp + "/lib2"
-        os.makedirs(lib + "/Takeout/Album")
-        os.makedirs(lib + "/Takeout (1)/Album")
-        wbin(lib + "/Takeout/Album/X.jpg", 102)
-        wbin(lib + "/Takeout/Album/X(1).jpg", 103)
-        wjson(lib + "/Takeout (1)/Album/X.jpg.supplemental-metadata(1).json", "X.jpg")
+        lib = os.path.join(tmp, "lib2")
+        os.makedirs(os.path.join(lib, "Takeout", "Album"))
+        os.makedirs(os.path.join(lib, "Takeout (1)", "Album"))
+        wbin(os.path.join(lib, "Takeout", "Album", "X.jpg"), 102)
+        wbin(os.path.join(lib, "Takeout", "Album", "X(1).jpg"), 103)
+        wjson(os.path.join(lib, "Takeout (1)", "Album", "X.jpg.supplemental-metadata(1).json"), "X.jpg")
         units, _st = units_of(lib)
         takes = sorted(u.get("takeout") or "" for u in units)
         check(len([t for t in takes if t]) <= 1
-              and not any(u["path"].endswith("/X.jpg") and u.get("takeout") for u in units),
+              and not any(u["path"].endswith("X.jpg") and u.get("takeout") for u in units),
               f"R2 H1 one sidecar attaches to at most one unit (got {takes})")
 
         # H2: long-name truncation keeps the counter requirement
@@ -1001,28 +1004,29 @@ def takeout_round2_tests():
               "R2 M2 same-spacing counter sidecar still matches")
 
         # M4: cross-part filename match beats own-folder title fallback
-        lib4 = tmp + "/lib4"
-        os.makedirs(lib4 + "/Takeout/AlbumW")
-        os.makedirs(lib4 + "/Takeout (1)/AlbumW")
-        wbin(lib4 + "/Takeout/AlbumW/W.jpg", 104)
-        wjson(lib4 + "/Takeout/AlbumW/cut-past-recognition.json", "W.jpg", "1333333333")
-        wjson(lib4 + "/Takeout (1)/AlbumW/W.jpg.supplemental-metadata.json", "W.jpg")
+        lib4 = os.path.join(tmp, "lib4")
+        os.makedirs(os.path.join(lib4, "Takeout", "AlbumW"))
+        os.makedirs(os.path.join(lib4, "Takeout (1)", "AlbumW"))
+        wbin(os.path.join(lib4, "Takeout", "AlbumW", "W.jpg"), 104)
+        wjson(os.path.join(lib4, "Takeout", "AlbumW", "cut-past-recognition.json"), "W.jpg", "1333333333")
+        wjson(os.path.join(lib4, "Takeout (1)", "AlbumW", "W.jpg.supplemental-metadata.json"), "W.jpg")
         units, _st = units_of(lib4)
         w = next(u for u in units if u["path"].endswith("W.jpg"))
-        check((w.get("takeout") or "").endswith("Takeout (1)/AlbumW/W.jpg.supplemental-metadata.json"),
+        check((w.get("takeout") or "").endswith(os.path.join(
+            "Takeout (1)", "AlbumW", "W.jpg.supplemental-metadata.json")),
               f"R2 M4 exact cross-part match beats local title twin (got {w.get('takeout')})")
         taken = [s for u in units for s in u["sidecars"]]
-        check(os.path.join(lib4, "Takeout/AlbumW/cut-past-recognition.json") not in taken,
+        check(os.path.join(lib4, "Takeout", "AlbumW", "cut-past-recognition.json") not in taken,
               "R2 M4 losing local title twin stays unclaimed")
 
         # L2 + P4: two different-byte name matches in sibling parts attach nothing
         # and the skip is reported instead of silently dropped
-        libq = tmp + "/libq"
+        libq = os.path.join(tmp, "libq")
         for sub in ("Takeout/AlbumQ", "Takeout (1)/AlbumQ", "Takeout (2)/AlbumQ"):
-            os.makedirs(libq + "/" + sub)
-        wbin(libq + "/Takeout/AlbumQ/Q.jpg", 105)
-        wjson(libq + "/Takeout (1)/AlbumQ/Q.jpg.supplemental-metadata.json", "Q.jpg", "1000000000")
-        wjson(libq + "/Takeout (2)/AlbumQ/Q.jpg.supplemental-metadata.json", "Q.jpg", "1222222222")
+            os.makedirs(os.path.join(libq, sub))
+        wbin(os.path.join(libq, "Takeout", "AlbumQ", "Q.jpg"), 105)
+        wjson(os.path.join(libq, "Takeout (1)", "AlbumQ", "Q.jpg.supplemental-metadata.json"), "Q.jpg", "1000000000")
+        wjson(os.path.join(libq, "Takeout (2)", "AlbumQ", "Q.jpg.supplemental-metadata.json"), "Q.jpg", "1222222222")
         units, stats = units_of(libq)
         q = next(u for u in units if u["path"].endswith("Q.jpg"))
         check(q.get("takeout") is None and q["sidecars"] == [],
@@ -1031,26 +1035,26 @@ def takeout_round2_tests():
               f"R2 L2 P4 skips are reported, not dropped (got {stats})")
 
         # L3: byte-identical copies in every part are all claimed and travel along
-        libi = tmp + "/libi"
+        libi = os.path.join(tmp, "libi")
         for sub in ("Takeout/AlbumI", "Takeout (1)/AlbumI", "Takeout (2)/AlbumI"):
-            os.makedirs(libi + "/" + sub)
-        wbin(libi + "/Takeout/AlbumI/ID.jpg", 106)
-        wjson(libi + "/Takeout (1)/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg")
-        wjson(libi + "/Takeout (2)/AlbumI/ID.jpg.supplemental-metadata.json", "ID.jpg")
+            os.makedirs(os.path.join(libi, sub))
+        wbin(os.path.join(libi, "Takeout", "AlbumI", "ID.jpg"), 106)
+        wjson(os.path.join(libi, "Takeout (1)", "AlbumI", "ID.jpg.supplemental-metadata.json"), "ID.jpg")
+        wjson(os.path.join(libi, "Takeout (2)", "AlbumI", "ID.jpg.supplemental-metadata.json"), "ID.jpg")
         units, _st = units_of(libi)
         unit = next(u for u in units if u["path"].endswith("ID.jpg"))
-        check(sorted(os.path.relpath(s, libi) for s in unit["sidecars"]) ==
+        check(sorted(os.path.relpath(s, libi).replace(os.sep, "/") for s in unit["sidecars"]) ==
               ["Takeout (1)/AlbumI/ID.jpg.supplemental-metadata.json",
                "Takeout (2)/AlbumI/ID.jpg.supplemental-metadata.json"],
               f"R2 L3 identical copies all travel with the unit (got {unit['sidecars']})")
 
         # L1: hostile sidecars never crash the scan and huge files are not parsed
-        deep = tmp + "/deep.json"
+        deep = os.path.join(tmp, "deep.json")
         with open(deep, "w", encoding="utf-8") as f:
             f.write("[" * 20000 + "]" * 20000)
         check(ml.read_takeout_title(deep) is None,
               "R2 L1 deeply nested JSON must not raise")
-        big = tmp + "/big.json"
+        big = os.path.join(tmp, "big.json")
         with open(big, "w", encoding="utf-8") as f:
             f.write('{"title": "' + "B" * (2 * 1024 * 1024) + '"}')
         try:
@@ -1079,42 +1083,42 @@ def part4_unit_skip():
         return
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_unitskip_"))
     try:
-        lib, out = tmp + "/lib", tmp + "/out"
+        lib, out = os.path.join(tmp, "lib"), os.path.join(tmp, "out")
         os.makedirs(lib)
-        photo(lib + "/still.jpg", 21)
-        shutil.copy2(lib + "/still.jpg", lib + "/still_copy.jpg")
-        photo(lib + "/IMG_8001.jpg", 21)  # byte-identical still, but Live-paired
-        video(lib + "/IMG_8001.mov", seconds=2, audio="anullsrc=r=44100:cl=mono")
-        for p in (lib + "/still.jpg", lib + "/still_copy.jpg", lib + "/IMG_8001.jpg"):
+        photo(os.path.join(lib, "still.jpg"), 21)
+        shutil.copy2(os.path.join(lib, "still.jpg"), os.path.join(lib, "still_copy.jpg"))
+        photo(os.path.join(lib, "IMG_8001.jpg"), 21)  # byte-identical still, but Live-paired
+        video(os.path.join(lib, "IMG_8001.mov"), seconds=2, audio="anullsrc=r=44100:cl=mono")
+        for p in (os.path.join(lib, "still.jpg"), os.path.join(lib, "still_copy.jpg"), os.path.join(lib, "IMG_8001.jpg")):
             os.utime(p, (STAMP, STAMP))
         # the .mov keeps its fresh mtime: the young member of the Live unit
 
         def scan1():
-            return run([sys.executable, "-I", SCRIPTS + "/scan.py", lib, "--out", out,
+            return run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib, "--out", out,
                         "--min-age", "10", "--no-thumbs", "--workers", "2"])
 
         r = scan1()
         check(r.returncode == 0, "unit-skip scan.py failed: " + r.stdout[-300:] + r.stderr[-600:])
         if r.returncode != 0:
             return
-        with open(out + "/plan.json") as f:
+        with open(os.path.join(out, "plan.json")) as f:
             plan = json.load(f)
         skipped = {s["path"]: s["reason"] for s in plan["skipped"]}
-        reason = skipped.get(lib + "/IMG_8001.jpg", "")
+        reason = skipped.get(os.path.join(lib, "IMG_8001.jpg"), "")
         check("IMG_8001.mov" in reason and "unit" in reason,
               f"Live still not skipped whole (reason: {reason!r})")
         grouped = [m["path"] for g in plan["groups"] for m in g["members"]]
-        check(lib + "/IMG_8001.jpg" not in grouped and lib + "/IMG_8001.mov" not in grouped,
+        check(os.path.join(lib, "IMG_8001.jpg") not in grouped and os.path.join(lib, "IMG_8001.mov") not in grouped,
               "young Live pair leaked into a duplicate group")
         dup = [g for g in plan["groups"]
-               if {m["path"] for m in g["members"]} == {lib + "/still.jpg", lib + "/still_copy.jpg"}]
+               if {m["path"] for m in g["members"]} == {os.path.join(lib, "still.jpg"), os.path.join(lib, "still_copy.jpg")}]
         check(len(dup) == 1 and dup[0]["tier"] == "exact",
               "the ageing duplicate pair should still group exact")
         misses1 = [int(n) for n in re.findall(r"(\d+) misses", r.stderr)]
         check(sum(misses1) > 0, f"first scan should hash (misses: {misses1})")
         check(os.path.isfile(os.environ["XDG_CACHE_HOME"] + "/media-tools/shared-cache.sqlite3"),
               "shared cache not written to the temp XDG_CACHE_HOME")
-        check(not os.path.exists(out + "/cache.sqlite"),
+        check(not os.path.exists(os.path.join(out, "cache.sqlite")),
               "per-plan cache.sqlite should be gone (shared cache now)")
 
         r = scan1()
@@ -1122,7 +1126,7 @@ def part4_unit_skip():
         misses2 = [int(n) for n in re.findall(r"(\d+) misses", r.stderr)]
         check(misses2 and sum(misses2) == 0,
               f"second scan of the unchanged library re-hashed (misses: {misses2})")
-        with open(out + "/plan.json") as f:
+        with open(os.path.join(out, "plan.json")) as f:
             plan2 = json.load(f)
         plan.pop("created", None)
         plan2.pop("created", None)
@@ -1148,9 +1152,9 @@ def part5_cache_edges():
     try:
         old = 1_600_000_000
         now = time.time()
-        still = tmp + "/IMG_9001.jpg"
+        still = os.path.join(tmp, "IMG_9001.jpg")
         open(still, "wb").write(b"\xff\xd8" + b"0" * 5000)
-        side = tmp + "/IMG_9001.xmp"
+        side = os.path.join(tmp, "IMG_9001.xmp")
         open(side, "wb").write(b"<xmp/>")
         for p in (still, side):
             os.utime(p, (old, old))
@@ -1160,7 +1164,7 @@ def part5_cache_edges():
         reason = ml.unit_skip_reason([still, side], now, 600)
         check(reason is not None and "unit" in reason and "IMG_9001.xmp" in reason,
               f"young sidecar should hold back the whole unit (reason: {reason!r})")
-        stub = tmp + "/cloud.jpg"
+        stub = os.path.join(tmp, "cloud.jpg")
         open(stub, "wb").write(b"tiny")
         os.utime(stub, (old, old))
 
@@ -1183,9 +1187,9 @@ def part5_cache_edges():
         check(r is not None and "placeholder" in r,
               f"placeholder should gate the unit ({r!r})")
 
-        cpath = tmp + "/cache/shared-cache.sqlite3"
+        cpath = os.path.join(tmp, "cache", "shared-cache.sqlite3")
         c = ml.SharedCache(cpath)
-        f = tmp + "/doc.bin"
+        f = os.path.join(tmp, "doc.bin")
         open(f, "wb").write(b"A" * 1000)
         os.utime(f, (old, old))
         h = ml.sha256_cached(c, f)
@@ -1193,16 +1197,21 @@ def part5_cache_edges():
         real = os.path.realpath(f)
         stored_ctime = c.db.execute("SELECT ctime_ns FROM media_cache WHERE path=?",
                                     (real,)).fetchone()[0]
-        i = 0
-        while os.stat(f).st_ctime_ns == stored_ctime and i < 500:
-            with open(f, "r+b") as fh:
-                fh.write(bytes([(i + 66) % 256]) * 1000)
-            os.utime(f, (old, old))
-            i += 1
-        check(os.stat(f).st_ctime_ns != stored_ctime, "test setup: clock never advanced")
-        check(c.get(f, "sha256") is None,
-              "same-size restored-mtime edit must invalidate via ctime")
-        fresh = tmp + "/fresh.bin"
+        if os.name == "nt":
+            # Windows st_ctime is the birth time, not the change time: rewriting the
+            # file never moves it, so the setup loop below cannot terminate there.
+            skip("ctime invalidation", "Windows st_ctime is birthtime")
+        else:
+            i = 0
+            while os.stat(f).st_ctime_ns == stored_ctime and i < 500:
+                with open(f, "r+b") as fh:
+                    fh.write(bytes([(i + 66) % 256]) * 1000)
+                os.utime(f, (old, old))
+                i += 1
+            check(os.stat(f).st_ctime_ns != stored_ctime, "test setup: clock never advanced")
+            check(c.get(f, "sha256") is None,
+                  "same-size restored-mtime edit must invalidate via ctime")
+        fresh = os.path.join(tmp, "fresh.bin")
         open(fresh, "wb").write(b"F" * 100)
         st0 = os.stat(fresh)
         check(c.put(fresh, "k", "v", None) is False, "racy file must not be stored")
@@ -1218,34 +1227,39 @@ def part5_cache_edges():
             c.db.execute("INSERT OR REPLACE INTO media_cache VALUES (?,?,?,?,?,?,?,?,?)",
                          (real, 1, 2, 3, 4, 5, '{"other": 1}', "stalekey", '"v"'))
             c.db.commit()
-        missing = tmp + "/gone.bin"
+        missing = os.path.join(tmp, "gone.bin")
         open(missing, "wb").write(b"m")
         os.utime(missing, (old, old))
         c.put(missing, "k", "v", None)
         c.commit()
         os.remove(missing)
         outside = os.path.realpath(tempfile.mkdtemp(prefix="dedup_outside_"))
-        out_missing = outside + "/gone2.bin"
+        out_missing = os.path.join(outside, "gone2.bin")
         open(out_missing, "wb").write(b"m")
         os.utime(out_missing, (old, old))
         c.put(out_missing, "k", "v", None)
         c.commit()
         os.remove(out_missing)
-        out_keep = outside + "/keep.bin"
+        out_keep = os.path.join(outside, "keep.bin")
         open(out_keep, "wb").write(b"m")
         os.utime(out_keep, (old, old))
         c.put(out_keep, "k", "v", None)
         c.commit()
         check(c.prune([tmp]) == 2, "prune should drop the stale-version + missing rows")
         check(c.get(out_keep, "k") == "v", "prune must not touch paths outside roots")
-        check(c.prune(["/"]) == 1, "roots=['/'] must sweep every missing path")
-        bad = ml.SharedCache("/proc/dedup-nope/x.sqlite3")
+        # "/" is only the whole machine on POSIX: on Windows the checkout (D:)
+        # and Temp (C:) live on different drives, so sweep the tmp filesystem root.
+        fsroot = os.path.splitdrive(os.path.realpath(tmp))[0] + os.sep
+        check(c.prune([fsroot]) == 1, "roots=[filesystem root] must sweep every missing path")
+        blocker = os.path.join(tmp, "not-a-dir")
+        open(blocker, "wb").write(b"x")  # a file, not a dir: fails on every OS
+        bad = ml.SharedCache(os.path.join(blocker, "x.sqlite3"))
         check(bad.degraded and bad.get(f, "k") is None and bad.put(f, "k", "v", None) is False,
               "unwritable cache must degrade quietly")
         bad.commit()
         bad.close()
         check(bad.prune([tmp]) == 0, "degraded prune must be 0")
-        c2 = ml.SharedCache(tmp + "/race.sqlite3")
+        c2 = ml.SharedCache(os.path.join(tmp, "race.sqlite3"))
         open(fresh, "ab").write(b"1")
         os.utime(fresh, (old, old))
         st0 = os.stat(fresh)
@@ -1275,10 +1289,14 @@ def part5_cache_edges():
         finally:
             c2.lock = real_lock
         import stat as statmod
-        check(statmod.S_IMODE(os.stat(cpath).st_mode) == 0o600,
-              "cache file must be 0600, got %s" % oct(statmod.S_IMODE(os.stat(cpath).st_mode)))
-        check(statmod.S_IMODE(os.stat(os.path.dirname(cpath)).st_mode) == 0o700,
-              "cache dir must be 0700")
+        if os.name == "nt":
+            # Windows chmod is a read-only-flag toggle: no 0600/0700 permission bits exist.
+            skip("cache file/dir modes", "Windows has no POSIX permission bits")
+        else:
+            check(statmod.S_IMODE(os.stat(cpath).st_mode) == 0o600,
+                  "cache file must be 0600, got %s" % oct(statmod.S_IMODE(os.stat(cpath).st_mode)))
+            check(statmod.S_IMODE(os.stat(os.path.dirname(cpath)).st_mode) == 0o700,
+                  "cache dir must be 0700")
         import subprocess as sp
         calls = []
         orig_run = sp.run
@@ -1310,7 +1328,7 @@ def part5_cache_edges():
             row = ml.exiftool_json_cached(None, [f])[os.path.abspath(f)]
             check("System:FileAccessDate" not in row and "System:FileInodeChangeDate" not in row,
                   "cache=None must strip volatile tags too")
-            link = tmp + "/link.bin"
+            link = os.path.join(tmp, "link.bin")
             try:
                 os.symlink(f, link)
             except OSError:
@@ -1318,7 +1336,7 @@ def part5_cache_edges():
             if link is None:
                 skip("symlink rows", "cannot create symlinks here")
             else:
-                seeded = ml.SharedCache(tmp + "/sym.sqlite3")
+                seeded = ml.SharedCache(os.path.join(tmp, "sym.sqlite3"))
                 out = ml.exiftool_json_cached(seeded, [f, link], versions={"t": 1})
                 a1, a2 = os.path.abspath(f), os.path.abspath(link)
                 check(out[a1] == out[a2] and out[a1] is not out[a2],
@@ -1340,22 +1358,22 @@ def part5_cache_edges():
         check(rows and all(json.loads(v[0]) == {"_shared_cache": 1} for v in rows),
               f"sha256 rows must be unversioned, got {rows}")
         c.close()
-        lib, out = tmp + "/lib", tmp + "/out"
+        lib, out = os.path.join(tmp, "lib"), os.path.join(tmp, "out")
         os.makedirs(lib)
-        open(lib + "/notes.txt", "w").write("hello")
-        os.utime(lib + "/notes.txt", (old, old))
-        young_txt = lib + "/syncing.txt"
+        open(os.path.join(lib, "notes.txt"), "w").write("hello")
+        os.utime(os.path.join(lib, "notes.txt"), (old, old))
+        young_txt = os.path.join(lib, "syncing.txt")
         open(young_txt, "w").write("sync")
-        r = run([sys.executable, "-I", SCRIPTS + "/scan.py", lib, "--out", out,
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib, "--out", out,
                  "--min-age", "10", "--no-thumbs", "--cache", ""])
         check(r.returncode == 0, "orphan-only scan with --cache '' failed: " + r.stderr[-400:])
         if r.returncode == 0:
-            plan = json.load(open(out + "/plan.json"))
+            plan = json.load(open(os.path.join(out, "plan.json")))
             sk = {s["path"]: s["reason"] for s in plan["skipped"]}
             check(young_txt in sk and "sync" in sk[young_txt],
                   f"young orphan must be skipped as syncing ({sk})")
-            check(lib + "/notes.txt" not in sk, "aged orphan must not be skipped")
-            check("skipped: 1" in open(out + "/summary.txt").read(), "summary skipped count wrong")
+            check(os.path.join(lib, "notes.txt") not in sk, "aged orphan must not be skipped")
+            check("skipped: 1" in open(os.path.join(out, "summary.txt")).read(), "summary skipped count wrong")
         shutil.rmtree(outside, ignore_errors=True)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1371,7 +1389,7 @@ def main():
     # no test ever writes to the real user cache. NOTE: HOME is left alone - the
     # exiftool wrapper on this machine resolves its perl script via $HOME.
     tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_suite_xdg_"))
-    os.environ["XDG_CACHE_HOME"] = tmp + "/xdg"
+    os.environ["XDG_CACHE_HOME"] = os.path.join(tmp, "xdg")
     try:
         t0 = time.time()
         part1()
