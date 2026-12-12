@@ -143,7 +143,7 @@ def _rel(path, base):
 
     Every plan-derived key compared against a `/`-literal in this suite goes
     through here. On POSIX it is the identity function."""
-    return _rel(path, base).replace(os.sep, "/")
+    return os.path.relpath(path, base).replace(os.sep, "/")
 
 
 def _sparse_unsupported_reason():
