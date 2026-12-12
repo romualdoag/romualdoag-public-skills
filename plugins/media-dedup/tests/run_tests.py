@@ -115,7 +115,9 @@ def part1():
                 "test_parallel.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
-        check(r.returncode == 0, f"{mod} failed:\n" + "\n".join(tail))
+        # full output on failure (CI-only failures are undebuggable from a tail)
+        detail = "" if r.returncode == 0 else "\n" + (r.stdout + r.stderr).strip()[-6000:]
+        check(r.returncode == 0, f"{mod} failed:\n" + "\n".join(tail) + detail)
         print(f"{mod}: {'ok' if r.returncode == 0 else 'FAILED'}  ({tail[-1] if tail else ''})")
 
 
