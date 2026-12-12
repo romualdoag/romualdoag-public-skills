@@ -2166,10 +2166,20 @@ def windows_native_tests():
     sc = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(sc)
     r = {}
-    r["WIN-NATIVE unit: --out inside --src is still refused"] = \
-        sc.out_inside_src("/lib", "/lib/plan")
-    r["WIN-NATIVE unit: --out next to --src is accepted"] = \
-        not sc.out_inside_src("/lib", "/plans/p1")
+    # Real absolute paths on THIS os (abspath yields backslashes + drive on
+    # Windows, where commonpath normalizes the same way - unlike posix
+    # spellings like "/lib", which never come out of abspath there).
+    base = tempfile.mkdtemp(prefix="win-native-guard-")
+    try:
+        src = os.path.abspath(os.path.join(base, "lib"))
+        inside = os.path.abspath(os.path.join(src, "plan"))
+        beside = os.path.abspath(os.path.join(base, "plans"))
+        r["WIN-NATIVE unit: --out inside --src is still refused"] = \
+            sc.out_inside_src(src, inside)
+        r["WIN-NATIVE unit: --out next to --src is accepted"] = \
+            not sc.out_inside_src(src, beside)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
     with mock.patch("os.path.commonpath",
                      side_effect=ValueError("Paths don't have the same drive")):
         try:
