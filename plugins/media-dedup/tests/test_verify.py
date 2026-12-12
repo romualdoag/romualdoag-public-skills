@@ -167,12 +167,12 @@ class TextDocuments(Tmp):
             h = sl.image_hashes(p)
             u["feat"] = {"img": list(h)}
             units.append(u)
-        orig = sl.local_detail
+        orig = sl.local_detail_aligned
         try:
-            sl.local_detail = lambda *a, **k: None        # what a failed native-size decode returns
+            sl.local_detail_aligned = lambda *a, **k: None        # what a failed native-size decode returns
             verdict, why = scan.image_pair(*units)
         finally:
-            sl.local_detail = orig
+            sl.local_detail_aligned = orig
         self.assertEqual(verdict, "related", why)
         self.assertNotIn("None", why)
         self.assertIn("not verified", why)
@@ -194,6 +194,90 @@ class TextDocuments(Tmp):
                 ink[y * w + x] = 20         # a new mark 5 px away
         self.assertEqual(sl.local_excess(bytes(a), bytes(shifted), w, h), 0.0)
         self.assertGreater(sl.local_excess(bytes(a), bytes(ink), w, h), sl.LOCAL_MAX)
+
+
+@unittest.skipUnless(HAVE, "needs ffmpeg + ffprobe")
+class TextResaveRecovery(Tmp):
+    """Card D20: a true text re-save that fails the plain native-resolution veto
+    (very-low-quality JPEG block offset) is same again with the registration
+    search, while same-template FPs stay related. Fails on pre-D20 simlib
+    (plain local_detail 3.36 > 3.0 -> related)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        sys.path.insert(0, HERE)
+        import textimg
+        cls.src = textimg.receipt(os.path.join(cls.tmp, "receipt.png"))
+        cls.q20 = textimg.derive(cls.src, os.path.join(cls.tmp, "receipt_q20.jpg"),
+                                 ffargs=("-q:v", "20"))
+
+    def dims(self, p):
+        o = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height",
+                            "-of", "csv=p=0", p], capture_output=True, text=True).stdout
+        return tuple(map(int, o.split(",")[:2]))
+
+    def test_heavy_reencode_of_same_receipt_is_same(self):
+        c = sl.compare_frames(self.src, self.q20, (600, 900), self.dims(self.q20))
+        self.assertLessEqual(c["max_tile"], sl.SAME_MAX_TILE, c)
+        self.assertTrue(c["same"], c)
+        self.assertLessEqual(c["local"], sl.LOCAL_MAX, c)
+
+    def test_changed_digits_stay_related_after_alignment_search(self):
+        sys.path.insert(0, HERE)
+        import textimg
+        for ch in (dict(amount="$ 1,284.60", total="$ 1,297.50"),
+                   dict(fee="$ 12.80"), dict(date="04/02/2001 14:05"),
+                   dict(card="**** 5528")):
+            other = textimg.receipt(os.path.join(self.tmp, "other.png"), **ch)
+            other = textimg.derive(other, os.path.join(self.tmp, "other_q5.jpg"),
+                                   ffargs=("-q:v", "5"))
+            c = sl.compare_frames(self.src, other, (600, 900), self.dims(other))
+            self.assertFalse(c["same"], (ch, c))
+            # Rejected either at the tiles or by the aligned veto - never promoted to
+            # same. Which stage rejects a given field varies with the JPEG encoder
+            # (ffmpeg 9 rejects the card field on tonal bias alone), so pin the
+            # verdict, not the stage; the veto path itself is pinned when reached.
+            tile_rejected = (c["max_tile"] > sl.SAME_MAX_TILE or c["mean"] > sl.SAME_MEAN
+                             or c["bias"] > sl.SAME_BIAS)
+            vetoed = bool(c.get("local_veto")) and (c.get("local") or 0.0) > sl.LOCAL_MAX
+            self.assertTrue(tile_rejected or vetoed, (ch, c))
+            if c.get("local") is not None:
+                self.assertGreater(c["local"], sl.LOCAL_MAX, (ch, c))
+
+
+@unittest.skipUnless(HAVE, "needs ffmpeg + ffprobe")
+class DarkPhotoRecovery(Tmp):
+    """Card D20: a dark low-light photo re-encoded 4K -> 720p fails the plain tile
+    mean (sensor noise the area average does not cancel) but is same again with
+    the dark-frame relaxation; dark edits stay related. Fails on pre-D20 simlib
+    (mean 4.08 > 4.0 -> related)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.dark = os.path.join(cls.tmp, "dark4k.png")
+        if not os.path.exists(cls.dark):
+            ff("-f", "lavfi", "-i", "color=size=3840x2160:color=0x0c0c0c", "-frames:v", "1",
+               "-vf", "noise=alls=60:allf=t,format=rgb24", cls.dark)
+        cls.small = os.path.join(cls.tmp, "dark720.jpg")
+        if not os.path.exists(cls.small):
+            ff("-i", cls.dark, "-vf", "scale=1280:720:flags=bicubic", "-q:v", "8", cls.small)
+
+    def test_dark_reencode_is_same(self):
+        c = sl.compare_frames(self.dark, self.small, (3840, 2160), (1280, 720))
+        self.assertLessEqual(c["max_tile"], sl.SAME_MAX_TILE, c)
+        self.assertLessEqual(c["bias"], sl.SAME_BIAS, c)
+        self.assertTrue(c["same"], c)
+
+    def test_dark_local_edit_stays_related(self):
+        edit = os.path.join(self.tmp, "dark720_edit.jpg")
+        if not os.path.exists(edit):
+            ff("-i", self.small, "-vf",
+               "drawbox=x=iw*0.4:y=ih*0.4:w=iw*0.12:h=ih*0.12:color=red:t=fill",
+               "-q:v", "3", edit)
+        c = sl.compare_frames(self.dark, edit, (3840, 2160), (1280, 720))
+        self.assertFalse(c["same"], c)
 
 
 class TonalBias(unittest.TestCase):

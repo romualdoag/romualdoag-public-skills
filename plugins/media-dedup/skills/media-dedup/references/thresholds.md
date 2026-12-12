@@ -200,6 +200,37 @@ detail to compare - still caught by the tonal bias). No threshold of the tile ch
 are an open risk for a new false "related" (a safe miss); the audit re-run on the real sample
 (issue #70) measures it. `local detail` is printed in each same pair's evidence.
 
+## Safe-miss recovery (card D20, issue #96)
+
+After D13, 8 of 116 true duplicate pairs of the #70 real sample stayed related: 6
+re-saved text screenshots (plain local detail 4.34-7.86, and 4.16 twice at the same size
+with a sub-pixel shift) and 2 dark low-light 4K-vs-720p pairs (tile mean 4.02 vs limit
+4.0, compared directly with the keeper). Raising LOCAL_MAX is not an option: a real
+template FP sits at 4.03, below the true pairs. Two targeted recoveries, both still
+images only, videos untouched:
+
+1. **Registration search in the veto.** When the plain excess fails, the best of the 8
+   neighbouring integer positions of the second copy is tried (early exit under the
+   limit). A true re-save drops back (synthetic receipt PNG vs q20: 3.36 -> 2.16, x0.72;
+   every +-1 px variant stays 0.00) while a changed digit still has no counterpart
+   within 1 px anywhere (synthetic amount/fee/date/card FPs: 42.6-119.4, weakest x14.2;
+   the real 4.03 invitation FP and the A01 FPs at >= 8.08 keep their distance).
+   Synthetic and real FPs (template digits, faint ink >= 40, the 4.03 invitation
+   pattern) all stay related.
+2. **Dark-frame tile-mean relief.** When the tile mean only just misses (4.0-4.5) with
+   max tile and bias inside their limits, and BOTH copies are very dark (mean luma <=
+   40), the mean limit is 4.5. Synthetic analogue (dark 4K + sensor noise vs 720p q8):
+   max 4.22, mean 4.08, bias 0.53 -> same. Closest dark DIFF variants stay out with
+   margin: local edit mean 5.20 (x1.16), crop 8.72, B&W 8.05 (bias 10.85), +6 %
+   brightness 12.28; dark +3 % still fails on bias (4.54 > 3). Normal exposures always
+   use 4.0 (synthetic luma 127-230 vs dark 30).
+
+Pinned by `test_verify.py` `TextResaveRecovery` / `DarkPhotoRecovery` (both fail on the
+pre-D20 code, pass after) and unchanged `test_grouping.py` / `TextDocuments` /
+faint-ink KNOWN_RISK. Cost: the search runs only for pairs the plain veto already
+fails (early exit on the first passing shift); the dark check decodes nothing new and
+runs only for the borderline mean band.
+
 **Cost.** One extra native-size decode of both files and a pure-Python pass over every pixel:
 about 0.4 s for a 600x900 pair and 4-7 s for a 12 MP pair (about 140 MB extra memory). It runs
 for every image pair that passes the tiles - inside a cluster of k near-identical copies that

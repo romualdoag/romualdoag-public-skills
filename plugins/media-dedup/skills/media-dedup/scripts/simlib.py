@@ -350,6 +350,12 @@ SAME_MAX_TILE = 10.0
 SAME_MEAN = 4.0
 SAME_BIAS = 3.0     # max |signed per-tile channel mean| - tonal/colour edits
 SAME_PHASH = 6      # pHash bits: crops/geometry changes move it even when tiles look alike
+# Card D20: the tile mean is relaxed for very dark still images only (low-light
+# re-encodes keep sensor noise that area-averaging does not fully cancel; the
+# issue #96 audit saw true 4K-vs-720p pairs at mean 4.02 vs limit 4.0, while the
+# closest dark DIFF variants sit at 5.2+). Normal exposures always use SAME_MEAN.
+SAME_MEAN_DARK = 4.5   # tile-mean limit when BOTH copies are very dark
+DARK_LUMA_MAX = 40.0   # mean BT.601 luma (0..255) below which a copy counts as very dark
 # "informative" frame: luma standard deviation >= this (0..255). Below it the frame
 # is near-uniform (black, white, a flat wall) and cannot prove that two videos match.
 INFORMATIVE_STD = 5.0
@@ -365,26 +371,45 @@ def _verdict(mx, mean, tiles, bias, size, limits=None):
 def compare_frames(path_a, path_b, dims_a, dims_b, t_a=None, t_b=None):
     """Tile comparison of two images (or two video frames). Returns dict or None.
     Still images (t_a/t_b None) that pass the tiles also go through the native-resolution
-    local-detail veto (local_detail): `local` = its value, `local_size` = the size it ran at;
-    above LOCAL_MAX the pair is not "same" (`local_veto` True)."""
+    local-detail veto (local_detail_aligned): `local` = its value, `local_size` = the size
+    it ran at; above LOCAL_MAX the pair is not "same" (`local_veto` True). Card D20:
+    pairs whose tile mean only just misses (<= SAME_MEAN_DARK) still count when both
+    copies are very dark (`dark` True), and the veto tries small integer shifts of one
+    copy first (`local_aligned` True when the search ran)."""
     w, h = common_size(dims_a, dims_b)
     a = decode(path_a, w, h, "rgb24", t_a)
     b = decode(path_b, w, h, "rgb24", t_b)
     if not a or not b:
         return None
-    v = _verdict(*tile_diff(a, b, w, h), f"{w}x{h}")
-    v["local"], v["local_size"], v["local_veto"] = None, None, False
+    mx, mean, tiles, bias = tile_diff(a, b, w, h)
+    tmean, dark = SAME_MEAN, False
+    if (t_a is None and t_b is None and SAME_MEAN < mean <= SAME_MEAN_DARK
+            and mx <= SAME_MAX_TILE and bias <= SAME_BIAS
+            and _mean_luma(a) <= DARK_LUMA_MAX and _mean_luma(b) <= DARK_LUMA_MAX):
+        tmean, dark = SAME_MEAN_DARK, True
+    v = _verdict(mx, mean, tiles, bias, f"{w}x{h}", (SAME_MAX_TILE, tmean, SAME_BIAS))
+    v["dark"] = dark
+    v["local"], v["local_size"], v["local_veto"], v["local_aligned"] = None, None, False, False
     if v["same"] and t_a is None and t_b is None:
-        loc = local_detail(path_a, path_b, dims_a, dims_b)
+        loc = local_detail_aligned(path_a, path_b, dims_a, dims_b)
         if loc is None:      # could not decode at native size: not proven the same
             v["same"] = False
             v["local_veto"] = True
         else:
-            v["local"], v["local_size"] = round(loc[0], 2), loc[1]
+            v["local"], v["local_size"], v["local_aligned"] = round(loc[0], 2), loc[1], loc[2]
             if loc[0] > LOCAL_MAX:
                 v["same"] = False
                 v["local_veto"] = True
     return v
+
+
+def _mean_luma(rgb):
+    """Mean BT.601 luma (0..255) of an rgb24 buffer."""
+    n = len(rgb) // 3
+    if not n:
+        return 255.0
+    return sum(299 * rgb[i] + 587 * rgb[i + 1] + 114 * rgb[i + 2]
+               for i in range(0, len(rgb), 3)) / (1000.0 * n)
 
 
 # ------------------------------------------------------------------ native-resolution local detail
@@ -471,6 +496,59 @@ def local_detail(path_a, path_b, dims_a, dims_b):
     if not a or not b:
         return None
     return local_excess(a, b, w, h), f"{w}x{h}"
+
+
+# Card D20: registration search for the veto. Re-saved text screenshots land 1-2 px
+# off with resampling blur and JPEG block offset, so the plain excess (3-8 on true
+# copies) overlaps the weakest template FPs. Trying the 8 neighbouring integer
+# positions of one copy and keeping the best separates them again: the true copy
+# drops back under the limit while a changed digit still has no counterpart within
+# 1 px anywhere. Only runs when the plain excess already fails, and stops at the
+# first position under the limit; still images only (compare_frames gates it).
+LOCAL_ALIGN = (-1, 0, 1)   # integer-pixel search offsets in each axis
+
+
+def _shifted(buf, w, h, dx, dy):
+    """Integer translation of a gray buffer with edge replication (C-speed slices)."""
+    rows = [buf[y * w:(y + 1) * w] for y in range(h)]
+    if dy > 0:
+        rows = [rows[0]] * dy + rows[:-dy]
+    elif dy < 0:
+        rows = rows[-dy:] + [rows[-1]] * (-dy)
+    out = bytearray()
+    for r in rows:
+        if dx > 0:
+            out += r[:1] * dx + r[:-dx]
+        elif dx < 0:
+            out += r[-dx:] + r[-1:] * (-dx)
+        else:
+            out += r
+    return bytes(out)
+
+
+def local_detail_aligned(path_a, path_b, dims_a, dims_b):
+    """(best local excess, "WxH", search ran) of two still images, or None when either
+    cannot be decoded. The plain excess first; when it fails, the best of the 8
+    neighbouring integer positions of the second copy (early exit under the limit)."""
+    w, h = local_size(dims_a, dims_b)
+    a = decode(path_a, w, h, "gray")
+    b = decode(path_b, w, h, "gray")
+    if not a or not b:
+        return None
+    base = local_excess(a, b, w, h)
+    if base <= LOCAL_MAX:
+        return base, f"{w}x{h}", False
+    best = base
+    for dy in LOCAL_ALIGN:
+        for dx in LOCAL_ALIGN:
+            if dx == 0 and dy == 0:
+                continue
+            v = local_excess(a, _shifted(b, w, h, dx, dy), w, h)
+            if v < best:
+                best = v
+                if best <= LOCAL_MAX:
+                    return best, f"{w}x{h}", True
+    return best, f"{w}x{h}", True
 
 
 # ------------------------------------------------------------------ video verification
