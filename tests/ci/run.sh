@@ -21,7 +21,24 @@ for pj in plugins/*/.claude-plugin/plugin.json; do
   plugins="$plugins $(basename "$(dirname "$(dirname "$pj")")")"
 done
 [ -n "$plugins" ] || { echo "no plugins found"; exit 1; }
-echo "plugins:$plugins"
+# CI-FAST (#168): CI_PLUGINS restricts the run to a subset ("p1 p2", "all" or
+# unset = everything, the historical behavior). Unknown names fail loudly.
+# The repo consistency check at the end always runs, whatever the filter.
+all_plugins="$plugins"
+case "${CI_PLUGINS:-all}" in
+  ""|all)
+    echo "plugins:$plugins" ;;
+  *)
+    plugins=""
+    for p in $CI_PLUGINS; do
+      case " $all_plugins " in
+        *" $p "*) plugins="$plugins $p" ;;
+        *) echo "FAIL: unknown plugin '$p' (CI_PLUGINS='$CI_PLUGINS'; known:$all_plugins)"; fail=1 ;;
+      esac
+    done
+    [ -n "$plugins" ] || { echo "FAIL: CI_PLUGINS selected no plugins"; fail=1; }
+    echo "plugins (CI_PLUGINS='$CI_PLUGINS'):$plugins" ;;
+esac
 if [ "$(id -u)" = 0 ]; then echo "running as root (sudo present: $(command -v sudo >/dev/null 2>&1 && echo yes || echo no))"; fi
 
 refused=0
