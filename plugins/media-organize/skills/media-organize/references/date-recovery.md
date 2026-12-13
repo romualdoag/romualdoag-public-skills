@@ -39,3 +39,6 @@ and re-run `scan.py ... --overrides overrides.csv`. `recovery.csv` has an empty
 Do not write recovered dates into the media files themselves. If the user wants
 the date persisted, write it into the XMP sidecar of the **organised copy**
 (`exiftool -XMP-photoshop:DateCreated=... FILE.xmp`), never into originals.
+(That covers day-to-day tools that read sidecars; to take the date back into
+Apple Photos, stamp the copy's own EXIF instead - see
+[apple-photos.md](apple-photos.md), "Re-import caveats".)

@@ -35,8 +35,9 @@ py -I scripts\scan.py FOTOS --dest ORGANIZADAS --out PLANO --tz America/Sao_Paul
 - Arquivos novos (ainda sincronizando) são pulados; rode de novo depois.
 - O `check_prereqs.sh`/`run.sh` do repo exigem bash — no Windows nativo pule o
   doctor e use o `-VerifyOnly` acima.
-- `apply.py --mode link` (symlinks) pede Modo de Desenvolvedor ou PowerShell
-  como admin; `--mode copy` (padrão) não precisa de nada.
+- `apply.py --mode copy` (padrão) só copia; `--mode move` move de verdade.
+  Só existem esses dois modos (sem symlink: o `apply.py` recusa qualquer
+  outro modo).
 
 ## Problemas comuns
 

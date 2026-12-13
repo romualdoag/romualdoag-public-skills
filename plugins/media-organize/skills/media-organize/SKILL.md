@@ -51,7 +51,7 @@ If `install_blocked` is set (Homebrew or Packman missing) show `manual_steps` to
 script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's ffmpeg-free lacks
 libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
 Native Windows without Git Bash/WSL: skip the doctor (it needs bash) and follow
-`QUICKSTART-WINDOWS.md` instead — one `win-setup.ps1` run provisions the same
+`../../QUICKSTART-WINDOWS.md` instead — one `win-setup.ps1` run provisions the same
 portable tools (no admin), then `win-setup.ps1 -VerifyOnly` is the check.
 
 ### 1. Prepare sources
@@ -74,12 +74,14 @@ python3 -I scripts/scan.py SRC [SRC ...] --dest DEST --out PLAN_DIR --tz America
 ```
 Native Windows (PowerShell, no Git Bash/WSL): `py -I scripts\scan.py ...` with
 `\` separators (quote paths with spaces); sources and plan may live on
-different drives. See `QUICKSTART-WINDOWS.md`.
+different drives. See `../../QUICKSTART-WINDOWS.md`.
 Options: `--tz` (zone used to convert UTC sources when the file has no offset of its own
 and no reliable GPS-derived one; default the computer's),
-`--layout keep` (rename in the current folders instead of `DEST/YYYY/`),
+`--layout year|keep` (default `year`: `DEST/YYYY/`; `keep` renames in the
+current folders instead of `DEST/YYYY/`), `--min-age N` (default 10:
+skip files modified in the last N minutes - they may still be syncing),
 `--accept-date-only` (WhatsApp-style date-without-time -> `_000000`),
-`--video-local` (treat QuickTime dates as local), `--min-age N`,
+`--video-local` (treat QuickTime dates as local),
 `--overrides overrides.csv` (dates approved by the user), `--include-sensitive`,
 `--cache FILE` (shared metadata cache; default under the user cache dir, reuses reads
 across runs - a young file or a cloud placeholder holds back its WHOLE capture unit).
@@ -88,6 +90,15 @@ bytes; `--cache ""` disables it.
 `--exclude-list FILE` (hold back listed paths' WHOLE capture units, e.g. repair-first
 files from media-repair; NFC + case-insensitive, repair-list.csv accepted; reported
 in `ignored` with the reason, unmatched entries counted as `exclude_list_unmatched`).
+`--no-resume` (ignore `--out/units.jsonl` and re-resolve every unit).
+
+Resume: every resolved unit date is journaled in `--out/units.jsonl` (one header
+line plus one line per unit, append + fsync). Re-running the same command resumes
+automatically - unchanged units skip the expensive resolve step; interrupting with
+Ctrl+C keeps every appended line (no partial plan is written), so re-run to finish
+with a byte-identical plan (`plan.json` modulo its `created` timestamp). A changed
+file batch or changed params (tz, overrides, code/exiftool versions) re-resolves
+what is stale.
 
 WhatsApp invented time: `IMG-/VID-YYYYMMDD-WAnnnn` files whose EXIF time is the app's own
 counter (same day, seconds 00, HH:MM = counter digits as HHMM) have only a real day. A
@@ -122,10 +133,10 @@ files are byte-identical either way.
 `PLAN_DIR/review.csv` lists `suspicious`, `undated`, `low-confidence` and
 `conflict` items with every candidate date and why it was rejected. Then:
 ```bash
-python3 -I scripts/recover_dates.py PLAN_DIR --tz America/Sao_Paulo [--search OTHER_LIBRARY-or-DEDUP_PLAN.json ...] [--sheets]
+python3 -I scripts/recover_dates.py PLAN_DIR --tz America/Sao_Paulo [--search OTHER_LIBRARY-or-DEDUP_PLAN.json ...] [--sheets] [--no-ocr]
 ```
 It looks for the same content in other libraries, dates printed in the image
-(OCR), dates in names, and neighbouring files; `--search` also accepts a
+(OCR - skipped with `--no-ocr`), dates in names, and neighbouring files; `--search` also accepts a
 `media-dedup` plan.json (schema 2): every review item is matched against its
 dedup group members and their capture dates are used as evidence (suggestion
 only - nothing is ever auto-applied). `--sheets` makes contact sheets
@@ -142,6 +153,7 @@ python3 -I scripts/apply.py PLAN_DIR/plan.json --mode copy --apply              
 Dry-run is the default (like every sibling skill): without `--apply` nothing is
 written - not even the journal. `--dry-run` is accepted as an explicit spelling
 of the default; `--apply` with `--dry-run` is refused.
+`--limit N` applies at most N groups (debugging/testing aid).
 Writes `journal.jsonl` and `mapping.csv` (old path, new path, SHA-256) on `--apply`.
 Re-running continues where it stopped.
 
