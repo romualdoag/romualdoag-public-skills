@@ -584,6 +584,10 @@ def main():
                            capture_output=True, text=True)
     print(guard.stdout, end="")
     fails += guard.returncode != 0
+    win = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_win_native.py")],
+                         capture_output=True, text=True)
+    print(win.stdout, end="")
+    fails += win.returncode != 0
     print(f"\n{fails} failure(s)")
     sys.exit(1 if fails else 0)
 

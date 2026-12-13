@@ -2116,6 +2116,10 @@ if __name__ == "__main__":
                                capture_output=True, text=True)
         print(guard.stdout, end="")
         check(guard.returncode == 0, "X01 Photos-library guard tests (test_photos_guard.py)")
+        win = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_win_native.py")],
+                             capture_output=True, text=True)
+        print(win.stdout, end="")
+        check(win.returncode == 0, "native-Windows holes (test_win_native.py)")
     finally:
         shutil.rmtree(os.environ["XDG_CACHE_HOME"], ignore_errors=True)
     print("%d checks, %d failed" % (CHECKS, len(FAILS)))

@@ -89,6 +89,7 @@ def undo_item(rec, dry):
 
 
 def main(argv=None):
+    ml.fix_stdio()
     ap = argparse.ArgumentParser()
     ap.add_argument("plan_dir")
     ap.add_argument("--only")

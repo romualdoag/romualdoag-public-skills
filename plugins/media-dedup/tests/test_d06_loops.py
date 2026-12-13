@@ -343,9 +343,13 @@ class ToolVersions(unittest.TestCase):
         self.assertTrue(all(v == "unknown" for v in out.values()))
 
     def test_non_utf8_output_is_unknown_not_a_crash(self):
-        def boom(*a, **k):
-            raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "not utf-8")
-        out = self._run(boom)
+        def mojibake(*a, **k):
+            # what a UTF-8 decode with errors="replace" yields for non-UTF-8
+            # bytes (and what a locale decode yields on native Windows): usable
+            # text is gone, so the version reads as unknown, never a crash.
+            return subprocess.CompletedProcess(
+                a[0], 0, stdout="ffmpeg version \ufffd.\ufffd.\ufffd\n", stderr="")
+        out = self._run(mojibake)
         self.assertTrue(all(v == "unknown" for v in out.values()))
 
     def test_timeout_is_unknown_not_a_crash(self):

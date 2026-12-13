@@ -298,7 +298,8 @@ def run_merge(xmp, gps_donor, dto_value):
     xmp = os.path.abspath(xmp)
     ml.refuse_if_photos_library(xmp, what="merge destination")
     cmd.append(xmp)
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    # error text may echo the file name: never let the locale kill the merge.
+    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if p.returncode != 0 or not os.path.exists(xmp):
         raise RuntimeError("exiftool merge failed for %s: %s" % (xmp, (p.stderr or p.stdout).strip()[-300:]))
     return written
@@ -568,6 +569,7 @@ def analyse_group(gi, g, plan, refs, qdir, live, already_moved=None):
 
 
 def main(argv=None):
+    ml.fix_stdio()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("plan")
     ap.add_argument("--quarantine")

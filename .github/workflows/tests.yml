@@ -171,3 +171,25 @@ jobs:
           if ($plan.summary.units -lt 1) { throw "smoke: expected >= 1 scanned unit" }
           if ($plan.summary.sensitive -ne 0) { throw ("smoke: benign fixture must never be sensitive, got: " + ($plan.summary | ConvertTo-Json -Compress)) }
           Write-Host ("sensitive smoke ok: units=" + $plan.summary.units + " sensitive=0")
+      - name: Native-Windows holes (dedup/convert/repair/consolidate)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $full = Get-Content (Join-Path $env:RUNNER_TEMP "win-native-full-dir.txt")
+          $env:PATH = "$full;" + $env:PATH
+          foreach ($t in @(
+            "plugins/media-dedup/tests/test_win_native.py",
+            "plugins/media-convert/tests/test_win_native.py",
+            "plugins/media-repair/tests/test_win_native.py",
+            "plugins/media-consolidate/tests/test_win_native.py")) {
+            py -I $t
+            if ($LASTEXITCODE -ne 0) { throw "native holes failed: $t" }
+          }
+      - name: Real spawn pool on native Windows (dedup ProcessPoolExecutor)
+        run: |
+          $ErrorActionPreference = "Stop"
+          $full = Get-Content (Join-Path $env:RUNNER_TEMP "win-native-full-dir.txt")
+          $env:PATH = "$full;" + $env:PATH
+          py -I plugins/media-dedup/tests/test_parallel.py ReviewUnits
+          if ($LASTEXITCODE -ne 0) { throw "dedup pool unit tests failed" }
+          py -I plugins/media-dedup/tests/test_parallel.py ParallelScan.test_workers_1_vs_n_identical
+          if ($LASTEXITCODE -ne 0) { throw "dedup workers-1-vs-N (real spawn) failed" }

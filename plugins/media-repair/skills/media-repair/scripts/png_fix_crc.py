@@ -16,7 +16,20 @@ import zlib
 SIG = b"\x89PNG\r\n\x1a\n"
 
 
+def _fix_stdio():
+    # same as medialib.fix_stdio() (this script is stdlib-only, no medialib
+    # import): never crash printing a non-ASCII path on a native Windows console.
+    for _s in (sys.stdout, sys.stderr):
+        _rec = getattr(_s, "reconfigure", None)
+        if _rec is not None:
+            try:
+                _rec(errors="backslashreplace")
+            except Exception:
+                pass
+
+
 def main():
+    _fix_stdio()
     if len(sys.argv) != 3:
         print(__doc__)
         sys.exit(2)

@@ -112,6 +112,7 @@ def jsonl_verdict(path, fixed, fixed_sha):
 
 
 def main():
+    ml.fix_stdio()
     pos, opt = parse(sys.argv[1:])
     if len(pos) != 2 or "--expect-sha256" not in opt:
         print(__doc__)
@@ -148,7 +149,10 @@ def main():
         cmd = [sys.executable, "-I", os.path.join(HERE, "diagnose.py"), fixed, "--json"]
         if "--apple" in opt:
             cmd.append("--apple")
-        p = subprocess.run(cmd, capture_output=True, text=True)
+        # diagnose --json is UTF-8; error text may echo the file name: never let
+        # a native Windows locale (cp1252) kill the replace.
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace")
         try:
             verdict = json.loads(p.stdout)["verdict"]
         except (json.JSONDecodeError, KeyError):
@@ -209,8 +213,10 @@ def main():
 
     record["replaced_sha256"] = sha256(orig)
     line = json.dumps(record, ensure_ascii=False)
+    # paths go through here: pin UTF-8 so a native Windows locale (cp1252)
+    # never corrupts or refuses a non-ASCII name.
     if backup:
-        with open(os.path.join(os.path.dirname(backup), "replace-log.jsonl"), "a") as f:
+        with open(os.path.join(os.path.dirname(backup), "replace-log.jsonl"), "a", encoding="utf-8") as f:
             f.write(line + "\n")
     print(line)
     print(f"REPLACED: {orig}" + (f"\nBACKUP:   {backup}" if backup else "\nBACKUP:   none (--no-backup)"))
