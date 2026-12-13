@@ -215,8 +215,16 @@ def progress_tests(work):
     check("progress: off mode is silent (no progress lines)",
           "unidades:" not in r_off.stderr and "walk:" not in r_off.stderr
           and "exiftool:" not in r_off.stderr, r_off.stderr[-300:])
+    def _norm_out(s, out):
+        # Windows: stdout carries realpath(out) (long names, C:\Users\runneradmin\...)
+        # while the test holds TEMP short names (C:\Users\RUNNER~1\...); normcase
+        # folds both separators and case so the <OUT> mask matches either form.
+        s = os.path.normcase(s)
+        for v in {out, os.path.realpath(out)}:
+            s = s.replace(os.path.normcase(v), "<OUT>")
+        return s
     check("progress: stdout identical in both modes",
-          r_on.stdout.replace(out_on, "<OUT>") == r_off.stdout.replace(out_off, "<OUT>"),
+          _norm_out(r_on.stdout, out_on) == _norm_out(r_off.stdout, out_off),
           repr(r_on.stdout[-200:]) + " vs " + repr(r_off.stdout[-200:]))
     check("progress: plan.json identical in both modes",
           open(os.path.join(out_on, "plan.json"), "rb").read()
