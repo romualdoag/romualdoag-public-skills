@@ -216,14 +216,14 @@ def progress_tests(work):
           "unidades:" not in r_off.stderr and "walk:" not in r_off.stderr
           and "exiftool:" not in r_off.stderr, r_off.stderr[-300:])
     def _norm_out(s, out):
-        # Windows: stdout carries realpath(out) (long names, C:\Users\runneradmin\...)
-        # while the test holds TEMP short names (C:\Users\RUNNER~1\...); normcase
-        # folds both separators and case so the <OUT> mask matches either form.
+        # Windows: stdout carries realpath(out) (long names) while the test
+        # holds TEMP short names; normcase folds separators and case so the
+        # <OUT> mask matches either form. Longest first, in a fixed order:
+        # on macOS /var is a symlink to /private/var, so the unresolved out
+        # is a substring of the resolved one. Masking the short form first
+        # corrupts the long one ('/private<OUT>'), and set iteration order is
+        # hash-dependent, which failed this check on macos-latest only.
         s = os.path.normcase(s)
-        # Longest-first: on macOS `out` (/var/...) is a substring of its own
-        # realpath (/private/var/...), so the short form must never win first
-        # (it mangled stdout into '/private<OUT>' in hash order: flaky
-        # macos-only 'stdout identical' failure). Mask the longest first.
         for v in sorted({out, os.path.realpath(out)}, key=len, reverse=True):
             s = s.replace(os.path.normcase(v), "<OUT>")
         return s
@@ -301,8 +301,11 @@ def jobs_tests(work):
     check("jobs: verdicts deterministic across N", tiers1 == tiers4 and len(tiers1) == 8, str(tiers1))
 
     def _norm(s, out):
+        # Same longest-first order as progress _norm_out: on macOS the
+        # unresolved out is a substring of the resolved one, and set order
+        # is hash-dependent.
         s = os.path.normcase(s)
-        for v in {out, os.path.realpath(out)}:
+        for v in sorted({out, os.path.realpath(out)}, key=len, reverse=True):
             s = s.replace(os.path.normcase(v), "<OUT>")
         return s
     check("jobs: stdout identical (N=1 vs N=4)",
