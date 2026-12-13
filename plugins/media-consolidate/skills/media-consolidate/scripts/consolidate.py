@@ -24,7 +24,8 @@ Usage:
 Stages: intake -> repair -> dedup -> organize -> sensitive -> convert.
 Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibling partial refusal,
 4 missing/incompatible sibling, 5 stale, 6 token mismatch / missing approval,
-7 not enough space, 8 locked.
+7 not enough space, 8 locked, 130 interrupted (Ctrl+C: journals flushed,
+re-run the same command to resume).
 
 Python 3.9+ standard library only; no network; no media logic.
 """
@@ -502,16 +503,27 @@ def pick_python(state, skill):
     return sys.executable
 
 
-# Crash hook for the resume test (section 9.5): after N operations the process
-# dies as if SIGKILLed, leaving a stale lock and half-written plans behind.
+# Crash/interrupt hooks for the resume tests (section 9.5): after N operations
+# the process dies as if SIGKILLed (CRASH_AFTER, os._exit: no cleanup by
+# design, unflushed stdio lost) or as if Ctrl+C arrived (INTERRUPT_AFTER,
+# raises KeyboardInterrupt so the journal-flush path is exercised). Both
+# counters tick in maybe_crash(), one unit at a time.
 _crash_after = None
+_interrupt_after = None
 
 
 def maybe_crash():
-    global _crash_after
+    global _crash_after, _interrupt_after
     if _crash_after is None:
         raw = os.environ.get("CONSOLIDATE_TEST_CRASH_AFTER")
         _crash_after = int(raw) if raw is not None else -1
+    if _interrupt_after is None:
+        raw = os.environ.get("CONSOLIDATE_TEST_INTERRUPT_AFTER")
+        _interrupt_after = int(raw) if raw is not None else -1
+    if _interrupt_after >= 0:
+        _interrupt_after -= 1
+        if _interrupt_after < 0:
+            raise KeyboardInterrupt("simulated Ctrl+C (CONSOLIDATE_TEST_INTERRUPT_AFTER)")
     if _crash_after < 0:
         return
     _crash_after -= 1
@@ -763,6 +775,105 @@ def safe_member_path(base, member):
     return target
 
 
+def _source_stat(path):
+    """(size, mtime_ns) of a source path itself (file, archive or dir); None on error."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return [st.st_size, st.st_mtime_ns]
+
+
+def _list_source_items(path, label, kind, min_age_s, now):
+    """Planned (src, rel, size, mtime_ns, kind) items for ONE source.
+
+    Same rules as the former whole-tree intake_items: archives contribute
+    their members, young files and cloud placeholders are skipped and
+    counted, never copied. Returns (items, skipped) where skipped holds
+    one record per skipped file (src/rel/size/mtime_ns/kind/reason), so a
+    resume can re-apply the age gate with its own clock.
+    """
+    items, skipped = [], []
+
+    def skip(src, rel, size, mtime_ns, kind, reason):
+        skipped.append({"src": src, "rel": rel, "size": size,
+                        "mtime_ns": mtime_ns, "kind": kind, "reason": reason})
+
+    if kind == "archive":
+        try:
+            if zipfile.is_zipfile(path):
+                with zipfile.ZipFile(path) as zf:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        rel = os.path.join(label, info.filename)
+                        if safe_member_path(os.path.abspath(os.path.join("work", label)),
+                                            info.filename) is None:
+                            continue
+                        dt = time.mktime(info.date_time + (0, 0, -1))
+                        if now - dt < min_age_s and dt <= now:
+                            skip(path + " :: " + info.filename, rel, info.file_size,
+                                 int(dt * 1e9), "zip-member", "young")
+                            continue
+                        items.append({"src": path + " :: " + info.filename,
+                                      "rel": rel, "size": info.file_size,
+                                      "mtime_ns": int(dt * 1e9), "kind": "zip-member"})
+            elif tarfile.is_tarfile(path):
+                with tarfile.open(path) as tf:
+                    for m in tf.getmembers():
+                        if not m.isfile():
+                            continue
+                        rel = os.path.join(label, m.name)
+                        if safe_member_path("work", m.name) is None and \
+                                safe_member_path(os.path.abspath("work"), m.name) is None:
+                            continue
+                        if now - m.mtime < min_age_s:
+                            skip(path + " :: " + m.name, rel, m.size,
+                                 int(m.mtime * 1e9), "tar-member", "young")
+                            continue
+                        items.append({"src": path + " :: " + m.name,
+                                      "rel": rel, "size": m.size,
+                                      "mtime_ns": int(m.mtime * 1e9), "kind": "tar-member"})
+            else:
+                eprint("warning: not a readable archive, treated as one file: %s" % path)
+                st = os.stat(path)
+                items.append({"src": path, "rel": os.path.join(label, os.path.basename(path)),
+                              "size": st.st_size, "mtime_ns": st.st_mtime_ns, "kind": "file"})
+        except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
+            eprint("warning: cannot list archive %s: %s" % (path, exc))
+    elif os.path.isdir(path):
+        for dirpath, dirnames, filenames in os.walk(path):
+            if photos_hit(dirpath):
+                eprint("refusing: source inside a Photos library: %s" % dirpath)
+                sys.exit(EXIT_USAGE)
+            dirnames.sort()
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for name in sorted(filenames):
+                if name.startswith("."):
+                    continue
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.stat(full)
+                except OSError:
+                    continue
+                if not os.path.isfile(full):
+                    continue
+                rel = os.path.join(label, os.path.relpath(full, path))
+                if is_placeholder(st):
+                    skip(full, rel, st.st_size, st.st_mtime_ns, "file", "placeholder")
+                    continue
+                if now - st.st_mtime < min_age_s:
+                    skip(full, rel, st.st_size, st.st_mtime_ns, "file", "young")
+                    continue
+                items.append({"src": full, "rel": rel, "size": st.st_size,
+                              "mtime_ns": st.st_mtime_ns, "kind": "file"})
+    else:
+        st = os.stat(path)
+        items.append({"src": path, "rel": os.path.join(label, os.path.basename(path)),
+                      "size": st.st_size, "mtime_ns": st.st_mtime_ns, "kind": "file"})
+    return items, skipped
+
+
 def intake_items(cfg):
     """Planned (src, rel, size, mtime_ns, kind) for every source file.
 
@@ -775,76 +886,11 @@ def intake_items(cfg):
     for src in cfg["sources"]:
         path, label = src["path"], src["label"]
         kind = src.get("kind") or source_kind(path)
-        if kind == "archive":
-            try:
-                if zipfile.is_zipfile(path):
-                    with zipfile.ZipFile(path) as zf:
-                        for info in zf.infolist():
-                            if info.is_dir():
-                                continue
-                            rel = os.path.join(label, info.filename)
-                            if safe_member_path(os.path.abspath(os.path.join("work", label)),
-                                                info.filename) is None:
-                                continue
-                            dt = time.mktime(info.date_time + (0, 0, -1))
-                            if now - dt < min_age_s and dt <= now:
-                                skipped["young"] += 1
-                                continue
-                            items.append({"src": path + " :: " + info.filename,
-                                          "rel": rel, "size": info.file_size,
-                                          "mtime_ns": int(dt * 1e9), "kind": "zip-member"})
-                elif tarfile.is_tarfile(path):
-                    with tarfile.open(path) as tf:
-                        for m in tf.getmembers():
-                            if not m.isfile():
-                                continue
-                            rel = os.path.join(label, m.name)
-                            if safe_member_path("work", m.name) is None and \
-                                    safe_member_path(os.path.abspath("work"), m.name) is None:
-                                continue
-                            if now - m.mtime < min_age_s:
-                                skipped["young"] += 1
-                                continue
-                            items.append({"src": path + " :: " + m.name,
-                                          "rel": rel, "size": m.size,
-                                          "mtime_ns": int(m.mtime * 1e9), "kind": "tar-member"})
-                else:
-                    eprint("warning: not a readable archive, treated as one file: %s" % path)
-                    st = os.stat(path)
-                    items.append({"src": path, "rel": os.path.join(label, os.path.basename(path)),
-                                  "size": st.st_size, "mtime_ns": st.st_mtime_ns, "kind": "file"})
-            except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
-                eprint("warning: cannot list archive %s: %s" % (path, exc))
-        elif os.path.isdir(path):
-            for dirpath, dirnames, filenames in os.walk(path):
-                if photos_hit(dirpath):
-                    eprint("refusing: source inside a Photos library: %s" % dirpath)
-                    sys.exit(EXIT_USAGE)
-                dirnames.sort()
-                dirnames[:] = [d for d in dirnames if not d.startswith(".")]
-                for name in sorted(filenames):
-                    if name.startswith("."):
-                        continue
-                    full = os.path.join(dirpath, name)
-                    try:
-                        st = os.stat(full)
-                    except OSError:
-                        continue
-                    if not os.path.isfile(full):
-                        continue
-                    if is_placeholder(st):
-                        skipped["placeholder"] += 1
-                        continue
-                    if now - st.st_mtime < min_age_s:
-                        skipped["young"] += 1
-                        continue
-                    rel = os.path.join(label, os.path.relpath(full, path))
-                    items.append({"src": full, "rel": rel, "size": st.st_size,
-                                  "mtime_ns": st.st_mtime_ns, "kind": "file"})
-        else:
-            st = os.stat(path)
-            items.append({"src": path, "rel": os.path.join(label, os.path.basename(path)),
-                          "size": st.st_size, "mtime_ns": st.st_mtime_ns, "kind": "file"})
+        src_items, src_skipped = _list_source_items(path, label, kind, min_age_s, now)
+        items.extend(src_items)
+        for sk in src_skipped:
+            if sk.get("reason") in skipped:
+                skipped[sk["reason"]] += 1
     items.sort(key=lambda i: i["rel"])
     return items, skipped
 
@@ -893,15 +939,230 @@ def extract_member(archive, member, dst):
     os.replace(part, dst)
 
 
+def _load_intake_journal(path):
+    """Read back a (possibly torn) intake journal.
+
+    Returns {journal_key: {"stat", "items", "skipped"}} for sources whose
+    listing completed (a source_done after their last source_start).
+    A new source_start invalidates the previous sequence for that source,
+    so a crash-then-resume-then-crash chain can never reuse stale lines;
+    partial sources are re-listed, torn/malformed lines skipped. Items come
+    back with exactly the plan schema (src/rel/size/mtime_ns/kind).
+    """
+    done, pending, buf, skips = {}, {}, {}, {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                mark = rec.get("jl")
+                if mark == "source_start":
+                    key = (rec.get("source"), rec.get("label"))
+                    if key[0]:
+                        done.pop(key, None)
+                        pending[key] = rec.get("stat")
+                        buf[key] = []
+                        skips[key] = []
+                elif mark == "item":
+                    key = (rec.get("source"), rec.get("label"))
+                    if key in pending:
+                        item = {k: rec[k] for k in ("src", "rel", "size", "mtime_ns", "kind")
+                                if k in rec}
+                        if set(item) == {"src", "rel", "size", "mtime_ns", "kind"}:
+                            buf[key].append(item)
+                elif mark == "skip":
+                    key = (rec.get("source"), rec.get("label"))
+                    if key in pending:
+                        sk = {k: rec[k] for k in ("src", "rel", "size", "mtime_ns",
+                                                 "kind", "reason") if k in rec}
+                        if set(sk) == {"src", "rel", "size", "mtime_ns", "kind", "reason"}:
+                            skips[key].append(sk)
+                elif mark == "source_done":
+                    key = (rec.get("source"), rec.get("label"))
+                    if key in pending:
+                        done[key] = {"stat": pending.pop(key), "items": buf.pop(key),
+                                     "skipped": skips.pop(key)}
+    except OSError:
+        pass
+    return done
+
+
+def _resolve_archive_skip(skip, min_age_s, now):
+    """Re-apply the age gate with the resume-time clock to a journaled skip.
+
+    Archive member metadata is frozen while the archive file itself is
+    unchanged (the reuse precondition), so only the gate verdict can have
+    moved: a member young at crash time may have aged into scope by resume
+    time ("old enough" is sticky the other way). Mirrors _list_source_items.
+    Returns ("item", item) or ("skip", skip).
+    """
+    mtime = skip["mtime_ns"] / 1e9
+    if skip.get("kind") == "zip-member":
+        young = now - mtime < min_age_s and skip["mtime_ns"] <= int(now * 1e9)
+    else:
+        young = now - mtime < min_age_s
+    if young:
+        return "skip", skip
+    return "item", {k: skip[k] for k in ("src", "rel", "size", "mtime_ns", "kind")}
+
+
+def _compact_intake_journal(path, ordered):
+    """Rewrite the journal from the final in-memory listing (crash-safe).
+
+    `ordered` is [(key, stat, items, skipped)] in config source order.
+    Written to a fixed-name temp file (fsync) + atomic rename, so an
+    interruption can only leave the previous valid journal behind (a
+    torn temp file is overwritten by the next run).
+    """
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for (spath, label), stat, items, skipped in ordered:
+            fh.write(json.dumps({"v": 1, "jl": "source_start", "source": spath,
+                                 "label": label, "stat": stat}, sort_keys=True) + "\n")
+            for sk in skipped:
+                rec = dict(sk)
+                rec.update({"v": 1, "jl": "skip", "source": spath, "label": label})
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
+            for item in items:
+                rec = dict(item)
+                rec.update({"v": 1, "jl": "item", "source": spath, "label": label})
+                fh.write(json.dumps(rec, sort_keys=True) + "\n")
+            fh.write(json.dumps({"v": 1, "jl": "source_done", "source": spath,
+                                 "label": label, "stat": stat,
+                                 "items": len(items),
+                                 "skipped": len(skipped)}, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
+def _emit_journal_source(jf, spath, label, stat, items, skipped):
+    """Append one complete fresh-listing sequence (start, skips, items, done).
+
+    Skips are journaled before items, so a crash on the first item still
+    leaves the skips recorded. Every line is flushed (an os._exit SIGKILL
+    simulation discards unflushed stdio); fsync is batched every 200 lines
+    and at the source boundary. Crash ticks fire once per item.
+    """
+    pending = 0
+
+    def out(obj):
+        nonlocal pending
+        jf.write(json.dumps(obj, sort_keys=True) + "\n")
+        jf.flush()  # SIGKILL-visible; durability comes from the fsync below
+        pending += 1
+        if pending >= 200:
+            os.fsync(jf.fileno())
+            pending = 0
+
+    out({"v": 1, "jl": "source_start", "source": spath, "label": label, "stat": stat})
+    for sk in skipped:
+        rec = dict(sk)
+        rec.update({"v": 1, "jl": "skip", "source": spath, "label": label})
+        out(rec)
+    for it in items:
+        maybe_crash()
+        rec = dict(it)
+        rec.update({"v": 1, "jl": "item", "source": spath, "label": label})
+        out(rec)
+    out({"v": 1, "jl": "source_done", "source": spath, "label": label,
+         "stat": stat, "items": len(items), "skipped": len(skipped)})
+    os.fsync(jf.fileno())
+
+
 def do_scan_intake(state):
+    """List every source into plan.json, journaling progress incrementally.
+
+    Each source's listing is appended to plans/00-intake/intake.jsonl
+    (skips first, then items, then a source boundary marker; every line
+    flushed, fsync every 200 lines). A re-run after an interruption re-lists
+    folders and single files (cheap, always fresh) and reuses the journaled
+    items of archives whose own stat still matches - member metadata is
+    frozen while the archive is unchanged, so only the age gate can have
+    moved, and journaled skips are re-resolved with the resume-time clock.
+    The resumed plan.json is identical to an uninterrupted run.
+    Ctrl+C flushes the journal and re-raises (main reports exit 130).
+    """
     cfg = state["config"]
     pdir = plan_dir(state, "intake")
     os.makedirs(pdir, exist_ok=True)
     reset_stage_records(state, "intake")
-    items, skipped = intake_items(cfg)
+    journal_path = os.path.join(pdir, "intake.jsonl")
+    reused = _load_intake_journal(journal_path)
+    min_age_s = float(cfg.get("min_age_minutes", 10)) * 60.0
+    now = time.time()
+    sources = [(os.path.abspath(s["path"]), s["label"]) for s in cfg["sources"]]
+    kinds = {os.path.abspath(s["path"]): (s.get("kind") or source_kind(s["path"]))
+             for s in cfg["sources"]}
+    items, skipped = [], {"young": 0, "placeholder": 0}
+    used, pstate = [], {}
+    nsrc = len(sources)
+
+    def count_skip(sk):
+        if sk.get("reason") in skipped:
+            skipped[sk["reason"]] += 1
+
+    with open(journal_path, "a", encoding="utf-8") as jf:
+        try:
+            for n, (spath, label) in enumerate(sources, 1):
+                if ml is not None:
+                    ml.progress("media-consolidate: intake scan", n - 1, nsrc, state=pstate)
+                key = (spath, label)
+                kind = kinds.get(spath) or source_kind(spath)
+                st = _source_stat(spath)
+                old = reused.get(key)
+                if kind == "archive" and old is not None and st is not None \
+                        and old["stat"] == st:
+                    # frozen listing: reuse items, re-resolve skips with now.
+                    # Silent (no new journal lines): the old complete
+                    # sequence stays the last word for this source.
+                    src_items = list(old["items"])
+                    src_skipped = []
+                    for sk in old["skipped"]:
+                        verdict, rec = _resolve_archive_skip(sk, min_age_s, now)
+                        if verdict == "item":
+                            src_items.append(rec)
+                        else:
+                            src_skipped.append(rec)
+                    for sk in src_skipped:
+                        count_skip(sk)
+                    items.extend(src_items)
+                    used.append((key, st, src_items, src_skipped))
+                    if ml is not None:
+                        ml.progress("media-consolidate: intake scan", n, nsrc, state=pstate)
+                    continue
+                src_items, src_skipped = _list_source_items(spath, label, kind, min_age_s, now)
+                _emit_journal_source(jf, spath, label, st, src_items, src_skipped)
+                for sk in src_skipped:
+                    count_skip(sk)
+                items.extend(src_items)
+                used.append((key, st, src_items, src_skipped))
+                if ml is not None:
+                    ml.progress("media-consolidate: intake scan", n, nsrc, state=pstate)
+        except KeyboardInterrupt:
+            try:
+                jf.flush()
+                os.fsync(jf.fileno())
+            except OSError:
+                pass
+            eprint("intake scan interrupted: journal kept; re-run scan to resume")
+            raise
+        jf.flush()
+        os.fsync(jf.fileno())
+    if ml is not None:
+        ml.progress("media-consolidate: intake scan", nsrc, nsrc, state=pstate)
+    items.sort(key=lambda i: i["rel"])
     plan = {"tool": TOOL, "stage": "intake", "version": VERSION,
             "items": items, "skipped": skipped}
     atomic_write_json(os.path.join(pdir, "plan.json"), plan)
+    _compact_intake_journal(journal_path, used)
     with open(os.path.join(pdir, "summary.txt"), "w", encoding="utf-8") as fh:
         fh.write("intake plan: %d files (%.1f MiB) from %d source(s)\n"
                  % (len(items), sum(i["size"] for i in items) / (1 << 20), len(cfg["sources"])))
@@ -972,27 +1233,36 @@ def do_apply_intake(state):
     total_items = len(plan["items"])
     pstate = {}  # caller-owned throttle memory for ml.progress
     with open(manifest, "a", encoding="utf-8") as mf:
-        for n, item in enumerate(plan["items"], 1):
-            maybe_crash()
-            if ml is not None:
-                ml.progress("media-consolidate: intake", n, total_items, state=pstate)
-            dst = os.path.join(work, item["rel"])
-            old = done.get(item["rel"])
-            if old and old.get("size") == item["size"] and os.path.isfile(dst) \
-                    and sha256_file(dst) == old.get("sha256"):
-                counts["reused"] += 1
-                continue
-            if " :: " in item["src"]:
-                archive, member = item["src"].split(" :: ", 1)
-                extract_member(archive, member, dst)
-            else:
-                copy_verified(item["src"], dst)
-            rec = {"src": item["src"], "rel": item["rel"], "work": dst, "size": item["size"],
-                   "mtime": item["mtime_ns"], "sha256": sha256_file(dst)}
-            mf.write(json.dumps(rec, sort_keys=True) + "\n")
-            mf.flush()
-            os.fsync(mf.fileno())
-            counts["copied"] += 1
+        try:
+            for n, item in enumerate(plan["items"], 1):
+                maybe_crash()
+                if ml is not None:
+                    ml.progress("media-consolidate: intake", n, total_items, state=pstate)
+                dst = os.path.join(work, item["rel"])
+                old = done.get(item["rel"])
+                if old and old.get("size") == item["size"] and os.path.isfile(dst) \
+                        and sha256_file(dst) == old.get("sha256"):
+                    counts["reused"] += 1
+                    continue
+                if " :: " in item["src"]:
+                    archive, member = item["src"].split(" :: ", 1)
+                    extract_member(archive, member, dst)
+                else:
+                    copy_verified(item["src"], dst)
+                rec = {"src": item["src"], "rel": item["rel"], "work": dst, "size": item["size"],
+                       "mtime": item["mtime_ns"], "sha256": sha256_file(dst)}
+                mf.write(json.dumps(rec, sort_keys=True) + "\n")
+                mf.flush()
+                os.fsync(mf.fileno())
+                counts["copied"] += 1
+        except KeyboardInterrupt:
+            try:
+                mf.flush()
+                os.fsync(mf.fileno())
+            except OSError:
+                pass
+            eprint("intake apply interrupted: manifest kept; re-run apply to resume")
+            raise
     with open(os.path.join(pdir, "summary.txt"), "a", encoding="utf-8") as fh:
         fh.write("applied: %d copied, %d reused verified\n" % (counts["copied"], counts["reused"]))
     rec = state["stages"].setdefault("intake", {})
@@ -1025,7 +1295,52 @@ def media_files(roots):
     return sorted(out)
 
 
+def _load_repair_journal(path):
+    """Read back a (possibly torn) repair journal: last complete line wins.
+
+    Keys each record by path; torn or malformed lines are skipped. Returns
+    {path: (size, mtime, record)}.
+    """
+    prev = {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("path") is not None:
+                    try:
+                        prev[r["path"]] = (r["size"], r["mtime"], r)
+                    except KeyError:
+                        continue
+    except OSError:
+        pass
+    return prev
+
+
+def _repair_reusable(rec):
+    """A journaled repair verdict worth reusing on resume.
+
+    Transient ERROR lines are always re-diagnosed: a one-off ffmpeg
+    hiccup must not become a permanent verdict.
+    """
+    return rec.get("verdict") not in ("ERROR", None)
+
+
 def do_scan_repair(state):
+    """Diagnose every media file, journaling each verdict incrementally.
+
+    plans/01-repair/diagnose.jsonl is opened in append mode and never
+    truncated mid-run: each completed unit is flushed + fsync'd, so a
+    kill -9 loses at most the in-flight file. A re-run reuses journaled
+    lines whose (size, mtime) still match and rewrites only the rest; at
+    the end the journal is rewritten atomically in walk order, so an
+    interrupted-and-resumed scan is byte-identical to a full run.
+    Ctrl+C flushes the journal and re-raises (main reports exit 130).
+    """
     cfg = state["config"]
     pdir = plan_dir(state, "repair")
     os.makedirs(pdir, exist_ok=True)
@@ -1034,48 +1349,58 @@ def do_scan_repair(state):
     diag = sibling_script(state, "media-repair", "diagnose.py")
     py = pick_python(state, "media-repair")
     out_path = os.path.join(pdir, "diagnose.jsonl")
-    prev = {}
-    if os.path.isfile(out_path):  # resume: lines whose (size, mtime) still match
-        with open(out_path, encoding="utf-8") as fh:
-            for line in fh:
-                if line.strip():
-                    try:
-                        r = json.loads(line)
-                        prev[r["path"]] = (r["size"], r["mtime"])
-                    except (ValueError, KeyError):
-                        continue
-    counts, rows = {}, []
+    prev = _load_repair_journal(out_path)
     files = media_files(roots)
     n_files = len(files)
     pstate = {}  # caller-owned throttle memory for ml.progress
-    with open(out_path, "w", encoding="utf-8") as out:
-        for n, path in enumerate(files, 1):
-            if ml is not None:
-                ml.progress("media-consolidate: repair", n, n_files, state=pstate)
-            try:
-                st = os.stat(path)
-            except OSError:
-                continue
-            key = (st.st_size, st.st_mtime_ns)
-            if prev.get(path) == key:
-                continue
-            maybe_crash()
-            # P-U2: the whole video is decoded (thorough by default; correctness first)
-            proc = run_sibling(state, "repair", [py, "-I", diag, path, "--json", "--full"])
-            verdict, findings = "UNKNOWN", (proc.stdout or "")[-500:]
-            if proc.returncode == 0:
+    counts, rows = {}, []
+    n = 0
+    try:
+        with open(out_path, "a", encoding="utf-8") as out:
+            for n, path in enumerate(files, 1):
+                if ml is not None:
+                    ml.progress("media-consolidate: repair", n, n_files, state=pstate)
                 try:
-                    obj = json.loads(proc.stdout or "{}")
-                    verdict = obj.get("verdict", "UNKNOWN")
-                    findings = obj.get("explanation", obj.get("findings", findings))
-                except ValueError:
-                    pass
-            else:
-                verdict = "ERROR"
-            out.write(json.dumps({"path": path, "size": st.st_size,
-                                  "mtime": st.st_mtime_ns, "verdict": verdict,
-                                  "findings": findings}, sort_keys=True) + "\n")
-            out.flush()
+                    st = os.stat(path)
+                except OSError:
+                    continue
+                old = prev.get(path)
+                if old is not None and (old[0], old[1]) == (st.st_size, st.st_mtime_ns) \
+                        and _repair_reusable(old[2]):
+                    continue  # journaled already: the line stays in the file
+                maybe_crash()
+                # P-U2: the whole video is decoded (thorough by default; correctness first)
+                proc = run_sibling(state, "repair", [py, "-I", diag, path, "--json", "--full"])
+                verdict, findings = "UNKNOWN", (proc.stdout or "")[-500:]
+                if proc.returncode == 0:
+                    try:
+                        obj = json.loads(proc.stdout or "{}")
+                        verdict = obj.get("verdict", "UNKNOWN")
+                        findings = obj.get("explanation", obj.get("findings", findings))
+                    except ValueError:
+                        pass
+                else:
+                    verdict = "ERROR"
+                out.write(json.dumps({"path": path, "size": st.st_size,
+                                      "mtime": st.st_mtime_ns, "verdict": verdict,
+                                      "findings": findings}, sort_keys=True) + "\n")
+                out.flush()
+                os.fsync(out.fileno())
+    except KeyboardInterrupt:
+        eprint("repair scan interrupted after %d/%d files: journal kept; re-run scan to resume"
+               % (n, n_files))
+        raise
+    if ml is not None:
+        ml.progress("media-consolidate: repair", n_files, n_files, state=pstate)
+    final = _load_repair_journal(out_path)
+    tmp = out_path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for path in files:
+            if path in final:
+                fh.write(json.dumps(final[path][2], sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, out_path)
     with open(out_path, encoding="utf-8") as fh:
         for line in fh:
             if line.strip():
@@ -2275,4 +2600,15 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        # clean Ctrl+C (X-RESUME #147): per-stage journals are flushed by
+        # their own handlers; the lock was already released by the cmd
+        # finally-block. No traceback: re-running resumes where it stopped.
+        sys.stderr.write("interrupted: progress kept; re-run the same command to resume\n")
+        try:
+            sys.stderr.flush()
+        except OSError:
+            pass
+        sys.exit(130)

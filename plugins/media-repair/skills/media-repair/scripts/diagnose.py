@@ -221,8 +221,17 @@ def decode_test(path, full):
         cmd += ["-t", "600"]  # first 10 minutes is plenty for triage
     cmd += ["-f", "null", "-"]
     rc, _, err = run(cmd, timeout=3600)
-    lines = [l for l in err.splitlines() if l.strip()]
+    lines = [_scrub(l) for l in err.splitlines() if l.strip()]
     return rc, lines
+
+
+def _scrub(line):
+    """Replace volatile ffmpeg tokens (buffer addresses) with a placeholder.
+
+    Journals (scan.py diagnose.jsonl) must be byte-identical across runs,
+    so raw `[mjpeg @ 0x...]` pointers can never be stored. Called on every
+    stored decoder/ffprobe line."""
+    return re.sub(r"0x[0-9a-fA-F]+", "0xADDR", line)
 
 
 def apple_playable(path):
@@ -325,7 +334,7 @@ def main():
     # ---- ffprobe ---------------------------------------------------------
     rc, probe, perr = ffprobe(path)
     if perr:
-        find("ffprobe: " + perr.splitlines()[-1][:300])
+        find("ffprobe: " + _scrub(perr.splitlines()[-1])[:300])
     streams = probe.get("streams", [])
     fmt = probe.get("format", {})
     for s in streams:

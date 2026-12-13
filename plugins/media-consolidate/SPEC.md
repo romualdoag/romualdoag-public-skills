@@ -211,18 +211,37 @@ Decisions store the choice (e.g. `disposition: rename`), never quotes of user te
   consolidate never bypasses them and never edits a plan.json.
 - `tool_versions` change between scan and apply -> warn for all stages; convert refuses by itself.
 
-### 3.4 Resume after interruption
+### 3.4 Resume after interruption (X-RESUME #147)
 - `consolidate.py status` reads the state and prints the next action. On start, a stale lock
   (pid gone) is reported and replaced only after the agent tells the user.
-- Interrupted **intake**: manifest lines are written after each verified copy; leftover
+- Interrupted **intake scan**: every listed source is appended to
+  `plans/00-intake/intake.jsonl` (skips first, then items with flush + fsync
+  every 200 lines, then a source boundary marker). A re-run re-lists folders
+  and single files (cheap, always fresh) and reuses the journaled items of
+  archives whose own stat still matches (member metadata is frozen while the
+  archive is unchanged); journaled skips are re-resolved with the resume-time
+  clock, so a member that aged past `--min-age` mid-interruption is picked
+  up. The resumed `plan.json` is byte-identical to an uninterrupted run.
+- Interrupted **intake apply**: manifest lines are written after each verified copy; leftover
   `*.consolidate-part` files (its own temp files, never user media) are overwritten from the start
-  on resume.
-- Interrupted **repair**: resumes from `diagnose.jsonl`.
-- Interrupted **scan**: re-run the scan (scans are read-only; dedup `--cache` makes it cheaper).
+  on resume; copies are re-verified by SHA-256 before being reused.
+- Interrupted **repair scan**: `plans/01-repair/diagnose.jsonl` is append-only
+  mid-run (flush + fsync per diagnosed file, never truncated); a re-run keeps
+  journaled lines whose `(size, mtime)` still match, re-diagnoses only the
+  rest, and rewrites the journal atomically in walk order at the end
+  (byte-identical to a full run). Transient `ERROR` lines are always
+  re-diagnosed, never frozen in by a resume.
+- Interrupted **sibling scan**: re-run the scan (scans are read-only; each
+  sibling journals incrementally and resumes by itself; dedup `--cache`
+  makes it cheaper).
 - Interrupted **apply**: every sibling apply is idempotent and journals per unit, so the orchestrator
   re-runs the same apply with the same token (token still valid because plan + dry-run unchanged);
   status `applying` -> `applied` only when the sibling exits 0 (exit 3 = partial refusals -> show them,
   status `applied-with-refusals`, ASK whether to continue).
+- Clean Ctrl+C: every long loop flushes its journal and exits 130 with a
+  resume hint instead of a traceback (`CONSOLIDATE_TEST_CRASH_AFTER=N`
+  simulates SIGKILL after N units, `CONSOLIDATE_TEST_INTERRUPT_AFTER=N`
+  simulates Ctrl+C, for the resume tests in section 9.5).
 
 ### 3.5 Re-run a stage
 `consolidate.py rescan STAGE`: allowed while STAGE is not applied (replaces plan, invalidates token).
@@ -441,9 +460,18 @@ Checks:
    `DEST` holds only pre-existing files; later stages undone first (argv order assertion).
 4. Undo stop: delete one file from `media-convert-backup/` -> undo stops at convert, reports it,
    earlier stages untouched.
-5. Resume after simulated crash: kill the process (a) mid-intake, (b) mid organize apply
-   (env hook `CONSOLIDATE_TEST_CRASH_AFTER=N` sibling ops, or SIGKILL of the child) -> `status` shows
-   the right stage; re-run finishes with the same final tree as an uninterrupted run.
+5. Resume after simulated crash (X-RESUME #147 acceptance: interrupt-and-resume
+   is byte-identical to a full run): kill the process (a) mid-intake scan ->
+   resumed `plan.json` byte-identical (including a member that ages past
+   `--min-age` between crash and resume, re-resolved with the resume clock);
+   (b) mid-intake apply -> re-run finishes
+   with the same final tree as an uninterrupted run; (c) mid-repair-scan ->
+   resumed `diagnose.jsonl` byte-identical (the old truncate-and-skip pattern
+   dropped the skipped lines); (d) mid organize apply (env hook
+   `CONSOLIDATE_TEST_CRASH_AFTER=N` sibling ops, or SIGKILL of the child) ->
+   `status` shows the right stage; (e) simulated Ctrl+C
+   (`CONSOLIDATE_TEST_INTERRUPT_AFTER=N`) -> exit 130, no traceback, resume
+   hint, re-run finishes identically.
 6. Stale: touch a WORK file between scan and apply -> exit 5; between stages -> warning + ask flag.
 7. Missing sibling: remove `media-dedup` from a temp skills dir -> `init` exit 4 with the install
    command text; with `--skip dedup` it proceeds. Organize missing -> exit 4 even with `--skip`.

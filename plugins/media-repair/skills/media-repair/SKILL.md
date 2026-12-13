@@ -93,8 +93,14 @@ Runs `diagnose.py` on every media file and writes `diagnose.jsonl` (one line
 per file: path, size, mtime, sha256, verdict, findings) plus `summary.txt`,
 `stats.json` and `repair-list.csv` (non-OK files, local only: it contains
 file names). Re-running is cheap and safe:
-- **resume**: lines whose `(size, mtime)` still matches are kept, never
-  re-run; the journal is rewritten atomically, so lines are never lost;
+- **resume**: every completed unit is appended to the journal (flush + fsync)
+  as it finishes, so a kill loses at most the in-flight files; a re-run
+  keeps lines whose `(size, mtime)` still match **and** whose mode
+  (`--fast`/`--full`/default, `--apple`) matches the current flags, and
+  rewrites the journal atomically in walk order at the end (resumed output
+  is byte-identical to a full run). Transient `ERROR` and time-dependent
+  skipped lines are always re-processed. Ctrl+C exits 130 with a resume
+  hint instead of a traceback;
 - **skips before any read**: cloud placeholders (reading one would trigger
   a download) and files younger than `--min-age` minutes (default 10);
 - **fast path**: `--fast` decodes only videos, audio and suspect files
