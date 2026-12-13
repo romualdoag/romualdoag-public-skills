@@ -286,6 +286,39 @@ def test_fast_parity(w):
     return results
 
 
+def test_scrub_addrs():
+    """diagnose._scrub: Windows MSVC %p has no 0x prefix (`[h264 @ 000001EF…]`).
+
+    Journals must be byte-identical across processes (resume, --jobs N), so
+    every address form must converge to 0xADDR. Pure unit test: no ffmpeg.
+    Fails on the pre-fix _scrub (bare-hex passes through -> windows-latest
+    `byte-identical` failures, PR #151)."""
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location("media_repair_diagnose", DIAG)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    scrub = mod._scrub
+    results = []
+    results.append(("scrub: glibc 0x address normalized",
+                    scrub("[h264 @ 0x55a3f2c1e340] Invalid NAL unit size (3120 > 2955).")
+                    == "[h264 @ 0xADDR] Invalid NAL unit size (3120 > 2955)."))
+    results.append(("scrub: windows bare-hex address normalized",
+                    scrub("[h264 @ 000001ef0211e140] Invalid NAL unit size (3120 > 2955).")
+                    == "[h264 @ 0xADDR] Invalid NAL unit size (3120 > 2955)."))
+    results.append(("scrub: windows uppercase address normalized",
+                    scrub("[mjpeg @ 0000023A4F5E1230] overread 8")
+                    == "[mjpeg @ 0xADDR] overread 8"))
+    a = scrub("[mjpeg @ 000001ef0211e140] overread 8")
+    b = scrub("[mjpeg @ 00000ABCDEF12345] overread 8")
+    c = scrub("[mjpeg @ 0x6029f6526840] overread 8")
+    results.append(("scrub: cross-process addresses converge", a == b == c == "[mjpeg @ 0xADDR] overread 8"))
+    line = scrub("[h264 @ 000001ef0211e140] Invalid NAL unit size (3120 > 2955).")
+    results.append(("scrub: sizes preserved",
+                    "3120" in line and "2955" in line and "000001ef" not in line))
+    results.append(("scrub: idempotent", scrub(line) == line))
+    return results
+
+
 def _scan_fixtures(w, tag):
     """Small synthetic library for the scan tests: healthy clip, truncated photo, zeroed file."""
     import shutil as _shutil
@@ -678,6 +711,10 @@ def main():
             print(f"ERROR {name}: {e}")
     print()
     for name, ok in test_fast_parity(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_scrub_addrs():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     print()

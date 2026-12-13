@@ -226,12 +226,18 @@ def decode_test(path, full):
 
 
 def _scrub(line):
-    """Replace volatile ffmpeg tokens (buffer addresses) with a placeholder.
+    """Replace volatile ffmpeg tokens (decoder context addresses) with a placeholder.
 
     Journals (scan.py diagnose.jsonl) must be byte-identical across runs,
     so raw `[mjpeg @ 0x...]` pointers can never be stored. Called on every
-    stored decoder/ffprobe line."""
-    return re.sub(r"0x[0-9a-fA-F]+", "0xADDR", line)
+    stored decoder/ffprobe line. glibc printf %p yields `0x...`, but Windows
+    MSVC printf %p has no 0x prefix (`[h264 @ 000001EF0211E140]`): both
+    normalize to 0xADDR so resume/--jobs journals match on every OS.
+    Idempotent: already-scrubbed 0xADDR is left alone.
+    """
+    line = re.sub(r"0[xX](?!ADDR\b)[0-9a-fA-F]+", "0xADDR", line)
+    return re.sub(r"(\[[^\s\[\]@]+ @ )(?:0[xX])?[0-9a-fA-F]{4,}(?![0-9a-fA-F])",
+                  r"\g<1>0xADDR", line)
 
 
 def apple_playable(path):
