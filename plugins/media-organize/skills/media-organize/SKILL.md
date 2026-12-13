@@ -127,7 +127,13 @@ sequence suffixes, target years, skipped files, warnings. Long phases report
 incremental progress on stderr (`[scan 2/6 exiftool 34/120]`, `[apply 2/2 copy
 7/12 0.4/2.1 GB]`): counts only, never file names. Runs with fewer than 200
 files stay silent unless `MEDIA_ORGANIZE_PROGRESS=1`; stdout and all written
-files are byte-identical either way.
+files are byte-identical either way. A `[<phase> still working Ns]` heartbeat
+ticks while a single slow step (one exiftool chunk, one heavy row) runs with
+no count progress (same gate; `MEDIA_ORGANIZE_HEARTBEAT_S` overrides the 30 s
+interval). `apply.py`, `recover_dates.py` and `undo.py` take `--jobs N`
+(threads over groups/rows; default: CPUs, 1 = serial): results are collected
+in plan order and writes stay serial, so outputs are identical for any N
+(except wall-clock `time` stamps).
 
 ### 3. Review and recover dates
 `PLAN_DIR/review.csv` lists `suspicious`, `undated`, `low-confidence` and

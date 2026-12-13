@@ -122,6 +122,55 @@ def progress(label, cur, total, extra=""):
     sys.stderr.flush()
 
 
+class _Heartbeat:
+    """Periodic stderr 'still working' tick around one long blocking call.
+
+    Count-based progress() stays silent inside a single exiftool chunk (500
+    files on a slow disk can take minutes); the heartbeat ticks every
+    interval so an operator can tell 'working' from 'stuck'. Stderr only,
+    labels/counts only (privacy, like progress()); silent unless progress is
+    on (same gate as progress()). Daemon thread: never blocks exit, never
+    writes after stop(). Start with `with`.
+    """
+
+    def __init__(self, label, total, interval_s=None):
+        self.label = label
+        self.total = total
+        if interval_s is None:
+            try:
+                interval_s = float(os.environ.get("MEDIA_ORGANIZE_HEARTBEAT_S", "30"))
+            except ValueError:
+                interval_s = 30.0
+        self.interval_s = interval_s
+        self._stop = None
+        self._thread = None
+        self._t0 = 0.0
+
+    def __enter__(self):
+        if self.interval_s <= 0 or not _progress_on(self.total):
+            return self
+        import threading
+        self._t0 = time.monotonic()
+        self._stop = threading.Event()
+
+        def _tick():
+            while not self._stop.wait(self.interval_s):
+                el = int(time.monotonic() - self._t0)
+                sys.stderr.write("[%s still working %ds]\n" % (self.label, el))
+                sys.stderr.flush()
+
+        self._thread = threading.Thread(target=_tick, name="heartbeat", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._stop is not None:
+            self._stop.set()
+            self._thread.join()
+            self._stop = None
+        return False
+
+
 # ---- incremental date journal + resume (X-RESUME, #147) ------------------------
 # The dates phase (scan 4/6) is the expensive per-unit step on big libraries:
 # resolve_date() over every capture unit. Each resolved unit is appended to
@@ -530,8 +579,9 @@ def main():
     meta = {}
     progress("scan 2/6 exiftool", 0, len(paths))
     for _c0 in range(0, len(paths), 500):
-        meta.update(ml.exiftool_json_cached(cache, paths[_c0:_c0 + 500],
-                                            min_age_s=a["min_age"] * 60))
+        with _Heartbeat("scan 2/6 exiftool", len(paths)):
+            meta.update(ml.exiftool_json_cached(cache, paths[_c0:_c0 + 500],
+                                                min_age_s=a["min_age"] * 60))
         progress("scan 2/6 exiftool", min(_c0 + 500, len(paths)), len(paths))
     if cache is not None:
         print("metadata cache: %d hits, %d misses (%s)" % (cache.hits(), cache.misses(), a["cache"]),

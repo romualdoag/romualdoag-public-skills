@@ -368,6 +368,199 @@ def oprogress_tests(w):
     return r
 
 
+def opar_tests(w):
+    """O-PAR (#162): --jobs threads in apply/recover_dates/undo + heartbeats.
+
+    journal.jsonl/mapping.csv/dest (apply), restored tree + journal (undo)
+    and recovery.csv (recover) are identical for N=1 vs N=4 - wall-clock
+    `time` stamps masked, they differ between any two runs. Progress stays
+    coherent with --jobs 4; --jobs 0 is refused; the heartbeat ticks while a
+    slow step runs and stays silent otherwise. Fails on the pre-#162 scripts:
+    --jobs is silently ignored there (exit 0, usage lacks --jobs, no tick).
+    """
+    import importlib.util
+    import re
+    r = {}
+
+    def mask_time(s):
+        s = re.sub(r'"time": "\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"', '"time": "T"', s)
+        return re.sub(r",\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$", ",T", s, flags=re.M)
+
+    def mask_w(s):
+        s = os.path.normcase(s)
+        for v in sorted({w, os.path.realpath(w)}, key=len, reverse=True):
+            s = s.replace(os.path.normcase(v), "<W>")
+        return s
+
+    def dest_state(dest):
+        out = {}
+        for rel in tree(dest):
+            with open(os.path.join(dest, rel), "rb") as f:
+                out[rel] = f.read()
+        return out
+
+    lib1 = f"{w}/oparlib"
+    for n, dto in enumerate(("2020:01:02 10:00:00", "2020:01:02 10:00:05",
+                             "2020:01:03 11:00:00", "2021:05:05 05:05:05",
+                             "2021:06:06 06:06:06", "2022:02:02 02:02:02")):
+        jpg(f"{lib1}/P{n}.jpg")
+        exif(f"{lib1}/P{n}.jpg", f"-DateTimeOriginal={dto}")
+    jpg(f"{lib1}/mystery1.jpg")
+    jpg(f"{lib1}/mystery2.jpg")
+    pristine = dest_state(lib1)
+    # search library: a byte-identical copy of mystery1 under a dated name
+    # (exercises the sugg exiftool + resolve_date path in the row workers)
+    os.makedirs(f"{w}/oparsearch", exist_ok=True)
+    shutil.copy(f"{lib1}/mystery1.jpg", f"{w}/oparsearch/20200102_100000.jpg")
+    # minimal dedup plan (schema 2): a dto-only sibling for mystery2
+    # (exercises the plan_files branch: sib chunks + sib resolve loop)
+    dplan = {"schema": 2, "tool": "media-dedup", "roots": [f"{w}/oparsearch"],
+             "files": {}, "manifest": {},
+             "groups": [{"tier": "exact", "members": [
+                 {"path": f"{lib1}/mystery2.jpg", "dto": ""},
+                 {"path": f"{w}/oparsearch/ghost.jpg", "dto": "2020-01-02 10:00:00"}]}]}
+    json.dump(dplan, open(f"{w}/opardedup.json", "w"))
+    out, dest = f"{w}/oparout", f"{w}/opardest"
+    sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib1, "--dest", dest,
+        "--out", out, "--tz", TZ, "--min-age", "0", "--cache", ""])
+    # apply N=1 vs N=4: same plan + same dest, state reset between runs, so
+    # journal/mapping/dest/stdout are byte-identical but the wall-clock
+    # `time` stamps (masked: they differ between any two runs).
+    ra = {}
+    snaps = {}
+    for n in (1, 4):
+        ra[n] = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py",
+                    f"{out}/plan.json", "--mode", "copy", "--apply",
+                    "--jobs", str(n)])
+        snaps[n] = (mask_time(open(f"{out}/journal.jsonl").read()),
+                    mask_time(open(f"{out}/mapping.csv").read()),
+                    dest_state(dest), mask_w(ra[n].stdout))
+        if n == 1:
+            shutil.rmtree(dest, ignore_errors=True)
+            os.remove(f"{out}/journal.jsonl")
+            os.remove(f"{out}/mapping.csv")
+    r["O-PAR apply --jobs 1 and 4 run"] = all(p.returncode == 0 for p in ra.values())
+    if all(p.returncode == 0 for p in ra.values()):
+        r["O-PAR apply journal identical (N=1 vs N=4, time masked)"] = snaps[1][0] == snaps[4][0]
+        r["O-PAR apply mapping.csv identical (N=1 vs N=4, time masked)"] = snaps[1][1] == snaps[4][1]
+        r["O-PAR apply dest trees identical (N=1 vs N=4)"] = snaps[1][2] == snaps[4][2] and snaps[1][2]
+        r["O-PAR apply stdout identical (N=1 vs N=4)"] = snaps[1][3] == snaps[4][3]
+        # idempotent re-run with threads: nothing left to do
+        p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+                "--apply", "--jobs", "4"])
+        r["O-PAR apply stays idempotent with --jobs 4"] = "applied: 0 group" in p.stdout
+    # progress stays coherent with --jobs 4 (forced on; dry-runs: no writes).
+    # Runs BEFORE the real undos below: afterwards todo is empty (0/0 silent).
+    prev = os.environ.get("MEDIA_ORGANIZE_PROGRESS")
+    os.environ["MEDIA_ORGANIZE_PROGRESS"] = "1"
+    try:
+        pa = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+                 "--mode", "copy", "--jobs", "4"])
+        pu = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{out}/journal.jsonl",
+                 "--dry-run", "--jobs", "4"])
+        pr = sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", out,
+                 "--tz", TZ, "--no-ocr", "--jobs", "4"])
+    finally:
+        if prev is None:
+            os.environ.pop("MEDIA_ORGANIZE_PROGRESS", None)
+        else:
+            os.environ["MEDIA_ORGANIZE_PROGRESS"] = prev
+    r["O-PAR progress coherent with --jobs 4 (apply)"] = (
+        "[apply 1/2 preflight 0/8]" in pa.stderr and "[apply 1/2 preflight 8/8]" in pa.stderr
+        and "[apply 2/2 copy 0/8]" in pa.stderr and "[apply 2/2 copy 8/8]" in pa.stderr)
+    r["O-PAR progress coherent with --jobs 4 (undo)"] = (
+        "[undo 1/1 0/8]" in pu.stderr and "[undo 1/1 8/8]" in pu.stderr)
+    r["O-PAR progress coherent with --jobs 4 (recover)"] = (
+        "[recover 2/4 match 0/2]" in pr.stderr and "[recover 2/4 match 2/2]" in pr.stderr)
+    # undo N=1 vs N=4: the journal is fresh (applies only) for each run - a
+    # full undo consumes it, so re-apply on a fresh journal between runs.
+    ru = {}
+    usnaps = {}
+    for n in (1, 4):
+        ru[n] = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py",
+                    f"{out}/journal.jsonl", "--jobs", str(n)])
+        usnaps[n] = (mask_time(open(f"{out}/journal.jsonl").read()),
+                     mask_w(ru[n].stdout), dest_state(lib1), tree(dest))
+        if n == 1:
+            os.remove(f"{out}/journal.jsonl")
+            sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+                "--mode", "copy", "--apply", "--jobs", "1"])
+    r["O-PAR undo --jobs 1 and 4 run"] = all(p.returncode == 0 for p in ru.values())
+    if all(p.returncode == 0 for p in ru.values()):
+        r["O-PAR undo restores identical trees (N=1 vs N=4)"] = \
+            usnaps[1][2] == pristine and usnaps[4][2] == pristine
+        r["O-PAR undo empties the dest"] = usnaps[1][3] == [] and usnaps[4][3] == []
+        r["O-PAR undo journal identical (N=1 vs N=4, time masked)"] = usnaps[1][0] == usnaps[4][0]
+        r["O-PAR undo stdout identical (N=1 vs N=4)"] = usnaps[1][1] == usnaps[4][1]
+    # recover N=1 vs N=4 (search lib + dedup plan exercise every branch):
+    # same out dir twice, so recovery.csv is byte-identical, no mask.
+    rr = {}
+    csnaps = {}
+    for n in (1, 4):
+        rr[n] = sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", out,
+                    "--search", f"{w}/oparsearch", f"{w}/opardedup.json",
+                    "--tz", TZ, "--no-ocr", "--jobs", str(n)])
+        csnaps[n] = (open(f"{out}/recovery.csv").read(), mask_w(rr[n].stdout))
+    r["O-PAR recover --jobs 1 and 4 run"] = all(p.returncode == 0 for p in rr.values())
+    if all(p.returncode == 0 for p in rr.values()):
+        r["O-PAR recover recovery.csv byte-identical (N=1 vs N=4)"] = \
+            csnaps[1][0] == csnaps[4][0] and len(csnaps[4][0].splitlines()) == 3
+        r["O-PAR recover stdout identical (N=1 vs N=4)"] = csnaps[1][1] == csnaps[4][1]
+        r["O-PAR recover found the search-lib copy"] = "identical copy" in csnaps[4][0]
+        r["O-PAR recover used the dedup dto sibling"] = "dedup group member" in csnaps[4][0]
+    # --jobs 0 / missing value refused everywhere
+    for script, argv in (("apply.py", [f"{out}/plan.json", "--apply"]),
+                         ("undo.py", [f"{out}/journal.jsonl", "--dry-run"]),
+                         ("recover_dates.py", [out, "--no-ocr"])):
+        p = sh([sys.executable, "-I", f"{SCRIPTS}/{script}", *argv, "--jobs", "0"], ok=False)
+        r[f"O-PAR {script} --jobs 0 is refused"] = p.returncode != 0
+        p = sh([sys.executable, "-I", f"{SCRIPTS}/{script}", *argv, "--jobs"], ok=False)
+        r[f"O-PAR {script} --jobs without a value is refused"] = p.returncode != 0
+    # usage documents --jobs (fail-before: the old usage has no --jobs)
+    for script in ("apply.py", "undo.py", "recover_dates.py"):
+        r[f"O-PAR {script} usage documents --jobs"] = \
+            "--jobs" in open(os.path.join(SCRIPTS, script)).read()
+    # heartbeat: unit + end to end on the scan exiftool chunk
+    spec = importlib.util.spec_from_file_location("opar_apply", f"{SCRIPTS}/apply.py")
+    amod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(amod)
+    import io
+    import time as _time
+    prev_p, prev_h = os.environ.get("MEDIA_ORGANIZE_PROGRESS"), \
+        os.environ.get("MEDIA_ORGANIZE_HEARTBEAT_S")
+    try:
+        os.environ["MEDIA_ORGANIZE_PROGRESS"] = "1"
+        buf = io.StringIO()
+        from contextlib import redirect_stderr
+        with redirect_stderr(buf):
+            with amod._Heartbeat("test hb", 300, interval_s=0.05):
+                _time.sleep(0.25)
+        r["O-PAR heartbeat ticks while a slow step runs"] = "still working" in buf.getvalue()
+        os.environ.pop("MEDIA_ORGANIZE_PROGRESS", None)
+        buf = io.StringIO()
+        with redirect_stderr(buf):
+            with amod._Heartbeat("test hb", 3):
+                _time.sleep(0.1)
+        r["O-PAR heartbeat stays silent on small silent runs"] = buf.getvalue() == ""
+        os.environ["MEDIA_ORGANIZE_PROGRESS"] = "1"
+        os.environ["MEDIA_ORGANIZE_HEARTBEAT_S"] = "0.01"
+        ph = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib1, "--dest",
+                 f"{w}/oparhbdest", "--out", f"{w}/oparhb", "--tz", TZ,
+                 "--min-age", "0", "--cache", ""])
+    finally:
+        if prev_p is None:
+            os.environ.pop("MEDIA_ORGANIZE_PROGRESS", None)
+        else:
+            os.environ["MEDIA_ORGANIZE_PROGRESS"] = prev_p
+        if prev_h is None:
+            os.environ.pop("MEDIA_ORGANIZE_HEARTBEAT_S", None)
+        else:
+            os.environ["MEDIA_ORGANIZE_HEARTBEAT_S"] = prev_h
+    r["O-PAR scan heartbeat ticks inside the exiftool chunk"] = (
+        ph.returncode == 0 and "still working" in ph.stderr)
+    return r
+
+
 def xres_tests(w):
     """X-RESUME (#147): interromper-e-retomar == run completo byte-idêntico.
 
@@ -1406,9 +1599,9 @@ def docs_audit_tests():
                        "layout", "accept-date-only", "min-age",
                        "include-sensitive", "cache", "exclude-list",
                        "no-resume"],
-           "apply.py": ["mode", "apply", "dry-run", "set-file-date", "limit"],
-           "undo.py": ["dry-run"],
-           "recover_dates.py": ["search", "tz", "no-ocr", "sheets"]}
+           "apply.py": ["mode", "apply", "dry-run", "set-file-date", "limit", "jobs"],
+           "undo.py": ["dry-run", "jobs"],
+           "recover_dates.py": ["search", "tz", "no-ocr", "sheets", "jobs"]}
     for f, want in cli.items():
         for opt in want:
             assert re.search(r'"--%s"' % opt, code[f]), \
@@ -3015,6 +3208,7 @@ def main():
     loops.update(o17_takeout_n_tests(w))
     loops.update(x03_tests(w))
     loops.update(oprogress_tests(w))
+    loops.update(opar_tests(w))
     loops.update(xres_tests(w))
     for name, ok in loops.items():
         fails += not ok
