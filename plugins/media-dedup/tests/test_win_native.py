@@ -84,13 +84,33 @@ def make_fake_bin(tmp):
     return bindir
 
 
-def write_jpeg(path):
-    """Minimal valid JPEG (SOI/APP0/DQT/SOF0 64x48/DHT/SOS/EOI): exiftool reads
-    FileType + dimensions without decoding, on every platform."""
+def write_jpeg(path, dto=b"2023:05:06 07:08:09\x00"):
+    """Minimal valid JPEG (SOI/APP0/APP1-Exif/DQT/SOF0 64x48/DHT/SOS/EOI).
+
+    The EXIF DateTimeOriginal is baked in at generation time (pure python):
+    stamping it afterwards via `exiftool -overwrite_original FILE` fails on
+    native Windows when FILE holds non-ASCII (the Perl CLI cannot take that
+    argv), while READING the same name through a UTF-8 -@ argfile - the path
+    our scans use - works everywhere. exiftool reads FileType + dimensions +
+    the date below on every platform."""
+    assert len(dto) == 20
+    tiff = bytearray(b"II*\x00" + struct.pack("<I", 8))
+    exif_ifd_off = 8 + 2 + 12 + 4
+    str_off = exif_ifd_off + 2 + 12 + 4
+    tiff += struct.pack("<H", 1)
+    tiff += struct.pack("<HHI", 0x8769, 4, 1) + struct.pack("<I", exif_ifd_off)
+    tiff += struct.pack("<I", 0)
+    tiff += struct.pack("<H", 1)
+    tiff += struct.pack("<HHI", 0x9003, 2, 20) + struct.pack("<I", str_off)
+    tiff += struct.pack("<I", 0)
+    tiff += dto
+    app1 = b"Exif\x00\x00" + bytes(tiff)
+
     def chunk(marker, payload):
         return b"\xff" + marker + struct.pack(">H", len(payload) + 2) + payload
     out = bytearray(b"\xff\xd8")
     out += chunk(b"\xe0", b"JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00")
+    out += chunk(b"\xe1", app1)
     out += chunk(b"\xdb", b"\x00" + bytes(range(64)))
     sof0 = struct.pack(">BHHB", 8, 48, 64, 3)
     for cid, samp in ((1, 0x22), (2, 0x11), (3, 0x11)):
@@ -131,21 +151,16 @@ class WinNative(unittest.TestCase):
             cls.env["PATH"] = cls.bindir + os.pathsep + cls.env.get("PATH", "")
         elif not shutil.which("exiftool"):
             raise unittest.SkipTest("native Windows needs a real exiftool")
-        cls.real_exiftool = shutil.which("exiftool")
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def _fixture_jpegs(self, lib, names):
-        """Byte-identical valid JPEG twins. With the real tool, stamp the
-        capture date on the first, THEN copy: identical files, real metadata."""
+        """Byte-identical valid JPEG twins (capture date baked in at
+        generation, so no exiftool write round-trip is needed)."""
         first = os.path.join(lib, names[0])
         write_jpeg(first)
-        if not self.use_fake:
-            subprocess.run([self.real_exiftool, "-overwrite_original",
-                            "-ExifIFD:DateTimeOriginal=2023:05:06 07:08:09", first],
-                           check=True, capture_output=True)
         for n in names[1:]:
             shutil.copy2(first, os.path.join(lib, n))
 
