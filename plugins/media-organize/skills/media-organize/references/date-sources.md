@@ -199,6 +199,23 @@ file offset) never overrides a local-clock source when the difference is
 tz-shaped (whole quarter hour, <= 14 h) - that is a trip abroad, not proof. It
 is flagged as `conflict` instead.
 
+**O23 (issue #138): a solitary date-only filename never beats a minute-level
+consensus.** When >= 2 independent **sources** (EXIF, embedded, Takeout,
+QuickTime, GPS) agree to the minute (±60 s) against a solitary date-only
+filename, the consensus wins with status `ok`, even when the filename is the
+WhatsApp / Takeout-renamed anchor. The classic origin-count misses EXIF ==
+embedded == Takeout (one camera clock + Google's copy of it) against a
+mass-forwarded filename date (e.g. `2025-05-11` in thousands of
+Takeout-renamed WhatsApp files, confirmed wrong by the user); sources are
+counted here, not origins. A GPS time derived from itself never counts
+(equal by construction); a user-adjusted sidecar that disagrees keeps the
+file in review. A filename date seen in bulk in this batch (>= 100 files,
+`scan.py` counts date-only filename dates and passes them as
+`filename_date_counts`) loses weight as tie-breaker and is flagged
+`filename date YYYY-MM-DD appears N times in this batch (mass-duplicated
+forwarding date?) - downweighted`. Single-source disagreements (e.g. one
+EXIF off the filename day, O19) stay review on the filename day.
+
 ## Offsets
 
 UTC sources (Takeout when it is real UTC, QuickTime `CreateDate` read as UTC, GPS,

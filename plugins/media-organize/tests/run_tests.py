@@ -988,6 +988,72 @@ def o19_takeout_renamed_wa_tests(w):
     return r
 
 
+def o23_consensus_vs_filename_tests(w):
+    """O23 (#138): >=2 independent sources agreeing to the minute beat a solitary
+    date-only filename, even when the filename is the WhatsApp/Takeout-renamed
+    anchor. A filename date seen in bulk (>=100 files) loses weight (counted in
+    scan.py). Fail-before: triple EXIF == embedded == Takeout vs 2025-05-11
+    gave filename/low-confidence; now ok on the consensus date."""
+    import datetime as dt
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("ml_o23", f"{SCRIPTS}/medialib.py")
+    ml = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ml)
+    tz = ml.tzinfo(TZ)
+    utc = dt.datetime.fromisoformat
+    r = {}
+    triple = {"ExifIFD:DateTimeOriginal": "2019:12:31 00:57:00",
+              "ExifIFD:CreateDate": "2019:12:31 00:57:00",
+              "Software": "WhatsApp"}
+    tko = utc("2019-12-31 00:57:00")
+    d = ml.resolve_date("/x/2025-05-11(1).jpg", triple, None, tko, tz)
+    r["O23 unit: triple EXIF == embedded == Takeout beats solitary filename (ok)"] = (
+        str(d["datetime"]) == "2019-12-31 00:57:00" and d["status"] == "ok"
+        and "takeout photoTakenTime" in d["source"] and "EXIF DateTimeOriginal" in d["source"]
+        and any("corrected by consensus" in f for f in d["flags"])
+        and not any(f.startswith("conflict: WhatsApp name day") for f in d["flags"]))
+    d = ml.resolve_date("/x/2025-05-11(1).jpg", triple, None, tko, tz,
+                        filename_date_counts={"2025-05-11": 8905})
+    r["O23 unit: mass-duplicated filename date is flagged downweighted"] = (
+        str(d["datetime"]) == "2019-12-31 00:57:00" and d["status"] == "ok"
+        and any("downweighted" in f for f in d["flags"]))
+    # solitary filename divergent from consensus keeps losing: single EXIF off
+    # the filename day stays review on the filename day (O19 guard, no regression)
+    d = ml.resolve_date("/x/2020-02-09(1).jpg",
+                        {"ExifIFD:DateTimeOriginal": "2020:02:12 12:34:00",
+                         "Software": "WhatsApp"}, None, None, tz)
+    r["O23 unit: single EXIF off the filename day stays review (no regression)"] = (
+        str(d["datetime"]) == "2020-02-09 00:00:00" and d["status"] == "low-confidence"
+        and any(f.startswith("conflict: WhatsApp name day 2020-02-09") for f in d["flags"]))
+    # e2e: real exiftool-written files (proves tag names) through scan.py
+    lib, dest = f"{w}/o23lib", f"{w}/o23dest"
+    jpg(f"{lib}/t/2025-05-11(1).jpg")
+    exif(f"{lib}/t/2025-05-11(1).jpg", "-Software=WhatsApp",
+         "-DateTimeOriginal=2019:12:31 00:57:00", "-CreateDate=2019:12:31 00:57:00")
+    json.dump({"photoTakenTime": {"timestamp": _ts("2019-12-31 00:57:00")}},
+              open(f"{lib}/t/2025-05-11(1).jpg.json", "w"))
+    # single-source guard stays review (no regression vs O19)
+    jpg(f"{lib}/s/2020-02-09(1).jpg")
+    exif(f"{lib}/s/2020-02-09(1).jpg", "-Software=WhatsApp",
+         "-DateTimeOriginal=2020:02:12 12:34:00")
+    plan, _ = run_scan(lib, dest, f"{w}/o23plan")
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
+    rev = {_rel(row["path"], lib): row
+           for row in csv.DictReader(open(f"{w}/o23plan/review.csv"))}
+    k = "t/2025-05-11(1).jpg"
+    r["O23 e2e: triple agreement vs mass filename -> 2019 date, ok, not in review"] = (
+        ops.get(k) == "2019/2019-12-31_005700.jpg" and dates[k]["status"] == "ok"
+        and "EXIF DateTimeOriginal" in dates[k]["source"]
+        and any("corrected by consensus" in f for f in dates[k]["flags"])
+        and (k not in rev or rev[k]["best_guess"].startswith("2019-12-31 00:57")))
+    k = "s/2020-02-09(1).jpg"
+    r["O23 e2e: single EXIF off day stays review on filename day"] = (
+        ops.get(k, "").startswith("_revisar/") and dates[k]["status"] == "low-confidence"
+        and rev[k]["best_guess"].startswith("2020-02-09"))
+    return r
+
+
 def wa_anchor_tests(w):
     """O10: the WhatsApp filename day is the anchor; whole-hour-shifted sidecars are copies."""
     r = {}
@@ -2797,6 +2863,7 @@ def main():
     loops.update(wa_tests(w))
     loops.update(o18_wa_video_tests(w))
     loops.update(o19_takeout_renamed_wa_tests(w))
+    loops.update(o23_consensus_vs_filename_tests(w))
     loops.update(wa_anchor_tests(w))
     loops.update(o20_copy_rule_all_camera_tags_tests(w))
     loops.update(utc_name_tests(w))

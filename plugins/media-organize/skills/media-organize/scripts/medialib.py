@@ -865,10 +865,23 @@ def _candidate_rejection(src, d, meta, floor):
     return bad
 
 
-def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True):
+# O23 (issue #138): a solitary date-only filename never beats a minute-level
+# consensus of >=2 independent sources. A filename date seen in bulk in this
+# batch (mass forwarding, e.g. 2025-05-11 in thousands of Takeout-renamed
+# WhatsApp files) loses weight as tie-breaker - detected by counting.
+MASS_DUPLICATE_THRESHOLD = 100
+O23_TOL_S = 60
+O23_MIN_SOURCES = 2
+
+
+def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True,
+                 filename_date_counts=None):
     """Return a dict: {datetime, subsec, source, confidence, flags[], candidates[]}.
     `datetime` is local wall-clock time of capture (naive).
-    Origins (one vote per clock), offsets and Takeout semantics: references/date-sources.md."""
+    Origins (one vote per clock), offsets and Takeout semantics: references/date-sources.md.
+    `filename_date_counts`: optional {YYYY-MM-DD: n} of date-only filename dates in
+    this batch (O23, issue #138). A date seen in bulk (>= MASS_DUPLICATE_THRESHOLD
+    files, e.g. a mass-forwarding date) loses weight as tie-breaker."""
     ext = os.path.splitext(media_path)[1].lower().lstrip(".")
     is_video = ext in VIDEO_EXT
     floor = plausibility_floor(ext, meta)
@@ -1180,9 +1193,66 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                          + f" agree on {best[0]['datetime']:%Y-%m-%d %H:%M}, but only after a "
                          f"conversion with the assumed --tz (the file has no offset) - "
                          f"{chosen['source']} says {chosen['datetime']:%Y-%m-%d %H:%M}")
+    # O23 (issue #138): a solitary date-only filename never beats a minute-level
+    # consensus of >=2 independent SOURCES (EXIF, embedded, Takeout, QuickTime,
+    # GPS). The classic origin-count misses EXIF == embedded == Takeout (one
+    # camera clock + Google's copy of it) against a mass-forwarded filename
+    # date (e.g. 2025-05-11 in thousands of Takeout-renamed WhatsApp files):
+    # the filename is the WhatsApp/Takeout-renamed anchor and would win below,
+    # sending ~26k files to review. Count distinct SOURCES here, not origins;
+    # a GPS time derived from itself never counts (equal by construction).
+    # A filename date seen in bulk in this batch loses weight (counted in
+    # scan.py, passed as filename_date_counts).
+    o23_applied = False
+    fn_weak = next((c for c in valid_all if c["source"] == "filename"
+                    and c["confidence"] == "low"
+                    and c["datetime"].time() == dt.time(0, 0)), None)
+    if fn_weak and chosen:
+        def o23_agree(a, b):
+            return abs((a["datetime"] - b["datetime"]).total_seconds()) <= O23_TOL_S
+
+        pool = [c for c in valid_all
+                if c["confidence"] in ("high", "medium")
+                and c["source"] not in ("filename", "folder name")
+                and not c.get("ambiguous")
+                and not (c.get("dependent") and c["source"].startswith("GPS"))]
+        best_o23 = max(([c for c in pool if o23_agree(c, o)] for o in pool),
+                       key=lambda g: len({x["source"] for x in g}), default=[])
+        o23_srcs = {c["source"] for c in best_o23}
+        far = bool(best_o23) and abs(
+            (best_o23[0]["datetime"] - fn_weak["datetime"]).total_seconds()) > 86400
+        if len(o23_srcs) >= O23_MIN_SOURCES and far and not o23_agree(best_o23[0], fn_weak):
+            tz_guess_o23 = bool(best_o23) and all(c.get("assumed_tz") for c in best_o23) \
+                and not fn_weak.get("assumed_tz") \
+                and _tz_shaped((best_o23[0]["datetime"] - fn_weak["datetime"]).total_seconds())
+            # never override a user-adjusted sidecar silently: it stays review
+            sidecar_conflict = any(c["source"].startswith("sidecar")
+                                   and not o23_agree(c, best_o23[0]) for c in pool)
+            mass_n = (filename_date_counts or {}).get(fn_weak["datetime"].date().isoformat())
+            mass = bool(mass_n and mass_n >= MASS_DUPLICATE_THRESHOLD)
+            anchor_threat = (wa_day == fn_weak["datetime"].date()) or \
+                (chosen and chosen["source"] == "filename")
+            if not tz_guess_o23 and not sidecar_conflict and anchor_threat:
+                base = next((c for c in best_o23 if not c.get("dependent")), best_o23[0])
+                o23_sources = " + ".join(c["source"] for c in best_o23)
+                flags.append(f"corrected by consensus: {fn_weak['source']} said "
+                             f"{fn_weak['datetime']:%Y-%m-%d %H:%M}, but "
+                             + o23_sources
+                             + f" agree on {base['datetime']:%Y-%m-%d %H:%M}")
+                if mass:
+                    flags.append(f"filename date {fn_weak['datetime'].date():%Y-%m-%d} "
+                                 f"appears {mass_n} times in this batch "
+                                 f"(mass-duplicated forwarding date?) - downweighted")
+                for c in cands:
+                    if c["source"] == "filename" and \
+                            c["datetime"] == fn_weak["datetime"]:
+                        c["overridden"] = True
+                chosen = dict(base, confidence="medium", source=o23_sources)
+                o23_applied = True
     # WhatsApp anchor: a date off the filename day is never chosen silently (midnight-crossing
     # sidecars, user-adjusted dates > 1 day away): review, best guess kept on the filename day
-    if wa_day and chosen and chosen["datetime"].date() != wa_day:
+    # (O23 skips it: a minute-level consensus of >=2 sources beats the solitary filename).
+    if wa_day and chosen and chosen["datetime"].date() != wa_day and not o23_applied:
         days = abs((chosen["datetime"].date() - wa_day).days)
         flags.append(f"conflict: WhatsApp name day {wa_day:%Y-%m-%d} is the anchor, but "
                      f"{chosen['source']} says {chosen['datetime']:%Y-%m-%d %H:%M} "
