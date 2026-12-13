@@ -5,7 +5,8 @@ temp dir; nothing outside the temp dir is touched.
 Usage: python3 -I plugins/media-dedup/tests/run_tests.py
 
 Part 1: the unit-test modules (test_keeper, test_verify, test_apply, test_grouping,
-        test_d06_loops, test_live_guard, test_merge, test_related_report, test_parallel), each in its own process.
+        test_d06_loops, test_live_guard, test_merge, test_related_report, test_parallel,
+        test_win_native, test_resume), each in its own process.
 Part 2: an end-to-end library with one folder per case. scan.py classifies every pair as
         same (one duplicate group), related (review list, never moved) or different (neither), and
         picks a keeper; the suite asserts both, case by case.

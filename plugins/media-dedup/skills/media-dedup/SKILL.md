@@ -111,14 +111,18 @@ want a group moved, do not apply that plan as is: re-scan without those files/fo
 
 ### 4. Apply (only after the user approves)
 ```bash
-python3 -I scripts/apply.py PLAN_DIR/plan.json [--reference DIR ...] [--quarantine DIR]           # dry run
-python3 -I scripts/apply.py PLAN_DIR/plan.json [--reference DIR ...] [--quarantine DIR] --apply
+python3 -I scripts/apply.py PLAN_DIR/plan.json [--reference DIR ...] [--quarantine DIR] \
+    [--journal FILE] [--dry-run]                    # dry run (the default)
+python3 -I scripts/apply.py PLAN_DIR/plan.json [--reference DIR ...] [--quarantine DIR] \
+    [--journal FILE] --apply
 ```
-Show the dry-run output first. With `--apply` each non-keeper moves with its sidecars and Live
+Show the dry-run output first. `--dry-run` is explicit (same as the default dry run);
+`--journal FILE` overrides the default journal (`journal.jsonl` next to the plan).
+With `--apply` each non-keeper moves with its sidecars and Live
 Photo partner to `_duplicados/<path relative to its root>`, verified by SHA-256, never
 overwriting. A group is **refused whole** (nothing of it moves) when any of its files or its
 keeper changed since the scan; the run then exits 3 and lists them - re-scan, do not force.
-Writes `journal.jsonl` + `mapping.csv` next to the plan. Re-running is safe (idempotent).
+Writes `journal.jsonl` + `mapping.csv` next to the plan (or `--journal FILE`). Re-running is safe (idempotent).
 
 **Opt-in metadata merge:** with `--merge-metadata`, when a quarantined loser carries a
 capture date or GPS the keeper lacks, that data is copied into `<keeper>.xmp` (created or
