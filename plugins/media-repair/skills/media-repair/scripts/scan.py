@@ -16,10 +16,13 @@ journal is always rewritten atomically (temp file + rename), so re-running
 never loses lines.
 
 Incremental journal (X-RESUME #147): every completed unit is appended to
-diagnose.jsonl (flush + fsync) as it finishes, so a kill -9 loses at most
-the in-flight files; a re-run reuses every journaled line whose (size,
+diagnose.jsonl (flush + fsync) as its walk-order turn commits, so a kill -9
+loses at most the in-flight files plus head-of-line-blocked results; a re-run
+reuses every journaled line whose (size,
 mtime) still match and whose mode (fast/full/default + apple) matches the
-current flags. Transient ERROR lines and time-dependent SKIPPED (min-age)
+current flags. Parallel workers (--jobs N) commit in walk submission order
+(R-PAR #165), so journal append order is deterministic for any N. Transient
+ERROR lines and time-dependent SKIPPED (min-age)
 lines are never reused. At the end the journal is rewritten atomically in
 walk order, so an interrupted-and-resumed scan is byte-identical to a full
 run (diagnose.jsonl + repair-list.csv; stats.json/summary.txt legitimately
@@ -347,51 +350,65 @@ def main():
     progress(force=True)
     diagnosed = 0
     completed_units = 0
-    futs = {}
+    fut_to_idx = {}
     try:
         if todo:
             with cf.ThreadPoolExecutor(max_workers=jobs) as pool:
-                futs = {pool.submit(run_one, item): item for item in todo}
-                for fut in cf.as_completed(futs):
-                    path, st0 = futs[fut]
-                    _path, data = fut.result()
-                    if data.get("verdict") not in ("ERROR", "SKIPPED"):
-                        data["path"] = path
-                        data["size"], data["mtime"], data["mtime_ns"] = \
-                            st0.st_size, st0.st_mtime, st0.st_mtime_ns
-                        data["mode"] = mode
-                        data["apple"] = apple
-                        try:
-                            data["sha256"] = ml.sha256_cached(cache, path, None, min_age_s)
-                        except OSError:
-                            pass
-                        cache.put_if_unchanged(path, cache_key, data, versions, st0,
-                                               min_age_s)
-                        journal(data)
-                        diagnosed += 1
-                    else:
-                        data.update(path=path, size=st0.st_size, mtime=st0.st_mtime,
-                                    mtime_ns=st0.st_mtime_ns)
-                    records[path] = data
-                    done += 1
-                    progress()
-                    completed_units += 1
-                    # Fail-before hooks (X-RESUME #147): crash/CTRL+C are raised
-                    # here, in the main thread, AFTER the unit is recorded -
-                    # a worker-side hook could fire before this thread
-                    # journals the just-finished unit (lost-line race).
-                    # crash_after=k dies right after the (k+1)-th unit is
-                    # recorded (journal holds k+1 lines).
-                    if crash_after >= 0 and completed_units > crash_after:
-                        os._exit(137)  # noqa: PGH - simulated SIGKILL, no cleanup
-                    if interrupt_after >= 0 and completed_units > interrupt_after:
-                        raise KeyboardInterrupt(
-                            "simulated Ctrl+C (REPAIR_TEST_INTERRUPT_AFTER)")
+                # R-PAR #165: ordered commit. Workers run in parallel, but the
+                # main thread commits (cache put + journal append + progress) in
+                # walk submission order: as each future completes its result is
+                # buffered, then every consecutive head-of-line result is
+                # committed. Journal append order and progress are therefore
+                # deterministic for any --jobs N; the final atomic rewrite stays
+                # in walk order (byte-identical N=1 vs N=4).
+                fut_to_idx = {pool.submit(run_one, item): idx
+                              for idx, item in enumerate(todo)}
+                pending = {}
+                next_idx = 0
+                for fut in cf.as_completed(fut_to_idx):
+                    pending[fut_to_idx[fut]] = fut.result()
+                    while next_idx in pending:
+                        path, st0 = todo[next_idx]
+                        _path, data = pending.pop(next_idx)
+                        next_idx += 1
+                        if data.get("verdict") not in ("ERROR", "SKIPPED"):
+                            data["path"] = path
+                            data["size"], data["mtime"], data["mtime_ns"] = \
+                                st0.st_size, st0.st_mtime, st0.st_mtime_ns
+                            data["mode"] = mode
+                            data["apple"] = apple
+                            try:
+                                data["sha256"] = ml.sha256_cached(cache, path, None, min_age_s)
+                            except OSError:
+                                pass
+                            cache.put_if_unchanged(path, cache_key, data, versions, st0,
+                                                   min_age_s)
+                            journal(data)
+                            diagnosed += 1
+                        else:
+                            data.update(path=path, size=st0.st_size, mtime=st0.st_mtime,
+                                        mtime_ns=st0.st_mtime_ns)
+                        records[path] = data
+                        done += 1
+                        progress()
+                        completed_units += 1
+                        # Fail-before hooks (X-RESUME #147): crash/CTRL+C are raised
+                        # here, in the main thread, AFTER the unit is recorded -
+                        # a worker-side hook could fire before this thread
+                        # journals the just-finished unit (lost-line race).
+                        # crash_after=k dies right after the (k+1)-th unit is
+                        # recorded (journal holds k+1 lines); with ordered commit
+                        # the count is in walk order.
+                        if crash_after >= 0 and completed_units > crash_after:
+                            os._exit(137)  # noqa: PGH - simulated SIGKILL, no cleanup
+                        if interrupt_after >= 0 and completed_units > interrupt_after:
+                            raise KeyboardInterrupt(
+                                "simulated Ctrl+C (REPAIR_TEST_INTERRUPT_AFTER)")
         jl_fh.flush()
         os.fsync(jl_fh.fileno())
         jl_fh.close()
     except KeyboardInterrupt:
-        for fut in futs:
+        for fut in fut_to_idx:
             fut.cancel()
         with jlock:
             for proc in list(running.values()):

@@ -488,6 +488,78 @@ def test_scan_mode_revalidates(w):
     return [(n, ok) for n, ok, *_ in results]
 
 
+def test_scan_par_ordered(w):
+    """scan.py R-PAR #165 (fail-before): parallel workers commit in walk order.
+
+    Fails on the pre-#165 code: `as_completed` commits in completion order, so a
+    mid-scan kill journals whichever file finished first (a fast zeroed file),
+    not the walk-first file. The ordered commit buffers completions and commits
+    head-of-line first, so the crashed partial always holds the walk prefix and
+    N=1 vs N=4 final journals stay byte-identical (journal + repair-list.csv).
+    """
+    results = []
+    try:
+        import shutil as _shutil
+        src = os.path.join(w, "scanlib-par")
+        os.makedirs(src, exist_ok=True)
+        build = os.path.join(w, "scanbuild-par")
+        os.makedirs(build, exist_ok=True)
+        # Walk-first file is the slow one (real video decode); the rest are instant.
+        _shutil.copy(fx_ok(build), os.path.join(src, "a_video.mp4"))
+        for i in range(5):
+            _shutil.copy(fx_zeroed(build), os.path.join(src, "z%d.mp4" % i))
+        for p in sorted(os.listdir(src)):
+            backdate(os.path.join(src, p))
+        media_sorted = sorted(os.path.abspath(os.path.join(src, p)) for p in os.listdir(src))
+        first = media_sorted[0]
+        nocache = ["--no-cache"]
+        out_crash = os.path.join(w, "scanout-par-crash")
+        r = run_scan(src, "--out", out_crash, "--jobs", "6", "--min-age", "0", *nocache,
+                     env={"REPAIR_TEST_CRASH_AFTER": "0"})
+        results.append(("par: crash run dies mid-scan (rc=%d)" % r.returncode, r.returncode != 0))
+        jl_crash = os.path.join(out_crash, "diagnose.jsonl")
+        if not os.path.isfile(jl_crash):
+            results.append(("par: partial journal kept after kill", False))
+            return [(n, ok) for n, ok, *_ in results]
+        with open(jl_crash, encoding="utf-8") as fh:
+            partial = [json.loads(line) for line in fh if line.strip()]
+        results.append(("par: partial holds exactly the 1st walk-order unit",
+                        len(partial) == 1 and partial[0].get("path") == first))
+        r = run_scan(src, "--out", out_crash, "--jobs", "6", "--min-age", "0", *nocache)
+        results.append(("par: resume after kill exits 0", r.returncode == 0))
+        if r.returncode != 0:
+            return [(n, ok) for n, ok, *_ in results]
+        with open(jl_crash, "rb") as fh:
+            ref = fh.read()
+        out1 = os.path.join(w, "scanout-par-j1")
+        r1 = run_scan(src, "--out", out1, "--jobs", "1", "--min-age", "0", *nocache)
+        results.append(("par: --jobs 1 run exits 0", r1.returncode == 0))
+        out4 = os.path.join(w, "scanout-par-j4")
+        r4 = run_scan(src, "--out", out4, "--jobs", "4", "--min-age", "0", *nocache)
+        results.append(("par: --jobs 4 run exits 0", r4.returncode == 0))
+        if r1.returncode != 0 or r4.returncode != 0:
+            return [(n, ok) for n, ok, *_ in results]
+        with open(os.path.join(out1, "diagnose.jsonl"), "rb") as fh:
+            j1 = fh.read()
+        with open(os.path.join(out4, "diagnose.jsonl"), "rb") as fh:
+            j4 = fh.read()
+        results.append(("par: --jobs 1 journal byte-identical to resumed", j1 == ref))
+        results.append(("par: --jobs 4 journal byte-identical to --jobs 1", j4 == j1))
+        with open(os.path.join(out1, "repair-list.csv"), "rb") as fh:
+            csv1 = fh.read()
+        with open(os.path.join(out4, "repair-list.csv"), "rb") as fh:
+            results.append(("par: repair-list.csv byte-identical N=1 vs N=4", fh.read() == csv1))
+        results.append(("par: progress counter + ETA on stderr (jobs 1)",
+                        "repair scan [6/6]" in (r1.stderr or "") and "ETA" in (r1.stderr or "")))
+        results.append(("par: progress counter + ETA on stderr (jobs 4)",
+                        "repair scan [6/6]" in (r4.stderr or "") and "ETA" in (r4.stderr or "")))
+        paths = [json.loads(line)["path"] for line in j1.splitlines() if line.strip()]
+        results.append(("par: journal in walk order", paths == sorted(paths)))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"par: ordered commit ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
 def test_scan_cache(w):
     """scan.py + shared cache: the 2nd run over an unchanged tree re-diagnoses 0 files."""
     results = []
@@ -728,6 +800,9 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_mode_revalidates(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_scan_par_ordered(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_cache(w):
