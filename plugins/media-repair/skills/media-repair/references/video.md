@@ -33,7 +33,7 @@ recording. Players say "cannot open". ffmpeg cannot fix this on its own.
 
 1. Ask the user for a **reference file**: a healthy clip recorded by the same
    device, same app, same resolution/frame-rate/codec settings.
-2. Check untrunc is installed (`bash scripts/check_prereqs.sh --video`), ask
+2. Check untrunc is installed (`bash scripts/check_prereqs.sh --json`, `untrunc` row), ask
    before installing (see prerequisites.md).
 3. Run:
    ```bash

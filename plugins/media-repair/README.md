@@ -90,9 +90,10 @@ Skills de terceiros rodam com as suas permissões - estudos de 2026 encontraram
 centenas de skills maliciosas em marketplaces. Este repositório foi feito para
 ser auditado em minutos:
 
-- **Sem hooks, sem servidor MCP, sem dependências de rede.** Só Markdown e 5
-  scripts pequenos (`diagnose.py`, `png_fix_crc.py`, `replace_original.py` -
-  Python stdlib; `check_prereqs.sh`; `apple_playable.swift`).
+- **Sem hooks, sem servidor MCP, sem dependências de rede.** Só Markdown e
+  scripts pequenos (`diagnose.py`, `scan.py`, `png_fix_crc.py`,
+  `replace_original.py`, `medialib.py` - Python stdlib; `check_prereqs.sh`;
+  `apple_playable.swift`; `requirements.tsv`).
 - Scripts são **somente leitura** sobre a entrada. `png_fix_crc.py` só cria
   arquivo novo. `replace_original.py` é o único que sobrescreve, e só com
   pedido explícito, verificação, hash conferido e backup.
@@ -110,8 +111,11 @@ python3 -I plugins/media-repair/tests/run_tests.py
 Gera 11 amostras danificadas sinteticamente com ffmpeg, confere o veredito e
 aplica o reparo do playbook, esperando `OK` no final. Também testa as travas
 da substituição (hash errado, correção não verificada, simulação, backup,
-`--no-backup`, arquivos temporários). `UNTRUNC=/caminho/untrunc` habilita o
-caso de gravação interrompida. Nenhuma mídia pessoal
+`--no-backup`, arquivos temporários). Também cobre o lote (`scan.py`: resumo,
+retomada após kill/Ctrl+C, troca de flags, cache compartilhado, pulos de
+placeholder/`min-age`), a paridade do `--fast`, a normalização de endereços do
+journal, as travas da Photos library e o console Windows nativo.
+`UNTRUNC=/caminho/untrunc` habilita o caso de gravação interrompida. Nenhuma mídia pessoal
 é usada nem versionada (`.gitignore` bloqueia arquivos de mídia).
 
 ## Limitações

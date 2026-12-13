@@ -42,12 +42,13 @@ first, repair second, and always prove the result.
 bash scripts/check_prereqs.sh --json
 ```
 Read `required_ok`, `tools`, `notes`. If something is missing: show the user
-`prerequisite_steps` + `install_required` (or `install_all` for the optional tools too), ask,
+`prerequisite_steps` + `install_required` (or `install_all` for the optional tools too -
+preview the exact plan with `--print-install`), ask,
 and only after a yes run `bash scripts/check_prereqs.sh --install --yes` (add `--all` for optional).
 If `install_blocked` is set (Homebrew or Packman missing) show `manual_steps` to the user: the
 script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's ffmpeg-free lacks
 libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
-`ffmpeg`, `ffprobe` and `python3` are required; everything else is optional and
+`ffmpeg` (with `libx264`), `ffprobe` and `python3` are required; everything else is optional and
 only needed by specific playbooks. Full table with what/why/check/install:
 [references/prerequisites.md](references/prerequisites.md). If something is
 missing, show the user the printed `install:` line and ask before running it.
@@ -63,11 +64,15 @@ downloaded (not a placeholder) before diagnosing.
 
 ### 2. Diagnose (read-only)
 ```bash
-python3 -I scripts/diagnose.py COPY [--apple] [--full] [--json]
+python3 -I scripts/diagnose.py COPY [--full] [--fast] [--apple] [--json]
 ```
 `--apple` (macOS) asks AVFoundation - the engine of QuickTime, Photos, Quick
 Look and iOS - whether it can play the file. Use it whenever the user is on a
 Mac/iPhone. `--full` decodes the whole file (default: first 10 minutes).
+`--fast` is the two-pass fast path: sampled zero check on files over 8 MiB and
+no decode for still images with clean structural checks (videos, audio and
+suspect files still decode fully, so verdicts are unchanged). `--json` prints
+the machine-readable object instead of the human summary.
 
 The last line is `VERDICT: <CODE>`. Pick the playbook:
 
@@ -87,11 +92,12 @@ that does not match the content, index pointing past end-of-file.
 
 ### 2b. Batch triage of a folder (read-only)
 ```bash
-python3 -I scripts/scan.py WORK/ --out plans/01-repair [--fast] [--jobs 4] [--min-age 10]
+python3 -I scripts/scan.py WORK/... --out plans/01-repair [--full | --fast] [--apple] [--jobs N] [--min-age MINUTES] [--cache FILE | --no-cache]
 ```
-Runs `diagnose.py` on every media file and writes `diagnose.jsonl` (one line
-per file: path, size, mtime, sha256, verdict, findings) plus `summary.txt`,
-`stats.json` and `repair-list.csv` (non-OK files, local only: it contains
+Runs `diagnose.py` on every image/video file (`MEDIA_EXT` in `scripts/medialib.py`;
+audio-only files are diagnosed directly with `diagnose.py`) and writes `diagnose.jsonl` (one line
+per file: path, size, mtime, verdict, findings - plus sha256/mode for diagnosed files) plus `summary.txt`,
+`stats.json` and `repair-list.csv` (non-OK, non-skipped files, local only: it contains
 file names). Re-running is cheap and safe:
 - **resume**: every completed unit is appended to the journal (flush + fsync)
   as it finishes, so a kill loses at most the in-flight files; a re-run
@@ -107,7 +113,7 @@ file names). Re-running is cheap and safe:
   (verdicts unchanged); `--full` decodes everything;
 - **cache**: results live in the shared cache (`~/.cache/media-tools/`,
   `--cache FILE` / `--no-cache`), so an unchanged tree re-diagnoses 0 files.
-Progress with ETA goes to stderr (`--jobs 1` is the sequential fallback).
+Progress with ETA goes to stderr (default 4 jobs; `--jobs 1` is the sequential fallback).
 Refuses any path inside a `*.photoslibrary` bundle.
 
 ### 3. Repair
@@ -155,6 +161,10 @@ It keeps a verified backup in
 swaps the file atomically under the same name. Use `--no-backup` only if the
 user explicitly declines a backup; `--backup-dir DIR` to put it elsewhere.
 `--keep-mtime` keeps the original file date (galleries that sort by date).
+`--dry-run` prints the record and changes nothing. With `--apple`, gate 1 also
+requires AVFoundation to report the repair playable (otherwise the verdict is
+not `OK`). Different extensions only warn (the original name is kept) - rename
+instead when the extension was the problem.
 
 Tell the user where the backup is and that it can be deleted once they have
 checked the file on their device. Do not replace when the repair lost content
