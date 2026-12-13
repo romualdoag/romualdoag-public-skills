@@ -420,7 +420,9 @@ def test_replace_from_jsonl(w):
         h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()  # noqa: E731
         d = os.path.join(w, "replace-jsonl")
         os.makedirs(d, exist_ok=True)
-        orig = os.path.join(d, "clip with spaces?.mp4")
+        # `?` is a glob char (quoting probe) but illegal in Windows names; `[1]` is both there.
+        tricky = "clip with spaces?.mp4" if os.name != "nt" else "clip with spaces[1].mp4"
+        orig = os.path.join(d, tricky)
         import shutil as _shutil
         build = os.path.join(w, "replacebuild-jsonl")
         os.makedirs(build, exist_ok=True)

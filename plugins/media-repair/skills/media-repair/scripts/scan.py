@@ -142,7 +142,11 @@ def main():
         sys.exit("--min-age must be >= 0")
     out = os.path.abspath(opt["out"])
     for r in roots:
-        if os.path.commonpath([os.path.abspath(r), out]) == os.path.abspath(r):
+        try:
+            inside = os.path.commonpath([os.path.abspath(r), out]) == os.path.abspath(r)
+        except ValueError:
+            inside = False  # different drives (Windows): can never contain each other
+        if inside:
             sys.exit("--out must be outside the source folders")
     ml.refuse_if_photos_library(*roots, out, what="scan root/--out")
     if opt.get("cache"):
