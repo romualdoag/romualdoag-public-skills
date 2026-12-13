@@ -31,6 +31,11 @@ trocar, guarda um backup verificado em `media-repair-backup/`, ao lado do
 original (dispensável com `--no-backup`), e faz a troca de forma atômica,
 mantendo o mesmo nome (e a data, com `--keep-mtime`).
 
+**Lote:** `scripts/scan.py PASTA/ --out plano/` diagnostica a pasta inteira de
+uma vez (`diagnose.jsonl` resumível + `summary.txt` + `repair-list.csv`), com
+`--fast`, progresso/ETA, cache e pulo de placeholders do iCloud - ver a
+seção 2b do `SKILL.md`.
+
 | Veredito | Causa | Reparo |
 |---|---|---|
 | `OK` | arquivo sadio | extensão errada, app sem suporte, placeholder do iCloud |
