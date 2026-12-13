@@ -72,7 +72,7 @@ Progress: both `scan.py` and `apply.py` accept `--progress on|off` (default `on`
 VFR/bwdif stay honest) and phase heartbeats go to **stderr only** — stdout, `plan.json` and the
 journal are byte-identical on/off. Use `--progress off` when piping stderr.
 
-### Plan parameters (defaults are the user's final decisions, HANDOFF section 8)
+### Plan parameters (defaults are the user's final decisions, `plan/DECISIONS.md` §media-convert)
 | Flag | Default | Meaning |
 |---|---|---|
 | `--output replace\|beside` | `replace` | D1: original moves to `media-convert-backup/`, never deleted |
@@ -85,6 +85,14 @@ journal are byte-identical on/off. Use `--progress off` when piping stderr.
 | `--extract-bitmap-subs` | off | waive V3: DVD/PGS/DVB bitmap subtitles are copied bit-exact into `<stem>.<lang>.mks` next to the MP4 (one file per language, verified packet by packet, removed by undo); `xsub` stays V3 |
 | `--include-excluded` | off | scan the default-excluded folders `_sensivel/`, `_duplicados/`, `media-convert-backup/` (skipped otherwise, any case, any depth) |
 | `--exclude-list FILE` | off | hold back the listed files (repair-first from media-repair); each is a `never` item, rule N0, with the reason; a listed still keeps its motion partner N4/N4b; unmatched entries counted |
+| `--crf N` | profile default (18 / 17 SD / 20 HEVC) | base CRF of the profile in use (the SD variant stays one lower) |
+| `--preset slow\|slower\|veryslow` | `slow` | x264/x265 preset; `placebo` is refused |
+| `--min-saving 0.10` | `0.10` | E2 (`--recompress`) applies only when the output is <= 90% of the source |
+| `--backup-dir NAME` | `media-convert-backup` | backup folder name (also default-excluded from the scan) |
+| `--sdr-copy` | off | planned, no effect yet: the flag is recorded in the plan; the extra `<stem>.sdr.mp4` SDR copy (needs `zscale`) is not produced |
+| `--tz Area/City` | none | recorded in the plan settings (reserved for the converter) |
+| `--accept-growth` (apply) | off | apply E1 outputs larger than 2x the source instead of rejecting them |
+| `--quality-sample N` (apply) | full length | compare only N segments of 10 s instead of every frame |
 
 ### 2. Reading the plan
 Each item has `class`, `rule` (first match wins), `reason`, `planned_changes`, `planned_losses`, `flags`.
