@@ -26,6 +26,22 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
         -> apply.py (dry-run padrão; --apply executa, journal + mapping.csv) -> undo.py
 ```
 
+### Opções (flags)
+
+- **scan.py:** `--dest` e `--out` (obrigatórios), `--tz` (padrão: o do computador),
+  `--layout year|keep` (padrão `year`), `--min-age N` (padrão 10 min),
+  `--accept-date-only`, `--video-local`, `--overrides`, `--include-sensitive`,
+  `--cache FILE` (`--cache ""` desliga), `--exclude-list ARQUIVO`,
+  `--no-resume` (ignora `units.jsonl` e re-resolve tudo; sem a flag, repetir o
+  mesmo comando retoma do ponto parado).
+- **recover_dates.py:** `--search ...` (pastas ou `plan.json` do media-dedup),
+  `--tz`, `--sheets`, `--no-ocr` (pula o OCR de datas impressas).
+- **apply.py:** `--mode copy|move` (padrão `copy`; só existem esses dois),
+  `--apply` (sem a flag é dry-run, não escreve nada), `--dry-run`,
+  `--set-file-date`, `--limit N` (no máximo N grupos; apoio a depuração/testes).
+- **undo.py:** `--dry-run`.
+- Fluxo completo e semântica de cada flag: [SKILL.md](skills/media-organize/SKILL.md).
+
 - **Datas:** XMP do Fotos > JSON do Takeout > EXIF > chaves Apple > QuickTime
   (UTC->local, ou local quando bate com o nome) > nome do arquivo (fuso por
   padrão) > GPS > pasta. Fontes UTC usam o fuso do próprio arquivo

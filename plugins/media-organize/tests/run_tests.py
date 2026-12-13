@@ -1383,6 +1383,71 @@ def apple_guide_tests():
     return r
 
 
+def docs_audit_tests():
+    """Docs-vs-code audit: every CLI flag exists in the docs and vice-versa.
+
+    Fail-before: on the pre-audit docs QUICKSTART documents `--mode link`
+    (which apply.py refuses), SKILL omits --no-resume/--limit/--no-ocr and
+    DEVLOG has no O23/X-RESUME rows, so these checks fail there.
+    """
+    import re
+    r = {}
+    skill = open(os.path.join(
+        ROOT, "skills", "media-organize", "SKILL.md")).read()
+    quick = open(os.path.join(ROOT, "QUICKSTART-WINDOWS.md")).read()
+    devlog = open(os.path.join(ROOT, "DEVLOG.md")).read()
+    scripts = os.path.join(ROOT, "skills", "media-organize", "scripts")
+    code = {f: open(os.path.join(scripts, f)).read()
+            for f in ("scan.py", "apply.py", "undo.py", "recover_dates.py")}
+    # Audit matrix: the real CLI surface of each script (verified against
+    # parse_args/main above; comments mentioning tools/sync_shared.py --check
+    # or pip --user are not flags of these scripts).
+    cli = {"scan.py": ["dest", "out", "tz", "video-local", "overrides",
+                       "layout", "accept-date-only", "min-age",
+                       "include-sensitive", "cache", "exclude-list",
+                       "no-resume"],
+           "apply.py": ["mode", "apply", "dry-run", "set-file-date", "limit"],
+           "undo.py": ["dry-run"],
+           "recover_dates.py": ["search", "tz", "no-ocr", "sheets"]}
+    for f, want in cli.items():
+        for opt in want:
+            assert re.search(r'"--%s"' % opt, code[f]), \
+                "audit matrix stale: --%s not in %s" % (opt, f)
+    code_flags = set(sum(cli.values(), []))
+    # --flags SKILL/QUICKSTART may name that belong to sibling tools, not to
+    # the .py CLIs: the doctor (check_prereqs.sh), pip, repo tooling.
+    sibling_flags = {"json", "print-install", "install", "yes", "all",
+                     "user", "check"}
+
+    def flags(src):
+        return set(re.findall(r"--([a-z0-9][a-z0-9-]*)", src))
+    # --mode takes copy|move only (apply.py refuses anything else); link must
+    # never be documented as a mode.
+    r["docs never promise --mode link (apply only accepts copy|move)"] = (
+        "--mode link" not in skill and "--mode link" not in quick)
+    p = sh([sys.executable, "-I", os.path.join(scripts, "apply.py"),
+            os.path.join(ROOT, "tests", "run_tests.py"), "--mode", "link"],
+           ok=False)
+    r["apply refuses --mode link"] = (
+        p.returncode != 0 and "--mode must be copy or move" in (p.stderr + p.stdout))
+    doc_flags = flags(skill) | flags(quick)
+    # every real CLI flag is documented in SKILL.md ...
+    for f in sorted(code_flags):
+        r[f"SKILL documents --{f}"] = f"--{f}" in skill
+    r["SKILL documents the units.jsonl resume journal"] = "units.jsonl" in skill
+    # ... and every --flag named in the docs really exists in code
+    # (or belongs to a sibling tool named right there).
+    for f in sorted(doc_flags):
+        r[f"documented --{f} exists in code"] = (
+            f in code_flags or f in sibling_flags)
+    # DEVLOG covers the latest behaviour changes.
+    r["DEVLOG covers O23 (consensus vs date-only filename)"] = (
+        "O23" in devlog and "#138" in devlog)
+    r["DEVLOG covers X-RESUME (scan units.jsonl resume)"] = (
+        "units.jsonl" in devlog and "#147" in devlog)
+    return r
+
+
 def z_offset_tests(w):
     """O16 (revises O12): OffsetTimeOriginal "Z" = offset +00:00 local (iOS writes it when the local
     zone is UTC+0), never a UTC camera clock to shift with --tz. GPS UTC disagreeing with the camera
@@ -2936,6 +3001,7 @@ def main():
     loops.update(utc_name_tests(w))
     loops.update(apple_tests(w))
     loops.update(apple_guide_tests())
+    loops.update(docs_audit_tests())
     loops.update(z_offset_tests(w))
     loops.update(ambiguous_takeout_tests(w))
     loops.update(consensus_unit_tests())
