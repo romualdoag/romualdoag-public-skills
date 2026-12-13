@@ -31,10 +31,49 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections import defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
+
+
+# ---- incremental stderr progress (O-PROG, #125) --------------------------------
+# Local helper on purpose: the shared copy (scripts/medialib.py) must stay
+# byte-identical to shared/medialib.py (tools/sync_shared.py --check gate), so
+# these ~20 lines live here instead of there. Progress goes to stderr ONLY -
+# stdout is a contract (run_tests.py asserts byte-identical recovery output).
+# Lines carry counts only, never file names (privacy: stderr is pasted into
+# PRs). Small runs stay silent unless MEDIA_ORGANIZE_PROGRESS=1; large runs
+# (200+ items) always report. First and last call per (label, total) always
+# emit, so 0% and 100% are guaranteed; calls in between emit at most every
+# _PROG_EVERY_S seconds. Never \r/ANSI (Windows CI + log friendly).
+_PROG_MIN_TOTAL = 200
+_PROG_EVERY_S = 5.0
+_prog_last = {}
+
+
+def _progress_on(total):
+    flag = os.environ.get("MEDIA_ORGANIZE_PROGRESS", "")
+    if flag == "0":
+        return False
+    return total >= _PROG_MIN_TOTAL or flag == "1"
+
+
+def progress(label, cur, total, extra=""):
+    """Write one `[label cur/total]` (+ extra) line to stderr, throttled."""
+    if total <= 0 or not _progress_on(total):
+        return
+    now = time.monotonic()
+    key = (label, total)
+    if key in _prog_last and cur < total and now - _prog_last[key] < _PROG_EVERY_S:
+        return
+    _prog_last[key] = now
+    line = "[%s %d/%d]" % (label, cur, total)
+    if extra:
+        line += " " + extra
+    sys.stderr.write(line + "\n")
+    sys.stderr.flush()
 
 OCR_FFMPEG = None
 for cand in ("/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg", "/usr/local/opt/ffmpeg-full/bin/ffmpeg",
@@ -345,7 +384,12 @@ def main():
                         continue
                     if e in ml.VIDEO_EXT:
                         videos.append(p)
-        vid_meta = {p: probe(p) for p in videos}
+        n_indexed = sum(len(v) for v in by_size.values())
+        progress("recover 1/4 index", n_indexed, n_indexed)
+        progress("recover 1/4 index", 0, len(videos))
+        for _vi, p in enumerate(videos, 1):
+            vid_meta[p] = probe(p)
+            progress("recover 1/4 index", _vi, len(videos))
     # re-resolve every dedup sibling that still exists with the same date rules
     # the folder --search path uses (raw dto is only a medium fallback below)
     sib_resolved = {}
@@ -353,14 +397,25 @@ def main():
         sib_paths = sorted({sib for v in dedup_members.values() for sib, _, _ in v
                             if os.path.exists(sib)})
         if sib_paths:
-            sib_meta = ml.exiftool_json(sib_paths)
+            # same 500 chunk size as medialib.exiftool_json: one call per chunk
+            # so every chunk boundary is a progress line (same rows as one call)
+            progress("recover 2/4 match", 0, len(sib_paths))
+            sib_meta = {}
+            for _s0 in range(0, len(sib_paths), 500):
+                sib_meta.update(ml.exiftool_json(sib_paths[_s0:_s0 + 500]))
+                progress("recover 2/4 match", min(_s0 + 500, len(sib_paths)), len(sib_paths))
             for sib in sib_paths:
                 info = ml.resolve_date(sib, sib_meta.get(os.path.abspath(sib), {}),
                                        {}, None, tz)
                 sib_resolved[sib] = info \
                     if (info["datetime"] and info["status"] == "ok") else None
     out_rows = []
-    for r in rows:
+    progress("recover 2/4 match", 0, len(rows))
+    if use_ocr:
+        progress("recover 3/4 ocr", 0, len(rows))
+    if sheets:
+        progress("recover 4/4 sheets", 0, len(rows))
+    for _ri, r in enumerate(rows, 1):
         path = r["path"]
         is_video = os.path.splitext(path)[1].lower().lstrip(".") in ml.VIDEO_EXT
         sugg = []
@@ -456,14 +511,19 @@ def main():
                         content.append(ordered[0])
                 elif cands:
                     content.append(cands[0])
+        progress("recover 2/4 match", _ri, len(rows))
         # 3. OCR
         ocr = ocr_dates(path, is_video) if use_ocr else []
+        if use_ocr:
+            progress("recover 3/4 ocr", _ri, len(rows))
         # 4. neighbours
         nb = sorted(folder_dates.get(os.path.dirname(path), []))
         neighbour = f"{nb[0]} .. {nb[-1]} ({len(nb)} files)" if nb else ""
         sheet = contact_sheet(path, is_video, os.path.join(plan_dir, "sheets",
                                                            os.path.basename(path) + ".jpg")) \
             if sheets else ""
+        if sheets:
+            progress("recover 4/4 sheets", _ri, len(rows))
         if content:
             best, conf, why = content[0][0], content[0][2], content[0][1]
         elif ocr:

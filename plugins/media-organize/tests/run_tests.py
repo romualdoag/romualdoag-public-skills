@@ -270,6 +270,104 @@ def dryrun_default_tests(w):
     return r
 
 
+def oprogress_tests(w):
+    """O-PROG (#125): incremental stderr progress in scan/apply/recover_dates/undo.
+
+    Small runs stay silent; MEDIA_ORGANIZE_PROGRESS=1 forces the lines (large
+    runs with 200+ items always report). Progress never touches stdout or the
+    written files (contract), and lines carry counts only (privacy). Fails on
+    the pre-#125 scripts: forced runs then emit no `[scan ...` lines.
+    """
+    r = {}
+    prev = os.environ.get("MEDIA_ORGANIZE_PROGRESS")
+    os.environ.pop("MEDIA_ORGANIZE_PROGRESS", None)
+    try:
+        lib = f"{w}/oplib"
+        for name, dto in (("P1.jpg", "2020:01:01 10:00:00"), ("P2.jpg", "2020:01:02 10:00:00"),
+                          ("P3.jpg", "2020:01:03 10:00:00")):
+            jpg(f"{lib}/{name}")
+            exif(f"{lib}/{name}", f"-DateTimeOriginal={dto}")
+        dest, out = f"{w}/opdest", f"{w}/oplan"
+        ps = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", dest, "--out", out,
+                 "--tz", TZ, "--min-age", "0", "--cache", ""])
+        plan_s = json.load(open(f"{out}/plan.json"))
+        summary_s = open(f"{out}/summary.txt").read()
+        os.environ["MEDIA_ORGANIZE_PROGRESS"] = "1"
+        pf = sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", dest, "--out", out,
+                 "--tz", TZ, "--min-age", "0", "--cache", ""])
+        plan_f = json.load(open(f"{out}/plan.json"))
+        summary_f = open(f"{out}/summary.txt").read()
+        os.environ.pop("MEDIA_ORGANIZE_PROGRESS", None)
+        plan_s.pop("created", None)
+        plan_f.pop("created", None)
+        r["O-PROG scan stdout is byte-identical with progress on"] = pf.stdout == ps.stdout
+        r["O-PROG scan plan.json is identical with progress on"] = plan_s == plan_f
+        r["O-PROG scan summary.txt is identical with progress on"] = summary_s == summary_f
+        phases = ["1/6 walk", "2/6 exiftool", "3/6 units", "4/6 dates", "5/6 names", "6/6 write"]
+        r["O-PROG scan reports every phase on stderr"] = all(p in pf.stderr for p in phases)
+        r["O-PROG scan emits 0% and 100%"] = ("[scan 2/6 exiftool 0/3]" in pf.stderr
+                                              and "[scan 2/6 exiftool 3/3]" in pf.stderr
+                                              and "[scan 4/6 dates 0/3]" in pf.stderr
+                                              and "[scan 4/6 dates 3/3]" in pf.stderr)
+        r["O-PROG small silent scan emits no progress lines"] = not any(
+            ln.startswith("[scan ") for ln in ps.stderr.splitlines())
+        prog_lines = [ln for ln in pf.stderr.splitlines() if ln.startswith("[")]
+        r["O-PROG progress lines carry no file names"] = (
+            bool(prog_lines) and not any(".jpg" in ln or "oplib" in ln for ln in prog_lines))
+        # apply: dry-run forced vs silent (same loop, same GB math, as --apply)
+        pa_s = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json", "--mode", "copy"])
+        os.environ["MEDIA_ORGANIZE_PROGRESS"] = "1"
+        pa_f = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json", "--mode", "copy"])
+        os.environ.pop("MEDIA_ORGANIZE_PROGRESS", None)
+        r["O-PROG apply stdout is byte-identical with progress on"] = pa_f.stdout == pa_s.stdout
+        r["O-PROG apply reports preflight + copy with GB on stderr"] = (
+            "[apply 1/2 preflight 0/3]" in pa_f.stderr and "[apply 1/2 preflight 3/3]" in pa_f.stderr
+            and "[apply 2/2 copy 0/3]" in pa_f.stderr and "[apply 2/2 copy 3/3]" in pa_f.stderr
+            and "GB" in pa_f.stderr)
+        r["O-PROG small silent apply emits no progress lines"] = not any(
+            ln.startswith("[apply ") for ln in pa_s.stderr.splitlines())
+        # undo: real apply first, then --dry-run forced vs silent (journal untouched)
+        sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+            "--mode", "copy", "--apply"])
+        pu_s = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{out}/journal.jsonl", "--dry-run"])
+        os.environ["MEDIA_ORGANIZE_PROGRESS"] = "1"
+        pu_f = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{out}/journal.jsonl", "--dry-run"])
+        os.environ.pop("MEDIA_ORGANIZE_PROGRESS", None)
+        r["O-PROG undo stdout is byte-identical with progress on"] = pu_f.stdout == pu_s.stdout
+        r["O-PROG undo reports 1/1 with 0% and 100%"] = (
+            "[undo 1/1 0/3]" in pu_f.stderr and "[undo 1/1 3/3]" in pu_f.stderr)
+        r["O-PROG small silent undo emits no progress lines"] = not any(
+            ln.startswith("[undo ") for ln in pu_s.stderr.splitlines())
+        # recover_dates: one dated + one undated file -> review row; --no-ocr
+        rlib = f"{w}/oprlib"
+        jpg(f"{rlib}/dated.jpg")
+        exif(f"{rlib}/dated.jpg", "-DateTimeOriginal=2021:05:05 05:05:05")
+        jpg(f"{rlib}/mystery.jpg")
+        rout = f"{w}/roplan"
+        sh([sys.executable, "-I", f"{SCRIPTS}/scan.py", rlib, "--dest", f"{w}/ropdest",
+            "--out", rout, "--tz", TZ, "--min-age", "0", "--cache", ""])
+        pr_s = sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", rout,
+                   "--tz", TZ, "--no-ocr"])
+        rec_s = open(f"{rout}/recovery.csv").read()
+        os.environ["MEDIA_ORGANIZE_PROGRESS"] = "1"
+        pr_f = sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", rout,
+                   "--tz", TZ, "--no-ocr"])
+        os.environ.pop("MEDIA_ORGANIZE_PROGRESS", None)
+        rec_f = open(f"{rout}/recovery.csv").read()
+        r["O-PROG recover stdout is byte-identical with progress on"] = pr_f.stdout == pr_s.stdout
+        r["O-PROG recover recovery.csv is identical with progress on"] = rec_s == rec_f
+        r["O-PROG recover reports match 0% and 100%"] = (
+            "[recover 2/4 match 0/1]" in pr_f.stderr and "[recover 2/4 match 1/1]" in pr_f.stderr)
+        r["O-PROG small silent recover emits no progress lines"] = not any(
+            ln.startswith("[recover ") for ln in pr_s.stderr.splitlines())
+    finally:
+        if prev is None:
+            os.environ.pop("MEDIA_ORGANIZE_PROGRESS", None)
+        else:
+            os.environ["MEDIA_ORGANIZE_PROGRESS"] = prev
+    return r
+
+
 def nsfw_tests(w):
     """O03: the `.nsfw` marker (media-sensitive) survives organising; `_sensivel/` handling."""
     r = {}
@@ -2716,6 +2814,7 @@ def main():
     loops.update(takeout_parts_tests(w))
     loops.update(o17_takeout_n_tests(w))
     loops.update(x03_tests(w))
+    loops.update(oprogress_tests(w))
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
