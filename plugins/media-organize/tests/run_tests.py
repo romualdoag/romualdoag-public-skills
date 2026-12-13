@@ -415,11 +415,13 @@ def xres_tests(w):
         pf.pop("created", None)
         pr.pop("created", None)
         r["X-RESUME plan.json identical after resume"] = pf == pr
-        norm = lambda s, d: s.replace(d, "<OUT>").replace(
-            "~" + d[len(os.path.expanduser("~")):] if d.startswith(os.path.expanduser("~") + os.sep)
-            else "\0", "<OUT>")
-        r["X-RESUME stdout identical after resume"] = \
-            norm(p_full.stdout, f"{w}/xrfull") == norm(p_res.stdout, f"{w}/xrres")
+        # stdout carries the out dir (os.sep-dependent: '/' vs '\'), so compare
+        # the summary prefix and only assert the trailer line exists in both.
+        full_sum = p_full.stdout.split("\nplan written to")[0]
+        res_sum = p_res.stdout.split("\nplan written to")[0]
+        r["X-RESUME stdout identical after resume"] = (
+            full_sum == res_sum
+            and "\nplan written to" in p_full.stdout and "\nplan written to" in p_res.stdout)
         compact = [json.loads(ln) for ln in
                    open(f"{w}/xrres/units.jsonl", encoding="utf-8").read().splitlines() if ln.strip()]
         r["X-RESUME journal compacted at the end (header + 6, no dupes)"] = (
