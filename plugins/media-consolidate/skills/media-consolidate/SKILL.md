@@ -2,7 +2,7 @@
 name: media-consolidate
 description: Consolidate several photo/video dumps (Google Takeout, Apple Photos exports, old backups, phone dumps) into one deduplicated, correctly dated library by running the sibling skills in a fixed order with a user checkpoint before every stage. Use when the user wants to merge or consolidate libraries. Plan, dry-run token, apply, full reverse undo; never deletes.
 license: MIT
-compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; Windows via WSL.
+compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; Windows via WSL (native Windows runs the python flow too; the combined doctor needs bash and otherwise records the skill with a note - see `tests/test_win_native.py`).
 metadata:
   author: romualdoag
   version: "0.1.0"
@@ -59,9 +59,11 @@ do not re-ask). Per-stage details: [references/stages.md](references/stages.md).
    Refuse `*.photoslibrary` with the export instructions.
 2. **Destination**: new folder or an existing library (existing becomes a
    dedup `--reference`; it never loses a file). Same disk as the work area?
-3. **State folder + work area** (default `<dest disk>/media-work/`), and work
+3. **State folder + work area** (default `STATE/work/`), and work
    mode (in-place default; copy if the folders are the only copy).
-4. **Time zone** for UTC sources (default the computer's).
+   Zip/tgz sources require `--work-mode copy` (init refuses them in
+   in-place mode, exit 2).
+4. **Time zone** for UTC sources (default `America/Sao_Paulo`).
 5. **Extra reference folders** (curated libraries that must never lose a file).
 6. **Backup**: is there another copy of the sources? (Asked once.)
 7. **Stages**: all (default) or which to skip (organize cannot be skipped;
@@ -71,17 +73,17 @@ do not re-ask). Per-stage details: [references/stages.md](references/stages.md).
 9. Then per stage, in order:
 
 ```bash
-consolidate.py init --state STATE --source PATH[=LABEL] ... --dest DEST --tz TZ \
+consolidate.py init --state STATE --source PATH[=LABEL] ... --dest DEST [--tz TZ] \
   [--work DIR] [--work-mode copy|in-place] [--reference DIR ...] \
   [--min-age MIN] [--skip STAGE ...] [--skills-dir DIR ...]
-consolidate.py doctor --state STATE [--json]   # merge sibling doctors, ask once
+consolidate.py doctor --state STATE [--json] [--install --yes [--all]]   # merge sibling doctors, ask once
 consolidate.py status --state STATE            # stages, next action
 consolidate.py next --state STATE
-consolidate.py scan --state STATE STAGE [stage options]
+consolidate.py scan --state STATE STAGE [stage options] [--quiet]
 # show the sibling report (report.html / review.csv); ask the stage questions
-consolidate.py dry-run --state STATE STAGE [stage options]  # prints CONFIRM TOKEN
+consolidate.py dry-run --state STATE STAGE [stage options] [--quiet]  # prints CONFIRM TOKEN
 # ASK "Apply now?" - only an explicit yes counts
-consolidate.py apply --state STATE STAGE --confirm TOKEN
+consolidate.py apply --state STATE STAGE --confirm TOKEN [--quiet]
 consolidate.py report --state STATE            # final counts, journals, cleanup hints
 ```
 
@@ -100,15 +102,17 @@ defaults (replace, AAC, keep interlaced, warn on low quality)?
 ## Reference
 
 ```bash
-consolidate.py skip --state STATE STAGE --reason TEXT
-consolidate.py rescan --state STATE STAGE
-consolidate.py undo --state STATE --to STAGE [--dry-run | --confirm TOKEN]
+consolidate.py skip --state STATE STAGE --reason TEXT   # organize cannot be skipped
+consolidate.py rescan --state STATE STAGE [stage options] [--quiet]
+consolidate.py undo --state STATE --to STAGE [--dry-run | --confirm TOKEN] [--quiet]
 consolidate.py report --state STATE [--shareable]
 consolidate.py status --state STATE [--json] [--shareable]  # shareable: counts only
 bash scripts/check_prereqs.sh --json   # this skill needs python3 only
 ```
 
-Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibling partial refusal,
+`--quiet` silences stderr progress (children inherit `MEDIA_QUIET`); tokens and
+dry-run text are unaffected. Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibling partial refusal,
 4 missing/incompatible sibling, 5 stale, 6 token mismatch / missing approval,
-7 not enough space, 8 locked. The plugin-layout discovery (Claude Code
+7 not enough space, 8 locked, 130 interrupted (Ctrl+C: journals flushed,
+re-run the same command to resume). The plugin-layout discovery (Claude Code
 marketplace cache) is UNVERIFIED - `--skills-dir` is the documented fallback.

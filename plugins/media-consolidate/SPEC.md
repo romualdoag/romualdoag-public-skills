@@ -1,7 +1,8 @@
-# media-consolidate - specification (P01)
+# media-consolidate - specification (P01, implemented in P02)
 
-Status: spec only (card P01). No code, no plugin registration yet (`plugin.json`, marketplace and
-README rows come with P02). Language of this file: English. The user talks to the agent in pt-BR.
+Status: implemented (P02 done; code + plugin registration exist). This file is the
+authoritative contract; `skills/media-consolidate/references/stages.md` is the short
+operator version. Language of this file: English. The user talks to the agent in pt-BR.
 
 ## 0. Purpose and non-goals
 
@@ -29,8 +30,8 @@ verify a copy, zip extraction with path guards, free-space query, cloud-placehol
 0 intake  ->  1 repair (diagnose)  ->  2 dedup  ->  3 organize  ->  4 sensitive  ->  5 convert
 ```
 Order comes from `plan/PIPELINE-takeout-apple.md` and the dedup/organize SKILL.md files.
-`media-convert` SKILL.md still says `repair -> organize -> dedup -> ...`: that line is wrong and is
-fixed in P02 (file listed in the P02 card).
+(`media-convert` SKILL.md once said `repair -> organize -> dedup -> ...`: that line was wrong
+and was fixed in P02.)
 
 | # | Stage | Sibling scripts | Input roots | Mutates | Why here |
 |---|---|---|---|---|---|
@@ -47,21 +48,29 @@ fixed in P02 (file listed in the P02 card).
 into ONE folder `WORK/<label>/` (a photo's `.json` is often in another part). Folders are copied
 file by file (`copy2`, write to `<name>.consolidate-part`, fsync, SHA-256 compare with the source,
 atomic rename). Skipped and counted: cloud placeholders, files younger than `--min-age`, anything
-inside `*.photoslibrary` (the whole source is refused - section 7.3). Output: `plans/00-intake/manifest.jsonl`
-(source path, work path, size, mtime, sha256) + `summary.txt`. Never writes into a source.
+inside `*.photoslibrary` (the whole source is refused - section 7.3). Scan output:
+`plans/00-intake/plan.json`, `intake.jsonl` (progress journal: skips first, then one line
+per listed item with flush + fsync; a re-run after interruption reuses it, section 3.4),
+`summary.txt`. Apply output: `plans/00-intake/manifest.jsonl`
+(source path, work path, size, mtime, sha256). Never writes into a source.
+Zip/tgz sources require `--work-mode copy` (init refuses them in in-place mode, exit 2).
 
 **Stage 1 repair (diagnose only).** `diagnose.py` takes ONE file and has no plan/journal/undo, so the
 orchestrator loops over every media file in `WORK/` and stores one line per file in
-`plans/01-repair/diagnose.jsonl` (`work path, size, mtime, verdict, findings` from `--json`). Resumable:
-a line whose `(size, mtime)` still matches is not re-run. Default flags: none (first 10 min decoded);
-`--full` if the user chooses thorough mode (correctness rule: offered, not hidden). Output:
+`plans/01-repair/diagnose.jsonl` (`work path, size, mtime, verdict, findings` from `--json`).
+The orchestrator always passes `--json --full` (decided P-U2: the whole video is decoded;
+correctness first). Resumable:
+a line whose `(size, mtime)` still matches is not re-run (transient `ERROR` lines are always
+re-diagnosed). Output:
 `plans/01-repair/summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files, local only).
 `repair-list.csv` has a header with at least a `path` column holding absolute `WORK/` paths
-(one row per non-OK file, e.g. `path,verdict,findings`); it can be passed DIRECTLY as
-`--exclude-list FILE` to the organize, sensitive and convert scans (the list reader accepts
+(one row per non-OK file, e.g. `path,verdict,findings`); it can be passed as
+`--exclude-list FILE` to the organize scan (the list reader accepts
 a CSV with a `path` column, matching NFC + case-insensitively), so repair-first files are
-held out of every later plan until fixed. (media-dedup lives on `wip/media-dedup` and does
-not accept the list yet - tracked on its merge card.)
+held out of the organize plan until fixed. Sensitive and convert scans have no `--exclude-list`
+flag, and consolidate's passthrough allowlist does not forward it (gap G6, below): until that
+lands, broken files are still reported in `repair-list.csv` and the final report, and convert
+re-derives them itself (R1 `repair-first`, full decode) - nothing is silently converted.
 Fixing is NOT automated: the agent offers the media-repair playbooks file by file (the repair
 skill writes `*_fixed.*` copies; `replace_original.py` only on explicit request, with backup).
 How the result feeds later stages - honest statement of today's code:
@@ -70,17 +79,20 @@ How the result feeds later stages - honest statement of today's code:
   file still group (harmless: both are equally broken). No exclude flag exists, none is needed;
 - organize: renames broken files like any other; the list stays in `consolidate.json` so the final
   report can say "N files are known broken, see repair-list.csv".
-- Gap closed by G5 (#65, not P02): organize, sensitive and convert all accept `--exclude-list`
-  (a listed file holds back its whole capture unit); if the user wants broken files kept out of
-  `DEST`, the agent passes `plans/01-repair/repair-list.csv` straight through - it moves nothing
-  by itself, it tells the user to repair first or accept.
+- Gap closed by G5 (#65, not P02): organize accepts `--exclude-list`
+  (a listed file holds back its whole capture unit); sensitive and convert scans have no such
+  flag. Consolidate itself does not forward `--exclude-list` in passthrough (gap G6): if the
+  user wants broken files kept out of `DEST`, the agent records the decision and re-scans
+  organize with the list once G6 lands - it moves nothing by itself, it tells the user to
+  repair first or accept.
 
 **Stage 2 dedup.** `scan.py WORK/<label>... --out plans/02-dedup [--reference R...] --min-age M`.
 Outputs `plan.json` (schema 2 + manifest), `report.html`, `report.csv`, `summary.txt`. Apply with the same
 `--reference` list; losers go to `WORK/<label>/_duplicados/<rel>` with sidecars + Live partner.
-Feeds organize: (a) organize and sensitive scans skip `_duplicados/` already; (b) `recover_dates.py
---search` gets the quarantine folders today (`WORK/<label>/_duplicados`), and `plans/02-dedup/plan.json`
-once O01 lands (detected by capability, section 5.3).
+Feeds organize: (a) organize and sensitive scans skip `_duplicados/` already; (b) running
+`recover_dates.py --search` over the quarantine folders (`WORK/<label>/_duplicados`) is a manual
+agent step (consolidate never passes `--search` today); feeding `plans/02-dedup/plan.json` to
+`--search` once O01 lands is planned, not implemented (no capability probe for it).
 
 **Stage 3 organize.** `scan.py WORK/<label>... --dest DEST --out plans/03-organize --tz TZ --min-age M`
 (+ `--accept-date-only`, `--layout year`, `--overrides` from the review loop). `recover_dates.py` for the
@@ -97,13 +109,14 @@ dry-run and adds `--apply` only with a token.**
 `_sensivel` and never analyses Live Photo units or HEIC/HEIF (S09, user rule) - they are listed as
 excluded; the orchestrator shows the count, never offers to analyse them. Apply with
 `--disposition rename|move|quarantine --tiers ... [--dest DEST] [--reference ...]`. Feeds later stages:
-`.nsfw` names are preserved by any later organize pass; `_sensivel/` is skipped by organize and must be
-skipped by convert (see gap G2).
+`.nsfw` names are preserved by any later organize pass; `_sensivel/` is skipped by organize
+and by convert (gap G2, closed on the convert lane).
 
 **Stage 5 convert.** `scan.py <roots> --out plans/05-convert --min-age 10m [--reference R...]` where
-`<roots>` is the explicit list of `DEST/YYYY/` folders (and `DEST/_revisar/` only if the user agrees).
-The orchestrator NEVER passes `DEST/_sensivel/`, `_duplicados`, `media-convert-backup`, `_quarentena`
-because convert has no skip list today (gap G2). Convert itself never touches N1-N8 (Live motion N4,
+`<roots>` is the explicit list of `DEST/YYYY/` folders (plus `DEST/_revisar/` only with
+`--include-revisar` at scan time). The sibling itself skips `_sensivel/`, `_duplicados/` and
+`media-convert-backup/` (gap G2, closed on the convert lane); top-level `_quarentena/` is never
+passed because the roots are explicit. Convert itself never touches N1-N8 (Live motion N4,
 N4b from C07, Dolby Vision, spatial, >61 fps, Apple-paired). Apply defaults = DECISIONS D-convert
 (`replace`, `aac`, `keep` interlace, quality warn).
 
@@ -121,7 +134,7 @@ N4b from C07, Dolby Vision, spatial, >61 fps, Apple-paired). Apply defaults = DE
 ### 1.3 Skipping stages
 | Stage | Skippable? | Rule |
 |---|---|---|
-| intake | only with `--work-mode in-place` (open decision P-U1) | then `WORK` = the user's own disposable copy and the user confirms it is not the only copy |
+| intake | only with `--work-mode in-place` (decided P-U1: in-place is the default; archives still require copy mode) | then `WORK` = the user's own disposable copy and the user confirms it is not the only copy |
 | repair | yes | recorded `skipped (user)`; final report says "not diagnosed" |
 | dedup | yes (warn) | warn: duplicates will get `_0001` names; no date evidence from copies |
 | organize | **no** | it creates `DEST`; without it there is nothing to consolidate |
@@ -244,7 +257,7 @@ Decisions store the choice (e.g. `disposition: rename`), never quotes of user te
   simulates Ctrl+C, for the resume tests in section 9.5).
 
 ### 3.5 Re-run a stage
-`consolidate.py rescan STAGE`: allowed while STAGE is not applied (replaces plan, invalidates token).
+`consolidate.py rescan STAGE [stage options] [--quiet]`: allowed while STAGE is not applied (replaces plan, invalidates token).
 If STAGE is applied, re-running means undoing it first, which requires undoing every later applied
 stage first (section 4). Rescanning stage N marks every later stage that was only scanned as `stale`.
 
@@ -270,7 +283,7 @@ reports a refused unit** (later stages are already undone, earlier ones untouche
 ### 4.2 What cannot be undone, and the guards
 - `media-sensitive --purge-quarantine`: permanent delete. The orchestrator has no purge command,
   never passes `--purge-quarantine`, `--yes` or `--confirm` to sensitive `apply.py`, and the adapter
-  rejects those flags in any passthrough. If the user wants a purge, the agent tells them to use the
+  rejects the section 8.1 denylist in any passthrough. If the user wants a purge, the agent tells them to use the
   media-sensitive skill directly (its double confirmation applies). After a purge, sensitive undo
   reports the lost units; consolidate shows that and stops.
 - User emptying `_duplicados/` or `media-convert-backup/`, or deleting `WORK/`: consolidate never does it;
@@ -315,7 +328,7 @@ Read `metadata.version` from each SKILL.md; read the plan after scan and check t
 |---|---|---|---|
 | media-repair | 0.1.0 | none (`diagnose.py --json` object per file) | `--json` |
 | media-dedup | 0.1.0 | `schema == 2` and `manifest`, `groups` present | apply `--reference`, `--quarantine` |
-| media-organize | 0.1.0 | `schema == 1` and `tool == "media-organize"` | `--min-age`, `--include-sensitive`, `.nsfw` (O03); `search-plan` cap when O01 lands |
+| media-organize | 0.1.0 | `schema == 1` and `tool == "media-organize"` | `--min-age`, `--include-sensitive`, `.nsfw` (O03) |
 | media-sensitive | 0.2.0 | `tool == "media-sensitive"` and `schema == 1` | S09 exclusion (`exclusion.py` present) |
 | media-convert | 0.1.0 | `version == 1` and `tool_versions` present | N4b (C07) - detected by version bump in P02 |
 A plan whose schema is unknown or newer -> refuse "update media-consolidate". An older sibling than
@@ -373,7 +386,7 @@ fails before copying anything.
 7.4 **Live sync (`--min-age`).** One value (default 10 min) passed to every sibling (adapter units,
 section 5.4) and used by intake. Intake skips young files and cloud placeholders and counts them; if
 the count is > 0 the agent ASKS: wait and re-run intake (default) or continue without them. A later
-`intake --refresh` adds new files only, and marks every later scanned/applied stage as needing a
+`rescan intake` adds new files only (the `intake.jsonl` journal is reused), and marks every later scanned/applied stage as needing a
 re-scan (applied stages: the new files are processed by re-running dedup -> organize on `WORK`, which
 then holds only the new files; the existing `DEST` is a reference).
 
@@ -400,34 +413,42 @@ reads the counts from it and does not echo those lines.
 
 ### 8.1 `scripts/consolidate.py`
 ```
-consolidate.py init     --state STATE --source PATH[=LABEL] ... --dest DEST --tz TZ
+consolidate.py init     --state STATE --source PATH[=LABEL] ... --dest DEST [--tz TZ]
                         [--work DIR] [--work-mode copy|in-place] [--reference DIR ...]
                         [--min-age MIN] [--skip STAGE ...] [--skills-dir DIR ...]
 consolidate.py doctor   --state STATE [--json] [--install --yes [--all]]
 consolidate.py status   --state STATE [--json] [--shareable]
 consolidate.py next     --state STATE                       # prints the next step for the agent
-consolidate.py scan     --state STATE STAGE [stage options]   # intake = copy plan; repair = diagnose loop
-consolidate.py dry-run  --state STATE STAGE                    # prints CONFIRM TOKEN
-consolidate.py apply    --state STATE STAGE --confirm TOKEN
+consolidate.py scan     --state STATE STAGE [stage options] [--quiet]   # intake = copy plan; repair = diagnose loop
+consolidate.py dry-run  --state STATE STAGE [stage options] [--quiet]   # prints CONFIRM TOKEN
+consolidate.py apply    --state STATE STAGE --confirm TOKEN [--quiet]
 consolidate.py skip     --state STATE STAGE --reason TEXT
-consolidate.py rescan   --state STATE STAGE
-consolidate.py undo     --state STATE --to STAGE [--dry-run | --confirm TOKEN]
+consolidate.py rescan   --state STATE STAGE [stage options] [--quiet]
+consolidate.py undo     --state STATE --to STAGE [--dry-run | --confirm TOKEN] [--quiet]
 consolidate.py report   --state STATE [--shareable]
 ```
-Stage options forwarded through an allowlist only (dedup `--exact-only --workers --cache`; organize
-`--accept-date-only --overrides --include-sensitive --layout`; sensitive `--disposition --tiers
---no-second-opinion`; convert `--profile --output --ac3 --deinterlace --recompress`). Denylisted
-everywhere: `--purge-quarantine`, `--yes`, `--confirm` (sensitive), `--no-backup`, `--force`.
-Exit codes: 0 ok, 2 usage, 3 sibling partial refusal, 4 missing/incompatible sibling, 5 stale,
-6 token mismatch / missing approval, 7 not enough space, 8 locked.
+`--quiet` silences stderr progress (children inherit `MEDIA_QUIET`); tokens and dry-run text
+are unaffected. Zip/tgz sources require `--work-mode copy` (init refuses them in-place, exit 2).
+Stage options forwarded through an allowlist only (dedup `--exact-only --workers --cache
+--no-thumbs`; organize `--accept-date-only --overrides --include-sensitive --layout
+--video-local`; sensitive `--disposition --tiers --no-second-opinion --mock`; convert `--profile
+--output --ac3 --deinterlace --recompress --preset --crf --min-saving --include-revisar`;
+sensitive `--disposition/--tiers` and convert `--output` apply at apply time, the rest at
+scan time). Denylisted
+everywhere: `--purge-quarantine`, `--purge`, `--yes`, `--confirm`, `--no-backup`, `--force`,
+`--delete`.
+Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibling partial refusal, 4 missing/incompatible
+sibling, 5 stale, 6 token mismatch / missing approval, 7 not enough space, 8 locked,
+130 interrupted (Ctrl+C: journals flushed, re-run the same command to resume).
 Python 3.9+ stdlib only; no network; no media logic.
 
 ### 8.2 SKILL.md workflow (what the agent asks, in order, one question at a time, pt-BR)
 1. **Sources**: which folders / Takeout zips / Apple exports; label each. Refuse `*.photoslibrary`
    with export instructions.
 2. **Destination**: new folder or existing library (existing -> reference). Same disk as the work area?
-3. **Work area + state folder** (default `<dest disk>/media-work/`), and work mode (copy default).
-4. **Time zone** for UTC sources (default the computer's).
+3. **Work area + state folder** (default `STATE/work/`), and work mode (in-place default;
+   archives require `--work-mode copy`).
+4. **Time zone** for UTC sources (default `America/Sao_Paulo`).
 5. **Extra reference folders** (curated libraries that must never lose a file).
 6. **Backup**: is there another copy of the sources? (Sources are untouched, but asked once.)
 7. **Stages**: all (default) or which to skip (section 1.3).
@@ -480,11 +501,20 @@ Checks:
 10. Privacy: `status --shareable` and `report --shareable` contain no fixture filename or folder name.
 11. Denylist: `--purge-quarantine` / `--no-backup` passthrough -> exit 2.
 12. Free space: fake `statvfs` below estimate -> exit 7 before any change.
+13. Stub wiring: with the real media-dedup absent, a stub sibling proves the adapter end to end
+    (scan/apply/undo wiring, T13; skipped when the real dedup is present, T1 covers it).
+14. Photos library: a source inside `*.photoslibrary` is refused at init with the export
+    instructions (exit 2, T14).
+15. In-place default (P-U1): with no `--work-mode`, intake is recorded skipped and the stages work
+    on the given folders (T15).
+16. Progress streaming (X-PROG #130): sibling stderr streams live with a `[stage]` prefix, stdout
+    stays byte-identical with and without `--quiet`, the log keeps only the summary line (T16).
 
 ## 10. Cards
 
-**P02 - implementation** - tier M - deps: P01, D06 (media-dedup merged to main), C07 (N4b) merged;
-optional O01 (`--search plan.json`; fallback = quarantine folders) - status: todo
+**P02 - implementation** - tier M - deps: P01, D06 (media-dedup merged to main; C07 (N4b) merged);
+optional O01 (`--search plan.json`; fallback = quarantine folders) - status: done (implemented;
+this audit keeps the contract in sync with the code)
 files: `plugins/media-consolidate/skills/media-consolidate/SKILL.md`,
 `plugins/media-consolidate/skills/media-consolidate/scripts/consolidate.py`,
 `plugins/media-consolidate/skills/media-consolidate/scripts/medialib.py` (shared copy),
@@ -493,7 +523,8 @@ files: `plugins/media-consolidate/skills/media-consolidate/SKILL.md`,
 `plugins/media-consolidate/README.md` (pt-BR), `plugins/media-consolidate/DEVLOG.md`,
 `plugins/media-consolidate/LICENSE`, `shared/targets.json`, `.claude-plugin/marketplace.json`, `README.md`,
 `plugins/media-convert/skills/media-convert/SKILL.md` (pipeline order line only).
-DoD: `python3 -I plugins/media-consolidate/tests/run_tests.py` exits 0 with all 12 checks of section 9;
+DoD: `python3 -I plugins/media-consolidate/tests/run_tests.py` exits 0 with all 16 checks of
+section 9 (20 test methods; item 5 covers T5/T5c-f);
 `python3 -I tests/check_repo.py` passes; `claude plugin validate plugins/media-consolidate` and
 `claude plugin validate .` pass; `grep -nE "os.remove|rmtree|unlink" consolidate.py` only hits the
 lock/temp helpers; `grep -n "shell=True" consolidate.py` empty; `./install.sh --agent claude --dry-run`
@@ -512,23 +543,29 @@ resumes correctly; invariant I2 counted (Live units whose motion part was planne
 
 ### Gaps found while specifying (sibling cards for the architect to file; not P02 scope)
 - G1 organize `plan.json` has no `schema` key -> add `"schema": 1, "tool": "media-organize"` (closed by #61: scan writes both; apply refuses a missing key or an unknown schema).
-- G2 convert scan has no folder skip list -> skip `_sensivel/`, `_duplicados/`, `_revisar/`,
-  `_quarentena/`, `media-convert-backup/` (today consolidate avoids it by passing explicit roots);
-  sensitive scan should also skip `media-convert-backup/`.
+- G2 convert skip list (closed on the convert lane: the sibling itself skips `_sensivel/`,
+  `_duplicados/`, `media-convert-backup/`; `_revisar/` stays explicit via `--include-revisar`,
+  `_quarentena/` is never passed because consolidate uses explicit roots). Sensitive scan still
+  does not skip `media-convert-backup/` (harmless today: the backup lives next to `DEST`, which
+  sensitive does not scan).
 - G3 organize `apply.py` applied by default (no `--apply`): aligned with the other siblings
   (dry-run default, fixed by #63) - consolidate calls the bare command for dry-run, `+ --apply` with a token.
 - G4 Live motion without ContentIdentifier that organize does not pair (invariant I2 risk).
-- G5 no sibling accepts an exclude list for `repair-first` files (only needed if the user wants it).
+- G5 exclude list for `repair-first` files (partially closed by #65: organize accepts
+  `--exclude-list`; sensitive and convert do not - only needed if the user wants broken files held out).
+- G6 consolidate passthrough has no `--exclude-list`: organize accepts it, but `consolidate.py
+  scan/dry-run/rescan STAGE --exclude-list FILE` is refused (exit 2, allowlist gap); sensitive and
+  convert scans have no such flag at all.
 
-## 11. Open user decisions (ask in pt-BR; nothing below is decided yet)
-- **P-U1 Area de trabalho:** "Para nao mexer nas pastas originais, copio tudo para uma area de trabalho
+## 11. Open user decisions (asked in pt-BR; all four decided - see `plan/DECISIONS.md`)
+- **P-U1 Area de trabalho (decided: in-place default):** "Para nao mexer nas pastas originais, copio tudo para uma area de trabalho
   antes de comecar (precisa de espaco igual ao tamanho das fontes). Prefere (a) copiar sempre
   (recomendado) ou (b) usar direto as pastas que voce me der, porque elas ja sao uma copia?"
-- **P-U2 Diagnostico de arquivos quebrados:** "Para achar arquivos corrompidos, decodifico os primeiros
+- **P-U2 Diagnostico de arquivos quebrados (decided: whole video):** "Para achar arquivos corrompidos, decodifico os primeiros
   10 minutos de cada video (rapido) ou o video inteiro (mais lento, mais seguro)? Padrao sugerido:
   inteiro, ja que correcao vale mais que velocidade."
-- **P-U3 Etapa sensivel no fluxo padrao:** "A etapa de conteudo sensivel precisa baixar dois modelos
+- **P-U3 Etapa sensivel no fluxo padrao (decided: in the default flow, asks before installs):** "A etapa de conteudo sensivel precisa baixar dois modelos
   (um com licenca AGPL). Ela entra no fluxo padrao (pergunto antes de baixar) ou fica desligada e voce
   liga quando quiser?"
-- **P-U4 `_revisar/` na conversao:** "Videos sem data confiavel ficam em `_revisar/`. Devo converte-los
-  tambem, ou so depois que voce aprovar as datas?" (suggested: only after dates are approved)
+- **P-U4 `_revisar/` na conversao (decided: convert skips `_revisar/` until dates are approved):** "Videos sem data confiavel ficam em `_revisar/`. Devo converte-los
+  tambem, ou so depois que voce aprovar as datas?" (suggested: only after dates are approved).

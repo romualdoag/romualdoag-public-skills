@@ -13,15 +13,17 @@ Usage:
   consolidate.py doctor   --state STATE [--json] [--install --yes [--all]]
   consolidate.py status   --state STATE [--json] [--shareable]
   consolidate.py next     --state STATE
-  consolidate.py scan     --state STATE STAGE [stage options ...]
-  consolidate.py dry-run  --state STATE STAGE [stage options ...]
-  consolidate.py apply    --state STATE STAGE --confirm TOKEN
+  consolidate.py scan     --state STATE STAGE [stage options ...] [--quiet]
+  consolidate.py dry-run  --state STATE STAGE [stage options ...] [--quiet]
+  consolidate.py apply    --state STATE STAGE --confirm TOKEN [--quiet]
   consolidate.py skip     --state STATE STAGE --reason TEXT
-  consolidate.py rescan   --state STATE STAGE
-  consolidate.py undo     --state STATE --to STAGE [--dry-run | --confirm TOKEN]
+  consolidate.py rescan   --state STATE STAGE [stage options ...] [--quiet]
+  consolidate.py undo     --state STATE --to STAGE [--dry-run | --confirm TOKEN] [--quiet]
   consolidate.py report   --state STATE [--shareable]
 
 Stages: intake -> repair -> dedup -> organize -> sensitive -> convert.
+`--quiet` silences stderr progress (children inherit MEDIA_QUIET); tokens and
+dry-run text are unaffected. Zip/tgz sources require `--work-mode copy`.
 Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibling partial refusal,
 4 missing/incompatible sibling, 5 stale, 6 token mismatch / missing approval,
 7 not enough space, 8 locked, 130 interrupted (Ctrl+C: journals flushed,

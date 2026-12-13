@@ -6,16 +6,18 @@ where noted.
 
 ## 0 intake (consolidate itself)
 
-Inputs: folders and/or Takeout `.zip`/`.tgz` parts. In **copy mode** every
+Inputs: folders and/or Takeout `.zip`/`.tgz` parts. Zip/tgz sources require
+`--work-mode copy` (init refuses them in in-place mode). In **copy mode** every
 Takeout part is extracted into ONE folder `WORK/<label>/` (a photo's `.json`
 is often in another part); folders are copied file by file (`copy2` to
 `<name>.consolidate-part`, fsync, SHA-256 compare, atomic rename). Skipped and
 counted: cloud placeholders, files younger than `--min-age`, anything inside
 `*.photoslibrary` (the whole source is refused). Zip-slip/tar-slip members
-are refused. Output: `plans/00-intake/plan.json`, `summary.txt`, and after
-apply `manifest.jsonl` (source, work path, size, mtime, sha256). Never writes
-into a source. In **in-place mode** (P-U1 default) intake is recorded skipped
-and the stages work directly on the given folders.
+are refused. Scan output: `plans/00-intake/plan.json`, `intake.jsonl`
+(progress journal: a re-run after interruption reuses it, section 3.4),
+`summary.txt`; after apply, `manifest.jsonl` (source, work path, size, mtime,
+sha256). Never writes into a source. In **in-place mode** (P-U1 default) intake
+is recorded skipped and the stages work directly on the given folders.
 
 ## 1 repair (diagnose only, P-U2: whole-video decode)
 
@@ -92,3 +94,6 @@ dedup schema 2 + manifest/groups; organize schema 1 + tool media-organize;
 sensitive schema 1 + tool media-sensitive; convert version 1 + tool_versions.
 Capabilities are probed from script text / file presence (`--min-age`,
 `--include-sensitive`, `.nsfw`, S09 `exclusion.py`, N4b rule), never guessed.
+`scan`, `dry-run`, `rescan`, `apply` and `undo` accept `--quiet`: stderr
+progress is silenced (children inherit `MEDIA_QUIET`) while tokens and
+dry-run text are unaffected.
