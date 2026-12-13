@@ -23,8 +23,12 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   por linha) o scan pula esses arquivos - por exemplo, os que o media-repair marcou
   como `repair-first` (aparecem em `skipped` com o motivo).
 - Saídas em pasta separada: `plan.json`, `report.csv`, `report.html` (miniaturas **borradas**),
-  `summary.txt`, `review.csv`.
+  `summary.txt`, `review.csv`, `units.jsonl` (diário de checkpoint: repetir o scan retoma
+  de onde parou; `--no-resume` força tudo de novo; `--jobs N` paraleliza por unidade).
 - Nenhuma rede durante o scan; pesos baixados uma vez, com SHA-256 fixado, no cache do usuário.
+- Revisão em escala: `scripts/review_app.py` serve o `review.csv` no navegador local
+  (só 127.0.0.1) para rotular Sensível/Não sensível em lote. No Windows nativo
+  (sem Git Bash/WSL), siga o `QUICKSTART-WINDOWS.md`.
 
 ## Uso
 ```bash

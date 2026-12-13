@@ -3,7 +3,7 @@
 
 Usage:
   apply.py PLAN_DIR/plan.json --disposition rename|move|quarantine [--tiers sensitive[,review]]
-           [--only review.csv] [--dest DIR] [--reference DIR ...] [--journal FILE] [--apply]
+           [--only review.csv] [--dest DIR] [--reference DIR ...] [--journal FILE] [--apply|--dry-run]
   apply.py --purge-quarantine --journal FILE [--yes --confirm TOKEN]
 
 Dispositions (the agent ALWAYS asks the user first; rename is the pre-selected suggestion):
@@ -17,7 +17,7 @@ Selection: units of the plan whose tier is in --tiers (default: sensitive only),
 of --only (a review.csv edited by the user: rows whose last `decision` column is `sensitive`, or
 every row if the file has no decision column). `safe` units are never touched.
 
-Safety: dry run unless --apply; refuses the whole run if a selected file changed since the scan
+Safety: dry run unless --apply (explicit --dry-run is the same, mutually exclusive with --apply); refuses the whole run if a selected file changed since the scan
 (missing, size, mtime or SHA-256); refuses *.photoslibrary and --reference folders; never overwrites
 (a unit with a target collision is refused and listed, other units proceed); every move/rename is
 verified by SHA-256 and a failing unit is rolled back; journal.jsonl + mapping.csv are written next

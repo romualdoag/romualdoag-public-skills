@@ -39,7 +39,7 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
 
 ## Workflow
 1. **Doctor** - `bash scripts/check_prereqs.sh --json`. Show the user `install_required` /
-   `install_all` and ask before `--install --yes`. onnxruntime + numpy are pip packages: show the
+   `install_all` and ask before `--install --yes` (`--print-install` shows the plan first). onnxruntime + numpy are pip packages: show the
    venv recipe from the notes and ask. onnxruntime has wheels for Python 3.9-3.14 only (3.9:
    onnxruntime==1.19.2, 3.10: 1.23.2, 3.11-3.14: 1.32.0; none for 3.15+), so the doctor lists the
    other compatible interpreters and prints `<py> -m venv <cache>/media-sensitive/venv && <venv>/bin/pip
@@ -52,9 +52,10 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    Windows, no bash needed: stdlib only) shows sizes and licences (NudeNet is AGPL-3.0 /
    unclear upstream) and asks before downloading into the user cache, verifying SHA-256. Use
    `--yes` only after the user agreed; `--offline` never uses the network.
+   `--list` shows the manifest and cache state, `--verify` only checks the cache.
 3. **Scan** - `python3 scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
    `--sensitive-at`, `--review-at`, `--min-age`, `--no-second-opinion` (nothing can then be
-   `--sensitive`), `--no-blur`, `--cache FILE` (shared content cache; default under the user
+   `sensitive`), `--no-blur`, `--cache FILE` (shared content cache; default under the user
    cache dir - a second scan of an unchanged library re-hashes 0 files; a young file or a
    cloud placeholder holds back its WHOLE unit). This skill caches hashes only (file paths
    with sizes and SHA-256 - never exiftool rows, dates or GPS); `--cache ""` disables it,
@@ -67,17 +68,21 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    `walk:`, `exiftool: batch i/k`, per-unit `unidades: [i/N]` with ETA, and a 30 s
    heartbeat to **stderr only** (counters, never paths) - stdout and `plan.json`
    are identical in both modes. Outputs: `plan.json`, `report.csv`, `report.html`,
-   `summary.txt`, `review.csv`, `thumbs/` plus `units.jsonl` (checkpoint journal:
+   `summary.txt`, `review.csv`, `thumbs/`, `units.jsonl` (checkpoint journal:
    one line per scanned unit, append + fsync). Re-running the same command
    **resumes**: units whose files are untouched are reused without re-running
    the models (interrupting mid-run and resuming gives byte-identical
    `plan.json`/`report.csv`, for any `--jobs N`); a changed threshold
    reprocesses everything with a warning, `--no-resume` forces a full rescan.
+   Extra options: `--jobs N` (units in parallel, default CPUs, 1 = serial;
+   outputs byte-identical for any N), `--models-dir DIR`, `--even-points N`
+   (default 20), `--scene-threshold X` (default 0.3), `--tz ZONE` (default local).
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos). For labelling at scale use the local review UI (stdlib only,
    Windows native, 127.0.0.1 only, nothing leaves the machine):
-   `py -I scripts/review_app.py review.csv --out labels.csv`. It shows the original media
+   `py -I scripts/review_app.py review.csv --out labels.csv` (`--port N`,
+   `--no-browser` to print the URL instead of opening it). It shows the original media
    (image / `<video controls>`) one by one - buttons Sensível / Não sensível / Pular 10 /
    Pular 100 / Parar e salvar, shortcuts S / N / 1 / 2 / Q - with the queue ordered by
    model divergence (most uncertain first) and items grouped by score pattern
@@ -130,8 +135,9 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    - For (b)/(c): the destination root `--dest` (never inside a Photos library or a reference folder).
    - Reference folders to protect (`--reference DIR`, repeatable).
 7. **Dry run** - `python3 scripts/apply.py OUT/plan.json --disposition rename --tiers sensitive`
-   prints every rename/move and changes nothing. Show it and get an explicit OK.
-8. **Apply** - same command plus `--apply`. Writes `journal.jsonl` and `mapping.csv` next to the plan.
+   prints every rename/move and changes nothing (explicit `--dry-run` is the same).
+   Show it and get an explicit OK.
+8. **Apply** - same command plus `--apply` (custom journal path: `--journal FILE`). Writes `journal.jsonl` and `mapping.csv` next to the plan.
    Stale plans (size, mtime or SHA-256 changed) refuse the whole run: re-scan. A unit whose target
    already exists is refused and listed; others proceed (exit 3). Rename is idempotent. Every
    rename/move is SHA-256 verified; a failing unit is rolled back.
@@ -149,4 +155,6 @@ frames at least 1 s apart or one very strong frame; a lone weak hit becomes `rev
 
 ## Files
 `scripts/scan.py`, `apply.py`, `undo.py`, `fetch_models.py`, `classify.py`, `frames.py`, `tiers.py`, `models.json`,
-`merge_tie_break.py`, `check_prereqs.sh`, `medialib.py` (shared copy); tests in `tests/run_tests.py`.
+`exclusion.py`, `merge_tie_break.py`, `review_app.py`, `check_prereqs.sh`, `win-setup.ps1`,
+`requirements.tsv`, `medialib.py` (shared copy); tests in `tests/run_tests.py` (+ `test_photos_guard.py`,
+`test_real_models.py`, `fixtures/s-tie-141.json`). Native Windows guide: `QUICKSTART-WINDOWS.md`.
