@@ -25,8 +25,10 @@ scan.py (só leitura) -> report.html / report.csv / summary.txt -> você revisa
   igual (rajada, recorte, filtro, P&B, brilho, edição local, documento do mesmo modelo com
   outros números, vídeo cortado) - só listado, **nunca movido**.
 - **Qual cópia fica:** pasta de referência > mais pixels > profundidade de bits > original da
-  câmera (não reencodado) > codec > bitrate/tamanho (mesmo codec) > Live Photo > mais metadados >
-  data de captura mais antiga > caminho. Cada perdedor mostra o motivo. Detalhes:
+  câmera (não reencodado) > cópia datada (data de captura presente) > codec (tipo real do
+  arquivo) > bitrate/tamanho (mesmo codec) > Live Photo > mais metadados (conteúdo de sidecars
+  conta) > data de captura mais antiga > nome limpo (sem contador `(N)` de Takeout/Drive) >
+  caminho. Cada perdedor mostra o motivo. Detalhes:
   [keeper.md](skills/media-dedup/references/keeper.md).
 - **Limiares** medidos em amostras sintéticas e reais; na dúvida vira "related":
   [thresholds.md](skills/media-dedup/references/thresholds.md).
@@ -35,8 +37,9 @@ scan.py (só leitura) -> report.html / report.csv / summary.txt -> você revisa
   grupo inteiro; nunca sobrescreve; cada movimento é verificado por SHA-256 e registrado em
   diário (`journal.jsonl`, `mapping.csv`); recusa `*.photoslibrary`; pula arquivos alterados
   nos últimos 10 min e placeholders de nuvem.
-- Metadados (data/GPS que só a cópia descartada tem) **não** são mesclados: aparecem como dica
-  no resumo.
+- Metadados (data/GPS que só a cópia descartada tem) por padrão **não** são mesclados:
+  aparecem como dica no resumo; opt-in `--merge-metadata` copia data/GPS para `<keeper>.xmp`
+  (o arquivo de mídia nunca é modificado).
 
 Ordem recomendada do pipeline: **dedup -> organize** (depois sensitive/convert).
 
@@ -57,6 +60,7 @@ e `/plugin install media-dedup --marketplace romualdoag/romualdoag-public-skills
 python3 -I skills/media-dedup/scripts/scan.py ~/Fotos ~/Importadas --out ~/plano --reference ~/Fotos
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos            # simulação
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --apply
+python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --apply --merge-metadata
 python3 -I skills/media-dedup/scripts/undo.py  ~/plano/journal.jsonl
 ```
 
