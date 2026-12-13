@@ -39,11 +39,17 @@ class WinNative(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def test_pid_alive_self_and_dead(self):
-        """a live pid is alive; a reaped child is not (both OSes, no tools)."""
-        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        """a live pid is alive; a reaped child is not (both OSes, no tools).
+
+        The child sleeps: on Windows there is no zombie state, so an instantly
+        exiting child would already read as dead (exit code set) by the time
+        the probe runs - a race, not a signal.
+        """
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
         try:
             self.assertTrue(con._pid_alive(proc.pid))
         finally:
+            proc.kill()
             proc.wait()
         self.assertFalse(con._pid_alive(proc.pid))
         self.assertTrue(con._pid_alive(os.getpid()))
