@@ -202,29 +202,32 @@ def _pid_alive(pid):
 
     os.kill(pid, 0) is the POSIX existence probe; on native Windows it is not
     a probe (TerminateProcess semantics), so a read-only handle probe is used
-    there instead. Note an open handle alone is not enough: a reaped child
-    whose parent still holds its handle must read as dead, so the exit code
-    (STILL_ACTIVE while running) decides, not the handle.
+    there instead: WaitForSingleObject(handle, 0) is WAIT_TIMEOUT while the
+    process runs and WAIT_OBJECT_0 once it exited. An open handle alone is not
+    enough (a reaped child whose parent still holds its handle must read as
+    dead), hence the wait test instead of a mere OpenProcess check - and
+    GetExitCodeProcess is avoided (it needs query rights the probe must not
+    assume). Proved against the real code page in CI windows-native.
     """
     if os.name == "nt":
         try:
             import ctypes
-            # read-only rights: QUERY_LIMITED (the exit-code probe) implies no
-            # control over the target; SYNCHRONIZE alone is NOT enough for
-            # GetExitCodeProcess (it would fail, reading every pid as dead).
-            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-            STILL_ACTIVE = 259
-            h = ctypes.windll.kernel32.OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            SYNCHRONIZE = 0x00100000
+            WAIT_TIMEOUT = 258
+            h = k32.OpenProcess(SYNCHRONIZE, False, pid)
             if not h:
                 return False
             try:
-                code = ctypes.wintypes.DWORD()
-                if not ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
-                    return False
-                return code.value == STILL_ACTIVE
+                return k32.WaitForSingleObject(h, 0) == WAIT_TIMEOUT
             finally:
-                ctypes.windll.kernel32.CloseHandle(h)
+                k32.CloseHandle(h)
         except Exception:
             return False
     try:
