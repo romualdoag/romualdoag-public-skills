@@ -9,9 +9,14 @@ Usage:
         [--ac3 aac|copy] [--sdr-copy] [--drop-data-streams] [--extract-bitmap-subs]
         [--include-excluded] [--exclude-list FILE] [--drop-hdr10plus] [--allow-lossy-from-master]
         [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City] [--progress on|off]
+        [--jobs N]
 
 ffmpeg/ffprobe: --ffmpeg/--ffprobe, else env MEDIA_CONVERT_FFMPEG / MEDIA_CONVERT_FFPROBE,
 else `ffmpeg`/`ffprobe` on PATH.
+--jobs N: probe N files in parallel (default 1 = serial). ffprobe/decode/hash are
+external processes, so threads give a direct gain; outputs are byte-identical for
+any N (units complete in walk order, --jobs stays out of the plan settings, so
+resume works across N).
 --min-age: plain number = minutes, or Ns/Nm/Nh/Nd. Default 10m.
 --cache FILE: the shared content cache (default: the shared cache under the user cache
 dir, medialib.default_cache_path(); pass "" to disable). File hashes and exiftool rows
@@ -65,6 +70,7 @@ import sys
 import threading
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convlib as cl  # noqa: E402
@@ -329,7 +335,14 @@ def parse_args(argv):
     ap.add_argument("--tz", help="reserved for the converter (apply); recorded in the plan")
     ap.add_argument("--progress", choices=["on", "off"], default="on",
                     help="stderr progress counters (i/N per phase + heartbeats); 'off' silences stderr, plan.json is identical either way")
-    return ap.parse_args(argv)
+    ap.add_argument("--jobs", type=int, default=1,
+                    help="probe N files in parallel (default 1 = serial; outputs are byte-identical for any N)")
+    a = ap.parse_args(argv)
+    if a.jobs is None:
+        a.jobs = 1
+    if a.jobs < 1:
+        ap.error("--jobs must be >= 1")
+    return a
 
 
 def build_settings(a):
@@ -688,6 +701,12 @@ def scan(a):
         sys.exit(str(e))
 
     still_cache = {}
+    # C-PAR #159: still/motion pair caches are filled lazily during the probe
+    # phase, which now runs on worker threads. Dict reads/writes go through
+    # this lock; the exiftool subprocess itself runs outside it, so a lost
+    # race only repeats one deterministic lookup, never corrupts state.
+    # SharedCache (sqlite) already serializes internally with its own RLock.
+    cache_lock = threading.Lock()
 
     def has_still_pair(p, meta):
         d, name = os.path.split(p)
@@ -702,13 +721,17 @@ def scan(a):
         cid = ml.tag(meta, "ContentIdentifier", "MediaGroupUUID")
         if not cid:
             return False
-        todo = [s for s in stills if s not in still_cache]
+        with cache_lock:
+            todo = [s for s in stills if s not in still_cache]
         if todo:
             got = ml.exiftool_json_cached(cache, todo, extra=["-a"],
                                           min_age_s=st["min_age_s"])
-            for s in todo:
-                still_cache[s] = ml.tag(got.get(os.path.abspath(s), {}), "ContentIdentifier", "MediaGroupUUID")
-        return any(still_cache.get(s) == cid for s in stills)
+            with cache_lock:
+                for s in todo:
+                    if s not in still_cache:
+                        still_cache[s] = ml.tag(got.get(os.path.abspath(s), {}), "ContentIdentifier", "MediaGroupUUID")
+        with cache_lock:
+            return any(still_cache.get(s) == cid for s in stills)
 
     motion_cache = {}
 
@@ -732,13 +755,17 @@ def scan(a):
         stills, siblings = same_stem_stills(p)
         if json_marks_motion(p, siblings):
             return True
-        todo = [s for s in stills if s not in motion_cache]
+        with cache_lock:
+            todo = [s for s in stills if s not in motion_cache]
         if todo:
             got = ml.exiftool_json_cached(cache, todo, extra=["-a"],
                                           min_age_s=st["min_age_s"])
-            for s in todo:
-                motion_cache[s] = cl_marks_motion(got.get(os.path.abspath(s), {})) or json_marks_motion(s, siblings)
-        return any(motion_cache.get(s) for s in stills)
+            with cache_lock:
+                for s in todo:
+                    if s not in motion_cache:
+                        motion_cache[s] = cl_marks_motion(got.get(os.path.abspath(s), {})) or json_marks_motion(s, siblings)
+        with cache_lock:
+            return any(motion_cache.get(s) for s in stills)
 
     def probe_one(i, root, kind, p):
         rel = nfc(os.path.relpath(p, root))
@@ -815,8 +842,20 @@ def scan(a):
     # --- phase 3 driver: incremental journal + resume (X-RESUME #147) ---------
     # Units complete in walk order; each one is appended (fsync) to
     # units.jsonl before the next starts. A re-run reuses journaled items
-    # whose file stat and settings still match, so interrupt + re-run yields
+    # whose file stat and settings still match, so interrupt + resume yields
     # the same items (same order, same ids) as one uninterrupted run.
+    # C-PAR #159: the probe itself runs on a ThreadPoolExecutor (ffprobe,
+    # decode, hash and exiftool are external processes, so threads win).
+    # Results are collected in submission (walk) order and the journal append
+    # + progress tick drain follows the same order, so plan.json, the reports
+    # and units.jsonl are byte-identical for any --jobs. Reused journal units
+    # never enter the pool; --jobs stays out of `settings`, so the settings
+    # fingerprint (and resume) is N-independent.
+    jobs = getattr(a, "jobs", 1)
+    if jobs is None:
+        jobs = 1
+    if jobs < 1:
+        sys.exit("--jobs must be >= 1")
     shash = settings_fingerprint(st)
     os.makedirs(a.out, exist_ok=True)
     jpath = os.path.join(os.path.abspath(a.out), UNITS_JOURNAL)
@@ -827,32 +866,52 @@ def scan(a):
     elif last_any and prog:
         _stderr("[scan 3/4] resume: settings changed, %d journaled unit(s) reprocessed" % len(last_any))
     fail_after = fail_after_limit()
-    items = []
+    # Serial pass: journal reuse is a cheap stat compare, done in walk order.
+    items: list = [None] * len(entries)
+    by_pos = {}
+    probe_args = []  # (pos, i, root, kind, p): units the pool must probe
     reused = restatted = 0
+    for pos, (i, root, kind, p) in enumerate(entries):
+        rel = nfc(os.path.relpath(p, root))
+        if kind == "file":
+            size, mtime_ns = pre[p][1].st_size, pre[p][1].st_mtime_ns
+        else:
+            size, mtime_ns = None, None
+        rec = prev.get((root, rel, kind))
+        if rec is not None and journal_reusable(rec, kind, size, mtime_ns):
+            items[pos] = copy.deepcopy(rec["item"])
+            reused += 1
+        else:
+            if rec is not None or (root, rel, kind) in last_any:
+                restatted += 1
+            by_pos[pos] = (rel, size, mtime_ns)
+            probe_args.append((pos, i, root, kind, p))
+
+    def drain(resolve):
+        """Collect probed units in walk order: journal append + tick per unit."""
+        for n, (i, root, kind, p) in enumerate(entries, 1):
+            pp.tick(n)
+            pos = n - 1
+            if items[pos] is None:
+                rel, size, mtime_ns = by_pos[pos]
+                item = resolve(pos, i, root, kind, p)
+                items[pos] = item
+                append_unit_record(jf, root, rel, kind, size, mtime_ns, shash, item)
+            if fail_after and n >= fail_after:
+                raise KeyboardInterrupt("%s=%d reached" % (FAIL_AFTER_ENV, fail_after))
+
     jf = open(jpath, "a", encoding="utf-8")
     try:
         pp = _Progress(prog, "scan 3/4 probe", len(entries))
         with _phase(prog, "scan 3/4 probe"):
-            for n, (i, root, kind, p) in enumerate(entries, 1):
-                pp.tick(n)
-                rel = nfc(os.path.relpath(p, root))
-                done_units = len(items)
-                if kind == "file":
-                    size, mtime_ns = pre[p][1].st_size, pre[p][1].st_mtime_ns
-                else:
-                    size, mtime_ns = None, None
-                rec = prev.get((root, rel, kind))
-                if rec is not None and journal_reusable(rec, kind, size, mtime_ns):
-                    items.append(copy.deepcopy(rec["item"]))
-                    reused += 1
-                else:
-                    if rec is not None or (root, rel, kind) in last_any:
-                        restatted += 1
-                    item = probe_one(i, root, kind, p)
-                    items.append(item)
-                    append_unit_record(jf, root, rel, kind, size, mtime_ns, shash, item)
-                if fail_after and done_units + 1 >= fail_after:
-                    raise KeyboardInterrupt("%s=%d reached" % (FAIL_AFTER_ENV, fail_after))
+            if jobs > 1 and len(probe_args) > 1:
+                with ThreadPoolExecutor(max_workers=min(jobs, len(probe_args)),
+                                        thread_name_prefix="probe") as ex:
+                    futs = {pos: ex.submit(probe_one, i, root, kind, p)
+                            for pos, i, root, kind, p in probe_args}
+                    drain(lambda pos, i, root, kind, p: futs[pos].result())
+            else:
+                drain(lambda _pos, i, root, kind, p: probe_one(i, root, kind, p))
     except KeyboardInterrupt:
         if cache is not None:  # keep the shared-cache rows probed so far
             with contextlib.suppress(Exception):

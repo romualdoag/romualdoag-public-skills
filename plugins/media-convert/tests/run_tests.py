@@ -1457,6 +1457,108 @@ def x03_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def jobs_tests():
+    """C-PAR #159: --jobs N parallelises the phase-3 probe loop (ThreadPoolExecutor).
+
+    Fail-before: any --jobs run on the previous scan.py fails (no such flag:
+    argparse exits 2). N=1 vs N=4 (+ the default with no flag) give
+    byte-identical plan.json (minus `created`), reports, units.jsonl and
+    stdout, deterministic verdicts, no `jobs` in the plan settings (resume is
+    N-independent), coherent progress with --jobs 4, and --jobs 0 is refused.
+    """
+    import scan as sc
+    import contextlib as _ctxlib
+    import io as _io
+    # P7: never the real user cache, even when this runs outside the full suite
+    own_xdg = "XDG_CACHE_HOME" not in os.environ
+    if own_xdg:
+        os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-jobs-xdg-")
+    tmp = tempfile.mkdtemp(prefix="mconv-jobs-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        h264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1"]
+        make(os.path.join(lib, "keep.mp4"), h264, w=320, h=240, r=10, d=1)
+        make(os.path.join(lib, "clip.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+        make(os.path.join(lib, "clip2.avi"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+        live = os.path.join(lib, "live.mov")
+        make(live, h264, w=320, h=240, r=10, d=1)
+        sh(["exiftool", "-q", "-overwrite_original",
+            "-Keys:ContentIdentifier=00000000-TEST-0000-0000-0000000000J9", live], ok=False)
+        sh(FF + ["-f", "lavfi", "-i", "color=red:size=64x48", "-frames:v", "1",
+                 os.path.join(lib, "live.jpg")])
+        with open(os.path.join(lib, "broken.mp4"), "wb") as fh:
+            fh.write(b"\x00\x00\x00\x18ftypmp42" + b"junk" * 50)
+        make(os.path.join(lib, "young.mp4"), h264, w=320, h=240, r=10, d=1)
+        make(os.path.join(lib, "x.photoslibrary", "inside.mp4"), h264, w=160, h=120, r=10, d=1)
+        for f in os.listdir(lib):
+            if f != "young.mp4":
+                old(os.path.join(lib, f))
+
+        def run_scan(out, extra_args=(), progress="off"):
+            """In-process scan (portable, Windows-safe): returns (rc, stdout, stderr)."""
+            argv = [lib, "--out", out, "--cache", ""] + list(extra_args)
+            if progress is not None:
+                argv += ["--progress", progress]
+            out_buf, err_buf = _io.StringIO(), _io.StringIO()
+            try:
+                with _ctxlib.redirect_stdout(out_buf), _ctxlib.redirect_stderr(err_buf):
+                    rc = sc.main(argv)
+            except SystemExit as e:
+                rc = e.code if isinstance(e.code, int) else 1
+            return rc, out_buf.getvalue(), err_buf.getvalue()
+
+        def plan_nocreated(out):
+            with open(os.path.join(out, "plan.json"), encoding="utf-8") as fh:
+                p = json.load(fh)
+            p.pop("created", None)
+            return json.dumps(p, sort_keys=True)
+
+        outs, rcs = {}, {}
+        for n in (1, 4):
+            rc, so, se = run_scan(os.path.join(tmp, "jobs_out%d" % n),
+                                  ("--jobs", str(n)))
+            outs[n], rcs[n] = (os.path.join(tmp, "jobs_out%d" % n), so, se), rc
+        check(rcs[1] == 0, "C-PAR jobs: --jobs 1 runs (fails on old code: no such flag)")
+        check(rcs[4] == 0, "C-PAR jobs: --jobs 4 runs (fails on old code: no such flag)")
+        if rcs[1] != 0 or rcs[4] != 0:
+            return
+        rc_d, so_d, _se_d = run_scan(os.path.join(tmp, "jobs_outd"))
+        check(rc_d == 0, "C-PAR jobs: default (no --jobs) runs serial")
+        if rc_d != 0:
+            return
+        d1, d4, dd = outs[1][0], outs[4][0], os.path.join(tmp, "jobs_outd")
+        check(plan_nocreated(d1) == plan_nocreated(d4) == plan_nocreated(dd),
+              "C-PAR jobs: plan.json identical for N=1 vs N=4 vs default (minus created)")
+        for fn in ("report.csv", "review.csv", "summary.txt", "report.html", "units.jsonl"):
+            a = open(os.path.join(d1, fn), "rb").read()
+            b = open(os.path.join(d4, fn), "rb").read()
+            c = open(os.path.join(dd, fn), "rb").read()
+            check(a == b == c, "C-PAR jobs: %s byte-identical (N=1 vs N=4 vs default)" % fn)
+        check(outs[1][1] == outs[4][1] == so_d,
+              "C-PAR jobs: stdout identical (N=1 vs N=4 vs default)")
+        v1 = [(i["src"], i["class"], i["rule"]) for i in
+              json.load(open(os.path.join(d1, "plan.json")))["items"]]
+        v4 = [(i["src"], i["class"], i["rule"]) for i in
+              json.load(open(os.path.join(d4, "plan.json")))["items"]]
+        check(len(v1) >= 7 and v1 == v4, "C-PAR jobs: verdicts deterministic across N: %s" % (v1,))
+        got_rules = {r for _s, _c, r in v1}
+        check({"K1", "N3", "N4", "R1", "N1"} <= got_rules,
+              "C-PAR jobs: fixtures cover keep/young/live-pair/broken/photoslibrary: %s" % (got_rules,))
+        check("jobs" not in json.load(open(os.path.join(d4, "plan.json")))["settings"],
+              "C-PAR jobs: --jobs stays out of the plan settings (resume is N-independent)")
+        rc0, _, _ = run_scan(os.path.join(tmp, "jobs_out0"), ("--jobs", "0"))
+        check(rc0 != 0, "C-PAR jobs: --jobs 0 is refused")
+        n_units = len(json.load(open(os.path.join(d4, "plan.json")))["items"])
+        rc_p, _, err_p = run_scan(os.path.join(tmp, "jobs_outp"), ("--jobs", "4"), "on")
+        check(rc_p == 0 and ("[scan 3/4 probe] %d/%d" % (n_units, n_units)) in err_p
+              and "[scan 3/4 probe] done in" in err_p,
+              "C-PAR jobs: progress stays coherent with --jobs 4 (final i/N + done): " + err_p[-300:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if own_xdg:
+            shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
+
+
 def n4b_tests():
     """C07: probable Live/motion photo without ContentIdentifier (rule N4b), synthetic files only."""
     tmp = tempfile.mkdtemp(prefix="mc-n4b-")
@@ -1585,8 +1687,9 @@ def docs_audit(base=None):
           "DOC-AUDIT SPEC pipeline is repair -> dedup -> organize -> sensitive -> convert")
     check("media-dedup -> media-organize" in skill,
           "DOC-AUDIT SKILL pipeline is repair -> dedup -> organize -> sensitive -> convert")
-    # flags that never existed in code are gone from the spec
-    for stale in ("--keep-ac3", "--accept-quality-warnings", "--jobs"):
+    # flags that never existed in code are gone from the spec (--jobs used to be
+    # one of them; C-PAR #159 implemented it for real, so it is documented now)
+    for stale in ("--keep-ac3", "--accept-quality-warnings"):
         check(stale not in spec, "DOC-AUDIT SPEC has no stale flag %r" % stale)
     # decode commands use -map 0:v (subtitle streams cannot go to the null muxer, C03)
     check("-map 0:v" in spec and "-map 0 -f null" not in spec,
@@ -1614,7 +1717,7 @@ def docs_audit(base=None):
           "DOC-AUDIT SPEC quality chain pairs frames by decode index")
     # the CLI sketch names every script flag (scan + apply + undo)
     for flag in ("--cache", "--include-excluded", "--exclude-list", "--backup-dir",
-                 "--output", "--progress", "--apply", "--quality-sample", "--tz"):
+                 "--output", "--progress", "--jobs", "--apply", "--quality-sample", "--tz"):
         check(flag in spec, "DOC-AUDIT SPEC CLI sketch names %r" % flag)
     # C05 references that were never created are gone
     check("profiles.md" not in spec and "hdr.md" not in spec
@@ -2394,6 +2497,7 @@ if __name__ == "__main__":
         c04_real()
         cprog_tests()
         xresume_tests()
+        jobs_tests()
         n4b_tests()
         x03_tests()
         g2_excludes()

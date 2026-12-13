@@ -42,10 +42,11 @@ Without libx265, 10-bit/HDR items are marked `review` ("BLOCKED: libx265 missing
 
 ### 1. Scan
 ```bash
-python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR]... [--min-age 10m] [--include-excluded] [--cache FILE]
+python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR]... [--min-age 10m] [--include-excluded] [--cache FILE] [--jobs N]
 ```
 A second scan of an unchanged library reuses the shared content cache (default under the
 user cache dir, `--cache` overrides it, `--cache ""` disables it): file hashes and metadata are barely re-read.
+`--jobs N` probes N files in parallel (default 1 = serial); outputs are byte-identical for any N.
 The cache stores file paths with sizes, hashes and full exiftool rows (dates, GPS) - no media bytes.
 A young file or a cloud placeholder holds back its WHOLE capture unit (the video with its
 same-stem stills and Takeout json), which is then planned as `never`/`N3`.
