@@ -2028,6 +2028,17 @@ def _now():
 
 def main():
     ml.fix_stdio()
+    if sys.platform == "win32":
+        # CTRL_BREAK_EVENT is the only interrupt Windows can deliver to a
+        # console-less child (send_signal(SIGINT) is unsupported), but Python
+        # leaves SIGBREAK at SIG_DFL, so the break kills the process with
+        # STATUS_CONTROL_C_EXIT instead of raising KeyboardInterrupt. Map it
+        # to the standard Ctrl+C handler: the pool path then aborts and exits
+        # 130 with the resume hint like everywhere else.
+        try:
+            signal.signal(signal.SIGBREAK, signal.default_int_handler)
+        except (AttributeError, OSError, ValueError):
+            pass
     try:
         _main()
     except KeyboardInterrupt:
