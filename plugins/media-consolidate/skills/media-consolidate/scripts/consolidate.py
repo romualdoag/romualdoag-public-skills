@@ -209,9 +209,13 @@ def _pid_alive(pid):
     if os.name == "nt":
         try:
             import ctypes
-            SYNCHRONIZE = 0x00100000
+            # read-only rights: QUERY_LIMITED (the exit-code probe) implies no
+            # control over the target; SYNCHRONIZE alone is NOT enough for
+            # GetExitCodeProcess (it would fail, reading every pid as dead).
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
             STILL_ACTIVE = 259
-            h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            h = ctypes.windll.kernel32.OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
             if not h:
                 return False
             try:
