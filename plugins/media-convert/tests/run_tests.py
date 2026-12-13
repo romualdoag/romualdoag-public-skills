@@ -1666,10 +1666,11 @@ def c05_docs():
 def docs_audit(base=None):
     """Docs-vs-code audit: every script flag/behaviour exists in the docs and vice versa.
 
-    Fail-before: 35 of the 43 checks fail on the pre-audit docs (stale SPEC status,
+    Fail-before: 35 of the original 43 checks fail on the pre-audit docs (stale SPEC status,
     wrong pipeline order, removed/renamed flags, missing N0 row, `--sdr-copy`
     presented as working, missing SKILL table rows, README without undo/advanced
-    flags) and all pass after.
+    flags) and all pass after; C-PAR2 #163 brings the total to 45 with `--jobs`
+    coverage (apply processes, undo threads, quality segments).
     """
     base = base or ROOT
     spec = open(os.path.join(base, "SPEC.md"), encoding="utf-8").read()
@@ -1726,13 +1727,13 @@ def docs_audit(base=None):
     check("BACKLOG separately" not in spec, "DOC-AUDIT SPEC card breakdown no longer points at BACKLOG")
     # SKILL plan table covers the remaining flags (scan tuning + apply)
     for flag in ("--crf", "--preset", "--min-saving", "--backup-dir", "--sdr-copy",
-                 "--tz", "--accept-growth", "--quality-sample"):
+                 "--tz", "--accept-growth", "--quality-sample", "--jobs"):
         check(flag in skill, "DOC-AUDIT SKILL plan table documents %r" % flag)
     check("plan/DECISIONS.md" in skill, "DOC-AUDIT SKILL defaults point at plan/DECISIONS.md")
     # README (pt-BR) shows undo and points at the advanced flags
     check("undo.py PLANO" in readme, "DOC-AUDIT README shows the undo commands")
     for flag in ("--profile hevc", "--recompress", "--sdr-copy", "--accept-growth",
-                 "--quality-sample", "--reference", "--cache", "--only"):
+                 "--quality-sample", "--jobs", "--reference", "--cache", "--only"):
         check(flag in readme, "DOC-AUDIT README advanced flags name %r" % flag)
 
 
@@ -2481,6 +2482,146 @@ def xresume_tests():
             shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
 
 
+def cpar_tests():
+    """C-PAR2 #163: parallelism in convert apply/quality/undo (scan is #159, out of scope).
+
+    Fail-before: apply/undo exit 2 on --jobs (unknown flag) on the old code;
+    quality segments run serially. Gates: --jobs N exits 0; journal (modulo
+    time/paths) + mapping.csv/quality.csv/report.html identical across N;
+    journal order == plan order (the dominant risk: unordered writes); undo
+    --jobs restores identical trees; segment metrics are deterministic.
+    """
+    import quality as qual
+    own_xdg = "XDG_CACHE_HOME" not in os.environ
+    if own_xdg:
+        os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-cpar-xdg-")
+    tmp = tempfile.mkdtemp(prefix="mconv-cpar-")
+    try:
+        # --- pure: segment spread covers the file without overlap or gaps
+        segs = qual._segments(65.0, 2)
+        check(len(segs) == 2 and all(0 <= s <= 65.0 - qual.SEGMENT_S for s in segs) and segs[0] < segs[1],
+              "C-PAR2 pure: 2 segments spread over 65 s: %s" % (segs,))
+        check(qual._segments(15.0, 2) == [None] and qual._segments(65.0, 0) == [None],
+              "C-PAR2 pure: short file or N=0 measures the whole file")
+        check(qual._segments(0, 2) == [None],
+              "C-PAR2 pure: unknown duration measures the whole file")
+
+        # --- twin libraries: serial vs --jobs N (subprocess, real tools)
+        libs = {}
+        for tag in ("a", "b", "c"):
+            ld = os.path.join(tmp, "lib-" + tag)
+            make(os.path.join(ld, "c1.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+            make(os.path.join(ld, "c2.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+            tag_keys(os.path.join(ld, "c1.mov"))
+            tag_keys(os.path.join(ld, "c2.mov"))
+            for f in os.listdir(ld):
+                old(os.path.join(ld, f))
+            pd = os.path.join(tmp, "plan-" + tag)
+            plan = scan([ld], pd)
+            libs[tag] = (ld, pd, plan)
+        r_serial = run_apply(libs["a"][1], "--apply")
+        check(r_serial.returncode == 0, "C-PAR2 apply: serial twin run exits 0: " + r_serial.stderr[-300:])
+        r_jobs = run_apply(libs["b"][1], "--apply", "--jobs", "4")
+        check(r_jobs.returncode == 0, "C-PAR2 apply: --jobs 4 exits 0 (fails on old code: rc %s): %s" %
+              (r_jobs.returncode, (r_jobs.stderr or "")[-200:]))
+        r_one = run_apply(libs["c"][1], "--apply", "--jobs", "1")
+        check(r_one.returncode == 0, "C-PAR2 apply: --jobs 1 exits 0")
+
+        def norm_tree(text, ld, pd):
+            return text.replace(pd, "PLANDIR").replace(ld, "LIBDIR")
+
+        def _norm_val(v, ld, pd):
+            if isinstance(v, str):
+                return v.replace(pd, "PLANDIR").replace(ld, "LIBDIR")
+            if isinstance(v, list):
+                return [_norm_val(x, ld, pd) for x in v]
+            if isinstance(v, dict):
+                return {k: _norm_val(x, ld, pd) for k, x in v.items()}
+            return v
+
+        def norm_rec(r_, ld, pd):
+            r_ = _norm_val(dict(r_), ld, pd)
+            r_.pop("time", None)
+            return json.dumps(r_, sort_keys=True)
+
+        if r_serial.returncode == 0 and r_jobs.returncode == 0:
+            for name in ("mapping.csv", "quality.csv", "report.html"):
+                a = norm_tree(open(os.path.join(libs["a"][1], name), encoding="utf-8").read(),
+                              libs["a"][0], libs["a"][1])
+                b = norm_tree(open(os.path.join(libs["b"][1], name), encoding="utf-8").read(),
+                              libs["b"][0], libs["b"][1])
+                check(a == b, "C-PAR2 apply: --jobs 4 %s identical to serial (paths normalized)" % name)
+            ja = [norm_rec(r_, libs["a"][0], libs["a"][1]) for r_ in journal(libs["a"][1])]
+            jb = [norm_rec(r_, libs["b"][0], libs["b"][1]) for r_ in journal(libs["b"][1])]
+            check(ja and ja == jb, "C-PAR2 apply: --jobs 4 journal == serial journal (modulo time/paths)")
+            order = [r["id"] for r in journal(libs["b"][1]) if r.get("status") == "done"]
+            want = [i["id"] for i in libs["b"][2]["items"] if i["class"] in ("remux", "reencode")]
+            check(order == want, "C-PAR2 apply: --jobs 4 journal order == plan order %s" % (order,))
+        else:
+            check(False, "C-PAR2 apply: skipped equivalence (a run failed)")
+        if r_serial.returncode == 0 and r_one.returncode == 0:
+            ja = [norm_rec(r_, libs["a"][0], libs["a"][1]) for r_ in journal(libs["a"][1])]
+            jc = [norm_rec(r_, libs["c"][0], libs["c"][1]) for r_ in journal(libs["c"][1])]
+            check(ja == jc, "C-PAR2 apply: --jobs 1 journal == default journal (modulo time/paths)")
+        else:
+            check(False, "C-PAR2 apply: skipped --jobs 1 equivalence (a run failed)")
+
+        # --- quality segments: one longer clip, serial vs --jobs (real metrics)
+        libs_done = r_serial.returncode == 0 and r_jobs.returncode == 0
+        ld = os.path.join(tmp, "lib-seg")
+        make(os.path.join(ld, "long.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=25)
+        tag_keys(os.path.join(ld, "long.mov"))
+        old(os.path.join(ld, "long.mov"))
+        pd_s = os.path.join(tmp, "plan-seg-s")
+        pd_j = os.path.join(tmp, "plan-seg-j")
+        import shutil as _sh
+        _sh.copytree(ld, os.path.join(tmp, "lib-seg-j"))
+        ld_j = os.path.join(tmp, "lib-seg-j")
+        old(os.path.join(ld_j, "long.mov"))
+        scan([ld], pd_s)
+        scan([ld_j], pd_j)
+        r_s = run_apply(pd_s, "--apply", "--quality-sample", "2")
+        r_j = run_apply(pd_j, "--apply", "--quality-sample", "2", "--jobs", "2")
+        check(r_s.returncode == 0 and r_j.returncode == 0,
+              "C-PAR2 quality: sampled serial + --jobs runs exit 0: %s %s" % (r_s.returncode, r_j.returncode))
+        if r_s.returncode == 0 and r_j.returncode == 0:
+            ms = [r for r in journal(pd_s) if r.get("status") == "done"][0].get("metrics") or {}
+            mj = [r for r in journal(pd_j) if r.get("status") == "done"][0].get("metrics") or {}
+            check(ms.get("sampled_segments") == 2 and mj.get("sampled_segments") == 2,
+                  "C-PAR2 quality: both runs measured 2 segments: %s %s" %
+                  (ms.get("sampled_segments"), mj.get("sampled_segments")))
+            check({k: v for k, v in ms.items() if k != "frames_file"} ==
+                  {k: v for k, v in mj.items() if k != "frames_file"},
+                  "C-PAR2 quality: segment metrics identical serial vs --jobs")
+        else:
+            check(False, "C-PAR2 quality: skipped metrics equivalence (a run failed)")
+
+        # --- undo: serial vs --jobs (subprocess, real trees)
+        if libs_done:
+            ru_s = run_undo(libs["a"][1])
+            ru_j = run_undo(libs["b"][1], "--jobs", "3")
+            check(ru_s.returncode == 0 and ru_j.returncode == 0,
+                  "C-PAR2 undo: serial + --jobs 3 exit 0 (fails on old code: %s %s)" %
+                  (ru_s.returncode, ru_j.returncode))
+            if ru_s.returncode == 0 and ru_j.returncode == 0:
+                check(tree_state(libs["a"][0], skip=("media-convert-backup",)) ==
+                      tree_state(libs["b"][0], skip=("media-convert-backup",)),
+                      "C-PAR2 undo: --jobs 3 restores the identical tree as serial")
+                ua = [r for r in journal(libs["a"][1]) if r.get("op") == "undo"]
+                ub = [r for r in journal(libs["b"][1]) if r.get("op") == "undo"]
+                check(len(ua) == len(ub) == 2 and
+                      sorted(r["id"] for r in ua) == sorted(r["id"] for r in ub),
+                      "C-PAR2 undo: both journals record one undo per item")
+            else:
+                check(False, "C-PAR2 undo: skipped tree equivalence (a run failed)")
+        else:
+            check(False, "C-PAR2 undo: skipped (apply runs failed)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if own_xdg:
+            shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
+
+
 if __name__ == "__main__":
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -2498,6 +2639,7 @@ if __name__ == "__main__":
         cprog_tests()
         xresume_tests()
         jobs_tests()
+        cpar_tests()
         n4b_tests()
         x03_tests()
         g2_excludes()

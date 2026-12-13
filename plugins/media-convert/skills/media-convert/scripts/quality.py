@@ -23,6 +23,7 @@ Result: {'status': 'ok'|'warn'|'fail', 'metrics': {...}, 'messages': [...]}.
   * No libvmaf -> VMAF is recorded as 'skipped (no libvmaf)'; this is not a warning.
 Thresholds are PROVISIONAL (settings['thresholds'], SPEC 5.2); audit A03 calibrates them on real files.
 """
+import concurrent.futures as cf
 import csv
 import gzip
 import json
@@ -35,6 +36,11 @@ import tempfile
 
 SEGMENT_S = 10.0
 PSNR_CAP = 100.0  # identical frames give psnr inf; cap so means stay finite and comparable
+# C-PAR2 #163: segment/pair fan-out (threads: each ffmpeg run is already its
+# own process). Results merge in segment order, so metrics are identical for
+# any worker count; nested use under apply.py item processes stays bounded by
+# this cap.
+SEGMENT_JOBS = 4
 _VMAF_CACHE = {}
 
 
@@ -148,42 +154,76 @@ def _stderr_tail(p):
 
 
 def measure(ffmpeg, dist, ref, ref_filters, pix, duration, sample, want_vmaf, height, workdir):
-    """Run ssim+psnr (and libvmaf) and return ({'ssim': [...], 'psnr_y': [...], 'vmaf': [...]|None}, errors)."""
+    """Run ssim+psnr (and libvmaf) and return ({'ssim': [...], 'psnr_y': [...], 'vmaf': [...]|None}, errors).
+
+    C-PAR2 #163: segments run on a thread pool (one ffmpeg pair per segment,
+    each in its own workdir/seg{k}); the per-segment outputs merge here in
+    segment order with the same first-error-break / vmaf-disable rules as the
+    old serial loop, so the metrics are identical for any worker count.
+    """
     ssim, psnr, vmaf, errors = [], [], [], []
     segs = _segments(duration, sample)
     model = "vmaf_4k_v0.6.1" if height >= 2160 else "vmaf_v0.6.1"
-    for k, ss in enumerate(segs):
-        # one graph for ssim + psnr: ssim passes the distorted video through, psnr consumes it
-        graph = _graph(ref_filters, pix, "[r]split[r1][r2];[d][r1]ssim=stats_file=ssim.log[x];[x][r2]psnr=stats_file=psnr.log[o]")
-        for f in ("ssim.log", "psnr.log", "vmaf.json"):
-            if os.path.exists(os.path.join(workdir, f)):
-                os.remove(os.path.join(workdir, f))
-        p = _run(_ffmpeg_cmd(ffmpeg, dist, ref, graph, ss, "[o]"), cwd=workdir)
-        if p.returncode != 0 or p.stderr.strip():
-            errors.append("ssim/psnr run failed: " + _stderr_tail(p))
-            break
-        try:
-            ssim += parse_ssim_log(os.path.join(workdir, "ssim.log"))
-            psnr += parse_psnr_log(os.path.join(workdir, "psnr.log"))
-        except (OSError, ValueError) as e:
-            errors.append("ssim/psnr log unreadable: %r" % (e,))
+    # one graph for ssim + psnr: ssim passes the distorted video through, psnr consumes it
+    graph = _graph(ref_filters, pix, "[r]split[r1][r2];[d][r1]ssim=stats_file=ssim.log[x];[x][r2]psnr=stats_file=psnr.log[o]")
+    vgraph = _graph(ref_filters, pix, ("[d][r]libvmaf=model=version=%s:feature=name=psnr|name=float_ssim:n_threads=%d:"
+                                       "log_fmt=json:log_path=vmaf.json[o]" % (model, os.cpu_count() or 1)))
+    jobs = min(len(segs), SEGMENT_JOBS)
+    if jobs > 1:
+        with cf.ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="mcv-seg") as ex:
+            # map() returns in submission (segment) order: the merge below is ordered.
+            got = list(ex.map(lambda ks: _measure_segment(ffmpeg, dist, ref, graph, vgraph, ks[1],
+                                                          os.path.join(workdir, "seg%d" % ks[0]),
+                                                          want_vmaf),
+                              enumerate(segs)))
+    else:
+        got = [_measure_segment(ffmpeg, dist, ref, graph, vgraph, ss,
+                                os.path.join(workdir, "seg%d" % k), want_vmaf)
+               for k, ss in enumerate(segs)]
+    for data, errs in got:
+        ssim += data["ssim"]
+        psnr += data["psnr_y"]
+        if errs.get("fatal"):
+            errors.append(errs["fatal"])
             break
         if want_vmaf:
-            tail = ("[d][r]libvmaf=model=version=%s:feature=name=psnr|name=float_ssim:n_threads=%d:"
-                    "log_fmt=json:log_path=vmaf.json[o]" % (model, os.cpu_count() or 1))
-            p = _run(_ffmpeg_cmd(ffmpeg, dist, ref, _graph(ref_filters, pix, tail), ss, "[o]"), cwd=workdir)
-            if p.returncode != 0 or p.stderr.strip():
+            if errs.get("vmaf"):
                 vmaf = None
-                errors.append("vmaf run failed: " + _stderr_tail(p))
+                errors.append(errs["vmaf"])
                 want_vmaf = False
             else:
-                try:
-                    vmaf += parse_vmaf_json(os.path.join(workdir, "vmaf.json"))
-                except (OSError, ValueError, KeyError) as e:
-                    vmaf = None
-                    errors.append("vmaf log unreadable: %r" % (e,))
-                    want_vmaf = False
+                vmaf += data["vmaf"]
     return {"ssim": ssim, "psnr_y": psnr, "vmaf": vmaf or None}, errors
+
+
+def _measure_segment(ffmpeg, dist, ref, graph, vgraph, ss, work, want_vmaf):
+    """One segment: ssim+psnr logs (fatal on failure) + the vmaf run (non-fatal).
+
+    Returns ({'ssim': [...], 'psnr_y': [...], 'vmaf': [...]|None}, {'fatal': str|None, 'vmaf': str|None}).
+    Own workdir per segment, so concurrent segments never share a log file.
+    """
+    os.makedirs(work, exist_ok=True)
+    out, errs = {"ssim": [], "psnr_y": [], "vmaf": None}, {"fatal": None, "vmaf": None}
+    p = _run(_ffmpeg_cmd(ffmpeg, dist, ref, graph, ss, "[o]"), cwd=work)
+    if p.returncode != 0 or p.stderr.strip():
+        errs["fatal"] = "ssim/psnr run failed: " + _stderr_tail(p)
+        return out, errs
+    try:
+        out["ssim"] = parse_ssim_log(os.path.join(work, "ssim.log"))
+        out["psnr_y"] = parse_psnr_log(os.path.join(work, "psnr.log"))
+    except (OSError, ValueError) as e:
+        errs["fatal"] = "ssim/psnr log unreadable: %r" % (e,)
+        return out, errs
+    if want_vmaf:
+        p = _run(_ffmpeg_cmd(ffmpeg, dist, ref, vgraph, ss, "[o]"), cwd=work)
+        if p.returncode != 0 or p.stderr.strip():
+            errs["vmaf"] = "vmaf run failed: " + _stderr_tail(p)
+        else:
+            try:
+                out["vmaf"] = parse_vmaf_json(os.path.join(work, "vmaf.json"))
+            except (OSError, ValueError, KeyError) as e:
+                errs["vmaf"] = "vmaf log unreadable: %r" % (e,)
+    return out, errs
 
 
 def _write_frames(path, data):
@@ -215,16 +255,22 @@ def stream_hash(ffmpeg, path, map_arg, copy=False, bsf=None):
 
 
 def remux_check(ffmpeg, src, tmp, copied_audio):
-    """-> (status, metrics, messages). copied_audio = indexes (within the audio streams) that were stream-copied."""
+    """-> (status, metrics, messages). copied_audio = indexes (within the audio streams) that were stream-copied.
+
+    C-PAR2 #163: the stream pairs hash on a thread pool (each hash is an
+    ffmpeg run); aggregation below is unchanged and ordered, so the verdict
+    is identical for any worker count.
+    """
     metrics, msgs, bad, failed = {}, [], False, False
     pairs = [("video", "0:v:0")] + [("audio%d" % i, "0:a:%d" % i) for i in copied_audio]
-    for name, m in pairs:
-        cp = name != "video"
-        a, ea = stream_hash(ffmpeg, src, m, cp)
-        b, eb = stream_hash(ffmpeg, tmp, m, cp)
-        if cp and a and b and a != b:
-            a2, _e = stream_hash(ffmpeg, src, m, True, "aac_adtstoasc")
-            a = a2 or a
+    if len(pairs) > 1:
+        with cf.ThreadPoolExecutor(max_workers=min(len(pairs), SEGMENT_JOBS),
+                                   thread_name_prefix="mcv-hash") as ex:
+            # map() returns in submission (pair) order: the loop below is ordered.
+            got = list(ex.map(lambda nm: _hash_pair(ffmpeg, src, tmp, nm[0], nm[1]), pairs))
+    else:
+        got = [_hash_pair(ffmpeg, src, tmp, name, m) for name, m in pairs]
+    for name, m, a, b, ea, eb in got:
         if a is None or b is None:
             failed = True
             msgs.append("stream hash of %s could not be computed: %s" % (name, ea or eb))
@@ -236,6 +282,17 @@ def remux_check(ffmpeg, src, tmp, copied_audio):
     metrics["remux_bit_exact"] = (not bad) and (not failed)
     status = "fail" if bad else "warn" if failed else "ok"
     return status, metrics, msgs
+
+
+def _hash_pair(ffmpeg, src, tmp, name, m):
+    """Hash one stream pair in source and output; same retry as the old serial loop."""
+    cp = name != "video"
+    a, ea = stream_hash(ffmpeg, src, m, cp)
+    b, eb = stream_hash(ffmpeg, tmp, m, cp)
+    if cp and a and b and a != b:
+        a2, _e = stream_hash(ffmpeg, src, m, True, "aac_adtstoasc")
+        a = a2 or a
+    return (name, m, a, b, ea, eb)
 
 
 # --------------------------------------------------------------------------- entry point

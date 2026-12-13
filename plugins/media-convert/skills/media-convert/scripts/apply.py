@@ -5,7 +5,15 @@ Usage:
   python3 -I apply.py PLAN_DIR|PLAN_DIR/plan.json [--apply] [--dry-run]
         [--only ID,...] [--limit N] [--backup-dir DIR] [--output replace|beside]
         [--accept-growth] [--quality-sample N] [--ffmpeg PATH] [--ffprobe PATH]
-        [--progress on|off]
+        [--progress on|off] [--jobs N]
+
+--jobs N: convert N items in parallel (default 1 = serial). Items run in
+separate processes (each ffmpeg encode already saturates cores); the journal,
+stdout and report files are still written in plan order in the parent, so
+every output is identical for any N (C-PAR2 #163: the dominant risk, unordered
+writes, is closed by draining the pool in submission order). The in-process
+test seams (HOOKS) are honoured only with --jobs 1. --jobs stays out of the
+plan settings, so resume works across N.
 
 Per item (class remux / reencode): stale-plan refusal (size, mtime, SHA-256, tool versions,
 *.photoslibrary, reference folders) -> free space -> encode to a hidden temp file in the target
@@ -23,12 +31,14 @@ Results: journal `metrics`, PLAN_DIR/quality.csv, PLAN_DIR/metrics/<id>.frames.c
 per-item quality column in PLAN_DIR/report.html, and the end-of-run summary.
 """
 import argparse
+import concurrent.futures as cf
 import contextlib
 import json
 import math
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -60,6 +70,15 @@ def apply_fail_after():
 # the temp file to prove the gates block it; apple_playable(tmp_path) replaces the AVFoundation call.
 # build_cmd(cmd) -> cmd lets a test degrade the encode (e.g. CRF 51); libvmaf (True/False) forces VMAF detection.
 HOOKS = {"after_restore": None, "apple_playable": None, "build_cmd": None, "libvmaf": None}
+_UNSET = object()  # "hooks not passed" (use HOOKS) vs None (no seams, pool worker)
+
+
+def _hooks(ctx):
+    """The test seams for this run. Serial main() sets ctx['hooks'] = HOOKS;
+    pool workers set None (seams are honoured only with --jobs 1, C-PAR2 #163),
+    so a fork-inherited HOOKS dict can never leak into a worker. Contexts built
+    by old callers without the key keep the historic HOOKS behaviour."""
+    return ctx["hooks"] if "hooks" in ctx else HOOKS
 
 
 def log(*a):
@@ -501,15 +520,16 @@ def restore_metadata(src, tmp, src_meta, out_meta):
 
 # --------------------------------------------------------------------------- the quality hook
 def quality_hook(item, src, tmp, src_probe, out_probe, settings, logs_dir, ffmpeg="ffmpeg", plan_dir=None,
-                 sample=0, out_frames=None):
+                 sample=0, out_frames=None, hooks=_UNSET):
     """C04: returns {'status': 'ok'|'warn'|'fail', 'metrics': {...}, 'messages': [...]} (see quality.py).
+
     'fail' always blocks; 'warn' blocks only when settings['quality_warning_policy'] != 'warn' (D4)."""
     sv = cl.main_video(src_probe) or {}
     ov = cl.main_video(out_probe) or {}
     kw = {"ffmpeg": ffmpeg, "plan_dir": plan_dir, "sample": sample, "expected_frames": out_frames,
           "hdr": cl.is_hdr(sv) or cl.is_hdr(ov), "height": int(ov.get("height") or 0),
           "duration": float((src_probe.get("format") or {}).get("duration") or 0) or None,
-          "libvmaf": HOOKS.get("libvmaf")}
+          "libvmaf": (HOOKS if hooks is _UNSET else (hooks or {})).get("libvmaf")}
     try:
         if item["class"] == "reencode":
             ch = video_chain(item, settings, sv)
@@ -749,10 +769,11 @@ def extract_sidecars(ctx, src, sp, side, times):
     return fails, done
 
 
-def apple_check(path):
+def apple_check(path, hooks=_UNSET):
     """macOS AVFoundation playability gate (SPEC 5.1). Returns {'status': PASS|FAIL|skipped, 'detail': str}.
+
     PASS needs: exit 0, valid JSON, isPlayable true, no error, and every video/audio track playable."""
-    hook = HOOKS.get("apple_playable")
+    hook = (HOOKS if hooks is _UNSET else (hooks or {})).get("apple_playable")
     if hook:
         return hook(path)
     if sys.platform != "darwin":
@@ -795,8 +816,9 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
         return dict(base, status="rejected", failures=["source probe failed"])
     os.makedirs(ctx["logs"], exist_ok=True)
     cmd = build_cmd(ffmpeg, src, tmp, item, st, sp)
-    if HOOKS.get("build_cmd"):
-        cmd = HOOKS["build_cmd"](cmd)
+    build_hook = (_hooks(ctx) or {}).get("build_cmd")
+    if build_hook:
+        cmd = build_hook(cmd)
     # -progress goes AFTER the build_cmd hook: the seam sees the same cmd as before,
     # and only this call site learns the progress file. -nostdin/atomicity/overwrite
     # rules are untouched; stderr streams to a file (no pipe, no deadlock).
@@ -829,7 +851,7 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
     notes = restore_metadata(src, tmp, src_meta, None)
     shutil.copymode(src, tmp)
     tstat = io_.restore_times(tmp, times)
-    hook = HOOKS.get("after_restore")
+    hook = (_hooks(ctx) or {}).get("after_restore")
     if hook:
         hook(tmp)
     op = probe_json(ffprobe, tmp)
@@ -867,14 +889,15 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
         mfails, added = par.meta_parity(src_meta, out_meta, mctx, ctx["allowlist"])
         side_fails, side_done = extract_sidecars(ctx, src, sp, side, times) if side else ([], [])
     with _phase(prog_on, "apply %s apple-gate" % item["id"]):
-        apple = apple_check(tmp)
+        apple = apple_check(tmp, _hooks(ctx))
     if sfails or mfails or side_fails or apple["status"] == "FAIL":
         q = {"status": "not_run", "metrics": {}, "messages": ["item rejected by the earlier checks"]}
     else:
         ov_ = cl.main_video(op)
         with _phase(prog_on, "apply %s quality" % item["id"]):
             q = quality_hook(item, src, tmp, sp, op, st, ctx["logs"], ffmpeg=ffmpeg, plan_dir=ctx["plan_dir"],
-                             sample=ctx["args"].quality_sample, out_frames=opk[ov_["index"]]["n"])
+                             sample=ctx["args"].quality_sample, out_frames=opk[ov_["index"]]["n"],
+                             hooks=_hooks(ctx))
     failures = sfails + mfails + side_fails
     if apple["status"] == "FAIL":
         failures.append("apple_playable: " + apple["detail"])
@@ -909,10 +932,14 @@ def _link_new(tmp, final):
 
 
 def commit(ctx, item, base, src, target, tmp, backup, times, side=(), side_done=()):
+    """Commit the verified temp file. The `committing` journal line goes through
+    ctx['emit'] when set (the pool worker collects it for the parent to append
+    in plan order), else straight to the journal (serial path, unchanged)."""
     plan_dir = ctx["plan_dir"]
     replace = base["mode"] == "replace"
-    io_.append_journal(plan_dir, dict(base, status="committing",
-                                      subtitle_sidecars=[[f, h] for f, h in side_done]))
+    emit = ctx.get("emit") or (lambda rec: io_.append_journal(plan_dir, rec))
+    emit(dict(base, status="committing",
+              subtitle_sidecars=[[f, h] for f, h in side_done]))
     moved = False
     placed = []
     try:
@@ -1048,7 +1075,82 @@ def parse_args(argv):
     ap.add_argument("--ffprobe")
     ap.add_argument("--progress", choices=["on", "off"], default="on",
                     help="stderr progress counters (i/N per item, %% intra-encode, phase heartbeats); 'off' silences stderr, journal/stdout identical either way")
-    return ap.parse_args(argv)
+    ap.add_argument("--jobs", type=int, default=1, metavar="N",
+                    help="convert N items in parallel processes (default 1 = serial); outputs identical for any N")
+    a = ap.parse_args(argv)
+    if a.jobs is None:
+        a.jobs = 1
+    if a.jobs < 1:
+        ap.error("--jobs must be >= 1")
+    return a
+
+
+# --------------------------------------------------------------------------- parallel items (C-PAR2 #163)
+_RESULT_POLL_S = 0.05  # Future.result() slice: prompt Ctrl+C even where the
+# platform wait is not directly interruptible, and the drain order is unchanged
+# (results are consumed in submission order).
+
+
+def _ignore_sigint():
+    """Pool-worker initializer (spawn-safe: module-level, no closures).
+
+    Ctrl+C stops the parent run, never a worker: a worker killed by SIGINT
+    would print a traceback on the shared stderr and wedge the parent in
+    shutdown(wait=True). Workers exit when the parent cancels the pool.
+    """
+    for name in ("SIGINT", "SIGBREAK"):
+        try:
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+def _pool(workers):
+    """A process pool, or None when workers <= 1 (serial path, same results)."""
+    if workers is not None and workers > 1:
+        return cf.ProcessPoolExecutor(max_workers=workers,
+                                      initializer=_ignore_sigint)
+    return None
+
+
+def _pool_result(fut):
+    """Future.result() in short slices so Ctrl+C stays prompt; order is unchanged."""
+    while True:
+        try:
+            return fut.result(timeout=_RESULT_POLL_S)
+        except cf.TimeoutError:
+            continue
+
+
+def _apply_worker(payload, item):
+    """Process-pool entry point (module-level, spawn-safe: only picklable args).
+
+    Rebuilds the run context from plain data (the bwdif lambda is pure
+    settings logic, rebuilt here) and never touches the journal: commit()
+    records go to the collected list, and the parent appends them in plan
+    order. Test seams are off (hooks None): HOOKS apply only to --jobs 1.
+    Returns ([committing records...], terminal record).
+    """
+    import argparse as _argparse
+    a = _argparse.Namespace(**payload["args"])
+    st = payload["settings"]
+    ctx = {"plan": payload["plan"], "settings": st, "args": a, "dry": payload["dry"],
+           "plan_dir": payload["plan_dir"], "ffmpeg": payload["ffmpeg"],
+           "ffprobe": payload["ffprobe"], "logs": payload["logs"],
+           "allowlist": payload["allowlist"], "progress": payload["progress"],
+           "hooks": None,
+           "bwdif": lambda item, sv: item["class"] == "reencode" and cl.is_interlaced(sv) and
+           st["deinterlace"] == "bwdif"}
+    collected = []
+    ctx["emit"] = collected.append
+    try:
+        rec = process(ctx, item)
+    except Exception as e:  # never leave a half state silent: journal and go on
+        plan, root = payload["plan"], item.get("root", 0)
+        src = os.path.join(plan["roots"][root], item.get("src", ""))
+        rec = {"op": "convert", "id": item["id"], "src": src, "status": "failed",
+               "failures": [repr(e)]}
+    return (collected, rec)
 
 
 def main(argv=None):
@@ -1089,9 +1191,17 @@ def main(argv=None):
     log("%s: %d candidate item(s)" % ("DRY-RUN (nothing is written; use --apply)" if dry else "APPLY", len(todo)))
     counts, done_n, shown_n = {}, 0, 0
     fail_after = apply_fail_after()
-    try:
+    jobs = getattr(a, "jobs", 1) or 1
+    ctx["hooks"] = HOOKS  # serial seams; pool workers rebuild their own ctx with hooks None
+    if jobs == 1:
+        serial = True
+    else:
+        serial = False
+        # Phase A (parent, plan order): the same triage as the serial loop, so
+        # --limit, skipped-done and committing-refused behave identically.
+        runnable = []
         for item in todo:
-            if a.limit is not None and done_n >= a.limit:
+            if a.limit is not None and len(runnable) >= a.limit:
                 break
             s = state.get(item["id"])
             if s == "done":
@@ -1102,25 +1212,121 @@ def main(argv=None):
                     item["id"], item["src"]))
                 counts["refused"] = counts.get("refused", 0) + 1
                 continue
-            shown_n += 1
-            t0 = time.monotonic()
-            if prog_on:
-                elog("[apply %d/%d] [%s] start %s %s" % (shown_n, len(todo), item["id"], item["class"], item["rule"]))
-            log("[%s] %s %s (%s)" % (item["id"], item["class"], item["src"], item["rule"]))
+            runnable.append(item)
+    try:
+        if serial:
+            for item in todo:
+                if a.limit is not None and done_n >= a.limit:
+                    break
+                s = state.get(item["id"])
+                if s == "done":
+                    counts["skipped-done"] = counts.get("skipped-done", 0) + 1
+                    continue
+                if s == "committing":
+                    log("[%s] REFUSED: an earlier run was interrupted while committing; inspect %s and the backup folder" % (
+                        item["id"], item["src"]))
+                    counts["refused"] = counts.get("refused", 0) + 1
+                    continue
+                shown_n += 1
+                t0 = time.monotonic()
+                if prog_on:
+                    elog("[apply %d/%d] [%s] start %s %s" % (shown_n, len(todo), item["id"], item["class"], item["rule"]))
+                log("[%s] %s %s (%s)" % (item["id"], item["class"], item["src"], item["rule"]))
+                try:
+                    rec = process(ctx, item)
+                except Exception as e:  # never leave a half state silent: journal and go on
+                    rec = {"op": "convert", "id": item["id"], "src": item["src"], "status": "failed", "failures": [repr(e)]}
+                counts[rec["status"]] = counts.get(rec["status"], 0) + 1
+                done_n += 1
+                if prog_on:
+                    elog("[apply %d/%d] [%s] finished (%s, %ds)" % (shown_n, len(todo), item["id"], rec["status"],
+                                                                    int(time.monotonic() - t0)))
+                if rec["status"] != "dry-run":
+                    io_.append_journal(plan_dir, rec)
+                    log("    -> %s%s" % (rec["status"], ": " + "; ".join(rec.get("failures", [rec.get("reason", "")])) if rec["status"] != "done" else ""))
+                    if fail_after and done_n >= fail_after:
+                        raise KeyboardInterrupt("%s=%d reached" % (APPLY_FAIL_AFTER_ENV, fail_after))
+        else:
+            # Phase B: convert on the pool (submit in plan order)...
+            payload = {"plan": plan, "settings": st, "args": vars(a), "dry": dry,
+                       "plan_dir": plan_dir, "ffmpeg": ffmpeg, "ffprobe": ffprobe,
+                       "logs": os.path.join(plan_dir, "logs"), "allowlist": par.load_allowlist(),
+                       "progress": prog_on}
+            pool = _pool(jobs if runnable else 1)
+            results = []
             try:
-                rec = process(ctx, item)
-            except Exception as e:  # never leave a half state silent: journal and go on
-                rec = {"op": "convert", "id": item["id"], "src": item["src"], "status": "failed", "failures": [repr(e)]}
-            counts[rec["status"]] = counts.get(rec["status"], 0) + 1
-            done_n += 1
-            if prog_on:
-                elog("[apply %d/%d] [%s] finished (%s, %ds)" % (shown_n, len(todo), item["id"], rec["status"],
-                                                                int(time.monotonic() - t0)))
-            if rec["status"] != "dry-run":
-                io_.append_journal(plan_dir, rec)
-                log("    -> %s%s" % (rec["status"], ": " + "; ".join(rec.get("failures", [rec.get("reason", "")])) if rec["status"] != "done" else ""))
-                if fail_after and done_n >= fail_after:
-                    raise KeyboardInterrupt("%s=%d reached" % (APPLY_FAIL_AFTER_ENV, fail_after))
+                if runnable:
+                    futs = [pool.submit(_apply_worker, payload, it) for it in runnable]
+                    # ...drained in submission (plan) order: journal, stdout and
+                    # the report files below are identical for any --jobs.
+                    for f in futs:
+                        try:
+                            results.append(_pool_result(f))
+                        except Exception as e:  # a dead pool never loses an item silently
+                            results.append(([], {"op": "convert", "id": runnable[len(results)]["id"],
+                                                 "src": runnable[len(results)]["src"],
+                                                 "status": "failed", "failures": [repr(e)]}))
+                            try:
+                                pool.shutdown(wait=False, cancel_futures=True)
+                            except Exception:
+                                pass
+                            pool = None
+                            break
+                    if pool is None and len(results) < len(runnable):
+                        elog("apply: pool failed, retrying the remaining %d item(s) serially" %
+                             (len(runnable) - len(results)))
+                        worker_ctx = {"plan": plan, "settings": st, "args": a, "dry": dry,
+                                      "plan_dir": plan_dir, "ffmpeg": ffmpeg, "ffprobe": ffprobe,
+                                      "logs": os.path.join(plan_dir, "logs"),
+                                      "allowlist": par.load_allowlist(), "progress": prog_on,
+                                      "hooks": None,
+                                      "bwdif": lambda item, sv: item["class"] == "reencode" and
+                                      cl.is_interlaced(sv) and st["deinterlace"] == "bwdif"}
+                        collected = []
+                        worker_ctx["emit"] = collected.append
+                        for item in runnable[len(results):]:
+                            try:
+                                rec = process(worker_ctx, item)
+                            except Exception as e:
+                                rec = {"op": "convert", "id": item["id"], "src": item["src"],
+                                       "status": "failed", "failures": [repr(e)]}
+                            results.append((collected, rec))
+                            collected = []
+                            worker_ctx["emit"] = collected.append
+            except KeyboardInterrupt:
+                # Ctrl+C mid-batch: never wait for the batch to drain; cancel
+                # it so the run exits 130 at once (workers ignore SIGINT and
+                # finish their item alone; the journal keeps what Phase C wrote).
+                try:
+                    if pool is not None:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        pool = None
+                except Exception:
+                    pass
+                raise
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=True)
+            # Phase C (parent, plan order): the same lines the serial loop prints,
+            # in the same order; the journal grows in plan order too.
+            for item, (committing, rec) in zip(runnable, results):
+                shown_n += 1
+                t0 = time.monotonic()
+                if prog_on:
+                    elog("[apply %d/%d] [%s] start %s %s" % (shown_n, len(todo), item["id"], item["class"], item["rule"]))
+                log("[%s] %s %s (%s)" % (item["id"], item["class"], item["src"], item["rule"]))
+                for c in committing:
+                    io_.append_journal(plan_dir, c)
+                counts[rec["status"]] = counts.get(rec["status"], 0) + 1
+                done_n += 1
+                if prog_on:
+                    elog("[apply %d/%d] [%s] finished (%s, %ds)" % (shown_n, len(todo), item["id"], rec["status"],
+                                                                    int(time.monotonic() - t0)))
+                if rec["status"] != "dry-run":
+                    io_.append_journal(plan_dir, rec)
+                    log("    -> %s%s" % (rec["status"], ": " + "; ".join(rec.get("failures", [rec.get("reason", "")])) if rec["status"] != "done" else ""))
+                    if fail_after and done_n >= fail_after:
+                        raise KeyboardInterrupt("%s=%d reached" % (APPLY_FAIL_AFTER_ENV, fail_after))
     except KeyboardInterrupt:
         elog("interrupted: progress kept in %s; re-run with --apply to resume (finished items are skipped)" %
              os.path.join(plan_dir, io_.JOURNAL))
