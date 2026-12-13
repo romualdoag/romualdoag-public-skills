@@ -10,6 +10,9 @@ Usage:
   --yes              skip the question (use only after the user agreed)
   --offline          never touch the network; only verify what is already cached
   --verify           verify cached files against their pinned SHA-256 and exit
+  --progress on|off  stderr download progress (default: on): per-model
+                     `fetch: [i/N] name` plus throttled byte counters;
+                     stdout is identical either way
   --list             show the manifest and the cache state
   --allow-unpinned   also accept entries without a published SHA-256 (prints a warning)
   --models-dir DIR   default: $XDG_CACHE_HOME/media-sensitive/models, or
@@ -26,6 +29,7 @@ import hashlib
 import json
 import os
 import sys
+import time
 import urllib.parse
 import urllib.request
 
@@ -85,8 +89,10 @@ def cached_ok(models_dir, entry):
     return verify_file(model_path(models_dir, entry), entry.get("sha256"), entry.get("size"))
 
 
-def download(url, dest, sha256, size=None):
-    """Stream to dest.part, verify, then rename. Raises ValueError on any mismatch."""
+def download(url, dest, sha256, size=None, progress=None):
+    """Stream to dest.part, verify, then rename. Raises ValueError on any mismatch.
+    progress(done_bytes, total_bytes_or_None) fires after every chunk (the caller
+    throttles); totals are unknown only for unpinned sizes."""
     scheme = urllib.parse.urlparse(url).scheme
     if scheme not in ALLOWED_SCHEMES:
         raise ValueError("refusing URL scheme %r" % scheme)
@@ -101,6 +107,8 @@ def download(url, dest, sha256, size=None):
                 h.update(block)
                 total += len(block)
                 out.write(block)
+                if progress is not None:
+                    progress(total, size)
         if size is not None and total != size:
             raise ValueError("size %d != pinned %d" % (total, size))
         if sha256 and h.hexdigest() != sha256:
@@ -136,7 +144,10 @@ def main(argv=None):
     ap.add_argument("--allow-unpinned", action="store_true")
     ap.add_argument("--list", action="store_true")
     ap.add_argument("--verify", action="store_true")
+    ap.add_argument("--progress", choices=("on", "off"), default="on",
+                    help="stderr download progress (default: on); stdout identical either way")
     a = ap.parse_args(argv)
+    show = a.progress == "on"
     mdir = a.models_dir or default_models_dir()
     models = load_manifest(a.manifest)
 
@@ -193,13 +204,14 @@ def main(argv=None):
         if input("\nDownload these files? [y/N] ").strip().lower() not in ("y", "yes", "s", "sim"):
             print("Cancelled.")
             return 1
-    for m in todo:
+    for mi, m in enumerate(todo, 1):
         dest = model_path(mdir, m)
         last = None
+        _emit(show, "media-sensitive: fetch: [%d/%d] %s" % (mi, len(todo), m["name"]))
         for url in m["urls"]:
             try:
                 print("downloading %s ..." % m["name"])
-                download(url, dest, m.get("sha256"), m.get("size"))
+                download(url, dest, m.get("sha256"), m.get("size"), _throttled(m, show))
                 last = None
                 break
             except (ValueError, OSError) as exc:
@@ -207,8 +219,44 @@ def main(argv=None):
         if last:
             print("FAILED %s: %s" % (m["name"], last))
             return 1
+        _emit(show, "media-sensitive: fetch: %s: %.1f MB" % (m["name"], os.path.getsize(dest) / 1e6))
         print("verified %s" % m["name"])
     return 0
+
+
+def _throttled(entry, show):
+    """A download() progress callback: stderr `fetch: <name>: X/Y MB` lines at
+    most every 2 s (plus the final 100 % line from main). Model names are manifest
+    names, never user paths."""
+    name = entry["name"]
+    last = [0.0]
+
+    def cb(done, total):
+        if not show or os.environ.get("MEDIA_QUIET"):
+            return
+        now = time.monotonic()
+        if total is not None and done >= total:
+            pass  # final line always prints, even inside the throttle window
+        elif now - last[0] < 2.0:
+            return
+        last[0] = now
+        if total is None:
+            _emit(True, "media-sensitive: fetch: %s: %.1f MB" % (name, done / 1e6))
+        else:
+            _emit(True, "media-sensitive: fetch: %s: %.1f/%.1f MB" % (name, done / 1e6, total / 1e6))
+
+    return cb
+
+
+def _emit(show, msg):
+    """One stderr progress line. stdout (licence prompts, verified lines) is
+    untouched, so `--progress on` and `off` download byte-identical files."""
+    if show and not os.environ.get("MEDIA_QUIET"):
+        try:
+            sys.stderr.write(msg + "\n")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
 
 
 if __name__ == "__main__":

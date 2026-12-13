@@ -433,11 +433,173 @@ def resume_tests(work):
           open(os.path.join(part, "plan.json"), "rb").read() == before)
 
 
+def par2_tests(work):
+    """S-PAR2 (#164): apply/undo --jobs N threads, fetch_models progress, batched
+    Live Photo exiftool in apply. Fails on the previous scripts (no --jobs /
+    --progress flags: argparse exits 2)."""
+    def world(name):
+        w = os.path.join(work, name)
+        lib, out = os.path.join(w, "lib"), os.path.join(w, "out")
+        os.makedirs(out)
+        units = []
+        for i in range(4):
+            nm = "IMG_%04d.jpg" % i
+            put(lib, "2021/" + nm, b"still-par2-%d" % i)
+            put(lib, "2021/" + nm.replace(".jpg", ".xmp"), b"<x%d/>" % i)
+            units.append(("sensitive", [("2021/" + nm, "image")],
+                          ["2021/" + nm.replace(".jpg", ".xmp")],
+                          {"capture_date": "2021-05-0%dT12:00:00" % (i + 1)}))
+        plan = os.path.join(out, "plan.json")
+        mkplan(plan, lib, units)
+        return lib, out, plan, os.path.join(w, "dest")
+
+    def norm(s, *roots):
+        for r in sorted({str(x) for x in roots}, key=len, reverse=True):
+            s = s.replace(r, "<ROOT>").replace(os.path.realpath(r), "<ROOT>")
+        return os.path.normcase(s)
+
+    def norm_journal(path, *roots):
+        rows = []
+        for line in open(path, encoding="utf-8"):
+            r = json.loads(line)
+            r.pop("time", None)
+            rows.append(norm(json.dumps(r, sort_keys=True), *roots))
+        return rows
+
+    def norm_mapping(path, *roots):
+        rows = []
+        for row in csv.reader(open(path, newline="", encoding="utf-8")):
+            row = [norm(c, *roots) for c in row]
+            if len(row) == 6 and row[0] != "original_path":
+                row[4] = "<TIME>"
+            rows.append(row)
+        return rows
+
+    # --jobs N=1 vs N=4: journal/mapping/tree/stdout byte-identical
+    lib1, out1, plan1, dest1 = world("par2_a")
+    lib2, out2, plan2, dest2 = world("par2_b")
+    check("par2: worlds start identical", snap(lib1) == snap(lib2) and len(snap(lib1)) == 8)
+    r1 = run_apply([plan1, "--disposition", "move", "--dest", dest1, "--apply", "--jobs", "1"])
+    r4 = run_apply([plan2, "--disposition", "move", "--dest", dest2, "--apply", "--jobs", "4"])
+    check("par2: apply --jobs 1 runs", r1.returncode == 0, (r1.stdout + r1.stderr)[-500:])
+    check("par2: apply --jobs 4 runs", r4.returncode == 0, (r4.stdout + r4.stderr)[-500:])
+    if r1.returncode != 0 or r4.returncode != 0:
+        return
+    check("par2: apply stdout identical (N=1 vs N=4)",
+          norm(r1.stdout, lib1, out1, dest1) == norm(r4.stdout, lib2, out2, dest2),
+          repr(r1.stdout[-200:]) + " vs " + repr(r4.stdout[-200:]))
+    check("par2: apply journal identical (N=1 vs N=4)",
+          norm_journal(os.path.join(out1, "journal.jsonl"), lib1, out1, dest1)
+          == norm_journal(os.path.join(out2, "journal.jsonl"), lib2, out2, dest2))
+    m1 = norm_mapping(os.path.join(out1, "mapping.csv"), lib1, out1, dest1)
+    m4 = norm_mapping(os.path.join(out2, "mapping.csv"), lib2, out2, dest2)
+    check("par2: apply mapping.csv identical (N=1 vs N=4)", m1 == m4 and len(m1) == 9, str(m1))
+    check("par2: apply tree identical (N=1 vs N=4)",
+          snap(lib1) == snap(lib2) == {} and snap(dest1) == snap(dest2) and len(snap(dest1)) == 8,
+          str(snap(dest1)))
+
+    # undo default (parallel) vs --jobs 1: restored tree + journal identical
+    u4 = run_undo([os.path.join(out2, "journal.jsonl")])
+    u1 = run_undo([os.path.join(out1, "journal.jsonl"), "--jobs", "1"])
+    check("par2: undo default (parallel) runs", u4.returncode == 0, (u4.stdout + u4.stderr)[-500:])
+    check("par2: undo --jobs 1 runs", u1.returncode == 0, (u1.stdout + u1.stderr)[-500:])
+    check("par2: undo restores the same tree",
+          snap(lib1) == snap(lib2) and len(snap(lib1)) == 8, str(snap(lib1)))
+    check("par2: undo journal identical (default vs --jobs 1)",
+          norm_journal(os.path.join(out1, "journal.jsonl"), lib1, out1, dest1)
+          == norm_journal(os.path.join(out2, "journal.jsonl"), lib2, out2, dest2))
+    check("par2: undo stdout identical (default vs --jobs 1)",
+          norm(u4.stdout, lib2, out2, dest2) == norm(u1.stdout, lib1, out1, dest1),
+          repr(u4.stdout[-200:]) + " vs " + repr(u1.stdout[-200:]))
+
+    # --jobs 0 is refused
+    lib0, _, plan0, dest0 = world("par2_c")
+    check("par2: apply --jobs 0 is refused",
+          run_apply([plan0, "--disposition", "move", "--dest", dest0, "--apply", "--jobs", "0"]).returncode != 0)
+    check("par2: undo --jobs 0 is refused",
+          run_undo([os.path.join(out1, "journal.jsonl"), "--jobs", "0"]).returncode != 0)
+
+    # --progress on/off: stderr lines vs silence, stdout/journal identical
+    libo, outo, plano, desto = world("par2_d")
+    libf, outf, planf, destf = world("par2_e")
+    ron = run_apply([plano, "--disposition", "rename", "--apply"])
+    roff = run_apply([planf, "--disposition", "rename", "--apply", "--progress", "off"])
+    check("par2: default progress is on (apply [N/N] + exiftool batch on stderr)",
+          ron.returncode == 0 and "media-sensitive: apply: [4/4] units" in ron.stderr
+          and "media-sensitive: apply exiftool: batch 1/1" in ron.stderr, ron.stderr[-500:])
+    check("par2: --progress off is silent",
+          roff.returncode == 0 and "media-sensitive:" not in roff.stderr, roff.stderr[-300:])
+    check("par2: stdout identical in both progress modes",
+          norm(ron.stdout, libo, outo, desto) == norm(roff.stdout, libf, outf, destf))
+    check("par2: journal identical in both progress modes",
+          norm_journal(os.path.join(outo, "journal.jsonl"), libo, outo, desto)
+          == norm_journal(os.path.join(outf, "journal.jsonl"), libf, outf, destf))
+    check("par2: P12 - no library paths leak into apply progress lines",
+          all("par2_" not in l for l in ron.stderr.splitlines() if l.startswith("media-sensitive:")),
+          ron.stderr[-300:])
+    ru = run_undo([os.path.join(outo, "journal.jsonl"), "--progress", "off"])
+    check("par2: undo --progress off is silent",
+          ru.returncode == 0 and "media-sensitive:" not in ru.stderr, ru.stderr[-300:])
+    check("par2: undo default progress reports [N/N] on stderr",
+          "media-sensitive: undo: [4/4] units" in
+          run_undo([os.path.join(outf, "journal.jsonl")]).stderr)
+
+    # fetch_models --progress: per-model [i/N] lines on stderr, same bytes either way
+    blobs = []
+    for i in range(2):
+        blob = os.path.join(work, "par2m%d.onnx" % i)
+        with open(blob, "wb") as fh:
+            fh.write(b"fake-model-%d" % i * 200000)  # ~2.4 MB: several 1 MB chunks
+        blobs.append(blob)
+    from pathlib import Path
+    models = [{"name": "fake-%d" % i, "role": "detector", "default": True, "status": "ready",
+               "filename": "fake-%d.onnx" % i, "urls": [Path(b).as_uri()],
+               "sha256": hashlib.sha256(open(b, "rb").read()).hexdigest(),
+               "size": os.path.getsize(b), "licence": "TEST", "disclosure": "test"}
+              for i, b in enumerate(blobs)]
+    mf = write_json(os.path.join(work, "par2_m.json"), {"models": models})
+    fetch = lambda m, d, *x: sh([sys.executable, "-I", os.path.join(SCRIPTS, "fetch_models.py"),
+                                 "--manifest", m, "--models-dir", d] + list(x))
+    fd1, fd2 = os.path.join(work, "par2_fd1"), os.path.join(work, "par2_fd2")
+    f_on = fetch(mf, fd1, "--yes")
+    f_off = fetch(mf, fd2, "--yes", "--progress", "off")
+    check("par2: fetch default progress reports [i/N] per model on stderr",
+          f_on.returncode == 0 and "media-sensitive: fetch: [1/2] fake-0" in f_on.stderr
+          and "media-sensitive: fetch: [2/2] fake-1" in f_on.stderr, f_on.stderr[-500:])
+    check("par2: fetch --progress off is silent",
+          f_off.returncode == 0 and "media-sensitive: fetch:" not in f_off.stderr, f_off.stderr[-300:])
+    got1 = [hashlib.sha256(open(os.path.join(fd1, "fake-%d" % i, "fake-%d.onnx" % i), "rb").read()
+                           ).hexdigest() for i in range(2)]
+    got2 = [hashlib.sha256(open(os.path.join(fd2, "fake-%d" % i, "fake-%d.onnx" % i), "rb").read()
+                           ).hexdigest() for i in range(2)]
+    check("par2: fetch downloads byte-identical files in both progress modes",
+          got1 == got2 and got1 == [m["sha256"] for m in models])
+    check("par2: fetch stdout identical in both progress modes",
+          norm(f_on.stdout, fd1) == norm(f_off.stdout, fd2),
+          repr(f_on.stdout[-200:]) + " vs " + repr(f_off.stdout[-200:]))
+
+    # download() streams per-chunk progress ending at 100 %
+    seen = []
+    fm.download(Path(blobs[0]).as_uri(), os.path.join(work, "par2_dl.onnx"),
+                models[0]["sha256"], models[0]["size"], lambda d, t: seen.append((d, t)))
+    check("par2: download() reports per-chunk progress ending at 100%",
+          len(seen) > 1 and seen[-1] == (models[0]["size"], models[0]["size"])
+          and all(0 < a <= b for (a, _), (b, _) in zip(seen, seen[1:])), str(seen[-3:]))
+
+
 def main():
     work = tempfile.mkdtemp(prefix="ms-tests-")
     os.environ["XDG_CACHE_HOME"] = os.path.join(work, "xdg")  # P7: never the real user cache
     try:
-        run(work)
+        only = os.environ.get("MS_TESTS_ONLY")
+        if only:
+            fn = globals().get(only)
+            if not callable(fn):
+                print("unknown MS_TESTS_ONLY=%r" % only)
+                return 2
+            fn(work)
+        else:
+            run(work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print("\n%d passed, %d failed" % (passed, len(failed)))
@@ -761,6 +923,7 @@ def run(work):
     progress_tests(work)
     jobs_tests(work)
     resume_tests(work)
+    par2_tests(work)
 
     # ---- fetch_models ------------------------------------------------------------------
     blob = os.path.join(work, "fake.onnx")
