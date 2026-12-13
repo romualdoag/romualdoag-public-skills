@@ -453,6 +453,20 @@ def main():
         g["nsfw"] = any(ml.has_nsfw_marker(x) for x in ml.unit_files(g))
         g["sensitive"] = is_sensitive(g["main"])
 
+    # O23 (issue #138): a filename date repeated in bulk (mass forwarding, e.g.
+    # 2025-05-11 in thousands of Takeout-renamed files) loses weight as
+    # tie-breaker - detected by counting date-only filename dates in this batch.
+    from collections import Counter as _Counter
+    _fn_counts = _Counter()
+    for g in groups:
+        try:
+            _fn = ml.date_from_filename(g["main"])
+        except Exception:
+            _fn = None
+        if _fn and not _fn[1]:
+            _fn_counts[_fn[0].date().isoformat()] += 1
+    filename_date_counts = dict(_fn_counts)
+
     planned = []
     progress("scan 4/6 dates", 0, len(groups))
     for _di, g in enumerate(groups, 1):
@@ -462,7 +476,8 @@ def main():
             next((s for s in xmps if g["owner"][s] in g["members"]), None)
         smeta = meta.get(os.path.abspath(xmp), {}) if xmp else {}
         tko = ml.read_takeout_time(g["takeout"]) if g["takeout"] else None
-        info = ml.resolve_date(g["main"], m, smeta, tko, tz, a["video_utc"])
+        info = ml.resolve_date(g["main"], m, smeta, tko, tz, a["video_utc"],
+                               filename_date_counts=filename_date_counts)
         if os.path.abspath(g["main"]) in overrides:
             info.update({"datetime": overrides[os.path.abspath(g["main"])], "subsec": "",
                          "source": "user override", "confidence": "high", "status": "ok"})

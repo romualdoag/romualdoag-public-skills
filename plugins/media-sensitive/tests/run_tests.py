@@ -220,7 +220,11 @@ def progress_tests(work):
         # while the test holds TEMP short names (C:\Users\RUNNER~1\...); normcase
         # folds both separators and case so the <OUT> mask matches either form.
         s = os.path.normcase(s)
-        for v in {out, os.path.realpath(out)}:
+        # Longest-first: on macOS `out` (/var/...) is a substring of its own
+        # realpath (/private/var/...), so the short form must never win first
+        # (it mangled stdout into '/private<OUT>' in hash order: flaky
+        # macos-only 'stdout identical' failure). Mask the longest first.
+        for v in sorted({out, os.path.realpath(out)}, key=len, reverse=True):
             s = s.replace(os.path.normcase(v), "<OUT>")
         return s
     check("progress: stdout identical in both modes",

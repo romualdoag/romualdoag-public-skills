@@ -1934,12 +1934,17 @@ def cprog_tests():
     check(ap._fmt_eta(45) == "~45s" and ap._fmt_eta(125) == "~2m05s" and ap._fmt_eta(3700) == "~1h01m",
           "C-PROG ETA: s/m/h formatting with ~ (approximate)")
     # --- pure: heartbeat + phase announce (short intervals, in-process)
+    # Deadline-poll, never a fixed sleep: on a loaded CI box a scheduling
+    # stall eats fixed windows and flakes the count (macos-only failure).
+    # Same pattern as the S-PROG heartbeat unit in media-sensitive.
     buf = io.StringIO()
     with contextlib.redirect_stderr(buf):
         hb = ap._Heartbeat(lambda: "still working", every_s=0.05)
         hb.start()
         import time as _t
-        _t.sleep(0.22)
+        deadline = _t.monotonic() + 10
+        while _t.monotonic() < deadline and buf.getvalue().count("still working") < 2:
+            _t.sleep(0.01)
         hb.close()
     check(buf.getvalue().count("still working") >= 2, "C-PROG heartbeat: periodic line while a phase blocks")
     # threading.Thread has its own _stop() method (join() calls it): an instance
