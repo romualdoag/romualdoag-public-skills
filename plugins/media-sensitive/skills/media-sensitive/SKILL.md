@@ -67,7 +67,12 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    `walk:`, `exiftool: batch i/k`, per-unit `unidades: [i/N]` with ETA, and a 30 s
    heartbeat to **stderr only** (counters, never paths) - stdout and `plan.json`
    are identical in both modes. Outputs: `plan.json`, `report.csv`, `report.html`,
-   `summary.txt`, `review.csv`, `thumbs/`.
+   `summary.txt`, `review.csv`, `thumbs/` plus `units.jsonl` (checkpoint journal:
+   one line per scanned unit, append + fsync). Re-running the same command
+   **resumes**: units whose files are untouched are reused without re-running
+   the models (interrupting mid-run and resuming gives byte-identical
+   `plan.json`/`report.csv`, for any `--jobs N`); a changed threshold
+   reprocesses everything with a warning, `--no-resume` forces a full rescan.
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos). For labelling at scale use the local review UI (stdlib only,

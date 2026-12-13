@@ -28,6 +28,9 @@ Usage:
   --tz ZONE            time zone for UTC-based date sources (default: local; e.g. America/Sao_Paulo)
   --jobs N             scan N capture units in parallel (default: CPUs; 1 = serial;
                        stdout/plan.json/report.csv byte-identical for any N)
+  --no-resume          ignore an existing units.jsonl and scan every unit again
+                       (by default the scan resumes: units whose files are
+                       untouched are reused without re-running the models)
   --mock FILE          classifier scores from a JSON file (tests only; see classify.py)
   --progress on|off    stderr progress lines (default: on): `walk: N files`,
                        `exiftool: batch i/k`, per-unit `unidades: [i/N]
@@ -60,6 +63,17 @@ $MEDIA_SENSITIVE_PYTHON if set, else with the skill venv created by the doctor
 The scan never guesses: if onnxruntime/numpy or the verified models are missing it stops and prints
 the commands to fix it. Local only: this script never uses the network. Never deletes, moves or
 modifies a scanned file. Refuses *.photoslibrary.
+
+Checkpoint + resume: every scanned capture unit is appended to units.jsonl in
+--out (one JSON line per unit, flushed and fsynced, so killing the scan loses
+at most the units still in flight). Re-running the same command reuses the
+journal lines whose files are untouched (same paths, sizes and mtimes) and
+whose inference settings match (thresholds, second opinion, sampling, blur,
+time zone, models); anything else is rescanned. A Ctrl+C closes the journal
+cleanly and the next run continues; a changed threshold reprocesses every unit
+with a warning. Interrupting mid-run and resuming produces byte-identical
+plan.json/report.csv to the uninterrupted run, for any --jobs N. On success
+the journal is compacted (atomic rewrite) to exactly the reported units.
 """
 import argparse
 import csv
@@ -74,7 +88,13 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+JOURNAL_NAME = "units.jsonl"
+JOURNAL_SCHEMA = 1
+# Exit code of the MEDIA_SENSITIVE_FAIL_AFTER test hook (simulated kill
+# mid-run: no cleanup, no outputs, journal left as-is for the resume run).
+FAIL_EXIT = 42
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -640,6 +660,125 @@ def export_tie_break(units, th, export_dir, provider, size=384, second_on=True):
     return queue
 
 
+def journal_settings(a, th, second_on, backend):
+    """Inference-affecting settings: a journal line is reusable only when these
+    match. Membership params (roots, --min-age, --exclude-list) are reconciled
+    per run instead: dropped units are forgotten, new units are scanned."""
+    return {"schema": JOURNAL_SCHEMA, "tool": "media-sensitive", "version": VERSION,
+            "thresholds": {k: round(v, 4) for k, v in sorted(th.items())},
+            "second_opinion": second_on, "even_points": a.even_points,
+            "scene_threshold": a.scene_threshold, "blur": not a.no_blur, "tz": a.tz,
+            "mock": os.path.abspath(a.mock) if a.mock else None,
+            "models_dir": os.path.abspath(a.models_dir) if a.models_dir else None,
+            "classifier": backend.info}
+
+
+def header_diff(old, new):
+    """Setting keys whose journal header disagrees with this run (empty = resume)."""
+    if not isinstance(old, dict):
+        return ["unreadable journal header"]
+    if old.get("schema") != JOURNAL_SCHEMA or old.get("tool") != "media-sensitive" \
+            or old.get("version") != VERSION:
+        return ["journal from another tool version"]
+    return sorted(k for k in new if old.get(k) != new[k])
+
+
+def load_journal(path):
+    """Read units.jsonl. Returns (header_settings_or_None, {unit_id: unit}, torn).
+    A torn line (killed mid-append) is skipped, never fatal."""
+    jmap, torn, header = {}, 0, None
+    try:
+        fh = open(path, encoding="utf-8")
+    except OSError:
+        return None, {}, 0
+    with fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                torn += 1
+                continue
+            if not isinstance(rec, dict):
+                torn += 1
+                continue
+            if rec.get("type") == "header":
+                header = rec.get("settings")
+            elif rec.get("type") == "unit" and isinstance(rec.get("unit"), dict) \
+                    and rec["unit"].get("id"):
+                jmap[rec["unit"]["id"]] = rec["unit"]
+            else:
+                torn += 1
+    return header, jmap, torn
+
+
+def journal_hit(junit, g):
+    """True when every current member+sidecar matches the stored stat (path,
+    size, mtime_ns): the files are untouched, so the stored inference,
+    capture date and hashes are reused without re-reading a byte."""
+    cur_side = sorted(set(g.get("sidecars", ())) | set(g.get("takeouts", {}).values()))
+    if [f.get("path") for f in junit.get("files", [])] != list(g["members"]):
+        return False
+    if [f.get("path") for f in junit.get("sidecars", [])] != cur_side:
+        return False
+    try:
+        for rec in junit["files"] + junit["sidecars"]:
+            st = os.stat(rec["path"])
+            if st.st_size != rec.get("size") or st.st_mtime_ns != rec.get("mtime_ns"):
+                return False
+    except (OSError, KeyError, TypeError):
+        return False
+    return True
+
+
+def thumb_ok(out, junit):
+    """A resumed flagged unit needs its thumbnail still on disk, else rescan."""
+    t = junit.get("thumb")
+    return not t or os.path.isfile(os.path.join(out, t))
+
+
+def append_journal(fh, unit):
+    """One unit per line, flushed + fsynced: killing the scan loses at most the
+    units still in flight. Called only from the main thread, so no lock."""
+    fh.write(json.dumps({"type": "unit", "unit": unit}, sort_keys=True,
+                        ensure_ascii=False) + "\n")
+    fh.flush()
+    os.fsync(fh.fileno())
+
+
+def prune_thumbs(thumbs_dir, units):
+    """Drop thumbnails no reported unit references (a rescan regenerates them).
+    Only our *.jpg names are touched."""
+    keep = {os.path.basename(u["thumb"]) for u in units if u.get("thumb")}
+    try:
+        names = os.listdir(thumbs_dir)
+    except OSError:
+        return
+    for n in names:
+        if n.lower().endswith(".jpg") and n not in keep:
+            try:
+                os.remove(os.path.join(thumbs_dir, n))
+            except OSError:
+                pass
+
+
+def compact_journal(path, settings, units):
+    """Atomic rewrite (temp + rename, like media-repair): the journal holds
+    exactly the reported units, header first, in report order."""
+    tmp = os.path.join(os.path.dirname(path), ".%s.tmp" % JOURNAL_NAME)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"type": "header", "settings": settings},
+                            sort_keys=True, ensure_ascii=False) + "\n")
+        for u in units:
+            fh.write(json.dumps({"type": "unit", "unit": u}, sort_keys=True,
+                                ensure_ascii=False) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+
+
 def write_outputs(out, units, skipped, excluded, settings, a):
     counts = defaultdict(int)
     for u in units:
@@ -794,6 +933,8 @@ def main(argv=None):
     ap.add_argument("--jobs", type=int, default=None,
                     help="capture units scanned in parallel (default: CPUs; 1 = serial; "
                          "outputs are byte-identical for any N)")
+    ap.add_argument("--no-resume", action="store_true",
+                    help="ignore an existing units.jsonl and scan every unit again")
     ap.add_argument("--mock")
     ap.add_argument("--progress", choices=("on", "off"), default="on",
                     help="stderr progress lines (default: on); stdout/plan.json identical either way")
@@ -860,10 +1001,7 @@ def main(argv=None):
         sys.stderr.write("WARNING: --no-blur: report thumbnails will NOT be blurred. Keep the report private.\n")
     th = tiers.thresholds(a.sensitive_at, a.review_at)
     os.makedirs(out, exist_ok=True)
-    thumbs_dir = os.path.join(out, "thumbs")
-    if os.path.isdir(thumbs_dir):
-        shutil.rmtree(thumbs_dir)  # ours: regenerated each run
-    os.makedirs(thumbs_dir)
+    thumbs_dir = os.path.join(out, "thumbs")  # wiped or kept at the resume decision below
 
     skipped = []
     now = time.time()
@@ -947,42 +1085,132 @@ def main(argv=None):
     unmatched = ml.find_unmatched_excludes(exclude_src, walked_paths) if exclude_src else []
     # meta was already read above (grouping needs the same capture evidence); reuse it
     # for the capture dates.
+    second_on = not a.no_second_opinion and (backend.name != "mock" or backend.second_on)
+    want_journal = journal_settings(a, th, second_on, backend)
+    journal_path = os.path.join(out, JOURNAL_NAME)
+    tasks = [(g, hashlib.sha256(g["members"][0].encode("utf-8", "surrogateescape")).hexdigest()[:16])
+             for g in units_in]
+    # S-RESUME (#146): reuse journal units whose files are untouched and whose
+    # inference settings match; membership (roots, --min-age, --exclude-list) is
+    # reconciled instead: dropped units are forgotten, new files are scanned.
+    resume, jmap = False, {}
+    if a.no_resume:
+        if os.path.exists(journal_path):
+            sys.stderr.write("resume: --no-resume: ignoring %s (full rescan)\n" % journal_path)
+    elif os.path.exists(journal_path):
+        old, jmap, torn = load_journal(journal_path)
+        diff = header_diff(old, want_journal)
+        if diff:
+            sys.stderr.write("resume: journal settings changed (%s): reprocessing every unit\n"
+                             % ", ".join(diff))
+            jmap = {}
+        else:
+            resume = True
+            if torn:
+                sys.stderr.write("resume: ignored %d torn journal line(s)\n" % torn)
+    if resume:
+        os.makedirs(thumbs_dir, exist_ok=True)  # keep the resumed thumbnails
+    else:
+        if os.path.isdir(thumbs_dir):
+            shutil.rmtree(thumbs_dir)  # ours: regenerated on a fresh scan
+        os.makedirs(thumbs_dir)
+    units, todo = [], []
+    for g, uid in tasks:
+        ju = jmap.get(uid)
+        if ju is not None and journal_hit(ju, g) and thumb_ok(out, ju):
+            units.append(ju)
+        else:
+            todo.append((g, uid))
+    n_resumed = len(units)
+    if resume:
+        sys.stderr.write("resume: reusing %d/%d units from %s\n"
+                         % (n_resumed, len(tasks), JOURNAL_NAME))
+    try:
+        jf = open(journal_path, "a" if resume else "w", encoding="utf-8")
+    except OSError as exc:
+        sys.exit("cannot write the journal %s: %s" % (journal_path, exc))
+    if not resume:
+        jf.write(json.dumps({"type": "header", "settings": want_journal},
+                            sort_keys=True, ensure_ascii=False) + "\n")
+        jf.flush()
+        os.fsync(jf.fileno())
+    try:
+        fail_after = int(os.environ.get("MEDIA_SENSITIVE_FAIL_AFTER") or 0)
+    except ValueError:
+        fail_after = 0  # tests only: _exit(FAIL_EXIT) after N appended units
     work = tempfile.mkdtemp(prefix="media-sensitive-")
-    units = []
+    n_new = 0
+
+    def interrupted():
+        """Ctrl+C with workers in flight: every completed unit is already in the
+        journal (append+fsync per unit), so closing it is enough and the next
+        run continues. Pool threads are non-daemon, so exit promptly."""
+        try:
+            jf.close()
+        except OSError:
+            pass
+        prog.heartbeat_stop()
+        shutil.rmtree(work, ignore_errors=True)
+        sys.stderr.write("interrupted: progress saved in %s (%d/%d units); "
+                         "re-run the same command to resume\n"
+                         % (journal_path, len(units), len(tasks)))
+        sys.stderr.flush()
+        os._exit(130)
+
     jobs = _default_jobs() if a.jobs is None else a.jobs
     if jobs < 1:
         ap.error("--jobs must be >= 1")
     # S-PAR: one worker per capture unit (onnxruntime releases the GIL, so threads
-    # win on multicore). Results are collected in submission (path) order and the
-    # outputs are sorted before writing, so stdout/plan.json/report.csv are
-    # byte-identical for any N; --jobs stays out of `settings` for the same reason.
-    tasks = [(g, hashlib.sha256(g["members"][0].encode("utf-8", "surrogateescape")).hexdigest()[:16])
-             for g in units_in]
+    # win on multicore). Results arrive in completion order and the outputs are
+    # sorted before writing, so stdout/plan.json/report.csv are byte-identical
+    # for any N; --jobs stays out of `settings` for the same reason. The main
+    # thread appends each completed unit to the journal (single writer: no lock).
     prog.heartbeat_start("unidades")  # covers scene_times + scan_group (long videos)
     t_units = time.time()
     try:
-        if jobs > 1 and len(tasks) > 1:
-            with ThreadPoolExecutor(max_workers=min(jobs, len(tasks)),
+        if jobs > 1 and len(todo) > 1:
+            with ThreadPoolExecutor(max_workers=min(jobs, len(todo)),
                                     thread_name_prefix="unit") as ex:
-                futs = [ex.submit(_scan_unit, g, uid, backend, th, a, work, thumbs_dir,
-                                  meta, tz, cache, a.min_age * 60)
-                        for g, uid in tasks]
-                for i, f in enumerate(futs):
-                    units.append(f.result())
-                    prog.unit(i + 1, len(tasks), units[-1].get("n_frames", 0), t_units)
+                futs = {ex.submit(_scan_unit, g, uid, backend, th, a, work, thumbs_dir,
+                                  meta, tz, cache, a.min_age * 60): uid for g, uid in todo}
+                try:
+                    for f in as_completed(futs):
+                        u = f.result()
+                        units.append(u)
+                        append_journal(jf, u)
+                        n_new += 1
+                        prog.unit(len(units), len(tasks), u.get("n_frames", 0), t_units)
+                        if fail_after and n_new >= fail_after:
+                            os._exit(FAIL_EXIT)
+                except KeyboardInterrupt:
+                    for ff in futs:
+                        ff.cancel()
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    interrupted()
         else:
-            for i, (g, uid) in enumerate(tasks):
-                units.append(_scan_unit(g, uid, backend, th, a, work, thumbs_dir,
-                                        meta, tz, cache, a.min_age * 60))
-                prog.unit(i + 1, len(tasks), units[-1].get("n_frames", 0), t_units)
+            try:
+                for g, uid in todo:
+                    u = _scan_unit(g, uid, backend, th, a, work, thumbs_dir,
+                                   meta, tz, cache, a.min_age * 60)
+                    units.append(u)
+                    append_journal(jf, u)
+                    n_new += 1
+                    prog.unit(len(units), len(tasks), u.get("n_frames", 0), t_units)
+                    if fail_after and n_new >= fail_after:
+                        os._exit(FAIL_EXIT)
+            except KeyboardInterrupt:
+                interrupted()
     finally:
         prog.heartbeat_stop()
         shutil.rmtree(work, ignore_errors=True)
+    try:
+        jf.close()
+    except OSError:
+        pass
     prog.done(len(units_in), t_units)
     prog.close()
     units.sort(key=lambda u: u["files"][0]["path"])
     skipped.sort(key=lambda s: (s["path"], s["reason"]))
-    second_on = not a.no_second_opinion and (backend.name != "mock" or backend.second_on)
     settings = {"thresholds": {k: round(v, 4) for k, v in sorted(th.items())},
                 "min_age_min": a.min_age, "even_points": a.even_points, "scene_threshold": a.scene_threshold,
                 "exclude_list": exclude_src,
@@ -994,6 +1222,11 @@ def main(argv=None):
                               "size": a.review_size if export_dir else None,
                               "second_opinion": second_on if export_dir else None}}
     write_outputs(out, units, skipped, excluded, settings, a)
+    prune_thumbs(thumbs_dir, units)
+    try:
+        compact_journal(journal_path, want_journal, units)
+    except OSError as exc:
+        sys.stderr.write("warning: could not compact %s: %s\n" % (journal_path, exc))
     if export_dir:
         try:
             queue = export_tie_break(units, th, export_dir, provider, a.review_size,
