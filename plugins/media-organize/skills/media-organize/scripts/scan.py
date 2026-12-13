@@ -61,6 +61,7 @@ import json
 import os
 import re
 import sys
+import time
 from collections import Counter, defaultdict
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -68,6 +69,44 @@ import medialib as ml  # noqa: E402
 
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_revisar", "_duplicados"}
+
+
+# ---- incremental stderr progress (O-PROG, #125) --------------------------------
+# Local helper on purpose: the shared copy (scripts/medialib.py) must stay
+# byte-identical to shared/medialib.py (tools/sync_shared.py --check gate), so
+# these ~20 lines live here instead of there. Progress goes to stderr ONLY -
+# stdout is a contract (run_tests.py asserts byte-identical plans/stdout).
+# Lines carry counts only, never file names (privacy: stderr is pasted into
+# PRs). Small runs stay silent unless MEDIA_ORGANIZE_PROGRESS=1; large runs
+# (200+ items) always report. First and last call per (label, total) always
+# emit, so 0% and 100% are guaranteed; calls in between emit at most every
+# _PROG_EVERY_S seconds. Never \r/ANSI (Windows CI + log friendly).
+_PROG_MIN_TOTAL = 200
+_PROG_EVERY_S = 5.0
+_prog_last = {}
+
+
+def _progress_on(total):
+    flag = os.environ.get("MEDIA_ORGANIZE_PROGRESS", "")
+    if flag == "0":
+        return False
+    return total >= _PROG_MIN_TOTAL or flag == "1"
+
+
+def progress(label, cur, total, extra=""):
+    """Write one `[label cur/total]` (+ extra) line to stderr, throttled."""
+    if total <= 0 or not _progress_on(total):
+        return
+    now = time.monotonic()
+    key = (label, total)
+    if key in _prog_last and cur < total and now - _prog_last[key] < _PROG_EVERY_S:
+        return
+    _prog_last[key] = now
+    line = "[%s %d/%d]" % (label, cur, total)
+    if extra:
+        line += " " + extra
+    sys.stderr.write(line + "\n")
+    sys.stderr.flush()
 
 
 def parse_args(argv):
@@ -292,6 +331,7 @@ def main():
             fresh.append((root, p))
         else:
             files.append((root, p))
+    progress("scan 1/6 walk", len(walked), len(walked))
     # metadata first: units are formed from capture evidence (references/grouping.md).
     # Reading a fresh file is harmless; the whole final unit waits if any file is fresh.
     # Nested/overlapping sources walk the same file twice: scan it once.
@@ -320,11 +360,21 @@ def main():
              if ext_of(p) == "xmp" and os.path.abspath(p) not in ph_set]
     cache = ml.SharedCache(a["cache"]) if a["cache"] else None
     print(f"reading metadata of {len(paths)} files with exiftool ...", file=sys.stderr)
-    meta = ml.exiftool_json_cached(cache, paths, min_age_s=a["min_age"] * 60)
+    # exiftool runs one chunk at a time (same 500 as medialib.exiftool_json):
+    # chunk here so every chunk boundary is a progress line; merging the
+    # per-chunk dicts in order gives the same mapping as a single call.
+    meta = {}
+    progress("scan 2/6 exiftool", 0, len(paths))
+    for _c0 in range(0, len(paths), 500):
+        meta.update(ml.exiftool_json_cached(cache, paths[_c0:_c0 + 500],
+                                            min_age_s=a["min_age"] * 60))
+        progress("scan 2/6 exiftool", min(_c0 + 500, len(paths)), len(paths))
     if cache is not None:
         print("metadata cache: %d hits, %d misses (%s)" % (cache.hits(), cache.misses(), a["cache"]),
               file=sys.stderr)
+    progress("scan 3/6 units", 0, len(paths))
     groups, side_others, xstats = ml.build_units(dirs, meta, tz, no_read=ph_set, roots=roots)
+    progress("scan 3/6 units", len(paths), len(paths))
     others += side_others
     # G5: a listed file holds back its WHOLE capture unit (Live partner, XMP/AAE
     # sidecars, edited variants, Takeout jsons) - same rule as min-age and
@@ -404,7 +454,8 @@ def main():
         g["sensitive"] = is_sensitive(g["main"])
 
     planned = []
-    for g in groups:
+    progress("scan 4/6 dates", 0, len(groups))
+    for _di, g in enumerate(groups, 1):
         m = meta.get(os.path.abspath(g["main"]), {})
         xmps = [s for s in g["sidecars"] if s.lower().endswith(".xmp")]
         xmp = next((s for s in xmps if g["owner"][s] == g["main"]), None) or \
@@ -419,11 +470,13 @@ def main():
         g["burst"] = ml.tag(m, "BurstUUID") or ""
         g["runtime"] = ml.tag(m, "RunTimeValue") or 0
         planned.append(g)
+        progress("scan 4/6 dates", _di, len(groups))
 
     # ---- names -----------------------------------------------------------------
     buckets = defaultdict(list)
     review = []
-    for g in planned:
+    progress("scan 5/6 names", 0, len(planned))
+    for _ni, g in enumerate(planned, 1):
         d = g["date"]
         date_only_ok = a["date_only"] and d["status"] == "low-confidence" and d["datetime"] \
             and not any(f.startswith(("conflict", "uncorroborated")) for f in d["flags"])
@@ -444,6 +497,7 @@ def main():
             g["folder"], g["base"] = os.path.join(
                 dest, SENSITIVE_DIR if g["sensitive"] else "", "_revisar"), None
             review.append(g)
+        progress("scan 5/6 names", _ni, len(planned))
 
     ex_cache = {}
     src_set = frozenset(p.lower() for _, p in files)
@@ -486,7 +540,8 @@ def main():
         taken.add(key)
         return t
 
-    for g in planned:
+    progress("scan 6/6 write", 0, len(planned))
+    for _wi, g in enumerate(planned, 1):
         mk = ml.NSFW_MARKER if g["nsfw"] else ""
         edited = set(g["edited"])
 
@@ -516,6 +571,7 @@ def main():
             name = f"{prefix(p)}{mk}.{ext_of(p)}.json" if g.get("final") else os.path.basename(tj)
             ops.append({"group": g["main"], "role": "takeout-json", "src": tj,
                         "dst": target(g["folder"], name, tj)})
+        progress("scan 6/6 write", _wi, len(planned))
     noop = [op["src"] for op in ops if op["src"] == op["dst"]]
     ops = [op for op in ops if op["src"] != op["dst"]]
     for op in ops:

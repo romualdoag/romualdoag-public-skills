@@ -30,11 +30,50 @@ import json
 import os
 import shutil
 import sys
+import time
 from collections import OrderedDict
 from contextlib import nullcontext
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
+
+
+# ---- incremental stderr progress (O-PROG, #125) --------------------------------
+# Local helper on purpose: the shared copy (scripts/medialib.py) must stay
+# byte-identical to shared/medialib.py (tools/sync_shared.py --check gate), so
+# these ~20 lines live here instead of there. Progress goes to stderr ONLY -
+# stdout is a contract (run_tests.py asserts byte-identical apply output).
+# Lines carry counts (+ GB) only, never file names (privacy: stderr is pasted
+# into PRs). Small runs stay silent unless MEDIA_ORGANIZE_PROGRESS=1; large
+# runs (200+ items) always report. First and last call per (label, total)
+# always emit, so 0% and 100% are guaranteed; calls in between emit at most
+# every _PROG_EVERY_S seconds. Never \r/ANSI (Windows CI + log friendly).
+_PROG_MIN_TOTAL = 200
+_PROG_EVERY_S = 5.0
+_prog_last = {}
+
+
+def _progress_on(total):
+    flag = os.environ.get("MEDIA_ORGANIZE_PROGRESS", "")
+    if flag == "0":
+        return False
+    return total >= _PROG_MIN_TOTAL or flag == "1"
+
+
+def progress(label, cur, total, extra=""):
+    """Write one `[label cur/total]` (+ extra) line to stderr, throttled."""
+    if total <= 0 or not _progress_on(total):
+        return
+    now = time.monotonic()
+    key = (label, total)
+    if key in _prog_last and cur < total and now - _prog_last[key] < _PROG_EVERY_S:
+        return
+    _prog_last[key] = now
+    line = "[%s %d/%d]" % (label, cur, total)
+    if extra:
+        line += " " + extra
+    sys.stderr.write(line + "\n")
+    sys.stderr.flush()
 
 
 def sha256(path):
@@ -136,8 +175,13 @@ def main():
 
     # pre-flight: sources unchanged, targets free
     problems = []
+    total_ops = sum(len(ops) for ops in groups.values())
+    progress("apply 1/2 preflight", 0, total_ops)
+    _pi = 0
     for gid, ops in groups.items():
         for op in ops:
+            _pi += 1
+            progress("apply 1/2 preflight", _pi, total_ops)
             if op["dst"] in done_dst:
                 continue
             if not os.path.exists(op["src"]):
@@ -156,9 +200,19 @@ def main():
         sys.exit(1)
 
     n_groups = n_ops = 0
+    copy_lbl = "apply 2/2 " + mode
+    total_bytes = sum(op.get("size", 0) for ops in groups.values() for op in ops
+                      if op["dst"] not in done_dst)
+    done_bytes = 0
+
+    def _gb():
+        return "%.1f/%.1f GB" % (done_bytes / 1e9, total_bytes / 1e9)
+
     # dry-run (the default) must not leave anything behind, not even the journal
     with open(journal, "a", encoding="utf-8") if not dry else nullcontext() as jf:
-        for gid, ops in groups.items():
+        progress(copy_lbl, 0, len(groups), _gb())
+        for _ai, (gid, ops) in enumerate(groups.items(), 1):
+            progress(copy_lbl, _ai - 1, len(groups), _gb())
             todo = [op for op in ops if op["dst"] not in done_dst]
             if not todo:
                 continue
@@ -169,6 +223,7 @@ def main():
                     print(f"[dry-run] {mode} {op['src']} -> {op['dst']}")
                 n_groups += 1
                 n_ops += len(todo)
+                done_bytes += sum(op.get("size", 0) for op in todo)
                 continue
             done = []
             try:
@@ -191,6 +246,8 @@ def main():
             jf.flush()
             n_groups += 1
             n_ops += len(done)
+            done_bytes += sum(op.get("size", 0) for op in todo)
+        progress(copy_lbl, len(groups), len(groups), _gb())
     if not dry:
         import csv
         mapping = os.path.join(os.path.dirname(plan_path), "mapping.csv")

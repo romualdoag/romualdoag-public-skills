@@ -112,7 +112,11 @@ Sensitive material (made by `media-sensitive`):
   touched. Ask the user before using the flag.
 
 Read `PLAN_DIR/summary.txt` with the user: status counts, date sources,
-sequence suffixes, target years, skipped files, warnings.
+sequence suffixes, target years, skipped files, warnings. Long phases report
+incremental progress on stderr (`[scan 2/6 exiftool 34/120]`, `[apply 2/2 copy
+7/12 0.4/2.1 GB]`): counts only, never file names. Runs with fewer than 200
+files stay silent unless `MEDIA_ORGANIZE_PROGRESS=1`; stdout and all written
+files are byte-identical either way.
 
 ### 3. Review and recover dates
 `PLAN_DIR/review.csv` lists `suspicious`, `undated`, `low-confidence` and
