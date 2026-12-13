@@ -5,8 +5,15 @@ on:
     branches: [main, "wip/**"]
   pull_request:
     branches: [main, "wip/**"]
+    # `labeled` re-runs the workflow so adding the `ci-full` label (or removing
+    # it) recomputes the scope: heavy OS jobs only run under that label on PRs.
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
     inputs:
+      plugins:
+        description: "Space-separated plugin subset (default all). E.g. 'media-repair'."
+        type: string
+        default: all
       full_matrix:
         description: "Also run debian, fedora, archlinux, alpine, opensuse (slow; use before a release)"
         type: boolean
@@ -20,22 +27,65 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # CI-FAST (#168): maps changed files -> affected plugins (tests/ci/detect.sh,
+  # single source of truth, locally runnable). Pushes to main (and manual
+  # dispatches with plugins=all) run the full scope, exactly as before. PRs run
+  # only the affected suites on a lean OS set; shared code, CI files, the
+  # installer or the `ci-full` label select the full scope instead.
+  detect:
+    name: detect affected plugins
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      plugins: ${{ steps.scope.outputs.plugins }}
+      full: ${{ steps.scope.outputs.full }}
+      images: ${{ steps.scope.outputs.images }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0 # PR diffs need the base commit
+      - id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.sha }}
+          LABELS: ${{ join(github.event.pull_request.labels.*.name, ' ') }}
+          DISPATCH_PLUGINS: ${{ inputs.plugins }}
+          FULL_MATRIX: ${{ github.event_name == 'workflow_dispatch' && inputs.full_matrix }}
+        run: bash tests/ci/detect.sh
+
+  # Fail-before: cheap consistency gate (no toolchain). Suite jobs wait for it,
+  # so a broken catalog/frontmatter fails in ~1 min instead of after 40 min of
+  # runners. Also the only job that runs on docs-only PRs.
+  repo-check:
+    name: repo-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Repository consistency (fast, no toolchain)
+        run: python3 -I tests/check_repo.py
+
   linux:
-    name: ${{ matrix.image }}
+    name: ${{ matrix.plugin }} on ${{ matrix.image.image }}
+    if: needs.detect.outputs.plugins != '[]'
+    needs: [detect, repo-check]
     runs-on: ubuntu-latest
     timeout-minutes: 45
     container:
-      image: ${{ matrix.image }}
+      image: ${{ matrix.image.image }}
     strategy:
       fail-fast: false
       matrix:
-        # PRs and pushes: ubuntu only (+ the macos job) to keep CI fast. The full distro matrix runs
-        # only on a manual dispatch with full_matrix=true (e.g. before a release, R01).
-        # openSUSE's ffmpeg lacks codecs without Packman, a manual step the doctor refuses by design;
-        # that job asserts the refusal instead of the install.
-        include: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.full_matrix && '[{"image":"ubuntu:latest"},{"image":"debian:stable"},{"image":"fedora:latest"},{"image":"archlinux:latest"},{"image":"alpine:latest"},{"image":"opensuse/tumbleweed","expect_refusal":"1"}]' || '[{"image":"ubuntu:latest"}]') }}
+        # PRs and pushes: ubuntu only. The full distro matrix runs only on a
+        # manual dispatch with full_matrix=true (e.g. before a release, R01).
+        # openSUSE's ffmpeg lacks codecs without Packman, a manual step the doctor
+        # refuses to run by design; that job asserts the refusal instead of the install.
+        plugin: ${{ fromJSON(needs.detect.outputs.plugins) }}
+        image: ${{ fromJSON(needs.detect.outputs.images) }}
     env:
-      CI_EXPECT_DOCTOR_REFUSAL: ${{ matrix.expect_refusal || '0' }}
+      CI_PLUGINS: ${{ matrix.plugin }}
+      CI_EXPECT_DOCTOR_REFUSAL: ${{ matrix.image.expect_refusal || '0' }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Bootstrap (bash + git only)
@@ -46,19 +96,38 @@ jobs:
         run: bash tests/ci/run.sh
 
   macos:
-    name: macos-latest
+    name: ${{ matrix.plugin }} on macos-latest
+    # Heavy OS: full scope only (main pushes, dispatches, shared/CI changes, or
+    # the `ci-full` PR label). Lean PRs skip it.
+    if: needs.detect.outputs.full == 'true' && needs.detect.outputs.plugins != '[]'
+    needs: [detect, repo-check]
     runs-on: macos-latest
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: ${{ fromJSON(needs.detect.outputs.plugins) }}
+    env:
+      CI_PLUGINS: ${{ matrix.plugin }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Doctor --install --yes --all, plugin tests, repo checks
         run: bash tests/ci/run.sh
 
   windows:
-    name: windows-latest
+    name: ${{ matrix.plugin }} on windows-latest
+    # Heavy OS: full scope only (see macos).
+    if: needs.detect.outputs.full == 'true' && needs.detect.outputs.plugins != '[]'
+    needs: [detect, repo-check]
     runs-on: windows-latest
     # Full toolchain download (~10 min cold, cached after) + full suites + onnx venv.
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        plugin: ${{ fromJSON(needs.detect.outputs.plugins) }}
+    env:
+      CI_PLUGINS: ${{ matrix.plugin }}
     defaults:
       run:
         shell: bash # Git Bash (ships with the image)
@@ -79,12 +148,17 @@ jobs:
 
   windows-native:
     name: windows-native (pwsh only, no bash)
+    if: needs.detect.outputs.plugins != '[]'
+    needs: [detect, repo-check]
     runs-on: windows-latest
     # The whole job runs under pwsh: no `shell: bash` step anywhere. It proves
     # the documented native paths (the QUICKSTART-WINDOWS.md files: python.org
     # `py` + portable exiftool/ffmpeg, `py -I` scans, no Git Bash/WSL/admin)
     # work end to end.
     timeout-minutes: 60
+    env:
+      CI_PLUGINS_JSON: ${{ needs.detect.outputs.plugins }}
+      CI_FULL: ${{ needs.detect.outputs.full }}
     defaults:
       run:
         shell: pwsh
@@ -104,6 +178,7 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File plugins/media-organize/skills/media-organize/scripts/win-setup.ps1 -ToolsDir $tools -DownloadDir (Join-Path $env:RUNNER_TEMP "win-native-dl")
           Add-Content $env:GITHUB_PATH $tools
       - name: QUICKSTART smoke (py + portable tools, no bash)
+        if: needs.detect.outputs.full == 'true' || contains(needs.detect.outputs.plugins, '"media-organize"')
         run: |
           $ErrorActionPreference = "Stop"
           $w = Join-Path $env:RUNNER_TEMP "win-smoke"
@@ -112,7 +187,7 @@ jobs:
           ffmpeg -nostdin -hide_banner -v error -y -f lavfi -i color=red:size=64x48 -frames:v 1 "$w\src\foto.jpg"
           if ($LASTEXITCODE -ne 0) { throw "smoke fixture: ffmpeg failed" }
           exiftool -q -overwrite_original "-DateTimeOriginal=2023:05:06 07:08:09" "$w\src\foto.jpg"
-          if ($LASTEXITCODE -ne 0) { throw "smoke fixture: exiftool failed" }
+          if ($LASTEXITCODE -ne 0) { throw "exiftool failed" }
           py -I plugins/media-organize/skills/media-organize/scripts/scan.py "$w\src" --dest "$w\dest" --out "$w\plan" --tz America/Sao_Paulo --min-age 0 --cache ""
           if ($LASTEXITCODE -ne 0) { throw "smoke: scan.py failed" }
           $plan = Get-Content "$w\plan\plan.json" -Raw | ConvertFrom-Json
@@ -126,16 +201,19 @@ jobs:
           Add-Content $env:GITHUB_PATH $full
           "$full" | Out-File -FilePath $env:RUNNER_TEMP/win-native-full-dir.txt
       - name: Full media-organize suite (native, no bash)
+        if: needs.detect.outputs.full == 'true' || contains(needs.detect.outputs.plugins, '"media-organize"')
         run: |
           $full = Get-Content (Join-Path $env:RUNNER_TEMP "win-native-full-dir.txt")
           $env:PATH = "$full;" + $env:PATH
           py -I plugins/media-organize/tests/run_tests.py
       - name: Cache sensitive models (hash-pinned, ~100 MB once)
+        if: needs.detect.outputs.full == 'true' || contains(needs.detect.outputs.plugins, '"media-sensitive"')
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/win-native-cache
           key: win-native-sensitive-models-v1-${{ hashFiles('plugins/media-sensitive/skills/media-sensitive/scripts/models.json') }}
       - name: Sensitive setup (py deps + hash-verified models, no bash)
+        if: needs.detect.outputs.full == 'true' || contains(needs.detect.outputs.plugins, '"media-sensitive"')
         env:
           XDG_CACHE_HOME: ${{ runner.temp }}/win-native-cache
         run: |
@@ -144,6 +222,7 @@ jobs:
           powershell -NoProfile -ExecutionPolicy Bypass -File plugins/media-sensitive/skills/media-sensitive/scripts/win-setup.ps1 -VerifyOnly
           if ($LASTEXITCODE -ne 0) { throw "sensitive win-setup -VerifyOnly failed" }
       - name: Sensitive real-model suite + scan smoke (native, no bash)
+        if: needs.detect.outputs.full == 'true' || contains(needs.detect.outputs.plugins, '"media-sensitive"')
         env:
           XDG_CACHE_HOME: ${{ runner.temp }}/win-native-cache
         run: |
@@ -174,17 +253,26 @@ jobs:
       - name: Native-Windows holes (dedup/convert/repair/consolidate)
         run: |
           $ErrorActionPreference = "Stop"
-          $full = Get-Content (Join-Path $env:RUNNER_TEMP "win-native-full-dir.txt")
-          $env:PATH = "$full;" + $env:PATH
-          foreach ($t in @(
+          $full = $env:CI_FULL -eq 'true'
+          $affected = ($env:CI_PLUGINS_JSON | ConvertFrom-Json)
+          $testFiles = @(
             "plugins/media-dedup/tests/test_win_native.py",
             "plugins/media-convert/tests/test_win_native.py",
             "plugins/media-repair/tests/test_win_native.py",
-            "plugins/media-consolidate/tests/test_win_native.py")) {
+            "plugins/media-consolidate/tests/test_win_native.py")
+          $fullDir = Get-Content (Join-Path $env:RUNNER_TEMP "win-native-full-dir.txt")
+          $env:PATH = "$fullDir;" + $env:PATH
+          $ran = 0
+          foreach ($t in $testFiles) {
+            $p = ($t -split '/')[1]
+            if (-not ($full -or ($affected -contains $p))) { Write-Host "skip (unaffected): $t"; continue }
             py -I $t
             if ($LASTEXITCODE -ne 0) { throw "native holes failed: $t" }
+            $ran += 1
           }
+          if ($ran -eq 0) { Write-Host "holes: nothing affected, nothing ran" }
       - name: Real spawn pool on native Windows (dedup ProcessPoolExecutor)
+        if: needs.detect.outputs.full == 'true' || contains(needs.detect.outputs.plugins, '"media-dedup"')
         run: |
           $ErrorActionPreference = "Stop"
           $full = Get-Content (Join-Path $env:RUNNER_TEMP "win-native-full-dir.txt")
@@ -193,3 +281,28 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "dedup pool unit tests failed" }
           py -I plugins/media-dedup/tests/test_parallel.py ParallelScan.test_workers_1_vs_n_identical
           if ($LASTEXITCODE -ne 0) { throw "dedup workers-1-vs-N (real spawn) failed" }
+
+  # Stable single gate for branch protection: passes only when every required
+  # job succeeded or was legitimately skipped (lean PRs skip heavy OS jobs).
+  gate:
+    name: ci-gate
+    if: always()
+    needs: [detect, repo-check, linux, macos, windows, windows-native]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Aggregate results
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys
+          needs = json.loads(os.environ["NEEDS"])
+          states = {k: v.get("result") for k, v in needs.items()}
+          bad = sorted(f"{k}={r}" for k, r in states.items() if r not in ("success", "skipped"))
+          print("results: " + ", ".join(f"{k}={r}" for k, r in sorted(states.items())))
+          if bad:
+              print("FAIL: " + ", ".join(bad))
+              sys.exit(1)
+          print("ci-gate: OK")
+          EOF
