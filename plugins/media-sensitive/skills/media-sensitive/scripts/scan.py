@@ -27,6 +27,12 @@ Usage:
   --scene-threshold X  ffmpeg scene-change threshold (default 0.3)
   --tz ZONE            time zone for UTC-based date sources (default: local; e.g. America/Sao_Paulo)
   --mock FILE          classifier scores from a JSON file (tests only; see classify.py)
+  --progress on|off    stderr progress lines (default: on): `walk: N files`,
+                       `exiftool: batch i/k`, per-unit `unidades: [i/N]
+                       (f frames) Ts, ETA ~Ms`, plus a heartbeat every 30 s
+                       inside long phases (scene decode, unit scan). Counters
+                       only, never paths; stdout and plan.json are identical
+                       in both modes.
   --export-review DIR  OPT-IN agent tie-break export (S06, off by default): writes size px
                        UNBLURRED hit frames + review_queue.json for `review` units where the
                        two local models genuinely disagree (one says review, the other says
@@ -63,6 +69,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from collections import defaultdict
 
@@ -78,6 +85,128 @@ VERSION = "0.1.0"
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_revisar", "_duplicados", "_sensivel"}
 SF_DATALESS = 0x40000000  # macOS: iCloud/File Provider placeholder not downloaded
+
+EXIFTOOL_PROGRESS_BATCH = 100  # files per `exiftool: batch i/k` line (reporting only)
+HEARTBEAT_EVERY_S = 30.0  # heartbeat cadence inside long phases (S-PROG)
+HEARTBEAT_ENV = "MEDIA_SENSITIVE_HEARTBEAT_S"  # tests: override the cadence
+
+
+def _fmt_dur(s):
+    """Compact duration for ETA lines: 45s, 3m10s, 1h02m (always after `~`)."""
+    s = max(0.0, float(s))
+    if s < 60:
+        return "%ds" % int(round(s))
+    if s < 3600:
+        m = int(s // 60)
+        return "%dm%02ds" % (m, int(round(s - m * 60)))
+    h = int(s // 3600)
+    return "%dh%02dm" % (h, int(round((s - h * 3600) / 60)))
+
+
+def _heartbeat_interval():
+    try:
+        v = float(os.environ.get(HEARTBEAT_ENV, "") or 0)
+    except ValueError:
+        return HEARTBEAT_EVERY_S
+    return v if v > 0 else HEARTBEAT_EVERY_S
+
+
+class _Progress:
+    """stderr-only progress (S-PROG): counters and durations, never paths (P12).
+
+    stdout and plan.json are untouched, so `--progress on` and `off` produce
+    byte-identical results. On a tty the current line is redrawn (`\\r`); anywhere
+    else (pipes, logs, CI) every update is a plain `\\n` line - never `\\r`/ANSI.
+    """
+
+    def __init__(self, enabled):
+        self.enabled = enabled
+        try:
+            self.tty = sys.stderr.isatty()
+        except Exception:
+            self.tty = False
+        self.state = ""
+        self._hb = None
+
+    def _emit(self, msg):
+        if not self.enabled:
+            return
+        try:
+            if self.tty:
+                sys.stderr.write("\r" + msg + "\x1b[K")
+            else:
+                sys.stderr.write(msg + "\n")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+
+    def walk(self, n):
+        self._emit("walk: %d files" % n)
+
+    def batch(self, phase, i, n):
+        self._emit("%s: batch %d/%d" % (phase, i, n))
+
+    def unit(self, i, n, frames, t0):
+        self.state = "[%d/%d]" % (i, n)
+        el = time.time() - t0
+        if i > 0 and n > 0:
+            eta = el / i * (n - i)
+            self._emit("unidades: [%d/%d] (%d frames) %.1fs, ETA ~%s" % (i, n, frames, el, _fmt_dur(eta)))
+        else:
+            self._emit("unidades: [%d/%d] (%d frames) %.1fs, ETA ~?" % (i, n, frames, el))
+
+    def heartbeat_start(self, label, interval=None):
+        if not self.enabled:
+            return
+        secs = interval if interval else _heartbeat_interval()
+        if not secs or secs <= 0:
+            return
+        stop = threading.Event()
+        t0 = time.time()
+
+        def loop():
+            while not stop.wait(secs):
+                state = (" %s" % self.state) if self.state else ""
+                self._emit("heartbeat: %s%s, %s elapsed" % (label, state, _fmt_dur(time.time() - t0)))
+
+        th = threading.Thread(target=loop, daemon=True)
+        self._hb = (th, stop)
+        th.start()
+
+    def heartbeat_stop(self):
+        hb, self._hb = self._hb, None
+        if hb:
+            th, stop = hb
+            stop.set()
+            th.join(timeout=10)
+
+    def done(self, n, t0):
+        self.state = ""
+        self._emit("done: %d units, %s total" % (n, _fmt_dur(time.time() - t0)))
+
+    def close(self):
+        if self.enabled and self.tty:
+            try:
+                sys.stderr.write("\n")
+                sys.stderr.flush()
+            except (OSError, ValueError):
+                pass
+
+
+def exiftool_batched(paths, prog=None, extra=None):
+    """ml.exiftool_json in progress-sized batches. The merged dict is identical
+    to a single call (keyed by abspath), so batching is reporting-only."""
+    paths = list(paths)
+    if not paths:
+        return {}
+    out = {}
+    total = (len(paths) + EXIFTOOL_PROGRESS_BATCH - 1) // EXIFTOOL_PROGRESS_BATCH
+    for i in range(total):
+        part = paths[i * EXIFTOOL_PROGRESS_BATCH:(i + 1) * EXIFTOOL_PROGRESS_BATCH]
+        out.update(ml.exiftool_json(part, extra=extra))
+        if prog is not None:
+            prog.batch("exiftool", i + 1, total)
+    return out
 
 
 def ext_of(p):
@@ -163,12 +292,11 @@ def stem_groups(files):
     return groups
 
 
-def find_excluded(files):
+def find_excluded(files, prog=None):
     """Return ([{path, rel, reason, detail}], unreadable paths). Reads metadata/headers only."""
     roots = {p: r for r, p in files}
     media = [p for _, p in files if ext_of(p) in ml.MEDIA_EXT and not is_placeholder(p)]
-    meta = ml.exiftool_json(media, extra=["-FileType", "-MIMEType", "-ContentIdentifier", "-MediaGroupUUID"]) \
-        if media else {}
+    meta = exiftool_batched(media, prog, extra=["-FileType", "-MIMEType", "-ContentIdentifier", "-MediaGroupUUID"])
     why, unreadable = {}, set()
     for p in media:
         m = meta.get(os.path.abspath(p))
@@ -626,12 +754,15 @@ def main(argv=None):
     ap.add_argument("--scene-threshold", type=float, default=0.3)
     ap.add_argument("--tz", default="local")
     ap.add_argument("--mock")
+    ap.add_argument("--progress", choices=("on", "off"), default="on",
+                    help="stderr progress lines (default: on); stdout/plan.json identical either way")
     ap.add_argument("--export-review", default=None)
     ap.add_argument("--tie-break-provider", default=None)
     ap.add_argument("--review-size", type=int, default=384)
     a = ap.parse_args(argv)
     if not a.mock:
         _maybe_reexec(sys.argv[1:] if argv is None else argv)
+    prog = _Progress(a.progress == "on")
 
     roots = [os.path.realpath(r) for r in a.roots]
     for r in roots:
@@ -699,6 +830,7 @@ def main(argv=None):
     files, placeholders, fresh = [], set(), set()
     for root, p in walk(roots, skipped):
         files.append((root, p))
+    prog.walk(len(files))
     # G5: files the user listed (e.g. repair-first from media-repair). Loaded
     # here, applied per whole unit AFTER the S09 exclusion below: S09 runs on
     # the full walk first, so a listed still never leaks its motion part into
@@ -714,7 +846,7 @@ def main(argv=None):
     # User rule: Live Photo units and HEIC/HEIF files are excluded BEFORE any decode, frame, thumbnail
     # or model call (only metadata/headers are read).
     try:
-        excluded, unreadable = find_excluded(files)
+        excluded, unreadable = find_excluded(files, prog)
     except RuntimeError as exc:
         sys.stderr.write("Cannot scan: %s\nWithout exiftool the Live Photo/HEIC exclusion cannot be "
                          "verified, so nothing was scanned.\n" % exc)
@@ -745,7 +877,7 @@ def main(argv=None):
             [p for info in dirs.values() for _, p in info["side"].values()
              if p.lower().endswith(".xmp") and os.path.abspath(p) not in noread]
     try:
-        meta = ml.exiftool_json(paths)
+        meta = exiftool_batched(paths, prog)
     except RuntimeError as exc:
         sys.stderr.write("WARNING: %s - embedded dates unavailable; only filename dates are used.\n" % exc)
         meta = {}
@@ -776,8 +908,10 @@ def main(argv=None):
     # for the capture dates.
     work = tempfile.mkdtemp(prefix="media-sensitive-")
     units = []
+    prog.heartbeat_start("unidades")  # covers scene_times + scan_group (long videos)
+    t_units = time.time()
     try:
-        for g in units_in:
+        for idx, g in enumerate(units_in):
             uid = hashlib.sha256(g["members"][0].encode("utf-8", "surrogateescape")).hexdigest()[:16]
             res = scan_group(g, uid, backend, th, a, work, thumbs_dir)
             res["id"] = uid
@@ -789,8 +923,12 @@ def main(argv=None):
             res["sidecars"] = [file_rec(p, g["root"], "sidecar", cache, a.min_age * 60)
                                for p in sorted(set(g["sidecars"]) | set(g["takeouts"].values()))]
             units.append(res)
+            prog.unit(idx + 1, len(units_in), res.get("n_frames", 0), t_units)
     finally:
+        prog.heartbeat_stop()
         shutil.rmtree(work, ignore_errors=True)
+    prog.done(len(units_in), t_units)
+    prog.close()
     units.sort(key=lambda u: u["files"][0]["path"])
     skipped.sort(key=lambda s: (s["path"], s["reason"]))
     second_on = not a.no_second_opinion and (backend.name != "mock" or backend.second_on)
