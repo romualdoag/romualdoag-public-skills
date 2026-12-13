@@ -42,6 +42,23 @@ esac
 if [ "$(id -u)" = 0 ]; then echo "running as root (sudo present: $(command -v sudo >/dev/null 2>&1 && echo yes || echo no))"; fi
 
 refused=0
+# CI-FAST (#168): required tools first, per plugin, so each per-plugin job
+# stands alone. Full runs used to rely on install order (an earlier plugin's
+# --all pulled in python3/ffmpeg for later ones); in isolation an --all plan
+# can abort on an unpackaged optional (e.g. untrunc on ubuntu) before the
+# required tools land. The --all loop below is unchanged.
+for p in $plugins; do
+  doctor="plugins/$p/skills/$p/scripts/check_prereqs.sh"
+  echo "::group::doctor --install --yes, required only ($p)"
+  out="$(bash "$doctor" --install --yes 2>&1)"; rc=$?
+  printf '%s\n' "$out"
+  echo "::endgroup::"
+  if [ "${CI_EXPECT_DOCTOR_REFUSAL:-0}" = 1 ] && printf '%s' "$out" | grep -q '^REFUSING to install'; then
+    if [ $rc -ne 0 ]; then echo "OK ($p): doctor refused by design (rc=$rc)"; refused=$((refused + 1)); continue; fi
+    echo "FAIL ($p): doctor printed REFUSING but exited 0"; fail=1; continue
+  fi
+  if [ $rc -ne 0 ]; then echo "FAIL ($p): doctor --install (required) exited $rc"; fail=1; fi
+done
 for p in $plugins; do
   doctor="plugins/$p/skills/$p/scripts/check_prereqs.sh"
   echo "::group::doctor --install --yes --all ($p)"
