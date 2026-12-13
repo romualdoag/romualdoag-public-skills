@@ -22,6 +22,7 @@ import json
 import os
 import pickle
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -74,10 +75,32 @@ def make_fake_bin(tmp):
                  "sys.argv = ['exiftool'] + sys.argv[1:]\n"
                  "runpy.run_path(%r, run_name='__main__')\n" % fake_py)
     os.chmod(shim, 0o755)
-    # Windows resolves exiftool via PATHEXT (.bat), never a bare extensionless file.
+    # NOTE: a .bat twin is shipped for documentation, but Windows CreateProcess
+    # never runs .bat without a shell, so subprocess(["exiftool", ...]) skips it
+    # and finds the real tool. On native Windows the tests below therefore use
+    # the REAL exiftool (present in CI) instead of the fake.
     with open(os.path.join(bindir, "exiftool.bat"), "w", encoding="utf-8") as fh:
         fh.write('@py -I "%s" %%*\n' % fake_py)
     return bindir
+
+
+def write_jpeg(path):
+    """Minimal valid JPEG (SOI/APP0/DQT/SOF0 64x48/DHT/SOS/EOI): exiftool reads
+    FileType + dimensions without decoding, on every platform."""
+    def chunk(marker, payload):
+        return b"\xff" + marker + struct.pack(">H", len(payload) + 2) + payload
+    out = bytearray(b"\xff\xd8")
+    out += chunk(b"\xe0", b"JFIF\x00\x01\x02\x00\x00\x01\x00\x01\x00\x00")
+    out += chunk(b"\xdb", b"\x00" + bytes(range(64)))
+    sof0 = struct.pack(">BHHB", 8, 48, 64, 3)
+    for cid, samp in ((1, 0x22), (2, 0x11), (3, 0x11)):
+        sof0 += struct.pack(">BBB", cid, samp, 0)
+    out += chunk(b"\xc0", sof0)
+    out += chunk(b"\xc4", b"\x00" * 29)
+    out += chunk(b"\xda", b"\x03\x01\x00\x02\x11\x03\x11\x00\x3f\x00") + b"\xd2\xcf\x20"
+    out += b"\xff\xd9"
+    with open(path, "wb") as fh:
+        fh.write(bytes(out))
 
 
 def child(code, env, cjk_args=()):
@@ -99,21 +122,44 @@ class WinNative(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_winnative_"))
         cls.bindir = make_fake_bin(cls.tmp)
+        # On native Windows the fake cannot run (CreateProcess skips .bat),
+        # so the tests use the REAL exiftool there (present in CI); elsewhere
+        # the hermetic fake drives the fail-before simulation.
+        cls.use_fake = os.name != "nt"
         cls.env = dict(os.environ)
-        cls.env["PATH"] = cls.bindir + os.pathsep + cls.env.get("PATH", "")
+        if cls.use_fake:
+            cls.env["PATH"] = cls.bindir + os.pathsep + cls.env.get("PATH", "")
+        elif not shutil.which("exiftool"):
+            raise unittest.SkipTest("native Windows needs a real exiftool")
+        cls.real_exiftool = shutil.which("exiftool")
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _fixture_jpegs(self, lib, names):
+        """Byte-identical valid JPEG twins. With the real tool, stamp the
+        capture date on the first, THEN copy: identical files, real metadata."""
+        first = os.path.join(lib, names[0])
+        write_jpeg(first)
+        if not self.use_fake:
+            subprocess.run([self.real_exiftool, "-overwrite_original",
+                            "-ExifIFD:DateTimeOriginal=2023:05:06 07:08:09", first],
+                           check=True, capture_output=True)
+        for n in names[1:]:
+            shutil.copy2(first, os.path.join(lib, n))
 
     def test_exiftool_json_utf8(self):
         """exiftool -j is UTF-8: CJK SourceFile keys must survive the decode."""
         lib = os.path.join(self.tmp, "lib1")
         os.makedirs(lib)
         names = ["日本語-foto.jpg", "ação-na-serra.jpg"]
-        for n in names:
-            with open(os.path.join(lib, n), "wb") as fh:
-                fh.write(os.urandom(4096))
+        if self.use_fake:
+            for n in names:
+                with open(os.path.join(lib, n), "wb") as fh:
+                    fh.write(os.urandom(4096))
+        else:
+            self._fixture_jpegs(lib, names)
         code = ("import json, os, sys; sys.path.insert(0, %r); "
                 "import medialib as ml; "
                 "out = ml.exiftool_json([os.path.join(%r, n) for n in %r]); "
@@ -132,17 +178,25 @@ class WinNative(unittest.TestCase):
                 "print(json.dumps(sc.tool_versions(), ensure_ascii=False))" % SCRIPTS)
         r = child(code, self.env)
         self.assertEqual(r.returncode, 0, "tool_versions crashed:\n" + r.stderr[-2000:])
-        self.assertEqual(json.loads(r.stdout)["exiftool"], "13.68 José")
+        if self.use_fake:
+            self.assertEqual(json.loads(r.stdout)["exiftool"], "13.68 José")
+        else:
+            # real tool: must report a version, never missing/unknown/crash.
+            ver = json.loads(r.stdout)["exiftool"]
+            self.assertTrue(ver and ver not in ("missing", "unknown"), ver)
 
     def test_scan_exact_only_cjk_end_to_end(self):
         """scan --exact-only over CJK names: plan/csv/summary land WITH metadata."""
         lib = os.path.join(self.tmp, "lib2")
         os.makedirs(lib)
-        payload = os.urandom(65536)
         names = ["日本語-foto.jpg", "日本語-foto-copia.jpg"]
-        for n in names:
-            with open(os.path.join(lib, n), "wb") as fh:
-                fh.write(payload)
+        if self.use_fake:
+            payload = os.urandom(65536)
+            for n in names:
+                with open(os.path.join(lib, n), "wb") as fh:
+                    fh.write(payload)
+        else:
+            self._fixture_jpegs(lib, names)
         out = os.path.join(self.tmp, "plan2")
         r = child_scan(self.env, lib, "--out", out, "--min-age", "0",
                        "--workers", "1", "--cache", "", "--exact-only", "--no-thumbs")

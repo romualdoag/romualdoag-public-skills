@@ -18,6 +18,7 @@ replace-log.jsonl UTF-8 pin (CJK record must land intact, not crash the run).
 import hashlib
 import json
 import os
+import shutil
 import struct
 import subprocess
 import sys
@@ -104,7 +105,13 @@ class WinNative(unittest.TestCase):
     def setUpClass(cls):
         cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="repair_winnative_"))
         cls.env = dict(os.environ)
-        cls.env["PATH"] = make_fake_bin(cls.tmp) + os.pathsep + cls.env.get("PATH", "")
+        # Windows CreateProcess never runs the .bat fakes without a shell, so
+        # on native Windows the REAL tools (present in CI) are used; elsewhere
+        # the hermetic fakes below drive the suite.
+        if os.name != "nt":
+            cls.env["PATH"] = make_fake_bin(cls.tmp) + os.pathsep + cls.env.get("PATH", "")
+        elif not shutil.which("ffprobe") or not shutil.which("ffmpeg"):
+            raise unittest.SkipTest("native Windows needs real ffprobe/ffmpeg")
         lib = os.path.join(cls.tmp, "lib")
         os.makedirs(lib)
         cls.orig = os.path.join(lib, "日本語-original.png")
