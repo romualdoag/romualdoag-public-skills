@@ -198,18 +198,29 @@ def lock_path(state_dir):
 
 
 def _pid_alive(pid):
-    """True when a process with this pid exists. os.kill(pid, 0) is the POSIX
-    existence probe; on native Windows it is not a probe (TerminateProcess
-    semantics), so use a read-only handle probe there instead."""
+    """True when a process with this pid exists AND is still running.
+
+    os.kill(pid, 0) is the POSIX existence probe; on native Windows it is not
+    a probe (TerminateProcess semantics), so a read-only handle probe is used
+    there instead. Note an open handle alone is not enough: a reaped child
+    whose parent still holds its handle must read as dead, so the exit code
+    (STILL_ACTIVE while running) decides, not the handle.
+    """
     if os.name == "nt":
         try:
             import ctypes
             SYNCHRONIZE = 0x00100000
+            STILL_ACTIVE = 259
             h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, pid)
             if not h:
                 return False
-            ctypes.windll.kernel32.CloseHandle(h)
-            return True
+            try:
+                code = ctypes.wintypes.DWORD()
+                if not ctypes.windll.kernel32.GetExitCodeProcess(h, ctypes.byref(code)):
+                    return False
+                return code.value == STILL_ACTIVE
+            finally:
+                ctypes.windll.kernel32.CloseHandle(h)
         except Exception:
             return False
     try:
