@@ -207,9 +207,13 @@ def diagnose_fast(path):
     return json.loads(p.stdout)
 
 
-def run_scan(*args):
+def run_scan(*args, env=None):
+    import os as _os
+    e = dict(_os.environ)
+    if env:
+        e.update(env)
     return subprocess.run([sys.executable, "-I", SCAN, *args],
-                          capture_output=True, text=True)
+                          capture_output=True, text=True, env=e)
 
 
 def scan_records(out):
@@ -282,6 +286,39 @@ def test_fast_parity(w):
     return results
 
 
+def test_scrub_addrs():
+    """diagnose._scrub: Windows MSVC %p has no 0x prefix (`[h264 @ 000001EF…]`).
+
+    Journals must be byte-identical across processes (resume, --jobs N), so
+    every address form must converge to 0xADDR. Pure unit test: no ffmpeg.
+    Fails on the pre-fix _scrub (bare-hex passes through -> windows-latest
+    `byte-identical` failures, PR #151)."""
+    import importlib.util as _ilu
+    spec = _ilu.spec_from_file_location("media_repair_diagnose", DIAG)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    scrub = mod._scrub
+    results = []
+    results.append(("scrub: glibc 0x address normalized",
+                    scrub("[h264 @ 0x55a3f2c1e340] Invalid NAL unit size (3120 > 2955).")
+                    == "[h264 @ 0xADDR] Invalid NAL unit size (3120 > 2955)."))
+    results.append(("scrub: windows bare-hex address normalized",
+                    scrub("[h264 @ 000001ef0211e140] Invalid NAL unit size (3120 > 2955).")
+                    == "[h264 @ 0xADDR] Invalid NAL unit size (3120 > 2955)."))
+    results.append(("scrub: windows uppercase address normalized",
+                    scrub("[mjpeg @ 0000023A4F5E1230] overread 8")
+                    == "[mjpeg @ 0xADDR] overread 8"))
+    a = scrub("[mjpeg @ 000001ef0211e140] overread 8")
+    b = scrub("[mjpeg @ 00000ABCDEF12345] overread 8")
+    c = scrub("[mjpeg @ 0x6029f6526840] overread 8")
+    results.append(("scrub: cross-process addresses converge", a == b == c == "[mjpeg @ 0xADDR] overread 8"))
+    line = scrub("[h264 @ 000001ef0211e140] Invalid NAL unit size (3120 > 2955).")
+    results.append(("scrub: sizes preserved",
+                    "3120" in line and "2955" in line and "000001ef" not in line))
+    results.append(("scrub: idempotent", scrub(line) == line))
+    return results
+
+
 def _scan_fixtures(w, tag):
     """Small synthetic library for the scan tests: healthy clip, truncated photo, zeroed file."""
     import shutil as _shutil
@@ -335,6 +372,119 @@ def test_scan_resume(w):
         results.append(("scan: verdicts preserved (OK/TRUNCATED/ZEROED)", v == {"OK", "TRUNCATED", "ZEROED"}))
     except Exception as e:  # noqa: BLE001
         results.append((f"scan: resume ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
+def test_scan_interrupt_resume(w):
+    """scan.py X-RESUME #147 (fail-before): SIGKILL mid-scan, resume -> byte-identical journal."""
+    results = []
+    try:
+        src = _scan_fixtures(w, "interrupt")
+        out = os.path.join(w, "scanout-interrupt")
+        # --no-cache isolates the journal mechanism under test (no shared-cache help)
+        nocache = ["--no-cache"]
+        r1 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0", *nocache)
+        results.append(("scan: reference run exits 0", r1.returncode == 0))
+        if r1.returncode != 0:
+            return results
+        jl = os.path.join(out, "diagnose.jsonl")
+        with open(jl, "rb") as fh:
+            ref = fh.read()
+        n_ref = len([l for l in ref.splitlines() if l.strip()])
+        results.append(("scan: reference journal has 3 lines", n_ref == 3))
+        with open(os.path.join(out, "repair-list.csv"), "rb") as fh:
+            ref_csv = fh.read()
+        os.remove(jl)
+        r2 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0",
+                      *nocache, env={"REPAIR_TEST_CRASH_AFTER": "1"})
+        results.append(("scan: crashed mid-scan (rc=%d)" % r2.returncode, r2.returncode != 0))
+        if not os.path.isfile(jl):
+            results.append(("scan: journal kept after kill", False))
+            return results
+        with open(jl, "rb") as fh:
+            partial = [l for l in fh.read().splitlines() if l.strip()]
+        results.append(("scan: journal partial at kill (%d of %d)" % (len(partial), n_ref),
+                        0 < len(partial) < n_ref))
+        r3 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0", *nocache)
+        results.append(("scan: resume exits 0", r3.returncode == 0))
+        with open(jl, "rb") as fh:
+            results.append(("scan: resumed journal byte-identical to the full run",
+                            fh.read() == ref))
+        with open(os.path.join(out, "repair-list.csv"), "rb") as fh:
+            results.append(("scan: resumed repair-list.csv byte-identical",
+                            fh.read() == ref_csv))
+        st = scan_stats(out)
+        results.append(("scan: resume reused the killed run's unit",
+                        st.get("reused") == len(partial) and st.get("diagnosed") == n_ref - len(partial)))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"scan: interrupt resume ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
+def test_scan_ctrlc_resume(w):
+    """scan.py X-RESUME #147: Ctrl+C mid-scan -> exit 130, no traceback, resume byte-identical."""
+    results = []
+    try:
+        src = _scan_fixtures(w, "ctrlc")
+        out = os.path.join(w, "scanout-ctrlc")
+        # --no-cache isolates the journal mechanism under test (no shared-cache help)
+        nocache = ["--no-cache"]
+        r1 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0", *nocache)
+        results.append(("scan: reference run exits 0", r1.returncode == 0))
+        if r1.returncode != 0:
+            return results
+        jl = os.path.join(out, "diagnose.jsonl")
+        with open(jl, "rb") as fh:
+            ref = fh.read()
+        os.remove(jl)
+        r2 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0",
+                      *nocache, env={"REPAIR_TEST_INTERRUPT_AFTER": "0"})
+        results.append(("scan: Ctrl+C exits 130 (rc=%d)" % r2.returncode, r2.returncode == 130))
+        results.append(("scan: no traceback on Ctrl+C", "Traceback" not in (r2.stderr or "")))
+        results.append(("scan: resume hint on Ctrl+C", "resume" in (r2.stderr or "").lower()))
+        r3 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0", *nocache)
+        results.append(("scan: resume after Ctrl+C exits 0", r3.returncode == 0))
+        with open(jl, "rb") as fh:
+            results.append(("scan: resumed journal byte-identical to the full run",
+                            fh.read() == ref))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"scan: ctrlc resume ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
+def test_scan_mode_revalidates(w):
+    """scan.py X-RESUME #147: a flag change re-processes (no stale fast verdicts); jobs don't move bytes."""
+    results = []
+    try:
+        src = _scan_fixtures(w, "mode")
+        out = os.path.join(w, "scanout-mode")
+        cache = os.path.join(w, "cache-mode.sqlite3")
+        r1 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0",
+                      "--cache", cache, "--fast")
+        results.append(("scan: --fast run exits 0", r1.returncode == 0))
+        if r1.returncode != 0:
+            return results
+        recs = scan_records(out)
+        results.append(("scan: journal lines carry the mode",
+                        all(r.get("mode") == "fast" for r in recs.values())))
+        r2 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0", "--cache", cache)
+        st2 = scan_stats(out)
+        results.append(("scan: flag change re-processes every file (no stale reuse)",
+                        st2.get("diagnosed") == 3 and st2.get("reused") == 0))
+        recs2 = scan_records(out)
+        results.append(("scan: re-processed lines carry the new mode",
+                        all(r.get("mode") == "default" for r in recs2.values())))
+        with open(os.path.join(out, "diagnose.jsonl"), "rb") as fh:
+            ref = fh.read()
+        out2 = os.path.join(w, "scanout-mode-j4")
+        r3 = run_scan(src, "--out", out2, "--jobs", "4", "--min-age", "0",
+                      "--cache", os.path.join(w, "cache-mode-j4.sqlite3"))
+        results.append(("scan: --jobs 4 run exits 0", r3.returncode == 0))
+        with open(os.path.join(out2, "diagnose.jsonl"), "rb") as fh:
+            results.append(("scan: --jobs 4 journal byte-identical to --jobs 1",
+                            fh.read() == ref))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"scan: mode revalidation ({e})", False))
     return [(n, ok) for n, ok, *_ in results]
 
 
@@ -564,7 +714,20 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     print()
+    for name, ok in test_scrub_addrs():
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
     for name, ok in test_scan_resume(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_scan_interrupt_resume(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_scan_ctrlc_resume(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_scan_mode_revalidates(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_cache(w):

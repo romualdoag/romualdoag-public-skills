@@ -255,13 +255,13 @@ def zip_sources(paths, base):
 
 # ---------------------------------------------------------------- full run
 
-def init_state(base, name, sources, dest, skips, extra=()):
+def init_state(base, name, sources, dest, skips, extra=(), min_age="0"):
     state = os.path.join(base, name)
     args = ["init", "--state", state]
     for src in sources:
         args += ["--source", src]
     args += ["--dest", dest, "--tz", "America/Sao_Paulo",
-             "--work-mode", "copy", "--min-age", "0"]
+             "--work-mode", "copy", "--min-age", min_age]
     for s in skips:
         args += ["--skip", s]
     args += list(extra)
@@ -588,6 +588,183 @@ def test_crash_resume(base):
           "t5b DEST has the converted AVI after resume")
     bdir = os.path.join(base, "t5b", "media-convert-backup")
     check(os.path.isdir(bdir), "t5b convert backup exists after resume")
+
+
+def test_scan_resume_intake(base):
+    """T5c (X-RESUME #147, fail-before): kill mid-intake-scan, resume -> plan.json byte-identical."""
+    paths = build_sources(os.path.join(base, "t5c-src"))
+    os.makedirs(os.path.join(base, "t5c"), exist_ok=True)
+    zips = zip_sources(paths, os.path.join(base, "t5c"))
+    dest = os.path.join(base, "t5c", "dest")
+    srcs = zips  # archives: the resume path that skips re-listing
+    state = init_state(base, "t5c-state", srcs, dest,
+                       ["dedup", "repair", "sensitive", "convert"])
+    p = con("scan", "--state", state, "intake")
+    check(p.returncode == 0, "t5c reference intake scan rc=%d" % p.returncode)
+    if p.returncode != 0:
+        raise _Abort("t5c reference scan failed")
+    ref_path = os.path.join(state, "plans", "00-intake", "plan.json")
+    jl = os.path.join(state, "plans", "00-intake", "intake.jsonl")
+    with open(ref_path, "rb") as fh:
+        ref = fh.read()
+    ref_items = json.loads(ref.decode("utf-8"))["items"]
+    req(len(ref_items) > 0, "t5c reference plan non-empty")
+    first = os.path.abspath(zips[0])
+    n_first = sum(1 for i in ref_items if i["src"].startswith(first + " :: "))
+    req(n_first > 0, "t5c first source has items to crash inside the second one")
+    os.remove(ref_path)
+    os.remove(jl)
+    # crash on the 3rd item of the second source: the first source stays
+    # journaled done, the second one partial
+    p = con("scan", "--state", state, "intake",
+            env={"CONSOLIDATE_TEST_CRASH_AFTER": str(n_first + 2)})
+    check(p.returncode not in (0,), "t5c crashed mid-intake-scan (rc=%d)" % p.returncode)
+    check(not os.path.isfile(ref_path), "t5c no plan.json after crash (written only at the end)")
+    req(os.path.isfile(jl), "t5c journal kept after crash")
+    with open(jl, encoding="utf-8") as fh:
+        crash_lines = [l for l in fh if l.strip()]
+    check(0 < len(crash_lines) < len(ref_items) + 2 * len(srcs),
+          "t5c journal partial at crash (%d lines)" % len(crash_lines))
+    # resume, crashing again on the first re-listed item: the completed
+    # first source must be skipped silently (its done marker stays the
+    # last word for it - archives with matching stat are never re-listed)
+    p = con("scan", "--state", state, "intake",
+            env={"CONSOLIDATE_TEST_CRASH_AFTER": "0"})
+    check(p.returncode not in (0,), "t5c crashed again on resume (rc=%d)" % p.returncode)
+    with open(jl, encoding="utf-8") as fh:
+        marks = [json.loads(l) for l in fh if l.strip()]
+    done_srcs = [m["source"] for m in marks if m.get("jl") == "source_done"]
+    check(first in done_srcs,
+          "t5c resume skipped the completed archive (done marker kept)")
+    p = con("scan", "--state", state, "intake")
+    check(p.returncode == 0, "t5c intake resumes after crash (rc=%d: %s)"
+          % (p.returncode, p.stderr[-300:]))
+    with open(ref_path, "rb") as fh:
+        check(fh.read() == ref, "t5c resumed plan.json byte-identical to the full run")
+
+
+def test_scan_resume_repair(base):
+    """T5d (X-RESUME #147, fail-before): kill mid-repair-scan, resume -> diagnose.jsonl byte-identical."""
+    info = slim_state(base, "t5d", skips=("dedup", "sensitive", "convert"),
+                      flow=("intake",))
+    state = info["state"]
+    p = con("scan", "--state", state, "repair")
+    check(p.returncode == 0, "t5d reference repair scan rc=%d: %s"
+          % (p.returncode, p.stderr[-300:]))
+    if p.returncode != 0:
+        raise _Abort("t5d reference scan failed")
+    jl = os.path.join(state, "plans", "01-repair", "diagnose.jsonl")
+    with open(jl, "rb") as fh:
+        ref = fh.read()
+    n_ref = len([l for l in ref.splitlines() if l.strip()])
+    req(n_ref > 2, "t5d reference journal has lines to lose (%d)" % n_ref)
+    os.remove(jl)
+    # two maybe_crash ticks per file (scan loop + run_sibling): CRASH_AFTER=3
+    # journals exactly the first file, then dies SIGKILL-style
+    p = con("scan", "--state", state, "repair",
+            env={"CONSOLIDATE_TEST_CRASH_AFTER": "3"})
+    check(p.returncode not in (0,), "t5d crashed mid-repair-scan (rc=%d)" % p.returncode)
+    req(os.path.isfile(jl), "t5d journal kept after crash")
+    with open(jl, "rb") as fh:
+        crash_lines = [l for l in fh.read().splitlines() if l.strip()]
+    check(0 < len(crash_lines) < n_ref,
+          "t5d journal partial at crash (%d of %d)" % (len(crash_lines), n_ref))
+    p = con("scan", "--state", state, "repair")
+    check(p.returncode == 0, "t5d repair resumes after crash (rc=%d: %s)"
+          % (p.returncode, p.stderr[-300:]))
+    with open(jl, "rb") as fh:
+        check(fh.read() == ref, "t5d resumed diagnose.jsonl byte-identical to the full run")
+
+
+def test_interrupt_resume_apply(base):
+    """T5e (X-RESUME #147): Ctrl+C mid-intake-apply -> exit 130, no traceback, resume finishes."""
+    paths = build_sources(os.path.join(base, "t5e-src"))
+    srcs = [paths["takeout"], paths["apple"]]
+    ref_state = init_state(base, "t5e-ref-state", srcs, os.path.join(base, "t5e-ref", "dest"),
+                           ["dedup", "repair", "sensitive", "convert"])
+    p = con("scan", "--state", ref_state, "intake")
+    req(p.returncode == 0, "t5e reference scan rc=%d" % p.returncode)
+    p = con("dry-run", "--state", ref_state, "intake")
+    tok = token_of(p)
+    req(bool(tok), "t5e reference dry-run printed a token")
+    p = con("apply", "--state", ref_state, "intake", "--confirm", tok)
+    req(p.returncode == 0, "t5e reference apply rc=%d" % p.returncode)
+    with open(os.path.join(ref_state, "consolidate.json"), encoding="utf-8") as fh:
+        ref_work = json.load(fh)["config"]["work"]
+    ref_tree = tree_manifest(ref_work)
+    dest = os.path.join(base, "t5e", "dest")
+    state = init_state(base, "t5e-state", srcs, dest,
+                       ["dedup", "repair", "sensitive", "convert"])
+    p = con("scan", "--state", state, "intake")
+    req(p.returncode == 0, "t5e scan rc=%d" % p.returncode)
+    p = con("dry-run", "--state", state, "intake")
+    tok = token_of(p)
+    req(bool(tok), "t5e dry-run printed a token")
+    p = con("apply", "--state", state, "intake", "--confirm", tok or "x",
+            env={"CONSOLIDATE_TEST_INTERRUPT_AFTER": "2"})
+    check(p.returncode == 130, "t5e Ctrl+C exits 130 (rc=%d)" % p.returncode)
+    check("Traceback" not in (p.stderr or ""), "t5e no traceback on Ctrl+C")
+    check("resume" in (p.stderr or "").lower(), "t5e Ctrl+C prints the resume hint")
+    p = con("apply", "--state", state, "intake", "--confirm", tok or "x")
+    check(p.returncode == 0, "t5e apply resumes after Ctrl+C (rc=%d: %s)"
+          % (p.returncode, p.stderr[-300:]))
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        work = json.load(fh)["config"]["work"]
+    check(tree_manifest(work) == ref_tree, "t5e resumed WORK identical to the full run")
+
+
+def test_scan_resume_flip(base):
+    """T5f (X-RESUME #147): a member young at crash time ages into scope by resume time."""
+    now0 = time.time()
+    zp = os.path.join(base, "t5f.zip")
+    with zipfile.ZipFile(zp, "w", zipfile.ZIP_DEFLATED) as zf:
+        for arc, epoch in (("old.jpg", 1577836800), ("new.jpg", now0 - 590)):
+            zi = zipfile.ZipInfo(arc, date_time=time.localtime(epoch)[:6])
+            zf.writestr(zi, b"f" * 128)
+    dest = os.path.join(base, "t5f", "dest")
+    state = init_state(base, "t5f-state", [zp], dest,
+                       ["dedup", "repair", "sensitive", "convert"], min_age="10")
+    p = con("scan", "--state", state, "intake")
+    check(p.returncode == 0, "t5f reference intake scan rc=%d" % p.returncode)
+    if p.returncode != 0:
+        raise _Abort("t5f reference scan failed")
+    ref_path = os.path.join(state, "plans", "00-intake", "plan.json")
+    jl = os.path.join(state, "plans", "00-intake", "intake.jsonl")
+    with open(ref_path, encoding="utf-8") as fh:
+        plan = json.load(fh)
+    check(len(plan["items"]) == 1 and plan["skipped"] == {"young": 1, "placeholder": 0},
+          "t5f young member skipped at first scan (items=%d skipped=%s)"
+          % (len(plan["items"]), plan["skipped"]))
+    os.remove(ref_path)
+    os.remove(jl)
+    p = con("scan", "--state", state, "intake",
+            env={"CONSOLIDATE_TEST_CRASH_AFTER": "0"})
+    check(p.returncode not in (0,), "t5f crashed mid-intake-scan (rc=%d)" % p.returncode)
+    req(os.path.isfile(jl), "t5f journal kept after crash")
+    with open(jl, encoding="utf-8") as fh:
+        marks = [json.loads(l) for l in fh if l.strip()]
+    check(any(m.get("jl") == "skip" for m in marks),
+          "t5f young skip journaled before the crash")
+    check(not any(m.get("jl") == "source_done" for m in marks),
+          "t5f no done marker after crash (source partial)")
+    skips = [m for m in marks if m.get("jl") == "skip"]
+    if skips:
+        # adaptive wait: sleep exactly until the journaled young member ages
+        # past --min-age 10 (+3 s margin), however long the crash cycle took
+        wait = 600 - (time.time() - skips[0]["mtime_ns"] / 1e9) + 3
+        if wait > 0:
+            time.sleep(wait)
+    p = con("scan", "--state", state, "intake")
+    check(p.returncode == 0, "t5f intake resumes after crash (rc=%d: %s)"
+          % (p.returncode, p.stderr[-300:]))
+    with open(ref_path, "rb") as fh:
+        resumed = fh.read()
+    check(len(json.loads(resumed.decode("utf-8"))["items"]) == 2,
+          "t5f aged member picked up on resume")
+    p = con("scan", "--state", state, "intake")
+    check(p.returncode == 0, "t5f post-resume full scan rc=%d" % p.returncode)
+    with open(ref_path, "rb") as fh:
+        check(fh.read() == resumed, "t5f resumed plan.json byte-identical to the full run")
 
 
 def test_stale(base):
@@ -935,6 +1112,8 @@ def main():
         except _Abort as exc:
             print("ABORT full run: %s" % exc)
         for fn in (test_checkpoint_enforcement, test_undo_stop, test_crash_resume,
+                   test_scan_resume_intake, test_scan_resume_repair,
+                   test_interrupt_resume_apply, test_scan_resume_flip,
                    test_stale, test_missing_sibling, test_incompatible_sibling,
                    test_stub_dedup_wiring, test_progress_streams_prefixed,
                    test_doctor_merge, test_denylist,

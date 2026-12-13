@@ -15,6 +15,17 @@ Resumable (the issue #129 bug it fixes): a previous diagnose.jsonl line whose
 journal is always rewritten atomically (temp file + rename), so re-running
 never loses lines.
 
+Incremental journal (X-RESUME #147): every completed unit is appended to
+diagnose.jsonl (flush + fsync) as it finishes, so a kill -9 loses at most
+the in-flight files; a re-run reuses every journaled line whose (size,
+mtime) still match and whose mode (fast/full/default + apple) matches the
+current flags. Transient ERROR lines and time-dependent SKIPPED (min-age)
+lines are never reused. At the end the journal is rewritten atomically in
+walk order, so an interrupted-and-resumed scan is byte-identical to a full
+run (diagnose.jsonl + repair-list.csv; stats.json/summary.txt legitimately
+reflect the last run's diagnosed/reused counts). Ctrl+C flushes the journal
+and exits 130 with a resume hint instead of a traceback.
+
 Cost controls, in order:
   1. cloud placeholders (macOS dataless / sparse stubs) and files younger
      than --min-age (default 10 min) are skipped BEFORE any read - reading a
@@ -38,6 +49,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -67,6 +79,32 @@ def parse(argv):
             roots.append(a)
             i += 1
     return roots, opt
+
+
+def _env_int(name):
+    try:
+        return int(os.environ.get(name, "") or -1)
+    except ValueError:
+        return -1
+
+
+def _reusable(prev_rec, st, mode, apple):
+    """A journaled line worth reusing on resume: same content, same flags.
+
+    Transient ERROR lines are always re-diagnosed (a one-off ffmpeg hiccup
+    must not become a permanent verdict); time-dependent SKIPPED (min-age)
+    lines are always re-classified; lines diagnosed under different flags
+    (--fast/--full/--apple change the verdict surface) are re-processed.
+    Lines from pre-X-RESUME journals (no mode recorded) are re-processed
+    once, then carry the mode from then on.
+    """
+    return (prev_rec.get("size") == st.st_size
+            and (prev_rec.get("mtime_ns") == st.st_mtime_ns
+                 or (prev_rec.get("mtime_ns") is None
+                     and prev_rec.get("mtime") == st.st_mtime))
+            and prev_rec.get("verdict") not in ("ERROR", "SKIPPED", None)
+            and prev_rec.get("mode") == mode
+            and prev_rec.get("apple") == apple)
 
 
 def tool_versions():
@@ -158,6 +196,12 @@ def main():
     cache = ml.SharedCache(cache_path)
     versions = tool_versions()
     min_age_s = min_age * 60
+    mode = "fast" if opt.get("fast") else ("full" if opt.get("full") else "default")
+    apple = bool(opt.get("apple"))
+    # the verdict surface depends on the flags (fast may skip clean-still
+    # decodes, apple adds AVFoundation findings): scope cache entries by
+    # mode so a flag change re-processes instead of reusing stale verdicts.
+    cache_key = CACHE_KEY + ":%s%s" % (mode, ":apple" if apple else "")
 
     prev = {}
     jl_path = os.path.join(out, "diagnose.jsonl")
@@ -173,6 +217,20 @@ def main():
                     continue
                 if isinstance(rec, dict) and rec.get("path"):
                     prev[os.path.abspath(rec["path"])] = rec
+
+    # Incremental journal (X-RESUME #147): every completed unit is appended
+    # (flush + fsync) as it finishes; the file is only ever appended to
+    # mid-run, so a kill -9 keeps every completed unit and a re-run resumes
+    # from valid lines (torn tail lines are skipped by the loader above).
+    jl_fh = open(jl_path, "a", encoding="utf-8")
+    jlock = threading.Lock()
+    running = {}  # path -> Popen, for kill-on-Ctrl+C
+
+    def journal(rec):
+        with jlock:
+            jl_fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            jl_fh.flush()
+            os.fsync(jl_fh.fileno())
 
     media = [p for p in (os.path.abspath(p) for p in walk(roots))
              if os.path.isfile(p)
@@ -205,18 +263,19 @@ def main():
             skipped_fresh += 1
         else:
             old = prev.get(path)
-            if old and old.get("size") == st.st_size and (
-                    old.get("mtime_ns") == st.st_mtime_ns or
-                    (old.get("mtime_ns") is None and old.get("mtime") == st.st_mtime)):
+            if old is not None and _reusable(old, st, mode, apple):
                 records[path] = old
                 reused += 1
             else:
                 # stale or missing resume line: the shared cache still knows this
-                # content (keyed by stat + tool versions); only then re-diagnose.
-                got = cache.get(path, CACHE_KEY, versions)
+                # content (keyed by stat + tool versions + mode); only then re-diagnose.
+                got = cache.get(path, cache_key, versions)
                 if isinstance(got, dict) and got.get("verdict"):
                     got["path"] = path
+                    got["mode"] = mode
+                    got["apple"] = apple
                     records[path] = got
+                    journal(got)
                 else:
                     todo.append((path, st))
 
@@ -228,19 +287,43 @@ def main():
     if opt.get("apple"):
         diag_flags.append("--apple")
 
+    crash_after = _env_int("REPAIR_TEST_CRASH_AFTER")
+    interrupt_after = _env_int("REPAIR_TEST_INTERRUPT_AFTER")
+
     def run_one(item):
         path, _st0 = item
         cmd = [sys.executable, "-I", os.path.join(HERE, "diagnose.py"), path] + diag_flags
         try:
-            p = subprocess.run(cmd, capture_output=True, text=True, timeout=7200)
-            data = json.loads(p.stdout) if p.returncode == 0 and p.stdout.strip() else None
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    text=True, encoding="utf-8", errors="replace")
+            with jlock:
+                running[path] = proc
+            try:
+                out, err = proc.communicate(timeout=7200)
+                rc = proc.returncode
+            finally:
+                with jlock:
+                    running.pop(path, None)
+            data = json.loads(out) if rc == 0 and out.strip() else None
             if not isinstance(data, dict) or not data.get("verdict"):
                 return path, {"path": path, "verdict": "ERROR",
                               "explanation": ("diagnose.py failed: " +
-                                              (p.stderr or p.stdout or "no output")[-300:]),
+                                              (err or out or "no output")[-300:]),
                               "findings": []}
             return path, data
+        except subprocess.TimeoutExpired:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            with jlock:
+                running.pop(path, None)
+            return path, {"path": path, "verdict": "ERROR",
+                          "explanation": "diagnose.py: timeout after 7200s",
+                          "findings": []}
         except Exception as exc:  # noqa: BLE001 - one bad file must not kill the scan
+            with jlock:
+                running.pop(path, None)
             return path, {"path": path, "verdict": "ERROR",
                           "explanation": f"diagnose.py crashed: {exc}"[:300], "findings": []}
 
@@ -263,28 +346,72 @@ def main():
 
     progress(force=True)
     diagnosed = 0
-    if todo:
-        with cf.ThreadPoolExecutor(max_workers=jobs) as pool:
-            futs = {pool.submit(run_one, item): item for item in todo}
-            for fut in cf.as_completed(futs):
-                path, st0 = futs[fut]
-                _path, data = fut.result()
-                if data.get("verdict") not in ("ERROR", "SKIPPED"):
-                    data["path"] = path
-                    data["size"], data["mtime"], data["mtime_ns"] = \
-                        st0.st_size, st0.st_mtime, st0.st_mtime_ns
-                    try:
-                        data["sha256"] = ml.sha256_cached(cache, path, None, min_age_s)
-                    except OSError:
-                        pass
-                    cache.put_if_unchanged(path, CACHE_KEY, data, versions, st0, min_age_s)
-                    diagnosed += 1
-                else:
-                    data.update(path=path, size=st0.st_size, mtime=st0.st_mtime,
-                                mtime_ns=st0.st_mtime_ns)
-                records[path] = data
-                done += 1
-                progress()
+    completed_units = 0
+    futs = {}
+    try:
+        if todo:
+            with cf.ThreadPoolExecutor(max_workers=jobs) as pool:
+                futs = {pool.submit(run_one, item): item for item in todo}
+                for fut in cf.as_completed(futs):
+                    path, st0 = futs[fut]
+                    _path, data = fut.result()
+                    if data.get("verdict") not in ("ERROR", "SKIPPED"):
+                        data["path"] = path
+                        data["size"], data["mtime"], data["mtime_ns"] = \
+                            st0.st_size, st0.st_mtime, st0.st_mtime_ns
+                        data["mode"] = mode
+                        data["apple"] = apple
+                        try:
+                            data["sha256"] = ml.sha256_cached(cache, path, None, min_age_s)
+                        except OSError:
+                            pass
+                        cache.put_if_unchanged(path, cache_key, data, versions, st0,
+                                               min_age_s)
+                        journal(data)
+                        diagnosed += 1
+                    else:
+                        data.update(path=path, size=st0.st_size, mtime=st0.st_mtime,
+                                    mtime_ns=st0.st_mtime_ns)
+                    records[path] = data
+                    done += 1
+                    progress()
+                    completed_units += 1
+                    # Fail-before hooks (X-RESUME #147): crash/CTRL+C are raised
+                    # here, in the main thread, AFTER the unit is recorded -
+                    # a worker-side hook could fire before this thread
+                    # journals the just-finished unit (lost-line race).
+                    # crash_after=k dies right after the (k+1)-th unit is
+                    # recorded (journal holds k+1 lines).
+                    if crash_after >= 0 and completed_units > crash_after:
+                        os._exit(137)  # noqa: PGH - simulated SIGKILL, no cleanup
+                    if interrupt_after >= 0 and completed_units > interrupt_after:
+                        raise KeyboardInterrupt(
+                            "simulated Ctrl+C (REPAIR_TEST_INTERRUPT_AFTER)")
+        jl_fh.flush()
+        os.fsync(jl_fh.fileno())
+        jl_fh.close()
+    except KeyboardInterrupt:
+        for fut in futs:
+            fut.cancel()
+        with jlock:
+            for proc in list(running.values()):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        try:
+            jl_fh.flush()
+            os.fsync(jl_fh.fileno())
+        except OSError:
+            pass
+        try:
+            jl_fh.close()
+        except OSError:
+            pass
+        print(f"repair scan interrupted after {done}/{total} files: journal kept at "
+              f"{jl_path}; re-run the same command to resume",
+              file=sys.stderr, flush=True)
+        sys.exit(130)
     progress(force=True)
 
     cache_hits = cache.hits() - hits_before

@@ -221,8 +221,23 @@ def decode_test(path, full):
         cmd += ["-t", "600"]  # first 10 minutes is plenty for triage
     cmd += ["-f", "null", "-"]
     rc, _, err = run(cmd, timeout=3600)
-    lines = [l for l in err.splitlines() if l.strip()]
+    lines = [_scrub(l) for l in err.splitlines() if l.strip()]
     return rc, lines
+
+
+def _scrub(line):
+    """Replace volatile ffmpeg tokens (decoder context addresses) with a placeholder.
+
+    Journals (scan.py diagnose.jsonl) must be byte-identical across runs,
+    so raw `[mjpeg @ 0x...]` pointers can never be stored. Called on every
+    stored decoder/ffprobe line. glibc printf %p yields `0x...`, but Windows
+    MSVC printf %p has no 0x prefix (`[h264 @ 000001EF0211E140]`): both
+    normalize to 0xADDR so resume/--jobs journals match on every OS.
+    Idempotent: already-scrubbed 0xADDR is left alone.
+    """
+    line = re.sub(r"0[xX](?!ADDR\b)[0-9a-fA-F]+", "0xADDR", line)
+    return re.sub(r"(\[[^\s\[\]@]+ @ )(?:0[xX])?[0-9a-fA-F]{4,}(?![0-9a-fA-F])",
+                  r"\g<1>0xADDR", line)
 
 
 def apple_playable(path):
@@ -325,7 +340,7 @@ def main():
     # ---- ffprobe ---------------------------------------------------------
     rc, probe, perr = ffprobe(path)
     if perr:
-        find("ffprobe: " + perr.splitlines()[-1][:300])
+        find("ffprobe: " + _scrub(perr.splitlines()[-1])[:300])
     streams = probe.get("streams", [])
     fmt = probe.get("format", {})
     for s in streams:
