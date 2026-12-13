@@ -26,6 +26,8 @@ Usage:
   --even-points N      evenly spaced video instants (default 20)
   --scene-threshold X  ffmpeg scene-change threshold (default 0.3)
   --tz ZONE            time zone for UTC-based date sources (default: local; e.g. America/Sao_Paulo)
+  --jobs N             scan N capture units in parallel (default: CPUs; 1 = serial;
+                       stdout/plan.json/report.csv byte-identical for any N)
   --mock FILE          classifier scores from a JSON file (tests only; see classify.py)
   --progress on|off    stderr progress lines (default: on): `walk: N files`,
                        `exiftool: batch i/k`, per-unit `unidades: [i/N]
@@ -72,6 +74,7 @@ import tempfile
 import threading
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -339,6 +342,35 @@ def resolve_capture(g, meta, tz):
     if info["status"] == "ok" and info["datetime"]:
         return info["datetime"].isoformat(), info["source"]
     return None, None
+
+
+def _default_jobs():
+    """Worker count when --jobs is omitted: every CPU (at least 1)."""
+    try:
+        n = os.cpu_count() or 1
+    except NotImplementedError:
+        n = 1
+    return max(1, n)
+
+
+def _scan_unit(g, uid, backend, th, a, work, thumbs_dir, meta, tz, cache, min_age_s):
+    """Scan one capture unit: the body of the old serial loop, now also a thread worker.
+
+    Everything touched here is unit-local (own temp PNG names, own thumb name) or
+    read-only/shared-thread-safe (meta, backend sessions, SharedCache guarded by its
+    own lock), so any worker count yields the same unit dict; the caller restores
+    submission order and sorts before writing outputs.
+    """
+    res = scan_group(g, uid, backend, th, a, work, thumbs_dir)
+    res["id"] = uid
+    res["capture_date"], res["date_source"] = resolve_capture(g, meta, tz)
+    res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image",
+                             cache, min_age_s) for p in g["members"]]
+    # P2: the Takeout json travels with the unit (apply renames/moves
+    # files + sidecars together; a json left behind would orphan geo data).
+    res["sidecars"] = [file_rec(p, g["root"], "sidecar", cache, min_age_s)
+                       for p in sorted(set(g["sidecars"]) | set(g["takeouts"].values()))]
+    return res
 
 
 def rnd(x):
@@ -759,6 +791,9 @@ def main(argv=None):
     ap.add_argument("--even-points", type=int, default=20)
     ap.add_argument("--scene-threshold", type=float, default=0.3)
     ap.add_argument("--tz", default="local")
+    ap.add_argument("--jobs", type=int, default=None,
+                    help="capture units scanned in parallel (default: CPUs; 1 = serial; "
+                         "outputs are byte-identical for any N)")
     ap.add_argument("--mock")
     ap.add_argument("--progress", choices=("on", "off"), default="on",
                     help="stderr progress lines (default: on); stdout/plan.json identical either way")
@@ -914,22 +949,32 @@ def main(argv=None):
     # for the capture dates.
     work = tempfile.mkdtemp(prefix="media-sensitive-")
     units = []
+    jobs = _default_jobs() if a.jobs is None else a.jobs
+    if jobs < 1:
+        ap.error("--jobs must be >= 1")
+    # S-PAR: one worker per capture unit (onnxruntime releases the GIL, so threads
+    # win on multicore). Results are collected in submission (path) order and the
+    # outputs are sorted before writing, so stdout/plan.json/report.csv are
+    # byte-identical for any N; --jobs stays out of `settings` for the same reason.
+    tasks = [(g, hashlib.sha256(g["members"][0].encode("utf-8", "surrogateescape")).hexdigest()[:16])
+             for g in units_in]
     prog.heartbeat_start("unidades")  # covers scene_times + scan_group (long videos)
     t_units = time.time()
     try:
-        for idx, g in enumerate(units_in):
-            uid = hashlib.sha256(g["members"][0].encode("utf-8", "surrogateescape")).hexdigest()[:16]
-            res = scan_group(g, uid, backend, th, a, work, thumbs_dir)
-            res["id"] = uid
-            res["capture_date"], res["date_source"] = resolve_capture(g, meta, tz)
-            res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image",
-                                      cache, a.min_age * 60) for p in g["members"]]
-            # P2: the Takeout json travels with the unit (apply renames/moves
-            # files + sidecars together; a json left behind would orphan geo data).
-            res["sidecars"] = [file_rec(p, g["root"], "sidecar", cache, a.min_age * 60)
-                               for p in sorted(set(g["sidecars"]) | set(g["takeouts"].values()))]
-            units.append(res)
-            prog.unit(idx + 1, len(units_in), res.get("n_frames", 0), t_units)
+        if jobs > 1 and len(tasks) > 1:
+            with ThreadPoolExecutor(max_workers=min(jobs, len(tasks)),
+                                    thread_name_prefix="unit") as ex:
+                futs = [ex.submit(_scan_unit, g, uid, backend, th, a, work, thumbs_dir,
+                                  meta, tz, cache, a.min_age * 60)
+                        for g, uid in tasks]
+                for i, f in enumerate(futs):
+                    units.append(f.result())
+                    prog.unit(i + 1, len(tasks), units[-1].get("n_frames", 0), t_units)
+        else:
+            for i, (g, uid) in enumerate(tasks):
+                units.append(_scan_unit(g, uid, backend, th, a, work, thumbs_dir,
+                                        meta, tz, cache, a.min_age * 60))
+                prog.unit(i + 1, len(tasks), units[-1].get("n_frames", 0), t_units)
     finally:
         prog.heartbeat_stop()
         shutil.rmtree(work, ignore_errors=True)
