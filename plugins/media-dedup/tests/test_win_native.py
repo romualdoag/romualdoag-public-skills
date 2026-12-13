@@ -177,8 +177,10 @@ class WinNative(unittest.TestCase):
             self._fixture_jpegs(lib, names)
         code = ("import json, os, sys; sys.path.insert(0, %r); "
                 "import medialib as ml; "
+                # ASCII-safe printing: the test asserts on decoded keys, it must
+                # not depend on the child's own stdout encoding (cp1252 pipe).
                 "out = ml.exiftool_json([os.path.join(%r, n) for n in %r]); "
-                "print(json.dumps(sorted(out), ensure_ascii=False))" % (SCRIPTS, lib, names))
+                "print(json.dumps(sorted(out)))" % (SCRIPTS, lib, names))
         r = child(code, self.env)
         self.assertEqual(r.returncode, 0,
                          "exiftool_json crashed under simulation:\n" + r.stderr[-2000:])
@@ -190,7 +192,7 @@ class WinNative(unittest.TestCase):
         """version banners (often non-ASCII build paths) must decode, not degrade."""
         code = ("import sys; sys.path.insert(0, %r); "
                 "import scan as sc; import json; "
-                "print(json.dumps(sc.tool_versions(), ensure_ascii=False))" % SCRIPTS)
+                "print(json.dumps(sc.tool_versions()))" % SCRIPTS)
         r = child(code, self.env)
         self.assertEqual(r.returncode, 0, "tool_versions crashed:\n" + r.stderr[-2000:])
         if self.use_fake:

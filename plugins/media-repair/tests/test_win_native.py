@@ -124,7 +124,9 @@ class WinNative(unittest.TestCase):
         code = ("import sys; sys.path.insert(0, %r); "
                 "from diagnose import run; "
                 "rc, out, _ = run([sys.executable, '-c', %r]); "
-                "import json; print(json.dumps({'rc': rc, 'out': out}, ensure_ascii=False))"
+                # ASCII-safe printing: assert on decoded text, never on the
+                # child's own stdout encoding (cp1252 pipe under Git Bash).
+                "import json; print(json.dumps({'rc': rc, 'out': out}))"
                 % (SCRIPTS, "import sys; sys.stdout.buffer.write('ação 日本語'.encode('utf-8'))"))
         r = child(code, self.env)
         self.assertEqual(r.returncode, 0, "child crashed:\n" + r.stderr[-2000:])

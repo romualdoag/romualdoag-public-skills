@@ -52,8 +52,9 @@ class WinNative(unittest.TestCase):
         code = ("import json, subprocess, sys; sys.path.insert(0, %r); "
                 "from scan import run; "
                 "p = run([sys.executable, '-c', %r]); "
-                "print(json.dumps({'rc': p.returncode, 'out': p.stdout}, "
-                "ensure_ascii=False))" % (SCRIPTS, EMIT_UTF8))
+                # ASCII-safe printing: assert on decoded text, never on the
+                # child's own stdout encoding (cp1252 pipe under Git Bash).
+                "print(json.dumps({'rc': p.returncode, 'out': p.stdout}))" % (SCRIPTS, EMIT_UTF8))
         r = child(code, dict(os.environ))
         self.assertEqual(r.returncode, 0, "child crashed:\n" + r.stderr[-2000:])
         got = json.loads(r.stdout)
@@ -66,8 +67,9 @@ class WinNative(unittest.TestCase):
         code = ("import json, subprocess, sys; sys.path.insert(0, %r); "
                 "from apply import run; "
                 "p = run([sys.executable, '-c', %r]); "
-                "print(json.dumps({'rc': p.returncode, 'out': p.stdout}, "
-                "ensure_ascii=False))" % (SCRIPTS, EMIT_UTF8))
+                # ASCII-safe printing: assert on decoded text, never on the
+                # child's own stdout encoding (cp1252 pipe under Git Bash).
+                "print(json.dumps({'rc': p.returncode, 'out': p.stdout}))" % (SCRIPTS, EMIT_UTF8))
         r = child(code, dict(os.environ))
         self.assertEqual(r.returncode, 0, "child crashed:\n" + r.stderr[-2000:])
         got = json.loads(r.stdout)
