@@ -60,11 +60,15 @@ def vid(path, dur=3, src=None):
     old(path)
 
 
-def scan(roots, out, mock=None, extra=()):
+def scan(roots, out, mock=None, extra=(), env=None):
     cmd = [sys.executable, "-I", os.path.join(SCRIPTS, "scan.py")] + list(roots) + ["--out", out]
     if mock:
         cmd += ["--mock", mock]
-    return sh(cmd + list(extra))
+    if env is not None:
+        merged = dict(os.environ)
+        merged.update(env)
+        env = merged
+    return sh(cmd + list(extra), env=env)
 
 
 def write_json(path, data):
@@ -580,6 +584,78 @@ def run(work):
           rows[0][-1].startswith("decision") and all(r[0] == "review" for r in rows[1:]) and len(rows) > 1)
     check("summary.txt and report.csv written", os.path.getsize(os.path.join(out1, "summary.txt")) > 0
           and os.path.isfile(os.path.join(out1, "report.csv")))
+
+    # ---- S05: interpreter re-exec + temp-frame cleanup + privacy/ethics pins ----------
+    r = scan([lib], os.path.join(work, "o_reexec_same"), mock,
+             env={"MEDIA_SENSITIVE_PYTHON": sys.executable})
+    check("S05 reexec: MEDIA_SENSITIVE_PYTHON=this interpreter is a no-op, scan runs",
+          r.returncode == 0 and os.path.isfile(os.path.join(work, "o_reexec_same", "plan.json")),
+          r.stderr[-300:])
+    r = scan([lib], os.path.join(work, "o_reexec_mockbypass"), mock,
+             env={"MEDIA_SENSITIVE_PYTHON": os.path.join(work, "no-such-python")})
+    check("S05 reexec: --mock bypasses the interpreter switch (tests need no venv)",
+          r.returncode == 0 and os.path.isfile(os.path.join(work, "o_reexec_mockbypass", "plan.json")),
+          r.stderr[-300:])
+    bad = os.path.join(work, "no-such-python")
+    r = scan([lib], os.path.join(work, "o_reexec_bad"), None,
+             ["--models-dir", os.path.join(work, "o_reexec_bad_models"),
+              "--min-age", "10"],
+             env={"MEDIA_SENSITIVE_PYTHON": bad})
+    check("S05 reexec: bad MEDIA_SENSITIVE_PYTHON fails cleanly (exit 3, names the variable, no traceback)",
+          r.returncode == 3 and "MEDIA_SENSITIVE_PYTHON" in r.stderr and "Traceback" not in r.stderr,
+          "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+    if os.name == "nt":
+        print("skip S05 reexec shim test (POSIX shell-shim interception only)")
+    else:
+        shim = os.path.join(work, "shim-python")
+        marker = os.path.join(work, "shim-marker")
+        with open(shim, "w") as fh:
+            fh.write("#!/bin/sh\necho switched >> %s\nexec %s \"$@\"\n" % (marker, sys.executable))
+        os.chmod(shim, 0o755)
+        r = scan([lib], os.path.join(work, "o_reexec_shim"),
+                 extra=["--models-dir", os.path.join(work, "o_reexec_shim_models"),
+                        "--min-age", "10"],
+                 env={"MEDIA_SENSITIVE_PYTHON": shim})
+        check("S05 reexec: the switch really happens (shim interpreter is invoked, no loop)",
+              os.path.isfile(marker) and r.returncode == 3 and "check_prereqs.sh" in r.stderr,
+              "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+    tmp = tempfile.mkdtemp(prefix="ms-tmpcheck-")
+    try:
+        r = scan([lib], os.path.join(work, "o_tmp"), mock,
+                 ["--min-age", "10"], env={"TMPDIR": tmp})
+        left = []
+        for d, dirs, files in os.walk(tmp):
+            for n in dirs + files:
+                if n.startswith("media-sensitive-") or n.endswith(".png"):
+                    left.append(os.path.join(d, n))
+        check("S05 temp frames deleted: no media-sensitive-* dirs or stray PNGs left in TMPDIR",
+              r.returncode == 0 and left == [], "left=%s" % left)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    import re as _re
+    shareable = {}
+    for fn in ("report.csv", "review.csv", "summary.txt", "report.html"):
+        with open(os.path.join(out1, fn), encoding="utf-8") as fh:
+            shareable[fn] = fh.read()
+    raw_labels = ("EXPOSED", "_COVERED", "FACE_", "GENITALIA", "BUTTOCKS", "ANUS", "ARMPITS", "BELLY")
+    check("S05 privacy (NudeNet loop): no raw detector class names in shareable outputs "
+          "(coarse evidence labels only)",
+          not any(tok in txt for txt in shareable.values() for tok in raw_labels),
+          str([fn for fn, txt in shareable.items()
+               if any(tok in txt for tok in raw_labels)]))
+    check("S05 privacy (P12): summary.txt names no scanned file (counts only, safe to paste)",
+          not any(base in shareable["summary.txt"]
+                  for base in ("a_agree.jpg", "b_detonly.jpg", "v_two.mp4", "IMG_0001")),
+          shareable["summary.txt"][-300:])
+    all_out = shareable.copy()
+    with open(os.path.join(out1, "plan.json"), encoding="utf-8") as fh:
+        all_out["plan.json"] = fh.read()
+    # "age" as a standalone word (min_age_min-style keys do not count).
+    check("S05 ethics: no age estimation anywhere in the scan outputs",
+          not any(_re.search(r"(?<![A-Za-z0-9_])age(?![A-Za-z0-9_])", txt, _re.IGNORECASE)
+                  for txt in all_out.values()),
+          str([fn for fn, txt in all_out.items()
+               if _re.search(r"(?<![A-Za-z0-9_])age(?![A-Za-z0-9_])", txt, _re.IGNORECASE)]))
 
     # determinism
     out2 = os.path.join(work, "out2")
