@@ -44,6 +44,7 @@ import tarfile
 import threading
 import time
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 
 TOOL = "media-consolidate"
 VERSION = "0.1.0"
@@ -93,7 +94,7 @@ NEEDED_SCRIPTS = {
 }
 # Stage options forwarded to siblings (allowlist; everything else is refused).
 ALLOWLIST = {
-    "intake": set(),
+    "intake": {"--jobs"},
     "repair": set(),
     "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
@@ -106,7 +107,7 @@ ALLOWLIST = {
 DENYLIST = {"--purge-quarantine", "--yes", "--confirm", "--no-backup", "--force",
             "--purge", "--delete"}
 # Options that take a value (for allowlist parsing).
-OPT_WITH_VALUE = {"--workers", "--cache", "--overrides", "--layout", "--disposition",
+OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "--disposition",
                   "--tiers", "--mock", "--profile", "--output", "--ac3",
                   "--deinterlace", "--preset", "--crf", "--min-saving",
                   "--reference", "--min-age", "--tz", "--dest", "--work",
@@ -786,6 +787,81 @@ def _source_stat(path):
     return [st.st_size, st.st_mtime_ns]
 
 
+HEARTBEAT_EVERY_S = 30.0  # manifest heartbeat cadence during intake apply (X-PAR #167)
+HEARTBEAT_ENV = "CONSOLIDATE_HEARTBEAT_S"  # tests: override the cadence
+
+
+def _heartbeat_interval():
+    try:
+        v = float(os.environ.get(HEARTBEAT_ENV, "") or 0)
+    except ValueError:
+        return HEARTBEAT_EVERY_S
+    return v if v > 0 else HEARTBEAT_EVERY_S
+
+
+def _checked_jobs(raw):
+    """Validate one --jobs value (exit 2 otherwise)."""
+    try:
+        jobs = int(raw)
+    except (TypeError, ValueError):
+        eprint("--jobs takes an integer, got %r" % (raw,))
+        sys.exit(EXIT_USAGE)
+    if jobs < 1:
+        eprint("--jobs must be >= 1 (1 = serial)")
+        sys.exit(EXIT_USAGE)
+    return jobs
+
+
+def _intake_jobs(opts):
+    """--jobs value for intake scan/rescan/apply (default 1 = serial).
+
+    Callers run check_stage_opts("intake", opts) first, so only --jobs
+    (besides refused denylisted/unknown options) can reach here.
+    """
+    jobs = 1
+    i = 0
+    while i < len(opts):
+        o = opts[i]
+        if o == "--jobs":
+            if i + 1 >= len(opts):
+                eprint("--jobs needs a value (N >= 1)")
+                sys.exit(EXIT_USAGE)
+            jobs = _checked_jobs(opts[i + 1])
+            i += 2
+        elif o.startswith("--jobs="):
+            jobs = _checked_jobs(o.split("=", 1)[1])
+            i += 1
+        else:
+            i += 1
+    return jobs
+
+
+def _start_manifest_heartbeat(counter, total, stop):
+    """Re-emit the intake apply progress line while a copy stalls the ticks.
+
+    A single huge file can keep one copy_verified/extract_member busy for
+    minutes with no per-item tick; this daemon thread re-emits
+    `media-consolidate: intake <done>/<total>` every HEARTBEAT_EVERY_S so a
+    watcher (or CI log) sees the apply is alive. Stderr only through
+    ml.progress (MEDIA_QUIET silences it); the manifest content is untouched.
+    The only thread that lives outside a pool. Returns the thread (None when
+    the vendored medialib is missing); the caller sets `stop` and joins.
+    """
+    _ml = ml
+    if _ml is None:
+        return None
+
+    def loop():
+        while not stop.wait(_heartbeat_interval()):
+            _ml.progress("media-consolidate: intake", counter["done"], total,
+                         state=None)
+
+    th = threading.Thread(target=loop, name="intake-manifest-heartbeat",
+                          daemon=True)
+    th.start()
+    return th
+
+
 def _list_source_items(path, label, kind, min_age_s, now):
     """Planned (src, rel, size, mtime_ns, kind) items for ONE source.
 
@@ -1079,7 +1155,7 @@ def _emit_journal_source(jf, spath, label, stat, items, skipped):
     os.fsync(jf.fileno())
 
 
-def do_scan_intake(state):
+def do_scan_intake(state, jobs=1):
     """List every source into plan.json, journaling progress incrementally.
 
     Each source's listing is appended to plans/00-intake/intake.jsonl
@@ -1091,6 +1167,12 @@ def do_scan_intake(state):
     moved, and journaled skips are re-resolved with the resume-time clock.
     The resumed plan.json is identical to an uninterrupted run.
     Ctrl+C flushes the journal and re-raises (main reports exit 130).
+
+    X-PAR #167: --jobs N lists the sources on a ThreadPoolExecutor (os.walk
+    and archive reads are I/O-bound, the GIL is released). Futures are
+    collected in config submission order and the journal/plan drain below
+    runs in that order, so plan.json and intake.jsonl are byte-identical
+    for any N; --jobs stays out of the plan (resume is N-independent).
     """
     cfg = state["config"]
     pdir = plan_dir(state, "intake")
@@ -1098,6 +1180,9 @@ def do_scan_intake(state):
     reset_stage_records(state, "intake")
     journal_path = os.path.join(pdir, "intake.jsonl")
     reused = _load_intake_journal(journal_path)
+    if jobs < 1:
+        eprint("--jobs must be >= 1 (1 = serial)")
+        sys.exit(EXIT_USAGE)
     min_age_s = float(cfg.get("min_age_minutes", 10)) * 60.0
     now = time.time()
     sources = [(os.path.abspath(s["path"]), s["label"]) for s in cfg["sources"]]
@@ -1111,6 +1196,34 @@ def do_scan_intake(state):
         if sk.get("reason") in skipped:
             skipped[sk["reason"]] += 1
 
+    # X-PAR #167 phase 1: list every source that cannot reuse the journal.
+    # jobs > 1 runs the listings on a ThreadPoolExecutor; results are
+    # collected in config submission order (never written from a worker),
+    # so the journal/plan drain in phase 2 is identical for any N.
+    fresh = {}
+    if jobs > 1 and len(sources) > 1:
+        with ThreadPoolExecutor(max_workers=min(jobs, len(sources)),
+                                thread_name_prefix="intake-scan") as ex:
+            futs = {}
+            for (spath, label) in sources:
+                key = (spath, label)
+                kind = kinds.get(spath) or source_kind(spath)
+                st = _source_stat(spath)
+                old = reused.get(key)
+                if kind == "archive" and old is not None and st is not None \
+                        and old["stat"] == st:
+                    continue  # resume fast path: nothing to list
+                futs[key] = (st, ex.submit(_list_source_items, spath, label,
+                                           kind, min_age_s, now))
+            for (spath, label) in sources:
+                key = (spath, label)
+                if key not in futs:
+                    continue  # resume fast path: nothing was listed
+                # (st, (items, skipped)) in config order; result()
+                # re-raises a listing failure in order, like the serial loop.
+                st, fut = futs[key]
+                fresh[key] = (st, fut.result())
+
     with open(journal_path, "a", encoding="utf-8") as jf:
         try:
             for n, (spath, label) in enumerate(sources, 1):
@@ -1118,7 +1231,10 @@ def do_scan_intake(state):
                     ml.progress("media-consolidate: intake scan", n - 1, nsrc, state=pstate)
                 key = (spath, label)
                 kind = kinds.get(spath) or source_kind(spath)
-                st = _source_stat(spath)
+                if key in fresh:
+                    st = fresh[key][0]
+                else:
+                    st = _source_stat(spath)
                 old = reused.get(key)
                 if kind == "archive" and old is not None and st is not None \
                         and old["stat"] == st:
@@ -1140,7 +1256,11 @@ def do_scan_intake(state):
                     if ml is not None:
                         ml.progress("media-consolidate: intake scan", n, nsrc, state=pstate)
                     continue
-                src_items, src_skipped = _list_source_items(spath, label, kind, min_age_s, now)
+                if key in fresh:
+                    src_items, src_skipped = fresh[key][1]
+                else:
+                    src_items, src_skipped = _list_source_items(spath, label, kind,
+                                                               min_age_s, now)
                 _emit_journal_source(jf, spath, label, st, src_items, src_skipped)
                 for sk in src_skipped:
                     count_skip(sk)
@@ -1204,7 +1324,33 @@ def do_dryrun_intake(state):
     print("CONFIRM TOKEN: %s" % token)
 
 
-def do_apply_intake(state):
+def _copy_intake_item(item, dst):
+    """Copy/extract one planned intake item and hash the result (worker body).
+
+    Runs on the caller thread when jobs=1, on pool threads otherwise; every
+    item writes its own dst, so any worker count yields the same rec. The
+    manifest append stays on the caller thread in plan order.
+    """
+    if " :: " in item["src"]:
+        archive, member = item["src"].split(" :: ", 1)
+        extract_member(archive, member, dst)
+    else:
+        copy_verified(item["src"], dst)
+    return {"src": item["src"], "rel": item["rel"], "work": dst, "size": item["size"],
+            "mtime": item["mtime_ns"], "sha256": sha256_file(dst)}
+
+
+def do_apply_intake(state, jobs=1):
+    """Copy every planned file into WORK, appending one manifest line each.
+
+    X-PAR #167: --jobs N copies on a ThreadPoolExecutor (copy and hash are
+    I/O-bound). Reuse decisions stay serial (cheap stat; sha only on size
+    match); copies run on the pool; the manifest drain below runs in plan
+    order, so manifest.jsonl is byte-identical for any N. A manifest
+    heartbeat thread re-emits the stderr progress line while a single huge
+    file stalls the per-item ticks. --jobs stays out of the plan and the
+    counts (resume is N-independent).
+    """
     cfg = state["config"]
     pdir = plan_dir(state, "intake")
     with open(os.path.join(pdir, "plan.json"), encoding="utf-8") as fh:
@@ -1231,40 +1377,67 @@ def do_apply_intake(state):
                     os.remove(os.path.join(dirpath, name))  # own temp file
                 except OSError:
                     pass
+    if jobs < 1:
+        eprint("--jobs must be >= 1 (1 = serial)")
+        sys.exit(EXIT_USAGE)
     counts = {"copied": 0, "reused": 0}
     total_items = len(plan["items"])
     pstate = {}  # caller-owned throttle memory for ml.progress
-    with open(manifest, "a", encoding="utf-8") as mf:
-        try:
-            for n, item in enumerate(plan["items"], 1):
-                maybe_crash()
-                if ml is not None:
-                    ml.progress("media-consolidate: intake", n, total_items, state=pstate)
-                dst = os.path.join(work, item["rel"])
-                old = done.get(item["rel"])
-                if old and old.get("size") == item["size"] and os.path.isfile(dst) \
-                        and sha256_file(dst) == old.get("sha256"):
-                    counts["reused"] += 1
-                    continue
-                if " :: " in item["src"]:
-                    archive, member = item["src"].split(" :: ", 1)
-                    extract_member(archive, member, dst)
-                else:
-                    copy_verified(item["src"], dst)
-                rec = {"src": item["src"], "rel": item["rel"], "work": dst, "size": item["size"],
-                       "mtime": item["mtime_ns"], "sha256": sha256_file(dst)}
-                mf.write(json.dumps(rec, sort_keys=True) + "\n")
-                mf.flush()
-                os.fsync(mf.fileno())
-                counts["copied"] += 1
-        except KeyboardInterrupt:
+    # Ordered actions in plan order: the drain below (and only it) touches
+    # the manifest, so the file is identical for any --jobs.
+    actions = []  # ("reuse", item, dst) | ("copy", item, dst)
+    for item in plan["items"]:
+        dst = os.path.join(work, item["rel"])
+        old = done.get(item["rel"])
+        if old and old.get("size") == item["size"] and os.path.isfile(dst) \
+                and sha256_file(dst) == old.get("sha256"):
+            counts["reused"] += 1
+            actions.append(("reuse", item, dst))
+        else:
+            actions.append(("copy", item, dst))
+    copies = [(item, dst) for (kind, item, dst) in actions if kind == "copy"]
+    counter = {"done": 0}  # completed units, read by the heartbeat thread
+    stop = threading.Event()
+    hb = _start_manifest_heartbeat(counter, total_items, stop)
+    try:
+        with open(manifest, "a", encoding="utf-8") as mf:
             try:
-                mf.flush()
-                os.fsync(mf.fileno())
-            except OSError:
-                pass
-            eprint("intake apply interrupted: manifest kept; re-run apply to resume")
-            raise
+                def drain(resolve):
+                    for n, (kind, item, dst) in enumerate(actions, 1):
+                        maybe_crash()
+                        if ml is not None:
+                            ml.progress("media-consolidate: intake", n, total_items,
+                                        state=pstate)
+                        counter["done"] = n
+                        if kind == "reuse":
+                            continue
+                        rec = resolve(item, dst)
+                        mf.write(json.dumps(rec, sort_keys=True) + "\n")
+                        mf.flush()
+                        os.fsync(mf.fileno())
+                        counts["copied"] += 1
+
+                if jobs > 1 and len(copies) > 1:
+                    with ThreadPoolExecutor(max_workers=min(jobs, len(copies)),
+                                            thread_name_prefix="intake-copy") as ex:
+                        futs = {item["rel"]: ex.submit(_copy_intake_item, item, dst)
+                                for item, dst in copies}
+                        # collect in plan (submission) order, never from a worker
+                        drain(lambda item, dst: futs[item["rel"]].result())
+                else:
+                    drain(_copy_intake_item)
+            except KeyboardInterrupt:
+                try:
+                    mf.flush()
+                    os.fsync(mf.fileno())
+                except OSError:
+                    pass
+                eprint("intake apply interrupted: manifest kept; re-run apply to resume")
+                raise
+    finally:
+        stop.set()
+        if hb is not None:
+            hb.join()
     with open(os.path.join(pdir, "summary.txt"), "a", encoding="utf-8") as fh:
         fh.write("applied: %d copied, %d reused verified\n" % (counts["copied"], counts["reused"]))
     rec = state["stages"].setdefault("intake", {})
@@ -2137,7 +2310,8 @@ def cmd_rescan(args):
                 eprint("rescan: stage %s is already applied; undo --to %s first" % (stage, stage))
                 sys.exit(EXIT_USAGE)
         if stage in ("intake",):
-            do_scan_intake(state)
+            check_stage_opts(stage, args.opts or [])
+            do_scan_intake(state, _intake_jobs(args.opts or []))
         elif stage == "repair":
             do_scan_repair(state)
         else:
@@ -2188,7 +2362,8 @@ def cmd_scan(args):
                 state.setdefault("warnings", []).append(
                     {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "message": msg})
         if stage == "intake":
-            do_scan_intake(state)
+            check_stage_opts(stage, args.opts or [])
+            do_scan_intake(state, _intake_jobs(args.opts or []))
         elif stage == "repair":
             do_scan_repair(state)
         else:
@@ -2260,7 +2435,15 @@ def cmd_apply(args):
         check_space(state, stage)
         check_token(state, stage, args.confirm)
         if stage == "intake":
-            do_apply_intake(state)
+            jobs = args.jobs if args.jobs is not None else 1
+            if jobs < 1:
+                eprint("--jobs must be >= 1 (1 = serial)")
+                sys.exit(EXIT_USAGE)
+            do_apply_intake(state, jobs)
+        elif getattr(args, "jobs", None) is not None:
+            eprint("--jobs is only supported for stage intake "
+                   "(sibling stages take their own scan flags)")
+            sys.exit(EXIT_USAGE)
         elif stage == "repair":
             do_apply_repair(state)
         else:
@@ -2509,6 +2692,9 @@ def build_parser():
     p.add_argument("--state", required=True)
     p.add_argument("stage")
     p.add_argument("--confirm")
+    p.add_argument("--jobs", type=int, default=None,
+                   help="intake only: copy N files in parallel (default 1 = serial; "
+                        "manifest.jsonl is byte-identical for any N)")
     p.add_argument("--quiet", action="store_true",
                    help="silence stderr progress (children inherit MEDIA_QUIET); "
                         "stdout tokens/dry-run text are unaffected")

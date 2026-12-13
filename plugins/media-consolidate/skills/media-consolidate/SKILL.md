@@ -84,6 +84,8 @@ consolidate.py scan --state STATE STAGE [stage options] [--quiet]
 consolidate.py dry-run --state STATE STAGE [stage options] [--quiet]  # prints CONFIRM TOKEN
 # ASK "Apply now?" - only an explicit yes counts
 consolidate.py apply --state STATE STAGE --confirm TOKEN [--quiet]
+# intake only: consolidate.py apply --state STATE intake --confirm TOKEN [--jobs N] [--quiet]
+# (--jobs: list/copy on N threads, default 1 = serial; outputs byte-identical for any N)
 consolidate.py report --state STATE            # final counts, journals, cleanup hints
 ```
 

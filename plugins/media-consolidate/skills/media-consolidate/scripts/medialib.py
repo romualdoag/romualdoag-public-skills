@@ -114,9 +114,14 @@ def refuse_if_photos_library(*paths, what="path"):
 
 
 # --------------------------------------------------------------------- exiftool
-def exiftool_json(paths, extra=None, chunk=500):
+def exiftool_json(paths, extra=None, chunk=500, on_chunk=None):
     """Read metadata for many files with as few exiftool runs as possible.
-    Returns {abs_path: {group:tag: value}}."""
+    Returns {abs_path: {group:tag: value}}.
+
+    `on_chunk(done, total)` is an optional progress hook called on the caller
+    thread after every chunk merges (done files of total): stderr-only use,
+    must never mutate rows. Outputs are identical with or without it.
+    """
     if not shutil.which("exiftool"):
         raise RuntimeError("exiftool not found (macOS/Linux: bash scripts/check_prereqs.sh;"
                            " native Windows without Git Bash/WSL: QUICKSTART-WINDOWS.md)")
@@ -142,6 +147,8 @@ def exiftool_json(paths, extra=None, chunk=500):
                 rows = []
             for r in rows:
                 out[os.path.abspath(r.get("SourceFile", ""))] = r
+            if on_chunk is not None:
+                on_chunk(min(i + chunk, len(paths)), len(paths))
         finally:
             os.unlink(argfile)
     return out

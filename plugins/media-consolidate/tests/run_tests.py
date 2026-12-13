@@ -767,6 +767,143 @@ def test_scan_resume_flip(base):
         check(fh.read() == resumed, "t5f resumed plan.json byte-identical to the full run")
 
 
+def _masked_manifest(path):
+    """manifest.jsonl minus machine paths: [(rel, size, mtime_ns, sha256)]."""
+    with open(path, encoding="utf-8") as fh:
+        return sorted((r["rel"], r["size"], r["mtime"], r["sha256"])
+                      for r in (json.loads(l) for l in fh if l.strip()))
+
+
+def test_intake_parallel_jobs(base):
+    """T17 (X-PAR #167, fail-before): intake --jobs N is ordered and identical.
+
+    scan/apply intake with --jobs 4 give byte-identical plan.json,
+    intake.jsonl, manifest.jsonl and WORK trees as the serial (--jobs 1)
+    run, with identical dry-run tokens; --jobs 0, a non-integer --jobs and
+    unknown intake options are refused (exit 2) on scan and apply.
+    (Fail-before: the pre-X-PAR code silently ignored --jobs, so the
+    refusal checks fail on old code.)
+    """
+    srcs = build_sources(os.path.join(base, "t17-src"))
+    os.makedirs(os.path.join(base, "t17"), exist_ok=True)
+    zips = zip_sources(srcs, os.path.join(base, "t17"))
+    skips = ["dedup", "repair", "sensitive", "convert"]
+    p1 = {}
+    for tag, jobs in (("a", None), ("b", "4")):
+        dest = os.path.join(base, "t17%s" % tag, "dest")
+        state = init_state(base, "t17%s-state" % tag,
+                           zips + [srcs["apple"]], dest, skips)
+        scan_args = ["scan", "--state", state, "intake"]
+        if jobs is not None:
+            scan_args += ["--jobs", jobs]
+        p = con(*scan_args)
+        check(p.returncode == 0, "t17%s intake scan rc=%d: %s"
+              % (tag, p.returncode, p.stderr[-300:]))
+        if p.returncode != 0:
+            raise _Abort("t17%s scan failed" % tag)
+        p1[tag] = {}
+        with open(os.path.join(state, "plans", "00-intake", "plan.json"), "rb") as fh:
+            p1[tag]["plan"] = fh.read()
+        with open(os.path.join(state, "plans", "00-intake", "intake.jsonl"), "rb") as fh:
+            p1[tag]["journal"] = fh.read()
+        p = con("dry-run", "--state", state, "intake")
+        p1[tag]["token"] = token_of(p)
+        check(bool(p1[tag]["token"]), "t17%s dry-run printed a token" % tag)
+        apply_args = ["apply", "--state", state, "intake",
+                      "--confirm", p1[tag]["token"] or "x"]
+        if jobs is not None:
+            apply_args += ["--jobs", jobs]
+        p = con(*apply_args)
+        check(p.returncode == 0, "t17%s intake apply rc=%d: %s"
+              % (tag, p.returncode, p.stderr[-300:]))
+        if p.returncode != 0:
+            raise _Abort("t17%s apply failed" % tag)
+        p1[tag]["manifest"] = _masked_manifest(
+            os.path.join(state, "plans", "00-intake", "manifest.jsonl"))
+        with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+            p1[tag]["tree"] = tree_manifest(json.load(fh)["config"]["work"])
+    check(p1["a"]["plan"] == p1["b"]["plan"],
+          "t17 plan.json byte-identical N=1 vs N=4")
+    check(p1["a"]["journal"] == p1["b"]["journal"],
+          "t17 intake.jsonl byte-identical N=1 vs N=4")
+    check(p1["a"]["token"] == p1["b"]["token"],
+          "t17 dry-run tokens identical N=1 vs N=4")
+    check(p1["a"]["manifest"] == p1["b"]["manifest"],
+          "t17 manifest.jsonl identical N=1 vs N=4 (%d lines)"
+          % len(p1["b"]["manifest"]))
+    check(p1["a"]["tree"] == p1["b"]["tree"],
+          "t17 WORK tree identical N=1 vs N=4")
+    # refusals: a fresh state (intake still pending)
+    dest = os.path.join(base, "t17r", "dest")
+    state = init_state(base, "t17r-state", [srcs["apple"]], dest, skips)
+    p = con("scan", "--state", state, "intake", "--jobs", "0")
+    check(p.returncode == 2, "t17 scan --jobs 0 refused (rc=%d)" % p.returncode)
+    p = con("scan", "--state", state, "intake", "--jobs", "banana")
+    check(p.returncode == 2, "t17 scan --jobs banana refused (rc=%d)" % p.returncode)
+    p = con("scan", "--state", state, "intake", "--nope")
+    check(p.returncode == 2, "t17 scan unknown intake opt refused (rc=%d)" % p.returncode)
+    p = con("scan", "--state", state, "intake")
+    check(p.returncode == 0, "t17r intake scan rc=%d" % p.returncode)
+    p = con("dry-run", "--state", state, "intake")
+    tok = token_of(p)
+    check(bool(tok), "t17r dry-run printed a token")
+    p = con("apply", "--state", state, "intake", "--confirm", tok or "x",
+            "--jobs", "0")
+    check(p.returncode == 2, "t17 apply --jobs 0 refused (rc=%d)" % p.returncode)
+
+
+def test_intake_manifest_heartbeat():
+    """T17 heartbeat unit (X-PAR #167): fires on a stalled copy, stderr-only.
+
+    No fixtures: drives _start_manifest_heartbeat directly with a short
+    cadence and deadline-polls stderr (same no-fixed-sleep style as the
+    S-PROG/C-PROG heartbeat units). MEDIA_QUIET silences it.
+    """
+    import contextlib
+    import io
+    import threading
+    import consolidate as con_mod
+    old_quiet = os.environ.pop("MEDIA_QUIET", None)
+    old_hb = os.environ.get("CONSOLIDATE_HEARTBEAT_S")
+    os.environ["CONSOLIDATE_HEARTBEAT_S"] = "0.01"
+    try:
+        counter = {"done": 3}
+        stop = threading.Event()
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            hb = con_mod._start_manifest_heartbeat(counter, 10, stop)
+            check(hb is not None, "t17 heartbeat thread starts")
+            deadline = time.time() + 5
+            while time.time() < deadline:
+                if "media-consolidate: intake" in buf.getvalue():
+                    break
+                time.sleep(0.01)
+            stop.set()
+            if hb is not None:
+                hb.join(timeout=10)
+        check("media-consolidate: intake: 3/10" in buf.getvalue(),
+              "t17 heartbeat re-emits the progress line on a stall")
+        os.environ["MEDIA_QUIET"] = "1"
+        buf2 = io.StringIO()
+        with contextlib.redirect_stderr(buf2):
+            stop2 = threading.Event()
+            hb2 = con_mod._start_manifest_heartbeat({"done": 5}, 10, stop2)
+            time.sleep(0.05)
+            stop2.set()
+            if hb2 is not None:
+                hb2.join(timeout=10)
+        check(buf2.getvalue() == "", "t17 heartbeat silent under MEDIA_QUIET")
+    finally:
+        if old_quiet is not None:
+            os.environ["MEDIA_QUIET"] = old_quiet
+        else:
+            os.environ.pop("MEDIA_QUIET", None)
+        if old_hb is not None:
+            os.environ["CONSOLIDATE_HEARTBEAT_S"] = old_hb
+        else:
+            os.environ.pop("CONSOLIDATE_HEARTBEAT_S", None)
+
+
 def test_stale(base):
     """T6: touch a file between scan and apply -> exit 5; warn between stages."""
     info = slim_state(base, "t6", skips=("dedup", "sensitive", "convert"),
@@ -1114,6 +1251,7 @@ def main():
         for fn in (test_checkpoint_enforcement, test_undo_stop, test_crash_resume,
                    test_scan_resume_intake, test_scan_resume_repair,
                    test_interrupt_resume_apply, test_scan_resume_flip,
+                   test_intake_parallel_jobs,
                    test_stale, test_missing_sibling, test_incompatible_sibling,
                    test_stub_dedup_wiring, test_progress_streams_prefixed,
                    test_doctor_merge, test_denylist,
@@ -1122,6 +1260,10 @@ def main():
                 fn(base)
             except _Abort as exc:
                 print("ABORT %s: %s" % (fn.__name__, exc))
+        try:
+            test_intake_manifest_heartbeat()
+        except _Abort as exc:
+            print("ABORT test_intake_manifest_heartbeat: %s" % exc)
         for fn in (test_undo_roundtrip, test_privacy_shareable):
             if t1 is None:
                 print("SKIP %s (full run aborted)" % fn.__name__)

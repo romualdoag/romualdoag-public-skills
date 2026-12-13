@@ -54,6 +54,11 @@ per listed item with flush + fsync; a re-run after interruption reuses it, secti
 `summary.txt`. Apply output: `plans/00-intake/manifest.jsonl`
 (source path, work path, size, mtime, sha256). Never writes into a source.
 Zip/tgz sources require `--work-mode copy` (init refuses them in in-place mode, exit 2).
+`scan`/`rescan`/`apply intake` accept `--jobs N` (default 1 = serial): sources are
+listed and files copied on N threads (I/O-bound), while journal lines, plan sort
+and manifest appends stay in config/plan order - outputs are byte-identical for
+any N. A manifest heartbeat re-emits the stderr progress line while a single
+huge file stalls the per-item ticks (stderr only, `MEDIA_QUIET` silences it).
 
 **Stage 1 repair (diagnose only).** `diagnose.py` takes ONE file and has no plan/journal/undo, so the
 orchestrator loops over every media file in `WORK/` and stores one line per file in
@@ -508,7 +513,14 @@ Checks:
 15. In-place default (P-U1): with no `--work-mode`, intake is recorded skipped and the stages work
     on the given folders (T15).
 16. Progress streaming (X-PROG #130): sibling stderr streams live with a `[stage]` prefix, stdout
-    stays byte-identical with and without `--quiet`, the log keeps only the summary line (T16).
+   stays byte-identical with and without `--quiet`, the log keeps only the summary line (T16).
+17. Parallel intake (X-PAR #167): `scan`/`rescan`/`apply intake --jobs N` list sources and copy
+   files on a ThreadPoolExecutor with the journal/plan/manifest drain in config/plan order, so
+   plan.json, intake.jsonl, manifest.jsonl and WORK are byte-identical N=1 vs N=4; `--jobs 0`,
+   non-integer and unknown intake options are refused (exit 2); the manifest heartbeat re-emits
+   the stderr progress line while a copy stalls (T17). Shared `exiftool_json` takes an optional
+   additive `on_chunk(done, total)` progress hook: fires once per chunk, rows identical with or
+   without it (tests/test_medialib_real.py).
 
 ## 10. Cards
 
@@ -523,8 +535,8 @@ files: `plugins/media-consolidate/skills/media-consolidate/SKILL.md`,
 `plugins/media-consolidate/README.md` (pt-BR), `plugins/media-consolidate/DEVLOG.md`,
 `plugins/media-consolidate/LICENSE`, `shared/targets.json`, `.claude-plugin/marketplace.json`, `README.md`,
 `plugins/media-convert/skills/media-convert/SKILL.md` (pipeline order line only).
-DoD: `python3 -I plugins/media-consolidate/tests/run_tests.py` exits 0 with all 16 checks of
-section 9 (20 test methods; item 5 covers T5/T5c-f);
+DoD: `python3 -I plugins/media-consolidate/tests/run_tests.py` exits 0 with all 17 checks of
+section 9 (22 test methods; item 5 covers T5/T5c-f, item 17 covers T17);
 `python3 -I tests/check_repo.py` passes; `claude plugin validate plugins/media-consolidate` and
 `claude plugin validate .` pass; `grep -nE "os.remove|rmtree|unlink" consolidate.py` only hits the
 lock/temp helpers; `grep -n "shell=True" consolidate.py` empty; `./install.sh --agent claude --dry-run`

@@ -367,6 +367,26 @@ def real_checks(fail, tmp):
            and ml.tag(rr, "ImageHeight", kind="num") == 240,
            "got %r %r x %r" % (ml.tag(rr, "Rotation"), ml.tag(rr, "ImageWidth"),
                                ml.tag(rr, "ImageHeight")))
+    # X-PAR #167 (fail-before: TypeError on the pre-hook medialib): the
+    # optional on_chunk hook fires once per chunk with (done, total) and
+    # leaves the rows identical.
+    calls = []
+    try:
+        hooked = ml.exiftool_json(paths, chunk=3,
+                                  on_chunk=lambda d, t: calls.append((d, t)))
+    except (RuntimeError, TypeError) as e:
+        fail("X-PAR real: exiftool_json on_chunk failed (%s)" % e)
+        return
+    total = len(paths)
+    _check(fail, "X-PAR real: on_chunk fires per chunk, done ends at total",
+           calls == [(min(i + 3, total), total) for i in range(0, total, 3)],
+           "got %r" % (calls,))
+    stable = lambda rs: {p: {k: v for k, v in r.items()  # noqa: E731
+                             if k != "System:FileAccessDate"}
+                         for p, r in rs.items()}
+    _check(fail, "X-PAR real: rows identical with or without on_chunk",
+           stable(hooked) == stable(rows),
+           "hooked=%d plain=%d" % (len(hooked), len(rows)))
 
 
 def run_all():
