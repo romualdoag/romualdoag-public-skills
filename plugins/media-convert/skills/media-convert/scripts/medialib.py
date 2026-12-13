@@ -59,6 +59,28 @@ BAD_DATE_EXACT = {"1970-01-01 00:00:00", "1904-01-01 00:00:00", "2036-01-01 23:5
 CLOCK_RESET_DAYS = {(2000, 1, 1), (2001, 1, 1), (2002, 1, 1), (2010, 1, 1), (2015, 1, 1)}
 
 
+# ------------------------------------------------------------ stdio (native Windows)
+def fix_stdio():
+    """Never crash printing non-ASCII paths on a native Windows console.
+
+    When stdout/stderr go to a pipe or file, CPython encodes them with the
+    active code page (cp1252/cp437): printing a CJK/emoji file name then raises
+    UnicodeEncodeError and kills the run. Reconfiguring with errors=
+    "backslashreplace" keeps the platform encoding (Latin output byte-identical
+    everywhere) and turns only the unencodable characters into ASCII escapes
+    instead of a traceback. No-op where it is unsupported (StringIO, pipes
+    without reconfigure). Call once at the top of every CLI main().
+    """
+    for stream in (sys.stdout, sys.stderr):
+        rec = getattr(stream, "reconfigure", None)
+        if rec is None:
+            continue
+        try:
+            rec(errors="backslashreplace")
+        except Exception:
+            pass
+
+
 # ------------------------------------------------------------ Photos library guard
 def photos_library_hit(path):
     """Return the first form of `path` (as given, absolute, or symlink-resolved) that has a path
@@ -110,7 +132,10 @@ def exiftool_json(paths, extra=None, chunk=500):
         try:
             cmd = ["exiftool", "-j", "-G1", "-n", "-charset", "filename=utf8",
                    "-api", "LargeFileSupport=1", "-q", "-q"] + (extra or EXIF_TAGS) + ["-@", argfile]
-            p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
+            # exiftool -j always emits UTF-8: pin the decode so a native Windows
+            # locale (cp1252) cannot mojibake non-ASCII names/tags into misses.
+            p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace")
             try:
                 rows = json.loads(p.stdout) if p.stdout.strip() else []
             except json.JSONDecodeError:

@@ -918,9 +918,15 @@ def test_inplace_default(base):
 
 
 def main():
+    win = subprocess.run([sys.executable, "-I",
+                          os.path.join(ROOT, "tests", "test_win_native.py")],
+                         capture_output=True, text=True)
+    print(win.stdout, end="")
+    check(win.returncode == 0, "native-Windows holes (test_win_native.py)")
     if shutil.which("ffmpeg") is None or shutil.which("exiftool") is None:
         print("SKIP: ffmpeg/exiftool not installed (needed for synthetic fixtures)")
-        return 0
+        print("checks: %d, failures: %d" % (CHECKS, len(FAILS)))
+        return 1 if FAILS else 0
     base = tempfile.mkdtemp(prefix="media-consolidate-tests-")
     t1 = None
     try:

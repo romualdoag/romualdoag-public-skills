@@ -44,13 +44,15 @@ def undo_merge(rec, dry):
     for xtag, value in (rec.get("prior_tags") or {}).items():
         cmd.append("-%s=%s" % (xtag, value) if value not in (None, "") else "-%s=" % xtag)
     cmd.append(os.path.abspath(xmp))
-    p = subprocess.run(cmd, capture_output=True, text=True)
+    # error text may echo the file name: never let the locale kill the undo.
+    p = subprocess.run(cmd, capture_output=True, text=True, errors="replace")
     if p.returncode != 0:
         return "exiftool restore failed for %s: %s" % (xmp, (p.stderr or p.stdout).strip()[-300:])
     return None
 
 
 def main(argv=None):
+    ml.fix_stdio()
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0].startswith("--"):
         print(__doc__)

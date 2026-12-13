@@ -197,6 +197,28 @@ def lock_path(state_dir):
     return os.path.join(state_dir, "consolidate.lock")
 
 
+def _pid_alive(pid):
+    """True when a process with this pid exists. os.kill(pid, 0) is the POSIX
+    existence probe; on native Windows it is not a probe (TerminateProcess
+    semantics), so use a read-only handle probe there instead."""
+    if os.name == "nt":
+        try:
+            import ctypes
+            SYNCHRONIZE = 0x00100000
+            h = ctypes.windll.kernel32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not h:
+                return False
+            ctypes.windll.kernel32.CloseHandle(h)
+            return True
+        except Exception:
+            return False
+    try:
+        os.kill(pid, 0)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
 def acquire_lock(state_dir):
     """Refuse when another live process holds the lock; replace a stale one."""
     path = lock_path(state_dir)
@@ -207,14 +229,12 @@ def acquire_lock(state_dir):
             with open(path, encoding="utf-8") as fh:
                 old = json.load(fh)
             pid = int(old.get("pid", -1))
-            try:
-                os.kill(pid, 0)
+            if _pid_alive(pid):
                 eprint("locked by pid %d on %s since %s (another run is active)"
                        % (pid, old.get("host", "?"), old.get("started", "?")))
                 sys.exit(EXIT_LOCKED)
-            except (OSError, ValueError):
-                eprint("warning: stale lock from pid %d replaced "
-                       "(previous run did not finish cleanly)" % pid)
+            eprint("warning: stale lock from pid %d replaced "
+                   "(previous run did not finish cleanly)" % pid)
         except (OSError, ValueError):
             eprint("warning: unreadable lock file replaced")
     atomic_write_json(path, info)
@@ -238,8 +258,9 @@ def lock_status(state_dir):
     try:
         with open(path, encoding="utf-8") as fh:
             old = json.load(fh)
-        os.kill(int(old.get("pid", -1)), 0)
-        return "locked by pid %s" % old.get("pid")
+        if _pid_alive(int(old.get("pid", -1))):
+            return "locked by pid %s" % old.get("pid")
+        return "stale (previous run did not finish cleanly)"
     except (OSError, ValueError):
         return "stale (previous run did not finish cleanly)"
 
@@ -527,8 +548,10 @@ def run_sibling(state, stage, argv, log_note=""):
     echo = not os.environ.get("MEDIA_QUIET")
     start = time.time()
     try:
+        # children print paths (fix_stdio keeps them locale-encodable): never
+        # let an undecodable byte kill the parent on a native Windows code page.
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                universal_newlines=True, bufsize=1)
+                                universal_newlines=True, errors="replace", bufsize=1)
         out_sink, err_sink = [], []
         to = threading.Thread(target=_collect_pipe, args=(proc.stdout, out_sink))
         te = threading.Thread(target=_pump_sibling_stderr,
@@ -548,7 +571,7 @@ def run_sibling(state, stage, argv, log_note=""):
         te.join(timeout=60)
         out = out_sink[0] if out_sink else ""
         proc = subprocess.CompletedProcess(argv, rc, out, "".join(err_sink))
-    except subprocess.SubprocessError as exc:
+    except (OSError, subprocess.SubprocessError) as exc:
         rc = 1
         proc = subprocess.CompletedProcess(argv, 1, "", str(exc))
     dur = time.time() - start
@@ -1623,8 +1646,16 @@ def cmd_doctor(args):
             doctor = os.path.join(skill_dir, "scripts", "check_prereqs.sh")
             if not os.path.isfile(doctor):
                 continue
-            proc = subprocess.run([BASH, doctor, "--json"], stdout=subprocess.PIPE,
-                                  stderr=subprocess.PIPE, universal_newlines=True, timeout=600)
+            # No bash on native Windows (no Git Bash/WSL): record it and move on
+            # instead of a traceback; every stage runs through sys.executable.
+            try:
+                proc = subprocess.run([BASH, doctor, "--json"], stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, universal_newlines=True,
+                                      errors="replace", timeout=600)
+            except OSError as exc:
+                by_skill[skill] = {"tools": [], "notes": [
+                    "doctor could not run (%s): native Windows without Git Bash/WSL" % exc]}
+                continue
             try:
                 data = json.loads(proc.stdout or "{}")
             except ValueError:
@@ -2157,7 +2188,20 @@ def build_parser():
     return ap
 
 
+def _fix_stdio():
+    # same as medialib.fix_stdio() (this orchestrator avoids a hard medialib
+    # import): never crash printing a non-ASCII path on a native Windows console.
+    for _s in (sys.stdout, sys.stderr):
+        _rec = getattr(_s, "reconfigure", None)
+        if _rec is not None:
+            try:
+                _rec(errors="backslashreplace")
+            except Exception:
+                pass
+
+
 def main(argv=None):
+    _fix_stdio()
     # passthrough stage options are parsed manually (after the STAGE word)
     raw = list(sys.argv[1:] if argv is None else argv)
     ap = build_parser()

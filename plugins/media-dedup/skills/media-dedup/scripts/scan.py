@@ -825,13 +825,19 @@ def tool_versions():
               ("exiftool", ["-ver"]))
     for exe, args in probes:
         try:
-            p = subprocess.run([exe] + args, capture_output=True, text=True, timeout=60)
+            # version banners are ASCII/UTF-8 on every platform: pin the decode
+            # so a native Windows locale (cp1252) never turns them into "unknown".
+            p = subprocess.run([exe] + args, capture_output=True, text=True,
+                               encoding="utf-8", errors="replace", timeout=60)
         except OSError:
             out[exe] = "missing"
             continue
-        except (subprocess.TimeoutExpired, ValueError):
-            # Timeout, or output undecodable in the active locale (UnicodeDecodeError
-            # is a ValueError): the tool ran but produced nothing usable.
+        except subprocess.TimeoutExpired:
+            out[exe] = "unknown"
+            continue
+        if "\ufffd" in (p.stdout or ""):
+            # undecodable bytes in the banner (a locale decode on old code):
+            # the tool ran but produced nothing usable.
             out[exe] = "unknown"
             continue
         lines = (p.stdout or "").strip().splitlines()
@@ -1791,6 +1797,7 @@ def _now():
 
 
 def main():
+    ml.fix_stdio()
     a = parse_args(sys.argv[1:])
     out = os.path.abspath(a["out"])
     if any(out == r or out.startswith(r + os.sep) for r in a["roots"]):
@@ -2406,7 +2413,7 @@ def main():
              f"{vstat['vid_new']}, audio fingerprints decoded {vstat['aud_new']})",
              f"verdict cache: {vstat['img_hit']} image + {vstat['vid_hit']} video hits "
              f"(reruns resume instead of recomputing)"]
-    open(os.path.join(out, "summary.txt"), "w").write("\n".join(lines) + "\n")
+    open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print("\n".join(lines))
     print(f"\nplan: {out}/plan.json  report: {out}/report.html, report.csv")
 

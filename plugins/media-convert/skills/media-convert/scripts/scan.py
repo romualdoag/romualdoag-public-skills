@@ -233,8 +233,10 @@ def build_settings(a):
 
 # --------------------------------------------------------------------------- tools
 def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
-                          stdin=subprocess.DEVNULL, **kw)
+    # ffprobe -of json and exiftool -j always emit UTF-8: pin the decode so a
+    # native Windows locale (cp1252) cannot mojibake tags/names into false diffs.
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", stdin=subprocess.DEVNULL, **kw)
 
 
 def tool_versions(ffmpeg, ffprobe):
@@ -856,6 +858,7 @@ def write_reports(plan, out, quality_map=None):
 
 
 def main(argv=None):
+    ml.fix_stdio()
     a = parse_args(sys.argv[1:] if argv is None else argv)
     plan = scan(a)
     print(write_reports(plan, a.out))

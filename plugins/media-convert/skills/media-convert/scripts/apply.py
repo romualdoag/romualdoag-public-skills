@@ -268,8 +268,10 @@ def _final_progress(prog_path, out_s, frame, speed):
 
 
 def run(cmd, **kw):
-    return subprocess.run(cmd, capture_output=True, text=True, errors="replace",
-                          stdin=subprocess.DEVNULL, **kw)
+    # ffprobe -of json and exiftool -j always emit UTF-8: pin the decode so a
+    # native Windows locale (cp1252) cannot mojibake tags/names into false diffs.
+    return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", stdin=subprocess.DEVNULL, **kw)
 
 
 # --------------------------------------------------------------------------- probing helpers
@@ -1038,6 +1040,7 @@ def parse_args(argv):
 
 
 def main(argv=None):
+    ml.fix_stdio()
     a = parse_args(sys.argv[1:] if argv is None else argv)
     if a.apply and a.dry_run:
         print("use either --apply or --dry-run", file=sys.stderr)

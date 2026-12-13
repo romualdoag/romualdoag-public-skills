@@ -58,8 +58,10 @@ STILL_SIGS = {"jpeg", "png", "gif", "tiff", "heic", "webp", "bmp"}
 
 def run(cmd, timeout=600):
     try:
+        # ffprobe -of json emits UTF-8 and ffmpeg errors may echo file names:
+        # pin the decode so a native Windows locale (cp1252) never kills triage.
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout,
-                           errors="replace")
+                           encoding="utf-8", errors="replace")
         return p.returncode, p.stdout, p.stderr
     except FileNotFoundError:
         return 127, "", f"{cmd[0]}: not installed"
@@ -238,7 +240,20 @@ def apple_playable(path):
         return {"error": (err or out).strip()[-300:]}
 
 
+def _fix_stdio():
+    # same as medialib.fix_stdio() (this script is stdlib-only, no medialib
+    # import): never crash printing a non-ASCII path on a native Windows console.
+    for _s in (sys.stdout, sys.stderr):
+        _rec = getattr(_s, "reconfigure", None)
+        if _rec is not None:
+            try:
+                _rec(errors="backslashreplace")
+            except Exception:
+                pass
+
+
 def main():
+    _fix_stdio()
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {a for a in sys.argv[1:] if a.startswith("--")}
     if len(args) != 1:
