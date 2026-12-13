@@ -70,7 +70,17 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    `summary.txt`, `review.csv`, `thumbs/`.
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
-   events in long videos).
+   events in long videos). For labelling at scale use the local review UI (stdlib only,
+   Windows native, 127.0.0.1 only, nothing leaves the machine):
+   `py -I scripts/review_app.py review.csv --out labels.csv`. It shows the original media
+   (image / `<video controls>`) one by one - buttons Sensível / Não sensível / Pular 10 /
+   Pular 100 / Parar e salvar, shortcuts S / N / 1 / 2 / Q - with the queue ordered by
+   model divergence (most uncertain first) and items grouped by score pattern
+   (`second-only-high`, `detector-only`, `agree-high`, `both-mid`, `weak-signals`, `mixed`):
+   each group shows how many items a batch vote resolves. Every vote (single or batch) is
+   appended to `labels.csv` (`path,label,max_detector,max_second_opinion,evidence,tier` -
+   the format feeding the S04 calibration fixtures) immediately, and a re-run resumes from
+   it. The `/media` endpoint serves only files listed in `review.csv`.
 5. **Tie-break (opt-in, only if the user asks)** - `review` units where the two local
    models genuinely disagree can get a second opinion from the host agent's model:
    one model finds the frame suggestive, the other does not (units both models
