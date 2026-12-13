@@ -82,6 +82,7 @@ VERDICT_VERSION = (f"{CACHE_VERSION}:ph{sl.SAME_PHASH}:loc{sl.LOCAL_MAX}:"
                    f"meanD{sl.SAME_MEAN_DARK}:al1")
 FEATURE_CHUNK = 256    # feature tasks per process-pool batch (bounded memory, periodic cache commit)
 VERIFY_CHUNK = 512     # image/video verification pairs per process-pool batch
+META_CHUNK = 500       # metadata exiftool paths per progress batch (same as the medialib chunk)
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_duplicados", "_revisar"}
 IMAGE_EXT = ml.MEDIA_EXT - ml.VIDEO_EXT
@@ -148,6 +149,8 @@ def walk(roots, min_age=None, min_size=0, exclude=()):
     # an excluded dir spelled differently (e.g. /var/... vs /private/var/...).
     excl = [os.path.realpath(e) for e in exclude]
     files, skipped = [], []
+    t0 = time.monotonic()
+    _progress("walk", 0, phase="1/8", t0=t0, force=True)
     for root in roots:
         if ".photoslibrary" in root:
             sys.exit(f"refusing to scan inside a Photos library: {root} (export originals first)")
@@ -203,6 +206,8 @@ def walk(roots, min_age=None, min_size=0, exclude=()):
                     skipped.append((p, f"smaller than --min-size {min_size} bytes"))
                     continue
                 files.append((root, p, st.st_size, st.st_mtime))
+            _progress("walk", len(files), phase="1/8", t0=t0)
+    _progress("walk", len(files), len(files), phase="1/8", t0=t0, force=True)
     return files, skipped
 
 
@@ -300,6 +305,9 @@ def claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed, precomp):
     own_title_matched}: P4 skips are reported, not silently dropped."""
     stats = {"cross_matched": 0, "cross_ambiguous": 0, "own_title_matched": 0}
     titles = {}
+    t0 = time.monotonic()
+    _progress("takeout claims", 0, phase="1/8", t0=t0, force=True)
+    n_claim_steps = 0
 
     def title_of(d, n):
         if (d, n) not in titles:
@@ -341,6 +349,8 @@ def claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed, precomp):
                         if not u.get("takeout") and dir_key.get(os.path.dirname(u["path"])) is not None),
                        key=lambda u: os.path.normpath(u["path"]))
         for key in sorted(by_key):
+            n_claim_steps += 1
+            _progress("takeout claims", n_claim_steps, phase="1/8", t0=t0)
             ods = sorted(by_key[key])
             by_base = defaultdict(list)
             for u in needy:
@@ -374,6 +384,8 @@ def claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed, precomp):
         if not u.get("takeout"):
             units_by_dir[os.path.dirname(u["path"])].append(u)
     for d in sorted(units_by_dir):
+        n_claim_steps += 1
+        _progress("takeout claims", n_claim_steps, phase="1/8", t0=t0)
         claims = defaultdict(list)  # json name -> [unit path]
         for u in units_by_dir[d]:
             b = os.path.basename(u["path"])
@@ -401,6 +413,8 @@ def claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed, precomp):
                 needy_by_fold[ml._takeout_fold(os.path.basename(u["path"]))].append(u)
             claims = defaultdict(list)  # (dir, json name) -> [unit path]
             for key in sorted(by_key):
+                n_claim_steps += 1
+                _progress("takeout claims", n_claim_steps, phase="1/8", t0=t0)
                 ods = sorted(by_key[key])
                 for od in ods:
                     for n in json_names.get(od, []):
@@ -426,6 +440,7 @@ def claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed, precomp):
                 else:
                     stats["cross_ambiguous"] += 1
             settle_name(per_unit)
+    _progress("takeout claims", n_claim_steps, n_claim_steps, phase="1/8", t0=t0, force=True)
     return stats
 
 
@@ -451,7 +466,10 @@ def build_units(files):
     precomp = {d: ml.takeout_precompute(names) for d, names in names_by_dir.items()}
     claimed = set()  # (dir, json basename) already attached to a unit
     units = []
-    for d in sorted(by_dir):
+    t0 = time.monotonic()
+    dirs = sorted(by_dir)
+    _progress("build", 0, len(dirs), phase="1/8", t0=t0, force=True)
+    for di, d in enumerate(dirs, 1):
         items = by_dir[d]
         names = names_by_dir[d]
         media = [it for it in items if ext(it[1]) in ml.MEDIA_EXT]
@@ -502,6 +520,8 @@ def build_units(files):
                           "kind": "video" if ext(p) in ml.VIDEO_EXT else "image",
                           "sidecars": sc, "live": extra,
                           "takeout": os.path.join(d, tj) if tj else None})
+        _progress("build", di, len(dirs), phase="1/8", t0=t0)
+    _progress("build", len(dirs), len(dirs), phase="1/8", t0=t0)
     stats = claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed, precomp)
     return units, stats
 
@@ -562,7 +582,10 @@ def guard_live_units(units, meta, walked=None):
     dir_lows = {}
     splits = 0
     newcomers = []
-    for u in units:
+    t0 = time.monotonic()
+    _progress("live guard", 0, len(units), phase="2/8", t0=t0, force=True)
+    for gi, u in enumerate(units, 1):
+        _progress("live guard", gi, len(units), phase="2/8", t0=t0)
         if not u["live"]:
             continue
         key = (os.path.dirname(u["path"]),
@@ -1136,16 +1159,78 @@ class _Pool:
             self.pool = None
 
 
-def _progress(msg, done, total=None, _state={}):
+def _fmt_dur(sec):
+    """Compact duration: 0s, 41s, 2m10s, 1h3m. Never negative."""
+    sec = max(0, int(sec))
+    if sec < 60:
+        return f"{sec}s"
+    if sec < 3600:
+        return f"{sec // 60}m{sec % 60:02d}s"
+    return f"{sec // 3600}h{(sec % 3600) // 60:02d}m"
+
+
+def _progress(msg, done, total=None, phase=None, t0=None, force=False, _state={}):
     """Throttled stderr progress (every ~5 s or at 100 %): never into plan.json.
 
     total=None means 'unknown yet' (streaming phases): print on throttle only,
     the caller prints the exact final line with total=done at the end.
+
+    phase is the fixed 1-8 number ("1/8" walk+build+gate, "2/8" metadata,
+    "3/8" exact, "4/8" fingerprints, "5/8" images, "6/8" videos, "7/8"
+    groups+manifest, "8/8" report/thumbs; exact_only skips 4-6 and keeps the
+    numbering). With a phase the line carries percent, elapsed and ETA
+    (always with `~`: a warm cache oscillates). t0 must be time.monotonic().
+    Without a phase the legacy "msg: done[/total]" line is printed, so old
+    callers and unit tests keep working.
+
+    Progress lives only in the parent and only at batch boundaries
+    (>= FEATURE/VERIFY_CHUNK granularity): pool workers never print, and
+    nothing here writes to stdout, plan.json or report.csv, so the bench's
+    capture_output and the workers-1-vs-N byte-identical plan are unaffected.
+    Per-message counters are read-only w.r.t. grouping: they never reorder
+    any application of verdicts (card D12 guarantee).
     """
     now = time.monotonic()
-    if (total is not None and done >= total) or now - _state.get(msg, 0.0) > 5:
+    if t0 is not None:
+        _state[msg + "#t0"] = t0
+    last = _state.get(msg, None)
+    # An identical consecutive line is never repeated: the 0 % opener and the
+    # 100 % closer each print once (callers force them), steady state throttles.
+    if not force and last is not None and (done, total) == _state.get(msg + "#last"):
+        return
+    if ((total is not None and done >= total) or force or last is None
+            or now - last > 5):
+        # A repeated first call (e.g. the 0 % opener of an empty phase followed
+        # by its 100 % closer) must still print: only the steady-state
+        # throttle window suppresses, never the edges.
         _state[msg] = now
-        print(f"{msg}: {done}" + (f"/{total}" if total is not None else ""), file=sys.stderr)
+        _state[msg + "#last"] = (done, total)
+        if phase is None:
+            print(f"{msg}: {done}" + (f"/{total}" if total is not None else ""),
+                  file=sys.stderr)
+            return
+        start = _state.get(msg + "#t0", now)
+        el = max(0.0, now - start)
+        if total is None:
+            if done <= 0:
+                print(f"[dedup {phase}] {msg} 0 (0%, {_fmt_dur(el)})",
+                      file=sys.stderr)
+            else:
+                rate = f", ~{done / el:.0f}/s" if el > 0.5 else ""
+                print(f"[dedup {phase}] {msg} {done} ({_fmt_dur(el)}{rate})",
+                      file=sys.stderr)
+        else:
+            pct = 100 if not total else min(100, int(done * 100 / total))
+            if done >= total:
+                print(f"[dedup {phase}] {msg} {done}/{total} ({pct}%, {_fmt_dur(el)})",
+                      file=sys.stderr)
+            elif done <= 0:
+                print(f"[dedup {phase}] {msg} 0/{total} (0%, {_fmt_dur(el)})",
+                      file=sys.stderr)
+            else:
+                eta = f", ETA ~{_fmt_dur(el / done * (total - done))}" if done else ""
+                print(f"[dedup {phase}] {msg} {done}/{total} ({pct}%, {_fmt_dur(el)}{eta})",
+                      file=sys.stderr)
 
 
 def related_video(a, b):
@@ -1732,7 +1817,10 @@ def main():
     # Blocked units skip the metadata read and every hash below. Files no unit
     # claims keep the old per-file verdict.
     gated, skipped = [], skipped
-    for u in units:
+    t_gate = time.monotonic()
+    _progress("gate", 0, len(units), phase="1/8", t0=t_gate, force=True)
+    for gi, u in enumerate(units, 1):
+        _progress("gate", gi, len(units), phase="1/8", t0=t_gate)
         reason = ml.unit_skip_reason([u["path"]] + u["sidecars"] + u["live"], now, min_age_s)
         if reason is None:
             gated.append(u)
@@ -1754,10 +1842,23 @@ def main():
     t_phase["walk"] = _now() - t0
     print(f"{len(files)} files, {len(units)} media units; reading metadata ...", file=sys.stderr)
     live_paths = list(dict.fromkeys(p for u in units for p in u["live"]))
-    if cache.db is not None:
-        meta = ml.exiftool_json_cached(cache, [u["path"] for u in units] + live_paths, min_age_s=min_age_s)
+    # Metadata read in META_CHUNK batches with phase progress (local batching:
+    # shared/ stays untouched). One merged dict, same rows as a single call.
+    all_meta_paths = [u["path"] for u in units] + live_paths
+    meta = {}
+    t_meta = time.monotonic()
+    if not all_meta_paths:
+        _progress("metadata", 0, 0, phase="2/8", t0=t_meta, force=True)
     else:
-        meta = ml.exiftool_json([u["path"] for u in units] + live_paths)
+        _progress("metadata", 0, len(all_meta_paths), phase="2/8", t0=t_meta, force=True)
+    for m0 in range(0, len(all_meta_paths), META_CHUNK):
+        chunk = all_meta_paths[m0:m0 + META_CHUNK]
+        if cache.db is not None:
+            meta.update(ml.exiftool_json_cached(cache, chunk, min_age_s=min_age_s))
+        else:
+            meta.update(ml.exiftool_json(chunk))
+        _progress("metadata", min(m0 + META_CHUNK, len(all_meta_paths)),
+                  len(all_meta_paths), phase="2/8", t0=t_meta)
     for u in units:
         describe(u, meta)
     n_split = guard_live_units(units, meta, walked={os.path.abspath(f[1]) for f in files})
@@ -1780,15 +1881,22 @@ def main():
             i = cls[i]
         return i
 
-    # ---- exact (hashing is I/O-bound: threads; grouping stays serial, same order)
+    # ---- exact (hashing is I/O-bound; threads; grouping stays serial, same order)
     t0 = _now()
+    t_ex = time.monotonic()
     by_size = defaultdict(list)
     for i, u in enumerate(units):
         by_size[u["size"]].append(i)
+    exact_groups = [(size, ids) for size, ids in by_size.items()
+                    if len(ids) >= 2 and size > 0]
+    n_exact = sum(len(ids) for _, ids in exact_groups)
+    if not exact_groups:
+        _progress("exact", 0, 0, phase="3/8", t0=t_ex, force=True)
+    else:
+        _progress("exact", 0, n_exact, phase="3/8", t0=t_ex, force=True)
+    n_exact_done = 0
     with cf.ThreadPoolExecutor(a["workers"]) as ex:
-        for size, ids in by_size.items():
-            if len(ids) < 2 or size == 0:
-                continue
+        for size, ids in exact_groups:
             # cached rows first, the rest hashed in threads. A computed value
             # is used even when the cache refuses to store it (a young file is
             # read but never stored), exactly like part_hash/sha256_cached.
@@ -1827,6 +1935,8 @@ def main():
                         cls[rep(i)] = rep(g[0])
             # incremental commit: a killed run resumes instead of rehashing everything
             cache.commit()
+            n_exact_done += len(ids)
+            _progress("exact", n_exact_done, n_exact, phase="3/8", t0=t_ex)
     cache.commit()
     t_phase["exact"] = _now() - t0
     members_of = defaultdict(list)          # class representative -> unit indices
@@ -1856,10 +1966,13 @@ def main():
         # ---- perceptual features (CPU-bound DCT/tile math: processes, not threads;
         # ---- the ffmpeg decodes already ran in parallel, the pure-Python math did not)
         t0 = _now()
+        t_fp = time.monotonic()
         print(f"computing perceptual hashes with {a['workers']} workers ...", file=sys.stderr)
         for u in units:
             u["feat"] = cache.get(u, "feat")
         missing = [i for i, u in enumerate(units) if u["feat"] is None]
+        _progress("fingerprints", 0, len(units),
+                  phase="4/8", t0=t_fp, force=True)
         pool = _Pool(a["workers"])
         try:
             for s in range(0, len(missing), FEATURE_CHUNK):
@@ -1874,7 +1987,12 @@ def main():
                     units[i]["feat"] = f
                     cache.put(units[i], "feat", f)
                 cache.commit()
-                _progress("fingerprints", len(units) - len(missing) + s + len(blk), len(units))
+                _progress("fingerprints", len(units) - len(missing) + s + len(blk), len(units),
+                          phase="4/8", t0=t_fp)
+            if not missing:
+                # warm cache: the opener above showed 0/N, close at 100 %
+                _progress("fingerprints", len(units), len(units),
+                          phase="4/8", t0=t_fp, force=True)
         finally:
             pool.shutdown()
         t_phase["features"] = _now() - t0
@@ -1887,6 +2005,7 @@ def main():
         # ---- same dict the serial grouping reads, so --workers 1 and --workers N give
         # ---- byte-identical plans (grouping and related are built downstream, sorted).
         t0 = _now()
+        t_img = time.monotonic()
         reps = [r for r in members_of
                 if units[r]["kind"] == "image" and (units[r]["feat"] or {}).get("img")]
         key8 = {}
@@ -1904,6 +2023,7 @@ def main():
             n_pairs = 0
             batch = []  # (x, y, key, d)
             n_vk = len(included)
+            _progress("image buckets", 0, n_vk, phase="5/8", t0=t_img, force=True)
 
             def flush_img():
                 if not batch:
@@ -1967,9 +2087,10 @@ def main():
                             batch.append((x, y, key, d))
                             if len(batch) >= VERIFY_CHUNK:
                                 flush_img()
-                _progress("image buckets", n_done, n_vk)
+                _progress("image buckets", n_done, n_vk, phase="5/8", t0=t_img)
             if batch:
                 flush_img()
+            _progress("image buckets", n_vk, n_vk, phase="5/8", t0=t_img)
             vstat["img_pairs"] = n_pairs
         finally:
             pool.shutdown()
@@ -1980,6 +2101,7 @@ def main():
         # ---- process pool in bounded chunks, then results land in verdicts in order.
         # ---- Same order, same decisions, byte-identical plan.
         t0 = _now()
+        t_vid = time.monotonic()
         vreps = [r for r in members_of
                  if units[r]["kind"] == "video" and (units[r]["feat"] or {}).get("vid")]
         vb = defaultdict(list)
@@ -1988,6 +2110,7 @@ def main():
         pool = _Pool(a["workers"])
         try:
             print(f"comparing videos with {a['workers']} workers ...", file=sys.stderr)
+            _progress("video pairs", 0, phase="6/8", t0=t_vid, force=True)
             n_vpairs = 0
             for ids in vb.values():
                 ids.sort(key=lambda r: (units[r]["duration"], r))
@@ -2060,8 +2183,8 @@ def main():
                                 verdicts[xy] = _video_after_verify(A, B, r[0], r[1])
                         n_vpairs += len(blk)
                         cache.commit()
-                        _progress("video pairs", n_vpairs)
-            _progress("video pairs", n_vpairs, n_vpairs)
+                        _progress("video pairs", n_vpairs, phase="6/8", t0=t_vid)
+            _progress("video pairs", n_vpairs, n_vpairs, phase="6/8", t0=t_vid)
             vstat["vid_pairs"] = n_vpairs
         finally:
             pool.shutdown()
@@ -2072,6 +2195,7 @@ def main():
     # with the keeper AND with every member admitted before it (clique). A chain A~B~C with
     # A != C therefore never puts A and C in one group, whichever of them is the keeper.
     t0 = _now()
+    t_gr = time.monotonic()
     comp = {r: r for r in members_of}
 
     def croot(r):
@@ -2108,7 +2232,12 @@ def main():
 
     group_of = {}
     out_groups = []
+    if not final:
+        _progress("groups", 0, 0, phase="7/8", t0=t_gr, force=True)
+    else:
+        _progress("groups", 0, len(final), phase="7/8", t0=t_gr, force=True)
     for gn, group in enumerate(final):
+        _progress("groups", gn + 1, len(final), phase="7/8", t0=t_gr)
         ids = [i for r in group for i in members_of[r]]
         for r in group:
             group_of[r] = gn
@@ -2196,9 +2325,17 @@ def main():
     # identity of every file apply.py may touch (members, sidecars, Live Photo partners) so a stale
     # plan is detected by size + mtime + SHA-256, not just size/mtime
     manifest = {}
+    n_manifest = 0
+    for g in out_groups:
+        for mbr in g["members"]:
+            n_manifest += 1 + len(mbr["sidecars"]) + len(mbr["live"])
+    _progress("manifest", 0, n_manifest, phase="7/8", t0=t_gr, force=True)
+    n_manifest_done = 0
     for g in out_groups:
         for mbr in g["members"]:
             for p in [mbr["path"]] + list(mbr["sidecars"]) + list(mbr["live"]):
+                n_manifest_done += 1
+                _progress("manifest", n_manifest_done, n_manifest, phase="7/8", t0=t_gr)
                 if p not in manifest:
                     st = os.stat(p)
                     manifest[p] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
@@ -2272,6 +2409,7 @@ def main():
 def write_html(out, groups, rel):
     tdir = os.path.join(out, "thumbs")
     os.makedirs(tdir, exist_ok=True)
+    t_rep = time.monotonic()
 
     shown = [dict(r) for r in rel]
     for r in shown:
@@ -2280,6 +2418,15 @@ def write_html(out, groups, rel):
         series_of = assign_series(shown)
         for r in shown:
             r.setdefault("series", series_of.get((r["a"], r["b"])))
+    # Phase 8 total is exact: one thumb per group member plus two per pair row.
+    n_thumbs = 2 * len(shown)
+    for g in groups:
+        n_thumbs += len(g["members"])
+    thumb_state = [0]
+    if not n_thumbs:
+        _progress("thumbs", 0, 0, phase="8/8", t0=t_rep, force=True)
+    else:
+        _progress("thumbs", 0, phase="8/8", t0=t_rep, force=True)
 
     def pair_row(r):
         ta, tb = thumb(r["a"]), thumb(r["b"])
@@ -2309,6 +2456,8 @@ def write_html(out, groups, rel):
         # The name carries the thumbnail-pipeline version plus the source size and
         # mtime: a re-scan into an existing PLAN_DIR never reuses a thumbnail made
         # by an older pipeline, nor one of a file replaced at the same path.
+        thumb_state[0] += 1
+        _progress("thumbs", thumb_state[0], phase="8/8", t0=t_rep)
         try:
             st = os.stat(path)
         except OSError:
@@ -2371,6 +2520,7 @@ def write_html(out, groups, rel):
                         "document.getElementById('pgn').textContent=(pg+1)+' / '+PGS;}"
                         "show(0);</script>")
     open(os.path.join(out, "report.html"), "w", encoding="utf-8").write("\n".join(rows))
+    _progress("thumbs", n_thumbs, n_thumbs, phase="8/8", t0=t_rep)
 
 
 if __name__ == "__main__":
