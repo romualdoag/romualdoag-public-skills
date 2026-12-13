@@ -16,7 +16,11 @@ Covers the D12 performance work without changing a single verdict:
    the None verdict is reported but never stored, so it is retried, not replayed.
 6. Unit tests for the review fixes: verdict-version coupling, per-task error isolation
    with pool recreation, throttled progress, incremental exact-phase commits.
-7. D-PROG progress phases (card #126): fixed numbered stderr phases 1-8 with 0 %
+7. D-PAR (#166): --jobs is the canonical flag (--workers is a deprecated alias
+   of the same setting); --jobs 1 vs --jobs 4 give byte-identical plans with
+   keeper-ordered groups and risk-ordered related pairs; a conflicting alias
+   pair and --jobs 0 are rejected.
+8. D-PROG progress phases (card #126): fixed numbered stderr phases 1-8 with 0 %
    and 100 % always and ETA with ~ (exact_only skips 4-6, keeping numbering);
    plans byte-identical, stdout clean.
 
@@ -77,9 +81,9 @@ class ScanCase(unittest.TestCase):
 
     lib = ""  # set by subclasses (fixture library root)
 
-    def scan(self, workers, out, cache=None, thumbs=False):
+    def scan(self, workers, out, cache=None, thumbs=False, flag="--workers"):
         args = [sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), self.lib, "--out", out,
-                "--min-age", "0", "--workers", str(workers)]
+                "--min-age", "0", flag, str(workers)]
         if not thumbs:
             args += ["--no-thumbs"]
         if cache:
@@ -150,6 +154,27 @@ class ParallelScan(ScanCase):
         self.assertPlansEqual(p1, pn)
         groups = {(g["tier"], g["keeper"]) for g in p1["groups"]}
         self.assertTrue(any(g["tier"] == "same" for g in p1["groups"]), "expected a same group")
+
+    def test_jobs_1_vs_4_identical_and_groups_ordered(self):
+        # D-PAR (#166): --jobs is the canonical flag; --jobs 1 vs --jobs 4 give
+        # byte-identical plans with groups ordered by keeper and related pairs
+        # risk-ordered, whatever the worker count.
+        o1, on = os.path.join(self.tmp, "j1"), os.path.join(self.tmp, "j4")
+        r = self.scan(1, o1, flag="--jobs")
+        self.assertEqual(r.returncode, 0, "jobs 1 scan failed:\n" + r.stderr[-2000:])
+        r = self.scan(4, on, flag="--jobs")
+        self.assertEqual(r.returncode, 0, "jobs 4 scan failed:\n" + r.stderr[-2000:])
+        p1, _, _, w1 = self.load(o1)
+        pn, _, _, wn = self.load(on)
+        self.assertEqual(w1, 1)
+        self.assertEqual(wn, 4)
+        self.assertPlansEqual(p1, pn)
+        keepers = [g["keeper"] for g in p1["groups"]]
+        self.assertEqual(keepers, sorted(keepers, key=os.path.normpath),
+                         "groups must be ordered by keeper (deterministic for any --jobs N)")
+        risks = [(x["risk"], x["a"], x["b"]) for x in p1["related"]]
+        self.assertEqual(risks, sorted(risks, key=lambda t: (-t[0], t[1], t[2])),
+                         "related pairs must be risk-ordered (deterministic for any --jobs N)")
 
     def test_verdict_cache_resume(self):
         out1, out2 = os.path.join(self.tmp, "r1"), os.path.join(self.tmp, "r2")
@@ -561,6 +586,57 @@ class ProgressPhases(ScanCase):
                          t0=time.monotonic() - 10, force=True)
         self.assertIn("~2/s", buf.getvalue(),
                       "streaming phases without total show done + rate")
+
+
+class JobsFlag(unittest.TestCase):
+    """D-PAR (#166): --jobs is the canonical parallelism flag (empty library, no
+    media decode involved, so these run in seconds)."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_jobsflag_"))
+        self.lib = os.path.join(self.tmp, "lib")
+        os.makedirs(self.lib)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def try_scan(self, *extra):
+        out = os.path.join(self.tmp, "o")
+        shutil.rmtree(out, ignore_errors=True)
+        cache = os.path.join(self.tmp, "cache.sqlite3")  # P7: never the real cache
+        args = [sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"),
+                self.lib, "--out", out, "--cache", cache,
+                "--min-age", "0", "--no-thumbs"] + list(extra)
+        return run(args), out
+
+    def test_alias_agrees(self):
+        r, out = self.try_scan("--jobs", "2", "--workers", "2")
+        self.assertEqual(r.returncode, 0, "agreeing --jobs/--workers failed:\n" + r.stderr[-2000:])
+        with open(os.path.join(out, "plan.json")) as f:
+            plan = json.load(f)
+        self.assertEqual(plan["scan_options"]["workers"], 2)
+
+    def test_conflicting_alias_rejected(self):
+        r, _ = self.try_scan("--jobs", "2", "--workers", "3")
+        self.assertNotEqual(r.returncode, 0, "conflicting --jobs/--workers must fail")
+        self.assertIn("--jobs and --workers disagree", r.stderr)
+
+    def test_zero_jobs_rejected(self):
+        r, _ = self.try_scan("--jobs", "0")
+        self.assertNotEqual(r.returncode, 0, "--jobs 0 must fail")
+        self.assertIn("--jobs/--workers must be >= 1", r.stderr)
+
+    def test_parse_args_maps_jobs(self):
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import scan as sc
+        finally:
+            sys.path.remove(SCRIPTS)
+        out = os.path.join(self.tmp, "o2")
+        a = sc.parse_args([self.lib, "--out", out, "--jobs", "3"])
+        self.assertEqual(a["workers"], 3)
+        a = sc.parse_args([self.lib, "--out", out, "--workers", "2"])
+        self.assertEqual(a["workers"], 2)
 
 
 if __name__ == "__main__":

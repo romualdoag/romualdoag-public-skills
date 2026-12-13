@@ -64,7 +64,7 @@ HEIC decoding, iPhone photos cannot be compared by content.
 ### 2. Scan (read-only)
 ```bash
 python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR ...] \
-    [--cache FILE] [--workers N] [--min-age MIN] [--exact-only] [--no-thumbs] \
+    [--cache FILE] [--jobs N] [--min-age MIN] [--exact-only] [--no-thumbs] \
     [--min-size BYTES] [--quarantine DIR]
 ```
 `--cache FILE` (shared content cache; default under the user cache dir, reuses reads
@@ -75,7 +75,8 @@ and full exiftool rows (dates, GPS) - no media bytes; `--cache ""` disables it.
 Interrupted scans resume: every finished unit is checkpointed to
 `PLAN_DIR/units.jsonl` (same command rerun continues instead of recomputing);
 Ctrl+C exits cleanly (code 130) keeping the checkpoint.
-`--workers N` uses N processes (same verdicts, faster) with per-phase progress;
+`--jobs N` uses N processes (same verdicts, faster) with per-phase progress
+(`--workers N` is a deprecated alias of `--jobs N`);
 `--exact-only` only compares identical bytes (fast first pass); `--no-thumbs` skips
 `report.html`/thumbnails. Report thumbnails are decoded
 through the same pipeline as the comparison (EXIF orientation and video rotation
