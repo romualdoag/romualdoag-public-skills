@@ -554,6 +554,7 @@ def run(work):
     placeholder_noread_tests(work)
     takeout_sidecar_tests(work)
     tie_break_tests(work)
+    review_app_tests(work)
 
 
 # ---- S06 opt-in agent tie-break ---------------------------------------------------------
@@ -1838,6 +1839,220 @@ def takeout_sidecar_tests(work):
           any(n == "IMG_0002.jpg" for n in (os.path.basename(p) for p in moved))
           and any(n == "IMG_0002.jpg.json" for n in (os.path.basename(p) for p in moved))
           and len({os.path.dirname(p) for p in moved}) == 1, str(moved))
+
+
+# ---- S-LABEL local review UI (#143) -----------------------------------------------------
+def review_app_tests(work):
+    """S-LABEL #143: review_app.py serves review.csv on 127.0.0.1 so the owner can
+    label items (sensitive / not_sensitive) one by one or in bulk per score
+    pattern, with resume via labels.csv. Fails on code without review_app.py
+    (nothing to import/serve) and on a review_app without uncertainty ordering
+    + pattern groups + batch votes (no group key, unsorted queue, no
+    /api/groups or /api/vote_group). Synthetic CSV rows + tiny binary media
+    files only (no ffmpeg, no decode); stdlib HTTP on localhost."""
+    import importlib.util
+    import threading
+    import urllib.error
+    import urllib.request
+
+    app_path = os.path.join(SCRIPTS, "review_app.py")
+    spec = importlib.util.spec_from_file_location("ms_review_app", app_path)
+    if spec is None or spec.loader is None:
+        check("review_app: review_app.py exists and imports", False, app_path)
+        return
+    ra = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(ra)
+    except Exception as exc:  # noqa: BLE001 - report, do not crash the suite
+        check("review_app: review_app.py imports (stdlib only, -I safe)", False, repr(exc))
+        return
+    check("review_app: review_app.py imports (stdlib only, -I safe)", True)
+    check("review_app: labels.csv header feeds S04 (path,label,scores,evidence,tier)",
+          ra.LABELS_HEADER == ["path", "label", "max_detector", "max_second_opinion",
+                               "evidence", "tier"], str(ra.LABELS_HEADER))
+
+    root = os.path.join(work, "review_app")
+    os.makedirs(root, exist_ok=True)
+    media = {"a.jpg": b"fake-jpg-a", "b.jpg": b"fake-jpg-b", "c.mp4": b"fake-mp4-c",
+             "d.jpg": b"fake-jpg-d", "e.jpg": b"fake-jpg-e", "f.jpg": b"fake-jpg-f"}
+    for name, blob in media.items():
+        with open(os.path.join(root, name), "wb") as fh:
+            fh.write(blob)
+    # (name, detector, second, evidence) spanning every pattern bucket
+    rows = [("a.jpg", "0.00", "1.00", "covered region detected"),   # second-only-high, u=1.00
+            ("b.jpg", "0.62", "0.04", "covered region detected"),   # detector-only,   u=0.58
+            ("c.mp4", "0.39", "0.80", "exposed region detected"),   # mixed,            u=0.41
+            ("d.jpg", "0.50", "0.55", "second opinion only"),       # both-mid,        u=0.05
+            ("e.jpg", "0.02", "0.05", "second opinion only"),       # weak-signals,    u=0.03
+            ("f.jpg", "0.90", "0.95", "covered region detected")]   # agree-high,      u=0.05
+    review = os.path.join(work, "review_app.csv")
+    with open(review, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["tier", "path", "kind", "frames", "hit_frames", "max_detector",
+                    "max_second_opinion", "first_hit_s", "evidence", "reason", "notes"])
+        for i, (name, det, sec, ev) in enumerate(rows):
+            w.writerow(["review", os.path.join(root, name),
+                        "video" if name.endswith(".mp4") else "image",
+                        1, 1, det, sec, "", ev, "mock reason %d" % i, ""])
+    labels = os.path.join(work, "review_labels.csv")
+    with open(labels, "w", newline="", encoding="utf-8") as fh:  # resume: b already done
+        w = csv.writer(fh)
+        w.writerow(ra.LABELS_HEADER)
+        w.writerow([os.path.join(root, "b.jpg"), "not_sensitive", "0.62", "0.04",
+                    "covered region detected", "review"])
+
+    items = ra.load_review(review)
+    check("review_app: review.csv parses to 6 items", len(items) == 6, str(len(items)))
+    missing = [n for n in ("pattern_group", "uncertainty") if not hasattr(ra, n)]
+    missing += [] if hasattr(ra.ReviewState, "group_info") else ["ReviewState.group_info"]
+    if missing:
+        check("review_app: uncertainty ordering + pattern groups implemented",
+              False, "missing: %s" % ", ".join(missing))
+        return
+    groups = [ra.pattern_group(it["detector"], it["second"], it["evidence"]) for it in items]
+    check("review_app: score patterns bucket as documented",
+          groups == ["second-only-high", "detector-only", "mixed",
+                     "both-mid", "weak-signals", "agree-high"], str(groups))
+    check("review_app: missing second opinion is maximally uncertain",
+          ra.uncertainty(0.9, None) == 1.0)
+    check("review_app: uncertainty is the model divergence margin",
+          abs(ra.uncertainty(0.0, 1.0) - 1.0) < 1e-9
+          and abs(ra.uncertainty(0.62, 0.04) - 0.58) < 1e-9)
+
+    voted = ra.load_labels(labels)
+    check("review_app: resume reads the pre-labelled path", len(voted) == 1)
+    state = ra.ReviewState(items, labels, voted)
+    queue = state.remaining()
+    check("review_app: queue skips resumed items",
+          all(q["index"] != 1 for q in queue) and len(queue) == 5,
+          str([q["index"] for q in queue]))
+    order = [os.path.basename(items[q["index"]]["path"]) for q in queue]
+    check("review_app: queue orders uncertainty (divergence) first",
+          order == ["a.jpg", "c.mp4", "d.jpg", "f.jpg", "e.jpg"], str(order))
+    check("review_app: queue items carry their pattern group",
+          [q["group"] for q in queue] == ["second-only-high", "mixed", "both-mid",
+                                          "agree-high", "weak-signals"], str(queue))
+    info = state.group_info()
+    check("review_app: group info counts what a batch vote resolves",
+          {g["key"]: (g["remaining"], g["total"]) for g in info} == {
+              "second-only-high": (1, 1), "detector-only": (0, 1), "mixed": (1, 1),
+              "both-mid": (1, 1), "weak-signals": (1, 1), "agree-high": (1, 1)},
+          str(info))
+
+    server = ra.serve(state, 0)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:%d" % port
+
+    def get(path):
+        try:
+            with urllib.request.urlopen(base + path) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
+
+    def post(path, obj):
+        req = urllib.request.Request(base + path, data=json.dumps(obj).encode("utf-8"),
+                                     headers={"Content-Type": "application/json"},
+                                     method="POST")
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, json.loads(r.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read().decode("utf-8")
+
+    try:
+        check("review_app: binds localhost only",
+              server.server_address[0] == "127.0.0.1", str(server.server_address))
+        code, page = get("/")
+        check("review_app: page has one-by-one + batch buttons and shortcuts",
+              code == 200 and b"Sens" in page and b"Pular 100" in page
+              and b"Parar" in page and b"grupo" in page.lower()
+              and b'"video"' in page and b"/api/vote_group" in page, str(code))
+        code, queue_body = get("/api/queue")
+        names = [q["name"] for q in json.loads(queue_body.decode("utf-8"))["remaining"]]
+        check("review_app: /api/queue serves the uncertainty order",
+              code == 200 and names == ["a.jpg", "c.mp4", "d.jpg", "f.jpg", "e.jpg"],
+              str(names))
+        code, groups_body = get("/api/groups")
+        ginfo = {g["key"]: g["remaining"]
+                 for g in json.loads(groups_body.decode("utf-8"))["groups"]}
+        check("review_app: /api/groups reports per-group remaining counters",
+              code == 200 and ginfo.get("mixed") == 1
+              and ginfo.get("detector-only") == 0, str(ginfo))
+        idx_a = next(q["index"] for q in state.remaining()
+                     if q["name"] == "a.jpg")
+        code, media_body = get("/media?i=%d" % idx_a)
+        check("review_app: /media serves only listed files (bytes match)",
+              code == 200 and media_body == b"fake-jpg-a", str(code))
+        code, _ = get("/media?i=999")
+        check("review_app: /media refuses out-of-list indexes", code == 404, str(code))
+        code, _ = get("/media?i=abc")
+        check("review_app: /media refuses non-numeric indexes", code == 400, str(code))
+
+        code, voted_resp = post("/api/vote", {"index": idx_a, "label": "sensitive"})
+        with open(labels, newline="", encoding="utf-8") as fh:
+            saved = list(csv.DictReader(fh))
+        check("review_app: one-by-one vote appends immediately in S04 format",
+              code == 200 and len(saved) == 2
+              and saved[-1]["path"] == os.path.join(root, "a.jpg")
+              and saved[-1]["label"] == "sensitive"
+              and saved[-1]["max_detector"] == "0.00"
+              and saved[-1]["max_second_opinion"] == "1.00", str(saved[-1]))
+        code, dup = post("/api/vote", {"index": idx_a, "label": "sensitive"})
+        with open(labels, newline="", encoding="utf-8") as fh:
+            saved2 = list(csv.DictReader(fh))
+        check("review_app: duplicate vote is deduped (no second row)",
+              code == 200 and dup.get("detail", {}).get("duplicate") is True
+              and len(saved2) == 2, str(dup))
+        code, bad = post("/api/vote", {"index": idx_a, "label": "maybe"})
+        check("review_app: bad label is refused", code == 422, str((code, bad)))
+
+        code, batch = post("/api/vote_group", {"group": "both-mid", "label": "not_sensitive"})
+        with open(labels, newline="", encoding="utf-8") as fh:
+            saved3 = list(csv.DictReader(fh))
+        check("review_app: batch vote resolves the whole group counter (1 item)",
+              code == 200 and batch.get("applied") == 1
+              and len(saved3) == 3
+              and saved3[-1]["label"] == "not_sensitive", str(batch))
+        code, queue_body2 = get("/api/queue")
+        names2 = [q["name"] for q in json.loads(queue_body2.decode("utf-8"))["remaining"]]
+        check("review_app: batch-labelled items leave the one-by-one queue",
+              code == 200 and names2 == ["c.mp4", "f.jpg", "e.jpg"], str(names2))
+        code, empty = post("/api/vote_group", {"group": "detector-only",
+                                               "label": "not_sensitive"})
+        check("review_app: batch vote on a resolved group applies 0",
+              code == 200 and empty.get("applied") == 0, str(empty))
+        code, nogroup = post("/api/vote_group", {"group": "nope", "label": "sensitive"})
+        check("review_app: unknown group is refused", code == 422, str((code, nogroup)))
+
+        code, stopped = post("/api/stop", {})
+        thread.join(timeout=10)
+        check("review_app: Parar stops the server (labels already saved)",
+              code == 200 and not thread.is_alive(), str((code, thread.is_alive())))
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
+
+    with open(labels, newline="", encoding="utf-8") as fh:
+        final = list(csv.DictReader(fh))
+    check("review_app: labels.csv keeps every vote after stop (resume-safe)",
+          len(final) == 3, str(len(final)))
+    try:
+        ra.load_review(os.path.join(work, "nope.csv"))
+        check("review_app: missing review.csv is a data error", False)
+    except ValueError:
+        check("review_app: missing review.csv is a data error", True)
+    bad_csv = os.path.join(work, "bad.csv")
+    with open(bad_csv, "w", encoding="utf-8") as fh:
+        fh.write("a,b\n1,2\n")
+    try:
+        ra.load_review(bad_csv)
+        check("review_app: review.csv without a path column is refused", False)
+    except ValueError:
+        check("review_app: review.csv without a path column is refused", True)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,718 @@
+#!/usr/bin/env python3
+"""Local review UI for labelling `review` items (media-sensitive S-LABEL #143).
+
+Usage:
+  py -I review_app.py review.csv --out labels.csv [--port N] [--no-browser]
+
+Serves a page on 127.0.0.1 (localhost only, never the LAN) in the user's
+browser: it shows each original local media file (image, or video with
+<video controls>) with buttons Sensivel / Nao sensivel / Pular 10 /
+Pular 100 / Parar e salvar, plus keyboard shortcuts (S / N / 1 / 2 / Q).
+
+Scale (150k libraries: labelling one by one is infeasible):
+- the queue shows the most uncertain items first, where uncertainty is the
+  divergence margin between the two models (abs(detector - second_opinion);
+  a missing second opinion counts as maximally uncertain);
+- items are grouped by score pattern (second-only-high, detector-only,
+  agree-high, both-mid, weak-signals, mixed - cutoffs match the scan.py
+  defaults 0.60/0.35); each group shows how many items a batch vote
+  resolves, with "ver exemplos" jumping the main view to that pattern.
+The goal is calibrating with hundreds of labels, not thousands: each vote
+(one by one or batch) lands in labels.csv.
+
+Resume: labels.csv is read on start and already-labelled paths are skipped;
+every vote is appended to labels.csv IMMEDIATELY (flush + fsync), so stopping
+(Ctrl+C or the Parar button) loses nothing.
+
+labels.csv columns (the format that feeds the S04 calibration fixtures):
+  path                 absolute path, exactly as in review.csv
+  label                `sensitive` | `not_sensitive` (the user's vote)
+  max_detector         detector score copied from review.csv
+  max_second_opinion   second-opinion score copied from review.csv
+  evidence             coarse evidence label copied from review.csv
+  tier                 unit tier copied from review.csv (always `review`)
+Scores travel with the label so S04 can fit thresholds from labels.csv
+alone; paths let the owner re-join with the scan outputs. Anonymised
+fixtures (scores only, no paths) are derived from this file, never from
+the images - the agent calibrating S04 must never open the media.
+
+Privacy: binds 127.0.0.1 only; /media serves ONLY files listed in
+review.csv (by numeric index, never by path); nothing is uploaded, nothing
+leaves the machine, no external requests (the page is a single inline
+HTML document, no CDN).
+
+Standard library only; runs with `py -I` (Windows native, no pip).
+Exit codes: 0 = done/stopped (labels saved), 2 = usage or data error.
+"""
+
+import argparse
+import csv
+import json
+import mimetypes
+import os
+import sys
+import threading
+import webbrowser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, urlsplit
+
+HOST = "127.0.0.1"
+VERSION = "1.0.0"
+
+LABEL_YES = "sensitive"
+LABEL_NO = "not_sensitive"
+LABELS = (LABEL_YES, LABEL_NO)
+LABELS_HEADER = ["path", "label", "max_detector", "max_second_opinion",
+                 "evidence", "tier"]
+
+# Score-pattern buckets for batch labelling (150k-scale libraries: labelling
+# one by one is infeasible, so the UI groups items whose scores look alike
+# and offers one vote per group after seeing a few examples). Cutoffs match
+# the scan.py defaults (--sensitive-at 0.60, --review-at 0.35); they only
+# define the buckets, never the labels.
+PATTERN_HI = 0.60
+PATTERN_LO = 0.35
+GROUP_TITLES = {
+    "second-only-high": "Só a 2ª opinião acusa",
+    "detector-only": "Só o detector acusa",
+    "agree-high": "Ambos altos (mas em review)",
+    "both-mid": "Ambos médios",
+    "weak-signals": "Sinais fracos",
+    "mixed": "Divergentes (outros)",
+}
+GROUP_ORDER = ["second-only-high", "detector-only", "agree-high",
+               "both-mid", "weak-signals", "mixed"]
+
+
+def _score(text):
+    """Score text -> float or None (empty / garbage means 'model did not fire')."""
+    if text is None:
+        return None
+    if isinstance(text, (int, float)):
+        return float(text)
+    text = text.strip()
+    if not text:
+        return None
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def uncertainty(det, second):
+    """Divergence margin between the two models (0..1, higher = first in queue).
+
+    The queue shows the most divergent items first: where the models most
+    disagree, one of them is wrong, so a human label there teaches the S04
+    calibration the most. A missing second opinion counts as maximally
+    uncertain (only one model spoke). Accepts the raw review.csv strings.
+    """
+    d = _score(det)
+    s = _score(second)
+    if s is None:
+        return 1.0
+    return abs((d if d is not None else 0.0) - s)
+
+
+def _sort_key(item):
+    u = uncertainty(item["detector"], item["second"])
+    d = _score(item["detector"])
+    s = _score(item["second"])
+    base = d if d is not None else 0.0
+    avg = (base + (s if s is not None else base)) / 2.0
+    return (-u, abs(avg - 0.5), item["path"])
+
+
+def pattern_group(det, second, evidence="", hi=PATTERN_HI, lo=PATTERN_LO):
+    """Bucket an item by score pattern (see GROUP_TITLES). Deterministic;
+    accepts the raw review.csv strings. Evidence text does NOT change the
+    bucket (it is shown per item and counted per group)."""
+    d = _score(det)
+    s = _score(second)
+    d = d if d is not None else 0.0
+    d_hi, d_mid, d_lo = d >= hi, lo <= d < hi, d < lo
+    s_hi = s is not None and s >= hi
+    s_mid = s is not None and lo <= s < hi
+    s_lo = s is None or s < lo
+    if d_hi and s_hi:
+        return "agree-high"
+    if s_hi and d_lo:
+        return "second-only-high"  # e.g. second-only high on COVERED (#141)
+    if (d_mid or d_hi) and s_lo:
+        return "detector-only"     # e.g. mid detector + low second (#141)
+    if d_mid and s_mid:
+        return "both-mid"
+    if d_lo and s_lo:
+        return "weak-signals"
+    return "mixed"
+
+
+# ---- data -----------------------------------------------------------------
+
+def load_review(path):
+    """Read review.csv -> list of item dicts. Refuses files without a `path` column."""
+    try:
+        fh = open(path, newline="", encoding="utf-8-sig")
+    except OSError as exc:
+        raise ValueError("cannot read review.csv %r: %s" % (path, exc))
+    with fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames or "path" not in reader.fieldnames:
+            raise ValueError("review.csv %r has no `path` column" % path)
+        items = []
+        for row in reader:
+            p = (row.get("path") or "").strip()
+            if not p:
+                continue
+            items.append({
+                "path": p,
+                "kind": (row.get("kind") or "").strip(),
+                "detector": (row.get("max_detector") or "").strip(),
+                "second": (row.get("max_second_opinion") or "").strip(),
+                "evidence": (row.get("evidence") or "").strip(),
+                "tier": (row.get("tier") or "").strip(),
+            })
+    if not items:
+        raise ValueError("review.csv %r holds no items" % path)
+    return items
+
+
+def normkey(path):
+    """Resume key: exact path, case-folded on case-insensitive filesystems."""
+    return os.path.normcase(os.path.abspath(path)) if os.path.isabs(path) else os.path.normcase(path)
+
+
+def load_labels(path):
+    """Read an existing labels.csv -> {normkey: label}. Missing file = {}."""
+    voted = {}
+    if not os.path.isfile(path):
+        return voted
+    with open(path, newline="", encoding="utf-8") as fh:
+        reader = csv.DictReader(fh)
+        if not reader.fieldnames or "path" not in reader.fieldnames \
+                or "label" not in reader.fieldnames:
+            raise ValueError("labels.csv %r is not a labels file "
+                             "(needs `path` and `label` columns)" % path)
+        for row in reader:
+            p = (row.get("path") or "").strip()
+            lab = (row.get("label") or "").strip()
+            if p and lab in LABELS:
+                voted.setdefault(normkey(p), lab)
+    return voted
+
+
+def ensure_labels_file(path):
+    """Create labels.csv with the header if missing/empty (so resume works)."""
+    if os.path.isfile(path) and os.path.getsize(path) > 0:
+        return
+    parent = os.path.dirname(os.path.abspath(path))
+    os.makedirs(parent, exist_ok=True)
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        csv.writer(fh).writerow(LABELS_HEADER)
+
+
+def media_kind(path):
+    """'video' when the OS maps the suffix to video/*, else 'image'."""
+    guessed, _ = mimetypes.guess_type(path)
+    if guessed and guessed.split("/")[0] == "video":
+        return "video"
+    return "image"
+
+
+def content_type(path):
+    guessed, _ = mimetypes.guess_type(path)
+    return guessed or "application/octet-stream"
+
+
+# ---- server state ----------------------------------------------------------
+
+class _Group:
+    """Mutable per-pattern counters; to_json() is what /api/groups serves."""
+
+    def __init__(self, key):
+        self.key = key
+        self.title = GROUP_TITLES[key]
+        self.total = 0
+        self.remaining = 0
+        self.top_u = 0.0
+        self.covered = 0
+        self.exposed = 0
+        self.other = 0
+
+    def to_json(self):
+        return {"key": self.key, "title": self.title, "total": self.total,
+                "remaining": self.remaining, "top_u": self.top_u,
+                "evidence": {"covered": self.covered, "exposed": self.exposed,
+                             "other": self.other}}
+
+
+class ReviewState:
+    def __init__(self, items, labels_path, voted):
+        self.items = items
+        self.labels_path = labels_path
+        self.lock = threading.Lock()
+        self.voted = dict(voted)  # normkey -> label (resume + this session)
+
+    def remaining(self):
+        """Unlabelled items, most uncertain (divergent) first."""
+        with self.lock:
+            out = []
+            for i, it in enumerate(self.items):
+                if normkey(it["path"]) not in self.voted:
+                    out.append({"index": i,
+                                "name": os.path.basename(it["path"]),
+                                "kind": media_kind(it["path"]),
+                                "group": pattern_group(it["detector"], it["second"],
+                                                       it["evidence"]),
+                                "detector": it["detector"],
+                                "second": it["second"],
+                                "evidence": it["evidence"],
+                                "tier": it["tier"]})
+        out.sort(key=lambda q: _sort_key(self.items[q["index"]]))
+        return out
+
+    def counts(self):
+        with self.lock:
+            labelled = sum(1 for it in self.items if normkey(it["path"]) in self.voted)
+        return labelled, len(self.items)
+
+    def vote(self, index, label):
+        """Append one vote immediately. Returns (ok, info|error)."""
+        if label not in LABELS:
+            return False, "label must be one of %s" % (list(LABELS),)
+        if not isinstance(index, int) or not 0 <= index < len(self.items):
+            return False, "unknown item"
+        item = self.items[index]
+        row = [item["path"], label, item["detector"], item["second"],
+               item["evidence"], item["tier"]]
+        with self.lock:
+            if normkey(item["path"]) in self.voted:
+                return True, {"duplicate": True, "saved_in": self.labels_path}
+            try:
+                with open(self.labels_path, "a", newline="", encoding="utf-8") as fh:
+                    csv.writer(fh).writerow(row)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except OSError as exc:
+                return False, "cannot append to labels.csv: %s" % exc
+            self.voted[normkey(item["path"])] = label
+            labelled, total = self._counts_locked()
+        return True, {"duplicate": False, "labelled": labelled, "total": total,
+                      "saved_in": self.labels_path}
+
+    def _counts_locked(self):
+        labelled = sum(1 for it in self.items if normkey(it["path"]) in self.voted)
+        return labelled, len(self.items)
+
+    def group_info(self):
+        """Per-pattern counters: total, still unlabelled (what a batch vote
+        resolves), top uncertainty, evidence split over the remaining items."""
+        with self.lock:
+            groups = {key: _Group(key) for key in GROUP_ORDER}
+            for it in self.items:
+                key = pattern_group(it["detector"], it["second"], it["evidence"])
+                g = groups[key]
+                g.total += 1
+                if normkey(it["path"]) in self.voted:
+                    continue
+                g.remaining += 1
+                u = uncertainty(it["detector"], it["second"])
+                if u > g.top_u:
+                    g.top_u = u
+                ev = (it["evidence"] or "").lower()
+                if "covered" in ev:
+                    g.covered += 1
+                elif "exposed" in ev:
+                    g.exposed += 1
+                else:
+                    g.other += 1
+            return sorted((g.to_json() for g in groups.values()),
+                          key=lambda g: (-g["top_u"], g["key"]))
+
+    def vote_group(self, group, label):
+        """Label every still-unlabelled item of a pattern group at once.
+        Each row is appended immediately (resume-safe). Returns (ok, info)."""
+        if group not in GROUP_TITLES:
+            return False, "unknown group %r" % (group,)
+        if label not in LABELS:
+            return False, "label must be one of %s" % (list(LABELS),)
+        with self.lock:
+            targets = [it for it in self.items
+                       if pattern_group(it["detector"], it["second"], it["evidence"]) == group
+                       and normkey(it["path"]) not in self.voted]
+            targets.sort(key=_sort_key)
+            applied = 0
+            try:
+                with open(self.labels_path, "a", newline="", encoding="utf-8") as fh:
+                    writer = csv.writer(fh)
+                    for it in targets:
+                        writer.writerow([it["path"], label, it["detector"], it["second"],
+                                         it["evidence"], it["tier"]])
+                        self.voted[normkey(it["path"])] = label
+                        applied += 1
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            except OSError as exc:
+                return False, {"applied": applied,
+                               "error": "cannot append to labels.csv: %s" % exc}
+            labelled, total = self._counts_locked()
+        return True, {"applied": applied, "labelled": labelled, "total": total,
+                      "saved_in": self.labels_path}
+
+
+# ---- HTTP ------------------------------------------------------------------
+
+PAGE = """<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<title>Revisar mídia sensível</title>
+<style>
+body{font-family:sans-serif;max-width:900px;margin:2em auto;padding:0 1em;background:#111;color:#eee}
+#stage{background:#000;display:flex;align-items:center;justify-content:center;min-height:320px;margin:1em 0}
+#stage img,#stage video{max-width:100%;max-height:60vh}
+#meta{color:#ccc;font-size:.9em;margin:.5em 0;min-height:2.5em}
+#prog{font-size:1.1em;margin:.5em 0}
+button{font-size:1.05em;margin:.25em;padding:.6em 1em;cursor:pointer}
+#yes{background:#7a1f1f;color:#fff}
+#no{background:#1f5c2e;color:#fff}
+#stop{background:#333;color:#fff}
+kbd{background:#333;border:1px solid #666;border-radius:4px;padding:0 .4em}
+</style>
+</head>
+<body>
+<h1>Revisar mídia</h1>
+<div id="prog">a ligar…</div>
+<div id="stage"><span id="empty">a carregar a fila…</span></div>
+<div id="meta"></div>
+<div>
+<button id="yes" title="S">Sensível (S)</button>
+<button id="no" title="N">Não sensível (N)</button>
+<button id="sk10" title="1">Pular 10 (1)</button>
+<button id="sk100" title="2">Pular 100 (2)</button>
+<button id="stop" title="Q">Parar e salvar (Q)</button>
+</div>
+<p style="color:#999">Cada voto é salvo na hora em <code>labels.csv</code>. Pode parar quando quiser — ao voltar, continua de onde parou.</p>
+<h2>Grupos por padrão de scores</h2>
+<p style="color:#999">A fila mostra primeiro os casos em que os dois modelos mais divergem (mais informativos para calibrar). Cada grupo reúne itens com o mesmo padrão de scores: veja alguns exemplos e, se o padrão estiver claro, rotule o grupo inteiro de uma vez — o número entre parênteses diz quantos itens o lote resolve.</p>
+<div id="groups"></div>
+<script>
+let queue = [], pos = 0, total = 0, done0 = 0;
+async function loadQueue() {
+  const s = await (await fetch("/api/queue")).json();
+  queue = s.remaining; total = s.total; done0 = s.labelled; pos = 0;
+  render();
+}
+async function loadGroups() {
+  const g = await (await fetch("/api/groups")).json();
+  renderGroups(g.groups);
+}
+function el(id) { return document.getElementById(id); }
+function render() {
+  el("prog").textContent = (done0 + pos) + " de " + total;
+  const stage = el("stage"), meta = el("meta");
+  if (pos >= queue.length) {
+    stage.innerHTML = "<p>Concluído — tudo rotulado. Pode fechar esta aba.</p>";
+    meta.textContent = "";
+    return;
+  }
+  const it = queue[pos];
+  stage.innerHTML = "";
+  let m;
+  if (it.kind === "video") {
+    m = document.createElement("video");
+    m.controls = true;
+    m.preload = "metadata";
+    const src = document.createElement("source");
+    src.src = "/media?i=" + it.index;
+    m.appendChild(src);
+  } else {
+    m = document.createElement("img");
+    m.alt = "item em revisão";
+    m.src = "/media?i=" + it.index;
+    m.onerror = function () {
+      // textContent (never innerHTML): the name comes from the local scan
+      // output and must not be parsed as markup.
+      stage.textContent = "";
+      const p = document.createElement("p");
+      p.textContent = "ficheiro não encontrado: " + it.name + " (pode pular)";
+      stage.appendChild(p);
+    };
+  }
+  stage.appendChild(m);
+  // textContent (never innerHTML): names/scores come from the local scan
+  // output and must not be parsed as markup.
+  meta.textContent = it.name + "  ·  detector " + (it.detector || "?") +
+    "  ·  2ª opinião " + (it.second || "?") +
+    (it.evidence ? "  ·  " + it.evidence : "");
+}
+async function vote(label) {
+  if (pos >= queue.length) return;
+  const it = queue[pos];
+  await fetch("/api/vote", {method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({index: it.index, label: label})});
+  pos++;
+  render();
+  loadGroups();
+}
+function renderGroups(groups) {
+  // DOM methods + textContent only (titles/counters are server data).
+  const box = document.getElementById("groups");
+  box.textContent = "";
+  groups.forEach(function (g) {
+    const div = document.createElement("div");
+    div.style.cssText = "border:1px solid #444;padding:.5em 1em;margin:.4em 0";
+    const head = document.createElement("b");
+    head.textContent = g.title + " — restam " + g.remaining + " de " + g.total;
+    div.appendChild(head);
+    const ev = document.createElement("span");
+    ev.style.color = "#999";
+    ev.textContent = "  (covered " + g.evidence.covered +
+      ", exposed " + g.evidence.exposed + ", outros " + g.evidence.other + ")";
+    div.appendChild(ev);
+    div.appendChild(document.createElement("br"));
+    function btn(text, fn, disabled) {
+      const b = document.createElement("button");
+      b.textContent = text;
+      b.disabled = !!disabled;
+      b.onclick = fn;
+      div.appendChild(b);
+      return b;
+    }
+    btn("Sensível (resolve " + g.remaining + ")", function () {
+      voteGroup(g.key, "sensitive");
+    }, g.remaining === 0);
+    btn("Não sensível (resolve " + g.remaining + ")", function () {
+      voteGroup(g.key, "not_sensitive");
+    }, g.remaining === 0);
+    btn("ver exemplos", function () { showExample(g.key); }, g.remaining === 0);
+    box.appendChild(div);
+  });
+}
+async function voteGroup(key, label) {
+  await fetch("/api/vote_group", {method: "POST",
+    headers: {"Content-Type": "application/json"},
+    body: JSON.stringify({group: key, label: label})});
+  loadQueue();
+  loadGroups();
+}
+function showExample(key) {
+  const i = queue.findIndex(function (q) { return q.group === key; });
+  if (i >= 0) {
+    pos = i;
+    render();
+    document.getElementById("stage").scrollIntoView();
+  }
+}
+function skip(n) { pos = Math.min(pos + n, queue.length); render(); }
+async function stop() {
+  await fetch("/api/stop", {method: "POST"});
+  document.body.innerHTML = "<p>Salvo em labels.csv. Pode fechar esta aba.</p>";
+}
+el("yes").onclick = function () { vote("sensitive"); };
+el("no").onclick = function () { vote("not_sensitive"); };
+el("sk10").onclick = function () { skip(10); };
+el("sk100").onclick = function () { skip(100); };
+el("stop").onclick = stop;
+document.addEventListener("keydown", function (e) {
+  if (e.target && (e.target.tagName === "INPUT" || e.target.tagName === "TEXTAREA")) return;
+  const k = e.key.toLowerCase();
+  if (k === "s") vote("sensitive");
+  else if (k === "n") vote("not_sensitive");
+  else if (k === "1") skip(10);
+  else if (k === "2") skip(100);
+  else if (k === "q" || k === "escape") stop();
+});
+loadQueue();
+loadGroups();
+</script>
+</body>
+</html>
+"""
+
+
+class ReviewServer(ThreadingHTTPServer):
+    """HTTP server on 127.0.0.1 carrying the review state (one port, one run)."""
+
+    state = None  # set per instance by serve(); handlers read self._state()
+
+    def __init__(self, port, state):
+        self.state = state
+        super().__init__((HOST, port), Handler)
+        self.daemon_threads = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "ReviewApp/" + VERSION
+
+    def log_message(self, format, *args):  # quiet: stdout stays for the user
+        pass
+
+    def _state(self):
+        # getattr: BaseServer's stub knows no `state`; ReviewServer always sets it.
+        return getattr(self.server, "state")
+
+    def _json(self, obj, status=200):
+        body = json.dumps(obj).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _page(self):
+        body = PAGE.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        parts = urlsplit(self.path)
+        if parts.path == "/":
+            return self._page()
+        if parts.path == "/api/queue":
+            state = self._state()
+            labelled, total = state.counts()
+            return self._json({"labelled": labelled, "total": total,
+                               "remaining": state.remaining()})
+        if parts.path == "/api/groups":
+            return self._json({"groups": self._state().group_info()})
+        if parts.path == "/media":
+            try:
+                idx = int(parse_qs(parts.query).get("i", [""])[0])
+            except ValueError:
+                return self._json({"error": "bad index"}, 400)
+            items = self._state().items
+            if not 0 <= idx < len(items):
+                return self._json({"error": "unknown item"}, 404)
+            path = items[idx]["path"]
+            if not os.path.isfile(path):
+                return self._json({"error": "file not found"}, 404)
+            try:
+                fh = open(path, "rb")
+            except OSError:
+                return self._json({"error": "cannot read file"}, 404)
+            with fh:
+                try:
+                    size = os.fstat(fh.fileno()).st_size
+                    self.send_response(200)
+                    self.send_header("Content-Type", content_type(path))
+                    self.send_header("Content-Length", str(size))
+                    self.end_headers()
+                    while True:
+                        chunk = fh.read(1024 * 64)
+                        if not chunk:
+                            break
+                        self.wfile.write(chunk)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+            return
+        return self._json({"error": "not found"}, 404)
+
+    def do_POST(self):
+        parts = urlsplit(self.path)
+        if parts.path == "/api/stop":
+            length = int(self.headers.get("Content-Length") or 0)
+            if length:
+                self.rfile.read(length)
+            self._json({"saved_in": self._state().labels_path})
+            threading.Thread(target=self.server.shutdown, daemon=True).start()
+            return
+        if parts.path == "/api/vote":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            except (ValueError, UnicodeDecodeError):
+                return self._json({"error": "bad json"}, 400)
+            ok, info = self._state().vote(payload.get("index"), payload.get("label"))
+            if ok:
+                return self._json({"ok": True, "detail": info})
+            return self._json({"error": info}, 422)
+        if parts.path == "/api/vote_group":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            except (ValueError, UnicodeDecodeError):
+                return self._json({"error": "bad json"}, 400)
+            if not isinstance(payload.get("group"), str):
+                return self._json({"error": "group must be a string"}, 422)
+            ok, info = self._state().vote_group(payload.get("group"), payload.get("label"))
+            if ok:
+                return self._json({"ok": True, "applied": info["applied"], "detail": info})
+            if isinstance(info, dict):
+                return self._json({"error": info.get("error"), "applied": info.get("applied")},
+                                  500)
+            return self._json({"error": info}, 422)
+        return self._json({"error": "not found"}, 404)
+
+
+# ---- CLI -------------------------------------------------------------------
+
+def build_parser():
+    ap = argparse.ArgumentParser(
+        description="Local review UI: label each media in review.csv as "
+                    "sensitive / not_sensitive (%s only, nothing leaves the machine)." % HOST)
+    ap.add_argument("review_csv", help="review.csv written by scan.py")
+    ap.add_argument("--out", required=True, help="labels.csv to write/append (resume supported)")
+    ap.add_argument("--port", type=int, default=0,
+                    help="local port (default: 0 = picked by the OS)")
+    ap.add_argument("--no-browser", action="store_true",
+                    help="print the URL instead of opening the browser")
+    return ap
+
+
+def serve(state, port):
+    return ReviewServer(port, state)
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        items = load_review(args.review_csv)
+        voted = load_labels(args.out)
+        ensure_labels_file(args.out)
+    except ValueError as exc:
+        print("review_app: error: %s" % exc, file=sys.stderr)
+        return 2
+    remaining = [it for it in items if normkey(it["path"]) not in voted]
+    if not remaining:
+        print("review_app: nothing to review (%d item(s), all already in %s)."
+              % (len(items), args.out))
+        return 0
+    state = ReviewState(items, os.path.abspath(args.out), voted)
+    try:
+        server = serve(state, args.port)
+    except OSError as exc:
+        print("review_app: error: cannot bind %s:%d: %s" % (HOST, args.port, exc),
+              file=sys.stderr)
+        return 2
+    url = "http://%s:%d/" % (HOST, server.server_address[1])
+    print("review_app: %d item(s), %d already labelled in %s."
+          % (len(items), len(items) - len(remaining), args.out))
+    print("review_app: queue order is uncertainty-first (model divergence); "
+          "pattern groups with batch votes are on the page.")
+    print("review_app: open %s" % url)
+    print("review_app: every vote is saved immediately; Ctrl+C or "
+          "'Parar e salvar' stops (nothing is lost).")
+    if not args.no_browser:
+        try:
+            webbrowser.open(url)
+        except Exception:
+            pass
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        labelled, total = state.counts()
+        print("review_app: stopped (%d/%d labelled, saved in %s)."
+              % (labelled, total, args.out))
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
