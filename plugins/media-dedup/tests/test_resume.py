@@ -125,35 +125,57 @@ class KillResume(ScanCase):
         # start_new_session: orphaned pool workers stay in the victim's
         # process group, so reap() can killpg them (fork workers linger
         # after a SIGKILLed/SIGINTed parent, pre-existing pool behaviour).
+        # Windows ignores start_new_session, so pass CREATE_NEW_PROCESS_GROUP
+        # explicitly: CTRL_BREAK_EVENT is delivered to the group.
         out = os.path.join(self.tmp, tag)
         if cache is None:
             cache = os.path.join(self.tmp, tag + ".sqlite")
         so = open(os.path.join(self.tmp, tag + ".stdout"), "w")
         se = open(os.path.join(self.tmp, tag + ".stderr"), "w")
+        kw = {}
+        if sys.platform == "win32":
+            kw["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         proc = subprocess.Popen(scan_args(self.lib, out, cache),
                                 stdout=so, stderr=se, text=True,
-                                start_new_session=True)
+                                start_new_session=True, **kw)
         proc._logfiles = (so, se)
         return proc, out, cache
 
     def reap(self, proc, sig=None, timeout=120):
-        """Signal the parent, wait for it, then SIGKILL the process group
+        """Signal the parent, wait for it, then kill the process tree
         (reaps orphaned pool workers) and collect stdio."""
         try:
             if sig is not None:
                 proc.send_signal(sig)
             proc.wait(timeout=timeout)
         finally:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
+            self._kill_tree(proc)
             for fh in getattr(proc, "_logfiles", ()):
                 try:
                     fh.close()
                 except Exception:
                     pass
         return proc.returncode
+
+    def _kill_tree(self, proc):
+        """Best-effort reap of the victim + orphaned pool workers."""
+        if sys.platform == "win32":
+            # No process groups: taskkill the tree (parent + spawned workers).
+            try:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                               capture_output=True, timeout=30)
+                return
+            except Exception:
+                pass
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
 
     def stdio(self, tag):
         with open(os.path.join(self.tmp, tag + ".stdout")) as fh:
@@ -182,13 +204,21 @@ class KillResume(ScanCase):
         try:
             self.assertTrue(self.wait_for_journal(proc, out),
                             "scan finished before SIGKILL (fixture too fast?)")
-            rc = self.reap(proc, signal.SIGKILL, timeout=60)  # crash/reboot/OOM
+            if hasattr(signal, "SIGKILL"):
+                rc = self.reap(proc, signal.SIGKILL, timeout=60)  # crash/reboot/OOM
+            else:
+                # Windows has no SIGKILL: TerminateProcess is the closest crash.
+                proc.kill()
+                rc = self.reap(proc, None, timeout=60)
         finally:
             if proc.poll() is None:
                 proc.kill()
                 proc.wait()
         _, stderr = self.stdio("victim")
-        self.assertEqual(rc, -signal.SIGKILL)
+        if hasattr(signal, "SIGKILL"):
+            self.assertEqual(rc, -signal.SIGKILL)
+        else:
+            self.assertIsNotNone(rc)
         self.assertFalse(os.path.isfile(os.path.join(out, "plan.json")),
                          "a killed scan must not leave a complete plan.json")
         self.assertGreaterEqual(len(journal_lines(out)), 3)
@@ -203,11 +233,15 @@ class KillResume(ScanCase):
         self.assertGreater(resumed, 0, "resume run recomputed every unit")
 
     def test_sigint_is_clean_and_resumable(self):
+        # Windows cannot send SIGINT (send_signal rejects it): CTRL_BREAK_EVENT
+        # to the CREATE_NEW_PROCESS_GROUP group raises KeyboardInterrupt in the
+        # child the same way, so the 130 + resume-hint contract is identical.
+        sig = getattr(signal, "CTRL_BREAK_EVENT", signal.SIGINT)
         proc, out, cache = self.start_victim("intr")
         try:
             self.assertTrue(self.wait_for_journal(proc, out),
                             "scan finished before SIGINT (fixture too fast?)")
-            rc = self.reap(proc, signal.SIGINT, timeout=120)  # Ctrl+C
+            rc = self.reap(proc, sig, timeout=120)  # Ctrl+C
         finally:
             if proc.poll() is None:
                 proc.kill()

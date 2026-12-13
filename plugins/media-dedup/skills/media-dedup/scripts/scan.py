@@ -59,6 +59,7 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -1075,10 +1076,33 @@ def _vid_verify_task(payload):
     return [ok, why]
 
 
+def _ignore_sigint():
+    """Pool-worker initializer (spawn-safe: module-level, no closures).
+
+    Ctrl+C stops the parent scan, never a worker: a worker killed by SIGINT
+    (terminal Ctrl+C hits the whole foreground group; Windows delivers
+    CTRL_BREAK to the group) would print a KeyboardInterrupt traceback on the
+    shared stderr and wedge the parent in shutdown(wait=True). Workers exit
+    when the parent cancels the pool; orphans stay in our process group so
+    the caller can reap them (killpg/taskkill, same as SIGKILLed runs).
+    """
+    for name in ("SIGINT", "SIGBREAK"):
+        try:
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+_RESULT_POLL_S = 0.05  # Future.result() slice: prompt Ctrl+C even where the
+# platform wait is not directly interruptible (macOS spawn/kqueue), and the
+# batch order is unchanged (results are still consumed in submit order).
+
+
 def _pool(workers):
     """A process pool, or None when workers <= 1 (serial path, same results)."""
     if workers is not None and workers > 1:
-        return cf.ProcessPoolExecutor(max_workers=workers)
+        return cf.ProcessPoolExecutor(max_workers=workers,
+                                      initializer=_ignore_sigint)
     return None
 
 
@@ -1118,13 +1142,29 @@ def _map(pool, fn, tasks, chunksize=1):
     except Exception:
         raise _PoolBroken()
     out = []
-    for f in futs:
+    try:
+        for f in futs:
+            while True:
+                try:
+                    out.append(f.result(timeout=_RESULT_POLL_S))
+                    break
+                except cf.TimeoutError:
+                    continue
+                except _BrokenPool:
+                    raise _PoolBroken()
+                except Exception:
+                    out.append(_FAILED)
+                    break
+    except KeyboardInterrupt:
+        # Ctrl+C mid-batch (macos/windows pool path): never wait for the batch
+        # to drain - cancel it so the caller exits 130 at once. Orphaned
+        # in-flight workers stay in our process group; the caller reaps them
+        # (killpg/taskkill, same pre-existing behaviour as SIGKILLed runs).
         try:
-            out.append(f.result())
-        except _BrokenPool:
-            raise _PoolBroken()
+            pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
-            out.append(_FAILED)
+            pass
+        raise
     return out
 
 
@@ -1147,6 +1187,11 @@ class _Pool:
             return _map(self.pool, fn, tasks, chunksize)
         except _PoolBroken:
             pass
+        except KeyboardInterrupt:
+            # Ctrl+C is not pool breakage: never retry, never wait - abort and
+            # let the caller exit 130 (macos/windows pool path).
+            self.abort()
+            raise
         self.pool = _reset_pool(self.pool, self.workers)
         try:
             return _map(self.pool, fn, tasks, chunksize)
@@ -1158,6 +1203,20 @@ class _Pool:
             pass
         self.pool = None
         return _map(None, fn, tasks, chunksize)
+
+    def abort(self):
+        """SIGINT path: cancel without waiting (prompt exit 130).
+
+        Orphaned in-flight workers stay in our process group for the caller
+        to reap (killpg/taskkill); the normal shutdown() below keeps waiting
+        for results on clean completion.
+        """
+        if self.pool is not None:
+            try:
+                self.pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            self.pool = None
 
     def shutdown(self):
         if self.pool is not None:
@@ -1980,7 +2039,15 @@ def main():
         print("dedup scan interrupted (Ctrl+C): progress kept in units.jsonl "
               "(+ the shared cache); rerun the same command to resume.",
               file=sys.stderr)
-        raise SystemExit(130)
+        try:
+            sys.stderr.flush()
+        except Exception:
+            pass
+        # os._exit, not SystemExit: pool workers/threads are already cancelled
+        # above, and teardown must not wait for them (macOS spawn/kqueue hangs
+        # in shutdown(wait=True) past the 120 s CI budget). Same observable
+        # contract: exit 130, one clean resume hint, no traceback (#146 pattern).
+        os._exit(130)
 
 
 def _main():
@@ -2098,7 +2165,9 @@ def _main():
     else:
         _progress("exact", 0, n_exact, phase="3/8", t0=t_ex, force=True)
     n_exact_done = 0
-    with cf.ThreadPoolExecutor(a["workers"]) as ex:
+    ex = cf.ThreadPoolExecutor(a["workers"])
+    _ex_hard = False
+    try:
         for size, ids in exact_groups:
             # cached rows first, the rest hashed in threads. A computed value
             # is used even when the cache refuses to store it (a young file is
@@ -2140,6 +2209,21 @@ def _main():
             cache.commit()
             n_exact_done += len(ids)
             _progress("exact", n_exact_done, n_exact, phase="3/8", t0=t_ex)
+    except KeyboardInterrupt:
+        # Ctrl+C mid-hash: never wait for running hashes - cancel and let the
+        # caller exit 130 at once (same pool-path contract as _map).
+        _ex_hard = True
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        raise
+    finally:
+        if not _ex_hard:
+            try:
+                ex.shutdown()
+            except Exception:
+                pass
     cache.commit()
     t_phase["exact"] = _now() - t0
     members_of = defaultdict(list)          # class representative -> unit indices
