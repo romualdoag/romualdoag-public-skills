@@ -368,6 +368,71 @@ def oprogress_tests(w):
     return r
 
 
+def xres_tests(w):
+    """X-RESUME (#147): interromper-e-retomar == run completo byte-idêntico.
+
+    units.jsonl (header + append+fsync por unidade) + resume automático +
+    Ctrl+C limpo. Fails on the pre-#147 scan: there the fault-injection hook
+    is ignored (rc 0, no units.jsonl), so the checks below fail.
+    """
+    r = {}
+    prev = os.environ.get("MEDIA_ORGANIZE_FAIL_AFTER_UNITS")
+    try:
+        lib = f"{w}/xrlib"
+        for name, dto in (("R1.jpg", "2021:01:05 10:00:01"), ("R2.jpg", "2021:02:05 10:00:02"),
+                          ("R3.jpg", "2021:03:05 10:00:03"), ("R4.jpg", "2021:04:05 10:00:04"),
+                          ("R5.jpg", "2021:05:05 10:00:05")):
+            jpg(f"{lib}/{name}")
+            exif(f"{lib}/{name}", f"-DateTimeOriginal={dto}")
+        jpg(f"{lib}/undated.jpg")
+        args = [sys.executable, "-I", f"{SCRIPTS}/scan.py", lib, "--dest", f"{w}/xrdest",
+                "--tz", TZ, "--min-age", "0", "--cache", ""]
+        p_full = sh(args + ["--out", f"{w}/xrfull"])
+        os.environ["MEDIA_ORGANIZE_FAIL_AFTER_UNITS"] = "2"
+        try:
+            p_kill = sh(args + ["--out", f"{w}/xrres"], ok=False)
+        finally:
+            os.environ.pop("MEDIA_ORGANIZE_FAIL_AFTER_UNITS", None)
+        r["X-RESUME interrupted scan exits 130"] = p_kill.returncode == 130
+        r["X-RESUME interrupted scan hints at resume on stderr"] = \
+            "re-run the same command to resume" in p_kill.stderr
+        r["X-RESUME interrupted scan writes no plan.json"] = \
+            not os.path.exists(f"{w}/xrres/plan.json")
+        jlines = [ln for ln in open(f"{w}/xrres/units.jsonl", encoding="utf-8")
+                  .read().splitlines() if ln.strip()]
+        r["X-RESUME journal keeps header + resolved units"] = (
+            len(jlines) == 3 and json.loads(jlines[0]).get("type") == "x-resume-header")
+        p_res = sh(args + ["--out", f"{w}/xrres"])
+        r["X-RESUME resumed scan exits 0"] = p_res.returncode == 0
+        r["X-RESUME resume reuses journaled units"] = \
+            "2 journaled unit(s) loaded" in p_res.stderr and "2/6 units reused" in p_res.stderr
+        for name in ("plan.csv", "review.csv", "summary.txt"):
+            a = open(f"{w}/xrfull/{name}", "rb").read()
+            b = open(f"{w}/xrres/{name}", "rb").read()
+            r[f"X-RESUME {name} byte-identical after resume"] = a == b
+        pf = json.load(open(f"{w}/xrfull/plan.json"))
+        pr = json.load(open(f"{w}/xrres/plan.json"))
+        pf.pop("created", None)
+        pr.pop("created", None)
+        r["X-RESUME plan.json identical after resume"] = pf == pr
+        norm = lambda s, d: s.replace(d, "<OUT>").replace(
+            "~" + d[len(os.path.expanduser("~")):] if d.startswith(os.path.expanduser("~") + os.sep)
+            else "\0", "<OUT>")
+        r["X-RESUME stdout identical after resume"] = \
+            norm(p_full.stdout, f"{w}/xrfull") == norm(p_res.stdout, f"{w}/xrres")
+        compact = [json.loads(ln) for ln in
+                   open(f"{w}/xrres/units.jsonl", encoding="utf-8").read().splitlines() if ln.strip()]
+        r["X-RESUME journal compacted at the end (header + 6, no dupes)"] = (
+            len(compact) == 7 and compact[0].get("type") == "x-resume-header"
+            and len({e.get("main") for e in compact[1:]}) == 6)
+    finally:
+        if prev is None:
+            os.environ.pop("MEDIA_ORGANIZE_FAIL_AFTER_UNITS", None)
+        else:
+            os.environ["MEDIA_ORGANIZE_FAIL_AFTER_UNITS"] = prev
+    return r
+
+
 def nsfw_tests(w):
     """O03: the `.nsfw` marker (media-sensitive) survives organising; `_sensivel/` handling."""
     r = {}
@@ -2882,6 +2947,7 @@ def main():
     loops.update(o17_takeout_n_tests(w))
     loops.update(x03_tests(w))
     loops.update(oprogress_tests(w))
+    loops.update(xres_tests(w))
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")

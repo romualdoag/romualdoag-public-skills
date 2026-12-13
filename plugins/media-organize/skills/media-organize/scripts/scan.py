@@ -8,6 +8,7 @@ Usage:
                      [--accept-date-only] [--min-age MINUTES] [--include-sensitive]
                      [--cache FILE]
                      [--exclude-list FILE]
+                     [--no-resume]
 
 --min-age (default 10): skip files modified in the last N minutes - they may still
 be syncing (iCloud) or extracting (Takeout). Re-run later; finished files are kept.
@@ -27,6 +28,17 @@ are reused across scans - an unchanged library is barely re-read on the second r
 --accept-date-only: organise files whose only evidence is a date without time
 (WhatsApp IMG-YYYYMMDD-WAnnnn, "holiday 2019-07-04.jpg") as YYYY-MM-DD_000000,
 ordered by the WhatsApp counter / original name. Default: send them to review.
+--no-resume: ignore --out/units.jsonl and re-resolve every unit (the journal is
+still rewritten, so the next run can resume again).
+
+Resume (X-RESUME, #147): the per-unit dates below are journaled in
+--out/units.jsonl (one header line + one line per resolved unit, append+fsync).
+Re-running the same command resumes automatically: unchanged units skip the
+expensive resolve step. Interrupting with Ctrl+C keeps every appended line (no
+partial plan is written); re-run to finish with a byte-identical plan
+(plan.json modulo its `created` timestamp, plan.csv/review.csv/summary.txt
+byte-identical). A changed batch or changed params (tz, video-utc, overrides,
+code/exiftool versions) re-resolves what is stale.
 
 Sensitive material (media-sensitive): a file named `<stem>.nsfw.<ext>` keeps the marker in
 its new name (`YYYY-MM-DD_HHMMSS_0001.nsfw.<ext>`); the marker never changes the date,
@@ -41,6 +53,7 @@ Writes to PLAN_DIR (never touches SRC or DEST):
   plan.csv     the same, for spreadsheets
   review.csv   files that need a human decision (suspicious / undated / conflicts)
   summary.txt  counts per date source, status and target folder
+  units.jsonl  per-unit date journal for resume (see above)
 
 Naming: DEST/YYYY/YYYY-MM-DD_HHMMSS.ext (local capture time). When more than one
 file group falls on the same second, every one of them gets _0001, _0002, ...
@@ -109,10 +122,159 @@ def progress(label, cur, total, extra=""):
     sys.stderr.flush()
 
 
+# ---- incremental date journal + resume (X-RESUME, #147) ------------------------
+# The dates phase (scan 4/6) is the expensive per-unit step on big libraries:
+# resolve_date() over every capture unit. Each resolved unit is appended to
+# --out/units.jsonl (flush+fsync per line) and the next run resumes
+# automatically: entries whose member files are unchanged (path,size,mtime_ns
+# per file in ml.unit_files) and whose params match (tz, video_utc, overrides
+# content, filename batch counts, code + exiftool versions) skip resolve_date.
+# Ctrl+C keeps every appended line (no partial plan is ever written); re-run
+# the same command to finish with a byte-identical plan. --no-resume ignores
+# (and rewrites) the journal. Privacy: like plan.json, the journal carries
+# absolute paths and stays in --out; stderr lines carry counts only.
+JOURNAL_NAME = "units.jsonl"
+_JOURNAL_VERSION = 1
+_FAIL_AFTER_ENV = "MEDIA_ORGANIZE_FAIL_AFTER_UNITS"  # test-only fault injection
+
+
+def _freeze(o):
+    """JSON-safe copy of a resolve_date() dict (datetimes -> tagged strings)."""
+    if isinstance(o, dt.datetime):
+        return {"$datetime": o.isoformat(sep=" ")}
+    if isinstance(o, dict):
+        return {k: _freeze(v) for k, v in o.items()}
+    if isinstance(o, (list, tuple)):
+        return [_freeze(v) for v in o]
+    return o
+
+
+def _thaw(o):
+    """Inverse of _freeze: tagged strings -> datetime (naive, as resolved)."""
+    if isinstance(o, dict):
+        if set(o.keys()) == {"$datetime"}:
+            return dt.datetime.fromisoformat(o["$datetime"])
+        return {k: _thaw(v) for k, v in o.items()}
+    if isinstance(o, list):
+        return [_thaw(v) for v in o]
+    return o
+
+
+def _file_sha(path):
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()[:16]
+    except OSError:
+        return "missing"
+
+
+def _code_sha():
+    here = os.path.dirname(os.path.abspath(__file__))
+    h = hashlib.sha256()
+    for name in ("scan.py", "medialib.py"):
+        try:
+            with open(os.path.join(here, name), "rb") as f:
+                h.update(f.read())
+        except OSError:
+            h.update(b"missing:" + name.encode())
+    return h.hexdigest()[:16]
+
+
+def _exiftool_ver():
+    try:
+        import subprocess
+        p = subprocess.run(["exiftool", "-ver"], capture_output=True, text=True,
+                           timeout=60, stdin=subprocess.DEVNULL)
+        return p.stdout.strip().splitlines()[0][:32] if p.returncode == 0 else "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _stat_fp(paths):
+    """Fingerprint for one unit: sorted [abspath, size, mtime_ns] per file."""
+    fp = []
+    for p in paths:
+        try:
+            st = os.stat(p)
+            fp.append([os.path.abspath(p), st.st_size, st.st_mtime_ns])
+        except OSError:
+            fp.append([os.path.abspath(p), -1, -1])
+    fp.sort()
+    return fp
+
+
+def _journal_header(a, fn_counts):
+    return {"type": "x-resume-header", "v": _JOURNAL_VERSION,
+            "params": {"tz": a["tz"], "video_utc": a["video_utc"],
+                       "overrides_sha": _file_sha(os.path.abspath(a["overrides"]))
+                       if a["overrides"] else "none",
+                       "fn_counts": dict(sorted(fn_counts.items())),
+                       "code_sha": _code_sha(), "exiftool": _exiftool_ver()}}
+
+
+def _load_journal(path, want):
+    """Return (prev, fresh, note): prev maps main abspath -> unit entry.
+
+    `fresh` is True when the caller must (re)write the header: missing/empty
+    file, torn header, or params that no longer match (batch or params changed
+    -> full re-resolve, never a stale date). Torn tail lines are skipped.
+    `note` is a counts-only stderr line (or "")."""
+    if not os.path.isfile(path) or os.path.getsize(path) == 0:
+        return {}, True, ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return {}, True, ""
+    try:
+        head = json.loads(lines[0]) if lines else None
+    except ValueError:
+        head = None
+    if (not isinstance(head, dict) or head.get("type") != "x-resume-header"
+            or head.get("v") != _JOURNAL_VERSION
+            or head.get("params") != want["params"]):
+        return {}, True, ("resume: params/batch changed - re-resolving all units "
+                          "(%s kept for reference)" % JOURNAL_NAME)
+    prev, torn = {}, 0
+    for line in lines[1:]:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            torn += 1
+            continue
+        if (isinstance(rec, dict) and rec.get("type") == "unit" and rec.get("main")
+                and isinstance(rec.get("fp"), list) and isinstance(rec.get("date"), dict)):
+            prev[os.path.abspath(rec["main"])] = rec
+        else:
+            torn += 1
+    note = "resume: %d journaled unit(s) loaded%s" % (
+        len(prev), " (%d torn line(s) skipped)" % torn if torn else "")
+    return prev, False, note
+
+
+def _append_journal(fh, entry):
+    fh.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    fh.flush()
+    os.fsync(fh.fileno())
+
+
+def _rewrite_journal(path, header, entries):
+    tmp = os.path.join(os.path.dirname(path), ".%s.tmp" % JOURNAL_NAME)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(header, ensure_ascii=False, sort_keys=True) + "\n")
+        for e in entries:
+            fh.write(json.dumps(e, ensure_ascii=False, sort_keys=True) + "\n")
+    os.replace(tmp, path)
+
+
 def parse_args(argv):
     a = {"src": [], "dest": None, "out": None, "tz": "local", "video_utc": True,
          "overrides": None, "layout": "year", "date_only": False, "min_age": 10.0,
-         "include_sensitive": False, "cache": ml.default_cache_path(), "exclude_list": None}
+         "include_sensitive": False, "cache": ml.default_cache_path(), "exclude_list": None,
+         "no_resume": False}
     it = iter(argv)
     for x in it:
         if x == "--dest":
@@ -131,6 +293,8 @@ def parse_args(argv):
             a["date_only"] = True
         elif x == "--include-sensitive":
             a["include_sensitive"] = True
+        elif x == "--no-resume":
+            a["no_resume"] = True
         elif x == "--cache":
             a["cache"] = next(it) or None
         elif x == "--min-age":
@@ -469,23 +633,90 @@ def main():
 
     planned = []
     progress("scan 4/6 dates", 0, len(groups))
-    for _di, g in enumerate(groups, 1):
-        m = meta.get(os.path.abspath(g["main"]), {})
-        xmps = [s for s in g["sidecars"] if s.lower().endswith(".xmp")]
-        xmp = next((s for s in xmps if g["owner"][s] == g["main"]), None) or \
-            next((s for s in xmps if g["owner"][s] in g["members"]), None)
-        smeta = meta.get(os.path.abspath(xmp), {}) if xmp else {}
-        tko = ml.read_takeout_time(g["takeout"]) if g["takeout"] else None
-        info = ml.resolve_date(g["main"], m, smeta, tko, tz, a["video_utc"],
-                               filename_date_counts=filename_date_counts)
-        if os.path.abspath(g["main"]) in overrides:
-            info.update({"datetime": overrides[os.path.abspath(g["main"])], "subsec": "",
-                         "source": "user override", "confidence": "high", "status": "ok"})
-        g["date"] = info
-        g["burst"] = ml.tag(m, "BurstUUID") or ""
-        g["runtime"] = ml.tag(m, "RunTimeValue") or 0
-        planned.append(g)
-        progress("scan 4/6 dates", _di, len(groups))
+    # X-RESUME (#147): journal each resolved unit (append+fsync) so an
+    # interrupted run resumes where it stopped. Entries are reused only when
+    # the unit's files are unchanged AND the header params still match.
+    jpath = os.path.join(out, JOURNAL_NAME)
+    jheader, jprev, jentries, jfh = None, {}, [], None
+    resumed = 0
+    try:
+        _fail_after = int(os.environ.get(_FAIL_AFTER_ENV, "0") or 0)
+    except ValueError:
+        _fail_after = 0
+    if not a["no_resume"]:
+        jheader = _journal_header(a, filename_date_counts)
+        jprev, jfresh, jnote = _load_journal(jpath, jheader)
+        if jnote:
+            print(jnote, file=sys.stderr)
+    else:
+        jheader = _journal_header(a, filename_date_counts)
+        jprev, jfresh = {}, True
+    try:
+        jfh = open(jpath, "a" if not jfresh else "w", encoding="utf-8")
+        if jfresh:
+            _append_journal(jfh, jheader)
+    except OSError as exc:
+        print("resume: journal unavailable (%s) - continuing without it" % exc,
+              file=sys.stderr)
+        jfh, jprev = None, {}
+    _interrupted = False
+    try:
+        for _di, g in enumerate(groups, 1):
+            key = os.path.abspath(g["main"])
+            fp = _stat_fp(ml.unit_files(g))
+            old = jprev.get(key)
+            if old is not None and old["fp"] == fp:
+                g["date"], g["burst"], g["runtime"] = \
+                    _thaw(old["date"]), old.get("burst", ""), old.get("runtime", 0)
+                resumed += 1
+            else:
+                m = meta.get(os.path.abspath(g["main"]), {})
+                xmps = [s for s in g["sidecars"] if s.lower().endswith(".xmp")]
+                xmp = next((s for s in xmps if g["owner"][s] == g["main"]), None) or \
+                    next((s for s in xmps if g["owner"][s] in g["members"]), None)
+                smeta = meta.get(os.path.abspath(xmp), {}) if xmp else {}
+                tko = ml.read_takeout_time(g["takeout"]) if g["takeout"] else None
+                info = ml.resolve_date(g["main"], m, smeta, tko, tz, a["video_utc"],
+                                       filename_date_counts=filename_date_counts)
+                if os.path.abspath(g["main"]) in overrides:
+                    info.update({"datetime": overrides[os.path.abspath(g["main"])], "subsec": "",
+                                 "source": "user override", "confidence": "high", "status": "ok"})
+                g["date"] = info
+                g["burst"] = ml.tag(m, "BurstUUID") or ""
+                g["runtime"] = ml.tag(m, "RunTimeValue") or 0
+                if jfh is not None:
+                    _append_journal(jfh, {"type": "unit", "main": key, "fp": fp,
+                                          "date": _freeze(g["date"]),
+                                          "burst": g["burst"], "runtime": g["runtime"]})
+            jentries.append({"type": "unit", "main": key, "fp": fp,
+                             "date": _freeze(g["date"]),
+                             "burst": g["burst"], "runtime": g["runtime"]})
+            planned.append(g)
+            progress("scan 4/6 dates", _di, len(groups))
+            if _fail_after and len(planned) >= _fail_after:
+                raise KeyboardInterrupt("test hook %s=%d" % (_FAIL_AFTER_ENV, _fail_after))
+    except KeyboardInterrupt:
+        _interrupted = True
+    finally:
+        if jfh is not None:
+            try:
+                jfh.close()
+            except OSError:
+                pass
+    if _interrupted:
+        print("interrupted at %d/%d units: progress kept in %s - "
+              "re-run the same command to resume" % (len(planned), len(groups), JOURNAL_NAME),
+              file=sys.stderr)
+        sys.exit(130)
+    if jprev and resumed:
+        print("resume: %d/%d units reused from %s" % (resumed, len(groups), JOURNAL_NAME),
+              file=sys.stderr)
+    if jheader is not None:
+        try:
+            _rewrite_journal(jpath, jheader, jentries)
+        except OSError as exc:
+            print("resume: cannot compact %s (%s) - resuming still works" % (JOURNAL_NAME, exc),
+                  file=sys.stderr)
 
     # ---- names -----------------------------------------------------------------
     buckets = defaultdict(list)
