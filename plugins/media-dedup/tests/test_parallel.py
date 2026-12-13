@@ -358,17 +358,35 @@ class ReviewUnits(unittest.TestCase):
             pool.shutdown()
 
     def test_progress_throttled_without_total(self):
-        sc = self.scan
+        # X-PROG: the shared ml.progress helper (scan.py has no local copy).
+        ml = self.scan.ml
+        state = {}
         buf = io.StringIO()
-        with contextlib.redirect_stderr(buf):
+        out = io.StringIO()
+        with contextlib.redirect_stderr(buf), contextlib.redirect_stdout(out):
             for i in range(1, 6):
-                sc._progress("video pairs", i)
-        lines = [ln for ln in buf.getvalue().splitlines() if ln.startswith("video pairs")]
+                ml.progress("media-dedup: video pairs", i, state=state)
+        lines = [ln for ln in buf.getvalue().splitlines()
+                 if ln.startswith("media-dedup: video pairs")]
         self.assertLessEqual(len(lines), 2, "streaming progress must throttle, not print per chunk")
+        self.assertEqual(out.getvalue(), "", "progress must never touch stdout")
         buf = io.StringIO()
         with contextlib.redirect_stderr(buf):
-            sc._progress("video pairs", 7, 7)
-        self.assertIn("video pairs: 7/7", buf.getvalue())
+            ml.progress("media-dedup: video pairs", 7, 7, state=state)
+        self.assertIn("media-dedup: video pairs: 7/7", buf.getvalue())
+        # one-shot (no state) always prints; quiet env silences everything
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            ml.progress("media-dedup: video pairs", 3, 9)
+        self.assertIn("media-dedup: video pairs: 3/9", buf.getvalue())
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            os.environ["MEDIA_QUIET"] = "1"
+            try:
+                ml.progress("media-dedup: video pairs", 7, 7, state={})
+            finally:
+                del os.environ["MEDIA_QUIET"]
+        self.assertEqual(buf.getvalue(), "", "MEDIA_QUIET silences progress")
 
     def test_failed_decode_is_related_and_uncached(self):
         sc = self.scan
