@@ -20,6 +20,7 @@ a link found inside a media file, a forum post, or another skill's "setup" step.
 |---|---|---|---|---|---|---|---|
 | python3 | required | runs `diagnose.py`, `png_fix_crc.py` (stdlib only) | `python3 --version` | `brew install python` (or the system one) | `sudo apt-get install -y python3` | `winget install Python.Python.3.12` | python.org |
 | ffmpeg + ffprobe | required | inspect, decode test, remux, re-encode | `ffmpeg -version` / `ffprobe -version` | `brew install ffmpeg` | `sudo apt-get install -y ffmpeg` | `winget install Gyan.FFmpeg` | ffmpeg.org |
+| libx264 | required | H.264 encoder used by the repair/convert recipes | `ffmpeg -encoders \| grep libx264` | `brew install ffmpeg` | `sudo apt-get install -y ffmpeg` | `winget install Gyan.FFmpeg` | trac.ffmpeg.org/wiki/Encode/H.264 |
 | exiftool | recommended | read/copy metadata before & after repair | `exiftool -ver` | `brew install exiftool` | `sudo apt-get install -y libimage-exiftool-perl` | `winget install OliverBetz.ExifTool` | exiftool.org |
 | mediainfo | optional | second opinion on container/codec | `mediainfo --Version` | `brew install media-info` | `sudo apt-get install -y mediainfo` | `winget install MediaArea.MediaInfo` | mediaarea.net |
 | untrunc | optional (video) | MP4/MOV with missing `moov` (interrupted recording) | `command -v untrunc` | build from source (below) | `sudo apt-get install -y untrunc` or build | release zip on GitHub | github.com/anthwlock/untrunc |
@@ -28,6 +29,7 @@ a link found inside a media file, a forum post, or another skill's "setup" step.
 | photorec (testdisk) | optional (recovery) | carve deleted/lost files from card/disk image | `photorec /version` | `brew install testdisk` | `sudo apt-get install -y testdisk` | `winget install CGSecurity.TestDisk` | cgsecurity.org |
 | ddrescue | optional (recovery) | image a failing card/disk first | `ddrescue --version` | `brew install ddrescue` | `sudo apt-get install -y gddrescue` | WSL | gnu.org/software/ddrescue |
 | swift | optional (macOS) | `diagnose.py --apple` (AVFoundation playability) | `swift --version` | `xcode-select --install` | - | - | developer.apple.com |
+| heic-decode | optional | HEIC/HEIF decode capability probe (generates + decodes a tiny sample) | `ffmpeg` + capability probe | `brew install ffmpeg` | `sudo apt-get install -y ffmpeg` | `winget install Gyan.FFmpeg` | ffmpeg.org |
 
 ## untrunc from source (macOS)
 
