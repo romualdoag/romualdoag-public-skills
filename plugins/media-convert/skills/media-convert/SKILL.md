@@ -61,7 +61,11 @@ Show the user `summary.txt`, then walk `review.csv` and `report.html`. `report.h
 (the D4 thresholds) and a per-item quality column (`n/a` for never-touch classes, `pending` at scan time,
 the final item status afterwards — `REJECTED`/`REFUSED`/`FAILED` with reasons, `not run` for skipped items;
 numbers in `quality.csv`). Same input gives the same
-`plan.json` bytes except the `created` line.
+`plan.json` bytes except the `created` line. Long scans are resumable: every finished unit is
+appended (fsync) to `PLAN_DIR/units.jsonl`, so interrupting (Ctrl+C exits 130, no partial plan
+is written) and re-running the same command reuses the journaled units and produces the same
+`plan.json`/reports. Changed flags reprocess the affected units (N0/N2/N3 units are always
+recomputed: cheap, and time/env-dependent); a reused `--out` for another library starts fresh.
 
 Progress: both `scan.py` and `apply.py` accept `--progress on|off` (default `on`). Counters
 (`[scan 3/4] probe 12/128`), per-item `[apply 3/12]`, intra-encode `%` with ETA (time-based, so
@@ -95,7 +99,7 @@ Ask the user, in this order, and do not continue without an answer:
    losses, items in review.csv left alone)?" Re-scan with other flags if they want something different.
 2. Run the dry-run and show it: `python3 -I scripts/apply.py PLAN_DIR` (checks staleness, writes nothing).
 3. "Apply now? Originals are moved to `media-convert-backup/` (same folder tree) and never deleted."
-   Then `python3 -I scripts/apply.py PLAN_DIR --apply [--only ID,...] [--limit N]`. Re-running is safe: done items are skipped.
+   Then `python3 -I scripts/apply.py PLAN_DIR --apply [--only ID,...] [--limit N]`. Re-running is safe: done items are skipped, and Ctrl+C exits 130 with the progress kept in `journal.jsonl`.
 4. Report `summary:` and every `rejected` / `refused` item with its reason (journal.jsonl, mapping.csv).
    A rejected item left the original untouched. Never retry by loosening a check.
 5. Undo on request: `python3 -I scripts/undo.py PLAN_DIR [--dry-run] [--only ID,...]`. It restores originals only
