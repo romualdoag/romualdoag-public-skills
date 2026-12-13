@@ -1,0 +1,36 @@
+{
+  "_note": "S-TIE calibration labels for issue #141 (feeds S04 #46). Official user verdicts: 2 sensitive + 7 keep (at most shirtless people, no nudity). Anonymized: model scores only, no images, paths, names or dates. det = NudeNet exposed-region max (det_core), second = second-opinion NSFW probability (0-1). cov = covered-region max, given only for the covered pattern. keep = not sensitive = tier safe.",
+  "issue": 141,
+  "cases": [
+    {"id": "S1", "label": "sensitive", "kind": "image",
+     "det_core": 0.80, "det_body": 0.0, "det_covered": 0.10, "second": 0.72,
+     "why": "both models agree (user-confirmed sensitive)"},
+    {"id": "S2", "label": "sensitive", "kind": "video",
+     "frames": [
+       {"t": 1.0, "det_core": 0.75, "det_body": 0.0, "det_covered": 0.05, "second": 0.65},
+       {"t": 2.5, "det_core": 0.78, "det_body": 0.0, "det_covered": 0.05, "second": 0.62}
+     ],
+     "why": "two corroborated hit frames >= 1 s apart (user-confirmed sensitive)"},
+    {"id": "R1", "label": "keep", "kind": "image",
+     "det_core": 0.00, "det_body": 0.0, "det_covered": 0.85, "second": 1.00,
+     "pattern": "covered-only, second-only high, detector ~0"},
+    {"id": "R2", "label": "keep", "kind": "image",
+     "det_core": 0.43, "det_body": 0.0, "det_covered": 0.72, "second": 0.98,
+     "pattern": "covered-only, second-only high, detector low"},
+    {"id": "R3", "label": "keep", "kind": "image",
+     "det_core": 0.62, "det_body": 0.0, "det_covered": 0.10, "second": 0.04,
+     "pattern": "detector medium, second low (no corroboration)"},
+    {"id": "R4", "label": "keep", "kind": "image",
+     "det_core": 0.50, "det_body": 0.0, "det_covered": 0.05, "second": 0.14,
+     "pattern": "detector medium, second low (no corroboration)"},
+    {"id": "R5", "label": "keep", "kind": "image",
+     "det_core": 0.38, "det_body": 0.0, "det_covered": 0.10, "second": 0.14,
+     "pattern": "detector medium-low, second low (no corroboration)"},
+    {"id": "R6", "label": "keep", "kind": "image",
+     "det_core": 0.39, "det_body": 0.0, "det_covered": 0.05, "second": 0.80,
+     "pattern": "single frame, other model does not corroborate the flag"},
+    {"id": "R7", "label": "keep", "kind": "image",
+     "det_core": 0.00, "det_body": 0.0, "det_covered": 0.10, "second": 0.87,
+     "pattern": "single frame, other model does not corroborate the flag"}
+  ]
+}

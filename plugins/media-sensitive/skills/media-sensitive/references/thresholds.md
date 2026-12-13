@@ -1,7 +1,10 @@
-# Thresholds (PROVISIONAL - calibrated in card S04)
+# Thresholds (recalibrated on user labels in S-TIE #141; full calibration is S04 #46)
 
-Nothing here has been tuned on data. Numbers come from plan/research/S01-sensitive-models.md
-section 4 and are starting points only. The structure is fixed; the numbers will move.
+Recalibrated on 9 anonymized user-labelled cases (model scores only, no images):
+2 sensitive confirmed (both models agree) and 7 keep (at most shirtless people,
+no nudity) per the owner's final verdicts. Fixtures: `plugins/media-sensitive/tests/fixtures/s-tie-141.json`;
+checks: `s_tie_141_tests` in `tests/run_tests.py`. The structure is fixed;
+S04 will move the numbers again on more labels.
 
 Per frame (or still image). `det_core` = max NudeNet score over exposed genitalia, anus and
 female breast classes; `det_body` = exposed buttocks; `covered` = covered genitalia/breast;
@@ -11,14 +14,32 @@ ignored. Scores of the two models are never averaged.
 | Tier | Rule |
 |---|---|
 | sensitive | (`det_core` >= 0.60 and `second` >= 0.50) or (`det_core` >= 0.85 and `second` >= 0.30) |
-| review | `det_core` >= 0.35, or `det_body` >= 0.50, or `second` >= 0.70, or (`covered` >= 0.50 and `second` >= 0.40) |
-| safe | otherwise |
+| review | `det_core` >= 0.65, or `det_body` >= 0.50, or (`det_core` >= 0.50 and `second` >= 0.30) |
+| safe | otherwise: covered-only with a low exposed detector, a lone high `second` without detector support, and uncorroborated medium detector scores |
+
+What changed in #141 and why (old -> new):
+
+| Old rule | Problem (user labels) | New rule |
+|---|---|---|
+| `second` >= 0.70 alone -> review | second-opinion false positives up to 1.00 (R1 1.00, R2 0.98, R7 0.87, R6 0.80) | lone `second` never flags; it only corroborates (`det_core` >= 0.50 and `second` >= 0.30) |
+| (`covered` >= 0.50 and `second` >= 0.40) -> review | covered + high second is the swimwear/underwear pattern (R1/R2), not sensitive | covered alone never flags; covered + detector support still flags via the `det_core` rules |
+| `det_core` >= 0.35 alone -> review | medium detector scores with a low second are FPs (R3 0.62/0.04, R4 0.50/0.14, R5 0.38/0.14) | detector alone needs >= 0.65 (just above the highest user FP 0.62); moderate detector (0.50+) + corroborating second (0.30+) still flags |
+
+Margins are thin by design (rev_det 0.65 vs highest user FP 0.62; corr bar 0.50 vs R2 0.43):
+with only 9 labels the smallest move that satisfies them keeps maximal detector
+sensitivity. S04 (#46) must widen or confirm these bars on more labels.
+
+Residual divergence still goes to the S06 flow: detector-led `review` frames with a
+low second (e.g. 0.80/0.10) disagree and are exported by `--export-review`;
+corroborated `review` frames (both models moderately suggestive) count as agreement
+and stay local. Second-led cases are now `safe` (the user's 4 such labels), so they
+never reach the queue.
 
 Second opinion unavailable: nothing can be `sensitive`; the review rules that need only the
 detector still apply.
 
 `--sensitive-at X` replaces 0.60 and scales the other `sensitive` constants by X/0.60;
-`--review-at X` replaces 0.35 and scales the `review` constants by X/0.35 (capped at 1.0).
+`--review-at X` replaces 0.65 and scales the `review` constants by X/0.65 (capped at 1.0).
 
 Video and Live Photo units: every sampled frame gets a verdict; unit tier = highest frame tier, except
 `sensitive` needs >= 2 hit frames at least 1 s apart or one frame with `det_core` >= 0.85; otherwise
@@ -55,7 +76,7 @@ Verified:
   0=sfw, 1=nsfw, `image_size` 384, mean/std 0.5, RGB. `models.json` `verified` is now `true`.
 - Benign synthetic inputs (solid colours incl. skin tones, gradients, test patterns, noise, wide and
   extreme aspect ratios): detector exposed-class score 0 on all; second opinion 0.01-0.28 (flat black
-  0.28 is the highest), always below the 0.70 review rule.
+  0.28 is the highest), always below the second-opinion corroboration bar (0.30).
 - EXIF orientation 1-8 JPEGs and a display-matrix rotated MP4 come out upright and with swapped
   dimensions via `frames.py` (ffmpeg auto-rotates; no code change needed). Only verified on
   ffmpeg 9.1: older ffmpeg may not honour EXIF orientation of JPEG, so the test is the canary.
@@ -65,5 +86,5 @@ median 2.8 s; a later run on a quieter machine gave 1.2-1.6 s (median 1.4 s). De
 frame video therefore costs about a minute. fp32 ViT speed is unmeasured.
 
 NOT verified: any positive behaviour of the second opinion and of the exposed classes (no explicit
-images were used, by design), int8 vs fp32 drift, real photos, HEIC. Thresholds stay provisional
-until S04 calibrates them on data.
+images were used, by design), int8 vs fp32 drift, real photos, HEIC. The 9 user labels of #141
+are the only tuning data so far; the full ROC-based calibration is still S04's job.

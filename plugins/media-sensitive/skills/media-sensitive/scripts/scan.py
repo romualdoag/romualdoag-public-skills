@@ -19,7 +19,7 @@ Usage:
                        the Live/HEIC exclusion, so a listed still never leaks its
                        motion part into the models.
   --sensitive-at X     detector score needed for `sensitive` (default 0.60; lower = stricter)
-  --review-at X        detector score needed for `review` (default 0.35)
+  --review-at X        detector score needed for `review` (default 0.65)
   --no-second-opinion  run the detector alone: NOTHING can then be `sensitive`, only `review`
   --models-dir DIR     model cache (default: see fetch_models.py)
   --no-blur            UNBLURRED thumbnails in the report (prints a warning; default is medium blur)
@@ -445,13 +445,17 @@ TIE_BREAK_CONSENT = (
 
 
 def _det_says_review(f, th):
-    return (f.get("det_core") or 0.0) >= th["rev_det"] or \
+    # The detector's own bars: the strong bar, or the corroboration bar (the
+    # corroborated-review rule needs the detector at/above it). Body counts too.
+    return (f.get("det_core") or 0.0) >= th["rev_corr_det"] or \
         (f.get("det_body") or 0.0) >= th["rev_body"]
 
 
 def _sec_says_review(f, th):
+    # The second opinion's bar is its corroboration bar: a lone high second
+    # score without detector support is safe since #141, so it never votes alone.
     s = f.get("second")
-    return s is not None and s >= th["rev_second"]
+    return s is not None and s >= th["rev_corr_second"]
 
 
 def frame_disagree(f, th):
@@ -459,11 +463,13 @@ def frame_disagree(f, th):
 
     `review` alone is not disagreement: a frame both models find suggestive
     (a high detector score together with a high second score that still lands
-    under the `sensitive` bar) is agreement, even though its tier is `review`.
+    under the `sensitive` bar, or a moderate detector score with a
+    corroborating second) is agreement, even though its tier is `review`.
     Disagreement needs two opinions pointing different ways - the detector at
-    or above its review bar while the second opinion stays below its own bar,
-    or vice versa (each model is judged by its own bar: 0.35 vs 0.70 by
-    default). A frame with no second score cannot disagree - only one opinion
+    or above its bar while the second opinion stays below its corroboration
+    bar, or vice versa (each model is judged by its own bar: 0.50 vs 0.30 by
+    default). A lone high second score is safe since #141, never disagreeing.
+    A frame with no second score cannot disagree - only one opinion
     exists - and neither can a frame the tier rules don't call `review`.
     """
     if f.get("second") is None:
@@ -655,8 +661,8 @@ def write_outputs(out, units, skipped, excluded, settings, a):
         lines += ["", "WARNING: no second opinion was used, so nothing can be `sensitive`; only `review`."]
     if settings["blur"] is False:
         lines += ["", "WARNING: thumbnails are NOT blurred (--no-blur)."]
-    lines += ["", "Thresholds are provisional (calibration card S04). This is a screening aid, not a",
-              "verdict: expect false positives and misses (see references/ethics-limits.md).",
+    lines += ["Thresholds were recalibrated on the owner's labels (S-TIE #141; full calibration is card S04). This is a"
+              " screening aid, not a verdict: expect false positives and misses (see references/ethics-limits.md).",
               "Nothing was changed in the scanned folders. Review report.html, then decide."]
     with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
