@@ -274,13 +274,16 @@ def run(work):
     ft = lambda core=0, second=None, body=0, cov=0: tiers.frame_tier(
         {"det_core": core, "det_body": body, "det_covered": cov, "second": second}, th)
     check("tier: both models agree -> sensitive", ft(0.7, 0.6) == "sensitive")
-    check("tier: detector alone -> review", ft(0.7, 0.1) == "review")
-    check("tier: second opinion alone -> review", ft(0.0, 0.9) == "review")
+    check("tier: detector alone (strong) -> review", ft(0.7, 0.1) == "review")
+    check("tier: second opinion alone -> safe (#141: uncorroborated single-model signal)",
+          ft(0.0, 0.9) == "safe")
     check("tier: second opinion missing -> never sensitive", ft(0.99, None) == "review")
     check("tier: very strong detector + weak second -> sensitive", ft(0.9, 0.35) == "sensitive")
     check("tier: nothing -> safe", ft(0.05, 0.1) == "safe")
     check("tier: body region -> review only", ft(0, 0.9, body=0.9) == "review" and ft(0, 0.2, body=0.6) == "review")
-    check("tier: covered + moderate second -> review", ft(0, 0.45, cov=0.6) == "review")
+    check("tier: covered + second without detector support -> safe (#141)", ft(0, 0.45, cov=0.6) == "safe")
+    check("tier: covered + second WITH detector support -> review",
+          ft(0.7, 0.45, cov=0.6) == "review")
     strict, lenient = tiers.thresholds(0.4, 0.2), tiers.thresholds(0.8, 0.5)
     f = {"det_core": 0.5, "second": 0.5}
     check("tier: --sensitive-at/--review-at move the thresholds",
@@ -355,7 +358,7 @@ def run(work):
     plan = plan_of(out1)
     check("scan: both models agree -> sensitive", tier_of(plan, "a_agree.jpg") == "sensitive")
     check("scan: detector alone -> review", tier_of(plan, "b_detonly.jpg") == "review")
-    check("scan: second opinion alone -> review", tier_of(plan, "c_secondonly.jpg") == "review")
+    check("scan: second opinion alone -> safe (#141)", tier_of(plan, "c_secondonly.jpg") == "safe")
     check("scan: second opinion missing for the file -> review, not sensitive", tier_of(plan, "d_nosecond.jpg") == "review")
     check("scan: clean image -> safe", tier_of(plan, "e_clean.jpg") == "safe")
     check("video: 1 weak hit frame -> review", tier_of(plan, "v_weak.mp4") == "review")
@@ -555,6 +558,43 @@ def run(work):
     takeout_sidecar_tests(work)
     tie_break_tests(work)
     review_app_tests(work)
+    s_tie_141_tests()
+
+
+# ---- S-TIE recalibration on user labels (issue #141) -----------------------------------------
+def s_tie_141_tests():
+    """9 anonymized user-labelled cases (model scores only, no images).
+
+    Official user verdicts: 2 sensitive + 7 keep (at most shirtless, no nudity).
+    Fails on the pre-#141 tiers: the 7 keep cases landed `review` there
+    (behaviour gap - fail-before run showed 7 FAIL).
+    Now the 2 stay `sensitive` and the 7 land `safe`; residual detector-led
+    divergence still goes to the S06 tie-break flow.
+    """
+    with open(os.path.join(ROOT, "tests", "fixtures", "s-tie-141.json"), encoding="utf-8") as fh:
+        fx = json.load(fh)
+    th = tiers.thresholds()
+    for c in fx["cases"]:
+        if c["kind"] == "image":
+            got = tiers.frame_tier({"det_core": c["det_core"], "det_body": c["det_body"],
+                                    "det_covered": c["det_covered"], "second": c["second"]}, th)
+        else:
+            frames = []
+            for f in c["frames"]:
+                row = dict(f)
+                row["tier"] = tiers.frame_tier(f, th)
+                frames.append(row)
+            got, _ = tiers.unit_tier(frames, th, True)
+        want = "sensitive" if c["label"] == "sensitive" else "safe"
+        check("s-tie-141: %s [user=%s] -> %s" % (c["id"], c["label"], want),
+              got == want, "got %s (%s)" % (got, (c.get("pattern") or c.get("why", ""))[:60]))
+    # boundaries of the new bars: the highest user FP sits just below rev_det,
+    # the bar itself still flags; a corroborated moderate pair stays review.
+    check("s-tie-141: highest user FP (0.62/0.04) is safe, the rev_det bar (0.65) flags",
+          tiers.frame_tier({"det_core": 0.62, "second": 0.04}, th) == "safe"
+          and tiers.frame_tier({"det_core": 0.65, "second": 0.04}, th) == "review")
+    check("s-tie-141: corroborated moderate pair (0.55/0.45) stays review (S06-eligible)",
+          tiers.frame_tier({"det_core": 0.55, "second": 0.45}, th) == "review")
 
 
 # ---- S06 opt-in agent tie-break ---------------------------------------------------------
@@ -854,10 +894,11 @@ def tie_break_tests(work):
     for u in plan3b["units"]:
         for f in u["files"]:
             ids3[os.path.basename(f["path"])] = u["id"]
-    check("tie-break: agreeing models stay local (both suggestive, body+second, missing second)",
+    check("tie-break: agreeing models stay local (both suggestive, body+second, missing second);"
+          " lukewarm is safe since #141, only detector-led disagreement is queued",
           r.returncode == 0
-          and sorted(u["id"] for u in q3b.get("units", []))
-          == sorted([ids3["lukewarm.jpg"], ids3["d3_dis.jpg"]]),
+          and sorted(u["id"] for u in q3b.get("units", [])) == [ids3["d3_dis.jpg"]]
+          and tier_of(plan3b, "lukewarm.jpg") == "safe",
           str([u["id"] for u in q3b.get("units", [])]))
     # M2: re-exporting invalidates stale suggestions from an earlier merge
     m2lib, m2exp = os.path.join(work, "tb_m2lib"), os.path.join(work, "tb_m2exp")

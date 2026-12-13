@@ -1,10 +1,12 @@
 """Tier rules for media-sensitive (pure functions, standard library only).
 
-All numbers are PROVISIONAL (plan/research/S01 section 4) and are calibrated in card S04.
-Structure (fixed):
+Recalibrated on the user's own labels (issue #141, card S-TIE; feeds S04 #46):
+2 sensitive confirmed (both models agree) and 7 keep (at most shirtless people,
+no nudity) per the owner's final verdicts. Structure (fixed):
   sensitive = both models agree (detector core region AND second opinion), never one alone
-  review    = either model alone is suggestive, or anything uncertain
-  safe      = otherwise
+  review    = strong single-model evidence, or moderate evidence from BOTH models
+  safe      = otherwise (including covered-only with a low exposed detector, and
+              single-frame/single-model signals without other-model corroboration)
 If the second opinion is unavailable (None) nothing can be `sensitive`; only `review`.
 Scores of different models are never averaged.
 """
@@ -14,22 +16,27 @@ RANK = {"safe": 0, "review": 1, "sensitive": 2}
 BASE = {
     # sensitive: (det_core >= A and second >= B) or (det_core >= C and second >= D)
     "sens_det": 0.60, "sens_second": 0.50, "strong_det": 0.85, "strong_second": 0.30,
-    # review: det_core >= E, det_body >= F, second >= G, or (covered >= H and second >= I)
-    "rev_det": 0.35, "rev_body": 0.50, "rev_second": 0.70, "rev_covered": 0.50,
-    "rev_cov_second": 0.40,
+    # review: det_core >= E, det_body >= F,
+    #         or (det_core >= G and second >= H): moderate detector + corroborating second.
+    # Covered-region scores alone never flag: covered without exposed-detector
+    # support is the swimwear/underwear false-positive pattern (#141 R1/R2).
+    # A lone high second opinion without detector support is likewise safe
+    # (#141 R1/R2/R6/R7: second-opinion false positives up to 1.00).
+    "rev_det": 0.65, "rev_body": 0.50,
+    "rev_corr_det": 0.50, "rev_corr_second": 0.30,
 }
 
 
 def thresholds(sensitive_at=None, review_at=None):
     """`--sensitive-at` = det_core needed for `sensitive` (default 0.60); `--review-at` = det_core
-    for `review` (default 0.35). The other constants scale by the same ratio so the structure
+    for `review` (default 0.65). The other constants scale by the same ratio so the structure
     stays fixed (lower = stricter = more files flagged)."""
     fs = 1.0 if sensitive_at is None else float(sensitive_at) / BASE["sens_det"]
     fr = 1.0 if review_at is None else float(review_at) / BASE["rev_det"]
     th = {}
     for k in ("sens_det", "sens_second", "strong_det", "strong_second"):
         th[k] = min(1.0, BASE[k] * fs)
-    for k in ("rev_det", "rev_body", "rev_second", "rev_covered", "rev_cov_second"):
+    for k in ("rev_det", "rev_body", "rev_corr_det", "rev_corr_second"):
         th[k] = min(1.0, BASE[k] * fr)
     return th
 
@@ -38,7 +45,8 @@ def frame_tier(f, th):
     """f: dict with det_core, det_body, det_covered (floats) and second (float or None)."""
     core = f.get("det_core") or 0.0
     body = f.get("det_body") or 0.0
-    cov = f.get("det_covered") or 0.0
+    # det_covered is reported but never flags on its own (#141: covered-only
+    # with a low exposed detector is safe).
     second = f.get("second")
     if second is not None:
         if (core >= th["sens_det"] and second >= th["sens_second"]) or \
@@ -46,8 +54,7 @@ def frame_tier(f, th):
             return "sensitive"
     if core >= th["rev_det"] or body >= th["rev_body"]:
         return "review"
-    if second is not None and (second >= th["rev_second"] or
-                               (cov >= th["rev_covered"] and second >= th["rev_cov_second"])):
+    if second is not None and core >= th["rev_corr_det"] and second >= th["rev_corr_second"]:
         return "review"
     return "safe"
 
