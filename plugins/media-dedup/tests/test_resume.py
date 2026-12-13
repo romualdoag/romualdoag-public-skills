@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""X-RESUME: incremental checkpoint + resume in the media-dedup scan (#147).
+
+Fail-before (#147, same pattern as #146): killing the scan mid-run and
+resuming produces a result identical to one uninterrupted run (plan.json
+modulo `created`/workers provenance, report.csv byte-identical).
+
+Covered here (synthetic media only, temp dir + temp XDG cache: P7):
+1. SIGKILL mid-scan, then resume with the same command: identical outputs,
+   and the resume run reports journal hits (it did not recompute everything).
+2. Ctrl+C (SIGINT) mid-scan: exit 130, a clean one-line resume hint on
+   stderr (no traceback), a parseable journal; resume is identical.
+3. Changed output-affecting options restart the journal (0 resumed).
+4. A torn journal tail (kill mid-write) is ignored: resume is identical.
+5. Unit-level: partial-journal reuse (changed files are recomputed).
+
+Run: python3 -I plugins/media-dedup/tests/test_resume.py
+"""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "media-dedup", "scripts")
+FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
+STAMP = 1_600_000_000
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def ff(*args):
+    r = run(FF + list(args))
+    if r.returncode != 0:
+        raise RuntimeError("ffmpeg failed: " + " ".join(args) + "\n" + r.stderr)
+
+
+def plasma(k, size="320x240"):
+    a, b, c = 11 + 7 * k, 9 + 5 * k, 61 + 13 * k
+    return (f"nullsrc=size={size},format=rgb24,geq="
+            f"r='128+127*sin(X/{a}+Y/{c}+sin(Y/{b})*3)':"
+            f"g='128+127*sin(X/{b + 13}-Y/{a + 17}+sin(X/{c})*2)':"
+            f"b='128+127*sin((X+Y)/{a + b}+sin(X*Y/{c * 900})*4)'")
+
+
+def journal_lines(out):
+    p = os.path.join(out, "units.jsonl")
+    if not os.path.isfile(p):
+        return []
+    with open(p, encoding="utf-8") as fh:
+        return [ln for ln in fh.read().splitlines() if ln.strip()]
+
+
+def scan_args(lib, out, cache, workers=2):
+    return [sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"),
+            lib, "--out", out, "--min-age", "0",
+            "--workers", str(workers), "--no-thumbs",
+            "--cache", cache]
+
+
+def load(out):
+    with open(os.path.join(out, "plan.json")) as f:
+        plan = json.load(f)
+    plan.pop("created", None)
+    plan.get("scan_options", {}).pop("workers", None)
+    with open(os.path.join(out, "report.csv"), "rb") as f:
+        csv_bytes = f.read()
+    with open(os.path.join(out, "summary.txt")) as f:
+        summary = f.read()
+    return plan, csv_bytes, summary
+
+
+def assertPlansEqual(tc, p1, p2):
+    tc.assertEqual(json.dumps(p1, sort_keys=True),
+                   json.dumps(p2, sort_keys=True),
+                   "plans differ (beyond created/workers provenance)")
+
+
+class ScanCase(unittest.TestCase):
+    lib = ""
+
+
+class KillResume(ScanCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_resume_"))
+        os.environ["XDG_CACHE_HOME"] = os.path.join(cls.tmp, "xdg")
+        lib = cls.lib = os.path.join(cls.tmp, "lib")
+        os.makedirs(lib)
+        # 18 small images: exact copies, resizes (same), distinct pictures.
+        for k in range(1, 10):
+            ff("-f", "lavfi", "-i", plasma(k), "-frames:v", "1",
+               "-q:v", "2", os.path.join(lib, f"p{k:02d}.jpg"))
+        shutil.copy2(os.path.join(lib, "p01.jpg"), os.path.join(lib, "p01_copy.jpg"))
+        shutil.copy2(os.path.join(lib, "p02.jpg"), os.path.join(lib, "p02_copy.jpg"))
+        ff("-i", os.path.join(lib, "p03.jpg"), "-vf", "scale=160:120",
+           "-frames:v", "1", "-q:v", "3", os.path.join(lib, "p03_small.jpg"))
+        ff("-i", os.path.join(lib, "p04.jpg"), "-vf", "scale=160:120",
+           "-frames:v", "1", "-q:v", "3", os.path.join(lib, "p04_small.jpg"))
+        for dd, _, fs in os.walk(cls.tmp):
+            for f in fs:
+                os.utime(os.path.join(dd, f), (STAMP, STAMP))
+        # Reference: one uninterrupted run (own out dir + own warm cache).
+        cls.ref_out = os.path.join(cls.tmp, "ref")
+        cls.ref_cache = os.path.join(cls.tmp, "ref.sqlite")
+        r = run(scan_args(cls.lib, cls.ref_out, cls.ref_cache))
+        assert r.returncode == 0, "reference scan failed:\n" + r.stderr[-2000:]
+        cls.ref_plan, cls.ref_csv, _ = load(cls.ref_out)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def start_victim(self, tag, cache=None):
+        # stdout/stderr go to files, not pipes: pool grandchildren inherit
+        # them, and communicate() on a pipe would wait for those orphans
+        # after the parent is killed. wait() + files never block.
+        # start_new_session: orphaned pool workers stay in the victim's
+        # process group, so reap() can killpg them (fork workers linger
+        # after a SIGKILLed/SIGINTed parent, pre-existing pool behaviour).
+        out = os.path.join(self.tmp, tag)
+        if cache is None:
+            cache = os.path.join(self.tmp, tag + ".sqlite")
+        so = open(os.path.join(self.tmp, tag + ".stdout"), "w")
+        se = open(os.path.join(self.tmp, tag + ".stderr"), "w")
+        proc = subprocess.Popen(scan_args(self.lib, out, cache),
+                                stdout=so, stderr=se, text=True,
+                                start_new_session=True)
+        proc._logfiles = (so, se)
+        return proc, out, cache
+
+    def reap(self, proc, sig=None, timeout=120):
+        """Signal the parent, wait for it, then SIGKILL the process group
+        (reaps orphaned pool workers) and collect stdio."""
+        try:
+            if sig is not None:
+                proc.send_signal(sig)
+            proc.wait(timeout=timeout)
+        finally:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+            for fh in getattr(proc, "_logfiles", ()):
+                try:
+                    fh.close()
+                except Exception:
+                    pass
+        return proc.returncode
+
+    def stdio(self, tag):
+        with open(os.path.join(self.tmp, tag + ".stdout")) as fh:
+            o = fh.read()
+        with open(os.path.join(self.tmp, tag + ".stderr")) as fh:
+            e = fh.read()
+        return o, e
+
+    def wait_for_journal(self, proc, out, need=3, timeout=240):
+        """Wait until the scan checkpointed `need` units (or fail: on the old
+        code no journal ever appears - that is the fail-before behaviour)."""
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < timeout:
+            if proc.poll() is not None:
+                return False  # finished before we could kill it
+            if len(journal_lines(out)) >= need:
+                return True
+            time.sleep(0.05)
+        self.fail(f"no incremental journal in {out}/units.jsonl after {timeout}s "
+                  f"(killed-run progress must checkpoint per unit, #147)")
+
+    def test_kill9_then_resume_is_identical(self):
+        # --cache "": no shared cache, so the resume comes from units.jsonl
+        # alone (with a cache file the warm cache would serve first).
+        proc, out, cache = self.start_victim("victim", cache="")
+        try:
+            self.assertTrue(self.wait_for_journal(proc, out),
+                            "scan finished before SIGKILL (fixture too fast?)")
+            rc = self.reap(proc, signal.SIGKILL, timeout=60)  # crash/reboot/OOM
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        _, stderr = self.stdio("victim")
+        self.assertEqual(rc, -signal.SIGKILL)
+        self.assertFalse(os.path.isfile(os.path.join(out, "plan.json")),
+                         "a killed scan must not leave a complete plan.json")
+        self.assertGreaterEqual(len(journal_lines(out)), 3)
+        r = run(scan_args(self.lib, out, ""))
+        self.assertEqual(r.returncode, 0, "resume scan failed:\n" + r.stderr[-2000:])
+        plan, csv_bytes, summary = load(out)
+        assertPlansEqual(self, self.ref_plan, plan)
+        self.assertEqual(self.ref_csv, csv_bytes, "report.csv differs after resume")
+        self.assertIn("journal:", summary)
+        resumed = int([ln for ln in summary.splitlines()
+                       if ln.startswith("journal:")][0].split()[1])
+        self.assertGreater(resumed, 0, "resume run recomputed every unit")
+
+    def test_sigint_is_clean_and_resumable(self):
+        proc, out, cache = self.start_victim("intr")
+        try:
+            self.assertTrue(self.wait_for_journal(proc, out),
+                            "scan finished before SIGINT (fixture too fast?)")
+            rc = self.reap(proc, signal.SIGINT, timeout=120)  # Ctrl+C
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        _, stderr = self.stdio("intr")
+        self.assertEqual(rc, 130,
+                         "Ctrl+C must exit 130, not traceback/crash:\n" + (stderr or "")[-2000:])
+        self.assertNotIn("Traceback", stderr)
+        self.assertIn("resume", stderr.lower())
+        # every journal line parses (clean shutdown, no torn file left behind
+        # beyond a kill-mid-write tail, which resume must ignore anyway)
+        for ln in journal_lines(out):
+            json.loads(ln)
+        r = run(scan_args(self.lib, out, cache))
+        self.assertEqual(r.returncode, 0, "post-SIGINT resume failed:\n" + r.stderr[-2000:])
+        plan, csv_bytes, _ = load(out)
+        assertPlansEqual(self, self.ref_plan, plan)
+        self.assertEqual(self.ref_csv, csv_bytes, "report.csv differs after SIGINT resume")
+
+    def test_changed_option_restarts_journal(self):
+        out = os.path.join(self.tmp, "optchange")
+        cache = os.path.join(self.tmp, "optchange.sqlite")
+        r = run(scan_args(self.lib, out, cache))
+        self.assertEqual(r.returncode, 0, "scan failed:\n" + r.stderr[-2000:])
+        self.assertGreater(len(journal_lines(out)), 3)
+        # same out dir, output-affecting option changed: the stale journal is
+        # ignored (0 resumed), the result is still correct.
+        args = scan_args(self.lib, out, cache) + ["--min-size", "1"]
+        r = run(args)
+        self.assertEqual(r.returncode, 0, "rescan failed:\n" + r.stderr[-2000:])
+        plan, csv_bytes, summary = load(out)
+        # the option under test only changes scan provenance, not verdicts
+        norm_ref = json.loads(json.dumps(self.ref_plan))
+        norm_ref["scan_options"].pop("min_size_bytes", None)
+        plan["scan_options"].pop("min_size_bytes", None)
+        assertPlansEqual(self, norm_ref, plan)
+        self.assertEqual(self.ref_csv, csv_bytes)
+        line = [ln for ln in summary.splitlines() if ln.startswith("journal:")][0]
+        self.assertTrue(line.split()[1] == "0", f"stale journal was reused: {line}")
+
+    def test_torn_tail_resumes(self):
+        out = os.path.join(self.tmp, "torn")
+        cache = os.path.join(self.tmp, "torn.sqlite")
+        r = run(scan_args(self.lib, out, cache))
+        self.assertEqual(r.returncode, 0, "scan failed:\n" + r.stderr[-2000:])
+        lines = journal_lines(out)
+        self.assertGreater(len(lines), 3)
+        jp = os.path.join(out, "units.jsonl")
+        with open(jp, "w", encoding="utf-8") as fh:
+            fh.write("\n".join(lines[:-1]) + "\n")
+            fh.write(lines[-1][: len(lines[-1]) // 2])  # torn write, no newline
+        for f in ("plan.json", "report.csv", "report.html", "summary.txt"):
+            try:
+                os.remove(os.path.join(out, f))
+            except OSError:
+                pass
+        r = run(scan_args(self.lib, out, cache))
+        self.assertEqual(r.returncode, 0, "resume after torn tail failed:\n" + r.stderr[-2000:])
+        plan, csv_bytes, _ = load(out)
+        assertPlansEqual(self, self.ref_plan, plan)
+        self.assertEqual(self.ref_csv, csv_bytes)
+
+
+class JournalUnits(unittest.TestCase):
+    """Partial-journal reuse without subprocesses."""
+
+    def test_partial_reuse_and_identity(self):
+        sys.path.insert(0, SCRIPTS)
+        import scan as sc
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_journal_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        params = {"exact_only": False, "min_age_min": 0, "min_size_bytes": 0,
+                  "quarantine": None, "verdict": "vtest", "cache": 5}
+        a = os.path.join(tmp, "a.jpg")
+        b = os.path.join(tmp, "b.jpg")
+        open(a, "wb").write(b"a" * 100)
+        open(b, "wb").write(b"b" * 100)
+        j = sc.Journal(tmp, params)
+        j.begin()
+        ua, ub = {"path": a}, {"path": b}
+        j.append([(ua, {"img": [1, 2, 3.5]}), (ub, {"vid": [[1, 2.5, None]]})])
+        j.sync()
+        self.assertEqual(j.wrote, 2)
+        j.close()  # simulate a kill: no finish(), journal stays partial
+        j2 = sc.Journal(tmp, params)
+        try:
+            j2.begin()
+            self.assertEqual(j2.reuse(ua), {"img": [1, 2, 3.5]})
+            self.assertEqual(j2.reuse(ub), {"vid": [[1, 2.5, None]]})
+            j2.resumed += 2
+            # a changed file is recomputed, never trusted
+            with open(a, "ab") as fh:
+                fh.write(b"more")
+            self.assertIsNone(j2.reuse(ua))
+            self.assertEqual(j2.reuse({"path": os.path.join(tmp, "nope.jpg")}), None)
+            # a fresh unit is computed and appended
+            c = os.path.join(tmp, "c.jpg")
+            open(c, "wb").write(b"c" * 50)
+            uc = {"path": c}
+            self.assertIsNone(j2.reuse(uc))
+        finally:
+            j2.close()
+        for ln in journal_lines(tmp):
+            json.loads(ln)
+
+
+if __name__ == "__main__":
+    for tool in ("ffmpeg", "ffprobe", "exiftool"):
+        if not shutil.which(tool):
+            print(f"FAIL: {tool} not found")
+            sys.exit(1)
+    unittest.main(verbosity=2)

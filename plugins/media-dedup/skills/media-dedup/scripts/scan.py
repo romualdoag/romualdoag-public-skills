@@ -45,7 +45,10 @@ clean file name (no duplicate counter) > lexicographic path. Output is determini
 (sorted, sort_keys); each loser records why it lost.
 
 Outputs in PLAN_DIR: plan.json, report.csv, report.html (+ thumbs/), summary.txt.
-Nothing is moved here - apply.py does that after approval.
+units.jsonl is the incremental resume journal: every finished capture unit
+appends its perceptual fingerprint (fsync per batch), so a killed run keeps
+its progress - rerun the same command to resume. Nothing is moved here -
+apply.py does that after approval.
 """
 import concurrent.futures as cf
 import csv
@@ -1165,6 +1168,174 @@ class _Pool:
             self.pool = None
 
 
+# ------------------------------------------------------------------ resume journal
+# Incremental checkpoint (issue #147, same pattern as #146): every finished
+# capture unit appends one line to <out>/units.jsonl (fsync per chunk), so a
+# killed run (Ctrl+C, SIGKILL, reboot) keeps its progress. The next run with
+# the same output-affecting options reuses the recorded perceptual
+# fingerprints for units whose (path, size, mtime, ctime, inode, device)
+# still match (same identity discipline as the shared cache, P6); anything
+# else is recomputed. Pair verdicts keep resuming through the shared cache
+# `v` table (card D12). A torn last line (kill mid-write) is ignored, and a
+# header mismatch (options/code changed) restarts the journal from scratch.
+# Parent-only: pool workers never touch it (results land serially, in order).
+JOURNAL_VERSION = 1
+JOURNAL_NAME = "units.jsonl"
+
+_OPEN_JOURNALS = []
+
+
+class Journal:
+    """Append-only per-unit checkpoint in the plan dir (see above)."""
+
+    def __init__(self, out, params):
+        self.path = os.path.join(out, JOURNAL_NAME)
+        self.params = dict(params)
+        self.fh = None
+        self.pid = os.getpid()
+        self.kept = {}      # path -> unit record (stat identity + feat) from a previous run
+        self.resumed = 0    # journal hits reused instead of recomputed
+        self.wrote = 0      # unit lines appended this run
+        _OPEN_JOURNALS.append(self)
+
+    def begin(self):
+        """Open for append, loading a previous run when its header still matches."""
+        if self.pid != os.getpid():
+            return
+        if os.path.isfile(self.path):
+            try:
+                with open(self.path, encoding="utf-8") as fh:
+                    head = json.loads(fh.readline() or "null")
+            except (OSError, ValueError):
+                head = None
+            if (isinstance(head, dict) and head.get("t") == "header"
+                    and head.get("v") == JOURNAL_VERSION
+                    and head.get("params") == self.params):
+                self._load_units()
+                try:
+                    self.fh = open(self.path, "a", encoding="utf-8")
+                except OSError as exc:
+                    print(f"warning: journal {self.path} unavailable ({exc}); "
+                          f"continuing without resume", file=sys.stderr)
+                return
+        try:
+            self.fh = open(self.path, "w", encoding="utf-8")
+            self.fh.write(json.dumps({"t": "header", "v": JOURNAL_VERSION,
+                                      "params": self.params}, sort_keys=True) + "\n")
+            self.sync()
+        except OSError as exc:
+            print(f"warning: journal {self.path} unavailable ({exc}); "
+                  f"continuing without resume", file=sys.stderr)
+            self.fh = None
+
+    def _load_units(self):
+        kept = {}
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                fh.readline()
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue  # torn tail from a kill mid-write: ignore
+                    if (isinstance(rec, dict) and rec.get("t") == "unit"
+                            and isinstance(rec.get("feat"), dict)
+                            and isinstance(rec.get("path"), str)):
+                        kept[rec["path"]] = rec
+        except OSError:
+            return
+        self.kept = kept
+
+    def reuse(self, u):
+        """A recorded fingerprint for this unit, or None (recompute)."""
+        rec = self.kept.get(u["path"])
+        if rec is None:
+            return None
+        try:
+            st = os.stat(u["path"])
+        except OSError:
+            return None
+        if (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino,
+                st.st_dev) != (rec.get("size"), rec.get("mtime_ns"),
+                               rec.get("ctime_ns"), rec.get("ino"), rec.get("dev")):
+            return None
+        return rec["feat"]
+
+    def append(self, pairs):
+        """Record freshly computed (unit, feat) pairs (buffered; call sync)."""
+        if self.fh is None or self.pid != os.getpid():
+            return
+        for u, feat in pairs:
+            if not isinstance(feat, dict):
+                continue
+            try:
+                st = os.stat(u["path"])
+            except OSError:
+                continue  # vanished mid-scan: nothing to resume
+            self.fh.write(json.dumps({"t": "unit", "path": u["path"],
+                                      "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                      "ctime_ns": st.st_ctime_ns, "ino": st.st_ino,
+                                      "dev": st.st_dev, "feat": feat},
+                                     sort_keys=True) + "\n")
+            self.wrote += 1
+
+    def sync(self):
+        """Flush + fsync: everything appended so far survives a kill."""
+        if self.fh is None or self.pid != os.getpid():
+            return
+        try:
+            self.fh.flush()
+            os.fsync(self.fh.fileno())
+        except OSError as exc:
+            print(f"warning: journal {self.path} fsync failed ({exc})",
+                  file=sys.stderr)
+
+    def finish(self, units):
+        """Compacting rewrite on clean completion: header + this run's units."""
+        if self.pid == os.getpid():
+            recs = []
+            for u in units:
+                f = u.get("feat")
+                if not isinstance(f, dict):
+                    continue
+                try:
+                    st = os.stat(u["path"])
+                except OSError:
+                    continue
+                recs.append({"t": "unit", "path": u["path"], "size": st.st_size,
+                             "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns,
+                             "ino": st.st_ino, "dev": st.st_dev, "feat": f})
+            tmp = self.path + ".tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"t": "header", "v": JOURNAL_VERSION,
+                                          "params": self.params}, sort_keys=True) + "\n")
+                    for r in recs:
+                        fh.write(json.dumps(r, sort_keys=True) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self.path)
+            except OSError as exc:
+                print(f"warning: cannot compact {self.path} ({exc})", file=sys.stderr)
+        self.close()
+
+    def close(self):
+        """Flush + fsync + close (also runs on Ctrl+C via the registry)."""
+        try:
+            if self.fh is not None and self.pid == os.getpid():
+                try:
+                    self.fh.flush()
+                    os.fsync(self.fh.fileno())
+                finally:
+                    self.fh.close()
+        except OSError:
+            pass
+        finally:
+            self.fh = None
+            if self in _OPEN_JOURNALS:
+                _OPEN_JOURNALS.remove(self)
+
+
 def _fmt_dur(sec):
     """Compact duration: 0s, 41s, 2m10s, 1h3m. Never negative."""
     sec = max(0, int(sec))
@@ -1798,6 +1969,21 @@ def _now():
 
 def main():
     ml.fix_stdio()
+    try:
+        _main()
+    except KeyboardInterrupt:
+        for j in list(_OPEN_JOURNALS):
+            try:
+                j.close()
+            except Exception:
+                pass
+        print("dedup scan interrupted (Ctrl+C): progress kept in units.jsonl "
+              "(+ the shared cache); rerun the same command to resume.",
+              file=sys.stderr)
+        raise SystemExit(130)
+
+
+def _main():
     a = parse_args(sys.argv[1:])
     out = os.path.abspath(a["out"])
     if any(out == r or out.startswith(r + os.sep) for r in a["roots"]):
@@ -1811,6 +1997,15 @@ def main():
     min_age_s = a["min_age"] * 60
     now = dt.datetime.now().timestamp()
     cache = Cache(a["cache"])
+    # Incremental resume journal (--exact-only computes no fingerprints, so it
+    # neither reads nor replaces a full run's journal).
+    journal = None
+    if not a["exact_only"]:
+        journal = Journal(out, {"exact_only": False, "min_age_min": a["min_age"],
+                                "min_size_bytes": a["min_size"],
+                                "quarantine": a["quarantine"],
+                                "verdict": VERDICT_VERSION, "cache": CACHE_VERSION})
+        journal.begin()
     t_phase = {}
     pstate = {}  # caller-owned throttle memory for ml.progress (X-PROG)
     t0 = _now()
@@ -1978,6 +2173,15 @@ def main():
         print(f"computing perceptual hashes with {a['workers']} workers ...", file=sys.stderr)
         for u in units:
             u["feat"] = cache.get(u, "feat")
+        if journal is not None:
+            # Resume: fingerprints checkpointed by a killed run are reused when
+            # the file is untouched; the rest is recomputed below.
+            for u in units:
+                if u["feat"] is None:
+                    f = journal.reuse(u)
+                    if f is not None:
+                        u["feat"] = f
+                        journal.resumed += 1
         missing = [i for i, u in enumerate(units) if u["feat"] is None]
         _progress("fingerprints", 0, len(units),
                   phase="4/8", t0=t_fp, force=True)
@@ -1994,6 +2198,9 @@ def main():
                         f = _feat_task((units[i]["path"], units[i]["kind"], units[i]["duration"]))
                     units[i]["feat"] = f
                     cache.put(units[i], "feat", f)
+                if journal is not None:
+                    journal.append([(units[i], units[i]["feat"]) for i in blk])
+                    journal.sync()
                 cache.commit()
                 _progress("fingerprints", len(units) - len(missing) + s + len(blk), len(units),
                           phase="4/8", t0=t_fp)
@@ -2378,6 +2585,8 @@ def main():
                         f"{r['risk']:.3f}", r["series"] or ""])
     if a["thumbs"]:
         write_html(out, out_groups, rel)
+    if journal is not None:
+        journal.finish(units)
     t_phase["groups"] = _now() - t0
     if cache.db is not None:
         pruned = cache.prune(a["roots"])
@@ -2387,6 +2596,8 @@ def main():
               f"exiftool {cache.hits('exiftool')} hits {cache.misses('exiftool')} misses, "
               f"pruned {pruned} ({a['cache']})", file=sys.stderr)
         cache.close()
+    j_resumed = journal.resumed if journal is not None else 0
+    j_wrote = journal.wrote if journal is not None else 0
     n_q = sum(1 for g in out_groups for m in g["members"] if not m["keep"])
     freed = sum(m["size"] for g in out_groups for m in g["members"] if not m["keep"])
     lines = [f"scanned: {len(files)} files, {len(units)} media units ({n_img} "
@@ -2412,7 +2623,9 @@ def main():
              f"(tile verifications computed {vstat['img_new']}, video verifications computed "
              f"{vstat['vid_new']}, audio fingerprints decoded {vstat['aud_new']})",
              f"verdict cache: {vstat['img_hit']} image + {vstat['vid_hit']} video hits "
-             f"(reruns resume instead of recomputing)"]
+             f"(reruns resume instead of recomputing)",
+             f"journal: {j_resumed} units resumed from units.jsonl, {j_wrote} recorded "
+             f"(rerun the same command to resume an interrupted scan)"]
     open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print("\n".join(lines))
     print(f"\nplan: {out}/plan.json  report: {out}/report.html, report.csv")
