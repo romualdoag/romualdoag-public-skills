@@ -2147,7 +2147,13 @@ def xresume_tests():
             old(os.path.join(lib, f))
         import contextlib as _ctxlib
         import io as _io
-        ffprobe_bin = os.path.basename(shutil.which("ffprobe") or "ffprobe")
+        # Compare executable stems (.exe-insensitive, case-insensitive): on
+        # Windows shutil.which("ffprobe") resolves to "...\\ffprobe.exe" while
+        # scan.py invokes the bare "ffprobe", so a basename comparison never
+        # matches and the count stays 0 on both runs (windows-latest 0 < 0).
+        def _exe_stem(p):
+            return os.path.splitext(os.path.basename(p))[0].casefold()
+        ffprobe_stem = _exe_stem(shutil.which("ffprobe") or "ffprobe")
 
         def run_scan(out, cache, extra_env=None, extra_args=(), progress="off"):
             """In-process scan (portable: no executable wrapper script, so this
@@ -2159,7 +2165,7 @@ def xresume_tests():
             real_run = sc.run
 
             def counting_run(cmd, **kw):
-                if cmd and os.path.basename(cmd[0]) == ffprobe_bin:
+                if cmd and _exe_stem(cmd[0]) == ffprobe_stem:
                     calls.append(1)
                 return real_run(cmd, **kw)
 
@@ -2263,7 +2269,10 @@ def xresume_tests():
         check(r_res.returncode == 0 and "skipped-done=1" in r_res.stdout,
               "X-RESUME apply: resume skips the finished item and completes: " + r_res.stdout[-300:])
         # twin trees carry different absolute paths: normalize before comparing
-        # (same normalization the C-PROG on/off twin comparison uses)
+        # (same normalization the C-PROG on/off twin comparison uses).
+        # Structured normalization (before json.dumps): on Windows json.dumps
+        # doubles every backslash, so a text replace of the raw plan/lib dir
+        # never matches the serialized form and twin journals always diverge.
         def norm_tree(text, ld, pd):
             return text.replace(pd, "PLANDIR").replace(ld, "LIBDIR")
 
@@ -2273,10 +2282,19 @@ def xresume_tests():
             b = norm_tree(open(os.path.join(libs["b"][1], name), encoding="utf-8").read(),
                           libs["b"][0], libs["b"][1])
             check(a == b, "X-RESUME apply: resumed %s identical to the full run (paths normalized)" % name)
+        def _norm_val(v, ld, pd):
+            if isinstance(v, str):
+                return v.replace(pd, "PLANDIR").replace(ld, "LIBDIR")
+            if isinstance(v, list):
+                return [_norm_val(x, ld, pd) for x in v]
+            if isinstance(v, dict):
+                return {k: _norm_val(x, ld, pd) for k, x in v.items()}
+            return v
+
         def norm_rec(r_, ld, pd):
-            r_ = dict(r_)
+            r_ = _norm_val(dict(r_), ld, pd)
             r_.pop("time", None)
-            return norm_tree(json.dumps(r_, sort_keys=True), ld, pd)
+            return json.dumps(r_, sort_keys=True)
 
         check([norm_rec(r_, libs["a"][0], libs["a"][1]) for r_ in journal(libs["a"][1])] ==
               [norm_rec(r_, libs["b"][0], libs["b"][1]) for r_ in journal(libs["b"][1])],
