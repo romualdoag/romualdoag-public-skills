@@ -8,7 +8,7 @@ Usage:
         [--output replace|beside] [--backup-dir NAME] [--deinterlace keep|bwdif]
         [--ac3 aac|copy] [--sdr-copy] [--drop-data-streams] [--extract-bitmap-subs]
         [--include-excluded] [--exclude-list FILE] [--drop-hdr10plus] [--allow-lossy-from-master]
-        [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City]
+        [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City] [--progress on|off]
 
 ffmpeg/ffprobe: --ffmpeg/--ffprobe, else env MEDIA_CONVERT_FFMPEG / MEDIA_CONVERT_FFPROBE,
 else `ffmpeg`/`ffprobe` on PATH.
@@ -46,6 +46,7 @@ Pass --cache "" to disable it. The decision table lives in convlib.py
 import argparse
 import csv
 import datetime as dt
+import contextlib
 import html
 import json
 import os
@@ -53,11 +54,85 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
+import time
 import unicodedata
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convlib as cl  # noqa: E402
 import medialib as ml  # noqa: E402
+
+# --------------------------------------------------------------------------- stderr progress (C-PROG #127)
+# Counts only, never filenames. stdout and plan.json are contracts: progress only
+# goes to stderr (see --progress), so `plan.json` bytes are identical on/off.
+PROGRESS_EVERY_S = 5.0    # throttled counter lines
+HEARTBEAT_EVERY_S = 60.0  # "still working" while one phase blocks with no item done
+
+
+def _stderr(msg):
+    print(msg, file=sys.stderr, flush=True)
+
+
+class _Progress:
+    """Throttled `label cur/total` counter on stderr. First and last always emit."""
+
+    def __init__(self, enabled, label, total, every_s=PROGRESS_EVERY_S):
+        self.enabled, self.label, self.total = enabled, label, total
+        self.every_s = every_s
+        self.t0 = self.last = time.monotonic()
+
+    def tick(self, cur, extra=""):
+        if not self.enabled or self.total <= 0:
+            return
+        now = time.monotonic()
+        if cur >= self.total:
+            cur = self.total
+        if cur <= 1 or cur >= self.total or now - self.last >= self.every_s:
+            self.last = now
+            line = "[%s] %d/%d" % (self.label, cur, self.total)
+            if extra:
+                line += " " + extra
+            _stderr(line)
+
+
+class _Heartbeat(threading.Thread):
+    """Daemon `still working` line while a phase blocks (joined by _phase)."""
+
+    def __init__(self, msg_fn, every_s=HEARTBEAT_EVERY_S):
+        super().__init__(daemon=True)
+        self._msg_fn, self._every = msg_fn, every_s
+        # NOTE: never name this `_stop`: threading.Thread already has a _stop()
+        # method and join() calls it (TypeError on some Pythons, e.g. 3.12).
+        self._stop_event = threading.Event()
+
+    def run(self):
+        while not self._stop_event.wait(self._every):
+            try:
+                _stderr(self._msg_fn())
+            except Exception:
+                break
+
+    def close(self):
+        self._stop_event.set()
+        self.join(timeout=10)
+
+
+@contextlib.contextmanager
+def _phase(enabled, label, every_s=HEARTBEAT_EVERY_S):
+    """Announce a long silent phase on stderr + heartbeat until it ends."""
+    t0 = time.monotonic()
+    hb = None
+    if enabled:
+        _stderr("[%s] start" % label)
+        hb = _Heartbeat(lambda: "[%s] still working (%ds elapsed)" % (label, int(time.monotonic() - t0)),
+                        every_s)
+        hb.start()
+    try:
+        yield
+    finally:
+        if hb is not None:
+            hb.close()
+            _stderr("[%s] done in %ds" % (label, int(time.monotonic() - t0)))
 
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd"}
 # G2: quarantine/output folders of sibling skills and of a previous convert run.
@@ -133,6 +208,8 @@ def parse_args(argv):
     ap.add_argument("--ffmpeg")
     ap.add_argument("--ffprobe")
     ap.add_argument("--tz", help="reserved for the converter (apply); recorded in the plan")
+    ap.add_argument("--progress", choices=["on", "off"], default="on",
+                    help="stderr progress counters (i/N per phase + heartbeats); 'off' silences stderr, plan.json is identical either way")
     return ap.parse_args(argv)
 
 
@@ -380,9 +457,14 @@ def scan(a):
     for r in roots:
         if not os.path.isdir(r):
             sys.exit("not a directory: %s" % r)
+    prog = getattr(a, "progress", "on") == "on"
 
-    entries = sorted(walk(roots, st["backup_dir"], st["include_excluded"]),
-                     key=lambda e: (e[0], nfc(os.path.relpath(e[3], e[1]))))
+    with _phase(prog, "scan 1/4 walk"):
+        entries = sorted(walk(roots, st["backup_dir"], st["include_excluded"]),
+                         key=lambda e: (e[0], nfc(os.path.relpath(e[3], e[1]))))
+    if prog:
+        n_files = sum(1 for _i, _r, k, _p in entries if k == "file")
+        _stderr("[scan 1/4] walk: %d entries (%d files)" % (len(entries), n_files))
     # G5: files the user listed (e.g. repair-first from media-repair) are recorded
     # as never/N0 items with the reason - no probe, decode or plan touches them.
     exclude_set = set()
@@ -469,8 +551,18 @@ def scan(a):
             unit_wait[p] = r
     need_meta = [p for p in need_meta if p not in unit_wait]
     try:
-        metas = ml.exiftool_json_cached(cache, need_meta, extra=["-a"],
-                                        min_age_s=st["min_age_s"])
+        # Same 500-path chunking as medialib.exiftool_json: same merged dict, but a
+        # throttled i/N line per chunk instead of silence (X03 cache semantics kept:
+        # one cached call per chunk, prune still once per scan at the end).
+        metas = {}
+        mp = _Progress(prog, "scan 2/4 metadata", len(need_meta))
+        if prog and not need_meta:
+            _stderr("[scan 2/4] metadata 0/0")
+        for ci in range(0, len(need_meta), 500):
+            part = ml.exiftool_json_cached(cache, need_meta[ci:ci + 500], extra=["-a"],
+                                           min_age_s=st["min_age_s"])
+            metas.update(part)
+            mp.tick(min(ci + 500, len(need_meta)))
     except RuntimeError as e:
         sys.exit(str(e))
 
@@ -528,89 +620,93 @@ def scan(a):
         return any(motion_cache.get(s) for s in stills)
 
     items = []
-    for i, root, kind, p in entries:
-        rel = nfc(os.path.relpath(p, root))
-        item = {"src": rel, "root": i}
-        if kind == "photoslibrary":
-            d = cl.decide(None, {}, {"photoslibrary": True}, st)
-            item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
-                         "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
-                         "pts_count": None, "sidecars_renamed": []})
+    pp = _Progress(prog, "scan 3/4 probe", len(entries))
+    with _phase(prog, "scan 3/4 probe"):
+        for n, (i, root, kind, p) in enumerate(entries, 1):
+            pp.tick(n)
+            rel = nfc(os.path.relpath(p, root))
+            item = {"src": rel, "root": i}
+            if kind == "photoslibrary":
+                d = cl.decide(None, {}, {"photoslibrary": True}, st)
+                item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
+                             "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
+                             "pts_count": None, "sidecars_renamed": []})
+                items.append(_finish(item, d))
+                continue
+            if ml.is_excluded(p, exclude_set):
+                d = cl.Decision("never", "N0", ml.EXCLUDE_LIST_REASON, None, [], [], [])
+                item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
+                             "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
+                             "pts_count": None, "sidecars_renamed": []})
+                items.append(_finish(item, d))
+                continue
+            ctx, stt = pre[p]
+            meta = metas.get(p, {})
+            bt = getattr(stt, "st_birthtime", None)
+            item.update({"size": stt.st_size, "mtime_ns": stt.st_mtime_ns,
+                         "birthtime_ns": int(bt * 1e9) if bt else None, "sha256": None, "target": None,
+                         "profile": None, "video": {}, "vfr": None, "pts_digest": None, "pts_count": None,
+                         "sidecars_renamed": []})
+            pre_d = cl.decide(None, {}, ctx, st)
+            probe = None
+            if p in unit_wait and pre_d.rule != "N2":
+                # the unit waits as a whole: name the culprit member (X03)
+                pre_d = pre_d._replace(cls="never", rule="N3",
+                                       reason="capture unit waits: " + unit_wait[p])
+            if pre_d.rule in ("N2", "N3"):
+                items.append(_finish(item, pre_d))
+                continue
+            probe = fill_field_order(ffprobe, p, ffprobe_json(ffprobe, p))
+            v = cl.main_video(probe) if probe else None
+            hdr = {}
+            if v is not None and cl.is_hdr(v):
+                sd = first_frame_side_data(ffprobe, p)
+                types = [x.get("side_data_type", "") for x in sd]
+                hdr = {"kind": "HDR10" if v.get("color_transfer") == "smpte2084" else "HLG",
+                       "hdr10plus": any("SMPTE2094-40" in t for t in types),
+                       "mastering_display": next((x for x in sd if x.get("side_data_type") == "Mastering display metadata"), None),
+                       "content_light_level": next((x for x in sd if x.get("side_data_type") == "Content light level metadata"), None)}
+            abs_t = target_for(p, st)
+            subs_out = []
+            if st["extract_bitmap_subs"] and probe:
+                stem = os.path.splitext(os.path.basename(abs_t))[0]
+                subs_out = [dict(g, name=nfc(os.path.relpath(os.path.join(os.path.dirname(abs_t), g["name"]), root)))
+                            for g in cl.bitmap_sidecars(probe, stem)]
+            sub_collision = any(os.path.lexists(os.path.join(root, g["name"])) for g in subs_out)
+            ctx = dict(ctx)
+            ctx.update({"has_still_pair": lambda p=p, m=meta: has_still_pair(p, m),
+                        "motion_still_pair": lambda p=p: motion_still_pair(p),
+                        "motion_marker": lambda p=p, m=meta: motion_marker(p, m),
+                        "decode_stderr": lambda p=p: decode_stderr(ffmpeg, p),
+                        "hdr10plus": bool(hdr.get("hdr10plus")), "target_collision": collides(p) or sub_collision})
+            d = cl.decide(probe, meta, ctx, st)
+            if d.cls in ("remux", "reencode"):
+                item["target"] = nfc(os.path.relpath(abs_t, root))
+                if subs_out:
+                    item["subtitle_sidecars"] = subs_out
+                item["sidecars_renamed"] = sidecar_moves(p, abs_t, st)
+                item["sha256"] = ml.sha256_cached(cache, p, min_age_s=st["min_age_s"])
+                item["video"] = video_summary(probe, hdr)
+                pa = cl.pts_analysis(packet_pts(ffprobe, p))
+                item["vfr"], item["pts_digest"], item["pts_count"] = pa["vfr"], pa["pts_digest"], pa["count"]
+                if d.profile == "hevc" and not versions["libx265"]:
+                    d = d._replace(cls="review", flags=d.flags + ["blocked: libx265 missing in selected ffmpeg"],
+                                   reason=d.reason + " [BLOCKED: libx265 missing]")
+            elif probe:
+                item["video"] = video_summary(probe, hdr)
+            if d.profile:
+                item["profile"] = d.profile
             items.append(_finish(item, d))
-            continue
-        if ml.is_excluded(p, exclude_set):
-            d = cl.Decision("never", "N0", ml.EXCLUDE_LIST_REASON, None, [], [], [])
-            item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
-                         "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
-                         "pts_count": None, "sidecars_renamed": []})
-            items.append(_finish(item, d))
-            continue
-        ctx, stt = pre[p]
-        meta = metas.get(p, {})
-        bt = getattr(stt, "st_birthtime", None)
-        item.update({"size": stt.st_size, "mtime_ns": stt.st_mtime_ns,
-                     "birthtime_ns": int(bt * 1e9) if bt else None, "sha256": None, "target": None,
-                     "profile": None, "video": {}, "vfr": None, "pts_digest": None, "pts_count": None,
-                     "sidecars_renamed": []})
-        pre_d = cl.decide(None, {}, ctx, st)
-        probe = None
-        if p in unit_wait and pre_d.rule != "N2":
-            # the unit waits as a whole: name the culprit member (X03)
-            pre_d = pre_d._replace(cls="never", rule="N3",
-                                   reason="capture unit waits: " + unit_wait[p])
-        if pre_d.rule in ("N2", "N3"):
-            items.append(_finish(item, pre_d))
-            continue
-        probe = fill_field_order(ffprobe, p, ffprobe_json(ffprobe, p))
-        v = cl.main_video(probe) if probe else None
-        hdr = {}
-        if v is not None and cl.is_hdr(v):
-            sd = first_frame_side_data(ffprobe, p)
-            types = [x.get("side_data_type", "") for x in sd]
-            hdr = {"kind": "HDR10" if v.get("color_transfer") == "smpte2084" else "HLG",
-                   "hdr10plus": any("SMPTE2094-40" in t for t in types),
-                   "mastering_display": next((x for x in sd if x.get("side_data_type") == "Mastering display metadata"), None),
-                   "content_light_level": next((x for x in sd if x.get("side_data_type") == "Content light level metadata"), None)}
-        abs_t = target_for(p, st)
-        subs_out = []
-        if st["extract_bitmap_subs"] and probe:
-            stem = os.path.splitext(os.path.basename(abs_t))[0]
-            subs_out = [dict(g, name=nfc(os.path.relpath(os.path.join(os.path.dirname(abs_t), g["name"]), root)))
-                        for g in cl.bitmap_sidecars(probe, stem)]
-        sub_collision = any(os.path.lexists(os.path.join(root, g["name"])) for g in subs_out)
-        ctx = dict(ctx)
-        ctx.update({"has_still_pair": lambda p=p, m=meta: has_still_pair(p, m),
-                    "motion_still_pair": lambda p=p: motion_still_pair(p),
-                    "motion_marker": lambda p=p, m=meta: motion_marker(p, m),
-                    "decode_stderr": lambda p=p: decode_stderr(ffmpeg, p),
-                    "hdr10plus": bool(hdr.get("hdr10plus")), "target_collision": collides(p) or sub_collision})
-        d = cl.decide(probe, meta, ctx, st)
-        if d.cls in ("remux", "reencode"):
-            item["target"] = nfc(os.path.relpath(abs_t, root))
-            if subs_out:
-                item["subtitle_sidecars"] = subs_out
-            item["sidecars_renamed"] = sidecar_moves(p, abs_t, st)
-            item["sha256"] = ml.sha256_cached(cache, p, min_age_s=st["min_age_s"])
-            item["video"] = video_summary(probe, hdr)
-            pa = cl.pts_analysis(packet_pts(ffprobe, p))
-            item["vfr"], item["pts_digest"], item["pts_count"] = pa["vfr"], pa["pts_digest"], pa["count"]
-            if d.profile == "hevc" and not versions["libx265"]:
-                d = d._replace(cls="review", flags=d.flags + ["blocked: libx265 missing in selected ffmpeg"],
-                               reason=d.reason + " [BLOCKED: libx265 missing]")
-        elif probe:
-            item["video"] = video_summary(probe, hdr)
-        if d.profile:
-            item["profile"] = d.profile
-        items.append(_finish(item, d))
 
     for n, it in enumerate(items, 1):
         it["id"] = "%06d" % n
     if cache is not None:
         pruned = cache.prune(roots)
         cache.commit()
-        print("content cache: sha256 %d hits %d misses, exiftool %d hits %d misses, pruned %d (%s)"
-              % (cache.hits("sha256"), cache.misses("sha256"), cache.hits("exiftool"),
-                 cache.misses("exiftool"), pruned, a.cache), file=sys.stderr)
+        if prog:  # stderr is the progress channel: --progress off silences this too
+            print("content cache: sha256 %d hits %d misses, exiftool %d hits %d misses, pruned %d (%s)"
+                  % (cache.hits("sha256"), cache.misses("sha256"), cache.hits("exiftool"),
+                     cache.misses("exiftool"), pruned, a.cache), file=sys.stderr)
         cache.close()
     plan = {"version": PLAN_VERSION,
             "created": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -763,6 +859,8 @@ def main(argv=None):
     a = parse_args(sys.argv[1:] if argv is None else argv)
     plan = scan(a)
     print(write_reports(plan, a.out))
+    if getattr(a, "progress", "on") == "on":
+        _stderr("[scan 4/4] write: plan.json (%d items)" % len(plan["items"]))
     return 0
 
 

@@ -1887,6 +1887,201 @@ def g5_exclude_list():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def cprog_tests():
+    """C-PROG #127: stderr progress (i/N + phase heartbeat + ffmpeg -progress intra-encode).
+
+    Contracts under test: stdout/plan.json/journal are byte-identical with --progress
+    on vs off; the HOOKS['build_cmd'] seam sees no -progress flag; the plan/journal
+    schema gains no progress field.
+    """
+    import contextlib
+    import io
+    import apply as ap
+    import scan as sc
+
+    # --- pure: -progress parsing (simulated ffmpeg output, incl. the N/A startup block)
+    sim = ("frame=0\nfps=0.00\nstream_0_0_q=0.0\nbitrate=N/A\ntotal_size=0\nout_time_us=N/A\n"
+           "out_time_ms=N/A\nout_time=N/A\ndup_frames=0\ndrop_frames=0\nspeed=N/A\nprogress=continue\n"
+           "frame=30\nfps=45.20\nstream_0_0_q=29.0\nbitrate= 192.1kbits/s\ntotal_size=67252\n"
+           "out_time_us=2800000\nout_time_ms=2800000\nout_time=00:00:02.800000\n"
+           "dup_frames=0\ndrop_frames=0\nspeed=45.2x\nprogress=end\n")
+    out_s, frame, speed, end = ap.parse_progress_values(sim)
+    check(abs(out_s - 2.8) < 1e-6 and frame == 30 and abs(speed - 45.2) < 1e-9 and end,
+          "C-PROG parse: simulated -progress block -> (2.8s, 30 frames, 45.2x, end): %s" % ((out_s, frame, speed, end),))
+    got = ap.parse_progress_values("frame=0\nspeed=N/A\nout_time_us=N/A\n")
+    check(got[0] is None and got[1] == 0 and got[2] is None and got[3] is False,
+          "C-PROG parse: N/A startup block -> no time/speed, frame 0 kept, no crash: %s" % (got,))
+    check(ap.parse_progress_values("") == (None, None, None, False) and
+          ap.parse_progress_values("garbage\n=\nframe=x\nspeed=fast\n") == (None, None, None, False),
+          "C-PROG parse: empty/garbage input -> Nones, no crash")
+    check(abs(ap.parse_progress_values("out_time=00:00:02.800000\n")[0] - 2.8) < 1e-6,
+          "C-PROG parse: out_time HH:MM:SS fallback when *_us is missing")
+    check(ap.parse_progress_values("out_time_us=-40000\n")[0] is None,
+          "C-PROG parse: negative out_time (encoder rewind) is not a percent")
+    # out_time_us and out_time_ms are both microseconds despite the ms name (ffmpeg quirk)
+    check(ap.parse_progress_values("out_time_ms=2800000\n")[0] == 2.8,
+          "C-PROG parse: out_time_ms read as microseconds")
+    # --- pure: line formatting + ETA
+    line = ap._encode_line("000001", 12.6, 60.0, 378, 2.0, 6.3)
+    check("12.6/60.0s" in line and "(21%" in line and "ETA ~" in line and "2.0x" in line,
+          "C-PROG line: time-based %% with ETA and speed: %s" % line)
+    check("(100%" in ap._encode_line("000001", 60.0, 60.0, 900, 3.0, 20.0, finished=True),
+          "C-PROG line: finished run always reports 100%")
+    check("starting" in ap._encode_line("000001", None, 60.0, None, None, 0.2),
+          "C-PROG line: known duration but no reading yet is 'starting', not 'no duration'")
+    check("time only" in ap._encode_line("000001", 5.0, None, 10, 2.0, 2.5),
+          "C-PROG line: unknown duration falls back to time/speed, never a fake %%")
+    check(ap._fmt_eta(45) == "~45s" and ap._fmt_eta(125) == "~2m05s" and ap._fmt_eta(3700) == "~1h01m",
+          "C-PROG ETA: s/m/h formatting with ~ (approximate)")
+    # --- pure: heartbeat + phase announce (short intervals, in-process)
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        hb = ap._Heartbeat(lambda: "still working", every_s=0.05)
+        hb.start()
+        import time as _t
+        _t.sleep(0.22)
+        hb.close()
+    check(buf.getvalue().count("still working") >= 2, "C-PROG heartbeat: periodic line while a phase blocks")
+    # threading.Thread has its own _stop() method (join() calls it): an instance
+    # attribute with that name breaks join() on some Pythons (3.12/Windows CI).
+    check("_stop" not in ap._Heartbeat.__dict__ and "_stop" not in sc._Heartbeat.__dict__,
+          "C-PROG heartbeat: no _stop attribute shadowing threading.Thread._stop (broke join() on 3.12/Windows)")
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        with ap._phase(True, "apply 000001 test-phase", every_s=60.0):
+            pass
+    check("[apply 000001 test-phase] start" in buf.getvalue() and "done in" in buf.getvalue(),
+          "C-PROG phase: start/done announcements on stderr")
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        with ap._phase(False, "apply 000001 silent", every_s=0.01):
+            pass
+    check(buf.getvalue() == "", "C-PROG phase: disabled progress emits nothing")
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        sc._Progress(False, "scan 3/4 probe", 10).tick(5)
+        sc._Progress(True, "scan 3/4 probe", 0).tick(0)
+    check(buf.getvalue() == "", "C-PROG scan counter: disabled or empty total emits nothing")
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        sc._Progress(True, "scan 3/4 probe", 4).tick(1)
+        sc._Progress(True, "scan 3/4 probe", 4).tick(4)
+    check("[scan 3/4 probe] 1/4" in buf.getvalue() and "[scan 3/4 probe] 4/4" in buf.getvalue(),
+          "C-PROG scan counter: first and last i/N always emit")
+
+    # --- scan: --progress on vs off (subprocess; stderr + plan.json bytes)
+    # P7: never the real user cache, even when this runs outside the full suite
+    # (which sets XDG_CACHE_HOME itself).
+    own_xdg = "XDG_CACHE_HOME" not in os.environ
+    if own_xdg:
+        os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-cprog-xdg-")
+    tmp = tempfile.mkdtemp(prefix="mconv-cprog-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        make(os.path.join(lib, "keep.mp4"), ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1"],
+             w=320, h=240, r=10, d=1)
+        make(os.path.join(lib, "clip.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+        tag_keys(os.path.join(lib, "clip.mov"))
+        for f in os.listdir(lib):
+            old(os.path.join(lib, f))
+
+        def run_scan(roots, out, *args):
+            if isinstance(roots, str):
+                roots = [roots]
+            return subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py")] + roots +
+                                  ["--out", out] + list(args), capture_output=True, text=True)
+
+        r_on = run_scan(lib, os.path.join(tmp, "plan_on"))
+        r_off = run_scan(lib, os.path.join(tmp, "plan_off"), "--progress", "off")
+        check(r_on.returncode == 0 and r_off.returncode == 0, "C-PROG scan: on and off both exit 0")
+        check(r_on.stdout == r_off.stdout, "C-PROG scan: stdout identical on/off (stdout is a contract)")
+        p_on = json.load(open(os.path.join(tmp, "plan_on", "plan.json")))
+        p_off = json.load(open(os.path.join(tmp, "plan_off", "plan.json")))
+        a = json.dumps({k: v for k, v in p_on.items() if k != "created"}, sort_keys=True)
+        b = json.dumps({k: v for k, v in p_off.items() if k != "created"}, sort_keys=True)
+        check(a == b, "C-PROG scan: plan.json identical on/off (minus created)")
+
+        def no_progress_key(o):
+            if isinstance(o, dict):
+                return all(k != "progress" and no_progress_key(v) for k, v in o.items())
+            if isinstance(o, list):
+                return all(no_progress_key(v) for v in o)
+            return True
+
+        check(no_progress_key(p_on), "C-PROG scan: no progress field leaks into the plan schema")
+        check("[scan 3/4 probe] 1/2" in r_on.stderr and "[scan 3/4 probe] 2/2" in r_on.stderr and
+              "[scan 1/4]" in r_on.stderr and "[scan 4/4]" in r_on.stderr,
+              "C-PROG scan: i/N + phase lines on stderr: " + r_on.stderr[-300:])
+        check(r_off.stderr == "", "C-PROG scan: --progress off silences stderr")
+
+        # --- apply: --progress on vs off on two identical fixture copies
+        def run_apply(plan_dir, *args):
+            return subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), plan_dir] +
+                                  list(args), capture_output=True, text=True)
+
+        def fresh_lib(tag):
+            ld = os.path.join(tmp, "alib-" + tag)
+            shutil.copytree(lib, ld)
+            for f in os.listdir(ld):
+                old(os.path.join(ld, f))
+            pd = os.path.join(tmp, "aplan-" + tag)
+            r = run_scan(ld, pd)
+            if r.returncode != 0:
+                raise RuntimeError("scan failed: " + r.stderr)
+            return ld, pd
+
+        _lib_on, pd_on = fresh_lib("on")
+        _lib_off, pd_off = fresh_lib("off")
+        r_on = run_apply(pd_on, "--apply")
+        r_off = run_apply(pd_off, "--apply", "--progress", "off")
+        check(r_on.returncode == 0 and r_off.returncode == 0,
+              "C-PROG apply: on and off both exit 0: %s %s" % (r_on.returncode, r_off.returncode))
+        # stdout carries absolute source paths (quality summary), so normalize both trees first
+        norm = lambda s: s.replace(pd_on, "PLANDIR").replace(_lib_on, "LIBDIR").replace(
+            pd_off, "PLANDIR").replace(_lib_off, "LIBDIR")
+        check(norm(r_on.stdout) == norm(r_off.stdout), "C-PROG apply: stdout identical on/off (paths normalized)")
+        check("[apply 1/1]" in r_on.stderr and "encode" in r_on.stderr and
+              ("100%" in r_on.stderr or "starting" in r_on.stderr),
+              "C-PROG apply: i/N + intra-encode %% on stderr: " + r_on.stderr[-400:])
+        check(r_off.stderr == "", "C-PROG apply: --progress off silences stderr: " + r_off.stderr[-200:])
+        strip = lambda r: {k: v for k, v in r.items()
+                           if k not in ("time", "src", "target", "backup", "backup_root")}
+        j_on = [strip(r) for r in journal(pd_on)]
+        j_off = [strip(r) for r in journal(pd_off)]
+        check(j_on and j_on == j_off, "C-PROG apply: journal identical on/off (minus time/paths)")
+        check(all("[apply" not in json.dumps(r) for r in j_on),
+              "C-PROG apply: no progress text leaks into the journal")
+        check(os.path.isfile(os.path.join(pd_on, "quality.csv")) and
+              os.path.isfile(os.path.join(pd_on, "mapping.csv")),
+              "C-PROG apply: report CSVs still written with progress on")
+
+        # --- HOOKS['build_cmd'] seam: the hook sees the same cmd as before (no -progress)
+        seen = {}
+
+        def spy(cmd):
+            seen["cmd"] = list(cmd)
+            return cmd
+
+        ap.HOOKS["build_cmd"] = spy
+        try:
+            lib2 = os.path.join(tmp, "lib2")
+            shutil.copytree(lib, lib2)
+            for f in os.listdir(lib2):
+                old(os.path.join(lib2, f))
+            pd2 = os.path.join(tmp, "plan2")
+            if run_scan(lib2, pd2).returncode != 0:
+                raise RuntimeError("scan lib2 failed")
+            rc = ap.main([pd2, "--apply"])
+        finally:
+            ap.HOOKS["build_cmd"] = None
+        check(rc == 0 and "-progress" not in seen.get("cmd", []),
+              "C-PROG seam: HOOKS['build_cmd'] sees no -progress flag (appended after the hook)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if own_xdg:
+            shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
+
+
 if __name__ == "__main__":
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -1901,6 +2096,7 @@ if __name__ == "__main__":
         c06_real()
         c04_pure()
         c04_real()
+        cprog_tests()
         n4b_tests()
         x03_tests()
         g2_excludes()
