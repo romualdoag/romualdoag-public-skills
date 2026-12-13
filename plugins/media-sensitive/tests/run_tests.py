@@ -258,6 +258,66 @@ def progress_tests(work):
           and scmod._fmt_dur(190) == "3m10s" and scmod._fmt_dur(3720) == "1h02m")
 
 
+def jobs_tests(work):
+    """S-PAR (#140): --jobs N parallelises the per-unit loop. stdout, plan.json,
+    report.csv, review.csv, summary.txt, report.html and the thumbnails are
+    byte-identical for N=1 and N=4; verdicts deterministic; progress stays coherent;
+    --jobs 0 is refused. Fails on the previous scan.py (no --jobs flag:
+    argparse exits 2)."""
+    lib = os.path.join(work, "jobs_lib")
+    names = ["j%02d.jpg" % n for n in range(8)]
+    for n in names:
+        img(os.path.join(lib, n))
+    mock = write_json(os.path.join(work, "jobs_mock.json"), {"files": {
+        "j00.jpg": {"det_core": 0.8, "second": 0.7},
+        "j01.jpg": {"det_core": 0.8, "second": 0.1},
+        "j02.jpg": {"det_core": 0.0, "second": 0.9},
+        "j03.jpg": {"det_core": 0.95},
+        "j04.jpg": {"det_core": 0.02, "second": 0.05},
+        "j05.jpg": {"det_core": 0.7, "second": 0.6},
+        "j06.jpg": {"det_core": 0.5, "second": 0.5},
+        "j07.jpg": {"det_core": 0.1, "second": 0.1}}})
+    outs, rcs = {}, {}
+    for n in (1, 4):
+        out = os.path.join(work, "jobs_out%d" % n)
+        r = scan([lib], out, mock, ["--min-age", "0", "--progress", "off", "--jobs", str(n)])
+        outs[n], rcs[n] = out, r
+    check("jobs: --jobs 1 runs", rcs[1].returncode == 0, rcs[1].stderr[-300:])
+    check("jobs: --jobs 4 runs", rcs[4].returncode == 0, rcs[4].stderr[-300:])
+    if rcs[1].returncode != 0 or rcs[4].returncode != 0:
+        return
+    for fn in ("plan.json", "report.csv", "review.csv", "summary.txt", "report.html"):
+        check("jobs: %s byte-identical (N=1 vs N=4)" % fn,
+              open(os.path.join(outs[1], fn), "rb").read()
+              == open(os.path.join(outs[4], fn), "rb").read())
+    t1 = sorted(os.listdir(os.path.join(outs[1], "thumbs")))
+    t4 = sorted(os.listdir(os.path.join(outs[4], "thumbs")))
+    check("jobs: same thumbnails (N=1 vs N=4)", t1 == t4 and t1, str(t1) + " vs " + str(t4))
+    check("jobs: thumbnail bytes identical (N=1 vs N=4)",
+          all(open(os.path.join(outs[1], "thumbs", t), "rb").read()
+              == open(os.path.join(outs[4], "thumbs", t), "rb").read() for t in t1))
+    tiers1 = [(u["id"], u["tier"]) for u in plan_of(outs[1])["units"]]
+    tiers4 = [(u["id"], u["tier"]) for u in plan_of(outs[4])["units"]]
+    check("jobs: verdicts deterministic across N", tiers1 == tiers4 and len(tiers1) == 8, str(tiers1))
+
+    def _norm(s, out):
+        s = os.path.normcase(s)
+        for v in {out, os.path.realpath(out)}:
+            s = s.replace(os.path.normcase(v), "<OUT>")
+        return s
+    check("jobs: stdout identical (N=1 vs N=4)",
+          _norm(rcs[1].stdout, outs[1]) == _norm(rcs[4].stdout, outs[4]),
+          repr(rcs[1].stdout[-200:]) + " vs " + repr(rcs[4].stdout[-200:]))
+    outp = os.path.join(work, "jobs_outp")
+    r = scan([lib], outp, mock, ["--min-age", "0", "--progress", "on", "--jobs", "4"])
+    n_units = len(plan_of(outp)["units"])
+    check("jobs: progress stays coherent with --jobs 4 ([N/N] + ETA)",
+          r.returncode == 0 and ("unidades: [%d/%d]" % (n_units, n_units)) in r.stderr
+          and "ETA ~" in r.stderr, r.stderr[-500:])
+    check("jobs: --jobs 0 is refused",
+          scan([lib], os.path.join(work, "jobs_out0"), mock, ["--jobs", "0"]).returncode != 0)
+
+
 def main():
     work = tempfile.mkdtemp(prefix="ms-tests-")
     os.environ["XDG_CACHE_HOME"] = os.path.join(work, "xdg")  # P7: never the real user cache
@@ -466,6 +526,7 @@ def run(work):
     g5_exclude_list(work)
     g5_unit_holdback(work)
     progress_tests(work)
+    jobs_tests(work)
 
     # ---- fetch_models ------------------------------------------------------------------
     blob = os.path.join(work, "fake.onnx")
