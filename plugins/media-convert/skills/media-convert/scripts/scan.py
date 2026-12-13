@@ -42,11 +42,19 @@ after apply), summary.txt - plus the shared content cache
 exiftool rows, i.e. dates and GPS when the file has them; no media bytes).
 Pass --cache "" to disable it. The decision table lives in convlib.py
 (SPEC section 1, first match wins); every item carries its rule id and a reason.
+
+Resumable (X-RESUME #147): every finished unit is appended (fsync) to
+PLAN_DIR/units.jsonl; re-running the same command reuses journaled units
+whose file stat and settings still match, so interrupt (Ctrl+C exits 130
+with the progress kept) + re-run produces the same plan.json/report.*
+as one uninterrupted run. Changed settings reprocess the affected units.
 """
 import argparse
+import copy
 import csv
 import datetime as dt
 import contextlib
+import hashlib
 import html
 import json
 import os
@@ -161,6 +169,117 @@ def cl_marks_motion(meta):
             return True
     return False
 PLAN_VERSION = 1
+
+# --------------------------------------------------------------------------- incremental journal + resume (X-RESUME #147)
+# Every phase-3 unit (one walk entry) is appended to <out>/units.jsonl with an
+# fsync as soon as it completes; a re-run reuses the journaled item when the
+# file stat and the settings still match, so interrupting the scan and
+# re-running the same command produces the same plan.json/report.* as one
+# uninterrupted run. Rules N0/N2/N3 are never resumed: they are cheap (no
+# probe, decode or hash) and depend on wall-clock time (N3 min-age /
+# placeholders / unit waits), the exclude-list file (N0) or reference folders
+# (N2) - recomputing them keeps resume correct when time passes or flags
+# change between runs. The shared content cache (X03) is untouched by this.
+UNITS_JOURNAL = "units.jsonl"
+JOURNAL_VERSION = 1
+VOLATILE_RULES = frozenset({"N0", "N2", "N3"})
+# Test-only seam: when set to N, the scan raises KeyboardInterrupt after N
+# phase-3 units, simulating a Ctrl+C mid-run (the fail-before resume test).
+FAIL_AFTER_ENV = "MEDIA_CONVERT_SCAN_FAIL_AFTER"
+
+
+def settings_fingerprint(st):
+    """Short hash of every decision-affecting setting (X-RESUME #147)."""
+    snap = {k: v for k, v in st.items() if k != "exclude_list_unmatched"}
+    return hashlib.sha256(json.dumps(snap, sort_keys=True, ensure_ascii=True,
+                                     default=str).encode("utf-8")).hexdigest()[:16]
+
+
+def load_unit_journal(path, roots, fingerprint):
+    """Last matching record per (root, rel, kind): stat + settings must match.
+
+    Records whose roots differ from this run's are ignored (a reused --out for
+    another library starts fresh, with a note). Corrupt lines are skipped.
+    Returns (prev, last_any): prev holds only records whose settings match
+    this run; last_any holds the last record per key regardless of settings,
+    so the driver can tell "changed settings, reprocess" apart from "new".
+    """
+    prev, last_any = {}, {}
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if (not isinstance(rec, dict) or rec.get("v") != JOURNAL_VERSION
+                        or not isinstance(rec.get("item"), dict)):
+                    continue
+                if rec.get("root") not in roots:
+                    continue
+                key = (rec["root"], rec.get("rel"), rec.get("kind"))
+                last_any[key] = rec
+                if rec.get("settings") == fingerprint:
+                    prev[key] = rec
+    except OSError:
+        return {}, {}
+    return prev, last_any
+
+
+def compact_unit_journal(path):
+    """Rewrite the journal keeping only the last record per key (atomic)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = [l for l in fh.read().splitlines() if l.strip()]
+    except OSError:
+        return
+    last = {}
+    for line in lines:
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(rec, dict) and rec.get("root") is not None:
+            last[(rec.get("root"), rec.get("rel"), rec.get("kind"))] = line
+    if len(last) == len(lines):
+        return
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            for _k in sorted(last):
+                fh.write(last[_k] + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.remove(tmp)
+
+
+def append_unit_record(fh, root, rel, kind, size, mtime_ns, fingerprint, item):
+    rec = {"v": JOURNAL_VERSION, "root": root, "rel": rel, "kind": kind,
+           "size": size, "mtime_ns": mtime_ns, "rule": item.get("rule"),
+           "settings": fingerprint, "item": item}
+    fh.write(json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n")
+    fh.flush()
+    os.fsync(fh.fileno())
+
+
+def journal_reusable(rec, kind, size, mtime_ns):
+    """True when the journaled item can be reused as-is (X-RESUME #147)."""
+    return (rec.get("kind") == kind == "file"
+            and rec.get("rule") not in VOLATILE_RULES
+            and rec.get("size") == size and rec.get("mtime_ns") == mtime_ns)
+
+
+def fail_after_limit():
+    try:
+        return max(0, int(os.environ.get(FAIL_AFTER_ENV) or 0))
+    except ValueError:
+        return 0
 
 
 def nfc(s):
@@ -621,84 +740,130 @@ def scan(a):
                 motion_cache[s] = cl_marks_motion(got.get(os.path.abspath(s), {})) or json_marks_motion(s, siblings)
         return any(motion_cache.get(s) for s in stills)
 
+    def probe_one(i, root, kind, p):
+        rel = nfc(os.path.relpath(p, root))
+        item = {"src": rel, "root": i}
+        if kind == "photoslibrary":
+            d = cl.decide(None, {}, {"photoslibrary": True}, st)
+            item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
+                         "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
+                         "pts_count": None, "sidecars_renamed": []})
+            return _finish(item, d)
+        if ml.is_excluded(p, exclude_set):
+            d = cl.Decision("never", "N0", ml.EXCLUDE_LIST_REASON, None, [], [], [])
+            item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
+                         "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
+                         "pts_count": None, "sidecars_renamed": []})
+            return _finish(item, d)
+        ctx, stt = pre[p]
+        meta = metas.get(p, {})
+        bt = getattr(stt, "st_birthtime", None)
+        item.update({"size": stt.st_size, "mtime_ns": stt.st_mtime_ns,
+                     "birthtime_ns": int(bt * 1e9) if bt else None, "sha256": None, "target": None,
+                     "profile": None, "video": {}, "vfr": None, "pts_digest": None, "pts_count": None,
+                     "sidecars_renamed": []})
+        pre_d = cl.decide(None, {}, ctx, st)
+        probe = None
+        if p in unit_wait and pre_d.rule != "N2":
+            # the unit waits as a whole: name the culprit member (X03)
+            pre_d = pre_d._replace(cls="never", rule="N3",
+                                   reason="capture unit waits: " + unit_wait[p])
+        if pre_d.rule in ("N2", "N3"):
+            return _finish(item, pre_d)
+        probe = fill_field_order(ffprobe, p, ffprobe_json(ffprobe, p))
+        v = cl.main_video(probe) if probe else None
+        hdr = {}
+        if v is not None and cl.is_hdr(v):
+            sd = first_frame_side_data(ffprobe, p)
+            types = [x.get("side_data_type", "") for x in sd]
+            hdr = {"kind": "HDR10" if v.get("color_transfer") == "smpte2084" else "HLG",
+                   "hdr10plus": any("SMPTE2094-40" in t for t in types),
+                   "mastering_display": next((x for x in sd if x.get("side_data_type") == "Mastering display metadata"), None),
+                   "content_light_level": next((x for x in sd if x.get("side_data_type") == "Content light level metadata"), None)}
+        abs_t = target_for(p, st)
+        subs_out = []
+        if st["extract_bitmap_subs"] and probe:
+            stem = os.path.splitext(os.path.basename(abs_t))[0]
+            subs_out = [dict(g, name=nfc(os.path.relpath(os.path.join(os.path.dirname(abs_t), g["name"]), root)))
+                        for g in cl.bitmap_sidecars(probe, stem)]
+        sub_collision = any(os.path.lexists(os.path.join(root, g["name"])) for g in subs_out)
+        ctx = dict(ctx)
+        ctx.update({"has_still_pair": lambda p=p, m=meta: has_still_pair(p, m),
+                    "motion_still_pair": lambda p=p: motion_still_pair(p),
+                    "motion_marker": lambda p=p, m=meta: motion_marker(p, m),
+                    "decode_stderr": lambda p=p: decode_stderr(ffmpeg, p),
+                    "hdr10plus": bool(hdr.get("hdr10plus")), "target_collision": collides(p) or sub_collision})
+        d = cl.decide(probe, meta, ctx, st)
+        if d.cls in ("remux", "reencode"):
+            item["target"] = nfc(os.path.relpath(abs_t, root))
+            if subs_out:
+                item["subtitle_sidecars"] = subs_out
+            item["sidecars_renamed"] = sidecar_moves(p, abs_t, st)
+            item["sha256"] = ml.sha256_cached(cache, p, min_age_s=st["min_age_s"])
+            item["video"] = video_summary(probe, hdr)
+            pa = cl.pts_analysis(packet_pts(ffprobe, p))
+            item["vfr"], item["pts_digest"], item["pts_count"] = pa["vfr"], pa["pts_digest"], pa["count"]
+            if d.profile == "hevc" and not versions["libx265"]:
+                d = d._replace(cls="review", flags=d.flags + ["blocked: libx265 missing in selected ffmpeg"],
+                               reason=d.reason + " [BLOCKED: libx265 missing]")
+        elif probe:
+            item["video"] = video_summary(probe, hdr)
+        if d.profile:
+            item["profile"] = d.profile
+        return _finish(item, d)
+
+    # --- phase 3 driver: incremental journal + resume (X-RESUME #147) ---------
+    # Units complete in walk order; each one is appended (fsync) to
+    # units.jsonl before the next starts. A re-run reuses journaled items
+    # whose file stat and settings still match, so interrupt + re-run yields
+    # the same items (same order, same ids) as one uninterrupted run.
+    shash = settings_fingerprint(st)
+    os.makedirs(a.out, exist_ok=True)
+    jpath = os.path.join(os.path.abspath(a.out), UNITS_JOURNAL)
+    compact_unit_journal(jpath)
+    prev, last_any = load_unit_journal(jpath, roots, shash)
+    if prev and prog:
+        _stderr("[scan 3/4] resume: %d journaled unit(s) match this run" % len(prev))
+    elif last_any and prog:
+        _stderr("[scan 3/4] resume: settings changed, %d journaled unit(s) reprocessed" % len(last_any))
+    fail_after = fail_after_limit()
     items = []
-    pp = _Progress(prog, "scan 3/4 probe", len(entries))
-    with _phase(prog, "scan 3/4 probe"):
-        for n, (i, root, kind, p) in enumerate(entries, 1):
-            pp.tick(n)
-            rel = nfc(os.path.relpath(p, root))
-            item = {"src": rel, "root": i}
-            if kind == "photoslibrary":
-                d = cl.decide(None, {}, {"photoslibrary": True}, st)
-                item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
-                             "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
-                             "pts_count": None, "sidecars_renamed": []})
-                items.append(_finish(item, d))
-                continue
-            if ml.is_excluded(p, exclude_set):
-                d = cl.Decision("never", "N0", ml.EXCLUDE_LIST_REASON, None, [], [], [])
-                item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
-                             "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
-                             "pts_count": None, "sidecars_renamed": []})
-                items.append(_finish(item, d))
-                continue
-            ctx, stt = pre[p]
-            meta = metas.get(p, {})
-            bt = getattr(stt, "st_birthtime", None)
-            item.update({"size": stt.st_size, "mtime_ns": stt.st_mtime_ns,
-                         "birthtime_ns": int(bt * 1e9) if bt else None, "sha256": None, "target": None,
-                         "profile": None, "video": {}, "vfr": None, "pts_digest": None, "pts_count": None,
-                         "sidecars_renamed": []})
-            pre_d = cl.decide(None, {}, ctx, st)
-            probe = None
-            if p in unit_wait and pre_d.rule != "N2":
-                # the unit waits as a whole: name the culprit member (X03)
-                pre_d = pre_d._replace(cls="never", rule="N3",
-                                       reason="capture unit waits: " + unit_wait[p])
-            if pre_d.rule in ("N2", "N3"):
-                items.append(_finish(item, pre_d))
-                continue
-            probe = fill_field_order(ffprobe, p, ffprobe_json(ffprobe, p))
-            v = cl.main_video(probe) if probe else None
-            hdr = {}
-            if v is not None and cl.is_hdr(v):
-                sd = first_frame_side_data(ffprobe, p)
-                types = [x.get("side_data_type", "") for x in sd]
-                hdr = {"kind": "HDR10" if v.get("color_transfer") == "smpte2084" else "HLG",
-                       "hdr10plus": any("SMPTE2094-40" in t for t in types),
-                       "mastering_display": next((x for x in sd if x.get("side_data_type") == "Mastering display metadata"), None),
-                       "content_light_level": next((x for x in sd if x.get("side_data_type") == "Content light level metadata"), None)}
-            abs_t = target_for(p, st)
-            subs_out = []
-            if st["extract_bitmap_subs"] and probe:
-                stem = os.path.splitext(os.path.basename(abs_t))[0]
-                subs_out = [dict(g, name=nfc(os.path.relpath(os.path.join(os.path.dirname(abs_t), g["name"]), root)))
-                            for g in cl.bitmap_sidecars(probe, stem)]
-            sub_collision = any(os.path.lexists(os.path.join(root, g["name"])) for g in subs_out)
-            ctx = dict(ctx)
-            ctx.update({"has_still_pair": lambda p=p, m=meta: has_still_pair(p, m),
-                        "motion_still_pair": lambda p=p: motion_still_pair(p),
-                        "motion_marker": lambda p=p, m=meta: motion_marker(p, m),
-                        "decode_stderr": lambda p=p: decode_stderr(ffmpeg, p),
-                        "hdr10plus": bool(hdr.get("hdr10plus")), "target_collision": collides(p) or sub_collision})
-            d = cl.decide(probe, meta, ctx, st)
-            if d.cls in ("remux", "reencode"):
-                item["target"] = nfc(os.path.relpath(abs_t, root))
-                if subs_out:
-                    item["subtitle_sidecars"] = subs_out
-                item["sidecars_renamed"] = sidecar_moves(p, abs_t, st)
-                item["sha256"] = ml.sha256_cached(cache, p, min_age_s=st["min_age_s"])
-                item["video"] = video_summary(probe, hdr)
-                pa = cl.pts_analysis(packet_pts(ffprobe, p))
-                item["vfr"], item["pts_digest"], item["pts_count"] = pa["vfr"], pa["pts_digest"], pa["count"]
-                if d.profile == "hevc" and not versions["libx265"]:
-                    d = d._replace(cls="review", flags=d.flags + ["blocked: libx265 missing in selected ffmpeg"],
-                                   reason=d.reason + " [BLOCKED: libx265 missing]")
-            elif probe:
-                item["video"] = video_summary(probe, hdr)
-            if d.profile:
-                item["profile"] = d.profile
-            items.append(_finish(item, d))
+    reused = restatted = 0
+    jf = open(jpath, "a", encoding="utf-8")
+    try:
+        pp = _Progress(prog, "scan 3/4 probe", len(entries))
+        with _phase(prog, "scan 3/4 probe"):
+            for n, (i, root, kind, p) in enumerate(entries, 1):
+                pp.tick(n)
+                rel = nfc(os.path.relpath(p, root))
+                done_units = len(items)
+                if kind == "file":
+                    size, mtime_ns = pre[p][1].st_size, pre[p][1].st_mtime_ns
+                else:
+                    size, mtime_ns = None, None
+                rec = prev.get((root, rel, kind))
+                if rec is not None and journal_reusable(rec, kind, size, mtime_ns):
+                    items.append(copy.deepcopy(rec["item"]))
+                    reused += 1
+                else:
+                    if rec is not None or (root, rel, kind) in last_any:
+                        restatted += 1
+                    item = probe_one(i, root, kind, p)
+                    items.append(item)
+                    append_unit_record(jf, root, rel, kind, size, mtime_ns, shash, item)
+                if fail_after and done_units + 1 >= fail_after:
+                    raise KeyboardInterrupt("%s=%d reached" % (FAIL_AFTER_ENV, fail_after))
+    except KeyboardInterrupt:
+        if cache is not None:  # keep the shared-cache rows probed so far
+            with contextlib.suppress(Exception):
+                cache.commit()
+                cache.close()
+        raise
+    finally:
+        with contextlib.suppress(OSError):
+            jf.close()
+    if prog and (reused or restatted):
+        _stderr("[scan 3/4] resume: %d reused, %d reprocessed (changed file or settings)" % (reused, restatted))
 
     for n, it in enumerate(items, 1):
         it["id"] = "%06d" % n
@@ -860,7 +1025,12 @@ def write_reports(plan, out, quality_map=None):
 def main(argv=None):
     ml.fix_stdio()
     a = parse_args(sys.argv[1:] if argv is None else argv)
-    plan = scan(a)
+    try:
+        plan = scan(a)
+    except KeyboardInterrupt:
+        _stderr("interrupted: progress kept in %s; re-run the same command to resume" %
+                os.path.join(os.path.abspath(a.out), UNITS_JOURNAL))
+        return 130
     print(write_reports(plan, a.out))
     if getattr(a, "progress", "on") == "on":
         _stderr("[scan 4/4] write: plan.json (%d items)" % len(plan["items"]))

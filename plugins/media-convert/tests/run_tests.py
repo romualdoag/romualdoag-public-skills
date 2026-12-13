@@ -2087,6 +2087,206 @@ def cprog_tests():
             shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
 
 
+def xresume_tests():
+    """X-RESUME #147: scan units.jsonl journal + automatic resume, apply Ctrl+C.
+
+    Fail-before: interrupt + resume == one full run (scan plan.json minus
+    `created` plus report.csv/review.csv/summary.txt/report.html byte-identical;
+    apply mapping.csv/quality.csv/report.html identical and journal.jsonl
+    identical modulo `time`); a counting ffprobe wrapper proves the resume
+    run skips re-probing journaled units; changed settings reprocess;
+    Ctrl+C exits 130 with a resume hint on stderr. Fails on the pre-resume
+    code (no units.jsonl, the FAIL_AFTER seams are ignored, no 130/hint).
+    """
+    import scan as sc
+    # --- pure: fingerprint + reuse rules + corrupt-line tolerance
+    check(sc.settings_fingerprint({"profile": "compat", "exclude_list_unmatched": 0}) ==
+          sc.settings_fingerprint({"profile": "compat", "exclude_list_unmatched": 9}),
+          "X-RESUME pure: fingerprint ignores the computed unmatched count")
+    check(sc.settings_fingerprint({"profile": "compat"}) != sc.settings_fingerprint({"profile": "hevc"}),
+          "X-RESUME pure: fingerprint changes with decision settings")
+    good = {"kind": "file", "rule": "E1", "size": 10, "mtime_ns": 20}
+    check(sc.journal_reusable(good, "file", 10, 20),
+          "X-RESUME pure: intact (stat, settings) unit is reusable")
+    check(not sc.journal_reusable(dict(good, rule="N3"), "file", 10, 20) and
+          not sc.journal_reusable(dict(good, rule="N0"), "file", 10, 20) and
+          not sc.journal_reusable(dict(good, rule="N2"), "file", 10, 20),
+          "X-RESUME pure: volatile N0/N2/N3 units are never resumed (recomputed: time/env-dependent)")
+    check(not sc.journal_reusable(good, "photoslibrary", None, None) and
+          not sc.journal_reusable(dict(good, size=11), "file", 10, 20),
+          "X-RESUME pure: non-file entries and changed files are never resumed")
+    jd = tempfile.mkdtemp(prefix="mconv-xresume-pure-")
+    try:
+        fp = sc.settings_fingerprint({"profile": "compat"})
+        rec = {"v": 1, "root": "/lib", "rel": "a.mp4", "kind": "file", "size": 1,
+               "mtime_ns": 2, "rule": "K1", "settings": fp, "item": {"src": "a.mp4"}}
+        jp = os.path.join(jd, "units.jsonl")
+        with open(jp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\nnot json\n")
+            fh.write(json.dumps(dict(rec, rel="b.mp4", settings="stale")) + "\n")
+            fh.write(json.dumps(dict(rec, rel="c.mp4", root="/other")) + "\n")
+        prev, _ = sc.load_unit_journal(jp, ["/lib"], fp)
+        check(list(prev) == [("/lib", "a.mp4", "file")],
+              "X-RESUME pure: loader keeps the matching record, skips corrupt/stale/foreign lines")
+    finally:
+        shutil.rmtree(jd, ignore_errors=True)
+
+    # P7: never the real user cache, even when this runs outside the full suite
+    own_xdg = "XDG_CACHE_HOME" not in os.environ
+    if own_xdg:
+        os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-xresume-xdg-")
+    tmp = tempfile.mkdtemp(prefix="mconv-xresume-")
+    try:
+        # --- scan: interrupt + resume == full run (subprocess, real tools)
+        lib = os.path.join(tmp, "lib")
+        make(os.path.join(lib, "keep.mp4"), ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1"],
+             w=320, h=240, r=10, d=1)
+        make(os.path.join(lib, "clip1.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+        make(os.path.join(lib, "clip2.avi"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+        for f in os.listdir(lib):
+            old(os.path.join(lib, f))
+        import contextlib as _ctxlib
+        import io as _io
+        ffprobe_bin = os.path.basename(shutil.which("ffprobe") or "ffprobe")
+
+        def run_scan(out, cache, extra_env=None, extra_args=(), progress="off"):
+            """In-process scan (portable: no executable wrapper script, so this
+            also runs on Windows CI). Returns (rc, ffprobe_calls, stderr)."""
+            old_env = {k: os.environ.get(k) for k in (extra_env or {})}
+            for k, v in (extra_env or {}).items():
+                os.environ[k] = v
+            calls = []
+            real_run = sc.run
+
+            def counting_run(cmd, **kw):
+                if cmd and os.path.basename(cmd[0]) == ffprobe_bin:
+                    calls.append(1)
+                return real_run(cmd, **kw)
+
+            sc.run = counting_run
+            try:
+                out_buf, err_buf = _io.StringIO(), _io.StringIO()
+                with _ctxlib.redirect_stdout(out_buf), _ctxlib.redirect_stderr(err_buf):
+                    rc = sc.main([lib, "--out", out, "--cache", cache,
+                                  "--progress", progress] + list(extra_args))
+                return rc, len(calls), err_buf.getvalue()
+            finally:
+                sc.run = real_run
+                for k, v in old_env.items():
+                    if v is None:
+                        os.environ.pop(k, None)
+                    else:
+                        os.environ[k] = v
+
+        def plan_nocreated(out):
+            with open(os.path.join(out, "plan.json"), encoding="utf-8") as fh:
+                p = json.load(fh)
+            p.pop("created", None)
+            return json.dumps(p, sort_keys=True)
+
+        rc, full_calls, err = run_scan(os.path.join(tmp, "full"), os.path.join(tmp, "c-full.sqlite3"))
+        check(rc == 0, "X-RESUME scan: full run exits 0: " + err[-300:])
+        full_plan = plan_nocreated(os.path.join(tmp, "full"))
+
+        rc, int_calls, err = run_scan(os.path.join(tmp, "part"), os.path.join(tmp, "c-part.sqlite3"),
+                                     {"MEDIA_CONVERT_SCAN_FAIL_AFTER": "1"})
+        check(rc == 130 and "resume" in err,
+              "X-RESUME scan: Ctrl+C exits 130 with a resume hint (fails on old code: rc %s)" % rc)
+        uj = os.path.join(tmp, "part", "units.jsonl")
+        nunits = sum(1 for l in open(uj, encoding="utf-8") if l.strip()) if os.path.isfile(uj) else -1
+        check(nunits == 1 and not os.path.exists(os.path.join(tmp, "part", "plan.json")),
+              "X-RESUME scan: interrupt keeps 1 journaled unit and writes no partial plan (fails on old code: %s)" % nunits)
+        check(int_calls < full_calls,
+              "X-RESUME scan: the interrupted run probed less than the full run (%d < %d)" % (int_calls, full_calls))
+
+        rc, resumed_calls, err = run_scan(os.path.join(tmp, "part"), os.path.join(tmp, "c-part.sqlite3"),
+                                         progress="on")
+        check(rc == 0, "X-RESUME scan: resume completes: " + err[-300:])
+        check(1 < resumed_calls < full_calls,
+              "X-RESUME scan: resume skips re-probing journaled units (%d < %d ffprobe calls)" % (resumed_calls, full_calls))
+        check("reused" in err, "X-RESUME scan: resume reports the reuse count on stderr")
+        # --progress off silences even the resume notes (stderr contract); the plan is the same
+        rc_off, _, err_off = run_scan(os.path.join(tmp, "part"), os.path.join(tmp, "c-part.sqlite3"))
+        check(rc_off == 0 and err_off == "",
+              "X-RESUME scan: --progress off silences stderr on resume too: " + err_off[-200:])
+        check(plan_nocreated(os.path.join(tmp, "part")) == full_plan,
+              "X-RESUME scan: resumed plan.json == full run (minus created)")
+        for name in ("report.csv", "review.csv", "summary.txt", "report.html"):
+            a = open(os.path.join(tmp, "full", name), "rb").read()
+            b = open(os.path.join(tmp, "part", name), "rb").read()
+            check(a == b, "X-RESUME scan: resumed %s byte-identical to the full run" % name)
+
+        # changed settings reprocess the affected units (same probing work as full)
+        rc, stale_calls, err = run_scan(os.path.join(tmp, "part"), os.path.join(tmp, "c-part.sqlite3"),
+                                        extra_args=("--crf", "30"), progress="on")
+        check(rc == 0 and "reprocessed" in err,
+              "X-RESUME scan: changed settings reprocess with a note: " + err[-200:])
+        check(stale_calls == full_calls,
+              "X-RESUME scan: changed settings re-probe every unit")
+
+        # a reused --out for another library starts fresh (roots gate)
+        lib2 = os.path.join(tmp, "lib2")
+        make(os.path.join(lib2, "other.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+        old(os.path.join(lib2, "other.mov"))
+        r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib2,
+                            "--out", os.path.join(tmp, "part"), "--cache", os.path.join(tmp, "c-part.sqlite3"),
+                            "--progress", "off"], capture_output=True, text=True)
+        check(r.returncode == 0 and "reused" not in r.stderr and
+              len(json.load(open(os.path.join(tmp, "part", "plan.json"), encoding="utf-8"))["items"]) == 1,
+              "X-RESUME scan: foreign roots ignore the journal and plan the new library")
+
+        # --- apply: Ctrl+C + resume == full run (twin fixtures, replace mode)
+        libs = {}
+        for tag in ("a", "b"):
+            ld = os.path.join(tmp, "alib-" + tag)
+            make(os.path.join(ld, "c1.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+            make(os.path.join(ld, "c2.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+            tag_keys(os.path.join(ld, "c1.mov"))
+            tag_keys(os.path.join(ld, "c2.mov"))
+            for f in os.listdir(ld):
+                old(os.path.join(ld, f))
+            pd = os.path.join(tmp, "aplan-" + tag)
+            scan([ld], pd)
+            libs[tag] = (ld, pd)
+        r_full = run_apply(libs["a"][1], "--apply")
+        check(r_full.returncode == 0, "X-RESUME apply: full twin run exits 0: " + r_full.stderr[-300:])
+        os.environ["MEDIA_CONVERT_APPLY_FAIL_AFTER"] = "1"
+        try:
+            r_int = run_apply(libs["b"][1], "--apply")
+        finally:
+            del os.environ["MEDIA_CONVERT_APPLY_FAIL_AFTER"]
+        check(r_int.returncode == 130 and "resume" in r_int.stderr,
+              "X-RESUME apply: Ctrl+C exits 130 with a resume hint (fails on old code: rc %s)" % r_int.returncode)
+        check(sum(1 for j in journal(libs["b"][1]) if j.get("status") == "done") == 1,
+              "X-RESUME apply: interrupt keeps the 1 finished item journaled")
+        r_res = run_apply(libs["b"][1], "--apply")
+        check(r_res.returncode == 0 and "skipped-done=1" in r_res.stdout,
+              "X-RESUME apply: resume skips the finished item and completes: " + r_res.stdout[-300:])
+        # twin trees carry different absolute paths: normalize before comparing
+        # (same normalization the C-PROG on/off twin comparison uses)
+        def norm_tree(text, ld, pd):
+            return text.replace(pd, "PLANDIR").replace(ld, "LIBDIR")
+
+        for name in ("mapping.csv", "quality.csv", "report.html"):
+            a = norm_tree(open(os.path.join(libs["a"][1], name), encoding="utf-8").read(),
+                          libs["a"][0], libs["a"][1])
+            b = norm_tree(open(os.path.join(libs["b"][1], name), encoding="utf-8").read(),
+                          libs["b"][0], libs["b"][1])
+            check(a == b, "X-RESUME apply: resumed %s identical to the full run (paths normalized)" % name)
+        def norm_rec(r_, ld, pd):
+            r_ = dict(r_)
+            r_.pop("time", None)
+            return norm_tree(json.dumps(r_, sort_keys=True), ld, pd)
+
+        check([norm_rec(r_, libs["a"][0], libs["a"][1]) for r_ in journal(libs["a"][1])] ==
+              [norm_rec(r_, libs["b"][0], libs["b"][1]) for r_ in journal(libs["b"][1])],
+              "X-RESUME apply: resumed journal == full run journal (modulo time/paths)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if own_xdg:
+            shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
+
+
 if __name__ == "__main__":
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -2102,6 +2302,7 @@ if __name__ == "__main__":
         c04_pure()
         c04_real()
         cprog_tests()
+        xresume_tests()
         n4b_tests()
         x03_tests()
         g2_excludes()

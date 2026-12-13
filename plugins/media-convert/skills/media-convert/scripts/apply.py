@@ -15,7 +15,8 @@ copied and verified packet by packet) -> macOS AVFoundation playability gate (sk
 Linux or without swift) -> size guard -> commit. ANY failed check removes the temp file, leaves the
 original untouched and journals `rejected`. In replace mode the original is MOVED to
 BACKUP/<same relative tree> (never deleted). Journal: PLAN_DIR/journal.jsonl, mapping.csv.
-Exit codes: 0 ok, 1 some items rejected/refused/failed, 2 usage error or stale tool versions.
+Exit codes: 0 ok, 1 some items rejected/refused/failed, 2 usage error or stale tool versions,
+130 interrupted (Ctrl+C: progress kept in journal.jsonl, re-run with --apply to resume).
 Quality (C04, quality.py): full-length SSIM/PSNR (+VMAF with libvmaf) for re-encodes, decoded stream hashes for
 remuxes; below threshold = applied with a WARN (D4), never silent. --quality-sample N limits it to N 10 s segments.
 Results: journal `metrics`, PLAN_DIR/quality.csv, PLAN_DIR/metrics/<id>.frames.csv.gz, the refreshed
@@ -44,6 +45,17 @@ import scan as sc  # noqa: E402
 
 GIB = 1 << 30
 QT_FAMILY = {"MP4", "MOV", "M4V", "3GP", "3G2"}
+# Test-only seam (X-RESUME #147): when MEDIA_CONVERT_APPLY_FAIL_AFTER=N, the
+# run raises KeyboardInterrupt after N journaled items, simulating a Ctrl+C
+# mid-run (the fail-before resume test).
+APPLY_FAIL_AFTER_ENV = "MEDIA_CONVERT_APPLY_FAIL_AFTER"
+
+
+def apply_fail_after():
+    try:
+        return max(0, int(os.environ.get(APPLY_FAIL_AFTER_ENV) or 0))
+    except ValueError:
+        return 0
 # Test seam (tests set these in-process; never set by the CLI). after_restore(tmp_path) may damage
 # the temp file to prove the gates block it; apple_playable(tmp_path) replaces the AVFoundation call.
 # build_cmd(cmd) -> cmd lets a test degrade the encode (e.g. CRF 51); libvmaf (True/False) forces VMAF detection.
@@ -1076,35 +1088,43 @@ def main(argv=None):
     todo = [i for i in plan["items"] if i["class"] in ("remux", "reencode") and (not only or i["id"] in only)]
     log("%s: %d candidate item(s)" % ("DRY-RUN (nothing is written; use --apply)" if dry else "APPLY", len(todo)))
     counts, done_n, shown_n = {}, 0, 0
-    for item in todo:
-        if a.limit is not None and done_n >= a.limit:
-            break
-        s = state.get(item["id"])
-        if s == "done":
-            counts["skipped-done"] = counts.get("skipped-done", 0) + 1
-            continue
-        if s == "committing":
-            log("[%s] REFUSED: an earlier run was interrupted while committing; inspect %s and the backup folder" % (
-                item["id"], item["src"]))
-            counts["refused"] = counts.get("refused", 0) + 1
-            continue
-        shown_n += 1
-        t0 = time.monotonic()
-        if prog_on:
-            elog("[apply %d/%d] [%s] start %s %s" % (shown_n, len(todo), item["id"], item["class"], item["rule"]))
-        log("[%s] %s %s (%s)" % (item["id"], item["class"], item["src"], item["rule"]))
-        try:
-            rec = process(ctx, item)
-        except Exception as e:  # never leave a half state silent: journal and go on
-            rec = {"op": "convert", "id": item["id"], "src": item["src"], "status": "failed", "failures": [repr(e)]}
-        counts[rec["status"]] = counts.get(rec["status"], 0) + 1
-        done_n += 1
-        if prog_on:
-            elog("[apply %d/%d] [%s] finished (%s, %ds)" % (shown_n, len(todo), item["id"], rec["status"],
-                                                            int(time.monotonic() - t0)))
-        if rec["status"] != "dry-run":
-            io_.append_journal(plan_dir, rec)
-            log("    -> %s%s" % (rec["status"], ": " + "; ".join(rec.get("failures", [rec.get("reason", "")])) if rec["status"] != "done" else ""))
+    fail_after = apply_fail_after()
+    try:
+        for item in todo:
+            if a.limit is not None and done_n >= a.limit:
+                break
+            s = state.get(item["id"])
+            if s == "done":
+                counts["skipped-done"] = counts.get("skipped-done", 0) + 1
+                continue
+            if s == "committing":
+                log("[%s] REFUSED: an earlier run was interrupted while committing; inspect %s and the backup folder" % (
+                    item["id"], item["src"]))
+                counts["refused"] = counts.get("refused", 0) + 1
+                continue
+            shown_n += 1
+            t0 = time.monotonic()
+            if prog_on:
+                elog("[apply %d/%d] [%s] start %s %s" % (shown_n, len(todo), item["id"], item["class"], item["rule"]))
+            log("[%s] %s %s (%s)" % (item["id"], item["class"], item["src"], item["rule"]))
+            try:
+                rec = process(ctx, item)
+            except Exception as e:  # never leave a half state silent: journal and go on
+                rec = {"op": "convert", "id": item["id"], "src": item["src"], "status": "failed", "failures": [repr(e)]}
+            counts[rec["status"]] = counts.get(rec["status"], 0) + 1
+            done_n += 1
+            if prog_on:
+                elog("[apply %d/%d] [%s] finished (%s, %ds)" % (shown_n, len(todo), item["id"], rec["status"],
+                                                                int(time.monotonic() - t0)))
+            if rec["status"] != "dry-run":
+                io_.append_journal(plan_dir, rec)
+                log("    -> %s%s" % (rec["status"], ": " + "; ".join(rec.get("failures", [rec.get("reason", "")])) if rec["status"] != "done" else ""))
+                if fail_after and done_n >= fail_after:
+                    raise KeyboardInterrupt("%s=%d reached" % (APPLY_FAIL_AFTER_ENV, fail_after))
+    except KeyboardInterrupt:
+        elog("interrupted: progress kept in %s; re-run with --apply to resume (finished items are skipped)" %
+             os.path.join(plan_dir, io_.JOURNAL))
+        return 130
     if not dry:
         io_.write_mapping(plan_dir)
         io_.write_quality_csv(plan_dir)
