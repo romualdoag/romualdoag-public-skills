@@ -38,12 +38,20 @@ import socket
 import subprocess
 import sys
 import tarfile
+import threading
 import time
 import zipfile
 
 TOOL = "media-consolidate"
 VERSION = "0.1.0"
 SCHEMA = 1
+# vendored shared helpers (tools/sync_shared.py keeps the copy identical to
+# shared/medialib.py); guarded so a missing copy degrades to no progress lines
+try:
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import medialib as ml
+except ImportError:  # pragma: no cover
+    ml = None
 # Explicit bash path: a bare "bash" lets Windows resolve System32\bash.exe
 # (the WSL launcher) before PATH, running the sibling doctors under the wrong shell.
 BASH = shutil.which("bash") or "bash"
@@ -472,17 +480,74 @@ def maybe_crash():
         os._exit(137)  # noqa: PGH - simulated SIGKILL, no cleanup by design
 
 
+def _collect_pipe(pipe, sink):
+    """Drain a child pipe into a list (runs on its own thread)."""
+    try:
+        sink.append(pipe.read())
+    finally:
+        pipe.close()
+
+
+def _pump_sibling_stderr(pipe, stage, sink, echo=True):
+    """Forward each child stderr line to our own stderr, prefixed by stage.
+
+    Only progress/diagnostics travel here: stdout stays captured (tokens and
+    dry-run text live there and must never be echoed or silenced). Real paths
+    stay out of the shared-helper progress lines by convention (SPEC 7.6); the
+    log below keeps only the one-line summary (+ a stderr tail on failure).
+    With echo=False (--quiet) lines are only collected, never printed; the
+    failure path still reports the tail.
+    """
+    try:
+        for line in iter(pipe.readline, ""):
+            if not line.endswith("\n"):
+                line += "\n"
+            if echo:
+                sys.stderr.write("[%s] %s" % (stage, line))
+                sys.stderr.flush()
+            sink.append(line)
+    finally:
+        pipe.close()
+
+
 def run_sibling(state, stage, argv, log_note=""):
-    """Run one sibling argv (list, never shell); journal it; return CompletedProcess."""
+    """Run one sibling argv (list, never shell); journal it; return CompletedProcess.
+
+    stdout is captured (exit codes, tokens and dry-run text are parsed from
+    it); stderr streams to our own stderr in real time, one `[stage]`-prefixed
+    line at a time, so long scans/applys show progress instead of going
+    silent. `consolidate.log` keeps only the one-line summary per run.
+    Under MEDIA_QUIET (--quiet) nothing is echoed live, but stderr is still
+    collected: the failure path keeps reporting the tail.
+    """
     maybe_crash()
     state_dir = state["_state_dir"]
     logf = os.path.join(state_dir, "log", "consolidate.log")
     os.makedirs(os.path.dirname(logf), exist_ok=True)
+    echo = not os.environ.get("MEDIA_QUIET")
     start = time.time()
     try:
-        proc = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                              universal_newlines=True, timeout=86400)
-        rc = proc.returncode
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                universal_newlines=True, bufsize=1)
+        out_sink, err_sink = [], []
+        to = threading.Thread(target=_collect_pipe, args=(proc.stdout, out_sink))
+        te = threading.Thread(target=_pump_sibling_stderr,
+                              args=(proc.stderr, stage, err_sink, echo))
+        to.daemon = te.daemon = True
+        to.start()
+        te.start()
+        try:
+            rc = proc.wait(timeout=86400)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+            raise
+        to.join(timeout=60)
+        te.join(timeout=60)
+        out = out_sink[0] if out_sink else ""
+        proc = subprocess.CompletedProcess(argv, rc, out, "".join(err_sink))
     except subprocess.SubprocessError as exc:
         rc = 1
         proc = subprocess.CompletedProcess(argv, 1, "", str(exc))
@@ -863,9 +928,13 @@ def do_apply_intake(state):
                 except OSError:
                     pass
     counts = {"copied": 0, "reused": 0}
+    total_items = len(plan["items"])
+    pstate = {}  # caller-owned throttle memory for ml.progress
     with open(manifest, "a", encoding="utf-8") as mf:
-        for item in plan["items"]:
+        for n, item in enumerate(plan["items"], 1):
             maybe_crash()
+            if ml is not None:
+                ml.progress("media-consolidate: intake", n, total_items, state=pstate)
             dst = os.path.join(work, item["rel"])
             old = done.get(item["rel"])
             if old and old.get("size") == item["size"] and os.path.isfile(dst) \
@@ -935,8 +1004,13 @@ def do_scan_repair(state):
                     except (ValueError, KeyError):
                         continue
     counts, rows = {}, []
+    files = media_files(roots)
+    n_files = len(files)
+    pstate = {}  # caller-owned throttle memory for ml.progress
     with open(out_path, "w", encoding="utf-8") as out:
-        for path in media_files(roots):
+        for n, path in enumerate(files, 1):
+            if ml is not None:
+                ml.progress("media-consolidate: repair", n, n_files, state=pstate)
             try:
                 st = os.stat(path)
             except OSError:
@@ -1668,6 +1742,7 @@ def cmd_skip(args):
 
 def cmd_rescan(args):
     state_dir = os.path.abspath(args.state)
+    apply_quiet(args)
     state = load_state(state_dir)
     state["_state_dir"] = state_dir
     info = acquire_lock(state_dir)
@@ -1696,10 +1771,23 @@ def cmd_rescan(args):
         release_lock(state_dir, info)
 
 
+def apply_quiet(args):
+    """`--quiet`: silence our own + every child's stderr progress via the env.
+
+    The env is inherited by every sibling subprocess, so helper-based progress
+    lines vanish without touching any sibling argv (no sibling parses --quiet
+    yet; when they do, argv forwarding can be added). stdout (tokens, dry-run
+    text, plans) is never affected.
+    """
+    if getattr(args, "quiet", False):
+        os.environ["MEDIA_QUIET"] = "1"
+
+
 # ----------------------------------------------------------------- scan / dry-run / apply dispatch
 
 def cmd_scan(args):
     state_dir = os.path.abspath(args.state)
+    apply_quiet(args)
     state = load_state(state_dir)
     state["_state_dir"] = state_dir
     info = acquire_lock(state_dir)
@@ -1736,6 +1824,7 @@ def cmd_scan(args):
 
 def cmd_dryrun(args):
     state_dir = os.path.abspath(args.state)
+    apply_quiet(args)
     state = load_state(state_dir)
     state["_state_dir"] = state_dir
     info = acquire_lock(state_dir)
@@ -1766,6 +1855,7 @@ def cmd_dryrun(args):
 
 def cmd_apply(args):
     state_dir = os.path.abspath(args.state)
+    apply_quiet(args)
     state = load_state(state_dir)
     state["_state_dir"] = state_dir
     info = acquire_lock(state_dir)
@@ -1936,6 +2026,7 @@ def undo_targets(state, to_stage):
 
 def cmd_undo(args):
     state_dir = os.path.abspath(args.state)
+    apply_quiet(args)
     state = load_state(state_dir)
     state["_state_dir"] = state_dir
     if args.to not in STAGES:
@@ -2034,11 +2125,17 @@ def build_parser():
         p = sub.add_parser(name)
         p.add_argument("--state", required=True)
         p.add_argument("stage")
+        p.add_argument("--quiet", action="store_true",
+                       help="silence stderr progress (children inherit MEDIA_QUIET); "
+                            "stdout tokens/dry-run text are unaffected")
 
     p = sub.add_parser("apply")
     p.add_argument("--state", required=True)
     p.add_argument("stage")
     p.add_argument("--confirm")
+    p.add_argument("--quiet", action="store_true",
+                   help="silence stderr progress (children inherit MEDIA_QUIET); "
+                        "stdout tokens/dry-run text are unaffected")
 
     p = sub.add_parser("skip")
     p.add_argument("--state", required=True)
@@ -2050,6 +2147,9 @@ def build_parser():
     p.add_argument("--to", required=True)
     p.add_argument("--dry-run", action="store_true")
     p.add_argument("--confirm")
+    p.add_argument("--quiet", action="store_true",
+                   help="silence stderr progress (children inherit MEDIA_QUIET); "
+                        "stdout tokens/dry-run text are unaffected")
 
     p = sub.add_parser("report")
     p.add_argument("--state", required=True)
@@ -2076,8 +2176,13 @@ def main(argv=None):
             return EXIT_USAGE
         stage, opts = rest[1], rest[2:]
         opts = [o for o in opts if o != "--"]  # allow an explicit `--` separator
+        # --quiet is ours (never forwarded: no sibling parses it yet; the child
+        # env below silences every helper-based progress line instead)
+        quiet = "--quiet" in opts
+        opts = [o for o in opts if o != "--quiet"]
         args = ap.parse_args([cmd, "--state", state_dir, stage])
         args.opts = opts
+        args.quiet = quiet
     else:
         args = ap.parse_args(raw)
         if getattr(args, "cmd", None) in ("scan", "dry-run", "rescan"):

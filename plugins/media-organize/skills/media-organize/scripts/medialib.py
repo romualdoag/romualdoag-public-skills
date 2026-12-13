@@ -2408,3 +2408,41 @@ def find_unmatched_excludes(path, scanned_paths):
     base = os.path.dirname(os.path.abspath(path))
     return [line for line in _split_exclude_rows(path)
             if not (_expand_exclude_entry(line, base) & scanned_keys)]
+
+
+# ------------------------------------------------------------------ progress
+QUIET_ENV = "MEDIA_QUIET"
+
+
+def progress(msg, done, total=None, every=5.0, state=None):
+    """One stderr progress line, throttled: `<skill>: <phase>: <done>[/<total>]`.
+
+    `msg` already carries the skill + phase (English technical, NEVER a
+    filename - SPEC 7.6 privacy: stderr may be watched, stdout/plan.json must
+    stay byte-identical with or without progress). `total=None` means the total
+    is unknown yet (streaming phase): print at most every `every` seconds; the
+    caller prints the exact final line with total=done at the end. A known
+    total reaching 100 % (`done >= total`) always prints, even inside the
+    throttle window, and flushes.
+
+    `state` is a dict owned by the CALLER (e.g. a local `{}` per loop) mapping
+    msg -> last-print monotonic time; pass a fresh dict per test. `None` means
+    one-shot: print unconditionally. There is deliberately no mutable default
+    argument: throttle memory must never leak between callers.
+
+    `MEDIA_QUIET` set (any value) silences progress. Quiet never touches
+    stdout: tokens, dry-run text and plans are unaffected.
+    """
+    if os.environ.get(QUIET_ENV):
+        return
+    if total is not None and done >= total:
+        pass  # final line always prints
+    elif state is None:
+        pass  # one-shot line
+    else:
+        now = time.monotonic()
+        if now - state.get(msg, 0.0) < every:
+            return
+        state[msg] = now
+    sys.stderr.write("%s: %s%s\n" % (msg, done, ("/%s" % total) if total is not None else ""))
+    sys.stderr.flush()

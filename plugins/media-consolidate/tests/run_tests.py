@@ -744,6 +744,90 @@ def test_stub_dedup_wiring(base):
     check(p.returncode == 0, "stub dedup undone (rc=%d)" % p.returncode)
 
 
+def _t16_stub(base, tag):
+    """Stub skills dir whose dedup scan.py streams helper-style progress lines."""
+    sk = os.path.join(base, "t16-%s-skills" % tag, "stub-skills")
+    scripts = os.path.join(sk, "media-dedup", "scripts")
+    os.makedirs(scripts, exist_ok=True)
+    with open(os.path.join(sk, "media-dedup", "SKILL.md"), "w", encoding="utf-8") as fh:
+        fh.write("---\nname: media-dedup\ndescription: stub sibling for media-consolidate tests\n"
+                 "metadata:\n  version: \"0.1.0\"\n---\n")
+    with open(os.path.join(scripts, "scan.py"), "w", encoding="utf-8") as fh:
+        fh.write("#!/usr/bin/env python3\nimport json,os,sys,time\n"
+                 "a=sys.argv\nout=a[a.index('--out')+1]\n"
+                 "os.makedirs(out,exist_ok=True)\n"
+                 "n=int(os.environ.get('T16_LINES', '5'))\n"
+                 "sys.stderr.write('media-dedup: setup: scanning\\n')\n"
+                 "sys.stderr.flush()\n"
+                 "time.sleep(0.01)\n"
+                 "for i in range(1,n+1):\n"
+                 "    sys.stderr.write('media-dedup: buckets: %d/%d\\n' % (i,n))\n"
+                 "    sys.stderr.flush()\n"
+                 "    time.sleep(0.01)\n"
+                 "json.dump({'schema':2,'tool':'media-dedup','manifest':[],'groups':[],\n"
+                 "           'version':'0.1.0'},open(os.path.join(out,'plan.json'),'w'))\n"
+                 "open(os.path.join(out,'summary.txt'),'w').write('stub\\n')\n")
+    with open(os.path.join(scripts, "apply.py"), "w", encoding="utf-8") as fh:
+        fh.write("#!/usr/bin/env python3\nimport json,os,sys\n"
+                 "plan=sys.argv[1]\n"
+                 "d=os.path.dirname(plan)\n"
+                 "sys.stderr.write('media-dedup: apply: 1/1\\n')\n"
+                 "open(os.path.join(d,'journal.jsonl'),'a').write("
+                 "'{\"action\": \"apply\"}\\n')\n"
+                 "print('stub apply ok')\n")
+    with open(os.path.join(scripts, "undo.py"), "w", encoding="utf-8") as fh:
+        fh.write("#!/usr/bin/env python3\nprint('stub undo ok')\n")
+    return sk
+
+
+def test_progress_streams_prefixed(base):
+    """T16 (X-PROG #130): sibling stderr streams live with a `[stage]` prefix.
+
+    Progress is stderr-only: stdout and plan.json are byte-identical with and
+    without it; `--quiet` silences the stderr lines (tokens/dry-run on stdout
+    survive); consolidate.log keeps only the one-line summary; no fixture
+    names leak into the streamed lines (privacy, section 7.6).
+
+    Uses a stub dedup on purpose (deterministic plan bytes + controlled
+    progress lines); --skills-dir wins over the repo checkout, so the stub
+    runs even when the real media-dedup is present.
+    """
+    results = {}
+    for tag in ("loud", "quiet"):
+        sk = _t16_stub(base, tag)
+        paths = build_sources(os.path.join(base, "t16-%s-src" % tag))
+        dest = os.path.join(base, "t16-%s" % tag, "dest")
+        state = init_state(base, "t16-%s-state" % tag, [paths["takeout"]], dest,
+                           ["repair", "sensitive", "convert"],
+                           extra=("--skills-dir", sk))
+        stage_flow(state, "intake")
+        extra = ("--quiet",) if tag == "quiet" else ()
+        p = con("scan", "--state", state, "dedup", *extra)
+        check(p.returncode == 0, "t16 %s scan dedup rc=%d: %s"
+              % (tag, p.returncode, (p.stderr or "")[-300:]))
+        if p.returncode != 0:
+            raise _Abort("t16 %s scan failed" % tag)
+        with open(os.path.join(state, "plans", "02-dedup", "plan.json"), "rb") as fh:
+            results[tag] = (p, fh.read())
+        with open(os.path.join(state, "log", "consolidate.log"), encoding="utf-8") as fh:
+            log = fh.read()
+        check(log.count("\n") >= 1, "t16 %s log has the summary line" % tag)
+        check("buckets" not in log, "t16 %s log keeps only the summary, no progress spam" % tag)
+    loud_p, loud_plan = results["loud"]
+    quiet_p, quiet_plan = results["quiet"]
+    check("[dedup]" in (loud_p.stderr or ""), "sibling stderr streams with a [dedup] prefix")
+    check("media-dedup: buckets: 5/5" in (loud_p.stderr or ""),
+          "final helper-style progress line streams live")
+    check("buckets" not in (loud_p.stdout or ""), "progress never leaks into stdout")
+    check("dedup scanned:" in (loud_p.stdout or ""), "stdout scan line preserved")
+    check(os.path.basename(base) not in (loud_p.stderr or ""),
+          "streamed progress carries no fixture/temp names (privacy)")
+    check("buckets" not in (quiet_p.stderr or "") and "[dedup]" not in (quiet_p.stderr or ""),
+          "--quiet silences the streamed stderr progress")
+    check("dedup scanned:" in (quiet_p.stdout or ""), "--quiet keeps the stdout scan line")
+    check(quiet_plan == loud_plan, "plan.json byte-identical loud vs quiet")
+
+
 def test_doctor_merge(base):
     """T9: combined doctor merges sibling tools into one report + one plan."""
     info = slim_state(base, "t9", skips=("dedup", "sensitive"), flow=("intake",))
@@ -846,7 +930,8 @@ def main():
             print("ABORT full run: %s" % exc)
         for fn in (test_checkpoint_enforcement, test_undo_stop, test_crash_resume,
                    test_stale, test_missing_sibling, test_incompatible_sibling,
-                   test_stub_dedup_wiring, test_doctor_merge, test_denylist,
+                   test_stub_dedup_wiring, test_progress_streams_prefixed,
+                   test_doctor_merge, test_denylist,
                    test_free_space, test_photoslibrary_refused, test_inplace_default):
             try:
                 fn(base)

@@ -1805,6 +1805,7 @@ def main():
     now = dt.datetime.now().timestamp()
     cache = Cache(a["cache"])
     t_phase = {}
+    pstate = {}  # caller-owned throttle memory for ml.progress (X-PROG)
     t0 = _now()
     excl = [a["quarantine"]] if a["quarantine"] else []
     files, skipped = walk(a["roots"], a["min_age"], a["min_size"], excl)
@@ -1989,6 +1990,7 @@ def main():
                 cache.commit()
                 _progress("fingerprints", len(units) - len(missing) + s + len(blk), len(units),
                           phase="4/8", t0=t_fp)
+                ml.progress("media-dedup: fingerprints", len(units) - len(missing) + s + len(blk), len(units), state=pstate)
             if not missing:
                 # warm cache: the opener above showed 0/N, close at 100 %
                 _progress("fingerprints", len(units), len(units),
@@ -2088,6 +2090,7 @@ def main():
                             if len(batch) >= VERIFY_CHUNK:
                                 flush_img()
                 _progress("image buckets", n_done, n_vk, phase="5/8", t0=t_img)
+                ml.progress("media-dedup: image buckets", n_done, n_vk, state=pstate)
             if batch:
                 flush_img()
             _progress("image buckets", n_vk, n_vk, phase="5/8", t0=t_img)
@@ -2184,7 +2187,9 @@ def main():
                         n_vpairs += len(blk)
                         cache.commit()
                         _progress("video pairs", n_vpairs, phase="6/8", t0=t_vid)
+                        ml.progress("media-dedup: video pairs", n_vpairs, state=pstate)
             _progress("video pairs", n_vpairs, n_vpairs, phase="6/8", t0=t_vid)
+            ml.progress("media-dedup: video pairs", n_vpairs, n_vpairs, state=pstate)
             vstat["vid_pairs"] = n_vpairs
         finally:
             pool.shutdown()
