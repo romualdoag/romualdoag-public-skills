@@ -4,6 +4,7 @@ First match wins, top to bottom. Source of truth: plugins/media-convert/SPEC.md 
 
 | Id | Class | Predicate (short) |
 |---|---|---|
+| N0 | never | listed in `--exclude-list FILE` (NFC + case-insensitive; repair-list.csv `path` column accepted; unmatched entries counted) |
 | N1 | never | a path component ends with `.photoslibrary` (reported once, never descended) |
 | N2 | never | under a `--reference` folder |
 | N3 | never | cloud placeholder / size 0, or modified less than `--min-age` ago |

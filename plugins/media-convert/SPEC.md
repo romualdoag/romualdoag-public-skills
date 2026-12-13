@@ -1,6 +1,6 @@
-# media-convert - specification (card C01)
+# media-convert - specification (card C01; implemented in C02-C04, C06-C07, G2, G5, X03, C-PROG, X-RESUME)
 
-Status: spec for cards C02-C05. No code yet. Owner: `media-architect` (tier L).
+Status: implemented (cards C02-C04, C06-C07, G2, G5, X03, C-PROG, X-RESUME). Owner: `media-architect` (tier L).
 Design baseline: HANDOFF.md section 4 (agreed with the user, not re-opened here).
 
 Goal: bring a personal video library to one widely playable standard **without visible
@@ -8,8 +8,8 @@ quality loss**, **without losing any original metadata**, slowly and verifiably,
 and Linux with ffmpeg/ffprobe/exiftool only. "Not touching a file" is always a valid,
 often the best, outcome.
 
-Pipeline position (documented in SKILL.md of C05):
-`media-repair -> media-organize -> media-dedup -> media-sensitive -> media-convert`.
+Pipeline position (documented in SKILL.md of C05; canonical order in `plan/DECISIONS.md`):
+`media-repair -> media-dedup -> media-organize -> media-sensitive -> media-convert`.
 Convert runs last, so dedup compares camera originals and organize has already fixed the
 final file names. A changed extension keeps the stem: `2019-05-01_120000.AVI` becomes
 `2019-05-01_120000.mp4`.
@@ -85,6 +85,7 @@ frame=side_data_list -of json`; the same probe returns `Mastering display metada
 
 | Id | Predicate | Class | Why |
 |---|---|---|---|
+| N0 | file is listed in `--exclude-list FILE` (NFC + case-insensitive; a CSV with a `path` column, e.g. repair-list.csv from media-repair, is accepted; unmatched entries are counted as `exclude_list_unmatched`) | never | listed files (e.g. repair-first from media-repair) are skipped before any probe, decode or plan touches them; a listed still does not exempt its motion partner (N4/N4b pair by siblings on disk) |
 | N1 | any path component ends with `.photoslibrary` (case-insensitive); the walker does not even descend | never | AGENTS.md rule 2: Photos libraries are managed by Photos.app |
 | N2 | file is under a `--reference DIR` | never | reference folders are read-only by contract (same as media-dedup) |
 | N3 | cloud placeholder (macOS `st_flags & SF_DATALESS`, or size 0) or modified less than `--min-age` ago | never | not fully local, or still syncing; same rule as media-organize |
@@ -94,9 +95,9 @@ frame=side_data_list -of json`; the same probe returns `Mastering display metada
 | N6 | spatial / multi-view: the stream reports `view_ids_available` or `Stereo 3D` side data, or exiftool shows a `vexu`/stereo box | never | normal HEVC encoders keep only one eye. Detection is best-effort (UNVERIFIED on real files), and N8 also catches these files because they carry Apple data tracks |
 | N7 | `avg_frame_rate > 61` (high-frame-rate / slow-motion capture) | never | slow-motion ramps live in Apple timed metadata; capture files are already HEVC/H.264 |
 | N8 | `Keys:ContentIdentifier` present (not caught by N4) | never | Apple-paired asset; keep the identity intact |
-| R1 | probe fails, there is no video stream, or `ffmpeg -v error -xerror -i SRC -map 0 -f null -` writes anything to stderr | repair-first | never convert a broken file; media-repair diagnoses it |
+| R1 | probe fails, there is no video stream, or `ffmpeg -v error -xerror -i SRC -map 0:v -map 0:a? -f null -` writes anything to stderr | repair-first | never convert a broken file; media-repair diagnoses it |
 | K1 | V_OK and TAG_OK and CONT_OK and every audio stream is A_OK and every subtitle is S_OK (data streams of any kind allowed) | keep | already the standard. A missing `faststart` alone is **not** a reason to rewrite: the gain is near zero and every rewrite risks metadata |
-| V1 | lossless or mezzanine source: `codec_name in {"prores","ffv1","rawvideo","huffyuv","utvideo","dnxhd","cfhd","v210"}`, or `h264` with `profile == "High 4:4:4 Predictive"` and `qp 0` | review | a deliberate master; turning it into a lossy file is the user's call (`--allow-lossy-from-master`) |
+| V1 | lossless or mezzanine source: `codec_name in {"prores","ffv1","rawvideo","huffyuv","utvideo","dnxhd","cfhd","v210"}`, or `h264` with `profile == "High 4:4:4 Predictive"` | review | a deliberate master; turning it into a lossy file is the user's call (`--allow-lossy-from-master`) |
 | V2 | a data stream that is not DATA_OK (`mebx`, `gpmd`, unknown) or an attachment, and the class would otherwise be remux/reencode | review | it cannot be carried; dropping it needs `--drop-data-streams` (the loss is listed per file) |
 | V3 | bitmap subtitles (`dvd_subtitle`, `hdmv_pgs_subtitle`, `dvb_subtitle`, `xsub`) | review | MP4 cannot hold them; `--extract-bitmap-subs` writes them to a `<stem>.<lang>.mks` sidecar (one per language, bit-exact copy verified per packet, journaled, undone; see references/metadata.md). `xsub` has no Matroska codec id and stays V3 |
 | V4 | HDR10+ dynamic metadata present and the video would be re-encoded | review | dynamic metadata would be lost (`--drop-hdr10plus`) |
@@ -203,7 +204,10 @@ calibrated in A03.
 - If HDR must be re-encoded (for example H.264 High 10 HLG from a camera), the profile is
   forced to `hevc` Main 10.
 
-**SDR copy (explicit only)**: `--sdr-copy` writes an **additional** file `<stem>.sdr.mp4`
+**SDR copy (explicit only, PLANNED — not implemented yet)**: the `--sdr-copy` flag is
+accepted and recorded in the plan settings, but no code path produces the copy yet, so the
+flag currently has no effect. The design, when implemented: `--sdr-copy` writes an
+**additional** file `<stem>.sdr.mp4`
 next to the source and never replaces the HDR file. It uses zscale
 (`zscale=t=linear:npl=100,format=gbrpf32le,zscale=p=bt709,tonemap=tonemap=hable:desat=0,zscale=t=bt709:m=bt709:r=tv,format=yuv420p`)
 [R1] with the compat profile. It is refused with a doctor hint when the selected ffmpeg
@@ -243,11 +247,12 @@ user prefers correctness over speed.
 |---|---|
 | `aac`, `alac`, `mp3` | copy |
 | `pcm_*` in a file that is remuxed/re-encoded to MP4 | AAC (MP4 PCM support in players is poor) |
-| `ac3`, `eac3` | open decision D2. Proposed: AAC; with `--keep-ac3`, copy |
+| `ac3`, `eac3` | open decision D2 (decided: AAC). With `--ac3 copy`, copy |
 | anything else (`mp2`, `wmav2`, `amr_nb`, `opus`, `vorbis`, `adpcm_*`, `dts`, `flac`, ...) | AAC |
 | no audio | nothing; the output must also have none |
 
-- AAC encoder: ffmpeg native `aac`, `-b:a` 128k for mono, 256k for stereo and 512k for 5.1.
+- AAC encoder: ffmpeg native `aac`, `-b:a` 128k for mono, 256k for stereo, 384k for 3-5 channels
+  and 512k for 5.1+.
   The channel layout and sample rate are kept, and AAC-LC 5.1 is supported by Android [D1].
 - 256k stereo is deliberately above HandBrake's default (transparency over size).
 - All audio streams are mapped, in source order, with their `language` and `title` tags and
@@ -403,8 +408,9 @@ must-match, in case a future rule lets such a file through.
 
 ### 5.1 Structural checks (always, every written file; **FAIL** on any)
 
-- Full decode of TMP: `ffmpeg -v error -xerror -i TMP -map 0 -f null -`; stderr must be
-  empty.
+- Full decode of TMP: `ffmpeg -v error -xerror -i TMP -map 0:v -map 0:a? -f null -`; stderr must be
+  empty. (Subtitle streams are excluded: they cannot be written to the null muxer, so mapping
+  them would wrongly fail every file with subtitles.)
 - `codec_name`, `profile`, `codec_tag_string`, `pix_fmt` and `color_*` equal the profile
   target.
 - Duration delta ≤ 1 frame (video) and ≤ 1 audio frame per audio stream.
@@ -432,7 +438,9 @@ must-match, in case a future rule lets such a file through.
 - Both inputs get `-noautorotate`. The reference goes through the **same** deterministic
   transforms as the encode (pad, bwdif, range-preserving format conversion to the output
   pix_fmt), so the metric measures encode loss, not planned changes.
-  `settb=AVTB,setpts=PTS-STARTPTS` on both sides, because filters sync on timestamps [V2].
+  `settb=1/1000,setpts=N*1000` on both sides: frames are paired by decode index (one second
+  apart, so the null muxer never sees equal DTS), because pairing by timestamp is fragile
+  (a one-tick rounding difference pairs the neighbouring frame) [V2].
 - Always computed (built-in filters):
   `[d][r]ssim=stats_file=ssim.log` and `[d][r]psnr=stats_file=psnr.log` [R1], from which
   mean, minimum and 1st percentile are taken.
@@ -442,9 +450,11 @@ must-match, in case a future rule lets such a file through.
   height ≥ 2160. Report mean, harmonic mean, minimum and 1 % low.
   - For HDR sources VMAF is **informational only**: the model was trained on SDR.
 
-Thresholds (policy; calibrated in A03 on real files; the plan records the values used):
+Thresholds (policy, user decision D4 in `plan/DECISIONS.md`: WARN applies the item and reports;
+severe floors apply too while `quality_warning_policy` is `warn`; calibrated in A03 on real
+files; the plan records the values used). See `references/quality.md` for the current table:
 
-| Metric | WARN (not applied without `--accept-quality-warnings`) | FAIL (never applied) |
+| Metric | WARN below | Severe floor below |
 |---|---|---|
 | SSIM All, mean | < 0.985 | < 0.95 |
 | PSNR-Y, mean | < 40 dB | < 32 dB |
@@ -481,7 +491,7 @@ rules per file. It writes:
 ```json
 {"version": 1, "created": "...", "tool_versions": {"ffmpeg": "...", "ffprobe": "...", "exiftool": "...", "libx265": true, "libvmaf": true},
  "settings": {"profile": "compat", "crf_h264": 18, "crf_h264_sd": 17, "crf_hevc": 20, "preset": "slow",
-              "min_saving": 0.10, "output": "replace", "backup_dir": "...", "deinterlace": "bwdif", "ac3": "aac", "thresholds": {...}},
+              "min_saving": 0.10, "output": "replace", "backup_dir": "media-convert-backup", "deinterlace": "keep", "ac3": "aac", "thresholds": {...}},
  "items": [{"id": "000001", "src": "rel/path.AVI", "root": 0, "size": 123, "mtime_ns": 0, "birthtime": 0, "sha256": "...",
             "class": "reencode", "rule": "E1", "reason": "mpeg4 Part 2 in AVI", "target": "rel/path.mp4",
             "profile": "compat", "video": {...ffprobe summary...}, "vfr": false, "pts_digest": "...",
@@ -491,7 +501,7 @@ rules per file. It writes:
 ### 6.2 apply (only after the user reviewed the plan)
 
 `apply.py PLAN_DIR/plan.json [--only ID,...] [--output replace|beside] [--backup-dir DIR]`
-`[--accept-quality-warnings] [--accept-growth] [--dry-run] [--limit N]`. Per item, in order:
+`[--accept-growth] [--quality-sample N] [--dry-run] [--limit N] [--ffmpeg PATH] [--ffprobe PATH] [--progress on|off]`. Per item, in order:
 
 1. **Stale-plan refusal.**
    - Re-stat: size and `mtime_ns` must equal the plan.
@@ -502,10 +512,12 @@ rules per file. It writes:
 3. Encode or remux to a hidden temp file in the **target folder** (same filesystem, so the
    rename is atomic): `.<stem>.mcv-<id>.tmp.mp4`.
 4. Run §4 metadata restore, §5.1 structural checks, §5.2 metrics and the §3 size guard.
-   FAIL, or a WARN not accepted: delete the temp file, journal `status: rejected`, and leave
-   the source untouched.
-5. **Commit.** The default output mode is open decision D1.
-   - `replace` (proposed default):
+   A structural/parity FAIL, a metric FAIL, or a WARN while the plan's
+   `quality_warning_policy` is not `warn`: delete the temp file, journal `status:
+   rejected`, and leave the source untouched. (Default policy `warn`: WARN applies the
+   item and is reported — decision D4, see §5.2.)
+5. **Commit.** The default output mode is decision D1 (`replace`, decided).
+   - `replace` (decided default):
      - Move SRC to `BACKUP/<relative path>` (default `media-convert-backup/` next to each
        root, same volume, so it is a `rename`).
      - Across volumes: `copy2`, SHA-256 verify, then unlink. The original is never deleted
@@ -530,8 +542,8 @@ rules per file. It writes:
    - target, target_sha256;
    - times, metrics, verdicts, tool versions, timestamp.
    - Also update `mapping.csv` (old path → new path).
-9. Resumable: items with a `done` journal line are skipped. `--jobs` defaults to 1 (x264
-   and x265 are already multithreaded).
+9. Resumable: items with a `done` journal line are skipped (x264 and x265 are already
+   multithreaded, so the plan carries no worker-count flag).
 
 ### 6.3 undo
 
@@ -573,15 +585,17 @@ swift	optional	[ "$(uname)" != Darwin ] || command -v swift >/dev/null	macOS onl
 
 ```
 scan.py ROOT [ROOT...] --out PLAN_DIR
-        [--reference DIR]... [--min-age 2h] [--profile compat|hevc] [--recompress]
+        [--reference DIR]... [--min-age 10m] [--cache FILE] [--profile compat|hevc] [--recompress]
         [--crf N] [--preset slow|slower|veryslow] [--min-saving 0.10]
-        [--deinterlace bwdif|keep] [--ac3 aac|copy] [--sdr-copy]
+        [--deinterlace keep|bwdif] [--ac3 aac|copy] [--sdr-copy]
         [--drop-data-streams] [--extract-bitmap-subs] [--drop-hdr10plus] [--allow-lossy-from-master]
-        [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City]
+        [--output replace|beside] [--backup-dir NAME] [--include-excluded] [--exclude-list FILE]
+        [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City] [--progress on|off]
         -> plan.json, report.csv, report.html, review.csv, summary.txt   (read-only)
 
 apply.py PLAN_DIR/plan.json [--output replace|beside] [--backup-dir DIR] [--only ID,...]
-        [--accept-quality-warnings] [--accept-growth] [--quality-sample N] [--limit N] [--dry-run]
+        [--accept-growth] [--quality-sample N] [--limit N] [--dry-run] [--apply]
+        [--ffmpeg PATH] [--ffprobe PATH] [--progress on|off]
         -> journal.jsonl, mapping.csv, logs/, metrics/<id>.{ssim,psnr,vmaf}
 
 undo.py PLAN_DIR [--only ID,...] [--dry-run]
@@ -639,11 +653,11 @@ reason)`.
 
 ---
 
-## 9. Card breakdown (refines C02-C05 in BACKLOG.md; the architect updates BACKLOG separately)
+## 9. Card breakdown (refines C02-C05 in `plan/ROADMAP.md` and GitHub issues; historical — cards merged)
 
 All cards run in the `convert` lane, sequentially, on branches `task/C0x-<slug>`. Shared
-files come from `shared/` via `tools/sync_shared.py`: add `media-convert` to
-`shared/targets.json` for `medialib.py` and `check_prereqs.sh`.
+files come from `shared/` via `tools/sync_shared.py`: `media-convert` is listed in
+`shared/targets.json` for `medialib.py`, `check_prereqs.sh` and `apple_playable.swift`.
 
 **C02 - probe + decision engine (read-only plan)** - tier M - deps: C01, T01
 - Files:
@@ -653,7 +667,7 @@ files come from `shared/` via `tools/sync_shared.py`: add `media-convert` to
   - `shared/targets.json`
 - DoD:
   - `convlib.decide()` implements §1 exactly, as a pure function.
-  - Mocked-probe tests cover every rule id (N1-N8, R1, K1, V1-V5, M1, E1, E2) and the order
+  - Mocked-probe tests cover every rule id (N0-N8, R1, K1, V1-V6, M1, E1, E2) and the order
     conflicts (#9, #20).
   - Real fixtures #1, #3, #5, #8, #13, #14 classify correctly.
   - VFR detection and PTS digest work.
@@ -685,7 +699,7 @@ files come from `shared/` via `tools/sync_shared.py`: add `media-convert` to
   - Full-length SSIM and PSNR always run, VMAF when available; `--quality-sample` is
     opt-in.
   - The thresholds table from §5.2 lives in plan settings.
-  - WARN blocks apply unless accepted; FAIL always blocks.
+  - WARN applies the item and is reported (decision D4); FAIL always blocks.
   - The HDR VMAF result is marked informational.
   - Metrics are written to `metrics/` and summarised in report.html.
   - Tests assert that the pipeline runs (identical input → SSIM 1.0 and PSNR inf/≥ 60 dB;
@@ -694,7 +708,7 @@ files come from `shared/` via `tools/sync_shared.py`: add `media-convert` to
 
 **C05 - docs, tests, 10+ loops** - tier M (docs, loops) + S (README pt-BR, marketplace) -
 deps: C04
-- Files: `SKILL.md`, `references/{profiles.md, decision-table.md, hdr.md}`, `README.md`
+- Files: `SKILL.md`, `references/{decision-table.md, metadata.md, quality.md}`, `README.md`
   (pt-BR), `DEVLOG.md`, `LICENSE`.
 - DoD:
   - SKILL.md workflow: doctor `--json` → show the install command → ask →
@@ -711,7 +725,12 @@ read the restored Keys GPS/date from an MP4 (research gap).
 
 ---
 
-## 10. Open decisions for the user (pt-BR, ready to ask)
+## 10. Open decisions for the user (pt-BR, ready to ask; HISTORICAL — all decided, see `plan/DECISIONS.md`)
+
+Finals (do not re-ask): **D1** replace (original goes to `media-convert-backup/`, never
+deleted); **D2** AC-3/E-AC-3 become AAC (`--ac3 copy` keeps them); **D3** interlaced kept
+(`--deinterlace bwdif` opt-in; interlaced → HEVC refused, rule V6); **D4** quality
+warnings apply and report (`quality_warning_policy: warn`, structural/parity FAILs block).
 
 - **D1 - Saída padrão.** Ao converter, você prefere (a) **substituir**: o original vai para
   a pasta de backup `media-convert-backup/`, com a mesma estrutura de pastas, nunca apagado;

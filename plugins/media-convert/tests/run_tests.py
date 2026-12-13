@@ -11,7 +11,8 @@ Part 5 (C06): allowlist guard, V6 interlaced->HEVC, HDR side data, fixtures #6 #
         MKV/AVI tags, Apple playability gate, bitmap-subtitle .mks sidecars.
 Part 7 (C05): docs (README D1-D4 + N4/N4b + quality, SPEC/SKILL report pointers), report.html quality
         section at scan time + per-item verdicts after apply, broken colour-matrix parity FAIL, moov order.
-"""
+Part 8 (docs audit): every script flag/behaviour exists in the docs and vice versa (SPEC status,
+        pipeline order, N0 rule, stale flags, SKILL plan table, README undo/advanced flags)."""
 import copy
 import json
 import os
@@ -1560,6 +1561,78 @@ def c05_docs():
     check("só faz o **plano" not in readme, "C05 README no longer claims scan-only (apply/undo exist)")
 
 
+def docs_audit(base=None):
+    """Docs-vs-code audit: every script flag/behaviour exists in the docs and vice versa.
+
+    Fail-before: 35 of the 43 checks fail on the pre-audit docs (stale SPEC status,
+    wrong pipeline order, removed/renamed flags, missing N0 row, `--sdr-copy`
+    presented as working, missing SKILL table rows, README without undo/advanced
+    flags) and all pass after.
+    """
+    base = base or ROOT
+    spec = open(os.path.join(base, "SPEC.md"), encoding="utf-8").read()
+    skill = open(os.path.join(base, "skills", "media-convert", "SKILL.md"), encoding="utf-8").read()
+    readme = open(os.path.join(base, "README.md"), encoding="utf-8").read()
+    table = open(os.path.join(base, "skills", "media-convert", "references",
+                              "decision-table.md"), encoding="utf-8").read()
+    # rule N0 (shared --exclude-list, G5) is in the decision table and the spec
+    check("| N0 |" in table and "--exclude-list" in table,
+          "DOC-AUDIT decision-table documents rule N0 (--exclude-list)")
+    check("| N0 |" in spec and "--exclude-list FILE" in spec,
+          "DOC-AUDIT SPEC documents rule N0 (--exclude-list)")
+    # pipeline order is repair -> dedup -> organize -> sensitive -> convert (plan/DECISIONS.md)
+    check("media-dedup -> media-organize" in spec and "media-organize -> media-dedup" not in spec,
+          "DOC-AUDIT SPEC pipeline is repair -> dedup -> organize -> sensitive -> convert")
+    check("media-dedup -> media-organize" in skill,
+          "DOC-AUDIT SKILL pipeline is repair -> dedup -> organize -> sensitive -> convert")
+    # flags that never existed in code are gone from the spec
+    for stale in ("--keep-ac3", "--accept-quality-warnings", "--jobs"):
+        check(stale not in spec, "DOC-AUDIT SPEC has no stale flag %r" % stale)
+    # decode commands use -map 0:v (subtitle streams cannot go to the null muxer, C03)
+    check("-map 0:v" in spec and "-map 0 -f null" not in spec,
+          "DOC-AUDIT SPEC full-decode commands map video/audio only")
+    # plan.json example carries the real defaults
+    check('"deinterlace": "keep"' in spec and '"backup_dir": "media-convert-backup"' in spec,
+          "DOC-AUDIT SPEC plan.json example matches the plan defaults")
+    # V1 is a profile check (no qp condition in convlib.decide)
+    check("High 4:4:4 Predictive" in spec and "and `qp 0`" not in spec,
+          "DOC-AUDIT SPEC V1 matches the decide() master check")
+    # --sdr-copy is recorded in the plan settings but no code path consumes it yet;
+    # the docs must say so until the feature lands (then docs and this check move together)
+    apply = open(os.path.join(base, "skills", "media-convert", "scripts", "apply.py"),
+                 encoding="utf-8").read()
+    check("PLANNED" in spec and "no effect" in spec and "sdr_copy" not in apply,
+          "DOC-AUDIT SPEC marks --sdr-copy as planned (no apply path consumes it)")
+    check("no effect yet" in skill,
+          "DOC-AUDIT SKILL marks --sdr-copy as planned (no effect yet)")
+    # quality thresholds are WARN/severe-floor (D4), owned by references/quality.md
+    check("Severe floor" in spec and "FAIL (never applied)" not in spec
+          and "references/quality.md" in spec,
+          "DOC-AUDIT SPEC quality table is WARN/severe-floor per D4")
+    # quality filter chain pairs frames by decode index (C04 finding)
+    check("setpts=N*1000" in spec and "settb=AVTB" not in spec,
+          "DOC-AUDIT SPEC quality chain pairs frames by decode index")
+    # the CLI sketch names every script flag (scan + apply + undo)
+    for flag in ("--cache", "--include-excluded", "--exclude-list", "--backup-dir",
+                 "--output", "--progress", "--apply", "--quality-sample", "--tz"):
+        check(flag in spec, "DOC-AUDIT SPEC CLI sketch names %r" % flag)
+    # C05 references that were never created are gone
+    check("profiles.md" not in spec and "hdr.md" not in spec
+          and "metadata.md" in spec and "quality.md" in spec,
+          "DOC-AUDIT SPEC C05 file list matches references/ on disk")
+    check("BACKLOG separately" not in spec, "DOC-AUDIT SPEC card breakdown no longer points at BACKLOG")
+    # SKILL plan table covers the remaining flags (scan tuning + apply)
+    for flag in ("--crf", "--preset", "--min-saving", "--backup-dir", "--sdr-copy",
+                 "--tz", "--accept-growth", "--quality-sample"):
+        check(flag in skill, "DOC-AUDIT SKILL plan table documents %r" % flag)
+    check("plan/DECISIONS.md" in skill, "DOC-AUDIT SKILL defaults point at plan/DECISIONS.md")
+    # README (pt-BR) shows undo and points at the advanced flags
+    check("undo.py PLANO" in readme, "DOC-AUDIT README shows the undo commands")
+    for flag in ("--profile hevc", "--recompress", "--sdr-copy", "--accept-growth",
+                 "--quality-sample", "--reference", "--cache", "--only"):
+        check(flag in readme, "DOC-AUDIT README advanced flags name %r" % flag)
+
+
 def c05_decide():
     """C05 pure: HD sources plan CRF 18 (ffmpeg wiki H.264 guidance), SD stays CRF 17."""
     hd = mk(video=vstream(codec_name="mpeg4", profile="Simple Profile", codec_tag_string="mp4v",
@@ -2325,6 +2398,7 @@ if __name__ == "__main__":
         x03_tests()
         g2_excludes()
         c05_docs()
+        docs_audit()
         c05_decide()
         c05_colour()
         c05_report_scan()

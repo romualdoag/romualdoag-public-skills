@@ -17,7 +17,18 @@ python3 -I plugins/media-convert/skills/media-convert/scripts/scan.py PASTA --ou
 # revise PLANO/report.html e PLANO/review.csv, depois:
 python3 -I plugins/media-convert/skills/media-convert/scripts/apply.py PLANO        # simulação (dry-run)
 python3 -I plugins/media-convert/skills/media-convert/scripts/apply.py PLANO --apply
+# desfazer (restaura os originais do backup, só se o convertido estiver intacto):
+python3 -I plugins/media-convert/skills/media-convert/scripts/undo.py PLANO --dry-run
+python3 -I plugins/media-convert/skills/media-convert/scripts/undo.py PLANO
 ```
+
+Opções avançadas (tabela completa em `skills/media-convert/SKILL.md`): `--profile hevc`
++ `--recompress` (economia de espaço, com trava de tamanho), `--crf N` / `--preset`,
+`--output beside` / `--backup-dir NOME`, `--reference DIR`, `--cache ARQUIVO` /
+`--include-excluded`, `--drop-data-streams` / `--drop-hdr10plus` /
+`--allow-lossy-from-master`, `--extract-bitmap-subs` (já documentado acima),
+`--sdr-copy` (planejado, sem efeito ainda: registrado no plano), `--progress off`, `--quality-sample N`,
+`--accept-growth`, `--only ID,...` / `--limit N`.
 
 Gera `plan.json` (determinístico), `report.csv`, `review.csv`, `report.html` (com seção de qualidade
 e veredito por item após o apply), `summary.txt`, e após o apply `quality.csv` mais os arquivos por
