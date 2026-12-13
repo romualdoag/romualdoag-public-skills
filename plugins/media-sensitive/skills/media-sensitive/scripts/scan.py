@@ -892,25 +892,42 @@ def _doctor_venv_python(cache_dir=None):
 
 
 def _maybe_reexec(argv):
-    """Switch to MEDIA_SENSITIVE_PYTHON, or to the doctor's venv when this interpreter has no onnxruntime."""
+    """Switch to MEDIA_SENSITIVE_PYTHON, or to the doctor's venv when this interpreter has no onnxruntime.
+
+    Returns an exit code when the scan cannot start, else None (a successful os.execv never returns).
+    """
     if os.environ.get("MEDIA_SENSITIVE_REEXEC"):
-        return
+        return None
+    explicit = bool(os.environ.get("MEDIA_SENSITIVE_PYTHON"))
     target = os.environ.get("MEDIA_SENSITIVE_PYTHON")
     if not target:
         try:
             import numpy  # noqa: F401
             import onnxruntime  # noqa: F401
-            return
+            return None
         except ImportError:
             target = _doctor_venv_python()
             if not os.access(target, os.X_OK):
-                return  # the backend loader prints the fix
+                return None  # the backend loader prints the fix
     elif not os.path.isabs(target):
         target = shutil.which(target) or target
     if os.path.realpath(target) == os.path.realpath(sys.executable):
-        return
+        return None
+    if explicit and not (os.path.isfile(target) and os.access(target, os.X_OK)):
+        sys.stderr.write(
+            "Cannot scan: MEDIA_SENSITIVE_PYTHON=%r is not an executable interpreter.\n"
+            "Unset it (the scan then uses this interpreter or the skill venv), or point it at one, e.g.\n"
+            "MEDIA_SENSITIVE_PYTHON=<cache>/media-sensitive/venv/bin/python (see check_prereqs.sh --json).\n"
+            % os.environ.get("MEDIA_SENSITIVE_PYTHON"))
+        return 3
     os.environ["MEDIA_SENSITIVE_REEXEC"] = "1"
-    os.execv(target, [target, os.path.abspath(__file__)] + list(argv))
+    try:
+        os.execv(target, [target, os.path.abspath(__file__)] + list(argv))
+    except OSError as exc:
+        sys.stderr.write("Cannot scan: cannot start the interpreter %r (%s).\n"
+                         "Fix MEDIA_SENSITIVE_PYTHON or unset it.\n" % (target, exc))
+        return 3
+    return None  # unreachable: execv replaced the process
 
 
 def main(argv=None):
@@ -943,7 +960,9 @@ def main(argv=None):
     ap.add_argument("--review-size", type=int, default=384)
     a = ap.parse_args(argv)
     if not a.mock:
-        _maybe_reexec(sys.argv[1:] if argv is None else argv)
+        rc = _maybe_reexec(sys.argv[1:] if argv is None else argv)
+        if rc:
+            return rc
     prog = _Progress(a.progress == "on")
 
     roots = [os.path.realpath(r) for r in a.roots]

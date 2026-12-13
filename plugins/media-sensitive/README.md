@@ -26,6 +26,8 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   `summary.txt`, `review.csv`, `units.jsonl` (diário de checkpoint: repetir o scan retoma
   de onde parou; `--no-resume` força tudo de novo; `--jobs N` paraleliza por unidade).
 - Nenhuma rede durante o scan; pesos baixados uma vez, com SHA-256 fixado, no cache do usuário.
+  O scan usa o venv da skill ou o interpretador de `MEDIA_SENSITIVE_PYTHON`; valor inválido
+  aborta com erro curto (saída 3), sem traceback. `--mock` ignora a troca (testes não precisam de venv).
 - Revisão em escala: `scripts/review_app.py` serve o `review.csv` no navegador local
   (só 127.0.0.1) para rotular Sensível/Não sensível em lote. No Windows nativo
   (sem Git Bash/WSL), siga o `QUICKSTART-WINDOWS.md`.

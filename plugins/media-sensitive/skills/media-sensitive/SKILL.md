@@ -44,7 +44,8 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    onnxruntime==1.19.2, 3.10: 1.23.2, 3.11-3.14: 1.32.0; none for 3.15+), so the doctor lists the
    other compatible interpreters and prints `<py> -m venv <cache>/media-sensitive/venv && <venv>/bin/pip
    install numpy onnxruntime==<pin>`; `--install --yes --all` runs it (after the user agreed). The
-   scan then uses that venv automatically, or the interpreter in `MEDIA_SENSITIVE_PYTHON`.
+   scan then uses that venv automatically, or the interpreter in `MEDIA_SENSITIVE_PYTHON`
+   (a bad value stops the scan with a short error, exit 3, never a traceback).
    Native Windows without Git Bash/WSL: skip the doctor (it needs bash) and follow
    `QUICKSTART-WINDOWS.md` instead — one `win-setup.ps1` run installs the same
    numpy/onnxruntime pins (no admin), then `win-setup.ps1 -VerifyOnly` is the check.
