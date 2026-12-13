@@ -321,6 +321,114 @@ def jobs_tests(work):
           scan([lib], os.path.join(work, "jobs_out0"), mock, ["--jobs", "0"]).returncode != 0)
 
 
+def resume_tests(work):
+    """S-RESUME (#146): incremental journal (units.jsonl, append+fsync per unit)
+    + resume. Interrupting mid-run and resuming yields byte-identical
+    plan.json/report.csv to the full run; resume works across --jobs N;
+    changed thresholds reprocess everything (with a warning); a torn trailing
+    journal line is tolerated; --no-resume forces a full rescan. Fails on the
+    previous scan.py (no journal, no MEDIA_SENSITIVE_FAIL_AFTER hook)."""
+    lib = os.path.join(work, "resume_lib")
+    for n in range(10):
+        img(os.path.join(lib, "r%02d.jpg" % n))
+    mock = write_json(os.path.join(work, "resume_mock.json"), {"files": {
+        "r00.jpg": {"det_core": 0.8, "second": 0.7},
+        "r01.jpg": {"det_core": 0.8, "second": 0.1},
+        "r05.jpg": {"det_core": 0.7, "second": 0.6},
+        "r06.jpg": {"det_core": 0.5, "second": 0.5}}})
+    base = ["--min-age", "0", "--progress", "off"]
+    full = os.path.join(work, "resume_full")
+    r = scan([lib], full, mock, base + ["--jobs", "1"])
+    check("resume: full run ok", r.returncode == 0, r.stderr[-300:])
+    if r.returncode != 0:
+        return
+    ref = {fn: open(os.path.join(full, fn), "rb").read()
+           for fn in ("plan.json", "report.csv", "review.csv", "summary.txt", "report.html")}
+    ref_thumbs = {t: open(os.path.join(full, "thumbs", t), "rb").read()
+                  for t in sorted(os.listdir(os.path.join(full, "thumbs")))}
+
+    def same_as_full(out, label):
+        ok = True
+        for fn, want in ref.items():
+            got = os.path.join(out, fn)
+            if not os.path.isfile(got) or open(got, "rb").read() != want:
+                ok = False
+        got_thumbs = {t: open(os.path.join(out, "thumbs", t), "rb").read()
+                      for t in sorted(os.listdir(os.path.join(out, "thumbs")))} \
+            if os.path.isdir(os.path.join(out, "thumbs")) else {}
+        check(label, ok and got_thumbs == ref_thumbs)
+
+    # interrupt mid-run (the test hook _exit(42)s after N appended units, like
+    # SIGKILL: no cleanup, no outputs), then resume with another --jobs value
+    part = os.path.join(work, "resume_part")
+    os.environ["MEDIA_SENSITIVE_FAIL_AFTER"] = "4"
+    try:
+        r = scan([lib], part, mock, base + ["--jobs", "4"])
+    finally:
+        del os.environ["MEDIA_SENSITIVE_FAIL_AFTER"]
+    journal = os.path.join(part, "units.jsonl")
+    lines = open(journal, encoding="utf-8").read().splitlines() if os.path.isfile(journal) else []
+    check("resume: interrupted run exits 42 with journal but no plan.json",
+          r.returncode == 42 and not os.path.exists(os.path.join(part, "plan.json"))
+          and len(lines) == 5,  # header + 4 units
+          "rc=%s lines=%d" % (r.returncode, len(lines)))
+    if r.returncode != 42 or not os.path.isfile(journal):
+        return  # no journal without the fix: the remaining checks need it
+    r = scan([lib], part, mock, base + ["--jobs", "1"])
+    check("resume: resumed run (jobs 4 -> 1) completes", r.returncode == 0, r.stderr[-300:])
+    check("resume: journal compacted to header + all units",
+          len(open(journal, encoding="utf-8").read().splitlines()) == 11)
+    same_as_full(part, "resume: interrupt + resume == full run (byte-identical outputs + thumbs)")
+
+    # one file changed -> only its unit is reprocessed, the rest is reused
+    with open(os.path.join(lib, "r09.jpg"), "ab") as fh:
+        fh.write(b"\x00")
+    old(os.path.join(lib, "r09.jpg"), 60)
+    r = scan([lib], part, mock, base + ["--jobs", "1"])
+    check("resume: one changed file rescans only its unit",
+          r.returncode == 0 and "reusing 9/10 units" in r.stderr, r.stderr[-300:])
+    check("resume: only the changed unit differs from the full run",
+          [u for u in plan_of(part)["units"]
+           if not any(f["path"].endswith("r09.jpg") for f in u["files"])]
+          == [u for u in plan_of(full)["units"]
+              if not any(f["path"].endswith("r09.jpg") for f in u["files"])])
+    # restore the fixture for the remaining checks
+    img(os.path.join(lib, "r09.jpg"))
+    write_json(os.path.join(work, "resume_mock.json"), {"files": {
+        "r00.jpg": {"det_core": 0.8, "second": 0.7},
+        "r01.jpg": {"det_core": 0.8, "second": 0.1},
+        "r05.jpg": {"det_core": 0.7, "second": 0.6},
+        "r06.jpg": {"det_core": 0.5, "second": 0.5}}})
+
+    # changed thresholds invalidate the journal: everything reprocessed, same
+    # bytes as a fresh run elsewhere with the new thresholds
+    strict = ["--sensitive-at", "0.4", "--review-at", "0.2"]
+    r = scan([lib], part, mock, base + strict)
+    check("resume: changed thresholds reprocess everything (stderr warns)",
+          r.returncode == 0 and "reprocessing every unit" in r.stderr, r.stderr[-300:])
+    fresh = os.path.join(work, "resume_fresh")
+    scan([lib], fresh, mock, base + strict)
+    check("resume: reprocessed run == fresh run with the new thresholds",
+          open(os.path.join(part, "plan.json"), "rb").read()
+          == open(os.path.join(fresh, "plan.json"), "rb").read())
+
+    # a torn trailing journal line (killed mid-append) is tolerated
+    with open(journal, "a", encoding="utf-8") as fh:
+        fh.write("{truncated\n")
+    before = open(os.path.join(part, "plan.json"), "rb").read()
+    r = scan([lib], part, mock, base + strict)
+    check("resume: torn journal line tolerated, outputs unchanged",
+          r.returncode == 0 and open(os.path.join(part, "plan.json"), "rb").read() == before
+          and "torn" in r.stderr, r.stderr[-300:])
+
+    # --no-resume forces a full rescan with identical bytes
+    r = scan([lib], part, mock, base + strict + ["--no-resume"])
+    check("resume: --no-resume rescans everything (stderr says so)",
+          r.returncode == 0 and "--no-resume" in r.stderr, r.stderr[-300:])
+    check("resume: --no-resume run == previous run",
+          open(os.path.join(part, "plan.json"), "rb").read() == before)
+
+
 def main():
     work = tempfile.mkdtemp(prefix="ms-tests-")
     os.environ["XDG_CACHE_HOME"] = os.path.join(work, "xdg")  # P7: never the real user cache
@@ -530,6 +638,7 @@ def run(work):
     g5_unit_holdback(work)
     progress_tests(work)
     jobs_tests(work)
+    resume_tests(work)
 
     # ---- fetch_models ------------------------------------------------------------------
     blob = os.path.join(work, "fake.onnx")
