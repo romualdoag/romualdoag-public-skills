@@ -45,7 +45,10 @@ clean file name (no duplicate counter) > lexicographic path. Output is determini
 (sorted, sort_keys); each loser records why it lost.
 
 Outputs in PLAN_DIR: plan.json, report.csv, report.html (+ thumbs/), summary.txt.
-Nothing is moved here - apply.py does that after approval.
+units.jsonl is the incremental resume journal: every finished capture unit
+appends its perceptual fingerprint (fsync per batch), so a killed run keeps
+its progress - rerun the same command to resume. Nothing is moved here -
+apply.py does that after approval.
 """
 import concurrent.futures as cf
 import csv
@@ -56,6 +59,7 @@ import json
 import math
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -1072,10 +1076,33 @@ def _vid_verify_task(payload):
     return [ok, why]
 
 
+def _ignore_sigint():
+    """Pool-worker initializer (spawn-safe: module-level, no closures).
+
+    Ctrl+C stops the parent scan, never a worker: a worker killed by SIGINT
+    (terminal Ctrl+C hits the whole foreground group; Windows delivers
+    CTRL_BREAK to the group) would print a KeyboardInterrupt traceback on the
+    shared stderr and wedge the parent in shutdown(wait=True). Workers exit
+    when the parent cancels the pool; orphans stay in our process group so
+    the caller can reap them (killpg/taskkill, same as SIGKILLed runs).
+    """
+    for name in ("SIGINT", "SIGBREAK"):
+        try:
+            signal.signal(getattr(signal, name), signal.SIG_IGN)
+        except (AttributeError, OSError, ValueError):
+            pass
+
+
+_RESULT_POLL_S = 0.05  # Future.result() slice: prompt Ctrl+C even where the
+# platform wait is not directly interruptible (macOS spawn/kqueue), and the
+# batch order is unchanged (results are still consumed in submit order).
+
+
 def _pool(workers):
     """A process pool, or None when workers <= 1 (serial path, same results)."""
     if workers is not None and workers > 1:
-        return cf.ProcessPoolExecutor(max_workers=workers)
+        return cf.ProcessPoolExecutor(max_workers=workers,
+                                      initializer=_ignore_sigint)
     return None
 
 
@@ -1115,13 +1142,29 @@ def _map(pool, fn, tasks, chunksize=1):
     except Exception:
         raise _PoolBroken()
     out = []
-    for f in futs:
+    try:
+        for f in futs:
+            while True:
+                try:
+                    out.append(f.result(timeout=_RESULT_POLL_S))
+                    break
+                except cf.TimeoutError:
+                    continue
+                except _BrokenPool:
+                    raise _PoolBroken()
+                except Exception:
+                    out.append(_FAILED)
+                    break
+    except KeyboardInterrupt:
+        # Ctrl+C mid-batch (macos/windows pool path): never wait for the batch
+        # to drain - cancel it so the caller exits 130 at once. Orphaned
+        # in-flight workers stay in our process group; the caller reaps them
+        # (killpg/taskkill, same pre-existing behaviour as SIGKILLed runs).
         try:
-            out.append(f.result())
-        except _BrokenPool:
-            raise _PoolBroken()
+            pool.shutdown(wait=False, cancel_futures=True)
         except Exception:
-            out.append(_FAILED)
+            pass
+        raise
     return out
 
 
@@ -1144,6 +1187,11 @@ class _Pool:
             return _map(self.pool, fn, tasks, chunksize)
         except _PoolBroken:
             pass
+        except KeyboardInterrupt:
+            # Ctrl+C is not pool breakage: never retry, never wait - abort and
+            # let the caller exit 130 (macos/windows pool path).
+            self.abort()
+            raise
         self.pool = _reset_pool(self.pool, self.workers)
         try:
             return _map(self.pool, fn, tasks, chunksize)
@@ -1156,6 +1204,20 @@ class _Pool:
         self.pool = None
         return _map(None, fn, tasks, chunksize)
 
+    def abort(self):
+        """SIGINT path: cancel without waiting (prompt exit 130).
+
+        Orphaned in-flight workers stay in our process group for the caller
+        to reap (killpg/taskkill); the normal shutdown() below keeps waiting
+        for results on clean completion.
+        """
+        if self.pool is not None:
+            try:
+                self.pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            self.pool = None
+
     def shutdown(self):
         if self.pool is not None:
             try:
@@ -1163,6 +1225,174 @@ class _Pool:
             except Exception:
                 pass
             self.pool = None
+
+
+# ------------------------------------------------------------------ resume journal
+# Incremental checkpoint (issue #147, same pattern as #146): every finished
+# capture unit appends one line to <out>/units.jsonl (fsync per chunk), so a
+# killed run (Ctrl+C, SIGKILL, reboot) keeps its progress. The next run with
+# the same output-affecting options reuses the recorded perceptual
+# fingerprints for units whose (path, size, mtime, ctime, inode, device)
+# still match (same identity discipline as the shared cache, P6); anything
+# else is recomputed. Pair verdicts keep resuming through the shared cache
+# `v` table (card D12). A torn last line (kill mid-write) is ignored, and a
+# header mismatch (options/code changed) restarts the journal from scratch.
+# Parent-only: pool workers never touch it (results land serially, in order).
+JOURNAL_VERSION = 1
+JOURNAL_NAME = "units.jsonl"
+
+_OPEN_JOURNALS = []
+
+
+class Journal:
+    """Append-only per-unit checkpoint in the plan dir (see above)."""
+
+    def __init__(self, out, params):
+        self.path = os.path.join(out, JOURNAL_NAME)
+        self.params = dict(params)
+        self.fh = None
+        self.pid = os.getpid()
+        self.kept = {}      # path -> unit record (stat identity + feat) from a previous run
+        self.resumed = 0    # journal hits reused instead of recomputed
+        self.wrote = 0      # unit lines appended this run
+        _OPEN_JOURNALS.append(self)
+
+    def begin(self):
+        """Open for append, loading a previous run when its header still matches."""
+        if self.pid != os.getpid():
+            return
+        if os.path.isfile(self.path):
+            try:
+                with open(self.path, encoding="utf-8") as fh:
+                    head = json.loads(fh.readline() or "null")
+            except (OSError, ValueError):
+                head = None
+            if (isinstance(head, dict) and head.get("t") == "header"
+                    and head.get("v") == JOURNAL_VERSION
+                    and head.get("params") == self.params):
+                self._load_units()
+                try:
+                    self.fh = open(self.path, "a", encoding="utf-8")
+                except OSError as exc:
+                    print(f"warning: journal {self.path} unavailable ({exc}); "
+                          f"continuing without resume", file=sys.stderr)
+                return
+        try:
+            self.fh = open(self.path, "w", encoding="utf-8")
+            self.fh.write(json.dumps({"t": "header", "v": JOURNAL_VERSION,
+                                      "params": self.params}, sort_keys=True) + "\n")
+            self.sync()
+        except OSError as exc:
+            print(f"warning: journal {self.path} unavailable ({exc}); "
+                  f"continuing without resume", file=sys.stderr)
+            self.fh = None
+
+    def _load_units(self):
+        kept = {}
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                fh.readline()
+                for line in fh:
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue  # torn tail from a kill mid-write: ignore
+                    if (isinstance(rec, dict) and rec.get("t") == "unit"
+                            and isinstance(rec.get("feat"), dict)
+                            and isinstance(rec.get("path"), str)):
+                        kept[rec["path"]] = rec
+        except OSError:
+            return
+        self.kept = kept
+
+    def reuse(self, u):
+        """A recorded fingerprint for this unit, or None (recompute)."""
+        rec = self.kept.get(u["path"])
+        if rec is None:
+            return None
+        try:
+            st = os.stat(u["path"])
+        except OSError:
+            return None
+        if (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino,
+                st.st_dev) != (rec.get("size"), rec.get("mtime_ns"),
+                               rec.get("ctime_ns"), rec.get("ino"), rec.get("dev")):
+            return None
+        return rec["feat"]
+
+    def append(self, pairs):
+        """Record freshly computed (unit, feat) pairs (buffered; call sync)."""
+        if self.fh is None or self.pid != os.getpid():
+            return
+        for u, feat in pairs:
+            if not isinstance(feat, dict):
+                continue
+            try:
+                st = os.stat(u["path"])
+            except OSError:
+                continue  # vanished mid-scan: nothing to resume
+            self.fh.write(json.dumps({"t": "unit", "path": u["path"],
+                                      "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                                      "ctime_ns": st.st_ctime_ns, "ino": st.st_ino,
+                                      "dev": st.st_dev, "feat": feat},
+                                     sort_keys=True) + "\n")
+            self.wrote += 1
+
+    def sync(self):
+        """Flush + fsync: everything appended so far survives a kill."""
+        if self.fh is None or self.pid != os.getpid():
+            return
+        try:
+            self.fh.flush()
+            os.fsync(self.fh.fileno())
+        except OSError as exc:
+            print(f"warning: journal {self.path} fsync failed ({exc})",
+                  file=sys.stderr)
+
+    def finish(self, units):
+        """Compacting rewrite on clean completion: header + this run's units."""
+        if self.pid == os.getpid():
+            recs = []
+            for u in units:
+                f = u.get("feat")
+                if not isinstance(f, dict):
+                    continue
+                try:
+                    st = os.stat(u["path"])
+                except OSError:
+                    continue
+                recs.append({"t": "unit", "path": u["path"], "size": st.st_size,
+                             "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns,
+                             "ino": st.st_ino, "dev": st.st_dev, "feat": f})
+            tmp = self.path + ".tmp"
+            try:
+                with open(tmp, "w", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"t": "header", "v": JOURNAL_VERSION,
+                                          "params": self.params}, sort_keys=True) + "\n")
+                    for r in recs:
+                        fh.write(json.dumps(r, sort_keys=True) + "\n")
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.replace(tmp, self.path)
+            except OSError as exc:
+                print(f"warning: cannot compact {self.path} ({exc})", file=sys.stderr)
+        self.close()
+
+    def close(self):
+        """Flush + fsync + close (also runs on Ctrl+C via the registry)."""
+        try:
+            if self.fh is not None and self.pid == os.getpid():
+                try:
+                    self.fh.flush()
+                    os.fsync(self.fh.fileno())
+                finally:
+                    self.fh.close()
+        except OSError:
+            pass
+        finally:
+            self.fh = None
+            if self in _OPEN_JOURNALS:
+                _OPEN_JOURNALS.remove(self)
 
 
 def _fmt_dur(sec):
@@ -1798,6 +2028,40 @@ def _now():
 
 def main():
     ml.fix_stdio()
+    if sys.platform == "win32":
+        # CTRL_BREAK_EVENT is the only interrupt Windows can deliver to a
+        # console-less child (send_signal(SIGINT) is unsupported), but Python
+        # leaves SIGBREAK at SIG_DFL, so the break kills the process with
+        # STATUS_CONTROL_C_EXIT instead of raising KeyboardInterrupt. Map it
+        # to the standard Ctrl+C handler: the pool path then aborts and exits
+        # 130 with the resume hint like everywhere else.
+        try:
+            signal.signal(signal.SIGBREAK, signal.default_int_handler)
+        except (AttributeError, OSError, ValueError):
+            pass
+    try:
+        _main()
+    except KeyboardInterrupt:
+        for j in list(_OPEN_JOURNALS):
+            try:
+                j.close()
+            except Exception:
+                pass
+        print("dedup scan interrupted (Ctrl+C): progress kept in units.jsonl "
+              "(+ the shared cache); rerun the same command to resume.",
+              file=sys.stderr)
+        try:
+            sys.stderr.flush()
+        except Exception:
+            pass
+        # os._exit, not SystemExit: pool workers/threads are already cancelled
+        # above, and teardown must not wait for them (macOS spawn/kqueue hangs
+        # in shutdown(wait=True) past the 120 s CI budget). Same observable
+        # contract: exit 130, one clean resume hint, no traceback (#146 pattern).
+        os._exit(130)
+
+
+def _main():
     a = parse_args(sys.argv[1:])
     out = os.path.abspath(a["out"])
     if any(out == r or out.startswith(r + os.sep) for r in a["roots"]):
@@ -1811,6 +2075,15 @@ def main():
     min_age_s = a["min_age"] * 60
     now = dt.datetime.now().timestamp()
     cache = Cache(a["cache"])
+    # Incremental resume journal (--exact-only computes no fingerprints, so it
+    # neither reads nor replaces a full run's journal).
+    journal = None
+    if not a["exact_only"]:
+        journal = Journal(out, {"exact_only": False, "min_age_min": a["min_age"],
+                                "min_size_bytes": a["min_size"],
+                                "quarantine": a["quarantine"],
+                                "verdict": VERDICT_VERSION, "cache": CACHE_VERSION})
+        journal.begin()
     t_phase = {}
     pstate = {}  # caller-owned throttle memory for ml.progress (X-PROG)
     t0 = _now()
@@ -1903,7 +2176,9 @@ def main():
     else:
         _progress("exact", 0, n_exact, phase="3/8", t0=t_ex, force=True)
     n_exact_done = 0
-    with cf.ThreadPoolExecutor(a["workers"]) as ex:
+    ex = cf.ThreadPoolExecutor(a["workers"])
+    _ex_hard = False
+    try:
         for size, ids in exact_groups:
             # cached rows first, the rest hashed in threads. A computed value
             # is used even when the cache refuses to store it (a young file is
@@ -1945,6 +2220,21 @@ def main():
             cache.commit()
             n_exact_done += len(ids)
             _progress("exact", n_exact_done, n_exact, phase="3/8", t0=t_ex)
+    except KeyboardInterrupt:
+        # Ctrl+C mid-hash: never wait for running hashes - cancel and let the
+        # caller exit 130 at once (same pool-path contract as _map).
+        _ex_hard = True
+        try:
+            ex.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        raise
+    finally:
+        if not _ex_hard:
+            try:
+                ex.shutdown()
+            except Exception:
+                pass
     cache.commit()
     t_phase["exact"] = _now() - t0
     members_of = defaultdict(list)          # class representative -> unit indices
@@ -1978,6 +2268,15 @@ def main():
         print(f"computing perceptual hashes with {a['workers']} workers ...", file=sys.stderr)
         for u in units:
             u["feat"] = cache.get(u, "feat")
+        if journal is not None:
+            # Resume: fingerprints checkpointed by a killed run are reused when
+            # the file is untouched; the rest is recomputed below.
+            for u in units:
+                if u["feat"] is None:
+                    f = journal.reuse(u)
+                    if f is not None:
+                        u["feat"] = f
+                        journal.resumed += 1
         missing = [i for i, u in enumerate(units) if u["feat"] is None]
         _progress("fingerprints", 0, len(units),
                   phase="4/8", t0=t_fp, force=True)
@@ -1994,6 +2293,9 @@ def main():
                         f = _feat_task((units[i]["path"], units[i]["kind"], units[i]["duration"]))
                     units[i]["feat"] = f
                     cache.put(units[i], "feat", f)
+                if journal is not None:
+                    journal.append([(units[i], units[i]["feat"]) for i in blk])
+                    journal.sync()
                 cache.commit()
                 _progress("fingerprints", len(units) - len(missing) + s + len(blk), len(units),
                           phase="4/8", t0=t_fp)
@@ -2378,6 +2680,8 @@ def main():
                         f"{r['risk']:.3f}", r["series"] or ""])
     if a["thumbs"]:
         write_html(out, out_groups, rel)
+    if journal is not None:
+        journal.finish(units)
     t_phase["groups"] = _now() - t0
     if cache.db is not None:
         pruned = cache.prune(a["roots"])
@@ -2387,6 +2691,8 @@ def main():
               f"exiftool {cache.hits('exiftool')} hits {cache.misses('exiftool')} misses, "
               f"pruned {pruned} ({a['cache']})", file=sys.stderr)
         cache.close()
+    j_resumed = journal.resumed if journal is not None else 0
+    j_wrote = journal.wrote if journal is not None else 0
     n_q = sum(1 for g in out_groups for m in g["members"] if not m["keep"])
     freed = sum(m["size"] for g in out_groups for m in g["members"] if not m["keep"])
     lines = [f"scanned: {len(files)} files, {len(units)} media units ({n_img} "
@@ -2412,7 +2718,9 @@ def main():
              f"(tile verifications computed {vstat['img_new']}, video verifications computed "
              f"{vstat['vid_new']}, audio fingerprints decoded {vstat['aud_new']})",
              f"verdict cache: {vstat['img_hit']} image + {vstat['vid_hit']} video hits "
-             f"(reruns resume instead of recomputing)"]
+             f"(reruns resume instead of recomputing)",
+             f"journal: {j_resumed} units resumed from units.jsonl, {j_wrote} recorded "
+             f"(rerun the same command to resume an interrupted scan)"]
     open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print("\n".join(lines))
     print(f"\nplan: {out}/plan.json  report: {out}/report.html, report.csv")

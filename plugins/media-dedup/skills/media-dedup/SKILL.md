@@ -72,12 +72,15 @@ across runs - hashes AND pair verdicts, so a rerun or an interrupted scan resume
 instead of recomputing; a young file or a cloud placeholder holds back its WHOLE
 capture unit). The cache stores file paths with sizes, hashes, perceptual fingerprints
 and full exiftool rows (dates, GPS) - no media bytes; `--cache ""` disables it.
+Interrupted scans resume: every finished unit is checkpointed to
+`PLAN_DIR/units.jsonl` (same command rerun continues instead of recomputing);
+Ctrl+C exits cleanly (code 130) keeping the checkpoint.
 `--workers N` uses N processes (same verdicts, faster) with per-phase progress;
 `--exact-only` only compares identical bytes (fast first pass); `--no-thumbs` skips
 `report.html`/thumbnails. Report thumbnails are decoded
 through the same pipeline as the comparison (EXIF orientation and video rotation
 applied), so the reviewed picture is the compared one. Writes `plan.json`, `report.csv`,
-`report.html` (+ `thumbs/`) and `summary.txt`. Comparing every file by content takes time on
+`report.html` (+ `thumbs/`), `summary.txt` and the `units.jsonl` resume journal. Comparing every file by content takes time on
 big libraries: tell the user, do not shortcut.
 
 ### 3. Review report.html with the user
