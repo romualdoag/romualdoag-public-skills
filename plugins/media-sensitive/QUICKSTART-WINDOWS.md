@@ -69,7 +69,8 @@ py -I scripts\scan.py FOTOS --out PLANO --min-age 0
 - Caminhos com espaço vão entre aspas: `"D:\Minhas fotos"`.
 - Biblioteca num drive e plano noutro (ex. `D:\Fotos`, `C:\Plano`): funciona.
 - Sem os modelos o scan para e imprime o conserto (nunca chuta).
-- `--offline` nunca usa a rede; só verifica o que já está no cache.
+- O scan nunca usa a rede (não há flag `--offline` no `scan.py`; `--offline` e
+  `--verify` são do `fetch_models.py`, passo 3).
 - Live Photos e HEIC nunca são analisados (regra do usuário, automática).
 
 ## 5. Depois: revisar → aplicar → desfazer

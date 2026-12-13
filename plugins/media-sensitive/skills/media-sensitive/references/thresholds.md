@@ -41,12 +41,14 @@ detector still apply.
 `--sensitive-at X` replaces 0.60 and scales the other `sensitive` constants by X/0.60;
 `--review-at X` replaces 0.65 and scales the `review` constants by X/0.65 (capped at 1.0).
 
-Video and Live Photo units: every sampled frame gets a verdict; unit tier = highest frame tier, except
+Video units: every sampled frame gets a verdict; unit tier = highest frame tier, except
 `sensitive` needs >= 2 hit frames at least 1 s apart or one frame with `det_core` >= 0.85; otherwise
-`review`. Mean scores are not used (they dilute short events).
+`review`. Mean scores are not used (they dilute short events). (Live Photo and HEIC/HEIF
+units never reach scoring: the S09 user-rule exclusion removes them before any decode.)
 
-Sampling: ffmpeg scene changes (`gt(scene,0.3)`, taken 0.08 s after the cut, at most 60) plus 20
-midpoints of equal segments; scene frames within 0.5 s of an existing instant are dropped.
+Sampling: ffmpeg scene changes (`gt(scene,0.3)`, taken 0.08 s after the cut, at most 60; tune
+with `--scene-threshold`) plus 20 midpoints of equal segments (`--even-points N`); scene frames
+within 0.5 s of an existing instant are dropped.
 Known blind spot: a short event inside a long single-shot video can fall between sample points.
 
 ## Second opinion: why ViT and not CLIP + LAION head
