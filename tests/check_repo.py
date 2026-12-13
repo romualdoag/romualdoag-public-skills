@@ -14,6 +14,9 @@ Checks:
      real exiftool/ffmpeg/ffprobe round-trip (skipped when tools are missing)
   8. Windows layout tests (tests/test_windows_paths.py): Takeout + iCloud Photos
      root formats, spaces in paths, mixed separators (synthetic fixtures only)
+  9. win-setup.ps1 tests (tests/test_win_setup.py): BR mirror first + default
+     fallback, curl progress with retry/timeout, skip-if-present, same
+     downloader for both ffmpeg variants (static text checks, every OS)
 Python 3.9+ standard library only.
 """
 import filecmp
@@ -211,6 +214,13 @@ def check_windows_paths():
         fail(msg)
 
 
+def check_win_setup():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_win_setup
+    for msg in test_win_setup.run_all():
+        fail(msg)
+
+
 def main():
     check_shared_copies()
     check_doctor()
@@ -218,6 +228,7 @@ def main():
     check_install()
     check_medialib_real()
     check_windows_paths()
+    check_win_setup()
     check_install_docs()
     check_skills()
     check_catalogs()
