@@ -16,6 +16,9 @@ Covers the D12 performance work without changing a single verdict:
    the None verdict is reported but never stored, so it is retried, not replayed.
 6. Unit tests for the review fixes: verdict-version coupling, per-task error isolation
    with pool recreation, throttled progress, incremental exact-phase commits.
+7. D-PROG progress phases (card #126): fixed numbered stderr phases 1-8 with 0 %
+   and 100 % always and ETA with ~ (exact_only skips 4-6, keeping numbering);
+   plans byte-identical, stdout clean.
 
 (2) and (3) FAIL on the pre-D12 code (no `v` table / no such summary lines),
 and (1) exercises the process-pool paths on the new code.
@@ -440,6 +443,106 @@ class ReviewUnits(unittest.TestCase):
             sc.main()
         finally:
             sys.argv = old
+
+
+class ProgressPhases(ScanCase):
+    """D-PROG: fixed numbered phases on stderr, 0 % and 100 % always, ETA with ~.
+
+    Fails on the pre-D-PROG scan.py, which prints only the unnumbered
+    fingerprints/image-buckets/video-pairs lines and nothing for walk, build,
+    gate, exact, groups, manifest or thumbs. Plans stay byte-identical and
+    stdout carries no progress.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_progress_"))
+        lib = cls.lib = os.path.join(cls.tmp, "lib")
+        os.makedirs(lib)
+        ff("-f", "lavfi", "-i", plasma(1), "-frames:v", "1", "-q:v", "2",
+           os.path.join(lib, "a.jpg"))
+        shutil.copy2(os.path.join(lib, "a.jpg"), os.path.join(lib, "b.jpg"))   # exact copy
+        ff("-i", os.path.join(lib, "a.jpg"), "-vf", "scale=160:120", "-frames:v", "1",
+           "-q:v", "3", os.path.join(lib, "c.jpg"))                            # resize = same
+        for dd, _, fs in os.walk(cls.tmp):
+            for f in fs:
+                os.utime(os.path.join(dd, f), (STAMP, STAMP))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def full_scan(self, out, *args):
+        cmd = [sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), self.lib,
+               "--out", out, "--min-age", "0", "--workers", "2"] + list(args)
+        return run(cmd)
+
+    def test_all_phases_present(self):
+        out = os.path.join(self.tmp, "full")
+        r = self.full_scan(out)
+        self.assertEqual(r.returncode, 0, "scan failed:\n" + r.stderr[-2000:])
+        for phase in ("1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"):
+            self.assertIn(f"[dedup {phase}]", r.stderr,
+                          f"phase {phase} printed nothing")
+
+    def test_zero_and_hundred_per_phase(self):
+        out = os.path.join(self.tmp, "edges")
+        r = self.full_scan(out)
+        self.assertEqual(r.returncode, 0, "scan failed:\n" + r.stderr[-2000:])
+        for phase in ("1/8", "2/8", "3/8", "4/8", "5/8", "6/8", "7/8", "8/8"):
+            lines = [ln for ln in r.stderr.splitlines()
+                     if ln.startswith(f"[dedup {phase}]")]
+            self.assertTrue(any("(0%" in ln for ln in lines),
+                            f"phase {phase} never opened at 0%:\n" + "\n".join(lines))
+            self.assertTrue(any("(100%" in ln for ln in lines),
+                            f"phase {phase} never closed at 100%:\n" + "\n".join(lines))
+
+    def test_exact_only_keeps_numbering(self):
+        out = os.path.join(self.tmp, "exactonly")
+        r = self.full_scan(out, "--exact-only", "--no-thumbs")
+        self.assertEqual(r.returncode, 0, "scan failed:\n" + r.stderr[-2000:])
+        for phase in ("1/8", "2/8", "3/8", "7/8"):
+            self.assertIn(f"[dedup {phase}]", r.stderr,
+                          f"phase {phase} printed nothing")
+        for phase in ("4/8", "5/8", "6/8"):
+            self.assertNotIn(f"[dedup {phase}]", r.stderr,
+                             f"exact-only must skip phase {phase} and keep numbering")
+
+    def test_stdout_and_plan_untouched(self):
+        out = os.path.join(self.tmp, "clean")
+        r = self.full_scan(out, "--no-thumbs")
+        self.assertEqual(r.returncode, 0, "scan failed:\n" + r.stderr[-2000:])
+        self.assertNotIn("[dedup", r.stdout, "progress must never go to stdout")
+        p, _, _, _ = self.load(out)
+        self.assertEqual(set(p.keys()),
+                         {"roots", "schema", "manifest", "scan_options",
+                          "tool_versions", "reference", "groups", "related",
+                          "skipped", "files"},
+                         "plan.json gained/lost top-level keys (load pops created)")
+        self.assertEqual(set(p["scan_options"].keys()),
+                         {"exact_only", "min_age_min", "min_size_bytes", "quarantine"},
+                         "scan_options keys changed (workers is popped by load)")
+
+    def test_format_helpers(self):
+        sys.path.insert(0, SCRIPTS)
+        import scan as sc
+        self.assertEqual(sc._fmt_dur(0), "0s")
+        self.assertEqual(sc._fmt_dur(41), "41s")
+        self.assertEqual(sc._fmt_dur(130), "2m10s")
+        self.assertEqual(sc._fmt_dur(3690), "1h01m")
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            sc._progress("zz-probe-known", 5, 10, phase="9/9",
+                         t0=time.monotonic() - 60, force=True)
+        line = buf.getvalue().strip()
+        self.assertIn("[dedup 9/9] zz-probe-known 5/10 (50%", line)
+        self.assertIn("ETA ~", line, "ETA must carry ~ (warm cache oscillates)")
+        buf = io.StringIO()
+        with contextlib.redirect_stderr(buf):
+            sc._progress("zz-probe-stream", 20, phase="9/9",
+                         t0=time.monotonic() - 10, force=True)
+        self.assertIn("~2/s", buf.getvalue(),
+                      "streaming phases without total show done + rate")
 
 
 if __name__ == "__main__":
