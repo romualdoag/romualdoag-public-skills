@@ -645,17 +645,27 @@ def run(work):
     check("tier: both models agree -> sensitive", ft(0.7, 0.6) == "sensitive")
     check("tier: detector alone (strong, low second) -> safe (#177: second 0.1 < 0.30)",
           ft(0.7, 0.1) == "safe")
-    check("tier: second opinion alone -> safe (#141: uncorroborated single-model signal)",
-          ft(0.0, 0.9) == "safe")
+    check("tier: second opinion alone -> review (#46: second-led sensitives the detector misses)",
+          ft(0.0, 0.9) == "review")
     check("tier: second opinion missing -> safe, never sensitive (#177)",
           ft(0.99, None) == "safe")
     check("tier: very strong detector + weak second -> sensitive", ft(0.9, 0.35) == "sensitive")
     check("tier: nothing -> safe", ft(0.05, 0.1) == "safe")
     check("tier: body region + corroborating second -> review; low second -> safe (#177)",
           ft(0, 0.9, body=0.9) == "review" and ft(0, 0.2, body=0.6) == "safe")
-    check("tier: covered + second without detector support -> safe (#141)", ft(0, 0.45, cov=0.6) == "safe")
+    check("tier: covered + second without detector support -> review (#46: lone second carries recall)",
+          ft(0, 0.45, cov=0.6) == "review")
     check("tier: covered + second WITH detector support -> review",
           ft(0.7, 0.45, cov=0.6) == "review")
+    check("tier: lone-second bar is exactly 0.30 (cut below, review at/above) (#46)",
+          ft(0.0, 0.30) == "review" and ft(0.0, 0.2999) == "safe"
+          and th["rev_second"] == 0.30)
+    lax = tiers.thresholds(review_at=1.0)
+    lax_ft = lambda core=0, second=None: tiers.frame_tier(
+        {"det_core": core, "det_body": 0.0, "det_covered": 0.0, "second": second}, lax)
+    check("tier: raising --review-at re-opens calibrated misses (documented tradeoff, #46)",
+          lax_ft(0.0, 0.3577) == "safe" and lax_ft(0.7258, 0.4423) == "safe"
+          and lax_ft(0.0, 0.9983) == "review")
     strict, lenient = tiers.thresholds(0.4, 0.2), tiers.thresholds(0.8, 0.5)
     f = {"det_core": 0.5, "second": 0.5}
     check("tier: --sensitive-at/--review-at move the thresholds",
@@ -753,7 +763,7 @@ def run(work):
     plan = plan_of(out1)
     check("scan: both models agree -> sensitive", tier_of(plan, "a_agree.jpg") == "sensitive")
     check("scan: detector alone (low second) -> safe (#177)", tier_of(plan, "b_detonly.jpg") == "safe")
-    check("scan: second opinion alone -> safe (#141)", tier_of(plan, "c_secondonly.jpg") == "safe")
+    check("scan: second opinion alone -> review (#46: lone second carries recall)", tier_of(plan, "c_secondonly.jpg") == "review")
     check("scan: second opinion missing for the file -> safe, not sensitive (#177)", tier_of(plan, "d_nosecond.jpg") == "safe")
     check("scan: clean image -> safe", tier_of(plan, "e_clean.jpg") == "safe")
     check("video: 1 weak hit frame -> review", tier_of(plan, "v_weak.mp4") == "review")
@@ -1054,6 +1064,7 @@ def run(work):
     s_label2_tests(work)
     s_tie_141_tests()
     s_tie2_177_tests()
+    s04_46_tests()
 
 
 # ---- S-TIE recalibration on user labels (issue #141) -----------------------------------------
@@ -1063,9 +1074,11 @@ def s_tie_141_tests():
     Official user verdicts: 2 sensitive + 7 keep (at most shirtless, no nudity).
     Fails on the pre-#141 tiers: the 7 keep cases landed `review` there
     (behaviour gap - fail-before run showed 7 FAIL).
-    Now the 2 stay `sensitive` and the 7 land `safe`; since #177 a missing
-    second opinion or one below 0.30 is always safe, so nothing reaches the
-    S06 tie-break flow anymore (see s_tie2_177_tests).
+    Since S04 (#46) the 4 second-only-high keeps (R1/R2/R6/R7) route to `review`
+    again: the 114-point ROC shows the same pattern also holds owner-labelled
+    sensitives the detector misses, so no threshold separates them and a human
+    decides. The 3 low-second keeps (R3/R4/R5) stay `safe` under the #177 cut,
+    and the 2 stay `sensitive`.
     """
     with open(os.path.join(ROOT, "tests", "fixtures", "s-tie-141.json"), encoding="utf-8") as fh:
         fx = json.load(fh)
@@ -1082,6 +1095,10 @@ def s_tie_141_tests():
                 frames.append(row)
             got, _ = tiers.unit_tier(frames, th, True)
         want = "sensitive" if c["label"] == "sensitive" else "safe"
+        if c["label"] == "keep" and c["id"] in ("R1", "R2", "R6", "R7"):
+            # second-only-high keeps: ambiguous pattern since #46 (same scores
+            # hold owner-labelled sensitives in the 114-point sample), so review
+            want = "review"
         check("s-tie-141: %s [user=%s] -> %s" % (c["id"], c["label"], want),
               got == want, "got %s (%s)" % (got, (c.get("pattern") or c.get("why", ""))[:60]))
     # boundaries of the bars: the highest user FP sits below rev_det and is
@@ -1106,9 +1123,11 @@ def s_tie2_177_tests():
     showed 16 FAIL; the other 25 cut points were already `safe`).
     Now all 41 cut points (absent second opinion, or below 0.30) land `safe`
     and none of them is owner-labelled sensitive (0 misses; lowest sensitive
-    second 0.3577, highest cut second 0.2058); the rest of the structure is
-    fixed (non-cut points keep their tier, and a second of exactly 0.30 still
-    counts as corroboration for the strong-detector `sensitive` rule).
+    second 0.3577, highest cut second 0.2058). S04 (#46) routes every point with
+    second >= 0.30 to at least `review`: the 9 pre-S04 misses (detector ~0 or
+    below every bar) are now caught, at the cost of flagging the 16 same-pattern
+    not_sensitive points no threshold can separate; the `sensitive` set is
+    untouched (see s04_46_tests for the counts).
     """
     with open(os.path.join(ROOT, "tests", "fixtures", "s-tie2-177.json"), encoding="utf-8") as fh:
         fx = json.load(fh)
@@ -1138,14 +1157,68 @@ def s_tie2_177_tests():
            and abs(min(sens_seconds) - 0.3577) < 1e-12),
           "max-cut=%s min-sens=%s" % (max(cut_seconds), min(sens_seconds)))
     by_idx = {c["idx"]: c for c in cases}
-    check("s-tie2-177: non-cut points keep their tier (structure fixed)",
+    check("s-tie2-177: second >= 0.30 is at least review (#46: 21 was safe, 75 was a miss)",
           frame(by_idx[70]) == "sensitive" and frame(by_idx[60]) == "review"
-          and frame(by_idx[21]) == "safe" and frame(by_idx[57]) == "review"
-          and frame(by_idx[75]) == "safe",
+          and frame(by_idx[21]) == "review" and frame(by_idx[57]) == "review"
+          and frame(by_idx[75]) == "review",
           "70=%s 60=%s 21=%s 57=%s 75=%s" % tuple(frame(by_idx[i]) for i in (70, 60, 21, 57, 75)))
     check("s-tie2-177: exactly 0.30 still corroborates (strong detector stays sensitive)",
           tiers.frame_tier({"det_core": 0.9, "second": 0.30}, th) == "sensitive"
           and tiers.frame_tier({"det_core": 0.9, "second": 0.2999}, th) == "safe")
+
+
+# ---- S04 ROC calibration on the 114 owner-labelled points (issue #46) -----------------
+def s04_46_tests():
+    """Full ROC calibration over the same 114 anonymized points as #177.
+
+    Fails on the pre-S04 tiers: the 9 second-led sensitives land `safe` there
+    (fail-before run against the origin/main tiers showed 9 misses, recall
+    19/28), and the 16 same-pattern not_sensitive points land `safe` too.
+    Now every point with second >= 0.30 is at least `review` (0 misses), the
+    `sensitive` set is byte-identical to the pre-S04 one, and the bar sweep
+    pins why 0.30 is the only defensible lone-second bar.
+    """
+    with open(os.path.join(ROOT, "tests", "fixtures", "s-tie2-177.json"), encoding="utf-8") as fh:
+        fx = json.load(fh)
+    th = tiers.thresholds()
+    cases = fx["cases"]
+    sens = [c for c in cases if c["label"] == "sensitive"]
+    nots = [c for c in cases if c["label"] == "not_sensitive"]
+
+    def frame(c):
+        return tiers.frame_tier({"det_core": c["det"], "det_body": 0.0,
+                                 "det_covered": 0.0, "second": c["second"]}, th)
+
+    missed = sorted(c["idx"] for c in sens if frame(c) == "safe")
+    check("s04-46: 0 misses on 114 points (28 sensitive, recall 28/28)",
+          missed == [], "missed: %s" % missed)
+    flagged_nots = sorted(c["idx"] for c in nots if frame(c) != "safe")
+    check("s04-46: 45 not_sensitive flagged for human review (16 second-led + 29 corroborated)",
+          len(flagged_nots) == 45, "got %d: %s" % (len(flagged_nots), flagged_nots))
+    sens_sens = sorted(c["idx"] for c in sens if frame(c) == "sensitive")
+    nots_sens = sorted(c["idx"] for c in nots if frame(c) == "sensitive")
+    check("s04-46: sensitive set unchanged by S04 (12 sens + 9 nots auto-flagged, precision 12/21)",
+          sens_sens == [70, 74, 81, 83, 88, 91, 93, 94, 95, 96, 103, 107]
+          and nots_sens == [76, 78, 87, 97, 100, 104, 108, 110, 113],
+          "sens=%s nots=%s" % (sens_sens, nots_sens))
+    led = [c for c in cases if c["det"] < 0.50 and (c["second"] or 0) >= 0.30]
+    led_sens = sorted(c["idx"] for c in led if c["label"] == "sensitive")
+    led_nots = sorted(c["idx"] for c in led if c["label"] != "sensitive")
+    check("s04-46: second-led slice is 9 sens + 16 not, all review (no bar splits them)",
+          led_sens == [24, 26, 32, 34, 52, 55, 56, 75, 98]
+          and led_nots == [21, 22, 23, 25, 27, 28, 29, 30, 31, 33, 39, 44, 51, 59, 61, 109]
+          and all(frame(c) == "review" for c in led),
+          "sens=%s nots=%s" % (led_sens, led_nots))
+    by_idx = {c["idx"]: c for c in cases}
+    check("s04-46: adjacent scores cross the label line (0.9933 sens vs 0.9932 not)",
+          abs(by_idx[26]["second"] - by_idx[27]["second"]) < 0.001
+          and frame(by_idx[26]) == frame(by_idx[27]) == "review")
+    check("s04-46: near-tie corroborated pair shares the tier (87 not vs 88 sens)",
+          frame(by_idx[87]) == frame(by_idx[88]) == "sensitive")
+    check("s04-46: lowest sensitive second (0.3577, idx 75) clears the 0.30 bar with drift margin",
+          abs(by_idx[75]["second"] - 0.3577) < 1e-12
+          and (by_idx[75]["second"] - th["rev_second"]) > 0.05
+          and frame(by_idx[75]) == "review")
 
 
 # ---- S06 opt-in agent tie-break ---------------------------------------------------------
@@ -1263,7 +1336,7 @@ def tie_break_tests(work):
           queue.get("schema") == 2 and queue.get("provider") == "host-model"
           and "OPT-IN" in queue.get("consent", "") and queue.get("size") == 384
           and "child" in queue.get("consent", "").lower())
-    check("tie-break: empty queue carries no local paths (#177: nothing disagrees)",
+    check("tie-break: empty queue carries no local paths (nothing disagreeing in this mock)",
           queue.get("units") == [],
           str([sorted(u.keys()) for u in queue.get("units", [])]))
     srcdoc = json.load(open(os.path.join(exp, "review_sources.json"), encoding="utf-8")) \
@@ -1280,7 +1353,7 @@ def tie_break_tests(work):
     for u in plan1["units"]:
         for f in u["files"]:
             bybase[os.path.basename(f["path"])] = u["id"]
-    check("tie-break: no disagreeing units since #177 (detector-only is safe) -> empty queue",
+    check("tie-break: no disagreeing unit in this mock (all review frames agree) -> empty queue (#46)",
           qids == [], str(qids))
     check("tie-break: sensitive/safe/agree-review units are never queued",
           bybase.get("s_agree.jpg") not in qids and bybase.get("e_clean.jpg") not in qids
@@ -1412,9 +1485,10 @@ def tie_break_tests(work):
     for u in plan3b["units"]:
         for f in u["files"]:
             ids3[os.path.basename(f["path"])] = u["id"]
-    check("tie-break: nothing disagreeing since #177 (low/absent second is safe) -> empty queue",
-          r.returncode == 0 and q3b.get("units") == []
-          and tier_of(plan3b, "lukewarm.jpg") == "safe"
+    check("tie-break: second-only-high disagreeing unit is queued (#46: lone second is review, models disagree)",
+          r.returncode == 0
+          and [u["id"] for u in q3b.get("units", [])] == [ids3["lukewarm.jpg"]]
+          and tier_of(plan3b, "lukewarm.jpg") == "review"
           and tier_of(plan3b, "d3_dis.jpg") == "safe"
           and tier_of(plan3b, "nosec.jpg") == "safe"
           and tier_of(plan3b, "agree_hi.jpg") == "review",

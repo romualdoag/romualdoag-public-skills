@@ -171,10 +171,10 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    what cannot be restored. Never purge on your own initiative.
 
 ## Tiers and thresholds
-See `references/thresholds.md` (provisional: recalibrated S-TIE #141 + S-TIE2 cut
-#177, full calibration later in S04 #46). Since S-TIE2, `review` needs a suggestive
-detector AND a corroborating second opinion (>= 0.30); a missing second opinion or
-one below 0.30 is `safe`. Video: `sensitive` needs two hit
+See `references/thresholds.md` (calibrated: S-TIE #141 + S-TIE2 cut #177 + ROC
+calibration S04 #46). `review` needs a corroborating second opinion (>= 0.30),
+with or without detector support; a missing second opinion or one below 0.30 is
+`safe`. Video: `sensitive` needs two hit
 frames at least 1 s apart or one very strong frame; a lone weak hit becomes `review`.
 
 ## Files
