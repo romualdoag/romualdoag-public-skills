@@ -147,6 +147,45 @@ probe_onnxruntime() {
 }
 export -f onnx_cache_dir probe_onnxruntime
 
+# ---- GPU execution providers (S-GPU #182: opt-in via scan.py --gpu-provider; never required) ----
+# Each probe exits 0 (printing the EP detail) when the interpreter that owns
+# onnxruntime - the same selection as probe_onnxruntime - exposes that
+# ExecutionProvider, else 1. No new dependency: CUDA needs the onnxruntime-gpu
+# pip wheel (same per-Python pin as onnxruntime) + the NVIDIA driver/CUDA
+# runtime; DirectML needs the onnxruntime-directml wheel (Windows only);
+# CoreML ships in the onnxruntime macOS wheel (no extra package).
+ort_python() {  # the interpreter whose onnxruntime the scan would use ("" when none)
+  [ -n "${DOCTOR_PYVER:-}" ] && return 1  # simulated runs stay deterministic
+  if [ -n "${MEDIA_SENSITIVE_PYTHON:-}" ]; then
+    command -v "$MEDIA_SENSITIVE_PYTHON" 2>/dev/null || return 1
+  else
+    if command -v python3 >/dev/null 2>&1 && python3 -c 'import onnxruntime' 2>/dev/null </dev/null; then
+      command -v python3 || return 1
+    else
+      py="$(onnx_cache_dir)/venv/$(venv_bindir)/python"
+      [ -x "$py" ] || return 1
+      echo "$py"
+    fi
+  fi
+}
+probe_gpu_ep() {  # $1 = ExecutionProvider name; prints it + the onnxruntime version when present
+  local want="$1" py out
+  py="$(ort_python)" || return 1
+  out="$("$py" -c 'import onnxruntime; print(onnxruntime.__version__ + " [" + ",".join(onnxruntime.get_available_providers()) + "]")' 2>/dev/null </dev/null)" || return 1
+  case "$out" in *"$want"*) echo "$want (onnxruntime $out)"; return 0 ;; *) return 1 ;; esac
+}
+probe_gpu_cuda() { probe_gpu_ep CUDAExecutionProvider; }
+probe_gpu_directml() { probe_gpu_ep DmlExecutionProvider; }
+probe_gpu_coreml() { probe_gpu_ep CoreMLExecutionProvider; }
+export -f ort_python probe_gpu_ep probe_gpu_cuda probe_gpu_directml probe_gpu_coreml
+gpu_note() {  # one summary line: which GPU backends the scan interpreter can actually use
+  case "$HERE" in */media-sensitive/scripts) ;; *) return 0 ;; esac  # shared doctor: GPU is a sensitive-only step
+  local py out
+  py="$(ort_python 2>/dev/null)" || return 0
+  out="$("$py" -c 'import onnxruntime; print(",".join(onnxruntime.get_available_providers()))' 2>/dev/null </dev/null)" || return 0
+  notes+=("gpu providers visible to the scan interpreter: $out (opt-in via scan.py --gpu-provider cpu|auto|cuda|dml|coreml; a missing GPU backend warns and falls back to CPU; same hash-pinned models on every provider)")
+}
+
 # ---- pure-bash JSON helpers (no python3 needed) ----
 jstr() {  # JSON string from $1; non-ASCII/control bytes are dropped so output is always valid
   local s
@@ -241,6 +280,7 @@ onnx_hint() {
 for i in "${!r_name[@]}"; do
   [ "${r_name[$i]}" = onnxruntime ] && [ "${r_status[$i]}" = missing ] && onnx_hint
 done
+gpu_note  # S-GPU: one line naming the EPs the scan interpreter can use (or nothing when onnxruntime is absent)
 
 uniq_words() { printf '%s\n' "$@" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' ' | sed 's/ *$//'; }
 

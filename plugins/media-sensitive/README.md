@@ -34,6 +34,12 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
 - Nenhuma rede durante o scan; pesos baixados uma vez, com SHA-256 fixado, no cache do usuário.
   O scan usa o venv da skill ou o interpretador de `MEDIA_SENSITIVE_PYTHON`; valor inválido
   aborta com erro curto (saída 3), sem traceback. `--mock` ignora a troca (testes não precisam de venv).
+- GPU opt-in (S-GPU #182, CPU padrão): `scan.py --gpu-provider cpu|auto|cuda|dml|coreml`
+  (CUDA = NVIDIA, DirectML = Windows, CoreML = macOS; `auto` tenta GPU e cai para CPU).
+  Backend ausente avisa e usa CPU. Instalar o extra exige consentimento: Linux+NVIDIA =
+  `pip install onnxruntime-gpu==PIN` no venv da skill (mesmo PIN do onnxruntime + driver NVIDIA);
+  Windows = `win-setup.ps1 -Gpu DirectML|CUDA`; macOS = sem pacote extra (CoreML já vem no
+  onnxruntime). `check_prereqs.sh --json` mostra as linhas `gpu-*`; CI roda só CPU + `--mock`.
 - Revisão em escala: `scripts/review_app.py` serve o `review.csv` no navegador local
   (só 127.0.0.1) para rotular Sensível/Não sensível em lote. No Windows nativo
   (sem Git Bash/WSL), siga o `QUICKSTART-WINDOWS.md`.

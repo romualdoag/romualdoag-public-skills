@@ -13,7 +13,9 @@ Usage:
   --progress on|off  stderr download progress (default: on): per-model
                      `fetch: [i/N] name` plus throttled byte counters;
                      stdout is identical either way
-  --list             show the manifest and the cache state
+  --list             show the manifest and the cache state, plus which GPU
+                     execution providers this interpreter can use (S-GPU #182;
+                     same weights on every provider, informational only)
   --allow-unpinned   also accept entries without a published SHA-256 (prints a warning)
   --models-dir DIR   default: $XDG_CACHE_HOME/media-sensitive/models, or
                      ~/Library/Caches/media-sensitive/models on macOS,
@@ -158,6 +160,18 @@ def main(argv=None):
             print("  %-26s %-15s %-8s %-12s %s | cache: %s" % (
                 m["name"], m["role"], m.get("status", "ready"), fmt_size(m.get("size")),
                 m["licence"].split(" (")[0], "ok" if ok else why))
+        # S-GPU (#182): the same hash-pinned weights run on every provider, so
+        # --list also reports which GPU backends this interpreter can use (no
+        # network, informational only; installing a GPU wheel always needs consent).
+        try:
+            import onnxruntime as _ort
+            print("gpu providers visible here: %s" % ",".join(_ort.get_available_providers()))
+        except ImportError:
+            print("gpu providers visible here: onnxruntime not installed (CPU scan needs it first)")
+        print("gpu installs (opt-in, never required): CUDA = pip install onnxruntime-gpu==PIN "
+              "(PIN = onnxruntime pin for your Python; needs the NVIDIA driver); "
+              "Windows DirectML = win-setup.ps1 -Gpu DirectML; macOS CoreML = in the "
+              "onnxruntime wheel already. See check_prereqs.sh --json (gpu-* rows).")
         return 0
 
     chosen = select(models, a.only)

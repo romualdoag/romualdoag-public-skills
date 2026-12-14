@@ -36,6 +36,15 @@ Usage:
                        (by default the scan resumes: units whose files are
                        untouched are reused without re-running the models)
   --mock FILE          classifier scores from a JSON file (tests only; see classify.py)
+  --gpu-provider NAME  opt-in onnxruntime ExecutionProvider: cpu (default),
+                       auto (first available of CUDA, DirectML, CoreML, else
+                       CPU), cuda, dml (= directml, Windows), or coreml
+                       (macOS). A requested GPU backend runs only when the
+                       installed onnxruntime build provides it; otherwise the
+                       scan warns and falls back to CPU. No new dependency:
+                       GPU builds (e.g. onnxruntime-gpu) are never required.
+                       Recorded in plan.json/units.jsonl, so changing it
+                       reprocesses every unit. CI runs CPU + --mock only.
   --progress on|off    stderr progress lines (default: on): `walk: N files`,
                        `exiftool: batch i/k`, per-unit `unidades: [i/N]
                        (f frames) Ts, ETA ~Ms`, plus a heartbeat every 30 s
@@ -967,6 +976,11 @@ def main(argv=None):
     ap.add_argument("--no-resume", action="store_true",
                     help="ignore an existing units.jsonl and scan every unit again")
     ap.add_argument("--mock")
+    ap.add_argument("--gpu-provider", default="cpu",
+                    choices=("cpu", "auto", "cuda", "dml", "directml", "coreml"),
+                    help="opt-in onnxruntime ExecutionProvider (default: cpu; auto tries "
+                         "CUDA/DirectML/CoreML then CPU; a missing GPU backend warns and "
+                         "falls back to CPU)")
     ap.add_argument("--progress", choices=("on", "off"), default="on",
                     help="stderr progress lines (default: on); stdout/plan.json identical either way")
     ap.add_argument("--export-review", default=None)
@@ -1024,7 +1038,8 @@ def main(argv=None):
             sys.exit("cannot use --export-review %s: %s" % (export_dir, exc))
 
     try:
-        backend = classify.load_backend(a.mock, a.models_dir, second_opinion=not a.no_second_opinion)
+        backend = classify.load_backend(a.mock, a.models_dir, second_opinion=not a.no_second_opinion,
+                                        gpu_provider=a.gpu_provider)
     except classify.BackendUnavailable as exc:
         sys.stderr.write(
             "Cannot scan: %s\nNothing was guessed or scanned. Fix with:\n"
@@ -1032,6 +1047,10 @@ def main(argv=None):
             "  python3 %s         # downloads the verified models (asks first)\n" % (
                 exc, os.path.join(HERE, "check_prereqs.sh"), os.path.join(HERE, "fetch_models.py")))
         return 3
+    except ValueError as exc:
+        sys.exit("bad --gpu-provider: %s" % exc)
+    if getattr(backend, "gpu_warning", None):
+        sys.stderr.write("warning: %s\n" % backend.gpu_warning)
     if a.no_blur:
         sys.stderr.write("WARNING: --no-blur: report thumbnails will NOT be blurred. Keep the report private.\n")
     th = tiers.thresholds(a.sensitive_at, a.review_at)

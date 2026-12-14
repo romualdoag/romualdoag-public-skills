@@ -37,6 +37,63 @@ COVERED = ("FEMALE_GENITALIA_COVERED", "FEMALE_BREAST_COVERED")
 DET_SIZE = 320
 DET_SCORE, DET_IOU = 0.25, 0.45
 
+# S-GPU (#182): opt-in onnxruntime ExecutionProviders. CPU is the default and
+# the only path CI exercises (runners have no GPU). GPU backends activate only
+# when the installed onnxruntime build provides them; otherwise the scan warns
+# on stderr and falls back to CPU. No new dependency: onnxruntime-gpu and
+# friends are never required.
+GPU_PROVIDER_ALIASES = {
+    "cpu": "cpu",
+    "cuda": "cuda",
+    "dml": "dml",
+    "directml": "dml",
+    "coreml": "coreml",
+}
+GPU_EP_FOR = {
+    "cuda": "CUDAExecutionProvider",
+    "dml": "DmlExecutionProvider",
+    "coreml": "CoreMLExecutionProvider",
+}
+GPU_AUTO_ORDER = ("cuda", "dml", "coreml")
+CPU_EP = "CPUExecutionProvider"
+
+
+def normalize_gpu_provider(value):
+    """Canonical provider key ('cpu'|'auto'|'cuda'|'dml'|'coreml'). Raises ValueError."""
+    key = (value or "").strip().lower()
+    if key == "auto":
+        return "auto"
+    key = GPU_PROVIDER_ALIASES.get(key, None)
+    if key is None:
+        raise ValueError(
+            "unknown --gpu-provider %r (expected one of: cpu, auto, cuda, dml, directml, coreml)" % (value,))
+    return key
+
+
+def resolve_execution_providers(requested="cpu", available=()):
+    """Pure provider resolution (no onnxruntime import; `available` = ort.get_available_providers()).
+
+    Returns (providers, used, warning): `providers` is the list for
+    InferenceSession (requested GPU EP first + CPU fallback, so a missing
+    kernel still runs); `used` is the canonical key actually selected
+    ('cpu' on fallback); `warning` names the fallback or None.
+    """
+    key = normalize_gpu_provider(requested)
+    have = set(available or ())
+    if key == "cpu":
+        return ([CPU_EP], "cpu", None)
+    if key == "auto":
+        for cand in GPU_AUTO_ORDER:
+            if GPU_EP_FOR[cand] in have:
+                return ([GPU_EP_FOR[cand], CPU_EP], cand, None)
+        return ([CPU_EP], "cpu", None)
+    ep = GPU_EP_FOR[key]
+    if ep in have:
+        return ([ep, CPU_EP], key, None)
+    return ([CPU_EP], "cpu",
+            "GPU provider %r (%s) is not available in this onnxruntime build; "
+            "falling back to CPU (install the matching onnxruntime build to use it)" % (key, ep))
+
 
 class BackendUnavailable(Exception):
     pass
@@ -45,12 +102,20 @@ class BackendUnavailable(Exception):
 class MockBackend:
     name = "mock"
 
-    def __init__(self, path, second_opinion=True):
+    def __init__(self, path, second_opinion=True, gpu_provider="cpu"):
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         self.files = data.get("files", {})
         self.second_on = data.get("second_opinion", True) and second_opinion
-        self.info = {"backend": "mock"}
+        # Mock ignores execution: scores come from JSON. The flag is still
+        # validated + recorded so `--gpu-provider` never changes mock verdicts
+        # and a provider change still invalidates the resume journal.
+        self.gpu_requested = normalize_gpu_provider(gpu_provider)
+        self.providers = [CPU_EP]
+        self.gpu_used = "cpu"
+        self.gpu_warning = None
+        self.info = {"backend": "mock", "gpu_provider": self.gpu_requested,
+                     "gpu_used": "cpu", "execution_providers": [CPU_EP]}
         self.call_log = data.get("call_log")  # tests: JSON-lines file of every frame handed to the classifier
         self._lock = threading.Lock()  # S-PAR: one line per frame stays intact under --jobs N
 
@@ -135,7 +200,8 @@ def softmax(x):
 class RealBackend:
     name = "onnx"
 
-    def __init__(self, models_dir, manifest=fm.DEFAULT_MANIFEST, second_opinion=True):
+    def __init__(self, models_dir, manifest=fm.DEFAULT_MANIFEST, second_opinion=True,
+                 gpu_provider="cpu"):
         try:
             import numpy as np
             import onnxruntime as ort
@@ -151,18 +217,27 @@ class RealBackend:
             if not ok:
                 raise BackendUnavailable("%s model not ready: %s (%s)" % (role, e["name"] if e else role, why))
             self.entries[role] = e
+        try:
+            available = list(ort.get_available_providers())
+        except Exception:
+            available = [CPU_EP]
+        self.gpu_requested = normalize_gpu_provider(gpu_provider)
+        self.providers, self.gpu_used, self.gpu_warning = resolve_execution_providers(
+            self.gpu_requested, available)
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
         self.det = ort.InferenceSession(fm.model_path(models_dir, self.entries["detector"]), opts,
-                                        providers=["CPUExecutionProvider"])
+                                        providers=list(self.providers))
         self.sec = None
         if second_opinion:
             e = self.entries["second-opinion"]
             self.sec = ort.InferenceSession(fm.model_path(models_dir, e), opts,
-                                            providers=["CPUExecutionProvider"])
+                                            providers=list(self.providers))
             self.pre = e["preprocess"]
         self.info = {"backend": "onnx",
-                     "models": {r: {"name": e["name"], "sha256": e["sha256"]} for r, e in self.entries.items()}}
+                     "models": {r: {"name": e["name"], "sha256": e["sha256"]} for r, e in self.entries.items()},
+                     "gpu_provider": self.gpu_requested, "gpu_used": self.gpu_used,
+                     "execution_providers": list(self.providers)}
 
     def _detect(self, png):
         np = self.np
@@ -190,7 +265,8 @@ class RealBackend:
         return res
 
 
-def load_backend(mock=None, models_dir=None, second_opinion=True):
+def load_backend(mock=None, models_dir=None, second_opinion=True, gpu_provider="cpu"):
     if mock:
-        return MockBackend(mock, second_opinion)
-    return RealBackend(models_dir or fm.default_models_dir(), second_opinion=second_opinion)
+        return MockBackend(mock, second_opinion, gpu_provider)
+    return RealBackend(models_dir or fm.default_models_dir(), second_opinion=second_opinion,
+                       gpu_provider=gpu_provider)
