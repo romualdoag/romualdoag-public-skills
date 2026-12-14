@@ -94,7 +94,8 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    each group shows how many items a batch vote resolves. Every vote (single or batch) is
    appended to `labels.csv` (`path,label,max_detector,max_second_opinion,evidence,tier` -
    the format feeding the S04 calibration fixtures) immediately, and a re-run resumes from
-   it. The `/media` endpoint serves only files listed in `review.csv`.
+   it. Pass `labels.csv` straight to `apply.py --only` (only `label == sensitive` rows
+   are selected). The `/media` endpoint serves only files listed in `review.csv`.
 5. **Tie-break (opt-in, only if the user asks)** - `review` units where the two local
    models genuinely disagree can get a second opinion from the host agent's model:
    one model finds the frame suggestive, the other does not (units both models
@@ -135,7 +136,8 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
      (b) **move** to `_sensivel/YYYY/` under a destination root, (c) **quarantine** in
      `_sensivel/_quarentena/` (for later removal).
    - Tiers: `sensitive` only (default) or `sensitive,review`; or an explicit list: the user edits
-     `review.csv` (decision column `sensitive`) and you pass `--only review.csv`.
+     `review.csv` (decision column `sensitive`) and you pass `--only review.csv` - a
+     `labels.csv` from the review UI works directly too (`label` column `sensitive`).
    - For (b)/(c): the destination root `--dest` (never inside a Photos library or a reference folder).
    - Reference folders to protect (`--reference DIR`, repeatable).
 7. **Dry run** - `python3 scripts/apply.py OUT/plan.json --disposition rename --tiers sensitive`

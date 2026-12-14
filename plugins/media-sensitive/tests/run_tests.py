@@ -1048,6 +1048,7 @@ def run(work):
     takeout_sidecar_tests(work)
     tie_break_tests(work)
     review_app_tests(work)
+    s_label2_tests(work)
     s_tie_141_tests()
 
 
@@ -2584,6 +2585,82 @@ def review_app_tests(work):
         check("review_app: review.csv without a path column is refused", False)
     except ValueError:
         check("review_app: review.csv without a path column is refused", True)
+
+
+# ---- S-LABEL2: apply --only accepts labels.csv (#178) ------------------------------------
+def s_label2_tests(work):
+    """S-LABEL2 (#178): select_units accepts labels.csv directly (label==sensitive is
+    decision==sensitive); review.csv with/without a decision column keeps its behaviour.
+    Fails on the previous apply.py (no `label` column: a mixed labels.csv selects ALL
+    rows, including not_sensitive - the dangerous behaviour this card fixes)."""
+    lib = os.path.join(work, "slabel2_lib")
+    out = os.path.join(work, "slabel2_out")
+    os.makedirs(out, exist_ok=True)
+    put(lib, "s1.jpg", b"slabel2-1")
+    put(lib, "s2.jpg", b"slabel2-2")
+    put(lib, "s3.jpg", b"slabel2-3")
+    plan_path = os.path.join(out, "plan.json")
+    plan = mkplan(plan_path, lib, [
+        ("sensitive", [("s1.jpg", "image")], [], {}),
+        ("review", [("s2.jpg", "image")], [], {}),
+        ("review", [("s3.jpg", "image")], [], {})])
+    p1 = os.path.join(lib, "s1.jpg")
+    p2 = os.path.join(lib, "s2.jpg")
+    p3 = os.path.join(lib, "s3.jpg")
+
+    labels = os.path.join(work, "slabel2_labels.csv")
+    with open(labels, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["path", "label", "max_detector", "max_second_opinion", "evidence", "tier"])
+        w.writerow([p1, "sensitive", "0.90", "0.85", "exposed region detected", "review"])
+        w.writerow([p2, "not_sensitive", "0.62", "0.04", "covered region detected", "review"])
+        w.writerow([p3, " Sensitive ", "0.70", "0.60", "exposed region detected", "review"])
+    sel = ap.select_units(plan, ["sensitive"], labels)
+    check("s-label2: labels.csv selects only label==sensitive (strip/case-insensitive)",
+          sorted(u["files"][0]["path"] for u in sel) == sorted([p1, p3]),
+          str([u["files"][0]["path"] for u in sel]))
+
+    nodec = os.path.join(work, "slabel2_nodec.csv")
+    with open(nodec, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["tier", "path"])
+        w.writerow(["sensitive", p1])
+        w.writerow(["review", p2])
+    sel = ap.select_units(plan, ["sensitive"], nodec)
+    check("s-label2: review.csv without decision still selects every row",
+          sorted(u["files"][0]["path"] for u in sel) == sorted([p1, p2]),
+          str([u["files"][0]["path"] for u in sel]))
+
+    dec = os.path.join(work, "slabel2_dec.csv")
+    with open(dec, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["tier", "path", "decision (keep / sensitive)"])
+        w.writerow(["sensitive", p1, "sensitive"])
+        w.writerow(["review", p2, "keep"])
+    sel = ap.select_units(plan, ["sensitive"], dec)
+    check("s-label2: review.csv with decision selects only decision==sensitive",
+          [u["files"][0]["path"] for u in sel] == [p1],
+          str([u["files"][0]["path"] for u in sel]))
+
+    both = os.path.join(work, "slabel2_both.csv")
+    with open(both, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["path", "label", "decision"])
+        w.writerow([p1, "sensitive", "keep"])
+        w.writerow([p2, "not_sensitive", "sensitive"])
+    sel = ap.select_units(plan, ["sensitive"], both)
+    check("s-label2: decision wins when a file carries both columns",
+          [u["files"][0]["path"] for u in sel] == [p2],
+          str([u["files"][0]["path"] for u in sel]))
+
+    r = run_apply([plan_path, "--disposition", "rename", "--only", labels])
+    check("s-label2: --only labels.csv dry-run renames only the sensitive labels",
+          r.returncode == 0 and "s1.nsfw.jpg" in r.stdout
+          and "s3.nsfw.jpg" in r.stdout and "s2.nsfw" not in r.stdout,
+          (r.stdout + r.stderr)[-500:])
+    check("s-label2: --only labels.csv dry run changes nothing",
+          len(snap(lib)) == 3 and all("nsfw" not in k for k in snap(lib)),
+          str(sorted(snap(lib))))
 
 
 if __name__ == "__main__":
