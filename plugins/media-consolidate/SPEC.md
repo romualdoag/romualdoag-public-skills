@@ -252,6 +252,13 @@ Decisions store the choice (e.g. `disposition: rename`), never quotes of user te
 - Interrupted **sibling scan**: re-run the scan (scans are read-only; each
   sibling journals incrementally and resumes by itself; dedup `--cache`
   makes it cheaper).
+- Incremental **sibling scan** (issue #205): `consolidate.py scan|rescan STAGE
+  --incremental [--since 7d|2026-11-01|1700000000] [--state-file FILE]`
+  forwards the flags to the dedup/organize/sensitive/convert sibling scans
+  (repair and intake keep their native journal resume; repair takes no
+  passthrough options). Only new/modified files cost full work; outputs stay
+  complete, and each stage records its own `scan-state.json` pointer beside
+  its plan. Full scans stay the default.
 - Interrupted **apply**: every sibling apply is idempotent and journals per unit, so the orchestrator
   re-runs the same apply with the same token (token still valid because plan + dry-run unchanged);
   status `applying` -> `applied` only when the sibling exits 0 (exit 3 = partial refusals -> show them,

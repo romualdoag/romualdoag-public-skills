@@ -11,6 +11,7 @@ Usage:
         [--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox]
         [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City] [--progress on|off]
         [--jobs N]
+        [--incremental] [--since AGE|DATE] [--state-file FILE]
 
 ffmpeg/ffprobe: --ffmpeg/--ffprobe, else env MEDIA_CONVERT_FFMPEG / MEDIA_CONVERT_FFPROBE,
 else `ffmpeg`/`ffprobe` on PATH.
@@ -54,6 +55,19 @@ PLAN_DIR/units.jsonl; re-running the same command reuses journaled units
 whose file stat and settings still match, so interrupt (Ctrl+C exits 130
 with the progress kept) + re-run produces the same plan.json/report.*
 as one uninterrupted run. Changed settings reprocess the affected units.
+
+Incremental (issue #205): `--incremental` probes only new/modified files
+at full cost - everything else reuses the journal above and the shared
+content cache. Outputs stay complete (same plan.json/report.* as a full
+run); the run additionally records a top-level `plan.json: incremental`
+block {mode/since/reused/processed}, a summary line, and the state pointer
+in PLAN_DIR/scan-state.json (or --state-file). `--since 7d|2026-11-01|
+1700000000` bounds the rescan: journal hits newer than the cutoff are
+re-probed, older hits stay reused. New paths are always probed even when
+their mtime predates the pointer (Takeout extraction preserves old dates:
+the journal seen-set, not the mtime, decides "new"). Full scans stay the
+default: without --incremental nothing changes (no state file, no new plan
+keys, byte-identical outputs).
 """
 import argparse
 import copy
@@ -342,6 +356,16 @@ def parse_args(argv):
                     help="stderr progress counters (i/N per phase + heartbeats); 'off' silences stderr, plan.json is identical either way")
     ap.add_argument("--jobs", type=int, default=1,
                     help="probe N files in parallel (default 1 = serial; outputs are byte-identical for any N)")
+    ap.add_argument("--incremental", action="store_true",
+                    help="process only new/modified files at full cost; the rest reuses "
+                         "units.jsonl and the shared cache (complete outputs, pointer in "
+                         "PLAN_DIR/scan-state.json)")
+    ap.add_argument("--since", default=None,
+                    help="with --incremental (implied): re-probe journal hits newer than this "
+                         "cutoff - relative (7d/24h/30m), epoch seconds, or ISO date/datetime")
+    ap.add_argument("--state-file", default=None,
+                    help="with --incremental (implied): state-pointer location "
+                         "(default: PLAN_DIR/scan-state.json)")
     a = ap.parse_args(argv)
     if a.jobs is None:
         a.jobs = 1
@@ -863,6 +887,30 @@ def scan(a):
         jobs = 1
     if jobs < 1:
         sys.exit("--jobs must be >= 1")
+    # ---- incremental state (issue #205) -------------------------------------
+    # The pointer never gates correctness: a journal miss is always probed
+    # (new paths even with old mtimes - Takeout extraction preserves old
+    # dates, so the journal seen-set, not the mtime, decides "new"). --since
+    # only forces re-probing of journal hits newer than the cutoff; older
+    # hits stay reused. Incremental flags stay out of `settings`, so the
+    # settings fingerprint (and resume) is mode-independent. Full runs skip
+    # all of this entirely.
+    incremental = getattr(a, "incremental", False) or \
+        getattr(a, "since", None) is not None or getattr(a, "state_file", None) is not None
+    incr_since_ns, incr_path = None, None
+    if incremental:
+        incr_path = ml.resolve_state_path(a.out, getattr(a, "state_file", None))
+        if getattr(a, "since", None) is not None:
+            try:
+                incr_since_ns = ml.parse_since(a.since)
+            except ValueError as exc:
+                sys.exit(str(exc))
+        else:
+            prev_state = ml.load_scan_state(incr_path, "media-convert")
+            incr_since_ns = prev_state.get("since_ns") if prev_state else None
+        if incr_since_ns is None:
+            _stderr("incremental: no prior state - probing everything "
+                    "(pointer saved for the next run)")
     shash = settings_fingerprint(st)
     os.makedirs(a.out, exist_ok=True)
     jpath = os.path.join(os.path.abspath(a.out), UNITS_JOURNAL)
@@ -878,14 +926,21 @@ def scan(a):
     by_pos = {}
     probe_args = []  # (pos, i, root, kind, p): units the pool must probe
     reused = restatted = 0
+    max_ns = 0
     for pos, (i, root, kind, p) in enumerate(entries):
         rel = nfc(os.path.relpath(p, root))
         if kind == "file":
             size, mtime_ns = pre[p][1].st_size, pre[p][1].st_mtime_ns
+            if mtime_ns and mtime_ns > max_ns:
+                max_ns = mtime_ns
         else:
             size, mtime_ns = None, None
         rec = prev.get((root, rel, kind))
-        if rec is not None and journal_reusable(rec, kind, size, mtime_ns):
+        # --since: re-probe hits touched after the cutoff (bounded rescan);
+        # older hits stay reused, misses always probe.
+        forced = (incremental and incr_since_ns is not None and mtime_ns is not None
+                  and mtime_ns > incr_since_ns)
+        if rec is not None and journal_reusable(rec, kind, size, mtime_ns) and not forced:
             items[pos] = copy.deepcopy(rec["item"])
             reused += 1
         else:
@@ -945,6 +1000,14 @@ def scan(a):
             "created": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "tool_versions": versions, "settings": st,
             "roots": roots, "references": refs, "items": items}
+    if incremental:
+        # Complete outputs, like a full run: only new/modified units were
+        # probed at full cost, the rest came from the journal/cache.
+        plan["incremental"] = {"mode": "incremental",
+                               "since": getattr(a, "since", None),
+                               "since_ns": incr_since_ns,
+                               "reused": reused, "processed": len(entries) - reused,
+                               "state_file": incr_path, "max_ns": max_ns or None}
     return plan
 
 
@@ -1081,6 +1144,13 @@ def write_reports(plan, out, quality_map=None):
             for it in sel:
                 w.writerow(row(it))
     lines = summary_lines(plan, after_apply=quality_map is not None)
+    if plan.get("incremental"):
+        # Counts only, never file names (privacy: summary.txt is pasted into PRs).
+        inc = plan["incremental"]
+        lines.append("incremental: %d unit(s) reused from the journal, %d probed at full cost; "
+                     "pointer saved to %s"
+                     % (inc["reused"], inc["processed"],
+                        os.path.basename(inc["state_file"] or ml.SCAN_STATE_NAME)))
     with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
     html_text, _ = render_report_html(plan, quality_map)
@@ -1098,7 +1168,16 @@ def main(argv=None):
         _stderr("interrupted: progress kept in %s; re-run the same command to resume" %
                 os.path.join(os.path.abspath(a.out), UNITS_JOURNAL))
         return 130
-    print(write_reports(plan, a.out))
+    text = write_reports(plan, a.out)
+    if plan.get("incremental"):
+        # State pointer for the next --incremental run (only on success: an
+        # interrupted run keeps the previous pointer via its journal).
+        inc = plan["incremental"]
+        pointer = inc.get("max_ns") or inc.get("since_ns") or time.time_ns()
+        ml.save_scan_state(inc["state_file"], "media-convert",
+                           [os.path.abspath(r) for r in a.roots], pointer,
+                           {"reused": inc["reused"], "processed": inc["processed"]})
+    print(text)
     if getattr(a, "progress", "on") == "on":
         _stderr("[scan 4/4] write: plan.json (%d items)" % len(plan["items"]))
     return 0

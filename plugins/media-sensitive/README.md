@@ -30,7 +30,9 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   como `repair-first` (aparecem em `skipped` com o motivo).
 - Saídas em pasta separada: `plan.json`, `report.csv`, `report.html` (miniaturas **borradas**),
   `summary.txt`, `review.csv`, `units.jsonl` (diário de checkpoint: repetir o scan retoma
-  de onde parou; `--no-resume` força tudo de novo; `--jobs N` paraleliza por unidade).
+  de onde parou; `--no-resume` força tudo de novo; `--incremental` só processa o
+  novo/modificado com saídas completas e apontador `scan-state.json`; `--since
+  7d|...` reprocessa o que mudou depois do corte; `--jobs N` paraleliza por unidade).
 - Nenhuma rede durante o scan; pesos baixados uma vez, com SHA-256 fixado, no cache do usuário.
   O scan usa o venv da skill ou o interpretador de `MEDIA_SENSITIVE_PYTHON`; valor inválido
   aborta com erro curto (saída 3), sem traceback. `--mock` ignora a troca (testes não precisam de venv).

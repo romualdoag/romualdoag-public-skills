@@ -17,6 +17,8 @@ Checks:
   9. win-setup.ps1 tests (tests/test_win_setup.py): BR mirror first + default
      fallback, curl progress with retry/timeout, skip-if-present, same
      downloader for both ffmpeg variants (static text checks, every OS)
+  10. incremental-state tests (tests/test_incremental_state.py): shared
+     --incremental pointer helpers (parse_since/load/save/changed_since)
 Python 3.9+ standard library only.
 """
 import filecmp
@@ -176,6 +178,13 @@ def check_shared_cache():
         fail(msg)
 
 
+def check_incremental_state():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_incremental_state
+    for msg in test_incremental_state.run_all():
+        fail(msg)
+
+
 def check_install():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import test_install
@@ -225,6 +234,7 @@ def main():
     check_shared_copies()
     check_doctor()
     check_shared_cache()
+    check_incremental_state()
     check_install()
     check_medialib_real()
     check_windows_paths()

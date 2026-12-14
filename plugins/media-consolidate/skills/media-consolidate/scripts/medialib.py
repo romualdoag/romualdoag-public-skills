@@ -2512,6 +2512,112 @@ def find_unmatched_excludes(path, scanned_paths):
             if not (_expand_exclude_entry(line, base) & scanned_keys)]
 
 
+# ------------------------------------------------------------------ incremental state
+# Per-scan pointer for incremental runs (issue #205): only new/modified files
+# cost expensive work, everything else reuses the scan journals and the shared
+# cache; full scans stay the default. One small JSON file per scan
+# (<out>/scan-state.json unless --state-file overrides it):
+# {"v", "tool", "updated", "since_ns", "roots", "counts"}.
+# Portable on purpose: json + os.replace atomic writes, no symlinks, no fcntl,
+# no platform-only calls - macOS and native Windows alike. A missing, corrupt
+# or foreign-tool state file loads as None: the scan falls back to a full-cost
+# run, never a crash, never silently skipping files.
+SCAN_STATE_VERSION = 1
+SCAN_STATE_NAME = "scan-state.json"
+
+
+def parse_since(text, now=None):
+    """Cutoff for `--since` as mtime nanoseconds: relative (`90s`, `30m`,
+    `24h`, `7d`, `1w`), epoch seconds (`1700000000`, floats allowed) or an
+    ISO date/datetime (`2026-11-01`, `2026-11-01T10:30:00`; naive means local
+    time). Raises ValueError on anything else."""
+    if text is None:
+        raise ValueError("--since needs a value (e.g. 7d, 2026-11-01)")
+    text = str(text).strip()
+    if not text:
+        raise ValueError("--since needs a value (e.g. 7d, 2026-11-01)")
+    if now is None:
+        now = time.time_ns()
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([smhdwSMHDW])$", text)
+    if m:
+        amount, unit = float(m.group(1)), m.group(2).lower()
+        secs = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 7 * 86400}[unit]
+        return int(now - amount * secs * 1e9)
+    if re.match(r"^[0-9]+(?:\.[0-9]+)?$", text):
+        try:
+            return int(float(text) * 1e9)
+        except (ValueError, OverflowError):
+            pass
+    try:
+        parsed = dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+        return int(parsed.timestamp() * 1e9)
+    raise ValueError("bad --since %r: use a relative age (90s/30m/24h/7d/1w), "
+                     "epoch seconds, or ISO date/datetime (2026-11-01)" % text)
+
+
+def resolve_state_path(out, explicit):
+    """State-file path: an explicit --state-file wins, else <out>/scan-state.json."""
+    if explicit:
+        return os.path.abspath(explicit)
+    return os.path.join(os.path.abspath(out), SCAN_STATE_NAME)
+
+
+def load_scan_state(path, tool):
+    """The stored pointer, or None when there is none usable (missing file,
+    unreadable, corrupt JSON, newer version, or written by another tool):
+    callers then run at full cost and rewrite the state, never crashing."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(data, dict) or data.get("v") != SCAN_STATE_VERSION
+            or data.get("tool") != tool
+            or not isinstance(data.get("since_ns"), int)):
+        return None
+    return data
+
+
+def save_scan_state(path, tool, roots, since_ns, counts=None):
+    """Atomically write the state pointer (tmp file + os.replace, so a kill
+    can only leave the previous valid state behind). Warns and returns False
+    on any error instead of failing the scan; returns True when written."""
+    try:
+        parent = os.path.dirname(os.path.abspath(path))
+        os.makedirs(parent, exist_ok=True)
+        payload = {"v": SCAN_STATE_VERSION, "tool": tool,
+                   "updated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                   "since_ns": int(since_ns),
+                   "roots": sorted(os.path.abspath(r) for r in (roots or [])),
+                   "counts": dict(counts or {})}
+        tmp = os.path.join(parent, ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n")
+        os.replace(tmp, path)
+        return True
+    except (OSError, ValueError, TypeError) as exc:
+        print("warning: cannot write scan state %s (%s) - continuing" % (path, exc),
+              file=sys.stderr)
+        return False
+
+
+def changed_since(path, since_ns, st=None):
+    """True when `path` is newer than the pointer (strict mtime_ns compare):
+    missing files count as changed (processed, never silently skipped)."""
+    if since_ns is None:
+        return True
+    try:
+        stamp = st.st_mtime_ns if st is not None else os.stat(path).st_mtime_ns
+    except OSError:
+        return True
+    return stamp > since_ns
+
+
 # ------------------------------------------------------------------ progress
 QUIET_ENV = "MEDIA_QUIET"
 

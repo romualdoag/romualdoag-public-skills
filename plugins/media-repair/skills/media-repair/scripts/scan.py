@@ -4,6 +4,7 @@
 Usage:
     python3 -I scan.py ROOT... --out DIR [--jobs N] [--full | --fast] [--apple]
                      [--min-age MINUTES] [--cache FILE | --no-cache]
+                     [--incremental] [--since AGE|DATE] [--state-file FILE]
 
 Walks every ROOT, runs diagnose.py on every media file and stores one line per
 file in <DIR>/diagnose.jsonl (path, size, mtime, sha256, verdict, findings),
@@ -23,11 +24,24 @@ mtime) still match and whose mode (fast/full/default + apple) matches the
 current flags. Parallel workers (--jobs N) commit in walk submission order
 (R-PAR #165), so journal append order is deterministic for any N. Transient
 ERROR lines and time-dependent SKIPPED (min-age)
-lines are never reused. At the end the journal is rewritten atomically in
-walk order, so an interrupted-and-resumed scan is byte-identical to a full
-run (diagnose.jsonl + repair-list.csv; stats.json/summary.txt legitimately
+lines are never reused. At the end the journal is rewritten atomically in walk order, so an
+interrupted-and-resumed scan is byte-identical to a full run
+(diagnose.jsonl + repair-list.csv; stats.json/summary.txt legitimately
 reflect the last run's diagnosed/reused counts). Ctrl+C flushes the journal
 and exits 130 with a resume hint instead of a traceback.
+
+Incremental (issue #205): `--incremental` diagnoses only new/modified files
+at full cost - everything else reuses the journal above and the shared cache,
+so a growing library costs ~0 for settled files. Outputs stay complete;
+the run additionally records `stats.json: incremental` {mode/since/
+reused/diagnosed}, a summary line, and the state pointer in
+--out/scan-state.json (or --state-file). `--since 7d|2026-11-01|1700000000`
+bounds the rescan: journal hits newer than the cutoff are re-diagnosed,
+older hits stay reused. New paths are always diagnosed even when their mtime
+predates the pointer (Takeout extraction preserves old dates: the journal
+seen-set, not the mtime, decides "new"). Full scans stay the default:
+without --incremental nothing changes (no state file, byte-identical
+outputs).
 
 Cost controls, in order:
   1. cloud placeholders (macOS dataless / sparse stubs) and files younger
@@ -69,15 +83,18 @@ PROGRESS_EVERY_S = 1.0
 
 
 def parse(argv):
-    roots, opt, i = [], {"jobs": 4, "min_age": 10.0, "cache": None, "no_cache": False}, 0
+    roots, opt, i = [], {"jobs": 4, "min_age": 10.0, "cache": None, "no_cache": False,
+                         "incremental": False, "since": None, "state_file": None}, 0
     while i < len(argv):
         a = argv[i]
-        if a in ("--out", "--jobs", "--min-age", "--cache"):
+        if a in ("--out", "--jobs", "--min-age", "--cache", "--since", "--state-file"):
             if i + 1 >= len(argv):
                 sys.exit(f"{a} needs a value")
             opt[a[2:].replace("-", "_")] = argv[i + 1]
+            if a in ("--since", "--state-file"):
+                opt["incremental"] = True
             i += 2
-        elif a in ("--full", "--fast", "--apple", "--no-cache"):
+        elif a in ("--full", "--fast", "--apple", "--no-cache", "--incremental"):
             opt[a[2:].replace("-", "_")] = True
             i += 1
         elif a.startswith("--"):
@@ -210,6 +227,27 @@ def main():
     # mode so a flag change re-processes instead of reusing stale verdicts.
     cache_key = CACHE_KEY + ":%s%s" % (mode, ":apple" if apple else "")
 
+    # ---- incremental state (issue #205) -------------------------------------
+    # The pointer never gates correctness: a journal miss is always diagnosed
+    # (new paths even with old mtimes - Takeout extraction preserves old
+    # dates, so the journal seen-set, not the mtime, decides "new"). --since
+    # only forces re-diagnosis of journal hits newer than the cutoff; older
+    # hits stay reused. Full runs skip all of this entirely.
+    incr_since_ns, incr_path, incr_forced_n = None, None, 0
+    if opt.get("incremental"):
+        incr_path = ml.resolve_state_path(out, opt.get("state_file"))
+        if opt.get("since") is not None:
+            try:
+                incr_since_ns = ml.parse_since(opt["since"])
+            except ValueError as exc:
+                sys.exit(str(exc))
+        else:
+            prev_state = ml.load_scan_state(incr_path, "media-repair")
+            incr_since_ns = prev_state.get("since_ns") if prev_state else None
+        if incr_since_ns is None:
+            print("incremental: no prior state - diagnosing everything "
+                  "(pointer saved for the next run)", file=sys.stderr)
+
     prev = {}
     jl_path = os.path.join(out, "diagnose.jsonl")
     if os.path.isfile(jl_path):
@@ -270,7 +308,8 @@ def main():
             skipped_fresh += 1
         else:
             old = prev.get(path)
-            if old is not None and _reusable(old, st, mode, apple):
+            if old is not None and _reusable(old, st, mode, apple) and not (
+                    incr_since_ns is not None and ml.changed_since(path, incr_since_ns, st)):
                 records[path] = old
                 reused += 1
             else:
@@ -460,6 +499,23 @@ def main():
              "mode": "fast" if opt.get("fast") else ("full" if opt.get("full") else "default"),
              "min_age_min": min_age,
              "elapsed_s": round(time.time() - t0, 1)}
+    if opt.get("incremental"):
+        # Complete outputs, like a full run: only new/modified files were
+        # diagnosed at full cost, the rest came from the journal/cache.
+        stats["incremental"] = {"mode": "incremental", "since": opt.get("since"),
+                                "since_ns": incr_since_ns,
+                                "reused": reused, "diagnosed": diagnosed,
+                                "state_file": incr_path}
+        max_ns = incr_since_ns or 0
+        for rec in records.values():
+            stamp = rec.get("mtime_ns") or 0
+            if stamp > max_ns:
+                max_ns = stamp
+        if max_ns <= 0:
+            max_ns = time.time_ns()
+        ml.save_scan_state(incr_path, "media-repair",
+                           [os.path.abspath(r) for r in roots], max_ns,
+                           {"reused": reused, "diagnosed": diagnosed})
     with open(os.path.join(out, "stats.json"), "w", encoding="utf-8") as fh:
         json.dump(stats, fh, indent=2, ensure_ascii=False)
     with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
@@ -472,6 +528,9 @@ def main():
         fh.write(f"  {'cache hits':16s} {cache_hits}\n")
         fh.write(f"  {'skipped placeholder':16s} {skipped_ph}\n")
         fh.write(f"  {'skipped fresh':16s} {skipped_fresh}\n")
+        if opt.get("incremental"):
+            fh.write(f"  {'incremental':16s} {reused} reused, {diagnosed} diagnosed at full cost; "
+                     f"pointer saved to {os.path.basename(incr_path or ml.SCAN_STATE_NAME)}\n")
         fh.write("repair-list.csv lists the non-OK files (local only).\n")
     with open(os.path.join(out, "repair-list.csv"), "w", encoding="utf-8", newline="") as fh:
         w = csv.writer(fh)
