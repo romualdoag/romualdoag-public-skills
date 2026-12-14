@@ -637,10 +637,15 @@ def cuda_runtime_tests(work):
     Owner-PC finding: the wheel installed is NOT the gate - the CUDA EP only
     appears when cublasLt64_13.dll / cudnn64_9.dll actually LOAD (Error 126
     until the nvidia bin dirs are on PATH), so the setup diagnoses
-    disk-vs-PATH instead of trusting the wheel. Fails on the previous
-    win-setup.ps1, which stopped at a manual-install message after the wheel
-    (verified fail-before: every static check below fails on origin/main's
-    win-setup.ps1, which has no pip/winget/manual steps)."""
+    disk-vs-PATH instead of trusting the wheel. The DLLs are located by FILE
+    NAME (recursive glob under site-packages\nvidia): the per-wheel sublayout
+    moves (cuBLAS ships at nvidia\cu13\bin\x86_64 on the 1.32/CUDA-13
+    wheels), so fixed subpaths missed it and the EP stayed invisible.
+    Fails on the previous win-setup.ps1, which stopped at a manual-install
+    message after the wheel (verified fail-before: every static check below
+    fails on origin/main's win-setup.ps1, which has no pip/winget/manual
+    steps; the glob checks also fail on the fixed-subpath version, which
+    misses cublasLt64_13.dll under the cu13 layout)."""
     ps1 = open(os.path.join(SCRIPTS, "win-setup.ps1"), encoding="utf-8-sig").read()
 
     def _fn_body(src, name):
@@ -670,6 +675,12 @@ def cuda_runtime_tests(work):
     check("cuda runtime: the gate is the DLLs loading (cublasLt64_13.dll), not the wheel",
           "cublasLt64_13.dll" in diag_body and "cudnn64_9.dll" in diag_body
           and "126" in diag_body and "Find-CudaDllState" in body, diag_body[:300])
+    glob_body = _fn_body(ps1, "Find-NvidiaDllDir")
+    check("cuda runtime: DLLs located by file name (recursive glob under site-packages\\nvidia)",
+          "Get-ChildItem" in glob_body and "-Recurse" in glob_body and "-Filter" in glob_body
+          and "Find-NvidiaDllDir" in dll_body and "Find-NvidiaDllDir" in diag_body, glob_body[:300])
+    check("cuda runtime: no fixed nvidia subpaths (cuBLAS moved to nvidia\\cu13\\bin on CUDA-13 wheels)",
+          "nvidia\\cublas\\bin" not in ps1 and "nvidia\\cudnn\\bin" not in ps1, dll_body[:300])
     # ---- winget: missing binary detected and oriented -----------------------
     check("cuda runtime: missing winget is detected and oriented (App Installer)",
           "winget not found" in body and "aka.ms/getwinget" in body

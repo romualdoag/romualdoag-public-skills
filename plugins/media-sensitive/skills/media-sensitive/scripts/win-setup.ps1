@@ -122,44 +122,70 @@ function CudaRuntime-Pin([string]$ortPin) {
     return @()
 }
 
+function Find-NvidiaDllDir([string]$nvidiaRoot, [string]$dllName) {
+    # Locate a pip nvidia DLL by FILE NAME under site-packages\nvidia: the
+    # per-wheel sublayout moves between generations (cuBLAS lived under its
+    # own per-package bin dir on CUDA-12 wheels but ships at
+    # nvidia\cu13\bin\x86_64 on the 1.32/CUDA-13 wheels), so fixed subpaths miss it, the EP stays
+    # invisible (Error 126) and the setup falls through to the GB-sized
+    # winget toolkit for nothing. Returns the distinct directories holding
+    # $dllName (possibly none). Shared by Ensure-NvidiaDllPath (persist) and
+    # Find-CudaDllState (diagnose) so both always agree.
+    if (-not $nvidiaRoot -or -not (Test-Path $nvidiaRoot)) { return @() }
+    $dirs = Get-ChildItem -Path $nvidiaRoot -Filter $dllName -Recurse -File `
+        -ErrorAction SilentlyContinue | ForEach-Object { $_.DirectoryName } | Sort-Object -Unique
+    if ($null -eq $dirs) { return @() }
+    return @($dirs)
+}
+
 function Ensure-NvidiaDllPath([string]$interp) {
-    # The pip nvidia wheels keep their DLLs under site-packages/nvidia/*/bin,
-    # which Windows never searches: on the owner's PC the CUDA EP kept
-    # failing with Error 126 until those bin dirs reached PATH. Persist every
-    # existing one to the USER Path (no login, no admin) and to this session
-    # so the EP re-probe below sees them. Skip-if-present like every step.
+    # The pip nvidia wheels keep their DLLs under site-packages\nvidia (the
+    # exact subdir moves per generation: nvidia\cu13\bin\x86_64 on the
+    # 1.32/CUDA-13 wheels), which Windows never searches: on the owner's PC
+    # the CUDA EP kept failing with Error 126 until those bin dirs reached
+    # PATH. Persist every dir holding a wanted DLL to the USER Path (no
+    # login, no admin) and to this session so the EP re-probe below sees
+    # them. Skip-if-present like every step.
     $site = Invoke-Native { & $interp -c "import site; print(site.getsitepath())" }
     if ($script:LASTNATIVE -ne 0 -or -not $site) { return }
     $site = ([string]$site).Trim()
+    $nvidiaRoot = Join-Path $site "nvidia"
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($null -eq $userPath) { $userPath = "" }
-    foreach ($sub in @("nvidia\cublas\bin", "nvidia\cudnn\bin")) {
-        $dir = Join-Path $site $sub
-        if (-not (Test-Path $dir)) { continue }
-        if ((@($env:Path -split ";" | Where-Object { $_ -ne "" }) -contains $dir)) {
-            Say "nvidia DLL path already on PATH: $dir"
-            continue
+    $seen = @()
+    foreach ($dll in @("cublasLt64_13.dll", "cudnn64_9.dll")) {
+        foreach ($dir in @(Find-NvidiaDllDir $nvidiaRoot $dll)) {
+            if ($seen -contains $dir) { continue }
+            $seen += $dir
+            if ((@($env:Path -split ";" | Where-Object { $_ -ne "" }) -contains $dir)) {
+                Say "nvidia DLL path already on PATH: $dir"
+                continue
+            }
+            Say "adding nvidia DLL path to the user PATH (no admin): $dir"
+            $userPath = if ($userPath) { $userPath + ";" + $dir } else { $dir }
+            [Environment]::SetEnvironmentVariable("Path", $userPath, "User")
+            $env:Path = $env:Path + ";" + $dir
         }
-        Say "adding nvidia DLL path to the user PATH (no admin): $dir"
-        $userPath = if ($userPath) { $userPath + ";" + $dir } else { $dir }
-        [Environment]::SetEnvironmentVariable("Path", $userPath, "User")
-        $env:Path = $env:Path + ";" + $dir
     }
 }
 
 function Find-CudaDllState([string]$interp) {
     # Owner-PC finding (Error 126): the wheel being installed is NOT the
     # gate - the CUDA EP only appears when cublasLt64_13.dll / cudnn64_9.dll
-    # actually LOAD, which needs their bin dirs on PATH. Read-only diagnosis
-    # used by the install branch (why is the EP still missing?) and by
-    # -VerifyOnly (report-only): DLLs on disk vs DLLs visible on PATH.
+    # actually LOAD, which needs their bin dirs on PATH. The DLLs are found
+    # by FILE NAME under site-packages\nvidia (same Find-NvidiaDllDir glob as
+    # Ensure-NvidiaDllPath: the sublayout moves per generation, e.g.
+    # nvidia\cu13\bin\x86_64 on the 1.32/CUDA-13 wheels). Read-only
+    # diagnosis used by the install branch (why is the EP still missing?) and
+    # by -VerifyOnly (report-only): DLLs on disk vs DLLs visible on PATH.
     $site = Invoke-Native { & $interp -c "import site; print(site.getsitepath())" }
     if ($script:LASTNATIVE -ne 0 -or -not $site) { return "could not locate site-packages" }
     $site = ([string]$site).Trim()
-    $want = @("nvidia\cublas\bin\cublasLt64_13.dll", "nvidia\cudnn\bin\cudnn64_9.dll")
+    $nvidiaRoot = Join-Path $site "nvidia"
+    $want = @("cublasLt64_13.dll", "cudnn64_9.dll")
     $found = @(); $missing = @()
-    foreach ($rel in $want) {
-        if (Test-Path (Join-Path $site $rel)) { $found += $rel } else { $missing += $rel }
+    foreach ($dll in $want) {
+        if (@(Find-NvidiaDllDir $nvidiaRoot $dll).Count -gt 0) { $found += $dll } else { $missing += $dll }
     }
     $onPath = @()
     foreach ($d in @("cublasLt64_13.dll", "cudnn64_9.dll")) {
