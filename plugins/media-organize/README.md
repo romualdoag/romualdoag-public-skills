@@ -35,11 +35,16 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
   `--no-resume` (ignora `units.jsonl` e re-resolve tudo; sem a flag, repetir o
   mesmo comando retoma do ponto parado).
 - **recover_dates.py:** `--search ...` (pastas ou `plan.json` do media-dedup),
-  `--tz`, `--sheets`, `--no-ocr` (pula o OCR de datas impressas).
+  `--tz`, `--sheets`, `--no-ocr` (pula o OCR de datas impressas),
+  `--jobs N` (linhas em paralelo; padrão: CPUs, 1 = serial; `--jobs 0` recusado).
 - **apply.py:** `--mode copy|move` (padrão `copy`; só existem esses dois),
   `--apply` (sem a flag é dry-run, não escreve nada), `--dry-run`,
-  `--set-file-date`, `--limit N` (no máximo N grupos; apoio a depuração/testes).
-- **undo.py:** `--dry-run`.
+  `--set-file-date`, `--limit N` (no máximo N grupos; apoio a depuração/testes),
+  `--jobs N` (grupos em paralelo; padrão: CPUs, 1 = serial).
+- **undo.py:** `--dry-run`, `--jobs N` (registros em paralelo; padrão: CPUs).
+  Resultados idênticos para qualquer N (só carimbos `time` variam); fases
+  longas emitem heartbeat `[fase still working Ns]` no stderr
+  (`MEDIA_ORGANIZE_HEARTBEAT_S` troca os 30 s).
 - Fluxo completo e semântica de cada flag: [SKILL.md](skills/media-organize/SKILL.md).
 
 - **Datas:** XMP do Fotos > JSON do Takeout > EXIF > chaves Apple > QuickTime

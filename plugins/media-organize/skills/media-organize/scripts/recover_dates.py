@@ -3,7 +3,14 @@
 
 Usage:
   python3 -I recover_dates.py PLAN_DIR [--search DIR-or-DEDUP_PLAN.json ...] [--tz NAME]
-                              [--no-ocr] [--sheets]
+                              [--no-ocr] [--sheets] [--jobs N]
+
+--jobs N (default: CPUs; 1 = serial): match N review rows in parallel
+(threads) and read exiftool chunks in parallel. Rows are independent;
+results are collected in review.csv order and recovery.csv is written
+serially, so recovery.csv/stdout are identical for any N. A `--sheets`
+contact sheet is still rendered serially (two rows can share a file name).
+--jobs 0 is refused.
 
 For every row of PLAN_DIR/review.csv it gathers:
   1. copies of the same content in other libraries (--search), with their dates
@@ -33,6 +40,7 @@ import subprocess
 import sys
 import time
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
@@ -74,6 +82,77 @@ def progress(label, cur, total, extra=""):
         line += " " + extra
     sys.stderr.write(line + "\n")
     sys.stderr.flush()
+
+def _default_jobs():
+    """Worker count when --jobs is omitted: every CPU (at least 1)."""
+    try:
+        n = os.cpu_count() or 1
+    except NotImplementedError:
+        n = 1
+    return max(1, n)
+
+
+def _parse_jobs(value):
+    """--jobs value: default CPUs; 1 = serial. Refuses 0/negative/non-integer."""
+    if value is None:
+        return _default_jobs()
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        sys.exit("--jobs needs an integer >= 1")
+    if n < 1:
+        sys.exit("--jobs must be >= 1")
+    return n
+
+
+class _Heartbeat:
+    """Periodic stderr 'still working' tick around one long blocking stretch.
+
+    Count-based progress() stays silent inside a single slow step (one
+    exiftool chunk, one heavy row of probes/OCR); the heartbeat ticks every
+    interval so an operator can tell 'working' from 'stuck'. Stderr only,
+    labels/counts only (privacy, like progress()); silent unless progress is
+    on (same gate as progress()). Daemon thread: never blocks exit, never
+    writes after stop(). Start with `with`.
+    """
+
+    def __init__(self, label, total, interval_s=None):
+        self.label = label
+        self.total = total
+        if interval_s is None:
+            try:
+                interval_s = float(os.environ.get("MEDIA_ORGANIZE_HEARTBEAT_S", "30"))
+            except ValueError:
+                interval_s = 30.0
+        self.interval_s = interval_s
+        self._stop = None
+        self._thread = None
+        self._t0 = 0.0
+
+    def __enter__(self):
+        if self.interval_s <= 0 or not _progress_on(self.total):
+            return self
+        import threading
+        self._t0 = time.monotonic()
+        self._stop = threading.Event()
+
+        def _tick():
+            while not self._stop.wait(self.interval_s):
+                el = int(time.monotonic() - self._t0)
+                sys.stderr.write("[%s still working %ds]\n" % (self.label, el))
+                sys.stderr.flush()
+
+        self._thread = threading.Thread(target=_tick, name="heartbeat", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._stop is not None:
+            self._stop.set()
+            self._thread.join()
+            self._stop = None
+        return False
+
 
 OCR_FFMPEG = None
 for cand in ("/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg", "/usr/local/opt/ffmpeg-full/bin/ffmpeg",
@@ -306,6 +385,135 @@ def contact_sheet(path, is_video, out_jpg):
     return out_jpg if os.path.exists(out_jpg) else ""
 
 
+def _match_row(r, ctx):
+    """Match one review row against every evidence source (worker: no prints,
+    no file writes, read-only access to ctx).
+
+    Returns (parts, stale_inc): parts holds everything but the contact sheet
+    (rendered serially - two rows can share a file name); stale_inc counts
+    the dedup entries skipped as stale in this row.
+    """
+    path = r["path"]
+    is_video = os.path.splitext(path)[1].lower().lstrip(".") in ml.VIDEO_EXT
+    sugg = []
+    # 1. same content elsewhere
+    if ctx["search_dirs"]:
+        size = os.path.getsize(path)
+        h = None
+        for other in ctx["by_size"].get(size, []):
+            if os.path.abspath(other) == os.path.abspath(path):
+                continue
+            h = h or sha256(path)
+            if sha256(other) == h:
+                sugg.append(("identical copy", other))
+        if is_video:
+            dur, w, hh = probe(path)
+            mine = None
+            for other, (od, ow, oh) in ctx["vid_meta"].items():
+                if os.path.abspath(other) == os.path.abspath(path) or not dur or not od:
+                    continue
+                if abs(od - dur) > 0.15 or not w or not ow or abs(w / hh - ow / oh) > 0.02:
+                    continue
+                mine = mine or frames_sig(path, dur)
+                theirs = frames_sig(other, od)
+                if mine and theirs and sig_distance(mine, theirs) < 6:
+                    sugg.append(("same video content", other))
+    content = []
+    if sugg:
+        with _Heartbeat("recover 2/4 match exiftool", len(sugg)):
+            meta = ml.exiftool_json([o for _, o in sugg])
+        for kind, other in sugg:
+            info = ml.resolve_date(other, meta.get(os.path.abspath(other), {}), {}, None,
+                                   ctx["tz"])
+            if info["datetime"] and info["status"] == "ok":
+                content.append((info["datetime"], f"{kind}: {other} ({info['source']})", "high"))
+    # 1b. dedup group members (same rules as the folder search; stale entries
+    # skipped and counted, never used)
+    dedup_note, conflict_items, stale_inc = "", [], 0
+    dedup_members, dedup_meta = ctx["dedup_members"], ctx["dedup_meta"]
+    if dedup_members:
+        rkey = os.path.realpath(path)
+        sibs = dedup_members.get(rkey, [])
+        if sibs and (rkey in dedup_meta["files"] or rkey in dedup_meta["manifest"]):
+            if not os.path.exists(rkey):
+                stale_inc += 1
+                dedup_note = ("dedup entries stale (review file deleted or moved "
+                              "since the dedup scan) - re-run media-dedup scan")
+                sibs = []
+            else:
+                fresh, why_stale = plan_entry_fresh(rkey, dedup_meta["files"],
+                                                    dedup_meta["manifest"])
+                if not fresh:
+                    stale_inc += 1
+                    dedup_note = (f"dedup entries stale ({why_stale}) - "
+                                  f"re-run media-dedup scan")
+                    sibs = []
+        if sibs:
+            sugg_paths = {os.path.realpath(s) for s, _ in sugg}
+            cands = []
+            for sib, tier, dto in sibs:
+                if sib in sugg_paths:
+                    continue  # already counted via folder search
+                if os.path.exists(sib):
+                    fresh, why_stale = plan_entry_fresh(sib, dedup_meta["files"],
+                                                        dedup_meta["manifest"])
+                    if not fresh:
+                        stale_inc += 1
+                        continue
+                    info = ctx["sib_resolved"].get(sib)
+                    if info is not None:
+                        ev = f"dedup group member ({tier}): {sib} ({info['source']})"
+                        if tier == "same":
+                            ev += " - visual match, verify"
+                        cands.append((info["datetime"], ev,
+                                      "high" if tier == "exact" else "medium"))
+                        continue
+                d = parse_dto(dto)
+                if d:
+                    ev = f"dedup group member ({tier}): {sib} (dto)"
+                    if tier == "same":
+                        ev += " - visual match, verify"
+                    cands.append((d, ev, "medium"))
+            if len(cands) >= 2:
+                ordered = sorted(cands, key=lambda c: (c[0], c[1]))
+                spread = (ordered[-1][0] - ordered[0][0]).total_seconds()
+                if spread > 2:
+                    dedup_note = (f"conflict: dedup members disagree by {spread:.0f}s "
+                                  f"({ordered[0][1]} vs {ordered[-1][1]}) - verify visually")
+                    conflict_items = [f"{d} {ev}" for d, ev, _ in ordered]
+                else:
+                    content.append(ordered[0])
+            elif cands:
+                content.append(cands[0])
+    # 3. OCR
+    ocr = ocr_dates(path, is_video) if ctx["use_ocr"] else []
+    # 4. neighbours
+    nb = sorted(ctx["folder_dates"].get(os.path.dirname(path), []))
+    neighbour = f"{nb[0]} .. {nb[-1]} ({len(nb)} files)" if nb else ""
+    if content:
+        best, conf, why = content[0][0], content[0][2], content[0][1]
+    elif ocr:
+        best, conf, why = ocr[0][0], "medium", f"OCR text '{ocr[0][1]}'"
+    elif r.get("best_source") == "filename" or "filename" in r.get("flags", ""):
+        m = re.search(r"filename \((\d{4}-\d{2}-\d{2} \d{2}:\d{2})\)", r.get("flags", ""))
+        best = m.group(1) if m else r.get("best_guess", "")
+        conf, why = "medium", "date in filename"
+    else:
+        best, conf, why = "", "none", "no evidence found - ask the user (see sheet) or keep in _revisar"
+    if dedup_note:
+        if conf == "none":
+            why = dedup_note
+        elif dedup_note.startswith("conflict:"):
+            why = f"{why} | {dedup_note}"
+    return {"path": path, "status": r["status"], "current_date": r["best_guess"],
+            "suggested_datetime": str(best)[:19], "confidence": conf, "evidence": why,
+            "ocr": " | ".join(f"{d:%Y-%m-%d %H:%M} '{t}'" for d, t in ocr),
+            "same_content": " | ".join([f"{d} {w}" for d, w, _ in content]
+                                        + conflict_items),
+            "neighbours": neighbour, "sheet": "", "approved_datetime": "",
+            "_needs_sheet": ctx["sheets"], "_is_video": is_video}, stale_inc
+
+
 def main():
     a = sys.argv[1:]
     if not a or a[0].startswith("--"):
@@ -314,7 +522,7 @@ def main():
     plan_dir = os.path.abspath(a[0])
     search = []
     i = 1
-    tzname, use_ocr, sheets = "local", True, False
+    tzname, use_ocr, sheets, jobs_arg = "local", True, False, None
     while i < len(a):
         if a[i] == "--search":
             i += 1
@@ -326,11 +534,19 @@ def main():
             tzname = a[i + 1]
             i += 2
             continue
+        if a[i] == "--jobs":
+            try:
+                jobs_arg = a[i + 1]
+            except IndexError:
+                sys.exit("--jobs needs an integer >= 1")
+            i += 2
+            continue
         if a[i] == "--no-ocr":
             use_ocr = False
         if a[i] == "--sheets":
             sheets = True
         i += 1
+    jobs = _parse_jobs(jobs_arg)
     tz = ml.tzinfo(tzname)
     plan = json.load(open(os.path.join(plan_dir, "plan.json"), encoding="utf-8"))
     rows = list(csv.DictReader(open(os.path.join(plan_dir, "review.csv"), encoding="utf-8")))
@@ -397,154 +613,83 @@ def main():
         sib_paths = sorted({sib for v in dedup_members.values() for sib, _, _ in v
                             if os.path.exists(sib)})
         if sib_paths:
-            # same 500 chunk size as medialib.exiftool_json: one call per chunk
-            # so every chunk boundary is a progress line (same rows as one call)
+            # O-PAR (#162): one exiftool process per 500 chunk, chunks in
+            # threads (subprocess releases the GIL); dicts merged back in
+            # chunk order, the same mapping as one call. The resolve loop is
+            # threaded too; both stay in sorted order so evidence is
+            # identical for any N.
             progress("recover 2/4 match", 0, len(sib_paths))
+            chunks = [sib_paths[_s0:_s0 + 500] for _s0 in range(0, len(sib_paths), 500)]
+            with _Heartbeat("recover 2/4 match exiftool", len(sib_paths)):
+                if jobs > 1 and len(chunks) > 1:
+                    with ThreadPoolExecutor(max_workers=min(jobs, len(chunks)),
+                                            thread_name_prefix="exiftool") as ex:
+                        metas = [f.result() for f in
+                                 [ex.submit(ml.exiftool_json, c) for c in chunks]]
+                else:
+                    metas = [ml.exiftool_json(c) for c in chunks]
             sib_meta = {}
-            for _s0 in range(0, len(sib_paths), 500):
-                sib_meta.update(ml.exiftool_json(sib_paths[_s0:_s0 + 500]))
-                progress("recover 2/4 match", min(_s0 + 500, len(sib_paths)), len(sib_paths))
-            for sib in sib_paths:
+            _done = 0
+            for c, m in zip(chunks, metas):
+                sib_meta.update(m)
+                _done += len(c)
+                progress("recover 2/4 match", min(_done, len(sib_paths)),
+                         len(sib_paths))
+            progress("recover 2/4 resolve", 0, len(sib_paths))
+
+            def _resolve_sib(sib):
                 info = ml.resolve_date(sib, sib_meta.get(os.path.abspath(sib), {}),
                                        {}, None, tz)
-                sib_resolved[sib] = info \
-                    if (info["datetime"] and info["status"] == "ok") else None
+                return sib, (info if (info["datetime"] and info["status"] == "ok")
+                             else None)
+
+            with _Heartbeat("recover 2/4 resolve", len(sib_paths)):
+                if jobs > 1 and len(sib_paths) > 1:
+                    with ThreadPoolExecutor(max_workers=min(jobs, len(sib_paths)),
+                                            thread_name_prefix="resolve") as ex:
+                        resolved = [f.result() for f in
+                                    [ex.submit(_resolve_sib, s) for s in sib_paths]]
+                else:
+                    resolved = [_resolve_sib(s) for s in sib_paths]
+            for _si, (sib, info) in enumerate(resolved, 1):
+                if info is not None:
+                    sib_resolved[sib] = info
+                progress("recover 2/4 resolve", _si, len(sib_paths))
     out_rows = []
     progress("recover 2/4 match", 0, len(rows))
     if use_ocr:
         progress("recover 3/4 ocr", 0, len(rows))
     if sheets:
         progress("recover 4/4 sheets", 0, len(rows))
-    for _ri, r in enumerate(rows, 1):
-        path = r["path"]
-        is_video = os.path.splitext(path)[1].lower().lstrip(".") in ml.VIDEO_EXT
-        sugg = []
-        # 1. same content elsewhere
-        if search_dirs:
-            size = os.path.getsize(path)
-            h = None
-            for other in by_size.get(size, []):
-                if os.path.abspath(other) == os.path.abspath(path):
-                    continue
-                h = h or sha256(path)
-                if sha256(other) == h:
-                    sugg.append(("identical copy", other))
-            if is_video:
-                dur, w, hh = probe(path)
-                mine = None
-                for other, (od, ow, oh) in vid_meta.items():
-                    if os.path.abspath(other) == os.path.abspath(path) or not dur or not od:
-                        continue
-                    if abs(od - dur) > 0.15 or not w or not ow or abs(w / hh - ow / oh) > 0.02:
-                        continue
-                    mine = mine or frames_sig(path, dur)
-                    theirs = frames_sig(other, od)
-                    if mine and theirs and sig_distance(mine, theirs) < 6:
-                        sugg.append(("same video content", other))
-        content = []
-        if sugg:
-            meta = ml.exiftool_json([o for _, o in sugg])
-            for kind, other in sugg:
-                info = ml.resolve_date(other, meta.get(os.path.abspath(other), {}), {}, None, tz)
-                if info["datetime"] and info["status"] == "ok":
-                    content.append((info["datetime"], f"{kind}: {other} ({info['source']})", "high"))
-        # 1b. dedup group members: their capture dates are evidence for the same
-        # content (a suggestion only - never applied; the user approves via
-        # overrides.csv). Stale entries (size/mtime/sha changed since the dedup
-        # scan) are skipped and counted; `same`-tier siblings are only a visual
-        # match (medium, see #70), never `related`; a sibling that still exists
-        # is re-resolved with the same rules as folder search (raw dto is only
-        # a medium fallback); members that disagree by more than 2 s are
-        # reported as a conflict instead of taking the first.
-        dedup_note, conflict_items = "", []
-        if dedup_members:
-            rkey = os.path.realpath(path)
-            sibs = dedup_members.get(rkey, [])
-            if sibs and (rkey in dedup_meta["files"] or rkey in dedup_meta["manifest"]):
-                if not os.path.exists(rkey):
-                    stale += 1
-                    dedup_note = ("dedup entries stale (review file deleted or moved "
-                                  "since the dedup scan) - re-run media-dedup scan")
-                    sibs = []
-                else:
-                    fresh, why_stale = plan_entry_fresh(rkey, dedup_meta["files"],
-                                                        dedup_meta["manifest"])
-                    if not fresh:
-                        stale += 1
-                        dedup_note = (f"dedup entries stale ({why_stale}) - "
-                                      f"re-run media-dedup scan")
-                        sibs = []
-            if sibs:
-                sugg_paths = {os.path.realpath(s) for s, _ in sugg}
-                cands = []
-                for sib, tier, dto in sibs:
-                    if sib in sugg_paths:
-                        continue  # already counted via folder search
-                    if os.path.exists(sib):
-                        fresh, why_stale = plan_entry_fresh(sib, dedup_meta["files"],
-                                                            dedup_meta["manifest"])
-                        if not fresh:
-                            stale += 1
-                            continue
-                        info = sib_resolved.get(sib)
-                        if info is not None:
-                            ev = f"dedup group member ({tier}): {sib} ({info['source']})"
-                            if tier == "same":
-                                ev += " - visual match, verify"
-                            cands.append((info["datetime"], ev,
-                                          "high" if tier == "exact" else "medium"))
-                            continue
-                    d = parse_dto(dto)
-                    if d:
-                        ev = f"dedup group member ({tier}): {sib} (dto)"
-                        if tier == "same":
-                            ev += " - visual match, verify"
-                        cands.append((d, ev, "medium"))
-                if len(cands) >= 2:
-                    ordered = sorted(cands, key=lambda c: (c[0], c[1]))
-                    spread = (ordered[-1][0] - ordered[0][0]).total_seconds()
-                    if spread > 2:
-                        dedup_note = (f"conflict: dedup members disagree by {spread:.0f}s "
-                                      f"({ordered[0][1]} vs {ordered[-1][1]}) - verify visually")
-                        conflict_items = [f"{d} {ev}" for d, ev, _ in ordered]
-                    else:
-                        content.append(ordered[0])
-                elif cands:
-                    content.append(cands[0])
+    # O-PAR (#162): rows are independent (own probes/OCR/resolve), so they
+    # match in threads; the contact sheet stays serial (two rows can share a
+    # file name) and every progress line is emitted back in review.csv order,
+    # so recovery.csv/stdout are identical for any N.
+    ctx = {"search_dirs": search_dirs, "by_size": by_size, "vid_meta": vid_meta,
+           "folder_dates": folder_dates, "use_ocr": use_ocr,
+           "dedup_members": dedup_members, "dedup_meta": dedup_meta,
+           "sib_resolved": sib_resolved, "tz": tz, "sheets": sheets}
+    with _Heartbeat("recover rows", len(rows)):
+        if jobs > 1 and len(rows) > 1:
+            with ThreadPoolExecutor(max_workers=min(jobs, len(rows)),
+                                    thread_name_prefix="recover") as ex:
+                matched = [f.result() for f in [ex.submit(_match_row, r, ctx) for r in rows]]
+        else:
+            matched = [_match_row(r, ctx) for r in rows]
+    for _ri, (parts, stale_inc) in enumerate(matched, 1):
         progress("recover 2/4 match", _ri, len(rows))
-        # 3. OCR
-        ocr = ocr_dates(path, is_video) if use_ocr else []
+        stale += stale_inc
         if use_ocr:
             progress("recover 3/4 ocr", _ri, len(rows))
-        # 4. neighbours
-        nb = sorted(folder_dates.get(os.path.dirname(path), []))
-        neighbour = f"{nb[0]} .. {nb[-1]} ({len(nb)} files)" if nb else ""
-        sheet = contact_sheet(path, is_video, os.path.join(plan_dir, "sheets",
-                                                           os.path.basename(path) + ".jpg")) \
-            if sheets else ""
         if sheets:
+            parts = dict(parts)
+            parts["sheet"] = contact_sheet(parts["path"], parts["_is_video"],
+                                           os.path.join(plan_dir, "sheets",
+                                                        os.path.basename(parts["path"])
+                                                        + ".jpg"))
             progress("recover 4/4 sheets", _ri, len(rows))
-        if content:
-            best, conf, why = content[0][0], content[0][2], content[0][1]
-        elif ocr:
-            best, conf, why = ocr[0][0], "medium", f"OCR text '{ocr[0][1]}'"
-        elif r.get("best_source") == "filename" or "filename" in r.get("flags", ""):
-            m = re.search(r"filename \((\d{4}-\d{2}-\d{2} \d{2}:\d{2})\)", r.get("flags", ""))
-            best = m.group(1) if m else r.get("best_guess", "")
-            conf, why = "medium", "date in filename"
-        else:
-            best, conf, why = "", "none", "no evidence found - ask the user (see sheet) or keep in _revisar"
-        if dedup_note:
-            if conf == "none":
-                why = dedup_note
-            elif dedup_note.startswith("conflict:"):
-                why = f"{why} | {dedup_note}"
-        out_rows.append({"path": path, "status": r["status"], "current_date": r["best_guess"],
-                         "suggested_datetime": str(best)[:19], "confidence": conf, "evidence": why,
-                         "ocr": " | ".join(f"{d:%Y-%m-%d %H:%M} '{t}'" for d, t in ocr),
-                         "same_content": " | ".join([f"{d} {w}" for d, w, _ in content]
-                                                    + conflict_items),
-                         "neighbours": neighbour, "sheet": sheet, "approved_datetime": ""})
+        parts = {k: v for k, v in parts.items() if not k.startswith("_")}
+        out_rows.append(parts)
     out = os.path.join(plan_dir, "recovery.csv")
     with open(out, "w", newline="", encoding="utf-8") as f:
         w = csv.DictWriter(f, fieldnames=list(out_rows[0].keys()))

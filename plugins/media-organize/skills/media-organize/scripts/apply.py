@@ -3,7 +3,13 @@
 
 Usage:
   python3 -I apply.py PLAN_DIR/plan.json [--mode copy|move] [--apply] [--dry-run]
-                      [--set-file-date] [--limit N]
+                      [--set-file-date] [--limit N] [--jobs N]
+
+--jobs N (default: CPUs; 1 = serial): apply up to N groups in parallel
+(threads). Groups are independent (own sources/targets, per-group
+rollback), results are collected in plan order and the journal is written
+serially, so journal.jsonl/mapping.csv/dest are identical for any N
+(except the per-line wall-clock `time` stamps). --jobs 0 is refused.
 
 Dry-run unless --apply: without --apply nothing is written, the plan is only
 printed. --dry-run is accepted as an explicit spelling of the same default.
@@ -32,6 +38,7 @@ import shutil
 import sys
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -74,6 +81,101 @@ def progress(label, cur, total, extra=""):
         line += " " + extra
     sys.stderr.write(line + "\n")
     sys.stderr.flush()
+
+
+def _default_jobs():
+    """Worker count when --jobs is omitted: every CPU (at least 1)."""
+    try:
+        n = os.cpu_count() or 1
+    except NotImplementedError:
+        n = 1
+    return max(1, n)
+
+
+def _parse_jobs(args):
+    """--jobs value: default CPUs; 1 = serial. Refuses 0/negative/non-integer."""
+    if "--jobs" not in args:
+        return _default_jobs()
+    try:
+        n = int(args[args.index("--jobs") + 1])
+    except (IndexError, ValueError):
+        sys.exit("--jobs needs an integer >= 1")
+    if n < 1:
+        sys.exit("--jobs must be >= 1")
+    return n
+
+
+class _Heartbeat:
+    """Periodic stderr 'still working' tick around one long blocking stretch.
+
+    Count-based progress() stays silent inside a single slow step (a big
+    group copy, one exiftool chunk, one heavy recover row); the heartbeat
+    ticks every _HEARTBEAT_S so an operator can tell 'working' from 'stuck'.
+    Stderr only, labels/counts only (privacy, like progress()); silent unless
+    progress is on (same gate as progress()). Daemon thread: never blocks
+    exit, never writes after stop(). Start with `with`.
+    """
+
+    def __init__(self, label, total, interval_s=None):
+        self.label = label
+        self.total = total
+        if interval_s is None:
+            try:
+                interval_s = float(os.environ.get("MEDIA_ORGANIZE_HEARTBEAT_S", "30"))
+            except ValueError:
+                interval_s = 30.0
+        self.interval_s = interval_s
+        self._stop = None
+        self._thread = None
+        self._t0 = 0.0
+
+    def __enter__(self):
+        if self.interval_s <= 0 or not _progress_on(self.total):
+            return self
+        import threading
+        self._t0 = time.monotonic()
+        self._stop = threading.Event()
+
+        def _tick():
+            while not self._stop.wait(self.interval_s):
+                el = int(time.monotonic() - self._t0)
+                sys.stderr.write("[%s still working %ds]\n" % (self.label, el))
+                sys.stderr.flush()
+
+        self._thread = threading.Thread(target=_tick, name="heartbeat", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        if self._stop is not None:
+            self._stop.set()
+            self._thread.join()
+            self._stop = None
+        return False
+
+
+def _apply_group(todo, mode, set_date, date_iso, dest_root):
+    """Apply one group's operations (worker: no prints, no journal writes).
+
+    Returns (recs, failed_msg): completed records in op order, or the failure
+    message with the group already rolled back (same rule as the serial loop).
+    """
+    done = []
+    try:
+        for op in todo:
+            digest = do_op(op, mode)
+            rec = {"action": "apply", "mode": mode, "src": op["src"], "dst": op["dst"],
+                   "dest_root": dest_root,
+                   "sha256": digest, "time": dt.datetime.now().isoformat(timespec="seconds")}
+            done.append(rec)
+            if set_date and date_iso:
+                t = dt.datetime.fromisoformat(date_iso).timestamp()
+                os.utime(op["dst"], (t, t))
+    except Exception as e:  # noqa: BLE001 - roll back this group
+        for rec in reversed(done):
+            undo_op(rec)
+        return [], "FAILED group %s: %s (group rolled back)" % (todo[0]["group"], e)
+    return done, None
 
 
 def sha256(path):
@@ -145,6 +247,7 @@ def main():
     dry = "--apply" not in args
     set_date = "--set-file-date" in args
     limit = int(args[args.index("--limit") + 1]) if "--limit" in args else None
+    jobs = _parse_jobs(args)
 
     plan = json.load(open(plan_path, encoding="utf-8"))
     if plan.get("tool") != "media-organize" or plan.get("schema") != 1:
@@ -211,13 +314,34 @@ def main():
     # dry-run (the default) must not leave anything behind, not even the journal
     with open(journal, "a", encoding="utf-8") if not dry else nullcontext() as jf:
         progress(copy_lbl, 0, len(groups), _gb())
-        for _ai, (gid, ops) in enumerate(groups.items(), 1):
-            progress(copy_lbl, _ai - 1, len(groups), _gb())
+        # O-PAR (#162): the ordered work list first (same skip + --limit rule
+        # as the serial loop), then groups run in threads and everything
+        # observable - prints, FAILED lines, journal appends, progress - is
+        # emitted back in plan order, so outputs are identical for any N.
+        work = []
+        for gid, ops in groups.items():
             todo = [op for op in ops if op["dst"] not in done_dst]
             if not todo:
                 continue
-            if limit is not None and n_groups >= limit:
+            if limit is not None and len(work) >= limit:
                 break
+            work.append((gid, todo))
+        with _Heartbeat(copy_lbl, len(groups)):
+            if dry:
+                # dry-run prints only: never execute (same as the serial loop)
+                results = [([], None)] * len(work)
+            elif jobs > 1 and len(work) > 1:
+                with ThreadPoolExecutor(max_workers=min(jobs, len(work)),
+                                        thread_name_prefix="apply") as ex:
+                    futs = [ex.submit(_apply_group, todo, mode, set_date, dates.get(gid),
+                                      plan["dest"])
+                            for gid, todo in work]
+                    results = [f.result() for f in futs]
+            else:
+                results = [_apply_group(todo, mode, set_date, dates.get(gid), plan["dest"])
+                           for gid, todo in work]
+        for (gid, todo), (done, failed) in zip(work, results):
+            progress(copy_lbl, n_groups, len(groups), _gb())
             if dry:
                 for op in todo:
                     print(f"[dry-run] {mode} {op['src']} -> {op['dst']}")
@@ -225,21 +349,8 @@ def main():
                 n_ops += len(todo)
                 done_bytes += sum(op.get("size", 0) for op in todo)
                 continue
-            done = []
-            try:
-                for op in todo:
-                    digest = do_op(op, mode)
-                    rec = {"action": "apply", "mode": mode, "src": op["src"], "dst": op["dst"],
-                           "dest_root": plan["dest"],
-                           "sha256": digest, "time": dt.datetime.now().isoformat(timespec="seconds")}
-                    done.append(rec)
-                    if set_date and dates.get(gid):
-                        t = dt.datetime.fromisoformat(dates[gid]).timestamp()
-                        os.utime(op["dst"], (t, t))
-            except Exception as e:  # noqa: BLE001 - roll back this group
-                for rec in reversed(done):
-                    undo_op(rec)
-                print(f"FAILED group {gid}: {e} (group rolled back)")
+            if failed:
+                print(failed)
                 continue
             for rec in done:
                 jf.write(json.dumps(rec, ensure_ascii=False) + "\n")
