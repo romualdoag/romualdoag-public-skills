@@ -18,6 +18,11 @@ are refused. Scan output: `plans/00-intake/plan.json`, `intake.jsonl`
 `summary.txt`; after apply, `manifest.jsonl` (source, work path, size, mtime,
 sha256). Never writes into a source. In **in-place mode** (P-U1 default) intake
 is recorded skipped and the stages work directly on the given folders.
+`scan`/`rescan`/`apply intake` accept `--jobs N` (default 1 = serial): sources
+are listed and files copied on N threads, with the journal/plan/manifest drain
+in config/plan order (byte-identical for any N); a manifest heartbeat re-emits
+the stderr progress line while a single huge file stalls the per-item ticks
+(stderr only, `MEDIA_QUIET` silences it).
 
 ## 1 repair (diagnose only, P-U2: whole-video decode)
 
