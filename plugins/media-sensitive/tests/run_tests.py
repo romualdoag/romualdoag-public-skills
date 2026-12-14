@@ -457,14 +457,47 @@ def gpu_provider_tests(work):
           all(fn in doc_src for fn in ("probe_gpu_cuda()", "probe_gpu_directml()",
                                        "probe_gpu_coreml()", "ort_python()", "gpu_note()"))
           and "probe_gpu_ep probe_gpu_cuda probe_gpu_directml probe_gpu_coreml" in doc_src)
+    _bash = [None]
+
+    def _find_bash():
+        # Windows native python resolves `bash` to WSL's stub
+        # (C:\Windows\System32\bash.exe: "no installed distributions",
+        # UTF-16 on stdout) instead of Git Bash. Prefer Git's bash and
+        # accept only a binary that reports itself as GNU bash.
+        if _bash[0] is not None:
+            return _bash[0]
+        cands = []
+        if os.name == "nt":
+            pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+            cands += [os.path.join(pf, "Git", "bin", "bash.exe"),
+                      os.path.join(pf, "Git", "usr", "bin", "bash.exe")]
+        cands += [shutil.which("bash"), shutil.which("sh")]
+        for c in cands:
+            if not c:
+                continue
+            try:
+                r = subprocess.run([c, "--version"], capture_output=True, timeout=60)
+                if b"GNU bash" in (r.stdout or b""):
+                    _bash[0] = c
+                    return c
+            except OSError:
+                continue
+        _bash[0] = False
+        return _bash[0]
+
     def _bash_json(argv, env=None):
         # The doctor runs under CI with a path relative to the repo root
         # (absolute Windows paths come back empty from some bash builds):
         # run it the same way, from ROOT. A missing bash binary is reported,
         # never raised (native Windows without Git uses win-setup.ps1 instead
         # of the doctor).
+        bash = _find_bash()
+        if not bash:
+            return (127, "", "bash unavailable: no GNU bash on PATH")
         if os.path.isabs(argv[1]):
-            argv = [argv[0], os.path.relpath(argv[1], ROOT)] + list(argv[2:])
+            argv = [bash, os.path.relpath(argv[1], ROOT)] + list(argv[2:])
+        else:
+            argv = [bash] + list(argv[1:])
         if os.name == "nt":
             argv = [(a.replace("\\", "/")) for a in argv]
         try:
