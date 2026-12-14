@@ -458,12 +458,26 @@ def par2_tests(work):
             s = s.replace(r, "<ROOT>").replace(os.path.realpath(r), "<ROOT>")
         return os.path.normcase(s)
 
+    def _norm_val(v, *roots):
+        if isinstance(v, str):
+            return norm(v, *roots)
+        if isinstance(v, list):
+            return [_norm_val(x, *roots) for x in v]
+        if isinstance(v, dict):
+            return {k: _norm_val(x, *roots) for k, x in v.items()}
+        return v
+
     def norm_journal(path, *roots):
         rows = []
         for line in open(path, encoding="utf-8"):
             r = json.loads(line)
             r.pop("time", None)
-            rows.append(norm(json.dumps(r, sort_keys=True), *roots))
+            # Structured normalization (before json.dumps): on Windows
+            # json.dumps doubles every backslash, so a text replace of the
+            # raw root never matches the serialized form and twin journals
+            # always diverge. Normalize values first, then serialize
+            # (same pattern as the C-PAR2 X-RESUME norm_rec).
+            rows.append(json.dumps(_norm_val(r, *roots), sort_keys=True))
         return rows
 
     def norm_mapping(path, *roots):
@@ -474,6 +488,20 @@ def par2_tests(work):
                 row[4] = "<TIME>"
             rows.append(row)
         return rows
+
+    # Fail-before (Windows): twin journals with backslash roots must compare
+    # equal. The old norm_journal replaced roots in the serialized JSON where
+    # every backslash is doubled, so it never matched on Windows and the three
+    # journal-identical checks failed only there.
+    _wb1, _wb2 = "C:\\par2\\a", "C:\\par2\\b"
+    _j1 = os.path.join(work, "par2_norm1.jsonl")
+    _j2 = os.path.join(work, "par2_norm2.jsonl")
+    for _jp, _wb in ((_j1, _wb1), (_j2, _wb2)):
+        with open(_jp, "w", encoding="utf-8") as _fh:
+            _fh.write(json.dumps({"action": "apply", "src": _wb + "\\lib\\f.jpg",
+                                  "dst": _wb + "\\dest\\f.jpg", "time": "t"}) + "\n")
+    check("par2: journal normalization is backslash-safe (Windows)",
+          norm_journal(_j1, _wb1) == norm_journal(_j2, _wb2))
 
     # --jobs N=1 vs N=4: journal/mapping/tree/stdout byte-identical
     lib1, out1, plan1, dest1 = world("par2_a")
