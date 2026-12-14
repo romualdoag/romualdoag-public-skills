@@ -84,8 +84,8 @@ stream and `-c copy` the other.
 
 ## Other containers
 
-- **MKV/WebM**: `ffmpeg -i IN -map 0 -c copy OUT.mkv` rebuilds cues/index.
-- **AVI**: missing index -> `ffmpeg -fflags +genpts -i IN -c copy OUT.avi`.
+- **MKV/WebM**: `ffmpeg -nostdin -i IN -map 0 -c copy OUT.mkv` rebuilds cues/index.
+- **AVI**: missing index -> `ffmpeg -nostdin -fflags +genpts -i IN -c copy OUT.avi`.
 - **MPEG-TS/MTS (camcorders)**: usually just remux to MP4 with `-c copy`.
 - **A/V out of sync** after repair: `-itsoffset SECONDS -i IN` on one input
   plus `-map`, or re-encode audio with `-af aresample=async=1`.

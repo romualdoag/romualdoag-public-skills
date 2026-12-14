@@ -30,6 +30,7 @@ for a in "$@"; do
     --json) mode="json" ;; --print-install) mode="print" ;; --install) mode="install" ;;
     --yes) yes=1 ;; --all) all=1 ;;
     -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    *) echo "unknown option: $a (see Usage at the top of $0)" >&2; exit 2 ;;
   esac
 done
 

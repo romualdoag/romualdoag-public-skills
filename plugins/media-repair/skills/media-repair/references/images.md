@@ -40,7 +40,7 @@ Copy metadata back: `exiftool -tagsFromFile IN.jpg -all:all -o OUT_meta.jpg OUT.
 Usually `OK` but unsupported on Windows/Android/web. Convert:
 ```bash
 sips -s format jpeg IN.heic --out OUT.jpg           # macOS built-in
-# or: ffmpeg -i IN.heic -frames:v 1 OUT.jpg           (recent ffmpeg)
+# or: ffmpeg -nostdin -i IN.heic -frames:v 1 OUT.jpg           (recent ffmpeg)
 ```
 
 ## RAW (CR2/NEF/ARW/DNG...)

@@ -60,6 +60,10 @@ sys.path.insert(0, HERE)
 import medialib as ml  # noqa: E402
 
 CACHE_KEY = "repair:diagnose:1"
+# Audio files diagnose.py can triage (mp3/flac/ogg/wav signatures + the m4a
+# MP4 container): kept out of shared medialib.MEDIA_EXT (other skills are
+# photo/video only), so repair adds them here instead of dropping them silently.
+AUDIO_EXT = {"mp3", "wav", "flac", "m4a", "ogg"}
 SF_DATALESS = 0x40000000  # macOS: iCloud Drive / File Provider placeholder not downloaded
 PROGRESS_EVERY_S = 1.0
 
@@ -237,7 +241,7 @@ def main():
 
     media = [p for p in (os.path.abspath(p) for p in walk(roots))
              if os.path.isfile(p)
-             and os.path.splitext(p)[1].lower().lstrip(".") in ml.MEDIA_EXT]
+             and os.path.splitext(p)[1].lower().lstrip(".") in ml.MEDIA_EXT | AUDIO_EXT]
     total = len(media)
     records, todo = {}, []
     skipped_ph, skipped_fresh, reused = 0, 0, 0
