@@ -20,6 +20,7 @@ import zipfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CON = os.path.join(ROOT, "skills", "media-consolidate", "scripts", "consolidate.py")
+SPACE_PLAN = os.path.join(ROOT, "skills", "media-consolidate", "scripts", "space_plan.py")
 PLUGIN_SCRIPTS = os.path.join(ROOT, "skills", "media-consolidate", "scripts")
 sys.path.insert(0, PLUGIN_SCRIPTS)
 
@@ -1293,6 +1294,84 @@ def test_free_space(base):
           "nothing copied when space was refused")
 
 
+def test_space_plan(base):
+    """T19 (SPACE-PLAN #207): pre-apply forecast from plan.json (need vs free), text + exit code."""
+    fix = os.path.join(base, "t19-space")
+    src = os.path.join(fix, "src")
+    dst = os.path.join(fix, "dst com espaco")
+    os.makedirs(src)
+    os.makedirs(dst)
+    # real files with known sizes (names with spaces: Windows coverage)
+    blobs = {"foto 1.jpg": 1000, "foto 2.jpg": 2000, "clip 1.mp4": 4000}
+    for name, size in blobs.items():
+        with open(os.path.join(src, name), "wb") as fh:
+            fh.write(b"x" * size)
+    org = {"schema": 1, "tool": "media-organize", "dest": dst,
+           "operations": [{"group": p, "role": "main", "src": os.path.join(src, p),
+                           "dst": os.path.join(dst, p), "size": s, "mtime": 0}
+                          for p, s in blobs.items()]}
+    plan = os.path.join(fix, "organize-plan.json")
+    with open(plan, "w", encoding="utf-8") as fh:
+        json.dump(org, fh)
+    p = run([sys.executable, "-I", SPACE_PLAN, plan, "--mode", "copy"])
+    check(p.returncode == 0, "space-plan organize copy rc=%d: %s"
+          % (p.returncode, (p.stderr or "")[-300:]))
+    check("OK" in p.stdout, "forecast says OK")
+    check("GiB" in p.stdout, "forecast prints GiB numbers")
+    for name in blobs:
+        check(name not in p.stdout and name not in p.stderr,
+              "no filenames in forecast output")
+    # faked full disk -> exit 7 with a shortfall line
+    p = run([sys.executable, "-I", SPACE_PLAN, plan, "--mode", "copy"],
+            env={"SPACE_PLAN_TEST_FREE": "1"})
+    check(p.returncode == 7, "no space -> exit 7 (rc=%d)" % p.returncode)
+    check("SHORT" in (p.stdout + p.stderr), "shortfall reported")
+    # move on the same volume is renames only: needs nothing, even when full
+    p = run([sys.executable, "-I", SPACE_PLAN, plan, "--mode", "move"],
+            env={"SPACE_PLAN_TEST_FREE": "1"})
+    check(p.returncode == 0, "space-plan organize move rc=%d" % p.returncode)
+    # unknown plan -> exit 2
+    bad = os.path.join(fix, "bad.json")
+    with open(bad, "w", encoding="utf-8") as fh:
+        json.dump({"nope": True}, fh)
+    p = run([sys.executable, "-I", SPACE_PLAN, bad])
+    check(p.returncode == 2, "unknown plan -> exit 2 (rc=%d)" % p.returncode)
+    # convert replace plan: backup keeps every original + per-item 2x temp rule
+    croot = os.path.join(fix, "croot")
+    os.makedirs(croot)
+    with open(os.path.join(croot, "clip 1.mp4"), "wb") as fh:
+        fh.write(b"y" * 4000)
+    conv = {"version": 1, "roots": [croot], "references": [],
+            "settings": {"output": "replace", "backup_dir": "media-convert-backup"},
+            "items": [{"id": 1, "src": "clip 1.mp4", "root": 0, "class": "reencode",
+                       "rule": "C1", "reason": "t", "target": "clip 1.mp4",
+                       "size": 4000}]}
+    cplan = os.path.join(fix, "convert-plan.json")
+    with open(cplan, "w", encoding="utf-8") as fh:
+        json.dump(conv, fh)
+    p = run([sys.executable, "-I", SPACE_PLAN, cplan])
+    check(p.returncode == 0, "space-plan convert rc=%d" % p.returncode)
+    p = run([sys.executable, "-I", SPACE_PLAN, cplan],
+            env={"SPACE_PLAN_TEST_FREE": "1"})
+    check(p.returncode == 7, "convert without space -> exit 7 (rc=%d)" % p.returncode)
+    # dedup plan: losers move to quarantine; same volume is renames (needs 0)
+    ded = {"schema": 2, "roots": [src],
+           "manifest": {os.path.join(src, n): {"size": s, "mtime_ns": 0, "sha256": "x"}
+                        for n, s in blobs.items()},
+           "scan_options": {"quarantine": None},
+           "groups": [{"tier": "exact", "members": [
+               {"path": os.path.join(src, "foto 1.jpg"), "keep": True, "keeper": True,
+                "size": 1000, "sidecars": [], "live": [], "root": src},
+               {"path": os.path.join(src, "foto 2.jpg"), "keep": False, "keeper": False,
+                "size": 2000, "sidecars": [], "live": [], "root": src}]}]}
+    dplan = os.path.join(fix, "dedup-plan.json")
+    with open(dplan, "w", encoding="utf-8") as fh:
+        json.dump(ded, fh)
+    p = run([sys.executable, "-I", SPACE_PLAN, dplan],
+            env={"SPACE_PLAN_TEST_FREE": "1"})
+    check(p.returncode == 0, "space-plan dedup same-volume rc=%d" % p.returncode)
+
+
 def test_photoslibrary_refused(base):
     """T14: a source inside *.photoslibrary is refused at init with instructions."""
     lib = os.path.join(base, "t14.photoslibrary")
@@ -1409,7 +1488,7 @@ def main():
                    test_stub_dedup_wiring, test_undo_global_gates,
                    test_progress_streams_prefixed,
                    test_doctor_merge, test_denylist,
-                   test_free_space, test_photoslibrary_refused, test_inplace_default,
+                   test_free_space, test_space_plan, test_photoslibrary_refused, test_inplace_default,
                    test_spaces_stages_all_green):
             try:
                 fn(base)

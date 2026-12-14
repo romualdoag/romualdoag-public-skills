@@ -416,6 +416,16 @@ then holds only the new files; the existing `DEST` is a reference).
 | sensitive | 0 (rename / move in `DEST`) |
 | convert | sum of planned item sizes (backup keeps every original) + convert's own per-item 2x+1 GiB |
 
+The plan.json forecast (`skills/media-consolidate/scripts/space_plan.py`,
+SPACE-PLAN #207) computes these same numbers from the sibling plan instead of
+re-walking the tree: organize copy/move (same-volume moves are renames),
+dedup quarantine (losers + sidecars/live partners), sensitive
+rename/move/quarantine, convert backup + output growth (replace: originals on
+the backup volume, 2x the biggest item transiently on the target volume;
+beside: every output size there). Text per volume (need vs free, counts only)
+plus an exit code for CI: 0 fits, 7 short, 2 usage/unknown plan. Standard
+library only (macOS + Windows).
+
 7.6 **Privacy.** Chat summaries and `status --shareable` contain counts, sizes, durations, verdict
 classes and stage states only - no filenames, folder names, dates of individual files, GPS or labels.
 `consolidate.json`, plans and logs contain real paths: they stay in `STATE` on the user's machine, are
@@ -533,6 +543,13 @@ Checks:
    the stderr progress line while a copy stalls (T17). Shared `exiftool_json` takes an optional
    additive `on_chunk(done, total)` progress hook: fires once per chunk, rows identical with or
    without it (tests/test_medialib_real.py).
+18. Disk forecast (SPACE-PLAN #207): `scripts/space_plan.py` reads the sibling plan.json
+   (organize/dedup/sensitive/convert) and prints per-volume need vs free (+1 GiB margin, counts
+   only, never file names); exit 0 fits, 7 short, 2 usage/unknown plan. Same-volume
+   moves/quarantines/renames need nothing; convert replace charges originals on the backup
+   volume and 2x the biggest item transiently on the target volume (mirrors apply.py's per-item
+   rule). Stdlib only (macOS + Windows); `SPACE_PLAN_TEST_FREE` fakes free bytes (T19 +
+   `test_win_native.py` SpacePlanNative, no tools needed).
 
 ## 10. Cards
 

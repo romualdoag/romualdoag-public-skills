@@ -82,6 +82,9 @@ consolidate.py next --state STATE
 consolidate.py scan --state STATE STAGE [stage options] [--quiet]
 # show the sibling report (report.html / review.csv); ask the stage questions
 consolidate.py dry-run --state STATE STAGE [stage options] [--quiet]  # prints CONFIRM TOKEN
+# pre-apply forecast from the sibling plan.json (SPACE-PLAN #207):
+python3 -I skills/media-consolidate/scripts/space_plan.py plans/NN-stage/plan.json [--mode copy|move] [--disposition rename|move|quarantine --dest DEST] [--quarantine DIR] [--backup-dir DIR] [--output replace|beside]
+# -> per-volume need vs free (+1 GiB margin); exit 0 fits, 7 short, 2 usage; counts only
 # ASK "Apply now?" - only an explicit yes counts
 consolidate.py apply --state STATE STAGE --confirm TOKEN [--quiet]
 # intake only: consolidate.py apply --state STATE intake --confirm TOKEN [--jobs N] [--quiet]
@@ -112,6 +115,7 @@ consolidate.py undo --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--qu
 # since the dry-run is refused (exit 6) before any change.
 consolidate.py report --state STATE [--shareable]
 consolidate.py status --state STATE [--json] [--shareable]  # shareable: counts only
+python3 -I skills/media-consolidate/scripts/space_plan.py PLAN_JSON [...]  # disk forecast, exit 0/7/2
 bash scripts/check_prereqs.sh --json   # this skill needs python3 only
 ```
 
