@@ -643,13 +643,16 @@ def run(work):
     ft = lambda core=0, second=None, body=0, cov=0: tiers.frame_tier(
         {"det_core": core, "det_body": body, "det_covered": cov, "second": second}, th)
     check("tier: both models agree -> sensitive", ft(0.7, 0.6) == "sensitive")
-    check("tier: detector alone (strong) -> review", ft(0.7, 0.1) == "review")
+    check("tier: detector alone (strong, low second) -> safe (#177: second 0.1 < 0.30)",
+          ft(0.7, 0.1) == "safe")
     check("tier: second opinion alone -> safe (#141: uncorroborated single-model signal)",
           ft(0.0, 0.9) == "safe")
-    check("tier: second opinion missing -> never sensitive", ft(0.99, None) == "review")
+    check("tier: second opinion missing -> safe, never sensitive (#177)",
+          ft(0.99, None) == "safe")
     check("tier: very strong detector + weak second -> sensitive", ft(0.9, 0.35) == "sensitive")
     check("tier: nothing -> safe", ft(0.05, 0.1) == "safe")
-    check("tier: body region -> review only", ft(0, 0.9, body=0.9) == "review" and ft(0, 0.2, body=0.6) == "review")
+    check("tier: body region + corroborating second -> review; low second -> safe (#177)",
+          ft(0, 0.9, body=0.9) == "review" and ft(0, 0.2, body=0.6) == "safe")
     check("tier: covered + second without detector support -> safe (#141)", ft(0, 0.45, cov=0.6) == "safe")
     check("tier: covered + second WITH detector support -> review",
           ft(0.7, 0.45, cov=0.6) == "review")
@@ -749,9 +752,9 @@ def run(work):
     check("scan runs with the mock backend", r.returncode == 0, r.stderr[-300:])
     plan = plan_of(out1)
     check("scan: both models agree -> sensitive", tier_of(plan, "a_agree.jpg") == "sensitive")
-    check("scan: detector alone -> review", tier_of(plan, "b_detonly.jpg") == "review")
+    check("scan: detector alone (low second) -> safe (#177)", tier_of(plan, "b_detonly.jpg") == "safe")
     check("scan: second opinion alone -> safe (#141)", tier_of(plan, "c_secondonly.jpg") == "safe")
-    check("scan: second opinion missing for the file -> review, not sensitive", tier_of(plan, "d_nosecond.jpg") == "review")
+    check("scan: second opinion missing for the file -> safe, not sensitive (#177)", tier_of(plan, "d_nosecond.jpg") == "safe")
     check("scan: clean image -> safe", tier_of(plan, "e_clean.jpg") == "safe")
     check("video: 1 weak hit frame -> review", tier_of(plan, "v_weak.mp4") == "review")
     check("video: 2 hit frames -> sensitive", tier_of(plan, "v_two.mp4") == "sensitive")
@@ -945,7 +948,7 @@ def run(work):
     nm = write_json(os.path.join(work, "mock_nosec.json"), {"second_opinion": False, "files": {
         "a_agree.jpg": {"det_core": 0.99, "second": 0.99}}})
     scan([lib], os.path.join(work, "o6"), nm)
-    check("second opinion unavailable -> no sensitive tier, only review", tier_of(plan_of(os.path.join(work, "o6")), "a_agree.jpg") == "review")
+    check("second opinion unavailable -> safe, never sensitive (#177)", tier_of(plan_of(os.path.join(work, "o6")), "a_agree.jpg") == "safe")
     g5_exclude_list(work)
     g5_unit_holdback(work)
     progress_tests(work)
@@ -1049,6 +1052,7 @@ def run(work):
     tie_break_tests(work)
     review_app_tests(work)
     s_tie_141_tests()
+    s_tie2_177_tests()
 
 
 # ---- S-TIE recalibration on user labels (issue #141) -----------------------------------------
@@ -1058,8 +1062,9 @@ def s_tie_141_tests():
     Official user verdicts: 2 sensitive + 7 keep (at most shirtless, no nudity).
     Fails on the pre-#141 tiers: the 7 keep cases landed `review` there
     (behaviour gap - fail-before run showed 7 FAIL).
-    Now the 2 stay `sensitive` and the 7 land `safe`; residual detector-led
-    divergence still goes to the S06 tie-break flow.
+    Now the 2 stay `sensitive` and the 7 land `safe`; since #177 a missing
+    second opinion or one below 0.30 is always safe, so nothing reaches the
+    S06 tie-break flow anymore (see s_tie2_177_tests).
     """
     with open(os.path.join(ROOT, "tests", "fixtures", "s-tie-141.json"), encoding="utf-8") as fh:
         fx = json.load(fh)
@@ -1078,13 +1083,68 @@ def s_tie_141_tests():
         want = "sensitive" if c["label"] == "sensitive" else "safe"
         check("s-tie-141: %s [user=%s] -> %s" % (c["id"], c["label"], want),
               got == want, "got %s (%s)" % (got, (c.get("pattern") or c.get("why", ""))[:60]))
-    # boundaries of the new bars: the highest user FP sits just below rev_det,
-    # the bar itself still flags; a corroborated moderate pair stays review.
-    check("s-tie-141: highest user FP (0.62/0.04) is safe, the rev_det bar (0.65) flags",
+    # boundaries of the bars: the highest user FP sits below rev_det and is
+    # safe, and since #177 the rev_det bar alone no longer flags either - a
+    # corroborating second opinion (>= 0.30) is required; a corroborated
+    # moderate pair stays review.
+    check("s-tie-141: highest user FP (0.62/0.04) is safe, the rev_det bar (0.65) needs a second >= 0.30 (#177)",
           tiers.frame_tier({"det_core": 0.62, "second": 0.04}, th) == "safe"
-          and tiers.frame_tier({"det_core": 0.65, "second": 0.04}, th) == "review")
-    check("s-tie-141: corroborated moderate pair (0.55/0.45) stays review (S06-eligible)",
+          and tiers.frame_tier({"det_core": 0.65, "second": 0.04}, th) == "safe"
+          and tiers.frame_tier({"det_core": 0.65, "second": 0.35}, th) == "review")
+    check("s-tie-141: corroborated moderate pair (0.55/0.45) stays review",
           tiers.frame_tier({"det_core": 0.55, "second": 0.45}, th) == "review")
+
+
+# ---- S-TIE2 cut on the second opinion (issue #177) -------------------------------------------
+def s_tie2_177_tests():
+    """114 anonymized owner-labelled review points (model scores only, no images).
+
+    Owner votes: 28 sensitive + 86 not_sensitive. Fails on the pre-#177 tiers:
+    the 16 cut points pairing a strong detector with a low second opinion
+    landed `review` there (fail-before run against the origin/main tiers
+    showed 16 FAIL; the other 25 cut points were already `safe`).
+    Now all 41 cut points (absent second opinion, or below 0.30) land `safe`
+    and none of them is owner-labelled sensitive (0 misses; lowest sensitive
+    second 0.3577, highest cut second 0.2058); the rest of the structure is
+    fixed (non-cut points keep their tier, and a second of exactly 0.30 still
+    counts as corroboration for the strong-detector `sensitive` rule).
+    """
+    with open(os.path.join(ROOT, "tests", "fixtures", "s-tie2-177.json"), encoding="utf-8") as fh:
+        fx = json.load(fh)
+    th = tiers.thresholds()
+    cases = fx["cases"]
+    sens = [c for c in cases if c["label"] == "sensitive"]
+    nots = [c for c in cases if c["label"] == "not_sensitive"]
+    cut = [c for c in cases if c["second"] is None or c["second"] < 0.30]
+    check("s-tie2-177: 114 points, 28 sensitive + 86 not_sensitive, 41 cut",
+          len(cases) == 114 and len(sens) == 28 and len(nots) == 86 and len(cut) == 41,
+          "got %d/%d/%d/%d" % (len(cases), len(sens), len(nots), len(cut)))
+
+    def frame(c):
+        return tiers.frame_tier({"det_core": c["det"], "det_body": 0.0,
+                                 "det_covered": 0.0, "second": c["second"]}, th)
+    bad = [c["idx"] for c in cut if frame(c) != "safe"]
+    check("s-tie2-177: all 41 cut points (absent/low second) land safe",
+          bad == [], "not safe: %s" % bad)
+    missed = [c["idx"] for c in cut if c["label"] == "sensitive"]
+    check("s-tie2-177: 0 misses - no cut point is owner-labelled sensitive",
+          missed == [], "missed: %s" % missed)
+    cut_seconds = [c["second"] for c in cut if c["second"] is not None]
+    sens_seconds = [c["second"] for c in sens]
+    check("s-tie2-177: comfortable margins (highest cut 0.2058, lowest sensitive 0.3577)",
+          (all(s is not None for s in sens_seconds)
+           and abs(max(cut_seconds) - 0.2058) < 1e-12
+           and abs(min(sens_seconds) - 0.3577) < 1e-12),
+          "max-cut=%s min-sens=%s" % (max(cut_seconds), min(sens_seconds)))
+    by_idx = {c["idx"]: c for c in cases}
+    check("s-tie2-177: non-cut points keep their tier (structure fixed)",
+          frame(by_idx[70]) == "sensitive" and frame(by_idx[60]) == "review"
+          and frame(by_idx[21]) == "safe" and frame(by_idx[57]) == "review"
+          and frame(by_idx[75]) == "safe",
+          "70=%s 60=%s 21=%s 57=%s 75=%s" % tuple(frame(by_idx[i]) for i in (70, 60, 21, 57, 75)))
+    check("s-tie2-177: exactly 0.30 still corroborates (strong detector stays sensitive)",
+          tiers.frame_tier({"det_core": 0.9, "second": 0.30}, th) == "sensitive"
+          and tiers.frame_tier({"det_core": 0.9, "second": 0.2999}, th) == "safe")
 
 
 # ---- S06 opt-in agent tie-break ---------------------------------------------------------
@@ -1118,7 +1178,8 @@ def tie_break_tests(work):
     if r.returncode != 0:
         return
     plan0 = plan_of(out0)
-    check("tie-break: disagree image is review", tier_of(plan0, "d_dis.jpg") == "review")
+    check("tie-break: detector-only hot image is safe (#177: second 0.1 < 0.30)",
+          tier_of(plan0, "d_dis.jpg") == "safe")
     check("tie-break: agreeing image is sensitive", tier_of(plan0, "s_agree.jpg") == "sensitive")
     check("tie-break: clean image is safe", tier_of(plan0, "e_clean.jpg") == "safe")
     check("tie-break: single weak video hit is review (agree, not disagree)",
@@ -1201,9 +1262,8 @@ def tie_break_tests(work):
           queue.get("schema") == 2 and queue.get("provider") == "host-model"
           and "OPT-IN" in queue.get("consent", "") and queue.get("size") == 384
           and "child" in queue.get("consent", "").lower())
-    check("tie-break: queue carries no local paths (ids + frame images only)",
-          queue.get("units") and all(set(u.keys()) == {"id", "frames"} for u in queue["units"])
-          and all(set(f.keys()) == {"image", "t"} for u in queue["units"] for f in u["frames"]),
+    check("tie-break: empty queue carries no local paths (#177: nothing disagrees)",
+          queue.get("units") == [],
           str([sorted(u.keys()) for u in queue.get("units", [])]))
     srcdoc = json.load(open(os.path.join(exp, "review_sources.json"), encoding="utf-8")) \
         if os.path.isfile(os.path.join(exp, "review_sources.json")) else {}
@@ -1219,8 +1279,8 @@ def tie_break_tests(work):
     for u in plan1["units"]:
         for f in u["files"]:
             bybase[os.path.basename(f["path"])] = u["id"]
-    check("tie-break: only the disagreeing review unit is queued",
-          len(qids) == 1 and qids[0] == bybase.get("d_dis.jpg"), str(qids))
+    check("tie-break: no disagreeing units since #177 (detector-only is safe) -> empty queue",
+          qids == [], str(qids))
     check("tie-break: sensitive/safe/agree-review units are never queued",
           bybase.get("s_agree.jpg") not in qids and bybase.get("e_clean.jpg") not in qids
           and bybase.get("v_agree_review.mp4") not in qids)
@@ -1232,11 +1292,13 @@ def tie_break_tests(work):
     frames = queue.get("units", [{}])[0].get("frames", []) if qids else []
     hit_ts = {f["t"] for u in plan1["units"] if u["id"] in qids
               for f in u["frames"] if f["tier"] != "safe"}
-    check("tie-break: queued frames are hit frames (1..3, instants match the plan)",
-          1 <= len(frames) <= 3 and all(f["t"] in hit_ts for f in frames), str(frames))
+    check("tie-break: empty queue exports no frames (#177)",
+          frames == [] and hit_ts == set()
+          and os.path.isdir(os.path.join(exp, "frames"))
+          and os.listdir(os.path.join(exp, "frames")) == [], str(frames))
     imgs = [os.path.join(exp, f["image"]) for f in frames]
-    check("tie-break: exported frames exist and are non-empty",
-          imgs and all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in imgs))
+    check("tie-break: no exported frames to check (queue empty)",
+          imgs == [])
     sizes_ok = True
     for p in imgs:
         pr = sh(["ffprobe", "-v", "error", "-select_streams", "v:0",
@@ -1249,53 +1311,28 @@ def tie_break_tests(work):
     check("tie-break: exported frames are low-res (longest side <= 384)", sizes_ok)
     check("tie-break: export never writes inside the scanned root", tree(lib) == before)
 
+    # the empty end-to-end path: exporting nothing merges cleanly, and any
+    # verdict for a non-queued id is refused (suggest semantics for queued
+    # units are covered below on hand-written queues).
     qid = qids[0] if qids else "missing"
-    good = write_json(os.path.join(work, "tb_verdicts.json"), {"verdicts": [
-        {"id": qid, "verdict": "adult", "confidence": 0.9, "model": "host-model-1"}]})
-    r = sh([sys.executable, "-I", MERGE, qpath, good])
-    check("tie-break: merge suggests (adult -> suggest_sensitive)", r.returncode == 0, r.stderr[-300:])
+    emptyv = write_json(os.path.join(work, "tb_empty.json"), {"verdicts": []})
+    r = sh([sys.executable, "-I", MERGE, qpath, emptyv])
     sugg_path = os.path.join(exp, "tie_break_suggestions.json")
-    sugg = json.load(open(sugg_path, encoding="utf-8")) if os.path.isfile(sugg_path) else {}
-    smap = {s["id"]: s["suggestion"] for s in sugg.get("suggestions", [])}
-    check("tie-break: adult suggests sensitive, plan tier unchanged",
-          smap.get(qid) == "suggest_sensitive"
-          and tier_of(plan_of(out1), "d_dis.jpg") == "review")
-    abst = write_json(os.path.join(work, "tb_abstain.json"), {"verdicts": [
-        {"id": qid, "verdict": "abstain", "confidence": 0.5, "model": "host-model-1"}]})
-    r = sh([sys.executable, "-I", MERGE, qpath, abst])
     sugg = json.load(open(sugg_path, encoding="utf-8")) if r.returncode == 0 else {}
     smap = {s["id"]: s["suggestion"] for s in sugg.get("suggestions", [])}
-    check("tie-break: abstain keeps review", r.returncode == 0 and smap.get(qid) == "stays_review")
-    safev = write_json(os.path.join(work, "tb_safe.json"), {"verdicts": [
-        {"id": qid, "verdict": "not_adult", "confidence": 0.8, "model": "host-model-1"}]})
-    r = sh([sys.executable, "-I", MERGE, qpath, safev])
-    sugg = json.load(open(sugg_path, encoding="utf-8")) if r.returncode == 0 else {}
-    smap = {s["id"]: s["suggestion"] for s in sugg.get("suggestions", [])}
-    check("tie-break: not_adult suggests safe (still suggest-only)",
-          r.returncode == 0 and smap.get(qid) == "suggest_safe"
-          and tier_of(plan_of(out1), "d_dis.jpg") == "review")
-    offv = write_json(os.path.join(work, "tb_off.json"), {"verdicts": [
-        {"id": qid, "verdict": "adult", "confidence": 0.9, "model": "other-provider-x"}]})
-    r = sh([sys.executable, "-I", MERGE, qpath, offv])
-    check("tie-break: verdict from an unconsented provider merges with a warning",
-          r.returncode == 0 and "does not mention" in r.stderr, r.stderr[-200:])
-    onv = write_json(os.path.join(work, "tb_on.json"), {"verdicts": [
-        {"id": qid, "verdict": "adult", "confidence": 0.9, "model": "host-model-2"}]})
-    r = sh([sys.executable, "-I", MERGE, qpath, onv])
-    check("tie-break: verdict from the consented provider merges quietly",
-          r.returncode == 0 and "does not mention" not in r.stderr, r.stderr[-200:])
-    bad = write_json(os.path.join(work, "tb_bad.json"), {"verdicts": [
-        {"id": qid, "verdict": "maybe", "confidence": 0.9, "model": "host-model-1"}]})
-    check("tie-break: bad verdict is refused with exit 2",
-          sh([sys.executable, "-I", MERGE, qpath, bad]).returncode == 2)
+    check("tie-break: empty queue merges to empty suggestions (+ queue digest)",
+          r.returncode == 0 and smap == {}
+          and sugg.get("queue_sha256") == hashlib.sha256(open(qpath, "rb").read()).hexdigest(),
+          r.stderr[-200:])
     unk = write_json(os.path.join(work, "tb_unk.json"), {"verdicts": [
-        {"id": "no-such-unit", "verdict": "adult", "confidence": 0.9, "model": "host-model-1"}]})
-    check("tie-break: unknown id is refused with exit 2",
+        {"id": qid, "verdict": "adult", "confidence": 0.9, "model": "host-model-1"}]})
+    check("tie-break: verdict for a non-queued id is refused with exit 2",
           sh([sys.executable, "-I", MERGE, qpath, unk]).returncode == 2)
-    r = sh([sys.executable, "-I", MERGE, qpath, good, "--delete-export"])
-    check("tie-break: --delete-export removes private frames and queue, keeps suggestions",
-          r.returncode == 0 and not os.path.isdir(os.path.join(exp, "frames"))
-          and not os.path.isfile(qpath)
+    r = sh([sys.executable, "-I", MERGE, qpath, emptyv, "--delete-export"])
+    check("tie-break: --delete-export removes empty queue + sources, keeps suggestions",
+          r.returncode == 0 and not os.path.isfile(qpath)
+          and not os.path.isfile(os.path.join(exp, "review_sources.json"))
+          and not os.path.isdir(os.path.join(exp, "frames"))
           and os.path.isfile(sugg_path))
 
     # ---- advisor round: video end-to-end, gating, guards, merge edges ---------------
@@ -1331,38 +1368,28 @@ def tie_break_tests(work):
     for u in plan2["units"]:
         for f in u["files"]:
             ids2[os.path.basename(f["path"])] = u["id"]
-    check("tie-break: image and video disagree units are queued",
-          sorted(u["id"] for u in q2.get("units", [])) == sorted(ids2.values()), str(q2.get("units", [])))
-    vunit = next((u for u in q2.get("units", []) if u["id"] == ids2.get("v2_dis.mp4")), {})
-    vframes = [os.path.join(exp2, f["image"]) for f in vunit.get("frames", [])]
-    check("tie-break: video frames exported via the video seek path (1..3, non-empty)",
-          1 <= len(vframes) <= 3
-          and all(os.path.isfile(p) and os.path.getsize(p) > 0 for p in vframes))
-    vdims = [fbdims(p) for p in vframes]
-    check("tie-break: video frames are low-res and even-sided",
-          vdims and all(d and max(d) <= 384 and d[0] % 2 == 0 and d[1] % 2 == 0 for d in vdims),
-          str(vdims))
+    check("tie-break: safe image+video units are never queued (#177)",
+          q2.get("units") == [], str(q2.get("units", [])))
     check("tie-break: stale frames from a previous export are cleared",
           not os.path.isfile(stale))
     check("tie-break: user files sitting in frames/ are never touched",
           os.path.isfile(keep))
     check("tie-break: settings record the stripped provider",
           plan2.get("settings", {}).get("tie_break", {}).get("provider") == "host-model")
-    # M5: the queued video frame pins the hit instant (an export ignoring t would fail here)
+    # M5: the video seek path is pinned directly (no queued unit exists since
+    # #177): exporting at a hit instant matches, t=0 content differs.
     vpath = os.path.join(lib2, "v2_dis.mp4")
     vdur = fr.probe_duration(vpath)
     vtimes = fr.merge_sample_times(fr.even_points(vdur, 20), fr.scene_times(vpath, 0.3), vdur)
-    check("tie-break: queued video frame carries the hit instant, not t=0",
-          len(vunit.get("frames", [])) == 1
-          and abs(vunit["frames"][0]["t"] - vtimes[15]) < 1e-6, str(vunit.get("frames")))
-    if vunit.get("frames"):
-        exp_img = os.path.join(exp2, vunit["frames"][0]["image"])
-        a_tmp, b_tmp = os.path.join(work, "m5a.jpg"), os.path.join(work, "m5b.jpg")
-        fr.export_review_frame(vpath, vunit["frames"][0]["t"], True, a_tmp, 384)
-        fr.export_review_frame(vpath, 0.0, True, b_tmp, 384)
-        check("tie-break: exported video frame matches the hit instant (not t=0 content)",
-              open(exp_img, "rb").read() == open(a_tmp, "rb").read()
-              and open(exp_img, "rb").read() != open(b_tmp, "rb").read())
+    a_tmp, b_tmp = os.path.join(work, "m5a.jpg"), os.path.join(work, "m5b.jpg")
+    check("tie-break: video frames export via the video seek path at the hit instant",
+          fr.export_review_frame(vpath, vtimes[15], True, a_tmp, 384)
+          and fr.export_review_frame(vpath, 0.0, True, b_tmp, 384)
+          and open(a_tmp, "rb").read() != open(b_tmp, "rb").read())
+    adims = fbdims(a_tmp)
+    check("tie-break: exported video frame is low-res and even-sided",
+          adims and max(adims) <= 384 and adims[0] % 2 == 0 and adims[1] % 2 == 0,
+          str(adims))
     # M1: only genuine model disagreement is queued (agreement stays local)
     lib3 = os.path.join(work, "tb_lib3")
     for n in ("agree_hi.jpg", "body_hi.jpg", "nosec.jpg", "lukewarm.jpg", "d3_dis.jpg"):
@@ -1384,11 +1411,12 @@ def tie_break_tests(work):
     for u in plan3b["units"]:
         for f in u["files"]:
             ids3[os.path.basename(f["path"])] = u["id"]
-    check("tie-break: agreeing models stay local (both suggestive, body+second, missing second);"
-          " lukewarm is safe since #141, only detector-led disagreement is queued",
-          r.returncode == 0
-          and sorted(u["id"] for u in q3b.get("units", [])) == [ids3["d3_dis.jpg"]]
-          and tier_of(plan3b, "lukewarm.jpg") == "safe",
+    check("tie-break: nothing disagreeing since #177 (low/absent second is safe) -> empty queue",
+          r.returncode == 0 and q3b.get("units") == []
+          and tier_of(plan3b, "lukewarm.jpg") == "safe"
+          and tier_of(plan3b, "d3_dis.jpg") == "safe"
+          and tier_of(plan3b, "nosec.jpg") == "safe"
+          and tier_of(plan3b, "agree_hi.jpg") == "review",
           str([u["id"] for u in q3b.get("units", [])]))
     # M2: re-exporting invalidates stale suggestions from an earlier merge
     m2lib, m2exp = os.path.join(work, "tb_m2lib"), os.path.join(work, "tb_m2exp")
@@ -1399,14 +1427,13 @@ def tie_break_tests(work):
              ["--min-age", "0", "--export-review", m2exp, "--tie-break-provider", "host-model"])
     m2q = os.path.join(m2exp, "review_queue.json")
     m2sugg = os.path.join(m2exp, "tie_break_suggestions.json")
-    m2qid = json.load(open(m2q, encoding="utf-8"))["units"][0]["id"] if r.returncode == 0 else "?"
-    m2v = write_json(os.path.join(work, "tb_m2v.json"), {"verdicts": [
-        {"id": m2qid, "verdict": "adult", "confidence": 0.9, "model": "host-model-1"}]})
-    r2 = sh([sys.executable, "-I", MERGE, m2q, m2v])
+    m2v = write_json(os.path.join(work, "tb_m2v.json"), {"verdicts": []})
+    r2 = sh([sys.executable, "-I", MERGE, m2q, m2v]) if r.returncode == 0 else None
     check("tie-break: merge records the queue digest (suggestions tied to the queue)",
-          r2.returncode == 0
+          r.returncode == 0 and r2 is not None and r2.returncode == 0
           and json.load(open(m2sugg, encoding="utf-8")).get("queue_sha256")
-          == hashlib.sha256(open(m2q, "rb").read()).hexdigest())
+          == hashlib.sha256(open(m2q, "rb").read()).hexdigest(),
+          (r2.stderr if r2 else None) or r.stderr[-200:])
     r = scan([m2lib], os.path.join(work, "tb_m2out2"), m2mock,
              ["--min-age", "0", "--export-review", m2exp, "--tie-break-provider", "host-model"])
     check("tie-break: re-export removes stale suggestions from an earlier merge",
@@ -1418,10 +1445,10 @@ def tie_break_tests(work):
                                  "--tie-break-provider", "host-model", "--no-second-opinion"])
     q3 = json.load(open(os.path.join(exp3, "review_queue.json"), encoding="utf-8")) \
         if r.returncode == 0 else None
-    check("tie-break: no second opinion -> empty queue, review stays local",
+    check("tie-break: no second opinion -> empty queue, detector-only stays safe (#177)",
           r.returncode == 0 and q3 is not None and q3.get("units") == []
           and "no local second opinion" in r.stdout
-          and tier_of(plan_of(out3), "d_dis.jpg") == "review", r.stdout[-300:] + r.stderr[-300:])
+          and tier_of(plan_of(out3), "d_dis.jpg") == "safe", r.stdout[-300:] + r.stderr[-300:])
 
     for bad_size in ("0", "-1", "1", "15", "1025"):
         r = scan([lib], os.path.join(work, "tb_out_sz"), mock,
@@ -1457,9 +1484,9 @@ def tie_break_tests(work):
         qodd = {}
     odd = [fbdims(os.path.join(exp_odd, f["image"]))
            for u in qodd.get("units", []) for f in u["frames"]]
-    check("tie-break: odd review size accepted, frames capped and even-sided",
-          r.returncode == 0 and odd
-          and all(d and max(d) <= 385 and d[0] % 2 == 0 and d[1] % 2 == 0 for d in odd),
+    check("tie-break: odd review size accepted, nothing queued since #177 (no frames exported)",
+          r.returncode == 0 and odd == []
+          and os.listdir(os.path.join(exp_odd, "frames")) == [],
           str(odd))
     small_src = os.path.join(work, "small_src.jpg")
     img(small_src)  # 160x120
@@ -1467,7 +1494,9 @@ def tie_break_tests(work):
     check("tie-break: small sources are never upscaled",
           fr.export_review_frame(small_src, 0.0, False, o_noscale, 384)
           and fbdims(o_noscale) == [160, 120], str(fbdims(o_noscale)))
-    # L2: every hit candidate is tried, not just the first 3 (flaky extractions don't drop the unit)
+    # L2: a formerly-disagreeing unit (strong detector, low second) never
+    # reaches extraction since #177 - the unit tier is `safe`, so the export
+    # filters it before trying any frame.
     import scan as scmod
     l2img = os.path.join(work, "l2.jpg")
     img(l2img)
@@ -1488,8 +1517,8 @@ def tie_break_tests(work):
                                      os.path.join(work, "tb_l2exp"), "p", 64, True)
     finally:
         fr.export_review_frame = real_exp
-    check("tie-break: a unit survives when the first 3 extractions fail (all candidates tried)",
-          len(l2q) == 1 and 1 <= len(l2q[0]["frames"]) <= 3 and len(l2calls) == 5,
+    check("tie-break: safe units are filtered before any extraction (#177: nothing queued)",
+          len(l2q) == 0 and len(l2calls) == 0,
           "calls=%s queued=%s" % (len(l2calls), len(l2q)))
 
     hand = os.path.join(work, "tb_hand")
@@ -1518,6 +1547,53 @@ def tie_break_tests(work):
           and smap.get("u1", {}).get("verdict") == "adult"
           and smap.get("u1", {}).get("confidence") == 0.9
           and [s["id"] for s in sugg.get("suggestions", [])] == ["u1", "u2"])
+
+    # suggest lifecycle on a hand-written queue (the scan exports an empty
+    # queue since #177, so no end-to-end queued unit exists anymore; the
+    # verdict semantics are pinned here on the same queue shape the export
+    # writes, including the consented provider).
+    prov = os.path.join(work, "tb_prov")
+    os.makedirs(os.path.join(prov, "frames"), exist_ok=True)
+    qprov = write_json(os.path.join(prov, "review_queue.json"),
+                       {"schema": 2, "tool": "media-sensitive-tie-break",
+                        "provider": "host-model", "units": [{"id": "u1"}]})
+    suggp = os.path.join(prov, "tie_break_suggestions.json")
+
+    def merged_verdicts(vdoc):
+        rr = sh([sys.executable, "-I", MERGE, qprov, vdoc])
+        ss = json.load(open(suggp, encoding="utf-8")) if rr.returncode == 0 else {}
+        return rr, {s["id"]: s for s in ss.get("suggestions", [])}
+
+    provv = write_json(os.path.join(work, "tb_provv.json"), {"verdicts": [
+        {"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "host-model-1"}]})
+    r, pmap = merged_verdicts(provv)
+    check("tie-break: adult suggests sensitive (suggest-only, hand-written queue)",
+          r.returncode == 0 and pmap.get("u1", {}).get("suggestion") == "suggest_sensitive",
+          r.stderr[-200:])
+    abstv = write_json(os.path.join(work, "tb_provabst.json"), {"verdicts": [
+        {"id": "u1", "verdict": "abstain", "confidence": 0.5, "model": "host-model-1"}]})
+    r, pmap = merged_verdicts(abstv)
+    check("tie-break: abstain keeps review",
+          r.returncode == 0 and pmap.get("u1", {}).get("suggestion") == "stays_review")
+    safevv = write_json(os.path.join(work, "tb_provsafe.json"), {"verdicts": [
+        {"id": "u1", "verdict": "not_adult", "confidence": 0.8, "model": "host-model-1"}]})
+    r, pmap = merged_verdicts(safevv)
+    check("tie-break: not_adult suggests safe (still suggest-only)",
+          r.returncode == 0 and pmap.get("u1", {}).get("suggestion") == "suggest_safe")
+    offv = write_json(os.path.join(work, "tb_provoff.json"), {"verdicts": [
+        {"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "other-provider-x"}]})
+    r, pmap = merged_verdicts(offv)
+    check("tie-break: verdict from an unconsented provider merges with a warning",
+          r.returncode == 0 and "does not mention" in r.stderr, r.stderr[-200:])
+    onv = write_json(os.path.join(work, "tb_provon.json"), {"verdicts": [
+        {"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "host-model-2"}]})
+    r, pmap = merged_verdicts(onv)
+    check("tie-break: verdict from the consented provider merges quietly",
+          r.returncode == 0 and "does not mention" not in r.stderr, r.stderr[-200:])
+    badv = write_json(os.path.join(work, "tb_provb.json"), {"verdicts": [
+        {"id": "u1", "verdict": "maybe", "confidence": 0.9, "model": "host-model-1"}]})
+    check("tie-break: bad verdict is refused with exit 2",
+          sh([sys.executable, "-I", MERGE, qprov, badv]).returncode == 2)
 
     bad_verdicts = {
         "bool confidence true": [{"id": "u1", "verdict": "adult", "confidence": True, "model": "m"}],
