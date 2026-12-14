@@ -23,7 +23,11 @@ Usage:
   --no-second-opinion  run the detector alone: NOTHING can then be `sensitive`, only `review`
   --models-dir DIR     model cache (default: see fetch_models.py)
   --no-blur            UNBLURRED thumbnails in the report (prints a warning; default is medium blur)
-  --even-points N      evenly spaced video instants (default 20)
+  --even-points N      evenly spaced video instants (default 20; ignored with --dense)
+  --dense RATE        dense video sampling: RATE uniform instants per second INSTEAD of
+                      --even-points (scene frames are still merged the same way). Refused when
+                      a video would need more than 600 dense instants (lower RATE or use the
+                      default sampling). Costs ~1-3 s per frame: a 10 min video at 1/s is hours.
   --scene-threshold X  ffmpeg scene-change threshold (default 0.3)
   --tz ZONE            time zone for UTC-based date sources (default: local; e.g. America/Sao_Paulo)
   --jobs N             scan N capture units in parallel (default: CPUs; 1 = serial;
@@ -373,7 +377,7 @@ def _default_jobs():
     return max(1, n)
 
 
-def _scan_unit(g, uid, backend, th, a, work, thumbs_dir, meta, tz, cache, min_age_s):
+def _scan_unit(g, uid, backend, th, a, work, thumbs_dir, meta, tz, cache, min_age_s, durations=None):
     """Scan one capture unit: the body of the old serial loop, now also a thread worker.
 
     Everything touched here is unit-local (own temp PNG names, own thumb name) or
@@ -381,7 +385,7 @@ def _scan_unit(g, uid, backend, th, a, work, thumbs_dir, meta, tz, cache, min_ag
     own lock), so any worker count yields the same unit dict; the caller restores
     submission order and sorts before writing outputs.
     """
-    res = scan_group(g, uid, backend, th, a, work, thumbs_dir)
+    res = scan_group(g, uid, backend, th, a, work, thumbs_dir, durations)
     res["id"] = uid
     res["capture_date"], res["date_source"] = resolve_capture(g, meta, tz)
     res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image",
@@ -397,7 +401,7 @@ def rnd(x):
     return None if x is None else round(float(x), 4)
 
 
-def scan_group(g, uid, backend, th, a, work, thumbs_dir):
+def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None):
     """Classify every member of one unit. Returns the unit dict (tier, frames, evidence...)."""
     members = g["members"]
     notes = []
@@ -423,12 +427,16 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir):
             continue
         rows, failed = [], 0
         if is_video:
-            dur = fr.probe_duration(path)
+            dur = (durations or {}).get(path) or fr.probe_duration(path)
             if dur is None:
                 notes.append("%s: could not read duration - not scanned" % base)
                 continue
-            times = fr.merge_sample_times(fr.even_points(dur, a.even_points),
-                                          fr.scene_times(path, a.scene_threshold), dur)
+            try:
+                base_times = fr.dense_times(dur, a.dense) if a.dense else fr.even_points(dur, a.even_points)
+            except fr.DenseCapExceeded as exc:
+                notes.append("%s: dense sampling refused - %s" % (base, exc))
+                continue
+            times = fr.merge_sample_times(base_times, fr.scene_times(path, a.scene_threshold), dur)
         else:
             times = [0.0]
         for idx, t in enumerate(times):
@@ -667,7 +675,8 @@ def journal_settings(a, th, second_on, backend):
     return {"schema": JOURNAL_SCHEMA, "tool": "media-sensitive", "version": VERSION,
             "thresholds": {k: round(v, 4) for k, v in sorted(th.items())},
             "second_opinion": second_on, "even_points": a.even_points,
-            "scene_threshold": a.scene_threshold, "blur": not a.no_blur, "tz": a.tz,
+            "scene_threshold": a.scene_threshold, "dense_rate": a.dense,
+            "blur": not a.no_blur, "tz": a.tz,
             "mock": os.path.abspath(a.mock) if a.mock else None,
             "models_dir": os.path.abspath(a.models_dir) if a.models_dir else None,
             "classifier": backend.info}
@@ -945,6 +954,8 @@ def main(argv=None):
     ap.add_argument("--models-dir")
     ap.add_argument("--no-blur", action="store_true")
     ap.add_argument("--even-points", type=int, default=20)
+    ap.add_argument("--dense", type=float, default=None,
+                    help="dense video sampling rate (instants per second, replaces --even-points)")
     ap.add_argument("--scene-threshold", type=float, default=0.3)
     ap.add_argument("--tz", default="local")
     ap.add_argument("--jobs", type=int, default=None,
@@ -959,6 +970,8 @@ def main(argv=None):
     ap.add_argument("--tie-break-provider", default=None)
     ap.add_argument("--review-size", type=int, default=384)
     a = ap.parse_args(argv)
+    if a.dense is not None and a.dense <= 0:
+        ap.error("--dense needs a positive rate (samples per second)")
     if not a.mock:
         rc = _maybe_reexec(sys.argv[1:] if argv is None else argv)
         if rc:
@@ -1101,6 +1114,23 @@ def main(argv=None):
             continue
         units_in.append(g)  # (placeholder/fresh/exclude-list holdbacks `continue` above)
 
+    # Dense mode fails fast: refuse the whole run before decoding a single frame when any
+    # video would need more than DENSE_CAP dense instants (never silently truncate the rate).
+    # The probed durations are reused by the unit workers, so no file is probed twice.
+    durations = {}
+    if a.dense:
+        for g in units_in:
+            for p in g["members"]:
+                if ext_of(p) in ml.VIDEO_EXT and p not in durations:
+                    durations[p] = fr.probe_duration(p)
+        for p, dur in sorted(durations.items()):
+            if dur is None:
+                continue
+            try:
+                fr.dense_times(dur, a.dense)
+            except fr.DenseCapExceeded as exc:
+                sys.exit("dense sampling refused for %s: %s" % (p, exc))
+
     unmatched = ml.find_unmatched_excludes(exclude_src, walked_paths) if exclude_src else []
     # meta was already read above (grouping needs the same capture evidence); reuse it
     # for the capture dates.
@@ -1191,7 +1221,7 @@ def main(argv=None):
             with ThreadPoolExecutor(max_workers=min(jobs, len(todo)),
                                     thread_name_prefix="unit") as ex:
                 futs = {ex.submit(_scan_unit, g, uid, backend, th, a, work, thumbs_dir,
-                                  meta, tz, cache, a.min_age * 60): uid for g, uid in todo}
+                                  meta, tz, cache, a.min_age * 60, durations): uid for g, uid in todo}
                 try:
                     for f in as_completed(futs):
                         u = f.result()
@@ -1210,7 +1240,7 @@ def main(argv=None):
             try:
                 for g, uid in todo:
                     u = _scan_unit(g, uid, backend, th, a, work, thumbs_dir,
-                                   meta, tz, cache, a.min_age * 60)
+                                   meta, tz, cache, a.min_age * 60, durations)
                     units.append(u)
                     append_journal(jf, u)
                     n_new += 1
@@ -1231,7 +1261,8 @@ def main(argv=None):
     units.sort(key=lambda u: u["files"][0]["path"])
     skipped.sort(key=lambda s: (s["path"], s["reason"]))
     settings = {"thresholds": {k: round(v, 4) for k, v in sorted(th.items())},
-                "min_age_min": a.min_age, "even_points": a.even_points, "scene_threshold": a.scene_threshold,
+                "min_age_min": a.min_age, "even_points": a.even_points, "dense_rate": a.dense,
+                "scene_threshold": a.scene_threshold,
                 "exclude_list": exclude_src,
                 "exclude_list_unmatched": len(unmatched),
                 "second_opinion": second_on,

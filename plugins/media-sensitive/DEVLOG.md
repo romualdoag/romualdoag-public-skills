@@ -57,6 +57,8 @@ without onnxruntime/models).
 | 40 | temp-frame deletion audit (S05) | `work/` cleanup + per-frame removal existed but untested | no code change needed; regression test pins `TMPDIR` free of `media-sensitive-*` dirs and stray PNGs after a scan | S05 temp-frames check |
 | 41 | no age estimation (S05 ethics) | the skill must never estimate age (ethics-limits.md), but no test pinned the outputs | no code change needed; regression test asserts no `age` word in `plan.json`/`report.csv`/`review.csv`/`summary.txt`/`report.html` | S05 no-age check |
 
+| 32 | Short events in long single-shot videos (S07); unmeasured int8 vs fp32 ViT drift | default scene + 20-point grid can miss a short event; drift was an assumption | `--dense RATE` uniform sampling (replaces the 20-point grid, scene frames still merged; cap 600/video, refused fail-fast before any decode with durations reused by workers, rate in plan settings + resume journal; works with `--jobs N`); new `scripts/quant_drift.py` int8-vs-fp32 on synthetic inputs + `adamcodd-vit-fp32` drift-reference entry in `models.json`; drift table in thresholds.md (max 0.0083, mean 0.0046, n=6; no threshold change - S04's call) | dense unit + scan tests (fail on old code: no `dense_times`, `--dense` unrecognised - verified fail-before) + drift guard in `test_real_models.py` (DRIFT_BOUND 0.05, skips without models) |
+
 Open items for later cards: HEIC grid decode and ContentIdentifier Live Photo linking are implemented
-but untested with real files; no `--dense` mode yet; calibration on real data is S04
-(thresholds recalibrated on user labels in S-TIE #141; full calibration on more labels pending).
+but untested with real files; calibration on real data is S04
+(thresholds recalibrated on user labels in S-TIE #141; S07 drift numbers are raw input, not verdicts; full calibration on more labels pending).

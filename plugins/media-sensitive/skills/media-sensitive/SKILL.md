@@ -77,7 +77,8 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    reprocesses everything with a warning, `--no-resume` forces a full rescan.
    Extra options: `--jobs N` (units in parallel, default CPUs, 1 = serial;
    outputs byte-identical for any N), `--models-dir DIR`, `--even-points N`
-   (default 20), `--scene-threshold X` (default 0.3), `--tz ZONE` (default local).
+   (default 20; `--dense RATE` for uniform dense video sampling instead,
+   cap 600/video), `--scene-threshold X` (default 0.3), `--tz ZONE` (default local).
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos). For labelling at scale use the local review UI (stdlib only,
