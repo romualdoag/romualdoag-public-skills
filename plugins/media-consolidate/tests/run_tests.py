@@ -1058,6 +1058,95 @@ def test_stub_dedup_wiring(base):
     check(p.returncode == 0, "stub dedup undone (rc=%d)" % p.returncode)
 
 
+def _undo211_stub_state(base, tag, stages=("dedup", "organize")):
+    """Minimal applied state with stub undos (no fixtures/ffmpeg needed)."""
+    vers = {"media-dedup": "0.1.0", "media-organize": "0.1.0",
+            "media-sensitive": "0.2.0", "media-convert": "0.1.0"}
+    scripts = {"media-dedup": ["scan.py", "apply.py", "undo.py"],
+               "media-organize": ["scan.py", "apply.py", "undo.py", "recover_dates.py"],
+               "media-sensitive": ["fetch_models.py", "scan.py", "apply.py", "undo.py"],
+               "media-convert": ["scan.py", "apply.py", "undo.py"]}
+    skills = os.path.join(base, "undo211-%s-skills" % tag, "stub-skills")
+    for skill, names in scripts.items():
+        sdir = os.path.join(skills, skill, "scripts")
+        os.makedirs(sdir, exist_ok=True)
+        with open(os.path.join(skills, skill, "SKILL.md"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("---\nname: %s\ndescription: stub\nmetadata:\n  version: \"%s\"\n---\n"
+                     % (skill, vers[skill]))
+        for name in names:
+            with open(os.path.join(sdir, name), "w", encoding="utf-8") as fh:
+                fh.write("print('stub %s %s ok')\n" % (skill, name))
+    root = os.path.join(base, "undo211-%s" % tag)
+    state = os.path.join(root, "state")
+    os.makedirs(state, exist_ok=True)
+    cfg = {"sources": [], "work": os.path.join(root, "work"), "work_mode": "copy",
+           "dest": os.path.join(root, "dest"), "references": [],
+           "tz": "America/Sao_Paulo", "min_age_minutes": 0,
+           "skills_dirs": [skills], "stages_selected": list(stages)}
+    doc = {"schema": 1, "tool": "media-consolidate", "version": "0.1.0",
+           "created": "never", "updated": "never", "config": cfg,
+           "siblings": {}, "tool_versions": {},
+           "stages": {s: {"status": "applied"} for s in stages}}
+    subs = {"dedup": "02-dedup", "organize": "03-organize",
+            "sensitive": "04-sensitive", "convert": "05-convert"}
+    for stage, sub in subs.items():
+        pdir = os.path.join(state, "plans", sub)
+        os.makedirs(pdir, exist_ok=True)
+        if stage in stages:
+            with open(os.path.join(pdir, "journal.jsonl"), "w",
+                      encoding="utf-8") as fh:
+                fh.write('{"op": "apply", "id": "%s-1"}\n' % stage)
+    with open(os.path.join(state, "consolidate.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump(doc, fh, indent=2, sort_keys=True)
+    return state
+
+
+def test_undo_global_gates(base):
+    """UNDO-GLOBAL #211 (CLI): bare undo dry-runs, token binds journal SHAs.
+
+    Stub-based (no fixtures): fails on the pre-fix code where bare undo
+    exited 2 and a journal edited after the dry-run still applied.
+    """
+    state = _undo211_stub_state(base, "cli")
+    # bare undo dry-runs by default (no --dry-run flag)
+    p = con("undo", "--state", state, "--to", "dedup")
+    check(p.returncode == 0, "bare undo dry-runs (rc=%d: %s)"
+          % (p.returncode, (p.stderr or "")[-300:]))
+    tok = token_of(p)
+    check(bool(tok), "bare undo printed a CONFIRM TOKEN")
+    check("undo dry-run" in (p.stdout or ""), "bare undo showed the sibling dry-runs")
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        pending = json.load(fh).get("pending_undo") or {}
+    check(pending.get("token") == tok, "bare dry-run stored the token")
+    check(set(pending.get("journals") or {}) == {"dedup", "organize"},
+          "dry-run stored the journal SHAs")
+    p = con("undo", "--state", state, "--to", "dedup", "--confirm", tok or "x")
+    check(p.returncode == 0, "confirm undoes reverse (rc=%d: %s)"
+          % (p.returncode, (p.stderr or "")[-300:]))
+    # edited journal invalidates the token
+    state2 = _undo211_stub_state(base, "cli-sha")
+    p = con("undo", "--state", state2, "--to", "dedup", "--dry-run")
+    tok2 = token_of(p)
+    check(bool(tok2), "dry-run printed a token")
+    with open(os.path.join(state2, "plans", "02-dedup", "journal.jsonl"), "a",
+              encoding="utf-8") as fh:
+        fh.write('{"op": "external-edit"}\n')
+    p = con("undo", "--state", state2, "--to", "dedup", "--confirm", tok2 or "x")
+    check(p.returncode == 6, "edited journal -> exit 6 (rc=%d: %s)"
+          % (p.returncode, (p.stderr or "")[-300:]))
+    # missing journal fails the dry-run before any change
+    state3 = _undo211_stub_state(base, "cli-missing")
+    os.remove(os.path.join(state3, "plans", "03-organize", "journal.jsonl"))
+    p = con("undo", "--state", state3, "--to", "dedup", "--dry-run")
+    check(p.returncode == 1, "missing journal -> exit 1 (rc=%d)" % p.returncode)
+    check("journal missing" in ((p.stdout or "") + (p.stderr or "")),
+          "missing journal message names the journal")
+    check("Traceback" not in ((p.stdout or "") + (p.stderr or "")),
+          "missing journal leaves no traceback (Windows-safe)")
+
+
 def _t16_stub(base, tag):
     """Stub skills dir whose dedup scan.py streams helper-style progress lines."""
     sk = os.path.join(base, "t16-%s-skills" % tag, "stub-skills")
@@ -1317,7 +1406,8 @@ def main():
                    test_interrupt_resume_apply, test_scan_resume_flip,
                    test_intake_parallel_jobs,
                    test_stale, test_missing_sibling, test_incompatible_sibling,
-                   test_stub_dedup_wiring, test_progress_streams_prefixed,
+                   test_stub_dedup_wiring, test_undo_global_gates,
+                   test_progress_streams_prefixed,
                    test_doctor_merge, test_denylist,
                    test_free_space, test_photoslibrary_refused, test_inplace_default,
                    test_spaces_stages_all_green):

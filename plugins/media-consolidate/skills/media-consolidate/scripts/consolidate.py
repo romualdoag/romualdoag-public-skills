@@ -18,7 +18,7 @@ Usage:
   consolidate.py apply    --state STATE STAGE --confirm TOKEN [--quiet]
   consolidate.py skip     --state STATE STAGE --reason TEXT
   consolidate.py rescan   --state STATE STAGE [stage options ...] [--quiet]
-  consolidate.py undo     --state STATE --to STAGE [--dry-run | --confirm TOKEN] [--quiet]
+  consolidate.py undo     --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
   consolidate.py report   --state STATE [--shareable]
 
 Stages: intake -> repair -> dedup -> organize -> sensitive -> convert.
@@ -2606,6 +2606,37 @@ def undo_targets(state, to_stage):
             if stage_status(state, s) in ("applied", "applied-with-refusals")]
 
 
+def undo_journal_path(state, stage):
+    """Journal backing the global undo for one stage (all siblings use it).
+
+    Every sibling undo reads `plans/NN-stage/journal.jsonl` (convert via its
+    plan dir, which holds the same file). The global undo never parses the
+    journals - it only hashes them so a hand edit between dry-run and confirm
+    invalidates the token (exit 6) instead of applying on changed data.
+    """
+    return os.path.join(plan_dir(state, stage), "journal.jsonl")
+
+
+def undo_journal_shas(state, stages):
+    """{stage: sha256(journal)}; None when the journal is missing/unreadable."""
+    out = {}
+    for stage in stages:
+        try:
+            out[stage] = sha256_file(undo_journal_path(state, stage))
+        except OSError:
+            out[stage] = None
+    return out
+
+
+def undo_token(to_stage, journal_shas, outputs, targets):
+    """Token binding the scope, the journal SHAs and the sibling dry-runs."""
+    blob = ("undo-to-" + to_stage + "\n").encode()
+    blob += ("\n".join("%s:%s" % (s, journal_shas.get(s)) for s in targets)
+             + "\n").encode()
+    blob += "\n".join(outputs).encode()
+    return sha256_bytes(blob)[:8]
+
+
 def cmd_undo(args):
     state_dir = os.path.abspath(args.state)
     apply_quiet(args)
@@ -2614,19 +2645,26 @@ def cmd_undo(args):
     if args.to not in STAGES:
         eprint("undo: unknown stage %r" % args.to)
         sys.exit(EXIT_USAGE)
-    if not args.dry_run and not args.confirm:
-        eprint("undo: pass --dry-run or --confirm TOKEN")
-        sys.exit(EXIT_USAGE)
     if args.dry_run and args.confirm:
         eprint("undo: --dry-run and --confirm exclude each other")
         sys.exit(EXIT_USAGE)
+    # UNDO-GLOBAL (#211): bare `undo --to STAGE` dry-runs (dry-run default).
+    # An explicit `--dry-run` is the same; only `--confirm TOKEN` mutates.
+    dry = bool(args.dry_run) or not args.confirm
     info = acquire_lock(state_dir)
     try:
         targets = undo_targets(state, args.to)
-        if args.dry_run:
+        if dry:
             if not targets:
                 print("nothing to undo (no applied stage at or after %s)" % args.to)
                 return
+            journal_shas = undo_journal_shas(state, targets)
+            for stage in targets:
+                if journal_shas.get(stage) is None:
+                    eprint("undo: journal missing for stage %s: %s "
+                           "(was it deleted by hand?); refusing before any change"
+                           % (stage, undo_journal_path(state, stage)))
+                    sys.exit(EXIT_SIBLING_FAIL)
             outputs = []
             for stage in targets:
                 argv = undo_argv(state, stage, dry=True)
@@ -2634,9 +2672,10 @@ def cmd_undo(args):
                 outputs.append(proc.stdout or "")
                 print("--- %s undo dry-run ---" % stage)
                 print(proc.stdout or "")
-            token = sha256_bytes(("undo-to-" + args.to + "\n").encode()
-                                 + "\n".join(outputs).encode())[:8]
+            token = undo_token(args.to, journal_shas, outputs, targets)
             state["pending_undo"] = {"to": args.to, "token": token,
+                                     "targets": list(targets),
+                                     "journals": dict(journal_shas),
                                      "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
             save_state(state_dir, state)
             print("CONFIRM TOKEN: %s" % token)
@@ -2645,6 +2684,26 @@ def cmd_undo(args):
         if pending.get("to") != args.to or pending.get("token") != args.confirm:
             eprint("undo: token does not match the current undo dry-run; refusing")
             sys.exit(EXIT_TOKEN)
+        # SHA verification (#211): the journals must be byte-identical to the
+        # dry-run. A hand edit (or a new sibling run) invalidates the token.
+        if "journals" in pending or "targets" in pending:
+            if list(pending.get("targets") or []) != list(targets):
+                eprint("undo: applied stages changed since the dry-run "
+                       "(re-run undo --to %s to review); refusing" % args.to)
+                sys.exit(EXIT_TOKEN)
+            current = undo_journal_shas(state, targets)
+            for stage in targets:
+                want = (pending.get("journals") or {}).get(stage)
+                got = current.get(stage)
+                if got is None:
+                    eprint("undo: journal missing for stage %s since the dry-run: %s; "
+                           "refusing" % (stage, undo_journal_path(state, stage)))
+                    sys.exit(EXIT_TOKEN)
+                if want != got:
+                    eprint("undo: journal for stage %s changed since the dry-run "
+                           "(sha %s -> %s); re-run undo --to %s to review; refusing"
+                           % (stage, want, got, args.to))
+                    sys.exit(EXIT_TOKEN)
         for stage in targets:
             argv = undo_argv(state, stage, dry=False)
             proc = run_sibling(state, stage, argv)
@@ -2735,10 +2794,15 @@ def build_parser():
     p.add_argument("stage")
     p.add_argument("--reason")
 
-    p = sub.add_parser("undo")
+    p = sub.add_parser("undo", description="Reverse applied stages strictly reverse "
+                         "(convert -> sensitive -> organize -> dedup) from the sibling "
+                         "journals. Bare `undo --to STAGE` dry-runs (dry-run default); "
+                         "only `--confirm TOKEN` mutates. The token binds the journal "
+                         "SHA-256s, so a journal changed since the dry-run is refused.")
     p.add_argument("--state", required=True)
     p.add_argument("--to", required=True)
-    p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--dry-run", action="store_true",
+                   help="explicit dry-run (default when --confirm is absent)")
     p.add_argument("--confirm")
     p.add_argument("--quiet", action="store_true",
                    help="silence stderr progress (children inherit MEDIA_QUIET); "
