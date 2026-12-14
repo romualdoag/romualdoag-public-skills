@@ -6,7 +6,7 @@ Só Python oficial + ferramentas portáteis (deszipar, sem instalar).
 
 - Python de https://www.python.org/downloads/ (marque **Add python.exe to PATH**).
   Confere no PowerShell: `py -c "import sys; print(sys.version)"` (precisa 3.9+).
-- Este plugin (pasta `scripts/` com `scan.py` e `win-setup.ps1`).
+- Este plugin (pasta `skills/media-organize/scripts/` com `scan.py` e `win-setup.ps1`).
 
 ## 2. Uma vez por máquina
 
@@ -20,7 +20,8 @@ powershell -ExecutionPolicy Bypass -File .\win-setup.ps1 -VerifyOnly
 
 O script baixa exiftool + ffmpeg portáteis (só deszipa em
 `%LOCALAPPDATA%\media-tools\bin`, sem admin), instala `tzdata` via pip
-(`--user`) e confere que tudo roda. Para valer depois de reiniciar, ponha essa
+(global, sem `--user`: o `py -I` ignora o user site-packages) e confere que
+tudo roda. Para valer depois de reiniciar, ponha essa
 pasta no PATH do usuário uma vez (Configurações > variáveis de ambiente).
 
 ## 3. Organizar (sempre leitura antes: planejar → revisar → aplicar)

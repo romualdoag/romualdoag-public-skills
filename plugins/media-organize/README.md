@@ -115,8 +115,8 @@ e `/plugin install media-organize --marketplace romualdoag/romualdoag-public-ski
 ```bash
 python3 -I plugins/media-organize/tests/run_tests.py
 ```
-Biblioteca sintética (ffmpeg + exiftool) com 18 casos de nomeação, overrides,
-recusa da fototeca, apply/undo (copy e move), plano desatualizado e 12 ciclos
+Biblioteca sintética (ffmpeg + exiftool) com casos de nomeação, overrides,
+recusa da fototeca, apply/undo (copy e move), plano desatualizado e os ciclos
 de melhoria ([DEVLOG.md](DEVLOG.md)) confrontados com GooglePhotosTakeoutHelper,
 ExifTool, sortphotos, wa-date-restore, osxphotos, Phockup, photo-archive-kit e
 outros. Nenhuma mídia pessoal é usada ou versionada.

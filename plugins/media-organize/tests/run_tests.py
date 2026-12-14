@@ -1588,6 +1588,7 @@ def docs_audit_tests():
     skill = open(os.path.join(
         ROOT, "skills", "media-organize", "SKILL.md")).read()
     quick = open(os.path.join(ROOT, "QUICKSTART-WINDOWS.md")).read()
+    readme = open(os.path.join(ROOT, "README.md")).read()
     devlog = open(os.path.join(ROOT, "DEVLOG.md")).read()
     scripts = os.path.join(ROOT, "skills", "media-organize", "scripts")
     code = {f: open(os.path.join(scripts, f)).read()
@@ -1638,6 +1639,21 @@ def docs_audit_tests():
         "O23" in devlog and "#138" in devlog)
     r["DEVLOG covers X-RESUME (scan units.jsonl resume)"] = (
         "units.jsonl" in devlog and "#147" in devlog)
+    # #183: QUICKSTART told pip to install tzdata with --user, but the
+    # documented command is `py -I` and isolated mode ignores user
+    # site-packages (win-setup.ps1 installs tzdata globally).
+    r["QUICKSTART never tells pip install --user for tzdata (py -I ignores user site)"] = (
+        re.search(r"pip\s+install\s+--user", quick) is None)
+    # #183: README froze suite counts that drift every loop.
+    r["README carries no frozen suite counts"] = (
+        "18 casos" not in readme and "12 ciclos" not in readme)
+    # #183: DEVLOG loop numbers were duplicated/out of order (29-33, 42).
+    tags = re.findall(r"(?m)^\| (\d+[a-z]?) \|", devlog)
+    r["DEVLOG loop numbers are unique"] = (
+        len(tags) > 50 and len(tags) == len(set(tags)))
+    # #183: DEVLOG had no row for the win-setup BR mirror (PR #124).
+    r["DEVLOG covers the win-setup BR mirror (#124)"] = (
+        "#124" in devlog and "sinalbr" in devlog)
     return r
 
 
