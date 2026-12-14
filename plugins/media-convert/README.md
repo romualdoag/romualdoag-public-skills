@@ -28,7 +28,9 @@ Opções avançadas (tabela completa em `skills/media-convert/SKILL.md`): `--pro
 `--include-excluded`, `--drop-data-streams` / `--drop-hdr10plus` /
 `--allow-lossy-from-master`, `--extract-bitmap-subs` (detalhe abaixo),
 `--sdr-copy` (planejado, sem efeito ainda: registrado no plano), `--progress off`, `--quality-sample N`,
-`--accept-growth`, `--jobs N`, `--only ID,...` / `--limit N`.
+`--accept-growth`, `--jobs N`, `--only ID,...` / `--limit N`, `--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox`
+(opt-in: GPU com fallback automático para CPU; matriz de instalação em
+`skills/media-convert/references/hwaccel.md`).
 
 Gera `plan.json` (determinístico), `report.csv`, `review.csv`, `report.html` (com seção de qualidade
 e veredito por item após o apply), `summary.txt`, e após o apply `quality.csv` mais os arquivos por

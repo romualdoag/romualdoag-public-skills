@@ -37,6 +37,10 @@ bash scripts/check_prereqs.sh --json
 ```
 Show the user `install_required` / `install_all`, ask, and only then `--install --yes`. The doctor checks
 the **selected** ffmpeg: `MEDIA_CONVERT_FFMPEG` / `MEDIA_CONVERT_FFPROBE` (or `--ffmpeg` / `--ffprobe`).
+GPU encoding (`--hwaccel`, opt-in) needs a GPU + vendor driver on top of ffmpeg: the doctor reports
+one optional row per backend (`hw-nvenc`, `hw-amf`, `hw-qsv`, `hw-vaapi`, `hw-videotoolbox`); install
+matrix per OS/vendor in `references/hwaccel.md`; on native Windows run `scripts/win-setup.ps1 -Hwaccel`
+to verify (drivers are manual installs, never downloaded). Without a GPU everything still works on CPU.
 For HDR -> SDR copies later (`--sdr-copy`) on macOS use keg-only `ffmpeg-full` (it has `zscale`).
 Without libx265, 10-bit/HDR items are marked `review` ("BLOCKED: libx265 missing").
 
@@ -100,6 +104,7 @@ settings, so resume works across N.
 | `--accept-growth` (apply) | off | apply E1 outputs larger than 2x the source instead of rejecting them |
 | `--quality-sample N` (apply) | full length | compare only N segments of 10 s instead of every frame |
 | `--jobs N` (apply/undo) | `1` | convert/restore N items in parallel (apply: processes, undo: threads); outputs identical for any N |
+| `--hwaccel off\|auto\|nvenc\|amf\|qsv\|vaapi\|videotoolbox` (scan/apply) | `off` | opt-in GPU encode (auto-detect via `ffmpeg -hwaccels`/`-encoders`); CPU is the default and the automatic fallback (fallback journaled as `hwaccel_fallback`); remux and interlaced-kept stay CPU; quality mapping PROVISIONAL, gates unchanged; needs a GPU + driver per `references/hwaccel.md` (doctor rows `hw-*`, all optional) |
 
 ### 2. Reading the plan
 Each item has `class`, `rule` (first match wins), `reason`, `planned_changes`, `planned_losses`, `flags`.
