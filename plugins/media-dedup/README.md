@@ -72,3 +72,12 @@ python3 -I plugins/media-dedup/tests/run_tests.py
 Biblioteca sintética (ffmpeg + exiftool) com casos exact/same/related/different, escolha do
 keeper e ciclo apply/undo; melhorias registradas em [DEVLOG.md](DEVLOG.md). Nenhuma mídia
 pessoal é usada ou versionada.
+
+Duração esperada: a suite completa (`run_tests.py`, end-to-end com biblioteca sintética)
+leva ~20-30 min (387 checks; medido 1641 s nesta máquina). Para retorno rápido, rode as
+fatias unitárias (segundos cada, sem fixtures pesadas):
+```bash
+python3 -I plugins/media-dedup/tests/test_d06_loops.py      # argv/walk/undo/plano (~3 s)
+python3 -I plugins/media-dedup/tests/test_parallel.py ReviewUnits
+python3 -I plugins/media-dedup/tests/test_win_native.py
+```
