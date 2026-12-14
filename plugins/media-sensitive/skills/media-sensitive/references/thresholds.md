@@ -83,7 +83,11 @@ scores): nothing can be `sensitive` or `review` - every frame is `safe`
 `--sensitive-at X` replaces 0.60 and scales the other `sensitive` constants by X/0.60;
 `--review-at X` replaces 0.65 and scales the `review` constants by X/0.65 (capped at 1.0),
 including the lone-second bar `rev_second` (0.30); the S-TIE2 cut (second < 0.30
-is safe) is fixed and does not scale.
+is safe) is fixed and does not scale. Raising `--review-at` therefore re-opens
+misses the calibration closed: at `--review-at` 0.78 the lowest-second owner
+sensitive (0.3577) falls back to `safe`, at 1.00 a second one follows (0.4423).
+Only raise it if you accept fewer reviews at the cost of misses; lowering it
+only adds reviews.
 
 Video units: every sampled frame gets a verdict; unit tier = highest frame tier, except
 `sensitive` needs >= 2 hit frames at least 1 s apart or one frame with `det_core` >= 0.85; otherwise

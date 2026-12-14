@@ -660,6 +660,12 @@ def run(work):
     check("tier: lone-second bar is exactly 0.30 (cut below, review at/above) (#46)",
           ft(0.0, 0.30) == "review" and ft(0.0, 0.2999) == "safe"
           and th["rev_second"] == 0.30)
+    lax = tiers.thresholds(review_at=1.0)
+    lax_ft = lambda core=0, second=None: tiers.frame_tier(
+        {"det_core": core, "det_body": 0.0, "det_covered": 0.0, "second": second}, lax)
+    check("tier: raising --review-at re-opens calibrated misses (documented tradeoff, #46)",
+          lax_ft(0.0, 0.3577) == "safe" and lax_ft(0.7258, 0.4423) == "safe"
+          and lax_ft(0.0, 0.9983) == "review")
     strict, lenient = tiers.thresholds(0.4, 0.2), tiers.thresholds(0.8, 0.5)
     f = {"det_core": 0.5, "second": 0.5}
     check("tier: --sensitive-at/--review-at move the thresholds",
