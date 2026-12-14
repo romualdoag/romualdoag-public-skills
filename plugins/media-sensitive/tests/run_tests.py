@@ -496,7 +496,7 @@ def gpu_provider_tests(work):
             return (ok and "gpu providers visible to the scan interpreter" in "\n".join(data["notes"]),
                     tools, "\n".join(data["notes"]))
         except (ValueError, KeyError) as exc:
-            return (False, {}, "doctor --json unparsable: %s" % exc)
+            return (False, {}, "doctor --json unparsable: %s; rc=%s; out=%.300r" % (exc, rc, out))
 
     rc, out, err = _bash_json(["bash", doc, "--json"])
     if rc == 127 and not out and "bash unavailable" in err:
