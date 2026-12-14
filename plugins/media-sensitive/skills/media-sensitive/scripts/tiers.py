@@ -2,12 +2,14 @@
 
 Recalibrated on the user's own labels (issue #141, card S-TIE; feeds S04 #46):
 2 sensitive confirmed (both models agree) and 7 keep (at most shirtless people,
-no nudity) per the owner's final verdicts. Structure (fixed):
+no nudity) per the owner's final verdicts. Cut on the second opinion
+(issue #177, card S-TIE2; feeds S04 #46): the 114-point owner-labelled review
+sample shows an absent second opinion or one below 0.30 never accompanies a
+sensitive item (41/114 cut, all not_sensitive, 0 misses; lowest sensitive
+second 0.3577, highest cut second 0.2058). Structure (fixed):
   sensitive = both models agree (detector core region AND second opinion), never one alone
-  review    = strong single-model evidence, or moderate evidence from BOTH models
-  safe      = otherwise (including covered-only with a low exposed detector, and
-              single-frame/single-model signals without other-model corroboration)
-If the second opinion is unavailable (None) nothing can be `sensitive`; only `review`.
+  review    = detector suggestive AND second opinion corroborates (>= 0.30)
+  safe      = otherwise (including a missing second opinion or one below 0.30)
 Scores of different models are never averaged.
 """
 
@@ -52,9 +54,14 @@ def frame_tier(f, th):
         if (core >= th["sens_det"] and second >= th["sens_second"]) or \
            (core >= th["strong_det"] and second >= th["strong_second"]):
             return "sensitive"
+    # S-TIE2 (#177): a missing second opinion or one below 0.30 never flags,
+    # even with a strong detector alone - the 114-point owner-labelled sample
+    # cuts 41 review items this way with 0 misses.
+    if second is None or second < 0.30:
+        return "safe"
     if core >= th["rev_det"] or body >= th["rev_body"]:
         return "review"
-    if second is not None and core >= th["rev_corr_det"] and second >= th["rev_corr_second"]:
+    if core >= th["rev_corr_det"] and second >= th["rev_corr_second"]:
         return "review"
     return "safe"
 

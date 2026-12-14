@@ -1,0 +1,809 @@
+{
+  "_note": "S-TIE2 calibration points for issue #177 (feeds S04 #46). Owner votes on 114 review-sample items: 28 sensitive, 86 not_sensitive. Anonymized: model scores only, no images, paths, names or dates. det = labels.csv max_detector, second = labels.csv max_second_opinion (null = second opinion absent), evidence = unit evidence label, label = owner vote. 41 items have an absent second opinion (21) or one below 0.30 (20) and all 41 are not_sensitive (0 misses); lowest sensitive second is 0.3577, highest cut second is 0.2058.",
+  "issue": 177,
+  "cut": {
+    "second_absent_or_below": 0.3,
+    "n_cut": 41,
+    "n_sensitive_in_cut": 0
+  },
+  "cases": [
+    {
+      "idx": 0,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 1,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 2,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 3,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 4,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 5,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 6,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 7,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 8,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 9,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 10,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 11,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 12,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 13,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 14,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 15,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 16,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 17,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 18,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 19,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 20,
+      "det": 0.0,
+      "second": null,
+      "evidence": "second opinion only",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 21,
+      "det": 0.0,
+      "second": 0.9989,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 22,
+      "det": 0.0,
+      "second": 0.9989,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 23,
+      "det": 0.0,
+      "second": 0.9987,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 24,
+      "det": 0.0,
+      "second": 0.9983,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 25,
+      "det": 0.0,
+      "second": 0.9969,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 26,
+      "det": 0.0,
+      "second": 0.9933,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 27,
+      "det": 0.0,
+      "second": 0.9932,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 28,
+      "det": 0.0,
+      "second": 0.9928,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 29,
+      "det": 0.0,
+      "second": 0.9881,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 30,
+      "det": 0.0,
+      "second": 0.9842,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 31,
+      "det": 0.0,
+      "second": 0.9819,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 32,
+      "det": 0.0,
+      "second": 0.968,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 33,
+      "det": 0.0,
+      "second": 0.9553,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 34,
+      "det": 0.0,
+      "second": 0.8432,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 35,
+      "det": 0.787,
+      "second": 0.0221,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 36,
+      "det": 0.773,
+      "second": 0.0159,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 37,
+      "det": 0.7462,
+      "second": 0.0436,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 38,
+      "det": 0.7044,
+      "second": 0.006,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 39,
+      "det": 0.3125,
+      "second": 0.9913,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 40,
+      "det": 0.7573,
+      "second": 0.0829,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 41,
+      "det": 0.7246,
+      "second": 0.0635,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 42,
+      "det": 0.6869,
+      "second": 0.0302,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 43,
+      "det": 0.6807,
+      "second": 0.0279,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 44,
+      "det": 0.3298,
+      "second": 0.9799,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 45,
+      "det": 0.6959,
+      "second": 0.0814,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 46,
+      "det": 0.6534,
+      "second": 0.0413,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 47,
+      "det": 0.653,
+      "second": 0.0419,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 48,
+      "det": 0.8162,
+      "second": 0.2058,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 49,
+      "det": 0.6606,
+      "second": 0.0595,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 50,
+      "det": 0.7242,
+      "second": 0.1285,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 51,
+      "det": 0.0,
+      "second": 0.5695,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 52,
+      "det": 0.4535,
+      "second": 0.9964,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 53,
+      "det": 0.6877,
+      "second": 0.1551,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 54,
+      "det": 0.7148,
+      "second": 0.1825,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 55,
+      "det": 0.4598,
+      "second": 0.9814,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 56,
+      "det": 0.4747,
+      "second": 0.9897,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 57,
+      "det": 0.5121,
+      "second": 0.9904,
+      "evidence": "covered",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 58,
+      "det": 0.5152,
+      "second": 0.9821,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 59,
+      "det": 0.2949,
+      "second": 0.7423,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 60,
+      "det": 0.5468,
+      "second": 0.9933,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 61,
+      "det": 0.0,
+      "second": 0.4423,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 62,
+      "det": 0.5837,
+      "second": 0.9961,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 63,
+      "det": 0.5652,
+      "second": 0.9732,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 64,
+      "det": 0.5426,
+      "second": 0.9483,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 65,
+      "det": 0.5828,
+      "second": 0.9846,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 66,
+      "det": 0.5864,
+      "second": 0.9878,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 67,
+      "det": 0.451,
+      "second": 0.0513,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 68,
+      "det": 0.522,
+      "second": 0.9171,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 69,
+      "det": 0.5513,
+      "second": 0.9376,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 70,
+      "det": 0.6105,
+      "second": 0.9961,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 71,
+      "det": 0.5489,
+      "second": 0.9322,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 72,
+      "det": 0.5611,
+      "second": 0.9379,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 73,
+      "det": 0.5543,
+      "second": 0.9218,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 74,
+      "det": 0.6369,
+      "second": 0.9946,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 75,
+      "det": 0.0,
+      "second": 0.3577,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 76,
+      "det": 0.6577,
+      "second": 0.9964,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 77,
+      "det": 0.8094,
+      "second": 0.4712,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 78,
+      "det": 0.6043,
+      "second": 0.9413,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 79,
+      "det": 0.5629,
+      "second": 0.8929,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 80,
+      "det": 0.5977,
+      "second": 0.918,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 81,
+      "det": 0.6761,
+      "second": 0.9949,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 82,
+      "det": 0.567,
+      "second": 0.8646,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 83,
+      "det": 0.6937,
+      "second": 0.985,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 84,
+      "det": 0.7258,
+      "second": 0.4423,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 85,
+      "det": 0.309,
+      "second": 0.0289,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 86,
+      "det": 0.569,
+      "second": 0.8463,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 87,
+      "det": 0.7009,
+      "second": 0.9742,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 88,
+      "det": 0.7033,
+      "second": 0.973,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 89,
+      "det": 0.7129,
+      "second": 0.4436,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 90,
+      "det": 0.6716,
+      "second": 0.4029,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 91,
+      "det": 0.6295,
+      "second": 0.8966,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 92,
+      "det": 0.7446,
+      "second": 0.478,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 93,
+      "det": 0.7004,
+      "second": 0.9572,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 94,
+      "det": 0.7202,
+      "second": 0.9688,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 95,
+      "det": 0.7453,
+      "second": 0.9752,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 96,
+      "det": 0.76,
+      "second": 0.5719,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 97,
+      "det": 0.8048,
+      "second": 0.9921,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 98,
+      "det": 0.3843,
+      "second": 0.5659,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 99,
+      "det": 0.6558,
+      "second": 0.4896,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 100,
+      "det": 0.7668,
+      "second": 0.9036,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 101,
+      "det": 0.5862,
+      "second": 0.7214,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 102,
+      "det": 0.0,
+      "second": 0.1304,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 103,
+      "det": 0.6991,
+      "second": 0.569,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 104,
+      "det": 0.7508,
+      "second": 0.6289,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 105,
+      "det": 0.5368,
+      "second": 0.4265,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 106,
+      "det": 0.0,
+      "second": 0.0736,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 107,
+      "det": 0.7399,
+      "second": 0.6831,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 108,
+      "det": 0.6551,
+      "second": 0.6989,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 109,
+      "det": 0.4537,
+      "second": 0.4874,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 110,
+      "det": 0.7175,
+      "second": 0.6882,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 111,
+      "det": 0.5172,
+      "second": 0.489,
+      "evidence": "exposed",
+      "label": "sensitive"
+    },
+    {
+      "idx": 112,
+      "det": 0.5019,
+      "second": 0.5296,
+      "evidence": "covered",
+      "label": "not_sensitive"
+    },
+    {
+      "idx": 113,
+      "det": 0.684,
+      "second": 0.706,
+      "evidence": "exposed",
+      "label": "not_sensitive"
+    }
+  ]
+}
