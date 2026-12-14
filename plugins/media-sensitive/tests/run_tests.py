@@ -16,6 +16,10 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "skills", "media-sensitive", "scripts")
+# Ambient user cache BEFORE main() redirects XDG_CACHE_HOME into the sandbox
+# (P7: never the real user cache). Prereq checks that must see the real skill
+# venv (e.g. doctor --json GPU notes) restore this value explicitly.
+_REAL_XDG_CACHE_HOME = os.environ.get("XDG_CACHE_HOME")
 sys.path.insert(0, SCRIPTS)
 import apply as ap  # noqa: E402
 import classify as cl  # noqa: E402
@@ -434,6 +438,26 @@ def gpu_provider_tests(work):
     except (ValueError, KeyError) as exc:
         doc_ok = False
         notes_txt = "doctor --json unparsable: %s" % exc
+    if not doc_ok and "gpu providers visible to the scan interpreter" not in notes_txt:
+        # main() points XDG_CACHE_HOME at the sandbox (P7), so the doctor
+        # looks for the skill venv in the wrong place. Re-run against the
+        # ambient cache: that is what the user (and CI run.sh) sees.
+        env = dict(os.environ)
+        if _REAL_XDG_CACHE_HOME is None:
+            env.pop("XDG_CACHE_HOME", None)
+        else:
+            env["XDG_CACHE_HOME"] = _REAL_XDG_CACHE_HOME
+        r = subprocess.run(["bash", doc, "--json"], capture_output=True, text=True, env=env)
+        try:
+            data = json.loads(r.stdout)
+            tools = {t["name"]: t for t in data["tools"]}
+            doc_ok = (r.returncode == 0 and data["required_ok"] is True
+                      and all(tools[k]["level"] == "optional" for k in ("gpu-cuda", "gpu-directml", "gpu-coreml")))
+            notes_txt = "\n".join(data["notes"])
+            doc_ok = doc_ok and "gpu providers visible to the scan interpreter" in notes_txt
+        except (ValueError, KeyError) as exc:
+            doc_ok = False
+            notes_txt = "doctor --json unparsable: %s" % exc
     check("gpu prereqs: doctor --json lists the gpu rows (optional, required_ok kept) + EP note",
           doc_ok, notes_txt[-400:])
     ps1 = open(os.path.join(SCRIPTS, "win-setup.ps1"), encoding="utf-8-sig").read()
