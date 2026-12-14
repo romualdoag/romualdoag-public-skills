@@ -329,7 +329,10 @@ def input_fingerprint(roots):
 
 def photos_hit(path):
     """True when any path component ends with .photoslibrary (case-insensitive)."""
-    parts = os.path.abspath(path).split(os.sep)
+    p = os.path.abspath(path)
+    if os.altsep:
+        p = p.replace(os.altsep, os.sep)
+    parts = p.split(os.sep)
     return any(p.lower().endswith(".photoslibrary") for p in parts)
 
 
@@ -381,6 +384,10 @@ def candidate_skill_dirs(skill, extra_dirs):
     cands = []
     for d in extra_dirs or []:
         cands.append(os.path.join(d, skill))
+    for d in (os.environ.get("MEDIA_SKILLS_DIR") or "").split(os.pathsep):
+        d = d.strip()
+        if d:
+            cands.append(os.path.join(d, skill))
     # side by side with this skill (every install.sh target)
     cands.append(os.path.join(os.path.dirname(skill_root), skill))
     # Claude Code plugin layout: <plugin root>/../<sibling>/skills/<sibling>/
@@ -2008,7 +2015,7 @@ def parse_source_arg(arg):
         path, label = arg.rsplit("=", 1)
     else:
         path, label = arg, os.path.basename(os.path.abspath(arg).rstrip(os.sep)) or "src"
-    label = label.replace("/", "_").strip() or "src"
+    label = label.replace("/", "_").replace("\\", "_").replace(":", "_").strip() or "src"
     return os.path.abspath(path), label
 
 
@@ -2063,6 +2070,12 @@ def cmd_init(args):
                         sys.exit(EXIT_USAGE)
             if photos_hit(p):
                 eprint("init: refusing %s inside a Photos library: %s" % (name, p))
+                sys.exit(EXIT_USAGE)
+        for r in (args.reference or []):
+            if photos_hit(os.path.abspath(r)):
+                eprint("refusing: reference is inside a Photos library (*.photoslibrary): %s\n"
+                       "export originals first (Photos: File > Export > Export Unmodified "
+                       "Original + Export IPTC as XMP, or osxphotos export)" % r)
                 sys.exit(EXIT_USAGE)
         for a, b in (("state", state_dir), ("work", work), ("dest", dest)):
             for c, d in (("state", state_dir), ("work", work), ("dest", dest)):

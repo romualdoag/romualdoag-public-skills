@@ -11,6 +11,13 @@ doctor without bash (no traceback when Git Bash/WSL is absent: the skill is
 recorded, not crashed), run_sibling with a missing binary (FileNotFoundError
 is an OSError, not a SubprocessError: journal rc=1 instead of a traceback),
 and _fix_stdio (no console crash on CJK paths).
+
+CONSOLIDATE-HARDEN (#206): reference inside *.photoslibrary refused at init
+(SPEC 7.3), MEDIA_SKILLS_DIR honored (SPEC 5.1), WORK labels never carry
+path separators (native Windows makedirs), doctor --install needs --yes
+(consent before any install), and a stub stages 0-5 end to end with spaces
+in every path (subprocess argv list only, never shell; fetch_models.py is
+never invoked - model downloads need their own consent).
 """
 import argparse
 import json
@@ -22,6 +29,7 @@ import tempfile
 import time
 import unittest
 from unittest import mock
+
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "media-consolidate", "scripts")
@@ -124,19 +132,238 @@ class WinNative(unittest.TestCase):
         fix_stdio keeps the platform encoding (Latin bytes stay Latin, only
         the unencodable run becomes ASCII escapes), so the child is read back
         with that same encoding - exactly what a cp1252 parent (or console)
-        sees on native Windows."""
+        sees on native Windows.
+        """
         code = ("import sys; sys.path.insert(0, %r); "
                 "sys.stderr.reconfigure(encoding='cp1252', errors='strict'); "
                 "import consolidate as con; con._fix_stdio(); "
-                "con.eprint('ação 日本の写真.jpg -> ok')" % SCRIPTS)
+                "con.eprint('a\u00e7\u00e3o \u65e5\u672c\u306e\u5199\u771f.jpg -> ok')" % SCRIPTS)
         r = subprocess.run([sys.executable, "-I", "-c", code],
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=120)
         self.assertEqual(r.returncode, 0,
                          "eprint to cp1252 stderr raised")
         err = r.stderr.decode("cp1252")
-        self.assertIn("ação", err)
+        self.assertIn("a\u00e7\u00e3o", err)
         self.assertIn("\\u", err)
+
+    def test_reference_inside_photoslibrary_refused(self):
+        """SPEC 7.3: a reference inside *.photoslibrary is refused at init."""
+        src = os.path.join(self.tmp, "ref-src")
+        os.makedirs(src, exist_ok=True)
+        with open(os.path.join(src, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("hi\n")
+        ref = os.path.join(self.tmp, "ref-lib.photoslibrary", "ref")
+        os.makedirs(ref, exist_ok=True)
+        with open(os.path.join(ref, "k.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        state = os.path.join(self.tmp, "ref-state")
+        dest = os.path.join(self.tmp, "ref-dest")
+        code = ("import sys; sys.path.insert(0, %r); "
+                "import consolidate as con; "
+                "sys.argv=['consolidate.py','init','--state',%r,'--source',%r,"
+                "'--dest',%r,'--tz','America/Sao_Paulo','--work-mode','copy',"
+                "'--min-age','0','--reference',%r,"
+                "'--skip','repair','--skip','dedup',"
+                "'--skip','sensitive','--skip','convert']; "
+                "con.main()" % (SCRIPTS, state, src, dest, ref))
+        r = subprocess.run([sys.executable, "-I", "-c", code],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=120)
+        self.assertEqual(r.returncode, 2,
+                         "reference inside photoslibrary must exit 2")
+        out = (r.stdout.decode("utf-8", "replace")
+               + r.stderr.decode("utf-8", "replace"))
+        self.assertIn("Photos library", out)
+
+    def test_media_skills_dir_env_honored(self):
+        """SPEC 5.1: MEDIA_SKILLS_DIR dirs are searched after --skills-dir."""
+        cands = con.candidate_skill_dirs(
+            "media-dedup", [os.path.join(self.tmp, "explicit")])
+        self.assertTrue(any(c.endswith(os.path.join("explicit", "media-dedup"))
+                            for c in cands))
+        with mock.patch.dict(os.environ,
+                             {"MEDIA_SKILLS_DIR": os.pathsep.join(
+                                 [os.path.join(self.tmp, "envA"),
+                                  os.path.join(self.tmp, "envB")])}):
+            cands = con.candidate_skill_dirs("media-dedup", [])
+        self.assertIn(os.path.join(self.tmp, "envA", "media-dedup"), cands)
+        self.assertIn(os.path.join(self.tmp, "envB", "media-dedup"), cands)
+
+    def test_label_sanitizes_windows_separators(self):
+        """WORK labels never carry path separators (native Windows makedirs)."""
+        _path, label = con.parse_source_arg(
+            os.path.join(self.tmp, "nope-missing") + "=a/b\\c:d")
+        self.assertNotIn("/", label)
+        self.assertNotIn("\\", label)
+        self.assertNotIn(":", label)
+
+    def test_photos_hit_case_insensitive(self):
+        base = os.path.join(self.tmp, "Lib.PHOTOSLIBRARY", "originals")
+        os.makedirs(base, exist_ok=True)
+        self.assertTrue(con.photos_hit(base))
+        self.assertFalse(con.photos_hit(self.tmp))
+
+    def test_doctor_install_needs_yes(self):
+        """Combined doctor install without --yes refuses before any consent."""
+        state_dir = self._doctor_state()
+        code = ("import sys; sys.path.insert(0, %r); "
+                "import consolidate as con; "
+                "sys.argv=['consolidate.py','doctor','--state',%r,"
+                "'--install']; con.main()" % (SCRIPTS, state_dir))
+        r = subprocess.run([sys.executable, "-I", "-c", code],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=120)
+        self.assertEqual(r.returncode, 2)
+
+    def _stub_skill(self, root, skill):
+        sk = os.path.join(root, skill)
+        scripts = os.path.join(sk, "scripts")
+        os.makedirs(scripts, exist_ok=True)
+        ver = "0.2.0" if skill == "media-sensitive" else "0.1.0"
+        with open(os.path.join(sk, "SKILL.md"), "w", encoding="utf-8") as fh:
+            fh.write("---\nname: %s\ndescription: stub\nmetadata:\n"
+                     "  version: \"%s\"\n---\n" % (skill, ver))
+        if skill == "media-dedup":
+            scan = ("import json,os,sys\n"
+                    "a=sys.argv[1:]\n"
+                    "out=a[a.index('--out')+1]\n"
+                    "os.makedirs(out,exist_ok=True)\n"
+                    "json.dump({'schema':2,'tool':'media-dedup',"
+                    "'manifest':[],'groups':[]},"
+                    "open(os.path.join(out,'plan.json'),'w'))\n"
+                    "open(os.path.join(out,'summary.txt'),'w').write('stub ok\\n')\n"
+                    "print('stub scanned: '+out)\n")
+        elif skill == "media-convert":
+            # N4b capability probe text lives in the real scan.py; the stub
+            # carries the same marker so the adapter accepts it.
+            scan = ("import json,os,sys\n"
+                    "# probable Live motion (N4b marker for the adapter probe)\n"
+                    "a=sys.argv[1:]\n"
+                    "out=a[a.index('--out')+1]\n"
+                    "os.makedirs(out,exist_ok=True)\n"
+                    "json.dump({'version':1,"
+                    "'tool_versions':{'python':'stub'}},"
+                    "open(os.path.join(out,'plan.json'),'w'))\n"
+                    "open(os.path.join(out,'summary.txt'),'w').write('stub ok\\n')\n"
+                    "print('stub scanned: '+out)\n")
+        elif skill == "media-organize":
+            scan = ("import json,os,sys\n"
+                    "a=sys.argv[1:]\n"
+                    "out=a[a.index('--out')+1]\n"
+                    "os.makedirs(out,exist_ok=True)\n"
+                    "json.dump({'schema':1,'tool':'media-organize'},"
+                    "open(os.path.join(out,'plan.json'),'w'))\n"
+                    "open(os.path.join(out,'summary.txt'),'w').write('stub ok\\n')\n"
+                    "print('stub scanned: '+out)\n")
+        else:  # media-sensitive
+            scan = ("import json,os,sys\n"
+                    "a=sys.argv[1:]\n"
+                    "out=a[a.index('--out')+1]\n"
+                    "os.makedirs(out,exist_ok=True)\n"
+                    "json.dump({'schema':1,'tool':'media-sensitive'},"
+                    "open(os.path.join(out,'plan.json'),'w'))\n"
+                    "open(os.path.join(out,'summary.txt'),'w').write('stub ok\\n')\n"
+                    "print('stub scanned: '+out)\n")
+        if skill == "media-sensitive":
+            with open(os.path.join(scripts, "exclusion.py"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("# S09 exclusion marker stub\n")
+        with open(os.path.join(scripts, "scan.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\n" + scan)
+        with open(os.path.join(scripts, "apply.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\nimport sys\n"
+                     "print('stub apply ok')\n")
+        with open(os.path.join(scripts, "undo.py"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("#!/usr/bin/env python3\nprint('stub undo ok')\n")
+        for extra in ({"media-organize": ["recover_dates.py"],
+                       "media-sensitive": ["fetch_models.py"]}.get(skill, [])):
+            with open(os.path.join(scripts, extra), "w",
+                      encoding="utf-8") as fh:
+                fh.write("# stub\n")
+
+    def test_spaces_stub_e2e_no_fetch_models(self):
+        """Stages 0-5 with spaces in every path, subprocess only, no consent.
+
+        Intake is real (verified copies with spaces); dedup/organize/
+        sensitive/convert run as stub siblings through sys.executable -I
+        (argv list, never shell). fetch_models.py is never invoked: model
+        downloads need their own consent at the sensitive stage.
+        """
+        tag = "sp ace-%d" % time.time_ns()
+        src = os.path.join(self.tmp, "My Source " + tag)
+        os.makedirs(os.path.join(src, "sub dir"))
+        with open(os.path.join(src, "sub dir", "pic 1.txt"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("pic\n")
+        with open(os.path.join(src, "top file.txt"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("top\n")
+        skills = os.path.join(self.tmp, "My Skills " + tag)
+        for skill in ("media-dedup", "media-organize",
+                      "media-sensitive", "media-convert"):
+            self._stub_skill(skills, skill)
+        state = os.path.join(self.tmp, "My State " + tag)
+        dest = os.path.join(self.tmp, "My Dest " + tag)
+        env = dict(os.environ)
+        env.pop("MEDIA_SKILLS_DIR", None)
+        base = [sys.executable, "-I",
+                os.path.join(SCRIPTS, "consolidate.py")]
+        r = subprocess.run(base + ["init", "--state", state,
+                                   "--source", src, "--dest", dest,
+                                   "--tz", "America/Sao_Paulo",
+                                   "--work-mode", "copy", "--min-age", "0",
+                                   "--skip", "repair",
+                                   "--skills-dir", skills],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=300, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr.decode()[-500:])
+        for stage in ("intake", "dedup", "organize", "sensitive", "convert"):
+            extra = []
+            if stage == "convert":
+                # the stub organize apply creates no DEST content; plant one
+                # year folder so the convert adapter has roots to scan.
+                ydir = os.path.join(dest, "2023")
+                os.makedirs(ydir, exist_ok=True)
+                with open(os.path.join(ydir, "stub.txt"), "w",
+                          encoding="utf-8") as fh:
+                    fh.write("stub\n")
+            if stage == "sensitive":
+                mock_path = os.path.join(self.tmp, "m.json")
+                with open(mock_path, "w", encoding="utf-8") as fh:
+                    fh.write("{}")
+                extra = ["--mock", mock_path]
+            r = subprocess.run(base + ["scan", "--state", state, stage]
+                               + extra, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=300, env=env)
+            self.assertEqual(r.returncode, 0,
+                             "scan %s: %s" % (stage, r.stderr.decode()[-500:]))
+            dry = (["--disposition", "rename", "--tiers", "sensitive"]
+                   if stage == "sensitive" else [])
+            r = subprocess.run(base + ["dry-run", "--state", state, stage]
+                               + dry,
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=300, env=env)
+            self.assertEqual(r.returncode, 0, "dry-run %s" % stage)
+            tok = None
+            for line in r.stdout.decode().splitlines():
+                if line.startswith("CONFIRM TOKEN:"):
+                    tok = line.split(":")[1].strip()
+            self.assertTrue(tok, "dry-run %s printed a token" % stage)
+            r = subprocess.run(base + ["apply", "--state", state, stage,
+                                       "--confirm", tok],
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, timeout=300, env=env)
+            self.assertEqual(r.returncode, 0,
+                             "apply %s: %s" % (stage, r.stderr.decode()[-500:]))
+        with open(os.path.join(state, "log", "consolidate.log"),
+                  encoding="utf-8") as fh:
+            log = fh.read()
+        self.assertNotIn("fetch_models", log)
+        self.assertNotIn("Traceback", log)
 
 
 if __name__ == "__main__":
