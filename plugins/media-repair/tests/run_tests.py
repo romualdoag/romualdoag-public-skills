@@ -905,6 +905,10 @@ def main():
                          capture_output=True, text=True)
     print(win.stdout, end="")
     fails += win.returncode != 0
+    incr = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_incremental.py")],
+                          capture_output=True, text=True)
+    print(incr.stdout, end="")
+    fails += incr.returncode != 0
     print(f"\n{fails} failure(s)")
     sys.exit(1 if fails else 0)
 

@@ -33,7 +33,11 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
   `--accept-date-only`, `--video-local`, `--overrides`, `--include-sensitive`,
   `--cache FILE` (`--cache ""` desliga), `--exclude-list ARQUIVO`,
   `--no-resume` (ignora `units.jsonl` e re-resolve tudo; sem a flag, repetir o
-  mesmo comando retoma do ponto parado).
+  mesmo comando retoma do ponto parado), `--incremental` (só arquivos
+  novos/modificados custam trabalho cheio; o resto reusa o diário + cache;
+  saídas completas + apontador `--out/scan-state.json`), `--since
+  7d|2026-11-01|1700000000` (com `--incremental`: re-resolve o que mudou
+  depois do corte), `--state-file ARQUIVO` (apontador alternativo).
 - **recover_dates.py:** `--search ...` (pastas ou `plan.json` do media-dedup),
   `--tz`, `--sheets`, `--no-ocr` (pula o OCR de datas impressas),
   `--jobs N` (linhas em paralelo; padrão: CPUs, 1 = serial; `--jobs 0` recusado).

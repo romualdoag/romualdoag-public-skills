@@ -75,6 +75,11 @@ and full exiftool rows (dates, GPS) - no media bytes; `--cache ""` disables it.
 Interrupted scans resume: every finished unit is checkpointed to
 `PLAN_DIR/units.jsonl` (same command rerun continues instead of recomputing);
 Ctrl+C exits cleanly (code 130) keeping the checkpoint.
+`--incremental` (issue #205) recomputes fingerprints only for new/modified
+units (complete outputs plus a `scan_options: incremental` block, a summary
+line and the `PLAN_DIR/scan-state.json` pointer - or `--state-file`); `--since
+7d|2026-11-01|1700000000` recomputes journal hits newer than the cutoff. Full
+scans stay the default (byte-identical outputs, no state file).
 `--jobs N` uses N processes (same verdicts, faster) with per-phase progress
 (`--workers N` is a deprecated alias of `--jobs N`);
 `--exact-only` only compares identical bytes (fast first pass); `--no-thumbs` skips

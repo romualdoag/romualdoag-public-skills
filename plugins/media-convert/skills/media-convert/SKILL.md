@@ -71,6 +71,11 @@ appended (fsync) to `PLAN_DIR/units.jsonl`, so interrupting (Ctrl+C exits 130, n
 is written) and re-running the same command reuses the journaled units and produces the same
 `plan.json`/reports. Changed flags reprocess the affected units (N0/N2/N3 units are always
 recomputed: cheap, and time/env-dependent); a reused `--out` for another library starts fresh.
+`--incremental` (issue #205) probes only new/modified files at full cost and records a
+top-level `plan.json: incremental` block, a summary line and the
+`PLAN_DIR/scan-state.json` pointer (or `--state-file`); `--since
+7d|2026-11-01|1700000000` re-probes journal hits newer than the cutoff. Full
+scans stay the default (byte-identical outputs, no state file).
 
 Progress: both `scan.py` and `apply.py` accept `--progress on|off` (default `on`). Counters
 (`[scan 3/4] probe 12/128`), per-item `[apply 3/12]`, intra-encode `%` with ETA (time-based, so

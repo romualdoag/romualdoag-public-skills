@@ -35,6 +35,14 @@ Usage:
   --no-resume          ignore an existing units.jsonl and scan every unit again
                        (by default the scan resumes: units whose files are
                        untouched are reused without re-running the models)
+  --incremental        process only new/modified units at full cost; the rest
+                       reuses units.jsonl and the shared cache (complete
+                       outputs, pointer in OUTDIR/scan-state.json)
+  --since X            with --incremental (implied): re-scan journal hits with
+                       any member newer than X (relative 7d/24h/30m, epoch
+                       seconds, or ISO date/datetime)
+  --state-file PATH    with --incremental (implied): state-pointer location
+                       (default: OUTDIR/scan-state.json)
   --mock FILE          classifier scores from a JSON file (tests only; see classify.py)
   --gpu-provider NAME  opt-in onnxruntime ExecutionProvider: cpu (default),
                        auto (first available of CUDA, DirectML, CoreML, else
@@ -87,6 +95,18 @@ cleanly and the next run continues; a changed threshold reprocesses every unit
 with a warning. Interrupting mid-run and resuming produces byte-identical
 plan.json/report.csv to the uninterrupted run, for any --jobs N. On success
 the journal is compacted (atomic rewrite) to exactly the reported units.
+
+Incremental (issue #205): `--incremental` scans only new/modified units at
+full cost - everything else reuses the journal above and the shared cache.
+Outputs stay complete; the run additionally records a top-level
+`plan.json: incremental` block {mode/since/reused/processed}, a summary
+line, and the state pointer in OUTDIR/scan-state.json (or --state-file).
+`--since 7d|2026-11-01|1700000000` bounds the rescan: journal hits with any
+member newer than the cutoff are re-scanned, older hits stay reused. New
+paths are always scanned even when their mtime predates the pointer (Takeout
+extraction preserves old dates: the journal seen-set, not the mtime,
+decides "new"). Full scans stay the default: without --incremental nothing
+changes (no state file, no new plan keys, byte-identical outputs).
 """
 import argparse
 import csv
@@ -811,7 +831,7 @@ def compact_journal(path, settings, units):
     os.replace(tmp, path)
 
 
-def write_outputs(out, units, skipped, excluded, settings, a):
+def write_outputs(out, units, skipped, excluded, settings, a, incremental=None):
     counts = defaultdict(int)
     for u in units:
         counts[u["tier"]] += 1
@@ -819,6 +839,10 @@ def write_outputs(out, units, skipped, excluded, settings, a):
             "summary": {"units": len(units), "sensitive": counts["sensitive"], "review": counts["review"],
                         "safe": counts["safe"], "skipped": len(skipped), "excluded": len(excluded)},
             "units": units, "skipped": skipped, "excluded": excluded}
+    if incremental is not None:
+        # Complete outputs, like a full run: only new/modified units were
+        # scanned at full cost, the rest came from the journal/cache.
+        plan["incremental"] = incremental
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as fh:
         json.dump(plan, fh, indent=1, sort_keys=True, ensure_ascii=False)
         fh.write("\n")
@@ -867,6 +891,12 @@ def write_outputs(out, units, skipped, excluded, settings, a):
     lines += ["Thresholds were calibrated on the owner's labels (S-TIE #141, S-TIE2 #177, full ROC calibration S04 #46). This is a"
               " screening aid, not a verdict: expect false positives and misses (see references/ethics-limits.md).",
               "Nothing was changed in the scanned folders. Review report.html, then decide."]
+    if incremental is not None:
+        # Counts only, never file names (privacy: summary.txt is pasted into PRs).
+        lines.append("incremental: %d unit(s) reused from the journal, %d scanned at full cost; "
+                     "pointer saved to %s"
+                     % (incremental["reused"], incremental["processed"],
+                        os.path.basename(incremental["state_file"] or ml.SCAN_STATE_NAME)))
     with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
 
@@ -986,6 +1016,17 @@ def main(argv=None):
                          "outputs are byte-identical for any N)")
     ap.add_argument("--no-resume", action="store_true",
                     help="ignore an existing units.jsonl and scan every unit again")
+    ap.add_argument("--incremental", action="store_true",
+                    help="scan only new/modified units at full cost; the rest reuses "
+                         "units.jsonl and the shared cache (complete outputs, pointer in "
+                         "OUTDIR/scan-state.json)")
+    ap.add_argument("--since", default=None,
+                    help="with --incremental (implied): re-scan journal hits with any member "
+                         "newer than this cutoff - relative (7d/24h/30m), epoch seconds, "
+                         "or ISO date/datetime")
+    ap.add_argument("--state-file", default=None,
+                    help="with --incremental (implied): state-pointer location "
+                         "(default: OUTDIR/scan-state.json)")
     ap.add_argument("--mock")
     ap.add_argument("--gpu-provider", default="cpu",
                     choices=("cpu", "auto", "cuda", "dml", "directml", "coreml"),
@@ -1170,6 +1211,27 @@ def main(argv=None):
     second_on = not a.no_second_opinion and (backend.name != "mock" or backend.second_on)
     want_journal = journal_settings(a, th, second_on, backend)
     journal_path = os.path.join(out, JOURNAL_NAME)
+    # ---- incremental state (issue #205) -------------------------------------
+    # The pointer never gates correctness: a journal miss is always scanned
+    # (new paths even with old mtimes - Takeout extraction preserves old
+    # dates, so the journal seen-set, not the mtime, decides "new"). --since
+    # only forces re-scanning of journal hits with a member newer than the
+    # cutoff; older hits stay reused. Full runs skip all of this entirely.
+    incremental = bool(a.incremental or a.since is not None or a.state_file is not None)
+    incr_since_ns, incr_path = None, None
+    if incremental:
+        incr_path = ml.resolve_state_path(out, a.state_file)
+        if a.since is not None:
+            try:
+                incr_since_ns = ml.parse_since(a.since)
+            except ValueError as exc:
+                sys.exit("bad --since: %s" % exc)
+        else:
+            prev_state = ml.load_scan_state(incr_path, "media-sensitive")
+            incr_since_ns = prev_state.get("since_ns") if prev_state else None
+        if incr_since_ns is None:
+            sys.stderr.write("incremental: no prior state - scanning everything "
+                             "(pointer saved for the next run)\n")
     tasks = [(g, hashlib.sha256(g["members"][0].encode("utf-8", "surrogateescape")).hexdigest()[:16])
              for g in units_in]
     # S-RESUME (#146): reuse journal units whose files are untouched and whose
@@ -1199,7 +1261,13 @@ def main(argv=None):
     units, todo = [], []
     for g, uid in tasks:
         ju = jmap.get(uid)
-        if ju is not None and journal_hit(ju, g) and thumb_ok(out, ju):
+        # --since: re-scan hits with a member newer than the cutoff (bounded
+        # rescan); older hits stay reused, misses always scan.
+        forced = (incremental and incr_since_ns is not None
+                  and any(ml.changed_since(p, incr_since_ns)
+                          for p in g["members"] + list(g.get("sidecars", ()))
+                          + list(g.get("takeouts", {}).values())))
+        if ju is not None and not forced and journal_hit(ju, g) and thumb_ok(out, ju):
             units.append(ju)
         else:
             todo.append((g, uid))
@@ -1304,7 +1372,30 @@ def main(argv=None):
                 "tie_break": {"exported": bool(export_dir), "provider": provider or None,
                               "size": a.review_size if export_dir else None,
                               "second_opinion": second_on if export_dir else None}}
-    write_outputs(out, units, skipped, excluded, settings, a)
+    incr_info = None
+    if incremental:
+        # Complete outputs, like a full run: only new/modified units were
+        # scanned at full cost, the rest came from the journal/cache.
+        # (n_resumed was captured before the workers appended fresh units.)
+        incr_info = {"mode": "incremental", "since": a.since,
+                     "since_ns": incr_since_ns,
+                     "reused": n_resumed, "processed": len(tasks) - n_resumed,
+                     "state_file": incr_path}
+    write_outputs(out, units, skipped, excluded, settings, a, incremental=incr_info)
+    if incr_info is not None:
+        # State pointer for the next --incremental run (only on success).
+        max_ns = incr_since_ns or 0
+        for p in walked_paths:
+            try:
+                stamp = os.stat(p).st_mtime_ns
+            except OSError:
+                continue
+            if stamp > max_ns:
+                max_ns = stamp
+        if max_ns <= 0:
+            max_ns = time.time_ns()
+        ml.save_scan_state(incr_path, "media-sensitive", roots, max_ns,
+                           {"reused": n_resumed, "processed": len(tasks) - n_resumed})
     prune_thumbs(thumbs_dir, units)
     try:
         compact_journal(journal_path, want_journal, units)

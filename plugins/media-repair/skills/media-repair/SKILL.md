@@ -112,6 +112,12 @@ file names). Re-running is cheap and safe:
   is byte-identical to a full run). Transient `ERROR` and time-dependent
   skipped lines are always re-processed. Ctrl+C exits 130 with a resume
   hint instead of a traceback;
+  - **incremental** (`--incremental`, issue #205): only new/modified files are
+  diagnosed at full cost - the rest reuses the journal + cache. Outputs stay
+  complete; `stats.json` carries an `incremental` block, `summary.txt` a line,
+  and the pointer is saved to `--out/scan-state.json` (or `--state-file`).
+  `--since 7d|2026-11-01|1700000000` re-diagnoses journal hits newer than the
+  cutoff. Full scans stay the default (no state file, byte-identical outputs);
 - **skips before any read**: cloud placeholders (reading one would trigger
   a download) and files younger than `--min-age` minutes (default 10);
 - **fast path**: `--fast` decodes only videos, audio and suspect files

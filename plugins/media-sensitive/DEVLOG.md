@@ -70,3 +70,5 @@ without onnxruntime/models).
 Open items for later cards: HEIC grid decode and ContentIdentifier Live Photo linking are implemented
 but untested with real files; the S04 calibration rests on 114 labels - recalibrate on more labels
 if the library's score mix shifts.
+
+| 49 | Growing library: every scan re-ran the models on settled units unless the same `--out` journal matched | no per-scan pointer, no bounded rescan after a model/threshold fix | `scan.py --incremental` (opt-in; full stays default): journal misses always scan, `--since` forces re-scan of hits with a member newer than the cutoff; complete outputs + top-level `plan.json: incremental` block, summary line and `OUTDIR/scan-state.json` pointer (or `--state-file`) via shared helpers; SKILL.md documents it | `tests/test_incremental.py` (`--mock`: full writes no state file; incremental == full plan; new old-mtime file scanned; `--since` bounded rescan identical; bad `--since` refused; fail-before: argparse exits 2 on the pre-#205 scan) |

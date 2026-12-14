@@ -1599,7 +1599,7 @@ def docs_audit_tests():
     cli = {"scan.py": ["dest", "out", "tz", "video-local", "overrides",
                        "layout", "accept-date-only", "min-age",
                        "include-sensitive", "cache", "exclude-list",
-                       "no-resume"],
+                       "no-resume", "incremental", "since", "state-file"],
            "apply.py": ["mode", "apply", "dry-run", "set-file-date", "limit", "jobs"],
            "undo.py": ["dry-run", "jobs"],
            "recover_dates.py": ["search", "tz", "no-ocr", "sheets", "jobs"]}
@@ -3238,6 +3238,10 @@ def main():
                            capture_output=True, text=True)
     print(guard.stdout, end="")
     fails += guard.returncode != 0
+    incr = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_incremental.py")],
+                          capture_output=True, text=True)
+    print(incr.stdout, end="")
+    fails += incr.returncode != 0
     print(f"\n{fails} failure(s)   workdir: {w}")
     sys.exit(1 if fails else 0)
 

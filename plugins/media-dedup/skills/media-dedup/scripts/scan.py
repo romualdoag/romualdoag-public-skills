@@ -5,6 +5,7 @@ Usage:
   python3 -I scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR ...]
                      [--cache FILE] [--jobs N] [--min-age MIN] [--exact-only]
                      [--no-thumbs] [--min-size BYTES] [--quarantine DIR]
+                     [--incremental] [--since AGE|DATE] [--state-file FILE]
   (--workers N is a deprecated alias of --jobs N.)
 
 Walk notes: symlinks (files and folders) are never followed (a symlinked scan root
@@ -50,6 +51,19 @@ units.jsonl is the incremental resume journal: every finished capture unit
 appends its perceptual fingerprint (fsync per batch), so a killed run keeps
 its progress - rerun the same command to resume. Nothing is moved here -
 apply.py does that after approval.
+
+Incremental (issue #205): `--incremental` recomputes fingerprints only for
+new/modified units - everything else reuses the journal above and the shared
+content cache. Outputs stay complete (same plan.json/report.* as a full
+run); the run additionally records `scan_options: incremental`
+{mode/since/reused/processed}, a summary line, and the state pointer in
+PLAN_DIR/scan-state.json (or --state-file). `--since 7d|2026-11-01|
+1700000000` bounds the rescan: journal hits with any member newer than the
+cutoff are recomputed, older hits stay reused. New paths are always hashed
+even when their mtime predates the pointer (Takeout extraction preserves old
+dates: the journal seen-set, not the mtime, decides "new"). Full scans stay
+the default: without --incremental nothing changes (no state file, no new
+scan options, byte-identical outputs).
 """
 import concurrent.futures as cf
 import csv
@@ -106,7 +120,8 @@ LIVE_MAX_S = 4.5  # s, Takeout Live/motion part ceiling (same evidence convert N
 def parse_args(argv):
     a = {"roots": [], "out": None, "ref": [], "cache": ml.default_cache_path(),
          "workers": os.cpu_count() or 4,
-         "min_age": 10.0, "exact_only": False, "thumbs": True, "min_size": 0, "quarantine": None}
+         "min_age": 10.0, "exact_only": False, "thumbs": True, "min_size": 0, "quarantine": None,
+         "incremental": False, "since": None, "state_file": None}
     jobs = workers_flag = None
     i = 0
     while i < len(argv):
@@ -133,6 +148,12 @@ def parse_args(argv):
             a["min_size"] = max(0, int(argv[i + 1])); i += 2; continue
         if x == "--quarantine":
             a["quarantine"] = os.path.abspath(argv[i + 1]); i += 2; continue
+        if x == "--incremental":
+            a["incremental"] = True; i += 1; continue
+        if x == "--since":
+            a["since"] = argv[i + 1]; a["incremental"] = True; i += 2; continue
+        if x == "--state-file":
+            a["state_file"] = argv[i + 1]; a["incremental"] = True; i += 2; continue
         if x == "--exact-only":
             a["exact_only"] = True
         elif x == "--no-thumbs":
@@ -2088,6 +2109,26 @@ def _main():
             sys.exit(f"scan path is not a directory: {r} (typo? a --reference folder must exist)")
     os.makedirs(out, exist_ok=True)
     min_age_s = a["min_age"] * 60
+    # ---- incremental state (issue #205) -------------------------------------
+    # The pointer never gates correctness: a journal miss is always hashed
+    # (new paths even with old mtimes - Takeout extraction preserves old
+    # dates, so the journal seen-set, not the mtime, decides "new"). --since
+    # only forces recomputation of journal hits with a member newer than the
+    # cutoff; older hits stay reused. Full runs skip all of this entirely.
+    incr_since_ns, incr_path = None, None
+    if a["incremental"]:
+        incr_path = ml.resolve_state_path(out, a["state_file"])
+        if a["since"] is not None:
+            try:
+                incr_since_ns = ml.parse_since(a["since"])
+            except ValueError as exc:
+                sys.exit(str(exc))
+        else:
+            prev_state = ml.load_scan_state(incr_path, "media-dedup")
+            incr_since_ns = prev_state.get("since_ns") if prev_state else None
+        if incr_since_ns is None:
+            print("incremental: no prior state - hashing everything "
+                  "(pointer saved for the next run)", file=sys.stderr)
     now = dt.datetime.now().timestamp()
     cache = Cache(a["cache"])
     # Incremental resume journal (--exact-only computes no fingerprints, so it
@@ -2285,9 +2326,16 @@ def _main():
             u["feat"] = cache.get(u, "feat")
         if journal is not None:
             # Resume: fingerprints checkpointed by a killed run are reused when
-            # the file is untouched; the rest is recomputed below.
+            # the file is untouched; the rest is recomputed below. --since
+            # forces recomputation of hits with a member newer than the cutoff
+            # (bounded rescan); older hits stay reused, misses always hash.
             for u in units:
                 if u["feat"] is None:
+                    if (incr_since_ns is not None and any(
+                            ml.changed_since(p, incr_since_ns)
+                            for p in [u["path"]] + list(u.get("sidecars", ()))
+                            + list(u.get("live", ())))):
+                        continue
                     f = journal.reuse(u)
                     if f is not None:
                         u["feat"] = f
@@ -2679,6 +2727,14 @@ def _main():
             "reference": a["ref"], "groups": out_groups, "related": rel,
             "skipped": [{"path": p, "reason": r} for p, r in skipped],
             "files": {u["path"]: [u["size"], u["mtime"]] for u in units}}
+    if a["incremental"]:
+        # Complete outputs, like a full run: only new/modified units were
+        # hashed at full cost, the rest came from the journal/cache.
+        j_resumed_pre = journal.resumed if journal is not None else 0
+        plan["scan_options"]["incremental"] = {
+            "mode": "incremental", "since": a["since"], "since_ns": incr_since_ns,
+            "reused": j_resumed_pre, "processed": len(units) - j_resumed_pre,
+            "state_file": incr_path}
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as pf:
         json.dump(plan, pf, indent=1, ensure_ascii=False, sort_keys=True)
     with open(os.path.join(out, "report.csv"), "w", newline="", encoding="utf-8") as f:
@@ -2736,6 +2792,25 @@ def _main():
              f"(reruns resume instead of recomputing)",
              f"journal: {j_resumed} units resumed from units.jsonl, {j_wrote} recorded "
              f"(rerun the same command to resume an interrupted scan)"]
+    if a["incremental"]:
+        # Counts only, never file names (privacy: summary.txt is pasted into PRs).
+        inc = plan["scan_options"]["incremental"]
+        lines.append(f"incremental: {inc['reused']} unit(s) reused from the journal, "
+                     f"{inc['processed']} hashed at full cost; pointer saved to "
+                     f"{os.path.basename(inc['state_file'] or ml.SCAN_STATE_NAME)}")
+        # State pointer for the next --incremental run (only on success).
+        max_ns = incr_since_ns or 0
+        for _f in files:
+            try:
+                stamp = os.stat(_f[1]).st_mtime_ns
+            except (OSError, IndexError, TypeError):
+                continue
+            if stamp > max_ns:
+                max_ns = stamp
+        if max_ns <= 0:
+            max_ns = time.time_ns()
+        ml.save_scan_state(inc["state_file"], "media-dedup", a["roots"], max_ns,
+                           {"reused": inc["reused"], "processed": inc["processed"]})
     open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
     print("\n".join(lines))
     print(f"\nplan: {out}/plan.json  report: {out}/report.html, report.csv")

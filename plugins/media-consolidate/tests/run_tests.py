@@ -1232,6 +1232,11 @@ def test_inplace_default(base):
 
 
 def main():
+    incr = subprocess.run([sys.executable, "-I",
+                           os.path.join(ROOT, "tests", "test_incremental.py")],
+                          capture_output=True, text=True)
+    print(incr.stdout, end="")
+    check(incr.returncode == 0, "incremental forwarding (test_incremental.py)")
     win = subprocess.run([sys.executable, "-I",
                           os.path.join(ROOT, "tests", "test_win_native.py")],
                          capture_output=True, text=True)

@@ -1571,6 +1571,10 @@ def run(work):
     s_tie_141_tests()
     s_tie2_177_tests()
     s04_46_tests()
+    incr = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_incremental.py")],
+                          capture_output=True, text=True)
+    print(incr.stdout, end="")
+    check("incremental scan (test_incremental.py)", incr.returncode == 0, incr.stderr[-500:])
 
 
 # ---- S-TIE recalibration on user labels (issue #141) -----------------------------------------

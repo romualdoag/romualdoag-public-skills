@@ -89,6 +89,11 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    the models (interrupting mid-run and resuming gives byte-identical
    `plan.json`/`report.csv`, for any `--jobs N`); a changed threshold
    reprocesses everything with a warning, `--no-resume` forces a full rescan.
+   `--incremental` (issue #205) scans only new/modified units at full cost
+   (complete outputs plus a `plan.json: incremental` block, a summary line
+   and the `OUTDIR/scan-state.json` pointer - or `--state-file`); `--since
+   7d|2026-11-01|1700000000` re-scans journal hits newer than the cutoff.
+   Full scans stay the default (byte-identical outputs, no state file).
    Extra options: `--jobs N` (units in parallel, default CPUs, 1 = serial;
    outputs byte-identical for any N), `--models-dir DIR`, `--even-points N`
    (default 20; `--dense RATE` for uniform dense video sampling instead,

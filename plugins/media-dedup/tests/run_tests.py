@@ -113,7 +113,7 @@ def tree(root):
 def part1():
     for mod in ("test_keeper.py", "test_verify.py", "test_apply.py", "test_grouping.py",
                 "test_d06_loops.py", "test_live_guard.py", "test_merge.py", "test_related_report.py",
-                "test_parallel.py", "test_win_native.py", "test_resume.py"):
+                "test_parallel.py", "test_win_native.py", "test_resume.py", "test_incremental.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
         # full output on failure (CI-only failures are undebuggable from a tail)

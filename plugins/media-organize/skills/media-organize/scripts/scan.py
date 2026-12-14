@@ -9,6 +9,7 @@ Usage:
                      [--cache FILE]
                      [--exclude-list FILE]
                      [--no-resume]
+                     [--incremental] [--since AGE|DATE] [--state-file FILE]
 
 --min-age (default 10): skip files modified in the last N minutes - they may still
 be syncing (iCloud) or extracting (Takeout). Re-run later; finished files are kept.
@@ -30,6 +31,20 @@ are reused across scans - an unchanged library is barely re-read on the second r
 ordered by the WhatsApp counter / original name. Default: send them to review.
 --no-resume: ignore --out/units.jsonl and re-resolve every unit (the journal is
 still rewritten, so the next run can resume again).
+
+Incremental (issue #205): `--incremental` processes only new/modified files
+at full cost - everything else reuses the journal above and the shared cache,
+so a growing library (Takeout, WhatsApp, iCloud) costs ~0 for settled files.
+Outputs stay complete (same plan.json/plan.csv/review.csv/summary.txt as a
+full run); the run additionally records `plan.json: incremental`
+{mode/since/reused/processed}, a summary line, and the state pointer in
+--out/scan-state.json (or --state-file). `--since 7d|2026-11-01|1700000000`
+bounds the rescan: journal hits with any member newer than the cutoff are
+re-resolved (e.g. after a model/code fix), older hits stay reused. New paths
+are always processed even when their mtime predates the pointer (Takeout
+extraction preserves old dates: the journal seen-set, not the mtime, decides
+"new"). Full scans stay the default: without --incremental nothing changes
+(no state file, byte-identical outputs).
 
 Resume (X-RESUME, #147): the per-unit dates below are journaled in
 --out/units.jsonl (one header line + one line per resolved unit, append+fsync).
@@ -323,7 +338,7 @@ def parse_args(argv):
     a = {"src": [], "dest": None, "out": None, "tz": "local", "video_utc": True,
          "overrides": None, "layout": "year", "date_only": False, "min_age": 10.0,
          "include_sensitive": False, "cache": ml.default_cache_path(), "exclude_list": None,
-         "no_resume": False}
+         "no_resume": False, "incremental": False, "since": None, "state_file": None}
     it = iter(argv)
     for x in it:
         if x == "--dest":
@@ -342,6 +357,14 @@ def parse_args(argv):
             a["date_only"] = True
         elif x == "--include-sensitive":
             a["include_sensitive"] = True
+        elif x == "--incremental":
+            a["incremental"] = True
+        elif x == "--since":
+            a["since"] = next(it)
+            a["incremental"] = True
+        elif x == "--state-file":
+            a["state_file"] = next(it)
+            a["incremental"] = True
         elif x == "--no-resume":
             a["no_resume"] = True
         elif x == "--cache":
@@ -519,6 +542,27 @@ def main():
             sys.exit("--out must be outside the source folders")
     os.makedirs(out, exist_ok=True)
 
+    # ---- incremental state (issue #205) --------------------------------------
+    # The pointer never gates correctness: a journal miss is always resolved
+    # (new paths even with old mtimes - Takeout extraction preserves old
+    # dates, so the journal seen-set, not the mtime, decides "new"). --since
+    # only forces re-resolution of journal hits with a member newer than the
+    # cutoff; older hits stay reused. Full runs skip all of this entirely.
+    incr_since_ns, incr_state, incr_path, incr_forced = None, None, None, set()
+    if a["incremental"]:
+        incr_path = ml.resolve_state_path(out, a["state_file"])
+        if a["since"] is not None:
+            try:
+                incr_since_ns = ml.parse_since(a["since"])
+            except ValueError as exc:
+                sys.exit(str(exc))
+        else:
+            incr_state = ml.load_scan_state(incr_path, "media-organize")
+            incr_since_ns = incr_state.get("since_ns") if incr_state else None
+        if incr_since_ns is None:
+            print("incremental: no prior state - resolving everything "
+                  "(pointer saved for the next run)", file=sys.stderr)
+
     files, placeholders, fresh = [], [], []
     walked = []
     now = dt.datetime.now().timestamp()
@@ -683,6 +727,15 @@ def main():
 
     planned = []
     progress("scan 4/6 dates", 0, len(groups))
+    if a["incremental"] and incr_since_ns is not None:
+        # --since: re-resolve journal hits touched after the cutoff (bounded
+        # rescan, e.g. after a fix); older hits stay reused, misses resolve.
+        for g in groups:
+            if any(ml.changed_since(p, incr_since_ns) for p in ml.unit_files(g)):
+                incr_forced.add(id(g))
+        if incr_forced:
+            print("incremental: --since re-resolves %d/%d unit(s)" % (len(incr_forced), len(groups)),
+                  file=sys.stderr)
     # X-RESUME (#147): journal each resolved unit (append+fsync) so an
     # interrupted run resumes where it stopped. Entries are reused only when
     # the unit's files are unchanged AND the header params still match.
@@ -715,7 +768,7 @@ def main():
             key = os.path.abspath(g["main"])
             fp = _stat_fp(ml.unit_files(g))
             old = jprev.get(key)
-            if old is not None and old["fp"] == fp:
+            if old is not None and old["fp"] == fp and id(g) not in incr_forced:
                 g["date"], g["burst"], g["runtime"] = \
                     _thaw(old["date"]), old.get("burst", ""), old.get("runtime", 0)
                 resumed += 1
@@ -875,6 +928,14 @@ def main():
         op["size"], op["mtime"] = st.st_size, st.st_mtime
 
     gi = {g["main"]: g for g in planned}
+    incr_info = None
+    if a["incremental"]:
+        # Complete outputs, like a full run: only new/modified units were
+        # resolved at full cost, the rest came from the journal/cache.
+        incr_info = {"mode": "incremental", "since": a["since"],
+                     "since_ns": incr_since_ns,
+                     "reused": resumed, "processed": len(groups) - resumed,
+                     "forced": len(incr_forced), "state_file": incr_path}
     plan = {"schema": 1, "tool": "media-organize",
             "created": dt.datetime.now().isoformat(timespec="seconds"), "dest": dest,
             "sources": [os.path.abspath(s) for s in a["src"]], "tz": a["tz"],
@@ -888,6 +949,8 @@ def main():
                         "date": {**g["date"], "datetime": g["date"]["datetime"].isoformat(sep=" ")
                                  if g["date"]["datetime"] else None}} for g in planned],
             "ignored": [{"path": p, "reason": r} for _, p, r in others]}
+    if incr_info is not None:
+        plan["incremental"] = incr_info
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as f:
         json.dump(plan, f, indent=1, ensure_ascii=False)
     with open(os.path.join(out, "plan.csv"), "w", newline="", encoding="utf-8") as f:
@@ -1017,7 +1080,28 @@ def main():
                      "without an XMP sidecar - user-adjusted dates may be lost "
                      "(re-export with 'Export IPTC as XMP' or osxphotos with XMP sidecars; "
                      "see references/apple-photos.md)")
+    if incr_info is not None:
+        lines.append(f"incremental: {resumed} unit(s) reused from the journal, "
+                     f"{len(groups) - resumed} resolved at full cost "
+                     f"({len(incr_forced)} forced by --since); pointer saved to "
+                     f"{os.path.basename(incr_path or ml.SCAN_STATE_NAME)}")
     open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    if incr_info is not None:
+        # State pointer for the next --incremental run: the newest mtime seen
+        # (journal misses always resolve, so the pointer is an audit trail,
+        # never a skip list). Counts only, never file names (privacy).
+        max_ns = incr_since_ns or 0
+        for p in walked:
+            try:
+                stamp = os.stat(p).st_mtime_ns
+            except OSError:
+                continue
+            if stamp > max_ns:
+                max_ns = stamp
+        if max_ns <= 0:
+            max_ns = time.time_ns()
+        ml.save_scan_state(incr_path, "media-organize", roots, max_ns,
+                           {"reused": resumed, "processed": len(groups) - resumed})
     if cache is not None:
         cache.prune(a["src"])
         cache.close()

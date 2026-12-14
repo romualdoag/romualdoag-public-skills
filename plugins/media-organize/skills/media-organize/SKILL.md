@@ -91,6 +91,11 @@ bytes; `--cache ""` disables it.
 files from media-repair; NFC + case-insensitive, repair-list.csv accepted; reported
 in `ignored` with the reason, unmatched entries counted as `exclude_list_unmatched`).
 `--no-resume` (ignore `--out/units.jsonl` and re-resolve every unit).
+`--incremental` (only new/modified units cost full resolve; the rest reuses
+the journal + cache; complete outputs plus a `plan.json: incremental` block,
+a summary line and the `--out/scan-state.json` pointer - or `--state-file`).
+`--since 7d|2026-11-01|1700000000` (with `--incremental`: re-resolve journal
+hits touched after the cutoff).
 
 Resume: every resolved unit date is journaled in `--out/units.jsonl` (one header
 line plus one line per unit, append + fsync). Re-running the same command resumes

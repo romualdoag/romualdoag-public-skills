@@ -96,12 +96,16 @@ NEEDED_SCRIPTS = {
 ALLOWLIST = {
     "intake": {"--jobs"},
     "repair": set(),
-    "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs"},
+    "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs",
+              "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
-                 "--layout", "--video-local"},
-    "sensitive": {"--disposition", "--tiers", "--no-second-opinion", "--mock"},
+                 "--layout", "--video-local",
+                 "--incremental", "--since", "--state-file"},
+    "sensitive": {"--disposition", "--tiers", "--no-second-opinion", "--mock",
+                  "--incremental", "--since", "--state-file"},
     "convert": {"--profile", "--output", "--ac3", "--deinterlace", "--recompress",
-                "--preset", "--crf", "--min-saving", "--include-revisar"},
+                "--preset", "--crf", "--min-saving", "--include-revisar",
+                "--incremental", "--since", "--state-file"},
 }
 # Never forwarded to a sibling apply/scan (our own --confirm/--apply govern that).
 DENYLIST = {"--purge-quarantine", "--yes", "--confirm", "--no-backup", "--force",
@@ -113,7 +117,8 @@ OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "
                   "--deinterlace", "--preset", "--crf", "--min-saving",
                   "--reference", "--min-age", "--tz", "--dest", "--work",
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
-                  "--to", "--confirm", "--reason"}
+                  "--to", "--confirm", "--reason",
+                  "--since", "--state-file"}
 
 SKIP_RULES = {
     "intake": "only with --work-mode in-place",
@@ -1672,12 +1677,16 @@ def fmt_min_age_convert(minutes):
 
 
 SCAN_ONLY_OPTS = {
-    "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs"},
+    "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs",
+              "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
-                 "--layout", "--video-local"},
-    "sensitive": {"--no-second-opinion", "--mock"},
+                 "--layout", "--video-local",
+                 "--incremental", "--since", "--state-file"},
+    "sensitive": {"--no-second-opinion", "--mock",
+                  "--incremental", "--since", "--state-file"},
     "convert": {"--profile", "--ac3", "--deinterlace", "--recompress",
-                "--preset", "--crf", "--min-saving"},
+                "--preset", "--crf", "--min-saving",
+                "--incremental", "--since", "--state-file"},
 }
 APPLY_ONLY_OPTS = {
     "dedup": set(),
