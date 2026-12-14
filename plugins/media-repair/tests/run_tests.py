@@ -652,13 +652,19 @@ def test_argv_rejects_unknown(w):
                            capture_output=True, text=True)
         results.append(("diagnose: known flags still accepted",
                         p.returncode == 0 and json.loads(p.stdout)["verdict"] == "OK"))
-        p = subprocess.run(["bash", DOCTOR, "--bogus"],
+        # explicit bash + forward slashes: on Windows a bare "bash" may resolve
+        # to System32/bash.exe (the WSL launcher) and backslashes never survive
+        # a POSIX shell (see media-convert doctor_test + test_doctor.py).
+        import shutil as _shutil
+        bash = _shutil.which("bash") or "bash"
+        doc = DOCTOR.replace(os.sep, "/")
+        p = subprocess.run([bash, doc, "--bogus"],
                            capture_output=True, text=True)
-        results.append(("doctor: unknown option exits non-zero",
+        results.append((f"doctor: unknown option exits non-zero (rc={p.returncode})",
                         p.returncode != 0 and "unknown option" in (p.stdout + p.stderr)))
-        p = subprocess.run(["bash", DOCTOR, "--json"],
+        p = subprocess.run([bash, doc, "--json"],
                            capture_output=True, text=True)
-        results.append(("doctor: --json still works",
+        results.append((f"doctor: --json still works (rc={p.returncode})",
                         p.returncode in (0, 1) and p.stdout.strip().startswith("{")))
     except Exception as e:  # noqa: BLE001
         results.append((f"argv: rejects unknown ({e})", False))
