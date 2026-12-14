@@ -100,7 +100,10 @@ per file: path, size, mtime, verdict, findings - plus sha256/mode for diagnosed 
 `stats.json` and `repair-list.csv` (non-OK, non-skipped files, local only: it contains
 file names). Re-running is cheap and safe:
 - **resume**: every completed unit is appended to the journal (flush + fsync)
-  as it finishes, so a kill loses at most the in-flight files; a re-run
+  as its walk-order turn commits (parallel workers buffer completions and
+  commit head-of-line first, so the append order is deterministic for any
+  `--jobs N`), so a kill loses at most the in-flight files plus head-of-line-blocked
+  results; a re-run
   keeps lines whose `(size, mtime)` still match **and** whose mode
   (`--fast`/`--full`/default, `--apple`) matches the current flags, and
   rewrites the journal atomically in walk order at the end (resumed output
@@ -114,6 +117,7 @@ file names). Re-running is cheap and safe:
 - **cache**: results live in the shared cache (`~/.cache/media-tools/`,
   `--cache FILE` / `--no-cache`), so an unchanged tree re-diagnoses 0 files.
 Progress with ETA goes to stderr (default 4 jobs; `--jobs 1` is the sequential fallback).
+Commits happen in walk submission order, so the journal is byte-identical for any `--jobs N`.
 Refuses any path inside a `*.photoslibrary` bundle.
 
 ### 3. Repair
