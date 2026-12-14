@@ -1231,6 +1231,65 @@ def test_inplace_default(base):
     check(cfg["stages"]["intake"]["status"] == "skipped", "intake recorded skipped in-place")
 
 
+def test_spaces_stages_all_green(base):
+    """T18 (CONSOLIDATE-HARDEN #206): stages 0-5 with spaces in every path.
+
+    Fail-before: a reference inside *.photoslibrary is refused at init
+    (SPEC 7.3), MEDIA_SKILLS_DIR is honored (SPEC 5.1) and WORK labels
+    never carry path separators (native Windows makedirs) - all three fail
+    on the pre-#206 code. Regression: the full synthetic Takeout+Apple run
+    (stages 0-5, real siblings) is green when every path contains spaces,
+    proving the sibling subprocess wiring (argv list, never shell) survives
+    spaces; fetch_models.py is never invoked (model downloads need their own
+    consent) and doctor --install still needs --yes.
+    """
+    import consolidate as con_mod
+    lib = os.path.join(base, "t18.photoslibrary")
+    os.makedirs(os.path.join(lib, "originals"), exist_ok=True)
+    shutil.copy(__file__, os.path.join(lib, "originals", "x.jpg"))
+    ok_src = os.path.join(base, "t18-ok-src")
+    os.makedirs(ok_src, exist_ok=True)
+    shutil.copy(__file__, os.path.join(ok_src, "y.jpg"))
+    p = con("init", "--state", os.path.join(base, "t18ref-state"), "--source",
+            ok_src, "--dest", os.path.join(base, "t18ref-dest"),
+            "--tz", "America/Sao_Paulo", "--work-mode", "copy",
+            "--min-age", "0", "--reference", os.path.join(lib, "originals"),
+            "--skip", "repair", "--skip", "dedup",
+            "--skip", "sensitive", "--skip", "convert")
+    check(p.returncode == 2, "photoslibrary reference refused (rc=%d)" % p.returncode)
+    check("Export" in (p.stdout + p.stderr), "reference refusal carries export instructions")
+    old_env = os.environ.get("MEDIA_SKILLS_DIR")
+    os.environ["MEDIA_SKILLS_DIR"] = os.path.join(base, "t18-envA") + os.pathsep + \
+        os.path.join(base, "t18-envB")
+    try:
+        cands = con_mod.candidate_skill_dirs("media-dedup", [])
+    finally:
+        if old_env is None:
+            os.environ.pop("MEDIA_SKILLS_DIR", None)
+        else:
+            os.environ["MEDIA_SKILLS_DIR"] = old_env
+    check(os.path.join(base, "t18-envA", "media-dedup") in cands and
+          os.path.join(base, "t18-envB", "media-dedup") in cands,
+          "MEDIA_SKILLS_DIR honored (SPEC 5.1)")
+    _pp, _label = con_mod.parse_source_arg(
+        os.path.join(base, "t18-nope-missing") + "=a/b\\c:d")
+    check("/" not in _label and "\\" not in _label and ":" not in _label,
+          "WORK label sanitized (got %r)" % _label)
+    t18 = test_full_run(os.path.join(base, "t18 with spaces"))
+    with open(os.path.join(t18["state"], "log", "consolidate.log"),
+              encoding="utf-8") as fh:
+        _log = fh.read()
+    check("fetch_models" not in _log, "no silent model download (consent kept)")
+    check("Traceback" not in _log, "no traceback in the run log")
+    with open(os.path.join(PLUGIN_SCRIPTS, "consolidate.py"),
+              encoding="utf-8") as fh:
+        _src = fh.read()
+    check("shell=True" not in _src, "sibling wiring never uses shell=True")
+    p = con("doctor", "--state", t18["state"], "--install")
+    check(p.returncode == 2, "doctor --install without --yes refused (rc=%d)"
+          % p.returncode)
+
+
 def main():
     incr = subprocess.run([sys.executable, "-I",
                            os.path.join(ROOT, "tests", "test_incremental.py")],
@@ -1260,7 +1319,8 @@ def main():
                    test_stale, test_missing_sibling, test_incompatible_sibling,
                    test_stub_dedup_wiring, test_progress_streams_prefixed,
                    test_doctor_merge, test_denylist,
-                   test_free_space, test_photoslibrary_refused, test_inplace_default):
+                   test_free_space, test_photoslibrary_refused, test_inplace_default,
+                   test_spaces_stages_all_green):
             try:
                 fn(base)
             except _Abort as exc:
