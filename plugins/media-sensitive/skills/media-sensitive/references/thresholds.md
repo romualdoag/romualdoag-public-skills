@@ -1,4 +1,4 @@
-# Thresholds (recalibrated on user labels in S-TIE #141; full calibration is S04 #46)
+# Thresholds (recalibrated S-TIE #141 + S-TIE2 cut #177; full calibration is S04 #46)
 
 Recalibrated on 9 anonymized user-labelled cases (model scores only, no images):
 2 sensitive confirmed (both models agree) and 7 keep (at most shirtless people,
@@ -17,7 +17,10 @@ ignored. Scores of the two models are never averaged.
 | review | `det_core` >= 0.65, or `det_body` >= 0.50, or (`det_core` >= 0.50 and `second` >= 0.30) |
 | safe | otherwise: covered-only with a low exposed detector, a lone high `second` without detector support, and uncorroborated medium detector scores |
 
-What changed in #141 and why (old -> new):
+S-TIE2 cut (#177): `second is None or < 0.30` -> `safe`, checked after the
+`sensitive` rule and before the review bars (see `tiers.frame_tier`).
+
+What changed in #141 and #177 and why (old -> new):
 
 | Old rule | Problem (user labels) | New rule |
 |---|---|---|
@@ -29,14 +32,18 @@ Margins are thin by design (rev_det 0.65 vs highest user FP 0.62; corr bar 0.50 
 with only 9 labels the smallest move that satisfies them keeps maximal detector
 sensitivity. S04 (#46) must widen or confirm these bars on more labels.
 
-Residual divergence still goes to the S06 flow: detector-led `review` frames with a
-low second (e.g. 0.80/0.10) disagree and are exported by `--export-review`;
-corroborated `review` frames (both models moderately suggestive) count as agreement
-and stay local. Second-led cases are now `safe` (the user's 4 such labels), so they
+Since S-TIE2 (#177) no `review` frame can disagree: `review` now implies a
+corroborating second opinion (>= 0.30), so every `review` frame has both models
+suggestive (agreement) and stays local. The old detector-led example (e.g.
+0.80/0.10) now lands `safe`, not `review`. The S06 `--export-review` queue is
+empty by construction; the export/merge lifecycle stays pinned by tests on
+hand-written queues (`s_tie2_177_tests` / tie-break checks in `tests/run_tests.py`).
+Second-led cases are `safe` (the user's 4 such labels), so they
 never reach the queue.
 
-Second opinion unavailable: nothing can be `sensitive`; the review rules that need only the
-detector still apply.
+Second opinion unavailable (`--no-second-opinion` or a mock without second
+scores): nothing can be `sensitive` or `review` - every frame is `safe`
+(S-TIE2 #177 cut).
 
 `--sensitive-at X` replaces 0.60 and scales the other `sensitive` constants by X/0.60;
 `--review-at X` replaces 0.65 and scales the `review` constants by X/0.65 (capped at 1.0).

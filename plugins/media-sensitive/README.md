@@ -3,13 +3,19 @@
 Varredura **local e somente-leitura** que sinaliza fotos e vídeos com possível conteúdo sexual
 adulto, para você revisar antes de compartilhar, exportar ou reimportar uma biblioteca.
 
-**Estado (0.2.0):** scan (S02) + aplicar/desfazer (S03). Depois de revisar o relatório, a skill
+**Estado (0.2.0 + S-TIE2 #177):** scan (S02) + aplicar/desfazer (S03) + tie-break
+opt-in (S06) + `review_app` local (S-LABEL #143; `labels.csv` vale no apply desde
+S-LABEL2 #178) + `--dense` (S07) + `--jobs` (S-PAR #140) + resume por `units.jsonl`
+(S-RESUME #146). Regra atual: `sensivel` só com os dois modelos de acordo; `revisar`
+exige detector sugestivo + segunda opinião >= 0.30; segunda ausente/baixa = seguro
+(fila do tie-break vazia por construção). Depois de revisar o relatório, a skill
 sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, mover para
 `_sensivel/`, ou quarentena).
 
 ## O que faz
 - Detector de nudez (NudeNet 320n, ONNX) + segunda opinião (ViT int8, ONNX). `sensivel` só quando
-  os dois concordam; um modelo sozinho ou qualquer dúvida vai para `revisar`.
+  os dois concordam; `revisar` exige detector sugestivo com segunda opinião >= 0.30;
+  sem segunda opinião (ou abaixo de 0.30) é seguro (S-TIE2 #177).
 - Vídeos: quadros em mudanças de cena + 20 pontos igualmente espaçados; `sensivel` exige >= 2
   quadros (>= 1 s de distância) ou um quadro muito forte.
 - **Regra do usuário: Live Photos e arquivos HEIC/HEIF nunca são analisados.** O scan os exclui antes

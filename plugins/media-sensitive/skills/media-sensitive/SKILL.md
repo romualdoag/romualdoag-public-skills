@@ -1,6 +1,6 @@
 ---
 name: media-sensitive
-description: Flag photos and videos that may contain adult sexual content so the owner can review them before sharing, exporting or re-importing a library. Local and read-only - no uploads, no network during the scan. A nudity detector plus a second-opinion classifier must AGREE before a file is called sensitive; anything uncertain goes to a review list. Report thumbnails are blurred. Handles sidecars and videos (scene changes plus 20 evenly spaced frames); Live Photos and HEIC/HEIF files are NEVER analysed (user rule). Use when the user wants to find, review or separate sensitive/NSFW/adult media in a personal library. After review it applies the disposition the user chooses (rename with .nsfw marker, move to _sensivel/, or quarantine; permanent purge only with double confirmation) with journal, SHA-256 verification and undo.
+description: Flag photos and videos that may contain adult sexual content so the owner can review them before sharing, exporting or re-importing a library. Local and read-only - no uploads, no network during the scan. A nudity detector plus a second-opinion classifier must AGREE before a file is called sensitive; review needs a suggestive detector AND a corroborating second opinion (>= 0.30), so a missing/low second opinion is safe (S-TIE2 #177). Report thumbnails are blurred. Handles sidecars and videos (scene changes plus 20 evenly spaced frames); Live Photos and HEIC/HEIF files are NEVER analysed (user rule). Use when the user wants to find, review or separate sensitive/NSFW/adult media in a personal library. After review it applies the disposition the user chooses (rename with .nsfw marker, move to _sensivel/, or quarantine; permanent purge only with double confirmation) with journal, SHA-256 verification and undo.
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; numpy + onnxruntime (recommended) and one-time verified model downloads for the real scan. scripts/check_prereqs.sh checks them.
 metadata:
@@ -32,7 +32,9 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    placeholders and files modified in the last 10 minutes (`--min-age`) - always the whole
    unit, never just the file.
 2. Never guess: without onnxruntime/numpy and verified models the scan stops and prints the fix.
-3. `sensitive` only when both models agree; one model alone, or any doubt, is `review`.
+3. `sensitive` only when both models agree; `review` only when the detector is
+   suggestive AND the second opinion corroborates (>= 0.30); a missing second
+   opinion or one below 0.30 is `safe` (S-TIE2 #177) - single-model signals never flag.
 4. Blurred thumbnails by default. `--no-blur` only if the user explicitly asks (it warns).
 5. If you ever suspect sexual content involving a child: STOP, do not copy, share or keep
    investigating; follow `references/ethics-limits.md` (report to local authorities).
@@ -48,7 +50,9 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    (a bad value stops the scan with a short error, exit 3, never a traceback).
    Native Windows without Git Bash/WSL: skip the doctor (it needs bash) and follow
    `QUICKSTART-WINDOWS.md` instead — one `win-setup.ps1` run installs the same
-   numpy/onnxruntime pins (no admin), then `win-setup.ps1 -VerifyOnly` is the check.
+   numpy/onnxruntime pins (no admin); `win-setup.ps1 -WithModels` IS the model-download
+   consent (shows sizes/licences, like `fetch_models.py --yes`), and
+   `win-setup.ps1 -VerifyOnly` is the check (the two flags cannot be combined).
 2. **Models** - `python3 scripts/fetch_models.py` (`py -I scripts\fetch_models.py` on native
    Windows, no bash needed: stdlib only) shows sizes and licences (NudeNet is AGPL-3.0 /
    unclear upstream) and asks before downloading into the user cache, verifying SHA-256. Use
@@ -58,7 +62,7 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    throttled `fetch: <name>: X/Y MB` byte counters to stderr only.
 3. **Scan** - `python3 scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
    `--sensitive-at`, `--review-at`, `--min-age`, `--no-second-opinion` (nothing can then be
-   `sensitive`), `--no-blur`, `--cache FILE` (shared content cache; default under the user
+   `sensitive` or `review`: every frame `safe` per S-TIE2 #177), `--no-blur`, `--cache FILE` (shared content cache; default under the user
    cache dir - a second scan of an unchanged library re-hashes 0 files; a young file or a
    cloud placeholder holds back its WHOLE unit). This skill caches hashes only (file paths
    with sizes and SHA-256 - never exiftool rows, dates or GPS); `--cache ""` disables it,
@@ -84,10 +88,11 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos). For labelling at scale use the local review UI (stdlib only,
-   Windows native, 127.0.0.1 only, nothing leaves the machine):
+   Windows native, 127.0.0.1 loopback only, nothing leaves the machine):
    `py -I scripts/review_app.py review.csv --out labels.csv` (`--port N`,
    `--no-browser` to print the URL instead of opening it). It shows the original media
-   (image / `<video controls>`) one by one - buttons Sensível / Não sensível / Pular 10 /
+   UNBLURRED (unlike the blurred `report.html` previews) one by one - image /
+   `<video controls>` - buttons Sensível / Não sensível / Pular 10 /
    Pular 100 / Parar e salvar, shortcuts S / N / 1 / 2 / Q - with the queue ordered by
    model divergence (most uncertain first) and items grouped by score pattern
    (`second-only-high`, `detector-only`, `agree-high`, `both-mid`, `weak-signals`, `mixed`):
@@ -109,9 +114,11 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    frame images/instants only) + `review_sources.json` (local-only map of ids
    to file paths, capture dates, reasons and scores: never send this file
    anywhere) + a `.tie-break-export` marker, for disagreeing `review` units
-   only. It needs the local second opinion: with `--no-second-opinion`
-   nothing can disagree, so the queue is empty (single-model `review` units stay
-   local). Show the user the per-run consent (only frame images, unit ids and
+   only. It needs the local second opinion, and since S-TIE2 (#177) no `review`
+   unit can disagree (every `review` frame already has both models suggestive),
+   so the queue is empty by construction; with `--no-second-opinion` there are
+   no `review` units at all (single-model signals are `safe` and stay local).
+   Show the user the per-run consent (only frame images, unit ids and
    instants leave this machine; file paths, names, dates and scores stay local;
    provider named, folder private, delete after merge; if a minor is suspected:
    STOP, report, do not export). The host agent shows only `frames/` to the
@@ -122,7 +129,11 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    `abstain` or a missing verdict keeps `review`, and the file carries the queue
    digest `queue_sha256` instead of any local path) and never rewrites `plan.json`:
    verdicts only suggest, the user still decides in `review.csv`. The queue must
-   carry `"tool": "media-sensitive-tie-break"`. Bad verdicts
+   carry `"tool": "media-sensitive-tie-break"`. Since S-TIE2 (#177) the queue is
+   empty by construction: `review` already implies a corroborating second opinion
+   (>= 0.30), so no `review` frame can disagree (detector-only frames are `safe`
+   now); with `--no-second-opinion` there are no `review` units at all. The
+   export/merge lifecycle stays pinned by tests on hand-written queues. Bad verdicts
    (unknown/duplicate/unhashable ids, bad verdict, non-numeric, unrepresentable
    or out-of-range confidence, empty model) are refused with exit 2; a model
    that does not mention the consented provider merges with a warning.
@@ -160,11 +171,14 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    what cannot be restored. Never purge on your own initiative.
 
 ## Tiers and thresholds
-See `references/thresholds.md` (provisional, calibrated later). Video: `sensitive` needs two hit
+See `references/thresholds.md` (provisional: recalibrated S-TIE #141 + S-TIE2 cut
+#177, full calibration later in S04 #46). Since S-TIE2, `review` needs a suggestive
+detector AND a corroborating second opinion (>= 0.30); a missing second opinion or
+one below 0.30 is `safe`. Video: `sensitive` needs two hit
 frames at least 1 s apart or one very strong frame; a lone weak hit becomes `review`.
 
 ## Files
 `scripts/scan.py`, `apply.py`, `undo.py`, `fetch_models.py`, `classify.py`, `frames.py`, `tiers.py`, `models.json`,
-`exclusion.py`, `merge_tie_break.py`, `review_app.py`, `check_prereqs.sh`, `win-setup.ps1`,
+`exclusion.py`, `merge_tie_break.py`, `review_app.py`, `quant_drift.py`, `check_prereqs.sh`, `win-setup.ps1`,
 `requirements.tsv`, `medialib.py` (shared copy); tests in `tests/run_tests.py` (+ `test_photos_guard.py`,
-`test_real_models.py`, `fixtures/s-tie-141.json`). Native Windows guide: `QUICKSTART-WINDOWS.md`.
+`test_real_models.py`, `fixtures/s-tie-141.json`, `fixtures/s-tie2-177.json`). Native Windows guide: `QUICKSTART-WINDOWS.md`.
