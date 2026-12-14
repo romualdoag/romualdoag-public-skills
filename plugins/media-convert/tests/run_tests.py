@@ -2762,8 +2762,13 @@ def hwaccel_tests():
               "hwaccel win-setup: tool downloads happen only without -VerifyOnly (explicit consent)")
 
     # ---------- e2e: forced hardware failure falls back to CPU (mock GPU, real gates) ----------
+    # #197: the forced backend + failure go through the environment, not HOOKS:
+    # HOOKS seams are in-process only and never reach the subprocess apply.py
+    # run, so the child silently resolved auto on its own (on macOS to a
+    # working videotoolbox: HW success with no warning, 4 red checks).
     tmp = tempfile.mkdtemp(prefix="mconv-hw-")
-    real_hw_hook, real_build_hook = ap.HOOKS.get("hwaccel"), ap.HOOKS.get("build_cmd")
+    old_force, old_fail = (os.environ.get("MEDIA_CONVERT_APPLY_FORCE_HW"),
+                           os.environ.get("MEDIA_CONVERT_APPLY_FAIL_HW"))
     try:
         lib = os.path.join(tmp, "lib")
         clip = os.path.join(lib, "hwclip.mov")
@@ -2778,22 +2783,17 @@ def hwaccel_tests():
         check(plan["items"][0]["class"] == "reencode", "hwaccel fixture is a reencode: %s" % plan["items"][0]["class"])
         plan0 = scan([lib], os.path.join(tmp, "plan0"))
         check(plan0["settings"].get("hwaccel") == "off", "hwaccel default stays CPU (off)")
-        ap.HOOKS["hwaccel"] = "nvenc"  # force the hardware attempt on any box (mock GPU path)
-
-        def fail_hw_once(cmd):
-            if any("nvenc" in str(x) for x in cmd) and not fail_hw_once.hit:
-                fail_hw_once.hit = True
-                return ["false"]  # `false` exits 1 with any args: the HW encode "fails"
-            return cmd
-        fail_hw_once.hit = False
-        ap.HOOKS["build_cmd"] = fail_hw_once
+        # Force the hardware attempt (nvenc) and fail it on any box: the retry
+        # must land on explicit CPU with a journaled hwaccel_fallback warning.
+        os.environ["MEDIA_CONVERT_APPLY_FORCE_HW"] = "nvenc"
+        os.environ["MEDIA_CONVERT_APPLY_FAIL_HW"] = "nvenc"
         r = run_apply(pd, "--apply")
         j = [x for x in journal(pd) if x.get("status") == "done"]
         check(r.returncode == 0 and len(j) == 1, "hwaccel forced HW failure still converts via CPU fallback: rc=%s done=%d %s" %
               (r.returncode, len(j), r.stdout[-300:] + r.stderr[-300:]))
         if j:
-            check(any(w.startswith("hwaccel_fallback") for w in j[0].get("warnings", [])),
-                  "hwaccel fallback is journaled as a warning: %s" % (j[0].get("warnings"),))
+            check(any(w.startswith("hwaccel_fallback: nvenc") for w in j[0].get("warnings", [])),
+                  "hwaccel forced-nvenc failure falls back with a warning naming it: %s" % (j[0].get("warnings"),))
             check(j[0].get("encoder") == "libx264" and j[0].get("hwaccel") == "off",
                   "hwaccel journal records the CPU encoder actually used: %s/%s" %
                   (j[0].get("encoder"), j[0].get("hwaccel")))
@@ -2806,7 +2806,14 @@ def hwaccel_tests():
               "hwaccel quality.csv gains the encoder column with the CPU value")
         check(os.path.isfile(os.path.join(lib, "hwclip.mp4")), "hwaccel fallback output committed in place")
     finally:
-        ap.HOOKS["hwaccel"], ap.HOOKS["build_cmd"] = real_hw_hook, real_build_hook
+        if old_force is None:
+            os.environ.pop("MEDIA_CONVERT_APPLY_FORCE_HW", None)
+        else:
+            os.environ["MEDIA_CONVERT_APPLY_FORCE_HW"] = old_force
+        if old_fail is None:
+            os.environ.pop("MEDIA_CONVERT_APPLY_FAIL_HW", None)
+        else:
+            os.environ["MEDIA_CONVERT_APPLY_FAIL_HW"] = old_fail
         shutil.rmtree(tmp, ignore_errors=True)
 
 

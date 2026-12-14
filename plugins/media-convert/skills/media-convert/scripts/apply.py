@@ -61,6 +61,17 @@ QT_FAMILY = {"MP4", "MOV", "M4V", "3GP", "3G2"}
 # run raises KeyboardInterrupt after N journaled items, simulating a Ctrl+C
 # mid-run (the fail-before resume test).
 APPLY_FAIL_AFTER_ENV = "MEDIA_CONVERT_APPLY_FAIL_AFTER"
+# Test-only seams for the hardware path (#197): HOOKS entries never reach a
+# subprocess apply.py run (run_apply spawns `python -I apply.py`, so in-process
+# seams are invisible to the child and the child silently resolved auto on its
+# own -- on macOS to a working videotoolbox). MEDIA_CONVERT_APPLY_FORCE_HW
+# forces hw_backend_for() to a backend (cross-process mock-GPU path);
+# MEDIA_CONVERT_APPLY_FAIL_HW=<substring> fails a hardware attempt whose
+# command contains the substring (rc=1, no encode run), so the CPU fallback is
+# exercised deterministically on any box (and on Windows, where no `false`
+# binary exists for the old in-process trick).
+APPLY_FORCE_HW_ENV = "MEDIA_CONVERT_APPLY_FORCE_HW"
+APPLY_FAIL_HW_ENV = "MEDIA_CONVERT_APPLY_FAIL_HW"
 
 
 def apply_fail_after():
@@ -72,6 +83,8 @@ def apply_fail_after():
 # the temp file to prove the gates block it; apple_playable(tmp_path) replaces the AVFoundation call.
 # build_cmd(cmd) -> cmd lets a test degrade the encode (e.g. CRF 51); libvmaf (True/False) forces VMAF detection.
 # hwaccel (None/bypass, "off"/CPU, or a backend name) forces the hardware choice in-process (mock GPU path).
+# Subprocess runs (the real CLI, run_apply) cannot see HOOKS: force those via MEDIA_CONVERT_APPLY_FORCE_HW /
+# MEDIA_CONVERT_APPLY_FAIL_HW instead (#197).
 HOOKS = {"after_restore": None, "apple_playable": None, "build_cmd": None, "libvmaf": None,
          "hwaccel": None}
 _UNSET = object()  # "hooks not passed" (use HOOKS) vs None (no seams, pool worker)
@@ -874,6 +887,12 @@ def hw_backend_for(ctx, item, st, probe):
     if item["class"] != "reencode":
         return None, None  # remux is -c:v copy: nothing to accelerate
     seam = hooks.get("hwaccel")
+    if seam is None:
+        # Cross-process mock-GPU path (#197): HOOKS never reach a subprocess
+        # apply.py run, so the e2e forces the backend through the environment.
+        forced = os.environ.get(APPLY_FORCE_HW_ENV)
+        if forced in hw.BACKENDS:
+            return forced, "forced by test env %s=%s" % (APPLY_FORCE_HW_ENV, forced)
     if seam is not None:
         return (None, None) if seam in (None, "off") else (seam, "forced by test seam")
     v = cl.main_video(probe)
@@ -908,6 +927,9 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
         duration_s = None
     # C-GPU (#181): hardware attempt first, CPU fallback. The gates below are
     # unchanged: a fallback output is verified exactly like a CPU one.
+    # #197 contract: the retry after a hardware failure is always explicit CPU
+    # (None) -- never a re-resolve of auto, which on macOS would land on a
+    # working videotoolbox and escape the fallback without a warning.
     hw_b, hw_skip = hw_backend_for(ctx, item, st, sp)
     attempts = ([hw_b, None] if hw_b else [None])
     warnings = []
@@ -923,8 +945,16 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
             continue  # attempts always ends with None (CPU)
         if build_hook:
             cmd = build_hook(cmd)
-        rc, err = run_encode_with_progress(cmd + ["-progress", prog_path], prog_path, item["id"],
-                                           duration_s, enabled=prog_on)
+        fail_sub = os.environ.get(APPLY_FAIL_HW_ENV)
+        if backend is not None and fail_sub and any(fail_sub in str(x) for x in cmd):
+            # Cross-process forced hardware failure (#197): skip the real
+            # encode so the CPU fallback is exercised deterministically on any
+            # box. The journaled hwaccel_fallback warning + CPU retry below are
+            # the production path, unchanged.
+            rc, err = 1, "ffmpeg failed (forced by test env %s=%r)" % (APPLY_FAIL_HW_ENV, fail_sub)
+        else:
+            rc, err = run_encode_with_progress(cmd + ["-progress", prog_path], prog_path, item["id"],
+                                               duration_s, enabled=prog_on)
         with open(os.path.join(ctx["logs"], item["id"] + ".ffmpeg.log"),
                   "a" if attempt_n else "w", encoding="utf-8") as fh:
             if attempt_n:
