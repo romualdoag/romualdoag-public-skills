@@ -38,7 +38,11 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   (CUDA = NVIDIA, DirectML = Windows, CoreML = macOS; `auto` tenta GPU e cai para CPU).
   Backend ausente avisa e usa CPU. Instalar o extra exige consentimento: Linux+NVIDIA =
   `pip install onnxruntime-gpu==PIN` no venv da skill (mesmo PIN do onnxruntime + driver NVIDIA);
-  Windows = `win-setup.ps1 -Gpu DirectML|CUDA`; macOS = sem pacote extra (CoreML já vem no
+  Windows = `win-setup.ps1 -Gpu DirectML|CUDA` (`-Gpu` É o consentimento; para CUDA o
+  setup provisiona o runtime sozinho, nesta ordem — S-GPU #200: pip `nvidia-cublas` +
+  `nvidia-cudnn-cu13` com as DLLs no PATH do usuário, sem login/admin; depois `winget
+  install -e --id Nvidia.CUDA`; depois os links manuais CUDA 13 + cuDNN 9 + MSVC;
+  `-VerifyOnly` só reporta); macOS = sem pacote extra (CoreML já vem no
   onnxruntime). `check_prereqs.sh --json` mostra as linhas `gpu-*`; CI roda só CPU + `--mock`.
 - Revisão em escala: `scripts/review_app.py` serve o `review.csv` no navegador local
   (só 127.0.0.1) para rotular Sensível/Não sensível em lote. No Windows nativo

@@ -99,7 +99,17 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    (PIN = onnxruntime pin for your Python - 3.9: 1.19.2, 3.10: 1.23.2,
    3.11-3.14: 1.32.0 - plus the NVIDIA driver/CUDA runtime);
    Windows: `win-setup.ps1 -Gpu DirectML` (any DirectX 12 GPU) or
-   `-Gpu CUDA` (NVIDIA) - passing `-Gpu` IS the consent;
+   `-Gpu CUDA` (NVIDIA) - passing `-Gpu` IS the consent. For CUDA the setup
+   provisions the runtime on its own, in order (S-GPU #200, `-VerifyOnly`
+   only reports): (1) the pip CUDA runtime matching onnxruntime-gpu
+   1.32/CUDA 13 (`nvidia-cublas` + `nvidia-cudnn-cu13`, no login/admin) with
+   the nvidia DLL dirs persisted to the user PATH, then (2) the CUDA
+   toolkit via `winget install -e --id Nvidia.CUDA` (missing winget is
+   reported with the fix), then (3) the manual CUDA 13 + cuDNN 9 + MSVC
+   links; the gate is the DLLs actually loading (`cublasLt64_13.dll` /
+   `cudnn64_9.dll` on PATH - the script diagnoses disk-vs-PATH when the EP
+   stays missing with Error 126), and the run still fails clearly when no
+   interpreter exposes `CUDAExecutionProvider`;
    macOS: no extra package (CoreML ships in the onnxruntime wheel).
    `check_prereqs.sh --json` reports the `gpu-*` rows and the EPs the scan
    interpreter sees; `fetch_models.py --list` shows them too. The provider is
