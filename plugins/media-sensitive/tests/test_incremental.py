@@ -60,7 +60,9 @@ def norm(plan):
 
 
 def main():
-    tmp = tempfile.mkdtemp(prefix="sensitive-incr-")
+    # realpath: mkdtemp may sit under a symlink (/var on macOS) or an 8.3
+    # short name (Windows temp); the scans normalize roots the same way.
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="sensitive-incr-"))
     lib = os.path.join(tmp, "lib")
     cache = os.path.join(tmp, "cache.sqlite3")
     img(os.path.join(lib, "a.jpg"))

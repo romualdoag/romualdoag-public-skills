@@ -54,7 +54,9 @@ def journal(out):
 
 
 def main():
-    tmp = tempfile.mkdtemp(prefix="repair-incr-")
+    # realpath: mkdtemp may sit under a symlink (/var on macOS) or an 8.3
+    # short name (Windows temp); the scans normalize roots the same way.
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="repair-incr-"))
     lib = os.path.join(tmp, "lib")
     cache = os.path.join(tmp, "cache.sqlite3")
     png(os.path.join(lib, "a.png"))
