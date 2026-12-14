@@ -269,6 +269,10 @@ def _fix_stdio():
 
 def main():
     _fix_stdio()
+    known = {"--json", "--full", "--fast", "--apple"}
+    for a in sys.argv[1:]:
+        if a.startswith("--") and a not in known:
+            sys.exit(f"unknown option: {a}\n{__doc__}")
     args = [a for a in sys.argv[1:] if not a.startswith("--")]
     flags = {a for a in sys.argv[1:] if a.startswith("--")}
     if len(args) != 1:

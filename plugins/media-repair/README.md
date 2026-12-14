@@ -57,8 +57,10 @@ skill instrui o agente a mostrar o comando e pedir sua autorização.
 | Ferramenta | Nível | macOS |
 |---|---|---|
 | python3, ffmpeg/ffprobe | obrigatório | `brew install python ffmpeg` |
+| libx264 (encoder H.264 do ffmpeg) | obrigatório | `brew install ffmpeg` |
 | exiftool | recomendado | `brew install exiftool` |
 | mediainfo, jpeginfo, pngcheck | opcional | `brew install media-info jpeginfo pngcheck` |
+| heic-decode (capacidade do ffmpeg) | opcional | `brew install ffmpeg` |
 | untrunc | opcional (MP4 sem índice) | compilar do código-fonte - ver [prerequisites.md](skills/media-repair/references/prerequisites.md) |
 | photorec/testdisk, ddrescue | opcional (cartões/discos) | `brew install testdisk ddrescue` |
 | swift | opcional (`--apple`) | `xcode-select --install` |
@@ -113,7 +115,9 @@ aplica o reparo do playbook, esperando `OK` no final. Também testa as travas
 da substituição (hash errado, correção não verificada, simulação, backup,
 `--no-backup`, arquivos temporários). Também cobre o lote (`scan.py`: resumo,
 retomada após kill/Ctrl+C, troca de flags, cache compartilhado, pulos de
-placeholder/`min-age`), a paridade do `--fast`, a normalização de endereços do
+placeholder/`min-age`), a paridade do `--fast`, a rejeição de opções
+desconhecidas (`diagnose.py`, `check_prereqs.sh`), a triagem de áudios
+(`mp3`/`wav`/`flac`/`m4a`/`ogg`) no lote, a normalização de endereços do
 journal, as travas da Photos library e o console Windows nativo.
 `UNTRUNC=/caminho/untrunc` habilita o caso de gravação interrompida. Nenhuma mídia pessoal
 é usada nem versionada (`.gitignore` bloqueia arquivos de mídia).

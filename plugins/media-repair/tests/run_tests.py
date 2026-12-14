@@ -197,6 +197,7 @@ CASES = [
 
 
 SCAN = os.path.join(os.path.dirname(DIAG), "scan.py")
+DOCTOR = os.path.join(os.path.dirname(DIAG), "check_prereqs.sh")
 
 
 def diagnose_fast(path):
@@ -633,6 +634,72 @@ def test_scan_skips(w):
     return [(n, ok) for n, ok, *_ in results]
 
 
+def test_argv_rejects_unknown(w):
+    """diagnose.py and check_prereqs.sh reject unknown flags (DOC-AUDIT #186).
+
+    Fails on the pre-fix code: diagnose.py silently ignored `--bogus`
+    (a `--ful` typo passed with exit 0), like scan.py did before its own
+    fix, and the doctor ignored any unknown option (exit 0)."""
+    results = []
+    try:
+        src = fx_ok(w)
+        for flag in ("--bogus", "--ful"):
+            p = subprocess.run([sys.executable, "-I", DIAG, src, flag],
+                               capture_output=True, text=True)
+            results.append((f"diagnose: {flag} is rejected",
+                            p.returncode != 0 and "unknown option" in (p.stdout + p.stderr)))
+        p = subprocess.run([sys.executable, "-I", DIAG, src, "--json"],
+                           capture_output=True, text=True)
+        results.append(("diagnose: known flags still accepted",
+                        p.returncode == 0 and json.loads(p.stdout)["verdict"] == "OK"))
+        p = subprocess.run(["bash", DOCTOR, "--bogus"],
+                           capture_output=True, text=True)
+        results.append(("doctor: unknown option exits non-zero",
+                        p.returncode != 0 and "unknown option" in (p.stdout + p.stderr)))
+        p = subprocess.run(["bash", DOCTOR, "--json"],
+                           capture_output=True, text=True)
+        results.append(("doctor: --json still works",
+                        p.returncode in (0, 1) and p.stdout.strip().startswith("{")))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"argv: rejects unknown ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
+def test_scan_includes_audio(w):
+    """scan.py triages audio files instead of dropping them silently (DOC-AUDIT #186).
+
+    Fails on the pre-fix code: an mp3/m4a next to a video never reached
+    diagnose.py (no journal line, no SKIPPED line, no trace at all)."""
+    results = []
+    try:
+        src = os.path.join(w, "scanlib-audio")
+        os.makedirs(src, exist_ok=True)
+        song = os.path.join(src, "song.mp3")
+        sh(FF + ["-f", "lavfi", "-i", "sine=frequency=440:duration=1",
+                 "-c:a", "libmp3lame", song])
+        memo = os.path.join(src, "memo.m4a")
+        sh(FF + ["-f", "lavfi", "-i", "sine=frequency=880:duration=1",
+                 "-c:a", "aac", memo])
+        for p in (song, memo):
+            backdate(p)
+        out = os.path.join(w, "scanout-audio")
+        r = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0", "--no-cache")
+        results.append(("scan: audio run exits 0", r.returncode == 0))
+        if r.returncode != 0:
+            return results
+        recs = scan_records(out)
+        for p in (song, memo):
+            rec = recs.get(os.path.abspath(p), {})
+            results.append((f"scan: {os.path.basename(p)} has a journal line",
+                            bool(rec) and rec.get("verdict") not in (None, "SKIPPED")))
+        st = scan_stats(out)
+        results.append(("scan: audio files counted in total",
+                        st.get("total") == 2 and st.get("diagnosed") == 2))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"scan: audio ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
 def test_replace_from_jsonl(w):
     """replace_original.py --from-jsonl: a fresh OK line replaces; a stale sha is refused."""
     import hashlib
@@ -809,6 +876,12 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_skips(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_argv_rejects_unknown(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_scan_includes_audio(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_replace_from_jsonl(w):

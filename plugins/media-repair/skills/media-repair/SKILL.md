@@ -2,7 +2,7 @@
 name: media-repair
 description: Diagnose and repair media files that look corrupted or will not open - videos (MP4/MOV/MKV/AVI), photos (JPEG/PNG/HEIC/RAW) and audio (WAV/MP3/M4A/FLAC). Use when a user says a video/photo/song "is corrupted", "won't play", "won't open", "shows black/green/grey", "has no sound", "stopped recording", "came broken from the SD card/phone/WhatsApp/iCloud", or asks to recover deleted photos/videos from a card or disk. Works locally with ffmpeg/ffprobe, untrunc, exiftool, PhotoRec and ddrescue; never uploads files and only replaces the original when the user asks (verified, with backup).
 license: MIT
-compatibility: Any agent that can run shell commands. Requires python3 and ffmpeg/ffprobe; optional exiftool, untrunc, PhotoRec/TestDisk, ddrescue, jpeginfo, pngcheck (scripts/check_prereqs.sh checks them). --apple check needs macOS + swift.
+compatibility: Any agent that can run shell commands. Requires python3 and ffmpeg/ffprobe (with libx264); optional exiftool (recommended), mediainfo, untrunc, PhotoRec/TestDisk, ddrescue, jpeginfo, pngcheck, heic-decode capability (scripts/check_prereqs.sh checks them). --apple check needs macOS + swift.
 metadata:
   author: romualdoag
   version: "0.1.0"
@@ -48,8 +48,10 @@ and only after a yes run `bash scripts/check_prereqs.sh --install --yes` (add `-
 If `install_blocked` is set (Homebrew or Packman missing) show `manual_steps` to the user: the
 script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's ffmpeg-free lacks
 libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
-`ffmpeg` (with `libx264`), `ffprobe` and `python3` are required; everything else is optional and
-only needed by specific playbooks. Full table with what/why/check/install:
+`ffmpeg` (with `libx264`), `ffprobe` and `python3` are required; `exiftool` is
+recommended and everything else is optional and
+only needed by specific playbooks (including the `heic-decode` capability for
+iPhone photos). Full table with what/why/check/install:
 [references/prerequisites.md](references/prerequisites.md). If something is
 missing, show the user the printed `install:` line and ask before running it.
 
@@ -94,8 +96,8 @@ that does not match the content, index pointing past end-of-file.
 ```bash
 python3 -I scripts/scan.py WORK/... --out plans/01-repair [--full | --fast] [--apple] [--jobs N] [--min-age MINUTES] [--cache FILE | --no-cache]
 ```
-Runs `diagnose.py` on every image/video file (`MEDIA_EXT` in `scripts/medialib.py`;
-audio-only files are diagnosed directly with `diagnose.py`) and writes `diagnose.jsonl` (one line
+Runs `diagnose.py` on every image/video file (`MEDIA_EXT` in `scripts/medialib.py`)
+plus audio files (`mp3`/`wav`/`flac`/`m4a`/`ogg`, triaged by `diagnose.py`) and writes `diagnose.jsonl` (one line
 per file: path, size, mtime, verdict, findings - plus sha256/mode for diagnosed files) plus `summary.txt`,
 `stats.json` and `repair-list.csv` (non-OK, non-skipped files, local only: it contains
 file names). Re-running is cheap and safe:
