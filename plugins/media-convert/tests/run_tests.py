@@ -2622,6 +2622,198 @@ def cpar_tests():
             shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
 
 
+def hwaccel_tests():
+    """C-GPU (#181): --hwaccel opt-in (detect, map, fallback), prereq rows, win-setup.
+
+    CPU is always the default; every hardware path is mocked except one
+    forced-fallback apply (HOOKS seam), so CI stays CPU-only with zero GPU.
+    """
+    import argparse
+    import apply as ap
+    import hwaccel as hw
+    import convlib as cl
+
+    # ---------- pure: detection / resolve / mapping (mocked ffmpeg) ----------
+    class _FakeProc:
+        def __init__(self, out, rc=0):
+            self.stdout = out
+            self.returncode = rc
+
+    accels_txt = "Hardware acceleration methods:\nvdpau\ncuda\nqsv\nvaapi\n"
+    enc_txt = ("Encoders:\n"
+               " V..... libx264                  libx264 H.264 encoder\n"
+               " V....D h264_nvenc               NVIDIA NVENC H.264 encoder\n"
+               " V..... h264_qsv                Intel Quick Sync H.264 encoder\n"
+               " V....D h264_vaapi               H.264/AVC (VAAPI)\n"
+               " V..... libx265                  libx265 HEVC encoder\n"
+               " V....D hevc_nvenc               NVIDIA NVENC hevc encoder\n")
+
+    real_run, real_dri = hw._run, hw._has_dri
+    hw._run = lambda cmd: _FakeProc(accels_txt if cmd[-1] == "-hwaccels" else enc_txt)
+    hw._has_dri = lambda: False
+    try:
+        av = hw.available("ffmpeg", "compat")
+        check(av.get("nvenc") is True and av.get("qsv") is True, "hwaccel detect: nvenc+qsv available: %s" % (av,))
+        check(av.get("vaapi") is False, "hwaccel detect: vaapi needs /dev/dri: %s" % (av,))
+        check(av.get("amf") is False and av.get("videotoolbox") is False, "hwaccel detect: absent encoders are False: %s" % (av,))
+        check(hw.resolve("off", "ffmpeg") is None and hw.resolve("bogus", "ffmpeg") is None,
+              "hwaccel resolve: off/bogus -> CPU")
+        check(hw.resolve("auto", "ffmpeg", "compat") == "nvenc", "hwaccel resolve: auto prefers nvenc")
+        check(hw.resolve("auto", "ffmpeg", "hevc") == "nvenc", "hwaccel resolve: auto hevc -> nvenc")
+        check(hw.resolve("qsv", "ffmpeg") == "qsv" and hw.resolve("vaapi", "ffmpeg") is None,
+              "hwaccel resolve: explicit available -> backend, unavailable -> CPU")
+        check(hw.resolve(None, "ffmpeg") is None, "hwaccel resolve: None -> CPU")
+        check(hw.encoder_name("nvenc", "compat") == "h264_nvenc" and hw.encoder_name("amf", "hevc") == "hevc_amf"
+              and hw.encoder_name("videotoolbox", "compat") == "h264_videotoolbox",
+              "hwaccel encoder names per profile")
+        nq = hw.quality_args("nvenc", 18)
+        check("-cq" in nq and "18" in nq, "hwaccel nvenc maps the CRF number: %s" % (nq,))
+        check("-rc" in hw.quality_args("amf", 18) and "-global_quality" in hw.quality_args("qsv", 18)
+              and "-qp" in hw.quality_args("vaapi", 18) and "-q:v" in hw.quality_args("videotoolbox", 18),
+              "hwaccel quality args per backend are CRF-derived (PROVISIONAL)")
+        try:
+            hw.quality_args("bogus", 18)
+            check(False, "hwaccel quality_args must reject an unknown backend")
+        except ValueError:
+            pass
+        check(hw.filter_tail("vaapi") != "" and hw.filter_tail("nvenc") == "", "hwaccel vaapi needs hwupload, others do not")
+        check(hw.device_args("nvenc") == [] and hw.device_args("bogus") == [], "hwaccel device args: only vaapi needs setup")
+    finally:
+        hw._run, hw._has_dri = real_run, real_dri
+
+    # ---------- pure: build_cmd / encoder_for / hw_backend_for ----------
+    probe = {"streams": [{"codec_type": "video", "codec_name": "mpeg4", "profile": "Simple Profile",
+                          "pix_fmt": "yuv420p", "width": 640, "height": 360, "avg_frame_rate": "30/1",
+                          "r_frame_rate": "30/1", "codec_tag_string": "mp4v", "field_order": "progressive",
+                          "color_range": "tv", "disposition": {}},
+                         {"codec_type": "audio", "codec_name": "aac", "channels": 2}],
+             "format": {"duration": "2.0"}}
+    st = dict(cl.DEFAULT_SETTINGS)
+    item = {"class": "reencode", "profile": "compat", "video": {}}
+    check(ap.encoder_for(item, st, probe) == "libx264", "hwaccel encoder_for: CPU compat -> libx264")
+    check(ap.encoder_for({"class": "reencode", "profile": "hevc", "video": {}}, st, probe) == "libx265",
+          "hwaccel encoder_for: CPU hevc -> libx265")
+    check(ap.encoder_for({"class": "remux"}, st, probe) == "copy", "hwaccel encoder_for: remux -> copy")
+    check(ap.encoder_for(item, st, probe, "nvenc") == "h264_nvenc", "hwaccel encoder_for: nvenc -> h264_nvenc")
+    cpu_cmd = ap.build_cmd("ffmpeg", "src.mov", "tmp.mp4", item, st, probe)
+    check("-c:v" in cpu_cmd and "libx264" in cpu_cmd and "h264_nvenc" not in cpu_cmd,
+          "hwaccel build_cmd default is unchanged CPU (libx264)")
+    hw_cmd = ap.build_cmd("ffmpeg", "src.mov", "tmp.mp4", item, st, probe, hwaccel="nvenc")
+    check("h264_nvenc" in hw_cmd and "-cq" in hw_cmd and "libx264" not in hw_cmd
+          and "-x264-params" not in " ".join(hw_cmd) and "-movflags" in hw_cmd and tmp_end(hw_cmd),
+          "hwaccel build_cmd nvenc swaps only the encoder: %s" % (" ".join(hw_cmd[-14:]),))
+    real_dev = hw._vaapi_device
+    hw._vaapi_device = lambda: None
+    try:
+        check(ap.build_cmd("ffmpeg", "src.mov", "tmp.mp4", item, st, probe, hwaccel="vaapi") is None,
+              "hwaccel build_cmd vaapi without a device -> None (caller falls back to CPU)")
+    finally:
+        hw._vaapi_device = real_dev
+
+    real_resolve = hw.resolve
+    hw.resolve = lambda want, ff, prof="compat": "nvenc" if want in ("auto", "nvenc") else None
+    try:
+        ctx0 = {"settings": st, "ffmpeg": "ffmpeg", "args": argparse.Namespace(hwaccel=None)}
+        check(ap.hw_backend_for(ctx0, {"class": "remux"}, st, probe) == (None, None),
+              "hwaccel remux never takes the hardware path")
+        check(ap.hw_backend_for(ctx0, item, st, probe) == (None, None),
+              "hwaccel default (off) is CPU with no journal note")
+        b, why = ap.hw_backend_for({"settings": st, "ffmpeg": "ffmpeg", "args": argparse.Namespace(hwaccel="vaapi")},
+                                   item, st, probe)
+        check(b is None and why and "unavailable" in why, "hwaccel unavailable backend -> CPU with a note: %r" % (why,))
+        b, why = ap.hw_backend_for({"settings": st, "ffmpeg": "ffmpeg", "args": argparse.Namespace(hwaccel="auto")},
+                                   item, st, probe)
+        check(b == "nvenc" and why is None, "hwaccel auto resolves per item profile: %r" % (b,))
+        il_probe = {"streams": [dict(probe["streams"][0], field_order="tt")]}
+        b, why = ap.hw_backend_for(ctx0, item, dict(st, deinterlace="keep", hwaccel="auto"), il_probe)
+        check(b is None and why and "interlaced" in why, "hwaccel interlaced-kept stays CPU: %r" % (why,))
+        real_hook = ap.HOOKS.get("hwaccel")
+        ap.HOOKS["hwaccel"] = "qsv"
+        try:
+            check(ap.hw_backend_for(ctx0, item, st, probe)[0] == "qsv", "hwaccel HOOKS seam forces the backend (mock GPU path)")
+        finally:
+            ap.HOOKS["hwaccel"] = real_hook
+    finally:
+        hw.resolve = real_resolve
+
+    # ---------- requirements.tsv: five optional hw rows, doctor-compatible ----------
+    req = os.path.join(SCRIPTS, "requirements.tsv")
+    rows = [ln.split("\t") for ln in open(req, encoding="utf-8").read().splitlines()[1:] if ln.strip()]
+    hw_rows = [r for r in rows if r[0].startswith("hw-")]
+    check(sorted(r[0] for r in hw_rows) == ["hw-amf", "hw-nvenc", "hw-qsv", "hw-vaapi", "hw-videotoolbox"],
+          "hwaccel requirements.tsv has one row per backend: %s" % sorted(r[0] for r in hw_rows))
+    for r in hw_rows:
+        check(len(r) == 13 and r[1] == "optional" and r[2].startswith("command -v ") and r[11].startswith("http")
+              and ("fallback" in r[3].lower() or "fallback" in r[12].lower() or "CPU" in r[12]),
+              "hwaccel row %s: optional, check starts with `command -v`, url + fallback note" % r[0])
+
+    # ---------- win-setup.ps1: -Hwaccel reports, -VerifyOnly downloads nothing ----------
+    ps1 = os.path.join(SCRIPTS, "win-setup.ps1")
+    check(os.path.isfile(ps1), "hwaccel win-setup.ps1 exists for media-convert")
+    if os.path.isfile(ps1):
+        src = open(ps1, encoding="utf-8-sig").read()
+        check("[switch]$Hwaccel" in src and "[switch]$VerifyOnly" in src, "hwaccel win-setup: -Hwaccel and -VerifyOnly switches")
+        tail = src.split("# --- 5.", 1)
+        check(len(tail) == 2 and "Get-Portable" not in tail[1] and "Invoke-CurlDownload" not in tail[1],
+              "hwaccel win-setup: the -Hwaccel section reports only (never downloads a driver)")
+        check("nvidia-smi" in src and "h264_nvenc" in src and "h264_amf" in src and "h264_qsv" in src,
+              "hwaccel win-setup: covers nvenc/amf/qsv encoders + GPU check")
+        check("Get-Portable $ExiftoolUrls" in src and "if (-not $VerifyOnly" in src,
+              "hwaccel win-setup: tool downloads happen only without -VerifyOnly (explicit consent)")
+
+    # ---------- e2e: forced hardware failure falls back to CPU (mock GPU, real gates) ----------
+    tmp = tempfile.mkdtemp(prefix="mconv-hw-")
+    real_hw_hook, real_build_hook = ap.HOOKS.get("hwaccel"), ap.HOOKS.get("build_cmd")
+    try:
+        lib = os.path.join(tmp, "lib")
+        clip = os.path.join(lib, "hwclip.mov")
+        make(clip, ["-c:v", "mpeg4"], w=160, h=90, r=10, d=1)
+        tag_keys(clip)
+        old(clip)
+        pd = os.path.join(tmp, "plan")
+        plan = scan([lib], pd, "--hwaccel", "auto")
+        check(plan["settings"].get("hwaccel") == "auto", "hwaccel scan records the requested backend in plan settings")
+        check(set(plan["tool_versions"].get("hwaccel", {})) == set(hw.BACKENDS),
+              "hwaccel scan records per-backend detection in tool_versions")
+        check(plan["items"][0]["class"] == "reencode", "hwaccel fixture is a reencode: %s" % plan["items"][0]["class"])
+        plan0 = scan([lib], os.path.join(tmp, "plan0"))
+        check(plan0["settings"].get("hwaccel") == "off", "hwaccel default stays CPU (off)")
+        ap.HOOKS["hwaccel"] = "nvenc"  # force the hardware attempt on any box (mock GPU path)
+
+        def fail_hw_once(cmd):
+            if any("nvenc" in str(x) for x in cmd) and not fail_hw_once.hit:
+                fail_hw_once.hit = True
+                return ["false"]  # `false` exits 1 with any args: the HW encode "fails"
+            return cmd
+        fail_hw_once.hit = False
+        ap.HOOKS["build_cmd"] = fail_hw_once
+        r = run_apply(pd, "--apply")
+        j = [x for x in journal(pd) if x.get("status") == "done"]
+        check(r.returncode == 0 and len(j) == 1, "hwaccel forced HW failure still converts via CPU fallback: rc=%s done=%d %s" %
+              (r.returncode, len(j), r.stdout[-300:] + r.stderr[-300:]))
+        if j:
+            check(any(w.startswith("hwaccel_fallback") for w in j[0].get("warnings", [])),
+                  "hwaccel fallback is journaled as a warning: %s" % (j[0].get("warnings"),))
+            check(j[0].get("encoder") == "libx264" and j[0].get("hwaccel") == "off",
+                  "hwaccel journal records the CPU encoder actually used: %s/%s" %
+                  (j[0].get("encoder"), j[0].get("hwaccel")))
+            check(j[0].get("metrics", {}).get("encoder") == "libx264", "hwaccel metrics carry the encoder")
+            check(j[0].get("verdicts", {}).get("quality") == "ok", "hwaccel fallback output passes quality: %s" %
+                  (j[0].get("verdicts"),))
+        qcsv = os.path.join(pd, "quality.csv")
+        check(os.path.isfile(qcsv) and "encoder" in open(qcsv, encoding="utf-8").readline()
+              and "libx264" in open(qcsv, encoding="utf-8").read(),
+              "hwaccel quality.csv gains the encoder column with the CPU value")
+        check(os.path.isfile(os.path.join(lib, "hwclip.mp4")), "hwaccel fallback output committed in place")
+    finally:
+        ap.HOOKS["hwaccel"], ap.HOOKS["build_cmd"] = real_hw_hook, real_build_hook
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def tmp_end(cmd):
+    return cmd[-4:] == ["-movflags", "+faststart+use_metadata_tags", "-f", "mp4"] or cmd[-1].endswith(".mp4")
+
+
 if __name__ == "__main__":
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -2636,6 +2828,7 @@ if __name__ == "__main__":
         c06_real()
         c04_pure()
         c04_real()
+        hwaccel_tests()
         cprog_tests()
         xresume_tests()
         jobs_tests()

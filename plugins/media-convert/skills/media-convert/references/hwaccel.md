@@ -1,0 +1,72 @@
+# Hardware encoding (issue #181, `--hwaccel`)
+
+Opt-in GPU encoding for `apply.py` re-encodes (remux is `-c:v copy` and never
+touches an encoder). CPU (`libx264`/`libx265`) is the default and the
+automatic fallback: any hardware attempt that fails — missing GPU, missing
+driver, encode error, or an output the gates reject — is retried on CPU and
+the fallback is journaled as a `hwaccel_fallback` warning. The gates
+(structural, metadata parity, Apple, quality) are identical for both paths.
+
+## Backends
+
+| `--hwaccel` value | GPU | ffmpeg encoders (compat / hevc) | What is checked |
+|---|---|---|---|
+| `nvenc` | NVIDIA | `h264_nvenc` / `hevc_nvenc` | encoder + `nvidia-smi -L` (driver with a GPU) |
+| `amf` | AMD | `h264_amf` / `hevc_amf` | encoder (+ a GPU behind it at encode time) |
+| `qsv` | Intel Quick Sync | `h264_qsv` / `hevc_qsv` | encoder (+ a GPU behind it at encode time) |
+| `vaapi` | Linux Mesa/Intel/AMD | `h264_vaapi` / `hevc_vaapi` | encoder + `/dev/dri` |
+| `videotoolbox` | macOS (built-in) | `h264_videotoolbox` / `hevc_videotoolbox` | encoder (no driver exists) |
+| `auto` | — | — | first available above, in this order: nvenc, amf, qsv, vaapi, videotoolbox |
+| `off` (default) | — | `libx264` / `libx265` | always works |
+
+`scan.py --hwaccel ...` records the request in the plan settings and the
+per-backend detection in `tool_versions.hwaccel`. `apply.py --hwaccel ...`
+overrides the plan; without it the plan setting is used. Detection is
+`ffmpeg -hwaccels` + `ffmpeg -encoders` (code: `scripts/hwaccel.py`); no GPU
+is touched to detect.
+
+Rules that stay CPU: remux items (stream copy), and interlaced sources kept
+interlaced (hardware encoders write progressive only — a journaled note, same
+as V6's reasoning). Everything else re-encoded may try hardware first.
+
+## What needs installing (per OS/vendor)
+
+Nothing here is installed by the scripts: `requirements.tsv` rows `hw-*`
+are `optional` (the doctor only reports), and `win-setup.ps1` never installs
+a driver (it only reports with `-Hwaccel`; `-VerifyOnly` downloads nothing
+at all). Install the driver yourself, then re-run the doctor.
+
+| Backend | Linux | macOS | Windows |
+|---|---|---|---|
+| nvenc | NVIDIA driver (`nvidia-smi -L` must list the GPU) + an ffmpeg with nvenc (Debian non-free, RPM Fusion/Packman) | n/a (no NVIDIA; use `videotoolbox`) | NVIDIA driver (GeForce/GameReady or datacenter) + Gyan Full/Essentials ffmpeg (both ship nvenc) |
+| amf | AMD `amdgpu-pro`/Mesa + distro ffmpeg with amf | n/a | AMD Adrenalin + Gyan ffmpeg (ships amf) |
+| qsv | Intel GPU + `intel-media-driver` (or Intel DSA) + distro ffmpeg with qsv | n/a (Intel Macs: qsv exists in some builds, no install) | Intel DSA + Gyan ffmpeg (ships qsv) |
+| vaapi | Intel `intel-media-driver` / AMD `mesa-va-drivers`; `/dev/dri` must exist (headless/server boxes report missing) | n/a | n/a |
+| videotoolbox | n/a | built in; any brew ffmpeg ships it | n/a |
+
+## Quality mapping (PROVISIONAL)
+
+There is no validated CRF correspondence for these encoders, so the mapping
+is a starting point and the quality gate (`quality.py`, policy `warn`) stays
+the arbiter — a hardware encode that measures badly is applied with the same
+WARN a CPU encode would get:
+
+| Backend | Flags for CRF N |
+|---|---|
+| nvenc | `-preset p4 -tune hq -rc vbr -cq N -b:v 0` |
+| amf | `-usage transcoding -quality balanced -rc cqp -qp_i N -qp_p N -qp_b N` |
+| qsv | `-preset medium -global_quality N` |
+| vaapi | `-qp N` (+ `format=nv12,hwupload` tail; needs `-init_hw_device`) |
+| videotoolbox | `-q:v max(1, round(100 - N*1.6))` (0-100 scale, higher is better) |
+
+Hardware trades bits for speed: expect a larger file than the CPU CRF at a
+similar metric. Compare with `quality.csv` (`encoder` column) before
+recommending `--hwaccel` for a library: same source, `--hwaccel off` vs the
+backend, wall time + `out_size` + SSIM/PSNR.
+
+## CI
+
+Runners have no GPU: CI stays CPU-only. The suite (`tests/run_tests.py`,
+`hwaccel_tests`) mocks detection/quality mapping and forces one hardware
+failure through the `HOOKS["hwaccel"]` seam to prove the CPU fallback with
+the real gates — never a real GPU encode.

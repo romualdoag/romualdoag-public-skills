@@ -223,9 +223,17 @@ says so.
   expects ×2.
 - Alternative: keep the stream interlaced with `-flags +ildct+ilme` (x264 MBAFF).
 
-**Hardware encoders** (`h264_videotoolbox`, `hevc_videotoolbox`, NVENC, QSV): not used in
-v1. There is no validated mapping from their quality scale to CRF [research Q2], and the
-user prefers correctness over speed.
+**Hardware encoders** (`h264_nvenc`, `hevc_nvenc`, `h264_amf`, `h264_qsv`, `h264_vaapi`,
+`h264_videotoolbox` and HEVC pairs): opt-in since C-GPU (#181) via scan/apply
+`--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox` (CPU `off` is the default).
+Auto-detection reads `ffmpeg -hwaccels` + `ffmpeg -encoders` (no GPU touched);
+any hardware failure falls back to CPU automatically and is journaled as a
+`hwaccel_fallback` warning — the gates are unchanged. The quality mapping is
+PROVISIONAL (no validated CRF correspondence; see `references/hwaccel.md`),
+so `quality.py` stays the arbiter. Remux and interlaced-kept sources stay CPU.
+Install matrix per OS/vendor (GPU drivers are manual, never auto-installed):
+`references/hwaccel.md`, doctor rows `hw-*` in `requirements.tsv`, and
+`scripts/win-setup.ps1 -Hwaccel` on native Windows.
 
 ### 2.3 Frame rate, resolution, aspect
 

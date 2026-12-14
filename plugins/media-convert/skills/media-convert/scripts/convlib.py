@@ -44,6 +44,9 @@ DEFAULT_SETTINGS = {
         "vmaf_mean": {"warn": 93, "fail": None},
         "vmaf_p1": {"warn": 85, "fail": None},
     },
+    # C-GPU (#181): opt-in hardware encoder (off|auto|nvenc|qsv|vaapi|videotoolbox).
+    # CPU (libx264/libx265) is always the default and the automatic fallback.
+    "hwaccel": "off",
 }
 
 CONTAINER_OK_TYPES = {"MP4", "MOV", "M4V"}

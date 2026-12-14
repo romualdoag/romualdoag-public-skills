@@ -8,6 +8,7 @@ Usage:
         [--output replace|beside] [--backup-dir NAME] [--deinterlace keep|bwdif]
         [--ac3 aac|copy] [--sdr-copy] [--drop-data-streams] [--extract-bitmap-subs]
         [--include-excluded] [--exclude-list FILE] [--drop-hdr10plus] [--allow-lossy-from-master]
+        [--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox]
         [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City] [--progress on|off]
         [--jobs N]
 
@@ -74,6 +75,7 @@ from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convlib as cl  # noqa: E402
+import hwaccel as hw  # noqa: E402
 import medialib as ml  # noqa: E402
 
 # --------------------------------------------------------------------------- stderr progress (C-PROG #127)
@@ -330,6 +332,9 @@ def parse_args(argv):
                     help="skip files listed here (one path per line), e.g. repair-first files from media-repair")
     ap.add_argument("--drop-hdr10plus", action="store_true")
     ap.add_argument("--allow-lossy-from-master", action="store_true")
+    ap.add_argument("--hwaccel", choices=hw.CHOICES, default="off",
+                    help="opt-in hardware encoder (auto-detect via ffmpeg -hwaccels/-encoders); "
+                         "CPU is the default and the automatic fallback when hardware fails")
     ap.add_argument("--ffmpeg")
     ap.add_argument("--ffprobe")
     ap.add_argument("--tz", help="reserved for the converter (apply); recorded in the plan")
@@ -355,6 +360,7 @@ def build_settings(a):
         "drop_hdr10plus": a.drop_hdr10plus, "allow_lossy_from_master": a.allow_lossy_from_master,
         "include_excluded": a.include_excluded, "min_age_s": a.min_age, "tz": a.tz,
         "exclude_list": os.path.abspath(a.exclude_list) if a.exclude_list else None,
+        "hwaccel": a.hwaccel,
     })
     if a.crf is not None:  # --crf N: base CRF of the profile in use; the SD variant stays one lower
         st["crf_h264"] = a.crf
@@ -388,6 +394,7 @@ def tool_versions(ffmpeg, ffprobe):
         "libx265": " libx265 " in enc,
         "libvmaf": " libvmaf " in flt,
         "zscale": " zscale " in flt,
+        "hwaccel": hw.available(ffmpeg),
     }
 
 
@@ -980,8 +987,9 @@ def summary_lines(plan, after_apply=False):
     lines += ["", "by rule: " + ", ".join("%s=%d" % kv for kv in sorted(by_rule.items())), "",
               "to write: %d files, %.2f GiB; re-encode media time: %.1f h" % (
                   len(work), work_bytes / 2 ** 30, re_secs / 3600.0),
-              "settings: profile=%s output=%s deinterlace=%s ac3=%s quality warnings=%s" % (
-                  s["profile"], s["output"], s["deinterlace"], s["ac3"], s["quality_warning_policy"]),
+              "settings: profile=%s output=%s deinterlace=%s ac3=%s quality warnings=%s hwaccel=%s" % (
+                  s["profile"], s["output"], s["deinterlace"], s["ac3"], s["quality_warning_policy"],
+                  s.get("hwaccel", "off")),
               "quality thresholds (PROVISIONAL, audit A03): " + ", ".join(
                   "%s WARN<%s%s" % (k, (s.get("thresholds") or {}).get(k, {}).get("warn"),
                                      ("/floor %s" % (s.get("thresholds") or {}).get(k, {}).get("fail"))

@@ -5,6 +5,7 @@ Usage:
   python3 -I apply.py PLAN_DIR|PLAN_DIR/plan.json [--apply] [--dry-run]
         [--only ID,...] [--limit N] [--backup-dir DIR] [--output replace|beside]
         [--accept-growth] [--quality-sample N] [--ffmpeg PATH] [--ffprobe PATH]
+        [--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox]
         [--progress on|off] [--jobs N]
 
 --jobs N: convert N items in parallel (default 1 = serial). Items run in
@@ -48,6 +49,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import convio as io_  # noqa: E402
 import convlib as cl  # noqa: E402
+import hwaccel as hw  # noqa: E402
 import medialib as ml  # noqa: E402
 import parity as par  # noqa: E402
 import quality as qual  # noqa: E402
@@ -69,7 +71,9 @@ def apply_fail_after():
 # Test seam (tests set these in-process; never set by the CLI). after_restore(tmp_path) may damage
 # the temp file to prove the gates block it; apple_playable(tmp_path) replaces the AVFoundation call.
 # build_cmd(cmd) -> cmd lets a test degrade the encode (e.g. CRF 51); libvmaf (True/False) forces VMAF detection.
-HOOKS = {"after_restore": None, "apple_playable": None, "build_cmd": None, "libvmaf": None}
+# hwaccel (None/bypass, "off"/CPU, or a backend name) forces the hardware choice in-process (mock GPU path).
+HOOKS = {"after_restore": None, "apple_playable": None, "build_cmd": None, "libvmaf": None,
+         "hwaccel": None}
 _UNSET = object()  # "hooks not passed" (use HOOKS) vs None (no seams, pool worker)
 
 
@@ -438,7 +442,36 @@ def video_chain(item, st, v):
     return {"filters": filters, "pix": pix, "full": full, "keep_il": keep_il, "bwdif": bwdif}
 
 
-def build_cmd(ffmpeg, src, tmp, item, st, probe):
+def _crf_for(item, st, v):
+    """The quality number of the profile in use (CRF for CPU, mapped for HW)."""
+    if (item.get("profile") or "compat") == "hevc":
+        return st["crf_hevc"], "hevc"
+    h = int(v.get("height") or 0)
+    return (st["crf_h264_sd"] if h and h <= 576 else st["crf_h264"]), "compat"
+
+
+def encoder_for(item, st, probe, hwaccel=None):
+    """The `-c:v` value build_cmd() will use (pure: for the journal and tests)."""
+    if item["class"] == "remux":
+        return "copy"
+    prof = item.get("profile") or "compat"
+    if hwaccel:
+        enc = hw.encoder_name(hwaccel, prof)
+        if enc:
+            return enc
+    return "libx265" if prof == "hevc" else "libx264"
+
+
+def build_cmd(ffmpeg, src, tmp, item, st, probe, hwaccel=None):
+    """ffmpeg command for one item. hwaccel = backend name (or None = CPU).
+
+    The hardware path swaps only the video encoder (same maps, filters, colour
+    flags, tags and faststart); remux stays `-c:v copy`. libx264-only flags
+    (`-flags +ildct+ilme`, `-x264-params`) and `-x265-params` are CPU-only, so
+    an interlaced-kept source never takes the hardware path (the caller keeps
+    it on CPU). Returns None when the backend has no usable device args
+    (the caller falls back to CPU).
+    """
     v = cl.main_video(probe)
     cmd = [ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-y", "-noautorotate", "-i", src,
            "-map", "0:v:0", "-map", "0:a?"]
@@ -452,6 +485,29 @@ def build_cmd(ffmpeg, src, tmp, item, st, probe):
     filters = []
     if item["class"] == "remux":
         cmd += ["-c:v", "copy", "-tag:v", "hvc1" if codec == "hevc" else "avc1"]
+    elif hwaccel:
+        dev = hw.device_args(hwaccel)
+        if dev is None:
+            return None
+        cmd[1:1] = dev  # device setup must precede -i
+        prof = item.get("profile") or "compat"
+        ch = video_chain(item, st, v)
+        full, pix = ch["full"], ch["pix"]
+        filters = ch["filters"]
+        tail = hw.filter_tail(hwaccel)
+        if tail:
+            filters = filters + [tail]
+        cmd += ["-vf", ",".join(filters)]
+        crf, _prof = _crf_for(item, st, v)
+        cmd += ["-c:v", hw.encoder_name(hwaccel, prof)] + hw.quality_args(hwaccel, crf) + \
+            ["-pix_fmt", pix, "-tag:v", "hvc1" if prof == "hevc" else "avc1"]
+        for k, opt in X_COLOR.items():
+            if v.get(k) and v[k] != "unknown":
+                val = "pc" if (k == "color_range" and v[k] == "jpeg") else v[k]
+                cmd += [opt, val]
+        if full and "-color_range" not in cmd:
+            cmd += ["-color_range", "pc"]
+        cmd += ["-fps_mode", "passthrough"]
     else:
         prof = item.get("profile") or "compat"
         ch = video_chain(item, st, v)
@@ -806,6 +862,33 @@ def hdr_side_data(ffprobe, path):
             if x.get("side_data_type") in ("Mastering display metadata", "Content light level metadata")}
 
 
+def hw_backend_for(ctx, item, st, probe):
+    """Backend for this item, or (None, reason).
+
+    CPU (`None`) when: remux (stream copy, no encoder), interlaced-kept
+    (hardware encoders cannot write interlaced MBAFF), `--hwaccel off`, the
+    requested backend is unavailable on this machine, or the test seam forces it.
+    `reason` is None when the choice needs no journal note.
+    """
+    hooks = _hooks(ctx) or {}
+    if item["class"] != "reencode":
+        return None, None  # remux is -c:v copy: nothing to accelerate
+    seam = hooks.get("hwaccel")
+    if seam is not None:
+        return (None, None) if seam in (None, "off") else (seam, "forced by test seam")
+    v = cl.main_video(probe)
+    if v is not None and cl.is_interlaced(v) and st.get("deinterlace") != "bwdif":
+        return None, "interlaced kept: hardware encoders write progressive only (CPU)"
+    args = ctx.get("args")
+    want = (getattr(args, "hwaccel", None) if args is not None else None) or st.get("hwaccel") or "off"
+    if want == "off":
+        return None, None
+    backend = hw.resolve(want, ctx["ffmpeg"], item.get("profile") or "compat")
+    if backend is None:
+        return None, "hwaccel %s unavailable on this machine (CPU used)" % want
+    return backend, None
+
+
 def run_item(ctx, item, base, src, target, tmp, backup, side=()):
     st, ffmpeg, ffprobe = ctx["settings"], ctx["ffmpeg"], ctx["ffprobe"]
     times = io_.stat_times(src)
@@ -815,13 +898,7 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
     if not sp or cl.main_video(sp) is None:
         return dict(base, status="rejected", failures=["source probe failed"])
     os.makedirs(ctx["logs"], exist_ok=True)
-    cmd = build_cmd(ffmpeg, src, tmp, item, st, sp)
     build_hook = (_hooks(ctx) or {}).get("build_cmd")
-    if build_hook:
-        cmd = build_hook(cmd)
-    # -progress goes AFTER the build_cmd hook: the seam sees the same cmd as before,
-    # and only this call site learns the progress file. -nostdin/atomicity/overwrite
-    # rules are untouched; stderr streams to a file (no pipe, no deadlock).
     prog_on = ctx.get("progress", True)
     prog_path = os.path.join(ctx["logs"], item["id"] + ".ffmpeg.progress")
     duration_s = (item.get("video") or {}).get("duration")
@@ -829,95 +906,136 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
         duration_s = float(duration_s) if duration_s else None
     except (TypeError, ValueError):
         duration_s = None
-    rc, err = run_encode_with_progress(cmd + ["-progress", prog_path], prog_path, item["id"],
-                                       duration_s, enabled=prog_on)
-    with open(os.path.join(ctx["logs"], item["id"] + ".ffmpeg.log"), "w", encoding="utf-8") as fh:
-        fh.write(" ".join(cmd) + "\n\n" + err)
-    if rc != 0:
-        return dict(base, status="rejected", failures=["ffmpeg failed: " + (err.strip().splitlines() or ["?"])[-1][:200]])
-    out_size = os.path.getsize(tmp)
+    # C-GPU (#181): hardware attempt first, CPU fallback. The gates below are
+    # unchanged: a fallback output is verified exactly like a CPU one.
+    hw_b, hw_skip = hw_backend_for(ctx, item, st, sp)
+    attempts = ([hw_b, None] if hw_b else [None])
     warnings = []
-    ratio = out_size / float(item["size"])
-    if item["rule"] == "E2" and out_size > (1 - st["min_saving"]) * item["size"]:
-        return dict(base, status="kept", reason="size_guard: output %.0f%% of source (need <= %.0f%%)" % (
-            ratio * 100, (1 - st["min_saving"]) * 100))
-    if item["class"] == "remux" and ratio > 1.05:
-        warnings.append("remux_grew")
-    if item["class"] == "reencode" and ratio > 1.0:
-        warnings.append("size_grew")
-        if ratio > 2.0 and not ctx["args"].accept_growth:
-            return dict(base, status="rejected", failures=["output is %.1fx the source; --accept-growth to apply" % ratio],
-                        warnings=warnings)
-    notes = restore_metadata(src, tmp, src_meta, None)
-    shutil.copymode(src, tmp)
-    tstat = io_.restore_times(tmp, times)
-    hook = (_hooks(ctx) or {}).get("after_restore")
-    if hook:
-        hook(tmp)
-    op = probe_json(ffprobe, tmp)
-    if not op:
-        return dict(base, status="rejected", failures=notes + ["output probe failed"])
-    out_meta = exif_meta(tmp)
-    with _phase(prog_on, "apply %s checks" % item["id"]):
-        spk, opk = packets(ffprobe, src), packets(ffprobe, tmp)
-        sfails = list(notes)
-        try:
-            sfails += structural_checks(ctx, item, st, src, tmp, sp, op, spk, opk)
-        except (KeyError, ValueError) as e:  # a probe shape we did not expect is a failed check, never a pass
-            sfails.append("structural check error: %r" % (e,))
-        sv = cl.main_video(sp)
-        fps = cl.parse_rate(sv.get("avg_frame_rate")) or 25.0
-        auds = cl.streams(sp, "audio")
-        sr = float(auds[0].get("sample_rate") or 48000) if auds else 48000.0
-        prof = item.get("profile") or "compat"
-        pix = {"yuv420p10le"} if (item["class"] == "reencode" and prof == "hevc" and (cl.bit_depth(sv) > 8 or cl.is_hdr(sv))) \
-            else {"yuv420p", "yuvj420p"} if item["class"] == "reencode" else {sv.get("pix_fmt")}
-        sctx = {"bwdif": ctx["bwdif"](item, sv), "expected_pix_fmts": pix,
-                "padded": item["class"] == "reencode" and (int(sv["width"]) % 2 or int(sv["height"]) % 2),
-                "bitmap": cl.BITMAP_SUBS, "drop_bitmap_subs": bool(side)}
-        if item["class"] == "reencode":
-            sctx["out_frame_flags"] = sc.frame_flags(ffprobe, tmp)
-        if cl.is_hdr(sv) or cl.is_hdr(cl.main_video(op) or {}):
-            sctx["src_hdr"], sctx["out_hdr"] = hdr_side_data(ffprobe, src), hdr_side_data(ffprobe, tmp)
-        sfails += par.stream_parity(sp, op, sctx)
-        mctx = {"container_changed": src_meta.get("File:FileType") != out_meta.get("File:FileType"),
-                "duration_tol": 1.0 / fps + 1152.0 / sr + 0.001,
-                "video_transcoded": item["class"] == "reencode", "padded": sctx["padded"],
-                "video_retagged": item["class"] == "remux" and sv.get("codec_tag_string") in ("hev1", "avc3"),
-                "audio_transcoded": any(cl.audio_action(x, st) != "copy" for x in auds),
-                "src_foreign": str(src_meta.get("File:FileType", "")).upper() not in QT_FAMILY}
-        mfails, added = par.meta_parity(src_meta, out_meta, mctx, ctx["allowlist"])
-        side_fails, side_done = extract_sidecars(ctx, src, sp, side, times) if side else ([], [])
-    with _phase(prog_on, "apply %s apple-gate" % item["id"]):
-        apple = apple_check(tmp, _hooks(ctx))
-    if sfails or mfails or side_fails or apple["status"] == "FAIL":
-        q = {"status": "not_run", "metrics": {}, "messages": ["item rejected by the earlier checks"]}
-    else:
-        ov_ = cl.main_video(op)
-        with _phase(prog_on, "apply %s quality" % item["id"]):
-            q = quality_hook(item, src, tmp, sp, op, st, ctx["logs"], ffmpeg=ffmpeg, plan_dir=ctx["plan_dir"],
-                             sample=ctx["args"].quality_sample, out_frames=opk[ov_["index"]]["n"],
-                             hooks=_hooks(ctx))
-    failures = sfails + mfails + side_fails
-    if apple["status"] == "FAIL":
-        failures.append("apple_playable: " + apple["detail"])
-    if q["status"] == "fail" or (q["status"] == "warn" and st.get("quality_warning_policy") != "warn"):
-        failures.append("quality: " + "; ".join(q.get("messages", [])))
-    elif q["status"] == "warn":
-        warnings.append("quality warning: " + "; ".join(q.get("messages", [])))
-    base.update({"verdicts": {"parity": "PASS" if not mfails else "FAIL",
-                              "structural": "PASS" if not sfails else "FAIL",
-                              "subtitle_sidecars": ("PASS" if not side_fails else "FAIL") if side else "n/a",
-                              "apple_playable": apple["status"] if apple["status"] != "skipped"
-                              else "skipped (%s)" % apple["detail"],
-                              "quality": q["status"] if q["status"] != "not_run" else "skipped (%s)" % q["messages"][0]},
-                 "apple_playable_detail": apple["detail"],
-                 "metrics": q.get("metrics", {}), "warnings": warnings, "times": tstat,
-                 "tags_added": added[:50]})
-    if failures:
-        return dict(base, status="rejected", failures=failures)
-    with _phase(prog_on, "apply %s commit" % item["id"]):
-        return commit(ctx, item, base, src, target, tmp, backup, times, side, side_done)
+    if hw_skip:
+        warnings.append(hw_skip)
+    q = sfails = mfails = side_fails = None
+    apple = side_done = op = opk = tstat = added = None
+    for attempt_n, backend in enumerate(attempts):
+        w = []  # per-attempt warnings (a size_grew from a failed HW attempt must not leak into the CPU record)
+        cmd = build_cmd(ffmpeg, src, tmp, item, st, sp, hwaccel=backend)
+        if cmd is None:
+            warnings.append("hwaccel_fallback: %s has no usable device args; retried on CPU" % backend)
+            continue  # attempts always ends with None (CPU)
+        if build_hook:
+            cmd = build_hook(cmd)
+        rc, err = run_encode_with_progress(cmd + ["-progress", prog_path], prog_path, item["id"],
+                                           duration_s, enabled=prog_on)
+        with open(os.path.join(ctx["logs"], item["id"] + ".ffmpeg.log"),
+                  "a" if attempt_n else "w", encoding="utf-8") as fh:
+            if attempt_n:
+                fh.write("\n\n[retry on %s]\n" % ("CPU" if backend is None else backend))
+            fh.write(" ".join(cmd) + "\n\n" + err)
+        if rc != 0:
+            if backend is None:
+                return dict(base, status="rejected", failures=["ffmpeg failed: " + (err.strip().splitlines() or ["?"])[-1][:200]])
+            warnings.append("hwaccel_fallback: %s encode failed (%s); retried on CPU" %
+                            (backend, (err.strip().splitlines() or ["?"])[-1][:200]))
+            continue
+        base["encoder"] = encoder_for(item, st, sp, backend)
+        base["hwaccel"] = backend or "off"
+        out_size = os.path.getsize(tmp)
+        ratio = out_size / float(item["size"])
+        if item["rule"] == "E2" and out_size > (1 - st["min_saving"]) * item["size"]:
+            return dict(base, status="kept", warnings=warnings + w,
+                        reason="size_guard: output %.0f%% of source (need <= %.0f%%)" % (
+                            ratio * 100, (1 - st["min_saving"]) * 100))
+        if item["class"] == "remux" and ratio > 1.05:
+            w.append("remux_grew")
+        if item["class"] == "reencode" and ratio > 1.0:
+            w.append("size_grew")
+            if ratio > 2.0 and not ctx["args"].accept_growth:
+                if backend is not None:
+                    warnings.append("hwaccel_fallback: %s output is %.1fx the source; retried on CPU" % (backend, ratio))
+                    continue
+                return dict(base, status="rejected", failures=["output is %.1fx the source; --accept-growth to apply" % ratio],
+                            warnings=warnings + w)
+        notes = restore_metadata(src, tmp, src_meta, None)
+        shutil.copymode(src, tmp)
+        tstat = io_.restore_times(tmp, times)
+        hook = (_hooks(ctx) or {}).get("after_restore")
+        if hook:
+            hook(tmp)
+        op = probe_json(ffprobe, tmp)
+        if not op:
+            if backend is not None:
+                warnings.append("hwaccel_fallback: %s output probe failed; retried on CPU" % backend)
+                continue
+            return dict(base, status="rejected", failures=notes + ["output probe failed"])
+        out_meta = exif_meta(tmp)
+        with _phase(prog_on, "apply %s checks" % item["id"]):
+            spk, opk = packets(ffprobe, src), packets(ffprobe, tmp)
+            sfails = list(notes)
+            try:
+                sfails += structural_checks(ctx, item, st, src, tmp, sp, op, spk, opk)
+            except (KeyError, ValueError) as e:  # a probe shape we did not expect is a failed check, never a pass
+                sfails.append("structural check error: %r" % (e,))
+            sv = cl.main_video(sp)
+            fps = cl.parse_rate(sv.get("avg_frame_rate")) or 25.0
+            auds = cl.streams(sp, "audio")
+            sr = float(auds[0].get("sample_rate") or 48000) if auds else 48000.0
+            prof = item.get("profile") or "compat"
+            pix = {"yuv420p10le"} if (item["class"] == "reencode" and prof == "hevc" and (cl.bit_depth(sv) > 8 or cl.is_hdr(sv))) \
+                else {"yuv420p", "yuvj420p"} if item["class"] == "reencode" else {sv.get("pix_fmt")}
+            sctx = {"bwdif": ctx["bwdif"](item, sv), "expected_pix_fmts": pix,
+                    "padded": item["class"] == "reencode" and (int(sv["width"]) % 2 or int(sv["height"]) % 2),
+                    "bitmap": cl.BITMAP_SUBS, "drop_bitmap_subs": bool(side)}
+            if item["class"] == "reencode":
+                sctx["out_frame_flags"] = sc.frame_flags(ffprobe, tmp)
+            if cl.is_hdr(sv) or cl.is_hdr(cl.main_video(op) or {}):
+                sctx["src_hdr"], sctx["out_hdr"] = hdr_side_data(ffprobe, src), hdr_side_data(ffprobe, tmp)
+            sfails += par.stream_parity(sp, op, sctx)
+            mctx = {"container_changed": src_meta.get("File:FileType") != out_meta.get("File:FileType"),
+                    "duration_tol": 1.0 / fps + 1152.0 / sr + 0.001,
+                    "video_transcoded": item["class"] == "reencode", "padded": sctx["padded"],
+                    "video_retagged": item["class"] == "remux" and sv.get("codec_tag_string") in ("hev1", "avc3"),
+                    "audio_transcoded": any(cl.audio_action(x, st) != "copy" for x in auds),
+                    "src_foreign": str(src_meta.get("File:FileType", "")).upper() not in QT_FAMILY}
+            mfails, added = par.meta_parity(src_meta, out_meta, mctx, ctx["allowlist"])
+            side_fails, side_done = extract_sidecars(ctx, src, sp, side, times) if side else ([], [])
+        with _phase(prog_on, "apply %s apple-gate" % item["id"]):
+            apple = apple_check(tmp, _hooks(ctx))
+        if sfails or mfails or side_fails or apple["status"] == "FAIL":
+            q = {"status": "not_run", "metrics": {}, "messages": ["item rejected by the earlier checks"]}
+        else:
+            ov_ = cl.main_video(op)
+            with _phase(prog_on, "apply %s quality" % item["id"]):
+                q = quality_hook(item, src, tmp, sp, op, st, ctx["logs"], ffmpeg=ffmpeg, plan_dir=ctx["plan_dir"],
+                                 sample=ctx["args"].quality_sample, out_frames=opk[ov_["index"]]["n"],
+                                 hooks=_hooks(ctx))
+        failures = sfails + mfails + side_fails
+        if apple["status"] == "FAIL":
+            failures.append("apple_playable: " + apple["detail"])
+        if q["status"] == "fail" or (q["status"] == "warn" and st.get("quality_warning_policy") != "warn"):
+            failures.append("quality: " + "; ".join(q.get("messages", [])))
+        elif q["status"] == "warn":
+            w.append("quality warning: " + "; ".join(q.get("messages", [])))
+        if failures and backend is not None:
+            warnings.append("hwaccel_fallback: %s output failed (%s); retried on CPU" %
+                            (backend, failures[0][:200]))
+            continue
+        warnings.extend(w)
+        qm = q.get("metrics")
+        if not isinstance(qm, dict):
+            qm = {}
+        qm["encoder"] = base.get("encoder")
+        base.update({"verdicts": {"parity": "PASS" if not mfails else "FAIL",
+                                  "structural": "PASS" if not sfails else "FAIL",
+                                  "subtitle_sidecars": ("PASS" if not side_fails else "FAIL") if side else "n/a",
+                                  "apple_playable": apple["status"] if apple["status"] != "skipped"
+                                  else "skipped (%s)" % apple["detail"],
+                                  "quality": q["status"] if q["status"] != "not_run" else "skipped (%s)" % q["messages"][0]},
+                     "apple_playable_detail": apple["detail"],
+                     "metrics": qm, "warnings": warnings, "times": tstat,
+                     "tags_added": added[:50]})
+        if failures:
+            return dict(base, status="rejected", failures=failures)
+        with _phase(prog_on, "apply %s commit" % item["id"]):
+            return commit(ctx, item, base, src, target, tmp, backup, times, side, side_done)
 
 
 def _link_new(tmp, final):
@@ -1071,6 +1189,9 @@ def parse_args(argv):
     ap.add_argument("--accept-growth", action="store_true")
     ap.add_argument("--quality-sample", type=int, default=0, metavar="N",
                     help="opt-in: compare only N segments of 10 s instead of every frame")
+    ap.add_argument("--hwaccel", choices=hw.CHOICES, default=None,
+                    help="opt-in hardware encoder (default: the plan setting; CPU 'off' unless scan used --hwaccel); "
+                         "any hardware failure falls back to CPU automatically")
     ap.add_argument("--ffmpeg")
     ap.add_argument("--ffprobe")
     ap.add_argument("--progress", choices=["on", "off"], default="on",
