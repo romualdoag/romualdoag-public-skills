@@ -95,6 +95,21 @@ caminhos reais):
 python3 -I scripts/scan.py ~/Fotos --out ~/plano-dedup --reference ~/Fotos --jobs 4
 ```
 
+### 2b. Cross-root report (same capture in several sources, read-only)
+When the scan covered several roots (e.g. a Takeout export, an iCloud download
+and a WhatsApp folder), answer per group which source wins and why - without
+moving anything:
+```bash
+python3 -I scripts/cross_root_report.py PLAN_DIR/plan.json [--out FILE] [--source NAME=PATH ...]
+```
+Reads `plan.json`, writes `cross_root_report.csv` (default: next to the plan;
+one row per member of each group spanning 2+ roots: group, tier, keeper
+source, member source, action, keeper-rule reason) and prints a stdout summary
+with the per-source keeper-win tally. Default source labels are the root
+folder names (`--source Takeout=/path/to/takeout` renames one, repeatable).
+Groups inside a single source are skipped (counted). `--out` inside a scanned
+root is refused. Nothing moves in this step: review first, `apply.py` later.
+
 ### 3. Review report.html with the user
 Open `PLAN_DIR/report.html` (or show `summary.txt` + `report.csv`). Explain the three levels:
 - **exact** - identical bytes (a plain copy).
