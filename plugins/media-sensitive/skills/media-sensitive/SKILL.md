@@ -66,9 +66,14 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
 3. **Scan** - `python3 scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
    `--sensitive-at`, `--review-at`, `--min-age`, `--no-second-opinion` (nothing can then be
    `sensitive` or `review`: every frame `safe` per S-TIE2 #177), `--no-blur`, `--cache FILE` (shared content cache; default under the user
-   cache dir - a second scan of an unchanged library re-hashes 0 files; a young file or a
-   cloud placeholder holds back its WHOLE unit). This skill caches hashes only (file paths
-   with sizes and SHA-256 - never exiftool rows, dates or GPS); `--cache ""` disables it,
+   cache dir - a second scan of an unchanged library re-hashes 0 files and
+   re-reads ~0 metadata rows (S-RESUME2 #202: the Live/HEIC exclusion and the
+   grouping metadata go through the cache, so the 2nd run is ~100% exiftool
+   hits and spawns almost no exiftool; a young file or a
+   cloud placeholder holds back its WHOLE unit). The cache holds file hashes (paths with sizes
+   and SHA-256) plus the exiftool tag rows already read for exclusion/grouping
+   (keyed by file stat + exiftool version; files younger than `--min-age` are
+   read but never stored); no media bytes, no model scores. `--cache ""` disables it,
    deleting `<cache dir>/media-tools/shared-cache.sqlite3*` wipes it. `--exclude-list FILE`
    (hold back listed paths' WHOLE capture units, e.g. repair-first files from
    media-repair - applied AFTER the Live/HEIC exclusion, so a listed still never

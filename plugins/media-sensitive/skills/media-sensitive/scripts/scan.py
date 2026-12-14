@@ -229,9 +229,15 @@ class _Progress:
                 pass
 
 
-def exiftool_batched(paths, prog=None, extra=None):
-    """ml.exiftool_json in progress-sized batches. The merged dict is identical
-    to a single call (keyed by abspath), so batching is reporting-only."""
+def exiftool_batched(paths, prog=None, extra=None, cache=None, min_age_s=0):
+    """ml.exiftool_json in progress-sized batches, fronted by the shared
+    content cache (S-RESUME2 #202): a resume re-reads no unchanged file, so
+    the exclusion phase no longer restarts `exiftool: batch 1/N` from zero.
+    The merged dict is identical to a single uncached call (keyed by
+    abspath), so batching + caching are reporting/storage-only. Files younger
+    than min_age_s are read but never stored (shared put discipline); the
+    exiftool version scopes every entry, so an upgrade re-reads. `cache=None`
+    (`--cache ""`) keeps the old direct reads."""
     paths = list(paths)
     if not paths:
         return {}
@@ -239,7 +245,10 @@ def exiftool_batched(paths, prog=None, extra=None):
     total = (len(paths) + EXIFTOOL_PROGRESS_BATCH - 1) // EXIFTOOL_PROGRESS_BATCH
     for i in range(total):
         part = paths[i * EXIFTOOL_PROGRESS_BATCH:(i + 1) * EXIFTOOL_PROGRESS_BATCH]
-        out.update(ml.exiftool_json(part, extra=extra))
+        if cache is not None:
+            out.update(ml.exiftool_json_cached(cache, part, extra=extra, min_age_s=min_age_s))
+        else:
+            out.update(ml.exiftool_json(part, extra=extra))
         if prog is not None:
             prog.batch("exiftool", i + 1, total)
     return out
@@ -328,11 +337,13 @@ def stem_groups(files):
     return groups
 
 
-def find_excluded(files, prog=None):
-    """Return ([{path, rel, reason, detail}], unreadable paths). Reads metadata/headers only."""
+def find_excluded(files, prog=None, cache=None, min_age_s=0):
+    """Return ([{path, rel, reason, detail}], unreadable paths). Reads metadata/headers only,
+    through the shared content cache (S-RESUME2 #202) like the grouping phase."""
     roots = {p: r for r, p in files}
     media = [p for _, p in files if ext_of(p) in ml.MEDIA_EXT and not is_placeholder(p)]
-    meta = exiftool_batched(media, prog, extra=["-FileType", "-MIMEType", "-ContentIdentifier", "-MediaGroupUUID"])
+    meta = exiftool_batched(media, prog, extra=["-FileType", "-MIMEType", "-ContentIdentifier", "-MediaGroupUUID"],
+                            cache=cache, min_age_s=min_age_s)
     why, unreadable = {}, set()
     for p in media:
         m = meta.get(os.path.abspath(p))
@@ -1079,7 +1090,7 @@ def main(argv=None):
     # User rule: Live Photo units and HEIC/HEIF files are excluded BEFORE any decode, frame, thumbnail
     # or model call (only metadata/headers are read).
     try:
-        excluded, unreadable = find_excluded(files, prog)
+        excluded, unreadable = find_excluded(files, prog, cache, a.min_age * 60)
     except RuntimeError as exc:
         sys.stderr.write("Cannot scan: %s\nWithout exiftool the Live Photo/HEIC exclusion cannot be "
                          "verified, so nothing was scanned.\n" % exc)
@@ -1110,7 +1121,7 @@ def main(argv=None):
             [p for info in dirs.values() for _, p in info["side"].values()
              if p.lower().endswith(".xmp") and os.path.abspath(p) not in noread]
     try:
-        meta = exiftool_batched(paths, prog)
+        meta = exiftool_batched(paths, prog, cache=cache, min_age_s=a.min_age * 60)
     except RuntimeError as exc:
         sys.stderr.write("WARNING: %s - embedded dates unavailable; only filename dates are used.\n" % exc)
         meta = {}
@@ -1318,8 +1329,9 @@ def main(argv=None):
     if cache is not None:
         pruned = cache.prune(roots)
         cache.commit()
-        sys.stderr.write("content cache: sha256 %d hits %d misses, pruned %d (%s)\n"
-                         % (cache.hits("sha256"), cache.misses("sha256"), pruned, a.cache))
+        sys.stderr.write("content cache: sha256 %d hits %d misses, exiftool %d hits %d misses, pruned %d (%s)\n"
+                         % (cache.hits("sha256"), cache.misses("sha256"), cache.hits("exiftool"),
+                            cache.misses("exiftool"), pruned, a.cache))
         cache.close()
     print("scanned %d unit(s): %d sensitive, %d review, %d safe; %d skipped; %d excluded (Live Photo/HEIC, not analysed). Report: %s" % (
         len(units), s["sensitive"], s["review"], s["safe"], len(skipped), len(excluded), os.path.join(out, "report.html")))

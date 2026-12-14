@@ -8,6 +8,7 @@ import csv
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -734,6 +735,88 @@ def resume_tests(work):
           open(os.path.join(part, "plan.json"), "rb").read() == before)
 
 
+def resume_exif_cache_tests(work):
+    """S-RESUME2 (#202): the exclusion (find_excluded) + grouping metadata phases
+    go through the shared content cache. A 2nd run without changes is ~100%
+    exiftool hits and spawns almost no exiftool (only the `-ver` probe, which
+    carries no `-@` argfile so the logging shim stays silent). A young file
+    (--min-age) is read but never stored, so only it misses on the 2nd run.
+    Fails on the previous scan.py (exiftool_batched used ml.exiftool_json puro:
+    the 2nd run re-read everything, 0 hits)."""
+    if os.name == "nt":
+        print("skip resume exiftool-cache test (PATH shell-shim interception is POSIX-only)")
+        return
+    if not shutil.which("exiftool"):
+        check("excache: exiftool present for the cache test", False, "exiftool not found")
+        return
+    lib = os.path.join(work, "excache_lib")
+    for n in range(4):
+        img(os.path.join(lib, "c%02d.jpg" % n))
+    young = os.path.join(lib, "young.jpg")
+    img(young)
+    os.utime(young, None)  # modified just now -> fresh under --min-age 60
+    mock = write_json(os.path.join(work, "excache_mock.json"),
+                      {"files": {"c%02d.jpg" % n: {"det_core": 0.0, "second": 0.0}
+                                 for n in range(4)}})
+    out = os.path.join(work, "excache_out")
+    cache = os.path.join(work, "excache.sqlite3")
+    real_exif = shutil.which("exiftool")
+    shimdir = os.path.join(work, "excache_shim")
+    os.makedirs(shimdir, exist_ok=True)
+    log = os.path.join(work, "excache.log")
+    with open(os.path.join(shimdir, "exiftool"), "w", encoding="utf-8") as fh:
+        fh.write('#!/bin/sh\nprev=""\nfor a in "$@"; do\n'
+                 '  if [ "$prev" = "-@" ]; then cat "$a" >> "$MS_EXIFLOG" 2>/dev/null; fi\n'
+                 '  prev="$a"\ndone\n'
+                 'exec "%s" "$@"\n' % real_exif)
+    os.chmod(os.path.join(shimdir, "exiftool"), 0o755)
+    env = dict(os.environ, PATH=shimdir + os.pathsep + os.environ.get("PATH", ""),
+               MS_EXIFLOG=log)
+    base = ["--min-age", "60", "--progress", "off", "--cache", cache, "--jobs", "1"]
+
+    def cache_stats(stderr):
+        m = re.search(r"content cache: sha256 \d+ hits \d+ misses, "
+                      r"exiftool (\d+) hits (\d+) misses", stderr)
+        return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+    with open(log, "w", encoding="utf-8"):
+        pass
+    r1 = scan([lib], out, mock, base, env=env)
+    check("excache: 1st run ok", r1.returncode == 0, r1.stderr[-300:])
+    if r1.returncode != 0:
+        return
+    with open(log, encoding="utf-8") as fh:
+        reads1 = fh.read()
+    hits1, misses1 = cache_stats(r1.stderr)
+    check("excache: 1st run is cold (exiftool misses, no hits)",
+          hits1 == 0 and misses1 and misses1 > 0, r1.stderr[-300:])
+    check("excache: 1st run reads every file through the shim (old + young)",
+          all("c%02d.jpg" % n in reads1 for n in range(4)) and "young.jpg" in reads1,
+          reads1[-500:])
+    ref_plan = open(os.path.join(out, "plan.json"), "rb").read()
+
+    with open(log, "w", encoding="utf-8"):
+        pass
+    r2 = scan([lib], out, mock, base, env=env)
+    check("excache: 2nd run ok", r2.returncode == 0, r2.stderr[-300:])
+    if r2.returncode != 0:
+        return
+    with open(log, encoding="utf-8") as fh:
+        reads2 = fh.read()
+    hits2, misses2 = cache_stats(r2.stderr)
+    # run 1 stores 8 rows (4 old x exclusion+grouping; the young exclusion row
+    # is read but never stored under --min-age): run 2 re-hits all 8 and only
+    # the young file misses.
+    check("excache: 2nd run re-hits every cold row, only the young file misses",
+          misses2 == 1 and hits2 == misses1 - 1,
+          "hits=%s misses=%s (1st misses=%s)" % (hits2, misses2, misses1))
+    check("excache: 2nd run spawns no metadata exiftool for unchanged files",
+          "young.jpg" in reads2
+          and all("c%02d.jpg" % n not in reads2 for n in range(4)), reads2[-500:])
+    check("excache: cached metadata changes no verdict (plan.json identical)",
+          open(os.path.join(out, "plan.json"), "rb").read() == ref_plan)
+
+
 def par2_tests(work):
     """S-PAR2 (#164): apply/undo --jobs N threads, fetch_models progress, batched
     Live Photo exiftool in apply. Fails on the previous scripts (no --jobs /
@@ -1266,6 +1349,7 @@ def run(work):
     jobs_tests(work)
     gpu_provider_tests(work)
     resume_tests(work)
+    resume_exif_cache_tests(work)
     par2_tests(work)
 
     # ---- fetch_models ------------------------------------------------------------------

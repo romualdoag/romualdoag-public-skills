@@ -11,8 +11,11 @@
   and `review.csv` contain full paths of flagged files; `report.html` and `thumbs/` contain
   blurred previews (medium blur). Treat the whole output folder as private; do not sync or share it.
 - The shared content cache (`--cache FILE`, default `$XDG_CACHE_HOME/media-tools/` or the
-  macOS user cache) keeps file paths with sizes and SHA-256 hashes only - never exiftool
-  rows, dates, GPS or media bytes. It is pruned of missing/stale entries on every scan.
+  macOS user cache) keeps file paths with sizes and SHA-256 hashes plus the
+  exiftool tag rows already read for exclusion/grouping (S-RESUME2 #202: keyed
+  by file stat + exiftool version, so an upgrade re-reads; files younger than
+  `--min-age` are read but never stored) - never media bytes or model scores.
+  It is pruned of missing/stale entries on every scan.
   `--cache ""` disables it; deleting `shared-cache.sqlite3*` wipes it.
 - `--no-blur` writes recognisable thumbnails: use only if the user asks, and delete them afterwards.
 - No face recognition, no age estimation, no identity, no gender features: FACE_* detector classes
