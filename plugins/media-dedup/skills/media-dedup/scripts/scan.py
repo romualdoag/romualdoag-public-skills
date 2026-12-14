@@ -3,8 +3,9 @@
 
 Usage:
   python3 -I scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR ...]
-                     [--cache FILE] [--workers N] [--min-age MIN] [--exact-only]
+                     [--cache FILE] [--jobs N] [--min-age MIN] [--exact-only]
                      [--no-thumbs] [--min-size BYTES] [--quarantine DIR]
+  (--workers N is a deprecated alias of --jobs N.)
 
 Walk notes: symlinks (files and folders) are never followed (a symlinked scan root
 is refused), only regular files are
@@ -106,6 +107,7 @@ def parse_args(argv):
     a = {"roots": [], "out": None, "ref": [], "cache": ml.default_cache_path(),
          "workers": os.cpu_count() or 4,
          "min_age": 10.0, "exact_only": False, "thumbs": True, "min_size": 0, "quarantine": None}
+    jobs = workers_flag = None
     i = 0
     while i < len(argv):
         x = argv[i]
@@ -118,8 +120,10 @@ def parse_args(argv):
             continue
         if x == "--cache":
             a["cache"] = argv[i + 1]; i += 2; continue
-        if x == "--workers":
-            a["workers"] = int(argv[i + 1]); i += 2; continue
+        if x == "--jobs":
+            jobs = int(argv[i + 1]); i += 2; continue
+        if x == "--workers":  # deprecated alias of --jobs (same process pool)
+            workers_flag = int(argv[i + 1]); i += 2; continue
         if x == "--min-age":
             a["min_age"] = float(argv[i + 1]); i += 2; continue
         if x == "--min-size":
@@ -135,6 +139,14 @@ def parse_args(argv):
         else:
             a["roots"].append(os.path.abspath(x))
         i += 1
+    if jobs is not None and workers_flag is not None and jobs != workers_flag:
+        sys.exit("--jobs and --workers disagree (deprecated alias): give one value")
+    if jobs is not None:
+        a["workers"] = jobs
+    elif workers_flag is not None:
+        a["workers"] = workers_flag
+    if a["workers"] < 1:
+        sys.exit("--jobs/--workers must be >= 1")
     if not a["roots"] or not a["out"]:
         print(__doc__)
         sys.exit(2)
@@ -1043,8 +1055,8 @@ def same_video(a, b):
 # Every worker below is a module-level function of plain data (spawn-safe: no
 # closures, no shared cache/DB handles, no module globals). The parent keeps the
 # sqlite cache and the verdicts dict; workers only compute. Application of results
-# stays serial in a fixed pair order, so --workers 1 and --workers N give
-# byte-identical plans.
+# stays serial in a fixed pair order, so --jobs 1 and --jobs N give
+# byte-identical plans (--workers N is the same setting under its old name).
 
 def _feat_task(payload):
     """Perceptual fingerprint of one unit. payload: (path, kind, duration)."""
@@ -1422,7 +1434,7 @@ def _progress(msg, done, total=None, phase=None, t0=None, force=False, _state={}
     Progress lives only in the parent and only at batch boundaries
     (>= FEATURE/VERIFY_CHUNK granularity): pool workers never print, and
     nothing here writes to stdout, plan.json or report.csv, so the bench's
-    capture_output and the workers-1-vs-N byte-identical plan are unaffected.
+    capture_output and the jobs-1-vs-N byte-identical plan are unaffected.
     Per-message counters are read-only w.r.t. grouping: they never reorder
     any application of verdicts (card D12 guarantee).
     """
@@ -2313,7 +2325,7 @@ def _main():
         # ---- yields its pairs in lex order, each pair is handled exactly once (in the
         # ---- smallest bucket containing it), and only pairs needing a tile comparison
         # ---- go to the process pool in bounded batches. Results land in verdicts, the
-        # ---- same dict the serial grouping reads, so --workers 1 and --workers N give
+        # ---- same dict the serial grouping reads, so --jobs 1 and --jobs N give
         # ---- byte-identical plans (grouping and related are built downstream, sorted).
         t0 = _now()
         t_img = time.monotonic()
@@ -2710,7 +2722,7 @@ def _main():
              f"skipped: {len(skipped)} (cloud placeholders / still syncing)",
              f"takeout: {tq['cross_matched']} cross-part + {tq['own_title_matched']} own-folder title attached, "
              f"{tq['cross_ambiguous']} ambiguous (P4, left unattached)",
-             f"workers: {a['workers']} (process pool; --workers 1 runs the same steps serially)",
+             f"workers: {a['workers']} (process pool; --jobs 1 runs the same steps serially)",
              f"phase timings (s): " + ", ".join(f"{k} {t_phase.get(k, 0.0):.1f}"
                                                 for k in ("walk", "metadata", "exact", "features",
                                                           "images", "videos", "groups")),
