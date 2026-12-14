@@ -47,8 +47,25 @@ ran everything):
 | #49120339377 (consolidate docs audit) | full (old workflow) | 41m01s |
 | avg before | | **≈38.5 min** |
 
-After (this PR, #170):
+After (this PR, #170 — new workflow; full scope because the PR itself touches CI files):
 
 | Run | Scope | Wall |
 |---|---|---|
-| TBD | | |
+| #49177439979 (cold caches + macOS queue) | full, 6 plugins × 4 OS in parallel | 41m13s |
+| #49177439979 rerun 1 (warm) | full | 24m46s |
+| #49177439979 rerun 2 | full, +1 Windows flake retried* | ~57m (infra) |
+| #49177439979 rerun 3 (warm) | full | 20m08s |
+| avg (3 clean full runs: 41m13s, 24m46s, 20m08s) | | **≈29 min** |
+| #49177548395 (dispatch `plugins=media-repair`) | lean: 1 plugin, ubuntu + filtered win-native | **2m38s** |
+
+\* Rerun 2 hit `test_sigint_is_clean_and_resumable` on Windows
+(`PermissionError: WinError 5` in `multiprocessing.spawn` during the SIGINT-kill
+window) — a Windows spawn timing flake in the dedup suite, unrelated to this
+change (same job green in the other attempts; passed on job retry with no code
+change).
+
+Takeaway: full-scope wall is macOS-runner-bound in both eras (queue + the
+~20 min dedup suite), but ubuntu/windows suites no longer stack
+(ubuntu 24→~17 min, windows 40→~20 min on warm caches). The real win is the
+common case: single-plugin PRs skip macos/windows entirely and finish in
+minutes (2m38s measured) instead of ~38 min.
