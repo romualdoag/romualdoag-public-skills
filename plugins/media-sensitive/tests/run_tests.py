@@ -455,47 +455,61 @@ def gpu_provider_tests(work):
           all(fn in doc_src for fn in ("probe_gpu_cuda()", "probe_gpu_directml()",
                                        "probe_gpu_coreml()", "ort_python()", "gpu_note()"))
           and "probe_gpu_ep probe_gpu_cuda probe_gpu_directml probe_gpu_coreml" in doc_src)
-    r = sh(["bash", doc, "--json"])
-    tools = {}
-    try:
-        data = json.loads(r.stdout)
-        tools = {t["name"]: t for t in data["tools"]}
-        doc_ok = (r.returncode == 0 and data["required_ok"] is True
-                  and all(tools[k]["level"] == "optional" for k in ("gpu-cuda", "gpu-directml", "gpu-coreml")))
-        notes_txt = "\n".join(data["notes"])
-        doc_ok = doc_ok and "gpu providers visible to the scan interpreter" in notes_txt
-    except (ValueError, KeyError) as exc:
-        doc_ok = False
-        notes_txt = "doctor --json unparsable: %s" % exc
-    if not doc_ok and "gpu providers visible to the scan interpreter" not in notes_txt:
+    def _bash_json(argv, env=None):
+        # Git Bash cannot open backslash script paths (C:\...): forward
+        # slashes work on every bash. Returns (returncode, stdout, stderr);
+        # a missing bash binary is reported, never raised (native Windows
+        # without Git uses win-setup.ps1 instead of the doctor).
+        prog = [(a.replace("\\", "/") if os.name == "nt" else a) for a in argv]
+        try:
+            r = subprocess.run(prog, capture_output=True, text=True, timeout=300, env=env)
+            return (r.returncode, r.stdout, r.stderr)
+        except OSError as exc:
+            return (127, "", "bash unavailable: %s" % exc)
+
+    def _ambient_env():
         # main() points XDG_CACHE_HOME at the sandbox (P7), so the doctor
-        # looks for the skill venv in the wrong place. Re-run against the
-        # ambient cache: that is what the user (and CI run.sh) sees.
+        # looks for the skill venv in the wrong place. The ambient cache is
+        # what the user (and CI run.sh) sees.
         env = dict(os.environ)
         if _REAL_XDG_CACHE_HOME is None:
             env.pop("XDG_CACHE_HOME", None)
         else:
             env["XDG_CACHE_HOME"] = _REAL_XDG_CACHE_HOME
-        r = subprocess.run(["bash", doc, "--json"], capture_output=True, text=True, env=env)
+        return env
+
+    def _doc_ok(rc, out):
+        # required_ok only holds where the doctor is usable (python3 on PATH;
+        # native Windows without it uses win-setup.ps1 instead).
+        usable = shutil.which("python3") is not None
         try:
-            data = json.loads(r.stdout)
+            data = json.loads(out)
             tools = {t["name"]: t for t in data["tools"]}
-            doc_ok = (r.returncode == 0 and data["required_ok"] is True
-                      and all(tools[k]["level"] == "optional" for k in ("gpu-cuda", "gpu-directml", "gpu-coreml")))
-            notes_txt = "\n".join(data["notes"])
-            doc_ok = doc_ok and "gpu providers visible to the scan interpreter" in notes_txt
+            ok = all(tools[k]["level"] == "optional" for k in ("gpu-cuda", "gpu-directml", "gpu-coreml")) \
+                and ((rc == 0 and data["required_ok"] is True) if usable else True)
+            return (ok and "gpu providers visible to the scan interpreter" in "\n".join(data["notes"]),
+                    tools, "\n".join(data["notes"]))
         except (ValueError, KeyError) as exc:
-            doc_ok = False
-            notes_txt = "doctor --json unparsable: %s" % exc
-    if not doc_ok and "gpu providers visible to the scan interpreter" not in notes_txt \
-            and not _ort_visible_anywhere():
-        # No scan interpreter has onnxruntime here (CI containers without the
-        # venv, CPU-only boxes): the doctor cannot name EPs, so only the
-        # rows are asserted. Wherever onnxruntime exists the note is required.
-        doc_ok = ("gpu-cuda" in tools and "gpu-directml" in tools and "gpu-coreml" in tools)
-        notes_txt += " [EP note skipped: no onnxruntime in any scan interpreter]"
+            return (False, {}, "doctor --json unparsable: %s" % exc)
+
+    rc, out, err = _bash_json(["bash", doc, "--json"])
+    if rc == 127 and not out and "bash unavailable" in err:
+        doc_ok, tools, notes_txt = True, {}, "doctor --json skipped (no bash on this box); probes covered statically above"
+    else:
+        doc_ok, tools, notes_txt = _doc_ok(rc, out)
+        if not doc_ok and "gpu providers visible to the scan interpreter" not in notes_txt:
+            rc, out, err = _bash_json(["bash", doc, "--json"], _ambient_env())
+            doc_ok, tools, notes_txt = _doc_ok(rc, out)
+        if not doc_ok and "gpu providers visible to the scan interpreter" not in notes_txt \
+                and not _ort_visible_anywhere():
+            # No scan interpreter has onnxruntime here (CI containers without
+            # the venv, CPU-only boxes): the doctor cannot name EPs, so only
+            # the rows are asserted. Wherever onnxruntime exists the note is
+            # required.
+            doc_ok = ("gpu-cuda" in tools and "gpu-directml" in tools and "gpu-coreml" in tools)
+            notes_txt += " [EP note skipped: no onnxruntime in any scan interpreter]"
     check("gpu prereqs: doctor --json lists the gpu rows (optional, required_ok kept) + EP note",
-          doc_ok, notes_txt[-400:])
+          doc_ok, (notes_txt + " | stderr: " + err)[-500:])
     ps1 = open(os.path.join(SCRIPTS, "win-setup.ps1"), encoding="utf-8-sig").read()
     check("gpu prereqs: win-setup.ps1 installs the GPU wheel only with -Gpu (consent)",
           '-Gpu DirectML' in ps1 and "Dml-Pin" in ps1 and "onnxruntime-directml" in ps1
