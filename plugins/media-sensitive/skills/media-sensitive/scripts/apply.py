@@ -16,7 +16,8 @@ Dispositions (the agent ALWAYS asks the user first; rename is the pre-selected s
 
 Selection: units of the plan whose tier is in --tiers (default: sensitive only), or exactly the rows
 of --only (a review.csv edited by the user: rows whose last `decision` column is `sensitive`, or
-every row if the file has no decision column). `safe` units are never touched.
+every row if the file has no decision column; or a labels.csv written by review_app.py:
+rows whose `label` column is `sensitive`). `safe` units are never touched.
 
 Safety: dry run unless --apply (explicit --dry-run is the same, mutually exclusive with --apply); refuses the whole run if a selected file changed since the scan
 (missing, size, mtime or SHA-256); refuses *.photoslibrary and --reference folders; never overwrites
@@ -306,11 +307,24 @@ def select_units(plan, tiers, only):
         return [u for u in units if u["tier"] in tiers]
     with open(only, newline="", encoding="utf-8") as fh:
         rows = list(csv.reader(fh))
-    if not rows or "path" not in rows[0]:
-        sys.exit("--only: the CSV needs a header with a `path` column (use the scan's review.csv)")
-    pi = rows[0].index("path")
-    di = len(rows[0]) - 1 if rows[0][-1].lower().startswith("decision") else None
-    wanted = [r[pi] for r in rows[1:] if r and (di is None or r[di].strip().lower() == "sensitive")]
+    if not rows or "path" not in [h.strip().lower() for h in rows[0]]:
+        sys.exit("--only: the CSV needs a header with a `path` column (review.csv or labels.csv)")
+    header = [h.strip().lower() for h in rows[0]]
+    pi = header.index("path")
+    # review.csv edited by the user: the last `decision` column decides; a labels.csv
+    # written by review_app.py carries a `label` column with the same values, so it is
+    # accepted directly (label==sensitive == decision==sensitive). A review.csv with
+    # neither column keeps the old behaviour: every row is selected.
+    if rows[0][-1].lower().strip().startswith("decision"):
+        di = len(rows[0]) - 1
+        wanted = [r[pi] for r in rows[1:]
+                  if r and len(r) > max(pi, di) and r[di].strip().lower() == "sensitive"]
+    elif "label" in header:
+        li = header.index("label")
+        wanted = [r[pi] for r in rows[1:]
+                  if r and len(r) > max(pi, li) and r[li].strip().lower() == "sensitive"]
+    else:
+        wanted = [r[pi] for r in rows[1:] if r and len(r) > pi]
     by_main = {u["files"][0]["path"]: u for u in units}
     out = []
     for p in wanted:
