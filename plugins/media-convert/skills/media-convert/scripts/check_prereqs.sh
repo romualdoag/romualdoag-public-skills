@@ -186,6 +186,30 @@ gpu_note() {  # one summary line: which GPU backends the scan interpreter can ac
   notes+=("gpu providers visible to the scan interpreter: $out (opt-in via scan.py --gpu-provider cpu|auto|cuda|dml|coreml; a missing GPU backend warns and falls back to CPU; same hash-pinned models on every provider)")
 }
 
+# ---- ffmpeg decode acceleration (S-PERF #215: opt-in via scan.py --hwaccel; never required) ----
+# Each probe exits 0 (printing the ffmpeg detail) when `ffmpeg -hwaccels`
+# lists that decode method, else 1. No driver is touched: cuda needs the
+# NVIDIA driver at scan time (else the scan warns and retries on CPU);
+# d3d11va needs a Windows DirectX 11 GPU; videotoolbox ships with macOS.
+probe_hw_method() {  # $1 = ffmpeg hwaccel method; prints it when listed
+  local want="$1" methods
+  command -v ffmpeg >/dev/null 2>&1 || return 1
+  methods="$(ffmpeg -hide_banner -hwaccels 2>/dev/null)" || return 1
+  printf '%s\n' "$methods" | grep -qiE "^[[:space:]]*$want[[:space:]]*$" || return 1
+  echo "$want (ffmpeg -hwaccels)"
+}
+probe_hw_cuda() { probe_hw_method cuda; }
+probe_hw_d3d11va() { probe_hw_method d3d11va; }
+probe_hw_videotoolbox() { probe_hw_method videotoolbox; }
+export -f probe_hw_method probe_hw_cuda probe_hw_d3d11va probe_hw_videotoolbox
+hw_note() {  # one summary line: which decode methods this ffmpeg reports
+  case "$HERE" in */media-sensitive/scripts) ;; *) return 0 ;; esac  # shared doctor: hw is a sensitive-only step
+  local methods
+  command -v ffmpeg >/dev/null 2>&1 || return 0
+  methods="$(ffmpeg -hide_banner -hwaccels 2>/dev/null | tail -n +2 | tr '\n' ' ')" || return 0
+  [ -n "$methods" ] && notes+=("hw decode methods visible to ffmpeg:$methods (opt-in via scan.py --hwaccel off|auto|cuda|d3d11va|videotoolbox; CPU default; a failing backend warns and retries on CPU)")
+}
+
 # ---- pure-bash JSON helpers (no python3 needed) ----
 jstr() {  # JSON string from $1; non-ASCII/control bytes are dropped so output is always valid
   local s
@@ -281,6 +305,7 @@ for i in "${!r_name[@]}"; do
   [ "${r_name[$i]}" = onnxruntime ] && [ "${r_status[$i]}" = missing ] && onnx_hint
 done
 gpu_note  # S-GPU: one line naming the EPs the scan interpreter can use (or nothing when onnxruntime is absent)
+hw_note  # S-PERF: one line naming the ffmpeg decode methods (or nothing when ffmpeg is absent)
 
 uniq_words() { printf '%s\n' "$@" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' ' | sed 's/ *$//'; }
 

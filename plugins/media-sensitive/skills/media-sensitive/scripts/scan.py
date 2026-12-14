@@ -23,11 +23,25 @@ Usage:
   --no-second-opinion  run the detector alone: NOTHING can then be `sensitive` or `review` (every frame `safe`; S-TIE2 #177 cut: a missing second opinion never flags)
   --models-dir DIR     model cache (default: see fetch_models.py)
   --no-blur            UNBLURRED thumbnails in the report (prints a warning; default is medium blur)
-  --even-points N      evenly spaced video instants (default 20; ignored with --dense)
+  --even-points N       evenly spaced video instants (default 20; ignored with --dense)
   --dense RATE        dense video sampling: RATE uniform instants per second INSTEAD of
                       --even-points (scene frames are still merged the same way). Refused when
                       a video would need more than 600 dense instants (lower RATE or use the
                       default sampling). Costs ~1-3 s per frame: a 10 min video at 1/s is hours.
+  --extract-batch N   video frames per ffmpeg invocation (default 8; S-PERF #215:
+                      was 1 spawn/frame - batching keeps byte-identical frames
+                      for any N, which stays out of plan.json like --jobs)
+  --infer-batch N     frames per onnxruntime session.run per model (default 32;
+                      S-PERF #215: was 1 run/frame - verdicts identical for any N)
+  --hwaccel NAME      opt-in ffmpeg decode acceleration (default off = CPU):
+                      off, auto, cuda (NVIDIA, Linux/Windows, needs the driver),
+                      d3d11va (Windows, any GPU), videotoolbox (macOS, no driver).
+                      auto picks the first method for the OS, else CPU. A backend
+                      runs only when `ffmpeg -hwaccels` lists it; a runtime failure
+                      warns (hwaccel_fallback) and retries the frames on explicit
+                      CPU. Recorded in plan.json/units.jsonl, so changing it
+                      reprocesses every unit. No install, no driver, no admin:
+                      the stock ffmpeg already reports these methods.
   --scene-threshold X  ffmpeg scene-change threshold (default 0.3)
   --tz ZONE            time zone for UTC-based date sources (default: local; e.g. America/Sao_Paulo)
   --jobs N             scan N capture units in parallel (default: CPUs; 1 = serial;
@@ -397,7 +411,8 @@ def _default_jobs():
     return max(1, n)
 
 
-def _scan_unit(g, uid, backend, th, a, work, thumbs_dir, meta, tz, cache, min_age_s, durations=None):
+def _scan_unit(g, uid, backend, th, a, work, thumbs_dir, meta, tz, cache, min_age_s, durations=None,
+               hwstate=None):
     """Scan one capture unit: the body of the old serial loop, now also a thread worker.
 
     Everything touched here is unit-local (own temp PNG names, own thumb name) or
@@ -405,7 +420,7 @@ def _scan_unit(g, uid, backend, th, a, work, thumbs_dir, meta, tz, cache, min_ag
     own lock), so any worker count yields the same unit dict; the caller restores
     submission order and sorts before writing outputs.
     """
-    res = scan_group(g, uid, backend, th, a, work, thumbs_dir, durations)
+    res = scan_group(g, uid, backend, th, a, work, thumbs_dir, durations, hwstate)
     res["id"] = uid
     res["capture_date"], res["date_source"] = resolve_capture(g, meta, tz)
     res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image",
@@ -421,9 +436,10 @@ def rnd(x):
     return None if x is None else round(float(x), 4)
 
 
-def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None):
+def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate=None):
     """Classify every member of one unit. Returns the unit dict (tier, frames, evidence...)."""
     members = g["members"]
+    hw = hwstate["method"] if hwstate else None
     notes = []
     has_other_image = any(ext_of(p) not in ml.VIDEO_EXT and ext_of(p) not in ml.RAW_EXT for p in members)
     frame_rows, member_results = [], []
@@ -456,22 +472,46 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None):
             except fr.DenseCapExceeded as exc:
                 notes.append("%s: dense sampling refused - %s" % (base, exc))
                 continue
-            times = fr.merge_sample_times(base_times, fr.scene_times(path, a.scene_threshold), dur)
+            times = fr.merge_sample_times(base_times, fr.scene_times(path, a.scene_threshold, hwaccel=hw), dur)
         else:
             times = [0.0]
-        for idx, t in enumerate(times):
-            png = os.path.join(work, "%s_%d_%d.png" % (uid, mi, idx))
-            ok = fr.extract_video_frame(path, t, png) if is_video else fr.extract_image(path, png)
-            if not ok:
-                failed += 1
-                continue
-            res = backend.classify(base, idx, png)
-            row = {"file": base, "i": idx, "t": rnd(t), "det_core": rnd(res["det_core"]),
-                   "det_body": rnd(res["det_body"]), "det_covered": rnd(res["det_covered"]),
-                   "second": rnd(res["second"]), "top": res["top"]}
-            row["tier"] = tiers.frame_tier(row, th)
-            rows.append(row)
-            consider(row, png)
+        if is_video:
+            pngs = [os.path.join(work, "%s_%d_%d.png" % (uid, mi, idx)) for idx in range(len(times))]
+            oks, fell_back = fr.extract_video_frames(path, times, pngs, batch=a.extract_batch,
+                                                     hwaccel=hw)
+            if fell_back and hwstate is not None:
+                with hwstate["lock"]:
+                    if not hwstate["warned"]:
+                        hwstate["warned"] = True
+                        sys.stderr.write("warning: hwaccel_fallback: %s decode failed; "
+                                         "retried on CPU\n" % hwstate["requested"])
+            pairs = [(idx, png) for idx, (ok, png) in enumerate(zip(oks, pngs)) if ok]
+            failed = len(times) - len(pairs)
+            if pairs:
+                for (idx, png), res in zip(
+                        pairs, backend.classify_batch([(base, idx, png) for idx, png in pairs],
+                                                      batch=a.infer_batch)):
+                    row = {"file": base, "i": idx, "t": rnd(times[idx]),
+                           "det_core": rnd(res["det_core"]),
+                           "det_body": rnd(res["det_body"]), "det_covered": rnd(res["det_covered"]),
+                           "second": rnd(res["second"]), "top": res["top"]}
+                    row["tier"] = tiers.frame_tier(row, th)
+                    rows.append(row)
+                    consider(row, png)
+        else:
+            for idx, t in enumerate(times):
+                png = os.path.join(work, "%s_%d_%d.png" % (uid, mi, idx))
+                ok = fr.extract_image(path, png)
+                if not ok:
+                    failed += 1
+                    continue
+                res = backend.classify(base, idx, png)
+                row = {"file": base, "i": idx, "t": rnd(t), "det_core": rnd(res["det_core"]),
+                       "det_body": rnd(res["det_body"]), "det_covered": rnd(res["det_covered"]),
+                       "second": rnd(res["second"]), "top": res["top"]}
+                row["tier"] = tiers.frame_tier(row, th)
+                rows.append(row)
+                consider(row, png)
         if failed:
             notes.append("%s: %d of %d frames could not be decoded" % (base, failed, len(times)))
         if rows:
@@ -691,7 +731,7 @@ def export_tie_break(units, th, export_dir, provider, size=384, second_on=True):
     return queue
 
 
-def journal_settings(a, th, second_on, backend):
+def journal_settings(a, th, second_on, backend, hw_requested="off", hw_used="cpu"):
     """Inference-affecting settings: a journal line is reusable only when these
     match. Membership params (roots, --min-age, --exclude-list) are reconciled
     per run instead: dropped units are forgotten, new units are scanned."""
@@ -700,6 +740,7 @@ def journal_settings(a, th, second_on, backend):
             "second_opinion": second_on, "even_points": a.even_points,
             "scene_threshold": a.scene_threshold, "dense_rate": a.dense,
             "blur": not a.no_blur, "tz": a.tz,
+            "hwaccel": hw_requested, "hwaccel_used": hw_used,
             "mock": os.path.abspath(a.mock) if a.mock else None,
             "models_dir": os.path.abspath(a.models_dir) if a.models_dir else None,
             "classifier": backend.info}
@@ -977,6 +1018,16 @@ def main(argv=None):
     ap.add_argument("--models-dir")
     ap.add_argument("--no-blur", action="store_true")
     ap.add_argument("--even-points", type=int, default=20)
+    ap.add_argument("--extract-batch", type=int, default=fr.EXTRACT_BATCH,
+                    help="video frames per ffmpeg invocation (default: %(default)s; "
+                         "frames stay byte-identical for any N)")
+    ap.add_argument("--infer-batch", type=int, default=classify.INFER_BATCH,
+                    help="frames per onnxruntime session.run per model (default: %(default)s; "
+                         "verdicts identical for any N)")
+    ap.add_argument("--hwaccel", default="off",
+                    choices=("off", "auto", "cuda", "d3d11va", "videotoolbox"),
+                    help="opt-in ffmpeg decode acceleration (default: off = CPU; auto tries "
+                         "the OS backend then CPU; a failing backend warns and retries on CPU)")
     ap.add_argument("--dense", type=float, default=None,
                     help="dense video sampling rate (instants per second, replaces --even-points)")
     ap.add_argument("--scene-threshold", type=float, default=0.3)
@@ -1000,6 +1051,10 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.dense is not None and a.dense <= 0:
         ap.error("--dense needs a positive rate (samples per second)")
+    if (a.extract_batch or 0) < 1:
+        ap.error("--extract-batch must be >= 1")
+    if (a.infer_batch or 0) < 1:
+        ap.error("--infer-batch must be >= 1")
     if not a.mock:
         rc = _maybe_reexec(sys.argv[1:] if argv is None else argv)
         if rc:
@@ -1062,6 +1117,17 @@ def main(argv=None):
         sys.exit("bad --gpu-provider: %s" % exc)
     if getattr(backend, "gpu_warning", None):
         sys.stderr.write("warning: %s\n" % backend.gpu_warning)
+    try:
+        hw_requested = fr.normalize_hwaccel(a.hwaccel)
+    except ValueError as exc:
+        sys.exit("bad --hwaccel: %s" % exc)
+    hw_method = fr.resolve_hwaccel(hw_requested, fr.hwaccels())
+    if hw_requested != "off" and hw_method is None:
+        sys.stderr.write("warning: hwaccel %s unavailable on this machine (CPU used)\n"
+                         % hw_requested)
+    hw_used = hw_method or "cpu"
+    hwstate = {"method": hw_method, "requested": hw_requested,
+               "warned": False, "lock": threading.Lock()}
     if a.no_blur:
         sys.stderr.write("WARNING: --no-blur: report thumbnails will NOT be blurred. Keep the report private.\n")
     th = tiers.thresholds(a.sensitive_at, a.review_at)
@@ -1168,7 +1234,7 @@ def main(argv=None):
     # meta was already read above (grouping needs the same capture evidence); reuse it
     # for the capture dates.
     second_on = not a.no_second_opinion and (backend.name != "mock" or backend.second_on)
-    want_journal = journal_settings(a, th, second_on, backend)
+    want_journal = journal_settings(a, th, second_on, backend, hw_requested, hw_used)
     journal_path = os.path.join(out, JOURNAL_NAME)
     tasks = [(g, hashlib.sha256(g["members"][0].encode("utf-8", "surrogateescape")).hexdigest()[:16])
              for g in units_in]
@@ -1254,7 +1320,8 @@ def main(argv=None):
             with ThreadPoolExecutor(max_workers=min(jobs, len(todo)),
                                     thread_name_prefix="unit") as ex:
                 futs = {ex.submit(_scan_unit, g, uid, backend, th, a, work, thumbs_dir,
-                                  meta, tz, cache, a.min_age * 60, durations): uid for g, uid in todo}
+                                  meta, tz, cache, a.min_age * 60, durations, hwstate): uid
+                        for g, uid in todo}
                 try:
                     for f in as_completed(futs):
                         u = f.result()
@@ -1273,7 +1340,7 @@ def main(argv=None):
             try:
                 for g, uid in todo:
                     u = _scan_unit(g, uid, backend, th, a, work, thumbs_dir,
-                                   meta, tz, cache, a.min_age * 60, durations)
+                                   meta, tz, cache, a.min_age * 60, durations, hwstate)
                     units.append(u)
                     append_journal(jf, u)
                     n_new += 1
@@ -1296,6 +1363,7 @@ def main(argv=None):
     settings = {"thresholds": {k: round(v, 4) for k, v in sorted(th.items())},
                 "min_age_min": a.min_age, "even_points": a.even_points, "dense_rate": a.dense,
                 "scene_threshold": a.scene_threshold,
+                "hwaccel": hw_requested, "hwaccel_used": hw_used,
                 "exclude_list": exclude_src,
                 "exclude_list_unmatched": len(unmatched),
                 "second_opinion": second_on,

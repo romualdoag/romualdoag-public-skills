@@ -6,10 +6,25 @@ import json
 import os
 import re
 import subprocess
+import sys
 
 FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
 MAX_SIDE = 1024
 DENSE_CAP = 600  # max dense sample instants per video (see dense_times; also documented in references/thresholds.md)
+EXTRACT_BATCH = 8  # video frames per ffmpeg invocation (S-PERF #215; was 1 spawn/frame)
+
+# Opt-in decode acceleration (S-PERF #215; CPU stays the default). Methods are
+# ffmpeg `-hwaccels` names: cuda (NVIDIA, Linux/Windows, needs the driver),
+# d3d11va (Windows, any GPU), videotoolbox (macOS, no driver needed).
+HWACCEL_CHOICES = ("off", "auto", "cuda", "d3d11va", "videotoolbox")
+_AUTO_ORDER = {"win32": ("cuda", "d3d11va"),
+               "darwin": ("videotoolbox",)}
+_DEFAULT_AUTO_ORDER = ("cuda", "d3d11va", "videotoolbox")
+# Test seams (mirroring media-convert's MEDIA_CONVERT_APPLY_FORCE_HW): FORCE_HW
+# pretends a backend is reported (no probing); FAIL_HW pretends every hwaccel
+# invocation fails, so the explicit-CPU retry is exercisable on GPU-less CI.
+FORCE_HW_ENV = "MEDIA_SENSITIVE_FORCE_HW"
+FAIL_HW_ENV = "MEDIA_SENSITIVE_FAIL_HW"
 
 
 class DenseCapExceeded(ValueError):
@@ -54,9 +69,10 @@ def dense_times(duration, rate):
     return [(i + 0.5) / rate for i in range(n)]
 
 
-def scene_times(path, threshold=0.3, timeout=3600):
-    cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-i", path, "-an", "-vf",
-           "select='gt(scene,%g)',showinfo" % threshold, "-f", "null", "-"]
+def scene_times(path, threshold=0.3, timeout=3600, hwaccel=None):
+    cmd = ["ffmpeg", "-nostdin", "-hide_banner"] + hwaccel_input_args(hwaccel) + \
+        ["-i", path, "-an", "-vf",
+         "select='gt(scene,%g)',showinfo" % threshold, "-f", "null", "-"]
     p = run(cmd, timeout)
     return sorted(float(m) for m in re.findall(r"pts_time:([0-9.]+)", p.stderr))
 
@@ -76,6 +92,64 @@ def merge_sample_times(even, scene, duration, window=0.5, cap=60, after_cut=0.08
     return sorted(chosen)
 
 
+def normalize_hwaccel(value):
+    """Canonical hwaccel key ('off'|'auto'|'cuda'|'d3d11va'|'videotoolbox'). Raises ValueError."""
+    key = (value or "").strip().lower()
+    if key in HWACCEL_CHOICES:
+        return key
+    raise ValueError(
+        "unknown --hwaccel %r (expected one of: %s)" % (value, "|".join(HWACCEL_CHOICES)))
+
+
+def hwaccels(ffmpeg="ffmpeg"):
+    """Method names from `ffmpeg -hwaccels` (empty set when unreadable)."""
+    try:
+        p = subprocess.run([ffmpeg, "-hide_banner", "-hwaccels"], capture_output=True,
+                           text=True, errors="replace", stdin=subprocess.DEVNULL, timeout=60)
+    except OSError:
+        return set()
+    if p.returncode != 0:
+        return set()
+    return {ln.strip().split()[0] for ln in p.stdout.splitlines()
+            if ln.strip() and not ln.startswith("Hardware")}
+
+
+def resolve_hwaccel(requested="off", available=(), platform=None):
+    """Decode method name or None (CPU). Never raises.
+
+    `available` = ffmpeg -hwaccels output; `auto` picks the first method for
+    the OS (CUDA first on Windows/Linux, VideoToolbox on macOS). CPU is the
+    default and the only fallback: a missing/unusable backend means CPU, never
+    a re-resolved `auto`. The FORCE_HW seam pretends a backend is reported
+    (tests on GPU-less CI); the FAIL_HW seam (extract path) pretends it fails.
+    """
+    forced = (os.environ.get(FORCE_HW_ENV) or "").strip()
+    if forced:
+        key = normalize_hwaccel(forced)
+        if key == "off":
+            return None
+        if key != "auto":
+            return key
+        requested = "auto"
+    key = normalize_hwaccel(requested)
+    if key == "off":
+        return None
+    have = set(available or ())
+    if key == "auto":
+        plat = sys.platform if platform is None else platform
+        order = _AUTO_ORDER.get(plat, _DEFAULT_AUTO_ORDER)
+        for cand in order:
+            if cand in have:
+                return cand
+        return None
+    return key if key in have else None
+
+
+def hwaccel_input_args(method):
+    """ffmpeg input args for a resolved decode method ([] = CPU)."""
+    return ["-hwaccel", method] if method else []
+
+
 def extract_image(path, out_png):
     """Decode a still image to a PNG of at most MAX_SIDE. Returns True on success."""
     ext = os.path.splitext(path)[1].lower().lstrip(".")
@@ -91,9 +165,61 @@ def extract_image(path, out_png):
     return p.returncode == 0 and os.path.isfile(out_png)
 
 
-def extract_video_frame(path, t, out_png):
-    p = run(FF + ["-ss", "%.3f" % t, "-i", path, "-frames:v", "1", "-an", "-vf", SCALE, out_png], 300)
-    return p.returncode == 0 and os.path.isfile(out_png) and os.path.getsize(out_png) > 0
+def extract_video_frame(path, t, out_png, hwaccel=None):
+    oks, _ = extract_video_frames(path, [t], [out_png], batch=1, hwaccel=hwaccel)
+    return oks[0]
+
+
+def _extract_chunk(path, times, out_pngs, hwaccel=None, timeout=300):
+    """One ffmpeg invocation decoding len(times) frames (one input seek per
+    instant, one mapped output per frame, same SCALE filter as the serial
+    path, so bytes are identical). Returns per-frame success."""
+    cmd = list(FF)
+    for t in times:
+        cmd += ["-ss", "%.3f" % t] + hwaccel_input_args(hwaccel) + ["-i", path]
+    for i, out in enumerate(out_pngs):
+        cmd += ["-map", "%d:v" % i, "-frames:v", "1", "-an", "-vf", SCALE, out]
+    p = run(cmd, timeout)
+    if p.returncode != 0:
+        return [False] * len(times)
+    return [os.path.isfile(o) and os.path.getsize(o) > 0 for o in out_pngs]
+
+
+def extract_video_frames(path, times, out_pngs, batch=None, hwaccel=None, timeout=300):
+    """Extract one PNG per instant with ceil(n/batch) ffmpeg invocations.
+
+    Returns (oks, fell_back): per-frame success, and whether a failed hwaccel
+    chunk was retried on explicit CPU (never a re-resolved `auto`). The
+    FAIL_HW seam pretends every hwaccel chunk fails, so the CPU retry is
+    exercisable where no GPU exists.
+    """
+    n = len(times)
+    if n == 0:
+        return [], False
+    if batch is None:
+        batch = EXTRACT_BATCH
+    if batch < 1:
+        raise ValueError("batch must be >= 1, got %r" % (batch,))
+    if len(out_pngs) != n:
+        raise ValueError("times (%d) and outputs (%d) must match" % (n, len(out_pngs)))
+    oks, fell_back = [False] * n, False
+    for start in range(0, n, batch):
+        sl = slice(start, start + batch)
+        if hwaccel is None:
+            chunk_ok = _extract_chunk(path, times[sl], out_pngs[sl], None, timeout)
+        else:
+            k = min(start + batch, n) - start
+            hw_ok = [False] * k if os.environ.get(FAIL_HW_ENV) == "1" \
+                else _extract_chunk(path, times[sl], out_pngs[sl], hwaccel, timeout)
+            if all(hw_ok):
+                chunk_ok = hw_ok
+            else:
+                cpu_ok = _extract_chunk(path, times[sl], out_pngs[sl], None, timeout)
+                if any(c and not h for c, h in zip(cpu_ok, hw_ok)):
+                    fell_back = True
+                chunk_ok = cpu_ok
+        oks[sl] = chunk_ok
+    return oks, fell_back
 
 
 def make_thumb(src_png, out_jpg, blur=True, size=256, sigma=10):

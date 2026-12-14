@@ -746,6 +746,298 @@ def cuda_runtime_tests(work):
               False, "doctor --json unparsable: %s" % exc)
 
 
+def s_perf_215_tests(work):
+    """S-PERF (#215): decode-bound scan (CPU 100%, GPU <10%).
+
+    (1) N frames per ffmpeg invocation (was: 1 spawn/frame);
+    (2) batched onnx inference (was: session.run per frame);
+    (3) opt-in hwaccel decode (cuda/d3d11va/videotoolbox, CPU default).
+    Fails on the previous scripts (no extract_video_frames /
+    classify_batch / --hwaccel: AttributeError or argparse exit 2)."""
+    # ---- (1) batched extraction: fewer spawns, identical bytes ----
+    check("perf: EXTRACT_BATCH exists and batches (>1 frame per invocation)",
+          getattr(fr, "EXTRACT_BATCH", 1) > 1)
+    if not all(hasattr(fr, n) for n in ("extract_video_frames", "normalize_hwaccel",
+                                        "resolve_hwaccel", "hwaccel_input_args")) \
+            or not hasattr(cl.MockBackend, "classify_batch"):
+        check("perf: batch/hwaccel APIs present (fail-before: missing on old code)", False)
+        return
+    vlib = os.path.join(work, "perf_lib")
+    vid(os.path.join(vlib, "clip.mp4"), dur=8)
+    src = os.path.join(vlib, "clip.mp4")
+    times = fr.even_points(6.0, 20)  # inside the 8 s clip (last-frame seek at EOF is flaky)
+    serial_pngs = [os.path.join(work, "perf_serial_%02d.png" % i) for i in range(len(times))]
+    batched_pngs = [os.path.join(work, "perf_batched_%02d.png" % i) for i in range(len(times))]
+    calls = {"n": 0}
+    orig_run = fr.run
+
+    def counting(cmd, timeout=600):
+        calls["n"] += 1
+        return orig_run(cmd, timeout=timeout)
+
+    fr.run = counting
+    try:
+        for t, png in zip(times, serial_pngs):
+            assert fr.extract_video_frame(src, t, png), "serial extract failed"
+        n_serial = calls["n"]
+        calls["n"] = 0
+        oks, fell_back = fr.extract_video_frames(src, times, batched_pngs, batch=8)
+        n_batched = calls["n"]
+    finally:
+        fr.run = orig_run
+    check("perf: one serial spawn per frame (%d runs for %d frames)" % (n_serial, len(times)),
+          n_serial == len(times), "%d != %d" % (n_serial, len(times)))
+    check("perf: batched extraction needs ceil(n/batch) spawns, not n",
+          oks == [True] * len(times) and fell_back is False
+          and n_batched == (len(times) + 7) // 8 and n_batched < n_serial,
+          "oks=%s fell_back=%s serial=%d batched=%d" % (oks[:3], fell_back, n_serial, n_batched))
+    same = all(open(a, "rb").read() == open(b, "rb").read()
+               for a, b in zip(serial_pngs, batched_pngs))
+    check("perf: batched frames are byte-identical to serial frames", same)
+    check("perf: empty instant list extracts nothing and spawns nothing",
+          fr.extract_video_frames(src, [], []) == ([], False))
+    try:
+        fr.extract_video_frames(src, [0.5], [os.path.join(work, "x.png")], batch=0)
+        bad_batch = False
+    except ValueError:
+        bad_batch = True
+    check("perf: extract batch < 1 is refused (ValueError)", bad_batch)
+    try:
+        fr.extract_video_frames(src, [0.5, 1.0], [os.path.join(work, "x.png")])
+        bad_len = False
+    except ValueError:
+        bad_len = True
+    check("perf: times/outputs length mismatch is refused (ValueError)", bad_len)
+
+    # ---- (2) batched inference: one session.run per model per batch ----
+    mock_path = write_json(os.path.join(work, "perf_mock.json"), {"files": {
+        "clip.mp4": {"frames": {str(i): {"det_core": 0.02, "second": 0.05}
+                                for i in range(len(times))}}}})
+    mock = cl.MockBackend(mock_path)
+    items = [("clip.mp4", i, p) for i, p in enumerate(serial_pngs)]
+    single = [mock.classify(k, i, p) for k, i, p in items]
+    check("perf: MockBackend.classify_batch matches per-frame classify",
+          mock.classify_batch(items) == single)
+    log_path = os.path.join(work, "perf_calls.jsonl")
+    mock2 = cl.MockBackend(write_json(os.path.join(work, "perf_mock2.json"),
+                                      {"call_log": log_path, "files": {
+                                          "clip.mp4": {"det_core": 0.02, "second": 0.05}}}))
+    mock2.classify_batch(items[:3])
+    check("perf: batched mock calls keep one call_log line per frame",
+          os.path.isfile(log_path)
+          and len(open(log_path, encoding="utf-8").read().splitlines()) == 3)
+    try:
+        import numpy as _np
+        have_np = True
+    except ImportError:
+        have_np = False
+    if have_np:
+        rb = cl.RealBackend.__new__(cl.RealBackend)
+        rb.np = _np
+
+        class _In:
+            @property
+            def name(self):
+                return "x"
+
+        class _Sess:
+            def __init__(self, out_fn):
+                self.calls = 0
+                self._out = out_fn
+
+            def get_inputs(self):
+                return [_In()]
+
+            def run(self, _a, feeds):
+                self.calls += 1
+                return [self._out(feeds["x"].shape[0])]
+
+        ncls = len(cl.NUDENET_LABELS)
+
+        def det_out(n):
+            a = _np.full((n, 4 + ncls, 5), 0.1, dtype=_np.float32)
+            a[:, 0, 0] = 160.0
+            a[:, 1, 0] = 160.0
+            a[:, 2, 0] = 100.0
+            a[:, 3, 0] = 100.0
+            a[:, 4 + 3, 0] = 0.9  # FEMALE_BREAST_EXPOSED (core)
+            return a
+
+        rb.det = _Sess(det_out)
+        rb.sec = _Sess(lambda n: _np.array([[0.2, 1.5]] * n, dtype=_np.float32))
+        rb.pre = {"size": 224, "mean": [0.485, 0.456, 0.406],
+                  "std": [0.229, 0.224, 0.225], "nsfw_index": 1}
+        per_frame = [rb.classify("clip.mp4", i, p) for i, p in enumerate(serial_pngs[:4])]
+        n_det_single, n_sec_single = rb.det.calls, rb.sec.calls
+        rb.det.calls = rb.sec.calls = 0
+        batched = rb.classify_batch([("clip.mp4", i, p) for i, p in enumerate(serial_pngs[:4])])
+        check("perf: RealBackend batch runs each session once, not once per frame",
+              n_det_single == 4 and n_sec_single == 4
+              and rb.det.calls == 1 and rb.sec.calls == 1,
+              "single=(%d,%d) batch=(%d,%d)" % (n_det_single, n_sec_single, rb.det.calls, rb.sec.calls))
+        check("perf: RealBackend batched verdicts equal per-frame verdicts", batched == per_frame)
+        rb.det.calls = rb.sec.calls = 0
+        chunked = rb.classify_batch(
+            [("clip.mp4", i, p) for i, p in enumerate(serial_pngs[:5])], batch=2)
+        check("perf: RealBackend chunks oversized batches (5 frames / batch 2 = 3 runs)",
+              rb.det.calls == 3 and rb.sec.calls == 3
+              and chunked == [rb.classify("clip.mp4", i, p) for i, p in enumerate(serial_pngs[:5])])
+    else:
+        check("perf: RealBackend batch needs numpy (skipped here, covered where numpy exists)", True)
+
+    # ---- (3) hwaccel decode: pure resolution ----
+    try:
+        fr.normalize_hwaccel("tpu")
+        hw_bad = False
+    except ValueError:
+        hw_bad = True
+    check("perf: normalize_hwaccel refuses an unknown backend (ValueError)", hw_bad)
+    check("perf: normalize_hwaccel canonicalizes names (case-insensitive)",
+          fr.normalize_hwaccel("CUDA") == "cuda" and fr.normalize_hwaccel("D3D11VA") == "d3d11va"
+          and fr.normalize_hwaccel("VideoToolbox") == "videotoolbox"
+          and fr.normalize_hwaccel("off") == "off" and fr.normalize_hwaccel("auto") == "auto")
+    res = fr.resolve_hwaccel
+    check("perf: hwaccel off is always CPU (no decode flag)",
+          res("off", {"cuda", "d3d11va", "videotoolbox"}) is None
+          and fr.hwaccel_input_args(None) == [])
+    check("perf: a named backend resolves only when ffmpeg reports it",
+          res("cuda", {"cuda"}) == "cuda" and res("cuda", set()) is None)
+    check("perf: auto prefers the platform backend (cuda/linux, d3d11va/win32, videotoolbox/darwin)",
+          res("auto", {"cuda", "d3d11va", "videotoolbox"}, "linux") == "cuda"
+          and res("auto", {"cuda", "d3d11va"}, "win32") == "cuda"
+          and res("auto", {"d3d11va"}, "win32") == "d3d11va"
+          and res("auto", {"videotoolbox"}, "darwin") == "videotoolbox"
+          and res("auto", set(), "linux") is None)
+    check("perf: hwaccel input args are a single -hwaccel flag before -i",
+          fr.hwaccel_input_args("cuda") == ["-hwaccel", "cuda"])
+    # hwaccel failure falls back to explicit CPU (never re-resolves): stub the
+    # hw invocation as failed and check the retry decodes on CPU.
+    seen = []
+    orig_run2 = fr.run
+
+    def fail_hw(cmd, timeout=600):
+        seen.append(list(cmd))
+        if "-hwaccel" in cmd:
+            class _P:
+                returncode = 1
+                stdout = ""
+                stderr = "Cannot load CUDA"
+            return _P()
+        return orig_run2(cmd, timeout=timeout)
+
+    fr.run = fail_hw
+    try:
+        outs = [os.path.join(work, "perf_hw_%d.png" % i) for i in range(3)]
+        oks, fell_back = fr.extract_video_frames(
+            src, [0.5, 1.0, 1.5], outs, batch=8, hwaccel="cuda")
+    finally:
+        fr.run = orig_run2
+    hw_cmds = [c for c in seen if "-hwaccel" in c]
+    cpu_cmds = [c for c in seen if "-hwaccel" not in c]
+    check("perf: hwaccel failure retries the chunk on explicit CPU (no silent drop)",
+          oks == [True, True, True] and fell_back is True
+          and hw_cmds and cpu_cmds and all("-hwaccel" not in c for c in cpu_cmds),
+          "oks=%s fell_back=%s hw=%d cpu=%d" % (oks, fell_back, len(hw_cmds), len(cpu_cmds)))
+    check("perf: pure CPU extraction never reports a fallback",
+          fr.extract_video_frames(src, [0.5], [os.path.join(work, "perf_cpu.png")],
+                                  hwaccel=None)[1] is False)
+
+    # ---- scan wiring: flags, journal, fallback e2e ----
+    lib = os.path.join(work, "perf_scan_lib")
+    img(os.path.join(lib, "still.jpg"))
+    vid(os.path.join(lib, "movie.mp4"), dur=3)
+    mock = write_json(os.path.join(work, "perf_scan_mock.json"), {"files": {
+        "still.jpg": {"det_core": 0.02, "second": 0.05},
+        "movie.mp4": {"det_core": 0.02, "second": 0.05}}})
+    base = ["--min-age", "0", "--progress", "off"]
+    ref_out = os.path.join(work, "perf_ref")
+    r = scan([lib], ref_out, mock, base)
+    check("perf: default scan runs (CPU decode)", r.returncode == 0, r.stderr[-300:])
+    if r.returncode != 0:
+        return
+    ref_plan = plan_of(ref_out)
+    ref_tiers = sorted((u["id"], u["tier"]) for u in ref_plan["units"])
+    check("perf: default scan records hwaccel off (CPU) in plan.json",
+          ref_plan["settings"].get("hwaccel") == "off"
+          and ref_plan["settings"].get("hwaccel_used") == "cpu",
+          str({k: ref_plan["settings"].get(k) for k in ("hwaccel", "hwaccel_used")}))
+    r = scan([lib], os.path.join(work, "perf_bogus"), mock, base + ["--hwaccel", "tpu"])
+    check("perf: an unknown hwaccel backend is refused (exit 2, names the flag)",
+          r.returncode == 2 and "hwaccel" in (r.stderr + r.stdout),
+          "rc=%s err=%s" % (r.returncode, (r.stderr + r.stdout)[-300:]))
+    # forced-HW + forced-fail seams: simulate a box where detection passes but
+    # the driver fails at runtime (macOS VideoToolbox lesson: the retry must
+    # aim at explicit CPU, never re-resolve auto).
+    env = {"MEDIA_SENSITIVE_FORCE_HW": "cuda", "MEDIA_SENSITIVE_FAIL_HW": "1"}
+    fb_out = os.path.join(work, "perf_fb")
+    r = scan([lib], fb_out, mock, base + ["--hwaccel", "cuda"], env=env)
+    fb_tiers = sorted((u["id"], u["tier"]) for u in plan_of(fb_out)["units"]) \
+        if r.returncode == 0 else []
+    fb_warn = [l for l in r.stderr.splitlines() if "hwaccel_fallback" in l]
+    check("perf: hwaccel runtime failure falls back to CPU with identical verdicts",
+          r.returncode == 0 and fb_tiers == ref_tiers and fb_warn
+          and all("cuda" in l for l in fb_warn),
+          "rc=%s tiers=%s warn=%s" % (r.returncode, fb_tiers, fb_warn[-1:] if fb_warn else []))
+    check("perf: P12 - the fallback warning names the backend, never a scanned path",
+          bool(fb_warn) and all("perf_scan_lib" not in l for l in fb_warn), str(fb_warn[-1:]))
+    r = scan([lib], os.path.join(work, "perf_hwcpu"), mock,
+             base + ["--hwaccel", "cuda"], env={"MEDIA_SENSITIVE_FORCE_HW": "cuda"})
+    check("perf: a working hwaccel path keeps mock verdicts",
+          r.returncode == 0
+          and sorted((u["id"], u["tier"]) for u in plan_of(os.path.join(work, "perf_hwcpu"))["units"])
+          == ref_tiers, r.stderr[-300:])
+    # changing the decode backend reprocesses every unit (journal settings)
+    hout = os.path.join(work, "perf_hres")
+    scan([lib], hout, mock, base)
+    r = scan([lib], hout, mock, base + ["--hwaccel", "cuda"])
+    check("perf: changing --hwaccel reprocesses every unit (journal settings)",
+          r.returncode == 0 and "reprocessing every unit" in r.stderr, r.stderr[-300:])
+    # batch sizes never change verdicts (kept out of settings like --jobs)
+    bout = {}
+    for flag, val, tag in (("--extract-batch", "1", "eb1"), ("--infer-batch", "2", "ib2")):
+        out = os.path.join(work, "perf_" + tag)
+        bout[tag] = out
+        r = scan([lib], out, mock, base + [flag, val])
+        check("perf: %s %s runs with identical verdicts" % (flag, val),
+              r.returncode == 0
+              and sorted((u["id"], u["tier"]) for u in plan_of(out)["units"]) == ref_tiers,
+              r.stderr[-300:])
+    check("perf: --extract-batch 1 is byte-identical to the default plan",
+          open(os.path.join(bout["eb1"], "plan.json"), "rb").read()
+          == open(os.path.join(ref_out, "plan.json"), "rb").read())
+    for flag in ("--extract-batch", "--infer-batch"):
+        r = scan([lib], os.path.join(work, "perf_bad"), mock, base + [flag, "0"])
+        check("perf: %s 0 is refused" % flag, r.returncode != 0)
+    # ---- prereq automation (per-OS/vendor decode installs; consent-gated) ----
+    req = os.path.join(SCRIPTS, "requirements.tsv")
+    rows = {}
+    with open(req, encoding="utf-8") as fh:
+        for line in fh:
+            cols = line.rstrip("\n").split("\t")
+            if cols and not cols[0].startswith("#"):
+                rows[cols[0]] = cols
+    check("perf prereqs: requirements.tsv has the hw-decode rows",
+          all(k in rows for k in ("hw-decode-cuda", "hw-decode-d3d11va", "hw-decode-videotoolbox")),
+          str(sorted(rows)))
+    check("perf prereqs: hw rows are optional and their checks probe via ffmpeg",
+          all(rows[k][1] == "optional" and rows[k][2].startswith("command -v ffmpeg")
+              and ("probe_hw_cuda" in rows[k][2] or "probe_hw_d3d11va" in rows[k][2]
+                   or "probe_hw_videotoolbox" in rows[k][2])
+              for k in ("hw-decode-cuda", "hw-decode-d3d11va", "hw-decode-videotoolbox")))
+    doc_src = open(os.path.join(SCRIPTS, "check_prereqs.sh"), encoding="utf-8").read()
+    check("perf prereqs: doctor defines + exports the hw decode probes",
+          all(fn in doc_src for fn in ("probe_hw_cuda()", "probe_hw_d3d11va()",
+                                       "probe_hw_videotoolbox()", "probe_hw_method()"))
+          and "probe_hw_cuda probe_hw_d3d11va probe_hw_videotoolbox" in doc_src)
+    skill = open(os.path.join(ROOT, "skills", "media-sensitive", "SKILL.md"),
+                 encoding="utf-8").read()
+    check("perf docs: SKILL.md documents --hwaccel with the per-OS/vendor matrix + measure recipe",
+          "--hwaccel" in skill and "videotoolbox" in skill and "d3d11va" in skill
+          and "wall" in skill.lower() and "CPU" in skill)
+    check("perf docs: DEVLOG logs the S-PERF loop (#215)",
+          "#215" in open(os.path.join(ROOT, "DEVLOG.md"), encoding="utf-8").read())
+
+
 def resume_tests(work):
     """S-RESUME (#146): incremental journal (units.jsonl, append+fsync per unit)
     + resume. Interrupting mid-run and resuming yields byte-identical
@@ -1468,6 +1760,7 @@ def run(work):
     jobs_tests(work)
     gpu_provider_tests(work)
     cuda_runtime_tests(work)
+    s_perf_215_tests(work)
     resume_tests(work)
     resume_exif_cache_tests(work)
     par2_tests(work)

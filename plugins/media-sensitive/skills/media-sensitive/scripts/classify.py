@@ -36,6 +36,7 @@ BODY = ("BUTTOCKS_EXPOSED",)
 COVERED = ("FEMALE_GENITALIA_COVERED", "FEMALE_BREAST_COVERED")
 DET_SIZE = 320
 DET_SCORE, DET_IOU = 0.25, 0.45
+INFER_BATCH = 32  # frames per onnxruntime session.run (S-PERF #215; was 1 run/frame)
 
 # S-GPU (#182): opt-in onnxruntime ExecutionProviders. CPU is the default and
 # the only path CI exercises (runners have no GPU). GPU backends activate only
@@ -134,6 +135,18 @@ class MockBackend:
                "second": None}
         if self.second_on and rec.get("second") is not None:
             out["second"] = float(rec["second"])
+        return out
+
+    def classify_batch(self, items, batch=None):
+        """One classify() per item, chunked like RealBackend so --infer-batch
+        is exercised on the mock path too. items: [(key, idx, png), ...]."""
+        if batch is None:
+            batch = INFER_BATCH
+        if batch < 1:
+            raise ValueError("batch must be >= 1, got %r" % (batch,))
+        out = []
+        for start in range(0, len(items), batch):
+            out.extend(self.classify(k, i, p) for k, i, p in items[start:start + batch])
         return out
 
 
@@ -239,30 +252,68 @@ class RealBackend:
                      "gpu_provider": self.gpu_requested, "gpu_used": self.gpu_used,
                      "execution_providers": list(self.providers)}
 
-    def _detect(self, png):
+    def _pre_det(self, png):
         np = self.np
         raw = fr.raw_rgb(png, DET_SIZE, DET_SIZE, pad_square=True)
         x = np.frombuffer(raw, dtype=np.uint8).reshape(DET_SIZE, DET_SIZE, 3).transpose(2, 0, 1)
-        x = (x.astype(np.float32) / 255.0)[None]
-        out = self.det.run(None, {self.det.get_inputs()[0].name: x})[0]
+        return x.astype(np.float32) / 255.0
+
+    def _detect(self, png):
+        out = self.det.run(None, {self.det.get_inputs()[0].name: self._pre_det(png)[None]})[0]
         return summarize(decode_yolo(out))
 
-    def _second(self, png):
+    def _detect_batch(self, pngs):
+        """One session.run for the whole batch (S-PERF #215)."""
+        x = self.np.stack([self._pre_det(p) for p in pngs])
+        out = self.det.run(None, {self.det.get_inputs()[0].name: x})[0]
+        return [summarize(decode_yolo(out[i:i + 1])) for i in range(len(pngs))]
+
+    def _pre_sec(self, png):
         np = self.np
         s = self.pre["size"]
         raw = fr.raw_rgb(png, s, s)
         x = np.frombuffer(raw, dtype=np.uint8).reshape(s, s, 3).astype(np.float32) / 255.0
         x = (x - np.array(self.pre["mean"], dtype=np.float32)) / np.array(self.pre["std"], dtype=np.float32)
-        x = x.transpose(2, 0, 1)[None].astype(np.float32)
-        logits = self.sec.run(None, {self.sec.get_inputs()[0].name: x})[0].reshape(-1)
+        return x.transpose(2, 0, 1).astype(np.float32)
+
+    def _second(self, png):
+        logits = self.sec.run(None, {self.sec.get_inputs()[0].name: self._pre_sec(png)[None]})[0].reshape(-1)
         if logits.size != 2:
             raise RuntimeError("second-opinion model returned %d outputs, expected 2" % logits.size)
         return float(softmax(logits)[self.pre["nsfw_index"]])
+
+    def _second_batch(self, pngs):
+        """One session.run for the whole batch (S-PERF #215)."""
+        x = self.np.stack([self._pre_sec(p) for p in pngs])
+        logits = self.sec.run(None, {self.sec.get_inputs()[0].name: x})[0]
+        if logits.ndim != 2 or logits.shape[0] != len(pngs) or logits.shape[1] != 2:
+            raise RuntimeError("second-opinion model returned shape %s, expected (%d, 2)"
+                               % (logits.shape, len(pngs)))
+        return [float(softmax(row)[self.pre["nsfw_index"]]) for row in logits]
 
     def classify(self, key, idx, png):
         res = self._detect(png)
         res["second"] = self._second(png) if self.sec is not None else None
         return res
+
+    def classify_batch(self, items, batch=None):
+        """Classify [(key, idx, png), ...] with one session.run per model per
+        chunk (S-PERF #215). Returns results aligned with items."""
+        if batch is None:
+            batch = INFER_BATCH
+        if batch < 1:
+            raise ValueError("batch must be >= 1, got %r" % (batch,))
+        out = []
+        for start in range(0, len(items), batch):
+            chunk = items[start:start + batch]
+            pngs = [p for _, _, p in chunk]
+            dets = self._detect_batch(pngs)
+            secs = self._second_batch(pngs) if self.sec is not None else [None] * len(chunk)
+            for det, sec in zip(dets, secs):
+                res = dict(det)
+                res["second"] = sec
+                out.append(res)
+        return out
 
 
 def load_backend(mock=None, models_dir=None, second_opinion=True, gpu_provider="cpu"):

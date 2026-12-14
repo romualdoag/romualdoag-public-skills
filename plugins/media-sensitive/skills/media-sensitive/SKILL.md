@@ -122,6 +122,27 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    unit. Same weights on every provider. CI runs CPU + `--mock` only.
    To measure the gain on the user's library, run the same scan twice
    (CPU, then `--gpu-provider cuda|dml|coreml`) and compare the wall time.
+   **Decode + batching (S-PERF #215, opt-in hwaccel, CPU default):** video
+   frames extract in batches (`--extract-batch N`, default 8: N frames per
+   ffmpeg invocation instead of 1 spawn/frame) and inference runs batched
+   (`--infer-batch N`, default 32: one onnxruntime `session.run` per model
+   per batch instead of per frame); frames stay byte-identical and verdicts
+   identical for any N, so both stay out of `plan.json`/`units.jsonl` like
+   `--jobs`. `scan.py --hwaccel off|auto|cuda|d3d11va|videotoolbox`
+   (default `off` = CPU) decodes video through the GPU: `cuda` (NVIDIA,
+   Linux + Windows, needs the driver), `d3d11va` (Windows, any DirectX 11
+   GPU), `videotoolbox` (macOS, no driver), `auto` (first method for the OS,
+   else CPU). A backend runs only when `ffmpeg -hwaccels` lists it; a runtime
+   failure warns (`hwaccel_fallback: <backend> ...`) and retries the frames on
+   explicit CPU (never re-resolves `auto`). Nothing is installed, no driver,
+   no admin: the stock ffmpeg already reports these methods (Gyan Full on
+   Windows); `check_prereqs.sh --json` reports the `hw-decode-*` rows and the
+   methods this ffmpeg sees. The backend is recorded in
+   `plan.json`/`units.jsonl`, so changing it reprocesses every unit. To
+   measure the gain, run the same scan twice on a fixed subset (CPU, then
+   `--hwaccel cuda|d3d11va|videotoolbox`) and compare the wall time; inference
+   is a small fraction, so expect the CPU to drop and the GPU to rise above
+   10% only when decode was the bottleneck.
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos). For labelling at scale use the local review UI (stdlib only,
