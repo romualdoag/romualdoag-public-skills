@@ -271,6 +271,17 @@ class ScanArgs(Tmp):
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("symlink", (r.stdout + r.stderr).lower())
 
+    def test_help_exits_zero_with_usage(self):
+        # DOC-AUDIT #184 ALTA: scan documents 10 flags but -h/--help died as
+        # "unknown option". Both must print the module usage and exit 0.
+        for flag in ("-h", "--help"):
+            r = subprocess.run([sys.executable, "-I",
+                                os.path.join(SCRIPTS, "scan.py"), flag],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{flag}: {r.stderr[-1000:]}")
+            self.assertIn("Usage:", r.stdout)
+            self.assertFalse(os.path.exists(self.p("out")))
+
 
 @unittest.skipUnless(HAVE_TOOLS, "needs ffmpeg + exiftool")
 class PlanMetadata(Tmp):
@@ -429,6 +440,35 @@ class UndoDryRun(Tmp):
         with open(journal, "rb") as fh:
             self.assertEqual(fh.read(), before)
         self.assertFalse(os.path.exists(self.p("mapping.csv")))
+
+
+class UndoArgv(Tmp):
+    """DOC-AUDIT #184 MEDIA: undo validated nothing - a typo'd flag ran as a
+    normal undo and --help exited 2. Unknown options (and extra positionals)
+    are refused with exit 2; -h/--help prints the usage and exits 0."""
+
+    def test_help_exits_zero_with_usage(self):
+        for flag in ("-h", "--help"):
+            r = subprocess.run([sys.executable, "-I",
+                                os.path.join(SCRIPTS, "undo.py"), flag],
+                               capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, f"{flag}: {r.stderr[-1000:]}")
+            self.assertIn("Usage:", r.stdout)
+
+    def test_unknown_option_is_refused(self):
+        journal = self.p("journal.jsonl")
+        with open(journal, "w", encoding="utf-8") as fh:
+            fh.write("")
+        for argv in ([journal, "--typo"], ["--dry-run", "--typo"],
+                      [journal, journal]):
+            rc = undo_mod.main(list(argv))
+            self.assertEqual(rc, 2, f"{argv} must be refused with exit 2")
+        with open(journal, "rb") as fh:
+            self.assertEqual(fh.read(), b"")  # refused: journal untouched
+
+    def test_help_via_main_exits_zero(self):
+        self.assertEqual(undo_mod.main(["--help"]), 0)
+        self.assertEqual(undo_mod.main(["-h"]), 0)
 
 
 class ReportNotice(Tmp):

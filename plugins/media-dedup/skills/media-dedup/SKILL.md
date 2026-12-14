@@ -84,6 +84,12 @@ applied), so the reviewed picture is the compared one. Writes `plan.json`, `repo
 `report.html` (+ `thumbs/`), `summary.txt` and the `units.jsonl` resume journal. Comparing every file by content takes time on
 big libraries: tell the user, do not shortcut.
 
+Exemplo copiável (`ROOT`/`PLAN_DIR` acima são lugares-comuns — troque pelos
+caminhos reais):
+```bash
+python3 -I scripts/scan.py ~/Fotos --out ~/plano-dedup --reference ~/Fotos --jobs 4
+```
+
 ### 3. Review report.html with the user
 Open `PLAN_DIR/report.html` (or show `summary.txt` + `report.csv`). Explain the three levels:
 - **exact** - identical bytes (a plain copy).

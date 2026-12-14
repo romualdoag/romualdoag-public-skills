@@ -54,11 +54,26 @@ def undo_merge(rec, dry):
 def main(argv=None):
     ml.fix_stdio()
     argv = sys.argv[1:] if argv is None else argv
-    if not argv or argv[0].startswith("--"):
+    if "-h" in argv or "--help" in argv:
+        print(__doc__)
+        return 0
+    journal = None
+    dry = False
+    for x in argv:
+        if x == "--dry-run":
+            dry = True
+        elif x.startswith("-"):
+            print("unknown option %s\n\n%s" % (x, __doc__))
+            return 2
+        elif journal is None:
+            journal = x
+        else:
+            print("unexpected argument %s\n\n%s" % (x, __doc__))
+            return 2
+    if journal is None:
         print(__doc__)
         return 2
-    journal = os.path.abspath(argv[0])
-    dry = "--dry-run" in argv
+    journal = os.path.abspath(journal)
     recs = ap.read_journal(journal)
     units = {}
     for r in ap.live_records(recs).values():

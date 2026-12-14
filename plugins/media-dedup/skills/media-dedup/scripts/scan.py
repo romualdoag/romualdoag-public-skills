@@ -111,6 +111,9 @@ def parse_args(argv):
     i = 0
     while i < len(argv):
         x = argv[i]
+        if x in ("-h", "--help"):
+            print(__doc__)
+            sys.exit(0)
         if x == "--out":
             a["out"] = argv[i + 1]; i += 2; continue
         if x == "--reference":
