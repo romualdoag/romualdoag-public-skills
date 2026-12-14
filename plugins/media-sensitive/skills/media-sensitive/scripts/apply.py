@@ -4,6 +4,7 @@
 Usage:
   apply.py PLAN_DIR/plan.json --disposition rename|move|quarantine [--tiers sensitive[,review]]
            [--only review.csv] [--dest DIR] [--reference DIR ...] [--journal FILE] [--apply|--dry-run]
+           [--jobs N] [--progress on|off]
   apply.py --purge-quarantine --journal FILE [--yes --confirm TOKEN]
 
 Dispositions (the agent ALWAYS asks the user first; rename is the pre-selected suggestion):
@@ -38,6 +39,7 @@ import os
 import re
 import shutil
 import sys
+from concurrent.futures import ThreadPoolExecutor
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import exclusion  # noqa: E402
@@ -48,6 +50,7 @@ FOLDER = "_sensivel"
 QUARANTINE = "_quarentena"
 NO_DATE = "sem-data"
 TIERS = ("sensitive", "review")
+EXIFTOOL_BATCH = 100  # files per `apply exiftool: batch i/k` line (reporting only)
 
 
 def sha256(path):
@@ -235,28 +238,65 @@ def prune_empty(folder, stop):
 
 
 # ---- selection ------------------------------------------------------------------------------
-def excluded_problems(paths, excluded):
+def _static_problem(p, excluded):
+    """The part of the exclusion check that needs no exiftool: listed paths and
+    HEIC/HEIF by extension or magic bytes. Returns the problem string or None."""
+    if p in excluded or os.path.realpath(p) in excluded:
+        return "excluded by the plan (%s), never touched: %s" % (exclusion.REASON, p)
+    if exclusion.ext_of(p) in exclusion.HEIF_EXT or (os.path.isfile(p) and exclusion.heif_by_header(p)):
+        return "HEIC/HEIF file (%s), never touched: %s" % (exclusion.REASON, p)
+    return None
+
+
+def _live_candidates(paths, excluded):
+    """MEDIA_EXT files with no static problem: the only ones worth an exiftool
+    ContentIdentifier/MediaGroupUUID read (S-PAR2 batch)."""
+    out = []
+    for p in paths:
+        if _static_problem(p, excluded) is None and p not in excluded \
+                and os.path.realpath(p) not in excluded and os.path.isfile(p) \
+                and exclusion.ext_of(p) in ml.MEDIA_EXT:
+            out.append(p)
+    return out
+
+
+def fetch_live_meta(paths, excluded, batch_progress=None):
+    """One batched exiftool pass over every candidate (S-PAR2: the old per-unit
+    call spawned one exiftool per unit). Returns {abspath: row}. The merged dict
+    is identical to per-unit calls (keyed by abspath); batching is reporting-only.
+    batch_progress(i, total) fires after each batch (stderr lives with the caller)."""
+    live = _live_candidates(paths, excluded)
+    if not live or not shutil.which("exiftool"):
+        return {}
+    extra = ["-FileType", "-MIMEType", "-ContentIdentifier", "-MediaGroupUUID"]
+    out = {}
+    total = (len(live) + EXIFTOOL_BATCH - 1) // EXIFTOOL_BATCH
+    for i in range(total):
+        out.update(ml.exiftool_json(live[i * EXIFTOOL_BATCH:(i + 1) * EXIFTOOL_BATCH], extra=extra))
+        if batch_progress is not None:
+            batch_progress(i + 1, total)
+    return out
+
+
+def excluded_problems(paths, excluded, meta=None, batch_progress=None):
     """User rule: Live Photo/HEIC files are never touched. Checks the plan's `excluded` list and,
-    independently, the file itself (extension, header, ContentIdentifier) in case the plan was edited."""
+    independently, the file itself (extension, header, ContentIdentifier) in case the plan was edited.
+    `meta` is a pre-fetched fetch_live_meta() dict (one batched pass for many units); without it a
+    single batched pass over `paths` runs here, so one call behaves exactly like before."""
     probs = []
     for p in paths:
-        if p in excluded or os.path.realpath(p) in excluded:
-            probs.append("excluded by the plan (%s), never touched: %s" % (exclusion.REASON, p))
-        elif exclusion.ext_of(p) in exclusion.HEIF_EXT or (os.path.isfile(p) and exclusion.heif_by_header(p)):
-            probs.append("HEIC/HEIF file (%s), never touched: %s" % (exclusion.REASON, p))
-    live = [p for p in paths if p not in excluded and os.path.realpath(p) not in excluded and os.path.isfile(p) and not probs_has(probs, p)
-            and exclusion.ext_of(p) in ml.MEDIA_EXT]
+        s = _static_problem(p, excluded)
+        if s is not None:
+            probs.append(s)
+    live = _live_candidates(paths, excluded)
     if live and shutil.which("exiftool"):
-        meta = ml.exiftool_json(live, extra=["-FileType", "-MIMEType", "-ContentIdentifier", "-MediaGroupUUID"])
+        if meta is None:
+            meta = fetch_live_meta(paths, excluded, batch_progress)
         for p in live:
             m = meta.get(os.path.abspath(p)) or {}
             if exclusion.heic_reason(p, m) or exclusion.content_id(m):
                 probs.append("Live Photo/HEIC content (%s), never touched: %s" % (exclusion.REASON, p))
     return probs
-
-
-def probs_has(probs, p):
-    return any(x.endswith(": " + p) for x in probs)
 
 
 def select_units(plan, tiers, only):
@@ -360,6 +400,45 @@ def purge(a):
     return 0
 
 
+# ---- parallel apply ---------------------------------------------------------------------------
+def _default_jobs():
+    """Worker count when --jobs is omitted: every CPU (at least 1)."""
+    try:
+        n = os.cpu_count() or 1
+    except NotImplementedError:
+        n = 1
+    return max(1, n)
+
+
+def emit_progress(enabled, msg):
+    """One stderr progress line (counters only, never paths): stdout and the
+    journal are untouched, so `--progress on` and `off` produce byte-identical
+    results. MEDIA_QUIET silences it like ml.progress."""
+    if enabled and not os.environ.get(ml.QUIET_ENV):
+        try:
+            sys.stderr.write(msg + "\n")
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+
+
+def apply_unit_pairs(u, pairs):
+    """Move every file of one unit; a failure rolls the unit back. Returns
+    (done_pairs, None) or (None, error). No journal writes here: the caller
+    drains workers in submission order and writes the journal serially, so the
+    journal (and mapping.csv) is byte-identical for any --jobs N."""
+    done = []
+    try:
+        for f, d in pairs:
+            move_file(f["path"], d, f["sha256"])
+            done.append((f, d))
+    except Exception as e:  # noqa: BLE001 - roll the unit back
+        for f, d in reversed(done):
+            move_file(d, f["path"], f["sha256"])
+        return None, e
+    return done, None
+
+
 # ---- main -----------------------------------------------------------------------------------
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -375,6 +454,11 @@ def main(argv=None):
     ap.add_argument("--purge-quarantine", action="store_true")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--confirm")
+    ap.add_argument("--jobs", type=int, default=None,
+                    help="apply N units in parallel (default: CPUs; 1 = serial; "
+                         "journal/mapping.csv byte-identical for any N)")
+    ap.add_argument("--progress", choices=("on", "off"), default="on",
+                    help="stderr progress lines (default: on); stdout/journal identical either way")
     a = ap.parse_args(argv)
     if a.purge_quarantine:
         return purge(a)
@@ -405,11 +489,22 @@ def main(argv=None):
     for r in live.values():
         ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")
     units = select_units(plan, tiers, a.only)
+    jobs = _default_jobs() if a.jobs is None else a.jobs
+    if jobs < 1:
+        ap.error("--jobs must be >= 1")
+    show = a.progress == "on"
 
     problems = []
     excl = exclusion.excluded_paths(plan)
+    # S-PAR2 batch: one exiftool pass over every selected file (the old per-unit
+    # call spawned one exiftool per unit); per-unit evaluation below reuses it.
+    all_paths = [f["path"] for u in units for f in u["files"] + u["sidecars"]]
+    live_meta = fetch_live_meta(
+        all_paths, excl,
+        (lambda i, n: emit_progress(show, "media-sensitive: apply exiftool: batch %d/%d" % (i, n)))
+        if show else None)
     for u in units:
-        problems += excluded_problems([f["path"] for f in u["files"] + u["sidecars"]], excl)
+        problems += excluded_problems([f["path"] for f in u["files"] + u["sidecars"]], excl, meta=live_meta)
         problems += preflight(u, live, refs)
     if problems:
         print("REFUSED - nothing was changed. Re-run scan.py if the plan is stale:\n  " + "\n  ".join(problems[:30]))
@@ -444,34 +539,40 @@ def main(argv=None):
     n_units = n_files = 0
     jf = open(journal, "a", encoding="utf-8") if a.apply else None
     try:
-        for u, pairs in todo:
-            if not a.apply:
+        if not a.apply:
+            for u, pairs in todo:
                 for f, d in pairs:
                     print("[dry-run] %s %s -> %s" % (a.disposition, f["path"], d))
                 n_units += 1
                 n_files += len(pairs)
-                continue
-            done = []
-            try:
-                for f, d in pairs:
-                    move_file(f["path"], d, f["sha256"])
-                    done.append((f, d))
-            except Exception as e:  # noqa: BLE001 - roll the unit back
-                for f, d in reversed(done):
-                    move_file(d, f["path"], f["sha256"])
-                refused.append((u, "failed and rolled back: %s" % e))
-                continue
-            for f, d in done:
-                rec = {"action": "apply", "disposition": a.disposition, "unit": u["id"], "role": f["role"],
-                       "src": f["path"], "dst": d, "sha256": f["sha256"], "size": f["size"], "time": now()}
-                if dest:
-                    rec["dest_root"] = os.path.join(dest, FOLDER)
-                if quarantine_root:
-                    rec["quarantine_root"] = quarantine_root
-                jf.write(json.dumps(rec, ensure_ascii=False) + "\n")
-            jf.flush()
-            n_units += 1
-            n_files += len(done)
+        else:
+            # S-PAR2: workers move whole units in parallel; the main thread drains
+            # them in submission order and writes the journal serially, so the
+            # journal (and mapping.csv) is byte-identical for any --jobs N.
+            assert jf is not None  # --apply always opens the journal above
+            if jobs > 1 and len(todo) > 1:
+                with ThreadPoolExecutor(max_workers=min(jobs, len(todo)),
+                                        thread_name_prefix="apply") as ex:
+                    futs = [ex.submit(apply_unit_pairs, u, pairs) for u, pairs in todo]
+                    ordered = [f.result() for f in futs]
+            else:
+                ordered = [apply_unit_pairs(u, pairs) for u, pairs in todo]
+            for (u, pairs), (done, err) in zip(todo, ordered):
+                if err is not None:
+                    refused.append((u, "failed and rolled back: %s" % err))
+                    continue
+                for f, d in done:
+                    rec = {"action": "apply", "disposition": a.disposition, "unit": u["id"], "role": f["role"],
+                           "src": f["path"], "dst": d, "sha256": f["sha256"], "size": f["size"], "time": now()}
+                    if dest:
+                        rec["dest_root"] = os.path.join(dest, FOLDER)
+                    if quarantine_root:
+                        rec["quarantine_root"] = quarantine_root
+                    jf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                jf.flush()
+                n_units += 1
+                n_files += len(done)
+                emit_progress(show, "media-sensitive: apply: [%d/%d] units" % (n_units, len(todo)))
     finally:
         if jf:
             jf.close()

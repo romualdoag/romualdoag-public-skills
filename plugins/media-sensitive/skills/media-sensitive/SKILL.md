@@ -54,6 +54,8 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    unclear upstream) and asks before downloading into the user cache, verifying SHA-256. Use
    `--yes` only after the user agreed; `--offline` never uses the network.
    `--list` shows the manifest and cache state, `--verify` only checks the cache.
+   `--progress on|off` (default `on`) prints per-model `fetch: [i/N] name` plus
+   throttled `fetch: <name>: X/Y MB` byte counters to stderr only.
 3. **Scan** - `python3 scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
    `--sensitive-at`, `--review-at`, `--min-age`, `--no-second-opinion` (nothing can then be
    `sensitive`), `--no-blur`, `--cache FILE` (shared content cache; default under the user
@@ -140,11 +142,15 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    prints every rename/move and changes nothing (explicit `--dry-run` is the same).
    Show it and get an explicit OK.
 8. **Apply** - same command plus `--apply` (custom journal path: `--journal FILE`). Writes `journal.jsonl` and `mapping.csv` next to the plan.
+   Extra options: `--jobs N` (units in parallel, default CPUs, 1 = serial;
+   journal/`mapping.csv` byte-identical for any N), `--progress on|off` (default
+   `on`, stderr only: `apply exiftool: batch i/k`, `apply: [i/N] units`).
    Stale plans (size, mtime or SHA-256 changed) refuse the whole run: re-scan. A unit whose target
    already exists is refused and listed; others proceed (exit 3). Rename is idempotent. Every
    rename/move is SHA-256 verified; a failing unit is rolled back.
 9. **Undo** - `python3 scripts/undo.py OUT/journal.jsonl [--dry-run]` restores units whole and
-   refuses any unit whose file changed since apply.
+   refuses any unit whose file changed since apply. Same `--jobs N` / `--progress on|off`
+   (default `on`, stderr `undo: [i/N] units`) as apply.
 10. **Purge (only if the user asks to delete for good)** - never default, separate command:
    `apply.py --purge-quarantine --journal OUT/journal.jsonl` lists the quarantined files and prints a
    token; deleting needs `--yes --confirm TOKEN` (the user must see and approve the list first).
