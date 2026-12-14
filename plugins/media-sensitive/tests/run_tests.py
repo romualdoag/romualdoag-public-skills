@@ -333,8 +333,9 @@ def jobs_tests(work):
 def _ort_visible_anywhere():
     """True when a scan interpreter can import onnxruntime: system python3,
     else the skill venv under the AMBIENT cache (the suite sandboxes XDG, so
-    the sandbox path is never consulted here). Only then can the doctor name
-    GPU EPs; elsewhere the EP note is untestable and skipped, never failed."""
+    the sandbox path is never consulted here; mirrors check_prereqs.sh's
+    onnx_cache_dir + venv_bindir). Only then can the doctor name GPU EPs;
+    elsewhere the EP note is untestable and skipped, never failed."""
     try:
         if subprocess.run(["python3", "-c", "import onnxruntime"],
                            capture_output=True, timeout=120).returncode == 0:
@@ -345,17 +346,18 @@ def _ort_visible_anywhere():
         base = _REAL_XDG_CACHE_HOME
     elif sys.platform == "darwin":
         base = os.path.join(os.path.expanduser("~"), "Library", "Caches")
-    elif os.name == "nt":
-        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
     else:
         base = os.path.join(os.path.expanduser("~"), ".cache")
-    py = os.path.join(base, "media-sensitive", "venv",
-                      "Scripts" if os.name == "nt" else "bin", "python")
-    try:
-        return subprocess.run([py, "-c", "import onnxruntime"],
-                               capture_output=True, timeout=120).returncode == 0
-    except OSError:
-        return False
+    cands = [os.path.join(base, "media-sensitive", "venv", "bin", "python"),
+             os.path.join(base, "media-sensitive", "venv", "Scripts", "python.exe")]
+    for py in cands:
+        try:
+            if subprocess.run([py, "-c", "import onnxruntime"],
+                               capture_output=True, timeout=120).returncode == 0:
+                return True
+        except OSError:
+            continue
+    return False
 
 
 def gpu_provider_tests(work):
@@ -456,13 +458,17 @@ def gpu_provider_tests(work):
                                        "probe_gpu_coreml()", "ort_python()", "gpu_note()"))
           and "probe_gpu_ep probe_gpu_cuda probe_gpu_directml probe_gpu_coreml" in doc_src)
     def _bash_json(argv, env=None):
-        # Git Bash cannot open backslash script paths (C:\...): forward
-        # slashes work on every bash. Returns (returncode, stdout, stderr);
-        # a missing bash binary is reported, never raised (native Windows
-        # without Git uses win-setup.ps1 instead of the doctor).
-        prog = [(a.replace("\\", "/") if os.name == "nt" else a) for a in argv]
+        # The doctor runs under CI with a path relative to the repo root
+        # (absolute Windows paths come back empty from some bash builds):
+        # run it the same way, from ROOT. A missing bash binary is reported,
+        # never raised (native Windows without Git uses win-setup.ps1 instead
+        # of the doctor).
+        if os.path.isabs(argv[1]):
+            argv = [argv[0], os.path.relpath(argv[1], ROOT)] + list(argv[2:])
+        if os.name == "nt":
+            argv = [(a.replace("\\", "/")) for a in argv]
         try:
-            r = subprocess.run(prog, capture_output=True, text=True, timeout=300, env=env)
+            r = subprocess.run(argv, capture_output=True, text=True, timeout=300, env=env, cwd=ROOT)
             return (r.returncode, r.stdout, r.stderr)
         except OSError as exc:
             return (127, "", "bash unavailable: %s" % exc)
@@ -509,7 +515,7 @@ def gpu_provider_tests(work):
             doc_ok = ("gpu-cuda" in tools and "gpu-directml" in tools and "gpu-coreml" in tools)
             notes_txt += " [EP note skipped: no onnxruntime in any scan interpreter]"
     check("gpu prereqs: doctor --json lists the gpu rows (optional, required_ok kept) + EP note",
-          doc_ok, (notes_txt + " | stderr: " + err)[-500:])
+          doc_ok, ("rc=%s " % rc + notes_txt + " | stderr: " + err)[-500:])
     ps1 = open(os.path.join(SCRIPTS, "win-setup.ps1"), encoding="utf-8-sig").read()
     check("gpu prereqs: win-setup.ps1 installs the GPU wheel only with -Gpu (consent)",
           '-Gpu DirectML' in ps1 and "Dml-Pin" in ps1 and "onnxruntime-directml" in ps1
