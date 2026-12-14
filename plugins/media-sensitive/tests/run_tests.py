@@ -1861,6 +1861,7 @@ def run(work):
     tie_break_tests(work)
     review_app_tests(work)
     s_label2_tests(work)
+    review_ui_smoke_tests(work)
     s_tie_141_tests()
     s_tie2_177_tests()
     s04_46_tests()
@@ -3614,6 +3615,95 @@ def s_label2_tests(work):
     check("s-label2: --only labels.csv dry run changes nothing",
           len(snap(lib)) == 3 and all("nsfw" not in k for k in snap(lib)),
           str(sorted(snap(lib))))
+
+
+def review_ui_smoke_tests(work):
+    """Shared review UI (#204): the synced scripts/review_ui.py copy serves the
+    sensitive profile on 127.0.0.1 with the S04 labels header (interchangeable
+    with review_app.py). Fails on the pre-#204 tree (no review_ui.py copy)."""
+    import importlib.util
+    import threading
+    import urllib.request
+
+    def load(name, path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    try:
+        local = load("sens_review_ui",
+                     os.path.join(SCRIPTS, "review_ui.py"))
+    except Exception as exc:  # noqa: BLE001 - report, do not crash the suite
+        check("review_ui: scripts/review_ui.py imports", False, repr(exc))
+        return
+    check("review_ui: scripts/review_ui.py imports (stdlib, -I safe)", True)
+    check("review_ui: synced copy carries the S04 labels header",
+          local.PROFILE_LABELS["sensitive"].HEADER == [
+              "path", "label", "max_detector", "max_second_opinion",
+              "evidence", "tier"])
+    root = os.path.join(work, "review_ui")
+    os.makedirs(root, exist_ok=True)
+    for name, blob in (("a.jpg", b"fake-a"), ("b.mp4", b"fake-b")):
+        with open(os.path.join(root, name), "wb") as fh:
+            fh.write(blob)
+    review = os.path.join(work, "review_ui.csv")
+    with open(review, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["tier", "path", "kind", "frames", "hit_frames",
+                    "max_detector", "max_second_opinion", "first_hit_s",
+                    "evidence", "reason", "notes"])
+        w.writerow(["review", os.path.join(root, "a.jpg"), "image",
+                    1, 1, "0.10", "0.90", "", "covered", "r", ""])
+        w.writerow(["review", os.path.join(root, "b.mp4"), "video",
+                    1, 1, "0.62", "0.04", "", "exposed", "r", ""])
+    labels = os.path.join(work, "review_ui_labels.csv")
+    prof, items = local.load_review(review)
+    check("review_ui: sensitive review.csv detected", prof == "sensitive"
+          and len(items) == 2, "%s %d" % (prof, len(items)))
+    state = local.ReviewState(items, labels, prof, local.load_labels(labels))
+    server = local.serve(state, 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = "http://127.0.0.1:%d" % server.server_address[1]
+    try:
+        check("review_ui: binds 127.0.0.1 only",
+              server.server_address[0] == "127.0.0.1",
+              str(server.server_address))
+        req = urllib.request.Request(
+            base + "/api/vote",
+            data=json.dumps({"index": 0, "label": "sensitive"}).encode(),
+            headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req) as resp:
+            code = resp.status
+        with open(labels, newline="", encoding="utf-8") as fh:
+            saved = list(csv.DictReader(fh))
+        check("review_ui: sensitive vote appends in S04 format",
+              code == 200 and len(saved) == 1
+              and saved[0]["label"] == "sensitive"
+              and saved[0]["max_detector"] == "0.10"
+              and saved[0]["max_second_opinion"] == "0.90",
+              str(saved[0] if saved else None))
+        try:
+            local.export_consumable("sensitive", review, labels,
+                                    os.path.join(work, "x.csv"))
+            check("review_ui: sensitive export is refused (labels.csv is "
+                  "already the consumable)", False)
+        except ValueError:
+            check("review_ui: sensitive export is refused (labels.csv is "
+                  "already the consumable)", True)
+        req = urllib.request.Request(base + "/api/stop", data=b"{}",
+                                     headers={"Content-Type":
+                                              "application/json"},
+                                     method="POST")
+        with urllib.request.urlopen(req):
+            pass
+        thread.join(timeout=10)
+        check("review_ui: Parar stops the server", not thread.is_alive())
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=10)
 
 
 if __name__ == "__main__":

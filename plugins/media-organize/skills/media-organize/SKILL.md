@@ -155,6 +155,15 @@ you can look at (or show the user) to recognise the event. Details:
 [references/date-recovery.md](references/date-recovery.md).
 **Propose, don't apply:** write the dates the user approves into
 `overrides.csv` (`path,approved_datetime`) and re-run step 2 with `--overrides`.
+For labelling at scale use the shared local review UI (stdlib only, Windows
+native, 127.0.0.1 loopback only, nothing leaves the machine):
+`py -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv` (auto-detects
+the organize profile - `--profile organize` forces it - approve/reject per item,
+batch votes per status; `--port N`, `--no-browser` to print the URL instead of
+opening it). Then `py -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv
+--export overrides.csv` writes `overrides.csv` from the approved rows that carry a
+`best_guess`. `labels.csv` always starts with `path,label` (the shared
+protocol, #204).
 
 ### 4. Apply (only after the user approves the plan)
 ```bash

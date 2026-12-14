@@ -15,6 +15,7 @@ and fix_stdio (no console crash on CJK paths).
 """
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -86,6 +87,86 @@ class WinNative(unittest.TestCase):
         r = child(code, dict(os.environ))
         self.assertEqual(r.returncode, 0,
                          "print to cp1252 stdout raised:\n" + r.stderr[-2000:])
+
+
+class TestReviewUI(unittest.TestCase):
+    """Shared review UI (#204): the synced scripts/review_ui.py copy serves the
+    convert profile (quality) on 127.0.0.1 and exports decisions.csv."""
+
+    def test_convert_profile_serve_vote_export(self):
+        import csv
+        import importlib.util
+        import threading
+        import urllib.request
+        tmp = tempfile.mkdtemp(prefix="convert_review_ui_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def load(name, path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        local = load("conv_review_ui", os.path.join(SCRIPTS, "review_ui.py"))
+        repo = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+        canon = load("conv_review_ui_canon",
+                     os.path.join(repo, "shared", "review_ui.py"))
+        self.assertEqual(local.VERSION, canon.VERSION)
+        self.assertEqual(local.PROFILE_LABELS["convert"].HEADER,
+                         canon.PROFILE_LABELS["convert"].HEADER)
+        for name in ("v1.mp4", "v2.mp4"):
+            with open(os.path.join(tmp, name), "wb") as fh:
+                fh.write(b"fake-" + name.encode())
+        review = os.path.join(tmp, "review.csv")
+        with open(review, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["id", "src", "class", "rule", "reason", "target",
+                        "profile", "size", "duration", "planned_changes",
+                        "planned_losses", "flags"])
+            w.writerow(["3", os.path.join(tmp, "v1.mp4"), "review", "V2",
+                        "data stream", "t.mp4", "compat", 10, 5.0,
+                        "audio copy", "dropped tmcd", ""])
+            w.writerow(["7", os.path.join(tmp, "v2.mp4"), "review", "V1",
+                        "master", "t2.mp4", "hevc", 20, 6.0, "re-encode",
+                        "lossy master", ""])
+        labels = os.path.join(tmp, "labels.csv")
+        prof, items = local.load_review(review)
+        self.assertEqual((prof, len(items)), ("convert", 2))
+        state = local.ReviewState(items, labels, prof,
+                                  local.load_labels(labels))
+        server = local.serve(state, 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        try:
+            self.assertEqual(server.server_address[0], "127.0.0.1")
+            base = "http://127.0.0.1:%d" % server.server_address[1]
+            req = urllib.request.Request(
+                base + "/api/vote_group",
+                data=json.dumps({"group": "V2",
+                                 "label": "approve"}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+            out = os.path.join(tmp, "decisions.csv")
+            n, hints = local.export_consumable("convert", review, labels, out)
+            self.assertEqual(n, 1)
+            with open(out, newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(rows[0]["id"], "3")
+            self.assertTrue(any("drop-data-streams" in h for h in hints),
+                            str(hints))
+            req = urllib.request.Request(base + "/api/stop", data=b"{}",
+                                         headers={"Content-Type":
+                                                  "application/json"},
+                                         method="POST")
+            with urllib.request.urlopen(req):
+                pass
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+        finally:
+            server.shutdown()
+            thread.join(timeout=10)
 
 
 if __name__ == "__main__":
