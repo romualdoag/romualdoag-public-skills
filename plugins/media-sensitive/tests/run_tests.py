@@ -330,6 +330,34 @@ def jobs_tests(work):
           scan([lib], os.path.join(work, "jobs_out0"), mock, ["--jobs", "0"]).returncode != 0)
 
 
+def _ort_visible_anywhere():
+    """True when a scan interpreter can import onnxruntime: system python3,
+    else the skill venv under the AMBIENT cache (the suite sandboxes XDG, so
+    the sandbox path is never consulted here). Only then can the doctor name
+    GPU EPs; elsewhere the EP note is untestable and skipped, never failed."""
+    try:
+        if subprocess.run(["python3", "-c", "import onnxruntime"],
+                           capture_output=True, timeout=120).returncode == 0:
+            return True
+    except OSError:
+        pass
+    if _REAL_XDG_CACHE_HOME:
+        base = _REAL_XDG_CACHE_HOME
+    elif sys.platform == "darwin":
+        base = os.path.join(os.path.expanduser("~"), "Library", "Caches")
+    elif os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    else:
+        base = os.path.join(os.path.expanduser("~"), ".cache")
+    py = os.path.join(base, "media-sensitive", "venv",
+                      "Scripts" if os.name == "nt" else "bin", "python")
+    try:
+        return subprocess.run([py, "-c", "import onnxruntime"],
+                               capture_output=True, timeout=120).returncode == 0
+    except OSError:
+        return False
+
+
 def gpu_provider_tests(work):
     """S-GPU (#182): --gpu-provider opts into an onnxruntime ExecutionProvider
     (cpu default, auto/cuda/dml/directml/coreml; missing GPU backend warns and
@@ -428,6 +456,7 @@ def gpu_provider_tests(work):
                                        "probe_gpu_coreml()", "ort_python()", "gpu_note()"))
           and "probe_gpu_ep probe_gpu_cuda probe_gpu_directml probe_gpu_coreml" in doc_src)
     r = sh(["bash", doc, "--json"])
+    tools = {}
     try:
         data = json.loads(r.stdout)
         tools = {t["name"]: t for t in data["tools"]}
@@ -458,6 +487,13 @@ def gpu_provider_tests(work):
         except (ValueError, KeyError) as exc:
             doc_ok = False
             notes_txt = "doctor --json unparsable: %s" % exc
+    if not doc_ok and "gpu providers visible to the scan interpreter" not in notes_txt \
+            and not _ort_visible_anywhere():
+        # No scan interpreter has onnxruntime here (CI containers without the
+        # venv, CPU-only boxes): the doctor cannot name EPs, so only the
+        # rows are asserted. Wherever onnxruntime exists the note is required.
+        doc_ok = ("gpu-cuda" in tools and "gpu-directml" in tools and "gpu-coreml" in tools)
+        notes_txt += " [EP note skipped: no onnxruntime in any scan interpreter]"
     check("gpu prereqs: doctor --json lists the gpu rows (optional, required_ok kept) + EP note",
           doc_ok, notes_txt[-400:])
     ps1 = open(os.path.join(SCRIPTS, "win-setup.ps1"), encoding="utf-8-sig").read()
