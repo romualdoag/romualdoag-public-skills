@@ -6,9 +6,16 @@ no nudity) per the owner's final verdicts. Cut on the second opinion
 (issue #177, card S-TIE2; feeds S04 #46): the 114-point owner-labelled review
 sample shows an absent second opinion or one below 0.30 never accompanies a
 sensitive item (41/114 cut, all not_sensitive, 0 misses; lowest sensitive
-second 0.3577, highest cut second 0.2058). Structure (fixed):
+second 0.3577, highest cut second 0.2058). Full ROC calibration on the same
+114 points (issue #46, card S04): the second opinion alone carries the recall -
+9 owner-labelled sensitives (5 with detector ~0, 4 with detector 0.38-0.47)
+have a second opinion >= 0.30 but no detector support, so the pre-S04 tiers
+miss them (recall 19/28); no second-opinion bar separates them from the 16
+not_sensitive items with the same pattern (adjacent scores differ by 0.0001),
+and no detector bar separates the corroborated slice either (near-tie pairs
+such as 0.7009/0.9742 not vs 0.7033/0.9730 sensitive). Structure (fixed):
   sensitive = both models agree (detector core region AND second opinion), never one alone
-  review    = detector suggestive AND second opinion corroborates (>= 0.30)
+  review    = second opinion corroborates (>= 0.30), with or without detector support
   safe      = otherwise (including a missing second opinion or one below 0.30)
 Scores of different models are never averaged.
 """
@@ -20,25 +27,30 @@ BASE = {
     "sens_det": 0.60, "sens_second": 0.50, "strong_det": 0.85, "strong_second": 0.30,
     # review: det_core >= E, det_body >= F,
     #         or (det_core >= G and second >= H): moderate detector + corroborating second.
+    #         or second >= I alone: second-led items the detector misses (#46: 9/28
+    #         owner-labelled sensitives have no detector support). I equals the S-TIE2
+    #         cut, so at default bars every frame with second >= 0.30 is at least review.
     # Covered-region scores alone never flag: covered without exposed-detector
     # support is the swimwear/underwear false-positive pattern (#141 R1/R2).
-    # A lone high second opinion without detector support is likewise safe
-    # (#141 R1/R2/R6/R7: second-opinion false positives up to 1.00).
+    # A lone high second opinion without detector support is review since #46
+    # (#141 R1/R2/R6/R7: second-opinion false positives up to 1.00 - the 114-point
+    # ROC shows the same pattern also holds 5 sensitives, so it needs a human).
     "rev_det": 0.65, "rev_body": 0.50,
-    "rev_corr_det": 0.50, "rev_corr_second": 0.30,
+    "rev_corr_det": 0.50, "rev_corr_second": 0.30, "rev_second": 0.30,
 }
 
 
 def thresholds(sensitive_at=None, review_at=None):
     """`--sensitive-at` = det_core needed for `sensitive` (default 0.60); `--review-at` = det_core
     for `review` (default 0.65). The other constants scale by the same ratio so the structure
-    stays fixed (lower = stricter = more files flagged)."""
+    stays fixed (lower = stricter = more files flagged). The S-TIE2 cut (second < 0.30
+    is safe) is fixed and does not scale."""
     fs = 1.0 if sensitive_at is None else float(sensitive_at) / BASE["sens_det"]
     fr = 1.0 if review_at is None else float(review_at) / BASE["rev_det"]
     th = {}
     for k in ("sens_det", "sens_second", "strong_det", "strong_second"):
         th[k] = min(1.0, BASE[k] * fs)
-    for k in ("rev_det", "rev_body", "rev_corr_det", "rev_corr_second"):
+    for k in ("rev_det", "rev_body", "rev_corr_det", "rev_corr_second", "rev_second"):
         th[k] = min(1.0, BASE[k] * fr)
     return th
 
@@ -62,6 +74,12 @@ def frame_tier(f, th):
     if core >= th["rev_det"] or body >= th["rev_body"]:
         return "review"
     if core >= th["rev_corr_det"] and second >= th["rev_corr_second"]:
+        return "review"
+    # S04 (#46): a corroborating second opinion alone is review, even with no
+    # detector support - the 114-point owner-labelled sample holds 9 sensitives
+    # the detector misses (second >= 0.30, detector below every bar) and no bar
+    # separates them from same-pattern not_sensitive items, so a human decides.
+    if second >= th["rev_second"]:
         return "review"
     return "safe"
 

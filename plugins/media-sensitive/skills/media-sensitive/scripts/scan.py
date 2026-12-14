@@ -512,10 +512,10 @@ def _det_says_review(f, th):
 
 
 def _sec_says_review(f, th):
-    # The second opinion's bar is its corroboration bar: a lone high second
-    # score without detector support is safe since #141, so it never votes alone.
+    # The second opinion's bar is its corroboration bar: since S04 (#46) a lone
+    # high second score without detector support is review, so it votes alone.
     s = f.get("second")
-    return s is not None and s >= th["rev_corr_second"]
+    return s is not None and s >= th["rev_second"]
 
 
 def frame_disagree(f, th):
@@ -528,7 +528,10 @@ def frame_disagree(f, th):
     Disagreement needs two opinions pointing different ways - the detector at
     or above its bar while the second opinion stays below its corroboration
     bar, or vice versa (each model is judged by its own bar: 0.50 vs 0.30 by
-    default). A lone high second score is safe since #141, never disagreeing.
+    default). Since S04 (#46) a lone high second score is `review`, so a
+    second-only-high frame disagrees (detector silent, second suggestive) and
+    can reach the S06 queue; a lone high detector score with a second opinion
+    below 0.30 is `safe` since #177, never disagreeing.
     A frame with no second score cannot disagree - only one opinion
     exists - and neither can a frame the tier rules don't call `review`.
     """
@@ -841,7 +844,7 @@ def write_outputs(out, units, skipped, excluded, settings, a):
         lines += ["", "WARNING: no second opinion was used, so nothing can be `sensitive`; only `review`."]
     if settings["blur"] is False:
         lines += ["", "WARNING: thumbnails are NOT blurred (--no-blur)."]
-    lines += ["Thresholds were recalibrated on the owner's labels (S-TIE #141; full calibration is card S04). This is a"
+    lines += ["Thresholds were calibrated on the owner's labels (S-TIE #141, S-TIE2 #177, full ROC calibration S04 #46). This is a"
               " screening aid, not a verdict: expect false positives and misses (see references/ethics-limits.md).",
               "Nothing was changed in the scanned folders. Review report.html, then decide."]
     with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:

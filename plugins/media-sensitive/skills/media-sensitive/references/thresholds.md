@@ -1,10 +1,11 @@
-# Thresholds (recalibrated S-TIE #141 + S-TIE2 cut #177; full calibration is S04 #46)
+# Thresholds (recalibrated S-TIE #141 + S-TIE2 cut #177 + ROC calibration S04 #46)
 
-Recalibrated on 9 anonymized user-labelled cases (model scores only, no images):
-2 sensitive confirmed (both models agree) and 7 keep (at most shirtless people,
-no nudity) per the owner's final verdicts. Fixtures: `plugins/media-sensitive/tests/fixtures/s-tie-141.json`;
-checks: `s_tie_141_tests` in `tests/run_tests.py`. The structure is fixed;
-S04 will move the numbers again on more labels.
+Recalibrated on 114 anonymized user-labelled cases (model scores only, no images):
+28 sensitive + 86 not_sensitive per the owner's final verdicts.
+Fixtures: `plugins/media-sensitive/tests/fixtures/s-tie-141.json`;
+`plugins/media-sensitive/tests/fixtures/s-tie2-177.json` (the 114 points);
+checks: `s_tie_141_tests`, `s_tie2_177_tests`, `s04_46_tests` in `tests/run_tests.py`.
+The structure is fixed; the numbers below are the S04 calibration.
 
 Per frame (or still image). `det_core` = max NudeNet score over exposed genitalia, anus and
 female breast classes; `det_body` = exposed buttocks; `covered` = covered genitalia/breast;
@@ -14,39 +15,75 @@ ignored. Scores of the two models are never averaged.
 | Tier | Rule |
 |---|---|
 | sensitive | (`det_core` >= 0.60 and `second` >= 0.50) or (`det_core` >= 0.85 and `second` >= 0.30) |
-| review | `det_core` >= 0.65, or `det_body` >= 0.50, or (`det_core` >= 0.50 and `second` >= 0.30) |
-| safe | otherwise: covered-only with a low exposed detector, a lone high `second` without detector support, and uncorroborated medium detector scores |
+| review | `second` >= 0.30 (with or without detector support), i.e. `det_core` >= 0.65, or `det_body` >= 0.50, or (`det_core` >= 0.50 and `second` >= 0.30), or `second` >= 0.30 alone |
+| safe | otherwise: a missing second opinion or one below 0.30, and low detector scores |
 
 S-TIE2 cut (#177): `second is None or < 0.30` -> `safe`, checked after the
 `sensitive` rule and before the review bars (see `tiers.frame_tier`).
 
-What changed in #141 and #177 and why (old -> new):
+What changed in #141, #177 and #46 and why (old -> new):
 
 | Old rule | Problem (user labels) | New rule |
 |---|---|---|
 | `second` >= 0.70 alone -> review | second-opinion false positives up to 1.00 (R1 1.00, R2 0.98, R7 0.87, R6 0.80) | lone `second` never flags; it only corroborates (`det_core` >= 0.50 and `second` >= 0.30) |
 | (`covered` >= 0.50 and `second` >= 0.40) -> review | covered + high second is the swimwear/underwear pattern (R1/R2), not sensitive | covered alone never flags; covered + detector support still flags via the `det_core` rules |
 | `det_core` >= 0.35 alone -> review | medium detector scores with a low second are FPs (R3 0.62/0.04, R4 0.50/0.14, R5 0.38/0.14) | detector alone needs >= 0.65 (just above the highest user FP 0.62); moderate detector (0.50+) + corroborating second (0.30+) still flags |
+| lone `second` (>= 0.30) -> `safe` (#141: 4 keep labels second-only-high) | the 114-point ROC (S04 #46) shows the same second-only-high pattern also holds 9 owner-labelled sensitives the detector misses (5 with detector ~0, 4 with detector 0.38-0.47): pre-S04 tiers miss 9/28 (recall 19/28) | `second` >= 0.30 alone -> `review` (new `rev_second` = 0.30): the second opinion alone carries the recall; the pattern is ambiguous (16 same-pattern not_sensitive), so a human decides |
 
-Margins are thin by design (rev_det 0.65 vs highest user FP 0.62; corr bar 0.50 vs R2 0.43):
-with only 9 labels the smallest move that satisfies them keeps maximal detector
-sensitivity. S04 (#46) must widen or confirm these bars on more labels.
+## ROC calibration on the 114 owner-labelled points (S04 #46)
 
-Since S-TIE2 (#177) no `review` frame can disagree: `review` now implies a
-corroborating second opinion (>= 0.30), so every `review` frame has both models
-suggestive (agreement) and stays local. The old detector-led example (e.g.
-0.80/0.10) now lands `safe`, not `review`. The S06 `--export-review` queue is
-empty by construction; the export/merge lifecycle stays pinned by tests on
-hand-written queues (`s_tie2_177_tests` / tie-break checks in `tests/run_tests.py`).
-Second-led cases are `safe` (the user's 4 such labels), so they
-never reach the queue.
+Method: every point through `tiers.frame_tier` (frame = `det_core`/`second` from
+the fixture, body/covered 0); flagged = `review` or `sensitive`; miss =
+owner-labelled sensitive landing `safe`. Counts only, no images/paths.
+
+| Scenario | Points | Pre-S04 | S04 |
+|---|---|---|---|
+| second absent or < 0.30 (S-TIE2 cut) | 41 (all not_sensitive) | 41 safe, 0 misses | unchanged: 41 safe, 0 misses |
+| second-led (detector below every bar, second >= 0.30) | 25 (9 sensitive + 16 not) | 9 misses, 0 flagged | 0 misses, 25 flagged (9 sens + 16 not) |
+| corroborated (detector >= 0.50, second >= 0.30) | 48 (19 sensitive + 29 not) | 0 misses, 48 flagged | unchanged: 0 misses, 48 flagged |
+| full sample | 114 (28 + 86) | 9 misses (recall 19/28), 29 nots flagged | 0 misses (recall 28/28), 45 nots flagged |
+
+Why 0.30 for the lone-second bar (`rev_second`): sweeping the bar over the
+second-led slice shows any bar in [0.30, 0.3577] catches all 9 with the same 16
+false positives; above 0.3577 the first miss appears (lowest sensitive second
+0.3577). 0.30 is picked because it unifies three already-validated boundaries
+(S-TIE2 cut, corroboration bar, lone bar) into one - `second` >= 0.30 means at
+least `review` - and its margin to the lowest sensitive (0.0577) is ~7x the
+measured int8-vs-fp32 drift (max 0.0083, S07), while a bar at 0.3577 would leave
+no drift margin at all. A higher bar cannot buy fewer false positives: adjacent
+opposite-label scores differ by 0.0001 (sensitive 0.9933 vs not 0.9932), and the
+corroborated slice has near-tie pairs too (not 0.7009/0.9742 vs sensitive
+0.7033/0.9730) - no threshold separates them, only a human can.
+
+What S04 deliberately does NOT move: the `sensitive` rule is unchanged (12/28
+sensitives auto-flagged, 9/86 nots auto-flagged - precision 12/21; the near-tie
+pairs above show no bar improves this without demoting confirmed sensitives to
+`review`, so the split stays a workload question, not a safety one), and the
+detector bars are unchanged (lowering them adds false positives without catching
+any of the 9 misses, which all sit below detector 0.50).
+
+Margins are thin by calibration, not by design: the lone-second bar sits 0.0577
+below the lowest sensitive second (0.3577) and the cut sits 0.0942 below it
+(highest cut second 0.2058). Both gaps clear the 0.0083 drift bound ~7-11x.
+Recalibrate on more labels if the library's score mix shifts.
+
+Since S04 (#46) `review` frames CAN disagree again: a second-only-high frame is
+`review` with the detector silent and the second suggestive, so it disagrees and
+can reach the S06 `--export-review` queue (the queue is no longer empty by
+construction; the export/merge lifecycle stays pinned by tests on hand-written
+queues plus a disagreeing second-only mock in `tests/run_tests.py`). The old
+detector-led example (e.g. 0.80/0.10) still lands `safe`, not `review` (#177 cut
+unchanged). Pure detector-led `review` frames (high detector + corroborating
+second under the `sensitive` bar) are agreement and stay local.
 
 Second opinion unavailable (`--no-second-opinion` or a mock without second
 scores): nothing can be `sensitive` or `review` - every frame is `safe`
 (S-TIE2 #177 cut).
 
 `--sensitive-at X` replaces 0.60 and scales the other `sensitive` constants by X/0.60;
-`--review-at X` replaces 0.65 and scales the `review` constants by X/0.65 (capped at 1.0).
+`--review-at X` replaces 0.65 and scales the `review` constants by X/0.65 (capped at 1.0),
+including the lone-second bar `rev_second` (0.30); the S-TIE2 cut (second < 0.30
+is safe) is fixed and does not scale.
 
 Video units: every sampled frame gets a verdict; unit tier = highest frame tier, except
 `sensitive` needs >= 2 hit frames at least 1 s apart or one frame with `det_core` >= 0.85; otherwise
@@ -74,8 +111,8 @@ converted locally. Parsing the SavedModel variable shards without TensorFlow nee
 AutoKeras architecture and could not be validated here (no TensorFlow, no weights in the
 development environment), so it was NOT implemented. The documented fallback is used instead:
 AdamCodd ViT-base int8 ONNX (Apache-2.0, pinned SHA-256). Its preprocessing is now verified (see
-below). The int8-vs-fp32 drift was measured in S07 (table below); whether it matters for the
-thresholds is S04's call during calibration on labelled data. The CLIP entries stay in
+below). The int8-vs-fp32 drift was measured in S07 (table below) and S04 used the
+bound (max 0.0083) when placing the lone-second bar. The CLIP entries stay in
 `models.json` as `planned`.
 
 ## Real-model validation (card S02b)
@@ -106,8 +143,8 @@ median 2.8 s; a later run on a quieter machine gave 1.2-1.6 s (median 1.4 s). De
 frame video therefore costs about a minute. fp32 ViT speed is unmeasured.
 
 NOT verified: any positive behaviour of the second opinion and of the exposed classes (no explicit
-images were used, by design), real photos, HEIC. The 9 user labels of #141
-are the only tuning data so far; the full ROC-based calibration is still S04's job.
+images were used, by design), real photos, HEIC. The 114 user labels of #177
+are the tuning data (ROC calibration S04 #46, above).
 
 ## Quant drift int8 vs fp32 (card S07)
 Same upstream repo (`AdamCodd/vit-base-nsfw-detector`), two files: the pinned int8
@@ -131,6 +168,6 @@ benign inputs only (no explicit images, by design; no user media):
 
 max |drift| = 0.0083, mean = 0.0046 (n=6). Every benign score stays far below every
 flagging bar in both precisions (the highest, flat black 0.28, is under the 0.30
-corroboration bar), and the max drift (0.0083) is ~60x smaller than that 0.30 bar —
-but only S04, on labelled near-cutoff data, can say whether the drift moves any real
-verdict. Thresholds unchanged (still S04's call).
+corroboration bar), and the max drift (0.0083) is ~60x smaller than that 0.30 bar.
+S04 (#46) used this bound when placing the lone-second bar: the 0.0577 margin to
+the lowest sensitive second clears it ~7x.
