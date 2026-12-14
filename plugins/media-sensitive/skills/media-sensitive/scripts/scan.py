@@ -20,7 +20,7 @@ Usage:
                        motion part into the models.
   --sensitive-at X     detector score needed for `sensitive` (default 0.60; lower = stricter)
   --review-at X        detector score needed for `review` (default 0.65)
-  --no-second-opinion  run the detector alone: NOTHING can then be `sensitive`, only `review`
+  --no-second-opinion  run the detector alone: NOTHING can then be `sensitive` or `review` (every frame `safe`; S-TIE2 #177 cut: a missing second opinion never flags)
   --models-dir DIR     model cache (default: see fetch_models.py)
   --no-blur            UNBLURRED thumbnails in the report (prints a warning; default is medium blur)
   --even-points N      evenly spaced video instants (default 20; ignored with --dense)
