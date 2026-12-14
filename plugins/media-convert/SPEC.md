@@ -501,7 +501,10 @@ rules per file. It writes:
 ### 6.2 apply (only after the user reviewed the plan)
 
 `apply.py PLAN_DIR/plan.json [--only ID,...] [--output replace|beside] [--backup-dir DIR]`
-`[--accept-growth] [--quality-sample N] [--dry-run] [--limit N] [--ffmpeg PATH] [--ffprobe PATH] [--progress on|off]`. Per item, in order:
+`[--accept-growth] [--quality-sample N] [--dry-run] [--limit N] [--ffmpeg PATH] [--ffprobe PATH] [--progress on|off] [--jobs N]`. Per item, in order
+(`--jobs N` converts N items in parallel processes; the journal, stdout and
+report files are still written in plan order, so every output is identical for
+any N; the in-process test seams apply only to `--jobs 1`):
 
 1. **Stale-plan refusal.**
    - Re-stat: size and `mtime_ns` must equal the plan.
@@ -542,12 +545,15 @@ rules per file. It writes:
    - target, target_sha256;
    - times, metrics, verdicts, tool versions, timestamp.
    - Also update `mapping.csv` (old path → new path).
-9. Resumable: items with a `done` journal line are skipped (x264 and x265 are already
-   multithreaded, so the plan carries no worker-count flag).
+9. Resumable: items with a `done` journal line are skipped. `--jobs N` parallelizes
+   items (processes, default 1 = serial) and stays out of the plan settings, so
+   resume works across N (x264 and x265 themselves are already multithreaded).
 
 ### 6.3 undo
 
-`undo.py PLAN_DIR [--only ID,...] [--dry-run]` walks the journal in reverse:
+`undo.py PLAN_DIR [--only ID,...] [--dry-run] [--jobs N]` walks the journal in reverse
+(newest first; `--jobs N` restores on threads but still appends the journal
+newest-first, so the journal is identical for any N):
 - The converted file is removed **only if** its SHA-256 still equals `target_sha256`.
   Otherwise the item is refused and reported: the user changed it, and nothing is lost.
 - The original is restored from the backup (SHA-256 verified, times restored).
@@ -595,10 +601,10 @@ scan.py ROOT [ROOT...] --out PLAN_DIR
 
 apply.py PLAN_DIR/plan.json [--output replace|beside] [--backup-dir DIR] [--only ID,...]
         [--accept-growth] [--quality-sample N] [--limit N] [--dry-run] [--apply]
-        [--ffmpeg PATH] [--ffprobe PATH] [--progress on|off]
+        [--ffmpeg PATH] [--ffprobe PATH] [--progress on|off] [--jobs N]
         -> journal.jsonl, mapping.csv, logs/, metrics/<id>.{ssim,psnr,vmaf}
 
-undo.py PLAN_DIR [--only ID,...] [--dry-run]
+undo.py PLAN_DIR [--only ID,...] [--dry-run] [--jobs N]
 ```
 
 Loss-accepting flags are recorded in plan.json at scan time; apply cannot add new losses.

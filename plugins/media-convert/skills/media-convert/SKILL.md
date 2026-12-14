@@ -72,6 +72,11 @@ Progress: both `scan.py` and `apply.py` accept `--progress on|off` (default `on`
 (`[scan 3/4] probe 12/128`), per-item `[apply 3/12]`, intra-encode `%` with ETA (time-based, so
 VFR/bwdif stay honest) and phase heartbeats go to **stderr only** — stdout, `plan.json` and the
 journal are byte-identical on/off. Use `--progress off` when piping stderr.
+Parallelism (`--jobs N`, default `1`): `apply.py` converts items in parallel
+processes, `undo.py` restores on threads, and `quality.py` measures sample
+segments (and remux stream pairs) on threads — every output is written in plan
+order, so results are identical for any N. `--jobs` stays out of the plan
+settings, so resume works across N.
 
 ### Plan parameters (defaults are the user's final decisions, `plan/DECISIONS.md` §media-convert)
 | Flag | Default | Meaning |
@@ -94,6 +99,7 @@ journal are byte-identical on/off. Use `--progress off` when piping stderr.
 | `--tz Area/City` | none | recorded in the plan settings (reserved for the converter) |
 | `--accept-growth` (apply) | off | apply E1 outputs larger than 2x the source instead of rejecting them |
 | `--quality-sample N` (apply) | full length | compare only N segments of 10 s instead of every frame |
+| `--jobs N` (apply/undo) | `1` | convert/restore N items in parallel (apply: processes, undo: threads); outputs identical for any N |
 
 ### 2. Reading the plan
 Each item has `class`, `rule` (first match wins), `reason`, `planned_changes`, `planned_losses`, `flags`.
@@ -108,10 +114,10 @@ Ask the user, in this order, and do not continue without an answer:
    losses, items in review.csv left alone)?" Re-scan with other flags if they want something different.
 2. Run the dry-run and show it: `python3 -I scripts/apply.py PLAN_DIR` (checks staleness, writes nothing).
 3. "Apply now? Originals are moved to `media-convert-backup/` (same folder tree) and never deleted."
-   Then `python3 -I scripts/apply.py PLAN_DIR --apply [--only ID,...] [--limit N]`. Re-running is safe: done items are skipped, and Ctrl+C exits 130 with the progress kept in `journal.jsonl`.
+   Then `python3 -I scripts/apply.py PLAN_DIR --apply [--only ID,...] [--limit N] [--jobs N]`. Re-running is safe: done items are skipped, and Ctrl+C exits 130 with the progress kept in `journal.jsonl`.
 4. Report `summary:` and every `rejected` / `refused` item with its reason (journal.jsonl, mapping.csv).
    A rejected item left the original untouched. Never retry by loosening a check.
-5. Undo on request: `python3 -I scripts/undo.py PLAN_DIR [--dry-run] [--only ID,...]`. It restores originals only
+5. Undo on request: `python3 -I scripts/undo.py PLAN_DIR [--dry-run] [--only ID,...] [--jobs N]`. It restores originals only
    when the converted file is still byte-identical to what was written; otherwise it refuses that item.
 6. Only the user empties `media-convert-backup/`.
 
