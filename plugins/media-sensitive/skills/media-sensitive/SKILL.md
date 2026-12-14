@@ -58,6 +58,9 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    unclear upstream) and asks before downloading into the user cache, verifying SHA-256. Use
    `--yes` only after the user agreed; `--offline` never uses the network.
    `--list` shows the manifest and cache state, `--verify` only checks the cache.
+   `--list` also prints which GPU execution providers this interpreter sees
+   (S-GPU #182, informational: the same hash-pinned weights run on every
+   provider) plus the opt-in install commands.
    `--progress on|off` (default `on`) prints per-model `fetch: [i/N] name` plus
    throttled `fetch: <name>: X/Y MB` byte counters to stderr only.
 3. **Scan** - `python3 scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
@@ -85,6 +88,25 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    outputs byte-identical for any N), `--models-dir DIR`, `--even-points N`
    (default 20; `--dense RATE` for uniform dense video sampling instead,
    cap 600/video), `--scene-threshold X` (default 0.3), `--tz ZONE` (default local).
+   **GPU (S-GPU #182, opt-in, CPU default):** `scan.py --gpu-provider NAME`
+   selects the onnxruntime ExecutionProvider - `cpu` (default), `auto` (first
+   available of CUDA, DirectML, CoreML, else CPU), `cuda` (NVIDIA),
+   `dml`/`directml` (Windows DirectX 12), `coreml` (macOS). A GPU backend runs
+   only when the installed onnxruntime build provides it; otherwise the scan
+   warns on stderr and falls back to CPU. Nothing GPU-related is ever
+   installed without consent: per-OS/vendor installs are
+   Linux+NVIDIA: `pip install onnxruntime-gpu==PIN` into the skill venv
+   (PIN = onnxruntime pin for your Python - 3.9: 1.19.2, 3.10: 1.23.2,
+   3.11-3.14: 1.32.0 - plus the NVIDIA driver/CUDA runtime);
+   Windows: `win-setup.ps1 -Gpu DirectML` (any DirectX 12 GPU) or
+   `-Gpu CUDA` (NVIDIA) - passing `-Gpu` IS the consent;
+   macOS: no extra package (CoreML ships in the onnxruntime wheel).
+   `check_prereqs.sh --json` reports the `gpu-*` rows and the EPs the scan
+   interpreter sees; `fetch_models.py --list` shows them too. The provider is
+   recorded in `plan.json`/`units.jsonl`, so changing it reprocesses every
+   unit. Same weights on every provider. CI runs CPU + `--mock` only.
+   To measure the gain on the user's library, run the same scan twice
+   (CPU, then `--gpu-provider cuda|dml|coreml`) and compare the wall time.
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos). For labelling at scale use the local review UI (stdlib only,

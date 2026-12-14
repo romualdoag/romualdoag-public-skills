@@ -14,8 +14,12 @@
   yet stay invisible to the scan), verifies ffmpeg/ffprobe/exiftool are on
   PATH, and optionally fetches the hash-pinned models (fetch_models.py shows
   sizes and licences; passing -WithModels IS the consent, CI logs it).
+  The optional -Gpu flag installs the matching GPU wheel instead of plain
+  onnxruntime (DirectML for any DirectX 12 GPU, CUDA for NVIDIA; passing
+  -Gpu IS the consent - nothing GPU-related is ever installed without it).
   Run once per machine, then follow QUICKSTART-WINDOWS.md:
       powershell -ExecutionPolicy Bypass -File scripts\win-setup.ps1 -WithModels
+      powershell -ExecutionPolicy Bypass -File scripts\win-setup.ps1 -Gpu DirectML
       py -I scripts\fetch_models.py --verify
       py -I scripts\scan.py SRC --out PLAN --min-age 0
   The model download (fetch_models.py, stdlib only) is the ONLY step that uses
@@ -30,6 +34,16 @@
   opinion, ~100 MB one time) after printing their licences and sizes.
   Without it, only the Python packages are installed.
 
+.PARAMETER Gpu
+  Optional GPU backend (S-GPU #182): DirectML (any DirectX 12 GPU) or CUDA
+  (NVIDIA; also needs the NVIDIA driver/CUDA 12 runtime, which this script
+  cannot install - see the CUDA EP docs). Passing -Gpu IS the consent to
+  replace plain onnxruntime with the pinned onnxruntime-directml /
+  onnxruntime-gpu wheel (same weights run on every provider; scan.py
+  --gpu-provider selects it, missing backends fall back to CPU with a
+  warning). Default None keeps CPU-only. Combines with -VerifyOnly to only
+  report which EPs each interpreter sees.
+
 .PARAMETER VerifyOnly
   Do not install or download anything: only check PATH + versions (like
   check_prereqs.sh on macOS/Linux) and exit 1 when something required
@@ -39,6 +53,8 @@
 param(
     [string]$ModelsDir = "",
     [switch]$WithModels,
+    [ValidateSet("None", "DirectML", "CUDA")]
+    [string]$Gpu = "None",
     [switch]$VerifyOnly
 )
 
@@ -72,6 +88,19 @@ function Onnx-Pin([string]$ver) {
     if ($minor -eq 9) { return "1.19.2" }
     if ($minor -eq 10) { return "1.23.2" }
     if ($minor -ge 11 -and $minor -le 14) { return "1.32.0" }
+    return ""
+}
+
+function Dml-Pin([string]$ver) {
+    # onnxruntime-directml pins per interpreter (Windows-only wheels; verified
+    # against PyPI 2026-12-14: 1.19.2 has cp39, 1.23.0 has cp310, 1.24.4 has
+    # cp311-cp314). Used only with -Gpu DirectML (explicit consent).
+    $minor = $null
+    if ($ver -match "^3\.(\d+)") { $minor = [int]$Matches[1] }
+    if ($null -eq $minor) { return "" }
+    if ($minor -eq 9) { return "1.19.2" }
+    if ($minor -eq 10) { return "1.23.0" }
+    if ($minor -ge 11 -and $minor -le 14) { return "1.24.4" }
     return ""
 }
 
@@ -145,6 +174,57 @@ if (-not $fail) {
         }
     }
     if (-not $haveDeps) { Fail "no interpreter with numpy/onnxruntime/tzdata (supported: 3.9-3.14; use -VerifyOnly to check, else install one: https://www.python.org/downloads/)" }
+}
+
+# --- 2b. optional GPU wheel (S-GPU #182: explicit consent via -Gpu; never required) ---
+# Passing -Gpu IS the consent to replace plain onnxruntime with the pinned GPU
+# wheel for every usable interpreter (same weights run on every provider;
+# scan.py --gpu-provider selects it later). Skip-if-present like every other
+# tool here: an interpreter that already exposes the wanted EP is untouched.
+# With -VerifyOnly this only reports which EPs each interpreter sees.
+$epProbe = "import onnxruntime; print(','.join(onnxruntime.get_available_providers()))"
+$haveGpu = $false
+if ($Gpu -ne "None" -and -not $fail) {
+    $wantEp = if ($Gpu -eq "CUDA") { "CUDAExecutionProvider" } else { "DmlExecutionProvider" }
+    if ($VerifyOnly) {
+        foreach ($interp in $Interps) {
+            $eps = Invoke-Native { & $interp -I -c $epProbe }
+            if ($script:LASTNATIVE -eq 0 -and $eps) { Say (("gpu EPs visible to ${interp}: " + $eps).Trim()) }
+            else { Say "${interp}: onnxruntime not importable (install the CPU deps first)" }
+        }
+    } else {
+        foreach ($interp in $Interps) {
+            $ver = Invoke-Native { & $interp -c "import sys; print(sys.version.split()[0])" }
+            $ver = ([string]$ver).Trim()
+            if ($script:LASTNATIVE -ne 0 -or -not $ver) { Say "skipping GPU install for $interp (does not run)"; continue }
+            if ($Gpu -eq "CUDA") { $pin = Onnx-Pin $ver; $wantPkg = "onnxruntime-gpu" }
+            else { $pin = Dml-Pin $ver; $wantPkg = "onnxruntime-directml" }
+            if (-not $pin) { Say "skipping GPU install for $interp (python $ver has no $wantPkg wheel, supported 3.9-3.14)"; continue }
+            $eps = Invoke-Native { & $interp -I -c $epProbe }
+            if ($script:LASTNATIVE -eq 0 -and $eps -match $wantEp) {
+                $haveGpu = $true
+                Say "skipping GPU install for $interp ($wantEp already visible)"
+                continue
+            }
+            Say "installing $wantPkg==$pin for $interp (consent: you passed -Gpu $Gpu; replaces plain onnxruntime)..."
+            $null = Invoke-Native { & $interp -m pip install --disable-pip-version-check "$wantPkg==$pin" }
+            if ($script:LASTNATIVE -ne 0) {
+                Say "${interp}: $wantPkg install failed; restoring plain onnxruntime==$(Onnx-Pin $ver)..."
+                $null = Invoke-Native { & $interp -m pip install --disable-pip-version-check "numpy" "onnxruntime==$(Onnx-Pin $ver)" "tzdata" }
+                continue
+            }
+            $eps = Invoke-Native { & $interp -I -c $epProbe }
+            if ($script:LASTNATIVE -eq 0 -and $eps -match $wantEp) {
+                $haveGpu = $true
+                Say ((("gpu ok ($interp): " + $eps).Trim()))
+            } elseif ($Gpu -eq "CUDA") {
+                Say "${interp}: $wantPkg installed but $wantEp is still missing - install the NVIDIA driver/CUDA 12 runtime, then rerun (see https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)"
+            } else {
+                Say "${interp}: $wantPkg installed but $wantEp is still missing - needs a DirectX 12 GPU with an up-to-date driver"
+            }
+        }
+        if (-not $haveGpu) { Fail "no interpreter exposes the requested GPU backend ($wantEp): fix the driver/runtime note above, or drop -Gpu and stay CPU-only" }
+    }
 }
 
 # --- 3. ffmpeg/ffprobe/exiftool (the scan decodes and reads metadata with them) ---

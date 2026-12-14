@@ -18,6 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "skills", "media-sensitive", "scripts")
 sys.path.insert(0, SCRIPTS)
 import apply as ap  # noqa: E402
+import classify as cl  # noqa: E402
 import fetch_models as fm  # noqa: E402
 import frames as fr  # noqa: E402
 import tiers  # noqa: E402
@@ -323,6 +324,193 @@ def jobs_tests(work):
           and "ETA ~" in r.stderr, r.stderr[-500:])
     check("jobs: --jobs 0 is refused",
           scan([lib], os.path.join(work, "jobs_out0"), mock, ["--jobs", "0"]).returncode != 0)
+
+
+def gpu_provider_tests(work):
+    """S-GPU (#182): --gpu-provider opts into an onnxruntime ExecutionProvider
+    (cpu default, auto/cuda/dml/directml/coreml; missing GPU backend warns and
+    falls back to CPU; no new dependency). Mock verdicts never change with the
+    flag; the provider is recorded in plan.json/units.jsonl so a change
+    reprocesses every unit. Fails on the previous scan.py (argparse exits 2:
+    unrecognized --gpu-provider)."""
+    lib = os.path.join(work, "gpu_lib")
+    img(os.path.join(lib, "g_agree.jpg"))
+    img(os.path.join(lib, "g_det.jpg"))
+    img(os.path.join(lib, "g_clean.jpg"))
+    mock = write_json(os.path.join(work, "gpu_mock.json"), {"files": {
+        "g_agree.jpg": {"det_core": 0.8, "second": 0.7},
+        "g_det.jpg": {"det_core": 0.8, "second": 0.1},
+        "g_clean.jpg": {"det_core": 0.02, "second": 0.05}}})
+    base = ["--min-age", "0", "--progress", "off"]
+    ref_out = os.path.join(work, "gpu_ref")
+    r = scan([lib], ref_out, mock, base)
+    check("gpu: default run (CPU) ok", r.returncode == 0, r.stderr[-300:])
+    if r.returncode != 0:
+        return
+    ref_plan = plan_of(ref_out)
+    ref_tiers = sorted((u["id"], u["tier"]) for u in ref_plan["units"])
+    check("gpu: default records the CPU provider in plan.json",
+          ref_plan["settings"]["classifier"].get("gpu_provider") == "cpu"
+          and ref_plan["settings"]["classifier"].get("gpu_used") == "cpu"
+          and ref_plan["settings"]["classifier"].get("execution_providers") == ["CPUExecutionProvider"],
+          str(ref_plan["settings"].get("classifier")))
+    outs = {}
+    for flag in ("cpu", "auto", "cuda", "dml", "directml", "coreml"):
+        out = os.path.join(work, "gpu_" + flag)
+        r = scan([lib], out, mock, base + ["--gpu-provider", flag])
+        outs[flag] = (out, r)
+        check("gpu: --gpu-provider %s runs on a CPU-only box (mock)" % flag,
+              r.returncode == 0, "rc=%s err=%s" % (r.returncode, r.stderr[-300:]))
+    if any(rr.returncode != 0 for _, rr in outs.values()):
+        return
+    for flag, (out, _rr) in outs.items():
+        tiers = sorted((u["id"], u["tier"]) for u in plan_of(out)["units"])
+        check("gpu: --gpu-provider %s never changes mock verdicts" % flag, tiers == ref_tiers)
+    check("gpu: dml and directml are the same backend (alias, byte-identical plan.json)",
+          open(os.path.join(outs["dml"][0], "plan.json"), "rb").read()
+          == open(os.path.join(outs["directml"][0], "plan.json"), "rb").read())
+    check("gpu: the requested provider is recorded in plan.json",
+          plan_of(outs["cuda"][0])["settings"]["classifier"].get("gpu_provider") == "cuda"
+          and plan_of(outs["auto"][0])["settings"]["classifier"].get("gpu_provider") == "auto")
+    r = scan([lib], os.path.join(work, "gpu_bogus"), mock, base + ["--gpu-provider", "tpu"])
+    check("gpu: an unknown provider is refused (exit 2, names the flag)",
+          r.returncode == 2 and "gpu-provider" in (r.stderr + r.stdout),
+          "rc=%s err=%s" % (r.returncode, (r.stderr + r.stdout)[-300:]))
+    try:
+        cl.load_backend(mock, second_opinion=True, gpu_provider="tpu")
+        bad_ok = False
+    except ValueError:
+        bad_ok = True
+    check("gpu: load_backend refuses an unknown provider (ValueError)", bad_ok)
+    # pure resolution: no onnxruntime needed (available = ort.get_available_providers())
+    res = cl.resolve_execution_providers
+    check("gpu: cpu resolves to CPU only",
+          res("cpu", ["CUDAExecutionProvider", "CPUExecutionProvider"])[0] == ["CPUExecutionProvider"])
+    check("gpu: cuda resolves to CUDA first + CPU fallback",
+          res("cuda", ["CUDAExecutionProvider", "CPUExecutionProvider"])[:2]
+          == (["CUDAExecutionProvider", "CPUExecutionProvider"], "cuda"))
+    prov, used, warn = res("cuda", ["CPUExecutionProvider"])
+    check("gpu: missing CUDA falls back to CPU with a warning",
+          prov == ["CPUExecutionProvider"] and used == "cpu" and warn and "cuda" in warn, str((prov, used)))
+    check("gpu: auto picks the first available GPU backend (CUDA > DML > CoreML)",
+          res("auto", ["CoreMLExecutionProvider", "DmlExecutionProvider", "CPUExecutionProvider"])[1] == "dml"
+          and res("auto", ["CoreMLExecutionProvider", "CPUExecutionProvider"])[1] == "coreml"
+          and res("auto", ["CPUExecutionProvider"])[1] == "cpu")
+    # provider change invalidates the resume journal (recorded in classifier info)
+    gout = os.path.join(work, "gpu_resume")
+    scan([lib], gout, mock, base)
+    r = scan([lib], gout, mock, base + ["--gpu-provider", "cuda"])
+    check("gpu: changing the provider reprocesses every unit (journal settings)",
+          r.returncode == 0 and "reprocessing every unit" in r.stderr, r.stderr[-300:])
+    # ---- prereq automation (per-OS/vendor GPU installs; consent-gated) ----
+    req = os.path.join(SCRIPTS, "requirements.tsv")
+    rows = {}
+    with open(req, encoding="utf-8") as fh:
+        for line in fh:
+            cols = line.rstrip("\n").split("\t")
+            if cols and not cols[0].startswith("#"):
+                rows[cols[0]] = cols
+    check("gpu prereqs: requirements.tsv has the gpu-cuda/directml/coreml rows",
+          all(k in rows for k in ("gpu-cuda", "gpu-directml", "gpu-coreml")), str(sorted(rows)))
+    check("gpu prereqs: gpu rows are optional and their checks probe via python3",
+          all(rows[k][1] == "optional" and rows[k][2].startswith("command -v python3")
+              and ("probe_gpu_cuda" in rows[k][2] or "probe_gpu_directml" in rows[k][2]
+                   or "probe_gpu_coreml" in rows[k][2])
+              for k in ("gpu-cuda", "gpu-directml", "gpu-coreml")))
+    doc = os.path.join(SCRIPTS, "check_prereqs.sh")
+    doc_src = open(doc, encoding="utf-8").read()
+    check("gpu prereqs: doctor defines + exports the gpu probes",
+          all(fn in doc_src for fn in ("probe_gpu_cuda()", "probe_gpu_directml()",
+                                       "probe_gpu_coreml()", "ort_python()", "gpu_note()"))
+          and "probe_gpu_ep probe_gpu_cuda probe_gpu_directml probe_gpu_coreml" in doc_src)
+    r = sh(["bash", doc, "--json"])
+    try:
+        data = json.loads(r.stdout)
+        tools = {t["name"]: t for t in data["tools"]}
+        doc_ok = (r.returncode == 0 and data["required_ok"] is True
+                  and all(tools[k]["level"] == "optional" for k in ("gpu-cuda", "gpu-directml", "gpu-coreml")))
+        notes_txt = "\n".join(data["notes"])
+        doc_ok = doc_ok and "gpu providers visible to the scan interpreter" in notes_txt
+    except (ValueError, KeyError) as exc:
+        doc_ok = False
+        notes_txt = "doctor --json unparsable: %s" % exc
+    check("gpu prereqs: doctor --json lists the gpu rows (optional, required_ok kept) + EP note",
+          doc_ok, notes_txt[-400:])
+    ps1 = open(os.path.join(SCRIPTS, "win-setup.ps1"), encoding="utf-8-sig").read()
+    check("gpu prereqs: win-setup.ps1 installs the GPU wheel only with -Gpu (consent)",
+          '-Gpu DirectML' in ps1 and "Dml-Pin" in ps1 and "onnxruntime-directml" in ps1
+          and "onnxruntime-gpu" in ps1 and "ValidateSet(\"None\", \"DirectML\", \"CUDA\")" in ps1
+          and ps1.count("-Gpu") >= 3)
+    r = sh([sys.executable, "-I", os.path.join(SCRIPTS, "fetch_models.py"),
+            "--manifest", os.path.join(SCRIPTS, "models.json"), "--list"])
+    check("gpu prereqs: fetch_models.py --list reports the visible GPU providers (no network)",
+          r.returncode == 0 and "gpu providers visible here" in r.stdout
+          and "gpu installs (opt-in, never required)" in r.stdout, (r.stdout + r.stderr)[-400:])
+    skill = open(os.path.join(ROOT, "skills", "media-sensitive", "SKILL.md"), encoding="utf-8").read()
+    readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+    check("gpu prereqs: SKILL.md + README.md document the per-OS installs and consent",
+          "--gpu-provider" in skill and "win-setup.ps1 -Gpu DirectML" in skill
+          and "onnxruntime-gpu" in skill and "--gpu-provider" in readme
+          and "win-setup.ps1 -Gpu" in readme)
+    # RealBackend wires the resolved providers into both sessions, with a stub
+    # onnxruntime (no GPU, no models, no numpy matmuls: session init only).
+    real_ort, real_manifest, real_cached, real_path = sys.modules.get("onnxruntime"), fm.load_manifest, fm.cached_ok, fm.model_path
+    seen = []
+
+    class _FakeSess:
+        def __init__(self, path, opts, providers=None):
+            seen.append(list(providers or []))
+
+    class _FakeOpts:
+        log_severity_level = 3
+
+    class _FakeOrt:
+        SessionOptions = _FakeOpts
+        InferenceSession = _FakeSess
+        available = ["CPUExecutionProvider"]
+
+        @staticmethod
+        def get_available_providers():
+            return list(_FakeOrt.available)
+
+    fake_entries = [
+        {"name": "det", "role": "detector", "default": True, "sha256": "0" * 64},
+        {"name": "sec", "role": "second-opinion", "default": True, "sha256": "1" * 64,
+         "preprocess": {"size": 8, "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5], "nsfw_index": 1}}]
+    sys.modules["onnxruntime"] = _FakeOrt
+    fm.load_manifest = lambda manifest=None: fake_entries
+    fm.cached_ok = lambda models_dir, e: (True, "")
+    fm.model_path = lambda models_dir, e: os.path.join(work, "fake.onnx")
+    try:
+        import numpy  # noqa: F401 - the backend needs the real numpy, like production
+        have_np = True
+    except ImportError:
+        have_np = False
+    try:
+        if not have_np:
+            check("gpu: stubbed RealBackend wiring needs numpy (skipped here, covered where installed)", True)
+        else:
+            _FakeOrt.available = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            seen.clear()
+            b = cl.RealBackend(work, gpu_provider="cuda")
+            check("gpu: RealBackend passes [CUDA, CPU] to both sessions",
+                  seen == [["CUDAExecutionProvider", "CPUExecutionProvider"]] * 2, str(seen))
+            check("gpu: RealBackend records request/use/providers, no warning when present",
+                  b.info.get("gpu_provider") == "cuda" and b.info.get("gpu_used") == "cuda"
+                  and b.info.get("execution_providers") == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                  and not b.gpu_warning, str(b.info))
+            _FakeOrt.available = ["CPUExecutionProvider"]
+            seen.clear()
+            b = cl.RealBackend(work, gpu_provider="cuda")
+            check("gpu: RealBackend falls back to CPU sessions with a warning when CUDA is missing",
+                  seen == [["CPUExecutionProvider"]] * 2 and b.gpu_used == "cpu"
+                  and b.gpu_warning and "cuda" in b.gpu_warning, str((seen, b.info)))
+    finally:
+        if real_ort is None:
+            sys.modules.pop("onnxruntime", None)
+        else:
+            sys.modules["onnxruntime"] = real_ort
+        fm.load_manifest, fm.cached_ok, fm.model_path = real_manifest, real_cached, real_path
 
 
 def resume_tests(work):
@@ -963,6 +1151,7 @@ def run(work):
     g5_unit_holdback(work)
     progress_tests(work)
     jobs_tests(work)
+    gpu_provider_tests(work)
     resume_tests(work)
     par2_tests(work)
 
