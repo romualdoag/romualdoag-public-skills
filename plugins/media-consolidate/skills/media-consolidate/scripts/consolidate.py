@@ -107,12 +107,13 @@ ALLOWLIST = {
 DENYLIST = {"--purge-quarantine", "--yes", "--confirm", "--no-backup", "--force",
             "--purge", "--delete"}
 # Options that take a value (for allowlist parsing).
+# NOTE: --limit/--only were removed here (orphans: in no ALLOWLIST entry).
 OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "--disposition",
                   "--tiers", "--mock", "--profile", "--output", "--ac3",
                   "--deinterlace", "--preset", "--crf", "--min-saving",
                   "--reference", "--min-age", "--tz", "--dest", "--work",
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
-                  "--to", "--confirm", "--reason", "--limit", "--only"}
+                  "--to", "--confirm", "--reason"}
 
 SKIP_RULES = {
     "intake": "only with --work-mode in-place",
@@ -2681,9 +2682,17 @@ def build_parser():
     p.add_argument("--state", required=True)
 
     for name in ("scan", "dry-run", "rescan"):
-        p = sub.add_parser(name)
+        p = sub.add_parser(
+            name,
+            help="run STAGE with extra stage options forwarded to the sibling scan",
+            epilog="extra options after STAGE are forwarded to the sibling scan "
+                   "when allowlisted for that stage (see check_stage_opts); "
+                   "refused options exit 2")
         p.add_argument("--state", required=True)
-        p.add_argument("stage")
+        p.add_argument("stage",
+                       help="stage name (intake, repair, dedup, organize, "
+                            "sensitive, convert); extra stage options after "
+                            "STAGE are parsed manually and forwarded")
         p.add_argument("--quiet", action="store_true",
                        help="silence stderr progress (children inherit MEDIA_QUIET); "
                             "stdout tokens/dry-run text are unaffected")

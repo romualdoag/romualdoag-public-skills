@@ -1,6 +1,6 @@
-# media-convert - specification (card C01; implemented in C02-C04, C06-C07, G2, G5, X03, C-PROG, X-RESUME)
+# media-convert - specification (card C01; implemented in C02-C05, C06-C07, G2, G5, X03, C-PAR, C-PAR2, C-PROG, X-RESUME)
 
-Status: implemented (cards C02-C04, C06-C07, G2, G5, X03, C-PROG, X-RESUME). Owner: `media-architect` (tier L).
+Status: implemented (cards C02-C05, C06-C07, G2, G5, X03, C-PAR, C-PAR2, C-PROG, X-RESUME). Owner: `media-architect` (tier L).
 Design baseline: HANDOFF.md section 4 (agreed with the user, not re-opened here).
 
 Goal: bring a personal video library to one widely playable standard **without visible
