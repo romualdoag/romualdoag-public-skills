@@ -36,13 +36,18 @@
 
 .PARAMETER Gpu
   Optional GPU backend (S-GPU #182): DirectML (any DirectX 12 GPU) or CUDA
-  (NVIDIA; also needs the NVIDIA driver/CUDA 12 runtime, which this script
-  cannot install - see the CUDA EP docs). Passing -Gpu IS the consent to
-  replace plain onnxruntime with the pinned onnxruntime-directml /
-  onnxruntime-gpu wheel (same weights run on every provider; scan.py
-  --gpu-provider selects it, missing backends fall back to CPU with a
-  warning). Default None keeps CPU-only. Combines with -VerifyOnly to only
-  report which EPs each interpreter sees.
+  (NVIDIA). Passing -Gpu IS the consent to replace plain onnxruntime with
+  the pinned onnxruntime-directml / onnxruntime-gpu wheel AND to provision
+  its runtime. For CUDA the script provisions the runtime on its own, in
+  order (S-GPU #200): (1) the pip CUDA runtime matching onnxruntime-gpu
+  1.32/CUDA 13 (nvidia-cublas + nvidia-cudnn-cu13, no login/admin) with the
+  nvidia DLL dirs persisted to the user PATH, then (2) the CUDA toolkit via
+  winget (Nvidia.CUDA; missing winget is reported with the fix), then (3)
+  the manual CUDA 13 + cuDNN 9 + MSVC links - and the run still fails
+  clearly when no interpreter exposes CUDAExecutionProvider (same weights
+  run on every provider; scan.py --gpu-provider selects it, missing
+  backends fall back to CPU with a warning). Default None keeps CPU-only.
+  Combines with -VerifyOnly to only report which EPs each interpreter sees.
 
 .PARAMETER VerifyOnly
   Do not install or download anything: only check PATH + versions (like
@@ -102,6 +107,146 @@ function Dml-Pin([string]$ver) {
     if ($minor -eq 10) { return "1.23.0" }
     if ($minor -ge 11 -and $minor -le 14) { return "1.24.4" }
     return ""
+}
+
+function CudaRuntime-Pin([string]$ortPin) {
+    # pip CUDA-runtime specs matching the onnxruntime-gpu generation (S-GPU
+    # #200; checked 2026-12-14 against the onnxruntime-gpu 1.32.0 metadata on
+    # PyPI, whose cuda/cudnn extras are nvidia-cuda-*~=13.0 and
+    # nvidia-cudnn-cu13~=9.0). The nvidia-cublas-cu13 suffixed package is a
+    # deprecated upstream stub ("Use nvidia-cublas instead"), so the real
+    # cuBLAS package is pinned (nvidia-cudnn-cu13 requires it anyway).
+    # Older onnxruntime-gpu pins are the CUDA 12 generation (1.23.x) or older
+    # (1.19.x): no pip spec here, they fall through to winget/manual below.
+    if ($ortPin -like "1.32.*") { return @("nvidia-cublas~=13.0", "nvidia-cudnn-cu13~=9.0") }
+    return @()
+}
+
+function Find-NvidiaDllDir([string]$nvidiaRoot, [string]$dllName) {
+    # Locate a pip nvidia DLL by FILE NAME under site-packages\nvidia: the
+    # per-wheel sublayout moves between generations (cuBLAS lived under its
+    # own per-package bin dir on CUDA-12 wheels but ships at
+    # nvidia\cu13\bin\x86_64 on the 1.32/CUDA-13 wheels), so fixed subpaths miss it, the EP stays
+    # invisible (Error 126) and the setup falls through to the GB-sized
+    # winget toolkit for nothing. Returns the distinct directories holding
+    # $dllName (possibly none). Shared by Ensure-NvidiaDllPath (persist) and
+    # Find-CudaDllState (diagnose) so both always agree.
+    if (-not $nvidiaRoot -or -not (Test-Path $nvidiaRoot)) { return @() }
+    $dirs = Get-ChildItem -Path $nvidiaRoot -Filter $dllName -Recurse -File `
+        -ErrorAction SilentlyContinue | ForEach-Object { $_.DirectoryName } | Sort-Object -Unique
+    if ($null -eq $dirs) { return @() }
+    return @($dirs)
+}
+
+function Ensure-NvidiaDllPath([string]$interp) {
+    # The pip nvidia wheels keep their DLLs under site-packages\nvidia (the
+    # exact subdir moves per generation: nvidia\cu13\bin\x86_64 on the
+    # 1.32/CUDA-13 wheels), which Windows never searches: on the owner's PC
+    # the CUDA EP kept failing with Error 126 until those bin dirs reached
+    # PATH. Persist every dir holding a wanted DLL to the USER Path (no
+    # login, no admin) and to this session so the EP re-probe below sees
+    # them. Skip-if-present like every step.
+    $site = Invoke-Native { & $interp -c "import site; print(site.getsitepath())" }
+    if ($script:LASTNATIVE -ne 0 -or -not $site) { return }
+    $site = ([string]$site).Trim()
+    $nvidiaRoot = Join-Path $site "nvidia"
+    $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+    if ($null -eq $userPath) { $userPath = "" }
+    $seen = @()
+    foreach ($dll in @("cublasLt64_13.dll", "cudnn64_9.dll")) {
+        foreach ($dir in @(Find-NvidiaDllDir $nvidiaRoot $dll)) {
+            if ($seen -contains $dir) { continue }
+            $seen += $dir
+            if ((@($env:Path -split ";" | Where-Object { $_ -ne "" }) -contains $dir)) {
+                Say "nvidia DLL path already on PATH: $dir"
+                continue
+            }
+            Say "adding nvidia DLL path to the user PATH (no admin): $dir"
+            $userPath = if ($userPath) { $userPath + ";" + $dir } else { $dir }
+            [Environment]::SetEnvironmentVariable("Path", $userPath, "User")
+            $env:Path = $env:Path + ";" + $dir
+        }
+    }
+}
+
+function Find-CudaDllState([string]$interp) {
+    # Owner-PC finding (Error 126): the wheel being installed is NOT the
+    # gate - the CUDA EP only appears when cublasLt64_13.dll / cudnn64_9.dll
+    # actually LOAD, which needs their bin dirs on PATH. The DLLs are found
+    # by FILE NAME under site-packages\nvidia (same Find-NvidiaDllDir glob as
+    # Ensure-NvidiaDllPath: the sublayout moves per generation, e.g.
+    # nvidia\cu13\bin\x86_64 on the 1.32/CUDA-13 wheels). Read-only
+    # diagnosis used by the install branch (why is the EP still missing?) and
+    # by -VerifyOnly (report-only): DLLs on disk vs DLLs visible on PATH.
+    $site = Invoke-Native { & $interp -c "import site; print(site.getsitepath())" }
+    if ($script:LASTNATIVE -ne 0 -or -not $site) { return "could not locate site-packages" }
+    $site = ([string]$site).Trim()
+    $nvidiaRoot = Join-Path $site "nvidia"
+    $want = @("cublasLt64_13.dll", "cudnn64_9.dll")
+    $found = @(); $missing = @()
+    foreach ($dll in $want) {
+        if (@(Find-NvidiaDllDir $nvidiaRoot $dll).Count -gt 0) { $found += $dll } else { $missing += $dll }
+    }
+    $onPath = @()
+    foreach ($d in @("cublasLt64_13.dll", "cudnn64_9.dll")) {
+        if (Get-Command $d -ErrorAction SilentlyContinue) { $onPath += $d }
+    }
+    $disk = "on disk: $($found.Count)/$($want.Count) expected DLLs"
+    if ($missing.Count -gt 0) { $disk += " (missing: " + ($missing -join ", ") + ")" }
+    $vis = if ($onPath.Count -gt 0) { $onPath -join ", " } else { "none (Error 126 until the nvidia bin dirs are on PATH)" }
+    return "$disk; on PATH: $vis"
+}
+
+function Install-CudaRuntime([string]$interp, [string]$ortPin, [string]$epProbe, [string]$wantEp) {
+    # Ordered CUDA-runtime provisioning for ONE interpreter (S-GPU #200).
+    # Consent is the -Gpu CUDA flag itself: callers only reach here in the
+    # install branch (never under -VerifyOnly, which only reports).
+    # Returns $true when $wantEp becomes visible.
+    # (1) pip CUDA runtime (no login, no admin) + DLL visibility.
+    $specs = CudaRuntime-Pin $ortPin
+    if ($specs.Count -eq 0) {
+        Say "${interp}: no pip CUDA runtime spec for onnxruntime-gpu==$ortPin (pre-CUDA-13 generation); skipping to winget/manual below"
+    } else {
+        Say "installing the pip CUDA runtime for $interp (no login, no admin: $($specs -join ' '))..."
+        $null = Invoke-Native { & $interp -m pip install --disable-pip-version-check $specs }
+        if ($script:LASTNATIVE -ne 0) {
+            Say "${interp}: pip CUDA runtime install failed (see above); trying winget below"
+        } else {
+            $null = Ensure-NvidiaDllPath $interp
+            $eps = Invoke-Native { & $interp -I -c $epProbe }
+            if ($script:LASTNATIVE -eq 0 -and $eps -match $wantEp) {
+                Say ((("gpu ok ($interp): " + $eps).Trim()))
+                return $true
+            }
+            Say "${interp}: pip CUDA runtime installed but $wantEp is still missing (DLL state: $(Find-CudaDllState $interp)); trying winget below"
+        }
+    }
+    # (2) winget CUDA toolkit (the toolkit installer may ask for admin).
+    $winget = Get-Command "winget" -ErrorAction SilentlyContinue
+    if (-not $winget) {
+        Say "${interp}: winget not found - install App Installer from the Microsoft Store (https://aka.ms/getwinget), then run: winget install -e --id Nvidia.CUDA --silent"
+    } else {
+        Say "installing the CUDA toolkit via winget for $interp (Nvidia.CUDA; the toolkit installer may ask for admin)..."
+        $null = Invoke-Native { & $winget.Source install -e --id Nvidia.CUDA --silent --accept-source-agreements --accept-package-agreements }
+        if ($script:LASTNATIVE -ne 0) {
+            Say "${interp}: winget Nvidia.CUDA install failed (see above); manual steps below"
+        } else {
+            $eps = Invoke-Native { & $interp -I -c $epProbe }
+            if ($script:LASTNATIVE -eq 0 -and $eps -match $wantEp) {
+                Say ((("gpu ok ($interp): " + $eps).Trim()))
+                return $true
+            }
+            Say "${interp}: winget Nvidia.CUDA installed but $wantEp is still missing (a toolkit install can need a new shell/driver); manual steps below"
+        }
+    }
+    # (3) manual fallback: CUDA 13 + cuDNN 9 + MSVC (older onnxruntime-gpu
+    # 1.23.x/1.19.x are the CUDA 12 generation: match the toolkit to the wheel).
+    Say ("${interp}: manual CUDA setup (1.32.x needs CUDA 13 + cuDNN 9; 1.23.x/1.19.x need CUDA 12 + cuDNN 9): " +
+        "CUDA toolkit https://developer.nvidia.com/cuda-downloads, " +
+        "cuDNN 9 https://developer.nvidia.com/cudnn-downloads (free login), " +
+        "MSVC build tools https://visualstudio.microsoft.com/visual-cpp-build-tools/ " +
+        "(see https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html), then rerun this script")
+    return $false
 }
 
 # --- 1. Python (python.org build; `python` first: in CI it is setup-python's
@@ -191,6 +336,19 @@ if ($Gpu -ne "None" -and -not $fail) {
             $eps = Invoke-Native { & $interp -I -c $epProbe }
             if ($script:LASTNATIVE -eq 0 -and $eps) { Say (("gpu EPs visible to ${interp}: " + $eps).Trim()) }
             else { Say "${interp}: onnxruntime not importable (install the CPU deps first)" }
+            if ($Gpu -eq "CUDA" -and $script:LASTNATIVE -eq 0 -and $eps) {
+                # Report-only: -VerifyOnly never installs. Shows whether the
+                # pip CUDA runtime is present (step 1 of Install-CudaRuntime).
+                $rt = Invoke-Native { & $interp -c "import importlib.metadata as m; print(m.version('nvidia-cudnn-cu13'))" }
+                if ($script:LASTNATIVE -eq 0 -and $rt) { Say (("pip CUDA runtime (nvidia-cudnn-cu13) for ${interp}: " + ([string]$rt).Trim())) }
+                else { Say "${interp}: pip CUDA runtime not installed (a non-VerifyOnly -Gpu CUDA run would install it)" }
+                Say (("CUDA DLL load state for ${interp}: " + (Find-CudaDllState $interp)))
+            }
+        }
+        if ($Gpu -eq "CUDA") {
+            $winget = Get-Command "winget" -ErrorAction SilentlyContinue
+            if ($winget) { Say "winget ok: $($winget.Source) (a non-VerifyOnly -Gpu CUDA run would use it for Nvidia.CUDA)" }
+            else { Say "winget not found (only matters for -Gpu CUDA: App Installer from the Microsoft Store, https://aka.ms/getwinget)" }
         }
     } else {
         foreach ($interp in $Interps) {
@@ -218,12 +376,15 @@ if ($Gpu -ne "None" -and -not $fail) {
                 $haveGpu = $true
                 Say ((("gpu ok ($interp): " + $eps).Trim()))
             } elseif ($Gpu -eq "CUDA") {
-                Say "${interp}: $wantPkg installed but $wantEp is still missing - install the NVIDIA driver/CUDA 12 runtime, then rerun (see https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html)"
+                # S-GPU #200: provision the CUDA runtime on its own (pip
+                # runtime + user-PATH DLLs, then winget, then manual links)
+                # instead of stopping at a manual-install message.
+                if (Install-CudaRuntime $interp $pin $epProbe $wantEp) { $haveGpu = $true }
             } else {
                 Say "${interp}: $wantPkg installed but $wantEp is still missing - needs a DirectX 12 GPU with an up-to-date driver"
             }
         }
-        if (-not $haveGpu) { Fail "no interpreter exposes the requested GPU backend ($wantEp): fix the driver/runtime note above, or drop -Gpu and stay CPU-only" }
+        if (-not $haveGpu) { Fail "no interpreter exposes the requested GPU backend ($wantEp) after the pip runtime + winget + manual steps above: fix the driver/runtime note, or drop -Gpu and stay CPU-only" }
     }
 }
 

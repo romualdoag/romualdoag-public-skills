@@ -627,6 +627,125 @@ def gpu_provider_tests(work):
         fm.load_manifest, fm.cached_ok, fm.model_path = real_manifest, real_cached, real_path
 
 
+def cuda_runtime_tests(work):
+    """S-GPU runtime (issue #200): win-setup.ps1 -Gpu CUDA provisions the
+    CUDA runtime on its own, with consent (the -Gpu flag; -VerifyOnly only
+    reports), in order: (1) pip CUDA runtime matching onnxruntime-gpu
+    1.32/CUDA 13 + nvidia DLL dirs onto the user PATH, (2) winget
+    Nvidia.CUDA (missing winget reported with the fix), (3) manual CUDA 13 +
+    cuDNN 9 + MSVC links; the EP check at the end still fails clearly.
+    Owner-PC finding: the wheel installed is NOT the gate - the CUDA EP only
+    appears when cublasLt64_13.dll / cudnn64_9.dll actually LOAD (Error 126
+    until the nvidia bin dirs are on PATH), so the setup diagnoses
+    disk-vs-PATH instead of trusting the wheel. The DLLs are located by FILE
+    NAME (recursive glob under site-packages\nvidia): the per-wheel sublayout
+    moves (cuBLAS ships at nvidia\cu13\bin\x86_64 on the 1.32/CUDA-13
+    wheels), so fixed subpaths missed it and the EP stayed invisible.
+    Fails on the previous win-setup.ps1, which stopped at a manual-install
+    message after the wheel (verified fail-before: every static check below
+    fails on origin/main's win-setup.ps1, which has no pip/winget/manual
+    steps; the glob checks also fail on the fixed-subpath version, which
+    misses cublasLt64_13.dll under the cu13 layout)."""
+    ps1 = open(os.path.join(SCRIPTS, "win-setup.ps1"), encoding="utf-8-sig").read()
+
+    def _fn_body(src, name):
+        m = re.search(r"function %s.*?\n\}" % re.escape(name), src, re.S)
+        return m.group(0) if m else ""
+
+    # ---- step order lives in one function: pip before winget before manual --
+    body = _fn_body(ps1, "Install-CudaRuntime")
+    check("cuda runtime: -Gpu CUDA provisions via Install-CudaRuntime (consent = the flag)",
+          "Install-CudaRuntime $interp" in ps1 and "Consent is the -Gpu CUDA flag" in body, body[:200])
+    check("cuda runtime: step order is pip runtime, then winget, then manual links",
+          body.find("pip install") < body.find("winget install") < body.find("cudnn-downloads")
+          and body.find("pip install") > 0, body[-400:])
+    # ---- per-generation pins (1.32.x = CUDA 13; no dead stub package) -------
+    pin_body = _fn_body(ps1, "CudaRuntime-Pin")
+    check("cuda runtime: pip specs pinned for the 1.32/CUDA-13 generation",
+          "1.32" in pin_body and "nvidia-cudnn-cu13~=" in pin_body and "nvidia-cublas~=" in pin_body,
+          pin_body[:300])
+    check("cuda runtime: never installs the deprecated nvidia-cublas-cu13 stub",
+          '"nvidia-cublas-cu13' not in ps1 and "deprecated upstream stub" in pin_body, pin_body[:300])
+    # ---- DLL visibility: session export + user persistence (Error 126) ------
+    dll_body = _fn_body(ps1, "Ensure-NvidiaDllPath")
+    check("cuda runtime: nvidia bin dirs exported to the session and persisted to the user PATH",
+          "SetEnvironmentVariable" in dll_body and '"User"' in dll_body
+          and "nvidia" in dll_body and "$env:Path" in dll_body, dll_body[:300])
+    diag_body = _fn_body(ps1, "Find-CudaDllState")
+    check("cuda runtime: the gate is the DLLs loading (cublasLt64_13.dll), not the wheel",
+          "cublasLt64_13.dll" in diag_body and "cudnn64_9.dll" in diag_body
+          and "126" in diag_body and "Find-CudaDllState" in body, diag_body[:300])
+    glob_body = _fn_body(ps1, "Find-NvidiaDllDir")
+    check("cuda runtime: DLLs located by file name (recursive glob under site-packages\\nvidia)",
+          "Get-ChildItem" in glob_body and "-Recurse" in glob_body and "-Filter" in glob_body
+          and "Find-NvidiaDllDir" in dll_body and "Find-NvidiaDllDir" in diag_body, glob_body[:300])
+    check("cuda runtime: no fixed nvidia subpaths (cuBLAS moved to nvidia\\cu13\\bin on CUDA-13 wheels)",
+          "nvidia\\cublas\\bin" not in ps1 and "nvidia\\cudnn\\bin" not in ps1, dll_body[:300])
+    # ---- winget: missing binary detected and oriented -----------------------
+    check("cuda runtime: missing winget is detected and oriented (App Installer)",
+          "winget not found" in body and "aka.ms/getwinget" in body
+          and "Nvidia.CUDA" in body, body[body.find("(2)"):body.find("(2)") + 400])
+    # ---- manual fallback keeps the CUDA 13 + cuDNN 9 + MSVC links -----------
+    check("cuda runtime: manual fallback links CUDA 13 + cuDNN 9 + MSVC",
+          "cuda-downloads" in body and "cudnn-downloads" in body and "visual-cpp-build-tools" in body,
+          body[-500:])
+    # ---- -VerifyOnly only reports (no installs in the report branch) --------
+    anchor = ps1.find("gpu EPs visible to")
+    span = ps1[ps1.rfind("if ($VerifyOnly)", 0, anchor):ps1.find("} else {", anchor)]
+    check("cuda runtime: -VerifyOnly reports EPs, pip runtime, winget and DLL state without installing",
+          "pip install" not in span and "winget install" not in span
+          and "pip CUDA runtime" in span and "winget ok" in span
+          and "Find-CudaDllState" in span, span[-400:])
+    # ---- the EP verification at the end still fails clearly -----------------
+    check("cuda runtime: no CUDA EP after every step is still a clear failure",
+          "no interpreter exposes the requested GPU backend" in ps1
+          and "after the pip runtime + winget + manual steps above" in ps1)
+    # ---- requirements.tsv gpu-cuda row documents the runtime path -----------
+    req = os.path.join(SCRIPTS, "requirements.tsv")
+    rows = {}
+    with open(req, encoding="utf-8") as fh:
+        for line in fh:
+            cols = line.rstrip("\n").split("\t")
+            if cols and not cols[0].startswith("#"):
+                rows[cols[0]] = cols
+    note = rows["gpu-cuda"][-1] if "gpu-cuda" in rows else ""
+    check("cuda runtime: requirements.tsv gpu-cuda note documents the runtime path",
+          "nvidia-cudnn-cu13" in note and "Nvidia.CUDA" in note and "winget" in note, note[:200])
+    # ---- SKILL + README document the order and the consent ------------------
+    skill = open(os.path.join(ROOT, "skills", "media-sensitive", "SKILL.md"), encoding="utf-8").read()
+    readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
+    check("cuda runtime: SKILL.md documents the order, the DLL gate and the consent",
+          "S-GPU #200" in skill and "winget install -e --id Nvidia.CUDA" in skill
+          and "cublasLt64_13.dll" in skill and "IS the consent" in skill)
+    check("cuda runtime: README.md mirrors the order and the consent",
+          "Nvidia.CUDA" in readme and "-VerifyOnly" in readme and "consentimento" in readme)
+    # ---- prereq probe with a mocked CUDA-capable interpreter (CI has no GPU)
+    # The gpu-cuda doctor row must flip ok/missing with the mocked EP list,
+    # proving the probe validates the EXPOSED provider, not the wheel.
+    bash = shutil.which("bash")
+    doc = os.path.join(SCRIPTS, "check_prereqs.sh")
+    if not bash:
+        check("cuda runtime: doctor probe mock needs bash (skipped here, covered where bash exists)", True)
+        return
+    shimdir = os.path.join(work, "cudafakebin")
+    os.makedirs(shimdir, exist_ok=True)
+    shim = os.path.join(shimdir, "python3")
+    with open(shim, "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n"
+                 "echo '1.32.0 [CUDAExecutionProvider, CPUExecutionProvider]'\n")
+    os.chmod(shim, 0o755)
+    env = dict(os.environ, MEDIA_SENSITIVE_PYTHON=shim)
+    try:
+        r = subprocess.run([bash, doc, "--json"], capture_output=True, text=True, timeout=300, env=env)
+        data = json.loads(r.stdout)
+        tools = {t["name"]: t for t in data["tools"]}
+        check("cuda runtime: mocked CUDA EP flips the gpu-cuda probe to ok (wheel not required)",
+              tools.get("gpu-cuda", {}).get("status") == "ok", r.stdout[-300:])
+    except (ValueError, OSError) as exc:
+        check("cuda runtime: mocked CUDA EP flips the gpu-cuda probe to ok (wheel not required)",
+              False, "doctor --json unparsable: %s" % exc)
+
+
 def resume_tests(work):
     """S-RESUME (#146): incremental journal (units.jsonl, append+fsync per unit)
     + resume. Interrupting mid-run and resuming yields byte-identical
@@ -1348,6 +1467,7 @@ def run(work):
     progress_tests(work)
     jobs_tests(work)
     gpu_provider_tests(work)
+    cuda_runtime_tests(work)
     resume_tests(work)
     resume_exif_cache_tests(work)
     par2_tests(work)
