@@ -164,6 +164,9 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    the format feeding the S04 calibration fixtures) immediately, and a re-run resumes from
    it. Pass `labels.csv` straight to `apply.py --only` (only `label == sensitive` rows
    are selected). The `/media` endpoint serves only files listed in `review.csv`.
+   The shared UI `scripts/review_ui.py --profile sensitive` serves the same
+   review.csv and writes the same `labels.csv` header (the shared protocol,
+   #204): labels from either tool resume in the other.
 5. **Tie-break (opt-in, only if the user asks)** - `review` units where the two local
    models genuinely disagree can get a second opinion from the host agent's model:
    one model finds the frame suggestive, the other does not (units both models
@@ -242,6 +245,6 @@ frames at least 1 s apart or one very strong frame; a lone weak hit becomes `rev
 
 ## Files
 `scripts/scan.py`, `apply.py`, `undo.py`, `fetch_models.py`, `classify.py`, `frames.py`, `tiers.py`, `models.json`,
-`exclusion.py`, `merge_tie_break.py`, `review_app.py`, `quant_drift.py`, `check_prereqs.sh`, `win-setup.ps1`,
+`exclusion.py`, `merge_tie_break.py`, `review_app.py`, `review_ui.py` (shared copy, #204), `quant_drift.py`, `check_prereqs.sh`, `win-setup.ps1`,
 `requirements.tsv`, `medialib.py` (shared copy); tests in `tests/run_tests.py` (+ `test_photos_guard.py`,
 `test_real_models.py`, `fixtures/s-tie-141.json`, `fixtures/s-tie2-177.json`). Native Windows guide: `QUICKSTART-WINDOWS.md`.

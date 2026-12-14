@@ -19,6 +19,8 @@ Checks:
      downloader for both ffmpeg variants (static text checks, every OS)
   10. incremental-state tests (tests/test_incremental_state.py): shared
      --incremental pointer helpers (parse_since/load/save/changed_since)
+  11. shared review UI (tests/test_review_ui.py): labels.csv protocol for every
+     plugin (profiles, adapters, 127.0.0.1-only privacy, -I safety)
 Python 3.9+ standard library only.
 """
 import filecmp
@@ -185,6 +187,13 @@ def check_incremental_state():
         fail(msg)
 
 
+def check_review_ui():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_review_ui
+    for msg in test_review_ui.run_all():
+        fail(msg)
+
+
 def check_install():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import test_install
@@ -237,6 +246,7 @@ def main():
     check_incremental_state()
     check_install()
     check_medialib_real()
+    check_review_ui()
     check_windows_paths()
     check_win_setup()
     check_install_docs()

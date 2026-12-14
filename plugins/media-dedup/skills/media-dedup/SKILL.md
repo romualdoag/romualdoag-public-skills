@@ -115,6 +115,15 @@ In each exact/same group: green = keeper, red = goes to quarantine, with the **r
 loser lost (e.g. "fewer pixels 1600x1200 < 4032x3024", "re-encoded by a service/tool (not the
 camera original)"). Walk the user through a sample, especially mixed-format groups (HEIC + JPEG,
 video re-encodes). The ranking is in [references/keeper.md](references/keeper.md).
+For labelling at scale use the shared local review UI (stdlib only,
+Windows native, 127.0.0.1 loopback only, nothing leaves the machine):
+`py -I scripts/review_ui.py PLAN_DIR/report.csv --out labels.csv` (auto-detects the dedup
+profile: only actionable rows are queued - quarantine losers and related pairs, never KEEP;
+approve/reject per item, batch votes per tier). Then
+`py -I scripts/review_ui.py PLAN_DIR/report.csv --out labels.csv --export keep.csv` writes
+`keep.csv` (`path,action,decision`) with every rejected row: re-scan without those files
+(or handle them by hand) - apply has no keep-list flag. `labels.csv` always starts with
+`path,label` (the shared protocol, #204).
 Also check `summary.txt`: `metadata hints` (the keeper lacks a date/GPS/people tags a
 duplicate has - by default the data is not merged; offer `--merge-metadata`, below) and `skipped` files.
 If the user disagrees with a keeper, scan again with the preferred folder as `--reference`.

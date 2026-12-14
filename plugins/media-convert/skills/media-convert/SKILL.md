@@ -62,7 +62,16 @@ repair-list.csv, is accepted directly; e.g. repair-first files from media-repair
 becomes a `never` item (rule N0) with the reason, and the file is recorded as `exclude_list`
 in the settings; a listed still does not exempt its motion partner (N4/N4b pair by siblings
 on disk). Entries matching nothing are counted as `exclude_list_unmatched`.
-Show the user `summary.txt`, then walk `review.csv` and `report.html`. `report.html` carries a `quality` section
+Show the user `summary.txt`, then walk `review.csv` and `report.html`. For labelling
+at scale use the shared local review UI (stdlib only, Windows native, 127.0.0.1
+loopback only, nothing leaves the machine):
+`py -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv` (auto-detects
+the convert profile: approve/reject per item, batch votes per rule code).
+Then `py -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv --export
+decisions.csv` writes `decisions.csv` (`id,src,decision`) for the approved rows
+and prints the re-scan waive flag each approved rule needs. `labels.csv` always
+starts with `path,label` (the shared protocol, #204).
+`report.html` carries a `quality` section
 (the D4 thresholds) and a per-item quality column (`n/a` for never-touch classes, `pending` at scan time,
 the final item status afterwards — `REJECTED`/`REFUSED`/`FAILED` with reasons, `not run` for skipped items;
 numbers in `quality.csv`). Same input gives the same

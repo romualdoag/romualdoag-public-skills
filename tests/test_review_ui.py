@@ -1,0 +1,397 @@
+#!/usr/bin/env python3
+"""Shared local review UI (#204): labels.csv protocol for every plugin.
+
+Profiles (auto-detected from the input header, `--profile` overrides):
+  sensitive  review.csv from media-sensitive scan  -> labels sensitive|not_sensitive
+  organize   review.csv from media-organize scan   -> labels approve|reject
+  convert    review.csv from media-convert scan    -> labels approve|reject
+  dedup      report.csv from media-dedup scan      -> labels approve|reject
+
+Protocol: labels.csv always starts with `path,label,...` (extra columns are
+copied from the input row so each plugin can re-join). Adapters (`--export`)
+turn labels back into each plugin's consumable file:
+  organize -> overrides.csv (path,approved_datetime) for approved rows
+  convert  -> decisions.csv (id,src,decision) + rescan flag hints per rule
+  dedup    -> keep.csv (path,action,decision) for rows the user rejected
+
+Privacy: binds 127.0.0.1 only, /media serves only listed files by index,
+nothing leaves the machine (asserted by the privacy_* checks below).
+
+Run: python3 -I tests/test_review_ui.py   (exit 0 = pass)
+Called from tests/check_repo.py via run_all() -> [failure messages].
+
+Fail-before: every check here FAILS on the pre-#204 tree (no shared/review_ui.py
+to import, no synced copies, no labels protocol outside media-sensitive).
+"""
+import csv
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import threading
+import urllib.error
+import urllib.request
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def _load_canonical():
+    sys.path.insert(0, os.path.join(ROOT, "shared"))
+    import review_ui as ru
+    return ru
+
+
+SENS_HEADER = ["tier", "path", "kind", "frames", "hit_frames", "max_detector",
+               "max_second_opinion", "first_hit_s", "evidence", "reason", "notes"]
+ORG_HEADER = ["path", "status", "best_guess", "best_source", "flags", "candidates",
+              "floor_year", "approved_datetime"]
+CONV_HEADER = ["id", "src", "class", "rule", "reason", "target", "profile", "size",
+               "duration", "planned_changes", "planned_losses", "flags"]
+DEDUP_HEADER = ["group", "tier", "action", "path", "resolution", "size_bytes",
+                "duration", "codec", "capture_date", "gps", "reason", "evidence",
+                "risk", "series"]
+
+
+def _write_csv(path, header, rows):
+    with open(path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(header)
+        w.writerows(rows)
+
+
+def _media(root, files):
+    for name, blob in files.items():
+        with open(os.path.join(root, name), "wb") as fh:
+            fh.write(blob)
+
+
+def _get(base, path):
+    try:
+        with urllib.request.urlopen(base + path) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def _post(base, path, obj):
+    req = urllib.request.Request(base + path, data=json.dumps(obj).encode("utf-8"),
+                                 headers={"Content-Type": "application/json"},
+                                 method="POST")
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8")
+
+
+def _serve(state, ru):
+    server = ru.ReviewServer(0, state)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, thread, "http://127.0.0.1:%d" % server.server_address[1]
+
+
+def run_all():
+    failures = []
+
+    def check(name, cond, detail=""):
+        if not cond:
+            failures.append("%s: %s" % (name, detail) if detail else name)
+
+    try:
+        ru = _load_canonical()
+    except Exception as exc:  # noqa: BLE001 - fail-before reports, never crashes
+        return ["review_ui: shared/review_ui.py imports (stdlib, -I safe): %r" % (exc,)]
+    check("review_ui: imports (stdlib, -I safe)", True)
+    check("review_ui: binds 127.0.0.1 only", ru.HOST == "127.0.0.1", str(ru.HOST))
+    check("review_ui: four profiles", tuple(ru.PROFILES) == (
+        "sensitive", "organize", "convert", "dedup"), str(ru.PROFILES))
+
+    # ---- profile auto-detection -------------------------------------------------
+    for header, want in ((SENS_HEADER, "sensitive"), (ORG_HEADER, "organize"),
+                         (CONV_HEADER, "convert"), (DEDUP_HEADER, "dedup")):
+        try:
+            got = ru.detect_profile(header)
+        except Exception as exc:  # noqa: BLE001
+            got = "error: %r" % (exc,)
+        check("review_ui: header detects profile %s" % want, got == want, str(got))
+    try:
+        ru.detect_profile(["a", "b"])
+        check("review_ui: unknown header is refused", False)
+    except ValueError:
+        check("review_ui: unknown header is refused", True)
+
+    # ---- labels protocol: path,label first, per-profile extras ------------------
+    check("review_ui: sensitive labels header is the S04 format",
+          ru.PROFILE_LABELS["sensitive"].HEADER == [
+              "path", "label", "max_detector", "max_second_opinion",
+              "evidence", "tier"],
+          str(ru.PROFILE_LABELS["sensitive"].HEADER))
+    for prof in ("organize", "convert", "dedup"):
+        hdr = ru.PROFILE_LABELS[prof].HEADER
+        check("review_ui: %s labels start with path,label" % prof,
+              hdr[:2] == ["path", "label"], str(hdr))
+
+    work = tempfile.mkdtemp(prefix="review-ui-")
+    try:
+        # ---- sensitive: uncertainty order + pattern groups (as review_app) -------
+        sroot = os.path.join(work, "sens")
+        os.makedirs(sroot)
+        _media(sroot, {"a.jpg": b"fa", "b.jpg": b"fb", "c.mp4": b"fc",
+                       "d.jpg": b"fd", "e.jpg": b"fe", "f.jpg": b"ff"})
+        rows = [("a.jpg", "0.00", "1.00", "covered region detected"),
+                ("b.jpg", "0.62", "0.04", "covered region detected"),
+                ("c.mp4", "0.39", "0.80", "exposed region detected"),
+                ("d.jpg", "0.50", "0.55", "second opinion only"),
+                ("e.jpg", "0.02", "0.05", "second opinion only"),
+                ("f.jpg", "0.90", "0.95", "covered region detected")]
+        sens_csv = os.path.join(work, "sens_review.csv")
+        _write_csv(sens_csv, SENS_HEADER,
+                   [["review", os.path.join(sroot, n),
+                     "video" if n.endswith(".mp4") else "image",
+                     1, 1, det, sec, "", ev, "reason", ""]
+                    for n, det, sec, ev in rows])
+        sens_labels = os.path.join(work, "sens_labels.csv")
+        _write_csv(sens_labels, ru.PROFILE_LABELS["sensitive"].HEADER,
+                   [[os.path.join(sroot, "b.jpg"), "not_sensitive", "0.62",
+                     "0.04", "covered region detected", "review"]])
+        prof, items = ru.load_review(sens_csv)
+        check("review_ui: sensitive loads 6 items", prof == "sensitive" and len(items) == 6,
+              "%s %d" % (prof, len(items)))
+        state = ru.ReviewState(items, sens_labels, prof, ru.load_labels(sens_labels))
+        queue = state.remaining()
+        order = [os.path.basename(i["path"]) for i in
+                 (state.items[q["index"]] for q in queue)]
+        check("review_ui: sensitive queue is uncertainty-first",
+              order == ["a.jpg", "c.mp4", "d.jpg", "f.jpg", "e.jpg"], str(order))
+        code = None
+        server, thread, base = _serve(state, ru)
+        try:
+            check("review_ui: server binds localhost only",
+                  server.server_address[0] == "127.0.0.1",
+                  str(server.server_address))
+            code, page = _get(base, "/")
+            check("review_ui: page has vote + batch + stop controls",
+                  code == 200 and b"Parar" in page and b"/api/vote_group" in page,
+                  str(code))
+            check("review_ui: page pulls nothing external (no URLs)",
+                  code == 200 and b"http" not in page, str(code))
+            code, qbody = _get(base, "/api/queue")
+            names = [q["name"] for q in json.loads(qbody.decode("utf-8"))["remaining"]]
+            check("review_ui: /api/queue serves the uncertainty order",
+                  code == 200 and names == ["a.jpg", "c.mp4", "d.jpg", "f.jpg", "e.jpg"],
+                  str(names))
+            idx_a = next(q["index"] for q in state.remaining()
+                         if q["name"] == "a.jpg")
+            code, media = _get(base, "/media?i=%d" % idx_a)
+            check("review_ui: /media serves only listed files",
+                  code == 200 and media == b"fa", str(code))
+            code, _ = _get(base, "/media?i=999")
+            check("review_ui: /media refuses out-of-list indexes", code == 404, str(code))
+            code, _ = _get(base, "/media?i=abc")
+            check("review_ui: /media refuses non-numeric indexes", code == 400, str(code))
+            code, resp = _post(base, "/api/vote", {"index": idx_a, "label": "sensitive"})
+            with open(sens_labels, newline="", encoding="utf-8") as fh:
+                saved = list(csv.DictReader(fh))
+            check("review_ui: sensitive vote appends in S04 format",
+                  code == 200 and len(saved) == 2
+                  and saved[-1]["label"] == "sensitive"
+                  and saved[-1]["max_detector"] == "0.00", str(saved[-1] if saved else None))
+            code, resp = _post(base, "/api/vote", {"index": idx_a, "label": "maybe"})
+            check("review_ui: bad label is refused", code == 422, str((code, resp)))
+            code, batch = _post(base, "/api/vote_group",
+                                {"group": "both-mid", "label": "not_sensitive"})
+            check("review_ui: batch vote resolves the group",
+                  code == 200 and batch.get("applied") == 1, str(batch))
+            code, _ = _post(base, "/api/stop", {})
+            thread.join(timeout=10)
+            check("review_ui: Parar stops the server", code == 200 and not thread.is_alive(),
+                  str((code, thread.is_alive())))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
+
+        # ---- interchange with the sensitive review_app --------------------------
+        app_path = os.path.join(ROOT, "plugins", "media-sensitive", "skills",
+                                "media-sensitive", "scripts", "review_app.py")
+        spec = importlib.util.spec_from_file_location("ms_review_app", app_path)
+        ra = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ra)
+        app_labels = os.path.join(work, "app_labels.csv")
+        _write_csv(app_labels, ra.LABELS_HEADER,
+                   [[os.path.join(sroot, "c.mp4"), "sensitive", "0.39", "0.80",
+                     "exposed region detected", "review"]])
+        voted = ru.load_labels(app_labels)
+        check("review_ui: reads review_app labels (resume interop)",
+              len(voted) == 1, str(voted))
+        check("review_ui: sensitive header is byte-identical to review_app",
+              ru.PROFILE_LABELS["sensitive"].HEADER == ra.LABELS_HEADER,
+              "%s vs %s" % (ru.PROFILE_LABELS["sensitive"].HEADER, ra.LABELS_HEADER))
+
+        # ---- organize: dates ----------------------------------------------------
+        oroot = os.path.join(work, "org")
+        os.makedirs(oroot)
+        _media(oroot, {"p1.jpg": b"p1", "p2.jpg": b"p2"})
+        org_csv = os.path.join(work, "org_review.csv")
+        _write_csv(org_csv, ORG_HEADER,
+                   [[os.path.join(oroot, "p1.jpg"), "suspicious", "2021:05:06 07:08:09",
+                     "exif", "flagx", "exif=2021:05:06 07:08:09", "2021", ""],
+                    [os.path.join(oroot, "p2.jpg"), "undated", "", "none",
+                     "", "", "", ""]])
+        org_labels = os.path.join(work, "org_labels.csv")
+        oprof, oitems = ru.load_review(org_csv)
+        check("review_ui: organize loads 2 items", oprof == "organize" and len(oitems) == 2,
+              "%s %d" % (oprof, len(oitems)))
+        ostate = ru.ReviewState(oitems, org_labels, oprof, ru.load_labels(org_labels))
+        oqueue = ostate.remaining()
+        check("review_ui: organize queue keeps file order",
+              [q["name"] for q in oqueue] == ["p1.jpg", "p2.jpg"],
+              str([q["name"] for q in oqueue]))
+        server, thread, base = _serve(ostate, ru)
+        try:
+            idx = oqueue[0]["index"]
+            code, _ = _post(base, "/api/vote", {"index": idx, "label": "approve"})
+            idx2 = [q["index"] for q in ostate.remaining() if q["name"] == "p2.jpg"][0]
+            code2, _ = _post(base, "/api/vote", {"index": idx2, "label": "approve"})
+            check("review_ui: organize votes land in labels.csv",
+                  code == 200 and code2 == 200, str((code, code2)))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
+        ovr = os.path.join(work, "overrides.csv")
+        n, _ = ru.export_consumable("organize", org_csv, org_labels, ovr)
+        with open(ovr, newline="", encoding="utf-8") as fh:
+            ovr_rows = list(csv.DictReader(fh))
+        check("review_ui: organize export writes overrides for approved dates",
+              n == 1 and ovr_rows[0]["approved_datetime"] == "2021:05:06 07:08:09"
+              and ovr_rows[0]["path"] == os.path.join(oroot, "p1.jpg"),
+              str(ovr_rows))
+
+        # ---- convert: quality ---------------------------------------------------
+        croot = os.path.join(work, "conv")
+        os.makedirs(croot)
+        _media(croot, {"v1.mp4": b"v1", "v2.mp4": b"v2"})
+        conv_csv = os.path.join(work, "conv_review.csv")
+        _write_csv(conv_csv, CONV_HEADER,
+                   [["3", os.path.join(croot, "v1.mp4"), "review", "V2", "data stream",
+                     "t.mp4", "compat", 10, 5.0, "audio copy", "dropped tmcd", ""],
+                    ["7", os.path.join(croot, "v2.mp4"), "review", "V1", "master",
+                     "t2.mp4", "hevc", 20, 6.0, "re-encode", "lossy master", ""]])
+        conv_labels = os.path.join(work, "conv_labels.csv")
+        cprof, citems = ru.load_review(conv_csv)
+        check("review_ui: convert loads 2 items", cprof == "convert" and len(citems) == 2,
+              "%s %d" % (cprof, len(citems)))
+        cstate = ru.ReviewState(citems, conv_labels, cprof, ru.load_labels(conv_labels))
+        groups = {g["key"]: g["remaining"] for g in cstate.group_info()}
+        check("review_ui: convert groups by rule",
+              groups.get("V1") == 1 and groups.get("V2") == 1, str(groups))
+        server, thread, base = _serve(cstate, ru)
+        try:
+            code, batch = _post(base, "/api/vote_group", {"group": "V2", "label": "approve"})
+            check("review_ui: convert batch vote approves the rule group",
+                  code == 200 and batch.get("applied") == 1, str(batch))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
+        dec = os.path.join(work, "decisions.csv")
+        n, hints = ru.export_consumable("convert", conv_csv, conv_labels, dec)
+        with open(dec, newline="", encoding="utf-8") as fh:
+            dec_rows = list(csv.DictReader(fh))
+        check("review_ui: convert export writes approved ids",
+              n == 1 and dec_rows[0]["id"] == "3", str(dec_rows))
+        check("review_ui: convert export hints the waive flag",
+              any("drop-data-streams" in h for h in hints), str(hints))
+
+        # ---- dedup: keeper ------------------------------------------------------
+        droot = os.path.join(work, "dedup")
+        os.makedirs(droot)
+        _media(droot, {"k.jpg": b"k", "q.jpg": b"q", "r1.jpg": b"r1"})
+        dedup_csv = os.path.join(work, "dedup_report.csv")
+        _write_csv(dedup_csv, DEDUP_HEADER,
+                   [["1", "same", "KEEP", os.path.join(droot, "k.jpg"), "4032x3024",
+                     100, "", "jpeg", "2020:01:01", "", "keeper", "", "", ""],
+                    ["1", "same", "quarantine", os.path.join(droot, "q.jpg"),
+                     "1600x1200", 50, "", "jpeg", "", "", "fewer pixels", "", "", ""],
+                    ["", "related", "review", os.path.join(droot, "r1.jpg"), "",
+                     0, "", "", "", "", "burst?", os.path.join(droot, "k.jpg"),
+                     "0.9", ""]])
+        dedup_labels = os.path.join(work, "dedup_labels.csv")
+        dprof, ditems = ru.load_review(dedup_csv)
+        check("review_ui: dedup queues only actionable rows (KEEP skipped)",
+              dprof == "dedup" and
+              sorted(os.path.basename(i["path"]) for i in ditems) == ["q.jpg", "r1.jpg"],
+              "%s %s" % (dprof, [i["path"] for i in ditems]))
+        dstate = ru.ReviewState(ditems, dedup_labels, dprof, ru.load_labels(dedup_labels))
+        server, thread, base = _serve(dstate, ru)
+        try:
+            idxq = next(q["index"] for q in dstate.remaining() if q["name"] == "q.jpg")
+            code, _ = _post(base, "/api/vote", {"index": idxq, "label": "reject"})
+            check("review_ui: dedup reject vote lands", code == 200, str(code))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
+        keep = os.path.join(work, "keep.csv")
+        n, _ = ru.export_consumable("dedup", dedup_csv, dedup_labels, keep)
+        with open(keep, newline="", encoding="utf-8") as fh:
+            keep_rows = list(csv.DictReader(fh))
+        check("review_ui: dedup export lists rejected quarantine paths",
+              n == 1 and keep_rows[0]["path"] == os.path.join(droot, "q.jpg"),
+              str(keep_rows))
+
+        # ---- CLI errors ---------------------------------------------------------
+        r = subprocess.run([sys.executable, "-I",
+                            os.path.join(ROOT, "shared", "review_ui.py"),
+                            os.path.join(work, "nope.csv"), "--out", "x.csv"],
+                           capture_output=True, text=True, timeout=60)
+        check("review_ui: missing review.csv exits 2", r.returncode == 2, str(r.returncode))
+        bad = os.path.join(work, "bad.csv")
+        with open(bad, "w", encoding="utf-8") as fh:
+            fh.write("a,b\n1,2\n")
+        r = subprocess.run([sys.executable, "-I",
+                            os.path.join(ROOT, "shared", "review_ui.py"),
+                            bad, "--out", "x.csv"],
+                           capture_output=True, text=True, timeout=60)
+        check("review_ui: header without path exits 2", r.returncode == 2, str(r.returncode))
+        r = subprocess.run([sys.executable, "-I",
+                            os.path.join(ROOT, "shared", "review_ui.py"), "--help"],
+                           capture_output=True, text=True, timeout=60)
+        check("review_ui: --help works under -I", r.returncode == 0, str(r.returncode))
+
+        # ---- privacy: nothing leaves the machine --------------------------------
+        src = open(os.path.join(ROOT, "shared", "review_ui.py"),
+                   encoding="utf-8").read()
+        code_lines = [l for l in src.splitlines()
+                      if l.split("#", 1)[0].strip()]
+        hits = [l for l in code_lines
+                if ("http://" in l or "https://" in l) and "127.0.0.1" not in l]
+        check("review_ui: no external URLs in code", not hits,
+              "; ".join(h[:120] for h in hits[:3]))
+        for token in ("urlopen", "urlretrieve", "create_connection",
+                      "0.0.0.0", "gethostbyname"):
+            hits = [l for l in code_lines if token in l]
+            check("review_ui: no network egress token %r" % token, not hits,
+                  "; ".join(h[:120] for h in hits[:3]))
+        for mod in ("fcntl", "pwd", "grp", "ctypes", "subprocess", "signal"):
+            check("review_ui: no %s (macOS + Windows native)" % mod,
+                  ("import %s" % mod) not in src and ("from %s" % mod) not in src)
+    finally:
+        import shutil
+        shutil.rmtree(work, ignore_errors=True)
+    return failures
+
+
+if __name__ == "__main__":
+    fails = run_all()
+    if fails:
+        print("%d failed:" % len(fails))
+        for f in fails:
+            print("FAIL: " + f)
+    else:
+        print("review_ui: all checks passed")
+    sys.exit(1 if fails else 0)

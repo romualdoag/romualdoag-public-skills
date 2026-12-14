@@ -1592,7 +1592,8 @@ def docs_audit_tests():
     devlog = open(os.path.join(ROOT, "DEVLOG.md")).read()
     scripts = os.path.join(ROOT, "skills", "media-organize", "scripts")
     code = {f: open(os.path.join(scripts, f)).read()
-            for f in ("scan.py", "apply.py", "undo.py", "recover_dates.py")}
+            for f in ("scan.py", "apply.py", "undo.py", "recover_dates.py",
+                      "review_ui.py")}
     # Audit matrix: the real CLI surface of each script (verified against
     # parse_args/main above; comments mentioning tools/sync_shared.py --check
     # or pip --user are not flags of these scripts).
@@ -1602,7 +1603,8 @@ def docs_audit_tests():
                        "no-resume", "incremental", "since", "state-file"],
            "apply.py": ["mode", "apply", "dry-run", "set-file-date", "limit", "jobs"],
            "undo.py": ["dry-run", "jobs"],
-           "recover_dates.py": ["search", "tz", "no-ocr", "sheets", "jobs"]}
+           "recover_dates.py": ["search", "tz", "no-ocr", "sheets", "jobs"],
+           "review_ui.py": ["out", "profile", "export", "port", "no-browser"]}
     for f, want in cli.items():
         for opt in want:
             assert re.search(r'"--%s"' % opt, code[f]), \
@@ -2657,6 +2659,93 @@ def g5_unit_exclusion(w):
     return r
 
 
+def review_ui_tests(w):
+    """Shared review UI (#204): the synced scripts/review_ui.py copy serves the
+    organize profile (datas) on 127.0.0.1 and exports overrides.csv. Fails on
+    the pre-#204 tree (no review_ui.py copy to import)."""
+    import importlib.util
+    import threading
+    import urllib.request
+    r = {}
+
+    def load(name, path):
+        spec = importlib.util.spec_from_file_location(name, path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    try:
+        local = load("org_review_ui",
+                     os.path.join(SCRIPTS, "review_ui.py"))
+        repo = os.path.dirname(os.path.dirname(ROOT))  # plugins/<p> -> repo
+        canon = load("org_review_ui_canon",
+                     os.path.join(repo, "shared", "review_ui.py"))
+    except Exception as exc:  # noqa: BLE001 - report, do not crash the suite
+        return {"review-ui: scripts/review_ui.py imports": False}
+    r["review-ui: synced copy matches shared/review_ui.py"] = (
+        local.VERSION == canon.VERSION
+        and local.PROFILE_LABELS["organize"].HEADER
+        == canon.PROFILE_LABELS["organize"].HEADER)
+    root = os.path.join(w, "review_ui")
+    os.makedirs(root, exist_ok=True)
+    for name in ("p1.jpg", "p2.jpg"):
+        with open(os.path.join(root, name), "wb") as fh:
+            fh.write(b"fake-" + name.encode())
+    review = os.path.join(w, "org_review_ui.csv")
+    with open(review, "w", newline="", encoding="utf-8") as fh:
+        wr = csv.writer(fh)
+        wr.writerow(["path", "status", "best_guess", "best_source", "flags",
+                     "candidates", "floor_year", "approved_datetime"])
+        wr.writerow([os.path.join(root, "p1.jpg"), "suspicious",
+                     "2021:05:06 07:08:09", "exif", "flagx",
+                     "exif=2021:05:06 07:08:09", "2021", ""])
+        wr.writerow([os.path.join(root, "p2.jpg"), "undated", "", "none",
+                     "", "", "", ""])
+    labels = os.path.join(w, "org_review_ui_labels.csv")
+    try:
+        prof, items = local.load_review(review)
+        r["review-ui: organize review.csv detected with 2 items"] = (
+            prof == "organize" and len(items) == 2)
+        state = local.ReviewState(items, labels, prof, local.load_labels(labels))
+        server = local.serve(state, 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = "http://127.0.0.1:%d" % server.server_address[1]
+        try:
+            r["review-ui: binds 127.0.0.1 only"] = \
+                server.server_address[0] == "127.0.0.1"
+            req = urllib.request.Request(
+                base + "/api/vote",
+                data=json.dumps({"index": 0, "label": "approve"}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req) as resp:
+                voted_ok = resp.status == 200
+            r["review-ui: approve vote appends to labels.csv"] = (
+                voted_ok and os.path.isfile(labels))
+            n, _hints = local.export_consumable("organize", review, labels,
+                                                os.path.join(w, "ovr.csv"))
+            with open(os.path.join(w, "ovr.csv"), newline="",
+                      encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            r["review-ui: export writes overrides.csv for approved dates"] = (
+                n == 1 and rows[0]["approved_datetime"] == "2021:05:06 07:08:09")
+            req = urllib.request.Request(base + "/api/stop", data=b"{}",
+                                         headers={"Content-Type":
+                                                  "application/json"},
+                                         method="POST")
+            with urllib.request.urlopen(req):
+                pass
+            thread.join(timeout=10)
+            r["review-ui: Parar stops the server"] = not thread.is_alive()
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
+    except Exception as exc:  # noqa: BLE001
+        r["review-ui: serve + vote + export round-trip (%r)" % (exc,)] = False
+    return r
+
+
 def windows_native_tests():
     """Native Windows without Git Bash/WSL: `--out` on another drive than
     `--src` (library on D:, plan on C:) must not crash scan.py.
@@ -3226,6 +3315,7 @@ def main():
     loops.update(oprogress_tests(w))
     loops.update(opar_tests(w))
     loops.update(xres_tests(w))
+    loops.update(review_ui_tests(w))
     for name, ok in loops.items():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")

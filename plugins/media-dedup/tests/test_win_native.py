@@ -264,5 +264,83 @@ def _ok_task(t):
     return "ok:" + t
 
 
+class TestReviewUI(unittest.TestCase):
+    """Shared review UI (#204): the synced scripts/review_ui.py copy serves the
+    dedup profile (keeper) on 127.0.0.1 and exports keep.csv."""
+
+    def test_dedup_profile_serve_vote_export(self):
+        import csv
+        import importlib.util
+        import threading
+        import urllib.request
+        tmp = tempfile.mkdtemp(prefix="dedup_review_ui_")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def load(name, path):
+            spec = importlib.util.spec_from_file_location(name, path)
+            mod = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            return mod
+
+        local = load("dedup_review_ui", os.path.join(SCRIPTS, "review_ui.py"))
+        repo = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+        canon = load("dedup_review_ui_canon",
+                     os.path.join(repo, "shared", "review_ui.py"))
+        self.assertEqual(local.VERSION, canon.VERSION)
+        self.assertEqual(local.PROFILE_LABELS["dedup"].HEADER,
+                         canon.PROFILE_LABELS["dedup"].HEADER)
+        for name in ("k.jpg", "q.jpg"):
+            with open(os.path.join(tmp, name), "wb") as fh:
+                fh.write(b"fake-" + name.encode())
+        report = os.path.join(tmp, "report.csv")
+        with open(report, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(["group", "tier", "action", "path", "resolution",
+                        "size_bytes", "duration", "codec", "capture_date",
+                        "gps", "reason", "evidence", "risk", "series"])
+            w.writerow(["1", "same", "KEEP", os.path.join(tmp, "k.jpg"),
+                        "4032x3024", 100, "", "jpeg", "2020:01:01", "",
+                        "keeper", "", "", ""])
+            w.writerow(["1", "same", "quarantine", os.path.join(tmp, "q.jpg"),
+                        "1600x1200", 50, "", "jpeg", "", "", "fewer pixels",
+                        "", "", ""])
+        labels = os.path.join(tmp, "labels.csv")
+        prof, items = local.load_review(report)
+        self.assertEqual(prof, "dedup")
+        self.assertEqual([os.path.basename(i["path"]) for i in items], ["q.jpg"])
+        state = local.ReviewState(items, labels, prof,
+                                  local.load_labels(labels))
+        server = local.serve(state, 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        try:
+            self.assertEqual(server.server_address[0], "127.0.0.1")
+            base = "http://127.0.0.1:%d" % server.server_address[1]
+            req = urllib.request.Request(
+                base + "/api/vote",
+                data=json.dumps({"index": 0, "label": "reject"}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req) as resp:
+                self.assertEqual(resp.status, 200)
+            out = os.path.join(tmp, "keep.csv")
+            n, _hints = local.export_consumable("dedup", report, labels, out)
+            self.assertEqual(n, 1)
+            with open(out, newline="", encoding="utf-8") as fh:
+                rows = list(csv.DictReader(fh))
+            self.assertEqual(rows[0]["path"], os.path.join(tmp, "q.jpg"))
+            req = urllib.request.Request(base + "/api/stop", data=b"{}",
+                                         headers={"Content-Type":
+                                                  "application/json"},
+                                         method="POST")
+            with urllib.request.urlopen(req):
+                pass
+            thread.join(timeout=10)
+            self.assertFalse(thread.is_alive())
+        finally:
+            server.shutdown()
+            thread.join(timeout=10)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
