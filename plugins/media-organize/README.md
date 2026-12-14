@@ -90,7 +90,12 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
   no `plan.json` com o motivo e na contagem do `summary.txt`; entradas sem
   correspondência são reportadas (`exclude_list_unmatched`).
 - **Bibliotecas vivas:** pula arquivos (e grupos) alterados nos últimos 10 min
-  e placeholders do iCloud; rodadas incrementais.
+  e placeholders do iCloud (no Windows nativo, pelos atributos Cloud Files);
+  rodadas incrementais.
+- **iCloud Photos no Windows:** aponte o scan para
+  `Pictures\iCloud Photos\Photos` — Live pareia por `ContentIdentifier`, `.AAE`
+  viaja junto, `IMG_E*` volta ao original; guia em
+  [references/icloud-windows.md](skills/media-organize/references/icloud-windows.md).
 - **Takeout em partes:** passe todas as partes (`Takeout`, `Takeout (1)`…): o
 `.json`, o parceiro Live ou a cópia `-edited/-editado/-editada` é procurado
 na parte irmã do mesmo export pelo caminho do álbum; sem JSON, o resumo avisa com contagens

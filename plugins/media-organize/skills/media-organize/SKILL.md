@@ -64,6 +64,12 @@ portable tools (no admin), then `win-setup.ps1 -VerifyOnly` is the check.
 - **Apple Photos:** export originals + XMP (see rule 3). The XMP holds the date
   as shown/adjusted in Photos. Details, osxphotos path and re-import
   caveats: [references/apple-photos.md](references/apple-photos.md).
+- **iCloud Photos on native Windows:** point the scan at the flat download
+  folder (`...\Pictures\iCloud Photos\Photos\`): Live still+video pair by
+  `ContentIdentifier`, `.AAE` travels with its unit, `IMG_E*` renders rejoin
+  their original, far-apart same-stem files stay separate; Cloud Files
+  placeholders (and `--min-age`) hold back the whole unit, unread.
+  Details: [references/icloud-windows.md](references/icloud-windows.md).
 - Several libraries can be passed at once; the plan names them consistently.
 - Run `media-dedup` first when consolidating libraries: it removes copies and
   finds the original of files whose date was lost.
