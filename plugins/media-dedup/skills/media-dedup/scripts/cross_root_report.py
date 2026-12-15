@@ -118,6 +118,11 @@ def source_of(path, member_root, roots, labels):
 def cross_root_rows(plan, labels):
     """(rows, summary) for groups spanning 2+ roots. Pure function of plan."""
     roots = plan["roots"]
+    # Keys arrive norm()ed from the CLI but raw from direct callers (tests);
+    # norm() is idempotent, so normalize once: on Windows normcase lowercases
+    # and swaps separators, and an un-normalized key would otherwise miss its
+    # explicit label and fall back to the basename ('icloud' != 'iCloud').
+    labels = {norm(k): v for k, v in labels.items()}
     rows = []
     wins = {}
     single = 0

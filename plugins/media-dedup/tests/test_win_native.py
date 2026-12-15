@@ -320,7 +320,8 @@ class TestReviewUI(unittest.TestCase):
             req = urllib.request.Request(
                 base + "/api/vote",
                 data=json.dumps({"index": 0, "label": "reject"}).encode(),
-                headers={"Content-Type": "application/json"}, method="POST")
+                headers={"Content-Type": "application/json",
+                         "X-Review-Token": server.token}, method="POST")
             with urllib.request.urlopen(req) as resp:
                 self.assertEqual(resp.status, 200)
             out = os.path.join(tmp, "keep.csv")
@@ -331,7 +332,9 @@ class TestReviewUI(unittest.TestCase):
             self.assertEqual(rows[0]["path"], os.path.join(tmp, "q.jpg"))
             req = urllib.request.Request(base + "/api/stop", data=b"{}",
                                          headers={"Content-Type":
-                                                  "application/json"},
+                                                  "application/json",
+                                                  "X-Review-Token":
+                                                  server.token},
                                          method="POST")
             with urllib.request.urlopen(req):
                 pass

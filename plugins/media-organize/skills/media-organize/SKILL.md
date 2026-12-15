@@ -169,7 +169,9 @@ batch votes per status; `--port N`, `--no-browser` to print the URL instead of
 opening it). Then `py -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv
 --export overrides.csv` writes `overrides.csv` from the approved rows that carry a
 `best_guess`. `labels.csv` always starts with `path,label` (the shared
-protocol, #204).
+protocol, #204). The server only answers its own loopback Host and every POST
+needs the per-run page token; `--export` refuses an existing destination
+(`--force` overwrites after a `.bak` backup).
 
 ### 4. Apply (only after the user approves the plan)
 ```bash

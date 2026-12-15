@@ -145,7 +145,8 @@ class TestReviewUI(unittest.TestCase):
                 base + "/api/vote_group",
                 data=json.dumps({"group": "V2",
                                  "label": "approve"}).encode(),
-                headers={"Content-Type": "application/json"}, method="POST")
+                headers={"Content-Type": "application/json",
+                         "X-Review-Token": server.token}, method="POST")
             with urllib.request.urlopen(req) as resp:
                 self.assertEqual(resp.status, 200)
             out = os.path.join(tmp, "decisions.csv")
@@ -158,7 +159,9 @@ class TestReviewUI(unittest.TestCase):
                             str(hints))
             req = urllib.request.Request(base + "/api/stop", data=b"{}",
                                          headers={"Content-Type":
-                                                  "application/json"},
+                                                  "application/json",
+                                                  "X-Review-Token":
+                                                  server.token},
                                          method="POST")
             with urllib.request.urlopen(req):
                 pass

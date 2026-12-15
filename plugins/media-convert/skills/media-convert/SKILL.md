@@ -70,7 +70,9 @@ the convert profile: approve/reject per item, batch votes per rule code).
 Then `py -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv --export
 decisions.csv` writes `decisions.csv` (`id,src,decision`) for the approved rows
 and prints the re-scan waive flag each approved rule needs. `labels.csv` always
-starts with `path,label` (the shared protocol, #204).
+starts with `path,label` (the shared protocol, #204). The server only answers
+its own loopback Host and every POST needs the per-run page token; `--export`
+refuses an existing destination (`--force` overwrites after a `.bak` backup).
 `report.html` carries a `quality` section
 (the D4 thresholds) and a per-item quality column (`n/a` for never-touch classes, `pending` at scan time,
 the final item status afterwards — `REJECTED`/`REFUSED`/`FAILED` with reasons, `not run` for skipped items;

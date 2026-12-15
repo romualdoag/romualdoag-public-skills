@@ -1606,7 +1606,7 @@ def docs_audit_tests():
            "apply.py": ["mode", "apply", "dry-run", "set-file-date", "limit", "jobs"],
            "undo.py": ["dry-run", "jobs"],
            "recover_dates.py": ["search", "tz", "no-ocr", "sheets", "jobs"],
-           "review_ui.py": ["out", "profile", "export", "port", "no-browser"]}
+           "review_ui.py": ["out", "profile", "export", "force", "port", "no-browser"]}
     for f, want in cli.items():
         for opt in want:
             assert re.search(r'"--%s"' % opt, code[f]), \
@@ -2713,13 +2713,15 @@ def review_ui_tests(w):
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
         base = "http://127.0.0.1:%d" % server.server_address[1]
+        token = server.token
         try:
             r["review-ui: binds 127.0.0.1 only"] = \
                 server.server_address[0] == "127.0.0.1"
             req = urllib.request.Request(
                 base + "/api/vote",
                 data=json.dumps({"index": 0, "label": "approve"}).encode(),
-                headers={"Content-Type": "application/json"}, method="POST")
+                headers={"Content-Type": "application/json",
+                         "X-Review-Token": token}, method="POST")
             with urllib.request.urlopen(req) as resp:
                 voted_ok = resp.status == 200
             r["review-ui: approve vote appends to labels.csv"] = (
@@ -2733,7 +2735,8 @@ def review_ui_tests(w):
                 n == 1 and rows[0]["approved_datetime"] == "2021:05:06 07:08:09")
             req = urllib.request.Request(base + "/api/stop", data=b"{}",
                                          headers={"Content-Type":
-                                                  "application/json"},
+                                                  "application/json",
+                                                  "X-Review-Token": token},
                                          method="POST")
             with urllib.request.urlopen(req):
                 pass
