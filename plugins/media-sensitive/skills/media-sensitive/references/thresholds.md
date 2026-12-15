@@ -67,6 +67,18 @@ below the lowest sensitive second (0.3577) and the cut sits 0.0942 below it
 (highest cut second 0.2058). Both gaps clear the 0.0083 drift bound ~7-11x.
 Recalibrate on more labels if the library's score mix shifts.
 
+**Held-out estimate (#242, not a recalibration).** "0 misses / recall 28/28" is
+in-sample: the 0.30 bar was picked on these same 114 points. Deterministic
+stratified k-fold CV (folds by sorted idx position % K within each label;
+per-fold refit bar = lowest bar catching all *train* second-led sensitives;
+details in the CALIB-RISKS-242 research note): the published fixed rule holds
+0 held-out misses in every scheme (7-fold, 4-fold, 2-fold, split-half both
+directions), while a purely data-driven refit bar misses held-out sensitives
+(7-fold and 4-fold: 1/28, idx 75 at second 0.3577; 2-fold: 2/28, idx 75 + 98).
+The margin rests on the unification argument above (one bar at 0.30 for cut,
+corroboration and lone second, ~7x the drift bound), not on the ROC alone.
+Pinned by `s04_heldout_242_tests` in the plugin test suite.
+
 Since S04 (#46) `review` frames CAN disagree again: a second-only-high frame is
 `review` with the detector silent and the second suggestive, so it disagrees and
 can reach the S06 `--export-review` queue (the queue is no longer empty by

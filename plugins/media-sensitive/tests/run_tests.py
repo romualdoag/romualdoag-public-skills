@@ -2310,6 +2310,7 @@ def run(work):
     s_tie_141_tests()
     s_tie2_177_tests()
     s04_46_tests()
+    s04_heldout_242_tests()
     incr = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_incremental.py")],
                           capture_output=True, text=True)
     print(incr.stdout, end="")
@@ -2468,6 +2469,71 @@ def s04_46_tests():
           abs(by_idx[75]["second"] - 0.3577) < 1e-12
           and (by_idx[75]["second"] - th["rev_second"]) > 0.05
           and frame(by_idx[75]) == "review")
+
+
+# ---- CALIB-RISKS held-out estimate (issue #242) -----------------------------------------
+def s04_heldout_242_tests():
+    """Held-out estimate for the S04 lone-second bar (no recalibration, no images).
+
+    "0 misses / recall 28/28" is in-sample: rev_second = 0.30 was picked on
+    these same 114 anonymized points. Deterministic stratified folds (sorted
+    idx position % K within each label): the published fixed rule must hold 0
+    held-out misses in every scheme, while a purely data-driven per-fold refit
+    (lowest bar catching all TRAIN second-led sensitives) is expected to miss
+    the held-out lowest sensitives - the margin rests on the unification
+    argument (one bar at 0.30), not on the ROC alone. Pure Python over the
+    fixture: runs on macOS/Windows with no tools.
+    """
+    with open(os.path.join(ROOT, "tests", "fixtures", "s-tie2-177.json"), encoding="utf-8") as fh:
+        fx = json.load(fh)
+    th = tiers.thresholds()
+    cases = fx["cases"]
+
+    def frame(c):
+        return tiers.frame_tier({"det_core": c["det"], "det_body": 0.0,
+                                 "det_covered": 0.0, "second": c["second"]}, th)
+
+    def folds(k):
+        out = [[] for _ in range(k)]
+        for pool in (sorted((c for c in cases if c["label"] == "sensitive"), key=lambda c: c["idx"]),
+                     sorted((c for c in cases if c["label"] != "sensitive"), key=lambda c: c["idx"])):
+            for pos, c in enumerate(pool):
+                out[pos % k].append(c)
+        return out
+
+    def led_sens_seconds(point_set):
+        return [c["second"] for c in point_set
+                if c["label"] == "sensitive" and c["det"] < 0.50 and (c["second"] or 0) >= 0.30]
+
+    def missed(test, bar):
+        return sorted(c["idx"] for c in test
+                      if c["label"] == "sensitive" and c["det"] < 0.50
+                      and (c["second"] or 0) >= 0.30 and c["second"] < bar)
+
+    want_refit = {7: [75], 4: [75], 2: [75, 98]}
+    for k in (7, 4, 2):
+        flds = folds(k)
+        fixed_misses, refit_misses = [], []
+        for f in range(k):
+            train = [c for g in range(k) if g != f for c in flds[g]]
+            refit_bar = min(led_sens_seconds(train))
+            fixed_misses += [c["idx"] for c in flds[f]
+                             if c["label"] == "sensitive" and frame(c) == "safe"]
+            refit_misses += missed(flds[f], refit_bar)
+        check("s04-heldout-242: fixed 0.30 rule, 0 held-out misses (%d-fold)" % k,
+              fixed_misses == [], "missed: %s" % fixed_misses)
+        check("s04-heldout-242: refit bar misses the held-out lowest (%d-fold -> %s)" % (k, want_refit[k]),
+              sorted(refit_misses) == want_refit[k], "got: %s" % sorted(refit_misses))
+    halves = ([c for c in cases if c["idx"] % 2 == 0], [c for c in cases if c["idx"] % 2 == 1])
+    for name, train, test in (("even->odd", halves[0], halves[1]), ("odd->even", halves[1], halves[0])):
+        refit_bar = min(led_sens_seconds(train))
+        got = missed(test, refit_bar)
+        want = [75] if name == "even->odd" else []
+        check("s04-heldout-242: split-half %s refit misses %s" % (name, want),
+              got == want, "got: %s (bar %.4f)" % (got, refit_bar))
+        fixed = [c["idx"] for c in test if c["label"] == "sensitive" and frame(c) == "safe"]
+        check("s04-heldout-242: split-half %s fixed rule 0 held-out misses" % name,
+              fixed == [], "missed: %s" % fixed)
 
 
 # ---- S06 opt-in agent tie-break ---------------------------------------------------------

@@ -11,7 +11,7 @@ the fallback is journaled as a `hwaccel_fallback` warning. The gates
 
 | `--hwaccel` value | GPU | ffmpeg encoders (compat / hevc) | What is checked |
 |---|---|---|---|
-| `nvenc` | NVIDIA | `h264_nvenc` / `hevc_nvenc` | encoder + `nvidia-smi -L` (driver with a GPU) |
+| `nvenc` | NVIDIA | `h264_nvenc` / `hevc_nvenc` | doctor: encoder + `nvidia-smi -L` (driver with a GPU); apply-time resolve: encoder + method only (a GPU-less box attempts hardware once, then CPU-fallbacks) |
 | `amf` | AMD | `h264_amf` / `hevc_amf` | encoder (+ a GPU behind it at encode time) |
 | `qsv` | Intel Quick Sync | `h264_qsv` / `hevc_qsv` | encoder (+ a GPU behind it at encode time) |
 | `vaapi` | Linux Mesa/Intel/AMD | `h264_vaapi` / `hevc_vaapi` | encoder + `/dev/dri` |
@@ -58,6 +58,23 @@ WARN a CPU encode would get:
 | qsv | `-preset medium -global_quality N` |
 | vaapi | `-qp N` (+ `format=nv12,hwupload` tail; needs `-init_hw_device`) |
 | videotoolbox | `-q:v max(1, round(100 - N*1.6))` (0-100 scale, higher is better) |
+
+What N means differs per backend, and none of it is calibrated (asked in #181,
+closed without calibration; #242 measured only the tables and the fallback,
+no GPU encode):
+- nvenc `-cq N` under `-rc vbr` is a VBR quality target - the closest analogue
+  to CRF, still not the same rate control as `libx264` CRF.
+- amf `-qp_i/-qp_p/-qp_b N` and vaapi `-qp N` are fixed-QP (CQP): no rate
+  adaptation, so the same N behaves differently across easy/hard content.
+- qsv `-global_quality N` with `-preset medium` behaves like ICQ (quality
+  target with lookahead), closer to CRF in spirit than CQP.
+- videotoolbox `-q:v` is an opaque 0-100 scale (higher is better): the linear
+  `100 - 1.6N` map is a guess, not a fit.
+
+So the same N does NOT mean the same quality across backends, nor the same as
+CPU CRF N - expect different `out_size`/SSIM/PSNR per backend at the same N.
+Calibrating needs one GPU per backend/OS (a separate card if the owner wants
+it); until then the mapping stays PROVISIONAL and pinned by `hwaccel_tests`.
 
 Hardware trades bits for speed: expect a larger file than the CPU CRF at a
 similar metric. Compare with `quality.csv` (`encoder` column) before
