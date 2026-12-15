@@ -230,6 +230,9 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    Stale plans (size, mtime or SHA-256 changed) refuse the whole run: re-scan. A unit whose target
    already exists is refused and listed; others proceed (exit 3). Rename is idempotent. Every
    rename/move is SHA-256 verified; a failing unit is rolled back.
+   Write-ahead: one `pending` intention per file is journaled (fsync) before the first move, so a kill
+   mid-run is recoverable - untouched intentions are retried, touched ones are refused until
+   `undo.py` resolves them. Complete journals keep no `pending` lines and are byte-identical for any N.
 9. **Undo** - `python3 scripts/undo.py OUT/journal.jsonl [--dry-run]` restores units whole and
    refuses any unit whose file changed since apply. Same `--jobs N` / `--progress on|off`
    (default `on`, stderr `undo: [i/N] units`) as apply.

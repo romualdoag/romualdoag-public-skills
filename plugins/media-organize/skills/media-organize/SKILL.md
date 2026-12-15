@@ -183,6 +183,9 @@ written - not even the journal. `--dry-run` is accepted as an explicit spelling
 of the default; `--apply` with `--dry-run` is refused.
 `--limit N` applies at most N groups (debugging/testing aid).
 Writes `journal.jsonl` and `mapping.csv` (old path, new path, SHA-256) on `--apply`.
+Write-ahead: one `pending` intention per op is journaled (fsync) before the first mutation, so a kill
+mid-run is recoverable - untouched intentions are retried, touched ones are refused until
+`undo.py` resolves them. Complete journals keep no `pending` lines and are byte-identical for any N.
 Re-running continues where it stopped.
 
 ### 5. Undo (if asked)

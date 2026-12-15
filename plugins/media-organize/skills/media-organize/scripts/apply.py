@@ -29,6 +29,11 @@ Safety:
     together; if one fails, the ones already done in that group are rolled back;
   - every completed operation is appended to PLAN_DIR/journal.jsonl, which
     undo.py uses to revert.
+  - write-ahead (#225): before the first op, one `pending` intention record
+    per op is appended and fsync'd; a kill/Ctrl+C mid-run leaves intentions
+    without completions - undo.py restores those files, and a re-run refuses
+    until they are resolved. Covered intentions are compacted away, so a
+    complete journal is byte-identical for any --jobs N.
 """
 import datetime as dt
 import hashlib
@@ -164,6 +169,7 @@ def _apply_group(todo, mode, set_date, date_iso, dest_root):
     try:
         for op in todo:
             digest = do_op(op, mode)
+            _kill_hit()
             rec = {"action": "apply", "mode": mode, "src": op["src"], "dst": op["dst"],
                    "dest_root": dest_root,
                    "sha256": digest, "time": dt.datetime.now().isoformat(timespec="seconds")}
@@ -176,6 +182,99 @@ def _apply_group(todo, mode, set_date, date_iso, dest_root):
             undo_op(rec)
         return [], "FAILED group %s: %s (group rolled back)" % (todo[0]["group"], e)
     return done, None
+
+
+# ---- write-ahead journal (WAL, #225) ---------------------------------------------------------------
+# Every mutation is preceded by a durable `pending` intention record (flush +
+# fsync BEFORE the first op) and followed by the normal `apply` record. A
+# kill/Ctrl+C mid-run leaves `pending` lines without `apply`: undo.py restores
+# those files, and a re-run refuses until they are resolved. Once every group
+# of a run completes, covered intentions are compacted away, so a complete
+# journal is byte-identical for any --jobs N (and to the pre-WAL format).
+# Local helpers on purpose (same as progress/heartbeat above): shared/medialib.py
+# must stay byte-identical (tools/sync_shared.py --check gate).
+KILL_AFTER_ENV = "MEDIA_ORGANIZE_APPLY_KILL_AFTER"
+_kill_ops = 0
+
+
+def _kill_after():
+    """Test-only seam: kill the process after N applied ops. Unset/invalid = off."""
+    try:
+        return max(0, int(os.environ.get(KILL_AFTER_ENV) or 0))
+    except ValueError:
+        return 0
+
+
+def _kill_hit():
+    """os._exit (no cleanup, like SIGKILL) once the kill budget is spent."""
+    global _kill_ops
+    want = _kill_after()
+    if not want:
+        return
+    _kill_ops += 1
+    if _kill_ops >= want:
+        os._exit(1)
+
+
+def uncovered_pendings(recs):
+    """`pending` records with no later `apply`/`undo` for the same dst (journal order)."""
+    seen = set()
+    out = []
+    for r in reversed(recs):
+        if r.get("action") in ("apply", "undo") and r.get("dst"):
+            seen.add(r["dst"])
+        elif r.get("action") == "pending" and r.get("dst") and r.get("dst") not in seen:
+            out.append(r)
+    out.reverse()
+    return out
+
+
+def _pending_evidence(r):
+    """Why a pending intention needs undo before any re-run (None = no trace)."""
+    if os.path.lexists(r["dst"]):
+        return "target exists: %s" % r["dst"]
+    if not os.path.exists(r["src"]):
+        return "source is gone: %s" % r["src"]
+    for tmp in (r["dst"] + ".media-organize-tmp", r["dst"] + ".media-organize-case"):
+        if os.path.lexists(tmp):
+            return "temporary file left behind: %s" % tmp
+    return None
+
+
+def compact_covered_pendings(journal):
+    """Drop `pending` lines covered by a later apply/undo for the same dst.
+
+    Crash-safe: the rewrite goes to a temp file (flush + fsync) + atomic
+    os.replace, so an interruption leaves the previous valid journal behind.
+    Returns the number of dropped lines (0 = file untouched)."""
+    if not os.path.exists(journal):
+        return 0
+    with open(journal, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    if not any('"pending"' in ln for ln in lines):
+        return 0
+    indexed = [(ln, json.loads(ln)) for ln in lines if ln.strip()]
+    if not indexed:
+        return 0
+    seen, drop = set(), set()
+    for i in range(len(indexed) - 1, -1, -1):
+        _ln, r = indexed[i]
+        if r.get("action") == "pending":
+            if r.get("dst") in seen:
+                drop.add(i)
+        elif r.get("action") in ("apply", "undo") and r.get("dst"):
+            seen.add(r["dst"])
+    if not drop:
+        return 0
+    tmp = journal + ".wal-compact-tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for i, (ln, _r) in enumerate(indexed):
+            if i not in drop:
+                fh.write(ln if ln.endswith("\n") else ln + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, journal)
+    return len(drop)
 
 
 def sha256(path):
@@ -259,11 +358,19 @@ def main():
                  "update media-organize and re-run scan.py")
     journal = os.path.join(os.path.dirname(plan_path), "journal.jsonl")
     done_dst = set()
+    # WAL (#225): ops explained by an interrupted run (pending intentions
+    # without apply) defer their missing-source/occupied-target verdict to the
+    # triage below. Stale content (size/mtime) is still refused here.
+    pend_keys = set()
+    prev = []
     if os.path.exists(journal):
-        for line in open(journal, encoding="utf-8"):
-            r = json.loads(line)
+        prev = [json.loads(line) for line in open(journal, encoding="utf-8") if line.strip()]
+        for r in prev:
             if r.get("action") == "apply":
                 done_dst.add(r["dst"])
+        for r in uncovered_pendings(prev):
+            if r.get("dir") == "apply":
+                pend_keys.add((r["src"], r["dst"]))
     dates = {g["main"]: g["date"]["datetime"] for g in plan["groups"]}
 
     groups = OrderedDict()
@@ -287,7 +394,10 @@ def main():
             progress("apply 1/2 preflight", _pi, total_ops)
             if op["dst"] in done_dst:
                 continue
+            explained = (op["src"], op["dst"]) in pend_keys
             if not os.path.exists(op["src"]):
+                if explained:
+                    continue  # explained by an interrupted run; the WAL triage decides
                 problems.append(f"missing source: {op['src']}")
                 continue
             st = os.stat(op["src"])
@@ -295,6 +405,8 @@ def main():
                 problems.append(f"source changed since scan: {op['src']}")
             if os.path.lexists(op["dst"]) and not (os.path.exists(op["src"])
                                                    and os.path.samefile(op["src"], op["dst"])):
+                if explained:
+                    continue  # explained by an interrupted run; the WAL triage decides
                 problems.append(f"target already exists: {op['dst']}")
     if problems:
         print("REFUSED - re-run scan.py:\n  " + "\n  ".join(problems[:30]))
@@ -326,6 +438,31 @@ def main():
             if limit is not None and len(work) >= limit:
                 break
             work.append((gid, todo))
+        # WAL (#225) triage: intentions of an interrupted run that still touch
+        # this run's work block the re-run until undo.py resolves them.
+        work_keys = {(op["src"], op["dst"]) for _gid, todo in work for op in todo}
+        for r in uncovered_pendings(prev):
+            if r.get("dir") != "apply" or (r["src"], r["dst"]) not in work_keys:
+                continue
+            why = _pending_evidence(r)
+            if why:
+                print("REFUSED - interrupted run left %s recorded but not completed "
+                      "(kill/Ctrl+C mid-apply). Nothing was changed.\n"
+                      "Restore first: python3 -I undo.py %s" % (why, journal))
+                sys.exit(1)
+        if not dry and work:
+            # WAL (#225): every op's intention is durable (flush + fsync)
+            # BEFORE the first mutation, in plan order, for any --jobs N.
+            assert jf is not None  # --apply always opens the journal above
+            for gid, todo in work:
+                for op in todo:
+                    jf.write(json.dumps({"action": "pending", "dir": "apply", "mode": mode,
+                                         "group": gid, "src": op["src"], "dst": op["dst"],
+                                         "dest_root": plan["dest"],
+                                         "time": dt.datetime.now().isoformat(timespec="seconds")},
+                                        ensure_ascii=False) + "\n")
+            jf.flush()
+            os.fsync(jf.fileno())
         with _Heartbeat(copy_lbl, len(groups)):
             if dry:
                 # dry-run prints only: never execute (same as the serial loop)
@@ -359,17 +496,28 @@ def main():
             n_ops += len(done)
             done_bytes += sum(op.get("size", 0) for op in todo)
         progress(copy_lbl, len(groups), len(groups), _gb())
+        if not dry:
+            assert jf is not None  # --apply always opens the journal above
+            jf.flush()
+            os.fsync(jf.fileno())
     if not dry:
+        compact_covered_pendings(journal)
         import csv
         mapping = os.path.join(os.path.dirname(plan_path), "mapping.csv")
         rows = [json.loads(l) for l in open(journal, encoding="utf-8") if l.strip()]
-        undone = {r["dst"] for r in rows if r.get("action") == "undo"}
+        # Last-wins per dst (#225): an apply re-arms a dst a previous undo
+        # disarmed, so apply -> undo -> apply maps the re-applied file.
+        armed = {}
+        for r in rows:
+            if r.get("action") == "apply" and r.get("dst"):
+                armed[r["dst"]] = r
+            elif r.get("action") == "undo" and r.get("dst") in armed:
+                del armed[r["dst"]]
         with open(mapping, "w", newline="", encoding="utf-8") as mf:
             w = csv.writer(mf)
             w.writerow(["original_path", "new_path", "sha256", "mode", "time"])
-            for r in rows:
-                if r.get("action") == "apply" and r["dst"] not in undone:
-                    w.writerow([r["src"], r["dst"], r["sha256"], r["mode"], r["time"]])
+            for _dst, r in armed.items():
+                w.writerow([r["src"], r["dst"], r["sha256"], r["mode"], r["time"]])
     print(f"{'would apply (dry run; add --apply)' if dry else 'applied'}: {n_groups} group(s), {n_ops} file(s), mode={mode}"
           + ("" if dry else f"\njournal: {journal}  (undo: python3 -I undo.py {journal})"))
 

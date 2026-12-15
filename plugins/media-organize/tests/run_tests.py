@@ -563,6 +563,159 @@ def opar_tests(w):
     return r
 
 
+def owal_tests(w):
+    """WAL (#225): journal-before-mutation in apply/undo with --jobs 1 and N.
+
+    A synthetic kill (os._exit mid-run, no cleanup - like SIGKILL) after
+    fsync'd intentions leaves copied/moved files without completions; undo.py
+    must restore 100% of them (copies removed, moves moved back, temp files
+    cleaned), and a re-run must refuse until it does. Complete journals keep
+    no `pending` lines and are byte-identical for any N. Fail-before: the kill
+    seam is ignored on the old scripts (the run completes, so the torn-state
+    checks fail) and no `pending` lines exist.
+    """
+    import re
+    r = {}
+    KILL_ENV = "MEDIA_ORGANIZE_APPLY_KILL_AFTER"
+
+    def norm_rec(r_, *roots):
+        # Object-level (after json.loads): the journal file doubles
+        # backslashes (JSON escaping), so text-level replacement can never
+        # match an absolute Windows path. normcase handles the case/
+        # short-name variance of Windows temp roots.
+        r_ = dict(r_)
+        r_.pop("time", None)
+        variants = set()
+        for x in roots:
+            variants.add(os.path.normcase(str(x)))
+            variants.add(os.path.normcase(os.path.realpath(str(x))))
+        for k in ("src", "dst", "dest_root"):
+            if isinstance(r_.get(k), str):
+                v = os.path.normcase(r_[k])
+                for w_ in sorted(variants, key=len, reverse=True):
+                    v = v.replace(w_, "<W>")
+                r_[k] = v
+        return json.dumps(r_, sort_keys=True)
+
+    def norm_journal(path, *roots):
+        return [norm_rec(json.loads(l), *roots)
+                for l in open(path, encoding="utf-8") if l.strip()]
+
+    def snap_state(d):
+        out = {}
+        for rel in tree(d):
+            with open(os.path.join(d, rel), "rb") as f:
+                out[rel] = f.read()
+        return out
+
+    def world(name, n=6):
+        lib = f"{w}/{name}lib"
+        for i in range(n):
+            jpg(f"{lib}/P{i}.jpg")
+            exif(f"{lib}/P{i}.jpg", f"-DateTimeOriginal=2020:01:0{(i % 5) + 1} 10:00:0{i % 10}")
+        out, dest = f"{w}/{name}out", f"{w}/{name}dest"
+        plan, _ = run_scan(lib, dest, out)
+        return lib, out, plan, dest
+
+    def actions(path):
+        return [json.loads(l).get("action") for l in open(path, encoding="utf-8") if l.strip()]
+
+    def uncovered(path):
+        recs = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
+        seen = set()
+        out = []
+        for rec in reversed(recs):
+            if rec.get("action") in ("apply", "undo") and rec.get("dst"):
+                seen.add(rec["dst"])
+            elif rec.get("action") == "pending" and rec.get("dst") not in seen:
+                out.append(rec)
+        return out
+
+    def kill(n):
+        prev = os.environ.get(KILL_ENV)
+        os.environ[KILL_ENV] = str(n)
+        return prev
+
+    def unkill(prev):
+        if prev is None:
+            os.environ.pop(KILL_ENV, None)
+        else:
+            os.environ[KILL_ENV] = prev
+
+    # complete twins --jobs 1 vs 4 (copy mode): identical journals, no intentions left
+    lib1, out1, _p1, dest1 = world("owal_a")
+    lib2, out2, _p2, dest2 = world("owal_b")
+    ra1 = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out1}/plan.json",
+              "--mode", "copy", "--apply", "--jobs", "1"])
+    ra4 = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out2}/plan.json",
+              "--mode", "copy", "--apply", "--jobs", "4"])
+    r["OWAL apply --jobs 1 and 4 run"] = ra1.returncode == 0 and ra4.returncode == 0
+    if ra1.returncode == 0 and ra4.returncode == 0:
+        j1 = norm_journal(f"{out1}/journal.jsonl", lib1, out1, dest1)
+        j4 = norm_journal(f"{out2}/journal.jsonl", lib2, out2, dest2)
+        r["OWAL apply journal identical (N=1 vs N=4, time masked)"] = j1 == j4 and bool(j1)
+        r["OWAL complete journal keeps no pending intentions"] = \
+            "pending" not in actions(f"{out1}/journal.jsonl") \
+            and "pending" not in actions(f"{out2}/journal.jsonl")
+        r["OWAL apply dest trees identical (N=1 vs N=4)"] = \
+            snap_state(dest1) == snap_state(dest2) and snap_state(dest1)
+        ru1 = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{out1}/journal.jsonl", "--jobs", "1"])
+        ru4 = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{out2}/journal.jsonl", "--jobs", "4"])
+        r["OWAL undo --jobs 1 and 4 run"] = ru1.returncode == 0 and ru4.returncode == 0
+        if ru1.returncode == 0 and ru4.returncode == 0:
+            r["OWAL undo restores identical trees (N=1 vs N=4)"] = \
+                snap_state(lib1) == snap_state(lib2) and tree(dest1) == [] and tree(dest2) == []
+            r["OWAL undo journal identical (N=1 vs N=4, time masked)"] = \
+                norm_journal(f"{out1}/journal.jsonl", lib1, out1, dest1) == \
+                norm_journal(f"{out2}/journal.jsonl", lib2, out2, dest2)
+
+    # kill mid-run (copy + move), then undo restores 100%
+    for jobs, kn, wname, mode in ((1, 2, "owal_k1", "copy"), (4, 2, "owal_k4", "move")):
+        lib, out, _p, dest = world(wname)
+        before_lib, before_dest = snap_state(lib), snap_state(dest)
+        jr = f"{out}/journal.jsonl"
+        prev = kill(kn)
+        try:
+            rk = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+                     "--mode", mode, "--apply", "--jobs", str(jobs)], ok=False)
+        finally:
+            unkill(prev)
+        r[f"OWAL kill mid-run (jobs={jobs}, {mode}) interrupts the run"] = rk.returncode != 0
+        acts = actions(jr) if os.path.exists(jr) else []
+        r[f"OWAL killed run journals intentions but no completions (jobs={jobs}, {mode})"] = \
+            acts and "pending" in acts and "apply" not in acts
+        torn_lib, torn_dest = snap_state(lib), snap_state(dest)
+        r[f"OWAL killed run mutates without recording (jobs={jobs}, {mode})"] = \
+            (torn_lib, torn_dest) != (before_lib, before_dest)
+        rr = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+                 "--mode", mode, "--apply", "--jobs", "1"], ok=False)
+        r[f"OWAL re-run refuses until undo restores (jobs={jobs}, {mode})"] = \
+            rr.returncode != 0 and "undo.py" in rr.stdout
+        r[f"OWAL refused re-run changes nothing (jobs={jobs}, {mode})"] = \
+            (snap_state(lib), snap_state(dest)) == (torn_lib, torn_dest)
+        ru = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", jr, "--jobs", str(jobs)], ok=False)
+        r[f"OWAL undo restores 100% after the kill (jobs={jobs}, {mode})"] = \
+            ru.returncode == 0 and snap_state(lib) == before_lib \
+            and snap_state(dest) == before_dest
+        if ru.returncode == 0:
+            rf = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+                     "--mode", mode, "--apply", "--jobs", "1"], ok=False)
+            r[f"OWAL apply completes after undo (jobs={jobs}, {mode})"] = rf.returncode == 0
+            if rf.returncode == 0:
+                r[f"OWAL no unresolved intentions remain (jobs={jobs}, {mode})"] = not uncovered(jr)
+                # the kill/undo prefix stays (history); the apply tail matches a clean twin
+                _clib, clean, _cp, _cdest = world("owal_c%d" % jobs)
+                sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{clean}/plan.json",
+                    "--mode", mode, "--apply", "--jobs", "1"])
+                tail = norm_journal(jr, lib, out, dest)
+                want = norm_journal(f"{clean}/journal.jsonl", _clib, clean, _cdest)
+                naj = len(want)
+                got = [json.loads(l).get("action") for l in tail[-naj:]]
+                r[f"OWAL kill+undo+apply converges to a clean tail (jobs={jobs}, {mode})"] = \
+                    got == ["apply"] * naj and tail[-naj:] == want
+    return r
+
+
 def xres_tests(w):
     """X-RESUME (#147): interromper-e-retomar == run completo byte-idêntico.
 
@@ -3484,6 +3637,7 @@ def main():
     loops.update(x03_tests(w))
     loops.update(oprogress_tests(w))
     loops.update(opar_tests(w))
+    loops.update(owal_tests(w))
     loops.update(xres_tests(w))
     loops.update(review_ui_tests(w))
     for name, ok in loops.items():
