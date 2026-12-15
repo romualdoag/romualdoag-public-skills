@@ -106,10 +106,13 @@ file names). Re-running is cheap and safe:
   commit head-of-line first, so the append order is deterministic for any
   `--jobs N`), so a kill loses at most the in-flight files plus head-of-line-blocked
   results; a re-run
-  keeps lines whose `(size, mtime)` still match **and** whose mode
-  (`--fast`/`--full`/default, `--apple`) matches the current flags, and
+  keeps lines whose file identity (size, mtime, ctime, inode, device),
+  flags (`--fast`/`--full`/default, `--apple`) and tool versions
+  (ffmpeg/ffprobe/diagnose.py) still match the current run, and
   rewrites the journal atomically in walk order at the end (resumed output
-  is byte-identical to a full run). Transient `ERROR` and time-dependent
+  is byte-identical to a full run). A same-size same-mtime swap (restored
+  copy backdated to the old date) or a decoder upgrade is re-diagnosed, not
+  reused. Transient `ERROR` and time-dependent
   skipped lines are always re-processed. Ctrl+C exits 130 with a resume
   hint instead of a traceback;
   - **incremental** (`--incremental`, issue #205): only new/modified files are
@@ -120,8 +123,12 @@ file names). Re-running is cheap and safe:
   cutoff. Full scans stay the default (no state file, byte-identical outputs);
 - **skips before any read**: cloud placeholders (reading one would trigger
   a download) and files younger than `--min-age` minutes (default 10);
-- **fast path**: `--fast` decodes only videos, audio and suspect files
-  (verdicts unchanged); `--full` decodes everything;
+- **fast path**: `--fast` decodes only videos, audio and suspect files. A
+  sampled zero ratio is confirmed with an exact full read whenever the
+  verdict could stand on it alone (stills that would skip the decode, or
+  any file whose sample already looks suspicious), and a suspect still
+  (exact zero ratio above ~5%) decodes too - verdicts unchanged; `--full`
+  decodes everything;
 - **cache**: results live in the shared cache (`~/.cache/media-tools/`,
   `--cache FILE` / `--no-cache`), so an unchanged tree re-diagnoses 0 files.
 Progress with ETA goes to stderr (default 4 jobs; `--jobs 1` is the sequential fallback).
@@ -166,8 +173,11 @@ python3 -I scripts/replace_original.py "ORIGINAL" COPY_fixed.ext \
 ```
 It refuses unless the repair re-verifies as `VERDICT: OK` and the original
 still has the hash recorded in step 1. With `--from-jsonl`, a fresh `OK` line
-for the repair (same path, size, mtime and sha256, from `scripts/scan.py`)
-counts as the re-verification, so a known-good file is not decoded twice.
+for the repair (same path, size, mtime and sha256, from `scripts/scan.py`,
+scanned under compatible flags - a recorded scan mode, and `--apple`
+coverage when `--apple` is passed) counts as the re-verification, so a
+known-good file is not decoded twice. A line scanned without `--apple` never
+vouches for an `--apple` replace (re-run `scan.py` with `--apple` instead).
 It keeps a verified backup in
 `media-repair-backup/` next to the original (plus `replace-log.jsonl`) and
 swaps the file atomically under the same name. Use `--no-backup` only if the

@@ -12,16 +12,17 @@ plus <DIR>/summary.txt, <DIR>/stats.json and <DIR>/repair-list.csv (non-OK
 files, local only: it contains file names).
 
 Resumable (the issue #129 bug it fixes): a previous diagnose.jsonl line whose
-(size, mtime) still matches is kept as-is instead of being re-run, and the
-journal is always rewritten atomically (temp file + rename), so re-running
-never loses lines.
+file identity (size, mtime, ctime, inode, device), flags (mode, apple) and
+tool versions (ffmpeg/ffprobe/diagnose.py) still match is kept as-is instead
+of being re-run, and the journal is always rewritten atomically (temp file +
+rename), so re-running never loses lines.
 
 Incremental journal (X-RESUME #147): every completed unit is appended to
 diagnose.jsonl (flush + fsync) as its walk-order turn commits, so a kill -9
 loses at most the in-flight files plus head-of-line-blocked results; a re-run
-reuses every journaled line whose (size,
-mtime) still match and whose mode (fast/full/default + apple) matches the
-current flags. Parallel workers (--jobs N) commit in walk submission order
+reuses every journaled line whose identity (size, mtime, ctime, inode,
+device), flags (fast/full/default + apple) and tool versions still match
+the current run. Parallel workers (--jobs N) commit in walk submission order
 (R-PAR #165), so journal append order is deterministic for any N. Transient
 ERROR lines and time-dependent SKIPPED (min-age)
 lines are never reused. At the end the journal is rewritten atomically in walk order, so an
@@ -111,20 +112,32 @@ def _env_int(name):
         return -1
 
 
-def _reusable(prev_rec, st, mode, apple):
-    """A journaled line worth reusing on resume: same content, same flags.
+def _reusable(prev_rec, st, mode, apple, versions):
+    """A journaled line worth reusing on resume: same content, same flags,
+    same decoder.
+
+    Identity is (size, mtime_ns, ctime_ns, inode, device): size+mtime alone
+    accept a stale verdict after a same-size same-mtime swap (REPAIR-GATES
+    #231 - e.g. a restored/extracted copy backdated to the old date), and a
+    decoder upgrade (ffmpeg/ffprobe/diagnose.py) can change the verdict
+    surface, so tool versions are part of the key - like the shared cache
+    (realpath+size+mtime_ns+ctime_ns+inode+device+tool versions).
 
     Transient ERROR lines are always re-diagnosed (a one-off ffmpeg hiccup
     must not become a permanent verdict); time-dependent SKIPPED (min-age)
     lines are always re-classified; lines diagnosed under different flags
     (--fast/--full/--apple change the verdict surface) are re-processed.
-    Lines from pre-X-RESUME journals (no mode recorded) are re-processed
-    once, then carry the mode from then on.
+    Lines from pre-#231 journals (no ctime/inode/tool versions recorded) are
+    re-processed once, then carry the identity from then on.
     """
     return (prev_rec.get("size") == st.st_size
             and (prev_rec.get("mtime_ns") == st.st_mtime_ns
                  or (prev_rec.get("mtime_ns") is None
                      and prev_rec.get("mtime") == st.st_mtime))
+            and prev_rec.get("ctime_ns") == st.st_ctime_ns
+            and prev_rec.get("ino") == st.st_ino
+            and prev_rec.get("dev") == st.st_dev
+            and prev_rec.get("tools") == versions
             and prev_rec.get("verdict") not in ("ERROR", "SKIPPED", None)
             and prev_rec.get("mode") == mode
             and prev_rec.get("apple") == apple)
@@ -303,7 +316,7 @@ def main():
             skipped_fresh += 1
         else:
             old = prev.get(path)
-            if old is not None and _reusable(old, st, mode, apple) and not (
+            if old is not None and _reusable(old, st, mode, apple, versions) and not (
                     incr_since_ns is not None and ml.changed_since(path, incr_since_ns, st)):
                 records[path] = old
                 reused += 1
@@ -413,6 +426,10 @@ def main():
                             data["path"] = path
                             data["size"], data["mtime"], data["mtime_ns"] = \
                                 st0.st_size, st0.st_mtime, st0.st_mtime_ns
+                            data["ctime_ns"] = st0.st_ctime_ns
+                            data["ino"] = st0.st_ino
+                            data["dev"] = st0.st_dev
+                            data["tools"] = versions
                             data["mode"] = mode
                             data["apple"] = apple
                             try:
