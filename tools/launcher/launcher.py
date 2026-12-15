@@ -16,9 +16,9 @@ plus QUICKSTART-WINDOWS.md (win-setup.ps1 -VerifyOnly) for the Windows doctor.
 Safety gates (all enforced here, before any subprocess starts):
   G1 dry-run default: every apply builder produces the dry form unless
      apply=True is passed explicitly.
-  G2 consent: destructive commands (--apply, replace without --dry-run,
-     purge with --yes) only run with consent == CONSENT_TOKEN ("APLICAR"),
-     or the purge token itself.
+  G2 consent: destructive commands (--apply, replace or undo without
+     --dry-run, purge with --yes) only run with consent == CONSENT_TOKEN
+     ("APLICAR"), or the purge token itself.
   G3 dry-run first: apply_with_gates() always runs the dry form first and
      only proceeds to --apply when it exits 0.
   G4 logs: every execution writes a log (command, cwd, output, exit code).
@@ -35,7 +35,6 @@ import os
 import shlex
 import subprocess
 import sys
-import tempfile
 import time
 
 CONSENT_TOKEN = "APLICAR"
@@ -172,13 +171,18 @@ def b_convert_scan(roots, out, reference=(), min_age=None, profile=None,
                    extract_bitmap_subs=False, include_excluded=False,
                    exclude_list=None, drop_hdr10plus=False,
                    allow_lossy_from_master=False, hwaccel=None,
-                   ffmpeg=None, ffprobe=None, tz=None):
+                   ffmpeg=None, ffprobe=None, tz=None, cache=None,
+                   jobs=None):
     argv = python_prefix("media-convert") + ["scripts/scan.py"] + list(roots)
     argv += ["--out", out]
     for ref in reference:
         argv += ["--reference", ref]
     if min_age:
         argv += ["--min-age", str(min_age)]
+    if cache is not None:
+        argv += ["--cache", cache]
+    if jobs is not None:
+        argv += ["--jobs", str(jobs)]
     if profile:
         argv += ["--profile", profile]
     if recompress:
@@ -337,6 +341,9 @@ def b_repair_replace(original, fixed, expect_sha256, apple=False,
                      dry_run=True):
     if backup_dir and no_backup:
         raise Refused("--backup-dir and --no-backup together are refused")
+    if expect_sha256 == "HASH-DO-PASSO-1":
+        raise Refused("paste the real --expect-sha256 hash from the diagnose "
+                      "step; the placeholder never matches a file")
     argv = (python_prefix("media-repair")
             + ["scripts/replace_original.py", original, fixed,
                "--expect-sha256", expect_sha256])
@@ -368,14 +375,66 @@ def preview(argv):
 
 
 def is_destructive(argv):
-    base = os.path.basename(str(argv[2] if len(argv) > 2 else argv[-1]))
+    # The script is argv[2] with "-I" and argv[1] for bare-python skills
+    # (media-sensitive); find it by shape instead of position.
+    script = ""
+    for part in argv:
+        name = os.path.basename(str(part))
+        if name.endswith(".py"):
+            script = name
+            break
     if "--apply" in argv:
         return True
-    if base == "replace_original.py" and "--dry-run" not in argv:
+    if script == "replace_original.py" and "--dry-run" not in argv:
+        return True
+    if script == "undo.py" and "--dry-run" not in argv:
         return True
     if "--purge-quarantine" in argv and "--yes" in argv:
         return True
     return False
+
+
+# Flags that must never arrive through the GUI "Extra flags (verbatim)"
+# box: each of them escalates a read-only/dry command into a write.
+EXTRA_BANNED = ("--apply", "--yes", "--confirm", "--purge-quarantine",
+                "--no-backup")
+
+
+def sanitize_extra(extra):
+    """Split GUI extra flags, refusing anything that escalates to a write.
+
+    Returns the extra argv items ([]) for blank input. Raises Refused
+    when the text carries a destructive flag -- it must come from the
+    wizard's own Apply/purge controls, under consent, never verbatim.
+    """
+    text = (extra or "").strip()
+    if not text:
+        return []
+    parts = shlex.split(text)
+    for tok in parts:
+        for banned in EXTRA_BANNED:
+            if tok == banned or tok.startswith(banned + "="):
+                raise Refused("extra flags must not carry %r; use the "
+                              "wizard's own Apply/purge controls" % banned)
+    return parts
+
+
+def with_extra(argv, extra):
+    """Append sanitized GUI extra flags to a builder argv."""
+    return list(argv) + sanitize_extra(extra)
+
+
+def check_expect_sha256(token):
+    """Validate the GUI --expect-sha256 field (never the placeholder)."""
+    token = (token or "").strip()
+    if not token or token == "HASH-DO-PASSO-1":
+        raise Refused("paste the --expect-sha256 hash printed by the "
+                      "diagnose step into the hash field")
+    if len(token) != 64 or any(
+            c not in "0123456789abcdefABCDEF" for c in token):
+        raise Refused("--expect-sha256 must be the 64-hex SHA-256 printed "
+                      "by the diagnose step, got %r" % token)
+    return token
 
 
 def check_outside_roots(roots, out):
@@ -399,7 +458,7 @@ def _execute(argv, cwd, log_dir, op):
         os.makedirs(log_dir, exist_ok=True)
     except OSError as exc:
         raise Refused("cannot create log dir %r: %s" % (log_dir, exc))
-    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
     path = os.path.join(log_dir, "launcher-%s-%s-%d.log" % (stamp, op, os.getpid()))
     try:
         fh = open(path, "w", encoding="utf-8")
@@ -424,7 +483,7 @@ def _execute(argv, cwd, log_dir, op):
 
 
 def run(argv, cwd, log_dir=None, consent=None, op="run"):
-    """Run one command with gates. Returns the log path. Raises Refused."""
+    """Run one command with gates. Returns (log_path, exit_code)."""
     if "--purge-quarantine" in argv and "--yes" in argv:
         try:
             token = str(argv[argv.index("--confirm") + 1])
@@ -438,24 +497,29 @@ def run(argv, cwd, log_dir=None, consent=None, op="run"):
                       "(run the dry-run first)" % CONSENT_TOKEN)
     if log_dir is None:
         log_dir = os.path.join(os.getcwd(), "launcher-logs")
-    path, _rc = _execute(argv, cwd, log_dir, op)
-    return path
+    return _execute(argv, cwd, log_dir, op)
 
 
 def apply_with_gates(dry_argv, apply_argv, cwd, log_dir=None, consent=None,
                      op="apply"):
-    """G3: dry-run first (must exit 0), then --apply. Returns (dry_log, log)."""
+    """G3: dry-run first (must exit 0), then --apply.
+
+    Returns (dry_log, apply_log, apply_exit_code).
+    """
     if consent != CONSENT_TOKEN:
         raise Refused("apply needs --consent %s after you reviewed the "
                       "dry-run" % CONSENT_TOKEN)
+    if "--apply" in dry_argv:
+        raise Refused("dry-run argv must never carry --apply; refusing "
+                      "to execute it as a dry-run")
     if log_dir is None:
         log_dir = os.path.join(os.getcwd(), "launcher-logs")
     dry_log, rc = _execute(dry_argv, cwd, log_dir, op + "-dryrun")
     if rc != 0:
         raise Refused("dry-run failed (rc=%d, see %s); --apply blocked"
                       % (rc, dry_log))
-    apply_log, _ = _execute(apply_argv, cwd, log_dir, op)
-    return dry_log, apply_log
+    apply_log, apply_rc = _execute(apply_argv, cwd, log_dir, op)
+    return dry_log, apply_log, apply_rc
 
 
 # ---------------------------------------------------------------------- CLI
@@ -520,6 +584,12 @@ def build_parser():
     p.add_argument("--out", required=True)
     p.add_argument("--reference", action="append", default=[])
     p.add_argument("--min-age", default=None)
+    p.add_argument("--cache", default=None)
+    p.add_argument("--jobs", default=None)
+    p.add_argument("--exclude-list", default=None)
+    p.add_argument("--hwaccel", default=None,
+                   choices=("off", "auto", "nvenc", "amf", "qsv", "vaapi",
+                           "videotoolbox"))
     p.add_argument("--profile", default=None, choices=("compat", "hevc"))
     p.add_argument("--ac3", default=None, choices=("aac", "copy"))
     p.add_argument("--deinterlace", default=None, choices=("keep", "bwdif"))
@@ -630,9 +700,10 @@ def main(argv=None):
             return 2
         show(argv)
         if args.run:
-            print("log: %s" % run(argv, skill_dir(args.skill),
-                                  args.log_dir or tempfile.gettempdir(),
-                                  op="doctor"))
+            cwd, log_dir = _resolve(args, args.skill)
+            path, rc = run(argv, cwd, log_dir, op="doctor")
+            print("log: %s" % path)
+            return rc
         return 0
 
     if cmd == "o-scan":
@@ -646,7 +717,9 @@ def main(argv=None):
         show(argv)
         if args.run:
             cwd, log_dir = _resolve(args, "media-organize")
-            print("log: %s" % run(argv, cwd, log_dir, op="o-scan"))
+            path, rc = run(argv, cwd, log_dir, op="o-scan")
+            print("log: %s" % path)
+            return rc
         return 0
 
     if cmd == "o-recover":
@@ -655,7 +728,9 @@ def main(argv=None):
         show(argv)
         if args.run:
             cwd, log_dir = _resolve(args, "media-organize")
-            print("log: %s" % run(argv, cwd, log_dir, op="o-recover"))
+            path, rc = run(argv, cwd, log_dir, op="o-recover")
+            print("log: %s" % path)
+            return rc
         return 0
 
     if cmd == "o-apply":
@@ -669,7 +744,9 @@ def main(argv=None):
             show(dry)
             if args.run:
                 cwd, log_dir = _resolve(args, "media-organize")
-                print("log: %s" % run(dry, cwd, log_dir, op="o-apply-dryrun"))
+                path, rc = run(dry, cwd, log_dir, op="o-apply-dryrun")
+                print("log: %s" % path)
+                return rc
             else:
                 print("dry-run (nothing is written). Add --apply --run "
                       "--consent APLICAR to execute after reviewing it.")
@@ -683,31 +760,38 @@ def main(argv=None):
                   "(dry-run runs first).")
             return 0
         cwd, log_dir = _resolve(args, "media-organize")
-        dry_log, apply_log = apply_with_gates(dry, exe, cwd, log_dir,
-                                              consent=args.consent,
-                                              op="o-apply")
+        dry_log, apply_log, apply_rc = apply_with_gates(
+            dry, exe, cwd, log_dir, consent=args.consent, op="o-apply")
         print("dry-run log: %s\napply log: %s" % (dry_log, apply_log))
-        return 0
+        return apply_rc
 
     if cmd == "o-undo":
         argv = b_organize_undo(args.journal, dry_run=args.dry_run)
         show(argv)
         if args.run:
             cwd, log_dir = _resolve(args, "media-organize")
-            print("log: %s" % run(argv, cwd, log_dir, consent=args.consent,
-                                  op="o-undo"))
+            path, rc = run(argv, cwd, log_dir, consent=args.consent,
+                           op="o-undo")
+            print("log: %s" % path)
+            return rc
         return 0
 
     if cmd == "c-scan":
+        check_outside_roots(args.root, args.out)
         argv = b_convert_scan(args.root, args.out, reference=args.reference,
                               min_age=args.min_age, profile=args.profile,
                               ac3=args.ac3, deinterlace=args.deinterlace,
                               output=args.output, recompress=args.recompress,
-                              include_excluded=args.include_excluded, tz=args.tz)
+                              include_excluded=args.include_excluded,
+                              exclude_list=args.exclude_list,
+                              hwaccel=args.hwaccel, cache=args.cache,
+                              jobs=args.jobs, tz=args.tz)
         show(argv)
         if args.run:
             cwd, log_dir = _resolve(args, "media-convert")
-            print("log: %s" % run(argv, cwd, log_dir, op="c-scan"))
+            path, rc = run(argv, cwd, log_dir, op="c-scan")
+            print("log: %s" % path)
+            return rc
         return 0
 
     if cmd == "c-apply":
@@ -716,7 +800,9 @@ def main(argv=None):
             show(dry)
             if args.run:
                 cwd, log_dir = _resolve(args, "media-convert")
-                print("log: %s" % run(dry, cwd, log_dir, op="c-apply-dryrun"))
+                path, rc = run(dry, cwd, log_dir, op="c-apply-dryrun")
+                print("log: %s" % path)
+                return rc
             else:
                 print("dry-run (nothing is written). Add --apply --run "
                       "--consent APLICAR to execute after reviewing it.")
@@ -729,19 +815,20 @@ def main(argv=None):
                   "(dry-run runs first).")
             return 0
         cwd, log_dir = _resolve(args, "media-convert")
-        dry_log, apply_log = apply_with_gates(dry, exe, cwd, log_dir,
-                                              consent=args.consent,
-                                              op="c-apply")
+        dry_log, apply_log, apply_rc = apply_with_gates(
+            dry, exe, cwd, log_dir, consent=args.consent, op="c-apply")
         print("dry-run log: %s\napply log: %s" % (dry_log, apply_log))
-        return 0
+        return apply_rc
 
     if cmd == "c-undo":
         argv = b_convert_undo(args.plan, only=args.only, dry_run=args.dry_run)
         show(argv)
         if args.run:
             cwd, log_dir = _resolve(args, "media-convert")
-            print("log: %s" % run(argv, cwd, log_dir, consent=args.consent,
-                                  op="c-undo"))
+            path, rc = run(argv, cwd, log_dir, consent=args.consent,
+                           op="c-undo")
+            print("log: %s" % path)
+            return rc
         return 0
 
     if cmd == "s-scan":
@@ -754,7 +841,9 @@ def main(argv=None):
         show(argv)
         if args.run:
             cwd, log_dir = _resolve(args, "media-sensitive")
-            print("log: %s" % run(argv, cwd, log_dir, op="s-scan"))
+            path, rc = run(argv, cwd, log_dir, op="s-scan")
+            print("log: %s" % path)
+            return rc
         return 0
 
     if cmd == "s-models":
@@ -773,7 +862,9 @@ def main(argv=None):
             show(dry)
             if args.run:
                 cwd, log_dir = _resolve(args, "media-sensitive")
-                print("log: %s" % run(dry, cwd, log_dir, op="s-apply-dryrun"))
+                path, rc = run(dry, cwd, log_dir, op="s-apply-dryrun")
+                print("log: %s" % path)
+                return rc
             else:
                 print("dry-run (nothing is written). Add --apply --run "
                       "--consent APLICAR to execute after reviewing it.")
@@ -788,19 +879,20 @@ def main(argv=None):
                   "(dry-run runs first).")
             return 0
         cwd, log_dir = _resolve(args, "media-sensitive")
-        dry_log, apply_log = apply_with_gates(dry, exe, cwd, log_dir,
-                                              consent=args.consent,
-                                              op="s-apply")
+        dry_log, apply_log, apply_rc = apply_with_gates(
+            dry, exe, cwd, log_dir, consent=args.consent, op="s-apply")
         print("dry-run log: %s\napply log: %s" % (dry_log, apply_log))
-        return 0
+        return apply_rc
 
     if cmd == "s-undo":
         argv = b_sensitive_undo(args.journal, dry_run=args.dry_run)
         show(argv)
         if args.run:
             cwd, log_dir = _resolve(args, "media-sensitive")
-            print("log: %s" % run(argv, cwd, log_dir, consent=args.consent,
-                                  op="s-undo"))
+            path, rc = run(argv, cwd, log_dir, consent=args.consent,
+                           op="s-undo")
+            print("log: %s" % path)
+            return rc
         return 0
 
     if cmd == "s-purge":
@@ -809,10 +901,12 @@ def main(argv=None):
             show(argv)
             if args.run:
                 cwd, log_dir = _resolve(args, "media-sensitive")
-                print("log: %s" % run(argv, cwd, log_dir, op="s-purge-list"))
+                path, rc = run(argv, cwd, log_dir, op="s-purge-list")
+                print("log: %s" % path)
                 print("That run only LISTED the files and printed a TOKEN. "
                       "To delete, re-run with --confirm TOKEN --run "
                       "--consent TOKEN.")
+                return rc
             return 0
         argv = b_sensitive_purge(args.journal, yes=True, confirm=args.confirm)
         show(argv)
@@ -820,9 +914,10 @@ def main(argv=None):
             print("preview only. Add --run --consent TOKEN to delete.")
             return 0
         cwd, log_dir = _resolve(args, "media-sensitive")
-        print("log: %s" % run(argv, cwd, log_dir, consent=args.consent,
-                              op="s-purge"))
-        return 0
+        path, rc = run(argv, cwd, log_dir, consent=args.consent,
+                       op="s-purge")
+        print("log: %s" % path)
+        return rc
 
     if cmd == "r-diagnose":
         argv = b_repair_diagnose(args.path, apple=args.apple, full=args.full,
@@ -830,7 +925,9 @@ def main(argv=None):
         show(argv)
         if args.run:
             cwd, log_dir = _resolve(args, "media-repair")
-            print("log: %s" % run(argv, cwd, log_dir, op="r-diagnose"))
+            path, rc = run(argv, cwd, log_dir, op="r-diagnose")
+            print("log: %s" % path)
+            return rc
         return 0
 
     if cmd == "r-replace":
@@ -843,7 +940,9 @@ def main(argv=None):
             show(dry)
             if args.run:
                 cwd, log_dir = _resolve(args, "media-repair")
-                print("log: %s" % run(dry, cwd, log_dir, op="r-replace-dryrun"))
+                path, rc = run(dry, cwd, log_dir, op="r-replace-dryrun")
+                print("log: %s" % path)
+                return rc
             else:
                 print("dry-run (nothing is replaced). Add --apply --run "
                       "--consent APLICAR to execute.")
@@ -858,18 +957,19 @@ def main(argv=None):
             print("preview only. Add --run --consent APLICAR to execute.")
             return 0
         cwd, log_dir = _resolve(args, "media-repair")
-        dry_log, apply_log = apply_with_gates(dry, exe, cwd, log_dir,
-                                              consent=args.consent,
-                                              op="r-replace")
+        dry_log, apply_log, apply_rc = apply_with_gates(
+            dry, exe, cwd, log_dir, consent=args.consent, op="r-replace")
         print("dry-run log: %s\nreplace log: %s" % (dry_log, apply_log))
-        return 0
+        return apply_rc
 
     if cmd == "r-metadata":
         argv = b_repair_metadata(args.copy, args.fixed, args.out)
         show(argv)
         if args.run:
             cwd, log_dir = _resolve(args, "media-repair")
-            print("log: %s" % run(argv, cwd, log_dir, op="r-metadata"))
+            path, rc = run(argv, cwd, log_dir, op="r-metadata")
+            print("log: %s" % path)
+            return rc
         return 0
 
     raise Refused("unknown command %r" % (cmd,))
@@ -912,6 +1012,7 @@ def run_gui():
     row("--out / original", "")
     row("--tz", "America/Sao_Paulo")
     row("Mode / disposition", "copy")
+    row("--expect-sha256 (hash from the diagnose step)", "")
     row("Extra flags (verbatim)", "")
     consent_var = row("Consent (type APLICAR to enable Apply)", "")
 
@@ -949,6 +1050,7 @@ def run_gui():
                 return (b_organize_undo(second), "", skill_dir(sk))
         if sk == "media-convert":
             if op == "scan":
+                check_outside_roots(paths, third)
                 return (b_convert_scan(paths, third), "", skill_dir(sk))
             if op == "apply-dryrun":
                 return (b_convert_apply(second, apply=want_apply),
@@ -972,7 +1074,9 @@ def run_gui():
             if op == "diagnose":
                 return (b_repair_diagnose(paths[0]), "", skill_dir(sk))
             if op == "replace":
-                return (b_repair_replace(third, second, "HASH-DO-PASSO-1",
+                expect = check_expect_sha256(fields[
+                    "--expect-sha256 (hash from the diagnose step)"].get())
+                return (b_repair_replace(third, second, expect,
                                         dry_run=not want_apply), "",
                         skill_dir(sk))
         raise Refused("operation %r is not mapped for %s" % (op, sk))
@@ -981,9 +1085,7 @@ def run_gui():
         preview_box.delete("1.0", "end")
         try:
             argv, note, _cwd = current(False)
-            extra = fields["Extra flags (verbatim)"].get().strip()
-            if extra:
-                argv = list(argv) + shlex.split(extra)
+            argv = with_extra(argv, fields["Extra flags (verbatim)"].get())
             preview_box.insert("end", (note + "\n" if note else "")
                                + (preview(argv) if argv else "(no native form)"))
         except Refused as exc:
@@ -993,9 +1095,7 @@ def run_gui():
         log_box.delete("1.0", "end")
         try:
             argv, _note, cwd = current(want_apply)
-            extra = fields["Extra flags (verbatim)"].get().strip()
-            if extra:
-                argv = list(argv) + shlex.split(extra)
+            argv = with_extra(argv, fields["Extra flags (verbatim)"].get())
             if argv is None:
                 raise Refused("no native form for this skill on Windows")
             log_dir = os.path.join(os.getcwd(), "launcher-logs")
@@ -1003,21 +1103,21 @@ def run_gui():
                 if consent_var.get().strip() != CONSENT_TOKEN:
                     raise Refused("type APLICAR in the consent box first")
                 if not want_apply:
-                    path = run(argv, cwd, log_dir,
-                               consent=consent_var.get().strip(), op="gui")
-                    log_box.insert("end", "log: %s\n" % path)
+                    path, rc = run(argv, cwd, log_dir,
+                                   consent=consent_var.get().strip(), op="gui")
+                    log_box.insert("end", "log: %s (exit %d)\n" % (path, rc))
                     return
-                dry = current(False)[0]
-                if extra:
-                    dry = list(dry) + shlex.split(extra)
-                dry_log, apply_log = apply_with_gates(
+                dry = with_extra(current(False)[0],
+                                 fields["Extra flags (verbatim)"].get())
+                dry_log, apply_log, apply_rc = apply_with_gates(
                     dry, argv, cwd, log_dir,
                     consent=consent_var.get().strip(), op="gui")
                 log_box.insert("end", "dry-run log: %s\napply log: %s\n"
-                               % (dry_log, apply_log))
+                                      "apply exit: %d\n"
+                               % (dry_log, apply_log, apply_rc))
             else:
-                path = run(argv, cwd, log_dir, op="gui")
-                log_box.insert("end", "log: %s\n" % path)
+                path, rc = run(argv, cwd, log_dir, op="gui")
+                log_box.insert("end", "log: %s (exit %d)\n" % (path, rc))
         except Refused as exc:
             log_box.insert("end", "REFUSED: %s\n" % exc)
 
