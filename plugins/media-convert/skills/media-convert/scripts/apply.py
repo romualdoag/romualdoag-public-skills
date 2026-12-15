@@ -684,7 +684,19 @@ def sc_is_annexb(path):
     return os.path.splitext(path)[1].lower() in (".ts", ".mts", ".m2ts", ".mpg", ".mpeg", ".h264", ".264")
 
 
-# --------------------------------------------------------------------------- the per item flow
+def _motion_marked(abs_src):
+    """True when the video or any same-stem still carries a motion-photo marker.
+
+    Same evidence the scan-time `motion_marker` closure uses (video exif +
+    Takeout JSON, same-stem stills exif + Takeout JSON). Called only when a
+    same-stem still already exists (see refuse_reason): the sibling listing
+    is cheap, a marker without a still protects no pairing, and probing
+    every apply item with exiftool would cost a spawn per file.
+    P13: exiftool/ffprobe reads only.
+    """
+    return bool(sc.motion_marker_for(abs_src))
+
+
 def refuse_reason(ctx, item, abs_src):
     st, plan = ctx["settings"], ctx["plan"]
     if ml.is_in_photos_library(abs_src):
@@ -694,10 +706,22 @@ def refuse_reason(ctx, item, abs_src):
             return "inside a reference folder"
     if item["class"] not in ("remux", "reencode"):
         return "class %s is never applied" % item["class"]
-    if str(item.get("rule", "")).startswith("N"):  # hand-edited plan: a never-touch rule (N1-N8, N4b) cannot be applied
+    if str(item.get("rule", "")).startswith("N"):  # hand-edited plan: a never-touch rule (N1-N8, N0, N4b) cannot be applied
         return "rule %s is never applied" % item["rule"]
     d = (item.get("video") or {}).get("duration")
-    if isinstance(d, (int, float)) and d <= cl.MOTION_MAX_S and sc.motion_still_exists(abs_src):
+    try:
+        known = float(d) if d is not None else None
+    except (TypeError, ValueError):
+        known = None
+    if sc.motion_still_exists(abs_src) and \
+            ((known is not None and known <= cl.MOTION_MAX_S) or _motion_marked(abs_src)):
+        # Mirrors convlib N4b: a forged plan that re-labels a capture part
+        # (short + still, or a motion marker at any duration) is refused
+        # instead of applied. The marker probe runs only when a same-stem
+        # still exists (cheap gate first): no still means no pairing to
+        # protect, and an unknown/unmarked long part matches the scan
+        # verdict (convertible), so it stays applicable. P13:
+        # exiftool/ffprobe reads only.
         return "probable Live/motion photo without ContentIdentifier (rule N4b); plan is inconsistent, scan again"
     if not item.get("target"):
         return "plan item has no target"
@@ -909,21 +933,30 @@ def hw_backend_for(ctx, item, st, probe):
     if item["class"] != "reencode":
         return None, None  # remux is -c:v copy: nothing to accelerate
     seam = hooks.get("hwaccel")
-    if seam is None:
-        # Cross-process mock-GPU path (#197): HOOKS never reach a subprocess
-        # apply.py run, so the e2e forces the backend through the environment.
-        forced = os.environ.get(APPLY_FORCE_HW_ENV)
-        if forced in hw.BACKENDS:
-            return forced, "forced by test env %s=%s" % (APPLY_FORCE_HW_ENV, forced)
     if seam is not None:
-        return (None, None) if seam in (None, "off") else (seam, "forced by test seam")
+        # In-process mock-GPU path (#197 unit block): explicit test intent,
+        # honoured before the production guards below (never set by the CLI).
+        return (None, None) if seam == "off" else (seam, "forced by test seam")
     v = cl.main_video(probe)
     if v is not None and cl.is_interlaced(v) and st.get("deinterlace") != "bwdif":
         return None, "interlaced kept: hardware encoders write progressive only (CPU)"
     args = ctx.get("args")
     want = (getattr(args, "hwaccel", None) if args is not None else None) or st.get("hwaccel") or "off"
     if want == "off":
+        # An explicit off (flag or plan) and an interlaced-kept source always
+        # win over the cross-process seam below: that seam only forces a
+        # backend for the e2e harness (FORCE_HW used together with FAIL_HW);
+        # a stray FORCE_HW alone can never sneak HW into a CPU run (#235).
+        forced = os.environ.get(APPLY_FORCE_HW_ENV)
+        fail_sub = os.environ.get(APPLY_FAIL_HW_ENV)
+        if forced in hw.BACKENDS and fail_sub:
+            return forced, "forced by test env %s=%s" % (APPLY_FORCE_HW_ENV, forced)
         return None, None
+    # Cross-process mock-GPU path (#197 e2e): HOOKS never reach a subprocess
+    # apply.py run, so the e2e forces the backend through the environment.
+    forced = os.environ.get(APPLY_FORCE_HW_ENV)
+    if forced in hw.BACKENDS:
+        return forced, "forced by test env %s=%s" % (APPLY_FORCE_HW_ENV, forced)
     backend = hw.resolve(want, ctx["ffmpeg"], item.get("profile") or "compat")
     if backend is None:
         return None, "hwaccel %s unavailable on this machine (CPU used)" % want
@@ -993,6 +1026,14 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
         out_size = os.path.getsize(tmp)
         ratio = out_size / float(item["size"])
         if item["rule"] == "E2" and out_size > (1 - st["min_saving"]) * item["size"]:
+            if backend is not None:
+                # #195 promised CPU fallback for any HW miss: a hardware
+                # encode that misses the saving guard is retried in software
+                # (a small x264 output can still pass where nvenc missed),
+                # exactly like the >2x and probe-failure retries below.
+                warnings.append("hwaccel_fallback: %s output is %.0f%% of source (need <= %.0f%%); retried on CPU" %
+                                (backend, ratio * 100, (1 - st["min_saving"]) * 100))
+                continue
             return dict(base, status="kept", warnings=warnings + w,
                         reason="size_guard: output %.0f%% of source (need <= %.0f%%)" % (
                             ratio * 100, (1 - st["min_saving"]) * 100))

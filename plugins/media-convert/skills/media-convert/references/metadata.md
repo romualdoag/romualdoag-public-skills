@@ -41,7 +41,7 @@ Changes in C06 (before -> after):
 
 | Row | Before | After | Why |
 |---|---|---|---|
-| `Track*:HandlerDescription` | always | `handler_default` | the hdlr name can be a user track name; only muxer defaults (`VideoHandler`, `SoundHandle`, `Core Media Video`, `... Handler`, `GoPro AVC`...) may change. An unknown default fails closed (rejected) |
+| `Track*:HandlerDescription` | always | `handler_default` | the hdlr name can be a user track name; only exact muxer defaults (`VideoHandler`/`SoundHandler`/`SubtitleHandler`/`DataHandler`, `VideoHandle`/`SoundHandle`, `Core Media ...`, `Apple Video Media Handler`, `GoPro AVC`...) may change - a user name merely ending in "handler" is not a default (fails closed). An unknown default fails closed (rejected) |
 | `Track*:HandlerClass`, `Track*:HandlerVendorID` | always | `container_changed` | QuickTime-only hdlr fields (`mhlr`/`dhlr`, `appl`); an MP4 has none |
 | `Track*:VendorID`, `Track*:LayoutFlags`, `Track*:PurchaseFileFormat` | always | `container_changed\|transcoded` | QuickTime sample-description fields; they change only with the container or a rewrite of that track |
 | `Track*:AudioChannelTypes`, `AudioChannelBitmap`, `NumChannelDescriptions` | (missing: failed on Linux CI) | `container_changed\|transcoded` | same `chan` atom as LayoutFlags under older exiftool names |

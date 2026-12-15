@@ -817,6 +817,17 @@ def c06_pure():
     hu = {"Track1:HandlerType": "soun", "Track1:HandlerDescription": "Director commentary"}
     check(par.meta_parity(hu, dict(hu, **{"Track1:HandlerDescription": "SoundHandler"}), {})[0],
           "user track name in hdlr must survive")
+    # a user track name merely ENDING in "handler" is not a muxer default
+    # (the old `handler?$` suffix matched it and laundered the rename).
+    # P13: pure meta_parity behaviour, no new function.
+    he = {"Track1:HandlerType": "soun", "Track1:HandlerDescription": "Director handler"}
+    check(par.meta_parity(he, dict(he, **{"Track1:HandlerDescription": "SoundHandler"}), {})[0]
+          and any("HandlerDescription" in f for f in
+                  par.meta_parity(he, dict(he, **{"Track1:HandlerDescription": "SoundHandler"}), {})[0]),
+          "user track name ending in 'handler' must survive (not a muxer default)")
+    check(par.meta_parity(hs, dict(hs, **{"Track1:HandlerDescription": "VideoHandler"}), {})[0] == []
+          and par.meta_parity(hs, dict(hs, **{"Track1:HandlerDescription": "VideoHandle"}), {})[0] == [],
+          "muxer defaults (VideoHandler, VideoHandle) still pass")
     # 4. container-only QuickTime fields: allowed only when the container changed or the track was rewritten
     q = {"Track1:HandlerType": "vide", "Track1:HandlerClass": "mhlr", "Track1:VendorID": "appl"}
     check(par.meta_parity(q, {"Track1:HandlerType": "vide"}, {"container_changed": True})[0] == [], "MOV->MP4 drops mhlr/vendor")
@@ -1937,7 +1948,12 @@ def n4b_tests():
             want(its, n, "keep", "K1")
         want(its, "IMG_11.mov", "never", "N4")
 
-        # apply refuses an N4b item from a hand-edited plan (class forged; then class and rule forged)
+        # apply refuses an N4b item from a hand-edited plan (class forged; then class and rule forged).
+        # NOTE: never-touch (N*) items carry no sha256/size/target in the plan
+        # (only convertible ones are hashed/planned), so forging a stale stat
+        # is impossible - the forged item keeps the scan's own stat fields,
+        # and only the verdict fields are hand-edited below. The N4b defence
+        # fires before the stale-plan checks, on the disk file.
         with open(os.path.join(tmp, "a", "plan", "plan.json"), encoding="utf-8") as fh:
             base = json.load(fh)
         for label, edit in (("class only", lambda it: it.update({"class": "remux", "target": "IMG_1.mkv"})),
@@ -1956,6 +1972,122 @@ def n4b_tests():
                   "apply refuses N4b (%s): %s" % (label, j))
             check(os.stat(os.path.join(lib, "IMG_1.mp4")).st_mtime_ns == before and not os.path.exists(os.path.join(lib, "IMG_1.mkv")),
                   "N4b refusal leaves the files alone (%s)" % label)
+        # forged plan, long marked motion part: duration 10 s + same-stem still
+        # with a motion tag. convlib says N4b for a marked still pair at 10 s
+        # (IMG_8 above scans N4b); the old apply guard (a duration-only
+        # re-check: duration <= 4.5 + still) would APPLY a forged long item -
+        # the new guard mirrors the scan verdict and refuses. P13: real
+        # synthetic files; the video bytes/stat/hash are untouched by the
+        # forge (only the still is laid next to the planned E1 file).
+        make(os.path.join(lib, "IMG_14.mov"), ["-c:v", "mpeg4"], w=160, h=90, r=10, d=10)
+        still(os.path.join(lib, "IMG_14.jpg"), "-XMP-GCamera:MotionPhoto=1")
+        for f in ("IMG_14.mov", "IMG_14.jpg"):
+            os.utime(os.path.join(lib, f), (981173106, 981173106))
+        lib_b = os.path.join(tmp, "b", "lib")
+        os.makedirs(lib_b)
+        shutil.copy(os.path.join(lib, "IMG_14.mov"), os.path.join(lib_b, "IMG_14.mov"))
+        old(os.path.join(lib_b, "IMG_14.mov"))
+        plan_b = scan([lib_b], os.path.join(tmp, "b", "plan"))
+        bsrc = {it["src"]: it for it in plan_b["items"]}
+        check((bsrc["IMG_14.mov"]["class"], bsrc["IMG_14.mov"]["rule"]) == ("reencode", "E1"),
+              "N4b forge setup: long E1 clip without still is convertible: %s" % (bsrc.get("IMG_14.mov"),))
+        # now add the marked same-stem still next to the planned file (the
+        # video bytes/stat/hash are untouched) and forge the plan verdict
+        shutil.copy(os.path.join(lib, "IMG_14.jpg"), os.path.join(lib_b, "IMG_14.jpg"))
+        old(os.path.join(lib_b, "IMG_14.jpg"))
+        pj = json.loads(json.dumps(plan_b))
+        pj["items"] = [dict(it, **{"class": "remux", "rule": "M1", "target": "IMG_14.mkv"})
+                       for it in pj["items"] if it["src"] == "IMG_14.mov"]
+        # sanity: with the still on disk a fresh scan says N4b for this file
+        plan_b2 = scan([lib_b], os.path.join(tmp, "b", "plan2"))
+        bsrc2 = {it["src"]: it for it in plan_b2["items"]}
+        check((bsrc2["IMG_14.mov"]["class"], bsrc2["IMG_14.mov"]["rule"]) == ("never", "N4b"),
+              "N4b marked long+still scans never/N4b: %s" % (bsrc2.get("IMG_14.mov"),))
+        pdx = os.path.join(tmp, "b", "edit-marked")
+        os.makedirs(pdx)
+        with open(os.path.join(pdx, "plan.json"), "w") as fh:
+            json.dump(pj, fh)
+        r = run_apply(pdx, "--apply")
+        j = journal(pdx)[-1]
+        check(r.returncode == 1 and j["status"] == "refused" and "N4b" in j["reason"],
+              "apply refuses a forged long marked motion part (N4b, any duration): %s" % (j,))
+        check(not os.path.exists(os.path.join(lib_b, "IMG_14.mkv")),
+              "N4b long-marked refusal leaves the files alone")
+        # ---------- placeholder-side: motion_marker_for never touches a placeholder (#228)
+        # A placeholder video reports no marker without any read (exiftool
+        # on it would trigger the download); a placeholder still is skipped
+        # the same way. Fail-before: the pre-#228 helper probed both.
+        import builtins as _builtins
+        import types as _types
+        import unittest.mock as _umock3
+        import scan as _sc
+        ph_lib = os.path.join(tmp, "ph", "lib")
+        os.makedirs(ph_lib)
+        make(os.path.join(ph_lib, "ph.mov"), ["-c:v", "mpeg4"], w=160, h=90, r=10, d=10)
+        still(os.path.join(ph_lib, "ph.jpg"), "-XMP-GCamera:MotionPhoto=1")
+        for f in os.listdir(ph_lib):
+            old(os.path.join(ph_lib, f))
+        ph_vid = os.path.join(ph_lib, "ph.mov")
+        ph_still = os.path.join(ph_lib, "ph.jpg")
+        check(_sc.motion_marker_for(ph_vid) is True,
+              "placeholder setup: marked still pair reports a marker")
+        _RECALL = 0x00400000
+        _flagged = set()
+        _FIELDS = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                   "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+                   "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+                   "st_blocks", "st_flags", "st_file_attributes")
+        _real_stat = os.stat
+
+        def _win_stat(path, *a, **k):
+            st = _real_stat(path, *a, **k)
+            if os.path.realpath(path) in _flagged:
+                d = {f: getattr(st, f, 0) for f in _FIELDS}
+                d.update(st_file_attributes=_RECALL, st_blocks=8, st_flags=0,
+                         st_size=max(d["st_size"], 100))
+                return _types.SimpleNamespace(**d)
+            return st
+
+        _read_paths, _opened = [], []
+        _real_exif = _sc.ml.exiftool_json_cached
+
+        def _recording_exif(cache, paths, **kw):
+            _read_paths.extend(os.path.realpath(p) for p in paths)
+            return _real_exif(cache, paths, **kw)
+
+        _real_open = open
+
+        def _spy_open(path, *a, **k):
+            try:
+                if isinstance(path, (str, os.PathLike)) and \
+                        os.path.realpath(path) in _flagged:
+                    _opened.append(os.path.realpath(path))
+            except OSError:
+                pass
+            return _real_open(path, *a, **k)
+
+        with _umock3.patch("os.stat", side_effect=_win_stat):
+            with _umock3.patch.object(_sc.ml, "exiftool_json_cached", side_effect=_recording_exif):
+                with _umock3.patch.object(_builtins, "open", side_effect=_spy_open):
+                    _flagged.add(os.path.realpath(ph_vid))
+                    del _read_paths[:]
+                    del _opened[:]
+                    check(_sc.motion_marker_for(ph_vid) is False,
+                          "placeholder video reports no marker")
+                    check(not _read_paths and not _opened,
+                          "placeholder video is never read (no exiftool, no open): %s %s" % (_read_paths, _opened))
+                    _flagged.clear()
+                    _flagged.add(os.path.realpath(ph_still))
+                    del _read_paths[:]
+                    del _opened[:]
+                    check(_sc.motion_marker_for(ph_vid) is False,
+                          "placeholder still is skipped (no marker from it)")
+                    check(os.path.realpath(ph_still) not in _read_paths
+                          and os.path.realpath(ph_still) not in _opened,
+                          "placeholder still is never read: %s %s" % (_read_paths, _opened))
+                    _flagged.clear()
+                    check(_sc.motion_marker_for(ph_vid) is True,
+                          "unflagged pair still reports the marker")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -2320,11 +2452,13 @@ def g2_excludes():
 
 
 def g5_exclude_list():
-    """G5: --exclude-list FILE records each listed file as a never/N0 item with the
-    reason; nothing about it is probed, decoded or planned. A listed still does
-    not exempt its motion partner: the short video stays N4b `never` (siblings
-    pair on disk, review finding 2). Entries matching nothing are reported.
-    Synthetic only."""
+    """G5: --exclude-list FILE holds back the whole relevant capture unit
+    (P2, like X03 min-age/placeholders and the organize/sensitive scans).
+    The walk yields only VIDEO_EXT files, so a bare listed still would
+    otherwise vanish: the video entry pulls its listed stills in, and the
+    still becomes an N0 item too (no probe, decode or plan touches either).
+    A listed video is N0 with its listed stills; the ghost entry is
+    reported as unmatched. Synthetic only."""
     tmp = tempfile.mkdtemp(prefix="mc-g5-")
     h264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1"]
     try:
@@ -2359,17 +2493,32 @@ def g5_exclude_list():
         check(by_src["ok.mov"]["rule"] != "N0",
               "G5 unlisted file is still scanned normally: %s/%s"
               % (by_src["ok.mov"]["class"], by_src["ok.mov"]["rule"]))
-        check((by_src["clip.mp4"]["class"], by_src["clip.mp4"]["rule"]) == ("never", "N4b"),
-              "G5 listed still does not exempt its motion partner: video stays N4b never, got %s/%s"
-              % (by_src["clip.mp4"]["class"], by_src["clip.mp4"]["rule"]))
+        check("clip.mp4" not in by_src and "clip.jpg" in by_src
+              and (by_src["clip.jpg"]["class"], by_src["clip.jpg"]["rule"]) == ("never", "N0")
+              and by_src["clip.jpg"]["target"] is None and by_src["clip.jpg"]["size"] is None,
+              "G5 bare listed still: the video is held with it (no separate N4b video item), the still is N0: got keys %s + %s"
+              % (sorted(by_src), by_src.get("clip.jpg"),))
         check(plan["settings"].get("exclude_list") == os.path.abspath(excl),
               "G5 plan records the exclude list")
         summary = open(os.path.join(tmp, "plan-x", "summary.txt")).read()
-        check("excluded via --exclude-list: 1" in summary,
-              "G5 summary counts the excluded file")
+        check("excluded via --exclude-list: 2" in summary,
+              "G5 summary counts both held unit members, got: %s" % summary[-400:])
         check(plan["settings"].get("exclude_list_unmatched") == 1
               and "matched nothing" in summary,
-              "G5 ghost entry reported as unmatched (the listed still matched as N4b evidence)")
+              "G5 ghost entry reported as unmatched (listed still matched the plan, clip.jpg)")
+        # both members listed: the video and the still are N0 (whole unit);
+        # the still would otherwise vanish (walk covers VIDEO_EXT only),
+        # so the video entry expands to the listed members of its unit.
+        excl2 = os.path.join(tmp, "excl2.txt")
+        with open(excl2, "w") as fh:
+            fh.write("%s\n" % (os.path.join(lib, "clip.jpg") + "\n" + os.path.join(lib, "clip.mp4")))
+        plan2 = scan([lib], os.path.join(tmp, "plan-y"), "--exclude-list", excl2)
+        by2 = {it["src"]: it for it in plan2["items"]}
+        check((by2["clip.mp4"]["class"], by2["clip.mp4"]["rule"]) == ("never", "N0")
+              and (by2["clip.jpg"]["class"], by2["clip.jpg"]["rule"]) == ("never", "N0"),
+              "G5 both members listed: video + still N0 (whole unit), got %s/%s + %s/%s"
+              % (by2["clip.mp4"]["class"], by2["clip.mp4"]["rule"],
+                 by2.get("clip.jpg", {}).get("class"), by2.get("clip.jpg", {}).get("rule")))
         try:
             scan([lib], os.path.join(tmp, "plan-missing"), "--exclude-list",
                  os.path.join(tmp, "nope.txt"))
@@ -3307,6 +3456,20 @@ def hwaccel_tests():
     hw.clear_cache()  # #196: mocked detection must never read a stale entry
     hw._run = lambda cmd: _FakeProc(accels_txt if cmd[-1] == "-hwaccels" else enc_txt)
     hw._has_dri = lambda: False
+    import contextlib as _ctxlib2
+
+    @_ctxlib2.contextmanager
+    def _force_env(name, value):
+        """Set an env var for the block, restoring (or removing) it after."""
+        old = os.environ.get(name)
+        os.environ[name] = value
+        try:
+            yield
+        finally:
+            if old is None:
+                os.environ.pop(name, None)
+            else:
+                os.environ[name] = old
     try:
         av = hw.available("ffmpeg", "compat")
         check(av.get("nvenc") is True and av.get("qsv") is True, "hwaccel detect: nvenc+qsv available: %s" % (av,))
@@ -3372,6 +3535,27 @@ def hwaccel_tests():
         check(hw._AVAIL_CACHE == {}, "hwaccel cache: clear_cache() empties the cache")
         hw.resolve("auto", "ffmpeg", "compat")
         check(spawns[0] == 8, "hwaccel cache: after clear_cache detection runs again: %d" % spawns[0])
+        # a transient spawn failure (both probes unreadable) is fail-open and
+        # NEVER cached: the next call re-probes instead of pinning
+        # "nothing available" for the rest of the process.
+        hw.clear_cache()
+        before = spawns[0]
+        def _failing_run(cmd):
+            spawns[0] += 1
+            return None  # OSError path: hwaccels/encoders unreadable
+        hw._run = _failing_run
+        try:
+            got = hw.available("ffmpeg", "compat")
+        finally:
+            hw._run = _counting_run
+        check(got == {b: False for b in hw.BACKENDS},
+              "hwaccel cache: unreadable probes answer all-False (fail-open CPU): %s" % (got,))
+        check(hw._AVAIL_CACHE == {},
+              "hwaccel cache: the failure is not cached: %s" % (hw._AVAIL_CACHE,))
+        check(hw.resolve("auto", "ffmpeg", "compat") == "nvenc",
+              "hwaccel cache: recovered detection resolves again")
+        check(spawns[0] == before + 4,
+              "hwaccel cache: failure + recovery spawn anew (no pinned entry): %d" % spawns[0])
     finally:
         hw._run, hw._has_dri = real_run, real_dri
         hw.clear_cache()
@@ -3428,6 +3612,108 @@ def hwaccel_tests():
             check(ap.hw_backend_for(ctx0, item, st, probe)[0] == "qsv", "hwaccel HOOKS seam forces the backend (mock GPU path)")
         finally:
             ap.HOOKS["hwaccel"] = real_hook
+        # ---------- E2 size-guard retry is in-process: a HW attempt that misses
+        # the E2 saving guard falls back to CPU (#195). P13: run_item
+        # behaviour with a stubbed encode (no GPU, no real media encode) -
+        # the stub writes a guard-MISS for the HW attempt and a guard-PASS for
+        # CPU over the same tmp, then the real gates run against the real
+        # probe bytes; the old code returned kept straight from the HW
+        # attempt (no retry), so it fails here (status kept, no retry
+        # warning) while the new code retries on CPU. Fails on old, passes
+        # on new.
+        import unittest.mock as _umock
+        _e2dir = tempfile.mkdtemp(prefix="mconv-hw-e2u-")
+        _saved_runenc = ap.run_encode_with_progress
+        try:
+            _e2src = os.path.join(_e2dir, "src.mp4")
+            make(_e2src, ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "40",
+                          "-tag:v", "avc1"], w=160, h=90, r=10, d=1)
+            old(_e2src)
+            _ssz = os.path.getsize(_e2src)
+            _sprobe = ap.probe_json("ffprobe", _e2src)
+            check(bool(_sprobe) and cl.main_video(_sprobe) is not None,
+                  "hwaccel E2 setup: probe reads the fixture")
+            _sst = dict(cl.DEFAULT_SETTINGS)
+            _e2item = {"class": "reencode", "profile": "compat", "rule": "E2",
+                       "video": {"duration": 2.0}, "size": _ssz,
+                       "mtime_ns": os.stat(_e2src).st_mtime_ns,
+                       "sha256": "x", "id": "000001", "root": 0, "src": "src.mp4",
+                       "target": "src.mkv"}
+            _e2ctx = {"settings": _sst, "ffmpeg": "ffmpeg", "ffprobe": "ffprobe",
+                      "args": argparse.Namespace(hwaccel="auto", accept_growth=False,
+                                                     quality_sample=0),
+                      "plan": {"roots": [_e2dir], "settings": _sst},
+                      "plan_dir": _e2dir, "logs": os.path.join(_e2dir, "logs"),
+                      "allowlist": ap.par.load_allowlist(), "progress": False,
+                      "hooks": {"hwaccel": "nvenc"},
+                      "bwdif": lambda item, sv: False,
+                      "dry": False, "wal_covered": ("000001",)}
+            _e2base = {"op": "convert", "id": "000001", "src": _e2src,
+                       "target": os.path.join(_e2dir, "src.mkv"),
+                       "rule": "E2", "class": "reencode", "mode": "beside",
+                       "tool_versions": {}, "backup": None, "backup_root": None}
+            _e2tmp = os.path.join(_e2dir, "out.tmp.mp4")
+            open(_e2tmp, "wb").close()
+
+            def _fake_runenc(cmd, prog_path, item_id, duration_s, enabled=True):
+                # The HW command targets h264_nvenc (no GPU on CI): swap the
+                # HW-only flags for a real CPU encode of the same shape, then
+                # control the size via CRF - the HW attempt misses the guard
+                # (CRF 0: valid file, bigger than the source), the CPU retry
+                # passes it (CRF 51). Sizes are deterministic; every gate
+                # below runs for real against real media bytes.
+                import subprocess as _sp
+                backend = "hw" if "h264_nvenc" in " ".join(cmd) else "cpu"
+                size_cmd, skip_next = [], False
+                for _x in cmd:
+                    if skip_next:
+                        skip_next = False
+                        continue
+                    if _x in ("-preset", "-tune", "-rc", "-cq", "-b:v"):
+                        skip_next = True
+                        continue
+                    size_cmd.append("libx264" if _x == "h264_nvenc" else _x)
+                for _i, _x in enumerate(size_cmd[:-1]):
+                    if _x == "-crf":
+                        size_cmd[_i + 1] = "0" if backend == "hw" else "51"
+                p = _sp.run(size_cmd, capture_output=True, text=True)
+                assert p.returncode == 0, p.stderr[-300:]
+                return 0, ""
+            ap.run_encode_with_progress = _fake_runenc
+            import unittest.mock as _umock2
+            with _umock.patch.object(ap, "commit",
+                                     side_effect=lambda ctx, item, base, src, target, tmp,
+                                     backup, times, side, side_done:
+                                     dict(base, status="done", warnings=base.get("warnings", []))):
+                _rec = ap.run_item(_e2ctx, _e2item, dict(_e2base), _e2src,
+                                   os.path.join(_e2dir, "src.mkv"), _e2tmp, None)
+            check(_rec.get("status") == "done",
+                  "hwaccel E2 size-guard miss retries on CPU (done, not kept): %s" % (_rec,))
+            fb = [w for w in _rec.get("warnings", []) if str(w).startswith("hwaccel_fallback: nvenc")]
+            check(any(";" in w and "retried on CPU" in w for w in fb),
+                  "hwaccel E2 size-guard miss journals the size-guard fallback naming nvenc: %s"
+                  % (_rec.get("warnings"),))
+            check(_rec.get("encoder") == "libx264" and _rec.get("hwaccel") == "off",
+                  "hwaccel E2 retry records the CPU encoder used: %s/%s" %
+                  (_rec.get("encoder"), _rec.get("hwaccel")))
+        finally:
+            ap.run_encode_with_progress = _saved_runenc
+            shutil.rmtree(_e2dir, ignore_errors=True)
+        # the seams never beat an explicit off or an interlaced-kept source:
+        # a stray FORCE_HW env alone (CI leak) cannot sneak HW into a CPU
+        # run - forcing needs the FAIL_HW harness half too.
+        with _force_env("MEDIA_CONVERT_APPLY_FORCE_HW", "nvenc"):
+            b, why = ap.hw_backend_for(ctx0, item, st, probe)
+            check(b is None and why is None,
+                  "hwaccel lone FORCE_HW env loses to explicit --hwaccel off: %r" % ((b, why),))
+            b, why = ap.hw_backend_for(ctx0, item, dict(st, deinterlace="keep", hwaccel="auto"), il_probe)
+            check(b is None and why and "interlaced" in why,
+                  "hwaccel lone FORCE_HW env loses to interlaced-kept CPU: %r" % ((b, why),))
+        with _force_env("MEDIA_CONVERT_APPLY_FORCE_HW", "nvenc"), \
+                _force_env("MEDIA_CONVERT_APPLY_FAIL_HW", "h264_nvenc"):
+            b, why = ap.hw_backend_for(ctx0, item, dict(st, hwaccel="off"), probe)
+            check(b == "nvenc" and why and "forced by test env" in why,
+                  "hwaccel FORCE+FAIL harness forces the backend even with off: %r" % ((b, why),))
     finally:
         hw.resolve = real_resolve
 
@@ -3456,6 +3742,13 @@ def hwaccel_tests():
         check("Get-Portable $ExiftoolUrls" in src and "if (-not $VerifyOnly" in src,
               "hwaccel win-setup: tool downloads happen only without -VerifyOnly (explicit consent)")
 
+    # ---------- hwaccel seam order: off/interlaced beat FORCE_HW (#235) ----------
+    # Done above (pure hw_backend_for checks): a lone FORCE_HW env loses to an
+    # explicit --hwaccel off and to an interlaced-kept source; FORCE+FAIL
+    # together force the backend for the e2e harness below (#197).
+    # ---------- e2e: forced hardware failure falls back to CPU (the #197 path) ----------
+    # (unchanged pre-existing e2e below; the new E2 size-guard CPU-retry
+    # check lives in the unit block above it - search "E2 size-guard retry".)
     # ---------- e2e: forced hardware failure falls back to CPU (mock GPU, real gates) ----------
     # #197: the forced backend + failure go through the environment, not HOOKS:
     # HOOKS seams are in-process only and never reach the subprocess apply.py

@@ -36,7 +36,7 @@ Gera `plan.json` (determinístico), `report.csv`, `review.csv`, `report.html` (c
 e veredito por item após o apply), `summary.txt`, e após o apply `quality.csv` mais os arquivos por
 quadro em `metrics/`.
 Com `--exclude-list ARQUIVO` (um caminho por linha) o scan pula esses arquivos - por exemplo, os que o
-media-repair marcou como `repair-first`: cada um vira um item `never` (regra N0) com o motivo.
+media-repair marcou como `repair-first`: cada video listado vira um item `never` (regra N0) com o motivo, junto com seus stills listados (unidade inteira retida, P2; um still listado sozinho vira N0 via a entrada do video, e o video nao listado nao entra no plano).
 
 ## Decisões aplicadas como padrão (D1–D4)
 

@@ -23,10 +23,21 @@ USER_GROUPS = ("Keys", "UserData", "ItemList", "XMP", "IFD0", "ExifIFD", "GPS", 
                "MakerNotes", "Photoshop", "Composite")
 USER_SYSTEM_TAGS = {"System:FileModifyDate", "System:FileCreateDate", "System:FilePermissions"}
 FOREIGN_COMPOSITE_OK = ("Composite:GPS", "Composite:Rotation")
-# hdlr names muxers write by themselves (ffmpeg "VideoHandler", Android "VideoHandle", Apple "Core Media Video",
-# "Apple Video Media Handler", GoPro "GoPro AVC"...). Anything else may be a user track name; an unknown muxer
-# default fails closed (item rejected, nothing lost) and is then added here with its source.
-HANDLER_DEFAULT = re.compile(r"(?i)(handler?$|^core media \w+$|^gopro (avc|hevc|h\.?265|aac|tcd|met|sos)$)")
+# hdlr names muxers write by themselves: ffmpeg mhlr "VideoHandler" /
+# "SoundHandler" / "SubtitleHandler" (ffprobe `tags.handler_name`; verified
+# against ffmpeg 8.x MOV output) and the dhlr data-reference handler
+# "DataHandler" (exiftool reports both per track and its -j output keeps only
+# one, so either may surface as TrackN:HandlerDescription), Android
+# "VideoHandle", Apple "Core Media Video", "Apple Video Media Handler",
+# GoPro "GoPro AVC"... Anything else may be a user track name; an unknown
+# muxer default fails closed (item rejected, nothing is lost) and is then
+# added here with its source.
+# Exact names only: a bare `handler?$` suffix would launder any user track
+# name ending in "handler" (e.g. a commentary track literally called
+# "Director handler") - parity must not swallow it as a muxer default.
+HANDLER_DEFAULT = re.compile(r"(?i)^(videohandler|soundhandler|subtitlehandler|datahandler|video handler|sound handler|"
+                             r"videohandle|soundhandle|core media \w+|apple video media handler|"
+                             r"gopro (avc|hevc|h\.?265|aac|tcd|met|sos))$")
 
 
 def load_allowlist(path=ALLOWLIST):
