@@ -174,11 +174,23 @@ def extract_image(path, out_png):
         full = out_png + ".full.png"
         p = run(FF + ["-i", path, "-frames:v", "1", "-an", full], 300)
         if p.returncode != 0 or not os.path.isfile(full):
+            # S40: a failed first pass must not leave a partial .full.png behind.
+            try:
+                if os.path.isfile(full):
+                    os.remove(full)
+            except OSError:
+                pass
             return False
         p = run(FF + ["-i", full, "-frames:v", "1", "-vf", SCALE, out_png], 300)
         os.remove(full)
     else:
         p = run(FF + ["-i", path, "-frames:v", "1", "-an", "-vf", SCALE, out_png], 300)
+    if p.returncode != 0 and os.path.isfile(out_png):
+        # S40: never leave a partial decode behind (temp-frame audit).
+        try:
+            os.remove(out_png)
+        except OSError:
+            pass
     return p.returncode == 0 and os.path.isfile(out_png)
 
 

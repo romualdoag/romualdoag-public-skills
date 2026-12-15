@@ -443,6 +443,7 @@ kbd{background:#333;border:1px solid #666;border-radius:4px;padding:0 .4em}
 </head>
 <body>
 <h1>Revisar mídia</h1>
+<p style="color:#f66;font-weight:bold">Privado: esta página mostra os ficheiros originais. Não partilhe este endereço.</p>
 <div id="prog">a ligar…</div>
 <div id="stage"><span id="empty">a carregar a fila…</span></div>
 <div id="meta"></div>

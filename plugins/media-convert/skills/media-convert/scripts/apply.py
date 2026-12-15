@@ -552,11 +552,19 @@ def build_cmd(ffmpeg, src, tmp, item, st, probe, hwaccel=None):
             crf = st["crf_h264_sd"] if h and h <= 576 else st["crf_h264"]
             cmd += ["-c:v", "libx264", "-preset", st["preset"], "-crf", str(crf), "-pix_fmt", pix,
                     "-tag:v", "avc1"]
+            x264 = []
             if keep_il:
                 cmd += ["-flags", "+ildct+ilme"]
                 fo = v.get("field_order")
                 if fo in ("tt", "bb"):
-                    cmd += ["-x264-params", "tff=1" if fo == "tt" else "bff=1"]
+                    x264.append("tff=1" if fo == "tt" else "bff=1")
+            # C05-12: HDR mastering display + CLL carried on the H.264 path too
+            # (same SEI syntax as the x265 path above; merged with tff/bff).
+            mp = mastering_params((item.get("video") or {}).get("hdr"))
+            if mp:
+                x264 += mp.split(":")
+            if x264:
+                cmd += ["-x264-params", ":".join(x264)]
         for k, opt in X_COLOR.items():
             if v.get(k) and v[k] != "unknown":
                 val = "pc" if (k == "color_range" and v[k] == "jpeg") else v[k]
@@ -1284,8 +1292,13 @@ def build_quality_map(plan, records):
 
 def refresh_report_html(plan_dir, plan):
     """Re-render report.html with the per-item quality verdicts (C05). Never touches plan.json."""
-    qmap = build_quality_map(plan, io_.latest_convert_records(plan_dir))
-    html_text, _ = sc.render_report_html(plan, qmap)
+    recs = io_.latest_convert_records(plan_dir)
+    qmap = build_quality_map(plan, recs)
+    # C05-15: final outcomes in the summary block (Unmanic per-file flow).
+    terminal = {}
+    for r in recs:
+        terminal[r.get("status", "?")] = terminal.get(r.get("status", "?"), 0) + 1
+    html_text, _ = sc.render_report_html(plan, qmap, terminal)
     with open(os.path.join(plan_dir, "report.html"), "w", encoding="utf-8") as fh:
         fh.write(html_text + "\n")
 

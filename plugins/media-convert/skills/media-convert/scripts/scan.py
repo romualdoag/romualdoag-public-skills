@@ -1254,8 +1254,12 @@ def _finish(item, d):
 CLASSES = ["never", "keep", "remux", "reencode", "review", "repair-first"]
 
 
-def summary_lines(plan, after_apply=False):
-    """Shared scan-summary block (C05): one helper, no drift between report.html and summary.txt."""
+def summary_lines(plan, after_apply=False, terminal=None):
+    """Shared scan-summary block (C05): one helper, no drift between report.html and summary.txt.
+
+    terminal (C05-15): {status: count} of the apply journal's terminal records;
+    when given with after_apply, the summary shows final outcomes, not just
+    the planned classes."""
     items = plan["items"]
     by_cls = {c: [i for i in items if i["class"] == c] for c in CLASSES}
     by_rule = {}
@@ -1280,15 +1284,19 @@ def summary_lines(plan, after_apply=False):
     lines += ["", "by rule: " + ", ".join("%s=%d" % kv for kv in sorted(by_rule.items())), "",
               "to write: %d files, %.2f GiB; re-encode media time: %.1f h" % (
                   len(work), work_bytes / 2 ** 30, re_secs / 3600.0),
-              "settings: profile=%s output=%s deinterlace=%s ac3=%s quality warnings=%s hwaccel=%s" % (
+              "settings: profile=%s output=%s deinterlace=%s ac3=%s quality warnings=%s hwaccel=%s preset=%s crf=%s/%s/%s min_saving=%.2f" % (
                   s["profile"], s["output"], s["deinterlace"], s["ac3"], s["quality_warning_policy"],
-                  s.get("hwaccel", "off")),
+                  s.get("hwaccel", "off"), s["preset"], s["crf_h264_sd"], s["crf_h264"], s["crf_hevc"],
+                  s["min_saving"]),
               "quality thresholds (PROVISIONAL, audit A03): " + ", ".join(
                   "%s WARN<%s%s" % (k, (s.get("thresholds") or {}).get(k, {}).get("warn"),
                                      ("/floor %s" % (s.get("thresholds") or {}).get(k, {}).get("fail"))
                                      if (s.get("thresholds") or {}).get(k, {}).get("fail") is not None else "")
                   for k in ("ssim_mean", "psnr_mean", "psnr_p1")),
               "next: review report.html / review.csv, then run apply"]
+    if after_apply and terminal:
+        lines += ["outcomes: " + ", ".join("%s=%d" % kv for kv in sorted(terminal.items())) +
+                  " (final status per item is in the quality column above)"]
     return lines
 
 
@@ -1316,13 +1324,13 @@ def scan_time_cell(it):
     return "pending (measured at apply time)"
 
 
-def render_report_html(plan, quality_map=None):
+def render_report_html(plan, quality_map=None, terminal=None):
     """Full report.html text. quality_map {id: verdict + detail}; None = scan time.
 
     After apply (quality_map given) the summary block is titled "after apply" and no
     longer claims "nothing was changed"; the stale "(not part of this release)"
-    parenthetical is gone in both modes (apply exists).
-    """
+    parenthetical is gone in both modes (apply exists). terminal (C05-15) carries
+    the apply journal's {status: count} so the summary shows final outcomes."""
     after_apply = quality_map is not None
     e = html.escape
     cols = ["id", "src", "class", "rule", "reason", "target", "profile", "size", "duration",
@@ -1338,7 +1346,7 @@ def render_report_html(plan, quality_map=None):
                 (it["video"] or {}).get("duration") or "", "; ".join(it["planned_changes"]),
                 "; ".join(it["planned_losses"]), "; ".join(it["flags"]), q]
 
-    lines = summary_lines(plan, after_apply=after_apply)
+    lines = summary_lines(plan, after_apply=after_apply, terminal=terminal)
     items = plan["items"]
     parts = ["<!doctype html><meta charset='utf-8'><title>media-convert plan</title>",
              "<style>body{font:14px sans-serif}td,th{border:1px solid #bbb;padding:2px 6px}"
@@ -1392,6 +1400,10 @@ def write_reports(plan, out, quality_map=None):
 def main(argv=None):
     ml.fix_stdio()
     a = parse_args(sys.argv[1:] if argv is None else argv)
+    if a.sdr_copy:
+        # C05-16: --sdr-copy is planned, not implemented (SPEC): HDR sources
+        # keep HDR. Warn loudly instead of silently producing HDR output.
+        _stderr("WARNING: --sdr-copy is planned but not implemented yet: HDR sources keep HDR")
     try:
         plan = scan(a)
     except KeyboardInterrupt:
