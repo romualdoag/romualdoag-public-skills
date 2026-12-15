@@ -639,12 +639,18 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
 
 
 def evidence_label(unit):
+    # S34 (nsfwjs taxonomy): only NudeNet's own region suffixes map to a
+    # region verdict. A foreign taxonomy (Drawing/Hentai/Sexy/...) must never
+    # read as a covered-region finding; it falls through to second-opinion-only.
     tops = [r["top"] for r in unit["frames"] if r["top"]]
     if any(t.endswith("_EXPOSED") for t in tops):
         return "exposed region detected"
-    if tops:
+    if any(t.endswith("_COVERED") for t in tops):
         return "covered region detected"
     return "second opinion only" if unit["tier"] != "safe" else "-"
+
+
+_AGE_RE = re.compile(r"(?<![A-Za-z0-9_])age(?![A-Za-z0-9_])", re.IGNORECASE)
 
 
 TIE_BREAK_SCHEMA = 2
@@ -957,6 +963,15 @@ def compact_journal(path, settings, units):
 
 
 def write_outputs(out, units, skipped, excluded, settings, a, incremental=None):
+    # S41 (S05 ethics): the skill must never estimate age. Fail closed: even a
+    # future model/threshold change that mentions age in a verdict must stop the
+    # run instead of leaking it into the shareable outputs. Paths are user data
+    # and are not scanned, only the tool's own verdict text is.
+    for u in units:
+        for text in [u.get("reason") or ""] + list(u.get("notes") or []) + [evidence_label(u)]:
+            if _AGE_RE.search(text):
+                sys.exit("refusing to write shareable outputs mentioning age "
+                         "(ethics-limits.md never estimates age): %r" % text[:120])
     counts = defaultdict(int)
     for u in units:
         counts[u["tier"]] += 1
@@ -1044,12 +1059,17 @@ def write_outputs(out, units, skipped, excluded, settings, a, incremental=None):
         banner += '<p class="warn">WARNING: previews are NOT blurred (--no-blur).</p>'
     if settings["second_opinion"] is False:
         banner += '<p class="warn">No second opinion: nothing can be marked sensitive.</p>'
-    doc = ("<!doctype html><html><head><meta charset='utf-8'><title>media-sensitive report</title>"
+    doc = ("<!doctype html><html><head><meta charset='utf-8'>"
+           "<meta name=\"robots\" content=\"noindex,nofollow\">"
+           "<title>media-sensitive report</title>"
            "<style>body{font-family:sans-serif;margin:1.5em}.card{display:flex;gap:1em;margin:.6em 0;"
            "padding:.6em;border:1px solid #ccc;border-radius:6px}.card.sensitive{border-color:#b00}"
            ".card.review{border-color:#c80}img{max-width:256px;max-height:256px}.nothumb{width:128px;"
            "color:#777}.warn{color:#b00;font-weight:bold}code{word-break:break-all}</style></head><body>"
-           "<h1>media-sensitive report</h1><p>%d sensitive, %d review, %d safe, %d skipped, "
+           "<h1>media-sensitive report</h1>"
+           "<p class=\"warn\">Local-only file: it lists file paths. Do not share it; "
+           "share summary.txt instead (counts only).</p>"
+           "<p>%d sensitive, %d review, %d safe, %d skipped, "
            "%d excluded (%s: not analysed, no preview). "
            "Previews are blurred. Screening aid only: expect mistakes.</p>%s%s</body></html>" % (
                counts["sensitive"], counts["review"], counts["safe"], len(skipped), len(excluded),
@@ -1193,6 +1213,11 @@ def main(argv=None):
         if in_photoslibrary(r):
             sys.exit("refusing to scan inside a Photos library: %s (export the originals first)" % r)
     out = os.path.realpath(a.out)
+    # S38 (PhotoDNA contrast: local-only tool, no remote lookups/uploads):
+    # a remote-looking path would silently become a weird local folder.
+    for flag, value in (("--export-review", a.export_review), ("--state-file", a.state_file)):
+        if isinstance(value, str) and re.match(r"^[A-Za-z][A-Za-z0-9+.-]*://", value.strip()):
+            sys.exit("%s must be a local path (this tool never uses the network): %s" % (flag, value))
     for r in roots:
         if _inside(r, out):
             sys.exit("--out must be OUTSIDE the scanned folders (nothing is written there): %s" % out)
@@ -1386,7 +1411,15 @@ def main(argv=None):
     incremental = bool(a.incremental or a.since is not None or a.state_file is not None)
     incr_since_ns, incr_path = None, None
     if incremental:
-        incr_path = ml.resolve_state_path(out, a.state_file)
+        # S35 (Immich local-only): the state pointer is a write; it must never
+        # land inside the library it describes. realpath on both sides: on
+        # Windows TEMP paths carry 8.3 short names (RUNNER~1) that abspath keeps
+        # while realpath expands, so a lexical compare would miss the nesting.
+        incr_path = os.path.realpath(ml.resolve_state_path(out, a.state_file))
+        for r in roots:
+            if _inside(r, incr_path):
+                sys.exit("--state-file must be OUTSIDE the scanned folders (nothing is written there): %s"
+                         % incr_path)
         if a.since is not None:
             try:
                 incr_since_ns = ml.parse_since(a.since)

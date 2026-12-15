@@ -128,7 +128,7 @@ def latest_convert_records(plan_dir):
 
 
 QUALITY_COLS = ["encoder", "frames", "sampled_segments", "ssim_mean", "ssim_min", "ssim_p1", "psnr_y_mean", "psnr_y_min", "psnr_y_p1",
-                "vmaf", "vmaf_mean", "vmaf_hmean", "vmaf_min", "vmaf_p1", "remux_bit_exact", "error"]
+                "vmaf", "vmaf_mean", "vmaf_hmean", "vmaf_min", "vmaf_p1", "remux_bit_exact", "frames_file", "error"]
 
 
 def write_quality_csv(plan_dir):

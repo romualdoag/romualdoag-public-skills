@@ -2416,6 +2416,96 @@ def c05_report_apply():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def c05_rule8_tests():
+    """LOOPS-RULE8 #243: the C05 card's remaining 5 real loops (pins -> behaviour)."""
+    import apply as ap
+    import convio as io_
+    import scan as sc_
+
+    # C05-12: HDR mastering display + CLL carried on the H.264 path (ffmpeg x264 docs).
+    hdr = {"kind": "HDR10",
+           "mastering_display": {"red_x": "34000/50000", "red_y": "16000/50000",
+                                 "green_x": "13250/50000", "green_y": "34500/50000",
+                                 "blue_x": "7500/50000", "blue_y": "3000/50000",
+                                 "white_point_x": "15635/50000", "white_point_y": "16450/50000",
+                                 "max_luminance": "10000000/10000", "min_luminance": "1/10000"},
+           "content_light_level": {"max_content": 1000, "max_average": 400}}
+    h264_hdr = {"codec_type": "video", "codec_name": "h264", "profile": "High",
+                "pix_fmt": "yuv420p", "width": 1920, "height": 1080, "avg_frame_rate": "30/1",
+                "codec_tag_string": "avc1", "field_order": "progressive", "color_range": "tv",
+                "color_transfer": "smpte2084", "disposition": {}}
+    probe = {"streams": [h264_hdr], "format": {"duration": "10.0"}}
+    st = dict(cl.DEFAULT_SETTINGS)
+    cmd = ap.build_cmd("ffmpeg", "src.mp4", "tmp.mp4",
+                       {"class": "reencode", "profile": "compat", "video": {"hdr": hdr}}, st, probe)
+    flat = " ".join(cmd)
+    check("-x264-params" in cmd and "master-display=G(" in flat and "max-cll=1000,400" in flat,
+          "C05-12 HDR H.264 carries mastering display + CLL: %s" % flat[-160:])
+    sdr_cmd = ap.build_cmd("ffmpeg", "src.mp4", "tmp.mp4",
+                           {"class": "reencode", "profile": "compat", "video": {}}, st,
+                           {"streams": [dict(h264_hdr, color_transfer="bt709")],
+                            "format": {"duration": "10.0"}})
+    check("-x264-params" not in " ".join(sdr_cmd), "C05-12 SDR H.264 adds no -x264-params")
+    il_probe = {"streams": [dict(h264_hdr, field_order="tt")], "format": {"duration": "10.0"}}
+    il_flat = " ".join(ap.build_cmd("ffmpeg", "src.mp4", "tmp.mp4",
+                                    {"class": "reencode", "profile": "compat", "video": {"hdr": hdr}},
+                                    st, il_probe))
+    check(il_flat.count("-x264-params") == 1 and "tff=1" in il_flat and "master-display=G(" in il_flat,
+          "C05-12 interlaced HDR merges tff with mastering in one -x264-params: %s" % il_flat[-160:])
+
+    # C05-13: quality.csv links the per-frame metrics file (ab-av1 transparency).
+    tmp = tempfile.mkdtemp(prefix="mc-c05-rule8-")
+    try:
+        rec = {"op": "convert", "id": "a1", "src": "clip.mp4", "class": "reencode",
+               "status": "done", "target": "clip.mp4", "verdicts": {"quality": "ok"},
+               "metrics": {"ssim_mean": 0.99, "frames_file": "metrics/a1.frames.csv.gz"},
+               "warnings": [], "failures": []}
+        with open(os.path.join(tmp, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        io_.write_quality_csv(tmp)
+        body = open(os.path.join(tmp, "quality.csv"), encoding="utf-8").read()
+        check("frames_file" in body.splitlines()[0].split(",")
+              and "metrics/a1.frames.csv.gz" in body,
+              "C05-13 quality.csv carries the per-frame metrics file: %s" % body.splitlines()[0])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    # C05-14: the summary settings line names the RF contract (HandBrake presets).
+    plan = {"items": [{"id": "a1", "src": "c.mp4", "class": "keep", "rule": "K1",
+                       "reason": "already standard", "target": None, "profile": None,
+                       "size": 10, "video": {"duration": 5.0},
+                       "planned_changes": [], "planned_losses": [], "flags": []}],
+            "settings": dict(cl.DEFAULT_SETTINGS)}
+    settings_line = [ln for ln in sc_.summary_lines(plan) if ln.startswith("settings:")]
+    check(len(settings_line) == 1 and "preset=slow" in settings_line[0]
+          and "crf=17/18/20" in settings_line[0] and "min_saving=0.10" in settings_line[0],
+          "C05-14 summary settings line names preset + CRF + min_saving: %s" % (settings_line,))
+
+    # C05-15: after-apply summary shows final outcomes (Unmanic per-file flow).
+    with_term = sc_.summary_lines(plan, after_apply=True, terminal={"done": 2, "rejected": 1})
+    check(any(ln.startswith("outcomes:") and "done=2" in ln and "rejected=1" in ln for ln in with_term),
+          "C05-15 after-apply summary lists terminal outcomes: %s"
+          % [ln for ln in with_term if ln.startswith("outcomes:")])
+    without_term = sc_.summary_lines(plan, after_apply=True)
+    check(not any(ln.startswith("outcomes:") for ln in without_term),
+          "C05-15 summary without terminal counts keeps the old text")
+    html_text, _ = sc_.render_report_html(plan, {"a1": "OK SSIM 1.0000"}, {"done": 1})
+    check("outcomes: done=1" in html_text, "C05-15 re-rendered report.html carries the outcomes line")
+
+    # C05-16: --sdr-copy warns instead of silently keeping HDR (Tdarr explicit options).
+    tmp2 = tempfile.mkdtemp(prefix="mc-c05-sdr-")
+    try:
+        lib = os.path.join(tmp2, "lib")
+        os.makedirs(lib)
+        p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"),
+                            lib, "--out", os.path.join(tmp2, "plan"), "--sdr-copy"],
+                           capture_output=True, text=True)
+        check(p.returncode == 0 and "--sdr-copy is planned but not implemented yet" in p.stderr,
+              "C05-16 --sdr-copy warns loudly (rc=%d): %s" % (p.returncode, p.stderr[-200:]))
+    finally:
+        shutil.rmtree(tmp2, ignore_errors=True)
+
+
 def g2_excludes():
     """G2: scan skips _sensivel/, _duplicados/, media-convert-backup/ by default
     (case-insensitive, at any depth); --include-excluded opts back in. Synthetic only."""
@@ -3843,6 +3933,7 @@ if __name__ == "__main__":
         c05_report_scan()
         c05_refused_failed()
         c05_report_apply()
+        c05_rule8_tests()
         g5_exclude_list()
         guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
                                capture_output=True, text=True)

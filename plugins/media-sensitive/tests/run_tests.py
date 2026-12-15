@@ -2306,6 +2306,7 @@ def run(work):
     review_app_tests(work)
     s_label2_tests(work)
     review_ui_smoke_tests(work)
+    s05_rule8_tests(work)
     s_tie_141_tests()
     s_tie2_177_tests()
     s04_46_tests()
@@ -4352,6 +4353,138 @@ def review_app_tests(work):
 
 
 # ---- S-LABEL2: apply --only accepts labels.csv (#178) ------------------------------------
+def s05_rule8_tests(work):
+    """LOOPS-RULE8 #243: the S05 card's ideas-only rows become real loops."""
+    import scan as scmod
+
+    # S34: a foreign taxonomy (nsfwjs Drawing/Hentai/Sexy/...) is never a region finding.
+    u = lambda tops, tier="review": {"tier": tier, "frames": [{"top": t} for t in tops]}
+    check("S34 foreign taxonomy is not a covered finding",
+          scmod.evidence_label(u(["Hentai", "Drawing"])) == "second opinion only")
+    check("S34 foreign taxonomy on a safe unit stays dash",
+          scmod.evidence_label(u(["Sexy"], "safe")) == "-")
+    check("S34 NudeNet suffixes still map",
+          scmod.evidence_label(u(["FEMALE_BREAST_COVERED"])) == "covered region detected"
+          and scmod.evidence_label(u(["BUTTOCKS_EXPOSED"])) == "exposed region detected")
+
+    # S36: report.html is local-only (noindex + do-not-share banner).
+    lib = os.path.join(work, "rule8lib")
+    os.makedirs(lib, exist_ok=True)
+    mock = write_json(os.path.join(work, "rule8mock.json"), {"files": {}})
+    out36 = os.path.join(work, "rule8out")
+    r = scan([lib], out36, mock, ["--min-age", "0"])
+    html = open(os.path.join(out36, "report.html"), encoding="utf-8").read()
+    check("S36 report.html carries noindex + do-not-share banner",
+          r.returncode == 0 and 'name="robots" content="noindex,nofollow"' in html
+          and "Do not share it" in html, r.stderr[-300:])
+
+    # S35: the state pointer must never be written inside the scanned library.
+    r = scan([lib], os.path.join(work, "rule8out35"), mock,
+             ["--min-age", "0", "--state-file", os.path.join(lib, "scan-state.json")])
+    check("S35 --state-file inside the library is refused",
+          r.returncode != 0 and "--state-file must be OUTSIDE" in (r.stderr + r.stdout),
+          "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+    check("S35 refused run writes nothing inside the library",
+          os.listdir(lib) == [], str(os.listdir(lib)))
+    # S35 canonicalization: the library seen through a symlink (like a Windows
+    # 8.3 TEMP path) must still count as inside (realpath on both sides).
+    link = os.path.join(work, "rule8link")
+    try:
+        os.symlink(lib, link, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        print("skip S35 symlink canonicalization (no symlinks here): %r" % (exc,))
+    else:
+        r = scan([link], os.path.join(work, "rule8out35b"), mock,
+                 ["--min-age", "0", "--state-file", os.path.join(link, "scan-state.json")])
+        check("S35 --state-file via a symlinked library path is refused",
+              r.returncode != 0 and "--state-file must be OUTSIDE" in (r.stderr + r.stdout),
+              "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+        check("S35 symlinked refusal writes nothing (no short-name escape)",
+              os.listdir(lib) == [], str(os.listdir(lib)))
+
+    # S38: remote-looking export/state paths are refused (local-only tool).
+    r = scan([lib], os.path.join(work, "rule8out38"), mock,
+             ["--min-age", "0", "--export-review", "https://example.com/queue",
+              "--tie-break-provider", "probe"])
+    check("S38 --export-review with a URL is refused",
+          r.returncode != 0 and "must be a local path" in (r.stderr + r.stdout),
+          "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+    r = scan([lib], os.path.join(work, "rule8out38b"), mock,
+             ["--min-age", "0", "--state-file", "s3://bucket/state.json"])
+    check("S38 --state-file with a URL is refused",
+          r.returncode != 0 and "must be a local path" in (r.stderr + r.stdout),
+          "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+
+    # S40: a failed decode leaves no partial PNG behind.
+    real_run = fr.run
+
+    class _R:
+        returncode = 1
+
+    def fake_run(cmd, timeout=300):
+        with open(cmd[-1], "wb") as fh:
+            fh.write(b"partial")
+        return _R()
+
+    fr.run = fake_run
+    d40 = tempfile.mkdtemp(prefix="ms-s40-")
+    try:
+        ok_grid = fr.extract_image(os.path.join(d40, "x.heic"), os.path.join(d40, "x.png"))
+        ok_plain = fr.extract_image(os.path.join(d40, "y.jpg"), os.path.join(d40, "y.png"))
+        check("S40 failed GRID + plain decodes leave no partial files",
+              ok_grid is False and ok_plain is False and os.listdir(d40) == [], str(os.listdir(d40)))
+    finally:
+        fr.run = real_run
+        shutil.rmtree(d40, ignore_errors=True)
+
+    # S41: shareable writers refuse age verdicts fail-closed.
+    unit = {"tier": "review", "reason": "estimated age 25", "notes": [],
+            "frames": [], "files": [{"path": "a.jpg"}], "n_frames": 0, "n_hit_frames": 0,
+            "max_det_core": 0.0, "max_second": None, "first_hit_t": None, "thumb": None}
+    settings = {"exclude_list": None, "exclude_list_unmatched": 0,
+                "second_opinion": True, "blur": True}
+    out41 = os.path.join(work, "rule8out41")
+    os.makedirs(out41, exist_ok=True)
+    try:
+        scmod.write_outputs(out41, [unit], [], [], settings, None)
+        check("S41 shareable writers refuse age verdicts", False, "no SystemExit raised")
+    except SystemExit as exc:
+        check("S41 shareable writers refuse age verdicts", "age" in str(exc).lower(), str(exc)[:200])
+
+    # S37: the labelling page says it shows originals (Apple on-device-screening stance).
+    import importlib.util as _ilu
+    import threading as _th
+    import urllib.request as _url
+    spec = _ilu.spec_from_file_location("ms_review_app_rule8", os.path.join(SCRIPTS, "review_app.py"))
+    ra = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(ra)
+    root37 = os.path.join(work, "rule8media")
+    os.makedirs(root37, exist_ok=True)
+    with open(os.path.join(root37, "a.jpg"), "wb") as fh:
+        fh.write(b"fake")
+    rev37 = os.path.join(work, "rule8review.csv")
+    with open(rev37, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["tier", "path", "kind", "frames", "hit_frames", "max_detector",
+                    "max_second_opinion", "first_hit_s", "evidence", "reason", "notes"])
+        w.writerow(["review", os.path.join(root37, "a.jpg"), "image", 1, 1,
+                    "0.9", "0.9", "", "exposed region detected", "mock", ""])
+    lab37 = os.path.join(work, "rule8labels.csv")
+    with open(lab37, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(ra.LABELS_HEADER)
+    state = ra.ReviewState(ra.load_review(rev37), lab37, set())
+    server = ra.serve(state, 0, token="rule8-token")
+    thread = _th.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with _url.urlopen("http://127.0.0.1:%d/" % server.server_address[1]) as resp:
+            page = resp.read().decode("utf-8")
+        check("S37 labelling page warns it shows originals", "originais" in page, page[:200])
+    finally:
+        server.shutdown()
+
+
 def s_label2_tests(work):
     """S-LABEL2 (#178): select_units accepts labels.csv directly (label==sensitive is
     decision==sensitive); review.csv with/without a decision column keeps its behaviour.
