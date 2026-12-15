@@ -57,19 +57,20 @@ se sobrescrevem.
 
 ### Onde cada cliente procura
 
-Verificado em 2026-12-09: cada linha abaixo foi conferida na documentação oficial
+Verificado em 2026-12-09, exceto Cursor e VS Code Copilot (a conferir na
+documentação do cliente): as demais linhas foram conferidas na documentação oficial
 (links na coluna "Fonte") e com `install.sh` (dry-run + instalação real em pasta
 temporária, com `HOME` apontando para uma pasta temporária). Nada disso foi
 instalado na sua pasta real.
 
 | Cliente | `--agent` | Pasta do usuário (instalador) | Fonte oficial | Comando de verificação | Resultado |
 |---|---|---|---|---|---|
-| Claude Code | `claude` | `~/.claude/skills/` | [code.claude.com/docs/en/skills](https://code.claude.com/docs/en/skills) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent claude && find $T -name SKILL.md` | verificado: 4 SKILL.md |
-| OpenAI Codex | `codex` | `~/.agents/skills/` | [learn.chatgpt.com/docs/build-skills](https://learn.chatgpt.com/docs/build-skills) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent codex && find $T -name SKILL.md` | verificado: 4 SKILL.md |
-| opencode | `opencode` | `~/.config/opencode/skills/` | [opencode.ai/docs/skills](https://opencode.ai/docs/skills) | `T=$(mktemp -d) && env -u XDG_CONFIG_HOME HOME=$T ./install.sh --agent opencode && find $T -name SKILL.md` | verificado: 4 SKILL.md |
-| Hermes Agent | `hermes` | `~/.hermes/skills/` | [hermesagent.com/docs/user-guide/features/skills](https://hermesagent.com/docs/user-guide/features/skills) | `T=$(mktemp -d) && env -u HERMES_HOME HOME=$T ./install.sh --agent hermes && find $T -name SKILL.md` | verificado: 4 SKILL.md; `$HERMES_HOME` unverified |
-| Gemini CLI (cópia verificada; carga pelo cliente unverified até X02) | `gemini` | `~/.gemini/skills/` | [geminicli.com/docs/cli/skills](https://geminicli.com/docs/cli/skills/) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent gemini && find $T -name SKILL.md` | verificado: 4 SKILL.md |
-| Alias `.agents` (Codex, opencode, outros) | `agents` | `~/.agents/skills/` | [Codex](https://learn.chatgpt.com/docs/build-skills) e [opencode](https://opencode.ai/docs/skills) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent agents && find $T -name SKILL.md` | verificado: 4 SKILL.md |
+| Claude Code | `claude` | `~/.claude/skills/` | [code.claude.com/docs/en/skills](https://code.claude.com/docs/en/skills) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent claude && find $T -name SKILL.md` | verificado: 6 SKILL.md |
+| OpenAI Codex | `codex` | `~/.agents/skills/` | [learn.chatgpt.com/docs/build-skills](https://learn.chatgpt.com/docs/build-skills) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent codex && find $T -name SKILL.md` | verificado: 6 SKILL.md |
+| opencode | `opencode` | `~/.config/opencode/skills/` | [opencode.ai/docs/skills](https://opencode.ai/docs/skills) | `T=$(mktemp -d) && env -u XDG_CONFIG_HOME HOME=$T ./install.sh --agent opencode && find $T -name SKILL.md` | verificado: 6 SKILL.md |
+| Hermes Agent | `hermes` | `~/.hermes/skills/` | [hermesagent.com/docs/user-guide/features/skills](https://hermesagent.com/docs/user-guide/features/skills) | `T=$(mktemp -d) && env -u HERMES_HOME HOME=$T ./install.sh --agent hermes && find $T -name SKILL.md` | verificado: 6 SKILL.md; `$HERMES_HOME` unverified |
+| Gemini CLI (cópia verificada; carga pelo cliente unverified até X02) | `gemini` | `~/.gemini/skills/` | [geminicli.com/docs/cli/skills](https://geminicli.com/docs/cli/skills/) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent gemini && find $T -name SKILL.md` | verificado: 6 SKILL.md |
+| Alias `.agents` (Codex, opencode, outros) | `agents` | `~/.agents/skills/` | [Codex](https://learn.chatgpt.com/docs/build-skills) e [opencode](https://opencode.ai/docs/skills) | `T=$(mktemp -d) && HOME=$T ./install.sh --agent agents && find $T -name SKILL.md` | verificado: 6 SKILL.md |
 | Muse | `--dir PATH` | desconhecido | nenhuma fonte oficial encontrada | - | unverified - ask user |
 | Cursor | `--dir PATH` | `~/.cursor/skills/` (projeto: `.cursor/skills/`) | a conferir na documentação do cliente | `./install.sh --dir ~/.cursor/skills --dry-run` | só `--dir`; carga pelo cliente não testada |
 | VS Code Copilot | `--dir PATH` | `~/.copilot/skills/` (projeto: `.github/skills/`) | a conferir na documentação do cliente | `./install.sh --dir ~/.copilot/skills --dry-run` | só `--dir`; carga pelo cliente não testada |

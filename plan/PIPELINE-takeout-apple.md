@@ -6,7 +6,8 @@ Order (per `media-convert` SKILL + `media-organize` §1): `repair -> dedup -> or
 
 ## 0. Sources (read-only, no tool writes inside)
 - Takeout: extract ALL zip parts into ONE folder first (a photo's `.json` is often in another part). Keep `.supplemental-metadata` jsons. Scan warns on missing jsons. `photoTakenTime.timestamp` UTC -> local via `--tz`.
-- Apple: never work inside `*.photoslibrary` (all skills refuse except repair `replace_original.py` - X01 to close). Export: Photos *File > Export > Export Unmodified Original* + *Export IPTC as XMP*, or `osxphotos export` (O04 guide, missing). XMP sidecar wins (user-adjusted date).
+- Apple: never work inside `*.photoslibrary` (all skills refuse except repair `replace_original.py` - X01 to close). Export: Photos *File > Export > Export Unmodified Original* + *Export IPTC as XMP*, or `osxphotos export` (O04 guide, closed #55: step-by-step in
+`plugins/media-organize/skills/media-organize/references/apple-photos.md`). XMP sidecar wins (user-adjusted date).
 - Copy both dumps to a working area; keep originals untouched. Reference folders (`--reference`) hold known-good originals dedup never touches.
 
 ## 1. Repair (diagnose only)
@@ -43,4 +44,4 @@ Order (per `media-convert` SKILL + `media-organize` §1): `repair -> dedup -> or
 - R01 per skill: tests + `validate` + `privacy_grep.sh` + DEVLOG + marketplace/README + gatekeeper APPROVE + `security-audit` (memory requirement before public release).
 
 ## Missing to make this pipeline real (now GitHub issues)
-O04 osxphotos guide; O02 Takeout real/locales DoD; O01 plan.json search; D08 re-run post-fix; C06 parity follow-ups; S07 dense+drift; X03 shared cache + whole-group skip; P-split Ax-synth/Ax-real.
+O02 Takeout real/locales DoD; O01 plan.json search; D08 re-run post-fix; C06 parity follow-ups; S07 dense+drift; X03 shared cache + whole-group skip; P-split Ax-synth/Ax-real.

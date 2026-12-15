@@ -1,5 +1,5 @@
 {
-  "_note": "Pinned model list. Weights are never bundled in this repo: fetch_models.py downloads them into the user cache and refuses any file whose SHA-256 differs. sha256=null means no published hash: the downloader refuses it unless --allow-unpinned. URLs on 'resolve/main' are moving refs - the SHA-256 is the real integrity check. Hashes come from plan/research/S01-sensitive-models.md (verified there).",
+  "_note": "Pinned model list. Weights are never bundled in this repo: fetch_models.py downloads them into the user cache and refuses any file whose SHA-256 differs. sha256=null means no published hash: the downloader refuses it unless --allow-unpinned. URLs on 'resolve/main' are moving refs - the SHA-256 is the real integrity check. Pinning the URLs to a commit revision, and pinning 640m from two independent mirrors, are still open (S01-sensitive-models.md sections 7/9 follow-ups; S04 #46 closed without covering them). Hashes come from plan/research/S01-sensitive-models.md (verified there).",
   "models": [
     {
       "name": "nudenet-320n",
@@ -40,7 +40,7 @@
       "sha256": "dce8f5af8509fee39c453b78a66076ead5c97321ddcee0ddfa16f67dc8286384",
       "size": 344569044,
       "licence": "Apache-2.0",
-      "disclosure": "AdamCodd ViT-base NSFW classifier in fp32 (same upstream repo as the pinned int8). Used ONLY as the drift reference for scripts/quant_drift.py (S07); the scan never loads it. Pin measured 2026-12-10 from a single download: unlike the int8 pin it has no second independent source yet, so S04 should re-verify before trusting it beyond drift measurement.",
+      "disclosure": "AdamCodd ViT-base NSFW classifier in fp32 (same upstream repo as the pinned int8). Used ONLY as the drift reference for scripts/quant_drift.py (S07); the scan never loads it. Pin measured 2026-12-10 from a single download: unlike the int8 pin it has no second independent source yet, so re-verify from a second source before trusting it beyond drift measurement (still open; S04 #46 closed without covering it).",
       "preprocess": {"size": 384, "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5], "nsfw_index": 1},
       "source": "Hugging Face AdamCodd/vit-base-nsfw-detector, onnx/model.onnx"
     },
@@ -80,7 +80,7 @@
       "sha256": null,
       "size": null,
       "licence": "AGPL-3.0 (same caveats as 320n)",
-      "disclosure": "No verified hash and no anonymous official URL: not downloadable until S04 pins it from two independent mirrors.",
+      "disclosure": "No verified hash and no anonymous official URL: not downloadable until a follow-up pins it from two independent mirrors (still open; S04 #46 closed without covering it). No scan profile consumes it yet.",
       "source": "NudeNet v3.4-weights"
     }
   ]

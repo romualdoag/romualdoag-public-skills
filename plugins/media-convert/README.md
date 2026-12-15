@@ -69,7 +69,9 @@ sem `libvmaf` fica registrado como `skipped (no libvmaf)`). Remux confere hash d
 (bit-exato). Abaixo do limiar, o item **é aplicado com aviso** (lista no resumo do apply, em
 `quality.csv` e no journal); abaixo do piso severo, mesma coisa enquanto `quality_warning_policy`
 for `warn`. O que nunca passa em silêncio: paridade de metadados, decodificação, duração/quadros/
-timestamps, ordem de campos, HDR, `moov` antes de `mdat`.
+timestamps, ordem de campos, HDR, `moov` antes de `mdat`. Itens recusados, rejeitados ou falhados
+antes da medição aparecem no `report.html` como `REJECTED`/`REFUSED`/`FAILED: <motivo>`
+(nunca como medidos); o que o apply não processou aparece como `n/a (classe X)` ou `not run`.
 
 Os limiares (SSIM/PSNR/VMAF, WARN e pisos) são **provisórios** — a auditoria A03 calibra com arquivos
 reais — e vivem nas configurações do plano (`thresholds`, mesma fonte do relatório); a referência é

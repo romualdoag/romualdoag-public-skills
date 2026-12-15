@@ -208,3 +208,13 @@ reference folders and `*.photoslibrary` never touched; no network, no hooks, no 
   the backstop).
 - Faint-text template documents are a pinned `KNOWN_RISK` in the test suite: the
   tolerance is deliberately not lowered, because it would split true duplicates.
+- A burst neighbour of a near-featureless picture (a 1.5 % shift on a smooth
+  gradient reads 0.00, and one unseeded random gradient once reached bias 2.93)
+  sits at the HEIC noise floor and can pass as `same`; real camera bursts are
+  still caught by the burst guard, which needs EXIF Make + capture date on both
+  files (screenshots and documents always reach the veto).
+- The audio backstop is thin on one real clip: a muted second on an already
+  quiet passage is separated by the 2-s window NCC alone (0.880 vs the 0.85 bar,
+  x1.03); a second soundtrack mixed 12 dB under the original passes on
+  synthetic speech (safe direction kept: real clips reject 8/8). Full numbers in
+  [references/thresholds.md](references/thresholds.md).

@@ -47,8 +47,9 @@ ran everything):
 | #49120339377 (consolidate docs audit) | full (old workflow) | 41m01s |
 | avg before | | **≈38.5 min** |
 
-After (this PR, #170):
+After (#170 live; PR events, wall clock):
 
 | Run | Scope | Wall |
 |---|---|---|
-| TBD | | |
+| #49552330664 (CTRL-C-POOLS PR) | lean: 3 plugins (ubuntu) + windows-native | ~7 min |
+| #49534635922 (PLACEHOLDER-SIDE PR) | full PR scope (all plugins x OS) | ~30 min |
