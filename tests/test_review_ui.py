@@ -22,6 +22,15 @@ Called from tests/check_repo.py via run_all() -> [failure messages].
 
 Fail-before: every check here FAILS on the pre-#204 tree (no shared/review_ui.py
 to import, no synced copies, no labels protocol outside media-sensitive).
+Security (#229) fail-before: the sec_* checks below FAIL on the pre-#229 tree
+(no token/Host/content-type gates, --export overwrites, no truncated-tail
+repair) because they probe behaviour, not attribute names:
+
+- pre-#229 vote() accepts a plain POST with no X-Review-Token and a
+  text/plain body (real unsolicited row lands in labels.csv);
+- pre-#229 _page() has no token to echo, do_GET() answers any Host, and
+  export_consumable() refuses no existing destination (all observed, none
+  AttributeError/TypeError).
 """
 import csv
 import importlib.util
@@ -75,10 +84,12 @@ def _get(base, path):
         return exc.code, exc.read()
 
 
-def _post(base, path, obj):
+def _post(base, path, obj, token=None, ctype="application/json"):
+    headers = {"Content-Type": ctype}
+    if token is not None:
+        headers["X-Review-Token"] = token
     req = urllib.request.Request(base + path, data=json.dumps(obj).encode("utf-8"),
-                                 headers={"Content-Type": "application/json"},
-                                 method="POST")
+                                 headers=headers, method="POST")
     try:
         with urllib.request.urlopen(req) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
@@ -86,8 +97,27 @@ def _post(base, path, obj):
         return exc.code, exc.read().decode("utf-8")
 
 
-def _serve(state, ru):
-    server = ru.ReviewServer(0, state)
+def _post_raw(base, path, body_bytes, headers):
+    req = urllib.request.Request(base + path, data=body_bytes,
+                                 headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def _get_host(base, path, host):
+    req = urllib.request.Request(base + path, headers={"Host": host})
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, r.read()
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read()
+
+
+def _serve(state, ru, token="t"):
+    server = ru.ReviewServer(0, state, token=token)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     return server, thread, "http://127.0.0.1:%d" % server.server_address[1]
@@ -192,20 +222,23 @@ def run_all():
             check("review_ui: /media refuses out-of-list indexes", code == 404, str(code))
             code, _ = _get(base, "/media?i=abc")
             check("review_ui: /media refuses non-numeric indexes", code == 400, str(code))
-            code, resp = _post(base, "/api/vote", {"index": idx_a, "label": "sensitive"})
+            code, resp = _post(base, "/api/vote", {"index": idx_a, "label": "sensitive"},
+                             token=server.token)
             with open(sens_labels, newline="", encoding="utf-8") as fh:
                 saved = list(csv.DictReader(fh))
             check("review_ui: sensitive vote appends in S04 format",
                   code == 200 and len(saved) == 2
                   and saved[-1]["label"] == "sensitive"
                   and saved[-1]["max_detector"] == "0.00", str(saved[-1] if saved else None))
-            code, resp = _post(base, "/api/vote", {"index": idx_a, "label": "maybe"})
+            code, resp = _post(base, "/api/vote", {"index": idx_a, "label": "maybe"},
+                             token=server.token)
             check("review_ui: bad label is refused", code == 422, str((code, resp)))
             code, batch = _post(base, "/api/vote_group",
-                                {"group": "both-mid", "label": "not_sensitive"})
+                                {"group": "both-mid", "label": "not_sensitive"},
+                                token=server.token)
             check("review_ui: batch vote resolves the group",
                   code == 200 and batch.get("applied") == 1, str(batch))
-            code, _ = _post(base, "/api/stop", {})
+            code, _ = _post(base, "/api/stop", {}, token=server.token)
             thread.join(timeout=10)
             check("review_ui: Parar stops the server", code == 200 and not thread.is_alive(),
                   str((code, thread.is_alive())))
@@ -253,9 +286,11 @@ def run_all():
         server, thread, base = _serve(ostate, ru)
         try:
             idx = oqueue[0]["index"]
-            code, _ = _post(base, "/api/vote", {"index": idx, "label": "approve"})
+            code, _ = _post(base, "/api/vote", {"index": idx, "label": "approve"},
+                           token=server.token)
             idx2 = [q["index"] for q in ostate.remaining() if q["name"] == "p2.jpg"][0]
-            code2, _ = _post(base, "/api/vote", {"index": idx2, "label": "approve"})
+            code2, _ = _post(base, "/api/vote", {"index": idx2, "label": "approve"},
+                            token=server.token)
             check("review_ui: organize votes land in labels.csv",
                   code == 200 and code2 == 200, str((code, code2)))
         finally:
@@ -291,7 +326,8 @@ def run_all():
               groups.get("V1") == 1 and groups.get("V2") == 1, str(groups))
         server, thread, base = _serve(cstate, ru)
         try:
-            code, batch = _post(base, "/api/vote_group", {"group": "V2", "label": "approve"})
+            code, batch = _post(base, "/api/vote_group", {"group": "V2", "label": "approve"},
+                              token=server.token)
             check("review_ui: convert batch vote approves the rule group",
                   code == 200 and batch.get("applied") == 1, str(batch))
         finally:
@@ -330,7 +366,8 @@ def run_all():
         server, thread, base = _serve(dstate, ru)
         try:
             idxq = next(q["index"] for q in dstate.remaining() if q["name"] == "q.jpg")
-            code, _ = _post(base, "/api/vote", {"index": idxq, "label": "reject"})
+            code, _ = _post(base, "/api/vote", {"index": idxq, "label": "reject"},
+                           token=server.token)
             check("review_ui: dedup reject vote lands", code == 200, str(code))
         finally:
             server.shutdown()
@@ -343,6 +380,138 @@ def run_all():
         check("review_ui: dedup export lists rejected quarantine paths",
               n == 1 and keep_rows[0]["path"] == os.path.join(droot, "q.jpg"),
               str(keep_rows))
+
+        # ---- REVIEW-UI-SEC (#229): Host/Origin, POST, export, truncated tail ----
+        sec_root = os.path.join(work, "sec")
+        os.makedirs(sec_root)
+        _media(sec_root, {"s1.jpg": b"s1", "s2.jpg": b"s2"})
+        sec_csv = os.path.join(work, "sec_review.csv")
+        _write_csv(sec_csv, ORG_HEADER,
+                   [[os.path.join(sec_root, "s1.jpg"), "suspicious", "2021:01:02",
+                     "exif", "", "", "2021", ""],
+                    [os.path.join(sec_root, "s2.jpg"), "undated", "", "none",
+                     "", "", "", ""]])
+        sec_labels = os.path.join(work, "sec_labels.csv")
+        _sec_prof, sec_items = ru.load_review(sec_csv)
+        sec_state = ru.ReviewState(sec_items, sec_labels, _sec_prof,
+                                  ru.load_labels(sec_labels))
+        server, thread, base = _serve(sec_state, ru, token="sec-token")
+        try:
+            evil = "evil.example:%d" % server.server_address[1]
+            code, _ = _get_host(base, "/", evil)
+            check("review_ui: sec rejects a rebinding Host on /", code == 403, str(code))
+            code, _ = _get_host(base, "/api/queue", evil)
+            check("review_ui: sec rejects a rebinding Host on /api/queue",
+                  code == 403, str(code))
+            idx0 = sec_state.remaining()[0]["index"]
+            code, body = _get_host(base, "/media?i=%d" % idx0, evil)
+            check("review_ui: sec rejects a rebinding Host on /media",
+                  code == 403, str(code))
+            code, media = _get(base, "/media?i=%d" % idx0)
+            check("review_ui: sec loopback Host still reads /media",
+                  code == 200 and media == b"s1", str(code))
+            before = (len(open(sec_labels, "rb").read().splitlines())
+                      if os.path.isfile(sec_labels) else 0)
+            # foreign simple-request form post: no token, text/plain body
+            code, _ = _post_raw(
+                base, "/api/vote",
+                ("index=%d&label=approve" % idx0).encode("utf-8"),
+                {"Content-Type": "text/plain"})
+            check("review_ui: sec refuses cross-origin text/plain POST",
+                  code == 403, str(code))
+            after = (len(open(sec_labels, "rb").read().splitlines())
+                     if os.path.isfile(sec_labels) else 0)
+            check("review_ui: sec refused POST writes nothing",
+                  after == before, "%r -> %r" % (before, after))
+            # JSON body but no token (attacker cannot read the served page)
+            code, _ = _post(base, "/api/vote",
+                           {"index": idx0, "label": "approve"})
+            check("review_ui: sec refuses a token-less JSON POST", code == 403, str(code))
+            # wrong token, then the real token
+            code, _ = _post(base, "/api/vote",
+                           {"index": idx0, "label": "approve"}, token="wrong")
+            check("review_ui: sec refuses a wrong token", code == 403, str(code))
+            code, _ = _post(base, "/api/vote",
+                           {"index": idx0, "label": "approve"}, token="sec-token")
+            check("review_ui: sec accepts the page token", code == 200, str(code))
+            code, _ = _post(base, "/api/vote_group",
+                           {"group": sec_state.remaining()[0]["group"]
+                            if sec_state.remaining() else "x",
+                            "label": "approve"})
+            check("review_ui: sec refuses a token-less batch POST", code == 403, str(code))
+            code, _ = _post(base, "/api/stop", {})
+            check("review_ui: sec refuses a token-less stop", code == 403, str(code))
+            token_ok = server.token == "sec-token"
+            check("review_ui: sec page echoes the per-run token",
+                  token_ok and b"sec-token" in _get(base, "/")[1], token_ok)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=10)
+
+        # ---- REVIEW-UI-SEC (#229): --export never overwrites ------------------
+        sec_exp = os.path.join(work, "sec_overrides.csv")
+        with open(sec_exp, "w", encoding="utf-8") as fh:
+            fh.write("path,approved_datetime\nvictim,2000:01:01\n")
+        try:
+            ru.export_consumable("organize", org_csv, org_labels, sec_exp)
+            check("review_ui: sec export refuses an existing destination", False)
+        except ValueError as exc:
+            check("review_ui: sec export refuses an existing destination",
+                  "exists" in str(exc), str(exc))
+        check("review_ui: sec refused export leaves the file untouched",
+              open(sec_exp, encoding="utf-8").read() == "path,approved_datetime\nvictim,2000:01:01\n")
+        n, _ = ru.export_consumable("organize", org_csv, org_labels, sec_exp,
+                                    force=True)
+        check("review_ui: sec --force exports after a .bak backup",
+              n == 1 and os.path.isfile(sec_exp + ".bak")
+              and "victim" in open(sec_exp + ".bak", encoding="utf-8").read()
+              and "victim" not in open(sec_exp, encoding="utf-8").read(),
+              str(n))
+        r = subprocess.run([sys.executable, "-I",
+                            os.path.join(ROOT, "shared", "review_ui.py"),
+                            org_csv, "--out", org_labels, "--export", sec_exp],
+                           capture_output=True, text=True, timeout=60)
+        check("review_ui: sec --export CLI refuses an existing destination",
+              r.returncode == 2, str((r.returncode, r.stderr[-200:])))
+        r = subprocess.run([sys.executable, "-I",
+                            os.path.join(ROOT, "shared", "review_ui.py"),
+                            org_csv, "--out", org_labels, "--export", sec_exp,
+                            "--force"],
+                           capture_output=True, text=True, timeout=60)
+        check("review_ui: sec --export CLI --force succeeds",
+              r.returncode == 0, str((r.returncode, r.stderr[-200:])))
+
+        # ---- REVIEW-UI-SEC (#229): truncated tail repaired before append -----
+        tail_state = ru.ReviewState(list(sec_items), os.path.join(work, "tail.csv"),
+                                   _sec_prof, {})
+        ru.ensure_labels_file(tail_state.labels_path,
+                              ru.PROFILE_LABELS[_sec_prof].HEADER)
+        hdr = ru.PROFILE_LABELS[_sec_prof].HEADER
+        good = ",".join([sec_items[0]["path"], "approve", "2021:01:02",
+                         "exif", "", ""])
+        with open(tail_state.labels_path, "a", newline="", encoding="utf-8") as fh:
+            fh.write(good + "\n")
+        with open(tail_state.labels_path, "ab") as fh:
+            fh.write(b"x,approve")  # torn row: kill before newline
+        check("review_ui: sec truncated tail (no newline) is repaired",
+              ru.repair_truncated_tail(tail_state.labels_path, len(hdr)) is True)
+        tail_state.vote(1, "approve")
+        with open(tail_state.labels_path, newline="", encoding="utf-8") as fh:
+            tail_rows = list(csv.DictReader(fh))
+        check("review_ui: sec vote after repair lands clean (no glued row)",
+              len(tail_rows) == 2
+              and tail_rows[0]["path"] == sec_items[0]["path"]
+              and tail_rows[1]["path"] == sec_items[1]["path"],
+              str([r["path"] for r in tail_rows]))
+        with open(tail_state.labels_path, "ab") as fh:
+            fh.write(b"garbage-without-enough-columns\n")  # with newline, short
+        check("review_ui: sec truncated tail (short line) is repaired",
+              ru.repair_truncated_tail(tail_state.labels_path, len(hdr)) is True)
+        with open(tail_state.labels_path, newline="", encoding="utf-8") as fh:
+            tail_rows2 = list(csv.DictReader(fh))
+        check("review_ui: sec short-line repair keeps the good votes",
+              len(tail_rows2) == 2, str(len(tail_rows2)))
 
         # ---- CLI errors ---------------------------------------------------------
         r = subprocess.run([sys.executable, "-I",
