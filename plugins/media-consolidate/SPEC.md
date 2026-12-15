@@ -342,9 +342,13 @@ once they checked the library), never executed.
    `~/.agents/skills`, `./.agents/skills`; opencode `$XDG_CONFIG_HOME/opencode/skills`, `./.opencode/skills`;
    Hermes `$HERMES_HOME/skills` (default `~/.hermes/skills`), `./.hermes/skills`; Gemini `~/.gemini/skills`,
    `./.gemini/skills`; any `install.sh --dir DIR`.
-3. Claude Code plugin layout (marketplace install: one cache folder per plugin):
-   `<plugin root>/../<sibling>/skills/<sibling>/` and versioned variants. **Unverified** until tested
-   in P02; the `--skills-dir` override is the documented fallback.
+3. Claude Code plugin layout (marketplace install, verified #252 against
+   claude 2.1 - one cache folder per plugin, each versioned):
+   `<cache>/<marketplace>/<sibling>/<version>/skills/<sibling>/` (every
+   installed version is probed, newest first), plus the older shared-cache
+   shape `<plugin root>/../<sibling>/skills/<sibling>/` as a fallback.
+   If no sibling is found anywhere, the `--skills-dir` override is the
+   documented fallback.
 4. Repo checkout (development): `<repo>/plugins/<sibling>/skills/<sibling>/`.
 A hit is valid only if `SKILL.md` frontmatter `name` equals the folder and the needed scripts exist.
 

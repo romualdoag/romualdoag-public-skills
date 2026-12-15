@@ -404,8 +404,11 @@ def tool_versions():
 
 def candidate_skill_dirs(skill, extra_dirs):
     """Where siblings are looked for (first hit wins). Section 5.1 of the SPEC."""
-    here = os.path.dirname(os.path.abspath(__file__))  # .../<skill>/scripts
-    skill_root = os.path.dirname(os.path.dirname(here))  # .../<skill>
+    here = os.path.dirname(os.path.abspath(__file__))  # .../skills/<skill>/scripts
+    skill_root = os.path.dirname(here)  # .../skills/<skill> (the SKILL.md folder)
+    # (scripts/consolidate.py lives in <skill>/scripts/, so one level up.
+    # _marketplace_cache_dirs relies on this:
+    # .../<marketplace>/<own>/<own-version>/skills/<own>.)
     cands = []
     for d in extra_dirs or []:
         cands.append(os.path.join(d, skill))
@@ -415,12 +418,13 @@ def candidate_skill_dirs(skill, extra_dirs):
             cands.append(os.path.join(d, skill))
     # side by side with this skill (every install.sh target)
     cands.append(os.path.join(os.path.dirname(skill_root), skill))
-    # Claude Code plugin layout: <plugin root>/../<sibling>/skills/<sibling>/
-    # (UNVERIFIED in the field; --skills-dir is the documented fallback)
-    plugin_root = os.path.dirname(os.path.dirname(skill_root))
-    for tail in (os.path.join("..", skill, "skills", skill),
-                 os.path.join("..", skill)):
-        cands.append(os.path.normpath(os.path.join(plugin_root, tail)))
+    # Claude Code plugin layout (marketplace install).
+    # Verified (#252) against claude 2.1: one cache folder per plugin, each
+    # versioned: <cache>/<marketplace>/<plugin>/<version>/skills/<plugin>/.
+    # The sibling version is unknown, so every installed version is probed,
+    # newest first; the older shared-cache shape
+    # (<plugin root>/../<sibling>/skills/<sibling>/) is kept as a fallback.
+    cands.extend(_marketplace_cache_dirs(skill_root, skill))
     # repo checkout: <repo>/plugins/<skill>/skills/<skill>
     repo = os.path.normpath(os.path.join(here, "..", "..", "..", "..", ".."))
     cands.append(os.path.join(repo, "plugins", skill, "skills", skill))
@@ -431,6 +435,55 @@ def candidate_skill_dirs(skill, extra_dirs):
             seen.add(c)
             out.append(c)
     return out
+
+
+def _marketplace_cache_dirs(skill_root, skill):
+    """Sibling candidates in the marketplace plugin cache (verified #252).
+
+    Consolidate itself can run from two marketplace-cache shapes:
+    - one cache folder per plugin, each versioned:
+      .../<marketplace>/<own>/<own-version>/skills/<own> (claude 2.1);
+    - single shared cache root (older claude):
+      .../plugins/<sibling>/skills/<sibling>/.
+    The sibling is searched in both shapes; the versioned cache is probed
+    first because that is the layout claude 2.1 installs. The sibling
+    version is not known, so every installed version is a candidate, newest
+    version first (numeric order when the folder names parse as versions).
+    Non-version subfolders are skipped; nothing is read outside this cache.
+    From any other layout (install.sh side-by-side, repo checkout) the
+    sibling roots do not exist and this returns no candidates.
+    """
+    cands = []
+    versioned_mp = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.dirname(skill_root))))
+    sib_root = os.path.join(versioned_mp, skill)
+    try:
+        versions = sorted(os.listdir(sib_root), key=_version_sort_key,
+                          reverse=True)
+    except OSError:
+        versions = []
+    for version in versions:
+        cand = os.path.join(sib_root, version, "skills", skill)
+        if os.path.isfile(os.path.join(cand, "SKILL.md")):
+            cands.append(cand)
+    # legacy/sibling-shared cache root: <plugin root>/../<sibling>/skills/<sibling>/
+    # (skill_root = .../<own>/skills/<own>: two levels up is the plugin root)
+    plugin_root = os.path.dirname(os.path.dirname(os.path.dirname(skill_root)))
+    for tail in (os.path.join("..", skill, "skills", skill),
+                 os.path.join("..", skill)):
+        cand = os.path.normpath(os.path.join(plugin_root, tail))
+        if os.path.isfile(os.path.join(cand, "SKILL.md")) and \
+                cand not in cands:
+            cands.append(cand)
+    return cands
+
+
+def _version_sort_key(text):
+    """Sort key: numeric dotted versions first (as ints), others by name."""
+    try:
+        return (0, tuple(int(x) for x in str(text).strip().split(".")))
+    except ValueError:
+        return (1, (str(text),))
 
 
 def find_skill(skill, extra_dirs, log=None):

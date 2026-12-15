@@ -19,6 +19,11 @@ path separators (native Windows makedirs), doctor --install needs --yes
 in every path (subprocess argv list only, never shell; fetch_models.py is
 never invoked - model downloads need their own consent).
 
+SIBLING-DISCOVERY (#252): the marketplace plugin-cache layout (one folder
+per plugin, each versioned) is probed, newest version first; siblings found
+without --skills-dir. Unit and synthetic-cache tests fail on the pre-#252
+code (which only had the shared-root shape).
+
 UNDO-GLOBAL (#211): bare undo dry-runs by default; the token binds the
 sibling journal SHA-256s, so a journal changed or deleted since the
 dry-run is refused.
@@ -197,6 +202,74 @@ class WinNative(unittest.TestCase):
         self.assertIn(os.path.join(self.tmp, "envA", "media-dedup"), cands)
         self.assertIn(os.path.join(self.tmp, "envB", "media-dedup"), cands)
 
+    def test_marketplace_cache_newest_version_first(self):
+        """SPEC 5.1 (#252): the versioned marketplace cache is probed, newest first.
+
+        Fail-before: on the pre-#252 code the versioned cache
+        (<cache>/<marketplace>/<skill>/<version>/skills/<skill>) produced no
+        candidate and a second installed version never won over the first;
+        the repair-only stub below found nothing.
+        """
+        cache = os.path.join(self.tmp, "mkt-%d" % time.time_ns(),
+                             "plugins", "cache", "mkt")
+        stubs = {}
+        for version in ("0.1.0", "0.2.0"):
+            sib = os.path.join(cache, "media-dedup", version,
+                               "skills", "media-dedup")
+            self._stub_skill(os.path.join(cache, "media-dedup", version),
+                             "media-dedup", skills_subdir="skills")
+            stubs[version] = sib
+        own = os.path.join(cache, "media-consolidate", "0.1.0",
+                           "skills", "media-consolidate")
+        os.makedirs(os.path.join(own, "scripts"), exist_ok=True)
+        cands = con._marketplace_cache_dirs(own, "media-dedup")
+        self.assertEqual(cands, [stubs["0.2.0"], stubs["0.1.0"]])
+        self.assertLess(con._version_sort_key("0.1.0"),
+                        con._version_sort_key("0.2.0"))
+        self.assertLess(con._version_sort_key("0.2.0"),
+                        con._version_sort_key("0.10.0"))
+
+    def test_marketplace_cache_synthetic_e2e(self):
+        """SPEC 5.1 (#252): siblings are found in a synthetic plugin cache.
+
+        Fail-before: on the pre-#252 code this init exited 4 (the cache
+        shape was UNVERIFIED); after the fix it exits 0 with no --skills-dir.
+        Portable: stdlib + stub skills only, runs on macOS, Linux and
+        native Windows.
+        """
+        tag = "mkt-%d" % time.time_ns()
+        cache = os.path.join(self.tmp, "cache-" + tag,
+                             "plugins", "cache", "mkt")
+        for skill in ("media-dedup", "media-organize",
+                      "media-sensitive", "media-convert"):
+            self._stub_skill(os.path.join(cache, skill, "0.1.0"),
+                             skill, skills_subdir="skills")
+        own_scripts = os.path.join(cache, "media-consolidate", "0.1.0",
+                                   "skills", "media-consolidate", "scripts")
+        os.makedirs(own_scripts, exist_ok=True)
+        for name in ("consolidate.py", "medialib.py", "space_plan.py"):
+            shutil.copy(os.path.join(SCRIPTS, name),
+                        os.path.join(own_scripts, name))
+        src = os.path.join(self.tmp, "cache-src-" + tag)
+        os.makedirs(src)
+        with open(os.path.join(src, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        state = os.path.join(self.tmp, "cache-state-" + tag)
+        dest = os.path.join(self.tmp, "cache-dest-" + tag)
+        env = dict(os.environ)
+        env.pop("MEDIA_SKILLS_DIR", None)
+        r = subprocess.run(
+            [sys.executable, "-I",
+             os.path.join(own_scripts, "consolidate.py"),
+             "init", "--state", state, "--source", src, "--dest", dest,
+             "--tz", "America/Sao_Paulo", "--work-mode", "copy",
+             "--min-age", "0", "--skip", "repair"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=300, env=env)
+        self.assertEqual(r.returncode, 0,
+                         "init in the marketplace cache: %s"
+                         % (r.stderr.decode()[-800:]))
+
     def test_label_sanitizes_windows_separators(self):
         """WORK labels never carry path separators (native Windows makedirs)."""
         _path, label = con.parse_source_arg(
@@ -223,8 +296,11 @@ class WinNative(unittest.TestCase):
                            timeout=120)
         self.assertEqual(r.returncode, 2)
 
-    def _stub_skill(self, root, skill):
-        sk = os.path.join(root, skill)
+    def _stub_skill(self, root, skill, skills_subdir=None):
+        # skills_subdir="skills" builds the marketplace-cache inner shape:
+        # <root>/<version>/skills/<skill>/ (root already ends at <skill>).
+        base = os.path.join(root, skills_subdir) if skills_subdir else root
+        sk = os.path.join(base, skill)
         scripts = os.path.join(sk, "scripts")
         os.makedirs(scripts, exist_ok=True)
         ver = "0.2.0" if skill == "media-sensitive" else "0.1.0"
