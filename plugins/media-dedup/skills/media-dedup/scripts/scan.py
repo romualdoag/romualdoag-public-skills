@@ -192,13 +192,13 @@ def walk(roots, min_age=None, min_size=0, exclude=()):
     t0 = time.monotonic()
     _progress("walk", 0, phase="1/8", t0=t0, force=True)
     for root in roots:
-        if ".photoslibrary" in root:
+        if ml.is_in_photos_library(root):
             sys.exit(f"refusing to scan inside a Photos library: {root} (export originals first)")
         if os.path.islink(root):
             skipped.append((root, "symlink (not followed: scan the target folder instead)"))
             continue
         rr = os.path.realpath(root)
-        if any(rr == e or rr.startswith(e + os.sep) for e in excl):
+        if any(ml.path_inside(rr, e) for e in excl):
             skipped.append((root, "inside --quarantine (scan output, not media)"))
             continue
         for d, dirs, fs in os.walk(root):
@@ -207,11 +207,11 @@ def walk(roots, min_age=None, min_size=0, exclude=()):
             for sub in sorted(dirs):
                 full = os.path.join(d, sub)
                 rf = os.path.realpath(full)
-                if any(rf == e or rf.startswith(e + os.sep) for e in excl):
+                if any(ml.path_inside(rf, e) for e in excl):
                     skipped.append((full, "inside --quarantine (scan output, not media)"))
                     dirs.remove(sub)
             dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")
-                             and not x.endswith(".photoslibrary"))
+                             and not x.lower().endswith(".photoslibrary"))
             for sub in sorted(dirs):
                 if os.path.islink(os.path.join(d, sub)):
                     skipped.append((os.path.join(d, sub), "symlinked folder (not descended into)"))
@@ -223,7 +223,7 @@ def walk(roots, min_age=None, min_size=0, exclude=()):
                     continue
                 p = os.path.join(d, f)
                 rp = rd + os.sep + f
-                if any(rp == e or rp.startswith(e + os.sep) for e in excl):
+                if any(ml.path_inside(rp, e) for e in excl):
                     skipped.append((p, "inside --quarantine (scan output, not media)"))
                     continue
                 # One lstat (never follows): a symlink can never pass as a regular file,
@@ -1873,8 +1873,10 @@ def codec_class(u):
 
 
 def is_reference(u, refs):
-    p = os.path.normpath(u["path"])
-    return any(p.startswith(os.path.normpath(r) + os.sep) for r in refs)
+    # PATH-P11: realpath + NFC + casefold (a reference folder spelled with
+    # different case/NFD bytes, or reached through a symlink, still protects
+    # its files: they are never moved). Fail-closed on case-sensitive volumes.
+    return any(ml.path_inside(u["path"], r) for r in refs)
 
 
 def rate(u):
