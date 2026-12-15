@@ -414,8 +414,11 @@ def opar_tests(w):
     # (exercises the sugg exiftool + resolve_date path in the row workers)
     os.makedirs(f"{w}/oparsearch", exist_ok=True)
     shutil.copy(f"{lib1}/mystery1.jpg", f"{w}/oparsearch/20200102_100000.jpg")
-    # minimal dedup plan (schema 2): a dto-only sibling for mystery2
-    # (exercises the plan_files branch: sib chunks + sib resolve loop)
+    # minimal dedup plan (schema 2): a real dated sibling for mystery2
+    # (exercises the plan_files branch: sib chunks + sib resolve loop; a
+    # ghost path would be stale, never dto evidence - P5)
+    jpg(f"{w}/oparsearch/ghost.jpg", "blue")
+    exif(f"{w}/oparsearch/ghost.jpg", "-DateTimeOriginal=2020:01:02 10:00:00")
     dplan = {"schema": 2, "tool": "media-dedup", "roots": [f"{w}/oparsearch"],
              "files": {}, "manifest": {},
              "groups": [{"tier": "exact", "members": [
@@ -509,7 +512,7 @@ def opar_tests(w):
             csnaps[1][0] == csnaps[4][0] and len(csnaps[4][0].splitlines()) == 3
         r["O-PAR recover stdout identical (N=1 vs N=4)"] = csnaps[1][1] == csnaps[4][1]
         r["O-PAR recover found the search-lib copy"] = "identical copy" in csnaps[4][0]
-        r["O-PAR recover used the dedup dto sibling"] = "dedup group member" in csnaps[4][0]
+        r["O-PAR recover used the dedup sibling"] = "dedup group member" in csnaps[4][0]
     # --jobs 0 / missing value refused everywhere
     for script, argv in (("apply.py", [f"{out}/plan.json", "--apply"]),
                          ("undo.py", [f"{out}/journal.jsonl", "--dry-run"]),
@@ -1407,7 +1410,8 @@ def o23_consensus_vs_filename_tests(w):
     """O23 (#138): >=2 independent sources agreeing to the minute beat a solitary
     date-only filename, even when the filename is the WhatsApp/Takeout-renamed
     anchor. A filename date seen in bulk (>=100 files) loses weight (counted in
-    scan.py). Fail-before: triple EXIF == embedded == Takeout vs 2025-05-11
+    scan.py): bulk alone triggers the correction even with no anchor.
+    Fail-before: triple EXIF == embedded == Takeout vs 2025-05-11
     gave filename/low-confidence; now ok on the consensus date."""
     import datetime as dt
     import importlib.util
@@ -1432,6 +1436,27 @@ def o23_consensus_vs_filename_tests(w):
     r["O23 unit: mass-duplicated filename date is flagged downweighted"] = (
         str(d["datetime"]) == "2019-12-31 00:57:00" and d["status"] == "ok"
         and any("downweighted" in f for f in d["flags"]))
+    # mass alone triggers the correction: no WhatsApp/Takeout anchor and the
+    # chosen date is not the filename, but the date-only filename is bulk
+    # (fail-before: the old code computed `mass` but never used it, so no
+    # correction and no flag here).
+    d = ml.resolve_date("/x/2025-05-11.jpg",
+                        {"ExifIFD:DateTimeOriginal": "2019:12:31 00:57:00",
+                         "ExifIFD:CreateDate": "2019:12:31 00:57:00"},
+                        None, tko, tz, filename_date_counts={"2025-05-11": 500})
+    r["O23 unit: mass-duplicated filename loses with no anchor"] = (
+        str(d["datetime"]) == "2019-12-31 00:57:00" and d["status"] == "ok"
+        and "EXIF DateTimeOriginal" in d["source"]
+        and "embedded CreateDate" in d["source"]
+        and any("corrected by consensus" in f for f in d["flags"])
+        and any("downweighted" in f for f in d["flags"]))
+    d = ml.resolve_date("/x/2025-05-11.jpg",
+                        {"ExifIFD:DateTimeOriginal": "2019:12:31 00:57:00",
+                         "ExifIFD:CreateDate": "2019:12:31 00:57:00"},
+                        None, tko, tz)
+    r["O23 unit: same file without bulk count keeps the EXIF date silently"] = (
+        str(d["datetime"]) == "2019-12-31 00:57:00" and d["status"] == "ok"
+        and not any("corrected by consensus" in f for f in d["flags"]))
     # solitary filename divergent from consensus keeps losing: single EXIF off
     # the filename day stays review on the filename day (O19 guard, no regression)
     d = ml.resolve_date("/x/2020-02-09(1).jpg",
@@ -2250,6 +2275,16 @@ def o08_unit_tests():
     r["O08 waiting/ready split matches the naive filter"] = (
         [g["main"] for g in wgot] == [g["main"] for g in wref]
         and [g["main"] for g in rgot] == [g["main"] for g in rref])
+    # member paths are normalised like the scan's abspath sets (symlinked
+    # mounts, `..` segments): fail-before, the old helper intersected the raw
+    # member paths and missed the unit, so nothing waited.
+    odd = [fake_group(i, n_members=1) for i in range(3)]
+    for g in odd:
+        g["members"] = [g["members"][0].replace("/lib/g/", "/lib/g/../g/")]
+    wgot2, rgot2 = part_fn(odd, {f"/lib/g/img_{i:05d}_0.jpg" for i in range(2)})
+    r["O08 partition_by_freshness normalises member paths (abspath)"] = (
+        [g["main"] for g in wgot2] == [f"/lib/g/img_{i:05d}_0.jpg" for i in range(2)]
+        and [g["main"] for g in rgot2] == ["/lib/g/img_00002_0.jpg"])
 
     # timing on synthetic scale (idle run; exiftool-free, fabricated units)
     planned = [fake_group(i, ["tz conflict"] if i % 7 == 0 else [inv] if i % 13 == 0 else [],
@@ -3206,7 +3241,8 @@ def dedup_fixes_tests(w):
 
     Each fixture fails on the old code for a behavioural reason (old code
     trusted the raw dto at high confidence, ignored files/manifest, and said
-    nothing when nothing matched): stale siblings were still suggested, `same`
+    nothing when nothing matched): stale or deleted siblings were still suggested
+    (dto fallback at medium), `same`
     and `related` suggested at high, the dto won over the sibling's real EXIF
     date, the first member won over disagreeing members, and foreign plans and
     missing/wrong schemas passed silently.
@@ -3288,7 +3324,7 @@ def dedup_fixes_tests(w):
         row.get("suggested_datetime", "").startswith("2022-02-02 02:02:02")
     r["O01 re-resolved exact stays high"] = row.get("confidence") == "high"
 
-    # --- F3b: sibling gone from disk: dto fallback at medium ---
+    # --- F3b: sibling gone from disk: stale, never dto evidence (P5) ---
     lib = f"{w}/lib7dto"
     suspect = f"{lib}/suspect.jpg"
     jpg(suspect, "red")
@@ -3297,11 +3333,12 @@ def dedup_fixes_tests(w):
     gone = os.path.abspath(f"{lib}/gone/IMG_gone.jpg")  # never created
     write_dedup_plan(f"{w}/dp7dto/plan.json", lib, [group("exact", gone, (gone, "2021-06-07 08:09:10"),
                                                                (asu, ""))])
-    _, rec = run_recover(f"{w}/plan7dto", f"{w}/dp7dto/plan.json")
+    p, rec = run_recover(f"{w}/plan7dto", f"{w}/dp7dto/plan.json")
     row = rec.get(asu, {})
-    r["O01 missing sibling falls back to dto at medium"] = \
-        row.get("suggested_datetime", "").startswith("2021-06-07 08:09:10") \
-        and row.get("confidence") == "medium"
+    r["O01 missing sibling is skipped, never dto evidence"] = \
+        row.get("confidence") == "none" and row.get("suggested_datetime", "") == ""
+    r["O01 missing sibling is counted as stale"] = \
+        "1 stale dedup entries ignored - re-run media-dedup scan" in p.stderr
 
     # --- F3c: members that disagree by > 2 s are a conflict, not the first ---
     lib = f"{w}/lib7conf"

@@ -454,20 +454,26 @@ def _match_row(r, ctx):
             for sib, tier, dto in sibs:
                 if sib in sugg_paths:
                     continue  # already counted via folder search
-                if os.path.exists(sib):
-                    fresh, why_stale = plan_entry_fresh(sib, dedup_meta["files"],
-                                                        dedup_meta["manifest"])
-                    if not fresh:
-                        stale_inc += 1
-                        continue
-                    info = ctx["sib_resolved"].get(sib)
-                    if info is not None:
-                        ev = f"dedup group member ({tier}): {sib} ({info['source']})"
-                        if tier == "same":
-                            ev += " - visual match, verify"
-                        cands.append((info["datetime"], ev,
-                                      "high" if tier == "exact" else "medium"))
-                        continue
+                if not os.path.exists(sib):
+                    # deleted/moved since the dedup scan (or never on disk):
+                    # stale, never dto evidence (P5 - same rule as a missing
+                    # review file above; plan_entry_fresh alone would call an
+                    # unrecorded path fresh)
+                    stale_inc += 1
+                    continue
+                fresh, why_stale = plan_entry_fresh(sib, dedup_meta["files"],
+                                                    dedup_meta["manifest"])
+                if not fresh:
+                    stale_inc += 1
+                    continue
+                info = ctx["sib_resolved"].get(sib)
+                if info is not None:
+                    ev = f"dedup group member ({tier}): {sib} ({info['source']})"
+                    if tier == "same":
+                        ev += " - visual match, verify"
+                    cands.append((info["datetime"], ev,
+                                  "high" if tier == "exact" else "medium"))
+                    continue
                 d = parse_dto(dto)
                 if d:
                     ev = f"dedup group member ({tier}): {sib} (dto)"

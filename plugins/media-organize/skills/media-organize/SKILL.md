@@ -212,7 +212,10 @@ resets, dates older than the format allows (portrait full-HD video before
 2011...). Flagged for review: conflicts between sources (> 1 day, or whole-hour
 timezone differences), and "uncorroborated" dates on re-encoded files.
 Two agreeing independent **origins** override a third (consensus); tags written from the
-same clock (EXIF DateTimeOriginal + CreateDate + in-file XMP) are one vote. Full table:
+same clock (EXIF DateTimeOriginal + CreateDate + in-file XMP) are one vote. A solitary
+date-only filename loses to a minute-level 2-**source** consensus (O23) - and a filename
+date seen in bulk (>= 100 files in the batch) loses even with no WhatsApp/Takeout anchor.
+Full table:
 [references/date-sources.md](references/date-sources.md).
 
 ## What travels together (one unit = one capture)

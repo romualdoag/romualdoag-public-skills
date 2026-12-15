@@ -211,7 +211,8 @@ counted here, not origins. A GPS time derived from itself never counts
 (equal by construction); a user-adjusted sidecar that disagrees keeps the
 file in review. A filename date seen in bulk in this batch (>= 100 files,
 `scan.py` counts date-only filename dates and passes them as
-`filename_date_counts`) loses weight as tie-breaker and is flagged
+`filename_date_counts`) is itself a threat: the correction also applies with
+no WhatsApp/Takeout anchor and no filename chosen, and the flag gains
 `filename date YYYY-MM-DD appears N times in this batch (mass-duplicated
 forwarding date?) - downweighted`. Single-source disagreements (e.g. one
 EXIF off the filename day, O19) stay review on the filename day.
