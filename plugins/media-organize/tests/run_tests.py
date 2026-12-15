@@ -590,6 +590,9 @@ def owal_tests(w):
         return out
 
     def mask_roots(s, lib, out, dest):
+        # normcase first (like opar's mask_w): Windows temp roots vary in
+        # case/short-name form between the journal text and os.path results.
+        s = os.path.normcase(s)
         for v in sorted({lib, out, dest, os.path.realpath(lib)}, key=len, reverse=True):
             s = s.replace(os.path.normcase(v), "<W>")
         return s

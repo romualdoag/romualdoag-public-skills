@@ -1450,9 +1450,16 @@ def wal_tests(work):
         return lib, out, plan, os.path.join(w, "dest")
 
     def norm(s, *roots):
-        for r in sorted({str(x) for x in roots}, key=len, reverse=True):
-            s = s.replace(r, "<ROOT>").replace(os.path.realpath(r), "<ROOT>")
-        return os.path.normcase(s)
+        # normcase first: Windows temp roots vary in case/short-name form
+        # between the compared texts and os.path results.
+        s = os.path.normcase(s)
+        variants = set()
+        for x in roots:
+            variants.add(os.path.normcase(str(x)))
+            variants.add(os.path.normcase(os.path.realpath(str(x))))
+        for r in sorted(variants, key=len, reverse=True):
+            s = s.replace(r, "<ROOT>")
+        return s
 
     def norm_journal(path, *roots):
         rows = []

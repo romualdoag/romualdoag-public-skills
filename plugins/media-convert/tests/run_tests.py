@@ -2758,19 +2758,30 @@ def cwal_tests():
     tmp = tempfile.mkdtemp(prefix="mconv-cwal-")
     try:
         def norm_tree(text, ld, pd):
-            return text.replace(pd, "PLANDIR").replace(ld, "LIBDIR")
+            # normcase first: Windows temp roots vary in case/short-name
+            # form between the compared texts and os.path results.
+            text = os.path.normcase(text)
+            for v, tag in ((ld, "LIBDIR"), (pd, "PLANDIR")):
+                for w_ in sorted({os.path.normcase(v), os.path.normcase(os.path.realpath(v))},
+                                 key=len, reverse=True):
+                    text = text.replace(w_, tag)
+            return text
 
-        def _norm_val(v, ld, pd):
+        def _norm_val(v, ld, pd, ld_r=None, pd_r=None):
             if isinstance(v, str):
-                return v.replace(pd, "PLANDIR").replace(ld, "LIBDIR")
+                v = os.path.normcase(v)
+                for w_, tag in ((pd, "PLANDIR"), (pd_r, "PLANDIR"), (ld, "LIBDIR"), (ld_r, "LIBDIR")):
+                    if w_:
+                        v = v.replace(os.path.normcase(w_), tag)
+                return v
             if isinstance(v, list):
-                return [_norm_val(x, ld, pd) for x in v]
+                return [_norm_val(x, ld, pd, ld_r, pd_r) for x in v]
             if isinstance(v, dict):
-                return {k: _norm_val(x, ld, pd) for k, x in v.items()}
+                return {k: _norm_val(x, ld, pd, ld_r, pd_r) for k, x in v.items()}
             return v
 
         def norm_rec(r_, ld, pd):
-            r_ = _norm_val(dict(r_), ld, pd)
+            r_ = _norm_val(dict(r_), ld, pd, os.path.realpath(ld), os.path.realpath(pd))
             r_.pop("time", None)
             return json.dumps(r_, sort_keys=True)
 
