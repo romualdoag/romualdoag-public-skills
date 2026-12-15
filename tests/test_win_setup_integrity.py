@@ -1,0 +1,398 @@
+#!/usr/bin/env python3
+"""SHA-256 integrity of the Windows tool downloads (issue #240).
+
+win-setup.ps1 (media-organize + media-convert) and tests/ci/windows.sh used to
+install exiftool/ffmpeg from third-party hosts with no integrity check, and a
+partial download >= 1 MB was reused forever, breaking Expand-Archive on every
+later run. Now every archive is pinned by exact size + SHA-256 in tools.json
+(manifest like models.json) and verified before extraction; a mismatch is
+deleted and refused (fail-closed).
+
+Static text checks (every OS) + behavioral checks (every OS: the real bash
+helpers run against fixtures; the real PowerShell helpers run when pwsh
+exists, else that part skips with a reason). Synthetic fixtures only.
+Run: python3 -I tests/test_win_setup_integrity.py   (exit 0 = pass)
+Also runs inside tests/check_repo.py (repo consistency, CI).
+Python 3.9+ standard library only.
+"""
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PS1_ORGANIZE = os.environ.get(
+    "WINSETUP_PS1_ORGANIZE",
+    os.path.join(ROOT, "plugins", "media-organize", "skills",
+                 "media-organize", "scripts", "win-setup.ps1"))
+PS1_CONVERT = os.environ.get(
+    "WINSETUP_PS1_CONVERT",
+    os.path.join(ROOT, "plugins", "media-convert", "skills",
+                 "media-convert", "scripts", "win-setup.ps1"))
+TOOLS_ORGANIZE = os.environ.get(
+    "TOOLS_JSON_ORGANIZE",
+    os.path.join(ROOT, "plugins", "media-organize", "skills",
+                 "media-organize", "scripts", "tools.json"))
+TOOLS_CONVERT = os.environ.get(
+    "TOOLS_JSON_CONVERT",
+    os.path.join(ROOT, "plugins", "media-convert", "skills",
+                 "media-convert", "scripts", "tools.json"))
+WINDOWS_SH = os.environ.get(
+    "WINDOWS_SH", os.path.join(ROOT, "tests", "ci", "windows.sh"))
+
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _load(path):
+    with open(path, encoding="utf-8-sig") as fh:
+        return fh.read()
+
+
+def t_manifest_valid(fail):
+    for path in (TOOLS_ORGANIZE, TOOLS_CONVERT):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                manifest = json.load(fh)
+        except (OSError, ValueError) as exc:
+            fail("cannot parse %s: %s" % (path, exc))
+            continue
+        tools = manifest.get("tools")
+        if not isinstance(tools, list) or len(tools) < 3:
+            fail("%s needs >= 3 pinned tools, got %r" % (path, tools))
+            continue
+        seen = set()
+        for tool in tools:
+            for key in ("name", "file", "version", "urls", "sha256", "size"):
+                if key not in tool:
+                    fail("%s entry %r lacks %r" % (path, tool.get("name"), key))
+            if not HEX64.match(str(tool.get("sha256", ""))):
+                fail("%s entry %r sha256 is not 64 lowercase hex"
+                     % (path, tool.get("name")))
+            if not isinstance(tool.get("size"), int) or tool["size"] <= 0:
+                fail("%s entry %r size must be a positive int"
+                     % (path, tool.get("name")))
+            urls = tool.get("urls", [])
+            if not urls or not all(u.startswith("https://") for u in urls):
+                fail("%s entry %r urls must be non-empty https"
+                     % (path, tool.get("name")))
+            if tool.get("file") in seen:
+                fail("%s duplicates leaf %r" % (path, tool.get("file")))
+            seen.add(tool.get("file"))
+        if "exiftool.zip" not in seen or "ffmpeg.7z" not in seen \
+                or "ffmpeg.zip" not in seen:
+            fail("%s must pin exiftool.zip + ffmpeg.zip + ffmpeg.7z, got %r"
+                 % (path, sorted(seen)))
+
+
+def t_manifests_in_sync(fail):
+    try:
+        org = _load(TOOLS_ORGANIZE)
+        conv = _load(TOOLS_CONVERT)
+    except OSError as exc:
+        fail("cannot read tools.json copies: %s" % exc)
+        return
+    if org != conv:
+        fail("tools.json differs between media-organize and media-convert "
+             "(single pin set, keep byte-identical)")
+    try:
+        src = _load(WINDOWS_SH)
+    except OSError as exc:
+        fail("cannot read windows.sh: %s" % exc)
+        return
+    m = re.search(r'^TOOLS_JSON="([^"]+)"', src, re.M)
+    if not m:
+        fail("windows.sh must read pins from tools.json (TOOLS_JSON=...)")
+        return
+    ref = os.path.normpath(os.path.join(ROOT, m.group(1)))
+    if os.path.normpath(TOOLS_ORGANIZE) != ref:
+        fail("windows.sh TOOLS_JSON points at %s, want the organize tools.json"
+             % m.group(1))
+        return
+    try:
+        with open(ref, encoding="utf-8") as fh:
+            ref_manifest = json.load(fh)
+        org_manifest = json.loads(org)
+    except ValueError as exc:
+        fail("tools.json invalid JSON: %s" % exc)
+        return
+    if ref_manifest != org_manifest:
+        fail("windows.sh manifest content != organize tools.json")
+
+
+def t_ps1_enforcement(fail):
+    for path in (PS1_ORGANIZE, PS1_CONVERT):
+        try:
+            src = _load(path)
+        except OSError as exc:
+            fail("cannot read %s: %s" % (path, exc))
+            continue
+        label = os.path.basename(os.path.dirname(os.path.dirname(path)))
+        for token in ("$ToolsManifestPath", "tools.json", "Get-ToolPin",
+                      "Test-FileIntegrity", "Get-FileHash"):
+            if token not in src:
+                fail("%s win-setup.ps1 lacks %s (integrity pin lookup/verify)"
+                     % (label, token))
+        if "-ge 1000000" in src:
+            fail("%s win-setup.ps1 still reuses archives by size "
+                 "(>= 1 MB shortcut must go, hash decides)" % label)
+        if not re.search(r"Get-Portable \$[A-Za-z]+ \$?\([^)]*\) "
+                         r"\$[A-Za-z0-9_.]+\.sha256 \$[A-Za-z0-9_.]+\.size", src):
+            fail("%s win-setup.ps1 Get-Portable calls must pass the "
+                 "manifest pin (.sha256 .size)" % label)
+        if "checksum failed" not in src or "Remove-Item -Force $DestFile" not in src:
+            fail("%s win-setup.ps1 must delete the archive on checksum "
+                 "failure" % label)
+        if "throw (\"download failed" not in src:
+            fail("%s win-setup.ps1 must throw when every mirror fails/refuses"
+                 % label)
+        get_portable = src.find("function Get-Portable")
+        if get_portable < 0:
+            fail("%s win-setup.ps1: Get-Portable function missing" % label)
+        # every extraction must be gated by a pinned Get-ToolPin + verified
+        # Get-Portable for the same archive (nothing unzips unverified):
+        # pin load < verified download < extraction line mentioning the leaf
+        for leaf, urls_var in (("exiftool.zip", "ExiftoolUrls"),
+                               ("ffmpeg.zip", "FfmpegEssentialsUrls"),
+                               ("ffmpeg.7z", "FfmpegFullUrls")):
+            pin_at = src.find('Get-ToolPin "%s"' % leaf)
+            call_at = src.find("Get-Portable $%s" % urls_var)
+            ext_at = src.rfind('"%s"' % leaf)
+            if pin_at < 0 or call_at < 0 or ext_at < 0 \
+                    or not (pin_at < call_at < ext_at):
+                fail("%s win-setup.ps1: %s must flow pin -> verified "
+                     "Get-Portable -> extraction" % (label, leaf))
+
+
+def t_sh_enforcement(fail):
+    try:
+        src = _load(WINDOWS_SH)
+    except OSError as exc:
+        fail("cannot read windows.sh: %s" % exc)
+        return
+    for token in ("verify_pin", "pin_for", "sha256_of", "tools.json"):
+        if token not in src:
+            fail("windows.sh lacks %s (manifest pin lookup/verify)" % token)
+    if "1000000" in src:
+        fail("windows.sh still uses the size-only shortcut")
+    if "reusing cached" in src and "reusing cached verified" not in src:
+        fail("windows.sh must only reuse a VERIFIED cached archive")
+    if src.count("checksum mismatch (deleted), refusing") < 2:
+        fail("windows.sh must delete + refuse both archives on mismatch")
+    if "fail=1" not in src:
+        fail("windows.sh must fail the step on checksum mismatch")
+
+
+def _fixtures(tmp):
+    """Synthetic fixtures: a good zip, a >1MB truncated zip (old code would
+    reuse it: size >= 1 MB) and a same-size wrong-hash file."""
+    good = os.path.join(tmp, "good.zip")
+    with zipfile.ZipFile(good, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("tool.exe", b"x" * 5000)
+    with open(good, "rb") as fh:
+        blob = fh.read()
+    trunc = os.path.join(tmp, "trunc.zip")
+    with open(trunc, "wb") as fh:
+        fh.write(blob[:len(blob) // 2])
+        fh.write(b"\0" * (1100000 - len(blob) // 2))
+    wrong = os.path.join(tmp, "wrong.zip")
+    with open(wrong, "wb") as fh:
+        fh.write(os.urandom(os.path.getsize(good)))
+    return good, trunc, wrong
+
+
+def _policy_ok(path, sha256, size):
+    """The fail-closed rule Get-Portable/verify_pin enforce: exact size AND
+    SHA-256 must match the pin, else the file is deleted and refused."""
+    if not os.path.isfile(path):
+        return False
+    if os.path.getsize(path) != size:
+        return False
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest() == sha256
+
+
+def t_policy_fixtures(fail):
+    """Truncated zip + wrong hash refused; the truncated >1MB fixture is one
+    the OLD size-only rule accepted (fail-before behaviour)."""
+    tmp = tempfile.mkdtemp(prefix="winsetup-integrity-")
+    try:
+        good, trunc, wrong = _fixtures(tmp)
+        with open(good, "rb") as fh:
+            good_blob = fh.read()
+        pin_sha = hashlib.sha256(good_blob).hexdigest()
+        pin_size = len(good_blob)
+        if not _policy_ok(good, pin_sha, pin_size):
+            fail("policy refuses the intact archive (should accept)")
+        try:
+            with zipfile.ZipFile(trunc) as zf:
+                zf.testzip()
+            fail("truncated fixture unexpectedly opens as a zip")
+        except zipfile.BadZipFile:
+            pass  # genuinely broken: Expand-Archive would fail on it
+        if os.path.getsize(trunc) < 1000000:
+            fail("truncated fixture must be > 1 MB: the old size-only rule "
+                 "(reuse when >= 1 MB) accepts it, reproducing the reported "
+                 "bug that the new policy must refuse")
+        # old rule (size >= 1MB) would have reused it -> the reported bug
+        if _policy_ok(trunc, pin_sha, pin_size):
+            fail("policy accepts the truncated zip (must refuse + delete)")
+        if _policy_ok(wrong, pin_sha, pin_size):
+            fail("policy accepts the wrong-hash file (must refuse + delete)")
+        # same-size wrong content: hash (not size) must decide
+        same = os.path.join(tmp, "same.zip")
+        shutil.copyfile(good, same)
+        with open(same, "r+b") as fh:
+            fh.seek(10)
+            fh.write(b"ZZ" if good_blob[10:12] != b"ZZ" else b"QQ")
+        if os.path.getsize(same) != pin_size:
+            fail("same-size fixture setup broken")
+        elif _policy_ok(same, pin_sha, pin_size):
+            fail("policy accepts same-size wrong-hash file (hash must decide)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _bash_block():
+    src = _load(WINDOWS_SH)
+    m = re.search(r"# --- integrity helpers \(BEGIN(.*?)"
+                  r"# --- integrity helpers \(END", src, re.S)
+    if not m:
+        return None
+    return m.group(1)
+
+
+def t_verify_fn_real(fail):
+    """Run the REAL verify_pin/pin_for/sha256_of from windows.sh (verbatim
+    block) against fixtures: truncated zip + wrong hash refused."""
+    block = _bash_block()
+    if block is None:
+        fail("windows.sh integrity-helper block markers missing")
+        return
+    tmp = tempfile.mkdtemp(prefix="winsetup-sh-")
+    try:
+        good, trunc, wrong = _fixtures(tmp)
+        man_path = os.path.join(tmp, "tools.json")
+        # truncated fixture is >1MB; shrink copies for shell speed
+        small = {}
+        for name, src_path in (("good", good), ("trunc", trunc), ("wrong", wrong)):
+            dst = os.path.join(tmp, name + ".sh.zip")
+            with open(src_path, "rb") as fh:
+                blob = fh.read()
+            blob = blob[:60000] if len(blob) > 60000 else blob
+            with open(dst, "wb") as fh:
+                fh.write(blob)
+            small[name] = (dst, blob)
+        man_small = {"tools": [
+            {"name": "t", "file": "good.zip", "version": "test",
+             "urls": ["https://example.invalid/t.zip"],
+             "sha256": hashlib.sha256(small["good"][1]).hexdigest(),
+             "size": len(small["good"][1])}]}
+        with open(man_path, "w", encoding="utf-8") as fh:
+            json.dump(man_small, fh)
+        script = ("set -u\nTOOLS_JSON=%s\n%s\n"
+                  "verify_pin %s good.zip && echo ACCEPT-good\n"
+                  "verify_pin %s good.zip && echo ACCEPT-trunc\n"
+                  "verify_pin %s good.zip && echo ACCEPT-wrong\n"
+                  % (man_path, block, small["good"][0], small["trunc"][0],
+                     small["wrong"][0]))
+        proc = subprocess.run(["bash", "-c", script], capture_output=True,
+                              text=True, timeout=120,
+                              env={"PATH": os.environ.get("PATH", ""),
+                                   "HOME": tmp})
+        out = proc.stdout
+        if "ACCEPT-good" not in out:
+            fail("real verify_pin refuses the intact archive: %s"
+                 % proc.stderr[-500:])
+        if "ACCEPT-trunc" in out:
+            fail("real verify_pin ACCEPTS the truncated zip (must refuse)")
+        if "ACCEPT-wrong" in out:
+            fail("real verify_pin ACCEPTS the wrong-hash file (must refuse)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def t_pwsh_real(fail):
+    """Run the REAL Test-FileIntegrity from win-setup.ps1 when pwsh exists
+    (Windows CI); skip with a reason elsewhere (P13: skipUnless)."""
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        print("SKIP: t_pwsh_real (no pwsh on PATH; bash + policy tests cover "
+              "the same fixtures on this OS)")
+        return
+    try:
+        src = _load(PS1_ORGANIZE)
+    except OSError as exc:
+        fail("cannot read organize win-setup.ps1: %s" % exc)
+        return
+    m = re.search(r"# --- integrity helpers \(BEGIN(.*?)"
+                  r"# --- integrity helpers \(END", src, re.S)
+    if not m:
+        fail("win-setup.ps1 integrity-helper block markers missing")
+        return
+    tmp = tempfile.mkdtemp(prefix="winsetup-pwsh-")
+    try:
+        good, trunc, wrong = _fixtures(tmp)
+        with open(good, "rb") as fh:
+            good_blob = fh.read()
+        pin_sha = hashlib.sha256(good_blob).hexdigest()
+        script = (
+            "$ErrorActionPreference = \"Stop\"\n"
+            "$ToolsManifestPath = \"none.json\"\n" + m.group(1) + "\n"
+            "$r1 = Test-FileIntegrity -Path \"%s\" -Sha256 \"%s\" -Size %d\n"
+            "$r2 = Test-FileIntegrity -Path \"%s\" -Sha256 \"%s\" -Size %d\n"
+            "$r3 = Test-FileIntegrity -Path \"%s\" -Sha256 \"%s\" -Size %d\n"
+            "if ($r1) { Write-Host (\"REFUSED-good: \" + $r1); exit 10 }\n"
+            "if (-not $r2) { Write-Host \"ACCEPTED-trunc\"; exit 11 }\n"
+            "if (-not $r3) { Write-Host \"ACCEPTED-wrong\"; exit 12 }\n"
+            "Write-Host (\"pwsh-ok trunc=\" + $r2 + \" wrong=\" + $r3)\n"
+            % (good, pin_sha, len(good_blob),
+               trunc, pin_sha, len(good_blob),
+               wrong, pin_sha, os.path.getsize(good)))
+        proc = subprocess.run(
+            [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, timeout=180,
+            env={"PATH": os.environ.get("PATH", ""), "HOME": tmp,
+                 "TEMP": tmp, "TMPDIR": tmp})
+        if proc.returncode != 0 or "pwsh-ok" not in proc.stdout:
+            fail("real Test-FileIntegrity misbehaves under pwsh: rc=%d "
+                 "out=%s err=%s" % (proc.returncode, proc.stdout[-500:],
+                                    proc.stderr[-500:]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def run_all():
+    """Run every check; return a list of failure messages (like test_doctor)."""
+    failures = []
+
+    def fail(msg):
+        failures.append("test_win_setup_integrity: " + msg)
+
+    t_manifest_valid(fail)
+    t_manifests_in_sync(fail)
+    t_ps1_enforcement(fail)
+    t_sh_enforcement(fail)
+    t_policy_fixtures(fail)
+    t_verify_fn_real(fail)
+    t_pwsh_real(fail)
+    return failures
+
+
+def main():
+    failures = run_all()
+    for f in failures:
+        print("FAIL: " + f)
+    print("test_win_setup_integrity: %d failure(s)" % len(failures))
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

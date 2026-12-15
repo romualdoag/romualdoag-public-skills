@@ -1,0 +1,37 @@
+{
+  "_note": "Pinned portable Windows tools for win-setup.ps1 (issue #240). Every download is verified by exact byte size AND SHA-256 before any extraction; a mismatch is deleted and refused (fail-closed, like fetch_models.py/models.json). ffmpeg-release-* are rolling Gyan builds: when upstream rebuilds, the download is refused until this pin is refreshed (re-download, check the archive opens and the exe runs, update sha256+size+pinned_on). exiftool is version-pinned upstream (13.68), so its pin only changes with the version in $ExiftoolUrls. This file is byte-identical in media-organize and media-convert (tests/test_win_setup_integrity.py enforces it); tests/ci/windows.sh reads the organize copy.",
+  "pinned_on": "2026-12-15",
+  "tools": [
+    {
+      "name": "exiftool",
+      "file": "exiftool.zip",
+      "version": "13.68",
+      "urls": [
+        "https://sinalbr.dl.sourceforge.net/project/exiftool/exiftool-13.68_64.zip",
+        "https://downloads.sourceforge.net/project/exiftool/exiftool-13.68_64.zip"
+      ],
+      "sha256": "5a8826d52ecbf52147ad97326b00b35e00168b83fa068931f11be3984295b7bf",
+      "size": 11282226
+    },
+    {
+      "name": "ffmpeg-essentials",
+      "file": "ffmpeg.zip",
+      "version": "release-essentials (ffmpeg 9.1 build 2026-11-20, rolling)",
+      "urls": [
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+      ],
+      "sha256": "b9bbbb3acece000cbeec994f856649354e52c773807841e78908374b24d658fd",
+      "size": 119467219
+    },
+    {
+      "name": "ffmpeg-full",
+      "file": "ffmpeg.7z",
+      "version": "release-full (rolling)",
+      "urls": [
+        "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
+      ],
+      "sha256": "1a86f2c8b51b4990ae9a0b0f8bd4f345f5c79389d293ac3fda128a58ec507b16",
+      "size": 75452955
+    }
+  ]
+}

@@ -17,6 +17,9 @@ Checks:
   9. win-setup.ps1 tests (tests/test_win_setup.py): BR mirror first + default
      fallback, curl progress with retry/timeout, skip-if-present, same
      downloader for both ffmpeg variants (static text checks, every OS)
+  9b. win-setup integrity tests (tests/test_win_setup_integrity.py): tools.json
+     pins (size + SHA-256) valid and in sync, ps1/sh verify before extracting
+     and delete + refuse mismatches, real bash helper + fixtures (every OS)
   10. incremental-state tests (tests/test_incremental_state.py): shared
      --incremental pointer helpers (parse_since/load/save/changed_since)
   11. shared review UI (tests/test_review_ui.py): labels.csv protocol for every
@@ -243,6 +246,13 @@ def check_win_setup():
         fail(msg)
 
 
+def check_win_setup_integrity():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_win_setup_integrity
+    for msg in test_win_setup_integrity.run_all():
+        fail(msg)
+
+
 def _inside_skill(skill_dir, path):
     skill_dir = os.path.normcase(os.path.normpath(os.path.abspath(skill_dir)))
     path = os.path.normcase(os.path.normpath(os.path.abspath(path)))
@@ -372,6 +382,7 @@ def main():
     check_review_ui()
     check_windows_paths()
     check_win_setup()
+    check_win_setup_integrity()
     check_install_docs()
     check_skills()
     check_catalogs()
