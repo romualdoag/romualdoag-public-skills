@@ -67,6 +67,16 @@ verify_pin() { # <path> <leaf> : 0 when size AND SHA-256 match the pin, else 1
 }
 # --- integrity helpers (END) ---
 
+diag_pin() { # <path> <leaf> : one-line want-vs-got for the log (public hashes only)
+  _dp_exp="$(pin_for "$2" | tr -d '\r')"
+  if [ -f "$1" ]; then
+    _dp_got="size $(wc -c <"$1" | tr -d ' ') sha $(sha256_of "$1")"
+  else
+    _dp_got="missing"
+  fi
+  say "integrity $2: want [$_dp_exp], got [$_dp_got]"
+}
+
 # --- 3. ffmpeg + ffprobe (Gyan full build 9.0.2, versioned/immutable URL like
 # win-setup.ps1: libx264/libx265/libvmaf/zscale, like the Linux CI) ---
 FFMPEG_URL="https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build.7z"
@@ -88,7 +98,7 @@ else
       || { say "ffmpeg download failed"; fail=1; }
     if [ $fail -eq 0 ]; then
       verify_pin "$WORK/ffmpeg.7z" "ffmpeg.7z" \
-        || { say "ffmpeg checksum mismatch (deleted), refusing"; rm -f "$WORK/ffmpeg.7z"; fail=1; }
+        || { diag_pin "$WORK/ffmpeg.7z" "ffmpeg.7z"; say "ffmpeg checksum mismatch (deleted), refusing"; rm -f "$WORK/ffmpeg.7z"; fail=1; }
     fi
   fi
   if [ $fail -eq 0 ]; then
@@ -121,7 +131,7 @@ if [ $fail -eq 0 ]; then
       || { say "exiftool download failed"; fail=1; }
     if [ $fail -eq 0 ]; then
       verify_pin "$WORK/exif.zip" "exiftool.zip" \
-        || { say "exiftool checksum mismatch (deleted), refusing"; rm -f "$WORK/exif.zip"; fail=1; }
+        || { diag_pin "$WORK/exif.zip" "exiftool.zip"; say "exiftool checksum mismatch (deleted), refusing"; rm -f "$WORK/exif.zip"; fail=1; }
     fi
   fi
   if [ $fail -eq 0 ]; then
