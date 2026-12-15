@@ -71,7 +71,6 @@ import datetime as dt
 import hashlib
 import html
 import json
-import math
 import os
 import re
 import signal
@@ -907,43 +906,18 @@ def sha256(path, partial=False):
 
 
 # ------------------------------------------------------------------ metadata
-_HMS = re.compile(r"^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$")
-
-
 def parse_duration(v):
-    """Seconds from an exiftool Duration value, or None. Accepts a number, "8.021",
-    "8.02 s" and "[H:]MM:SS(.fffffffff)". Why: exiftool 13.25 (Debian stable) reports a
-    Matroska file's duration ONLY as the tag string "00:00:08.021000000", even with -n;
-    float() of it failed, the video got duration 0 and a true re-encode was classified
-    "different" (card D11)."""
-    if isinstance(v, bool) or v is None:
-        return None
-    if isinstance(v, (int, float)):
-        return float(v) if v > 0 and math.isfinite(v) else None
-    t = str(v).strip()
-    if t.endswith(" s"):
-        t = t[:-2].strip()
-    try:
-        x = float(t)
-        return x if x > 0 and math.isfinite(x) else None
-    except ValueError:
-        pass
-    mm = _HMS.match(t)
-    if not mm:
-        return None
-    x = int(mm.group(1) or 0) * 3600 + int(mm.group(2)) * 60 + float(mm.group(3))
-    return x if x > 0 else None
+    """Seconds from an exiftool Duration value. Shared implementation (X05 group
+    order + typed parse live in medialib); this alias keeps the D11 callers and
+    tests on one implementation instead of a drifting copy (P10)."""
+    return ml.parse_duration(v)
 
 
 def media_duration(m):
-    """Duration (s) from an exiftool row: the first parsable "*:Duration" in key order (a
-    numeric container value or a tag string - whichever this exiftool version emits)."""
-    for k, v in m.items():
-        if k.split(":", 1)[-1] == "Duration":
-            x = parse_duration(v)
-            if x:
-                return x
-    return 0.0
+    """Duration (s) from an exiftool row via the shared tag order (X05): the
+    container group (Info, Matroska, ...) decides, not exiftool row order, so
+    the same file gives the same duration on exiftool 13.25 and 13.6x."""
+    return ml.tag(m, "Duration", kind="duration") or 0.0
 
 
 def ffprobe_duration(path):
@@ -1047,8 +1021,10 @@ def describe(u, meta):
         "sidecar_people": False,
     })
     sc_score, sc_date, sc_geo, sc_people = sidecar_flags(u["sidecars"])
+    sc_time = sidecar_time(u["sidecars"])
     u.update({"sidecar_score": sc_score, "sidecar_date": sc_date, "sidecar_geo": sc_geo,
-              "sidecar_people": sc_people})
+              "sidecar_people": sc_people,
+              "sidecar_dto": sc_time.isoformat(sep=" ") if sc_time else ""})
 
 
 def aspect(u):
@@ -1088,21 +1064,28 @@ def informative(fr):
 
 _AUDIO = {}
 
+# audio_features_of value when a unit HAS an audio stream but it could not be
+# decoded (ffmpeg missing/crashed, unsupported codec): the sound is UNKNOWN,
+# never silence (P5). A plain picklable string (not an object() sentinel) so it
+# survives the spawn pickling of the pooled verify path on macOS/Windows.
+AUDIO_UNKNOWN = "audio-unknown"
+
 
 def audio_features_of(path):
-    """Decoded-audio features of one file (memoised in audio_of): None = no audio stream or no sound."""
-    f = None
-    if sl.has_audio_stream(path):
-        samples = sl.decode_audio(path)
-        if samples:
-            f = sl.audio_features(samples)
-            if not sl.audible(f):
-                f = None
-    return f
+    """Decoded-audio features of one file (memoised in audio_of): None = no audio
+    stream or no sound; AUDIO_UNKNOWN = a stream exists but decode failed."""
+    if not sl.has_audio_stream(path):
+        return None
+    samples = sl.decode_audio(path)
+    if not samples:
+        return AUDIO_UNKNOWN
+    f = sl.audio_features(samples)
+    return f if sl.audible(f) else None
 
 
 def audio_of(u):
-    """Decoded-audio features of a unit (memoised): None = no audio stream or no sound."""
+    """Decoded-audio features of a unit (memoised): None = no audio stream or no
+    sound; AUDIO_UNKNOWN = a stream exists but decode failed (never SAME)."""
     if u["path"] not in _AUDIO:
         _AUDIO[u["path"]] = audio_features_of(u["path"])
     return _AUDIO[u["path"]]
@@ -1135,6 +1118,9 @@ def _video_verify_data(path_a, path_b, dims_a, dims_b, dur_a, dur_b, aud_a, aud_
     if not ok:
         return False, why
     aa, ab = aud_a, aud_b
+    if aa == AUDIO_UNKNOWN or ab == AUDIO_UNKNOWN:
+        return False, ("audio unknown: one copy's audio stream could not be decoded, "
+                       "so the sound cannot confirm the match (never assumed silent)")
     if aa is None and ab is None:
         return True, f"same frames (time-aligned, {why}); no sound in either"
     if (aa is None) != (ab is None):
@@ -1166,6 +1152,9 @@ def same_video(a, b):
     if not ok:
         return False, why
     aa, ab = audio_of(a), audio_of(b)
+    if aa == AUDIO_UNKNOWN or ab == AUDIO_UNKNOWN:
+        return False, ("audio unknown: one copy's audio stream could not be decoded, "
+                       "so the sound cannot confirm the match (never assumed silent)")
     if aa is None and ab is None:
         return True, f"same frames (time-aligned, {why}); no sound in either"
     if (aa is None) != (ab is None):
@@ -1201,7 +1190,8 @@ def _img_verify_task(payload):
 
 
 def _audio_task(path):
-    """Decoded-audio features of one file (None = no audio stream or no sound)."""
+    """Decoded-audio features of one file (None = no audio stream or no sound;
+    AUDIO_UNKNOWN = stream present but undecodable - a picklable string)."""
     return audio_features_of(path)
 
 
@@ -1923,6 +1913,56 @@ def _xmp_has_people(text):
     return False
 
 
+def _parse_sidecar_date(v):
+    """Earliest-usable datetime from one sidecar date candidate (XMP/AAE text or
+    Takeout/AAE numeric timestamp), or None. Accepts exactly what _is_date_value
+    accepts, so has_date and sidecar_dto never disagree."""
+    v = v.strip()
+    if not v or not _is_date_value(v):
+        return None
+    parsed = ml.parse_dt(v)
+    if parsed is not None:
+        return parsed[0]
+    try:
+        ts = float(v)
+        if ts > 0:
+            return dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None)
+    except (ValueError, OverflowError, OSError):
+        pass
+    m = re.search(r"([1-9]\d{3})[:\-](\d{2})[:\-](\d{2})", v)
+    if m:
+        try:
+            return dt.datetime(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+        except ValueError:
+            pass
+    return None
+
+
+def sidecar_time(paths):
+    """Earliest capture datetime from sidecar files (Takeout photoTakenTime,
+    parseable XMP/AAE date), or None. Step 10 (older date wins) compares this
+    when a copy has no embedded date."""
+    best = None
+    for p in paths or []:
+        try:
+            if os.path.getsize(p) > SIDECAR_MAX_READ:
+                continue
+            if p.lower().endswith(".json"):
+                t = ml.read_takeout_time(p)
+                cands = [t] if t is not None else []
+            else:  # .xmp / .aae
+                with open(p, encoding="utf-8", errors="replace") as f:
+                    text = f.read(SIDECAR_MAX_READ)
+                cands = [_parse_sidecar_date(v) for k in _DATE_KEYS
+                         for v in _xmp_values(text, k) + _plist_values(text, k)]
+            for t in cands:
+                if t is not None and (best is None or t < best):
+                    best = t
+        except (OSError, ValueError, TypeError):
+            continue
+    return best
+
+
 def sidecar_flags(paths):
     """(score, has_date, has_geo, has_people) summed over the unit's sidecar files.
 
@@ -2018,11 +2058,13 @@ def meta_richness(u):
 
 
 def capture_ts(u):
-    if u["dto"]:
-        try:
-            return dt.datetime.fromisoformat(u["dto"]).timestamp()
-        except ValueError:
-            pass
+    for key in ("dto", "sidecar_dto"):
+        v = u.get(key)
+        if v:
+            try:
+                return dt.datetime.fromisoformat(v).timestamp()
+            except ValueError:
+                pass
     return None
 
 
@@ -2803,6 +2845,7 @@ def _main():
                             "keeper": u is keep, "reason": reason, "why": reason,
                             "evidence": ev, "w": u["w"], "h": u["h"], "size": u["size"],
                             "duration": u["duration"], "codec": u["codec"], "dto": u["dto"],
+                            "sidecar_dto": u.get("sidecar_dto", ""),
                             "gps": u["gps"], "transcoded": u["transcoded"], "make": u["make"],
                             "sidecars": u["sidecars"], "live": u["live"], "root": u["root"],
                             "sidecar_people": u["sidecar_people"]})
@@ -3055,22 +3098,41 @@ def write_html(out, groups, rel):
             img = f"<img src='{th}'>" if th else "<span class=np>(no preview)</span>"
             rows.append(f"<div class='m {'k' if m['keep'] else 'q'}'>{img}"
                         f"<b>{'KEEP' if m['keep'] else 'quarantine'}</b> {m['w']}x{m['h']}, "
-                        f"{m['size'] / 1e6:.2f} MB {e(m['codec'])}<br>{e(m['dto'] or 'no date')}"
+                        f"{m['size'] / 1e6:.2f} MB {e(m['codec'])}<br>{e(m['dto'] or m.get('sidecar_dto') or 'no date')}"
                         f"{' GPS' if m['gps'] else ''}<br>{e(m['path'])}<br><i>{e(m['why'])}</i></div>")
         if g["metadata_hints"]:
             rows.append("<p>Metadata hint: " + e("; ".join(g["metadata_hints"])) + "</p>")
         rows.append("</div>")
     if rel:
         rows.append("<h2>Related (review only, never moved - closest to 'same' first)</h2>")
+        spgs = {}
         for sid in series_ids:
             members = sorted({p for r in series[sid] for p in (r["a"], r["b"])})
             top = max(r["risk"] for r in series[sid])
             rows.append(f"<details class=g><summary>{e(sid)}: {len(members)} files, "
                         f"{len(series[sid])} pairs (highest risk {top:.3f}) - click to expand</summary>")
             rows.append("<p>" + "<br>".join(e(p) for p in members) + "</p>")
-            for r in series[sid]:
-                rows.append(pair_row(r))
+            chunks = [series[sid][i:i + RELATED_PAGE_SIZE]
+                      for i in range(0, len(series[sid]), RELATED_PAGE_SIZE)]
+            if len(chunks) > 1:
+                spgs[sid] = len(chunks)
+                rows.append(f"<div class=pager><button onclick='showS(\"{sid}\",(SPGC[\"{sid}\"]||0)-1)'>&lt; prev</button> "
+                            f"<span id=spgn-{sid}></span> "
+                            f"<button onclick='showS(\"{sid}\",(SPGC[\"{sid}\"]||0)+1)'>next &gt;</button></div>")
+            for i, chunk in enumerate(chunks):
+                for r in chunk:
+                    prow = pair_row(r)
+                    rows.append(f"<div data-spg={sid}:{i}>" + prow + "</div>"
+                                if len(chunks) > 1 else prow)
             rows.append("</details>")
+        if spgs:
+            rows.append("<script>var SPGS=" + json.dumps(spgs) + ";var SPGC={};"
+                        "function showS(s,n){var P=SPGS[s];n=(n+P)%P;SPGC[s]=n;"
+                        "document.querySelectorAll('div[data-spg]').forEach(function(d){"
+                        "var k=d.getAttribute('data-spg').split(':');"
+                        "if(k[0]===s){d.style.display=(+k[1]===n?'':'none');}});"
+                        "document.getElementById('spgn-'+s).textContent=(n+1)+' / '+P;}"
+                        + "".join(f"showS('{sid}',0);" for sid in spgs) + "</script>")
         if flat:
             rows.append(f"<div class=pager><button onclick='show(pg-1)'>&lt; prev</button> "
                         f"<span id=pgn></span> "

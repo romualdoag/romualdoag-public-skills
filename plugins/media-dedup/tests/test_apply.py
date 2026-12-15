@@ -253,6 +253,27 @@ class ApplyTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(dup))
         self.assertTrue(os.path.isfile(os.path.join(self.root, "a_small.jpg")))   # whole group refused
 
+    def test_undo_refuses_missing_quarantined_file(self):
+        self.scan()
+        self.assertEqual(run("apply.py", self.plan_path, "--apply").returncode, 0)
+        dn = os.path.basename(self.roles()[1])
+        os.unlink(self.q(dn))
+        res = run("undo.py", os.path.join(self.out, "journal.jsonl"))
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn("missing:", res.stdout)
+        self.assertFalse(os.path.exists(os.path.join(self.root, dn)))
+
+    def test_undo_refuses_occupied_original_path(self):
+        self.scan()
+        self.assertEqual(run("apply.py", self.plan_path, "--apply").returncode, 0)
+        other = self.roles()[1]
+        with open(other, "w") as f:
+            f.write("new occupant")
+        res = run("undo.py", os.path.join(self.out, "journal.jsonl"))
+        self.assertEqual(res.returncode, 1, res.stdout)
+        self.assertIn("original path is occupied", res.stdout)
+        self.assertTrue(os.path.isfile(self.q(os.path.basename(other))))
+
     def test_undo_refuses_changed_quarantined_file(self):
         self.scan()
         self.assertEqual(run("apply.py", self.plan_path, "--apply").returncode, 0)

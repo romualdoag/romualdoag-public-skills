@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Keeper-ranking tests (synthetic media generated with ffmpeg in a temp dir).
 Run: python3 -I plugins/media-dedup/tests/test_keeper.py"""
+import datetime as dt
 import json
 import os
 import shutil
@@ -21,7 +22,7 @@ def unit(path, **kw):
     u = {"path": path, "kind": "image", "w": 100, "h": 100, "pixels": 10000, "bitdepth": 8,
          "transcoded": False, "codec": "", "filetype": "", "size": 1000, "duration": 0.0,
          "live": [], "meta_score": 0, "sidecars": [], "dto": "",
-         "sidecar_date": False, "sidecar_geo": False, "sidecar_people": False}
+         "sidecar_dto": "", "sidecar_date": False, "sidecar_geo": False, "sidecar_people": False}
     u.update(kw)
     if "pixels" not in kw and ("w" in kw or "h" in kw):
         u["pixels"] = u["w"] * u["h"]
@@ -151,6 +152,24 @@ class RankingRules(unittest.TestCase):
                  sidecar_date=True)
         self.assertEqual(winner([a, b]), "/m/b.jpg")
         self.assertEqual(scan.keeper_compare(b, a, [], True)[0], "capture date present")
+
+    def test_sidecar_date_orders_step_ten(self):
+        # step 10 (older date wins) must use the sidecar timestamp when a copy
+        # has no embedded date: the sidecar-dated copy is not "dateless".
+        a = unit("/m/a.jpg", sidecar_date=True,
+                 sidecar_dto="2020-01-01 10:00:00")
+        b = unit("/m/b.jpg", dto="2021-01-01 10:00:00")
+        self.assertEqual(scan.capture_ts(a),
+                         dt.datetime(2020, 1, 1, 10, 0, 0).timestamp())
+        self.assertEqual(winner([b, a]), "/m/a.jpg")
+        self.assertEqual(scan.keeper_compare(a, b, [], True)[0], "capture date")
+
+    def test_older_sidecar_date_wins(self):
+        a = unit("/m/a.jpg", sidecar_date=True,
+                 sidecar_dto="2020-05-06 07:08:09")
+        b = unit("/m/b.jpg", sidecar_date=True,
+                 sidecar_dto="2019-05-06 07:08:09")
+        self.assertEqual(winner([a, b]), "/m/b.jpg")
 
 
 class SidecarFlags(unittest.TestCase):

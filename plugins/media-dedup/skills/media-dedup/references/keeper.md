@@ -19,7 +19,7 @@ Order (the first difference decides; later steps only break ties):
 | 7 | Bitrate (video) or file size (image) - **only when all members share one codec** | higher | "lower bitrate" / "smaller file" |
 | 8 | Live Photo pair present | yes | "no Live Photo pair" |
 | 9 | Metadata richness (embedded date, GPS, camera make, ... + sidecar contents) | richer | "less metadata N < M" |
-| 10 | Capture date | older (a missing date loses) | "later or missing capture date" |
+| 10 | Capture date | older (embedded date, else the earliest parseable sidecar timestamp; a missing date loses) | "later or missing capture date" |
 | 11 | Clean file name (no Takeout/Drive `(N)` duplicate counter) | clean | "duplicate-counter suffix in the file name (Takeout/Drive copy)" |
 | 12 | Path, lexicographic | first | "path sorts later (final tie-break)" |
 

@@ -213,6 +213,29 @@ class ReportHTMLDetails(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_series_pairs_paginate(self):
+        # a large template-like component must paginate inside its <details>
+        # block instead of rendering one giant list of pairs.
+        members = [f"/lib/ser_{i:02d}.jpg" for i in range(6)]
+        rel = [{"a": members[x], "b": members[y], "why": NEAR_WHY}
+               for x in range(len(members)) for y in range(x + 1, len(members))]
+        self.assertEqual(len(rel), 15)
+        tmp = tempfile.mkdtemp(prefix="dedup_relseries_")
+        pg = scan.RELATED_PAGE_SIZE
+        scan.RELATED_PAGE_SIZE = 4
+        try:
+            scan.write_html(tmp, [], rel)
+            with open(os.path.join(tmp, "report.html"), encoding="utf-8") as f:
+                page = f.read()
+        finally:
+            scan.RELATED_PAGE_SIZE = pg
+            shutil.rmtree(tmp, ignore_errors=True)
+        self.assertIn("<details", page)
+        self.assertEqual(page.count("data-spg="), 15)
+        self.assertIn("showS(", page)
+        for r in rel:
+            self.assertIn(r["a"], page)
+
     def test_empty_rel_renders_no_pager(self):
         tmp = tempfile.mkdtemp(prefix="dedup_relempty_")
         try:

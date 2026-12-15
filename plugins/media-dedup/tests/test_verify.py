@@ -347,6 +347,9 @@ class Duration(unittest.TestCase):
         # newer exiftool: numeric Info:Duration, plus a per-track string; either order works
         self.assertAlmostEqual(scan.media_duration({"Track1:Duration": "00:00:02.000000000",
                                                     "Info:Duration": 2}), 2.0)
+        # X05 adoption: the shared group order (Info before Track*) decides, not
+        # exiftool row order - a stale per-track value never beats the container
+        self.assertAlmostEqual(scan.media_duration({"Track1:Duration": 10, "Info:Duration": 8}), 8.0)
         self.assertEqual(scan.media_duration({"QuickTime:Duration": "n/a"}), 0.0)
 
     @unittest.skipUnless(HAVE, "ffmpeg/ffprobe missing")
@@ -427,6 +430,31 @@ class Videos(Tmp):
         ff("-i", self.orig, "-c:v", "libx264", "-crf", "26", "-an", b)
         ok, why = scan.same_video(vunit(a), vunit(b))
         self.assertTrue(ok, why)
+
+    def test_undecodable_audio_is_unknown_not_silent(self):
+        # an audio stream that fails to decode is UNKNOWN, not silence (P5):
+        # same frames + unknown audio must never be SAME (it is related).
+        scan._AUDIO.pop(self.orig, None)
+        self.assertTrue(sl.has_audio_stream(self.orig))
+        real_decode = sl.decode_audio
+        sl.decode_audio = lambda path: None  # corrupt/unsupported audio payload
+        try:
+            self.assertEqual(scan.audio_features_of(self.orig),
+                             scan.AUDIO_UNKNOWN)
+            ok, why = scan.same_video(self.u_orig, self.u_orig)
+            self.assertFalse(ok, why)
+            self.assertTrue(why.startswith("audio unknown"), why)
+            self.assertEqual(scan._video_after_verify(
+                self.u_orig, self.u_orig, ok, why)[0], "related")
+            aa = scan.AUDIO_UNKNOWN
+            d = self.u_orig["duration"]
+            ok, why = scan._video_verify_data(
+                self.orig, self.orig, (640, 360), (640, 360), d, d, aa, aa)
+            self.assertFalse(ok, why)
+            self.assertTrue(why.startswith("audio unknown"), why)
+        finally:
+            sl.decode_audio = real_decode
+            scan._AUDIO.pop(self.orig, None)
 
     def test_timed_decode_gives_same_pixels_and_frame_times(self):
         a = sl.decode(self.orig, 64, 36, "rgb24", 2.01)
@@ -659,6 +687,26 @@ class ThumbParity(Tmp):
         px_r = sl.decode(self.p("rot90.mp4"), 90, 120, "rgb24", 1.0)
         px_p = sl.decode(self.p("portrait.mp4"), 90, 120, "rgb24", 1.0)
         self.assertLessEqual(self.meanabs(px_r, px_p), 6.0, "metadata vs pixel rotation")
+
+    def test_failed_encode_leaves_no_thumbnail(self):
+        # a mid-encode ffmpeg failure must not leave a truncated JPEG behind:
+        # the next scan would otherwise reuse it forever (P14).
+        dst = self.p("th_fail.jpg")
+        real_run = sl.subprocess.run
+
+        def fake_run(cmd, **kw):
+            with open(cmd[-1], "wb") as f:
+                f.write(b"truncated-jpeg-bytes")
+            return subprocess.CompletedProcess(cmd, 1, b"", b"ffmpeg boom")
+
+        sl.subprocess.run = fake_run
+        try:
+            self.assertIsNone(sl.write_thumbnail(self.p("marker.png"), dst))
+        finally:
+            sl.subprocess.run = real_run
+        self.assertFalse(os.path.exists(dst))
+        self.assertEqual([f for f in os.listdir(self.tmp)
+                          if f.startswith("th_fail")], [])
 
     def test_short_video_falls_back_to_first_frame(self):
         dst = self.p("th_short.jpg")
