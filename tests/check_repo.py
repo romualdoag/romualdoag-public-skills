@@ -69,6 +69,18 @@ def check_shared_copies():
             elif not filecmp.cmp(canonical, copy, shallow=False):
                 fail("shared copy differs from shared/%s: %s (run: python3 tools/sync_shared.py)"
                      % (name, rel(copy)))
+    # orphan copies: a skill ships a file named like a shared canonical without
+    # being listed for it in targets.json, so drift there is never checked
+    for name, skills in targets.items():
+        if name.startswith("_"):
+            continue
+        for plugin in sorted(os.listdir(PLUGINS)):
+            if plugin in skills:
+                continue
+            copy = os.path.join(PLUGINS, plugin, "skills", plugin, "scripts", name)
+            if os.path.isfile(copy):
+                fail("orphan shared copy %s not listed in shared/targets.json for %s "
+                     "(add it to targets.json, or remove the copy)" % (rel(copy), plugin))
 
 
 def parse_frontmatter(text):
@@ -156,10 +168,32 @@ def folder_plugins():
                   if os.path.isfile(os.path.join(PLUGINS, d, ".claude-plugin", "plugin.json")))
 
 
+def orphan_plugin_folders(plugins_dir=PLUGINS):
+    """Plugin folders that ship skills (skills/*/SKILL.md) but have no
+    .claude-plugin/plugin.json: folder_plugins() and the catalog checks would
+    silently ignore them."""
+    orphans = []
+    if not os.path.isdir(plugins_dir):
+        return orphans
+    for plugin in sorted(os.listdir(plugins_dir)):
+        skills_dir = os.path.join(plugins_dir, plugin, "skills")
+        if not os.path.isdir(skills_dir):
+            continue
+        has_skill = any(os.path.isfile(os.path.join(skills_dir, s, "SKILL.md"))
+                        for s in os.listdir(skills_dir))
+        if has_skill and not os.path.isfile(
+                os.path.join(plugins_dir, plugin, ".claude-plugin", "plugin.json")):
+            orphans.append(plugin)
+    return orphans
+
+
 def check_catalogs():
     market = sorted(marketplace_plugins())
     readme = sorted(readme_plugins())
     folders = folder_plugins()
+    for orphan in orphan_plugin_folders():
+        fail("plugins/%s has skills/*/SKILL.md but no .claude-plugin/plugin.json "
+             "(add the plugin manifest + catalog rows, or remove the folder)" % orphan)
     if not readme:
         fail("README.md catalog table has no plugin rows")
     if market != readme:

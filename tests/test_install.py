@@ -226,9 +226,25 @@ def run_all():
         check(rc == 0 and "done: %d install(s)" % len(SKILLS) in out,
               "equivalent --dir spellings were not de-duplicated: " + out)
         check("exists" not in out, "equivalent --dir spellings collided: " + out)
-        rc, out, err = e.run("--dir", "rel-dir")
+        rc, _o, _e = e.run("--dir", "rel-dir")
         check(rc == 0 and len(skill_files(os.path.join(e.cwd, "rel-dir"))) == len(SKILLS),
               "relative --dir not resolved against cwd")
+    finally:
+        e.close()
+
+    # 5b. --dir de-duplication is exact, not substring (#241): a target whose text
+    #     is a space-prefix of another target is still a different target
+    e = Env()
+    try:
+        a = os.path.join(e.tmp, "foo / bar")
+        b = os.path.join(e.tmp, "foo")
+        rc, out, err = e.run("--dir", a, "--dir", b, "--dry-run")
+        check(rc == 0, "space-prefix --dir pair failed: " + (err[-500:] if err else out[-500:]))
+        check("done: %d install(s)" % (2 * len(SKILLS)) in out,
+              "substring de-dup dropped a --dir target (want %d installs): %s"
+              % (2 * len(SKILLS), out[-500:]))
+        check(skill_files(e.home) == [] and skill_files(e.cwd) == [],
+              "space-prefix dry-run wrote outside --dir")
     finally:
         e.close()
 

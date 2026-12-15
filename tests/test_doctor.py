@@ -54,8 +54,9 @@ def make_fixture(tmp, rows=SYN_ROWS):
 
 def run(script, args, env_extra=None, path=None, stdin=""):
     env = dict(os.environ)
-    env.pop("DOCTOR_PM", None)
-    env.pop("DOCTOR_DRYRUN", None)
+    for var in ("DOCTOR_PM", "DOCTOR_DRYRUN", "DOCTOR_DISTRO", "DOCTOR_HAS_FUSION",
+                "DOCTOR_PACMAN_JACK2", "DOCTOR_PACMAN_PIPEWIRE"):
+        env.pop(var, None)
     if path is not None:
         env["PATH"] = path
     env.update(env_extra or {})
@@ -128,7 +129,13 @@ def check_simulations(fail, tmp):
              % (rc, out, err[-500:]))
         return
     for pm, prefix in PM_PREFIX.items():
-        rc, out, err = run(script, ["--print-install"], {"DOCTOR_PM": pm}, path=tools)
+        base_env = {"DOCTOR_PM": pm}
+        if pm == "dnf":
+            # the fixture host is rarely Fedora: pin the distro so the Fedora
+            # assertions below are deterministic on every OS (EL/unknown have
+            # their own cases further down).
+            base_env["DOCTOR_DISTRO"] = "fedora "
+        rc, out, err = run(script, ["--print-install"], base_env, path=tools)
         lines = [ln for ln in out.splitlines() if ln.strip()]
         install = [ln for ln in lines if re.search(prefix, ln)]
         if rc != 1 or not install:
@@ -150,7 +157,7 @@ def check_simulations(fail, tmp):
         if pm == "pacman" and not any(p in install[-1].split() for p in ("pipewire-jack", "jack2")):
             fail("doctor[pacman]: ffmpeg install must name a jack provider explicitly: %r" % install[-1])
         # --json: valid, notes is a list, same plan
-        rc, out, err = run(script, ["--json"], {"DOCTOR_PM": pm}, path=tools)
+        rc, out, err = run(script, ["--json"], dict(base_env), path=tools)
         try:
             data = json.loads(out)
         except ValueError as e:
@@ -192,13 +199,118 @@ def check_simulations(fail, tmp):
                 fail("doctor[winget]: %r lacks non-interactive %s" % (cmd, flag))
 
 
+def check_dnf_distro(fail, tmp):
+    """RPM Fusion step is picked by distro, not just pm (#241): Fedora gets the
+    Fedora URL, RHEL clones the EL URL, anything else refuses with a manual step."""
+    script = make_fixture(os.path.join(tmp, "distro"))
+    tools = tool_dir(tmp, BASIC_TOOLS + ["bash"])
+
+    def plan(distro, extra=None):
+        env = {"DOCTOR_PM": "dnf", "DOCTOR_DISTRO": distro}
+        env.update(extra or {})
+        rc, out, err = run(script, ["--print-install"], env, path=tools)
+        return rc, out, err
+
+    rc, out, _ = plan("fedora ")
+    if "rpmfusion-free-release-$(rpm -E %fedora)" not in out.replace("\\", "") \
+            or "/free/fedora/" not in out or "/free/el/" in out:
+        fail("doctor[dnf/fedora]: expected the Fedora RPM Fusion URL: %r" % out)
+    for distro in ("rocky rhel centos fedora", "almalinux rhel centos fedora",
+                   "centos rhel fedora", "rhel fedora"):
+        rc, out, _ = plan(distro)
+        if "/free/el/" not in out or "/free/fedora/" in out or "%rhel" not in out:
+            fail("doctor[dnf/%s]: expected the EL RPM Fusion URL: %r" % (distro.split()[0], out))
+    rc, out, err = plan("customos ")
+    if rc != 1 or "RPM Fusion" not in out:
+        fail("doctor[dnf/unknown]: expected refusal naming RPM Fusion: rc=%s out=%r err=%r"
+             % (rc, out, err[-300:]))
+    # --json mirrors the plan: EL in prerequisite_steps, unknown blocks the install
+    rc, out, _ = run(script, ["--json"],
+                     {"DOCTOR_PM": "dnf", "DOCTOR_DISTRO": "rocky rhel centos fedora"}, path=tools)
+    try:
+        data = json.loads(out)
+    except ValueError as e:
+        fail("doctor[dnf/el]: --json invalid (%s)" % e)
+        return
+    if not any("rpmfusion" in s and "/free/el/" in s for s in data.get("prerequisite_steps", [])):
+        fail("doctor[dnf/el]: prerequisite_steps lacks the EL RPM Fusion step: %r"
+             % data.get("prerequisite_steps"))
+    if data.get("install_blocked"):
+        fail("doctor[dnf/el]: install must not be blocked: %r" % data.get("install_blocked"))
+    rc, out, _ = run(script, ["--json"],
+                     {"DOCTOR_PM": "dnf", "DOCTOR_DISTRO": "customos "}, path=tools)
+    try:
+        data = json.loads(out)
+    except ValueError as e:
+        fail("doctor[dnf/unknown]: --json invalid (%s)" % e)
+        return
+    if not data.get("install_blocked") or "RPM Fusion" not in data.get("install_blocked", ""):
+        fail("doctor[dnf/unknown]: install_blocked must name RPM Fusion: %r" % data)
+    # RPM Fusion already installed: no prerequisite step at all
+    rc, out, _ = plan("rocky rhel centos fedora", {"DOCTOR_HAS_FUSION": "1"})
+    if "rpmfusion" in out.lower():
+        fail("doctor[dnf/fusion-present]: no RPM Fusion step expected: %r" % out)
+
+
+def check_jack_matrix(fail, tmp):
+    """pacman jack branches for already-installed providers (#241, was: only the
+    neither-installed branch was ever simulated)."""
+    script = make_fixture(os.path.join(tmp, "jack"))
+    tools = tool_dir(tmp, BASIC_TOOLS + ["bash"])
+
+    def install_line(jack2, pipewire):
+        env = {"DOCTOR_PM": "pacman",
+               "DOCTOR_PACMAN_JACK2": jack2, "DOCTOR_PACMAN_PIPEWIRE": pipewire}
+        rc, out, _ = run(script, ["--print-install"], env, path=tools)
+        lines = [ln for ln in out.splitlines() if re.search(PM_PREFIX["pacman"], ln)]
+        return rc, (lines[-1] if lines else "")
+
+    rc, line = install_line("1", "0")  # jack2 kept
+    if "jack2" not in line.split() or "pipewire-jack" in line.split():
+        fail("doctor[pacman/jack2-only]: expected jack2 without pipewire-jack: %r" % line)
+    rc, line = install_line("0", "1")  # pipewire already there: no extra provider
+    if "jack2" in line.split() or "pipewire-jack" in line.split():
+        fail("doctor[pacman/pipewire-only]: no jack provider must be appended: %r" % line)
+    rc, line = install_line("1", "1")  # both: nothing to add
+    if "jack2" in line.split() or "pipewire-jack" in line.split():
+        fail("doctor[pacman/both]: no jack provider must be appended: %r" % line)
+
+
+def check_bootstrap_static(fail):
+    """tests/ci/bootstrap.sh must never partial-upgrade (#241: pacman -Sy without -u)."""
+    path = os.path.join(ROOT, "tests", "ci", "bootstrap.sh")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as e:
+        fail("doctor: cannot read tests/ci/bootstrap.sh: %s" % e)
+        return
+    for ln, line in enumerate(text.splitlines(), 1):
+        code = line.split("#", 1)[0]
+        if "pacman" not in code:
+            continue
+        for tok in code.split():
+            if tok.startswith("--") or not tok.startswith("-"):
+                continue
+            flags = tok[1:]
+            if "S" in flags and "y" in flags and "u" not in flags:
+                fail("doctor: tests/ci/bootstrap.sh:%d partial upgrade (%s lacks -u): %s"
+                     % (ln, tok, line.strip()))
+
+
 def check_install_behaviour(fail, tmp):
     script = make_fixture(os.path.join(tmp, "inst"))
     tools = tool_dir(tmp, BASIC_TOOLS + ["bash"])
     # dnf: plan shows RPM Fusion step 1, install step 2; dry run executes nothing
-    rc, out, err = run(script, ["--install", "--yes"], {"DOCTOR_PM": "dnf", "DOCTOR_DRYRUN": "1"}, path=tools)
+    rc, out, err = run(script, ["--install", "--yes"],
+                       {"DOCTOR_PM": "dnf", "DOCTOR_DISTRO": "fedora ", "DOCTOR_DRYRUN": "1"}, path=tools)
     if rc != 0 or "1. " not in out or "rpmfusion" not in out.split("2. ")[0] or "--allowerasing" not in out:
         fail("doctor[dnf]: --install plan must list RPM Fusion first: rc=%s out=%r err=%r" % (rc, out, err[-300:]))
+    # dnf on an unknown distro: refuse instead of prescribing a 404 Fedora URL
+    rc, out, err = run(script, ["--install", "--yes"],
+                       {"DOCTOR_PM": "dnf", "DOCTOR_DISTRO": "customos ", "DOCTOR_DRYRUN": "1"}, path=tools)
+    if rc != 1 or "REFUSING" not in out or "RPM Fusion" not in out or "dry-run" in out:
+        fail("doctor[dnf/unknown]: --install must refuse: rc=%s out=%r err=%r" % (rc, out, err[-300:]))
     # zypper without Packman: refuse, install nothing
     rc, out, err = run(script, ["--install", "--yes"], {"DOCTOR_PM": "zypper", "DOCTOR_DRYRUN": "1"}, path=tools)
     if rc != 1 or "REFUSING" not in out or "Packman" not in out or "dry-run" in out:
@@ -356,7 +468,10 @@ def run_all():
     tmp = tempfile.mkdtemp(prefix="doctor-test-")
     try:
         check_tsv_static(failures.append)
+        check_bootstrap_static(failures.append)
         check_simulations(failures.append, tmp)
+        check_dnf_distro(failures.append, tmp)
+        check_jack_matrix(failures.append, tmp)
         check_install_behaviour(failures.append, tmp)
         check_no_python(failures.append, tmp)
         check_real_skills(failures.append, tmp)
