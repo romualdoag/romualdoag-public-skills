@@ -1268,7 +1268,9 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     # sending ~26k files to review. Count distinct SOURCES here, not origins;
     # a GPS time derived from itself never counts (equal by construction).
     # A filename date seen in bulk in this batch loses weight (counted in
-    # scan.py, passed as filename_date_counts).
+    # scan.py, passed as filename_date_counts): a mass-duplicated date is
+    # itself a threat, so the correction also applies with no
+    # WhatsApp/Takeout anchor and no filename chosen.
     o23_applied = False
     fn_weak = next((c for c in valid_all if c["source"] == "filename"
                     and c["confidence"] == "low"
@@ -1297,7 +1299,7 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             mass_n = (filename_date_counts or {}).get(fn_weak["datetime"].date().isoformat())
             mass = bool(mass_n and mass_n >= MASS_DUPLICATE_THRESHOLD)
             anchor_threat = (wa_day == fn_weak["datetime"].date()) or \
-                (chosen and chosen["source"] == "filename")
+                (chosen and chosen["source"] == "filename") or mass
             if not tz_guess_o23 and not sidecar_conflict and anchor_threat:
                 base = next((c for c in best_o23 if not c.get("dependent")), best_o23[0])
                 o23_sources = " + ".join(c["source"] for c in best_o23)

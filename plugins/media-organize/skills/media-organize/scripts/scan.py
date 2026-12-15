@@ -438,8 +438,10 @@ APPLE_EXPORT_RE = re.compile(r"^(img_[eo]?\d+|vid_\d+)$", re.I)
 def partition_by_freshness(groups, fresh_set):
     """Split units into (waiting, ready): a unit waits when ANY of its files is still
     fresh (syncing/extracting). One set intersection per unit, the split itself on ids
-    in a set - never a second scan per unit."""
-    waiting = [g for g in groups if fresh_set & set(ml.unit_files(g))]
+    in a set - never a second scan per unit. Paths are normalised with abspath on
+    both sides, like the caller sets are."""
+    waiting = [g for g in groups
+               if fresh_set & {os.path.abspath(p) for p in ml.unit_files(g)}]
     waiting_ids = {id(g) for g in waiting}
     return waiting, [g for g in groups if id(g) not in waiting_ids]
 
@@ -681,15 +683,10 @@ def main():
         others += [(r, p, ml.EXCLUDE_LIST_REASON) for r, p in leftover]
     unmatched = ml.find_unmatched_excludes(exclude_src, walked) if exclude_src else []
     fresh_set = {os.path.abspath(p) for _, p in fresh}
-    waiting_fresh, waiting_ph = [], []
-    for g in groups:
-        uf = {os.path.abspath(p) for p in ml.unit_files(g)}
-        if uf & ph_set:
-            waiting_ph.append(g)
-        elif uf & fresh_set:
-            waiting_fresh.append(g)
-    skip_ids = {id(w) for w in waiting_fresh + waiting_ph}
-    groups = [g for g in groups if id(g) not in skip_ids]
+    # O08: placeholders hold first (a unit with both waits as a placeholder),
+    # then fresh files - both splits through partition_by_freshness, in order.
+    waiting_ph, _rest = partition_by_freshness(groups, ph_set)
+    waiting_fresh, groups = partition_by_freshness(_rest, fresh_set)
     covered = {os.path.abspath(p) for g in waiting_fresh + waiting_ph for p in ml.unit_files(g)}
     others = [o for o in others if os.path.abspath(o[1]) not in covered]
     # a placeholder sidecar no unit claimed is still a placeholder, not just an orphan
