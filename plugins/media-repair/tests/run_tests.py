@@ -453,6 +453,88 @@ def test_scan_ctrlc_resume(w):
     return [(n, ok) for n, ok, *_ in results]
 
 
+def test_scan_ctrlc_pool_fast(w):
+    """scan.py CTRL-C-POOLS #239: real SIGINT with slow pool workers exits 130 in < 2 s.
+
+    Fail-before: on the old code the `with ThreadPoolExecutor` __exit__ waits
+    for every queued slow future, so a SIGINT mid-pool takes ~SLOW_S to exit
+    (the InterruptAfter seams alone never catch this: they fire in the drain,
+    with the pool already joined). Behavioural per P13: no new function is
+    asserted, only exit code + elapsed + journal consistency. POSIX-only
+    (os.killpg/start_new_session): skipped on native Windows, where the same
+    shutdown path (pool created outside the with-block, cancel + no-wait
+    shutdown) is exercised by the sibling in-process resume tests.
+    """
+    import signal as _signal
+    import time as _time
+    results = []
+    if sys.platform == "win32":  # os.killpg/start_new_session are POSIX-only
+        results.append(("scan: pool-fast SIGINT skipped on native Windows (POSIX-only)", True))
+        return [(n, ok) for n, ok, *_ in results]
+    try:
+        src = _scan_fixtures(w, "ctrlc-pool")
+        out = os.path.join(w, "scanout-ctrlc-pool")
+        nocache = ["--no-cache"]
+        slow = {"REPAIR_TEST_SLOW_S": "25"}
+        # reference: full run WITHOUT the slow seam, plain timing sanity.
+        r1 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0", *nocache)
+        results.append(("scan: pool-fast reference run exits 0", r1.returncode == 0))
+        if r1.returncode != 0:
+            return [(n, ok) for n, ok, *_ in results]
+        with open(os.path.join(out, "diagnose.jsonl"), "rb") as fh:
+            ref = fh.read()
+        n_ref = len([l for l in ref.splitlines() if l.strip()])
+        import shutil as _shutil
+        _shutil.rmtree(out, ignore_errors=True)
+        # warm the tool-version probe (ffmpeg -version x2) outside the timer.
+        pre = os.path.join(w, "scanout-ctrlc-pool-pre")
+        r0 = run_scan(src, "--out", pre, "--jobs", "1", "--min-age", "0", *nocache)
+        results.append(("scan: pool-fast warmup exits 0", r0.returncode == 0))
+        _shutil.rmtree(pre, ignore_errors=True)
+        env = dict(os.environ)
+        env.update(slow)
+        t0 = _time.monotonic()
+        p = subprocess.Popen([sys.executable, "-I", SCAN, src, "--out", out,
+                              "--jobs", "4", "--min-age", "0"] + nocache,
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, env=env, start_new_session=True)
+        _time.sleep(5.0)  # startup (~1-2 s) + pool window [startup, startup+25 s]
+        if p.poll() is not None:
+            _o, e = p.communicate()
+            results.append(("scan: pool-fast child still running at SIGINT", False))
+            results.append(("scan: pool-fast SIGINT detail: rc=%d %s" % (p.returncode, (e or "")[-200:]), False))
+            return [(n, ok) for n, ok, *_ in results]
+        t_sig = _time.monotonic()
+        os.killpg(p.pid, _signal.SIGINT)
+        try:
+            _o, e = p.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, _signal.SIGKILL)
+            _o, e = p.communicate()
+            results.append(("scan: pool-fast exits 130 in < 2 s (got TIMEOUT/kill)", False))
+            return [(n, ok) for n, ok, *_ in results]
+        el = _time.monotonic() - t_sig
+        _ = t0
+        results.append(("scan: pool-fast SIGINT exits 130 (rc=%d)" % p.returncode,
+                        p.returncode == 130))
+        results.append(("scan: pool-fast SIGINT exits in < 2 s (%.1fs)" % el, el < 2.0))
+        results.append(("scan: no traceback on pool-fast Ctrl+C", "Traceback" not in (e or "")))
+        jl = os.path.join(out, "diagnose.jsonl")
+        results.append(("scan: pool-fast journal kept (fsync, valid JSON lines)",
+                        os.path.isfile(jl) and all(
+                            (lambda l: not l.strip() or json.loads(l) and True)(l)
+                            for l in open(jl, encoding="utf-8"))))
+        # resume after the real SIGINT: byte-identical journal to the full run.
+        r3 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0", *nocache)
+        results.append(("scan: resume after pool-fast Ctrl+C exits 0", r3.returncode == 0))
+        with open(jl, "rb") as fh:
+            results.append(("scan: resumed journal byte-identical to the full run (%d lines)" % n_ref,
+                            fh.read() == ref))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"scan: pool-fast ctrlc ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
 def test_scan_mode_revalidates(w):
     """scan.py X-RESUME #147: a flag change re-processes (no stale fast verdicts); jobs don't move bytes."""
     results = []
@@ -1198,6 +1280,9 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_ctrlc_resume(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_scan_ctrlc_pool_fast(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_mode_revalidates(w):

@@ -2639,7 +2639,6 @@ def xresume_tests():
         os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-xresume-xdg-")
     tmp = tempfile.mkdtemp(prefix="mconv-xresume-")
     try:
-        # --- scan: interrupt + resume == full run (subprocess, real tools)
         lib = os.path.join(tmp, "lib")
         make(os.path.join(lib, "keep.mp4"), ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1"],
              w=320, h=240, r=10, d=1)
@@ -2801,6 +2800,55 @@ def xresume_tests():
         check([norm_rec(r_, libs["a"][0], libs["a"][1]) for r_ in journal(libs["a"][1])] ==
               [norm_rec(r_, libs["b"][0], libs["b"][1]) for r_ in journal(libs["b"][1])],
               "X-RESUME apply: resumed journal == full run journal (modulo time/paths)")
+
+        # --- CTRL-C-POOLS #239: real SIGINT with slow pool workers -----------
+        # Fail-before: the old `with ThreadPoolExecutor` __exit__ joins every
+        # queued slow future, so SIGINT mid-pool takes ~SLOW_S to exit (the
+        # FAIL_AFTER seam above never catches this: it fires in the drain with
+        # the pool already joined). Behavioural per P13 - exit code + elapsed
+        # + journal consistency, no new function asserted. POSIX-only
+        # (os.killpg/start_new_session): skipped on Windows, where the same
+        # shutdown path is covered by test_win_native.py.
+        if sys.platform != "win32":
+            import signal as _sig
+            import time as _t
+            libp = os.path.join(tmp, "plib")
+            make(os.path.join(libp, "p1.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+            make(os.path.join(libp, "p2.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+            make(os.path.join(libp, "p3.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+            make(os.path.join(libp, "p4.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+            for f in os.listdir(libp):
+                old(os.path.join(libp, f))
+            outp = os.path.join(tmp, "pool")
+            envp = dict(os.environ)
+            envp["MEDIA_CONVERT_SCAN_TEST_SLOW_S"] = "25"
+            pp = subprocess.Popen([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), libp,
+                                   "--out", outp, "--jobs", "4", "--progress", "on",
+                                   "--min-age", "0m", "--cache", ""],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  text=True, env=envp, start_new_session=True)
+            _t.sleep(5.0)  # startup + pool window [startup, startup+25 s]
+            if pp.poll() is not None:
+                _o, _e = pp.communicate()
+                check(False, "CTRL-C-POOLS scan: child still running at SIGINT (rc=%d)" % pp.returncode)
+            else:
+                _t_sig = _t.monotonic()
+                os.killpg(pp.pid, _sig.SIGINT)
+                try:
+                    _o, _e = pp.communicate(timeout=60)
+                except subprocess.TimeoutExpired:
+                    os.killpg(pp.pid, _sig.SIGKILL)
+                    _o, _e = pp.communicate()
+                    check(False, "CTRL-C-POOLS scan: SIGINT exits 130 in < 2 s (got TIMEOUT/kill)")
+                    _e, _t_sig = "", _t.monotonic()
+                    pp.returncode = -9
+                _el = _t.monotonic() - _t_sig
+                check(pp.returncode == 130,
+                      "CTRL-C-POOLS scan: SIGINT --jobs 4 exits 130 (rc=%s)" % pp.returncode)
+                check(_el < 2.0, "CTRL-C-POOLS scan: SIGINT exits in < 2 s (%.1fs)" % _el)
+                check("Traceback" not in (_e or ""), "CTRL-C-POOLS scan: no traceback on Ctrl+C")
+                check(os.path.isfile(os.path.join(outp, "units.jsonl")),
+                      "CTRL-C-POOLS scan: journal kept after SIGINT")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         if own_xdg:

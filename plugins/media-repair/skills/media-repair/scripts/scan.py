@@ -112,6 +112,85 @@ def _env_int(name):
         return -1
 
 
+def _env_float(name):
+    """Optional per-unit sleep in seconds (None when unset/invalid/non-positive)."""
+    try:
+        val = float(os.environ.get(name, "") or 0)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
+# CTRL-C-POOLS #239: daemon pool factory - Ctrl+C must not wait for queued
+# futures. Threads are daemon from birth (created + started by us), so the
+# interpreter can exit promptly after the handler kills the diagnose.py
+# children and flushes the journal, on every OS (macOS/Linux/Windows - no
+# signals, no setsid, no non-portable calls). The pool reimplements the two
+# ThreadPoolExecutor pieces scan.py needs (submit + shutdown with
+# cancel_futures, as_completed-compatible Future objects); worker count,
+# commit order and journal semantics are unchanged.
+class _DaemonPool:
+    def __init__(self, max_workers, name="pool"):
+        import queue
+        self._q = queue.Queue()
+        self._threads = []
+        self._shutdown = False
+        for i in range(max_workers):
+            t = threading.Thread(name="%s_%d" % (name, i), target=self._worker,
+                                 daemon=True)
+            t.start()
+            self._threads.append(t)
+
+    def _worker(self):
+        while True:
+            fut, fn, args, kwargs = self._q.get()
+            if fut is None:
+                self._q.task_done()
+                return
+            if fut.set_running_or_notify_cancel():
+                try:
+                    fut.set_result(fn(*args, **kwargs))
+                except BaseException as exc:  # noqa: BLE001 - like ThreadPoolExecutor
+                    fut.set_exception(exc)
+                    if isinstance(exc, KeyboardInterrupt):
+                        # main-thread Ctrl+C lands here too on some platforms:
+                        # unwind the worker so the handler path owns the exit.
+                        self._q.task_done()
+                        return
+            self._q.task_done()
+
+    def submit(self, fn, *args, **kwargs):
+        fut = cf.Future()
+        self._q.put((fut, fn, args, kwargs))
+        return fut
+
+    def shutdown(self, wait=True, cancel_futures=False):
+        if cancel_futures:
+            while True:
+                try:
+                    fut, _fn, _a, _k = self._q.get_nowait()
+                except Exception:
+                    break
+                fut.cancel()
+                self._q.task_done()
+        if wait:
+            self._q.join()
+        else:
+            # drop one sentinel per thread without joining: workers are daemon,
+            # so the interpreter exits even with sleepers still queued.
+            for _ in self._threads:
+                try:
+                    self._q.put_nowait((None, None, (), {}))
+                except Exception:
+                    pass
+            self._threads = []
+        self._shutdown = True
+
+
+def _daemon_pool(max_workers, name="pool"):
+    return _DaemonPool(max_workers, name)
+
+
 def _reusable(prev_rec, st, mode, apple, versions):
     """A journaled line worth reusing on resume: same content, same flags,
     same decoder.
@@ -343,9 +422,13 @@ def main():
 
     crash_after = _env_int("REPAIR_TEST_CRASH_AFTER")
     interrupt_after = _env_int("REPAIR_TEST_INTERRUPT_AFTER")
+    # CTRL-C-POOLS #239: test-only slow seam (subprocess-visible, Windows-safe).
+    slow_s = _env_float("REPAIR_TEST_SLOW_S")
 
     def run_one(item):
         path, _st0 = item
+        if slow_s is not None:
+            time.sleep(slow_s)  # keep the pool busy while the SIGINT test fires
         cmd = [sys.executable, "-I", os.path.join(HERE, "diagnose.py"), path] + diag_flags
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -402,9 +485,15 @@ def main():
     diagnosed = 0
     completed_units = 0
     fut_to_idx = {}
+    pool = None
     try:
         if todo:
-            with cf.ThreadPoolExecutor(max_workers=jobs) as pool:
+            # CTRL-C-POOLS #239: the pool is created OUTSIDE the try whose
+            # __exit__/shutdown would otherwise wait for every queued future.
+            # Daemon workers + cancel + no-wait shutdown keep exit 130 prompt
+            # (< 2 s); the diagnose.py children are killed below.
+            pool = _daemon_pool(jobs, "repair-scan")
+            try:
                 # R-PAR #165: ordered commit. Workers run in parallel, but the
                 # main thread commits (cache put + journal append + progress) in
                 # walk submission order: as each future completes its result is
@@ -459,10 +548,23 @@ def main():
                         if interrupt_after >= 0 and completed_units > interrupt_after:
                             raise KeyboardInterrupt(
                                 "simulated Ctrl+C (REPAIR_TEST_INTERRUPT_AFTER)")
+            finally:
+                # CTRL-C-POOLS #239: never let pool teardown wait for queued
+                # futures on the interrupt path (cancel + no-wait shutdown);
+                # normal completion still joins (wait=True) via shutdown().
+                if pool is not None:
+                    pool.shutdown(wait=False, cancel_futures=True)
+            pool = None
         jl_fh.flush()
         os.fsync(jl_fh.fileno())
         jl_fh.close()
     except KeyboardInterrupt:
+        if pool is not None:
+            try:
+                pool.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            pool = None
         for fut in fut_to_idx:
             fut.cancel()
         with jlock:
@@ -483,7 +585,24 @@ def main():
         print(f"repair scan interrupted after {done}/{total} files: journal kept at "
               f"{jl_path}; re-run the same command to resume",
               file=sys.stderr, flush=True)
-        sys.exit(130)
+        # CTRL-C-POOLS #239: threading._shutdown joins every non-daemon
+        # thread at interpreter exit - workers sleeping in the slow seam
+        # (or blocked in a diagnose.py pipe read) cannot be daemonized after
+        # start (RuntimeError), so the only prompt exit is os._exit: the
+        # pool is shut down without waiting above, the children are killed,
+        # the journal is flushed.
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
+        try:
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+        os._exit(130)
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
     progress(force=True)
 
     cache_hits = cache.hits() - hits_before

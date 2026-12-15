@@ -337,6 +337,20 @@ def fail_after_limit():
         return 0
 
 
+def slow_probe_s():
+    """Test-only per-probe sleep in seconds (None when unset/invalid/non-positive).
+
+    CTRL-C-POOLS #239: keeps every pool worker busy while the SIGINT test
+    fires. Subprocess-visible (env var) so it works on Windows, where the
+    pool runs in worker threads of the same process.
+    """
+    try:
+        val = float(os.environ.get("MEDIA_CONVERT_SCAN_TEST_SLOW_S", "") or 0)
+    except ValueError:
+        return None
+    return val if val > 0 else None
+
+
 def nfc(s):
     return unicodedata.normalize("NFC", s)
 
@@ -833,6 +847,10 @@ def scan(a):
             return any(motion_cache.get(s) for s in stills)
 
     def probe_one(i, root, kind, p):
+        # CTRL-C-POOLS #239 test seam: deliberately LAST in probe_one, after
+        # all real probe work - SIGINT lands while every pool thread is busy
+        # inside this sleep instead of inside an ffprobe/exiftool pipe read
+        # (whose cleanup path is what wedged exit 130 before the fix).
         rel = nfc(os.path.relpath(p, root))
         item = {"src": rel, "root": i}
         if kind == "photoslibrary":
@@ -902,6 +920,8 @@ def scan(a):
             item["video"] = video_summary(probe, hdr)
         if d.profile:
             item["profile"] = d.profile
+        if _slow_s is not None:
+            time.sleep(_slow_s)
         return _finish(item, d)
 
     # --- phase 3 driver: incremental journal + resume (X-RESUME #147) ---------
@@ -956,6 +976,7 @@ def scan(a):
     elif last_any and prog:
         _stderr("[scan 3/4] resume: settings changed, %d journaled unit(s) reprocessed" % len(last_any))
     fail_after = fail_after_limit()
+    _slow_s = slow_probe_s()  # CTRL-C-POOLS #239 test seam (None in production)
     # Serial pass: journal reuse is a cheap stat compare, done in walk order.
     # The journal identity is the pre-probe stat (P6 stat-before, same
     # discipline as the shared cache): a file that changes mid-probe is
@@ -1010,24 +1031,55 @@ def scan(a):
                 raise KeyboardInterrupt("%s=%d reached" % (FAIL_AFTER_ENV, fail_after))
 
     jf = open(jpath, "a", encoding="utf-8")
+    ex = None
     try:
         pp = _Progress(prog, "scan 3/4 probe", len(entries))
         with _phase(prog, "scan 3/4 probe"):
             if jobs > 1 and len(probe_args) > 1:
-                with ThreadPoolExecutor(max_workers=min(jobs, len(probe_args)),
-                                        thread_name_prefix="probe") as ex:
+                # CTRL-C-POOLS #239: the pool is created OUTSIDE the try whose
+                # __exit__/shutdown would otherwise wait for every queued
+                # future. On Ctrl+C we cancel + shut down WITHOUT waiting, so
+                # exit 130 is prompt (< 2 s); the journal keeps the units
+                # drained so far, in walk order.
+                ex = ThreadPoolExecutor(max_workers=min(jobs, len(probe_args)),
+                                        thread_name_prefix="probe")
+                try:
                     futs = {pos: ex.submit(probe_one, i, root, kind, p)
                             for pos, i, root, kind, p in probe_args}
                     drain(lambda pos, i, root, kind, p: futs[pos].result())
+                except KeyboardInterrupt:
+                    # CTRL-C-POOLS #239: cancel + shut down WITHOUT waiting -
+                    # the with-statement __exit__ would join every queued
+                    # future. Swallowed here: the outer handler commits the
+                    # shared cache, closes the journal and re-raises.
+                    try:
+                        ex.shutdown(wait=False, cancel_futures=True)
+                    except Exception:
+                        pass
+                    ex = None
+                    raise
+                finally:
+                    if ex is not None:
+                        ex.shutdown(wait=True)
+                    ex = None
             else:
                 drain(lambda _pos, i, root, kind, p: probe_one(i, root, kind, p))
     except KeyboardInterrupt:
+        if ex is not None:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            ex = None
         if cache is not None:  # keep the shared-cache rows probed so far
             with contextlib.suppress(Exception):
                 cache.commit()
                 cache.close()
         raise
     finally:
+        if ex is not None:
+            ex.shutdown(wait=True)
+            ex = None
         with contextlib.suppress(OSError):
             jf.close()
     if prog and (reused or restatted):
@@ -1214,7 +1266,25 @@ def main(argv=None):
     except KeyboardInterrupt:
         _stderr("interrupted: progress kept in %s; re-run the same command to resume" %
                 os.path.join(os.path.abspath(a.out), UNITS_JOURNAL))
-        return 130
+        # CTRL-C-POOLS #239: threading._shutdown joins every non-daemon
+        # thread at interpreter exit - pool workers sleeping in the slow
+        # seam (or blocked in an ffprobe/exiftool pipe read) cannot be
+        # daemonized after start (RuntimeError), so the only prompt exit is
+        # os._exit: the pool is shut down without waiting, the journal and
+        # the shared cache are flushed/closed above. In-process callers
+        # (the test suite imports scan.main) must NOT die: return 130
+        # instead of exiting when argv was passed explicitly.
+        try:
+            sys.stdout.flush()
+        except (OSError, ValueError):
+            pass
+        try:
+            sys.stderr.flush()
+        except (OSError, ValueError):
+            pass
+        if argv is not None:
+            return 130
+        os._exit(130)
     text = write_reports(plan, a.out)
     if plan.get("incremental"):
         # State pointer for the next --incremental run (only on success: an
