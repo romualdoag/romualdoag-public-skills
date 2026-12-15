@@ -355,9 +355,27 @@ def _bash_env(tmp):
     return env
 
 
+def _bash_exe():
+    # Never rely on PATH "bash": on Windows, process creation finds
+    # C:\Windows\System32\bash.exe (WSL stub, fails without distros) before
+    # PATH. Prefer Git Bash explicitly (also what the CI steps use).
+    if os.name == "nt":
+        for cand in ("C:\\Program Files\\Git\\bin\\bash.exe",
+                     "C:\\Program Files (x86)\\Git\\bin\\bash.exe"):
+            if os.path.isfile(cand):
+                return cand
+        return None
+    return shutil.which("bash") or "bash"
+
+
 def t_verify_fn_real(fail):
     """Run the REAL verify_pin/pin_for/sha256_of from windows.sh (verbatim
     block) against fixtures: truncated zip + wrong hash refused."""
+    bash = _bash_exe()
+    if bash is None:
+        print("SKIP: t_verify_fn_real (no Git Bash; "
+              "windows-native/pwsh coverage applies)")
+        return
     block = _bash_block()
     if block is None:
         fail("windows.sh integrity-helper block markers missing")
@@ -389,12 +407,12 @@ def t_verify_fn_real(fail):
                   "verify_pin \"%s\" good.zip && echo ACCEPT-wrong\n"
                   % (_sh(man_path), block, _sh(small["good"][0]),
                      _sh(small["trunc"][0]), _sh(small["wrong"][0])))
-        proc = subprocess.run(["bash", "-c", script], capture_output=True,
+        proc = subprocess.run([bash, "-c", script], capture_output=True,
                               text=True, timeout=120, env=_bash_env(tmp))
         out = proc.stdout
         if "ACCEPT-good" not in out:
             dbg = subprocess.run(
-                ["bash", "-x", "-c", "command -v bash python3 sha256sum awk wc tr; " + script],
+                [bash, "-x", "-c", "command -v bash python3 sha256sum awk wc tr; " + script],
                 capture_output=True, text=True, timeout=120,
                 env=_bash_env(tmp))
             fail("real verify_pin refuses the intact archive: rc=%d which-bash=%s "
@@ -413,7 +431,7 @@ def t_verify_fn_real(fail):
                 "verify_pin \"%s\" good.zip && echo ACCEPT-crlf\n"
                 % (block, hashlib.sha256(small["good"][1]).hexdigest(),
                    len(small["good"][1]), _sh(small["good"][0])))
-        proc = subprocess.run(["bash", "-c", crlf], capture_output=True,
+        proc = subprocess.run([bash, "-c", crlf], capture_output=True,
                               text=True, timeout=120, env=_bash_env(tmp))
         if "ACCEPT-crlf" not in proc.stdout:
             fail("real verify_pin refuses the intact archive when the pin "
@@ -428,7 +446,7 @@ def t_verify_fn_real(fail):
         bs = ("set -u\nTOOLS_JSON=\"%s\"\n%s\n"
               "verify_pin \"%s\" good.zip && echo ACCEPT-bs\n"
               % (_sh(man_path), block, _sh(bspath)))
-        proc = subprocess.run(["bash", "-c", bs], capture_output=True,
+        proc = subprocess.run([bash, "-c", bs], capture_output=True,
                               text=True, timeout=120, env=_bash_env(tmp))
         if "ACCEPT-bs" not in proc.stdout:
             fail("real verify_pin refuses the intact archive under a "
