@@ -2179,6 +2179,132 @@ def g5_exclude_list():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def rollback_guard_tests():
+    """ROLLBACK-GUARD (#226): exclusive link placement, committing undo.
+
+    Fails on the pre-#226 code: _link_new falls back to os.rename (a file
+    created in the window is silently overwritten); undo.py silently ignores
+    items left in `committing` (the original already in media-convert-backup/).
+    Synthetic only, no ffmpeg needed (hand-written journals, injected faults).
+    """
+    import errno
+    import unittest.mock as mock
+    import apply as ap
+    tmp = tempfile.mkdtemp(prefix="mconv-rbguard-")
+    try:
+        # --- _link_new: a target created in the window is never overwritten
+        staged = os.path.join(tmp, "staged.mp4")
+        final = os.path.join(tmp, "final.mp4")
+        with open(staged, "wb") as fh:
+            fh.write(b"converted-bytes")
+
+        def no_hardlinks(src, dst):
+            raise OSError(errno.EXDEV, "Invalid cross-device link")
+
+        real_lexists = os.path.lexists
+        planted = []
+
+        def lying_lexists(path):
+            if path == final and not planted:
+                # another process creates `final` after our check: the old
+                # os.rename fallback silently overwrote it.
+                planted.append(True)
+                with open(final, "wb") as fh:
+                    fh.write(b"foreign-bytes")
+                return False
+            return real_lexists(path)
+
+        def place(staged, final):
+            """ap._link_new guarded: old code raises other OSErrors or overwrites."""
+            try:
+                ap._link_new(staged, final)
+                return "placed"
+            except FileExistsError:
+                return "refused"
+            except OSError as e:
+                return "error:%r" % (e,)
+
+        def restage():
+            with open(staged, "wb") as fh:
+                fh.write(b"converted-bytes")
+
+        with mock.patch("os.link", side_effect=no_hardlinks), \
+                mock.patch("os.path.lexists", side_effect=lying_lexists):
+            outcome = place(staged, final)
+        check(outcome == "refused" and open(final, "rb").read() == b"foreign-bytes"
+              and os.path.isfile(staged),
+              "ROLLBACK-GUARD link: target created in the window is kept, tmp staged, "
+              "FileExistsError raised (got %s)" % outcome)
+        os.remove(final)
+
+        # --- _link_new: the no-hardlink fallback still places files, exclusively
+        restage()
+        with mock.patch("os.link", side_effect=no_hardlinks):
+            outcome = place(staged, final)
+        check(outcome == "placed" and os.path.isfile(final)
+              and open(final, "rb").read() == b"converted-bytes"
+              and not os.path.lexists(staged),
+              "ROLLBACK-GUARD link: copy fallback places the file and drops the tmp "
+              "(got %s)" % outcome)
+        restage()
+        with mock.patch("os.link", side_effect=no_hardlinks):
+            outcome = place(staged, final)
+        check(outcome == "refused" and open(final, "rb").read() == b"converted-bytes",
+              "ROLLBACK-GUARD link: pre-existing target refuses (never overwrites)")
+
+        # --- undo: an item left in `committing` is restored, not ignored
+        lib = os.path.join(tmp, "lib")
+        os.makedirs(os.path.join(lib, "media-convert-backup"))
+        src = os.path.join(lib, "clip.mov")
+        backup = os.path.join(lib, "media-convert-backup", "clip.mov")
+        original = b"original-bytes-" * 100
+        with open(backup, "wb") as fh:
+            fh.write(original)
+        import hashlib
+        sha = hashlib.sha256(original).hexdigest()
+        plan_dir = os.path.join(tmp, "plan")
+        os.makedirs(plan_dir)
+        rec = {"op": "convert", "id": "c1", "src": src, "target": os.path.join(lib, "clip.mp4"),
+               "rule": "E1", "class": "reencode", "mode": "replace",
+               "tool_versions": {}, "backup": backup,
+               "backup_root": os.path.join(lib, "media-convert-backup"),
+               "status": "committing", "src_sha256": sha, "subtitle_sidecars": []}
+        with open(os.path.join(plan_dir, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), plan_dir],
+                           capture_output=True, text=True)
+        check(r.returncode == 0 and "[c1] undone" in r.stdout
+              and os.path.isfile(src) and open(src, "rb").read() == original
+              and not os.path.lexists(backup),
+              "ROLLBACK-GUARD undo: committing item restored from the backup "
+              "(rc=%s out=%s)" % (r.returncode, r.stdout[-300:]))
+
+        # --- undo: a committing item with a missing backup is refused loudly, never silent
+        rec2 = dict(rec, id="c2", src=os.path.join(lib, "gone.mov"),
+                    backup=os.path.join(lib, "media-convert-backup", "gone.mov"))
+        with open(os.path.join(plan_dir, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec2) + "\n")
+        r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), plan_dir],
+                           capture_output=True, text=True)
+        check(r.returncode == 1 and "[c2] refused" in r.stdout
+              and "interrupted while committing" in r.stdout,
+              "ROLLBACK-GUARD undo: committing item without a backup is refused, not ignored "
+              "(rc=%s out=%s)" % (r.returncode, r.stdout[-300:]))
+
+        # --- undo: a committing record without src_sha256 (older journal) is refused, not lost
+        rec3 = dict(rec2, id="c3")
+        del rec3["src_sha256"]
+        with open(os.path.join(plan_dir, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec3) + "\n")
+        r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), plan_dir],
+                           capture_output=True, text=True)
+        check(r.returncode == 1 and "[c3] refused" in r.stdout,
+              "ROLLBACK-GUARD undo: committing record without src_sha256 is refused loudly "
+              "(rc=%s out=%s)" % (r.returncode, r.stdout[-300:]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def cprog_tests():
     """C-PROG #127: stderr progress (i/N + phase heartbeat + ffmpeg -progress intra-encode).
 
@@ -3163,6 +3289,7 @@ if __name__ == "__main__":
         cwal_tests()
         n4b_tests()
         x03_tests()
+        rollback_guard_tests()
         win_placeholder_tests()
         g2_excludes()
         c05_docs()

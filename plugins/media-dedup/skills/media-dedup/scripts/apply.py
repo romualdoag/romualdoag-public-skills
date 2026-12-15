@@ -494,6 +494,24 @@ def quarantine_target(path, root, qdir):
     return os.path.join(qroot, rel), qroot
 
 
+def _recovered(path, expected, manifest):
+    """True when `expected` is the crashed-run quarantine copy of `path`.
+
+    A crash between the move and the journal write leaves the origin gone and
+    the destination in place with no journal record. Trust it only when the
+    bytes still match the plan (a foreign file at the expected path must never
+    count as done). Rare path: hashing runs only for a missing origin whose
+    expected target exists without a journal record.
+    """
+    digest = manifest.get(path, {}).get("sha256")
+    if digest is None:
+        return False
+    try:
+        return sha256(expected) == digest
+    except OSError:
+        return False
+
+
 def analyse_group(gi, g, plan, refs, qdir, live, already_moved=None):
     """-> (jobs, problems). jobs = [(unit_id, role, src, dst, quarantine_root)] for files still to move.
 
@@ -524,6 +542,9 @@ def analyse_group(gi, g, plan, refs, qdir, live, already_moved=None):
         # a file gone from its original whose expected quarantine target exists on
         # disk is also done (a crashed first run, or a dropped journal record) -
         # but recorded for the merge resolver so the donor still resolves later.
+        # without a journal record only hash-verified content counts (a crash
+        # between the move and the journal write): anything else stays a refusal
+        # and is never trusted.
         todo_here = []
         for role, p in files:
             if os.path.lexists(p):
@@ -535,6 +556,9 @@ def analyse_group(gi, g, plan, refs, qdir, live, already_moved=None):
                 todo_here.append((role, p))
                 continue
             if p in done_srcs and os.path.lexists(expected):
+                if already_moved is not None:
+                    already_moved[p] = expected
+            elif os.path.lexists(expected) and _recovered(p, expected, plan["manifest"]):
                 if already_moved is not None:
                     already_moved[p] = expected
             else:
@@ -690,10 +714,15 @@ def main(argv=None):
                     merged, extra_notes = _apply_merge(g, merge_ops, done, jf, moved)
                     merge_notes.extend(extra_notes)
             except Exception as e:  # noqa: BLE001 - roll the group back
-                for j in reversed(done):
-                    move_file(j[3], j[2], plan["manifest"][j[2]]["sha256"])
-                    prune_empty(os.path.dirname(j[3]), os.path.dirname(j[4]))
-                refused.append((g["keeper"], ["failed and rolled back: %s" % e]))
+                try:
+                    for j in reversed(done):
+                        move_file(j[3], j[2], plan["manifest"][j[2]]["sha256"])
+                        prune_empty(os.path.dirname(j[3]), os.path.dirname(j[4]))
+                except Exception as re:  # noqa: BLE001 - a failed rollback must not escape main()
+                    refused.append((g["keeper"], ["failed and rolled back: %s; ROLLBACK FAILED: %s "
+                                                 "(group left split, fix by hand)" % (e, re)]))
+                else:
+                    refused.append((g["keeper"], ["failed and rolled back: %s" % e]))
                 continue
             for unit, role, src, dst, qroot in done:
                 m = plan["manifest"][src]

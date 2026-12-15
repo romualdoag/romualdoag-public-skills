@@ -37,8 +37,12 @@ def restore_unit(rs):
             ap.move_file(r["dst"], r["src"], r["sha256"])
             done.append(r)
     except Exception as e:  # noqa: BLE001
-        for r in reversed(done):
-            ap.move_file(r["src"], r["dst"], r["sha256"])
+        try:
+            for r in reversed(done):
+                ap.move_file(r["src"], r["dst"], r["sha256"])
+        except Exception as re:  # noqa: BLE001 - a failed rollback must not escape the worker
+            return None, RuntimeError("failed: %s; ROLLBACK FAILED: %s "
+                                      "(unit left split, fix by hand)" % (e, re))
         return None, e
     return done, None
 
