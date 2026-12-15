@@ -397,8 +397,11 @@ def t_verify_fn_real(fail):
                 ["bash", "-x", "-c", "command -v bash python3 sha256sum awk wc tr; " + script],
                 capture_output=True, text=True, timeout=120,
                 env=_bash_env(tmp))
-            fail("real verify_pin refuses the intact archive: %s\nTRACE: %s"
-                 % (proc.stderr[-500:], dbg.stderr[-3000:]))
+            fail("real verify_pin refuses the intact archive: rc=%d which-bash=%s "
+                 "stdout=%r stderr=%r dbg-rc=%s dbg-out=%r dbg-err=%r script=%r"
+                 % (proc.returncode, shutil.which("bash"), proc.stdout[-500:],
+                    proc.stderr[-500:], dbg.returncode, dbg.stdout[-500:],
+                    dbg.stderr[-3000:], script[:600]))
         if "ACCEPT-trunc" in out:
             fail("real verify_pin ACCEPTS the truncated zip (must refuse)")
         if "ACCEPT-wrong" in out:
