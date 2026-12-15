@@ -643,6 +643,11 @@ def owal_tests(w):
         j1 = mask_time(mask_roots(open(f"{out1}/journal.jsonl").read(), lib1, out1, dest1))
         j4 = mask_time(mask_roots(open(f"{out2}/journal.jsonl").read(), lib2, out2, dest2))
         r["OWAL apply journal identical (N=1 vs N=4, time masked)"] = j1 == j4
+        if j1 != j4 and os.environ.get("CI"):
+            import difflib as _dl
+            print("OWAL-DEBUG apply twins differ:")
+            print("\n".join(_dl.unified_diff(j1.splitlines(), j4.splitlines(),
+                                             "jobs1", "jobs4", lineterm=""))[:2000])
         r["OWAL complete journal keeps no pending intentions"] = \
             "pending" not in actions(f"{out1}/journal.jsonl") \
             and "pending" not in actions(f"{out2}/journal.jsonl")
