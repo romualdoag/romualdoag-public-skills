@@ -293,6 +293,16 @@ def ext_of(p):
     return os.path.splitext(p)[1].lower().lstrip(".")
 
 
+def _is_fresh(path, now, min_age_s):
+    """True when `path` was modified less than `min_age_s` seconds ago."""
+    if not min_age_s:
+        return False
+    try:
+        return now - os.stat(path).st_mtime < min_age_s
+    except OSError:
+        return False
+
+
 def is_placeholder(path):
     # shared helper (#227): macOS dataless flag, Windows Cloud Files attributes
     # (st_file_attributes) or a sparse cloud stub - one gate for every OS.
@@ -353,10 +363,17 @@ def file_rec(path, root, role, cache=None, min_age_s=0, ident=None):
 def stem_groups(files):
     """Group by directory + stem: used ONLY for the S09 exclusion (fail-closed).
 
-    Any file carrying a Live Photo ContentIdentifier excludes its whole
-    folder+stem unit (still AND motion file plus sidecars): a same-stem still
-    whose own metadata carries no ID is still never analysed. The scan itself
-    groups by capture instead (shared builder, one unit = one capture)."""
+    A file carrying a HEIC brand/extension or an Apple ContentIdentifier/MediaGroupUUID
+    excludes its whole folder+stem unit (still AND motion file plus sidecars): a
+    same-stem still whose own metadata carries no marker is still never analysed.
+    The same rule also closes the reused-counter hole (#238): two same-stem files
+    taken years apart (IMG_1234.jpg + IMG_1234.MOV, camera counter restart) share
+    the stem key, so an unreadable (fresh) member holds the other one back instead
+    of letting it through while its pair is still syncing. True separation of
+    different captures sharing a stem belongs to the real grouping (shared capture
+    builder, one unit = one capture); here fail-closed wins over precision.
+    Runs on basenames (NFC + casefold), so Windows/macOS spelling variants stay
+    in the same unit; the exclusion records the hit's detail on every member."""
     by_dir = defaultdict(list)
     for root, p in files:
         by_dir[os.path.dirname(p)].append((root, p))
@@ -390,12 +407,34 @@ def stem_groups(files):
 
 def find_excluded(files, prog=None, cache=None, min_age_s=0):
     """Return ([{path, rel, reason, detail}], unreadable paths). Reads metadata/headers only,
-    through the shared content cache (S-RESUME2 #202) like the grouping phase."""
+    through the shared content cache (S-RESUME2 #202) like the grouping phase.
+
+    P4-CORRECT (#238): files modified in the last `min_age_s` seconds (fresh,
+    still syncing/extracting) and cloud placeholders are NEVER read - not even
+    for the fail-closed exclusion. Reading a fresh file would hash an unsettled
+    write into the shared cache and mis-exclude (or mis-include) it; reading a
+    placeholder would trigger the cloud download. They are reported via
+    `unreadable` so the caller holds back their whole stem unit, exactly like a
+    file whose metadata could not be verified. `roots` maps every walked path
+    (media or not) so sidecar-only stems keep their rel dir.
+    """
     roots = {p: r for r, p in files}
-    media = [p for _, p in files if ext_of(p) in ml.MEDIA_EXT and not is_placeholder(p)]
+    now = time.time()
+    deferred = set()
+    media = []
+    for _, p in files:
+        if ext_of(p) not in ml.MEDIA_EXT:
+            continue
+        if is_placeholder(p):
+            deferred.add(p)
+            continue
+        if _is_fresh(p, now, min_age_s):
+            deferred.add(p)
+            continue
+        media.append(p)
     meta = exiftool_batched(media, prog, extra=["-FileType", "-MIMEType", "-ContentIdentifier", "-MediaGroupUUID"],
                             cache=cache, min_age_s=min_age_s)
-    why, unreadable = {}, set()
+    why, unreadable = {}, set(deferred)
     for p in media:
         m = meta.get(os.path.abspath(p))
         h = exclusion.heic_reason(p, m)
@@ -405,12 +444,21 @@ def find_excluded(files, prog=None, cache=None, min_age_s=0):
             unreadable.add(p)
         elif exclusion.content_id(m):
             why[p] = "Live Photo (Apple ContentIdentifier %s)" % exclusion.content_id(m)
-    # a unit (same directory + stem: JPG+MOV, HEIC+MOV, sidecars) is excluded as a whole
+    # P6-CORRECT (#238): a stem unit is excluded, or held back, as a whole. A hit
+    # (HEIC marker, Live Photo ID) excludes every member with the hit's detail;
+    # an unreadable member (fresh file never read, placeholder never touched, or
+    # metadata that could not be verified) holds back the whole unit: a reused
+    # camera counter (IMG_1234.jpg settled + IMG_1234.MOV fresh, years apart)
+    # must not let the settled file through while its stem pair is still syncing.
     for g in stem_groups(files):
         hit = [m for m in g["members"] if m in why]
         if not hit:
             if any(m in unreadable for m in g["members"]):
-                unreadable.update(g["members"])  # cannot rule out a Live pair: the whole unit waits
+                # cannot rule out a Live pair, or a reused-counter sibling still
+                # syncing: the whole stem unit waits, never half of it (#238).
+                for m in g["members"]:
+                    if m not in why:
+                        unreadable.add(m)
             continue
         for m in g["members"] + g["sidecars"]:
             if m not in why:
@@ -486,6 +534,10 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
     """Classify every member of one unit. Returns the unit dict (tier, frames, evidence...)."""
     members = g["members"]
     hw = hwstate["method"] if hwstate else None
+    # P5-CORRECT (#238): one dead hwaccel backend spawns 2 ffmpeg invocations
+    # per chunk; memorize the failure per scan so later chunks (and later units)
+    # go straight to CPU.
+    hw_failed = hwstate.setdefault("failed", set()) if hwstate else None
     notes = []
     has_other_image = any(ext_of(p) not in ml.VIDEO_EXT and ext_of(p) not in ml.RAW_EXT for p in members)
     frame_rows, member_results = [], []
@@ -524,7 +576,7 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
         if is_video:
             pngs = [os.path.join(work, "%s_%d_%d.png" % (uid, mi, idx)) for idx in range(len(times))]
             oks, fell_back = fr.extract_video_frames(path, times, pngs, batch=a.extract_batch,
-                                                     hwaccel=hw)
+                                                     hwaccel=hw, _hw_failed=hw_failed)
             if fell_back and hwstate is not None:
                 with hwstate["lock"]:
                     if not hwstate["warned"]:
@@ -1235,8 +1287,24 @@ def main(argv=None):
                          "verified, so nothing was scanned.\n" % exc)
         return 3
     excl_paths = {e["path"] for e in excluded}
+    # fresh/placeholder members land in `unreadable` without any read (#238):
+    # their reason says why they wait instead of blaming unreadable metadata.
+    # The whole stem unit waits together, so expand the check to stem siblings:
+    # a settled same-stem file waits with its fresh pair (reused camera
+    # counter), and vice versa - neither reason invents a verdict.
+    stem_of = {}
+    for g in stem_groups(files):
+        for m in g["members"]:
+            stem_of[m] = g["members"]
     for p in sorted(unreadable):
-        skipped.append({"path": p, "reason": "metadata unreadable: Live Photo/HEIC exclusion cannot be verified"})
+        sibs = stem_of.get(p, [p])
+        if any(is_placeholder(q) or (a.min_age and _is_fresh(q, now, a.min_age * 60))
+               for q in sibs):
+            reason = ml.unit_skip_reason(sibs, now, a.min_age * 60) or \
+                "metadata unreadable: Live Photo/HEIC exclusion cannot be verified"
+            skipped.append({"path": p, "reason": reason})
+        else:
+            skipped.append({"path": p, "reason": "metadata unreadable: Live Photo/HEIC exclusion cannot be verified"})
     files = [(r, p) for r, p in files if p not in excl_paths and p not in unreadable]
     for root, p in files:
         if ext_of(p) in ml.MEDIA_EXT or ext_of(p) in ml.SIDECAR_EXT:
@@ -1336,6 +1404,7 @@ def main(argv=None):
     # inference settings match; membership (roots, --min-age, --exclude-list) is
     # reconciled instead: dropped units are forgotten, new files are scanned.
     resume, jmap = False, {}
+    fresh_reset = False  # settings changed: journal already truncated to the new header above
     if a.no_resume:
         if os.path.exists(journal_path):
             sys.stderr.write("resume: --no-resume: ignoring %s (full rescan)\n" % journal_path)
@@ -1343,9 +1412,42 @@ def main(argv=None):
         old, jmap, torn = load_journal(journal_path)
         diff = header_diff(old, want_journal)
         if diff:
-            sys.stderr.write("resume: journal settings changed (%s): reprocessing every unit\n"
-                             % ", ".join(diff))
-            jmap = {}
+            # P7-CORRECT (#238): the 304/787 report said "units.jsonl kept for
+            # reference" while opening the journal with "w". The journal is the
+            # resume state, not a reference copy: on settings change it is
+            # TRUNCATED to header-only before the first unit is appended (a
+            # crash then resumes an empty journal, never a mix of old and new
+            # verdicts), and the old verdicts are preserved next to it as
+            # units.jsonl.prev (same basename the message names).
+            prev_path = journal_path + ".prev"
+            try:
+                if os.path.isfile(journal_path):
+                    shutil.copyfile(journal_path, prev_path)
+            except OSError as exc:
+                sys.stderr.write("resume: could not preserve %s (%s); "
+                                 "keeping the old journal untouched\n"
+                                 % (JOURNAL_NAME, exc))
+                jmap = {}
+                diff = []
+            else:
+                try:
+                    jf_keep = open(journal_path, "w", encoding="utf-8")
+                    jf_keep.write(json.dumps({"type": "header", "settings": want_journal},
+                                             sort_keys=True, ensure_ascii=False) + "\n")
+                    jf_keep.flush()
+                    os.fsync(jf_keep.fileno())
+                    jf_keep.close()
+                except OSError as exc:
+                    sys.stderr.write("resume: could not reset %s (%s); "
+                                     "keeping the old journal untouched\n"
+                                     % (JOURNAL_NAME, exc))
+                    jmap = {}
+                    diff = []
+                else:
+                    sys.stderr.write("resume: journal settings changed (%s): reprocessing every unit "
+                                     "(%s kept for reference)\n" % (", ".join(diff), JOURNAL_NAME + ".prev"))
+                    jmap = {}
+                    fresh_reset = True
         else:
             resume = True
             if torn:
@@ -1374,10 +1476,10 @@ def main(argv=None):
         sys.stderr.write("resume: reusing %d/%d units from %s\n"
                          % (n_resumed, len(tasks), JOURNAL_NAME))
     try:
-        jf = open(journal_path, "a" if resume else "w", encoding="utf-8")
+        jf = open(journal_path, "a" if (resume or fresh_reset) else "w", encoding="utf-8")
     except OSError as exc:
         sys.exit("cannot write the journal %s: %s" % (journal_path, exc))
-    if not resume:
+    if not resume and not fresh_reset:
         jf.write(json.dumps({"type": "header", "settings": want_journal},
                             sort_keys=True, ensure_ascii=False) + "\n")
         jf.flush()

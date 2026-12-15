@@ -70,10 +70,27 @@ def dense_times(duration, rate):
 
 
 def scene_times(path, threshold=0.3, timeout=3600, hwaccel=None):
+    """Scene-change instants of a video (pts_time values of select/showinfo hits).
+
+    SKILL.md promises a warning + explicit-CPU retry when hwaccel decode fails,
+    and the extract path retries per chunk; scene detection runs before it, so it
+    applies the same rule once, up front: a failed hwaccel probe warns
+    (hwaccel_fallback) and retries on CPU. A failed CPU probe returns [] (the
+    even-points grid still samples the video) instead of silently masking a
+    broken decode as "no scene changes".
+    """
     cmd = ["ffmpeg", "-nostdin", "-hide_banner"] + hwaccel_input_args(hwaccel) + \
         ["-i", path, "-an", "-vf",
          "select='gt(scene,%g)',showinfo" % threshold, "-f", "null", "-"]
     p = run(cmd, timeout)
+    if p.returncode != 0 and hwaccel is not None:
+        sys.stderr.write("warning: hwaccel_fallback: scene detection with %s failed; "
+                         "retried on CPU\n" % hwaccel)
+        p = run(["ffmpeg", "-nostdin", "-hide_banner", "-i", path, "-an", "-vf",
+                 "select='gt(scene,%g)',showinfo" % threshold, "-f", "null", "-"],
+                timeout)
+    if p.returncode != 0:
+        return []
     return sorted(float(m) for m in re.findall(r"pts_time:([0-9.]+)", p.stderr))
 
 
@@ -166,7 +183,8 @@ def extract_image(path, out_png):
 
 
 def extract_video_frame(path, t, out_png, hwaccel=None):
-    oks, _ = extract_video_frames(path, [t], [out_png], batch=1, hwaccel=hwaccel)
+    oks, _ = extract_video_frames(path, [t], [out_png], batch=1, hwaccel=hwaccel,
+                                  _hw_failed=set())
     return oks[0]
 
 
@@ -185,13 +203,19 @@ def _extract_chunk(path, times, out_pngs, hwaccel=None, timeout=300):
     return [os.path.isfile(o) and os.path.getsize(o) > 0 for o in out_pngs]
 
 
-def extract_video_frames(path, times, out_pngs, batch=None, hwaccel=None, timeout=300):
+def extract_video_frames(path, times, out_pngs, batch=None, hwaccel=None, timeout=300,
+                         _hw_failed=None):
     """Extract one PNG per instant with ceil(n/batch) ffmpeg invocations.
 
     Returns (oks, fell_back): per-frame success, and whether a failed hwaccel
     chunk was retried on explicit CPU (never a re-resolved `auto`). The
     FAIL_HW seam pretends every hwaccel chunk fails, so the CPU retry is
     exercisable where no GPU exists.
+
+    `_hw_failed` is an optional `set` the caller owns: the first failed hwaccel
+    chunk adds `hwaccel` to it and later chunks skip the doomed backend and go
+    straight to CPU instead of spawning 2 ffmpeg invocations per chunk (#238:
+    one failure already proves the backend unusable for this file).
     """
     n = len(times)
     if n == 0:
@@ -202,10 +226,11 @@ def extract_video_frames(path, times, out_pngs, batch=None, hwaccel=None, timeou
         raise ValueError("batch must be >= 1, got %r" % (batch,))
     if len(out_pngs) != n:
         raise ValueError("times (%d) and outputs (%d) must match" % (n, len(out_pngs)))
+    skip_hw = hwaccel is not None and _hw_failed is not None and hwaccel in _hw_failed
     oks, fell_back = [False] * n, False
     for start in range(0, n, batch):
         sl = slice(start, start + batch)
-        if hwaccel is None:
+        if hwaccel is None or skip_hw:
             chunk_ok = _extract_chunk(path, times[sl], out_pngs[sl], None, timeout)
         else:
             k = min(start + batch, n) - start
@@ -217,6 +242,9 @@ def extract_video_frames(path, times, out_pngs, batch=None, hwaccel=None, timeou
                 cpu_ok = _extract_chunk(path, times[sl], out_pngs[sl], None, timeout)
                 if any(c and not h for c, h in zip(cpu_ok, hw_ok)):
                     fell_back = True
+                if _hw_failed is not None:
+                    _hw_failed.add(hwaccel)
+                    skip_hw = True
                 chunk_ok = cpu_ok
         oks[sl] = chunk_ok
     return oks, fell_back

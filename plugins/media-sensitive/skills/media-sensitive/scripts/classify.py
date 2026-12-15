@@ -213,6 +213,14 @@ def softmax(x):
 class RealBackend:
     name = "onnx"
 
+    # P8-CORRECT (#238): the session only tries the requested backend when the
+    # installed build provides it; the effective backend is read back from the
+    # session, so the recorded `gpu_used`/`execution_providers` describe what
+    # ran, never what was asked. Without this a silent CPU fallback records GPU.
+    def _mk_session(self, ort, opts, path, providers):
+        sess = ort.InferenceSession(path, opts, providers=list(providers))
+        return sess, list(sess.get_providers())
+
     def __init__(self, models_dir, manifest=fm.DEFAULT_MANIFEST, second_opinion=True,
                  gpu_provider="cpu"):
         try:
@@ -235,18 +243,35 @@ class RealBackend:
         except Exception:
             available = [CPU_EP]
         self.gpu_requested = normalize_gpu_provider(gpu_provider)
-        self.providers, self.gpu_used, self.gpu_warning = resolve_execution_providers(
+        _providers, _sel, self.gpu_warning = resolve_execution_providers(
             self.gpu_requested, available)
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
-        self.det = ort.InferenceSession(fm.model_path(models_dir, self.entries["detector"]), opts,
-                                        providers=list(self.providers))
+        self.det, det_eps = self._mk_session(
+            ort, opts, fm.model_path(models_dir, self.entries["detector"]), _providers)
         self.sec = None
+        sec_eps = []
         if second_opinion:
             e = self.entries["second-opinion"]
-            self.sec = ort.InferenceSession(fm.model_path(models_dir, e), opts,
-                                            providers=list(self.providers))
+            self.sec, sec_eps = self._mk_session(ort, opts, fm.model_path(models_dir, e), _providers)
             self.pre = e["preprocess"]
+        if self.sec is not None and set(sec_eps) != set(det_eps):
+            raise BackendUnavailable("detector and second-opinion sessions disagree on providers "
+                                     "(%s vs %s)" % (det_eps, sec_eps))
+        # P8-CORRECT (#238): the recorded backend is read back from the session,
+        # never the request: onnxruntime falls back to CPU silently when the
+        # requested EP has no kernel, so `gpu_used`/`execution_providers` must
+        # describe what runs. A disagreement between the two sessions (one fell
+        # back, the other did not) refuses instead of recording a split verdict.
+        self.providers = det_eps
+        self.gpu_used = _sel
+        if _sel != "cpu" and not any(ep != CPU_EP for ep in det_eps):
+            # the requested EP is gone at session level: it fell back to CPU.
+            self.gpu_used = "cpu"
+            if not self.gpu_warning:
+                self.gpu_warning = ("GPU provider %r fell back to CPU at session level "
+                                    "(install the matching onnxruntime build to use it)"
+                                    % (self.gpu_requested,))
         self.info = {"backend": "onnx",
                      "models": {r: {"name": e["name"], "sha256": e["sha256"]} for r, e in self.entries.items()},
                      "gpu_provider": self.gpu_requested, "gpu_used": self.gpu_used,

@@ -64,12 +64,16 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    `--progress on|off` (default `on`) prints per-model `fetch: [i/N] name` plus
    throttled `fetch: <name>: X/Y MB` byte counters to stderr only.
 3. **Scan** - `python3 scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
-   `--sensitive-at`, `--review-at`, `--min-age`, `--no-second-opinion` (nothing can then be
+   `--sensitive-at`, `--review-at` (both move only detector bars: the
+   second-opinion bars stay at their calibrated values, so a flagged frame
+   always carries a corroborating second opinion >= 0.30 - S-TIE2 #177 / S04
+   #46; `sensitive` still needs the 0.50/0.30 bars), `--min-age`, `--no-second-opinion` (nothing can then be
    `sensitive` or `review`: every frame `safe` per S-TIE2 #177), `--no-blur`, `--cache FILE` (shared content cache; default under the user
    cache dir - a second scan of an unchanged library re-hashes 0 files and
    re-reads ~0 metadata rows (S-RESUME2 #202: the Live/HEIC exclusion and the
-   grouping metadata go through the cache, so the 2nd run is ~100% exiftool
-   hits and spawns almost no exiftool; a young file or a
+   grouping metadata go through the cache, so the 2nd run re-hits the stored
+   rows and spawns no metadata exiftool for unchanged files (a fresh file is
+   never read at all - not even for the exclusion - and a
    cloud placeholder holds back its WHOLE unit). The cache holds file hashes (paths with sizes
    and SHA-256) plus the exiftool tag rows already read for exclusion/grouping
    (keyed by file stat + exiftool version; files younger than `--min-age` are
@@ -88,7 +92,10 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    **resumes**: units whose files are untouched are reused without re-running
    the models (interrupting mid-run and resuming gives byte-identical
    `plan.json`/`report.csv`, for any `--jobs N`); a changed threshold
-   reprocesses everything with a warning, `--no-resume` forces a full rescan.
+   truncates the journal to the new header first and reprocesses everything
+   (the old verdicts are kept next to it as `units.jsonl.prev`, named in the
+   warning; a kill mid-reprocessing resumes empty, never mixed),
+   `--no-resume` forces a full rescan.
    `--incremental` (issue #205) scans only new/modified units at full cost
    (complete outputs plus a `plan.json: incremental` block, a summary line
    and the `OUTDIR/scan-state.json` pointer - or `--state-file`); `--since
@@ -103,7 +110,10 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    available of CUDA, DirectML, CoreML, else CPU), `cuda` (NVIDIA),
    `dml`/`directml` (Windows DirectX 12), `coreml` (macOS). A GPU backend runs
    only when the installed onnxruntime build provides it; otherwise the scan
-   warns on stderr and falls back to CPU. Nothing GPU-related is ever
+   warns on stderr and falls back to CPU. The recorded backend is read back
+   from the session, never the request (a silent CPU fallback records CPU
+   with a session-level warning; the two sessions disagreeing refuses the run
+   instead of a split verdict). Nothing GPU-related is ever
    installed without consent: per-OS/vendor installs are
    Linux+NVIDIA: `pip install onnxruntime-gpu==PIN` into the skill venv
    (PIN = onnxruntime pin for your Python - 3.9: 1.19.2, 3.10: 1.23.2,
@@ -139,7 +149,9 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    GPU), `videotoolbox` (macOS, no driver), `auto` (first method for the OS,
    else CPU). A backend runs only when `ffmpeg -hwaccels` lists it; a runtime
    failure warns (`hwaccel_fallback: <backend> ...`) and retries the frames on
-   explicit CPU (never re-resolves `auto`). Nothing is installed, no driver,
+   explicit CPU (never re-resolves `auto`); scene detection applies the same
+   rule once up front, and later chunks go straight to CPU after the first
+   failure (no 2-spawns-per-chunk loop). Nothing is installed, no driver,
    no admin: the stock ffmpeg already reports these methods (Gyan Full on
    Windows); `check_prereqs.sh --json` reports the `hw-decode-*` rows and the
    methods this ffmpeg sees. The backend is recorded in
