@@ -365,10 +365,10 @@ def t_verify_fn_real(fail):
              "size": len(small["good"][1])}]}
         with open(man_path, "w", encoding="utf-8") as fh:
             json.dump(man_small, fh)
-        script = ("set -u\nTOOLS_JSON=%s\n%s\n"
-                  "verify_pin %s good.zip && echo ACCEPT-good\n"
-                  "verify_pin %s good.zip && echo ACCEPT-trunc\n"
-                  "verify_pin %s good.zip && echo ACCEPT-wrong\n"
+        script = ("set -u\nTOOLS_JSON=\"%s\"\n%s\n"
+                  "verify_pin \"%s\" good.zip && echo ACCEPT-good\n"
+                  "verify_pin \"%s\" good.zip && echo ACCEPT-trunc\n"
+                  "verify_pin \"%s\" good.zip && echo ACCEPT-wrong\n"
                   % (man_path, block, small["good"][0], small["trunc"][0],
                      small["wrong"][0]))
         proc = subprocess.run(["bash", "-c", script], capture_output=True,
@@ -387,7 +387,7 @@ def t_verify_fn_real(fail):
         # pin lookup ending in CR must still verify an intact file.
         crlf = ("set -u\n%s\n"
                 "pin_for() { printf '%%s %%s\\r' '%s' '%d'; }\n"
-                "verify_pin %s good.zip && echo ACCEPT-crlf\n"
+                "verify_pin \"%s\" good.zip && echo ACCEPT-crlf\n"
                 % (block, hashlib.sha256(small["good"][1]).hexdigest(),
                    len(small["good"][1]), small["good"][0]))
         proc = subprocess.run(["bash", "-c", crlf], capture_output=True,
@@ -404,7 +404,7 @@ def t_verify_fn_real(fail):
         os.makedirs(bsdir, exist_ok=True)
         bspath = os.path.join(bsdir, "good.zip")
         shutil.copyfile(small["good"][0], bspath)
-        bs = ("set -u\nTOOLS_JSON=%s\n%s\n"
+        bs = ("set -u\nTOOLS_JSON=\"%s\"\n%s\n"
               "verify_pin \"%s\" good.zip && echo ACCEPT-bs\n"
               % (man_path, block, bspath))
         proc = subprocess.run(["bash", "-c", bs], capture_output=True,
@@ -440,6 +440,13 @@ def t_pwsh_real(fail):
     # drop the tail of the BEGIN marker line (not valid PowerShell alone)
     block = block.split("\n", 1)[1] if "\n" in block else ""
     tmp = tempfile.mkdtemp(prefix="winsetup-pwsh-")
+    if os.name != "nt" and "\\" in tmp:
+        # Windows-style TMPDIR on non-Windows pwsh: pwsh normalizes \ to /,
+        # so no such path can exist here (environment artifact; the real
+        # Windows CI job covers pwsh).
+        print("SKIP: t_pwsh_real (backslash TMPDIR on non-Windows pwsh)")
+        shutil.rmtree(tmp, ignore_errors=True)
+        return
     try:
         good, trunc, wrong = _fixtures(tmp)
         with open(good, "rb") as fh:
