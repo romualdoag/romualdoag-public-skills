@@ -844,6 +844,254 @@ def test_replace_from_jsonl(w):
     return [(n, ok) for n, ok, *_ in results]
 
 
+def _gray_tiff(width, height, fill=0xFF):
+    """Minimal valid uncompressed grayscale TIFF (stdlib only, byte-identical
+    everywhere): header + one IFD + a single strip of `fill` bytes. Lets tests
+    place real, decodable structure inside sampled windows without ffmpeg."""
+    import struct as _st
+    n = width * height
+    ifd_off = 8
+    strip_off = ifd_off + 2 + 9 * 12 + 4
+    entries = [(256, 3, 1, width), (257, 3, 1, height), (258, 3, 1, 8),
+               (259, 3, 1, 1), (262, 3, 1, 1), (273, 4, 1, strip_off),
+               (277, 3, 1, 1), (278, 3, 1, height), (279, 4, 1, n)]
+    out = bytearray(b"II*\x00" + _st.pack("<I", ifd_off))
+    out += _st.pack("<H", len(entries))
+    for tag, typ, cnt, val in entries:
+        out += _st.pack("<HHII", tag, typ, cnt, val)
+    out += _st.pack("<I", 0)
+    out += bytes([fill]) * n
+    assert len(out) == strip_off + n
+    return bytes(out)
+
+
+def test_fast_sampled_zero(w):
+    """diagnose --fast on > 8 MiB stills with damage strictly outside the sampled
+    windows (REPAIR-GATES #231).
+
+    Fails on the pre-fix code, two ways: (a) the ZEROED band - a 12 MiB file
+    that is 98.4% zeros with decodable structure planted inside the sampled
+    windows reads 97.6% sampled, so the full pass says ZEROED (exact,
+    pre-decode) while the fast pass decodes the zero strips and says OK;
+    both verdicts are decoder-independent (uncompressed zeros always decode
+    clean), so the divergence reproduces on every OS/toolchain. (b) the
+    decode-skip path - a GIF with a zeroed region outside the sample
+    (20% exact, ~2% sampled) skips the decode and says OK while the full
+    pass reports DECODE_ERRORS (LZW damage; GIF has no optional checker like
+    jpeginfo/pngcheck, so this shows with stock ffmpeg everywhere).
+    """
+    import importlib.util as _ilu
+    results = []
+    try:
+        spec = _ilu.spec_from_file_location("media_repair_diagnose", DIAG)
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        d = os.path.join(w, "fast-sampled")
+        os.makedirs(d, exist_ok=True)
+
+        def check(path, why):
+            full = diagnose(path)
+            fast = diagnose_fast(path)
+            ok = fast["verdict"] == full["verdict"] and fast.get("fast_path") is True
+            results.append(("fast sampled: %s (fast=%s full=%s)" % (why, fast["verdict"],
+                            full["verdict"]), ok))
+            return full, fast
+
+        # (a) ZEROED band: 200 KiB of valid TIFF inside the samples, zeros elsewhere
+        a = os.path.join(d, "gapzero.tif")
+        size = 12 << 20
+        island = _gray_tiff(500, 400)  # ~200 KiB of 0xFF strips + tiny header
+        assert len(island) < 205 * 1024, len(island)
+        buf = bytearray(size)
+        buf[0:len(island)] = island
+        for i in range(len(island), 200 * 1024):
+            buf[i] = 0xFF
+        open(a, "wb").write(bytes(buf))
+        sampled_zr = mod.zero_ratio(a, size, sample=True)
+        exact_zr = mod.zero_ratio(a, size, sample=False)
+        results.append(("fast sampled: zeroed file exceeds the 8 MiB sample threshold",
+                        size > mod._SAMPLE_TARGET))
+        results.append(("fast sampled: sample below the ZEROED line (%.2f%%)" % (sampled_zr * 100),
+                        sampled_zr < 0.98))
+        results.append(("fast sampled: exact above it (%.2f%%)" % (exact_zr * 100),
+                        exact_zr > 0.98))
+        full_a, fast_a = check(a, "zeroed file: fast matches full")
+        results.append(("fast sampled: full mode says ZEROED (%s)" % full_a["verdict"],
+                        full_a["verdict"] == "ZEROED"))
+        # (b) decode-skip path: GIF with a zeroed region outside the sample
+        big = os.path.join(d, "noise.gif")
+        sh(FF + ["-f", "lavfi", "-i", "nullsrc=size=640x480", "-frames:v", "60",
+                 "-vf", "noise=alls=90:allf=t", big])
+        size_b = os.path.getsize(big)
+        results.append(("fast sampled: GIF exceeds the 8 MiB sample threshold",
+                        size_b > mod._SAMPLE_TARGET))
+        data = bytearray(open(big, "rb").read())
+        spans = sorted(mod._sample_spans(big, size_b))
+        pos = 0
+        for off, n in spans:
+            if off > pos:
+                data[pos:off] = b"\x00" * (off - pos)
+            pos = max(pos, off + n)
+        if pos < size_b:
+            data[pos:] = b"\x00" * (size_b - pos)
+        open(big, "wb").write(bytes(data))
+        results.append(("fast sampled: sample misses it (%.1f%%)"
+                        % (mod.zero_ratio(big, size_b, sample=True) * 100),
+                        mod.zero_ratio(big, size_b, sample=True) < 0.10))
+        results.append(("fast sampled: exact sees it (%.1f%%)"
+                        % (mod.zero_ratio(big, size_b, sample=False) * 100),
+                        mod.zero_ratio(big, size_b, sample=False) > 0.10))
+        _full_b, fast_b = check(big, "gap GIF: fast matches full")
+        results.append(("fast sampled: suspect still is not decode-skipped",
+                        fast_b.get("decode_skipped") is False))
+    except Exception as e:  # noqa: BLE001
+        results.append(("fast sampled zero (%s)" % e, False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
+def test_replace_apple_gate(w):
+    """replace_original --from-jsonl needs a line scanned under compatible flags (REPAIR-GATES #231).
+
+    Fails on the pre-fix code: gate 1 accepts any fresh OK line, so --apple
+    is silently dropped with --from-jsonl although SKILL.md step 7 promises
+    it keeps applying (a non-AVFoundation repair would replace the original).
+    """
+    import hashlib
+    results = []
+    try:
+        rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
+        h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()  # noqa: E731
+        d = os.path.join(w, "replace-apple")
+        os.makedirs(d, exist_ok=True)
+        import shutil as _shutil
+        build = os.path.join(w, "replacebuild-apple")
+        os.makedirs(build, exist_ok=True)
+        fixed = os.path.join(d, "clip_fixed.mp4")
+        _shutil.copy(fx_vp9(build), os.path.join(d, "clip.mp4"))
+        fix_incompatible(os.path.join(d, "clip.mp4"), fixed)
+        run = lambda *a: subprocess.run([sys.executable, "-I", rep, *a],  # noqa: E731
+                                        capture_output=True, text=True)
+        r = run_scan(d, "--out", os.path.join(w, "scanout-apple1"), "--jobs", "1",
+                     "--min-age", "0", "--no-cache")
+        results.append(("apple gate: plain scan exits 0", r.returncode == 0))
+        if r.returncode != 0:
+            return results
+        jl1 = os.path.join(w, "scanout-apple1", "diagnose.jsonl")
+        # sanity: matching flags still replace without re-decode
+        orig1 = os.path.join(d, "first.mp4")
+        _shutil.copy(fx_vp9(build), orig1)
+        h0 = h(orig1)
+        p = run(orig1, fixed, "--expect-sha256", h0, "--from-jsonl", jl1, "--no-backup")
+        results.append(("apple gate: --from-jsonl replaces when flags match",
+                        p.returncode == 0 and h(orig1) == h(fixed)))
+        # the same journal line must NOT vouch for an --apple replace
+        orig2 = os.path.join(d, "second.mp4")
+        _shutil.copy(fx_vp9(build), orig2)
+        h2 = h(orig2)
+        p = run(orig2, fixed, "--expect-sha256", h2, "--apple",
+                "--from-jsonl", jl1, "--no-backup")
+        results.append(("apple gate: non---apple line refused with --apple",
+                        p.returncode != 0 and h(orig2) == h2
+                        and "--apple" in (p.stderr or "")))
+        # a journal scanned WITH --apple vouches for an --apple replace
+        r = run_scan(d, "--out", os.path.join(w, "scanout-apple2"), "--jobs", "1",
+                     "--min-age", "0", "--no-cache", "--apple")
+        results.append(("apple gate: --apple scan exits 0", r.returncode == 0))
+        if r.returncode != 0:
+            return [(n, ok) for n, ok, *_ in results]
+        jl2 = os.path.join(w, "scanout-apple2", "diagnose.jsonl")
+        orig3 = os.path.join(d, "third.mp4")
+        _shutil.copy(fx_vp9(build), orig3)
+        p = run(orig3, fixed, "--expect-sha256", h(orig3), "--apple",
+                "--from-jsonl", jl2, "--no-backup")
+        results.append(("apple gate: --apple line accepted with --apple",
+                        p.returncode == 0 and h(orig3) == h(fixed)))
+        # a hand-made modeless line vouches for nothing
+        modeless = []
+        with open(jl1, encoding="utf-8") as fh:
+            for line in fh:
+                rec = json.loads(line)
+                if os.path.abspath(rec.get("path", "")) == os.path.abspath(fixed):
+                    rec.pop("mode", None)
+                    rec.pop("apple", None)
+                modeless.append(json.dumps(rec))
+        bad_jl = os.path.join(w, "modeless.jsonl")
+        open(bad_jl, "w", encoding="utf-8").write("\n".join(modeless) + "\n")
+        orig4 = os.path.join(d, "fourth.mp4")
+        _shutil.copy(fx_vp9(build), orig4)
+        h4 = h(orig4)
+        p = run(orig4, fixed, "--expect-sha256", h4, "--from-jsonl", bad_jl, "--no-backup")
+        results.append(("apple gate: modeless line refused",
+                        p.returncode != 0 and h(orig4) == h4))
+    except Exception as e:  # noqa: BLE001
+        results.append(("apple gate (%s)" % e, False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
+def test_scan_reusable_identity(w):
+    """scan.py journal reuse needs file identity + tool versions (REPAIR-GATES #231).
+
+    Fails on the pre-fix code twice: a decoder upgrade (tampered tools line)
+    is reused instead of re-diagnosed, and a same-size same-mtime content
+    swap keeps its stale OK verdict.
+    """
+    results = []
+    try:
+        import shutil as _shutil
+        src = os.path.join(w, "scanlib-ident")
+        os.makedirs(src, exist_ok=True)
+        build = os.path.join(w, "scanbuild-ident")
+        os.makedirs(build, exist_ok=True)
+        clip = os.path.join(src, "keep.mp4")
+        _shutil.copy(fx_ok(build), clip)
+        out = os.path.join(w, "scanout-ident")
+        nocache = ["--no-cache"]
+        r1 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0", *nocache)
+        results.append(("ident: first scan exits 0", r1.returncode == 0))
+        if r1.returncode != 0:
+            return [(n, ok) for n, ok, *_ in results]
+        st = os.stat(clip)
+        rec = scan_records(out).get(os.path.abspath(clip), {})
+        results.append(("ident: journal carries identity + tool versions",
+                        rec.get("verdict") == "OK"
+                        and rec.get("ctime_ns") == st.st_ctime_ns
+                        and rec.get("ino") == st.st_ino
+                        and rec.get("dev") == st.st_dev
+                        and isinstance(rec.get("tools"), dict)
+                        and "ffmpeg" in rec.get("tools")))
+        # (a) decoder upgrade: a tampered tools line must re-diagnose
+        jl = os.path.join(out, "diagnose.jsonl")
+        tampered = []
+        with open(jl, encoding="utf-8") as fh:
+            for line in fh:
+                r_ = json.loads(line)
+                if isinstance(r_.get("tools"), dict):
+                    r_["tools"] = dict(r_.get("tools"), ffmpeg="ffmpeg version 0.0-fake")
+                tampered.append(json.dumps(r_))
+        open(jl, "w", encoding="utf-8").write("\n".join(tampered) + "\n")
+        r2 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0", *nocache)
+        st2 = scan_stats(out)
+        results.append(("ident: decoder upgrade re-diagnoses (no stale reuse)",
+                        r2.returncode == 0 and st2.get("diagnosed") == 1
+                        and st2.get("reused") == 0))
+        # (b) same-size same-mtime swap (delete + recreate: new inode/ctime on
+        # every OS - in-place overwrite keeps both on Windows) must re-diagnose
+        size, atime_ns, mtime_ns = st.st_size, st.st_atime_ns, st.st_mtime_ns
+        os.remove(clip)
+        with open(clip, "wb") as fh:
+            fh.write(b"\x00" * size)
+        os.utime(clip, ns=(atime_ns, mtime_ns))
+        r3 = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "0", *nocache)
+        rec3 = scan_records(out).get(os.path.abspath(clip), {})
+        st3 = scan_stats(out)
+        results.append(("ident: same-size same-mtime swap re-diagnosed, not reused",
+                        r3.returncode == 0 and st3.get("diagnosed") == 1
+                        and rec3.get("verdict") == "ZEROED"))
+    except Exception as e:  # noqa: BLE001
+        results.append(("ident: reuse identity (%s)" % e, False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
 def test_replace(w):
     import hashlib
     rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
@@ -974,6 +1222,18 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_replace_from_jsonl(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_fast_sampled_zero(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_replace_apple_gate(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_scan_reusable_identity(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     print()

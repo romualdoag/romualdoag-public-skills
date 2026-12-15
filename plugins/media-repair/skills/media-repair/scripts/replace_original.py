@@ -11,7 +11,9 @@ Safety gates (all must pass, otherwise nothing is touched):
   1. FIXED is re-diagnosed with diagnose.py and must give VERDICT: OK
      (with --apple, AVFoundation must also report it playable) - or, with
      --from-jsonl, a fresh diagnose.jsonl line for FIXED (same path, size,
-     mtime and sha256, VERDICT: OK) is accepted instead of re-decoding.
+     mtime and sha256, VERDICT: OK, scanned under compatible flags: a
+     recorded scan mode, and --apple coverage when --apple is passed)
+     is accepted instead of re-decoding.
   2. ORIGINAL must still have the SHA-256 recorded before the repair
      (--expect-sha256), so a file that changed meanwhile is never clobbered.
   3. ORIGINAL and FIXED must be different files.
@@ -73,15 +75,37 @@ def parse(argv):
     return pos, opt
 
 
-def jsonl_verdict(path, fixed, fixed_sha):
-    """A fresh diagnose.jsonl OK line for FIXED, or None.
+def jsonl_verdict(path, fixed, fixed_sha, want_apple):
+    """A fresh diagnose.jsonl OK line for FIXED, or (None, hint).
 
     Fresh means: same absolute path, same size and mtime (ns when recorded),
-    same sha256 as the file on disk right now, VERDICT: OK."""
+    same sha256 as the file on disk right now, VERDICT: OK, scanned under
+    flags compatible with this run (a recorded scan mode, and AVFoundation
+    coverage when --apple is passed: SKILL.md step 7 promises --apple keeps
+    applying with --from-jsonl).
+
+    hint names the closest rejected line for the error message (stale content
+    vs flag mismatch), or None when no line mentions FIXED at all."""
+
+    def _fresh(rec, st):
+        if os.path.abspath(rec.get("path", "")) != fixed:
+            return False
+        if rec.get("verdict") != "OK" or rec.get("sha256") != fixed_sha:
+            return False
+        if rec.get("size") != st.st_size:
+            return False
+        if rec.get("mtime_ns") is not None:
+            if rec.get("mtime_ns") != st.st_mtime_ns:
+                return False
+        elif rec.get("mtime") != st.st_mtime:
+            return False
+        return True
+
     try:
         st = os.stat(fixed)
     except OSError:
-        return None
+        return None, None
+    hint = None
     try:
         with open(path, encoding="utf-8") as fh:
             for line in fh:
@@ -96,19 +120,21 @@ def jsonl_verdict(path, fixed, fixed_sha):
                     continue
                 if os.path.abspath(rec.get("path", "")) != fixed:
                     continue
-                if rec.get("verdict") != "OK" or rec.get("sha256") != fixed_sha:
-                    return None  # a line exists but does not vouch for THIS file
-                if rec.get("size") != st.st_size:
-                    return None
-                if rec.get("mtime_ns") is not None:
-                    if rec.get("mtime_ns") != st.st_mtime_ns:
-                        return None
-                elif rec.get("mtime") != st.st_mtime:
-                    return None
-                return rec
+                if not _fresh(rec, st):
+                    hint = hint or "a line exists but does not vouch for THIS file"
+                    continue
+                if rec.get("mode") not in ("fast", "full", "default"):
+                    hint = ("a fresh OK line exists but carries no scan mode "
+                            "(not from scripts/scan.py?); re-run scan.py first")
+                    continue
+                if want_apple and not rec.get("apple"):
+                    hint = ("a fresh OK line exists but was scanned without --apple; "
+                            "re-run scan.py with --apple (or drop --apple)")
+                    continue
+                return rec, None
     except OSError:
-        return None
-    return None
+        return None, None
+    return None, hint
 
 
 def main():
@@ -138,10 +164,12 @@ def main():
         if opt["--from-jsonl"] is True:
             die("--from-jsonl needs a file", 2)
         ml.refuse_if_photos_library(opt["--from-jsonl"], what="--from-jsonl")
-        hit = jsonl_verdict(opt["--from-jsonl"], fixed, fixed_sha_now)
+        hit, hint = jsonl_verdict(opt["--from-jsonl"], fixed, fixed_sha_now,
+                                 "--apple" in opt)
         if hit is None:
             die(f"no fresh VERDICT: OK line for FIXED with this sha256 in "
-                f"{opt['--from-jsonl']}; run scripts/scan.py first (or drop --from-jsonl "
+                f"{opt['--from-jsonl']}" + (f" ({hint})" if hint else "") +
+                "; run scripts/scan.py first (or drop --from-jsonl "
                 "to re-diagnose)")
         via = f"diagnose.jsonl:{os.path.basename(opt['--from-jsonl'])}"
         verdict = "OK"

@@ -9,8 +9,11 @@ ffprobe/ffmpeg binaries (and, optionally, jpeginfo / pngcheck / swift).
 
 --fast is the two-pass fast path used by scripts/scan.py: the zero check is
 sampled on large files and the ffmpeg decode is skipped for still images with
-clean structural checks. Videos, audio and suspect files still decode fully,
-so the verdict is unchanged (tests/run_tests.py asserts parity).
+clean structural checks. The sample is confirmed with an exact full read
+whenever the verdict could stand on it alone (still images that would skip
+the decode, or any file whose sample already looks suspicious). Videos,
+audio and suspect files still decode fully, so the verdict is unchanged
+(tests/run_tests.py asserts parity, including a sampled-branch case).
 
 Prints a human summary ending in one line:
     VERDICT: <CODE> - <short explanation>
@@ -48,7 +51,21 @@ MP4_CONTAINERS = ("mov", "mp4", "m4a", "3gp", "3g2", "mj2")
 
 # --fast (two-pass triage): files up to this size are still read fully for the
 # zero check; larger files are sampled (first/last 2 MiB + spread windows).
+# Sampling can miss a zeroed region outside the sample, so --fast confirms
+# exactly (full read) whenever the verdict could stand on the sample alone:
+# still images that would skip the decode, or any file whose sample already
+# looks suspicious. Videos, audio and suspect files still decode fully, so
+# the verdict is unchanged (tests/run_tests.py asserts parity, including a
+# > 8 MiB case with zeros strictly outside the sample).
 _SAMPLE_TARGET = 8 << 20
+# A zero ratio above this means "not a clean file": --fast confirms a sampled
+# ratio with an exact full read, and still images lose the decode skip (a
+# zeroed region below the 30% finding threshold still breaks real decodes -
+# REPAIR-GATES #231: 20% zeros in a GIF decoded with errors, but the sampled
+# 2% skipped the decode and said OK). Healthy files sit below (small
+# synthetics reach ~4%; real photos ~1%), so the extra work only happens for
+# genuinely suspicious files.
+_ZERO_SUSPECT = 0.05
 # Signatures whose damage classes are all caught by structural checks (EOI
 # marker, chunk CRCs, RIFF size), so --fast may skip the ffmpeg decode when no
 # finding was recorded. Video always decodes (temporal damage is the common
@@ -168,6 +185,18 @@ def png_crc_errors(path):
     return bad
 
 
+def _sample_spans(path, size):
+    """Byte spans the sampled (fast) zero check reads: first/last 2 MiB plus
+    four spread 1 MiB windows. Exposed so tests can place damage strictly
+    outside the sample (REPAIR-GATES #231)."""
+    spans = [(0, 2 << 20), (max(0, size - (2 << 20)), min(size, 2 << 20))]
+    span = size - 4 * (1 << 20)
+    for k in range(4):
+        off = (1 << 20) + (span * (k + 1)) // 5
+        spans.append((off, min(1 << 20, size - off)))
+    return spans
+
+
 def zero_ratio(path, size, sample=False):
     if size == 0:
         return 1.0
@@ -181,11 +210,7 @@ def zero_ratio(path, size, sample=False):
                 zeros += b.count(0)
         return zeros / size
     # sampled: first/last 2 MiB + spread 1 MiB windows (fast path for large files)
-    spans = [(0, 2 << 20), (max(0, size - (2 << 20)), min(size, 2 << 20))]
-    span = size - 4 * (1 << 20)
-    for k in range(4):
-        off = (1 << 20) + (span * (k + 1)) // 5
-        spans.append((off, min(1 << 20, size - off)))
+    spans = _sample_spans(path, size)
     zeros, total = 0, 0
     with open(path, "rb") as f:
         for off, n in spans:
@@ -289,11 +314,18 @@ def main():
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         head = f.read(64)
-    r = {"file": path, "size": size, "signature": sniff(head), "findings": [],
+    sig = sniff(head)
+    r = {"file": path, "size": size, "signature": sig, "findings": [],
          "streams": [], "verdict": None, "explanation": "", "next_steps": []}
     find = r["findings"].append
 
     zr = zero_ratio(path, size, sample="--fast" in flags)
+    if "--fast" in flags and (sig in STILL_SIGS or zr > _ZERO_SUSPECT):
+        # The sample can miss a zeroed region outside it (REPAIR-GATES #231):
+        # still images would skip the decode below, so the sampled ratio
+        # would stand unchallenged; any other file with a suspicious sample
+        # gets the exact ratio too, so the ZEROED early-return sees truth.
+        zr = zero_ratio(path, size, sample=False)
     r["zero_ratio"] = round(zr, 4)
     r["fast_path"] = "--fast" in flags
     if size == 0 or zr > 0.98:
@@ -308,7 +340,6 @@ def main():
              "an incomplete download/sync or overwritten sectors")
 
     ext = os.path.splitext(path)[1].lower().lstrip(".")
-    sig = r["signature"]
     if sig and ext and sig not in ext and not (sig == "mp4" and ext in ("mov", "m4a", "m4v", "3gp")) \
             and not (sig == "jpeg" and ext in ("jpg", "jpe")) and not (sig == "tiff" and ext in (
                 "tif", "dng", "cr2", "nef", "arw", "orf", "rw2", "pef")) \
@@ -397,9 +428,13 @@ def main():
                 find("pngcheck: " + (out or err).strip().replace(path, "FILE")[-300:])
 
     # ---- full decode -----------------------------------------------------
-    # --fast skips it only for clean still images (see STILL_SIGS): every video,
+    # --fast skips it only for clean still images (STILL_SIGS): every video,
     # every audio file and every file with a finding still decodes fully.
+    # "Clean" includes the exact zero ratio (always confirmed above for stills
+    # in fast mode): a zeroed region below the 30% finding threshold still
+    # breaks real decodes, so a suspect still decodes too (REPAIR-GATES #231).
     skip_decode = ("--fast" in flags and sig in STILL_SIGS and not r["findings"]
+                   and zr <= _ZERO_SUSPECT
                    and not any(k in r for k in ("truncated_by_atoms", "truncated_by_index",
                                                 "bad_header", "png_errors")))
     if skip_decode:
