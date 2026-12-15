@@ -35,10 +35,10 @@ Stage contracts, fingerprints, undo order and the test plan live in the skill:
 ## Golden rules
 
 1. **Sources are read-only** (copy mode) or a disposable copy the user
-   confirmed (in-place mode, the default per user decision P-U1). Stages only
+   confirmed (in-place mode, the default). Stages only
    ever touch the work area, `STATE` and `DEST`.
-2. **Work directly on the given folders by default** (`--work-mode in-place`;
-   P-U1). `--work-mode copy` first makes SHA-256-verified copies into
+2. **Work directly on the given folders by default** (`--work-mode in-place`).
+   `--work-mode copy` first makes SHA-256-verified copies into
    `WORK/`; the sources are then never touched again.
 3. **Plan -> dry-run -> explicit yes -> apply.** Silence, an unsure answer,
    or a yes given before the dry-run was shown is not a yes. The token is the
@@ -50,9 +50,9 @@ Stage contracts, fingerprints, undo order and the test plan live in the skill:
    the export instructions; refuse stale plans, changed inputs (exit 5) and
    token mismatches (exit 6) instead of guessing.
 7. Combined doctor first: one report, one install plan, one yes - except the
-   sensitive models/venv, which need their own consent at that stage (P-U3).
+   sensitive models/venv, which need their own consent at that stage.
 
-## Workflow (ask in pt-BR, one question at a time)
+## Workflow (in the user's language, one question at a time)
 
 Run commands from this skill's folder (the one containing `scripts/`). On macOS/Linux use `python3 -I ...`; on native Windows PowerShell use `py -I ...` with `\` separators.
 
@@ -64,11 +64,11 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    mode (in-place default; copy if the folders are the only copy).
    Zip/tgz sources require `--work-mode copy` (init refuses them in
    in-place mode, exit 2).
-4. **Time zone** for UTC sources (default `America/Sao_Paulo`).
+4. **Time zone** for UTC sources (ask; default the local zone).
 5. **Extra reference folders** (curated libraries that must never lose a file).
 6. **Backup**: is there another copy of the sources? (Asked once.)
 7. **Stages**: all (default) or which to skip (organize cannot be skipped;
-   convert skips `_revisar/` until dates are resolved, P-U4).
+   convert skips `_revisar/` until dates are resolved).
 8. **Doctor**: `consolidate.py doctor --state STATE` - one combined report
    plus install plan, one yes (`--install --yes`).
 9. Then per stage, in order:
@@ -83,7 +83,7 @@ consolidate.py next --state STATE
 consolidate.py scan --state STATE STAGE [stage options] [--quiet]
 # show the sibling report (report.html / review.csv); ask the stage questions
 consolidate.py dry-run --state STATE STAGE [stage options] [--quiet]  # prints CONFIRM TOKEN (recomputed from the live plan/diagnose + dry-run at apply; a hand edit refuses, exit 6)
-# pre-apply forecast from the sibling plan.json (SPACE-PLAN #207):
+# pre-apply forecast from the sibling plan.json (disk forecast):
 python3 -I scripts/space_plan.py plans/NN-stage/plan.json [--mode copy|move] [--disposition rename|move|quarantine --dest DEST] [--quarantine DIR] [--backup-dir DIR] [--output replace|beside]
 # -> per-volume need vs free (+1 GiB margin); exit 0 fits, 7 short, 2 usage; counts only
 # ASK "Apply now?" - only an explicit yes counts
@@ -131,6 +131,6 @@ dry-run text are unaffected. Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibl
 4 missing/incompatible sibling, 5 stale, 6 token mismatch / missing approval,
 7 not enough space, 8 locked, 130 interrupted (Ctrl+C: journals flushed,
 re-run the same command to resume). The plugin-layout discovery (Claude Code
-marketplace cache, verified #252: one folder per plugin, each versioned,
+marketplace cache, verified: one folder per plugin, each versioned,
 newest first) - `--skills-dir` is the documented fallback when no sibling
 is found.

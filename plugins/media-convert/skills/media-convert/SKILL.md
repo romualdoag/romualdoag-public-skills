@@ -1,6 +1,6 @@
 ---
 name: media-convert
-description: Convert (plan, apply, undo) a personal video library to one widely playable standard. Plan how to bring a personal video library to one widely playable standard (H.264 + AAC in MP4; HEVC Main 10 for HDR/10-bit) without visible quality loss and without losing original metadata. Scan is read-only (decision table, plan.json, reports); apply converts a reviewed plan with a metadata parity gate and structural checks, keeps every original in media-convert-backup/, and undo restores them. Never touches Live Photo motion parts, Dolby Vision, spatial video, slow-motion, Apple-paired files, *.photoslibrary, reference folders, cloud placeholders or files still syncing. Use when the user wants to standardise, convert, remux or check old videos (AVI, MPEG-2, DV, WMV, MKV, HDR) for compatibility.
+description: Convert (plan, apply, undo) a personal video library to one widely playable standard (H.264 + AAC in MP4; HEVC Main 10 for HDR/10-bit) without visible quality loss and without losing original metadata. Scan is read-only (decision table, plan.json, reports); apply converts a reviewed plan with a metadata parity gate and structural checks, keeps every original in media-convert-backup/, and undo restores them. Never touches Live Photo motion parts, Dolby Vision, spatial video, slow-motion, Apple-paired files, *.photoslibrary, reference folders, cloud placeholders or files still syncing. Use when the user wants to standardise, convert, remux or check old videos (AVI, MPEG-2, DV, WMV, MKV, HDR) for compatibility.
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg + ffprobe (libx264; libx265 recommended) and exiftool. scripts/check_prereqs.sh checks them.
 metadata:
@@ -11,10 +11,10 @@ metadata:
 
 # Media convert
 
-Status: scan (C02) + apply/undo (C03) + quality report (C04). Every converted item gets full-length SSIM/PSNR
+Status: scan + apply/undo + quality report. Every converted item gets full-length SSIM/PSNR
 (VMAF when ffmpeg has libvmaf; set `MEDIA_CONVERT_FFMPEG` to an ffmpeg-full) or, for a remux, a stream-hash equality
 check. Below the provisional thresholds the item is still applied and the warning is listed in the apply summary,
-`quality.csv` and the journal (D4). `--quality-sample N` is opt-in. See `references/quality.md`.
+`quality.csv` and the journal (quality-warning policy). `--quality-sample N` is opt-in. See `references/quality.md`.
 
 Pipeline position: `media-repair -> media-dedup -> media-organize -> media-sensitive -> media-convert`
 (convert runs last; a changed extension keeps the stem: `X.AVI` -> `X.mp4`).
@@ -72,11 +72,11 @@ the convert profile: approve/reject per item, batch votes per rule code).
 Then `python3 -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv --export
 decisions.csv` writes `decisions.csv` (`id,src,decision`) for the approved rows
 and prints the re-scan waive flag each approved rule needs. `labels.csv` always
-starts with `path,label` (the shared protocol, #204). The server only answers
+starts with `path,label` (the shared review protocol). The server only answers
 its own loopback Host and every POST needs the per-run page token; `--export`
 refuses an existing destination (`--force` overwrites after a `.bak` backup).
 `report.html` carries a `quality` section
-(the D4 thresholds) and a per-item quality column (`n/a` for never-touch classes, `pending` at scan time,
+(the quality thresholds) and a per-item quality column (`n/a` for never-touch classes, `pending` at scan time,
 the final item status afterwards — `REJECTED`/`REFUSED`/`FAILED` with reasons, `not run` for skipped items;
 numbers in `quality.csv`). Same input gives the same
 `plan.json` bytes except the `created` line. Long scans are resumable: every finished unit is
@@ -84,7 +84,7 @@ appended (fsync) to `PLAN_DIR/units.jsonl`, so interrupting (Ctrl+C exits 130, n
 is written) and re-running the same command reuses the journaled units and produces the same
 `plan.json`/reports. Changed flags reprocess the affected units (N0/N2/N3 units are always
 recomputed: cheap, and time/env-dependent); a reused `--out` for another library starts fresh.
-`--incremental` (issue #205) probes only new/modified files at full cost and records a
+`--incremental` probes only new/modified files at full cost and records a
 top-level `plan.json: incremental` block, a summary line and the
 `PLAN_DIR/scan-state.json` pointer (or `--state-file`); `--since
 7d|2026-11-01|1700000000` re-probes journal hits newer than the cutoff. Full
@@ -103,10 +103,10 @@ settings, so resume works across N.
 ### Plan parameters (defaults are the user's recorded decisions, `references/decisions.md`)
 | Flag | Default | Meaning |
 |---|---|---|
-| `--output replace\|beside` | `replace` | D1: original moves to `media-convert-backup/`, never deleted |
-| `--ac3 aac\|copy` | `aac` | D2: AC-3/E-AC-3 become AAC (`copy` keeps them and makes them compliant) |
-| `--deinterlace keep\|bwdif` | `keep` | D3: interlaced re-encodes stay interlaced; `bwdif` is opt-in (frame count x2) |
-| quality warnings | `warn` | D4: metrics below threshold apply and warn; structural failures still block (setting `quality_warning_policy`) |
+| `--output replace\|beside` | `replace` | output: the original moves to `media-convert-backup/`, never deleted |
+| `--ac3 aac\|copy` | `aac` | audio: AC-3/E-AC-3 become AAC (`copy` keeps them and makes them compliant) |
+| `--deinterlace keep\|bwdif` | `keep` | interlaced: re-encodes stay interlaced; `bwdif` is opt-in (frame count x2) |
+| quality warnings | `warn` | quality: metrics below threshold apply and warn; structural failures still block (setting `quality_warning_policy`) |
 | `--profile compat\|hevc` | `compat` | H.264 CRF 18 (17 for height <= 576) or HEVC CRF 20; HDR/10-bit force HEVC Main 10 |
 | `--recompress` | off | opt-in rule E2 (compliant H.264 -> HEVC, size guard later) |
 | `--allow-lossy-from-master`, `--drop-data-streams`, `--drop-hdr10plus` | off | waive V1 / V2 / V4; the loss is listed in `planned_losses` |

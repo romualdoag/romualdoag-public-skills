@@ -77,7 +77,7 @@ and full exiftool rows (dates, GPS) - no media bytes; `--cache ""` disables it.
 Interrupted scans resume: every finished unit is checkpointed to
 `PLAN_DIR/units.jsonl` (same command rerun continues instead of recomputing);
 Ctrl+C exits cleanly (code 130) keeping the checkpoint.
-`--incremental` (issue #205) recomputes fingerprints only for new/modified
+`--incremental` recomputes fingerprints only for new/modified
 units (complete outputs plus a `scan_options: incremental` block, a summary
 line and the `PLAN_DIR/scan-state.json` pointer - or `--state-file`); `--since
 7d|2026-11-01|1700000000` recomputes journal hits newer than the cutoff. Full
@@ -137,7 +137,7 @@ origin - editor watermarks look the same) only ever lists for review.
 never required - the doctor reports it). Videos with a same-stem still image
 (possible Live partner) are left alone, whole.
 Review with the user (`python3 -I scripts/review_ui.py SOCIAL_PLAN/social_review.csv
---out labels.csv` (on native Windows: `py -I scripts\\review_ui.py ...`): approve/reject, same labels.csv protocol as #204), then:
+--out labels.csv` (on native Windows: `py -I scripts\\review_ui.py ...`): approve/reject, same shared labels.csv protocol), then:
 ```bash
 python3 -I scripts/social_apply.py SOCIAL_PLAN/social_plan.json [--only labels.csv] \
     [--quarantine DIR] [--reference DIR ...] [--journal FILE] [--dry-run]   # dry run (default)
@@ -181,7 +181,7 @@ approve/reject per item, batch votes per tier). Then
 them by hand). The list also accepts a CSV with a `path` column (like
 media-consolidate's `repair-list.csv`) or one path per line; entries matching
 nothing are reported, never silently ignored. `labels.csv` always starts with
-`path,label` (the shared protocol, #204). The server only answers its own
+`path,label` (the shared review protocol). The server only answers its own
 loopback Host and every POST needs the per-run page token; `--export` refuses
 an existing destination (`--force` overwrites after a `.bak` backup).
 Also check `summary.txt`: `metadata hints` (the keeper lacks a date/GPS/people tags a

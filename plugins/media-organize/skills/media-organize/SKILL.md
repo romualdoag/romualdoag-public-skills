@@ -171,7 +171,7 @@ batch votes per status; `--port N`, `--no-browser` to print the URL instead of
 opening it). Then `python3 -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv
 --export overrides.csv` writes `overrides.csv` from the approved rows that carry a
 `best_guess`. `labels.csv` always starts with `path,label` (the shared
-protocol, #204). The server only answers its own loopback Host and every POST
+review protocol). The server only answers its own loopback Host and every POST
 needs the per-run page token; `--export` refuses an existing destination
 (`--force` overwrites after a `.bak` backup).
 
@@ -215,7 +215,7 @@ resets, dates older than the format allows (portrait full-HD video before
 timezone differences), and "uncorroborated" dates on re-encoded files.
 Two agreeing independent **origins** override a third (consensus); tags written from the
 same clock (EXIF DateTimeOriginal + CreateDate + in-file XMP) are one vote. A solitary
-date-only filename loses to a minute-level 2-**source** consensus (O23) - and a filename
+date-only filename loses to a minute-level 2-**source** consensus - and a filename
 date seen in bulk (>= 100 files in the batch) loses even with no WhatsApp/Takeout anchor.
 Full table:
 [references/date-sources.md](references/date-sources.md).
