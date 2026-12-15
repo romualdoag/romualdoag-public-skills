@@ -578,9 +578,28 @@ def owal_tests(w):
     r = {}
     KILL_ENV = "MEDIA_ORGANIZE_APPLY_KILL_AFTER"
 
-    def mask_time(s):
-        s = re.sub(r'"time": "\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}"', '"time": "T"', s)
-        return re.sub(r",\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$", ",T", s, flags=re.M)
+    def norm_rec(r_, *roots):
+        # Object-level (after json.loads): the journal file doubles
+        # backslashes (JSON escaping), so text-level replacement can never
+        # match an absolute Windows path. normcase handles the case/
+        # short-name variance of Windows temp roots.
+        r_ = dict(r_)
+        r_.pop("time", None)
+        variants = set()
+        for x in roots:
+            variants.add(os.path.normcase(str(x)))
+            variants.add(os.path.normcase(os.path.realpath(str(x))))
+        for k in ("src", "dst", "dest_root"):
+            if isinstance(r_.get(k), str):
+                v = os.path.normcase(r_[k])
+                for w_ in sorted(variants, key=len, reverse=True):
+                    v = v.replace(w_, "<W>")
+                r_[k] = v
+        return json.dumps(r_, sort_keys=True)
+
+    def norm_journal(path, *roots):
+        return [norm_rec(json.loads(l), *roots)
+                for l in open(path, encoding="utf-8") if l.strip()]
 
     def snap_state(d):
         out = {}
@@ -588,14 +607,6 @@ def owal_tests(w):
             with open(os.path.join(d, rel), "rb") as f:
                 out[rel] = f.read()
         return out
-
-    def mask_roots(s, lib, out, dest):
-        # normcase first (like opar's mask_w): Windows temp roots vary in
-        # case/short-name form between the journal text and os.path results.
-        s = os.path.normcase(s)
-        for v in sorted({lib, out, dest, os.path.realpath(lib)}, key=len, reverse=True):
-            s = s.replace(os.path.normcase(v), "<W>")
-        return s
 
     def world(name, n=6):
         lib = f"{w}/{name}lib"
@@ -640,14 +651,9 @@ def owal_tests(w):
               "--mode", "copy", "--apply", "--jobs", "4"])
     r["OWAL apply --jobs 1 and 4 run"] = ra1.returncode == 0 and ra4.returncode == 0
     if ra1.returncode == 0 and ra4.returncode == 0:
-        j1 = mask_time(mask_roots(open(f"{out1}/journal.jsonl").read(), lib1, out1, dest1))
-        j4 = mask_time(mask_roots(open(f"{out2}/journal.jsonl").read(), lib2, out2, dest2))
-        r["OWAL apply journal identical (N=1 vs N=4, time masked)"] = j1 == j4
-        if j1 != j4 and os.environ.get("CI"):
-            import difflib as _dl
-            print("OWAL-DEBUG apply twins differ:")
-            print("\n".join(_dl.unified_diff(j1.splitlines(), j4.splitlines(),
-                                             "jobs1", "jobs4", lineterm=""))[:2000])
+        j1 = norm_journal(f"{out1}/journal.jsonl", lib1, out1, dest1)
+        j4 = norm_journal(f"{out2}/journal.jsonl", lib2, out2, dest2)
+        r["OWAL apply journal identical (N=1 vs N=4, time masked)"] = j1 == j4 and bool(j1)
         r["OWAL complete journal keeps no pending intentions"] = \
             "pending" not in actions(f"{out1}/journal.jsonl") \
             and "pending" not in actions(f"{out2}/journal.jsonl")
@@ -660,8 +666,8 @@ def owal_tests(w):
             r["OWAL undo restores identical trees (N=1 vs N=4)"] = \
                 snap_state(lib1) == snap_state(lib2) and tree(dest1) == [] and tree(dest2) == []
             r["OWAL undo journal identical (N=1 vs N=4, time masked)"] = \
-                mask_time(mask_roots(open(f"{out1}/journal.jsonl").read(), lib1, out1, dest1)) == \
-                mask_time(mask_roots(open(f"{out2}/journal.jsonl").read(), lib2, out2, dest2))
+                norm_journal(f"{out1}/journal.jsonl", lib1, out1, dest1) == \
+                norm_journal(f"{out2}/journal.jsonl", lib2, out2, dest2)
 
     # kill mid-run (copy + move), then undo restores 100%
     for jobs, kn, wname, mode in ((1, 2, "owal_k1", "copy"), (4, 2, "owal_k4", "move")):
@@ -701,9 +707,8 @@ def owal_tests(w):
                 _clib, clean, _cp, _cdest = world("owal_c%d" % jobs)
                 sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{clean}/plan.json",
                     "--mode", mode, "--apply", "--jobs", "1"])
-                tail = mask_time(mask_roots(open(jr).read(), lib, out, dest)).splitlines()
-                want = mask_time(mask_roots(
-                    open(f"{clean}/journal.jsonl").read(), _clib, clean, _cdest)).splitlines()
+                tail = norm_journal(jr, lib, out, dest)
+                want = norm_journal(f"{clean}/journal.jsonl", _clib, clean, _cdest)
                 naj = len(want)
                 got = [json.loads(l).get("action") for l in tail[-naj:]]
                 r[f"OWAL kill+undo+apply converges to a clean tail (jobs={jobs}, {mode})"] = \
