@@ -288,9 +288,13 @@ bytes). `undo --to STAGE` undoes every applied stage after and including STAGE, 
 | organize | `undo.py plans/03-organize/journal.jsonl` | moves DEST files back to WORK |
 | dedup | `undo.py plans/02-dedup/journal.jsonl` | quarantined units back to their path |
 
-Flow: `consolidate.py undo --to STAGE --dry-run` runs every sibling undo with `--dry-run`, shows all,
-prints a token; `undo --to STAGE --confirm TOKEN` runs them in order and **stops at the first stage that
+Flow: `consolidate.py undo --to STAGE [--dry-run]` runs every sibling undo with `--dry-run`, shows all,
+prints a token (bare `undo --to STAGE` dry-runs: dry-run is the default, only `--confirm TOKEN`
+mutates); `undo --to STAGE --confirm TOKEN` runs them in order and **stops at the first stage that
 reports a refused unit** (later stages are already undone, earlier ones untouched) and reports.
+The token binds the sibling journal SHA-256s (`plans/NN-stage/journal.jsonl` for every stage,
+including convert): a journal missing at dry-run is refused before any change (exit 1); a journal
+changed or deleted between dry-run and confirm invalidates the token (exit 6).
 
 ### 4.2 What cannot be undone, and the guards
 - `media-sensitive --purge-quarantine`: permanent delete. The orchestrator has no purge command,
@@ -436,7 +440,8 @@ consolidate.py dry-run  --state STATE STAGE [stage options] [--quiet]   # prints
 consolidate.py apply    --state STATE STAGE --confirm TOKEN [--quiet]
 consolidate.py skip     --state STATE STAGE --reason TEXT
 consolidate.py rescan   --state STATE STAGE [stage options] [--quiet]
-consolidate.py undo     --state STATE --to STAGE [--dry-run | --confirm TOKEN] [--quiet]
+consolidate.py undo     --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
+# bare undo dry-runs (dry-run default); the token binds the journal SHA-256s.
 consolidate.py report   --state STATE [--shareable]
 ```
 `--quiet` silences stderr progress (children inherit `MEDIA_QUIET`); tokens and dry-run text

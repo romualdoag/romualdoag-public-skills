@@ -18,6 +18,10 @@ path separators (native Windows makedirs), doctor --install needs --yes
 (consent before any install), and a stub stages 0-5 end to end with spaces
 in every path (subprocess argv list only, never shell; fetch_models.py is
 never invoked - model downloads need their own consent).
+
+UNDO-GLOBAL (#211): bare undo dry-runs by default; the token binds the
+sibling journal SHA-256s, so a journal changed or deleted since the
+dry-run is refused.
 """
 import argparse
 import json
@@ -364,6 +368,150 @@ class WinNative(unittest.TestCase):
             log = fh.read()
         self.assertNotIn("fetch_models", log)
         self.assertNotIn("Traceback", log)
+
+
+class UndoGlobal(unittest.TestCase):
+    """UNDO-GLOBAL #211: reverse undo from journals, SHA-bound, dry-run default.
+    Portable (stdlib + stub skills only): runs on macOS, Linux and native
+    Windows. Each test fails on the pre-fix code:
+    - bare `undo --to STAGE` exited 2 instead of dry-running;
+    - the token bound only sibling stdout, so a journal edited after the
+      dry-run still applied with the old token.
+    """
+
+    STUB_VERSIONS = {
+        "media-dedup": "0.1.0",
+        "media-organize": "0.1.0",
+        "media-sensitive": "0.2.0",
+        "media-convert": "0.1.0",
+    }
+    STUB_SCRIPTS = {
+        "media-dedup": ["scan.py", "apply.py", "undo.py"],
+        "media-organize": ["scan.py", "apply.py", "undo.py", "recover_dates.py"],
+        "media-sensitive": ["fetch_models.py", "scan.py", "apply.py", "undo.py"],
+        "media-convert": ["scan.py", "apply.py", "undo.py"],
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="con_undo211_"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _stub_skills(self, base):
+        skills = os.path.join(base, "stub-skills")
+        for skill, scripts in self.STUB_SCRIPTS.items():
+            sdir = os.path.join(skills, skill, "scripts")
+            os.makedirs(sdir, exist_ok=True)
+            with open(os.path.join(skills, skill, "SKILL.md"), "w",
+                      encoding="utf-8") as fh:
+                fh.write("---\nname: %s\ndescription: stub\nmetadata:\n  version: \"%s\"\n---\n"
+                         % (skill, self.STUB_VERSIONS[skill]))
+            for script in scripts:
+                with open(os.path.join(sdir, script), "w", encoding="utf-8") as fh:
+                    if script == "undo.py":
+                        fh.write("import sys\nprint('stub %s undo ok')\n" % skill)
+                    else:
+                        fh.write("print('stub %s %s ok')\n" % (skill, script))
+        return skills
+
+    def _undo_state(self, tag, stages=("dedup", "organize")):
+        base = os.path.join(self.tmp, "undo211-%s-%d" % (tag, time.time_ns()))
+        os.makedirs(base)
+        skills = self._stub_skills(base)
+        state_dir = os.path.join(base, "state")
+        os.makedirs(state_dir)
+        state = {
+            "schema": 1, "tool": "media-consolidate", "version": "0.1.0",
+            "created": "never", "updated": "never",
+            "config": {"sources": [], "work": os.path.join(base, "work"),
+                       "work_mode": "copy", "dest": os.path.join(base, "dest"),
+                       "references": [], "tz": "America/Sao_Paulo",
+                       "min_age_minutes": 0, "skills_dirs": [skills],
+                       "stages_selected": list(stages)},
+            "siblings": {}, "tool_versions": {},
+            "stages": {s: {"status": "applied"} for s in stages},
+        }
+        for stage, sub in (("dedup", "02-dedup"), ("organize", "03-organize"),
+                           ("sensitive", "04-sensitive"), ("convert", "05-convert")):
+            pdir = os.path.join(state_dir, "plans", sub)
+            os.makedirs(pdir, exist_ok=True)
+            if stage in stages:
+                with open(os.path.join(pdir, "journal.jsonl"), "w",
+                          encoding="utf-8") as fh:
+                    fh.write('{"op": "apply", "id": "%s-1"}\n' % stage)
+        with open(os.path.join(state_dir, "consolidate.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2, sort_keys=True)
+        return state_dir
+
+    def _args(self, state_dir, to, dry_run=False, confirm=None):
+        return argparse.Namespace(state=state_dir, to=to, dry_run=dry_run,
+                                  confirm=confirm, quiet=True)
+
+    def _pending(self, state_dir):
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            return json.load(fh).get("pending_undo") or {}
+
+    def test_bare_undo_dry_runs_by_default(self):
+        """No flags: prints the dry-run + token, stores journal SHAs, changes nothing."""
+        state_dir = self._undo_state("bare")
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            con.cmd_undo(self._args(state_dir, "dedup"))
+        out = buf.getvalue()
+        self.assertIn("CONFIRM TOKEN:", out)
+        self.assertIn("undo dry-run", out)
+        pending = self._pending(state_dir)
+        self.assertEqual(pending.get("to"), "dedup")
+        self.assertTrue(pending.get("token"))
+        # the token binds the journal bytes, not just sibling stdout
+        self.assertEqual(set(pending.get("journals") or {}), {"dedup", "organize"})
+        self.assertEqual(pending.get("targets"), ["organize", "dedup"])
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            st = json.load(fh)["stages"]
+        self.assertEqual(st["dedup"]["status"], "applied")
+        self.assertEqual(st["organize"]["status"], "applied")
+
+    def test_changed_journal_invalidates_token(self):
+        """A journal edit between dry-run and confirm -> exit 6, nothing undone."""
+        state_dir = self._undo_state("sha")
+        import io
+        from contextlib import redirect_stdout
+        with redirect_stdout(io.StringIO()):
+            con.cmd_undo(self._args(state_dir, "dedup", dry_run=True))
+        token = self._pending(state_dir)["token"]
+        journal = os.path.join(state_dir, "plans", "02-dedup", "journal.jsonl")
+        with open(journal, "a", encoding="utf-8") as fh:
+            fh.write('{"op": "external-edit"}\n')
+        with self.assertRaises(SystemExit) as ctx:
+            con.cmd_undo(self._args(state_dir, "dedup", confirm=token))
+        self.assertEqual(ctx.exception.code, 6)
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            st = json.load(fh)["stages"]
+        self.assertEqual(st["dedup"]["status"], "applied")
+        self.assertEqual(st["organize"]["status"], "applied")
+
+    def test_missing_journal_refused_before_change(self):
+        """A deleted journal fails the dry-run fast (exit 1), no traceback."""
+        state_dir = self._undo_state("missing")
+        os.remove(os.path.join(state_dir, "plans", "03-organize", "journal.jsonl"))
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            with self.assertRaises(SystemExit) as ctx:
+                con.cmd_undo(self._args(state_dir, "dedup", dry_run=True))
+        self.assertEqual(ctx.exception.code, 1)
+        self.assertIn("journal missing", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
 
 
 if __name__ == "__main__":

@@ -106,7 +106,10 @@ defaults (replace, AAC, keep interlaced, warn on low quality)?
 ```bash
 consolidate.py skip --state STATE STAGE --reason TEXT   # organize cannot be skipped
 consolidate.py rescan --state STATE STAGE [stage options] [--quiet]
-consolidate.py undo --state STATE --to STAGE [--dry-run | --confirm TOKEN] [--quiet]
+consolidate.py undo --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
+# bare `undo --to STAGE` dry-runs (dry-run default); only `--confirm TOKEN` mutates.
+# The token binds the sibling journal SHA-256s: a journal changed or deleted
+# since the dry-run is refused (exit 6) before any change.
 consolidate.py report --state STATE [--shareable]
 consolidate.py status --state STATE [--json] [--shareable]  # shareable: counts only
 bash scripts/check_prereqs.sh --json   # this skill needs python3 only
