@@ -210,18 +210,41 @@ def thumbnail_pixels(path, width=THUMB_WIDTH, t=None):
 
 
 def write_thumbnail(path, dest, width=THUMB_WIDTH, t=None):
-    """Write dest as a JPEG report thumbnail; (w, h) of the thumbnail or None."""
+    """Write dest as a JPEG report thumbnail; (w, h) of the thumbnail or None.
+
+    The encoder writes a pid-suffixed temp file in the same folder and only
+    os.replace()s it onto the final name on success: a mid-encode ffmpeg
+    failure (or crash) never leaves a truncated JPEG that later scans would
+    reuse as if it were complete (P14). os.replace is atomic on POSIX and
+    Windows and works across the same folder on both."""
     px, size = thumbnail_pixels(path, width, t)
     if not px:
         return None
     tw, th = size
+    tmp = "%s.part-%d" % (dest, os.getpid())
     cmd = [FFMPEG, "-nostdin", "-v", "error", "-y", "-f", "rawvideo", "-pix_fmt", "rgb24",
-           "-s", f"{tw}x{th}", "-i", "-", "-q:v", THUMB_JPEG_Q, dest]
+           "-s", f"{tw}x{th}", "-i", "-", "-f", "mjpeg", "-q:v", THUMB_JPEG_Q, tmp]
     try:
         p = subprocess.run(cmd, input=px, capture_output=True, timeout=600)
     except (OSError, subprocess.TimeoutExpired):
+        _silent_unlink(tmp)
         return None
-    return size if p.returncode == 0 and os.path.exists(dest) else None
+    if p.returncode != 0 or not os.path.exists(tmp):
+        _silent_unlink(tmp)
+        return None
+    try:
+        os.replace(tmp, dest)
+    except OSError:
+        _silent_unlink(tmp)
+        return None
+    return size if os.path.exists(dest) else None
+
+
+def _silent_unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
 
 
 def phash_from(px):

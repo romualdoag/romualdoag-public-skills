@@ -14,8 +14,10 @@ Usage:
         [--source NAME=PATH ...]
 
 --source labels one root (repeatable); the default label is the root's own
-folder name. Writes FILE (default: cross_root_report.csv next to plan.json)
-plus a stdout summary with the per-source keeper-win tally.
+folder name, extended with parent folders while another root shares that
+name, so two `Photos` roots stay distinct. Writes FILE (default:
+cross_root_report.csv next to plan.json) plus a stdout summary with the
+per-source keeper-win tally.
 """
 import csv
 import json
@@ -43,9 +45,36 @@ def fix_stdio():  # native Windows consoles (cp1252) must not crash on CJK paths
         pass
 
 
-def default_label(root):
-    base = os.path.basename(os.path.normpath(root))
-    return base if base else root
+def _ends_with(path, cand):
+    p, c = os.path.normcase(os.path.normpath(path)), os.path.normcase(cand)
+    return p == c or p.endswith(os.sep + c)
+
+
+def default_label(root, roots=()):
+    """Default source label for a root: its folder name, unless another root
+    shares that name - then parent folders are prepended until the label is
+    unique (the full path at worst), so two `Photos` roots never collapse
+    into one source. Deterministic in the root paths, not in walk order."""
+    parts = []
+    head = os.path.normpath(root)
+    while True:
+        head, tail = os.path.split(head)
+        if not tail:
+            break
+        parts.append(tail)
+    if not parts:
+        return root
+    base = parts[0]
+    me = norm(root)
+    others = [r for r in (roots or ())
+              if norm(r) != me and os.path.normcase(os.path.basename(os.path.normpath(r))) == os.path.normcase(base)]
+    if not others:
+        return base
+    for k in range(2, len(parts) + 1):
+        cand = os.path.join(*reversed(parts[:k]))
+        if not any(_ends_with(r, cand) for r in others):
+            return cand
+    return os.path.normpath(root)
 
 
 def norm(p):
@@ -101,24 +130,24 @@ def parse_args(argv):
     return a
 
 
-def label_for(root, labels):
+def label_for(root, labels, roots=()):
     if norm(root) in labels:
         return labels[norm(root)]
-    return default_label(root)
+    return default_label(root, roots)
 
 
 def source_of(path, member_root, roots, labels):
     """Source label for one member: its recorded root first, else the longest
     matching root prefix; '?' when the path sits under no known root."""
     if member_root:
-        return label_for(member_root, labels)
+        return label_for(member_root, labels, roots)
     best = None
     for r in roots:
         if inside(path, r) and (best is None or len(r) > len(best)):
             best = r
     if best is None:
         return "?"
-    return label_for(best, labels)
+    return label_for(best, labels, roots)
 
 
 def cross_root_rows(plan, labels):

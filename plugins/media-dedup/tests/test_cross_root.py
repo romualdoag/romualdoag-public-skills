@@ -139,6 +139,27 @@ class CrossRootRows(unittest.TestCase):
         self.assertEqual(by_path["/lib/takeout/pic(1).jpg"]["member_source"],
                          "takeout")
 
+    def test_same_basename_roots_stay_distinct(self):
+        # two roots both called "Photos" must not collapse into one source:
+        # the default label grows (parent folders) until it is unique.
+        roots = ["/mnt/a/Photos", "/mnt/b/Photos"]
+        grp = {"tier": "exact", "keeper": "/mnt/a/Photos/pic.jpg",
+               "members": [member("/mnt/a/Photos/pic.jpg", "/mnt/a/Photos",
+                                  keep=True, keeper=True),
+                           member("/mnt/b/Photos/pic.jpg", "/mnt/b/Photos",
+                                  why="identical bytes sha256 deadbeef")],
+               "metadata_hints": []}
+        rows, summary = xrep.cross_root_rows(plan_of(roots, [grp]), {})
+        self.assertEqual(summary["cross_root"], 1)
+        by_path = {r["member_path"]: r for r in rows}
+        srcs = {by_path["/mnt/a/Photos/pic.jpg"]["member_source"],
+                by_path["/mnt/b/Photos/pic.jpg"]["member_source"]}
+        self.assertEqual(len(srcs), 2, srcs)
+        # stable: based on the root paths, not on walk order
+        again, _ = xrep.cross_root_rows(
+            plan_of(list(reversed(roots)), [grp]), {})
+        self.assertEqual({r["member_source"] for r in again}, srcs)
+
     def test_no_cross_root_group_writes_header_only(self):
         solo = {"tier": "exact", "keeper": "/lib/icloud/a.jpg",
                 "members": [member("/lib/icloud/a.jpg", "/lib/icloud",
