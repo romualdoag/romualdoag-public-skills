@@ -3580,6 +3580,22 @@ def hwaccel_tests():
         check("-rc" in hw.quality_args("amf", 18) and "-global_quality" in hw.quality_args("qsv", 18)
               and "-qp" in hw.quality_args("vaapi", 18) and "-q:v" in hw.quality_args("videotoolbox", 18),
               "hwaccel quality args per backend are CRF-derived (PROVISIONAL)")
+        # #242: pin the exact PROVISIONAL tables so any retune shows up here (no GPU needed).
+        check(hw.quality_args("nvenc", 18) == ["-preset", "p4", "-tune", "hq",
+              "-rc", "vbr", "-cq", "18", "-b:v", "0"],
+              "hwaccel nvenc exact flags: %s" % (nq,))
+        check(hw.quality_args("amf", 18) == ["-usage", "transcoding", "-quality", "balanced",
+              "-rc", "cqp", "-qp_i", "18", "-qp_p", "18", "-qp_b", "18"],
+              "hwaccel amf exact flags")
+        check(hw.quality_args("qsv", 18) == ["-preset", "medium", "-global_quality", "18"],
+              "hwaccel qsv exact flags")
+        check(hw.quality_args("vaapi", 18) == ["-qp", "18"],
+              "hwaccel vaapi exact flags")
+        check(hw.quality_args("videotoolbox", 18) == ["-q:v", "71"],
+              "hwaccel videotoolbox exact flags")
+        check(hw.vt_quality(0) == 100 and hw.vt_quality(18) == 71 and hw.vt_quality(23) == 63
+              and hw.vt_quality(51) == 18 and hw.vt_quality(62) == 1,
+              "hwaccel vt_quality maps CRF 0/18/23/51/62 to 100/71/63/18/1")
         try:
             hw.quality_args("bogus", 18)
             check(False, "hwaccel quality_args must reject an unknown backend")

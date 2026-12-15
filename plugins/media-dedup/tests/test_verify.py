@@ -146,10 +146,10 @@ class TextDocuments(Tmp):
     def test_faint_text_known_risk(self):
         """KNOWN_RISK (references/thresholds.md, Local detail LIMIT): the veto tolerance is an
         absolute 32 luma levels, so two receipts with different amounts printed in FAINT ink
-        (25 levels below the background) still pass as same. This pins the CURRENT behaviour
-        so a change shows up here; it is not a statement that it is desirable. Normal ink
-        (100 levels) is rejected."""
-        for contrast, expect_same in ((100, False), (25, True)):
+        (35 levels or less below the background) still pass as same. This pins the CURRENT
+        behaviour so a change shows up here; it is not a statement that it is desirable.
+        Normal ink (100 levels) and the 40-level boundary are rejected (#242)."""
+        for contrast, expect_same in ((100, False), (40, False), (35, True), (25, True)):
             a = self.ti.receipt_faint(self.p(f"faint{contrast}.png"), contrast)
             b = self.ti.receipt_faint(self.p(f"faint{contrast}_amount.png"), contrast,
                                       amount="$ 1,284.60", total="$ 1,297.50")

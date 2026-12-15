@@ -172,8 +172,11 @@ LIMIT (measured, not counted):
   50 -> 9.56, 40 -> 3.78 (rejected); **35 -> 0.89 and 25 -> 0.00 pass as same**. Grey secondary
   or disabled UI text, watermarks and light timestamps fall in this range. Differences only in
   **colour** (same luma) are not checked at all (luma only). Pinned as
-  `test_verify.TextDocuments.test_faint_text_known_risk`; the tolerance is NOT lowered, because
+  `test_verify.TextDocuments.test_faint_text_known_risk` (also pinned at the 40/35
+  boundary since #242); the tolerance is NOT lowered, because
   that would turn more heavy re-encodes of detailed photos into misses (next item).
+  Reproduction #242 (ffmpeg 7.1.5, scale 3): 37.44 / 9.31 / 3.69 rejected;
+  0.89 / 0.00 pass as same - the boundary holds.
 - **Very low-quality re-encodes of a high-detail photo (safe direction: related, never moved).**
   "No new miss on re-encode" holds for the D02 set (q12 and better). On the mandelbrot source
   (1600x1200, vs a q2 copy): q16 1.02, q15 + 1-px pad 2.06, q20 + 1 px 2.62 pass; **q31 4.38 is
@@ -193,9 +196,14 @@ tiles let through: the 0.25 % grey patch is now rejected on 3/3 synthetic photos
 of a detailed picture reach 88-164. On the smooth gradient the burst shift stays 0.00 (no
 detail to compare - still caught by the tonal bias). No threshold of the tile check moved.
 
-**Not measured on real photos yet.** Sensor noise and HEIC re-encodes of real camera photos
-are an open risk for a new false "related" (a safe miss); the audit re-run on the real sample
-(issue #70) measures it. `local detail` is printed in each same pair's evidence.
+**Partly measured on real photos.** What the veto does to real files is measured: the A01
+audit (recorded on issue #70, closed) found 10 of 75 image "same" groups / 18 of 136 losers
+were same-template documents differing only in amounts/dates/IDs (the FPs this veto
+rejects), and D20 measured 8 of 116 true duplicate pairs of that real sample staying
+"related" (6 re-saved text screenshots, 2 dark low-light pairs). Still open is the
+false-"related" (a safe miss) rate of the veto on real HEIC/sensor-noise re-encodes at
+scale; the audit lanes for a re-run (A01 #56, D12 #41) are both closed, so it is untracked
+(see the CALIB-RISKS-242 research note). `local detail` is printed in each same pair's evidence.
 
 ## Safe-miss recovery (card D20, issue #96)
 
@@ -235,9 +243,12 @@ is k(k-1)/2 pairs (clique grouping), so the cost is (veto per pair) x k(k-1)/2 p
 **quadratic in the cluster size**. Measured (600x900 text, all same): 4 copies 2.3 s, 8 copies
 10.6 s, 12 copies 26.2 s (about 0.38 s per pair); one 12 MP pair 5.2 s, 24 MP (capped at 16 MP)
 7.2 s. The burst guard needs camera Make + capture date on both files, so screenshots and
-documents always reach the veto. Tracked in issue #41 (bounds that keep correctness: memoised
-native decode/envelopes per file and size, early exit once one block exceeds the limit,
-persistent pair-verdict cache; any cap must send the overflow to related, never to same).
+documents always reach the veto. Issue #41 (D12 perf) is closed, so the remaining bounds
+that keep correctness (memoised native decode/envelopes per file and size, early exit once
+one block exceeds the limit, persistent pair-verdict cache; any cap must send the overflow
+to related, never to same) are untracked - see the CALIB-RISKS-242 research note; a
+follow-up card is the owner's call. Quadratic cost re-confirmed #242 (~1 s per passing
+600x900 pair, ~7 s per failing one on the test box).
 
 A file that cannot be decoded at its own size is reported as "local detail not verified ...
 n/a" (related), never as a measured difference. Edge effects: besides the 2-px border, up to
