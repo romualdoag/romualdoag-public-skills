@@ -1410,6 +1410,153 @@ def par2_tests(work):
           and all(0 < a <= b for (a, _), (b, _) in zip(seen, seen[1:])), str(seen[-3:]))
 
 
+def wal_tests(work):
+    """WAL (#225): journal-before-mutation in apply/undo with --jobs 1 and N.
+
+    A synthetic kill (os._exit mid-run, no cleanup - like SIGKILL) after
+    fsync'd intentions leaves moved files without completions; undo.py must
+    restore 100% of them, and a re-run must refuse until it does. Complete
+    journals keep no `pending` lines and are byte-identical for any N.
+    Fail-before: the kill seam is ignored on the old scripts (the run
+    completes, so the torn-state checks fail) and no `pending` lines exist.
+    """
+    KILL_ENV = "MEDIA_SENSITIVE_APPLY_KILL_AFTER"
+
+    def uncovered_here(path):
+        recs = [json.loads(l) for l in open(path, encoding="utf-8") if l.strip()]
+        seen = set()
+        out = []
+        for r in reversed(recs):
+            if r.get("action") in ("apply", "undo") and r.get("dst"):
+                seen.add(r["dst"])
+            elif r.get("action") == "pending" and r.get("dst") not in seen:
+                out.append(r)
+        return out
+
+    def world(name, n=4):
+        w = os.path.join(work, name)
+        lib, out = os.path.join(w, "lib"), os.path.join(w, "out")
+        os.makedirs(out)
+        units = []
+        for i in range(n):
+            nm = "IMG_%04d.jpg" % i
+            put(lib, "2021/" + nm, b"still-wal-%d" % i)
+            put(lib, "2021/" + nm.replace(".jpg", ".xmp"), b"<x%d/>" % i)
+            units.append(("sensitive", [("2021/" + nm, "image")],
+                          ["2021/" + nm.replace(".jpg", ".xmp")],
+                          {"capture_date": "2021-05-0%dT12:00:00" % (i + 1)}))
+        plan = os.path.join(out, "plan.json")
+        mkplan(plan, lib, units)
+        return lib, out, plan, os.path.join(w, "dest")
+
+    def norm(s, *roots):
+        for r in sorted({str(x) for x in roots}, key=len, reverse=True):
+            s = s.replace(r, "<ROOT>").replace(os.path.realpath(r), "<ROOT>")
+        return os.path.normcase(s)
+
+    def norm_journal(path, *roots):
+        rows = []
+        for line in open(path, encoding="utf-8"):
+            r = json.loads(line)
+            r.pop("time", None)
+            for rr in roots:
+                for k in ("src", "dst", "dest_root", "quarantine_root"):
+                    if isinstance(r.get(k), str):
+                        r[k] = norm(r[k], rr)
+            rows.append(json.dumps(r, sort_keys=True))
+        return rows
+
+    def journal_actions(path):
+        return [json.loads(l).get("action") for l in open(path, encoding="utf-8") if l.strip()]
+
+    def kill_env(n):
+        prev = os.environ.get(KILL_ENV)
+        os.environ[KILL_ENV] = str(n)
+        return prev
+
+    def unkill_env(prev):
+        if prev is None:
+            os.environ.pop(KILL_ENV, None)
+        else:
+            os.environ[KILL_ENV] = prev
+
+    # complete twins --jobs 1 vs 4: identical journals with no intentions left
+    lib1, out1, plan1, dest1 = world("wal_a")
+    lib2, out2, plan2, dest2 = world("wal_b")
+    r1 = run_apply([plan1, "--disposition", "move", "--dest", dest1, "--apply", "--jobs", "1",
+                    "--progress", "off"])
+    r4 = run_apply([plan2, "--disposition", "move", "--dest", dest2, "--apply", "--jobs", "4",
+                    "--progress", "off"])
+    check("wal: apply --jobs 1 runs", r1.returncode == 0, (r1.stdout + r1.stderr)[-300:])
+    check("wal: apply --jobs 4 runs", r4.returncode == 0, (r4.stdout + r4.stderr)[-300:])
+    if r1.returncode == 0 and r4.returncode == 0:
+        j1 = norm_journal(os.path.join(out1, "journal.jsonl"), lib1, out1, dest1)
+        j4 = norm_journal(os.path.join(out2, "journal.jsonl"), lib2, out2, dest2)
+        check("wal: apply journal identical (N=1 vs N=4, time masked)", j1 == j4)
+        check("wal: complete journal keeps no pending intentions",
+              "pending" not in journal_actions(os.path.join(out1, "journal.jsonl"))
+              and "pending" not in journal_actions(os.path.join(out2, "journal.jsonl")))
+        check("wal: apply trees identical (N=1 vs N=4)",
+              snap(dest1) and snap(dest1).keys() == snap(dest2).keys()
+              and sorted(snap(dest1).values()) == sorted(snap(dest2).values()))
+        u1 = run_undo([os.path.join(out1, "journal.jsonl"), "--jobs", "1", "--progress", "off"])
+        u4 = run_undo([os.path.join(out2, "journal.jsonl"), "--jobs", "4", "--progress", "off"])
+        check("wal: undo --jobs 1/4 run", u1.returncode == 0 and u4.returncode == 0)
+        if u1.returncode == 0 and u4.returncode == 0:
+            check("wal: undo journal identical (N=1 vs N=4, time masked)",
+                  norm_journal(os.path.join(out1, "journal.jsonl"), lib1, out1, dest1)
+                  == norm_journal(os.path.join(out2, "journal.jsonl"), lib2, out2, dest2))
+            check("wal: undo restores the same tree (N=1 vs N=4)",
+                  snap(lib1) == snap(lib2) and len(snap(lib1)) == 8, str(snap(lib1)))
+
+    # kill --jobs 1 and N mid-run, then undo restores 100%
+    for jobs, kn, wname in ((1, 1, "wal_k1"), (4, 2, "wal_k4")):
+        lib, out, plan, dest = world(wname)
+        before = snap(lib)
+        jr = os.path.join(out, "journal.jsonl")
+        prev = kill_env(kn)
+        try:
+            rk = run_apply([plan, "--disposition", "move", "--dest", dest, "--apply",
+                            "--jobs", str(jobs), "--progress", "off"])
+        finally:
+            unkill_env(prev)
+        check("wal: kill mid-run (jobs=%d) interrupts the run" % jobs,
+              rk.returncode != 0, str(rk.returncode))
+        acts = journal_actions(jr) if os.path.exists(jr) else []
+        check("wal: killed run journals intentions but no completions (jobs=%d)" % jobs,
+              acts and "pending" in acts and "apply" not in acts, str(acts))
+        torn = snap(lib)
+        check("wal: killed run moved files without recording them (jobs=%d)" % jobs,
+              torn != before, str(sorted(torn)))
+        rr = run_apply([plan, "--disposition", "move", "--dest", dest, "--apply",
+                        "--jobs", "1", "--progress", "off"])
+        check("wal: re-run refuses until undo restores (jobs=%d)" % jobs,
+              rr.returncode == 1 and "undo.py" in rr.stdout, (rr.stdout + rr.stderr)[-300:])
+        check("wal: refused re-run changes nothing (jobs=%d)" % jobs,
+              snap(lib) == torn, str(sorted(snap(lib))))
+        ru = run_undo([jr, "--jobs", str(jobs), "--progress", "off"])
+        check("wal: undo restores 100%% after the kill (jobs=%d)" % jobs,
+              ru.returncode == 0 and snap(lib) == before,
+              (ru.stdout + ru.stderr)[-300:] + str(sorted(snap(lib))))
+        if ru.returncode == 0:
+            rf = run_apply([plan, "--disposition", "move", "--dest", dest, "--apply",
+                            "--jobs", "1", "--progress", "off"])
+            check("wal: apply completes after undo (jobs=%d)" % jobs, rf.returncode == 0)
+            if rf.returncode == 0:
+                # untouched files' intentions stay (correctly) unresolved until
+                # an apply covers them; the completed run compacts everything.
+                check("wal: no unresolved intentions remain (jobs=%d)" % jobs,
+                      not uncovered_here(jr))
+            if rf.returncode == 0 and r1.returncode == 0:
+                jf = norm_journal(jr, lib, out, dest)
+                jr1 = norm_journal(os.path.join(out1, "journal.jsonl"), lib1, out1, dest1)
+                # the kill/undo prefix stays (history); the final apply block matches a clean run
+                naj = len([a for a in journal_actions(os.path.join(out1, "journal.jsonl")) if a == "apply"])
+                check("wal: kill+undo+apply converges to a clean tail (jobs=%d)" % jobs,
+                      [json.loads(l).get("action") for l in jf[-naj:]] == ["apply"] * naj
+                      and jf[-naj:] == jr1[:naj], str(jf[-naj:]) + " vs " + str(jr1[:naj]))
+
+
 def main():
     work = tempfile.mkdtemp(prefix="ms-tests-")
     os.environ["XDG_CACHE_HOME"] = os.path.join(work, "xdg")  # P7: never the real user cache
@@ -1764,6 +1911,7 @@ def run(work):
     resume_tests(work)
     resume_exif_cache_tests(work)
     par2_tests(work)
+    wal_tests(work)
 
     # ---- fetch_models ------------------------------------------------------------------
     blob = os.path.join(work, "fake.onnx")

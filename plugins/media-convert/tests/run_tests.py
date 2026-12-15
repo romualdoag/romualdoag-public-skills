@@ -2737,6 +2737,160 @@ def cpar_tests():
             shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
 
 
+def cwal_tests():
+    """WAL (#225): journal-before-mutation in convert apply/undo, --jobs 1 and N.
+
+    The parent pre-writes one `committing` intention per runnable item
+    (fsync'd) before any encode; a synthetic kill (os._exit, no cleanup -
+    like SIGKILL) before the terminal records leaves intentions without
+    completions; undo.py must restore 100% of them, and a re-run must refuse
+    the touched ones until it does. Covered intentions are compacted away, so
+    complete journals hold exactly the terminal records and are identical for
+    any N.
+    Fail-before: the kill seam is ignored on the old scripts (the run
+    completes, so the torn-state checks fail) and committing lines are
+    buffered instead of journaled first.
+    """
+    KILL_ENV = "MEDIA_CONVERT_APPLY_KILL_AFTER"
+    own_xdg = "XDG_CACHE_HOME" not in os.environ
+    if own_xdg:
+        os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-cwal-xdg-")
+    tmp = tempfile.mkdtemp(prefix="mconv-cwal-")
+    try:
+        def norm_tree(text, ld, pd):
+            return text.replace(pd, "PLANDIR").replace(ld, "LIBDIR")
+
+        def _norm_val(v, ld, pd):
+            if isinstance(v, str):
+                return v.replace(pd, "PLANDIR").replace(ld, "LIBDIR")
+            if isinstance(v, list):
+                return [_norm_val(x, ld, pd) for x in v]
+            if isinstance(v, dict):
+                return {k: _norm_val(x, ld, pd) for k, x in v.items()}
+            return v
+
+        def norm_rec(r_, ld, pd):
+            r_ = _norm_val(dict(r_), ld, pd)
+            r_.pop("time", None)
+            return json.dumps(r_, sort_keys=True)
+
+        def libs(*tags):
+            out = {}
+            for tag in tags:
+                ld = os.path.join(tmp, "lib-" + tag)
+                make(os.path.join(ld, "c1.mov"), ["-c:v", "mpeg4", "-q:v", "2"],
+                     w=320, h=240, r=10, d=1)
+                make(os.path.join(ld, "c2.mov"), ["-c:v", "mpeg4", "-q:v", "2"],
+                     w=320, h=240, r=10, d=1)
+                tag_keys(os.path.join(ld, "c1.mov"))
+                tag_keys(os.path.join(ld, "c2.mov"))
+                for f in os.listdir(ld):
+                    old(os.path.join(ld, f))
+                pd = os.path.join(tmp, "plan-" + tag)
+                plan = scan([ld], pd)
+                out[tag] = (ld, pd, plan)
+            return out
+
+        def kill(n):
+            prev = os.environ.get(KILL_ENV)
+            os.environ[KILL_ENV] = str(n)
+            return prev
+
+        def unkill(prev):
+            if prev is None:
+                os.environ.pop(KILL_ENV, None)
+            else:
+                os.environ[KILL_ENV] = prev
+
+        def uncovered(plan_dir):
+            recs = journal(plan_dir)
+            terms = ("done", "rejected", "refused", "failed")
+            pend = {}
+            for r in recs:
+                if r.get("op") == "convert" and r.get("id") is not None:
+                    if r.get("status") == "committing":
+                        pend[r["id"]] = r
+                    elif r.get("status") in terms:
+                        pend.pop(r["id"], None)
+                elif r.get("op") == "undo" and r.get("status") == "undone":
+                    pend.pop(r.get("id"), None)
+            return pend
+
+        # complete twins: serial vs --jobs 4 journals identical (modulo time/paths)
+        libs3 = libs("a", "b")
+        r_serial = run_apply(libs3["a"][1], "--apply")
+        check(r_serial.returncode == 0, "C-WAL apply: serial twin runs: " + r_serial.stderr[-300:])
+        r_jobs = run_apply(libs3["b"][1], "--apply", "--jobs", "4")
+        check(r_jobs.returncode == 0, "C-WAL apply: --jobs 4 twin runs: " + r_jobs.stderr[-300:])
+        if r_serial.returncode == 0 and r_jobs.returncode == 0:
+            ja = [norm_rec(r_, libs3["a"][0], libs3["a"][1]) for r_ in journal(libs3["a"][1])]
+            jb = [norm_rec(r_, libs3["b"][0], libs3["b"][1]) for r_ in journal(libs3["b"][1])]
+            check(ja and ja == jb, "C-WAL apply: --jobs 4 journal == serial journal (modulo time/paths)")
+            st = [r["status"] for r in journal(libs3["a"][1])]
+            check("committing" not in st,
+                  "C-WAL apply: covered intentions compacted away in complete runs: %s" % (st,))
+            order = [r["id"] for r in journal(libs3["b"][1]) if r.get("status") == "done"]
+            want = [i["id"] for i in libs3["b"][2]["items"] if i["class"] in ("remux", "reencode")]
+            check(order == want, "C-WAL apply: --jobs 4 terminal order == plan order %s" % (order,))
+            check(not uncovered(libs3["a"][1]) and not uncovered(libs3["b"][1]),
+                  "C-WAL apply: no unresolved intentions remain after complete runs")
+            for name in ("mapping.csv", "quality.csv"):
+                a = norm_tree(open(os.path.join(libs3["a"][1], name), encoding="utf-8").read(),
+                              libs3["a"][0], libs3["a"][1])
+                b = norm_tree(open(os.path.join(libs3["b"][1], name), encoding="utf-8").read(),
+                              libs3["b"][0], libs3["b"][1])
+                check(a == b, "C-WAL apply: --jobs 4 %s identical to serial (paths normalized)" % name)
+
+        # kill mid-run (--jobs 1 and 4), then undo restores 100%
+        for jobs in (1, 4):
+            tag = "k%d" % jobs
+            ld = os.path.join(tmp, "lib-" + tag)
+            make(os.path.join(ld, "c1.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+            make(os.path.join(ld, "c2.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=320, h=240, r=10, d=1)
+            tag_keys(os.path.join(ld, "c1.mov"))
+            tag_keys(os.path.join(ld, "c2.mov"))
+            for f in os.listdir(ld):
+                old(os.path.join(ld, f))
+            pd = os.path.join(tmp, "plan-" + tag)
+            scan([ld], pd)
+            before = tree_state(ld, skip=("media-convert-backup",))
+            prev = kill(0)
+            try:
+                rk = run_apply(pd, "--apply", "--jobs", str(jobs))
+            finally:
+                unkill(prev)
+            check(rk.returncode != 0, "C-WAL kill mid-run (jobs=%d) interrupts the run: %s" % (jobs, rk.returncode))
+            recs = journal(pd)
+            check(any(r.get("status") == "committing" for r in recs) and
+                  not any(r.get("status") == "done" for r in recs),
+                  "C-WAL killed run (jobs=%d) journals intentions but no terminals" % jobs)
+            check(tree_state(ld, skip=("media-convert-backup",)) != before,
+                  "C-WAL killed run (jobs=%d) mutates without recording" % jobs)
+            torn = tree_state(ld, skip=("media-convert-backup",))
+            rr = run_apply(pd, "--apply", "--jobs", "1")
+            check(rr.returncode != 0 and "undo.py" in rr.stdout,
+                  "C-WAL re-run (jobs=%d) refuses touched items until undo restores: %s" %
+                  (jobs, (rr.stdout + rr.stderr)[-300:]))
+            # untouched items may complete on retry; touched ones stay unrestored
+            after = tree_state(ld, skip=("media-convert-backup",))
+            check("c1.mov" not in after,
+                  "C-WAL refused re-run (jobs=%d) leaves the touched original unrestored" % jobs)
+            if jobs == 4:
+                check(after == torn, "C-WAL refused re-run (jobs=4) changes nothing else")
+            ru = run_undo(pd, "--jobs", str(jobs))
+            check(ru.returncode == 0 and tree_state(ld, skip=("media-convert-backup",)) == before,
+                  "C-WAL undo restores 100%% after the kill (jobs=%d): %s" % (jobs, ru.stdout[-300:]))
+            if ru.returncode == 0:
+                check(not uncovered(pd), "C-WAL no unresolved intentions remain (jobs=%d)" % jobs)
+                rf = run_apply(pd, "--apply", "--jobs", "1")
+                check(rf.returncode == 0 and not uncovered(pd),
+                      "C-WAL apply completes after undo (jobs=%d): %s" % (jobs, rf.stdout[-300:]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if own_xdg:
+            shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
+
+
 def hwaccel_tests():
     """C-GPU (#181): --hwaccel opt-in (detect, map, fallback), prereq rows, win-setup.
 
@@ -2995,6 +3149,7 @@ if __name__ == "__main__":
         xresume_tests()
         jobs_tests()
         cpar_tests()
+        cwal_tests()
         n4b_tests()
         x03_tests()
         win_placeholder_tests()

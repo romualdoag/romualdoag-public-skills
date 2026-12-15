@@ -527,7 +527,12 @@ any N; the in-process test seams apply only to `--jobs 1`):
    `quality_warning_policy` is not `warn`: delete the temp file, journal `status:
    rejected`, and leave the source untouched. (Default policy `warn`: WARN applies the
    item and is reported — decision D4, see §5.2.)
-5. **Commit.** The default output mode is decision D1 (`replace`, decided).
+5. **Write-ahead (§225).** Before any placement, append one `committing` intention
+   line per runnable item (fsync), in plan order, for any `--jobs N`. A
+   kill/Ctrl+C mid-run leaves intentions without terminals: untouched ones are
+   retried under the old intention, touched ones are refused until `undo.py`
+   restores them (see 6.3).
+6. **Commit.** The default output mode is decision D1 (`replace`, decided).
    - `replace` (decided default):
      - Move SRC to `BACKUP/<relative path>` (default `media-convert-backup/` next to each
        root, same volume, so it is a `rename`).
@@ -540,20 +545,23 @@ any N; the in-process test seams apply only to `--jobs 1`):
      - If TARGET would equal SRC (an MP4 re-encode), the name becomes `<stem>.conv.mp4`.
    - **Never overwrite** a file the plan did not name. **Never delete originals by
      default.** The backup folder is only ever emptied by the user.
-6. Restore file dates and mode (§4.5). SHA-256 the final file.
-7. **Sidecars.**
+7. Restore file dates and mode (§4.5). SHA-256 the final file.
+8. **Sidecars.**
    - Sidecars named `<full name>.<ext>` (`X.AVI.xmp`, `X.AVI.json`) are renamed to
      `X.mp4.<ext>` in `replace` mode, journaled.
    - Sidecars named `<stem>.<ext>` (`X.xmp`, `X.AAE`) stay as they are; the stem is
      unchanged.
-8. **Journal.** Append one line to `PLAN_DIR/journal.jsonl` (fsync):
+9. **Journal.** Append the terminal line to `PLAN_DIR/journal.jsonl` (fsync):
    - id, op;
    - src, src_sha256;
    - backup, backup_sha256;
    - target, target_sha256;
    - times, metrics, verdicts, tool versions, timestamp.
    - Also update `mapping.csv` (old path → new path).
-9. Resumable: items with a `done` journal line are skipped. `--jobs N` parallelizes
+   - Covered `committing` lines are compacted away at the end, so a complete
+     journal holds exactly the terminal records in plan order, identical for
+     any N.
+10. Resumable: items with a `done` journal line are skipped. `--jobs N` parallelizes
    items (processes, default 1 = serial) and stays out of the plan settings, so
    resume works across N (x264 and x265 themselves are already multithreaded).
 
@@ -561,7 +569,12 @@ any N; the in-process test seams apply only to `--jobs 1`):
 
 `undo.py PLAN_DIR [--only ID,...] [--dry-run] [--jobs N]` walks the journal in reverse
 (newest first; `--jobs N` restores on threads but still appends the journal
-newest-first, so the journal is identical for any N):
+newest-first, so the journal is identical for any N). Unresolved `committing`
+intentions (§225) are resolved first, newest first:
+- Nothing touched (source intact, no target/backup/sidecar outputs): no-op.
+- Touched: the verified backup restores the original (SHA-256 against the
+  journaled `src_sha256`); created outputs are removed. Unverifiable states
+  are refused and reported, never touched.
 - The converted file is removed **only if** its SHA-256 still equals `target_sha256`.
   Otherwise the item is refused and reported: the user changed it, and nothing is lost.
 - The original is restored from the backup (SHA-256 verified, times restored).

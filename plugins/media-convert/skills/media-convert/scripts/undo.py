@@ -17,6 +17,12 @@ Exit codes: 0 ok, 1 some items refused, 2 usage error.
 independent (targets are unique per plan); the journal lines are still
 appended newest-first in the parent, so the journal is identical for any N
 (C-PAR2 #163).
+
+Write-ahead (#225): intentions of an interrupted apply run (`committing`
+lines without a terminal) are resolved first - restored, adopted, or
+reported. A restore interrupted after its last mutation but before its undo
+line is adopted on retry (verified end state), so it is never reported as a
+failure. Complete journals are identical for any N.
 """
 import argparse
 import concurrent.futures as cf
@@ -33,9 +39,169 @@ def same_dev(a, b):
     return os.stat(a).st_dev == os.stat(b).st_dev
 
 
+# --------------------------------------------------------------------------- write-ahead journal (WAL, #225)
+def uncovered_committing(records):
+    """Last `committing` convert record per id with no later terminal
+    (done/rejected/refused/failed) or undo (journal order)."""
+    terms = ("done", "rejected", "refused", "failed")
+    pend = {}
+    for r in records:
+        if r.get("op") == "convert" and r.get("id") is not None:
+            if r.get("status") == "committing":
+                pend[r["id"]] = r
+            elif r.get("status") in terms:
+                pend.pop(r["id"], None)
+        elif r.get("op") == "undo" and r.get("status") == "undone":
+            pend.pop(r.get("id"), None)
+    return list(pend.values())
+
+
+def _restore_intention(rec, dry):
+    """Restore one interrupted commit (worker: no prints, no journal writes).
+
+    Returns (status, msg) with the undo_item protocol ("undone" journals one
+    undo line; "noop" is silent; "refused" is reported). Verification rules:
+    the backup must match the journaled src_sha256 before it becomes the
+    original again; created outputs (target, planned sidecars) are removed
+    only when the original is intact or restored; user data is never
+    overwritten.
+    """
+    src, target, backup = rec["src"], rec["target"], rec.get("backup")
+    mode = rec.get("mode", "replace")
+    src_sha = rec.get("src_sha256")
+    if mode != "replace":
+        if not os.path.lexists(src):
+            return "refused", "original is gone, kept: %s" % (target or src)
+        outs = ([target] if target else []) + list(rec.get("sidecar_paths") or [])
+        present = [p for p in outs if p and os.path.lexists(p)]
+        if not present:
+            return "noop", ""
+        if dry:
+            return "dry", "would remove %s (original untouched)" % ", ".join(present)
+        for p in present:
+            os.remove(p)
+        return "undone", "removed %s (original untouched)" % target
+    # replace mode: the backup is the only trustworthy copy of the original.
+    if backup and os.path.isfile(backup):
+        if not src_sha or io_.sha256_file(backup) != src_sha:
+            return "refused", "backup changed, not restoring: " + backup
+        bak_ok = True
+    else:
+        bak_ok = False
+    src_ok = os.path.isfile(src) and src_sha and io_.sha256_file(src) == src_sha
+    tgt = target and os.path.lexists(target)
+    if not bak_ok and not tgt and src_ok:
+        # The commit never started (or fully rolled back): nothing to do.
+        for sp_ in rec.get("sidecar_paths") or []:
+            if os.path.lexists(sp_):
+                if dry:
+                    return "dry", "would remove %s" % sp_
+                os.remove(sp_)
+        return "noop", ""
+    if not bak_ok:
+        return "refused", "backup is missing, cannot restore: %s" % src
+    if src_ok:
+        # The original is intact: drop our redundant outputs.
+        if dry:
+            return "dry", "would drop redundant outputs of %s" % src
+        if tgt:
+            os.remove(target)
+        for sp_ in rec.get("sidecar_paths") or []:
+            if os.path.lexists(sp_):
+                os.remove(sp_)
+        for old, new in rec.get("sidecars") or rec.get("sidecars_renamed") or []:
+            d = os.path.dirname(src)
+            o, n = os.path.join(d, old), os.path.join(d, new)
+            if os.path.isfile(n) and not os.path.lexists(o):
+                os.rename(n, o)
+        if os.path.isfile(backup):
+            os.remove(backup)
+        return "undone", "removed redundant outputs of %s" % src
+    if os.path.lexists(src):
+        return "refused", "original changed since conversion, kept: %s" % src
+    # The original is gone but the backup is verified: restore it.
+    if dry:
+        return "dry", "would restore %s from backup" % src
+    aside = None
+    if tgt and src == target:
+        aside = os.path.join(os.path.dirname(target), ".%s.mcv-undo.tmp" % os.path.basename(target))
+        os.rename(target, aside)
+    try:
+        os.makedirs(os.path.dirname(src), exist_ok=True)
+        if same_dev(os.path.dirname(backup), os.path.dirname(src)):
+            os.rename(backup, src)
+        else:
+            shutil.copy2(backup, src)
+            if io_.sha256_file(src) != src_sha:
+                os.remove(src)
+                raise OSError("restored copy failed verification")
+            os.remove(backup)
+        if io_.sha256_file(src) != src_sha:
+            raise OSError("restored file does not match the original SHA-256")
+    except OSError as e:
+        if aside and os.path.exists(aside) and not os.path.lexists(target):
+            os.rename(aside, target)
+        return "refused", "restore failed, converted file kept: %s" % e
+    if aside:
+        os.remove(aside)
+    elif tgt:
+        os.remove(target)
+    for sp_ in rec.get("sidecar_paths") or []:
+        if os.path.lexists(sp_):
+            os.remove(sp_)
+    for old, new in rec.get("sidecars") or rec.get("sidecars_renamed") or []:
+        d = os.path.dirname(src)
+        o, n = os.path.join(d, old), os.path.join(d, new)
+        if os.path.isfile(n) and not os.path.lexists(o):
+            os.rename(n, o)
+    return "undone", "restored %s" % src
+
+
+def _adopt_if_restored(rec, dry):
+    """Adopt a restore that finished but was never journaled (WAL, #225).
+
+    A converted file already gone while the original is intact (SHA-256
+    against the done record) is the achieved end state - journaling `undone`
+    for it is honest, reporting it as a failure is not. Leftover outputs of
+    ours (subtitle sidecars, un-renamed sidecars) are finished first; anything
+    else is still refused. Returns None when the end state is NOT achieved.
+    """
+    src, target = rec["src"], rec["target"]
+    if not (os.path.isfile(src) and rec.get("src_sha256")
+            and io_.sha256_file(src) == rec["src_sha256"]):
+        return None
+    subs = [p for p, _h in rec.get("subtitle_sidecars") or []] + list(rec.get("sidecar_paths") or [])
+    subs = [p for p in subs if p and os.path.lexists(p)]
+    d = os.path.dirname(src)
+    renames = []
+    for old, new in rec.get("sidecars") or rec.get("sidecars_renamed") or []:
+        o, n = os.path.join(d, old), os.path.join(d, new)
+        if os.path.isfile(n) and not os.path.lexists(o):
+            renames.append((o, n))
+    if dry:
+        return "dry", "would adopt completed restore of %s%s" % (
+            src, "".join(" + " + p for p in subs) if subs or renames else "")
+    for p in subs:
+        os.remove(p)
+    for o, n in renames:
+        os.rename(n, o)
+    return "undone", "adopted completed restore of %s" % src
+
+
+def _guarded_intention(rec, dry):
+    """_restore_intention that never raises: one bad item is reported, the pass continues."""
+    try:
+        return _restore_intention(rec, dry)
+    except Exception as e:  # noqa: BLE001 - reported by the caller
+        return "refused", "restore failed: %s" % e
+
+
 def undo_item(rec, dry):
     src, target, backup = rec["src"], rec["target"], rec.get("backup")
     if not os.path.isfile(target):
+        adopted = _adopt_if_restored(rec, dry)
+        if adopted is not None:
+            return adopted
         return "refused", "converted file is gone: " + target
     if io_.sha256_file(target) != rec["target_sha256"]:
         return "refused", "converted file changed since conversion, kept: " + target
@@ -114,13 +280,42 @@ def main(argv=None):
     for r in recs:
         if r.get("op") == "convert":
             ml.refuse_if_photos_library(r.get("src"), r.get("target"), r.get("backup"),
-                                        *[p for p, _h in r.get("subtitle_sidecars") or []], what="journal path")
-    state = io_.item_state(recs)
+                                        *[p for p, _h in r.get("subtitle_sidecars") or []],
+                                        *(r.get("sidecar_paths") or []), what="journal path")
     only = set(a.only.split(",")) if a.only else None
+    # WAL (#225) pending pass first: intentions of an interrupted apply run
+    # (newest first, like the normal pass). Each item is independent; success
+    # journals one undo line, failure is reported and retried next time.
+    ptodo = [r for r in uncovered_committing(recs) if not only or r["id"] in only]
+    ptodo = list(reversed(ptodo))
+    if a.jobs == 1 or not ptodo:
+        pres = [_guarded_intention(r, a.dry_run) for r in ptodo]
+    else:
+        with cf.ThreadPoolExecutor(max_workers=min(a.jobs, len(ptodo)),
+                                   thread_name_prefix="mcv-undo-wal") as ex:
+            pres = list(ex.map(lambda r: _guarded_intention(r, a.dry_run), ptodo))
+    refused = 0
+    for rec, (status, msg) in zip(ptodo, pres):
+        if status == "noop":
+            continue
+        print("[%s] %s: %s" % (rec["id"], status, msg))
+        if status == "refused":
+            refused += 1
+        elif status == "undone" and not a.dry_run:
+            io_.append_journal(plan_dir, {"op": "undo", "id": rec["id"], "status": "undone",
+                                          "src": rec["src"], "target": rec["target"]})
+    if not a.dry_run:
+        for rec in [r for (r, (s, _m)) in zip(ptodo, pres) if s == "undone"]:
+            if rec.get("backup") and rec.get("backup_root"):
+                root = rec["backup_root"]
+                # the default backup folder is removed too once empty; a user-chosen folder is kept
+                stop = os.path.dirname(root) if os.path.basename(root) == "media-convert-backup" else root
+                io_.remove_if_empty_upto(os.path.dirname(rec["backup"]), stop)
+    recs = io_.read_journal(plan_dir)
+    state = io_.item_state(recs)
     todo = [r for r in recs if r.get("op") == "convert" and r.get("status") == "done"
             and state.get(r["id"]) == "done" and (not only or r["id"] in only)]
     ordered = list(reversed(todo))  # newest first, like the serial loop below
-    refused = 0
     if a.jobs == 1 or not ordered:
         for rec in ordered:
             status, msg = undo_item(rec, a.dry_run)
@@ -154,6 +349,7 @@ def main(argv=None):
                     stop = os.path.dirname(root) if os.path.basename(root) == "media-convert-backup" else root
                     io_.remove_if_empty_upto(os.path.dirname(rec["backup"]), stop)
     if not a.dry_run:
+        io_.compact_covered_intentions(plan_dir)
         io_.write_mapping(plan_dir)
     print("%d item(s) %s, %d refused" % (len(todo) - refused, "would be reverted" if a.dry_run else "processed", refused))
     return 1 if refused else 0

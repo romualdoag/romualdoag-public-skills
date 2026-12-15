@@ -26,6 +26,12 @@ original untouched and journals `rejected`. In replace mode the original is MOVE
 BACKUP/<same relative tree> (never deleted). Journal: PLAN_DIR/journal.jsonl, mapping.csv.
 Exit codes: 0 ok, 1 some items rejected/refused/failed, 2 usage error or stale tool versions,
 130 interrupted (Ctrl+C: progress kept in journal.jsonl, re-run with --apply to resume).
+Write-ahead (#225): before any encode/mutation, one `committing` intention
+record per runnable item is appended and fsync'd in plan order; the terminal
+record follows in plan order. A kill/Ctrl+C mid-run leaves intentions without
+terminals - untouched ones are retried, touched ones are refused until
+undo.py restores them. Covered intentions are compacted away, so complete
+journals hold exactly the terminal records and are identical for any N.
 Quality (C04, quality.py): full-length SSIM/PSNR (+VMAF with libvmaf) for re-encodes, decoded stream hashes for
 remuxes; below threshold = applied with a WARN (D4), never silent. --quality-sample N limits it to N 10 s segments.
 Results: journal `metrics`, PLAN_DIR/quality.csv, PLAN_DIR/metrics/<id>.frames.csv.gz, the refreshed
@@ -707,13 +713,40 @@ def refuse_reason(ctx, item, abs_src):
     return None
 
 
+def commit_base(plan, st, a, item):
+    """The journal `base` for one item: paths + backup, no I/O (pure).
+
+    WAL (#225): the parent pre-writes one `committing` intention per runnable
+    item from this base BEFORE any encode/mutation, in plan order, for any
+    --jobs N; commit() skips re-emitting when already covered.
+    """
+    root = plan["roots"][item["root"]]
+    src = os.path.join(root, item["src"])
+    target = os.path.join(root, item["target"])
+    base = {"op": "convert", "id": item["id"], "src": src, "target": target, "rule": item["rule"],
+            "class": item["class"], "mode": st["output"], "tool_versions": plan["tool_versions"],
+            "src_sha256": item.get("sha256")}
+    backup, bdir = None, None
+    if st["output"] == "replace":
+        bdir = st["backup_dir"]
+        if a.backup_dir:
+            bdir = os.path.join(os.path.abspath(a.backup_dir), "root%d" % item["root"]) \
+                if len(plan["roots"]) > 1 else os.path.abspath(a.backup_dir)
+        elif not os.path.isabs(bdir):
+            bdir = os.path.join(root, bdir)
+        backup = os.path.join(bdir, item["src"])
+    base["backup"] = backup
+    base["backup_root"] = bdir if st["output"] == "replace" else None
+    return base
+
+
 def process(ctx, item):
     plan, st, a = ctx["plan"], ctx["settings"], ctx["args"]
     root = plan["roots"][item["root"]]
     src = os.path.join(root, item["src"])
     target = os.path.join(root, item["target"])
-    base = {"op": "convert", "id": item["id"], "src": src, "target": target, "rule": item["rule"],
-            "class": item["class"], "mode": st["output"], "tool_versions": plan["tool_versions"]}
+    base = commit_base(plan, st, a, item)
+    base.pop("src_sha256", None)  # the terminal record carries verified hashes instead
     why = refuse_reason(ctx, item, src)
     if why is None and ml.is_in_photos_library(target):
         why = "target inside a *.photoslibrary package"
@@ -734,18 +767,9 @@ def process(ctx, item):
                 why = "subtitle sidecar inside a *.photoslibrary package"
     if why:
         return dict(base, status="refused", reason=why)
-    replace = st["output"] == "replace"
-    backup = None
-    if replace:
-        bdir = st["backup_dir"]
-        if a.backup_dir:
-            bdir = os.path.join(os.path.abspath(a.backup_dir), "root%d" % item["root"]) \
-                if len(plan["roots"]) > 1 else os.path.abspath(a.backup_dir)
-        elif not os.path.isabs(bdir):
-            bdir = os.path.join(root, bdir)
-        backup = os.path.join(bdir, item["src"])
-        if os.path.lexists(backup):
-            return dict(base, status="refused", reason="backup path already exists (never overwritten)")
+    backup = base["backup"]
+    if backup and os.path.lexists(backup):
+        return dict(base, status="refused", reason="backup path already exists (never overwritten)")
     if backup and ml.is_in_photos_library(backup):
         return dict(base, status="refused", reason="backup folder inside a *.photoslibrary package")
     if target != src and os.path.lexists(target):
@@ -754,8 +778,6 @@ def process(ctx, item):
     free = shutil.disk_usage(folder).free
     if free < 2 * item["size"] + GIB:
         return dict(base, status="refused", reason="not enough free space (need 2x size + 1 GiB)")
-    base["backup"] = backup
-    base["backup_root"] = bdir if replace else None
     if ctx["dry"]:
         log("  would %s %s -> %s%s" % (item["class"], item["src"], item["target"],
                                        "  (original -> %s)" % backup if backup else ""))
@@ -1080,14 +1102,23 @@ def _link_new(tmp, final):
 
 
 def commit(ctx, item, base, src, target, tmp, backup, times, side=(), side_done=()):
-    """Commit the verified temp file. The `committing` journal line goes through
-    ctx['emit'] when set (the pool worker collects it for the parent to append
-    in plan order), else straight to the journal (serial path, unchanged)."""
+    """Commit the verified temp file. WAL (#225): the `committing` intention
+    is journaled (flush + fsync) BEFORE the first placement. The parent
+    pre-writes it for every runnable item, so commit() skips re-emitting when
+    the item id is already covered; direct unit-test callers without a cover
+    set still journal straight to the file."""
     plan_dir = ctx["plan_dir"]
     replace = base["mode"] == "replace"
-    emit = ctx.get("emit") or (lambda rec: io_.append_journal(plan_dir, rec))
-    emit(dict(base, status="committing",
-              subtitle_sidecars=[[f, h] for f, h in side_done]))
+    covered = ctx.get("wal_covered") or ()
+    if item["id"] not in covered:
+        emit = ctx.get("emit") or (lambda rec: io_.append_journal(plan_dir, rec))
+        root = ctx["plan"]["roots"][item["root"]]
+        base = dict(base, status="committing", src_sha256=item.get("sha256"),
+                    subtitle_sidecars=[[f, h] for f, h in side_done],
+                    sidecar_paths=[os.path.join(root, g["name"])
+                                   for g in item.get("subtitle_sidecars") or []],
+                    sidecars_renamed=item.get("sidecars_renamed"))
+        emit(base)
     moved = False
     placed = []
     try:
@@ -1277,10 +1308,10 @@ def _apply_worker(payload, item):
     """Process-pool entry point (module-level, spawn-safe: only picklable args).
 
     Rebuilds the run context from plain data (the bwdif lambda is pure
-    settings logic, rebuilt here) and never touches the journal: commit()
-    records go to the collected list, and the parent appends them in plan
-    order. Test seams are off (hooks None): HOOKS apply only to --jobs 1.
-    Returns ([committing records...], terminal record).
+    settings logic, rebuilt here). The parent pre-writes every runnable
+    item's `committing` intention, so the worker never touches the journal:
+    commit() skips re-emitting (wal_covered) and only the terminal record is
+    returned. Test seams are off (hooks None): HOOKS apply only to --jobs 1.
     """
     import argparse as _argparse
     a = _argparse.Namespace(**payload["args"])
@@ -1290,10 +1321,9 @@ def _apply_worker(payload, item):
            "ffprobe": payload["ffprobe"], "logs": payload["logs"],
            "allowlist": payload["allowlist"], "progress": payload["progress"],
            "hooks": None,
+           "wal_covered": set(payload["covered"]),
            "bwdif": lambda item, sv: item["class"] == "reencode" and cl.is_interlaced(sv) and
            st["deinterlace"] == "bwdif"}
-    collected = []
-    ctx["emit"] = collected.append
     try:
         rec = process(ctx, item)
     except Exception as e:  # never leave a half state silent: journal and go on
@@ -1301,7 +1331,73 @@ def _apply_worker(payload, item):
         src = os.path.join(plan["roots"][root], item.get("src", ""))
         rec = {"op": "convert", "id": item["id"], "src": src, "status": "failed",
                "failures": [repr(e)]}
-    return (collected, rec)
+    return rec
+
+
+# --------------------------------------------------------------------------- write-ahead journal (WAL, #225)
+# Every runnable item's `committing` intention is appended (flush + fsync)
+# BEFORE any encode/mutation, in plan order, for any --jobs N; the terminal
+# record follows in plan order. A kill/Ctrl+C mid-run leaves `committing`
+# lines without a terminal: undo.py restores those items, and a re-run
+# retries the untouched ones while refusing the touched ones until undo.py
+# runs. Covered intentions are compacted away at the end, so a complete
+# journal holds exactly the terminal records in plan order, identical for
+# any N.
+KILL_AFTER_ENV = "MEDIA_CONVERT_APPLY_KILL_AFTER"
+
+
+def uncovered_committing(records):
+    """id -> last `committing` record with no later terminal record (journal order)."""
+    terms = ("done", "rejected", "refused", "failed")
+    pend = {}
+    for r in records:
+        if r.get("op") == "convert" and r.get("id") is not None:
+            if r.get("status") == "committing":
+                pend[r["id"]] = r
+            elif r.get("status") in terms:
+                pend.pop(r["id"], None)
+        elif r.get("op") == "undo" and r.get("status") == "undone":
+            pend.pop(r.get("id"), None)
+    return pend
+
+
+def commit_evidence(root, item, crec):
+    """Why an uncovered `committing` intention needs undo first (None = untouched).
+
+    Only cheap existence stats: the item was interrupted mid-commit when its
+    target, its backup, or a planned sidecar output exists (or its source is
+    gone in replace mode).
+    """
+    if crec.get("target") and os.path.lexists(crec["target"]):
+        return "converted file present: %s" % crec["target"]
+    if crec.get("mode") == "replace":
+        if crec.get("backup") and os.path.lexists(crec["backup"]):
+            return "backup present: %s" % crec["backup"]
+        if crec.get("src") and not os.path.lexists(crec["src"]):
+            return "original is gone: %s" % crec["src"]
+    for g in item.get("subtitle_sidecars") or []:
+        sp_ = os.path.join(root, g["name"])
+        if os.path.lexists(sp_):
+            return "subtitle sidecar present: %s" % sp_
+    return None
+
+
+def kill_after():
+    """Test-only seam: kill the process after N journaled terminals. Unset/invalid = None (off)."""
+    raw = os.environ.get(KILL_AFTER_ENV)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return None
+
+
+def _kill_hit(done_n):
+    """os._exit (no cleanup, like SIGKILL) once the kill budget is spent."""
+    want = kill_after()
+    if want is not None and done_n >= want:
+        os._exit(1)
 
 
 def main(argv=None):
@@ -1336,7 +1432,9 @@ def main(argv=None):
            "ffprobe": ffprobe, "logs": os.path.join(plan_dir, "logs"), "allowlist": par.load_allowlist(),
            "progress": prog_on,
            "bwdif": lambda item, sv: item["class"] == "reencode" and cl.is_interlaced(sv) and st["deinterlace"] == "bwdif"}
-    state = io_.item_state(io_.read_journal(plan_dir))
+    records = io_.read_journal(plan_dir)
+    state = io_.item_state(records)
+    pending = uncovered_committing(records)
     only = set(a.only.split(",")) if a.only else None
     todo = [i for i in plan["items"] if i["class"] in ("remux", "reencode") and (not only or i["id"] in only)]
     log("%s: %d candidate item(s)" % ("DRY-RUN (nothing is written; use --apply)" if dry else "APPLY", len(todo)))
@@ -1344,40 +1442,50 @@ def main(argv=None):
     fail_after = apply_fail_after()
     jobs = getattr(a, "jobs", 1) or 1
     ctx["hooks"] = HOOKS  # serial seams; pool workers rebuild their own ctx with hooks None
+    # Shared triage (WAL, #225): the same --limit, skipped-done and
+    # committing rules for the serial loop and for Phase A, in plan order.
+    # Committing items with mutation evidence are refused until undo.py
+    # restores them; untouched ones are retried under their old intention.
+    runnable = []
+    for item in todo:
+        if a.limit is not None and len(runnable) >= a.limit:
+            break
+        s = state.get(item["id"])
+        if s == "done":
+            counts["skipped-done"] = counts.get("skipped-done", 0) + 1
+            continue
+        if s == "committing" and item["id"] in pending:
+            why = commit_evidence(plan["roots"][item["root"]], item, pending[item["id"]])
+            if why:
+                log("[%s] REFUSED: an earlier run was interrupted while committing (%s); "
+                    "restore it with undo.py %s, then re-run" % (item["id"], why, plan_dir))
+                counts["refused"] = counts.get("refused", 0) + 1
+                continue
+        runnable.append(item)
+    # WAL (#225): one `committing` intention per runnable item, durable
+    # (flush + fsync) BEFORE any encode/mutation, in plan order, for any
+    # --jobs N. Items already covered by an interrupted run reuse it.
+    covered = set(pending)
+    if not dry:
+        for item in runnable:
+            if item["id"] in covered:
+                continue
+            root = plan["roots"][item["root"]]
+            base = commit_base(plan, st, a, item)
+            base["sidecar_paths"] = [os.path.join(root, g["name"])
+                                     for g in item.get("subtitle_sidecars") or []]
+            base["sidecars_renamed"] = item.get("sidecars_renamed")
+            io_.append_journal(plan_dir, dict(base, status="committing"))
+            covered.add(item["id"])
+    ctx["wal_covered"] = covered
+    appended = 0
     if jobs == 1:
         serial = True
     else:
         serial = False
-        # Phase A (parent, plan order): the same triage as the serial loop, so
-        # --limit, skipped-done and committing-refused behave identically.
-        runnable = []
-        for item in todo:
-            if a.limit is not None and len(runnable) >= a.limit:
-                break
-            s = state.get(item["id"])
-            if s == "done":
-                counts["skipped-done"] = counts.get("skipped-done", 0) + 1
-                continue
-            if s == "committing":
-                log("[%s] REFUSED: an earlier run was interrupted while committing; inspect %s and the backup folder" % (
-                    item["id"], item["src"]))
-                counts["refused"] = counts.get("refused", 0) + 1
-                continue
-            runnable.append(item)
     try:
         if serial:
-            for item in todo:
-                if a.limit is not None and done_n >= a.limit:
-                    break
-                s = state.get(item["id"])
-                if s == "done":
-                    counts["skipped-done"] = counts.get("skipped-done", 0) + 1
-                    continue
-                if s == "committing":
-                    log("[%s] REFUSED: an earlier run was interrupted while committing; inspect %s and the backup folder" % (
-                        item["id"], item["src"]))
-                    counts["refused"] = counts.get("refused", 0) + 1
-                    continue
+            for item in runnable:
                 shown_n += 1
                 t0 = time.monotonic()
                 if prog_on:
@@ -1393,7 +1501,9 @@ def main(argv=None):
                     elog("[apply %d/%d] [%s] finished (%s, %ds)" % (shown_n, len(todo), item["id"], rec["status"],
                                                                     int(time.monotonic() - t0)))
                 if rec["status"] != "dry-run":
+                    _kill_hit(appended)
                     io_.append_journal(plan_dir, rec)
+                    appended += 1
                     log("    -> %s%s" % (rec["status"], ": " + "; ".join(rec.get("failures", [rec.get("reason", "")])) if rec["status"] != "done" else ""))
                     if fail_after and done_n >= fail_after:
                         raise KeyboardInterrupt("%s=%d reached" % (APPLY_FAIL_AFTER_ENV, fail_after))
@@ -1402,7 +1512,7 @@ def main(argv=None):
             payload = {"plan": plan, "settings": st, "args": vars(a), "dry": dry,
                        "plan_dir": plan_dir, "ffmpeg": ffmpeg, "ffprobe": ffprobe,
                        "logs": os.path.join(plan_dir, "logs"), "allowlist": par.load_allowlist(),
-                       "progress": prog_on}
+                       "progress": prog_on, "covered": sorted(covered)}
             pool = _pool(jobs if runnable else 1)
             results = []
             try:
@@ -1414,9 +1524,9 @@ def main(argv=None):
                         try:
                             results.append(_pool_result(f))
                         except Exception as e:  # a dead pool never loses an item silently
-                            results.append(([], {"op": "convert", "id": runnable[len(results)]["id"],
+                            results.append({"op": "convert", "id": runnable[len(results)]["id"],
                                                  "src": runnable[len(results)]["src"],
-                                                 "status": "failed", "failures": [repr(e)]}))
+                                                 "status": "failed", "failures": [repr(e)]})
                             try:
                                 pool.shutdown(wait=False, cancel_futures=True)
                             except Exception:
@@ -1430,24 +1540,21 @@ def main(argv=None):
                                       "plan_dir": plan_dir, "ffmpeg": ffmpeg, "ffprobe": ffprobe,
                                       "logs": os.path.join(plan_dir, "logs"),
                                       "allowlist": par.load_allowlist(), "progress": prog_on,
-                                      "hooks": None,
+                                      "hooks": None, "wal_covered": set(covered),
                                       "bwdif": lambda item, sv: item["class"] == "reencode" and
                                       cl.is_interlaced(sv) and st["deinterlace"] == "bwdif"}
-                        collected = []
-                        worker_ctx["emit"] = collected.append
                         for item in runnable[len(results):]:
                             try:
                                 rec = process(worker_ctx, item)
                             except Exception as e:
                                 rec = {"op": "convert", "id": item["id"], "src": item["src"],
                                        "status": "failed", "failures": [repr(e)]}
-                            results.append((collected, rec))
-                            collected = []
-                            worker_ctx["emit"] = collected.append
+                            results.append(rec)
             except KeyboardInterrupt:
                 # Ctrl+C mid-batch: never wait for the batch to drain; cancel
                 # it so the run exits 130 at once (workers ignore SIGINT and
-                # finish their item alone; the journal keeps what Phase C wrote).
+                # finish their item alone; the journal keeps the intentions
+                # plus what Phase C wrote).
                 try:
                     if pool is not None:
                         pool.shutdown(wait=False, cancel_futures=True)
@@ -1460,21 +1567,21 @@ def main(argv=None):
                     pool.shutdown(wait=True)
             # Phase C (parent, plan order): the same lines the serial loop prints,
             # in the same order; the journal grows in plan order too.
-            for item, (committing, rec) in zip(runnable, results):
+            for item, rec in zip(runnable, results):
                 shown_n += 1
                 t0 = time.monotonic()
                 if prog_on:
                     elog("[apply %d/%d] [%s] start %s %s" % (shown_n, len(todo), item["id"], item["class"], item["rule"]))
                 log("[%s] %s %s (%s)" % (item["id"], item["class"], item["src"], item["rule"]))
-                for c in committing:
-                    io_.append_journal(plan_dir, c)
                 counts[rec["status"]] = counts.get(rec["status"], 0) + 1
                 done_n += 1
                 if prog_on:
                     elog("[apply %d/%d] [%s] finished (%s, %ds)" % (shown_n, len(todo), item["id"], rec["status"],
                                                                     int(time.monotonic() - t0)))
                 if rec["status"] != "dry-run":
+                    _kill_hit(appended)
                     io_.append_journal(plan_dir, rec)
+                    appended += 1
                     log("    -> %s%s" % (rec["status"], ": " + "; ".join(rec.get("failures", [rec.get("reason", "")])) if rec["status"] != "done" else ""))
                     if fail_after and done_n >= fail_after:
                         raise KeyboardInterrupt("%s=%d reached" % (APPLY_FAIL_AFTER_ENV, fail_after))
@@ -1483,6 +1590,7 @@ def main(argv=None):
              os.path.join(plan_dir, io_.JOURNAL))
         return 130
     if not dry:
+        io_.compact_covered_intentions(plan_dir)
         io_.write_mapping(plan_dir)
         io_.write_quality_csv(plan_dir)
         quality_summary(plan_dir)  # first: the D4 WARN lines must print even if the refresh below fails

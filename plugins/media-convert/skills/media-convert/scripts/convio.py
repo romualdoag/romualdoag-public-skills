@@ -38,12 +38,23 @@ def read_journal(plan_dir):
 
 
 def append_journal(plan_dir, rec):
+    """Append one record, durable before the caller mutates (WAL, #225).
+
+    Crash-safe: a single os.write on an O_APPEND descriptor (atomic for small
+    lines on POSIX/Windows, so pool workers can share the file) + fsync.
+    """
     rec = dict(rec)
     rec.setdefault("time", now())
-    with open(os.path.join(plan_dir, JOURNAL), "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+    blob = (json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(os.path.join(plan_dir, JOURNAL), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+    try:
+        view = memoryview(blob)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def item_state(records):
@@ -58,6 +69,51 @@ def item_state(records):
         elif r.get("op") == "convert":
             st[r["id"]] = r.get("status")
     return st
+
+
+def compact_covered_intentions(plan_dir):
+    """Drop `committing` lines covered by a later terminal (WAL, #225).
+
+    A complete run therefore journals exactly the terminal records in plan
+    order - the pre-WAL format, byte-identical for any --jobs N. Uncovered
+    intentions (interrupted items) always stay. Crash-safe: the rewrite goes
+    to a temp file (flush + fsync) + atomic os.replace, so an interruption
+    leaves the previous valid journal behind. Returns lines dropped (0 =
+    file untouched).
+    """
+    path = os.path.join(plan_dir, JOURNAL)
+    if not os.path.exists(path):
+        return 0
+    with open(path, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    if not any('"committing"' in ln for ln in lines):
+        return 0
+    terms = ("done", "rejected", "refused", "failed")
+    indexed = [(ln, json.loads(ln)) for ln in lines if ln.strip()]
+    if not indexed:
+        return 0
+    seen, drop = set(), set()
+    for i in range(len(indexed) - 1, -1, -1):
+        _ln, r = indexed[i]
+        if r.get("op") == "convert" and r.get("id") is not None:
+            if r.get("status") == "committing":
+                if r["id"] in seen:
+                    drop.add(i)
+            elif r.get("status") in terms:
+                seen.add(r["id"])
+        elif r.get("op") == "undo" and r.get("status") == "undone" and r.get("id") is not None:
+            seen.add(r["id"])
+    if not drop:
+        return 0
+    tmp = path + ".wal-compact-tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for i, (ln, _r) in enumerate(indexed):
+            if i not in drop:
+                fh.write(ln if ln.endswith("\n") else ln + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, path)
+    return len(drop)
 
 
 def latest_convert_records(plan_dir):

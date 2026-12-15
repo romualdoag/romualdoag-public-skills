@@ -25,6 +25,13 @@ Safety: dry run unless --apply (explicit --dry-run is the same, mutually exclusi
 verified by SHA-256 and a failing unit is rolled back; journal.jsonl + mapping.csv are written next
 to the plan; undo.py reverses it.
 
+Write-ahead journal (#225): before the first move, one `pending` intention
+record per file is appended and fsync'd; the normal `apply` records follow.
+A kill/Ctrl+C mid-run leaves intentions without completions - undo.py
+restores those files, and a re-run refuses until they are resolved. Covered
+intentions are compacted away at the end, so a complete journal is
+byte-identical for any --jobs N.
+
 Permanent deletion is a separate command: --purge-quarantine. Without --yes it only lists and prints
 a confirmation token. With --yes it also needs --confirm TOKEN (or typing the token when a terminal
 is attached). It only ever deletes files the journal recorded as quarantined, still byte-identical.
@@ -339,8 +346,12 @@ def select_units(plan, tiers, only):
     return out
 
 
-def preflight(unit, journal_live, refs):
-    """Problems make the whole run refuse (nothing is changed)."""
+def preflight(unit, journal_live, refs, pending_srcs=()):
+    """Problems make the whole run refuse (nothing is changed).
+
+    `pending_srcs` are sources explained by an interrupted run (#225): their
+    missing/stale state is deferred to the write-ahead triage below, which
+    refuses with an undo pointer when there is mutation evidence."""
     problems = []
     by_src = {r["src"]: r for r in journal_live.values()}
     for f in unit["files"] + unit["sidecars"]:
@@ -352,6 +363,8 @@ def preflight(unit, journal_live, refs):
                 problems.append("file is inside a reference folder (never touched): %s" % p)
         if p in by_src and os.path.exists(by_src[p]["dst"]) and not os.path.exists(p):
             continue  # applied by an earlier run
+        if p in pending_srcs:
+            continue  # explained by an interrupted run; the WAL triage decides
         if not os.path.exists(p):
             problems.append("missing since the scan (stale plan): %s" % p)
             continue
@@ -446,11 +459,102 @@ def apply_unit_pairs(u, pairs):
         for f, d in pairs:
             move_file(f["path"], d, f["sha256"])
             done.append((f, d))
+            _kill_hit()
     except Exception as e:  # noqa: BLE001 - roll the unit back
         for f, d in reversed(done):
             move_file(d, f["path"], f["sha256"])
         return None, e
     return done, None
+
+
+# ---- write-ahead journal (WAL, #225) -----------------------------------------------------------
+# Every mutation is preceded by a durable `pending` intention record (flush +
+# fsync BEFORE the first move) and followed by the normal `apply` record. A
+# kill/Ctrl+C mid-run leaves `pending` lines without `apply`: undo.py restores
+# those files, and a re-run refuses until they are resolved. Once every unit
+# of a run completes, covered intentions are compacted away, so a complete
+# journal is byte-identical for any --jobs N (and to the pre-WAL format).
+KILL_AFTER_ENV = "MEDIA_SENSITIVE_APPLY_KILL_AFTER"
+_kill_moved = 0
+
+
+def _kill_after():
+    """Test-only seam: kill the process after N moved files. Unset/invalid = off."""
+    try:
+        return max(0, int(os.environ.get(KILL_AFTER_ENV) or 0))
+    except ValueError:
+        return 0
+
+
+def _kill_hit():
+    """os._exit (no cleanup, like SIGKILL) once the kill budget is spent."""
+    global _kill_moved
+    want = _kill_after()
+    if not want:
+        return
+    _kill_moved += 1
+    if _kill_moved >= want:
+        os._exit(1)
+
+
+def uncovered_pendings(recs):
+    """`pending` records with no later `apply`/`undo` for the same dst (journal order)."""
+    seen = set()
+    out = []
+    for r in reversed(recs):
+        if r.get("action") in ("apply", "undo") and r.get("dst"):
+            seen.add(r["dst"])
+        elif r.get("action") == "pending" and r.get("dst") and r.get("dst") not in seen:
+            out.append(r)
+    out.reverse()
+    return out
+
+
+def _pending_evidence(r):
+    """Why a pending intention needs undo before any re-run (None = no trace)."""
+    if os.path.lexists(r["dst"]):
+        return "target exists: %s" % r["dst"]
+    if not os.path.exists(r["src"]):
+        return "source is gone: %s" % r["src"]
+    if os.path.lexists(r["dst"] + ".media-sensitive-tmp"):
+        return "temporary file left behind: %s" % (r["dst"] + ".media-sensitive-tmp")
+    return None
+
+
+def compact_covered_pendings(journal):
+    """Drop `pending` lines covered by a later apply/undo for the same dst.
+
+    Crash-safe: the rewrite goes to a temp file (flush + fsync) + atomic
+    os.replace, so an interruption leaves the previous valid journal behind.
+    Returns the number of dropped lines (0 = file untouched)."""
+    if not os.path.exists(journal):
+        return 0
+    with open(journal, encoding="utf-8") as fh:
+        lines = fh.readlines()
+    if not any('"pending"' in ln for ln in lines):
+        return 0
+    indexed = [(ln, json.loads(ln)) for ln in lines if ln.strip()]
+    if not indexed:
+        return 0
+    seen, drop = set(), set()
+    for i in range(len(indexed) - 1, -1, -1):
+        _ln, r = indexed[i]
+        if r.get("action") == "pending":
+            if r.get("dst") in seen:
+                drop.add(i)
+        elif r.get("action") in ("apply", "undo") and r.get("dst"):
+            seen.add(r["dst"])
+    if not drop:
+        return 0
+    tmp = journal + ".wal-compact-tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        for i, (ln, _r) in enumerate(indexed):
+            if i not in drop:
+                fh.write(ln if ln.endswith("\n") else ln + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(tmp, journal)
+    return len(drop)
 
 
 # ---- main -----------------------------------------------------------------------------------
@@ -502,6 +606,10 @@ def main(argv=None):
     live = live_records(read_journal(journal))
     for r in live.values():
         ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")
+    # WAL (#225): sources explained by an interrupted run (pending intentions
+    # without apply) defer their missing/stale verdict to the triage below.
+    pending_srcs = {r["src"] for r in uncovered_pendings(read_journal(journal))
+                    if r.get("dir") == "apply"}
     units = select_units(plan, tiers, a.only)
     jobs = _default_jobs() if a.jobs is None else a.jobs
     if jobs < 1:
@@ -519,7 +627,7 @@ def main(argv=None):
         if show else None)
     for u in units:
         problems += excluded_problems([f["path"] for f in u["files"] + u["sidecars"]], excl, meta=live_meta)
-        problems += preflight(u, live, refs)
+        problems += preflight(u, live, refs, pending_srcs)
     if problems:
         print("REFUSED - nothing was changed. Re-run scan.py if the plan is stale:\n  " + "\n  ".join(problems[:30]))
         if len(problems) > 30:
@@ -550,6 +658,29 @@ def main(argv=None):
             todo.append((u, pairs))
 
     quarantine_root = os.path.join(dest, FOLDER, QUARANTINE) if a.disposition == "quarantine" else None
+    if a.apply:
+        # WAL triage (#225): intentions of an interrupted run that still touch
+        # this run's units block the re-run until undo.py resolves them.
+        sel_srcs, sel_dsts = set(), set()
+        for u in units:
+            try:
+                pairs_u = plan_targets(u, a.disposition, dest)
+            except ValueError:
+                continue  # refused below, like the todo loop
+            for f, d in pairs_u:
+                sel_srcs.add(f["path"])
+                sel_dsts.add(d)
+        for r in uncovered_pendings(read_journal(journal)):
+            if r.get("dir") != "apply":
+                continue
+            if r["src"] not in sel_srcs and r["dst"] not in sel_dsts:
+                continue
+            why = _pending_evidence(r)
+            if why:
+                print("REFUSED - interrupted run left %s recorded but not completed "
+                      "(kill/Ctrl+C mid-apply). Nothing was changed.\n"
+                      "Restore first: python3 -I undo.py %s" % (why, journal))
+                return 1
     n_units = n_files = 0
     jf = open(journal, "a", encoding="utf-8") if a.apply else None
     try:
@@ -560,10 +691,25 @@ def main(argv=None):
                 n_units += 1
                 n_files += len(pairs)
         else:
+            # WAL (#225): the intention of every file is durable (flush +
+            # fsync) BEFORE the first move, in plan order, for any --jobs N.
+            assert jf is not None  # --apply always opens the journal above
+            for u, pairs in todo:
+                for f, d in pairs:
+                    rec = {"action": "pending", "dir": "apply", "disposition": a.disposition,
+                           "unit": u["id"], "role": f["role"],
+                           "src": f["path"], "dst": d, "sha256": f["sha256"],
+                           "size": f["size"], "time": now()}
+                    if dest:
+                        rec["dest_root"] = os.path.join(dest, FOLDER)
+                    if quarantine_root:
+                        rec["quarantine_root"] = quarantine_root
+                    jf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            jf.flush()
+            os.fsync(jf.fileno())
             # S-PAR2: workers move whole units in parallel; the main thread drains
             # them in submission order and writes the journal serially, so the
             # journal (and mapping.csv) is byte-identical for any --jobs N.
-            assert jf is not None  # --apply always opens the journal above
             if jobs > 1 and len(todo) > 1:
                 with ThreadPoolExecutor(max_workers=min(jobs, len(todo)),
                                         thread_name_prefix="apply") as ex:
@@ -587,10 +733,13 @@ def main(argv=None):
                 n_units += 1
                 n_files += len(done)
                 emit_progress(show, "media-sensitive: apply: [%d/%d] units" % (n_units, len(todo)))
+            jf.flush()
+            os.fsync(jf.fileno())
     finally:
         if jf:
             jf.close()
     if a.apply:
+        compact_covered_pendings(journal)
         write_mapping(journal)
     print("%s: %d unit(s), %d file(s), disposition=%s" % ("applied" if a.apply else "would apply (dry run; add --apply)",
                                                            n_units, n_files, a.disposition))

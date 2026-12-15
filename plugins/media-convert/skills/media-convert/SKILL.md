@@ -136,6 +136,9 @@ Ask the user, in this order, and do not continue without an answer:
 2. Run the dry-run and show it: `python3 -I scripts/apply.py PLAN_DIR` (checks staleness, writes nothing).
 3. "Apply now? Originals are moved to `media-convert-backup/` (same folder tree) and never deleted."
    Then `python3 -I scripts/apply.py PLAN_DIR --apply [--only ID,...] [--limit N] [--jobs N]`. Re-running is safe: done items are skipped, and Ctrl+C exits 130 with the progress kept in `journal.jsonl`.
+   Write-ahead: one `committing` intention per item is journaled (fsync) before any encode, so a kill
+   mid-run is recoverable - untouched intentions are retried, touched ones are refused until
+   `undo.py` restores them.
 4. Report `summary:` and every `rejected` / `refused` item with its reason (journal.jsonl, mapping.csv).
    A rejected item left the original untouched. Never retry by loosening a check.
 5. Undo on request: `python3 -I scripts/undo.py PLAN_DIR [--dry-run] [--only ID,...] [--jobs N]`. It restores originals only
