@@ -65,8 +65,9 @@ verify_pin() { # <path> <leaf> : 0 when size AND SHA-256 match the pin, else 1
 }
 # --- integrity helpers (END) ---
 
-# --- 3. ffmpeg + ffprobe (Gyan full build: libx264/libx265/libvmaf/zscale, like the Linux CI) ---
-FFMPEG_URL="https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
+# --- 3. ffmpeg + ffprobe (Gyan full build 9.0.2, versioned/immutable URL like
+# win-setup.ps1: libx264/libx265/libvmaf/zscale, like the Linux CI) ---
+FFMPEG_URL="https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build.7z"
 need curl
 SEVEN="$(command -v 7z 2>/dev/null || true)"
 [ -n "$SEVEN" ] || SEVEN="/c/Program Files/7-Zip/7z.exe"

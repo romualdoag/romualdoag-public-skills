@@ -61,12 +61,14 @@ $ExiftoolUrls = @(
 )
 # ffmpeg: Gyan publishes only via gyan.dev (single host, no regional mirrors),
 # so resilience there is retry/timeout/visible-progress + skip-if-present
-# through the same multi-URL downloader, for both variants.
+# through the same multi-URL downloader, for both variants. The URLs below
+# are VERSIONED (immutable files): the rolling ffmpeg-release-* URLs change
+# upstream within hours, so a SHA-256 pin on them rots immediately (#240).
 $FfmpegEssentialsUrls = @(
-    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+    "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip"
 )
 $FfmpegFullUrls = @(
-    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
+    "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build.7z"
 )
 
 # Integrity pins (issue #240): exact size + SHA-256 per archive, manifest

@@ -124,6 +124,59 @@ def t_manifests_in_sync(fail):
         fail("windows.sh manifest content != organize tools.json")
 
 
+def _ps1_urls(src):
+    out = []
+    for var in ("ExiftoolUrls", "FfmpegEssentialsUrls", "FfmpegFullUrls"):
+        m = re.search(r"\$" + var + r"\s*=\s*@\((.*?)\)", src, re.S)
+        if m:
+            out += re.findall(r'"(https?://[^"]+)"', m.group(1))
+    return out
+
+
+def t_urls_match_manifest(fail):
+    """Single source of truth: script download URLs == manifest URLs, and no
+    rolling ffmpeg-release-* URL survives anywhere (its bytes change upstream
+    within hours, rotting any pin - caught live in CI on this very PR)."""
+    try:
+        with open(TOOLS_ORGANIZE, encoding="utf-8") as fh:
+            manifest_urls = {u for t in json.load(fh)["tools"] for u in t["urls"]}
+    except (OSError, ValueError) as exc:
+        fail("cannot read organize tools.json: %s" % exc)
+        return
+    for path in (PS1_ORGANIZE, PS1_CONVERT):
+        try:
+            src = _load(path)
+        except OSError as exc:
+            fail("cannot read %s: %s" % (path, exc))
+            continue
+        label = path.split("plugins/")[1].split("/")[0]
+        if re.search(r"https://[^\s\"]*ffmpeg-release-", src):
+            fail("%s win-setup.ps1 still uses a rolling ffmpeg-release-* URL "
+                 "(pin would rot; use the versioned packages/ URL)" % label)
+        urls = _ps1_urls(src)
+        for u in urls:
+            if u not in manifest_urls:
+                fail("%s win-setup.ps1 downloads %s, unpinned in tools.json"
+                     % (label, u))
+        for u in manifest_urls:
+            if u not in urls:
+                fail("%s win-setup.ps1 lacks manifest URL %s" % (label, u))
+    try:
+        sh = _load(WINDOWS_SH)
+    except OSError as exc:
+        fail("cannot read windows.sh: %s" % exc)
+        return
+    if re.search(r"https://[^\s\"]*ffmpeg-release-", sh):
+        fail("windows.sh still uses a rolling ffmpeg-release-* URL "
+             "(pin would rot; use the versioned packages/ URL)")
+    m = re.search(r'^FFMPEG_URL="([^"]+)"', sh, re.M)
+    if not m or m.group(1) not in manifest_urls:
+        fail("windows.sh FFMPEG_URL must be a tools.json URL, got %r"
+             % (m.group(1) if m else None))
+    if "exiftool-13.68_64.zip" not in sh:
+        fail("windows.sh must download the pinned exiftool 13.68 archive")
+
+
 def t_ps1_enforcement(fail):
     for path in (PS1_ORGANIZE, PS1_CONVERT):
         try:
@@ -384,6 +437,7 @@ def run_all():
 
     t_manifest_valid(fail)
     t_manifests_in_sync(fail)
+    t_urls_match_manifest(fail)
     t_ps1_enforcement(fail)
     t_sh_enforcement(fail)
     t_policy_fixtures(fail)
