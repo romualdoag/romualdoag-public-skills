@@ -563,7 +563,8 @@ class ProgressPhases(ScanCase):
                           "skipped", "files"},
                          "plan.json gained/lost top-level keys (load pops created)")
         self.assertEqual(set(p["scan_options"].keys()),
-                         {"exact_only", "min_age_min", "min_size_bytes", "quarantine"},
+                         {"exact_only", "min_age_min", "min_size_bytes", "quarantine",
+                          "exclude_list", "exclude_list_unmatched"},
                          "scan_options keys changed (workers is popped by load)")
 
     def test_format_helpers(self):

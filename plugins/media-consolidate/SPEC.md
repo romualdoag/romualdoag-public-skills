@@ -71,11 +71,11 @@ re-diagnosed; P6: ctime catches a rewrite that restores size+mtime). Pre-HARDEN2
 `plans/01-repair/summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files, local only).
 `repair-list.csv` has a header with at least a `path` column holding absolute `WORK/` paths
 (one row per non-OK file, e.g. `path,verdict,findings`); it can be passed as
-`--exclude-list FILE` to the organize, sensitive and convert scans (the list readers accept
+`--exclude-list FILE` to the dedup, organize, sensitive and convert scans (the list readers accept
 a CSV with a `path` column, matching NFC + case-insensitively), so repair-first files are
 held out of those plans until fixed (HARDEN2 #232 closes gap G6: the consolidate passthrough
-allowlist forwards `--exclude-list` for these three stages, scan side only; dedup has no such
-flag - exact byte copies of a broken file still group, harmless). Forwarding stays explicit:
+allowlist forwards `--exclude-list` for these four stages, scan side only; #247 extends it
+to dedup, whose listed files hold back whole capture units). Forwarding stays explicit:
 nothing is auto-excluded; the final `report` surfaces `repair_first: {count, list, hint}` so the
 agent asks the user to re-scan with the list. Convert re-derives repair-first itself anyway
 (R1 `repair-first`, full decode) - nothing is silently converted.
@@ -84,7 +84,8 @@ skill writes `*_fixed.*` copies; `replace_original.py` only on explicit request,
 How the result feeds later stages - honest statement of today's code:
 - convert recomputes it itself (R1 `repair-first`, full decode) - nothing to pass;
 - dedup: a file that cannot be decoded cannot reach `same` (no pHash); `exact` byte copies of a broken
-  file still group (harmless: both are equally broken). No exclude flag exists, none is needed;
+  file still group (harmless: both are equally broken). `--exclude-list` (#247) holds listed files'
+  whole capture units out when the user wants broken files held back;
 - organize: renames broken files like any other unless the user passes the list; the final
   report says "N files are known broken, see repair-list.csv" plus the explicit re-scan hint.
 - Gap closed by G5 (#65, not P02): organize accepts `--exclude-list`
@@ -485,11 +486,11 @@ consolidate.py report   --state STATE [--shareable]
 `--quiet` silences stderr progress (children inherit `MEDIA_QUIET`); tokens and dry-run text
 are unaffected. Zip/tgz sources require `--work-mode copy` (init refuses them in-place, exit 2).
 Stage options forwarded through an allowlist only (dedup `--exact-only --workers --cache
---no-thumbs`; organize `--accept-date-only --overrides --include-sensitive --layout
+--no-thumbs --exclude-list`; organize `--accept-date-only --overrides --include-sensitive --layout
 --video-local`; sensitive `--disposition --tiers --no-second-opinion --mock`; convert `--profile
 --output --ac3 --deinterlace --recompress --preset --crf --min-saving --include-revisar`;
 sensitive `--disposition/--tiers` and convert `--output` apply at apply time, the rest at
-scan time; `--exclude-list` rides scan-side for organize/sensitive/convert (HARDEN2 #232, G6).
+scan time; `--exclude-list` rides scan-side for dedup/organize/sensitive/convert (HARDEN2 #232, G6).
 Denylisted
 everywhere: `--purge-quarantine`, `--purge`, `--yes`, `--confirm`, `--no-backup`, `--force`,
 `--delete`.
@@ -631,11 +632,12 @@ resumes correctly; invariant I2 counted (Live units whose motion part was planne
   (dry-run default, fixed by #63) - consolidate calls the bare command for dry-run, `+ --apply` with a token.
 - G4 Live motion without ContentIdentifier that organize does not pair (invariant I2 risk).
 - G5 exclude list for `repair-first` files (closed by #65 + HARDEN2 #232: organize, sensitive
-  and convert all accept `--exclude-list`; dedup needs none - only needed if the user wants broken files held out).
+  and convert all accept `--exclude-list`; #247 extends it to dedup: listed files hold back whole
+  capture units).
 - G6 consolidate passthrough has no `--exclude-list` (closed by HARDEN2 #232: organize,
   sensitive and convert scans all accept it and `consolidate.py scan/dry-run/rescan STAGE
-  --exclude-list FILE` forwards it scan-side; dedup has no such flag - exact byte copies of a
-  broken file still group, harmless; forwarding stays explicit, the report hints the re-scan).
+  --exclude-list FILE` forwards it scan-side; #247 adds dedup; forwarding stays explicit,
+  the report hints the re-scan).
 
 ## 11. Open user decisions (asked in pt-BR; all four decided - see `plan/DECISIONS.md`)
 - **P-U1 Area de trabalho (decided: in-place default):** "Para nao mexer nas pastas originais, copio tudo para uma area de trabalho

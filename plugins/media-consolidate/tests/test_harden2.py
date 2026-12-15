@@ -368,9 +368,9 @@ class Harden2(unittest.TestCase):
             fh.write("path,verdict,findings\n")
         self.assertEqual(con.repair_exclude_list(state), (0, None))
         # G6: the passthrough allowlist carries --exclude-list to the stages
-        # whose scanners accept it (dedup has no such flag: exact byte copies
-        # of a broken file still group, SPEC 1.1).
-        for stage in ("organize", "sensitive", "convert"):
+        # whose scanners accept it (dedup too since #247: listed files hold
+        # back whole capture units).
+        for stage in ("dedup", "organize", "sensitive", "convert"):
             self.assertIn("--exclude-list", con.ALLOWLIST[stage])
             self.assertIn("--exclude-list", con.SCAN_ONLY_OPTS[stage])
         self.assertIn("--exclude-list", con.OPT_WITH_VALUE)

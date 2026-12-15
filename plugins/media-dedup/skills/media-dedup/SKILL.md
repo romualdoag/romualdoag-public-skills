@@ -67,7 +67,7 @@ HEIC decoding, iPhone photos cannot be compared by content.
 ```bash
 python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR ...] \
     [--cache FILE] [--jobs N] [--min-age MIN] [--exact-only] [--no-thumbs] \
-    [--min-size BYTES] [--quarantine DIR]
+    [--min-size BYTES] [--quarantine DIR] [--exclude-list FILE]
 ```
 `--cache FILE` (shared content cache; default under the user cache dir, reuses reads
 across runs - hashes AND pair verdicts, so a rerun or an interrupted scan resumes
@@ -176,8 +176,11 @@ Windows native, 127.0.0.1 loopback only, nothing leaves the machine):
 profile: only actionable rows are queued - quarantine losers and related pairs, never KEEP;
 approve/reject per item, batch votes per tier). Then
 `python3 -I scripts/review_ui.py PLAN_DIR/report.csv --out labels.csv --export keep.csv` writes
-`keep.csv` (`path,action,decision`) with every rejected row: re-scan without those files
-(or handle them by hand) - apply has no keep-list flag. `labels.csv` always starts with
+`keep.csv` (`path,action,decision`) with every rejected row: re-scan with
+`--exclude-list keep.csv` to hold those files' whole capture units out (or handle
+them by hand). The list also accepts a CSV with a `path` column (like
+media-consolidate's `repair-list.csv`) or one path per line; entries matching
+nothing are reported, never silently ignored. `labels.csv` always starts with
 `path,label` (the shared protocol, #204). The server only answers its own
 loopback Host and every POST needs the per-run page token; `--export` refuses
 an existing destination (`--force` overwrites after a `.bak` backup).
@@ -185,7 +188,8 @@ Also check `summary.txt`: `metadata hints` (the keeper lacks a date/GPS/people t
 duplicate has - by default the data is not merged; offer `--merge-metadata`, below) and `skipped` files.
 If the user disagrees with a keeper, scan again with the preferred folder as `--reference`.
 Do not edit `plan.json` by hand: a changed plan is refused as stale. If the user does not
-want a group moved, do not apply that plan as is: re-scan without those files/folders.
+want a group moved, do not apply that plan as is: re-scan with `--exclude-list`
+holding those files/folders out.
 
 ### 4. Apply (only after the user approves)
 ```bash

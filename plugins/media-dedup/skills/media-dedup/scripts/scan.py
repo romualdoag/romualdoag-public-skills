@@ -6,6 +6,7 @@ Usage:
                      [--cache FILE] [--jobs N] [--min-age MIN] [--exact-only]
                      [--no-thumbs] [--min-size BYTES] [--quarantine DIR]
                      [--incremental] [--since AGE|DATE] [--state-file FILE]
+                     [--exclude-list FILE]
   (--workers N is a deprecated alias of --jobs N.)
 
 Walk notes: symlinks (files and folders) are never followed (a symlinked scan root
@@ -14,6 +15,14 @@ compared, empty (0-byte) files are only listed as skipped, and a previous custom
 --quarantine DIR can be excluded with that same flag (the default _duplicados/ is
 always skipped). Missing scan folders are refused (a typo'd --reference must never
 silently drop protection).
+
+--exclude-list FILE: hold back the listed files' WHOLE capture units (one path per
+line, `#` comments and blank lines ignored, or a CSV with a `path` column such as
+media-consolidate's repair-list.csv or the review UI's keep.csv). A listed file
+holds back its still + Live video + sidecars together (same whole-unit rule as
+min-age and placeholders, never just the listed file). Listed files are reported
+with the reason and counted in summary.txt; entries matching nothing are reported
+as `exclude_list_unmatched` (plan + summary).
 
 --cache: shared content cache (default: the user cache dir file from
   medialib.default_cache_path(); pass "" to disable). File paths with sizes,
@@ -123,7 +132,7 @@ def parse_args(argv):
     a = {"roots": [], "out": None, "ref": [], "cache": ml.default_cache_path(),
          "workers": os.cpu_count() or 4,
          "min_age": 10.0, "exact_only": False, "thumbs": True, "min_size": 0, "quarantine": None,
-         "incremental": False, "since": None, "state_file": None}
+         "incremental": False, "since": None, "state_file": None, "exclude_list": None}
     jobs = workers_flag = None
     i = 0
     while i < len(argv):
@@ -156,6 +165,8 @@ def parse_args(argv):
             a["since"] = argv[i + 1]; a["incremental"] = True; i += 2; continue
         if x == "--state-file":
             a["state_file"] = argv[i + 1]; a["incremental"] = True; i += 2; continue
+        if x == "--exclude-list":
+            a["exclude_list"] = argv[i + 1]; i += 2; continue
         if x == "--exact-only":
             a["exact_only"] = True
         elif x == "--no-thumbs":
@@ -2326,6 +2337,18 @@ def _main():
             print("incremental: no prior state - hashing everything "
                   "(pointer saved for the next run)", file=sys.stderr)
     now = dt.datetime.now().timestamp()
+    # G5/247: --exclude-list holds back whole capture units (repair-first files,
+    # rejected keep.csv rows). Fingerprints stay reusable across lists (content
+    # keyed), so the journal key is untouched; only grouping changes.
+    exclude_src = None
+    exclude_set = set()
+    unmatched = []
+    n_excl = 0
+    if a["exclude_list"]:
+        exclude_src = os.path.abspath(a["exclude_list"])
+        if not os.path.isfile(exclude_src):
+            sys.exit(f"--exclude-list not found: {a['exclude_list']}")
+        exclude_set = ml.load_exclude_list(exclude_src)
     cache = Cache(a["cache"])
     # Incremental resume journal (--exact-only computes no fingerprints, so it
     # neither reads nor replaces a full run's journal).
@@ -2371,6 +2394,26 @@ def _main():
             skipped.append((p, "cloud placeholder not downloaded"))
         elif min_age_s and now - st.st_mtime < min_age_s:
             skipped.append((p, f"modified < {a['min_age']:g} min ago (still syncing?)"))
+    # G5/247 holdback: a listed file holds back its WHOLE capture unit (still +
+    # Live video + sidecars), the same rule as min-age/placeholders - never just
+    # the listed file. Listed files that formed no unit (orphan sidecars, notes)
+    # are still reported with the reason instead of being planned.
+    if exclude_src is not None:
+        walked = [os.path.abspath(f[1]) for f in files]
+        walked_orig = {os.path.abspath(f[1]): f[1] for f in files}
+        listed = {p for p in walked if ml.is_excluded(p, exclude_set)}
+        held = [u for u in gated
+                if {os.path.abspath(p) for p in [u["path"]] + u["sidecars"] + u["live"]} & listed]
+        held_ids = {id(u) for u in held}
+        held_files = {os.path.abspath(p) for u in held
+                      for p in [u["path"]] + u["sidecars"] + u["live"]}
+        for u in held:
+            skipped.append((u["path"], ml.EXCLUDE_LIST_REASON))
+        for p in sorted(listed - held_files):
+            skipped.append((walked_orig.get(p, p), ml.EXCLUDE_LIST_REASON))
+        gated = [u for u in gated if id(u) not in held_ids]
+        n_excl = len(held_files) + len(listed - held_files)
+        unmatched = ml.find_unmatched_excludes(exclude_src, walked)
     units = gated
     t_phase["walk"] = _now() - t0
     print(f"{len(files)} files, {len(units)} media units; reading metadata ...", file=sys.stderr)
@@ -2945,7 +2988,9 @@ def _main():
             "schema": 2, "manifest": manifest,
             "scan_options": {"exact_only": a["exact_only"], "min_age_min": a["min_age"],
                              "min_size_bytes": a["min_size"], "workers": a["workers"],
-                             "quarantine": a["quarantine"]},
+                             "quarantine": a["quarantine"],
+                             "exclude_list": exclude_src,
+                             "exclude_list_unmatched": len(unmatched)},
             "tool_versions": tool_versions(),
             "reference": a["ref"], "groups": out_groups, "related": rel,
             "skipped": [{"path": p, "reason": r} for p, r in skipped],
@@ -3015,6 +3060,12 @@ def _main():
              f"(reruns resume instead of recomputing)",
              f"journal: {j_resumed} units resumed from units.jsonl, {j_wrote} recorded "
              f"(rerun the same command to resume an interrupted scan)"]
+    if exclude_src:
+        lines.append(f"excluded: {n_excl} file(s) via --exclude-list "
+                     "(repair-first: fix with media-repair first)")
+        if unmatched:
+            lines.append(f"WARNING: {len(unmatched)} --exclude-list entrie(s) matched "
+                         "nothing (see plan.json exclude_list_unmatched)")
     if a["incremental"]:
         # Counts only, never file names (privacy: summary.txt is pasted into PRs).
         inc = plan["scan_options"]["incremental"]

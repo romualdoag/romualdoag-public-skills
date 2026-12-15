@@ -39,8 +39,8 @@ Profiles (auto-detected from the input header, `--profile` overrides it):
              losers and the related pairs; KEEP rows need no decision).
              Groups are the tiers (exact/same/related).
              `--export KEEP` writes keep.csv (path,action,decision) with
-             every rejected row: re-scan without those files (or handle
-             them by hand); apply has no keep-list flag.
+             every rejected row: re-scan with --exclude-list keep.csv to hold
+             those files' whole capture units out (or handle them by hand).
 
 Resume: labels.csv is read on start and already-labelled paths are skipped;
 every vote is appended to labels.csv IMMEDIATELY (flush + fsync), so stopping

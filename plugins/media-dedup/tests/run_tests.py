@@ -1486,6 +1486,121 @@ def part5_cache_edges():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def part6_exclude_list():
+    """G5/247: --exclude-list FILE holds back whole capture units (#247 dead-end).
+
+    A user rejecting a group in the review UI exports keep.csv; re-scanning with
+    it must hold those files' WHOLE units (still + Live video + sidecars) out of
+    the plan instead of leaving the agent with no safe path. A repair-list.csv
+    `path` column is accepted too; missing lists are refused; unmatched entries
+    are reported, never silent. Fails on the pre-#247 scan, where --exclude-list
+    is refused so the rejected files regroup on the re-scan.
+    """
+    if "libx264" not in encoders():
+        skip("exclude-list (whole-unit holdback)", "this ffmpeg has no libx264 encoder")
+        return
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_excl_"))
+    try:
+        lib = os.path.join(tmp, "lib")
+        os.makedirs(lib)
+        a = os.path.join(lib, "a.jpg")
+        photo(a, 5)
+        acopy = os.path.join(lib, "a_copy.jpg")
+        shutil.copy2(a, acopy)
+        u = os.path.join(lib, "u.jpg")
+        photo(u, 6)
+        uxmp = os.path.join(lib, "u.jpg.xmp")
+        open(uxmp, "w").write("<x:xmpmeta xmlns:x='adobe:ns:meta/'/>")
+        umov = os.path.join(lib, "u.mov")
+        video(umov, seconds=2)
+        for p in (a, acopy, u, uxmp, umov):
+            os.utime(p, (STAMP, STAMP))
+
+        def scan(out, *extra):
+            return run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib,
+                        "--out", out, "--min-age", "10", "--no-thumbs",
+                        "--workers", "2", "--cache", ""] + list(extra))
+
+        def grouped(plan):
+            out = set()
+            for g in plan["groups"]:
+                for m in g["members"]:
+                    out.add(m["path"])
+                    out.update(m.get("sidecars", []))
+                    out.update(m.get("live", []))
+            return out
+
+        r = scan(os.path.join(tmp, "out0"))
+        check(r.returncode == 0, "exclude-list baseline scan.py failed: " + r.stderr[-600:])
+        if r.returncode != 0:
+            return
+        plan0 = json.load(open(os.path.join(tmp, "out0", "plan.json")))
+        pair = {a, acopy}
+        check(pair <= grouped(plan0), "baseline (no list) must group the byte-copy pair")
+        check(u not in {s["path"] for s in plan0["skipped"]},
+              "baseline (no list) must not skip the unlisted unit")
+
+        excl = os.path.join(tmp, "excl.txt")
+        open(excl, "w").write("# repair-first files from media-repair\n\n" + u + "\n")
+        r = scan(os.path.join(tmp, "out1"), "--exclude-list", excl)
+        check(r.returncode == 0,
+              "scan with --exclude-list failed: " + (r.stdout[-300:] + r.stderr[-600:]))
+        if r.returncode != 0:
+            return
+        plan1 = json.load(open(os.path.join(tmp, "out1", "plan.json")))
+        g1 = grouped(plan1)
+        sk1 = {s["path"]: s["reason"] for s in plan1["skipped"]}
+        check(pair <= g1, "listed unit held back but the unlisted pair must still group")
+        check(not ({u, umov, uxmp} & g1),
+              "listed still leaked into a group (unit not held back whole)")
+        check("repair-first" in sk1.get(u, "") and "--exclude-list" in sk1.get(u, ""),
+              f"listed still must be skipped with the reason ({sk1.get(u, '')!r})")
+        check("excluded: 3 file(s) via --exclude-list" in
+              open(os.path.join(tmp, "out1", "summary.txt")).read(),
+              "summary must count every held-back unit file")
+        check(plan1["scan_options"].get("exclude_list") == os.path.abspath(excl),
+              "plan.json must record the exclude list")
+        check(plan1["scan_options"].get("exclude_list_unmatched") == 0,
+              "plan.json must report zero unmatched entries")
+
+        open(excl, "a").write("/missing/ghost.jpg\n")
+        r = scan(os.path.join(tmp, "out2"), "--exclude-list", excl)
+        check(r.returncode == 0, "scan with an unmatched entry failed: " + r.stderr[-600:])
+        if r.returncode == 0:
+            plan2 = json.load(open(os.path.join(tmp, "out2", "plan.json")))
+            check(plan2["scan_options"].get("exclude_list_unmatched") == 1,
+                  "plan.json must report the unmatched entry count")
+            check("matched nothing" in (r.stdout + open(os.path.join(tmp, "out2", "summary.txt")).read()),
+                  "summary must warn about the unmatched entry")
+
+        keep = os.path.join(tmp, "keep.csv")
+        open(keep, "w").write("path,action,decision\n%s,quarantine,reject\n" % acopy)
+        r = scan(os.path.join(tmp, "out3"), "--exclude-list", keep)
+        check(r.returncode == 0, "keep.csv re-scan failed: " + r.stderr[-600:])
+        if r.returncode == 0:
+            plan3 = json.load(open(os.path.join(tmp, "out3", "plan.json")))
+            check(plan3["groups"] == [],
+                  "rejected keep.csv row must dissolve its group on re-scan (the #247 flow)")
+            check(a not in {s["path"] for s in plan3["skipped"]},
+                  "the kept file must stay plannable after the rejected copy is held back")
+
+        excl_case = os.path.join(tmp, "excl_case.txt")
+        open(excl_case, "w").write(os.path.join(lib, "U.JPG") + "\n")
+        r = scan(os.path.join(tmp, "out4"), "--exclude-list", excl_case)
+        check(r.returncode == 0, "case-variant list scan failed: " + r.stderr[-600:])
+        if r.returncode == 0:
+            plan4 = json.load(open(os.path.join(tmp, "out4", "plan.json")))
+            check(not ({u, umov, uxmp} & grouped(plan4)),
+                  "matching must be case-insensitive (P11)")
+            check(pair <= grouped(plan4), "unlisted pair must still group (case-variant list)")
+
+        r = scan(os.path.join(tmp, "out5"), "--exclude-list", os.path.join(tmp, "no-such-list.txt"))
+        check(r.returncode != 0 and "--exclude-list not found" in (r.stdout + r.stderr),
+              "a missing exclude list must be refused, not silently ignored")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -1505,6 +1620,7 @@ def main():
         takeout_round2_tests()
         part4_unit_skip()
         part5_cache_edges()
+        part6_exclude_list()
         print(f"\n{CHECKS} checks, {len(FAILS)} failure(s), {len(SKIPS)} skipped fixture(s), {time.time() - t0:.0f}s")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

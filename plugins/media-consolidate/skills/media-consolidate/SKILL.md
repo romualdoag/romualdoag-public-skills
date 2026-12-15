@@ -116,7 +116,7 @@ consolidate.py undo --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--qu
 # since the dry-run is refused (exit 6) before any change. A 0-item convert
 # apply writes no journal (nothing to revert); legacy pending_undo records
 # without journal SHAs cannot confirm (re-run the dry-run).
-# Repair-first: rescan organize/sensitive/convert with
+# Repair-first: rescan dedup/organize/sensitive/convert with
 # --exclude-list plans/01-repair/repair-list.csv to hold broken files out
 # (explicit; the report prints the count + hint). One --state-file is
 # namespaced per stage (<stem>-<stage><ext>).
