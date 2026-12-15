@@ -79,6 +79,12 @@ are only reported.
 8. **Reference.** The import folder holds a 4032x3024 original and the reference library a
    2048x1536 copy: the reference file stays and the larger original is quarantined. If the
    user prefers the larger file, do not pass that folder as `--reference`.
+9. **WhatsApp name vs Takeout-renamed copy (O19 #100).** Same-byte copies where one kept
+   its `IMG-*-WA*.jpg` name and the other was Takeout-renamed to `<date>(N).jpg`: the
+   bytes (and step 4) tie, so the `(N)` counter sorts after the clean WA name at step 11
+   and the WA-named copy wins - step 11 already resolves this case. The invented `:00`
+   capture time itself is still dropped at organize time (`wa_invented_time` in
+   media-organize `references/date-sources.md`); keeper only picks which copy survives.
 
 ## Limits
 

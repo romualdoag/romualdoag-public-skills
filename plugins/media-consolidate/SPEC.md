@@ -616,7 +616,7 @@ round trip restores WORK to the post-intake manifest; one forced interruption pe
 resumes correctly; invariant I2 counted (Live units whose motion part was planned anything but
 `never` = 0; Live/HEIC analysed by sensitive = 0); findings become new cards; DEVLOG has counts only.
 
-### Gaps found while specifying (sibling cards for the architect to file; not P02 scope)
+### Gaps found while specifying (all closed; kept as historical record, not P02 scope)
 - G1 organize `plan.json` has no `schema` key -> add `"schema": 1, "tool": "media-organize"` (closed by #61: scan writes both; apply refuses a missing key or an unknown schema).
 - G2 convert skip list (closed on the convert lane: the sibling itself skips `_sensivel/`,
   `_duplicados/`, `media-convert-backup/`; `_revisar/` stays explicit via `--include-revisar`,
