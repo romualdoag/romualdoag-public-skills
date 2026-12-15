@@ -124,6 +124,15 @@ def t_manifests_in_sync(fail):
         fail("windows.sh manifest content != organize tools.json")
 
 
+def _label(path):
+    parts = path.replace("\\", "/").split("/")
+    if "plugins" in parts:
+        i = parts.index("plugins")
+        if i + 1 < len(parts):
+            return parts[i + 1]
+    return os.path.basename(path)
+
+
 def _ps1_urls(src):
     out = []
     for var in ("ExiftoolUrls", "FfmpegEssentialsUrls", "FfmpegFullUrls"):
@@ -149,7 +158,7 @@ def t_urls_match_manifest(fail):
         except OSError as exc:
             fail("cannot read %s: %s" % (path, exc))
             continue
-        label = path.split("plugins/")[1].split("/")[0]
+        label = _label(path)
         if re.search(r"https://[^\s\"]*ffmpeg-release-", src):
             fail("%s win-setup.ps1 still uses a rolling ffmpeg-release-* URL "
                  "(pin would rot; use the versioned packages/ URL)" % label)
