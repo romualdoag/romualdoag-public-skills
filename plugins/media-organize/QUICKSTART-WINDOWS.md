@@ -48,4 +48,15 @@ py -I scripts\scan.py FOTOS --dest ORGANIZADAS --out PLANO --tz America/Sao_Paul
 | `ZoneInfoNotFoundError` / tzdata | rode o `win-setup.ps1` sem `-VerifyOnly` (instala `tzdata`) |
 | travou em `proceed?` / `bash` | você chamou um `.sh` — no Windows nativo use só `py` + o `.ps1` |
 
+## 4. iCloud Photos (pasta `Pictures\iCloud Photos\Photos`)
+
+```powershell
+py -I scripts\scan.py "$env:USERPROFILE\Pictures\iCloud Photos\Photos" --dest D:\Organizadas --out C:\Plano --tz America/Sao_Paulo
+```
+
+A pasta é plana (originais `IMG_*`, pares Live `.MOV`, `.AAE`,
+`IMG_E*`); placeholders ainda não baixados seguram a unidade inteira —
+rode de novo depois que o iCloud terminar. Regras de pareamento e
+re-importação: `skills/media-organize/references/icloud-windows.md`.
+
 Mais detalhes do fluxo (revisar, aplicar, desfazer): `skills/media-organize/SKILL.md`.

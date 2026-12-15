@@ -148,7 +148,9 @@ def _rel(path, base):
 
 def _sparse_unsupported_reason():
     if os.name == "nt":
-        return "Windows has no st_blocks: sparse placeholders are undetectable there"
+        return ("Windows has no st_blocks: the sparse stub is undetectable there "
+                "(real Windows placeholders are covered by the st_file_attributes "
+                "check instead, see ICLOUD-WIN)")
     return "this FS allocates blocks on truncate"
 
 
@@ -2746,6 +2748,104 @@ def review_ui_tests(w):
     return r
 
 
+def icloud_win_tests(w):
+    """ICLOUD-WIN (#209): iCloud Photos intake is first-class on native Windows.
+
+    The real iCloud for Windows layout is one flat folder
+    (`.../Pictures/iCloud Photos/Photos/`) holding the original
+    `IMG_1234.HEIC/.JPG` stills, their same-stem Live `.MOV` partners, `.AAE`
+    sidecars and `IMG_E1234` edited renders. Two gaps closed here:
+
+    1. Windows Cloud Files placeholders carry neither the macOS dataless flag
+       nor sparse blocks (Windows has no st_blocks), so the shared
+       `ml.is_placeholder` cannot fire there and the scan would read the
+       placeholder - triggering the download (or failing). scan.py now also
+       honours `st_file_attributes` (RECALL_ON_DATA_ACCESS/OFFLINE); a flagged
+       file holds back its WHOLE unit, unread.
+    2. Parity fixtures + docs: the flat iCloud folder pairs Live still+video by
+       equal ContentIdentifier, attaches AAE, joins IMG_E renders and keeps
+       far-apart same-stem files separate.
+
+    Fail-before: the RECALL/OFFLINE unit checks fail on the previous scan.py
+    (the wrapper delegated to ml.is_placeholder only, which returns False for
+    the fabricated Windows stats). The e2e pairing checks are parity guards:
+    they pass before and after (same rules as Apple exports), pinning the
+    behaviour on the iCloud folder shape. The placeholder e2e runs through the
+    sparse-stub L8 check on POSIX; on Windows the attribute unit checks above
+    are the gate (Windows file attributes cannot be fabricated from a
+    subprocess scan on Linux).
+    """
+    import importlib.util
+    import types
+    import unittest.mock as mock
+    sys.path.insert(0, SCRIPTS)
+    spec = importlib.util.spec_from_file_location(
+        "org_scan_icloud", os.path.join(SCRIPTS, "scan.py"))
+    sc = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(sc)
+    r = {}
+    RECALL, OFFLINE = 0x00400000, 0x00001000
+
+    def fake_stat(**kw):
+        base = {"st_size": 100, "st_mtime": 1_000_000}
+        base.update(kw)
+        return types.SimpleNamespace(**base)
+
+    r["ICLOUD-WIN unit: RECALL_ON_DATA_ACCESS is a placeholder"] = \
+        sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=RECALL))
+    r["ICLOUD-WIN unit: OFFLINE is a placeholder"] = \
+        sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=OFFLINE))
+    r["ICLOUD-WIN unit: RECALL|OFFLINE is a placeholder"] = \
+        sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=RECALL | OFFLINE))
+    r["ICLOUD-WIN unit: hydrated/normal file is not a placeholder"] = (
+        not sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=0x80))
+        and not sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=0x20))
+        and not sc.is_windows_cloud_placeholder(fake_stat())
+        and not sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=0)))
+    # wiring: is_placeholder consults the Windows branch (stat is stubbed, so
+    # this runs on any OS; on the previous scan.py the wrapper ignored the
+    # attributes and returned False).
+    with mock.patch("os.stat", return_value=fake_stat(st_file_attributes=RECALL)):
+        wired = sc.is_placeholder(os.path.join(w, "no-such-file-icloud.jpg"))
+    r["ICLOUD-WIN unit: is_placeholder holds a Windows placeholder back"] = wired is True
+    with mock.patch("os.stat", return_value=fake_stat(st_file_attributes=0x80)):
+        hydrated = sc.is_placeholder(os.path.join(w, "no-such-file-icloud.jpg"))
+    r["ICLOUD-WIN unit: is_placeholder lets a hydrated file through"] = hydrated is False
+    # e2e: flat iCloud for Windows folder shape.
+    lib, dest = f"{w}/icloudlib", f"{w}/iclouddest"
+    ph = f"{lib}/iCloud Photos/Photos"  # the real default has a space in it
+    os.makedirs(ph, exist_ok=True)
+    cid = "11111111-2222-3333-4444-555555555555"
+    apple_still(f"{ph}/IMG_4100.JPG", cid, "2022:04:05 06:07:08")
+    live_video(f"{ph}/IMG_4100.MOV", cid, "2022:04:05 06:07:08-03:00")
+    open(f"{ph}/IMG_4100.AAE", "w").write("<plist/>")
+    jpg(f"{ph}/IMG_4101.JPG")
+    exif(f"{ph}/IMG_4101.JPG", "-DateTimeOriginal=2022:04:05 06:07:09")
+    jpg(f"{ph}/IMG_E4101.JPG", "yellow")  # edited render, EXIF-less: joins by name
+    jpg(f"{ph}/IMG_4200.JPG")
+    exif(f"{ph}/IMG_4200.JPG", "-DateTimeOriginal=2021:05:06 07:08:09")
+    # same stem, 3 y apart, no Live ID either side, but the video carries its
+    # own Keys:CreationDate (as real iCloud originals do): the known times
+    # contradict, so this is two captures, not a Live pair (E1c needs the
+    # known times to agree or be unknown).
+    live_video(f"{ph}/IMG_4200.MP4", None, "2018:05:06 07:08:09-03:00")
+    plan, _ = run_scan(lib, dest, f"{w}/planIcloud")
+    m = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
+    base = "iCloud Photos/Photos"
+    r["ICLOUD-WIN e2e: Live still+video share one name"] = (
+        m.get(f"{base}/IMG_4100.JPG") == "2022/2022-04-05_060708.jpg"
+        and m.get(f"{base}/IMG_4100.MOV") == "2022/2022-04-05_060708.mov")
+    r["ICLOUD-WIN e2e: AAE travels with its unit"] = (
+        m.get(f"{base}/IMG_4100.AAE") == "2022/2022-04-05_060708.aae")
+    r["ICLOUD-WIN e2e: IMG_E render joins its original"] = (
+        m.get(f"{base}/IMG_E4101.JPG") == "2022/2022-04-05_060709_edit.jpg"
+        and m.get(f"{base}/IMG_4101.JPG") == "2022/2022-04-05_060709.jpg")
+    r["ICLOUD-WIN e2e: far-apart same stem stays two units"] = (
+        m.get(f"{base}/IMG_4200.JPG") == "2021/2021-05-06_070809.jpg"
+        and m.get(f"{base}/IMG_4200.MP4") == "2018/2018-05-06_070809.mp4")
+    return r
+
+
 def windows_native_tests():
     """Native Windows without Git Bash/WSL: `--out` on another drive than
     `--src` (library on D:, plan on C:) must not crash scan.py.
@@ -3213,8 +3313,10 @@ def main():
         '<xmp:CreateDate>2017-07-07T07:07:07</xmp:CreateDate></rdf:Description></rdf:RDF></x:xmpmeta>')
     # L8 sparse stub (stands in for an iCloud placeholder) must be skipped, never read.
     # Needs a filesystem that reports holes as 0 blocks; without sparse-block reporting
-    # (Windows has no st_blocks; some filesystems allocate on truncate) the detector
-    # cannot work, so the stub is dropped and L8 is skipped instead of failing.
+    # (some filesystems allocate on truncate) the stub is dropped and L8 is skipped
+    # instead of failing. On Windows there is no st_blocks at all: Windows Cloud
+    # Files placeholders are covered instead by the st_file_attributes check in
+    # scan.py is_placeholder (ICLOUD-WIN unit tests, #209).
     os.makedirs(f"{lib2}/cloud", exist_ok=True)
     l8_stub = f"{lib2}/cloud/IMG_9999.HEIC"
     with open(l8_stub, "wb") as f:
@@ -3306,6 +3408,7 @@ def main():
     loops.update(consensus_tests(w))
     loops.update(o21_gps_and_quarter_hour_tests(w))
     loops.update(windows_native_tests())
+    loops.update(icloud_win_tests(w))
     loops.update(x05_tag_tests())
     loops.update(o08_unit_tests())
     loops.update(o08_summary_tests(w))
