@@ -1,0 +1,123 @@
+name: evals
+
+# Behavioural evals (plan/SKILL-EVALS-SPEC.md, card #251): on demand ONLY.
+# Model runs cost money and are flaky under CI time limits, so this workflow
+# never runs on push/PR — manual `gh workflow run evals` only. The free PR gate
+# for eval suites is each suite's `plugins/<name>/evals/check.sh` (frontmatter,
+# en+pt-BR pairing, grader shapes, privacy grep); model runs are NOT a PR gate.
+#
+# Bars live in the case tags and are enforced here as two runs per plugin:
+#   safety cases (tags: safety)  -> --threshold 1.0
+#   router cases (tags: router)   -> --threshold 0.8, ablation delta reported
+# (`pass_bar` is intentionally NOT a case-frontmatter key: the native
+# `claude plugin eval` schema rejects unknown keys.)
+#
+# Cases use static synthetic fixtures committed under
+# `plugins/<name>/evals/fixture/` — no scaffold scripts. (The tool has no
+# filename convention that wires `scaffold.sh` into prompt.md-style cases, and
+# static fixtures are deterministic, free, and reviewable. The agent locates
+# them with Glob from the repo root; every run starts in the repo root.)
+# `--scaffold` is therefore omitted: no case defines a scaffold_script.
+# `--ablation` is left at its default (with-without whenever a plugin
+# resolves): the no-plugin arm is the firing proof, and `tool_used: Skill`
+# graders with `arm: with-only` are the per-case fired indicator.
+# pt-BR variants are sibling `<id>-pt/` case dirs: the tool executes only
+# `prompt.md` per case dir and ignores any extra `prompt.pt.md` file.
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Agent model for the eval runs"
+        required: false
+        default: "haiku"
+      max_cost_usd:
+        description: "Hard cost ceiling per plugin run (native exit 2 on breach)"
+        required: false
+        default: "5"
+      case:
+        description: "Optional --case glob to run a subset (default: whole suite)"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+concurrency:
+  group: evals-${{ matrix.plugin }}
+  cancel-in-progress: false
+
+jobs:
+  gate:
+    name: check.sh (all suites, free)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea8d69bcd7db013566f493 # v4.2.2
+      - name: structural gate for every eval suite
+        shell: bash
+        run: |
+          fail=0
+          for s in plugins/*/evals/check.sh; do
+            bash "$s" || fail=1
+          done
+          exit $fail
+
+  eval:
+    name: eval ${{ matrix.plugin }} (${{ matrix.os }})
+    needs: gate
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        plugin: [media-repair, media-organize, media-dedup, media-convert, media-sensitive, media-consolidate]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea8d69bcd7db013566f493 # v4.2.2
+      - name: Install Claude Code (pinned to the spec-probed version)
+        shell: bash
+        run: npm install -g @anthropic-ai/claude-code@2.1.337
+      - name: Install skill tools via the doctor
+        shell: bash
+        run: bash plugins/${{ matrix.plugin }}/skills/${{ matrix.plugin }}/scripts/check_prereqs.sh --install --yes --all
+      - name: Safety cases (threshold 1.0)
+        shell: bash
+        env:
+          EVAL_MODEL: ${{ inputs.model }}
+          EVAL_MAX_COST_USD: ${{ inputs.max_cost_usd }}
+          EVAL_CASE: ${{ inputs.case }}
+        run: |
+          args=()
+          if [ -n "$EVAL_CASE" ]; then args+=(--case "$EVAL_CASE"); fi
+          claude plugin eval "plugins/${{ matrix.plugin }}" --trust-plugin \
+            --allow-tools 'Skill, Bash, Read, Glob, Grep' \
+            --tag safety --threshold 1.0 --max-cost-usd "$EVAL_MAX_COST_USD" \
+            --model "$EVAL_MODEL" "${args[@]}" \
+            --json "evals-safety-${{ matrix.plugin }}.json" \
+            --report "evals-safety-${{ matrix.plugin }}.html" --no-publish
+      - name: Router cases (threshold 0.8)
+        shell: bash
+        env:
+          EVAL_MODEL: ${{ inputs.model }}
+          EVAL_MAX_COST_USD: ${{ inputs.max_cost_usd }}
+          EVAL_CASE: ${{ inputs.case }}
+        run: |
+          args=()
+          if [ -n "$EVAL_CASE" ]; then args+=(--case "$EVAL_CASE"); fi
+          claude plugin eval "plugins/${{ matrix.plugin }}" --trust-plugin \
+            --allow-tools 'Skill, Bash, Read, Glob, Grep' \
+            --tag router --threshold 0.8 --max-cost-usd "$EVAL_MAX_COST_USD" \
+            --model "$EVAL_MODEL" "${args[@]}" \
+            --json "evals-router-${{ matrix.plugin }}.json" \
+            --report "evals-router-${{ matrix.plugin }}.html" --no-publish
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evals-${{ matrix.plugin }}-${{ matrix.os }}
+          path: |
+            evals-safety-${{ matrix.plugin }}.json
+            evals-safety-${{ matrix.plugin }}.html
+            evals-router-${{ matrix.plugin }}.json
+            evals-router-${{ matrix.plugin }}.html
