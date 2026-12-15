@@ -60,8 +60,7 @@ depth) by default; `--include-excluded` scans them anyway. The choice is recorde
 (one path per line; NFC + case-insensitive; a CSV with a `path` column, e.g. consolidate's
 repair-list.csv, is accepted directly; e.g. repair-first files from media-repair): each
 becomes a `never` item (rule N0) with the reason, and the file is recorded as `exclude_list`
-in the settings; a listed still does not exempt its motion partner (N4/N4b pair by siblings
-on disk). Entries matching nothing are counted as `exclude_list_unmatched`.
+in the settings; the whole relevant capture unit is held (P2): the video entry pulls its listed stills in, so a bare listed still becomes N0 too (never probed, decoded or planned; the unlisted video itself gets no plan item - held out with it). Entries matching nothing are counted as `exclude_list_unmatched`.
 Show the user `summary.txt`, then walk `review.csv` and `report.html`. For labelling
 at scale use the shared local review UI (stdlib only, Windows native, 127.0.0.1
 loopback only, nothing leaves the machine):
@@ -110,7 +109,7 @@ settings, so resume works across N.
 | `--allow-lossy-from-master`, `--drop-data-streams`, `--drop-hdr10plus` | off | waive V1 / V2 / V4; the loss is listed in `planned_losses` |
 | `--extract-bitmap-subs` | off | waive V3: DVD/PGS/DVB bitmap subtitles are copied bit-exact into `<stem>.<lang>.mks` next to the MP4 (one file per language, verified packet by packet, removed by undo); `xsub` stays V3 |
 | `--include-excluded` | off | scan the default-excluded folders `_sensivel/`, `_duplicados/`, `media-convert-backup/` (skipped otherwise, any case, any depth) |
-| `--exclude-list FILE` | off | hold back the listed files (repair-first from media-repair); each is a `never` item, rule N0, with the reason; a listed still keeps its motion partner N4/N4b; unmatched entries counted |
+| `--exclude-list FILE` | off | hold back the whole relevant capture unit (repair-first from media-repair): each listed video plus its listed same-stem stills is a `never` item, rule N0, with the reason (a bare listed still becomes N0 too via the video entry); unmatched entries counted |
 | `--crf N` | profile default (18 / 17 SD / 20 HEVC) | base CRF of the profile in use (the SD variant stays one lower) |
 | `--preset slow\|slower\|veryslow` | `slow` | x264/x265 preset; `placebo` is refused |
 | `--min-saving 0.10` | `0.10` | E2 (`--recompress`) applies only when the output is <= 90% of the source |

@@ -105,13 +105,17 @@ def available(ffmpeg, profile="compat"):
     """{backend: bool} for the profile in use (`compat` or `hevc`).
 
     Cached per (ffmpeg, profile): repeat calls return a copy without
-    spawning ffmpeg again.
+    spawning ffmpeg again. A failed detection (both probes unreadable) is
+    never cached: a transient spawn error must not pin "nothing available"
+    for the rest of the process - the next call re-probes.
     """
     key = (ffmpeg, profile)
     hit = _AVAIL_CACHE.get(key)
     if hit is not None:
         return dict(hit)
     methods, encs = hwaccels(ffmpeg), encoders(ffmpeg)
+    if not methods and not encs:
+        return {b: False for b in BACKENDS}
     dri = _has_dri()
     win = sys.platform == "win32"
     out = {}

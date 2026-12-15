@@ -37,8 +37,11 @@ allowed; a CSV with a `path` column, e.g. consolidate's repair-list.csv, is
 accepted directly; matching is NFC + case-insensitive) - e.g. files
 media-repair flagged `repair-first`. They are recorded as
 `never` items (rule N0) with the reason, so no probe, decode or plan touches them.
-A listed still does not exempt its motion partner (N4/N4b pair by siblings on
-disk). Entries matching nothing are reported as `exclude_list_unmatched`.
+The whole relevant capture unit is held (P2): the video entry pulls its
+listed stills in, so a bare listed still becomes N0 too (never probed,
+decoded or planned) while the unlisted video itself is held out (no plan
+item at all). Entries matching nothing are reported as
+`exclude_list_unmatched`.
 
 Writes only to PLAN_DIR: plan.json (deterministic: sorted keys, only `created` varies),
 report.csv, review.csv, report.html (class counts, per-file reason, planned losses, estimated work,
@@ -236,6 +239,7 @@ def load_unit_journal(path, roots, fingerprint):
     Returns (prev, last_any): prev holds only records whose settings match
     this run; last_any holds the last record per key regardless of settings,
     so the driver can tell "changed settings, reprocess" apart from "new".
+    N0 expansions journal one line per member item (dicts, never lists).
     """
     prev, last_any = {}, {}
     try:
@@ -657,6 +661,74 @@ def motion_still_exists(p):
     return bool(same_stem_stills(p)[0])
 
 
+def still_is_local(s):
+    # A sibling still that is a cloud placeholder must never be read:
+    # exiftool on it would trigger the download. The video itself is held
+    # back as a whole unit anyway (X03: unit_skip_reason names the
+    # placeholder culprit), so excluding it here loses no verdict - the
+    # N3 wait fires before any N4/N4b rule can consult a sibling read.
+    try:
+        return not ml.is_placeholder(s, os.stat(s))
+    except OSError:
+        return False
+
+
+def json_marks_motion(path, siblings):
+    j = ml.takeout_json_for(path, siblings)
+    if not j:
+        return False
+    jp = os.path.join(os.path.dirname(path), j)
+    try:
+        if ml.is_placeholder(jp, os.stat(jp)):
+            # reading the sibling JSON would trigger the download; the
+            # whole unit waits via X03 anyway, so report no marker.
+            return False
+    except OSError:
+        return False
+    try:
+        with open(jp, encoding="utf-8") as fh:
+            txt = fh.read().casefold()
+    except (OSError, UnicodeError):
+        return False
+    return any(k in txt for k in MOTION_JSON_KEYS)
+
+
+def motion_marker_for(p):
+    """Module-level motion-marker probe (apply.py's forged-plan defence).
+
+    Same evidence as the scan-time `motion_marker` closure (video exif +
+    Takeout JSON, same-stem stills exif + Takeout JSON), but stateless: no
+    caches, no pool. Only local files are ever read (a placeholder video
+    reports no marker, and placeholder stills/JSONs are skipped: reading
+    one would trigger the download, and the whole unit waits via X03
+    anyway - PLACEHOLDER-SIDE #228). P13: exiftool/ffprobe reads only.
+    """
+    try:
+        if ml.is_placeholder(p, os.stat(p)):
+            return False
+    except OSError:
+        return False
+    try:
+        siblings = sorted(os.listdir(os.path.dirname(p)), key=nfc)
+    except OSError:
+        siblings = []
+    got = ml.exiftool_json_cached(None, [p], extra=["-a"], min_age_s=0)
+    if cl_marks_motion(got.get(os.path.abspath(p), {})):
+        return True
+    if json_marks_motion(p, siblings):
+        return True
+    stills, _sibs = same_stem_stills(p)
+    stills = [s for s in stills if still_is_local(s)]
+    if stills:
+        got = ml.exiftool_json_cached(None, stills, extra=["-a"], min_age_s=0)
+        for s in stills:
+            if cl_marks_motion(got.get(os.path.abspath(s), {})):
+                return True
+            if json_marks_motion(s, siblings):
+                return True
+    return False
+
+
 def scan(a):
     st = build_settings(a)
     ffmpeg = a.ffmpeg or os.environ.get("MEDIA_CONVERT_FFMPEG") or "ffmpeg"
@@ -686,10 +758,10 @@ def scan(a):
             sys.exit("--exclude-list not found: %s" % a.exclude_list)
         exclude_set = ml.load_exclude_list(st["exclude_list"])
     # Entries matching nothing are never silently ignored (reported in the
-    # plan settings and summary). A listed still does NOT exempt its motion
-    # partner: N4/N4b pair by siblings on disk, so the video stays `never`.
-    # For matching purposes the scan "sees" the sibling stills it consults for
-    # N4b, not just the video files it plans.
+    # plan settings and summary). A listed still is pulled in as N0 via the
+    # video entry (the walk "sees" the sibling stills it consults for N4b,
+    # not just the video files it plans - so a listed still still counts
+    # as matched); the unlisted video itself is held out (no plan item).
     seen = [p for _, _, k, p in entries if k == "file"]
     for p in list(seen):
         seen += same_stem_stills(p)[0]
@@ -741,12 +813,25 @@ def scan(a):
         return sib_cache[d]
 
     def unit_members(p):
+        # Same-stem stills of one walk entry. Here (the N0 expansion) the
+        # walk entry p is always a video (walk yields VIDEO_EXT only), so
+        # this is {video, its same-stem stills}. Sidecar types (.xmp/.aae/
+        # Takeout json) are deliberately NOT expanded: walk() would never
+        # yield them as items anyway, and they need no N0 item (organize/
+        # sensitive report them inside the held unit; convert never planned
+        # them). The still that would otherwise vanish becomes an N0 item.
         key = still_key(os.path.basename(p))
         members = [p]
         for n in siblings(p):
             full = os.path.join(os.path.dirname(p), n)
             if full != p and ext_of(n) in STILL_EXT and still_key(n) == key:
                 members.append(full)
+        return members
+
+    def xmp_unit_members(p):
+        # Superset used ONLY for the X03 whole-unit gate below (unchanged):
+        # stills plus .xmp/.aae/Takeout-json sidecars.
+        members = unit_members(p)
         for n in (os.path.basename(p) + ext for ext in (".xmp", ".aae")):
             if n in siblings(p):
                 members.append(os.path.join(os.path.dirname(p), n))
@@ -759,7 +844,7 @@ def scan(a):
     for i, root, kind, p in entries:
         if kind != "file":
             continue
-        r = ml.unit_skip_reason(unit_members(p), now, st["min_age_s"])
+        r = ml.unit_skip_reason(xmp_unit_members(p), now, st["min_age_s"])
         if r is not None:
             unit_wait[p] = r
     need_meta = [p for p in need_meta if p not in unit_wait]
@@ -786,17 +871,6 @@ def scan(a):
     # race only repeats one deterministic lookup, never corrupts state.
     # SharedCache (sqlite) already serializes internally with its own RLock.
     cache_lock = threading.Lock()
-
-    def still_is_local(s):
-        # A sibling still that is a cloud placeholder must never be read:
-        # exiftool on it would trigger the download. The video itself is held
-        # back as a whole unit anyway (X03: unit_skip_reason names the
-        # placeholder culprit), so excluding it here loses no verdict - the
-        # N3 wait fires before any N4/N4b rule can consult a sibling read.
-        try:
-            return not ml.is_placeholder(s, os.stat(s))
-        except OSError:
-            return False
 
     def has_still_pair(p, meta):
         d, name = os.path.split(p)
@@ -828,25 +902,6 @@ def scan(a):
 
     def motion_still_pair(p):
         return motion_still_exists(p)
-
-    def json_marks_motion(path, siblings):
-        j = ml.takeout_json_for(path, siblings)
-        if not j:
-            return False
-        jp = os.path.join(os.path.dirname(path), j)
-        try:
-            if ml.is_placeholder(jp, os.stat(jp)):
-                # reading the sibling JSON would trigger the download; the
-                # whole unit waits via X03 anyway, so report no marker.
-                return False
-        except OSError:
-            return False
-        try:
-            with open(jp, encoding="utf-8") as fh:
-                txt = fh.read().casefold()
-        except (OSError, UnicodeError):
-            return False
-        return any(k in txt for k in MOTION_JSON_KEYS)
 
     def motion_marker(p, meta):
         if cl_marks_motion(meta):
@@ -880,12 +935,34 @@ def scan(a):
                          "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
                          "pts_count": None, "sidecars_renamed": []})
             return _finish(item, d)
-        if ml.is_excluded(p, exclude_set):
-            d = cl.Decision("never", "N0", ml.EXCLUDE_LIST_REASON, None, [], [], [])
-            item.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
-                         "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
-                         "pts_count": None, "sidecars_renamed": []})
-            return _finish(item, d)
+        if ml.is_excluded(p, exclude_set) or any(ml.is_excluded(m, exclude_set) for m in unit_members(p) if m != p):
+            # G5 + P2: N0 holds the whole relevant capture unit - every
+            # listed video (walk() yields VIDEO_EXT only) plus every listed
+            # same-stem still, which would otherwise vanish (stills are
+            # never walk entries) - like min-age / placeholders hold the
+            # whole unit (X03) and like organize/sensitive hold listed
+            # units. The branch also runs when only the STILL is listed:
+            # the video entry pulls its listed stills in. An unlisted
+            # motion partner gets no plan item at all (it is held with the
+            # listed still, out of the plan - never probed, decoded or
+            # converted; a later scan without the list re-pairs it into
+            # N4b `never` by siblings on disk).
+            held = sorted([p] + [m for m in unit_members(p)
+                                 if m != p and ml.is_excluded(m, exclude_set)])
+            if not ml.is_excluded(p, exclude_set):
+                # Bare listed still: only the still itself is N0. The
+                # unlisted video gets no plan item (held with it, out of
+                # the plan, instead of a separate N4b video item).
+                held = [m for m in held if m != p]
+            excl_d = cl.Decision("never", "N0", ml.EXCLUDE_LIST_REASON, None, [], [], [])
+            out = []
+            for h in held:
+                hi = {"src": nfc(os.path.relpath(h, root)), "root": i}
+                hi.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
+                           "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
+                           "pts_count": None, "sidecars_renamed": []})
+                out.append(_finish(hi, excl_d))
+            return out
         ctx, stt = pre[p]
         meta = metas.get(p, {})
         bt = getattr(stt, "st_birthtime", None)
@@ -1026,6 +1103,9 @@ def scan(a):
         forced = (incremental and incr_since_ns is not None and mtime_ns is not None
                   and mtime_ns > incr_since_ns)
         if rec is not None and journal_reusable(rec, kind, size, mtime_ns) and not forced:
+            # Plain (non-expansion) journal line: dict item. N0 expansions
+            # journal one line per member (a list is never stored as `item`,
+            # so there is nothing else to restore here).
             items[pos] = copy.deepcopy(rec["item"])
             reused += 1
         else:
@@ -1035,19 +1115,42 @@ def scan(a):
             probe_args.append((pos, i, root, kind, p))
 
     def drain(resolve):
-        """Collect probed units in walk order: journal append + tick per unit."""
+        """Collect probed units in walk order: journal append + tick per unit.
+
+        probe_one returns one item, or a list when an N0 holdback expands to
+        the whole capture unit (the listed walk entry plus same-stem stills,
+        which walk() never yields as video files).
+        """
         for n, (i, root, kind, p) in enumerate(entries, 1):
             pp.tick(n)
             pos = n - 1
             if items[pos] is None:
                 rel, size, mtime_ns, ident = by_pos[pos]
-                item = resolve(pos, i, root, kind, p)
-                items[pos] = item
-                if ident is not None:
-                    append_unit_record(jf, root, rel, kind, size, mtime_ns, shash, item,
-                                       ident[0], ident[3], ident[4], ident[5])
+                got = resolve(pos, i, root, kind, p)
+                if isinstance(got, list):
+                    # N0 expansion: the walk entry plus its listed stills.
+                    # Journal every member under its OWN src (one line per
+                    # member, each with its own stat + P6 identity), so
+                    # resume keys, --since cutoffs and failure accounting
+                    # treat each member independently. The still is stat'ed
+                    # here: stills are never walk entries, so the resume
+                    # loop never stat'ed them. A rerun with the same
+                    # settings re-probes N0 lines anyway (VOLATILE).
+                    for x in got:
+                        xi = ml.file_ident(os.path.join(root, x["src"]))
+                        if xi is None:  # vanished between probe and journal
+                            append_unit_record(jf, root, x["src"], "file", size, mtime_ns, shash, x)
+                        else:
+                            append_unit_record(jf, root, x["src"], "file", xi[1], xi[2], shash, x,
+                                               xi[0], xi[3], xi[4], xi[5])
+                    items[pos] = got
                 else:
-                    append_unit_record(jf, root, rel, kind, size, mtime_ns, shash, item)
+                    items[pos] = got
+                    if ident is not None:
+                        append_unit_record(jf, root, rel, kind, size, mtime_ns, shash, items[pos],
+                                           ident[0], ident[3], ident[4], ident[5])
+                    else:
+                        append_unit_record(jf, root, rel, kind, size, mtime_ns, shash, items[pos])
             if fail_after and n >= fail_after:
                 raise KeyboardInterrupt("%s=%d reached" % (FAIL_AFTER_ENV, fail_after))
 
@@ -1106,6 +1209,13 @@ def scan(a):
     if prog and (reused or restatted):
         _stderr("[scan 3/4] resume: %d reused, %d reprocessed (changed file or settings)" % (reused, restatted))
 
+    # Flatten N0 unit expansions (a listed entry's probe_one may return the
+    # unit's items as a list) in walk order, then number them. N0 lines are
+    # VOLATILE (never journal-reused), so a rerun always re-probes them.
+    flat = []
+    for it in items:
+        flat.extend(it if isinstance(it, list) else [it])
+    items = flat
     for n, it in enumerate(items, 1):
         it["id"] = "%06d" % n
     if cache is not None:
