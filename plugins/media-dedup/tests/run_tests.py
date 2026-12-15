@@ -6,7 +6,7 @@ Usage: python3 -I plugins/media-dedup/tests/run_tests.py
 
 Part 1: the unit-test modules (test_keeper, test_verify, test_apply, test_grouping,
         test_d06_loops, test_live_guard, test_merge, test_related_report, test_parallel,
-        test_win_native, test_resume), each in its own process.
+        test_win_native, test_resume, test_cross_root), each in its own process.
 Part 2: an end-to-end library with one folder per case. scan.py classifies every pair as
         same (one duplicate group), related (review list, never moved) or different (neither), and
         picks a keeper; the suite asserts both, case by case.
@@ -113,7 +113,8 @@ def tree(root):
 def part1():
     for mod in ("test_keeper.py", "test_verify.py", "test_apply.py", "test_grouping.py",
                 "test_d06_loops.py", "test_live_guard.py", "test_merge.py", "test_related_report.py",
-                "test_parallel.py", "test_win_native.py", "test_resume.py", "test_incremental.py"):
+                "test_parallel.py", "test_win_native.py", "test_resume.py", "test_incremental.py",
+                "test_cross_root.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
         # full output on failure (CI-only failures are undebuggable from a tail)

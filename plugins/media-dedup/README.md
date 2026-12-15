@@ -58,6 +58,7 @@ e `/plugin install media-dedup --marketplace romualdoag/romualdoag-public-skills
 
 ```bash
 python3 -I skills/media-dedup/scripts/scan.py ~/Fotos ~/Importadas --out ~/plano --reference ~/Fotos
+python3 -I skills/media-dedup/scripts/cross_root_report.py ~/plano/plan.json  # qual fonte vence, por quê (só leitura)
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos            # simulação
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --apply
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --apply --merge-metadata
@@ -80,4 +81,5 @@ fatias unitárias (segundos cada, sem fixtures pesadas):
 python3 -I plugins/media-dedup/tests/test_d06_loops.py      # argv/walk/undo/plano (~3 s)
 python3 -I plugins/media-dedup/tests/test_parallel.py ReviewUnits
 python3 -I plugins/media-dedup/tests/test_win_native.py
+python3 -I plugins/media-dedup/tests/test_cross_root.py     # relatório cross-root (rápido, inclui 1 scan e2e)
 ```
