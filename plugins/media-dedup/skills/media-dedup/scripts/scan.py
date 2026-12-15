@@ -94,11 +94,14 @@ CACHE_VERSION = 5  # 4: two-stage decode (exact chroma), 9 video pHash points; 5
 #                    exiftool could not parse (MKV on exiftool 13.25) were 0 -> cached pHashes all frame 0
 # Verdict cache version: coupled to CACHE_VERSION and to every threshold that feeds a
 # verdict, so a threshold bump or fingerprint change can never serve stale verdicts.
+# The trailing fullid marker is the P6 file-identity discipline: verdict keys carry
+# realpath+size+mtime_ns+ctime_ns+inode+dev (not path+size+mtime), and a row is only
+# stored when the files still match the key after the decode (stat-before/stat-after).
 # A failed decode (None) is NEVER cached: a missing decoder or transient error must be
 # retried on the next run, not replayed forever.
 VERDICT_VERSION = (f"{CACHE_VERSION}:ph{sl.SAME_PHASH}:loc{sl.LOCAL_MAX}:"
                    f"inf{sl.INFORMATIVE_STD}:au1:"
-                   f"meanD{sl.SAME_MEAN_DARK}:al1")
+                   f"meanD{sl.SAME_MEAN_DARK}:al1:fullid1")
 FEATURE_CHUNK = 256    # feature tasks per process-pool batch (bounded memory, periodic cache commit)
 VERIFY_CHUNK = 512     # image/video verification pairs per process-pool batch
 META_CHUNK = 500       # metadata exiftool paths per progress batch (same as the medialib chunk)
@@ -556,10 +559,18 @@ def build_units(files):
             if tj:
                 sc.append(os.path.join(d, tj))
                 claimed.add((d, tj))
-            units.append({"root": root, "path": p, "size": size, "mtime": mtime,
-                          "kind": "video" if ext(p) in ml.VIDEO_EXT else "image",
-                          "sidecars": sc, "live": extra,
-                          "takeout": os.path.join(d, tj) if tj else None})
+            u = {"root": root, "path": p, "size": size, "mtime": mtime,
+                 "kind": "video" if ext(p) in ml.VIDEO_EXT else "image",
+                 "sidecars": sc, "live": extra,
+                 "takeout": os.path.join(d, tj) if tj else None}
+            ident = ml.file_ident(p)  # P6: full identity for verdict keys
+            if ident is not None:
+                u["real"] = ident[0]
+                u["mtime_ns"] = ident[2]
+                u["ctime_ns"] = ident[3]
+                u["ino"] = ident[4]
+                u["dev"] = ident[5]
+            units.append(u)
         _progress("build", di, len(dirs), phase="1/8", t0=t0)
     _progress("build", len(dirs), len(dirs), phase="1/8", t0=t0)
     stats = claim_cross_part_takeouts(units, names_by_dir, dir_key, claimed, precomp)
@@ -686,9 +697,13 @@ def guard_live_units(units, meta, walked=None):
                 tj = None  # same walked-set rule as above (M6)
             if tj:
                 sc.append(os.path.join(d, tj))
+            ident_v = ml.ident_tuple(os.path.realpath(v), st_v)  # P6: full identity
             newcomers.append({"root": u["root"], "path": v, "size": st_v.st_size,
                               "mtime": st_v.st_mtime, "kind": "video",
-                              "sidecars": sc, "live": []})
+                              "sidecars": sc, "live": [],
+                              "real": ident_v[0], "mtime_ns": ident_v[2],
+                              "ctime_ns": ident_v[3], "ino": ident_v[4],
+                              "dev": ident_v[5]})
             splits += 1
         u["live"] = keep
     for u in newcomers:
@@ -748,18 +763,73 @@ class Cache(ml.SharedCache):
         return super().put(path_or_unit, key, value, versions, min_age_s)
 
     # -- verdict cache: pair outcomes that cost decodes (image compare_frames, video
-    # -- same_video). Keyed on both files' identity (path+size+mtime, like features) plus
-    # -- VERDICT_VERSION, so same files + same code always give the same verdict back.
+    # -- same_video). Keyed on both files' FULL identity (realpath + size +
+    # -- mtime_ns + ctime_ns + inode + device, P6) plus VERDICT_VERSION, so same
+    # -- files + same code always give the same verdict back. The key embeds the
+    # -- pre-decode stat: vput re-stats after the decode and only stores when the
+    # -- files still match (stat-before/stat-after), so a file that changed while
+    # -- it was read is used for this run only, never cached and never reused.
     # -- The key is a JSON tuple (never parsed, only compared): paths containing colons
     # -- or quotes cannot collide the way a naive ":".join could.
     @staticmethod
+    def ident(path):
+        """Full identity of one file (P6), or None when it vanished mid-scan."""
+        return ml.file_ident(path)
+
+    @staticmethod
+    def _ident(x):
+        """Normalise a vkey endpoint to (real, size, mtime_ns, ctime_ns, ino, dev).
+
+        Units carry the full fields; a bare (real, size, ...) tuple passes
+        through; legacy dicts (path/size/mtime, e.g. older unit shapes in
+        tests) degrade to (realpath, size, mtime_ns, 0, 0, 0)."""
+        if isinstance(x, (tuple, list)):
+            x = list(x)
+            if len(x) == 6:
+                return (str(x[0]), int(x[1]), int(x[2]), int(x[3] or 0),
+                        int(x[4] or 0), int(x[5] or 0))
+            raise ValueError("bad verdict identity %r" % (x,))
+        if isinstance(x, dict):
+            path = x["path"]
+            if "mtime_ns" in x:
+                return (x.get("real") or os.path.realpath(path), int(x["size"]),
+                        int(x["mtime_ns"]), int(x.get("ctime_ns") or 0),
+                        int(x.get("ino") or 0), int(x.get("dev") or 0))
+            return (os.path.realpath(path), int(x["size"]),
+                    int(float(x["mtime"]) * 1e9), 0, 0, 0)
+        raise TypeError("bad verdict endpoint %r" % (x,))
+
+    @staticmethod
     def vkey(kind, a, b):
-        x, y = sorted(((a["path"], a["size"], a["mtime"]), (b["path"], b["size"], b["mtime"])))
-        return kind + ":" + json.dumps([x, y], separators=(",", ":"))
+        x, y = sorted((Cache._ident(a), Cache._ident(b)))
+        return kind + ":" + json.dumps([list(x), list(y)], separators=(",", ":"))
+
+    @staticmethod
+    def _key_idents(key):
+        """The two file identities baked into a verdict key, or None when the
+        key is foreign (older format) or corrupt: never trust, never store."""
+        try:
+            kind, payload = key.split(":", 1)
+            pairs = json.loads(payload)
+            if not kind or not isinstance(pairs, list) or len(pairs) != 2:
+                return None
+            out = []
+            for ident in pairs:
+                if not isinstance(ident, list) or len(ident) != 6:
+                    return None
+                real, size, mtime_ns, ctime_ns, ino, dev = ident
+                out.append((str(real), (int(size), int(mtime_ns),
+                                        int(ctime_ns or 0), int(ino or 0), int(dev or 0))))
+            return tuple(out)
+        except (ValueError, TypeError):
+            return None
 
     def vget(self, key):
         """(found, value): found is False on a cache miss. Failed decodes (None)
-        are never stored, so a miss also means 'retry the decode'."""
+        are never stored, so a miss also means 'retry the decode'. A hit means
+        the files are byte-identical to the verified pair: the key carries the
+        pre-decode identity and vput only stores when the post-decode stat
+        still matches it."""
         if not self.db:
             return False, None
         with self.lock:
@@ -767,10 +837,41 @@ class Cache(ml.SharedCache):
         return (True, json.loads(r[0])) if r else (False, None)
 
     def vput(self, key, value):
+        """Store a verdict, but only when both files still match the identity
+        baked into `key` (stat-after around the decode, P6): a file that
+        changed while it was decoded is never cached, so the torn verdict is
+        used for this run only and recomputed next run. Returns True if stored.
+        Foreign keys (older format) are refused, never stored."""
+        if not self.db:
+            return False
+        idents = self._key_idents(key)
+        if idents is None:
+            return False
+        try:
+            for real, tup in idents:
+                cur = ml.file_ident(real)
+                if cur is None or tuple(cur) != (real,) + tup:
+                    return False
+        except OSError:
+            return False
         if self.db:
             with self.lock:
                 self.db.execute("INSERT OR REPLACE INTO v VALUES (?,?,?)",
                                 (key, VERDICT_VERSION, json.dumps(value)))
+                return True
+        return False
+
+
+def _v_key_paths(key):
+    """The [paths] a verdict key was computed from (for prune's missing-file
+    sweep): the realpaths baked into both endpoint identities."""
+    idents = Cache._key_idents(key)
+    if idents is None:
+        return []
+    return [real for real, _tup in idents]
+
+
+ml.register_versioned_table("v", "v", lambda: VERDICT_VERSION, _v_key_paths)
 
 
 def part_hash(u, cache, min_age_s=0):
@@ -1289,6 +1390,7 @@ class Journal:
         self.fh = None
         self.pid = os.getpid()
         self.kept = {}      # path -> unit record (stat identity + feat) from a previous run
+        self.stats = {}     # path -> verified full identity (ml.file_ident tuple)
         self.resumed = 0    # journal hits reused instead of recomputed
         self.wrote = 0      # unit lines appended this run
         _OPEN_JOURNALS.append(self)
@@ -1342,35 +1444,52 @@ class Journal:
         self.kept = kept
 
     def reuse(self, u):
-        """A recorded fingerprint for this unit, or None (recompute)."""
+        """A recorded fingerprint for this unit, or None (recompute).
+
+        The full identity (realpath + size + mtime_ns + ctime_ns + ino + dev,
+        P6) must still match: anything else means the file changed since the
+        record was written. A hit also remembers the validated identity, so
+        finish() compacts with the same stat instead of re-statting (a file
+        that changes between reuse and finish is dropped, never blessed)."""
         rec = self.kept.get(u["path"])
         if rec is None:
             return None
-        try:
-            st = os.stat(u["path"])
-        except OSError:
+        cur = ml.file_ident(u["path"])
+        if cur is None:
             return None
-        if (st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_ino,
-                st.st_dev) != (rec.get("size"), rec.get("mtime_ns"),
-                               rec.get("ctime_ns"), rec.get("ino"), rec.get("dev")):
+        if (cur[0] != rec.get("real", rec.get("path"))
+                or cur[1:] != (rec.get("size"), rec.get("mtime_ns"),
+                               rec.get("ctime_ns"), rec.get("ino"), rec.get("dev"))):
             return None
+        self.stats[u["path"]] = cur
         return rec["feat"]
 
-    def append(self, pairs):
-        """Record freshly computed (unit, feat) pairs (buffered; call sync)."""
+    def append(self, pairs, pre=None):
+        """Record freshly computed (unit, feat) pairs (buffered; call sync).
+
+        `pre` maps path -> the full identity captured BEFORE the work (P6
+        stat-before). A pair is written only when a fresh stat still matches
+        it (stat-after): a file that changed while it was hashed keeps its
+        fingerprint in memory for this run only and is recomputed next run.
+        Without `pre` (older callers, unit tests) the pair is written with the
+        current stat, as before."""
         if self.fh is None or self.pid != os.getpid():
             return
         for u, feat in pairs:
             if not isinstance(feat, dict):
                 continue
-            try:
-                st = os.stat(u["path"])
-            except OSError:
+            exp = pre.get(u["path"]) if pre else None
+            cur = ml.file_ident(u["path"])
+            if cur is None:
                 continue  # vanished mid-scan: nothing to resume
-            self.fh.write(json.dumps({"t": "unit", "path": u["path"],
-                                      "size": st.st_size, "mtime_ns": st.st_mtime_ns,
-                                      "ctime_ns": st.st_ctime_ns, "ino": st.st_ino,
-                                      "dev": st.st_dev, "feat": feat},
+            if exp is not None and tuple(cur) != tuple(exp):
+                continue  # changed mid-work: in memory only, recompute next run
+            ident = cur
+            self.stats[u["path"]] = ident
+            self.fh.write(json.dumps({"t": "unit", "path": u["path"], "real": ident[0],
+                                      "size": ident[1], "mtime_ns": ident[2],
+                                      "ctime_ns": ident[3], "ino": ident[4],
+                                      "dev": ident[5], "feat": feat},
                                      sort_keys=True) + "\n")
             self.wrote += 1
 
@@ -1386,20 +1505,28 @@ class Journal:
                   file=sys.stderr)
 
     def finish(self, units):
-        """Compacting rewrite on clean completion: header + this run's units."""
+        """Compacting rewrite on clean completion: header + this run's units.
+
+        Only units whose recorded identity (from reuse or append) still matches
+        the file are compacted; a file that changed after its fingerprint was
+        recorded is dropped, so the compacted journal never blesses a torn
+        fingerprint with a fresh stat (P6)."""
         if self.pid == os.getpid():
             recs = []
             for u in units:
                 f = u.get("feat")
                 if not isinstance(f, dict):
                     continue
-                try:
-                    st = os.stat(u["path"])
-                except OSError:
-                    continue
-                recs.append({"t": "unit", "path": u["path"], "size": st.st_size,
-                             "mtime_ns": st.st_mtime_ns, "ctime_ns": st.st_ctime_ns,
-                             "ino": st.st_ino, "dev": st.st_dev, "feat": f})
+                ident = self.stats.get(u["path"])
+                if ident is None:
+                    continue  # never verified (unstable mid-work write): recompute next run
+                cur = ml.file_ident(u["path"])
+                if cur is None or tuple(cur) != tuple(ident):
+                    continue  # changed after recording: never bless it
+                recs.append({"t": "unit", "path": u["path"], "real": ident[0],
+                             "size": ident[1], "mtime_ns": ident[2],
+                             "ctime_ns": ident[3], "ino": ident[4],
+                             "dev": ident[5], "feat": f})
             tmp = self.path + ".tmp"
             try:
                 with open(tmp, "w", encoding="utf-8") as fh:
@@ -2350,16 +2477,42 @@ def _main():
             for s in range(0, len(missing), FEATURE_CHUNK):
                 blk = missing[s:s + FEATURE_CHUNK]
                 tasks = [(units[i]["path"], units[i]["kind"], units[i]["duration"]) for i in blk]
+                # P6 stat-before: identity of every file BEFORE the hashes run.
+                pre = {units[i]["path"]: ml.file_ident(units[i]["path"]) for i in blk}
                 res = pool.map(_feat_task, tasks, chunksize=4)
+                stable = {}
                 for i, f in zip(blk, res):
                     if f is _FAILED:
                         # worker died on this file (not a decode miss): one serial
                         # retry, then fail loud like the old serial path did
                         f = _feat_task((units[i]["path"], units[i]["kind"], units[i]["duration"]))
-                    units[i]["feat"] = f
-                    cache.put(units[i], "feat", f)
+                    u = units[i]
+                    if not isinstance(f, dict):
+                        # failed decode (None): never cached (retried next run,
+                        # same as before); nothing to journal either.
+                        u["feat"] = f
+                        continue
+                    cur = ml.file_ident(u["path"])
+                    if cur is not None and cur == pre.get(u["path"]):
+                        u["feat"] = f
+                        cache.put_ident(u["path"], "feat", f, VERSIONS, cur, min_age_s)
+                        stable[u["path"]] = cur
+                        continue
+                    # changed while it was hashed: one serial retry on the
+                    # settled bytes, then stat-after again.
+                    r0 = ml.file_ident(u["path"])
+                    f2 = _feat_task((u["path"], u["kind"], u["duration"]))
+                    cur2 = ml.file_ident(u["path"])
+                    if isinstance(f2, dict) and r0 is not None and cur2 == r0:
+                        u["feat"] = f2
+                        cache.put_ident(u["path"], "feat", f2, VERSIONS, cur2, min_age_s)
+                        stable[u["path"]] = r0
+                    else:
+                        # still changing: keep the freshest value in memory for
+                        # this run only, never cache it, never journal it.
+                        u["feat"] = f2 if isinstance(f2, dict) else f
                 if journal is not None:
-                    journal.append([(units[i], units[i]["feat"]) for i in blk])
+                    journal.append([(units[i], units[i]["feat"]) for i in blk], pre=stable)
                     journal.sync()
                 cache.commit()
                 _progress("fingerprints", len(units) - len(missing) + s + len(blk), len(units),
@@ -2421,8 +2574,8 @@ def _main():
                         # cached, so a fixed decoder or file is retried next run.
                         verdicts[(x, y)] = _image_after_compare(units[x], units[y], d, None)
                         continue
-                    cache.vput(key, c)
-                    vstat["img_new"] += 1
+                    if cache.vput(key, c):
+                        vstat["img_new"] += 1
                     verdicts[(x, y)] = _image_after_compare(units[x], units[y], d, c)
                 batch.clear()
                 cache.commit()
@@ -2555,8 +2708,8 @@ def _main():
                                         A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]),
                                         A["duration"], B["duration"],
                                         _AUDIO[A["path"]], _AUDIO[B["path"]]))
-                                cache.vput(key, r)
-                                vstat["vid_new"] += 1
+                                if cache.vput(key, r):
+                                    vstat["vid_new"] += 1
                                 verdicts[xy] = _video_after_verify(A, B, r[0], r[1])
                         n_vpairs += len(blk)
                         cache.commit()

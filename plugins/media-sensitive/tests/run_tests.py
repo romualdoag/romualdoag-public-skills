@@ -1038,6 +1038,122 @@ def s_perf_215_tests(work):
           "#215" in open(os.path.join(ROOT, "DEVLOG.md"), encoding="utf-8").read())
 
 
+def cache_identity_tests(work):
+    """CACHE-IDENTITY P6 (#234): stat-before around the inference, and the
+    journal reuses only on the full file identity
+    (realpath+size+mtime_ns+ctime_ns+ino+dev).
+
+    Fail-before: on the pre-#234 scan.py the seam run journals the post-work
+    stat with the pre-work inference (the run-1 size check fails), and the
+    resume run re-serves it (the run-2 recompute check fails), all for
+    behavioural reasons; the swap check fails the old size+mtime gate.
+    """
+    import scan as sc
+    lib = os.path.join(work, "cacheid_lib")
+    os.makedirs(lib, exist_ok=True)
+    target = os.path.join(lib, "t.jpg")
+    other = os.path.join(lib, "o.jpg")
+    img(target, "color=red:size=320x240")
+    img(other, "color=green:size=320x240")
+    for p in (target, other):
+        old(p, 120)
+    size_a = os.stat(target).st_size
+    mock = write_json(os.path.join(work, "cacheid_mock.json"), {"files": {
+        "t.jpg": {"det_core": 0.9, "second": 0.8},
+        "o.jpg": {"det_core": 0.0}}})
+    out = os.path.join(work, "cacheid_out")
+    cache = os.path.join(work, "cacheid.sqlite3")
+
+    def run1(argv_extra=()):
+        argv = ([lib, "--out", out, "--mock", mock, "--cache", cache,
+                 "--min-age", "0", "--progress", "off", "--jobs", "1"] + list(argv_extra))
+        rc = sc.main(argv)
+        check("cache-identity: scan run returns 0", rc == 0, "rc=%r" % (rc,))
+        return plan_of(out)
+
+    def unit_size(plan, basename):
+        for u in plan["units"]:
+            for f in u["files"]:
+                if os.path.basename(f["path"]) == basename:
+                    return f["size"]
+        return None
+
+    # pure: a replaced inode with restored size+mtime must not be a journal hit.
+    # The record is built with os.stat only (no scan helpers), so the check
+    # also runs against the pre-#234 code and fails there behaviourally.
+    st0 = os.stat(os.path.realpath(target))
+    mask = (1 << 63) - 1
+    files0 = [{"path": target, "real": os.path.realpath(target),
+               "size": st0.st_size, "mtime_ns": st0.st_mtime_ns,
+               "ctime_ns": getattr(st0, "st_ctime_ns", 0),
+               "ino": getattr(st0, "st_ino", 0) & mask,
+               "dev": getattr(st0, "st_dev", 0) & mask}]
+    g = {"members": [target], "sidecars": [], "takeouts": {}}
+    check("cache-identity: intact file is a journal hit",
+          sc.journal_hit({"files": files0, "sidecars": []}, g) is True)
+    st = os.stat(target)
+    with open(target, "rb") as fh:
+        data = fh.read()
+    alt = (b"Z" if data[:1] != b"Z" else b"Y") + data[1:]
+    swap = target + ".swap"
+    with open(swap, "wb") as fh:
+        fh.write(alt)
+    os.utime(swap, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(swap, target)
+    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))
+    check("cache-identity: replaced inode with restored mtime is not a journal hit",
+          sc.journal_hit({"files": files0, "sidecars": []}, g) is False)
+    with open(target, "wb") as fh:  # restore the original bytes, backdated
+        fh.write(data)
+    old(target, 120)
+    check("cache-identity: file_rec carries the full identity",
+          all(k in sc.file_rec(target, lib, "image", None, 0)
+              for k in ("real", "size", "mtime_ns", "ctime_ns", "ino", "dev", "sha256")))
+
+    # seam: change the file while it is being inferred (after the inference,
+    # before the stat). The run-1 plan must pin the pre-work stat; the resume
+    # run must recompute, never re-serve the torn inference.
+    with open(other, "rb") as fh:
+        blue = fh.read()
+    if len(blue) == size_a:
+        blue = blue + b"\x00" * 64
+    orig_group = sc.scan_group
+    fired = []
+
+    def seam(g, uid, *args, **kwargs):
+        res = orig_group(g, uid, *args, **kwargs)
+        if target in g["members"] and not fired:
+            fired.append(1)
+            with open(target, "wb") as fh:
+                fh.write(blue)
+        return res
+
+    sc.scan_group = seam
+    try:
+        plan1 = run1()
+    finally:
+        sc.scan_group = orig_group
+    check("cache-identity: the seam fired exactly once", fired == [1], str(fired))
+    check("cache-identity: run 1 journals the pre-work stat, not the mutated file",
+          unit_size(plan1, "t.jpg") == size_a,
+          "plan size=%r settled=%r" % (unit_size(plan1, "t.jpg"), os.stat(target).st_size))
+    calls = []
+    orig_group2 = sc.scan_group
+
+    def counting(g, uid, *args, **kwargs):
+        if target in g["members"]:
+            calls.append(uid)
+        return orig_group2(g, uid, *args, **kwargs)
+
+    sc.scan_group = counting
+    try:
+        run1()
+    finally:
+        sc.scan_group = orig_group2
+    check("cache-identity: run 2 recomputes the mutated unit (no torn reuse)",
+          len(calls) == 1, "inference calls for t.jpg: %d" % len(calls))
+
+
 def resume_tests(work):
     """S-RESUME (#146): incremental journal (units.jsonl, append+fsync per unit)
     + resume. Interrupting mid-run and resuming yields byte-identical
@@ -1916,6 +2032,7 @@ def run(work):
     cuda_runtime_tests(work)
     s_perf_215_tests(work)
     resume_tests(work)
+    cache_identity_tests(work)
     resume_exif_cache_tests(work)
     par2_tests(work)
     wal_tests(work)

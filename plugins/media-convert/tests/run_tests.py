@@ -1381,6 +1381,90 @@ def c04_real():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def cache_identity_tests():
+    """CACHE-IDENTITY P6 (#234): the journal fingerprint folds in the tool
+    versions + CODE_VERSION, and a journaled unit is reused only when the live
+    file still matches its full identity
+    (realpath+size+mtime_ns+ctime_ns+ino+dev).
+
+    Fail-before: on the pre-#234 scan.py flipping the tool versions between
+    two runs still reuses the journal (0 re-probes: the versions were never
+    fingerprinted), and a replaced inode with restored size+mtime is a journal
+    hit (the gate only saw size+mtime) - both for behavioural reasons.
+    """
+    import scan as sc
+    tmp = tempfile.mkdtemp(prefix="mconv-cacheid-")
+    try:
+        # --- pure: journal_reusable needs the full live identity
+        f = os.path.join(tmp, "a.mp4")
+        with open(f, "wb") as fh:
+            fh.write(b"A" * 100)
+        old(f)
+        st0 = os.stat(os.path.realpath(f))
+        mask = (1 << 63) - 1
+        ident = (os.path.realpath(f), st0.st_size, st0.st_mtime_ns,
+                 getattr(st0, "st_ctime_ns", 0),
+                 getattr(st0, "st_ino", 0) & mask,
+                 getattr(st0, "st_dev", 0) & mask)
+        good = {"kind": "file", "rule": "E1", "root": tmp, "rel": "a.mp4",
+                "size": ident[1], "mtime_ns": ident[2], "real": ident[0],
+                "ctime_ns": ident[3], "ino": ident[4], "dev": ident[5]}
+        check(sc.journal_reusable(dict(good), "file", ident[1], ident[2]),
+              "CACHE-ID pure: intact (stat, settings) unit is reusable")
+        st = os.stat(f)
+        with open(f, "rb") as fh:
+            data = fh.read()
+        alt = (b"Z" if data[:1] != b"Z" else b"Y") + data[1:]
+        swap = f + ".swap"
+        with open(swap, "wb") as fh:
+            fh.write(alt)
+        os.utime(swap, ns=(st.st_atime_ns, st.st_mtime_ns))
+        os.replace(swap, f)
+        os.utime(f, ns=(st.st_atime_ns, st.st_mtime_ns))
+        check(not sc.journal_reusable(dict(good), "file", ident[1], ident[2]),
+              "CACHE-ID pure: replaced inode with restored size+mtime is reprocessed, never resumed")
+        legacy = {"kind": "file", "rule": "E1", "root": tmp, "rel": "a.mp4",
+                  "size": ident[1], "mtime_ns": ident[2]}
+        check(not sc.journal_reusable(dict(legacy), "file", ident[1], ident[2]),
+              "CACHE-ID pure: a pre-P6 record (no ctime/ino/dev) is reprocessed once")
+        # --- scan: a tool change between runs reprocesses everything
+        lib = os.path.join(tmp, "lib")
+        make(os.path.join(lib, "clip.mp4"),
+             ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1"],
+             w=320, h=240, r=10, d=1)
+        for x in os.listdir(lib):
+            old(os.path.join(lib, x))
+        out = os.path.join(tmp, "out")
+        cache = os.path.join(tmp, "shared.sqlite3")
+        real_versions = sc.tool_versions("ffmpeg", "ffprobe")
+        flipped = dict(real_versions,
+                       libx265=not real_versions.get("libx265"))
+        argv = [lib, "--out", out, "--cache", cache, "--min-age", "0",
+                "--progress", "off"]
+        check(sc.main(list(argv)) == 0, "CACHE-ID scan: run 1 exits 0")
+        probes = []
+        orig_probe = sc.ffprobe_json
+
+        def counting(ffprobe, path):
+            if os.path.basename(path) == "clip.mp4":
+                probes.append(path)
+            return orig_probe(ffprobe, path)
+
+        orig_tool_versions = sc.tool_versions
+        sc.tool_versions = lambda ffmpeg, ffprobe: flipped
+        sc.ffprobe_json = counting
+        try:
+            check(sc.main(list(argv)) == 0, "CACHE-ID scan: run 2 exits 0")
+        finally:
+            sc.tool_versions = orig_tool_versions
+            sc.ffprobe_json = orig_probe
+        check(len(probes) >= 1,
+              "CACHE-ID scan: a tool change reprocesses the journaled unit "
+              "(%d re-probe(s))" % len(probes))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def x03_tests():
     """X03 (#58): shared content cache (second scan re-hashes 0 files) + a young or
     placeholder member holds back its WHOLE capture unit (video + same-stem still)."""
@@ -2536,7 +2620,7 @@ def xresume_tests():
     jd = tempfile.mkdtemp(prefix="mconv-xresume-pure-")
     try:
         fp = sc.settings_fingerprint({"profile": "compat"})
-        rec = {"v": 1, "root": "/lib", "rel": "a.mp4", "kind": "file", "size": 1,
+        rec = {"v": sc.JOURNAL_VERSION, "root": "/lib", "rel": "a.mp4", "kind": "file", "size": 1,
                "mtime_ns": 2, "rule": "K1", "settings": fp, "item": {"src": "a.mp4"}}
         jp = os.path.join(jd, "units.jsonl")
         with open(jp, "w", encoding="utf-8") as fh:
@@ -3286,6 +3370,7 @@ if __name__ == "__main__":
         xresume_tests()
         jobs_tests()
         cpar_tests()
+        cache_identity_tests()
         cwal_tests()
         n4b_tests()
         x03_tests()

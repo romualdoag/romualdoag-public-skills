@@ -503,6 +503,83 @@ def t_symlink_exif(fail, tmp):
     c.close()
 
 
+def t_file_ident(fail, tmp):
+    p = os.path.join(tmp, "i.bin")
+    _w(p, b"A" * 100)
+    _old(p)
+    ident = ml.file_ident(p)
+    if ident is None:
+        fail("file_ident must return the identity of a live file")
+        return
+    real, size, mtime_ns, ctime_ns, ino, dev = ident
+    if real != os.path.realpath(p) or size != 100:
+        fail("file_ident must carry the realpath and size, got %r" % (ident,))
+    st = os.stat(p)
+    if mtime_ns != st.st_mtime_ns or ctime_ns != getattr(st, "st_ctime_ns", 0):
+        fail("file_ident must carry mtime_ns/ctime_ns from the stat")
+    if ml.file_ident(os.path.join(tmp, "missing.bin")) is not None:
+        fail("file_ident of a missing file must be None")
+    # same size + restored mtime, replaced inode: the identity must change
+    # (P6: the verdict/journal gates that use it never serve stale rows).
+    q = os.path.join(tmp, "swap.bin")
+    _w(q, b"B" * 100)
+    os.utime(q, (st.st_atime, st.st_mtime))
+    os.replace(q, p)
+    st2 = os.stat(p)
+    os.utime(p, (st2.st_atime, st.st_mtime))  # restore the mtime exactly
+    ident2 = ml.file_ident(p)
+    if ident2 is None or ident2 == ident:
+        if os.name == "nt":
+            # Windows st_ctime is the birth time and recycled file ids can
+            # repeat: same size + restored mtime may genuinely compare equal.
+            print("skip inode-swap identity check (Windows file-id semantics)")
+            return
+        fail("replaced inode with restored mtime must change the identity")
+
+
+def t_prune_side_tables(fail, tmp):
+    lib = os.path.join(tmp, "lib")
+    os.makedirs(lib)
+    keep = os.path.join(lib, "keep.bin")
+    gone = os.path.join(lib, "gone.bin")
+    _w(keep, b"k" * 10)
+    _w(gone, b"g" * 10)
+    _old(keep)
+    _old(gone)
+    db = os.path.join(tmp, "c.sqlite3")
+    c = ml.SharedCache(db)
+    c.db.execute("CREATE TABLE IF NOT EXISTS v (key TEXT PRIMARY KEY, v INT, value TEXT)")
+    c.commit()
+    cur = "CURRENT-TEST-VERSION"
+    ml.register_versioned_table("v", "v", lambda: cur,
+                                lambda k: [e[0] for e in json.loads(k.split(":", 1)[1])[0]])
+    try:
+        ident_keep = ml.file_ident(keep)
+        ident_gone = ml.file_ident(gone)
+        key_keep = "t:" + json.dumps([[list(ident_keep), list(ident_keep)]])
+        key_gone = "t:" + json.dumps([[list(ident_gone), list(ident_gone)]])
+        c.db.execute("INSERT OR REPLACE INTO v VALUES (?,?,?)", (key_keep, cur, "[]"))
+        c.db.execute("INSERT OR REPLACE INTO v VALUES (?,?,?)", (key_gone, cur, "[]"))
+        c.db.execute("INSERT OR REPLACE INTO v VALUES (?,?,?)", ("t:stale", "OLD", "[]"))
+        c.commit()
+        os.unlink(gone)
+        n = c.prune([lib])
+        if n < 2:
+            fail("prune must sweep the side table (stale version + missing file), dropped %d" % n)
+        rows = {r[0] for r in c.db.execute("SELECT key FROM v").fetchall()}
+        if "t:stale" in rows:
+            fail("prune must delete side-table rows with a stale version")
+        if key_gone in rows:
+            fail("prune must delete side-table rows computed from missing files")
+        if key_keep not in rows:
+            fail("prune must keep current side-table rows of live files")
+        if c.prune([os.path.join(tmp, "unmounted")]) != 0:
+            fail("roots-limited prune must not touch another library's side rows")
+    finally:
+        ml._SIDE_TABLES.pop("v", None)
+    c.close()
+
+
 def run_all():
     """Run every check; return a list of failure messages (like test_doctor)."""
     failures = []
@@ -534,6 +611,8 @@ def run_all():
         t_wal_mode(fail, tmp)
         t_prune(fail, tmp)
         t_symlink_exif(fail, tmp)
+        t_file_ident(fail, tmp)
+        t_prune_side_tables(fail, tmp)
     finally:
         if prev_xdg is None:
             del os.environ["XDG_CACHE_HOME"]

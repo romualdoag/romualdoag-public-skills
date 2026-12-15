@@ -2105,6 +2105,50 @@ RACY_WINDOW_S = 2.0
 _COMMIT_EVERY = 50  # commit the write transaction after this many puts
 
 
+def ident_tuple(real, st):
+    """Full file identity (P6): (realpath, size, mtime_ns, ctime_ns, ino, dev).
+
+    `real` must already be the realpath; `st` an os.stat result. ino/dev keep
+    only the low 63 bits (NTFS file ids use the full unsigned 64 bits, which
+    Python refuses to bind to SQLite INTEGER; POSIX ids already fit, so
+    masking is a no-op there). Missing attributes (exotic filesystems) read
+    as 0, like SharedCache._stat_tuple. Standard library only.
+    """
+    return (real, st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0),
+            getattr(st, "st_ino", 0) & _SQLITE_INT_MAX,
+            getattr(st, "st_dev", 0) & _SQLITE_INT_MAX)
+
+
+def file_ident(path):
+    """The full identity of the file at `path` (P6), or None when it cannot
+    be stat'ed (vanished mid-scan). The realpath is resolved first, so a
+    symlink swap changes the identity even when the stat tuple would not.
+    """
+    try:
+        real = os.path.realpath(path)
+        st = os.stat(real)
+    except OSError:
+        return None
+    return ident_tuple(real, st)
+
+
+# Versioned side tables swept by SharedCache.prune (P6 DoD): table name ->
+# {"version_col": column holding the version string,
+#  "current": zero-arg callable returning the current version,
+#  "paths": callable turning a row key into the [paths] it was computed from}.
+# Registered by the owning scan (e.g. media-dedup registers its pair-verdict
+# `v` table); skills whose process never imports that scan simply have no
+# entry and their prune() skips the table when it is absent.
+_SIDE_TABLES = {}
+
+
+def register_versioned_table(table, version_col, current_fn, paths_fn):
+    """Register a versioned side table for prune(). Idempotent (re-registering
+    the same table replaces the entry)."""
+    _SIDE_TABLES[table] = {"version_col": version_col, "current": current_fn,
+                           "paths": paths_fn}
+
+
 def default_cache_path():
     """The shared cache file every scan uses unless `--cache FILE` overrides it."""
     xdg = os.environ.get("XDG_CACHE_HOME")
@@ -2318,6 +2362,56 @@ class SharedCache:
                 return False
         return True
 
+    def put_ident(self, path, key, value, versions, ident, min_age_s=0):
+        """Store `value` against the verified identity `ident` (a file_ident
+        tuple captured before the work and re-checked after it, P6), but only
+        when a fresh stat still matches it: a file that changed while it was
+        being hashed/read is never cached (TOCTOU). Returns True if stored.
+
+        Unlike put_if_unchanged (which takes an os.stat result), put_ident
+        takes the already-verified tuple, so callers that stat'ed before and
+        after the work do not pay a third stat inside put()."""
+        if self.db is None or ident is None:
+            return False
+        try:
+            real, size, mtime_ns, ctime_ns, ino, dev = ident
+            mtime_s = mtime_ns / 1e9
+        except (TypeError, ValueError):
+            return False
+        if os.path.realpath(path) != real:
+            return False
+        try:
+            if time.time() - mtime_s < RACY_WINDOW_S:
+                return False
+            if min_age_s and time.time() - mtime_s < min_age_s:
+                return False
+            st1 = os.stat(real)
+        except OSError:
+            return False
+        if self._stat_tuple(st1) != (size, mtime_ns, ctime_ns, ino, dev):
+            return False
+        try:
+            payload = json.dumps(value)
+        except (TypeError, ValueError):
+            return False
+        with self.lock:
+            if self.db is None:
+                return False
+            try:
+                self.db.execute(
+                    "INSERT OR REPLACE INTO media_cache "
+                    "(path, size, mtime_ns, ctime_ns, ino, dev, versions, key, value) "
+                    "VALUES (?,?,?,?,?,?,?,?,?)",
+                    (real, size, mtime_ns, ctime_ns, ino, dev,
+                     self._flat_versions(versions), key, payload))
+                self._pending += 1
+                if self._pending >= _COMMIT_EVERY:
+                    self._commit_locked()
+            except (sqlite3.Error, OverflowError) as exc:
+                self._degrade("write failed (%s)" % exc)
+                return False
+        return True
+
     def _commit_locked(self):
         self.db.commit()
         self._pending = 0
@@ -2349,6 +2443,10 @@ class SharedCache:
         """Delete stale rows: entries whose versions predate SHARED_CACHE_VERSION
         and entries whose file is gone (the missing-path sweep is limited to
         `roots` when given, so a temporarily unmounted library is never wiped).
+        Registered versioned side tables (e.g. media-dedup's pair-verdict `v`
+        table, P6 DoD) get the same treatment: rows whose version differs from
+        the current one go, then rows computed from files that no longer exist
+        go (also limited to `roots` when given).
         Runs once per scan; returns the number of rows deleted."""
         if self.db is None:
             return 0
@@ -2376,11 +2474,60 @@ class SharedCache:
                     if not os.path.exists(p):
                         self.db.execute("DELETE FROM media_cache WHERE path=?", (p,))
                         gone += 1
+                side = self._prune_side_tables(prefixes)
                 self._commit_locked()
-                return stale + gone
+                return stale + gone + side
             except sqlite3.Error as exc:
                 self._degrade("prune failed (%s)" % exc)
                 return 0
+
+    def _prune_side_tables(self, prefixes):
+        """Sweep registered versioned side tables (P6). `prefixes` are the
+        realpath roots limiting the missing-file sweep (None = everywhere).
+        Returns the number of rows deleted. Missing tables (this process never
+        registered them, or this cache file predates them) are skipped."""
+        try:
+            tables = {r[0] for r in self.db.execute(
+                "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        except sqlite3.Error:
+            return 0
+        deleted = 0
+        for table, spec in _SIDE_TABLES.items():
+            if table not in tables:
+                continue
+            try:
+                cols = {r[1] for r in self.db.execute("PRAGMA table_info(%s)" % table).fetchall()}
+            except sqlite3.Error:
+                continue
+            vcol = spec.get("version_col")
+            if not vcol or vcol not in cols or "key" not in cols:
+                continue
+            try:
+                current = spec["current"]()
+            except Exception:
+                continue
+            for (k,) in self.db.execute(
+                    "SELECT key FROM %s WHERE %s IS NOT ?" % (table, vcol), (current,)).fetchall():
+                self.db.execute("DELETE FROM %s WHERE key=?" % table, (k,))
+                deleted += 1
+            paths_fn = spec.get("paths")
+            if paths_fn is None:
+                continue
+            for (k,) in self.db.execute("SELECT key FROM %s" % table).fetchall():
+                try:
+                    paths = paths_fn(k)
+                except Exception:
+                    continue
+                if not paths or not all(isinstance(x, str) for x in paths):
+                    continue
+                if prefixes is not None and not any(
+                        p == r or p.startswith(r.rstrip(os.sep) + os.sep)
+                        for p in (os.path.realpath(x) for x in paths) for r in prefixes):
+                    continue
+                if any(not os.path.exists(x) for x in paths):
+                    self.db.execute("DELETE FROM %s WHERE key=?" % table, (k,))
+                    deleted += 1
+        return deleted
 
     def misses(self, prefix=""):
         """Misses for one key (or key prefix, e.g. 'exiftool')."""
