@@ -26,8 +26,8 @@ Per-OS/vendor installs (nothing GPU-related is installed without consent):
   `-Gpu CUDA` (NVIDIA); passing `-Gpu` IS the consent. For CUDA the setup
   provisions the runtime on its own, in order (S-GPU #200; `-VerifyOnly`
   only reports):
-  (1) the pip CUDA runtime matching the pinned wheel (`nvidia-cublas` +
-  `nvidia-cudnn-cu13`, no login/admin) with the nvidia DLL dirs persisted
+  (1) the pip CUDA runtime matching the pinned wheel (only the 1.32 / CUDA 13
+  wheels: `nvidia-cublas` + `nvidia-cudnn-cu13`, no login/admin) with the nvidia DLL dirs persisted
   to the user PATH, then (2) the CUDA toolkit via
   `winget install -e --id Nvidia.CUDA` (a missing winget is reported with
   the fix), then (3) the manual CUDA 13 + cuDNN 9 + MSVC links. The gate is
