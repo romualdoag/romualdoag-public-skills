@@ -388,6 +388,23 @@ def t_verify_fn_real(fail):
         if "ACCEPT-crlf" not in proc.stdout:
             fail("real verify_pin refuses the intact archive when the pin "
                  "carries CRLF (Windows python): %s" % proc.stderr[-500:])
+        # backslash regression (caught in CI): GNU sha256sum escapes the
+        # digest line when the path holds backslashes (D:\... on Git Bash),
+        # so a file under such a dir must still verify.
+        bsdir = os.path.join(tmp, "back\\slash")
+        os.makedirs(bsdir, exist_ok=True)
+        bspath = os.path.join(bsdir, "good.zip")
+        shutil.copyfile(small["good"][0], bspath)
+        bs = ("set -u\nTOOLS_JSON=%s\n%s\n"
+              "verify_pin \"%s\" good.zip && echo ACCEPT-bs\n"
+              % (man_path, block, bspath))
+        proc = subprocess.run(["bash", "-c", bs], capture_output=True,
+                              text=True, timeout=120,
+                              env={"PATH": os.environ.get("PATH", ""),
+                                   "HOME": tmp})
+        if "ACCEPT-bs" not in proc.stdout:
+            fail("real verify_pin refuses the intact archive under a "
+                 "backslash path (Git Bash D:\\...): %s" % proc.stderr[-500:])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

@@ -46,8 +46,11 @@ TOOLS_JSON="plugins/media-organize/skills/media-organize/scripts/tools.json"
 # --- integrity helpers (BEGIN: tests/test_win_setup_integrity.py runs this
 # block verbatim under bash - keep every function self-contained) ---
 sha256_of() { # portable hash: coreutils on Linux/Git Bash, shasum on macOS
-  if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk '{print $1}';
-  else shasum -a 256 "$1" | awk '{print $1}'; fi
+  # Hash stdin, never the path: GNU sha256sum backslash-escapes the digest
+  # line when the filename holds backslashes (D:\... paths on Git Bash),
+  # which failed every comparison (caught in CI).
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1" | awk '{print $1}';
+  else shasum -a 256 <"$1" | awk '{print $1}'; fi
 }
 pin_for() { # <leaf> -> "sha256 size" from tools.json; fails when unpinned
   python3 -c 'import json,sys; m=json.load(open(sys.argv[1]));
