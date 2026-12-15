@@ -86,8 +86,31 @@ def _has_dri():
     return os.path.isdir("/dev/dri")
 
 
+# In-process detection cache (#196): `available()` spawns `ffmpeg -hwaccels`
+# + `ffmpeg -encoders`, and apply.py resolves the backend once per item, so an
+# N-item run paid 2N spawns for an answer that cannot change mid-process (the
+# plan already records per-backend detection; it only changes with the binary).
+# Key is (ffmpeg, profile): entries never cross binaries, and a replaced
+# binary mid-process needs clear_cache(). resolve()/describe() reuse it, so
+# they spawn nothing on a cache hit.
+_AVAIL_CACHE = {}
+
+
+def clear_cache():
+    """Drop all cached detection results (tests, or a replaced ffmpeg binary)."""
+    _AVAIL_CACHE.clear()
+
+
 def available(ffmpeg, profile="compat"):
-    """{backend: bool} for the profile in use (`compat` or `hevc`)."""
+    """{backend: bool} for the profile in use (`compat` or `hevc`).
+
+    Cached per (ffmpeg, profile): repeat calls return a copy without
+    spawning ffmpeg again.
+    """
+    key = (ffmpeg, profile)
+    hit = _AVAIL_CACHE.get(key)
+    if hit is not None:
+        return dict(hit)
     methods, encs = hwaccels(ffmpeg), encoders(ffmpeg)
     dri = _has_dri()
     win = sys.platform == "win32"
@@ -103,6 +126,7 @@ def available(ffmpeg, profile="compat"):
             # Linux: /dev/dri via amdgpu).
             ok = win or dri
         out[b] = ok
+    _AVAIL_CACHE[key] = dict(out)
     return out
 
 

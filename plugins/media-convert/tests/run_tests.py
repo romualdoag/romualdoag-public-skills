@@ -2649,6 +2649,7 @@ def hwaccel_tests():
                " V....D hevc_nvenc               NVIDIA NVENC hevc encoder\n")
 
     real_run, real_dri = hw._run, hw._has_dri
+    hw.clear_cache()  # #196: mocked detection must never read a stale entry
     hw._run = lambda cmd: _FakeProc(accels_txt if cmd[-1] == "-hwaccels" else enc_txt)
     hw._has_dri = lambda: False
     try:
@@ -2680,6 +2681,45 @@ def hwaccel_tests():
         check(hw.device_args("nvenc") == [] and hw.device_args("bogus") == [], "hwaccel device args: only vaapi needs setup")
     finally:
         hw._run, hw._has_dri = real_run, real_dri
+        hw.clear_cache()  # #196: mocked entries must never leak into later checks
+
+    # ---------- #196: detection cache keyed (ffmpeg, profile) ----------
+    # apply.py resolves the backend once per item (was 2 ffmpeg spawns each);
+    # repeats must spawn nothing, profiles/binaries must never share entries.
+    hw.clear_cache()
+    spawns = [0]
+
+    def _counting_run(cmd):
+        spawns[0] += 1
+        return _FakeProc(accels_txt if cmd[-1] == "-hwaccels" else enc_txt)
+
+    hw._run, hw._has_dri = _counting_run, lambda: False
+    try:
+        for _ in range(5):
+            hw.resolve("auto", "ffmpeg", "compat")
+        check(spawns[0] == 2, "hwaccel cache: 5 compat resolves cost 2 spawns, not 10: %d" % spawns[0])
+        check(hw.resolve("auto", "ffmpeg", "compat") == "nvenc", "hwaccel cache: cached resolve agrees: %r"
+              % hw.resolve("auto", "ffmpeg", "compat"))
+        check(spawns[0] == 2, "hwaccel cache: cached resolve spawns nothing: %d" % spawns[0])
+        check(hw.resolve("auto", "ffmpeg", "hevc") == "nvenc", "hwaccel cache: hevc resolves through its own entry")
+        check(spawns[0] == 4, "hwaccel cache: new profile detects once (2 spawns): %d" % spawns[0])
+        hw.resolve("auto", "ffmpeg", "hevc")
+        check(spawns[0] == 4, "hwaccel cache: hevc repeat spawns nothing: %d" % spawns[0])
+        hw.resolve("auto", "other-ffmpeg", "compat")
+        check(spawns[0] == 6, "hwaccel cache: another binary never shares entries: %d" % spawns[0])
+        hw.resolve("off", "ffmpeg", "compat")
+        check(spawns[0] == 6, "hwaccel cache: off short-circuits before detection: %d" % spawns[0])
+        av_cached = hw.available("ffmpeg", "compat")
+        av_cached["nvenc"] = "MUT"
+        check(hw.available("ffmpeg", "compat").get("nvenc") is True,
+              "hwaccel cache: callers get copies, the entry is not mutable from outside")
+        hw.clear_cache()
+        check(hw._AVAIL_CACHE == {}, "hwaccel cache: clear_cache() empties the cache")
+        hw.resolve("auto", "ffmpeg", "compat")
+        check(spawns[0] == 8, "hwaccel cache: after clear_cache detection runs again: %d" % spawns[0])
+    finally:
+        hw._run, hw._has_dri = real_run, real_dri
+        hw.clear_cache()
 
     # ---------- pure: build_cmd / encoder_for / hw_backend_for ----------
     probe = {"streams": [{"codec_type": "video", "codec_name": "mpeg4", "profile": "Simple Profile",
