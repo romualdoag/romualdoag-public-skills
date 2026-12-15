@@ -337,6 +337,14 @@ def _bash_block():
     return block.split("\n", 1)[1] if "\n" in block else ""
 
 
+def _sh(path):
+    # Bash (Git Bash on Windows) eats backslashes in unquoted text and the
+    # [ builtin mishandles some C:\... forms: give it forward slashes, which
+    # every Windows API accepts. No-op elsewhere (a literal backslash dir on
+    # Linux must stay verbatim for the backslash regression test).
+    return path.replace("\\", "/") if os.name == "nt" else path
+
+
 def t_verify_fn_real(fail):
     """Run the REAL verify_pin/pin_for/sha256_of from windows.sh (verbatim
     block) against fixtures: truncated zip + wrong hash refused."""
@@ -369,8 +377,8 @@ def t_verify_fn_real(fail):
                   "verify_pin \"%s\" good.zip && echo ACCEPT-good\n"
                   "verify_pin \"%s\" good.zip && echo ACCEPT-trunc\n"
                   "verify_pin \"%s\" good.zip && echo ACCEPT-wrong\n"
-                  % (man_path, block, small["good"][0], small["trunc"][0],
-                     small["wrong"][0]))
+                  % (_sh(man_path), block, _sh(small["good"][0]),
+                     _sh(small["trunc"][0]), _sh(small["wrong"][0])))
         proc = subprocess.run(["bash", "-c", script], capture_output=True,
                               text=True, timeout=120,
                               env={"PATH": os.environ.get("PATH", ""),
@@ -389,7 +397,7 @@ def t_verify_fn_real(fail):
                 "pin_for() { printf '%%s %%s\\r' '%s' '%d'; }\n"
                 "verify_pin \"%s\" good.zip && echo ACCEPT-crlf\n"
                 % (block, hashlib.sha256(small["good"][1]).hexdigest(),
-                   len(small["good"][1]), small["good"][0]))
+                   len(small["good"][1]), _sh(small["good"][0])))
         proc = subprocess.run(["bash", "-c", crlf], capture_output=True,
                               text=True, timeout=120,
                               env={"PATH": os.environ.get("PATH", ""),
@@ -406,7 +414,7 @@ def t_verify_fn_real(fail):
         shutil.copyfile(small["good"][0], bspath)
         bs = ("set -u\nTOOLS_JSON=\"%s\"\n%s\n"
               "verify_pin \"%s\" good.zip && echo ACCEPT-bs\n"
-              % (man_path, block, bspath))
+              % (_sh(man_path), block, _sh(bspath)))
         proc = subprocess.run(["bash", "-c", bs], capture_output=True,
                               text=True, timeout=120,
                               env={"PATH": os.environ.get("PATH", ""),
