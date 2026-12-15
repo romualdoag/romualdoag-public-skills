@@ -670,6 +670,7 @@ def gpu_provider_tests(work):
                   b.gpu_used == "cpu" and b.info.get("gpu_used") == "cpu"
                   and b.info.get("execution_providers") == ["CPUExecutionProvider"]
                   and b.gpu_warning and "session level" in b.gpu_warning, str(b.info))
+            seen.clear()  # the fallback backend above built 2 sessions; wiring check needs exactly 2
             b = cl.RealBackend(work, gpu_provider="cuda")
             check("gpu: RealBackend passes [CUDA, CPU] to both sessions",
                   seen == [["CUDAExecutionProvider", "CPUExecutionProvider"]] * 2, str(seen))
