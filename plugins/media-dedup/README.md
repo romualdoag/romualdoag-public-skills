@@ -63,6 +63,12 @@ python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/F
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --apply
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --apply --merge-metadata
 python3 -I skills/media-dedup/scripts/undo.py  ~/plano/journal.jsonl
+# Re-downloads com selo de rede social (TikTok/Kwai/Reels): detecta, classifica e quarentena
+python3 -I skills/media-dedup/scripts/social_scan.py ~/Importadas --out ~/plano-social
+python3 -I skills/media-dedup/scripts/review_ui.py ~/plano-social/social_review.csv --out labels.csv  # aprovar/rejeitar
+python3 -I skills/media-dedup/scripts/social_apply.py ~/plano-social/social_plan.json --only labels.csv  # simulação
+python3 -I skills/media-dedup/scripts/social_apply.py ~/plano-social/social_plan.json --only labels.csv --apply
+python3 -I skills/media-dedup/scripts/social_undo.py  ~/plano-social/journal.jsonl
 ```
 
 ## Testes
@@ -71,7 +77,9 @@ python3 -I skills/media-dedup/scripts/undo.py  ~/plano/journal.jsonl
 python3 -I plugins/media-dedup/tests/run_tests.py
 ```
 Biblioteca sintética (ffmpeg + exiftool) com casos exact/same/related/different, escolha do
-keeper e ciclo apply/undo; melhorias registradas em [DEVLOG.md](DEVLOG.md). Nenhuma mídia
+keeper e ciclo apply/undo, mais os fixtures do social-stamp (selo fixo, selo que muda de
+canto, cartão final, vídeo limpo, marca de editor, original de câmera) com ciclo
+scan -> review -> apply -> undo; melhorias registradas em [DEVLOG.md](DEVLOG.md). Nenhuma mídia
 pessoal é usada ou versionada.
 
 Duração esperada: a suite completa (`run_tests.py`, end-to-end com biblioteca sintética)

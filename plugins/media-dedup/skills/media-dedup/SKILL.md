@@ -110,6 +110,44 @@ folder names (`--source Takeout=/path/to/takeout` renames one, repeatable).
 Groups inside a single source are skipped (counted). `--out` inside a scanned
 root is refused. Nothing moves in this step: review first, `apply.py` later.
 
+### 2c. Social-stamp (re-downloads with a burned-in network watermark)
+
+Takeout/import folders are full of re-downloads from TikTok, Kwai, Reels and
+the like (logo + `@user` burned in). They are low-value recompressed copies,
+but only the user decides they go - the skill only proves *provenance*
+(rule 4: never invent). Detection is layered and lives in
+[references/social_stamps.json](references/social_stamps.json) (textual and
+geometric stamp descriptions only, never logo images):
+```bash
+python3 -I scripts/social_scan.py ROOT [ROOT ...] --out SOCIAL_PLAN [--min-age N] \
+    [--quarantine DIR] [--reference DIR ...] [--no-pixel] [--ocr auto|on|off]
+```
+The scan is read-only and writes `social_plan.json` (per-file size/mtime/SHA-256
+manifest, so apply refuses stale plans), `social_review.csv`
+(`path,label,group,tier,action,reason,evidence` - the media-dedup review_ui
+profile reads it directly) and `summary.txt` (counts only, no file names).
+Tiers: `confirmed` (pixel evidence: a stamp persisting across frames with a
+named platform, a stamp that moves corners, or a platform outro card) goes to
+quarantine; `likely` (downloader filename/metadata only, or a mark of unknown
+origin - editor watermarks look the same) only ever lists for review.
+`--no-pixel` disables the frame analysis (then nothing can be `confirmed`);
+`--ocr` uses tesseract when installed to read the burned handle (recommended,
+never required - the doctor reports it). Videos with a same-stem still image
+(possible Live partner) are left alone, whole.
+Review with the user (`py -I scripts/review_ui.py SOCIAL_PLAN/social_review.csv
+--out labels.csv`: approve/reject, same labels.csv protocol as #204), then:
+```bash
+python3 -I scripts/social_apply.py SOCIAL_PLAN/social_plan.json [--only labels.csv] \
+    [--quarantine DIR] [--reference DIR ...] [--journal FILE] [--dry-run]   # dry run (default)
+python3 -I scripts/social_apply.py SOCIAL_PLAN/social_plan.json --only labels.csv --apply
+python3 -I scripts/social_undo.py SOCIAL_PLAN/journal.jsonl [--dry-run]
+```
+Without `--only` only `confirmed` rows move; with a labels.csv every
+approve-row moves (the user decided). Files go to `<root>/_social_stamp/`
+(or `--quarantine DIR`) with their sidecars, SHA-256 verified, journaled,
+never overwriting; stale files are refused whole and re-running is idempotent.
+Sibling scans (dedup, organize, sensitive, convert) skip `_social_stamp/`.
+
 ### 3. Review report.html with the user
 Open `PLAN_DIR/report.html` (or show `summary.txt` + `report.csv`). Explain the three levels:
 - **exact** - identical bytes (a plain copy).

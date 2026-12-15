@@ -1,0 +1,428 @@
+#!/usr/bin/env python3
+"""media-dedup SOCIAL-STAMP (issue #263): detect platform watermarks on videos.
+
+SYNTHETIC media only, generated with ffmpeg (+ exiftool for tags) in a temp
+dir; nothing outside the temp dir is touched. HOME/XDG point at the temp dir
+so no real cache is written (P7).
+
+Covers, end to end on fixtures:
+  fixed corner stamp + downloader filename  -> confirmed (platform named)
+  stamp that moves corners mid-video         -> confirmed (movement signature)
+  dark end-card + centered block             -> confirmed (outro signature)
+  clean video, downloader filename only      -> likely (filename never confirms)
+  editor-style persistent mark, neutral file -> likely, never confirmed
+  camera-tagged neutral file                 -> not listed at all
+plus scan -> review.csv -> labels.csv -> apply -> quarantine -> undo, stale
+plan refusal, and idempotent re-apply.
+
+Usage: python3 -I plugins/media-dedup/tests/test_social_stamp.py
+"""
+import csv
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.normpath(os.path.join(HERE, os.pardir, "skills", "media-dedup", "scripts"))
+REFS = os.path.normpath(os.path.join(HERE, os.pardir, "skills", "media-dedup", "references"))
+FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
+
+# The real $HOME before setUpClass points HOME at the temp dir (P7: nothing
+# may be written to the real home/cache). Only exiftool/scan subprocesses get
+# it back: on machines where exiftool is a $HOME-resolving wrapper they need
+# the real HOME to run at all; neither reads nor writes anything under it
+# (the scan writes only to --out, exiftool only reads the fixtures).
+REAL_HOME = os.environ.get("HOME", os.path.expanduser("~"))
+
+
+def test_env():
+    env = dict(os.environ)
+    env["HOME"] = REAL_HOME
+    return env
+
+sys.path.insert(0, SCRIPTS)
+import social_stamp as stamp  # noqa: E402
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def ff(*args):
+    r = run(list(FF) + list(args))
+    assert r.returncode == 0, "ffmpeg failed: %s\n%s" % (args, r.stderr[-2000:])
+    return r
+
+
+def have_tools():
+    return shutil.which("ffmpeg") and shutil.which("ffprobe")
+
+
+def blank_ppm(path, w, h, box=None):
+    """Transparent-ish overlay stand-in: black PPM, optional white box with
+    black inner border (bright pixels with dark neighbours, like burned text
+    with a shadow). box = (x, y, w, h) in pixels."""
+    px = bytearray([0, 0, 0] * w * h)
+    if box:
+        bx, by, bw, bh = box
+        for y in range(by, min(by + bh, h)):
+            for x in range(bx, min(bx + bw, w)):
+                edge = x < bx + 2 or y < by + 2 or x >= bx + bw - 2 or y >= by + bh - 2
+                v = 0 if edge else 255
+                i = (y * w + x) * 3
+                px[i] = px[i + 1] = px[i + 2] = v
+    with open(path, "wb") as fh:
+        fh.write(("P6\n%d %d\n255\n" % (w, h)).encode("ascii"))
+        fh.write(bytes(px))
+
+
+def plasma_base(path, size="360x640", dur=4, seed="7"):
+    ff("-f", "lavfi", "-i",
+       "nullsrc=size=%s,format=rgb24,geq=r='128+127*sin(X/%s+Y/61)':"
+       "g='128+127*sin(X/23-Y/29)':b='128+127*sin((X+Y)/41)'" % (size, seed),
+       "-t", str(dur), "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "5", path)
+
+
+def burn(path_out, src, overlays):
+    """overlays: [(ppm, x, y, t_from, t_to)] via chained overlay filters."""
+    cmd = ["-i", src]
+    for ppm, _, _, _, _ in overlays:
+        cmd += ["-i", ppm]
+    vf = "[0:v]format=yuv420p[bg]"
+    for i, (_, x, y, ta, tb) in enumerate(overlays):
+        vf += (";[bg][%d:v]overlay=x=%d:y=%d:enable='between(t,%g,%g)'[bg]"
+               % (i + 1, x, y, ta, tb))
+    cmd += ["-filter_complex", vf, "-map", "[bg]", "-t",
+            run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                 "-of", "csv=p=0", src],
+                ).stdout.strip() or "4",
+            "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "5", path_out]
+    ff(*cmd)
+
+
+class CatalogTest(unittest.TestCase):
+    def test_catalog_loads_and_has_no_logo_images(self):
+        path = os.path.join(REFS, "social_stamps.json")
+        cat = stamp.load_catalog(path)
+        self.assertGreaterEqual(cat["version"], 1)
+        self.assertGreaterEqual(len(cat["stamps"]), 10)
+        names = {s["platform"] for s in cat["stamps"]}
+        for want in ("tiktok", "instagram_reels", "youtube_shorts", "capcut"):
+            self.assertIn(want, names)
+        # text/geometric descriptions only: no image blobs or logo binaries
+        raw = open(path, "rb").read()
+        self.assertNotIn(b"\x89PNG", raw)
+        self.assertNotIn(b"data:image", raw)
+        for s in cat["stamps"]:
+            self.assertNotIn("logo_png", s)
+            self.assertNotIn("template_png", s)
+
+
+class SignalsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cat = stamp.load_catalog(os.path.join(REFS, "social_stamps.json"))
+
+    def test_filename_hints_name_platforms(self):
+        hits = stamp.filename_signals("snaptik_TikTok-Download.mp4", self.cat)
+        self.assertTrue(any(p == "tiktok" for p, _ in hits))
+        hits = stamp.filename_signals("IMG_20240101_120000.mp4", self.cat)
+        self.assertEqual(hits, [])
+
+    def test_metadata_only_is_likely(self):
+        tier, plat, why, ev = stamp.decide({
+            "pixel_hits": [], "corners": [], "end_card": False,
+            "filename": [("tiktok", "snaptik")],
+            "encoder": ["Lavf"], "app_res": True, "no_camera": True,
+            "ocr_platform": None})
+        self.assertEqual(tier, "likely")
+
+    def test_editor_mark_never_confirmed(self):
+        tier, plat, why, ev = stamp.decide({
+            "pixel_hits": [0.5, 2.5], "corners": ["bottom-right", "bottom-right"],
+            "end_card": False, "filename": [], "encoder": [], "app_res": False,
+            "no_camera": True, "ocr_platform": None})
+        self.assertEqual(tier, "likely")
+        self.assertIn("editor", (why + " " + " ".join(ev)).lower())
+
+    def test_moving_stamp_confirms(self):
+        tier, plat, why, ev = stamp.decide({
+            "pixel_hits": [0.5, 2.5], "corners": ["top-left", "bottom-right"],
+            "end_card": False, "filename": [], "encoder": [], "app_res": True,
+            "no_camera": True, "ocr_platform": None})
+        self.assertEqual(tier, "confirmed")
+
+    def test_persistent_stamp_with_platform_confirms(self):
+        tier, plat, why, ev = stamp.decide({
+            "pixel_hits": [0.5, 2.5], "corners": ["top-left", "top-left"],
+            "end_card": False, "filename": [("tiktok", "snaptik")],
+            "encoder": [], "app_res": True, "no_camera": True,
+            "ocr_platform": None})
+        self.assertEqual(tier, "confirmed")
+        self.assertEqual(plat, "tiktok")
+
+
+class SkipTest(unittest.TestCase):
+    def test_sibling_scans_skip_social_quarantine(self):
+        plugins = os.path.normpath(os.path.join(HERE, os.pardir, os.pardir))
+        for skill in ("media-dedup", "media-organize", "media-sensitive",
+                      "media-convert"):
+            path = os.path.join(plugins, skill, "skills", skill, "scripts", "scan.py")
+            with open(path, encoding="utf-8") as fh:
+                src = fh.read()
+            self.assertIn("_social_stamp", src,
+                          "%s scan.py must skip the social-stamp quarantine" % skill)
+
+
+def _can_symlink():
+    """Whether this machine lets us create symlinks (Windows needs dev mode)."""
+    try:
+        with tempfile.TemporaryDirectory(prefix="symlink-probe-") as d:
+            src = os.path.join(d, "s")
+            with open(src, "w") as fh:
+                fh.write("x")
+            os.symlink(src, os.path.join(d, "l"))
+        return True
+    except OSError:
+        return False
+
+
+HAVE_SYMLINK = _can_symlink()
+
+
+class WalkGuardsTest(unittest.TestCase):
+    @unittest.skipUnless(HAVE_SYMLINK, "needs symlink privilege")
+    def test_walk_guards(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "social_scan", os.path.join(SCRIPTS, "social_scan.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        tmp = tempfile.mkdtemp(prefix="social-walk-")
+
+        def blob(path, size=8192):
+            with open(path, "w") as fh:
+                fh.write("x" * size)
+
+        try:
+            lib = os.path.join(tmp, "lib")
+            os.makedirs(os.path.join(lib, "_social_stamp"))
+            blob(os.path.join(lib, "plain.mp4"))
+            blob(os.path.join(lib, "_social_stamp", "old.mp4"))  # default dir: silent skip
+            os.makedirs(os.path.join(lib, "custom_q"))
+            blob(os.path.join(lib, "custom_q", "old2.mp4"))  # custom dir: recorded once
+            os.makedirs(os.path.join(lib, "Lib.photoslibrary"))
+            blob(os.path.join(lib, "Lib.photoslibrary", "a.mp4"))
+            os.makedirs(os.path.join(tmp, "real"))
+            blob(os.path.join(tmp, "real", "v.mp4"))
+            os.symlink(os.path.join(tmp, "real"), os.path.join(lib, "linked"))
+            os.makedirs(os.path.join(tmp, "ref"))
+            blob(os.path.join(tmp, "ref", "r.mp4"))
+            got = list(mod.walk_videos([lib], os.path.join(lib, "custom_q"), 0,
+                                       [os.path.join(tmp, "ref")]))
+            by_base = {}
+            for p, r in got:
+                by_base.setdefault(os.path.basename(p), []).append(r)
+            self.assertEqual(by_base.get("plain.mp4"), [None])
+            self.assertNotIn("old.mp4", by_base)  # default quarantine: silent skip
+            self.assertTrue(any("inside --quarantine" in (r or "")
+                                for r in by_base.get("custom_q", [])))
+            self.assertNotIn("old2.mp4", by_base)  # pruned with its dir
+            self.assertTrue(any("Photos library" in (r or "")
+                                for r in by_base.get("Lib.photoslibrary", [])))
+            self.assertNotIn("a.mp4", by_base)
+            self.assertTrue(any("symlink" in (r or "").lower()
+                                for r in by_base.get("linked", [])))
+            self.assertNotIn("v.mp4", by_base)  # behind the pruned symlink
+            got2 = list(mod.walk_videos([os.path.join(tmp, "ref")], None, 0,
+                                        [os.path.join(tmp, "ref")]))
+            self.assertTrue(got2, "reference walk must report, not vanish")
+            self.assertTrue(all(r is not None for _, r in got2),
+                            "reference files are reported, never listed: %r" % got2)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class ApplyGuardsTest(unittest.TestCase):
+    def test_vanished_sidecar_refuses_whole(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "social_apply", os.path.join(SCRIPTS, "social_apply.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        tmp = tempfile.mkdtemp(prefix="social-apply-")
+        try:
+            src = os.path.join(tmp, "clip.mp4")
+            with open(src, "wb") as fh:
+                fh.write(b"0" * 65536)
+            xmp = src + ".xmp"
+            with open(xmp, "w") as fh:
+                fh.write("<xmp/>")
+            st = os.stat(src)
+            import hashlib as _hl
+            plan = {"version": 1, "roots": [tmp], "files": [{
+                "path": src, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                "sha256": _hl.sha256(b"0" * 65536).hexdigest(),
+                "tier": "confirmed", "platform": "tiktok", "action": "quarantine",
+                "reason": "r", "evidence": "e", "sidecars": [xmp]}]}
+            plan_path = os.path.join(tmp, "social_plan.json")
+            with open(plan_path, "w", encoding="utf-8") as fh:
+                json.dump(plan, fh)
+            os.unlink(xmp)  # sidecar vanishes after the scan
+            rc = mod.main([plan_path, "--quarantine", os.path.join(tmp, "q"),
+                           "--journal", os.path.join(tmp, "journal.jsonl"), "--apply"])
+            self.assertEqual(rc, 3)
+            self.assertTrue(os.path.isfile(src))  # nothing of the unit moved
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipUnless(have_tools(), "ffmpeg/ffprobe missing")
+class EndToEndTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="social-stamp-")
+        os.environ["HOME"] = cls.tmp
+        os.environ["XDG_CACHE_HOME"] = os.path.join(cls.tmp, "cache")
+        cls.lib = os.path.join(cls.tmp, "lib")
+        os.makedirs(cls.lib)
+        W, H = 360, 640
+        base = os.path.join(cls.tmp, "base.mp4")
+        plasma_base(base, size="%dx%d" % (W, H), dur=5)
+        # fixed stamp top-left, downloader filename
+        ov = os.path.join(cls.tmp, "ov.ppm")
+        blank_ppm(ov, 120, 30, box=(0, 0, 120, 30))
+        burn(os.path.join(cls.lib, "snaptik_funny.mp4"), base, [(ov, 12, 12, 0, 5)])
+        # moving stamp: top-left first half, bottom-right second half
+        burn(os.path.join(cls.lib, "clip_moving.mp4"), base,
+             [(ov, 12, 12, 0, 2.5), (ov, 228, 598, 2.5, 5)])
+        # dark end-card with centered block, capcut-ish filename
+        black = os.path.join(cls.tmp, "black.mp4")
+        ff("-f", "lavfi", "-i", "color=black:size=%dx%d:duration=2:rate=25" % (W, H),
+           "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "5", black)
+        blk_ov = os.path.join(cls.tmp, "blk.ppm")
+        blank_ppm(blk_ov, 140, 40, box=(0, 0, 140, 40))
+        first = os.path.join(cls.tmp, "first.mp4")
+        ff("-i", base, "-t", "3", "-pix_fmt", "yuv420p",
+           "-c:v", "mpeg4", "-q:v", "5", first)
+        end = os.path.join(cls.tmp, "end.mp4")
+        burn(end, black, [(blk_ov, 110, 300, 0, 2)])
+        ff("-i", first, "-i", end, "-filter_complex", "[0:v][1:v]concat=n=2:v=1:a=0",
+           "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "5",
+           os.path.join(cls.lib, "capcut_template_export.mp4"))
+        # clean video, downloader filename only (metadata-level signal)
+        ff("-i", base, "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "5",
+           os.path.join(cls.lib, "ssstik_clean.mp4"))
+        # editor-style mark, neutral file with camera tags (pixel only)
+        ed = os.path.join(cls.lib, "my_edit_final.mp4")
+        small = os.path.join(cls.tmp, "small.ppm")
+        blank_ppm(small, 90, 18, box=(0, 0, 90, 18))
+        burn(ed, base, [(small, 258, 612, 0, 5)])
+        if shutil.which("exiftool"):
+            r = run(["exiftool", "-overwrite_original", "-q", "-q",
+                     "-Make=TestCamera", "-Model=TestCam 1", ed], env=test_env())
+            assert r.returncode == 0, "exiftool fixture write failed: %s" % r.stderr[-500:]
+        # camera original: camera tags, neutral name, no downloader encoder tag
+        cam = os.path.join(cls.lib, "MVI_1234.mp4")
+        ff("-f", "lavfi", "-i", "color=gray:size=640x480:duration=3:rate=25",
+           "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "5",
+           "-fflags", "+bitexact", "-flags", "+bitexact", cam)
+        if shutil.which("exiftool"):
+            r = run(["exiftool", "-overwrite_original", "-q", "-q",
+                     "-Make=TestCamera", "-Model=TestCam 1", cam], env=test_env())
+            assert r.returncode == 0, "exiftool fixture write failed: %s" % r.stderr[-500:]
+        cls.out = os.path.join(cls.tmp, "plan")
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_scan.py"),
+                 cls.lib, "--out", cls.out, "--min-age", "0"], env=test_env())
+        assert r.returncode == 0, "social_scan failed:\n%s\n%s" % (r.stdout, r.stderr[-3000:])
+        with open(os.path.join(cls.out, "social_review.csv"), newline="",
+                  encoding="utf-8") as fh:
+            rows = list(csv.DictReader(fh))
+        cls.rows = {os.path.basename(r["path"]): r for r in rows}
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_tiers(self):
+        self.assertEqual(self.rows["snaptik_funny.mp4"]["tier"], "confirmed")
+        self.assertEqual(self.rows["snaptik_funny.mp4"]["group"], "tiktok")
+        self.assertEqual(self.rows["clip_moving.mp4"]["tier"], "confirmed")
+        self.assertEqual(self.rows["capcut_template_export.mp4"]["tier"], "confirmed")
+        self.assertEqual(self.rows["ssstik_clean.mp4"]["tier"], "likely")
+        self.assertEqual(self.rows["my_edit_final.mp4"]["tier"], "likely")
+        self.assertNotIn("MVI_1234.mp4", self.rows)
+
+    def test_review_protocol_columns(self):
+        with open(os.path.join(self.out, "social_review.csv"), newline="",
+                  encoding="utf-8") as fh:
+            header = next(csv.reader(fh))
+        self.assertEqual(header[:2], ["path", "label"])
+        for col in ("group", "tier", "action", "reason", "evidence"):
+            self.assertIn(col, header)
+        sys.path.insert(0, os.path.normpath(os.path.join(HERE, os.pardir, os.pardir, "shared")))
+        import review_ui
+        self.assertEqual(review_ui.detect_profile(header), "dedup")
+
+    def test_apply_quarantine_and_undo(self):
+        plan = os.path.join(self.out, "social_plan.json")
+        labels = os.path.join(self.out, "labels.csv")
+        with open(os.path.join(self.out, "social_review.csv"), newline="",
+                  encoding="utf-8") as fh:
+            header = next(csv.reader(fh))
+            review = [dict(zip(header, r)) for r in csv.reader(fh)]
+        with open(labels, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(header)
+            for r in review:
+                if r["tier"] == "confirmed":
+                    r["label"] = "approve"
+                else:
+                    r["label"] = "reject"
+                w.writerow([r.get(c, "") for c in header])
+        q = os.path.join(self.tmp, "q")
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_apply.py"),
+                 plan, "--only", labels, "--quarantine", q, "--apply"])
+        self.assertEqual(r.returncode, 0, "apply failed:\n%s\n%s" % (r.stdout, r.stderr[-2000:]))
+        self.assertFalse(os.path.exists(os.path.join(self.lib, "snaptik_funny.mp4")))
+        self.assertTrue(os.path.isfile(os.path.join(q, "snaptik_funny.mp4")))
+        self.assertTrue(os.path.exists(os.path.join(self.lib, "ssstik_clean.mp4")))
+        # idempotent re-run
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_apply.py"),
+                 plan, "--only", labels, "--quarantine", q, "--apply"])
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # undo restores
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_undo.py"),
+                 os.path.join(self.out, "journal.jsonl")])
+        self.assertEqual(r.returncode, 0, "undo failed:\n%s\n%s" % (r.stdout, r.stderr[-2000:]))
+        self.assertTrue(os.path.isfile(os.path.join(self.lib, "snaptik_funny.mp4")))
+
+    def test_stale_plan_refused(self):
+        plan = os.path.join(self.out, "social_plan.json")
+        labels = os.path.join(self.out, "labels2.csv")
+        with open(os.path.join(self.out, "social_review.csv"), newline="",
+                  encoding="utf-8") as fh:
+            header = next(csv.reader(fh))
+            review = [dict(zip(header, r)) for r in csv.reader(fh)]
+        with open(labels, "w", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            w.writerow(header)
+            for r in review:
+                r["label"] = "approve" if r["tier"] == "confirmed" else "reject"
+                w.writerow([r.get(c, "") for c in header])
+        victim = os.path.join(self.lib, "clip_moving.mp4")
+        with open(victim, "ab") as fh:
+            fh.write(b"\x00" * 64)
+        q = os.path.join(self.tmp, "q2")
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_apply.py"),
+                 plan, "--only", labels, "--quarantine", q, "--apply"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("stale", (r.stdout + r.stderr).lower())
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

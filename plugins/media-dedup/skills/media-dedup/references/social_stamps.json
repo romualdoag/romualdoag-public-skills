@@ -1,0 +1,120 @@
+{
+  "version": 1,
+  "note": "Textual/geometric descriptions of social-network burned-in stamps, for the SOCIAL-STAMP detector (issue #263). No logo images are stored here, ever. Every entry marked unverified must be confirmed against real samples (read-only audit) before it can confirm a quarantine on its own.",
+  "stamps": [
+    {
+      "platform": "tiktok",
+      "texts": ["TikTok", "@<user>"],
+      "glyph": "stylised musical note (cyan/magenta offset) left of the text",
+      "color": "white text with dark outline/shadow, semi-opaque",
+      "position": ["top-left", "bottom-right"],
+      "moves": true,
+      "move_note": "changes corner/position along the video (or floats); the change between frames is the most specific signal",
+      "size_hint": "~15-25% of width, ~4-7% of height",
+      "end_card": {"seconds": 2.5, "texts": ["TikTok", "@<user>"], "layout": "black background, animated centered logo + @ below"},
+      "aspect": "9:16",
+      "status": "verified-by-multiple-sources"
+    },
+    {
+      "platform": "douyin",
+      "texts": ["抖音", "抖音号:<id>", "抖音号：<id>"],
+      "glyph": "same musical note as TikTok",
+      "color": "white with shadow",
+      "position": ["top-left", "bottom-right"],
+      "moves": true,
+      "end_card": {"seconds": 2.5, "texts": ["抖音", "抖音号"]},
+      "aspect": "9:16",
+      "status": "unverified"
+    },
+    {
+      "platform": "kwai",
+      "texts": ["Kwai", "@<user>", "Kwai ID"],
+      "glyph": "Kwai logo (stylised camera, orange)",
+      "color": "orange/white",
+      "position": ["top-left", "top-right"],
+      "moves": "unknown",
+      "end_card": "unknown",
+      "aspect": "9:16",
+      "status": "unverified"
+    },
+    {
+      "platform": "kuaishou",
+      "texts": ["快手", "快手号"],
+      "note": "Chinese version of Kwai; same signals",
+      "status": "unverified"
+    },
+    {
+      "platform": "instagram_reels",
+      "texts": ["Instagram", "@<user>", "<audio attribution>"],
+      "glyph": "Instagram camera outline (white contour)",
+      "color": "semi-opaque white",
+      "position": ["bottom-left", "center-left"],
+      "moves": false,
+      "extra": "audio attribution (song name / 'original audio') burned into the video",
+      "end_card": "unknown",
+      "aspect": "9:16",
+      "status": "verified-official (help.instagram.com)"
+    },
+    {
+      "platform": "facebook_reels",
+      "texts": ["Facebook", "<user name>"],
+      "position": ["bottom-left"],
+      "status": "unverified"
+    },
+    {
+      "platform": "youtube_shorts",
+      "texts": ["YouTube", "Shorts", "@<channel>"],
+      "glyph": "Shorts logo (stylised red S)",
+      "position": ["bottom-left", "top-left"],
+      "trigger": "download via YouTube Studio",
+      "status": "verified-press (2022)"
+    },
+    {
+      "platform": "snapchat",
+      "texts": ["Snapchat", "<user>", "<lens/filter name>"],
+      "glyph": "Snapchat ghost (white)",
+      "position": ["top-left", "bottom-center"],
+      "status": "unverified (sources disagree)"
+    },
+    {
+      "platform": "likee",
+      "texts": ["Likee", "ID:<id>"],
+      "position": ["top-left", "top-right"],
+      "status": "unverified"
+    },
+    {
+      "platform": "capcut",
+      "texts": ["CapCut"],
+      "position": ["center"],
+      "moves": false,
+      "end_card": {"seconds": 2.0, "texts": ["CapCut"], "layout": "template outro, centered logo on black background"},
+      "note": "outro only; no stamp during the video",
+      "status": "verified-official (capcut.com/help)"
+    },
+    {
+      "platform": "kinemaster|inshot|vn|vivavideo|youcut",
+      "texts": ["KineMaster", "Made with KineMaster", "InShot", "VN", "VivaVideo", "YouCut"],
+      "position": ["top-right", "bottom-right"],
+      "class": "editor_watermark",
+      "note": "NOT a social network: may be the user's own video edited on the phone. Never 'confirmed' for quarantine; at most 'likely' + warning",
+      "status": "unverified"
+    }
+  ],
+  "filename_hints": {
+    "note": "third-party downloader re-download clues (the file may carry NO stamp). They only raise to review; alone they never confirm",
+    "patterns": [
+      "(?i)snaptik", "(?i)ssstik", "(?i)musicaldown", "(?i)tikmate", "(?i)tiktok",
+      "(?i)snapinsta", "(?i)igram", "(?i)fastdl", "(?i)instagram", "(?i)reels?",
+      "(?i)savefrom", "(?i)y2mate", "(?i)kwai", "(?i)likee", "(?i)capcut",
+      "^\\d{19}\\.mp4$",
+      "^[0-9a-f]{32}\\.mp4$",
+      "^v[0-9]{2}[0-9a-z]{20,}\\.mp4$"
+    ]
+  },
+  "metadata_hints": {
+    "note": "hypotheses to calibrate in the audit; no fixed threshold is set here",
+    "no_camera_tags": ["Make", "Model", "GPSLatitude", "com.apple.quicktime.make"],
+    "app_resolutions": ["540x960", "576x1024", "720x1280", "1080x1920"],
+    "encoder_substrings": ["Lavf", "ByteDance", "TikTok", "vid:", "aigc_info"]
+  }
+}
