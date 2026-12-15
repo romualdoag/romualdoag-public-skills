@@ -2268,9 +2268,11 @@ def o08_unit_tests():
     got = rows_fn(small, small_review)
     r["O08 review rows match the naive selection (order + membership)"] = (
         [g["main"] for g in got] == [g["main"] for g in ref])
-    fresh_small = {f"/lib/g/img_{i:05d}_0.jpg" for i in range(0, 300, 3)}
-    wref = [g for g in small if fresh_small & set(_scan.ml.unit_files(g))]
-    rref = [g for g in small if not (fresh_small & set(_scan.ml.unit_files(g)))]
+    fresh_small = {os.path.abspath(f"/lib/g/img_{i:05d}_0.jpg") for i in range(0, 300, 3)}
+    wref = [g for g in small
+            if fresh_small & {os.path.abspath(p) for p in _scan.ml.unit_files(g)}]
+    rref = [g for g in small
+            if not (fresh_small & {os.path.abspath(p) for p in _scan.ml.unit_files(g)})]
     wgot, rgot = part_fn(small, fresh_small)
     r["O08 waiting/ready split matches the naive filter"] = (
         [g["main"] for g in wgot] == [g["main"] for g in wref]
@@ -2303,7 +2305,7 @@ def o08_unit_tests():
         dt < 2.0 and len(rows) == expect
         and all(rows[i] is review[i] for i in range(len(review))))
     groups = [fake_group(i, n_members=2) for i in range(25000)]
-    fresh = {f"/lib/g/img_{i:05d}_{i % 2}.jpg" for i in range(20000)}
+    fresh = {os.path.abspath(f"/lib/g/img_{i:05d}_{i % 2}.jpg") for i in range(20000)}
     t0 = _time.perf_counter()
     waiting, ready = part_fn(groups, fresh)
     dt2 = _time.perf_counter() - t0
@@ -2311,8 +2313,10 @@ def o08_unit_tests():
           f"waiting={len(waiting)}")
     r[f"O08 20k young files waiting phase < 2 s ({dt2:.2f} s)"] = (
         dt2 < 2.0 and len(waiting) == 20000 and len(ready) == 5000
-        and all(fresh & set(_scan.ml.unit_files(g)) for g in waiting)
-        and not any(fresh & set(_scan.ml.unit_files(g)) for g in ready))
+        and all(fresh & {os.path.abspath(p) for p in _scan.ml.unit_files(g)}
+                for g in waiting)
+        and not any(fresh & {os.path.abspath(p) for p in _scan.ml.unit_files(g)}
+                    for g in ready))
     return r
 
 
