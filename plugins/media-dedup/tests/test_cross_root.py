@@ -110,6 +110,31 @@ class CrossRootRows(unittest.TestCase):
         self.assertEqual(sources, {"Takeout", "iCloud", "WhatsApp"})
         self.assertEqual(summary["wins"], {"iCloud": 1})
 
+    def test_explicit_source_labels_match_case_variants(self):
+        # #257: on a case-insensitive FS (Windows/macOS) `--source iCloud=PATH`
+        # may spell PATH with different case than the plan roots; the explicit
+        # label must still win over the basename fallback ('icloud').
+        # Fake roots avoid real symlinked prefixes (e.g. /lib -> /usr/lib),
+        # so realpath stays lexical and the test is hermetic on every OS.
+        roots = ["/xdup257/takeout", "/xdup257/icloud", "/xdup257/whatsapp"]
+        grp = {"tier": "exact", "keeper": "/xdup257/icloud/pic.jpg",
+               "members": [member("/xdup257/icloud/pic.jpg", roots[1],
+                                  keep=True, keeper=True),
+                           member("/xdup257/takeout/pic(1).jpg", roots[0],
+                                  why="duplicate-counter suffix"),
+                           member("/xdup257/whatsapp/pic.jpg", roots[2],
+                                  why="path sorts later")],
+               "metadata_hints": []}
+        plan = plan_of(roots, [grp])
+        labels = {r.upper(): n for r, n in
+                  zip(roots, ["Takeout", "iCloud", "WhatsApp"])}
+        rows, summary = xrep.cross_root_rows(plan, labels)
+        keepers = [r for r in rows if r["member_action"] == "KEEP"]
+        self.assertEqual(keepers[0]["keeper_source"], "iCloud")
+        sources = {r["member_source"] for r in rows}
+        self.assertEqual(sources, {"Takeout", "iCloud", "WhatsApp"})
+        self.assertEqual(summary["wins"], {"iCloud": 1})
+
     def test_reference_member_reported_as_reference(self):
         grp = {"tier": "same", "keeper": "/lib/icloud/big.jpg",
                "members": [member("/lib/icloud/big.jpg", "/lib/icloud",
