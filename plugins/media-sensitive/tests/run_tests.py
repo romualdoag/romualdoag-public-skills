@@ -3616,8 +3616,8 @@ def review_app_tests(work):
             with open(tail_path, newline="", encoding="utf-8") as fh:
                 tail_rows = list(csv.DictReader(fh))
             check("review_app: sec vote after repair lands clean (no glued row)",
-                  ok and len(tail_rows) == 2 and tail_rows[1]["path"] == sec_items[1]["path"]
-                  and "x" not in "".join(r["path"] for r in tail_rows),
+                  ok and len(tail_rows) == 2 and tail_rows[0]["path"] == sec_items[0]["path"]
+                  and tail_rows[1]["path"] == sec_items[1]["path"],
                   str([r["path"] for r in tail_rows]))
         finally:
             sec_server.shutdown()
