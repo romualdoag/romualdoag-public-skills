@@ -181,7 +181,10 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    appended to `labels.csv` (`path,label,max_detector,max_second_opinion,evidence,tier` -
    the format feeding the S04 calibration fixtures) immediately, and a re-run resumes from
    it. Pass `labels.csv` straight to `apply.py --only` (only `label == sensitive` rows
-   are selected). The `/media` endpoint serves only files listed in `review.csv`.
+   are selected). The `/media` endpoint serves only files listed in `review.csv`
+   and only answers requests whose Host is the loopback server itself
+   (`127.0.0.1:PORT`/`localhost:PORT`); every POST needs the per-run token the
+   served page carries, so a foreign page cannot forge votes or stop the server.
    The shared UI `scripts/review_ui.py --profile sensitive` serves the same
    review.csv and writes the same `labels.csv` header (the shared protocol,
    #204): labels from either tool resume in the other.

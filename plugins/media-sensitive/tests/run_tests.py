@@ -3690,11 +3690,12 @@ def review_app_tests(work):
               "both-mid": (1, 1), "weak-signals": (1, 1), "agree-high": (1, 1)},
           str(info))
 
-    server = ra.serve(state, 0)
+    server = ra.serve(state, 0, token="app-token")
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = "http://127.0.0.1:%d" % port
+    TOKEN = "app-token"
 
     def get(path):
         try:
@@ -3703,15 +3704,35 @@ def review_app_tests(work):
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read()
 
-    def post(path, obj):
+    def get_host(path, host):
+        req = urllib.request.Request(base + path, headers={"Host": host})
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
+
+    def post(path, obj, token=TOKEN, ctype="application/json"):
+        headers = {"Content-Type": ctype}
+        if token is not None:
+            headers["X-Review-Token"] = token
         req = urllib.request.Request(base + path, data=json.dumps(obj).encode("utf-8"),
-                                     headers={"Content-Type": "application/json"},
+                                     headers=headers,
                                      method="POST")
         try:
             with urllib.request.urlopen(req) as r:
                 return r.status, json.loads(r.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             return exc.code, exc.read().decode("utf-8")
+
+    def post_raw(path, body_bytes, headers):
+        req = urllib.request.Request(base + path, data=body_bytes,
+                                     headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
 
     try:
         check("review_app: binds localhost only",
@@ -3777,6 +3798,96 @@ def review_app_tests(work):
               code == 200 and empty.get("applied") == 0, str(empty))
         code, nogroup = post("/api/vote_group", {"group": "nope", "label": "sensitive"})
         check("review_app: unknown group is refused", code == 422, str((code, nogroup)))
+
+        # ---- REVIEW-UI-SEC (#229): Host/Origin + POST gates, truncated tail ---
+        sec_items = ra.load_review(review)
+        sec_labels = os.path.join(work, "sec_labels.csv")
+        sec_state = ra.ReviewState(sec_items, sec_labels, {})
+        sec_server = ra.serve(sec_state, 0, token="sec-app")
+        sec_port = sec_server.server_address[1]
+        sec_thread = threading.Thread(target=sec_server.serve_forever, daemon=True)
+        sec_thread.start()
+        sec_base = "http://127.0.0.1:%d" % sec_port
+        try:
+            evil = "evil.example:%d" % sec_port
+
+            def sec_get(path, host=None):
+                req = urllib.request.Request(sec_base + path)
+                if host is not None:
+                    req.add_header("Host", host)
+                try:
+                    with urllib.request.urlopen(req) as r:
+                        return r.status, r.read()
+                except urllib.error.HTTPError as exc:
+                    return exc.code, exc.read()
+
+            def sec_post(path, obj, token="sec-app", ctype="application/json"):
+                headers = {"Content-Type": ctype}
+                if token is not None:
+                    headers["X-Review-Token"] = token
+                req = urllib.request.Request(sec_base + path,
+                                             data=json.dumps(obj).encode("utf-8"),
+                                             headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req) as r:
+                        return r.status, json.loads(r.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    return exc.code, exc.read().decode("utf-8")
+            sec_idx = sec_state.remaining()[0]["index"]
+            code, _ = sec_get("/", host=evil)
+            check("review_app: sec rejects a rebinding Host on /", code == 403, str(code))
+            code, _ = sec_get("/api/queue", host=evil)
+            check("review_app: sec rejects a rebinding Host on /api/queue",
+                  code == 403, str(code))
+            code, _ = sec_get("/media?i=%d" % sec_idx, host=evil)
+            check("review_app: sec rejects a rebinding Host on /media",
+                  code == 403, str(code))
+            code, sec_media = sec_get("/media?i=%d" % sec_idx)
+            check("review_app: sec loopback Host still reads /media (SEM blur: unblurred original)",
+                  code == 200 and sec_media == b"fake-jpg-a", str(code))
+            code, _ = sec_post("/api/vote", {"index": sec_idx, "label": "sensitive"},
+                              token=None, ctype="text/plain")
+            check("review_app: sec refuses cross-origin text/plain POST",
+                  code == 403, str(code))
+            check("review_app: sec refused POST writes nothing (no labels.csv)",
+                  not os.path.isfile(sec_labels), str(os.path.isfile(sec_labels)))
+            code, _ = sec_post("/api/vote", {"index": sec_idx, "label": "sensitive"},
+                              token=None)
+            check("review_app: sec refuses a token-less JSON POST", code == 403, str(code))
+            code, _ = sec_post("/api/vote", {"index": sec_idx, "label": "sensitive"},
+                              token="wrong")
+            check("review_app: sec refuses a wrong token", code == 403, str(code))
+            code, _ = sec_post("/api/vote", {"index": sec_idx, "label": "sensitive"})
+            check("review_app: sec accepts the page token", code == 200, str(code))
+            code, _ = sec_post("/api/stop", {}, token=None)
+            check("review_app: sec refuses a token-less stop", code == 403, str(code))
+            check("review_app: sec page echoes the per-run token",
+                  b"sec-app" in sec_get("/")[1])
+            # truncated tail: kill left a torn row without its newline; the
+            # next vote must repair it instead of gluing onto it.
+            tail_path = os.path.join(work, "sec_tail.csv")
+            with open(tail_path, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(ra.LABELS_HEADER)
+                w.writerow([sec_items[0]["path"], "sensitive", "0.00", "1.00",
+                            "covered region detected", "review"])
+            with open(tail_path, "ab") as fh:
+                fh.write(b"x,sensitive")  # torn row, no newline
+            check("review_app: sec truncated tail (no newline) is repaired",
+                  ra.repair_truncated_tail(tail_path, len(ra.LABELS_HEADER)) is True)
+            tail_state = ra.ReviewState(sec_items[1:], tail_path,
+                                       ra.load_labels(tail_path))
+            ok, _info = tail_state.vote(0, "not_sensitive")
+            with open(tail_path, newline="", encoding="utf-8") as fh:
+                tail_rows = list(csv.DictReader(fh))
+            check("review_app: sec vote after repair lands clean (no glued row)",
+                  ok and len(tail_rows) == 2 and tail_rows[1]["path"] == sec_items[1]["path"]
+                  and "x" not in "".join(r["path"] for r in tail_rows),
+                  str([r["path"] for r in tail_rows]))
+        finally:
+            sec_server.shutdown()
+            sec_server.server_close()
+            sec_thread.join(timeout=10)
 
         code, stopped = post("/api/stop", {})
         thread.join(timeout=10)
@@ -3931,6 +4042,7 @@ def review_ui_smoke_tests(work):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = "http://127.0.0.1:%d" % server.server_address[1]
+    token = server.token
     try:
         check("review_ui: binds 127.0.0.1 only",
               server.server_address[0] == "127.0.0.1",
@@ -3938,7 +4050,8 @@ def review_ui_smoke_tests(work):
         req = urllib.request.Request(
             base + "/api/vote",
             data=json.dumps({"index": 0, "label": "sensitive"}).encode(),
-            headers={"Content-Type": "application/json"}, method="POST")
+            headers={"Content-Type": "application/json",
+                     "X-Review-Token": token}, method="POST")
         with urllib.request.urlopen(req) as resp:
             code = resp.status
         with open(labels, newline="", encoding="utf-8") as fh:
@@ -3959,7 +4072,8 @@ def review_ui_smoke_tests(work):
                   "already the consumable)", True)
         req = urllib.request.Request(base + "/api/stop", data=b"{}",
                                      headers={"Content-Type":
-                                              "application/json"},
+                                              "application/json",
+                                              "X-Review-Token": token},
                                      method="POST")
         with urllib.request.urlopen(req):
             pass

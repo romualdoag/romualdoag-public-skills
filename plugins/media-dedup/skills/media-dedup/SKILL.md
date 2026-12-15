@@ -138,7 +138,9 @@ approve/reject per item, batch votes per tier). Then
 `py -I scripts/review_ui.py PLAN_DIR/report.csv --out labels.csv --export keep.csv` writes
 `keep.csv` (`path,action,decision`) with every rejected row: re-scan without those files
 (or handle them by hand) - apply has no keep-list flag. `labels.csv` always starts with
-`path,label` (the shared protocol, #204).
+`path,label` (the shared protocol, #204). The server only answers its own
+loopback Host and every POST needs the per-run page token; `--export` refuses
+an existing destination (`--force` overwrites after a `.bak` backup).
 Also check `summary.txt`: `metadata hints` (the keeper lacks a date/GPS/people tags a
 duplicate has - by default the data is not merged; offer `--merge-metadata`, below) and `skipped` files.
 If the user disagrees with a keeper, scan again with the preferred folder as `--reference`.

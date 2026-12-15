@@ -50,6 +50,7 @@ import csv
 import json
 import mimetypes
 import os
+import secrets
 import sys
 import threading
 import webbrowser
@@ -58,6 +59,15 @@ from urllib.parse import parse_qs, urlsplit
 
 HOST = "127.0.0.1"
 VERSION = "1.0.0"
+# Session token for CSRF: minted at startup, injected into the served page;
+# every POST must echo it (X-Review-Token). simple text cross-origin POSTs
+# (text/plain) carry neither this token nor Content-Type: application/json.
+REVIEW_TOKEN = secrets.token_hex(16)
+
+
+def allowed_hosts(port):
+    """Loopback hosts this server may answer (DNS-rebinding guard, #229)."""
+    return {"127.0.0.1:%d" % port, "localhost:%d" % port}
 
 LABEL_YES = "sensitive"
 LABEL_NO = "not_sensitive"
@@ -211,6 +221,55 @@ def ensure_labels_file(path):
         csv.writer(fh).writerow(LABELS_HEADER)
 
 
+def repair_truncated_tail(path, header_len):
+    """Drop a trailing partial row left by a kill mid-append (#229).
+
+    A vote is one CSV row; a kill between the write() and the fsync can leave
+    the file ending mid-row. The next append would glue onto it: the row
+    parses as garbage and csv.DictReader silently drops the vote while the UI
+    already said "saved". Returns True when bytes were added/removed. Only
+    the last row is ever touched; strict UTF-8 decode treats a torn
+    multibyte character as a truncated tail.
+    """
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return False
+    if not raw:
+        return False
+    lines = raw.split(b"\n")
+    if raw.endswith(b"\n"):
+        last = lines[-2] if len(lines) >= 2 else b""
+        if not last:
+            return False
+        try:
+            ncols = len(next(csv.reader([last.decode("utf-8")])))
+        except (UnicodeDecodeError, csv.Error):
+            with open(path, "wb") as fh:
+                fh.write(b"\n".join(lines[:-2]) + b"\n")
+            return True
+        if ncols < header_len:
+            with open(path, "wb") as fh:
+                fh.write(b"\n".join(lines[:-2]) + b"\n")
+            return True
+        return False
+    last = lines[-1]
+    try:
+        ncols = len(next(csv.reader([last.decode("utf-8")])))
+    except (UnicodeDecodeError, csv.Error):
+        with open(path, "wb") as fh:
+            fh.write(b"\n".join(lines[:-1]) + b"\n")
+        return True
+    if ncols < header_len:
+        with open(path, "wb") as fh:
+            fh.write(b"\n".join(lines[:-1]) + b"\n")
+        return True
+    with open(path, "ab") as fh:
+        fh.write(b"\n")
+    return True
+
+
 def media_kind(path):
     """'video' when the OS maps the suffix to video/*, else 'image'."""
     guessed, _ = mimetypes.guess_type(path)
@@ -289,6 +348,7 @@ class ReviewState:
             if normkey(item["path"]) in self.voted:
                 return True, {"duplicate": True, "saved_in": self.labels_path}
             try:
+                repair_truncated_tail(self.labels_path, len(LABELS_HEADER))
                 with open(self.labels_path, "a", newline="", encoding="utf-8") as fh:
                     csv.writer(fh).writerow(row)
                     fh.flush()
@@ -343,6 +403,7 @@ class ReviewState:
             targets.sort(key=_sort_key)
             applied = 0
             try:
+                repair_truncated_tail(self.labels_path, len(LABELS_HEADER))
                 with open(self.labels_path, "a", newline="", encoding="utf-8") as fh:
                     writer = csv.writer(fh)
                     for it in targets:
@@ -398,6 +459,12 @@ kbd{background:#333;border:1px solid #666;border-radius:4px;padding:0 .4em}
 <div id="groups"></div>
 <script>
 let queue = [], pos = 0, total = 0, done0 = 0;
+const TOKEN = "@@TOKEN@@";
+function postOpts(obj) {
+  return {method: "POST",
+    headers: {"Content-Type": "application/json", "X-Review-Token": TOKEN},
+    body: JSON.stringify(obj)};
+}
 async function loadQueue() {
   const s = await (await fetch("/api/queue")).json();
   queue = s.remaining; total = s.total; done0 = s.labelled; pos = 0;
@@ -449,9 +516,7 @@ function render() {
 async function vote(label) {
   if (pos >= queue.length) return;
   const it = queue[pos];
-  await fetch("/api/vote", {method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({index: it.index, label: label})});
+  await fetch("/api/vote", postOpts({index: it.index, label: label}));
   pos++;
   render();
   loadGroups();
@@ -491,9 +556,7 @@ function renderGroups(groups) {
   });
 }
 async function voteGroup(key, label) {
-  await fetch("/api/vote_group", {method: "POST",
-    headers: {"Content-Type": "application/json"},
-    body: JSON.stringify({group: key, label: label})});
+  await fetch("/api/vote_group", postOpts({group: key, label: label}));
   loadQueue();
   loadGroups();
 }
@@ -507,7 +570,7 @@ function showExample(key) {
 }
 function skip(n) { pos = Math.min(pos + n, queue.length); render(); }
 async function stop() {
-  await fetch("/api/stop", {method: "POST"});
+  await fetch("/api/stop", postOpts({}));
   document.body.innerHTML = "<p>Salvo em labels.csv. Pode fechar esta aba.</p>";
 }
 el("yes").onclick = function () { vote("sensitive"); };
@@ -537,8 +600,11 @@ class ReviewServer(ThreadingHTTPServer):
 
     state = None  # set per instance by serve(); handlers read self._state()
 
-    def __init__(self, port, state):
+    def __init__(self, port, state, token=None):
         self.state = state
+        # One random CSRF token per run; the served page carries it and every
+        # POST must echo it (X-Review-Token).
+        self.token = token if token is not None else REVIEW_TOKEN
         super().__init__((HOST, port), Handler)
         self.daemon_threads = True
 
@@ -562,15 +628,40 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _page(self):
-        body = PAGE.encode("utf-8")
+        token = getattr(self.server, "token", "") or ""
+        body = PAGE.replace("@@TOKEN@@", token).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
+    def _host_ok(self):
+        """Refuse requests whose Host is not this loopback server (#229)."""
+        raw = (self.headers.get("Host") or "").strip().lower()
+        if raw.endswith(":80"):
+            raw = raw[:-3]
+        port = self.server.server_address[1]
+        return raw in allowed_hosts(port)
+
+    def _json_post_ok(self):
+        """Require fetch-style JSON posts + the per-run token (#229)."""
+        ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+        if ctype != "application/json":
+            self._json({"error": "content-type must be application/json"}, 403)
+            return False
+        token = self.headers.get("X-Review-Token") or ""
+        want = getattr(self.server, "token", "") or ""
+        if not want or not secrets.compare_digest(token, want):
+            self._json({"error": "bad or missing X-Review-Token"}, 403)
+            return False
+        return True
+
     def do_GET(self):
         parts = urlsplit(self.path)
+        if parts.path in ("/", "/api/queue", "/api/groups", "/media") \
+                and not self._host_ok():
+            return self._json({"error": "bad host"}, 403)
         if parts.path == "/":
             return self._page()
         if parts.path == "/api/queue":
@@ -614,6 +705,12 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parts = urlsplit(self.path)
+        if parts.path not in ("/api/stop", "/api/vote", "/api/vote_group"):
+            return self._json({"error": "not found"}, 404)
+        if not self._host_ok():
+            return self._json({"error": "bad host"}, 403)
+        if not self._json_post_ok():
+            return
         if parts.path == "/api/stop":
             length = int(self.headers.get("Content-Length") or 0)
             if length:
@@ -664,8 +761,8 @@ def build_parser():
     return ap
 
 
-def serve(state, port):
-    return ReviewServer(port, state)
+def serve(state, port, token=None):
+    return ReviewServer(port, state, token=token)
 
 
 def main(argv=None):
