@@ -714,6 +714,76 @@ def test_interrupt_resume_apply(base):
     check(tree_manifest(work) == ref_tree, "t5e resumed WORK identical to the full run")
 
 
+def test_ctrlc_pool_fast(base):
+    """T5g (CTRL-C-POOLS #239): real SIGINT with slow intake-copy workers.
+
+    Fail-before: on the old code the `with ThreadPoolExecutor` __exit__
+    waits for every queued slow future, so SIGINT mid-copy takes ~SLOW_S to
+    exit. Behavioural per P13: exit code + elapsed + manifest-resume, no new
+    function asserted. POSIX-only (os.killpg/start_new_session): skipped on
+    native Windows, where the same shutdown path is covered in-process.
+    """
+    import signal as _signal
+    import time as _time
+    results = []
+    if sys.platform == "win32":
+        results.append(("t5g skipped on native Windows (POSIX-only SIGINT test)", True))
+        return results
+    try:
+        src = os.path.join(base, "t5g-src")
+        os.makedirs(src, exist_ok=True)
+        for i in range(6):
+            with open(os.path.join(src, "big%02d.bin" % i), "wb") as fh:
+                fh.write(os.urandom(1 << 20))  # 1 MiB each: pool window >> warmup
+            old_t = _time.time() - 3600
+            os.utime(os.path.join(src, "big%02d.bin" % i), (old_t, old_t))
+        dest = os.path.join(base, "t5g", "dest")
+        state = init_state(base, "t5g-state", [src], dest,
+                           ["dedup", "repair", "sensitive", "convert"])
+        p = con("scan", "--state", state, "intake")
+        req(p.returncode == 0, "t5g scan rc=%d" % p.returncode)
+        p = con("dry-run", "--state", state, "intake")
+        tok = token_of(p)
+        req(bool(tok), "t5g dry-run printed a token")
+        env = dict(os.environ)
+        env["CONSOLIDATE_TEST_SLOW_S"] = "25"
+        pp = subprocess.Popen([sys.executable, "-I", CON, "apply", "--state", state,
+                               "intake", "--confirm", tok, "--jobs", "4"],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              text=True, env=env, start_new_session=True)
+        _time.sleep(5.0)  # scan+dry-run above are done; the pool fills at once
+        if pp.poll() is not None:
+            _o, _e = pp.communicate()
+            results.append(("t5g child still running at SIGINT (rc=%d)" % pp.returncode, False))
+            return results
+        _t_sig = _time.monotonic()
+        os.killpg(pp.pid, _signal.SIGINT)
+        try:
+            _o, _e = pp.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            os.killpg(pp.pid, _signal.SIGKILL)
+            _o, _e = pp.communicate()
+            results.append(("t5g SIGINT exits in < 2 s (got TIMEOUT/kill)", False))
+            return results
+        _el = _time.monotonic() - _t_sig
+        results.append(("t5g SIGINT --jobs 4 exits 130 (rc=%d)" % pp.returncode,
+                        pp.returncode == 130))
+        results.append(("t5g SIGINT exits in < 2 s (%.1fs)" % _el, _el < 2.0))
+        results.append(("t5g no traceback on Ctrl+C", "Traceback" not in (_e or "")))
+        manif = os.path.join(state, "plans", "00-intake", "manifest.jsonl")
+        results.append(("t5g manifest kept after SIGINT", os.path.isfile(manif)))
+        p = con("apply", "--state", state, "intake", "--confirm", tok)
+        results.append(("t5g apply resumes after SIGINT (rc=%d)" % p.returncode,
+                        p.returncode == 0))
+    except _Abort:
+        raise
+    except Exception as e:  # noqa: BLE001
+        results.append(("t5g pool-fast (%s)" % e, False))
+    for name, ok in results:
+        check(ok, "CTRL-C-POOLS #239 " + name)
+    return results
+
+
 def test_scan_resume_flip(base):
     """T5f (X-RESUME #147): a member young at crash time ages into scope by resume time."""
     now0 = time.time()
@@ -1556,7 +1626,7 @@ def main():
             print("ABORT full run: %s" % exc)
         for fn in (test_checkpoint_enforcement, test_undo_stop, test_crash_resume,
                    test_scan_resume_intake, test_scan_resume_repair,
-                   test_interrupt_resume_apply, test_scan_resume_flip,
+                   test_interrupt_resume_apply, test_ctrlc_pool_fast, test_scan_resume_flip,
                    test_intake_parallel_jobs,
                    test_win_placeholder,
                    test_stale, test_missing_sibling, test_incompatible_sibling,

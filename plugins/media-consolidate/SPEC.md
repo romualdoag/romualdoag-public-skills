@@ -276,7 +276,14 @@ Decisions store the choice (e.g. `disposition: rename`), never quotes of user te
 - Clean Ctrl+C: every long loop flushes its journal and exits 130 with a
   resume hint instead of a traceback (`CONSOLIDATE_TEST_CRASH_AFTER=N`
   simulates SIGKILL after N units, `CONSOLIDATE_TEST_INTERRUPT_AFTER=N`
-  simulates Ctrl+C, for the resume tests in section 9.5).
+  simulates Ctrl+C, for the resume tests in section 9.5). With `--jobs N`
+  (CTRL-C-POOLS #239) the pool is created outside the `with` block and torn
+  down with cancel + no-wait shutdown on Ctrl+C (never joining queued
+  futures), and a Ctrl+C arriving inside `run_sibling`'s `proc.wait()` kills
+  the child (the old `except Exception` missed KeyboardInterrupt, leaving
+  the sibling writing after the parent exits); `CONSOLIDATE_TEST_SLOW_S`
+  (seconds, intake-copy only) keeps pool workers busy for the prompt-exit
+  test (T5g: SIGINT --jobs 4 exits 130 in < 2 s, manifest kept + resumable).
 
 ### 3.5 Re-run a stage
 `consolidate.py rescan STAGE [stage options] [--quiet]`: allowed while STAGE is not applied (replaces plan, invalidates token).

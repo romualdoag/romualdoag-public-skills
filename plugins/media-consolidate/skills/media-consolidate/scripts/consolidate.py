@@ -551,6 +551,20 @@ def pick_python(state, skill):
 # counters tick in maybe_crash(), one unit at a time.
 _crash_after = None
 _interrupt_after = None
+_slow_copy_env = None  # CTRL-C-POOLS #239: per-copy sleep cache (None = unparsed)
+
+
+def _slow_copy_delay():
+    """Test-only per-copy sleep in seconds (None when unset/invalid/non-positive)."""
+    global _slow_copy_env
+    if _slow_copy_env is None:
+        try:
+            _slow_copy_env = float(os.environ.get("CONSOLIDATE_TEST_SLOW_S", "") or 0)
+        except ValueError:
+            _slow_copy_env = 0
+        if _slow_copy_env <= 0:
+            _slow_copy_env = 0
+    return _slow_copy_env or None
 
 
 def maybe_crash():
@@ -632,10 +646,17 @@ def run_sibling(state, stage, argv, log_note=""):
         te.start()
         try:
             rc = proc.wait(timeout=86400)
-        except Exception:
+        except BaseException:  # noqa: BLE001 - KeyboardInterrupt AND TimeoutExpired
+            # must kill the child: the issue #239 bug was `except Exception`,
+            # which misses KeyboardInterrupt, leaving the sibling writing
+            # (to WORK/dest) after the parent exits 130.
             try:
                 proc.kill()
             except OSError:
+                pass
+            try:
+                proc.wait(timeout=30)
+            except Exception:
                 pass
             raise
         to.join(timeout=60)
@@ -1278,10 +1299,16 @@ def do_scan_intake(state, jobs=1):
     # jobs > 1 runs the listings on a ThreadPoolExecutor; results are
     # collected in config submission order (never written from a worker),
     # so the journal/plan drain in phase 2 is identical for any N.
+    # CTRL-C-POOLS #239: created outside the with-block so pool teardown
+    # never waits for queued listings on the interrupt path (the drain
+    # below raises KeyboardInterrupt through fut.result() while queued
+    # futures are cancelled without waiting).
     fresh = {}
+    ex = None
     if jobs > 1 and len(sources) > 1:
-        with ThreadPoolExecutor(max_workers=min(jobs, len(sources)),
-                                thread_name_prefix="intake-scan") as ex:
+        ex = ThreadPoolExecutor(max_workers=min(jobs, len(sources)),
+                                thread_name_prefix="intake-scan")
+        try:
             futs = {}
             for (spath, label) in sources:
                 key = (spath, label)
@@ -1301,6 +1328,17 @@ def do_scan_intake(state, jobs=1):
                 # re-raises a listing failure in order, like the serial loop.
                 st, fut = futs[key]
                 fresh[key] = (st, fut.result())
+        except KeyboardInterrupt:
+            try:
+                ex.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
+            ex = None
+            raise
+        finally:
+            if ex is not None:
+                ex.shutdown(wait=True)
+                ex = None
 
     with open(journal_path, "a", encoding="utf-8") as jf:
         try:
@@ -1409,6 +1447,9 @@ def _copy_intake_item(item, dst):
     item writes its own dst, so any worker count yields the same rec. The
     manifest append stays on the caller thread in plan order.
     """
+    _slow = _slow_copy_delay()  # CTRL-C-POOLS #239 test seam (None in production)
+    if _slow is not None:
+        time.sleep(_slow)  # keep the pool busy while the SIGINT test fires
     if " :: " in item["src"]:
         archive, member = item["src"].split(" :: ", 1)
         extract_member(archive, member, dst)
@@ -1496,12 +1537,28 @@ def do_apply_intake(state, jobs=1):
                         counts["copied"] += 1
 
                 if jobs > 1 and len(copies) > 1:
-                    with ThreadPoolExecutor(max_workers=min(jobs, len(copies)),
-                                            thread_name_prefix="intake-copy") as ex:
+                    # CTRL-C-POOLS #239: created OUTSIDE the with-block so
+                    # pool teardown never waits for queued futures on the
+                    # interrupt path (cancel + no-wait shutdown); the journal
+                    # keeps the lines drained so far, in plan order.
+                    ex = ThreadPoolExecutor(max_workers=min(jobs, len(copies)),
+                                            thread_name_prefix="intake-copy")
+                    try:
                         futs = {item["rel"]: ex.submit(_copy_intake_item, item, dst)
                                 for item, dst in copies}
                         # collect in plan (submission) order, never from a worker
                         drain(lambda item, dst: futs[item["rel"]].result())
+                    except KeyboardInterrupt:
+                        try:
+                            ex.shutdown(wait=False, cancel_futures=True)
+                        except Exception:
+                            pass
+                        ex = None
+                        raise
+                    finally:
+                        if ex is not None:
+                            ex.shutdown(wait=True)
+                            ex = None
                 else:
                     drain(_copy_intake_item)
             except KeyboardInterrupt:
@@ -3091,9 +3148,14 @@ if __name__ == "__main__":
         # clean Ctrl+C (X-RESUME #147): per-stage journals are flushed by
         # their own handlers; the lock was already released by the cmd
         # finally-block. No traceback: re-running resumes where it stopped.
+        # CTRL-C-POOLS #239: threading._shutdown joins every non-daemon
+        # thread at interpreter exit - lingering pool workers cannot be
+        # daemonized after start (RuntimeError), so the only prompt exit is
+        # os._exit: pools are already shut down without waiting on this
+        # path, journals flushed by their own handlers.
         sys.stderr.write("interrupted: progress kept; re-run the same command to resume\n")
         try:
             sys.stderr.flush()
         except OSError:
             pass
-        sys.exit(130)
+        os._exit(130)

@@ -626,6 +626,12 @@ apply.py PLAN_DIR/plan.json [--output replace|beside] [--backup-dir DIR] [--only
         -> journal.jsonl, mapping.csv, logs/, metrics/<id>.{ssim,psnr,vmaf}
 
 undo.py PLAN_DIR [--only ID,...] [--dry-run] [--jobs N]
+
+With `--jobs N` (CTRL-C-POOLS #239) the scan probe pool is created outside
+the `with` block and torn down with cancel + no-wait shutdown on Ctrl+C
+(never joining queued futures), so SIGINT --jobs 4 exits 130 in < 2 s with
+the journal kept + resumable; `MEDIA_CONVERT_SCAN_TEST_SLOW_S` (seconds) is
+the test-only per-probe sleep for that prompt-exit test.
 ```
 
 Loss-accepting flags are recorded in plan.json at scan time; apply cannot add new losses.
