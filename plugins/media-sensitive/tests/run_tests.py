@@ -572,9 +572,15 @@ def gpu_provider_tests(work):
     real_ort, real_manifest, real_cached, real_path = sys.modules.get("onnxruntime"), fm.load_manifest, fm.cached_ok, fm.model_path
     seen = []
 
+    class _FakeInput:
+        name = "in"
+
     class _FakeSess:
         def __init__(self, path, opts, providers=None):
             seen.append(list(providers or []))
+
+        def get_inputs(self):
+            return [_FakeInput()]
 
     class _FakeOpts:
         log_severity_level = 3
