@@ -1049,7 +1049,9 @@ def cache_identity_tests(work):
     behavioural reasons; the swap check fails the old size+mtime gate.
     """
     import scan as sc
-    lib = os.path.join(work, "cacheid_lib")
+    # realpath: the scan resolves roots (macOS TMPDIR is a /var -> /private
+    # symlink), so member paths only match the realpath spelling.
+    lib = os.path.realpath(os.path.join(work, "cacheid_lib"))
     os.makedirs(lib, exist_ok=True)
     target = os.path.join(lib, "t.jpg")
     other = os.path.join(lib, "o.jpg")
@@ -1119,10 +1121,11 @@ def cache_identity_tests(work):
         blue = blue + b"\x00" * 64
     orig_group = sc.scan_group
     fired = []
+    target_real = os.path.realpath(target)
 
     def seam(g, uid, *args, **kwargs):
         res = orig_group(g, uid, *args, **kwargs)
-        if target in g["members"] and not fired:
+        if not fired and any(os.path.realpath(m) == target_real for m in g["members"]):
             fired.append(1)
             with open(target, "wb") as fh:
                 fh.write(blue)
@@ -1141,7 +1144,7 @@ def cache_identity_tests(work):
     orig_group2 = sc.scan_group
 
     def counting(g, uid, *args, **kwargs):
-        if target in g["members"]:
+        if any(os.path.realpath(m) == target_real for m in g["members"]):
             calls.append(uid)
         return orig_group2(g, uid, *args, **kwargs)
 

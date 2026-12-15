@@ -237,10 +237,11 @@ class JournalSeam(unittest.TestCase):
         cache = os.path.join(tmp, "c.sqlite3")
         orig = sc._feat_task
         fired = []
+        target_real = os.path.realpath(target)
 
         def seam(payload):
             f = orig(payload)  # hash first, THEN change the file underneath
-            if payload[0] == target and not fired:
+            if payload[0] is not None and os.path.realpath(payload[0]) == target_real and not fired:
                 fired.append(1)
                 with open(target, "wb") as fh:
                     fh.write(blue)
