@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Fail-before + gate tests for tools/launcher (issue #210).
+"""Fail-before + gate tests for tools/launcher (issues #210, #230).
 
-Every check here failed on origin/main (no launcher existed) and must pass
-with the launcher present. Style follows the repo: run_all() returns failure
-strings; exit 0 = pass. Synthetic paths only.
+Every check here failed on the pre-fix code and must pass with the fix.
+Style follows the repo: run_all() returns failure strings; exit 0 = pass.
+Synthetic paths only.
 
 Run: python3 -I tools/launcher/test_launcher.py
 Python 3.9+ standard library only.
@@ -210,7 +210,10 @@ def t_log_gate():
     try:
         tmp = tempfile.mkdtemp()
         argv = L.b_convert_scan(["V"], "P")
-        path = L.run(argv, cwd=ROOT, log_dir=tmp)
+        path, rc = L.run(argv, cwd=ROOT, log_dir=tmp)
+        if rc != 0:
+            fail("run must report the subprocess exit code")
+            return
         if not os.path.isfile(path):
             fail("run must write a log file")
             return
@@ -333,6 +336,216 @@ def t_outside_root_gate():
     except L.Refused:
         pass
     L.check_outside_roots([root], os.path.join(tmp, "RELATORIO"))  # must not raise
+
+
+# ---------------- issue #230 regression tests (fail on pre-fix code) ------
+
+
+def t_230_extra_apply_never_in_dryrun():
+    # GUI "Extra flags (verbatim)" carrying --apply must not turn the
+    # dry-run into a real apply: the sanitizer refuses it, and
+    # apply_with_gates refuses a dry argv that carries --apply.
+    L = need_launcher()
+    if not L:
+        return
+    try:
+        L.sanitize_extra("--jobs 4")
+    except L.Refused:
+        fail("benign extra flags must be accepted")
+        return
+    for bad in ("--apply", "--yes", "--confirm TOKEN",
+                "--purge-quarantine", "--no-backup", "--confirm=TOKEN"):
+        try:
+            L.sanitize_extra(bad)
+            fail("extra flags must refuse %r" % bad)
+        except L.Refused:
+            pass
+    dry = L.b_convert_apply("PLANO", apply=False)
+    poisoned = list(dry) + ["--apply"]
+    calls = []
+    L._spawn = lambda argv, cwd: calls.append(list(argv)) or (0, "ok", "")
+    try:
+        try:
+            L.apply_with_gates(poisoned, list(dry) + ["--apply"], cwd=ROOT,
+                               log_dir=tempfile.mkdtemp(),
+                               consent=L.CONSENT_TOKEN)
+            fail("dry argv carrying --apply must be refused before spawning")
+        except L.Refused:
+            pass
+        if calls:
+            fail("poisoned dry-run must not spawn any process")
+    finally:
+        L._spawn = L._real_spawn
+
+
+def t_230_undo_needs_consent():
+    # undo moves/removes files: without --dry-run it needs consent.
+    L = need_launcher()
+    if not L:
+        return
+    calls = []
+    L._spawn = lambda argv, cwd: calls.append(list(argv)) or (0, "ok", "")
+    try:
+        for undo in (L.b_organize_undo("J/journal.jsonl"),
+                     L.b_convert_undo("P", dry_run=False),
+                     L.b_sensitive_undo("J/journal.jsonl")):
+            if not L.is_destructive(undo):
+                fail("undo without --dry-run must be destructive: %r" % (undo,))
+            try:
+                L.run(undo, cwd=ROOT, log_dir=tempfile.mkdtemp())
+                fail("undo without consent must be refused: %r" % (undo,))
+            except L.Refused:
+                pass
+        if calls:
+            fail("refused undo runs must not spawn")
+        dry_undo = L.b_organize_undo("J/journal.jsonl", dry_run=True)
+        if L.is_destructive(dry_undo):
+            fail("undo --dry-run must stay non-destructive")
+        L.run(dry_undo, cwd=ROOT, log_dir=tempfile.mkdtemp())
+        if len(calls) != 1:
+            fail("undo --dry-run must run freely, exactly once")
+        calls.clear()
+        L.run(L.b_organize_undo("J/journal.jsonl"), cwd=ROOT,
+              log_dir=tempfile.mkdtemp(), consent=L.CONSENT_TOKEN)
+        if len(calls) != 1:
+            fail("consented undo must run exactly once")
+    finally:
+        L._spawn = L._real_spawn
+
+
+def t_230_exit_code_propagated():
+    # run() reports the exit code and main() returns it (no more silent 0).
+    L = need_launcher()
+    if not L:
+        return
+    L._spawn = lambda argv, cwd: (3, "boom", "")
+    try:
+        path, rc = L.run(L.b_convert_scan(["V"], "P"), cwd=ROOT,
+                         log_dir=tempfile.mkdtemp())
+        if rc != 3:
+            fail("run must return the subprocess exit code, got %r" % (rc,))
+        tmp = tempfile.mkdtemp()
+        root = os.path.join(tmp, "LIB")
+        os.makedirs(root)
+        out = os.path.join(tmp, "PLANO")
+        logs = os.path.join(tmp, "logs")
+        rc = L.main(["c-scan", root, "--out", out, "--run",
+                     "--cwd", tmp, "--log-dir", logs])
+        if rc != 3:
+            fail("main must return the command exit code, got %r" % (rc,))
+    finally:
+        L._spawn = L._real_spawn
+    L._spawn = lambda argv, cwd: (0, "ok", "")
+    try:
+        tmp = tempfile.mkdtemp()
+        root = os.path.join(tmp, "LIB")
+        os.makedirs(root)
+        rc = L.main(["c-scan", root, "--out", os.path.join(tmp, "PLANO"),
+                     "--run", "--cwd", tmp,
+                     "--log-dir", os.path.join(tmp, "logs")])
+        if rc != 0:
+            fail("main must return 0 on success, got %r" % (rc,))
+    finally:
+        L._spawn = L._real_spawn
+
+
+def t_230_replace_placeholder_hash_refused():
+    # The GUI must ask for the real hash; the placeholder never executes.
+    L = need_launcher()
+    if not L:
+        return
+    try:
+        L.b_repair_replace("O", "F", "HASH-DO-PASSO-1")
+        fail("placeholder hash must be refused by the builder")
+    except L.Refused:
+        pass
+    for bad in ("", "HASH-DO-PASSO-1", "xyz", "ab" * 10):
+        try:
+            L.check_expect_sha256(bad)
+            fail("hash field must refuse %r" % bad)
+        except L.Refused:
+            pass
+    good = "ab" * 32
+    if L.check_expect_sha256("  %s  " % good) != good:
+        fail("hash field must accept a 64-hex sha256")
+
+
+def t_230_convert_scan_g5_and_flags():
+    # G5 reaches c-scan, and c-scan is 1:1 with SKILL.md
+    # (--cache/--jobs/--exclude-list/--hwaccel).
+    L = need_launcher()
+    if not L:
+        return
+    tmp = tempfile.mkdtemp()
+    root = os.path.join(tmp, "LIB")
+    os.makedirs(root)
+    try:
+        L.main(["c-scan", root, "--out", os.path.join(root, "PLANO")])
+        fail("c-scan with OUT inside the root must be refused (G5)")
+    except L.Refused:
+        pass
+    except SystemExit as exc:
+        fail("c-scan G5 must raise Refused, not SystemExit(%r)" % (exc,))
+    argv = L.b_convert_scan(["V"], "P", cache="C", jobs=4,
+                            exclude_list="X", hwaccel="off")
+    t = argv[2:] if argv[1] == "-I" else argv[1:]
+    for flag in ("--cache", "--jobs", "--exclude-list", "--hwaccel"):
+        if flag not in t:
+            fail("convert scan must pass %s through: %r" % (flag, t))
+    ns = L.build_parser().parse_args(
+        ["c-scan", "V", "--out", "P", "--cache", "C", "--jobs", "4",
+         "--exclude-list", "X", "--hwaccel", "off"])
+    if (ns.cache, ns.jobs, ns.exclude_list, ns.hwaccel) != (
+            "C", "4", "X", "off"):
+        fail("c-scan CLI must accept the SKILL.md flags: %r" % (ns,))
+
+
+def t_230_doctor_respects_cwd():
+    # doctor --cwd/--log-dir win over the skill dir and the temp dir.
+    L = need_launcher()
+    if not L:
+        return
+    seen = {}
+
+    def _fake(argv, cwd):
+        seen["cwd"] = cwd
+        return (0, "ok", "")
+
+    L._spawn = _fake
+    try:
+        tmp = tempfile.mkdtemp()
+        cwd = os.path.join(tmp, "work")
+        os.makedirs(cwd)
+        logs = os.path.join(tmp, "logs")
+        rc = L.main(["doctor", "--skill", "media-organize", "--run",
+                     "--cwd", cwd, "--log-dir", logs])
+        if rc != 0:
+            fail("doctor --run must return 0 on success")
+        if seen.get("cwd") != cwd:
+            fail("doctor must run with --cwd, got %r" % (seen.get("cwd"),))
+        if not os.path.isdir(logs) or not os.listdir(logs):
+            fail("doctor must log under --log-dir, not the temp dir")
+    finally:
+        L._spawn = L._real_spawn
+
+
+def t_230_log_names_unique():
+    # Microsecond stamps: two runs in the same second never share a log.
+    L = need_launcher()
+    if not L:
+        return
+    L._spawn = lambda argv, cwd: (0, "ok", "")
+    try:
+        tmp = tempfile.mkdtemp()
+        argv = L.b_convert_scan(["V"], "P")
+        p1, _ = L.run(argv, cwd=ROOT, log_dir=tmp, op="uniq")
+        p2, _ = L.run(argv, cwd=ROOT, log_dir=tmp, op="uniq")
+        if p1 == p2:
+            fail("back-to-back runs must not share a log path")
+        if not (os.path.isfile(p1) and os.path.isfile(p2)):
+            fail("both run logs must exist on disk")
+    finally:
+        L._spawn = L._real_spawn
 
 
 def run_all():

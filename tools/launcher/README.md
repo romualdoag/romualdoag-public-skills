@@ -7,13 +7,17 @@ Só monta comandos que já existem nos docs — a lógica dos plugins não muda.
 - **Nativo no Windows, igual no macOS/Linux:** só Python 3.9+ stdlib
   (`tkinter` incluso no Python oficial), sem instalar nada, sem rede.
 - **Consentimento explícito:** pré-visualiza o comando idêntico ao do doc;
-  qualquer coisa destrutiva (`--apply`, `replace`, `purge`) só roda com
-  `APLICAR` digitado (purge: com o TOKEN impresso na listagem).
-- **Logs:** cada execução grava `launcher-logs/launcher-DATA-HORA-op-PID.log`
-  com comando, pasta, saída e exit code.
+  qualquer coisa destrutiva (`--apply`, `replace`/`undo` sem `--dry-run`,
+  `purge`) só roda com `APLICAR` digitado (purge: com o TOKEN impresso na
+  listagem). A GUI recusa `--apply`/`--yes`/`--confirm`/`--purge-quarantine`/
+  `--no-backup` no campo "Extra flags" e pede o `--expect-sha256` real do
+  passo de diagnose (o placeholder nunca executa).
+- **Logs:** cada execução grava `launcher-logs/launcher-DATA-HORA-ms-op-PID.log`
+  com comando, pasta, saída e exit code; o exit code do comando é também o
+  exit code do launcher (falha nunca aparece como OK).
 - **Gates:** dry-run é o padrão; `--apply` roda o dry-run primeiro e só
-  continua se ele sair 0; `OUT` dentro da pasta varrida é recusado;
-  `purge` sem TOKEN é recusado.
+  continua se ele sair 0; `OUT` dentro da pasta varrida é recusado
+  (`o-scan`, `s-scan`, `c-scan` e a GUI); `purge` sem TOKEN é recusado.
 
 ## Abrir
 
@@ -76,7 +80,7 @@ nunca o executa (precisa de rede; rode você após ler `references/privacy.md`).
 | `o-recover` | `recover_dates.py PLANO --tz ZONA [--search ...] [--sheets]` |
 | `o-apply` | `apply.py PLANO/plan.json --mode copy [--set-file-date]` + `--apply` |
 | `o-undo` | `undo.py PLANO/journal.jsonl [--dry-run]` |
-| `c-scan` | `scan.py ROOT... --out PLANO [--reference ...] [--min-age ...] [--include-excluded]` |
+| `c-scan` | `scan.py ROOT... --out PLANO [--reference ...] [--min-age ...] [--cache ...] [--jobs N] [--exclude-list ...] [--hwaccel ...] [--include-excluded]` |
 | `c-apply` / `c-undo` | `apply.py PLANO [--only ...] [--limit N] [--apply]` · `undo.py PLANO [--dry-run] [--only ...]` |
 | `s-scan` (sem `-I`, como no doc) | `scan.py ROOT... --out RELATORIO [--sensitive-at ...] [--review-at ...] [--min-age ...] [--no-second-opinion] [--no-blur]` |
 | `s-apply` (sem `-I`) | `apply.py RELATORIO/plan.json --disposition rename --tiers sensitive [--only ...] [--dest ...] [--apply]` |
@@ -93,7 +97,7 @@ o teste `test_launcher.py` trava essa igualdade (fail-before da #210).
 ## Testes
 
 ```bash
-python3 -I tools/launcher/test_launcher.py   # 15 verificações, exit 0 = pass
+python3 -I tools/launcher/test_launcher.py   # 23 verificações, exit 0 = pass
 ```
 
 Mais os gates do repo: `python3 -I tests/check_repo.py`,
