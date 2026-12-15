@@ -1411,9 +1411,11 @@ def main(argv=None):
     incremental = bool(a.incremental or a.since is not None or a.state_file is not None)
     incr_since_ns, incr_path = None, None
     if incremental:
-        incr_path = ml.resolve_state_path(out, a.state_file)
         # S35 (Immich local-only): the state pointer is a write; it must never
-        # land inside the library it describes.
+        # land inside the library it describes. realpath on both sides: on
+        # Windows TEMP paths carry 8.3 short names (RUNNER~1) that abspath keeps
+        # while realpath expands, so a lexical compare would miss the nesting.
+        incr_path = os.path.realpath(ml.resolve_state_path(out, a.state_file))
         for r in roots:
             if _inside(r, incr_path):
                 sys.exit("--state-file must be OUTSIDE the scanned folders (nothing is written there): %s"

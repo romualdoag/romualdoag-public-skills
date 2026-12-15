@@ -4386,6 +4386,21 @@ def s05_rule8_tests(work):
           "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
     check("S35 refused run writes nothing inside the library",
           os.listdir(lib) == [], str(os.listdir(lib)))
+    # S35 canonicalization: the library seen through a symlink (like a Windows
+    # 8.3 TEMP path) must still count as inside (realpath on both sides).
+    link = os.path.join(work, "rule8link")
+    try:
+        os.symlink(lib, link, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        print("skip S35 symlink canonicalization (no symlinks here): %r" % (exc,))
+    else:
+        r = scan([link], os.path.join(work, "rule8out35b"), mock,
+                 ["--min-age", "0", "--state-file", os.path.join(link, "scan-state.json")])
+        check("S35 --state-file via a symlinked library path is refused",
+              r.returncode != 0 and "--state-file must be OUTSIDE" in (r.stderr + r.stdout),
+              "rc=%d err=%s" % (r.returncode, r.stderr[-300:]))
+        check("S35 symlinked refusal writes nothing (no short-name escape)",
+              os.listdir(lib) == [], str(os.listdir(lib)))
 
     # S38: remote-looking export/state paths are refused (local-only tool).
     r = scan([lib], os.path.join(work, "rule8out38"), mock,
