@@ -133,9 +133,14 @@ def main(argv=None):
                     ap.move_file(r["dst"], r["src"], r["sha256"])
                     done.append(r)
             except Exception as e:  # noqa: BLE001
-                for r in reversed(done):
-                    ap.move_file(r["src"], r["dst"], r["sha256"])
-                bad.append("unit %s not restored - %s (rolled back)" % (uid, e))
+                try:
+                    for r in reversed(done):
+                        ap.move_file(r["src"], r["dst"], r["sha256"])
+                except Exception as re:  # noqa: BLE001 - a failed rollback must not escape main()
+                    bad.append("unit %s NOT restored - %s; ROLLBACK FAILED: %s "
+                               "(unit left split, fix by hand)" % (uid, e, re))
+                else:
+                    bad.append("unit %s not restored - %s (rolled back)" % (uid, e))
                 continue
             for r in done:
                 jf.write(json.dumps({"action": "undo", "dst": r["dst"], "src": r["src"], "time": ap.now()},

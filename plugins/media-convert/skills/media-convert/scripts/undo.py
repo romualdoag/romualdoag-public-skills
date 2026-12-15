@@ -10,6 +10,9 @@ Per converted item:
     (times restored); the original path must be free (or be the converted file itself);
   - renamed sidecars are renamed back; extracted bitmap-subtitle `.mks` sidecars are removed (same SHA rule);
   - `beside` items: only the new file is removed (same SHA rule), the original was never moved.
+An item interrupted while committing (an earlier run crashed in commit(); the original already
+sits in media-convert-backup/) is restored hash-verified too, and refused loudly when anything
+is unverifiable - it is never silently ignored.
 Each success appends an `undo` line, so running undo twice is a no-op.
 Exit codes: 0 ok, 1 some items refused, 2 usage error.
 
@@ -260,6 +263,80 @@ def undo_item(rec, dry):
     return "undone", "restored %s" % src
 
 
+def undo_committing(rec, dry):
+    """Restore what an interrupted commit left behind.
+
+    The committing record proves apply.py reached commit(); anything restored
+    here is hash-verified first. Anything unverifiable (a converted target the
+    record cannot prove is ours, a changed backup) is REFUSED with an explicit
+    message - never silently ignored, never deleted. Returns (status, message)
+    like undo_item.
+    """
+    src, target, backup = rec["src"], rec["target"], rec.get("backup")
+    expected = rec.get("src_sha256")
+    if expected is None:
+        return "refused", ("interrupted while committing (no src_sha256 in the journal record, "
+                           "written by an older version); inspect by hand: %s" % rec["id"])
+    subs = rec.get("subtitle_sidecars") or []  # [[path, sha256]] of extracted .mks sidecars
+    for path, sha in subs:
+        if os.path.isfile(path) and io_.sha256_file(path) != sha:
+            return "refused", "subtitle sidecar changed since conversion, kept: " + path
+    if rec.get("mode") == "beside" and not backup:
+        # beside never moves the original: at most stray unverifiable outputs exist.
+        stray = [p for p in [target] + [p for p, _h in subs] if os.path.lexists(p)]
+        if dry:
+            return "dry", "would inspect %s (interrupted commit, original untouched)" % target
+        if stray:
+            return "refused", ("interrupted while committing (beside); the original was never moved "
+                               "but outputs exist that cannot be verified - inspect by hand: %s" % target)
+        return "undone", "nothing was committed for %s (interrupted commit)" % rec["id"]
+    if not backup or not os.path.isfile(backup):
+        return "refused", "interrupted while committing; backup is missing: %s" % backup
+    if io_.sha256_file(backup) != expected:
+        return "refused", "interrupted while committing; backup changed, not restoring: " + backup
+    if target != src and os.path.lexists(target):
+        # placed by the crashed run, but the committing record carries no target
+        # hash to prove it: restore nothing, refuse loudly instead of deleting it.
+        return "refused", ("interrupted while committing; converted target exists but cannot be "
+                           "verified - inspect by hand (remove it and re-run to restore): %s" % target)
+    src_ok = os.path.isfile(src) and io_.sha256_file(src) == expected
+    if not src_ok and os.path.lexists(src):
+        # src==target holding the unverifiable converted file, or an occupant:
+        # restoring would delete bytes we cannot prove are ours.
+        return "refused", ("interrupted while committing; original path holds unverifiable "
+                           "content - inspect by hand: %s" % src)
+    if dry:
+        if src_ok:
+            return "dry", "would drop the redundant verified backup of %s" % src
+        return "dry", "would restore %s from backup" % src
+    if src_ok:
+        # cross-volume crash window (backup copied, original removal pending):
+        # both copies verify, so the redundant backup goes; re-run unblocked.
+        os.remove(backup)
+        for path, _sha in subs:
+            if os.path.isfile(path):
+                os.remove(path)
+        return "undone", "original of %s already in place; redundant verified backup removed" % rec["id"]
+    os.makedirs(os.path.dirname(src), exist_ok=True)
+    try:
+        if same_dev(os.path.dirname(backup), os.path.dirname(src)):
+            os.rename(backup, src)
+        else:
+            shutil.copy2(backup, src)
+            if io_.sha256_file(src) != expected:
+                os.remove(src)
+                raise OSError("restored copy failed verification")
+            os.remove(backup)
+        if io_.sha256_file(src) != expected:
+            raise OSError("restored file does not match the original SHA-256")
+    except OSError as e:
+        return "refused", "restore of interrupted commit failed, backup kept: %s" % e
+    for path, _sha in subs:
+        if os.path.isfile(path):
+            os.remove(path)
+    return "undone", "restored %s from backup (interrupted commit)" % src
+
+
 def main(argv=None):
     ml.fix_stdio()
     ap = argparse.ArgumentParser()
@@ -315,7 +392,29 @@ def main(argv=None):
     state = io_.item_state(recs)
     todo = [r for r in recs if r.get("op") == "convert" and r.get("status") == "done"
             and state.get(r["id"]) == "done" and (not only or r["id"] in only)]
+    # items whose run was interrupted while committing (the original already sits
+    # in media-convert-backup/): restored hash-verified by undo_committing, never ignored.
+    committing = [r for r in recs if r.get("op") == "convert" and r.get("status") == "committing"
+                  and state.get(r["id"]) == "committing" and (not only or r["id"] in only)]
     ordered = list(reversed(todo))  # newest first, like the serial loop below
+    refused = 0
+
+    def _note_undone(rec):
+        io_.append_journal(plan_dir, {"op": "undo", "id": rec["id"], "status": "undone", "src": rec["src"],
+                                      "target": rec["target"]})
+        if rec.get("backup") and rec.get("backup_root"):
+            root = rec["backup_root"]
+            # the default backup folder is removed too once empty; a user-chosen folder is kept
+            stop = os.path.dirname(root) if os.path.basename(root) == "media-convert-backup" else root
+            io_.remove_if_empty_upto(os.path.dirname(rec["backup"]), stop)
+
+    for rec in reversed(committing):  # oldest interrupted first; every restore is hash-verified
+        status, msg = undo_committing(rec, a.dry_run)
+        print("[%s] %s: %s" % (rec["id"], status, msg))
+        if status == "refused":
+            refused += 1
+        elif status == "undone":
+            _note_undone(rec)
     if a.jobs == 1 or not ordered:
         for rec in ordered:
             status, msg = undo_item(rec, a.dry_run)
@@ -351,7 +450,7 @@ def main(argv=None):
     if not a.dry_run:
         io_.compact_covered_intentions(plan_dir)
         io_.write_mapping(plan_dir)
-    print("%d item(s) %s, %d refused" % (len(todo) - refused, "would be reverted" if a.dry_run else "processed", refused))
+    print("%d item(s) %s, %d refused" % (len(todo) + len(committing) - refused, "would be reverted" if a.dry_run else "processed", refused))
     return 1 if refused else 0
 
 

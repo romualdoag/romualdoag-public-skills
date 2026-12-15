@@ -2015,6 +2015,7 @@ def run(work):
     win_placeholder_noread_tests(work)
     takeout_sidecar_tests(work)
     tie_break_tests(work)
+    rollback_guard_tests(work)
     review_app_tests(work)
     s_label2_tests(work)
     review_ui_smoke_tests(work)
@@ -2754,6 +2755,115 @@ def tie_break_tests(work):
           and os.path.isfile(os.path.join(hp, "frames", "keep.jpg"))
           and not os.path.isfile(qhp)
           and os.path.isfile(os.path.join(hp, "tie_break_suggestions.json")), r.stderr[-200:])
+
+
+# ---- ROLLBACK-GUARD (#226) -------------------------------------------------------------------
+def rollback_guard_tests(work):
+    """Rollback failures are contained; merge records before it deletes.
+
+    Fails on the pre-#226 code: an exception in a rollback propagates out of
+    the worker (out of main() with --jobs 1, out of f.result() with --jobs N),
+    so write_mapping() never runs and the remaining units are skipped; and
+    --delete-export deletes the queue/sources before recording the
+    suggestions, so a failed write loses everything.
+    """
+    import unittest.mock as mock
+    import undo as und
+    MERGE = os.path.join(SCRIPTS, "merge_tie_break.py")
+    gd = os.path.join(work, "rb_guard")
+    os.makedirs(gd, exist_ok=True)
+
+    def mkfile(name, data):
+        p = os.path.join(gd, name)
+        with open(p, "wb") as fh:
+            fh.write(data)
+        return p
+
+    f1 = mkfile("u1_a.bin", b"first file of the unit")
+    f2 = mkfile("u1_b.bin", b"second file of the unit")
+    d1, d2 = f1 + ".moved", f2 + ".moved"
+    pairs = [({"path": f1, "sha256": sha_of(f1)}, d1),
+             ({"path": f2, "sha256": sha_of(f2)}, d2)]
+    real_move = ap.move_file
+
+    def fail_forward_and_back(src, dst, digest):
+        if src == f2:
+            raise RuntimeError("injected forward failure")
+        if src == d1:
+            raise RuntimeError("injected rollback failure")
+        return real_move(src, dst, digest)
+
+    # the old code lets the rollback exception escape the worker (and then
+    # main()); catch it here so the whole suite survives a fail-before run.
+    try:
+        with mock.patch.object(ap, "move_file", side_effect=fail_forward_and_back):
+            done, err = ap.apply_unit_pairs({"id": "u1"}, pairs)
+    except RuntimeError as e:
+        done, err = "raised", e
+    check("rollback-guard: apply_unit_pairs contains a rollback failure (no raise)",
+          done is None and err is not None and "ROLLBACK FAILED" in str(err)
+          and "injected forward failure" in str(err)
+          and "injected rollback failure" in str(err),
+          "done=%r err=%r" % (done, err))
+    check("rollback-guard: split unit is reported with its content intact (nothing lost silently)",
+          not os.path.lexists(d2) and os.path.isfile(f2)
+          and os.path.isfile(d1) and sha_of(d1) == pairs[0][0]["sha256"],
+          snap(gd))
+
+    r1 = {"dst": d1, "src": f1, "sha256": pairs[0][0]["sha256"]}
+    r2 = {"dst": d2, "src": f2, "sha256": sha_of(f2)}
+    real_move(f2, d2, r2["sha256"])
+
+    def fail_restore_and_back(src, dst, digest):
+        if src == d2:
+            raise RuntimeError("injected restore failure")
+        if dst == d1:
+            raise RuntimeError("injected rollback failure")
+        return real_move(src, dst, digest)
+
+    try:
+        with mock.patch.object(ap, "move_file", side_effect=fail_restore_and_back):
+            done, err = und.restore_unit([r1, r2])
+    except RuntimeError as e:
+        done, err = "raised", e
+    check("rollback-guard: restore_unit contains a rollback failure (no raise)",
+          done is None and err is not None and "ROLLBACK FAILED" in str(err),
+          "done=%r err=%r" % (done, err))
+
+    # merge records the suggestions BEFORE deleting the export: a failed write
+    # (simulated here by a directory at the suggestions path) leaves the
+    # export intact and refuses with exit 2; the old code deleted first and
+    # crashed with a traceback.
+    me = os.path.join(work, "rb_merge")
+    os.makedirs(os.path.join(me, "frames"), exist_ok=True)
+    with open(os.path.join(me, ".tie-break-export"), "w", encoding="utf-8") as fh:
+        json.dump({"tool": "media-sensitive-tie-break"}, fh)
+    frame = os.path.join(me, "frames", "%s_0.jpg" % ("d" * 16))
+    img(frame)
+    mq = write_json(os.path.join(me, "review_queue.json"),
+                    {"schema": 1, "tool": "media-sensitive-tie-break", "units": [{"id": "u1"}]})
+    write_json(os.path.join(me, "review_sources.json"), {"units": []})
+    mv = write_json(os.path.join(work, "rb_verdicts.json"), {"verdicts": [
+        {"id": "u1", "verdict": "adult", "confidence": 0.9, "model": "m"}]})
+    os.makedirs(os.path.join(me, "tie_break_suggestions.json"))
+    r = sh([sys.executable, "-I", MERGE, mq, mv, "--delete-export"])
+    check("rollback-guard: merge write failure keeps the export and refuses exit 2 (no traceback)",
+          r.returncode == 2 and "Traceback" not in r.stderr
+          and os.path.isfile(mq)
+          and os.path.isfile(os.path.join(me, "review_sources.json"))
+          and os.path.isfile(frame),
+          "rc=%s out=%s err=%s" % (r.returncode, r.stdout[-200:], r.stderr[-200:]))
+    shutil.rmtree(os.path.join(me, "tie_break_suggestions.json"))
+
+    r = sh([sys.executable, "-I", MERGE, mq, mv, "--delete-export"])
+    sugg = os.path.join(me, "tie_break_suggestions.json")
+    check("rollback-guard: merge records suggestions first, then deletes the export",
+          r.returncode == 0 and os.path.isfile(sugg)
+          and not os.path.isfile(mq)
+          and not os.path.isfile(os.path.join(me, "review_sources.json"))
+          and not os.path.exists(os.path.join(me, "frames"))
+          and not os.path.exists(sugg + ".tmp"),
+          "rc=%s out=%s err=%s" % (r.returncode, r.stdout[-200:], r.stderr[-200:]))
 
 
 # ---- apply / undo ----------------------------------------------------------------------------

@@ -27,12 +27,15 @@ Rules:
 - Queue units without a verdict keep `review` (missing is not an error).
 - `--delete-export` removes the tool-named `frames/*.jpg`, `frames/` (when
   empty afterwards), `review_queue.json` and `review_sources.json` (private
-  local paths); only `tie_break_suggestions.json` stays, now carrying the
-  queue digest (`queue_sha256`) instead of any local path. Anything else
-  found in `frames/` is preserved, never deleted. The export dir must carry
-  the `.tie-break-export` marker, `frames/` must not be a symlink, and the
-  deletions happen BEFORE the suggestions are recorded: a failed cleanup
-  refuses with exit 2 and records nothing (fix and retry).
+    local paths); only `tie_break_suggestions.json` stays, now carrying the
+    queue digest (`queue_sha256`) instead of any local path. Anything else
+    found in `frames/` is preserved, never deleted. The export dir must carry
+    the `.tie-break-export` marker and `frames/` must not be a symlink. The
+    suggestions are recorded FIRST (atomic write); only then are the queue
+    and sources deleted: a failed write records nothing and leaves the
+    export in place (exit 2, fix and retry), while a failed cleanup keeps
+    the recorded suggestions and refuses (exit 2, remove the leftovers by
+    hand).
 - If you suspect sexual content involving a child: STOP, do not export,
   share or keep investigating; report to your local authorities.
 
@@ -147,8 +150,9 @@ def main(argv=None):
            "queue_sha256": queue_sha256, "suggestions": suggestions}
     out_path = os.path.join(os.path.dirname(os.path.abspath(a.queue)),
                             "tie_break_suggestions.json")
-    leftover = None
+    frames_dir = None
     if a.delete_export:
+        # validate BEFORE anything is recorded: these refusals delete nothing
         export_root = os.path.dirname(os.path.abspath(a.queue))
         try:
             with open(os.path.join(export_root, ".tie-break-export"), encoding="utf-8") as fh:
@@ -159,10 +163,33 @@ def main(argv=None):
             refuse("refusing --delete-export: %s is not a tie-break export dir "
                    "(missing .tie-break-export marker - remove it by hand)" % export_root)
         frames_dir = os.path.join(export_root, "frames")
-        fatal = []
         if os.path.islink(frames_dir):
             refuse("refusing --delete-export: %s is a symlink - remove it by hand" % frames_dir)
-        elif os.path.isdir(frames_dir):
+        elif os.path.lexists(frames_dir) and not os.path.isdir(frames_dir):
+            refuse("refusing --delete-export: %s is not a directory - remove it by hand"
+                   % frames_dir)
+    # record the suggestions FIRST (atomic tmp + replace): a failed write must
+    # never cost the private export (the old delete-first order lost everything
+    # on a full disk). Only then are the queue and sources deleted.
+    tmp_out = out_path + ".tmp"
+    try:
+        with open(tmp_out, "w", encoding="utf-8") as fh:
+            json.dump(out, fh, indent=1, sort_keys=True, ensure_ascii=False)
+            fh.write("\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_out, out_path)
+    except OSError as exc:
+        try:
+            os.remove(tmp_out)
+        except OSError:
+            pass
+        refuse("could not record the suggestions (%s); the export was left in place - fix and retry" % exc)
+    leftover = None
+    if a.delete_export:
+        export_root = os.path.dirname(os.path.abspath(a.queue))
+        fatal = []
+        if os.path.isdir(frames_dir):
             for n in sorted(os.listdir(frames_dir)):
                 if re.match(EXPORT_FRAME_RE, n.lower()) is None:
                     continue
@@ -174,9 +201,6 @@ def main(argv=None):
                 os.rmdir(frames_dir)
             except OSError as exc:
                 leftover = "frames: %s" % exc
-        elif os.path.lexists(frames_dir):
-            refuse("refusing --delete-export: %s is not a directory - remove it by hand"
-                   % frames_dir)
         for name in ("review_queue.json", "review_sources.json"):
             try:
                 os.remove(os.path.join(export_root, name))
@@ -185,11 +209,8 @@ def main(argv=None):
             except OSError as exc:
                 fatal.append("%s: %s" % (name, exc))
         if fatal:
-            refuse("could not delete the private export (%s); the merge was NOT "
-                   "recorded - fix and retry" % "; ".join(fatal))
-    with open(out_path, "w", encoding="utf-8") as fh:
-        json.dump(out, fh, indent=1, sort_keys=True, ensure_ascii=False)
-        fh.write("\n")
+            refuse("suggestions recorded at %s, but the private export was NOT fully deleted "
+                   "(%s); remove it by hand" % (out_path, "; ".join(fatal)))
     if leftover:
         sys.stderr.write("warning: private export merged, but %s left in place "
                          "(only tool-named frames are removed)\n" % leftover)

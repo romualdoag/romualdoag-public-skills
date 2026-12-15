@@ -1091,14 +1091,41 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
 
 
 def _link_new(tmp, final):
-    """Place tmp at final without ever overwriting (hard link fails if final exists)."""
+    """Place tmp at final without ever overwriting (hard link fails if final exists).
+
+    When the filesystem cannot hard-link, the fallback copies through an
+    exclusive create (open 'xb' fails if final exists), so a file created in
+    the window can never be silently overwritten. Raises FileExistsError when
+    the target exists (an OSError, so commit() still rolls the unit back).
+    """
     try:
         os.link(tmp, final)
-        os.remove(tmp)
+    except FileExistsError:
+        raise
     except OSError:
-        if os.path.lexists(final):
-            raise
-        os.rename(tmp, final)  # filesystem without hard links
+        pass  # no hard links here (e.g. exFAT): exclusive copy below
+    else:
+        os.remove(tmp)
+        return
+    if os.path.lexists(final):
+        raise FileExistsError("target exists: %s" % final)
+    try:
+        with open(tmp, "rb") as fi, open(final, "xb") as fo:
+            shutil.copyfileobj(fi, fo, 1 << 20)
+            fo.flush()
+            os.fsync(fo.fileno())
+    except FileExistsError:
+        # created in the window between the link attempt and now: never overwrite it
+        raise FileExistsError("target exists: %s" % final)
+    try:
+        shutil.copystat(tmp, final)
+    except OSError:
+        try:
+            os.remove(final)
+        except OSError:
+            pass
+        raise
+    os.remove(tmp)
 
 
 def commit(ctx, item, base, src, target, tmp, backup, times, side=(), side_done=()):

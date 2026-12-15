@@ -461,8 +461,12 @@ def apply_unit_pairs(u, pairs):
             done.append((f, d))
             _kill_hit()
     except Exception as e:  # noqa: BLE001 - roll the unit back
-        for f, d in reversed(done):
-            move_file(d, f["path"], f["sha256"])
+        try:
+            for f, d in reversed(done):
+                move_file(d, f["path"], f["sha256"])
+        except Exception as re:  # noqa: BLE001 - a failed rollback must not escape the worker
+            return None, RuntimeError("failed: %s; ROLLBACK FAILED: %s "
+                                      "(unit left split, fix by hand)" % (e, re))
         return None, e
     return done, None
 
