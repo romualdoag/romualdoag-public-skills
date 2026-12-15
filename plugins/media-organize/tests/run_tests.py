@@ -1606,7 +1606,7 @@ def docs_audit_tests():
            "apply.py": ["mode", "apply", "dry-run", "set-file-date", "limit", "jobs"],
            "undo.py": ["dry-run", "jobs"],
            "recover_dates.py": ["search", "tz", "no-ocr", "sheets", "jobs"],
-           "review_ui.py": ["out", "profile", "export", "port", "no-browser"]}
+           "review_ui.py": ["out", "profile", "export", "force", "port", "no-browser"]}
     for f, want in cli.items():
         for opt in want:
             assert re.search(r'"--%s"' % opt, code[f]), \
