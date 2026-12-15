@@ -131,4 +131,6 @@ dry-run text are unaffected. Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibl
 4 missing/incompatible sibling, 5 stale, 6 token mismatch / missing approval,
 7 not enough space, 8 locked, 130 interrupted (Ctrl+C: journals flushed,
 re-run the same command to resume). The plugin-layout discovery (Claude Code
-marketplace cache) is UNVERIFIED - `--skills-dir` is the documented fallback.
+marketplace cache, verified #252: one folder per plugin, each versioned,
+newest first) - `--skills-dir` is the documented fallback when no sibling
+is found.

@@ -92,8 +92,9 @@ planned bytes + 2x the largest item + 1 GiB margin.
 ## Sibling discovery and versions
 
 First hit wins: `--skills-dir` / `MEDIA_SKILLS_DIR`, side by side with this
-skill, the Claude Code plugin layout (UNVERIFIED - `--skills-dir` is the
-documented fallback), then the repo checkout. Minimum versions: repair 0.1.0,
+skill, the Claude Code plugin layout (marketplace cache: one folder per
+plugin, each versioned - verified #252, newest version first), then the
+repo checkout. Minimum versions: repair 0.1.0,
 dedup 0.1.0, organize 0.1.0, sensitive 0.2.0, convert 0.1.0. Plan checks:
 dedup schema 2 + manifest/groups; organize schema 1 + tool media-organize;
 sensitive schema 1 + tool media-sensitive; convert version 1 + tool_versions.
