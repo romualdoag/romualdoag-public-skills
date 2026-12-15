@@ -385,8 +385,12 @@ def t_verify_fn_real(fail):
                                    "HOME": tmp})
         out = proc.stdout
         if "ACCEPT-good" not in out:
-            fail("real verify_pin refuses the intact archive: %s"
-                 % proc.stderr[-500:])
+            dbg = subprocess.run(
+                ["bash", "-x", "-c", "command -v bash python3 sha256sum awk wc tr; " + script],
+                capture_output=True, text=True, timeout=120,
+                env={"PATH": os.environ.get("PATH", ""), "HOME": tmp})
+            fail("real verify_pin refuses the intact archive: %s\nTRACE: %s"
+                 % (proc.stderr[-500:], dbg.stderr[-3000:]))
         if "ACCEPT-trunc" in out:
             fail("real verify_pin ACCEPTS the truncated zip (must refuse)")
         if "ACCEPT-wrong" in out:
