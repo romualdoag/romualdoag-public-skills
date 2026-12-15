@@ -409,7 +409,12 @@ QUARANTINE_DIR = "_quarentena"
 
 
 def in_dir(p, name):
-    return name in os.path.dirname(os.path.abspath(p)).split(os.sep)
+    # PATH-P11: realpath + NFC + casefold (a `_SENSIVEL` / `_QUARENTENA`
+    # folder spelled with different case, NFD bytes or through a symlink is
+    # still honoured). Fail-closed on case-sensitive volumes.
+    want = ml.nfc(name).casefold()
+    return any(ml.nfc(c).casefold() == want
+               for c in os.path.dirname(os.path.realpath(p)).split(os.sep))
 
 
 def is_sensitive(p):
@@ -526,12 +531,14 @@ def edited_original_guess(g, planned, dir_key):
 
 
 def out_inside_src(src_abs, out_abs):
-    """True when the plan folder is inside a source folder. os.path.commonpath
-    raises ValueError for paths on different drives (native Windows: the library
-    on D:, the plan on C:) - those can never contain each other, so False."""
+    """True when the plan folder is inside a source folder (realpath + NFC +
+    casefold: a source spelled with different case, NFD bytes or through a
+    symlink still refuses an --out under it; fail-closed).
+    Native Windows: paths on different drives can never contain each other,
+    so False (path_inside compares lexically and never raises for that)."""
     try:
-        return os.path.commonpath([src_abs, out_abs]) == src_abs
-    except ValueError:
+        return ml.path_inside(out_abs, src_abs)
+    except (ValueError, OSError):
         return False
 
 
@@ -839,8 +846,11 @@ def main():
             else:
                 rel = os.path.relpath(g["dir"], g["root"])
                 parts = [x for x in rel.split(os.sep) if x != "."]
-                if g["sensitive"] and SENSITIVE_DIR in parts:  # already segregated in the source
-                    parts = parts[parts.index(SENSITIVE_DIR) + 1:]
+                # PATH-P11: already segregated in the source (any case/NFD spelling).
+                sens_idx = next((i for i, x in enumerate(parts)
+                                 if ml.nfc(x).casefold() == ml.nfc(SENSITIVE_DIR).casefold()), None)
+                if g["sensitive"] and sens_idx is not None:
+                    parts = parts[sens_idx + 1:]
                 folder = os.path.join(sroot, *parts)
             base = d["datetime"].strftime("%Y-%m-%d_%H%M%S")
             buckets[(folder, base.lower())].append(g)

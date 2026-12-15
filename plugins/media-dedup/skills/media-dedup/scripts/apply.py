@@ -76,8 +76,10 @@ def now():
 
 
 def is_under(path, folder):
-    path, folder = os.path.abspath(path), os.path.abspath(folder)
-    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+    # PATH-P11: realpath + NFC + casefold via the shared helper (a reference
+    # folder spelled with different case/NFD bytes, or reached through a
+    # symlink, still protects its files).
+    return ml.path_inside(path, folder)
 
 
 def read_journal(path):

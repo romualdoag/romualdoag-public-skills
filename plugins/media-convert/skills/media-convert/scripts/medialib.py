@@ -101,6 +101,40 @@ def is_in_photos_library(path):
     return photos_library_hit(path) is not None
 
 
+# ------------------------------------------------------------ path comparisons (PATH-P11)
+def norm_path_key(p):
+    """Canonical comparison key for one filesystem path: realpath (resolves
+    symlinks, so a guard cannot be dodged through a link) + NFC (macOS
+    writes NFD bytes on disk) + casefold (os.path.normcase is identity on
+    macOS and POSIX, so compare case-insensitively everywhere instead:
+    fail-closed, like the --exclude-list keys). Lexical only: never reads
+    the files."""
+    p = os.fspath(p)
+    try:
+        rp = os.path.realpath(p)
+    except OSError:
+        rp = os.path.abspath(p)
+    return unicodedata.normalize("NFC", rp).casefold()
+
+
+def path_inside(path, folder):
+    """True when `path` is `folder` itself or lives under it (separator-aware).
+
+    Both sides go through norm_path_key (realpath + NFC + casefold), so a
+    reference/quarantine/source folder spelled with different case, NFD bytes
+    or through a symlink still protects what is under it. Fail-closed: on a
+    case-sensitive volume a case variant counts as inside (the file is kept,
+    never moved) rather than risk touching a protected file."""
+    p = norm_path_key(path)
+    f = norm_path_key(folder)
+    if p == f:
+        return True
+    base = f.rstrip(os.sep)
+    if not base:  # `folder` is a filesystem root (POSIX "/"): every absolute path is inside
+        return p.startswith(os.sep)
+    return p.startswith(base + os.sep)
+
+
 def refuse_if_photos_library(*paths, what="path"):
     """Exit with code 1 and a clear message if ANY path is inside a *.photoslibrary bundle.
     Call it for every source, destination, backup and quarantine folder BEFORE touching anything."""

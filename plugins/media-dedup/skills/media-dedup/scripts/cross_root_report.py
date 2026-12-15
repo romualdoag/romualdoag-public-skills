@@ -22,6 +22,9 @@ import json
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import medialib as ml  # noqa: E402
+
 CSV_COLUMNS = ["group", "tier", "n_sources", "keeper_path", "keeper_source",
                "member_path", "member_source", "member_action", "reason"]
 
@@ -46,13 +49,16 @@ def default_label(root):
 
 
 def norm(p):
-    return os.path.normcase(os.path.abspath(p))
+    # PATH-P11: normcase is identity on macOS (and POSIX), so a root spelled
+    # with different case or NFD bytes never matched its own label or members.
+    # Canonical key: realpath + NFC + casefold (shared helper, fail-closed).
+    return ml.norm_path_key(p)
 
 
 def inside(path, root):
     """True when path is root itself or below it (separator-aware)."""
     try:
-        return os.path.commonpath([norm(path), norm(root)]) == norm(root)
+        return ml.path_inside(path, root)
     except (ValueError, OSError):
         return False
 
@@ -119,9 +125,9 @@ def cross_root_rows(plan, labels):
     """(rows, summary) for groups spanning 2+ roots. Pure function of plan."""
     roots = plan["roots"]
     # Keys arrive norm()ed from the CLI but raw from direct callers (tests);
-    # norm() is idempotent, so normalize once: on Windows normcase lowercases
-    # and swaps separators, and an un-normalized key would otherwise miss its
-    # explicit label and fall back to the basename ('icloud' != 'iCloud').
+    # norm() is idempotent, so normalize once: an un-normalized key (case,
+    # NFD or symlink variant) would otherwise miss its explicit label and
+    # fall back to the basename ('icloud' != 'iCloud').
     labels = {norm(k): v for k, v in labels.items()}
     rows = []
     wins = {}
