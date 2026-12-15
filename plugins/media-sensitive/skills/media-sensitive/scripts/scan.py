@@ -60,23 +60,13 @@ Usage:
   --mock FILE          classifier scores from a JSON file (tests only; see classify.py)
   --gpu-provider NAME  opt-in onnxruntime ExecutionProvider: cpu (default),
                        auto (first available of CUDA, DirectML, CoreML, else
-                       CPU), cuda (NVIDIA, Linux/Windows), dml (= directml,
-                       Windows), or coreml (macOS). A requested GPU backend runs
-                       only when the installed onnxruntime build provides it;
-                       otherwise the scan warns and falls back to CPU. No new
-                       dependency: GPU builds (e.g. onnxruntime-gpu) are never
-                       required. Recorded in plan.json/units.jsonl, so changing
-                       it reprocesses every unit. CI runs CPU + --mock only.
-  --gpu-concurrency N  max simultaneous GPU inference runs on the shared
-                       session (default 1, S-GPUMEM #223: N --jobs threads
-                       infer on one CUDA context and the arena peaks with
-                       concurrency, so the default is conservative - opt in
-                       higher only with VRAM to spare; CPU inference is never
-                       capped). Recorded in plan.json/units.jsonl.
-  --gpu-mem-limit LIM  cap the CUDA arena, e.g. 8GB, 512MB or bytes (default:
-                       none). The arena strategy is always kSameAsRequested on
-                       CUDA (grow only by what was asked, never doubling on a
-                       peak). CPU runs ignore both knobs.
+                       CPU), cuda, dml (= directml, Windows), or coreml
+                       (macOS). A requested GPU backend runs only when the
+                       installed onnxruntime build provides it; otherwise the
+                       scan warns and falls back to CPU. No new dependency:
+                       GPU builds (e.g. onnxruntime-gpu) are never required.
+                       Recorded in plan.json/units.jsonl, so changing it
+                       reprocesses every unit. CI runs CPU + --mock only.
   --progress on|off    stderr progress lines (default: on): `walk: N files`,
                        `exiftool: batch i/k`, per-unit `unidades: [i/N]
                        (f frames) Ts, ETA ~Ms`, plus a heartbeat every 30 s
@@ -114,10 +104,7 @@ Checkpoint + resume: every scanned capture unit is appended to units.jsonl in
 at most the units still in flight). Re-running the same command reuses the
 journal lines whose files are untouched (same paths, sizes and mtimes) and
 whose inference settings match (thresholds, second opinion, sampling, blur,
-time zone, GPU provider/memory, models) - compared by effective behaviour, so
-a journal written before a newer setting existed still resumes when the
-current run uses that setting's default; anything else is rescanned. A Ctrl+C
-closes the journal
+time zone, models); anything else is rescanned. A Ctrl+C closes the journal
 cleanly and the next run continues; a changed threshold reprocesses every unit
 with a warning. Interrupting mid-run and resuming produces byte-identical
 plan.json/report.csv to the uninterrupted run, for any --jobs N. On success
@@ -474,7 +461,6 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
     members = g["members"]
     hw = hwstate["method"] if hwstate else None
     notes = []
-    infer_errors = 0  # S-GPUMEM (#223): inference failures fail the unit, never the run
     has_other_image = any(ext_of(p) not in ml.VIDEO_EXT and ext_of(p) not in ml.RAW_EXT for p in members)
     frame_rows, member_results = [], []
     best = {"key": None, "png": None}
@@ -496,7 +482,6 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
             notes.append("RAW %s not decoded: its JPEG/HEIC sibling is scanned instead" % base)
             continue
         rows, failed = [], 0
-        member_infer_before = infer_errors
         if is_video:
             dur = (durations or {}).get(path) or fr.probe_duration(path)
             if dur is None:
@@ -523,19 +508,9 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
             pairs = [(idx, png) for idx, (ok, png) in enumerate(zip(oks, pngs)) if ok]
             failed = len(times) - len(pairs)
             if pairs:
-                try:
-                    results = backend.classify_batch(
-                        [(base, idx, png) for idx, png in pairs], batch=a.infer_batch)
-                except Exception as exc:
-                    # S-GPUMEM (#223): a CUDA/cuDNN/OOM error fails these
-                    # frames (warn, basename only), never the run.
-                    sys.stderr.write("warning: inference failed for %s (%d frame(s) skipped: %s)\n"
-                                     % (base, len(pairs), exc))
-                    notes.append("%s: inference failed for %d of %d frames, skipped (%s)"
-                                 % (base, len(pairs), len(times), exc))
-                    infer_errors += len(pairs)
-                    results = []
-                for (idx, png), res in zip(pairs, results):
+                for (idx, png), res in zip(
+                        pairs, backend.classify_batch([(base, idx, png) for idx, png in pairs],
+                                                      batch=a.infer_batch)):
                     row = {"file": base, "i": idx, "t": rnd(times[idx]),
                            "det_core": rnd(res["det_core"]),
                            "det_body": rnd(res["det_body"]), "det_covered": rnd(res["det_covered"]),
@@ -550,18 +525,7 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
                 if not ok:
                     failed += 1
                     continue
-                try:
-                    res = backend.classify(base, idx, png)
-                except Exception as exc:
-                    # S-GPUMEM (#223): like the video path above: fail the
-                    # frame (warn, basename only), never the run.
-                    sys.stderr.write("warning: inference failed for %s frame %d (skipped: %s)\n"
-                                     % (base, idx, exc))
-                    notes.append("%s: inference failed for frame %d, skipped (%s)" % (base, idx, exc))
-                    infer_errors += 1
-                    if os.path.exists(png):
-                        os.remove(png)
-                    continue
+                res = backend.classify(base, idx, png)
                 row = {"file": base, "i": idx, "t": rnd(t), "det_core": rnd(res["det_core"]),
                        "det_body": rnd(res["det_body"]), "det_covered": rnd(res["det_covered"]),
                        "second": rnd(res["second"]), "top": res["top"]}
@@ -574,15 +538,11 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
             tier, reason = tiers.unit_tier(rows, th, is_video)
             member_results.append((tier, reason))
             frame_rows += rows
-        elif infer_errors > member_infer_before:
-            notes.append("%s: no frame could be classified - inference failed, not scanned" % base)
         else:
             notes.append("%s: no frame could be decoded - not scanned" % base)
     if member_results:
         tier, reason = max(member_results, key=lambda r: tiers.RANK[r[0]])
         # several members of a unit are all scanned: the most severe tier wins
-    elif infer_errors:
-        tier, reason = "review", "no frame could be classified - inference failed, not scanned"
     else:
         tier, reason = "review", "no frame could be decoded - not scanned"
     thumb = None
@@ -807,49 +767,13 @@ def journal_settings(a, th, second_on, backend, hw_requested="off", hw_used="cpu
 
 
 def header_diff(old, new):
-    """Setting keys whose journal header disagrees with this run (empty = resume).
-
-    Compared by effective behaviour (S-GPUMEM #223): a key added after resume
-    shipped behaves exactly like its default on journals written before it
-    existed, so absence must not invalidate them. `tie_break` is export-only
-    (reusing units is safe either way) and stays out of the comparison."""
+    """Setting keys whose journal header disagrees with this run (empty = resume)."""
     if not isinstance(old, dict):
         return ["unreadable journal header"]
     if old.get("schema") != JOURNAL_SCHEMA or old.get("tool") != "media-sensitive" \
             or old.get("version") != VERSION:
         return ["journal from another tool version"]
-    return sorted(k for k in new if effective_header(old).get(k) != effective_header(new).get(k))
-
-
-# S-GPUMEM (#223): keys added after resume shipped, with the value an older
-# journal implicitly had. A missing key backfills to its default instead of
-# invalidating the journal (hwaccel from S-PERF #215, GPU knobs from S-GPU
-# #182 and S-GPUMEM #223); only a real behavioural difference reprocesses.
-HEADER_BACKFILL = {
-    "dense_rate": None,
-    "hwaccel": "off", "hwaccel_used": "cpu",
-    "mock": None, "models_dir": None,
-}
-CLASSIFIER_BACKFILL = {
-    "gpu_provider": "cpu", "gpu_used": "cpu",
-    "execution_providers": [classify.CPU_EP],
-    "gpu_concurrency": classify.GPU_INFER_CONCURRENCY_DEFAULT,
-    "gpu_mem_limit": None,
-    "arena_extend_strategy": classify.CUDA_ARENA_EXTEND_STRATEGY,
-}
-HEADER_IGNORED = ("tie_break",)  # export-only; reusing units is safe
-
-
-def effective_header(h):
-    """Header with backfilled defaults and export-only keys dropped."""
-    out = {k: v for k, v in (h or {}).items() if k not in HEADER_IGNORED}
-    for k, v in HEADER_BACKFILL.items():
-        out.setdefault(k, v)
-    cinfo = dict(out.get("classifier") or {})
-    for k, v in CLASSIFIER_BACKFILL.items():
-        cinfo.setdefault(k, v)
-    out["classifier"] = cinfo
-    return out
+    return sorted(k for k in new if old.get(k) != new[k])
 
 
 def load_journal(path):
@@ -1160,13 +1084,6 @@ def main(argv=None):
                     help="opt-in onnxruntime ExecutionProvider (default: cpu; auto tries "
                          "CUDA/DirectML/CoreML then CPU; a missing GPU backend warns and "
                          "falls back to CPU)")
-    ap.add_argument("--gpu-concurrency", type=int, default=None,
-                    help="max simultaneous GPU inference runs on the shared session "
-                         "(default: 1; higher needs more VRAM; CPU inference is never "
-                         "capped; recorded in plan.json/units.jsonl)")
-    ap.add_argument("--gpu-mem-limit", default=None,
-                    help="cap the CUDA arena, e.g. 8GB, 512MB or bytes "
-                         "(default: none; arena is always kSameAsRequested)")
     ap.add_argument("--progress", choices=("on", "off"), default="on",
                     help="stderr progress lines (default: on); stdout/plan.json identical either way")
     ap.add_argument("--export-review", default=None)
@@ -1179,14 +1096,6 @@ def main(argv=None):
         ap.error("--extract-batch must be >= 1")
     if (a.infer_batch or 0) < 1:
         ap.error("--infer-batch must be >= 1")
-    gpu_concurrency = classify.GPU_INFER_CONCURRENCY_DEFAULT \
-        if a.gpu_concurrency is None else a.gpu_concurrency
-    if gpu_concurrency < 1:
-        ap.error("--gpu-concurrency must be >= 1")
-    try:
-        gpu_mem_limit = classify.parse_gpu_mem_limit(a.gpu_mem_limit)
-    except ValueError as exc:
-        sys.exit("bad --gpu-mem-limit: %s" % exc)
     if not a.mock:
         rc = _maybe_reexec(sys.argv[1:] if argv is None else argv)
         if rc:
@@ -1237,9 +1146,7 @@ def main(argv=None):
 
     try:
         backend = classify.load_backend(a.mock, a.models_dir, second_opinion=not a.no_second_opinion,
-                                        gpu_provider=a.gpu_provider,
-                                        gpu_concurrency=gpu_concurrency,
-                                        gpu_mem_limit=gpu_mem_limit)
+                                        gpu_provider=a.gpu_provider)
     except classify.BackendUnavailable as exc:
         sys.stderr.write(
             "Cannot scan: %s\nNothing was guessed or scanned. Fix with:\n"
@@ -1248,17 +1155,9 @@ def main(argv=None):
                 exc, os.path.join(HERE, "check_prereqs.sh"), os.path.join(HERE, "fetch_models.py")))
         return 3
     except ValueError as exc:
-        sys.exit("bad gpu option: %s" % exc)
+        sys.exit("bad --gpu-provider: %s" % exc)
     if getattr(backend, "gpu_warning", None):
         sys.stderr.write("warning: %s\n" % backend.gpu_warning)
-    if getattr(backend, "gpu_used", "cpu") != "cpu":
-        # One line for the owner's VRAM before/after measurements (#223).
-        sys.stderr.write(
-            "gpu: provider %s (requested %s), inference concurrency %d, arena %s%s\n" % (
-                backend.gpu_used, backend.gpu_requested, backend.gpu_concurrency,
-                backend.arena_extend_strategy,
-                (", mem cap %d bytes" % backend.gpu_mem_limit)
-                if backend.gpu_mem_limit else ""))
     try:
         hw_requested = fr.normalize_hwaccel(a.hwaccel)
     except ValueError as exc:
