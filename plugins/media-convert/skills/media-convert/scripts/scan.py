@@ -203,15 +203,26 @@ PLAN_VERSION = 1
 # (N2) - recomputing them keeps resume correct when time passes or flags
 # change between runs. The shared content cache (X03) is untouched by this.
 UNITS_JOURNAL = "units.jsonl"
-JOURNAL_VERSION = 1
+JOURNAL_VERSION = 2  # 2: records carry the full P6 identity
+                     # (real+size+mtime_ns+ctime_ns+ino+dev); older journals
+                     # never match (v gate) and are reprocessed from scratch.
 VOLATILE_RULES = frozenset({"N0", "N2", "N3"})
+# CODE_VERSION: bump when the conversion decisions change without a settings or
+# tool change (the journal fingerprint folds it in, P6: a code upgrade never
+# reuses probe results computed by older decisions).
+CODE_VERSION = 1
 # Test-only seam: when set to N, the scan raises KeyboardInterrupt after N
 # phase-3 units, simulating a Ctrl+C mid-run (the fail-before resume test).
 FAIL_AFTER_ENV = "MEDIA_CONVERT_SCAN_FAIL_AFTER"
 
 
 def settings_fingerprint(st):
-    """Short hash of every decision-affecting setting (X-RESUME #147)."""
+    """Short hash of every decision-affecting setting (X-RESUME #147), plus the
+    tool versions and CODE_VERSION (P6): an ffmpeg/ffprobe/exiftool upgrade, a
+    libx265 appearance/disappearance, or a decision-code change never reuses
+    probe results computed under older tools. Callers pass them inside `st`
+    ("tool_versions"/"code_version" keys); a settings dict without them
+    fingerprints exactly as before."""
     snap = {k: v for k, v in st.items() if k != "exclude_list_unmatched"}
     return hashlib.sha256(json.dumps(snap, sort_keys=True, ensure_ascii=True,
                                      default=str).encode("utf-8")).hexdigest()[:16]
@@ -281,20 +292,42 @@ def compact_unit_journal(path):
             os.remove(tmp)
 
 
-def append_unit_record(fh, root, rel, kind, size, mtime_ns, fingerprint, item):
+def append_unit_record(fh, root, rel, kind, size, mtime_ns, fingerprint, item,
+                       real=None, ctime_ns=None, ino=None, dev=None):
     rec = {"v": JOURNAL_VERSION, "root": root, "rel": rel, "kind": kind,
            "size": size, "mtime_ns": mtime_ns, "rule": item.get("rule"),
            "settings": fingerprint, "item": item}
+    if real is not None:  # P6 full identity; older readers ignore the extras
+        rec.update({"real": real, "ctime_ns": ctime_ns, "ino": ino, "dev": dev})
     fh.write(json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n")
     fh.flush()
     os.fsync(fh.fileno())
 
 
 def journal_reusable(rec, kind, size, mtime_ns):
-    """True when the journaled item can be reused as-is (X-RESUME #147)."""
-    return (rec.get("kind") == kind == "file"
+    """True when the journaled item can be reused as-is (X-RESUME #147).
+
+    The legacy gate (kind + rule + size + mtime_ns) still applies, and when the
+    record carries a root/rel the live file is re-stat'ed and its FULL identity
+    (realpath + size + mtime_ns + ctime_ns + inode + device, P6) must match the
+    record: a same-size edit with a restored mtime, a replaced inode, or a
+    symlink swap is reprocessed, never resumed. Records without root/rel (pure
+    unit-test shapes) keep the legacy gate only."""
+    if not (rec.get("kind") == kind == "file"
             and rec.get("rule") not in VOLATILE_RULES
-            and rec.get("size") == size and rec.get("mtime_ns") == mtime_ns)
+            and rec.get("size") == size and rec.get("mtime_ns") == mtime_ns):
+        return False
+    root, rel = rec.get("root"), rec.get("rel")
+    if root is None or rel is None:
+        return True
+    if rec.get("ctime_ns") is None or rec.get("ino") is None or rec.get("dev") is None:
+        return False  # pre-P6 record shape: reprocess once, then it is rewritten
+    cur = ml.file_ident(os.path.join(root, rel))
+    if cur is None:
+        return False
+    return (cur[0] == rec.get("real", cur[0])
+            and cur[1:] == (rec.get("size"), rec.get("mtime_ns"),
+                            rec.get("ctime_ns"), rec.get("ino"), rec.get("dev")))
 
 
 def fail_after_limit():
@@ -912,7 +945,8 @@ def scan(a):
         if incr_since_ns is None:
             _stderr("incremental: no prior state - probing everything "
                     "(pointer saved for the next run)")
-    shash = settings_fingerprint(st)
+    shash = settings_fingerprint({**st, "tool_versions": versions,
+                                   "code_version": CODE_VERSION})
     os.makedirs(a.out, exist_ok=True)
     jpath = os.path.join(os.path.abspath(a.out), UNITS_JOURNAL)
     compact_unit_journal(jpath)
@@ -923,6 +957,10 @@ def scan(a):
         _stderr("[scan 3/4] resume: settings changed, %d journaled unit(s) reprocessed" % len(last_any))
     fail_after = fail_after_limit()
     # Serial pass: journal reuse is a cheap stat compare, done in walk order.
+    # The journal identity is the pre-probe stat (P6 stat-before, same
+    # discipline as the shared cache): a file that changes mid-probe is
+    # journaled with the stat the probe started from, so the next run sees the
+    # mismatch and reprocesses instead of reusing a torn probe.
     items: list = [None] * len(entries)
     by_pos = {}
     probe_args = []  # (pos, i, root, kind, p): units the pool must probe
@@ -931,11 +969,15 @@ def scan(a):
     for pos, (i, root, kind, p) in enumerate(entries):
         rel = nfc(os.path.relpath(p, root))
         if kind == "file":
-            size, mtime_ns = pre[p][1].st_size, pre[p][1].st_mtime_ns
+            ident = ml.file_ident(p)
+            if ident is None:  # vanished between walk and probe: probe it, never journal it
+                size, mtime_ns = pre[p][1].st_size, pre[p][1].st_mtime_ns
+                ident = (os.path.realpath(p), size, mtime_ns, 0, 0, 0)
+            size, mtime_ns = ident[1], ident[2]
             if mtime_ns and mtime_ns > max_ns:
                 max_ns = mtime_ns
         else:
-            size, mtime_ns = None, None
+            size, mtime_ns, ident = None, None, None
         rec = prev.get((root, rel, kind))
         # --since: re-probe hits touched after the cutoff (bounded rescan);
         # older hits stay reused, misses always probe.
@@ -947,7 +989,7 @@ def scan(a):
         else:
             if rec is not None or (root, rel, kind) in last_any:
                 restatted += 1
-            by_pos[pos] = (rel, size, mtime_ns)
+            by_pos[pos] = (rel, size, mtime_ns, ident)
             probe_args.append((pos, i, root, kind, p))
 
     def drain(resolve):
@@ -956,10 +998,14 @@ def scan(a):
             pp.tick(n)
             pos = n - 1
             if items[pos] is None:
-                rel, size, mtime_ns = by_pos[pos]
+                rel, size, mtime_ns, ident = by_pos[pos]
                 item = resolve(pos, i, root, kind, p)
                 items[pos] = item
-                append_unit_record(jf, root, rel, kind, size, mtime_ns, shash, item)
+                if ident is not None:
+                    append_unit_record(jf, root, rel, kind, size, mtime_ns, shash, item,
+                                       ident[0], ident[3], ident[4], ident[5])
+                else:
+                    append_unit_record(jf, root, rel, kind, size, mtime_ns, shash, item)
             if fail_after and n >= fail_after:
                 raise KeyboardInterrupt("%s=%d reached" % (FAIL_AFTER_ENV, fail_after))
 

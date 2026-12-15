@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""CACHE-IDENTITY P6 (#234): verdict keys and the feature journal carry the full
+file identity (realpath+size+mtime_ns+ctime_ns+inode+dev), stats run
+before/after the work, and nothing torn is ever cached or reused.
+
+Fail-before: every check below FAILS on the pre-#234 scan.py for behavioural
+reasons (same verdict key for a replaced inode, torn verdict stored, torn
+fingerprint journaled and re-served on resume) and passes after.
+
+Run: python3 -I plugins/media-dedup/tests/test_cache_identity.py
+(Wired into run_tests.py Part 1, each module in its own process.)
+"""
+import contextlib
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "media-dedup", "scripts")
+FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
+STAMP = 1_600_000_000
+
+
+def run(cmd, **kw):
+    return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def ff(*args):
+    r = run(FF + list(args))
+    if r.returncode != 0:
+        raise RuntimeError("ffmpeg failed: " + " ".join(args) + "\n" + r.stderr)
+
+
+def backdate(root):
+    for dd, _, fs in os.walk(root):
+        for f in fs:
+            os.utime(os.path.join(dd, f), (STAMP, STAMP))
+
+
+def swap_inode(path):
+    """Replace the file with different bytes at the same size and mtime.
+
+    Same path, same size, same mtime_ns - but a new inode and ctime: the old
+    (path, size, mtime) identity cannot tell them apart, the P6 identity can.
+    """
+    st = os.stat(path)
+    with open(path, "rb") as fh:
+        data = fh.read()
+    alt = (b"Z" if data[:1] != b"Z" else b"Y") + data[1:]
+    tmp = path + ".swap"
+    with open(tmp, "wb") as fh:
+        fh.write(alt)
+    os.utime(tmp, ns=(st.st_atime_ns, st.st_mtime_ns))
+    os.replace(tmp, path)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))  # restore the mtime exactly
+
+
+def unit_of(path):
+    """A verdict-key endpoint with the full P6 identity, like scan units.
+
+    Built with os.stat only (no scan helpers), so the test also runs against
+    the pre-#234 code and fails there for behavioural reasons.
+    """
+    st = os.stat(os.path.realpath(path))
+    mask = (1 << 63) - 1
+    real = os.path.realpath(path)
+    size, mtime_ns = st.st_size, st.st_mtime_ns
+    return {"path": path, "size": size, "mtime": mtime_ns / 1e9, "real": real,
+            "mtime_ns": mtime_ns, "ctime_ns": getattr(st, "st_ctime_ns", 0),
+            "ino": getattr(st, "st_ino", 0) & mask,
+            "dev": getattr(st, "st_dev", 0) & mask}
+
+
+def journal_rec(out, path):
+    with open(os.path.join(out, "units.jsonl"), encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            rec = json.loads(line)
+            if rec.get("t") == "unit" and rec.get("path") == path:
+                return rec
+    return None
+
+
+class VKeyIdentity(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, SCRIPTS)
+        import scan as sc
+        cls.scan = sc
+
+    def test_order_independent_and_colon_safe(self):
+        sc = self.scan
+        a = {"path": "/tmp/a:b/c.jpg", "size": 10, "mtime": 1.5}
+        b = {"path": "/tmp/d.jpg", "size": 20, "mtime": 2.5}
+        self.assertEqual(sc.Cache.vkey("img", a, b), sc.Cache.vkey("img", b, a))
+        other = ({"path": "/tmp/a", "size": 1, "mtime": 1.5},
+                 {"path": "b/c.jpg:/tmp/d.jpg", "size": 20, "mtime": 2.5})
+        self.assertNotEqual(sc.Cache.vkey("img", a, b), sc.Cache.vkey("img", *other))
+
+    def test_full_identity_distinguishes_replaced_inode(self):
+        sc = self.scan
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_vkey_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        a = os.path.join(tmp, "a.jpg")
+        b = os.path.join(tmp, "b.jpg")
+        open(a, "wb").write(b"A" * 100)
+        open(b, "wb").write(b"B" * 100)
+        backdate(tmp)
+        before = sc.Cache.vkey("img", unit_of(a), unit_of(b))
+        self.assertEqual(before, sc.Cache.vkey("img", unit_of(b), unit_of(a)))
+        swap_inode(a)  # same path/size/mtime, new inode+ctime
+        after = sc.Cache.vkey("img", unit_of(a), unit_of(b))
+        self.assertNotEqual(before, after,
+                            "a replaced inode with restored mtime must change the verdict key")
+
+
+class VPutSeam(unittest.TestCase):
+    """vput only stores when both files still match the key (stat-after)."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, SCRIPTS)
+        import scan as sc
+        cls.scan = sc
+
+    def test_changed_during_decode_is_not_cached(self):
+        sc = self.scan
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_vput_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        a = os.path.join(tmp, "a.jpg")
+        b = os.path.join(tmp, "b.jpg")
+        open(a, "wb").write(b"A" * 100)
+        open(b, "wb").write(b"B" * 100)
+        backdate(tmp)
+        cache = sc.Cache(os.path.join(tmp, "c.sqlite3"))
+        try:
+            key = sc.Cache.vkey("img", unit_of(a), unit_of(b))
+            with open(a, "ab") as fh:  # the file changes while it is decoded
+                fh.write(b"more")
+            cache.vput(key, [True, "same pixels"])
+            found, _ = cache.vget(key)
+            self.assertFalse(found, "a verdict for a file that changed mid-decode "
+                                    "must not be cached (it would be re-served stale)")
+            # control: untouched files cache and hit normally
+            key2 = sc.Cache.vkey("img", unit_of(a), unit_of(b))
+            cache.vput(key2, [True, "same pixels"])
+            found2, val2 = cache.vget(key2)
+            self.assertTrue(found2, "a verdict for untouched files must be cached")
+            self.assertEqual(val2, [True, "same pixels"])
+            # control: a foreign (older-format) key is never trusted
+            cache.vput("img:garbage", [True, "x"])
+            self.assertFalse(cache.vget("img:garbage")[0],
+                             "a foreign verdict key must never be stored")
+        finally:
+            cache.close()
+
+    def test_journal_reuse_needs_full_identity(self):
+        sc = self.scan
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_jreuse_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        params = {"exact_only": False, "min_age_min": 0, "min_size_bytes": 0,
+                  "quarantine": None, "verdict": "vtest", "cache": 5}
+        a = os.path.join(tmp, "a.jpg")
+        open(a, "wb").write(b"A" * 100)
+        backdate(tmp)
+        j = sc.Journal(tmp, params)
+        try:
+            j.begin()
+            ua = {"path": a}
+            j.append([(ua, {"img": [1, 2, 3.5]})])
+            j.sync()
+            self.assertEqual(j.wrote, 1)
+        finally:
+            j.close()  # simulate a kill: no finish(), journal stays partial
+        j2 = sc.Journal(tmp, params)
+        try:
+            j2.begin()
+            self.assertEqual(j2.reuse(ua), {"img": [1, 2, 3.5]})
+            swap_inode(a)  # same path/size/mtime, new inode+ctime
+            self.assertIsNone(j2.reuse(ua), "a replaced inode with restored mtime "
+                                            "must recompute, never reuse the journal")
+        finally:
+            j2.close()
+
+
+class JournalSeam(unittest.TestCase):
+    """End to end: a file that changes while it is hashed is retried and the
+    torn fingerprint is never journaled nor re-served (DoD of #234)."""
+
+    def _lib(self, tmp):
+        lib = os.path.join(tmp, "lib")
+        os.makedirs(lib)
+        ff("-f", "lavfi", "-i", "color=red:size=96x72", "-frames:v", "1",
+           os.path.join(lib, "t.jpg"))
+        ff("-f", "lavfi", "-i", "color=green:size=96x72", "-frames:v", "1",
+           os.path.join(lib, "u1.jpg"))
+        ff("-f", "lavfi", "-i", "color=blue:size=96x72", "-frames:v", "1",
+           os.path.join(lib, "blue.jpg"))
+        backdate(lib)
+        return lib
+
+    def _main(self, sc, lib, out, cache):
+        argv = ["scan.py", lib, "--out", out, "--cache", cache,
+                "--jobs", "1", "--min-age", "0", "--no-thumbs"]
+        old = sys.argv
+        sys.argv = argv
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                sc.main()
+        except SystemExit as exc:
+            self.fail("scan exited %r" % (exc,))
+        finally:
+            sys.argv = old
+
+    def test_seam_fingerprint_never_reused(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("needs ffmpeg")
+        sys.path.insert(0, SCRIPTS)
+        import scan as sc
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_seam_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.environ["XDG_CACHE_HOME"] = os.path.join(tmp, "xdg")  # P7
+        lib = self._lib(tmp)
+        target = os.path.join(lib, "t.jpg")
+        with open(os.path.join(lib, "blue.jpg"), "rb") as fh:
+            blue = fh.read()
+        out = os.path.join(tmp, "out")
+        cache = os.path.join(tmp, "c.sqlite3")
+        orig = sc._feat_task
+        fired = []
+        target_real = os.path.realpath(target)
+
+        def seam(payload):
+            f = orig(payload)  # hash first, THEN change the file underneath
+            if payload[0] is not None and os.path.realpath(payload[0]) == target_real and not fired:
+                fired.append(1)
+                with open(target, "wb") as fh:
+                    fh.write(blue)
+            return f
+
+        sc._feat_task = seam
+        try:
+            self._main(sc, lib, out, cache)
+        finally:
+            sc._feat_task = orig
+        self.assertEqual(fired, [1], "the seam must fire exactly once")
+        fresh = sc._feat_task((target, "image", 0.0))
+        rec = journal_rec(out, target)
+        self.assertIsNotNone(rec, "the target must be journaled")
+        self.assertEqual(rec["feat"], fresh,
+                         "run 1 must journal the settled content, never the torn read")
+        # run 2 (same out + cache, no seam): the torn fingerprint must not
+        # come back - the journal holds the settled identity, so this is a hit
+        # on the right content, not a replay of the torn one.
+        self._main(sc, lib, out, cache)
+        fresh2 = sc._feat_task((target, "image", 0.0))
+        rec2 = journal_rec(out, target)
+        self.assertIsNotNone(rec2, "the target must still be journaled after resume")
+        self.assertEqual(rec2["feat"], fresh2,
+                         "run 2 must serve the settled fingerprint, never the torn one")
+        self.assertEqual(fresh2, fresh, "the settled content must be stable across runs")
+
+
+if __name__ == "__main__":
+    for tool in ("ffmpeg", "ffprobe", "exiftool"):
+        if not shutil.which(tool):
+            print("FAIL: %s not found" % tool)
+            sys.exit(1)
+    unittest.main(verbosity=2)

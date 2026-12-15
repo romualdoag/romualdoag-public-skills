@@ -138,7 +138,9 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
 JOURNAL_NAME = "units.jsonl"
-JOURNAL_SCHEMA = 1
+JOURNAL_SCHEMA = 2  # 2: file records carry the full P6 identity
+                    # (realpath+size+mtime_ns+ctime_ns+ino+dev); older journals
+                    # are reprocessed from scratch via the header check.
 # Exit code of the MEDIA_SENSITIVE_FAIL_AFTER test hook (simulated kill
 # mid-run: no cleanup, no outputs, journal left as-is for the resume run).
 FAIL_EXIT = 42
@@ -326,11 +328,26 @@ def sha256_of(path):
     return h.hexdigest()
 
 
-def file_rec(path, root, role, cache=None, min_age_s=0):
-    st = os.stat(path)
+def file_rec(path, root, role, cache=None, min_age_s=0, ident=None):
+    """One files[]/sidecars[] record: stat identity + SHA-256.
+
+    `ident` (an ml.file_ident tuple) pins the recorded identity to a stat taken
+    BEFORE the expensive work (P6 stat-before): the hash is always read fresh,
+    but the size/mtime/ctime/inode/device describe the bytes the inference ran
+    on. A file that changes mid-inference is therefore journaled with its
+    pre-work identity, so the next run sees the mismatch and recomputes
+    instead of reusing a torn inference. Without `ident` the current stat is
+    recorded, as before.
+    """
+    if ident is None:
+        st = os.stat(path)
+        ident = (os.path.realpath(path), st.st_size, st.st_mtime_ns,
+                 getattr(st, "st_ctime_ns", 0), getattr(st, "st_ino", 0),
+                 getattr(st, "st_dev", 0))
     h = ml.sha256_cached(cache, path, min_age_s=min_age_s) if cache is not None else sha256_of(path)
     return {"path": path, "rel": os.path.relpath(path, root), "role": role,
-            "size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": h}
+            "real": ident[0], "size": ident[1], "mtime_ns": ident[2],
+            "ctime_ns": ident[3], "ino": ident[4], "dev": ident[5], "sha256": h}
 
 
 def stem_groups(files):
@@ -440,14 +457,23 @@ def _scan_unit(g, uid, backend, th, a, work, thumbs_dir, meta, tz, cache, min_ag
     own lock), so any worker count yields the same unit dict; the caller restores
     submission order and sorts before writing outputs.
     """
+    # P6 stat-before: identity of every member + sidecar BEFORE the inference
+    # runs (a file that changes mid-inference is journaled with this identity,
+    # so the next run sees the mismatch and recomputes instead of reusing a
+    # torn inference).
+    pre = {}
+    for p in g["members"] + sorted(set(g["sidecars"]) | set(g["takeouts"].values())):
+        ident = ml.file_ident(p)
+        if ident is not None:
+            pre[p] = ident
     res = scan_group(g, uid, backend, th, a, work, thumbs_dir, durations, hwstate)
     res["id"] = uid
     res["capture_date"], res["date_source"] = resolve_capture(g, meta, tz)
     res["files"] = [file_rec(p, g["root"], "video" if ext_of(p) in ml.VIDEO_EXT else "image",
-                             cache, min_age_s) for p in g["members"]]
+                             cache, min_age_s, pre.get(p)) for p in g["members"]]
     # P2: the Takeout json travels with the unit (apply renames/moves
     # files + sidecars together; a json left behind would orphan geo data).
-    res["sidecars"] = [file_rec(p, g["root"], "sidecar", cache, min_age_s)
+    res["sidecars"] = [file_rec(p, g["root"], "sidecar", cache, min_age_s, pre.get(p))
                        for p in sorted(set(g["sidecars"]) | set(g["takeouts"].values()))]
     return res
 
@@ -807,19 +833,25 @@ def load_journal(path):
     return header, jmap, torn
 
 
-def journal_hit(junit, g):
-    """True when every current member+sidecar matches the stored stat (path,
-    size, mtime_ns): the files are untouched, so the stored inference,
-    capture date and hashes are reused without re-reading a byte."""
+def journal_hit(ju, g):
+    """True when every current member+sidecar matches the stored stat (full
+    identity: realpath, size, mtime_ns, ctime_ns, ino, dev - P6): the files are
+    untouched, so the stored inference, capture date and hashes are reused
+    without re-reading a byte. Anything else (changed, replaced, vanished,
+    symlink-swapped) rescans."""
     cur_side = sorted(set(g.get("sidecars", ())) | set(g.get("takeouts", {}).values()))
-    if [f.get("path") for f in junit.get("files", [])] != list(g["members"]):
+    if [f.get("path") for f in ju.get("files", [])] != list(g["members"]):
         return False
-    if [f.get("path") for f in junit.get("sidecars", [])] != cur_side:
+    if [f.get("path") for f in ju.get("sidecars", [])] != cur_side:
         return False
     try:
-        for rec in junit["files"] + junit["sidecars"]:
-            st = os.stat(rec["path"])
-            if st.st_size != rec.get("size") or st.st_mtime_ns != rec.get("mtime_ns"):
+        for rec in ju["files"] + ju["sidecars"]:
+            cur = ml.file_ident(rec["path"])
+            if cur is None:
+                return False
+            if (cur[0] != rec.get("real", rec["path"])
+                    or cur[1:] != (rec.get("size"), rec.get("mtime_ns"),
+                                   rec.get("ctime_ns"), rec.get("ino"), rec.get("dev"))):
                 return False
     except (OSError, KeyError, TypeError):
         return False
