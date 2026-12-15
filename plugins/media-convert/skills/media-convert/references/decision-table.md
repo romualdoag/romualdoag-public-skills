@@ -1,6 +1,6 @@
 # Decision table (implemented in scripts/convlib.py, `decide()`)
 
-First match wins, top to bottom. Source of truth: plugins/media-convert/SPEC.md section 1.
+First match wins, top to bottom. Source of truth: the decision logic in `scripts/convlib.py` (`decide()`).
 
 | Id | Class | Predicate (short) |
 |---|---|---|

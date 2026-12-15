@@ -98,7 +98,7 @@ segments (and remux stream pairs) on threads — every output is written in plan
 order, so results are identical for any N. `--jobs` stays out of the plan
 settings, so resume works across N.
 
-### Plan parameters (defaults are the user's final decisions, `plan/DECISIONS.md` §media-convert)
+### Plan parameters (defaults are the user's recorded decisions, `references/decisions.md`)
 | Flag | Default | Meaning |
 |---|---|---|
 | `--output replace\|beside` | `replace` | D1: original moves to `media-convert-backup/`, never deleted |

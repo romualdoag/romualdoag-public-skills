@@ -1,7 +1,7 @@
 # Stage contracts (what feeds the next stage)
 
-Authoritative: `plugins/media-consolidate/SPEC.md` section 1. This file is the
-short operator version. User decisions (P-U1..P-U4) override the SPEC default
+Authoritative inside the installed skill: `decisions.md`. This file is the
+short operator version. User decisions (P-U1..P-U4) override the defaults
 where noted.
 
 ## 0 intake (consolidate itself)
@@ -79,7 +79,7 @@ Apply defaults are the recorded ones (replace, AAC, keep interlace, warn);
 backup goes to `media-convert-backup/` next to `DEST`. Space estimate:
 planned bytes + 2x the largest item + 1 GiB margin.
 
-## Invariants (each one is a test in `tests/run_tests.py`)
+## Invariants (each one is covered by the plugin test suite, not installed with the skill)
 
 - I1 sources are byte-identical (SHA-256 manifest) after every stage and
   after full undo (copy mode).

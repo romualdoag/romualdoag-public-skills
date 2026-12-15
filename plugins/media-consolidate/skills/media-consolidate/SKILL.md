@@ -2,7 +2,7 @@
 name: media-consolidate
 description: Consolidate several photo/video dumps (Google Takeout, Apple Photos exports, old backups, phone dumps) into one deduplicated, correctly dated library by running the sibling skills in a fixed order with a user checkpoint before every stage. Use when the user wants to merge or consolidate libraries. Plan, dry-run token, apply, full reverse undo; never deletes.
 license: MIT
-compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; Windows via WSL (native Windows runs the python flow too; the combined doctor needs bash and otherwise records the skill with a note - see `tests/test_win_native.py`).
+compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; Windows via WSL (native Windows runs the python flow too; the combined doctor needs bash and otherwise records the skill with a note).
 metadata:
   author: romualdoag
   version: "0.1.0"
@@ -29,9 +29,8 @@ the stage's own dry-run prints), **never deletes** user media, and the only
 files it writes itself are its state folder plus, in copy mode, the verified
 copies of the sources.
 
-Stage contracts, fingerprints, undo order and the test plan live in the repo:
-`plugins/media-consolidate/SPEC.md`, `plan/DECISIONS.md` (user decisions,
-do not re-ask). Per-stage details: [references/stages.md](references/stages.md).
+Stage contracts, fingerprints, undo order and the test plan live in the skill:
+`references/decisions.md` (user decisions, do not re-ask). Per-stage details: [references/stages.md](references/stages.md).
 
 ## Golden rules
 
@@ -83,7 +82,7 @@ consolidate.py scan --state STATE STAGE [stage options] [--quiet]
 # show the sibling report (report.html / review.csv); ask the stage questions
 consolidate.py dry-run --state STATE STAGE [stage options] [--quiet]  # prints CONFIRM TOKEN (recomputed from the live plan/diagnose + dry-run at apply; a hand edit refuses, exit 6)
 # pre-apply forecast from the sibling plan.json (SPACE-PLAN #207):
-python3 -I skills/media-consolidate/scripts/space_plan.py plans/NN-stage/plan.json [--mode copy|move] [--disposition rename|move|quarantine --dest DEST] [--quarantine DIR] [--backup-dir DIR] [--output replace|beside]
+python3 -I scripts/space_plan.py plans/NN-stage/plan.json [--mode copy|move] [--disposition rename|move|quarantine --dest DEST] [--quarantine DIR] [--backup-dir DIR] [--output replace|beside]
 # -> per-volume need vs free (+1 GiB margin); exit 0 fits, 7 short, 2 usage; counts only
 # ASK "Apply now?" - only an explicit yes counts
 consolidate.py apply --state STATE STAGE --confirm TOKEN [--quiet]
@@ -121,7 +120,7 @@ consolidate.py undo --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--qu
 # namespaced per stage (<stem>-<stage><ext>).
 consolidate.py report --state STATE [--shareable]
 consolidate.py status --state STATE [--json] [--shareable]  # shareable: counts only
-python3 -I skills/media-consolidate/scripts/space_plan.py PLAN_JSON [...]  # disk forecast, exit 0/7/2
+python3 -I scripts/space_plan.py PLAN_JSON [...]  # disk forecast, exit 0/7/2
 bash scripts/check_prereqs.sh --json   # this skill needs python3 only
 ```
 

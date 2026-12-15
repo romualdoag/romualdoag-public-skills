@@ -51,7 +51,7 @@ If `install_blocked` is set (Homebrew or Packman missing) show `manual_steps` to
 script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's ffmpeg-free lacks
 libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
 Native Windows without Git Bash/WSL: skip the doctor (it needs bash) and follow
-`../../QUICKSTART-WINDOWS.md` instead — one `win-setup.ps1` run provisions the same
+`references/quickstart-windows.md` instead — one `win-setup.ps1` run provisions the same
 portable tools (no admin), then `win-setup.ps1 -VerifyOnly` is the check.
 
 ### 1. Prepare sources
@@ -80,7 +80,7 @@ python3 -I scripts/scan.py SRC [SRC ...] --dest DEST --out PLAN_DIR --tz America
 ```
 Native Windows (PowerShell, no Git Bash/WSL): `py -I scripts\scan.py ...` with
 `\` separators (quote paths with spaces); sources and plan may live on
-different drives. See `../../QUICKSTART-WINDOWS.md`.
+different drives. See `references/quickstart-windows.md`.
 Options: `--tz` (zone used to convert UTC sources when the file has no offset of its own
 and no reliable GPS-derived one; default the computer's),
 `--layout year|keep` (default `year`: `DEST/YYYY/`; `keep` renames in the

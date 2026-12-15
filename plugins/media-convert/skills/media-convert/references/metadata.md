@@ -1,4 +1,4 @@
-# Metadata handling in apply.py (SPEC section 4)
+# Metadata handling in apply.py (implemented in `scripts/parity.py`)
 
 Order per item: ffmpeg writes a temp MP4 in the target folder (`-map_metadata 0 -map_chapters 0`,
 `-movflags +faststart+use_metadata_tags`, `-noautorotate`), then
@@ -31,7 +31,7 @@ stream check, or (c) changed by a planned operation named in the plan (container
 retag). `always` is reserved for (a) and for (b) fields that never hold user content. Anything that can carry user
 metadata - dates, GPS, rotation, Apple Keys (including `ContentIdentifier` / Live Photo pairing), camera make and
 model, XMP, title / description / keywords, track names, chapters, languages - is never allowlisted.
-`tests/run_tests.py` (`c06_pure`) asserts that no row fnmatches a list of such protected keys. Two row families
+The plugin test suite (not installed with the skill) asserts that no row fnmatches a list of such protected keys. Two row families
 touch dates and languages on purpose, and only for an UNSET source value: `zero_date` (source date
 `0000:00:00 00:00:00` -> zero or the source's own CreateDate) and `und_language` (`32767`/empty -> `und`). A real
 source date or language must match; `c06_pure` and the C03 parity tests assert both (`por` -> `und` FAILS, a
@@ -95,7 +95,7 @@ SHA rule as the MP4. `xsub` has no Matroska codec id and stays V3.
 
 ## Playability gate (macOS)
 
-`scripts/apple_playable.swift` (shared with media-repair via `shared/`) asks AVFoundation about the temp file. PASS
+`scripts/apple_playable.swift` (each skill carries its own copy) asks AVFoundation about the temp file. PASS
 needs exit 0, valid JSON, `isPlayable` true, no error and every video/audio track playable; anything else rejects
 the item (original untouched). On Linux or without `swift` the journal says `skipped (<reason>)`, never PASS.
 
