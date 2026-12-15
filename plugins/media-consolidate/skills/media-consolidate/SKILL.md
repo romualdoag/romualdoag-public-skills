@@ -81,7 +81,7 @@ consolidate.py status --state STATE            # stages, next action
 consolidate.py next --state STATE
 consolidate.py scan --state STATE STAGE [stage options] [--quiet]
 # show the sibling report (report.html / review.csv); ask the stage questions
-consolidate.py dry-run --state STATE STAGE [stage options] [--quiet]  # prints CONFIRM TOKEN
+consolidate.py dry-run --state STATE STAGE [stage options] [--quiet]  # prints CONFIRM TOKEN (recomputed from the live plan/diagnose + dry-run at apply; a hand edit refuses, exit 6)
 # pre-apply forecast from the sibling plan.json (SPACE-PLAN #207):
 python3 -I skills/media-consolidate/scripts/space_plan.py plans/NN-stage/plan.json [--mode copy|move] [--disposition rename|move|quarantine --dest DEST] [--quarantine DIR] [--backup-dir DIR] [--output replace|beside]
 # -> per-volume need vs free (+1 GiB margin); exit 0 fits, 7 short, 2 usage; counts only
@@ -112,7 +112,13 @@ consolidate.py rescan --state STATE STAGE [stage options] [--quiet]
 consolidate.py undo --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
 # bare `undo --to STAGE` dry-runs (dry-run default); only `--confirm TOKEN` mutates.
 # The token binds the sibling journal SHA-256s: a journal changed or deleted
-# since the dry-run is refused (exit 6) before any change.
+# since the dry-run is refused (exit 6) before any change. A 0-item convert
+# apply writes no journal (nothing to revert); legacy pending_undo records
+# without journal SHAs cannot confirm (re-run the dry-run).
+# Repair-first: rescan organize/sensitive/convert with
+# --exclude-list plans/01-repair/repair-list.csv to hold broken files out
+# (explicit; the report prints the count + hint). One --state-file is
+# namespaced per stage (<stem>-<stage><ext>).
 consolidate.py report --state STATE [--shareable]
 consolidate.py status --state STATE [--json] [--shareable]  # shareable: counts only
 python3 -I skills/media-consolidate/scripts/space_plan.py PLAN_JSON [...]  # disk forecast, exit 0/7/2

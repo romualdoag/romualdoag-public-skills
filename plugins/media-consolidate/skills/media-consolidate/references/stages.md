@@ -28,15 +28,15 @@ the stderr progress line while a single huge file stalls the per-item ticks
 
 `diagnose.py` takes ONE file and has no plan/journal/undo, so the
 orchestrator loops over every media file in the work roots and stores one
-line per file in `plans/01-repair/diagnose.jsonl` (path, size, mtime, verdict,
-explanation) with `--json --full` (the whole video, not just 10 minutes).
-Resumable: a line whose `(size, mtime)` still matches is not re-run. Output:
-`summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files).
+line per file in `plans/01-repair/diagnose.jsonl` (path, size, mtime, ctime,
+verdict, explanation) with `--json --full` (the whole video, not just 10 minutes).
+Resumable: a line whose `(size, mtime, ctime)` still matches is not re-run (P6).
+Output: `summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files).
 Fixing is NOT automated: the media-repair playbooks apply file by file.
-Honest statement of today's code: convert recomputes repair itself (R1
-`repair-first`); dedup needs no exclude list (a broken byte-copy still groups
-as `exact`, harmless); organize renames broken files like any other; the
-final report says how many are known broken.
+Repair-first (HARDEN2 #232, gap G6 closed): organize/sensitive/convert scans accept
+`--exclude-list`, and the consolidate passthrough forwards it (scan side); dedup needs
+no exclude list (a broken byte-copy still groups as `exact`, harmless). Forwarding
+stays explicit (no auto): the final report prints the count + the re-scan hint.
 
 ## 2 dedup
 

@@ -108,10 +108,20 @@ def _gb(n):
 
 
 class _Need(object):
-    """Needed bytes per volume key, with a display anchor each."""
+    """Needed bytes per volume key, with a display anchor each.
+
+    Persistent charges (backups, copies, quarantines) SUM per volume; the
+    transient convert temp file is a PEAK (the biggest 2x item). The volume
+    need is charge_sum + peak_max: while the temp exists the backups are
+    still on disk, so on one shared volume both count (SPEC 7.5). Separate
+    counters keep diff-volume plans identical (peak on the target volume
+    only) while fixing the same-volume collapse where max(sum, peak)
+    silently dropped the smaller side.
+    """
 
     def __init__(self):
         self.bytes = {}
+        self.peaks = {}
         self.anchor = {}
         self.sample = {}
         self.files = 0
@@ -126,9 +136,17 @@ class _Need(object):
     def peak(self, path, size):
         """Transient peak (convert temp file): keep the max, not the sum."""
         key = _vol_key(os.path.dirname(os.path.abspath(path)))
-        self.bytes[key] = max(self.bytes.get(key, 0), size)
+        self.peaks[key] = max(self.peaks.get(key, 0), size)
         self.anchor.setdefault(key, _anchor(path))
         self.sample.setdefault(key, path)
+
+    def need(self):
+        """{volume key: charge_sum + peak_max} (SPEC 7.5)."""
+        out = dict(self.bytes)
+        for key, peak in self.peaks.items():
+            out[key] = out.get(key, 0) + peak
+            self.anchor.setdefault(key, self.anchor.get(key, "?"))
+        return out
 
 
 def _kind(plan):
@@ -309,15 +327,16 @@ def main(argv=None):
         return EXIT_USAGE
     print("space-plan: %s plan (%d file(s), %.1f GiB planned; %s)"
           % (kind, need.files, _gb(need.planned), extra))
-    if not need.bytes:
+    totals = need.need()
+    if not totals:
         print("needs no new bytes (same-volume moves/renames)")
         print("result: OK")
         return EXIT_OK
     short = []
-    dupes = Counter(need.anchor.get(k, "?") for k in need.bytes)
+    dupes = Counter(need.anchor.get(k, "?") for k in totals)
     seen = Counter()
-    for key in sorted(need.bytes, key=lambda k: str(need.anchor.get(k))):
-        want = need.bytes[key]
+    for key in sorted(totals, key=lambda k: str(need.anchor.get(k))):
+        want = totals[key]
         anchor = need.anchor.get(key, "?")
         if dupes[anchor] > 1:  # same anchor (e.g. `/`), different volumes
             seen[anchor] += 1

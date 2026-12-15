@@ -99,12 +99,14 @@ ALLOWLIST = {
     "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
-                 "--layout", "--video-local",
+                 "--layout", "--video-local", "--exclude-list",
                  "--incremental", "--since", "--state-file"},
     "sensitive": {"--disposition", "--tiers", "--no-second-opinion", "--mock",
+                  "--exclude-list",
                   "--incremental", "--since", "--state-file"},
     "convert": {"--profile", "--output", "--ac3", "--deinterlace", "--recompress",
                 "--preset", "--crf", "--min-saving", "--include-revisar",
+                "--exclude-list",
                 "--incremental", "--since", "--state-file"},
 }
 # Never forwarded to a sibling apply/scan (our own --confirm/--apply govern that).
@@ -118,7 +120,7 @@ OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "
                   "--reference", "--min-age", "--tz", "--dest", "--work",
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
                   "--to", "--confirm", "--reason",
-                  "--since", "--state-file"}
+                  "--since", "--state-file", "--exclude-list"}
 
 SKIP_RULES = {
     "intake": "only with --work-mode in-place",
@@ -229,11 +231,16 @@ def _pid_alive(pid):
             k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
             k32.WaitForSingleObject.restype = wintypes.DWORD
             k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.GetLastError.restype = wintypes.DWORD
             SYNCHRONIZE = 0x00100000
             WAIT_TIMEOUT = 258
+            ERROR_ACCESS_DENIED = 5
             h = k32.OpenProcess(SYNCHRONIZE, False, pid)
             if not h:
-                return False
+                # Access denied means the pid exists but belongs to another
+                # user (e.g. sudo): the lock holder is alive, not stale.
+                # Only a missing pid reads as dead here.
+                return k32.GetLastError() == ERROR_ACCESS_DENIED
             try:
                 return k32.WaitForSingleObject(h, 0) == WAIT_TIMEOUT
             finally:
@@ -242,6 +249,11 @@ def _pid_alive(pid):
             return False
     try:
         os.kill(pid, 0)
+        return True
+    except PermissionError:
+        # EPERM: the pid exists but belongs to another user (e.g. sudo) -
+        # the lock holder is alive, so the lock must be honoured. Only
+        # ESRCH (no such process) reads as dead.
         return True
     except (OSError, ValueError):
         return False
@@ -708,13 +720,46 @@ def estimate_bytes(state, stage):
             same = True
         return 0 if same else dir_size(roots)
     if stage == "convert":
-        roots = stage_roots(state, stage)
-        vids, biggest = 0, 0
-        for _rel, size, _mt in walk_files(roots):
-            vids += size
-            biggest = max(biggest, size)
+        # SPEC 7.5: sum of PLANNED item sizes (backup keeps every original) +
+        # the convert per-item 2x + 1 GiB rule. Read the plan when one exists
+        # (re-encode/remux sizes only); fall back to the DEST walk for a
+        # convert apply without a sibling scan (same shape, overestimates).
+        planned = _planned_convert_sizes(state)
+        if planned is not None:
+            vids, biggest = planned
+        else:
+            roots = stage_roots(state, stage)
+            vids, biggest = 0, 0
+            for _rel, size, _mt in walk_files(roots):
+                vids += size
+                biggest = max(biggest, size)
         return vids + 2 * biggest + (1 << 30)  # backup + per-item 2x + 1 GiB margin
     return 0
+
+
+def _planned_convert_sizes(state):
+    """(sum, biggest) of planned convert work items; None without a plan."""
+    try:
+        with open(sibling_plan_file(state, "convert"), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    items = plan.get("items")
+    if not isinstance(items, list):
+        return None
+    vids, biggest = 0, 0
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        if item.get("class") not in ("remux", "reencode"):
+            continue
+        try:
+            size = int(item.get("size") or 0)
+        except (TypeError, ValueError):
+            continue
+        vids += size
+        biggest = max(biggest, size)
+    return vids, biggest
 
 
 def dir_size(roots):
@@ -805,12 +850,18 @@ def safe_member_path(base, member):
 
 
 def _source_stat(path):
-    """(size, mtime_ns) of a source path itself (file, archive or dir); None on error."""
+    """(size, mtime_ns, ctime_ns) of a source path itself; None on error.
+
+    P6: the archive fast path must not reuse a listing on (size, mtime)
+    alone - a rewrite that restores size+mtime (or a swapped inode) would
+    silently reuse a stale member list. ctime cannot be set from userland,
+    so any rewrite bumps it and forces a re-list.
+    """
     try:
         st = os.stat(path)
     except OSError:
         return None
-    return [st.st_size, st.st_mtime_ns]
+    return [st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0)]
 
 
 HEARTBEAT_EVERY_S = 30.0  # manifest heartbeat cadence during intake apply (X-PAR #167)
@@ -1188,7 +1239,8 @@ def do_scan_intake(state, jobs=1):
     (skips first, then items, then a source boundary marker; every line
     flushed, fsync every 200 lines). A re-run after an interruption re-lists
     folders and single files (cheap, always fresh) and reuses the journaled
-    items of archives whose own stat still matches - member metadata is
+    items of archives whose own (size, mtime_ns, ctime_ns) stat still matches
+    (P6: ctime catches rewrites that restore size+mtime) - member metadata is
     frozen while the archive is unchanged, so only the age gate can have
     moved, and journaled skips are re-resolved with the resume-time clock.
     The resumed plan.json is identical to an uninterrupted run.
@@ -1500,7 +1552,9 @@ def _load_repair_journal(path):
     """Read back a (possibly torn) repair journal: last complete line wins.
 
     Keys each record by path; torn or malformed lines are skipped. Returns
-    {path: (size, mtime, record)}.
+    {path: (size, mtime, ctime, record)}; pre-HARDEN2 lines without "ctime"
+    come back with ctime None (never reused: re-diagnosed once, then
+    rewritten with ctime).
     """
     prev = {}
     try:
@@ -1514,7 +1568,8 @@ def _load_repair_journal(path):
                     continue
                 if isinstance(r, dict) and r.get("path") is not None:
                     try:
-                        prev[r["path"]] = (r["size"], r["mtime"], r)
+                        prev[r["path"]] = (r["size"], r["mtime"],
+                                           r.get("ctime"), r)
                     except KeyError:
                         continue
     except OSError:
@@ -1566,8 +1621,9 @@ def do_scan_repair(state):
                 except OSError:
                     continue
                 old = prev.get(path)
-                if old is not None and (old[0], old[1]) == (st.st_size, st.st_mtime_ns) \
-                        and _repair_reusable(old[2]):
+                if old is not None and (old[0], old[1], old[2]) == \
+                        (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0)) \
+                        and _repair_reusable(old[3]):
                     continue  # journaled already: the line stays in the file
                 maybe_crash()
                 # P-U2: the whole video is decoded (thorough by default; correctness first)
@@ -1583,7 +1639,9 @@ def do_scan_repair(state):
                 else:
                     verdict = "ERROR"
                 out.write(json.dumps({"path": path, "size": st.st_size,
-                                      "mtime": st.st_mtime_ns, "verdict": verdict,
+                                      "mtime": st.st_mtime_ns,
+                                      "ctime": getattr(st, "st_ctime_ns", 0),
+                                      "verdict": verdict,
                                       "findings": findings}, sort_keys=True) + "\n")
                 out.flush()
                 os.fsync(out.fileno())
@@ -1598,7 +1656,7 @@ def do_scan_repair(state):
     with open(tmp, "w", encoding="utf-8") as fh:
         for path in files:
             if path in final:
-                fh.write(json.dumps(final[path][2], sort_keys=True) + "\n")
+                fh.write(json.dumps(final[path][3], sort_keys=True) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, out_path)
@@ -1700,12 +1758,12 @@ SCAN_ONLY_OPTS = {
     "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
-                 "--layout", "--video-local",
+                 "--layout", "--video-local", "--exclude-list",
                  "--incremental", "--since", "--state-file"},
-    "sensitive": {"--no-second-opinion", "--mock",
+    "sensitive": {"--no-second-opinion", "--mock", "--exclude-list",
                   "--incremental", "--since", "--state-file"},
     "convert": {"--profile", "--ac3", "--deinterlace", "--recompress",
-                "--preset", "--crf", "--min-saving",
+                "--preset", "--crf", "--min-saving", "--exclude-list",
                 "--incremental", "--since", "--state-file"},
 }
 APPLY_ONLY_OPTS = {
@@ -1737,6 +1795,72 @@ def split_opts(stage, extra_opts):
                     scan_o.append(extra_opts[i])
         i += 1
     return scan_o, apply_o
+
+
+def _per_stage_state_file(given, stage):
+    """Namespace one user --state-file per sibling stage.
+
+    The shared pointer (shared/medialib.py load_scan_state) is single-tool:
+    a file written with tool=dedup is ignored by tool=organize, so forwarding
+    one path verbatim to every sibling stage means the pointer is never
+    reused and each stage overwrites the other. Rewriting
+    ``<given>`` to ``<stem>-<stage><ext>`` keeps the CLI compatible while
+    giving every sibling its own pointer.
+    """
+    if not given:
+        return given
+    base, ext = os.path.splitext(given)
+    if not ext:
+        return "%s-%s.json" % (given, stage)
+    return "%s-%s%s" % (base, stage, ext)
+
+
+def _rewrite_state_file_opts(stage, extra_opts):
+    """Copy extra_opts with --state-file namespaced per stage (see above)."""
+    out = []
+    i = 0
+    while i < len(extra_opts):
+        o = extra_opts[i]
+        name = o.split("=", 1)[0] if o.startswith("--") else o
+        if name == "--state-file":
+            if "=" in o:
+                _flag, val = o.split("=", 1)
+                out.append("--state-file=%s" % _per_stage_state_file(val, stage))
+            else:
+                out.append(o)
+                i += 1
+                if i < len(extra_opts):
+                    out.append(_per_stage_state_file(extra_opts[i], stage))
+        else:
+            out.append(o)
+        i += 1
+    return out
+
+
+def repair_exclude_list(state):
+    """(count, relpath) of repair-first rows, or (0, None) when none.
+
+    Counts data rows (beyond the header) of plans/01-repair/repair-list.csv
+    when the header carries a `path` column the sibling scanners accept as
+    --exclude-list (G5/G6: organize/sensitive/convert scans). The report
+    surfaces the count + state-relative path (never file contents) so the
+    agent can ask the user to re-scan with the list; nothing is forwarded
+    silently (repair-first stays an explicit, recorded decision).
+    """
+    cand = os.path.join(plan_dir(state, "repair"), "repair-list.csv")
+    rel = os.path.join("plans", PLAN_SUBDIR["repair"], "repair-list.csv")
+    try:
+        with open(cand, encoding="utf-8", newline="") as fh:
+            rows = list(csv.reader(fh))
+    except (OSError, ValueError):
+        return 0, None
+    if not rows:
+        return 0, None
+    header = [c.strip().strip("\"'").lower() for c in rows[0]]
+    if "path" not in header:
+        return 0, None
+    n = sum(1 for r in rows[1:] if any(c.strip() for c in r))
+    return n, (rel if n else None)
 
 
 def sibling_scan_argv(state, stage, extra_opts):
@@ -1777,7 +1901,7 @@ def sibling_scan_argv(state, stage, extra_opts):
             argv += ["--reference", r]
     else:
         raise AssertionError(stage)
-    return argv + list(extra_opts)
+    return argv + _rewrite_state_file_opts(stage, list(extra_opts))
 
 
 def sibling_plan_file(state, stage):
@@ -1974,13 +2098,21 @@ def check_token(state, stage, token):
     if not dry or not dry.get("token"):
         eprint("%s: run dry-run first (no token exists); refusing to apply" % stage)
         sys.exit(EXIT_TOKEN)
-    if stage in ("dedup", "organize", "sensitive", "convert"):
+    if stage in ("dedup", "organize", "sensitive", "convert", "intake", "repair"):
+        # Golden rule 3: the token binds the CURRENT plan + dry-run bytes for
+        # every stage (intake plan.json, repair diagnose.jsonl, siblings via
+        # primary_bytes). A hand edit after the dry-run changes the bytes, so
+        # the recomputed want differs and the old token is refused (exit 6).
         want = sha256_bytes(primary_bytes(state, stage)
                             + open(os.path.join(plan_dir(state, stage), "dryrun.txt"),
                                    "rb").read()
                             + stage.encode())[:8]
     else:
-        want = dry["token"]
+        # Unknown future stage: verify against the live bytes, never the echo.
+        want = sha256_bytes(primary_bytes(state, stage)
+                            + open(os.path.join(plan_dir(state, stage), "dryrun.txt"),
+                                   "rb").read()
+                            + stage.encode())[:8]
     if token != dry["token"] or token != want:
         eprint("%s: token does not match the current plan + dry-run "
                "(re-scan or re-dry-run changed it); refusing" % stage)
@@ -2021,6 +2153,14 @@ def next_roots(state, stage):
 
 # ----------------------------------------------------------------- init
 
+def _label_key(label):
+    """Case-insensitive label key: WORK/<label> collides on macOS/Windows FS."""
+    try:
+        return os.path.normcase(label).casefold()
+    except Exception:
+        return label.casefold()
+
+
 def parse_source_arg(arg):
     if "=" in arg and not os.path.exists(arg) and os.path.exists(arg.split("=", 1)[0]):
         path, label = arg.split("=", 1)
@@ -2029,6 +2169,10 @@ def parse_source_arg(arg):
     else:
         path, label = arg, os.path.basename(os.path.abspath(arg).rstrip(os.sep)) or "src"
     label = label.replace("/", "_").replace("\\", "_").replace(":", "_").strip() or "src"
+    if label in (".", ".."):
+        # WORK/<label> would escape the work area (STATE/work/../..).
+        eprint("init: invalid source label %r (refusing path escape)" % label)
+        sys.exit(EXIT_USAGE)
     return os.path.abspath(path), label
 
 
@@ -2064,7 +2208,7 @@ def cmd_init(args):
             if work_mode == "in-place" and kind == "archive":
                 eprint("init: archive sources need --work-mode copy: %s" % path)
                 sys.exit(EXIT_USAGE)
-            if any(x["label"] == label for x in sources):
+            if any(_label_key(x["label"]) == _label_key(label) for x in sources):
                 eprint("init: duplicate source label %r" % label)
                 sys.exit(EXIT_USAGE)
             sources.append({"label": label, "path": path, "kind": kind})
@@ -2567,6 +2711,7 @@ def stage_counts_for_report(state, stage):
 def cmd_report(args):
     state_dir = os.path.abspath(args.state)
     state = load_state(state_dir)
+    state["_state_dir"] = state_dir
     cfg = state["config"]
     rep = {"tool": TOOL, "version": VERSION,
            "stages": {s: stage_counts_for_report(state, s) for s in STAGES}}
@@ -2583,6 +2728,12 @@ def cmd_report(args):
                 rep["journals"].setdefault(stage, []).append(
                     os.path.join("plans", sub, name))
     rep["undo"] = "undo --to STAGE reverses convert -> sensitive -> organize -> dedup"
+    n_first, first_rel = repair_exclude_list(state)
+    if n_first:
+        rep["repair_first"] = {
+            "count": n_first, "list": first_rel,
+            "hint": "rescan organize/sensitive/convert with "
+                    "--exclude-list %s to hold them out (repair-first, explicit)" % first_rel}
     rep["cleanup_by_hand"] = [cfg.get("work"), "WORK/<label>/_duplicados",
                               "media-convert-backup next to DEST"]
     rep["deleted"] = "nothing was deleted by media-consolidate"
@@ -2641,6 +2792,29 @@ def undo_journal_shas(state, stages):
     return out
 
 
+def _undo_stage_is_empty(state, stage):
+    """True when an applied stage has no journaled work to revert.
+
+    A convert apply over a 0-item plan writes no journal lines at all
+    (convio.append_journal is only called per item), so journal.jsonl never
+    exists - yet the stage status is "applied". There is nothing to revert:
+    the sibling undo --dry-run over the plan dir reports "0 item(s)" and
+    exit 0. Other stages always write their journal on apply, so a missing
+    journal there means hand deletion and must keep refusing.
+    """
+    if stage != "convert":
+        return False
+    try:
+        with open(sibling_plan_file(state, stage), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError):
+        return False
+    items = plan.get("items")
+    if not isinstance(items, list):
+        return False
+    return len(items) == 0
+
+
 def undo_token(to_stage, journal_shas, outputs, targets):
     """Token binding the scope, the journal SHAs and the sibling dry-runs."""
     blob = ("undo-to-" + to_stage + "\n").encode()
@@ -2673,11 +2847,18 @@ def cmd_undo(args):
                 return
             journal_shas = undo_journal_shas(state, targets)
             for stage in targets:
-                if journal_shas.get(stage) is None:
+                if journal_shas.get(stage) is None and not _undo_stage_is_empty(state, stage):
                     eprint("undo: journal missing for stage %s: %s "
                            "(was it deleted by hand?); refusing before any change"
                            % (stage, undo_journal_path(state, stage)))
                     sys.exit(EXIT_SIBLING_FAIL)
+            # Empty stages (convert over a 0-item plan) have no journal by
+            # design: bind the token to the empty byte-string SHA so the
+            # confirm path verifies "still empty" instead of skipping the
+            # SHA check for them (a journal appearing later invalidates it).
+            for stage in targets:
+                if journal_shas.get(stage) is None:
+                    journal_shas[stage] = sha256_bytes(b"")
             outputs = []
             for stage in targets:
                 argv = undo_argv(state, stage, dry=True)
@@ -2699,24 +2880,32 @@ def cmd_undo(args):
             sys.exit(EXIT_TOKEN)
         # SHA verification (#211): the journals must be byte-identical to the
         # dry-run. A hand edit (or a new sibling run) invalidates the token.
-        if "journals" in pending or "targets" in pending:
-            if list(pending.get("targets") or []) != list(targets):
-                eprint("undo: applied stages changed since the dry-run "
-                       "(re-run undo --to %s to review); refusing" % args.to)
+        # Legacy pending_undo records (pre-#211, without journals/targets)
+        # skip no check: without the recorded SHAs there is nothing to verify
+        # against, so they are refused and the user re-runs the dry-run.
+        if "journals" not in pending or "targets" not in pending:
+            eprint("undo: this dry-run predates journal binding "
+                   "(re-run undo --to %s to review); refusing" % args.to)
+            sys.exit(EXIT_TOKEN)
+        if list(pending.get("targets") or []) != list(targets):
+            eprint("undo: applied stages changed since the dry-run "
+                   "(re-run undo --to %s to review); refusing" % args.to)
+            sys.exit(EXIT_TOKEN)
+        current = undo_journal_shas(state, targets)
+        for stage in targets:
+            want = (pending.get("journals") or {}).get(stage)
+            got = current.get(stage)
+            if got is None:
+                if _undo_stage_is_empty(state, stage) and want == sha256_bytes(b""):
+                    continue  # still empty: nothing appeared since the dry-run
+                eprint("undo: journal missing for stage %s since the dry-run: %s; "
+                       "refusing" % (stage, undo_journal_path(state, stage)))
                 sys.exit(EXIT_TOKEN)
-            current = undo_journal_shas(state, targets)
-            for stage in targets:
-                want = (pending.get("journals") or {}).get(stage)
-                got = current.get(stage)
-                if got is None:
-                    eprint("undo: journal missing for stage %s since the dry-run: %s; "
-                           "refusing" % (stage, undo_journal_path(state, stage)))
-                    sys.exit(EXIT_TOKEN)
-                if want != got:
-                    eprint("undo: journal for stage %s changed since the dry-run "
-                           "(sha %s -> %s); re-run undo --to %s to review; refusing"
-                           % (stage, want, got, args.to))
-                    sys.exit(EXIT_TOKEN)
+            if want != got:
+                eprint("undo: journal for stage %s changed since the dry-run "
+                       "(sha %s -> %s); re-run undo --to %s to review; refusing"
+                       % (stage, want, got, args.to))
+                sys.exit(EXIT_TOKEN)
         for stage in targets:
             argv = undo_argv(state, stage, dry=False)
             proc = run_sibling(state, stage, argv)

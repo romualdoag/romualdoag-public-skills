@@ -62,34 +62,36 @@ huge file stalls the per-item ticks (stderr only, `MEDIA_QUIET` silences it).
 
 **Stage 1 repair (diagnose only).** `diagnose.py` takes ONE file and has no plan/journal/undo, so the
 orchestrator loops over every media file in `WORK/` and stores one line per file in
-`plans/01-repair/diagnose.jsonl` (`work path, size, mtime, verdict, findings` from `--json`).
+`plans/01-repair/diagnose.jsonl` (`work path, size, mtime, ctime, verdict, findings` from `--json`).
 The orchestrator always passes `--json --full` (decided P-U2: the whole video is decoded;
 correctness first). Resumable:
-a line whose `(size, mtime)` still matches is not re-run (transient `ERROR` lines are always
-re-diagnosed). Output:
+a line whose `(size, mtime, ctime)` still matches is not re-run (transient `ERROR` lines are always
+re-diagnosed; P6: ctime catches a rewrite that restores size+mtime). Pre-HARDEN2 lines without
+`ctime` are re-diagnosed once, then rewritten with it. Output:
 `plans/01-repair/summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files, local only).
 `repair-list.csv` has a header with at least a `path` column holding absolute `WORK/` paths
 (one row per non-OK file, e.g. `path,verdict,findings`); it can be passed as
-`--exclude-list FILE` to the organize scan (the list reader accepts
+`--exclude-list FILE` to the organize, sensitive and convert scans (the list readers accept
 a CSV with a `path` column, matching NFC + case-insensitively), so repair-first files are
-held out of the organize plan until fixed. Sensitive and convert scans have no `--exclude-list`
-flag, and consolidate's passthrough allowlist does not forward it (gap G6, below): until that
-lands, broken files are still reported in `repair-list.csv` and the final report, and convert
-re-derives them itself (R1 `repair-first`, full decode) - nothing is silently converted.
+held out of those plans until fixed (HARDEN2 #232 closes gap G6: the consolidate passthrough
+allowlist forwards `--exclude-list` for these three stages, scan side only; dedup has no such
+flag - exact byte copies of a broken file still group, harmless). Forwarding stays explicit:
+nothing is auto-excluded; the final `report` surfaces `repair_first: {count, list, hint}` so the
+agent asks the user to re-scan with the list. Convert re-derives repair-first itself anyway
+(R1 `repair-first`, full decode) - nothing is silently converted.
 Fixing is NOT automated: the agent offers the media-repair playbooks file by file (the repair
 skill writes `*_fixed.*` copies; `replace_original.py` only on explicit request, with backup).
 How the result feeds later stages - honest statement of today's code:
 - convert recomputes it itself (R1 `repair-first`, full decode) - nothing to pass;
 - dedup: a file that cannot be decoded cannot reach `same` (no pHash); `exact` byte copies of a broken
   file still group (harmless: both are equally broken). No exclude flag exists, none is needed;
-- organize: renames broken files like any other; the list stays in `consolidate.json` so the final
-  report can say "N files are known broken, see repair-list.csv".
+- organize: renames broken files like any other unless the user passes the list; the final
+  report says "N files are known broken, see repair-list.csv" plus the explicit re-scan hint.
 - Gap closed by G5 (#65, not P02): organize accepts `--exclude-list`
-  (a listed file holds back its whole capture unit); sensitive and convert scans have no such
-  flag. Consolidate itself does not forward `--exclude-list` in passthrough (gap G6): if the
-  user wants broken files kept out of `DEST`, the agent records the decision and re-scans
-  organize with the list once G6 lands - it moves nothing by itself, it tells the user to
-  repair first or accept.
+  (a listed file holds back its whole capture unit); sensitive and convert scans accept it too.
+  Gap G6 closed by HARDEN2 #232: consolidate forwards `--exclude-list` in passthrough for
+  organize/sensitive/convert (scan side only) - the agent records the decision and re-scans
+  with the list; it moves nothing by itself, it tells the user to repair first or accept.
 
 **Stage 2 dedup.** `scan.py WORK/<label>... --out plans/02-dedup [--reference R...] --min-age M`.
 Outputs `plan.json` (schema 2 + manifest), `report.html`, `report.csv`, `summary.txt`. Apply with the same
@@ -159,7 +161,10 @@ Each stage is the same five-step loop. The orchestrator stops at every `ASK`.
    produced (`report.html` / `review.csv`). ASK: the stage questions.
 3. **dry-run** - `consolidate.py dry-run STAGE`: sibling dry-run (every sibling dry-runs
    without `--apply`). Output saved to `plans/NN-stage/dryrun.txt`; prints `CONFIRM TOKEN: <8 hex>` =
-   first 8 hex of SHA-256(plan.json bytes + dryrun.txt bytes + stage name).
+   first 8 hex of SHA-256(plan bytes + dryrun.txt bytes + stage name), where plan bytes are
+   `plan.json` (intake: archived members included; siblings: their plan.json) or
+   `diagnose.jsonl` (repair). The apply re-reads both files, so a hand edit after the
+   dry-run invalidates the token (exit 6) for every stage (HARDEN2 #232).
 4. **ASK** "Apply now?" - only an explicit yes in the conversation counts ("sim", "pode aplicar").
    Silence, "ok I guess", a yes to a different question, or a yes given before the dry-run was shown
    are not a yes.
@@ -231,7 +236,9 @@ Decisions store the choice (e.g. `disposition: rename`), never quotes of user te
 
 ### 3.4 Resume after interruption (X-RESUME #147)
 - `consolidate.py status` reads the state and prints the next action. On start, a stale lock
-  (pid gone) is reported and replaced only after the agent tells the user.
+  (pid gone) is reported and replaced only after the agent tells the user. A pid that exists
+  but belongs to another user (EPERM, e.g. sudo) counts as alive (HARDEN2 #232) - the lock is
+  honoured, never taken by two runs at once.
 - Interrupted **intake scan**: every listed source is appended to
   `plans/00-intake/intake.jsonl` (skips first, then items with flush + fsync
   every 200 lines, then a source boundary marker). A re-run re-lists folders
@@ -256,9 +263,12 @@ Decisions store the choice (e.g. `disposition: rename`), never quotes of user te
   --incremental [--since 7d|2026-11-01|1700000000] [--state-file FILE]`
   forwards the flags to the dedup/organize/sensitive/convert sibling scans
   (repair and intake keep their native journal resume; repair takes no
-  passthrough options). Only new/modified files cost full work; outputs stay
-  complete, and each stage records its own `scan-state.json` pointer beside
-  its plan. Full scans stay the default.
+  passthrough options). A user `--state-file FILE` is namespaced per stage
+  (`<stem>-<stage><ext>`: the shared pointer is single-tool, so one file
+  shared verbatim would flip-flop and never be reused, HARDEN2 #232). Only
+  new/modified files cost full work; outputs stay complete, and each stage
+  records its own `scan-state.json` pointer beside its plan. Full scans stay
+  the default.
 - Interrupted **apply**: every sibling apply is idempotent and journals per unit, so the orchestrator
   re-runs the same apply with the same token (token still valid because plan + dry-run unchanged);
   status `applying` -> `applied` only when the sibling exits 0 (exit 3 = partial refusals -> show them,
@@ -293,8 +303,11 @@ prints a token (bare `undo --to STAGE` dry-runs: dry-run is the default, only `-
 mutates); `undo --to STAGE --confirm TOKEN` runs them in order and **stops at the first stage that
 reports a refused unit** (later stages are already undone, earlier ones untouched) and reports.
 The token binds the sibling journal SHA-256s (`plans/NN-stage/journal.jsonl` for every stage,
-including convert): a journal missing at dry-run is refused before any change (exit 1); a journal
-changed or deleted between dry-run and confirm invalidates the token (exit 6).
+including convert): a journal missing at dry-run is refused before any change (exit 1) - except a
+convert apply over a 0-item plan, which writes no journal by design (nothing to revert; the token
+binds the empty SHA and the confirm verifies it is still empty, HARDEN2 #232); a journal
+changed or deleted between dry-run and confirm invalidates the token (exit 6). A `pending_undo`
+without recorded journal SHAs (pre-#211) cannot confirm: re-run the dry-run.
 
 ### 4.2 What cannot be undone, and the guards
 - `media-sensitive --purge-quarantine`: permanent delete. The orchestrator has no purge command,
@@ -399,6 +412,10 @@ refused at `init`, with the export instructions (Photos: File > Export > Export 
 Export IPTC as XMP, or `osxphotos export`). Siblings refuse too (X01); consolidate checks first so it
 fails before copying anything.
 
+7.3b **Source labels.** `PATH[=LABEL]` sanitizes `/`, `\\` and `:` to `_`; `.`/`..` are refused
+(WORK-escape); duplicates are case-insensitive (`Fotos` vs `fotos` collide on macOS/Windows FS,
+HARDEN2 #232).
+
 7.4 **Live sync (`--min-age`).** One value (default 10 min) passed to every sibling (adapter units,
 section 5.4) and used by intake. Intake skips young files and cloud placeholders and counts them; if
 the count is > 0 the agent ASKS: wait and re-run intake (default) or continue without them. A later
@@ -414,7 +431,7 @@ then holds only the new files; the existing `DEST` is a reference).
 | dedup | 0 on the same volume (rename); quarantine on another volume: losers' size |
 | organize | 0 when `WORK` and `DEST` share a volume, else total planned bytes |
 | sensitive | 0 (rename / move in `DEST`) |
-| convert | sum of planned item sizes (backup keeps every original) + convert's own per-item 2x+1 GiB |
+| convert | sum of planned item sizes (backup keeps every original) + convert's own per-item 2x+1 GiB (per volume: backups + 2x biggest when they share one volume, SPEC 9.18; the apply-time estimate reads the plan items, not the DEST walk) |
 
 The plan.json forecast (`skills/media-consolidate/scripts/space_plan.py`,
 SPACE-PLAN #207) computes these same numbers from the sibling plan instead of
@@ -461,7 +478,8 @@ Stage options forwarded through an allowlist only (dedup `--exact-only --workers
 --video-local`; sensitive `--disposition --tiers --no-second-opinion --mock`; convert `--profile
 --output --ac3 --deinterlace --recompress --preset --crf --min-saving --include-revisar`;
 sensitive `--disposition/--tiers` and convert `--output` apply at apply time, the rest at
-scan time). Denylisted
+scan time; `--exclude-list` rides scan-side for organize/sensitive/convert (HARDEN2 #232, G6).
+Denylisted
 everywhere: `--purge-quarantine`, `--purge`, `--yes`, `--confirm`, `--no-backup`, `--force`,
 `--delete`.
 Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibling partial refusal, 4 missing/incompatible
@@ -470,7 +488,8 @@ sibling, 5 stale, 6 token mismatch / missing approval, 7 not enough space, 8 loc
 Python 3.9+ stdlib only; no network; no media logic.
 
 ### 8.2 SKILL.md workflow (what the agent asks, in order, one question at a time, pt-BR)
-1. **Sources**: which folders / Takeout zips / Apple exports; label each. Refuse `*.photoslibrary`
+1. **Sources**: which folders / Takeout zips / Apple exports; label each (`WORK/<label>`: `..`/`.`
+   refused, duplicates case-insensitive on macOS/Windows FS, HARDEN2 #232). Refuse `*.photoslibrary`
    with export instructions.
 2. **Destination**: new folder or existing library (existing -> reference). Same disk as the work area?
 3. **Work area + state folder** (default `STATE/work/`), and work mode (in-place default;
@@ -548,8 +567,16 @@ Checks:
    only, never file names); exit 0 fits, 7 short, 2 usage/unknown plan. Same-volume
    moves/quarantines/renames need nothing; convert replace charges originals on the backup
    volume and 2x the biggest item transiently on the target volume (mirrors apply.py's per-item
-   rule). Stdlib only (macOS + Windows); `SPACE_PLAN_TEST_FREE` fakes free bytes (T19 +
+   rule); on one shared volume the need is backups + 2x biggest (SPEC 7.5, HARDEN2 #232).
+   Stdlib only (macOS + Windows); `SPACE_PLAN_TEST_FREE` fakes free bytes (T19 +
    `test_win_native.py` SpacePlanNative, no tools needed).
+19. Harden (CONSOLIDATE-HARDEN2 #232): `tests/test_harden2.py` (13 fail-before gates, stdlib only,
+    macOS + Linux + native Windows): edited plan/diagnose after dry-run refused for intake AND
+    repair (exit 6); EPERM lock counts as alive; label `..`/`.` refused + case-insensitive
+    duplicates; `--state-file` namespaced per stage; undo after a 0-item convert apply + legacy
+    `pending_undo` refused; same-volume space need = backups + 2x biggest; convert estimate from
+    plan items (P6: repair journal + archive resume keyed on size+mtime+ctime); `--exclude-list`
+    forwarded for organize/sensitive/convert (G6 closed, explicit) + `report` repair-first hint.
 
 ## 10. Cards
 
@@ -592,11 +619,12 @@ resumes correctly; invariant I2 counted (Live units whose motion part was planne
 - G3 organize `apply.py` applied by default (no `--apply`): aligned with the other siblings
   (dry-run default, fixed by #63) - consolidate calls the bare command for dry-run, `+ --apply` with a token.
 - G4 Live motion without ContentIdentifier that organize does not pair (invariant I2 risk).
-- G5 exclude list for `repair-first` files (partially closed by #65: organize accepts
-  `--exclude-list`; sensitive and convert do not - only needed if the user wants broken files held out).
-- G6 consolidate passthrough has no `--exclude-list`: organize accepts it, but `consolidate.py
-  scan/dry-run/rescan STAGE --exclude-list FILE` is refused (exit 2, allowlist gap); sensitive and
-  convert scans have no such flag at all.
+- G5 exclude list for `repair-first` files (closed by #65 + HARDEN2 #232: organize, sensitive
+  and convert all accept `--exclude-list`; dedup needs none - only needed if the user wants broken files held out).
+- G6 consolidate passthrough has no `--exclude-list` (closed by HARDEN2 #232: organize,
+  sensitive and convert scans all accept it and `consolidate.py scan/dry-run/rescan STAGE
+  --exclude-list FILE` forwards it scan-side; dedup has no such flag - exact byte copies of a
+  broken file still group, harmless; forwarding stays explicit, the report hints the re-scan).
 
 ## 11. Open user decisions (asked in pt-BR; all four decided - see `plan/DECISIONS.md`)
 - **P-U1 Area de trabalho (decided: in-place default):** "Para nao mexer nas pastas originais, copio tudo para uma area de trabalho
