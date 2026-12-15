@@ -41,8 +41,14 @@ Checks:
      internal issue/code references in any SKILL.md, user language (never a
      fixed locale) and asked/local timezone, no duplicated description
      sentence, sensitive GPU/tie-break detail lives in references/
+  15. SKILL.md exit codes (#249): every skill documents `## Exit codes` with
+     one table row per code; the documented set must equal the codes the
+     skill's scripts can produce (sys.exit/os._exit/SystemExit/main returns;
+     message exits count as 1; test-only crash seams excluded), and the
+     section must name the machine-readable file to read next
 Python 3.9+ standard library only.
 """
+import ast
 import filecmp
 import json
 import os
@@ -194,6 +200,185 @@ def check_skill_commands():
             if "this skill's folder" not in text:
                 fail("%s: missing command convention "
                      "(run from this skill's folder; `python3 -I` vs `py -I`)" % where)
+
+
+EXIT_ARTIFACTS = {
+    # skill -> machine-readable files the Exit codes section must name: the
+    # agent reads one of these (never the raw library) to decide the next step.
+    "media-consolidate": ("plan.json",),
+    "media-convert": ("summary.txt",),
+    "media-dedup": ("summary.txt",),
+    "media-organize": ("summary.txt",),
+    "media-repair": ("stats.json", "diagnose.jsonl"),
+    "media-sensitive": ("summary.txt",),
+}
+
+
+def _exit_section(text):
+    """The `## Exit codes` section body, or None when the heading is missing."""
+    lines = text.splitlines()
+    start = None
+    for i, line in enumerate(lines):
+        if re.match(r"^#{1,6}\s+Exit codes\b", line.strip()):
+            start = i
+            break
+    if start is None:
+        return None
+    end = len(lines)
+    for i in range(start + 1, len(lines)):
+        if re.match(r"^#{1,6}\s+", lines[i].strip()):
+            end = i
+            break
+    return "\n".join(lines[start:end])
+
+
+def _module_int_consts(tree):
+    """Module-level NAME = int assignments (incl. tuple form: A, B = 0, 1)."""
+    consts = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and len(node.targets) == 1:
+            target, value = node.targets[0], node.value
+            if isinstance(target, ast.Name) and isinstance(value, ast.Constant) \
+                    and type(value.value) is int:
+                consts[target.id] = value.value
+            elif isinstance(target, ast.Tuple) and isinstance(value, ast.Tuple) \
+                    and len(target.elts) == len(value.elts):
+                for t_elt, v_elt in zip(target.elts, value.elts):
+                    if isinstance(t_elt, ast.Name) and isinstance(v_elt, ast.Constant) \
+                            and type(v_elt.value) is int:
+                        consts[t_elt.id] = v_elt.value
+    return consts
+
+
+def _exit_expr_codes(expr, consts):
+    """Possible process exit codes of a sys.exit()/SystemExit argument."""
+    if isinstance(expr, ast.Constant):
+        if type(expr.value) is int:
+            return {expr.value}
+        if isinstance(expr.value, str):
+            return {1}  # sys.exit("message") exits 1
+        return set()
+    if isinstance(expr, ast.Name):
+        return {consts[expr.id]} if expr.id in consts else set()
+    if isinstance(expr, ast.IfExp):
+        return _exit_expr_codes(expr.body, consts) | _exit_expr_codes(expr.orelse, consts)
+    if isinstance(expr, ast.Call):
+        func = expr.func
+        if isinstance(func, ast.Name) and func.id == "main":
+            return set()  # sys.exit(main()): the dispatch, not a code
+        return {1}  # sys.exit(str(...)) / f-string / % formatting exits 1
+    return {1}  # JoinedStr, BinOp, ... all render a message -> exit 1
+
+
+def _script_exit_codes(path):
+    """Exit codes one skill script can produce (stdlib AST, macOS + Windows safe)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            source = fh.read()
+        tree = ast.parse(source)
+    except (OSError, SyntaxError, ValueError):
+        return set()
+    consts = _module_int_consts(tree)
+    mains = [n for n in tree.body
+             if isinstance(n, ast.FunctionDef) and n.name == "main"]
+    codes = set()
+    if mains:
+        codes.add(0)  # falling off main / `return None` is success
+        if "argparse" in source:
+            codes.add(2)  # argparse usage errors exit 2
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Attribute) and func.attr == "exit" \
+                    and isinstance(func.value, ast.Name) and func.value.id == "sys":
+                if node.args:
+                    codes |= _exit_expr_codes(node.args[0], consts)
+            elif isinstance(func, ast.Attribute) and func.attr == "_exit" \
+                    and isinstance(func.value, ast.Name) and func.value.id == "os":
+                # only the interrupt path is a documented contract; the other
+                # os._exit calls are test-only kill/crash seams (env-gated)
+                if len(node.args) == 1 and isinstance(node.args[0], ast.Constant) \
+                        and node.args[0].value == 130:
+                    codes.add(130)
+            elif isinstance(func, ast.Name) and func.id == "die":
+                # replace_original.py: die(msg) == 1, die(msg, 2) == 2
+                if len(node.args) >= 2 and isinstance(node.args[1], ast.Constant) \
+                        and type(node.args[1].value) is int:
+                    codes.add(node.args[1].value)
+                elif node.args:
+                    codes.add(1)
+        elif isinstance(node, ast.Raise) and isinstance(node.exc, ast.Call):
+            func = node.exc.func
+            name = func.id if isinstance(func, ast.Name) \
+                else (func.attr if isinstance(func, ast.Attribute) else "")
+            if name == "SystemExit":
+                if node.exc.args:
+                    codes |= _exit_expr_codes(node.exc.args[0], consts)
+                else:
+                    codes.add(0)
+    for main in mains:
+        for node in ast.walk(main):
+            if isinstance(node, ast.Return) and node.value is not None:
+                value = node.value
+                if isinstance(value, ast.Constant) and type(value.value) is int:
+                    codes.add(value.value)
+                elif isinstance(value, ast.Name) and value.id in consts:
+                    codes.add(consts[value.id])
+                elif isinstance(value, ast.IfExp):
+                    codes |= _exit_expr_codes(value.body, consts) \
+                        | _exit_expr_codes(value.orelse, consts)
+    return codes
+
+
+def check_exit_codes():
+    """SKILL.md exit-code tables (#249): every skill documents `## Exit codes`
+    with one table row per code, and the documented set equals the codes the
+    skill's scripts can actually produce (sys.exit/os._exit/SystemExit/main
+    returns; message exits count as 1; test-only crash seams excluded). The
+    section must also name the machine-readable file to read next
+    (summary.txt / stats.json / diagnose.jsonl / plan.json)."""
+    if not os.path.isdir(PLUGINS):
+        return
+    for plugin in sorted(os.listdir(PLUGINS)):
+        skills_dir = os.path.join(PLUGINS, plugin, "skills")
+        if not os.path.isdir(skills_dir):
+            continue
+        for skill in sorted(os.listdir(skills_dir)):
+            skill_dir = os.path.join(skills_dir, skill)
+            skill_md = os.path.join(skill_dir, "SKILL.md")
+            if not os.path.isfile(skill_md):
+                continue
+            with open(skill_md, encoding="utf-8") as fh:
+                text = fh.read()
+            where = rel(skill_md)
+            section = _exit_section(text)
+            if section is None:
+                fail("%s: missing `## Exit codes` section with a code table "
+                     "(#249: one row per exit code, `| <code> | ... |`)" % where)
+                continue
+            documented = set()
+            for line in section.splitlines():
+                m = re.match(r"^\s*\|\s*(\d{1,3})\s*\|", line)
+                if m:
+                    documented.add(int(m.group(1)))
+            if not documented:
+                fail("%s: `## Exit codes` has no code table "
+                     "(#249: one row per exit code, `| <code> | ... |`)" % where)
+                continue
+            scripts_dir = os.path.join(skill_dir, "scripts")
+            used = set()
+            if os.path.isdir(scripts_dir):
+                for fn in sorted(os.listdir(scripts_dir)):
+                    if fn.endswith(".py"):
+                        used |= _script_exit_codes(os.path.join(scripts_dir, fn))
+            if used != documented:
+                fail("%s: documented exit codes %s != codes used in scripts/ %s "
+                     "(#249: keep the table generated from the code)"
+                     % (where, sorted(documented), sorted(used)))
+            want = EXIT_ARTIFACTS.get(skill, ("plan.json",))
+            if not any(artifact in section for artifact in want):
+                fail("%s: `## Exit codes` names no machine-readable next step "
+                     "(#249: say which of %s to read next)" % (where, "/".join(want)))
 
 
 def marketplace_plugins():
@@ -604,6 +789,7 @@ def main():
     check_skills()
     check_skill_commands()
     check_skill_context()
+    check_exit_codes()
     check_catalogs()
     check_skill_selfcontained()
     check_closed_card_api_surface()

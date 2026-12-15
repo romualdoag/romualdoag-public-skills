@@ -232,3 +232,20 @@ Every Takeout json stays with exactly the file it names (matched across sibling
 parts when needed). Ambiguous cases become
 separate units, and ambiguous sidecars are listed in `ignored` (attach by hand).
 Rules and tolerances: [references/grouping.md](references/grouping.md).
+
+## Exit codes
+
+Every Python CLI in this skill exits with one of these codes. The set is
+validated by the repo consistency check against the code, so a stale code set is caught (meanings stay prose).
+
+| Code | Meaning | Read next |
+|---|---|---|
+| 0 | ok | summary.txt (counts only), then plan.json with plan.csv and review.csv |
+| 1 | refused or stale: preflight found a missing or changed source, an occupied target, or intentions from an interrupted run (restore with undo first); or a path inside a Photos library | the printed reason; re-run scan when the plan is stale |
+| 2 | usage error (bad flags, or a plan from an older scan: re-scan to make a new plan, then review it) | the command help text |
+| 130 | interrupted: every resolved unit stays journaled, so re-run the same command to resume | re-run the same command |
+
+Decide the next step from the machine-readable files: `plan.json`,
+`summary.txt` (counts only), `plan.csv`, `review.csv` and the
+`scan-state.json` pointer for incremental runs. Dates the user approves go
+through the `recovery.csv` file and back into a re-scan.

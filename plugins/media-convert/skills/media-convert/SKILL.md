@@ -157,3 +157,21 @@ passed), and the metadata parity gate
 (`references/parity-allowlist.tsv`, `references/metadata.md`): any lost or changed tag outside the allowlist, any lost
 stream, language, chapter or rotation is a FAIL. File mtime and (macOS) birth time are restored; on Linux birth time
 cannot be set and is reported as skipped.
+
+## Exit codes
+
+Every Python CLI in this skill exits with one of these codes. The set is
+validated by the repo consistency check against the code, so a stale code set is caught (meanings stay prose).
+
+| Code | Meaning | Read next |
+|---|---|---|
+| 0 | ok: scan wrote the plan and reports; apply finished (or dry-ran); undo restored | summary.txt (counts only), then review.csv and report.html |
+| 1 | refused or failed: a missing tool, a stale plan, a preflight mismatch (a source changed, a target exists, or an interrupted run left intentions behind: restore with undo first), a unit that could not be restored, or a path inside a Photos library | the printed reason, plus plan.json and the journal |
+| 2 | usage error (bad flags, a plan made with other options, or changed tool versions: re-scan for a fresh plan) | the command help text |
+| 130 | interrupted: progress is kept in the journal, so re-run the same command to resume | re-run the same command |
+
+Decide the next step from the machine-readable files: the plan folder
+`plan.json`, `summary.txt` (counts only, safe to share), `review.csv`,
+`report.html` with its quality column, `quality.csv`, and the `scan-state.json`
+pointer for incremental runs. The doctor JSON report says what is missing
+before anything is installed.

@@ -220,3 +220,25 @@ frames at least 1 s apart or one very strong frame; a lone weak hit becomes `rev
 `exclusion.py`, `merge_tie_break.py`, `review_app.py`, `review_ui.py` (shared copy), `quant_drift.py`, `check_prereqs.sh`, `win-setup.ps1`,
 `requirements.tsv`, `medialib.py` (shared copy); plugin tests and calibration
 fixtures live outside the installed skill. Native Windows guide: `references/quickstart-windows.md`.
+
+## Exit codes
+
+Every Python CLI in this skill exits with one of these codes. The set is
+validated by the repo consistency check against the code, so a stale code set is caught (meanings stay prose).
+
+| Code | Meaning | Read next |
+|---|---|---|
+| 0 | ok | summary.txt (counts only), then report.html and review.csv |
+| 1 | refused or failed: bad paths or flags, a Photos library path, a misused review export, an unwritable journal; an apply preflight mismatch (stale or missing inputs, or an interrupted run: restore with undo first); a unit that undo could not restore; a model download that failed or was cancelled | the printed reason; for apply, re-run scan when the plan is stale |
+| 2 | usage error | the command help text |
+| 3 | environment refused, and nothing was scanned or guessed: the detector backend is unavailable, or the metadata tool is missing so the Live and HEIC exclusion cannot be verified | the doctor JSON report, then the verified model download |
+| 130 | interrupted: every finished unit stays journaled, so re-run the same command to resume | re-run the same command |
+
+The remaining CLIs only use part of the table: the model download exits 0 on
+success and 1 when refused, failed or cancelled; the tie-break merge exits 0
+when merged and 2 when refused; both review UIs exit 2 on usage errors.
+
+Decide the next step from the machine-readable files: `plan.json`,
+`summary.txt` (counts only, safe to share), `report.csv`, `report.html`,
+`review.csv`, the reviewed `labels.csv`, and the `scan-state.json` pointer
+for incremental runs.

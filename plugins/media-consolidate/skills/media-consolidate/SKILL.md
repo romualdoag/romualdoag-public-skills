@@ -139,3 +139,28 @@ re-run the same command to resume). The plugin-layout discovery (Claude Code
 marketplace cache, verified: one folder per plugin, each versioned,
 newest first) - `--skills-dir` is the documented fallback when no sibling
 is found.
+
+## Exit codes
+
+Every CLI in this skill exits with one of these codes. The set is validated
+by the repo consistency check against the code, so a stale code set is caught (meanings stay prose).
+The disk forecast only uses 0, 7 and 2.
+
+| Code | Meaning | Read next |
+|---|---|---|
+| 0 | ok | the status JSON and the per-stage plan files |
+| 1 | sibling failed | the stage stderr tail plus its dry-run log, then re-run that stage |
+| 2 | usage error (bad flags, paths or state) | the command help text |
+| 3 | sibling partial refusal (a sibling exited 3) | the sibling summary.txt: some groups refused, nothing of them moved |
+| 4 | missing or incompatible sibling skill | the combined doctor JSON report |
+| 5 | stale (inputs or plan changed since the recorded step) | re-run scan for that stage |
+| 6 | token mismatch or missing approval (the plan changed after the dry run) | re-run dry-run and confirm the fresh token |
+| 7 | not enough space (needs free bytes plus a 1 GiB margin) | the space forecast output |
+| 8 | locked (another run holds the state lock) | wait for the other run, then retry |
+| 130 | interrupted (journals flushed; re-run the same command to resume) | re-run the same command |
+
+Decide the next step from the machine-readable files, never from the raw
+library: the status JSON, the combined doctor JSON report, each stage
+`plan.json` with its `summary.txt`, the repair `repair-list.csv`, the
+`dryrun.txt` logs and the final shareable report. Shareable outputs carry
+counts only, never file names.
