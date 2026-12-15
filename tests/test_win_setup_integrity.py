@@ -266,7 +266,10 @@ def _bash_block():
                   r"# --- integrity helpers \(END", src, re.S)
     if not m:
         return None
-    return m.group(1)
+    block = m.group(1)
+    # drop the tail of the BEGIN marker line (a bare ": ..." remainder is a
+    # bash no-op but a syntax error in PowerShell, which runs the same block)
+    return block.split("\n", 1)[1] if "\n" in block else ""
 
 
 def t_verify_fn_real(fail):
@@ -337,6 +340,9 @@ def t_pwsh_real(fail):
     if not m:
         fail("win-setup.ps1 integrity-helper block markers missing")
         return
+    block = m.group(1)
+    # drop the tail of the BEGIN marker line (not valid PowerShell alone)
+    block = block.split("\n", 1)[1] if "\n" in block else ""
     tmp = tempfile.mkdtemp(prefix="winsetup-pwsh-")
     try:
         good, trunc, wrong = _fixtures(tmp)
@@ -345,7 +351,7 @@ def t_pwsh_real(fail):
         pin_sha = hashlib.sha256(good_blob).hexdigest()
         script = (
             "$ErrorActionPreference = \"Stop\"\n"
-            "$ToolsManifestPath = \"none.json\"\n" + m.group(1) + "\n"
+            "$ToolsManifestPath = \"none.json\"\n" + block + "\n"
             "$r1 = Test-FileIntegrity -Path \"%s\" -Sha256 \"%s\" -Size %d\n"
             "$r2 = Test-FileIntegrity -Path \"%s\" -Sha256 \"%s\" -Size %d\n"
             "$r3 = Test-FileIntegrity -Path \"%s\" -Sha256 \"%s\" -Size %d\n"
