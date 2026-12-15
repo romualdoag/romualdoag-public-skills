@@ -19,7 +19,7 @@ if command -v apt-get >/dev/null 2>&1; then
 elif command -v dnf >/dev/null 2>&1; then
   dnf install -y bash git
 elif command -v pacman >/dev/null 2>&1; then
-  pacman -Sy --noconfirm bash git   # refresh the sync db; the image's db is stale/empty
+  pacman -Syu --noconfirm bash git   # full upgrade: -Sy without -u is a partial upgrade (breaks deps)
 elif command -v zypper >/dev/null 2>&1; then
   # python3 only here: the doctor refuses to install anything on openSUSE (Packman), and the
   # repo consistency check in tests/ci/run.sh still needs an interpreter.

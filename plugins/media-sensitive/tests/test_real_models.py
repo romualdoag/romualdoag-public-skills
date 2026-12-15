@@ -144,7 +144,13 @@ def test_models(work, mdir):
     import onnxruntime as ort
     import classify as cl
 
-    check("models are the pinned, hash-verified files", True)
+    pinned = [m for m in fm.load_manifest() if m.get("default") and m["role"] in ("detector", "second-opinion")]
+    bad = [m["name"] for m in pinned if not m.get("sha256")]
+    unverified = [m["name"] for m in pinned if not fm.cached_ok(mdir, m)[0]]
+    check("models are the pinned, hash-verified files",
+          bool(pinned) and not bad and not unverified,
+          "entries=%s unpinned=%s unverified=%s"
+          % ([m["name"] for m in pinned], bad, unverified))
     be = cl.RealBackend(mdir)
 
     # --- detector contract

@@ -132,13 +132,19 @@ backup() {  # $1 = installed skill path
   while [ -e "$to/$(basename "$1")" ] || [ -L "$to/$(basename "$1")" ]; do to="$BACKUP_ROOT/$flat.$i"; i=$((i + 1)); done
   run mkdir -p "$to"; run mv "$1" "$to/"; echo "         ${DRY}old copy -> $to/$(basename "$1")"
 }
-# de-duplicate target folders (e.g. codex and agents share ~/.agents/skills)
+# de-duplicate target folders by exact match (a substring test on the joined
+# list drops a real target: with "my skills" already kept, "my" matches inside
+# " my skills " and would be swallowed - Windows paths contain spaces).
 uniq_dirs=()
-for d in "${dirs[@]}"; do
+for d in ${dirs[@]+"${dirs[@]}"}; do
   d="$(norm "$d")"
-  case " ${uniq_dirs[*]:-} " in *" $d "*) ;; *) uniq_dirs+=("$d") ;; esac
+  seen=0
+  for u in ${uniq_dirs[@]+"${uniq_dirs[@]}"}; do
+    [ "$u" = "$d" ] && seen=1 && break
+  done
+  [ $seen -eq 0 ] && uniq_dirs+=("$d")
 done
-dirs=("${uniq_dirs[@]}")
+if [ ${#uniq_dirs[@]} -gt 0 ]; then dirs=("${uniq_dirs[@]}"); else dirs=(); fi
 n=0
 for d in "${dirs[@]}"; do
   for s in "${skills[@]}"; do

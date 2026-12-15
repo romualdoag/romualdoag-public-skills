@@ -12,6 +12,10 @@
 # Testing: DOCTOR_PM=apt|dnf|pacman|zypper|apk|brew|brew-missing|winget|none simulates a package
 #          manager; DOCTOR_DRYRUN=1 makes --install print the plan and run NOTHING.
 #          DOCTOR_UNAME=MINGW64_NT-... simulates Git Bash on Windows (venv paths use Scripts/).
+#          DOCTOR_DISTRO="rocky rhel centos fedora" simulates /etc/os-release
+#          (ID + ID_LIKE); DOCTOR_HAS_FUSION=1/0 pretends the RPM Fusion release
+#          package is installed/absent; DOCTOR_PACMAN_JACK2 / DOCTOR_PACMAN_PIPEWIRE
+#          =1/0 pretend that jack provider is installed/absent (unset = ask pacman).
 # Check column of requirements.tsv: a shell snippet that must START with `command -v <bin>`
 # (or call a capability probe defined here). Exit 0 = ok, 77 = unknown (could not test), else missing.
 #          DOCTOR_PYVER=3.15 simulates the default python3 version for the onnxruntime row (and makes its
@@ -20,6 +24,8 @@
 #          numpy+onnxruntime; otherwise python3, then the skill venv in the user cache, are probed.
 # Never run by --install: the Homebrew installer and the Packman setup (printed for the user only).
 # Fedora: --install first enables RPM Fusion (shown in the plan), then installs the full ffmpeg.
+# RHEL clones (Rocky/Alma/CentOS Stream/...): same, but the EL RPM Fusion URL picked
+# via $distro below - the Fedora URL 404s there and `rpm -E %fedora` is empty.
 
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -45,7 +51,11 @@ my_uname() {  # uname -s, honouring the DOCTOR_UNAME test hook (MINGW* = Git Bas
 }
 os="$(my_uname)"
 distro=""
-[ -r /etc/os-release ] && distro="$(. /etc/os-release; echo "${ID:-} ${ID_LIKE:-}")"
+if [ -n "${DOCTOR_DISTRO:-}" ]; then
+  distro="$DOCTOR_DISTRO"  # test hook: simulate /etc/os-release (ID + ID_LIKE)
+elif [ -r /etc/os-release ]; then
+  distro="$(. /etc/os-release; echo "${ID:-} ${ID_LIKE:-}")"
+fi
 detect_pm() {
   if [ -n "${DOCTOR_PM:-}" ]; then echo "$DOCTOR_PM"; return; fi
   if [ "$os" = "Darwin" ]; then command -v brew >/dev/null 2>&1 && echo brew || echo brew-missing; return; fi
@@ -307,6 +317,25 @@ done
 gpu_note  # S-GPU: one line naming the EPs the scan interpreter can use (or nothing when onnxruntime is absent)
 hw_note  # S-PERF: one line naming the ffmpeg decode methods (or nothing when ffmpeg is absent)
 
+# ---- distro-dependent package state (test hooks keep the suite deterministic) ----
+# has_rpmfusion: DOCTOR_HAS_FUSION=1/0 pretends the RPM Fusion release package is
+# installed/absent; unset asks rpm. pac_has: DOCTOR_PACMAN_JACK2 / DOCTOR_PACMAN_PIPEWIRE
+# =1/0 pretend that jack provider is installed/absent; unset asks `pacman -Q`.
+has_rpmfusion() {
+  case "${DOCTOR_HAS_FUSION:-}" in 1) return 0 ;; 0) return 1 ;; esac
+  rpm -q rpmfusion-free-release >/dev/null 2>&1
+}
+pac_has() {  # $1 = jack provider package name
+  local v
+  case "$1" in
+    jack2) v="${DOCTOR_PACMAN_JACK2:-}" ;;
+    pipewire-jack) v="${DOCTOR_PACMAN_PIPEWIRE:-}" ;;
+    *) v="" ;;
+  esac
+  case "$v" in 1) return 0 ;; 0) return 1 ;; esac
+  pacman -Q "$1" >/dev/null 2>&1
+}
+
 uniq_words() { printf '%s\n' "$@" | tr ' ' '\n' | awk 'NF && !seen[$0]++' | tr '\n' ' ' | sed 's/ *$//'; }
 
 # compute_plan PREFIX PKG...  -> sets PREFIX_cmd, PREFIX_pre (steps --install runs, one per line),
@@ -330,15 +359,28 @@ compute_plan() {
         if [ "$pm" = pacman ]; then
           # Arch's ffmpeg needs the virtual package "jack"; with two providers pacman asks (even with
           # --noconfirm it stops without a TTY). Name the provider: keep jack2 if installed, else pipewire-jack.
-          if ! pacman -Q pipewire-jack >/dev/null 2>&1 && ! pacman -Q jack2 >/dev/null 2>&1; then
+          if ! pac_has pipewire-jack && ! pac_has jack2; then
             cmd="${SUDO}pacman -S --needed --noconfirm $pkgs pipewire-jack"
-          elif pacman -Q jack2 >/dev/null 2>&1 && ! pacman -Q pipewire-jack >/dev/null 2>&1; then
+          elif pac_has jack2 && ! pac_has pipewire-jack; then
             cmd="${SUDO}pacman -S --needed --noconfirm $pkgs jack2"
           fi
         elif [ "$pm" = dnf ]; then
           # Fedora's ffmpeg-free has no libx264: RPM Fusion's full ffmpeg must come first and replace it.
-          if ! rpm -q rpmfusion-free-release >/dev/null 2>&1; then
-            pre="${SUDO}dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-\$(rpm -E %fedora).noarch.rpm"
+          # RHEL clones share the dnf package manager, but the Fedora RPM Fusion URL 404s there
+          # (and `rpm -E %fedora` is empty), so the distro - not just the pm - picks the URL.
+          if ! has_rpmfusion; then
+            case " $distro " in
+              *" rhel "*|*" centos "*|*" rocky "*|*" alma"*|*" ol "*|*" oracle "*|*" scientific "*|*" amzn "*)
+                pre="${SUDO}dnf install -y https://mirrors.rpmfusion.org/free/el/rpmfusion-free-release-\$(rpm -E %rhel).noarch.rpm"
+                ;;
+              *" fedora "*)
+                pre="${SUDO}dnf install -y https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-\$(rpm -E %fedora).noarch.rpm"
+                ;;
+              *)
+                manual="# enable RPM Fusion for your distribution (https://rpmfusion.org/Configuration), then re-run this script"
+                block="RPM Fusion is not enabled and this distribution (${distro:-unknown}) is neither Fedora nor a known RHEL clone, so the script cannot guess the right RPM Fusion release package."
+                ;;
+            esac
           fi
           cmd="${SUDO}dnf install -y --allowerasing $pkgs"
         elif [ "$pm" = zypper ]; then
