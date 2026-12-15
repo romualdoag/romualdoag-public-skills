@@ -96,7 +96,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
-             "_revisar", "_duplicados"}
+             "_revisar", "_duplicados", "_social_stamp"}
 
 
 # ---- incremental stderr progress (O-PROG, #125) --------------------------------
