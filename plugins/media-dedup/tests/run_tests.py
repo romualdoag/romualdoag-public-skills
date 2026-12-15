@@ -1189,6 +1189,44 @@ def part5_cache_edges():
         check(r is not None and "placeholder" in r,
               f"placeholder should gate the unit ({r!r})")
 
+        # PLACEHOLDER-WIN (#227): Windows Cloud Files attributes gate the unit
+        # on any OS (no st_blocks on Windows, so the sparse branch cannot fire
+        # there). Fails on the previous shared/medialib.py.
+        class FakeWin:
+            st_size = 1 << 20
+            st_blocks = 8
+            st_flags = 0
+            st_file_attributes = 0x00400000  # RECALL_ON_DATA_ACCESS
+
+        class FakeWinOff:
+            st_size = 1 << 20
+            st_blocks = 8
+            st_flags = 0
+            st_file_attributes = 0x00001000  # OFFLINE
+
+        class FakeHydrated:
+            st_size = 1 << 20
+            st_blocks = 8
+            st_flags = 0
+            st_file_attributes = 0x80  # plain ARCHIVE
+
+        check(ml.is_placeholder(stub, FakeWin()),
+              "RECALL_ON_DATA_ACCESS not detected as cloud placeholder")
+        check(ml.is_placeholder(stub, FakeWinOff()),
+              "OFFLINE not detected as cloud placeholder")
+        check(not ml.is_placeholder(stub, FakeHydrated()),
+              "hydrated file wrongly detected as cloud placeholder")
+
+        def fake_win_stat(p, *a, **k):
+            if os.path.realpath(p) == os.path.realpath(stub):
+                return FakeWin()
+            return real_stat(p, *a, **k)
+
+        with mock.patch.object(os, "stat", side_effect=fake_win_stat):
+            rw = ml.unit_skip_reason([still, stub], now, 0)
+        check(rw is not None and "placeholder" in rw and "unit" in rw,
+              f"Windows-flagged member should hold back the whole unit ({rw!r})")
+
         cpath = os.path.join(tmp, "cache", "shared-cache.sqlite3")
         c = ml.SharedCache(cpath)
         f = os.path.join(tmp, "doc.bin")

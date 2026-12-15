@@ -1458,6 +1458,80 @@ def test_spaces_stages_all_green(base):
           % p.returncode)
 
 
+def test_win_placeholder(base):
+    """PLACEHOLDER-WIN (#227): intake skips a member with Windows Cloud Files
+    attributes as a cloud placeholder - counted, never copied.
+
+    Unit checks run against fabricated stats (pass on any OS); the intake
+    check runs intake_items in-process with os.stat stubbed for the flagged
+    file (attributes cannot be fabricated on a real file from a subprocess
+    scan on Linux). intake_items only lists (the apply phase copies from
+    that list), so absence from items is the never-copied proof. Fails on
+    the previous consolidate.py (dateless/sparse-only detector with a
+    standalone fallback): the flagged file was listed for copying."""
+    import types
+    import unittest.mock as mock
+    import consolidate as con_mod
+    src = os.path.join(base, "winph-src")
+    os.makedirs(src, exist_ok=True)
+    keep = os.path.join(src, "keep.jpg")
+    cloud = os.path.join(src, "cloud.jpg")
+    mkjpg(keep, dto="2020:01:02 10:00:00")
+    mkjpg(cloud, dto="2020:01:02 10:00:00")
+    aged = time.time() - 7200
+    for p in (keep, cloud):
+        os.utime(p, (aged, aged))
+
+    def fake(**kw):
+        d = {"st_size": 100, "st_mtime": aged, "st_blocks": 8, "st_flags": 0,
+             "st_file_attributes": 0, "st_mode": 0o100644}
+        d.update(kw)
+        return types.SimpleNamespace(**d)
+
+    check(con_mod.is_placeholder(fake(st_file_attributes=0x00400000)),
+          "WPH: RECALL_ON_DATA_ACCESS is a placeholder")
+    check(con_mod.is_placeholder(fake(st_file_attributes=0x00001000)),
+          "WPH: OFFLINE is a placeholder")
+    check(not con_mod.is_placeholder(fake(st_file_attributes=0x80)),
+          "WPH: hydrated file (ARCHIVE attr) is not a placeholder")
+    check(not con_mod.is_placeholder(fake(st_file_attributes=0)),
+          "WPH: plain file is not a placeholder")
+    check(not con_mod.is_placeholder(fake(st_size=0)),
+          "WPH: empty file is not a placeholder (kept for the empty-file rule)")
+    saved_ml, con_mod.ml = con_mod.ml, None
+    try:
+        check(con_mod.is_placeholder(fake(st_file_attributes=0x00400000)),
+              "WPH: standalone fallback still catches RECALL_ON_DATA_ACCESS")
+    finally:
+        con_mod.ml = saved_ml
+    RECALL = 0x00400000
+    FIELDS = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+              "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+              "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+              "st_blocks", "st_flags", "st_file_attributes")
+    real_stat = os.stat
+    cloud_real = os.path.realpath(cloud)
+
+    def win_stat(path, *a, **k):
+        st = real_stat(path, *a, **k)
+        if os.path.realpath(path) == cloud_real:
+            d = {f: getattr(st, f, 0) for f in FIELDS}
+            d.update(st_file_attributes=RECALL, st_blocks=8, st_flags=0,
+                     st_size=max(d["st_size"], 100))
+            return types.SimpleNamespace(**d)
+        return st
+
+    cfg = {"sources": [{"path": src, "label": "test"}], "min_age_minutes": "0"}
+    with mock.patch("os.stat", side_effect=win_stat):
+        items, skipped = con_mod.intake_items(cfg)
+    rels = sorted(i["rel"] for i in items)
+    check(any(r.endswith("keep.jpg") for r in rels) and
+          not any(r.endswith("cloud.jpg") for r in rels),
+          "WPH: flagged file listed for copying: %s" % (rels,))
+    check(skipped.get("placeholder", 0) == 1,
+          "WPH: flagged file counted as placeholder: %s" % (skipped,))
+
+
 def main():
     incr = subprocess.run([sys.executable, "-I",
                            os.path.join(ROOT, "tests", "test_incremental.py")],
@@ -1484,6 +1558,7 @@ def main():
                    test_scan_resume_intake, test_scan_resume_repair,
                    test_interrupt_resume_apply, test_scan_resume_flip,
                    test_intake_parallel_jobs,
+                   test_win_placeholder,
                    test_stale, test_missing_sibling, test_incompatible_sibling,
                    test_stub_dedup_wiring, test_undo_global_gates,
                    test_progress_streams_prefixed,

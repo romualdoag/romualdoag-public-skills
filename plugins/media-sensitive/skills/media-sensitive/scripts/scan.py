@@ -154,7 +154,6 @@ import tiers  # noqa: E402
 VERSION = "0.1.0"
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_revisar", "_duplicados", "_sensivel"}
-SF_DATALESS = 0x40000000  # macOS: iCloud/File Provider placeholder not downloaded
 
 EXIFTOOL_PROGRESS_BATCH = 100  # files per `exiftool: batch i/k` line (reporting only)
 HEARTBEAT_EVERY_S = 30.0  # heartbeat cadence inside long phases (S-PROG)
@@ -293,7 +292,8 @@ def ext_of(p):
 
 
 def is_placeholder(path):
-    # shared helper (X03): macOS dataless flag or a sparse cloud stub.
+    # shared helper (#227): macOS dataless flag, Windows Cloud Files attributes
+    # (st_file_attributes) or a sparse cloud stub - one gate for every OS.
     return ml.is_placeholder(path)
 
 

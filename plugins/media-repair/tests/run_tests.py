@@ -634,6 +634,86 @@ def test_scan_skips(w):
     return [(n, ok) for n, ok, *_ in results]
 
 
+def test_scan_win_placeholder(w):
+    """#227: a file with Windows Cloud Files attributes is SKIPPED as a cloud
+    placeholder before any read (diagnose.py never runs on it). The scan runs
+    in-process with os.stat stubbed for the flagged file (attributes cannot be
+    fabricated on a real file from a subprocess scan on Linux); diagnose
+    invocations are recorded, so a broken gate that diagnosed the file cannot
+    fake the pass. Fails on the previous scan.py (own dataless/sparse-only
+    detector): the flagged file was diagnosed instead of skipped."""
+    import importlib.util
+    import types
+    import unittest.mock as mock
+    results = []
+    try:
+        src = os.path.join(w, "scanlib-winph")
+        os.makedirs(src, exist_ok=True)
+        import shutil as _shutil
+        build = os.path.join(w, "scanbuild-winph")
+        os.makedirs(build, exist_ok=True)
+        _shutil.copy(fx_ok(build), os.path.join(src, "keep.mp4"))
+        backdate(os.path.join(src, "keep.mp4"), 1200)
+        cloud = os.path.join(src, "cloud.mov")
+        _shutil.copy(fx_ok(build), cloud)
+        backdate(cloud, 1200)
+        RECALL = 0x00400000
+        FIELDS = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                  "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+                  "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+                  "st_blocks", "st_flags", "st_file_attributes")
+        real_stat = os.stat
+        cloud_real = os.path.realpath(cloud)
+
+        def win_stat(path, *a, **k):
+            st = real_stat(path, *a, **k)
+            if os.path.realpath(path) == cloud_real:
+                d = {f: getattr(st, f, 0) for f in FIELDS}
+                d.update(st_file_attributes=RECALL, st_blocks=8, st_flags=0,
+                         st_size=max(d["st_size"], 100))
+                return types.SimpleNamespace(**d)
+            return st
+
+        spec = importlib.util.spec_from_file_location(
+            "repair_scan_winph", os.path.join(os.path.dirname(SCAN), "scan.py"))
+        sc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sc)
+        diagnosed = []
+        real_popen = subprocess.Popen
+
+        def recording_popen(cmd, *a, **k):
+            if isinstance(cmd, (list, tuple)):
+                diagnosed.extend(c for c in cmd if isinstance(c, str)
+                                 and os.path.realpath(c) in
+                                 (cloud_real, os.path.realpath(os.path.join(src, "keep.mp4"))))
+            return real_popen(cmd, *a, **k)
+
+        out = os.path.join(w, "scanout-winph")
+        with mock.patch("os.stat", side_effect=win_stat):
+            with mock.patch.object(subprocess, "Popen", side_effect=recording_popen):
+                with mock.patch.object(sys, "argv",
+                                       ["scan.py", src, "--out", out, "--jobs", "1",
+                                        "--min-age", "10", "--no-cache", "--fast"]):
+                    sc.main()
+        recs = scan_records(out)
+        stt = scan_stats(out)
+        ph = recs.get(os.path.abspath(cloud), {})
+        results.append(("scan: Windows-flagged file skipped as placeholder",
+                        ph.get("verdict") == "SKIPPED" and "placeholder" in ph.get("skip", "")))
+        results.append(("scan: placeholder counted",
+                        stt.get("skipped_placeholder") == 1))
+        keep = recs.get(os.path.abspath(os.path.join(src, "keep.mp4")), {})
+        results.append(("scan: settled file still diagnosed",
+                        keep.get("verdict") == "OK"))
+        results.append(("scan: diagnose never ran on the flagged file",
+                        cloud_real not in [os.path.realpath(c) for c in diagnosed]
+                        and os.path.realpath(os.path.join(src, "keep.mp4")) in
+                        [os.path.realpath(c) for c in diagnosed]))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"scan: Windows placeholder ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
 def test_argv_rejects_unknown(w):
     """diagnose.py and check_prereqs.sh reject unknown flags (DOC-AUDIT #186).
 
@@ -882,6 +962,9 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_skips(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_scan_win_placeholder(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_argv_rejects_unknown(w):

@@ -1857,6 +1857,7 @@ def run(work):
     exclusion_tests(work)
     grouping_tests(work)
     placeholder_noread_tests(work)
+    win_placeholder_noread_tests(work)
     takeout_sidecar_tests(work)
     tie_break_tests(work)
     review_app_tests(work)
@@ -3272,6 +3273,80 @@ def placeholder_noread_tests(work):
           seen.count("young.jpg") <= 1, "%d read(s)" % seen.count("young.jpg"))
     if sparse_base:
         shutil.rmtree(sparse_base, ignore_errors=True)
+
+
+def win_placeholder_noread_tests(work):
+    """PLACEHOLDER-WIN (#227): a member with Windows Cloud Files attributes is
+    never passed to exiftool and its whole unit waits (skipped as not
+    downloaded). The scan runs in-process with os.stat stubbed for the flagged
+    file (attributes cannot be fabricated on a real file from a subprocess
+    scan on Linux); exiftool calls are recorded, so a broken gate that read
+    the placeholder cannot fake the pass. Fails on the previous scan.py
+    (dateless/sparse-only gate): the flagged file was read and analysed."""
+    import types
+    import unittest.mock as mock
+    sys.path.insert(0, SCRIPTS)
+    import scan as sc
+    lib = os.path.join(work, "winph_lib")
+    out = os.path.join(work, "winph_out")
+    os.makedirs(lib, exist_ok=True)
+    normal = os.path.join(lib, "N.jpg")
+    img(normal)
+    r = sh(["exiftool", "-q", "-overwrite_original",
+            "-DateTimeOriginal=2021:06:06 06:06:06", normal])
+    assert r.returncode == 0, r.stderr
+    ph = os.path.join(lib, "PH.jpg")
+    img(ph)
+    for p in (normal, ph):
+        old(p, 120)
+    flagged = os.path.realpath(ph)
+    FIELDS = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+              "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+              "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+              "st_blocks", "st_flags", "st_file_attributes")
+    real_stat = os.stat
+
+    def win_stat(path, *a, **k):
+        st = real_stat(path, *a, **k)
+        if os.path.realpath(path) == flagged:
+            d = {f: getattr(st, f, 0) for f in FIELDS}
+            d.update(st_file_attributes=0x00400000, st_blocks=8, st_flags=0,
+                     st_size=max(d["st_size"], 100))
+            return types.SimpleNamespace(**d)
+        return st
+
+    read = []
+    real_batched = sc.exiftool_batched
+
+    def recording_batched(paths, prog=None, extra=None, cache=None, min_age_s=0):
+        read.extend(os.path.realpath(p) for p in paths)
+        return real_batched(paths, prog, extra=extra, cache=cache,
+                            min_age_s=min_age_s)
+
+    mockf = write_json(os.path.join(work, "winph_mock.json"),
+                       {"files": {"N.jpg": {"det_core": 0.9, "second": 0.9},
+                                  "PH.jpg": {"det_core": 0.9, "second": 0.9}}})
+    with mock.patch("os.stat", side_effect=win_stat):
+        with mock.patch.object(sc, "exiftool_batched",
+                               side_effect=recording_batched):
+            with mock.patch.dict(os.environ, {"XDG_CACHE_HOME":
+                                              os.path.join(work, "winph_home")}):
+                rc = sc.main([lib, "--out", out, "--mock", mockf,
+                              "--min-age", "0", "--cache", "",
+                              "--progress", "off"])
+    check("WPH: in-process scan runs", rc == 0, "rc=%r" % (rc,))
+    if rc != 0:
+        return
+    check("WPH: normal file is read by exiftool (the recorder observes reads)",
+          os.path.realpath(normal) in read, str(read[-500:]))
+    check("WPH: Windows-flagged member never passed to exiftool",
+          flagged not in read, str(read[-500:]))
+    plan = plan_of(out)
+    units = [os.path.basename(f["path"]) for u in plan["units"] for f in u["files"]]
+    check("WPH: flagged unit waits (not analysed)", "PH.jpg" not in units, str(units))
+    sk = {s["path"]: s["reason"] for s in plan.get("skipped", [])}
+    check("WPH: flagged file skipped as not downloaded",
+          any("PH.jpg" in p and "download" in sk[p] for p in sk), str(sk))
 
 
 # ---- P2: the Takeout json travels with the unit -----------------------------------------

@@ -78,7 +78,6 @@ CACHE_KEY = "repair:diagnose:1"
 # MP4 container): kept out of shared medialib.MEDIA_EXT (other skills are
 # photo/video only), so repair adds them here instead of dropping them silently.
 AUDIO_EXT = {"mp3", "wav", "flac", "m4a", "ogg"}
-SF_DATALESS = 0x40000000  # macOS: iCloud Drive / File Provider placeholder not downloaded
 PROGRESS_EVERY_S = 1.0
 
 
@@ -151,13 +150,9 @@ def tool_versions():
 
 
 def is_placeholder(path):
-    try:
-        st = os.stat(path)
-    except OSError:
-        return False
-    if getattr(st, "st_flags", 0) & SF_DATALESS:
-        return True
-    return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0  # sparse cloud stub
+    # shared helper (#227): macOS dataless flag, Windows Cloud Files attributes
+    # (st_file_attributes) or a sparse cloud stub - one gate for every OS.
+    return ml.is_placeholder(path)
 
 
 def walk(roots):
