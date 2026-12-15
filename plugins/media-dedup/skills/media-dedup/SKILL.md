@@ -42,6 +42,8 @@ copy of each, and move the rest to a quarantine folder the user can undo. Nothin
 
 ## Workflow
 
+Run commands from this skill's folder (the one containing `scripts/`). On macOS/Linux use `python3 -I ...`; on native Windows PowerShell use `py -I ...` with `\` separators.
+
 ### 0. Prerequisites
 ```bash
 bash scripts/check_prereqs.sh --json
@@ -89,10 +91,10 @@ applied), so the reviewed picture is the compared one. Writes `plan.json`, `repo
 `report.html` (+ `thumbs/`), `summary.txt` and the `units.jsonl` resume journal. Comparing every file by content takes time on
 big libraries: tell the user, do not shortcut.
 
-Exemplo copiável (`ROOT`/`PLAN_DIR` acima são lugares-comuns — troque pelos
-caminhos reais):
+Copyable example (`ROOT`/`PLAN_DIR` above are placeholders — substitute real
+paths; the reference must be a different folder from the scan roots):
 ```bash
-python3 -I scripts/scan.py ~/Fotos --out ~/plano-dedup --reference ~/Fotos --jobs 4
+python3 -I scripts/scan.py ~/Import --out ~/dedup-plan --reference ~/Library --jobs 4
 ```
 
 ### 2b. Cross-root report (same capture in several sources, read-only)
@@ -134,8 +136,8 @@ origin - editor watermarks look the same) only ever lists for review.
 `--ocr` uses tesseract when installed to read the burned handle (recommended,
 never required - the doctor reports it). Videos with a same-stem still image
 (possible Live partner) are left alone, whole.
-Review with the user (`py -I scripts/review_ui.py SOCIAL_PLAN/social_review.csv
---out labels.csv`: approve/reject, same labels.csv protocol as #204), then:
+Review with the user (`python3 -I scripts/review_ui.py SOCIAL_PLAN/social_review.csv
+--out labels.csv` (on native Windows: `py -I scripts\\review_ui.py ...`): approve/reject, same labels.csv protocol as #204), then:
 ```bash
 python3 -I scripts/social_apply.py SOCIAL_PLAN/social_plan.json [--only labels.csv] \
     [--quarantine DIR] [--reference DIR ...] [--journal FILE] [--dry-run]   # dry run (default)
@@ -170,10 +172,10 @@ camera original)"). Walk the user through a sample, especially mixed-format grou
 video re-encodes). The ranking is in [references/keeper.md](references/keeper.md).
 For labelling at scale use the shared local review UI (stdlib only,
 Windows native, 127.0.0.1 loopback only, nothing leaves the machine):
-`py -I scripts/review_ui.py PLAN_DIR/report.csv --out labels.csv` (auto-detects the dedup
+`python3 -I scripts/review_ui.py PLAN_DIR/report.csv --out labels.csv` (on native Windows: `py -I scripts\review_ui.py ...`; auto-detects the dedup
 profile: only actionable rows are queued - quarantine losers and related pairs, never KEEP;
 approve/reject per item, batch votes per tier). Then
-`py -I scripts/review_ui.py PLAN_DIR/report.csv --out labels.csv --export keep.csv` writes
+`python3 -I scripts/review_ui.py PLAN_DIR/report.csv --out labels.csv --export keep.csv` writes
 `keep.csv` (`path,action,decision`) with every rejected row: re-scan without those files
 (or handle them by hand) - apply has no keep-list flag. `labels.csv` always starts with
 `path,label` (the shared protocol, #204). The server only answers its own
