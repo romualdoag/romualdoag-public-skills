@@ -345,6 +345,16 @@ def _sh(path):
     return path.replace("\\", "/") if os.name == "nt" else path
 
 
+def _bash_env(tmp):
+    # Inherit the whole environment (Windows binaries need SYSTEMROOT etc. to
+    # start); redirect only HOME so no test writes to the real user profile.
+    env = dict(os.environ)
+    env["HOME"] = tmp
+    for var in ("TEMP", "TMP", "TMPDIR"):
+        env[var] = tmp
+    return env
+
+
 def t_verify_fn_real(fail):
     """Run the REAL verify_pin/pin_for/sha256_of from windows.sh (verbatim
     block) against fixtures: truncated zip + wrong hash refused."""
@@ -380,15 +390,13 @@ def t_verify_fn_real(fail):
                   % (_sh(man_path), block, _sh(small["good"][0]),
                      _sh(small["trunc"][0]), _sh(small["wrong"][0])))
         proc = subprocess.run(["bash", "-c", script], capture_output=True,
-                              text=True, timeout=120,
-                              env={"PATH": os.environ.get("PATH", ""),
-                                   "HOME": tmp})
+                              text=True, timeout=120, env=_bash_env(tmp))
         out = proc.stdout
         if "ACCEPT-good" not in out:
             dbg = subprocess.run(
                 ["bash", "-x", "-c", "command -v bash python3 sha256sum awk wc tr; " + script],
                 capture_output=True, text=True, timeout=120,
-                env={"PATH": os.environ.get("PATH", ""), "HOME": tmp})
+                env=_bash_env(tmp))
             fail("real verify_pin refuses the intact archive: %s\nTRACE: %s"
                  % (proc.stderr[-500:], dbg.stderr[-3000:]))
         if "ACCEPT-trunc" in out:
@@ -403,9 +411,7 @@ def t_verify_fn_real(fail):
                 % (block, hashlib.sha256(small["good"][1]).hexdigest(),
                    len(small["good"][1]), _sh(small["good"][0])))
         proc = subprocess.run(["bash", "-c", crlf], capture_output=True,
-                              text=True, timeout=120,
-                              env={"PATH": os.environ.get("PATH", ""),
-                                   "HOME": tmp})
+                              text=True, timeout=120, env=_bash_env(tmp))
         if "ACCEPT-crlf" not in proc.stdout:
             fail("real verify_pin refuses the intact archive when the pin "
                  "carries CRLF (Windows python): %s" % proc.stderr[-500:])
@@ -420,9 +426,7 @@ def t_verify_fn_real(fail):
               "verify_pin \"%s\" good.zip && echo ACCEPT-bs\n"
               % (_sh(man_path), block, _sh(bspath)))
         proc = subprocess.run(["bash", "-c", bs], capture_output=True,
-                              text=True, timeout=120,
-                              env={"PATH": os.environ.get("PATH", ""),
-                                   "HOME": tmp})
+                              text=True, timeout=120, env=_bash_env(tmp))
         if "ACCEPT-bs" not in proc.stdout:
             fail("real verify_pin refuses the intact archive under a "
                  "backslash path (Git Bash D:\\...): %s" % proc.stderr[-500:])
@@ -480,8 +484,7 @@ def t_pwsh_real(fail):
         proc = subprocess.run(
             [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
             capture_output=True, text=True, timeout=180,
-            env={"PATH": os.environ.get("PATH", ""), "HOME": tmp,
-                 "TEMP": tmp, "TMPDIR": tmp})
+            env=_bash_env(tmp))
         if proc.returncode != 0 or "pwsh-ok" not in proc.stdout:
             fail("real Test-FileIntegrity misbehaves under pwsh: rc=%d "
                  "out=%s err=%s" % (proc.returncode, proc.stdout[-500:],
