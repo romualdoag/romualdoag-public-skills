@@ -24,6 +24,7 @@ sibling journal SHA-256s, so a journal changed or deleted since the
 dry-run is refused.
 """
 import argparse
+import io
 import json
 import os
 import shutil
@@ -32,6 +33,7 @@ import sys
 import tempfile
 import time
 import unittest
+from contextlib import redirect_stdout
 from unittest import mock
 
 
@@ -39,6 +41,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "media-consolidate", "scripts")
 sys.path.insert(0, SCRIPTS)
 import consolidate as con
+import space_plan as spmod
 
 
 class WinNative(unittest.TestCase):
@@ -512,6 +515,68 @@ class UndoGlobal(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 1)
         self.assertIn("journal missing", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
+
+
+class SpacePlanNative(unittest.TestCase):
+    """SPACE-PLAN #207: the plan.json forecast is stdlib-only (macOS + Windows).
+
+    No exiftool/ffmpeg, no POSIX-only calls: paths with spaces and native
+    separators forecast the same on every OS.
+    """
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="spaceplan_native_"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _organize_plan(self, name="foto 1.jpg", size=2048):
+        srcdir = os.path.join(self.tmp, "origens com espaco")
+        dstdir = os.path.join(self.tmp, "destino com espaco")
+        os.makedirs(srcdir, exist_ok=True)
+        os.makedirs(dstdir, exist_ok=True)
+        src = os.path.join(srcdir, name)
+        with open(src, "wb") as fh:
+            fh.write(b"q" * size)
+        plan = {"schema": 1, "tool": "media-organize", "dest": dstdir,
+                "operations": [{"group": src, "role": "main", "src": src,
+                                "dst": os.path.join(dstdir, name),
+                                "size": size, "mtime": 0}]}
+        path = os.path.join(self.tmp, "plan.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(plan, fh)
+        return path, name
+
+    def test_copy_ok_without_filenames(self):
+        path, name = self._organize_plan()
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = spmod.main([path, "--mode", "copy"])
+        self.assertEqual(rc, 0)
+        out = buf.getvalue()
+        self.assertIn("OK", out)
+        self.assertIn("GiB", out)
+        self.assertNotIn(name, out)
+
+    def test_short_exit_7(self):
+        path, _ = self._organize_plan()
+        buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"SPACE_PLAN_TEST_FREE": "1"}):
+            with redirect_stdout(buf):
+                rc = spmod.main([path, "--mode", "copy"])
+        self.assertEqual(rc, 7)
+        self.assertIn("SHORT", buf.getvalue())
+
+    def test_unknown_plan_exit_2(self):
+        bad = os.path.join(self.tmp, "bad.json")
+        with open(bad, "w", encoding="utf-8") as fh:
+            json.dump({"nope": True}, fh)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            rc = spmod.main([bad])
+        self.assertEqual(rc, 2)
 
 
 if __name__ == "__main__":
