@@ -7,7 +7,9 @@
 .DESCRIPTION
   Checks Python (>= 3.9, python.org build with the `py` launcher), installs the
   tzdata package (Windows has no system zoneinfo database), downloads the
-  pinned portable exiftool + ffmpeg builds and verifies every tool runs.
+  pinned portable exiftool + ffmpeg builds, verifies every archive's size +
+  SHA-256 against tools.json before unzipping (a mismatch is deleted and
+  refused, never extracted), and verifies every tool runs.
   exiftool tries a Brazilian mirror first (fallback: the default SourceForge
   redirector), downloads show curl progress with retry/timeout, and tools that
   already exist and run are never downloaded again.
@@ -59,13 +61,21 @@ $ExiftoolUrls = @(
 )
 # ffmpeg: Gyan publishes only via gyan.dev (single host, no regional mirrors),
 # so resilience there is retry/timeout/visible-progress + skip-if-present
-# through the same multi-URL downloader, for both variants.
+# through the same multi-URL downloader, for both variants. The URLs below
+# are VERSIONED (immutable files): the rolling ffmpeg-release-* URLs change
+# upstream within hours, so a SHA-256 pin on them rots immediately (#240).
 $FfmpegEssentialsUrls = @(
-    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip"
+    "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip"
 )
 $FfmpegFullUrls = @(
-    "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
+    "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build.7z"
 )
+
+# Integrity pins (issue #240): exact size + SHA-256 per archive, manifest
+# like models.json. win-setup.ps1 never extracts an archive whose bytes do
+# not match tools.json - a partial download or a tampered/cached wrong file
+# is deleted and refused (fail-closed), never unzipped.
+$ToolsManifestPath = Join-Path $PSScriptRoot "tools.json"
 
 $fail = $false
 function Say([string]$m) { Write-Host "win-setup: $m" }
@@ -166,14 +176,44 @@ function Invoke-CurlDownload {
     return $code
 }
 
-function Get-Portable([string[]]$Urls, [string]$DestFile) {
-    # Try each mirror in order; the first complete file wins. A zip already on
-    # disk (CI cache / previous run) is reused only when it looks whole, so a
-    # partial download from a killed run is redownloaded, not unzipped.
+# --- integrity helpers (BEGIN: tests/test_win_setup_integrity.py runs this
+# block verbatim under pwsh when available, and mirrors its policy in Python
+# otherwise - keep every function self-contained) ---
+function Get-ToolPin([string]$Leaf) {
+    # The SHA-256/size pins live in tools.json next to this script: one
+    # source of truth for every download (manifest like models.json).
+    if (-not $script:ToolPins) {
+        $script:ToolPins = @{}
+        $manifest = Get-Content -Raw $ToolsManifestPath | ConvertFrom-Json
+        foreach ($tool in $manifest.tools) { $script:ToolPins[$tool.file] = $tool }
+    }
+    if ($script:ToolPins.ContainsKey($Leaf)) { return $script:ToolPins[$Leaf] }
+    throw ("no integrity pin for " + $Leaf + " in " + $ToolsManifestPath)
+}
+
+function Test-FileIntegrity {
+    # Fail-closed: exact size AND SHA-256 must match the manifest pin.
+    # Returns $null when ok, else the reason (the caller deletes + refuses).
+    param([string]$Path, [string]$Sha256, [long]$Size)
+    $actual = (Get-Item $Path).Length
+    if ($actual -ne $Size) { return ("size " + $actual + " != pinned " + $Size) }
+    $hash = (Get-FileHash -Path $Path -Algorithm SHA256).Hash.ToLower()
+    if ($hash -ne $Sha256.ToLower()) { return ("SHA-256 mismatch (got " + $hash + ")") }
+    return $null
+}
+# --- integrity helpers (END) ---
+
+function Get-Portable([string[]]$Urls, [string]$DestFile, [string]$Sha256, [long]$Size) {
+    # Try each mirror in order; the first MANIFEST-VERIFIED file wins. A file
+    # already on disk (CI cache / previous run) is reused only when its size
+    # AND SHA-256 match the pin, so a partial download from a killed run (of
+    # ANY size) is deleted and redownloaded, never unzipped (issue #240).
+    # Nothing reaches Expand-Archive/7z without passing Test-FileIntegrity.
     $leaf = Split-Path $DestFile -Leaf
     if (Test-Path $DestFile) {
-        if ((Get-Item $DestFile).Length -ge 1000000) { Say ("reusing " + $leaf); return }
-        Say ("discarding partial " + $leaf + ", redownloading...")
+        $reason = Test-FileIntegrity -Path $DestFile -Sha256 $Sha256 -Size $Size
+        if (-not $reason) { Say ("reusing verified " + $leaf); return }
+        Say ("discarding " + $leaf + " (" + $reason + "), redownloading...")
         Remove-Item -Force $DestFile
     }
     $tried = @()
@@ -181,11 +221,13 @@ function Get-Portable([string[]]$Urls, [string]$DestFile) {
         $tried += $url
         Say ("downloading " + $url + " ...")
         $code = Invoke-CurlDownload -Url $url -DestFile $DestFile
-        if ($code -eq 0 -and (Test-Path $DestFile) -and ((Get-Item $DestFile).Length -ge 1000000)) {
-            Say ("saved " + $leaf)
-            return
+        if ($code -eq 0 -and (Test-Path $DestFile)) {
+            $reason = Test-FileIntegrity -Path $DestFile -Sha256 $Sha256 -Size $Size
+            if (-not $reason) { Say ("saved verified " + $leaf); return }
+            Say ("checksum failed for " + $leaf + " (" + $reason + "), trying next...")
+        } else {
+            Say ("mirror failed (curl exit " + $code + "), trying next...")
         }
-        Say ("mirror failed (curl exit " + $code + "), trying next...")
         if (Test-Path $DestFile) { Remove-Item -Force $DestFile }
     }
     throw ("download failed for " + $leaf + " (tried: " + ($tried -join ", ") + ")")
@@ -219,7 +261,8 @@ if (-not $VerifyOnly -and -not $fail) {
     if (Test-ExeOk $exiftoolExe @("-ver")) {
         Say "exiftool already installed and runs, skipping download"
     } else {
-        Get-Portable $ExiftoolUrls (Join-Path $tmp "exiftool.zip")
+        $exiftoolPin = Get-ToolPin "exiftool.zip"
+        Get-Portable $ExiftoolUrls (Join-Path $tmp "exiftool.zip") $exiftoolPin.sha256 $exiftoolPin.size
         $exDir = Join-Path $tmp "ex"
         if (Test-Path $exDir) { Remove-Item -Recurse -Force $exDir }
         Expand-Archive -Path (Join-Path $tmp "exiftool.zip") -DestinationPath $exDir -Force
@@ -242,7 +285,8 @@ if (-not $VerifyOnly -and -not $fail) {
         $seven = Find-SevenZip
         if (-not $seven) { Fail "7-Zip not found (needed for the Full .7z build; use -Variant Essentials or install 7-Zip)" }
         else {
-            Get-Portable $FfmpegFullUrls (Join-Path $tmp "ffmpeg.7z")
+            $ffmpegFullPin = Get-ToolPin "ffmpeg.7z"
+            Get-Portable $FfmpegFullUrls (Join-Path $tmp "ffmpeg.7z") $ffmpegFullPin.sha256 $ffmpegFullPin.size
             if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
             $null = Invoke-Native { & $seven x -y ("-o" + $ffDir) (Join-Path $tmp "ffmpeg.7z") }
             if ($script:LASTNATIVE -ne 0) { Fail "7z extraction failed" }
@@ -256,7 +300,8 @@ if (-not $VerifyOnly -and -not $fail) {
             }
         }
     } else {
-        Get-Portable $FfmpegEssentialsUrls (Join-Path $tmp "ffmpeg.zip")
+        $ffmpegPin = Get-ToolPin "ffmpeg.zip"
+        Get-Portable $FfmpegEssentialsUrls (Join-Path $tmp "ffmpeg.zip") $ffmpegPin.sha256 $ffmpegPin.size
         if (Test-Path $ffDir) { Remove-Item -Recurse -Force $ffDir }
         Expand-Archive -Path (Join-Path $tmp "ffmpeg.zip") -DestinationPath $ffDir -Force
         $bin = Get-ChildItem -Path $ffDir -Recurse -Filter "ffmpeg.exe" | Select-Object -First 1

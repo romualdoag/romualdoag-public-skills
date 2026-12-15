@@ -36,20 +36,73 @@ python3 -m pip install --disable-pip-version-check -q tzdata \
 python3 -c "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')" \
   || { say "zoneinfo America/Sao_Paulo still unavailable"; fail=1; }
 
-# --- 3. ffmpeg + ffprobe (Gyan full build: libx264/libx265/libvmaf/zscale, like the Linux CI) ---
-FFMPEG_URL="https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-full.7z"
+# --- 2b. integrity pins (issue #240): tools.json is the single source of
+# truth, shared with win-setup.ps1. Every archive below is verified by exact
+# size AND SHA-256 before extraction; a mismatch is deleted and refused
+# (fail-closed), never extracted.
+TOOLS_JSON="plugins/media-organize/skills/media-organize/scripts/tools.json"
+[ -f "$TOOLS_JSON" ] || { say "missing integrity manifest $TOOLS_JSON"; fail=1; }
+
+# --- integrity helpers (BEGIN: tests/test_win_setup_integrity.py runs this
+# block verbatim under bash - keep every function self-contained) ---
+sha256_of() { # portable hash: coreutils on Linux/Git Bash, shasum on macOS
+  # Hash stdin, never the path: GNU sha256sum backslash-escapes the digest
+  # line when the filename holds backslashes (D:\... paths on Git Bash),
+  # which failed every comparison (caught in CI).
+  if command -v sha256sum >/dev/null 2>&1; then sha256sum <"$1" | awk '{print $1}';
+  else shasum -a 256 <"$1" | awk '{print $1}'; fi
+}
+pin_for() { # <leaf> -> "sha256 size" from tools.json; fails when unpinned
+  python3 -c 'import json,sys; m=json.load(open(sys.argv[1]));
+for t in m["tools"]:
+    if t["file"]==sys.argv[2]: print(t["sha256"]+" "+str(t["size"])); break
+else: sys.exit("no integrity pin for "+sys.argv[2])' "$TOOLS_JSON" "$1"
+}
+verify_pin() { # <path> <leaf> : 0 when size AND SHA-256 match the pin, else 1
+  _vp_path="$1"; _vp_leaf="$2"; _vp_want=""; _vp_sha=""; _vp_size=""
+  # tr -d '\r': Windows python prints CRLF, and command substitution keeps the
+  # CR, which would fail every size comparison on Git Bash (caught in CI).
+  _vp_want="$(pin_for "$_vp_leaf" | tr -d '\r')" || return 1
+  _vp_sha="${_vp_want% *}"; _vp_size="${_vp_want#* }"
+  [ -f "$_vp_path" ] || return 1
+  [ "$(wc -c <"$_vp_path" | tr -d ' ')" = "$_vp_size" ] || return 1
+  [ "$(sha256_of "$_vp_path")" = "$_vp_sha" ] || return 1
+}
+# --- integrity helpers (END) ---
+
+diag_pin() { # <path> <leaf> : one-line want-vs-got for the log (public hashes only)
+  _dp_exp="$(pin_for "$2" | tr -d '\r')"
+  if [ -f "$1" ]; then
+    _dp_got="size $(wc -c <"$1" | tr -d ' ') sha $(sha256_of "$1")"
+  else
+    _dp_got="missing"
+  fi
+  say "integrity $2: want [$_dp_exp], got [$_dp_got]"
+}
+
+# --- 3. ffmpeg + ffprobe (Gyan full build 9.0.2, versioned/immutable URL like
+# win-setup.ps1: libx264/libx265/libvmaf/zscale, like the Linux CI) ---
+FFMPEG_URL="https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build.7z"
 need curl
 SEVEN="$(command -v 7z 2>/dev/null || true)"
 [ -n "$SEVEN" ] || SEVEN="/c/Program Files/7-Zip/7z.exe"
 if [ ! -x "$SEVEN" ] && ! command -v 7z >/dev/null 2>&1; then
   say "7z not found ($SEVEN)"; fail=1
 else
-  if [ -f "$WORK/ffmpeg.7z" ]; then
-    say "reusing cached ffmpeg full build (actions/cache)"
+  if verify_pin "$WORK/ffmpeg.7z" "ffmpeg.7z"; then
+    say "reusing cached verified ffmpeg full build"
   else
+    if [ -f "$WORK/ffmpeg.7z" ]; then
+      say "discarding ffmpeg.7z (checksum failed), redownloading..."
+      rm -f "$WORK/ffmpeg.7z"
+    fi
     say "downloading Gyan ffmpeg full build..."
     curl -sSL --retry 3 --max-time 600 -o "$WORK/ffmpeg.7z" "$FFMPEG_URL" \
       || { say "ffmpeg download failed"; fail=1; }
+    if [ $fail -eq 0 ]; then
+      verify_pin "$WORK/ffmpeg.7z" "ffmpeg.7z" \
+        || { diag_pin "$WORK/ffmpeg.7z" "ffmpeg.7z"; say "ffmpeg checksum mismatch (deleted), refusing"; rm -f "$WORK/ffmpeg.7z"; fail=1; }
+    fi
   fi
   if [ $fail -eq 0 ]; then
     "$SEVEN" x -y -o"$WORK/ff" "$WORK/ffmpeg.7z" >/dev/null || { say "ffmpeg extraction failed"; fail=1; }
@@ -69,9 +122,21 @@ fi
 # --- 4. exiftool (official SourceForge portable build, pinned 13.68) ---
 EXIF_URL="https://sourceforge.net/projects/exiftool/files/exiftool-13.68_64.zip/download"
 if [ $fail -eq 0 ]; then
-  say "downloading exiftool 13.68..."
-  curl -sSL --retry 3 --max-time 300 -o "$WORK/exif.zip" "$EXIF_URL" \
-    || { say "exiftool download failed"; fail=1; }
+  if verify_pin "$WORK/exif.zip" "exiftool.zip"; then
+    say "reusing cached verified exiftool 13.68..."
+  else
+    if [ -f "$WORK/exif.zip" ]; then
+      say "discarding exif.zip (checksum failed), redownloading..."
+      rm -f "$WORK/exif.zip"
+    fi
+    say "downloading exiftool 13.68..."
+    curl -sSL --retry 3 --max-time 300 -o "$WORK/exif.zip" "$EXIF_URL" \
+      || { say "exiftool download failed"; fail=1; }
+    if [ $fail -eq 0 ]; then
+      verify_pin "$WORK/exif.zip" "exiftool.zip" \
+        || { diag_pin "$WORK/exif.zip" "exiftool.zip"; say "exiftool checksum mismatch (deleted), refusing"; rm -f "$WORK/exif.zip"; fail=1; }
+    fi
+  fi
   if [ $fail -eq 0 ]; then
     mkdir -p "$WORK/ex" && "$SEVEN" x -y -o"$WORK/ex" "$WORK/exif.zip" >/dev/null \
       || { say "exiftool extraction failed"; fail=1; }
