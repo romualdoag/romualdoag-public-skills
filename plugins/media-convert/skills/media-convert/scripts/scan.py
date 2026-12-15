@@ -787,6 +787,17 @@ def scan(a):
     # SharedCache (sqlite) already serializes internally with its own RLock.
     cache_lock = threading.Lock()
 
+    def still_is_local(s):
+        # A sibling still that is a cloud placeholder must never be read:
+        # exiftool on it would trigger the download. The video itself is held
+        # back as a whole unit anyway (X03: unit_skip_reason names the
+        # placeholder culprit), so excluding it here loses no verdict - the
+        # N3 wait fires before any N4/N4b rule can consult a sibling read.
+        try:
+            return not ml.is_placeholder(s, os.stat(s))
+        except OSError:
+            return False
+
     def has_still_pair(p, meta):
         d, name = os.path.split(p)
         stem = os.path.splitext(name)[0].casefold()
@@ -795,13 +806,14 @@ def scan(a):
         except OSError:
             return False
         stills = [os.path.join(d, n) for n in siblings if ext_of(n) in STILL_EXT]
-        if any(os.path.splitext(os.path.basename(s))[0].casefold() == stem for s in stills):
+        if any(os.path.splitext(os.path.basename(s))[0].casefold() == stem
+               for s in stills if still_is_local(s)):
             return True
         cid = ml.tag(meta, "ContentIdentifier", "MediaGroupUUID")
         if not cid:
             return False
         with cache_lock:
-            todo = [s for s in stills if s not in still_cache]
+            todo = [s for s in stills if s not in still_cache and still_is_local(s)]
         if todo:
             got = ml.exiftool_json_cached(cache, todo, extra=["-a"],
                                           min_age_s=st["min_age_s"])
@@ -810,7 +822,7 @@ def scan(a):
                     if s not in still_cache:
                         still_cache[s] = ml.tag(got.get(os.path.abspath(s), {}), "ContentIdentifier", "MediaGroupUUID")
         with cache_lock:
-            return any(still_cache.get(s) == cid for s in stills)
+            return any(still_cache.get(s) == cid for s in stills if still_is_local(s))
 
     motion_cache = {}
 
@@ -821,8 +833,16 @@ def scan(a):
         j = ml.takeout_json_for(path, siblings)
         if not j:
             return False
+        jp = os.path.join(os.path.dirname(path), j)
         try:
-            with open(os.path.join(os.path.dirname(path), j), encoding="utf-8") as fh:
+            if ml.is_placeholder(jp, os.stat(jp)):
+                # reading the sibling JSON would trigger the download; the
+                # whole unit waits via X03 anyway, so report no marker.
+                return False
+        except OSError:
+            return False
+        try:
+            with open(jp, encoding="utf-8") as fh:
                 txt = fh.read().casefold()
         except (OSError, UnicodeError):
             return False
@@ -832,6 +852,7 @@ def scan(a):
         if cl_marks_motion(meta):
             return True
         stills, siblings = same_stem_stills(p)
+        stills = [s for s in stills if still_is_local(s)]
         if json_marks_motion(p, siblings):
             return True
         with cache_lock:

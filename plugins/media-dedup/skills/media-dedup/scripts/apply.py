@@ -472,6 +472,29 @@ def prune_empty(folder, stop):
         d = os.path.dirname(d)
 
 
+# ---- apply-time placeholder refusal (P1, issue #228) ------------------------------
+# The scan's whole-unit gate holds placeholder members back, but an evicted file
+# (placeholder with the same size/mtime) passes the stat checks below: hashing
+# it would trigger the cloud download at apply time. Refuse first, hash never.
+
+
+def _refuse_placeholder(path):
+    """Refusal reason when `path` is a cloud placeholder, else None.
+
+    `st` may be fabricated in tests (Windows attributes on any OS); only `st`
+    is consulted, the path is never re-statted. Fabricated stats must name the
+    path (see the callers): when the stat belongs to another file, refuse
+    fail-closed rather than hashing a possible placeholder."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if ml.is_placeholder(path, st):
+        return ("cloud placeholder not downloaded (evicted between scan and "
+                "apply - re-run scan.py after hydration): %s" % path)
+    return None
+
+
 # ---- plan analysis ----------------------------------------------------------------------------
 def check_file(path, manifest):
     """None if the file still matches the plan, else the reason."""
@@ -483,6 +506,9 @@ def check_file(path, manifest):
     st = os.stat(path)
     if st.st_size != m["size"] or st.st_mtime_ns != m["mtime_ns"]:
         return "size/mtime changed since the scan (stale plan): %s" % path
+    ph = _refuse_placeholder(path)
+    if ph:
+        return ph
     if sha256(path) != m["sha256"]:
         return "content changed since the scan (stale plan): %s" % path
     return None
@@ -507,6 +533,10 @@ def _recovered(path, expected, manifest):
     """
     digest = manifest.get(path, {}).get("sha256")
     if digest is None:
+        return False
+    if _refuse_placeholder(expected) or _refuse_placeholder(path):
+        # a placeholder must never be hashed to prove a crash recovery -
+        # refuse instead and let the operator hydrate + re-run.
         return False
     try:
         return sha256(expected) == digest
@@ -675,6 +705,11 @@ def main(argv=None):
                     query = [p for p in losers if os.path.exists(moved.get(p, p))]
                     if km.get("gps") and os.path.exists(keeper):
                         query.append(keeper)
+                    # placeholders are never read: a donor evicted between
+                    # scan and apply would be downloaded by this exiftool
+                    # pass (analyse_group already refused the group, but the
+                    # dry-run path builds merge_ops without moving anything).
+                    query = [p for p in query if not _refuse_placeholder(moved.get(p, p))]
                     if query:
                         raw = ml.exiftool_json(
                             [moved.get(p, p) for p in query], extra=MERGE_EXTRA)

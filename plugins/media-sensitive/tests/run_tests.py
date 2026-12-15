@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import types as _types
+import unittest.mock as _mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SCRIPTS = os.path.join(ROOT, "skills", "media-sensitive", "scripts")
@@ -3219,6 +3221,51 @@ def apply_tests(work):
     os.remove(os.path.join(lib, "misc", "solo.jpg"))
     r = run_apply([plan, "--disposition", "rename", "--apply"])
     check("stale plan (file missing) refused", r.returncode == 1 and "missing" in r.stdout)
+
+    # placeholder side (P1, issue #228): a file evicted between scan and
+    # apply (same size/mtime, cloud placeholder attributes) is refused with
+    # a `cloud placeholder` reason and never hashed (hashing it would
+    # trigger the download). Fail-before: the old preflight passed the
+    # size/mtime gate and hashed the flagged file, reporting `content
+    # changed` instead of refusing as a placeholder.
+    lib, out, plan, dest = world("a6ph")
+    p = os.path.join(lib, "misc", "solo.jpg")
+    real_stat = os.stat
+    RECALL = 0x00400000
+    FIELDS = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+              "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+              "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+              "st_blocks", "st_flags", "st_file_attributes")
+
+    def fake_stat(path, *a, **k):
+        s = real_stat(path, *a, **k)
+        if os.path.realpath(path) == os.path.realpath(p):
+            d = {f: getattr(s, f, 0) for f in FIELDS}
+            d.update(st_file_attributes=RECALL)
+            return _types.SimpleNamespace(**d)
+        return s
+
+    with open(plan, encoding="utf-8") as fh:
+        units = json.load(fh)["units"]
+    unit = next(u for u in units if u["files"][0]["path"] == p)
+    with _mock.patch.object(os, "stat", side_effect=fake_stat):
+        probs = ap.preflight(unit, {}, [], ())
+    check("evicted placeholder refused before any hash (no content read)",
+          any("cloud placeholder" in x for x in probs), " ".join(probs))
+    opened = []
+    real_open = open
+
+    def spy_open(path, *a, **k):
+        opened.append(os.path.realpath(path))
+        return real_open(path, *a, **k)
+
+    import builtins as _builtins
+    with _mock.patch.object(os, "stat", side_effect=fake_stat):
+        with _mock.patch.object(_builtins, "open", side_effect=spy_open):
+            probs2 = ap.preflight(unit, {}, [], ())
+    check("evicted placeholder triggers zero file opens",
+          any("cloud placeholder" in x for x in probs2) and os.path.realpath(p) not in opened,
+          "opened=%r probs=%r" % (opened, probs2))
 
     # photoslibrary + reference folders
     w = os.path.join(work, "a7")
