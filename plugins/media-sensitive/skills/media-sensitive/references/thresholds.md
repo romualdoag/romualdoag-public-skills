@@ -2,9 +2,9 @@
 
 Recalibrated on 114 anonymized user-labelled cases (model scores only, no images):
 28 sensitive + 86 not_sensitive per the owner's final verdicts.
-Fixtures: `plugins/media-sensitive/tests/fixtures/s-tie-141.json`;
-`plugins/media-sensitive/tests/fixtures/s-tie2-177.json` (the 114 points);
-checks: `s_tie_141_tests`, `s_tie2_177_tests`, `s04_46_tests` in `tests/run_tests.py`.
+Fixtures: the 114 anonymized owner-labelled points (plugin test fixtures,
+not installed with the skill);
+checks: `s_tie_141_tests`, `s_tie2_177_tests`, `s04_46_tests` in the plugin test suite.
 The structure is fixed; the numbers below are the S04 calibration.
 
 Per frame (or still image). `det_core` = max NudeNet score over exposed genitalia, anus and
@@ -71,7 +71,7 @@ Since S04 (#46) `review` frames CAN disagree again: a second-only-high frame is
 `review` with the detector silent and the second suggestive, so it disagrees and
 can reach the S06 `--export-review` queue (the queue is no longer empty by
 construction; the export/merge lifecycle stays pinned by tests on hand-written
-queues plus a disagreeing second-only mock in `tests/run_tests.py`). The old
+queues plus a disagreeing second-only mock in the plugin test suite). The old
 detector-led example (e.g. 0.80/0.10) still lands `safe`, not `review` (#177 cut
 unchanged). Pure detector-led `review` frames (high detector + corroborating
 second under the `sensitive` bar) are agreement and stay local.
@@ -125,7 +125,7 @@ bound (max 0.0083) when placing the lone-second bar. The CLIP entries stay in
 Environment: Python 3.9.6 venv, numpy 2.0.2, onnxruntime 1.19.2 (the doctor's rule for 3.9); macOS
 arm64 CPU, ffmpeg 9.1. The newest system Python (3.15) has no onnxruntime wheel at all, so the
 skill must be run with an older interpreter there (3.14 has a wheel; the doctor knows the 3.9-3.14 wheel range and prints a venv recipe with a compatible interpreter). Both pinned SHA-256 values matched on download and were cross-checked: the NudeNet `320n.onnx` inside the PyPI 3.4.2 sdist has the same SHA-256 as the pin (second independent source), and the Hugging Face LFS oid published by the hub API for `onnx/model_quantized.onnx` equals the ViT pin (`model_uint8.onnx` is the same blob).
-Re-run with `tests/test_real_models.py` (skips cleanly without onnxruntime/models).
+Re-run with the plugin real-model test (not installed with the skill; skips cleanly without onnxruntime/models).
 
 Verified:
 - NudeNet 320n: input `images` float (1,3,H,W); output `output0` (1,22,2100) = 4 box values + 18 classes.
@@ -158,7 +158,7 @@ Same upstream repo (`AdamCodd/vit-base-nsfw-detector`), two files: the pinned in
 (`models.json` `adamcodd-vit-fp32`, drift reference only, never loaded by the scan; pin
 verified against the cached file, single source like the 2026-12-10 download). Re-run with
 `python3 scripts/quant_drift.py` (needs the skill venv + both files cached). Guarded by
-`tests/test_real_models.py` (`DRIFT_BOUND = 0.05`).
+the plugin real-model test (`DRIFT_BOUND = 0.05`).
 
 Environment: Python 3.13.5, numpy 2.5.3, onnxruntime 1.32.0, Linux x86_64 CPU. Synthetic
 benign inputs only (no explicit images, by design; no user media):

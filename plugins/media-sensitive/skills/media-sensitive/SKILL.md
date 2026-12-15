@@ -49,7 +49,7 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    scan then uses that venv automatically, or the interpreter in `MEDIA_SENSITIVE_PYTHON`
    (a bad value stops the scan with a short error, exit 3, never a traceback).
    Native Windows without Git Bash/WSL: skip the doctor (it needs bash) and follow
-   `QUICKSTART-WINDOWS.md` instead — one `win-setup.ps1` run installs the same
+   `references/quickstart-windows.md` instead — one `win-setup.ps1` run installs the same
    numpy/onnxruntime pins (no admin); `win-setup.ps1 -WithModels` IS the model-download
    consent (shows sizes/licences, like `fetch_models.py --yes`), and
    `win-setup.ps1 -VerifyOnly` is the check (the two flags cannot be combined).
@@ -264,5 +264,5 @@ frames at least 1 s apart or one very strong frame; a lone weak hit becomes `rev
 ## Files
 `scripts/scan.py`, `apply.py`, `undo.py`, `fetch_models.py`, `classify.py`, `frames.py`, `tiers.py`, `models.json`,
 `exclusion.py`, `merge_tie_break.py`, `review_app.py`, `review_ui.py` (shared copy, #204), `quant_drift.py`, `check_prereqs.sh`, `win-setup.ps1`,
-`requirements.tsv`, `medialib.py` (shared copy); tests in `tests/run_tests.py` (+ `test_photos_guard.py`,
-`test_real_models.py`, `fixtures/s-tie-141.json`, `fixtures/s-tie2-177.json`). Native Windows guide: `QUICKSTART-WINDOWS.md`.
+`requirements.tsv`, `medialib.py` (shared copy); plugin tests and calibration
+fixtures live outside the installed skill. Native Windows guide: `references/quickstart-windows.md`.

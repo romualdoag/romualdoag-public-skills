@@ -66,7 +66,7 @@ backend, wall time + `out_size` + SSIM/PSNR.
 
 ## CI
 
-Runners have no GPU: CI stays CPU-only. The suite (`tests/run_tests.py`,
-`hwaccel_tests`) mocks detection/quality mapping and forces one hardware
+Runners have no GPU: CI stays CPU-only. The plugin test suite (not installed
+with the skill) mocks detection/quality mapping and forces one hardware
 failure through the `HOOKS["hwaccel"]` seam to prove the CPU fallback with
 the real gates — never a real GPU encode.

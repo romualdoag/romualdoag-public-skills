@@ -9,7 +9,7 @@ the copy to keep: [keeper.md](keeper.md).
 
 Two files are **same** only when every check below passes. Otherwise a pair that looks
 alike is reported as **related**, and related pairs are never moved. The numbers come from
-`tests/calibrate.py`. Synthetic and real sources were calibrated **separately**, and
+the plugin calibration suite (not installed with the skill). Synthetic and real sources were calibrated **separately**, and
 synthetic results never loosen a threshold that real photos support.
 
 How to read the margins:
@@ -30,11 +30,8 @@ Sources:
   the last 10 minutes are skipped. Videos use their first 20 s. No names, dates, places or
   paths are recorded.
 
-Re-run:
-```bash
-python3 -I tests/calibrate.py --work /tmp/cal-syn
-python3 -I tests/calibrate.py --sample-from LIBRARY --images 30 --videos 10 --work /tmp/cal-real
-```
+Re-run with the calibration script from the plugin tests in the repo
+(not installed with the skill).
 
 ## Decoding (why the old synthetic worst SAME was 19.42)
 
@@ -145,8 +142,8 @@ turn "same" into "related" (a veto).
 4. **Largest block mean <= 3** -> still same. Above 3 -> related ("local detail differs").
    A file that cannot be decoded at its own size is not proven the same (related).
 
-**Calibration** (`tests/calibrate.py`, synthetic only; numbers are the largest block mean).
-Text sources are receipts from one template (`tests/textimg.py`, 600x900): font scale 3 =
+**Calibration** (plugin calibration suite, synthetic only; numbers are the largest block mean).
+Text sources are receipts from one template (phone-screenshot text image, 600x900): font scale 3 =
 21-px glyphs with 3-px strokes (phone-screenshot body text), scale 2 = 14-px glyphs (small
 print), scale 1 = 7-px glyphs.
 
@@ -317,7 +314,7 @@ above 8, and they also fail the mean.
 A01 found 48 of 55 related video pairs failing ONLY the frame-mean rule (max tile
 6-8, mean 4.1-5.8; visually identical VP9 copies, Apple-vs-Apple and Apple-vs-Takeout).
 Measured on synthetic VP9 re-encode chains (3 clips: moving testsrc2, moving mandelbrot,
-near-static still with sensor noise; `tests/calibrate.py` plus a D17 probe of VP9
+near-static still with sensor noise; the plugin calibration suite plus a D17 probe of VP9
 chains and VP9-built DIFF variants):
 
 - Two same-master VP9 CRF 40 encodes are pixel-identical (mean 0.0 on all 3 clips)

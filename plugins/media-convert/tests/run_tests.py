@@ -2131,7 +2131,7 @@ def docs_audit(base=None):
           "DOC-AUDIT decision-table documents rule N0 (--exclude-list)")
     check("| N0 |" in spec and "--exclude-list FILE" in spec,
           "DOC-AUDIT SPEC documents rule N0 (--exclude-list)")
-    # pipeline order is repair -> dedup -> organize -> sensitive -> convert (plan/DECISIONS.md)
+    # pipeline order is repair -> dedup -> organize -> sensitive -> convert (references/decisions.md)
     check("media-dedup -> media-organize" in spec and "media-organize -> media-dedup" not in spec,
           "DOC-AUDIT SPEC pipeline is repair -> dedup -> organize -> sensitive -> convert")
     check("media-dedup -> media-organize" in skill,
@@ -2177,7 +2177,7 @@ def docs_audit(base=None):
     for flag in ("--crf", "--preset", "--min-saving", "--backup-dir", "--sdr-copy",
                  "--tz", "--accept-growth", "--quality-sample", "--jobs"):
         check(flag in skill, "DOC-AUDIT SKILL plan table documents %r" % flag)
-    check("plan/DECISIONS.md" in skill, "DOC-AUDIT SKILL defaults point at plan/DECISIONS.md")
+    check("references/decisions.md" in skill, "DOC-AUDIT SKILL defaults point at references/decisions.md")
     # README (pt-BR) shows undo and points at the advanced flags
     check("undo.py PLANO" in readme, "DOC-AUDIT README shows the undo commands")
     for flag in ("--profile hevc", "--recompress", "--sdr-copy", "--accept-growth",

@@ -21,6 +21,10 @@ Checks:
      --incremental pointer helpers (parse_since/load/save/changed_since)
   11. shared review UI (tests/test_review_ui.py): labels.csv protocol for every
      plugin (profiles, adapters, 127.0.0.1-only privacy, -I safety)
+  12. skill self-containment: every relative file ref in SKILL.md and
+     references/*.md (markdown link targets, `backtick` paths, plain
+     plan|plugins|tests|tools|shared|skills|fixtures paths) resolves to a
+     file inside the skill folder (installed skills only copy skills/<name>/)
 Python 3.9+ standard library only.
 """
 import filecmp
@@ -239,6 +243,125 @@ def check_win_setup():
         fail(msg)
 
 
+def _inside_skill(skill_dir, path):
+    skill_dir = os.path.normcase(os.path.normpath(os.path.abspath(skill_dir)))
+    path = os.path.normcase(os.path.normpath(os.path.abspath(path)))
+    try:
+        return os.path.commonpath([skill_dir, path]) == skill_dir
+    except ValueError:
+        return False
+
+
+def check_skill_selfcontained():
+    """Every relative file ref in SKILL.md + references/*.md resolves inside the skill folder."""
+    link_re = re.compile(r'\[[^\]]*\]\(([^)]+)\)')
+    bt_re = re.compile(r'`([^`\n]+)`')
+    slash_re = re.compile(
+        r'(?<![A-Za-z0-9_-])(?:\.\./[A-Za-z0-9_.\-/\\]+'
+        r'|(?:plan|plugins|tests|tools|shared|scripts|references|skills|fixtures)/[A-Za-z0-9_.\-/\\]*[A-Za-z0-9_.\-]+'
+        r'|[A-Za-z0-9_.\-]+\.(?:md|ps1|sh))'
+    )
+    plain_re = re.compile(
+        r'(?<![A-Za-z0-9_-])(?:plan|plugins|tests|tools|shared|skills|fixtures)/[A-Za-z0-9_.\-/\\]*[A-Za-z0-9_.\-]+\.(?:md|py|ps1|sh|json|tsv)'
+    )
+    scheme_re = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*:')
+    if not os.path.isdir(PLUGINS):
+        return
+    for plugin in sorted(os.listdir(PLUGINS)):
+        skills_dir = os.path.join(PLUGINS, plugin, "skills")
+        if not os.path.isdir(skills_dir):
+            continue
+        for skill in sorted(os.listdir(skills_dir)):
+            skill_dir = os.path.join(skills_dir, skill)
+            skill_md = os.path.join(skill_dir, "SKILL.md")
+            if not os.path.isfile(skill_md):
+                continue
+            targets = [skill_md]
+            ref_dir = os.path.join(skill_dir, "references")
+            if os.path.isdir(ref_dir):
+                for fn in sorted(os.listdir(ref_dir)):
+                    if fn.endswith(".md"):
+                        targets.append(os.path.join(ref_dir, fn))
+            for path in targets:
+                with open(path, encoding="utf-8") as fh:
+                    text = fh.read()
+                base = os.path.dirname(path)
+                label = rel(path)
+                # 1. markdown link targets: explicit navigation, must resolve
+                seen = set()
+                for m in link_re.findall(text):
+                    raw = m.strip()
+                    target = raw.split()[0] if raw else ""
+                    target = target.split("#")[0].split("?")[0]
+                    if not target or target in seen:
+                        continue
+                    seen.add(target)
+                    if target.startswith(("#", "/", "~", "$", "<")):
+                        continue
+                    if scheme_re.match(target) or target.startswith("\\\\"):
+                        continue
+                    if re.search(r'[<>"\'|*{}$%]', target):
+                        continue
+                    if re.match(r'^[A-Za-z]:[\\/]', target):
+                        continue
+                    token = target.replace("\\", "/")
+                    resolved = os.path.normpath(os.path.join(base, token))
+                    if not _inside_skill(skill_dir, resolved):
+                        fail("%s: link target %r escapes the skill folder" % (label, raw))
+                    elif not os.path.exists(resolved):
+                        fail("%s: link target %r does not exist" % (label, raw))
+                # 2. `backtick` paths + 3. plain repo-relative paths with an extension
+                cands = set()
+                for span in bt_re.findall(text):
+                    for tok in slash_re.findall(span):
+                        cands.add(tok)
+                for tok in plain_re.findall(text):
+                    cands.add(tok)
+                for tok in sorted(cands):
+                    t = tok.strip().rstrip(".,;:!?)'\"").lstrip("([\"'")
+                    t = t.split("#")[0]
+                    if not t or re.search(r'[<>"\'|*{}$% ]', t):
+                        continue
+                    if scheme_re.match(t) or t.startswith("\\\\"):
+                        continue
+                    if re.match(r'^[A-Za-z]:[\\/]', t):
+                        continue
+                    norm = t.replace("\\", "/")
+                    if "/" not in norm:
+                        hit = False
+                        for cand in (os.path.join(base, norm),
+                                     os.path.join(skill_dir, norm),
+                                     os.path.join(skill_dir, "scripts", norm),
+                                     os.path.join(skill_dir, "references", norm)):
+                            if os.path.isfile(cand) and _inside_skill(skill_dir, cand):
+                                hit = True
+                                break
+                        if not hit:
+                            fail("%s: %r does not resolve inside the skill folder" % (label, tok))
+                    else:
+                        # skill-rooted (`scripts/`, `references/`) or file-relative:
+                        # pass when either resolution lands inside the skill
+                        # folder with the file present
+                        ok = False
+                        seen_paths = set()
+                        for root in (base, skill_dir):
+                            resolved = os.path.normpath(os.path.join(root, norm))
+                            if resolved in seen_paths:
+                                continue
+                            seen_paths.add(resolved)
+                            if _inside_skill(skill_dir, resolved):
+                                if os.path.exists(resolved):
+                                    ok = True
+                                    break
+                        if ok:
+                            continue
+                        base_resolved = os.path.normpath(os.path.join(base, norm))
+                        if not _inside_skill(skill_dir, base_resolved):
+                            fail("%s: %r escapes the skill folder" % (label, tok))
+                        else:
+                            fail("%s: %r does not exist inside the skill folder" % (label, tok))
+
+
 def main():
     check_shared_copies()
     check_doctor()
@@ -252,6 +375,7 @@ def main():
     check_install_docs()
     check_skills()
     check_catalogs()
+    check_skill_selfcontained()
     if failures:
         for f in failures:
             print("FAIL: " + f)

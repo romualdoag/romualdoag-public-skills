@@ -1,7 +1,7 @@
 # Quality report (card C04)
 
 What `apply.py` measures after the structural checks and before the commit. Code: `scripts/quality.py`.
-Policy source: SPEC section 5.2 and user decision D4 (HANDOFF section 8).
+Policy source: `scripts/quality.py` and user decision D4 (`decisions.md`).
 
 ## What is compared
 
