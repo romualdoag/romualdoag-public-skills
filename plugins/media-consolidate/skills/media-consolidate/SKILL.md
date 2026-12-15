@@ -54,6 +54,8 @@ Stage contracts, fingerprints, undo order and the test plan live in the skill:
 
 ## Workflow (ask in pt-BR, one question at a time)
 
+Run commands from this skill's folder (the one containing `scripts/`). On macOS/Linux use `python3 -I ...`; on native Windows PowerShell use `py -I ...` with `\` separators.
+
 1. **Sources**: which folders / Takeout zips / Apple exports; label each.
    Refuse `*.photoslibrary` with the export instructions.
 2. **Destination**: new folder or an existing library (existing becomes a

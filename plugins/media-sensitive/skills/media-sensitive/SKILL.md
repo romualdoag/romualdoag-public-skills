@@ -40,6 +40,9 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    investigating; follow `references/ethics-limits.md` (report to local authorities).
 
 ## Workflow
+
+Run commands from this skill's folder (the one containing `scripts/`). On macOS/Linux use `python3 -I ...`; on native Windows PowerShell use `py -I ...` with `\` separators.
+
 1. **Doctor** - `bash scripts/check_prereqs.sh --json`. Show the user `install_required` /
    `install_all` and ask before `--install --yes` (`--print-install` shows the plan first). onnxruntime + numpy are pip packages: show the
    venv recipe from the notes and ask. onnxruntime has wheels for Python 3.9-3.14 only (3.9:
@@ -53,7 +56,7 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    numpy/onnxruntime pins (no admin); `win-setup.ps1 -WithModels` IS the model-download
    consent (shows sizes/licences, like `fetch_models.py --yes`), and
    `win-setup.ps1 -VerifyOnly` is the check (the two flags cannot be combined).
-2. **Models** - `python3 scripts/fetch_models.py` (`py -I scripts\fetch_models.py` on native
+2. **Models** - `python3 -I scripts/fetch_models.py` (`py -I scripts\fetch_models.py` on native
    Windows, no bash needed: stdlib only) shows sizes and licences (NudeNet is AGPL-3.0 /
    unclear upstream) and asks before downloading into the user cache, verifying SHA-256. Use
    `--yes` only after the user agreed; `--offline` never uses the network.
@@ -63,7 +66,7 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    provider) plus the opt-in install commands.
    `--progress on|off` (default `on`) prints per-model `fetch: [i/N] name` plus
    throttled `fetch: <name>: X/Y MB` byte counters to stderr only.
-3. **Scan** - `python3 scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
+3. **Scan** - `python3 -I scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
    `--sensitive-at`, `--review-at` (both move only detector bars: the
    second-opinion bars stay at their calibrated values, so a flagged frame
    always carries a corroborating second opinion >= 0.30 - S-TIE2 #177 / S04
@@ -164,7 +167,7 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos). For labelling at scale use the local review UI (stdlib only,
    Windows native, 127.0.0.1 loopback only, nothing leaves the machine):
-   `py -I scripts/review_app.py review.csv --out labels.csv` (`--port N`,
+   `python3 -I scripts/review_app.py review.csv --out labels.csv` (on native Windows: `py -I scripts\review_app.py ...`; `--port N`,
    `--no-browser` to print the URL instead of opening it). It shows the original media
    UNBLURRED (unlike the blurred `report.html` previews) one by one - image /
    `<video controls>` - buttons Sensível / Não sensível / Pular 10 /
@@ -205,7 +208,7 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    STOP, report, do not export). The host agent shows only `frames/` to the
    named provider and writes `agent_verdicts.json` (`adult|not_adult|abstain`,
    numeric confidence 0..1, model id per unit id). Then
-   `python3 scripts/merge_tie_break.py EXPORTDIR/review_queue.json agent_verdicts.json [--delete-export]`
+   `python3 -I scripts/merge_tie_break.py EXPORTDIR/review_queue.json agent_verdicts.json [--delete-export]`
    writes `tie_break_suggestions.json` (`suggest_sensitive|suggest_safe|stays_review`;
    `abstain` or a missing verdict keeps `review`, and the file carries the queue
    digest `queue_sha256` instead of any local path) and never rewrites `plan.json`:
@@ -232,7 +235,7 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
      `labels.csv` from the review UI works directly too (`label` column `sensitive`).
    - For (b)/(c): the destination root `--dest` (never inside a Photos library or a reference folder).
    - Reference folders to protect (`--reference DIR`, repeatable).
-7. **Dry run** - `python3 scripts/apply.py OUT/plan.json --disposition rename --tiers sensitive`
+7. **Dry run** - `python3 -I scripts/apply.py OUT/plan.json --disposition rename --tiers sensitive`
    prints every rename/move and changes nothing (explicit `--dry-run` is the same).
    Show it and get an explicit OK.
 8. **Apply** - same command plus `--apply` (custom journal path: `--journal FILE`). Writes `journal.jsonl` and `mapping.csv` next to the plan.
@@ -245,7 +248,7 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    Write-ahead: one `pending` intention per file is journaled (fsync) before the first move, so a kill
    mid-run is recoverable - untouched intentions are retried, touched ones are refused until
    `undo.py` resolves them. Complete journals keep no `pending` lines and are byte-identical for any N.
-9. **Undo** - `python3 scripts/undo.py OUT/journal.jsonl [--dry-run]` restores units whole and
+9. **Undo** - `python3 -I scripts/undo.py OUT/journal.jsonl [--dry-run]` restores units whole and
    refuses any unit whose file changed since apply. Same `--jobs N` / `--progress on|off`
    (default `on`, stderr `undo: [i/N] units`) as apply.
 10. **Purge (only if the user asks to delete for good)** - never default, separate command:

@@ -37,6 +37,8 @@ first, repair second, and always prove the result.
 
 ## Workflow
 
+Run commands from this skill's folder (the one containing `scripts/`). On macOS/Linux use `python3 -I ...`; on native Windows PowerShell use `py -I ...` with `\` separators.
+
 ### 0. Prerequisites
 ```bash
 bash scripts/check_prereqs.sh --json

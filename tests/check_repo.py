@@ -28,6 +28,10 @@ Checks:
      references/*.md (markdown link targets, `backtick` paths, plain
      plan|plugins|tests|tools|shared|skills|fixtures paths) resolves to a
      file inside the skill folder (installed skills only copy skills/<name>/)
+  13. SKILL.md copyable commands (#246): `python3 -I scripts/` (never bare
+     `python3 scripts/`), `scripts/` relative to the skill folder (never
+     `skills/<skill>/scripts/`), `py -I` only with `\\` separators, and the
+     cwd/interpreter convention documented
 Python 3.9+ standard library only.
 """
 import filecmp
@@ -143,6 +147,44 @@ def check_skills():
                 fail("%s: description is %d chars (max 1024)" % (rel(skill_md), len(desc)))
     if found == 0:
         fail("no SKILL.md found under plugins/*/skills/*/")
+
+
+def check_skill_commands():
+    """SKILL.md copyable commands (#246): run from the skill folder with the
+    interpreter for the OS (`python3 -I` on macOS/Linux, `py -I` on native
+    Windows). Fails on bare `python3 scripts/` (missing -I isolation),
+    repo-root-relative `skills/<skill>/scripts/` paths, `py -I` with POSIX
+    separators, and a missing convention note."""
+    if not os.path.isdir(PLUGINS):
+        return
+    for plugin in sorted(os.listdir(PLUGINS)):
+        skills_dir = os.path.join(PLUGINS, plugin, "skills")
+        if not os.path.isdir(skills_dir):
+            continue
+        for skill in sorted(os.listdir(skills_dir)):
+            skill_md = os.path.join(skills_dir, skill, "SKILL.md")
+            if not os.path.isfile(skill_md):
+                continue
+            with open(skill_md, encoding="utf-8") as fh:
+                text = fh.read()
+            where = rel(skill_md)
+
+            def lineno(pos):
+                return text.count("\n", 0, pos) + 1
+
+            for m in re.finditer(r"python3(?!\s+-I)\s+scripts[/\\]", text):
+                fail("%s:%d: bare `python3 scripts/` without `-I` "
+                     "(use `python3 -I scripts/` on macOS/Linux)" % (where, lineno(m.start())))
+            for m in re.finditer(r"skills/[A-Za-z0-9_.-]+/scripts/", text):
+                fail("%s:%d: repo-relative script path %r "
+                     "(run from the skill folder: `scripts/`)" % (where, lineno(m.start()), m.group(0)))
+            for m in re.finditer(r"py -I scripts/", text):
+                fail("%s:%d: `py -I scripts/` with `/` separators "
+                     "(native Windows uses `py -I scripts\\...`; "
+                     "macOS/Linux uses `python3 -I scripts/...`)" % (where, lineno(m.start())))
+            if "this skill's folder" not in text:
+                fail("%s: missing command convention "
+                     "(run from this skill's folder; `python3 -I` vs `py -I`)" % where)
 
 
 def marketplace_plugins():
@@ -342,7 +384,7 @@ def check_skill_selfcontained():
                     seen.add(target)
                     if target.startswith(("#", "/", "~", "$", "<")):
                         continue
-                    if scheme_re.match(target) or target.startswith("\\\\"):
+                    if scheme_re.match(target) or target.startswith("\\"):
                         continue
                     if re.search(r'[<>"\'|*{}$%]', target):
                         continue
@@ -366,7 +408,7 @@ def check_skill_selfcontained():
                     t = t.split("#")[0]
                     if not t or re.search(r'[<>"\'|*{}$% ]', t):
                         continue
-                    if scheme_re.match(t) or t.startswith("\\\\"):
+                    if scheme_re.match(t) or t.startswith("\\"):
                         continue
                     if re.match(r'^[A-Za-z]:[\\/]', t):
                         continue
@@ -419,6 +461,7 @@ def main():
     check_win_setup_integrity()
     check_install_docs()
     check_skills()
+    check_skill_commands()
     check_catalogs()
     check_skill_selfcontained()
     if failures:

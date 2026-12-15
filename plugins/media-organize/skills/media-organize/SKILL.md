@@ -40,6 +40,8 @@ decision explained.
 
 ## Workflow
 
+Run commands from this skill's folder (the one containing `scripts/`). On macOS/Linux use `python3 -I ...`; on native Windows PowerShell use `py -I ...` with `\` separators.
+
 ### 0. Prerequisites
 ```bash
 bash scripts/check_prereqs.sh --json
@@ -163,10 +165,10 @@ you can look at (or show the user) to recognise the event. Details:
 `overrides.csv` (`path,approved_datetime`) and re-run step 2 with `--overrides`.
 For labelling at scale use the shared local review UI (stdlib only, Windows
 native, 127.0.0.1 loopback only, nothing leaves the machine):
-`py -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv` (auto-detects
+`python3 -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv` (on native Windows: `py -I scripts\review_ui.py ...`; auto-detects
 the organize profile - `--profile organize` forces it - approve/reject per item,
 batch votes per status; `--port N`, `--no-browser` to print the URL instead of
-opening it). Then `py -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv
+opening it). Then `python3 -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv
 --export overrides.csv` writes `overrides.csv` from the approved rows that carry a
 `best_guess`. `labels.csv` always starts with `path,label` (the shared
 protocol, #204). The server only answers its own loopback Host and every POST
