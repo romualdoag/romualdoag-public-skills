@@ -127,6 +127,24 @@ edited. Tell the user these files were left out; never offer to analyse them. ex
    unit. Same weights on every provider. CI runs CPU + `--mock` only.
    To measure the gain on the user's library, run the same scan twice
    (CPU, then `--gpu-provider cuda|dml|coreml`) and compare the wall time.
+   **GPU memory (S-GPUMEM #223, CUDA):** every `--jobs` worker infers on one
+   shared session, so concurrent runs peak the CUDA arena together - GPU
+   inference is gated to `--gpu-concurrency N` simultaneous runs (default 1,
+   conservative; opt in higher only with VRAM to spare; CPU inference is
+   never capped) and the arena never doubles on a peak
+   (`arena_extend_strategy` is always `kSameAsRequested`; `--gpu-mem-limit
+   8GB|512MB|bytes` caps it further, default none). Both knobs are recorded
+   in `plan.json`/`units.jsonl`. A CUDA/cuDNN/OOM error never kills the run:
+   the backend warns once (`GPU inference failed ...`), retries the batch on
+   CPU and stays on CPU for the rest of the run; a frame that still cannot be
+   classified fails only its unit (`review`, `inference failed` note + stderr
+   warning with the basename only). Resume compares effective behaviour: a
+   journal written before a newer setting existed still resumes when the
+   current run uses that setting's default (e.g. an old journal without
+   `hwaccel`/GPU keys resumes under CPU defaults); only a real behavioural
+   difference reprocesses. Measure VRAM before/after on the owner's box
+   (`--gpu-provider cuda` with and without the knobs); macOS + Windows keep
+   working (CPU + `--mock` in CI, no GPU needed).
    **Decode + batching (S-PERF #215, opt-in hwaccel, CPU default):** video
    frames extract in batches (`--extract-batch N`, default 8: N frames per
    ffmpeg invocation instead of 1 spawn/frame) and inference runs batched
