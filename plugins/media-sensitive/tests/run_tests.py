@@ -573,6 +573,7 @@ def gpu_provider_tests(work):
 
     class _FakeSess:
         _force_cpu = False
+        _n = [0]  # session creation counter: reset before every check using it
 
         def __init__(self, path, opts, providers=None):
             seen.append(list(providers or []))
@@ -624,15 +625,21 @@ def gpu_provider_tests(work):
     except ImportError:
         have_np = False
     # sessions disagree (P8-CORRECT #238: the split refusal is behavioural).
+    # NB: the split check counts SESSIONS, not get_providers calls: it records
+    # the creation order in __init__ and reports by role below.
     class _SplitSess(_FakeSess):
-        _n = [0]
+        def __init__(self, path, opts, providers=None):
+            super().__init__(path, opts, providers)
+            self._role = _FakeSess._n[0]
+            _FakeSess._n[0] += 1
 
         def get_providers(self):
-            _SplitSess._n[0] += 1
             # first session (detector) keeps CUDA, second (second-opinion) falls back
-            return ["CUDAExecutionProvider", "CPUExecutionProvider"] if _SplitSess._n[0] % 2 == 1 \
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"] if self._role % 2 == 0 \
                 else ["CPUExecutionProvider"]
 
+    _FakeSess._n[0] = 0  # creation counter survives across suite runs in one process
+    _FakeSess._force_cpu = False
     _FakeOrt.available = ["CUDAExecutionProvider", "CPUExecutionProvider"]
     _FakeOrt.InferenceSession = _SplitSess  # type: ignore[assignment]
     try:
@@ -651,13 +658,14 @@ def gpu_provider_tests(work):
         else:
             _FakeOrt.available = ["CUDAExecutionProvider", "CPUExecutionProvider"]
             seen.clear()
+            _FakeSess._force_cpu = False  # a previous check may have left it set
             # session-level silent CUDA fallback: the build lists CUDA but the
             # session drops it (kernel missing). plan.json must say CPU (P8).
-            _FakeOrt.available = ["CUDAExecutionProvider", "CPUExecutionProvider"]
             _FakeSess._force_cpu = True
             seen.clear()
             b = cl.RealBackend(work, gpu_provider="cuda")
             _FakeSess._force_cpu = False
+            _FakeSess._n[0] = 0  # determinism: no leftover parity from the split check
             check("gpu: session-level CUDA fallback records CPU with a warning (#238 P8)",
                   b.gpu_used == "cpu" and b.info.get("gpu_used") == "cpu"
                   and b.info.get("execution_providers") == ["CPUExecutionProvider"]
