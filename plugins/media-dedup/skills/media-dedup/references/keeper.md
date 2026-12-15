@@ -83,8 +83,8 @@ are only reported.
    its `IMG-*-WA*.jpg` name and the other was Takeout-renamed to `<date>(N).jpg`: the
    bytes (and step 4) tie, so the `(N)` counter sorts after the clean WA name at step 11
    and the WA-named copy wins - step 11 already resolves this case. The invented `:00`
-   capture time itself is still dropped at organize time (`wa_invented_time` in
-   media-organize `references/date-sources.md`); keeper only picks which copy survives.
+   capture time itself is still dropped at organize time (see the media-organize
+   skill's date-sources reference); keeper only picks which copy survives.
 
 ## Limits
 
