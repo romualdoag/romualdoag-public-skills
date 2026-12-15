@@ -57,7 +57,9 @@ else: sys.exit("no integrity pin for "+sys.argv[2])' "$TOOLS_JSON" "$1"
 }
 verify_pin() { # <path> <leaf> : 0 when size AND SHA-256 match the pin, else 1
   _vp_path="$1"; _vp_leaf="$2"; _vp_want=""; _vp_sha=""; _vp_size=""
-  _vp_want="$(pin_for "$_vp_leaf")" || return 1
+  # tr -d '\r': Windows python prints CRLF, and command substitution keeps the
+  # CR, which would fail every size comparison on Git Bash (caught in CI).
+  _vp_want="$(pin_for "$_vp_leaf" | tr -d '\r')" || return 1
   _vp_sha="${_vp_want% *}"; _vp_size="${_vp_want#* }"
   [ -f "$_vp_path" ] || return 1
   [ "$(wc -c <"$_vp_path" | tr -d ' ')" = "$_vp_size" ] || return 1

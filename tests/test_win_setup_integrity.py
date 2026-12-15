@@ -232,6 +232,9 @@ def t_sh_enforcement(fail):
             fail("windows.sh lacks %s (manifest pin lookup/verify)" % token)
     if "1000000" in src:
         fail("windows.sh still uses the size-only shortcut")
+    if "tr -d '\\r'" not in src:
+        fail("windows.sh must strip CR from pin_for output (Windows python "
+             "prints CRLF, breaking size compare on Git Bash)")
     if "reusing cached" in src and "reusing cached verified" not in src:
         fail("windows.sh must only reuse a VERIFIED cached archive")
     if src.count("checksum mismatch (deleted), refusing") < 2:
@@ -371,6 +374,20 @@ def t_verify_fn_real(fail):
             fail("real verify_pin ACCEPTS the truncated zip (must refuse)")
         if "ACCEPT-wrong" in out:
             fail("real verify_pin ACCEPTS the wrong-hash file (must refuse)")
+        # CRLF regression (caught in CI): Windows python prints CRLF, so a
+        # pin lookup ending in CR must still verify an intact file.
+        crlf = ("set -u\n%s\n"
+                "pin_for() { printf '%%s %%s\\r' '%s' '%d'; }\n"
+                "verify_pin %s good.zip && echo ACCEPT-crlf\n"
+                % (block, hashlib.sha256(small["good"][1]).hexdigest(),
+                   len(small["good"][1]), small["good"][0]))
+        proc = subprocess.run(["bash", "-c", crlf], capture_output=True,
+                              text=True, timeout=120,
+                              env={"PATH": os.environ.get("PATH", ""),
+                                   "HOME": tmp})
+        if "ACCEPT-crlf" not in proc.stdout:
+            fail("real verify_pin refuses the intact archive when the pin "
+                 "carries CRLF (Windows python): %s" % proc.stderr[-500:])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
