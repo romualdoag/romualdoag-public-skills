@@ -2281,7 +2281,8 @@ def o08_unit_tests():
     odd = [fake_group(i, n_members=1) for i in range(3)]
     for g in odd:
         g["members"] = [g["members"][0].replace("/lib/g/", "/lib/g/../g/")]
-    wgot2, rgot2 = part_fn(odd, {f"/lib/g/img_{i:05d}_0.jpg" for i in range(2)})
+    fresh_abs = {os.path.abspath(f"/lib/g/img_{i:05d}_0.jpg") for i in range(2)}
+    wgot2, rgot2 = part_fn(odd, fresh_abs)
     r["O08 partition_by_freshness normalises member paths (abspath)"] = (
         [g["main"] for g in wgot2] == [f"/lib/g/img_{i:05d}_0.jpg" for i in range(2)]
         and [g["main"] for g in rgot2] == ["/lib/g/img_00002_0.jpg"])
