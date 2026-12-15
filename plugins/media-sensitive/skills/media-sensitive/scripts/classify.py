@@ -316,6 +316,17 @@ def softmax(x):
 class RealBackend:
     name = "onnx"
 
+    # Class-level defaults so a hand-built instance (tests stubbing sessions
+    # without __init__, e.g. s_perf_215_tests) keeps working: a missing
+    # __init__ means CPU-only, ungated, direct runs.
+    gpu_used = "cpu"
+    det_cpu = None
+    sec_cpu = None
+    _gate = None
+    _cpu_latched = False
+    _det_input = None
+    _sec_input = None
+
     def __init__(self, models_dir, manifest=fm.DEFAULT_MANIFEST, second_opinion=True,
                  gpu_provider="cpu", gpu_concurrency=GPU_INFER_CONCURRENCY_DEFAULT,
                  gpu_mem_limit=None, arena_extend_strategy=None):
@@ -396,6 +407,8 @@ class RealBackend:
         batch on the CPU session and latches the backend to CPU (warn once).
         CPU-only backends (cpu_sess None) run straight through."""
         if cpu_sess is None or self.gpu_used == "cpu":
+            if input_name is None:
+                input_name = sess.get_inputs()[0].name
             return sess.run(None, {input_name: feed})[0]
         if self._cpu_latched:
             return cpu_sess.run(None, {input_name: feed})[0]
