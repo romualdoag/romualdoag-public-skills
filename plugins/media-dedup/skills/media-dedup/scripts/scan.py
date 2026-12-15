@@ -308,7 +308,19 @@ def _sidecar_names(known, low, b, st):
 
 
 def _same_bytes(paths):
-    """True when every existing file in `paths` has identical SHA-256 bytes."""
+    """True when every existing file in `paths` has identical SHA-256 bytes.
+
+    A cloud placeholder is never read (touching one would trigger the
+    download): any placeholder in `paths` reports False, so the claim is
+    left ambiguous (P4) instead of downloading the sidecar during the claim
+    phase, which runs BEFORE the whole-unit gate."""
+    for p in paths:
+        try:
+            st = os.stat(p)
+        except OSError:
+            return False
+        if ml.is_placeholder(p, st):
+            return False
     digest = None
     for p in paths:
         h = hashlib.sha256()
@@ -583,9 +595,13 @@ def live_cid(m):
 
 
 def live_video_duration(m, path):
-    """Known video duration (s) for the Live guard, 0.0 when unknown."""
+    """Known video duration (s) for the Live guard, 0.0 when unknown.
+
+    A cloud placeholder is never probed (ffprobe on one would trigger the
+    download): it reports unknown, and the whole-unit gate below holds the
+    unit back."""
     d = media_duration(m)
-    if not d and ext(path) in ml.VIDEO_EXT:
+    if not d and ext(path) in ml.VIDEO_EXT and not ml.is_placeholder(path):
         d = ffprobe_duration(path)
     return d or 0.0
 
@@ -1977,7 +1993,16 @@ def sidecar_flags(paths):
     for p in paths or []:
         score += 1
         try:
-            if os.path.getsize(p) > SIDECAR_MAX_READ:
+            st = os.stat(p)
+        except OSError:
+            continue
+        try:
+            if st.st_size > SIDECAR_MAX_READ:
+                continue
+            if ml.is_placeholder(p, st):
+                # cloud placeholder: count presence only, never read (a read
+                # would trigger the download). Keeper scoring runs BEFORE the
+                # whole-unit gate, so no gate stands between this and the file.
                 continue
             if p.lower().endswith(".json"):
                 with open(p, encoding="utf-8") as f:

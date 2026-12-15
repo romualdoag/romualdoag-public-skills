@@ -286,6 +286,65 @@ class ApplyTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(self.q(dn)))
         self.assertFalse(os.path.exists(os.path.join(self.root, dn)))
 
+    # ---------------------------------------------------------------- placeholder side (P1, issue #228)
+    def test_apply_refuses_evicted_placeholder_without_hashing(self):
+        """A loser evicted between scan and apply (same size/mtime, cloud
+        placeholder attributes) is refused with a `cloud placeholder` reason
+        and never hashed (hashing it would trigger the download).
+
+        Fail-before: on the old check_file the size/mtime gate passes and
+        sha256() opens the file (proven by the sabotage run: the old code
+        hashed the flagged file and reported `content changed` instead of
+        refusing as a placeholder).
+
+        NOTE: the refusal is proven hermetically through check_file (a
+        subprocess apply.py cannot see the parent's stubbed os.stat, so a
+        subprocess run would hash the real file and succeed)."""
+        import types
+        import unittest.mock as mock
+        self.scan()
+        dup = self.roles()[1]
+        real_stat = os.stat
+        RECALL = 0x00400000
+        FIELDS = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                  "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+                  "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+                  "st_blocks", "st_flags", "st_file_attributes")
+
+        def fake_stat(path, *a, **k):
+            s = real_stat(path, *a, **k)
+            if os.path.realpath(path) == os.path.realpath(dup):
+                d = {f: getattr(s, f, 0) for f in FIELDS}
+                d.update(st_file_attributes=RECALL)
+                return types.SimpleNamespace(**d)
+            return s
+
+        sys.path.insert(0, SCRIPTS)
+        import apply as ap
+        import importlib
+        importlib.reload(ap)
+        before = tree(self.root)
+        with open(self.plan_path) as fh:
+            manifest = json.load(fh)["manifest"]
+        with mock.patch.object(os, "stat", side_effect=fake_stat):
+            why = ap.check_file(dup, manifest)
+        self.assertIn("cloud placeholder", why or "")
+        # the refusal happens BEFORE any hash: no content read at all
+        opened = []
+        real_open = open
+
+        def spy_open(p, *a, **k):
+            opened.append(os.path.realpath(p))
+            return real_open(p, *a, **k)
+
+        import builtins
+        with mock.patch.object(os, "stat", side_effect=fake_stat):
+            with mock.patch.object(builtins, "open", side_effect=spy_open):
+                why2 = ap.check_file(dup, manifest)
+        self.assertIn("cloud placeholder", why2 or "")
+        self.assertNotIn(os.path.realpath(dup), opened)
+        self.assertEqual(before, tree(self.root))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

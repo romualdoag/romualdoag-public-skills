@@ -1656,6 +1656,123 @@ def win_placeholder_tests():
             shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
 
 
+def sidecar_placeholder_tests():
+    """PLACEHOLDER-SIDE (#228): the sibling-video JSON read never touches a cloud placeholder.
+
+    Regression probe for the json_marks_motion gap named in the issue: the
+    video's own Takeout JSON (solo.mov.supplemental-metadata.json, the
+    `takeout_json_for(p, siblings)` hit for the video itself) is flagged as
+    a Windows Cloud Files placeholder. Reading it would trigger the download;
+    the fix reports no marker instead. The whole unit still waits as never/N3
+    (X03 names the placeholder culprit) and the flagged JSON is never opened.
+
+    Fail-before: the previous json_marks_motion opened the flagged video JSON
+    directly (the open spy recorded it); after the fix the spy observes zero
+    flagged opens while the verdict stays never/N3.
+    """
+    import contextlib as _ctxlib
+    import io as _io
+    import types
+    import unittest.mock as mock
+    import scan as sc
+    own_xdg = "XDG_CACHE_HOME" not in os.environ
+    if own_xdg:
+        os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-sph-xdg-")
+    tmp = tempfile.mkdtemp(prefix="mconv-sph-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        h264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        # solo video with its OWN Takeout JSON carrying a motion marker; the
+        # JSON is the `takeout_json_for(p, siblings)` hit for the video
+        # itself (no same-stem still involved in this read).
+        make(os.path.join(lib, "solo.mov"), h264, w=320, h=240, r=10, d=3)
+        with open(os.path.join(lib, "solo.mov.supplemental-metadata.json"), "w") as fh:
+            fh.write('{"title": "solo.mov", "motionPhoto": 1}')
+        for f in os.listdir(lib):
+            old(os.path.join(lib, f))
+        RECALL = 0x00400000
+        flagged = {os.path.realpath(
+            os.path.join(lib, "solo.mov.supplemental-metadata.json"))}
+        FIELDS = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                  "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+                  "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+                  "st_blocks", "st_flags", "st_file_attributes")
+        real_stat = os.stat
+
+        def win_stat(path, *a, **k):
+            st = real_stat(path, *a, **k)
+            if os.path.realpath(path) in flagged:
+                d = {f: getattr(st, f, 0) for f in FIELDS}
+                d.update(st_file_attributes=RECALL, st_blocks=8, st_flags=0,
+                         st_size=max(d["st_size"], 100))
+                return types.SimpleNamespace(**d)
+            return st
+
+        read_paths, ran, opened = [], [], []
+        real_exif = sc.ml.exiftool_json_cached
+
+        def recording_exif(cache, paths, **kw):
+            read_paths.extend(os.path.realpath(p) for p in paths)
+            return real_exif(cache, paths, **kw)
+
+        real_run = sc.run
+
+        def recording_run(cmd, **kw):
+            ran.append([str(c) for c in cmd])
+            return real_run(cmd, **kw)
+
+        real_open = open
+
+        def spy_open(path, *a, **k):
+            try:
+                if isinstance(path, (str, os.PathLike)) and \
+                        os.path.realpath(path) in flagged:
+                    opened.append(os.path.realpath(path))
+            except OSError:
+                pass
+            return real_open(path, *a, **k)
+
+        import builtins as _builtins
+        out = os.path.join(tmp, "sph_out")
+        with mock.patch("os.stat", side_effect=win_stat):
+            with mock.patch.object(sc.ml, "exiftool_json_cached",
+                                   side_effect=recording_exif):
+                with mock.patch.object(sc, "run", side_effect=recording_run):
+                    with mock.patch.object(_builtins, "open", side_effect=spy_open):
+                        out_buf, err_buf = _io.StringIO(), _io.StringIO()
+                        try:
+                            with _ctxlib.redirect_stdout(out_buf), \
+                                    _ctxlib.redirect_stderr(err_buf):
+                                rc = sc.main([lib, "--out", out, "--cache", "",
+                                              "--min-age", "0", "--progress", "off"])
+                        except SystemExit as e:
+                            rc = e.code if isinstance(e.code, int) else 1
+        check(rc == 0, "SPH: in-process scan runs (rc=%r)" % (rc,))
+        if rc != 0:
+            return
+        with open(os.path.join(out, "plan.json"), encoding="utf-8") as fh:
+            plan = json.load(fh)
+        got = {os.path.basename(i["src"]): i for i in plan["items"]}
+        m = got.get("solo.mov")
+        check(m is not None and (m["class"], m["rule"]) == ("never", "N3")
+              and "capture unit waits" in m["reason"],
+              "SPH: video with flagged own JSON -> whole unit waits (never/N3), got %s"
+              % (m and (m["class"], m["rule"], m["reason"]),))
+        check(not (flagged & set(read_paths)),
+              "SPH: flagged JSON never passed to exiftool: %s" % (sorted(flagged & set(read_paths)),))
+        seen_run = {c for cmd in ran for c in cmd}
+        check(not (flagged & {os.path.realpath(c) for c in seen_run
+                              if os.path.isabs(c) or os.sep in c}),
+              "SPH: flagged JSON never passed to ffprobe")
+        json_opened = [p for p in opened if p.endswith(".json")]
+        check(not json_opened,
+              "SPH: flagged Takeout JSON never opened: %s" % (json_opened,))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if own_xdg:
+            shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
+
+
 def jobs_tests():
     """C-PAR #159: --jobs N parallelises the phase-3 probe loop (ThreadPoolExecutor).
 
@@ -3424,6 +3541,7 @@ if __name__ == "__main__":
         x03_tests()
         rollback_guard_tests()
         win_placeholder_tests()
+        sidecar_placeholder_tests()
         g2_excludes()
         c05_docs()
         docs_audit()

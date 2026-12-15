@@ -767,6 +767,7 @@ def takeout_cross_part_tests():
         # non-Takeout folders stay isolated across directories
         photo(os.path.join(lib, "plain2", "OTHER.jpg"), 32)
         tjson(os.path.join(lib, "plain", "OTHER.jpg.supplemental-metadata.json"), "OTHER.jpg")
+        ph_dir = os.path.join(lib, "plain2")
 
         # review round: an outer ancestor merely starting with `takeout` cannot split parts
         nestA = os.path.join(lib, "TakeoutBackup", "Takeout", "Google Fotos")
@@ -793,6 +794,70 @@ def takeout_cross_part_tests():
         os.makedirs(os.path.join(partB2, "AlbumW"))
         tjson(os.path.join(partB, "AlbumW", "W.jpg.supplemental-metadata.json"), "W.jpg", "1000000000")
         tjson(os.path.join(partB2, "AlbumW", "cut-past-recognition.json"), "W.jpg", "1333333333")
+
+        # PLACEHOLDER-SIDE (#228): claim phases never read a cloud placeholder.
+        # A `title` sidecar that is a placeholder reports None (like an
+        # unreadable sidecar), so the needy unit keeps no takeout instead of
+        # triggering the download; identical-content arbitration between two
+        # placeholder JSONs reports ambiguity (False) instead of hashing them.
+        # Fail-before: the old claim code opened + hashed the flagged JSONs
+        # (proven by the sabotage run: old title_of returned the title and
+        # old _same_bytes returned True over the flagged pair).
+        import types as _t
+        import unittest.mock as _m
+
+        def ph_bin(path, k=60):
+            with open(path, "wb") as f:
+                f.write(bytes(((k + i) % 251 for i in range(k))))
+
+        ph_bin(os.path.join(ph_dir, "V.jpg"), 60)
+        with open(os.path.join(ph_dir, "PH.jpg.supplemental-metadata.json"), "w",
+                   encoding="utf-8") as _fj:
+            import json as _jj
+            _jj.dump({"title": "V.jpg", "photoTakenTime": {"timestamp": "1000000000"}}, _fj)
+        flagged_ph = {os.path.realpath(os.path.join(ph_dir, "PH.jpg.supplemental-metadata.json"))}
+        RECALL = 0x00400000
+        FIELDS = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                  "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+                  "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+                  "st_blocks", "st_flags", "st_file_attributes")
+        real_stat = os.stat
+
+        def fake_ph_stat(path, *a, **k):
+            s = real_stat(path, *a, **k)
+            if os.path.realpath(path) in flagged_ph:
+                d = {f: getattr(s, f, 0) for f in FIELDS}
+                d.update(st_file_attributes=RECALL)
+                return _t.SimpleNamespace(**d)
+            return s
+
+        opened = []
+        real_open = open
+        import builtins as _b
+
+        def spy_open(path, *a, **k):
+            try:
+                if isinstance(path, (str, os.PathLike)) and \
+                        os.path.realpath(path) in flagged_ph:
+                    opened.append(os.path.realpath(path))
+            except OSError:
+                pass
+            return real_open(path, *a, **k)
+
+        with _m.patch.object(os, "stat", side_effect=fake_ph_stat):
+            with _m.patch.object(_b, "open", side_effect=spy_open):
+                check(ml.read_takeout_title(
+                    os.path.join(ph_dir, "PH.jpg.supplemental-metadata.json")) is None,
+                    "R2 placeholder: title_of a placeholder JSON reports None")
+                check(scan._same_bytes(
+                    [os.path.join(ph_dir, "PH.jpg.supplemental-metadata.json"),
+                     os.path.join(ph_dir, "PH.jpg.supplemental-metadata.json")]) is False,
+                    "R2 placeholder: _same_bytes over a placeholder reports ambiguity")
+                check(ml.read_takeout_time(
+                    os.path.join(ph_dir, "PH.jpg.supplemental-metadata.json")) is None,
+                    "R2 placeholder: takeout time of a placeholder reports None")
+        check(not opened,
+              f"R2 placeholder: claim readers opened no placeholder JSON (opened={opened})")
 
         for base in (lib,):
             for dd, _, fs in os.walk(base):

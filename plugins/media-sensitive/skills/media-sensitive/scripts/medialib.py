@@ -665,6 +665,15 @@ def takeout_json_for(media_path, siblings):
 
 
 def read_takeout_time(json_path):
+    """Capture time of one Takeout sidecar, or None. Never raises.
+
+    A cloud placeholder is never read (touching one would trigger the
+    download): it reports None, like a missing sidecar. Most callers go
+    through the `no_read` set of `build_units`; this guard covers the calls
+    that name a sidecar path directly (dedup keeper scoring, organize
+    dates), where no gate stands between the reader and the JSON."""
+    if json_path is not None and _is_placeholder_json(json_path):
+        return None
     try:
         with open(json_path, encoding="utf-8") as f:
             data = json.load(f)
@@ -672,7 +681,8 @@ def read_takeout_time(json_path):
         if ts <= 0:
             return None
         return dt.datetime.fromtimestamp(ts, dt.timezone.utc).replace(tzinfo=None)
-    except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError):
+    except (OSError, KeyError, ValueError, TypeError, json.JSONDecodeError,
+            RecursionError, MemoryError):
         return None
 
 
@@ -854,14 +864,38 @@ def takeout_resolve_claims(claims):
 _TAKEOUT_JSON_MAX_BYTES = 1 << 20
 
 
+def _is_placeholder_json(json_path):
+    """True when a Takeout sidecar must not be read: a cloud placeholder.
+
+    The scan's whole-unit gate runs later (and it works on capture units,
+    not on raw JSON paths), but the sidecar reads below (`title_of`,
+    `_same_bytes`, `sidecar_flags`, `resolve_capture` via `read_takeout_time`)
+    all run BEFORE any gate. A placeholder JSON read here would trigger the
+    cloud download during the claim phase, so any JSON that is a placeholder
+    is skipped unread (title None / bytes unequal / presence-only score /
+    no Takeout time). Fabricated stats in tests (Windows attributes on any
+    OS) are honoured: only `st` is consulted, the path is never re-statted.
+    """
+    try:
+        st = os.stat(json_path)
+    except OSError:
+        return False
+    return is_placeholder(json_path, st)
+
+
 def read_takeout_title(json_path):
     """The `title` field of a Takeout sidecar (the media file name it belongs to), or None
     when the file has none or is unreadable. Never raises. Files over 1 MiB are not
-    parsed at all: real sidecars are ~1 KiB, anything bigger is not one."""
+    parsed at all: real sidecars are ~1 KiB, anything bigger is not one.
+    A cloud placeholder is never read (touching one would trigger the download):
+    it reports None, like an unreadable sidecar. The scan's whole-unit gate runs
+    later, but the claim phases that call this run BEFORE any gate."""
     try:
         if os.path.getsize(json_path) > _TAKEOUT_JSON_MAX_BYTES:
             return None
     except OSError:
+        return None
+    if _is_placeholder_json(json_path):
         return None
     try:
         with open(json_path, encoding="utf-8") as f:

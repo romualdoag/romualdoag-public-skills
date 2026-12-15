@@ -248,22 +248,32 @@ def prune_empty(folder, stop):
 # ---- selection ------------------------------------------------------------------------------
 def _static_problem(p, excluded):
     """The part of the exclusion check that needs no exiftool: listed paths and
-    HEIC/HEIF by extension or magic bytes. Returns the problem string or None."""
+    HEIC/HEIF by extension or magic bytes. Returns the problem string or None.
+
+    The HEIC/HEIF magic-bytes read never touches a cloud placeholder: headers
+    of an evicted file would trigger the download (it is refused separately
+    in preflight)."""
     if p in excluded or os.path.realpath(p) in excluded:
         return "excluded by the plan (%s), never touched: %s" % (exclusion.REASON, p)
-    if exclusion.ext_of(p) in exclusion.HEIF_EXT or (os.path.isfile(p) and exclusion.heif_by_header(p)):
+    if exclusion.ext_of(p) in exclusion.HEIF_EXT:
+        return "HEIC/HEIF file (%s), never touched: %s" % (exclusion.REASON, p)
+    if os.path.isfile(p) and not ml.is_placeholder(p) and exclusion.heif_by_header(p):
         return "HEIC/HEIF file (%s), never touched: %s" % (exclusion.REASON, p)
     return None
 
 
 def _live_candidates(paths, excluded):
     """MEDIA_EXT files with no static problem: the only ones worth an exiftool
-    ContentIdentifier/MediaGroupUUID read (S-PAR2 batch)."""
+    ContentIdentifier/MediaGroupUUID read (S-PAR2 batch).
+
+    Cloud placeholders are never candidates: exiftool on one would trigger
+    the download (they are refused separately in preflight)."""
     out = []
     for p in paths:
         if _static_problem(p, excluded) is None and p not in excluded \
                 and os.path.realpath(p) not in excluded and os.path.isfile(p) \
-                and exclusion.ext_of(p) in ml.MEDIA_EXT:
+                and exclusion.ext_of(p) in ml.MEDIA_EXT \
+                and not ml.is_placeholder(p):
             out.append(p)
     return out
 
@@ -351,7 +361,11 @@ def preflight(unit, journal_live, refs, pending_srcs=()):
 
     `pending_srcs` are sources explained by an interrupted run (#225): their
     missing/stale state is deferred to the write-ahead triage below, which
-    refuses with an undo pointer when there is mutation evidence."""
+    refuses with an undo pointer when there is mutation evidence.
+
+    A cloud placeholder evicted between scan and apply passes the stat checks
+    below (same size/mtime): it is refused BEFORE any hash, because hashing
+    one would trigger the cloud download."""
     problems = []
     by_src = {r["src"]: r for r in journal_live.values()}
     for f in unit["files"] + unit["sidecars"]:
@@ -371,6 +385,9 @@ def preflight(unit, journal_live, refs, pending_srcs=()):
         st = os.stat(p)
         if st.st_size != f["size"] or st.st_mtime_ns != f["mtime_ns"]:
             problems.append("size/mtime changed since the scan (stale plan): %s" % p)
+        elif ml.is_placeholder(p, st):
+            problems.append("cloud placeholder not downloaded (evicted between "
+                            "scan and apply - re-run scan.py after hydration): %s" % p)
         elif sha256(p) != f["sha256"]:
             problems.append("content changed since the scan (stale plan): %s" % p)
     return problems
@@ -391,6 +408,10 @@ def purge(a):
             notes.append("not inside the journal's quarantine folder, never deleted: %s" % dst)
         elif not os.path.isfile(dst):
             notes.append("already gone: %s" % dst)
+        elif ml.is_placeholder(dst):
+            # hashing it to prove intactness would trigger the cloud download:
+            # never deleted on the strength of an unread file.
+            notes.append("cloud placeholder not downloaded, never deleted: %s" % dst)
         elif sha256(dst) != r["sha256"]:
             notes.append("changed since quarantine, never deleted: %s" % dst)
         else:
