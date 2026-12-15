@@ -40,18 +40,33 @@ BASE = {
 }
 
 
+SECOND_CUT = 0.30  # S-TIE2 (#177): a missing second opinion or one below this is safe, fixed, never scales.
+
+
 def thresholds(sensitive_at=None, review_at=None):
     """`--sensitive-at` = det_core needed for `sensitive` (default 0.60); `--review-at` = det_core
     for `review` (default 0.65). The other constants scale by the same ratio so the structure
-    stays fixed (lower = stricter = more files flagged). The S-TIE2 cut (second < 0.30
-    is safe) is fixed and does not scale."""
+    stays fixed (lower = stricter = more files flagged), except the S-TIE2 cut
+    (SECOND_CUT: second < 0.30 is safe, fixed, never scales) and every second-opinion
+    bar (sens_second/strong_second/rev_corr_second/rev_second), which stay at
+    their calibrated values: shrinking them with the detector lets the two
+    models call a frame `sensitive` on a second opinion the calibration says is
+    uncorroborated (S-TIE2 #177 / S04 #46: the lowest owner-labelled sensitive
+    second is 0.3577; with `--sensitive-at` 0.5 the old scaling dropped
+    `strong_second` to 0.25 and a second of 0.26 reached `sensitive` while the
+    S-TIE2 cut calls any second below 0.30 uncorroborated).
+    Bars above 1.0 after scaling are capped at 1.0."""
     fs = 1.0 if sensitive_at is None else float(sensitive_at) / BASE["sens_det"]
     fr = 1.0 if review_at is None else float(review_at) / BASE["rev_det"]
     th = {}
-    for k in ("sens_det", "sens_second", "strong_det", "strong_second"):
+    for k in ("sens_det", "strong_det"):
         th[k] = min(1.0, BASE[k] * fs)
-    for k in ("rev_det", "rev_body", "rev_corr_det", "rev_corr_second", "rev_second"):
+    for k in ("sens_second", "strong_second"):
+        th[k] = BASE[k]
+    for k in ("rev_det", "rev_body", "rev_corr_det"):
         th[k] = min(1.0, BASE[k] * fr)
+    for k in ("rev_corr_second", "rev_second"):
+        th[k] = BASE[k]
     return th
 
 
@@ -66,10 +81,10 @@ def frame_tier(f, th):
         if (core >= th["sens_det"] and second >= th["sens_second"]) or \
            (core >= th["strong_det"] and second >= th["strong_second"]):
             return "sensitive"
-    # S-TIE2 (#177): a missing second opinion or one below 0.30 never flags,
+    # S-TIE2 (#177): a missing second opinion or one below SECOND_CUT never flags,
     # even with a strong detector alone - the 114-point owner-labelled sample
     # cuts 41 review items this way with 0 misses.
-    if second is None or second < 0.30:
+    if second is None or second < SECOND_CUT:
         return "safe"
     if core >= th["rev_det"] or body >= th["rev_body"]:
         return "review"

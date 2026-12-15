@@ -80,14 +80,16 @@ Second opinion unavailable (`--no-second-opinion` or a mock without second
 scores): nothing can be `sensitive` or `review` - every frame is `safe`
 (S-TIE2 #177 cut).
 
-`--sensitive-at X` replaces 0.60 and scales the other `sensitive` constants by X/0.60;
-`--review-at X` replaces 0.65 and scales the `review` constants by X/0.65 (capped at 1.0),
-including the lone-second bar `rev_second` (0.30); the S-TIE2 cut (second < 0.30
-is safe) is fixed and does not scale. Raising `--review-at` therefore re-opens
-misses the calibration closed: at `--review-at` 0.78 the lowest-second owner
-sensitive (0.3577) falls back to `safe`, at 1.00 a second one follows (0.4423).
-Only raise it if you accept fewer reviews at the cost of misses; lowering it
-only adds reviews.
+`--sensitive-at X` replaces 0.60 and scales the other detector `sensitive`
+constants by X/0.60 (capped at 1.0); `--review-at X` replaces 0.65 and scales
+the detector `review` constants by X/0.65 (capped at 1.0). The second-opinion
+bars (`sens_second` 0.50, `strong_second` 0.30, `rev_corr_second` 0.30,
+`rev_second` 0.30) and the S-TIE2 cut (second < 0.30 is safe) are fixed and do
+not scale (#238): shrinking them with the detector lets two models call a frame
+`sensitive` on a second the calibration calls uncorroborated (at
+`--sensitive-at` 0.5 the old code dropped `strong_second` to 0.25 and a second
+of 0.26 reached `sensitive`). Raising `--review-at` therefore only trims
+detector-led reviews now; lowering either flag only adds reviews.
 
 Video units: every sampled frame gets a verdict; unit tier = highest frame tier, except
 `sensitive` needs >= 2 hit frames at least 1 s apart or one frame with `det_core` >= 0.85; otherwise

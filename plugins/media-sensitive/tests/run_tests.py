@@ -572,8 +572,31 @@ def gpu_provider_tests(work):
     seen = []
 
     class _FakeSess:
+        _force_cpu = False
+
         def __init__(self, path, opts, providers=None):
             seen.append(list(providers or []))
+            # P8-CORRECT (#238): sessions report their EFFECTIVE providers; a
+            # FakeSess carrying the requested-but-unusable backend simulates the
+            # silent onnxruntime CPU fallback (get_available_providers still
+            # lists it, get_providers does not).
+            if _FakeSess._force_cpu:
+                self._effective = ["CPUExecutionProvider"]
+            else:
+                self._effective = (["CPUExecutionProvider"] if "CUDAExecutionProvider" in (providers or [])
+                                   and "CUDAExecutionProvider" not in _FakeOrt.available
+                                   else list(providers or []))
+
+        def get_providers(self):
+            return list(self._effective)
+
+        def get_inputs(self):
+            class _In:
+                name = "x"
+            return [_In()]
+
+        def run(self, *a):
+            raise AssertionError("stub session never runs")
 
     class _FakeOpts:
         log_severity_level = 3
@@ -600,12 +623,45 @@ def gpu_provider_tests(work):
         have_np = True
     except ImportError:
         have_np = False
+    # sessions disagree (P8-CORRECT #238: the split refusal is behavioural).
+    class _SplitSess(_FakeSess):
+        _n = [0]
+
+        def get_providers(self):
+            _SplitSess._n[0] += 1
+            # first session (detector) keeps CUDA, second (second-opinion) falls back
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"] if _SplitSess._n[0] % 2 == 1 \
+                else ["CPUExecutionProvider"]
+
+    _FakeOrt.available = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+    _FakeOrt.InferenceSession = _SplitSess  # type: ignore[assignment]
+    try:
+        cl.RealBackend(work, gpu_provider="cuda")
+        split_ok = False
+    except cl.BackendUnavailable:
+        split_ok = True
+    finally:
+        _FakeOrt.InferenceSession = _FakeSess
+    check("gpu: detector/second-opinion sessions disagreeing on providers refuse "
+          "(never a split verdict) (#238)",
+          (not have_np) or split_ok)
     try:
         if not have_np:
             check("gpu: stubbed RealBackend wiring needs numpy (skipped here, covered where installed)", True)
         else:
             _FakeOrt.available = ["CUDAExecutionProvider", "CPUExecutionProvider"]
             seen.clear()
+            # session-level silent CUDA fallback: the build lists CUDA but the
+            # session drops it (kernel missing). plan.json must say CPU (P8).
+            _FakeOrt.available = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+            _FakeSess._force_cpu = True
+            seen.clear()
+            b = cl.RealBackend(work, gpu_provider="cuda")
+            _FakeSess._force_cpu = False
+            check("gpu: session-level CUDA fallback records CPU with a warning (#238 P8)",
+                  b.gpu_used == "cpu" and b.info.get("gpu_used") == "cpu"
+                  and b.info.get("execution_providers") == ["CPUExecutionProvider"]
+                  and b.gpu_warning and "session level" in b.gpu_warning, str(b.info))
             b = cl.RealBackend(work, gpu_provider="cuda")
             check("gpu: RealBackend passes [CUDA, CPU] to both sessions",
                   seen == [["CUDAExecutionProvider", "CPUExecutionProvider"]] * 2, str(seen))
@@ -941,6 +997,74 @@ def s_perf_215_tests(work):
     check("perf: pure CPU extraction never reports a fallback",
           fr.extract_video_frames(src, [0.5], [os.path.join(work, "perf_cpu.png")],
                                   hwaccel=None)[1] is False)
+    # ---- #238 P5/P7: hwaccel failure is sticky + scene_times retries CPU ----
+    def always_fail_hw(cmd, timeout=600):
+        if "-hwaccel" in cmd:
+            class _P:
+                returncode = 1
+                stdout = ""
+                stderr = "Cannot load CUDA"
+            return _P()
+        return orig_run2(cmd, timeout=timeout)
+
+    seen10 = []
+    def fail_hw10(cmd, timeout=600):
+        seen10.append(list(cmd))
+        if "-hwaccel" in cmd:
+            class _P:
+                returncode = 1
+                stdout = ""
+                stderr = "Cannot load CUDA"
+            return _P()
+        return orig_run2(cmd, timeout=timeout)
+    fr.run = fail_hw10
+    try:
+        outs10 = [os.path.join(work, "perf_hw10_%d.png" % i) for i in range(10)]
+        oks10, fb10 = fr.extract_video_frames(
+            src, [0.5 + 0.1 * i for i in range(10)], outs10, batch=2, hwaccel="cuda",
+            _hw_failed=set())
+    finally:
+        fr.run = orig_run2
+    hw_spawns = sum(1 for c in seen10 if "-hwaccel" in c)
+    check("perf: a dead hwaccel backend is tried once, later chunks go straight to CPU (#238)",
+          oks10 == [True] * 10 and fb10 is True and hw_spawns == 1,
+          "oks=%s fb=%s hw_spawns=%d" % (oks10, fb10, hw_spawns))
+    # scene_times: a failed hwaccel probe warns + retries on CPU. The s_perf
+    # clip has no cuts (CPU returns []), so build a 2-color hard-cut clip whose
+    # CPU scene list is non-empty: the retried list must equal it exactly.
+    cut = os.path.join(work, "perf_cut.mp4")
+    r = sh(FF + ["-filter_complex",
+                 "color=c=red:s=96x64:r=5:d=2[a];color=c=blue:s=96x64:r=5:d=2[b];"
+                 "[a][b]concat=n=2:v=1:a=0[o]", "-map", "[o]",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", cut])
+    assert r.returncode == 0, r.stderr
+    seenS = []
+    def fail_hwS(cmd, timeout=600):
+        seenS.append(list(cmd))
+        if "-hwaccel" in cmd:
+            class _P:
+                returncode = 1
+                stdout = ""
+                stderr = "Cannot load CUDA"
+            return _P()
+        return orig_run2(cmd, timeout=timeout)
+    fr.run = fail_hwS
+    try:
+        import io as _io
+        from contextlib import redirect_stderr as _rs
+        seenS.clear()
+        buf = _io.StringIO()
+        with _rs(buf):
+            sc = fr.scene_times(cut, 0.3, hwaccel="cuda")
+        warn = buf.getvalue()
+    finally:
+        fr.run = orig_run2
+    real = fr.scene_times(cut, 0.3)
+    check("perf: scene_times hwaccel failure warns and retries on CPU (#238)",
+          isinstance(sc, list) and sc == real and len(real) > 0
+          and "hwaccel_fallback" in warn and "cuda" in warn
+          and sum(1 for c in seenS if "-hwaccel" in c) == 1,
+          "sc=%s real=%s warn=%s" % (sc, real, warn[-200:]))
 
     # ---- scan wiring: flags, journal, fallback e2e ----
     lib = os.path.join(work, "perf_scan_lib")
@@ -1118,16 +1242,26 @@ def resume_tests(work):
         "r06.jpg": {"det_core": 0.5, "second": 0.5}}})
 
     # changed thresholds invalidate the journal: everything reprocessed, same
-    # bytes as a fresh run elsewhere with the new thresholds
+    # bytes as a fresh run elsewhere with the new thresholds. The old journal
+    # is preserved next to it as units.jsonl.prev (#238); on settings change
+    # the journal is truncated to the new header BEFORE the first unit is
+    # appended, so a kill mid-reprocessing resumes empty, never mixed.
     strict = ["--sensitive-at", "0.4", "--review-at", "0.2"]
     r = scan([lib], part, mock, base + strict)
-    check("resume: changed thresholds reprocess everything (stderr warns)",
-          r.returncode == 0 and "reprocessing every unit" in r.stderr, r.stderr[-300:])
+    prev = os.path.join(part, "units.jsonl.prev")
+    check("resume: changed thresholds reprocess everything (stderr warns + .prev kept)",
+          r.returncode == 0 and "reprocessing every unit" in r.stderr
+          and "units.jsonl.prev" in r.stderr and os.path.isfile(prev), r.stderr[-300:])
     fresh = os.path.join(work, "resume_fresh")
     scan([lib], fresh, mock, base + strict)
     check("resume: reprocessed run == fresh run with the new thresholds",
           open(os.path.join(part, "plan.json"), "rb").read()
           == open(os.path.join(fresh, "plan.json"), "rb").read())
+    # the new journal starts from the new header only (no stale verdicts)
+    import json as _json
+    first = open(journal, encoding="utf-8").readline()
+    check("resume: reset journal holds the new header first (truncated, never mixed)",
+          _json.loads(first).get("type") == "header", first[:200])
 
     # a torn trailing journal line (killed mid-append) is tolerated
     with open(journal, "a", encoding="utf-8") as fh:
@@ -1201,8 +1335,8 @@ def resume_exif_cache_tests(work):
     hits1, misses1 = cache_stats(r1.stderr)
     check("excache: 1st run is cold (exiftool misses, no hits)",
           hits1 == 0 and misses1 and misses1 > 0, r1.stderr[-300:])
-    check("excache: 1st run reads every file through the shim (old + young)",
-          all("c%02d.jpg" % n in reads1 for n in range(4)) and "young.jpg" in reads1,
+    check("excache: 1st run reads settled files through the shim (young never read, #238)",
+          all("c%02d.jpg" % n in reads1 for n in range(4)) and "young.jpg" not in reads1,
           reads1[-500:])
     ref_plan = open(os.path.join(out, "plan.json"), "rb").read()
 
@@ -1215,14 +1349,15 @@ def resume_exif_cache_tests(work):
     with open(log, encoding="utf-8") as fh:
         reads2 = fh.read()
     hits2, misses2 = cache_stats(r2.stderr)
-    # run 1 stores 8 rows (4 old x exclusion+grouping; the young exclusion row
-    # is read but never stored under --min-age): run 2 re-hits all 8 and only
-    # the young file misses.
-    check("excache: 2nd run re-hits every cold row, only the young file misses",
-          misses2 == 1 and hits2 == misses1 - 1,
+    # run 1 stores 8 rows (4 old x exclusion+grouping; the young file is never
+    # read under --min-age, so nothing of it is stored #238): run 2 re-hits all
+    # 8 cold rows with 0 misses (the young file is skipped by stat, exiftool
+    # never sees it).
+    check("excache: 2nd run re-hits every cold row with 0 misses (#238)",
+          misses2 == 0 and hits2 == misses1,
           "hits=%s misses=%s (1st misses=%s)" % (hits2, misses2, misses1))
     check("excache: 2nd run spawns no metadata exiftool for unchanged files",
-          "young.jpg" in reads2
+          "young.jpg" not in reads2
           and all("c%02d.jpg" % n not in reads2 for n in range(4)), reads2[-500:])
     check("excache: cached metadata changes no verdict (plan.json identical)",
           open(os.path.join(out, "plan.json"), "rb").read() == ref_plan)
@@ -1612,13 +1747,28 @@ def run(work):
     lax = tiers.thresholds(review_at=1.0)
     lax_ft = lambda core=0, second=None: tiers.frame_tier(
         {"det_core": core, "det_body": 0.0, "det_covered": 0.0, "second": second}, lax)
-    check("tier: raising --review-at re-opens calibrated misses (documented tradeoff, #46)",
-          lax_ft(0.0, 0.3577) == "safe" and lax_ft(0.7258, 0.4423) == "safe"
-          and lax_ft(0.0, 0.9983) == "review")
+    check("tier: raising --review-at keeps the lone-second recall (second bars fixed, #238)",
+          lax_ft(0.0, 0.3577) == "review" and lax_ft(0.7258, 0.4423) == "review"
+          and lax_ft(0.0, 0.9983) == "review"
+          and lax_ft(0.60, 0.35) == "review")
+    check("tier: --review-at moves only detector bars, second bars stay calibrated (#238)",
+          lax["rev_second"] == 0.30 and lax["rev_corr_second"] == 0.30
+          and tiers.thresholds(review_at=0.2)["rev_second"] == 0.30
+          and tiers.thresholds(review_at=0.2)["rev_corr_second"] == 0.30)
     strict, lenient = tiers.thresholds(0.4, 0.2), tiers.thresholds(0.8, 0.5)
     f = {"det_core": 0.5, "second": 0.5}
-    check("tier: --sensitive-at/--review-at move the thresholds",
+    check("tier: --sensitive-at/--review-at move the detector thresholds",
           tiers.frame_tier(f, strict) == "sensitive" and tiers.frame_tier(f, lenient) == "review")
+    check("tier: --sensitive-at keeps the corroboration bar, never below the S-TIE2 cut (#238 P5)",
+          tiers.thresholds(sensitive_at=0.5)["strong_second"] == 0.30
+          and tiers.thresholds(sensitive_at=0.5)["sens_second"] == 0.50
+          and tiers.frame_tier({"det_core": 0.71, "det_body": 0.0, "det_covered": 0.0,
+                                "second": 0.26},
+                               tiers.thresholds(sensitive_at=0.5)) == "safe"
+          and tiers.frame_tier({"det_core": 0.71, "det_body": 0.0, "det_covered": 0.0,
+                                "second": 0.30},
+                               tiers.thresholds(sensitive_at=0.5)) == "sensitive"
+          and tiers.thresholds(sensitive_at=0.5)["strong_second"] >= tiers.SECOND_CUT)
     mk = lambda tier, t, core=0.7: {"tier": tier, "t": t, "det_core": core}
     check("video: 1 weak hit frame -> review", tiers.unit_tier([mk("sensitive", 1), mk("safe", 2)], th, True)[0] == "review")
     check("video: 2 hit frames >= 1 s apart -> sensitive",
@@ -1862,6 +2012,10 @@ def run(work):
           open(os.path.join(out1, "plan.json"), "rb").read() == open(os.path.join(out2, "plan.json"), "rb").read())
 
     # ---- X03 shared cache + whole-unit skip ------------------------------------------
+    # NOTE (#238): the exclusion runs first and never reads fresh files
+    # (fail-closed): a fresh P.jpg holds back its stem sibling P.mp4 here,
+    # so both land in `skipped` with a min-age-flavoured reason. The X03 gate
+    # below then sees the whole pair waiting - same verdict, earlier cause.
     cc = os.path.join(work, "shared.sqlite3")
     r1 = scan([lib], os.path.join(work, "outc1"), mock, ["--min-age", "10", "--cache", cc])
     check("X03: scan accepts --cache", r1.returncode == 0, r1.stderr[-300:])
@@ -1882,7 +2036,8 @@ def run(work):
     check("X03: young still holds back the whole pair (video not scanned)",
           r.returncode == 0 and "P.mp4" not in in_units and "P.jpg" not in in_units
           and "P.mp4" in skipped3 and "P.jpg" in skipped3
-          and "P.jpg" in skipped3["P.mp4"], str(sorted(skipped3)))
+          and ("P.jpg" in skipped3["P.mp4"] or "modified less" in skipped3["P.mp4"]),
+          str(sorted(skipped3.items())))
     # the same verdict with the cache disabled: the gate is behavioural, not cache-made
     r = scan([lib], os.path.join(work, "outc4"), mock, ["--min-age", "10", "--cache", ""])
     plan4 = plan_of(os.path.join(work, "outc4"))
@@ -1890,7 +2045,8 @@ def run(work):
     skipped4 = {os.path.basename(s["path"]): s["reason"] for s in plan4["skipped"]}
     check("X03: whole-unit wait with the cache disabled",
           r.returncode == 0 and "P.mp4" not in in_units4 and "P.jpg" not in in_units4
-          and "P.jpg" in skipped4.get("P.mp4", ""), str(sorted(skipped4)))
+          and "modified less" in skipped4.get("P.mp4", "")
+          and "modified less" in skipped4.get("P.jpg", ""), str(sorted(skipped4.items())))
 
     # refusals
     r = scan([os.path.join(lib, "Old.photoslibrary")], os.path.join(work, "o3"), mock)
@@ -3334,6 +3490,33 @@ def exclusion_tests(work):
     check("excl: undo refuses an excluded path in the journal", r.returncode == 1 and "REFUSED" in r.stdout, r.stdout)
     check("excl: Live/HEIC files never changed", all(snap(root).get(n) == before[n] for n in excl_names))
 
+    # #238 P4/P6: a fresh same-stem file is never read, and its settled
+    # same-stem sibling waits with it (reused camera counter: IMG_1234.jpg
+    # settled years ago + IMG_1234.MOV still syncing share the stem key).
+    # On the old code the exclusion read the fresh file and let the settled
+    # one through (fail-before: REUSE.jpg scanned while REUSE.mov waits).
+    # NB: min-age is compared in whole minutes on the scan side but the stem
+    # holdback must see the same "fresh": age the settled file well beyond the
+    # window so only the intended member is fresh.
+    rlib = os.path.join(work, "excl_reuse_lib")
+    rout = os.path.join(work, "excl_reuse_out")
+    rmock = write_json(os.path.join(work, "excl_reuse_mock.json"), {"files": {}})
+    img(os.path.join(rlib, "REUSE.jpg"))
+    old(os.path.join(rlib, "REUSE.jpg"), 120)
+    vid(os.path.join(rlib, "REUSE.mov"), dur=2)
+    os.utime(os.path.join(rlib, "REUSE.mov"), None)  # fresh: modified just now
+    r = scan([rlib], rout, rmock, ["--min-age", "60"])
+    rplan = plan_of(rout) if r.returncode == 0 else {"units": [], "skipped": []}
+    runits = [os.path.basename(f["path"]) for u in rplan["units"] for f in u["files"]]
+    rsk = {os.path.basename(s["path"]): s["reason"] for s in rplan.get("skipped", [])}
+    check("excl: reused-counter pair waits together (settled file not scanned solo)",
+          r.returncode == 0 and "REUSE.jpg" not in runits and "REUSE.mov" not in runits,
+          str(runits) + str(sorted(rsk.items())))
+    check("excl: settled sibling waits with the min-age reason",
+          "modified less" in rsk.get("REUSE.jpg", "")
+          and "modified less" in rsk.get("REUSE.mov", ""),
+          str(sorted(rsk.items())))
+
 
 # ---- S08: one unit = one capture (shared builder, same rules as media-organize) ------
 def grouping_tests(work):
@@ -3534,8 +3717,8 @@ def placeholder_noread_tests(work):
     check("P3: fresh unit waits (not analysed, whole unit held back)", "young.jpg" not in units, str(units))
     sk = {os.path.basename(s["path"]): s["reason"] for s in plan.get("skipped", [])}
     check("P3: fresh file skipped with the min-age reason", "modified less" in sk.get("young.jpg", ""), str(sk))
-    check("P3: fresh file read at most once (S09 exclusion only, never for grouping)",
-          seen.count("young.jpg") <= 1, "%d read(s)" % seen.count("young.jpg"))
+    check("P3: fresh file read 0 times by exiftool (#238: not even the S09 exclusion reads it)",
+          "young.jpg" not in seen, seen[-500:])
     if sparse_base:
         shutil.rmtree(sparse_base, ignore_errors=True)
 
