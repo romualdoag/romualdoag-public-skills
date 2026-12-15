@@ -97,6 +97,7 @@ ALLOWLIST = {
     "intake": {"--jobs"},
     "repair": set(),
     "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs",
+              "--exclude-list",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
                  "--layout", "--video-local", "--exclude-list",
@@ -1866,6 +1867,7 @@ def fmt_min_age_convert(minutes):
 
 SCAN_ONLY_OPTS = {
     "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs",
+              "--exclude-list",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
                  "--layout", "--video-local", "--exclude-list",
@@ -1952,7 +1954,7 @@ def repair_exclude_list(state):
 
     Counts data rows (beyond the header) of plans/01-repair/repair-list.csv
     when the header carries a `path` column the sibling scanners accept as
-    --exclude-list (G5/G6: organize/sensitive/convert scans). The report
+    --exclude-list (G5/G6: dedup/organize/sensitive/convert scans). The report
     surfaces the count + state-relative path (never file contents) so the
     agent can ask the user to re-scan with the list; nothing is forwarded
     silently (repair-first stays an explicit, recorded decision).
@@ -2842,7 +2844,7 @@ def cmd_report(args):
     if n_first:
         rep["repair_first"] = {
             "count": n_first, "list": first_rel,
-            "hint": "rescan organize/sensitive/convert with "
+            "hint": "rescan dedup/organize/sensitive/convert with "
                     "--exclude-list %s to hold them out (repair-first, explicit)" % first_rel}
     rep["cleanup_by_hand"] = [cfg.get("work"), "WORK/<label>/_duplicados",
                               "media-convert-backup next to DEST"]
