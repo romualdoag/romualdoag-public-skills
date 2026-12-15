@@ -485,7 +485,8 @@ def sha256_file(path):
 
 # --------------------------------------------------------------------------- walking
 def is_placeholder(st):
-    # shared helper (X03): macOS dataless flag, sparse stub, or empty file.
+    # shared helper (#227): macOS dataless flag, Windows Cloud Files attributes
+    # (st_file_attributes via ml.is_placeholder), sparse stub, or empty file.
     if st.st_size == 0:
         return True
     return ml.is_placeholder(None, st)

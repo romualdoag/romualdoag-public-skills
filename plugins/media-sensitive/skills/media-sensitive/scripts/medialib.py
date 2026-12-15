@@ -1989,18 +1989,37 @@ def unit_files(g):
     return g["members"] + g["edited"] + g["sidecars"] + list(g["takeouts"].values())
 # --------------------------------------------------------------------- cloud / freshness
 SF_DATALESS = 0x40000000  # macOS: iCloud Drive / File Provider placeholder not downloaded
+# Windows Cloud Files placeholders (iCloud for Windows, OneDrive Files On-Demand,
+# #227): FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS (0x400000, partially downloaded) and
+# FILE_ATTRIBUTE_OFFLINE (0x1000, cloud-only). They ride on
+# os.stat().st_file_attributes, which only exists on Windows; getattr keeps
+# POSIX/macOS (no such field) unaffected. The sparse-block check below cannot
+# fire on Windows (no st_blocks there), so without this branch the shared gate
+# would let a cloud-only file through and the scan would read it - triggering
+# the download (or failing).
+WIN_RECALL_ON_DATA_ACCESS = 0x00400000
+WIN_OFFLINE = 0x00001000
 
 
 def is_placeholder(path, st=None):
     """True when `path` is a cloud placeholder, not a fully local file: the macOS
-    dataless flag, or a sparse stub (bytes promised but no block on disk). Reading
-    one would trigger a download (or fail), so scans skip it - always the whole
-    capture unit (see unit_skip_reason), never just the file."""
+    dataless flag, the Windows Cloud Files attributes, or a sparse stub (bytes
+    promised but no block on disk). Reading one would trigger a download (or
+    fail), so scans skip it - always the whole capture unit (see
+    unit_skip_reason), never just the file. `st` may be a fabricated stat (tests
+    pass Windows attributes on any OS); only `st` is consulted then, `path` is
+    never re-statted."""
     try:
         st = os.stat(path) if st is None else st
     except OSError:
         return False
     if getattr(st, "st_flags", 0) & SF_DATALESS:
+        return True
+    try:
+        fa = getattr(st, "st_file_attributes", 0) or 0
+    except Exception:
+        fa = 0
+    if fa & (WIN_RECALL_ON_DATA_ACCESS | WIN_OFFLINE):
         return True
     return st.st_size > 0 and getattr(st, "st_blocks", 1) == 0
 

@@ -34,6 +34,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "skills", "media-dedup", "scripts"))
 import simlib as sl  # noqa: E402
+import medialib as ml  # noqa: E402
 
 FF = ["ffmpeg", "-nostdin", "-v", "error", "-y"]
 IMG_EXT = {".jpg", ".jpeg", ".heic", ".heif", ".png", ".tif", ".tiff", ".dng", ".webp"}
@@ -525,7 +526,9 @@ def sample_library(lib, work, n_img, n_vid, seed, min_age):
                 st = os.stat(p)
             except OSError:
                 continue
-            if now - st.st_mtime < min_age * 60 or st.st_size == 0 or getattr(st, "st_blocks", 1) == 0:
+            if now - st.st_mtime < min_age * 60 or st.st_size == 0 or ml.is_placeholder(p, st):
+                # shared gate (#227): sparseness, macOS dataless flag and Windows
+                # Cloud Files attributes alike - never sample a placeholder
                 continue
             (imgs if e in IMG_EXT else vids if e in VID_EXT else []).append(p)
     rnd = random.Random(seed)

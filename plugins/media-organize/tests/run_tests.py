@@ -2760,23 +2760,24 @@ def icloud_win_tests(w):
     sidecars and `IMG_E1234` edited renders. Two gaps closed here:
 
     1. Windows Cloud Files placeholders carry neither the macOS dataless flag
-       nor sparse blocks (Windows has no st_blocks), so the shared
-       `ml.is_placeholder` cannot fire there and the scan would read the
-       placeholder - triggering the download (or failing). scan.py now also
-       honours `st_file_attributes` (RECALL_ON_DATA_ACCESS/OFFLINE); a flagged
-       file holds back its WHOLE unit, unread.
+       nor sparse blocks (Windows has no st_blocks), so a dataless/sparse-only
+       gate would let the scan read the placeholder - triggering the download
+       (or failing). The shared `ml.is_placeholder` honours `st_file_attributes`
+       (RECALL_ON_DATA_ACCESS/OFFLINE, #209 moved into shared/medialib.py by
+       #227); a flagged file holds back its WHOLE unit, unread.
     2. Parity fixtures + docs: the flat iCloud folder pairs Live still+video by
        equal ContentIdentifier, attaches AAE, joins IMG_E renders and keeps
        far-apart same-stem files separate.
 
-    Fail-before: the RECALL/OFFLINE unit checks fail on the previous scan.py
-    (the wrapper delegated to ml.is_placeholder only, which returns False for
-    the fabricated Windows stats). The e2e pairing checks are parity guards:
-    they pass before and after (same rules as Apple exports), pinning the
-    behaviour on the iCloud folder shape. The placeholder e2e runs through the
-    sparse-stub L8 check on POSIX; on Windows the attribute unit checks above
-    are the gate (Windows file attributes cannot be fabricated from a
-    subprocess scan on Linux).
+    Fail-before: the RECALL/OFFLINE unit checks fail on the previous
+    shared/medialib.py (no st_file_attributes branch); the scan-level wiring
+    and e2e below fail on any scan that stops consulting the shared helper.
+    The pairing e2e checks are parity guards: they pass before and after
+    (same rules as Apple exports), pinning the behaviour on the iCloud
+    folder shape. The placeholder e2e runs through the sparse-stub L8 check
+    on POSIX; on Windows the attribute checks above are the gate (Windows
+    file attributes cannot be fabricated from a subprocess scan on Linux,
+    so the scan runs in-process with os.stat stubbed).
     """
     import importlib.util
     import types
@@ -2794,26 +2795,89 @@ def icloud_win_tests(w):
         base.update(kw)
         return types.SimpleNamespace(**base)
 
-    r["ICLOUD-WIN unit: RECALL_ON_DATA_ACCESS is a placeholder"] = \
-        sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=RECALL))
-    r["ICLOUD-WIN unit: OFFLINE is a placeholder"] = \
-        sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=OFFLINE))
-    r["ICLOUD-WIN unit: RECALL|OFFLINE is a placeholder"] = \
-        sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=RECALL | OFFLINE))
+    # unit: the shared gate fires on the Windows attributes (fails on the
+    # previous shared/medialib.py, which only knew the dataless flag and
+    # sparse stubs - both absent on Windows).
+    r["ICLOUD-WIN unit: RECALL_ON_DATA_ACCESS is a placeholder"] = (
+        sc.ml.is_placeholder("no-such-file-icloud.jpg",
+                             fake_stat(st_file_attributes=RECALL)))
+    r["ICLOUD-WIN unit: OFFLINE is a placeholder"] = (
+        sc.ml.is_placeholder("no-such-file-icloud.jpg",
+                             fake_stat(st_file_attributes=OFFLINE)))
+    r["ICLOUD-WIN unit: RECALL|OFFLINE is a placeholder"] = (
+        sc.ml.is_placeholder("no-such-file-icloud.jpg",
+                             fake_stat(st_file_attributes=RECALL | OFFLINE)))
     r["ICLOUD-WIN unit: hydrated/normal file is not a placeholder"] = (
-        not sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=0x80))
-        and not sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=0x20))
-        and not sc.is_windows_cloud_placeholder(fake_stat())
-        and not sc.is_windows_cloud_placeholder(fake_stat(st_file_attributes=0)))
-    # wiring: is_placeholder consults the Windows branch (stat is stubbed, so
-    # this runs on any OS; on the previous scan.py the wrapper ignored the
-    # attributes and returned False).
+        not sc.ml.is_placeholder("no-such-file-icloud.jpg",
+                                 fake_stat(st_file_attributes=0x80))
+        and not sc.ml.is_placeholder("no-such-file-icloud.jpg",
+                                     fake_stat(st_file_attributes=0x20))
+        and not sc.ml.is_placeholder("no-such-file-icloud.jpg", fake_stat())
+        and not sc.ml.is_placeholder("no-such-file-icloud.jpg",
+                                     fake_stat(st_file_attributes=0)))
+    # wiring: scan.py consults the shared helper (stat is stubbed, so this
+    # runs on any OS; fails on any scan that stops delegating to it).
     with mock.patch("os.stat", return_value=fake_stat(st_file_attributes=RECALL)):
         wired = sc.is_placeholder(os.path.join(w, "no-such-file-icloud.jpg"))
     r["ICLOUD-WIN unit: is_placeholder holds a Windows placeholder back"] = wired is True
     with mock.patch("os.stat", return_value=fake_stat(st_file_attributes=0x80)):
         hydrated = sc.is_placeholder(os.path.join(w, "no-such-file-icloud.jpg"))
     r["ICLOUD-WIN unit: is_placeholder lets a hydrated file through"] = hydrated is False
+    # e2e (#227): a member flagged with Windows Cloud Files attributes holds
+    # back its WHOLE unit without any read. The scan runs in-process with
+    # os.stat stubbed for the flagged file (attributes cannot be fabricated
+    # on a real file from a subprocess scan on Linux); exiftool calls are
+    # recorded, so a broken gate that read the placeholder cannot fake the
+    # pass. Fails on any scan whose placeholder branch skips the shared
+    # helper (the flagged MOV would be read and planned).
+    wlib, wdest, wout = f"{w}/icloudwin", f"{w}/icloudwindest", f"{w}/planIcloudWin"
+    os.makedirs(f"{wlib}/Photos", exist_ok=True)
+    jpg(f"{wlib}/Photos/IMG_5000.JPG")
+    exif(f"{wlib}/Photos/IMG_5000.JPG", "-DateTimeOriginal=2022:07:08 09:10:11")
+    flagged_mov = os.path.realpath(f"{wlib}/Photos/IMG_5000.MOV")
+    vid(flagged_mov)
+    STAT_FIELDS = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                   "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+                   "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+                   "st_blocks", "st_flags", "st_file_attributes")
+    real_stat = os.stat
+
+    def win_stat(path, *a, **k):
+        st = real_stat(path, *a, **k)
+        if os.path.realpath(path) == flagged_mov:
+            d = {f: getattr(st, f, 0) for f in STAT_FIELDS}
+            d.update(st_file_attributes=RECALL, st_blocks=8, st_flags=0,
+                     st_size=max(d["st_size"], 100))
+            return types.SimpleNamespace(**d)
+        return st
+
+    read_paths = []
+    real_exif = sc.ml.exiftool_json_cached
+
+    def recording_exif(cache, paths, **kw):
+        read_paths.extend(os.path.realpath(p) for p in paths)
+        return real_exif(cache, paths, **kw)
+
+    with mock.patch("os.stat", side_effect=win_stat):
+        with mock.patch.object(sc.ml, "exiftool_json_cached",
+                               side_effect=recording_exif):
+            with mock.patch.object(sys, "argv",
+                                   ["scan.py", wlib, "--dest", wdest,
+                                    "--out", wout, "--tz", TZ, "--min-age",
+                                    "0", "--cache", ""]):
+                sc.main()
+    win_plan = json.load(open(os.path.join(wout, "plan.json")))
+    win_ops = {_rel(o["src"], wlib) for o in win_plan["operations"]}
+    win_ign = {_rel(i["path"], wlib): i["reason"] for i in win_plan["ignored"]}
+    r["ICLOUD-WIN e2e: Windows-flagged MOV plans nothing"] = win_ops == set()
+    r["ICLOUD-WIN e2e: flagged unit waits whole (still + MOV ignored)"] = (
+        {"Photos/IMG_5000.JPG", "Photos/IMG_5000.MOV"} <= set(win_ign)
+        and all("whole unit" in (win_ign[p] or "")
+                for p in ("Photos/IMG_5000.JPG", "Photos/IMG_5000.MOV")))
+    r["ICLOUD-WIN e2e: flagged MOV never passed to exiftool"] = (
+        flagged_mov not in read_paths)
+    r["ICLOUD-WIN e2e: the settled still is read (recorder observes reads)"] = (
+        os.path.realpath(f"{wlib}/Photos/IMG_5000.JPG") in read_paths)
     # e2e: flat iCloud for Windows folder shape.
     lib, dest = f"{w}/icloudlib", f"{w}/iclouddest"
     ph = f"{lib}/iCloud Photos/Photos"  # the real default has a space in it

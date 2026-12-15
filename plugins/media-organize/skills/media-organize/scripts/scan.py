@@ -383,31 +383,10 @@ def parse_args(argv):
     return a
 
 
-def is_windows_cloud_placeholder(st):
-    """True when an os.stat result carries Windows Cloud Files placeholder
-    attributes (iCloud for Windows, #209): FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS
-    (partially downloaded) or FILE_ATTRIBUTE_OFFLINE. Plain function of the
-    stat result so tests can pass fabricated stats on any OS; on POSIX/macOS
-    the field does not exist and this is always False."""
-    try:
-        fa = getattr(st, "st_file_attributes", 0) or 0
-    except Exception:
-        return False
-    return bool(fa & (WIN_RECALL_ON_DATA_ACCESS | WIN_OFFLINE))
-
-
 def is_placeholder(path):
-    # shared helper (X03): macOS dataless flag or a sparse cloud stub.
-    if ml.is_placeholder(path):
-        return True
-    # Windows native (#209): Cloud Files placeholders (iCloud for Windows) are
-    # neither dataless-flagged nor sparse-reporting - st_blocks does not even
-    # exist on Windows - so the shared check cannot fire there. The attribute
-    # check above is the only thing standing between the scan and a download.
-    try:
-        return is_windows_cloud_placeholder(os.stat(path))
-    except OSError:
-        return False
+    # shared helper (#227): macOS dataless flag, Windows Cloud Files attributes
+    # (st_file_attributes) or a sparse cloud stub - one gate for every OS.
+    return ml.is_placeholder(path)
 
 
 def walk(roots):
@@ -444,13 +423,8 @@ def ext_of(p):
 # ---- grouping: one unit = one capture (references/grouping.md) ----------------------
 # The unit builder lives in medialib (shared copy) so media-sensitive follows the same
 # rules (S08): ml.collect / ml.build_units / ml.unit_files.
-# Windows Cloud Files placeholder attributes (iCloud for Windows, #209):
-# FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS (0x400000, partially downloaded) and
-# FILE_ATTRIBUTE_OFFLINE (0x1000). They ride on os.stat().st_file_attributes on
-# Windows; getattr keeps POSIX/macOS (no such field) unaffected. The shared
-# sparse-block check cannot fire on Windows (no st_blocks there).
-WIN_RECALL_ON_DATA_ACCESS = 0x00400000
-WIN_OFFLINE = 0x00001000
+# (Windows Cloud Files placeholder attributes now live in shared/medialib.py,
+# #227, so every scan shares one gate.)
 # O04: names that look like Apple Photos exports. Camera dumps reuse IMG_/VID_
 # too, so this is only a heuristic for the missing-XMP WARNING (counts, no names).
 APPLE_EXPORT_RE = re.compile(r"^(img_[eo]?\d+|vid_\d+)$", re.I)

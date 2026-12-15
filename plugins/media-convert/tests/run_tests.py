@@ -1457,6 +1457,121 @@ def x03_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def win_placeholder_tests():
+    """PLACEHOLDER-WIN (#227): a member with Windows Cloud Files attributes
+    holds back its WHOLE capture unit (never/N3) without any read.
+
+    The scan runs in-process with os.stat stubbed for the flagged paths
+    (attributes cannot be fabricated on a real file from a subprocess scan
+    on Linux); exiftool + ffprobe invocations are recorded, so a broken gate
+    that read the placeholder cannot fake the pass. Fails on the previous
+    scan.py (dateless/sparse-only gate): the flagged members were probed and
+    planned instead of held back as a unit."""
+    import contextlib as _ctxlib
+    import io as _io
+    import types
+    import unittest.mock as mock
+    import scan as sc
+    own_xdg = "XDG_CACHE_HOME" not in os.environ
+    if own_xdg:
+        os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-wph-xdg-")
+    tmp = tempfile.mkdtemp(prefix="mconv-wph-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        h264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p"]
+        # unit 1: old video + old same-stem still; the STILL is flagged
+        make(os.path.join(lib, "w_long.mov"), h264, w=320, h=240, r=10, d=2)
+        sh(FF + ["-f", "lavfi", "-i", "color=red:size=64x48", "-frames:v", "1",
+                 os.path.join(lib, "w_long.jpg")])
+        # unit 2: the video itself is flagged
+        make(os.path.join(lib, "v_cloud.mov"), h264, w=320, h=240, r=10, d=2)
+        # control: a settled video with no same-stem still is still planned
+        # (the gate does not over-block; N4b would claim a same-stem pair)
+        make(os.path.join(lib, "ok.mov"), h264, w=320, h=240, r=10, d=2)
+        sh(FF + ["-f", "lavfi", "-i", "color=blue:size=64x48", "-frames:v", "1",
+                 os.path.join(lib, "other.jpg")])
+        for f in os.listdir(lib):
+            old(os.path.join(lib, f))
+        RECALL = 0x00400000
+        flagged = {os.path.realpath(os.path.join(lib, "w_long.jpg")),
+                   os.path.realpath(os.path.join(lib, "v_cloud.mov"))}
+        FIELDS = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                  "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+                  "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+                  "st_blocks", "st_flags", "st_file_attributes")
+        real_stat = os.stat
+
+        def win_stat(path, *a, **k):
+            st = real_stat(path, *a, **k)
+            if os.path.realpath(path) in flagged:
+                d = {f: getattr(st, f, 0) for f in FIELDS}
+                d.update(st_file_attributes=RECALL, st_blocks=8, st_flags=0,
+                         st_size=max(d["st_size"], 100))
+                return types.SimpleNamespace(**d)
+            return st
+
+        read_paths, ran = [], []
+        real_exif = sc.ml.exiftool_json_cached
+
+        def recording_exif(cache, paths, **kw):
+            read_paths.extend(os.path.realpath(p) for p in paths)
+            return real_exif(cache, paths, **kw)
+
+        real_run = sc.run
+
+        def recording_run(cmd, **kw):
+            ran.append([str(c) for c in cmd])
+            return real_run(cmd, **kw)
+
+        out = os.path.join(tmp, "wph_out")
+        with mock.patch("os.stat", side_effect=win_stat):
+            with mock.patch.object(sc.ml, "exiftool_json_cached",
+                                   side_effect=recording_exif):
+                with mock.patch.object(sc, "run", side_effect=recording_run):
+                    out_buf, err_buf = _io.StringIO(), _io.StringIO()
+                    try:
+                        with _ctxlib.redirect_stdout(out_buf), \
+                                _ctxlib.redirect_stderr(err_buf):
+                            rc = sc.main([lib, "--out", out, "--cache", "",
+                                          "--min-age", "0", "--progress", "off"])
+                    except SystemExit as e:
+                        rc = e.code if isinstance(e.code, int) else 1
+        check(rc == 0, "WPH: in-process scan runs (rc=%r)" % (rc,))
+        if rc != 0:
+            return
+        with open(os.path.join(out, "plan.json"), encoding="utf-8") as fh:
+            plan = json.load(fh)
+        got = {os.path.basename(i["src"]): i for i in plan["items"]}
+        w = got.get("w_long.mov")
+        check(w is not None and (w["class"], w["rule"]) == ("never", "N3")
+              and "capture unit waits" in w["reason"] and "w_long.jpg" in w["reason"],
+              "WPH: old video + flagged still -> whole unit waits (never/N3), got %s"
+              % (w and (w["class"], w["rule"], w["reason"]),))
+        v = got.get("v_cloud.mov")
+        check(v is not None and (v["class"], v["rule"]) == ("never", "N3")
+              and "placeholder" in v["reason"],
+              "WPH: flagged video -> never/N3, got %s"
+              % (v and (v["class"], v["rule"], v["reason"]),))
+        k = got.get("ok.mov")
+        check(k is not None and k["class"] != "never",
+              "WPH: settled unit is still planned, got %s"
+              % (k and (k["class"], k["rule"]),))
+        check(not (flagged & set(read_paths)),
+              "WPH: flagged members never passed to exiftool: %s" % (sorted(flagged & set(read_paths)),))
+        seen_run = {c for cmd in ran for c in cmd}
+        check(not (flagged & {os.path.realpath(c) for c in seen_run
+                              if os.path.isabs(c) or os.sep in c}),
+              "WPH: flagged members never passed to ffprobe")
+        check(os.path.realpath(os.path.join(lib, "ok.mov")) in
+              set(read_paths) | {os.path.realpath(c) for c in seen_run
+                                 if os.path.isabs(c) or os.sep in c},
+              "WPH: the settled video is read (the recorders observe reads)")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if own_xdg:
+            shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
+
+
 def jobs_tests():
     """C-PAR #159: --jobs N parallelises the phase-3 probe loop (ThreadPoolExecutor).
 
@@ -2882,6 +2997,7 @@ if __name__ == "__main__":
         cpar_tests()
         n4b_tests()
         x03_tests()
+        win_placeholder_tests()
         g2_excludes()
         c05_docs()
         docs_audit()

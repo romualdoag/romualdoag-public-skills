@@ -337,10 +337,23 @@ def photos_hit(path):
 
 
 def is_placeholder(st):
-    """Cloud placeholder / not-downloaded file (portable approximation)."""
+    """Cloud placeholder / not-downloaded file. One shared gate (#227): the
+    vendored medialib knows the macOS dataless flag, the Windows Cloud Files
+    attributes (st_file_attributes) and sparse stubs; the local branch below is
+    the standalone fallback when the copy is missing."""
+    if ml is not None:
+        try:
+            return bool(ml.is_placeholder(None, st))
+        except Exception:
+            pass
     if st.st_size == 0:
         return False
     if getattr(st, "st_flags", 0) & 0x40000000:  # macOS SF_DATALESS
+        return True
+    # Windows Cloud Files (iCloud for Windows, OneDrive Files On-Demand, #227):
+    # FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS / FILE_ATTRIBUTE_OFFLINE.
+    win_fa = getattr(st, "st_file_attributes", 0) or 0
+    if win_fa & (0x00400000 | 0x00001000):
         return True
     blocks = getattr(st, "st_blocks", 1)
     return blocks == 0
