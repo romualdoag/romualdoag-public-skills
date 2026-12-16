@@ -195,6 +195,57 @@ class CrossRootRows(unittest.TestCase):
         self.assertEqual(rows, [])
         self.assertEqual(summary["cross_root"], 0)
 
+    def test_nfd_variant_of_same_root_is_one_source(self):
+        # DEDUP-SAFETY2 (P11): the same folder spelled NFC vs NFD (macOS
+        # writes NFD bytes on disk) is ONE source. normcase is identity on
+        # POSIX, so the old basename compare never matched the NFD spelling
+        # to its own label and the folder counted as two sources.
+        nfc = "/mnt/x/caf\u00e9"
+        nfd = "/mnt/x/cafe\u0301"
+        self.assertNotEqual(nfc, nfd, "test setup: spellings must differ in bytes")
+        roots = [nfc, "/mnt/b/Photos"]
+        grp = {"tier": "exact", "keeper": nfc + "/pic.jpg",
+               "members": [member(nfc + "/pic.jpg", nfc,
+                                  keep=True, keeper=True),
+                           member(nfd + "/pic.jpg", nfd,
+                                  why="identical bytes sha256 deadbeef")],
+               "metadata_hints": []}
+        rows, summary = xrep.cross_root_rows(plan_of(roots, [grp]), {})
+        self.assertEqual(summary["cross_root"], 0,
+                         "one folder scanned twice (NFC/NFD spelling) is a "
+                         "single source, not a cross-root group")
+        self.assertEqual(summary["single_source"], 1)
+
+    def test_fallback_label_is_never_an_absolute_path(self):
+        # DEDUP-SAFETY2 (P12): the stdout tally is shareable, so a source
+        # label must never be a filesystem path. A root that is a bare name
+        # another root ends with ("/Photos" vs "/backup/Photos") exhausted
+        # the parent-growing loop on the old code and fell back to the
+        # absolute path.
+        roots = ["/Photos", "/backup/Photos"]
+        for root in roots:
+            label = xrep.default_label(root, roots)
+            self.assertFalse(os.path.isabs(label),
+                             "source label must never be an absolute path, "
+                             "got %r" % (label,))
+        self.assertNotEqual(xrep.default_label(roots[0], roots),
+                            xrep.default_label(roots[1], roots),
+                            "colliding roots must still get distinct labels")
+        # deterministic in the root paths, not in walk order.
+        again = [xrep.default_label(r, list(reversed(roots))) for r in roots]
+        self.assertEqual(again, [xrep.default_label(r, roots) for r in roots])
+        # and the rows carry those labels, not paths.
+        grp = {"tier": "exact", "keeper": "/Photos/pic.jpg",
+               "members": [member("/Photos/pic.jpg", "/Photos",
+                                  keep=True, keeper=True),
+                           member("/backup/Photos/pic.jpg", "/backup/Photos",
+                                  why="identical bytes sha256 deadbeef")],
+               "metadata_hints": []}
+        rows, _ = xrep.cross_root_rows(plan_of(roots, [grp]), {})
+        for r in rows:
+            self.assertFalse(os.path.isabs(r["member_source"]), r)
+            self.assertFalse(os.path.isabs(r["keeper_source"]), r)
+
 
 class CrossRootCLI(unittest.TestCase):
     def run_cli(self, *args):

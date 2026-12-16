@@ -106,9 +106,11 @@ CACHE_VERSION = 5  # 4: two-stage decode (exact chroma), 9 video pHash points; 5
 # realpath+size+mtime_ns+ctime_ns+inode+dev (not path+size+mtime), and a row is only
 # stored when the files still match the key after the decode (stat-before/stat-after).
 # A failed decode (None) is NEVER cached: a missing decoder or transient error must be
-# retried on the next run, not replayed forever.
+# retried on the next run, not replayed forever. The audio marker moves with the
+# audio-verdict semantics: au1 treated an undecodable audio stream as silence (SAME),
+# au2 reports AUDIO_UNKNOWN instead (never SAME), so pre-#266 SAME rows must expire.
 VERDICT_VERSION = (f"{CACHE_VERSION}:ph{sl.SAME_PHASH}:loc{sl.LOCAL_MAX}:"
-                   f"inf{sl.INFORMATIVE_STD}:au1:"
+                   f"inf{sl.INFORMATIVE_STD}:au2:"
                    f"meanD{sl.SAME_MEAN_DARK}:al1:fullid1")
 FEATURE_CHUNK = 256    # feature tasks per process-pool batch (bounded memory, periodic cache commit)
 VERIFY_CHUNK = 512     # image/video verification pairs per process-pool batch
@@ -1488,13 +1490,18 @@ class Journal:
         stat-before). A pair is written only when a fresh stat still matches
         it (stat-after): a file that changed while it was hashed keeps its
         fingerprint in memory for this run only and is recomputed next run.
-        Without `pre` (older callers, unit tests) the pair is written with the
-        current stat, as before."""
+        A path missing from a provided `pre` changed mid-work too (its serial
+        retry never settled) and is never written: journaling it with a fresh
+        stat would bless a torn fingerprint for the next run. Without `pre`
+        (older callers, unit tests) the pair is written with the current
+        stat, as before."""
         if self.fh is None or self.pid != os.getpid():
             return
         for u, feat in pairs:
             if not isinstance(feat, dict):
                 continue
+            if pre is not None and u["path"] not in pre:
+                continue  # changed mid-work, no stat-before: never journal it
             exp = pre.get(u["path"]) if pre else None
             cur = ml.file_ident(u["path"])
             if cur is None:
@@ -1972,6 +1979,12 @@ def sidecar_time(paths):
     best = None
     for p in paths or []:
         try:
+            if ml.is_placeholder(p):
+                # cloud placeholder: never read (a read would trigger the
+                # download). The whole-unit gate normally holds the unit
+                # back; this covers a file evicted between the gate and the
+                # metadata read (P1), like sidecar_flags below.
+                continue
             if os.path.getsize(p) > SIDECAR_MAX_READ:
                 continue
             if p.lower().endswith(".json"):
@@ -2307,8 +2320,9 @@ def main():
 def _main():
     a = parse_args(sys.argv[1:])
     out = os.path.abspath(a["out"])
-    if any(out == r or out.startswith(r + os.sep) for r in a["roots"]):
-        sys.exit("--out must be outside the scanned folders")
+    for r in a["roots"]:
+        if ml.path_inside(out, r):
+            sys.exit("--out must be outside the scanned folders")
     for r in a["roots"]:
         if os.path.islink(r):
             sys.exit(f"scan path is a symlink (never followed: pass the target folder instead): {r}")

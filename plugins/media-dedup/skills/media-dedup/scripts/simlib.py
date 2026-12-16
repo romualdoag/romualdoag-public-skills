@@ -138,7 +138,9 @@ THUMB_JPEG_Q = "2"    # mjpeg quality of report thumbnails (detail: mean ~0.75, 
 # Bump when the thumbnail pipeline changes (decode flags, scaling, encoder):
 # scan.py hashes this into the thumbnail filename so a re-scan never reuses a
 # thumbnail made by an older pipeline (stale-cache review of another picture).
-THUMB_VERSION = "2"
+# 3: atomic write via temp file + os.replace (pre-#266 crashes could leave a
+# truncated JPEG that later scans reused as if it were complete, P14).
+THUMB_VERSION = "3"
 
 
 def native_size(path, t=None):

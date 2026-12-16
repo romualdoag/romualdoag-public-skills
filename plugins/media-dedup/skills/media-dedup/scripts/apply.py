@@ -243,12 +243,16 @@ def _sidecar_guard(xmp, ops):
     """Which merge fields survive the keeper's existing sidecar.
 
     A pre-existing <keeper>.xmp is never silently overwritten: a capture date
-    or GPS it already carries is kept and reported as a skip. Returns
-    (use_gps, use_date, notes).
+    or GPS it already carries is kept and reported as a skip. An evicted
+    <keeper>.xmp (cloud placeholder) merges nothing: reading it would trigger
+    the download (P1). Returns (use_gps, use_date, notes).
     """
     use_gps, use_date = "gps" in ops, "date" in ops
     if not use_gps and not use_date:
         return False, False, []
+    if _refuse_placeholder(xmp) is not None:
+        return False, False, [(
+            "skip", "keeper sidecar is a cloud placeholder (not downloaded, not merged)")]
     prior = prior_tags(xmp)
     if prior is None:
         return use_gps, use_date, []
@@ -319,6 +323,13 @@ def _apply_merge(g, ops, done, jf, moved=None):
     """
     keeper = g["keeper"]
     xmp = keeper_xmp(keeper)
+    if _refuse_placeholder(xmp) is not None:
+        # an evicted <keeper>.xmp: prior_tags/sha256/run_merge would all read
+        # (and run_merge would write) the placeholder, triggering the cloud
+        # download (P1). The merge is best-effort metadata: skip it with a
+        # note, never touch the file.
+        return None, [(
+            "skip", "keeper sidecar is a cloud placeholder (not downloaded, not merged)")]
     prior = prior_tags(xmp)
     prior_sha = sha256(xmp) if os.path.exists(xmp) else None
     combined = dict(moved or {})

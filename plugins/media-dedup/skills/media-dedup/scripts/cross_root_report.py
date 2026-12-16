@@ -46,15 +46,21 @@ def fix_stdio():  # native Windows consoles (cp1252) must not crash on CJK paths
 
 
 def _ends_with(path, cand):
-    p, c = os.path.normcase(os.path.normpath(path)), os.path.normcase(cand)
+    # PATH-P11: compare canonically (NFC + casefold) like norm() below, never
+    # os.path.normcase (identity on macOS and POSIX, so an NFD- or
+    # case-variant root never matched its own label or members).
+    p = ml.nfc(os.path.normpath(path)).casefold()
+    c = ml.nfc(os.path.normpath(cand)).casefold()
     return p == c or p.endswith(os.sep + c)
 
 
 def default_label(root, roots=()):
     """Default source label for a root: its folder name, unless another root
     shares that name - then parent folders are prepended until the label is
-    unique (the full path at worst), so two `Photos` roots never collapse
-    into one source. Deterministic in the root paths, not in walk order."""
+    unique (the longest chain wins), so two `Photos` roots never collapse
+    into one source. Deterministic in the root paths, not in walk order.
+    Labels are NFC (one label for the NFC/NFD spellings of the same folder)
+    and never absolute paths (P12: the stdout tally is shareable)."""
     parts = []
     head = os.path.normpath(root)
     while True:
@@ -64,17 +70,22 @@ def default_label(root, roots=()):
         parts.append(tail)
     if not parts:
         return root
-    base = parts[0]
+    base = ml.nfc(parts[0])
     me = norm(root)
+    fold = base.casefold()
     others = [r for r in (roots or ())
-              if norm(r) != me and os.path.normcase(os.path.basename(os.path.normpath(r))) == os.path.normcase(base)]
+              if norm(r) != me and ml.nfc(os.path.basename(os.path.normpath(r))).casefold() == fold]
     if not others:
         return base
     for k in range(2, len(parts) + 1):
         cand = os.path.join(*reversed(parts[:k]))
         if not any(_ends_with(r, cand) for r in others):
-            return cand
-    return os.path.normpath(root)
+            return ml.nfc(cand)
+    # Full-chain collision (a root that is a bare name another root ends
+    # with): the old code fell back to the absolute path. Disambiguate by
+    # index instead, deterministic in the root paths.
+    order = sorted(norm(r) for r in (roots or ()))
+    return "%s #%d" % (base, order.index(me) + 1)
 
 
 def norm(p):
