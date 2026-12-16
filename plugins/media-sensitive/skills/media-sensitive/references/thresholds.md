@@ -169,7 +169,7 @@ Same upstream repo (`AdamCodd/vit-base-nsfw-detector`), two files: the pinned in
 `onnx/model_quantized.onnx` (the scan's second opinion) and the fp32 `onnx/model.onnx`
 (`models.json` `adamcodd-vit-fp32`, drift reference only, never loaded by the scan; pin
 verified against the cached file, single source like the 2026-12-10 download). Re-run with
-`python3 scripts/quant_drift.py` (needs the skill venv + both files cached). Guarded by
+`python3 -I scripts/quant_drift.py` (needs the skill venv + both files cached). Guarded by
 the plugin real-model test (`DRIFT_BOUND = 0.05`).
 
 Environment: Python 3.13.5, numpy 2.5.3, onnxruntime 1.32.0, Linux x86_64 CPU. Synthetic

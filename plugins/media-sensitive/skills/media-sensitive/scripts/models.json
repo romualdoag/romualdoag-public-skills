@@ -1,5 +1,5 @@
 {
-  "_note": "Pinned model list. Weights are never bundled in this repo: fetch_models.py downloads them into the user cache and refuses any file whose SHA-256 differs. sha256=null means no published hash: the downloader refuses it unless --allow-unpinned. URLs on 'resolve/main' are moving refs - the SHA-256 is the real integrity check. Pinning the URLs to a commit revision, and pinning 640m from two independent mirrors, are still open (S01-sensitive-models.md sections 7/9 follow-ups; S04 #46 closed without covering them). Hashes come from plan/research/S01-sensitive-models.md (verified there).",
+  "_note": "Pinned model list. Weights are never bundled in this repo: fetch_models.py downloads them into the user cache and refuses any file whose SHA-256 differs. sha256=null means no published hash: the downloader refuses it unless --allow-unpinned. HF URLs pin a commit revision (verified 2026-12-16 via the HF API: each file's LFS oid at the pinned commit equals the pinned SHA-256 and the size matches - deepghs/nudenet_onnx @44956a05, AdamCodd/vit-base-nsfw-detector @8587de99, Xenova/clip-vit-base-patch32 @6b7c5237); the SHA-256 stays the real integrity check. Pinning 640m from two independent mirrors is still open (S01-sensitive-models.md sections 7/9 follow-ups; S04 #46 closed without covering them). Hashes come from plan/research/S01-sensitive-models.md (verified there).",
   "models": [
     {
       "name": "nudenet-320n",
@@ -7,7 +7,7 @@
       "default": true,
       "status": "ready",
       "filename": "320n.onnx",
-      "urls": ["https://huggingface.co/deepghs/nudenet_onnx/resolve/main/320n.onnx"],
+      "urls": ["https://huggingface.co/deepghs/nudenet_onnx/resolve/44956a0587943016350c7815f9e0dec089d45cae/320n.onnx"],
       "sha256": "c15d8273adad2d0a92f014cc69ab2d6c311a06777a55545f2c4eb46f51911f0f",
       "size": 12150158,
       "licence": "AGPL-3.0 (derived from Ultralytics YOLOv8); upstream metadata is inconsistent (PyPI says MIT, bundled LICENSE is AGPL-3.0)",
@@ -20,7 +20,7 @@
       "default": true,
       "status": "ready",
       "filename": "model_quantized.onnx",
-      "urls": ["https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/main/onnx/model_quantized.onnx"],
+      "urls": ["https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/onnx/model_quantized.onnx"],
       "sha256": "432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404",
       "size": 88500985,
       "licence": "Apache-2.0",
@@ -36,7 +36,7 @@
       "default": false,
       "status": "ready",
       "filename": "model.onnx",
-      "urls": ["https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/main/onnx/model.onnx"],
+      "urls": ["https://huggingface.co/AdamCodd/vit-base-nsfw-detector/resolve/8587de998f441aac03fdd57a85d2e4cb808c7d64/onnx/model.onnx"],
       "sha256": "dce8f5af8509fee39c453b78a66076ead5c97321ddcee0ddfa16f67dc8286384",
       "size": 344569044,
       "licence": "Apache-2.0",
@@ -50,7 +50,7 @@
       "default": false,
       "status": "planned",
       "filename": "vision_model.onnx",
-      "urls": ["https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model.onnx"],
+      "urls": ["https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/6b7c523703ae26e39be4b03774966f8571c7f523/onnx/vision_model.onnx"],
       "sha256": "fd6e1402a588279d1723c7534d4bcba5bc0b14b47dfab0e46f8c47b8270d7d40",
       "size": 351685709,
       "licence": "MIT",

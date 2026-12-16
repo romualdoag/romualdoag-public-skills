@@ -183,7 +183,7 @@ def main(argv=None):
             bad += 0 if ok else 1
         if bad:
             print("Missing/invalid models. Run without --offline to download them "
-                  "(ask the user first): python3 %s" % os.path.abspath(__file__))
+                  "(ask the user first): python3 -I %s" % os.path.abspath(__file__))
         return 1 if bad else 0
 
     todo = []

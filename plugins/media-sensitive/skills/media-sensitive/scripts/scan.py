@@ -462,7 +462,12 @@ def find_excluded(files, prog=None, cache=None, min_age_s=0):
             continue
         for m in g["members"] + g["sidecars"]:
             if m not in why:
-                why[m] = "unit member of an excluded file (%s)" % os.path.basename(hit[0])
+                # Same folder+stem is not proof of the same capture: a reused
+                # camera counter puts two captures under one stem (#294). Keep
+                # the hit's detail and say the membership is unverified.
+                why[m] = ("%s (same folder+stem as excluded %s; not verified to be "
+                          "the same capture - e.g. a reused camera counter)"
+                          % (why[hit[0]], os.path.basename(hit[0])))
         unreadable -= set(g["members"])
     out = [{"path": p, "rel": os.path.relpath(p, roots[p]), "reason": exclusion.REASON, "detail": d}
            for p, d in sorted(why.items())]
@@ -570,7 +575,8 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
             except fr.DenseCapExceeded as exc:
                 notes.append("%s: dense sampling refused - %s" % (base, exc))
                 continue
-            times = fr.merge_sample_times(base_times, fr.scene_times(path, a.scene_threshold, hwaccel=hw), dur)
+            scene = fr.scene_times(path, a.scene_threshold, hwaccel=hw, notes=notes)
+            times = fr.merge_sample_times(base_times, scene, dur)
         else:
             times = [0.0]
         if is_video:
