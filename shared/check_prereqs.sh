@@ -26,6 +26,9 @@
 # Fedora: --install first enables RPM Fusion (shown in the plan), then installs the full ffmpeg.
 # RHEL clones (Rocky/Alma/CentOS Stream/...): same, but the EL RPM Fusion URL picked
 # via $distro below - the Fedora URL 404s there and `rpm -E %fedora` is empty.
+# Amazon Linux is refused outright: its ID_LIKE mimics centos/rhel/fedora but
+# `rpm -E %rhel` is empty there, so neither the Fedora nor the EL release URL
+# works (same class as #241) - prescribing either one 404s.
 
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -370,7 +373,15 @@ compute_plan() {
           # (and `rpm -E %fedora` is empty), so the distro - not just the pm - picks the URL.
           if ! has_rpmfusion; then
             case " $distro " in
-              *" rhel "*|*" centos "*|*" rocky "*|*" alma"*|*" ol "*|*" oracle "*|*" scientific "*|*" amzn "*)
+              *" amzn "*)
+                # Amazon Linux first: ID_LIKE mimics centos/rhel/fedora (AL2:
+                # "amzn centos rhel fedora", AL2023: "amzn fedora") but `rpm -E
+                # %rhel` is empty here, so the EL release URL below 404s - and
+                # the Fedora URL 404s too. Refuse instead of prescribing one.
+                manual="# Amazon Linux: RPM Fusion ships no amzn release package (rpm -E %rhel is empty here) - enable a full-ffmpeg source for your AMI (https://rpmfusion.org/Configuration), then re-run this script"
+                block="Amazon Linux has no %rhel macro, so the script cannot guess the right RPM Fusion release package (both the Fedora and the EL URLs 404 there)."
+                ;;
+              *" rhel "*|*" centos "*|*" rocky "*|*" alma"*|*" ol "*|*" oracle "*|*" scientific "*)
                 pre="${SUDO}dnf install -y https://mirrors.rpmfusion.org/free/el/rpmfusion-free-release-\$(rpm -E %rhel).noarch.rpm"
                 ;;
               *" fedora "*)

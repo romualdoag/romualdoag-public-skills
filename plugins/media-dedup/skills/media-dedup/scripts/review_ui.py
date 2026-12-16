@@ -467,6 +467,22 @@ def label_row(profile, item, label):
 # ---- adapters: labels.csv -> each plugin's consumable ----------------------
 
 
+def _next_backup(out_path):
+    """First free backup name: <out>.bak, else <out>.bak.1, <out>.bak.2, ...
+
+    Backups are never overwritten: a second --force export keeps the first
+    .bak intact and writes the displaced destination to the next free
+    numbered name (issue #297).
+    """
+    backup = out_path + ".bak"
+    if not os.path.exists(backup):
+        return backup
+    i = 1
+    while os.path.exists("%s.%d" % (backup, i)):
+        i += 1
+    return "%s.%d" % (backup, i)
+
+
 def export_consumable(profile, review_path, labels_path, out_path, force=False):
     """Convert labels.csv into the profile's consumable file.
 
@@ -474,7 +490,8 @@ def export_consumable(profile, review_path, labels_path, out_path, force=False):
     convert (sensitive: labels.csv already IS the consumable), when the
     destination exists without --force (never-overwrite #229), or when
     nothing was voted yet (a lone header is not a result); with --force the
-    previous destination is backed up to <out>.bak first.
+    previous destination is backed up first (<out>.bak, or <out>.bak.N when
+    a backup already exists - backups are never overwritten).
     """
     if profile == "sensitive":
         raise ValueError("profile sensitive needs no export: labels.csv "
@@ -490,9 +507,9 @@ def export_consumable(profile, review_path, labels_path, out_path, force=False):
         raise ValueError("labels.csv %r holds no votes yet (nothing to export)"
                          % labels_path)
     if os.path.isfile(out_path) and force:
-        backup = out_path + ".bak"
+        backup = _next_backup(out_path)
         try:
-            with open(out_path, "rb") as src, open(backup, "wb") as dst:
+            with open(out_path, "rb") as src, open(backup, "xb") as dst:
                 while True:
                     chunk = src.read(1024 * 64)
                     if not chunk:
@@ -1078,10 +1095,11 @@ def build_parser():
                     help="do not serve: convert --out labels.csv into the "
                     "profile's consumable file (overrides/decisions/keep) "
                     "and exit (refuses an existing destination; --force "
-                    "overwrites with a .bak backup)")
+                    "overwrites after a backup, never overwriting backups)")
     ap.add_argument("--force", action="store_true",
                     help="with --export: overwrite the destination after "
-                    "backing it up to <dest>.bak")
+                    "backing it up (<dest>.bak, or <dest>.bak.N when a "
+                    "backup already exists)")
     ap.add_argument("--port", type=int, default=0,
                     help="local port (default: 0 = picked by the OS)")
     ap.add_argument("--no-browser", action="store_true",

@@ -220,6 +220,18 @@ def check_dnf_distro(fail, tmp):
         rc, out, _ = plan(distro)
         if "/free/el/" not in out or "/free/fedora/" in out or "%rhel" not in out:
             fail("doctor[dnf/%s]: expected the EL RPM Fusion URL: %r" % (distro.split()[0], out))
+    for distro in ("amzn ", "amzn centos rhel fedora", "amzn fedora"):
+        # Amazon Linux (#297): ID_LIKE mimics centos/rhel/fedora but `rpm -E
+        # %rhel` is empty there, so both the Fedora and the EL release URLs
+        # 404 - the plan must refuse instead of prescribing either one.
+        rc, out, _ = plan(distro)
+        if "/free/el/" in out or "/free/fedora/" in out \
+                or "rpmfusion-free-release-" in out:
+            fail("doctor[dnf/%s]: Amazon Linux must not get a Fedora/EL RPM "
+                 "Fusion URL: %r" % (distro.split()[0], out))
+        if rc != 1 or "RPM Fusion" not in out:
+            fail("doctor[dnf/%s]: Amazon Linux must refuse naming RPM Fusion: "
+                 "rc=%s out=%r" % (distro.split()[0], rc, out))
     rc, out, err = plan("customos ")
     if rc != 1 or "RPM Fusion" not in out:
         fail("doctor[dnf/unknown]: expected refusal naming RPM Fusion: rc=%s out=%r err=%r"
@@ -246,6 +258,19 @@ def check_dnf_distro(fail, tmp):
         return
     if not data.get("install_blocked") or "RPM Fusion" not in data.get("install_blocked", ""):
         fail("doctor[dnf/unknown]: install_blocked must name RPM Fusion: %r" % data)
+    rc, out, _ = run(script, ["--json"],
+                     {"DOCTOR_PM": "dnf", "DOCTOR_DISTRO": "amzn fedora"}, path=tools)
+    try:
+        amzn = json.loads(out)
+    except ValueError as e:
+        fail("doctor[dnf/amzn]: --json invalid (%s)" % e)
+        return
+    if not amzn.get("install_blocked") or "RPM Fusion" not in amzn.get("install_blocked", ""):
+        fail("doctor[dnf/amzn]: install_blocked must name RPM Fusion: %r" % amzn)
+    if any("rpmfusion" in s and ("/free/el/" in s or "/free/fedora/" in s)
+           for s in amzn.get("prerequisite_steps", [])):
+        fail("doctor[dnf/amzn]: prerequisite_steps must not prescribe a "
+             "Fedora/EL URL: %r" % amzn.get("prerequisite_steps"))
     # RPM Fusion already installed: no prerequisite step at all
     rc, out, _ = plan("rocky rhel centos fedora", {"DOCTOR_HAS_FUSION": "1"})
     if "rpmfusion" in out.lower():
