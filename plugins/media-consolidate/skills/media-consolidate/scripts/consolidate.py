@@ -21,7 +21,10 @@ Usage:
   consolidate.py undo     --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
   consolidate.py report   --state STATE [--shareable]
 
-Stages: intake -> repair -> dedup -> organize -> sensitive -> convert.
+Stages: intake -> repair -> dedup (+social-stamp sub-step) -> organize -> sensitive -> convert.
+The dedup stage also runs media-dedup's social_scan/social_apply (confirmed
+tiers only; `likely` rows are listed for review, never moved) and the global
+undo chains social_undo.py for it (--no-social opts the stage out).
 `--quiet` silences stderr progress (children inherit MEDIA_QUIET); tokens and
 dry-run text are unaffected. Zip/tgz sources require `--work-mode copy`.
 Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibling partial refusal,
@@ -71,6 +74,16 @@ PLAN_SUBDIR = {
     "sensitive": "04-sensitive",
     "convert": "05-convert",
 }
+# Social-stamp (issue #290) runs as a SUB-STEP of the dedup stage, not as its own
+# stage (no renumbering of plans/NN-*, no new STAGES entry): the scripts live
+# in media-dedup (social_scan/social_apply/social_undo.py) and the dedup stage
+# runs them right after its own scan/dry-run/apply, plus social_undo.py on
+# global undo. The sub-step owns plans/02-dedup/social/ (its summary.txt and
+# journal.jsonl would otherwise collide with the dedup sibling's own files).
+SOCIAL_SCRIPTS = ("social_scan.py", "social_apply.py", "social_undo.py")
+SOCIAL_SUBDIR = "social"
+SOCIAL_PLAN = "social_plan.json"
+SOCIAL_JOURNAL = "journal.jsonl"
 # stage -> sibling skill (intake is done by consolidate itself)
 STAGE_SKILL = {
     "repair": "media-repair",
@@ -99,7 +112,7 @@ ALLOWLIST = {
     "intake": {"--jobs"},
     "repair": set(),
     "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs",
-              "--exclude-list",
+              "--exclude-list", "--no-pixel", "--ocr", "--no-social",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
                  "--layout", "--video-local", "--exclude-list",
@@ -117,18 +130,21 @@ DENYLIST = {"--purge-quarantine", "--yes", "--confirm", "--no-backup", "--force"
             "--purge", "--delete"}
 # Options that take a value (for allowlist parsing).
 # NOTE: --limit/--only were removed here (orphans: in no ALLOWLIST entry).
+# --no-social/--no-pixel/--no-thumbs are flags (never take a value), so they
+# stay out of this set; consolidate consumes --no-social itself (never
+# forwarded to a sibling).
 OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "--disposition",
                   "--tiers", "--mock", "--profile", "--output", "--ac3",
                   "--deinterlace", "--preset", "--crf", "--min-saving",
                   "--reference", "--min-age", "--tz", "--dest", "--work",
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
-                  "--to", "--confirm", "--reason",
+                  "--to", "--confirm", "--reason", "--ocr",
                   "--since", "--state-file", "--exclude-list"}
 
 SKIP_RULES = {
     "intake": "only with --work-mode in-place",
     "repair": "yes (recorded skipped; final report says not diagnosed)",
-    "dedup": "yes with a warning (duplicates get _0001 names; no date evidence from copies)",
+    "dedup": "yes with a warning (duplicates get _0001 names; no date evidence from copies; stamped re-downloads stay unless the social-stamp sub-step runs)",
     "organize": "never (it creates DEST)",
     "sensitive": "yes (also auto-offered when models are missing and the user declines)",
     "convert": "yes (a 0-item plan is marked done after the user saw it)",
@@ -604,6 +620,9 @@ def sibling_caps(state, skill):
             caps["nsfw_marker"] = ".nsfw" in text
         elif skill == "media-dedup":
             caps["exact_only"] = True
+            caps["social"] = all(
+                os.path.isfile(os.path.join(scripts, name))
+                for name in SOCIAL_SCRIPTS)
         elif skill == "media-sensitive":
             caps["s09_exclusion"] = os.path.isfile(os.path.join(scripts, "exclusion.py"))
         elif skill == "media-convert":
@@ -1945,7 +1964,7 @@ def fmt_min_age_convert(minutes):
 
 SCAN_ONLY_OPTS = {
     "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs",
-              "--exclude-list",
+              "--exclude-list", "--no-pixel", "--ocr", "--no-social",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
                  "--layout", "--video-local", "--exclude-list",
@@ -2093,6 +2112,10 @@ def sibling_scan_argv(state, stage, extra_opts):
             argv += ["--reference", r]
     else:
         raise AssertionError(stage)
+    if stage == "dedup":
+        # The dedup scan never sees the social-stamp/consolidate flags: they
+        # belong to the social sub-step (do_scan_social) or consolidate itself.
+        extra_opts = _strip_opts(list(extra_opts), {"--no-pixel", "--ocr", "--no-social"})
     return argv + _rewrite_state_file_opts(stage, list(extra_opts))
 
 
@@ -2105,6 +2128,165 @@ def sibling_plan_file(state, stage):
                 return cand
         return os.path.join(pdir, "plan.json")
     return os.path.join(pdir, "plan.json")
+
+
+# ----------------------------------------------------------------- social-stamp sub-step (dedup stage, issue #290)
+
+# Sibling-bound, never forwarded to the dedup scan itself (scan.py rejects
+# unknown options): --no-social is consumed by consolidate, --no-pixel/--ocr
+# belong to social_scan.py only.
+SOCIAL_SCAN_OPTS = {"--exclude-list", "--no-pixel", "--ocr"}
+
+
+def _strip_opts(opts, drop):
+    """Copy opts minus every flag in drop (plus its value, if it takes one)."""
+    out = []
+    i = 0
+    while i < len(opts):
+        o = opts[i]
+        name = o.split("=", 1)[0] if o.startswith("--") else o
+        if name in drop:
+            if "=" not in o and name in OPT_WITH_VALUE:
+                i += 1
+            i += 1
+            continue
+        out.append(o)
+        i += 1
+    return out
+
+
+def social_supported(state):
+    """True when the resolved media-dedup ships the social-stamp scripts."""
+    return bool(sibling_caps(state, "media-dedup").get("social"))
+
+
+def social_plan_file(state):
+    return os.path.join(plan_dir(state, "dedup"), SOCIAL_SUBDIR, SOCIAL_PLAN)
+
+
+def social_subdir(state):
+    return os.path.join(plan_dir(state, "dedup"), SOCIAL_SUBDIR)
+
+
+def social_journal_file(state):
+    return os.path.join(social_subdir(state), SOCIAL_JOURNAL)
+
+
+def social_plan_counts(state):
+    """(confirmed, likely) from the social plan; (0, 0) when unreadable."""
+    try:
+        with open(social_plan_file(state), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError):
+        return 0, 0
+    files = plan.get("files")
+    if not isinstance(files, list):
+        return 0, 0
+    tiers = [f.get("tier") for f in files if isinstance(f, dict)]
+    return tiers.count("confirmed"), tiers.count("likely")
+
+
+def check_social_plan(state):
+    """Refuse a malformed social plan (same shape social_apply.py requires)."""
+    try:
+        with open(social_plan_file(state), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError) as exc:
+        eprint("cannot read social-stamp plan %s: %s" % (social_plan_file(state), exc))
+        return False
+    if not isinstance(plan, dict) or plan.get("version") != 1 or "files" not in plan:
+        eprint("incompatible social-stamp plan (need version 1 with files): "
+               "update media-dedup")
+        return False
+    return True
+
+
+def sibling_social_scan_argv(state, scan_opts):
+    """Argv for the social scan: cfg roots/refs/min-age + social-only extras."""
+    skill = STAGE_SKILL["dedup"]
+    py = pick_python(state, skill)
+    sdir = social_subdir(state)
+    os.makedirs(sdir, exist_ok=True)
+    min_age = float(state["config"].get("min_age_minutes", 10))
+    scan = sibling_script(state, skill, "social_scan.py")
+    argv = [py, "-I", scan] + stage_roots(state, "dedup") + \
+        ["--out", sdir, "--min-age", "%g" % min_age]
+    for r in [os.path.abspath(x) for x in state["config"].get("references", [])]:
+        argv += ["--reference", r]
+    if state["config"].get("dest_existed"):
+        dest = os.path.abspath(state["config"]["dest"])
+        if dest not in [os.path.abspath(x) for x in state["config"].get("references", [])]:
+            argv += ["--reference", dest]
+    for o in _strip_opts(list(scan_opts), set(ALLOWLIST["dedup"]) - SOCIAL_SCAN_OPTS):
+        argv.append(o)
+    return argv
+
+
+def sibling_social_dryrun_argv(state):
+    """Argv for the social apply dry-run (confirmed tiers only, never --only).
+
+    The journal defaults to journal.jsonl next to the social plan (inside
+    plans/02-dedup/social/), so it never touches the dedup sibling's files.
+    """
+    skill = STAGE_SKILL["dedup"]
+    py = pick_python(state, skill)
+    argv = [py, "-I", sibling_script(state, skill, "social_apply.py"),
+            social_plan_file(state)]
+    for r in [os.path.abspath(x) for x in state["config"].get("references", [])]:
+        argv += ["--reference", r]
+    if state["config"].get("dest_existed"):
+        dest = os.path.abspath(state["config"]["dest"])
+        if dest not in [os.path.abspath(x) for x in state["config"].get("references", [])]:
+            argv += ["--reference", dest]
+    return argv
+
+
+def sibling_social_apply_argv(state):
+    """Argv for the social apply (confirmed tiers only, never --only).
+
+    Passes --allow-unreviewed (#289): the consolidate dry-run shows the
+    confirmed selection and the stage question asks the user to review it, so
+    the explicit yes to the confirm token IS the review; `likely` rows never
+    move (select() without --only picks confirmed rows only).
+    """
+    return sibling_social_dryrun_argv(state) + ["--apply", "--allow-unreviewed"]
+
+
+def do_scan_social(state, scan_opts):
+    """Run the social scan inside the dedup stage; returns the status record.
+
+    (confirmed, likely) counts come from the validated plan. An explicit
+    --no-social disables the sub-step; a sibling without the scripts is
+    reported as unsupported (old media-dedup); any other failure fails the
+    stage (explicit, never a silent skip: --no-social is the escape hatch).
+    A disabled/unsupported sub-step removes a stale social subdir left by an
+    earlier scan, so dry-run/apply/undo never act on a plan the user opted
+    out of.
+    """
+    if "--no-social" in scan_opts or not social_supported(state):
+        try:
+            shutil.rmtree(social_subdir(state))
+        except OSError:
+            pass
+        if "--no-social" in scan_opts:
+            return {"status": "disabled", "reason": "--no-social"}
+        return {"status": "unsupported",
+                "reason": "media-dedup without social_scan.py (update media-dedup)"}
+    proc = run_sibling(state, "dedup", sibling_social_scan_argv(state, scan_opts))
+    if proc.returncode != 0:
+        eprint("dedup social-stamp scan failed:\\n%s" % ((proc.stderr or "")[-2000:]))
+        set_status(state, "dedup", "failed")
+        save_state(state["_state_dir"], state)
+        sys.exit(1)
+    if not check_social_plan(state):
+        set_status(state, "dedup", "failed")
+        save_state(state["_state_dir"], state)
+        sys.exit(1)
+    confirmed, likely = social_plan_counts(state)
+    print("dedup social-stamp scanned: %s (%d confirmed, %d likely)"
+          % (social_plan_file(state), confirmed, likely))
+    return {"status": "ran", "confirmed": confirmed, "likely": likely,
+            "plan": os.path.join("plans", PLAN_SUBDIR["dedup"], SOCIAL_SUBDIR, SOCIAL_PLAN)}
 
 
 def do_scan_sibling(state, stage, extra_opts):
@@ -2158,6 +2340,8 @@ def do_scan_sibling(state, stage, extra_opts):
                    "plan_sha256": sha256_file(plan_path),
                    "input_fingerprint": input_fingerprint(stage_roots(state, stage)),
                    "tool_versions": tool_versions()}
+    if stage == "dedup":
+        rec["scan"]["social"] = do_scan_social(state, list(extra_opts))
     rec["scan_opts"] = rec.get("scan_opts", {})
     if stage == "convert" and "--include-revisar" in extra_opts:
         rec["scan_opts"]["include_revisar"] = True
@@ -2221,7 +2405,27 @@ def primary_bytes(state, stage):
     else:
         name = "plan.json"
     with open(os.path.join(pdir, name), "rb") as fh:
-        return fh.read()
+        data = fh.read()
+    if stage == "dedup":
+        # The confirm token also binds the social sub-step plan: a hand edit
+        # of social_plan.json after the dry-run invalidates the token (exit 6)
+        # instead of applying on changed data. Absent file = no social run.
+        try:
+            with open(social_plan_file(state), "rb") as fh:
+                data += b"\0SOCIAL-STAMP\0" + fh.read()
+        except OSError:
+            pass
+    return data
+
+
+def social_dryrun_due(state, extra_opts):
+    """True when this dry-run must include the social sub-step output."""
+    rec = state["stages"].get("dedup", {})
+    if rec.get("scan", {}).get("social", {}).get("status") != "ran":
+        return False
+    if "--no-social" in list(extra_opts):
+        return False
+    return os.path.isfile(social_plan_file(state))
 
 
 def check_fresh(state, stage):
@@ -2270,16 +2474,41 @@ def do_dryrun_sibling(state, stage, extra_opts):
         set_status(state, stage, "failed")
         save_state(state["_state_dir"], state)
         sys.exit(1)
+    partial = proc.returncode == 3
+    social = None
+    if stage == "dedup" and social_dryrun_due(state, extra_opts):
+        if not social_supported(state):
+            eprint("dedup dry-run: the social-stamp plan exists but media-dedup "
+                   "no longer ships social_apply.py (update media-dedup); refusing")
+            set_status(state, stage, "failed")
+            save_state(state["_state_dir"], state)
+            sys.exit(1)
+        social = run_sibling(state, stage, sibling_social_dryrun_argv(state))
+        if social.returncode not in (0, 3):
+            eprint("%s social-stamp dry-run failed:\n%s"
+                  % (stage, (social.stderr or "")[-2000:]))
+            set_status(state, stage, "failed")
+            save_state(state["_state_dir"], state)
+            sys.exit(1)
+        partial = partial or social.returncode == 3
     pdir = plan_dir(state, stage)
     with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
         fh.write(proc.stdout or "")
         if proc.returncode == 3:
             fh.write("\n[sibling partial refusal: exit 3]\n")
+        if social is not None:
+            fh.write("\n--- social-stamp sub-step (confirmed tiers only) ---\n")
+            fh.write(social.stdout or "")
+            if social.returncode == 3:
+                fh.write("\n[social-stamp partial refusal: exit 3]\n")
     with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
         dry_bytes = fh.read()
     token = sha256_bytes(primary_bytes(state, stage) + dry_bytes + stage.encode())[:8]
     rec["dry_run"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "token": token,
                       "output": os.path.join("plans", PLAN_SUBDIR[stage], "dryrun.txt")}
+    if stage == "dedup":
+        rec["dry_run"]["social"] = (
+            {"status": "ran"} if social is not None else {"status": "skipped"})
     set_status(state, stage, "dry-run")
     print("CONFIRM TOKEN: %s" % token)
 
@@ -2318,17 +2547,43 @@ def do_apply_sibling(state, stage):
         # rebuild deterministically: dry-run argv + --apply
         argv = sibling_dryrun_argv(state, stage, rec.get("dry_run_opts", [])) + ["--apply"]
     proc = run_sibling(state, stage, argv)
-    if proc.returncode == 3:
+    social_proc = None
+    if stage == "dedup" and proc.returncode in (0, 3):
+        social_due = rec.get("dry_run", {}).get("social", {}).get("status") == "ran"
+        if social_due:
+            if not social_supported(state):
+                eprint("dedup apply: the dry-run included social-stamp but media-dedup "
+                       "no longer ships social_apply.py (update media-dedup); refusing")
+                rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                "exit": 1}
+                set_status(state, stage, "failed")
+                save_state(state["_state_dir"], state)
+                sys.exit(1)
+            # Dedup first, social second: a social move only refuses its own
+            # file (others proceed), while a dedup move after a social one
+            # would void the whole dedup group (exit 3, P8-safe but coarser).
+            social_proc = run_sibling(
+                state, stage, sibling_social_apply_argv(state))
+            rec["social_apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                   "exit": social_proc.returncode}
+    rcs = [proc.returncode] + ([social_proc.returncode] if social_proc else [])
+    if any(rc not in (0, 3) for rc in rcs):
+        if social_proc is not None and social_proc.returncode not in (0, 3):
+            eprint("%s social-stamp apply failed:\n%s"
+                  % (stage, (social_proc.stderr or "")[-2000:]))
+            bad = social_proc.returncode
+        else:
+            eprint("%s apply failed:\n%s" % (stage, (proc.stderr or "")[-2000:]))
+            bad = proc.returncode
+        rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": bad}
+        set_status(state, stage, "failed")
+        save_state(state["_state_dir"], state)
+        sys.exit(1)
+    if any(rc == 3 for rc in rcs):
         rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 3}
         set_status(state, stage, "applied-with-refusals")
         print("%s applied with refusals (exit 3) - review them before continuing" % stage)
         return
-    if proc.returncode != 0:
-        eprint("%s apply failed:\n%s" % (stage, (proc.stderr or "")[-2000:]))
-        rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": proc.returncode}
-        set_status(state, stage, "failed")
-        save_state(state["_state_dir"], state)
-        sys.exit(1)
     rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 0,
                     "output_fingerprint": input_fingerprint(next_roots(state, stage))}
     set_status(state, stage, "applied")
@@ -2898,6 +3153,8 @@ def stage_counts_for_report(state, stage):
     counts = rec.get("scan", {}).get("counts")
     if isinstance(counts, dict):
         out["scan_counts"] = counts
+    if isinstance(rec.get("scan", {}).get("social"), dict):
+        out["social"] = rec["scan"]["social"]
     if isinstance(rec.get("apply", {}).get("counts"), dict):
         out["apply_counts"] = rec["apply"]["counts"]
     if rec.get("skip"):
@@ -2919,12 +3176,17 @@ def cmd_report(args):
     for stage, sub in (("dedup", "02-dedup"), ("organize", "03-organize"),
                        ("sensitive", "04-sensitive"), ("convert", "05-convert")):
         pdir = os.path.join(state_dir, "plans", sub)
-        for name in ("journal.jsonl", "mapping.csv", "plan.json"):
+        names = ("journal.jsonl", "mapping.csv", "plan.json")
+        if stage == "dedup":
+            names += ("social/social_plan.json", "social/social_review.csv",
+                      "social/journal.jsonl", "social/mapping.csv")
+        for name in names:
             cand = os.path.join(pdir, name)
             if os.path.isfile(cand):
                 rep["journals"].setdefault(stage, []).append(
                     os.path.join("plans", sub, name))
-    rep["undo"] = "undo --to STAGE reverses convert -> sensitive -> organize -> dedup"
+    rep["undo"] = ("undo --to STAGE reverses convert -> sensitive -> organize -> dedup "
+                   "(the dedup step also restores _social_stamp/ via social_undo.py)")
     n_first, first_rel = repair_exclude_list(state)
     if n_first:
         rep["repair_first"] = {
@@ -2932,6 +3194,7 @@ def cmd_report(args):
             "hint": "rescan dedup/organize/sensitive/convert with "
                     "--exclude-list %s to hold them out (repair-first, explicit)" % first_rel}
     rep["cleanup_by_hand"] = [cfg.get("work"), "WORK/<label>/_duplicados",
+                              "WORK/<label>/_social_stamp",
                               "media-convert-backup next to DEST"]
     rep["deleted"] = "nothing was deleted by media-consolidate"
     print(json.dumps(rep, indent=2, sort_keys=True))
@@ -2943,7 +3206,11 @@ UNDO_ORDER = ["convert", "sensitive", "organize", "dedup"]  # strictly reverse
 
 
 def undo_argv(state, stage, dry):
-    """Sibling undo argv for a stage (section 4.1 table)."""
+    """Sibling undo argv(s) for a stage (section 4.1 table).
+
+    Returns [(label, argv)]: the dedup stage chains the social-stamp undo
+    FIRST (reverse of the apply order dedup -> social), then the dedup undo.
+    """
     skill = STAGE_SKILL[stage]
     py = pick_python(state, skill)
     pdir = plan_dir(state, stage)
@@ -2956,7 +3223,44 @@ def undo_argv(state, stage, dry):
         argv = [py, "-I", undo, journal]
     if dry:
         argv.append("--dry-run")
+    argvs = [(stage, argv)]
+    if stage == "dedup":
+        social = social_undo_argv(state, dry)
+        if social is not None:
+            argvs = [("dedup (social-stamp)", social), (stage, argv)]
+    return argvs
+
+
+def social_undo_argv(state, dry):
+    """Argv for the social-stamp undo, or None when nothing social reverts."""
+    if not os.path.isfile(social_journal_file(state)):
+        return None
+    skill_dir = find_skill(STAGE_SKILL["dedup"],
+                           state["config"].get("skills_dirs", []))
+    if skill_dir is None:
+        return None
+    undo = os.path.join(skill_dir, "scripts", "social_undo.py")
+    if not os.path.isfile(undo):
+        return None
+    argv = [pick_python(state, STAGE_SKILL["dedup"]), "-I", undo,
+            social_journal_file(state)]
+    if dry:
+        argv.append("--dry-run")
     return argv
+
+
+def social_undo_required(state):
+    """True when a missing social journal must refuse the global undo.
+
+    The sub-step wrote its journal on every apply; a journal missing while
+    the applied plan still lists files means hand deletion (same rule as the
+    sibling journals). An empty plan (or none) binds as empty instead.
+    """
+    rec = state["stages"].get("dedup", {})
+    if rec.get("social_apply") is None:
+        return False
+    confirmed, likely = social_plan_counts(state)
+    return (confirmed + likely) > 0
 
 
 def undo_targets(state, to_stage):
@@ -2974,18 +3278,41 @@ def undo_journal_path(state, stage):
     plan dir, which holds the same file). The global undo never parses the
     journals - it only hashes them so a hand edit between dry-run and confirm
     invalidates the token (exit 6) instead of applying on changed data.
+    The dedup hash additionally binds the social-stamp sub-step journal
+    (plans/02-dedup/social/journal.jsonl); see undo_journal_shas.
     """
     return os.path.join(plan_dir(state, stage), "journal.jsonl")
 
 
 def undo_journal_shas(state, stages):
-    """{stage: sha256(journal)}; None when the journal is missing/unreadable."""
+    """{stage: sha256(journal)}; None when the journal is missing/unreadable.
+
+    For dedup the hash covers the sibling journal plus the social-stamp
+    sub-step journal (or an empty marker when the sub-step never applied,
+    mirroring the convert-empty rule). A social journal that vanishes after
+    a real social apply binds as missing (None) and refuses like any other
+    hand-deleted journal.
+    """
     out = {}
     for stage in stages:
         try:
-            out[stage] = sha256_file(undo_journal_path(state, stage))
+            with open(undo_journal_path(state, stage), "rb") as fh:
+                blob = fh.read()
         except OSError:
+            blob = None
+        if stage != "dedup" or blob is None:
+            out[stage] = sha256_bytes(blob) if blob is not None else None
+            continue
+        try:
+            with open(social_journal_file(state), "rb") as fh:
+                social_blob = fh.read()
+        except OSError:
+            social_blob = None
+        if social_blob is None and social_undo_required(state):
             out[stage] = None
+        else:
+            out[stage] = sha256_bytes(blob + b"\0SOCIAL-STAMP\0" +
+                                      (social_blob or b""))
     return out
 
 
@@ -3058,11 +3385,11 @@ def cmd_undo(args):
                     journal_shas[stage] = sha256_bytes(b"")
             outputs = []
             for stage in targets:
-                argv = undo_argv(state, stage, dry=True)
-                proc = run_sibling(state, stage, argv)
-                outputs.append(proc.stdout or "")
-                print("--- %s undo dry-run ---" % stage)
-                print(proc.stdout or "")
+                for label, argv in undo_argv(state, stage, dry=True):
+                    proc = run_sibling(state, stage, argv)
+                    outputs.append(proc.stdout or "")
+                    print("--- %s undo dry-run ---" % label)
+                    print(proc.stdout or "")
             token = undo_token(args.to, journal_shas, outputs, targets)
             state["pending_undo"] = {"to": args.to, "token": token,
                                      "targets": list(targets),
@@ -3104,19 +3431,19 @@ def cmd_undo(args):
                        % (stage, want, got, args.to))
                 sys.exit(EXIT_TOKEN)
         for stage in targets:
-            argv = undo_argv(state, stage, dry=False)
-            proc = run_sibling(state, stage, argv)
-            rec = state["stages"].setdefault(stage, {})
-            if proc.returncode != 0:
-                rec["undo"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                               "exit": proc.returncode}
-                set_status(state, stage, "failed")
-                save_state(state_dir, state)
-                # stop at the first refused stage (4.1): later stages are
-                # already undone; earlier ones stay untouched
-                eprint("undo stopped at %s (a unit was refused); earlier stages untouched"
-                       % stage)
-                sys.exit(EXIT_PARTIAL if proc.returncode == 1 else 1)
+            for label, argv in undo_argv(state, stage, dry=False):
+                proc = run_sibling(state, stage, argv)
+                rec = state["stages"].setdefault(stage, {})
+                if proc.returncode != 0:
+                    rec["undo"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                   "exit": proc.returncode}
+                    set_status(state, stage, "failed")
+                    save_state(state_dir, state)
+                    # stop at the first refused stage (4.1): later stages are
+                    # already undone; earlier ones stay untouched
+                    eprint("undo stopped at %s (a unit was refused); earlier stages untouched"
+                           % label)
+                    sys.exit(EXIT_PARTIAL if proc.returncode == 1 else 1)
             rec["undo"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 0}
             set_status(state, stage, "undone")
             # undoing N invalidates every later merely-scanned plan
@@ -3194,7 +3521,8 @@ def build_parser():
     p.add_argument("--reason")
 
     p = sub.add_parser("undo", description="Reverse applied stages strictly reverse "
-                         "(convert -> sensitive -> organize -> dedup) from the sibling "
+                         "(convert -> sensitive -> organize -> dedup, the dedup step "
+                         "including its social-stamp sub-step) from the sibling "
                          "journals. Bare `undo --to STAGE` dry-runs (dry-run default); "
                          "only `--confirm TOKEN` mutates. The token binds the journal "
                          "SHA-256s, so a journal changed since the dry-run is refused.")

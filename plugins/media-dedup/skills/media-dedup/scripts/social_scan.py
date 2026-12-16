@@ -4,6 +4,7 @@
 Usage:
   python3 -I social_scan.py ROOT [ROOT ...] --out PLAN_DIR [--min-age MIN]
       [--quarantine DIR] [--reference DIR ...] [--no-pixel] [--ocr auto|on|off]
+      [--exclude-list FILE]
 
 Layers (see scripts/social_stamp.py and references/social_stamps.json):
   1. downloader filename patterns + container metadata (ffprobe/exiftool, no
@@ -50,7 +51,7 @@ REVIEW_HEADER = ["path", "label", "group", "tier", "action", "reason", "evidence
 
 def parse_args(argv):
     a = {"roots": [], "out": None, "min_age": 10.0, "quarantine": None, "ref": [],
-         "no_pixel": False, "ocr": "auto"}
+         "no_pixel": False, "ocr": "auto", "exclude_list": None}
     i = 0
     while i < len(argv):
         x = argv[i]
@@ -74,6 +75,8 @@ def parse_args(argv):
             if argv[i + 1] not in ("auto", "on", "off"):
                 sys.exit("--ocr must be auto|on|off")
             a["ocr"] = argv[i + 1]; i += 2; continue
+        if x == "--exclude-list":
+            a["exclude_list"] = argv[i + 1]; i += 2; continue
         if x.startswith("--"):
             sys.exit("unknown option %s\n\n%s" % (x, __doc__))
         a["roots"].append(os.path.abspath(x)); i += 1
@@ -132,14 +135,15 @@ def tool_versions():
     return out
 
 
-def walk_videos(roots, quarantine, min_age_s, refs=()):
+def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=()):
     """Yield (path, skip_reason|None); placeholders are never read (P1).
 
     Mirrors the media-dedup walk guards: symlinked roots are not scanned,
     `*.photoslibrary` trees are pruned whole (export originals first),
     symlinked folders are recorded but never descended into, the custom
     --quarantine subtree is pruned, and reference folders are reported but
-    never listed (their files can never be quarantined).
+    never listed (their files can never be quarantined). Files on the
+    --exclude-list (repair-first) are held out with EXCLUDE_LIST_REASON.
     """
     qdirs = {os.path.normcase(os.path.abspath(quarantine))} if quarantine else set()
     refdirs = [os.path.abspath(r) for r in refs]
@@ -175,6 +179,9 @@ def walk_videos(roots, quarantine, min_age_s, refs=()):
                 if os.path.normcase(os.path.abspath(p)) in qdirs or \
                         any(ml.path_inside(os.path.abspath(p), q) for q in qdirs):
                     yield p, "inside --quarantine (scan output, not media)"
+                    continue
+                if ml.is_excluded(p, exclude):
+                    yield p, ml.EXCLUDE_LIST_REASON
                     continue
                 ext = os.path.splitext(f)[1].lower().lstrip(".")
                 if ext not in ml.VIDEO_EXT:
@@ -282,12 +289,24 @@ def main(argv=None):
     scanned = []
     skipped = []
     todo = []
-    for p, why in walk_videos(a["roots"], qroot, a["min_age"] * 60, a["ref"]):
+    exclude_set = set()
+    exclude_src = None
+    if a["exclude_list"]:
+        exclude_src = os.path.abspath(a["exclude_list"])
+        if not os.path.isfile(exclude_src):
+            sys.exit("--exclude-list not found: %s" % a["exclude_list"])
+        exclude_set = ml.load_exclude_list(exclude_src)
+    walked_all = []
+    for p, why in walk_videos(a["roots"], qroot, a["min_age"] * 60, a["ref"],
+                              exclude_set):
+        walked_all.append(p)
         if why:
             skipped.append((p, why))
         else:
             todo.append(p)
     scanned = todo
+    unmatched = ml.find_unmatched_excludes(exclude_src, walked_all) \
+        if exclude_src else []
 
     meta = {}
     if shutil.which("exiftool") and scanned:
@@ -364,7 +383,9 @@ def main(argv=None):
                    "roots": [os.path.abspath(r) for r in a["roots"]],
                    "quarantine": qroot,
                    "options": {"min_age": a["min_age"], "no_pixel": a["no_pixel"], "ocr": a["ocr"],
-                               "reference": [os.path.abspath(r) for r in a["ref"]]},
+                               "reference": [os.path.abspath(r) for r in a["ref"]],
+                               "exclude_list": exclude_src,
+                               "exclude_list_unmatched": unmatched},
                    "tool_versions": versions,
                    "files": files}, fh, indent=1, sort_keys=True)
     with open(os.path.join(out, "social_review.csv"), "w", newline="", encoding="utf-8") as fh:
@@ -378,6 +399,9 @@ def main(argv=None):
              "  confirmed    : %d  (pixel evidence + verified platform signal)" % counts["confirmed"],
              "  likely       : %d  (metadata/filename only, or unknown-origin mark)" % counts["likely"],
              "skipped        : %d" % len(skipped), ""]
+    if unmatched:
+        lines.append("exclude-list unmatched: %d (entries matching nothing, "
+                     "never silently ignored)" % len(unmatched))
     if a["no_pixel"]:
         lines.append("WARNING: --no-pixel: nothing can be `confirmed` (pixel stage skipped).")
     if versions.get("tesseract") == "missing":
