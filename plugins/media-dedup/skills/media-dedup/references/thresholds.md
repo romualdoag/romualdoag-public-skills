@@ -202,8 +202,9 @@ were same-template documents differing only in amounts/dates/IDs (the FPs this v
 rejects), and D20 measured 8 of 116 true duplicate pairs of that real sample staying
 "related" (6 re-saved text screenshots, 2 dark low-light pairs). Still open is the
 false-"related" (a safe miss) rate of the veto on real HEIC/sensor-noise re-encodes at
-scale; the audit lanes for a re-run (A01 #56, D12 #41) are both closed, so it is untracked
-(see the CALIB-RISKS-242 research note). `local detail` is printed in each same pair's evidence.
+scale; the audit lanes for a re-run (A01 #56, D12 #41) are both closed, so the
+re-run has no audit card — the measurement protocol and the owner decision
+proposal live in the CALIB-FOLLOWUP-299 research note (no threshold change). `local detail` is printed in each same pair's evidence.
 
 ## Safe-miss recovery (card D20, issue #96)
 
@@ -246,7 +247,7 @@ is k(k-1)/2 pairs (clique grouping), so the cost is (veto per pair) x k(k-1)/2 p
 documents always reach the veto. Issue #41 (D12 perf) is closed, so the remaining bounds
 that keep correctness (memoised native decode/envelopes per file and size, early exit once
 one block exceeds the limit, persistent pair-verdict cache; any cap must send the overflow
-to related, never to same) are untracked - see the CALIB-RISKS-242 research note; a
+to related, never to same) are owned by the CALIB-FOLLOWUP-299 research note; a
 follow-up card is the owner's call. Quadratic cost re-confirmed #242 (~1 s per passing
 600x900 pair, ~7 s per failing one on the test box).
 

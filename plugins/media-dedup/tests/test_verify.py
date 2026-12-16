@@ -247,6 +247,45 @@ class TextResaveRecovery(Tmp):
 
 
 @unittest.skipUnless(HAVE, "needs ffmpeg + ffprobe")
+class HeavyPhotoBoundary(Tmp):
+    """Card #299: the safe-miss side of the veto on high-detail photos stays
+    bounded — a moderate re-encode is same, a very-low-quality one is vetoed
+    related. Pins the CURRENT behaviour (references/thresholds.md, heavy_* LIMIT
+    rows); it is not a statement that the miss is desirable. Fails on a
+    retuned LOCAL_MAX in either direction (q31 admitted, or q16 rejected)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.master = os.path.join(cls.tmp, "mandel_master.png")
+        if not os.path.exists(cls.master):
+            ff("-f", "lavfi", "-i", "mandelbrot=size=1600x1200:start_scale=2.5",
+               "-frames:v", "1", cls.master)
+        cls.q16 = os.path.join(cls.tmp, "mandel_q16.jpg")
+        if not os.path.exists(cls.q16):
+            ff("-i", cls.master, "-q:v", "16", cls.q16)
+        cls.q31 = os.path.join(cls.tmp, "mandel_q31.jpg")
+        if not os.path.exists(cls.q31):
+            ff("-i", cls.master, "-q:v", "31", cls.q31)
+
+    def dims(self, p):
+        o = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height",
+                            "-of", "csv=p=0", p], capture_output=True, text=True).stdout
+        return tuple(map(int, o.split(",")[:2]))
+
+    def test_moderate_reencode_stays_same(self):
+        c = sl.compare_frames(self.master, self.q16, self.dims(self.master), self.dims(self.q16))
+        self.assertTrue(c["same"], c)
+        self.assertLessEqual(c["local"], sl.LOCAL_MAX, c)
+
+    def test_very_low_quality_reencode_stays_related_by_veto(self):
+        c = sl.compare_frames(self.master, self.q31, self.dims(self.master), self.dims(self.q31))
+        self.assertFalse(c["same"], c)
+        self.assertTrue(bool(c.get("local_veto")), c)
+        self.assertGreater(c["local"], sl.LOCAL_MAX, c)
+
+
+@unittest.skipUnless(HAVE, "needs ffmpeg + ffprobe")
 class DarkPhotoRecovery(Tmp):
     """Card D20: a dark low-light photo re-encoded 4K -> 720p fails the plain tile
     mean (sensor noise the area average does not cancel) but is same again with
