@@ -1285,10 +1285,11 @@ def _social_stub_skill(base, tag):
 def test_dedup_social_subflow(base):
     """SOCIAL-STAMP #290: the dedup stage runs the social sub-step.
 
+    Issue #327: the dedup dry-run also prints the social-stamp file list on
+    stdout (not only in dryrun.txt), so the agent can show what would move.
     Fail-before: on the pre-#290 code the dedup stage never invokes the
-    social scripts, so no social_plan.json, no _social_stamp/ quarantine and
-    no social undo chaining exist (every check below fails there for that
-    behavioural reason, not for a missing name).
+    social scripts, and on the pre-#327 code the dry-run stdout carries only
+    the CONFIRM TOKEN line (the list stays hidden in dryrun.txt).
     """
     src = os.path.join(base, "t-soc", "src")
     os.makedirs(src, exist_ok=True)
@@ -1300,7 +1301,27 @@ def test_dedup_social_subflow(base):
                        skips=("repair", "sensitive", "convert"),
                        extra=("--skills-dir", stub), min_age="0")
     stage_flow(state, "intake")
-    stage_flow(state, "dedup")
+    p = con("scan", "--state", state, "dedup")
+    check(p.returncode == 0, "scan dedup rc=%d: %s" % (p.returncode, p.stderr[-500:]))
+    if p.returncode != 0:
+        raise _Abort("scan dedup failed")
+    p = con("dry-run", "--state", state, "dedup")
+    check(p.returncode == 0, "dry-run dedup rc=%d: %s" % (p.returncode, p.stderr[-500:]))
+    if p.returncode != 0:
+        raise _Abort("dry-run dedup failed")
+    dry_out = p.stdout or ""
+    tok = token_of(p)
+    check(bool(tok), "dry-run dedup printed a CONFIRM TOKEN")
+    check("[dry-run] quarantine" in dry_out,
+          "dedup dry-run stdout prints the social-stamp file list")
+    check("social-stamp sub-step" in dry_out,
+          "dedup dry-run stdout labels the social-stamp list")
+    check("clip.mp4" in dry_out,
+          "dedup dry-run stdout names the file that would move")
+    p = con("apply", "--state", state, "dedup", "--confirm", tok or "missing")
+    check(p.returncode == 0, "apply dedup rc=%d: %s" % (p.returncode, p.stderr[-500:]))
+    if p.returncode != 0:
+        raise _Abort("apply dedup failed")
     with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
         st = json.load(fh)
     social = st["stages"]["dedup"]["scan"].get("social") or {}
@@ -1322,6 +1343,7 @@ def test_dedup_social_subflow(base):
     with open(os.path.join(pdir, "dryrun.txt"), encoding="utf-8") as fh:
         dry = fh.read()
     check("social-stamp sub-step" in dry, "dry-run text shows the social sub-step")
+    check("[dry-run] quarantine" in dry, "dry-run file keeps the social file list")
     # global undo chains social_undo.py and the token binds both journals
     p = con("undo", "--state", state, "--to", "dedup", "--dry-run")
     check(p.returncode == 0, "undo dry-run ok (rc=%d)" % p.returncode)

@@ -37,7 +37,9 @@ apply --confirm TOKEN -> ... -> report
   verificação SHA-256 e as fontes nunca mais são tocadas.
 - **Cada etapa precisa de um sim explícito seu.** O `dry-run` imprime um
   TOKEN; sem ele (ou com um TOKEN velho, de outro plano ou de outra etapa)
-  nada é aplicado.
+  nada é aplicado. No dedup, o `dry-run` também imprime a lista de vídeos
+  `confirmed` do selo social que iriam para `_social_stamp/`: mostre essa
+  lista antes de pedir o sim (um sim antes de ver a lista não vale).
 - **Datas e duplicatas são decididas pelas skills irmãs**, nunca por esta:
   ela só chama os scripts delas e confere os planos (versão e esquema).
 - **Datas duvidosas vão para `_revisar/`** com o nome original, e a conversão

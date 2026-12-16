@@ -57,12 +57,14 @@ machinery is reused as-is). Position: inside dedup, before organize (stamped
 re-downloads leave before organize names anything). `scan dedup` also runs
 `social_scan.py` (sibling skill media-dedup) into `plans/02-dedup/social/` (same roots/refs/min-age, plus
 `--exclude-list`/`--no-pixel`/`--ocr` passthrough); `dry-run` appends the
-social dry-run (confirmed tiers only) to `dryrun.txt`, so the same confirm
-token binds both plans; the stage question asks the user to review
-`social_review.csv`, and `apply` runs the dedup apply first, then the social
-one with `--allow-unreviewed` (the dry-run review + the explicit yes to the
-token IS the #289 review; `likely` rows never move - without `--only` the
-sibling selects confirmed rows only; dedup runs first because a social move
+social dry-run (confirmed tiers only) to `dryrun.txt` AND prints its list on
+stdout, so the same confirm token binds both plans and the agent can show the
+user which files would move before asking for the explicit yes (a blind yes is
+not consent); the stage question also points to `social_review.csv`, and
+`apply` runs the dedup apply first, then the social one with
+`--allow-unreviewed` (the shown dry-run list + the explicit yes to the token
+IS the review; `likely` rows never move - without `--only` the sibling
+selects confirmed rows only; dedup runs first because a social move
 only refuses its own file, while a dedup move after a social one would void
 the whole group). `--no-social` opts the stage
 out; a media-dedup without the social scripts degrades to `unsupported`

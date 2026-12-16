@@ -88,8 +88,9 @@
       "position": ["center"],
       "moves": false,
       "end_card": {"seconds": 2.0, "texts": ["CapCut"], "layout": "template outro, centered logo on black background"},
-      "note": "outro only; no stamp during the video",
-      "status": "verified-official (capcut.com/help)"
+      "class": "editor_watermark",
+      "note": "editing-app outro/template watermark, NOT a social network: may be the user's own video edited in CapCut. Never 'confirmed' for quarantine; at most 'likely' + warning",
+      "status": "unverified"
     },
     {
       "platform": "kinemaster|inshot|vn|vivavideo|youcut",

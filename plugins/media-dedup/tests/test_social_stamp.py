@@ -13,11 +13,12 @@ Covers, end to end on fixtures:
   editor-style persistent mark, neutral file -> likely, never confirmed
   camera-tagged neutral file                 -> not listed at all
 plus scan -> review.csv -> labels.csv -> apply -> quarantine -> undo, stale
-plan refusal, and idempotent re-apply.
+plan refusal (video and sidecar manifest), and idempotent re-apply.
 
 Usage: python3 -I plugins/media-dedup/tests/test_social_stamp.py
 """
 import csv
+import hashlib
 import json
 import os
 import shutil
@@ -50,6 +51,14 @@ import social_stamp as stamp  # noqa: E402
 
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
+
+
+def sidecar_meta(path):
+    st = os.stat(path)
+    with open(path, "rb") as fh:
+        digest = hashlib.sha256(fh.read()).hexdigest()
+    return {"path": os.path.abspath(path), "size": st.st_size,
+            "mtime_ns": st.st_mtime_ns, "sha256": digest}
 
 
 def ff(*args):
@@ -120,6 +129,9 @@ class CatalogTest(unittest.TestCase):
         for s in cat["stamps"]:
             self.assertNotIn("logo_png", s)
             self.assertNotIn("template_png", s)
+        capcut = next(s for s in cat["stamps"] if s["platform"] == "capcut")
+        self.assertEqual(capcut.get("class"), "editor_watermark")
+        self.assertNotIn("capcut", stamp.verified_platforms(cat))
 
 
 class SignalsTest(unittest.TestCase):
@@ -265,6 +277,14 @@ class VerifiedPlatformTest(unittest.TestCase):
             pixel_hits=[0.5, 2.5], corners=["top-left", "bottom-right"])
         self.assertEqual(tier, "likely")
 
+    def test_capcut_editor_end_card_never_confirms(self):
+        # Issue #327: CapCut is an editor watermark, not a network platform;
+        # its template outro must never confirm a video the user edited.
+        tier, plat, why, ev = self.decide(
+            filename=[("capcut", "(?i)capcut")], end_card=True,
+            pixel_hits=[], corners=[])
+        self.assertEqual(tier, "likely")
+
 
 class TriggerTextTest(unittest.TestCase):
     def test_description_fires_on_stamp_requests(self):
@@ -386,7 +406,7 @@ class ApplyPlaceholderTest(unittest.TestCase):
                 "path": src, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
                 "sha256": _hl.sha256(b"3" * 65536).hexdigest(),
                 "tier": "confirmed", "platform": "tiktok", "action": "quarantine",
-                "reason": "r", "evidence": "e", "sidecars": [xmp]}]}
+                "reason": "r", "evidence": "e", "sidecars": [sidecar_meta(xmp)]}]}
             plan_path = os.path.join(tmp, "social_plan.json")
             with open(plan_path, "w", encoding="utf-8") as fh:
                 json.dump(plan, fh)
@@ -567,7 +587,7 @@ class ApplyGuardsTest(unittest.TestCase):
                 "path": src, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
                 "sha256": _hl.sha256(b"0" * 65536).hexdigest(),
                 "tier": "confirmed", "platform": "tiktok", "action": "quarantine",
-                "reason": "r", "evidence": "e", "sidecars": [xmp]}]}
+                "reason": "r", "evidence": "e", "sidecars": [sidecar_meta(xmp)]}]}
             plan_path = os.path.join(tmp, "social_plan.json")
             with open(plan_path, "w", encoding="utf-8") as fh:
                 json.dump(plan, fh)
@@ -654,7 +674,7 @@ class EndToEndTest(unittest.TestCase):
         # moving stamp, neutral filename, no verified platform: movement alone
         # never confirms (#289: burned captions move too)
         self.assertEqual(self.rows["clip_moving.mp4"]["tier"], "likely")
-        self.assertEqual(self.rows["capcut_template_export.mp4"]["tier"], "confirmed")
+        self.assertEqual(self.rows["capcut_template_export.mp4"]["tier"], "likely")
         self.assertEqual(self.rows["ssstik_clean.mp4"]["tier"], "likely")
         self.assertEqual(self.rows["my_edit_final.mp4"]["tier"], "likely")
         self.assertNotIn("MVI_1234.mp4", self.rows)
@@ -724,6 +744,92 @@ class EndToEndTest(unittest.TestCase):
                  plan, "--only", labels, "--quarantine", q, "--apply"])
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("stale", (r.stdout + r.stderr).lower())
+
+
+@unittest.skipUnless(have_tools(), "ffmpeg/ffprobe missing")
+class SidecarStaleTest(unittest.TestCase):
+    """Issue #327: sidecars carry size/mtime/SHA in the plan and a sidecar
+    changed after the scan refuses the whole unit (never compared with its
+    own current state)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="social-sidecar-")
+        old_home, old_xdg = os.environ.get("HOME"), os.environ.get("XDG_CACHE_HOME")
+        os.environ["HOME"] = cls.tmp
+        os.environ["XDG_CACHE_HOME"] = os.path.join(cls.tmp, "cache")
+        cls.lib = os.path.join(cls.tmp, "lib")
+        os.makedirs(cls.lib)
+        base = os.path.join(cls.tmp, "base.mp4")
+        plasma_base(base, size="320x240", dur=3)
+        ov = os.path.join(cls.tmp, "ov.ppm")
+        blank_ppm(ov, 100, 24, box=(0, 0, 100, 24))
+        cls.src = os.path.join(cls.lib, "snaptik_sidecar.mp4")
+        burn(cls.src, base, [(ov, 10, 10, 0, 3)])
+        cls.side = os.path.join(cls.lib, "snaptik_sidecar.xmp")
+        with open(cls.side, "wb") as fh:
+            fh.write(b"<xmp>aaaa</xmp>")
+        cls.out = os.path.join(cls.tmp, "plan")
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_scan.py"),
+                 cls.lib, "--out", cls.out, "--min-age", "0"], env=test_env())
+        assert r.returncode == 0, "social_scan failed:\n%s\n%s" % (
+            r.stdout, r.stderr[-3000:])
+        # restore env for other test classes in the process
+        if old_home is None:
+            os.environ.pop("HOME", None)
+        else:
+            os.environ["HOME"] = old_home
+        if old_xdg is None:
+            os.environ.pop("XDG_CACHE_HOME", None)
+        else:
+            os.environ["XDG_CACHE_HOME"] = old_xdg
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def load_plan(self):
+        with open(os.path.join(self.out, "social_plan.json"), encoding="utf-8") as fh:
+            return json.load(fh)
+
+    def test_sidecar_manifest_in_plan(self):
+        plan = self.load_plan()
+        entry = next(f for f in plan["files"]
+                     if os.path.abspath(f["path"]) == os.path.abspath(self.src))
+        self.assertIsInstance(entry["sidecars"], list)
+        self.assertEqual(len(entry["sidecars"]), 1)
+        sc = entry["sidecars"][0]
+        self.assertIsInstance(sc, dict)
+        self.assertEqual(os.path.abspath(sc["path"]), os.path.abspath(self.side))
+        actual = sidecar_meta(self.side)
+        for key in ("size", "mtime_ns", "sha256"):
+            self.assertEqual(sc[key], actual[key])
+
+    def test_changed_sidecar_refused_whole(self):
+        plan_path = os.path.join(self.out, "social_plan.json")
+        st = os.stat(self.side)
+        original = open(self.side, "rb").read()
+        changed = b"<xmp>bbbb</xmp>"
+        self.assertEqual(len(changed), len(original))
+        q = os.path.join(self.tmp, "q-sidecar")
+        try:
+            with open(self.side, "wb") as fh:
+                fh.write(changed)
+            os.utime(self.side, ns=(st.st_atime_ns, st.st_mtime_ns))
+            r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_apply.py"),
+                     plan_path, "--quarantine", q,
+                     "--journal", os.path.join(self.tmp, "j-sidecar.jsonl"),
+                     "--apply", "--allow-unreviewed"], env=test_env())
+            out = (r.stdout + r.stderr).lower()
+            self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+            self.assertIn("content changed since the scan", out)
+            self.assertTrue(os.path.isfile(self.src))
+            self.assertTrue(os.path.isfile(self.side))
+            self.assertFalse(os.path.exists(os.path.join(q, "snaptik_sidecar.mp4")))
+        finally:
+            with open(self.side, "wb") as fh:
+                fh.write(original)
+            os.utime(self.side, ns=(st.st_atime_ns, st.st_mtime_ns))
 
 
 @unittest.skipUnless(have_tools(), "ffmpeg/ffprobe missing")

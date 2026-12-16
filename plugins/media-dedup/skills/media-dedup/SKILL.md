@@ -124,8 +124,8 @@ geometric stamp descriptions only, never logo images):
 python3 -I scripts/social_scan.py ROOT [ROOT ...] --out SOCIAL_PLAN [--min-age N] \
     [--quarantine DIR] [--reference DIR ...] [--no-pixel] [--ocr auto|on|off]
 ```
-The scan is read-only and writes `social_plan.json` (per-file size/mtime/SHA-256
-manifest, so apply refuses stale plans), `social_review.csv`
+The scan is read-only and writes `social_plan.json` (per-file and per-sidecar
+size/mtime/SHA-256 manifest, so apply refuses stale plans), `social_review.csv`
 (`path,label,group,tier,action,reason,evidence` - the media-dedup review_ui
 profile reads it directly) and `summary.txt` (counts only, no file names).
 Tiers: `confirmed` (pixel evidence plus an audited catalog platform: a stamp
@@ -148,15 +148,20 @@ python3 -I scripts/social_undo.py SOCIAL_PLAN/journal.jsonl [--dry-run]
 ```
 Without `--only`, a dry run lists the `confirmed` rows but `--apply` refuses
 them unreviewed; with a labels.csv every approve-row moves (the user
-decided), or pass `--allow-unreviewed` to quarantine every confirmed row
-sight unseen. Files go to `<root>/_social_stamp/`
+decided). `--allow-unreviewed` quarantines confirmed rows without labels:
+use it ONLY after showing the user the complete dry-run list (every
+`confirmed` path, not just a count) and getting an explicit yes to that
+list; never pass it sight unseen or on a vague answer. Files go to
+`<root>/_social_stamp/`
 (or `--quarantine DIR`) with their sidecars, SHA-256 verified, journaled,
 never overwriting; stale files are refused whole and re-running is idempotent.
 Sibling scans (dedup, organize, sensitive, convert) skip `_social_stamp/`.
 media-consolidate runs this section as a sub-step of its dedup stage (scan,
-then dry-run, then apply with the same confirm token; `undo --to dedup` chains
-`social_undo.py`): the standalone commands above stay the reference for
-reviewing `likely` rows, which the pipeline never moves on its own.
+then dry-run, then apply with the same confirm token; the pipeline dry-run
+prints the confirmed social-stamp list, which must be shown before the
+confirm-token yes; `undo --to dedup` chains `social_undo.py`): the standalone
+commands above stay the reference for reviewing `likely` rows, which the
+pipeline never moves on its own.
 
 ### 3. Review report.html with the user
 Open `PLAN_DIR/report.html` (or show `summary.txt` + `report.csv`). Explain the three levels:
