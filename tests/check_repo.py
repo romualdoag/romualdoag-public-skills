@@ -49,6 +49,10 @@ Checks:
      skill's scripts can produce (sys.exit/os._exit/SystemExit/main returns;
      message exits count as 1; test-only crash seams excluded), and the
      section must name the machine-readable file to read next
+  16. evals workflow (#295): evals.yml is dispatchable (no top-level `matrix`
+     context, every `uses:` pinned to a 40-char commit SHA, model credential
+     from `secrets`, dispatch-only) and a full on-demand run stays within the
+     US$30 ceiling; actionlint runs on the file when installed
 Python 3.9+ standard library only.
 """
 import ast
@@ -887,6 +891,82 @@ def check_skill_selfcontained():
                             fail("%s: %r does not exist inside the skill folder" % (label, tok))
 
 
+def check_evals_workflow():
+    """Evals workflow validity (#295): evals.yml must be dispatchable and within budget.
+
+    Fails when the top-level (non-job) config references the `matrix`
+    context (GitHub rejects the file: "workflow file issue"), when any
+    `uses:` pin is not a 40-char commit SHA, when no model credential
+    (`secrets.*`) reaches the eval job, when the workflow could run on
+    push/PR, or when a full on-demand run (plugins x OS x 2 invocations x
+    max_cost_usd default) exceeds the US$30 ceiling of
+    plan/SKILL-EVALS-SPEC.md section 7. Runs `actionlint` on the file when
+    the binary is on PATH (the repo-check CI job installs it).
+    """
+    import shutil
+    import subprocess
+    where = os.path.join(".github", "workflows", "evals.yml")
+    path = os.path.join(ROOT, ".github", "workflows", "evals.yml")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        fail("missing %s" % where)
+        return
+    jobs_at = text.find("\njobs:")
+    if jobs_at == -1:
+        fail("%s: no jobs: block" % where)
+        return
+    top, jobs = text[:jobs_at], text[jobs_at:]
+    if "matrix." in top:
+        fail("%s: top-level config references the matrix context "
+             "(only jobs may use it; GitHub rejects the file)" % where)
+    for m in re.finditer(r"uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)@([^\s#]+)", text):
+        if not re.fullmatch(r"[0-9a-f]{40}", m.group(2)):
+            fail("%s: uses %s@%s is not a 40-char commit SHA "
+                 "(pin every action to its commit)" % (where, m.group(1), m.group(2)))
+    if "secrets." not in jobs or "ANTHROPIC_API_KEY" not in jobs:
+        fail("%s: eval job wires no model credential "
+             "(pass ANTHROPIC_API_KEY from secrets)" % where)
+    if re.search(r"(?m)^\s*push\s*:", top) or re.search(r"(?m)^\s*pull_request\s*:", top):
+        fail("%s: model runs must stay workflow_dispatch-only "
+             "(never on push/PR)" % where)
+    cap = None
+    i = text.find("max_cost_usd:")
+    if i != -1:
+        mcap = re.search(r"default:\s*[\"']([0-9]+(?:\.[0-9]+)?)[\"']", text[i:i + 600])
+        if mcap:
+            cap = float(mcap.group(1))
+    if cap is None:
+        fail("%s: max_cost_usd input needs a numeric default" % where)
+        return
+    eval_at = jobs.find("\n  eval:")
+    eval_text = jobs[eval_at:] if eval_at != -1 else jobs
+    plugins = re.search(r"plugin:\s*\[([^\]]*)\]", eval_text)
+    oss = re.search(r"(?<![A-Za-z_.])os:\s*\[([^\]]*)\]", eval_text)
+    n_plugins = len([p for p in plugins.group(1).split(",") if p.strip()]) if plugins else 0
+    n_os = len([o for o in oss.group(1).split(",") if o.strip()]) if oss else 1
+    if n_plugins == 0:
+        fail("%s: eval job has no plugin matrix" % where)
+        return
+    total = n_plugins * n_os * 2 * cap
+    if total > 30:
+        fail("%s: full on-demand run costs ~US$%.0f "
+             "(%d plugins x %d OS x 2 runs x $%g), over the US$30 ceiling"
+             % (where, total, n_plugins, n_os, cap))
+    actionlint = shutil.which("actionlint")
+    if actionlint:
+        try:
+            proc = subprocess.run([actionlint, "-no-color", path],
+                                  capture_output=True, text=True, timeout=180)
+        except (OSError, subprocess.SubprocessError) as exc:
+            fail("%s: actionlint run failed: %s" % (where, exc))
+            return
+        out = (proc.stdout or "") + (proc.stderr or "")
+        if proc.returncode != 0 or out.strip():
+            fail("%s: actionlint: %s" % (where, out.strip() or ("exit %d" % proc.returncode)))
+
+
 def main():
     check_shared_copies()
     check_doctor()
@@ -906,6 +986,7 @@ def main():
     check_catalogs()
     check_skill_selfcontained()
     check_closed_card_api_surface()
+    check_evals_workflow()
     if failures:
         for f in failures:
             print("FAIL: " + f)
