@@ -26,7 +26,7 @@ the stderr progress line while a single huge file stalls the per-item ticks
 
 ## 1 repair (diagnose only, P-U2: whole-video decode)
 
-`diagnose.py` takes ONE file and has no plan/journal/undo, so the
+`diagnose.py` (sibling skill media-repair) takes ONE file and has no plan/journal/undo, so the
 orchestrator loops over every media file in the work roots and stores one
 line per file in `plans/01-repair/diagnose.jsonl` (path, size, mtime, ctime,
 mode, tool versions, verdict, explanation) with `--json --full` (the whole video, not just 10 minutes).
@@ -43,7 +43,7 @@ with the absolute `repair-list.csv` path (sibling scans inherit the caller's cwd
 
 ## 2 dedup (+social-stamp sub-step, #290)
 
-`scan.py WORK/<label>... --out plans/02-dedup [--reference R...] --min-age M`
+`scan.py WORK/<label>... --out plans/02-dedup [--reference R...] --min-age M` (sibling skill media-dedup)
 (float minutes). Outputs `plan.json` (schema 2 + manifest), `report.html`,
 `report.csv`, `summary.txt`. Apply adds `--apply` (same `--reference` list);
 losers with sidecars + Live partner go to `WORK/<label>/_duplicados/<rel>`.
@@ -55,7 +55,7 @@ Decision (#290, tier L): the social-stamp flow is a sub-step of this stage,
 not its own skill or stage (no plan-dir renumbering; sibling quarantine/undo
 machinery is reused as-is). Position: inside dedup, before organize (stamped
 re-downloads leave before organize names anything). `scan dedup` also runs
-`social_scan.py` into `plans/02-dedup/social/` (same roots/refs/min-age, plus
+`social_scan.py` (sibling skill media-dedup) into `plans/02-dedup/social/` (same roots/refs/min-age, plus
 `--exclude-list`/`--no-pixel`/`--ocr` passthrough); `dry-run` appends the
 social dry-run (confirmed tiers only) to `dryrun.txt`, so the same confirm
 token binds both plans; the stage question asks the user to review
@@ -66,13 +66,14 @@ sibling selects confirmed rows only; dedup runs first because a social move
 only refuses its own file, while a dedup move after a social one would void
 the whole group). `--no-social` opts the stage
 out; a media-dedup without the social scripts degrades to `unsupported`
-(stage still green). `undo --to` chains `social_undo.py` (social journal
+(stage still green). `undo --to` chains `social_undo.py` (sibling skill media-dedup; social journal
 first, reverse of apply) and binds both journals in the token.
 
 ## 3 organize
 
 `scan.py WORK/<label>... --dest DEST --out plans/03-organize --tz TZ
---min-age M` (integer minutes). `recover_dates.py` for the review list;
+--min-age M` (integer minutes; both sibling skill media-organize). `recover_dates.py` (sibling skill media-organize)
+for the review list;
 user-approved dates -> `overrides.csv` -> re-scan. Apply uses `--mode move`
 (the work area is our own verified copy, or the user's confirmed disposable
 copy). Existing `.nsfw` markers are kept (O03); `_sensivel/` in a source is
@@ -81,8 +82,8 @@ command only prints, `+ --apply` executes with a token.
 
 ## 4 sensitive (P-U3: in the default flow, asks before installs)
 
-`fetch_models.py` (consent + AGPL disclosure, its own question), then
-`scan.py DEST --out plans/04-sensitive --tz TZ --min-age M` (float minutes).
+`fetch_models.py` (sibling skill media-sensitive; consent + AGPL disclosure, its own question), then
+`scan.py DEST --out plans/04-sensitive --tz TZ --min-age M` (sibling skill media-sensitive; float minutes).
 Scan skips `_revisar`, `_duplicados`, `_sensivel` and never analyses Live
 Photo units or HEIC/HEIF (S09) - shown as excluded counts, never offered.
 Tests use `--mock` (test-only passthrough, no models). Apply with
@@ -92,7 +93,7 @@ stage decision. Never `--purge-quarantine` (denylisted).
 
 ## 5 convert (P-U4: skips `_revisar/` until dates are resolved)
 
-`scan.py <roots> --out plans/05-convert --min-age 10m [--reference R...]`
+`scan.py <roots> --out plans/05-convert --min-age 10m [--reference R...]` (sibling skill media-convert)
 where `<roots>` is the explicit list of `DEST/YYYY/` folders (plus
 `DEST/_revisar/` only with `--include-revisar` at scan time). `_sensivel/`,
 `_duplicados`, `media-convert-backup` are skipped by the sibling itself (G2).
@@ -121,7 +122,7 @@ dedup schema 2 + manifest/groups (plus the social sub-step plan version 1 +
 files when it ran); organize schema 1 + tool media-organize;
 sensitive schema 1 + tool media-sensitive; convert version 1 + tool_versions.
 Capabilities are probed from script text / file presence (`--min-age`,
-`--include-sensitive`, `.nsfw`, S09 `exclusion.py`, N4b rule), never guessed.
+`--include-sensitive`, `.nsfw`, S09 `exclusion.py` (sibling skill media-sensitive), N4b rule), never guessed.
 `scan`, `dry-run`, `rescan`, `apply` and `undo` accept `--quiet`: stderr
 progress is silenced (children inherit `MEDIA_QUIET`) while tokens and
 dry-run text are unaffected.

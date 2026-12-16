@@ -45,7 +45,7 @@ Stage contracts, fingerprints, undo order and the test plan live in the skill:
    first 8 hex of SHA-256(plan bytes + dry-run bytes + stage name).
 4. **Never invent data.** Uncertain files go to a review list for the user.
 5. **Undo is strictly reverse**: convert -> sensitive -> organize -> dedup
-   (the dedup step also restores `_social_stamp/` via `social_undo.py`),
+   (the dedup step also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)),
    and it stops at the first refused stage.
 6. **Refuse `*.photoslibrary`** anywhere (source, reference, work, dest) with
    the export instructions; refuse stale plans, changed inputs (exit 5) and
@@ -100,8 +100,8 @@ sample of groups in `report.html`; keepers OK? any folder as reference?
 social-stamp (dedup sub-step) - review `social_review.csv`: N `confirmed`
 stamps shown in the dry-run move to `_social_stamp/` on your yes, M `likely`
 only ever listed (never moved by the pipeline; `--no-social` opts out)?
-organize - review list -> `recover_dates.py` -> approve dates (overrides) ->
-re-scan -> apply? sensitive - model download consent (AGPL disclosed),
+organize - review list -> `recover_dates.py` (sibling skill media-organize) ->
+approve dates (overrides) -> re-scan -> apply? sensitive - model download consent (AGPL disclosed),
 disposition (rename pre-selected), tiers. convert - accept the recorded
 defaults (replace, AAC, keep interlaced, warn on low quality)?
 
