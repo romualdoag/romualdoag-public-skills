@@ -28,7 +28,12 @@ Checks:
      references/*.md (markdown link targets, `backtick` paths, plain
      plan|plugins|tests|tools|shared|skills|fixtures paths) resolves to a
      file inside the skill folder (installed skills only copy skills/<name>/)
-  13. SKILL.md copyable commands (#246): `python3 -I scripts/` (never bare
+  13. closed-card API surface (#286): pinned public symbols of shipped cards
+     (S-GPUMEM #223: InferenceGate, parse_gpu_mem_limit,
+     cuda_provider_options, build_session_providers, --gpu-concurrency,
+     --gpu-mem-limit, gpumem_tests) still import/run (fail-before: pre-restore
+     code fails every pin)
+  14. SKILL.md copyable commands (#246): `python3 -I scripts/` (never bare
      `python3 scripts/`), `scripts/` relative to the skill folder (never
      `skills/<skill>/scripts/`), `py -I` only with `\\` separators, and the
      cwd/interpreter convention documented
@@ -305,6 +310,67 @@ def check_install_docs():
                 fail("plugins/%s/README.md lacks install line: %s" % (name, line))
 
 
+def check_closed_card_api_surface():
+    """Pinned public API of closed cards (GPUMEM-RESTORE #286): a reconcile
+    merge must never silently drop a shipped card's symbols again (#253
+    reverted S-GPUMEM #223/#224: InferenceGate, build_session_providers,
+    parse_gpu_mem_limit, cuda_provider_options, _guarded_run,
+    --gpu-concurrency, --gpu-mem-limit, gpumem_tests). Fails on the
+    pre-restore code by behaviour (imports fail / flags exit 2), not by
+    grepping for names."""
+    repo = ROOT
+    sens = os.path.join(PLUGINS, "media-sensitive", "skills",
+                        "media-sensitive", "scripts")
+    pins = {
+        # card 223: classify.py entry points exercised by gpumem_tests
+        "classify:InferenceGate": os.path.join(sens, "classify.py"),
+        "classify:parse_gpu_mem_limit": os.path.join(sens, "classify.py"),
+        "classify:cuda_provider_options": os.path.join(sens, "classify.py"),
+        "classify:build_session_providers": os.path.join(sens, "classify.py"),
+        # card 223: scan.py CLI flags (argparse exits 2 when missing)
+        "scan:--gpu-concurrency": os.path.join(sens, "scan.py"),
+        "scan:--gpu-mem-limit": os.path.join(sens, "scan.py"),
+        # card 223: plugin suite covers the card
+        "suite:gpumem_tests": os.path.join(PLUGINS, "media-sensitive",
+                                           "tests", "run_tests.py"),
+    }
+    sys.path.insert(0, sens)
+    try:
+        import classify as cl  # noqa: N811
+    except Exception as exc:
+        for name in pins:
+            if name.startswith("classify:"):
+                fail("closed-card API %s missing: cannot import classify (%s)" % (name, exc))
+        cl = None
+    if cl is not None:
+        for sym in ("InferenceGate", "parse_gpu_mem_limit",
+                    "cuda_provider_options", "build_session_providers"):
+            if not callable(getattr(cl, sym, None)):
+                fail("closed-card API classify:%s missing (card #223 reverted?)" % sym)
+        try:
+            cl.parse_gpu_mem_limit("bogus")
+            fail("closed-card API classify:parse_gpu_mem_limit accepts 'bogus' (must raise ValueError)")
+        except ValueError:
+            pass
+        except Exception as exc:
+            fail("closed-card API classify:parse_gpu_mem_limit raised %r, not ValueError" % exc)
+    import subprocess
+    for flag in ("--gpu-concurrency", "--gpu-mem-limit"):
+        r = subprocess.run([sys.executable, "-I", os.path.join(sens, "scan.py"),
+                            "--help"], capture_output=True, text=True, timeout=120)
+        if flag not in (r.stdout or ""):
+            fail("closed-card API scan:%s missing from scan.py --help (card #223 reverted?)" % flag)
+    run_tests = os.path.join(PLUGINS, "media-sensitive", "tests", "run_tests.py")
+    try:
+        with open(run_tests, encoding="utf-8") as fh:
+            suite = fh.read()
+    except OSError as exc:
+        fail("cannot read run_tests.py: %s" % exc)
+        suite = ""
+    if "def gpumem_tests" not in suite:
+        fail("closed-card API suite:gpumem_tests missing from run_tests.py (card #223 reverted?)")
+
+
 def check_medialib_real():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import test_medialib_real
@@ -540,6 +606,7 @@ def main():
     check_skill_context()
     check_catalogs()
     check_skill_selfcontained()
+    check_closed_card_api_surface()
     if failures:
         for f in failures:
             print("FAIL: " + f)

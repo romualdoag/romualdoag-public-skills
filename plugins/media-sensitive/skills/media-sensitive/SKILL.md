@@ -118,6 +118,21 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    CUDA runtime order and the wall-time measure recipe:
    [references/gpu.md](references/gpu.md). Same weights on every provider.
    CI runs CPU + `--mock` only.
+   **GPU memory (CUDA):** every `--jobs` worker infers on one
+   shared session, so concurrent runs peak the CUDA arena together - GPU
+   inference is gated to `--gpu-concurrency N` simultaneous runs (default 1,
+   conservative; opt in higher only with VRAM to spare; CPU inference is
+   never capped) and the arena never doubles on a peak
+   (`arena_extend_strategy` is always `kSameAsRequested`; `--gpu-mem-limit
+   8GB|512MB|bytes` caps it further, default none). Both knobs are recorded
+   in `plan.json`/`units.jsonl`. A CUDA/cuDNN/OOM error never kills the run:
+   the backend warns once (`GPU inference failed ...`), retries the batch on
+   CPU and stays on CPU for the rest of the run; a frame that still cannot be
+   classified fails only its unit (`review`, `inference failed` note + stderr
+   warning with the basename only). Resume compares effective behaviour: a
+   journal written before a newer setting existed still resumes when the
+   current run uses that setting's default; only a real behavioural
+   difference reprocesses. Details: [references/gpu.md](references/gpu.md).
    **Decode + batching (opt-in hwaccel, CPU default):** `--extract-batch N`
    (default 8) batches frames per ffmpeg call and `--infer-batch N`
    (default 32) batches model runs; frames stay byte-identical and verdicts
