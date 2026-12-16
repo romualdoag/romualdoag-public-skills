@@ -683,7 +683,7 @@ def owal_tests(w):
                      "--mode", mode, "--apply", "--jobs", str(jobs)], ok=False)
         finally:
             unkill(prev)
-        r[f"OWAL kill mid-run (jobs={jobs}, {mode}) interrupts the run"] = rk.returncode != 0
+        r[f"OWAL kill mid-run (jobs={jobs}, {mode}) exits 1 via the os._exit seam"] = rk.returncode == 1
         acts = actions(jr) if os.path.exists(jr) else []
         r[f"OWAL killed run journals intentions but no completions (jobs={jobs}, {mode})"] = \
             acts and "pending" in acts and "apply" not in acts
@@ -716,6 +716,43 @@ def owal_tests(w):
                 got = [json.loads(l).get("action") for l in tail[-naj:]]
                 r[f"OWAL kill+undo+apply converges to a clean tail (jobs={jobs}, {mode})"] = \
                     got == ["apply"] * naj and tail[-naj:] == want
+    # #292: a group that fails and rolls back cleanly must not leave an
+    # unresolved intention in a complete journal. Unit-level (no ffmpeg):
+    # a `pending` with no filesystem trace (target gone, source back, no tmp)
+    # is resolved and compacted; a `pending` with evidence (torn target) stays.
+    base = tempfile.mkdtemp(prefix="owal-rollback-", dir=w)
+    try:
+        import importlib.util as _ilu
+        _spec = _ilu.spec_from_file_location("org_apply_compact292", os.path.join(SCRIPTS, "apply.py"))
+        _ap = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_ap)
+        _src = os.path.join(base, "src.jpg")
+        with open(_src, "wb") as _fh:
+            _fh.write(b"clean-rollback")
+        _dst_clean = os.path.join(base, "dst_clean.jpg")
+        _dst_torn = os.path.join(base, "dst_torn.jpg")
+        with open(_dst_torn, "wb") as _fh:
+            _fh.write(b"torn-target")
+        _jr = os.path.join(base, "journal.jsonl")
+        _t = "2026-01-01T00:00:00"
+        with open(_jr, "w", encoding="utf-8") as _fh:
+            _fh.write(json.dumps({"action": "pending", "dir": "apply", "mode": "copy",
+                                  "group": "g1", "src": _src, "dst": _dst_clean,
+                                  "dest_root": base, "time": _t}) + "\n")
+            _fh.write(json.dumps({"action": "pending", "dir": "apply", "mode": "copy",
+                                  "group": "g1", "src": _src, "dst": _dst_torn,
+                                  "dest_root": base, "time": _t}) + "\n")
+        _dropped = _ap.compact_covered_pendings(_jr)
+        _recs = [json.loads(_l) for _l in open(_jr, encoding="utf-8") if _l.strip()]
+        _dsts = [x.get("dst") for x in _recs if x.get("action") == "pending"]
+        r["OWAL rollback: clean pending with no trace is compacted"] = \
+            _dst_clean not in _dsts and _dst_torn in _dsts and _dropped >= 1
+        r["OWAL rollback: torn pending with evidence is kept"] = \
+            any(x.get("dst") == _dst_torn for x in _ap.uncovered_pendings(_recs))
+        r["OWAL rollback: no unresolved after a clean rollback"] = \
+            not [x for x in _ap.uncovered_pendings(_recs) if x.get("dst") == _dst_clean]
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
     return r
 
 

@@ -3484,7 +3484,7 @@ def cwal_tests():
                 rk = run_apply(pd, "--apply", "--jobs", str(jobs))
             finally:
                 unkill(prev)
-            check(rk.returncode != 0, "C-WAL kill mid-run (jobs=%d) interrupts the run: %s" % (jobs, rk.returncode))
+            check(rk.returncode == 1, "C-WAL kill mid-run (jobs=%d) exits 1 via the os._exit seam: %s" % (jobs, rk.returncode))
             recs = journal(pd)
             check(any(r.get("status") == "committing" for r in recs) and
                   not any(r.get("status") == "done" for r in recs),

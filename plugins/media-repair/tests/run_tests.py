@@ -504,6 +504,23 @@ def test_scan_ctrlc_pool_fast(w):
             results.append(("scan: pool-fast child still running at SIGINT", False))
             results.append(("scan: pool-fast SIGINT detail: rc=%d %s" % (p.returncode, (e or "")[-200:]), False))
             return [(n, ok) for n, ok, *_ in results]
+
+        # #292: at SIGINT time at least one live diagnose.py child must exist;
+        # the old pre-Popen sleep kept the pool busy with zero children, so
+        # the "children are killed" claim was vacuous. POSIX-only (ps).
+        def _diagnose_children():
+            try:
+                _ps = subprocess.run(["ps", "-eo", "pid,command"],
+                                     capture_output=True, text=True, timeout=10)
+                if _ps.returncode != 0:
+                    return []
+                return [l.strip() for l in _ps.stdout.splitlines() if "diagnose.py" in l]
+            except Exception:
+                return []
+
+        _kids = _diagnose_children()
+        results.append(("scan: pool-fast diagnose.py children alive at SIGINT (%d)" % len(_kids),
+                        len(_kids) >= 1))
         t_sig = _time.monotonic()
         os.killpg(p.pid, _signal.SIGINT)
         try:
@@ -519,6 +536,9 @@ def test_scan_ctrlc_pool_fast(w):
                         p.returncode == 130))
         results.append(("scan: pool-fast SIGINT exits in < 2 s (%.1fs)" % el, el < 2.0))
         results.append(("scan: no traceback on pool-fast Ctrl+C", "Traceback" not in (e or "")))
+        _kids_after = _diagnose_children()
+        results.append(("scan: pool-fast diagnose.py children killed (had %d, remain %d)" % (len(_kids), len(_kids_after)),
+                        len(_kids_after) == 0))
         jl = os.path.join(out, "diagnose.jsonl")
         results.append(("scan: pool-fast journal kept (fsync, valid JSON lines)",
                         os.path.isfile(jl) and all(
@@ -532,6 +552,41 @@ def test_scan_ctrlc_pool_fast(w):
                             fh.read() == ref))
     except Exception as e:  # noqa: BLE001
         results.append((f"scan: pool-fast ctrlc ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
+def test_daemon_pool_shutdown_joins(w):
+    """_DaemonPool.shutdown(wait=True) ends the workers (#292).
+
+    Fail-before: the old shutdown(wait=True) only did `queue.join()` and
+    returned with daemon threads still blocked on get(), so `_threads` stayed
+    non-empty (normal completion never joined via the wait=False call site
+    either). Behavioural per P13: only the observable pool state is asserted
+    (no new function), macOS + Linux + Windows (pure threads, no signals).
+    """
+    import importlib.util as _ilu
+    results = []
+    try:
+        _spec = _ilu.spec_from_file_location("repair_scan_pool292", SCAN)
+        _mod = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_mod)
+        _pool = _mod._daemon_pool(2, "test292")
+        _futs = [_pool.submit(lambda x=x: x * x, ) for x in range(4)]
+        import concurrent.futures as _cf
+        _vals = sorted([f.result(timeout=10) for f in _cf.as_completed(_futs)])
+        results.append(("scan: daemon pool runs tasks", _vals == [0, 1, 4, 9]))
+        _pool.shutdown(wait=True)
+        results.append(("scan: daemon pool shutdown(wait=True) ends threads",
+                        getattr(_pool, "_threads", None) == []))
+        # a one-task pool also joins (normal completion path).
+        _pool2 = _mod._daemon_pool(1, "test292b")
+        _f = _pool2.submit(lambda: 42)
+        results.append(("scan: daemon pool single task runs", _f.result(timeout=10) == 42))
+        _pool2.shutdown(wait=True)
+        results.append(("scan: daemon pool single shutdown ends threads",
+                        getattr(_pool2, "_threads", None) == []))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"scan: daemon pool shutdown ({e})", False))
     return [(n, ok) for n, ok, *_ in results]
 
 
@@ -1283,6 +1338,9 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_ctrlc_pool_fast(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_daemon_pool_shutdown_joins(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_mode_revalidates(w):

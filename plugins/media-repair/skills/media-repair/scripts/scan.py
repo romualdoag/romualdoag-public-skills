@@ -175,6 +175,18 @@ class _DaemonPool:
                 self._q.task_done()
         if wait:
             self._q.join()
+            # #292: normal completion joins AND stops the workers. The old
+            # code returned with daemon threads still blocked on get(), so
+            # shutdown(wait=True) never ended them. Tasks are done and the
+            # queue is empty here, so sentinels + join ends them promptly.
+            for _ in self._threads:
+                try:
+                    self._q.put_nowait((None, None, (), {}))
+                except Exception:
+                    pass
+            for t in list(self._threads):
+                t.join()
+            self._threads = []
         else:
             # drop one sentinel per thread without joining: workers are daemon,
             # so the interpreter exits even with sleepers still queued.
@@ -427,8 +439,6 @@ def main():
 
     def run_one(item):
         path, _st0 = item
-        if slow_s is not None:
-            time.sleep(slow_s)  # keep the pool busy while the SIGINT test fires
         cmd = [sys.executable, "-I", os.path.join(HERE, "diagnose.py"), path] + diag_flags
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -436,6 +446,14 @@ def main():
             with jlock:
                 running[path] = proc
             try:
+                # #292: the slow seam sleeps AFTER the child starts (while it
+                # runs), not before Popen. The old pre-Popen sleep kept the
+                # pool busy with no diagnose.py child alive at SIGINT, so the
+                # "children are killed" path was never exercised. diagnose.py
+                # itself also sleeps on REPAIR_TEST_SLOW_S, so the child stays
+                # alive while this worker sleeps/waits.
+                if slow_s is not None:
+                    time.sleep(slow_s)
                 out, err = proc.communicate(timeout=7200)
                 rc = proc.returncode
             finally:
@@ -549,11 +567,15 @@ def main():
                             raise KeyboardInterrupt(
                                 "simulated Ctrl+C (REPAIR_TEST_INTERRUPT_AFTER)")
             finally:
-                # CTRL-C-POOLS #239: never let pool teardown wait for queued
-                # futures on the interrupt path (cancel + no-wait shutdown);
-                # normal completion still joins (wait=True) via shutdown().
+                # CTRL-C-POOLS #239: the interrupt path cancels + no-wait
+                # shutdown; normal completion joins (wait=True) and stops the
+                # workers (#292). sys.exc_info distinguishes them: a
+                # KeyboardInterrupt is in flight on the interrupt path.
                 if pool is not None:
-                    pool.shutdown(wait=False, cancel_futures=True)
+                    if isinstance(sys.exc_info()[1], KeyboardInterrupt):
+                        pool.shutdown(wait=False, cancel_futures=True)
+                    else:
+                        pool.shutdown(wait=True)
             pool = None
         jl_fh.flush()
         os.fsync(jl_fh.fileno())

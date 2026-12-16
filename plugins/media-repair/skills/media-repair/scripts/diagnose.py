@@ -294,6 +294,18 @@ def _fix_stdio():
 
 def main():
     _fix_stdio()
+    # #292 test-only slow seam (subprocess-visible, Windows-safe): when the
+    # scan SIGINT test sets REPAIR_TEST_SLOW_S, the child stays alive long
+    # enough for the parent's `running` table to hold a live diagnose.py
+    # process at SIGINT, so "the children are killed" is actually exercised
+    # (the old parent-only pre-Popen sleep left zero children alive).
+    try:
+        _slow = float(os.environ.get("REPAIR_TEST_SLOW_S") or 0)
+    except ValueError:
+        _slow = 0
+    if _slow > 0:
+        import time as _time
+        _time.sleep(_slow)
     known = {"--json", "--full", "--fast", "--apple"}
     for a in sys.argv[1:]:
         if a.startswith("--") and a not in known:
