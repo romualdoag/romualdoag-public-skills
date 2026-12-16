@@ -53,20 +53,20 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
 ## Uso
 ```bash
 bash plugins/media-sensitive/skills/media-sensitive/scripts/check_prereqs.sh
-python3 plugins/media-sensitive/skills/media-sensitive/scripts/fetch_models.py     # pergunta antes
-python3 plugins/media-sensitive/skills/media-sensitive/scripts/scan.py FOTOS --out ~/relatorio
+python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/fetch_models.py  # pergunta antes
+python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/scan.py FOTOS --out ~/relatorio
 python3 -I plugins/media-sensitive/tests/run_tests.py
 ```
 
 ## Aplicar e desfazer
 ```bash
 S=plugins/media-sensitive/skills/media-sensitive/scripts
-python3 $S/apply.py RELATORIO/plan.json --disposition rename            # simulação (padrão)
-python3 $S/apply.py RELATORIO/plan.json --disposition rename --apply
-python3 $S/apply.py RELATORIO/plan.json --disposition move --dest DESTINO --tiers sensitive,review --apply
-python3 $S/apply.py RELATORIO/plan.json --disposition quarantine --dest DESTINO --only review.csv --apply
-python3 $S/undo.py RELATORIO/journal.jsonl
-python3 $S/apply.py --purge-quarantine --journal RELATORIO/journal.jsonl   # lista + token; apagar: --yes --confirm TOKEN
+python3 -I $S/apply.py RELATORIO/plan.json --disposition rename            # simulação (padrão)
+python3 -I $S/apply.py RELATORIO/plan.json --disposition rename --apply
+python3 -I $S/apply.py RELATORIO/plan.json --disposition move --dest DESTINO --tiers sensitive,review --apply
+python3 -I $S/apply.py RELATORIO/plan.json --disposition quarantine --dest DESTINO --only review.csv --apply
+python3 -I $S/undo.py RELATORIO/journal.jsonl
+python3 -I $S/apply.py --purge-quarantine --journal RELATORIO/journal.jsonl   # lista + token; apagar: --yes --confirm TOKEN
 ```
 - `rename`: `foto.nsfw.jpg`; sidecars e par de Live Photo recebem o mesmo marcador; idempotente.
 - `move`: `DESTINO/_sensivel/AAAA/` (ou `sem-data/`), unidade junta, permissões herdadas.

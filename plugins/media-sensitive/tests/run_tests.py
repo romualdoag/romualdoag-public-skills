@@ -1976,6 +1976,49 @@ def run(work):
         bad_rate = True
     check("dense: a non-positive rate is refused", bad_rate)
 
+    # ---- scene probe failure on CPU (#294) ------------------------------------------------
+    # A broken CPU decode must warn and record the miss (the plan keeps the
+    # even-point grid, so silence would read as "no scene changes").
+    _real_run294 = fr.run
+
+    def _always_fail294(cmd, timeout=600):
+        class _P:
+            returncode = 1
+            stdout = ""
+            stderr = "I/O error"
+        return _P()
+
+    import io as _io294
+    from contextlib import redirect_stderr as _rs294
+    fr.run = _always_fail294
+    try:
+        buf294 = _io294.StringIO()
+        with _rs294(buf294):
+            cpu_plain = fr.scene_times(os.path.join(work, "nope.mp4"), 0.3)
+        cpu_warn = buf294.getvalue()
+    finally:
+        fr.run = _real_run294
+    check("scene: a failed CPU probe warns instead of returning [] in silence (#294)",
+          cpu_plain == [] and "scene_detection_failed" in cpu_warn,
+          "times=%r warn=%r" % (cpu_plain, cpu_warn[-200:]))
+    fr.run = _always_fail294
+    try:
+        cpu_notes = []
+        buf294b = _io294.StringIO()
+        with _rs294(buf294b):
+            try:
+                cpu_noted = fr.scene_times(os.path.join(work, "nope.mp4"), 0.3, notes=cpu_notes)
+                noted_ok = True
+            except TypeError:
+                cpu_noted, noted_ok = None, False
+        cpu_warn2 = buf294b.getvalue()
+    finally:
+        fr.run = _real_run294
+    check("scene: a failed CPU probe is recorded in notes for the plan (#294)",
+          noted_ok and cpu_noted == [] and "scene_detection_failed" in cpu_warn2
+          and any("scene" in n for n in cpu_notes),
+          "times=%r warn=%r notes=%r" % (cpu_noted, cpu_warn2[-200:], cpu_notes))
+
     # ---- fixtures + scan -------------------------------------------------------------
     lib = os.path.join(work, "lib")
     img(os.path.join(lib, "a_agree.jpg"))
@@ -2297,6 +2340,11 @@ def run(work):
           and "AGPL" in nn["licence"] and nn["size"] == 12150158)
     check("models.json: every default entry is pinned or explicitly null", all(
         (m["sha256"] is None) or len(m["sha256"]) == 64 for m in mj))
+    mj_urls = [u for m in mj for u in m.get("urls", [])]
+    check("models.json: HF URLs pin a commit revision, not the moving main ref (#294)",
+          any("huggingface.co" in u for u in mj_urls)
+          and not any("/resolve/main/" in u for u in mj_urls),
+          str(mj_urls))
     env = dict(os.environ, XDG_CACHE_HOME=os.path.join(work, "xdg"))
     p = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, %r); import fetch_models as f; "
                         "print(f.default_models_dir())" % SCRIPTS], capture_output=True, text=True, env=env)
@@ -3800,6 +3848,24 @@ def exclusion_tests(work):
           "modified less" in rsk.get("REUSE.jpg", "")
           and "modified less" in rsk.get("REUSE.mov", ""),
           str(sorted(rsk.items())))
+
+    # #294: same folder+stem is not proof of the same capture (reused camera
+    # counter). The propagated exclusion reason must keep the hit's detail and
+    # say the membership is unverified. Fail-before: the old detail asserted
+    # "unit member of an excluded file (REUSED3.heic)" with no caveat.
+    clib = os.path.join(work, "excl_reuse_reason_lib")
+    cout = os.path.join(work, "excl_reuse_reason_out")
+    cmock = write_json(os.path.join(work, "excl_reuse_reason_mock.json"), {"files": {}})
+    put(clib, "REUSED3.heic", HEIC_BYTES)
+    img(os.path.join(clib, "REUSED3.jpg"))
+    r = scan([clib], cout, cmock, ["--min-age", "0"])
+    cplan = plan_of(cout) if r.returncode == 0 else {"excluded": []}
+    cex = {os.path.basename(e["path"]): e for e in cplan.get("excluded", [])}
+    check("excl: propagated reason keeps the hit detail + reused-counter caveat (#294)",
+          r.returncode == 0 and set(cex) == {"REUSED3.heic", "REUSED3.jpg"}
+          and "reused camera counter" in cex["REUSED3.jpg"]["detail"]
+          and "REUSED3.heic" in cex["REUSED3.jpg"]["detail"],
+          str(sorted((k, v.get("detail")) for k, v in cex.items())))
 
 
 # ---- S08: one unit = one capture (shared builder, same rules as media-organize) ------

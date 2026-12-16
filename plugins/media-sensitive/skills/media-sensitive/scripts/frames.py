@@ -69,15 +69,17 @@ def dense_times(duration, rate):
     return [(i + 0.5) / rate for i in range(n)]
 
 
-def scene_times(path, threshold=0.3, timeout=3600, hwaccel=None):
+def scene_times(path, threshold=0.3, timeout=3600, hwaccel=None, notes=None):
     """Scene-change instants of a video (pts_time values of select/showinfo hits).
 
     SKILL.md promises a warning + explicit-CPU retry when hwaccel decode fails,
     and the extract path retries per chunk; scene detection runs before it, so it
     applies the same rule once, up front: a failed hwaccel probe warns
-    (hwaccel_fallback) and retries on CPU. A failed CPU probe returns [] (the
-    even-points grid still samples the video) instead of silently masking a
-    broken decode as "no scene changes".
+    (hwaccel_fallback) and retries on CPU. A failed CPU probe warns
+    (scene_detection_failed), records the miss in `notes` when given (the scan
+    passes its unit notes, so the gap stays visible in plan.json instead of
+    reading as "no scene changes"), and returns [] (the even-points grid still
+    samples the video).
     """
     cmd = ["ffmpeg", "-nostdin", "-hide_banner"] + hwaccel_input_args(hwaccel) + \
         ["-i", path, "-an", "-vf",
@@ -90,6 +92,11 @@ def scene_times(path, threshold=0.3, timeout=3600, hwaccel=None):
                  "select='gt(scene,%g)',showinfo" % threshold, "-f", "null", "-"],
                 timeout)
     if p.returncode != 0:
+        msg = ("%s: scene detection failed (ffmpeg exit %s); sampled instants "
+               "use the even-point grid only" % (os.path.basename(path), p.returncode))
+        sys.stderr.write("warning: scene_detection_failed: %s\n" % msg)
+        if notes is not None:
+            notes.append(msg)
         return []
     return sorted(float(m) for m in re.findall(r"pts_time:([0-9.]+)", p.stderr))
 
