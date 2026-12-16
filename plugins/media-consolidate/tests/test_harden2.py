@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unicodedata
 import unittest
 from contextlib import redirect_stdout
@@ -26,6 +27,7 @@ from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "media-consolidate", "scripts")
+CONSOLIDATE_PY = os.path.join(SCRIPTS, "consolidate.py")
 sys.path.insert(0, SCRIPTS)
 import consolidate as con  # noqa: E402
 import space_plan as spmod  # noqa: E402
@@ -319,125 +321,295 @@ class Harden2(unittest.TestCase):
         self.assertEqual(con.estimate_bytes(state, "convert"),
                          4000 + 2 * 4000 + (1 << 30))
 
-    def test_repair_reuse_identity(self):
-        """Resume reuses a line only on full identity: size+mtime+ctime+tools+mode (P6).
+    def _unique(self, tag):
+        return os.path.join(self.tmp, "%s-%d" % (tag, len(os.listdir(self.tmp))))
 
-        Fail-before: the pre-#293 code keyed reuse on (size, mtime, ctime) +
-        verdict only, so a line recorded under an older decoder was silently
-        kept. The inline old-behaviour check replays that old condition
-        against a stale-tools line: old logic reuses it (wrong), the new
-        entry predicate refuses it.
+    def _repair_scan(self, tag, content=b"v" * 100, journal_fn=None,
+                     on_diag=None):
+        """Run do_scan_repair on one synthetic file with a mocked dialect.
+
+        Returns path/st/calls/journal records/tools/state so tests can drive
+        the real scan, reuse and finalize paths on old and new code without
+        ffmpeg or exiftool.
         """
-        path = os.path.join(self.tmp, "clip.mp4")
+        base = self._unique(tag)
+        os.makedirs(base)
+        src = os.path.join(base, "src")
+        os.makedirs(src)
+        path = os.path.join(src, "clip.mp4")
         with open(path, "wb") as fh:
-            fh.write(b"v" * 100)
+            fh.write(content)
         st = os.stat(path)
-        try:
-            entry = con._repair_reusable_entry
-            mode = con.REPAIR_MODE
-        except AttributeError:
-            self.fail("old code reuses repair verdicts on (size, mtime, ctime) "
-                      "only: a decoder upgrade silently keeps stale verdicts")
+        state_dir = os.path.join(base, "state")
+        pdir = os.path.join(state_dir, "plans", "01-repair")
+        os.makedirs(pdir)
+        out_path = os.path.join(pdir, "diagnose.jsonl")
         tools = {"ffmpeg": "f", "ffprobe": "p", "diagnose": "d" * 16}
+        if journal_fn is not None:
+            with open(out_path, "w", encoding="utf-8") as fh:
+                for rec in journal_fn(path, st, tools):
+                    fh.write(json.dumps(rec) + "\n")
+        state = {"_state_dir": state_dir,
+                 "config": {"sources": [{"label": "S", "path": src}],
+                            "work": None, "work_mode": "in-place",
+                            "dest": os.path.join(base, "dest"),
+                            "references": [], "tz": "local",
+                            "min_age_minutes": 0, "skills_dirs": [],
+                            "stages_selected": ["repair"]},
+                 "stages": {}}
+        diag = os.path.join(base, "diagnose.py")
+        with open(diag, "w", encoding="utf-8") as fh:
+            fh.write("print('{}')\n")
+        calls = []
 
-        def rec(**kw):
-            base = {"path": path, "size": st.st_size,
-                    "mtime": st.st_mtime_ns,
-                    "ctime": getattr(st, "st_ctime_ns", 0),
-                    "sha256": con._repair_content_sha(path, st),
-                    "mode": mode, "tools": dict(tools),
-                    "verdict": "OK", "findings": ""}
-            base.update(kw)
-            return base
+        def fake_run(st_obj, stage, argv, log_note=""):
+            calls.append(list(argv))
+            if on_diag is not None:
+                on_diag(path, st)
+            return types.SimpleNamespace(
+                returncode=0,
+                stdout='{"verdict": "OK", "explanation": "ok"}',
+                stderr="")
 
-        def old5(r):
-            return con._RepairEntry(r["size"], r["mtime"], r["ctime"],
-                                    r.get("sha256"), r)
+        with mock.patch.object(con, "sibling_script", return_value=diag), \
+                mock.patch.object(con, "pick_python", return_value=sys.executable), \
+                mock.patch.object(con, "_repair_tools", create=True,
+                                  return_value=dict(tools)), \
+                mock.patch.object(con, "run_sibling", side_effect=fake_run), \
+                mock.patch.object(con, "input_fingerprint", return_value="fp"), \
+                mock.patch.object(con, "tool_versions", return_value={"python": "x"}):
+            con.do_scan_repair(state)
+        records = []
+        with open(out_path, encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    records.append(json.loads(line))
+        return {"base": base, "path": path, "st": st, "calls": calls,
+                "records": records, "tools": tools, "state": state,
+                "state_dir": state_dir, "out_path": out_path}
 
-        good = rec()
-        self.assertTrue(entry(old5(good), st, tools, path))
+    def test_init_default_tz_local(self):
+        """init without --tz stores the local zone, never a fixed city."""
+        base = self._unique("tz")
+        os.makedirs(base)
+        src = os.path.join(base, "src")
+        os.makedirs(src)
+        state_dir = os.path.join(base, "state")
+        args = argparse.Namespace(
+            state=state_dir, source=[src], dest=os.path.join(base, "dest"),
+            tz=None, work=None, work_mode="in-place", reference=[],
+            min_age=None, skip=["repair", "dedup", "sensitive", "convert"],
+            skills_dir=[])
+        with mock.patch.object(con, "find_skill", return_value="/fake/skill"), \
+                mock.patch.object(con, "read_frontmatter",
+                                  return_value=("media-organize", "0.1.0")), \
+                mock.patch.object(con, "tool_versions",
+                                  return_value={"python": "x"}):
+            con.cmd_init(args)
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            state = json.load(fh)
+        self.assertEqual(state["config"]["tz"], "local")
+        # a legacy config without tz also falls back to local for scans
+        legacy = dict(state)
+        legacy["config"] = dict(state["config"])
+        legacy["config"].pop("tz", None)
+        legacy["_state_dir"] = state_dir
+        with mock.patch.object(con, "sibling_script", return_value="/fake/scan.py"), \
+                mock.patch.object(con, "pick_python", return_value=sys.executable):
+            argv = con.sibling_scan_argv(legacy, "organize", [])
+        self.assertEqual(argv[argv.index("--tz") + 1], "local")
+        # an explicit unknown zone is still a usage error
+        bad = argparse.Namespace(
+            state=os.path.join(base, "state-bad"), source=[src],
+            dest=os.path.join(base, "dest-bad"), tz="No/Such_Zone",
+            work=None, work_mode="in-place", reference=[], min_age=None,
+            skip=["repair", "dedup", "sensitive", "convert"], skills_dir=[])
+        with self.assertRaises(SystemExit) as ctx:
+            con.cmd_init(bad)
+        self.assertEqual(ctx.exception.code, 2)
+
+    def test_apply_partial_refusal_exits_3(self):
+        """apply with sibling refusals saves state and exits 3, not 0."""
+        base = self._unique("partial")
+        os.makedirs(base)
+        src = os.path.join(base, "src")
+        os.makedirs(src)
+        dest = os.path.join(base, "dest")
+        os.makedirs(dest)
+        state_dir = os.path.join(base, "state")
+        pdir = os.path.join(state_dir, "plans", "03-organize")
+        os.makedirs(pdir)
+        with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
+            fh.write("{}")
+        with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dry\n")
+        with open(os.path.join(pdir, "plan.json"), "rb") as fh:
+            pbytes = fh.read()
+        with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
+            dbytes = fh.read()
+        token = hashlib.sha256(pbytes + dbytes + b"organize").hexdigest()[:8]
+        state = {"schema": 1, "tool": "media-consolidate", "version": "0.1.0",
+                 "created": "never", "updated": "never",
+                 "config": {"sources": [{"label": "S", "path": src}],
+                            "work": None, "work_mode": "in-place",
+                            "dest": dest, "dest_existed": False,
+                            "references": [], "tz": "local",
+                            "min_age_minutes": 0,
+                            "stages_selected": ["organize"], "skills_dirs": []},
+                 "siblings": {}, "tool_versions": {},
+                 "stages": {
+                     "intake": {"status": "skipped"},
+                     "repair": {"status": "skipped"},
+                     "dedup": {"status": "skipped"},
+                     "organize": {
+                         "status": "dry-run",
+                         "dry_run": {"at": "never", "token": token,
+                                     "output": "plans/03-organize/dryrun.txt"},
+                         "dry_run_argv": [sys.executable, "-c",
+                                          "import sys; sys.exit(3)"]},
+                     "sensitive": {"status": "todo"},
+                     "convert": {"status": "todo"}}}
+        with open(os.path.join(state_dir, "consolidate.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(state, fh)
+        proc = subprocess.run(
+            [sys.executable, "-I", CONSOLIDATE_PY, "apply", "--state",
+             state_dir, "organize", "--confirm", token],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, timeout=120)
+        self.assertEqual(proc.returncode, 3,
+                         "apply with refusals must exit 3 (stdout=%r stderr=%r)"
+                         % (proc.stdout[-300:], proc.stderr[-300:]))
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            saved = json.load(fh)
+        rec = saved["stages"]["organize"]
+        self.assertEqual(rec["status"], "applied-with-refusals")
+        self.assertEqual(rec["apply"]["exit"], 3)
+        self.assertIn("applied with refusals", proc.stdout)
+
+    def test_repair_hash_before_diagnose(self):
+        """P6: the journal hash is taken at stat time, before diagnose runs.
+
+        A same-size rewrite during the diagnosis with the mtime restored
+        must not pair the verdict with the rewritten content's hash.
+        """
+        old_sha = hashlib.sha256(b"v" * 100).hexdigest()
+        new_sha = hashlib.sha256(b"w" * 100).hexdigest()
+
+        def rewrite(path, st):
+            with open(path, "wb") as fh:
+                fh.write(b"w" * 100)
+            os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+        out = self._repair_scan("hash", content=b"v" * 100, on_diag=rewrite)
+        self.assertEqual(len(out["calls"]), 1)
+        self.assertEqual(len(out["records"]), 1)
+        self.assertEqual(out["records"][0].get("sha256"), old_sha,
+                         "journal must keep the pre-diagnose content hash "
+                         "(got the post-diagnose hash %s)" % new_sha)
+        loaded = con._load_repair_journal(out["out_path"])
+        entry = loaded[out["path"]]
+        self.assertFalse(
+            con._repair_reusable_entry(entry, out["st"], out["tools"],
+                                       out["path"]),
+            "a rewritten file must not reuse the journaled verdict")
+
+    def test_repair_reuse_identity(self):
+        """Resume reuses a line only on full identity: size+mtime+ctime+sha+tools+mode (P6).
+
+        Behavioural fail-before: each case runs do_scan_repair with a
+        matching path/stat and checks whether the sibling diagnose was
+        invoked; the pre-fix code silently reused stale-tools/mode/legacy/
+        no-hash/forged-content lines instead of re-diagnosing.
+        """
+        tools = {"ffmpeg": "f", "ffprobe": "p", "diagnose": "d" * 16}
+        old_sha = hashlib.sha256(b"v" * 100).hexdigest()
+        new_sha = hashlib.sha256(b"w" * 100).hexdigest()
+
+        def base_line(path, st, over=None, drop=()):
+            rec = {"path": path, "size": st.st_size,
+                   "mtime": st.st_mtime_ns,
+                   "ctime": getattr(st, "st_ctime_ns", 0),
+                   "sha256": old_sha, "mode": "full",
+                   "tools": dict(tools), "verdict": "OK", "findings": ""}
+            if over:
+                rec.update(over)
+            for key in drop:
+                rec.pop(key, None)
+            return rec
+
+        def run_case(tag, over=None, drop=()):
+            def journal(path, st, tls):
+                return [base_line(path, st, over, drop)]
+            return self._repair_scan(tag, journal_fn=journal)
+
+        # full identity match: reused, no diagnose spawn
+        out = run_case("reuse-good")
+        self.assertEqual(out["calls"], [], "a full identity match must be reused")
         # decoder changed since the line was recorded: re-diagnose
-        stale = rec(tools={"ffmpeg": "OLD", "ffprobe": "p",
-                           "diagnose": "d" * 16})
-        stale_old = old5(stale)
-        self.assertFalse(entry(stale_old, st, tools, path))
-        self.assertTrue(
-            (stale_old[0], stale_old[1], stale_old[2]) ==
-            (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0))
-            and con._repair_reusable(stale_old[4]),
-            "sabotage guard: the old (size, mtime, ctime)+verdict logic must "
-            "reuse the stale-tools line, or this test proves nothing")
+        out = run_case("reuse-tools", over={"tools": {
+            "ffmpeg": "OLD", "ffprobe": "p", "diagnose": "d" * 16}})
+        self.assertEqual(len(out["calls"]), 1,
+                         "a stale-tools line must be re-diagnosed")
         # flags changed since the line was recorded: re-diagnose
-        other_mode = rec(mode="fast")
-        self.assertFalse(entry(old5(other_mode), st, tools, path))
+        out = run_case("reuse-mode", over={"mode": "fast"})
+        self.assertEqual(len(out["calls"]), 1,
+                         "a stale-mode line must be re-diagnosed")
         # pre-#293 line (no tools/mode recorded): re-diagnosed once
-        legacy = {k: good[k] for k in ("path", "size", "mtime", "ctime",
-                                      "sha256", "verdict", "findings")}
-        self.assertFalse(entry(old5(legacy), st, tools, path))
+        out = run_case("reuse-legacy", drop=("tools", "mode"))
+        self.assertEqual(len(out["calls"]), 1,
+                         "a legacy line without tools/mode must be re-diagnosed")
         # ctime-less pre-HARDEN2 line: never reused
-        noctime = rec()
-        del noctime["ctime"]
-        self.assertFalse(entry(con._RepairEntry(
-            noctime["size"], noctime["mtime"], None,
-            noctime.get("sha256"), noctime), st, tools, path))
+        out = run_case("reuse-noctime", drop=("ctime",))
+        self.assertEqual(len(out["calls"]), 1,
+                         "a line without ctime must be re-diagnosed")
         # line without a hash while one is now known: re-diagnosed once
-        nosha = rec()
-        del nosha["sha256"]
-        self.assertFalse(entry(con._RepairEntry(
-            nosha["size"], nosha["mtime"], nosha["ctime"],
-            None, nosha), st, tools, path))
+        out = run_case("reuse-nosha", drop=("sha256",))
+        self.assertEqual(len(out["calls"]), 1,
+                         "a line without sha256 must be re-diagnosed")
         # same-size rewrite restoring mtime (new ctime): re-diagnosed
-        swapped = rec(ctime=(getattr(st, "st_ctime_ns", 0) or 0) + 1)
-        self.assertFalse(entry(old5(swapped), st, tools, path))
+        def bumped(path, st, tls):
+            rec = base_line(path, st)
+            rec["ctime"] = (rec["ctime"] or 0) + 1
+            return [rec]
+        out = self._repair_scan("reuse-ctime", journal_fn=bumped)
+        self.assertEqual(len(out["calls"]), 1,
+                         "a ctime mismatch must be re-diagnosed")
         # Windows-style stale reuse: same size, restored mtime AND a ctime
         # that matches (creation time never changes there). Stat-only logic
         # would reuse the forged line; the content hash refuses it.
-        with open(path, "wb") as fh:
-            fh.write(b"w" * 100)
-        st2 = os.stat(path)
-        forged = rec(size=st2.st_size, mtime=st2.st_mtime_ns,
-                     ctime=st2.st_ctime_ns,
-                     sha256=hashlib.sha256(b"v" * 100).hexdigest())
-        self.assertEqual((forged["size"], forged["mtime"], forged["ctime"]),
-                         (st2.st_size, st2.st_mtime_ns,
-                          getattr(st2, "st_ctime_ns", 0)))
-        self.assertFalse(entry(old5(forged), st2, tools, path))
+        out = run_case("reuse-forged", over={"sha256": new_sha})
+        self.assertEqual(len(out["calls"]), 1,
+                         "forged same-stat content must be re-diagnosed (%s)"
+                         % new_sha[:8])
         # transient ERROR never reused even on a full identity match
-        err = rec(verdict="ERROR")
-        self.assertFalse(entry(old5(err), st, tools, path))
+        out = run_case("reuse-error", over={"verdict": "ERROR"})
+        self.assertEqual(len(out["calls"]), 1,
+                         "a transient ERROR verdict must be re-diagnosed")
 
     def test_finalize_writes_record_dicts(self):
-        """Finalize must persist the record dict, never an identity field.
+        """do_scan_repair finalize persists record dicts, never bare hashes.
 
         Regression: the sha256 insert (#304) shifted the loaded tuple and the
         finalize step read [3] — diagnose.jsonl filled with bare hashes and
         the verdict count crashed with AttributeError ('str' has no 'get').
-        Field access makes the shape explicit; this test pins it: whatever
-        _load_repair_journal returns, .record must be the dict carrying the
-        verdict, and a dumps/re-parse round-trip must stay a dict.
+        This runs the real do_scan_repair finalize instead of only loading
+        the journal, so a wrong slot is caught by the scan itself.
         """
-        path = os.path.join(self.tmp, "fin.mp4")
-        with open(path, "wb") as fh:
-            fh.write(b"f" * 64)
-        st = os.stat(path)
-        line = {"path": path, "size": st.st_size, "mtime": st.st_mtime_ns,
-                "ctime": getattr(st, "st_ctime_ns", 0),
-                "sha256": con._repair_content_sha(path, st),
-                "mode": con.REPAIR_MODE,
-                "tools": {"ffmpeg": "f", "ffprobe": "p", "diagnose": "d" * 16},
-                "verdict": "OK", "findings": ""}
-        jl = os.path.join(self.tmp, "fin.jsonl")
-        with open(jl, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps(line) + "\n")
-        loaded = con._load_repair_journal(jl)
-        self.assertIn(path, loaded)
-        entry = loaded[path]
-        self.assertTrue(hasattr(entry, "record"),
-                        "loaded journal entries must expose .record")
-        persisted = json.loads(json.dumps(entry.record, sort_keys=True))
-        self.assertIsInstance(persisted, dict)
+        out = self._repair_scan("finalize", content=b"f" * 64)
+        self.assertEqual(len(out["calls"]), 1)
+        self.assertEqual(len(out["records"]), 1)
+        persisted = out["records"][0]
+        self.assertIsInstance(persisted, dict,
+                              "diagnose.jsonl lines must be record dicts")
         self.assertEqual(persisted.get("verdict"), "OK")
-        self.assertNotIsInstance(entry.sha256, dict)
+        self.assertEqual(persisted.get("path"), out["path"])
+        self.assertEqual(persisted.get("sha256"),
+                         hashlib.sha256(b"f" * 64).hexdigest())
+        self.assertEqual(out["state"]["stages"]["repair"]["scan"]["counts"],
+                         {"OK": 1})
 
     def test_source_stat_has_ctime(self):
         """Archive resume keys on (size, mtime_ns, ctime_ns), not (size, mtime)."""

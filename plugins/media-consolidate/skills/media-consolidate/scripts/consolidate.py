@@ -7,7 +7,7 @@ Each mutating stage needs a confirmation token that only its own dry-run
 prints. Full checkpoint flow per stage: scan -> dry-run -> apply.
 
 Usage:
-  consolidate.py init     --state STATE --source PATH[=LABEL] ... --dest DEST --tz TZ
+  consolidate.py init     --state STATE --source PATH[=LABEL] ... --dest DEST [--tz TZ]
                           [--work DIR] [--work-mode copy|in-place] [--reference DIR ...]
                           [--min-age MIN] [--skip STAGE ...] [--skills-dir DIR ...]
   consolidate.py doctor   --state STATE [--json] [--install --yes [--all]]
@@ -1772,7 +1772,10 @@ def _repair_content_sha(path, st):
         return None
 
 
-def _repair_reusable_entry(old, st, tools, path):
+_NO_SHA = object()
+
+
+def _repair_reusable_entry(old, st, tools, path, sha=_NO_SHA):
     """Full resume key for one journaled line: identity, tools, mode (P6).
 
     (size, mtime_ns, ctime_ns) must still match, the line must come from the
@@ -1782,10 +1785,15 @@ def _repair_reusable_entry(old, st, tools, path):
     would otherwise reuse a stale verdict. Lines from pre-#293 journals (no
     tools/mode recorded) or without a hash where one is now known never
     match and are re-diagnosed once, then rewritten with the identity.
+
+    Callers that already hashed the file right after its stat (the P6
+    journal path) pass sha so the verdict and the stored identity describe
+    the same instant; omitted, the hash is computed from the file now.
     """
+    if sha is _NO_SHA:
+        sha = _repair_content_sha(path, st)
     return ((old.size, old.mtime, old.ctime, old.sha256) ==
-            (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0),
-             _repair_content_sha(path, st))
+            (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0), sha)
             and old.record.get("tools") == tools
             and old.record.get("mode") == REPAIR_MODE
             and _repair_reusable(old.record))
@@ -1827,8 +1835,12 @@ def do_scan_repair(state):
                     st = os.stat(path)
                 except OSError:
                     continue
+                # P6: hash the content at stat time, BEFORE diagnose runs; a
+                # same-size rewrite during the diagnosis must not pair the
+                # old verdict with the new content's hash.
+                sha = _repair_content_sha(path, st)
                 old = prev.get(path)
-                if old is not None and _repair_reusable_entry(old, st, tools, path):
+                if old is not None and _repair_reusable_entry(old, st, tools, path, sha):
                     continue  # journaled already: the line stays in the file
                 maybe_crash()
                 # P-U2: the whole video is decoded (thorough by default; correctness first)
@@ -1846,7 +1858,7 @@ def do_scan_repair(state):
                 out.write(json.dumps({"path": path, "size": st.st_size,
                                       "mtime": st.st_mtime_ns,
                                       "ctime": getattr(st, "st_ctime_ns", 0),
-                                      "sha256": _repair_content_sha(path, st),
+                                      "sha256": sha,
                                       "mode": REPAIR_MODE,
                                       "tools": tools,
                                       "verdict": verdict,
@@ -2087,7 +2099,7 @@ def sibling_scan_argv(state, stage, extra_opts):
         dest = os.path.abspath(cfg["dest"])
         if dest not in refs:
             refs.append(dest)
-    tz = cfg.get("tz", "America/Sao_Paulo")
+    tz = cfg.get("tz") or "local"
     if stage == "dedup":
         scan = sibling_script(state, skill, "scan.py")
         argv = [py, "-I", scan] + stage_roots(state, stage) + ["--out", pdir]
@@ -2583,7 +2595,8 @@ def do_apply_sibling(state, stage):
         rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 3}
         set_status(state, stage, "applied-with-refusals")
         print("%s applied with refusals (exit 3) - review them before continuing" % stage)
-        return
+        save_state(state["_state_dir"], state)
+        sys.exit(EXIT_PARTIAL)
     rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 0,
                     "output_fingerprint": input_fingerprint(next_roots(state, stage))}
     set_status(state, stage, "applied")
@@ -2703,13 +2716,14 @@ def cmd_init(args):
             if s == "organize":
                 eprint("init: organize cannot be skipped (it creates DEST)")
                 sys.exit(EXIT_USAGE)
-        tz = args.tz or "America/Sao_Paulo"
-        try:
-            from zoneinfo import ZoneInfo
-            ZoneInfo(tz)
-        except Exception:
-            eprint("init: unknown time zone %r" % tz)
-            sys.exit(EXIT_USAGE)
+        tz = args.tz or "local"
+        if tz != "local":
+            try:
+                from zoneinfo import ZoneInfo
+                ZoneInfo(tz)
+            except Exception:
+                eprint("init: unknown time zone %r" % tz)
+                sys.exit(EXIT_USAGE)
         dest_existed = os.path.isdir(dest) and bool(os.listdir(dest))
         if dest_existed:
             print("note: DEST exists and is non-empty: it becomes a dedup --reference "
