@@ -1388,16 +1388,17 @@ def _pool(workers):
 _KILL_MID_RUNNING_TIMEOUT_S = 240  # test seam only: bound the wait below
 
 
-def _pool_result(fut, kill_mid=None):
+def _pool_result(fut, kill_mid=None, kill_ready=None):
     """Future.result() in short slices so Ctrl+C stays prompt; order is unchanged.
 
     kill_mid (WAL2 #291): an id prefix watched while this future is pending -
     when set, the parent os._exit(1)s mid-encode (no cleanup, like SIGKILL)
     instead of draining to the terminal record. The kill waits until the
-    future is actually running: on spawn platforms (Windows/macOS) the
-    workers may not exist yet at the first poll, and dying pre-spawn leaves
-    no orphan encoding - the mid-encode window would never open (C-WAL2
-    failed deterministically on Windows for exactly this reason).
+    future is actually running AND kill_ready() is true (the watched item's
+    tmp exists on disk): on spawn platforms (Windows/macOS) fut.running()
+    becomes true while the worker still hashes the source / runs exiftool
+    before creating the tmp (C-WAL2 failed deterministically on Windows even
+    after waiting for running alone).
     """
     import time as _t
     _wait_start = None
@@ -1406,7 +1407,7 @@ def _pool_result(fut, kill_mid=None):
             return fut.result(timeout=_RESULT_POLL_S)
         except cf.TimeoutError:
             if kill_mid and not fut.done():
-                if fut.running():
+                if fut.running() and (kill_ready is None or kill_ready()):
                     os._exit(1)
                 if _wait_start is None:
                     _wait_start = _t.monotonic()
@@ -1649,15 +1650,30 @@ def main(argv=None):
                     # ...drained in submission (plan) order: journal, stdout and
                     # the report files below are identical for any --jobs.
                     ids = [it["id"] for it in runnable]
+                    watch_tmp = None
+                    if kill_mid:
+                        watch_item = next((it for it in runnable if it["id"].startswith(kill_mid)), None)
+                        if watch_item is not None:
+                            wroot = plan["roots"][watch_item["root"]]
+                            wtarget = os.path.join(wroot, watch_item["target"])
+                            wstem = os.path.splitext(os.path.basename(wtarget))[0]
+                            watch_tmp = os.path.join(
+                                os.path.dirname(wtarget),
+                                ".%s.mcv-%s.tmp.mp4" % (wstem, watch_item["id"]))
                     for pos, f in enumerate(futs):
                         # WAL2 (#291): kill while the watched item is still
                         # encoding - mid-item, before its terminal. Only the
                         # slice waiting on THAT future can fire, so a prefix
-                        # matching a later item still dies during it.
+                        # matching a later item still dies during it. #322:
+                        # ready only once the watched item's tmp exists (the
+                        # worker may still be hashing the source when
+                        # fut.running() turns true).
                         want_mid = (kill_mid and any(
                             i.startswith(kill_mid) for i in ids[pos:]))
+                        ready = ((lambda p=watch_tmp: os.path.exists(p))
+                                 if want_mid and watch_tmp else None)
                         try:
-                            results.append(_pool_result(f, kill_mid if want_mid else None))
+                            results.append(_pool_result(f, kill_mid if want_mid else None, ready))
                         except Exception as e:  # a dead pool never loses an item silently
                             results.append({"op": "convert", "id": runnable[len(results)]["id"],
                                                  "src": runnable[len(results)]["src"],
