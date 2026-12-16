@@ -19,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import unicodedata
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -144,6 +145,14 @@ class Harden2(unittest.TestCase):
                       "'Fotos' vs 'fotos' pass the == check as distinct")
         self.assertEqual(key("Fotos"), key("fotos"))
         self.assertNotEqual(key("fotos"), key("videos"))
+
+    def test_label_nfc_collision(self):
+        """'Fotó' NFC vs NFD collide on APFS: one duplicate label (P11)."""
+        nfc = unicodedata.normalize("NFC", "Fotó")
+        nfd = unicodedata.normalize("NFD", "Fotó")
+        self.assertNotEqual(nfc, nfd)  # guard: the two forms really differ
+        self.assertEqual(con._label_key(nfc), con._label_key(nfd))
+        self.assertEqual(con._label_key(nfc), con._label_key("FOTÓ"))
 
     def test_state_file_namespaced_per_stage(self):
         """One user --state-file fans out per sibling stage (pointer is single-tool)."""
@@ -310,23 +319,90 @@ class Harden2(unittest.TestCase):
         self.assertEqual(con.estimate_bytes(state, "convert"),
                          4000 + 2 * 4000 + (1 << 30))
 
-    def test_repair_reuse_needs_ctime(self):
-        """A same-size rewrite that restores mtime is re-diagnosed (P6)."""
+    def test_repair_reuse_identity(self):
+        """Resume reuses a line only on full identity: size+mtime+ctime+tools+mode (P6).
+
+        Fail-before: the pre-#293 code keyed reuse on (size, mtime, ctime) +
+        verdict only, so a line recorded under an older decoder was silently
+        kept. The inline old-behaviour check replays that old condition
+        against a stale-tools line: old logic reuses it (wrong), the new
+        entry predicate refuses it.
+        """
         path = os.path.join(self.tmp, "clip.mp4")
         with open(path, "wb") as fh:
             fh.write(b"v" * 100)
         st = os.stat(path)
-        journal = os.path.join(self.tmp, "diag.jsonl")
-        with open(journal, "w", encoding="utf-8") as fh:
-            fh.write(json.dumps({"path": path, "size": st.st_size,
-                                 "mtime": st.st_mtime_ns,
-                                 "verdict": "OK", "findings": ""}) + "\n")
-        prev = con._load_repair_journal(journal)
-        old = prev[path]
-        self.assertIsNone(old[2])  # no ctime recorded: never reused
-        now = (old[0], old[1], old[2])
-        cur = (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0))
-        self.assertNotEqual(now, cur)
+        try:
+            entry = con._repair_reusable_entry
+            mode = con.REPAIR_MODE
+        except AttributeError:
+            self.fail("old code reuses repair verdicts on (size, mtime, ctime) "
+                      "only: a decoder upgrade silently keeps stale verdicts")
+        tools = {"ffmpeg": "f", "ffprobe": "p", "diagnose": "d" * 16}
+
+        def rec(**kw):
+            base = {"path": path, "size": st.st_size,
+                    "mtime": st.st_mtime_ns,
+                    "ctime": getattr(st, "st_ctime_ns", 0),
+                    "sha256": con._repair_content_sha(path, st),
+                    "mode": mode, "tools": dict(tools),
+                    "verdict": "OK", "findings": ""}
+            base.update(kw)
+            return base
+
+        def old5(r):
+            return (r["size"], r["mtime"], r["ctime"], r.get("sha256"), r)
+
+        good = rec()
+        self.assertTrue(entry(old5(good), st, tools, path))
+        # decoder changed since the line was recorded: re-diagnose
+        stale = rec(tools={"ffmpeg": "OLD", "ffprobe": "p",
+                           "diagnose": "d" * 16})
+        stale_old = old5(stale)
+        self.assertFalse(entry(stale_old, st, tools, path))
+        self.assertTrue(
+            (stale_old[0], stale_old[1], stale_old[2]) ==
+            (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0))
+            and con._repair_reusable(stale_old[4]),
+            "sabotage guard: the old (size, mtime, ctime)+verdict logic must "
+            "reuse the stale-tools line, or this test proves nothing")
+        # flags changed since the line was recorded: re-diagnose
+        other_mode = rec(mode="fast")
+        self.assertFalse(entry(old5(other_mode), st, tools, path))
+        # pre-#293 line (no tools/mode recorded): re-diagnosed once
+        legacy = {k: good[k] for k in ("path", "size", "mtime", "ctime",
+                                      "sha256", "verdict", "findings")}
+        self.assertFalse(entry(old5(legacy), st, tools, path))
+        # ctime-less pre-HARDEN2 line: never reused
+        noctime = rec()
+        del noctime["ctime"]
+        self.assertFalse(entry((noctime["size"], noctime["mtime"], None,
+                                noctime.get("sha256"), noctime), st, tools,
+                               path))
+        # line without a hash while one is now known: re-diagnosed once
+        nosha = rec()
+        del nosha["sha256"]
+        self.assertFalse(entry((nosha["size"], nosha["mtime"], nosha["ctime"],
+                                None, nosha), st, tools, path))
+        # same-size rewrite restoring mtime (new ctime): re-diagnosed
+        swapped = rec(ctime=(getattr(st, "st_ctime_ns", 0) or 0) + 1)
+        self.assertFalse(entry(old5(swapped), st, tools, path))
+        # Windows-style stale reuse: same size, restored mtime AND a ctime
+        # that matches (creation time never changes there). Stat-only logic
+        # would reuse the forged line; the content hash refuses it.
+        with open(path, "wb") as fh:
+            fh.write(b"w" * 100)
+        st2 = os.stat(path)
+        forged = rec(size=st2.st_size, mtime=st2.st_mtime_ns,
+                     ctime=st2.st_ctime_ns,
+                     sha256=hashlib.sha256(b"v" * 100).hexdigest())
+        self.assertEqual((forged["size"], forged["mtime"], forged["ctime"]),
+                         (st2.st_size, st2.st_mtime_ns,
+                          getattr(st2, "st_ctime_ns", 0)))
+        self.assertFalse(entry(old5(forged), st2, tools, path))
+        # transient ERROR never reused even on a full identity match
+        err = rec(verdict="ERROR")
+        self.assertFalse(entry(old5(err), st, tools, path))
 
     def test_source_stat_has_ctime(self):
         """Archive resume keys on (size, mtime_ns, ctime_ns), not (size, mtime)."""
@@ -361,7 +437,11 @@ class Harden2(unittest.TestCase):
                       "point the agent at an explicit --exclude-list re-scan (G6)")
         n, rel = listable(state)
         self.assertEqual(n, 1)
-        self.assertEqual(rel, os.path.join("plans", "01-repair", "repair-list.csv"))
+        # absolute: sibling scans inherit the caller's cwd, so a
+        # state-relative path would resolve against the wrong directory
+        self.assertTrue(os.path.isabs(rel))
+        self.assertEqual(rel, os.path.join(state_dir, "plans", "01-repair",
+                                           "repair-list.csv"))
         # header-only (all OK) -> nothing to forward
         with open(os.path.join(rdir, "repair-list.csv"), "w", encoding="utf-8",
                   newline="") as fh:
@@ -374,8 +454,8 @@ class Harden2(unittest.TestCase):
             self.assertIn("--exclude-list", con.ALLOWLIST[stage])
             self.assertIn("--exclude-list", con.SCAN_ONLY_OPTS[stage])
         self.assertIn("--exclude-list", con.OPT_WITH_VALUE)
-        self.assertTrue(con.check_stage_opts("organize", ["--exclude-list", rel]) is None
-                        or True)
+        self.assertIsNone(con.check_stage_opts("organize",
+                                               ["--exclude-list", rel]))
         # and the report points the agent at the explicit re-scan (no auto)
         with open(os.path.join(state_dir, "consolidate.json"), "w",
                   encoding="utf-8") as fh:
@@ -399,6 +479,9 @@ class Harden2(unittest.TestCase):
         rep = json.loads(buf.getvalue())
         self.assertEqual(rep.get("repair_first", {}).get("count"), 1)
         self.assertIn("--exclude-list", rep.get("repair_first", {}).get("hint", ""))
+        self.assertIn(os.path.join(state_dir, "plans", "01-repair",
+                                   "repair-list.csv"),
+                      rep.get("repair_first", {}).get("hint", ""))
 
 
 if __name__ == "__main__":

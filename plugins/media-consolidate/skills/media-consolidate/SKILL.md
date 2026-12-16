@@ -117,7 +117,7 @@ consolidate.py undo --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--qu
 # apply writes no journal (nothing to revert); legacy pending_undo records
 # without journal SHAs cannot confirm (re-run the dry-run).
 # Repair-first: rescan dedup/organize/sensitive/convert with
-# --exclude-list plans/01-repair/repair-list.csv to hold broken files out
+# --exclude-list <absolute path from the report> to hold broken files out
 # (explicit; the report prints the count + hint). One --state-file is
 # namespaced per stage (<stem>-<stage><ext>).
 consolidate.py report --state STATE [--shareable]
