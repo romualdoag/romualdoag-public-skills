@@ -45,3 +45,10 @@ A PR that touches the area must show (test or explanation) that it does not repe
   the same `lane:` in parallel; move the board card (Todo -> In Progress -> Done). (#76 #84 started blocked)
 - **P17 CI green is not a review.** Reviewers read the full diff + surrounding code, run all suites,
   do fail-before swaps, and test combinations of overlapping PRs before merging.
+- **P18 Reconcile merges never drop shipped cards.** A "reconcile: keep main's X files" merge that
+  reapplies pre-card versions of a file silently reverts a closed card (e.g. #253 re-applied
+  pre-#223 `classify.py`/`scan.py`/`run_tests.py`/SKILL.md, wiping S-GPUMEM #223/#224 from main while
+  CI stayed green). Reconcile by applying the card's diff onto the current file (keep both sides'
+  later changes: review_app, identity, session-level provider read-back), keep the card's tests +
+  docs, and prove it: the card's suite passes and a pinned-symbols check (`tests/check_repo.py`
+  closed-card API surface) fails on the reverted code. (#286)

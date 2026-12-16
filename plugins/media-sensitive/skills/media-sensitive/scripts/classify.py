@@ -16,6 +16,7 @@ Keys are file basenames; frame numbers are the 0-based index in time order after
 """
 import json
 import os
+import re
 import sys
 import threading
 
@@ -57,6 +58,92 @@ GPU_EP_FOR = {
 }
 GPU_AUTO_ORDER = ("cuda", "dml", "coreml")
 CPU_EP = "CPUExecutionProvider"
+
+# S-GPUMEM (#223): one shared session per model, so N --jobs threads infer
+# on the same CUDA context. The arena grows at the concurrency peak and never
+# shrinks, so concurrent runs OOM where serial ones fit: GPU inference is
+# gated to GPU_INFER_CONCURRENCY_DEFAULT simultaneous session.run calls
+# (opt-in higher with --gpu-concurrency), and the CUDA arena is capped by
+# behaviour, not by hope: kSameAsRequested (grow only by what was asked,
+# never by doubling) plus an optional gpu_mem_limit byte cap.
+GPU_INFER_CONCURRENCY_DEFAULT = 1
+CUDA_ARENA_EXTEND_STRATEGY = "kSameAsRequested"
+
+
+def parse_gpu_mem_limit(value):
+    """CUDA arena cap in bytes (S-GPUMEM #223): None/'' -> None (no cap);
+    int -> bytes; '8GB'/'512MB'/'1024KB'/'123' (case-insensitive, spaces
+    allowed). Raises ValueError on anything else (including 0/negatives)."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise ValueError("bad --gpu-mem-limit: %r (need e.g. 8GB, 512MB, or bytes)" % (value,))
+    if isinstance(value, int):
+        if value < 1:
+            raise ValueError("bad --gpu-mem-limit: %r (must be >= 1 byte)" % (value,))
+        return value
+    s = str(value).strip()
+    if not s:
+        return None
+    m = re.match(r"^([0-9]+(?:\.[0-9]+)?)\s*([kKmMgG]?[bB]?)?$", s)
+    if not m:
+        raise ValueError("bad --gpu-mem-limit: %r (need e.g. 8GB, 512MB, or bytes)" % (value,))
+    mult = {"": 1, "b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3}
+    unit = (m.group(2) or "").lower()
+    if unit not in mult:
+        raise ValueError("bad --gpu-mem-limit: %r (need e.g. 8GB, 512MB, or bytes)" % (value,))
+    out = int(float(m.group(1)) * mult[unit])
+    if out < 1:
+        raise ValueError("bad --gpu-mem-limit: %r (must be >= 1 byte)" % (value,))
+    return out
+
+
+def cuda_provider_options(gpu_mem_limit=None, arena_extend_strategy=None):
+    """CUDAExecutionProvider options dict (S-GPUMEM #223). The arena never
+    doubles on a peak: kSameAsRequested unless overridden; the byte cap is
+    included only when set (onnxruntime wants it as a string)."""
+    opts = {"arena_extend_strategy": arena_extend_strategy or CUDA_ARENA_EXTEND_STRATEGY}
+    if gpu_mem_limit is not None:
+        opts["gpu_mem_limit"] = str(int(gpu_mem_limit))
+    return opts
+
+
+def build_session_providers(gpu_used, gpu_mem_limit=None, arena_extend_strategy=None):
+    """Provider list for InferenceSession (S-GPUMEM #223). CUDA carries its
+    (name, options) tuple first + CPU fallback, so a missing kernel still
+    runs; every other backend keeps the plain provider names."""
+    if gpu_used == "cuda":
+        return [("CUDAExecutionProvider",
+                 cuda_provider_options(gpu_mem_limit, arena_extend_strategy)),
+                CPU_EP]
+    if gpu_used == "cpu":
+        return [CPU_EP]
+    return [GPU_EP_FOR[gpu_used], CPU_EP]
+
+
+class InferenceGate:
+    """Cap on simultaneous GPU session.run calls (S-GPUMEM #223).
+
+    One backend (one shared session pair) serves every --jobs worker thread;
+    the gate serialises the GPU runs so the CUDA arena peaks at `limit`
+    concurrent inferences instead of `--jobs`. CPU inference never goes
+    through the gate. No onnxruntime needed: pure threading, CI-testable.
+    """
+
+    def __init__(self, concurrency=GPU_INFER_CONCURRENCY_DEFAULT):
+        if isinstance(concurrency, bool) or not isinstance(concurrency, int) \
+                or concurrency < 1:
+            raise ValueError("gpu concurrency must be an int >= 1, got %r" % (concurrency,))
+        self.limit = concurrency
+        self._sem = threading.Semaphore(concurrency)
+
+    def __enter__(self):
+        self._sem.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self._sem.release()
+        return False
 
 
 def normalize_gpu_provider(value):
@@ -103,20 +190,31 @@ class BackendUnavailable(Exception):
 class MockBackend:
     name = "mock"
 
-    def __init__(self, path, second_opinion=True, gpu_provider="cpu"):
+    def __init__(self, path, second_opinion=True, gpu_provider="cpu",
+                 gpu_concurrency=GPU_INFER_CONCURRENCY_DEFAULT, gpu_mem_limit=None,
+                 arena_extend_strategy=None):
         with open(path, encoding="utf-8") as fh:
             data = json.load(fh)
         self.files = data.get("files", {})
         self.second_on = data.get("second_opinion", True) and second_opinion
-        # Mock ignores execution: scores come from JSON. The flag is still
+        # Mock ignores execution: scores come from JSON. The flags are still
         # validated + recorded so `--gpu-provider` never changes mock verdicts
         # and a provider change still invalidates the resume journal.
         self.gpu_requested = normalize_gpu_provider(gpu_provider)
+        if isinstance(gpu_concurrency, bool) or not isinstance(gpu_concurrency, int) \
+                or gpu_concurrency < 1:
+            raise ValueError("--gpu-concurrency must be >= 1, got %r" % (gpu_concurrency,))
+        self.gpu_concurrency = gpu_concurrency
+        self.gpu_mem_limit = parse_gpu_mem_limit(gpu_mem_limit)
+        self.arena_extend_strategy = arena_extend_strategy or CUDA_ARENA_EXTEND_STRATEGY
         self.providers = [CPU_EP]
         self.gpu_used = "cpu"
         self.gpu_warning = None
         self.info = {"backend": "mock", "gpu_provider": self.gpu_requested,
-                     "gpu_used": "cpu", "execution_providers": [CPU_EP]}
+                     "gpu_used": "cpu", "execution_providers": [CPU_EP],
+                     "gpu_concurrency": self.gpu_concurrency,
+                     "gpu_mem_limit": self.gpu_mem_limit,
+                     "arena_extend_strategy": self.arena_extend_strategy}
         self.call_log = data.get("call_log")  # tests: JSON-lines file of every frame handed to the classifier
         self._lock = threading.Lock()  # S-PAR: one line per frame stays intact under --jobs N
 
@@ -130,6 +228,11 @@ class MockBackend:
             base = {k: v for k, v in spec.items() if k != "frames"}
         rec = dict(base)
         rec.update(spec.get("frames", {}).get(str(idx), {}))
+        if rec.get("error") is not None:
+            # S-GPUMEM (#223) test seam: fail this frame like a CUDA error
+            # (illegal memory access, CUDNN_STATUS_EXECUTION_FAILURE) so the
+            # scan's per-unit tolerance is exercisable without a GPU.
+            raise RuntimeError(str(rec["error"]))
         out = {"det_core": float(rec.get("det_core", 0.0)), "det_body": float(rec.get("det_body", 0.0)),
                "det_covered": float(rec.get("det_covered", 0.0)), "top": rec.get("top"),
                "second": None}
@@ -222,7 +325,8 @@ class RealBackend:
         return sess, list(sess.get_providers())
 
     def __init__(self, models_dir, manifest=fm.DEFAULT_MANIFEST, second_opinion=True,
-                 gpu_provider="cpu"):
+                 gpu_provider="cpu", gpu_concurrency=GPU_INFER_CONCURRENCY_DEFAULT,
+                 gpu_mem_limit=None, arena_extend_strategy=None):
         try:
             import numpy as np
             import onnxruntime as ort
@@ -243,17 +347,31 @@ class RealBackend:
         except Exception:
             available = [CPU_EP]
         self.gpu_requested = normalize_gpu_provider(gpu_provider)
+        if isinstance(gpu_concurrency, bool) or not isinstance(gpu_concurrency, int) \
+                or gpu_concurrency < 1:
+            raise ValueError("--gpu-concurrency must be >= 1, got %r" % (gpu_concurrency,))
+        self.gpu_concurrency = gpu_concurrency
+        self.gpu_mem_limit = parse_gpu_mem_limit(gpu_mem_limit)
+        self.arena_extend_strategy = arena_extend_strategy or CUDA_ARENA_EXTEND_STRATEGY
         _providers, _sel, self.gpu_warning = resolve_execution_providers(
             self.gpu_requested, available)
+        # Session providers carry the S-GPUMEM (#223) CUDA arena options and
+        # the #238 session-level read-back stays on _mk_session below: the
+        # recorded providers are what the session reports, never the request.
+        self.session_providers = build_session_providers(
+            _sel, self.gpu_mem_limit, self.arena_extend_strategy)
         opts = ort.SessionOptions()
         opts.log_severity_level = 3
         self.det, det_eps = self._mk_session(
-            ort, opts, fm.model_path(models_dir, self.entries["detector"]), _providers)
+            ort, opts, fm.model_path(models_dir, self.entries["detector"]),
+            self.session_providers if _sel == "cuda" else _providers)
         self.sec = None
         sec_eps = []
         if second_opinion:
             e = self.entries["second-opinion"]
-            self.sec, sec_eps = self._mk_session(ort, opts, fm.model_path(models_dir, e), _providers)
+            self.sec, sec_eps = self._mk_session(
+                ort, opts, fm.model_path(models_dir, e),
+                self.session_providers if _sel == "cuda" else _providers)
             self.pre = e["preprocess"]
         if self.sec is not None and set(sec_eps) != set(det_eps):
             raise BackendUnavailable("detector and second-opinion sessions disagree on providers "
@@ -275,7 +393,56 @@ class RealBackend:
         self.info = {"backend": "onnx",
                      "models": {r: {"name": e["name"], "sha256": e["sha256"]} for r, e in self.entries.items()},
                      "gpu_provider": self.gpu_requested, "gpu_used": self.gpu_used,
-                     "execution_providers": list(self.providers)}
+                     "execution_providers": list(self.providers),
+                     "gpu_concurrency": self.gpu_concurrency,
+                     "gpu_mem_limit": self.gpu_mem_limit,
+                     "arena_extend_strategy": self.arena_extend_strategy}
+        # S-GPUMEM (#223): one shared session pair for every --jobs thread.
+        # GPU runs go through the gate (default 1 at a time); a GPU failure
+        # (CUDA error, cuDNN failure, OOM) warns once, retries the batch on
+        # CPU-only sessions, and latches to CPU for the rest of the run: an
+        # inference error never kills the scan. CPU-only runs need no gate
+        # and no fallback sessions.
+        self._gate = InferenceGate(self.gpu_concurrency) if self.gpu_used != "cpu" else None
+        self._cpu_latched = False
+        self._latch_lock = threading.Lock()
+        self.det_cpu = self.sec_cpu = None
+        if self.gpu_used != "cpu":
+            cpu_opts = ort.SessionOptions()
+            cpu_opts.log_severity_level = 3
+            self.det_cpu, _ = self._mk_session(
+                ort, cpu_opts, fm.model_path(models_dir, self.entries["detector"]), [CPU_EP])
+            if second_opinion:
+                self.sec_cpu, _ = self._mk_session(
+                    ort, cpu_opts, fm.model_path(models_dir, e), [CPU_EP])
+
+    def _guarded_run(self, sess, cpu_sess, feed, what, input_name=None):
+        """One session.run: gated + GPU-fallible, CPU always available (S-GPUMEM #223).
+
+        GPU path serialises through the gate; a GPU exception retries this
+        batch on the CPU session and latches the backend to CPU (warn once).
+        CPU-only backends (cpu_sess None) run straight through."""
+        if input_name is None:
+            input_name = sess.get_inputs()[0].name
+        if cpu_sess is None or getattr(self, "gpu_used", "cpu") == "cpu":
+            return sess.run(None, {input_name: feed})[0]
+        if getattr(self, "_cpu_latched", False):
+            return cpu_sess.run(None, {input_name: feed})[0]
+        gate = getattr(self, "_gate", None)  # set whenever a GPU backend is in use (never None here)
+        if gate is None:
+            return sess.run(None, {input_name: feed})[0]
+        with gate:
+            try:
+                return sess.run(None, {input_name: feed})[0]
+            except Exception as exc:
+                with self._latch_lock:
+                    first = not self._cpu_latched
+                    self._cpu_latched = True
+                if first:
+                    sys.stderr.write(
+                        "warning: GPU inference failed (%s: %s); retrying this batch on CPU "
+                        "and staying on CPU for the rest of this run\n" % (what, exc))
+                return cpu_sess.run(None, {input_name: feed})[0]
 
     def _pre_det(self, png):
         np = self.np
@@ -284,13 +451,13 @@ class RealBackend:
         return x.astype(np.float32) / 255.0
 
     def _detect(self, png):
-        out = self.det.run(None, {self.det.get_inputs()[0].name: self._pre_det(png)[None]})[0]
-        return summarize(decode_yolo(out))
+        return summarize(decode_yolo(self._guarded_run(
+            self.det, getattr(self, "det_cpu", None), self._pre_det(png)[None], "detector")))
 
     def _detect_batch(self, pngs):
         """One session.run for the whole batch (S-PERF #215)."""
         x = self.np.stack([self._pre_det(p) for p in pngs])
-        out = self.det.run(None, {self.det.get_inputs()[0].name: x})[0]
+        out = self._guarded_run(self.det, getattr(self, "det_cpu", None), x, "detector")
         return [summarize(decode_yolo(out[i:i + 1])) for i in range(len(pngs))]
 
     def _pre_sec(self, png):
@@ -302,7 +469,9 @@ class RealBackend:
         return x.transpose(2, 0, 1).astype(np.float32)
 
     def _second(self, png):
-        logits = self.sec.run(None, {self.sec.get_inputs()[0].name: self._pre_sec(png)[None]})[0].reshape(-1)
+        logits = self._guarded_run(
+            self.sec, getattr(self, "sec_cpu", None), self._pre_sec(png)[None],
+            "second-opinion").reshape(-1)
         if logits.size != 2:
             raise RuntimeError("second-opinion model returned %d outputs, expected 2" % logits.size)
         return float(softmax(logits)[self.pre["nsfw_index"]])
@@ -310,7 +479,7 @@ class RealBackend:
     def _second_batch(self, pngs):
         """One session.run for the whole batch (S-PERF #215)."""
         x = self.np.stack([self._pre_sec(p) for p in pngs])
-        logits = self.sec.run(None, {self.sec.get_inputs()[0].name: x})[0]
+        logits = self._guarded_run(self.sec, getattr(self, "sec_cpu", None), x, "second-opinion")
         if logits.ndim != 2 or logits.shape[0] != len(pngs) or logits.shape[1] != 2:
             raise RuntimeError("second-opinion model returned shape %s, expected (%d, 2)"
                                % (logits.shape, len(pngs)))
@@ -341,8 +510,12 @@ class RealBackend:
         return out
 
 
-def load_backend(mock=None, models_dir=None, second_opinion=True, gpu_provider="cpu"):
+def load_backend(mock=None, models_dir=None, second_opinion=True, gpu_provider="cpu",
+                 gpu_concurrency=GPU_INFER_CONCURRENCY_DEFAULT, gpu_mem_limit=None,
+                 arena_extend_strategy=None):
     if mock:
-        return MockBackend(mock, second_opinion, gpu_provider)
+        return MockBackend(mock, second_opinion, gpu_provider, gpu_concurrency, gpu_mem_limit,
+                           arena_extend_strategy)
     return RealBackend(models_dir or fm.default_models_dir(), second_opinion=second_opinion,
-                       gpu_provider=gpu_provider)
+                       gpu_provider=gpu_provider, gpu_concurrency=gpu_concurrency,
+                       gpu_mem_limit=gpu_mem_limit, arena_extend_strategy=arena_extend_strategy)

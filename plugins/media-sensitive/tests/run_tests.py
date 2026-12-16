@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import types as _types
 import unittest.mock as _mock
@@ -584,13 +585,16 @@ def gpu_provider_tests(work):
             # P8-CORRECT (#238): sessions report their EFFECTIVE providers; a
             # FakeSess carrying the requested-but-unusable backend simulates the
             # silent onnxruntime CPU fallback (get_available_providers still
-            # lists it, get_providers does not).
+            # lists it, get_providers does not). Real get_providers() returns
+            # plain EP names, never (name, options) tuples, so normalize to
+            # names here (S-GPUMEM #223 passes CUDA with arena options).
+            names = [(p[0] if isinstance(p, tuple) else p) for p in (providers or [])]
             if _FakeSess._force_cpu:
                 self._effective = ["CPUExecutionProvider"]
             else:
-                self._effective = (["CPUExecutionProvider"] if "CUDAExecutionProvider" in (providers or [])
+                self._effective = (["CPUExecutionProvider"] if "CUDAExecutionProvider" in names
                                    and "CUDAExecutionProvider" not in _FakeOrt.available
-                                   else list(providers or []))
+                                   else names)
 
         def get_providers(self):
             return list(self._effective)
@@ -676,11 +680,18 @@ def gpu_provider_tests(work):
                   and b.gpu_warning and "session level" in b.gpu_warning, str(b.info))
             seen.clear()  # the fallback backend above built 2 sessions; wiring check needs exactly 2
             b = cl.RealBackend(work, gpu_provider="cuda")
-            check("gpu: RealBackend passes [CUDA, CPU] to both sessions",
-                  seen == [["CUDAExecutionProvider", "CPUExecutionProvider"]] * 2, str(seen))
-            check("gpu: RealBackend records request/use/providers, no warning when present",
+            check("gpu: RealBackend passes [CUDA+options, CPU] to both sessions (+ CPU fallbacks)",
+                  len(seen) == 4
+                  and all(len(s) == 2 and s[0][0] == "CUDAExecutionProvider"
+                          and s[0][1].get("arena_extend_strategy") == "kSameAsRequested"
+                          and s[1] == "CPUExecutionProvider" for s in seen[:2])
+                  and seen[2:] == [["CPUExecutionProvider"]] * 2, str(seen))
+            check("gpu: RealBackend records request/use/providers + knobs, no warning when present",
                   b.info.get("gpu_provider") == "cuda" and b.info.get("gpu_used") == "cuda"
-                  and b.info.get("execution_providers") == ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                  and b.info.get("execution_providers")[0] == "CUDAExecutionProvider"
+                  and b.info.get("gpu_concurrency") == 1
+                  and b.info.get("gpu_mem_limit") is None
+                  and b.info.get("arena_extend_strategy") == "kSameAsRequested"
                   and not b.gpu_warning, str(b.info))
             _FakeOrt.available = ["CPUExecutionProvider"]
             seen.clear()
@@ -694,6 +705,263 @@ def gpu_provider_tests(work):
         else:
             sys.modules["onnxruntime"] = real_ort
         fm.load_manifest, fm.cached_ok, fm.model_path = real_manifest, real_cached, real_path
+
+
+def gpumem_tests(work):
+    """S-GPUMEM (#223): CUDA OOM with --jobs high + an inference error killing
+    the run. Fix: a GPU inference concurrency gate (default 1, opt-in),
+    CUDA provider options (arena kSameAsRequested + configurable
+    gpu_mem_limit), per-unit inference-error tolerance (warn; never kills the
+    run), and resume by effective behaviour (new settings keys with
+    default-equivalent values reuse the journal). Fails on the previous
+    scripts: boom.jpg scores sensitive instead of failing only its unit, a
+    pre-#223 journal reprocesses everything, --gpu-concurrency is refused
+    (argparse exits 2), and cl.parse_gpu_mem_limit/InferenceGate do not
+    exist."""
+    lib = os.path.join(work, "gpumem_lib")
+    img(os.path.join(lib, "ok.jpg"))
+    img(os.path.join(lib, "boom.jpg"))
+    img(os.path.join(lib, "clean.jpg"))
+    mock = write_json(os.path.join(work, "gpumem_mock.json"), {"files": {
+        "ok.jpg": {"det_core": 0.8, "second": 0.7},
+        "boom.jpg": {"det_core": 0.9, "second": 0.9,
+                     "error": "CUDA failure 700: an illegal memory access was encountered"},
+        "clean.jpg": {"det_core": 0.02, "second": 0.05}}})
+    base = ["--min-age", "0", "--progress", "off"]
+    ref_out = os.path.join(work, "gpumem_ref")
+    r = scan([lib], ref_out, mock, base)
+    check("gpumem: an inference error fails only its unit (run exits 0)",
+          r.returncode == 0, "rc=%s err=%s" % (r.returncode, r.stderr[-300:]))
+    if r.returncode != 0:
+        return
+    plan = plan_of(ref_out)
+    by = {os.path.basename(u["files"][0]["path"]): u for u in plan["units"]}
+    check("gpumem: the failed unit lands in review with an inference note",
+          by["boom.jpg"]["tier"] == "review"
+          and any("inference failed" in n for n in by["boom.jpg"]["notes"]),
+          str(by["boom.jpg"]["notes"]))
+    check("gpumem: sibling units are unaffected by the failed one",
+          by["ok.jpg"]["tier"] == "sensitive" and by["clean.jpg"]["tier"] == "safe")
+    check("gpumem: the failure warns on stderr (basename only, no library path)",
+          "boom.jpg" in r.stderr and "gpumem_lib" not in r.stderr, r.stderr[-300:])
+    j4 = os.path.join(work, "gpumem_j4")
+    r4 = scan([lib], j4, mock, base + ["--jobs", "4"])
+    check("gpumem: error under --jobs 4 still exits 0 with identical verdicts",
+          r4.returncode == 0
+          and sorted((u["id"], u["tier"]) for u in plan_of(j4)["units"])
+          == sorted((u["id"], u["tier"]) for u in plan["units"]),
+          "rc=%s err=%s" % (r4.returncode, r4.stderr[-300:]))
+    # ---- GPU memory knobs: conservative default, opt-in -------------------
+    gout = os.path.join(work, "gpumem_flags")
+    r = scan([lib], gout, mock, base + ["--gpu-concurrency", "4", "--gpu-mem-limit", "1GB"])
+    check("gpumem: --gpu-concurrency/--gpu-mem-limit run on a CPU-only mock box",
+          r.returncode == 0, "rc=%s err=%s" % (r.returncode, r.stderr[-300:]))
+    if r.returncode != 0:
+        return
+    clf = plan_of(gout)["settings"]["classifier"]
+    check("gpumem: GPU knobs are recorded in plan.json",
+          clf.get("gpu_concurrency") == 4 and clf.get("gpu_mem_limit") == 1024 ** 3
+          and clf.get("arena_extend_strategy") == "kSameAsRequested", str(clf))
+    check("gpumem: the knobs never change mock verdicts",
+          sorted((u["id"], u["tier"]) for u in plan_of(gout)["units"])
+          == sorted((u["id"], u["tier"]) for u in plan["units"]))
+    check("gpumem: --gpu-concurrency 0 is refused",
+          scan([lib], os.path.join(work, "gpumem_c0"), mock,
+               base + ["--gpu-concurrency", "0"]).returncode == 2)
+    bad = scan([lib], os.path.join(work, "gpumem_badmem"), mock,
+               base + ["--gpu-mem-limit", "bogus"])
+    check("gpumem: a bad --gpu-mem-limit is refused (names the flag)",
+          bad.returncode != 0 and "gpu-mem-limit" in (bad.stderr + bad.stdout),
+          "rc=%s err=%s" % (bad.returncode, (bad.stderr + bad.stdout)[-200:]))
+    # ---- resume by effective behaviour: a pre-#223 journal reuses --------
+    jout = os.path.join(work, "gpumem_journal")
+    r = scan([lib], jout, mock, base)
+    check("gpumem: journal run ok", r.returncode == 0, r.stderr[-300:])
+    if r.returncode != 0:
+        return
+    jpath = os.path.join(jout, "units.jsonl")
+    lines = open(jpath, encoding="utf-8").read().splitlines()
+    head = json.loads(lines[0])
+    st = head["settings"]
+    for k in ("hwaccel", "hwaccel_used", "dense_rate"):  # added after resume shipped
+        st.pop(k, None)
+    cinfo = st.get("classifier", {})
+    for k in ("gpu_provider", "gpu_used", "execution_providers",
+              "gpu_concurrency", "gpu_mem_limit", "arena_extend_strategy"):
+        cinfo.pop(k, None)
+    lines[0] = json.dumps(head, sort_keys=True)
+    with open(jpath, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    before = open(os.path.join(jout, "plan.json"), "rb").read()
+    r = scan([lib], jout, mock, base)
+    check("gpumem: pre-#223 journal (no hwaccel/gpu keys) resumes, not reprocesses",
+          r.returncode == 0 and "reusing 3/3 units" in r.stderr, r.stderr[-300:])
+    check("gpumem: resumed run == fresh run (byte-identical plan.json)",
+          open(os.path.join(jout, "plan.json"), "rb").read() == before)
+    # ---- pure knobs: parsing + provider options (no onnxruntime) ---------
+    parse = cl.parse_gpu_mem_limit
+    check("gpumem: mem limit parses GB/MB/KB/bytes, empty -> None",
+          parse(None) is None and parse("") is None
+          and parse("8GB") == 8 * 1024 ** 3 and parse("512MB") == 512 * 1024 ** 2
+          and parse("1024KB") == 1024 * 1024 and parse("123") == 123
+          and parse(" 2 gb ") == 2 * 1024 ** 3 and parse(7) == 7)
+    bad_n = 0
+    for v in ("abc", "8XB", "0", "-1", "1.5XB", 0, -5):
+        try:
+            parse(v)
+        except ValueError:
+            bad_n += 1
+    check("gpumem: bad mem limits refused (ValueError)", bad_n == 7, "bad=%d" % bad_n)
+    opts = cl.cuda_provider_options()
+    check("gpumem: CUDA arena defaults to kSameAsRequested, no mem cap",
+          opts.get("arena_extend_strategy") == "kSameAsRequested"
+          and "gpu_mem_limit" not in opts, str(opts))
+    opts = cl.cuda_provider_options(gpu_mem_limit=parse("1GB"))
+    check("gpumem: CUDA provider options carry the mem cap as a string",
+          opts.get("gpu_mem_limit") == str(1024 ** 3)
+          and opts.get("arena_extend_strategy") == "kSameAsRequested", str(opts))
+    prov = cl.build_session_providers("cpu")
+    check("gpumem: CPU builds a plain CPU session list",
+          prov == ["CPUExecutionProvider"], str(prov))
+    prov = cl.build_session_providers("cuda", gpu_mem_limit=parse("1GB"))
+    check("gpumem: CUDA builds (EP, options) + CPU fallback",
+          len(prov) == 2 and prov[0][0] == "CUDAExecutionProvider"
+          and prov[0][1].get("gpu_mem_limit") == str(1024 ** 3)
+          and prov[1] == "CPUExecutionProvider", str(prov))
+    # ---- the gate caps simultaneous GPU runs (threads, no GPU needed) ----
+    try:
+        cl.InferenceGate(0)
+        gate_bad = False
+    except ValueError:
+        gate_bad = True
+    check("gpumem: gate refuses concurrency < 1", gate_bad)
+    gate = cl.InferenceGate(2)
+    state = {"cur": 0, "max": 0, "done": 0}
+    glock = threading.Lock()
+
+    def _grab():
+        with gate:
+            with glock:
+                state["cur"] += 1
+                state["max"] = max(state["max"], state["cur"])
+            time.sleep(0.05)
+            with glock:
+                state["cur"] -= 1
+                state["done"] += 1
+    ts = [threading.Thread(target=_grab) for _ in range(8)]
+    for t in ts:
+        t.start()
+    for t in ts:
+        t.join(60)
+    check("gpumem: gate serialises GPU inference to the limit (max<=2, all done)",
+          state["max"] <= 2 and state["done"] == 8, str(state))
+    # ---- stubbed RealBackend: GPU failure retries on CPU and latches ----
+    real_ort, real_manifest, real_cached, real_path = sys.modules.get("onnxruntime"), \
+        fm.load_manifest, fm.cached_ok, fm.model_path
+    track = {"cur": 0, "max": 0}
+    tlock = threading.Lock()
+    fails = {"gpu": True}
+
+    class _FakeInput:
+        name = "in"
+
+    class _FakeSess:
+        def __init__(self, path, opts, providers=None):
+            provs = list(providers or [])
+            self.is_gpu = any((p[0] if isinstance(p, tuple) else p) != "CPUExecutionProvider"
+                              for p in provs)
+
+        def get_inputs(self):
+            return [_FakeInput()]
+
+        def get_providers(self):
+            # session-level read-back (#238): report the requested providers
+            return ["CUDAExecutionProvider", "CPUExecutionProvider"] if self.is_gpu \
+                else ["CPUExecutionProvider"]
+
+        def run(self, names, feed):
+            import numpy as np
+            arr = list(feed.values())[0]
+            if self.is_gpu and fails["gpu"]:
+                raise RuntimeError("CUDA failure 700: an illegal memory access was encountered")
+            if self.is_gpu:
+                with tlock:
+                    track["cur"] += 1
+                    track["max"] = max(track["max"], track["cur"])
+                time.sleep(0.02)
+                with tlock:
+                    track["cur"] -= 1
+            if arr.ndim == 4 and arr.shape[2] == 320:
+                return [np.zeros((1, 4 + len(cl.NUDENET_LABELS), 1), dtype=np.float32)]
+            return [np.zeros(2, dtype=np.float32)]
+
+    class _FakeOpts:
+        log_severity_level = 3
+
+    class _FakeOrt:
+        SessionOptions = _FakeOpts
+        InferenceSession = _FakeSess
+        available = ["CUDAExecutionProvider", "CPUExecutionProvider"]
+
+        @staticmethod
+        def get_available_providers():
+            return list(_FakeOrt.available)
+
+    fake_entries = [
+        {"name": "det", "role": "detector", "default": True, "sha256": "0" * 64},
+        {"name": "sec", "role": "second-opinion", "default": True, "sha256": "1" * 64,
+         "preprocess": {"size": 8, "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5], "nsfw_index": 1}}]
+    sys.modules["onnxruntime"] = _FakeOrt
+    fm.load_manifest = lambda manifest=None: fake_entries
+    fm.cached_ok = lambda models_dir, e: (True, "")
+    fm.model_path = lambda models_dir, e: os.path.join(work, "fake.onnx")
+    try:
+        import numpy  # noqa: F401 - the backend needs the real numpy, like production
+        have_np = True
+    except ImportError:
+        have_np = False
+    try:
+        if not have_np:
+            check("gpumem: stubbed GPU retry needs numpy (skipped here, covered where installed)", True)
+        else:
+            b = cl.RealBackend(work, gpu_provider="cuda", gpu_concurrency=1)
+            check("gpumem: stubbed GPU backend records the knobs, no warning on CPU-missing path",
+                  b.gpu_used == "cuda" and not b.gpu_warning
+                  and b.info.get("gpu_concurrency") == 1
+                  and b.info.get("gpu_mem_limit") is None
+                  and b.info.get("arena_extend_strategy") == "kSameAsRequested", str(b.info))
+            import io
+            import contextlib
+            png = os.path.join(work, "gpumem_probe.png")
+            sh([FF[0], "-nostdin", "-hide_banner", "-v", "error", "-f", "lavfi",
+                "-i", "testsrc2=size=160x120", "-frames:v", "1", png])
+            buf = io.StringIO()
+            with contextlib.redirect_stderr(buf):
+                res = b.classify("ok.jpg", 0, png)
+                res2 = b.classify("ok.jpg", 0, png)
+            check("gpumem: GPU failure retries on CPU (warn once, latch, valid scores)",
+                  b._cpu_latched is True
+                  and buf.getvalue().count("GPU inference failed") == 1
+                  and res["det_core"] == 0.0 and res["second"] == 0.5
+                  and res2["second"] == 0.5, buf.getvalue()[-300:])
+            fails["gpu"] = False
+            track.update(cur=0, max=0)
+            b2 = cl.RealBackend(work, gpu_provider="cuda", gpu_concurrency=1)
+            bts = [threading.Thread(target=b2.classify, args=("ok.jpg", 0, png)) for _ in range(6)]
+            for t in bts:
+                t.start()
+            for t in bts:
+                t.join(60)
+            check("gpumem: stubbed GPU runs never overlap with concurrency 1 (max==1)",
+                  track["max"] == 1, str(track))
+    finally:
+        if real_ort is None:
+            sys.modules.pop("onnxruntime", None)
+        else:
+            sys.modules["onnxruntime"] = real_ort
+        fm.load_manifest, fm.cached_ok, fm.model_path = real_manifest, real_cached, real_path
+
+
 
 
 def cuda_runtime_tests(work):
@@ -2283,6 +2551,7 @@ def run(work):
     progress_tests(work)
     jobs_tests(work)
     gpu_provider_tests(work)
+    gpumem_tests(work)
     cuda_runtime_tests(work)
     s_perf_215_tests(work)
     resume_tests(work)
