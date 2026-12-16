@@ -270,3 +270,22 @@ reference folders and `*.photoslibrary` never touched; no network, no hooks, no 
   x1.03); a second soundtrack mixed 12 dB under the original passes on
   synthetic speech (safe direction kept: real clips reject 8/8). Full numbers in
   [references/thresholds.md](references/thresholds.md).
+
+## Exit codes
+
+Every Python CLI in this skill exits with one of these codes. The set is
+validated by the repo consistency check against the code, so a stale code set is caught (meanings stay prose).
+
+| Code | Meaning | Read next |
+|---|---|---|
+| 0 | ok: scan wrote the plan and reports; apply finished (or dry-ran); undo restored | summary.txt (counts only), then report.html and report.csv |
+| 1 | refused or error: a path inside a Photos library or a reference folder, a bad or incompatible plan, a missing tool for the requested metadata merge, or a unit that undo could not restore | the printed reason, plus plan.json and journal.jsonl |
+| 2 | usage error | the command help text |
+| 3 | partial refusal: apply (or the social quarantine) refused some groups; nothing of them was moved | report.csv and the printed REFUSED lines, then review with the user |
+| 130 | interrupted: the units journal kept every finished unit, so re-run the same command to resume | re-run the same command |
+
+Decide the next step from the machine-readable files: `plan.json`,
+`summary.txt` (counts only), `report.csv`, `report.html`,
+`cross_root_report.csv`, `journal.jsonl` with `mapping.csv`, and the
+`scan-state.json` pointer for incremental runs. The social flow reads
+`social_plan.json` and `social_review.csv` with its own `summary.txt`.

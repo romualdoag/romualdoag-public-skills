@@ -200,3 +200,23 @@ checked the file on their device. Do not replace when the repair lost content
 (truncated/decode-error salvage) without saying exactly what was lost first.
 Files inside the Photos library are not replaced this way - export, repair,
 re-import instead.
+
+## Exit codes
+
+Diagnose first: one file always exits 0, because the verdict is data, not the
+code. Read the last line (VERDICT plus explanation) or the JSON object for the
+machine-readable form. The batch and repair CLIs use the table below; the set
+is validated by the repo consistency check against the code, so a stale code set is caught (meanings stay prose).
+
+| Code | Meaning | Read next |
+|---|---|---|
+| 0 | ok: diagnose printed a verdict; the batch scan wrote its outputs; replace wrote the verified file plus the backup; the CRC rewrite wrote a new file | the diagnose JSON or VERDICT line; the scan diagnose.jsonl with stats.json, summary.txt and repair-list.csv |
+| 1 | refused or failed: an unknown diagnose option; a replace gate failed (the repair is not verified, the original changed meanwhile, or the copy or backup did not verify); the rewrite input is not a PNG or the output already exists | the printed reason; never force a refused replace by hand |
+| 2 | usage error (bad flags, not a file, a missing required value) | the command help text |
+| 3 | missing decoder: diagnose needs the multimedia tools installed | the doctor JSON report; install, then diagnose again |
+| 130 | interrupted scan: the journal kept every finished file, so re-run the same scan to resume | re-run the same command |
+
+Decide the next step from the machine-readable outputs: the diagnose JSON
+object (or its VERDICT line), `diagnose.jsonl` (one line per file),
+`stats.json`, `summary.txt` and `repair-list.csv`, which stays local because
+it names files.
