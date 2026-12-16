@@ -369,6 +369,11 @@ def main():
     jl_fh = open(jl_path, "a", encoding="utf-8")
     jlock = threading.Lock()
     running = {}  # path -> Popen, for kill-on-Ctrl+C
+    # #329 review: a worker that dequeued an item can Popen AFTER the abort
+    # path already iterated `running` (registration race) - it would escape
+    # the kill and block in communicate(). The flag closes the race: run_one
+    # checks it right after registering its child.
+    abort_ev = threading.Event()
 
     def journal(rec):
         with jlock:
@@ -446,6 +451,11 @@ def main():
                                     text=True, encoding="utf-8", errors="replace")
             with jlock:
                 running[path] = proc
+            if abort_ev.is_set():
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
             try:
                 # #292: the slow seam sleeps AFTER the child starts (while it
                 # runs), not before Popen. The old pre-Popen sleep kept the
@@ -581,6 +591,7 @@ def main():
                 # is idempotent with the KeyboardInterrupt handler below.
                 if pool is not None:
                     if sys.exc_info()[1] is not None:
+                        abort_ev.set()
                         pool.shutdown(wait=False, cancel_futures=True)
                         for fut in fut_to_idx:
                             fut.cancel()
@@ -597,6 +608,7 @@ def main():
         os.fsync(jl_fh.fileno())
         jl_fh.close()
     except KeyboardInterrupt:
+        abort_ev.set()
         if pool is not None:
             try:
                 pool.shutdown(wait=False, cancel_futures=True)
