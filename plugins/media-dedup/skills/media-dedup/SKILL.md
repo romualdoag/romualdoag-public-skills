@@ -128,10 +128,12 @@ The scan is read-only and writes `social_plan.json` (per-file size/mtime/SHA-256
 manifest, so apply refuses stale plans), `social_review.csv`
 (`path,label,group,tier,action,reason,evidence` - the media-dedup review_ui
 profile reads it directly) and `summary.txt` (counts only, no file names).
-Tiers: `confirmed` (pixel evidence: a stamp persisting across frames with a
-named platform, a stamp that moves corners, or a platform outro card) goes to
-quarantine; `likely` (downloader filename/metadata only, or a mark of unknown
-origin - editor watermarks look the same) only ever lists for review.
+Tiers: `confirmed` (pixel evidence plus an audited catalog platform: a stamp
+persisting across frames, a stamp that moves corners, or a platform outro
+card with a named *verified* platform) goes to quarantine; `likely`
+(downloader filename/metadata only, a mark of unknown origin - editor
+watermarks look the same - an `unverified` catalog entry, or a moving stamp
+with no verified platform) only ever lists for review.
 `--no-pixel` disables the frame analysis (then nothing can be `confirmed`);
 `--ocr` uses tesseract when installed to read the burned handle (recommended,
 never required - the doctor reports it). Videos with a same-stem still image
@@ -144,8 +146,10 @@ python3 -I scripts/social_apply.py SOCIAL_PLAN/social_plan.json [--only labels.c
 python3 -I scripts/social_apply.py SOCIAL_PLAN/social_plan.json --only labels.csv --apply
 python3 -I scripts/social_undo.py SOCIAL_PLAN/journal.jsonl [--dry-run]
 ```
-Without `--only` only `confirmed` rows move; with a labels.csv every
-approve-row moves (the user decided). Files go to `<root>/_social_stamp/`
+Without `--only`, a dry run lists the `confirmed` rows but `--apply` refuses
+them unreviewed; with a labels.csv every approve-row moves (the user
+decided), or pass `--allow-unreviewed` to quarantine every confirmed row
+sight unseen. Files go to `<root>/_social_stamp/`
 (or `--quarantine DIR`) with their sidecars, SHA-256 verified, journaled,
 never overwriting; stale files are refused whole and re-running is idempotent.
 Sibling scans (dedup, organize, sensitive, convert) skip `_social_stamp/`.
