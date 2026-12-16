@@ -434,6 +434,7 @@ def main():
 
     crash_after = _env_int("REPAIR_TEST_CRASH_AFTER")
     interrupt_after = _env_int("REPAIR_TEST_INTERRUPT_AFTER")
+    fail_commit_after = _env_int("REPAIR_TEST_FAIL_COMMIT_AFTER")
     # CTRL-C-POOLS #239: test-only slow seam (subprocess-visible, Windows-safe).
     slow_s = _env_float("REPAIR_TEST_SLOW_S")
 
@@ -566,17 +567,32 @@ def main():
                         if interrupt_after >= 0 and completed_units > interrupt_after:
                             raise KeyboardInterrupt(
                                 "simulated Ctrl+C (REPAIR_TEST_INTERRUPT_AFTER)")
+                        if fail_commit_after >= 0 and completed_units > fail_commit_after:
+                            raise OSError(
+                                "simulated commit failure "
+                                "(REPAIR_TEST_FAIL_COMMIT_AFTER)")
             finally:
-                # CTRL-C-POOLS #239: the interrupt path cancels + no-wait
-                # shutdown; normal completion joins (wait=True) and stops the
-                # workers (#292). sys.exc_info distinguishes them: a
-                # KeyboardInterrupt is in flight on the interrupt path.
+                # REPAIR-POOL-ERROR #329: ANY exception in the commit loop
+                # (fut.result() re-raise, journal/cache OSError, Ctrl+C) must
+                # cancel queued futures and shut down WITHOUT waiting; the old
+                # wait=True drained every queued diagnose.py (hours) before
+                # the error surfaced. Normal completion still joins
+                # (wait=True) and stops the workers (#292). Cancel/kill here
+                # is idempotent with the KeyboardInterrupt handler below.
                 if pool is not None:
-                    if isinstance(sys.exc_info()[1], KeyboardInterrupt):
+                    if sys.exc_info()[1] is not None:
                         pool.shutdown(wait=False, cancel_futures=True)
+                        for fut in fut_to_idx:
+                            fut.cancel()
+                        with jlock:
+                            for proc in list(running.values()):
+                                try:
+                                    proc.kill()
+                                except OSError:
+                                    pass
                     else:
                         pool.shutdown(wait=True)
-            pool = None
+                    pool = None
         jl_fh.flush()
         os.fsync(jl_fh.fileno())
         jl_fh.close()
@@ -622,9 +638,32 @@ def main():
         except (OSError, ValueError):
             pass
         os._exit(130)
+    except BaseException:
+        # Non-Ctrl+C failure (e.g. a commit-loop error): the journal is
+        # fsynced per committed unit, so close it cleanly and let the original
+        # exception surface immediately (no os._exit, traceback preserved).
+        try:
+            jl_fh.flush()
+            os.fsync(jl_fh.fileno())
+        except (OSError, ValueError):
+            pass
+        try:
+            jl_fh.close()
+        except (OSError, ValueError):
+            pass
+        raise
     finally:
         if pool is not None:
-            pool.shutdown(wait=True)
+            # Defensive: only reached if teardown above failed before clearing
+            # pool; an in-flight exception must never wait on queued futures
+            # (#329).
+            try:
+                if sys.exc_info()[1] is not None:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                else:
+                    pool.shutdown(wait=True)
+            except Exception:  # noqa: BLE001 - teardown must not hide the error
+                pass
     progress(force=True)
 
     cache_hits = cache.hits() - hits_before
