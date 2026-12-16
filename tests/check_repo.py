@@ -49,10 +49,13 @@ Checks:
      skill's scripts can produce (sys.exit/os._exit/SystemExit/main returns;
      message exits count as 1; test-only crash seams excluded), and the
      section must name the machine-readable file to read next
-  16. evals workflow (#295): evals.yml is dispatchable (no top-level `matrix`
-     context, every `uses:` pinned to a 40-char commit SHA, model credential
-     from `secrets`, dispatch-only) and a full on-demand run stays within the
-     US$30 ceiling; actionlint runs on the file when installed
+  16. evals workflow (#295, #332): evals.yml is dispatchable (no top-level
+     `matrix` context, every `uses:` pinned to a 40-char commit SHA, model
+     credential from `secrets`, dispatch-only), the credential is scoped to
+     the Safety cases and Router cases steps only (never job-level, so the
+     npm install and doctor --install steps do not receive it), and a full
+     on-demand run stays within the US$30 ceiling; actionlint runs on the
+     file when installed
 Python 3.9+ standard library only.
 """
 import ast
@@ -1013,6 +1016,23 @@ def check_evals_workflow():
     if "matrix." in top:
         fail("%s: top-level config references the matrix context "
              "(only jobs may use it; GitHub rejects the file)" % where)
+    # Issue #332: the paid credential must not be hoisted to a workflow-level
+    # `env:` block either — that reaches every job and step (checkout, npm
+    # install, doctor --install). Comments mention the name, so only the env
+    # block itself is inspected.
+    top_lines = top.splitlines()
+    top_env = []
+    for i, ln in enumerate(top_lines):
+        if ln.rstrip() == "env:" and not ln.startswith((" ", "\t")):
+            for nxt in top_lines[i + 1:]:
+                if nxt.strip() and not nxt.startswith((" ", "\t")):
+                    break
+                top_env.append(nxt)
+            break
+    if any("ANTHROPIC_API_KEY" in ln or "secrets." in ln for ln in top_env):
+        fail("%s: workflow-level env must not carry the model credential "
+             "(ANTHROPIC_API_KEY/secrets.); scope it to the Safety cases and "
+             "Router cases steps only" % where)
     for m in re.finditer(r"uses:\s*([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)?)@([^\s#]+)", text):
         if not re.fullmatch(r"[0-9a-f]{40}", m.group(2)):
             fail("%s: uses %s@%s is not a 40-char commit SHA "
@@ -1020,6 +1040,59 @@ def check_evals_workflow():
     if "secrets." not in jobs or "ANTHROPIC_API_KEY" not in jobs:
         fail("%s: eval job wires no model credential "
              "(pass ANTHROPIC_API_KEY from secrets)" % where)
+    # Issue #332: the paid credential must reach ONLY the two eval steps.
+    # A job-level env would also hand it to checkout, `npm install -g
+    # @anthropic-ai/claude-code` and the doctor's `--install` (third-party
+    # code), so it belongs in the step env of Safety cases / Router cases.
+    em = re.search(r"(?m)^  eval:\s*$", jobs)
+    if not em:
+        fail("%s: missing eval job" % where)
+    else:
+        eval_job = jobs[em.end():]
+        nxt = re.search(r"(?m)^  [A-Za-z0-9_-]+:\s*$", eval_job)
+        if nxt:
+            eval_job = eval_job[:nxt.start()]
+        sm = re.search(r"(?m)^    steps:\s*$", eval_job)
+        if not sm:
+            fail("%s: eval job has no steps block" % where)
+        else:
+            job_cfg, steps_text = eval_job[:sm.start()], eval_job[sm.end():]
+            if "ANTHROPIC_API_KEY" in job_cfg:
+                fail("%s: ANTHROPIC_API_KEY must not be a job-level env "
+                     "(it would reach npm install and doctor --install); "
+                     "scope it to the Safety cases and Router cases steps" % where)
+            if "secrets." in job_cfg:
+                fail("%s: secrets.* must not be at eval job level; scope the "
+                     "credential to the two eval steps" % where)
+            parts = re.split(r"(?m)^      - ", steps_text)
+            if "ANTHROPIC_API_KEY" in parts[0]:
+                fail("%s: ANTHROPIC_API_KEY appears outside a step" % where)
+            steps = parts[1:]
+            if not steps:
+                fail("%s: eval job has no steps" % where)
+            seen = {"safety": False, "router": False}
+            key_line = re.compile(
+                r"(?m)^\s+ANTHROPIC_API_KEY:\s*\$\{\{\s*secrets\.ANTHROPIC_API_KEY\s*\}\}\s*$")
+            for step in steps:
+                nm = re.search(r"(?m)^\s*name:\s*(.+)$", step)
+                um = re.search(r"(?m)^\s*uses:\s*(.+)$", step)
+                label = (nm.group(1) if nm else um.group(1) if um else "").strip().strip("\"'")
+                if label.startswith("Safety cases"):
+                    seen["safety"] = True
+                    if not key_line.search(step):
+                        fail("%s: Safety cases step must get ANTHROPIC_API_KEY "
+                             "from secrets in its step env" % where)
+                elif label.startswith("Router cases"):
+                    seen["router"] = True
+                    if not key_line.search(step):
+                        fail("%s: Router cases step must get ANTHROPIC_API_KEY "
+                             "from secrets in its step env" % where)
+                elif "ANTHROPIC_API_KEY" in step:
+                    fail("%s: step %r must not receive ANTHROPIC_API_KEY "
+                         "(only the Safety cases and Router cases eval steps do)"
+                         % (where, label or "<unnamed>"))
+            if not seen["safety"] or not seen["router"]:
+                fail("%s: eval job is missing the Safety cases / Router cases steps" % where)
     if re.search(r"(?m)^\s*push\s*:", top) or re.search(r"(?m)^\s*pull_request\s*:", top):
         fail("%s: model runs must stay workflow_dispatch-only "
              "(never on push/PR)" % where)
