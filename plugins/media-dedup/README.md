@@ -57,7 +57,7 @@ e `/plugin install media-dedup --marketplace romualdoag/romualdoag-public-skills
 ## Uso
 
 ```bash
-python3 -I skills/media-dedup/scripts/scan.py ~/Fotos ~/Importadas --out ~/plano --reference ~/Fotos
+python3 -I skills/media-dedup/scripts/scan.py ~/Importadas --out ~/plano --reference ~/Fotos
 python3 -I skills/media-dedup/scripts/cross_root_report.py ~/plano/plan.json  # qual fonte vence, por quê (só leitura)
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos            # simulação
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --apply

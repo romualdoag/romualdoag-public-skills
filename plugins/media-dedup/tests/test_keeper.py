@@ -254,6 +254,51 @@ class SidecarFlags(unittest.TestCase):
             p = self.mk(".json", json.dumps(doc))
             self.assertFalse(scan.sidecar_flags([p])[3], doc)
 
+    def test_placeholder_sidecar_time_is_never_read(self):
+        # DEDUP-SAFETY2 (P1): sidecar_time must skip cloud placeholders the
+        # way sidecar_flags does - opening one would trigger the download.
+        # Fail-before: the old code opens the .xmp and returns its date.
+        import unittest.mock as mock
+        p = self.mk(".xmp", "<x:xmpmeta><rdf:Description>"
+            "<xmp:CreateDate>2021:05:06 07:08:09</xmp:CreateDate>"
+            "</rdf:Description></x:xmpmeta>")
+        j = self.mk(".json", json.dumps({"title": "s.jpg",
+            "photoTakenTime": {"timestamp": "1620288489"}}))
+        for q in (p, j):
+            os.utime(q, (1_600_000_000, 1_600_000_000))
+        targets = {os.path.realpath(p), os.path.realpath(j)}
+
+        class FakeWin:
+            st_blocks = 8
+            st_flags = 0
+            st_file_attributes = 0x00400000  # RECALL_ON_DATA_ACCESS
+
+        real_stat = os.stat
+        sizes = {rp: real_stat(rp).st_size for rp in targets}
+
+        def fake_stat(path, *a, **k):
+            rp = os.path.realpath(path)
+            if rp in targets:
+                st = FakeWin()
+                st.st_size = sizes[rp]
+                return st
+            return real_stat(path, *a, **k)
+
+        real_open = open
+        opened = []
+
+        def spy_open(path, *a, **k):
+            if os.path.realpath(str(path)) in targets:
+                opened.append(str(path))
+            return real_open(path, *a, **k)
+
+        with mock.patch.object(os, "stat", side_effect=fake_stat), \
+                mock.patch("builtins.open", side_effect=spy_open):
+            self.assertIsNone(scan.sidecar_time([p, j]),
+                              "a placeholder sidecar must contribute no date")
+        self.assertEqual(opened, [],
+                         "a placeholder sidecar must never be opened")
+
 
 class CounterSuffix(unittest.TestCase):
     def test_year_parens_are_a_clean_name(self):

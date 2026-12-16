@@ -16,6 +16,7 @@ SYNTHETIC fixtures only, inside a temp dir. P7: HOME/XDG pointed at tmp.
 Run: python3 -I plugins/media-dedup/tests/test_path_guards.py
 """
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -170,6 +171,31 @@ class ApplyIsUnder(unittest.TestCase):
     def test_prefix_sibling_is_not_under(self):
         self.assertFalse(dapply.is_under("/m/ref2/x.jpg", "/m/ref"))
         self.assertFalse(dapply.is_under("/other/x.jpg", "/m/ref"))
+
+
+class ScanOutGuard(unittest.TestCase):
+    # DEDUP-SAFETY2 (P11): --out inside a scanned root is refused through the
+    # shared ml.path_inside (realpath + NFC + casefold), not a case-sensitive
+    # string prefix. The guard fires before any tool, so no fixtures needed.
+    def test_case_variant_out_inside_root_is_refused(self):
+        with tempfile.TemporaryDirectory(prefix="p11-out-") as tmp:
+            lib = os.path.join(tmp, "lib")
+            os.makedirs(lib)
+            out = os.path.join(tmp, "LIB", "plan")
+            r = subprocess.run(
+                [sys.executable, "-I",
+                 os.path.join(SCRIPTS, "scan.py"), lib,
+                 "--out", out, "--min-age", "0", "--no-thumbs",
+                 "--cache", os.path.join(tmp, "c.sqlite3")],
+                capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0,
+                                "scan with --out inside its root (case "
+                                "variant) must be refused")
+            self.assertIn("outside", r.stdout + r.stderr,
+                          "the refusal must name the --out rule, got %r"
+                          % (r.stdout + r.stderr,))
+            self.assertFalse(os.path.exists(out),
+                             "a refused --out must not be created")
 
 
 class CrossRootNorm(unittest.TestCase):

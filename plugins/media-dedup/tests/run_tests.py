@@ -1486,6 +1486,92 @@ def part5_cache_edges():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def part5b_windows_placeholder_e2e():
+    """DEDUP-SAFETY2 (DoD #227 per skill): end-to-end scan with a Windows
+    Cloud-Files placeholder member - the whole capture unit (still + sidecar)
+    waits instead of hashing, the evicted sidecar is never opened (a read
+    would trigger the download), and the unrelated aged pair still groups
+    exact. Fails on the pre-#227 scan, where the placeholder was hashed and
+    grouped instead of holding its whole unit back."""
+    import contextlib
+    import io
+    import unittest.mock as mock
+    sys.path.insert(0, SCRIPTS)
+    import scan as sc
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_winph_"))
+    try:
+        lib, out = os.path.join(tmp, "lib"), os.path.join(tmp, "out")
+        os.makedirs(lib)
+        photo(os.path.join(lib, "still.jpg"), 21)
+        shutil.copy2(os.path.join(lib, "still.jpg"),
+                     os.path.join(lib, "still_copy.jpg"))
+        photo(os.path.join(lib, "IMG_8001.jpg"), 22)
+        xmp = os.path.join(lib, "IMG_8001.jpg.xmp")
+        open(xmp, "w").write("<x:xmpmeta><rdf:Description>"
+                             "<xmp:CreateDate>2021:05:06 07:08:09</xmp:CreateDate>"
+                             "</rdf:Description></x:xmpmeta>")
+        for p in (os.path.join(lib, "still.jpg"),
+                  os.path.join(lib, "still_copy.jpg"),
+                  os.path.join(lib, "IMG_8001.jpg"), xmp):
+            os.utime(p, (STAMP, STAMP))
+        target = os.path.realpath(xmp)
+
+        class FakeWin:
+            st_blocks = 8
+            st_flags = 0
+            st_file_attributes = 0x00400000  # RECALL_ON_DATA_ACCESS
+
+        real_stat = os.stat
+        size = real_stat(target).st_size
+
+        def fake_stat(path, *a, **k):
+            if os.path.realpath(path) == target:
+                st = FakeWin()
+                st.st_size = size
+                return st
+            return real_stat(path, *a, **k)
+
+        real_open = open
+        opened = []
+
+        def spy_open(path, *a, **k):
+            if os.path.realpath(str(path)) == target:
+                opened.append(str(path))
+            return real_open(path, *a, **k)
+
+        argv = ["scan.py", lib, "--out", out, "--min-age", "10",
+                "--no-thumbs", "--workers", "1", "--cache", ""]
+        old = sys.argv
+        sys.argv = argv
+        try:
+            with mock.patch.object(os, "stat", side_effect=fake_stat), \
+                    mock.patch("builtins.open", side_effect=spy_open), \
+                    contextlib.redirect_stdout(io.StringIO()), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                sc.main()
+        except SystemExit as exc:
+            check(False, f"windows-placeholder e2e scan exited {exc!r}")
+            return
+        finally:
+            sys.argv = old
+        with open(os.path.join(out, "plan.json")) as f:
+            plan = json.load(f)
+        grouped = {m["path"] for g in plan["groups"] for m in g["members"]}
+        pair = {os.path.join(lib, "still.jpg"), os.path.join(lib, "still_copy.jpg")}
+        check(pair <= grouped,
+              "the unrelated aged pair must still group exact")
+        check(os.path.join(lib, "IMG_8001.jpg") not in grouped,
+              "the Windows-flagged member leaked into a duplicate group")
+        skipped = {s["path"]: s["reason"] for s in plan["skipped"]}
+        reason = skipped.get(os.path.join(lib, "IMG_8001.jpg"), "")
+        check("placeholder" in reason and "unit" in reason,
+              f"evicted still must wait whole with its sidecar (reason: {reason!r})")
+        check(opened == [],
+              f"the evicted sidecar must never be opened (a read would download it): {opened!r}")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def part6_exclude_list():
     """G5/247: --exclude-list FILE holds back whole capture units (#247 dead-end).
 
@@ -1493,8 +1579,10 @@ def part6_exclude_list():
     it must hold those files' WHOLE units (still + Live video + sidecars) out of
     the plan instead of leaving the agent with no safe path. A repair-list.csv
     `path` column is accepted too; missing lists are refused; unmatched entries
-    are reported, never silent. Fails on the pre-#247 scan, where --exclude-list
-    is refused so the rejected files regroup on the re-scan.
+    are reported, never silent. Fails behaviourally without whole-unit
+    holdback: a scan that accepts the flag but only skips the listed file
+    regroups its Live partner and sidecars, so the assertions below (unit held
+    back whole, keep.csv dissolves the group) fail for content reasons.
     """
     if "libx264" not in encoders():
         skip("exclude-list (whole-unit holdback)", "this ffmpeg has no libx264 encoder")
@@ -1620,6 +1708,7 @@ def main():
         takeout_round2_tests()
         part4_unit_skip()
         part5_cache_edges()
+        part5b_windows_placeholder_e2e()
         part6_exclude_list()
         print(f"\n{CHECKS} checks, {len(FAILS)} failure(s), {len(SKIPS)} skipped fixture(s), {time.time() - t0:.0f}s")
     finally:

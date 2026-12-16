@@ -419,5 +419,85 @@ def ex(path, title):
     assert r.returncode == 0, r.stdout + r.stderr
 
 
+class PlaceholderKeeperSidecar(unittest.TestCase):
+    """DEDUP-SAFETY2 (P1): an evicted <keeper>.xmp must never be read.
+
+    The merge-metadata path queries donors through the placeholder-refusing
+    filter, but the keeper's own sidecar was read (exiftool + SHA-256) and
+    written (exiftool merge) with no gate - touching it triggers the cloud
+    download. Fail-before: the old code calls exiftool on the placeholder
+    (the assertion below fires); the new code skips the merge with a note
+    before any read. Hermetic: fabricated Windows stats, no tools needed.
+    """
+
+    def test_placeholder_keeper_sidecar_skips_merge_unread(self):
+        import unittest.mock as mock
+        sys.path.insert(0, SCRIPTS)
+        try:
+            import apply as ap
+            tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_mergeph_"))
+            self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+            keeper = os.path.join(tmp, "keeper.jpg")
+            open(keeper, "wb").write(b"\xff\xd8" + b"0" * 5000)
+            donor = os.path.join(tmp, "donor.jpg")
+            open(donor, "wb").write(b"\xff\xd8" + b"1" * 5000)
+            xmp = keeper + ".xmp"
+            open(xmp, "w").write(
+                "<x:xmpmeta><rdf:Description>"
+                "<exif:GPSLatitude>10.5</exif:GPSLatitude>"
+                "</rdf:Description></x:xmpmeta>")
+            target = os.path.realpath(xmp)
+
+            class FakeWin:
+                st_blocks = 8
+                st_flags = 0
+                st_file_attributes = 0x00400000  # RECALL_ON_DATA_ACCESS
+
+            real_stat = os.stat
+            size = real_stat(target).st_size
+
+            def fake_stat(path, *a, **k):
+                if os.path.realpath(path) == target:
+                    st = FakeWin()
+                    st.st_size = size
+                    return st
+                return real_stat(path, *a, **k)
+
+            real_open = open
+            opened = []
+
+            def spy_open(path, *a, **k):
+                if os.path.realpath(str(path)) == target:
+                    opened.append(str(path))
+                return real_open(path, *a, **k)
+
+            def no_read(*a, **k):
+                raise AssertionError("placeholder keeper sidecar must not be read")
+
+            with mock.patch.object(os, "stat", side_effect=fake_stat), \
+                    mock.patch("builtins.open", side_effect=spy_open), \
+                    mock.patch.object(ap.ml, "exiftool_json", side_effect=no_read):
+                use_gps, use_date, skips = ap._sidecar_guard(
+                    xmp, {"gps": donor, "date": (donor, "2001-02-03 04:05:06")})
+                self.assertEqual((use_gps, use_date), (False, False),
+                                 "a placeholder keeper sidecar merges nothing")
+                self.assertTrue(any("placeholder" in t for _, t in skips),
+                                "the skip must name the placeholder, got %r" % (skips,))
+                merged, notes = ap._apply_merge(
+                    {"keeper": keeper}, {"gps": donor}, [],
+                    __import__("io").StringIO(), {donor: donor})
+                self.assertIsNone(merged,
+                                  "a placeholder keeper sidecar merges nothing")
+                self.assertTrue(any("placeholder" in t for _, t in notes),
+                                "the skip must name the placeholder, got %r" % (notes,))
+            self.assertEqual(opened, [],
+                             "a placeholder keeper sidecar must never be opened")
+            self.assertEqual(open(xmp).read().count("GPSLatitude"), 2,
+                             "the evicted sidecar must be left untouched")
+        finally:
+            sys.path.remove(SCRIPTS)
+            sys.modules.pop("apply", None)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

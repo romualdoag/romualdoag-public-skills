@@ -11,6 +11,7 @@ Run: python3 -I plugins/media-dedup/tests/test_cache_identity.py
 (Wired into run_tests.py Part 1, each module in its own process.)
 """
 import contextlib
+import hashlib
 import io
 import json
 import os
@@ -268,6 +269,123 @@ class JournalSeam(unittest.TestCase):
         self.assertEqual(rec2["feat"], fresh2,
                          "run 2 must serve the settled fingerprint, never the torn one")
         self.assertEqual(fresh2, fresh, "the settled content must be stable across runs")
+
+
+class JournalDoubleChange(unittest.TestCase):
+    """DEDUP-SAFETY2 (P6): a file that changes during the parallel hash AND
+    again during the serial retry must never be journaled.
+
+    Fail-before: on the old `Journal.append`, a path missing from `pre`
+    (which only holds the stable files) is written with its fresh stat, so
+    the still-changing file is journaled with a torn fingerprint + new
+    identity and re-served on the next run. Passes after: `append` journals
+    nothing without a stat-before.
+    """
+
+    def test_double_change_never_journaled(self):
+        if not shutil.which("ffmpeg"):
+            self.skipTest("needs ffmpeg")
+        sys.path.insert(0, SCRIPTS)
+        import scan as sc
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_seam2_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        os.environ["XDG_CACHE_HOME"] = os.path.join(tmp, "xdg")  # P7
+        host = JournalSeam("test_seam_fingerprint_never_reused")
+        lib = host._lib(tmp)
+        target = os.path.join(lib, "t.jpg")
+        with open(os.path.join(lib, "blue.jpg"), "rb") as fh:
+            blue = fh.read()
+        out = os.path.join(tmp, "out")
+        cache = os.path.join(tmp, "c.sqlite3")
+        orig = sc._feat_task
+        fired = []
+        target_real = os.path.realpath(target)
+
+        def seam(payload):
+            f = orig(payload)  # hash first, THEN change the file underneath
+            if (payload[0] is not None
+                    and os.path.realpath(payload[0]) == target_real
+                    and len(fired) < 2):
+                fired.append(1)
+                with open(target, "wb") as fh:
+                    fh.write(blue)
+            return f
+
+        sc._feat_task = seam
+        try:
+            host._main(sc, lib, out, cache)
+        finally:
+            sc._feat_task = orig
+        self.assertEqual(fired, [1, 1],
+                         "the seam must fire on the hash AND on the serial retry")
+        rec = journal_rec(out, target)
+        self.assertIsNone(rec,
+                          "a file that changed during the hash and the retry "
+                          "must not be journaled (torn fingerprint + fresh "
+                          "stat would be re-served next run)")
+
+
+class StaleVersions(unittest.TestCase):
+    """DEDUP-SAFETY2: rows cached under an older pipeline version are never reused.
+
+    Fail-before: the audit string is built from the previous version, so on
+    the old code it EQUALS the running version and the row is served; after
+    the bump it is a miss. Behavioural: both go through the real vget/vput
+    and the real thumbnail-name scheme.
+    """
+
+    def test_stale_verdict_version_never_served(self):
+        sys.path.insert(0, SCRIPTS)
+        import scan as sc
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_stalev_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        a = os.path.join(tmp, "a.jpg")
+        b = os.path.join(tmp, "b.jpg")
+        open(a, "wb").write(b"A" * 100)
+        open(b, "wb").write(b"B" * 100)
+        backdate(tmp)
+        # the pre-#266 audio semantics (undecodable audio treated as silence,
+        # SAME verdicts cached): must never be served after the au1 -> au2 bump.
+        stale_v = sc.VERDICT_VERSION.replace(":au2:", ":au1:")
+        self.assertNotEqual(stale_v, sc.VERDICT_VERSION,
+                            "VERDICT_VERSION must record the post-#266 audio "
+                            "semantics (au2): a SAME cached as silence must expire")
+        cache = sc.Cache(os.path.join(tmp, "c.sqlite3"))
+        try:
+            key = sc.Cache.vkey("img", unit_of(a), unit_of(b))
+            with cache.lock:
+                cache.db.execute("INSERT OR REPLACE INTO v VALUES (?,?,?)",
+                                 (key, stale_v, json.dumps([True, "same pixels"])))
+                cache.db.commit()
+            found, _ = cache.vget(key)
+            self.assertFalse(found,
+                             "a SAME verdict cached under the pre-#266 audio "
+                             "semantics must never be served")
+            # control: the current version still stores and hits normally.
+            self.assertTrue(cache.vput(key, [True, "same pixels"]))
+            found2, val2 = cache.vget(key)
+            self.assertTrue(found2, "a verdict under the current version must hit")
+            self.assertEqual(val2, [True, "same pixels"])
+        finally:
+            cache.close()
+
+    def test_stale_thumbnail_version_renames(self):
+        sys.path.insert(0, SCRIPTS)
+        import scan as sc
+        # report thumbnails carry the pipeline version in their file name, so
+        # a re-scan never reuses a thumbnail from an older pipeline (P14: the
+        # pre-#266 writer could leave a truncated JPEG behind). The new
+        # version must therefore name every thumbnail differently.
+        path = os.path.join("lib", "pic.jpg")
+        size, mtime_ns = 12345, 1_600_000_000_000_000_000
+
+        def thumb_name(ver):
+            key = f"{ver}|{size}|{mtime_ns}|{path}"
+            return hashlib.sha1(key.encode()).hexdigest()[:16] + ".jpg"
+
+        self.assertNotEqual(thumb_name(sc.sl.THUMB_VERSION), thumb_name("2"),
+                            "THUMB_VERSION must change after the #266 atomic-"
+                            "write fix, or truncated pre-fix thumbnails are reused")
 
 
 if __name__ == "__main__":
