@@ -3688,6 +3688,55 @@ def cwal_tests():
                       "C-WAL apply completes after undo (jobs=%d): %s" % (jobs, rf.stdout[-300:]))
 
         # WAL2 (#291): kill DURING one item's encode (not after its terminal).
+        # Unit pin first (no subprocess): the kill must wait until the
+        # future is actually running. Dying on the first poll races worker
+        # spawn on spawn platforms (Windows/macOS): the parent dies before
+        # any worker exists, no orphan ever encodes, and the tmp the e2e
+        # asserts on never appears (deterministic Windows red, #319).
+        import concurrent.futures as _cf2
+        _ap_path = os.path.join(SCRIPTS, "apply.py")
+        _ap_src = open(_ap_path, encoding="utf-8").read()
+        check("fut.running()" in _ap_src,
+              "C-WAL2 kill waits for the future to run (spawn-safe)")
+        if "fut.running()" in _ap_src:
+            import importlib.util as _ilu
+            _spec = _ilu.spec_from_file_location("cwal_apply_pin", _ap_path)
+            _ap = _ilu.module_from_spec(_spec)
+            _spec.loader.exec_module(_ap)
+            import os as _os2
+
+            class _FakeFut:
+                def __init__(self, runs):
+                    self._runs = list(runs)
+                    self.polls = 0
+
+                def result(self, timeout=None):
+                    self.polls += 1
+                    raise _cf2.TimeoutError()
+
+                def done(self):
+                    return False
+
+                def running(self):
+                    return self._runs[min(self.polls, len(self._runs)) - 1]
+
+            _exits = []
+            _real_exit = _os2._exit
+
+            def _fake_exit(code):
+                _exits.append(code)
+                raise AssertionError("exit-%s" % code)
+
+            _os2._exit = _fake_exit
+            try:
+                try:
+                    _ap._pool_result(_FakeFut([False, False, True]), kill_mid="ab12")
+                except AssertionError:
+                    pass
+                check(_exits == [1],
+                      "C-WAL2 kill fires once running (not on the first poll)")
+            finally:
+                _os2._exit = _real_exit
         # Fail-before: the old code has no KILL_MID seam, so the run completes
         # (rc 0, no intentions left); the new code os._exit(1)s mid-encode.
         # Harness rules (a real SIGKILL behaves the same): the kill run must

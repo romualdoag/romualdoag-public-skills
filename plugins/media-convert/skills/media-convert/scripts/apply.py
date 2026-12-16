@@ -1385,19 +1385,33 @@ def _pool(workers):
     return None
 
 
+_KILL_MID_RUNNING_TIMEOUT_S = 240  # test seam only: bound the wait below
+
+
 def _pool_result(fut, kill_mid=None):
     """Future.result() in short slices so Ctrl+C stays prompt; order is unchanged.
 
     kill_mid (WAL2 #291): an id prefix watched while this future is pending -
     when set, the parent os._exit(1)s mid-encode (no cleanup, like SIGKILL)
-    instead of draining to the terminal record.
+    instead of draining to the terminal record. The kill waits until the
+    future is actually running: on spawn platforms (Windows/macOS) the
+    workers may not exist yet at the first poll, and dying pre-spawn leaves
+    no orphan encoding - the mid-encode window would never open (C-WAL2
+    failed deterministically on Windows for exactly this reason).
     """
+    import time as _t
+    _wait_start = None
     while True:
         try:
             return fut.result(timeout=_RESULT_POLL_S)
         except cf.TimeoutError:
             if kill_mid and not fut.done():
-                os._exit(1)
+                if fut.running():
+                    os._exit(1)
+                if _wait_start is None:
+                    _wait_start = _t.monotonic()
+                elif _t.monotonic() - _wait_start > _KILL_MID_RUNNING_TIMEOUT_S:
+                    os._exit(1)  # worker never started: die loudly, not silently
             continue
 
 
