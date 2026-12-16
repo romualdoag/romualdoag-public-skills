@@ -1359,7 +1359,7 @@ def main(argv=None):
         sys.stderr.write(
             "Cannot scan: %s\nNothing was guessed or scanned. Fix with:\n"
             "  bash %s --json     # doctor (onnxruntime + numpy)\n"
-            "  python3 %s         # downloads the verified models (asks first)\n" % (
+            "  python3 -I %s         # downloads the verified models (asks first)\n" % (
                 exc, os.path.join(HERE, "check_prereqs.sh"), os.path.join(HERE, "fetch_models.py")))
         return 3
     except ValueError as exc:
@@ -1628,6 +1628,10 @@ def main(argv=None):
         fail_after = int(os.environ.get("MEDIA_SENSITIVE_FAIL_AFTER") or 0)
     except ValueError:
         fail_after = 0  # tests only: _exit(FAIL_EXIT) after N appended units
+    try:
+        interrupt_after = int(os.environ.get("MEDIA_SENSITIVE_TEST_INTERRUPT_AFTER") or 0)
+    except ValueError:
+        interrupt_after = 0  # tests only: raise KeyboardInterrupt after N appended units
     work = tempfile.mkdtemp(prefix="media-sensitive-")
     n_new = 0
 
@@ -1671,6 +1675,9 @@ def main(argv=None):
                         append_journal(jf, u)
                         n_new += 1
                         prog.unit(len(units), len(tasks), u.get("n_frames", 0), t_units)
+                        if interrupt_after and n_new >= interrupt_after:
+                            raise KeyboardInterrupt(
+                                "simulated Ctrl+C (MEDIA_SENSITIVE_TEST_INTERRUPT_AFTER)")
                         if fail_after and n_new >= fail_after:
                             os._exit(FAIL_EXIT)
                 except KeyboardInterrupt:
@@ -1687,6 +1694,9 @@ def main(argv=None):
                     append_journal(jf, u)
                     n_new += 1
                     prog.unit(len(units), len(tasks), u.get("n_frames", 0), t_units)
+                    if interrupt_after and n_new >= interrupt_after:
+                        raise KeyboardInterrupt(
+                            "simulated Ctrl+C (MEDIA_SENSITIVE_TEST_INTERRUPT_AFTER)")
                     if fail_after and n_new >= fail_after:
                         os._exit(FAIL_EXIT)
             except KeyboardInterrupt:

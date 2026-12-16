@@ -1623,6 +1623,19 @@ def resume_tests(work):
           len(open(journal, encoding="utf-8").read().splitlines()) == 11)
     same_as_full(part, "resume: interrupt + resume == full run (byte-identical outputs + thumbs)")
 
+    # Ctrl+C path (exit code 130 contract): the same interrupt handler as a
+    # real SIGINT, exercised cross-platform by raising KeyboardInterrupt after
+    # N appended units. Must exit 130, keep the journal and print no traceback.
+    part130 = os.path.join(work, "resume_part130")
+    r = scan([lib], part130, mock, base + ["--jobs", "1"],
+             env={"MEDIA_SENSITIVE_TEST_INTERRUPT_AFTER": "2"})
+    j130 = os.path.join(part130, "units.jsonl")
+    check("interrupt: Ctrl+C path exits 130 with journal and no traceback",
+          r.returncode == 130 and not os.path.exists(os.path.join(part130, "plan.json"))
+          and os.path.isfile(j130) and "interrupted:" in r.stderr
+          and "Traceback" not in r.stderr,
+          "rc=%d err=%s" % (r.returncode, (r.stderr or "")[-300:]))
+
     # one file changed -> only its unit is reprocessed, the rest is reused
     with open(os.path.join(lib, "r09.jpg"), "ab") as fh:
         fh.write(b"\x00")
@@ -2558,6 +2571,7 @@ def run(work):
     r = scan([lib], os.path.join(work, "o4"), None, ["--models-dir", os.path.join(work, "no-models")])
     check("without models/onnxruntime: exits 3 with the doctor command, scans nothing",
           r.returncode == 3 and "check_prereqs.sh" in r.stderr and "fetch_models.py" in r.stderr
+          and "python3 -I" in r.stderr
           and not os.path.exists(os.path.join(work, "o4", "plan.json")))
     r = scan([lib], os.path.join(work, "o5"), mock, ["--no-second-opinion"])
     check("--no-second-opinion: nothing can be sensitive",

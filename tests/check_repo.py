@@ -42,16 +42,23 @@ Checks:
      never `skills/<skill>/scripts/`, `py -I` only with `\\` separators);
      plugin READMEs also require `-I` on every `scripts/`/`$S/` python call;
      the cwd/interpreter convention is documented in each SKILL.md
-  15. SKILL.md context (#248): lean bodies with progressive disclosure - no
-     internal issue/code references in any SKILL.md, user language (never a
+  15. SKILL.md context (#248, #330): lean bodies with progressive disclosure -
+     no internal issue/code references in any SKILL.md, user language (never a
      fixed locale) and asked/local timezone, no duplicated description
-     sentence, sensitive GPU/tie-break detail lives in references/
-  15. SKILL.md exit codes (#249): every skill documents `## Exit codes` with
-     one table row per code; the documented set must equal the codes the
+     sentence, sensitive GPU/tie-break detail lives in references/, every
+     consent/confirmation step stays in the SKILL.md body (never a references/
+     heading), and the sensitive tie-break per-run consent is in the body
+     before `--export-review` and cited by the required questions step
+  16. SKILL.md exit codes (#249, #330): every skill documents `## Exit codes`
+     with one table row per code; the documented set must equal the codes the
      skill's scripts can produce (sys.exit/os._exit/SystemExit/main returns;
-     message exits count as 1; test-only crash seams excluded), and the
-     section must name the machine-readable file to read next
-  16. evals workflow (#295, #332): evals.yml is dispatchable (no top-level
+     message exits count as 1; test-only crash seams excluded), every
+     documented code has a behaviour test in the plugin tests that asserts
+     it (`returncode`/`rc` == N), and the section names the machine-readable
+     file to read next
+  17. SKILL.md body budget (#330): per-skill line ceilings, total line ceiling
+     and description character budget (growth after #284 is refused)
+  18. evals workflow (#295, #332): evals.yml is dispatchable (no top-level
      `matrix` context, every `uses:` pinned to a 40-char commit SHA, model
      credential from `secrets`, dispatch-only), the credential is scoped to
      the Safety cases and Router cases steps only (never job-level, so the
@@ -66,10 +73,28 @@ import json
 import os
 import re
 import sys
+import warnings
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PLUGINS = os.path.join(ROOT, "plugins")
 SHARED = os.path.join(ROOT, "shared")
+
+# SKILL.md body budget (#330): line ceilings measured over the whole SKILL.md
+# (frontmatter + body) after the #284 slimming. The ceilings freeze growth;
+# raising one needs a reviewer-approved issue. The total ceiling is separate so
+# a new skill cannot silently consume the per-skill headroom.
+SKILL_BODY_BUDGET = {
+    "media-consolidate": 175,
+    "media-convert": 185,
+    "media-dedup": 300,
+    "media-organize": 260,
+    "media-repair": 230,
+    "media-sensitive": 260,
+}
+SKILL_BODY_TOTAL_BUDGET = 1400
+# Descriptions were 971/905 chars after #284, close to the 1024 format limit.
+# Keep a safety margin so a normal edit cannot silently hit the hard cap.
+SKILL_DESCRIPTION_BUDGET = 1000
 
 failures = []
 
@@ -174,6 +199,48 @@ def check_skills():
                 fail("%s: description is %d chars (max 1024)" % (rel(skill_md), len(desc)))
     if found == 0:
         fail("no SKILL.md found under plugins/*/skills/*/")
+
+
+def check_skill_budgets():
+    """SKILL.md body budget (#330): after the #284 slimming the bodies grew
+    back without a ceiling. Each skill has a line budget, the sum has a total
+    ceiling, and the description keeps a margin below the 1024 format cap.
+    Every shipped skill must have an explicit budget entry.
+    """
+    if not os.path.isdir(PLUGINS):
+        return
+    total_lines = 0
+    for plugin in sorted(os.listdir(PLUGINS)):
+        skills_dir = os.path.join(PLUGINS, plugin, "skills")
+        if not os.path.isdir(skills_dir):
+            continue
+        for skill in sorted(os.listdir(skills_dir)):
+            skill_md = os.path.join(skills_dir, skill, "SKILL.md")
+            if not os.path.isfile(skill_md):
+                continue
+            with open(skill_md, encoding="utf-8") as fh:
+                text = fh.read()
+            where = rel(skill_md)
+            lines = len(text.splitlines())
+            total_lines += lines
+            budget = SKILL_BODY_BUDGET.get(skill)
+            if budget is None:
+                fail("%s: no SKILL.md body budget for skill %r "
+                     "(add it to SKILL_BODY_BUDGET in tests/check_repo.py)"
+                     % (where, skill))
+            elif lines > budget:
+                fail("%s: %d lines exceeds the SKILL.md body budget of %d "
+                     "(#330: move detail to references/ or raise the budget "
+                     "with review)" % (where, lines, budget))
+            fm = parse_frontmatter(text)
+            desc = (fm.get("description", "") if fm else "")
+            if len(desc) > SKILL_DESCRIPTION_BUDGET:
+                fail("%s: description is %d chars, over the %d-char budget "
+                     "(#330: format hard limit is 1024; shorten it)"
+                     % (where, len(desc), SKILL_DESCRIPTION_BUDGET))
+    if total_lines > SKILL_BODY_TOTAL_BUDGET:
+        fail("SKILL.md bodies total %d lines, over the total budget of %d "
+             "(#330: freeze post-#284 growth)" % (total_lines, SKILL_BODY_TOTAL_BUDGET))
 
 
 def _check_command_block(text, where, skill_context):
@@ -374,13 +441,77 @@ def _script_exit_codes(path):
     return codes
 
 
+EXIT_CODE_NAMES = ("rc", "returncode", "exit_code", "exitcode", "return_code")
+
+
+def _is_exit_code_expr(node):
+    """True for an expression that holds a process exit code in tests."""
+    if isinstance(node, ast.Attribute):
+        return node.attr.lower() in ("returncode", "exit_code", "exitcode", "return_code")
+    if isinstance(node, ast.Name):
+        low = node.id.lower()
+        return low in EXIT_CODE_NAMES or re.fullmatch(r"rc\d*", low) is not None
+    return False
+
+
+def _test_exit_codes(tests_dir):
+    """Exit codes asserted by behaviour tests in a plugin's tests/ folder.
+
+    Only exact assertions on a literal code count (Compare == / assertEqual),
+    so a documented code is covered only when a test actually produces that
+    code and checks it. This is the minimum semantic contract of #330: the
+    old set comparison let a documented code with no behaviour test pass.
+    """
+    found = set()
+    if not os.path.isdir(tests_dir):
+        return found
+    for dirpath, dirnames, filenames in os.walk(tests_dir):
+        dirnames[:] = sorted(d for d in dirnames if d != "__pycache__")
+        for fn in sorted(filenames):
+            if not fn.endswith(".py"):
+                continue
+            path = os.path.join(dirpath, fn)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    source = fh.read()
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", SyntaxWarning)
+                    tree = ast.parse(source)
+            except (OSError, SyntaxError, ValueError):
+                continue
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Compare):
+                    operands = [node.left] + list(node.comparators)
+                    for op, left, right in zip(node.ops, operands, operands[1:]):
+                        if not isinstance(op, ast.Eq):
+                            continue
+                        for expr, lit in ((left, right), (right, left)):
+                            if (_is_exit_code_expr(expr)
+                                    and isinstance(lit, ast.Constant)
+                                    and type(lit.value) is int):
+                                found.add(lit.value)
+                elif (isinstance(node, ast.Call)
+                      and isinstance(node.func, ast.Attribute)
+                      and node.func.attr == "assertEqual"
+                      and len(node.args) >= 2):
+                    for expr, lit in ((node.args[0], node.args[1]),
+                                      (node.args[1], node.args[0])):
+                        if (_is_exit_code_expr(expr)
+                                and isinstance(lit, ast.Constant)
+                                and type(lit.value) is int):
+                            found.add(lit.value)
+    return found
+
+
 def check_exit_codes():
-    """SKILL.md exit-code tables (#249): every skill documents `## Exit codes`
-    with one table row per code, and the documented set equals the codes the
+    """SKILL.md exit-code tables (#249, #330): every skill documents `## Exit codes`
+    with one table row per code, the documented set equals the codes the
     skill's scripts can actually produce (sys.exit/os._exit/SystemExit/main
-    returns; message exits count as 1; test-only crash seams excluded). The
-    section must also name the machine-readable file to read next
-    (summary.txt / stats.json / diagnose.jsonl / plan.json)."""
+    returns; message exits count as 1; test-only crash seams excluded), and
+    every documented code has a behaviour test in the plugin tests that
+    produces it (exact `returncode`/`rc` == N assertion). The section must
+    also name the machine-readable file to read next (summary.txt /
+    stats.json / diagnose.jsonl / plan.json)."""
     if not os.path.isdir(PLUGINS):
         return
     for plugin in sorted(os.listdir(PLUGINS)):
@@ -419,6 +550,12 @@ def check_exit_codes():
                 fail("%s: documented exit codes %s != codes used in scripts/ %s "
                      "(#249: keep the table generated from the code)"
                      % (where, sorted(documented), sorted(used)))
+            tested = _test_exit_codes(os.path.join(PLUGINS, plugin, "tests"))
+            missing = sorted(documented - tested)
+            if missing:
+                fail("%s: documented exit code(s) %s have no behaviour test "
+                     "that produces them (#330: assert returncode/rc == N in "
+                     "tests/)" % (where, missing))
             want = EXIT_ARTIFACTS.get(skill, ("plan.json",))
             if not any(artifact in section for artifact in want):
                 fail("%s: `## Exit codes` names no machine-readable next step "
@@ -802,15 +939,27 @@ def check_win_setup_integrity():
         fail(msg)
 
 
+def check_skill_contract():
+    """Synthetic fixtures for the skill contract gates (#330)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_skill_contract
+    for msg in test_skill_contract.run_all():
+        fail(msg)
+
+
 def check_skill_context():
-    """SKILL-CONTEXT (#248): lean SKILL.md bodies with progressive disclosure.
+    """SKILL-CONTEXT (#248, #330): lean SKILL.md bodies with progressive disclosure.
 
     Fails on internal issue/code references in any SKILL.md body or
     frontmatter description (use a short description instead, detail stays in
     references/), on a fixed agent language or timezone default (use the
     user's language; ask, default local), on the duplicated media-convert
-    description sentence, and when the sensitive GPU/tie-break detail lives
-    inline instead of references/gpu.md + references/tie-break.md.
+    description sentence, when the sensitive GPU/tie-break detail lives
+    inline instead of references/gpu.md + references/tie-break.md, and when a
+    consent/confirmation step is moved out of the SKILL.md body into a
+    references/ heading or the sensitive per-run tie-break consent disappears
+    from step 5/6 (before `--export-review`, unblurred frames and provider
+    disclosure).
     """
     code_re = re.compile(
         r"\b(S-TIE2?|S-GPU|S-PERF|S-RESUME2?|S04|S06|C02|C03|C04"
@@ -818,6 +967,8 @@ def check_skill_context():
     )
     decision_re = re.compile(r"\bD[1-4]\b")
     issue_re = re.compile(r"#\d+")
+    consent_heading_re = re.compile(
+        r"(?im)^#{1,6}\s+[^\n]*\b(?:consent|confirmation)\b")
     if not os.path.isdir(PLUGINS):
         return
     for plugin in sorted(os.listdir(PLUGINS)):
@@ -831,6 +982,19 @@ def check_skill_context():
             with open(skill_md, encoding="utf-8") as fh:
                 text = fh.read()
             where = rel(skill_md)
+            ref_dir = os.path.join(skills_dir, skill, "references")
+            if os.path.isdir(ref_dir):
+                for fn in sorted(os.listdir(ref_dir)):
+                    if not fn.endswith(".md"):
+                        continue
+                    ref_path = os.path.join(ref_dir, fn)
+                    with open(ref_path, encoding="utf-8") as fh:
+                        ref_text = fh.read()
+                    if consent_heading_re.search(ref_text):
+                        fail("%s: consent/confirmation step lives in references/%s "
+                             "(#330: keep every consent/confirmation step in the "
+                             "SKILL.md body, not in references/)"
+                             % (where, fn))
             for m in issue_re.finditer(text):
                 # markdown headings (`# Title`) never match `#digits`
                 fail("%s: internal issue reference %r "
@@ -871,6 +1035,30 @@ def check_skill_context():
                 if "queue_sha256" in text:
                     fail("%s: tie-break schema lives inline "
                          "(move to references/tie-break.md)" % where)
+                steps = re.split(r"(?m)^(?=\d+\.\s+\*\*)", text)
+                tie_block = next((s for s in steps
+                                  if re.match(r"\d+\.\s+\*\*Tie-break", s)), None)
+                ask_block = next((s for s in steps
+                                  if re.match(r"\d+\.\s+\*\*Ask the user", s)), None)
+                if tie_block is None:
+                    fail("%s: missing Tie-break step with the per-run consent "
+                         "(#330: the consent step stays in the SKILL.md body before "
+                         "`--export-review`)" % where)
+                else:
+                    if "--export-review" not in tie_block:
+                        fail("%s: Tie-break step does not name `--export-review`" % where)
+                    low = tie_block.lower()
+                    required = ("consent", "unblurred", "provider", "paths",
+                                "names", "dates", "scores", "delete", "minor")
+                    missing = [word for word in required if word not in low]
+                    if missing or "before" not in low:
+                        fail("%s: Tie-break step is missing the per-run consent "
+                             "body (#330: must stay in SKILL.md before "
+                             "`--export-review`; missing %s)"
+                             % (where, ", ".join(missing or ["before"])))
+                if ask_block is None or "tie-break" not in ask_block.lower():
+                    fail("%s: Ask-the-user step does not cite the optional tie-break "
+                         "and its per-run consent (#330)" % where)
 
 
 def _inside_skill(skill_dir, path):
@@ -880,6 +1068,27 @@ def _inside_skill(skill_dir, path):
         return os.path.commonpath([skill_dir, path]) == skill_dir
     except ValueError:
         return False
+
+
+def _strip_fenced_code(text):
+    """Blank fenced code blocks while preserving every character offset and
+    newline (#330): inline backtick spans may wrap lines, but fences must not
+    pair as inline spans."""
+    out = []
+    fence = None
+    for line in text.splitlines(keepends=True):
+        stripped = line.lstrip()
+        m = re.match(r"(`{3,}|~{3,})", stripped)
+        if m:
+            marker = m.group(1)
+            if fence is None:
+                fence = marker[0]
+            elif marker[0] == fence:
+                fence = None
+            out.append(re.sub(r"[^\n]", " ", line))
+            continue
+        out.append(re.sub(r"[^\n]", " ", line) if fence is not None else line)
+    return "".join(out)
 
 
 def _sibling_script_owners():
@@ -907,12 +1116,14 @@ def check_skill_selfcontained():
 
     A bare name that is not in this skill's scripts/ still passes when it is
     a sibling skill's script named explicitly on the same line (e.g.
-    `scan.py` (sibling skill media-dedup)); otherwise it fails as a dead
+    `scan.py` (sibling skill media-dedup)); the owner skill name itself must
+    be on that line ("sibling" alone is not enough), and backtick spans that
+    wrap across lines are inspected too (#330). Otherwise it fails as a dead
     end instead of silently pointing at a file the installed skill never
     ships.
     """
     link_re = re.compile(r'\[[^\]]*\]\(([^)]+)\)')
-    bt_re = re.compile(r'`([^`\n]+)`')
+    bt_re = re.compile(r'`([^`]+)`')
     slash_re = re.compile(
         r'(?<![A-Za-z0-9_-])(?:\.\./[A-Za-z0-9_.\-/\\]+'
         r'|(?:plan|plugins|tests|tools|shared|scripts|references|skills|fixtures)/[A-Za-z0-9_.\-/\\]*[A-Za-z0-9_.\-]+'
@@ -971,7 +1182,8 @@ def check_skill_selfcontained():
                 # 2. `backtick` paths + 3. plain repo-relative paths with an extension
                 cands = set()
                 bare_at = {}
-                for m in bt_re.finditer(text):
+                scan_text = _strip_fenced_code(text)
+                for m in bt_re.finditer(scan_text):
                     span = m.group(1)
                     off = m.start(1)
                     for sm in slash_re.finditer(span):
@@ -1016,8 +1228,7 @@ def check_skill_selfcontained():
                     if siblings:
                         for ln in sorted(bare_at[tok]):
                             line = bare_at[tok][ln]
-                            if (re.search(r"sibling", line, re.IGNORECASE) or
-                                    any(owner in line for owner in siblings)):
+                            if any(owner in line for owner in siblings):
                                 continue
                             fail("%s:%d: %r looks like sibling skill %s's script "
                                  "(not in this skill's scripts/); name it explicitly "
@@ -1230,12 +1441,14 @@ def main():
     check_win_setup_integrity()
     check_install_docs()
     check_skills()
+    check_skill_budgets()
     check_skill_commands()
     check_skill_context()
     check_exit_codes()
     check_catalogs()
     check_skill_selfcontained()
     check_closed_card_api_surface()
+    check_skill_contract()
     check_evals_workflow()
     if failures:
         for f in failures:

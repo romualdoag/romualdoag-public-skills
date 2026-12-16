@@ -1428,6 +1428,35 @@ def _undo211_stub_state(base, tag, stages=("dedup", "organize")):
     return state
 
 
+def test_exit_code_contract(base):
+    """SKILL exit-code contract (#330): codes 3 and 8 have behaviour tests."""
+    # 8 locked: a live pid in consolidate.lock refuses another run.
+    st8 = _undo211_stub_state(base, "exit8", stages=("dedup",))
+    with open(os.path.join(st8, "consolidate.lock"), "w", encoding="utf-8") as fh:
+        json.dump({"pid": os.getpid(), "host": "test", "started": "now"}, fh)
+    p = con("undo", "--state", st8, "--to", "dedup")
+    check(p.returncode == 8, "exit 8: live state lock refuses another run (rc=%d)"
+          % p.returncode)
+    # 3 partial refusal: a sibling undo exiting 1 maps to consolidate exit 3.
+    st3 = _undo211_stub_state(base, "exit3", stages=("dedup",))
+    stub_undo = os.path.join(base, "undo211-exit3-skills", "stub-skills",
+                             "media-dedup", "scripts", "undo.py")
+    with open(stub_undo, "w", encoding="utf-8") as fh:
+        fh.write("import sys\n"
+                 "if '--dry-run' not in sys.argv:\n"
+                 "    sys.stderr.write('stub undo refused\\n')\n"
+                 "    sys.exit(1)\n"
+                 "print('stub undo dry ok')\n")
+    p = con("undo", "--state", st3, "--to", "dedup", "--dry-run")
+    tok = token_of(p)
+    check(p.returncode == 0 and bool(tok),
+          "exit 3 dry-run prints a token (rc=%d)" % p.returncode)
+    p = con("undo", "--state", st3, "--to", "dedup", "--confirm", tok or "x")
+    check(p.returncode == 3,
+          "exit 3: sibling partial refusal maps to 3 (rc=%d: %s)"
+          % (p.returncode, (p.stderr or "")[-200:]))
+
+
 def test_undo_global_gates(base):
     """UNDO-GLOBAL #211 (CLI): bare undo dry-runs, token binds journal SHAs.
 
@@ -1905,6 +1934,7 @@ def main():
                    test_stale, test_missing_sibling, test_incompatible_sibling,
                    test_stub_dedup_wiring, test_dedup_social_subflow,
                    test_undo_global_gates,
+                   test_exit_code_contract,
                    test_progress_streams_prefixed,
                    test_doctor_merge, test_denylist,
                    test_free_space, test_space_plan, test_photoslibrary_refused, test_inplace_default,
