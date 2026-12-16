@@ -1687,10 +1687,12 @@ def _load_repair_journal(path):
     """Read back a (possibly torn) repair journal: last complete line wins.
 
     Keys each record by path; torn or malformed lines are skipped. Returns
-    {path: (size, mtime, ctime, record)}; pre-HARDEN2 lines without "ctime"
-    come back with ctime None (never reused: re-diagnosed once, then
-    rewritten with ctime); pre-#293 lines without "tools"/"mode" never match
-    the current run either (re-diagnosed once, then rewritten with them).
+    {path: (size, mtime, ctime, sha256, record)}; pre-HARDEN2 lines without
+    "ctime" come back with ctime None (never reused: re-diagnosed once,
+    then rewritten with ctime); pre-#293 lines without "tools"/"mode"
+    never match the current run either (re-diagnosed once, then rewritten
+    with them); lines without "sha256" never match files whose content
+    hash is known (re-diagnosed once, then rewritten with it).
     """
     prev = {}
     try:
@@ -1705,7 +1707,7 @@ def _load_repair_journal(path):
                 if isinstance(r, dict) and r.get("path") is not None:
                     try:
                         prev[r["path"]] = (r["size"], r["mtime"],
-                                           r.get("ctime"), r)
+                                           r.get("ctime"), r.get("sha256"), r)
                     except KeyError:
                         continue
     except OSError:
@@ -1722,19 +1724,43 @@ def _repair_reusable(rec):
     return rec.get("verdict") not in ("ERROR", None)
 
 
-def _repair_reusable_entry(old, st, tools):
+def _repair_content_sha(path, st):
+    """Content hash for small files (<=1MiB); None when big or unreadable.
+
+    On Windows ctime is the creation time, so stat alone cannot catch a
+    same-size rewrite with a restored mtime. Hashing only small files keeps
+    the resume cheap: big files keep stat identity, and a hash mismatch (or a
+    journal line without one) simply re-diagnoses once.
+    """
+    if st.st_size > (1 << 20):
+        return None
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return None
+
+
+def _repair_reusable_entry(old, st, tools, path):
     """Full resume key for one journaled line: identity, tools, mode (P6).
 
     (size, mtime_ns, ctime_ns) must still match, the line must come from the
     same diagnose mode under the same decoder versions, and the verdict must
-    be reusable. Lines from pre-#293 journals (no tools/mode recorded) never
+    be reusable. Small files (<=1MiB) also carry a content hash: on Windows
+    ctime is the creation time, so a same-size rewrite with a restored mtime
+    would otherwise reuse a stale verdict. Lines from pre-#293 journals (no
+    tools/mode recorded) or without a hash where one is now known never
     match and are re-diagnosed once, then rewritten with the identity.
     """
-    return ((old[0], old[1], old[2]) ==
-            (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0))
-            and old[3].get("tools") == tools
-            and old[3].get("mode") == REPAIR_MODE
-            and _repair_reusable(old[3]))
+    return ((old[0], old[1], old[2], old[3]) ==
+            (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0),
+             _repair_content_sha(path, st))
+            and old[4].get("tools") == tools
+            and old[4].get("mode") == REPAIR_MODE
+            and _repair_reusable(old[4]))
 
 
 def do_scan_repair(state):
@@ -1774,7 +1800,7 @@ def do_scan_repair(state):
                 except OSError:
                     continue
                 old = prev.get(path)
-                if old is not None and _repair_reusable_entry(old, st, tools):
+                if old is not None and _repair_reusable_entry(old, st, tools, path):
                     continue  # journaled already: the line stays in the file
                 maybe_crash()
                 # P-U2: the whole video is decoded (thorough by default; correctness first)
@@ -1792,6 +1818,7 @@ def do_scan_repair(state):
                 out.write(json.dumps({"path": path, "size": st.st_size,
                                       "mtime": st.st_mtime_ns,
                                       "ctime": getattr(st, "st_ctime_ns", 0),
+                                      "sha256": _repair_content_sha(path, st),
                                       "mode": REPAIR_MODE,
                                       "tools": tools,
                                       "verdict": verdict,
