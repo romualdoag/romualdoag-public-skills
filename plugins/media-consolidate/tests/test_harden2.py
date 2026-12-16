@@ -351,7 +351,8 @@ class Harden2(unittest.TestCase):
             return base
 
         def old5(r):
-            return (r["size"], r["mtime"], r["ctime"], r.get("sha256"), r)
+            return con._RepairEntry(r["size"], r["mtime"], r["ctime"],
+                                    r.get("sha256"), r)
 
         good = rec()
         self.assertTrue(entry(old5(good), st, tools, path))
@@ -376,14 +377,15 @@ class Harden2(unittest.TestCase):
         # ctime-less pre-HARDEN2 line: never reused
         noctime = rec()
         del noctime["ctime"]
-        self.assertFalse(entry((noctime["size"], noctime["mtime"], None,
-                                noctime.get("sha256"), noctime), st, tools,
-                               path))
+        self.assertFalse(entry(con._RepairEntry(
+            noctime["size"], noctime["mtime"], None,
+            noctime.get("sha256"), noctime), st, tools, path))
         # line without a hash while one is now known: re-diagnosed once
         nosha = rec()
         del nosha["sha256"]
-        self.assertFalse(entry((nosha["size"], nosha["mtime"], nosha["ctime"],
-                                None, nosha), st, tools, path))
+        self.assertFalse(entry(con._RepairEntry(
+            nosha["size"], nosha["mtime"], nosha["ctime"],
+            None, nosha), st, tools, path))
         # same-size rewrite restoring mtime (new ctime): re-diagnosed
         swapped = rec(ctime=(getattr(st, "st_ctime_ns", 0) or 0) + 1)
         self.assertFalse(entry(old5(swapped), st, tools, path))
@@ -403,6 +405,39 @@ class Harden2(unittest.TestCase):
         # transient ERROR never reused even on a full identity match
         err = rec(verdict="ERROR")
         self.assertFalse(entry(old5(err), st, tools, path))
+
+    def test_finalize_writes_record_dicts(self):
+        """Finalize must persist the record dict, never an identity field.
+
+        Regression: the sha256 insert (#304) shifted the loaded tuple and the
+        finalize step read [3] — diagnose.jsonl filled with bare hashes and
+        the verdict count crashed with AttributeError ('str' has no 'get').
+        Field access makes the shape explicit; this test pins it: whatever
+        _load_repair_journal returns, .record must be the dict carrying the
+        verdict, and a dumps/re-parse round-trip must stay a dict.
+        """
+        path = os.path.join(self.tmp, "fin.mp4")
+        with open(path, "wb") as fh:
+            fh.write(b"f" * 64)
+        st = os.stat(path)
+        line = {"path": path, "size": st.st_size, "mtime": st.st_mtime_ns,
+                "ctime": getattr(st, "st_ctime_ns", 0),
+                "sha256": con._repair_content_sha(path, st),
+                "mode": con.REPAIR_MODE,
+                "tools": {"ffmpeg": "f", "ffprobe": "p", "diagnose": "d" * 16},
+                "verdict": "OK", "findings": ""}
+        jl = os.path.join(self.tmp, "fin.jsonl")
+        with open(jl, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(line) + "\n")
+        loaded = con._load_repair_journal(jl)
+        self.assertIn(path, loaded)
+        entry = loaded[path]
+        self.assertTrue(hasattr(entry, "record"),
+                        "loaded journal entries must expose .record")
+        persisted = json.loads(json.dumps(entry.record, sort_keys=True))
+        self.assertIsInstance(persisted, dict)
+        self.assertEqual(persisted.get("verdict"), "OK")
+        self.assertNotIsInstance(entry.sha256, dict)
 
     def test_source_stat_has_ctime(self):
         """Archive resume keys on (size, mtime_ns, ctime_ns), not (size, mtime)."""
