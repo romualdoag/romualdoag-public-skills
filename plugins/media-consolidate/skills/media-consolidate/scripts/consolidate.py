@@ -45,6 +45,7 @@ import threading
 import time
 import unicodedata
 import zipfile
+from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
 TOOL = "media-consolidate"
@@ -1683,11 +1684,18 @@ def media_files(roots):
     return sorted(out)
 
 
+_RepairEntry = namedtuple("_RepairEntry",
+                           ["size", "mtime", "ctime", "sha256", "record"])
+"""One loaded repair-journal line. Field access (entry.record) instead of
+indexes: the finalize step once read [3] after sha256 was inserted (#304
+shipped diagnose.jsonl full of bare hashes on Windows)."""
+
+
 def _load_repair_journal(path):
     """Read back a (possibly torn) repair journal: last complete line wins.
 
     Keys each record by path; torn or malformed lines are skipped. Returns
-    {path: (size, mtime, ctime, sha256, record)}; pre-HARDEN2 lines without
+    {path: _RepairEntry}; pre-HARDEN2 lines without
     "ctime" come back with ctime None (never reused: re-diagnosed once,
     then rewritten with ctime); pre-#293 lines without "tools"/"mode"
     never match the current run either (re-diagnosed once, then rewritten
@@ -1706,8 +1714,9 @@ def _load_repair_journal(path):
                     continue
                 if isinstance(r, dict) and r.get("path") is not None:
                     try:
-                        prev[r["path"]] = (r["size"], r["mtime"],
-                                           r.get("ctime"), r.get("sha256"), r)
+                        prev[r["path"]] = _RepairEntry(
+                            r["size"], r["mtime"],
+                            r.get("ctime"), r.get("sha256"), r)
                     except KeyError:
                         continue
     except OSError:
@@ -1755,12 +1764,12 @@ def _repair_reusable_entry(old, st, tools, path):
     tools/mode recorded) or without a hash where one is now known never
     match and are re-diagnosed once, then rewritten with the identity.
     """
-    return ((old[0], old[1], old[2], old[3]) ==
+    return ((old.size, old.mtime, old.ctime, old.sha256) ==
             (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0),
              _repair_content_sha(path, st))
-            and old[4].get("tools") == tools
-            and old[4].get("mode") == REPAIR_MODE
-            and _repair_reusable(old[4]))
+            and old.record.get("tools") == tools
+            and old.record.get("mode") == REPAIR_MODE
+            and _repair_reusable(old.record))
 
 
 def do_scan_repair(state):
@@ -1836,7 +1845,7 @@ def do_scan_repair(state):
     with open(tmp, "w", encoding="utf-8") as fh:
         for path in files:
             if path in final:
-                fh.write(json.dumps(final[path][3], sort_keys=True) + "\n")
+                fh.write(json.dumps(final[path].record, sort_keys=True) + "\n")
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, out_path)
