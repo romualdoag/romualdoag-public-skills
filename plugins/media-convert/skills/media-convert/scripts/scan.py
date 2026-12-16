@@ -576,8 +576,11 @@ def walk(roots, backup_name, include_excluded=False):
 
 
 def under(path, base):
-    base = os.path.abspath(base)
-    return path == base or path.startswith(base + os.sep)
+    """Same contract as medialib.path_inside (PATH-P11 #261): realpath + NFC +
+    casefold, separator-aware. The scan/apply --reference guards migrated here
+    so a reference spelled with different case, NFD bytes or through a symlink
+    still protects what is under it. Fail-closed like ml.path_inside."""
+    return ml.path_inside(path, base)
 
 
 def target_for(abs_src, settings):

@@ -59,6 +59,35 @@ def uncovered_committing(records):
     return list(pend.values())
 
 
+def _sweep_encode_tmps(rec):
+    """Remove this record's own interrupted-encode temps, nothing else.
+
+    Names are exactly what apply.py process() creates for THIS item id:
+    .<target-stem>.mcv-<id>.tmp.mp4 and .<stem>.mcv-<id>-<n>.tmp.mks next to
+    the planned sidecars. A kill (os._exit, no cleanup) between the tmp
+    creation and the process() finally leaves them behind; undo is the only
+    pass that knows the id, so it sweeps them. Never touches user files: the
+    `.mcv-<id>.tmp.` infix is ours alone.
+    """
+    cands = []
+    try:
+        stem = os.path.splitext(os.path.basename(rec.get("target") or ""))[0]
+        if stem and rec.get("id") is not None:
+            d = os.path.dirname(rec["target"])
+            cands.append(os.path.join(d, ".%s.mcv-%s.tmp.mp4" % (stem, rec["id"])))
+            for n, sp_ in enumerate(rec.get("sidecar_paths") or []):
+                sd = os.path.dirname(sp_)
+                cands.append(os.path.join(sd, ".%s.mcv-%s-%d.tmp.mks" % (stem, rec["id"], n)))
+    except (TypeError, ValueError):
+        return
+    for t in cands:
+        try:
+            if os.path.lexists(t):
+                os.remove(t)
+        except OSError:
+            pass
+
+
 def _restore_intention(rec, dry):
     """Restore one interrupted commit (worker: no prints, no journal writes).
 
@@ -95,12 +124,22 @@ def _restore_intention(rec, dry):
     tgt = target and os.path.lexists(target)
     if not bak_ok and not tgt and src_ok:
         # The commit never started (or fully rolled back): nothing to do.
+        # WAL2 (#291): a pre-encode kill leaves exactly this state - the
+        # intention journaled, src intact, no backup/target yet. Report it as
+        # undone (work done: orphan intention resolved) instead of noop, so a
+        # second undo pass after the pre-commit sweep no longer reports a
+        # false "backup is missing" refusal with exit 1. Also sweep our own
+        # interrupted-encode temps (.<stem>.mcv-<id>.tmp.mp4/.mks), which are
+        # proof of an interrupted run of THIS id, never user data.
         for sp_ in rec.get("sidecar_paths") or []:
             if os.path.lexists(sp_):
                 if dry:
                     return "dry", "would remove %s" % sp_
                 os.remove(sp_)
-        return "noop", ""
+        if dry:
+            return "dry", "would drop the orphan intention of %s" % rec["id"]
+        _sweep_encode_tmps(rec)
+        return "undone", "interrupted before commit of %s (original intact, nothing to restore)" % rec["id"]
     if not bak_ok:
         return "refused", "backup is missing, cannot restore: %s" % src
     if src_ok:

@@ -322,6 +322,20 @@ def real_tests():
         plan_ref = scan([lib, os.path.join(tmp, "ref")], os.path.join(tmp, "plan_ref"), "--reference", os.path.join(tmp, "ref"))
         r = [i for i in plan_ref["items"] if i["src"].endswith("refvid.avi")]
         check(r and r[0]["rule"] == "N2" and r[0]["class"] == "never", "N2: file under --reference is never")
+        # WAL2 (#291): the --reference guard is case-insensitive (PATH-P11
+        # #261: ml.path_inside). Fail-before: the old scan.under compared raw
+        # bytes, so a different-case spelling of the reference root missed.
+        import scan as _sc_ref
+        ref_file = os.path.join(tmp, "ref", "refvid.avi")
+        check(_sc_ref.under(ref_file, os.path.join(tmp, "ref")) is True,
+              "N2 guard: exact reference root matches")
+        check(_sc_ref.under(ref_file, os.path.join(tmp, "REF")) is True,
+              "N2 guard: case-variant reference root still matches")
+        check(_sc_ref.under(os.path.join(tmp, "ref", "sub", "..", "refvid.avi"),
+                            os.path.join(tmp, "ref")) is True,
+              "N2 guard: dot-dot path inside the reference still matches")
+        check(_sc_ref.under(os.path.join(lib, "refvid.avi"), os.path.join(tmp, "ref")) is False,
+              "N2 guard: library file outside the reference does not match")
         if "f03_vfr.mkv" in items:
             check(items["f03_vfr.mkv"]["vfr"] is True and items["f03_vfr.mkv"]["pts_digest"], "fixture #3 detected as VFR with PTS digest")
         for n in ("f02_mpeg4.mov", "f12_mjpeg.avi", "f10_mpeg2.mpg"):
@@ -2013,6 +2027,95 @@ def n4b_tests():
               "apply refuses a forged long marked motion part (N4b, any duration): %s" % (j,))
         check(not os.path.exists(os.path.join(lib_b, "IMG_14.mkv")),
               "N4b long-marked refusal leaves the files alone")
+        # WAL2 (#291): forged long MARKED video WITHOUT any still on disk.
+        # convlib N4b fires on the marker alone; the old apply re-check
+        # (still-gated) APPLIED this item. Fail-before: the old code returns
+        # no refusal here (the item encodes), the new code refuses N4b.
+        lib_c = os.path.join(tmp, "c", "lib")
+        os.makedirs(lib_c)
+        make(os.path.join(lib_c, "IMG_15.mov"), ["-c:v", "mpeg4"], w=160, h=90, r=10, d=10)
+        sh(["exiftool", "-q", "-overwrite_original", "-XMP-GCamera:MotionPhoto=1",
+            os.path.join(lib_c, "IMG_15.mov")], ok=False)
+        old(os.path.join(lib_c, "IMG_15.mov"))
+        plan_c = scan([lib_c], os.path.join(tmp, "c", "plan"))
+        csrc = {it["src"]: it for it in plan_c["items"]}
+        check((csrc["IMG_15.mov"]["class"], csrc["IMG_15.mov"]["rule"]) == ("never", "N4b"),
+              "N4b marked long without still scans never/N4b: %s" % (csrc.get("IMG_15.mov"),))
+        pj = json.loads(json.dumps(plan_c))
+        pj["items"] = [dict(it, **{"class": "remux", "rule": "M1", "target": "IMG_15.mkv",
+                                   "mtime_ns": os.stat(os.path.join(lib_c, "IMG_15.mov")).st_mtime_ns,
+                                   "size": os.stat(os.path.join(lib_c, "IMG_15.mov")).st_size,
+                                   "sha256": __import__("hashlib").sha256(
+                                       open(os.path.join(lib_c, "IMG_15.mov"), "rb").read()).hexdigest()})
+                       for it in pj["items"] if it["src"] == "IMG_15.mov"]
+        pdx = os.path.join(tmp, "c", "edit-marked-nostill")
+        os.makedirs(pdx)
+        with open(os.path.join(pdx, "plan.json"), "w") as fh:
+            json.dump(pj, fh)
+        r = run_apply(pdx, "--apply")
+        j = journal(pdx)[-1]
+        check(r.returncode == 1 and j["status"] == "refused" and "N4b" in j["reason"],
+              "apply refuses a forged long marked motion part WITHOUT a still (N4b, marker alone): %s" % (j,))
+        check(not os.path.exists(os.path.join(lib_c, "IMG_15.mkv")),
+              "N4b marker-alone refusal leaves the files alone")
+        # WAL2 (#291) DoD per-item: placeholder sidecar reads. The N4b
+        # verdict path must not READ a placeholder same-stem still (no
+        # exiftool, no open: either would trigger the download) - the whole
+        # unit waits via X03 anyway. motion_still_exists lists only; the
+        # verdict-level guard is motion_marker_for, which must skip a
+        # placeholder still. Fail-before: the pre-#228/291 helper probed it.
+        import scan as _sc_nb
+        nb_lib = os.path.join(tmp, "nb", "lib")
+        os.makedirs(nb_lib)
+        make(os.path.join(nb_lib, "IMG_16.mov"), ["-c:v", "mpeg4"], w=160, h=90, r=10, d=10)
+        still(os.path.join(nb_lib, "IMG_16.jpg"), "-XMP-GCamera:MotionPhoto=1")
+        for f in os.listdir(nb_lib):
+            old(os.path.join(nb_lib, f))
+        nb_vid = os.path.join(nb_lib, "IMG_16.mov")
+        nb_still = os.path.join(nb_lib, "IMG_16.jpg")
+        check(_sc_nb.motion_still_exists(nb_vid) is True,
+              "N4b placeholder setup: same-stem still listed")
+        check(_sc_nb.motion_marker_for(nb_vid) is True,
+              "N4b placeholder setup: marked still pair reports a marker")
+        import builtins as _bi_nb
+        import types as _tnb
+        import unittest.mock as _um_nb
+        _real_stat_nb = os.stat
+        _real_exif_nb = _sc_nb.ml.exiftool_json_cached
+        _read_nb, _opened_nb = [], []
+        _RECALL_NB = 0x00400000
+        _FIELDS_NB = ("st_mode", "st_ino", "st_dev", "st_nlink", "st_uid",
+                      "st_gid", "st_size", "st_atime", "st_mtime", "st_ctime",
+                      "st_atime_ns", "st_mtime_ns", "st_ctime_ns",
+                      "st_blocks", "st_flags", "st_file_attributes")
+        def _nb_stat(path, *a, **k):
+            st = _real_stat_nb(path, *a, **k)
+            if os.path.realpath(path) == os.path.realpath(nb_still):
+                d = {f: getattr(st, f, 0) for f in _FIELDS_NB}
+                d.update(st_file_attributes=_RECALL_NB, st_blocks=8, st_flags=0,
+                         st_size=max(d["st_size"], 100))
+                return _tnb.SimpleNamespace(**d)
+            return st
+        def _nb_exif(cache, paths, **kw):
+            _read_nb.extend(os.path.realpath(p) for p in paths)
+            return _real_exif_nb(cache, paths, **kw)
+        _real_open_nb = open
+        def _nb_open(path, *a, **k):
+            try:
+                if isinstance(path, (str, os.PathLike)) and \
+                        os.path.realpath(path) == os.path.realpath(nb_still):
+                    _opened_nb.append(os.path.realpath(path))
+            except OSError:
+                pass
+            return _real_open_nb(path, *a, **k)
+        with _um_nb.patch("os.stat", side_effect=_nb_stat):
+            with _um_nb.patch.object(_sc_nb.ml, "exiftool_json_cached", side_effect=_nb_exif):
+                with _um_nb.patch.object(_bi_nb, "open", side_effect=_nb_open):
+                    check(_sc_nb.motion_marker_for(nb_vid) is False,
+                          "N4b is never decided from a placeholder still (no marker)")
+                    check(os.path.realpath(nb_still) not in _read_nb
+                          and os.path.realpath(nb_still) not in _opened_nb,
+                          "N4b placeholder still is never read: %s %s" % (_read_nb, _opened_nb))
         # ---------- placeholder-side: motion_marker_for never touches a placeholder (#228)
         # A placeholder video reports no marker without any read (exiftool
         # on it would trigger the download); a placeholder still is skipped
@@ -2720,6 +2823,10 @@ def rollback_guard_tests():
               "(rc=%s out=%s)" % (r.returncode, r.stdout[-300:]))
 
         # --- undo: a committing item with a missing backup is refused loudly, never silent
+        # NOTE: the missing-backup fixture's src must be GONE (it models a
+        # kill after the original was moved, before the target landed). An
+        # intact src with no backup/target is the pre-commit kill state
+        # (WAL2 #291): undo reports undone, not refused.
         rec2 = dict(rec, id="c2", src=os.path.join(lib, "gone.mov"),
                     backup=os.path.join(lib, "media-convert-backup", "gone.mov"))
         with open(os.path.join(plan_dir, "journal.jsonl"), "w", encoding="utf-8") as fh:
@@ -2730,6 +2837,74 @@ def rollback_guard_tests():
               and "interrupted while committing" in r.stdout,
               "ROLLBACK-GUARD undo: committing item without a backup is refused, not ignored "
               "(rc=%s out=%s)" % (r.returncode, r.stdout[-300:]))
+
+        # WAL2 (#291): pre-commit kill - src intact, no backup/target yet.
+        # undo reports undone (orphan intention resolved) with exit 0, and a
+        # second undo pass is a no-op - never a false "backup is missing".
+        lib2 = os.path.join(tmp, "lib2")
+        os.makedirs(lib2)
+        src2 = os.path.join(lib2, "pre.mov")
+        with open(src2, "wb") as fh:
+            fh.write(original)
+        tgt2 = os.path.join(lib2, "pre.mp4")
+        orph2 = os.path.join(lib2, ".pre.mcv-c9.tmp.mp4")
+        with open(orph2, "wb") as fh:
+            fh.write(b"partial-encode-bytes")
+        rec_pre = {"op": "convert", "id": "c9", "src": src2, "target": tgt2,
+                   "rule": "E1", "class": "reencode", "mode": "replace",
+                   "tool_versions": {}, "backup": os.path.join(lib2, "media-convert-backup", "pre.mov"),
+                   "backup_root": os.path.join(lib2, "media-convert-backup"),
+                   "status": "committing", "src_sha256": sha, "subtitle_sidecars": [],
+                   "sidecar_paths": []}
+        plan2 = os.path.join(tmp, "plan2")
+        os.makedirs(plan2)
+        with open(os.path.join(plan2, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec_pre) + "\n")
+        r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), plan2],
+                           capture_output=True, text=True)
+        check(r.returncode == 0 and "[c9] undone" in r.stdout
+              and os.path.isfile(src2) and open(src2, "rb").read() == original
+              and not os.path.lexists(orph2),
+              "WAL2 undo: pre-commit kill (intact src, no backup) is undone with the tmp swept "
+              "(rc=%s out=%s)" % (r.returncode, r.stdout[-300:]))
+        r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), plan2],
+                           capture_output=True, text=True)
+        check(r.returncode == 0 and "0 item(s) processed" in r.stdout
+              and os.path.isfile(src2) and open(src2, "rb").read() == original,
+              "WAL2 undo: second pass after the pre-commit sweep is a silent no-op, exit 0 "
+              "(rc=%s out=%s)" % (r.returncode, r.stdout[-300:]))
+
+        # WAL2 (#291): partial copy fallback is swept, never left behind.
+        # Fail-before: the old _link_new left the partial `final` on disk
+        # (only copystat failures cleaned up); the new one removes it.
+        import errno as _errno2
+        staged2 = os.path.join(tmp, "staged2.mp4")
+        final2 = os.path.join(tmp, "final2.mp4")
+        with open(staged2, "wb") as fh:
+            fh.write(os.urandom((1 << 20) * 2 + 100))
+        real_copy = shutil.copyfileobj
+        calls = {"n": 0}
+
+        def _flaky(fsrc, fdst, length=1 << 20):
+            while True:
+                buf = fsrc.read(length)
+                if not buf:
+                    break
+                calls["n"] += 1
+                if calls["n"] > 1:
+                    raise OSError(_errno2.ENOSPC, "No space left on device")
+                fdst.write(buf)
+
+        with mock.patch("os.link", side_effect=lambda s, d: (_ for _ in ()).throw(
+                OSError(_errno2.EXDEV, "Invalid cross-device link"))):
+            with mock.patch("shutil.copyfileobj", side_effect=_flaky):
+                try:
+                    ap._link_new(staged2, final2)
+                    outcome2 = "placed"
+                except OSError:
+                    outcome2 = "error"
+        check(outcome2 == "error" and not os.path.lexists(final2) and os.path.isfile(staged2),
+              "WAL2 link: error mid-copy removes the partial target (no debris): %s" % outcome2)
 
         # --- undo: a committing record without src_sha256 (older journal) is refused, not lost
         rec3 = dict(rec2, id="c3")
@@ -3366,6 +3541,7 @@ def cwal_tests():
     buffered instead of journaled first.
     """
     KILL_ENV = "MEDIA_CONVERT_APPLY_KILL_AFTER"
+    KILL_MID_ENV = "MEDIA_CONVERT_APPLY_KILL_MID"
     own_xdg = "XDG_CACHE_HOME" not in os.environ
     if own_xdg:
         os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-cwal-xdg-")
@@ -3510,6 +3686,96 @@ def cwal_tests():
                 rf = run_apply(pd, "--apply", "--jobs", "1")
                 check(rf.returncode == 0 and not uncovered(pd),
                       "C-WAL apply completes after undo (jobs=%d): %s" % (jobs, rf.stdout[-300:]))
+
+        # WAL2 (#291): kill DURING one item's encode (not after its terminal).
+        # Fail-before: the old code has no KILL_MID seam, so the run completes
+        # (rc 0, no intentions left); the new code os._exit(1)s mid-encode.
+        # Harness rules (a real SIGKILL behaves the same): the kill run must
+        # NOT capture pipes - the dead parent's pool workers stay alive and
+        # inherit them, so communicate() would wait for an EOF that never
+        # comes. And the orphans finish their encode+commit unjournaled (the
+        # true crash story), so the test waits for the tree to settle before
+        # asserting: intentions without terminals, then undo restores 100%.
+        # The tmp-sweep path itself is pinned deterministically by the
+        # rollback_guard orphan-tmp fixture; here the sweep is best-effort
+        # (an orphan that finishes cleans its own tmp). macOS + Windows
+        # nativo: subprocess seam only, no signals, no POSIX-only helpers;
+        # skipped with the reason named when disks are too slow for the
+        # mid-encode window to hit.
+        import time as _wtime
+        for jobs in (1, 4):
+            tag = "m%d" % jobs
+            ld = os.path.join(tmp, "lib-" + tag)
+            # long low-fps encode: the mid-encode window is wide enough to
+            # kill inside on any CI box (macOS/Windows included).
+            make(os.path.join(ld, "m1.mov"), ["-c:v", "mpeg4", "-q:v", "2"],
+                 w=640, h=480, r=10, d=25)
+            make(os.path.join(ld, "m2.mov"), ["-c:v", "mpeg4", "-q:v", "2"],
+                 w=320, h=240, r=10, d=1)
+            tag_keys(os.path.join(ld, "m1.mov"))
+            tag_keys(os.path.join(ld, "m2.mov"))
+            for f in os.listdir(ld):
+                old(os.path.join(ld, f))
+            pd = os.path.join(tmp, "plan-" + tag)
+            plan_m = scan([ld], pd)
+            ids = [i["id"] for i in plan_m["items"] if i["class"] in ("remux", "reencode")]
+            check(len(ids) == 2, "C-WAL2 mid-kill setup: 2 runnable items: %s" % (ids,))
+            before = tree_state(ld, skip=("media-convert-backup",))
+            prev_mid = os.environ.get(KILL_MID_ENV)
+            os.environ[KILL_MID_ENV] = ids[0][:4] if ids else "zzznomatch"
+            try:
+                # No pipe capture: log to a file (see harness rules above).
+                kill_log = os.path.join(tmp, "kill-%s.log" % tag)
+                with open(kill_log, "wb") as _kl:
+                    rk = subprocess.run(
+                        [sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"),
+                         pd, "--apply", "--jobs", str(jobs)],
+                        stdout=_kl, stderr=subprocess.STDOUT)
+            finally:
+                if prev_mid is None:
+                    os.environ.pop(KILL_MID_ENV, None)
+                else:
+                    os.environ[KILL_MID_ENV] = prev_mid
+            if rk.returncode == 0:
+                check(False, "C-WAL2 kill mid-encode (jobs=%d) interrupts the run (seam missed: encode "
+                      "finished before the slice fired; run locally to confirm): rc=%s" % (jobs, rk.returncode))
+                continue
+            # Wait for the orphan workers' unjournaled commits to land: the
+            # tree (hashes move while an encode is in flight) must read
+            # identical 3 polls in a row. Records whether our tmp was ever
+            # seen mid-flight (the kill lands inside the watched encode, so
+            # its tmp exists while the orphan is still working).
+            _state, _same, _saw_tmp = None, 0, False
+            for _ in range(150):
+                _cur = tree_state(ld, skip=("media-convert-backup",))
+                _same = _same + 1 if _cur == _state else 1
+                _state = _cur
+                _saw_tmp = _saw_tmp or any(
+                    ".mcv-" in f and ".tmp." in f
+                    for _r, _d, _fs in os.walk(ld) for f in _fs)
+                if _same >= 3:
+                    break
+                _wtime.sleep(2)
+            check(_same >= 3,
+                  "C-WAL2 orphan commits settle after the mid-encode kill (jobs=%d)" % jobs)
+            check(_saw_tmp,
+                  "C-WAL2 killed mid-encode (jobs=%d) while our tmp was on disk" % jobs)
+            recs = journal(pd)
+            check(any(r.get("status") == "committing" for r in recs),
+                  "C-WAL2 killed mid-encode (jobs=%d) leaves intentions without terminals" % jobs)
+            ru = run_undo(pd, "--jobs", str(jobs))
+            check(ru.returncode == 0 and tree_state(ld, skip=("media-convert-backup",)) == before,
+                  "C-WAL2 undo restores 100%% after the mid-encode kill (jobs=%d): %s" %
+                  (jobs, ru.stdout[-300:]))
+            leftovers2 = [f for _r, _d, fs in os.walk(ld) for f in fs
+                          if ".mcv-" in f and ".tmp." in f]
+            check(not leftovers2,
+                  "C-WAL2 no .mcv tmp debris remains after undo (jobs=%d): %s" % (jobs, leftovers2))
+            if ru.returncode == 0:
+                check(not uncovered(pd), "C-WAL2 no unresolved intentions remain (jobs=%d)" % jobs)
+                rf = run_apply(pd, "--apply", "--jobs", "1")
+                check(rf.returncode == 0 and not uncovered(pd),
+                      "C-WAL2 apply completes after undo (jobs=%d): %s" % (jobs, rf.stdout[-300:]))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         if own_xdg:

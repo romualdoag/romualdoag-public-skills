@@ -696,11 +696,8 @@ def _motion_marked(abs_src):
     """True when the video or any same-stem still carries a motion-photo marker.
 
     Same evidence the scan-time `motion_marker` closure uses (video exif +
-    Takeout JSON, same-stem stills exif + Takeout JSON). Called only when a
-    same-stem still already exists (see refuse_reason): the sibling listing
-    is cheap, a marker without a still protects no pairing, and probing
-    every apply item with exiftool would cost a spawn per file.
-    P13: exiftool/ffprobe reads only.
+    Takeout JSON, same-stem stills exif + Takeout JSON). P13:
+    exiftool/ffprobe reads only.
     """
     return bool(sc.motion_marker_for(abs_src))
 
@@ -721,15 +718,16 @@ def refuse_reason(ctx, item, abs_src):
         known = float(d) if d is not None else None
     except (TypeError, ValueError):
         known = None
-    if sc.motion_still_exists(abs_src) and \
-            ((known is not None and known <= cl.MOTION_MAX_S) or _motion_marked(abs_src)):
+    # WAL2 (#291): mirror convlib.decide's N4b exactly - the marker alone
+    # decides, no still needed. The old re-check gated on still-exists first,
+    # so a forged long marked video without a still on disk was APPLIED while
+    # a fresh scan said N4b. _motion_marked is still the only exiftool probe
+    # here (P13 reads only); motion_still_exists is just a cheap readdir.
+    if ((known is not None and known <= cl.MOTION_MAX_S and sc.motion_still_exists(abs_src))
+            or _motion_marked(abs_src)):
         # Mirrors convlib N4b: a forged plan that re-labels a capture part
         # (short + still, or a motion marker at any duration) is refused
-        # instead of applied. The marker probe runs only when a same-stem
-        # still exists (cheap gate first): no still means no pairing to
-        # protect, and an unknown/unmarked long part matches the scan
-        # verdict (convertible), so it stays applicable. P13:
-        # exiftool/ffprobe reads only.
+        # instead of applied. P13: exiftool/ffprobe reads only.
         return "probable Live/motion photo without ContentIdentifier (rule N4b); plan is inconsistent, scan again"
     if not item.get("target"):
         return "plan item has no target"
@@ -1166,6 +1164,17 @@ def _link_new(tmp, final):
     except FileExistsError:
         # created in the window between the link attempt and now: never overwrite it
         raise FileExistsError("target exists: %s" % final)
+    except OSError:
+        # WAL2 (#291): error mid-copy (ENOSPC, EIO, ...) left a partial
+        # `final` behind - the old code only cleaned up on copystat failure.
+        # Remove it so the next run/commit is not fooled by our own debris
+        # (and the DoD "100% restaurado" holds on disk too).
+        try:
+            if os.path.lexists(final):
+                os.remove(final)
+        except OSError:
+            pass
+        raise
     try:
         shutil.copystat(tmp, final)
     except OSError:
@@ -1376,12 +1385,19 @@ def _pool(workers):
     return None
 
 
-def _pool_result(fut):
-    """Future.result() in short slices so Ctrl+C stays prompt; order is unchanged."""
+def _pool_result(fut, kill_mid=None):
+    """Future.result() in short slices so Ctrl+C stays prompt; order is unchanged.
+
+    kill_mid (WAL2 #291): an id prefix watched while this future is pending -
+    when set, the parent os._exit(1)s mid-encode (no cleanup, like SIGKILL)
+    instead of draining to the terminal record.
+    """
     while True:
         try:
             return fut.result(timeout=_RESULT_POLL_S)
         except cf.TimeoutError:
+            if kill_mid and not fut.done():
+                os._exit(1)
             continue
 
 
@@ -1425,6 +1441,15 @@ def _apply_worker(payload, item):
 # journal holds exactly the terminal records in plan order, identical for
 # any N.
 KILL_AFTER_ENV = "MEDIA_CONVERT_APPLY_KILL_AFTER"
+# WAL2 (#291): kill DURING one item's encode, not after its terminal.
+# MEDIA_CONVERT_APPLY_KILL_MID=<id-prefix> makes the parent os._exit(1) while
+# the named item's encode is still running: with --jobs 1 the parent waits on
+# the worker future in short slices, so it can die mid-encode (the worker's
+# tmp + the pre-written intention are left behind, like a real SIGKILL); with
+# --jobs N the drain loop is shared, so the same seam fires there too. Prefix
+# match keeps the harness stable if ids gain suffixes. Harness rule: the kill
+# run must log to a FILE, never capture pipes - the surviving pool workers
+# inherit them and communicate() would hang on EOF.
 
 
 def uncovered_committing(records):
@@ -1560,8 +1585,14 @@ def main(argv=None):
             covered.add(item["id"])
     ctx["wal_covered"] = covered
     appended = 0
+    # WAL2 (#291) mid-encode kill seam: dies while the named item is still
+    # encoding (parent os._exit, no cleanup). Read once: the harness sets it
+    # for one run only. Serial path runs the encode through the same pool
+    # drain so the seam fires there too (a mid-item os._exit in the serial
+    # loop would skip the pool entirely and never leave a worker tmp).
+    kill_mid = (os.environ.get("MEDIA_CONVERT_APPLY_KILL_MID") or "").strip() or None
     if jobs == 1:
-        serial = True
+        serial = kill_mid is None
     else:
         serial = False
     try:
@@ -1598,12 +1629,21 @@ def main(argv=None):
             results = []
             try:
                 if runnable:
+                    if pool is None:
+                        pool = _pool(2)  # KILL_MID with --jobs 1 still needs a worker to die mid-encode on
                     futs = [pool.submit(_apply_worker, payload, it) for it in runnable]
                     # ...drained in submission (plan) order: journal, stdout and
                     # the report files below are identical for any --jobs.
-                    for f in futs:
+                    ids = [it["id"] for it in runnable]
+                    for pos, f in enumerate(futs):
+                        # WAL2 (#291): kill while the watched item is still
+                        # encoding - mid-item, before its terminal. Only the
+                        # slice waiting on THAT future can fire, so a prefix
+                        # matching a later item still dies during it.
+                        want_mid = (kill_mid and any(
+                            i.startswith(kill_mid) for i in ids[pos:]))
                         try:
-                            results.append(_pool_result(f))
+                            results.append(_pool_result(f, kill_mid if want_mid else None))
                         except Exception as e:  # a dead pool never loses an item silently
                             results.append({"op": "convert", "id": runnable[len(results)]["id"],
                                                  "src": runnable[len(results)]["src"],
