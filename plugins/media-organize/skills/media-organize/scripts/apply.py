@@ -244,6 +244,11 @@ def _pending_evidence(r):
 def compact_covered_pendings(journal):
     """Drop `pending` lines covered by a later apply/undo for the same dst.
 
+    Also drops `pending` lines with no filesystem trace (#292): a group that
+    failed and rolled back cleanly leaves intentions without completions, but
+    `_pending_evidence` is None (target gone, source back, no tmp) so no undo
+    is needed and a complete journal must not keep them as unresolved.
+
     Crash-safe: the rewrite goes to a temp file (flush + fsync) + atomic
     os.replace, so an interruption leaves the previous valid journal behind.
     Returns the number of dropped lines (0 = file untouched)."""
@@ -264,6 +269,21 @@ def compact_covered_pendings(journal):
                 drop.add(i)
         elif r.get("action") in ("apply", "undo") and r.get("dst"):
             seen.add(r["dst"])
+    # #292: clean rollbacks leave `pending` without a terminal but with no
+    # filesystem trace (target gone, source back, no tmp). They are resolved
+    # (nothing for undo.py to restore) so a complete journal must not keep
+    # them as unresolved. Pendings with evidence (torn kill, split rollback)
+    # are kept: they still need undo before any re-run.
+    for i, (_ln, r) in enumerate(indexed):
+        if i in drop or r.get("action") != "pending" or not r.get("dst"):
+            continue
+        if r.get("dst") in seen:
+            continue
+        try:
+            if _pending_evidence(r) is None:
+                drop.add(i)
+        except OSError:
+            pass
     if not drop:
         return 0
     tmp = journal + ".wal-compact-tmp"

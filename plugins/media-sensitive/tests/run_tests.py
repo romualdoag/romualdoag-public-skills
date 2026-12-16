@@ -1796,8 +1796,8 @@ def wal_tests(work):
                             "--jobs", str(jobs), "--progress", "off"])
         finally:
             unkill_env(prev)
-        check("wal: kill mid-run (jobs=%d) interrupts the run" % jobs,
-              rk.returncode != 0, str(rk.returncode))
+        check("wal: kill mid-run (jobs=%d) exits 1 via the os._exit seam" % jobs,
+              rk.returncode == 1, str(rk.returncode))
         acts = journal_actions(jr) if os.path.exists(jr) else []
         check("wal: killed run journals intentions but no completions (jobs=%d)" % jobs,
               acts and "pending" in acts and "apply" not in acts, str(acts))
@@ -1831,6 +1831,43 @@ def wal_tests(work):
                 check("wal: kill+undo+apply converges to a clean tail (jobs=%d)" % jobs,
                       [json.loads(l).get("action") for l in jf[-naj:]] == ["apply"] * naj
                       and jf[-naj:] == jr1[:naj], str(jf[-naj:]) + " vs " + str(jr1[:naj]))
+
+    # #292: a unit that fails and rolls back cleanly must not leave an
+    # unresolved intention in a complete journal. Unit-level (no ffmpeg):
+    # a `pending` with no filesystem trace (target gone, source back, no tmp)
+    # is resolved and compacted; a `pending` with evidence (torn target) stays.
+    _base = tempfile.mkdtemp(prefix="wal-rollback-", dir=work)
+    try:
+        _src = os.path.join(_base, "src.jpg")
+        with open(_src, "wb") as _fh:
+            _fh.write(b"clean-rollback")
+        _dst_clean = os.path.join(_base, "dst_clean.jpg")
+        _dst_torn = os.path.join(_base, "dst_torn.jpg")
+        with open(_dst_torn, "wb") as _fh:
+            _fh.write(b"torn-target")
+        _jr = os.path.join(_base, "journal.jsonl")
+        _t = "2026-01-01T00:00:00"
+        with open(_jr, "w", encoding="utf-8") as _fh:
+            _fh.write(json.dumps({"action": "pending", "dir": "apply", "disposition": "move",
+                                  "unit": "u0", "role": "still", "src": _src, "dst": _dst_clean,
+                                  "sha256": "x", "size": 1, "time": _t}) + "\n")
+            _fh.write(json.dumps({"action": "pending", "dir": "apply", "disposition": "move",
+                                  "unit": "u0", "role": "still", "src": _src, "dst": _dst_torn,
+                                  "sha256": "x", "size": 1, "time": _t}) + "\n")
+        _dropped = ap.compact_covered_pendings(_jr)
+        _recs = [json.loads(_l) for _l in open(_jr, encoding="utf-8") if _l.strip()]
+        _dsts = [x.get("dst") for x in _recs if x.get("action") == "pending"]
+        check("wal: rollback clean pending with no trace is compacted",
+              _dst_clean not in _dsts and _dst_torn in _dsts and _dropped >= 1,
+              str(_dsts))
+        check("wal: rollback torn pending with evidence is kept",
+              any(x.get("dst") == _dst_torn for x in ap.uncovered_pendings(_recs)),
+              str(_dsts))
+        check("wal: rollback no unresolved after a clean rollback",
+              not [x for x in ap.uncovered_pendings(_recs) if x.get("dst") == _dst_clean],
+              str(_dsts))
+    finally:
+        shutil.rmtree(_base, ignore_errors=True)
 
 
 def main():
