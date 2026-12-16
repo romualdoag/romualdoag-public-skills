@@ -32,6 +32,10 @@ Checks:
      `python3 scripts/`), `scripts/` relative to the skill folder (never
      `skills/<skill>/scripts/`), `py -I` only with `\\` separators, and the
      cwd/interpreter convention documented
+  14. SKILL.md context (#248): lean bodies with progressive disclosure - no
+     internal issue/code references in any SKILL.md, user language (never a
+     fixed locale) and asked/local timezone, no duplicated description
+     sentence, sensitive GPU/tie-break detail lives in references/
 Python 3.9+ standard library only.
 """
 import filecmp
@@ -329,6 +333,77 @@ def check_win_setup_integrity():
         fail(msg)
 
 
+def check_skill_context():
+    """SKILL-CONTEXT (#248): lean SKILL.md bodies with progressive disclosure.
+
+    Fails on internal issue/code references in any SKILL.md body or
+    frontmatter description (use a short description instead, detail stays in
+    references/), on a fixed agent language or timezone default (use the
+    user's language; ask, default local), on the duplicated media-convert
+    description sentence, and when the sensitive GPU/tie-break detail lives
+    inline instead of references/gpu.md + references/tie-break.md.
+    """
+    code_re = re.compile(
+        r"\b(S-TIE2?|S-GPU|S-PERF|S-RESUME2?|S04|S06|C02|C03|C04"
+        r"|P-U\d+|SPACE-PLAN|CTRL-C-POOLS|O23)\b"
+    )
+    decision_re = re.compile(r"\bD[1-4]\b")
+    issue_re = re.compile(r"#\d+")
+    if not os.path.isdir(PLUGINS):
+        return
+    for plugin in sorted(os.listdir(PLUGINS)):
+        skills_dir = os.path.join(PLUGINS, plugin, "skills")
+        if not os.path.isdir(skills_dir):
+            continue
+        for skill in sorted(os.listdir(skills_dir)):
+            skill_md = os.path.join(skills_dir, skill, "SKILL.md")
+            if not os.path.isfile(skill_md):
+                continue
+            with open(skill_md, encoding="utf-8") as fh:
+                text = fh.read()
+            where = rel(skill_md)
+            for m in issue_re.finditer(text):
+                # markdown headings (`# Title`) never match `#digits`
+                fail("%s: internal issue reference %r "
+                     "(use a short description; detail stays in references/)"
+                     % (where, m.group(0)))
+            for m in code_re.finditer(text):
+                fail("%s: internal code %r "
+                     "(use a short description; detail stays in references/)"
+                     % (where, m.group(0)))
+            for m in decision_re.finditer(text):
+                fail("%s: internal decision id %r "
+                     "(use a short description; detail stays in references/)"
+                     % (where, m.group(0)))
+            if re.search(r"pt-BR", text):
+                fail("%s: fixed agent language `pt-BR` "
+                     "(write in the user's language)" % where)
+            if skill == "media-consolidate" and "America/Sao_Paulo" in text:
+                fail("%s: fixed timezone default `America/Sao_Paulo` "
+                     "(ask; default local)" % where)
+            if skill == "media-convert":
+                fm = parse_frontmatter(text)
+                desc = (fm.get("description", "") if fm else "")
+                if "Plan how to bring" in desc:
+                    fail("%s: description repeats the opening sentence "
+                         "(state the standard once)" % where)
+                if desc.count("widely playable standard") > 1:
+                    fail("%s: description states the standard twice" % where)
+            if skill == "media-sensitive":
+                for target in ("references/gpu.md", "references/tie-break.md"):
+                    if target not in text:
+                        fail("%s: missing progressive-disclosure pointer %r"
+                             % (where, target))
+                    elif not os.path.isfile(os.path.join(skills_dir, skill, target)):
+                        fail("%s: pointer target %r does not exist" % (where, target))
+                if "cublasLt64" in text:
+                    fail("%s: GPU install matrix lives inline "
+                         "(move to references/gpu.md)" % where)
+                if "queue_sha256" in text:
+                    fail("%s: tie-break schema lives inline "
+                         "(move to references/tie-break.md)" % where)
+
+
 def _inside_skill(skill_dir, path):
     skill_dir = os.path.normcase(os.path.normpath(os.path.abspath(skill_dir)))
     path = os.path.normcase(os.path.normpath(os.path.abspath(path)))
@@ -462,6 +537,7 @@ def main():
     check_install_docs()
     check_skills()
     check_skill_commands()
+    check_skill_context()
     check_catalogs()
     check_skill_selfcontained()
     if failures:

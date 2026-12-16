@@ -563,10 +563,12 @@ def gpu_provider_tests(work):
           r.returncode == 0 and "gpu providers visible here" in r.stdout
           and "gpu installs (opt-in, never required)" in r.stdout, (r.stdout + r.stderr)[-400:])
     skill = open(os.path.join(ROOT, "skills", "media-sensitive", "SKILL.md"), encoding="utf-8").read()
+    gpu_ref = open(os.path.join(ROOT, "skills", "media-sensitive", "references", "gpu.md"), encoding="utf-8").read()
     readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
-    check("gpu prereqs: SKILL.md + README.md document the per-OS installs and consent",
-          "--gpu-provider" in skill and "win-setup.ps1 -Gpu DirectML" in skill
-          and "onnxruntime-gpu" in skill and "--gpu-provider" in readme
+    check("gpu prereqs: SKILL.md points at references/gpu.md for the per-OS installs and consent",
+          "--gpu-provider" in skill and "references/gpu.md" in skill
+          and "win-setup.ps1 -Gpu DirectML" in gpu_ref
+          and "onnxruntime-gpu" in gpu_ref and "--gpu-provider" in readme
           and "win-setup.ps1 -Gpu" in readme)
     # RealBackend wires the resolved providers into both sessions, with a stub
     # onnxruntime (no GPU, no models, no numpy matmuls: session init only).
@@ -780,10 +782,12 @@ def cuda_runtime_tests(work):
           "nvidia-cudnn-cu13" in note and "Nvidia.CUDA" in note and "winget" in note, note[:200])
     # ---- SKILL + README document the order and the consent ------------------
     skill = open(os.path.join(ROOT, "skills", "media-sensitive", "SKILL.md"), encoding="utf-8").read()
+    gpu_ref = open(os.path.join(ROOT, "skills", "media-sensitive", "references", "gpu.md"), encoding="utf-8").read()
     readme = open(os.path.join(ROOT, "README.md"), encoding="utf-8").read()
-    check("cuda runtime: SKILL.md documents the order, the DLL gate and the consent",
-          "S-GPU #200" in skill and "winget install -e --id Nvidia.CUDA" in skill
-          and "cublasLt64_13.dll" in skill and "IS the consent" in skill)
+    check("cuda runtime: references/gpu.md documents the order, the DLL gate and the consent",
+          "references/gpu.md" in skill
+          and "S-GPU #200" in gpu_ref and "winget install -e --id Nvidia.CUDA" in gpu_ref
+          and "cublasLt64_13.dll" in gpu_ref and "IS the consent" in gpu_ref)
     check("cuda runtime: README.md mirrors the order and the consent",
           "Nvidia.CUDA" in readme and "-VerifyOnly" in readme and "consentimento" in readme)
     # ---- prereq probe with a mocked CUDA-capable interpreter (CI has no GPU)

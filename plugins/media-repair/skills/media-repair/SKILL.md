@@ -117,7 +117,7 @@ file names). Re-running is cheap and safe:
   reused. Transient `ERROR` and time-dependent
   skipped lines are always re-processed. Ctrl+C exits 130 with a resume
   hint instead of a traceback;
-  - **incremental** (`--incremental`, issue #205): only new/modified files are
+  - **incremental** (`--incremental`): only new/modified files are
   diagnosed at full cost - the rest reuses the journal + cache. Outputs stay
   complete; `stats.json` carries an `incremental` block, `summary.txt` a line,
   and the pointer is saved to `--out/scan-state.json` (or `--state-file`).
@@ -135,7 +135,7 @@ file names). Re-running is cheap and safe:
   `--cache FILE` / `--no-cache`), so an unchanged tree re-diagnoses 0 files.
 Progress with ETA goes to stderr (default 4 jobs; `--jobs 1` is the sequential fallback).
 Commits happen in walk submission order, so the journal is byte-identical for any `--jobs N`.
-With `--jobs N` (CTRL-C-POOLS #239) Ctrl+C never waits for the pool: daemon
+With `--jobs N` Ctrl+C never waits for the pool: daemon
 workers are cancelled with a no-wait shutdown, the diagnose.py children are
 killed, the journal is flushed, and the run exits 130 in < 2 s
 (`REPAIR_TEST_SLOW_S` seconds is the test-only per-file sleep for that
