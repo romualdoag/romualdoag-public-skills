@@ -32,6 +32,28 @@ FF = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y"]
 STAMP = 1_600_000_000
 
 
+def _strip_spawn_noise(text):
+    """Drop traceback blocks from Windows multiprocessing spawn_main children.
+
+    After Ctrl+C on Windows a child that never finished starting fails
+    duplicating its pipe handle inside spawn.py (WinError 5) and prints its
+    own traceback into the shared stderr. Only that exact block (spawn.py
+    frame + spawn_main + DuplicateHandle + [WinError 5]) is dropped; any
+    other Traceback - even one inside spawn.py without those - is kept so
+    the assertions still fail on a real crash.
+    """
+    marker = "Traceback (most recent call last):"
+    parts = (text or "").split(marker)
+    out = [parts[0]]
+    for block in parts[1:]:
+        head = block[:400]
+        if ("spawn.py" in head and "spawn_main" in head
+                and "DuplicateHandle" in block and "WinError 5" in block):
+            continue
+        out.append(marker + block)
+    return "".join(out)
+
+
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
@@ -249,7 +271,7 @@ class KillResume(ScanCase):
         _, stderr = self.stdio("intr")
         self.assertEqual(rc, 130,
                          "Ctrl+C must exit 130, not traceback/crash:\n" + (stderr or "")[-2000:])
-        self.assertNotIn("Traceback", stderr)
+        self.assertNotIn("Traceback", _strip_spawn_noise(stderr))
         self.assertIn("resume", stderr.lower())
         # every journal line parses (clean shutdown, no torn file left behind
         # beyond a kill-mid-write tail, which resume must ignore anyway)
@@ -260,6 +282,28 @@ class KillResume(ScanCase):
         plan, csv_bytes, _ = load(out)
         assertPlansEqual(self, self.ref_plan, plan)
         self.assertEqual(self.ref_csv, csv_bytes, "report.csv differs after SIGINT resume")
+
+    def test_spawn_noise_is_not_a_traceback(self):
+        """A Windows child spawn_main WinError 5 block is startup noise, not
+        a crash; any other traceback still fails the assertion (#324)."""
+        noise = ("dedup scan interrupted (Ctrl+C): progress kept; rerun to resume.\n"
+                 "Traceback (most recent call last):\n"
+                 '  File "<string>", line 1, in <module>\n'
+                 '  File "C:\\hostedtoolcache\\Py\\Lib\\multiprocessing\\spawn.py", line 113, in spawn_main\n'
+                 "    new_handle = reduction.duplicate(pipe_handle,\n"
+                 '  File "C:\\hostedtoolcache\\Py\\Lib\\multiprocessing\\reduction.py", line 79, in duplicate\n'
+                 "    return _winapi.DuplicateHandle(\n"
+                 "PermissionError: [WinError 5] Access is denied\n")
+        self.assertNotIn("Traceback", _strip_spawn_noise(noise))
+        self.assertIn("resume", noise)  # the hint survives the filter
+        real_crash = noise.replace("spawn.py", "scan.py").replace("DuplicateHandle", "boom")
+        self.assertIn("Traceback", _strip_spawn_noise(real_crash))
+        # a spawn.py traceback WITHOUT the WinError 5 DuplicateHandle error
+        # is a real failure and must stay visible
+        other_spawn = ("Traceback (most recent call last):\n"
+                       '  File "C:\\Lib\\multiprocessing\\spawn.py", line 50, in spawn_main\n'
+                       "ValueError: bad state\n")
+        self.assertIn("Traceback", _strip_spawn_noise(other_spawn))
 
     def test_changed_option_restarts_journal(self):
         out = os.path.join(self.tmp, "optchange")
