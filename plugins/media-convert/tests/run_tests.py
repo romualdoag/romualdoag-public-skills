@@ -3908,6 +3908,18 @@ def hwaccel_tests():
               "hwaccel vaapi exact flags")
         check(hw.quality_args("videotoolbox", 18) == ["-q:v", "71"],
               "hwaccel videotoolbox exact flags")
+        # #299: pin a second CRF point so a slope/offset retune (not just an
+        # N=18 edit) shows up here; still no GPU needed, no mapping changed.
+        check(hw.quality_args("nvenc", 23) == ["-preset", "p4", "-tune", "hq",
+              "-rc", "vbr", "-cq", "23", "-b:v", "0"],
+              "hwaccel nvenc exact flags at CRF 23")
+        check(hw.quality_args("amf", 23) == ["-usage", "transcoding", "-quality", "balanced",
+              "-rc", "cqp", "-qp_i", "23", "-qp_p", "23", "-qp_b", "23"],
+              "hwaccel amf exact flags at CRF 23")
+        check(hw.quality_args("qsv", 23) == ["-preset", "medium", "-global_quality", "23"],
+              "hwaccel qsv exact flags at CRF 23")
+        check(hw.quality_args("vaapi", 23) == ["-qp", "23"],
+              "hwaccel vaapi exact flags at CRF 23")
         check(hw.vt_quality(0) == 100 and hw.vt_quality(18) == 71 and hw.vt_quality(23) == 63
               and hw.vt_quality(51) == 18 and hw.vt_quality(62) == 1,
               "hwaccel vt_quality maps CRF 0/18/23/51/62 to 100/71/63/18/1")
