@@ -637,7 +637,8 @@ def analyse_group(gi, g, plan, refs, qdir, live, already_moved=None):
 
 def main(argv=None):
     ml.fix_stdio()
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)  # #287
     ap.add_argument("plan")
     ap.add_argument("--quarantine")
     ap.add_argument("--reference", action="append", default=[])

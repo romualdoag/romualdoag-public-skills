@@ -293,6 +293,17 @@ def main():
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(2)
+    _skip = False  # #287: abbreviations are refused, never ignored
+    for tok in sys.argv[2:]:
+        if _skip:
+            _skip = False
+            continue
+        if tok == "--jobs":
+            _skip = True  # its integer value follows; validated in _parse_jobs
+            continue
+        if tok.startswith("--") and tok != "--dry-run":
+            print("unknown option %s" % tok, file=sys.stderr)
+            sys.exit(2)
     journal = os.path.abspath(sys.argv[1])
     dry = "--dry-run" in sys.argv
     recs = [json.loads(l) for l in open(journal, encoding="utf-8") if l.strip()]

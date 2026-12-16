@@ -57,6 +57,14 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+# Every --flag this script accepts (#287: anything else, including an
+# abbreviation like --dry-r, is refused with exit 2 instead of ignored).
+_KNOWN_FLAGS = frozenset((
+    "--expect-sha256", "--backup-dir", "--from-jsonl",
+    "--no-backup", "--keep-mtime", "--apple", "--dry-run",
+))
+
+
 def parse(argv):
     pos, opt, i = [], {}, 0
     while i < len(argv):
@@ -67,6 +75,8 @@ def parse(argv):
             opt[a] = argv[i + 1]
             i += 2
             continue
+        if a.startswith("--") and a not in _KNOWN_FLAGS:  # #287: no abbreviations
+            die(f"unknown option {a}", 2)
         if a.startswith("--"):
             opt[a] = True
         else:

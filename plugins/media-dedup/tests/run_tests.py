@@ -59,6 +59,26 @@ def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
 
+def abbrev_287_tests():
+    # #287: an abbreviated flag exits 2, never expands to the real flag
+    # (argparse allow_abbrev=False in apply.py/social_apply.py; undo.py and
+    # social_undo.py already reject unknown options). Parsing fails before
+    # any file is touched, so no fixture is needed.
+    for script, argv, marker in (("apply.py", ["PLAN", "--appl"],
+                                              "unrecognized arguments"),
+                                ("social_apply.py", ["PLAN", "--appl"],
+                                 "unrecognized arguments"),
+                                ("undo.py", ["JOURNAL", "--dry-r"],
+                                 "unknown option"),
+                                ("social_undo.py", ["JOURNAL", "--dry-r"],
+                                 "unknown option")):
+        p = run([sys.executable, "-I", os.path.join(SCRIPTS, script)] + argv)
+        out = p.stderr or p.stdout
+        check(p.returncode == 2 and marker in out,
+              "#287 %s %s is refused with exit 2 (got %d): %s"
+              % (script, " ".join(argv), p.returncode, out[-200:]))
+
+
 # Every fixture is encoded single-threaded and bit-exact, so the same ffmpeg build writes the
 # same bytes on every run and every runner: x264/libvpx output depends on the thread count
 # (runners differ in cores), and the Matroska/MP4 muxers write a random UID / encoder string
@@ -1702,6 +1722,7 @@ def main():
     os.environ["XDG_CACHE_HOME"] = os.path.join(tmp, "xdg")
     try:
         t0 = time.time()
+        abbrev_287_tests()
         part1()
         part2_and_3()
         takeout_cross_part_tests()

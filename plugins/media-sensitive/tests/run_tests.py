@@ -1891,8 +1891,28 @@ def main():
     return 1 if failed else 0
 
 
+def abbrev_287_tests():
+    # #287: an abbreviated flag exits 2, never expands to the real flag
+    # (argparse allow_abbrev=False in apply.py; undo.py already rejects
+    # unknown options). Parsing fails before any file is touched, so no
+    # fixture is needed.
+    cases = ((("apply.py", ["PLAN", "--disposition", "rename", "--appl"]),
+              "unrecognized arguments"),
+             (("apply.py", ["PLAN", "--purge-q", "--journal", "J",
+                            "--ye", "--conf", "TOK"]),
+              "unrecognized arguments"),
+             ((("undo.py", ["JOURNAL", "--dry-r"])), "unknown option"))
+    for (script, argv), marker in cases:
+        p = sh([sys.executable, "-I", os.path.join(SCRIPTS, script)] + argv)
+        out = p.stderr or p.stdout
+        check("#287 %s %s is refused with exit 2" % (script, " ".join(argv)),
+              p.returncode == 2 and marker in out,
+              "rc=%d %s" % (p.returncode, out[-200:]))
+
+
 def run(work):
     th = tiers.thresholds()
+    abbrev_287_tests()
 
     # ---- tier rules ------------------------------------------------------------------
     ft = lambda core=0, second=None, body=0, cov=0: tiers.frame_tier(

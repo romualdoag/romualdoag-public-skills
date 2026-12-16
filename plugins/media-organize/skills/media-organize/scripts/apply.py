@@ -350,11 +350,22 @@ def undo_op(rec):
         os.remove(rec["dst"])
 
 
+# Every --flag this script accepts (#287: anything else, including an
+# abbreviation like --appl, is refused with exit 2 instead of ignored).
+_KNOWN_FLAGS = frozenset((
+    "--mode", "--apply", "--dry-run", "--set-file-date", "--limit", "--jobs",
+))
+
+
 def main():
     args = [a for a in sys.argv[1:]]
     if not args or args[0].startswith("--"):
         print(__doc__)
         sys.exit(2)
+    for tok in args[1:]:  # #287: abbreviations are refused, never ignored
+        if tok.startswith("--") and tok not in _KNOWN_FLAGS:
+            print("unknown option %s" % tok, file=sys.stderr)
+            sys.exit(2)
     plan_path = os.path.abspath(args[0])
     mode = "copy"
     if "--mode" in args:

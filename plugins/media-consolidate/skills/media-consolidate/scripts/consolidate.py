@@ -3458,7 +3458,8 @@ def cmd_undo(args):
 # ----------------------------------------------------------------- main
 
 def build_parser():
-    ap = argparse.ArgumentParser(prog="consolidate.py", description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(prog="consolidate.py", description=__doc__.splitlines()[0],
+                                 allow_abbrev=False)  # #287: --conf must not parse as --confirm
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     p = sub.add_parser("init")
@@ -3538,6 +3539,8 @@ def build_parser():
     p = sub.add_parser("report")
     p.add_argument("--state", required=True)
     p.add_argument("--shareable", action="store_true")
+    for _sp in sub.choices.values():  # #287: no abbreviations in subcommands
+        _sp.allow_abbrev = False
     return ap
 
 

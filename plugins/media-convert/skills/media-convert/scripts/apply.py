@@ -1329,7 +1329,8 @@ def quality_summary(plan_dir):
 
 
 def parse_args(argv):
-    ap = argparse.ArgumentParser(description="media-convert apply (dry-run unless --apply)")
+    ap = argparse.ArgumentParser(description="media-convert apply (dry-run unless --apply)",
+                                 allow_abbrev=False)  # #287
     ap.add_argument("plan")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
