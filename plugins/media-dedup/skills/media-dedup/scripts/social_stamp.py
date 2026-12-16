@@ -346,7 +346,11 @@ def ocr_match(text, catalog):
             # strip it first so the leftover "@" cannot match any handle.
             lit = re.sub(r"@<[^>]+>", " ", t)
             lit = re.sub(r"<[^>]+>", " ", lit).strip().lower()
-            if lit and lit in low:
+            # Token-boundary match: a handle merely containing a platform
+            # word (e.g. @tiktokfan) must not name the platform. CJK
+            # literals have no word chars, so the guards are no-ops for them.
+            if lit and re.search(r"(?<![a-z0-9])" + re.escape(lit) +
+                                 r"(?![a-z0-9])", low):
                 return s["platform"]
     if re.search(r"@[\w.]{2,}", text):
         return "unknown"
@@ -369,12 +373,17 @@ def decide(sig):
     plats = [p for p, _ in (sig.get("filename") or []) if p != "unknown"]
     if sig.get("ocr_platform") and sig["ocr_platform"] != "unknown":
         plats.insert(0, sig["ocr_platform"])
-    platform = plats[0] if plats else "unknown"
     ver = sig.get("verified_platforms")
     if ver is None:
+        platform = plats[0] if plats else "unknown"
         known = bool(plats)
     else:
-        known = bool(set(plats) & set(ver))
+        picked = [p for p in plats if p in ver]
+        known = bool(picked)
+        # The reviewer still sees the detected name (context), but only a
+        # verified pick can confirm: known is False here, so every return
+        # below this point caps the tier at likely.
+        platform = picked[0] if picked else (plats[0] if plats else "unknown")
     if sig.get("ocr_platform") == "unknown" and platform == "unknown":
         platform = "unknown"
 
