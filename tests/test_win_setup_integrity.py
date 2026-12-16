@@ -283,9 +283,9 @@ def _fake_curl_stub(dirpath, name, version, log_path):
     """A stub `curl` that prints its version line and logs its arguments."""
     if os.name == "nt":
         p = os.path.join(dirpath, name + ".cmd")
-        with open(p, "w", encoding="utf-8") as fh:
+        with open(p, "w", encoding="utf-8", newline="") as fh:
             fh.write("@echo off\r\n")
-            fh.write('if "%~1"=="--version" echo curl %s\r\n' % version)
+            fh.write('if "%%~1"=="--version" echo curl %s\r\n' % version)
             fh.write('echo %%*>>"%s"\r\n' % log_path)
     else:
         p = os.path.join(dirpath, name)
