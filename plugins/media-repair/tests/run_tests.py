@@ -590,6 +590,91 @@ def test_daemon_pool_shutdown_joins(w):
     return [(n, ok) for n, ok, *_ in results]
 
 
+def test_scan_commit_error_pool_fast(w):
+    """scan.py REPAIR-POOL-ERROR #329: a commit-loop error surfaces promptly
+    instead of draining every queued diagnose.py, and the journal stays valid.
+
+    Fail-before: the old finally called shutdown(wait=True) for every exception
+    except KeyboardInterrupt, so the queued slow files were all drained before
+    the error appeared (hours on a real library). Behavioural per P13: only
+    exit code, elapsed time and journal contents are asserted (no new symbol).
+    macOS + Linux + Windows (env seam + subprocesses, no signals).
+    """
+    import shutil as _shutil
+    import time as _time
+    results = []
+    try:
+        n_files = 24
+        slow_s = 2.5
+        src = os.path.join(w, "scanlib-poolerr")
+        os.makedirs(src, exist_ok=True)
+        build = os.path.join(w, "scanbuild-poolerr")
+        os.makedirs(build, exist_ok=True)
+        zero = fx_zeroed(build)
+        for i in range(n_files):
+            dst = os.path.join(src, "z%02d.mp4" % i)
+            _shutil.copy(zero, dst)
+            backdate(dst)
+        first = os.path.abspath(os.path.join(src, "z00.mp4"))
+        out = os.path.join(w, "scanout-poolerr")
+        env = dict(os.environ)
+        env.update({"REPAIR_TEST_SLOW_S": str(slow_s),
+                    "REPAIR_TEST_FAIL_COMMIT_AFTER": "0"})
+        t0 = _time.monotonic()
+        p = subprocess.Popen([sys.executable, "-I", SCAN, src, "--out", out,
+                              "--jobs", "4", "--min-age", "0", "--no-cache"],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, env=env)
+        try:
+            _o, e = p.communicate(timeout=25)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.communicate()
+            results.append(("scan: commit error exits promptly (got TIMEOUT/kill)", False))
+            return [(n, ok) for n, ok, *_ in results]
+        el = _time.monotonic() - t0
+        results.append(("scan: commit error exits non-zero (rc=%d)" % p.returncode,
+                        p.returncode != 0))
+        results.append(("scan: commit error traceback names the seam",
+                        "REPAIR_TEST_FAIL_COMMIT_AFTER" in (e or "")))
+        results.append(("scan: commit error exits in < 10 s (%.1fs)" % el, el < 10.0))
+        jl = os.path.join(out, "diagnose.jsonl")
+        if not os.path.isfile(jl):
+            results.append(("scan: journal kept after commit error", False))
+            return [(n, ok) for n, ok, *_ in results]
+        with open(jl, encoding="utf-8") as fh:
+            raw = [l for l in fh.read().splitlines() if l.strip()]
+        try:
+            recs = [json.loads(l) for l in raw]
+            valid = all(isinstance(r, dict) and r.get("path") for r in recs)
+        except ValueError:
+            recs, valid = [], False
+        results.append(("scan: journal after error has valid JSON lines", valid))
+        results.append(("scan: journal holds exactly the committed prefix (1 line)",
+                        len(recs) == 1 and recs[0].get("path") == first))
+        r3 = run_scan(src, "--out", out, "--jobs", "4", "--min-age", "0", "--no-cache")
+        results.append(("scan: resume after commit error exits 0", r3.returncode == 0))
+        if r3.returncode == 0:
+            recs3 = scan_records(out)
+            results.append(("scan: resumed journal complete (%d lines)" % len(recs3),
+                            len(recs3) == n_files))
+            st = scan_stats(out)
+            results.append(("scan: resume reused the committed unit",
+                            st.get("reused") == 1 and st.get("diagnosed") == n_files - 1))
+            ref_out = os.path.join(w, "scanout-poolerr-ref")
+            rr = run_scan(src, "--out", ref_out, "--jobs", "4", "--min-age", "0",
+                          "--no-cache")
+            with open(jl, "rb") as fh:
+                got = fh.read()
+            with open(os.path.join(ref_out, "diagnose.jsonl"), "rb") as fh:
+                ref = fh.read()
+            results.append(("scan: resumed journal byte-identical to full run",
+                            rr.returncode == 0 and got == ref))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"scan: commit error pool ({e})", False))
+    return [(n, ok) for n, ok, *_ in results]
+
+
 def test_scan_mode_revalidates(w):
     """scan.py X-RESUME #147: a flag change re-processes (no stale fast verdicts); jobs don't move bytes."""
     results = []
@@ -1368,6 +1453,9 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_daemon_pool_shutdown_joins(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_scan_commit_error_pool_fast(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_mode_revalidates(w):

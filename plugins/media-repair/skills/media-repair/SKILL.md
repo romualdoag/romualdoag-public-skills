@@ -139,7 +139,10 @@ With `--jobs N` Ctrl+C never waits for the pool: daemon
 workers are cancelled with a no-wait shutdown, the diagnose.py children are
 killed, the journal is flushed, and the run exits 130 in < 2 s
 (`REPAIR_TEST_SLOW_S` seconds is the test-only per-file sleep for that
-prompt-exit test).
+prompt-exit test). Any other error in the commit loop (a diagnose result
+re-raise, a journal/cache write failure) also cancels queued work and exits
+immediately with a traceback; committed journal lines stay valid and the next
+run resumes from them.
 Refuses any path inside a `*.photoslibrary` bundle.
 
 ### 3. Repair
