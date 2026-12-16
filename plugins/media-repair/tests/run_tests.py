@@ -888,6 +888,33 @@ def test_argv_rejects_unknown(w):
     return [(n, ok) for n, ok, *_ in results]
 
 
+def test_replace_rejects_abbrev(w):
+    """replace_original.py refuses abbreviated flags with exit 2 (#287).
+
+    Fails on the pre-fix code: parse() stored any --token in opt and only
+    acted on exact names, so `--dry-r` silently meant "do the real replace"
+    and `--appl`-style typos were ignored instead of refused.
+    """
+    results = []
+    try:
+        rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
+        args = ["ORIG", "FIXED", "--expect-sha256", "ab" * 32]
+        for flag in ("--appl", "--dry-r", "--no-back", "--keep-mtim"):
+            p = subprocess.run([sys.executable, "-I", rep] + args + [flag],
+                               capture_output=True, text=True)
+            results.append((f"replace: {flag} is refused with exit 2",
+                            p.returncode == 2 and "unknown option" in (p.stdout + p.stderr),
+                            (p.stdout + p.stderr)[-200:]))
+        p = subprocess.run([sys.executable, "-I", rep] + args + ["--bogus"],
+                           capture_output=True, text=True)
+        results.append(("replace: --bogus is refused with exit 2",
+                        p.returncode == 2 and "unknown option" in (p.stdout + p.stderr),
+                        (p.stdout + p.stderr)[-200:]))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"replace: rejects abbrev ({e})", False, ""))
+    return [(n, ok) for n, ok, *_ in results]
+
+
 def test_scan_includes_audio(w):
     """scan.py triages audio files instead of dropping them silently (DOC-AUDIT #186).
 
@@ -1359,6 +1386,9 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_argv_rejects_unknown(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_replace_rejects_abbrev(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_includes_audio(w):

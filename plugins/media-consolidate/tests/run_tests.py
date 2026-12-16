@@ -1856,12 +1856,31 @@ def test_win_placeholder(base):
           "WPH: flagged file counted as placeholder: %s" % (skipped,))
 
 
+def test_287_abbrev():
+    # #287: an abbreviated flag exits 2, never expands to the real flag
+    # (allow_abbrev=False in build_parser). Parsing fails before any state
+    # is touched, so no fixture is needed.
+    # NOTE: STAGE is always given: without it argparse reports the missing
+    # positional before the unrecognized flag, which would also exit 2 on
+    # the pre-fix code (same rc, different behaviour).
+    for argv in (["apply", "--state", "S", "STAGE", "--conf", "T"],
+                 ["apply", "--state", "S", "STAGE", "--conf=T"],
+                 ["undo", "--state", "S", "--to", "dedup", "--conf", "T"],
+                 ["doctor", "--state", "S", "--ye"]):
+        p = run([sys.executable, "-I", CON] + argv)
+        out = p.stderr or p.stdout
+        check(p.returncode == 2 and "unrecognized arguments" in out,
+              "#287 consolidate %s is refused with exit 2 (got %d): %s"
+              % (" ".join(argv), p.returncode, out[-200:]))
+
+
 def main():
     incr = subprocess.run([sys.executable, "-I",
                            os.path.join(ROOT, "tests", "test_incremental.py")],
                           capture_output=True, text=True)
     print(incr.stdout, end="")
     check(incr.returncode == 0, "incremental forwarding (test_incremental.py)")
+    test_287_abbrev()
     win = subprocess.run([sys.executable, "-I",
                           os.path.join(ROOT, "tests", "test_win_native.py")],
                          capture_output=True, text=True)

@@ -378,7 +378,7 @@ def undo_committing(rec, dry):
 
 def main(argv=None):
     ml.fix_stdio()
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(allow_abbrev=False)  # #287: no --dry-r for --dry-run
     ap.add_argument("plan_dir")
     ap.add_argument("--only")
     ap.add_argument("--dry-run", action="store_true")

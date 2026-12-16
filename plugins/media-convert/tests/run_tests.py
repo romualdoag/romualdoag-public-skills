@@ -4252,6 +4252,22 @@ def hwaccel_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def abbrev_287_tests():
+    # #287: an abbreviated flag exits 2, never expands to the real flag
+    # (argparse allow_abbrev=False). Parsing fails before any file is
+    # touched, so no fixture is needed.
+    for script, argv in (("apply.py", ["PLAN", "--appl"]),
+                         ("apply.py", ["PLAN", "--appl=1"]),
+                         ("undo.py", ["PLAN", "--dry-r"])):
+        p = subprocess.run([sys.executable, "-I",
+                            os.path.join(SCRIPTS, script)] + argv,
+                           capture_output=True, text=True)
+        out = p.stderr or p.stdout
+        check(p.returncode == 2 and "unrecognized arguments" in out,
+              "#287 %s %s is refused with exit 2 (got %d): %s"
+              % (script, " ".join(argv), p.returncode, out[-200:]))
+
+
 def tmp_end(cmd):
     return cmd[-4:] == ["-movflags", "+faststart+use_metadata_tags", "-f", "mp4"] or cmd[-1].endswith(".mp4")
 
@@ -4263,6 +4279,7 @@ if __name__ == "__main__":
     os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-xdg-")  # P7: never the real user cache
     try:
         mocked_rules()
+        abbrev_287_tests()
         c06_pure()
         doctor_test()
         real_tests()

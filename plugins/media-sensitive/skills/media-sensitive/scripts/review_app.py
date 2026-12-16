@@ -753,6 +753,7 @@ def build_parser():
     ap = argparse.ArgumentParser(
         description="Local review UI: label each media in review.csv as "
                     "sensitive / not_sensitive (%s only, nothing leaves the machine)." % HOST)
+    ap.allow_abbrev = False  # #287: refuse abbreviated flags
     ap.add_argument("review_csv", help="review.csv written by scan.py")
     ap.add_argument("--out", required=True, help="labels.csv to write/append (resume supported)")
     ap.add_argument("--port", type=int, default=0,

@@ -9,6 +9,8 @@ Run: python3 -I tools/launcher/test_launcher.py
 Python 3.9+ standard library only.
 """
 import ast
+import contextlib
+import io
 import os
 import sys
 import tempfile
@@ -546,6 +548,129 @@ def t_230_log_names_unique():
             fail("both run logs must exist on disk")
     finally:
         L._spawn = L._real_spawn
+
+
+# ---------------- issue #287 regression tests (fail on pre-fix code) ------
+
+
+def t_287_extra_prefix_refused():
+    # The GUI "Extra flags" box carrying a PREFIX of a banned flag must be
+    # refused: argparse would otherwise expand it (--appl -> --apply) and
+    # the run would execute in apply mode without dry-run or consent.
+    L = need_launcher()
+    if not L:
+        return
+    for bad in ("--appl", "--app", "--appl=1", "--ye", "--yes=x",
+                "--purge", "--purge-q", "--purge-quarantine=x",
+                "--conf", "--confirm", "--conf=TOKEN",
+                "--no-back", "--no-backup=x"):
+        try:
+            L.sanitize_extra(bad)
+            fail("extra flags must refuse the banned prefix %r" % bad)
+        except L.Refused:
+            pass
+    for good in ("--jobs 4", "--limit 3", "--mode copy", "--layout year",
+                 "--tz America/Sao_Paulo", "--dry-run", "--set-file-date"):
+        try:
+            L.sanitize_extra(good)
+        except L.Refused:
+            fail("benign extra flags must stay accepted: %r" % good)
+            return
+    try:
+        L.with_extra(L.b_convert_apply("PLANO", apply=False), "--appl")
+        fail("with_extra must propagate the prefix refusal")
+    except L.Refused:
+        pass
+
+
+def t_287_is_destructive_prefix():
+    L = need_launcher()
+    if not L:
+        return
+    if not L.is_destructive(["py", "-I", "scripts/apply.py", "P", "--appl"]):
+        fail("--appl must count as destructive")
+    if not L.is_destructive(["py", "-I", "scripts/apply.py", "P", "--appl=x"]):
+        fail("--appl=x must count as destructive")
+    if not L.is_destructive(["py", "scripts/apply.py",
+                             "--purge-q", "--journal", "J", "--ye"]):
+        fail("--purge-q + --ye must count as destructive")
+    undo_dry = L.b_organize_undo("J/journal.jsonl", dry_run=True)
+    if L.is_destructive(undo_dry):
+        fail("exact --dry-run undo must stay non-destructive")
+    abbrev = [a if a != "--dry-run" else "--dry" for a in undo_dry]
+    if not L.is_destructive(abbrev):
+        fail("undo with --dry (not the exact --dry-run) must be destructive")
+    if L.is_destructive(L.b_convert_scan(["V"], "P")):
+        fail("read-only scan must stay non-destructive")
+    rep = L.b_repair_replace("O", "F", "ab" * 32, apple=True, dry_run=True)
+    if L.is_destructive(rep):
+        fail("--apple (prefix-sibling of --apply) must not count: %r" % (rep,))
+
+
+def t_287_run_and_gates_refuse_prefix():
+    L = need_launcher()
+    if not L:
+        return
+    calls = []
+    L._spawn = lambda argv, cwd: calls.append(list(argv)) or (0, "ok", "")
+    try:
+        argv = L.b_convert_apply("PLANO", apply=False) + ["--appl"]
+        try:
+            L.run(argv, cwd=ROOT, log_dir=tempfile.mkdtemp(), consent="wrong")
+            fail("run with --appl and a wrong consent must be refused")
+        except L.Refused:
+            pass
+        if calls:
+            fail("refused prefix run must not spawn any process")
+        dry = L.b_convert_apply("PLANO", apply=False) + ["--appl"]
+        exe = L.b_convert_apply("PLANO", apply=True)
+        try:
+            L.apply_with_gates(dry, exe, cwd=ROOT,
+                               log_dir=tempfile.mkdtemp(),
+                               consent=L.CONSENT_TOKEN)
+            fail("dry argv carrying --appl must be refused before spawning")
+        except L.Refused:
+            pass
+        if calls:
+            fail("poisoned dry-run must not spawn any process")
+        purg = (L.b_sensitive_purge("OUT/journal.jsonl")
+                + ["--purge-q", "--ye", "--conf", "TOKEN-X"])
+        try:
+            L.run(purg, cwd=ROOT, log_dir=tempfile.mkdtemp(),
+                  consent="APLICAR")
+            fail("abbreviated purge with a mismatched token must be refused")
+        except L.Refused:
+            pass
+        if calls:
+            fail("refused purge must not spawn")
+        L.run(purg, cwd=ROOT, log_dir=tempfile.mkdtemp(), consent="TOKEN-X")
+        if len(calls) != 1:
+            fail("abbreviated purge with the right token must run exactly once")
+    finally:
+        L._spawn = L._real_spawn
+
+
+def t_287_cli_rejects_abbrev():
+    L = need_launcher()
+    if not L:
+        return
+    buf = io.StringIO()
+    with contextlib.redirect_stderr(buf):
+        for args in (["c-apply", "P", "--appl"],
+                     ["c-apply", "P", "--onl", "a,b"],
+                     ["o-apply", "P", "--set"],
+                     ["s-purge", "--journal", "J", "--conf", "T"],
+                     ["--g"]):
+            try:
+                L.build_parser().parse_args(args)
+                fail("launcher CLI must reject the abbreviation %r (exit 2)"
+                     % (args,))
+            except SystemExit as exc:
+                if exc.code != 2:
+                    fail("launcher CLI %r exited %r, want 2" % (args, exc.code))
+        ns = L.build_parser().parse_args(["c-apply", "P", "--apply"])
+        if not ns.apply:
+            fail("launcher CLI must still accept the full --apply flag")
 
 
 def run_all():

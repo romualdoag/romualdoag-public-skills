@@ -604,7 +604,8 @@ def compact_covered_pendings(journal):
 
 # ---- main -----------------------------------------------------------------------------------
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)  # #287
     ap.add_argument("plan", nargs="?")
     ap.add_argument("--disposition", choices=("rename", "move", "quarantine"))
     ap.add_argument("--tiers", default="sensitive")

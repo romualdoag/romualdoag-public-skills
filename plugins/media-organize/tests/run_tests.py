@@ -272,6 +272,28 @@ def dryrun_default_tests(w):
     return r
 
 
+def abbrev_287_tests():
+    """#287: an abbreviated flag exits 2, never silently ignored.
+
+    apply.py/undo.py use exact matching (no argparse abbreviations); an
+    unknown --option is refused before any file is touched, so the DoD
+    probes (--appl, --ye-style, --dry-r) need no fixture.
+    """
+    r = {}
+    for script, argv in (("apply.py", ["PLAN.json", "--appl"]),
+                         ("undo.py", ["JOURNAL.jsonl", "--dry-r"])):
+        p = sh([sys.executable, "-I", f"{SCRIPTS}/{script}"] + argv, ok=False)
+        r[f"#287 {script} {' '.join(argv[1:])} is refused with exit 2"] = (
+            p.returncode == 2 and "unknown option" in (p.stderr + p.stdout))
+    # full flags still parse: unknown-option refusal only fires on --flags
+    # the script does not know
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py",
+            "PLAN.json", "--mode", "link"], ok=False)
+    r["#287 full flags still reach their own validation"] = (
+        p.returncode != 0 and "--mode must be copy or move" in (p.stderr + p.stdout))
+    return r
+
+
 def oprogress_tests(w):
     """O-PROG (#125): incremental stderr progress in scan/apply/recover_dates/undo.
 
@@ -3684,6 +3706,7 @@ def main():
     loops.update(dedup_fixes_tests(w))
     loops.update(nsfw_tests(w))
     loops.update(dryrun_default_tests(w))
+    loops.update(abbrev_287_tests())
     loops.update(google_unit_tests())
     loops.update(google_tests(w))
     loops.update(grouping_tests(w))

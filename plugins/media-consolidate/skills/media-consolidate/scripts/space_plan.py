@@ -284,7 +284,8 @@ def _convert_need(plan, output, backup_dir):
 
 
 def build_parser():
-    ap = argparse.ArgumentParser(prog="space_plan.py", description=__doc__.splitlines()[0])
+    ap = argparse.ArgumentParser(prog="space_plan.py", description=__doc__.splitlines()[0],
+                                 allow_abbrev=False)  # #287
     ap.add_argument("plan", help="sibling plan.json (organize/dedup/sensitive/convert)")
     ap.add_argument("--mode", choices=("copy", "move"), default="copy",
                     help="media-organize apply mode (default copy)")

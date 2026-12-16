@@ -96,7 +96,8 @@ def stale_reason(path, want_size, want_mtime_ns, want_sha):
 def main(argv=None):
     ml.fix_stdio()
     argv = sys.argv[1:] if argv is None else argv
-    pa = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    pa = argparse.ArgumentParser(description=__doc__.splitlines()[0],
+                                 allow_abbrev=False)  # #287
     pa.add_argument("plan")
     pa.add_argument("--only", default=None)
     pa.add_argument("--allow-unreviewed", action="store_true", default=False,

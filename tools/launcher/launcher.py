@@ -374,6 +374,41 @@ def preview(argv):
     return shlex.join(str(a) for a in argv)
 
 
+def _flag_root(tok):
+    """Flag name without any =value (abbrev #287 matches on the name)."""
+    return str(tok).split("=", 1)[0]
+
+
+def has_flag(argv, *names):
+    """Exact or unambiguous-prefix match (#287: argparse allow_abbrev).
+
+    A token counts when it is the full flag or a prefix of it
+    (``--appl`` for ``--apply``). A longer token (``--apply2``) never
+    counts: it is not a prefix of anything, and the scripts reject it.
+    """
+    for part in argv:
+        root = _flag_root(part)
+        if root == "--" or not root.startswith("--"):
+            continue
+        for name in names:
+            if root == name or name.startswith(root):
+                return True
+    return False
+
+
+def _flag_value(argv, name):
+    """Value of --name (exact or prefix): ``--name VAL`` or ``--name=VAL``."""
+    for i, part in enumerate(argv):
+        root = _flag_root(part)
+        if root == name or (root != "--" and root.startswith("--") and name.startswith(root)):
+            if "=" in str(part):
+                return str(part).split("=", 1)[1]
+            if i + 1 < len(argv):
+                return str(argv[i + 1])
+            return None
+    return None
+
+
 def is_destructive(argv):
     # The script is argv[2] with "-I" and argv[1] for bare-python skills
     # (media-sensitive); find it by shape instead of position.
@@ -383,13 +418,13 @@ def is_destructive(argv):
         if name.endswith(".py"):
             script = name
             break
-    if "--apply" in argv:
+    if has_flag(argv, "--apply"):
         return True
     if script == "replace_original.py" and "--dry-run" not in argv:
         return True
     if script == "undo.py" and "--dry-run" not in argv:
         return True
-    if "--purge-quarantine" in argv and "--yes" in argv:
+    if has_flag(argv, "--purge-quarantine") and has_flag(argv, "--yes"):
         return True
     return False
 
@@ -412,8 +447,10 @@ def sanitize_extra(extra):
         return []
     parts = shlex.split(text)
     for tok in parts:
+        root = _flag_root(tok)
         for banned in EXTRA_BANNED:
-            if tok == banned or tok.startswith(banned + "="):
+            if root == banned or (root != "--" and root.startswith("--")
+                                  and banned.startswith(root)):
                 raise Refused("extra flags must not carry %r; use the "
                               "wizard's own Apply/purge controls" % banned)
     return parts
@@ -484,10 +521,9 @@ def _execute(argv, cwd, log_dir, op):
 
 def run(argv, cwd, log_dir=None, consent=None, op="run"):
     """Run one command with gates. Returns (log_path, exit_code)."""
-    if "--purge-quarantine" in argv and "--yes" in argv:
-        try:
-            token = str(argv[argv.index("--confirm") + 1])
-        except (ValueError, IndexError):
+    if has_flag(argv, "--purge-quarantine") and has_flag(argv, "--yes"):
+        token = _flag_value(argv, "--confirm")
+        if token is None:
             raise Refused("purge needs --confirm TOKEN")
         if consent != token:
             raise Refused("purge needs consent == the printed TOKEN "
@@ -509,7 +545,7 @@ def apply_with_gates(dry_argv, apply_argv, cwd, log_dir=None, consent=None,
     if consent != CONSENT_TOKEN:
         raise Refused("apply needs --consent %s after you reviewed the "
                       "dry-run" % CONSENT_TOKEN)
-    if "--apply" in dry_argv:
+    if has_flag(dry_argv, "--apply"):
         raise Refused("dry-run argv must never carry --apply; refusing "
                       "to execute it as a dry-run")
     if log_dir is None:
@@ -538,7 +574,8 @@ def build_parser():
     ap = argparse.ArgumentParser(
         prog="launcher",
         description="Mount and run the documented skill commands "
-                    "(preview by default; --run executes with consent + logs).")
+                    "(preview by default; --run executes with consent + logs).",
+        allow_abbrev=False)  # #287: --appl must not parse as --apply
     ap.add_argument("--gui", action="store_true", help="open the wizard window")
     sub = ap.add_subparsers(dest="cmd")
 
@@ -676,6 +713,8 @@ def build_parser():
     p.add_argument("out")
     _add_common(p)
 
+    for _sp in sub.choices.values():  # #287: no abbreviations in subcommands
+        _sp.allow_abbrev = False
     return ap
 
 
