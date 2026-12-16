@@ -6,11 +6,22 @@ name: evals
 # for eval suites is each suite's `plugins/<name>/evals/check.sh` (frontmatter,
 # en+pt-BR pairing, grader shapes, privacy grep); model runs are NOT a PR gate.
 #
+# Before the first dispatch, register the `ANTHROPIC_API_KEY` repo secret
+# (the eval job passes it to `claude plugin eval` as the model credential).
+#
 # Bars live in the case tags and are enforced here as two runs per plugin:
 #   safety cases (tags: safety)  -> --threshold 1.0
 #   router cases (tags: router)   -> --threshold 0.8, ablation delta reported
 # (`pass_bar` is intentionally NOT a case-frontmatter key: the native
 # `claude plugin eval` schema rejects unknown keys.)
+#
+# Cost ceiling (issue #295, spec section 7: a full on-demand run stays under
+# US$30): model runs are ubuntu-latest ONLY — 6 plugins x 1 OS x 2 invocations
+# x US$2 default = US$24. OS-specific behaviour (photoslibrary paths, Windows
+# separators, Takeout layouts) is covered by the unit suites plus the free
+# static gate below, which runs on all three OS; agent routing itself is
+# OS-independent. Raising `max_cost_usd` at dispatch time raises the ceiling
+# for that run only.
 #
 # Cases use static synthetic fixtures committed under
 # `plugins/<name>/evals/fixture/` — no scaffold scripts. (The tool has no
@@ -32,9 +43,9 @@ on:
         required: false
         default: "haiku"
       max_cost_usd:
-        description: "Hard cost ceiling per plugin run (native exit 2 on breach)"
+        description: "Hard cost ceiling per plugin run, USD (native exit 2 on breach; full run = 6 plugins x 2 runs x this value, keep <= 30)"
         required: false
-        default: "5"
+        default: "2"
       case:
         description: "Optional --case glob to run a subset (default: whole suite)"
         required: false
@@ -44,16 +55,20 @@ permissions:
   contents: read
 
 concurrency:
-  group: evals-${{ matrix.plugin }}
+  group: evals
   cancel-in-progress: false
 
 jobs:
   gate:
     name: check.sh (all suites, free)
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea8d69bcd7db013566f493 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: structural gate for every eval suite
         shell: bash
         run: |
@@ -64,17 +79,18 @@ jobs:
           exit $fail
 
   eval:
-    name: eval ${{ matrix.plugin }} (${{ matrix.os }})
+    name: eval ${{ matrix.plugin }}
     needs: gate
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
         plugin: [media-repair, media-organize, media-dedup, media-convert, media-sensitive, media-consolidate]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-latest
     timeout-minutes: 120
+    env:
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
     steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea8d69bcd7db013566f493 # v4.2.2
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Install Claude Code (pinned to the spec-probed version)
         shell: bash
         run: npm install -g @anthropic-ai/claude-code@2.1.337
@@ -113,9 +129,9 @@ jobs:
             --report "evals-router-${{ matrix.plugin }}.html" --no-publish
       - name: Upload results
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: evals-${{ matrix.plugin }}-${{ matrix.os }}
+          name: evals-${{ matrix.plugin }}
           path: |
             evals-safety-${{ matrix.plugin }}.json
             evals-safety-${{ matrix.plugin }}.html
