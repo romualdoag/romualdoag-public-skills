@@ -182,8 +182,53 @@ def t_urls_match_manifest(fail):
     if not m or m.group(1) not in manifest_urls:
         fail("windows.sh FFMPEG_URL must be a tools.json URL, got %r"
              % (m.group(1) if m else None))
-    if "exiftool-13.68_64.zip" not in sh:
-        fail("windows.sh must download the pinned exiftool 13.68 archive")
+    # single source of truth (issue #297): the exiftool download URL must
+    # come from tools.json, never hardcoded in windows.sh (the old
+    # sourceforge.net/.../download redirector was not a manifest pin).
+    if re.search(r'^EXIF_URL="https?://', sh, re.M):
+        fail("windows.sh EXIF_URL must be read from tools.json "
+             "(TOOLS_JSON), not hardcoded")
+    if "exiftool.zip" not in sh or "TOOLS_JSON" not in sh:
+        fail("windows.sh must look up the exiftool URL in tools.json")
+    if re.search(r'https://[^\s"\']*exiftool[^"\s\']*', sh):
+        fail("windows.sh holds a hardcoded exiftool URL "
+             "(must come from tools.json)")
+
+
+def t_curl_compat(fail):
+    """--retry-all-errors needs curl >= 7.71.0 but the scripts promise
+    Windows 10 1803+ with its inbox curl.exe, which can be older: an
+    unconditional --retry-all-errors fails EVERY download there (issue
+    #297). So the flag must be version-gated (probe `curl --version`),
+    with a plain --retry fallback."""
+    for path in (PS1_ORGANIZE, PS1_CONVERT):
+        try:
+            src = _load(path)
+        except OSError as exc:
+            fail("cannot read %s: %s" % (path, exc))
+            continue
+        label = _label(path)
+        if "--retry-all-errors" not in src:
+            continue  # flag dropped entirely: old curl is safe by default
+        if not re.search(r"curl --version", src, re.I):
+            fail("%s passes --retry-all-errors without probing "
+                 "`curl --version` (fails every download on old inbox curl)"
+                 % label)
+        if not re.search(r"7[\.,]?\s*71|7\s*,\s*71|-ge 71", src):
+            fail("%s gates --retry-all-errors without the 7.71.0 floor "
+                 "(the flag exists since curl 7.71.0)" % label)
+        m = re.search(r"function Invoke-CurlDownload\s*\{(.*?)\n\}", src, re.S)
+        if not m:
+            fail("%s: Invoke-CurlDownload function missing" % label)
+            continue
+        body = re.sub(r"(?m)^\s*#.*$", "", m.group(1))
+        if body.count("--retry 5") < 2 and "--retry-all-errors" in body:
+            # one call site passes --retry-all-errors unconditionally and no
+            # fallback without it exists: old curl has no working path
+            if "Test-CurlRetryAllErrors" not in body and "if " not in body:
+                fail("%s Invoke-CurlDownload passes --retry-all-errors on "
+                     "every path (old curl needs a fallback without it)"
+                     % label)
 
 
 def t_ps1_enforcement(fail):
@@ -514,6 +559,140 @@ def t_pwsh_real(fail):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def _pq(s):
+    # PowerShell single-quoted literal (a ' inside becomes '').
+    return "'" + s.replace("'", "''") + "'"
+
+
+def t_get_portable_real(fail):
+    """Run the REAL Get-Portable from win-setup.ps1 when pwsh exists
+    (Windows CI); skip with a reason elsewhere (P13: skipUnless).
+
+    The policy checks above only run a Python mirror (_policy_ok) plus
+    substring checks for Get-Portable (issue #297): here the delivered
+    PowerShell function itself runs against fixtures, with a stubbed
+    Invoke-CurlDownload (a mirror dir on disk, no network): a verified
+    cache must be reused without downloading, a corrupt/truncated cache
+    must be deleted and redownloaded, mirror failover must try the next
+    URL, and all-mirrors-failed must throw.
+    """
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        print("SKIP: t_get_portable_real (no pwsh on PATH; "
+              "bash + policy tests cover the same fixtures on this OS)")
+        return
+    for path in (PS1_ORGANIZE, PS1_CONVERT):
+        label = _label(path)
+        try:
+            src = _load(path)
+        except OSError as exc:
+            fail("cannot read %s: %s" % (path, exc))
+            continue
+        m = re.search(r"# --- integrity helpers \(BEGIN(.*?)"
+                      r"# --- integrity helpers \(END", src, re.S)
+        if not m:
+            fail("%s win-setup.ps1 integrity-helper block markers missing "
+                 "(Get-Portable test)" % label)
+            continue
+        integrity = m.group(1)
+        integrity = integrity.split("\n", 1)[1] if "\n" in integrity else ""
+        gp = src.find("function Get-Portable")
+        nxt = src.find("\nfunction ", gp + 1) if gp >= 0 else -1
+        if gp < 0 or nxt <= gp:
+            fail("%s win-setup.ps1: cannot extract Get-Portable" % label)
+            continue
+        get_portable = src[gp:nxt]
+        tmp = tempfile.mkdtemp(prefix="winsetup-portable-")
+        if os.name != "nt" and "\\" in tmp:
+            print("SKIP: t_get_portable_real[%s] (backslash TMPDIR on "
+                  "non-Windows pwsh)" % label)
+            shutil.rmtree(tmp, ignore_errors=True)
+            continue
+        try:
+            good, trunc, wrong = _fixtures(tmp)
+            with open(good, "rb") as fh:
+                good_blob = fh.read()
+            pin_sha = hashlib.sha256(good_blob).hexdigest()
+            pin_size = len(good_blob)
+            mirror = os.path.join(tmp, "mirror")
+            os.makedirs(mirror)
+            shutil.copyfile(good, os.path.join(mirror, "good-pkg.zip"))
+            good_url = "https://example.invalid/good-pkg.zip"
+            bad_url = "https://example.invalid/no-such.zip"
+            script = "\n".join([
+                '$ErrorActionPreference = "Stop"',
+                "function Say([string]$m) { Write-Host (\"say: \" + $m) }",
+                integrity,
+                get_portable,
+                "$script:MirrorDir = " + _pq(mirror),
+                "$script:Downloads = @()",
+                "function Invoke-CurlDownload {",
+                "    param([string]$Url, [string]$DestFile)",
+                "    $script:Downloads += $Url",
+                "    $leaf = $Url.Substring($Url.LastIndexOf('/') + 1)",
+                "    $src = Join-Path $script:MirrorDir $leaf",
+                "    if (Test-Path $src) "
+                "{ Copy-Item -Force $src $DestFile; return 0 }",
+                "    return 1",
+                "}",
+                "$goodSha = " + _pq(pin_sha),
+                "$goodSize = %d" % pin_size,
+                "$goodUrl = " + _pq(good_url),
+                "$badUrl = " + _pq(bad_url),
+                "$dest1 = " + _pq(os.path.join(tmp, "d1.zip")),
+                "$dest2 = " + _pq(os.path.join(tmp, "d2.zip")),
+                "$dest3 = " + _pq(os.path.join(tmp, "d3.zip")),
+                "$dest4 = " + _pq(os.path.join(tmp, "d4.zip")),
+                "$dest5 = " + _pq(os.path.join(tmp, "d5.zip")),
+                # case 1: intact cache is reused, downloader never called
+                "Copy-Item -Force " + _pq(good) + " $dest1",
+                "Get-Portable @($goodUrl) $dest1 $goodSha $goodSize",
+                "if ($script:Downloads.Count -ne 0) "
+                "{ throw (\"case1: verified cache was redownloaded\") }",
+                # case 2: corrupt cache is deleted and redownloaded
+                "Copy-Item -Force " + _pq(wrong) + " $dest2",
+                "Get-Portable @($goodUrl) $dest2 $goodSha $goodSize",
+                "if ($script:Downloads.Count -ne 1) "
+                "{ throw (\"case2: corrupt cache was not redownloaded\") }",
+                "$r = Test-FileIntegrity -Path $dest2 "
+                "-Sha256 $goodSha -Size $goodSize",
+                "if ($r) { throw (\"case2: redownloaded file is bad: \" + $r) }",
+                # case 3: first mirror fails, failover tries the next URL
+                "Get-Portable @($badUrl, $goodUrl) $dest3 $goodSha $goodSize",
+                "if ($script:Downloads.Count -ne 3) "
+                "{ throw (\"case3: failover did not try both mirrors\") }",
+                "$r = Test-FileIntegrity -Path $dest3 "
+                "-Sha256 $goodSha -Size $goodSize",
+                "if ($r) { throw (\"case3: failover file is bad: \" + $r) }",
+                # case 4: every mirror fails -> throw, nothing usable left
+                "$threw = $false",
+                "try { Get-Portable @($badUrl) $dest4 $goodSha $goodSize } "
+                "catch { $threw = $true; "
+                "if (\"$_\" -notmatch \"download failed\") "
+                "{ throw (\"case4: wrong error: \" + $_) } }",
+                "if (-not $threw) "
+                "{ throw \"case4: all-failed mirrors did not throw\" }",
+                # case 5: truncated (>1MB) cache is refused, not reused
+                "Copy-Item -Force " + _pq(trunc) + " $dest5",
+                "Get-Portable @($goodUrl) $dest5 $goodSha $goodSize",
+                "$r = Test-FileIntegrity -Path $dest5 "
+                "-Sha256 $goodSha -Size $goodSize",
+                "if ($r) { throw (\"case5: truncated cache survived: \" + $r) }",
+                "Write-Host \"pwsh-getportable-ok\"",
+            ]) + "\n"
+            proc = subprocess.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, timeout=180,
+                env=_bash_env(tmp))
+            if proc.returncode != 0 or "pwsh-getportable-ok" not in proc.stdout:
+                fail("real Get-Portable misbehaves under pwsh [%s]: rc=%d "
+                     "out=%s err=%s" % (label, proc.returncode,
+                                        proc.stdout[-500:],
+                                        proc.stderr[-500:]))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 def run_all():
     """Run every check; return a list of failure messages (like test_doctor)."""
     failures = []
@@ -524,11 +703,13 @@ def run_all():
     t_manifest_valid(fail)
     t_manifests_in_sync(fail)
     t_urls_match_manifest(fail)
+    t_curl_compat(fail)
     t_ps1_enforcement(fail)
     t_sh_enforcement(fail)
     t_policy_fixtures(fail)
     t_verify_fn_real(fail)
     t_pwsh_real(fail)
+    t_get_portable_real(fail)
     return failures
 
 

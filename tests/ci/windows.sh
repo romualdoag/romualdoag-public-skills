@@ -119,8 +119,13 @@ else
   fi
 fi
 
-# --- 4. exiftool (official SourceForge portable build, pinned 13.68) ---
-EXIF_URL="https://sourceforge.net/projects/exiftool/files/exiftool-13.68_64.zip/download"
+# --- 4. exiftool (BR mirror first + default fallback, like win-setup.ps1) ---
+# Single source of truth (issue #297): the URL comes from tools.json, never
+# hardcoded here - the old hardcoded sourceforge.net/.../download redirector
+# was not a manifest pin at all.
+EXIF_URL="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print([t for t in m["tools"] if t["file"]=="exiftool.zip"][0]["urls"][0])' "$TOOLS_JSON")" \
+  || { say "cannot read the exiftool URL from $TOOLS_JSON"; fail=1; }
+[ -n "${EXIF_URL:-}" ] || { say "empty exiftool URL from $TOOLS_JSON"; fail=1; }
 if [ $fail -eq 0 ]; then
   if verify_pin "$WORK/exif.zip" "exiftool.zip"; then
     say "reusing cached verified exiftool 13.68..."

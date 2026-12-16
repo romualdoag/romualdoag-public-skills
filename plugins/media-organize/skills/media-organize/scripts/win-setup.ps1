@@ -157,20 +157,48 @@ function Find-Curl {
     return $null
 }
 
+function Test-CurlRetryAllErrors {
+    # --retry-all-errors needs curl >= 7.71.0; the curl.exe bundled with
+    # older Windows 10 (1803+) predates it and fails EVERY download when
+    # given the unknown flag (issue #297). Probe once, cache, and fall back
+    # to plain --retry on old curl.
+    if ($null -ne $script:CurlRetryAll) { return $script:CurlRetryAll }
+    $script:CurlRetryAll = $false
+    try {
+        $line = & $script:Curl --version 2>$null | Select-Object -First 1
+        if ($line -match "curl (\d+)\.(\d+)") {
+            $major = [int]$Matches[1]; $minor = [int]$Matches[2]
+            if ($major -gt 7 -or ($major -eq 7 -and $minor -ge 71)) {
+                $script:CurlRetryAll = $true
+            }
+        }
+    } catch { }
+    return $script:CurlRetryAll
+}
+
 function Invoke-CurlDownload {
     # One curl attempt with VISIBLE progress. No -s/--silent on purpose:
     # --progress-bar goes to stderr, which is let through so a stalled mirror
     # is obvious instead of a silent hang. $ErrorActionPreference drops to
     # Continue just for this call (5.1 + "Stop" would promote curl's stderr to
     # a terminating NativeCommandError); the exit code is the only verdict.
+    # --retry-all-errors is version-gated (see Test-CurlRetryAllErrors): old
+    # inbox curl.exe would fail every download on the unknown flag.
     param([string]$Url, [string]$DestFile)
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        & $script:Curl -L --fail --progress-bar `
-            --retry 5 --retry-all-errors --retry-delay 5 `
-            --connect-timeout 30 --max-time 900 `
-            -o $DestFile $Url
+        if (Test-CurlRetryAllErrors) {
+            & $script:Curl -L --fail --progress-bar `
+                --retry 5 --retry-all-errors --retry-delay 5 `
+                --connect-timeout 30 --max-time 900 `
+                -o $DestFile $Url
+        } else {
+            & $script:Curl -L --fail --progress-bar `
+                --retry 5 --retry-delay 5 `
+                --connect-timeout 30 --max-time 900 `
+                -o $DestFile $Url
+        }
         $code = $LASTEXITCODE
     } finally { $ErrorActionPreference = $prev }
     return $code

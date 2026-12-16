@@ -482,6 +482,35 @@ def run_all():
         check("review_ui: sec --export CLI --force succeeds",
               r.returncode == 0, str((r.returncode, r.stderr[-200:])))
 
+        # ---- REVIEW-UI never-overwrite backups (#297): a second --force ----
+        # must not destroy the first .bak (the old code reopened
+        # <dest>.bak with "wb", losing the only previous copy).
+        rep = os.path.join(work, "repeat.csv")
+        with open(rep, "w", encoding="utf-8") as fh:
+            fh.write("path,approved_datetime\nfirst,2000:01:01\n")
+        ru.export_consumable("organize", org_csv, org_labels, rep, force=True)
+        with open(rep, "w", encoding="utf-8") as fh:
+            fh.write("path,approved_datetime\nsecond,2000:01:01\n")
+        n, _ = ru.export_consumable("organize", org_csv, org_labels, rep,
+                                    force=True)
+        bak = rep + ".bak"
+        bak1 = rep + ".bak.1"
+        check("review_ui: sec second --force keeps the first .bak intact",
+              n == 1 and os.path.isfile(bak)
+              and "first" in open(bak, encoding="utf-8").read()
+              and "second" not in open(bak, encoding="utf-8").read(),
+              str(n))
+        check("review_ui: sec second --force spills to <dest>.bak.1",
+              os.path.isfile(bak1)
+              and "second" in open(bak1, encoding="utf-8").read()
+              and "second" not in open(rep, encoding="utf-8").read(),
+              str(os.path.isfile(bak1)))
+        check("review_ui: sec _next_backup picks the first free name",
+              ru._next_backup(os.path.join(work, "nope.csv")) ==
+              os.path.join(work, "nope.csv.bak")
+              and ru._next_backup(rep) == rep + ".bak.2",
+              ru._next_backup(rep))
+
         # ---- REVIEW-UI-SEC (#229): truncated tail repaired before append -----
         tail_state = ru.ReviewState(list(sec_items), os.path.join(work, "tail.csv"),
                                    _sec_prof, {})
