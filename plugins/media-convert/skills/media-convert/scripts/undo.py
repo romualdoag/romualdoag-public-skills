@@ -154,6 +154,9 @@ def _restore_intention(rec, dry):
             return "dry", "would remove %s (original untouched)" % ", ".join(present)
         for p in present:
             os.remove(p)
+        # WAL3 review: a crash between link() and cleanup leaves the target
+        # plus our own .mcv-<id>.tmp; sweep it now that the outputs are gone.
+        _sweep_encode_tmps(rec)
         return "undone", "removed %s (original untouched)" % (target or present[0])
     # replace mode: the backup is the only trustworthy copy of the original.
     if backup and os.path.isfile(backup):
@@ -208,6 +211,7 @@ def _restore_intention(rec, dry):
                 os.rename(n, o)
         if os.path.isfile(backup):
             os.remove(backup)
+        _sweep_encode_tmps(rec)
         return "undone", "removed redundant outputs of %s" % src
     if os.path.lexists(src):
         return "refused", "original changed since conversion, kept: %s" % src
