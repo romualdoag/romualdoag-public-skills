@@ -372,7 +372,8 @@ def parse_age(text):
 
 
 def parse_args(argv):
-    ap = argparse.ArgumentParser(description="media-convert scan (read-only)")
+    ap = argparse.ArgumentParser(description="media-convert scan (read-only)",
+                                 allow_abbrev=False)  # #287
     ap.add_argument("roots", nargs="+")
     ap.add_argument("--out", required=True)
     ap.add_argument("--reference", action="append", default=[])

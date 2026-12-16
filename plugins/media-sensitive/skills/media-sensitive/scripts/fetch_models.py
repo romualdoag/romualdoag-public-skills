@@ -137,7 +137,8 @@ def select(models, only):
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 allow_abbrev=False)  # #287
     ap.add_argument("--models-dir")
     ap.add_argument("--manifest", default=DEFAULT_MANIFEST)
     ap.add_argument("--only", nargs="+")

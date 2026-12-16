@@ -388,7 +388,7 @@ def has_flag(argv, *names):
     """
     for part in argv:
         root = _flag_root(part)
-        if not root.startswith("--"):
+        if root == "--" or not root.startswith("--"):
             continue
         for name in names:
             if root == name or name.startswith(root):
@@ -400,7 +400,7 @@ def _flag_value(argv, name):
     """Value of --name (exact or prefix): ``--name VAL`` or ``--name=VAL``."""
     for i, part in enumerate(argv):
         root = _flag_root(part)
-        if root == name or (root.startswith("--") and name.startswith(root)):
+        if root == name or (root != "--" and root.startswith("--") and name.startswith(root)):
             if "=" in str(part):
                 return str(part).split("=", 1)[1]
             if i + 1 < len(argv):
@@ -449,7 +449,7 @@ def sanitize_extra(extra):
     for tok in parts:
         root = _flag_root(tok)
         for banned in EXTRA_BANNED:
-            if root == banned or (root.startswith("--")
+            if root == banned or (root != "--" and root.startswith("--")
                                   and banned.startswith(root)):
                 raise Refused("extra flags must not carry %r; use the "
                               "wizard's own Apply/purge controls" % banned)

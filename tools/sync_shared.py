@@ -57,7 +57,8 @@ def sync(check_only=False):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0],
+                                     allow_abbrev=False)  # #287
     parser.add_argument("--check", action="store_true", help="report differences only; exit 1 if any")
     args = parser.parse_args()
     problems = sync(check_only=args.check)

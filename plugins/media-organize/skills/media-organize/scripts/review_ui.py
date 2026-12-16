@@ -1066,6 +1066,7 @@ def build_parser():
     ap = argparse.ArgumentParser(
         description="Shared local review UI: label each row of a review.csv / "
                     "report.csv (%s only, nothing leaves the machine)." % HOST)
+    ap.allow_abbrev = False  # #287: refuse abbreviated flags
     ap.add_argument("review_csv", help="review.csv (or report.csv for dedup) "
                     "written by scan.py")
     ap.add_argument("--out", required=True,
