@@ -278,8 +278,8 @@ Decisions store the choice (e.g. `disposition: rename`), never quotes of user te
   the default.
 - Interrupted **apply**: every sibling apply is idempotent and journals per unit, so the orchestrator
   re-runs the same apply with the same token (token still valid because plan + dry-run unchanged);
-  status `applying` -> `applied` only when the sibling exits 0 (exit 3 = partial refusals -> show them,
-  status `applied-with-refusals`, ASK whether to continue).
+  status `applying` -> `applied` only when the sibling exits 0 (exit 3 = partial refusals -> the CLI
+  saves status `applied-with-refusals` and exits 3; show them, ASK whether to continue).
 - Clean Ctrl+C: every long loop flushes its journal and exits 130 with a
   resume hint instead of a traceback (`CONSOLIDATE_TEST_CRASH_AFTER=N`
   simulates SIGKILL after N units, `CONSOLIDATE_TEST_INTERRUPT_AFTER=N`
@@ -512,7 +512,7 @@ Python 3.9+ stdlib only; no network; no media logic.
 2. **Destination**: new folder or existing library (existing -> reference). Same disk as the work area?
 3. **Work area + state folder** (default `STATE/work/`), and work mode (in-place default;
    archives require `--work-mode copy`).
-4. **Time zone** for UTC sources (default `America/Sao_Paulo`).
+4. **Time zone** for UTC sources (ask; default the local zone).
 5. **Extra reference folders** (curated libraries that must never lose a file).
 6. **Backup**: is there another copy of the sources? (Sources are untouched, but asked once.)
 7. **Stages**: all (default) or which to skip (section 1.3).

@@ -151,7 +151,7 @@ The disk forecast only uses 0, 7 and 2.
 | 0 | ok | the status JSON and the per-stage plan files |
 | 1 | sibling failed | the stage stderr tail plus its dry-run log, then re-run that stage |
 | 2 | usage error (bad flags, paths or state) | the command help text |
-| 3 | sibling partial refusal (a sibling exited 3) | the sibling summary.txt: some groups refused, nothing of them moved |
+| 3 | sibling partial refusal (some groups refused) | the sibling summary.txt: some groups refused, nothing of them moved |
 | 4 | missing or incompatible sibling skill | the combined doctor JSON report |
 | 5 | stale (inputs or plan changed since the recorded step) | re-run scan for that stage |
 | 6 | token mismatch or missing approval (the plan changed after the dry run) | re-run dry-run and confirm the fresh token |
