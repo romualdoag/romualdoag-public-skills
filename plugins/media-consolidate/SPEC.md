@@ -62,12 +62,16 @@ huge file stalls the per-item ticks (stderr only, `MEDIA_QUIET` silences it).
 
 **Stage 1 repair (diagnose only).** `diagnose.py` takes ONE file and has no plan/journal/undo, so the
 orchestrator loops over every media file in `WORK/` and stores one line per file in
-`plans/01-repair/diagnose.jsonl` (`work path, size, mtime, ctime, verdict, findings` from `--json`).
-The orchestrator always passes `--json --full` (decided P-U2: the whole video is decoded;
-correctness first). Resumable:
-a line whose `(size, mtime, ctime)` still matches is not re-run (transient `ERROR` lines are always
-re-diagnosed; P6: ctime catches a rewrite that restores size+mtime). Pre-HARDEN2 lines without
-`ctime` are re-diagnosed once, then rewritten with it. Output:
+`plans/01-repair/diagnose.jsonl` (`work path, size, mtime, ctime, mode, tool
+versions, verdict, findings` from `--json`). The orchestrator always passes
+`--json --full` (decided P-U2: the whole video is decoded; correctness
+first). Resumable: a line whose `(size, mtime, ctime)` still matches AND was
+recorded under the same diagnose mode (`full`) and decoder versions
+(ffmpeg/ffprobe/diagnose.py) is not re-run (transient `ERROR` lines are
+always re-diagnosed; P6: ctime catches a same-size rewrite that restores
+size+mtime, versions catch a decoder upgrade). Pre-HARDEN2 lines without
+`ctime` and pre-#293 lines without `mode`/`tools` are re-diagnosed once,
+then rewritten with them. Output:
 `plans/01-repair/summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files, local only).
 `repair-list.csv` has a header with at least a `path` column holding absolute `WORK/` paths
 (one row per non-OK file, e.g. `path,verdict,findings`); it can be passed as
@@ -76,7 +80,9 @@ a CSV with a `path` column, matching NFC + case-insensitively), so repair-first 
 held out of those plans until fixed (HARDEN2 #232 closes gap G6: the consolidate passthrough
 allowlist forwards `--exclude-list` for these four stages, scan side only; #247 extends it
 to dedup, whose listed files hold back whole capture units). Forwarding stays explicit:
-nothing is auto-excluded; the final `report` surfaces `repair_first: {count, list, hint}` so the
+nothing is auto-excluded; the final `report` surfaces `repair_first: {count, list, hint}` (the
+list and hint carry the absolute `repair-list.csv` path: sibling scans inherit the caller's cwd,
+so a state-relative path would resolve against the wrong directory) so the
 agent asks the user to re-scan with the list. Convert re-derives repair-first itself anyway
 (R1 `repair-first`, full decode) - nothing is silently converted.
 Fixing is NOT automated: the agent offers the media-repair playbooks file by file (the repair

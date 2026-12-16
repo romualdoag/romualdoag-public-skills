@@ -43,6 +43,7 @@ import sys
 import tarfile
 import threading
 import time
+import unicodedata
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -401,6 +402,27 @@ def tool_versions():
     return out
 
 
+REPAIR_MODE = "full"  # do_scan_repair always runs diagnose.py --json --full (P-U2)
+
+
+def _repair_tools(diag_path):
+    """{ffmpeg, ffprobe, diagnose} versions scoping repair journal reuse (P6).
+
+    A decoder upgrade can change the verdict surface, so a journaled line is
+    only reused when these still match the current run - like the shared
+    cache and media-repair's own scan (#231).
+    """
+    versions = tool_versions()
+    try:
+        with open(diag_path, "rb") as fh:
+            digest = hashlib.sha256(fh.read()).hexdigest()[:16]
+    except OSError:
+        digest = "unknown"
+    return {"ffmpeg": versions.get("ffmpeg", "unknown"),
+            "ffprobe": versions.get("ffprobe", "unknown"),
+            "diagnose": digest}
+
+
 # ----------------------------------------------------------------- siblings
 
 def candidate_skill_dirs(skill, extra_dirs):
@@ -467,9 +489,11 @@ def _marketplace_cache_dirs(skill_root, skill):
         cand = os.path.join(sib_root, version, "skills", skill)
         if os.path.isfile(os.path.join(cand, "SKILL.md")):
             cands.append(cand)
-    # legacy/sibling-shared cache root: <plugin root>/../<sibling>/skills/<sibling>/
-    # (skill_root = .../<own>/skills/<own>: two levels up is the plugin root)
-    plugin_root = os.path.dirname(os.path.dirname(os.path.dirname(skill_root)))
+    # legacy/sibling-shared cache root: <cache>/plugins/<sibling>/skills/<sibling>/
+    # (skill_root = <cache>/plugins/<own>/skills/<own>: two levels up is the
+    # plugin's own folder, so ../<sibling> lands beside it under the shared
+    # <cache>/plugins root)
+    plugin_root = os.path.dirname(os.path.dirname(skill_root))
     for tail in (os.path.join("..", skill, "skills", skill),
                  os.path.join("..", skill)):
         cand = os.path.normpath(os.path.join(plugin_root, tail))
@@ -1665,7 +1689,8 @@ def _load_repair_journal(path):
     Keys each record by path; torn or malformed lines are skipped. Returns
     {path: (size, mtime, ctime, record)}; pre-HARDEN2 lines without "ctime"
     come back with ctime None (never reused: re-diagnosed once, then
-    rewritten with ctime).
+    rewritten with ctime); pre-#293 lines without "tools"/"mode" never match
+    the current run either (re-diagnosed once, then rewritten with them).
     """
     prev = {}
     try:
@@ -1697,15 +1722,31 @@ def _repair_reusable(rec):
     return rec.get("verdict") not in ("ERROR", None)
 
 
+def _repair_reusable_entry(old, st, tools):
+    """Full resume key for one journaled line: identity, tools, mode (P6).
+
+    (size, mtime_ns, ctime_ns) must still match, the line must come from the
+    same diagnose mode under the same decoder versions, and the verdict must
+    be reusable. Lines from pre-#293 journals (no tools/mode recorded) never
+    match and are re-diagnosed once, then rewritten with the identity.
+    """
+    return ((old[0], old[1], old[2]) ==
+            (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0))
+            and old[3].get("tools") == tools
+            and old[3].get("mode") == REPAIR_MODE
+            and _repair_reusable(old[3]))
+
+
 def do_scan_repair(state):
     """Diagnose every media file, journaling each verdict incrementally.
 
     plans/01-repair/diagnose.jsonl is opened in append mode and never
     truncated mid-run: each completed unit is flushed + fsync'd, so a
     kill -9 loses at most the in-flight file. A re-run reuses journaled
-    lines whose (size, mtime) still match and rewrites only the rest; at
-    the end the journal is rewritten atomically in walk order, so an
-    interrupted-and-resumed scan is byte-identical to a full run.
+    lines whose (size, mtime, ctime), diagnose mode (--full) and decoder
+    versions (ffmpeg/ffprobe/diagnose.py) still match, rewriting only the
+    rest; at the end the journal is rewritten atomically in walk order, so
+    an interrupted-and-resumed scan is byte-identical to a full run.
     Ctrl+C flushes the journal and re-raises (main reports exit 130).
     """
     cfg = state["config"]
@@ -1717,6 +1758,7 @@ def do_scan_repair(state):
     py = pick_python(state, "media-repair")
     out_path = os.path.join(pdir, "diagnose.jsonl")
     prev = _load_repair_journal(out_path)
+    tools = _repair_tools(diag)
     files = media_files(roots)
     n_files = len(files)
     pstate = {}  # caller-owned throttle memory for ml.progress
@@ -1732,9 +1774,7 @@ def do_scan_repair(state):
                 except OSError:
                     continue
                 old = prev.get(path)
-                if old is not None and (old[0], old[1], old[2]) == \
-                        (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0)) \
-                        and _repair_reusable(old[3]):
+                if old is not None and _repair_reusable_entry(old, st, tools):
                     continue  # journaled already: the line stays in the file
                 maybe_crash()
                 # P-U2: the whole video is decoded (thorough by default; correctness first)
@@ -1752,6 +1792,8 @@ def do_scan_repair(state):
                 out.write(json.dumps({"path": path, "size": st.st_size,
                                       "mtime": st.st_mtime_ns,
                                       "ctime": getattr(st, "st_ctime_ns", 0),
+                                      "mode": REPAIR_MODE,
+                                      "tools": tools,
                                       "verdict": verdict,
                                       "findings": findings}, sort_keys=True) + "\n")
                 out.flush()
@@ -1950,17 +1992,19 @@ def _rewrite_state_file_opts(stage, extra_opts):
 
 
 def repair_exclude_list(state):
-    """(count, relpath) of repair-first rows, or (0, None) when none.
+    """(count, abspath) of repair-first rows, or (0, None) when none.
 
     Counts data rows (beyond the header) of plans/01-repair/repair-list.csv
     when the header carries a `path` column the sibling scanners accept as
     --exclude-list (G5/G6: dedup/organize/sensitive/convert scans). The report
-    surfaces the count + state-relative path (never file contents) so the
-    agent can ask the user to re-scan with the list; nothing is forwarded
+    surfaces the count + absolute path (never file contents) so the
+    agent can re-scan with the list; absolute because sibling scans inherit
+    the caller's cwd (consolidate never chdir's), so a state-relative path
+    would resolve against the wrong directory. Nothing is forwarded
     silently (repair-first stays an explicit, recorded decision).
     """
-    cand = os.path.join(plan_dir(state, "repair"), "repair-list.csv")
-    rel = os.path.join("plans", PLAN_SUBDIR["repair"], "repair-list.csv")
+    cand = os.path.abspath(os.path.join(plan_dir(state, "repair"),
+                                        "repair-list.csv"))
     try:
         with open(cand, encoding="utf-8", newline="") as fh:
             rows = list(csv.reader(fh))
@@ -1972,7 +2016,7 @@ def repair_exclude_list(state):
     if "path" not in header:
         return 0, None
     n = sum(1 for r in rows[1:] if any(c.strip() for c in r))
-    return n, (rel if n else None)
+    return n, (cand if n else None)
 
 
 def sibling_scan_argv(state, stage, extra_opts):
@@ -2266,9 +2310,14 @@ def next_roots(state, stage):
 # ----------------------------------------------------------------- init
 
 def _label_key(label):
-    """Case-insensitive label key: WORK/<label> collides on macOS/Windows FS."""
+    """Case-insensitive label key: WORK/<label> collides on macOS/Windows FS (P11).
+
+    NFC first: Fotó in composed (NFC) and decomposed (NFD) form is the same
+    file on APFS/HFS+ but different code points, so the raw casefold check
+    would pass them as distinct labels.
+    """
     try:
-        return os.path.normcase(label).casefold()
+        return unicodedata.normalize("NFC", os.path.normcase(label)).casefold()
     except Exception:
         return label.casefold()
 

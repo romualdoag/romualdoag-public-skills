@@ -270,6 +270,90 @@ class WinNative(unittest.TestCase):
                          "init in the marketplace cache: %s"
                          % (r.stderr.decode()[-800:]))
 
+    def test_marketplace_cache_legacy_plugins_layout(self):
+        """SPEC 5.1: <cache>/plugins/<own>/skills/<own> finds the sibling beside it.
+
+        Fail-before: the pre-#293 code went three dirname() up from the skill
+        folder, so the legacy candidate landed at <cache>/<sib>/skills/<sib>
+        (outside the shared <cache>/plugins root) and nothing was found.
+        Portable: stdlib only, runs on macOS, Linux and native Windows.
+        """
+        cache = os.path.join(self.tmp, "legacy-%d" % time.time_ns(),
+                             "plugins")
+        sib = os.path.join(cache, "media-dedup", "skills", "media-dedup")
+        os.makedirs(os.path.join(sib, "scripts"))
+        with open(os.path.join(sib, "SKILL.md"), "w",
+                  encoding="utf-8") as fh:
+            fh.write("---\nname: media-dedup\ndescription: stub\nmetadata:\n"
+                     '  version: "0.1.0"\n---\n')
+        own = os.path.join(cache, "media-consolidate", "skills",
+                           "media-consolidate")
+        os.makedirs(own)
+        cands = con._marketplace_cache_dirs(own, "media-dedup")
+        self.assertIn(sib, cands)
+
+    def test_install_sh_layout_siblings_found(self):
+        """SPEC 5.1 (#252 DoD b): the install.sh per-client layout resolves siblings.
+
+        install.sh copies every skill as <client-skills>/<skill>/ (SKILL.md +
+        scripts directly inside - the same shape for every --agent client), so
+        init from an installed copy must find the siblings with no
+        --skills-dir and no MEDIA_SKILLS_DIR. Portable: stdlib + stub skills
+        only, runs on macOS, Linux and native Windows (the shell itself is
+        pinned per agent by tests/test_install.py).
+        """
+        tag = "inst-%d" % time.time_ns()
+        installed = os.path.join(self.tmp, "client skills " + tag)
+        for skill in ("media-dedup", "media-organize",
+                      "media-sensitive", "media-convert"):
+            self._stub_skill(installed, skill)
+        own_scripts = os.path.join(installed, "media-consolidate", "scripts")
+        os.makedirs(own_scripts, exist_ok=True)
+        for name in ("consolidate.py", "medialib.py", "space_plan.py"):
+            shutil.copy(os.path.join(SCRIPTS, name),
+                        os.path.join(own_scripts, name))
+        src = os.path.join(self.tmp, "inst-src-" + tag)
+        os.makedirs(src)
+        with open(os.path.join(src, "a.txt"), "w", encoding="utf-8") as fh:
+            fh.write("x\n")
+        state = os.path.join(self.tmp, "inst-state-" + tag)
+        dest = os.path.join(self.tmp, "inst-dest-" + tag)
+        env = dict(os.environ)
+        env.pop("MEDIA_SKILLS_DIR", None)
+        r = subprocess.run(
+            [sys.executable, "-I",
+             os.path.join(own_scripts, "consolidate.py"),
+             "init", "--state", state, "--source", src, "--dest", dest,
+             "--tz", "America/Sao_Paulo", "--work-mode", "copy",
+             "--min-age", "0", "--skip", "repair"],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            timeout=300, env=env)
+        self.assertEqual(r.returncode, 0,
+                         "init from the install.sh layout: %s"
+                         % (r.stderr.decode()[-800:]))
+
+    def test_install_sh_covers_every_client(self):
+        """install.sh target_dir() defines a user-level dir for every KNOWN agent.
+
+        DoD (b) pin: a client in KNOWN without a user target (or a target
+        without a KNOWN entry) silently breaks `./install.sh --agent
+        <client>`; the install behaviour itself is covered per agent by
+        tests/test_install.py. Portable: plain text parsing, no shell.
+        """
+        root = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
+        with open(os.path.join(root, "install.sh"), encoding="utf-8") as fh:
+            text = fh.read()
+        known = []
+        targets = set()
+        for line in text.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("KNOWN="):
+                known = stripped.split('"')[1].split()
+            if ":user)" in stripped and "echo" in stripped:
+                targets.add(stripped.split(":user)")[0].split()[-1])
+        self.assertTrue(known, "KNOWN agents not parsed from install.sh")
+        self.assertEqual(set(known), targets)
+
     def test_label_sanitizes_windows_separators(self):
         """WORK labels never carry path separators (native Windows makedirs)."""
         _path, label = con.parse_source_arg(
