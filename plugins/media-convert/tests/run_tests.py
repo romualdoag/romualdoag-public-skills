@@ -411,15 +411,33 @@ def exif(path):
 
 
 def tree_state(base, skip=()):
-    """relative path -> (sha256, mtime_ns) of every file under base (plan dirs skipped)."""
+    """relative path -> (sha256, mtime_ns) of every file under base (plan dirs skipped).
+
+    Only an orphan worker's exiftool copy (".tmp.mp4_exiftool_tmp", locked
+    while the orphan restores metadata right after the mid-encode kill on
+    Windows) is reported as ("<locked>", mtime_ns) instead of raising: the
+    state reads as changed and the C-WAL2 settle loop polls again (the
+    orphan finishes and unlocks it). Any other PermissionError is a real
+    problem and still propagates, so an unreadable file can never pass as
+    untouched.
+    """
     import hashlib
     out = {}
     for root, dirs, files in os.walk(base):
         dirs[:] = [d for d in dirs if d not in skip]
         for f in files:
             p = os.path.join(root, f)
-            with open(p, "rb") as fh:
-                out[os.path.relpath(p, base)] = (hashlib.sha256(fh.read()).hexdigest(), os.stat(p).st_mtime_ns)
+            rel = os.path.relpath(p, base)
+            try:
+                with open(p, "rb") as fh:
+                    out[rel] = (hashlib.sha256(fh.read()).hexdigest(), os.stat(p).st_mtime_ns)
+            except PermissionError:
+                if not f.endswith("_exiftool_tmp"):
+                    raise
+                try:
+                    out[rel] = ("<locked>", os.stat(p).st_mtime_ns)
+                except OSError:
+                    out[rel] = ("<locked>", 0)
     return out
 
 
@@ -3547,6 +3565,42 @@ def cwal_tests():
         os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-cwal-xdg-")
     tmp = tempfile.mkdtemp(prefix="mconv-cwal-")
     try:
+        # tree_state tolerates a locked file (Windows: an orphan worker's
+        # exiftool writes .tmp.mp4_exiftool_tmp while the settle loop reads
+        # the tree -> PermissionError; must read as changed, not crash).
+        _ts_dir = os.path.join(tmp, "tslocked")
+        os.makedirs(_ts_dir, exist_ok=True)
+        _locked = "x.tmp.mp4_exiftool_tmp"
+        for _n in (_locked, "a.bin"):
+            with open(os.path.join(_ts_dir, _n), "wb") as _fh:
+                _fh.write(b"x")
+        import builtins as _bi
+        _real_open = _bi.open
+
+        def _make_locked_open(suffixes):
+            def _o(path, mode="r", *a, **k):
+                if str(path).endswith(suffixes) and "b" in mode and "r" in mode:
+                    raise PermissionError(13, "Permission denied", str(path))
+                return _real_open(path, mode, *a, **k)
+            return _o
+
+        _bi.open = _make_locked_open((_locked,))
+        try:
+            _ts = tree_state(_ts_dir)
+        finally:
+            _bi.open = _real_open
+        check(_ts.get(_locked, (None,))[0] == "<locked>",
+              "C-WAL2 tree_state tolerates the orphan exiftool tmp lock")
+        _raised = False
+        _bi.open = _make_locked_open("a.bin")
+        try:
+            tree_state(_ts_dir)
+        except PermissionError:
+            _raised = True
+        finally:
+            _bi.open = _real_open
+        check(_raised, "C-WAL2 tree_state does not swallow other locked files")
+
         def norm_tree(text, ld, pd):
             # normcase first: Windows temp roots vary in case/short-name
             # form between the compared texts and os.path results.
