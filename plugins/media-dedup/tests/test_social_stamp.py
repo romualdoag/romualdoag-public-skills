@@ -152,8 +152,10 @@ class SignalsTest(unittest.TestCase):
     def test_moving_stamp_confirms(self):
         tier, plat, why, ev = stamp.decide({
             "pixel_hits": [0.5, 2.5], "corners": ["top-left", "bottom-right"],
-            "end_card": False, "filename": [], "encoder": [], "app_res": True,
-            "no_camera": True, "ocr_platform": None})
+            "end_card": False, "filename": [("tiktok", "snaptik")],
+            "encoder": [], "app_res": True, "no_camera": True,
+            "ocr_platform": None,
+            "verified_platforms": ["tiktok"]})
         self.assertEqual(tier, "confirmed")
 
     def test_persistent_stamp_with_platform_confirms(self):
@@ -166,16 +168,299 @@ class SignalsTest(unittest.TestCase):
         self.assertEqual(plat, "tiktok")
 
 
-class SkipTest(unittest.TestCase):
-    def test_sibling_scans_skip_social_quarantine(self):
+class OcrHandleTest(unittest.TestCase):
+    """Issue #289: any @handle/e-mail in the OCR text named the first catalog
+    platform with `@<user>` in its texts (usually tiktok), so a credit/caption
+    on the author's own video confirmed. A bare handle is corroboration at
+    most: without a literal platform token the match stays unknown and caps
+    at likely. Fail-before: on the old code these confirm."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cat = stamp.load_catalog(os.path.join(REFS, "social_stamps.json"))
+
+    def decide_for_ocr(self, text):
+        sig = {"pixel_hits": [0.5, 2.5], "corners": ["top-left", "top-left"],
+               "end_card": False, "filename": [], "encoder": [],
+               "app_res": False, "no_camera": True,
+               "ocr_platform": stamp.ocr_match(text, self.cat)}
+        return stamp.decide(sig)
+
+    def test_handle_alone_names_no_platform(self):
+        self.assertIn(stamp.ocr_match("fala comigo @joao_123", self.cat),
+                      (None, "unknown"))
+
+    def test_email_names_no_platform(self):
+        self.assertIn(stamp.ocr_match("contato foo@example.com", self.cat),
+                      (None, "unknown"))
+
+    def test_handle_with_persistent_pixel_is_likely(self):
+        tier, plat, why, ev = self.decide_for_ocr("fala comigo @joao_123")
+        self.assertEqual(tier, "likely")
+
+    def test_email_with_persistent_pixel_is_likely(self):
+        tier, plat, why, ev = self.decide_for_ocr("contato foo@example.com")
+        self.assertEqual(tier, "likely")
+
+    def test_literal_platform_token_still_names_it(self):
+        self.assertEqual(stamp.ocr_match("TikTok @john", self.cat), "tiktok")
+
+
+class VerifiedPlatformTest(unittest.TestCase):
+    """Issue #289: catalog entries with `unverified` status confirmed, and a
+    movement signature confirmed with platform `unknown`, although the catalog
+    note and summary.txt promise a read-only audit before either can confirm.
+    Fail-before: on the old code the likely-assertions below confirm."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.cat = stamp.load_catalog(os.path.join(REFS, "social_stamps.json"))
+        # Platforms the catalog marks audited (rule 4): derived here from the
+        # catalog data with plain dict access, so this also runs on the old
+        # code (which ignores the unknown `verified_platforms` sig key and
+        # confirms - the fail-before behaviour).
+        cls.verified = sorted(
+            s["platform"] for s in cls.cat.get("stamps", [])
+            if str(s.get("status", "")).startswith("verified")
+            and s.get("class") != "editor_watermark")
+
+    def decide(self, **kw):
+        sig = {"pixel_hits": [0.5, 2.5], "corners": ["top-left", "top-left"],
+               "end_card": False, "filename": [], "encoder": [],
+               "app_res": True, "no_camera": True, "ocr_platform": None,
+               "verified_platforms": list(self.verified)}
+        sig.update(kw)
+        return stamp.decide(sig)
+
+    def test_unverified_filename_platform_is_likely(self):
+        tier, plat, why, ev = self.decide(filename=[("kwai", "(?i)kwai")])
+        self.assertEqual(tier, "likely")
+        self.assertEqual(plat, "kwai")  # still named for the reviewer
+
+    def test_unverified_ocr_platform_is_likely(self):
+        tier, plat, why, ev = self.decide(
+            filename=[("kwai", "(?i)kwai")],
+            ocr_platform=stamp.ocr_match("Kwai @maria", self.cat))
+        self.assertEqual(tier, "likely")
+
+    def test_unverified_end_card_is_likely(self):
+        tier, plat, why, ev = self.decide(
+            filename=[("kwai", "(?i)kwai")],
+            pixel_hits=[], corners=[], end_card=True)
+        self.assertEqual(tier, "likely")
+
+    def test_verified_filename_platform_still_confirms(self):
+        tier, plat, why, ev = self.decide(filename=[("tiktok", "snaptik")])
+        self.assertEqual(tier, "confirmed")
+        self.assertEqual(plat, "tiktok")
+
+    def test_moving_verified_platform_confirms(self):
+        tier, plat, why, ev = self.decide(
+            filename=[("tiktok", "snaptik")],
+            pixel_hits=[0.5, 2.5], corners=["top-left", "bottom-right"])
+        self.assertEqual(tier, "confirmed")
+
+    def test_moving_unknown_platform_is_likely(self):
+        tier, plat, why, ev = self.decide(
+            pixel_hits=[0.5, 2.5], corners=["top-left", "bottom-right"])
+        self.assertEqual(tier, "likely")
+
+
+class ApplyUnreviewedTest(unittest.TestCase):
+    """Issue #289: without --only, --apply moved every confirmed row with no
+    reviewed labels. Now --apply refuses unreviewed rows: re-run with
+    --only labels.csv, or pass --allow-unreviewed explicitly."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "social_apply_unrev",
+            os.path.join(SCRIPTS, "social_apply.py"))
+        self.mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.mod)
+        self.tmp = tempfile.mkdtemp(prefix="social-apply-unrev-")
+        self.src = os.path.join(self.tmp, "clip.mp4")
+        with open(self.src, "wb") as fh:
+            fh.write(b"2" * 65536)
+        st = os.stat(self.src)
+        import hashlib as _hl
+        self.plan_path = os.path.join(self.tmp, "social_plan.json")
+        with open(self.plan_path, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "roots": [self.tmp], "files": [{
+                "path": self.src, "size": st.st_size,
+                "mtime_ns": st.st_mtime_ns,
+                "sha256": _hl.sha256(b"2" * 65536).hexdigest(),
+                "tier": "confirmed", "platform": "tiktok",
+                "action": "quarantine", "reason": "r", "evidence": "e",
+                "sidecars": []}]}, fh)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_apply_without_only_refuses_unreviewed(self):
+        rc = self.mod.main([self.plan_path, "--quarantine",
+                            os.path.join(self.tmp, "q"),
+                            "--journal", os.path.join(self.tmp, "j.jsonl"),
+                            "--apply"])
+        self.assertEqual(rc, 1)
+        self.assertTrue(os.path.isfile(self.src))  # nothing moved
+
+    def test_allow_unreviewed_moves_confirmed(self):
+        rc = self.mod.main([self.plan_path, "--quarantine",
+                            os.path.join(self.tmp, "q"),
+                            "--journal", os.path.join(self.tmp, "j.jsonl"),
+                            "--apply", "--allow-unreviewed"])
+        self.assertEqual(rc, 0)
+        self.assertFalse(os.path.exists(self.src))
+        self.assertTrue(os.path.isfile(
+            os.path.join(self.tmp, "q", "clip.mp4")))
+
+
+class ApplyPlaceholderTest(unittest.TestCase):
+    """Issue #289 (P1): social_apply hashed before checking for cloud
+    placeholders (evicted between scan and apply), triggering the download.
+    Fail-before: on the old code the source is hashed (no refusal) and the
+    evicted sidecar is hashed instead of refusing the whole unit."""
+
+    def load_mod(self, name):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            name, os.path.join(SCRIPTS, "social_apply.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_evicted_source_refused_without_hash(self):
+        mod = self.load_mod("social_apply_ph_src")
+        tmp = tempfile.mkdtemp(prefix="social-apply-ph-")
+        try:
+            src = os.path.join(tmp, "clip.mp4")
+            data = b"1" * 65536
+            with open(src, "wb") as fh:
+                fh.write(data)
+            st = os.stat(src)
+            import hashlib as _hl
+            real_is_ph, real_sha = mod.ml.is_placeholder, mod.ap.sha256
+            hashed = []
+            mod.ml.is_placeholder = lambda p, st=None: True
+            mod.ap.sha256 = lambda p: (hashed.append(p), real_sha(p))[1]
+            try:
+                why = mod.stale_reason(src, st.st_size, st.st_mtime_ns,
+                                       _hl.sha256(data).hexdigest())
+            finally:
+                mod.ml.is_placeholder = real_is_ph
+                mod.ap.sha256 = real_sha
+            self.assertIsNotNone(why)
+            self.assertIn("placeholder", why.lower())
+            self.assertEqual(hashed, [])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_evicted_sidecar_refuses_whole_without_hash(self):
+        mod = self.load_mod("social_apply_ph_side")
+        tmp = tempfile.mkdtemp(prefix="social-apply-phside-")
+        try:
+            src = os.path.join(tmp, "clip.mp4")
+            with open(src, "wb") as fh:
+                fh.write(b"3" * 65536)
+            xmp = src + ".xmp"
+            with open(xmp, "w") as fh:
+                fh.write("<xmp/>")
+            st = os.stat(src)
+            import hashlib as _hl
+            plan = {"version": 1, "roots": [tmp], "files": [{
+                "path": src, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                "sha256": _hl.sha256(b"3" * 65536).hexdigest(),
+                "tier": "confirmed", "platform": "tiktok", "action": "quarantine",
+                "reason": "r", "evidence": "e", "sidecars": [xmp]}]}
+            plan_path = os.path.join(tmp, "social_plan.json")
+            with open(plan_path, "w", encoding="utf-8") as fh:
+                json.dump(plan, fh)
+            labels = os.path.join(tmp, "labels.csv")
+            with open(labels, "w", newline="", encoding="utf-8") as fh:
+                w = csv.writer(fh)
+                w.writerow(["path", "label"])
+                w.writerow([src, "approve"])
+            real_is_ph, real_sha = mod.ml.is_placeholder, mod.ap.sha256
+            hashed = []
+            mod.ml.is_placeholder = (
+                lambda p, st=None: os.path.abspath(p) == os.path.abspath(xmp))
+            mod.ap.sha256 = lambda p: (hashed.append(p), real_sha(p))[1]
+            try:
+                rc = mod.main([plan_path, "--only", labels, "--quarantine",
+                               os.path.join(tmp, "q"),
+                               "--journal", os.path.join(tmp, "j.jsonl"),
+                               "--apply"])
+            finally:
+                mod.ml.is_placeholder = real_is_ph
+                mod.ap.sha256 = real_sha
+            self.assertEqual(rc, 3)
+            self.assertTrue(os.path.isfile(src))  # nothing of the unit moved
+            self.assertTrue(os.path.isfile(xmp))
+            self.assertNotIn(os.path.abspath(xmp), [os.path.abspath(p) for p in hashed])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+class SiblingSkipTest(unittest.TestCase):
+    """Behavioural replacement for the old string-grep (#289: grepping
+    "_social_stamp" in scan.py sources proves nothing about behaviour).
+    Every sibling scan's walk() never yields files under the social-stamp
+    quarantine dir, on any OS (plain files only: no symlinks)."""
+
+    SKILLS = ("media-dedup", "media-organize", "media-sensitive",
+              "media-convert")
+
+    @classmethod
+    def setUpClass(cls):
+        import importlib.util
+        cls.tmp = tempfile.mkdtemp(prefix="social-sibskip-")
+        cls.lib = os.path.join(cls.tmp, "lib")
+        os.makedirs(os.path.join(cls.lib, "_social_stamp"))
+        for name in ("keep.mp4", os.path.join("_social_stamp", "q.mp4")):
+            with open(os.path.join(cls.lib, name), "wb") as fh:
+                fh.write(b"0" * 4096)
         plugins = os.path.normpath(os.path.join(HERE, os.pardir, os.pardir))
-        for skill in ("media-dedup", "media-organize", "media-sensitive",
-                      "media-convert"):
-            path = os.path.join(plugins, skill, "skills", skill, "scripts", "scan.py")
-            with open(path, encoding="utf-8") as fh:
-                src = fh.read()
-            self.assertIn("_social_stamp", src,
-                          "%s scan.py must skip the social-stamp quarantine" % skill)
+        cls.mods = {}
+        for skill in cls.SKILLS:
+            path = os.path.join(plugins, skill, "skills", skill,
+                                "scripts", "scan.py")
+            modname = "sibskip_%s_scan" % skill.replace("-", "_")
+            spec = importlib.util.spec_from_file_location(modname, path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[modname] = mod
+            spec.loader.exec_module(mod)
+            cls.mods[skill] = mod
+
+    @classmethod
+    def tearDownClass(cls):
+        for name in [n for n in sys.modules if n.startswith("sibskip_")]:
+            del sys.modules[name]
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def listed_paths(self, skill):
+        mod = self.mods[skill]
+        if skill == "media-dedup":
+            files, _skipped = mod.walk([self.lib])
+            return [p for _root, p, _sz, _mt in files]
+        if skill == "media-organize":
+            return [p for _root, p in mod.walk([self.lib])]
+        if skill == "media-sensitive":
+            skipped = []
+            return [p for _root, p in mod.walk([self.lib], skipped)]
+        if skill == "media-convert":
+            return [p for (_i, _r, _k, p)
+                    in mod.walk([self.lib], "media-convert-backup")]
+        raise AssertionError(skill)
+
+    def test_quarantine_dir_skipped_everywhere(self):
+        for skill in self.SKILLS:
+            with self.subTest(skill=skill):
+                got = self.listed_paths(skill)
+                self.assertTrue(any(p.endswith("keep.mp4") for p in got),
+                                "%s walk listed nothing" % skill)
+                bad = [p for p in got if "_social_stamp" in p.split(os.sep)]
+                self.assertEqual(bad, [])
 
 
 def _can_symlink():
@@ -274,7 +559,8 @@ class ApplyGuardsTest(unittest.TestCase):
                 json.dump(plan, fh)
             os.unlink(xmp)  # sidecar vanishes after the scan
             rc = mod.main([plan_path, "--quarantine", os.path.join(tmp, "q"),
-                           "--journal", os.path.join(tmp, "journal.jsonl"), "--apply"])
+                           "--journal", os.path.join(tmp, "journal.jsonl"),
+                           "--apply", "--allow-unreviewed"])
             self.assertEqual(rc, 3)
             self.assertTrue(os.path.isfile(src))  # nothing of the unit moved
         finally:
@@ -351,7 +637,9 @@ class EndToEndTest(unittest.TestCase):
     def test_tiers(self):
         self.assertEqual(self.rows["snaptik_funny.mp4"]["tier"], "confirmed")
         self.assertEqual(self.rows["snaptik_funny.mp4"]["group"], "tiktok")
-        self.assertEqual(self.rows["clip_moving.mp4"]["tier"], "confirmed")
+        # moving stamp, neutral filename, no verified platform: movement alone
+        # never confirms (#289: burned captions move too)
+        self.assertEqual(self.rows["clip_moving.mp4"]["tier"], "likely")
         self.assertEqual(self.rows["capcut_template_export.mp4"]["tier"], "confirmed")
         self.assertEqual(self.rows["ssstik_clean.mp4"]["tier"], "likely")
         self.assertEqual(self.rows["my_edit_final.mp4"]["tier"], "likely")
@@ -414,7 +702,7 @@ class EndToEndTest(unittest.TestCase):
             for r in review:
                 r["label"] = "approve" if r["tier"] == "confirmed" else "reject"
                 w.writerow([r.get(c, "") for c in header])
-        victim = os.path.join(self.lib, "clip_moving.mp4")
+        victim = os.path.join(self.lib, "snaptik_funny.mp4")
         with open(victim, "ab") as fh:
             fh.write(b"\x00" * 64)
         q = os.path.join(self.tmp, "q2")

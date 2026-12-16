@@ -11,10 +11,12 @@ Layered, cheap-first detection of burned-in social-network stamps
      are examined. A bright overlay with a dark outline persisting across
      frames, a stamp that changes corners, or a dark outro with a centered
      block are the pixel signals.
-  3. tier decision: `confirmed` needs pixel evidence (movement, persistence
-     with a named platform, or an outro with a named platform); anything
-     weaker - metadata only, a lone persistent mark of unknown origin
-     (editor watermarks look the same) - is `likely` at most.
+  3. tier decision: `confirmed` needs pixel evidence plus a catalog
+     platform audited so far (movement, persistence, or an outro with a
+     named *verified* platform); anything weaker - metadata only, a lone
+     persistent mark of unknown origin (editor watermarks look the same),
+     an unverified catalog entry, or movement with no verified platform
+     (burned captions move too) - is `likely` at most.
 
 OCR is an OPTIONAL corroboration: when tesseract is installed, burned text
 in a hit region is read and matched against the catalog `texts` to name the
@@ -305,10 +307,32 @@ def ocr_region_text(png_path, timeout=120):
     return text if len(text) >= OCR_MIN_CHARS else None
 
 
+def verified_platforms(catalog):
+    """Platforms whose catalog entry is audited and may confirm.
+
+    An entry counts only when its `status` starts with `verified` and it is
+    not an editor watermark (an editor mark looks pixel-identical to a
+    network stamp, so it never names a platform). Every other entry -
+    `unverified`, sources-disagree, editors - caps at `likely` until the
+    read-only audit the catalog note and summary.txt promise happens first.
+    """
+    out = set()
+    for s in catalog.get("stamps", []):
+        if s.get("class") == "editor_watermark":
+            continue
+        if str(s.get("status", "")).startswith("verified"):
+            out.add(s["platform"])
+    return out
+
+
 def ocr_match(text, catalog):
     """Match OCRed text against catalog `texts` -> platform or None.
 
-    `<user>`/`<id>`/`<channel>` style placeholders match any handle-ish run;
+    Only a literal token names a platform. `<user>`/`<id>`/`<channel>`
+    placeholders alone never do: any handle, credit or e-mail burned into
+    the picture would otherwise name the first platform whose entry carries
+    `@<user>` (rule 4: never invent a label). A handle-ish run with no
+    literal token corroborates only as `unknown`, which never confirms.
     CJK entries match literally.
     """
     if not text:
@@ -318,10 +342,11 @@ def ocr_match(text, catalog):
         if s.get("class") == "editor_watermark":
             continue
         for t in s.get("texts", []):
-            lit = re.sub(r"<[^>]+>", " ", t).strip().lower()
+            # A bare `@<user>`-style placeholder names nothing on its own:
+            # strip it first so the leftover "@" cannot match any handle.
+            lit = re.sub(r"@<[^>]+>", " ", t)
+            lit = re.sub(r"<[^>]+>", " ", lit).strip().lower()
             if lit and lit in low:
-                return s["platform"]
-            if "@" in t and re.search(r"@[\w.]{2,}", text):
                 return s["platform"]
     if re.search(r"@[\w.]{2,}", text):
         return "unknown"
@@ -333,7 +358,11 @@ def decide(sig):
 
     sig keys: pixel_hits [t], corners [region] (aligned with pixel_hits),
     end_card bool, filename [(platform, pattern)], encoder [str],
-    app_res bool, no_camera bool, ocr_platform (platform|None).
+    app_res bool, no_camera bool, ocr_platform (platform|None),
+    verified_platforms ([platform], optional): the catalog entries audited
+    so far (see verified_platforms()); only these can confirm. When the
+    caller did not consult the catalog (key absent), any named platform
+    counts, except `unknown` itself.
     Returns (tier, platform, reason, evidence); tier is confirmed|likely|none.
     "none" means: not listed at all.
     """
@@ -341,7 +370,11 @@ def decide(sig):
     if sig.get("ocr_platform") and sig["ocr_platform"] != "unknown":
         plats.insert(0, sig["ocr_platform"])
     platform = plats[0] if plats else "unknown"
-    known = bool(plats)
+    ver = sig.get("verified_platforms")
+    if ver is None:
+        known = bool(plats)
+    else:
+        known = bool(set(plats) & set(ver))
     if sig.get("ocr_platform") == "unknown" and platform == "unknown":
         platform = "unknown"
 
@@ -369,8 +402,17 @@ def decide(sig):
 
     if moving:
         ev.append("stamp-moves:%s" % "+".join(dict.fromkeys(corners)))
-        return ("confirmed", platform,
-                "stamp changes corners between frames (movement signature)",
+        if known:
+            return ("confirmed", platform,
+                    "stamp changes corners between frames (movement signature) + platform signal",
+                    ev)
+        if plats:
+            ev.append("warning:unverified-platform:%s" % ",".join(sorted(set(plats))))
+        else:
+            ev.append("warning:unknown-platform")
+        return ("likely", platform,
+                "stamp moves corners but names no verified platform "
+                "(burned captions move too: review before quarantine)",
                 ev)
     if persistent and known:
         ev.append("stamp-persistent:%s" % "+".join(dict.fromkeys(corners)))
@@ -385,6 +427,12 @@ def decide(sig):
             ev.append("stamp-persistent:%s" % "+".join(dict.fromkeys(corners)))
         if end_card:
             ev.append("end-card")
+        if plats:
+            ev.append("warning:unverified-platform:%s" % ",".join(sorted(set(plats))))
+            return ("likely", platform,
+                    "stamp-like overlay names an unverified catalog entry "
+                    "(read-only audit pending: never confirmed without it)",
+                    ev)
         ev.append("warning:could-be-editor-watermark")
         return ("likely", platform,
                 "stamp-like overlay of unknown origin (could be an editor "

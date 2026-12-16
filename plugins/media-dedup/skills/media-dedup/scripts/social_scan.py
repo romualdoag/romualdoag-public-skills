@@ -10,8 +10,10 @@ Layers (see scripts/social_stamp.py and references/social_stamps.json):
      decode) -> cheap candidate signals. Alone they only ever reach `likely`.
   2. pixel analysis on sampled frames: only the catalog `position` regions
      plus the last end-card seconds. A persistent overlay, a stamp that moves
-     corners, or a dark outro with a centered block -> `confirmed` (with a
-     named platform when the filename/metadata/OCR says which network).
+     corners, or a dark outro with a centered block -> `confirmed`, but only
+     with a *verified* catalog platform (unverified entries, and movement
+     with no verified platform, cap at `likely` until the read-only audit
+     the catalog note promises happens).
   3. nothing found -> the file is not listed at all.
 
 Outputs in PLAN_DIR: social_plan.json (per-file size/mtime_ns/SHA-256 manifest
@@ -334,7 +336,8 @@ def main(argv=None):
             "pixel_hits": sorted(pixel_hits), "corners": corners,
             "end_card": end_card, "filename": fn_hits, "encoder": ms["encoder"],
             "app_res": ms["app_res"], "no_camera": ms["no_camera"],
-            "ocr_platform": ocr_plat})
+            "ocr_platform": ocr_plat,
+            "verified_platforms": sorted(stamp.verified_platforms(catalog))})
         if tier == "none":
             continue
         try:
@@ -372,7 +375,7 @@ def main(argv=None):
                         f["reason"], f["evidence"]])
     lines = ["media-dedup social-stamp scan %s" % dt.date.today().isoformat(), "",
              "videos scanned : %d" % len(scanned),
-             "  confirmed    : %d  (pixel evidence + platform signal)" % counts["confirmed"],
+             "  confirmed    : %d  (pixel evidence + verified platform signal)" % counts["confirmed"],
              "  likely       : %d  (metadata/filename only, or unknown-origin mark)" % counts["likely"],
              "skipped        : %d" % len(skipped), ""]
     if a["no_pixel"]:

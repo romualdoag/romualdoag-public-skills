@@ -6,10 +6,12 @@ Usage:
       [--reference DIR ...] [--journal FILE] [--dry-run | --apply]
 
 What moves: the selected files plus their sidecars (.xmp/.aae/Takeout .json).
-Without --only, only `confirmed`-tier rows are selected (`likely` is a
-human's call, never moved on its own). --only takes a labels.csv written by
-review_ui (path,label,...: only label==approve rows move) or a social_review.csv
-edited by hand (same rule on its `label` column).
+With --only labels.csv every approve-row moves (the user decided); without
+--only, a dry run lists the `confirmed` rows, but --apply refuses them
+unreviewed (`likely` is never moved on its own). Pass --only labels.csv
+(written by review_ui, path,label,...: only label==approve rows move) or a
+social_review.csv edited by hand (same rule on its `label` column), or pass
+--allow-unreviewed to quarantine every confirmed row sight unseen.
 
 Safety: dry run unless --apply; every file must still match the plan (exists,
 size, mtime, SHA-256) - a file that fails is REFUSED WHOLE (nothing of it
@@ -62,6 +64,20 @@ def select(plan_files, only):
     return todo, problems
 
 
+def _placeholder_refusal(path, st=None):
+    """Refusal reason when `path` is a cloud placeholder, else None.
+
+    A file evicted between scan and apply keeps the same size/mtime, so the
+    stat checks pass and hashing it would trigger the cloud download (P1):
+    refuse first, hash never. `st` may be an already-taken stat (avoids a
+    re-stat); only `st` is consulted then.
+    """
+    if ml.is_placeholder(path, st):
+        return ("cloud placeholder not downloaded (evicted between scan and "
+                "apply - re-run scan.py after hydration): %s" % path)
+    return None
+
+
 def stale_reason(path, want_size, want_mtime_ns, want_sha):
     try:
         st = os.stat(path)
@@ -69,6 +85,9 @@ def stale_reason(path, want_size, want_mtime_ns, want_sha):
         return "missing since the scan (stale plan): %s" % path
     if st.st_size != want_size or st.st_mtime_ns != want_mtime_ns:
         return "size/mtime changed since the scan (stale plan): %s" % path
+    ph = _placeholder_refusal(path, st)
+    if ph:
+        return ph
     if ap.sha256(path) != want_sha:
         return "content changed since the scan (stale plan): %s" % path
     return None
@@ -80,6 +99,10 @@ def main(argv=None):
     pa = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     pa.add_argument("plan")
     pa.add_argument("--only", default=None)
+    pa.add_argument("--allow-unreviewed", action="store_true", default=False,
+                    help="with --apply and no --only, quarantine every "
+                         "confirmed row sight unseen (default: refused, "
+                         "review first and pass --only labels.csv)")
     pa.add_argument("--quarantine", default=None)
     pa.add_argument("--reference", action="append", default=[])
     pa.add_argument("--journal", default=None)
@@ -113,6 +136,13 @@ def main(argv=None):
         for p in problems:
             print("  " + p)
         return 1
+    if not a.only and a.apply and not a.allow_unreviewed and todo:
+        print("REFUSED: --apply without --only would quarantine %d unreviewed "
+              "confirmed file(s). Review social_review.csv first "
+              "(review_ui.py), then re-run with --only labels.csv, or pass "
+              "--allow-unreviewed to quarantine every confirmed row sight "
+              "unseen." % len(todo))
+        return 1
 
     live = ap.live_records(ap.read_journal(journal))
     live_by_src = {}
@@ -136,6 +166,10 @@ def main(argv=None):
                     elif os.path.exists(p):
                         try:
                             st = os.stat(p)
+                            ph = _placeholder_refusal(p, st)
+                            if ph:
+                                why = ph
+                                break
                             want = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
                                     "sha256": ap.sha256(p)}
                         except OSError:
