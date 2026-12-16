@@ -595,6 +595,98 @@ def check_closed_card_api_surface():
         fail("closed-card API suite:gpumem_tests missing from run_tests.py (card #223 reverted?)")
 
 
+def check_evals_ci_gate():
+    """EVALS-CI-GATE (#312, spec section 6): PR CI runs every eval suite check.sh.
+
+    Fails when a plugin with evals/ lacks check.sh, when tests.yml has no
+    evals-check job on ubuntu/macos/windows wired to tests/ci/evals-gate.sh,
+    when ci-gate does not aggregate it, when the runner accepts an empty tree
+    or does not propagate a failing check.sh (synthetic fixture), or when the
+    real six suites fail through the gate.
+    """
+    import shutil
+    import subprocess
+    import tempfile
+
+    if os.path.isdir(PLUGINS):
+        for plugin in sorted(os.listdir(PLUGINS)):
+            evals = os.path.join(PLUGINS, plugin, "evals")
+            if os.path.isdir(evals) and not os.path.isfile(os.path.join(evals, "check.sh")):
+                fail("plugins/%s/evals exists without check.sh (the PR gate)" % plugin)
+
+    gate_rel = "tests/ci/evals-gate.sh"
+    gate = os.path.join(ROOT, "tests", "ci", "evals-gate.sh")
+    if not os.path.isfile(gate):
+        fail("missing %s (runs every plugins/*/evals/check.sh in PR CI)" % gate_rel)
+        return
+
+    wf_rel = ".github/workflows/tests.yml"
+    try:
+        with open(os.path.join(ROOT, ".github", "workflows", "tests.yml"), encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError:
+        fail("missing %s" % wf_rel)
+        return
+
+    def job_block(name):
+        m = re.search(r"(?m)^  %s:\s*$" % re.escape(name), text)
+        if not m:
+            return None
+        rest = text[m.end():]
+        nxt = re.search(r"(?m)^  [A-Za-z0-9_-]+:\s*$", rest)
+        return rest[:nxt.start()] if nxt else rest
+
+    evals_job = job_block("evals-check")
+    if evals_job is None:
+        fail("%s: missing evals-check job for plugins/*/evals/check.sh" % wf_rel)
+    else:
+        for runner in ("ubuntu-latest", "macos-latest", "windows-latest"):
+            if runner not in evals_job:
+                fail("%s: evals-check must run on %s" % (wf_rel, runner))
+        if "tests/ci/evals-gate.sh" not in evals_job:
+            fail("%s: evals-check does not run tests/ci/evals-gate.sh" % wf_rel)
+    gate_job = job_block("gate")
+    if gate_job is None or "evals-check" not in gate_job:
+        fail("%s: ci-gate (job gate) must aggregate evals-check" % wf_rel)
+
+    bash = shutil.which("bash") or "bash"
+    tmp = tempfile.mkdtemp(prefix="evals-gate-check-")
+    try:
+        os.makedirs(os.path.join(tmp, "tests", "ci"))
+        shutil.copyfile(gate, os.path.join(tmp, "tests", "ci", "evals-gate.sh"))
+
+        def run_gate(cwd):
+            proc = subprocess.run([bash, "tests/ci/evals-gate.sh"], cwd=cwd,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                  universal_newlines=True, timeout=120)
+            return proc.returncode, proc.stdout or ""
+
+        rc, out = run_gate(tmp)
+        if rc == 0:
+            fail("evals-gate.sh exits 0 with no eval suites (must fail closed)")
+        check = os.path.join(tmp, "plugins", "fixture", "evals", "check.sh")
+        os.makedirs(os.path.dirname(check))
+        with open(check, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!/usr/bin/env bash\necho 'check.sh (fixture): ok'\nexit 0\n")
+        rc, out = run_gate(tmp)
+        if rc != 0 or "fixture" not in out:
+            fail("evals-gate.sh must run a passing check.sh: rc=%s out=%r" % (rc, out[-300:]))
+        with open(check, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!/usr/bin/env bash\necho 'check.sh (fixture): broken'\nexit 1\n")
+        rc, out = run_gate(tmp)
+        if rc == 0:
+            fail("evals-gate.sh must propagate a failing check.sh (exited 0)")
+        elif "fixture" not in out:
+            fail("evals-gate.sh failure output does not name the suite: %r" % out[-300:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+    rc, out = run_gate(ROOT)
+    if rc != 0:
+        tail = "\n".join(out.strip().splitlines()[-3:])
+        fail("evals check.sh gate failed: %s" % (tail or ("exit %d" % rc)))
+
+
 def check_medialib_real():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import test_medialib_real
@@ -968,6 +1060,7 @@ def check_evals_workflow():
 
 
 def main():
+    check_evals_ci_gate()
     check_shared_copies()
     check_doctor()
     check_shared_cache()

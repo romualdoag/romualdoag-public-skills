@@ -16,6 +16,26 @@ Fast path on PRs, full scope on `main` (#168).
 suite jobs wait for it. `ci-gate` aggregates all jobs into one stable check name
 for branch protection; it tolerates legitimately skipped jobs (lean PRs).
 
+## Evals structural gate (#312)
+
+Every PR and push runs `evals-check` on `ubuntu-latest`, `macos-latest` and
+`windows-latest`: `tests/ci/evals-gate.sh` executes all
+`plugins/*/evals/check.sh` (frontmatter, en+pt-BR pairing, grader shapes,
+privacy grep) and exits non-zero if any suite fails, if a suite has an
+`evals/` directory without `check.sh`, or if no suite is found. A failure is a
+red PR and is aggregated by `ci-gate`. The model runs in `evals.yml` stay
+manual (`workflow_dispatch`) and are not a PR gate.
+
+Windows: `check.sh` is bash (macOS bash 3.2 compatible), so on `windows-latest`
+it runs under **Git Bash** (the runner's `bash`). The `windows-native` job is
+pwsh-only by design and has no native PowerShell port of `check.sh`; it does
+not run this gate. That is the documented Windows-native gap — it is covered
+by `evals-check` on Windows via Git Bash, never skipped silently.
+
+`tests/check_repo.py check_evals_ci_gate` guards the wiring (matrix + runner
+path), proves the runner fails on a broken synthetic suite and runs the real
+six suites; locally run `bash tests/ci/evals-gate.sh`.
+
 Adding/removing the `ci-full` label re-runs the workflow (`labeled` trigger)
 and recomputes the scope.
 
