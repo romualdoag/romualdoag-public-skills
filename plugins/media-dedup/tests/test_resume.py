@@ -54,6 +54,16 @@ def _strip_spawn_noise(text):
     return "".join(out)
 
 
+def _spawn_noise_filter():
+    """The traceback noise filter, or identity when it is missing.
+
+    Failing back to identity makes the assertions below fail on the behaviour
+    (the spawn_main traceback survives), not with a NameError (#331).
+    """
+    fn = globals().get("_strip_spawn_noise")
+    return fn if callable(fn) else (lambda text: text)
+
+
 def run(cmd, **kw):
     return subprocess.run(cmd, capture_output=True, text=True, **kw)
 
@@ -271,7 +281,7 @@ class KillResume(ScanCase):
         _, stderr = self.stdio("intr")
         self.assertEqual(rc, 130,
                          "Ctrl+C must exit 130, not traceback/crash:\n" + (stderr or "")[-2000:])
-        self.assertNotIn("Traceback", _strip_spawn_noise(stderr))
+        self.assertNotIn("Traceback", _spawn_noise_filter()(stderr))
         self.assertIn("resume", stderr.lower())
         # every journal line parses (clean shutdown, no torn file left behind
         # beyond a kill-mid-write tail, which resume must ignore anyway)
@@ -294,16 +304,19 @@ class KillResume(ScanCase):
                  '  File "C:\\hostedtoolcache\\Py\\Lib\\multiprocessing\\reduction.py", line 79, in duplicate\n'
                  "    return _winapi.DuplicateHandle(\n"
                  "PermissionError: [WinError 5] Access is denied\n")
-        self.assertNotIn("Traceback", _strip_spawn_noise(noise))
+        strip = _spawn_noise_filter()
+        self.assertNotIn("Traceback", strip(noise),
+                         "the Windows spawn_main WinError 5 noise must be filtered "
+                         "out (it used to trip the SIGINT no-traceback assertion)")
         self.assertIn("resume", noise)  # the hint survives the filter
         real_crash = noise.replace("spawn.py", "scan.py").replace("DuplicateHandle", "boom")
-        self.assertIn("Traceback", _strip_spawn_noise(real_crash))
+        self.assertIn("Traceback", strip(real_crash))
         # a spawn.py traceback WITHOUT the WinError 5 DuplicateHandle error
         # is a real failure and must stay visible
         other_spawn = ("Traceback (most recent call last):\n"
                        '  File "C:\\Lib\\multiprocessing\\spawn.py", line 50, in spawn_main\n'
                        "ValueError: bad state\n")
-        self.assertIn("Traceback", _strip_spawn_noise(other_spawn))
+        self.assertIn("Traceback", strip(other_spawn))
 
     def test_changed_option_restarts_journal(self):
         out = os.path.join(self.tmp, "optchange")

@@ -195,12 +195,59 @@ def t_urls_match_manifest(fail):
              "(must come from tools.json)")
 
 
+def _curl_gate_static(label, src, fail):
+    """Static half of the curl >= 7.71 gate (#331): the old regex checks let
+    an inverted default pass. Require the cached default to be $false, the
+    only $true inside the >= 7.71 branch, and --retry-all-errors only on the
+    gated branch (the fallback must stay flag-free)."""
+    m = re.search(r"function Test-CurlRetryAllErrors\s*\{.*?\n\}", src, re.S)
+    if not m:
+        fail("%s: Test-CurlRetryAllErrors function missing" % label)
+        return
+    body = re.sub(r"(?m)^\s*#.*$", "", m.group(0))
+    assigns = re.findall(r"\$script:CurlRetryAll\s*=\s*\$(true|false)", body)
+    if assigns != ["false", "true"]:
+        fail("%s Test-CurlRetryAllErrors must default $script:CurlRetryAll to "
+             "$false and set $true only inside the version gate, got %r "
+             "(an inverted default passed the old regex checks)" % (label, assigns))
+    else:
+        probe = re.search(r"curl\s+--version", body, re.I)
+        a_false = re.search(r"\$script:CurlRetryAll\s*=\s*\$false", body)
+        a_true = re.search(r"\$script:CurlRetryAll\s*=\s*\$true", body)
+        gate = re.search(r"if\s*\([^\n]*(?:-ge\s*71|-gt\s*7)[^\n]*\)\s*\{[^{}]*"
+                         r"\$script:CurlRetryAll\s*=\s*\$true", body, re.S)
+        if not (probe and a_false and a_true
+                and a_false.start() < probe.start() < a_true.start() and gate):
+            fail("%s Test-CurlRetryAllErrors: $false must precede the "
+                 "`curl --version` probe and $true must sit under the >= 7.71 "
+                 "comparison" % label)
+    im = re.search(r"function Invoke-CurlDownload\s*\{(.*?)\n\}", src, re.S)
+    if not im:
+        fail("%s: Invoke-CurlDownload function missing" % label)
+        return
+    ibody = re.sub(r"(?m)^\s*#.*$", "", im.group(1))
+    br = re.search(r"if\s*\(\s*Test-CurlRetryAllErrors\s*\)\s*\{(.*?)\}\s*"
+                   r"else\s*\{(.*?)\}", ibody, re.S)
+    if not br:
+        fail("%s Invoke-CurlDownload must branch on Test-CurlRetryAllErrors "
+             "(gated flag + plain --retry fallback)" % label)
+    else:
+        if "--retry-all-errors" not in br.group(1):
+            fail("%s Invoke-CurlDownload gated branch lacks --retry-all-errors"
+                 % label)
+        if "--retry-all-errors" in br.group(2):
+            fail("%s Invoke-CurlDownload fallback branch passes "
+                 "--retry-all-errors (old inbox curl fails every download)"
+                 % label)
+
+
 def t_curl_compat(fail):
     """--retry-all-errors needs curl >= 7.71.0 but the scripts promise
     Windows 10 1803+ with its inbox curl.exe, which can be older: an
     unconditional --retry-all-errors fails EVERY download there (issue
     #297). So the flag must be version-gated (probe `curl --version`),
-    with a plain --retry fallback."""
+    with a plain --retry fallback. #331: regex presence alone was not
+    enough - the static gate shape + the real pwsh execution below pin it."""
     for path in (PS1_ORGANIZE, PS1_CONVERT):
         try:
             src = _load(path)
@@ -229,6 +276,111 @@ def t_curl_compat(fail):
                 fail("%s Invoke-CurlDownload passes --retry-all-errors on "
                      "every path (old curl needs a fallback without it)"
                      % label)
+        _curl_gate_static(label, src, fail)
+
+
+def _fake_curl_stub(dirpath, name, version, log_path):
+    """A stub `curl` that prints its version line and logs its arguments."""
+    if os.name == "nt":
+        p = os.path.join(dirpath, name + ".cmd")
+        with open(p, "w", encoding="utf-8", newline="") as fh:
+            fh.write("@echo off\r\n")
+            fh.write('if "%%~1"=="--version" echo curl %s\r\n' % version)
+            fh.write('echo %%*>>"%s"\r\n' % log_path)
+    else:
+        p = os.path.join(dirpath, name)
+        with open(p, "w", encoding="utf-8") as fh:
+            fh.write("#!/bin/sh\n")
+            fh.write('if [ "$1" = "--version" ]; then echo "curl %s"; fi\n' % version)
+            fh.write('printf "%%s\\n" "$*" >> "%s"\n' % log_path)
+        os.chmod(p, 0o755)
+    return p
+
+
+def t_curl_retry_gate_real(fail):
+    """Run the REAL Test-CurlRetryAllErrors + Invoke-CurlDownload under pwsh
+    with stub curl binaries (7.68.0 vs 8.5.0): the old inbox curl must get
+    the plain --retry path (no --retry-all-errors), curl >= 7.71 the gated
+    one. Fails on an inverted default/gate that regex-only checks missed
+    (#331). Skips with a reason where pwsh is unavailable (macOS/Linux);
+    Windows CI covers the real PowerShell behavior."""
+    pwsh = shutil.which("pwsh") or shutil.which("powershell")
+    if not pwsh:
+        print("SKIP: t_curl_retry_gate_real (no pwsh on PATH; the static gate "
+              "shape check covers the inverted default here, real PS runs on "
+              "Windows CI)")
+        return
+    for path in (PS1_ORGANIZE, PS1_CONVERT):
+        label = _label(path)
+        try:
+            src = _load(path)
+        except OSError as exc:
+            fail("cannot read %s: %s" % (path, exc))
+            continue
+        funcs = []
+        missing = False
+        for fn in ("Test-CurlRetryAllErrors", "Invoke-CurlDownload"):
+            fm = re.search(r"function %s\s*\{.*?\n\}" % re.escape(fn), src, re.S)
+            if not fm:
+                fail("%s win-setup.ps1: cannot extract %s for the pwsh test"
+                     % (label, fn))
+                missing = True
+            else:
+                funcs.append(fm.group(0))
+        if missing:
+            continue
+        tmp = tempfile.mkdtemp(prefix="winsetup-curlgate-")
+        if os.name != "nt" and "\\" in tmp:
+            print("SKIP: t_curl_retry_gate_real[%s] (backslash TMPDIR on "
+                  "non-Windows pwsh)" % label)
+            shutil.rmtree(tmp, ignore_errors=True)
+            continue
+        try:
+            old_log = os.path.join(tmp, "old.log")
+            new_log = os.path.join(tmp, "new.log")
+            old_stub = _fake_curl_stub(tmp, "curl-old", "7.68.0-stub", old_log)
+            new_stub = _fake_curl_stub(tmp, "curl-new", "8.5.0-stub", new_log)
+            dest = os.path.join(tmp, "dl.bin")
+            script = "\n".join([
+                '$ErrorActionPreference = "Stop"',
+                "function Say([string]$m) { }",
+                funcs[0],
+                funcs[1],
+                "$script:CurlRetryAll = $null",
+                "$script:Curl = " + _pq(old_stub),
+                "if (Test-CurlRetryAllErrors) "
+                "{ throw 'old curl 7.68.0 got the retry-all-errors gate = true' }",
+                "$code = Invoke-CurlDownload -Url 'https://example.invalid/x.zip' "
+                "-DestFile " + _pq(dest),
+                "if ($code -ne 0) { throw ('stub curl failed: ' + $code) }",
+                "$log1 = Get-Content -Raw " + _pq(old_log),
+                "if ($log1 -match '--retry-all-errors') "
+                "{ throw ('old curl call carried --retry-all-errors: ' + $log1) }",
+                "if ($log1 -notmatch '--retry 5') "
+                "{ throw ('old curl call lost plain --retry: ' + $log1) }",
+                "$script:CurlRetryAll = $null",
+                "$script:Curl = " + _pq(new_stub),
+                "if (-not (Test-CurlRetryAllErrors)) "
+                "{ throw 'curl 8.5.0 got the retry-all-errors gate = false' }",
+                "$code = Invoke-CurlDownload -Url 'https://example.invalid/x.zip' "
+                "-DestFile " + _pq(dest),
+                "if ($code -ne 0) { throw ('stub curl failed (new): ' + $code) }",
+                "$log2 = Get-Content -Raw " + _pq(new_log),
+                "if ($log2 -notmatch '--retry-all-errors') "
+                "{ throw ('curl 8.5.0 call lacks --retry-all-errors: ' + $log2) }",
+                "Write-Output 'pwsh-curlgate-ok'",
+            ]) + "\n"
+            proc = subprocess.run(
+                [pwsh, "-NoProfile", "-NonInteractive", "-Command", script],
+                capture_output=True, text=True, timeout=180,
+                env=_bash_env(tmp))
+            if proc.returncode != 0 or "pwsh-curlgate-ok" not in proc.stdout:
+                fail("real curl retry gate misbehaves under pwsh [%s]: rc=%d "
+                     "out=%s err=%s" % (label, proc.returncode,
+                                        proc.stdout[-500:],
+                                        proc.stderr[-500:]))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 def t_ps1_enforcement(fail):
@@ -327,6 +479,103 @@ def _policy_ok(path, sha256, size):
         for block in iter(lambda: fh.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest() == sha256
+
+
+def t_exif_mirror_fallback(fail):
+    """#331: windows.sh promised 'BR mirror first + default fallback, like
+    win-setup.ps1' but only read urls[0]. Static: no single-URL lookup and the
+    exiftool block goes through download_mirrors. Behavior: the REAL bash
+    helpers run against a temp manifest with a failing first URL and a good
+    second one (stub curl), proving the fallback tries the next mirror and
+    that all-mirrors-failing returns non-zero."""
+    try:
+        src = _load(WINDOWS_SH)
+    except OSError as exc:
+        fail("cannot read windows.sh: %s" % exc)
+        return
+    if '["urls"][0]' in src or "['urls'][0]" in src:
+        fail("windows.sh still downloads only urls[0] (the promised mirror "
+             "fallback does not exist)")
+    if "download_mirrors" not in src or "tool_urls" not in src:
+        fail("windows.sh lacks tool_urls/download_mirrors (manifest mirror "
+             "fallback for exiftool/ffmpeg)")
+    bash = _bash_exe()
+    if bash is None:
+        print("SKIP: t_exif_mirror_fallback behavior (no bash on this host)")
+        return
+    block = _bash_block()
+    if block is None:
+        fail("windows.sh integrity-helper block markers missing")
+        return
+    tmp = tempfile.mkdtemp(prefix="winsetup-mirror-")
+    try:
+        man = os.path.join(tmp, "tools.json")
+        with open(man, "w", encoding="utf-8") as fh:
+            json.dump({"tools": [{
+                "name": "t", "file": "exiftool.zip", "version": "test",
+                "urls": ["https://mirror.invalid/first.zip",
+                         "https://mirror.invalid/second.zip"],
+                "sha256": "0" * 64, "size": 7}]}, fh)
+        good = os.path.join(tmp, "good.bin")
+        with open(good, "wb") as fh:
+            fh.write(b"payload")
+        dest = os.path.join(tmp, "out.zip")
+        log = os.path.join(tmp, "curl.log")
+
+        def run_case(fail_all, out_path):
+            curl_fn = (
+                'curl() { _o=""; _u=""; while [ $# -gt 0 ]; do case "$1" in '
+                '-o) _o="$2"; shift 2;; *) _u="$1"; shift;; esac; done; '
+                'echo "$_u" >>"$CURL_LOG"; %s cp "$GOOD" "$_o"; return 0; }'
+                % ("return 22;" if fail_all
+                   else 'case "$_u" in *first.zip) return 22;; esac;'))
+            script = "\n".join([
+                "set -u",
+                'TOOLS_JSON="%s"' % _sh(man),
+                "say() { :; }",
+                block,
+                'GOOD="%s"; CURL_LOG="%s"' % (_sh(good), _sh(log)),
+                curl_fn,
+                'URLS="$(tool_urls exiftool.zip | tr "\\n" ",")"',
+                'echo "URLS:$URLS"',
+                'if download_mirrors "%s" exiftool.zip 5; then echo MIRROR-OK; '
+                'else echo MIRROR-FAIL; fi' % _sh(out_path),
+            ]) + "\n"
+            return subprocess.run([bash, "-c", script], capture_output=True,
+                                  text=True, timeout=120, env=_bash_env(tmp))
+
+        proc = run_case(False, dest)
+        out = proc.stdout or ""
+        if "MIRROR-OK" not in out:
+            fail("real download_mirrors did not fall back to the second "
+                 "mirror: rc=%d out=%r err=%r"
+                 % (proc.returncode, out[-400:], (proc.stderr or "")[-400:]))
+        want_urls = ("URLS:https://mirror.invalid/first.zip,"
+                     "https://mirror.invalid/second.zip,")
+        if want_urls not in out:
+            fail("tool_urls must list every manifest URL in order: out=%r"
+                 % out[-300:])
+        try:
+            with open(log, encoding="utf-8") as fh:
+                logged = fh.read()
+        except OSError:
+            logged = ""
+        if "first.zip" not in logged or "second.zip" not in logged:
+            fail("mirror fallback must try the first URL, then the second: "
+                 "log=%r" % logged)
+        try:
+            with open(dest, "rb") as fh:
+                blob = fh.read()
+        except OSError:
+            blob = b""
+        if blob != b"payload":
+            fail("mirror fallback wrote the wrong payload: %r" % blob[:50])
+        proc = run_case(True, os.path.join(tmp, "out2.zip"))
+        if "MIRROR-FAIL" not in (proc.stdout or ""):
+            fail("all mirrors failing must return non-zero: out=%r"
+                 % (proc.stdout or "")[-300:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def t_policy_fixtures(fail):
@@ -704,8 +953,10 @@ def run_all():
     t_manifests_in_sync(fail)
     t_urls_match_manifest(fail)
     t_curl_compat(fail)
+    t_curl_retry_gate_real(fail)
     t_ps1_enforcement(fail)
     t_sh_enforcement(fail)
+    t_exif_mirror_fallback(fail)
     t_policy_fixtures(fail)
     t_verify_fn_real(fail)
     t_pwsh_real(fail)

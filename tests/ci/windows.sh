@@ -68,6 +68,28 @@ verify_pin() { # <path> <leaf> : 0 when size AND SHA-256 match the pin, else 1
   [ "$(wc -c <"$_vp_path" | tr -d ' ')" = "$_vp_size" ] || return 1
   [ "$(sha256_of "$_vp_path")" = "$_vp_sha" ] || return 1
 }
+tool_urls() { # <leaf> -> every manifest URL, one per line (mirror order preserved)
+  _tu_out="$(python3 -c 'import json,sys
+m=json.load(open(sys.argv[1]))
+for t in m["tools"]:
+    if t["file"]==sys.argv[2]:
+        print("\n".join(t["urls"]))
+        break
+else:
+    sys.exit("no urls for "+sys.argv[2])' "$TOOLS_JSON" "$1")" || return 1
+  printf '%s\n' "$_tu_out" | tr -d '\r'
+}
+download_mirrors() { # <dest> <leaf> <max-time> : 0 when one mirror yields the file
+  _dm_dest="$1"; _dm_leaf="$2"; _dm_max="$3"
+  for _dm_url in $(tool_urls "$_dm_leaf"); do
+    say "downloading $_dm_leaf from $_dm_url"
+    if curl -sSL --retry 3 --max-time "$_dm_max" -o "$_dm_dest" "$_dm_url"; then
+      return 0
+    fi
+    say "mirror failed: $_dm_url (trying next)"
+  done
+  return 1
+}
 # --- integrity helpers (END) ---
 
 diag_pin() { # <path> <leaf> : one-line want-vs-got for the log (public hashes only)
@@ -120,12 +142,13 @@ else
 fi
 
 # --- 4. exiftool (BR mirror first + default fallback, like win-setup.ps1) ---
-# Single source of truth (issue #297): the URL comes from tools.json, never
+# Single source of truth (issue #297): every URL comes from tools.json, never
 # hardcoded here - the old hardcoded sourceforge.net/.../download redirector
-# was not a manifest pin at all.
-EXIF_URL="$(python3 -c 'import json,sys; m=json.load(open(sys.argv[1])); print([t for t in m["tools"] if t["file"]=="exiftool.zip"][0]["urls"][0])' "$TOOLS_JSON")" \
-  || { say "cannot read the exiftool URL from $TOOLS_JSON"; fail=1; }
-[ -n "${EXIF_URL:-}" ] || { say "empty exiftool URL from $TOOLS_JSON"; fail=1; }
+# was not a manifest pin at all. #331: the fallback is real: try every
+# manifest URL in order (BR mirror, then the default redirector) instead of
+# only urls[0].
+tool_urls exiftool.zip >/dev/null 2>&1 \
+  || { say "cannot read the exiftool URL(s) from $TOOLS_JSON"; fail=1; }
 if [ $fail -eq 0 ]; then
   if verify_pin "$WORK/exif.zip" "exiftool.zip"; then
     say "reusing cached verified exiftool 13.68..."
@@ -135,7 +158,7 @@ if [ $fail -eq 0 ]; then
       rm -f "$WORK/exif.zip"
     fi
     say "downloading exiftool 13.68..."
-    curl -sSL --retry 3 --max-time 300 -o "$WORK/exif.zip" "$EXIF_URL" \
+    download_mirrors "$WORK/exif.zip" "exiftool.zip" 300 \
       || { say "exiftool download failed"; fail=1; }
     if [ $fail -eq 0 ]; then
       verify_pin "$WORK/exif.zip" "exiftool.zip" \

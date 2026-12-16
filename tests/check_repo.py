@@ -30,11 +30,13 @@ Checks:
      paths) resolves to a file inside the skill folder (installed skills only
      copy skills/<name>/); a bare script owned by a sibling skill must name
      it on the same line (`scan.py` (sibling skill media-dedup))
-  13. closed-card API surface (#286): pinned public symbols of shipped cards
+  13. closed-card API surface (#286, #331): pinned public symbols of shipped cards
      (S-GPUMEM #223: InferenceGate, parse_gpu_mem_limit,
-     cuda_provider_options, build_session_providers, --gpu-concurrency,
-     --gpu-mem-limit, gpumem_tests) still import/run (fail-before: pre-restore
-     code fails every pin)
+     cuda_provider_options, build_session_providers, _guarded_run (exercised
+     under a CUDA error -> CPU retry), --gpu-concurrency,
+     --gpu-mem-limit, gpumem_tests) still import/run, and gpumem_tests is
+     CALLED from run() (not just defined); fail-before: pre-restore code
+     fails every pin, removing the call fails the AST suite pin
   14. copyable commands (#246, #298): SKILL.md and references/*.md run from the
      skill folder (`python3 -I scripts/`, never bare `python3 scripts/`,
      never `skills/<skill>/scripts/`, `py -I` only with `\\` separators);
@@ -543,8 +545,15 @@ def check_closed_card_api_surface():
     reverted S-GPUMEM #223/#224: InferenceGate, build_session_providers,
     parse_gpu_mem_limit, cuda_provider_options, _guarded_run,
     --gpu-concurrency, --gpu-mem-limit, gpumem_tests). Fails on the
-    pre-restore code by behaviour (imports fail / flags exit 2), not by
-    grepping for names."""
+    pre-restore code by behaviour (imports fail / flags exit 2 / the CPU
+    retry does not happen), not by grepping for names.
+
+    The suite pin is behavioural too (#331): it is not enough for
+    `def gpumem_tests` to exist - the function must be CALLED as a direct
+    statement of run()'s body and run() must be called from main().
+    Removing the call at run_tests.py:2574 would otherwise drop all 25 GPU
+    checks while this guard stayed green.
+    """
     repo = ROOT
     sens = os.path.join(PLUGINS, "media-sensitive", "skills",
                         "media-sensitive", "scripts")
@@ -554,6 +563,7 @@ def check_closed_card_api_surface():
         "classify:parse_gpu_mem_limit": os.path.join(sens, "classify.py"),
         "classify:cuda_provider_options": os.path.join(sens, "classify.py"),
         "classify:build_session_providers": os.path.join(sens, "classify.py"),
+        "classify:RealBackend._guarded_run": os.path.join(sens, "classify.py"),
         # card 223: scan.py CLI flags (argparse exits 2 when missing)
         "scan:--gpu-concurrency": os.path.join(sens, "scan.py"),
         "scan:--gpu-mem-limit": os.path.join(sens, "scan.py"),
@@ -581,6 +591,51 @@ def check_closed_card_api_surface():
             pass
         except Exception as exc:
             fail("closed-card API classify:parse_gpu_mem_limit raised %r, not ValueError" % exc)
+        # #286/#331: _guarded_run is the CUDA-error tolerance pin. Pin it by
+        # behaviour: a GPU session.run raising must retry on the CPU session,
+        # latch the backend to CPU and warn, not propagate the CUDA error.
+        guarded = getattr(getattr(cl, "RealBackend", None), "_guarded_run", None)
+        if not callable(guarded):
+            fail("closed-card API classify:RealBackend._guarded_run missing "
+                 "(card #223 reverted?)")
+        else:
+            import contextlib
+            import io
+            import threading
+
+            class _Input(object):
+                name = "in"
+
+            class _BoomSess(object):
+                def get_inputs(self):
+                    return [_Input()]
+
+                def run(self, names, feed):
+                    raise RuntimeError("CUDA failure 700: an illegal memory access")
+
+            class _CpuSess(object):
+                def run(self, names, feed):
+                    return [[0.25]]
+
+            backend = cl.RealBackend.__new__(cl.RealBackend)
+            backend.gpu_used = "cuda"
+            backend._cpu_latched = False
+            backend._latch_lock = threading.Lock()
+            backend._gate = cl.InferenceGate(1)
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stderr(err):
+                    out = backend._guarded_run(_BoomSess(), _CpuSess(),
+                                               {"in": [0.0]}, "detector")
+            except Exception as exc:
+                fail("closed-card API classify:RealBackend._guarded_run raised %r "
+                     "instead of retrying on CPU (CUDA-error tolerance lost)" % exc)
+            else:
+                if out != [0.25] or not backend._cpu_latched \
+                        or "CPU" not in err.getvalue():
+                    fail("closed-card API classify:RealBackend._guarded_run did not "
+                         "retry on CPU + latch + warn (out=%r latched=%r stderr=%r)"
+                         % (out, backend._cpu_latched, err.getvalue()[:200]))
     import subprocess
     for flag in ("--gpu-concurrency", "--gpu-mem-limit"):
         r = subprocess.run([sys.executable, "-I", os.path.join(sens, "scan.py"),
@@ -594,8 +649,37 @@ def check_closed_card_api_surface():
     except OSError as exc:
         fail("cannot read run_tests.py: %s" % exc)
         suite = ""
-    if "def gpumem_tests" not in suite:
-        fail("closed-card API suite:gpumem_tests missing from run_tests.py (card #223 reverted?)")
+    tree = None
+    if suite:
+        try:
+            tree = ast.parse(suite)
+        except SyntaxError as exc:
+            fail("cannot parse media-sensitive tests/run_tests.py: %s" % exc)
+    if tree is not None:
+        funcs = {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+        if "gpumem_tests" not in funcs:
+            fail("closed-card API suite:gpumem_tests missing from run_tests.py (card #223 reverted?)")
+        else:
+            # the call must be a direct top-of-body statement of run(), not a
+            # dead branch or a nested helper: removing it must break this guard
+            run_fn = funcs.get("run")
+            called = False
+            if run_fn is not None:
+                for stmt in run_fn.body:
+                    if isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call) \
+                            and isinstance(stmt.value.func, ast.Name) \
+                            and stmt.value.func.id == "gpumem_tests":
+                        called = True
+            if not called:
+                fail("closed-card API suite:gpumem_tests is defined but never called "
+                     "from run() in run_tests.py (the 25 GPU checks silently stop "
+                     "running; card #223/#286 reverted?)")
+            main_fn = funcs.get("main")
+            if main_fn is None or not any(
+                    isinstance(n, ast.Call) and isinstance(n.func, ast.Name)
+                    and n.func.id == "run" for n in ast.walk(main_fn)):
+                fail("closed-card API suite:gpumem_tests is unreachable: main() in "
+                     "run_tests.py does not call run() (card #223/#286 reverted?)")
 
 
 def check_evals_ci_gate():
