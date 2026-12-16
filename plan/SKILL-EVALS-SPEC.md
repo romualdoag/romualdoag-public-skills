@@ -201,12 +201,16 @@ Each card's DoD adds: cases fail without the suite (section 7), both
 language variants pass, DEVLOG row, PR with `Closes #<N>`, no merge by the
 author, `gh pr checks --watch` green on the 7 CI jobs.
 
-## 9. Open user decisions (ask in pt-BR; nothing below is decided yet)
+## 9. User decisions (E-U1 decided; E-U2/E-U3 still open)
 
-- **E-U1 Orçamento por rodada:** "Cada rodada completa das evals custa
-  alguns dólares de modelo (teto por plugin, seção 6). Aprovado rodar
-  manualmente quando uma skill mudar, ou prefere aprovar cada rodada?"
-- **E-U2 Windows nativo:** "As evals rodam em Windows nativo também
+- **E-U1 Orçamento por rodada — DECIDED (owner, 2026-12-16):** runs are on
+  demand (when a skill changes), executed locally through the `claude` CLI
+  login; there is no `ANTHROPIC_API_KEY`. Per-invocation ceiling stays
+  US$ 2 (`--max-cost-usd`, section 6). First real round: 12 invocations,
+  US$ 2.30 total — `plan/research/EVALS-FIRST-RUN-332.md`.
+- **E-U2 Windows nativo — OPEN:** "As evals rodam em Windows nativo também
   (mais lento, ffmpeg via winget). Mantém os três SOs ou só Linux+macOS?"
-- **E-U3 Publicar relatórios:** "O relatório HTML das evals fica só como
-  artefato do GitHub, ou pode publicar no claude.ai?"
+  Current default: the workflow keeps the 3-OS matrix; local runs are Linux.
+- **E-U3 Publicar relatórios — OPEN:** "O relatório HTML das evals fica só
+  como artefato do GitHub, ou pode publicar no claude.ai?" Current default:
+  local only (`--no-publish`).
