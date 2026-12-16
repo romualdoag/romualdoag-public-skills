@@ -1189,21 +1189,29 @@ def _link_new(tmp, final):
 def commit(ctx, item, base, src, target, tmp, backup, times, side=(), side_done=()):
     """Commit the verified temp file. WAL (#225): the `committing` intention
     is journaled (flush + fsync) BEFORE the first placement. The parent
-    pre-writes it for every runnable item, so commit() skips re-emitting when
-    the item id is already covered; direct unit-test callers without a cover
-    set still journal straight to the file."""
+    pre-writes a coarse intention for every runnable item; here, right before
+    the first placement, the record is emitted again (fsync) with the verified
+    hashes of what is about to be placed (WAL3 #328): `target_sha256` and the
+    `subtitle_sidecars` hashes. That prepared line is what lets undo verify an
+    interrupted commit's outputs - beside included - instead of deleting them
+    blindly when an orphan worker finishes the commit after the parent died.
+    Direct unit-test callers without a cover set still get the same single
+    record."""
     plan_dir = ctx["plan_dir"]
     replace = base["mode"] == "replace"
     covered = ctx.get("wal_covered") or ()
-    if item["id"] not in covered:
-        emit = ctx.get("emit") or (lambda rec: io_.append_journal(plan_dir, rec))
-        root = ctx["plan"]["roots"][item["root"]]
-        base = dict(base, status="committing", src_sha256=item.get("sha256"),
+    root = ctx["plan"]["roots"][item["root"]]
+    tgt_sha = io_.sha256_file(tmp)  # verified temp: same bytes as the placed target
+    prepared = dict(base, status="committing", src_sha256=item.get("sha256"),
+                    target_sha256=tgt_sha,
                     subtitle_sidecars=[[f, h] for f, h in side_done],
                     sidecar_paths=[os.path.join(root, g["name"])
                                    for g in item.get("subtitle_sidecars") or []],
                     sidecars_renamed=item.get("sidecars_renamed"))
-        emit(base)
+    emit = ctx.get("emit") or (lambda rec: io_.append_journal(plan_dir, rec))
+    emit(prepared)
+    if item["id"] not in covered:
+        base = prepared
     moved = False
     placed = []
     try:
@@ -1243,7 +1251,7 @@ def commit(ctx, item, base, src, target, tmp, backup, times, side=(), side_done=
                 os.rename(o, n)
                 sidecars.append([old, new])
     return dict(base, status="done", src_sha256=item["sha256"], backup_sha256=item["sha256"] if backup else None,
-                target_sha256=io_.sha256_file(target), times=tstat, sidecars=sidecars,
+                target_sha256=tgt_sha, times=tstat, sidecars=sidecars,
                 subtitle_sidecars=[[f, h] for f, h in side_done], out_size=os.path.getsize(target))
 
 
