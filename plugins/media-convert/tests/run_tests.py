@@ -3698,6 +3698,8 @@ def cwal_tests():
         _ap_src = open(_ap_path, encoding="utf-8").read()
         check("fut.running()" in _ap_src,
               "C-WAL2 kill waits for the future to run (spawn-safe)")
+        check("kill_ready" in _ap_src,
+              "C-WAL2 kill waits for the watched tmp on disk (#322)")
         if "fut.running()" in _ap_src:
             import importlib.util as _ilu
             _spec = _ilu.spec_from_file_location("cwal_apply_pin", _ap_path)
@@ -3735,6 +3737,18 @@ def cwal_tests():
                     pass
                 check(_exits == [1],
                       "C-WAL2 kill fires once running (not on the first poll)")
+                _exits.clear()
+                _ready_seq = iter([False, False, True])
+
+                def _ready():
+                    return next(_ready_seq, True)
+
+                try:
+                    _ap._pool_result(_FakeFut([True, True, True]), kill_mid="ab12", kill_ready=_ready)
+                except AssertionError:
+                    pass
+                check(_exits == [1],
+                      "C-WAL2 kill waits until the watched tmp exists (#322)")
             finally:
                 _os2._exit = _real_exit
         # Fail-before: the old code has no KILL_MID seam, so the run completes
