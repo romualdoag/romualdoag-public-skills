@@ -88,6 +88,35 @@ def _sweep_encode_tmps(rec):
             pass
 
 
+def _output_hashes(rec):
+    """Expected SHA-256 per output path, from the journal record (WAL3 #328)."""
+    hashes = {}
+    for p, h in rec.get("subtitle_sidecars") or []:
+        if p and h:
+            hashes[p] = h
+    if rec.get("target") and rec.get("target_sha256"):
+        hashes[rec["target"]] = rec["target_sha256"]
+    return hashes
+
+
+def _check_outputs(rec, paths, label="output"):
+    """Verify every present output against its journaled SHA-256.
+
+    An output with no journaled hash or a changed hash is never removed: the
+    user may have edited it (WAL3 #328). Returns (ok, message).
+    """
+    hashes = _output_hashes(rec)
+    for p in paths:
+        if not p or not os.path.lexists(p):
+            continue
+        expected = hashes.get(p)
+        if not expected:
+            return False, "%s cannot be verified (no SHA-256 in the journal), kept: %s" % (label, p)
+        if not os.path.isfile(p) or io_.sha256_file(p) != expected:
+            return False, "%s changed since conversion, kept: %s" % (label, p)
+    return True, ""
+
+
 def _restore_intention(rec, dry):
     """Restore one interrupted commit (worker: no prints, no journal writes).
 
@@ -95,24 +124,37 @@ def _restore_intention(rec, dry):
     undo line; "noop" is silent; "refused" is reported). Verification rules:
     the backup must match the journaled src_sha256 before it becomes the
     original again; created outputs (target, planned sidecars) are removed
-    only when the original is intact or restored; user data is never
-    overwritten.
+    only when their SHA-256 still matches the journal (WAL3 #328) and the
+    original is intact or restored; unverifiable or user-changed outputs are
+    kept and reported; user data is never overwritten.
     """
     src, target, backup = rec["src"], rec["target"], rec.get("backup")
     mode = rec.get("mode", "replace")
     src_sha = rec.get("src_sha256")
+    side_paths = [p for p in (rec.get("sidecar_paths") or []) if p]
     if mode != "replace":
         if not os.path.lexists(src):
             return "refused", "original is gone, kept: %s" % (target or src)
-        outs = ([target] if target else []) + list(rec.get("sidecar_paths") or [])
-        present = [p for p in outs if p and os.path.lexists(p)]
+        outs = ([target] if target else []) + side_paths
+        outs = list(dict.fromkeys(outs))
+        present = [p for p in outs if os.path.lexists(p)]
+        ok, why = _check_outputs(rec, present)
+        if not ok:
+            return "refused", why
         if not present:
-            return "noop", ""
+            # WAL3 (#328): beside counterpart of the WAL2 orphan fix - a kill
+            # during the encode leaves only our .mcv-<id>.tmp file, no output
+            # yet. Sweep it and resolve the intention as undone; the old noop
+            # stayed silent forever and never journaled the resolution.
+            if dry:
+                return "dry", "would drop the orphan intention of %s" % rec["id"]
+            _sweep_encode_tmps(rec)
+            return "undone", "interrupted before commit of %s (original untouched, nothing to remove)" % rec["id"]
         if dry:
             return "dry", "would remove %s (original untouched)" % ", ".join(present)
         for p in present:
             os.remove(p)
-        return "undone", "removed %s (original untouched)" % target
+        return "undone", "removed %s (original untouched)" % (target or present[0])
     # replace mode: the backup is the only trustworthy copy of the original.
     if backup and os.path.isfile(backup):
         if not src_sha or io_.sha256_file(backup) != src_sha:
@@ -130,25 +172,33 @@ def _restore_intention(rec, dry):
         # second undo pass after the pre-commit sweep no longer reports a
         # false "backup is missing" refusal with exit 1. Also sweep our own
         # interrupted-encode temps (.<stem>.mcv-<id>.tmp.mp4/.mks), which are
-        # proof of an interrupted run of THIS id, never user data.
-        for sp_ in rec.get("sidecar_paths") or []:
-            if os.path.lexists(sp_):
-                if dry:
-                    return "dry", "would remove %s" % sp_
-                os.remove(sp_)
+        # proof of an interrupted run of THIS id, never user data. WAL3
+        # (#328): planned sidecars are removed only when their SHA-256 still
+        # matches the journal (never a user-changed file).
+        ok, why = _check_outputs(rec, side_paths, "subtitle sidecar")
+        if not ok:
+            return "refused", why
+        present_side = [p for p in side_paths if os.path.lexists(p)]
         if dry:
-            return "dry", "would drop the orphan intention of %s" % rec["id"]
+            return "dry", "would drop the orphan intention of %s%s" % (
+                rec["id"], "".join(" + " + p for p in present_side))
+        for sp_ in present_side:
+            os.remove(sp_)
         _sweep_encode_tmps(rec)
         return "undone", "interrupted before commit of %s (original intact, nothing to restore)" % rec["id"]
     if not bak_ok:
         return "refused", "backup is missing, cannot restore: %s" % src
     if src_ok:
-        # The original is intact: drop our redundant outputs.
+        # The original is intact: drop our redundant outputs (hash-verified).
+        outs = ([target] if tgt else []) + side_paths
+        ok, why = _check_outputs(rec, outs)
+        if not ok:
+            return "refused", why
         if dry:
             return "dry", "would drop redundant outputs of %s" % src
         if tgt:
             os.remove(target)
-        for sp_ in rec.get("sidecar_paths") or []:
+        for sp_ in side_paths:
             if os.path.lexists(sp_):
                 os.remove(sp_)
         for old, new in rec.get("sidecars") or rec.get("sidecars_renamed") or []:
@@ -162,6 +212,10 @@ def _restore_intention(rec, dry):
     if os.path.lexists(src):
         return "refused", "original changed since conversion, kept: %s" % src
     # The original is gone but the backup is verified: restore it.
+    outs = ([target] if tgt else []) + side_paths
+    ok, why = _check_outputs(rec, outs)
+    if not ok:
+        return "refused", why
     if dry:
         return "dry", "would restore %s from backup" % src
     aside = None
@@ -188,7 +242,7 @@ def _restore_intention(rec, dry):
         os.remove(aside)
     elif tgt:
         os.remove(target)
-    for sp_ in rec.get("sidecar_paths") or []:
+    for sp_ in side_paths:
         if os.path.lexists(sp_):
             os.remove(sp_)
     for old, new in rec.get("sidecars") or rec.get("sidecars_renamed") or []:

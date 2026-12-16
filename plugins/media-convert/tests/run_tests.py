@@ -421,8 +421,12 @@ def tree_state(base, skip=()):
     again (the orphan finishes and unlocks it). The fresh token means a
     locked file NEVER compares equal to another snapshot (#331): its content
     cannot be read, so treating it as unchanged would hide a content change
-    from the equality assertions. Any other PermissionError is a real problem
-    and still propagates, so an unreadable file can never pass as untouched.
+    from the equality assertions. A file that vanishes between the
+    directory listing and the open (the orphan commit removes its
+    .mcv-...tmp.mp4 / exiftool temp, WAL3 #328) is recorded as ("<gone>", 0):
+    the state reads as changed and the settle loop re-polls instead of
+    crashing. Any other PermissionError is a real problem and still
+    propagates, so an unreadable file can never pass as untouched.
     """
     import hashlib
     out = {}
@@ -434,6 +438,8 @@ def tree_state(base, skip=()):
             try:
                 with open(p, "rb") as fh:
                     out[rel] = (hashlib.sha256(fh.read()).hexdigest(), os.stat(p).st_mtime_ns)
+            except FileNotFoundError:
+                out[rel] = ("<gone>", 0)
             except PermissionError:
                 if not f.endswith("_exiftool_tmp"):
                     raise
@@ -2900,6 +2906,121 @@ def rollback_guard_tests():
               "WAL2 undo: second pass after the pre-commit sweep is a silent no-op, exit 0 "
               "(rc=%s out=%s)" % (r.returncode, r.stdout[-300:]))
 
+        # WAL3 (#328): beside pre-encode kill (intention journaled, src intact,
+        # only our .mcv-<id>.tmp file on disk): the old code returned a silent
+        # noop, never journaled the resolution and left the tmp behind.
+        lib_b = os.path.join(tmp, "lib_beside_orphan")
+        os.makedirs(lib_b)
+        src_b = os.path.join(lib_b, "bclip.mov")
+        with open(src_b, "wb") as fh:
+            fh.write(original)
+        tgt_b = os.path.join(lib_b, "bclip.mp4")
+        orph_b = os.path.join(lib_b, ".bclip.mcv-cb1.tmp.mp4")
+        with open(orph_b, "wb") as fh:
+            fh.write(b"partial-encode-beside")
+        rec_b = {"op": "convert", "id": "cb1", "src": src_b, "target": tgt_b,
+                 "rule": "E1", "class": "reencode", "mode": "beside",
+                 "tool_versions": {}, "backup": None, "backup_root": None,
+                 "status": "committing", "src_sha256": sha, "subtitle_sidecars": [],
+                 "sidecar_paths": []}
+        plan_b = os.path.join(tmp, "plan_beside_orphan")
+        os.makedirs(plan_b)
+        with open(os.path.join(plan_b, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec_b) + "\n")
+        r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), plan_b],
+                           capture_output=True, text=True)
+        check(r.returncode == 0 and "[cb1] undone" in r.stdout
+              and not os.path.lexists(orph_b) and os.path.isfile(src_b)
+              and any(x.get("op") == "undo" and x.get("id") == "cb1" for x in journal(plan_b)),
+              "WAL3 undo: beside orphan intention is undone with the tmp swept and journaled "
+              "(rc=%s out=%s)" % (r.returncode, r.stdout[-300:]))
+        r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), plan_b],
+                           capture_output=True, text=True)
+        check(r.returncode == 0 and "0 item(s) processed" in r.stdout,
+              "WAL3 undo: beside orphan second pass is a silent no-op "
+              "(rc=%s out=%s)" % (r.returncode, r.stdout[-200:]))
+
+        # WAL3 (#328): beside output removal is SHA-gated. A user-altered
+        # target, or one whose hash was never journaled, is refused and kept
+        # (old code deleted it blindly); a matching prepared target hash is
+        # removed cleanly.
+        good_sha = hashlib.sha256(b"converted-bytes").hexdigest()
+        for tag, on_disk, expected in (
+                ("ok", b"converted-bytes", True),
+                ("changed", b"user-edited-bytes", False),
+                ("nohash", b"unverifiable-bytes", None)):
+            lb = os.path.join(tmp, "lib_beside_" + tag)
+            os.makedirs(lb)
+            sb = os.path.join(lb, "clip.mov")
+            with open(sb, "wb") as fh:
+                fh.write(original)
+            tb = os.path.join(lb, "clip.mp4")
+            with open(tb, "wb") as fh:
+                fh.write(on_disk)
+            rb = {"op": "convert", "id": "cb_" + tag, "src": sb, "target": tb,
+                  "rule": "E1", "class": "reencode", "mode": "beside",
+                  "tool_versions": {}, "backup": None, "backup_root": None,
+                  "status": "committing", "src_sha256": sha, "subtitle_sidecars": [],
+                  "sidecar_paths": []}
+            if expected is not None:
+                rb["target_sha256"] = good_sha
+            pb = os.path.join(tmp, "plan_beside_" + tag)
+            os.makedirs(pb)
+            with open(os.path.join(pb, "journal.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(rb) + "\n")
+            r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), pb],
+                               capture_output=True, text=True)
+            if expected is True:
+                check(r.returncode == 0 and not os.path.lexists(tb) and os.path.isfile(sb),
+                      "WAL3 undo: beside output matching the journaled SHA-256 is removed "
+                      "(rc=%s out=%s)" % (r.returncode, r.stdout[-300:]))
+            else:
+                check(r.returncode == 1 and os.path.isfile(tb)
+                      and open(tb, "rb").read() == on_disk and os.path.isfile(sb),
+                      "WAL3 undo: beside output altered/unverifiable (%s) is refused and kept "
+                      "(rc=%s out=%s)" % (tag, r.returncode, r.stdout[-300:]))
+
+        # WAL3 (#328): replace-mode orphan intention: planned sidecars are only
+        # removed when the journaled sidecar hash matches (old code removed
+        # them blindly, deleting a user-altered sidecar).
+        for tag, on_disk_side, expected in (
+                ("ok", b"sidecar-bytes", True),
+                ("changed", b"user-edited-sidecar", False),
+                ("nohash", b"unverifiable-sidecar", None)):
+            ls = os.path.join(tmp, "lib_orphan_side_" + tag)
+            os.makedirs(ls)
+            ss = os.path.join(ls, "clip.mov")
+            with open(ss, "wb") as fh:
+                fh.write(original)
+            sp = os.path.join(ls, "clip.por.mks")
+            with open(sp, "wb") as fh:
+                fh.write(on_disk_side)
+            rs = {"op": "convert", "id": "cs_" + tag, "src": ss,
+                  "target": os.path.join(ls, "clip.mp4"),
+                  "rule": "M1", "class": "remux", "mode": "replace",
+                  "tool_versions": {},
+                  "backup": os.path.join(ls, "media-convert-backup", "clip.mov"),
+                  "backup_root": os.path.join(ls, "media-convert-backup"),
+                  "status": "committing", "src_sha256": sha,
+                  "subtitle_sidecars": [], "sidecar_paths": [sp]}
+            if expected is not None:
+                rs["subtitle_sidecars"] = [[sp, hashlib.sha256(b"sidecar-bytes").hexdigest()]]
+            ps = os.path.join(tmp, "plan_orphan_side_" + tag)
+            os.makedirs(ps)
+            with open(os.path.join(ps, "journal.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(rs) + "\n")
+            r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), ps],
+                               capture_output=True, text=True)
+            if expected is True:
+                check(r.returncode == 0 and not os.path.lexists(sp) and os.path.isfile(ss),
+                      "WAL3 undo: orphan sidecar matching the journaled SHA-256 is removed "
+                      "(rc=%s out=%s)" % (r.returncode, r.stdout[-300:]))
+            else:
+                check(r.returncode == 1 and os.path.isfile(sp)
+                      and open(sp, "rb").read() == on_disk_side and os.path.isfile(ss),
+                      "WAL3 undo: orphan sidecar altered/unverifiable (%s) is refused and kept "
+                      "(rc=%s out=%s)" % (tag, r.returncode, r.stdout[-300:]))
+
         # WAL2 (#291): partial copy fallback is swept, never left behind.
         # Fail-before: the old _link_new left the partial `final` on disk
         # (only copystat failures cleaned up); the new one removes it.
@@ -3599,6 +3720,21 @@ def cwal_tests():
             _bi.open = _real_open
         check(_ts.get(_locked, (None,))[0] == "<locked>",
               "C-WAL2 tree_state tolerates the orphan exiftool tmp lock")
+
+        def _make_gone_open(suffixes):
+            def _o(path, mode="r", *a, **k):
+                if str(path).endswith(suffixes):
+                    raise FileNotFoundError(2, "No such file or directory", str(path))
+                return _real_open(path, mode, *a, **k)
+            return _o
+
+        _bi.open = _make_gone_open((_locked,))
+        try:
+            _ts_gone = tree_state(_ts_dir)
+        finally:
+            _bi.open = _real_open
+        check(_ts_gone.get(_locked, (None,))[0] == "<gone>",
+              "C-WAL3 tree_state tolerates a transient file vanishing mid-walk")
         _raised = False
         _bi.open = _make_locked_open("a.bin")
         try:
@@ -3870,8 +4006,8 @@ def cwal_tests():
         # skipped with the reason named when disks are too slow for the
         # mid-encode window to hit.
         import time as _wtime
-        for jobs in (1, 4):
-            tag = "m%d" % jobs
+        for mode, jobs in (("replace", 1), ("replace", 4), ("beside", 1), ("beside", 4)):
+            tag = "%s%d" % (mode[0], jobs)
             ld = os.path.join(tmp, "lib-" + tag)
             # long low-fps encode: the mid-encode window is wide enough to
             # kill inside on any CI box (macOS/Windows included).
@@ -3884,9 +4020,12 @@ def cwal_tests():
             for f in os.listdir(ld):
                 old(os.path.join(ld, f))
             pd = os.path.join(tmp, "plan-" + tag)
-            plan_m = scan([ld], pd)
+            if mode == "beside":
+                plan_m = scan([ld], pd, "--output", "beside")
+            else:
+                plan_m = scan([ld], pd)
             ids = [i["id"] for i in plan_m["items"] if i["class"] in ("remux", "reencode")]
-            check(len(ids) == 2, "C-WAL2 mid-kill setup: 2 runnable items: %s" % (ids,))
+            check(len(ids) == 2, "C-WAL2 mid-kill setup (%s): 2 runnable items: %s" % (mode, ids))
             before = tree_state(ld, skip=("media-convert-backup",))
             prev_mid = os.environ.get(KILL_MID_ENV)
             os.environ[KILL_MID_ENV] = ids[0][:4] if ids else "zzznomatch"
@@ -3940,6 +4079,27 @@ def cwal_tests():
             recs = journal(pd)
             check(any(r.get("status") == "committing" for r in recs),
                   "C-WAL2 killed mid-encode (jobs=%d) leaves intentions without terminals" % jobs)
+            if mode == "beside":
+                # WAL3 (#328): the orphan worker finished the commit after the
+                # parent died; its output is hash-verified against the prepared
+                # intention. A user-altered output must be refused and kept
+                # (old code deleted it blindly); restoring the bytes lets undo
+                # remove it under the SHA rule.
+                it0 = [i for i in plan_m["items"] if i["id"] == ids[0]][0]
+                tpath = os.path.join(plan_m["roots"][it0["root"]], it0["target"])
+                check(os.path.isfile(tpath),
+                      "C-WAL3 beside orphan output landed after the kill (jobs=%d): %s" % (jobs, tpath))
+                with open(tpath, "rb") as fh:
+                    good_bytes = fh.read()
+                with open(tpath, "ab") as fh:
+                    fh.write(b"x")
+                rt_ = run_undo(pd, "--jobs", str(jobs))
+                check(rt_.returncode == 1 and "changed since conversion" in rt_.stdout
+                      and os.path.isfile(tpath) and open(tpath, "rb").read() == good_bytes + b"x",
+                      "C-WAL3 undo refuses a user-altered beside output after the mid-encode "
+                      "kill (jobs=%d): %s" % (jobs, rt_.stdout[-300:]))
+                with open(tpath, "wb") as fh:
+                    fh.write(good_bytes)
             ru = run_undo(pd, "--jobs", str(jobs))
             check(ru.returncode == 0 and tree_state(ld, skip=("media-convert-backup",)) == before,
                   "C-WAL2 undo restores 100%% after the mid-encode kill (jobs=%d): %s" %

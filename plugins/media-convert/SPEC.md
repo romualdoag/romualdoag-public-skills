@@ -528,9 +528,12 @@ any N; the in-process test seams apply only to `--jobs 1`):
    rejected`, and leave the source untouched. (Default policy `warn`: WARN applies the
    item and is reported — decision D4, see §5.2.)
 5. **Write-ahead (§225).** Before any placement, append one `committing` intention
-   line per runnable item (fsync), in plan order, for any `--jobs N`. A
-   kill/Ctrl+C mid-run leaves intentions without terminals: untouched ones are
-   retried under the old intention, touched ones are refused until `undo.py`
+   line per runnable item (fsync), in plan order, for any `--jobs N`; right before
+   commit, the record is refreshed (fsync) with the verified hashes of what is about
+   to be placed (`target_sha256`, `subtitle_sidecars`), so an interrupted commit's
+   outputs can be verified later even if an orphan worker finishes it after a kill
+   (§328). A kill/Ctrl+C mid-run leaves intentions without terminals: untouched ones
+   are retried under the old intention, touched ones are refused until `undo.py`
    restores them (see 6.3).
 6. **Commit.** The default output mode is decision D1 (`replace`, decided).
    - `replace` (decided default):
@@ -574,17 +577,19 @@ intentions (§225) are resolved first, newest first:
 - A pre-commit kill (source intact, no backup/target yet, only the `committing`
   intention journaled): reported as `undone` (orphan intention resolved, exit 0),
   and the record's own interrupted-encode temps (`.<stem>.mcv-<id>.tmp.mp4`/`.mks`)
-  are swept - never user files. A second undo pass is a silent no-op, never a
-  false `backup is missing` refusal.
+  are swept - never user files - in `replace` and `beside`. A second undo pass is a
+  silent no-op, never a false `backup is missing` refusal.
 - Nothing else untouched: no-op.
 - Touched: the verified backup restores the original (SHA-256 against the
   journaled `src_sha256`); created outputs are removed. Unverifiable states
-  are refused and reported, never touched.
+  are refused and reported, never touched. Planned sidecars are removed only when
+  their journaled hash matches.
 - The converted file is removed **only if** its SHA-256 still equals `target_sha256`.
   Otherwise the item is refused and reported: the user changed it, and nothing is lost.
 - The original is restored from the backup (SHA-256 verified, times restored).
 - Renamed sidecars are renamed back.
-- `beside` items: the new file is removed under the same SHA rule.
+- `beside` items: the new file is removed under the same SHA rule (`target_sha256`
+  from the prepared intention, or refused when unverifiable/changed).
 - Each undo appends `undone` to the journal, so running undo twice is a no-op.
 
 ---
