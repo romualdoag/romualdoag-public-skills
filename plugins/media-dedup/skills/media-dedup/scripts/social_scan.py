@@ -17,8 +17,9 @@ Layers (see scripts/social_stamp.py and references/social_stamps.json):
      the catalog note promises happens).
   3. nothing found -> the file is not listed at all.
 
-Outputs in PLAN_DIR: social_plan.json (per-file size/mtime_ns/SHA-256 manifest
-for the apply-time stale-plan check, scan options, tool versions),
+Outputs in PLAN_DIR: social_plan.json (per-file AND per-sidecar
+size/mtime_ns/SHA-256 manifest for the apply-time stale-plan check, scan
+options, tool versions),
 social_review.csv ([path,label,group,tier,action,reason,evidence]: the
 media-dedup review_ui profile reads it directly, labels are approve/reject),
 summary.txt (counts only, no file names).
@@ -217,6 +218,31 @@ def sidecars(path):
     return out
 
 
+def sidecar_manifest(path):
+    """(entries, refusal): recorded metadata for `path`'s sidecars.
+
+    Each entry carries path, size, mtime_ns and SHA-256 so social_apply can
+    detect a sidecar changed after the scan (same stale-plan contract as the
+    video itself). A cloud placeholder sidecar is refused before any read
+    (P1) and leaves the whole video unit alone (P2).
+    """
+    out = []
+    for side in sidecars(path):
+        try:
+            st = os.stat(side)
+        except OSError:
+            return None, "sidecar vanished during the scan"
+        if ml.is_placeholder(side, st):
+            return None, "sidecar is a cloud placeholder (never read)"
+        try:
+            digest = sha256(side)
+        except OSError:
+            return None, "sidecar vanished during the scan"
+        out.append({"path": os.path.abspath(side), "size": st.st_size,
+                    "mtime_ns": st.st_mtime_ns, "sha256": digest})
+    return out, None
+
+
 def has_still_partner(path):
     """A same-stem still image: possibly the still of a Live pair, which must
     never be split from its video (P2) - the unit is left alone."""
@@ -365,6 +391,10 @@ def main(argv=None):
         except OSError:
             skipped.append((path, "vanished during the scan"))
             continue
+        side_entries, side_why = sidecar_manifest(path)
+        if side_why:
+            skipped.append((path, side_why))
+            continue
         counts[tier] += 1
         files.append({
             "path": os.path.abspath(path), "size": st.st_size,
@@ -372,7 +402,7 @@ def main(argv=None):
             "tier": tier, "platform": platform,
             "action": "quarantine" if tier == "confirmed" else "review",
             "reason": reason, "evidence": "; ".join(evidence),
-            "sidecars": [os.path.abspath(s) for s in sidecars(path)],
+            "sidecars": side_entries,
             "width": w, "height": h, "duration": dur,
         })
 

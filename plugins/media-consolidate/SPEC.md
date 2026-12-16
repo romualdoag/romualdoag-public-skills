@@ -167,7 +167,9 @@ Each stage is the same five-step loop. The orchestrator stops at every `ASK`.
 2. **present** - the agent shows the stage summary (table below) and opens the report the sibling
    produced (`report.html` / `review.csv`). ASK: the stage questions.
 3. **dry-run** - `consolidate.py dry-run STAGE`: sibling dry-run (every sibling dry-runs
-   without `--apply`). Output saved to `plans/NN-stage/dryrun.txt`; prints `CONFIRM TOKEN: <8 hex>` =
+   without `--apply`). Output saved to `plans/NN-stage/dryrun.txt`; the dedup dry-run also
+   prints the social-stamp confirmed list on stdout so the agent can show which files would
+   move before asking for the yes. Prints `CONFIRM TOKEN: <8 hex>` =
    first 8 hex of SHA-256(plan bytes + dryrun.txt bytes + stage name), where plan bytes are
    `plan.json` (intake: archived members included; siblings: their plan.json) or
    `diagnose.jsonl` (repair). The apply re-reads both files, so a hand edit after the

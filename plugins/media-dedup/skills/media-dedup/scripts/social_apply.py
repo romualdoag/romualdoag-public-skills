@@ -13,8 +13,9 @@ unreviewed (`likely` is never moved on its own). Pass --only labels.csv
 social_review.csv edited by hand (same rule on its `label` column), or pass
 --allow-unreviewed to quarantine every confirmed row sight unseen.
 
-Safety: dry run unless --apply; every file must still match the plan (exists,
-size, mtime, SHA-256) - a file that fails is REFUSED WHOLE (nothing of it
+Safety: dry run unless --apply; every file AND each of its sidecars must still
+match the plan (exists, size, mtime, SHA-256; the scan records the sidecar
+manifest too) - a file that fails is REFUSED WHOLE (nothing of it
 moves) and others proceed; never overwrites (atomic os.link, fails if the
 target exists); every move is SHA-256 verified and a failed unit is rolled
 back; refuses *.photoslibrary and reference folders; re-running is idempotent
@@ -76,6 +77,29 @@ def _placeholder_refusal(path, st=None):
         return ("cloud placeholder not downloaded (evicted between scan and "
                 "apply - re-run scan.py after hydration): %s" % path)
     return None
+
+
+def plan_sidecars(f):
+    """([(path, meta)], error) from a plan file's sidecars list.
+
+    The scan records {path, size, mtime_ns, sha256} per sidecar so apply can
+    refuse a sidecar changed after the scan (P5: never compare it with its
+    own current state). A legacy path-only entry cannot be checked and is
+    refused as a stale plan until re-scanned.
+    """
+    out = []
+    for sc in f.get("sidecars") or []:
+        if isinstance(sc, str):
+            return [], ("sidecar has no size/mtime/SHA manifest in the plan "
+                        "(stale plan: re-scan): %s" % sc)
+        if not isinstance(sc, dict) or not isinstance(sc.get("path"), str) \
+                or type(sc.get("size")) is not int \
+                or type(sc.get("mtime_ns")) is not int \
+                or not isinstance(sc.get("sha256"), str):
+            return [], ("malformed sidecar entry in plan (need path, size, "
+                        "mtime_ns, sha256; re-scan)")
+        out.append((sc["path"], sc))
+    return out, None
 
 
 def stale_reason(path, want_size, want_mtime_ns, want_sha):
@@ -154,33 +178,18 @@ def main(argv=None):
     try:
         for f in todo:
             src = f["path"]
-            unit_paths = [src] + list(f.get("sidecars", []))
-            why = None
-            for r in refs:
-                if ml.path_inside(src, r):
-                    why = "file is inside a reference folder (never touched): %s" % src
+            sidecars, side_err = plan_sidecars(f)
+            unit_paths = [src] + [p for p, _ in sidecars]
+            why = side_err
             if why is None:
-                for p in unit_paths:
+                for r in refs:
+                    if ml.path_inside(src, r):
+                        why = "file is inside a reference folder (never touched): %s" % src
+            if why is None:
+                for p, want in [(src, f)] + sidecars:
                     ml.refuse_if_photos_library(p, what="source")
-                    if p == src:
-                        want = f
-                    elif os.path.exists(p):
-                        try:
-                            st = os.stat(p)
-                            ph = _placeholder_refusal(p, st)
-                            if ph:
-                                why = ph
-                                break
-                            want = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
-                                    "sha256": ap.sha256(p)}
-                        except OSError:
-                            why = "sidecar vanished since the scan: %s" % p
-                            break
-                    else:
-                        why = "sidecar missing since the scan (stale plan): %s" % p
-                        break
-                    if why is None:
-                        why = stale_reason(p, want["size"], want["mtime_ns"], want["sha256"])
+                    why = stale_reason(p, want["size"], want["mtime_ns"],
+                                       want["sha256"])
                     if why is not None:
                         break
             if src in live_by_src and os.path.exists(live_by_src[src]["dst"]):

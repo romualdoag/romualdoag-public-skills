@@ -2256,9 +2256,9 @@ def sibling_social_dryrun_argv(state):
 def sibling_social_apply_argv(state):
     """Argv for the social apply (confirmed tiers only, never --only).
 
-    Passes --allow-unreviewed (#289): the consolidate dry-run shows the
-    confirmed selection and the stage question asks the user to review it, so
-    the explicit yes to the confirm token IS the review; `likely` rows never
+    Passes --allow-unreviewed: the consolidate dry-run prints the confirmed
+    selection (and SKILL requires showing that list to the user), so the
+    explicit yes to the confirm token IS the review; `likely` rows never
     move (select() without --only picks confirmed rows only).
     """
     return sibling_social_dryrun_argv(state) + ["--apply", "--allow-unreviewed"]
@@ -2504,15 +2504,18 @@ def do_dryrun_sibling(state, stage, extra_opts):
             sys.exit(1)
         partial = partial or social.returncode == 3
     pdir = plan_dir(state, stage)
+    social_block = None
+    if social is not None:
+        social_block = ("\n--- social-stamp sub-step (confirmed tiers only) ---\n"
+                        + (social.stdout or ""))
+        if social.returncode == 3:
+            social_block += "\n[social-stamp partial refusal: exit 3]\n"
     with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
         fh.write(proc.stdout or "")
         if proc.returncode == 3:
             fh.write("\n[sibling partial refusal: exit 3]\n")
-        if social is not None:
-            fh.write("\n--- social-stamp sub-step (confirmed tiers only) ---\n")
-            fh.write(social.stdout or "")
-            if social.returncode == 3:
-                fh.write("\n[social-stamp partial refusal: exit 3]\n")
+        if social_block is not None:
+            fh.write(social_block)
     with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
         dry_bytes = fh.read()
     token = sha256_bytes(primary_bytes(state, stage) + dry_bytes + stage.encode())[:8]
@@ -2522,6 +2525,11 @@ def do_dryrun_sibling(state, stage, extra_opts):
         rec["dry_run"]["social"] = (
             {"status": "ran"} if social is not None else {"status": "skipped"})
     set_status(state, stage, "dry-run")
+    # The social sub-step applies confirmed rows with --allow-unreviewed on the
+    # user's yes, so its dry-run list must reach stdout too (not only
+    # dryrun.txt): the agent has to show the user which files would move.
+    if social_block is not None:
+        print(social_block.rstrip("\n"))
     print("CONFIRM TOKEN: %s" % token)
 
 

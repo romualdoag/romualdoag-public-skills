@@ -94,12 +94,18 @@ consolidate.py apply --state STATE STAGE --confirm TOKEN [--quiet]
 consolidate.py report --state STATE            # final counts, journals, cleanup hints
 ```
 
+Before asking the apply question for dedup, show the full social-stamp
+`confirmed` file list printed by the dry-run (or read it from
+`plans/02-dedup/dryrun.txt` if the output was truncated); a yes given before
+the user saw which files would move is not a yes.
+
 Stage questions: intake - copy into the work area? repair - N files look
 broken: repair now (playbook per file) or continue as-is? dedup - walk a
 sample of groups in `report.html`; keepers OK? any folder as reference?
-social-stamp (dedup sub-step) - review `social_review.csv`: N `confirmed`
-stamps shown in the dry-run move to `_social_stamp/` on your yes, M `likely`
-only ever listed (never moved by the pipeline; `--no-social` opts out)?
+social-stamp (dedup sub-step) - after showing the full dry-run list of the N
+`confirmed` stamps and `social_review.csv`: N confirmed stamps move to
+`_social_stamp/` on your yes, M `likely` only ever listed (never moved by the
+pipeline; `--no-social` opts out)?
 organize - review list -> `recover_dates.py` (sibling skill media-organize) ->
 approve dates (overrides) -> re-scan -> apply? sensitive - model download consent (AGPL disclosed),
 disposition (rename pre-selected), tiers. convert - accept the recorded
