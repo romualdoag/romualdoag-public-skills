@@ -24,20 +24,23 @@ Checks:
      --incremental pointer helpers (parse_since/load/save/changed_since)
   11. shared review UI (tests/test_review_ui.py): labels.csv protocol for every
      plugin (profiles, adapters, 127.0.0.1-only privacy, -I safety)
-  12. skill self-containment: every relative file ref in SKILL.md and
-     references/*.md (markdown link targets, `backtick` paths, plain
-     plan|plugins|tests|tools|shared|skills|fixtures paths) resolves to a
-     file inside the skill folder (installed skills only copy skills/<name>/)
+  12. skill self-containment (#245, #298): every relative file ref in SKILL.md and
+     references/*.md (markdown link targets, `backtick` paths incl. bare
+     `*.py` script names, plain plan|plugins|tests|tools|shared|skills|fixtures
+     paths) resolves to a file inside the skill folder (installed skills only
+     copy skills/<name>/); a bare script owned by a sibling skill must name
+     it on the same line (`scan.py` (sibling skill media-dedup))
   13. closed-card API surface (#286): pinned public symbols of shipped cards
      (S-GPUMEM #223: InferenceGate, parse_gpu_mem_limit,
      cuda_provider_options, build_session_providers, --gpu-concurrency,
      --gpu-mem-limit, gpumem_tests) still import/run (fail-before: pre-restore
      code fails every pin)
-  14. SKILL.md copyable commands (#246): `python3 -I scripts/` (never bare
-     `python3 scripts/`), `scripts/` relative to the skill folder (never
-     `skills/<skill>/scripts/`), `py -I` only with `\\` separators, and the
-     cwd/interpreter convention documented
-  14. SKILL.md context (#248): lean bodies with progressive disclosure - no
+  14. copyable commands (#246, #298): SKILL.md and references/*.md run from the
+     skill folder (`python3 -I scripts/`, never bare `python3 scripts/`,
+     never `skills/<skill>/scripts/`, `py -I` only with `\\` separators);
+     plugin READMEs also require `-I` on every `scripts/`/`$S/` python call;
+     the cwd/interpreter convention is documented in each SKILL.md
+  15. SKILL.md context (#248): lean bodies with progressive disclosure - no
      internal issue/code references in any SKILL.md, user language (never a
      fixed locale) and asked/local timezone, no duplicated description
      sentence, sensitive GPU/tie-break detail lives in references/
@@ -158,15 +161,52 @@ def check_skills():
         fail("no SKILL.md found under plugins/*/skills/*/")
 
 
+def _check_command_block(text, where, skill_context):
+    """Copyable-command probes (#246, #298) for one markdown file.
+
+    skill_context (SKILL.md, references/*.md: the agent runs from the skill
+    folder): bare `python3 scripts/` without -I, repo-root-relative
+    `skills/<skill>/scripts/` paths and `py -I` with POSIX separators fail.
+    Plugin READMEs (run from the repo or plugin folder) keep their own paths
+    but still require `-I` on every scripts/ python call plus the Windows
+    separator rule.
+    """
+    def lineno(pos):
+        return text.count("\n", 0, pos) + 1
+
+    if skill_context:
+        bare_res = [r"python3(?!\s+-I)\s+scripts[/\\]"]
+    else:
+        bare_res = [r"python3(?!\s+-I)\s+(?:\$S/|[A-Za-z0-9_.$~/\\-]*scripts[/\\])"]
+    for pat in bare_res:
+        for m in re.finditer(pat, text):
+            fail("%s:%d: bare `python3` without `-I` (%r) "
+                 "(use `python3 -I ...`)" % (where, lineno(m.start()), m.group(0)))
+    if skill_context:
+        for m in re.finditer(r"skills/[A-Za-z0-9_.-]+/scripts/", text):
+            fail("%s:%d: repo-relative script path %r "
+                 "(run from the skill folder: `scripts/`)" % (where, lineno(m.start()), m.group(0)))
+    for m in re.finditer(r"py -I scripts/", text):
+        fail("%s:%d: `py -I scripts/` with `/` separators "
+             "(native Windows uses `py -I scripts\\...`; "
+             "macOS/Linux uses `python3 -I scripts/...`)" % (where, lineno(m.start())))
+
+
 def check_skill_commands():
-    """SKILL.md copyable commands (#246): run from the skill folder with the
+    """Copyable commands (#246, #298): run from the skill folder with the
     interpreter for the OS (`python3 -I` on macOS/Linux, `py -I` on native
-    Windows). Fails on bare `python3 scripts/` (missing -I isolation),
-    repo-root-relative `skills/<skill>/scripts/` paths, `py -I` with POSIX
-    separators, and a missing convention note."""
+    Windows). Fails on bare `python3` scripts/ calls without `-I` isolation
+    (SKILL.md, references/*.md and plugin READMEs), repo-root-relative
+    `skills/<skill>/scripts/` paths (SKILL.md and references/*.md),
+    `py -I` with POSIX separators, and a missing convention note (SKILL.md).
+    """
     if not os.path.isdir(PLUGINS):
         return
     for plugin in sorted(os.listdir(PLUGINS)):
+        readme = os.path.join(PLUGINS, plugin, "README.md")
+        if os.path.isfile(readme):
+            with open(readme, encoding="utf-8") as fh:
+                _check_command_block(fh.read(), rel(readme), skill_context=False)
         skills_dir = os.path.join(PLUGINS, plugin, "skills")
         if not os.path.isdir(skills_dir):
             continue
@@ -177,23 +217,18 @@ def check_skill_commands():
             with open(skill_md, encoding="utf-8") as fh:
                 text = fh.read()
             where = rel(skill_md)
-
-            def lineno(pos):
-                return text.count("\n", 0, pos) + 1
-
-            for m in re.finditer(r"python3(?!\s+-I)\s+scripts[/\\]", text):
-                fail("%s:%d: bare `python3 scripts/` without `-I` "
-                     "(use `python3 -I scripts/` on macOS/Linux)" % (where, lineno(m.start())))
-            for m in re.finditer(r"skills/[A-Za-z0-9_.-]+/scripts/", text):
-                fail("%s:%d: repo-relative script path %r "
-                     "(run from the skill folder: `scripts/`)" % (where, lineno(m.start()), m.group(0)))
-            for m in re.finditer(r"py -I scripts/", text):
-                fail("%s:%d: `py -I scripts/` with `/` separators "
-                     "(native Windows uses `py -I scripts\\...`; "
-                     "macOS/Linux uses `python3 -I scripts/...`)" % (where, lineno(m.start())))
+            _check_command_block(text, where, skill_context=True)
             if "this skill's folder" not in text:
                 fail("%s: missing command convention "
                      "(run from this skill's folder; `python3 -I` vs `py -I`)" % where)
+            ref_dir = os.path.join(skills_dir, skill, "references")
+            if os.path.isdir(ref_dir):
+                for fn in sorted(os.listdir(ref_dir)):
+                    if not fn.endswith(".md"):
+                        continue
+                    ref_path = os.path.join(ref_dir, fn)
+                    with open(ref_path, encoding="utf-8") as fh:
+                        _check_command_block(fh.read(), rel(ref_path), skill_context=True)
 
 
 def marketplace_plugins():
@@ -479,19 +514,47 @@ def _inside_skill(skill_dir, path):
         return False
 
 
+def _sibling_script_owners():
+    """Map script basename -> sorted list of skill names shipping it (#298)."""
+    owners = {}
+    if not os.path.isdir(PLUGINS):
+        return owners
+    for plugin in sorted(os.listdir(PLUGINS)):
+        skills_dir = os.path.join(PLUGINS, plugin, "skills")
+        if not os.path.isdir(skills_dir):
+            continue
+        for skill in sorted(os.listdir(skills_dir)):
+            scripts = os.path.join(skills_dir, skill, "scripts")
+            if not os.path.isdir(scripts):
+                continue
+            for fn in os.listdir(scripts):
+                if fn.endswith(".py"):
+                    owners.setdefault(fn, set()).add(skill)
+    return {name: sorted(skills) for name, skills in owners.items()}
+
+
 def check_skill_selfcontained():
-    """Every relative file ref in SKILL.md + references/*.md resolves inside the skill folder."""
+    """Every relative file ref in SKILL.md + references/*.md resolves inside
+    the skill folder (#245); bare `*.py` names are checked too (#298).
+
+    A bare name that is not in this skill's scripts/ still passes when it is
+    a sibling skill's script named explicitly on the same line (e.g.
+    `scan.py` (sibling skill media-dedup)); otherwise it fails as a dead
+    end instead of silently pointing at a file the installed skill never
+    ships.
+    """
     link_re = re.compile(r'\[[^\]]*\]\(([^)]+)\)')
     bt_re = re.compile(r'`([^`\n]+)`')
     slash_re = re.compile(
         r'(?<![A-Za-z0-9_-])(?:\.\./[A-Za-z0-9_.\-/\\]+'
         r'|(?:plan|plugins|tests|tools|shared|scripts|references|skills|fixtures)/[A-Za-z0-9_.\-/\\]*[A-Za-z0-9_.\-]+'
-        r'|[A-Za-z0-9_.\-]+\.(?:md|ps1|sh))'
+        r'|[A-Za-z0-9_.\-]+\.(?:md|py|ps1|sh))'
     )
     plain_re = re.compile(
         r'(?<![A-Za-z0-9_-])(?:plan|plugins|tests|tools|shared|skills|fixtures)/[A-Za-z0-9_.\-/\\]*[A-Za-z0-9_.\-]+\.(?:md|py|ps1|sh|json|tsv)'
     )
     scheme_re = re.compile(r'^[A-Za-z][A-Za-z0-9+.-]*:')
+    owners = _sibling_script_owners()
     if not os.path.isdir(PLUGINS):
         return
     for plugin in sorted(os.listdir(PLUGINS)):
@@ -539,11 +602,61 @@ def check_skill_selfcontained():
                         fail("%s: link target %r does not exist" % (label, raw))
                 # 2. `backtick` paths + 3. plain repo-relative paths with an extension
                 cands = set()
-                for span in bt_re.findall(text):
-                    for tok in slash_re.findall(span):
-                        cands.add(tok)
+                bare_at = {}
+                for m in bt_re.finditer(text):
+                    span = m.group(1)
+                    off = m.start(1)
+                    for sm in slash_re.finditer(span):
+                        tok = sm.group(0)
+                        if "/" in tok.replace("\\", "/"):
+                            cands.add(tok)
+                            continue
+                        pos = off + sm.start()
+                        lineno = text.count("\n", 0, pos) + 1
+                        lines = bare_at.setdefault(tok, {})
+                        if lineno not in lines:
+                            start = text.rfind("\n", 0, pos) + 1
+                            end = text.find("\n", pos)
+                            lines[lineno] = text[start:len(text) if end == -1 else end]
                 for tok in plain_re.findall(text):
                     cands.add(tok)
+                for tok in sorted(bare_at):
+                    t = tok.strip().rstrip(".,;:!?)'\"").lstrip("([\"'")
+                    t = t.split("#")[0]
+                    if not t or re.search(r'[<>\"\'|*{}$% ]', t):
+                        continue
+                    if scheme_re.match(t) or t.startswith("\\"):
+                        continue
+                    if re.match(r'^[A-Za-z]:[\\/]', t):
+                        continue
+                    norm = t.replace("\\", "/")
+                    if "/" in norm:
+                        cands.add(tok)
+                        continue
+                    hit = False
+                    for cand in (os.path.join(base, norm),
+                                 os.path.join(skill_dir, norm),
+                                 os.path.join(skill_dir, "scripts", norm),
+                                 os.path.join(skill_dir, "references", norm)):
+                        if os.path.isfile(cand) and _inside_skill(skill_dir, cand):
+                            hit = True
+                            break
+                    if hit:
+                        continue
+                    siblings = owners.get(norm, [])
+                    siblings = [s for s in siblings if s != skill]
+                    if siblings:
+                        for ln in sorted(bare_at[tok]):
+                            line = bare_at[tok][ln]
+                            if (re.search(r"sibling", line, re.IGNORECASE) or
+                                    any(owner in line for owner in siblings)):
+                                continue
+                            fail("%s:%d: %r looks like sibling skill %s's script "
+                                 "(not in this skill's scripts/); name it explicitly "
+                                 "on the same line (e.g. `%s` (sibling skill %s))"
+                                 % (label, ln, tok, "/".join(siblings), tok, siblings[0]))
+                    else:
+                        fail("%s: %r does not resolve inside the skill folder" % (label, tok))
                 for tok in sorted(cands):
                     t = tok.strip().rstrip(".,;:!?)'\"").lstrip("([\"'")
                     t = t.split("#")[0]

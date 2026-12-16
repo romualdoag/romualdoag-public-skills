@@ -184,7 +184,8 @@ LIMIT (measured, not counted):
   same; **q20 + 1 px 3.86 and q31 4.42 related**; this branch reproduced q20 + 1 px 3.84 / 3.39
   and q31 3.56 / 3.80 (all related). testsrc2 stays <= 1.62 and the gradient 0.00 at the same
   settings. Mechanism: high-frequency detail + heavy quantisation, the same as the open "real
-  photos" risk below. Rows `heavy_*` in `calibrate.py` (LIMIT).
+  photos" risk below. Rows `heavy_*` in the plugin test helper calibrate.py (LIMIT;
+  repo checkout, not installed with the skill).
 - **Pre-existing tile/bias misses on text re-saves** (not caused by this rule): a top-left 1-px
   crop shifts the 8x8 tiles (max tile 15.7-24.6), q20 and HEIC of 7-px text shift a tile's tone
   (bias 3.06 / 3.31), bilinear +1 px + q5 of 14-px text reaches max tile 11.26. Their local
@@ -231,8 +232,9 @@ images only, videos untouched:
    brightness 12.28; dark +3 % still fails on bias (4.54 > 3). Normal exposures always
    use 4.0 (synthetic luma 127-230 vs dark 30).
 
-Pinned by `test_verify.py` `TextResaveRecovery` / `DarkPhotoRecovery` (both fail on the
-pre-D20 code, pass after) and unchanged `test_grouping.py` / `TextDocuments` /
+Pinned by the plugin test suite (repo checkout, not installed with the skill):
+test_verify.py `TextResaveRecovery` / `DarkPhotoRecovery` (both fail on the
+pre-D20 code, pass after) and unchanged test_grouping.py / `TextDocuments` /
 faint-ink KNOWN_RISK. Cost: the search runs only for pairs the plain veto already
 fails (early exit on the first passing shift); the dark check decodes nothing new and
 runs only for the borderline mean band.
@@ -335,7 +337,8 @@ chains and VP9-built DIFF variants):
   cross-version/thread stability is claimed - only the chained generation is informative.
 - Second VP9 generation (VP9 of the VP9 copy, Takeout-of-Takeout shape): worst mean
   3.20 (mandelbrot, ratio x0.80), 0.52 (testsrc2), 2.45 (static, where VP9 smooths
-  the sensor noise). All pass at mean <= 4. `calibrate.py` now builds this `vp9_gen2`
+  the sensor noise). All pass at mean <= 4. The plugin test helper calibrate.py
+  now builds this `vp9_gen2`
   SAME variant on every run, with audio re-encoded to Opus like the real shape
   (measured Opus-of-Opus still compares same: ncc 0.99, level dev 1.6 dB).
 - Cross-encoder SAME (`vp9_xcode`: the H.264 CRF 28 copy re-encoded to VP9, the
@@ -357,7 +360,8 @@ on both synthetic and real numbers:
   the gate.
 
 So any raise to 5+ breaks the gate while no synthetic SAME needs it (worst 3.20).
-Guard: `test_verify.py::Videos::test_vp9_two_generation_chain_is_same_and_bright6_keeps_margin`
+Guard (plugin test, repo checkout, not installed with the skill):
+test_verify.py::Videos::test_vp9_two_generation_chain_is_same_and_bright6_keeps_margin
 pins VIDEO_MEAN == 4.0, asserts the cumulative 2-generation chain (orig -> g2) is
 same - not just the 1-generation delta (g1 -> g2) - and the >= 1.5x DIFF mean margin;
 it fails with VIDEO_MEAN = 5 (7.44 / 5 = 1.49x) and 6 (1.24x)

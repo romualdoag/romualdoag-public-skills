@@ -142,7 +142,7 @@ Re-run with the plugin real-model test (not installed with the skill; skips clea
 Verified:
 - NudeNet 320n: input `images` float (1,3,H,W); output `output0` (1,22,2100) = 4 box values + 18 classes.
   The label order in `classify.NUDENET_LABELS` equals the `names` stored in the ONNX file and the
-  nudenet 3.4.2 source (`nudenet.py` from the PyPI sdist, read, not installed).
+  nudenet 3.4.2 source (nudenet.py from the PyPI sdist, read, not installed).
 - Pre/post-processing equals the reference: BGR->RGB, /255, no mean, black pad right/bottom to a
   square then resize, class-agnostic NMS 0.25/0.45. Positive control with a public-domain NASA
   portrait (benign): `FACE_FEMALE` 0.83 with a box on the face; the same image padded to wide and tall
