@@ -71,8 +71,8 @@ first, reverse of apply) and binds both journals in the token.
 
 ## 3 organize
 
-`scan.py WORK/<label>... --dest DEST --out plans/03-organize --tz TZ
---min-age M` (integer minutes; both sibling skill media-organize). `recover_dates.py` (sibling skill media-organize)
+`sibling skill media-organize`: `scan.py WORK/<label>... --dest DEST --out plans/03-organize --tz TZ
+--min-age M` (integer minutes). `recover_dates.py` (sibling skill media-organize)
 for the review list;
 user-approved dates -> `overrides.csv` -> re-scan. Apply uses `--mode move`
 (the work area is our own verified copy, or the user's confirmed disposable

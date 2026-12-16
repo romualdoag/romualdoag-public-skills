@@ -27,12 +27,10 @@ every `review` frame already carries a corroborating second opinion
 (>= 0.30), so no `review` frame can disagree (detector-only frames are
 `safe`); with `--no-second-opinion` there are no `review` units at all.
 
-## Consent
-
-Show the user the per-run consent before exporting: only frame images, unit
-ids and instants leave this machine; file paths, names, dates and scores
-stay local; provider named, folder private, delete after merge. If a minor
-is suspected: STOP, report, do not export.
+Before exporting, show the per-run consent from the skill body (step 5):
+only frame images, unit ids and instants leave this machine; file paths,
+names, dates and scores stay local; provider named, folder private, delete
+after merge. If a minor is suspected: STOP, report, do not export.
 
 ## Merge
 

@@ -948,8 +948,8 @@ def test_argv_rejects_unknown(w):
         for flag in ("--bogus", "--ful"):
             p = subprocess.run([sys.executable, "-I", DIAG, src, flag],
                                capture_output=True, text=True)
-            results.append((f"diagnose: {flag} is rejected",
-                            p.returncode != 0 and "unknown option" in (p.stdout + p.stderr)))
+            results.append((f"diagnose: {flag} is rejected (exit 1)",
+                            p.returncode == 1 and "unknown option" in (p.stdout + p.stderr)))
         p = subprocess.run([sys.executable, "-I", DIAG, src, "--json"],
                            capture_output=True, text=True)
         results.append(("diagnose: known flags still accepted",
@@ -971,6 +971,26 @@ def test_argv_rejects_unknown(w):
     except Exception as e:  # noqa: BLE001
         results.append((f"argv: rejects unknown ({e})", False))
     return [(n, ok) for n, ok, *_ in results]
+
+
+def test_exit_code_contract(w):
+    """SKILL exit-code contract (#330): diagnose missing the decoders exits 3
+    without guessing; exercised behaviourally with an empty PATH."""
+    results = []
+    try:
+        src = fx_ok(w)
+        empty = os.path.join(w, "no-tools-bin")
+        os.makedirs(empty, exist_ok=True)
+        env = dict(os.environ)
+        env["PATH"] = empty
+        p = subprocess.run([sys.executable, "-I", DIAG, src, "--json"],
+                           capture_output=True, text=True, env=env)
+        results.append(("diagnose: missing ffmpeg/ffprobe exits 3",
+                        p.returncode == 3
+                        and "ffmpeg/ffprobe not found" in p.stderr))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"diagnose missing decoder: {e}", False))
+    return results
 
 
 def test_replace_rejects_abbrev(w):
@@ -1474,6 +1494,9 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_argv_rejects_unknown(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_exit_code_contract(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_replace_rejects_abbrev(w):
