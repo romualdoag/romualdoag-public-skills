@@ -1409,10 +1409,18 @@ def _pool_result(fut, kill_mid=None, kill_ready=None):
         except cf.TimeoutError:
             if kill_mid and not fut.done():
                 if fut.running() and (kill_ready is None or kill_ready()):
+                    sys.stderr.write(
+                        "media-convert apply: KILL_MID seam fired for item %s "
+                        "(mid-encode, os._exit(1))\n" % kill_mid)
+                    sys.stderr.flush()
                     os._exit(1)
                 if _wait_start is None:
                     _wait_start = _t.monotonic()
                 elif _t.monotonic() - _wait_start > _KILL_MID_RUNNING_TIMEOUT_S:
+                    sys.stderr.write(
+                        "media-convert apply: KILL_MID worker timeout for item %s "
+                        "(never became ready, os._exit(1))\n" % kill_mid)
+                    sys.stderr.flush()
                     os._exit(1)  # worker never started: die loudly, not silently
             continue
 

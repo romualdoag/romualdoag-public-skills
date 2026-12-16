@@ -3104,6 +3104,19 @@ def _main():
     print(f"\nplan: {out}/plan.json  report: {out}/report.html, report.csv")
 
 
+def thumb_name(path, size, mtime_ns, version=None):
+    """Report thumbnail file name: pipeline version + source size + mtime.
+
+    Exposed at module level so the cache-identity test calls THIS function
+    instead of reimplementing the formula (#331): a pipeline-version bump
+    must produce a different name for the same file, or the pre-fix writer's
+    truncated JPEG would be reused.
+    """
+    ver = sl.THUMB_VERSION if version is None else version
+    key = f"{ver}|{size}|{mtime_ns}|{path}"
+    return hashlib.sha1(key.encode()).hexdigest()[:16] + ".jpg"
+
+
 def write_html(out, groups, rel):
     tdir = os.path.join(out, "thumbs")
     os.makedirs(tdir, exist_ok=True)
@@ -3160,8 +3173,7 @@ def write_html(out, groups, rel):
             st = os.stat(path)
         except OSError:
             return None
-        key = f"{sl.THUMB_VERSION}|{st.st_size}|{st.st_mtime_ns}|{path}"
-        name = hashlib.sha1(key.encode()).hexdigest()[:16] + ".jpg"
+        name = thumb_name(path, st.st_size, st.st_mtime_ns)
         t = os.path.join(tdir, name)
         if not os.path.exists(t):
             sl.write_thumbnail(path, t, t=1.0 if ext(path) in ml.VIDEO_EXT else None)

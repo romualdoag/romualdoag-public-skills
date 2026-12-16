@@ -1600,9 +1600,11 @@ def part6_exclude_list():
     the plan instead of leaving the agent with no safe path. A repair-list.csv
     `path` column is accepted too; missing lists are refused; unmatched entries
     are reported, never silent. Fails behaviourally without whole-unit
-    holdback: a scan that accepts the flag but only skips the listed file
-    regroups its Live partner and sidecars, so the assertions below (unit held
-    back whole, keep.csv dissolves the group) fail for content reasons.
+    holdback (#331): the list below names a unit's SIDECAR (and its Live
+    video), not its main still, so a scan that only matches/skips the main
+    path leaves the still planned and counts 1 file instead of 3; the
+    assertions below (unit held back whole, reason, summary count, keep.csv
+    dissolves the group) fail for content reasons.
     """
     if "libx264" not in encoders():
         skip("exclude-list (whole-unit holdback)", "this ffmpeg has no libx264 encoder")
@@ -1701,6 +1703,38 @@ def part6_exclude_list():
             check(not ({u, umov, uxmp} & grouped(plan4)),
                   "matching must be case-insensitive (P11)")
             check(pair <= grouped(plan4), "unlisted pair must still group (case-variant list)")
+
+        # #331: the list names a NON-main member (sidecar, then Live video):
+        # whole-unit holdback must still skip the still + Live + sidecar (3
+        # files). A scan that only matches/skips the main path keeps u.jpg
+        # plannable and reports 1 excluded file -> these checks fail.
+        for tag, listed_member in (("sidecar", uxmp), ("live", umov)):
+            excl_m = os.path.join(tmp, "excl_%s.txt" % tag)
+            open(excl_m, "w").write(listed_member + "\n")
+            out_m = os.path.join(tmp, "out6_" + tag)
+            r = scan(out_m, "--exclude-list", excl_m)
+            check(r.returncode == 0, "list of the unit %s failed: %s"
+                  % (tag, r.stderr[-600:]))
+            if r.returncode != 0:
+                continue
+            plan_m = json.load(open(os.path.join(out_m, "plan.json")))
+            sk_m = {s["path"]: s["reason"] for s in plan_m["skipped"]}
+            check(not ({u, umov, uxmp} & grouped(plan_m)),
+                  "listing the %s must hold the whole unit back from the plan (%s)"
+                  % (tag, sorted({u, umov, uxmp} & grouped(plan_m))))
+            check(u not in plan_m.get("files", {}),
+                  "listing the %s must drop the unit's still from plan files "
+                  "(still planned: %r)" % (tag, u in plan_m.get("files", {})))
+            check("repair-first" in sk_m.get(u, "")
+                  and "--exclude-list" in sk_m.get(u, ""),
+                  "listing the %s must skip the unit's still with the exclusion "
+                  "reason too (%r)" % (tag, sk_m.get(u, "")))
+            check("excluded: 3 file(s) via --exclude-list" in
+                  open(os.path.join(out_m, "summary.txt")).read(),
+                  "listing the %s must count all 3 unit files as excluded" % tag)
+            check(plan_m["scan_options"].get("exclude_list_unmatched") == 0,
+                  "list of the unit %s must match (unmatched=%r)"
+                  % (tag, plan_m["scan_options"].get("exclude_list_unmatched")))
 
         r = scan(os.path.join(tmp, "out5"), "--exclude-list", os.path.join(tmp, "no-such-list.txt"))
         check(r.returncode != 0 and "--exclude-list not found" in (r.stdout + r.stderr),

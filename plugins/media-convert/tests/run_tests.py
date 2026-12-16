@@ -14,6 +14,7 @@ Part 7 (C05): docs (README D1-D4 + N4/N4b + quality, SPEC/SKILL report pointers)
 Part 8 (docs audit): every script flag/behaviour exists in the docs and vice versa (SPEC status,
         pipeline order, N0 rule, stale flags, SKILL plan table, README undo/advanced flags)."""
 import copy
+import itertools
 import json
 import os
 import shutil
@@ -415,11 +416,13 @@ def tree_state(base, skip=()):
 
     Only an orphan worker's exiftool copy (".tmp.mp4_exiftool_tmp", locked
     while the orphan restores metadata right after the mid-encode kill on
-    Windows) is reported as ("<locked>", mtime_ns) instead of raising: the
-    state reads as changed and the C-WAL2 settle loop polls again (the
-    orphan finishes and unlocks it). Any other PermissionError is a real
-    problem and still propagates, so an unreadable file can never pass as
-    untouched.
+    Windows) is reported as ("<locked>", mtime_ns, size, token) instead of
+    raising: the state reads as changed and the C-WAL2 settle loop polls
+    again (the orphan finishes and unlocks it). The fresh token means a
+    locked file NEVER compares equal to another snapshot (#331): its content
+    cannot be read, so treating it as unchanged would hide a content change
+    from the equality assertions. Any other PermissionError is a real problem
+    and still propagates, so an unreadable file can never pass as untouched.
     """
     import hashlib
     out = {}
@@ -434,11 +437,16 @@ def tree_state(base, skip=()):
             except PermissionError:
                 if not f.endswith("_exiftool_tmp"):
                     raise
+                token = next(_LOCKED_READS)
                 try:
-                    out[rel] = ("<locked>", os.stat(p).st_mtime_ns)
+                    st = os.stat(p)
+                    out[rel] = ("<locked>", st.st_mtime_ns, st.st_size, token)
                 except OSError:
-                    out[rel] = ("<locked>", 0)
+                    out[rel] = ("<locked>", 0, -1, token)
     return out
+
+
+_LOCKED_READS = itertools.count(1)
 
 
 def tag_keys(path):
@@ -3600,6 +3608,19 @@ def cwal_tests():
         finally:
             _bi.open = _real_open
         check(_raised, "C-WAL2 tree_state does not swallow other locked files")
+        # #331: a locked tmp's content is unreadable, so it must NEVER read as
+        # unchanged: two snapshots with the same mtime/size still differ, or an
+        # equality assertion could hide a content change of the locked tmp.
+        _bi.open = _make_locked_open((_locked,))
+        try:
+            _ts_a = tree_state(_ts_dir)
+            _ts_b = tree_state(_ts_dir)
+        finally:
+            _bi.open = _real_open
+        check(_ts_a.get(_locked, (None,))[0] == "<locked>"
+              and _ts_a.get(_locked) != _ts_b.get(_locked),
+              "C-WAL2 tree_state locked tmp never reads as unchanged: %r == %r"
+              % (_ts_a.get(_locked), _ts_b.get(_locked)))
 
         def norm_tree(text, ld, pd):
             # normcase first: Windows temp roots vary in case/short-name
@@ -3797,12 +3818,41 @@ def cwal_tests():
                 def _ready():
                     return next(_ready_seq, True)
 
+                _no_ready_seam = False
                 try:
                     _ap._pool_result(_FakeFut([True, True, True]), kill_mid="ab12", kill_ready=_ready)
                 except AssertionError:
                     pass
-                check(_exits == [1],
-                      "C-WAL2 kill waits until the watched tmp exists (#322)")
+                except TypeError as _exc:
+                    # pre-#322 code lacks the kill_ready parameter: fail for
+                    # the missing seam, not an uncaught TypeError (#331)
+                    _no_ready_seam = True
+                    check(False, "C-WAL2 kill waits until the watched tmp exists "
+                          "(#322): _pool_result has no kill_ready seam (%s)" % _exc)
+                if not _no_ready_seam:
+                    check(_exits == [1],
+                          "C-WAL2 kill waits until the watched tmp exists (#322)")
+                # the timeout branch also os._exit(1)s; it must NOT be mistaken
+                # for the seam: its message differs and the seam marker is absent
+                _exits.clear()
+                _saved_timeout = _ap._KILL_MID_RUNNING_TIMEOUT_S
+                _ap._KILL_MID_RUNNING_TIMEOUT_S = -1
+                import contextlib as _ctx
+                import io as _io
+                _cerr = _io.StringIO()
+                try:
+                    with _ctx.redirect_stderr(_cerr):
+                        try:
+                            _ap._pool_result(_FakeFut([False, False, False]),
+                                             kill_mid="ab12", kill_ready=lambda: False)
+                        except AssertionError:
+                            pass
+                finally:
+                    _ap._KILL_MID_RUNNING_TIMEOUT_S = _saved_timeout
+                check(_exits == [1] and "KILL_MID seam fired" not in _cerr.getvalue()
+                      and "timeout" in _cerr.getvalue(),
+                      "C-WAL2 timeout exit 1 is distinct from the seam (stderr=%r)"
+                      % _cerr.getvalue()[:200])
             finally:
                 _os2._exit = _real_exit
         # Fail-before: the old code has no KILL_MID seam, so the run completes
@@ -3857,6 +3907,16 @@ def cwal_tests():
                 check(False, "C-WAL2 kill mid-encode (jobs=%d) interrupts the run (seam missed: encode "
                       "finished before the slice fired; run locally to confirm): rc=%s" % (jobs, rk.returncode))
                 continue
+            # rc 1 alone does not prove the seam: the worker-timeout branch also
+            # os._exit(1)s. The seam writes its own marker before exiting (#331).
+            try:
+                kill_text = open(kill_log, encoding="utf-8", errors="replace").read()
+            except OSError:
+                kill_text = ""
+            check(rk.returncode == 1 and "KILL_MID seam fired" in kill_text,
+                  "C-WAL2 kill mid-encode (jobs=%d) exits 1 through the seam, not a "
+                  "worker timeout (rc=%s log=%s)"
+                  % (jobs, rk.returncode, kill_text[-300:]))
             # Wait for the orphan workers' unjournaled commits to land: the
             # tree (hashes move while an encode is in flight) must read
             # identical 3 polls in a row. Records whether our tmp was ever

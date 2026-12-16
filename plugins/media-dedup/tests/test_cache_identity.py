@@ -374,18 +374,66 @@ class StaleVersions(unittest.TestCase):
         import scan as sc
         # report thumbnails carry the pipeline version in their file name, so
         # a re-scan never reuses a thumbnail from an older pipeline (P14: the
-        # pre-#266 writer could leave a truncated JPEG behind). The new
-        # version must therefore name every thumbnail differently.
+        # pre-#266 writer could leave a truncated JPEG behind). The test calls
+        # the REAL naming function used by write_html (scan.thumb_name) so a
+        # version dropped from the key fails here, instead of a copy of the
+        # formula that would stay green (#331).
+        self.assertTrue(callable(getattr(sc, "thumb_name", None)),
+                        "scan.py must expose thumb_name() (the report writer's "
+                        "real thumbnail naming function)")
         path = os.path.join("lib", "pic.jpg")
         size, mtime_ns = 12345, 1_600_000_000_000_000_000
-
-        def thumb_name(ver):
-            key = f"{ver}|{size}|{mtime_ns}|{path}"
-            return hashlib.sha1(key.encode()).hexdigest()[:16] + ".jpg"
-
-        self.assertNotEqual(thumb_name(sc.sl.THUMB_VERSION), thumb_name("2"),
+        cur = sc.thumb_name(path, size, mtime_ns, sc.sl.THUMB_VERSION)
+        old = sc.thumb_name(path, size, mtime_ns, "2")
+        self.assertNotEqual(cur, old,
                             "THUMB_VERSION must change after the #266 atomic-"
                             "write fix, or truncated pre-fix thumbnails are reused")
+        # the key must actually use the version, size and mtime fields
+        self.assertEqual(cur, sc.thumb_name(path, size, mtime_ns))
+        self.assertNotEqual(cur, sc.thumb_name(path, size, mtime_ns, "old-version"))
+        self.assertNotEqual(cur, sc.thumb_name(path, size + 1, mtime_ns))
+        self.assertNotEqual(cur, sc.thumb_name(path, size, mtime_ns + 1))
+
+    def test_write_html_uses_thumb_name(self):
+        """The report writer must call the SAME naming function the test pins:
+        monkeypatching sl.write_thumbnail lets write_html run on synthetic bytes
+        and the emitted <img src> must equal scan.thumb_name(...)."""
+        sys.path.insert(0, SCRIPTS)
+        import scan as sc
+        self.assertTrue(callable(getattr(sc, "thumb_name", None)),
+                        "scan.py must expose thumb_name()")
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_thumbname_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        img = os.path.join(tmp, "pic.jpg")
+        with open(img, "wb") as fh:
+            fh.write(b"\xff\xd8\xff\xd9")
+        out = os.path.join(tmp, "out")
+        os.makedirs(out)
+        st = os.stat(img)
+        want = sc.thumb_name(img, st.st_size, st.st_mtime_ns, sc.sl.THUMB_VERSION)
+        called = []
+        real_thumb = sc.sl.write_thumbnail
+
+        def fake_thumb(path, target, t=None):
+            called.append((path, target, t))
+            with open(target, "wb") as fh:
+                fh.write(b"thumb")
+
+        sc.sl.write_thumbnail = fake_thumb
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                sc.write_html(out, [{
+                    "tier": "exact", "metadata_hints": [],
+                    "members": [{"path": img, "keep": True, "w": 4, "h": 3,
+                                 "size": 1234, "codec": "jpeg", "dto": None,
+                                 "gps": False, "why": "same bytes"}]}], [])
+        finally:
+            sc.sl.write_thumbnail = real_thumb
+        with open(os.path.join(out, "report.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn("thumbs/" + want, html,
+                      "write_html must name the thumbnail with scan.thumb_name()")
+        self.assertEqual([os.path.basename(t[1]) for t in called], [want])
 
 
 if __name__ == "__main__":
