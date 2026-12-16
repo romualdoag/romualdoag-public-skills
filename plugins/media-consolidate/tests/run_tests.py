@@ -1129,6 +1129,260 @@ def test_stub_dedup_wiring(base):
     check(p.returncode == 0, "stub dedup undone (rc=%d)" % p.returncode)
 
 
+_SOCIAL_STUB_SCAN = """\
+import csv, hashlib, json, os, sys
+a = sys.argv
+assert '--no-social' not in a, 'social_scan must never see --no-social'
+out = a[a.index('--out') + 1]
+toks = list(a[1:])
+take = {'--out': 1, '--min-age': 1, '--quarantine': 1, '--ocr': 1,
+        '--exclude-list': 1, '--no-pixel': 0}
+pos, k = [], 0
+while k < len(toks):
+    t = toks[k]
+    if t.startswith('--'):
+        name = t.split('=', 1)[0]
+        n = take.get(name, 0)
+        k += 1 + (n if '=' not in t else 0)
+        continue
+    pos.append(t)
+    k += 1
+seen = set()
+roots = [r for r in (os.path.abspath(x) for x in pos if os.path.isdir(x))
+         if not (r in seen or seen.add(r))]
+os.makedirs(out, exist_ok=True)
+vids = []
+for r in roots:
+    for dp, dn, fn in os.walk(r):
+        for f in sorted(fn):
+            if f.endswith('.mp4'):
+                vids.append(os.path.join(dp, f))
+vids.sort()
+files = []
+for v in vids[:1]:
+    st = os.stat(v)
+    h = hashlib.sha256(open(v, 'rb').read()).hexdigest()
+    files.append({'path': v, 'size': st.st_size, 'mtime_ns': st.st_mtime_ns,
+                  'sha256': h, 'tier': 'confirmed', 'platform': 'stub',
+                  'action': 'quarantine', 'reason': 'stub', 'evidence': 'stub',
+                  'sidecars': [], 'width': 64, 'height': 64, 'duration': 1.0})
+json.dump({'version': 1, 'roots': roots, 'files': files, 'tool_versions': {}},
+          open(os.path.join(out, 'social_plan.json'), 'w'))
+with open(os.path.join(out, 'social_review.csv'), 'w', newline='') as fh:
+    w = csv.writer(fh)
+    w.writerow(['path', 'label', 'group', 'tier', 'action', 'reason', 'evidence'])
+    for f in files:
+        w.writerow([f['path'], '', 'stub', f['tier'], f['action'],
+                    f['reason'], f['evidence']])
+open(os.path.join(out, 'summary.txt'), 'w').write(
+    'stub social: %d confirmed\\n' % len(files))
+print('stub social scan ok: %d confirmed' % len(files))
+"""
+
+_SOCIAL_STUB_APPLY = """\
+import json, os, shutil, sys
+plan = sys.argv[1]
+d = os.path.dirname(plan)
+apply = '--apply' in sys.argv
+only = '--only' in sys.argv
+allow = '--allow-unreviewed' in sys.argv
+plan_data = json.load(open(plan))
+todo = [f for f in plan_data.get('files', []) if f.get('tier') == 'confirmed']
+if apply and not only and not allow and todo:
+    print('REFUSED: --apply without --only would quarantine %d unreviewed '
+          'confirmed file(s)' % len(todo))
+    sys.exit(1)
+moved = 0
+jf = open(os.path.join(d, 'journal.jsonl'), 'a') if apply else None
+try:
+    for f in plan_data.get('files', []):
+        src = f['path']
+        dst = None
+        for r in plan_data.get('roots', []):
+            if src.startswith(r + os.sep):
+                dst = os.path.join(r, '_social_stamp',
+                                  os.path.relpath(src, r))
+                break
+        if dst is None:
+            print('REFUSED - outside roots: %s' % src)
+            continue
+        if apply:
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.move(src, dst)
+            jf.write(json.dumps({'action': 'apply', 'unit': 'social:' + src,
+                                 'src': src, 'dst': dst}) + '\\n')
+            moved += 1
+        else:
+            print('[dry-run] quarantine %s -> %s' % (src, dst))
+            moved += 1
+finally:
+    if jf is not None:
+        jf.close()
+open(os.path.join(d, 'mapping.csv'), 'w').write('src,dst\\n')
+print('%s: %d file(s) quarantined, 0 refused'
+      % ('done' if apply else 'would quarantine', moved))
+"""
+
+_SOCIAL_STUB_UNDO = """\
+import json, os, shutil, sys
+journal = sys.argv[1]
+dry = '--dry-run' in sys.argv
+recs = []
+if os.path.exists(journal):
+    recs = [json.loads(l) for l in open(journal) if l.strip()]
+live = [r for r in recs if r.get('action') == 'apply']
+if dry:
+    print('would restore %d file(s)' % len(live))
+    sys.exit(0)
+for r in live:
+    os.makedirs(os.path.dirname(r['src']), exist_ok=True)
+    shutil.move(r['dst'], r['src'])
+print('restored %d file(s)' % len(live))
+"""
+
+
+def _social_stub_skill(base, tag):
+    """Stub media-dedup WITH the social-stamp scripts (issue #290).
+
+    social_scan.py lists the first .mp4 under the roots as one `confirmed`
+    row; social_apply.py quarantines it to <root>/_social_stamp/ with a
+    journal; social_undo.py restores it. No ffmpeg, no HOME writes.
+    """
+    d = os.path.join(base, "social-stub-%s" % tag, "media-dedup")
+    scripts = os.path.join(d, "scripts")
+    os.makedirs(scripts, exist_ok=True)
+    with open(os.path.join(d, "SKILL.md"), "w", encoding="utf-8") as fh:
+        fh.write("---\nname: media-dedup\n"
+                 "description: stub sibling with social-stamp for media-consolidate tests\n"
+                 "metadata:\n  version: \"0.1.0\"\n---\n")
+    with open(os.path.join(scripts, "scan.py"), "w", encoding="utf-8") as fh:
+        fh.write("import json,os,sys\n"
+                 "a=sys.argv\nout=a[a.index('--out')+1]\n"
+                 "os.makedirs(out,exist_ok=True)\n"
+                 "json.dump({'schema':2,'tool':'media-dedup','manifest':[],'groups':[],"
+                 "'version':'0.1.0'},open(os.path.join(out,'plan.json'),'w'))\n"
+                 "open(os.path.join(out,'summary.txt'),'w').write('stub dedup\\n')\n"
+                 "print('stub dedup scan ok')\n")
+    with open(os.path.join(scripts, "social_scan.py"), "w",
+              encoding="utf-8") as fh:
+        fh.write(_SOCIAL_STUB_SCAN)
+    with open(os.path.join(scripts, "social_apply.py"), "w",
+              encoding="utf-8") as fh:
+        fh.write(_SOCIAL_STUB_APPLY)
+    with open(os.path.join(scripts, "social_undo.py"), "w",
+              encoding="utf-8") as fh:
+        fh.write(_SOCIAL_STUB_UNDO)
+    with open(os.path.join(scripts, "apply.py"), "w", encoding="utf-8") as fh:
+        fh.write("import os,sys\n"
+                 "d=os.path.dirname(sys.argv[1])\n"
+                 "open(os.path.join(d,'journal.jsonl'),'a').write('{\"action\": \"apply\"}\\n')\n"
+                 "print('stub dedup apply ok')\n")
+    with open(os.path.join(scripts, "undo.py"), "w", encoding="utf-8") as fh:
+        fh.write("print('stub dedup undo ok')\n")
+    return os.path.join(base, "social-stub-%s" % tag)
+
+
+def test_dedup_social_subflow(base):
+    """SOCIAL-STAMP #290: the dedup stage runs the social sub-step.
+
+    Fail-before: on the pre-#290 code the dedup stage never invokes the
+    social scripts, so no social_plan.json, no _social_stamp/ quarantine and
+    no social undo chaining exist (every check below fails there for that
+    behavioural reason, not for a missing name).
+    """
+    src = os.path.join(base, "t-soc", "src")
+    os.makedirs(src, exist_ok=True)
+    with open(os.path.join(src, "clip.mp4"), "wb") as fh:
+        fh.write(b"fake-video-bytes-for-social-stamp-test")
+    dest = os.path.join(base, "t-soc", "dest")
+    stub = _social_stub_skill(base, "run")
+    state = init_state(base, "t-soc-state", [src], dest,
+                       skips=("repair", "sensitive", "convert"),
+                       extra=("--skills-dir", stub), min_age="0")
+    stage_flow(state, "intake")
+    stage_flow(state, "dedup")
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    social = st["stages"]["dedup"]["scan"].get("social") or {}
+    check(social.get("status") == "ran", "social sub-step ran (got %r)" % (social,))
+    check(social.get("confirmed") == 1 and social.get("likely") == 0,
+          "social counts 1 confirmed / 0 likely (got %r)" % (social,))
+    work = st["config"]["work"]
+    stamped = os.path.join(work, "src", "_social_stamp", "clip.mp4")
+    check(os.path.isfile(stamped), "_social_stamp/ quarantine holds clip.mp4")
+    check(not os.path.exists(os.path.join(work, "src", "clip.mp4")),
+          "quarantined file left the work root")
+    pdir = os.path.join(state, "plans", "02-dedup")
+    check(os.path.isfile(os.path.join(pdir, "social", "social_plan.json")),
+          "social plan kept under plans/02-dedup/social/")
+    check(os.path.isfile(os.path.join(pdir, "journal.jsonl")),
+          "dedup sibling journal kept")
+    check(os.path.isfile(os.path.join(pdir, "social", "journal.jsonl")),
+          "social sub-step journal kept separate")
+    with open(os.path.join(pdir, "dryrun.txt"), encoding="utf-8") as fh:
+        dry = fh.read()
+    check("social-stamp sub-step" in dry, "dry-run text shows the social sub-step")
+    # global undo chains social_undo.py and the token binds both journals
+    p = con("undo", "--state", state, "--to", "dedup", "--dry-run")
+    check(p.returncode == 0, "undo dry-run ok (rc=%d)" % p.returncode)
+    check("dedup (social-stamp) undo dry-run" in (p.stdout or ""),
+          "undo dry-run shows the social-stamp leg")
+    tok = token_of(p)
+    check(bool(tok), "undo dry-run printed a token")
+    with open(os.path.join(pdir, "social", "journal.jsonl"), "a",
+               encoding="utf-8") as fh:
+        fh.write('{"evil": "external-edit"}\n')
+    p = con("undo", "--state", state, "--to", "dedup", "--confirm", tok or "x")
+    check(p.returncode == 6, "edited social journal -> exit 6 (rc=%d)" % p.returncode)
+    p = con("undo", "--state", state, "--to", "dedup", "--dry-run")
+    tok = token_of(p)
+    check(bool(tok), "re-dry-run printed a token after the refusal")
+    p = con("undo", "--state", state, "--to", "dedup", "--confirm", tok or "x")
+    check(p.returncode == 0, "undo confirm restores (rc=%d: %s)"
+          % (p.returncode, (p.stderr or "")[-300:]))
+    check(os.path.isfile(os.path.join(work, "src", "clip.mp4")),
+          "social undo restored clip.mp4 to the work root")
+    # --no-social opts the stage out: no plan, no quarantine, undo unaffected
+    src2 = os.path.join(base, "t-soc-ns", "src")
+    os.makedirs(src2, exist_ok=True)
+    with open(os.path.join(src2, "clip.mp4"), "wb") as fh:
+        fh.write(b"fake-video-bytes-for-social-stamp-test")
+    state2 = init_state(base, "t-soc-ns-state", [src2],
+                        os.path.join(base, "t-soc-ns", "dest"),
+                        skips=("repair", "sensitive", "convert"),
+                        extra=("--skills-dir", stub), min_age="0")
+    stage_flow(state2, "intake")
+    stage_flow(state2, "dedup", scan_opts=("--no-social",))
+    with open(os.path.join(state2, "consolidate.json"), encoding="utf-8") as fh:
+        st2 = json.load(fh)
+    check((st2["stages"]["dedup"]["scan"].get("social") or {}).get("status") == "disabled",
+          "--no-social recorded as disabled")
+    check(not os.path.exists(os.path.join(state2, "plans", "02-dedup", "social")),
+          "no social subdir under --no-social")
+    p = con("undo", "--state", state2, "--to", "dedup", "--dry-run")
+    check(p.returncode == 0, "undo dry-run without social ok (rc=%d)" % p.returncode)
+    check("social-stamp" not in (p.stdout or ""),
+          "undo dry-run shows no social leg under --no-social")
+    # a sibling without the scripts degrades to unsupported, stage still green
+    old = make_stub_skill(base, "media-dedup", version="0.1.0")
+    src3 = os.path.join(base, "t-soc-old", "src")
+    os.makedirs(src3, exist_ok=True)
+    with open(os.path.join(src3, "clip.mp4"), "wb") as fh:
+        fh.write(b"fake-video-bytes-for-social-stamp-test")
+    state3 = init_state(base, "t-soc-old-state", [src3],
+                        os.path.join(base, "t-soc-old", "dest"),
+                        skips=("repair", "sensitive", "convert"),
+                        extra=("--skills-dir", old), min_age="0")
+    stage_flow(state3, "intake")
+    stage_flow(state3, "dedup")
+    with open(os.path.join(state3, "consolidate.json"), encoding="utf-8") as fh:
+        st3 = json.load(fh)
+    check((st3["stages"]["dedup"]["scan"].get("social") or {}).get("status") == "unsupported",
+          "old sibling recorded as unsupported")
+    check(st3["stages"]["dedup"]["status"] == "applied",
+          "dedup still applies with an old sibling")
+
+
 def _undo211_stub_state(base, tag, stages=("dedup", "organize")):
     """Minimal applied state with stub undos (no fixtures/ffmpeg needed)."""
     vers = {"media-dedup": "0.1.0", "media-organize": "0.1.0",
@@ -1630,7 +1884,8 @@ def main():
                    test_intake_parallel_jobs,
                    test_win_placeholder,
                    test_stale, test_missing_sibling, test_incompatible_sibling,
-                   test_stub_dedup_wiring, test_undo_global_gates,
+                   test_stub_dedup_wiring, test_dedup_social_subflow,
+                   test_undo_global_gates,
                    test_progress_streams_prefixed,
                    test_doctor_merge, test_denylist,
                    test_free_space, test_space_plan, test_photoslibrary_refused, test_inplace_default,

@@ -41,7 +41,7 @@ holds back its whole capture unit. Forwarding
 stays explicit (no auto): the final report prints the count + the re-scan hint
 with the absolute `repair-list.csv` path (sibling scans inherit the caller's cwd).
 
-## 2 dedup
+## 2 dedup (+social-stamp sub-step, #290)
 
 `scan.py WORK/<label>... --out plans/02-dedup [--reference R...] --min-age M`
 (float minutes). Outputs `plan.json` (schema 2 + manifest), `report.html`,
@@ -50,6 +50,24 @@ losers with sidecars + Live partner go to `WORK/<label>/_duplicados/<rel>`.
 Needs media-dedup on `main` (or `--skills-dir` to it); otherwise `init`
 refuses with the install command unless the stage is skipped (warn: duplicates
 get `_0001` names, no date evidence from copies).
+
+Decision (#290, tier L): the social-stamp flow is a sub-step of this stage,
+not its own skill or stage (no plan-dir renumbering; sibling quarantine/undo
+machinery is reused as-is). Position: inside dedup, before organize (stamped
+re-downloads leave before organize names anything). `scan dedup` also runs
+`social_scan.py` into `plans/02-dedup/social/` (same roots/refs/min-age, plus
+`--exclude-list`/`--no-pixel`/`--ocr` passthrough); `dry-run` appends the
+social dry-run (confirmed tiers only) to `dryrun.txt`, so the same confirm
+token binds both plans; the stage question asks the user to review
+`social_review.csv`, and `apply` runs the dedup apply first, then the social
+one with `--allow-unreviewed` (the dry-run review + the explicit yes to the
+token IS the #289 review; `likely` rows never move - without `--only` the
+sibling selects confirmed rows only; dedup runs first because a social move
+only refuses its own file, while a dedup move after a social one would void
+the whole group). `--no-social` opts the stage
+out; a media-dedup without the social scripts degrades to `unsupported`
+(stage still green). `undo --to` chains `social_undo.py` (social journal
+first, reverse of apply) and binds both journals in the token.
 
 ## 3 organize
 
@@ -88,7 +106,7 @@ planned bytes + 2x the largest item + 1 GiB margin.
   after full undo (copy mode).
 - I2 Live still + motion end in DEST with the same name stem; convert still
   classifies the motion part `never`; sensitive still excludes the unit.
-- I3 nothing under `_duplicados/`, `_sensivel/`, `_quarentena/`,
+- I3 nothing under `_duplicados/`, `_social_stamp/`, `_sensivel/`, `_quarentena/`,
   `media-convert-backup/` is scanned by a later stage.
 - I4 a `.nsfw` unit keeps the marker on every member through organize re-runs.
 
@@ -99,7 +117,8 @@ skill, the Claude Code plugin layout (marketplace cache: one folder per
 plugin, each versioned - verified #252, newest version first), then the
 repo checkout. Minimum versions: repair 0.1.0,
 dedup 0.1.0, organize 0.1.0, sensitive 0.2.0, convert 0.1.0. Plan checks:
-dedup schema 2 + manifest/groups; organize schema 1 + tool media-organize;
+dedup schema 2 + manifest/groups (plus the social sub-step plan version 1 +
+files when it ran); organize schema 1 + tool media-organize;
 sensitive schema 1 + tool media-sensitive; convert version 1 + tool_versions.
 Capabilities are probed from script text / file presence (`--min-age`,
 `--include-sensitive`, `.nsfw`, S09 `exclusion.py`, N4b rule), never guessed.

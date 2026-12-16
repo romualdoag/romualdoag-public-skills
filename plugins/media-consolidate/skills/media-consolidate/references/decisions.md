@@ -19,7 +19,7 @@ explicit yes.
 Pipeline order (each stage needs the previous one done):
 
 ```
-0 intake -> 1 repair (diagnose) -> 2 dedup -> 3 organize -> 4 sensitive -> 5 convert
+0 intake -> 1 repair (diagnose) -> 2 dedup (+social-stamp) -> 3 organize -> 4 sensitive -> 5 convert
 ```
 
 `media-consolidate` is a thin state machine: no media logic of its own, never

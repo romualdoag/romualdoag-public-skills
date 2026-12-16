@@ -1,6 +1,6 @@
 ---
 name: media-dedup
-description: Find duplicate photos and videos by CONTENT, not by name - identical bytes, or the same picture/video re-encoded, resized, converted (HEIC vs JPEG), recompressed (WhatsApp, Google) or EXIF-rotated - and quarantine the redundant copies. Every group gets one keeper chosen by an explicit, explained rule (reference folder, most pixels, bit depth, camera original, dated copy, real codec, bitrate, Live Photo, richer metadata incl. sidecar people tags, older date, clean file name); sidecars (.xmp/.aae/Takeout .json) and Live Photo partners move together. Bursts, edits, crops, filters and trimmed videos are only listed as "related", never moved. Use when the user wants to find or remove duplicate/similar photos or videos, merge libraries, or free space safely. Plan -> review report.html -> apply to _duplicados/ -> undo; never deletes, never touches reference folders.
+description: Find duplicate photos and videos by CONTENT, not by name - identical bytes, or the same picture/video re-encoded, resized, converted (HEIC vs JPEG), recompressed (WhatsApp, Google), EXIF-rotated, or re-downloaded with a burned-in network watermark (TikTok/Reels/Kwai downloads, selo/marca d'água) - and quarantine the redundant copies. Every group gets one keeper chosen by an explicit, explained rule (reference folder, most pixels, bit depth, camera original, dated copy, real codec, bitrate, Live Photo, richer metadata incl. sidecar people tags, older date, clean file name); sidecars (.xmp/.aae/Takeout .json) and Live Photo partners move together. Bursts, edits, crops, filters and trimmed videos are only listed as "related", never moved. Use when the user wants to find or remove duplicate/similar photos or videos, merge libraries, or free space safely. Plan -> review report.html -> apply to _duplicados/ -> undo; never deletes, never touches reference folders.
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; ffmpeg able to read HEIC is recommended. scripts/check_prereqs.sh checks them.
 metadata:
@@ -153,6 +153,10 @@ sight unseen. Files go to `<root>/_social_stamp/`
 (or `--quarantine DIR`) with their sidecars, SHA-256 verified, journaled,
 never overwriting; stale files are refused whole and re-running is idempotent.
 Sibling scans (dedup, organize, sensitive, convert) skip `_social_stamp/`.
+media-consolidate runs this section as a sub-step of its dedup stage (scan,
+then dry-run, then apply with the same confirm token; `undo --to dedup` chains
+`social_undo.py`): the standalone commands above stay the reference for
+reviewing `likely` rows, which the pipeline never moves on its own.
 
 ### 3. Review report.html with the user
 Open `PLAN_DIR/report.html` (or show `summary.txt` + `report.csv`). Explain the three levels:

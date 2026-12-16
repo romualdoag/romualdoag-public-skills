@@ -266,6 +266,20 @@ class VerifiedPlatformTest(unittest.TestCase):
         self.assertEqual(tier, "likely")
 
 
+class TriggerTextTest(unittest.TestCase):
+    def test_description_fires_on_stamp_requests(self):
+        # Issue #290: agent routing keys off the description - a request like
+        # "tira os vídeos baixados do TikTok" must match it. Fail-before: the
+        # pre-#290 description names WhatsApp/Google re-encodes but no
+        # watermark/re-download wording, so none of these match.
+        path = os.path.join(HERE, os.pardir, "skills", "media-dedup", "SKILL.md")
+        with open(os.path.normpath(path), encoding="utf-8") as fh:
+            text = fh.read()
+        desc = text.split("description:", 1)[1].splitlines()[0].lower()
+        for want in ("tiktok", "marca d", "selo", "download", "reels"):
+            self.assertIn(want, desc, "description lacks trigger word %r" % want)
+
+
 class ApplyUnreviewedTest(unittest.TestCase):
     """Issue #289: without --only, --apply moved every confirmed row with no
     reviewed labels. Now --apply refuses unreviewed rows: re-run with
@@ -710,6 +724,55 @@ class EndToEndTest(unittest.TestCase):
                  plan, "--only", labels, "--quarantine", q, "--apply"])
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("stale", (r.stdout + r.stderr).lower())
+
+
+@unittest.skipUnless(have_tools(), "ffmpeg/ffprobe missing")
+class ExcludeListTest(unittest.TestCase):
+    def test_exclude_list_holds_files_out(self):
+        # Issue #290: the consolidate repair-first flow forwards --exclude-list
+        # to the social scan too. A listed file is held out (never listed) and
+        # a list entry matching nothing is reported, never silently ignored.
+        tmp = tempfile.mkdtemp(prefix="social-excl-")
+        old_home, old_xdg = os.environ.get("HOME"), os.environ.get("XDG_CACHE_HOME")
+        os.environ["HOME"] = tmp  # P7: never touch the real home/cache
+        os.environ["XDG_CACHE_HOME"] = os.path.join(tmp, "cache")
+        try:
+            lib = os.path.join(tmp, "lib")
+            os.makedirs(lib)
+            dl = os.path.join(lib, "snaptik_holdout.mp4")
+            ff("-f", "lavfi", "-i", "color=gray:size=320x240:duration=2:rate=25",
+               "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "5", dl)
+            plain = os.path.join(lib, "plain.mp4")
+            ff("-f", "lavfi", "-i", "color=gray:size=320x240:duration=2:rate=25",
+               "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "5", plain)
+            lst = os.path.join(tmp, "excl.txt")
+            with open(lst, "w", encoding="utf-8") as fh:
+                fh.write(dl + "\n")
+                fh.write("missing/never-there.mp4\n")
+            out = os.path.join(tmp, "plan")
+            r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_scan.py"),
+                     lib, "--out", out, "--min-age", "0",
+                     "--exclude-list", lst], env=test_env())
+            self.assertEqual(
+                r.returncode, 0, "social_scan failed:\n%s\n%s" % (r.stdout, r.stderr[-2000:]))
+            with open(os.path.join(out, "social_plan.json"), encoding="utf-8") as fh:
+                plan = json.load(fh)
+            self.assertEqual(plan["options"]["exclude_list"], os.path.abspath(lst))
+            self.assertEqual(len(plan["options"]["exclude_list_unmatched"]), 1)
+            paths = [f["path"] for f in plan["files"]]
+            self.assertNotIn(dl, [os.path.abspath(p) for p in paths])
+            self.assertNotIn(os.path.basename(dl),
+                             [os.path.basename(p) for p in paths])
+        finally:
+            if old_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = old_home
+            if old_xdg is None:
+                os.environ.pop("XDG_CACHE_HOME", None)
+            else:
+                os.environ["XDG_CACHE_HOME"] = old_xdg
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
