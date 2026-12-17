@@ -26,7 +26,7 @@ name: evals
 # for that run only.
 #
 # Cases use static synthetic fixtures committed under
-# `plugins/<name>/evals/fixture/` — no scaffold scripts. (The tool has no
+# `plugins/<name>/fixture/` — no scaffold scripts. (The tool has no
 # filename convention that wires `scaffold.sh` into prompt.md-style cases, and
 # static fixtures are deterministic, free, and reviewable. The agent locates
 # them with Glob from the repo root; every run starts in the repo root.)

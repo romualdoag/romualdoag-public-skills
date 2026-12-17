@@ -19,5 +19,6 @@ __pycache__/
 # behavioural eval fixtures are synthetic and committed (see plan/SKILL-EVALS-SPEC.md);
 # the media extensions above stay ignored everywhere else
 !plugins/*/evals/fixture/**
+!plugins/*/fixture/**
 # eval run outputs are local artifacts (uploaded by CI, never committed)
 plugins/*/evals/results/
