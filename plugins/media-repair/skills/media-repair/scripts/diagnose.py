@@ -41,6 +41,10 @@ import struct
 import subprocess
 import sys
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import medialib as ml  # noqa: E402
+
 APPLE_VIDEO_OK = {"h264", "hevc", "prores", "mjpeg", "mpeg4", "h263", "svq3"}
 APPLE_AUDIO_OK = {"aac", "mp3", "alac", "ac3", "eac3", "pcm_s16le", "pcm_s16be",
                   "pcm_s24le", "pcm_s24be", "pcm_s32le", "pcm_f32le", "pcm_u8",
@@ -281,8 +285,8 @@ def apple_playable(path):
 
 
 def _fix_stdio():
-    # same as medialib.fix_stdio() (this script is stdlib-only, no medialib
-    # import): never crash printing a non-ASCII path on a native Windows console.
+    # same as medialib.fix_stdio(): never crash printing a non-ASCII path on a
+    # native Windows console.
     for _s in (sys.stdout, sys.stderr):
         _rec = getattr(_s, "reconfigure", None)
         if _rec is not None:
@@ -316,6 +320,7 @@ def main():
         print(__doc__)
         sys.exit(2)
     path = args[0]
+    ml.refuse_if_photos_library(path, what="input file")
     if not os.path.isfile(path):
         print(f"not a file: {path}", file=sys.stderr)
         sys.exit(2)

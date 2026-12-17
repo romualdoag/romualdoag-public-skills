@@ -107,6 +107,10 @@ def main():
             rc, out = run("scan.py", os.path.join(tmp, "ok"), "--out",
                            os.path.join(lib, "Y.PhotosLibrary", "o"))
             refused("scan --out inside library", rc, out, before, snap(tmp))
+        # diagnose.py is read-only but must not read inside the bundle either
+        before = snap(tmp)
+        rc, out = run("diagnose.py", a, "--json")
+        refused("diagnose input inside library", rc, out, before, snap(tmp))
         before = snap(tmp)
         rc, out = run("scan.py", os.path.join(tmp, "ok"), "--out", os.path.join(tmp, "scan-ok"))
         check(rc == 0 and "Photos library" not in out,
