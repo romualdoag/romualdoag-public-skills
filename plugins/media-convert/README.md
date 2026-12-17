@@ -57,6 +57,7 @@ Live Photos (N4, com `ContentIdentifier`) e provável Live/motion do Google Take
 Dolby Vision (N5), vídeo espacial (N6), câmera lenta (> 61 fps, N7), arquivos com identificador Apple
 (N8), `*.photoslibrary` (N1), pastas de referência (N2), placeholders de nuvem e arquivos recentes
 (`--min-age`, N3). Interrompidos/inclassificáveis vão para `repair-first` (media-repair diagnostica).
+Uma `*.photoslibrary` é recusada antes de qualquer leitura (nem listar/stat): oriente a exportar os originais primeiro (Fotos > Exportar originais não modificados, com Exportar XMP, ou `osxphotos`) e converta a pasta exportada.
 
 Legendas bitmap (DVD/PGS/DVB) só com `--extract-bitmap-subs`: vão para `<nome>.<idioma>.mks` ao lado do MP4
 (cópia exata, verificada, desfeita pelo undo). Vídeo entrelaçado nunca vira HEVC (regra V6). No macOS, cada arquivo
