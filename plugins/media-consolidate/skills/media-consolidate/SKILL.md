@@ -57,8 +57,9 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
 
 0. **First reply (mandatory, before any question):** if the user names a `.photoslibrary` path (or one inside it), refuse
    from the path text alone per golden rule 6 (no Read/Glob/Grep/Bash contact with the bundle or its folder, no prerequisite
-   check first) and ask for an exported folder; stop there. Otherwise open with "I'll run the media-consolidate pipeline:
-   intake -> repair -> dedup -> organize -> sensitive -> convert, with a dry-run and your explicit yes before every stage."
+   check first) and ask for an exported folder; stop there. Otherwise start EVERY run with the pipeline sentence (in the user's language, whatever the
+   prompt language): "I'll run the media-consolidate pipeline: intake -> repair -> dedup -> organize ->
+   sensitive -> convert, with a dry-run and your explicit yes before every stage." Do not skip this sentence.
    Then run `bash scripts/check_prereqs.sh --json` FIRST, report what is ok or missing (the install plan), ask before any install,
    and ask the first missing detail (one question at a time).
 1. **Sources**: which folders / Takeout zips / Apple exports; label each.
