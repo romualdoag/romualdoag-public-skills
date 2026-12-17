@@ -83,7 +83,12 @@ download_mirrors() { # <dest> <leaf> <max-time> : 0 when one mirror yields the f
   _dm_dest="$1"; _dm_leaf="$2"; _dm_max="$3"
   for _dm_url in $(tool_urls "$_dm_leaf"); do
     say "downloading $_dm_leaf from $_dm_url"
-    if curl -sSL --retry 3 --max-time "$_dm_max" -o "$_dm_dest" "$_dm_url"; then
+    # -f: an HTTP error (503 maintenance page etc.) must count as a mirror
+    # failure and move on (#362: gyan.dev served a 503 page and the old
+    # no-f curl "succeeded", so the fallback never ran). No --retry here:
+    # curl would honor a Retry-After and sleep for minutes; the mirror list
+    # is the retry strategy.
+    if curl -fsSL --max-time "$_dm_max" -o "$_dm_dest" "$_dm_url"; then
       return 0
     fi
     say "mirror failed: $_dm_url (trying next)"
@@ -102,28 +107,33 @@ diag_pin() { # <path> <leaf> : one-line want-vs-got for the log (public hashes o
   say "integrity $2: want [$_dp_exp], got [$_dp_got]"
 }
 
-# --- 3. ffmpeg + ffprobe (Gyan full build 9.0.2, versioned/immutable URL like
-# win-setup.ps1: libx264/libx265/libvmaf/zscale, like the Linux CI) ---
-FFMPEG_URL="https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build.7z"
+# --- 3. ffmpeg + ffprobe (Gyan full build 9.0.2 via tools.json mirrors: gyan.dev
+# first, the byte-identical GyanD/codexffmpeg GitHub release as fallback —
+# issue #362: gyan.dev was down with HTTP 503 for hours and blocked all
+# Windows CI; libx264/libx265/libvmaf/zscale, like the Linux CI) ---
 need curl
 SEVEN="$(command -v 7z 2>/dev/null || true)"
 [ -n "$SEVEN" ] || SEVEN="/c/Program Files/7-Zip/7z.exe"
 if [ ! -x "$SEVEN" ] && ! command -v 7z >/dev/null 2>&1; then
   say "7z not found ($SEVEN)"; fail=1
 else
-  if verify_pin "$WORK/ffmpeg.7z" "ffmpeg.7z"; then
-    say "reusing cached verified ffmpeg full build"
-  else
-    if [ -f "$WORK/ffmpeg.7z" ]; then
-      say "discarding ffmpeg.7z (checksum failed), redownloading..."
-      rm -f "$WORK/ffmpeg.7z"
-    fi
-    say "downloading Gyan ffmpeg full build..."
-    curl -sSL --retry 3 --max-time 600 -o "$WORK/ffmpeg.7z" "$FFMPEG_URL" \
-      || { say "ffmpeg download failed"; fail=1; }
-    if [ $fail -eq 0 ]; then
-      verify_pin "$WORK/ffmpeg.7z" "ffmpeg.7z" \
-        || { diag_pin "$WORK/ffmpeg.7z" "ffmpeg.7z"; say "ffmpeg checksum mismatch (deleted), refusing"; rm -f "$WORK/ffmpeg.7z"; fail=1; }
+  tool_urls "ffmpeg.7z" >/dev/null 2>&1 \
+    || { say "cannot read the ffmpeg URL(s) from $TOOLS_JSON"; fail=1; }
+  if [ $fail -eq 0 ]; then
+    if verify_pin "$WORK/ffmpeg.7z" "ffmpeg.7z"; then
+      say "reusing cached verified ffmpeg full build"
+    else
+      if [ -f "$WORK/ffmpeg.7z" ]; then
+        say "discarding ffmpeg.7z (checksum failed), redownloading..."
+        rm -f "$WORK/ffmpeg.7z"
+      fi
+      say "downloading Gyan ffmpeg full build..."
+      download_mirrors "$WORK/ffmpeg.7z" "ffmpeg.7z" 600 \
+        || { say "ffmpeg download failed"; fail=1; }
+      if [ $fail -eq 0 ]; then
+        verify_pin "$WORK/ffmpeg.7z" "ffmpeg.7z" \
+          || { diag_pin "$WORK/ffmpeg.7z" "ffmpeg.7z"; say "ffmpeg checksum mismatch (deleted), refusing"; rm -f "$WORK/ffmpeg.7z"; fail=1; }
+      fi
     fi
   fi
   if [ $fail -eq 0 ]; then

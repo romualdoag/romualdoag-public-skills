@@ -1,5 +1,5 @@
 {
-  "_note": "Pinned portable Windows tools for win-setup.ps1 (issue #240). Every download is verified by exact byte size AND SHA-256 before any extraction; a mismatch is deleted and refused (fail-closed), like fetch_models.py/models.json. ffmpeg uses versioned Gyan URLs (immutable files; the rolling ffmpeg-release-* URLs change upstream within hours, so they must never be pinned). Refresh: bump the version in the URLs below, re-download, check the archive opens and the exe runs, update sha256+size. exiftool is version-pinned upstream (13.68), so its pin only changes with the version in $ExiftoolUrls. This file is byte-identical in media-organize and media-convert (tests/test_win_setup_integrity.py enforces it); tests/ci/windows.sh reads the organize copy.",
+  "_note": "Pinned portable Windows tools for win-setup.ps1 (issue #240). Every download is verified by exact byte size AND SHA-256 before any extraction; a mismatch is deleted and refused (fail-closed), like fetch_models.py/models.json. ffmpeg uses versioned Gyan URLs (immutable files; the rolling ffmpeg-release-* URLs change upstream within hours, so they must never be pinned); each is mirrored byte-identical on the GyanD/codexffmpeg GitHub release tag 9.0.2 (same SHA pin) as a fallback for gyan.dev outages (#362). Refresh: bump the version in the URLs below, re-download, check the archive opens and the exe runs, update sha256+size. exiftool is version-pinned upstream (13.68), so its pin only changes with the version in $ExiftoolUrls. This file is byte-identical in media-organize and media-convert (tests/test_win_setup_integrity.py enforces it); tests/ci/windows.sh reads the organize copy.",
   "pinned_on": "2026-12-15",
   "tools": [
     {
@@ -18,7 +18,8 @@
       "file": "ffmpeg.zip",
       "version": "9.0.2",
       "urls": [
-        "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip"
+        "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip",
+        "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip"
       ],
       "sha256": "60f467265b1e312373dbcd92200c2618a74850f98d3d078e94296bb3fa2047ba",
       "size": 114768076
@@ -28,7 +29,8 @@
       "file": "ffmpeg.7z",
       "version": "9.0.2",
       "urls": [
-        "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build.7z"
+        "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build.7z",
+        "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-full_build.7z"
       ],
       "sha256": "f0e46253c70dfe902bac915dfb4224f0cf1b7c6eeab9da2ccc9a5581f9a71b13",
       "size": 168971636

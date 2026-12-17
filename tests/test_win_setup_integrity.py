@@ -178,10 +178,26 @@ def t_urls_match_manifest(fail):
     if re.search(r"https://[^\s\"]*ffmpeg-release-", sh):
         fail("windows.sh still uses a rolling ffmpeg-release-* URL "
              "(pin would rot; use the versioned packages/ URL)")
-    m = re.search(r'^FFMPEG_URL="([^"]+)"', sh, re.M)
-    if not m or m.group(1) not in manifest_urls:
-        fail("windows.sh FFMPEG_URL must be a tools.json URL, got %r"
-             % (m.group(1) if m else None))
+    # #362: gyan.dev served HTTP 503 for hours and blocked every Windows job;
+    # ffmpeg must go through the tools.json mirror list (gyan.dev then the
+    # byte-identical GyanD GitHub release), never a single hardcoded URL.
+    if re.search(r'^FFMPEG_URL=', sh, re.M):
+        fail("windows.sh still hardcodes FFMPEG_URL (ffmpeg must use the "
+             "tools.json mirror list via download_mirrors, #362)")
+    if "ffmpeg.7z" not in sh:
+        fail("windows.sh must download ffmpeg.7z via download_mirrors "
+             "(tools.json mirror list, #362)")
+    try:
+        with open(TOOLS_ORGANIZE, encoding="utf-8") as fh:
+            ff_tools = [t for t in json.load(fh)["tools"]
+                        if t["file"] in ("ffmpeg.zip", "ffmpeg.7z")]
+    except (OSError, ValueError) as exc:
+        fail("cannot read organize tools.json: %s" % exc)
+        return
+    for t in ff_tools:
+        if len(t.get("urls") or []) < 2:
+            fail("tools.json %s needs the GitHub-release fallback after "
+                 "gyan.dev (#362), got %r" % (t.get("file"), t.get("urls")))
     # single source of truth (issue #297): the exiftool download URL must
     # come from tools.json, never hardcoded in windows.sh (the old
     # sourceforge.net/.../download redirector was not a manifest pin).

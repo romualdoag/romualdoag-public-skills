@@ -59,16 +59,18 @@ $ExiftoolUrls = @(
     "https://sinalbr.dl.sourceforge.net/project/exiftool/exiftool-13.68_64.zip",
     "https://downloads.sourceforge.net/project/exiftool/exiftool-13.68_64.zip"
 )
-# ffmpeg: Gyan publishes only via gyan.dev (single host, no regional mirrors),
-# so resilience there is retry/timeout/visible-progress + skip-if-present
-# through the same multi-URL downloader, for both variants. The URLs below
-# are VERSIONED (immutable files): the rolling ffmpeg-release-* URLs change
+# ffmpeg: Gyan's builds are versioned/immutable files; each is mirrored
+# byte-identical on the GyanD/codexffmpeg GitHub release tag 9.0.2 (same
+# SHA-256 pin) as the fallback when gyan.dev is down (#362: HTTP 503 for
+# hours blocked Windows CI). The rolling ffmpeg-release-* URLs change
 # upstream within hours, so a SHA-256 pin on them rots immediately (#240).
 $FfmpegEssentialsUrls = @(
-    "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip"
+    "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-essentials_build.zip",
+    "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-essentials_build.zip"
 )
 $FfmpegFullUrls = @(
-    "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build.7z"
+    "https://www.gyan.dev/ffmpeg/builds/packages/ffmpeg-9.0.2-full_build.7z",
+    "https://github.com/GyanD/codexffmpeg/releases/download/9.0.2/ffmpeg-9.0.2-full_build.7z"
 )
 
 # Integrity pins (issue #240): exact size + SHA-256 per archive, manifest
@@ -191,11 +193,13 @@ function Invoke-CurlDownload {
         if (Test-CurlRetryAllErrors) {
             & $script:Curl -L --fail --progress-bar `
                 --retry 5 --retry-all-errors --retry-delay 5 `
+                --retry-max-time 120 `
                 --connect-timeout 30 --max-time 900 `
                 -o $DestFile $Url
         } else {
             & $script:Curl -L --fail --progress-bar `
                 --retry 5 --retry-delay 5 `
+                --retry-max-time 120 `
                 --connect-timeout 30 --max-time 900 `
                 -o $DestFile $Url
         }
