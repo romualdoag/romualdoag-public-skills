@@ -73,11 +73,10 @@ no GPU encode):
 
 So the same N does NOT mean the same quality across backends, nor the same as
 CPU CRF N - expect different `out_size`/SSIM/PSNR per backend at the same N.
-Calibrating needs one GPU per backend/OS (a separate card if the owner wants
-it); until then the mapping stays PROVISIONAL and pinned by `hwaccel_tests`
+Calibrating needs one GPU per backend/OS: Windows x nvenc is issue #353 and
+macOS x videotoolbox is #354 (owner decision #333); other cells have no card. Until then the mapping stays PROVISIONAL and pinned by `hwaccel_tests`
 (#299 extends the pin to a second CRF point; the per-backend/OS calibration
-protocol and the owner decision proposal live in the CALIB-FOLLOWUP-299
-research note).
+protocol and the owner decision live in the CALIB-FOLLOWUP-299 research note).
 
 Hardware trades bits for speed: expect a larger file than the CPU CRF at a
 similar metric. Compare with `quality.csv` (`encoder` column) before

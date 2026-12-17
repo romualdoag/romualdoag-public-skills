@@ -55,11 +55,12 @@ Stale pointers fixed in `thresholds.md` (#242):
   measured 8 of 116 true pairs staying `related` on the real sample. Still
   open is only the false-`related` (safe miss) rate of the veto on real
   HEIC/sensor-noise re-encodes at scale. The audit lanes that could measure it
-  (A01 #56, D12 #41) are both closed, so the re-run is untracked.
+  (A01 #56, D12 #41) are both closed; the re-run is now #351
+  (see `CALIB-FOLLOWUP-299.md`, owner decision #333).
 - "Tracked in issue #41": #41 (D12 perf) is closed; the remaining bounds work
   (memoised native decode/envelopes per file and size, early exit past the
   limit, persistent pair-verdict cache; any cap must send overflow to related,
-  never to same) has no owner and no tracker.
+  never to same) is now #352 (blocked by #351).
 
 Owner decision (proposal): ACCEPT the faint-ink risk as documented (lowering
 the tolerance would turn heavy re-encodes of detailed photos into misses —
@@ -134,9 +135,9 @@ protocol — same source, `--hwaccel off` vs backend, wall time + `out_size` +
 SSIM/PSNR in `quality.csv` — is in `references/hwaccel.md`). Calibrating is a
 separate card if the owner wants it. No threshold change.
 
-## Follow-ups (untracked, open only at owner discretion)
+## Follow-ups (now tracked: see `CALIB-FOLLOWUP-299.md`, owner decisions #333)
 
-- Dedup veto bounds work (memoise/early-exit/persistent verdict cache) — was #41 (closed).
-- Dedup veto false-`related` rate on real HEIC/sensor noise — was A01 #56 (closed).
-- HW quality calibration per backend/OS — was #181 (closed).
+- Dedup veto bounds work (memoise/early-exit/persistent verdict cache) — was #41 (closed); now #352.
+- Dedup veto false-`related` rate on real HEIC/sensor noise — was A01 #56 (closed); now #351.
+- HW quality calibration per backend/OS — was #181 (closed); now #353 (Windows nvenc) and #354 (macOS videotoolbox).
 - Sensitive recalibration on new owner labels — standing invitation in `thresholds.md`.

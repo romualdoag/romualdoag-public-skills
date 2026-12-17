@@ -2,8 +2,8 @@
 
 Status: measurement plan + documentation only. Date: 2026-12-16. Scope: synthetic
 fixtures only; no user media touched; no threshold, algorithm or default changed.
-Tier: implementation done by agent; advisor unavailable — owner reviews and records
-the decisions below. Any threshold retune is a separate card (none opened here).
+Tier: implementation done by agent; owner decisions recorded 2026-12-17 (#333):
+measure, do not just accept. Any threshold retune is a separate card (none opened here).
 
 Question per item: who owns the remaining calibration risk left `untracked` by
 #242, what exactly would be measured, and what is the proposed owner decision?
@@ -63,12 +63,13 @@ Measurement protocol (owner device only, read-only, no files written):
    spaces, backslash-tolerant asserts already in the suite; `sips`-built
    tiled HEIC only where `sips` exists (macOS), otherwise `HAVE`-skipped.
 
-Owner decision (proposal): ACCEPT the safe miss as documented (a wrong
-`related` is never moved; correctness over speed per AGENTS.md); KEEP
-`LOCAL_MAX = 3` and `LOCAL_TOL = 32`; open a re-run card (sample above) and
-a bounds-work card (memoised decode/envelopes, early exit, persistent
-pair-verdict cache — overflow always to related, never to same) only if the
-owner wants either. No threshold change in this PR.
+Owner decision (2026-12-17, #333): MEASURE. Run the protocol above on the
+owner's real library (#351, read-only, aggregate numbers only), then do the
+bounds work (#352: memoised decode/envelopes, early exit, persistent
+pair-verdict cache — overflow always to related, never to same; blocked by
+#351 so its cost numbers set the target). Until #351 reports, the safe miss
+stays accepted and `LOCAL_MAX = 3` / `LOCAL_TOL = 32` stay; any retune that
+#351 recommends is its own card with a fail-before test.
 
 ## 2. media-convert — PROVISIONAL CRF->HW quality mapping per backend/OS
 
@@ -110,17 +111,19 @@ Calibration protocol (one GPU per backend/OS; owner hardware only):
    the `HOOKS["hwaccel"]` seam + env-forced nvenc failure); a real GPU
    encode never runs in CI.
 
-Owner decision (proposal): KEEP CPU default, HW opt-in, gate as arbiter;
-do NOT tune the numbers without a GPU per backend/OS (the protocol above);
-calibration per cell is a separate card (or one card per OS) only if the
-owner wants it. No mapping change in this PR.
+Owner decision (2026-12-17, #333): CALIBRATE the cells the owner has
+hardware for — Windows x nvenc (#353) and macOS x videotoolbox (#354), protocol
+above. CPU default, HW opt-in and the gate as arbiter stay. The other cells
+(Linux nvenc/amf/qsv/vaapi, Windows amf/qsv) stay PROVISIONAL with no card
+until hardware is available. A mapping change lands only with its paired
+`quality.csv` delta and the updated `hwaccel_tests` pin.
 
-## Follow-ups (owned by this plan, thresholds/mappings unchanged)
+## Follow-ups (owner decisions #333; thresholds/mappings unchanged until they report)
 
-- Dedup veto re-run at scale (protocol §1) — open only at owner discretion.
+- Dedup veto re-run at scale (protocol §1) — #351.
 - Dedup veto bounds work (memoise/early-exit/verdict cache; overflow to
-  related) — open only at owner discretion.
-- HW quality calibration per backend/OS cell (protocol §2) — open only at
-  owner discretion.
+  related) — #352, blocked by #351.
+- HW quality calibration, Windows x nvenc — #353; macOS x videotoolbox — #354.
+  Remaining cells: no hardware, no card (stay PROVISIONAL).
 - Sensitive recalibration on new owner labels — standing invitation in
   `thresholds.md`, unchanged.
