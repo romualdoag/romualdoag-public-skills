@@ -2,9 +2,11 @@
 
 Apple Photos keeps the original bytes, the edits and the album
 organisation **inside** its library. `media-organize` never works there:
-every script refuses any path inside a `*.photoslibrary` bundle. Export
-first, organise the export, and only then decide whether anything goes back
-into Photos.
+every script refuses any path inside a `*.photoslibrary` bundle. Refuse the
+request immediately from the path alone - never list, Glob, Read or run a
+command inside the bundle (or its parent) to inspect it; explain the export
+paths below and ask for the exported folder instead. Export first, organise
+the export, and only then decide whether anything goes back into Photos.
 
 > Confirmed against O02 (#54, merged as #78): `summary.txt` WARNING lines
 > carry counts only, never file names, and XMP/AAE sidecars with no media
