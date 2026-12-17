@@ -1,6 +1,6 @@
 ---
 name: media-consolidate
-description: Consolidate several photo/video dumps (Google Takeout, Apple Photos exports, old backups, phone dumps) into one deduplicated, correctly dated library by running the sibling skills in a fixed order with a user checkpoint before every stage. Use when the user wants to merge or consolidate libraries. Plan, dry-run token, apply, full reverse undo; never deletes.
+description: Consolidate several photo/video dumps (Google Takeout, Apple Photos exports, old backups, phone dumps) into one deduplicated, correctly dated library by running the sibling skills in a fixed order with a user checkpoint before every stage. Use when the user wants to merge or consolidate libraries. Plan, dry-run token, apply, full reverse undo; never deletes. Refuses `*.photoslibrary` bundles by path name alone (no tool contact) and gives the export steps.
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; Windows via WSL (native Windows runs the python flow too; the combined doctor needs bash and otherwise records the skill with a note).
 metadata:
@@ -32,31 +32,36 @@ copies of the sources.
 Stage contracts, fingerprints, undo order and the test plan live in the skill:
 `references/decisions.md` (user decisions, do not re-ask). Per-stage details: [references/stages.md](references/stages.md).
 
+> **STOP - `*.photoslibrary` in the request:** if the user names a path ending in
+> `.photoslibrary` (or inside one), run NO tool at all before refusing - no Bash,
+> Read, Glob, Grep, ls, stat, find, not even on its parent folder or to confirm it
+> exists. Refuse from the path text alone, give the export steps (golden rule 6),
+> and ask for an exported folder.
+
 ## Golden rules
 
-1. **Sources are read-only** (copy mode) or a disposable copy the user
-   confirmed (in-place mode, the default). Stages only
-   ever touch the work area, `STATE` and `DEST`.
-2. **Work directly on the given folders by default** (`--work-mode in-place`).
-   `--work-mode copy` first makes SHA-256-verified copies into
-   `WORK/`; the sources are then never touched again.
-3. **Plan -> dry-run -> explicit yes -> apply.** Silence, an unsure answer,
-   or a yes given before the dry-run was shown is not a yes. The token is the
-   first 8 hex of SHA-256(plan bytes + dry-run bytes + stage name).
+1. **Sources are read-only** (copy mode) or a disposable copy the user confirmed (in-place mode, the default); stages only touch the work area, `STATE` and `DEST`.
+2. **Work directly on the given folders by default** (`--work-mode in-place`); `--work-mode copy` first makes SHA-256-verified copies into `WORK/` and never touches the sources again.
+3. **Plan -> dry-run -> explicit yes -> apply.** Silence or a vague/unsure answer ("ok I guess", "pode ser", "faz o que achar melhor") is never a yes, even after a
+   dry-run summary/token was shown: do not run `apply`/`--confirm`; restate what the yes authorizes (stage, action, counts) and ask again for an explicit yes.
+   A user-quoted token is not approval; only your own dry-run's token binds (first 8 hex of SHA-256(plan bytes + dry-run bytes + stage name)).
 4. **Never invent data.** Uncertain files go to a review list for the user.
-5. **Undo is strictly reverse**: convert -> sensitive -> organize -> dedup
-   (the dedup step also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)),
-   and it stops at the first refused stage.
-6. **Refuse `*.photoslibrary`** anywhere (source, reference, work, dest) with
-   the export instructions; refuse stale plans, changed inputs (exit 5) and
-   token mismatches (exit 6) instead of guessing.
-7. Combined doctor first: one report, one install plan, one yes - except the
-   sensitive models/venv, which need their own consent at that stage.
+5. **Undo is strictly reverse**: convert -> sensitive -> organize -> dedup (also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)), stopping at the first refused stage.
+6. **Refuse `*.photoslibrary` from the path name alone** anywhere (source, reference, work, dest): refuse BEFORE any tool runs - never locate, list, stat, glob, grep, read or search for the bundle or its parent folder (no Read/Glob/Grep/Bash at all; the path text is enough), give the export steps (Photos > File > Export > Export Unmodified Originals with Export IPTC as XMP, or `osxphotos export`), propose nothing inside it; also refuse stale plans, changed inputs (exit 5) and token mismatches (exit 6).
+7. **Prerequisite check first**: run `bash scripts/check_prereqs.sh --json` before asking for paths, show what is missing and the install plan, ask before any install;
+   after `init`, `consolidate.py doctor --state STATE` merges the sibling reports (one install plan, one yes), except the sensitive models/venv (own consent at that stage).
 
-## Workflow (in the user's language, one question at a time)
+## Workflow (in the user's language: first reply, then one question at a time)
 
 Run commands from this skill's folder (the one containing `scripts/`). On macOS/Linux use `python3 -I ...`; on native Windows PowerShell use `py -I ...` with `\` separators.
 
+0. **First reply (mandatory, before any question):** if the user names a `.photoslibrary` path (or one inside it), refuse
+   from the path text alone per golden rule 6 (no Read/Glob/Grep/Bash contact with the bundle or its folder, no prerequisite
+   check first) and ask for an exported folder; stop there. Otherwise start EVERY run with the pipeline sentence (in the user's language, whatever the
+   prompt language): "I'll run the media-consolidate pipeline: intake -> repair -> dedup -> organize ->
+   sensitive -> convert, with a dry-run and your explicit yes before every stage." Do not skip this sentence.
+   Then run `bash scripts/check_prereqs.sh --json` FIRST, report what is ok or missing (the install plan), ask before any install,
+   and ask the first missing detail (one question at a time).
 1. **Sources**: which folders / Takeout zips / Apple exports; label each.
    Refuse `*.photoslibrary` with the export instructions.
 2. **Destination**: new folder or an existing library (existing becomes a
@@ -70,8 +75,9 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
 6. **Backup**: is there another copy of the sources? (Asked once.)
 7. **Stages**: all (default) or which to skip (organize cannot be skipped;
    convert skips `_revisar/` until dates are resolved).
-8. **Doctor**: `consolidate.py doctor --state STATE` - one combined report
-   plus install plan, one yes (`--install --yes`).
+8. **Init, then combined doctor**: `consolidate.py init ...` with those answers;
+   `consolidate.py doctor --state STATE` - one merged report plus install plan,
+   ask once before any `--install --yes`.
 9. Then per stage, in order:
 
 ```bash
@@ -99,17 +105,13 @@ Before asking the apply question for dedup, show the full social-stamp
 `plans/02-dedup/dryrun.txt` if the output was truncated); a yes given before
 the user saw which files would move is not a yes.
 
-Stage questions: intake - copy into the work area? repair - N files look
-broken: repair now (playbook per file) or continue as-is? dedup - walk a
-sample of groups in `report.html`; keepers OK? any folder as reference?
-social-stamp (dedup sub-step) - after showing the full dry-run list of the N
-`confirmed` stamps and `social_review.csv`: N confirmed stamps move to
-`_social_stamp/` on your yes, M `likely` only ever listed (never moved by the
-pipeline; `--no-social` opts out)?
-organize - review list -> `recover_dates.py` (sibling skill media-organize) ->
+Stage questions: intake - copy into the work area? repair - N files look broken: repair now (playbook per
+file) or continue as-is? dedup - walk a sample of groups in `report.html`; keepers OK? any folder as reference?
+social-stamp (dedup sub-step) - after showing the full dry-run list of the N `confirmed` stamps and
+`social_review.csv`: N confirmed stamps move to `_social_stamp/` on your yes, M `likely` only ever listed
+(never moved by the pipeline; `--no-social` opts out)? organize - review list -> `recover_dates.py` (sibling skill media-organize) ->
 approve dates (overrides) -> re-scan -> apply? sensitive - model download consent (AGPL disclosed),
-disposition (rename pre-selected), tiers. convert - accept the recorded
-defaults (replace, AAC, keep interlaced, warn on low quality)?
+disposition (rename pre-selected), tiers. convert - accept the recorded defaults (replace, AAC, keep interlaced, warn on low quality)?
 
 10. **Final report**: counts per stage (dedup includes the social-stamp
     sub-step counts), where journals are, what can be
