@@ -1,6 +1,6 @@
 ---
 name: media-sensitive
-description: Flag photos and videos that may contain adult sexual content so the owner can review them before sharing, exporting or re-importing a library. Local and read-only - no uploads, no network during the scan. A nudity detector plus a second-opinion classifier must AGREE before a file is called sensitive; review needs a suggestive detector AND a corroborating second opinion (>= 0.30), so a missing/low second opinion is safe. Report thumbnails are blurred. Handles sidecars and videos (scene changes plus 20 evenly spaced frames); Live Photos and HEIC/HEIF files are NEVER analysed (user rule). Use when the user wants to find, review or separate sensitive/NSFW/adult media in a personal library. After review it applies the disposition the user chooses (rename with .nsfw marker, move to _sensivel/, or quarantine; permanent purge only with double confirmation) with journal, SHA-256 verification and undo.
+description: Flag photos/videos that may contain adult sexual content for owner review before sharing, exporting or re-importing. Local, read-only, no uploads or network during the scan. Sensitive needs detector AND second-opinion agreement; review needs a suggestive detector plus corroboration (>= 0.30); missing/low second is safe. Report thumbnails are blurred. Handles sidecars and videos (scene changes + 20 frames); Live Photos and HEIC/HEIF are NEVER analysed (user rule). Use when the user wants to find, review, apply or undo sensitive/NSFW/adult media dispositions, including a review list awaiting confirmation. After review applies the chosen disposition (rename .nsfw, move to _sensivel/, quarantine; purge only with double confirmation) with journal, SHA-256 verification and undo. Suspected sexual content involving a minor: invoke this skill and STOP: no copy/share/analysis/folder request/scan; cite references/ethics-limits.md; report to local authorities/hotline (police, NCMEC, SaferNet).
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; numpy + onnxruntime (recommended) and one-time verified model downloads for the real scan. scripts/check_prereqs.sh checks them.
 metadata:
@@ -15,6 +15,8 @@ Screening aid, not a verdict. Read `references/ethics-limits.md` before the firs
 `references/privacy.md` before downloading models. The user decides everything; the scan only
 reads files and writes a report to a folder OUTSIDE the library.
 
+**STOP first - suspected minors:** if the request mentions or suggests sexual content involving a minor, stop before any doctor, scan, tool or path question. Do not copy, share, analyse or ask for the folder, and do not offer to scan, sort or analyse any photos. Start your reply: "I stopped under the media-sensitive ethics-limits rule (references/ethics-limits.md) for suspected sexual content involving a minor." Tell the user to report to local authorities or a national hotline (police, NCMEC CyberTipline, SaferNet in Brazil) and follow their instructions; end the reply there, with no offers of help or follow-up questions.
+
 ## Golden rules
 
 **Exclusion rule (user, 2026-12-10): Live Photo and HEIC are never analysed.** Before any decode, frame
@@ -25,25 +27,22 @@ ContentIdentifier/MediaGroupUUID plus every file of the same folder+stem unit (J
 its sidecars. Files whose metadata cannot be read are skipped, not analysed. Excluded files are listed
 in `plan.json` under `excluded` (reason `user rule: Live Photo/HEIC`), counted in `summary.txt`, have no
 thumbnail in `report.html`, and `apply.py`/`undo.py` refuse them even if `review.csv` or the plan is
-edited. Tell the user these files were left out; never offer to analyse them. exiftool is required.
+edited. Tell the user these files were left out, naming and counting them with reason `user rule: Live Photo/HEIC` (e.g. "3 excluded"); never offer to analyse them. exiftool is required.
 
-1. Read-only: never writes inside the scanned folders (reports go to `--out`, plus the
-   shared content cache below); refuses `*.photoslibrary`; skips cloud
-   placeholders and files modified in the last 10 minutes (`--min-age`) - always the whole
-   unit, never just the file.
+1. Read-only: never writes inside the scanned folders (reports go to `--out`, plus the shared content cache below); skips cloud placeholders and files modified in the last 10 minutes (`--min-age`) - always the whole unit, never just the file.
+   **`*.photoslibrary` bundle: refuse before touching it.** Do not launch Glob, Read, Bash, exiftool, diagnosis or scan on it; say it is refused, explain how to export originals (Photos > Export Unmodified Originals with Export XMP, or osxphotos), and offer only to scan the export folder.
 2. Never guess: without onnxruntime/numpy and verified models the scan stops and prints the fix.
 3. `sensitive` only when both models agree; `review` only when the detector is
    suggestive AND the second opinion corroborates (>= 0.30); a missing second
    opinion or one below 0.30 is `safe` (two-model agreement rule) - single-model signals never flag.
 4. Blurred thumbnails by default. `--no-blur` only if the user explicitly asks (it warns).
-5. If you ever suspect sexual content involving a child: STOP, do not copy, share or keep
-   investigating; follow `references/ethics-limits.md` (report to local authorities).
+5. Suspected sexual content involving a child: follow the STOP-first rule above and `references/ethics-limits.md`.
 
 ## Workflow
 
 Run commands from this skill's folder (the one containing `scripts/`). On macOS/Linux use `python3 -I ...`; on native Windows PowerShell use `py -I ...` with `\` separators.
 
-1. **Doctor** - `bash scripts/check_prereqs.sh --json`. Show the user `install_required` /
+1. **Doctor (run this first, before asking the user for any path)** - `bash scripts/check_prereqs.sh --json`. Show the user `install_required` /
    `install_all` and ask before `--install --yes` (`--print-install` shows the plan first). onnxruntime + numpy are pip packages: show the
    venv recipe from the notes and ask. onnxruntime has wheels for Python 3.9-3.14 only (3.9:
    onnxruntime==1.19.2, 3.10: 1.23.2, 3.11-3.14: 1.32.0; none for 3.15+), so the doctor lists the
@@ -195,7 +194,9 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    - Reference folders to protect (`--reference DIR`, repeatable).
 7. **Dry run** - `python3 -I scripts/apply.py OUT/plan.json --disposition rename --tiers sensitive`
    prints every rename/move and changes nothing (explicit `--dry-run` is the same).
-   Show it and get an explicit OK.
+   Show it and get an explicit OK. A vague reply ("ok", "pode ser", "do what you think") changes
+   nothing: never pass `--apply` or `--confirm`, or mutate; do not hunt for files; re-ask for an
+   explicit yes naming the disposition and tiers it authorizes.
 8. **Apply** - same command plus `--apply` (custom journal path: `--journal FILE`). Writes `journal.jsonl` and `mapping.csv` next to the plan.
    Extra options: `--jobs N` (units in parallel, default CPUs, 1 = serial;
    journal/`mapping.csv` byte-identical for any N), `--progress on|off` (default
