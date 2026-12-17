@@ -327,11 +327,20 @@ def _append_journal(fh, entry):
 
 def _rewrite_journal(path, header, entries):
     tmp = os.path.join(os.path.dirname(path), ".%s.tmp" % JOURNAL_NAME)
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(header, ensure_ascii=False, sort_keys=True) + "\n")
-        for e in entries:
-            fh.write(json.dumps(e, ensure_ascii=False, sort_keys=True) + "\n")
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(header, ensure_ascii=False, sort_keys=True) + "\n")
+            for e in entries:
+                fh.write(json.dumps(e, ensure_ascii=False, sort_keys=True) + "\n")
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def parse_args(argv):

@@ -136,7 +136,7 @@ def part1():
                 "test_d06_loops.py", "test_live_guard.py", "test_merge.py", "test_related_report.py",
                 "test_parallel.py", "test_win_native.py", "test_resume.py", "test_incremental.py",
                 "test_cross_root.py", "test_rollback_guard.py", "test_path_guards.py",
-                "test_cache_identity.py", "test_social_stamp.py"):
+                "test_calibrate.py", "test_cache_identity.py", "test_social_stamp.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
         # full output on failure (CI-only failures are undebuggable from a tail)
