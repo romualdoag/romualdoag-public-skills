@@ -1925,17 +1925,52 @@ def test_287_abbrev():
               % (" ".join(argv), p.returncode, out[-200:]))
 
 
+def test_requirements_prereqs():
+    """#380/#382: consolidate declares tzdata + ffmpeg + exiftool as required so
+    the alpine doctor installs the same toolchain as the other skills (full
+    suite, not the 6-check subset) and IANA --tz names work in the fixtures."""
+    req = os.path.join(PLUGIN_SCRIPTS, "requirements.tsv")
+    rows = {}
+    with open(req, encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip() or line.startswith("#"):
+                continue
+            cols = line.rstrip("\n").split("\t")
+            if len(cols) == 13:
+                rows[cols[0]] = cols
+    for name in ("ffmpeg", "exiftool", "tzdata"):
+        check(name in rows and rows[name][1] == "required",
+              "requirements.tsv: %s is required (doctor installs it on alpine)" % name)
+    tz = rows.get("tzdata")
+    check(bool(tz) and "ZoneInfo" in tz[2] and "America/Sao_Paulo" in tz[2]
+          and tz[9] == "tzdata",
+          "requirements.tsv: tzdata has a ZoneInfo capability check and apk package")
+
+
+def _report_subprocess_failure(name, p):
+    """#382: keep stderr + rc visible when a nested suite fails (the alpine
+    log only showed 'FAIL: native-Windows holes' with the traceback dropped)."""
+    if p.returncode == 0:
+        return
+    print("%s failed (rc=%d)" % (name, p.returncode))
+    if p.stderr:
+        print(p.stderr, end="" if p.stderr.endswith("\n") else "\n")
+
+
 def main():
     incr = subprocess.run([sys.executable, "-I",
                            os.path.join(ROOT, "tests", "test_incremental.py")],
                           capture_output=True, text=True)
     print(incr.stdout, end="")
+    _report_subprocess_failure("test_incremental.py", incr)
     check(incr.returncode == 0, "incremental forwarding (test_incremental.py)")
     test_287_abbrev()
+    test_requirements_prereqs()
     win = subprocess.run([sys.executable, "-I",
                           os.path.join(ROOT, "tests", "test_win_native.py")],
                          capture_output=True, text=True)
     print(win.stdout, end="")
+    _report_subprocess_failure("test_win_native.py", win)
     check(win.returncode == 0, "native-Windows holes (test_win_native.py)")
     if shutil.which("ffmpeg") is None or shutil.which("exiftool") is None:
         print("SKIP: ffmpeg/exiftool not installed (needed for synthetic fixtures)")

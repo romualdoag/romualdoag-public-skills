@@ -8,9 +8,10 @@ Checks:
   4. plugins in .claude-plugin/marketplace.json == rows of the README.md catalog table
      == folders in plugins/
   5. doctor tests (tests/test_doctor.py): requirements.tsv checks start with `command -v`,
-     DOCTOR_PM simulation of every package manager, JSON validity, RPM Fusion/Packman handling
+     --tz skills carry a required tzdata row, DOCTOR_PM simulation of every package manager, JSON validity, RPM Fusion/Packman handling
   6. installer tests (tests/test_install.py) and install docs (README versions, install lines)
   7. medialib tag tests (tests/test_medialib_real.py): X07 fixture preferences +
+     tzinfo fixed zones without tzdata (ZoneInfo mocked to fail) +
      real exiftool/ffmpeg/ffprobe round-trip (skipped when tools are missing)
   8. Windows layout tests (tests/test_windows_paths.py): Takeout + iCloud Photos
      root formats, spaces in paths, mixed separators (synthetic fixtures only)

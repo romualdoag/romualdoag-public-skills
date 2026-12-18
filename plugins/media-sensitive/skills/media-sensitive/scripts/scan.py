@@ -1446,7 +1446,10 @@ def main(argv=None):
                 fresh.add(p)
     groups = []
     units_in = []
-    tz = ml.tzinfo(a.tz)
+    try:
+        tz = ml.tzinfo(a.tz)
+    except (ValueError, RuntimeError) as exc:
+        sys.exit(str(exc))
     dirs, _ = ml.collect(files)
     # metadata first: capture units are formed from capture evidence (same rules as
     # media-organize, references/grouping.md in that skill). exiftool_json runs with

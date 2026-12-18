@@ -120,6 +120,50 @@ def check_tsv_static(fail):
                          % (os.path.relpath(f, ROOT), ln, cols[0], cols[2]))
 
 
+def check_tz_requirements(fail):
+    """#380: every skill exposing --tz declares a required tzdata row with a
+    ZoneInfo capability check and per-distro package columns (doctor installs it)."""
+    files = sorted(glob.glob(os.path.join(ROOT, "plugins", "*", "skills", "*", "scripts", "requirements.tsv")))
+    for req in files:
+        sdir = os.path.dirname(req)
+        uses_tz = False
+        for py in glob.glob(os.path.join(sdir, "*.py")):
+            if os.path.basename(py) == "medialib.py":
+                continue
+            try:
+                with open(py, encoding="utf-8") as fh:
+                    body = fh.read()
+            except OSError:
+                continue
+            if '"--tz"' in body or "'--tz'" in body:
+                uses_tz = True
+                break
+        if not uses_tz:
+            continue
+        rows = {}
+        with open(req, encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip() or line.startswith("#"):
+                    continue
+                cols = line.rstrip("\n").split("\t")
+                if len(cols) == 13:
+                    rows[cols[0]] = cols
+        skill = os.path.basename(os.path.dirname(sdir))
+        row = rows.get("tzdata")
+        if row is None:
+            fail("doctor: %s uses --tz but requirements.tsv has no tzdata row" % skill)
+            continue
+        if row[1] != "required":
+            fail("doctor: %s tzdata row must be required, got %r" % (skill, row[1]))
+        if "command -v" not in row[2] or "ZoneInfo" not in row[2] \
+                or "America/Sao_Paulo" not in row[2]:
+            fail("doctor: %s tzdata check lacks the ZoneInfo capability probe: %r"
+                 % (skill, row[2]))
+        for idx, pm in ((5, "apt"), (6, "dnf"), (7, "pacman"), (8, "zypper"), (9, "apk")):
+            if row[idx] not in ("tzdata", "timezone"):
+                fail("doctor: %s tzdata %s package is %r" % (skill, pm, row[idx]))
+
+
 def check_simulations(fail, tmp):
     script = make_fixture(tmp)
     tools = tool_dir(tmp, BASIC_TOOLS + ["bash"])
@@ -493,6 +537,7 @@ def run_all():
     tmp = tempfile.mkdtemp(prefix="doctor-test-")
     try:
         check_tsv_static(failures.append)
+        check_tz_requirements(failures.append)
         check_bootstrap_static(failures.append)
         check_simulations(failures.append, tmp)
         check_dnf_distro(failures.append, tmp)

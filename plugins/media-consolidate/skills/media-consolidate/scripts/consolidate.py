@@ -2727,10 +2727,13 @@ def cmd_init(args):
         tz = args.tz or "local"
         if tz != "local":
             try:
-                from zoneinfo import ZoneInfo
-                ZoneInfo(tz)
-            except Exception:
-                eprint("init: unknown time zone %r" % tz)
+                if ml is not None:
+                    ml.tzinfo(tz)
+                else:
+                    from zoneinfo import ZoneInfo
+                    ZoneInfo(tz)
+            except Exception as exc:
+                eprint("init: %s" % exc)
                 sys.exit(EXIT_USAGE)
         dest_existed = os.path.isdir(dest) and bool(os.listdir(dest))
         if dest_existed:

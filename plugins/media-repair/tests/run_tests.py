@@ -453,6 +453,48 @@ def test_scan_ctrlc_resume(w):
     return [(n, ok) for n, ok, *_ in results]
 
 
+def _proc_cmdlines():
+    """Portable process listing for the CTRL-C tests (#379).
+
+    Returns ([(pid, cmdline)], None) or (None, reason). Linux reads
+    /proc/<pid>/cmdline (no procps needed: fedora minimal has no `ps`, busybox
+    `ps` does not accept -eo); macOS uses `ps -eo pid,command`; other
+    platforms report why listing is unavailable so the caller can SKIP.
+    """
+    if sys.platform.startswith("linux") and os.path.isdir("/proc"):
+        try:
+            names = os.listdir("/proc")
+        except OSError as exc:
+            return None, "cannot read /proc: %s" % exc
+        out = []
+        for name in names:
+            if not name.isdigit():
+                continue
+            try:
+                with open("/proc/%s/cmdline" % name, "rb") as fh:
+                    raw = fh.read()
+            except OSError:
+                continue
+            if raw:
+                out.append((int(name), raw.replace(b"\0", b" ").decode("utf-8", "replace")))
+        return out, None
+    if sys.platform == "darwin":
+        try:
+            ps = subprocess.run(["ps", "-eo", "pid,command"],
+                                capture_output=True, text=True, timeout=10)
+        except Exception as exc:  # noqa: BLE001
+            return None, "ps failed: %s" % exc
+        if ps.returncode != 0:
+            return None, "ps exit %d: %s" % (ps.returncode, (ps.stderr or "").strip()[:200])
+        out = []
+        for line in ps.stdout.splitlines():
+            parts = line.strip().split(None, 1)
+            if len(parts) == 2 and parts[0].isdigit():
+                out.append((int(parts[0]), parts[1]))
+        return out, None
+    return None, "no process listing available on %s" % (sys.platform,)
+
+
 def test_scan_ctrlc_pool_fast(w):
     """scan.py CTRL-C-POOLS #239: real SIGINT with slow pool workers exits 130 in < 2 s.
 
@@ -464,6 +506,8 @@ def test_scan_ctrlc_pool_fast(w):
     (os.killpg/start_new_session): skipped on native Windows, where the same
     shutdown path (pool created outside the with-block, cancel + no-wait
     shutdown) is exercised by the sibling in-process resume tests.
+    Process listing is portable (#379): /proc/<pid>/cmdline on Linux, `ps`
+    only on macOS; when listing is impossible the check is an explicit SKIP.
     """
     import signal as _signal
     import time as _time
@@ -505,22 +549,23 @@ def test_scan_ctrlc_pool_fast(w):
             results.append(("scan: pool-fast SIGINT detail: rc=%d %s" % (p.returncode, (e or "")[-200:]), False))
             return [(n, ok) for n, ok, *_ in results]
 
-        # #292: at SIGINT time at least one live diagnose.py child must exist;
-        # the old pre-Popen sleep kept the pool busy with zero children, so
-        # the "children are killed" claim was vacuous. POSIX-only (ps).
+        # #292/#379: at SIGINT time at least one live diagnose.py child must
+        # exist; the old pre-Popen sleep kept the pool busy with zero children,
+        # so the "children are killed" claim was vacuous. Portable listing:
+        # /proc/<pid>/cmdline on Linux (no procps needed), `ps` only on macOS,
+        # never a silent [] when listing is unavailable (explicit SKIP instead).
         def _diagnose_children():
-            try:
-                _ps = subprocess.run(["ps", "-eo", "pid,command"],
-                                     capture_output=True, text=True, timeout=10)
-                if _ps.returncode != 0:
-                    return []
-                return [l.strip() for l in _ps.stdout.splitlines() if "diagnose.py" in l]
-            except Exception:
-                return []
+            entries, why = _proc_cmdlines()
+            if entries is None:
+                return None, why
+            return [cmd for _pid, cmd in entries if "diagnose.py" in cmd], None
 
-        _kids = _diagnose_children()
-        results.append(("scan: pool-fast diagnose.py children alive at SIGINT (%d)" % len(_kids),
-                        len(_kids) >= 1))
+        _kids, _list_err = _diagnose_children()
+        if _list_err is not None:
+            results.append(("scan: pool-fast diagnose.py children alive at SIGINT SKIP (%s)" % _list_err, None))
+        else:
+            results.append(("scan: pool-fast diagnose.py children alive at SIGINT (%d)" % len(_kids),
+                            len(_kids) >= 1))
         t_sig = _time.monotonic()
         os.killpg(p.pid, _signal.SIGINT)
         try:
@@ -536,9 +581,15 @@ def test_scan_ctrlc_pool_fast(w):
                         p.returncode == 130))
         results.append(("scan: pool-fast SIGINT exits in < 2 s (%.1fs)" % el, el < 2.0))
         results.append(("scan: no traceback on pool-fast Ctrl+C", "Traceback" not in (e or "")))
-        _kids_after = _diagnose_children()
-        results.append(("scan: pool-fast diagnose.py children killed (had %d, remain %d)" % (len(_kids), len(_kids_after)),
-                        len(_kids_after) == 0))
+        if _list_err is not None:
+            _kids_after, _list_err2 = None, _list_err
+        else:
+            _kids_after, _list_err2 = _diagnose_children()
+        if _list_err2 is not None:
+            results.append(("scan: pool-fast diagnose.py children killed SKIP (%s)" % _list_err2, None))
+        else:
+            results.append(("scan: pool-fast diagnose.py children killed (had %d, remain %d)" % (len(_kids), len(_kids_after)),
+                            len(_kids_after) == 0))
         jl = os.path.join(out, "diagnose.jsonl")
         results.append(("scan: pool-fast journal kept (fsync, valid JSON lines)",
                         os.path.isfile(jl) and all(
@@ -1470,8 +1521,11 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_ctrlc_pool_fast(w):
-        fails += not ok
-        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+        if ok is None:
+            print(f"SKIP  {name}")
+        else:
+            fails += not ok
+            print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_daemon_pool_shutdown_joins(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")

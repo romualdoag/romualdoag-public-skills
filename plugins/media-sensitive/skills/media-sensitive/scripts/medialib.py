@@ -399,12 +399,36 @@ def parse_dt(value):
     return naive, off, sub
 
 
+_TZ_OFFSET_RE = re.compile(r"^([+-])(\d{1,2})(?::?(\d{2}))?$")
+
+
 def tzinfo(name):
+    """Resolve --tz names. UTC/Z/fixed offsets never need the tzdata database;
+    IANA names still require it and fail with an actionable message."""
     if name in (None, "", "local"):
         return dt.datetime.now().astimezone().tzinfo
+    raw = str(name).strip()
+    if raw.upper() in ("UTC", "Z"):
+        return dt.timezone.utc
+    m = _TZ_OFFSET_RE.match(raw)
+    if m:
+        sign = -1 if m.group(1) == "-" else 1
+        hours = int(m.group(2))
+        minutes = int(m.group(3) or 0)
+        if hours > 23 or minutes > 59:
+            raise ValueError("invalid UTC offset %r (need +HH:MM within +/-23:59)" % (name,))
+        return dt.timezone(dt.timedelta(hours=hours, minutes=minutes) * sign)
     if ZoneInfo is None:
         raise RuntimeError("zoneinfo not available (Python >= 3.9 required)")
-    return ZoneInfo(name)
+    try:
+        return ZoneInfo(raw)
+    except Exception as exc:  # ZoneInfoNotFoundError: no system tz db / invalid key
+        raise ValueError(
+            "unknown time zone %r: IANA zone names need the tzdata database; "
+            "install tzdata (e.g. apk add tzdata, apt-get install tzdata, "
+            "pip install tzdata) or use UTC / a fixed offset like +03:00"
+            % (name,)
+        ) from exc
 
 
 def utc_to_local(naive_utc, tz):
