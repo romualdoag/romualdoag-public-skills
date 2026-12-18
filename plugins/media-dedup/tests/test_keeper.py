@@ -171,20 +171,21 @@ class RankingRules(unittest.TestCase):
                  sidecar_dto="2019-05-06 07:08:09")
         self.assertEqual(winner([a, b]), "/m/b.jpg")
 
-    def test_rotated_copy_does_not_beat_upright_on_size(self):
-        """#366: an EXIF-rotated copy must not win just because its re-encoded
-        JPEG is larger (the size proxy is encoder-build dependent). Fails on
-        the old rule, where sideways (size 2000) beat upright (size 1000)."""
+    def test_orientation_tag_does_not_outrank_size(self):
+        """D01 (#369): the keeper ranking ignores the EXIF orientation tag;
+        with the same pixels and codec the larger file wins, even when it is
+        the rotated copy. Fails if the #367 orientation rule comes back
+        (upright would win there, and the reason would be orientation)."""
         upright = unit("/m/rotated/upright.jpg", size=1000, rotated=False)
         sideways = unit("/m/rotated/sideways.jpg", size=2000, rotated=True)
-        self.assertEqual(winner([sideways, upright]), upright["path"])
-        name, why = scan.keeper_compare(upright, sideways, [], True)
-        self.assertEqual(name, "orientation")
-        self.assertIn("EXIF-rotated", why)
+        self.assertEqual(winner([upright, sideways]), sideways["path"])
+        name, why = scan.keeper_compare(sideways, upright, [], True)
+        self.assertEqual(name, "bitrate/size")
+        self.assertEqual(why, "smaller file 1000 < 2000 bytes")
 
-    def test_upright_larger_keeps_historical_size_reason(self):
-        """P9: when the old order already picked upright (larger file), the
-        plan's loser reason stays byte-identical ("smaller file ...")."""
+    def test_upright_larger_wins_with_size_reason(self):
+        """D01: with the upright copy larger, the size proxy decides and the
+        loser gets the plain size reason (no orientation text in the plan)."""
         upright = unit("/m/rotated/upright.jpg", size=193097, rotated=False)
         sideways = unit("/m/rotated/sideways.jpg", size=188313, rotated=True)
         self.assertEqual(winner([sideways, upright]), upright["path"])
@@ -192,9 +193,9 @@ class RankingRules(unittest.TestCase):
         self.assertEqual(name, "bitrate/size")
         self.assertEqual(why, "smaller file 188313 < 193097 bytes")
 
-    def test_describe_sets_rotated_from_exif_orientation(self):
-        """#366: the ranking flag comes from the same Orientation/Rotation
-        check that swaps w/h; a normal/absent tag is upright."""
+    def test_describe_swaps_dims_from_exif_orientation(self):
+        """D01 pixels: Orientation 6 is displayed rotated, so width/height
+        swap before the pixel count is compared."""
         side = os.path.abspath("/m/side.jpg")
         up = os.path.abspath("/m/up.jpg")
         meta = {side: {"File:ImageWidth": 960, "File:ImageHeight": 1280,
@@ -205,9 +206,7 @@ class RankingRules(unittest.TestCase):
         uu = {"path": up, "sidecars": [], "live": []}
         scan.describe(su, meta)
         scan.describe(uu, meta)
-        self.assertTrue(su["rotated"])
         self.assertEqual((su["w"], su["h"]), (1280, 960))
-        self.assertFalse(uu["rotated"])
         self.assertEqual((uu["w"], uu["h"]), (1280, 960))
 
 
