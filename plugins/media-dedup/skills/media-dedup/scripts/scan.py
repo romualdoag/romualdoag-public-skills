@@ -2185,11 +2185,6 @@ def keeper_sort_key(u, refs, use_rate):
     return tuple(v for _, v in _keeper_pairs(u, refs, use_rate))
 
 
-KEY_NAMES = ["reference", "pixels", "bit depth", "camera original", "capture date present",
-             "codec class", "orientation", "bitrate/size", "Live Photo", "metadata", "capture date",
-             "capture date", "source name", "path"]
-
-
 def keeper_compare(win, lose, refs, use_rate):
     """(component, reason) for the first component where `lose` lost to `win`."""
     ka = _keeper_pairs(win, refs, use_rate)
