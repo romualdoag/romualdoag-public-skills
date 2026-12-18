@@ -106,19 +106,28 @@ probe_heic() {
 }
 export -f probe_heic
 
-# ---- ffmpeg >= 4.3 for media-sensitive (export_review_frame needs force_divisible_by) ----
-# Prints nothing; exit 0 when the ffmpeg on PATH reports major.minor >= 4.3.
+# ---- ffmpeg capability for media-sensitive (export_review_frame needs force_divisible_by) ----
+# Capability test, not a version gate: git/snapshot builds identify themselves by
+# date or "N-xxxxx" and are accepted as long as the scale filter exposes
+# force_divisible_by. The N.N reading below is only the human message.
 probe_ffmpeg_min() {
   command -v ffmpeg >/dev/null 2>&1 || return 1
-  v="$(ffmpeg -version 2>/dev/null | head -n1)" || return 1
-  case "$v" in "ffmpeg version "*) ;; *) return 1 ;; esac
-  v="${v#ffmpeg version }"
-  # git/snapshot builds report "n9.1" (Arch): drop a leading non-digit run.
-  _nondigits="${v%%[0-9]*}"
-  v=${v#"$_nondigits"}
-  major="${v%%.*}"; rest="${v#*.}"; minor="${rest%%[^0-9]*}"
-  case "$major$minor" in ''|*[!0-9]*) return 1 ;; esac
-  [ "$major" -gt 4 ] || { [ "$major" -eq 4 ] && [ "$minor" -ge 3 ]; }
+  local v note
+  v="$(ffmpeg -version 2>/dev/null | head -n1)" || v=""
+  case "$v" in
+    "ffmpeg version "*)
+      v="${v#ffmpeg version }"
+      case "$v" in
+        [0-9]*.[0-9]*) note="ffmpeg ${v%% *}" ;;
+        *) note="ffmpeg build ${v%% *}" ;;
+      esac ;;
+    *) note="ffmpeg build" ;;
+  esac
+  if ffmpeg -hide_banner -h filter=scale 2>/dev/null | grep -q force_divisible_by; then
+    return 0
+  fi
+  echo "$note lacks the scale filter option force_divisible_by (needs ffmpeg >= 4.3)" >&2
+  return 1
 }
 export -f probe_ffmpeg_min
 
@@ -246,7 +255,9 @@ EOF
 r_name=(); r_level=(); r_status=(); r_purpose=(); r_ver=(); r_url=()
 missing_req=(); missing_opt=(); pkgs_req=(); pkgs_opt=(); notes=(); failed_req=0
 c="$(col "$pm")"
-while IFS=$'\t' read -r name level check purpose brew apt dnf pacman zypper apk winget url note; do
+while IFS= read -r line || [ -n "$line" ]; do
+  line=${line%$'\r'}  # CRLF requirements.tsv (Windows checkout): drop the trailing CR
+  IFS=$'\t' read -r name level check purpose brew apt dnf pacman zypper apk winget url note <<< "$line"
   case "$name" in ''|\#*) continue ;; esac
   out="$(bash -c "$check" 2>/dev/null </dev/null)"; rc=$?
   ver=""

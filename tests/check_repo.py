@@ -65,6 +65,13 @@ Checks:
      npm install and doctor --install steps do not receive it), and a full
      on-demand run stays within the US$30 ceiling; actionlint runs on the
      file when installed
+  19. repository EOL (#370): .gitattributes pins LF by default (fixture media
+     binary, .bat/.cmd CRLF, .ps1 LF), no tracked .sh/.tsv/.py has CRLF in the
+     index, and the doctor --json over a synthetic CRLF requirements.tsv has
+     no \r (notes stay clean: defense in depth)
+  20. ffmpeg capability probe (#371): probe_ffmpeg_min accepts release, n9.1,
+     date/git and N-12345-g builds that expose force_divisible_by and rejects
+     builds that lack it (fake ffmpeg script per version format, doctor JSON)
 Python 3.9+ standard library only.
 """
 import ast
@@ -72,7 +79,10 @@ import filecmp
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import warnings
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1427,8 +1437,182 @@ def check_evals_workflow():
             fail("%s: actionlint: %s" % (where, out.strip() or ("exit %d" % proc.returncode)))
 
 
+def _doctor_helpers():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_doctor
+    return test_doctor
+
+
+def _json_has_cr(obj):
+    if isinstance(obj, str):
+        return "\r" in obj
+    if isinstance(obj, list):
+        return any(_json_has_cr(x) for x in obj)
+    if isinstance(obj, dict):
+        return any(_json_has_cr(k) or _json_has_cr(v) for k, v in obj.items())
+    return False
+
+
+def check_eol():
+    """#370: LF by default, binary fixture rule, no CRLF in the index for .sh/.tsv/.py."""
+    attrs = os.path.join(ROOT, ".gitattributes")
+    if not os.path.isfile(attrs):
+        fail("eol: missing .gitattributes (default must be `* text=auto eol=lf`)")
+    else:
+        with open(attrs, encoding="utf-8") as fh:
+            lines = [ln.strip() for ln in fh]
+        if "* text=auto eol=lf" not in lines:
+            fail(".gitattributes: missing `* text=auto eol=lf`")
+        if not any(ln.startswith("plugins/*/fixture/") and ln.endswith(" binary") for ln in lines):
+            fail(".gitattributes: fixture media need a `binary` rule")
+    try:
+        proc = subprocess.run(
+            ["git", "-C", ROOT, "-c", "core.quotepath=false", "ls-files", "--eol"],
+            capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        fail("eol: cannot run git ls-files --eol: %s" % exc)
+        return
+    if proc.returncode != 0:
+        err = (proc.stderr or proc.stdout or "").strip()
+        if "not a git repository" in err.lower():
+            # Container CI jobs check out via the GitHub REST archive (no .git
+            # until git is installed): the working tree is the committed bytes,
+            # so scan those files directly instead of failing on the missing index.
+            for dirpath, dirnames, filenames in os.walk(ROOT):
+                dirnames[:] = [d for d in dirnames if d not in (".git", "__pycache__")]
+                for name in sorted(filenames):
+                    if not name.lower().endswith((".sh", ".tsv", ".py")):
+                        continue
+                    path = os.path.join(dirpath, name)
+                    with open(path, "rb") as fh:
+                        data = fh.read()
+                    if b"\r" in data:
+                        fail("eol: %s has CRLF (no git index; checked-out copy)" % rel(path))
+            return
+        fail("eol: git ls-files --eol failed: %s" % err)
+        return
+    for line in proc.stdout.splitlines():
+        meta, sep, path = line.partition("\t")
+        if not sep or not path.lower().endswith((".sh", ".tsv", ".py")):
+            continue
+        cols = meta.split()
+        if cols and cols[0] in ("i/crlf", "i/mixed"):
+            fail("eol: %s has CRLF in the index (%s); run `git add --renormalize .`"
+                 % (path, cols[0]))
+
+
+def check_doctor_crlf():
+    """#370: doctor --json over a synthetic CRLF requirements.tsv must contain no \\r."""
+    td = _doctor_helpers()
+    tmp = tempfile.mkdtemp(prefix="repo-crlf-")
+    try:
+        d = os.path.join(tmp, "scripts")
+        os.makedirs(d)
+        shutil.copy(os.path.join(SHARED, "check_prereqs.sh"), os.path.join(d, "check_prereqs.sh"))
+        row = ["zz-crlf", "required", "command -v zz-no-such-bin-crlf", "purpose",
+               "ffmpeg", "ffmpeg", "ffmpeg", "ffmpeg", "ffmpeg", "ffmpeg", "ffmpeg",
+               "https://example.invalid/crlf", "note with CRLF"]
+        with open(os.path.join(d, "requirements.tsv"), "w", encoding="utf-8", newline="") as fh:
+            fh.write(td.HEADER.replace("\n", "\r\n"))
+            fh.write("\t".join(row) + "\r\n")
+        rc, out, err = td.run(os.path.join(d, "check_prereqs.sh"), ["--json"], {"DOCTOR_PM": "apt"})
+        try:
+            data = json.loads(out)
+        except ValueError as exc:
+            fail("doctor CRLF: --json invalid (%s): %r" % (exc, out[:200]))
+            return
+        notes = data.get("notes", [])
+        if "\\r" in out or _json_has_cr(data):
+            fail("doctor CRLF: JSON contains \\r with a CRLF requirements.tsv: %r" % notes)
+        elif "zz-crlf: note with CRLF" not in notes:
+            fail("doctor CRLF: note not parsed without CR: %r" % notes)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+FFMPEG_PROBE_VERSIONS = (
+    "9.0.2",
+    "n9.1",
+    "2026-12-10-git-3166f4523b-essentials_build-www.gyan.dev",
+    "N-12345-gabcdef1234",
+    "4.2.7",
+)
+_FAKE_FFMPEG = """#!/bin/sh
+case "$*" in
+  *"-h filter=scale"*)
+    if [ "__CAP__" = "1" ]; then
+      echo 'scale           V->V       Scale the input video size and/or convert the image format.'
+      echo '      force_divisible_by  <int>  ...  E..V....... Force the output to have exact divisible dimension (from 0 to 1024) (default 0)'
+    else
+      echo 'scale           V->V       Scale the input video size and/or convert the image format.'
+    fi
+    ;;
+  *"-version"*)
+    echo 'ffmpeg version __VERSION__ Copyright (c) 2000-2026 the FFmpeg developers'
+    ;;
+  *)
+    echo "fake ffmpeg: unexpected args: $*" >&2
+    exit 2
+    ;;
+esac
+exit 0
+"""
+
+
+def _write_fake_ffmpeg(path, version, capability):
+    body = _FAKE_FFMPEG.replace("__VERSION__", version).replace("__CAP__", "1" if capability else "0")
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(body)
+    os.chmod(path, 0o755)
+    if os.name == "nt":
+        subprocess.run([shutil.which("bash") or "/bin/bash", "-c", 'chmod +x "$1"', "_",
+                        path.replace(os.sep, "/")], capture_output=True, timeout=60)
+
+
+def check_doctor_ffmpeg_probe():
+    """#371: probe_ffmpeg_min accepts force_divisible_by builds, rejects builds without it."""
+    td = _doctor_helpers()
+    tmp = tempfile.mkdtemp(prefix="repo-ffprobe-")
+    try:
+        rows = [("ffmpeg", "required",
+                 "command -v ffmpeg >/dev/null 2>&1 && probe_ffmpeg_min && ffmpeg -version",
+                 "ffmpeg capability", ["ffmpeg"] * 7,
+                 "https://example.invalid/ffmpeg", "-")]
+        script = td.make_fixture(os.path.join(tmp, "doctor"), rows)
+        tools = td.tool_dir(tmp, td.BASIC_TOOLS + ["bash"])
+        fake = os.path.join(tools, "ffmpeg")
+        for version in FFMPEG_PROBE_VERSIONS:
+            for capability in (True, False):
+                _write_fake_ffmpeg(fake, version, capability)
+                rc, out, err = td.run(script, ["--json"], {"DOCTOR_PM": "apt"}, path=tools)
+                try:
+                    data = json.loads(out)
+                except ValueError as exc:
+                    fail("ffmpeg probe %s cap=%s: --json invalid (%s): %r"
+                         % (version, capability, exc, out[:200]))
+                    continue
+                tool = next((t for t in data.get("tools", []) if t.get("name") == "ffmpeg"), {})
+                if capability:
+                    if rc != 0 or data.get("required_ok") is not True or tool.get("status") != "ok":
+                        fail("ffmpeg probe %s with force_divisible_by must pass: rc=%s status=%r "
+                             "required_ok=%r notes=%r"
+                             % (version, rc, tool.get("status"), data.get("required_ok"), data.get("notes")))
+                    elif not tool.get("version", "").startswith("ffmpeg version "):
+                        fail("ffmpeg probe %s: version message is %r (want ffmpeg -version output)"
+                             % (version, tool.get("version")))
+                else:
+                    if rc != 1 or data.get("required_ok") is not False or tool.get("status") != "missing":
+                        fail("ffmpeg probe %s without force_divisible_by must fail: rc=%s status=%r "
+                             "required_ok=%r" % (version, rc, tool.get("status"), data.get("required_ok")))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     check_evals_ci_gate()
+    check_eol()
+    check_doctor_crlf()
+    check_doctor_ffmpeg_probe()
     check_shared_copies()
     check_doctor()
     check_shared_cache()

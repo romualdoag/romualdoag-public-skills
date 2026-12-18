@@ -1,0 +1,12 @@
+# Line endings (#370): LF everywhere, so Windows checkouts (Git for Windows
+# core.autocrlf=true) do not write CRLF into .sh/.tsv/.py (broken WSL scripts,
+# \r in the doctor JSON). Fixture media stay byte-identical; Windows batch
+# scripts keep CRLF for cmd.exe. .ps1 stays LF (proven under Windows
+# PowerShell 5.1 by the windows-native CI job).
+* text=auto eol=lf
+
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+plugins/*/fixture/** binary
+plugins/*/evals/fixture/** binary
