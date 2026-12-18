@@ -71,6 +71,57 @@ pair-verdict cache — overflow always to related, never to same; blocked by
 stays accepted and `LOCAL_MAX = 3` / `LOCAL_TOL = 32` stay; any retune that
 #351 recommends is its own card with a fail-before test.
 
+### Result of the re-run (#351, 2026-12-17/18)
+
+Environment: Windows 11 native, Python 3 stdlib, ffmpeg 2026-12 build with
+libx265, exiftool 13.68; 20 logical cores. Owner library given only on the
+command line, read-only, no cloud placeholders (0 of the files). Only aggregate
+numbers are recorded here; no names, dates, places or paths.
+
+Phase 1 — real in-library pairs (full `scan.py` read-only, `--jobs 16`, output
+and cache outside the library): 24041 files -> 4720 images + 5684 videos.
+- Image `same` pairs accepted: 121 losers; their `local` margin p50 0.00,
+  p99 2.03, max 2.39 (limit 3).
+- Pairs `related` by the veto only (tiles passed): 7, each inspected visually.
+  6 are true duplicates (safe misses), all re-saved text screenshots (chat,
+  app, social post, document; `local` 4.11-9.23). 1 is a real local edit of
+  a camera photo (one region blurred; `local` 7.66) — a correct veto.
+- False-`related` rate on real image pairs: 6 / 127 = 4.7%, all text
+  screenshots; 0 on camera photos. 0 real HEIC duplicate pairs exist in this
+  library (its HEIC near-pairs are burst neighbours, 296 `separate shots`),
+  so HEIC/sensor noise is covered by phase 2.
+- No `LOCAL_MAX` recovers the 6 misses without also admitting the real edit
+  (7.66 lies inside 4.11-9.23); raising it is ruled out by data, not by
+  caution alone.
+- Cost (wall 8h05 total): images phase 26.5 s (482 tile verifications,
+  438127 image pairs considered); videos 22035 s and groups 6105 s. The
+  image veto is not the bottleneck on a real library; video comparison and
+  grouping are (input for #352).
+
+Phase 2 — synthetic variants of real originals (`tests/calibrate.py` on
+copies outside the library; seed 351; 60 HEIC + 40 ISO >= 800 + 40 JPEG,
+`--no-video`; 10 parallel shards, same per-image computation):
+
+| category | images | SAME pairs | false-related (veto) | false-related (other) | DIFF false-same | SAME `local` max | `heavy_q31` passes (local max) |
+|---|---|---|---|---|---|---|---|
+| HEIC | 60 | 420 | 0 | 2 (`original`, tonal bias 3.03 > 3) | 0 / 360 | 0.22 | 60/60 (1.75) |
+| ISO >= 800 | 40 | 280 | 0 | 0 | 0 / 240 | 0.00 | 40/40 (1.70) |
+| JPEG | 40 | 280 | 0 | 0 | 0 / 237 | 0.33 | 38/40 (2.41) |
+
+- The veto never failed a true duplicate on real HEIC or high-ISO content;
+  heavy q31 re-encodes of real photos stay at `local` <= 2.41, unlike the
+  synthetic mandelbrot boundary (`HeavyPhotoBoundary`, q31 vetoed), which is
+  more pessimistic than camera content.
+- `small_local_edit` passes 3 / 140 (LIMIT, `local` ~95 when caught).
+- The 2 HEIC misses are the documented tonal-bias KNOWN_RISK of a smooth HEIC
+  (`local` 0.00), not the veto.
+
+Recommendation: KEEP `LOCAL_MAX = 3` and `LOCAL_TOL = 32` (no retune card).
+The residual safe miss is re-saved text screenshots; recovering it needs a
+different signal than the threshold. For #352, the measured cost says the
+image-veto bounds work has little to win; the owner should re-scope it to
+video comparison/grouping (or close it).
+
 ## 2. media-convert — PROVISIONAL CRF->HW quality mapping per backend/OS
 
 Risk as documented (`references/hwaccel.md`, Quality mapping PROVISIONAL): the
@@ -120,7 +171,7 @@ until hardware is available. A mapping change lands only with its paired
 
 ## Follow-ups (owner decisions #333; thresholds/mappings unchanged until they report)
 
-- Dedup veto re-run at scale (protocol §1) — #351.
+- Dedup veto re-run at scale (protocol §1) — #351, done (result above).
 - Dedup veto bounds work (memoise/early-exit/verdict cache; overflow to
   related) — #352, blocked by #351.
 - HW quality calibration, Windows x nvenc — #353; macOS x videotoolbox — #354.

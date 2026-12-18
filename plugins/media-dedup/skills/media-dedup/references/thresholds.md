@@ -197,15 +197,16 @@ tiles let through: the 0.25 % grey patch is now rejected on 3/3 synthetic photos
 of a detailed picture reach 88-164. On the smooth gradient the burst shift stays 0.00 (no
 detail to compare - still caught by the tonal bias). No threshold of the tile check moved.
 
-**Partly measured on real photos.** What the veto does to real files is measured: the A01
+**Measured on real photos.** What the veto does to real files is measured: the A01
 audit (recorded on issue #70, closed) found 10 of 75 image "same" groups / 18 of 136 losers
 were same-template documents differing only in amounts/dates/IDs (the FPs this veto
 rejects), and D20 measured 8 of 116 true duplicate pairs of that real sample staying
-"related" (6 re-saved text screenshots, 2 dark low-light pairs). Still open is the
-false-"related" (a safe miss) rate of the veto on real HEIC/sensor-noise re-encodes at
-scale; the audit lanes for a re-run (A01 #56, D12 #41) are both closed, so the
-re-run is issue #351 (owner decision #333; protocol in the CALIB-FOLLOWUP-299
-research note; no threshold change until it reports). `local detail` is printed in each same pair's evidence.
+"related" (6 re-saved text screenshots, 2 dark low-light pairs). The at-scale re-run on
+real HEIC/sensor-noise content was done in #351 (CALIB-FOLLOWUP-299 research note): on a real library 6 of
+127 true image pairs stayed related by the veto, all re-saved text screenshots, 0 camera
+photos; 140 real HEIC/high-ISO/JPEG originals gave 0 veto misses on their re-encodes (heavy
+q31 `local` <= 2.41); the only real local edit found scored 7.66, inside the misses' range
+(4.11-9.23), so LOCAL_MAX stays 3. `local detail` is printed in each same pair's evidence.
 
 ## Safe-miss recovery (card D20, issue #96)
 
@@ -249,8 +250,8 @@ is k(k-1)/2 pairs (clique grouping), so the cost is (veto per pair) x k(k-1)/2 p
 documents always reach the veto. Issue #41 (D12 perf) is closed, so the remaining bounds
 that keep correctness (memoised native decode/envelopes per file and size, early exit once
 one block exceeds the limit, persistent pair-verdict cache; any cap must send the overflow
-to related, never to same) are issue #352 (blocked by the #351 re-run; protocol in the
-CALIB-FOLLOWUP-299 research note). Quadratic cost re-confirmed #242 (~1 s per passing
+to related, never to same) are issue #352; the #351 re-run measured the image phase at
+26.5 s of an 8 h scan (video and grouping dominate), so its scope is the owner's call. Quadratic cost re-confirmed #242 (~1 s per passing
 600x900 pair, ~7 s per failing one on the test box).
 
 A file that cannot be decoded at its own size is reported as "local detail not verified ...
