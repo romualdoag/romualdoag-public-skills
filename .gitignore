@@ -20,5 +20,7 @@ __pycache__/
 # the media extensions above stay ignored everywhere else
 !plugins/*/evals/fixture/**
 !plugins/*/fixture/**
+# marketplace/plugin listing icons are synthetic committed PNGs (issue #374)
+!plugins/*/.claude-plugin/icon.png
 # eval run outputs are local artifacts (uploaded by CI, never committed)
 plugins/*/evals/results/
