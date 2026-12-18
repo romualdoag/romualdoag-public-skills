@@ -26,7 +26,8 @@ scan.py (só leitura) -> report.html / report.csv / summary.txt -> você revisa
   outros números, vídeo cortado) - só listado, **nunca movido**.
 - **Qual cópia fica:** pasta de referência > mais pixels > profundidade de bits > original da
   câmera (não reencodado) > cópia datada (data de captura presente) > codec (tipo real do
-  arquivo) > bitrate/tamanho (mesmo codec) > Live Photo > mais metadados (conteúdo de sidecars
+  arquivo) > orientação EXIF vertical (cópia rotacionada não vence a vertical só por tamanho)
+  > bitrate/tamanho (mesmo codec) > Live Photo > mais metadados (conteúdo de sidecars
   conta) > data de captura mais antiga > nome limpo (sem contador `(N)` de Takeout/Drive) >
   caminho. Cada perdedor mostra o motivo. Detalhes:
   [keeper.md](skills/media-dedup/references/keeper.md).

@@ -16,6 +16,8 @@ Covered here (synthetic media only, temp dir + temp XDG cache: P7):
 
 Run: python3 -I plugins/media-dedup/tests/test_resume.py
 """
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -25,6 +27,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "media-dedup", "scripts")
@@ -403,6 +406,76 @@ class JournalUnits(unittest.TestCase):
             j2.close()
         for ln in journal_lines(tmp):
             json.loads(ln)
+
+    def _open_journal(self, tmp):
+        """Journal with two appended units, append handle still open."""
+        sys.path.insert(0, SCRIPTS)
+        import scan as sc
+        a = os.path.join(tmp, "a.jpg")
+        b = os.path.join(tmp, "b.jpg")
+        with open(a, "wb") as fh:
+            fh.write(b"a" * 100)
+        with open(b, "wb") as fh:
+            fh.write(b"b" * 100)
+        params = {"exact_only": False, "min_age_min": 0, "min_size_bytes": 0,
+                  "quarantine": None, "verdict": "vtest", "cache": 5}
+        j = sc.Journal(tmp, params)
+        j.begin()
+        fa, fb = {"img": [1, 2, 3.5]}, {"img": [4, 5, 6.5]}
+        ua, ub = {"path": a, "feat": fa}, {"path": b, "feat": fb}
+        j.append([(ua, fa), (ub, fb)])
+        j.sync()
+        return sc, j, ua, ub
+
+    def test_finish_closes_handle_before_replace_and_compacts(self):
+        """#364: finish() must close the append handle before os.replace.
+
+        On native Windows an open handle on the target makes os.replace fail
+        with WinError 5. The spy fails the old code on any OS because the
+        append handle is still open at replace time; it also checks the
+        compaction result and that no .tmp remains.
+        """
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_journal_finish_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sc, j, ua, ub = self._open_journal(tmp)
+        seen = []
+        real_replace = sc.os.replace
+
+        def spy(src, dst):
+            seen.append((src, dst, j.fh))
+            return real_replace(src, dst)
+
+        with mock.patch.object(sc.os, "replace", side_effect=spy):
+            j.finish([ua, ub])
+        self.assertEqual(len(seen), 1, "os.replace was not called once")
+        self.assertIsNone(seen[0][2],
+                          "journal append handle still open at os.replace "
+                          "(Windows native: WinError 5)")
+        self.assertFalse(os.path.isfile(j.path + ".tmp"), "orphan units.jsonl.tmp left")
+        lines = [json.loads(ln) for ln in journal_lines(tmp)]
+        self.assertEqual(len(lines), 3, "compacted journal should be header + 2 units")
+        self.assertEqual(lines[0].get("t"), "header")
+        self.assertEqual({os.path.basename(x["path"]) for x in lines[1:]}, {"a.jpg", "b.jpg"})
+
+    def test_finish_removes_tmp_when_replace_fails(self):
+        """#364: a failed replace must clean up units.jsonl.tmp (no orphan)."""
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_journal_fail_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        sc, j, ua, ub = self._open_journal(tmp)
+        with open(j.path, "rb") as fh:
+            before = fh.read()
+        err = io.StringIO()
+        with mock.patch.object(sc.os, "replace",
+                               side_effect=OSError("injected replace failure")):
+            with contextlib.redirect_stderr(err):
+                j.finish([ua, ub])
+        self.assertIn("cannot compact", err.getvalue())
+        self.assertFalse(os.path.exists(j.path + ".tmp"),
+                         "failed replace left an orphan units.jsonl.tmp")
+        self.assertIsNone(j.fh)
+        with open(j.path, "rb") as fh:
+            self.assertEqual(fh.read(), before,
+                             "failed compaction must leave the append journal intact")
 
 
 if __name__ == "__main__":

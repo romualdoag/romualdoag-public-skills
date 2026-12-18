@@ -16,12 +16,19 @@ Order (the first difference decides; later steps only break ties):
 | 4 | Camera original (not re-encoded by a service/tool: Google, WhatsApp, Telegram, ffmpeg/Lavf, HandBrake, YouTube in the encoder tags) | original | "re-encoded by a service/tool (not the camera original)" |
 | 5 | Capture date present (embedded EXIF or a parseable sidecar timestamp) | present | "no capture date (the other copy is dated)" |
 | 6 | Codec class, from the real file type (exiftool `FileType`), not the extension | higher | "lower codec class" |
-| 7 | Bitrate (video) or file size (image) - **only when all members share one codec** | higher | "lower bitrate" / "smaller file" |
-| 8 | Live Photo pair present | yes | "no Live Photo pair" |
-| 9 | Metadata richness (embedded date, GPS, camera make, ... + sidecar contents) | richer | "less metadata N < M" |
-| 10 | Capture date | older (embedded date, else the earliest parseable sidecar timestamp; a missing date loses) | "later or missing capture date" |
-| 11 | Clean file name (no Takeout/Drive `(N)` duplicate counter) | clean | "duplicate-counter suffix in the file name (Takeout/Drive copy)" |
-| 12 | Path, lexicographic | first | "path sorts later (final tie-break)" |
+| 7 | Upright EXIF orientation (no non-upright Orientation/Rotation tag) | upright | "EXIF-rotated copy (orientation/rotation tag; upright copy kept)" |
+| 8 | Bitrate (video) or file size (image) - **only when all members share one codec** | higher | "lower bitrate" / "smaller file" |
+| 9 | Live Photo pair present | yes | "no Live Photo pair" |
+| 10 | Metadata richness (embedded date, GPS, camera make, ... + sidecar contents) | richer | "less metadata N < M" |
+| 11 | Capture date | older (embedded date, else the earliest parseable sidecar timestamp; a missing date loses) | "later or missing capture date" |
+| 12 | Clean file name (no Takeout/Drive `(N)` duplicate counter) | clean | "duplicate-counter suffix in the file name (Takeout/Drive copy)" |
+| 13 | Path, lexicographic | first | "path sorts later (final tie-break)" |
+
+Step 7 exists because a re-encoded JPEG of the same pixels can come out slightly larger or
+smaller depending on the encoder build: an EXIF-rotated copy must not beat its upright
+equivalent on the size proxy alone. When the older order already favoured the same winner
+(e.g. the upright copy is also the larger file), the loser's reason keeps the historical
+criterion text ("smaller file ..."), so existing POSIX plans stay byte-identical.
 
 Codec class: PNG / TIFF / RAW (DNG, CR2, CR3, NEF, ARW, ...) = 3; HEIC / HEIF / JPEG = 2;
 other images = 1. The image format is the real file type (exiftool `FileType`, i.e. the

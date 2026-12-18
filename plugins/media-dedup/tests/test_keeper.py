@@ -171,6 +171,45 @@ class RankingRules(unittest.TestCase):
                  sidecar_dto="2019-05-06 07:08:09")
         self.assertEqual(winner([a, b]), "/m/b.jpg")
 
+    def test_rotated_copy_does_not_beat_upright_on_size(self):
+        """#366: an EXIF-rotated copy must not win just because its re-encoded
+        JPEG is larger (the size proxy is encoder-build dependent). Fails on
+        the old rule, where sideways (size 2000) beat upright (size 1000)."""
+        upright = unit("/m/rotated/upright.jpg", size=1000, rotated=False)
+        sideways = unit("/m/rotated/sideways.jpg", size=2000, rotated=True)
+        self.assertEqual(winner([sideways, upright]), upright["path"])
+        name, why = scan.keeper_compare(upright, sideways, [], True)
+        self.assertEqual(name, "orientation")
+        self.assertIn("EXIF-rotated", why)
+
+    def test_upright_larger_keeps_historical_size_reason(self):
+        """P9: when the old order already picked upright (larger file), the
+        plan's loser reason stays byte-identical ("smaller file ...")."""
+        upright = unit("/m/rotated/upright.jpg", size=193097, rotated=False)
+        sideways = unit("/m/rotated/sideways.jpg", size=188313, rotated=True)
+        self.assertEqual(winner([sideways, upright]), upright["path"])
+        name, why = scan.keeper_compare(upright, sideways, [], True)
+        self.assertEqual(name, "bitrate/size")
+        self.assertEqual(why, "smaller file 188313 < 193097 bytes")
+
+    def test_describe_sets_rotated_from_exif_orientation(self):
+        """#366: the ranking flag comes from the same Orientation/Rotation
+        check that swaps w/h; a normal/absent tag is upright."""
+        side = os.path.abspath("/m/side.jpg")
+        up = os.path.abspath("/m/up.jpg")
+        meta = {side: {"File:ImageWidth": 960, "File:ImageHeight": 1280,
+                       "IFD0:Orientation": 6, "File:FileType": "JPEG"},
+                up: {"File:ImageWidth": 1280, "File:ImageHeight": 960,
+                     "File:FileType": "JPEG"}}
+        su = {"path": side, "sidecars": [], "live": []}
+        uu = {"path": up, "sidecars": [], "live": []}
+        scan.describe(su, meta)
+        scan.describe(uu, meta)
+        self.assertTrue(su["rotated"])
+        self.assertEqual((su["w"], su["h"]), (1280, 960))
+        self.assertFalse(uu["rotated"])
+        self.assertEqual((uu["w"], uu["h"]), (1280, 960))
+
 
 class SidecarFlags(unittest.TestCase):
     def setUp(self):

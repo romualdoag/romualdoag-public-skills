@@ -8,10 +8,10 @@ Usage:
 
 Without MEDIA/--sample-from it uses synthetic ffmpeg sources plus synthetic text documents
 (receipts from one template with changed digits, card D13; rendered by tests/textimg.py). With --sample-from it
-picks a random sample of photos/videos from LIBRARY (read-only: files are COPIED with
-`cp` into --work, which must be outside LIBRARY; files modified in the last --min-age
-minutes are skipped because a sync may still be writing them). Output never shows file
-names or paths of the sample ("image #k", "video #k").
+picks a random sample of photos/videos from LIBRARY (read-only: files are copied with
+the stdlib into --work, which must be outside LIBRARY; files modified in the last
+--min-age minutes are skipped because a sync may still be writing them). Output never
+shows file names or paths of the sample ("image #k", "video #k").
 
 For each source it builds variants that MUST count as the same content (re-encodes,
 resizes, 4:2:0 JPEG, HEIC, EXIF rotation; video re-encodes, VP9/Opus incl. a second
@@ -512,7 +512,7 @@ def summary(stats):
 
 # ------------------------------------------------------------------ sampling
 def sample_library(lib, work, n_img, n_vid, seed, min_age):
-    """Random read-only sample: list files, skip recently modified ones, `cp` into work."""
+    """Random read-only sample: list files, skip recently modified ones, copy into work."""
     now = time.time()
     imgs, vids = [], []
     for d, dirs, fs in os.walk(lib):
@@ -542,7 +542,13 @@ def sample_library(lib, work, n_img, n_vid, seed, min_age):
             if len(out) >= n:
                 break
             q = os.path.join(dst, f"{tag}{len(out):03d}{os.path.splitext(p)[1].lower()}")
-            if subprocess.run(["cp", p, q], capture_output=True).returncode != 0:
+            try:
+                shutil.copyfile(p, q)
+            except OSError:
+                try:
+                    os.remove(q)
+                except OSError:
+                    pass
                 continue
             if tag == "v" and probe_duration(q) < 4.0:   # too short to test a middle edit
                 os.remove(q)
