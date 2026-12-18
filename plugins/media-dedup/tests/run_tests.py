@@ -241,7 +241,11 @@ def build(lib, ref):
 
     d = folder("rotated")
     photo(os.path.join(d, "upright.jpg"), 5)
-    derive(os.path.join(d, "upright.jpg"), os.path.join(d, "sideways.jpg"), "transpose=2")      # pixels turned 90 deg ccw ...
+    # #369: explicit lower quality (q=12) on the re-encode makes the upright file
+    # larger BY CONSTRUCTION (~2x); D01 then picks it on the size proxy, so the
+    # expected keeper no longer depends on the encoder build's JPEG size drift
+    # (q=2 vs q=2 was only ~2.5 % larger on POSIX and flipped on native Windows).
+    derive(os.path.join(d, "upright.jpg"), os.path.join(d, "sideways.jpg"), "transpose=2", q="12")      # pixels turned 90 deg ccw ...
     exif("-Orientation#=6", os.path.join(d, "sideways.jpg"))                       # ... tag says: show rotated 90 cw
     case("EXIF-rotated", os.path.join(d, "upright.jpg"), os.path.join(d, "sideways.jpg"), "same", "upright.jpg")
 

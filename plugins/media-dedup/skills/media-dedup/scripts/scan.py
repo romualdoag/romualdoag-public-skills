@@ -50,11 +50,10 @@ and C together); a same pair left out this way is listed as related.
 
 In every exact/same group one keeper is chosen (see keeper_compare): reference folder >
 most pixels > bit depth > camera original (not re-encoded) > capture date present >
-codec class (real file type, not the extension) > upright EXIF orientation (a rotated
-copy does not beat its upright equivalent on file size alone) > bitrate/size (same
-codec only) > Live Photo > richer metadata (sidecar contents count) > older capture
-date > clean file name (no duplicate counter) > lexicographic path. Output is
-deterministic (sorted, sort_keys); each loser records why it lost.
+codec class (real file type, not the extension) > bitrate/size (same codec only) >
+Live Photo > richer metadata (sidecar contents count) > older capture date >
+clean file name (no duplicate counter) > lexicographic path. Output is deterministic
+(sorted, sort_keys); each loser records why it lost.
 
 Outputs in PLAN_DIR: plan.json, report.csv, report.html (+ thumbs/), summary.txt.
 units.jsonl is the incremental resume journal: every finished capture unit
@@ -1029,15 +1028,14 @@ def describe(u, meta):
         w = h = 0
     orient = ml.tag(m, "Orientation")
     rot = ml.tag(m, "Rotation")
-    rotated = (str(orient) in ("5", "6", "7", "8")) or (str(rot) in ("90", "270", "-90"))
-    if rotated:
+    if (str(orient) in ("5", "6", "7", "8")) or (str(rot) in ("90", "270", "-90")):
         w, h = h, w
     dur = media_duration(m)
     if not dur and ext(u["path"]) in ml.VIDEO_EXT:
         dur = ffprobe_duration(u["path"])
     dto = ml.parse_dt(ml.tag(m, "ExifIFD:DateTimeOriginal", "DateTimeOriginal", "Keys:CreationDate"))
     u.update({
-        "w": w, "h": h, "pixels": w * h, "duration": dur, "rotated": rotated,
+        "w": w, "h": h, "pixels": w * h, "duration": dur,
         "codec": str(ml.tag(m, "CompressorID", "VideoCodec", "FileType") or ""),
         "filetype": str(ml.tag(m, "FileType") or ""),
         "bitdepth": int(float(str(ml.tag(m, "BitsPerSample") or 8).split()[0] or 8)),
@@ -2144,71 +2142,31 @@ def has_counter_suffix(path):
     return bool(COUNTER_SUFFIX_RE.search(stem))
 
 
-def _keeper_pairs(u, refs, use_rate, with_orientation=True):
-    """Named components of the keeper rank (ascending; keeper sorts first).
-
-    The upright-orientation step sits before the bitrate/size proxy: a copy
-    that still carries a non-upright EXIF Orientation/Rotation tag must not
-    beat its upright equivalent on file size alone (that proxy is only the
-    larger compressed JPEG for the same pixels, which varies with the encoder
-    build). `with_orientation=False` reconstructs the pre-#366 order so
-    keeper_compare can keep the historical reason text when that order
-    already ranked the winner first (P9: POSIX fixture plans stay
-    byte-identical)."""
-    ts = capture_ts(u)
-    has_date = bool(u["dto"]) or bool(u.get("sidecar_date"))
-    pairs = [
-        ("reference", -is_reference(u, refs)),
-        ("pixels", -u["pixels"]),
-        ("bit depth", -u["bitdepth"]),
-        ("camera original", -(not u["transcoded"])),
-        ("capture date present", -has_date),
-        ("codec class", -codec_class(u)),
-    ]
-    if with_orientation:
-        pairs.append(("orientation", 1 if u.get("rotated") else 0))
-    pairs += [
-        ("bitrate/size", -(rate(u) if use_rate else 0)),
-        ("Live Photo", -bool(u["live"])),
-        ("metadata", -meta_richness(u)),
-        ("capture date", ts is None),
-        ("capture date", ts or 0.0),
-        ("source name", has_counter_suffix(u["path"])),
-        ("path", pathkey(u)),
-    ]
-    return pairs
-
-
 def keeper_sort_key(u, refs, use_rate):
     """Ascending tuple: sorted(units, key=...) puts the keeper FIRST. Most important first;
     bigger-is-better values are negated, so only older date and path compare ascending."""
-    return tuple(v for _, v in _keeper_pairs(u, refs, use_rate))
+    ts = capture_ts(u)
+    has_date = bool(u["dto"]) or bool(u.get("sidecar_date"))
+    return (-is_reference(u, refs), -u["pixels"], -u["bitdepth"], -(not u["transcoded"]),
+            -has_date, -codec_class(u), -(rate(u) if use_rate else 0), -bool(u["live"]),
+            -meta_richness(u), ts is None, ts or 0.0, has_counter_suffix(u["path"]),
+            pathkey(u))
+
+
+KEY_NAMES = ["reference", "pixels", "bit depth", "camera original", "capture date present",
+             "codec class", "bitrate/size", "Live Photo", "metadata", "capture date",
+             "capture date", "source name", "path"]
 
 
 def keeper_compare(win, lose, refs, use_rate):
     """(component, reason) for the first component where `lose` lost to `win`."""
-    ka = _keeper_pairs(win, refs, use_rate)
-    kb = _keeper_pairs(lose, refs, use_rate)
-    name = None
-    for (n, x), (_, y) in zip(ka, kb):
+    ka, kb = keeper_sort_key(win, refs, use_rate), keeper_sort_key(lose, refs, use_rate)
+    for n, (x, y) in enumerate(zip(ka, kb)):
         if x != y:
-            name = n
+            name = KEY_NAMES[n]
             break
-    if name is None:
+    else:
         return "identical", "same path"
-    if name == "orientation":
-        # #366: keep the old reason when the pre-orientation order already
-        # ranked `win` first (e.g. the POSIX EXIF-rotated fixture: upright is
-        # also the larger file, so the plan stays byte-identical). Report the
-        # orientation reason only when the rotated copy would have won on the
-        # size proxy (or on the later path tie-break).
-        oa = _keeper_pairs(win, refs, use_rate, with_orientation=False)
-        ob = _keeper_pairs(lose, refs, use_rate, with_orientation=False)
-        for (n, x), (_, y) in zip(oa, ob):
-            if x != y:
-                if x < y:
-                    name = n
-                break
     reasons = {
         "reference": "not under a --reference folder",
         "pixels": f"fewer pixels {lose['w']}x{lose['h']} < {win['w']}x{win['h']}",
@@ -2217,7 +2175,6 @@ def keeper_compare(win, lose, refs, use_rate):
         "capture date present": "no capture date (the other copy is dated)",
         "codec class": f"lower codec class {codec_class(lose)} < {codec_class(win)} "
                        f"({codec_id(lose) or '?'} vs {codec_id(win) or '?'})",
-        "orientation": "EXIF-rotated copy (orientation/rotation tag; upright copy kept)",
         "bitrate/size": (f"lower bitrate {rate(lose) / 1e6:.2f} < {rate(win) / 1e6:.2f} Mbit/s"
                          if win["kind"] == "video" else f"smaller file {lose['size']} < {win['size']} bytes"),
         "Live Photo": "no Live Photo pair",
