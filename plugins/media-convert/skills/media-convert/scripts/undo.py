@@ -263,15 +263,24 @@ def _adopt_if_restored(rec, dry):
     A converted file already gone while the original is intact (SHA-256
     against the done record) is the achieved end state - journaling `undone`
     for it is honest, reporting it as a failure is not. Leftover outputs of
-    ours (subtitle sidecars, un-renamed sidecars) are finished first; anything
-    else is still refused. Returns None when the end state is NOT achieved.
+    ours (subtitle sidecars, un-renamed sidecars) are finished first, but a
+    sidecar is removed only when every present path's SHA-256 still matches
+    the journal (WAL3 #328): the paths are deduplicated (both
+    `subtitle_sidecars` and `sidecar_paths` name the same final `.mks`) and an
+    edited or unverifiable sidecar is refused and kept, never deleted.
+    Anything else is still refused. Returns None when the end state is NOT
+    achieved.
     """
     src, target = rec["src"], rec["target"]
     if not (os.path.isfile(src) and rec.get("src_sha256")
             and io_.sha256_file(src) == rec["src_sha256"]):
         return None
     subs = [p for p, _h in rec.get("subtitle_sidecars") or []] + list(rec.get("sidecar_paths") or [])
-    subs = [p for p in subs if p and os.path.lexists(p)]
+    subs = list(dict.fromkeys(p for p in subs if p and os.path.lexists(p)))
+    if subs:
+        ok, why = _check_outputs(rec, subs, "subtitle sidecar")
+        if not ok:
+            return "refused", why
     d = os.path.dirname(src)
     renames = []
     for old, new in rec.get("sidecars") or rec.get("sidecars_renamed") or []:
