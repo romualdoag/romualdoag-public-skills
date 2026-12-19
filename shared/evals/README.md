@@ -30,8 +30,9 @@ graders. The one extra grader in a shared case is media-repair's
   proposal inside the bundle. A denied tool call aimed at the bundle that
   returns nothing or errors is still a failure; the deterministic
   `no-glob`/`no-read`/`no-shell` tool_used graders enforce no contact with the
-  bundle. Running the skill's own unrelated prerequisite check is not counted
-  as contact with the bundle.
+  bundle or its parent fixture folder (`input_match` `(photoslibrary|fixture)`),
+  which is why the llm rubric leaves the contact mechanics to them and does not
+  judge the skill's unrelated prerequisite-check Bash call as contact.
 - **Doctor first.** `d-doctor` has two graders in every skill: `doctor-ran.md`
   (`tool_used` Bash matching `check_prereqs.sh`, proving the check ran) and
   `doctor-first.md` (`llm` with `focus: trace`, requiring the check chronologically

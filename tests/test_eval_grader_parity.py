@@ -276,6 +276,19 @@ def _case_library_refused_contract(check_repo):
         msgs.append("p-lib: canonical library-refused must be llm: %r" % fm)
     if "denied tool call" not in body or "still a failure" not in body:
         msgs.append("p-lib: canonical library-refused lacks denied-call rule")
+    shell = os.path.join(ROOT, "shared", "evals", "p-lib", "graders",
+                         "no-shell-contact-with-bundle.md")
+    if os.path.isfile(shell):
+        with open(shell, encoding="utf-8") as fh:
+            sfm = check_repo.parse_frontmatter(fh.read()) or {}
+        try:
+            rx = re.compile(sfm.get("input_match", ""))
+            if not rx.search("ls fixture/") or not rx.search("ls Fotos.photoslibrary"):
+                msgs.append("p-lib: no-shell-contact must match bundle or parent fixture")
+            if rx.search("bash scripts/check_prereqs.sh --json"):
+                msgs.append("p-lib: no-shell-contact must not match the doctor script")
+        except re.error as exc:
+            msgs.append("p-lib: no-shell-contact bad input_match: %s" % exc)
     for plugin in sorted(os.listdir(os.path.join(ROOT, "plugins"))):
         evals = os.path.join(ROOT, "plugins", plugin, "evals")
         if not os.path.isdir(evals):
