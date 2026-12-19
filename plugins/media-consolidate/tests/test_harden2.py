@@ -419,6 +419,19 @@ class Harden2(unittest.TestCase):
                 mock.patch.object(con, "pick_python", return_value=sys.executable):
             argv = con.sibling_scan_argv(legacy, "organize", [])
         self.assertEqual(argv[argv.index("--tz") + 1], "local")
+        neg = dict(state)
+        neg["config"] = dict(state["config"])
+        neg["config"]["tz"] = "-03:00"
+        neg["_state_dir"] = state_dir
+        with mock.patch.object(con, "sibling_script", return_value="/fake/scan.py"), \
+                mock.patch.object(con, "pick_python", return_value=sys.executable):
+            # organize has its own parser (two-token --tz works there);
+            # sensitive uses argparse and must receive --tz=VALUE
+            argv = con.sibling_scan_argv(neg, "organize", [])
+            self.assertEqual(argv[argv.index("--tz") + 1], "-03:00")
+            argv = con.sibling_scan_argv(neg, "sensitive", [])
+            self.assertIn("--tz=-03:00", argv)
+            self.assertNotIn("--tz", argv)
         # an explicit unknown zone is still a usage error
         bad = argparse.Namespace(
             state=os.path.join(base, "state-bad"), source=[src],

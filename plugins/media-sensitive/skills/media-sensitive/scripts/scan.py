@@ -1218,7 +1218,16 @@ def _maybe_reexec(argv):
     return None  # unreachable: execv replaced the process
 
 
+def parse_tz(text):
+    try:
+        ml.tzinfo(text)
+    except (ValueError, RuntimeError) as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+    return text
+
+
 def main(argv=None):
+    argv = ml.normalize_tz_argv(list(sys.argv[1:] if argv is None else argv))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)  # #287
     ap.add_argument("roots", nargs="+")
@@ -1247,7 +1256,7 @@ def main(argv=None):
     ap.add_argument("--dense", type=float, default=None,
                     help="dense video sampling rate (instants per second, replaces --even-points)")
     ap.add_argument("--scene-threshold", type=float, default=0.3)
-    ap.add_argument("--tz", default="local")
+    ap.add_argument("--tz", type=parse_tz, default="local")
     ap.add_argument("--jobs", type=int, default=None,
                     help="capture units scanned in parallel (default: CPUs; 1 = serial; "
                          "outputs are byte-identical for any N)")
@@ -1298,7 +1307,7 @@ def main(argv=None):
     except ValueError as exc:
         sys.exit("bad --gpu-mem-limit: %s" % exc)
     if not a.mock:
-        rc = _maybe_reexec(sys.argv[1:] if argv is None else argv)
+        rc = _maybe_reexec(argv)
         if rc:
             return rc
     prog = _Progress(a.progress == "on")

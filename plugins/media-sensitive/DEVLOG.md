@@ -7,6 +7,7 @@ without onnxruntime/models).
 
 | # | Confronted with | Gap found | Change | Test |
 |---|---|---|---|---|
+| TZ-NEG-OFFSET (#419) | SMALL-GAPS-1219 item 1: `scan.py --tz -03:00` rejeitado pelo argparse em Python 3.9-3.13 ("expected one argument"; 3.14 aceita) | argparse trata `-03:00` como opção antes de 3.14, apesar de `ml.tzinfo` aceitar offset fixo negativo; `--tz=-25:00` só era recusado depois de criar `--out` | `shared/medialib.py` (sincronizado) ganha `normalize_tz_argv` (junta só `--tz` + offset negativo fixo em `--tz=VALUE`, nunca engole outra opção nem toca depois de `--`); `scan.py` normaliza o argv antes do argparse e valida `--tz` via `ml.tzinfo` (inválido vira erro de parse, sem criar `--out`) | `tests/test_tz_negative_offset.py` (fail-before: scan CLI com `--tz -03:00` saía 2 e `--tz=-25:00` criava `--out`) + `check_repo.py` check 25 + suíte sensitive verde |
 | 0 | S01 research note (NudeNet, LAION head, AdamCodd) | single score or one model would flag art/beach as `sensitive` | `sensitive` only when detector AND second opinion agree; second missing -> review only | tier rules (7 checks) |
 | 1 | NudeNet reference `nudenet.py` | pip package drags OpenCV | own numpy decode + class-agnostic NMS (0.25/0.45), pad-to-square done by ffmpeg; FACE_* dropped | decode test (skips without numpy) |
 | 2 | OpenNSFW2 downloader (no checksum) | weights fetched without integrity pin | `models.json` + `fetch_models.py`: SHA-256 and size verified, mismatch deleted and refused, null hash refused unless `--allow-unpinned`, https only | 9 fetch checks |
