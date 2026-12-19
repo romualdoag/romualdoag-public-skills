@@ -73,6 +73,11 @@ Checks:
   20. ffmpeg capability probe (#371): probe_ffmpeg_min accepts release, n9.1,
      date/git and N-12345-g builds that expose force_divisible_by and rejects
      builds that lack it (fake ffmpeg script per version format, doctor JSON)
+  21. release packaging (#374): every plugin.json has an author (public
+     GitHub handle, no e-mail), the version agrees across plugin.json,
+     marketplace.json and SKILL.md metadata, the four core plugins ship a
+     square 512-2048 px PNG icon, the core plugins share one release version
+     and CHANGELOG.md has a section for it
 Python 3.9+ standard library only.
 """
 import ast
@@ -685,6 +690,96 @@ def check_install_docs():
         with open(os.path.join(PLUGINS, name, "README.md"), encoding="utf-8") as fh:
             if line not in fh.read():
                 fail("plugins/%s/README.md lacks install line: %s" % (name, line))
+
+
+RELEASE_CORE = ("media-repair", "media-dedup", "media-organize", "media-convert")
+
+
+def check_release_packaging():
+    """Release packaging contract (#374): public author handle (no e-mail),
+    aligned versions (plugin.json == marketplace.json == SKILL.md metadata),
+    a synthetic square PNG icon for each core plugin, and a CHANGELOG entry
+    for the core release version."""
+    import struct
+    marketplace_path = os.path.join(ROOT, ".claude-plugin", "marketplace.json")
+    try:
+        with open(marketplace_path, encoding="utf-8") as fh:
+            entries = {p.get("name"): p for p in json.load(fh).get("plugins", [])}
+    except (OSError, ValueError) as exc:
+        fail("cannot read marketplace.json (%s)" % exc)
+        entries = {}
+    changelog_path = os.path.join(ROOT, "CHANGELOG.md")
+    try:
+        with open(changelog_path, encoding="utf-8") as fh:
+            changelog = fh.read()
+    except OSError:
+        fail("missing CHANGELOG.md (core release notes)")
+        changelog = ""
+    core_versions = {}
+    for name in folder_plugins():
+        manifest_path = os.path.join(PLUGINS, name, ".claude-plugin", "plugin.json")
+        with open(manifest_path, encoding="utf-8") as fh:
+            manifest = json.load(fh)
+        version = manifest.get("version")
+        author = manifest.get("author")
+        if not isinstance(author, dict) or not str(author.get("name", "")).strip():
+            fail("%s: author.name is missing (use the public GitHub handle)"
+                 % rel(manifest_path))
+        else:
+            if author.get("email") or "@" in str(author.get("name", "")):
+                fail("%s: author must not carry an e-mail address"
+                     % rel(manifest_path))
+            if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})",
+                                str(author.get("name", "")).strip()):
+                fail("%s: author.name %r is not a GitHub handle"
+                     % (rel(manifest_path), author.get("name")))
+        entry = entries.get(name)
+        if entry is None:
+            fail("marketplace.json has no entry for %s" % name)
+        elif entry.get("version") != version:
+            fail("marketplace.json %s version %r != plugin.json %r"
+                 % (name, entry.get("version"), version))
+        skill_md = os.path.join(PLUGINS, name, "skills", name, "SKILL.md")
+        try:
+            with open(skill_md, encoding="utf-8") as fh:
+                frontmatter = parse_frontmatter(fh.read()) or {}
+        except OSError as exc:
+            fail("cannot read %s (%s)" % (rel(skill_md), exc))
+            frontmatter = {}
+        meta = re.search(r"\bversion:\s*[\"']?([^\s\"']+)",
+                         frontmatter.get("metadata", ""))
+        if not meta or meta.group(1) != version:
+            fail("%s: SKILL.md metadata version %r != plugin.json %r"
+                 % (rel(skill_md), meta.group(1) if meta else None, version))
+        icon = os.path.join(PLUGINS, name, ".claude-plugin", "icon.png")
+        if name in RELEASE_CORE and not os.path.isfile(icon):
+            fail("core plugin %s is missing .claude-plugin/icon.png" % name)
+        if os.path.isfile(icon):
+            try:
+                with open(icon, "rb") as fh:
+                    header = fh.read(24)
+                if header[:8] != b"\x89PNG\r\n\x1a\n" or header[12:16] != b"IHDR":
+                    fail("%s: icon is not a PNG" % rel(icon))
+                else:
+                    width, height = struct.unpack(">II", header[16:24])
+                    if width != height or not 512 <= width <= 2048:
+                        fail("%s: icon must be square 512-2048 px (got %dx%d)"
+                             % (rel(icon), width, height))
+                if os.path.getsize(icon) > 2 * 1024 * 1024:
+                    fail("%s: icon is over 2 MB" % rel(icon))
+            except OSError as exc:
+                fail("%s: cannot read icon (%s)" % (rel(icon), exc))
+        if name in RELEASE_CORE:
+            core_versions[name] = version
+    distinct = sorted(set(str(v) for v in core_versions.values()))
+    if len(distinct) > 1:
+        fail("core plugins do not share one release version: %s"
+             % ", ".join("%s=%s" % kv for kv in sorted(core_versions.items())))
+    for version in distinct:
+        if changelog and not re.search(r"(?m)^## \[%s\]" % re.escape(version),
+                                       changelog):
+            fail("CHANGELOG.md has no '## [%s]' section for the core release"
+                 % version)
 
 
 def check_closed_card_api_surface():
@@ -1625,6 +1720,7 @@ def main():
     check_win_setup()
     check_win_setup_integrity()
     check_install_docs()
+    check_release_packaging()
     check_skills()
     check_skill_budgets()
     check_skill_commands()

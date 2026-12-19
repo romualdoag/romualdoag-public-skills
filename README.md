@@ -15,12 +15,46 @@ CLI e qualquer cliente compatível com
 
 | Plugin | O que faz | Status |
 |---|---|---|
-| [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 0.1.0 - testes (`python3 -I plugins/media-repair/tests/run_tests.py`) |
-| [media-dedup](plugins/media-dedup) | Encontra fotos/vídeos duplicados por conteúdo (bytes idênticos ou a mesma imagem reencodada/redimensionada), mantém uma cópia por regra explícita e move as demais para `_duplicados/` - nunca apaga, `related` só listado, com `undo` | 0.1.0 - scan, apply, undo |
-| [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 0.1.0 - testes 46/46 |
-| [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - plano somente leitura com regra e motivo por arquivo, depois `apply` (cópia verificada, nunca sobrescreve) e `undo` | 0.1.0 - scan, apply, undo |
-| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 0.2.0 - scan, apply, undo |
-| [media-consolidate](plugins/media-consolidate) | Junta várias pastas de fotos/vídeos (Takeout, exportações do Fotos, backups) numa biblioteca só, rodando reparo, dedup, organização, triagem sensível e conversão em ordem, com sua aprovação antes de cada etapa | 0.1.0 - scan, dry-run, apply, undo |
+| [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 1.0.0 - núcleo estável |
+| [media-dedup](plugins/media-dedup) | Encontra fotos/vídeos duplicados por conteúdo (bytes idênticos ou a mesma imagem reencodada/redimensionada), mantém uma cópia por regra explícita e move as demais para `_duplicados/` - nunca apaga, `related` só listado, com `undo` | 1.0.0 - núcleo estável |
+| [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 1.0.0 - núcleo estável |
+| [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - plano somente leitura com regra e motivo por arquivo, depois `apply` (cópia verificada, nunca sobrescreve) e `undo` | 1.0.0 - núcleo estável |
+| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 0.2.0 - prévia (2º lançamento) |
+| [media-consolidate](plugins/media-consolidate) | Junta várias pastas de fotos/vídeos (Takeout, exportações do Fotos, backups) numa biblioteca só, rodando reparo, dedup, organização, triagem sensível e conversão em ordem, com sua aprovação antes de cada etapa | 0.1.0 - prévia (2º lançamento) |
+
+**Status do lançamento:** o **1.0.0** é o primeiro lançamento público do núcleo
+(`media-repair`, `media-dedup`, `media-organize`, `media-convert`, estáveis).
+`media-sensitive` (0.2.0) e `media-consolidate` (0.1.0) continuam em **prévia** e
+ficam para o próximo lançamento; eles não são submetidos ao diretório de plugins
+agora (os ícones ficam para o 2º lançamento). O histórico está no
+[CHANGELOG.md](CHANGELOG.md).
+
+## Plataformas suportadas
+
+As skills do núcleo (`media-repair`, `media-dedup`, `media-organize`,
+`media-convert`) rodam em **macOS**, **Linux** e **Windows nativo** (PowerShell,
+sem Git Bash/WSL para os scripts Python):
+
+| Plugin | macOS | Linux | Windows nativo |
+|---|---|---|---|
+| media-repair | sim | sim | sim (`py -I`; ferramentas via `winget` ou site oficial) |
+| media-dedup | sim | sim | sim (`py -I`; Python, ffmpeg/ffprobe e exiftool no PATH) |
+| media-organize | sim | sim | sim (`QUICKSTART-WINDOWS.md` + `win-setup.ps1`, sem admin) |
+| media-convert | sim | sim | sim (`win-setup.ps1`; GPU é opcional) |
+| media-sensitive (prévia) | sim | sim | sim (`QUICKSTART-WINDOWS.md` + `win-setup.ps1`) |
+| media-consolidate (prévia) | sim | sim | WSL (os estágios Python rodam nativos, mas o doctor combinado precisa de bash) |
+
+- No Windows nativo use o Python oficial (`py`) e `py -I` (não `python3`); caminhos
+  com espaço vão entre aspas e os separadores são `\`.
+- `install.sh` e `check_prereqs.sh` são scripts bash: no Windows nativo copie
+  `plugins/<plugin>/skills/<skill>/` manualmente ou rode o instalador no WSL/Git
+  Bash. Os guias `QUICKSTART-WINDOWS.md` (media-organize, media-sensitive) e o
+  `win-setup.ps1` (media-organize, media-convert, media-sensitive) baixam
+  ferramentas portáteis com SHA-256 conferido, sem administrador.
+- No media-repair, opcionais como `untrunc`, `jpeginfo`, `pngcheck` e `ddrescue`
+  podem exigir WSL ou compilação manual no Windows; o fluxo principal roda nativo.
+- Recursos exclusivos de macOS (`media-repair --apple`, portão AVFoundation do
+  `media-convert`) aparecem como pulados (`skipped`) nas outras plataformas.
 
 ## Instalação
 
@@ -105,6 +139,25 @@ cita) e a variável `$HERMES_HOME` (a página consultada não a menciona).
   comunidade para dezenas de clientes): `npx skills add romualdoag/romualdoag-public-skills`.
   *unverified: não executado nem testado com este repositório (continua assim até um teste funcional, card X02)*; executa código de terceiros do npm.
 
+## Como atualizar
+
+Atualize o repositório e rode o instalador com `--force`: a versão anterior vai
+para `~/.local/share/romualdoag-public-skills/backups/` antes da troca (nada é
+apagado; para descartar de vez, apague essa pasta você mesmo).
+
+```bash
+git pull
+./install.sh --agent <cliente> --skill <skill> --force   # uma skill
+./install.sh --agent all --force                         # todas, nos clientes detectados
+```
+
+Se instalou com `--link` (symlink), o `git pull` já atualiza a cópia — não é
+preciso rodar `--force`.
+
+No **Claude Code** (plugins), abra `/plugin` e atualize o marketplace e o plugin
+(ou use a CLI: `claude plugin marketplace update romualdoag/romualdoag-public-skills`
+e `claude plugin update <plugin>`). Reinicie o cliente depois de atualizar.
+
 ## Princípios de todas as skills deste repositório
 
 - **Auditáveis em minutos:** Markdown + scripts pequenos, sem dependências ocultas.
@@ -130,11 +183,15 @@ plugins/<nome>/
 ├── tests/
 └── proof/            (opcional)
 ```
-Depois adicione uma entrada em `.claude-plugin/marketplace.json` e uma linha
-na tabela acima, e valide com `claude plugin validate plugins/<nome>`.
-O `install.sh` encontra a nova skill sozinho. Para continuar portável, o
-`SKILL.md` deve seguir só o padrão aberto (`name` = nome da pasta, `description`
-até 1024 caracteres) e não depender de recursos de um cliente específico.
+Depois adicione uma entrada em `.claude-plugin/marketplace.json` (com a mesma
+`version` do `plugin.json` e do `metadata.version` do `SKILL.md`) e uma linha
+na tabela acima, e valide com `claude plugin validate plugins/<nome>`. O
+`plugin.json` precisa de `author` (handle público do GitHub, sem e-mail); se o
+plugin for submetido ao diretório, inclua um PNG quadrado 512–2048 px em
+`.claude-plugin/icon.png` (sintético, sem dados pessoais). O `install.sh`
+encontra a nova skill sozinho. Para continuar portável, o `SKILL.md` deve seguir
+só o padrão aberto (`name` = nome da pasta, `description` até 1024 caracteres) e
+não depender de recursos de um cliente específico.
 
 ## Licença
 
