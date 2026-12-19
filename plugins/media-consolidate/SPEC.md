@@ -197,7 +197,7 @@ What the agent shows and asks per stage:
 ```
 STATE/
   consolidate.json          state (below), written atomically (tmp + fsync + rename)
-  consolidate.lock          pid + host + started; a second run refuses while the pid lives
+  consolidate.lock          pid + started (UTC); a second run refuses while the pid lives
   log/consolidate.log       one line per subprocess: stage, argv (paths kept), exit code, duration
   plans/00-intake/ 01-repair/ 02-dedup/ 03-organize/ 04-sensitive/ 05-convert/
 WORK/                       default STATE/work/, one sub-folder per source label

@@ -1627,6 +1627,62 @@ def test_doctor_merge(base):
         check(key in doc, "doctor --json has %s" % key)
 
 
+def test_lock_no_hostname():
+    """CONS-PRIV-HOSTNAME #429: no hostname in lock, state or lock-busy stderr.
+
+    Fails on bee9603 by behavior: acquire_lock wrote "host": gethostname() to
+    consolidate.lock and the busy-lock message printed old["host"]. Legacy
+    locks that still carry a host field (plus unknown extras) must keep being
+    honored while live (exit 8) and replaced cleanly when stale.
+    """
+    import socket
+    import consolidate as con_mod
+    base = tempfile.mkdtemp(prefix="media-consolidate-lock429-")
+    try:
+        # (a) live legacy lock with host field: refused, host never echoed.
+        st1 = os.path.join(base, "live-legacy")
+        os.makedirs(st1)
+        with open(os.path.join(st1, "consolidate.lock"), "w", encoding="utf-8") as fh:
+            json.dump({"pid": os.getpid(), "host": "host-de-teste",
+                       "extra": "campo-desconhecido",
+                       "started": "2026-01-01T00:00:00+00:00"}, fh)
+        p = con("init", "--state", st1)
+        check(p.returncode == 8, "legacy lock with host still refuses (rc=%d)" % p.returncode)
+        err = p.stderr or ""
+        check("locked by pid %d" % os.getpid() in err, "busy lock names the pid")
+        check("host-de-teste" not in err, "busy lock stderr omits legacy host field")
+        check(socket.gethostname() not in err, "busy lock stderr omits machine hostname")
+        ps = con("status", "--state", st1)
+        check("host-de-teste" not in (ps.stdout or ""),
+              "status lock line omits legacy host field")
+        # (b) stale legacy lock with extra fields is replaced by a hostless one.
+        st2 = os.path.join(base, "stale-legacy")
+        os.makedirs(st2)
+        proc = subprocess.Popen([sys.executable, "-c", "pass"])
+        proc.wait()
+        with open(con_mod.lock_path(st2), "w", encoding="utf-8") as fh:
+            json.dump({"pid": proc.pid, "host": "host-de-teste",
+                       "extra": "campo-desconhecido", "started": "never"}, fh)
+        info = con_mod.acquire_lock(st2)
+        try:
+            with open(con_mod.lock_path(st2), encoding="utf-8") as fh:
+                raw = fh.read()
+            lock = json.loads(raw)
+            check("host" not in info, "acquire_lock info has no host field")
+            check("host" not in lock and "extra" not in lock,
+                  "new lock file has no host/unknown fields (keys=%s)" % sorted(lock))
+            check(lock.get("pid") == os.getpid(), "new lock keeps pid")
+            started = str(lock.get("started", ""))
+            check(started.endswith("+00:00"), "new lock started is UTC (%r)" % started)
+            check("host-de-teste" not in raw, "new lock bytes omit legacy host value")
+            check(socket.gethostname() not in raw, "new lock bytes omit machine hostname")
+        finally:
+            con_mod.release_lock(st2, info)
+        check(not os.path.exists(con_mod.lock_path(st2)), "release removed our lock")
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def test_privacy_shareable(t1):
     """T10: shareable outputs contain counts only, no fixture names or paths."""
     state = t1["state"]
@@ -1966,6 +2022,7 @@ def main():
     check(incr.returncode == 0, "incremental forwarding (test_incremental.py)")
     test_287_abbrev()
     test_requirements_prereqs()
+    test_lock_no_hostname()
     win = subprocess.run([sys.executable, "-I",
                           os.path.join(ROOT, "tests", "test_win_native.py")],
                          capture_output=True, text=True)
