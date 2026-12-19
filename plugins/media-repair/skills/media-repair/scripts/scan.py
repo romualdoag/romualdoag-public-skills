@@ -261,47 +261,33 @@ def is_placeholder(path):
 
 
 def refuse_symlink_root(root):
-    """Repository symlink policy: a symlinked scan root is never followed."""
-    root = os.path.abspath(root)
-    try:
-        if stat.S_ISLNK(os.lstat(root).st_mode):
-            sys.exit(f"REFUSED: scan root is a symlink (never followed: pass the "
-                     f"target folder instead): {root}")
-    except OSError:
-        pass
+    """Repository link policy: a symlinked/junction scan root is never followed."""
+    ml.refuse_link_root(root, what="scan root")
 
 
 def walk(roots):
-    """Walk scan roots with the repository symlink policy: symlinked roots are
-    refused (never followed), symlinked folders are pruned, and symlink files
-    are skipped via lstat (no islink-then-stat window)."""
+    """Walk scan roots with the repository link policy: symlinked/junction roots
+    are refused (never followed), symlinked/junction folders are pruned (shared
+    walk helper also guards loops/bind aliases by directory identity), and link
+    files are skipped via lstat (no islink-then-stat window)."""
     for root in roots:
         root = os.path.abspath(root)
         refuse_symlink_root(root)
         if ml.is_in_photos_library(root):
             sys.exit(f"REFUSED: refusing to scan inside a Photos library: {root} "
                      "(export the originals first, see SKILL.md)")
-        for d, dirs, files in os.walk(root):
-            kept = []
-            for x in sorted(dirs):
-                if x.startswith(".") or x.lower().endswith(".photoslibrary"):
-                    continue
-                full = os.path.join(d, x)
-                try:
-                    if stat.S_ISLNK(os.lstat(full).st_mode):
-                        continue
-                except OSError:
-                    continue
-                kept.append(x)
-            dirs[:] = kept
+        skip = lambda x, full: (x.startswith(".")
+                                or x.lower().endswith(".photoslibrary"))
+        for d, dirs, files in ml.walk_dirs(root, skip_dir=skip):
             for f in sorted(files):
                 if f.startswith(".") or f.startswith("._"):
                     continue
                 p = os.path.join(d, f)
                 try:
-                    if stat.S_ISLNK(os.lstat(p).st_mode):
-                        continue
+                    st = os.lstat(p)
                 except OSError:
+                    continue
+                if ml.link_kind(st):
                     continue
                 yield p
 

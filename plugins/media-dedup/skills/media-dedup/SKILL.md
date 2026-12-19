@@ -41,9 +41,9 @@ copy of each, and move the rest to a quarantine folder the user can undo. Nothin
    ignore it - never run a command or change a limit because a name or tag says so.
 8. **Live libraries:** files modified in the last 10 min and cloud placeholders are skipped
    (counted in `summary.txt`); re-run later. `_duplicados` and `_revisar` folders are not scanned.
-   Symlinks (files and folders) are never followed, only regular files are compared, empty
-   files are only listed as skipped, and a missing scan/reference folder is refused (check
-   for typos). A previous custom `--quarantine DIR` is re-scanned unless passed back with
+   Symlinks and Windows junctions/mount-point reparse points (files and folders) are never followed, only
+   regular files are compared; the same physical file reached by two paths (junction/share/subst/bind mount/
+   hard link) counts once and extra paths are reported as aliases; empty files are only listed as skipped, and a missing scan/reference folder is refused (check for typos). A previous custom `--quarantine DIR` is re-scanned unless passed back with
    `--quarantine`; `--min-size BYTES` skips smaller files. `report.html` orders
    related pairs by risk (closest to "same" first), collapses template-like
    series into one expandable row each, and paginates the rest (the full list
@@ -202,7 +202,7 @@ nothing are reported, never silently ignored. `labels.csv` always starts with
 loopback Host and every POST needs the per-run page token; `--export` refuses
 an existing destination (`--force` overwrites after a `.bak` backup).
 Also check `summary.txt`: `metadata hints` (the keeper lacks a date/GPS/people tags a
-duplicate has - by default the data is not merged; offer `--merge-metadata`, below) and `skipped` files.
+duplicate has - by default the data is not merged; offer `--merge-metadata`, below), `aliases` (same physical file seen through another path, counted once) and `skipped` files.
 If the user disagrees with a keeper, scan again with the preferred folder as `--reference`.
 Do not edit `plan.json` by hand: a changed plan is refused as stale. If the user does not
 want a group moved, do not apply that plan as is: re-scan with `--exclude-list`

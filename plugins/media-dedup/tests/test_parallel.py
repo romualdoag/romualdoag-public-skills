@@ -597,7 +597,7 @@ class ProgressPhases(ScanCase):
         self.assertEqual(set(p.keys()),
                          {"roots", "schema", "manifest", "scan_options",
                           "tool_versions", "reference", "groups", "related",
-                          "skipped", "files"},
+                          "aliases", "skipped", "files"},
                          "plan.json gained/lost top-level keys (load pops created)")
         self.assertEqual(set(p["scan_options"].keys()),
                          {"exact_only", "min_age_min", "min_size_bytes", "quarantine",

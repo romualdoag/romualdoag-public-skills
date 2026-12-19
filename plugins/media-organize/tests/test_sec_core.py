@@ -17,15 +17,39 @@ Run: python3 -I plugins/media-organize/tests/test_sec_core.py
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
+import unittest.mock as mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PLUGIN = os.path.dirname(HERE)
 SCRIPTS = os.path.join(PLUGIN, "skills", "media-organize", "scripts")
 SKILL = os.path.join(PLUGIN, "skills", "media-organize", "SKILL.md")
 FAILS = []
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
+
+class FakeStat:
+    def __init__(self, **kw):
+        self.__dict__.update(kw)
+
+
+def fake_lstat_for(target, fake):
+    """Patch os.lstat only for `target` (normalised abspath), real for the rest."""
+    target = os.path.normcase(os.path.abspath(target))
+    real = os.lstat
+
+    def fake_lstat(path, *a, **k):
+        try:
+            key = os.path.normcase(os.path.abspath(os.fspath(path)))
+        except TypeError:
+            key = None
+        if key == target:
+            return fake
+        return real(path, *a, **k)
+    return mock.patch.object(os, "lstat", side_effect=fake_lstat)
 
 
 def check(cond, msg):
@@ -259,9 +283,66 @@ def docs_consent():
           "SEC-CORE-09 organize SKILL requires asking first and -VerifyOnly")
 
 
+def walk_reparse_loop_policy():
+    """DEDUP-PATH-ALIAS (#415): organize's shared walk must prune Windows
+    directory junctions (mount-point reparse tag), skip a junction root and
+    visit each directory identity once (loop/bind alias guard). Synthetic
+    fake lstat lets this fail-before on every OS (old walk only checked
+    S_ISLNK/islink, so it descended the junction/loop and accepted the root)."""
+    sys.path.insert(0, SCRIPTS)
+    import scan as oscan
+    with tempfile.TemporaryDirectory(prefix="alias415-org-") as tmp:
+        # 1) in-root junction directory is pruned
+        root = os.path.join(tmp, "src")
+        junc = os.path.join(root, "junc")
+        os.makedirs(junc)
+        with open(os.path.join(root, "ok.jpg"), "wb") as fh:
+            fh.write(b"ok")
+        with open(os.path.join(junc, "hidden.jpg"), "wb") as fh:
+            fh.write(b"hidden")
+        fake = FakeStat(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=IO_REPARSE_TAG_MOUNT_POINT,
+                        st_dev=1, st_ino=2, st_nlink=1, st_size=0, st_mtime=0)
+        with fake_lstat_for(junc, fake):
+            listed = [p for _r, p in oscan.walk([root])]
+        check(any(p.endswith("ok.jpg") for p in listed),
+              "PATH-ALIAS organize walk still yields regular files")
+        check(not any(os.path.basename(p) == "hidden.jpg" or "junc" in p for p in listed),
+              "PATH-ALIAS organize walk prunes a junction directory (not descended)")
+
+        # 2) loop/bind alias directory (same identity as root) is pruned
+        root2 = os.path.join(tmp, "src2")
+        loop = os.path.join(root2, "loop")
+        os.makedirs(loop)
+        with open(os.path.join(root2, "ok2.jpg"), "wb") as fh:
+            fh.write(b"ok2")
+        with open(os.path.join(loop, "inner.jpg"), "wb") as fh:
+            fh.write(b"inner")
+        real = os.lstat(root2)
+        fake_loop = FakeStat(st_mode=stat.S_IFDIR | 0o755, st_reparse_tag=0,
+                             st_dev=real.st_dev, st_ino=real.st_ino, st_nlink=1,
+                             st_size=0, st_mtime=0)
+        with fake_lstat_for(loop, fake_loop):
+            listed2 = [p for _r, p in oscan.walk([root2])]
+        check(not any(os.path.basename(p) == "inner.jpg" or "loop" in p for p in listed2),
+              "PATH-ALIAS organize walk prunes a repeated directory identity (loop/alias)")
+
+        # 3) junction root is refused
+        fake_root = FakeStat(st_mode=stat.S_IFDIR | 0o755,
+                             st_reparse_tag=IO_REPARSE_TAG_MOUNT_POINT,
+                             st_dev=1, st_ino=2, st_nlink=1, st_size=0, st_mtime=0)
+        raised = False
+        with fake_lstat_for(root, fake_root):
+            try:
+                list(oscan.walk([root]))
+            except SystemExit as e:
+                raised = "junction" in str(e.code).lower()
+        check(raised, "PATH-ALIAS organize walk refuses a junction scan root")
+
+
 def main():
     scan_photoslibrary_guard()
     walk_symlink_policy()
+    walk_reparse_loop_policy()
     recover_search_guards()
     organize_temp_ownership()
     docs_consent()

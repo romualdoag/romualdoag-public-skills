@@ -20,9 +20,11 @@ group still quarantines normally). Reference keepers are never touched.
 
 Safety: dry run unless --apply; every selected file (and each group's keeper) must still match the plan
 (exists, size, mtime, SHA-256) - a group that fails is REFUSED WHOLE (nothing of it moves) and listed, other
-groups proceed; a keeper that vanished or changed refuses its group; never overwrites (os.link is atomic and
-fails if the target exists); every move is verified by SHA-256 and a group that fails is rolled back;
-refuses *.photoslibrary; re-running is idempotent (files the journal shows as moved are skipped).
+groups proceed; a file whose physical identity (device+inode/realpath) equals the keeper/reference is refused
+as a path alias (never moved against itself); a keeper that vanished or changed refuses its group; never
+overwrites (os.link is atomic and fails if the target exists); every move is verified by SHA-256 and a group
+that fails is rolled back; refuses *.photoslibrary; re-running is idempotent (files the journal shows as moved
+are skipped).
 Journal: journal.jsonl + mapping.csv next to the plan (or --journal).
 Exit codes: 0 ok, 1 refused (bad plan / forbidden path), 2 usage, 3 some groups refused.
 """
@@ -569,7 +571,17 @@ def analyse_group(gi, g, plan, refs, qdir, live, already_moved=None):
     keepers = [m for m in g["members"] if m.get("keeper")]
     losers = [m for m in g["members"] if not m["keep"] and not m.get("keeper") and not m.get("reference")]
     problems, jobs, pending = [], [], []
-    protected = {m["path"] for m in g["members"] if m["keep"] or m.get("keeper") or m.get("reference")}
+    protected_list = [m["path"] for m in g["members"]
+                      if m["keep"] or m.get("keeper") or m.get("reference")]
+    protected = set(protected_list)
+    # DEDUP-PATH-ALIAS last line of defence: a keeper/reference and a file to
+    # quarantine must be different PHYSICAL files (path aliases, junctions,
+    # admin shares, subst and hard links share identity keys). A hand-made or
+    # stale plan naming the same physical file under two paths is refused whole.
+    protected_keys = {}
+    for p in sorted(protected):
+        for k in ml.physical_file_keys(p):
+            protected_keys.setdefault(k, p)
     for m in g["members"]:
         for p in [m["path"]] + list(m["sidecars"]) + list(m["live"]):
             if ml.photos_library_hit(p):
@@ -581,6 +593,12 @@ def analyse_group(gi, g, plan, refs, qdir, live, already_moved=None):
                 problems.append("file is inside a reference folder (never touched): %s" % p)
             if p in protected:
                 problems.append("a file to move is also a protected keeper/reference: %s" % p)
+            else:
+                keys = ml.physical_file_keys(p)
+                hit = sorted({protected_keys[k] for k in keys if k in protected_keys})
+                if hit:
+                    problems.append("file to move is the same physical file as a keeper/reference "
+                                    "(path alias): %s == %s" % (p, hit[0]))
         # files the journal shows as already moved are done; anything else must still be here.
         # a file gone from its original whose expected quarantine target exists on
         # disk is also done (a crashed first run, or a dropped journal record) -
