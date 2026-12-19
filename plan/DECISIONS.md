@@ -10,6 +10,22 @@ Format: decision - date - where implemented.
 - Orchestrator merges reviewed PRs and launches next cards autonomously; pauses when the user says so - 2026-12-09.
 - Sample library location (U1): private handoff only, never in repo - 2026-12-09.
 
+## Release and December 2026 decisions
+- Release scope: core first - media-repair, media-dedup, media-organize, media-convert in R01
+  (#60); media-sensitive and media-consolidate in the second release R02 (#378) - 2026-12-18 -
+  tracked in #60, #378 and #374 (packaging); HANDOFF.md and plan/ROADMAP.md updated by #375.
+- E-U1: behavioural evals run on demand, locally via the `claude` CLI login (no
+  `ANTHROPIC_API_KEY`), hard cap US$ 2 per invocation; first real round cost US$ 2.30 -
+  2026-12-16 - #332/#350 (commit 2872c82), plan/SKILL-EVALS-SPEC.md §9,
+  plan/research/EVALS-FIRST-RUN-332.md. E-U2 (3-OS matrix) and E-U3 (publish HTML) stay open
+  with the documented defaults.
+- media-dedup local-detail veto: keep `LOCAL_MAX = 3` and `LOCAL_TOL = 32`, no retune card -
+  2026-12-18 - #351 (PR #368, commit d140358); measurement in
+  plan/research/CALIB-FOLLOWUP-299.md §1 and references/thresholds.md.
+- Revert the upright-EXIF-orientation keeper rule added in #367 and return to the D01 ranking;
+  fix the `EXIF-rotated` fixture to be encoder-independent instead - 2026-12-18 - decision
+  recorded in #369 (implementation pending, blocks #60); D01 above stays authoritative.
+
 ## media-organize
 - Names `YYYY-MM-DD_HHMMSS.ext`, `_NNNN` only on same-second collision; folders `YYYY/` only.
 - Date priority (date-sources.md): sidecar XMP > Takeout (own json) > EXIF DTO+SubSec > Keys:CreationDate >
