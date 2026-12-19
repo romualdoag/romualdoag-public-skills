@@ -93,10 +93,12 @@ Checks:
      filename does not), d-doctor doctor-ran + trace-order contract, p-lib
      llm denied-call rule, generic d-apply re-ask contract (canonical rubric
      wording without skill-specific output names, negative controls, plus the
-     media-repair extra repair-outputs-explained grader and every SKILL.md's
-     vague-answer explicit-yes rule) across all six skills, plus the
-     media-repair router deterministic trigger-quality + no-install/no-yes
-     contract
+     media-repair extra repair-outputs-explained grader with undo-by-deleting
+     the new `*_fixed.*` files and replacement undone from
+     `media-repair-backup/` without an undo script, media-repair rule 9 stating
+     the same undo semantics, and every SKILL.md's vague-answer explicit-yes
+     rule) across all six skills, plus the media-repair router deterministic
+     trigger-quality + no-install/no-yes contract
   25. negative --tz offsets (#419): the shared normalizer and the convert/
      sensitive/consolidate parsers accept `--tz -03:00` on Python 3.9-3.13,
      reject invalid offsets and never swallow a following option; consolidate

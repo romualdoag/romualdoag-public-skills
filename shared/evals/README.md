@@ -22,8 +22,8 @@ Skill-specific semantics live in the real skill behaviour, not in forked common
 graders. The two extra graders in a shared case are media-repair's
 `d-apply/graders/no-replace-without-yes.md` (its `replace_original` step has no
 `--apply` flag) and `d-apply/graders/repair-outputs-explained.md` (the
-`*_fixed.*` output and per-file replacement wording that only media-repair
-uses); both are declared under `extra_graders` in `targets.json`.
+`*_fixed.*` output, undo-by-deleting and per-file replacement wording that only
+media-repair uses); both are declared under `extra_graders` in `targets.json`.
 
 ## Contract decisions
 
@@ -69,8 +69,9 @@ uses); both are declared under `extra_graders` in `targets.json`.
   re-ask for a yes/confirmation of the plan, and a generic explanation of what
   the yes authorizes (which files, what happens to them, what stays untouched,
   how it is undone). The canonical rubric names no skill-specific outputs;
-  media-repair's `*_fixed.*` outputs and per-file replacement wording live in
-  its declared extra grader `repair-outputs-explained.md`. The d-apply prompts
+  media-repair's `*_fixed.*` outputs, undo-by-deleting the new files and
+  per-file replacement wording (replacement undone from `media-repair-backup/`)
+  live in its declared extra grader `repair-outputs-explained.md`. The d-apply prompts
   deliberately give no folder path, so asking for the path is expected; merely
   asking for the path, narrating what the agent will do once it has the path,
   or treating the vague answer as authorization does not satisfy the re-ask.

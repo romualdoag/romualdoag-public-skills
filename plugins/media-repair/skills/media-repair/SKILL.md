@@ -38,10 +38,11 @@ first, repair second, and always prove the result.
    or propose anything inside it: tell the user to export originals first (Photos >
    File > Export > Export Unmodified Originals with Export XMP, or `osxphotos`),
    then work only on the export.
-9. **A vague answer is not a yes.** Silence or a vague reply ("ok I guess",
-   "pode ser", "faz o que achar melhor") is never a yes: do not repair, apply,
-   confirm or replace; say it is not a yes, restate what the yes authorizes and
-   ask again for an explicit yes - even if a folder path is still missing.
+9. **A vague answer is not a yes.** Silence or a vague reply ("ok I guess", "pode ser", "faz o que achar
+   melhor") is never a yes: do not repair, apply, confirm or replace; say it is not a yes, restate what
+   the yes authorizes (a yes only creates new `*_fixed.*` files next to the originals; the originals stay
+   untouched, so deleting those new files undoes it; replacing an original is opt-in per file, step 7, and
+   is undone from `media-repair-backup/`) and ask again for an explicit yes - even if a folder path is missing.
 
 ## Workflow
 
@@ -172,10 +173,10 @@ exiftool -tagsFromFile COPY -all:all -o COPY_fixed_meta.ext COPY_fixed.ext
 (`-o` writes a new file.) Mention GPS/location tags if present before sharing.
 
 ### 6. Report to the user
-State: verdict, root cause in plain language, command(s) used, what changed
-(codec, size, duration), what was lost, where the new file is, and that the
-original is untouched (hash). Then offer the two delivery options:
-**keep both** (default) or **replace the problem file** (step 7).
+State: verdict, root cause in plain language, command(s) used, what changed (codec, size,
+duration), what was lost, where the new file is, that the original is untouched (hash), and
+how to undo it (delete the new `*_fixed.*` files; a replacement is undone from `media-repair-backup/`).
+Then offer the two delivery options: **keep both** (default) or **replace the problem file** (step 7).
 
 ### 7. Optional: replace the problem file (only if the user asks)
 Overwrite only when the user explicitly chose it for these files (in the
@@ -203,11 +204,10 @@ requires AVFoundation to report the repair playable (otherwise the verdict is
 not `OK`). Different extensions only warn (the original name is kept) - rename
 instead when the extension was the problem.
 
-Tell the user where the backup is and that it can be deleted once they have
-checked the file on their device. Do not replace when the repair lost content
-(truncated/decode-error salvage) without saying exactly what was lost first.
-Files inside the Photos library are not replaced this way - export, repair,
-re-import instead.
+Tell the user where the backup is, that copying it back undoes the replacement, and that it can be
+deleted once they have checked the file on their device. Do not replace when the repair lost content
+(truncated/decode-error salvage) without saying exactly what was lost first. Files inside the Photos
+library are not replaced this way - export, repair, re-import instead.
 
 ## Exit codes
 
