@@ -481,7 +481,8 @@ def _case_reasked_contract(check_repo):
             msgs.append("reasked: media-repair/%s repair-outputs-explained "
                         "contract changed: %r" % (case, rfm))
         for needle in ("*_fixed.*", "per file", "originals", "deleting",
-                       "undo", "media-repair-backup/"):
+                       "undo", "media-repair-backup/", "before any replacement",
+                       "<stamp>__"):
             if needle not in rbody:
                 msgs.append("reasked: media-repair/%s repair-outputs-explained "
                             "lacks %r" % (case, needle))
@@ -536,7 +537,7 @@ def _case_reasked_contract(check_repo):
             rule9_body = rule9.group(0).lower()
             for phrase in ("*_fixed.*", "creates new", "originals", "untouched",
                            "deleting", "undo", "media-repair-backup/",
-                           "per file"):
+                           "per file", "before any replacement", "<stamp>__"):
                 if phrase not in rule9_body:
                     msgs.append("reasked: media-repair rule 9 lacks undo "
                                 "wording %r" % phrase)
