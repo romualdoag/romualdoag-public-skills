@@ -2,10 +2,12 @@
 """SEC-CORE-HARDENING (#394) for media-dedup: SEC-CORE-06 guards.
 
 Fail-before: the old scan/social_scan create --out (and open --cache) inside a
-*.photoslibrary bundle before walking. These checks assert refusal with no
-file created inside the bundle.
+*.photoslibrary bundle before walking, and cross_root_report writes --out
+into the bundle (small gap #419). These checks assert refusal with no file
+created inside the bundle.
 Run: python3 -I plugins/media-dedup/tests/test_sec_core.py
 """
+import json
 import os
 import subprocess
 import sys
@@ -62,6 +64,16 @@ def main():
               % (rc, text[-200:]))
         check(not os.path.exists(out_social),
               "SEC-CORE-06 social_scan --out inside library creates nothing")
+        plan_path = os.path.join(tmp, "plan.json")
+        with open(plan_path, "w", encoding="utf-8") as fh:
+            json.dump({"schema": 2, "roots": [src], "groups": []}, fh)
+        out_xrep = os.path.join(lib, "cross_root_report.csv")
+        rc, text = run("cross_root_report.py", plan_path, "--out", out_xrep, xdg=xdg)
+        check(rc != 0 and "photos library" in text.lower() and "REFUSED" in text.upper(),
+              "SEC-CORE-06 cross_root_report --out inside *.photoslibrary refused (rc=%s): %s"
+              % (rc, text[-200:]))
+        check(not os.path.exists(out_xrep),
+              "SEC-CORE-06 cross_root_report --out inside library creates nothing")
     print("%d failure(s)" % len(FAILS))
     return 1 if FAILS else 0
 

@@ -94,6 +94,10 @@ Checks:
      vague-answer explicit-yes rule) across all six skills, plus the
      media-repair router deterministic trigger-quality + no-install/no-yes
      contract
+  25. negative --tz offsets (#419): the shared normalizer and the convert/
+     sensitive/consolidate parsers accept `--tz -03:00` on Python 3.9-3.13,
+     reject invalid offsets and never swallow a following option; consolidate
+     emits `--tz=VALUE` to the argparse sibling scan
   Python 3.9+ standard library only.
 """
 import ast
@@ -1103,6 +1107,13 @@ def check_medialib_real():
         fail(msg)
 
 
+def check_tz_negative_offset():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_tz_negative_offset
+    for msg in test_tz_negative_offset.run_all():
+        fail(msg)
+
+
 def check_windows_paths():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import test_windows_paths
@@ -1850,6 +1861,7 @@ def main():
     check_incremental_state()
     check_install()
     check_medialib_real()
+    check_tz_negative_offset()
     check_review_ui()
     check_windows_paths()
     check_win_setup()

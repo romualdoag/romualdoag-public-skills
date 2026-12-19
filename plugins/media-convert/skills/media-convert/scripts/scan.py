@@ -371,6 +371,14 @@ def parse_age(text):
     return float(m.group(1)) * mult
 
 
+def parse_tz(text):
+    try:
+        ml.tzinfo(text)
+    except (ValueError, RuntimeError) as exc:
+        raise argparse.ArgumentTypeError(str(exc))
+    return text
+
+
 def parse_args(argv):
     ap = argparse.ArgumentParser(description="media-convert scan (read-only)",
                                  allow_abbrev=False)  # #287
@@ -403,7 +411,8 @@ def parse_args(argv):
                          "CPU is the default and the automatic fallback when hardware fails")
     ap.add_argument("--ffmpeg")
     ap.add_argument("--ffprobe")
-    ap.add_argument("--tz", help="reserved for the converter (apply); recorded in the plan")
+    ap.add_argument("--tz", type=parse_tz,
+                    help="reserved for the converter (apply); recorded in the plan")
     ap.add_argument("--progress", choices=["on", "off"], default="on",
                     help="stderr progress counters (i/N per phase + heartbeats); 'off' silences stderr, plan.json is identical either way")
     ap.add_argument("--jobs", type=int, default=1,
@@ -418,7 +427,7 @@ def parse_args(argv):
     ap.add_argument("--state-file", default=None,
                     help="with --incremental (implied): state-pointer location "
                          "(default: PLAN_DIR/scan-state.json)")
-    a = ap.parse_args(argv)
+    a = ap.parse_args(ml.normalize_tz_argv(list(argv)))
     if a.jobs is None:
         a.jobs = 1
     if a.jobs < 1:

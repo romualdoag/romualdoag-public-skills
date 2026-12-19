@@ -2114,7 +2114,7 @@ def sibling_scan_argv(state, stage, extra_opts):
     elif stage == "sensitive":
         scan = sibling_script(state, skill, "scan.py")
         argv = [py, "-I", scan] + stage_roots(state, stage) + \
-            ["--out", pdir, "--min-age", "%g" % min_age, "--tz", tz]
+            ["--out", pdir, "--min-age", "%g" % min_age, "--tz=" + tz]
     elif stage == "convert":
         scan = sibling_script(state, skill, "scan.py")
         argv = [py, "-I", scan] + stage_roots(state, stage) + \
@@ -3585,6 +3585,8 @@ def main(argv=None):
     _fix_stdio()
     # passthrough stage options are parsed manually (after the STAGE word)
     raw = list(sys.argv[1:] if argv is None else argv)
+    if ml is not None:
+        raw = ml.normalize_tz_argv(raw)
     ap = build_parser()
     if len(raw) >= 2 and raw[0] in ("scan", "dry-run", "rescan") and "--state" in raw:
         # isolate our flags from sibling-bound stage options

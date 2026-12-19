@@ -226,6 +226,7 @@ def load_plan(path):
 def main(argv):
     fix_stdio()
     a = parse_args(argv)
+    ml.refuse_if_photos_library(a["out"], what="--out")
     plan = load_plan(a["plan"])
     for r in plan["roots"]:
         if inside(os.path.abspath(a["out"]), r):

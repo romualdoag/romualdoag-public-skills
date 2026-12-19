@@ -486,6 +486,37 @@ def tzinfo(name):
         ) from exc
 
 
+def normalize_tz_argv(argv):
+    """Rewrite `--tz -03:00` as `--tz=-03:00` before argparse.
+
+    argparse's negative-number matcher (Python 3.9-3.13) treats a colon-form
+    offset like `-03:00` as an option-like token, so `--tz -03:00` fails with
+    "expected one argument" on those versions (3.14 accepts it). Join only
+    that exact pair (a negative fixed offset); another option such as
+    `--tz --out` stays separate so it is never swallowed as the timezone
+    value, `--tz=VALUE` is left untouched, and tokens after `--` are never
+    rewritten. Returns a new list.
+    """
+    out = []
+    i = 0
+    n = len(argv)
+    while i < n:
+        tok = argv[i]
+        if tok == "--":
+            out.extend(argv[i:])
+            break
+        if tok == "--tz" and i + 1 < n:
+            nxt = str(argv[i + 1])
+            m = _TZ_OFFSET_RE.match(nxt)
+            if m and m.group(1) == "-":
+                out.append("--tz=" + nxt)
+                i += 2
+                continue
+        out.append(tok)
+        i += 1
+    return out
+
+
 def utc_to_local(naive_utc, tz):
     return naive_utc.replace(tzinfo=dt.timezone.utc).astimezone(tz).replace(tzinfo=None)
 
