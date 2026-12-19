@@ -80,9 +80,9 @@ Checks:
      marketplace.json and SKILL.md metadata, the four core plugins ship a
      square 512-2048 px PNG icon, the core plugins share one release version
      and CHANGELOG.md has a section for it
-  22. DEVLOG loops (#376, P15): every core skill (media-repair, media-dedup,
-     media-organize, media-convert) has >= 10 DEVLOG table rows carrying both
-     a project URL and a licence
+  22. DEVLOG loops (#376, #426, P15): every skill (media-repair, media-dedup,
+     media-organize, media-convert, media-sensitive, media-consolidate) has
+     >= 10 DEVLOG table rows carrying both a project URL and a licence
   23. shared eval graders (#372): every canonical grader in shared/evals/ is
      copied to the destination cases in shared/evals/targets.json with only
      the {{skill}} placeholder rendered per skill; drift, missing copies,
@@ -1804,7 +1804,10 @@ def check_doctor_ffmpeg_probe():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
-CORE_DEVLOG_SKILLS = ("media-repair", "media-dedup", "media-organize", "media-convert")
+ALL_DEVLOG_SKILLS = (
+    "media-repair", "media-dedup", "media-organize", "media-convert",
+    "media-sensitive", "media-consolidate",
+)
 _DEVLOG_URL_RE = re.compile(r"https?://")
 _DEVLOG_LICENSE_RE = re.compile(
     r"\b(?:MIT|Apache(?:-2\.0)?|GPL(?:-[0-9.]+)?|LGPL(?:-[0-9.]+)?|"
@@ -1833,8 +1836,8 @@ def devlog_source_counts(text):
 
 
 def check_devlog_loops():
-    """#376 / P15: every core skill has >= 10 DEVLOG rows with URL + licence."""
-    for skill in CORE_DEVLOG_SKILLS:
+    """#376 / #426 / P15: every skill has >= 10 DEVLOG rows with URL + licence."""
+    for skill in ALL_DEVLOG_SKILLS:
         path = os.path.join(PLUGINS, skill, "DEVLOG.md")
         try:
             with open(path, encoding="utf-8") as fh:
