@@ -51,7 +51,7 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
 TOOL = "media-consolidate"
-VERSION = "0.1.0"
+VERSION = "1.0.0"
 SCHEMA = 1
 # vendored shared helpers (tools/sync_shared.py keeps the copy identical to
 # shared/medialib.py); guarded so a missing copy degrades to no progress lines
@@ -93,11 +93,11 @@ STAGE_SKILL = {
 }
 SKILL_STAGE = {v: k for k, v in STAGE_SKILL.items()}
 MIN_VERSION = {
-    "media-repair": (0, 1, 0),
-    "media-dedup": (0, 1, 0),
-    "media-organize": (0, 1, 0),
-    "media-sensitive": (0, 2, 0),
-    "media-convert": (0, 1, 0),
+    "media-repair": (1, 0, 0),
+    "media-dedup": (1, 0, 0),
+    "media-organize": (1, 0, 0),
+    "media-sensitive": (1, 0, 0),
+    "media-convert": (1, 0, 0),
 }
 NEEDED_SCRIPTS = {
     "media-repair": ["diagnose.py"],

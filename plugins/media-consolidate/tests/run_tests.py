@@ -1004,7 +1004,7 @@ def test_stale(base):
 
 # ---------------------------------------------------------------- T7..T12
 
-def make_stub_skill(base, name, version="0.1.0", plan_extra=None, fail_scan=False):
+def make_stub_skill(base, name, version="1.0.0", plan_extra=None, fail_scan=False):
     """A minimal fake sibling skill dir (missing/incompatible-sibling tests)."""
     d = os.path.join(base, "stub-skills", name)
     scripts = os.path.join(d, "scripts")
@@ -1078,7 +1078,7 @@ def test_incompatible_sibling(base):
     """T8: old sibling version and unknown plan schema are refused (exit 4)."""
     paths = build_sources(os.path.join(base, "t8-src"))
     dest = os.path.join(base, "t8", "dest")
-    stub = make_stub_skill(base, "media-convert", version="0.1.0")
+    stub = make_stub_skill(base, "media-convert", version="1.0.0")
     p = con("init", "--state", os.path.join(base, "t8-state"), "--source", paths["takeout"],
             "--dest", dest, "--tz", "America/Sao_Paulo", "--work-mode", "copy", "--min-age", "0",
             "--skip", "dedup", "--skip", "repair", "--skip", "sensitive",
@@ -1093,13 +1093,14 @@ def test_incompatible_sibling(base):
     out = (p.stdout or "") + (p.stderr or "")
     check(p.returncode == 4 and "version 1" in out,
           "unknown plan schema 999 -> exit 4 (rc=%d: %s)" % (p.returncode, out[-300:]))
-    # now an outdated sibling: same stub, older SKILL.md version
+    # now an outdated sibling: same stub, older SKILL.md version (below the 1.0.0 floor)
     with open(os.path.join(stub, "media-convert", "SKILL.md"), "w", encoding="utf-8") as fh:
-        fh.write("---\nname: media-convert\ndescription: stub\nmetadata:\n  version: \"0.0.1\"\n---\n")
+        fh.write("---\nname: media-convert\ndescription: stub\nmetadata:\n  version: \"0.9.9\"\n---\n")
     p = con("scan", "--state", state, "convert")
     out = (p.stdout or "") + (p.stderr or "")
-    check(p.returncode == 4 and "0.0.1" in out,
-          "outdated sibling -> exit 4 (rc=%d: %s)" % (p.returncode, out[-300:]))
+    check(p.returncode == 4 and "0.9.9" in out and ">= 1.0.0" in out,
+          "outdated sibling -> exit 4 with the 1.0.0 floor (rc=%d: %s)"
+          % (p.returncode, out[-300:]))
 
 
 def test_stub_dedup_wiring(base):
@@ -1109,7 +1110,7 @@ def test_stub_dedup_wiring(base):
         return
     paths = build_sources(os.path.join(base, "t13-src"))
     dest = os.path.join(base, "t13", "dest")
-    stub = make_stub_skill(base, "media-dedup", version="0.1.0")
+    stub = make_stub_skill(base, "media-dedup", version="1.0.0")
     state = os.path.join(base, "t13-state")
     p = con("init", "--state", state, "--source", paths["takeout"], "--dest", dest,
             "--tz", "America/Sao_Paulo", "--work-mode", "copy", "--min-age", "0",
@@ -1254,7 +1255,7 @@ def _social_stub_skill(base, tag):
     with open(os.path.join(d, "SKILL.md"), "w", encoding="utf-8") as fh:
         fh.write("---\nname: media-dedup\n"
                  "description: stub sibling with social-stamp for media-consolidate tests\n"
-                 "metadata:\n  version: \"0.1.0\"\n---\n")
+                 "metadata:\n  version: \"1.0.0\"\n---\n")
     with open(os.path.join(scripts, "scan.py"), "w", encoding="utf-8") as fh:
         fh.write("import json,os,sys\n"
                  "a=sys.argv\nout=a[a.index('--out')+1]\n"
@@ -1386,7 +1387,7 @@ def test_dedup_social_subflow(base):
     check("social-stamp" not in (p.stdout or ""),
           "undo dry-run shows no social leg under --no-social")
     # a sibling without the scripts degrades to unsupported, stage still green
-    old = make_stub_skill(base, "media-dedup", version="0.1.0")
+    old = make_stub_skill(base, "media-dedup", version="1.0.0")
     src3 = os.path.join(base, "t-soc-old", "src")
     os.makedirs(src3, exist_ok=True)
     with open(os.path.join(src3, "clip.mp4"), "wb") as fh:
@@ -1407,8 +1408,8 @@ def test_dedup_social_subflow(base):
 
 def _undo211_stub_state(base, tag, stages=("dedup", "organize")):
     """Minimal applied state with stub undos (no fixtures/ffmpeg needed)."""
-    vers = {"media-dedup": "0.1.0", "media-organize": "0.1.0",
-            "media-sensitive": "0.2.0", "media-convert": "0.1.0"}
+    vers = {"media-dedup": "1.0.0", "media-organize": "1.0.0",
+            "media-sensitive": "1.0.0", "media-convert": "1.0.0"}
     scripts = {"media-dedup": ["scan.py", "apply.py", "undo.py"],
                "media-organize": ["scan.py", "apply.py", "undo.py", "recover_dates.py"],
                "media-sensitive": ["fetch_models.py", "scan.py", "apply.py", "undo.py"],
@@ -1530,7 +1531,7 @@ def _t16_stub(base, tag):
     os.makedirs(scripts, exist_ok=True)
     with open(os.path.join(sk, "media-dedup", "SKILL.md"), "w", encoding="utf-8") as fh:
         fh.write("---\nname: media-dedup\ndescription: stub sibling for media-consolidate tests\n"
-                 "metadata:\n  version: \"0.1.0\"\n---\n")
+                 "metadata:\n  version: \"1.0.0\"\n---\n")
     with open(os.path.join(scripts, "scan.py"), "w", encoding="utf-8") as fh:
         fh.write("#!/usr/bin/env python3\nimport json,os,sys,time\n"
                  "a=sys.argv\nout=a[a.index('--out')+1]\n"

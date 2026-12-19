@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; native Windows runs the Python flow with `py -I` (the combined doctor and the bash installer/prerequisite scripts need bash: use WSL/Git Bash or install the skill folders manually).
 metadata:
   author: romualdoag
-  version: "0.1.0"
+  version: "1.0.0"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 

@@ -28,7 +28,7 @@ cache/incremental/resume done); the core four are at **1.0.0**.
 - Same gate checklist as #60: per-skill plugin suite + `claude plugin validate` + privacy grep +
   DEVLOG >= 10 loops with URL+licence + README pt-BR + security review APPROVE of sensitive and
   consolidate; `check_repo.py`, `sync_shared.py --check` and full CI matrix green on the release
-  commit; full evals, packaging and icons for the two preview plugins (0.2.0 / 0.1.0 currently).
+  commit; full evals for the two R02 plugins (packaging, icons and 1.0.0 versions done by #427).
 - #371 (ffmpeg capability probe) and #382 (consolidate alpine job) were closed by #386/#388.
 
 ## 3. Post-release / owner cards (not R01 blockers)

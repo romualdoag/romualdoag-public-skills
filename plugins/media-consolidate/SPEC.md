@@ -208,13 +208,13 @@ Plan folders are outside the scanned roots (every sibling refuses `--out` inside
 ### 3.2 `consolidate.json` (schema 1)
 ```json
 {
-  "schema": 1, "tool": "media-consolidate", "version": "0.1.0",
+  "schema": 1, "tool": "media-consolidate", "version": "1.0.0",
   "created": "...", "updated": "...",
   "config": {"sources": [{"label": "takeout", "path": "...", "kind": "takeout-zip|folder"}],
              "work": "...", "work_mode": "copy", "dest": "...", "dest_existed": false,
              "references": ["..."], "tz": "America/Sao_Paulo", "min_age_minutes": 10,
              "stages_selected": ["intake","repair","dedup","organize","sensitive","convert"]},
-  "siblings": {"media-dedup": {"dir": "...", "version": "0.1.0", "plan_schema": 2, "caps": ["search-plan"]}},
+  "siblings": {"media-dedup": {"dir": "...", "version": "1.0.0", "plan_schema": 2, "caps": ["search-plan"]}},
   "tool_versions": {"python": "...", "ffmpeg": "...", "ffprobe": "...", "exiftool": "..."},
   "stages": {
     "dedup": {"status": "todo|scanned|dry-run|applied|skipped|done|undone|stale|failed",
@@ -375,11 +375,11 @@ No partial run with a missing required sibling (organize is always required).
 Read `metadata.version` from each SKILL.md; read the plan after scan and check the schema key.
 | Sibling | min version | Plan check (today's real keys) | Needed capability |
 |---|---|---|---|
-| media-repair | 0.1.0 | none (`diagnose.py --json` object per file) | `--json` |
-| media-dedup | 0.1.0 | `schema == 2` and `manifest`, `groups` present | apply `--reference`, `--quarantine` |
-| media-organize | 0.1.0 | `schema == 1` and `tool == "media-organize"` | `--min-age`, `--include-sensitive`, `.nsfw` (O03) |
-| media-sensitive | 0.2.0 | `tool == "media-sensitive"` and `schema == 1` | S09 exclusion (`exclusion.py` present) |
-| media-convert | 0.1.0 | `version == 1` and `tool_versions` present | N4b (C07) - detected by version bump in P02 |
+| media-repair | 1.0.0 | none (`diagnose.py --json` object per file) | `--json` |
+| media-dedup | 1.0.0 | `schema == 2` and `manifest`, `groups` present | apply `--reference`, `--quarantine` |
+| media-organize | 1.0.0 | `schema == 1` and `tool == "media-organize"` | `--min-age`, `--include-sensitive`, `.nsfw` (O03) |
+| media-sensitive | 1.0.0 | `tool == "media-sensitive"` and `schema == 1` | S09 exclusion (`exclusion.py` present) |
+| media-convert | 1.0.0 | `version == 1` and `tool_versions` present | N4b (C07) - detected by version bump in P02 |
 A plan whose schema is unknown or newer -> refuse "update media-consolidate". An older sibling than
 the minimum -> refuse with the install/update command. Capabilities are detected by probing the
 script's `--help`/usage text or a file's presence, never by guessing.
