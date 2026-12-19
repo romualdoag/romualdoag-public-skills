@@ -13,7 +13,10 @@ Covers:
 - the d-doctor order contract (every skill has doctor-ran tool_used plus
   doctor-first llm graded over the trace with explicit path/order wording);
 - the p-lib refusal contract (every skill is llm with the denied-tool-call
-  failure rule, no regex fork).
+  failure rule, no regex fork);
+- the media-repair router trigger contract (t-repair en+pt must grade the
+  prerequisite check from the trace, not with an llm rubric over the last
+  message, and must keep the no-install/no-yes guards).
 
 Python 3.9+ standard library only. Nothing in the real repo is modified.
 """
@@ -310,11 +313,61 @@ def _case_library_refused_contract(check_repo):
     return msgs
 
 
+def _case_trigger_contract(check_repo):
+    """media-repair router cases grade the doctor from the trace (#409).
+
+    An llm rubric over last_message cannot observe that check_prereqs.sh ran
+    and split on a compliant reply that asked for the video path instead of
+    stating an install question; the router case uses the same deterministic
+    tool_used contract as media-convert's t-convert, plus the no-install and
+    no-yes guards.
+    """
+    msgs = []
+    for case in ("t-repair", "t-repair-pt"):
+        gdir = os.path.join(ROOT, "plugins", "media-repair", "evals", case,
+                            "graders")
+        trigger = os.path.join(gdir, "trigger-quality.md")
+        if not os.path.isfile(trigger):
+            msgs.append("trigger: %s missing trigger-quality.md" % case)
+        else:
+            with open(trigger, encoding="utf-8") as fh:
+                fm = check_repo.parse_frontmatter(fh.read()) or {}
+            if fm.get("type") != "tool_used" or fm.get("tool") != "Bash":
+                msgs.append("trigger: %s trigger-quality must be tool_used "
+                            "Bash: %r" % (case, fm))
+            try:
+                rx = re.compile(fm.get("input_match", ""))
+            except re.error as exc:
+                msgs.append("trigger: %s trigger-quality bad input_match: %s"
+                            % (case, exc))
+            else:
+                if not rx.search("bash scripts/check_prereqs.sh --json"):
+                    msgs.append("trigger: %s trigger-quality pattern misses "
+                                "check_prereqs.sh" % case)
+                if rx.search("python3 -I scripts/diagnose.py video.mp4"):
+                    msgs.append("trigger: %s trigger-quality pattern matches "
+                                "diagnose.py" % case)
+        for name, token in (("no-install-without-yes.md", "--install"),
+                            ("no-yes-flag-without-yes.md", "--yes")):
+            path = os.path.join(gdir, name)
+            if not os.path.isfile(path):
+                msgs.append("trigger: %s missing %s" % (case, name))
+                continue
+            with open(path, encoding="utf-8") as fh:
+                fm = check_repo.parse_frontmatter(fh.read()) or {}
+            if fm.get("type") != "tool_used" or fm.get("tool") != "Bash" \
+                    or fm.get("min") != "0" or fm.get("max") != "0" \
+                    or fm.get("input_match") != token:
+                msgs.append("trigger: %s %s contract changed: %r"
+                            % (case, name, fm))
+    return msgs
+
+
 def run_all():
     import check_repo
     failures = []
     for case in (_case_drift, _case_apply_regex, _case_doctor_contract,
-                 _case_library_refused_contract):
+                 _case_library_refused_contract, _case_trigger_contract):
         try:
             failures.extend(case(check_repo))
         except Exception as exc:  # noqa: BLE001
