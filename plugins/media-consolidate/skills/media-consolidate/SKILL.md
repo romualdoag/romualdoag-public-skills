@@ -2,7 +2,7 @@
 name: media-consolidate
 description: Consolidate several photo/video dumps (Google Takeout, Apple Photos exports, old backups, phone dumps) into one deduplicated, correctly dated library by running the sibling skills in a fixed order with a user checkpoint before every stage. Use when the user wants to merge or consolidate libraries. Plan, dry-run token, apply, full reverse undo; never deletes. Refuses `*.photoslibrary` bundles by path name alone (no tool contact) and gives the export steps.
 license: MIT
-compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; Windows via WSL (native Windows runs the python flow too; the combined doctor needs bash and otherwise records the skill with a note).
+compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; native Windows runs the Python flow with `py -I` (the combined doctor and the bash installer/prerequisite scripts need bash: use WSL/Git Bash or install the skill folders manually).
 metadata:
   author: romualdoag
   version: "0.1.0"
