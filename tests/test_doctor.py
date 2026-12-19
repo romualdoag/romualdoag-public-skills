@@ -121,8 +121,12 @@ def check_tsv_static(fail):
 
 
 def check_tz_requirements(fail):
-    """#380: every skill exposing --tz declares a required tzdata row with a
-    ZoneInfo capability check and per-distro package columns (doctor installs it)."""
+    """#380/#417: every skill exposing --tz declares a tzdata row with a
+    ZoneInfo capability check and per-distro package columns. The level is
+    NOT forced to required: skills that do not need IANA zones on their
+    default path must not block native Windows without tzdata (doctor reports
+    required tools with no package via manual_steps instead). The python3 row
+    must never depend on tzdata either (it made organize fail without it)."""
     files = sorted(glob.glob(os.path.join(ROOT, "plugins", "*", "skills", "*", "scripts", "requirements.tsv")))
     for req in files:
         sdir = os.path.dirname(req)
@@ -153,8 +157,9 @@ def check_tz_requirements(fail):
         if row is None:
             fail("doctor: %s uses --tz but requirements.tsv has no tzdata row" % skill)
             continue
-        if row[1] != "required":
-            fail("doctor: %s tzdata row must be required, got %r" % (skill, row[1]))
+        if row[1] not in ("required", "recommended", "optional"):
+            fail("doctor: %s tzdata row level must be required/recommended/optional, got %r"
+                 % (skill, row[1]))
         if "command -v" not in row[2] or "ZoneInfo" not in row[2] \
                 or "America/Sao_Paulo" not in row[2]:
             fail("doctor: %s tzdata check lacks the ZoneInfo capability probe: %r"
@@ -162,6 +167,15 @@ def check_tz_requirements(fail):
         for idx, pm in ((5, "apt"), (6, "dnf"), (7, "pacman"), (8, "zypper"), (9, "apk")):
             if row[idx] not in ("tzdata", "timezone"):
                 fail("doctor: %s tzdata %s package is %r" % (skill, pm, row[idx]))
+        py = rows.get("python3")
+        if py is not None:
+            if "zoneinfo" in py[2].lower():
+                fail("doctor: %s python3 check must not depend on tzdata: %r" % (skill, py[2]))
+            for idx, pm in ((5, "brew"), (6, "apt"), (7, "dnf"), (8, "pacman"),
+                            (9, "zypper"), (10, "apk"), (11, "winget")):
+                if re.search(r"\btzdata\b|\btimezone\b", py[idx]):
+                    fail("doctor: %s python3 %s package must not pull tzdata: %r"
+                         % (skill, pm, py[idx]))
 
 
 def check_simulations(fail, tmp):
@@ -532,6 +546,158 @@ def check_windows_venv(fail, tmp):
         fail("onnx posix: venv recipe must still use bin/: %s" % n2)
 
 
+def cloned_skill_with_missing_tzdata(tmp, plugin):
+    """Copy a real skill's doctor + requirements.tsv, with the tzdata check forced
+    to fail (the native-Windows state: Python has no system IANA database)."""
+    src = os.path.join(ROOT, "plugins", plugin, "skills", plugin, "scripts")
+    d = os.path.join(tmp, plugin + "-tzmissing")
+    os.makedirs(d, exist_ok=True)
+    shutil.copy(os.path.join(src, "check_prereqs.sh"), os.path.join(d, "check_prereqs.sh"))
+    out = []
+    with open(os.path.join(src, "requirements.tsv"), encoding="utf-8") as fh:
+        for line in fh.read().splitlines():
+            if line.startswith("#") or not line.strip():
+                out.append(line)
+                continue
+            cols = line.split("\t")
+            if len(cols) == 13:
+                if cols[0] == "tzdata":
+                    cols[2] = "command -v zz-no-such-tzdata-417"
+                elif cols[1] == "required":
+                    # isolate tzdata: the repo-check job has no toolchain and
+                    # this test is about the doctor's tzdata level/manual step
+                    cols[2] = "command -v bash >/dev/null 2>&1"
+                line = "\t".join(cols)
+            out.append(line)
+    with open(os.path.join(d, "requirements.tsv"), "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("\n".join(out) + "\n")
+    return os.path.join(d, "check_prereqs.sh")
+
+
+def check_tzdata_win_doctor(fail, tmp):
+    """#417: native Windows without tzdata. A required row with no package for
+    winget must produce actionable manual_steps (from note/url); convert and
+    organize (tzdata recommended) must stay required_ok=true."""
+    rows = [("tzdata", "required", "command -v zz-no-such-tzdata-417",
+             "time zone database for IANA --tz names", ["-"] * 7,
+             "https://example.invalid/tzdata",
+             "Windows: pip install tzdata (win-setup.ps1 does it)")]
+    script = make_fixture(os.path.join(tmp, "tzwin"), rows)
+    tools = tool_dir(tmp, BASIC_TOOLS + ["bash"])
+    rc, out, err = run(script, ["--json"], {"DOCTOR_PM": "winget"}, path=tools)
+    try:
+        data = json.loads(out)
+    except ValueError as e:
+        fail("doctor[winget/tzdata]: --json invalid (%s): %r" % (e, out[:200]))
+        return
+    if rc != 1 or data.get("required_ok") is not False:
+        fail("doctor[winget/tzdata]: expected required_ok=false rc=1, got rc=%s %r" % (rc, data))
+    steps = data.get("manual_steps")
+    if not isinstance(steps, list) or not steps:
+        fail("doctor[winget/tzdata]: missing required tool with no winget package must produce "
+             "manual_steps: %r" % data)
+    else:
+        joined = "\n".join(steps)
+        if "pip install tzdata" not in joined or "https://example.invalid/tzdata" not in joined:
+            fail("doctor[winget/tzdata]: manual_steps must carry the row note/url: %r" % steps)
+    rc, out, err = run(script, ["--print-install"], {"DOCTOR_PM": "winget"}, path=tools)
+    if "pip install tzdata" not in out:
+        fail("doctor[winget/tzdata]: --print-install must show the manual step: %r" % out)
+    for plugin in ("media-convert", "media-organize"):
+        script = cloned_skill_with_missing_tzdata(tmp, plugin)
+        rc, out, err = run(script, ["--json"],
+                           {"DOCTOR_PM": "winget", "DOCTOR_UNAME": "MINGW64_NT-10.0-26100"})
+        try:
+            data = json.loads(out)
+        except ValueError as e:
+            fail("doctor[%s]: --json invalid (%s): %r" % (plugin, e, out[:200]))
+            continue
+        if data.get("required_ok") is not True:
+            missing = [t.get("name") for t in data.get("tools", [])
+                       if t.get("level") == "required" and t.get("status") == "missing"]
+            fail("doctor[%s]: required_ok must stay true without tzdata on Windows/winget "
+                 "(missing required: %r)" % (plugin, missing))
+        tz = [t for t in data.get("tools", []) if t.get("name") == "tzdata"]
+        if not tz or tz[0].get("level") != "recommended" or tz[0].get("status") != "missing":
+            fail("doctor[%s]: tzdata must be a missing recommended row: %r" % (plugin, tz))
+    # #380/#382 stay fixed: required tzdata rows still install on alpine.
+    for plugin in ("media-sensitive", "media-consolidate"):
+        script = cloned_skill_with_missing_tzdata(tmp, plugin)
+        rc, out, err = run(script, ["--json"], {"DOCTOR_PM": "apk"})
+        try:
+            data = json.loads(out)
+        except ValueError as e:
+            fail("doctor[%s/apk]: --json invalid (%s): %r" % (plugin, e, out[:200]))
+            continue
+        plan = data.get("install_required", "")
+        if data.get("required_ok") is not False or not re.search(r"apk add .*\btzdata\b", plan):
+            fail("doctor[%s/apk]: required tzdata must still be installed via apk: required_ok=%r "
+                 "install_required=%r" % (plugin, data.get("required_ok"), plan))
+
+
+def check_required_has_action(fail, tmp):
+    """#417: required_ok=false must never come with both install_required and
+    manual_steps empty (a dead end for the agent)."""
+    rows = [("zz-nopkg", "required", "command -v zz-no-such-nopkg-417",
+             "no package for any manager", ["-"] * 7,
+             "https://example.invalid/nopkg", "manual: install zz-nopkg yourself")]
+    script = make_fixture(os.path.join(tmp, "action"), rows)
+    tools = tool_dir(tmp, BASIC_TOOLS + ["bash"])
+    for pm in ("brew", "brew-missing", "apt", "dnf", "pacman", "zypper", "apk", "winget", "none"):
+        env = {"DOCTOR_PM": pm}
+        if pm == "dnf":
+            env["DOCTOR_DISTRO"] = "fedora "
+        rc, out, err = run(script, ["--json"], env, path=tools)
+        try:
+            data = json.loads(out)
+        except ValueError as e:
+            fail("doctor[%s]: --json invalid (%s): %r" % (pm, e, out[:200]))
+            continue
+        if data.get("required_ok") is not False:
+            fail("doctor[%s]: expected required_ok=false for the missing required row: %r" % (pm, data))
+            continue
+        if not data.get("install_required") and not data.get("manual_steps"):
+            fail("doctor[%s]: required_ok=false with empty install_required and manual_steps: %r"
+                 % (pm, data))
+
+
+def check_hw_note_cr(fail, tmp):
+    """#417: Windows ffmpeg CRLF output must not leak a raw \\r into the
+    sensitive doctor 'hw decode methods visible to ffmpeg' note."""
+    script = os.path.join(ROOT, "plugins", "media-sensitive", "skills", "media-sensitive",
+                          "scripts", "check_prereqs.sh")
+    base = os.path.join(tmp, "hwcrlf")
+    tools = tool_dir(base, BASIC_TOOLS + ["bash", "tail"])
+    fake = os.path.join(tools, "ffmpeg")
+    with open(fake, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("#!/bin/sh\n"
+                 "case \" $* \" in\n"
+                 "  *\" -hwaccels \"*) printf 'Hardware acceleration methods:\\r\\ncuda\\r\\nd3d11va\\r\\n' ;;\n"
+                 "  *) printf 'ffmpeg version 7.0\\r\\n' ;;\n"
+                 "esac\n")
+    os.chmod(fake, 0o755)
+    if os.name == "nt":
+        subprocess.run([BASH, "-c", 'chmod +x "$1"', "_", fake.replace(os.sep, "/")],
+                       capture_output=True, timeout=60)
+    rc, out, err = run(script, ["--json"],
+                       {"DOCTOR_PM": "winget", "DOCTOR_UNAME": "MINGW64_NT-10.0-26100"},
+                       path=tools)
+    try:
+        data = json.loads(out)
+    except ValueError as e:
+        fail("sensitive hw note: --json invalid (%s): %r" % (e, out[:200]))
+        return
+    notes = data.get("notes", [])
+    hw = [n for n in notes if n.startswith("hw decode methods visible to ffmpeg")]
+    if not hw:
+        fail("sensitive hw note: missing with fake ffmpeg: notes=%r" % notes)
+        return
+    if any("\r" in n for n in notes) or "\\r" in out:
+        fail("sensitive hw note: raw CR from ffmpeg output leaked into JSON: %r" % hw)
+    if "cuda" not in hw[0] or "d3d11va" not in hw[0]:
+        fail("sensitive hw note: methods missing: %r" % hw[0])
+
+
 def run_all():
     failures = []
     tmp = tempfile.mkdtemp(prefix="doctor-test-")
@@ -547,6 +713,9 @@ def run_all():
         check_real_skills(failures.append, tmp)
         check_onnx_python(failures.append, tmp)
         check_windows_venv(failures.append, tmp)
+        check_tzdata_win_doctor(failures.append, tmp)
+        check_required_has_action(failures.append, tmp)
+        check_hw_note_cr(failures.append, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return failures

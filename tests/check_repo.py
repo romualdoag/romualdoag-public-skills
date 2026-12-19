@@ -8,7 +8,9 @@ Checks:
   4. plugins in .claude-plugin/marketplace.json == rows of the README.md catalog table
      == folders in plugins/
   5. doctor tests (tests/test_doctor.py): requirements.tsv checks start with `command -v`,
-     --tz skills carry a required tzdata row, DOCTOR_PM simulation of every package manager, JSON validity, RPM Fusion/Packman handling
+     --tz skills carry a tzdata row (level not forced to required), python3 row independent of tzdata,
+     required tools with no package produce actionable manual_steps, DOCTOR_PM simulation of every
+     package manager, JSON validity, RPM Fusion/Packman handling, ffmpeg CRLF note cleaned
   6. installer tests (tests/test_install.py) and install docs (README versions, install lines)
   7. medialib tag tests (tests/test_medialib_real.py): X07 fixture preferences +
      tzinfo fixed zones without tzdata (ZoneInfo mocked to fail) +
@@ -69,7 +71,7 @@ Checks:
   19. repository EOL (#370): .gitattributes pins LF by default (fixture media
      binary, .bat/.cmd CRLF, .ps1 LF), no tracked .sh/.tsv/.py has CRLF in the
      index, and the doctor --json over a synthetic CRLF requirements.tsv has
-     no \r (notes stay clean: defense in depth)
+     no \r (notes stay clean: defense in depth; ffmpeg CRLF output also stripped)
   20. ffmpeg capability probe (#371): probe_ffmpeg_min accepts release, n9.1,
      date/git and N-12345-g builds that expose force_divisible_by and rejects
      builds that lack it (fake ffmpeg script per version format, doctor JSON)

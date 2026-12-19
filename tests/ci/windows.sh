@@ -30,7 +30,7 @@ if [ -z "$PY" ]; then say "no python on PATH (add actions/setup-python first)"; 
     || { say "python3 shim does not run"; fail=1; }
 fi
 
-# --- 2. tzdata (Windows has no system zoneinfo database; media-organize requires America/Sao_Paulo) ---
+# --- 2. tzdata (Windows has no system zoneinfo database; organize/sensitive/consolidate use IANA --tz in tests) ---
 python3 -m pip install --disable-pip-version-check -q tzdata \
   || { say "pip install tzdata failed"; fail=1; }
 python3 -c "import zoneinfo; zoneinfo.ZoneInfo('America/Sao_Paulo')" \

@@ -216,7 +216,7 @@ gpu_note() {  # one summary line: which GPU backends the scan interpreter can ac
 probe_hw_method() {  # $1 = ffmpeg hwaccel method; prints it when listed
   local want="$1" methods
   command -v ffmpeg >/dev/null 2>&1 || return 1
-  methods="$(ffmpeg -hide_banner -hwaccels 2>/dev/null)" || return 1
+  methods="$(ffmpeg -hide_banner -hwaccels 2>/dev/null | tr -d '\r')" || return 1
   printf '%s\n' "$methods" | grep -qiE "^[[:space:]]*$want[[:space:]]*$" || return 1
   echo "$want (ffmpeg -hwaccels)"
 }
@@ -228,8 +228,10 @@ hw_note() {  # one summary line: which decode methods this ffmpeg reports
   case "$HERE" in */media-sensitive/scripts) ;; *) return 0 ;; esac  # shared doctor: hw is a sensitive-only step
   local methods
   command -v ffmpeg >/dev/null 2>&1 || return 0
-  methods="$(ffmpeg -hide_banner -hwaccels 2>/dev/null | tail -n +2 | tr '\n' ' ')" || return 0
-  [ -n "$methods" ] && notes+=("hw decode methods visible to ffmpeg:$methods (opt-in via scan.py --hwaccel off|auto|cuda|d3d11va|videotoolbox; CPU default; a failing backend warns and retries on CPU)")
+  # strip CR: Windows ffmpeg prints CRLF, and the raw \r leaked into the JSON note (#417).
+  methods="$(ffmpeg -hide_banner -hwaccels 2>/dev/null | tr -d '\r' | tail -n +2 | tr '\n' ' ')" || return 0
+  methods="$(printf '%s' "$methods" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/[[:space:]][[:space:]]*/ /g')"
+  [ -n "$methods" ] && notes+=("hw decode methods visible to ffmpeg: $methods (opt-in via scan.py --hwaccel off|auto|cuda|d3d11va|videotoolbox; CPU default; a failing backend warns and retries on CPU)")
 }
 
 # ---- pure-bash JSON helpers (no python3 needed) ----
@@ -254,6 +256,7 @@ EOF
 
 r_name=(); r_level=(); r_status=(); r_purpose=(); r_ver=(); r_url=()
 missing_req=(); missing_opt=(); pkgs_req=(); pkgs_opt=(); notes=(); failed_req=0
+manual_tools_req=""  # required missing tools with no package for the detected manager (#417)
 c="$(col "$pm")"
 while IFS= read -r line || [ -n "$line" ]; do
   line=${line%$'\r'}  # CRLF requirements.tsv (Windows checkout): drop the trailing CR
@@ -272,7 +275,24 @@ while IFS= read -r line || [ -n "$line" ]; do
     if [ "$c" != 0 ]; then pkg="$(printf '%s\t%s\t%s\t%s\t%s\t%s\t%s' "$brew" "$apt" "$dnf" "$pacman" "$zypper" "$apk" "$winget" | cut -f$((c - 4)))"; fi
     if [ "$level" = "required" ]; then
       failed_req=1; missing_req+=("$name")
-      [ -n "$pkg" ] && [ "$pkg" != "-" ] && pkgs_req+=("$pkg")
+      if [ -n "$pkg" ] && [ "$pkg" != "-" ]; then
+        pkgs_req+=("$pkg")
+      else
+        # No package for the detected manager (e.g. tzdata on winget): the
+        # note/url is the only install path, so it MUST become a manual step.
+        step_note="$note"; [ "$step_note" = "-" ] && step_note=""
+        step_url="$url"; [ "$step_url" = "-" ] && step_url=""
+        if [ -n "$step_note" ] && [ -n "$step_url" ]; then
+          step="# $name: $step_note ($step_url)"
+        elif [ -n "$step_note" ]; then
+          step="# $name: $step_note"
+        elif [ -n "$step_url" ]; then
+          step="# $name: no $pm package; install it manually: $step_url"
+        else
+          step="# $name: no $pm package; install it manually"
+        fi
+        manual_tools_req="${manual_tools_req:+$manual_tools_req$'\n'}$step"
+      fi
     else
       missing_opt+=("$name")
       [ -n "$pkg" ] && [ "$pkg" != "-" ] && pkgs_opt+=("$pkg")
@@ -426,6 +446,10 @@ ${SUDO}zypper dup --from packman --allow-vendor-change"
 }
 compute_plan req "${pkgs_req[@]:-}"
 compute_plan all "${pkgs_req[@]:-}" "${pkgs_opt[@]:-}"
+if [ -n "$manual_tools_req" ]; then
+  req_manual="${req_manual:+$req_manual$'\n'}$manual_tools_req"
+  all_manual="${all_manual:+$all_manual$'\n'}$manual_tools_req"
+fi
 # The skill venv is part of the "all" plan only (onnxruntime is recommended, not required).
 [ -n "$onnx_venv_cmd" ] && all_cmd="${all_cmd:+$all_cmd && }$onnx_venv_cmd"
 
@@ -449,10 +473,14 @@ case "$mode" in
     [ -n "${!sel_manual}" ] && echo "${!sel_manual}"
     [ -n "${!sel_pre}" ] && echo "${!sel_pre}"
     if [ -n "${!sel_cmd}" ]; then echo "${!sel_cmd}"
+    elif [ $failed_req -eq 1 ]; then echo "# no package for the missing required tools; follow the manual step(s) above"
     elif [ $all -eq 1 ]; then echo "# nothing to install"; else echo "# required tools already installed"; fi
     ;;
   install)
-    if [ -z "${!sel_cmd}" ] && [ -z "${!sel_block}" ]; then echo "nothing to install"; exit $failed_req; fi
+    if [ -z "${!sel_cmd}" ] && [ -z "${!sel_block}" ]; then
+      [ -n "${!sel_manual}" ] && printf 'manual step(s) (never run by this script):\n%s\n' "${!sel_manual}"
+      echo "nothing to install"; exit $failed_req
+    fi
     if [ -n "${!sel_block}" ]; then
       [ -n "${!sel_manual}" ] && printf 'manual step(s) (never run by this script):\n%s\n' "${!sel_manual}"
       echo "REFUSING to install: ${!sel_block}"
