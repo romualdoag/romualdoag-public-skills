@@ -1390,13 +1390,54 @@ def _ignore_sigint():
 
     Ctrl+C stops the parent run, never a worker: a worker killed by SIGINT
     would print a traceback on the shared stderr and wedge the parent in
-    shutdown(wait=True). Workers exit when the parent cancels the pool.
+    shutdown(wait=True). Workers exit when the parent cancels the pool; a
+    daemon thread ends them when the parent itself dies abruptly (see
+    _watch_parent, #445).
     """
     for name in ("SIGINT", "SIGBREAK"):
         try:
             signal.signal(getattr(signal, name), signal.SIG_IGN)
         except (AttributeError, OSError, ValueError):
             pass
+    _watch_parent()
+
+
+def _watch_parent():
+    """Daemon thread: end this pool worker when its parent process dies.
+
+    Pool workers block on the call queue, so a killed parent (SIGKILL,
+    os._exit, Windows TerminateProcess) leaves them blocked forever as
+    orphans (POOL-ORPHANS-WIN #445, seen on native Windows after a killed
+    apply.py). multiprocessing.parent_process().sentinel (3.8+) becomes ready
+    when the parent exits - a pipe fd on POSIX fork/spawn, a process handle on
+    Windows - so a daemon thread waits on it and exits the worker with
+    os._exit. Daemon matters: normal pool shutdown ends the worker while the
+    parent is still alive and must not wait on this thread. An encode in
+    progress is abandoned with the worker; WAL recovery accepts either
+    outcome (#383).
+    """
+    try:
+        import multiprocessing as _mp
+        import threading as _th
+        parent = _mp.parent_process()
+        sentinel = getattr(parent, "sentinel", None) if parent is not None else None
+        if sentinel is None:
+            return
+    except Exception:
+        return
+
+    def _wait():
+        try:
+            from multiprocessing.connection import wait as _mp_wait
+            _mp_wait([sentinel])
+        except Exception:
+            return
+        os._exit(1)
+
+    try:
+        _th.Thread(target=_wait, name="pool-parent-watch", daemon=True).start()
+    except Exception:
+        return
 
 
 def _pool(workers):

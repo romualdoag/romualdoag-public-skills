@@ -10,15 +10,18 @@ page does to an unpinned byte decode. On real native Windows the setlocale is
 skipped and the true code page does the job.
 
 Covers: scan.run/apply.run UTF-8 pin (ffprobe -of json and exiftool -j always
-emit UTF-8; a locale decode mojibakes non-ASCII tags into false parity diffs)
-and fix_stdio (no console crash on CJK paths).
+emit UTF-8; a locale decode mojibakes non-ASCII tags into false parity diffs),
+fix_stdio (no console crash on CJK paths) and pool workers dying with a killed
+parent (POOL-ORPHANS-WIN #445).
 """
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -87,6 +90,172 @@ class WinNative(unittest.TestCase):
         r = child(code, dict(os.environ))
         self.assertEqual(r.returncode, 0,
                          "print to cp1252 stdout raised:\n" + r.stderr[-2000:])
+
+
+POOL_ORPHAN_PARENT = r'''
+import os
+import sys
+import time
+SCRIPTS = __SCRIPTS__
+sys.path.insert(0, SCRIPTS)
+import apply as pool_mod
+
+
+def _sleep_task(pid_file, seconds):
+    tmp = pid_file + ".part"
+    with open(tmp, "w") as fh:
+        fh.write(str(os.getpid()))
+    os.replace(tmp, pid_file)
+    time.sleep(seconds)
+    return os.getpid()
+
+
+if __name__ == "__main__":
+    pid_base = sys.argv[1]
+    ready = sys.argv[2]
+    pool = pool_mod._pool(2)
+    futs = [pool.submit(_sleep_task, "%s.%d" % (pid_base, i), 120) for i in range(2)]
+    deadline = time.time() + 60
+    while time.time() < deadline:
+        if all(os.path.exists("%s.%d" % (pid_base, i)) for i in range(2)):
+            break
+        time.sleep(0.05)
+    tmp_ready = ready + ".part"
+    with open(tmp_ready, "w") as fh:
+        fh.write(str(os.getpid()))
+    os.replace(tmp_ready, ready)
+    time.sleep(300)
+'''
+
+
+def _pid_alive(pid):
+    """True while this pid is a live process (zombies count as dead).
+
+    os.kill(pid, 0) is POSIX-only; on Windows it kills, so probe a
+    SYNCHRONIZE handle with WaitForSingleObject instead.
+    """
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            k32 = ctypes.windll.kernel32
+            k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            k32.OpenProcess.restype = wintypes.HANDLE
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.GetLastError.restype = wintypes.DWORD
+            SYNCHRONIZE = 0x00100000
+            WAIT_TIMEOUT = 258
+            ERROR_ACCESS_DENIED = 5
+            h = k32.OpenProcess(SYNCHRONIZE, False, pid)
+            if not h:
+                return k32.GetLastError() == ERROR_ACCESS_DENIED
+            try:
+                return k32.WaitForSingleObject(h, 0) == WAIT_TIMEOUT
+            finally:
+                k32.CloseHandle(h)
+        except Exception:
+            return False
+    try:
+        with open("/proc/%d/stat" % pid, "r") as fh:
+            stat = fh.read()
+        rp = stat.rfind(")")
+        if rp != -1 and stat[rp + 2:rp + 3] == "Z":
+            return False  # zombie: already exited, just not reaped yet
+    except OSError:
+        pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+class TestPoolOrphans(unittest.TestCase):
+    """POOL-ORPHANS-WIN (#445): a killed pool parent must not leave workers.
+
+    Fail-before: the old initializer installs no parent-death watchdog, so
+    the two workers stay blocked on the call queue after the parent is killed
+    (SIGKILL on POSIX, TerminateProcess on Windows) and this test's bounded
+    wait sees them still alive. The fix waits on parent_process().sentinel in
+    a daemon thread and exits the worker; they are gone in well under a
+    second. Uses apply.py's real _pool factory so the initializer wiring is
+    what is under test.
+    """
+
+    def test_workers_die_when_parent_is_killed(self):
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="convert_pool_orphans_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        script = os.path.join(tmp, "mini_parent.py")
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(POOL_ORPHAN_PARENT.replace("__SCRIPTS__", repr(SCRIPTS)))
+        pid_base = os.path.join(tmp, "worker")
+        ready = os.path.join(tmp, "ready")
+        log_path = os.path.join(tmp, "parent.log")
+        with open(log_path, "wb") as lf:
+            proc = subprocess.Popen(
+                [sys.executable, "-I", script, pid_base, ready],
+                stdout=lf, stderr=subprocess.STDOUT)
+        worker_pids = []
+        try:
+            deadline = time.time() + 120
+            while time.time() < deadline and not os.path.exists(ready):
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+            with open(log_path, encoding="utf-8", errors="replace") as fh:
+                log_text = fh.read()
+            self.assertIsNone(
+                proc.poll(),
+                "mini parent exited before its workers started (rc=%s):\n%s"
+                % (proc.returncode, log_text[-2000:]))
+            self.assertTrue(
+                os.path.exists(ready),
+                "pool workers did not start within 120 s:\n" + log_text[-2000:])
+            for i in range(2):
+                path = "%s.%d" % (pid_base, i)
+                deadline = time.time() + 10
+                pid = None
+                while time.time() < deadline:
+                    try:
+                        with open(path, encoding="utf-8") as fh:
+                            pid = int(fh.read().strip())
+                        break
+                    except (OSError, ValueError):
+                        time.sleep(0.05)
+                self.assertIsNotNone(pid, "worker pid file missing: %s" % path)
+                if pid is None:
+                    self.fail("worker pid file missing: %s" % path)
+                worker_pids.append(pid)
+            self.assertTrue(all(_pid_alive(p) for p in worker_pids),
+                            "pool workers must be alive before the kill: %s" % worker_pids)
+            proc.kill()  # SIGKILL on POSIX, TerminateProcess on Windows: parent only
+            proc.wait(timeout=30)
+            deadline = time.time() + 30
+            while time.time() < deadline:
+                if not any(_pid_alive(p) for p in worker_pids):
+                    break
+                time.sleep(0.1)
+            alive = [p for p in worker_pids if _pid_alive(p)]
+            self.assertEqual(
+                alive, [],
+                "pool workers outlived their killed parent (orphans): pids=%s" % alive)
+        finally:
+            if proc.poll() is None:
+                try:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                except Exception:
+                    pass
+            for pid in worker_pids:
+                if _pid_alive(pid):
+                    try:
+                        os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                    except Exception:
+                        pass
 
 
 class TestReviewUI(unittest.TestCase):
