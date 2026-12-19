@@ -36,6 +36,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -596,10 +597,36 @@ def main():
     if search_dirs:
         print(f"indexing {len(search_dirs)} search folder(s) ...", file=sys.stderr)
         for root in search_dirs:
+            try:
+                if stat.S_ISLNK(os.lstat(root).st_mode):
+                    sys.exit(f"REFUSED: --search root is a symlink (never followed: pass the "
+                             f"target folder instead): {root}")
+            except OSError:
+                pass
+            ml.refuse_if_photos_library(root, what="--search root")
+        for root in search_dirs:
             for d, dirs, files in os.walk(root):
-                dirs[:] = [x for x in dirs if not x.startswith(".") and not x.lower().endswith(".photoslibrary")]
-                for f in files:
+                kept = []
+                for x in sorted(dirs):
+                    if x.startswith(".") or x.lower().endswith(".photoslibrary"):
+                        continue
+                    full = os.path.join(d, x)
+                    try:
+                        if stat.S_ISLNK(os.lstat(full).st_mode):
+                            continue
+                    except OSError:
+                        continue
+                    kept.append(x)
+                dirs[:] = kept
+                for f in sorted(files):
                     p = os.path.join(d, f)
+                    try:
+                        if stat.S_ISLNK(os.lstat(p).st_mode):
+                            continue
+                    except OSError:
+                        continue
+                    if ml.is_placeholder(p):
+                        continue  # P1: never read/probe/hash a cloud placeholder
                     e = os.path.splitext(f)[1].lower().lstrip(".")
                     if e not in ml.MEDIA_EXT:
                         continue
@@ -620,7 +647,7 @@ def main():
     sib_resolved = {}
     if plan_files:
         sib_paths = sorted({sib for v in dedup_members.values() for sib, _, _ in v
-                            if os.path.exists(sib)})
+                            if os.path.exists(sib) and not ml.is_placeholder(sib)})
         if sib_paths:
             # O-PAR (#162): one exiftool process per 500 chunk, chunks in
             # threads (subprocess releases the GIL); dicts merged back in

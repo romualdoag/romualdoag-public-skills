@@ -180,6 +180,12 @@ def sha256(path):
     return h.hexdigest()
 
 
+def _owned_tmp(rec):
+    """The recorded temp path only when it matches our unique scheme and is a
+    regular file (see apply.owned_tmp_path/owned_tmp_present)."""
+    return ap.owned_tmp_path(rec) if ap.owned_tmp_present(rec) else None
+
+
 def _pending_state(r):
     """Filesystem truth for one uncovered `pending` intention.
 
@@ -207,7 +213,7 @@ def _pending_state(r):
         if not exists_src:
             return "impossible", "source is gone: %s" % src
         if not exists_dst:
-            if os.path.lexists(dst + ".media-organize-tmp"):
+            if _owned_tmp(r):
                 return "clean-tmp", ""
             return "noop", ""
         try:
@@ -219,10 +225,9 @@ def _pending_state(r):
         return "impossible", "target is not our copy, kept: %s" % dst
     # move mode: same-disk renames are atomic (exactly one side exists);
     # cross-disk leaves verified copies (do_op verifies before deleting).
-    tmp = dst + ".media-organize-tmp"
-    case_tmp = dst + ".media-organize-case"
+    tmp = _owned_tmp(r)
     if exists_src and not exists_dst:
-        if os.path.lexists(tmp):
+        if tmp:
             return "clean-tmp", ""
         return "noop", ""
     if not exists_src and exists_dst:
@@ -236,7 +241,7 @@ def _pending_state(r):
             return "remove-dst", ""
         return "impossible", "target is not our file, kept: %s" % dst
     # Neither side exists: a case-only rename may sit at its temp name.
-    if os.path.lexists(case_tmp) and not exists_dst:
+    if tmp and not exists_dst:
         return "move-back-case", ""
     return "impossible", "cannot restore, neither side is intact: %s" % dst
 
@@ -249,8 +254,8 @@ def _restore_pending(rec, kind, dry):
     src, dst = rec["src"], rec["dst"]
     actual = dst
     if kind in ("move-back", "move-back-case"):
-        actual = dst if kind == "move-back" else dst + ".media-organize-case"
-        if not os.path.lexists(actual):
+        actual = dst if kind == "move-back" else _owned_tmp(rec)
+        if not actual or not os.path.lexists(actual):
             return "gone", None
         if os.path.lexists(src):
             return "kept", "original path is occupied, left in place: %s" % dst
@@ -266,25 +271,24 @@ def _restore_pending(rec, kind, dry):
         os.remove(dst)
     elif kind == "clean-tmp":
         # Interrupted copy path: the source is intact and the target was
-        # never placed. Removing our own temp file is junk cleanup, not a
-        # user-data operation, so the caller journals nothing for it.
+        # never placed. Removing our own recorded temp file is junk cleanup,
+        # not a user-data operation, so the caller journals nothing for it.
         if dry:
             return "dry", "[dry-run] remove temp file(s) for %s" % dst
-        for tmp in (dst + ".media-organize-tmp", dst + ".media-organize-case"):
-            if os.path.lexists(tmp):
-                os.remove(tmp)
+        tmp = _owned_tmp(rec)
+        if tmp:
+            os.remove(tmp)
         return "tmp", None
     else:  # pragma: no cover - defensive: unknown kinds never queue
         return "kept", "unknown restore kind, kept: %s" % dst
     # Temp files of our own interrupted copy path are redundant once the
     # source is intact and the target is gone.
-    for tmp in (dst + ".media-organize-tmp", dst + ".media-organize-case"):
-        if tmp != actual and os.path.lexists(tmp) and os.path.exists(src) \
-                and not os.path.lexists(dst):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+    tmp = _owned_tmp(rec)
+    if tmp and tmp != actual and os.path.exists(src) and not os.path.lexists(dst):
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
     return "ok", (os.path.dirname(dst),
                   os.path.abspath(rec.get("dest_root") or os.path.dirname(dst)))
 

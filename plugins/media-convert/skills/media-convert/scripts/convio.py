@@ -4,7 +4,10 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
+import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import time
@@ -19,6 +22,80 @@ def sha256_file(path):
         for chunk in iter(lambda: fh.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+# --------------------------------------------------------------------------- encode-temp ownership (SEC-CORE-08)
+# Every encode temp name carries a per-run random 16-hex token and is created
+# exclusively (O_EXCL). The path is journaled in the pending `committing`
+# record, so undo can sweep ONLY this item's recorded, regular-file temp:
+# pre-existing user files matching the old fixed suffix are never deleted.
+def _stem_for(target):
+    return os.path.splitext(os.path.basename(target))[0]
+
+
+def new_item_tmp_info(plan, item):
+    """Allocate fresh unique main/sidecar temp paths for one plan item."""
+    root = plan["roots"][item["root"]]
+    target = os.path.join(root, item["target"])
+    folder = os.path.dirname(target)
+    stem = _stem_for(target)
+    for _ in range(100):
+        token = secrets.token_hex(8)
+        tmp = os.path.join(folder, ".%s.mcv-%s-%s.tmp.mp4" % (stem, item["id"], token))
+        sides = []
+        for n, g in enumerate(item.get("subtitle_sidecars") or []):
+            final = os.path.join(root, g["name"])
+            sides.append(os.path.join(os.path.dirname(final),
+                                      ".%s.mcv-%s-%s-%d.tmp.mks" % (stem, item["id"], token, n)))
+        if not any(os.path.lexists(p) for p in [tmp] + sides):
+            return {"tmp": tmp, "sidecar_tmps": sides}
+    raise RuntimeError("could not allocate a unique encode temp path for item %s" % item["id"])
+
+
+def owned_tmp_paths(rec):
+    """Existing regular-file temp paths recorded by THIS record and matching
+    our unique naming scheme for its target/sidecars. Never derives a path
+    from the old fixed `.mcv-<id>.tmp.*` suffix and never returns symlinks."""
+    out = []
+    target, rid = rec.get("target"), rec.get("id")
+    if not isinstance(target, str) or not target or rid is None:
+        return out
+    stem = _stem_for(target)
+    rid_s = re.escape(str(rid))
+    stem_s = re.escape(stem)
+
+    def ok(path, expected_dir, rx):
+        if not isinstance(path, str) or not path:
+            return None
+        try:
+            if os.path.normcase(os.path.abspath(os.path.dirname(path))) != \
+                    os.path.normcase(os.path.abspath(expected_dir)):
+                return None
+        except (OSError, ValueError):
+            return None
+        if not rx.match(os.path.basename(path)):
+            return None
+        try:
+            st = os.lstat(path)
+        except OSError:
+            return None
+        if not stat.S_ISREG(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            return None
+        return path
+
+    tmp = ok(rec.get("tmp"), os.path.dirname(target),
+             re.compile(r"^\.%s\.mcv-%s-[0-9a-f]{16}\.tmp\.mp4$" % (stem_s, rid_s)))
+    if tmp:
+        out.append(tmp)
+    finals = rec.get("sidecar_paths") or []
+    for n, t in enumerate(rec.get("sidecar_tmps") or []):
+        if n >= len(finals) or not isinstance(finals[n], str) or not finals[n]:
+            continue
+        p = ok(t, os.path.dirname(finals[n]),
+               re.compile(r"^\.%s\.mcv-%s-[0-9a-f]{16}-%d\.tmp\.mks$" % (stem_s, rid_s, n)))
+        if p:
+            out.append(p)
+    return out
 
 
 def now():

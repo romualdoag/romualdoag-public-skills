@@ -813,24 +813,37 @@ def process(ctx, item):
                                        "  (original -> %s)" % backup if backup else ""))
         return dict(base, status="dry-run")
 
-    stem = os.path.splitext(os.path.basename(target))[0]
-    tmp = os.path.join(folder, ".%s.mcv-%s.tmp.mp4" % (stem, item["id"]))
-    if os.path.lexists(tmp):
-        os.remove(tmp)  # leftover of an interrupted run of THIS item id (name is ours)
-    os.close(os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600))
+    tmp_info = (ctx.get("tmp_info") or {}).get(item["id"])
+    if not tmp_info:
+        tmp_info = io_.new_item_tmp_info(ctx["plan"], item)
+    tmp = tmp_info["tmp"]
+    side_tmps = list(tmp_info.get("sidecar_tmps") or [])
+    subs = item.get("subtitle_sidecars") or []
+    if len(side_tmps) != len(subs):
+        raise OSError("encode temp plan mismatch for item %s" % item["id"])
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
     side = []  # [(temp path, final path, group)] of bitmap-subtitle sidecars
-    for n, g in enumerate(item.get("subtitle_sidecars") or []):
-        final = os.path.join(root, g["name"])
-        t = os.path.join(os.path.dirname(final), ".%s.mcv-%s-%d.tmp.mks" % (stem, item["id"], n))
-        if os.path.lexists(t):
-            os.remove(t)
-        side.append((t, final, g))
     try:
+        if os.path.lexists(tmp):
+            raise OSError("encode temp path already exists (never overwrite): %s" % tmp)
+        os.close(os.open(tmp, flags, 0o600))
+        for n, g in enumerate(subs):
+            final = os.path.join(root, g["name"])
+            t = side_tmps[n]
+            if os.path.lexists(t):
+                raise OSError("encode temp path already exists (never overwrite): %s" % t)
+            os.close(os.open(t, flags, 0o600))
+            side.append((t, final, g))
         return run_item(ctx, item, base, src, target, tmp, backup, side)
     finally:
         for t in [tmp] + [x[0] for x in side]:
-            if os.path.lexists(t):
-                os.remove(t)
+            try:
+                if os.path.lexists(t):
+                    os.remove(t)
+            except OSError:
+                pass
 
 
 DISPOSITIONS = ("default", "forced", "hearing_impaired", "visual_impaired", "original", "comment", "dub",
@@ -1209,7 +1222,7 @@ def commit(ctx, item, base, src, target, tmp, backup, times, side=(), side_done=
                                    for g in item.get("subtitle_sidecars") or []],
                     sidecars_renamed=item.get("sidecars_renamed"))
     emit = ctx.get("emit") or (lambda rec: io_.append_journal(plan_dir, rec))
-    emit(prepared)
+    emit(dict(prepared, tmp=tmp, sidecar_tmps=[t for t, _f, _g in side]))
     if item["id"] not in covered:
         base = prepared
     moved = False
@@ -1451,6 +1464,7 @@ def _apply_worker(payload, item):
            "allowlist": payload["allowlist"], "progress": payload["progress"],
            "hooks": None,
            "wal_covered": set(payload["covered"]),
+           "tmp_info": payload.get("tmp_info") or {},
            "bwdif": lambda item, sv: item["class"] == "reencode" and cl.is_interlaced(sv) and
            st["deinterlace"] == "bwdif"}
     try:
@@ -1517,6 +1531,8 @@ def commit_evidence(root, item, crec):
         sp_ = os.path.join(root, g["name"])
         if os.path.lexists(sp_):
             return "subtitle sidecar present: %s" % sp_
+    for tp in io_.owned_tmp_paths(crec):
+        return "temporary encode file present: %s" % tp
     return None
 
 
@@ -1608,8 +1624,26 @@ def main(argv=None):
     # WAL (#225): one `committing` intention per runnable item, durable
     # (flush + fsync) BEFORE any encode/mutation, in plan order, for any
     # --jobs N. Items already covered by an interrupted run reuse it.
+    # SEC-CORE-08: every runnable item gets a fresh unique temp path that is
+    # journaled in the intention BEFORE the encode, so undo can sweep only
+    # our own recorded regular-file temp (never a fixed suffix by name).
     covered = set(pending)
+    tmp_info = {}
     if not dry:
+        for item in runnable:
+            old = pending.get(item["id"])
+            if old is not None:
+                for t in io_.owned_tmp_paths(old):
+                    try:
+                        os.remove(t)
+                    except OSError:
+                        pass
+            info = io_.new_item_tmp_info(plan, item)
+            tmp_info[item["id"]] = info
+            if old is not None:
+                io_.append_journal(plan_dir, dict(old, tmp=info["tmp"],
+                                                  sidecar_tmps=info["sidecar_tmps"],
+                                                  time=io_.now()))
         for item in runnable:
             if item["id"] in covered:
                 continue
@@ -1618,9 +1652,12 @@ def main(argv=None):
             base["sidecar_paths"] = [os.path.join(root, g["name"])
                                      for g in item.get("subtitle_sidecars") or []]
             base["sidecars_renamed"] = item.get("sidecars_renamed")
-            io_.append_journal(plan_dir, dict(base, status="committing"))
+            info = tmp_info[item["id"]]
+            io_.append_journal(plan_dir, dict(base, status="committing",
+                                              tmp=info["tmp"], sidecar_tmps=info["sidecar_tmps"]))
             covered.add(item["id"])
     ctx["wal_covered"] = covered
+    ctx["tmp_info"] = tmp_info
     appended = 0
     # WAL2 (#291) mid-encode kill seam: dies while the named item is still
     # encoding (parent os._exit, no cleanup). Read once: the harness sets it
@@ -1661,7 +1698,8 @@ def main(argv=None):
             payload = {"plan": plan, "settings": st, "args": vars(a), "dry": dry,
                        "plan_dir": plan_dir, "ffmpeg": ffmpeg, "ffprobe": ffprobe,
                        "logs": os.path.join(plan_dir, "logs"), "allowlist": par.load_allowlist(),
-                       "progress": prog_on, "covered": sorted(covered)}
+                       "progress": prog_on, "covered": sorted(covered),
+                       "tmp_info": tmp_info}
             pool = _pool(jobs if runnable else 1)
             results = []
             try:
@@ -1676,12 +1714,7 @@ def main(argv=None):
                     if kill_mid:
                         watch_item = next((it for it in runnable if it["id"].startswith(kill_mid)), None)
                         if watch_item is not None:
-                            wroot = plan["roots"][watch_item["root"]]
-                            wtarget = os.path.join(wroot, watch_item["target"])
-                            wstem = os.path.splitext(os.path.basename(wtarget))[0]
-                            watch_tmp = os.path.join(
-                                os.path.dirname(wtarget),
-                                ".%s.mcv-%s.tmp.mp4" % (wstem, watch_item["id"]))
+                            watch_tmp = (tmp_info.get(watch_item["id"]) or {}).get("tmp")
                     for pos, f in enumerate(futs):
                         # WAL2 (#291): kill while the watched item is still
                         # encoding - mid-item, before its terminal. Only the
@@ -1714,6 +1747,7 @@ def main(argv=None):
                                       "logs": os.path.join(plan_dir, "logs"),
                                       "allowlist": par.load_allowlist(), "progress": prog_on,
                                       "hooks": None, "wal_covered": set(covered),
+                                      "tmp_info": tmp_info,
                                       "bwdif": lambda item, sv: item["class"] == "reencode" and
                                       cl.is_interlaced(sv) and st["deinterlace"] == "bwdif"}
                         for item in runnable[len(results):]:

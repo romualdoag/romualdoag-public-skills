@@ -2331,6 +2331,9 @@ def _main():
     for r in a["roots"]:
         if ml.path_inside(out, r):
             sys.exit("--out must be outside the scanned folders")
+    ml.refuse_if_photos_library(*a["roots"], out, what="scan root/--out")
+    if a.get("cache"):
+        ml.refuse_if_photos_library(a["cache"], what="--cache")
     for r in a["roots"]:
         if os.path.islink(r):
             sys.exit(f"scan path is a symlink (never followed: pass the target folder instead): {r}")

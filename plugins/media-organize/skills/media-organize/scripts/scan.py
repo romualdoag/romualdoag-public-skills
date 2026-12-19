@@ -88,6 +88,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 from collections import Counter, defaultdict
@@ -398,19 +399,50 @@ def is_placeholder(path):
     return ml.is_placeholder(path)
 
 
+def refuse_symlink_root(root):
+    """Repository symlink policy: a symlinked scan root is never followed."""
+    root = os.path.abspath(root)
+    try:
+        if stat.S_ISLNK(os.lstat(root).st_mode):
+            sys.exit(f"REFUSED: scan root is a symlink (never followed: pass the "
+                     f"target folder instead): {root}")
+    except OSError:
+        pass
+
+
 def walk(roots):
+    """Walk scan roots with the repository symlink policy: symlinked roots are
+    refused (never followed), symlinked folders are pruned, and symlink files
+    are skipped via lstat (no islink-then-stat window)."""
     for root in roots:
         root = os.path.abspath(root)
+        refuse_symlink_root(root)
         if ml.is_in_photos_library(root):
             sys.exit(f"refusing to scan inside a Photos library: {root} "
                      "(export the originals first, see SKILL.md)")
         for d, dirs, files in os.walk(root):
-            dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")
-                             and not x.lower().endswith(".photoslibrary"))
+            kept = []
+            for x in sorted(dirs):
+                if x in SKIP_DIRS or x.startswith(".") or x.lower().endswith(".photoslibrary"):
+                    continue
+                full = os.path.join(d, x)
+                try:
+                    if stat.S_ISLNK(os.lstat(full).st_mode):
+                        continue
+                except OSError:
+                    continue
+                kept.append(x)
+            dirs[:] = kept
             for f in sorted(files):
                 if f.startswith(".") or f.startswith("._"):
                     continue
-                yield root, os.path.join(d, f)
+                p = os.path.join(d, f)
+                try:
+                    if stat.S_ISLNK(os.lstat(p).st_mode):
+                        continue
+                except OSError:
+                    continue
+                yield root, p
 
 
 SENSITIVE_DIR = "_sensivel"
@@ -561,6 +593,11 @@ def main():
         sys.exit(str(exc))
     dest = os.path.abspath(a["dest"])
     out = os.path.abspath(a["out"])
+    ml.refuse_if_photos_library(*a["src"], out, what="scan root/--out")
+    if a.get("cache"):
+        ml.refuse_if_photos_library(a["cache"], what="--cache")
+    for s in a["src"]:
+        refuse_symlink_root(s)
     for s in a["src"]:
         if out_inside_src(os.path.abspath(s), out):
             sys.exit("--out must be outside the source folders")

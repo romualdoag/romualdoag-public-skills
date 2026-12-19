@@ -60,30 +60,15 @@ def uncovered_committing(records):
 
 
 def _sweep_encode_tmps(rec):
-    """Remove this record's own interrupted-encode temps, nothing else.
-
-    Names are exactly what apply.py process() creates for THIS item id:
-    .<target-stem>.mcv-<id>.tmp.mp4 and .<stem>.mcv-<id>-<n>.tmp.mks next to
-    the planned sidecars. A kill (os._exit, no cleanup) between the tmp
-    creation and the process() finally leaves them behind; undo is the only
-    pass that knows the id, so it sweeps them. Never touches user files: the
-    `.mcv-<id>.tmp.` infix is ours alone.
-    """
-    cands = []
-    try:
-        stem = os.path.splitext(os.path.basename(rec.get("target") or ""))[0]
-        if stem and rec.get("id") is not None:
-            d = os.path.dirname(rec["target"])
-            cands.append(os.path.join(d, ".%s.mcv-%s.tmp.mp4" % (stem, rec["id"])))
-            for n, sp_ in enumerate(rec.get("sidecar_paths") or []):
-                sd = os.path.dirname(sp_)
-                cands.append(os.path.join(sd, ".%s.mcv-%s-%d.tmp.mks" % (stem, rec["id"], n)))
-    except (TypeError, ValueError):
-        return
-    for t in cands:
+    """Remove ONLY this record's own interrupted-encode temps, proven by the
+    unique 16-hex temp paths journaled in the `committing` record itself
+    (SEC-CORE-08). Never derives a path from the old fixed
+    `.<stem>.mcv-<id>.tmp.*` suffix, so a pre-existing user file matching
+    that suffix is left untouched; recorded paths must be regular files in
+    the target/sidecar folders and never symlinks."""
+    for t in io_.owned_tmp_paths(rec):
         try:
-            if os.path.lexists(t):
-                os.remove(t)
+            os.remove(t)
         except OSError:
             pass
 
@@ -254,6 +239,7 @@ def _restore_intention(rec, dry):
         o, n = os.path.join(d, old), os.path.join(d, new)
         if os.path.isfile(n) and not os.path.lexists(o):
             os.rename(n, o)
+    _sweep_encode_tmps(rec)
     return "undone", "restored %s" % src
 
 
@@ -395,6 +381,7 @@ def undo_committing(rec, dry):
         if stray:
             return "refused", ("interrupted while committing (beside); the original was never moved "
                                "but outputs exist that cannot be verified - inspect by hand: %s" % target)
+        _sweep_encode_tmps(rec)
         return "undone", "nothing was committed for %s (interrupted commit)" % rec["id"]
     if not backup or not os.path.isfile(backup):
         return "refused", "interrupted while committing; backup is missing: %s" % backup
@@ -422,6 +409,7 @@ def undo_committing(rec, dry):
         for path, _sha in subs:
             if os.path.isfile(path):
                 os.remove(path)
+        _sweep_encode_tmps(rec)
         return "undone", "original of %s already in place; redundant verified backup removed" % rec["id"]
     os.makedirs(os.path.dirname(src), exist_ok=True)
     try:
@@ -440,6 +428,7 @@ def undo_committing(rec, dry):
     for path, _sha in subs:
         if os.path.isfile(path):
             os.remove(path)
+    _sweep_encode_tmps(rec)
     return "undone", "restored %s from backup (interrupted commit)" % src
 
 

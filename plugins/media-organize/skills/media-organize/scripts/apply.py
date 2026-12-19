@@ -39,7 +39,9 @@ import datetime as dt
 import hashlib
 import json
 import os
+import secrets
 import shutil
+import stat
 import sys
 import time
 from collections import OrderedDict
@@ -159,7 +161,7 @@ class _Heartbeat:
         return False
 
 
-def _apply_group(todo, mode, set_date, date_iso, dest_root):
+def _apply_group(todo, mode, set_date, date_iso, dest_root, tmp_map=None):
     """Apply one group's operations (worker: no prints, no journal writes).
 
     Returns (recs, failed_msg): completed records in op order, or the failure
@@ -168,7 +170,8 @@ def _apply_group(todo, mode, set_date, date_iso, dest_root):
     done = []
     try:
         for op in todo:
-            digest = do_op(op, mode)
+            tmp = (tmp_map or {}).get((op["src"], op["dst"]))
+            digest = do_op(op, mode, tmp=tmp)
             _kill_hit()
             rec = {"action": "apply", "mode": mode, "src": op["src"], "dst": op["dst"],
                    "dest_root": dest_root,
@@ -235,9 +238,9 @@ def _pending_evidence(r):
         return "target exists: %s" % r["dst"]
     if not os.path.exists(r["src"]):
         return "source is gone: %s" % r["src"]
-    for tmp in (r["dst"] + ".media-organize-tmp", r["dst"] + ".media-organize-case"):
-        if os.path.lexists(tmp):
-            return "temporary file left behind: %s" % tmp
+    tmp = owned_tmp_path(r)
+    if tmp and owned_tmp_present(r):
+        return "temporary file left behind: %s" % tmp
     return None
 
 
@@ -312,41 +315,79 @@ def same_device(a, b_dir):
         return False
 
 
-def _copy_exclusive_verified(src, tmp, digest):
-    """Copy src bytes/metadata into tmp, created exclusively (never an existing path).
+def new_tmp_path(dst):
+    """A fresh hidden temp path next to dst; never reuses or overwrites a
+    pre-existing file. The random token is recorded in the pending journal
+    record so undo can prove which temp belongs to the interrupted op."""
+    folder = os.path.dirname(dst)
+    base = os.path.basename(dst)
+    for _ in range(100):
+        p = os.path.join(folder, ".%s.media-organize-%s.tmp" % (base, secrets.token_hex(8)))
+        if not os.path.lexists(p):
+            return p
+    raise RuntimeError("could not allocate a unique temp path next to %s" % dst)
 
-    SEC-CORE-02: tmp is a predictable name in the destination folder, so a
-    pre-planted symlink or user file there must never be opened for writing.
-    Refuse lexists(tmp), create with O_CREAT|O_EXCL and write only through
-    that descriptor (no path-based copy2/open("wb") that could follow a
-    symlink); stream SHA-256 while copying and compare with the plan digest.
-    """
-    if os.path.lexists(tmp):
-        raise RuntimeError(f"temporary target exists: {tmp}")
+
+def owned_tmp_path(rec):
+    """Return the recorded temp path only when it matches our unique naming
+    scheme for this record's dst (same folder, 16-hex token). Legacy fixed
+    suffixes and arbitrary journal paths are never treated as ours."""
+    tmp, dst = rec.get("tmp"), rec.get("dst")
+    if not isinstance(tmp, str) or not isinstance(dst, str) or not tmp or not dst:
+        return None
     try:
-        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    except FileExistsError:
-        raise RuntimeError(f"temporary target exists: {tmp}") from None
+        if ml.norm_path_key(os.path.dirname(tmp)) != ml.norm_path_key(os.path.dirname(dst)):
+            return None
+    except (OSError, ValueError):
+        return None
+    name = os.path.basename(tmp)
+    prefix = ".%s.media-organize-" % os.path.basename(dst)
+    if not (name.startswith(prefix) and name.endswith(".tmp")):
+        return None
+    token = name[len(prefix):-4]
+    if len(token) != 16 or any(c not in "0123456789abcdef" for c in token):
+        return None
+    return tmp
+
+
+def owned_tmp_present(rec):
+    """True when the recorded owned temp exists as a regular (non-symlink) file."""
+    tmp = owned_tmp_path(rec)
+    if not tmp:
+        return False
     try:
-        out_f = os.fdopen(fd, "wb")
-    except BaseException:
-        os.close(fd)
+        st = os.lstat(tmp)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode)
+
+
+def _copy_to_exclusive(src, tmp):
+    """Copy src bytes into tmp created exclusively (O_EXCL|O_NOFOLLOW), then
+    copy metadata. A pre-planted file or symlink at tmp is never followed or
+    overwritten; a failure removes only the temp we just created."""
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(tmp, flags, 0o600)
+    try:
         try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
-    try:
-        h = hashlib.sha256()
-        with out_f:
-            with open(src, "rb") as in_f:
-                for chunk in iter(lambda: in_f.read(1 << 20), b""):
-                    h.update(chunk)
-                    out_f.write(chunk)
-        if h.hexdigest() != digest:
-            raise RuntimeError(f"copy verification failed: {src}")
+            rf = open(src, "rb")
+        except Exception:
+            os.close(fd)
+            raise
+        try:
+            wf = os.fdopen(fd, "wb")
+            fd = -1
+            with rf, wf:
+                shutil.copyfileobj(rf, wf, 1 << 20)
+                wf.flush()
+                os.fsync(wf.fileno())
+        finally:
+            if fd >= 0:
+                os.close(fd)
         shutil.copystat(src, tmp)
-    except BaseException:
+    except Exception:
         try:
             os.remove(tmp)
         except OSError:
@@ -354,7 +395,7 @@ def _copy_exclusive_verified(src, tmp, digest):
         raise
 
 
-def do_op(op, mode):
+def do_op(op, mode, tmp=None):
     src, dst = op["src"], op["dst"]
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     case_only = os.path.lexists(dst) and os.path.samefile(src, dst) and src != dst
@@ -364,9 +405,9 @@ def do_op(op, mode):
         if mode != "move":
             raise RuntimeError(f"copy onto the same file (case-insensitive disk): {dst}")
         digest = sha256(src)
-        tmp = dst + ".media-organize-case"
+        tmp = tmp or new_tmp_path(dst)
         if os.path.lexists(tmp):
-            raise RuntimeError(f"temporary target exists: {tmp}")
+            raise RuntimeError(f"temp path already exists (never overwrite): {tmp}")
         os.rename(src, tmp)  # APFS/NTFS: a case-only rename must go through another name
         os.rename(tmp, dst)
         return digest
@@ -374,13 +415,18 @@ def do_op(op, mode):
     if mode == "move" and same_device(src, os.path.dirname(dst)):
         os.rename(src, dst)  # atomic, metadata preserved
     else:
-        tmp = dst + ".media-organize-tmp"
-        _copy_exclusive_verified(src, tmp, digest)
+        tmp = tmp or new_tmp_path(dst)
+        if os.path.lexists(tmp):
+            raise RuntimeError(f"temp path already exists (never overwrite): {tmp}")
+        _copy_to_exclusive(src, tmp)
         try:
+            if sha256(tmp) != digest:
+                raise RuntimeError(f"copy verification failed: {src}")
             os.rename(tmp, dst)
-        except BaseException:
+        except Exception:
             try:
-                os.remove(tmp)
+                if os.path.lexists(tmp):
+                    os.remove(tmp)
             except OSError:
                 pass
             raise
@@ -487,15 +533,9 @@ def main():
                 if explained:
                     continue  # explained by an interrupted run; the WAL triage decides
                 problems.append(f"target already exists: {op['dst']}")
-            # SEC-CORE-02: a pre-existing temp name (symlink or user file) is
-            # never followed/overwritten; refuse cleanly before the WAL writes
-            # any intention. Temp names of an interrupted run are left to the
-            # WAL triage below (explained).
-            if not explained:
-                for tmp in (op["dst"] + ".media-organize-tmp",
-                            op["dst"] + ".media-organize-case"):
-                    if os.path.lexists(tmp):
-                        problems.append(f"temporary target exists: {tmp}")
+            # SEC-CORE-08 (#394): the copy temp is now a unique hidden name
+            # (recorded in the journal); legacy fixed-suffix names are ordinary
+            # user files and are never touched or treated as ours here.
     if problems:
         print("REFUSED - re-run scan.py:\n  " + "\n  ".join(problems[:30]))
         if len(problems) > 30:
@@ -538,15 +578,20 @@ def main():
                       "(kill/Ctrl+C mid-apply). Nothing was changed.\n"
                       "Restore first: python3 -I undo.py %s" % (why, journal))
                 sys.exit(1)
+        tmp_map = {}
         if not dry and work:
             # WAL (#225): every op's intention is durable (flush + fsync)
             # BEFORE the first mutation, in plan order, for any --jobs N.
+            # Each pending record also carries the unique hidden temp path
+            # for that op, so undo can clean only our own interrupted temp.
             assert jf is not None  # --apply always opens the journal above
             for gid, todo in work:
                 for op in todo:
+                    tmp = new_tmp_path(op["dst"])
+                    tmp_map[(op["src"], op["dst"])] = tmp
                     jf.write(json.dumps({"action": "pending", "dir": "apply", "mode": mode,
                                          "group": gid, "src": op["src"], "dst": op["dst"],
-                                         "dest_root": plan["dest"],
+                                         "dest_root": plan["dest"], "tmp": tmp,
                                          "time": dt.datetime.now().isoformat(timespec="seconds")},
                                         ensure_ascii=False) + "\n")
             jf.flush()
@@ -559,11 +604,11 @@ def main():
                 with ThreadPoolExecutor(max_workers=min(jobs, len(work)),
                                         thread_name_prefix="apply") as ex:
                     futs = [ex.submit(_apply_group, todo, mode, set_date, dates.get(gid),
-                                      plan["dest"])
+                                      plan["dest"], tmp_map)
                             for gid, todo in work]
                     results = [f.result() for f in futs]
             else:
-                results = [_apply_group(todo, mode, set_date, dates.get(gid), plan["dest"])
+                results = [_apply_group(todo, mode, set_date, dates.get(gid), plan["dest"], tmp_map)
                            for gid, todo in work]
         for (gid, todo), (done, failed) in zip(work, results):
             progress(copy_lbl, n_groups, len(groups), _gb())

@@ -1582,6 +1582,10 @@ def main():
                            capture_output=True, text=True)
     print(guard.stdout, end="")
     fails += guard.returncode != 0
+    sec = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_sec_core.py")],
+                         capture_output=True, text=True)
+    print(sec.stdout, end="")
+    fails += sec.returncode != 0
     win = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_win_native.py")],
                          capture_output=True, text=True)
     print(win.stdout, end="")

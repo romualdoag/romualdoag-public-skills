@@ -64,6 +64,7 @@ import csv
 import hashlib
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -259,19 +260,50 @@ def is_placeholder(path):
     return ml.is_placeholder(path)
 
 
+def refuse_symlink_root(root):
+    """Repository symlink policy: a symlinked scan root is never followed."""
+    root = os.path.abspath(root)
+    try:
+        if stat.S_ISLNK(os.lstat(root).st_mode):
+            sys.exit(f"REFUSED: scan root is a symlink (never followed: pass the "
+                     f"target folder instead): {root}")
+    except OSError:
+        pass
+
+
 def walk(roots):
+    """Walk scan roots with the repository symlink policy: symlinked roots are
+    refused (never followed), symlinked folders are pruned, and symlink files
+    are skipped via lstat (no islink-then-stat window)."""
     for root in roots:
         root = os.path.abspath(root)
+        refuse_symlink_root(root)
         if ml.is_in_photos_library(root):
             sys.exit(f"REFUSED: refusing to scan inside a Photos library: {root} "
                      "(export the originals first, see SKILL.md)")
         for d, dirs, files in os.walk(root):
-            dirs[:] = sorted(x for x in dirs if not x.startswith(".")
-                             and not x.lower().endswith(".photoslibrary"))
+            kept = []
+            for x in sorted(dirs):
+                if x.startswith(".") or x.lower().endswith(".photoslibrary"):
+                    continue
+                full = os.path.join(d, x)
+                try:
+                    if stat.S_ISLNK(os.lstat(full).st_mode):
+                        continue
+                except OSError:
+                    continue
+                kept.append(x)
+            dirs[:] = kept
             for f in sorted(files):
                 if f.startswith(".") or f.startswith("._"):
                     continue
-                yield os.path.join(d, f)
+                p = os.path.join(d, f)
+                try:
+                    if stat.S_ISLNK(os.lstat(p).st_mode):
+                        continue
+                except OSError:
+                    continue
+                yield p
 
 
 def fmt_dur(s):
@@ -312,6 +344,8 @@ def main():
     ml.refuse_if_photos_library(*roots, out, what="scan root/--out")
     if opt.get("cache"):
         ml.refuse_if_photos_library(opt["cache"], what="--cache")
+    for r in roots:
+        refuse_symlink_root(r)
     cache_path = None if opt["no_cache"] or opt.get("cache") == "" else \
         (opt["cache"] or ml.default_cache_path())
 
