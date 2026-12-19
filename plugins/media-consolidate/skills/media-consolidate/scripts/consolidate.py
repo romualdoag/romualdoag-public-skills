@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -227,6 +228,28 @@ def lock_path(state_dir):
     return os.path.join(state_dir, "consolidate.lock")
 
 
+def _refuse_live_lock(state_dir):
+    """Exit 8 when STATE already has a live lock, without creating anything.
+
+    init runs this read-only probe before path validation so a refusal leaves
+    no STATE/log/lock residue inside a protected tree; acquire_lock still does
+    the authoritative check/write after validation.
+    """
+    path = lock_path(state_dir)
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path, encoding="utf-8") as fh:
+            old = json.load(fh)
+        pid = int(old.get("pid", -1))
+        if _pid_alive(pid):
+            eprint("locked by pid %d since %s (another run is active)"
+                   % (pid, old.get("started", "?")))
+            sys.exit(EXIT_LOCKED)
+    except (OSError, ValueError):
+        pass
+
+
 def _pid_alive(pid):
     """True when a process with this pid exists AND is still running.
 
@@ -328,27 +351,81 @@ def lock_status(state_dir):
         return "stale (previous run did not finish cleanly)"
 
 
+def _walk_dirs(root, skip_dir=None):
+    """Shared walk policy (ml.walk_dirs) with a minimal fallback when the
+    vendored medialib copy is missing: symlink/junction folders are never
+    descended into; link files are skipped by callers via lstat."""
+    if ml is not None:
+        return ml.walk_dirs(root, skip_dir=skip_dir)
+    def fallback():
+        for d, dirs, files in os.walk(root, topdown=True, followlinks=False):
+            kept = []
+            for name in sorted(dirs):
+                full = os.path.join(d, name)
+                if skip_dir is not None and skip_dir(name, full):
+                    continue
+                if os.path.islink(full):
+                    continue
+                kept.append(name)
+            dirs[:] = kept
+            yield d, dirs, files
+    return fallback()
+
+
+def _refuse_link_root(root, what="walk root"):
+    if ml is not None:
+        ml.refuse_link_root(root, what=what)
+
+
+def _norm_path_key(p):
+    """Canonical path comparison key: delegate to the shared helper."""
+    if ml is not None:
+        return ml.norm_path_key(p)
+    try:
+        rp = os.path.realpath(p)
+    except OSError:
+        rp = os.path.abspath(p)
+    return unicodedata.normalize("NFC", rp).casefold()
+
+
+def _path_inside(path, folder):
+    """True when path is folder or under it, using the shared canonical key."""
+    if ml is not None:
+        return ml.path_inside(path, folder)
+    p = _norm_path_key(path)
+    f = _norm_path_key(folder)
+    if p == f:
+        return True
+    base = f.rstrip(os.sep)
+    if not base:
+        return p.startswith(os.sep)
+    return p.startswith(base + os.sep)
+
+
 def walk_files(roots):
     """Sorted (relpath, size, mtime_ns) of every regular file under roots."""
     out = []
     for root in roots:
         root = os.path.abspath(root)
+        _refuse_link_root(root, what="walk root")
         if os.path.isfile(root):
             try:
-                st = os.stat(root)
+                st = os.lstat(root)
                 out.append((root, st.st_size, st.st_mtime_ns))
             except OSError:
                 continue
             continue
-        for dirpath, dirnames, filenames in os.walk(root):
+        for dirpath, dirnames, filenames in _walk_dirs(root):
             dirnames.sort()
             for name in sorted(filenames):
                 p = os.path.join(dirpath, name)
-                if os.path.islink(p) or not os.path.isfile(p):
-                    continue
                 try:
-                    st = os.stat(p)
+                    st = os.lstat(p)
                 except OSError:
+                    continue
+                if ml is not None and ml.link_kind(st):
+                    continue
+                if not stat.S_ISREG(st.st_mode):
                     continue
                 out.append((os.path.relpath(p, root), st.st_size, st.st_mtime_ns))
     out.sort()
@@ -363,12 +440,19 @@ def input_fingerprint(roots):
 
 
 def photos_hit(path):
-    """True when any path component ends with .photoslibrary (case-insensitive)."""
-    p = os.path.abspath(path)
+    """True when path (raw, absolute or realpath-resolved) is inside a
+    *.photoslibrary bundle. Delegates to the shared realpath-aware helper so
+    symlink/case/NFC aliases cannot dodge the guard."""
+    if ml is not None:
+        return ml.photos_library_hit(path) is not None
+    p = os.fspath(path)
     if os.altsep:
         p = p.replace(os.altsep, os.sep)
-    parts = p.split(os.sep)
-    return any(p.lower().endswith(".photoslibrary") for p in parts)
+    for form in (p, os.path.abspath(p), os.path.realpath(p)):
+        if any(part.lower().endswith(".photoslibrary")
+               for part in form.replace(os.altsep or os.sep, os.sep).split(os.sep)):
+            return True
+    return False
 
 
 def is_placeholder(st):
@@ -1120,7 +1204,11 @@ def _list_source_items(path, label, kind, min_age_s, now):
         except (OSError, zipfile.BadZipFile, tarfile.TarError) as exc:
             eprint("warning: cannot list archive %s: %s" % (path, exc))
     elif os.path.isdir(path):
-        for dirpath, dirnames, filenames in os.walk(path):
+        # Shared link policy: a symlink/junction root is refused and link
+        # folders are pruned; link files are skipped via lstat (never followed
+        # into a *.photoslibrary bundle).
+        _refuse_link_root(path, what="source")
+        for dirpath, dirnames, filenames in _walk_dirs(path):
             if photos_hit(dirpath):
                 eprint("refusing: source inside a Photos library: %s" % dirpath)
                 sys.exit(EXIT_USAGE)
@@ -1131,10 +1219,16 @@ def _list_source_items(path, label, kind, min_age_s, now):
                     continue
                 full = os.path.join(dirpath, name)
                 try:
-                    st = os.stat(full)
+                    lst = os.lstat(full)
                 except OSError:
                     continue
-                if not os.path.isfile(full):
+                if ml is not None and ml.link_kind(lst):
+                    continue
+                if not stat.S_ISREG(lst.st_mode):
+                    continue
+                try:
+                    st = os.stat(full)
+                except OSError:
                     continue
                 rel = os.path.join(label, os.path.relpath(full, path))
                 if is_placeholder(st):
@@ -1591,11 +1685,15 @@ def do_apply_intake(state, jobs=1):
                     except (ValueError, KeyError):
                         continue
     # leftover temp files of an interrupted run are ours: drop them
-    for dirpath, _dn, filenames in os.walk(work):
+    for dirpath, _dn, filenames in _walk_dirs(work):
         for name in filenames:
             if name.endswith(".consolidate-part"):
+                p = os.path.join(dirpath, name)
                 try:
-                    os.remove(os.path.join(dirpath, name))  # own temp file
+                    st = os.lstat(p)
+                    if ml is not None and ml.link_kind(st):
+                        continue
+                    os.remove(p)  # own temp file
                 except OSError:
                     pass
     if jobs < 1:
@@ -1688,22 +1786,31 @@ def do_apply_intake(state, jobs=1):
 # ----------------------------------------------------------------- repair
 
 def media_files(roots):
-    try:
-        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-        import medialib as ml
+    if ml is not None:
         exts = ml.MEDIA_EXT
-    except ImportError:
+    else:
         exts = {"jpg", "jpeg", "png", "heic", "heif", "mp4", "mov", "avi", "mkv"}
     out = []
     for root in roots:
-        for dirpath, dirnames, filenames in os.walk(root):
+        root = os.path.abspath(root)
+        _refuse_link_root(root, what="scan root")
+        for dirpath, dirnames, filenames in _walk_dirs(root):
             dirnames.sort()
             for name in sorted(filenames):
                 if name.startswith("."):
                     continue
+                full = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if ml is not None and ml.link_kind(st):
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
                 ext = os.path.splitext(name)[1].lower().lstrip(".")
                 if ext in exts:
-                    out.append(os.path.join(dirpath, name))
+                    out.append(full)
     return sorted(out)
 
 
@@ -2655,90 +2762,168 @@ def parse_source_arg(arg):
 
 def cmd_init(args):
     state_dir = os.path.abspath(args.state)
+    # SEC-R02-04: refuse a Photos library before creating STATE/log/lock, so a
+    # refusal leaves zero residue inside the bundle. photos_hit is realpath-
+    # aware (shared medialib helper), covering symlink/case/NFC aliases.
+    if photos_hit(state_dir):
+        eprint("init: refusing state inside a Photos library (*.photoslibrary): %s"
+               % state_dir)
+        sys.exit(EXIT_USAGE)
+    # Preserve the locked-state contract (exit 8) before argument validation,
+    # but read-only: no directory/lock is created until every path is checked.
+    _refuse_live_lock(state_dir)
+    if not args.source:
+        eprint("init: at least one --source PATH[=LABEL] is required")
+        sys.exit(EXIT_USAGE)
+    if not args.dest:
+        eprint("init: --dest is required")
+        sys.exit(EXIT_USAGE)
+    dest_raw = os.path.abspath(args.dest)
+    if photos_hit(dest_raw):
+        eprint("init: refusing dest inside a Photos library: %s" % dest_raw)
+        sys.exit(EXIT_USAGE)
+    work_mode = args.work_mode or "in-place"  # P-U1: no working-area copy by default
+    if work_mode not in ("copy", "in-place"):
+        eprint("init: --work-mode must be copy or in-place")
+        sys.exit(EXIT_USAGE)
+    sources = []
+    for s in args.source:
+        path, label = parse_source_arg(s)
+        if not os.path.exists(path):
+            eprint("init: source does not exist: %s" % path)
+            sys.exit(EXIT_USAGE)
+        if photos_hit(path):
+            eprint("refusing: source is inside a Photos library (*.photoslibrary): %s\n"
+                   "export originals first (Photos: File > Export > Export Unmodified "
+                   "Original + Export IPTC as XMP, or osxphotos export)" % path)
+            sys.exit(EXIT_USAGE)
+        path = os.path.realpath(path)  # canonical stored config path (symlink alias)
+        kind = source_kind(path)
+        if work_mode == "in-place" and kind == "archive":
+            eprint("init: archive sources need --work-mode copy: %s" % path)
+            sys.exit(EXIT_USAGE)
+        if any(_label_key(x["label"]) == _label_key(label) for x in sources):
+            eprint("init: duplicate source label %r" % label)
+            sys.exit(EXIT_USAGE)
+        sources.append({"label": label, "path": path, "kind": kind})
+    dest = os.path.realpath(dest_raw)
+    work = os.path.realpath(os.path.abspath(args.work) if args.work
+                            else os.path.join(state_dir, "work"))
+    # section 7.2: WORK, STATE and DEST must not be inside a source or each other
+    # (except WORK under STATE, the default). SEC-R02-05 compares canonical
+    # paths (realpath + NFC + casefold) so symlink/case/NFC aliases cannot
+    # bypass containment or the source read-only invariant.
+    for name, p in (("work", work), ("dest", dest)):
+        for s in sources:
+            if _path_inside(p, s["path"]):
+                eprint("init: %s (%s) is inside source %s: refusing" % (name, p, s["path"]))
+                sys.exit(EXIT_USAGE)
+            if _path_inside(s["path"], p):
+                if not (name == "dest" and os.path.exists(p)):
+                    eprint("init: source %s is inside %s (%s): refusing"
+                           % (s["path"], name, p))
+                    sys.exit(EXIT_USAGE)
+        if photos_hit(p):
+            eprint("init: refusing %s inside a Photos library: %s" % (name, p))
+            sys.exit(EXIT_USAGE)
+    for s in sources:
+        if _path_inside(state_dir, s["path"]):
+            eprint("init: state (%s) is inside source %s: refusing"
+                   % (state_dir, s["path"]))
+            sys.exit(EXIT_USAGE)
+        if _path_inside(s["path"], state_dir):
+            eprint("init: source %s is inside state (%s): refusing"
+                   % (s["path"], state_dir))
+            sys.exit(EXIT_USAGE)
+    references = []
+    for r in (args.reference or []):
+        raw_r = os.path.abspath(r)
+        if photos_hit(raw_r):
+            eprint("refusing: reference is inside a Photos library (*.photoslibrary): %s\n"
+                   "export originals first (Photos: File > Export > Export Unmodified "
+                   "Original + Export IPTC as XMP, or osxphotos export)" % r)
+            sys.exit(EXIT_USAGE)
+        references.append(os.path.realpath(raw_r))
+    for a, b in (("state", state_dir), ("work", work), ("dest", dest)):
+        for c, d in (("state", state_dir), ("work", work), ("dest", dest)):
+            if a < c:
+                if _path_inside(b, d) or _path_inside(d, b):
+                    if not (a == "state" and c == "work"
+                            and _path_inside(work, state_dir)
+                            and _norm_path_key(work) != _norm_path_key(state_dir)):
+                        eprint("init: %s (%s) and %s (%s) overlap: refusing" % (a, b, c, d))
+                        sys.exit(EXIT_USAGE)
+    skips = args.skip or []
+    for s in skips:
+        if s not in STAGES:
+            eprint("init: unknown stage %r (stages: %s)" % (s, ", ".join(STAGES)))
+            sys.exit(EXIT_USAGE)
+        if s == "organize":
+            eprint("init: organize cannot be skipped (it creates DEST)")
+            sys.exit(EXIT_USAGE)
+    tz = args.tz or "local"
+    if tz != "local":
+        try:
+            if ml is not None:
+                ml.tzinfo(tz)
+            else:
+                from zoneinfo import ZoneInfo
+                ZoneInfo(tz)
+        except Exception as exc:
+            eprint("init: %s" % exc)
+            sys.exit(EXIT_USAGE)
+    cfg = {"sources": sources,
+           "work": work if work_mode == "copy" else None,
+           "work_mode": work_mode,
+           "dest": dest, "dest_existed": False,
+           "references": references,
+           "tz": tz, "min_age_minutes": float(args.min_age if args.min_age is not None else 10),
+           "stages_selected": [s for s in STAGES if s not in skips],
+           "skills_dirs": [os.path.abspath(d) for d in (args.skills_dir or [])]}
+    from datetime import datetime, timezone
+    state = {"schema": SCHEMA, "tool": TOOL, "version": VERSION,
+             "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+             "config": cfg, "siblings": {}, "tool_versions": tool_versions(),
+             "stages": {}, "warnings": []}
+    for s in STAGES:
+        if s in skips:
+            state["stages"][s] = {"status": "skipped",
+                                  "skip": {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                           "reason": "skipped at init"}}
+        else:
+            state["stages"][s] = {"status": "todo"}
+    # P-U1: in-place mode works directly on the given folders; there is
+    # nothing to copy, so intake is recorded skipped (the user's decision).
+    if work_mode == "in-place":
+        state["stages"]["intake"] = {"status": "skipped",
+                                     "skip": {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                              "reason": "work-mode in-place: sources are "
+                                                        "already a disposable copy"}}
+    elif "intake" not in skips:
+        state["stages"]["intake"] = {"status": "todo"}
+    # every selected stage's sibling must exist now (section 5.2)
+    for stage in cfg["stages_selected"]:
+        if stage == "intake":
+            continue
+        skill = STAGE_SKILL[stage]
+        extra = cfg["skills_dirs"]
+        skill_dir = find_skill(skill, extra)
+        if skill_dir is None:
+            eprint("missing: %s (stage %s)\n"
+                   "install: ./install.sh --agent <client> --skill %s\n"
+                   "   or (Claude Code): /plugin install %s@romualdoag-public-skills\n"
+                   "   or skip the stage: consolidate.py init ... --skip %s"
+                   % (skill, stage, skill, skill, stage))
+            sys.exit(EXIT_SIBLING)
+        _name, ver = read_frontmatter(os.path.join(skill_dir, "SKILL.md"))
+        state["siblings"][skill] = {"dir": skill_dir, "version": ver or "?"}
+    # Path validation (and sibling discovery) finished: only now create STATE,
+    # log and lock, then DEST/WORK and the state file.
     os.makedirs(state_dir, exist_ok=True)
     os.makedirs(os.path.join(state_dir, "log"), exist_ok=True)
     info = acquire_lock(state_dir)
     try:
-        if not args.source:
-            eprint("init: at least one --source PATH[=LABEL] is required")
-            sys.exit(EXIT_USAGE)
-        if not args.dest:
-            eprint("init: --dest is required")
-            sys.exit(EXIT_USAGE)
-        dest = os.path.abspath(args.dest)
-        work_mode = args.work_mode or "in-place"  # P-U1: no working-area copy by default
-        if work_mode not in ("copy", "in-place"):
-            eprint("init: --work-mode must be copy or in-place")
-            sys.exit(EXIT_USAGE)
-        sources = []
-        for s in args.source:
-            path, label = parse_source_arg(s)
-            if not os.path.exists(path):
-                eprint("init: source does not exist: %s" % path)
-                sys.exit(EXIT_USAGE)
-            if photos_hit(path):
-                eprint("refusing: source is inside a Photos library (*.photoslibrary): %s\n"
-                       "export originals first (Photos: File > Export > Export Unmodified "
-                       "Original + Export IPTC as XMP, or osxphotos export)" % path)
-                sys.exit(EXIT_USAGE)
-            kind = source_kind(path)
-            if work_mode == "in-place" and kind == "archive":
-                eprint("init: archive sources need --work-mode copy: %s" % path)
-                sys.exit(EXIT_USAGE)
-            if any(_label_key(x["label"]) == _label_key(label) for x in sources):
-                eprint("init: duplicate source label %r" % label)
-                sys.exit(EXIT_USAGE)
-            sources.append({"label": label, "path": path, "kind": kind})
-        work = os.path.abspath(args.work) if args.work else os.path.join(state_dir, "work")
-        # section 7.2: WORK, STATE and DEST must not be inside a source or each other
-        # (except WORK under STATE, the default)
-        for name, p in (("work", work), ("dest", dest)):
-            for s in sources:
-                if p == s["path"] or p.startswith(s["path"] + os.sep):
-                    eprint("init: %s (%s) is inside source %s: refusing" % (name, p, s["path"]))
-                    sys.exit(EXIT_USAGE)
-                if s["path"] == p or s["path"].startswith(p + os.sep):
-                    if not (name == "dest" and os.path.exists(p)):
-                        eprint("init: source %s is inside %s (%s): refusing"
-                               % (s["path"], name, p))
-                        sys.exit(EXIT_USAGE)
-            if photos_hit(p):
-                eprint("init: refusing %s inside a Photos library: %s" % (name, p))
-                sys.exit(EXIT_USAGE)
-        for r in (args.reference or []):
-            if photos_hit(os.path.abspath(r)):
-                eprint("refusing: reference is inside a Photos library (*.photoslibrary): %s\n"
-                       "export originals first (Photos: File > Export > Export Unmodified "
-                       "Original + Export IPTC as XMP, or osxphotos export)" % r)
-                sys.exit(EXIT_USAGE)
-        for a, b in (("state", state_dir), ("work", work), ("dest", dest)):
-            for c, d in (("state", state_dir), ("work", work), ("dest", dest)):
-                if a < c and d != a:
-                    ap, cp = {"state": state_dir, "work": work, "dest": dest}[a], \
-                        {"state": state_dir, "work": work, "dest": dest}[c]
-                    if (cp == ap or cp.startswith(ap + os.sep) or ap.startswith(cp + os.sep)):
-                        if not (a == "state" and c == "work" and work.startswith(state_dir + os.sep)):
-                            eprint("init: %s (%s) and %s (%s) overlap: refusing" % (a, ap, c, cp))
-                            sys.exit(EXIT_USAGE)
-        skips = args.skip or []
-        for s in skips:
-            if s not in STAGES:
-                eprint("init: unknown stage %r (stages: %s)" % (s, ", ".join(STAGES)))
-                sys.exit(EXIT_USAGE)
-            if s == "organize":
-                eprint("init: organize cannot be skipped (it creates DEST)")
-                sys.exit(EXIT_USAGE)
-        tz = args.tz or "local"
-        if tz != "local":
-            try:
-                if ml is not None:
-                    ml.tzinfo(tz)
-                else:
-                    from zoneinfo import ZoneInfo
-                    ZoneInfo(tz)
-            except Exception as exc:
-                eprint("init: %s" % exc)
-                sys.exit(EXIT_USAGE)
         dest_existed = os.path.isdir(dest) and bool(os.listdir(dest))
         if dest_existed:
             print("note: DEST exists and is non-empty: it becomes a dedup --reference "
@@ -2747,52 +2932,7 @@ def cmd_init(args):
             os.makedirs(dest, exist_ok=True)
         if work_mode == "copy":
             os.makedirs(work, exist_ok=True)
-        cfg = {"sources": sources,
-               "work": work if work_mode == "copy" else None,
-               "work_mode": work_mode,
-               "dest": dest, "dest_existed": dest_existed,
-               "references": [os.path.abspath(r) for r in (args.reference or [])],
-               "tz": tz, "min_age_minutes": float(args.min_age if args.min_age is not None else 10),
-               "stages_selected": [s for s in STAGES if s not in skips],
-               "skills_dirs": [os.path.abspath(d) for d in (args.skills_dir or [])]}
-        from datetime import datetime, timezone
-        state = {"schema": SCHEMA, "tool": TOOL, "version": VERSION,
-                 "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                 "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-                 "config": cfg, "siblings": {}, "tool_versions": tool_versions(),
-                 "stages": {}, "warnings": []}
-        for s in STAGES:
-            if s in skips:
-                state["stages"][s] = {"status": "skipped",
-                                      "skip": {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                               "reason": "skipped at init"}}
-            else:
-                state["stages"][s] = {"status": "todo"}
-        # P-U1: in-place mode works directly on the given folders; there is
-        # nothing to copy, so intake is recorded skipped (the user's decision).
-        if work_mode == "in-place":
-            state["stages"]["intake"] = {"status": "skipped",
-                                         "skip": {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                                  "reason": "work-mode in-place: sources are "
-                                                            "already a disposable copy"}}
-        elif "intake" not in skips:
-            state["stages"]["intake"] = {"status": "todo"}
-        # every selected stage's sibling must exist now (section 5.2)
-        for stage in cfg["stages_selected"]:
-            if stage == "intake":
-                continue
-            skill = STAGE_SKILL[stage]
-            extra = cfg["skills_dirs"]
-            skill_dir = find_skill(skill, extra)
-            if skill_dir is None:
-                eprint("missing: %s (stage %s)\n"
-                       "install: ./install.sh --agent <client> --skill %s\n"
-                       "   or (Claude Code): /plugin install %s@romualdoag-public-skills\n"
-                       "   or skip the stage: consolidate.py init ... --skip %s"
-                       % (skill, stage, skill, skill, stage))
-                sys.exit(EXIT_SIBLING)
-            _name, ver = read_frontmatter(os.path.join(skill_dir, "SKILL.md"))
-            state["siblings"][skill] = {"dir": skill_dir, "version": ver or "?"}
+        cfg["dest_existed"] = dest_existed
         state["_state_dir"] = state_dir
         save_state(state_dir, state)
         print("initialized %s (work_mode=%s, dest_existed=%s)"
@@ -3175,6 +3315,37 @@ def cmd_next(args):
     print(next_step(state))
 
 
+def shareable_report(state):
+    """SEC-R02-06: shareable final report is an allowlist of status + counts.
+
+    Free-form fields (skip_reason from `skip --reason`, social plan path/reason)
+    and any path/name never appear here; the non-shareable report keeps them.
+    """
+    out = {"tool": TOOL, "version": VERSION, "stages": {}}
+    for stage in STAGES:
+        rec = state["stages"].get(stage, {})
+        info = {"status": rec.get("status", "todo")}
+        scan = rec.get("scan", {})
+        if isinstance(scan.get("counts"), dict):
+            info["scan_counts"] = dict(scan["counts"])
+        social = scan.get("social")
+        if isinstance(social, dict):
+            sinfo = {}
+            if isinstance(social.get("status"), str):
+                sinfo["status"] = social["status"]
+            for key in ("confirmed", "likely"):
+                if isinstance(social.get(key), int) and not isinstance(social.get(key), bool):
+                    sinfo[key] = social[key]
+            if sinfo:
+                info["social"] = sinfo
+        if isinstance(rec.get("apply", {}).get("counts"), dict):
+            info["apply_counts"] = dict(rec["apply"]["counts"])
+        if rec.get("skip"):
+            info["skipped"] = True
+        out["stages"][stage] = info
+    return out
+
+
 def stage_counts_for_report(state, stage):
     """Counts for the final report (never filenames)."""
     rec = state["stages"].get(stage, {})
@@ -3195,12 +3366,12 @@ def cmd_report(args):
     state_dir = os.path.abspath(args.state)
     state = load_state(state_dir)
     state["_state_dir"] = state_dir
+    if args.shareable:
+        print(json.dumps(shareable_report(state), indent=2, sort_keys=True))
+        return
     cfg = state["config"]
     rep = {"tool": TOOL, "version": VERSION,
            "stages": {s: stage_counts_for_report(state, s) for s in STAGES}}
-    if args.shareable:
-        print(json.dumps(rep, indent=2, sort_keys=True))
-        return
     rep["journals"] = {}
     for stage, sub in (("dedup", "02-dedup"), ("organize", "03-organize"),
                        ("sensitive", "04-sensitive"), ("convert", "05-convert")):
