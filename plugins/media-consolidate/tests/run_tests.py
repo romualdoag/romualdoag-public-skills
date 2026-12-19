@@ -628,7 +628,8 @@ def test_scan_resume_intake(base):
         ref = fh.read()
     ref_items = json.loads(ref.decode("utf-8"))["items"]
     req(len(ref_items) > 0, "t5c reference plan non-empty")
-    first = os.path.abspath(zips[0])
+    # init stores canonical realpath (symlink aliases resolved), e.g. /private/var on macOS
+    first = os.path.realpath(os.path.abspath(zips[0]))
     n_first = sum(1 for i in ref_items if i["src"].startswith(first + " :: "))
     req(n_first > 0, "t5c first source has items to crash inside the second one")
     os.remove(ref_path)
