@@ -313,18 +313,19 @@ def sec_core_02_tests(w):
         have_link = False  # no symlink privilege (Windows without dev mode)
     if have_link:
         p = apply_copy(out)
-        r["SEC-CORE-02 planted temp symlink is refused before any write"] = (
-            p.returncode != 0 and "temporary target exists" in (p.stdout + p.stderr)
-            and not os.path.lexists(f"{out}/journal.jsonl"))
+        r["SEC-CORE-02 legacy temp symlink is ignored (apply succeeds, unique temp)"] = (
+            p.returncode == 0 and "applied: 1 group(s), 1 file(s)" in p.stdout)
         r["SEC-CORE-02 planted temp symlink leaves victim outside dest untouched"] = (
             open(victim, "rb").read() == b"SECRET-VICTIM")
         r["SEC-CORE-02 planted temp symlink never becomes dst"] = (
-            not os.path.lexists(dst))
+            os.path.isfile(dst) and not os.path.islink(dst)
+            and open(dst, "rb").read() == open(src, "rb").read())
         r["SEC-CORE-02 planted temp symlink itself is left untouched"] = (
             os.path.islink(tmp) and os.path.samefile(tmp, victim))
     else:
         print("SKIP SEC-CORE-02 planted symlink (%s)" % "cannot create symlinks here")
-        for name in ("refused before any write", "leaves victim outside dest untouched",
+        for name in ("legacy temp symlink is ignored (apply succeeds, unique temp)",
+                     "leaves victim outside dest untouched",
                      "never becomes dst", "itself is left untouched"):
             r["SEC-CORE-02 planted temp symlink %s (symlink unavailable: skipped)" % name] = True
 
@@ -335,12 +336,11 @@ def sec_core_02_tests(w):
     with open(tmp_b, "wb") as fh:
         fh.write(b"USER-FILE-AT-TMP")
     p = apply_copy(out_b)
-    r["SEC-CORE-02 pre-existing user file at temp name is refused"] = (
-        p.returncode != 0 and "temporary target exists" in (p.stdout + p.stderr)
-        and not os.path.lexists(f"{out_b}/journal.jsonl"))
-    r["SEC-CORE-02 pre-existing user file at temp name is untouched"] = (
+    r["SEC-CORE-02 pre-existing legacy temp file is ignored (apply succeeds)"] = (
+        p.returncode == 0 and "applied: 1 group(s), 1 file(s)" in p.stdout)
+    r["SEC-CORE-02 pre-existing legacy temp file is untouched"] = (
         os.path.lexists(tmp_b) and open(tmp_b, "rb").read() == b"USER-FILE-AT-TMP"
-        and not os.path.lexists(dst_b))
+        and os.path.isfile(dst_b) and not os.path.islink(dst_b))
 
     # C) direct do_op guard (defense in depth if preflight is bypassed)
     spec = importlib.util.spec_from_file_location("s2_apply", f"{SCRIPTS}/apply.py")
@@ -360,12 +360,12 @@ def sec_core_02_tests(w):
             message = ""
         except RuntimeError as e:
             message = str(e)
-        r["SEC-CORE-02 do_op refuses a planted symlink at temp name"] = (
-            "temporary target exists" in message
-            and open(victim2, "rb").read() == b"SECRET-VICTIM-2"
-            and not os.path.lexists(d2) and os.path.islink(tmp2))
+        r["SEC-CORE-02 do_op ignores a planted legacy symlink and copies via unique temp"] = (
+            message == "" and open(victim2, "rb").read() == b"SECRET-VICTIM-2"
+            and os.path.isfile(d2) and not os.path.islink(d2)
+            and os.path.islink(tmp2))
     else:
-        r["SEC-CORE-02 do_op refuses a planted symlink at temp name (symlink unavailable: skipped)"] = True
+        r["SEC-CORE-02 do_op ignores a planted legacy symlink (symlink unavailable: skipped)"] = True
 
     # D) positive control: normal copy still works, no temp left, mtime preserved
     out_d, _dest_d, src_d, dst_d = fresh("ok")

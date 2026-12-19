@@ -533,15 +533,9 @@ def main():
                 if explained:
                     continue  # explained by an interrupted run; the WAL triage decides
                 problems.append(f"target already exists: {op['dst']}")
-            # SEC-CORE-02: a pre-existing temp name (symlink or user file) is
-            # never followed/overwritten; refuse cleanly before the WAL writes
-            # any intention. Temp names of an interrupted run are left to the
-            # WAL triage below (explained).
-            if not explained:
-                for tmp in (op["dst"] + ".media-organize-tmp",
-                            op["dst"] + ".media-organize-case"):
-                    if os.path.lexists(tmp):
-                        problems.append(f"temporary target exists: {tmp}")
+            # SEC-CORE-08 (#394): the copy temp is now a unique hidden name
+            # (recorded in the journal); legacy fixed-suffix names are ordinary
+            # user files and are never touched or treated as ours here.
     if problems:
         print("REFUSED - re-run scan.py:\n  " + "\n  ".join(problems[:30]))
         if len(problems) > 30:
