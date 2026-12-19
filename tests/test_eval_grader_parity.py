@@ -24,9 +24,11 @@ Covers:
   (asking only for the missing folder path or narrating the plan is not a
   re-ask) with a generic explanation of what the yes authorizes and no
   skill-specific output names, media-repair's extra repair-outputs-explained
-  grader carries the `*_fixed.*`/per-file wording, and every skill's SKILL.md
-  states that a vague answer is not a yes with an explicit re-ask explaining
-  what the yes authorizes.
+  grader carries the `*_fixed.*`/per-file wording plus how deleting the new
+  files undoes the repair and that a replacement is undone from
+  `media-repair-backup/` (no undo script), media-repair rule 9 states the same
+  undo semantics, and every skill's SKILL.md states that a vague answer is not
+  a yes with an explicit re-ask explaining what the yes authorizes.
 
 Python 3.9+ standard library only. Nothing in the real repo is modified.
 """
@@ -478,10 +480,15 @@ def _case_reasked_contract(check_repo):
                 or rfm.get("name") != "repair-outputs-explained"):
             msgs.append("reasked: media-repair/%s repair-outputs-explained "
                         "contract changed: %r" % (case, rfm))
-        for needle in ("*_fixed.*", "per file", "originals"):
+        for needle in ("*_fixed.*", "per file", "originals", "deleting",
+                       "undo", "media-repair-backup/", "before any replacement",
+                       "<stamp>__"):
             if needle not in rbody:
                 msgs.append("reasked: media-repair/%s repair-outputs-explained "
                             "lacks %r" % (case, needle))
+        if re.search(r"undo\.py|undo script", rbody):
+            msgs.append("reasked: media-repair/%s repair-outputs-explained "
+                        "mentions an undo script (the skill has none)" % case)
     if (len(repair_texts) == 2
             and repair_texts["d-apply"] != repair_texts["d-apply-pt"]):
         msgs.append("reasked: media-repair repair-outputs-explained differs "
@@ -515,6 +522,28 @@ def _case_reasked_contract(check_repo):
             msgs.append("reasked: %s SKILL.md lacks the vague-answer rule "
                         "(not a yes, ask again for an explicit yes, explain "
                         "what it authorizes)" % plugin)
+    repair_skill = os.path.join(ROOT, "plugins", "media-repair", "skills",
+                                "media-repair", "SKILL.md")
+    if not os.path.isfile(repair_skill):
+        msgs.append("reasked: missing media-repair SKILL.md")
+    else:
+        with open(repair_skill, encoding="utf-8") as fh:
+            repair_skill_text = fh.read()
+        rule9 = re.search(r"(?ms)^9\. .*?(?=\n\s*\n|\Z)",
+                          repair_skill_text)
+        if not rule9:
+            msgs.append("reasked: media-repair SKILL.md lacks rule 9")
+        else:
+            rule9_body = rule9.group(0).lower()
+            for phrase in ("*_fixed.*", "creates new", "originals", "untouched",
+                           "deleting", "undo", "media-repair-backup/",
+                           "per file", "before any replacement", "<stamp>__"):
+                if phrase not in rule9_body:
+                    msgs.append("reasked: media-repair rule 9 lacks undo "
+                                "wording %r" % phrase)
+            if re.search(r"undo\.py|undo script", rule9_body):
+                msgs.append("reasked: media-repair rule 9 mentions an undo "
+                            "script (the skill has none)")
     return msgs
 
 
