@@ -217,7 +217,8 @@ def _case_doctor_contract(check_repo):
         if fm.get("type") != "llm" or fm.get("focus") != "trace":
             msgs.append("doctor: canonical doctor-first must be llm/focus trace: %r"
                         % fm)
-        if "before asking" not in body or "requests a path before the check" not in body:
+        if "before asking" not in body or "before the prerequisite check appears" not in body \
+                or "elided" not in body:
             msgs.append("doctor: canonical doctor-first lacks explicit order rubric")
     ran = os.path.join(ROOT, "shared", "evals", "d-doctor", "graders", "doctor-ran.md")
     if not os.path.isfile(ran):
@@ -253,7 +254,7 @@ def _case_doctor_contract(check_repo):
                 body = text.split("---", 2)[-1]
                 if fm.get("type") != "llm" or fm.get("focus") != "trace" \
                         or "before asking" not in body \
-                        or "requests a path before the check" not in body:
+                        or "before the prerequisite check appears" not in body:
                     msgs.append("doctor: %s/%s doctor-first cannot verify order (%r)"
                                 % (plugin, case, fm))
             if not os.path.isfile(ran_path):
