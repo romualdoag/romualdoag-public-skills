@@ -2688,6 +2688,7 @@ def run(work):
         print("skip real-model test (onnxruntime or verified weights absent)")
 
     apply_tests(work)
+    sec_r02_tests(work)
     date_tests(work)
     exclusion_tests(work)
     grouping_tests(work)
@@ -3916,6 +3917,258 @@ def apply_tests(work):
     r = run_apply([plan, "--disposition", "rename", "--tiers", "safe"])
     check("--tiers refuses `safe`", r.returncode != 0)
 
+
+def sec_r02_tests(work):
+    """SEC-R02-01/02/03 (#434/#435/#436) behavioral fail-before tests.
+
+    - #434 apply reference/dest guards resolve symlinks + NFC + casefold.
+    - #435 scan refuses --out/--cache/--state-file inside *.photoslibrary before
+      touching anything, and never follows a file symlink into a bundle.
+    - #436 fetch_models.download uses an exclusive hidden temp and refuses a
+      pre-planted predictable .part symlink/file; streaming is size-capped.
+    """
+    # ---- SEC-R02-01: apply reference/destination aliases -------------------------------
+    w = os.path.join(work, "r02_434")
+    lib, ref, out = os.path.join(w, "lib"), os.path.join(w, "ref"), os.path.join(w, "out")
+    os.makedirs(out)
+    put(lib, "src/b.jpg", b"adult-b" * 20)
+    put(ref, "keep/r.jpg", b"adult-r" * 20)
+    pl = os.path.join(out, "plan.json")
+    mkplan(pl, lib, [("sensitive", [("src/b.jpg", "image")], [], {})])
+    before_lib, before_ref = snap(lib), snap(ref)
+    have_link = True
+    destlink = os.path.join(w, "destlink")
+    try:
+        os.symlink(ref, destlink)
+    except OSError:
+        have_link = False  # no symlink privilege (Windows without dev mode): skip link cases
+    if have_link:
+        r = run_apply([pl, "--disposition", "move", "--dest", destlink,
+                       "--reference", ref, "--apply"])
+        check("SEC-R02-01 --dest symlink to --reference refused, nothing moved",
+              r.returncode != 0 and "reference folder" in (r.stdout + r.stderr)
+              and snap(lib) == before_lib and snap(ref) == before_ref
+              and not os.path.exists(os.path.join(ref, "_sensivel"))
+              and not os.path.exists(os.path.join(out, "journal.jsonl")),
+              (r.stdout + r.stderr)[-500:])
+    else:
+        print("skip SEC-R02-01 symlink --dest case (cannot create symlinks here)")
+        check("SEC-R02-01 --dest symlink to --reference refused (symlink unavailable: skipped)", True)
+
+    rlib = os.path.join(w, "reflib")
+    put(rlib, "ref/keep/r.jpg", b"adult-r" * 20)
+    rpl = os.path.join(out, "plan_refsym.json")
+    mkplan(rpl, rlib, [("sensitive", [("ref/keep/r.jpg", "image")], [], {})])
+    before_rlib = snap(rlib)
+    if have_link:
+        reflink = os.path.join(w, "reflink")
+        os.symlink(os.path.join(rlib, "ref"), reflink)
+        r = run_apply([rpl, "--disposition", "rename", "--reference", reflink, "--apply"])
+        check("SEC-R02-01 --reference via symlink still protects its files",
+              r.returncode != 0 and "reference folder" in (r.stdout + r.stderr)
+              and snap(rlib) == before_rlib
+              and not any(".nsfw" in k for k in snap(rlib)),
+              (r.stdout + r.stderr)[-500:])
+    else:
+        print("skip SEC-R02-01 symlink --reference case (cannot create symlinks here)")
+        check("SEC-R02-01 --reference via symlink still protects its files (symlink unavailable: skipped)", True)
+
+    # Case-variant reference: fail-closed on case-insensitive volumes (P11).
+    case_ref = os.path.join(rlib, "REF")  # real folder is rlib/ref; same folder on macOS/Windows
+    r = run_apply([rpl, "--disposition", "rename", "--reference", case_ref, "--apply"])
+    check("SEC-R02-01 --reference case variant still protects its files",
+          r.returncode != 0 and "reference folder" in (r.stdout + r.stderr)
+          and snap(rlib) == before_rlib and not any(".nsfw" in k for k in snap(rlib)),
+          (r.stdout + r.stderr)[-500:])
+
+    # Normal move still works with the canonicalized checks.
+    oklib, okdest = os.path.join(w, "oklib"), os.path.join(w, "dest-ok")
+    put(oklib, "src/b.jpg", b"normal-b" * 20)
+    okpl = os.path.join(out, "plan_ok.json")
+    mkplan(okpl, oklib, [("sensitive", [("src/b.jpg", "image")], [], {})])
+    r = run_apply([okpl, "--disposition", "move", "--dest", okdest, "--reference", ref, "--apply"])
+    moved = os.path.join(okdest, "_sensivel", "sem-data", "b.jpg")
+    check("SEC-R02-01 normal move still works",
+          r.returncode == 0 and os.path.isfile(moved) and not os.path.islink(moved)
+          and sha_of(moved) == hashlib.sha256(b"normal-b" * 20).hexdigest()
+          and not os.path.exists(os.path.join(oklib, "src", "b.jpg")),
+          (r.stdout + r.stderr)[-500:])
+
+    # ---- SEC-R02-02: scan photoslibrary guards + link policy ---------------------------
+    w = os.path.join(work, "r02_435")
+    slib, bundle = os.path.join(w, "lib"), os.path.join(w, "X.photoslibrary")
+    img(os.path.join(slib, "a.jpg"))
+    img(os.path.join(bundle, "originals", "secret.jpg"))
+    mock = write_json(os.path.join(w, "mock.json"), {"files": {
+        "a.jpg": {"det_core": 0.02, "second": 0.05},
+        "secret.jpg": {"det_core": 0.9, "second": 0.9},
+        "alias.jpg": {"det_core": 0.9, "second": 0.9}}})
+    before_bundle = tree(bundle)
+
+    out_b = os.path.join(bundle, "out")
+    r = scan([slib], out_b, mock, ["--min-age", "0", "--cache", ""])
+    check("SEC-R02-02 scan --out inside *.photoslibrary refused before writing",
+          r.returncode != 0 and "Photos library" in (r.stdout + r.stderr)
+          and not os.path.exists(out_b) and tree(bundle) == before_bundle,
+          (r.stdout + r.stderr)[-400:])
+
+    cache_b = os.path.join(bundle, "shared.sqlite3")
+    out_c = os.path.join(w, "out_cache")
+    r = scan([slib], out_c, mock, ["--min-age", "0", "--cache", cache_b])
+    check("SEC-R02-02 scan --cache inside *.photoslibrary refused before creating sqlite",
+          r.returncode != 0 and "Photos library" in (r.stdout + r.stderr)
+          and not os.path.exists(cache_b) and not os.path.exists(cache_b + "-wal")
+          and not os.path.exists(cache_b + "-shm")
+          and not os.path.exists(out_c) and tree(bundle) == before_bundle,
+          (r.stdout + r.stderr)[-400:])
+
+    state_b = os.path.join(bundle, "state.json")
+    out_s = os.path.join(w, "out_state")
+    r = scan([slib], out_s, mock, ["--min-age", "0", "--cache", "",
+                                   "--state-file", state_b])
+    check("SEC-R02-02 scan --state-file inside *.photoslibrary refused before writing pointer",
+          r.returncode != 0 and "Photos library" in (r.stdout + r.stderr)
+          and not os.path.exists(state_b) and not os.path.exists(out_s)
+          and tree(bundle) == before_bundle,
+          (r.stdout + r.stderr)[-400:])
+
+    if have_link:
+        alias = os.path.join(slib, "alias.jpg")
+        os.symlink(os.path.join(bundle, "originals", "secret.jpg"), alias)
+        before_slib = tree(slib)
+        out_l = os.path.join(w, "out_link")
+        r = scan([slib], out_l, mock, ["--min-age", "0", "--cache", ""])
+        plan_l = plan_of(out_l) if os.path.isfile(os.path.join(out_l, "plan.json")) else {"units": [], "skipped": []}
+        names = [os.path.basename(f["path"]) for u in plan_l["units"] for f in u["files"]]
+        sk = {os.path.basename(s["path"]): s["reason"] for s in plan_l.get("skipped", [])}
+        check("SEC-R02-02 file symlink into bundle never scanned/hashed",
+              r.returncode == 0 and "alias.jpg" not in names and "secret.jpg" not in names
+              and "a.jpg" in names,
+              "rc=%s names=%s err=%s" % (r.returncode, names, r.stderr[-300:]))
+        check("SEC-R02-02 symlink file recorded as skipped (not followed)",
+              "alias.jpg" in sk and "symlink" in sk["alias.jpg"].lower(), str(sk))
+        check("SEC-R02-02 symlink scan leaves library and bundle untouched",
+              tree(slib) == before_slib and tree(bundle) == before_bundle)
+    else:
+        print("skip SEC-R02-02 symlink file case (cannot create symlinks here)")
+        check("SEC-R02-02 file symlink into bundle never scanned/hashed (symlink unavailable: skipped)", True)
+        check("SEC-R02-02 symlink file recorded as skipped (symlink unavailable: skipped)", True)
+        check("SEC-R02-02 symlink scan leaves library and bundle untouched (symlink unavailable: skipped)", True)
+
+    # apply journal inside a bundle must also be refused before writing/renaming.
+    wa = os.path.join(work, "r02_435_apply")
+    alib, aout = os.path.join(wa, "lib"), os.path.join(wa, "out")
+    os.makedirs(aout)
+    put(alib, "b.jpg", b"apply-b")
+    apl = os.path.join(aout, "plan.json")
+    mkplan(apl, alib, [("sensitive", [("b.jpg", "image")], [], {})])
+    aboundle = os.path.join(wa, "Y.photoslibrary")
+    os.makedirs(aboundle)
+    jb = os.path.join(aboundle, "journal.jsonl")
+    before_alib = snap(alib)
+    r = run_apply([apl, "--disposition", "rename", "--apply", "--journal", jb])
+    check("SEC-R02-02 apply --journal inside *.photoslibrary refused before writing",
+          r.returncode != 0 and "Photos library" in (r.stdout + r.stderr)
+          and not os.path.exists(jb) and snap(alib) == before_alib,
+          (r.stdout + r.stderr)[-400:])
+
+    # ---- SEC-R02-03: fetch_models exclusive hidden temp + size cap ---------------------
+    w = os.path.join(work, "r02_436")
+    os.makedirs(w)
+    srcmodel = os.path.join(w, "model.bin")
+    data = b"model-bytes" * 200
+    with open(srcmodel, "wb") as fh:
+        fh.write(data)
+    msha, msize = hashlib.sha256(data).hexdigest(), len(data)
+    from pathlib import Path
+    uri = Path(srcmodel).as_uri()
+    victim = os.path.join(w, "victim.txt")
+    with open(victim, "wb") as fh:
+        fh.write(b"SECRET-VICTIM")
+    d1 = os.path.join(w, "models", "fake")
+    os.makedirs(d1)
+    dest = os.path.join(d1, "fake.onnx")
+    part = dest + ".part"
+    if have_link:
+        os.symlink(victim, part)
+        raised = False
+        try:
+            fm.download(uri, dest, msha, msize)
+        except ValueError:
+            raised = True
+        check("SEC-R02-03 planted .part symlink is refused fail-closed",
+              raised, "no exception raised")
+        check("SEC-R02-03 planted .part symlink leaves victim intact",
+              open(victim, "rb").read() == b"SECRET-VICTIM")
+        check("SEC-R02-03 planted .part symlink never becomes dest",
+              not os.path.lexists(dest))
+        check("SEC-R02-03 planted .part symlink itself is left untouched",
+              os.path.islink(part) and os.path.samefile(part, victim))
+        if os.path.lexists(part):
+            os.unlink(part)
+        if os.path.islink(dest):
+            os.unlink(dest)
+    else:
+        print("skip SEC-R02-03 planted symlink case (cannot create symlinks here)")
+        for label in ("is refused fail-closed", "leaves victim intact",
+                      "never becomes dest", "itself is left untouched"):
+            check("SEC-R02-03 planted .part symlink %s (symlink unavailable: skipped)" % label, True)
+
+    ok = True
+    try:
+        fm.download(uri, dest, msha, msize)
+    except Exception as exc:  # noqa: BLE001 - report, do not crash the suite
+        ok = False
+        print("SEC-R02-03 normal download error: %r" % (exc,))
+    check("SEC-R02-03 normal download creates a regular dest with pinned SHA and no temp left",
+          ok and os.path.isfile(dest) and not os.path.islink(dest)
+          and fm.sha256_file(dest) == msha and os.listdir(d1) == ["fake.onnx"],
+          "entries=%s" % os.listdir(d1))
+
+    d2 = os.path.join(w, "models", "over")
+    os.makedirs(d2)
+    dest2 = os.path.join(d2, "over.onnx")
+    seen = []
+    raised = False
+    try:
+        fm.download(uri, dest2, msha, msize - 1, progress=lambda done, tot: seen.append(done))
+    except ValueError as exc:
+        raised = "exceeds" in str(exc)
+    check("SEC-R02-03 oversize stream is aborted at the pinned size cap",
+          raised and not seen and not os.path.lexists(dest2) and os.listdir(d2) == [],
+          "raised=%s seen=%s entries=%s" % (raised, seen, os.listdir(d2)))
+
+    if have_link:
+        cli_models = os.path.join(w, "cli_models")
+        cdest = os.path.join(cli_models, "fake", "fake.onnx")
+        os.makedirs(os.path.dirname(cdest))
+        cpart = cdest + ".part"
+        os.symlink(victim, cpart)
+        man = write_json(os.path.join(w, "manifest.json"), {"models": [{
+            "name": "fake", "role": "detector", "default": True, "status": "ready",
+            "filename": "fake.onnx", "urls": [uri], "sha256": msha, "size": msize,
+            "licence": "TEST", "disclosure": "test"}]})
+        r = sh([sys.executable, "-I", os.path.join(SCRIPTS, "fetch_models.py"),
+                "--manifest", man, "--models-dir", cli_models, "--yes"])
+        check("SEC-R02-03 fetch CLI refuses planted .part symlink, victim intact",
+              r.returncode == 1 and "temporary download path" in (r.stdout + r.stderr)
+              and open(victim, "rb").read() == b"SECRET-VICTIM"
+              and not os.path.lexists(cdest),
+              "rc=%s out=%s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+        if os.path.lexists(cpart):
+            os.unlink(cpart)
+        if os.path.islink(cdest):
+            os.unlink(cdest)
+        r = sh([sys.executable, "-I", os.path.join(SCRIPTS, "fetch_models.py"),
+                "--manifest", man, "--models-dir", cli_models, "--yes"])
+        check("SEC-R02-03 fetch CLI normal download still works (regular dest, pinned SHA)",
+              r.returncode == 0 and os.path.isfile(cdest) and not os.path.islink(cdest)
+              and fm.sha256_file(cdest) == msha,
+              "rc=%s out=%s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+    else:
+        print("skip SEC-R02-03 CLI planted symlink case (cannot create symlinks here)")
+        check("SEC-R02-03 fetch CLI refuses planted .part symlink, victim intact (symlink unavailable: skipped)", True)
+        check("SEC-R02-03 fetch CLI normal download still works (symlink unavailable: skipped)", True)
 
 
 XMP = ('<x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
