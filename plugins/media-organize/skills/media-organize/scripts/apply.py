@@ -312,6 +312,48 @@ def same_device(a, b_dir):
         return False
 
 
+def _copy_exclusive_verified(src, tmp, digest):
+    """Copy src bytes/metadata into tmp, created exclusively (never an existing path).
+
+    SEC-CORE-02: tmp is a predictable name in the destination folder, so a
+    pre-planted symlink or user file there must never be opened for writing.
+    Refuse lexists(tmp), create with O_CREAT|O_EXCL and write only through
+    that descriptor (no path-based copy2/open("wb") that could follow a
+    symlink); stream SHA-256 while copying and compare with the plan digest.
+    """
+    if os.path.lexists(tmp):
+        raise RuntimeError(f"temporary target exists: {tmp}")
+    try:
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except FileExistsError:
+        raise RuntimeError(f"temporary target exists: {tmp}") from None
+    try:
+        out_f = os.fdopen(fd, "wb")
+    except BaseException:
+        os.close(fd)
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    try:
+        h = hashlib.sha256()
+        with out_f:
+            with open(src, "rb") as in_f:
+                for chunk in iter(lambda: in_f.read(1 << 20), b""):
+                    h.update(chunk)
+                    out_f.write(chunk)
+        if h.hexdigest() != digest:
+            raise RuntimeError(f"copy verification failed: {src}")
+        shutil.copystat(src, tmp)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
 def do_op(op, mode):
     src, dst = op["src"], op["dst"]
     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -323,6 +365,8 @@ def do_op(op, mode):
             raise RuntimeError(f"copy onto the same file (case-insensitive disk): {dst}")
         digest = sha256(src)
         tmp = dst + ".media-organize-case"
+        if os.path.lexists(tmp):
+            raise RuntimeError(f"temporary target exists: {tmp}")
         os.rename(src, tmp)  # APFS/NTFS: a case-only rename must go through another name
         os.rename(tmp, dst)
         return digest
@@ -331,11 +375,15 @@ def do_op(op, mode):
         os.rename(src, dst)  # atomic, metadata preserved
     else:
         tmp = dst + ".media-organize-tmp"
-        shutil.copy2(src, tmp)
-        if sha256(tmp) != digest:
-            os.remove(tmp)
-            raise RuntimeError(f"copy verification failed: {src}")
-        os.rename(tmp, dst)
+        _copy_exclusive_verified(src, tmp, digest)
+        try:
+            os.rename(tmp, dst)
+        except BaseException:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+            raise
         if mode == "move":
             os.remove(src)
     return digest
@@ -439,6 +487,15 @@ def main():
                 if explained:
                     continue  # explained by an interrupted run; the WAL triage decides
                 problems.append(f"target already exists: {op['dst']}")
+            # SEC-CORE-02: a pre-existing temp name (symlink or user file) is
+            # never followed/overwritten; refuse cleanly before the WAL writes
+            # any intention. Temp names of an interrupted run are left to the
+            # WAL triage below (explained).
+            if not explained:
+                for tmp in (op["dst"] + ".media-organize-tmp",
+                            op["dst"] + ".media-organize-case"):
+                    if os.path.lexists(tmp):
+                        problems.append(f"temporary target exists: {tmp}")
     if problems:
         print("REFUSED - re-run scan.py:\n  " + "\n  ".join(problems[:30]))
         if len(problems) > 30:
