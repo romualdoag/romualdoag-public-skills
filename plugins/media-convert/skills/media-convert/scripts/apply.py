@@ -1544,6 +1544,11 @@ def main(argv=None):
     if a.apply and a.dry_run:
         print("use either --apply or --dry-run", file=sys.stderr)
         return 2
+    # SEC-CORE-04 (#393): refuse a plan dir/--backup-dir inside a Photos library
+    # before even reading plan.json (the per-item checks still guard each path).
+    ml.refuse_if_photos_library(a.plan, what="plan dir")
+    if getattr(a, "backup_dir", None):
+        ml.refuse_if_photos_library(a.backup_dir, what="--backup-dir")
     plan_path = os.path.join(a.plan, "plan.json") if os.path.isdir(a.plan) else a.plan
     plan_dir = os.path.dirname(os.path.abspath(plan_path))
     with open(plan_path, encoding="utf-8") as fh:

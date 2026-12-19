@@ -546,15 +546,15 @@ def is_placeholder(st):
 
 def walk(roots, backup_name, include_excluded=False):
     """Yield (root_idx, root_abs, kind, abs_path); kind is 'file' or 'photoslibrary'.
-    Never follows symlinks; never descends into *.photoslibrary (reported once).
+    Never follows symlinks (a symlinked root is refused, not descended into); never
+    descends into *.photoslibrary (reported once); a root inside a bundle is refused.
     The configured backup folder and DEFAULT_EXCLUDED_DIRS (case-insensitive) are
     skipped unless include_excluded is True."""
     for i, root in enumerate(roots):
         root = os.path.abspath(root)
-        comps = root.split(os.sep)
-        if any(c.lower().endswith(".photoslibrary") for c in comps):
-            yield i, root, "photoslibrary", root
-            continue
+        ml.refuse_if_photos_library(root, what="scan root")
+        if os.path.islink(root):
+            sys.exit("REFUSED: scan root is a symlink (not followed: pass the target folder instead): %s" % root)
         for d, dirs, files in os.walk(root):
             keep = []
             for x in sorted(dirs, key=nfc):
@@ -733,7 +733,30 @@ def motion_marker_for(p):
     return False
 
 
+def _guard_photos_library(a):
+    """SEC-CORE-04 (#393): refuse every *.photoslibrary path this scan could read or
+    write (roots, --out/plan dir, --cache, backup/state/exclude-list, references)
+    BEFORE any stats/read/write. A symlinked root is never followed."""
+    roots = [os.path.abspath(r) for r in a.roots]
+    ml.refuse_if_photos_library(*roots, os.path.abspath(a.out), what="scan root/--out")
+    if getattr(a, "cache", None):
+        ml.refuse_if_photos_library(a.cache, what="--cache")
+    if getattr(a, "backup_dir", None):
+        ml.refuse_if_photos_library(a.backup_dir, what="--backup-dir")
+    if getattr(a, "state_file", None):
+        ml.refuse_if_photos_library(a.state_file, what="--state-file")
+    if getattr(a, "exclude_list", None):
+        ml.refuse_if_photos_library(a.exclude_list, what="--exclude-list")
+    for r in getattr(a, "reference", []) or []:
+        ml.refuse_if_photos_library(r, what="--reference")
+    for r in roots:
+        if os.path.islink(r):
+            sys.exit("REFUSED: scan root is a symlink (not followed: pass the target folder instead): %s" % r)
+    return roots
+
+
 def scan(a):
+    roots = _guard_photos_library(a)
     st = build_settings(a)
     ffmpeg = a.ffmpeg or os.environ.get("MEDIA_CONVERT_FFMPEG") or "ffmpeg"
     ffprobe = a.ffprobe or os.environ.get("MEDIA_CONVERT_FFPROBE") or "ffprobe"
@@ -741,7 +764,6 @@ def scan(a):
         if not shutil.which(tool):
             sys.exit("required tool not found: %s (run scripts/check_prereqs.sh)" % tool)
     versions = tool_versions(ffmpeg, ffprobe)
-    roots = [os.path.abspath(r) for r in a.roots]
     refs = [os.path.abspath(r) for r in a.reference]
     for r in roots:
         if not os.path.isdir(r):
@@ -1365,6 +1387,7 @@ def render_report_html(plan, quality_map=None, terminal=None):
 
 
 def write_reports(plan, out, quality_map=None):
+    ml.refuse_if_photos_library(out, what="--out/plan dir")
     os.makedirs(out, exist_ok=True)
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as fh:
         json.dump(plan, fh, sort_keys=True, indent=1, ensure_ascii=False)

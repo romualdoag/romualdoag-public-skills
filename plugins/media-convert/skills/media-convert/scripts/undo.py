@@ -457,6 +457,8 @@ def main(argv=None):
     if a.jobs < 1:
         ap.error("--jobs must be >= 1")
     plan_dir = a.plan_dir
+    # SEC-CORE-04 (#393): never read/write a journal inside a Photos library.
+    ml.refuse_if_photos_library(plan_dir, what="plan dir")
     if os.path.isfile(plan_dir):
         plan_dir = os.path.dirname(os.path.abspath(plan_dir))
     recs = io_.read_journal(plan_dir)
