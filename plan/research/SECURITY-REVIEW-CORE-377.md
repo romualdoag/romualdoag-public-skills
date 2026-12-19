@@ -1,5 +1,11 @@
 # SECURITY-REVIEW-CORE-377 — gatekeeper security review of the core four skills
 
+> **Addendum 2026-12-19:** the review below is the original report on base `d140358`
+> (verdict BLOCK). Every SEC-CORE-01..09 finding now has a merged fix, a fail-before
+> regression test and a closed issue; the final re-verdict from gate #420 is
+> **APPROVE**. See "Addendum 2026-12-19 - fix closure and final verdict" at the end,
+> which also points to `plan/research/R01-RELEASE-GATE-60.md`.
+
 Status: review complete; release **BLOCKED** by the findings below (each blocker
 needs its own issue linked to #60; this PR only adds this report).
 Date: 2026-12-18. Base: `origin/main` `d140358`. Tier: L (security review).
@@ -436,3 +442,49 @@ prefaced with the ask). Not a script vulnerability.
    `*.photoslibrary` guard; fix + test.
 6. (Recommended, low) SEC-CORE-06/07/08/09 hardening/doc fixes; can be
    batched with the above or follow-ups.
+
+---
+
+## Addendum 2026-12-19 - fix closure and final verdict
+
+Original report above is kept as recorded on base `d140358` (verdict BLOCK). Every
+SEC-CORE-01..09 finding now has a closed issue, a merged fix PR on main, fail-before
+regression coverage, and a final status. Evidence input: `plan/research/R01-RELEASE-GATE-60.md`
+(gate #420, base `a98e678`), section "Security review #377 - closure of SEC-CORE-01..09".
+**Final security verdict: APPROVE** for the core four at 1.0.0; #60 closed on 2026-12-19.
+
+| Finding | Severity | Issue | Fix PR | Merge commit | Regression test (fail-before on old code) | Final status |
+|---|---|---|---|---|---|---|
+| SEC-CORE-01 shared `medialib.exiftool_json` argfile newline option injection | HIGH | #390 | #402 | `961c09e` | `tests/test_medialib_real.py` - newline filename + companion keeps `Artist=ORIGINAL`; relative leading-dash path; all shared copies synced | FIXED / APPROVE |
+| SEC-CORE-02 organize `apply` predictable temp symlink / overwrite outside destination | HIGH | #391 | #397 | `fb867f6` | `plugins/media-organize/tests/run_tests.py` `sec_core_02_tests` - planted symlink victim untouched, legacy temp file preserved, unique exclusive temp, normal-copy control | FIXED / APPROVE |
+| SEC-CORE-03 convert `undo` adoption deletes unverified/duplicate sidecars | HIGH | #392 | #398 | `f0ce824` | `plugins/media-convert/tests/run_tests.py` `sec_core_03_tests` - edited/unverifiable sidecar refused and kept; verified duplicate path removed once | FIXED / APPROVE |
+| SEC-CORE-04 convert `scan` missing `*.photoslibrary` guard on roots/`--out`/`--cache` | MEDIUM | #393 | #399 | `576a758` | `plugins/media-convert/tests/test_photos_guard.py` - bundle root, symlinked root, `--out`/`--cache`/backup rejected before writes | FIXED / APPROVE |
+| SEC-CORE-05 repair `png_fix_crc.py` missing `*.photoslibrary` guard | MEDIUM | #395 | #396 | `086e3d8` | `plugins/media-repair/tests/test_photos_guard.py` - INPUT/OUTPUT in bundle (mixed case + symlink) refused, fixture unchanged, ordinary path still works | FIXED / APPROVE |
+| SEC-CORE-06 LOW `--out`/`--cache` not guarded inside `*.photoslibrary` (organize/dedup; convert covered above) | LOW | #394 | #401 | `bf9db22` | `plugins/media-organize/tests/test_sec_core.py` + `plugins/media-dedup/tests/test_sec_core.py` - scan/social_scan `--out`/`--cache` refused and create nothing | FIXED / APPROVE (residual below closed by #422) |
+| SEC-CORE-07 LOW symlinked media/root handling inconsistent | LOW | #394 | #401 | `bf9db22` | `plugins/media-organize/tests/test_sec_core.py`, `plugins/media-repair/tests/test_sec_core.py`, `plugins/media-convert/tests/test_sec_core.py` - single symlink policy: skip link files, prune link dirs, refuse link roots; `recover_dates --search` guarded | FIXED / APPROVE (Windows residual below closed by #424) |
+| SEC-CORE-08 LOW organize/convert temp cleanup by fixed suffix without ownership proof | LOW | #394 | #401 | `bf9db22` | `plugins/media-organize/tests/test_sec_core.py` + `plugins/media-convert/tests/test_sec_core.py` - unique tokenized temps; undo preserves pre-existing legacy-suffix user files/symlinks and sweeps only journal-recorded owned temps | FIXED / APPROVE |
+| SEC-CORE-09 LOW native-Windows setup docs omit "ask first" gate for `win-setup.ps1` | LOW | #394 | #401 | `bf9db22` | `plugins/media-organize/tests/test_sec_core.py` + `plugins/media-convert/tests/test_sec_core.py` - SKILL asks the user first and uses `-VerifyOnly` / `-VerifyOnly -Hwaccel` | FIXED / APPROVE |
+
+Fail-before suites: `test_sec_core.py` exists in all four core plugins and runs inside each
+plugin suite; `test_photos_guard.py` runs in repair, organize and convert; the shared
+`tests/test_medialib_real.py` covers SEC-CORE-01. All were green on the gate base `a98e678`
+(`plan/research/R01-RELEASE-GATE-60.md` DoD item 7).
+
+### Residuals and gate pointer
+
+- **SEC-CORE-06 residual** - `cross_root_report.py --out` could still write inside a
+  `*.photoslibrary`: closed by #419 via PR #422 (merge `76ad285`), fail-before test in
+  `plugins/media-dedup/tests/test_sec_core.py` (`cross_root_report --out` refused and creates
+  nothing).
+- **SEC-CORE-07 residual** - Windows junctions were not covered by the symlink policy: closed by
+  #415 via PR #424 (merge `bc3a578`), shared `medialib.py` `link_kind`/`refuse_link_root`/
+  `walk_dirs` policy plus `plugins/media-dedup/tests/test_path_alias.py` and
+  `walk_reparse_loop_policy` in organize/repair/convert `test_sec_core.py`.
+- **Gate evidence pointer** - `plan/research/R01-RELEASE-GATE-60.md` section "Security review
+  #377 - closure of SEC-CORE-01..09" records the same issue/PR/merge table and final APPROVE.
+- **Note on the gate report's historical statements** - its verdict "no open blockers" and DoD
+  row 10 / process note "all `blocked_by` dependencies of #60 are CLOSED" describe base
+  `a98e678` when PR #420 was created; #415/#416/#417/#418 were open and linked as blockers at
+  14:43Z and were closed afterwards by PRs #421/#422/#423/#424 and #418. The gate report is kept
+  as the historical record (not rewritten); this addendum records the post-gate closure. No tag
+  or GitHub Release existed at this addendum - it is the owner's step in `plan/RELEASE-R01.md`.

@@ -1,48 +1,45 @@
-# ROADMAP - path to R01 (updated 2026-12-18, main d140358)
+# ROADMAP - R01 closed; path to R02 and post-backlog (updated 2026-12-19, main bc3a578)
 
 Cards are GitHub issues (board https://github.com/users/romualdoag/projects/1); IDs below = issue
-titles. Nothing in flight at hand-off; every item below is open on GitHub.
+titles. On 2026-12-19 the only open cards are R02 #378, the owner's audits/calibrations
+#40/#57/#353/#354 and #418 (this final docs PR, closing); nothing else is in flight.
 Release decision (2026-12-18): **core first** - media-repair, media-dedup, media-organize and
-media-convert in R01 (#60); media-sensitive and media-consolidate in the second release R02 (#378).
+media-convert in R01 (#60, approved and closed); media-sensitive and media-consolidate in the
+second release R02 (#378).
 
-All six skills are implemented in main (P02 merged, evals suites and their free `check.sh` gate in
-CI, shared cache/incremental/resume done). What remains is the release path below.
+All six skills are implemented in main (evals suites and their free `check.sh` gate in CI, shared
+cache/incremental/resume done); the core four are at **1.0.0**.
 
-## 1. Code/CI blockers on main - all block R01 (#60)
-1. #369 dedup keeper revert (back to D01) + encoder-independent `EXIF-rotated` fixture - lane dedup.
-2. #370 `.gitattributes` + CRLF-safe doctor - lane shared.
-3. #380 `medialib.tzinfo('UTC')` without tzdata - lane shared.
-4. #381 shared-cache test needs an ffmpeg guard (openSUSE `check_repo.py`) - lane shared.
-5. #379 repair kill proof without system `ps` (fedora/alpine) - lane cross-cutting.
-6. #383 convert C-WAL3 test assumes orphan output on macOS - lane convert.
-7. #352 dedup video/grouping performance (re-scoped 2026-12-18) - lane dedup.
+## 1. R01 (#60) - CLOSED: core 1.0.0 approved
+- Gate report: `plan/research/R01-RELEASE-GATE-60.md` (#420, base `a98e678`) - **APPROVE**;
+  security review #377 **APPROVE** (SEC-CORE-01..09 fixed by #396/#397/#398/#399/#401/#402);
+  full CI matrix run 50499038458 on `a98e678`: **55/55 jobs green**.
+- All code/CI/evidence cards closed: #352, #369-#383, #405-#417, #419; #418 is this final docs
+  PR (evals fixes #411-#414 and the generic reasked rubric #416/#421).
+- Post-gate fixes on main `bc3a578`: #421 (#416 generic reasked rubric), #422 (#419 negative
+  `--tz` and `cross_root_report --out` guard), #423 (#417 Windows tzdata doctor), #424 (#415
+  path-alias/junction policy). #418 is the last docs PR before the tag.
+- Tag/Release `v1.0.0` is the owner's step in `plan/RELEASE-R01.md` (not created by agents);
+  preflight requires a fresh full matrix on the exact release commit.
 
-## 2. Release evidence and docs - also block R01 (#60)
-1. #375 docs state refresh (HANDOFF, AGENTS platform policy, DECISIONS, ROADMAP/BACKLOG).
-2. #372 eval grader parity (common cases across the 6 skills) -> #373 full core eval run on the
-   final main (haiku + sonnet, environment and cost recorded).
-3. #376 DEVLOG P15 core (>= 10 real loops with URL + licence per core skill; missing rows for
-   #334 and #363).
-4. #377 security review (gatekeeper) of repair, dedup, organize and convert, after #369/#370.
-5. #374 core packaging: version, CHANGELOG, tag/Release, author/icon in `plugin.json`, README
-   status and platform support.
+## 2. Next release - R02 (#378): media-sensitive + media-consolidate
+- Depends on R01 (done). Open cards in this scope: #378 (R02 gate) and #40 (P03 consolidate
+  real-library audit; the owner decides whether it blocks R02).
+- Same gate checklist as #60: per-skill plugin suite + `claude plugin validate` + privacy grep +
+  DEVLOG >= 10 loops with URL+licence + README pt-BR + security review APPROVE of sensitive and
+  consolidate; `check_repo.py`, `sync_shared.py --check` and full CI matrix green on the release
+  commit; full evals, packaging and icons for the two preview plugins (0.2.0 / 0.1.0 currently).
+- #371 (ffmpeg capability probe) and #382 (consolidate alpine job) were closed by #386/#388.
 
-## 3. Close R01 (#60)
-- Per core skill: plugin suite + `claude plugin validate` + privacy grep + DEVLOG >= 10 loops +
-  README pt-BR + security review APPROVE.
-- `python3 -I tests/check_repo.py`, `python3 tools/sync_shared.py --check`, and
-  `gh workflow run tests -f full_matrix=true` green on the release commit (linux distros,
-  macos, windows Git Bash, windows-native pwsh).
-- Tag/Release is created only at the closing of #60.
+## 3. Post-release / owner cards (not R01 blockers)
+- #57 A03 convert real-library audit (owner, device-only, read-only).
+- #353 Windows nvenc CRF->cq calibration; #354 macOS videotoolbox CRF->q:v calibration (owner,
+  protocols in `plan/research/CALIB-FOLLOWUP-299.md`).
+- #40 P03 consolidate real-library audit: R02 decision by the owner.
 
-## 4. Second release - R02 (#378): media-sensitive + media-consolidate
-- Depends on #60 (core released).
-- #371 doctor `probe_ffmpeg_min` accepts git/snapshot ffmpeg builds (blocks R02).
-- #382 consolidate alpine job (`test_win_native` stderr + ffmpeg/exiftool coverage).
-- #40 P03 real-library audit: decide whether it blocks R02.
-- Security review of sensitive + consolidate and the same checklist as #60 (evals full run,
-  DEVLOG loops, README, validate).
-
-## Post-release (not blockers)
-- #354 macOS videotoolbox CRF mapping calibration; #353 Windows nvenc CRF mapping calibration.
-- #57 A03 convert real-library audit; #40 P03 if not pulled into R02.
+## 4. Post-backlog (owner order 2026-12-19)
+- With issues/PRs at zero outside owner/device cards, keep a continuous loop: review code for
+  real bugs/risks/opportunities (open an issue with evidence, fix via PR + review) and research
+  references (equivalent projects/tools/patterns) to make the application as good as possible.
+- The loop stops only when the owner says so; claude models only as reviewer/spot-check, never to
+  code or run evals.

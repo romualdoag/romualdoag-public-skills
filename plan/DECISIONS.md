@@ -13,7 +13,8 @@ Format: decision - date - where implemented.
 ## Release and December 2026 decisions
 - Release scope: core first - media-repair, media-dedup, media-organize, media-convert in R01
   (#60); media-sensitive and media-consolidate in the second release R02 (#378) - 2026-12-18 -
-  tracked in #60, #378 and #374 (packaging); HANDOFF.md and plan/ROADMAP.md updated by #375.
+  tracked in #60 (approved/closed by #420 on 2026-12-19), #378 and #374 (packaging); HANDOFF.md
+  and plan/ROADMAP.md updated by #375 and #418.
 - E-U1: behavioural evals run on demand, locally via the `claude` CLI login (no
   `ANTHROPIC_API_KEY`), hard cap US$ 2 per invocation; first real round cost US$ 2.30 -
   2026-12-16 - #332/#350 (commit 2872c82), plan/SKILL-EVALS-SPEC.md §9,
@@ -24,7 +25,10 @@ Format: decision - date - where implemented.
   plan/research/CALIB-FOLLOWUP-299.md §1 and references/thresholds.md.
 - Revert the upright-EXIF-orientation keeper rule added in #367 and return to the D01 ranking;
   fix the `EXIF-rotated` fixture to be encoder-independent instead - 2026-12-18 - decision
-  recorded in #369 (implementation pending, blocks #60); D01 above stays authoritative.
+  recorded in #369, implemented by PR #389 (merge d6b060c); D01 above stays authoritative.
+- After the open backlog is zero outside owner/device cards, run a continuous code-review and
+  reference-research loop (real findings -> issue + PR) until the owner says stop - 2026-12-19 -
+  owner order; plan/ROADMAP.md section 4 and HANDOFF.md §4.
 
 ## media-organize
 - Names `YYYY-MM-DD_HHMMSS.ext`, `_NNNN` only on same-second collision; folders `YYYY/` only.
