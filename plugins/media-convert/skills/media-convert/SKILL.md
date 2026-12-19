@@ -45,8 +45,9 @@ In your reply, say that you ran the prerequisite check and report its result: `i
 the **selected** ffmpeg: `MEDIA_CONVERT_FFMPEG` / `MEDIA_CONVERT_FFPROBE` (or `--ffmpeg` / `--ffprobe`).
 GPU encoding (`--hwaccel`, opt-in) needs a GPU + vendor driver on top of ffmpeg: the doctor reports
 one optional row per backend (`hw-nvenc`, `hw-amf`, `hw-qsv`, `hw-vaapi`, `hw-videotoolbox`); install
-matrix per OS/vendor in `references/hwaccel.md`; on native Windows run `scripts/win-setup.ps1 -Hwaccel`
-to verify (drivers are manual installs, never downloaded). Without a GPU everything still works on CPU.
+matrix per OS/vendor in `references/hwaccel.md`; on native Windows run `scripts/win-setup.ps1 -VerifyOnly -Hwaccel`
+to verify (drivers are manual installs, never downloaded). Ask the user first before any non-`-VerifyOnly`
+`win-setup.ps1` run: it downloads the portable tools and installs packages. Without a GPU everything still works on CPU.
 For HDR -> SDR copies later (`--sdr-copy`) on macOS use keg-only `ffmpeg-full` (it has `zscale`).
 Without libx265, 10-bit/HDR items are marked `review` ("BLOCKED: libx265 missing").
 

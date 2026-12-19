@@ -301,6 +301,7 @@ def main(argv=None):
             sys.exit("not a directory (check for typos): %s" % r)
         ml.refuse_if_photos_library(r, what="scan root")
     out = os.path.abspath(a["out"])
+    ml.refuse_if_photos_library(out, what="--out")
     os.makedirs(out, exist_ok=True)
     qroot = a["quarantine"]
 

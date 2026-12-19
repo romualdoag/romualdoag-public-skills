@@ -61,8 +61,7 @@ If `install_blocked` is set (Homebrew or Packman missing) show `manual_steps` to
 script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's ffmpeg-free lacks
 libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
 Native Windows without Git Bash/WSL: skip the doctor (it needs bash) and follow
-`references/quickstart-windows.md` instead — one `win-setup.ps1` run provisions the same
-portable tools (no admin), then `win-setup.ps1 -VerifyOnly` is the check.
+`references/quickstart-windows.md` instead — ask the user first, then a provisioning `win-setup.ps1` run (no admin) downloads the portable tools; `win-setup.ps1 -VerifyOnly` only checks.
 
 ### 1. Prepare sources
 - **Google Takeout:** pass **all** zip parts (or one folder with them extracted

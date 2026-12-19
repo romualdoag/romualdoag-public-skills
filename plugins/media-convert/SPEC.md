@@ -521,7 +521,8 @@ any N; the in-process test seams apply only to `--jobs 1`):
    - Refuse any path inside `*.photoslibrary` or a reference root.
 2. **Free space.** At least 2 × source size plus 1 GiB must be free on the target volume.
 3. Encode or remux to a hidden temp file in the **target folder** (same filesystem, so the
-   rename is atomic): `.<stem>.mcv-<id>.tmp.mp4`.
+   rename is atomic): `.<stem>.mcv-<id>-<token>.tmp.mp4` (per-run 16-hex token, created
+   exclusively; the unique path is journaled in the pending record so undo sweeps only ours).
 4. Run §4 metadata restore, §5.1 structural checks, §5.2 metrics and the §3 size guard.
    A structural/parity FAIL, a metric FAIL, or a WARN while the plan's
    `quality_warning_policy` is not `warn`: delete the temp file, journal `status:
@@ -576,8 +577,9 @@ newest-first, so the journal is identical for any N). Unresolved `committing`
 intentions (§225) are resolved first, newest first:
 - A pre-commit kill (source intact, no backup/target yet, only the `committing`
   intention journaled): reported as `undone` (orphan intention resolved, exit 0),
-  and the record's own interrupted-encode temps (`.<stem>.mcv-<id>.tmp.mp4`/`.mks`)
-  are swept - never user files - in `replace` and `beside`. A second undo pass is a
+  and the record's own journaled unique interrupted-encode temps (regular files
+  only; never pre-existing fixed-suffix files or symlinks) are swept - never user
+  files - in `replace` and `beside`. A second undo pass is a
   silent no-op, never a false `backup is missing` refusal.
 - Nothing else untouched: no-op.
 - Touched: the verified backup restores the original (SHA-256 against the

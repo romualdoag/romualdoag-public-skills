@@ -2879,7 +2879,7 @@ def rollback_guard_tests():
         with open(src2, "wb") as fh:
             fh.write(original)
         tgt2 = os.path.join(lib2, "pre.mp4")
-        orph2 = os.path.join(lib2, ".pre.mcv-c9.tmp.mp4")
+        orph2 = os.path.join(lib2, ".pre.mcv-c9-0123456789abcdef.tmp.mp4")
         with open(orph2, "wb") as fh:
             fh.write(b"partial-encode-bytes")
         rec_pre = {"op": "convert", "id": "c9", "src": src2, "target": tgt2,
@@ -2887,7 +2887,7 @@ def rollback_guard_tests():
                    "tool_versions": {}, "backup": os.path.join(lib2, "media-convert-backup", "pre.mov"),
                    "backup_root": os.path.join(lib2, "media-convert-backup"),
                    "status": "committing", "src_sha256": sha, "subtitle_sidecars": [],
-                   "sidecar_paths": []}
+                   "sidecar_paths": [], "tmp": orph2}
         plan2 = os.path.join(tmp, "plan2")
         os.makedirs(plan2)
         with open(os.path.join(plan2, "journal.jsonl"), "w", encoding="utf-8") as fh:
@@ -2915,14 +2915,14 @@ def rollback_guard_tests():
         with open(src_b, "wb") as fh:
             fh.write(original)
         tgt_b = os.path.join(lib_b, "bclip.mp4")
-        orph_b = os.path.join(lib_b, ".bclip.mcv-cb1.tmp.mp4")
+        orph_b = os.path.join(lib_b, ".bclip.mcv-cb1-0123456789abcdef.tmp.mp4")
         with open(orph_b, "wb") as fh:
             fh.write(b"partial-encode-beside")
         rec_b = {"op": "convert", "id": "cb1", "src": src_b, "target": tgt_b,
                  "rule": "E1", "class": "reencode", "mode": "beside",
                  "tool_versions": {}, "backup": None, "backup_root": None,
                  "status": "committing", "src_sha256": sha, "subtitle_sidecars": [],
-                 "sidecar_paths": []}
+                 "sidecar_paths": [], "tmp": orph_b}
         plan_b = os.path.join(tmp, "plan_beside_orphan")
         os.makedirs(plan_b)
         with open(os.path.join(plan_b, "journal.jsonl"), "w", encoding="utf-8") as fh:
@@ -4232,10 +4232,11 @@ def cwal_tests():
         s0_a = io_sha(src_a)
         tmp_a = os.path.join(
             os.path.dirname(tgt_a),
-            ".%s.mcv-%s.tmp.mp4" % (os.path.splitext(os.path.basename(tgt_a))[0], it_a["id"]))
+            ".%s.mcv-%s-0123456789abcdef.tmp.mp4" % (
+                os.path.splitext(os.path.basename(tgt_a))[0], it_a["id"]))
         with open(tmp_a, "wb") as fh:
             fh.write(b"partial encode")
-        _wal3_journal(pd_a, dict(base_a, status="committing"))
+        _wal3_journal(pd_a, dict(base_a, status="committing", tmp=tmp_a))
         ru_a = run_undo(pd_a, "--jobs", "1")
         check(ru_a.returncode == 0 and io_sha(src_a) == s0_a
               and not os.path.exists(tgt_a) and not os.path.exists(tmp_a),
@@ -4749,6 +4750,10 @@ if __name__ == "__main__":
         c05_report_apply()
         c05_rule8_tests()
         g5_exclude_list()
+        sec = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_sec_core.py")],
+                             capture_output=True, text=True)
+        print(sec.stdout, end="")
+        check(sec.returncode == 0, "SEC-CORE hardening tests (test_sec_core.py)")
         guard = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_photos_guard.py")],
                                capture_output=True, text=True)
         print(guard.stdout, end="")
