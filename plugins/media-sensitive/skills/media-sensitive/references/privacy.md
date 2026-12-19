@@ -5,8 +5,9 @@
 - No upload, no telemetry, no cloud API. Frames are decoded by ffmpeg into a temporary folder that is
   deleted at the end of the run.
 - Model weights are never in this repository. They live in the user cache
-  (`$XDG_CACHE_HOME/media-sensitive/models`, or `~/Library/Caches/...` on macOS) and are checked
-  against a pinned SHA-256 on every load.
+  (`$XDG_CACHE_HOME/media-sensitive/models`, `~/Library/Caches/...` on macOS, or
+  `%LOCALAPPDATA%/media-sensitive/models` on native Windows; `$XDG_CACHE_HOME` wins when set, on
+  every platform, Windows included) and are checked against a pinned SHA-256 on every load.
 - Nothing is written inside the scanned folders. Reports go to `--out`. `plan.json`, `report.csv`
   and `review.csv` contain full paths of flagged files; `report.html` and `thumbs/` contain
   blurred previews (medium blur). Treat the whole output folder as private; do not sync or share it.

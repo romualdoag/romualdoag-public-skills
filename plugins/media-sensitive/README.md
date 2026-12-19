@@ -78,7 +78,8 @@ python3 -I $S/apply.py --purge-quarantine --journal RELATORIO/journal.jsonl   # 
 
 ## Limites
 Ferramenta de triagem, não veredito: falsos positivos (praia, bebês, arte, médico) e falsos
-negativos (desenhos, vídeos longos). Limiares provisórios até a calibração (S04). Leia
+negativos (desenhos, vídeos longos). Limiares calibrados (S04; ver
+`skills/media-sensitive/references/thresholds.md`). Leia
 `skills/media-sensitive/references/ethics-limits.md` (inclui o que fazer se suspeitar de conteúdo
 sexual envolvendo criança: parar e denunciar às autoridades) e `privacy.md` (licença AGPL-3.0 do NudeNet).
 

@@ -10,7 +10,7 @@
   are examined).
 - CLIP-style models are documented to perform unevenly across skin tones and genders; the detector
   has no published bias analysis. Review results with that in mind and never use them to judge a person.
-- The numbers are provisional until calibration. `sensitive` means "both models agreed", not "certainly".
+- The thresholds were calibrated on a small labelled sample (S04; see `thresholds.md`) and stay provisional until recalibrated with more labels. `sensitive` means "both models agreed", not "certainly".
 - Tool output about what is in a photo is a hint for YOUR review, not evidence of anything.
 
 ## If you suspect sexual content involving a child

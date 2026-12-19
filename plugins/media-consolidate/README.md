@@ -52,11 +52,46 @@ apply --confirm TOKEN -> ... -> report
 - **Espaço livre** é conferido antes de cada aplicação (com 1 GiB de margem);
   sem espaço, recusa antes de mudar qualquer coisa.
 
+## Dependências (skills irmãs)
+
+O `media-consolidate` só orquestra: as 5 skills irmãs precisam estar
+instaladas, cada uma como plugin/skill própria (sem elas o `init` recusa com
+código 4):
+
+- `media-repair` (etapa repair)
+- `media-dedup` (etapa dedup, inclui o selo social)
+- `media-organize` (etapa organize, inclui `recover_dates.py`)
+- `media-sensitive` (etapa sensitive)
+- `media-convert` (etapa convert)
+
 ## Instalação
 
+No Claude Code, instale a `media-consolidate` e as 5 irmãs:
+
 ```
+/plugin marketplace add romualdoag/romualdoag-public-skills
 /plugin install media-consolidate --marketplace romualdoag/romualdoag-public-skills
+/plugin install media-repair --marketplace romualdoag/romualdoag-public-skills
+/plugin install media-dedup --marketplace romualdoag/romualdoag-public-skills
+/plugin install media-organize --marketplace romualdoag/romualdoag-public-skills
+/plugin install media-sensitive --marketplace romualdoag/romualdoag-public-skills
+/plugin install media-convert --marketplace romualdoag/romualdoag-public-skills
 ```
 
-Ou `./install.sh --agent <cliente> --skill media-consolidate` na raiz do
-repositório.
+Ou `./install.sh --agent <cliente>` na raiz do repositório (instala todas as
+skills; `--skill` aceita uma por chamada, então rode-o para cada irmã se não
+quiser todas).
+
+Na etapa `sensitive`, o download dos modelos e a instalação do venv pedem
+consentimento próprio (licença AGPL-3.0 do detector divulgada); o
+`fetch_models.py` nunca roda sozinho.
+
+## Plataformas e Windows nativo
+
+Roda em macOS, Linux e Windows nativo. No Windows nativo, o fluxo Python roda
+direto com `py -I` (separadores `\`, caminhos com espaço entre aspas), sem
+Git Bash/WSL. A limitação é o **doctor combinado** (`consolidate.py doctor`),
+que chama o `check_prereqs.sh` de cada irmã via bash: sem bash ele registra a
+skill com uma nota em vez de rodar o doctor dela. `install.sh` e
+`check_prereqs.sh` também são scripts bash — no Windows nativo copie as pastas
+das skills manualmente ou rode o instalador no WSL/Git Bash.
