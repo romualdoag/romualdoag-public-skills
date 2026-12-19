@@ -196,6 +196,43 @@ class ParallelScan(ScanCase):
         self.assertGreater(vid_hit, 0, "resume run should report video verdict-cache hits")
         self.assertEqual(vid_new, 0, "resume run recomputed video verifications")
 
+    def test_eager_and_lazy_scans_are_output_identical(self):
+        # #352 equivalence harness: MEDIA_DEDUP_EAGER=1 forces the pre-optimization
+        # eager candidate measurement and serial report thumbnails. The plan,
+        # report.csv, report.html and every thumbnail file must be identical to
+        # the optimized run (plan modulo `created`, whose key is provenance).
+        out_n, out_e = os.path.join(self.tmp, "lazy_full"), os.path.join(self.tmp, "eager_full")
+        for out in (out_n, out_e):
+            shutil.rmtree(out, ignore_errors=True)
+        base = [sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), self.lib,
+                "--out", None, "--min-age", "0", "--jobs", "3", "--cache", ""]
+        clean_env = {k: v for k, v in os.environ.items() if k != "MEDIA_DEDUP_EAGER"}
+        for out, env in ((out_n, {}), (out_e, {"MEDIA_DEDUP_EAGER": "1"})):
+            args = [out if x is None else x for x in base]
+            r = run(args, env=dict(clean_env, **env))
+            self.assertEqual(r.returncode, 0,
+                             f"scan failed (env={env}):" + r.stderr[-2000:])
+        pn, _, _, _ = self.load(out_n)
+        pe, _, _, _ = self.load(out_e)
+        self.assertPlansEqual(pn, pe)
+        for name in ("report.csv", "report.html"):
+            with open(os.path.join(out_n, name), "rb") as fh:
+                a = fh.read()
+            with open(os.path.join(out_e, name), "rb") as fh:
+                b = fh.read()
+            self.assertEqual(a, b, f"{name} differs between eager and lazy scans")
+        self.assertTrue(os.path.isdir(os.path.join(out_n, "thumbs")))
+        names_n = sorted(os.listdir(os.path.join(out_n, "thumbs")))
+        names_e = sorted(os.listdir(os.path.join(out_e, "thumbs")))
+        self.assertEqual(names_n, names_e)
+        self.assertTrue(names_n, "expected report thumbnails for groups")
+        for name in names_n:
+            with open(os.path.join(out_n, "thumbs", name), "rb") as fh:
+                a = fh.read()
+            with open(os.path.join(out_e, "thumbs", name), "rb") as fh:
+                b = fh.read()
+            self.assertEqual(a, b, f"thumbnail {name} differs")
+
     def test_summary_reports_phases(self):
         out = os.path.join(self.tmp, "s")
         r = self.scan(2, out)

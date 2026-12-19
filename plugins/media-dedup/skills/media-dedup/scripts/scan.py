@@ -2759,9 +2759,10 @@ def _main():
         t_phase["images"] = _now() - t0
         # ---- videos: aspect + duration buckets. Cheap gates (duration window,
         # ---- informative frames, pHash hits) run serially in the original
-        # ---- nested-loop order; audio fingerprints and pixel verification run in the
-        # ---- process pool in bounded chunks, then results land in verdicts in order.
-        # ---- Same order, same decisions, byte-identical plan.
+        # ---- nested-loop order. Cache-miss audio fingerprints and pixel
+        # ---- verifications are accumulated across gate blocks and run in the
+        # ---- process pool in bounded batches (results are per-pair pure and
+        # ---- grouping/related sort keys, so the plan is byte-identical).
         t0 = _now()
         t_vid = time.monotonic()
         vreps = [r for r in members_of
@@ -2774,6 +2775,61 @@ def _main():
             print(f"comparing videos with {a['workers']} workers ...", file=sys.stderr)
             _progress("video pairs", 0, phase="6/8", t0=t_vid, force=True)
             n_vpairs = 0
+            video_pending = []  # (xy, A, B, key) cache-miss verifications
+
+            def flush_video():
+                """Verify all queued cache-miss pairs in bounded pool batches.
+
+                The cheap gates are very selective (a few thousand full checks
+                over millions of visited pairs), so running one pool.map per
+                512-pair gate block left the worker pool almost idle (often a
+                single task per block). Accumulating misses across blocks keeps
+                the pool busy; verdicts are pure per pair, and grouping/related
+                are built from sorted keys, so results and the plan are
+                byte-identical to the per-block order.
+                """
+                if not video_pending:
+                    return
+                batch = video_pending[:]
+                video_pending.clear()
+                need_aud = set()
+                for xy, A, B, key in batch:
+                    if A["path"] not in _AUDIO:
+                        need_aud.add(A["path"])
+                    if B["path"] not in _AUDIO:
+                        need_aud.add(B["path"])
+                if need_aud:
+                    aud_paths = sorted(need_aud)
+                    res = pool.map(_audio_task, aud_paths, chunksize=1)
+                    for pp, ff in zip(aud_paths, res):
+                        if ff is _FAILED:
+                            ff = audio_features_of(pp)
+                        _AUDIO[pp] = ff
+                    vstat["aud_new"] += len(aud_paths)
+                worker_chunk = max(64, (a["workers"] or 1) * 4)
+                total = len(batch)
+                done = 0
+                for s in range(0, total, worker_chunk):
+                    sub = batch[s:s + worker_chunk]
+                    tasks = [(A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]),
+                              A["duration"], B["duration"],
+                              _AUDIO[A["path"]], _AUDIO[B["path"]])
+                             for xy, A, B, key in sub]
+                    res = pool.map(_vid_verify_task, tasks, chunksize=1)
+                    for (xy, A, B, key), r in zip(sub, res):
+                        if r is _FAILED:
+                            # worker died on this pair: one serial retry,
+                            # then fail loud like the old serial path did
+                            r = list(_video_verify_data(
+                                A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]),
+                                A["duration"], B["duration"],
+                                _AUDIO[A["path"]], _AUDIO[B["path"]]))
+                        if cache.vput(key, r):
+                            vstat["vid_new"] += 1
+                        verdicts[xy] = _video_after_verify(A, B, r[0], r[1])
+                    done += len(sub)
+                    cache.commit()
+                    _progress("video verify", done, total, phase="6/8", t0=t_vid)
             for ids in vb.values():
                 ids.sort(key=lambda r: (units[r]["duration"], r))
                 # x-slices bound the visit list (a bucket of N same-duration videos has
@@ -2789,7 +2845,6 @@ def _main():
                                 break
                     for s in range(0, len(visit), VERIFY_CHUNK):
                         blk = visit[s:s + VERIFY_CHUNK]
-                        pending = []  # (xy, A, B, key)
                         for x, y in blk:
                             xy = (x, y) if x < y else (y, x)
                             A, B = _video_ordered(units[x], units[y])
@@ -2811,42 +2866,14 @@ def _main():
                                         vstat["vid_hit"] += 1
                                         verdicts[xy] = _video_after_verify(A, B, v[0], v[1])
                                     else:
-                                        pending.append((xy, A, B, key))
-                        if pending:
-                            need_aud = set()
-                            for xy, A, B, key in pending:
-                                if A["path"] not in _AUDIO:
-                                    need_aud.add(A["path"])
-                                if B["path"] not in _AUDIO:
-                                    need_aud.add(B["path"])
-                            if need_aud:
-                                aud_paths = sorted(need_aud)
-                                res = pool.map(_audio_task, aud_paths, chunksize=1)
-                                for pp, ff in zip(aud_paths, res):
-                                    if ff is _FAILED:
-                                        ff = audio_features_of(pp)
-                                    _AUDIO[pp] = ff
-                                vstat["aud_new"] += len(aud_paths)
-                            tasks = [(A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]),
-                                      A["duration"], B["duration"],
-                                      _AUDIO[A["path"]], _AUDIO[B["path"]])
-                                     for xy, A, B, key in pending]
-                            res = pool.map(_vid_verify_task, tasks, chunksize=1)
-                            for (xy, A, B, key), r in zip(pending, res):
-                                if r is _FAILED:
-                                    # worker died on this pair: one serial retry,
-                                    # then fail loud like the old serial path did
-                                    r = list(_video_verify_data(
-                                        A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]),
-                                        A["duration"], B["duration"],
-                                        _AUDIO[A["path"]], _AUDIO[B["path"]]))
-                                if cache.vput(key, r):
-                                    vstat["vid_new"] += 1
-                                verdicts[xy] = _video_after_verify(A, B, r[0], r[1])
+                                        video_pending.append((xy, A, B, key))
+                        if len(video_pending) >= VERIFY_CHUNK:
+                            flush_video()
                         n_vpairs += len(blk)
                         cache.commit()
                         _progress("video pairs", n_vpairs, phase="6/8", t0=t_vid)
                         ml.progress("media-dedup: video pairs", n_vpairs, state=pstate)
+            flush_video()
             _progress("video pairs", n_vpairs, n_vpairs, phase="6/8", t0=t_vid)
             ml.progress("media-dedup: video pairs", n_vpairs, n_vpairs, state=pstate)
             vstat["vid_pairs"] = n_vpairs
@@ -2867,9 +2894,8 @@ def _main():
             comp[r] = comp[comp[r]]
             r = comp[r]
         return r
-    for (x, y), (v, _) in sorted(verdicts.items()):
-        if v == "same":
-            comp[croot(x)] = croot(y)
+    for x, y in sorted(k for k, (v, _) in verdicts.items() if v == "same"):
+        comp[croot(x)] = croot(y)
     components = defaultdict(list)
     for r in sorted(members_of):
         components[croot(r)].append(r)
@@ -2966,8 +2992,9 @@ def _main():
     # "same" pairs split by the clique rule (reported, never moved)
     rel = []
     seen = set()
-    for (x, y), (v, why) in sorted(verdicts.items()):
-        if v == "different" or group_of[x] == group_of[y]:
+    nondiff = sorted((k, val) for k, val in verdicts.items() if val[0] != "different")
+    for (x, y), (v, why) in nondiff:
+        if group_of[x] == group_of[y]:
             continue
         if v == "same":
             why = (f"looks the same ({why}), but not grouped: not the same as every member of the "
@@ -3040,7 +3067,7 @@ def _main():
             w.writerow(["", "related", "review", r["a"], "", "", "", "", "", "", r["why"], r["b"],
                         f"{r['risk']:.3f}", r["series"] or ""])
     if a["thumbs"]:
-        write_html(out, out_groups, rel)
+        write_html(out, out_groups, rel, workers=a["workers"])
     if journal is not None:
         journal.finish(units)
     t_phase["groups"] = _now() - t0
@@ -3125,7 +3152,11 @@ def thumb_name(path, size, mtime_ns, version=None):
     return hashlib.sha1(key.encode()).hexdigest()[:16] + ".jpg"
 
 
-def write_html(out, groups, rel):
+def write_html(out, groups, rel, workers=1):
+    # Equivalence harness (see simlib.verify_video_frames): MEDIA_DEDUP_EAGER=1
+    # also forces the pre-#352 serial thumbnail path.
+    if os.environ.get("MEDIA_DEDUP_EAGER") == "1":
+        workers = 1
     tdir = os.path.join(out, "thumbs")
     os.makedirs(tdir, exist_ok=True)
     t_rep = time.monotonic()
@@ -3142,10 +3173,61 @@ def write_html(out, groups, rel):
     for g in groups:
         n_thumbs += len(g["members"])
     thumb_state = [0]
+
+    def bump():
+        thumb_state[0] += 1
+        _progress("thumbs", thumb_state[0], phase="8/8", t0=t_rep)
+
     if not n_thumbs:
         _progress("thumbs", 0, 0, phase="8/8", t0=t_rep, force=True)
     else:
         _progress("thumbs", 0, phase="8/8", t0=t_rep, force=True)
+
+    # Generate every missing thumbnail once before writing rows; independent
+    # files decode in parallel on the scan's worker count (ffmpeg -threads 1 per
+    # decode). HTML order and thumbnail bytes are unchanged.
+    wanted, seen_paths = [], set()
+    for g in groups:
+        for m in g["members"]:
+            p = m["path"]
+            if p not in seen_paths:
+                seen_paths.add(p)
+                wanted.append(p)
+    for r in shown:
+        for p in (r["a"], r["b"]):
+            if p not in seen_paths:
+                seen_paths.add(p)
+                wanted.append(p)
+    thumb_names, thumb_jobs = {}, {}
+    for path in wanted:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        name = thumb_name(path, st.st_size, st.st_mtime_ns)
+        thumb_names[path] = name
+        t = os.path.join(tdir, name)
+        if not os.path.exists(t):
+            thumb_jobs[path] = (t, 1.0 if ext(path) in ml.VIDEO_EXT else None)
+
+    def ensure_thumb(item):
+        path, (t, tt) = item
+        sl.write_thumbnail(path, t, t=tt)
+        return path
+
+    if thumb_jobs:
+        if workers and workers > 1 and len(thumb_jobs) > 1:
+            with cf.ThreadPoolExecutor(max_workers=workers) as ex:
+                futs = [ex.submit(ensure_thumb, it) for it in thumb_jobs.items()]
+                for fut in cf.as_completed(futs):
+                    fut.result()
+                    bump()
+        else:
+            for it in thumb_jobs.items():
+                ensure_thumb(it)
+                bump()
+    generated_first = set(thumb_jobs)
+    referenced = set()
 
     def pair_row(r):
         ta, tb = thumb(r["a"]), thumb(r["b"])
@@ -3175,17 +3257,16 @@ def write_html(out, groups, rel):
         # The name carries the thumbnail-pipeline version plus the source size and
         # mtime: a re-scan into an existing PLAN_DIR never reuses a thumbnail made
         # by an older pipeline, nor one of a file replaced at the same path.
-        thumb_state[0] += 1
-        _progress("thumbs", thumb_state[0], phase="8/8", t0=t_rep)
-        try:
-            st = os.stat(path)
-        except OSError:
+        if path in referenced:
+            bump()
+        else:
+            referenced.add(path)
+            if path not in generated_first:
+                bump()
+        name = thumb_names.get(path)
+        if not name:
             return None
-        name = thumb_name(path, st.st_size, st.st_mtime_ns)
-        t = os.path.join(tdir, name)
-        if not os.path.exists(t):
-            sl.write_thumbnail(path, t, t=1.0 if ext(path) in ml.VIDEO_EXT else None)
-        return "thumbs/" + name if os.path.exists(t) else None
+        return "thumbs/" + name if os.path.exists(os.path.join(tdir, name)) else None
     e = html.escape
     n_series_pairs = sum(len(v) for v in series.values())
     rows = ["<!doctype html><meta charset=utf-8><title>media-dedup report</title><style>"
