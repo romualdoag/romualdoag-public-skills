@@ -597,33 +597,19 @@ def main():
     if search_dirs:
         print(f"indexing {len(search_dirs)} search folder(s) ...", file=sys.stderr)
         for root in search_dirs:
-            try:
-                if stat.S_ISLNK(os.lstat(root).st_mode):
-                    sys.exit(f"REFUSED: --search root is a symlink (never followed: pass the "
-                             f"target folder instead): {root}")
-            except OSError:
-                pass
+            ml.refuse_link_root(root, what="--search root")
             ml.refuse_if_photos_library(root, what="--search root")
         for root in search_dirs:
-            for d, dirs, files in os.walk(root):
-                kept = []
-                for x in sorted(dirs):
-                    if x.startswith(".") or x.lower().endswith(".photoslibrary"):
-                        continue
-                    full = os.path.join(d, x)
-                    try:
-                        if stat.S_ISLNK(os.lstat(full).st_mode):
-                            continue
-                    except OSError:
-                        continue
-                    kept.append(x)
-                dirs[:] = kept
+            for d, dirs, files in ml.walk_dirs(root):
+                dirs[:] = [x for x in dirs if not (x.startswith(".")
+                                                   or x.lower().endswith(".photoslibrary"))]
                 for f in sorted(files):
                     p = os.path.join(d, f)
                     try:
-                        if stat.S_ISLNK(os.lstat(p).st_mode):
-                            continue
+                        st = os.lstat(p)
                     except OSError:
+                        continue
+                    if ml.link_kind(st):
                         continue
                     if ml.is_placeholder(p):
                         continue  # P1: never read/probe/hash a cloud placeholder

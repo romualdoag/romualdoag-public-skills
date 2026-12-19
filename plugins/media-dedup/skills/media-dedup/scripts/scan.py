@@ -9,12 +9,17 @@ Usage:
                      [--exclude-list FILE]
   (--workers N is a deprecated alias of --jobs N.)
 
-Walk notes: symlinks (files and folders) are never followed (a symlinked scan root
-is refused), only regular files are
-compared, empty (0-byte) files are only listed as skipped, and a previous custom
---quarantine DIR can be excluded with that same flag (the default _duplicados/ is
-always skipped). Missing scan folders are refused (a typo'd --reference must never
-silently drop protection).
+Walk notes: symlinks and Windows directory junctions/mount-point reparse points
+(files and folders) are never followed (a linked/junction scan root is refused),
+only regular files are compared, and each directory identity is visited once
+(loop/bind-alias guard). The same physical file reached by two paths (junction,
+admin share, subst, bind mount, hard link) is one unit: extra paths are
+reported as aliases, never as duplicates of themselves (hard links included -
+both names stay). OneDrive/CloudFiles placeholders are not junctions and still
+wait at the whole-unit gate. Empty (0-byte) files are only listed as skipped,
+and a previous custom --quarantine DIR can be excluded with that same flag (the
+default _duplicados/ is always skipped). Missing scan folders are refused (a
+typo'd --reference must never silently drop protection).
 
 --exclude-list FILE: hold back the listed files' WHOLE capture units (one path per
 line, `#` comments and blank lines ignored, or a CSV with a `path` column such as
@@ -194,12 +199,14 @@ def parse_args(argv):
 
 
 def walk(roots, min_age=None, min_size=0, exclude=()):
-    """Hardened walk: symlinks never followed, only regular non-empty files listed
-    (plus --min-size / --quarantine exclusion). Freshness (min_age) and cloud
-    placeholders are NOT decided here: they wait for the WHOLE capture unit gate
-    after build_units (see main), so a young Live video or sidecar still holds
-    back its still - never just itself. min_age is accepted for compatibility
-    and ignored."""
+    """Hardened walk: symlinks and Windows junctions/mount-point reparse points
+    are never followed (a linked/junction scan root is skipped), only regular
+    non-empty files are listed (plus --min-size / --quarantine exclusion), and
+    each directory identity is visited once per root (loop/bind-alias guard).
+    Freshness (min_age) and cloud placeholders are NOT decided here: they wait
+    for the WHOLE capture unit gate after build_units (see main), so a young
+    Live video or sidecar still holds back its still - never just itself.
+    min_age is accepted for compatibility and ignored."""
     # realpath (not abspath): a relative root and a symlinked parent must still match
     # an excluded dir spelled differently (e.g. /var/... vs /private/var/...).
     excl = [os.path.realpath(e) for e in exclude]
@@ -209,27 +216,33 @@ def walk(roots, min_age=None, min_size=0, exclude=()):
     for root in roots:
         if ml.is_in_photos_library(root):
             sys.exit(f"refusing to scan inside a Photos library: {root} (export originals first)")
-        if os.path.islink(root):
-            skipped.append((root, "symlink (not followed: scan the target folder instead)"))
+        kind = ml.link_kind_at(root)
+        if kind:
+            skipped.append((root, f"{kind} (not followed: scan the target folder instead)"))
             continue
         rr = os.path.realpath(root)
         if any(ml.path_inside(rr, e) for e in excl):
             skipped.append((root, "inside --quarantine (scan output, not media)"))
             continue
-        for d, dirs, fs in os.walk(root):
-            # Prune excluded subtrees (a --quarantine inside a root): record the directory
-            # once instead of descending and reporting every file under it.
-            for sub in sorted(dirs):
-                full = os.path.join(d, sub)
-                rf = os.path.realpath(full)
-                if any(ml.path_inside(rf, e) for e in excl):
-                    skipped.append((full, "inside --quarantine (scan output, not media)"))
-                    dirs.remove(sub)
-            dirs[:] = sorted(x for x in dirs if x not in SKIP_DIRS and not x.startswith(".")
-                             and not x.lower().endswith(".photoslibrary"))
-            for sub in sorted(dirs):
-                if os.path.islink(os.path.join(d, sub)):
-                    skipped.append((os.path.join(d, sub), "symlinked folder (not descended into)"))
+
+        def skip_dir(sub, full):
+            rf = os.path.realpath(full)
+            if any(ml.path_inside(rf, e) for e in excl):
+                skipped.append((full, "inside --quarantine (scan output, not media)"))
+                return True
+            return (sub in SKIP_DIRS or sub.startswith(".")
+                    or sub.lower().endswith(".photoslibrary"))
+
+        def on_prune(full, why):
+            if why == "symlink":
+                skipped.append((full, "symlinked folder (not descended into)"))
+            elif why == "junction":
+                skipped.append((full, "junction/mount point (not descended into)"))
+            else:
+                skipped.append((full, "directory already visited (loop or alias, "
+                                      "not descended into)"))
+
+        for d, dirs, fs in ml.walk_dirs(root, skip_dir=skip_dir, on_prune=on_prune):
             # rd resolves a symlinked ancestor once per directory, so the per-file
             # exclusion check below is a lexical join (no stat storm on big trees).
             rd = os.path.realpath(d)
@@ -248,8 +261,9 @@ def walk(roots, min_age=None, min_size=0, exclude=()):
                 except OSError:
                     skipped.append((p, "unreadable or vanished during the scan"))
                     continue
-                if stat.S_ISLNK(st.st_mode):
-                    skipped.append((p, "symlink (not followed: scan the target folder instead)"))
+                kind = ml.link_kind(st)
+                if kind:
+                    skipped.append((p, f"{kind} (not followed: scan the target folder instead)"))
                     continue
                 if not stat.S_ISREG(st.st_mode):
                     skipped.append((p, "not a regular file (fifo, socket or device: nothing to compare)"))
@@ -2103,6 +2117,58 @@ def is_reference(u, refs):
     return any(ml.path_inside(u["path"], r) for r in refs)
 
 
+def collapse_physical_aliases(units, refs):
+    """Collapse units whose main file is the same PHYSICAL file reached through
+    a second path (junction, Windows admin share, subst drive, POSIX bind
+    mount, or a real hard link with st_nlink > 1).
+
+    Real hard links share (st_dev, st_ino) with their sibling name: they are
+    the same physical file, so the extra names are reported as aliases and
+    never grouped as duplicates or quarantined (the data stays in place under
+    every name). The representative preferred is a reference-folder path when
+    one exists (its protection must survive), else the lexicographic path.
+    Returns (kept_units, aliases) with aliases = [{"path", "kept"}] sorted by
+    path so output is deterministic and independent of walk order.
+    """
+    n = len(units)
+    parent = list(range(n))
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    def union(a, b):
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            parent[rb] = ra
+
+    owner = {}
+    for i, u in enumerate(units):
+        for k in ml.physical_file_keys(u["path"]):
+            if k in owner:
+                union(i, owner[k])
+            else:
+                owner[k] = i
+    groups = defaultdict(list)
+    for i in range(n):
+        groups[find(i)].append(i)
+    keep, aliases = set(), []
+    for idxs in groups.values():
+        if len(idxs) == 1:
+            keep.add(idxs[0])
+            continue
+        ranked = sorted(idxs, key=lambda i: (0 if is_reference(units[i], refs) else 1,
+                                             pathkey(units[i]), i))
+        canon = ranked[0]
+        keep.add(canon)
+        for i in ranked[1:]:
+            aliases.append({"path": units[i]["path"], "kept": units[canon]["path"]})
+    aliases.sort(key=lambda a: os.path.normpath(a["path"]))
+    return [u for i, u in enumerate(units) if i in keep], aliases
+
+
 def rate(u):
     """bitrate (video, bit/s) or file size (image, bytes)."""
     if u["kind"] == "video":
@@ -2335,8 +2401,7 @@ def _main():
     if a.get("cache"):
         ml.refuse_if_photos_library(a["cache"], what="--cache")
     for r in a["roots"]:
-        if os.path.islink(r):
-            sys.exit(f"scan path is a symlink (never followed: pass the target folder instead): {r}")
+        ml.refuse_link_root(r, what="scan path")
         if not os.path.isdir(r):
             sys.exit(f"scan path is not a directory: {r} (typo? a --reference folder must exist)")
     os.makedirs(out, exist_ok=True)
@@ -2392,6 +2457,14 @@ def _main():
     files = list({f[1]: f for f in files}.values())  # a reference nested in a root is walked twice
     units, tq = build_units(files)
     units.sort(key=pathkey)  # no dependence on walk order
+    # DEDUP-PATH-ALIAS: the same physical file seen through two paths (junction,
+    # admin share, subst, bind mount, hard link) is ONE unit, never a duplicate
+    # of itself. Drop the alias units before any gate/hash/grouping; the paths
+    # are reported in plan["aliases"], plan["skipped"] and the summary.
+    units, aliases = collapse_physical_aliases(units, a["ref"])
+    for al in aliases:
+        skipped.append((al["path"], "same physical file as %s (path alias, counted once)"
+                        % al["kept"]))
     # Whole-unit gate (#88, same verdict text as the other scans): a capture
     # unit (still + Live video + sidecars) waits together when any member is
     # young or a cloud placeholder, so runs never split or half-hash a capture.
@@ -3045,6 +3118,7 @@ def _main():
                              "exclude_list_unmatched": len(unmatched)},
             "tool_versions": tool_versions(),
             "reference": a["ref"], "groups": out_groups, "related": rel,
+            "aliases": aliases,
             "skipped": [{"path": p, "reason": r} for p, r in skipped],
             "files": {u["path"]: [u["size"], u["mtime"]] for u in units}}
     if a["incremental"]:
@@ -3112,6 +3186,8 @@ def _main():
              f"(reruns resume instead of recomputing)",
              f"journal: {j_resumed} units resumed from units.jsonl, {j_wrote} recorded "
              f"(rerun the same command to resume an interrupted scan)"]
+    if aliases:
+        lines.append(f"aliases (same physical file, counted once): {len(aliases)}")
     if exclude_src:
         lines.append(f"excluded: {n_excl} file(s) via --exclude-list "
                      "(repair-first: fix with media-repair first)")

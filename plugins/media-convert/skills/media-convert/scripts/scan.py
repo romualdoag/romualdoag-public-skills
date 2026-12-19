@@ -555,22 +555,23 @@ def is_placeholder(st):
 
 def walk(roots, backup_name, include_excluded=False):
     """Yield (root_idx, root_abs, kind, abs_path); kind is 'file' or 'photoslibrary'.
-    Never follows symlinks (a symlinked root is refused, not descended into); never
-    descends into *.photoslibrary (reported once); a root inside a bundle is refused.
+    Never follows symlinks/junctions (a link/kernel-junction root is refused, not
+    descended into; the shared walk helper also prunes by directory identity so
+    junction/bind loops cannot multiply entries); never descends into
+    *.photoslibrary (reported once); a root inside a bundle is refused.
     The configured backup folder and DEFAULT_EXCLUDED_DIRS (case-insensitive) are
     skipped unless include_excluded is True."""
     for i, root in enumerate(roots):
         root = os.path.abspath(root)
         ml.refuse_if_photos_library(root, what="scan root")
-        if os.path.islink(root):
-            sys.exit("REFUSED: scan root is a symlink (not followed: pass the target folder instead): %s" % root)
-        for d, dirs, files in os.walk(root):
+        ml.refuse_link_root(root, what="scan root")
+        for d, dirs, files in ml.walk_dirs(root, sort_key=nfc):
             keep = []
-            for x in sorted(dirs, key=nfc):
+            for x in dirs:
                 full = os.path.join(d, x)
                 if x.lower().endswith(".photoslibrary"):
                     yield i, root, "photoslibrary", full
-                elif x in SKIP_DIRS or x.startswith(".") or os.path.islink(full):
+                elif x in SKIP_DIRS or x.startswith("."):
                     continue
                 elif not include_excluded and (x == backup_name or x.casefold() in DEFAULT_EXCLUDED_DIRS):
                     continue
@@ -579,7 +580,13 @@ def walk(roots, backup_name, include_excluded=False):
             dirs[:] = keep
             for f in sorted(files, key=nfc):
                 full = os.path.join(d, f)
-                if f.startswith(".") or os.path.islink(full):
+                if f.startswith("."):
+                    continue
+                try:
+                    st = os.lstat(full)
+                except OSError:
+                    continue
+                if ml.link_kind(st):
                     continue
                 if ext_of(f) in ml.VIDEO_EXT:
                     yield i, root, "file", full
@@ -759,8 +766,7 @@ def _guard_photos_library(a):
     for r in getattr(a, "reference", []) or []:
         ml.refuse_if_photos_library(r, what="--reference")
     for r in roots:
-        if os.path.islink(r):
-            sys.exit("REFUSED: scan root is a symlink (not followed: pass the target folder instead): %s" % r)
+        ml.refuse_link_root(r, what="scan root")
     return roots
 
 

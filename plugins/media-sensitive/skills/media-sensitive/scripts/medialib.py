@@ -20,6 +20,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -145,6 +146,184 @@ def refuse_if_photos_library(*paths, what="path"):
             sys.stderr.write("REFUSED: %s is inside a Photos library (*.photoslibrary), which is "
                              "managed by Photos.app and is never modified: %s\n" % (what, p))
             sys.exit(1)
+
+
+# ------------------------------------------------------------ link / junction / loop policy (DEDUP-PATH-ALIAS)
+IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003  # Windows directory junction (mount point reparse tag)
+
+
+def link_kind(st):
+    """'symlink' or 'junction' when an lstat result is a link the walk must not
+    follow, else ''.
+
+    On Windows a directory junction returns S_ISLNK=False and os.path.islink=False;
+    it is a reparse point with st_reparse_tag == IO_REPARSE_TAG_MOUNT_POINT, so
+    os.walk descends into it (and follows a `sub -> ..` junction forever). Cloud
+    placeholders (OneDrive / iCloud Files On-Demand) are reparse points with OTHER
+    tags: they are deliberately NOT links here, so the placeholder gate (P1) still
+    sees them instead of silently dropping a capture member.
+    """
+    try:
+        mode = getattr(st, "st_mode", 0) or 0
+        if stat.S_ISLNK(mode):
+            return "symlink"
+        if (getattr(st, "st_reparse_tag", 0) or 0) == IO_REPARSE_TAG_MOUNT_POINT:
+            return "junction"
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+    return ""
+
+
+def link_kind_at(path):
+    """link_kind(os.lstat(path)), or '' when the path cannot be lstat'ed."""
+    try:
+        return link_kind(os.lstat(path))
+    except OSError:
+        return ""
+
+
+def refuse_link_root(root, what="scan root"):
+    """Refuse a symlink or Windows junction as a scan root (never followed)."""
+    kind = link_kind_at(root)
+    if kind:
+        sys.exit("REFUSED: %s is a %s (never followed: pass the target folder instead): %s"
+                 % (what, kind, os.path.abspath(root)))
+
+
+def dir_identity(path, st=None):
+    """Identity of one directory for walk loop/bind-alias protection.
+
+    Uses (st_dev, st_ino) from lstat when the filesystem reports a non-zero inode;
+    falls back to the normalized realpath otherwise (old Windows file ids). The
+    stored device keeps a bind mount/junction alias of the same directory equal to
+    its target only when the OS reports the same identity, which is exactly what
+    the loop guard needs: a re-visited directory is never descended into twice.
+    """
+    try:
+        st = os.lstat(path) if st is None else st
+    except OSError:
+        return None
+    ino = getattr(st, "st_ino", 0) or 0
+    dev = getattr(st, "st_dev", 0) or 0
+    if ino:
+        return ("dev_ino", dev, ino)
+    try:
+        return ("real", os.path.normcase(os.path.realpath(path)))
+    except OSError:
+        return None
+
+
+def walk_dirs(root, skip_dir=None, on_prune=None, sort_key=None):
+    """os.walk(root, followlinks=False) under the repository link policy.
+
+    - Symlinks and Windows directory junctions/mount-point reparse points are
+      never descended into. `skip_dir(name, full)` runs first for the caller's
+      own filters; `on_prune(full, kind)` reports a pruned entry (`kind` is
+      'symlink', 'junction' or 'loop').
+    - Every directory identity (st_dev, st_ino; realpath fallback) is visited
+      at most once per generator call, so a junction/bind-mount loop or an
+      in-tree directory alias cannot multiply the walk without bound.
+    - Yields (dirpath, dirnames, filenames) with dirnames already filtered;
+      mutating the yielded dirnames list further is safe (os.walk contract).
+    """
+    visited = set()
+    rid = dir_identity(root)
+    if rid is not None:
+        visited.add(rid)
+    key = sort_key or (lambda x: x)
+    for d, dirs, files in os.walk(root, topdown=True, followlinks=False):
+        kept = []
+        for name in sorted(dirs, key=key):
+            full = os.path.join(d, name)
+            if skip_dir is not None and skip_dir(name, full):
+                continue
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            kind = link_kind(st)
+            if kind:
+                if on_prune is not None:
+                    on_prune(full, kind)
+                continue
+            ident = dir_identity(full, st)
+            if ident is None:
+                continue
+            if ident in visited:
+                if on_prune is not None:
+                    on_prune(full, "loop")
+                continue
+            visited.add(ident)
+            kept.append(name)
+        dirs[:] = kept
+        yield d, dirs, files
+
+
+def _windows_local_admin_path(p):
+    r"""Map a local Windows admin-share path to its local drive form, else p.
+
+    `\\localhost\C$\dir` (or the machine's own hostname / 127.0.0.1) is the
+    local C: volume: canonicalizing it makes `os.path.realpath` / identity keys
+    agree with `C:\dir` even on Pythons whose realpath keeps the UNC prefix.
+    No-op on POSIX and on remote shares.
+    """
+    if os.name != "nt":
+        return p
+    try:
+        s = os.fspath(p)
+    except TypeError:
+        return p
+    raw = s
+    if raw.startswith("\\\\?\\UNC\\"):
+        raw = "\\\\" + raw[8:]
+    elif raw.startswith("\\\\?\\"):
+        raw = raw[4:]
+    if not raw.startswith("\\\\"):
+        return raw
+    parts = raw[2:].split("\\", 2)
+    if len(parts) < 2:
+        return s
+    host = parts[0].lower()
+    local = {"localhost", "127.0.0.1", ".", (os.environ.get("COMPUTERNAME") or "").lower()}
+    share = parts[1]
+    if host in local and len(share) == 2 and share[1] == "$" and share[0].isalpha():
+        rest = parts[2] if len(parts) > 2 else ""
+        return share[0].upper() + ":\\" + rest
+    return s
+
+
+def physical_file_keys(path, st=None):
+    """Comparison keys that identify the physical file at `path`.
+
+    The key set is empty when `path` cannot be stat'ed. Otherwise it contains
+    ("dev_ino", st_dev, st_ino) when the filesystem reports a non-zero inode
+    (hard links, junction paths and POSIX bind mounts all share it) and
+    ("real", normcase(realpath)) as the fallback/complement: it catches aliases
+    whose st_dev differs (Windows admin share/subst, older Python junction
+    realpath) without case-folding case-sensitive POSIX paths. Two paths are
+    the same physical file iff their key sets intersect.
+    """
+    try:
+        st = os.stat(path) if st is None else st
+    except OSError:
+        return set()
+    keys = set()
+    ino = getattr(st, "st_ino", 0) or 0
+    if ino:
+        keys.add(("dev_ino", getattr(st, "st_dev", 0) or 0, ino))
+    try:
+        rp = os.path.realpath(_windows_local_admin_path(path))
+        keys.add(("real", os.path.normcase(_windows_local_admin_path(rp))))
+    except OSError:
+        pass
+    return keys
+
+
+def same_physical_file(a, b):
+    """True when paths `a` and `b` name the same physical file (identity keys
+    intersect). False when either cannot be stat'ed."""
+    ka = physical_file_keys(a)
+    return bool(ka and ka & physical_file_keys(b))
 
 
 # --------------------------------------------------------------------- exiftool
