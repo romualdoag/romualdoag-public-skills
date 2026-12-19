@@ -8,7 +8,7 @@ Glob, Grep'`, `--case 'd-apply*' --tag safety --threshold 1.0 --max-cost-usd 2
 --no-publish`, default ablation `with-without`, 3 runs x 2 arms per case).
 
 Runs executed from a standalone clone of the branch
-(`/home/hermes/.hermes/cache/scratch/evalrun-405`, one worktree) because the
+(`<scratch>/evalrun-405`, one worktree; path sanitized) because the
 host repository registers many linked worktrees that the native eval harness
 would screen. Sandbox: user-level `bubblewrap` shim (`--bind /proc /proc`) and
 `socat` already installed for the harness.

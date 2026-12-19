@@ -31,7 +31,7 @@ were **not** run here.
 | 2 | Evals structural/parity gates | `bash tests/ci/evals-gate.sh`; `python3 -I tests/test_eval_grader_parity.py` | **PASS** — 6 suites / 0 failures; grader parity 0 failures |
 | 3 | Plugin validation | `claude plugin validate --strict` on `media-repair`, `media-dedup`, `media-organize`, `media-convert` and `.` (also without `--strict`) | **PASS** — all `Validation passed`, rc 0, zero warnings (author/icons already shipped by #374/#385) |
 | 4 | Privacy grep | AGENTS.md privacy regex over `git diff origin/main` | **PASS** — empty (no output) |
-| 4 | Privacy, whole tree | Tracked + untracked + binary scan on a98e678; exiftool over the 23 tracked media fixtures | **PASS (see note)** — only the grep literal itself in docs/test scripts plus one non-personal agent workspace path in `plan/research/EVALS-REASKED-405.md:11`; 23/23 media fixtures have no GPS/Artist/Owner/Serial/Author/Copyright/Creator/Make/Model tags |
+| 4 | Privacy, whole tree | Tracked + untracked + binary scan on a98e678; exiftool over the 23 tracked media fixtures | **PASS (see note)** — only the grep literal itself in docs/test scripts plus one non-personal agent workspace path in `plan/research/EVALS-REASKED-405.md:11`, **sanitized by this PR**; 23/23 media fixtures have no GPS/Artist/Owner/Serial/Author/Copyright/Creator/Make/Model tags |
 | 5 | DEVLOG loops >= 10 with URL + licence | `check_devlog_loops` (inside `check_repo.py`); `devlog_source_counts` | **PASS** — repair 35 rows / 11 sourced; dedup 90/12; organize 89/18; convert 70/18 (all >= 10) |
 | 6 | README pt-BR / status / platforms | Root `README.md`, 4 plugin READMEs, `plugin.json`, `marketplace.json`, `SKILL.md` metadata, `CHANGELOG.md`; `check_release_packaging` | **PASS** — pt-BR READMEs; catalog status `1.0.0 - núcleo estável` for the four, preview for sensitive/consolidate; platform matrix macOS / Linux / Windows nativo; versions aligned at 1.0.0 everywhere; `[1.0.0] - 2026-12-18` CHANGELOG section |
 | 7 | Security review #377 | `plan/research/SECURITY-REVIEW-CORE-377.md`; fixes merged on main (table below); fail-before tests in `test_sec_core.py` / `test_photos_guard.py` | **PASS** — SEC-CORE-01..09 fixed, merged and covered; all blocker issues closed |
@@ -112,10 +112,11 @@ runs in repair, organize and convert. **Security review pass: APPROVE.**
 
 ## Residual observations (non-blocking)
 
-1. Whole-tree privacy scan on a98e678 flags one agent workspace scratch path in
-   `plan/research/EVALS-REASKED-405.md` (line 11, added by #412). It is a
-   generic harness directory, not a personal/user-library path; the canonical
-   diff privacy grep is empty. Optional docs cleanup can follow in a docs card.
+1. Whole-tree privacy scan on a98e678 flagged one agent workspace scratch path
+   in `plan/research/EVALS-REASKED-405.md` (line 11, added by #412): generic
+   harness directory, not a personal/user-library path. **Cleaned in this PR**
+   (path replaced with `<scratch>/evalrun-405`), so the whole-tree scan is now
+   clean too.
 2. The #373 full round ran on `bf9db22`; after #411–#414 the failing cases have
    documented targeted reruns at 1.0 and the structural/parity gates are green
    on the gate base, but no second full 50-case round was repeated. This matches
