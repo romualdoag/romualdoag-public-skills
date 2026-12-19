@@ -6,10 +6,17 @@ Gate card: #378. Scope: `media-sensitive` and `media-consolidate` at **1.0.0**
 (same checklist as R01 #60; core plugins already approved in
 `plan/research/R01-RELEASE-GATE-60.md`).
 
-**Verdict: APPROVE mitigado** — every technical gate passes on the base above.
-The owner's decisions still open in #40 (does P03 block?) and #449 (single
-`v1.0.0` scope: core-first A vs six-together B) are recorded below; this PR
-uses `Refs #378` (not `Closes`) so #378 stays open until the owner decides.
+**Verdict: BLOCK** — every R02 technical gate passes on the base above
+(suites, repo gates, validation, privacy, DEVLOG, security fixes and the full
+55/55 CI matrix are green), but the owner declared a new blocker on this
+card while the gate was running: **#450** (`CONVERT-FFMPEG-ORPHAN`, OPEN,
+media-convert: ffmpeg outlives a killed `apply.py` and `undo.py` hides the
+temp it cannot remove; "recommended before v1.0.0"). The release stays
+blocked until #450 is fixed/merged on main and a fresh gate + full matrix runs
+on that commit. The owner's decisions still open in #40 (does P03 block?) and
+#449 (single `v1.0.0` scope: core-first A vs six-together B) are also
+recorded below; this PR uses `Refs #378` (not `Closes`) so #378 stays open
+until the owner decides.
 Full behavioural evals remain suspended by the owner's order (no Claude
 model/eval invocation was made in this gate; only the free `evals/check.sh`
 gate and the deterministic `claude plugin validate` CLI check ran).
@@ -38,7 +45,7 @@ gate and the deterministic `claude plugin validate` CLI check ran).
 | 7 | Security review #430 | `plan/research/SECURITY-REVIEW-R02-430.md`; fixes merged on main (table below); fail-before tests in `tests/run_tests.py` | **PASS** — SEC-R02-01..06 fixed, merged and covered; #429 (hostname, SEC-R02-11) fixed too; all blocker issues closed; LOW SEC-R02-07..10 remain recorded as non-blocking |
 | 8 | Full evals on main | owner decision 2026-12-19 | **SUSPENDED by owner order** — no Claude haiku/sonnet model/eval run was made; free structural/parity gates are green above |
 | 9 | Full CI matrix | `gh workflow run tests --ref main -f full_matrix=true`; run **50550506906** | **PASS** — run success, **55/55 jobs success**, 0 failed, 0 skipped; details below |
-| 10 | Dependencies / pitfalls | `blocked_by` of #378; report-only PR | **OPEN owner decisions #40 and #449** — no code changed, synthetic tests only, no personal paths in shareable output, no `git stash`, no merge/tag/Release |
+| 10 | Dependencies / pitfalls | `blocked_by` of #378; report-only PR | **BLOCK — owner-declared blocker #450 OPEN**; owner decisions #40 and #449 OPEN — no code changed, synthetic tests only, no personal paths in shareable output, no `git stash`, no merge/tag/Release |
 
 ## Security review #430 — closure of SEC-R02-01..06 (and #429)
 
@@ -115,6 +122,22 @@ here for a future hardening card.
 - Informational distro matrix: `debian:stable`, `fedora:latest`,
   `archlinux:latest`, `alpine:latest`, `opensuse/tumbleweed` x all 6 plugins —
   all **success**; none outside the gate failed.
+
+## Owner-declared blocker — #450 (CONVERT-FFMPEG-ORPHAN)
+
+- Owner comment on #378 (2026-12-19T23:07:44Z, while this gate was running):
+  "New blocker: #450." Issue **#450** is OPEN (tier L, lane:convert,
+  media-convert): after a killed `apply.py`, ffmpeg children keep encoding
+  (`--jobs 1` and `--jobs 2`, native Windows evidence) and `undo.py`
+  `_sweep_encode_tmps` ignores `OSError`, reports a clean undo and leaves
+  hidden `.mcv-*.tmp.mp4` files behind; a later undo does not revisit them.
+  The issue says "Recommended before v1.0.0: it is in a core skill and the
+  undo message is wrong."
+- The R02 suites and the 55/55 matrix on 81c796d do not exercise this
+  scenario (green matrix is not proof against an untested defect, P17). No
+  duplicate issue was opened by this gate: the owner already opened #450.
+- To unblock: fix #450, merge on main, rerun the affected suites + full matrix
+  on the new main SHA and update this report.
 
 ## Pending owner decisions / residuals
 
