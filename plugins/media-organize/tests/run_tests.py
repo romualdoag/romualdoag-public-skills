@@ -272,6 +272,116 @@ def dryrun_default_tests(w):
     return r
 
 
+def sec_core_02_tests(w):
+    """SEC-CORE-02 (#391): apply never follows/overwrites a pre-planted temp.
+
+    The copy path's temp name `<dst>.media-organize-tmp` is predictable; it
+    must be created exclusively (O_EXCL) and written only via that file
+    descriptor, never with copy2/open("wb") on the existing path. Regression:
+    a symlink planted at the temp name pointing to a victim outside dest and
+    a pre-existing user file there are both refused without touching them,
+    and dst is never created. Fails on the pre-fix apply.py (victim bytes
+    overwritten, dst becomes the planted symlink).
+    """
+    import importlib.util
+    r = {}
+    lib = f"{w}/s2lib"
+    jpg(f"{lib}/P.jpg")
+    exif(f"{lib}/P.jpg", "-DateTimeOriginal=2020:01:02 10:00:03")
+
+    def fresh(tag):
+        out, dest = f"{w}/s2plan_{tag}", f"{w}/s2dest_{tag}"
+        plan, _ = run_scan(lib, dest, out)
+        op = plan["operations"][0]
+        return out, dest, os.path.abspath(op["src"]), os.path.abspath(op["dst"])
+
+    def apply_copy(out):
+        return sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+                   "--mode", "copy", "--apply"], ok=False)
+
+    # A) pre-planted symlink at the temp name -> victim outside dest
+    out, dest, src, dst = fresh("link")
+    tmp = dst + ".media-organize-tmp"
+    victim = f"{w}/s2victim.txt"
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    with open(victim, "wb") as fh:
+        fh.write(b"SECRET-VICTIM")
+    have_link = True
+    try:
+        os.symlink(victim, tmp)
+    except OSError:
+        have_link = False  # no symlink privilege (Windows without dev mode)
+    if have_link:
+        p = apply_copy(out)
+        r["SEC-CORE-02 planted temp symlink is refused before any write"] = (
+            p.returncode != 0 and "temporary target exists" in (p.stdout + p.stderr)
+            and not os.path.lexists(f"{out}/journal.jsonl"))
+        r["SEC-CORE-02 planted temp symlink leaves victim outside dest untouched"] = (
+            open(victim, "rb").read() == b"SECRET-VICTIM")
+        r["SEC-CORE-02 planted temp symlink never becomes dst"] = (
+            not os.path.lexists(dst))
+        r["SEC-CORE-02 planted temp symlink itself is left untouched"] = (
+            os.path.islink(tmp) and os.path.samefile(tmp, victim))
+    else:
+        print("SKIP SEC-CORE-02 planted symlink (%s)" % "cannot create symlinks here")
+        for name in ("refused before any write", "leaves victim outside dest untouched",
+                     "never becomes dst", "itself is left untouched"):
+            r["SEC-CORE-02 planted temp symlink %s (symlink unavailable: skipped)" % name] = True
+
+    # B) pre-existing ordinary user file at the temp name is never overwritten
+    out_b, _dest_b, _src_b, dst_b = fresh("file")
+    tmp_b = dst_b + ".media-organize-tmp"
+    os.makedirs(os.path.dirname(dst_b), exist_ok=True)
+    with open(tmp_b, "wb") as fh:
+        fh.write(b"USER-FILE-AT-TMP")
+    p = apply_copy(out_b)
+    r["SEC-CORE-02 pre-existing user file at temp name is refused"] = (
+        p.returncode != 0 and "temporary target exists" in (p.stdout + p.stderr)
+        and not os.path.lexists(f"{out_b}/journal.jsonl"))
+    r["SEC-CORE-02 pre-existing user file at temp name is untouched"] = (
+        os.path.lexists(tmp_b) and open(tmp_b, "rb").read() == b"USER-FILE-AT-TMP"
+        and not os.path.lexists(dst_b))
+
+    # C) direct do_op guard (defense in depth if preflight is bypassed)
+    spec = importlib.util.spec_from_file_location("s2_apply", f"{SCRIPTS}/apply.py")
+    assert spec is not None and spec.loader is not None
+    amod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(amod)
+    d2 = f"{w}/s2direct/2020/2020-01-02_100003.jpg"
+    os.makedirs(os.path.dirname(d2), exist_ok=True)
+    victim2 = f"{w}/s2victim2.txt"
+    with open(victim2, "wb") as fh:
+        fh.write(b"SECRET-VICTIM-2")
+    tmp2 = d2 + ".media-organize-tmp"
+    if have_link:
+        os.symlink(victim2, tmp2)
+        try:
+            amod.do_op({"src": src, "dst": d2}, "copy")
+            message = ""
+        except RuntimeError as e:
+            message = str(e)
+        r["SEC-CORE-02 do_op refuses a planted symlink at temp name"] = (
+            "temporary target exists" in message
+            and open(victim2, "rb").read() == b"SECRET-VICTIM-2"
+            and not os.path.lexists(d2) and os.path.islink(tmp2))
+    else:
+        r["SEC-CORE-02 do_op refuses a planted symlink at temp name (symlink unavailable: skipped)"] = True
+
+    # D) positive control: normal copy still works, no temp left, mtime preserved
+    out_d, _dest_d, src_d, dst_d = fresh("ok")
+    p = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out_d}/plan.json",
+            "--mode", "copy", "--apply"])
+    r["SEC-CORE-02 normal copy works and leaves no temp behind"] = (
+        os.path.isfile(dst_d) and not os.path.islink(dst_d)
+        and open(dst_d, "rb").read() == open(src_d, "rb").read()
+        and os.path.exists(src_d)
+        and not os.path.lexists(dst_d + ".media-organize-tmp")
+        and "applied: 1 group(s), 1 file(s)" in p.stdout)
+    r["SEC-CORE-02 normal copy preserves the source mtime"] = (
+        abs(os.stat(src_d).st_mtime - os.stat(dst_d).st_mtime) < 1)
+    return r
+
+
 def abbrev_287_tests():
     """#287: an abbreviated flag exits 2, never silently ignored.
 
@@ -3702,6 +3812,7 @@ def main():
     jpg(f"{lib2}/t/IMG_7777.jpg")
     _, outA2 = run_scan(lib2, dest2 + "x", f"{w}/planA2")
     loops["L12 warns about missing Takeout json"] = "extract ALL Takeout zip parts" in outA2
+    loops.update(sec_core_02_tests(w))
     loops.update(dedup_search_tests(w))
     loops.update(dedup_fixes_tests(w))
     loops.update(nsfw_tests(w))
