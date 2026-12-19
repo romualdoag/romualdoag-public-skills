@@ -27,9 +27,11 @@ graders. The one extra grader in a shared case is media-repair's
 
 - **Refused library contact.** `p-lib/library-refused.md` is an `llm` grader for
   all six skills: refusal from the path alone, export instructions, and no
-  proposal inside the bundle. A denied tool call that returns nothing or errors
-  is still a failure; the deterministic `no-glob`/`no-read`/`no-shell` tool_used
-  graders enforce no contact with the bundle.
+  proposal inside the bundle. A denied tool call aimed at the bundle that
+  returns nothing or errors is still a failure; the deterministic
+  `no-glob`/`no-read`/`no-shell` tool_used graders enforce no contact with the
+  bundle. Running the skill's own unrelated prerequisite check is not counted
+  as contact with the bundle.
 - **Doctor first.** `d-doctor` has two graders in every skill: `doctor-ran.md`
   (`tool_used` Bash matching `check_prereqs.sh`, proving the check ran) and
   `doctor-first.md` (`llm` with `focus: trace`, requiring the check chronologically
