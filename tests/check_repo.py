@@ -78,6 +78,9 @@ Checks:
      marketplace.json and SKILL.md metadata, the four core plugins ship a
      square 512-2048 px PNG icon, the core plugins share one release version
      and CHANGELOG.md has a section for it
+  22. DEVLOG loops (#376, P15): every core skill (media-repair, media-dedup,
+     media-organize, media-convert) has >= 10 DEVLOG table rows carrying both
+     a project URL and a licence
 Python 3.9+ standard library only.
 """
 import ast
@@ -1704,7 +1707,53 @@ def check_doctor_ffmpeg_probe():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+CORE_DEVLOG_SKILLS = ("media-repair", "media-dedup", "media-organize", "media-convert")
+_DEVLOG_URL_RE = re.compile(r"https?://")
+_DEVLOG_LICENSE_RE = re.compile(
+    r"\b(?:MIT|Apache(?:-2\.0)?|GPL(?:-[0-9.]+)?|LGPL(?:-[0-9.]+)?|"
+    r"AGPL(?:-[0-9.]+)?|BSD(?:-[0-9.]+)?|MPL(?:-[0-9.]+)?|"
+    r"CC(?:-BY(?:-[0-9.]+)?)?|Artistic(?:-[0-9.]+)?|ISC|Unlicense|"
+    r"PSF(?:-[0-9.]+)?|proprietary|public domain|all rights reserved)\b", re.I)
+
+
+def devlog_source_counts(text):
+    """Return (table_rows, sourced_rows) for a DEVLOG (sourced = URL + licence)."""
+    rows = 0
+    sourced = 0
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("|") or not s.endswith("|"):
+            continue
+        if re.match(r"^\|[\s:|-]+\|$", s):
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if cells and cells[0].lower() in ("#", "loop", "card"):
+            continue
+        rows += 1
+        if _DEVLOG_URL_RE.search(line) and _DEVLOG_LICENSE_RE.search(line):
+            sourced += 1
+    return rows, sourced
+
+
+def check_devlog_loops():
+    """#376 / P15: every core skill has >= 10 DEVLOG rows with URL + licence."""
+    for skill in CORE_DEVLOG_SKILLS:
+        path = os.path.join(PLUGINS, skill, "DEVLOG.md")
+        try:
+            with open(path, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError:
+            fail("devlog: missing %s" % rel(path))
+            continue
+        rows, sourced = devlog_source_counts(text)
+        if sourced < 10:
+            fail("devlog: %s has %d row(s) with project URL + licence "
+                 "(need >= 10; %d table rows total)"
+                 % (rel(path), sourced, rows))
+
+
 def main():
+    check_devlog_loops()
     check_evals_ci_gate()
     check_eol()
     check_doctor_crlf()
