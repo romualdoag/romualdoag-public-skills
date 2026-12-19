@@ -81,7 +81,15 @@ Checks:
   22. DEVLOG loops (#376, P15): every core skill (media-repair, media-dedup,
      media-organize, media-convert) has >= 10 DEVLOG table rows carrying both
      a project URL and a licence
-Python 3.9+ standard library only.
+  23. shared eval graders (#372): every canonical grader in shared/evals/ is
+     copied to the destination cases in shared/evals/targets.json with only
+     the {{skill}} placeholder rendered per skill; drift, missing copies,
+     missing declared extra graders and undeclared graders in a shared case fail
+  24. eval grader parity fixtures (tests/test_eval_grader_parity.py): synthetic
+     drift probe, canonical no-apply token regex (flag matches, injected
+     filename does not), d-doctor doctor-ran + trace-order contract and p-lib
+     llm denied-call rule across all six skills
+  Python 3.9+ standard library only.
 """
 import ast
 import filecmp
@@ -159,6 +167,69 @@ def check_shared_copies():
             if os.path.isfile(copy):
                 fail("orphan shared copy %s not listed in shared/targets.json for %s "
                      "(add it to targets.json, or remove the copy)" % (rel(copy), plugin))
+
+
+def check_shared_evals():
+    """Canonical eval graders (#372): shared/evals/<case>/graders/*.md are synced
+    into every destination case in shared/evals/targets.json, with {{skill}}
+    rendered to the destination skill. Fails on drift, missing copies, missing
+    declared skill-specific extra graders, and undeclared extra graders inside a
+    shared case.
+    """
+    evals_dir = os.path.join(SHARED, "evals")
+    targets_path = os.path.join(evals_dir, "targets.json")
+    if not os.path.isfile(targets_path):
+        fail("missing shared/evals/targets.json")
+        return
+    try:
+        with open(targets_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError) as exc:
+        fail("invalid shared/evals/targets.json: %s" % exc)
+        return
+    cases = {k: v for k, v in data.items() if not k.startswith("_")}
+    for case, config in sorted(cases.items()):
+        grader_dir = os.path.join(evals_dir, case, "graders")
+        if not os.path.isdir(grader_dir):
+            fail("missing canonical eval graders folder: shared/evals/%s/graders" % case)
+            continue
+        canonical_names = sorted(
+            name for name in os.listdir(grader_dir)
+            if name.endswith(".md") and os.path.isfile(os.path.join(grader_dir, name)))
+        if not canonical_names:
+            fail("no canonical eval graders in shared/evals/%s/graders" % case)
+            continue
+        for skill, dest_cases in sorted(config.get("destinations", {}).items()):
+            extras = config.get("extra_graders", {}).get(skill, [])
+            for dest_case in dest_cases:
+                dest_dir = os.path.join(PLUGINS, skill, "evals", dest_case, "graders")
+                case_dir = os.path.dirname(dest_dir)
+                if not os.path.isdir(case_dir):
+                    fail("missing eval case folder for %s: %s" % (skill, rel(case_dir)))
+                    continue
+                for grader in canonical_names:
+                    canonical = os.path.join(grader_dir, grader)
+                    dest = os.path.join(dest_dir, grader)
+                    expected = open(canonical, "rb").read().replace(
+                        b"{{skill}}", skill.encode("utf-8"))
+                    if not os.path.isfile(dest):
+                        fail("missing shared eval grader %s (run: python3 tools/sync_shared.py)"
+                             % rel(dest))
+                    elif open(dest, "rb").read() != expected:
+                        fail("shared eval grader differs from shared/evals/%s/graders/%s: %s "
+                             "(run: python3 tools/sync_shared.py)" % (case, grader, rel(dest)))
+                allowed = set(canonical_names) | set(extras)
+                if os.path.isdir(dest_dir):
+                    for name in sorted(os.listdir(dest_dir)):
+                        if name.endswith(".md") and name not in allowed:
+                            fail("undeclared grader in shared case %s: %s "
+                                 "(remove it or declare it under extra_graders in "
+                                 "shared/evals/targets.json)"
+                                 % (dest_case, rel(os.path.join(dest_dir, name))))
+                for extra in extras:
+                    extra_path = os.path.join(dest_dir, extra)
+                    if not os.path.isfile(extra_path):
+                        fail("missing declared extra grader: %s" % rel(extra_path))
 
 
 def parse_frontmatter(text):
@@ -1056,6 +1127,14 @@ def check_skill_contract():
         fail(msg)
 
 
+def check_eval_grader_parity():
+    """Synthetic fixtures for shared eval grader parity (#372)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_eval_grader_parity
+    for msg in test_eval_grader_parity.run_all():
+        fail(msg)
+
+
 def check_skill_context():
     """SKILL-CONTEXT (#248, #330): lean SKILL.md bodies with progressive disclosure.
 
@@ -1759,6 +1838,8 @@ def main():
     check_doctor_crlf()
     check_doctor_ffmpeg_probe()
     check_shared_copies()
+    check_shared_evals()
+    check_eval_grader_parity()
     check_doctor()
     check_shared_cache()
     check_incremental_state()
