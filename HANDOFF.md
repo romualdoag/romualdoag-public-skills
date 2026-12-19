@@ -1,10 +1,13 @@
-# HANDOFF - START HERE (state as of 2026-12-10)
+# HANDOFF - START HERE (state as of 2026-12-18, main d140358)
 
 Any agent/model: read this file, then `AGENTS.md` (contract), `plan/DECISIONS.md` (every user
-decision, do not re-ask), `plan/ROADMAP.md` (order), `plan/PITFALLS.md` (mistakes already made - P1-P17). **Work items (cards) live in GitHub, not in files:**
-board https://github.com/users/romualdoag/projects/1 , issues https://github.com/romualdoag/romualdoag-public-skills/issues
-(`gh issue view <N>`; PR with `Closes #<N>`). `plan/BACKLOG.md` is only a pointer + ID->issue map. The user writes in
-Brazilian Portuguese: answer in pt-BR. Code, comments, SKILL.md, plan files: English.
+decision, do not re-ask), `plan/ROADMAP.md` (path to R01), `plan/PITFALLS.md` (mistakes already
+made - P1-P18). **Work items (cards) live in GitHub, not in files:** board
+https://github.com/users/romualdoag/projects/1 , issues
+https://github.com/romualdoag/romualdoag-public-skills/issues (`gh issue view <N>`; if the
+Projects-classic GraphQL field fails, use `gh api repos/{owner}/{repo}/issues/<N>`; PR with
+`Closes #<N>`). `plan/BACKLOG.md` is only a pointer + snapshot map. The user writes in
+Brazilian Portuguese: answer in pt-BR. Code, comments, SKILL.md and plan files: English.
 
 Goal: portable Agent Skills (open `SKILL.md` format) that consolidate several personal photo/video
 libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups) into one
@@ -20,43 +23,70 @@ github.com/romualdoag/romualdoag-public-skills.
 - Names `YYYY-MM-DD_HHMMSS.ext` (local capture time), `_NNNN` only on same-second collision; folders `YYYY/`.
 - Duplicates: keep the best version, losers to `_duplicados/` quarantine with undo, never deleted.
 - Conversion keeps ALL original metadata; Live Photo motion files are never converted.
-- macOS AND Linux; requirements fixed by each skill's doctor (`check_prereqs.sh --json`), install only after asking.
+- Portability (decided 2026-12-18): **macOS, Linux and native Windows for the core** (media-repair,
+  media-dedup, media-organize, media-convert); media-sensitive and media-consolidate are the second
+  release and keep the native-Windows flow documented (consolidate's combined doctor needs bash).
+  WSL is supported, not required. Requirements fixed by each skill's doctor
+  (`check_prereqs.sh --json`), install only after asking. On native Windows, media-organize/
+  media-convert/media-sensitive ship `win-setup.ps1`; media-dedup and media-repair do not, so
+  install with `winget install -e --id Gyan.FFmpeg` + `winget install -e --id OliverBetz.ExifTool`
+  (or use media-organize's `win-setup.ps1` pinned portable tools) and run `py -I` from the skill
+  folder; `check_prereqs.sh` needs bash (Git Bash/WSL), otherwise verify with `ffmpeg -version`
+  and `exiftool -ver`.
 - Works in Claude Code, Codex, opencode, Hermes, Gemini CLI (`install.sh --agent ...`).
-- >= 10 improvement loops per skill confronted with existing projects, logged in `DEVLOG.md`.
+- ">= 10 improvement loops per skill confronted with existing projects, logged in `DEVLOG.md`"
+  (release gate measures real loops with URL + licence; see #376).
 - Repo contains only synthetic examples: no personal names, dates, places, paths. Run the privacy grep.
 - Be autonomous on the workflow (review, merge, launch next card); when the user says "wait", finish
   running work only. Ask only for user-owned decisions (installs, real-library actions, product choices).
 
-## 2. Status per skill (main unless noted)
-| Skill | State | Tests | What is missing (cards) |
-|---|---|---|---|
-| media-repair | released | `run_tests.py` pass | R01 gate; DEVLOG missing |
-| media-organize | scan/apply/undo, O03 O05-O07 O09-O15 merged | `run_tests.py` pass | A02 re-run #52, O08 #53, O01 #51, O02 #54, O04 #55, G1 #61, G3 #63, G4 #64, loops, R01 #60 |
-| media-dedup | **branch `wip/media-dedup`** (not in main): scan/apply/undo, D01-D05 + D11 merged there | 182 checks pass, CI green | **#70 critical FP first**, #41 perf, #71, #72, #73, #44, #38, #74, #75; then merge wip -> main; #42, #43 |
-| media-convert | scan/apply/undo, parity gate, quality report (C01-C04, C06) | 377 checks pass | A03 audit #57, C05 #45, G2 #62, R01 #60 (C07 N4b merged) |
-| media-sensitive | scan/apply/undo, real models validated on benign input, Live/HEIC excluded (S09) | 129 pass | S08 #48, S04 #46 (user labelling), S07 #50, S05 #47, S06 #49, R01 #60 |
-| media-consolidate | SPEC merged (P01 #36); user decisions P-U1..U4 in DECISIONS | - | P02 #39, P03 #40, G5 #65 |
+## 2. Status per skill (main d140358, 2026-12-18)
+All six skills are implemented in main (no skill is branch-only any more). Release decision
+(2026-12-18): **core first** - media-repair, media-dedup, media-organize, media-convert under
+R01 (#60); media-sensitive + media-consolidate in the second release under R02 (#378).
+The full CI matrix run on 2026-12-18 over this main failed in 6 jobs; each failure is an open
+card below (#379, #380, #381, #382, #383).
 
-Shared infra (main): `shared/` canonical `medialib.py`, `check_prereqs.sh`, `apple_playable.swift`
-synced by `tools/sync_shared.py` per `shared/targets.json`; `tests/check_repo.py` (consistency, doctor,
-installer tests); GitHub Actions: PRs/pushes run ubuntu + macos only (fast); the full distro matrix (debian, fedora+RPM Fusion,
-archlinux, alpine, opensuse refusal) runs on manual dispatch `gh workflow run tests -f full_matrix=true` (required for R01).
+| Skill | State | Tests | What is missing (open issues) |
+|---|---|---|---|
+| media-repair | implemented: diagnose/replace/undo, incremental, review UI, exit codes; core | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_win_native.py`; full_matrix d140358 green except alpine/fedora [#379]; local Linux 2026-12-18 0 failures | #379 (kill proof uses `ps`; red on fedora/alpine), #376 (DEVLOG loops without URL/licence), #377 (security review), #60 (R01) |
+| media-organize | implemented: scan/apply/undo, O01-O15, G1/G3/G4, incremental, review UI, iCloud Windows, `win-setup.ps1`; core | `run_tests.py` + `test_incremental.py`, `test_journal_compact.py`, `test_path_guards.py`, `test_photos_guard.py`; full_matrix d140358 green except openSUSE [#381]; local Linux 2026-12-18 0 failures | #370 (.gitattributes / CRLF), #380 (`--tz UTC` without tzdata), #381 (shared-cache test needs ffmpeg guard), #376 (DEVLOG P15), #377 (security review), #60 (R01) |
+| media-dedup | implemented in main (wip merged): scan/apply/undo, D01 keeper, thresholds, social-stamp, cache/journal guards; core. **Main carries the #367 upright-orientation keeper rule that diverges from D01** | `run_tests.py` + 17 `test_*.py` (incl. `test_keeper`, `test_parallel`, `test_social_stamp`, `test_win_native`); green in full_matrix d140358 (all distros + macOS + Windows + windows-native) | #369 (revert keeper rule + encoder-independent EXIF-rotated fixture), #352 (video/grouping performance), #372/#373 (grader parity + full evals), #376 (only 9 loops with URL+licence), #377, #60 |
+| media-convert | implemented: scan/apply/undo, parity, quality report, WAL2/WAL3, hwaccel, `win-setup.ps1`; core | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_win_native.py`; full_matrix d140358 green except macOS C-WAL3 [#383] (aborts the rest of the suite); Windows-native suite green | #383 (macOS C-WAL3 test), #372/#373 (grader parity + full evals), #376 (DEVLOG row for #363), #377, #60; post-release: #57 (A03 audit), #353 (win nvenc calib), #354 (mac videotoolbox calib) |
+| media-sensitive | implemented (0.2.0): scan/apply/undo, tie-break opt-in, `review_app`, dense sampling, jobs/resume, pinned models; second release | `run_tests.py` (626 checks at #360) + `test_real_models.py`, `test_incremental.py`, `test_photos_guard.py`; full_matrix d140358 green except alpine [#380] | #378 (R02), #371 (doctor rejects ffmpeg git/snapshot builds), #372/#373 (grader parity + full evals) |
+| media-consolidate | implemented (P02): init/doctor/scan/dry-run/apply/undo, `space_plan.py`, six stages; second release | `run_tests.py` (446 checks, per DEVLOG) + `test_harden2.py`, `test_incremental.py`, `test_win_native.py`; full_matrix d140358 green except alpine [#382] | #382 (alpine `test_win_native` + stderr discarded + only 6 checks), #378 (R02), #40 (P03 real-library audit), #371 (shared doctor) |
+
+Shared infra (main): `shared/` canonical `medialib.py`, `review_ui.py`, `check_prereqs.sh`,
+`apple_playable.swift` synced by `tools/sync_shared.py` per `shared/targets.json`;
+`tests/check_repo.py` (consistency, doctor, installer, skill/eval gates); evals suites for all
+6 skills under `plugins/<name>/evals/` with the free `check.sh` gate on 3 OS in CI and the manual
+model workflow `.github/workflows/evals.yml` (E-U1: local, on demand). GitHub Actions matrix:
+linux distros (debian, ubuntu, fedora, archlinux, alpine, opensuse refusal asserted), macos,
+windows (Git Bash, full scope on main) and windows-native (pwsh only, no bash).
 
 ## 3. Real-library evidence (counts only; details private)
 - Sample library: path in `~/media-skills-handoff-private.md` (NOT in repo). ~124k files / 139 GB:
   flat Apple export with XMP + Takeout parts 3 and 4 (pt-BR), ~9.6 GB byte-identical duplicates.
 - A02 organize baseline -> A02b after O05-O07: wrong+silent in 39 hand samples 12 -> 0; ok 87.5% -> 90.9%;
-  review 12.5% -> 9.2%; mixed-capture groups 54% -> 0. Remaining issues = cards O10-O15 (O15 merged).
+  review 12.5% -> 9.2%; mixed-capture groups 54% -> 0. Remaining findings were cards O10-O15 (all closed).
 - D02 dedup calibration: 30 real photos + 10 clips, 0 wrong verdicts with final thresholds (one HEIC safely
   "related"). Thresholds + margins in `plugins/media-dedup/skills/media-dedup/references/thresholds.md`.
-- Private audit notes live only on the user's machine (scratchpad `audit-A02/`, `audit-A01/`); never copy
-  names/paths from them into the repo.
+- #351 dedup veto re-run (Windows 11 native, 20 cores, read-only, aggregate only): 24041 files ->
+  10404 units (4720 images, 5684 videos); full scan 8h05 (videos 76%, groups 21%, images phase
+  26.5 s). Phase 1 in-library pairs: 7 `related` by veto only = 6 true duplicates on re-saved text
+  screenshots (4.7% of 127) + 1 correct local edit; Phase 2 on 140 real originals (seed 351): 0
+  duplicates lost. `LOCAL_MAX=3` / `LOCAL_TOL=32` kept; see `plan/research/CALIB-FOLLOWUP-299.md` §1.
+- Private audit notes live only on the user's machine; never copy names/paths from them into the repo.
 
-## 4. In flight at hand-off (check `gh pr list` and the board's In Progress column first)
-If a PR is open: review it (privacy grep, CI green, DoD), merge, move its issue to Done.
-- Nothing in flight. A01 (#56) closed: exact tier sound; **"same" tier merges different template documents (#70, CRITICAL - fix before any real dedup apply)**; full scan does not finish at 62k units (#41); Takeout JSON across parts (#71), keeper policy (#72), Live-partner guard (#73), video near-misses (#74), report UX (#75).
-- Last PRs this session: #35 O10-O14, #36 P01, #37 C07, #66-#69 G1-G4 (by another model, reviewed + merged).
-Stale remote branches of merged PRs may remain (`task/O15-*`, `task/S09-*`, `task/plan-*`): safe to delete.
+## 4. In flight at hand-off (2026-12-18)
+Check `gh pr list` and the board's In Progress column first; if a PR is open, review it (privacy
+grep, CI green, DoD), merge, move its issue to Done.
+- No other PR is open at this hand-off. This docs refresh is #375 (branch `task/375-docs-state`);
+  the full CI matrix run of 2026-12-18 on `d140358` failed and produced the fix cards above.
+- Everything else in main is merged; next work is the ordered path in `plan/ROADMAP.md`:
+  #369, #370, #380, #381, #379, #383, #352 -> #372 -> #373 -> #376 -> #377 -> #374 -> #60; then
+  R02 #378 (#371, #382, #40).
+- Stale remote branches/worktrees of merged PRs may remain: safe to delete only your own.
 
 ## 5. How to work (multi-agent protocol, learned in practice)
 - One card = one branch `task/<ID>-<slug>` = one git worktree = one PR. Cards in the same lane touch the
@@ -66,27 +96,51 @@ Stale remote branches of merged PRs may remain (`task/O15-*`, `task/S09-*`, `tas
   are not offered as agent types use a general-purpose agent with `model` set and paste the role rules.
 - Every agent prompt must say: read AGENTS.md + the card; DoD = tests + `python3 -I tests/check_repo.py`
   + `python3 tools/sync_shared.py --check` + privacy grep + DEVLOG row + PR + `gh pr checks --watch` green;
-  never merge; never edit plan/; never use `git stash` (shared across worktrees); never touch user media.
+  never merge; never edit plan/ (except docs-only architect cards); never use `git stash`
+  (shared across worktrees); never touch user media.
 - Gatekeeper (orchestrator) before merge: privacy grep on `gh pr diff`, look at any added delete/move/exec
   code, CI green (do not merge while CI is pending), then `gh pr merge N --squash --delete-branch`, update card.
-- New cards with a measurable real-library target must say how to measure it (re-run A01/A02/A03).
-- Gotchas seen: the session cwd can reset to $HOME (worktree creation then fails - `cd` into the repo);
-  rate limits/network drops stop agents (resume with SendMessage, work is saved); agents may leave
-  long-running shells (check `ps` for stuck processes); "flaky" CI was a real exiftool-version bug (D11) -
-  always find the root cause; Debian ships exiftool 13.25 (text-only durations), ubuntu ffmpeg 8.0.1
-  cannot decode its own libopus.
-- Dev Mac: default python3 is 3.15 (no onnxruntime wheel; media-sensitive venv uses /usr/bin/python3 3.9);
-  `ffmpeg-full` (keg-only, `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`, select with `MEDIA_CONVERT_FFMPEG`)
-  has zscale/libvmaf/ocr; libplacebo needs Vulkan (failed). Model weights are in the user cache.
+- New cards with a measurable real-library target must say how to measure it (re-run A01/A02/A03 or the
+  calibration protocol). A card that blocks release must name the release gate it blocks.
+- Gotchas seen:
+  - the session cwd can reset to $HOME (worktree creation then fails - `cd` into the repo);
+  - rate limits/network drops stop agents (resume with SendMessage, work is saved); agents may leave
+    long-running shells (check `ps` for stuck processes); "flaky" CI was a real exiftool-version bug
+    (D11) - always find the root cause;
+  - Debian ships exiftool 13.25 (text-only durations), ubuntu ffmpeg 8.0.1 cannot decode its own libopus;
+    GitHub Actions container pulls can fail on Docker Hub rate limit (429) - rerun, not code;
+  - **evals sandbox (bwrap):** local `claude plugin eval` needs a working bubblewrap sandbox plus
+    `socat` (`bwrap`/`socat` installed user-level, outside the repo). Without it every Bash call dies
+    with a bwrap/proc mount error and all cases look failed; check the sandbox first and record the
+    environment (SO, `claude` version, sandbox ok) for #373. E-U1: evals run locally on demand via the
+    `claude` CLI login (no `ANTHROPIC_API_KEY`), US$ 2 hard cap per invocation; the workflow is
+    dispatch-only and runs model jobs on ubuntu-latest (free `check.sh` gate runs on 3 OS);
+  - **ffmpeg git/snapshot builds:** `probe_ffmpeg_min` in `shared/check_prereqs.sh` only parses `N.N`
+    and rejects `2026-12-10-git-...` or `N-12345-g...`; media-sensitive's doctor then reports ffmpeg
+    missing while the other doctors accept the same binary. The pinned `win-setup.ps1` build 9.0.2
+    passes. Fix tracked in #371 (capacity probe `force_divisible_by`), blocks R02;
+  - **CRLF:** the repo has no `.gitattributes`; Git for Windows with `core.autocrlf=true` writes
+    CRLF into `.sh`/`.tsv`/`.py`/`.md`, the doctor JSON `notes` get trailing `\r` from
+    `requirements.tsv`, and scripts copied into WSL break with `$'\r': command not found`. Tracked in
+    #370 (`.gitattributes` + `\r` stripping), blocks R01; check `git ls-files --eol` before trusting
+    a Windows checkout;
+  - Dev Mac: default python3 is 3.15 (no onnxruntime wheel; media-sensitive venv uses /usr/bin/python3 3.9);
+    `ffmpeg-full` (keg-only, `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`, select with `MEDIA_CONVERT_FFMPEG`)
+    has zscale/libvmaf/ocr; libplacebo needs Vulkan (failed). Model weights are in the user cache;
+  - `gh issue view <N>` may fail on the deprecated Projects-classic GraphQL field; use
+    `gh api repos/{owner}/{repo}/issues/<N>` for the body.
 
 ## 6. Commands
 ```bash
-python3 -I plugins/<name>/tests/run_tests.py      # synthetic tests
-python3 -I tests/check_repo.py                    # repo consistency + doctor + installer tests
+python3 -I plugins/<name>/tests/run_tests.py      # synthetic tests (dedup full suite ~20-30 min; fast slices in README)
+python3 -I tests/check_repo.py                    # repo consistency + doctor + installer + skill/eval gates
 python3 tools/sync_shared.py [--check]            # after editing shared/*
 bash plugins/<name>/skills/<name>/scripts/check_prereqs.sh --json
 claude plugin validate plugins/<name> && claude plugin validate .
-git diff --cached | grep -inE '/Users/|/home/[a-z]|@gmail|Backup Fotos|Documents/'   # must be empty
+bash tests/ci/evals-gate.sh                       # free structural eval gate (all 6 suites)
+bash tests/ci/run.sh                              # CI body locally (doctor --install --yes --all + suites)
+gh workflow run tests -f full_matrix=true         # R01 full distro matrix (required for the release gate)
+# privacy grep from AGENTS.md "Before committing" - must be empty
 ```
 
 History of earlier sessions is in git log and in each plugin's `DEVLOG.md`.

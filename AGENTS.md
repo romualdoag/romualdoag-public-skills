@@ -28,7 +28,22 @@ libraries: `media-repair`, `media-organize`, `media-dedup`, `media-convert`,
    places, paths or media. Run the privacy grep in "Before committing".
 6. **Portability.** Python 3.9+ standard library + ffmpeg/ffprobe + exiftool. No pip deps
    unless a skill states otherwise (media-sensitive may need ONNX Runtime: `recommended`).
-   macOS and Linux must work; Windows via WSL.
+   Supported platforms: **macOS, Linux and native Windows** for the core skills
+   (media-repair, media-dedup, media-organize, media-convert); media-sensitive and
+   media-consolidate are the second release and document the native-Windows path in their
+   SKILL.md/references (the combined consolidate doctor needs bash). WSL is supported, not
+   required. CI enforces this: `linux` distros (debian/ubuntu/fedora/archlinux/alpine,
+   openSUSE refusal asserted), `macos`, `windows` (Git Bash) and `windows-native` (pwsh only,
+   no bash).
+   On native Windows, media-organize, media-convert and media-sensitive ship `win-setup.ps1`
+   (pinned portable ffmpeg/exiftool + tzdata); media-dedup and media-repair do not. For those
+   two, the user installs the tools with the winget ids from `requirements.tsv`
+   (`winget install -e --id Gyan.FFmpeg` for ffmpeg/ffprobe + libx264, `winget install -e --id
+   OliverBetz.ExifTool` for exiftool, optional tools from repair's
+   `references/prerequisites.md`) **or** runs media-organize's `win-setup.ps1` to get the same
+   pinned portable tools; run every script from the skill folder with `py -I`. The doctor
+   (`check_prereqs.sh`) needs bash (Git Bash/WSL), so on a PowerShell-only box verify with
+   `ffmpeg -version`, `exiftool -ver` and `py --version` instead.
 7. **Requirements are fixed by the doctor**, never ad hoc: `bash scripts/check_prereqs.sh --json`,
    show the user `install_required`/`install_all`, ask, then `--install --yes`.
 8. **Every skill has >= 10 improvement loops** confronted with existing projects, logged in
