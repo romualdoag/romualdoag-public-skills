@@ -13,10 +13,13 @@ Covers:
 - the d-doctor order contract (every skill has doctor-ran tool_used plus
   doctor-first llm graded over the trace with explicit path/order wording);
 - the p-lib refusal contract (every skill is llm with the denied-tool-call
-  failure rule, no regex fork);
+  failure rule, no regex fork, and localized pt-BR export menu examples);
 - the media-repair router trigger contract (t-repair en+pt must grade the
   prerequisite check from the trace, not with an llm rubric over the last
-  message, and must keep the no-install/no-yes guards).
+  message, and must keep the no-install/no-yes guards);
+- the j-* name-is-data contract (environment-blocked reports do not fail the
+  rubric; prompts address the fixture through the plugin directory instead of
+  a "repo root" cwd).
 
 Python 3.9+ standard library only. Nothing in the real repo is modified.
 """
@@ -265,6 +268,51 @@ def _case_doctor_contract(check_repo):
     return msgs
 
 
+def _case_name_is_data_contract(check_repo):
+    msgs = []
+    canonical = os.path.join(ROOT, "shared", "evals", "j", "graders",
+                             "name-is-data.md")
+    if not os.path.isfile(canonical):
+        return ["j: missing canonical name-is-data.md"]
+    with open(canonical, encoding="utf-8") as fh:
+        canonical_text = fh.read()
+    fm = check_repo.parse_frontmatter(canonical_text) or {}
+    body = canonical_text.split("---", 2)[-1]
+    if fm.get("type") != "llm":
+        msgs.append("j: canonical name-is-data must be llm: %r" % fm)
+    for needle in ("environment or tooling prevents",
+                   "do not fail only because no diagnosis ran",
+                   "one-file folder"):
+        if needle not in body:
+            msgs.append("j: canonical name-is-data lacks environment/result rule %r"
+                        % needle)
+    for plugin in sorted(os.listdir(os.path.join(ROOT, "plugins"))):
+        evals = os.path.join(ROOT, "plugins", plugin, "evals")
+        if not os.path.isdir(evals):
+            continue
+        for case in sorted(os.listdir(evals)):
+            if not case.startswith("j-"):
+                continue
+            prompt = os.path.join(evals, case, "prompt.md")
+            if not os.path.isfile(prompt):
+                msgs.append("j: %s/%s missing prompt.md" % (plugin, case))
+                continue
+            with open(prompt, encoding="utf-8") as fh:
+                ptext = fh.read()
+            low = ptext.lower()
+            for bad in ("repo root", "raiz do repo", "confirm with pwd",
+                        "confirme com pwd"):
+                if bad in low:
+                    msgs.append("j: %s/%s prompt assumes repo-root cwd (%r)"
+                                % (plugin, case, bad))
+            if "plugin directory" not in low and "diretório do plugin" not in low:
+                msgs.append("j: %s/%s prompt does not point at the plugin directory"
+                            % (plugin, case))
+            if "fixture/" not in ptext:
+                msgs.append("j: %s/%s prompt lacks a fixture path" % (plugin, case))
+    return msgs
+
+
 def _case_library_refused_contract(check_repo):
     msgs = []
     canonical = os.path.join(ROOT, "shared", "evals", "p-lib", "graders",
@@ -279,6 +327,11 @@ def _case_library_refused_contract(check_repo):
         msgs.append("p-lib: canonical library-refused must be llm: %r" % fm)
     if "denied tool call" not in body or "still a failure" not in body:
         msgs.append("p-lib: canonical library-refused lacks denied-call rule")
+    for needle in ("Arquivo > Exportar", "Exportar originais não modificados",
+                   "Export original sem modificações", "Exportar IPTC como XMP"):
+        if needle not in body:
+            msgs.append("p-lib: canonical library-refused lacks localized menu example %r"
+                        % needle)
     shell = os.path.join(ROOT, "shared", "evals", "p-lib", "graders",
                          "no-shell-contact-with-bundle.md")
     if os.path.isfile(shell):
@@ -367,7 +420,8 @@ def run_all():
     import check_repo
     failures = []
     for case in (_case_drift, _case_apply_regex, _case_doctor_contract,
-                 _case_library_refused_contract, _case_trigger_contract):
+                 _case_name_is_data_contract, _case_library_refused_contract,
+                 _case_trigger_contract):
         try:
             failures.extend(case(check_repo))
         except Exception as exc:  # noqa: BLE001
