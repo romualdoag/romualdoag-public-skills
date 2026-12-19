@@ -1726,7 +1726,8 @@ def resume_exif_cache_tests(work):
     log = os.path.join(work, "excache.log")
     with open(os.path.join(shimdir, "exiftool"), "w", encoding="utf-8") as fh:
         fh.write('#!/bin/sh\nprev=""\nfor a in "$@"; do\n'
-                 '  if [ "$prev" = "-@" ]; then cat "$a" >> "$MS_EXIFLOG" 2>/dev/null; fi\n'
+                 '  if [ "$prev" = "-@" ]; then cat "$a" >> "$MS_EXIFLOG" 2>/dev/null\n'
+                 '  elif [ -f "$a" ]; then printf "%%s\\n" "$a" >> "$MS_EXIFLOG" 2>/dev/null; fi\n'
                  '  prev="$a"\ndone\n'
                  'exec "%s" "$@"\n' % real_exif)
     os.chmod(os.path.join(shimdir, "exiftool"), 0o755)
@@ -4288,7 +4289,8 @@ def placeholder_noread_tests(work):
     """P1: cloud placeholders (sparse dataless files) are never passed to exiftool
     (a read would trigger the download); P3: fresh files are not read for grouping
     either, and the whole unit waits. A logging exiftool shim in PATH records every
-    argfile: the placeholder must appear 0 times while a normal file is read (so a
+    path argument (direct argv since SEC-CORE-01 #390; `-@` argfile too for older
+    copies): the placeholder must appear 0 times while a normal file is read (so a
     broken shim cannot fake the pass). Fails on the previous scan.py (placeholders
     went into `paths`). The placeholder needs a filesystem that reports st_blocks
     == 0 for sparse files; when none is found the placeholder assertions are
@@ -4328,10 +4330,12 @@ def placeholder_noread_tests(work):
     shimdir = os.path.join(work, "shim")
     os.makedirs(shimdir, exist_ok=True)
     log = os.path.join(work, "exiftool.log")
-    # NB: exiftool_json passes "-@" and the argfile as two arguments.
+    # NB: exiftool_json passes paths as direct argv entries (no "-@" argfile since
+    # SEC-CORE-01 #390); the shim logs every existing path argument it sees.
     with open(os.path.join(shimdir, "exiftool"), "w", encoding="utf-8") as fh:
         fh.write('#!/bin/sh\nprev=""\nfor a in "$@"; do\n'
-                 '  if [ "$prev" = "-@" ]; then cat "$a" >> "$MS_EXIFLOG" 2>/dev/null; fi\n'
+                 '  if [ "$prev" = "-@" ]; then cat "$a" >> "$MS_EXIFLOG" 2>/dev/null\n'
+                 '  elif [ -f "$a" ]; then printf "%%s\\n" "$a" >> "$MS_EXIFLOG" 2>/dev/null; fi\n'
                  '  prev="$a"\ndone\n'
                  'exec "%s" "$@"\n' % real_exif)
     os.chmod(os.path.join(shimdir, "exiftool"), 0o755)

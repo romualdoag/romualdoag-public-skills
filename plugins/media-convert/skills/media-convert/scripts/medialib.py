@@ -1,6 +1,6 @@
 """Shared helpers for the media-* skills (standard library only).
 
-- exiftool batch reading (one process for many files)
+- exiftool batch reading (bounded direct-argv batches, no `-@` argfile)
 - capture-date resolution with source + confidence
 - sidecar / Live Photo grouping helpers
 - capture-unit builder: one unit = one capture (references/grouping.md in
@@ -148,10 +148,74 @@ def refuse_if_photos_library(*paths, what="path"):
 
 
 # --------------------------------------------------------------------- exiftool
+# SEC-CORE-01 (#390): POSIX passes paths directly as argv entries, never through
+# a `-@` argfile. ExifTool reads each argfile line as a separate argument, so a
+# filename containing a newline split into options: a folder with `ok.jpg` and
+# `ok.jpg\n-overwrite_original\n-artist=HACKED.jpg` made a read-only scan run
+# exiftool in write mode and rewrite metadata of every file in the same chunk.
+# Direct argv has no line syntax to inject into. A relative path starting with
+# "-" would still be taken as an option, so it is anchored to an absolute path.
+# `-charset filename=utf8` (already in the command) keeps non-ASCII names working
+# on Windows/macOS. Windows keeps the UTF-8 argfile because ExifTool's Perl CLI
+# cannot take non-ASCII file names on the command line; there CR/LF paths are
+# refused outright (Win32 forbids them in file names) and a leading dash is
+# already anchored, so an argfile line can never become an option. The batch
+# keeps the command line bounded on every OS.
+EXIFTOOL_ARGV_BATCH = 100  # max paths per exiftool process (argv, no argfile)
+
+
+def _exiftool_path_arg(path):
+    """One path for exiftool's argv that can never be parsed as an option.
+
+    Only an argument starting with "-" is an option to exiftool, and no absolute
+    path starts with it: a leading dash means a relative path, which is anchored
+    with abspath. Newlines/CR need no escaping here: argv has no line protocol,
+    the name is passed through as one argument.
+    """
+    p = os.fsdecode(os.fspath(path))
+    if p.startswith("-"):
+        p = os.path.abspath(p)
+    return p
+
+
+def _run_exiftool_batch(opts, part):
+    """Run exiftool once for at most EXIFTOOL_ARGV_BATCH paths (bounded argv).
+
+    POSIX: the paths are direct argv entries, so a newline in a name is just a
+    character, never an option boundary. Windows: the Perl CLI cannot take UTF-8
+    file names on the command line (the ExifTool manual recommends the UTF-8
+    `-@` argfile there), so vetted paths go through it; a CR/LF path is refused
+    (Win32 forbids those in file names), never written as an argfile line.
+    exiftool -j always emits UTF-8: the decode is pinned so a native Windows
+    locale (cp1252) cannot mojibake non-ASCII names/tags into misses.
+    """
+    if os.name != "nt":
+        return subprocess.run(opts + part, capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+    for p in part:
+        if "\n" in p or "\r" in p:
+            raise ValueError("exiftool_json: refusing a path containing a newline or "
+                             "carriage return on Windows (SEC-CORE-01): %r" % (p,))
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".args",
+                                     encoding="utf-8") as af:
+        for p in part:
+            af.write(p + "\n")
+        argfile = af.name
+    try:
+        return subprocess.run(opts + ["-@", argfile], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace")
+    finally:
+        os.unlink(argfile)
+
+
 def exiftool_json(paths, extra=None, chunk=500, on_chunk=None):
     """Read metadata for many files with as few exiftool runs as possible.
     Returns {abs_path: {group:tag: value}}.
 
+    `chunk` is the number of paths per progress step; each step runs exiftool in
+    direct-argv batches of at most EXIFTOOL_ARGV_BATCH paths (SEC-CORE-01: no
+    `-@` argfile on POSIX, so a filename with a newline cannot inject options;
+    Windows vets the argfile paths and refuses CR/LF).
     `on_chunk(done, total)` is an optional progress hook called on the caller
     thread after every chunk merges (done files of total): stderr-only use,
     must never mutate rows. Outputs are identical with or without it.
@@ -160,31 +224,22 @@ def exiftool_json(paths, extra=None, chunk=500, on_chunk=None):
         raise RuntimeError("exiftool not found (macOS/Linux: bash scripts/check_prereqs.sh;"
                            " native Windows without Git Bash/WSL: QUICKSTART-WINDOWS.md)")
     out = {}
-    paths = list(paths)
+    paths = [_exiftool_path_arg(p) for p in paths]
+    opts = ["exiftool", "-j", "-G1", "-n", "-charset", "filename=utf8",
+            "-api", "LargeFileSupport=1", "-q", "-q"] + list(extra or EXIF_TAGS)
+    batch = max(1, min(EXIFTOOL_ARGV_BATCH, chunk))
     for i in range(0, len(paths), chunk):
         part = paths[i:i + chunk]
-        with tempfile.NamedTemporaryFile("w", delete=False, suffix=".args",
-                                         encoding="utf-8") as af:
-            for p in part:
-                af.write(p + "\n")
-            argfile = af.name
-        try:
-            cmd = ["exiftool", "-j", "-G1", "-n", "-charset", "filename=utf8",
-                   "-api", "LargeFileSupport=1", "-q", "-q"] + (extra or EXIF_TAGS) + ["-@", argfile]
-            # exiftool -j always emits UTF-8: pin the decode so a native Windows
-            # locale (cp1252) cannot mojibake non-ASCII names/tags into misses.
-            p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                               errors="replace")
+        for j in range(0, len(part), batch):
+            proc = _run_exiftool_batch(opts, part[j:j + batch])
             try:
-                rows = json.loads(p.stdout) if p.stdout.strip() else []
+                rows = json.loads(proc.stdout) if proc.stdout.strip() else []
             except json.JSONDecodeError:
                 rows = []
             for r in rows:
                 out[os.path.abspath(r.get("SourceFile", ""))] = r
-            if on_chunk is not None:
-                on_chunk(min(i + chunk, len(paths)), len(paths))
-        finally:
-            os.unlink(argfile)
+        if on_chunk is not None:
+            on_chunk(min(i + chunk, len(paths)), len(paths))
     return out
 
 

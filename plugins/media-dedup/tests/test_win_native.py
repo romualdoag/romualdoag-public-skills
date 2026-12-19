@@ -43,7 +43,7 @@ SIM_PRELUDE = (
 )
 
 FAKE_EXIFTOOL = r'''
-import json, sys
+import json, os, sys
 argv = sys.argv[1:]
 if "-ver" in argv:
     # a non-ASCII build tag: real ffmpeg -version banners echo the build path,
@@ -55,6 +55,10 @@ paths = []
 if "-@" in argv:
     with open(argv[argv.index("-@") + 1], encoding="utf-8") as fh:
         paths = [ln.rstrip("\n") for ln in fh if ln.strip()]
+else:
+    # SEC-CORE-01 (#390): paths arrive as direct argv entries now; keep only
+    # real files (options such as -charset/-api also take non-dash values).
+    paths = [a for a in argv if not a.startswith("-") and os.path.exists(a)]
 rows = [{"SourceFile": p, "File:FileType": "JPEG",
          "EXIF:ImageWidth": 64, "EXIF:ImageHeight": 48,
          "ExifIFD:DateTimeOriginal": "2023:05:06 07:08:09",
@@ -90,8 +94,9 @@ def write_jpeg(path, dto=b"2023:05:06 07:08:09\x00"):
     The EXIF DateTimeOriginal is baked in at generation time (pure python):
     stamping it afterwards via `exiftool -overwrite_original FILE` fails on
     native Windows when FILE holds non-ASCII (the Perl CLI cannot take that
-    argv), while READING the same name through a UTF-8 -@ argfile - the path
-    our scans use - works everywhere. exiftool reads FileType + dimensions +
+    argv without `-charset filename=utf8`), while READING the same name through
+    `exiftool_json` (direct argv + `-charset filename=utf8` since #390) works
+    everywhere. exiftool reads FileType + dimensions +
     the date below on every platform."""
     assert len(dto) == 20
     tiff = bytearray(b"II*\x00" + struct.pack("<I", 8))

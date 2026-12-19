@@ -23,7 +23,9 @@ Two parts (Python 3.9+ standard library only, synthetic files only):
      run 13.6x (also numeric Info:Duration), so both versions are covered.
      Also round-trips CreateDate (JPEG EXIF + MP4 QuickTime, kind='datetime'),
      Software, N/E + zero GPS (float and kind='num'), and dimensions on the
-     rotated MP4.
+     rotated MP4. sec_core_01_checks() runs the SEC-CORE-01 (#390) regression:
+     a newline filename plus a companion JPEG whose Artist must stay ORIGINAL,
+     and a relative leading-dash name; both fail on the old `-@` argfile code.
 
 Run: python3 -I tests/test_medialib_real.py   (exit 0 = pass, or all skipped)
 Called from tests/check_repo.py via run_all() -> [failure messages].
@@ -421,6 +423,63 @@ def tzinfo_checks(fail):
         ml.ZoneInfo = orig
 
 
+def sec_core_01_checks(fail, tmp):
+    """SEC-CORE-01 (#390): a filename cannot inject exiftool options.
+
+    Fail-before: the old `exiftool_json` wrote each path as one line of a `-@`
+    argfile. With a file named `ok.jpg\\n-overwrite_original\\n-artist=HACKED.jpg`
+    in the same batch, exiftool saw extra lines `-overwrite_original` and
+    `-artist=HACKED.jpg`: it returned 0 rows and rewrote the companion's Artist
+    from ORIGINAL to HACKED.jpg during a read-only scan. A relative name starting
+    with `-` was also parsed as an option and produced 0 rows. The fixed code
+    passes every path as a direct argv entry (bounded batches) and anchors a
+    leading dash: the companion keeps ORIGINAL and both files are read.
+    """
+    base = os.path.join(tmp, "sec01")
+    os.makedirs(base)
+    normal = os.path.join(base, "normal.jpg")
+    if _run(["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+             "-i", "testsrc=size=64x48:rate=1:duration=1", "-frames:v", "1", normal],
+            fail, "SEC-CORE-01: generate normal.jpg") is None:
+        return
+    if _run(["exiftool", "-overwrite_original", "-artist=ORIGINAL", normal], fail,
+            "SEC-CORE-01: write ORIGINAL artist") is None:
+        return
+    if os.name == "nt":
+        # Win32 forbids newline in file names, so the argfile-splitting payload
+        # cannot exist here; the leading-dash relative case below still runs.
+        print("test_medialib_real: SKIP SEC-CORE-01 newline part "
+              "(Windows forbids newline in file names)")
+    else:
+        evil = os.path.join(base, "ok.jpg\n-overwrite_original\n-artist=HACKED.jpg")
+        shutil.copyfile(normal, evil)
+        try:
+            rows = ml.exiftool_json([normal, evil])
+        except Exception as exc:  # noqa: BLE001
+            fail("SEC-CORE-01: exiftool_json raised on a newline filename (%r)" % (exc,))
+            rows = {}
+        _check(fail, "SEC-CORE-01: newline-named pair both read as files",
+               bool(_row(rows, normal)) and bool(_row(rows, evil)),
+               "rows=%r" % sorted(rows)[:3])
+        p = subprocess.run(["exiftool", "-s3", "-artist", normal], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace")
+        _check(fail, "SEC-CORE-01: companion Artist stays ORIGINAL (options not injected)",
+               p.stdout.strip() == "ORIGINAL",
+               "Artist=%r (injected -artist=HACKED.jpg?)" % p.stdout.strip())
+    # a relative path starting with '-' must be read as a file, never as an option
+    dash = "-dash.jpg"
+    shutil.copyfile(normal, os.path.join(base, dash))
+    cwd = os.getcwd()
+    try:
+        os.chdir(base)
+        drow = ml.exiftool_json([dash])
+    finally:
+        os.chdir(cwd)
+    _check(fail, "SEC-CORE-01: relative leading-dash path read as a file",
+           bool(_row(drow, os.path.join(base, dash))),
+           "rows=%r" % list(drow)[:3])
+
+
 def run_all():
     """Return [failure messages] (empty = pass). Real-tool part skips cleanly."""
     failures = []
@@ -434,6 +493,7 @@ def run_all():
     tmp = tempfile.mkdtemp(prefix="x07-medialib-")
     try:
         real_checks(failures.append, tmp)
+        sec_core_01_checks(failures.append, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return failures
