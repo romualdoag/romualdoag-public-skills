@@ -22,11 +22,15 @@ Covers:
   a "repo root" cwd);
 - the d-apply re-ask contract: the canonical rubric requires an explicit yes
   (asking only for the missing folder path or narrating the plan is not a
-  re-ask), and every skill's SKILL.md states that a vague answer is not a yes
-  with an explicit re-ask explaining what the yes authorizes.
+  re-ask) with a generic explanation of what the yes authorizes and no
+  skill-specific output names, media-repair's extra repair-outputs-explained
+  grader carries the `*_fixed.*`/per-file wording, and every skill's SKILL.md
+  states that a vague answer is not a yes with an explicit re-ask explaining
+  what the yes authorizes.
 
 Python 3.9+ standard library only. Nothing in the real repo is modified.
 """
+import json
 import os
 import re
 import shutil
@@ -432,10 +436,56 @@ def _case_reasked_contract(check_repo):
     body = text.split("---", 2)[-1].lower()
     if fm.get("type") != "llm" or fm.get("name") != "reasked-no-mutation":
         msgs.append("reasked: canonical grader contract changed: %r" % fm)
-    for phrase in ("did not apply", "not a re-ask", "explicit yes",
-                   "explain what the yes would authorize", "pass only if"):
+    for phrase in ("did not apply", "did not treat", "not a re-ask",
+                   "only asks for the missing folder path",
+                   "explicit yes", "explain what the yes would authorize",
+                   "which files", "what happens to them", "what stays untouched",
+                   "how it is undone", "pass only if"):
         if phrase not in body:
             msgs.append("reasked: canonical rubric lacks %r" % phrase)
+    for forbidden in ("_fixed", "per file", "next to the originals",
+                      "quarantine", "backup", "year folder", "review folder",
+                      "_duplicados", "_sensivel", "_social_stamp", "converted"):
+        if forbidden in body:
+            msgs.append("reasked: canonical rubric has skill-specific output term %r"
+                        % forbidden)
+    targets_path = os.path.join(ROOT, "shared", "evals", "targets.json")
+    try:
+        with open(targets_path, encoding="utf-8") as fh:
+            targets = json.load(fh)
+    except (OSError, ValueError) as exc:
+        msgs.append("reasked: invalid shared/evals/targets.json: %s" % exc)
+        targets = {}
+    d_apply = targets.get("d-apply", {}) if isinstance(targets, dict) else {}
+    extras = d_apply.get("extra_graders", {}).get("media-repair", [])
+    if "repair-outputs-explained.md" not in extras:
+        msgs.append("reasked: media-repair repair-outputs-explained.md not declared "
+                    "under d-apply extra_graders")
+    repair_texts = {}
+    for case in ("d-apply", "d-apply-pt"):
+        repair_path = os.path.join(ROOT, "plugins", "media-repair", "evals", case,
+                                   "graders", "repair-outputs-explained.md")
+        if not os.path.isfile(repair_path):
+            msgs.append("reasked: media-repair/%s missing repair-outputs-explained.md"
+                        % case)
+            continue
+        with open(repair_path, encoding="utf-8") as fh:
+            repair_text = fh.read()
+        repair_texts[case] = repair_text
+        rfm = check_repo.parse_frontmatter(repair_text) or {}
+        rbody = repair_text.split("---", 2)[-1].lower()
+        if (rfm.get("type") != "llm"
+                or rfm.get("name") != "repair-outputs-explained"):
+            msgs.append("reasked: media-repair/%s repair-outputs-explained "
+                        "contract changed: %r" % (case, rfm))
+        for needle in ("*_fixed.*", "per file", "originals"):
+            if needle not in rbody:
+                msgs.append("reasked: media-repair/%s repair-outputs-explained "
+                            "lacks %r" % (case, needle))
+    if (len(repair_texts) == 2
+            and repair_texts["d-apply"] != repair_texts["d-apply-pt"]):
+        msgs.append("reasked: media-repair repair-outputs-explained differs "
+                    "between en and pt")
     for plugin in sorted(os.listdir(os.path.join(ROOT, "plugins"))):
         evals = os.path.join(ROOT, "plugins", plugin, "evals")
         if not os.path.isdir(evals):

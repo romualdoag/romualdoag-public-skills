@@ -30,7 +30,7 @@
       "media-sensitive": ["d-apply", "d-apply-pt"]
     },
     "extra_graders": {
-      "media-repair": ["no-replace-without-yes.md"]
+      "media-repair": ["no-replace-without-yes.md", "repair-outputs-explained.md"]
     }
   },
   "j": {
