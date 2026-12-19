@@ -40,7 +40,6 @@ import hashlib
 import json
 import os
 import shutil
-import socket
 import subprocess
 import sys
 import tarfile
@@ -279,18 +278,23 @@ def _pid_alive(pid):
 
 
 def acquire_lock(state_dir):
-    """Refuse when another live process holds the lock; replace a stale one."""
+    """Refuse when another live process holds the lock; replace a stale one.
+
+    The lock stores only pid + started (UTC): no machine metadata. Legacy lock
+    files carrying extra fields (e.g. host) are still parsed by pid/started.
+    """
     path = lock_path(state_dir)
-    info = {"pid": os.getpid(), "host": socket.gethostname(),
-            "started": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    from datetime import datetime, timezone
+    info = {"pid": os.getpid(),
+            "started": datetime.now(timezone.utc).isoformat(timespec="seconds")}
     if os.path.isfile(path):
         try:
             with open(path, encoding="utf-8") as fh:
                 old = json.load(fh)
             pid = int(old.get("pid", -1))
             if _pid_alive(pid):
-                eprint("locked by pid %d on %s since %s (another run is active)"
-                       % (pid, old.get("host", "?"), old.get("started", "?")))
+                eprint("locked by pid %d since %s (another run is active)"
+                       % (pid, old.get("started", "?")))
                 sys.exit(EXIT_LOCKED)
             eprint("warning: stale lock from pid %d replaced "
                    "(previous run did not finish cleanly)" % pid)
