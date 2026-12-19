@@ -555,7 +555,10 @@ def out_inside_src(src_abs, out_abs):
 
 def main():
     a = parse_args(sys.argv[1:])
-    tz = ml.tzinfo(a["tz"])
+    try:
+        tz = ml.tzinfo(a["tz"])
+    except (ValueError, RuntimeError) as exc:
+        sys.exit(str(exc))
     dest = os.path.abspath(a["dest"])
     out = os.path.abspath(a["out"])
     for s in a["src"]:

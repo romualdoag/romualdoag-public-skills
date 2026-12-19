@@ -553,7 +553,10 @@ def main():
             sheets = True
         i += 1
     jobs = _parse_jobs(jobs_arg)
-    tz = ml.tzinfo(tzname)
+    try:
+        tz = ml.tzinfo(tzname)
+    except (ValueError, RuntimeError) as exc:
+        sys.exit(str(exc))
     plan = json.load(open(os.path.join(plan_dir, "plan.json"), encoding="utf-8"))
     rows = list(csv.DictReader(open(os.path.join(plan_dir, "review.csv"), encoding="utf-8")))
     rows = [r for r in rows if r["status"] in ("suspicious", "undated", "low-confidence")]

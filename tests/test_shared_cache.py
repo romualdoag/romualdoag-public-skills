@@ -169,7 +169,10 @@ def t_sha256_cached(fail, tmp):
 
 def t_exiftool_cached(fail, tmp):
     if not shutil.which("exiftool"):
-        print("skip exiftool cache test (no exiftool)")
+        print("SKIP: exiftool not installed (exiftool cache test)")
+        return
+    if not shutil.which("ffmpeg"):
+        print("SKIP: ffmpeg not installed (exiftool cache test)")
         return
     p = os.path.join(tmp, "e.jpg")
     import subprocess
@@ -177,7 +180,7 @@ def t_exiftool_cached(fail, tmp):
                         "-f", "lavfi", "-i", "color=red:size=32x24", "-frames:v", "1", p],
                        capture_output=True)
     if r.returncode != 0:
-        print("skip exiftool cache test (no ffmpeg)")
+        print("SKIP: ffmpeg could not generate the fixture (exiftool cache test)")
         return
     _old(p)
     c = ml.SharedCache(os.path.join(tmp, "c.sqlite3"))
@@ -477,7 +480,7 @@ def t_prune(fail, tmp):
 
 def t_symlink_exif(fail, tmp):
     if not shutil.which("exiftool") or not shutil.which("ffmpeg"):
-        print("skip symlink exif cache test (no exiftool/ffmpeg)")
+        print("SKIP: exiftool/ffmpeg not installed (symlink exif cache test)")
         return
     import subprocess
     p = os.path.join(tmp, "e.jpg")
@@ -485,7 +488,7 @@ def t_symlink_exif(fail, tmp):
                         "-f", "lavfi", "-i", "color=red:size=32x24", "-frames:v", "1", p],
                        capture_output=True)
     if r.returncode != 0:
-        print("skip symlink exif cache test (no ffmpeg)")
+        print("SKIP: ffmpeg could not generate the fixture (symlink exif cache test)")
         return
     _old(p)
     link = os.path.join(tmp, "link.jpg")

@@ -389,10 +389,43 @@ def real_checks(fail, tmp):
            "hooked=%d plain=%d" % (len(hooked), len(rows)))
 
 
+def tzinfo_checks(fail):
+    """#380: UTC/Z/fixed offsets resolve without tzdata; IANA names need the
+    database and fail with an actionable message instead of a raw traceback."""
+    class _NoTZDB:
+        def __init__(self, name):
+            raise RuntimeError("No time zone found with key %s" % name)
+
+    orig = ml.ZoneInfo
+    ml.ZoneInfo = _NoTZDB
+    try:
+        for label, want in (("UTC", dt.timedelta(0)), ("Z", dt.timedelta(0)),
+                            ("+00:00", dt.timedelta(0)), ("+03:00", dt.timedelta(hours=3)),
+                            ("-02:30", dt.timedelta(hours=-2, minutes=-30))):
+            try:
+                tz = ml.tzinfo(label)
+                off = tz.utcoffset(dt.datetime(2020, 1, 1))
+            except Exception as exc:  # noqa: BLE001
+                fail("tzinfo(%r) must work without tzdata, raised %r" % (label, exc))
+                continue
+            _check(fail, "tzinfo(%r) resolves to fixed offset %s" % (label, want),
+                   off == want, repr(off))
+        try:
+            ml.tzinfo("America/Sao_Paulo")
+            fail("tzinfo(IANA) with no tzdata must fail")
+        except Exception as exc:  # noqa: BLE001
+            msg = str(exc).lower()
+            _check(fail, "tzinfo(IANA) error mentions tzdata and how to install it",
+                   "tzdata" in msg and "install" in msg, repr(str(exc)))
+    finally:
+        ml.ZoneInfo = orig
+
+
 def run_all():
     """Return [failure messages] (empty = pass). Real-tool part skips cleanly."""
     failures = []
     fixture_checks(failures.append)
+    tzinfo_checks(failures.append)
     missing = _missing_tools()
     if missing:
         print("test_medialib_real: SKIP real exiftool checks (missing: %s)"

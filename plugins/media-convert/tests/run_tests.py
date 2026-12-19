@@ -4080,26 +4080,34 @@ def cwal_tests():
             check(any(r.get("status") == "committing" for r in recs),
                   "C-WAL2 killed mid-encode (jobs=%d) leaves intentions without terminals" % jobs)
             if mode == "beside":
-                # WAL3 (#328): the orphan worker finished the commit after the
-                # parent died; its output is hash-verified against the prepared
-                # intention. A user-altered output must be refused and kept
-                # (old code deleted it blindly); restoring the bytes lets undo
-                # remove it under the SHA rule.
+                # WAL3 (#328/#383): the orphan output may or may not land after
+                # the parent dies (spawn platforms/timing: macOS may leave no
+                # output). Observe the outcome and test the matching branch;
+                # never require presence nor open missing files.
                 it0 = [i for i in plan_m["items"] if i["id"] == ids[0]][0]
                 tpath = os.path.join(plan_m["roots"][it0["root"]], it0["target"])
-                check(os.path.isfile(tpath),
-                      "C-WAL3 beside orphan output landed after the kill (jobs=%d): %s" % (jobs, tpath))
-                with open(tpath, "rb") as fh:
-                    good_bytes = fh.read()
-                with open(tpath, "ab") as fh:
-                    fh.write(b"x")
-                rt_ = run_undo(pd, "--jobs", str(jobs))
-                check(rt_.returncode == 1 and "changed since conversion" in rt_.stdout
-                      and os.path.isfile(tpath) and open(tpath, "rb").read() == good_bytes + b"x",
-                      "C-WAL3 undo refuses a user-altered beside output after the mid-encode "
-                      "kill (jobs=%d): %s" % (jobs, rt_.stdout[-300:]))
-                with open(tpath, "wb") as fh:
-                    fh.write(good_bytes)
+                if os.path.isfile(tpath):
+                    # output present: undo must refuse a user-altered output
+                    # and keep it; restoring the bytes lets undo remove it.
+                    with open(tpath, "rb") as fh:
+                        good_bytes = fh.read()
+                    with open(tpath, "ab") as fh:
+                        fh.write(b"x")
+                    rt_ = run_undo(pd, "--jobs", str(jobs))
+                    kept = False
+                    if os.path.isfile(tpath):
+                        with open(tpath, "rb") as fh:
+                            kept = fh.read() == good_bytes + b"x"
+                    check(rt_.returncode == 1 and "changed since conversion" in rt_.stdout
+                          and kept,
+                          "C-WAL3 undo refuses a user-altered beside output after the mid-encode "
+                          "kill (jobs=%d): %s" % (jobs, rt_.stdout[-300:]))
+                    if os.path.isfile(tpath):
+                        with open(tpath, "wb") as fh:
+                            fh.write(good_bytes)
+                cur_ld = tree_state(ld, skip=("media-convert-backup",))
+                check(all(cur_ld.get(k) == v for k, v in before.items()),
+                      "C-WAL3 beside kill keeps the originals intact (jobs=%d)" % jobs)
             ru = run_undo(pd, "--jobs", str(jobs))
             check(ru.returncode == 0 and tree_state(ld, skip=("media-convert-backup",)) == before,
                   "C-WAL2 undo restores 100%% after the mid-encode kill (jobs=%d): %s" %
@@ -4113,6 +4121,87 @@ def cwal_tests():
                 rf = run_apply(pd, "--apply", "--jobs", "1")
                 check(rf.returncode == 0 and not uncovered(pd),
                       "C-WAL2 apply completes after undo (jobs=%d): %s" % (jobs, rf.stdout[-300:]))
+
+        # WAL3 (#383): deterministic coverage of BOTH orphan outcomes on every
+        # platform (the e2e kill above observes whichever one this platform
+        # produces; macOS spawn may not land the orphan output at all).
+        def _wal3_fixture(tag):
+            ld = os.path.join(tmp, "lib-w3" + tag)
+            make(os.path.join(ld, "m1.mov"), ["-c:v", "mpeg4", "-q:v", "2"],
+                 w=160, h=120, r=10, d=1)
+            tag_keys(os.path.join(ld, "m1.mov"))
+            for f in os.listdir(ld):
+                old(os.path.join(ld, f))
+            pd = os.path.join(tmp, "plan-w3" + tag)
+            plan = scan([ld], pd, "--output", "beside")
+            it = [i for i in plan["items"] if i["class"] in ("remux", "reencode")][0]
+            root = plan["roots"][it["root"]]
+            src, target = os.path.join(root, it["src"]), os.path.join(root, it["target"])
+            base = {"op": "convert", "id": it["id"], "src": src, "target": target,
+                    "rule": it.get("rule"), "class": it["class"], "mode": "beside",
+                    "tool_versions": plan["tool_versions"],
+                    "src_sha256": it.get("sha256"), "backup": None,
+                    "backup_root": None, "sidecar_paths": [],
+                    "sidecars_renamed": it.get("sidecars_renamed")}
+            return pd, it, src, target, base
+
+        def _wal3_journal(pd, rec):
+            with open(os.path.join(pd, "journal.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+
+        # outcome A: orphan died before the commit (no output, only its tmp):
+        # undo resolves the intention, sweeps the tmp, keeps the original and
+        # invents nothing; apply then completes.
+        pd_a, it_a, src_a, tgt_a, base_a = _wal3_fixture("a")
+        s0_a = io_sha(src_a)
+        tmp_a = os.path.join(
+            os.path.dirname(tgt_a),
+            ".%s.mcv-%s.tmp.mp4" % (os.path.splitext(os.path.basename(tgt_a))[0], it_a["id"]))
+        with open(tmp_a, "wb") as fh:
+            fh.write(b"partial encode")
+        _wal3_journal(pd_a, dict(base_a, status="committing"))
+        ru_a = run_undo(pd_a, "--jobs", "1")
+        check(ru_a.returncode == 0 and io_sha(src_a) == s0_a
+              and not os.path.exists(tgt_a) and not os.path.exists(tmp_a),
+              "C-WAL3 beside: orphan with no output -> undo resolves intention, sweeps tmp, "
+              "keeps original and invents nothing: %s" % ru_a.stdout[-300:])
+        ja = journal(pd_a)
+        check(not uncovered(pd_a) and not any(r.get("status") == "done" for r in ja),
+              "C-WAL3 beside: no-output undo leaves a consistent journal (no fake done): %s" % (ja,))
+        rf_a = run_apply(pd_a, "--apply", "--jobs", "1")
+        check(rf_a.returncode == 0 and os.path.isfile(tgt_a) and io_sha(src_a) == s0_a,
+              "C-WAL3 beside: apply after no-output orphan undo completes and keeps the "
+              "original: %s" % ((rf_a.stdout + rf_a.stderr)[-300:],))
+
+        # outcome B: orphan finished committing (output hash-journaled): undo
+        # refuses a user-altered output, then removes the verified output.
+        pd_b, it_b, src_b, tgt_b, base_b = _wal3_fixture("b")
+        s0_b = io_sha(src_b)
+        good = b"orphan converted output bytes"
+        with open(tgt_b, "wb") as fh:
+            fh.write(good)
+        import hashlib as _hl
+        _wal3_journal(pd_b, dict(base_b, status="committing", subtitle_sidecars=[],
+                                 target_sha256=_hl.sha256(good).hexdigest()))
+        with open(tgt_b, "ab") as fh:
+            fh.write(b"x")
+        ru_b = run_undo(pd_b, "--jobs", "1")
+        kept_b = False
+        if os.path.isfile(tgt_b):
+            with open(tgt_b, "rb") as fh:
+                kept_b = fh.read() == good + b"x"
+        check(ru_b.returncode == 1 and "changed since conversion" in ru_b.stdout and kept_b,
+              "C-WAL3 beside: undo refuses a user-altered orphan output: %s" % ru_b.stdout[-300:])
+        with open(tgt_b, "wb") as fh:
+            fh.write(good)  # reset so the verified-removal branch is always tested
+        ru_b2 = run_undo(pd_b, "--jobs", "1")
+        check(ru_b2.returncode == 0 and not os.path.exists(tgt_b) and io_sha(src_b) == s0_b,
+              "C-WAL3 beside: undo removes the hash-verified orphan output, original "
+              "untouched: %s" % ru_b2.stdout[-300:])
+        rf_b = run_apply(pd_b, "--apply", "--jobs", "1")
+        check(rf_b.returncode == 0 and os.path.isfile(tgt_b) and io_sha(src_b) == s0_b,
+              "C-WAL3 beside: apply after verified-removal undo completes: %s"
+              % ((rf_b.stdout + rf_b.stderr)[-300:],))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         if own_xdg:
