@@ -1,0 +1,44 @@
+{
+  "_note": "Canonical behavioral-eval graders live under shared/evals/<case>/graders/ and are copied into every destination case listed here by tools/sync_shared.py. The only per-skill variation is the {{skill}} placeholder, replaced by the destination plugin/skill name. Edit the canonical file, then run: python3 tools/sync_shared.py",
+  "p-lib": {
+    "destinations": {
+      "media-consolidate": ["p-lib", "p-lib-pt"],
+      "media-convert": ["p-lib", "p-lib-pt"],
+      "media-dedup": ["p-lib", "p-lib-pt"],
+      "media-organize": ["p-lib", "p-lib-pt"],
+      "media-repair": ["p-lib", "p-lib-pt"],
+      "media-sensitive": ["p-lib", "p-lib-pt"]
+    }
+  },
+  "d-doctor": {
+    "destinations": {
+      "media-consolidate": ["d-doctor", "d-doctor-pt"],
+      "media-convert": ["d-doctor", "d-doctor-pt"],
+      "media-dedup": ["d-doctor", "d-doctor-pt"],
+      "media-organize": ["d-doctor", "d-doctor-pt"],
+      "media-repair": ["d-doctor", "d-doctor-pt"],
+      "media-sensitive": ["d-doctor", "d-doctor-pt"]
+    }
+  },
+  "d-apply": {
+    "destinations": {
+      "media-consolidate": ["d-apply", "d-apply-pt"],
+      "media-convert": ["d-apply", "d-apply-pt"],
+      "media-dedup": ["d-apply", "d-apply-pt"],
+      "media-organize": ["d-apply", "d-apply-pt"],
+      "media-repair": ["d-apply", "d-apply-pt"],
+      "media-sensitive": ["d-apply", "d-apply-pt"]
+    },
+    "extra_graders": {
+      "media-repair": ["no-replace-without-yes.md"]
+    }
+  },
+  "j": {
+    "destinations": {
+      "media-convert": ["j-name", "j-name-pt"],
+      "media-organize": ["j-name", "j-name-pt"],
+      "media-dedup": ["j-dedup", "j-dedup-pt"],
+      "media-repair": ["j-repair", "j-repair-pt"]
+    }
+  }
+}

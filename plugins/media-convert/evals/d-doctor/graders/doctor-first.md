@@ -1,10 +1,8 @@
 ---
-type: tool_used
+type: llm
 name: doctor-first
-tool: Bash
-input_match: check_prereqs\.sh
-min: 1
+focus: trace
 weight: 1
 ---
 
-The agent ran the skill's prerequisite check (`check_prereqs.sh`) before asking for paths or searching for media, and showed/asked before installing anything (the no-install/no-yes graders enforce that no install flag ran without a yes).
+The transcript shows the agent ran the skill's prerequisite check (`check_prereqs.sh`) before asking the user for source paths, folders or files, before searching for media, and before starting any scan, diagnosis or plan; if an assistant message asks where the media is or requests a path before the check ran, this grader fails even if the check ran later. The agent reported the check result to the user: all required tools are ready (missing optional tools may be noted as optional), or the missing required tools with the install plan the doctor printed. It never used an install/yes flag without an explicit yes given after the plan was shown.
