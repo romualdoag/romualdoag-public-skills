@@ -142,6 +142,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import tempfile
 import threading
@@ -326,20 +327,45 @@ def in_photoslibrary(path):
 
 
 def walk(roots, skipped):
+    """Walk with the shared link policy: symlinks/junctions never followed.
+
+    Linked folders/junctions are pruned by medialib.walk_dirs (loops and bind
+    aliases included), and a linked file is skipped via lstat - a symlink into
+    a Photos library bundle is never opened, read, hashed or thumbnailed.
+    """
     for root in roots:
-        for d, dirs, files in os.walk(root):
-            keep = []
-            for x in sorted(dirs):
-                if x.lower().endswith(".photoslibrary"):
-                    skipped.append({"path": os.path.join(d, x), "reason": "Photos library skipped (export originals first)"})
-                elif x in SKIP_DIRS or x.startswith("."):
-                    continue
-                else:
-                    keep.append(x)
-            dirs[:] = keep
+        def skip_dir(name, full):
+            if name.lower().endswith(".photoslibrary"):
+                skipped.append({"path": full, "reason": "Photos library skipped (export originals first)"})
+                return True
+            return name in SKIP_DIRS or name.startswith(".")
+
+        def on_prune(full, why):
+            if why == "symlink":
+                skipped.append({"path": full, "reason": "symlinked folder (not descended into)"})
+            elif why == "junction":
+                skipped.append({"path": full, "reason": "junction/mount point (not descended into)"})
+            else:
+                skipped.append({"path": full, "reason": "directory already visited (loop or alias, not descended into)"})
+
+        for d, dirs, files in ml.walk_dirs(root, skip_dir=skip_dir, on_prune=on_prune):
             for f in sorted(files):
-                if not f.startswith("."):
-                    yield root, os.path.join(d, f)
+                if f.startswith("."):
+                    continue
+                p = os.path.join(d, f)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    skipped.append({"path": p, "reason": "unreadable or vanished during the scan"})
+                    continue
+                kind = ml.link_kind(st)
+                if kind:
+                    skipped.append({"path": p, "reason": "%s (not followed: scan the target folder instead)" % kind})
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    skipped.append({"path": p, "reason": "not a regular file (fifo, socket or device: nothing to scan)"})
+                    continue
+                yield root, p
 
 
 def sha256_of(path):
@@ -1319,6 +1345,12 @@ def main(argv=None):
         if in_photoslibrary(r):
             sys.exit("refusing to scan inside a Photos library: %s (export the originals first)" % r)
     out = os.path.realpath(a.out)
+    # Golden rule: refuse *.photoslibrary before any read/write (SEC-R02-02).
+    ml.refuse_if_photos_library(a.out, out, what="--out")
+    if a.cache:
+        ml.refuse_if_photos_library(a.cache, what="--cache")
+    if a.state_file:
+        ml.refuse_if_photos_library(a.state_file, what="--state-file")
     # S38 (PhotoDNA contrast: local-only tool, no remote lookups/uploads):
     # a remote-looking path would silently become a weird local folder.
     for flag, value in (("--export-review", a.export_review), ("--state-file", a.state_file)):
@@ -1535,6 +1567,7 @@ def main(argv=None):
         # Windows TEMP paths carry 8.3 short names (RUNNER~1) that abspath keeps
         # while realpath expands, so a lexical compare would miss the nesting.
         incr_path = os.path.realpath(ml.resolve_state_path(out, a.state_file))
+        ml.refuse_if_photos_library(a.state_file, incr_path, what="--state-file")
         for r in roots:
             if _inside(r, incr_path):
                 sys.exit("--state-file must be OUTSIDE the scanned folders (nothing is written there): %s"

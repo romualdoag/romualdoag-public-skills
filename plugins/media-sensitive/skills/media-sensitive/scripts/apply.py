@@ -78,8 +78,10 @@ def in_photoslibrary(path):
 
 
 def is_under(path, folder):
-    path, folder = os.path.abspath(path), os.path.abspath(folder)
-    return path == folder or path.startswith(folder.rstrip(os.sep) + os.sep)
+    # PATH-P11 / SEC-R02-01: realpath + NFC + casefold via the shared helper
+    # (a reference folder spelled with different case/NFD bytes, or reached
+    # through a symlink, still protects its files).
+    return ml.path_inside(path, folder)
 
 
 def read_journal(path):
@@ -398,6 +400,7 @@ def purge(a):
     if not a.journal:
         sys.exit("--purge-quarantine needs --journal FILE")
     journal = os.path.abspath(a.journal)
+    ml.refuse_if_photos_library(a.journal, journal, what="--journal")
     live = live_records(read_journal(journal))
     cands, notes = [], []
     for dst, r in sorted(live.items()):
@@ -643,12 +646,14 @@ def main(argv=None):
             sys.exit("refusing --dest inside a Photos library or a reference folder: %s" % dest)
 
     plan_path = os.path.abspath(a.plan)
+    ml.refuse_if_photos_library(a.plan, plan_path, what="--plan")
     with open(plan_path, encoding="utf-8") as fh:
         plan = json.load(fh)
     if plan.get("tool") != "media-sensitive" or plan.get("schema") != 1:
         sys.exit("not a media-sensitive plan.json (schema 1)")
     refs += [os.path.abspath(r) for r in plan.get("settings", {}).get("references", [])]
     journal = os.path.abspath(a.journal) if a.journal else os.path.join(os.path.dirname(plan_path), "journal.jsonl")
+    ml.refuse_if_photos_library(a.journal, journal, what="--journal")
     live = live_records(read_journal(journal))
     for r in live.values():
         ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")

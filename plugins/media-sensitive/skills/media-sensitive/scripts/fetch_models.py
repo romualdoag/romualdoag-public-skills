@@ -91,34 +91,73 @@ def cached_ok(models_dir, entry):
     return verify_file(model_path(models_dir, entry), entry.get("sha256"), entry.get("size"))
 
 
+def _create_temp(dest):
+    """Create an exclusive hidden temp next to `dest`; never follows or reuses a link."""
+    parent = os.path.dirname(dest) or "."
+    base = os.path.basename(dest)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    if hasattr(os, "O_BINARY"):
+        flags |= os.O_BINARY
+    for _ in range(32):
+        tmp = os.path.join(parent, ".%s.%s.part" % (base, os.urandom(8).hex()))
+        try:
+            fd = os.open(tmp, flags, 0o600)
+            return tmp, fd
+        except FileExistsError:
+            continue
+    raise OSError("could not create a unique temporary download file in %s" % parent)
+
+
 def download(url, dest, sha256, size=None, progress=None):
-    """Stream to dest.part, verify, then rename. Raises ValueError on any mismatch.
-    progress(done_bytes, total_bytes_or_None) fires after every chunk (the caller
-    throttles); totals are unknown only for unpinned sizes."""
+    """Stream to an exclusive hidden temp, verify, then rename. Raises ValueError on
+    any mismatch. progress(done_bytes, total_bytes_or_None) fires after every chunk
+    (the caller throttles); totals are unknown only for unpinned sizes."""
     scheme = urllib.parse.urlparse(url).scheme
     if scheme not in ALLOWED_SCHEMES:
         raise ValueError("refusing URL scheme %r" % scheme)
     os.makedirs(os.path.dirname(dest), exist_ok=True)
-    part = dest + ".part"
+    # Refuse a pre-planted/legacy predictable part path (file or symlink) fail-closed:
+    # the new download never uses or removes it.
+    legacy = dest + ".part"
+    if os.path.lexists(legacy):
+        raise ValueError("temporary download path already exists (refusing to reuse it): %s" % legacy)
     h = hashlib.sha256()
     total = 0
+    tmp = None
+    fd = None
     req = urllib.request.Request(url, headers={"User-Agent": "media-sensitive-fetch"})
     try:
-        with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
-            for block in iter(lambda: resp.read(1 << 20), b""):
-                h.update(block)
-                total += len(block)
-                out.write(block)
-                if progress is not None:
-                    progress(total, size)
+        tmp, fd = _create_temp(dest)
+        with os.fdopen(fd, "wb") as out:
+            fd = None
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                for block in iter(lambda: resp.read(1 << 20), b""):
+                    total += len(block)
+                    if size is not None and total > size:
+                        raise ValueError("download exceeds pinned size %d bytes" % size)
+                    h.update(block)
+                    out.write(block)
+                    if progress is not None:
+                        progress(total, size)
         if size is not None and total != size:
             raise ValueError("size %d != pinned %d" % (total, size))
         if sha256 and h.hexdigest() != sha256:
             raise ValueError("SHA-256 mismatch (got %s, pinned %s)" % (h.hexdigest(), sha256))
-        os.replace(part, dest)
+        os.replace(tmp, dest)
+        tmp = None
     except Exception:
-        if os.path.exists(part):
-            os.remove(part)
+        if fd is not None:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
         raise
 
 
