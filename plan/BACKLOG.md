@@ -1,4 +1,4 @@
-# BACKLOG - MOVED to GitHub Issues + Project (updated 2026-12-18)
+# BACKLOG - MOVED to GitHub Issues + Project (updated 2026-12-19)
 
 **Do not add or update cards in this file.** Work items live in GitHub:
 - Board: https://github.com/users/romualdoag/projects/1 (columns Todo / In Progress / Done)
@@ -10,35 +10,26 @@ Deps/tier. Read it with `gh issue view <N>` (if the Projects-classic GraphQL fie
 (`gh project item-edit`) instead of editing files. New work = new issue (same template, no personal data).
 Finished cards up to 2026-12-10 are in git history of this file (`git log -p plan/BACKLOG.md`) and in each plugin's DEVLOG.
 
-## Open cards on 2026-12-18 (snapshot; ordered path in plan/ROADMAP.md)
-GitHub is still the source of truth. Release decision 2026-12-18: core first (R01 #60), then
-media-sensitive + media-consolidate (R02 #378).
+## Open cards on 2026-12-19 (snapshot; ordered path in plan/ROADMAP.md)
+GitHub is still the source of truth. R01 (#60) is approved and closed by #420 (gate report on
+a98e678); the only open cards are R02 #378, the owner's post-release/audit cards #40/#57/#353/#354
+and #418 (this final docs PR, closing).
 
-| Issue | Card | Tier | Lane | Gate |
+| Issue | Card | Tier | Lane | Gate/Status |
 |---|---|---|---|---|
-| #369 | DEDUP-KEEPER-REVERT-367: revert keeper orientation rule, fix EXIF-rotated fixture | tier:M | dedup | blocks R01 |
-| #370 | REPO-EOL: `.gitattributes`, CRLF in `.sh`/`.tsv`, doctor `\r` | tier:M | shared | blocks R01 |
-| #372 | EVALS-GRADER-PARITY: common eval graders across the 6 skills | tier:M | cross-cutting | blocks R01 |
-| #373 | EVALS-CORE-FULL-RUN: full core evals on final main (haiku + sonnet) | tier:M | audits | blocks R01 |
-| #374 | RELEASE-CORE-PACKAGING: version, CHANGELOG, tag/Release, author/icon, README status | tier:M | cross-cutting | blocks R01 |
-| #375 | DOCS-STATE-REFRESH: HANDOFF, AGENTS rule 6, DECISIONS, ROADMAP/BACKLOG | tier:L | cross-cutting | blocks R01 |
-| #376 | DEVLOG-P15-CORE: loops with URL + licence; missing DEVLOG rows #334/#363 | tier:M | cross-cutting | blocks R01 |
-| #377 | SECURITY-REVIEW-CORE: gatekeeper review of the 4 core skills | tier:L | audits | blocks R01 |
-| #379 | CI-REPAIR-PS: kill proof avoids system `ps` (fedora/alpine) | tier:M | cross-cutting | blocks R01 |
-| #380 | TZ-UTC-NO-TZDATA: UTC/offset without tzdata in shared medialib | tier:M | shared | blocks R01 |
-| #381 | CI-SHARED-CACHE-FFMPEG: ffmpeg guard in `test_shared_cache.py` | tier:S | shared | blocks R01 |
-| #383 | CI-CONVERT-WAL3-MACOS: deterministic C-WAL3 test on macOS | tier:M | convert | blocks R01 |
-| #352 | DEDUP-VIDEO-PERF: video comparison + grouping performance | tier:M | dedup | blocks R01 |
-| #60 | R01: core release gate (repair, dedup, organize, convert) | tier:L | cross-cutting | release |
-| #371 | DOCTOR-FFMPEG-GITVER: accept git/snapshot ffmpeg builds | tier:M | shared | blocks R02 |
-| #382 | CI-CONSOLIDATE-ALPINE: `test_win_native` stderr + alpine coverage | tier:M | consolidate | blocks R02 |
-| #378 | R02: second release gate (sensitive + consolidate) | tier:L | cross-cutting | after R01 |
-| #40 | P03: consolidate real-library audit | tier:L | consolidate | R02 decision |
-| #57 | A03: convert real-library audit | tier:L | audits | post-release |
-| #353 | HW-CALIB-WIN-NVENC: CRF->cq calibration on Windows | tier:L | audits | post-release |
-| #354 | HW-CALIB-MAC-VT: CRF->q:v calibration on macOS | tier:L | audits | post-release |
+| #378 | R02: second release gate (sensitive + consolidate) | tier:L | cross-cutting | next release |
+| #40 | P03: consolidate real-library audit | tier:L | consolidate | owner; R02 decision |
+| #57 | A03: convert real-library audit | tier:L | audits | owner; post-release |
+| #353 | HW-CALIB-WIN-NVENC: CRF->cq calibration on Windows | tier:L | audits | owner; post-release |
+| #354 | HW-CALIB-MAC-VT: CRF->q:v calibration on macOS | tier:L | audits | owner; post-release |
+| #418 | DOCS-STATE-FINAL: final HANDOFF/DECISIONS/security report state | tier:M | cross-cutting | closing (this docs PR) |
 
-## Card ID -> issue (as migrated 2026-12-10; all closed by 2026-12-18 except #40, #57, #60)
+**Post-backlog phase (owner order 2026-12-19):** with open work at zero outside owner/device
+cards, keep a continuous loop of code review (real bugs/risks -> issue + PR) and reference
+research (equivalent projects/tools/patterns) to make the application as good as possible; the
+loop stops only when the owner says so.
+
+## Card ID -> issue (as migrated 2026-12-10; all closed by 2026-12-19 except #40 and #57)
 | Card | Issue | Title | Tier | Lane |
 |---|---|---|---|---|
 | X05 | #38 | medialib.tag(): explicit group order | tier:M | shared |

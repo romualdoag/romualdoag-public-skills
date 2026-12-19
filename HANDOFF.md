@@ -1,7 +1,7 @@
-# HANDOFF - START HERE (state as of 2026-12-18, main d140358)
+# HANDOFF - START HERE (state as of 2026-12-19, main bc3a578)
 
 Any agent/model: read this file, then `AGENTS.md` (contract), `plan/DECISIONS.md` (every user
-decision, do not re-ask), `plan/ROADMAP.md` (path to R01), `plan/PITFALLS.md` (mistakes already
+decision, do not re-ask), `plan/ROADMAP.md` (path to R02 and post-backlog), `plan/PITFALLS.md` (mistakes already
 made - P1-P18). **Work items (cards) live in GitHub, not in files:** board
 https://github.com/users/romualdoag/projects/1 , issues
 https://github.com/romualdoag/romualdoag-public-skills/issues (`gh issue view <N>`; if the
@@ -35,34 +35,46 @@ github.com/romualdoag/romualdoag-public-skills.
   and `exiftool -ver`.
 - Works in Claude Code, Codex, opencode, Hermes, Gemini CLI (`install.sh --agent ...`).
 - ">= 10 improvement loops per skill confronted with existing projects, logged in `DEVLOG.md`"
-  (release gate measures real loops with URL + licence; see #376).
+  (release gate measures real loops with URL + licence; enforced by `check_repo`, #376).
 - Repo contains only synthetic examples: no personal names, dates, places, paths. Run the privacy grep.
 - Be autonomous on the workflow (review, merge, launch next card); when the user says "wait", finish
   running work only. Ask only for user-owned decisions (installs, real-library actions, product choices).
+- After the open backlog is zero outside owner/device cards, keep a continuous loop of code review
+  (real bugs/risks -> issue + PR) and reference research (equivalent projects/tools/patterns) to
+  improve the application; the loop stops only when the owner says so (owner order 2026-12-19).
 
-## 2. Status per skill (main d140358, 2026-12-18)
+## 2. Status per skill (main bc3a578, 2026-12-19)
 All six skills are implemented in main (no skill is branch-only any more). Release decision
 (2026-12-18): **core first** - media-repair, media-dedup, media-organize, media-convert under
 R01 (#60); media-sensitive + media-consolidate in the second release under R02 (#378).
-The full CI matrix run on 2026-12-18 over this main failed in 6 jobs; each failure is an open
-card below (#379, #380, #381, #382, #383).
+R01 is approved: #60 closed by #420 after the gate report on a98e678 (full CI matrix run
+50499038458: 55/55 jobs green; security review #377 APPROVE; all code/CI/evidence cards #352,
+#369-#383, #405-#417, #419 closed). Main bc3a578 additionally carries the post-gate fixes
+#421-#424
+(#416 generic reasked rubric, #419 negative `--tz` and `cross_root_report --out` guard, #417
+Windows tzdata doctor, #415 path-alias/junction policy). Tag/Release v1.0.0 is still the owner's
+step in `plan/RELEASE-R01.md` (run a fresh full matrix on the release commit).
 
 | Skill | State | Tests | What is missing (open issues) |
 |---|---|---|---|
-| media-repair | implemented: diagnose/replace/undo, incremental, review UI, exit codes; core | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_win_native.py`; full_matrix d140358 green except alpine/fedora [#379]; local Linux 2026-12-18 0 failures | #379 (kill proof uses `ps`; red on fedora/alpine), #376 (DEVLOG loops without URL/licence), #377 (security review), #60 (R01) |
-| media-organize | implemented: scan/apply/undo, O01-O15, G1/G3/G4, incremental, review UI, iCloud Windows, `win-setup.ps1`; core | `run_tests.py` + `test_incremental.py`, `test_journal_compact.py`, `test_path_guards.py`, `test_photos_guard.py`; full_matrix d140358 green except openSUSE [#381]; local Linux 2026-12-18 0 failures | #370 (.gitattributes / CRLF), #380 (`--tz UTC` without tzdata), #381 (shared-cache test needs ffmpeg guard), #376 (DEVLOG P15), #377 (security review), #60 (R01) |
-| media-dedup | implemented in main (wip merged): scan/apply/undo, D01 keeper, thresholds, social-stamp, cache/journal guards; core. **Main carries the #367 upright-orientation keeper rule that diverges from D01** | `run_tests.py` + 17 `test_*.py` (incl. `test_keeper`, `test_parallel`, `test_social_stamp`, `test_win_native`); green in full_matrix d140358 (all distros + macOS + Windows + windows-native) | #369 (revert keeper rule + encoder-independent EXIF-rotated fixture), #352 (video/grouping performance), #372/#373 (grader parity + full evals), #376 (only 9 loops with URL+licence), #377, #60 |
-| media-convert | implemented: scan/apply/undo, parity, quality report, WAL2/WAL3, hwaccel, `win-setup.ps1`; core | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_win_native.py`; full_matrix d140358 green except macOS C-WAL3 [#383] (aborts the rest of the suite); Windows-native suite green | #383 (macOS C-WAL3 test), #372/#373 (grader parity + full evals), #376 (DEVLOG row for #363), #377, #60; post-release: #57 (A03 audit), #353 (win nvenc calib), #354 (mac videotoolbox calib) |
-| media-sensitive | implemented (0.2.0): scan/apply/undo, tie-break opt-in, `review_app`, dense sampling, jobs/resume, pinned models; second release | `run_tests.py` (626 checks at #360) + `test_real_models.py`, `test_incremental.py`, `test_photos_guard.py`; full_matrix d140358 green except alpine [#380] | #378 (R02), #371 (doctor rejects ffmpeg git/snapshot builds), #372/#373 (grader parity + full evals) |
-| media-consolidate | implemented (P02): init/doctor/scan/dry-run/apply/undo, `space_plan.py`, six stages; second release | `run_tests.py` (446 checks, per DEVLOG) + `test_harden2.py`, `test_incremental.py`, `test_win_native.py`; full_matrix d140358 green except alpine [#382] | #382 (alpine `test_win_native` + stderr discarded + only 6 checks), #378 (R02), #40 (P03 real-library audit), #371 (shared doctor) |
+| media-repair | implemented: diagnose/replace/undo, incremental, review UI, exit codes; core 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`; gate #60 suite green (0 failures); full_matrix a98e678 green | none (no open card for this skill) |
+| media-organize | implemented: scan/apply/undo, O01-O15, G1/G3/G4, incremental, review UI, iCloud Windows, `win-setup.ps1`; core 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_journal_compact.py`, `test_path_guards.py`, `test_photos_guard.py`, `test_sec_core.py`; gate #60 suite green (0 failures); full_matrix a98e678 green | none (no open card for this skill) |
+| media-dedup | implemented: scan/apply/undo, D01 keeper (#367 upright-orientation rule reverted by #369/#389), thresholds, social-stamp, cache/journal guards, path-alias dedup (#415/#424: junction/share/subst/bind mount/hard link count once), lazy video verification perf (#352); core 1.0.0 | `run_tests.py` + `test_*.py` (incl. `test_keeper`, `test_parallel`, `test_social_stamp`, `test_win_native`, `test_path_alias`, `test_sec_core`); gate #60 suite green (443 checks at a98e678); full_matrix a98e678 green | none (no open card for this skill) |
+| media-convert | implemented: scan/apply/undo, parity, quality report, WAL2/WAL3, hwaccel, `win-setup.ps1`; core 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`; gate #60 suite green (847 checks at a98e678); full_matrix a98e678 green | #57 (A03 real-library audit), #353 (win nvenc calib), #354 (mac videotoolbox calib) - all post-release owner cards |
+| media-sensitive | implemented (0.2.0): scan/apply/undo, tie-break opt-in, `review_app`, dense sampling, jobs/resume, pinned models; second release | `run_tests.py` (626 checks at #360) + `test_real_models.py`, `test_incremental.py`, `test_photos_guard.py`; full_matrix a98e678 green | #378 (R02) |
+| media-consolidate | implemented (P02, 0.1.0 preview): init/doctor/scan/dry-run/apply/undo, `space_plan.py`, six stages; second release | `run_tests.py` (446 checks, per DEVLOG) + `test_harden2.py`, `test_incremental.py`, `test_win_native.py`; full_matrix a98e678 green | #378 (R02), #40 (P03 real-library audit) |
 
 Shared infra (main): `shared/` canonical `medialib.py`, `review_ui.py`, `check_prereqs.sh`,
 `apple_playable.swift` synced by `tools/sync_shared.py` per `shared/targets.json`;
+`.gitattributes` (LF default; fixture media binary; `.bat`/`.cmd` CRLF) added by #386;
 `tests/check_repo.py` (consistency, doctor, installer, skill/eval gates); evals suites for all
 6 skills under `plugins/<name>/evals/` with the free `check.sh` gate on 3 OS in CI and the manual
-model workflow `.github/workflows/evals.yml` (E-U1: local, on demand). GitHub Actions matrix:
+model workflow `.github/workflows/evals.yml` (E-U1: local, on demand; full core round recorded in
+`plan/research/EVALS-CORE-FULL-RUN-373.md`, failing cases #405-#409 fixed by #411-#414, generic
+reasked rubric #416/#421). GitHub Actions matrix:
 linux distros (debian, ubuntu, fedora, archlinux, alpine, opensuse refusal asserted), macos,
-windows (Git Bash, full scope on main) and windows-native (pwsh only, no bash).
+windows (Git Bash, full scope on main) and windows-native (pwsh only, no bash); full matrix on
+a98e678 (run 50499038458) was 55/55 green.
 
 ## 3. Real-library evidence (counts only; details private)
 - Sample library: path in `~/media-skills-handoff-private.md` (NOT in repo). ~124k files / 139 GB:
@@ -78,14 +90,19 @@ windows (Git Bash, full scope on main) and windows-native (pwsh only, no bash).
   duplicates lost. `LOCAL_MAX=3` / `LOCAL_TOL=32` kept; see `plan/research/CALIB-FOLLOWUP-299.md` §1.
 - Private audit notes live only on the user's machine; never copy names/paths from them into the repo.
 
-## 4. In flight at hand-off (2026-12-18)
+## 4. In flight at hand-off (2026-12-19)
 Check `gh pr list` and the board's In Progress column first; if a PR is open, review it (privacy
 grep, CI green, DoD), merge, move its issue to Done.
-- No other PR is open at this hand-off. This docs refresh is #375 (branch `task/375-docs-state`);
-  the full CI matrix run of 2026-12-18 on `d140358` failed and produced the fix cards above.
-- Everything else in main is merged; next work is the ordered path in `plan/ROADMAP.md`:
-  #369, #370, #380, #381, #379, #383, #352 -> #372 -> #373 -> #376 -> #377 -> #374 -> #60; then
-  R02 #378 (#371, #382, #40).
+- No open PR at this hand-off; this docs refresh is #418 (branch `task/418-docs-final`), the last
+  PR before the R01 tag. R01 gate #60 is approved/closed (#420 on a98e678); the #369+ path is done
+  (all code/CI/evidence cards #352, #369-#383, #405-#417, #419 closed; #418 closes here).
+- Next: R02 release gate #378 (media-sensitive + media-consolidate), plus the owner-only
+  post-release cards #57 (convert real-library audit), #353/#354 (hardware/mac calibration) and
+  #40 (consolidate audit, R02 decision). After the backlog is zero (outside owner/device cards),
+  the owner's order of 2026-12-19 is a continuous loop of code review (real bugs/risks -> issue +
+  PR) and reference research (equivalent projects/tools/patterns) to improve the application.
+  The R01 `v1.0.0` tag/GitHub Release is the owner's step via `plan/RELEASE-R01.md`; preflight
+  includes a fresh full matrix on the exact release commit.
 - Stale remote branches/worktrees of merged PRs may remain: safe to delete only your own.
 
 ## 5. How to work (multi-agent protocol, learned in practice)
@@ -112,18 +129,23 @@ grep, CI green, DoD), merge, move its issue to Done.
   - **evals sandbox (bwrap):** local `claude plugin eval` needs a working bubblewrap sandbox plus
     `socat` (`bwrap`/`socat` installed user-level, outside the repo). Without it every Bash call dies
     with a bwrap/proc mount error and all cases look failed; check the sandbox first and record the
-    environment (SO, `claude` version, sandbox ok) for #373. E-U1: evals run locally on demand via the
+    environment (SO, `claude` version, sandbox ok). E-U1: evals run locally on demand via the
     `claude` CLI login (no `ANTHROPIC_API_KEY`), US$ 2 hard cap per invocation; the workflow is
-    dispatch-only and runs model jobs on ubuntu-latest (free `check.sh` gate runs on 3 OS);
-  - **ffmpeg git/snapshot builds:** `probe_ffmpeg_min` in `shared/check_prereqs.sh` only parses `N.N`
-    and rejects `2026-12-10-git-...` or `N-12345-g...`; media-sensitive's doctor then reports ffmpeg
-    missing while the other doctors accept the same binary. The pinned `win-setup.ps1` build 9.0.2
-    passes. Fix tracked in #371 (capacity probe `force_divisible_by`), blocks R02;
-  - **CRLF:** the repo has no `.gitattributes`; Git for Windows with `core.autocrlf=true` writes
-    CRLF into `.sh`/`.tsv`/`.py`/`.md`, the doctor JSON `notes` get trailing `\r` from
-    `requirements.tsv`, and scripts copied into WSL break with `$'\r': command not found`. Tracked in
-    #370 (`.gitattributes` + `\r` stripping), blocks R01; check `git ls-files --eol` before trusting
-    a Windows checkout;
+    dispatch-only and runs model jobs on ubuntu-latest (free `check.sh` gate runs on 3 OS). The
+    full core round on main is recorded in `plan/research/EVALS-CORE-FULL-RUN-373.md` (50
+    cases; haiku 49/50, sonnet 43/50); failing cases #405-#409 were fixed by #411-#414 with
+    targeted reruns, and the reasked rubric was made generic in #416/#421. Owner rule: claude
+    models only as reviewer/spot-check, never to code or run evals;
+  - **ffmpeg git/snapshot builds:** `probe_ffmpeg_min` in `shared/check_prereqs.sh` now tests the
+    `scale` filter capability `force_divisible_by` instead of parsing `N.N`; any build exposing
+    the option passes (fixed by #371/#386), builds without it fail, and `N.N` is
+    only kept for the human message. Synced to all six copies; `check_repo` exercises a fake
+    ffmpeg;
+  - **Line endings / CRLF:** `.gitattributes` exists since #370/#386: LF default for text, fixture
+    media binary, `.bat`/`.cmd` CRLF. The doctor strips the trailing CR from `requirements.tsv`,
+    and `check_repo` fails when a tracked `.sh`/`.tsv`/`.py` has CRLF in the index or the doctor
+    JSON leaks `\r`; re-clone or renormalize a Windows checkout made before this if
+    `git ls-files --eol` shows CRLF;
   - Dev Mac: default python3 is 3.15 (no onnxruntime wheel; media-sensitive venv uses /usr/bin/python3 3.9);
     `ffmpeg-full` (keg-only, `/opt/homebrew/opt/ffmpeg-full/bin/ffmpeg`, select with `MEDIA_CONVERT_FFMPEG`)
     has zscale/libvmaf/ocr; libplacebo needs Vulkan (failed). Model weights are in the user cache;

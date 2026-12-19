@@ -4,7 +4,7 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
-## [1.0.0] - 2026-12-18
+## [1.0.0] - 2026-12-19
 
 Primeiro lançamento público do **núcleo** de skills para bibliotecas pessoais de
 fotos e vídeos: `media-repair`, `media-dedup`, `media-organize` e `media-convert`,
@@ -41,6 +41,54 @@ estáveis e com testes sintéticos. `media-sensitive` (0.2.0) e `media-consolida
   motion, Dolby Vision, vídeo espacial, câmera lenta, `*.photoslibrary` nem
   placeholders de nuvem.
 
+### Segurança
+
+- **Leitura de metadados (núcleo)** - os caminhos passam direto na linha de comando
+  no POSIX e o arquivo de argumentos do Windows recusa quebras de linha e ancora
+  caminhos relativos iniciados por `-`; um nome de arquivo malicioso não consegue
+  mais injetar opções do exiftool durante varreduras somente leitura.
+- **media-organize** - `apply` cria temporários com criação exclusiva e nome único:
+  um link simbólico plantado no destino não é seguido nem movido para o arquivo
+  final, e um arquivo do usuário com o sufixo antigo não é sobrescrito; o `undo` só
+  limpa temporários registrados no diário.
+- **media-convert** - `undo` verifica o SHA-256 dos sidecars de legenda antes de
+  remover e deduplica os caminhos; um sidecar editado pelo usuário é recusado e
+  mantido. `scan` recusa `*.photoslibrary` em raiz (inclusive via link simbólico),
+  `--out`, `--cache` e pasta de backup antes de qualquer escrita.
+- **media-repair** - `png_fix_crc.py` recusa `*.photoslibrary` na entrada e na saída.
+- **media-organize / media-dedup** - `scan`, `social_scan` e `cross_root_report`
+  recusam `--out`/`--cache`/saída dentro de `*.photoslibrary`.
+- **Política única de links** - raízes com link simbólico ou junction do Windows são
+  recusadas e diretórios ligados/loops (junction, bind mount) não são percorridos;
+  placeholders de nuvem continuam preservados.
+- **media-dedup** - o mesmo arquivo físico visto por caminho alternativo (junction,
+  compartilhamento administrativo local, `subst`, bind mount ou hard link) conta
+  como uma única unidade e aparece como alias; `apply` recusa grupos em que keeper e
+  perdedor têm a mesma identidade física, evitando colocar a única cópia em
+  `_duplicados/`.
+- **Setup no Windows nativo** - a documentação do `win-setup.ps1` pede confirmação
+  antes de provisionar e indica `-VerifyOnly` (e `-Hwaccel` no media-convert) para
+  checagem sem download.
+
+### Compatibilidade e correções
+
+- **Checkout em LF** - `.gitattributes` normaliza os arquivos de texto para LF
+  (fixtures de mídia preservadas como binárias; `.bat`/`.cmd` continuam CRLF), e o
+  doctor ignora o CR de `requirements.tsv`; evita scripts quebrados em checkouts
+  Windows com `core.autocrlf=true`.
+- **Doctor de ffmpeg** - testa a capacidade do filtro `scale` (`force_divisible_by`)
+  em vez de exigir versão `N.N`; builds git/snapshot compatíveis (ffmpeg >= 4.3) são
+  aceitos e o número de versão fica só na mensagem.
+- **Windows nativo sem `tzdata`** - o doctor mostra um passo manual acionável em vez
+  de beco sem saída; `tzdata` passa a recomendado em media-organize e media-convert
+  (organize funciona sem ele no fuso local padrão).
+- **Fusos fixos negativos** - `--tz -03:00` passa a ser aceito em Python 3.9-3.13 em
+  media-convert, media-sensitive e media-consolidate, com validação no parse.
+- **media-dedup** - volta à regra D01 de escolha do keeper (a regra de orientação do
+  #367 foi revertida) e acelera a comparação de vídeos e o agrupamento sem mudar
+  veredictos nem thresholds (plano, relatório e miniaturas byte-idênticos no perfil
+  sintético).
+
 ### Skills em prévia (fora do 1.0.0)
 
 - **media-sensitive 0.2.0** - varredura local e somente leitura que sinaliza
@@ -51,6 +99,9 @@ estáveis e com testes sintéticos. `media-sensitive` (0.2.0) e `media-consolida
 
 ### Notas
 
+- Seção atualizada em 2026-12-19 no gate R01 (#60/#420) para incluir as correções
+  de segurança e compatibilidade mergeadas após 2026-12-18; atualize a data se a
+  tag/Release for criada em outro dia (`plan/RELEASE-R01.md`).
 - Requisitos: Python 3.9+, ffmpeg/ffprobe e exiftool; cada skill verifica o que
   falta com `check_prereqs.sh --json` e nada é instalado sem autorização.
 - Plataformas: macOS, Linux e Windows nativo (PowerShell, `py -I`); detalhes de
