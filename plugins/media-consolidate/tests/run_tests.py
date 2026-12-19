@@ -84,6 +84,24 @@ def tree_manifest(root):
     return out
 
 
+def snap_tree(root):
+    """Snapshot of directories, file hashes and links under root (bundle residue oracle)."""
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        filenames.sort()
+        for d in dirnames:
+            entries.append(("D", os.path.relpath(os.path.join(dirpath, d), root)))
+        for f in filenames:
+            full = os.path.join(dirpath, f)
+            rel = os.path.relpath(full, root)
+            if os.path.islink(full):
+                entries.append(("L", rel, os.readlink(full)))
+            else:
+                entries.append(("F", rel, sha256(full)))
+    return sorted(entries)
+
+
 def token_of(proc):
     for line in (proc.stdout or "").splitlines():
         if line.startswith("CONFIRM TOKEN:"):
@@ -1695,6 +1713,40 @@ def test_privacy_shareable(t1):
         blob = p.stdout or ""
         for needle in ("beach", "spicy", "takeout", tmp, ".nsfw", "2021-06-01"):
             check(needle not in blob, "shareable %s has no %r" % (args[0], needle))
+    # SEC-R02-06 (#439): a free-text skip reason must never leak through
+    # report --shareable; status --shareable stays counts-only and the normal
+    # report keeps the reason for the owner.
+    reason_state = os.path.join(tmp, "t10-reason-state")
+    os.makedirs(reason_state, exist_ok=True)
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    needle = "PRIVATE-FILE-NAME.jpg"
+    path_needle = "/secret/path-for-skip-reason"
+    st.setdefault("stages", {})["repair"] = {
+        "status": "skipped",
+        "skip": {"at": "2026-01-01T00:00:00",
+                 "reason": "user asked to skip %s folder %s" % (needle, path_needle)}}
+    with open(os.path.join(reason_state, "consolidate.json"), "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
+    p = con("report", "--state", reason_state, "--shareable")
+    check(p.returncode == 0, "shareable report with skip reason rc=%d" % p.returncode)
+    blob = p.stdout or ""
+    check(needle not in blob and path_needle not in blob,
+          "report --shareable omits free-text skip reason")
+    check("skip_reason" not in blob, "report --shareable has no skip_reason field")
+    try:
+        parsed = json.loads(blob)
+        check(parsed.get("stages", {}).get("repair", {}).get("status") == "skipped",
+              "report --shareable keeps stage status as counts/state only")
+    except ValueError:
+        check(False, "report --shareable emits valid JSON")
+    p = con("status", "--state", reason_state, "--json", "--shareable")
+    check(p.returncode == 0 and needle not in (p.stdout or "")
+          and path_needle not in (p.stdout or ""),
+          "status --shareable stays counts-only with skip reason")
+    p = con("report", "--state", reason_state)
+    check(p.returncode == 0 and needle in (p.stdout or "") and path_needle in (p.stdout or ""),
+          "non-shareable report keeps the skip reason")
 
 
 def test_denylist(base):
@@ -1814,6 +1866,259 @@ def test_photoslibrary_refused(base):
             "--tz", "America/Sao_Paulo")
     check(p.returncode == 2, "photoslibrary source refused (rc=%d)" % p.returncode)
     check("Export" in (p.stdout + p.stderr), "refusal carries export instructions")
+
+
+def test_sec_r02_04_photos_guard(base):
+    """SEC-R02-04 (#437): realpath-aware Photos guard for state and symlink aliases.
+
+    Fail-before: the old lexical photos_hit accepted STATE inside the bundle
+    (writing consolidate.json/log/lock there) and accepted dest/source/work/
+    reference symlink aliases into the bundle. Nothing inside the bundle may
+    be created or changed; every refusal exits != 0.
+    """
+    fix = os.path.join(base, "sec437")
+    bundle = os.path.join(fix, "Z.photoslibrary")
+    orig = os.path.join(bundle, "originals")
+    os.makedirs(orig, exist_ok=True)
+    os.makedirs(os.path.join(bundle, "state-existing"), exist_ok=True)
+    with open(os.path.join(orig, "keep.jpg"), "wb") as fh:
+        fh.write(b"bundle-sentinel")
+    src = os.path.join(fix, "src")
+    os.makedirs(src, exist_ok=True)
+    with open(os.path.join(src, "a.jpg"), "wb") as fh:
+        fh.write(b"source-sentinel")
+    skips = ["--skip", "repair", "--skip", "dedup", "--skip", "sensitive", "--skip", "convert"]
+
+    def init_args(tag, state=None, source=None, dest=None, extra=()):
+        return ["init", "--state", state or os.path.join(fix, "state-" + tag),
+                "--source", source or src, "--dest", dest or os.path.join(fix, "dest-" + tag),
+                "--work-mode", "copy"] + skips + list(extra)
+
+    def mklink(target, link):
+        try:
+            os.symlink(target, link, target_is_directory=True)
+            return True
+        except (OSError, AttributeError, TypeError):
+            return False
+
+    # (1) literal --state inside the bundle (with WORK outside, so the old
+    # lexical work guard could not save it): old code wrote state/log/lock
+    # inside the bundle and exited 0.
+    before = snap_tree(bundle)
+    p = con(*init_args("literal-state", state=os.path.join(bundle, "state-existing"),
+                       extra=("--work", os.path.join(fix, "work-literal-state"))))
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 2 and "Photos library" in out,
+          "SEC-R02-04 literal state inside bundle refused (rc=%d)" % p.returncode)
+    check(snap_tree(bundle) == before,
+          "SEC-R02-04 literal state left no residue inside bundle")
+
+    # (2) literal --dest inside the bundle is refused before state is created.
+    before = snap_tree(bundle)
+    p = con(*init_args("literal-dest", dest=bundle))
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 2 and "Photos library" in out,
+          "SEC-R02-04 literal dest inside bundle refused (rc=%d)" % p.returncode)
+    check(snap_tree(bundle) == before,
+          "SEC-R02-04 literal dest left no residue inside bundle")
+
+    # (3) symlink aliases: source/dest/work/reference/state.
+    have_link = True
+    aliases = [
+        ("source", os.path.join(fix, "srcalias"), orig, "source"),
+        ("dest", os.path.join(fix, "destlink"), bundle, "dest"),
+        ("work", os.path.join(fix, "worklink"), orig, "work"),
+        ("reference", os.path.join(fix, "reflink"), orig, "reference"),
+        ("state", os.path.join(fix, "statelink"), os.path.join(bundle, "state-existing"),
+         "state"),
+    ]
+    for label, link, target, kind in aliases:
+        if not mklink(target, link):
+            have_link = False
+            continue
+        before = snap_tree(bundle)
+        if kind == "source":
+            args = init_args("sym-" + label, source=link)
+        elif kind == "dest":
+            args = init_args("sym-" + label, dest=link)
+        elif kind == "work":
+            args = init_args("sym-" + label, extra=("--work", link))
+        elif kind == "reference":
+            args = init_args("sym-" + label, extra=("--reference", link))
+        else:
+            args = init_args("sym-" + label, state=link,
+                             extra=("--work", os.path.join(fix, "work-sym-state")))
+        p = con(*args)
+        out = (p.stdout or "") + (p.stderr or "")
+        check(p.returncode == 2 and "Photos library" in out,
+              "SEC-R02-04 %s symlink alias into bundle refused (rc=%d)"
+              % (label, p.returncode))
+        check(snap_tree(bundle) == before,
+              "SEC-R02-04 %s symlink alias left no residue inside bundle" % label)
+    if not have_link:
+        print("SKIP SEC-R02-04 symlink alias subcases (no symlink privilege)")
+
+    # (4) normal paths keep working (and state stores canonical paths).
+    st_ok = os.path.join(fix, "state-normal")
+    dest_ok = os.path.join(fix, "dest-normal")
+    p = con(*init_args("normal", state=st_ok, dest=dest_ok))
+    check(p.returncode == 0, "SEC-R02-04 normal init still succeeds (rc=%d): %s"
+          % (p.returncode, (p.stderr or "")[-300:]))
+    check(os.path.isfile(os.path.join(st_ok, "consolidate.json")),
+          "SEC-R02-04 normal init wrote consolidate.json")
+
+
+def test_sec_r02_04_walk_links(base):
+    """SEC-R02-04 (#437): walks use the shared link policy (roots refused,
+    link files/dirs never followed) for walk_files/media_files/intake."""
+    import consolidate as con_mod
+    fix = os.path.join(base, "sec437walk")
+    os.makedirs(fix, exist_ok=True)
+    inside = os.path.join(fix, "real")
+    os.makedirs(inside, exist_ok=True)
+    with open(os.path.join(inside, "pic.jpg"), "wb") as fh:
+        fh.write(b"real")
+    outside = os.path.join(fix, "outside")
+    os.makedirs(outside, exist_ok=True)
+    with open(os.path.join(outside, "secret.jpg"), "wb") as fh:
+        fh.write(b"outside")
+    files = con_mod.walk_files([inside])
+    check(any(r == "pic.jpg" for r, _s, _m in files),
+          "SEC-R02-04 walk_files lists regular file")
+    mfiles = con_mod.media_files([inside])
+    check(len(mfiles) == 1 and mfiles[0].endswith("pic.jpg"),
+          "SEC-R02-04 media_files lists regular media")
+    try:
+        os.symlink(outside, os.path.join(inside, "linkdir"), target_is_directory=True)
+        os.symlink(os.path.join(outside, "secret.jpg"), os.path.join(inside, "link.jpg"))
+    except (OSError, AttributeError, TypeError):
+        print("SKIP SEC-R02-04 walk link subcases (no symlink privilege)")
+        return
+    files2 = con_mod.walk_files([inside])
+    check(not any("secret" in r for r, _s, _m in files2),
+          "SEC-R02-04 walk_files skips link file and pruned link dir")
+    mfiles2 = con_mod.media_files([inside])
+    check(not any("secret" in p for p in mfiles2),
+          "SEC-R02-04 media_files skips link file and pruned link dir")
+    for fn, label in ((con_mod.walk_files, "walk_files"),
+                      (con_mod.media_files, "media_files")):
+        # symlink root is refused (SystemExit) before any traversal
+        linkroot = os.path.join(fix, "linkroot")
+        try:
+            os.symlink(outside, linkroot, target_is_directory=True)
+        except OSError:
+            continue
+        raised = False
+        try:
+            fn([linkroot])
+        except SystemExit as exc:
+            raised = exc.code not in (0, None)
+        check(raised, "SEC-R02-04 %s refuses symlink root" % label)
+        try:
+            os.remove(linkroot)
+        except OSError:
+            try:
+                os.rmdir(linkroot)
+            except OSError:
+                pass
+
+
+def test_sec_r02_05_init_containment(base):
+    """SEC-R02-05 (#438): init containment uses canonical paths.
+
+    Fail-before: a --dest symlink into source/sub, a --work symlink into
+    source, a --state symlink into source/sub and case/NFC aliases all slipped
+    past the lexical compares and exited 0 (writing inside the source). They
+    must exit 2 and leave the source unchanged; the default WORK under STATE
+    and a normal init keep working.
+    """
+    fix = os.path.join(base, "sec438")
+    src = os.path.join(fix, "src")
+    sub = os.path.join(src, "sub")
+    os.makedirs(sub, exist_ok=True)
+    with open(os.path.join(sub, "x.dat"), "wb") as fh:
+        fh.write(b"source-keep")
+    skips = ["--skip", "repair", "--skip", "dedup", "--skip", "sensitive", "--skip", "convert"]
+
+    def mklink(target, link):
+        try:
+            os.symlink(target, link, target_is_directory=True)
+            return True
+        except (OSError, AttributeError, TypeError):
+            return False
+
+    def init_args(tag, source=src, dest=None, state=None, extra=()):
+        return ["init", "--state", state or os.path.join(fix, "state-" + tag),
+                "--source", source, "--dest", dest or os.path.join(fix, "dest-" + tag),
+                "--work-mode", "copy"] + skips + list(extra)
+
+    have_link = True
+    # (1) --dest symlink pointing into source/sub
+    destlink = os.path.join(fix, "destlink")
+    if mklink(sub, destlink):
+        before = snap_tree(src)
+        p = con(*init_args("destlink", dest=destlink))
+        out = (p.stdout or "") + (p.stderr or "")
+        check(p.returncode == 2 and "inside source" in out,
+              "SEC-R02-05 dest symlink into source refused (rc=%d)" % p.returncode)
+        check(snap_tree(src) == before, "SEC-R02-05 dest symlink left source unchanged")
+    else:
+        have_link = False
+    # (2) --work symlink pointing into source
+    worklink = os.path.join(fix, "worklink")
+    if mklink(src, worklink):
+        before = snap_tree(src)
+        p = con(*init_args("worklink", dest=os.path.join(fix, "dest-worklink"),
+                           extra=("--work", worklink)))
+        out = (p.stdout or "") + (p.stderr or "")
+        check(p.returncode == 2 and "inside source" in out,
+              "SEC-R02-05 work symlink into source refused (rc=%d)" % p.returncode)
+        check(snap_tree(src) == before, "SEC-R02-05 work symlink left source unchanged")
+    else:
+        have_link = False
+    # (3) --state symlink pointing into source/sub (old code created log/lock
+    # and saved consolidate.json inside the source)
+    statelink = os.path.join(fix, "statelink")
+    if mklink(sub, statelink):
+        before = snap_tree(src)
+        p = con(*init_args("statelink", dest=os.path.join(fix, "dest-statelink"),
+                           state=statelink,
+                           extra=("--work", os.path.join(fix, "work-statelink"))))
+        out = (p.stdout or "") + (p.stderr or "")
+        check(p.returncode == 2 and "inside source" in out,
+              "SEC-R02-05 state symlink into source refused (rc=%d)" % p.returncode)
+        check(snap_tree(src) == before, "SEC-R02-05 state symlink left source unchanged")
+    else:
+        have_link = False
+    if not have_link:
+        print("SKIP SEC-R02-05 symlink subcases (no symlink privilege)")
+
+    # (4) case/NFC variants: norm_path_key compares NFC + casefold everywhere.
+    p = con(*init_args("case", dest=os.path.join(fix, "SRC")))
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 2 and "inside source" in out,
+          "SEC-R02-05 case-variant dest inside source refused (rc=%d)" % p.returncode)
+    import unicodedata
+    src_nfd = unicodedata.normalize("NFD", os.path.join(fix, "caf\u00e9"))
+    dest_nfc = unicodedata.normalize("NFC", os.path.join(fix, "caf\u00e9"))
+    os.makedirs(src_nfd, exist_ok=True)
+    p = con(*init_args("nfc", source=src_nfd, dest=dest_nfc))
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 2 and "inside source" in out,
+          "SEC-R02-05 NFC variant dest inside source refused (rc=%d)" % p.returncode)
+
+    # (5) normal init still works: default WORK under STATE is the documented exception.
+    st_ok = os.path.join(fix, "state-normal")
+    dest_ok = os.path.join(fix, "dest-normal")
+    p = con(*init_args("normal", dest=dest_ok, state=st_ok))
+    check(p.returncode == 0, "SEC-R02-05 normal init still succeeds (rc=%d): %s"
+          % (p.returncode, (p.stderr or "")[-300:]))
+    with open(os.path.join(st_ok, "consolidate.json"), encoding="utf-8") as fh:
+        cfg = json.load(fh)["config"]
+    check(os.path.isdir(cfg["work"]), "SEC-R02-05 default WORK under STATE still created")
+    check(cfg["dest"] == os.path.realpath(dest_ok) and
+          cfg["sources"][0]["path"] == os.path.realpath(src),
+          "SEC-R02-05 normal init stores canonical config paths")
 
 
 def test_inplace_default(base):
@@ -2052,7 +2357,9 @@ def main():
                    test_exit_code_contract,
                    test_progress_streams_prefixed,
                    test_doctor_merge, test_denylist,
-                   test_free_space, test_space_plan, test_photoslibrary_refused, test_inplace_default,
+                   test_free_space, test_space_plan, test_photoslibrary_refused,
+                   test_sec_r02_04_photos_guard, test_sec_r02_04_walk_links,
+                   test_sec_r02_05_init_containment, test_inplace_default,
                    test_spaces_stages_all_green):
             try:
                 fn(base)
