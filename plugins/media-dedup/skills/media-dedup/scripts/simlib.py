@@ -27,6 +27,7 @@ Thresholds and margins: references/thresholds.md (tests/calibrate.py).
 """
 import array
 import math
+import operator
 import os
 import re
 import struct
@@ -346,6 +347,7 @@ def tile_diff(a, b, w, h, grid=8):
     edits shift whole tiles one way, which the absolute mean alone can hide."""
     tw, th = w // grid, h // grid
     tiles, bias = [], 0.0
+    sub = operator.sub
     for gy in range(grid):
         for gx in range(grid):
             s = n = 0
@@ -353,7 +355,9 @@ def tile_diff(a, b, w, h, grid=8):
             for y in range(gy * th, (gy + 1) * th):
                 base = (y * w + gx * tw) * 3
                 ra, rb = a[base:base + tw * 3], b[base:base + tw * 3]
-                s += sum(abs(x - z) for x, z in zip(ra, rb))
+                # map() with C-level sub/abs avoids the generator frame per byte;
+                # integer sums (and every derived float) are identical.
+                s += sum(map(abs, map(sub, ra, rb)))
                 for c in range(3):
                     sc[c] += sum(ra[c::3]) - sum(rb[c::3])
                 n += len(ra)
@@ -619,9 +623,10 @@ def _video_key(mx, mean, bias):
     return max(mx / VIDEO_MAX_TILE, mean / VIDEO_MEAN, bias / VIDEO_BIAS)
 
 
-def point_candidates(path_a, path_b, w, h, t_a, slack=ALIGN_SLACK_S):
-    """A's frame at t_a and EVERY frame of B within +-slack of A's frame time, each with
-    its lag (time in B - time in A) and tile measurements. None if decoding fails."""
+def _point_frames(path_a, path_b, w, h, t_a, slack=ALIGN_SLACK_S):
+    """A's frame at t_a and EVERY frame of B within +-slack of A's frame time,
+    with lag but WITHOUT tile metrics (they are measured lazily by _measure_cand
+    when verification actually needs them). None if decoding fails."""
     a, ta = decode_timed(path_a, w, h, t_a)
     if a is None:
         return None
@@ -629,13 +634,59 @@ def point_candidates(path_a, path_b, w, h, t_a, slack=ALIGN_SLACK_S):
     frames, ts = decode_window(path_b, start, ta + slack - start, w, h, times=True)
     if not frames:
         return None
-    cands = []
-    for b, tb in zip(frames, ts):
-        mx, mean, tiles, bias = tile_diff(a, b, w, h)
-        cands.append({"lag": tb - ta, "key": _video_key(mx, mean, bias), "mx": mx, "mean": mean,
-                      "tiles": tiles, "bias": bias, "b": b})
+    cands = [{"lag": tb - ta, "key": None, "b": b} for b, tb in zip(frames, ts)]
     gaps = sorted(y - x for x, y in zip(ts, ts[1:]) if y > x)
     return {"a": a, "t": ta, "cands": cands, "frame_s": gaps[len(gaps) // 2] if gaps else None}
+
+
+def _measure_cand(cand, a, w, h):
+    """Fill a candidate's tile measurements once (same tile_diff as before)."""
+    if cand.get("key") is None:
+        mx, mean, tiles, bias = tile_diff(a, cand["b"], w, h)
+        cand.update({"mx": mx, "mean": mean, "tiles": tiles, "bias": bias,
+                     "key": _video_key(mx, mean, bias)})
+    return cand
+
+
+def point_candidates(path_a, path_b, w, h, t_a, slack=ALIGN_SLACK_S):
+    """A's frame at t_a and EVERY frame of B within +-slack of A's frame time, each with
+    its lag (time in B - time in A) and tile measurements. None if decoding fails."""
+    pc = _point_frames(path_a, path_b, w, h, t_a, slack)
+    if pc is None:
+        return None
+    for cand in pc["cands"]:
+        _measure_cand(cand, pc["a"], w, h)
+    return pc
+
+
+def _vote_lazy(pc, prior, w, h):
+    """_pick_lag's exact result, measuring candidates lazily.
+
+    Among cands with key <= 1 the old code picks min by (|lag - prior|, key);
+    without any match it picks min by (key, |lag - prior|). Candidates are
+    measured in groups of increasing |lag - prior|: the first group containing a
+    match determines the vote (all members of that group are measured so the
+    same key/list-order tie-break applies), and later groups are never touched.
+    Returns (matched, vote_lag). When matched is False every candidate is
+    measured, so the caller can build the exact no-match result/early exit.
+    """
+    cands = pc["cands"]
+    a = pc["a"]
+    order = sorted(range(len(cands)), key=lambda i: abs(cands[i]["lag"] - prior))
+    pos = 0
+    while pos < len(order):
+        d = abs(cands[order[pos]]["lag"] - prior)
+        end = pos + 1
+        while end < len(order) and abs(cands[order[end]]["lag"] - prior) == d:
+            end += 1
+        grp = order[pos:end]
+        for i in grp:
+            _measure_cand(cands[i], a, w, h)
+        ok = [i for i in grp if cands[i]["key"] <= 1.0]
+        if ok:
+            return True, cands[min(ok, key=lambda i: cands[i]["key"])]["lag"]
+        pos = end
+    return False, None
 
 
 def _pick_lag(cands, prior):
@@ -648,20 +699,77 @@ def _pick_lag(cands, prior):
     return min(cands, key=lambda c: (c["key"], abs(c["lag"] - prior)))["lag"]
 
 
-def verify_video_frames(path_a, path_b, dims_a, dims_b, dur_a, dur_b, prior_lag=0.0, all_points=False):
-    """Pixel verification at EVERY point of verify_points() with ONE time offset.
+def _verify_video_frames_lazy(path_a, path_b, dims_a, dims_b, dur_a, dur_b, prior_lag=0.0,
+                               all_points=False):
+    """Lazy-candidate implementation of verify_video_frames (same results)."""
+    w, h = common_size(dims_a, dims_b)
+    pts = verify_points(max(dur_a, dur_b))
+    per = []
+    for f in pts:
+        pc = _point_frames(path_a, path_b, w, h, dur_a * f)
+        if pc is None:
+            return False, f"could not decode frame at {f * 100:.0f}%", []
+        matched, vote_lag = _vote_lazy(pc, prior_lag, w, h)
+        cands = pc["cands"]
+        if not matched:
+            if not all_points:
+                # no frame of B anywhere in the window matches: fails at any
+                # offset (same early exit as before, exact best metrics)
+                best = min(cands, key=lambda c: c["key"])
+                return False, (f"frame at {f * 100:.0f}% differs (best aligned max tile {best['mx']:.2f}, "
+                               f"mean {best['mean']:.2f}, bias {best['bias']:.2f})"), []
+            pc["vote"] = min(cands, key=lambda c: (c["key"], abs(c["lag"] - prior_lag)))["lag"]
+        else:
+            pc["vote"] = vote_lag
+        pc["std_a"] = luma_std(pc["a"])
+        per.append((f, pc))
+    votes = sorted(pc["vote"] for _, pc in per if pc["std_a"] >= INFORMATIVE_STD) or \
+        sorted(pc["vote"] for _, pc in per)
+    m = len(votes)
+    lag = votes[m // 2] if m % 2 else (votes[m // 2 - 1] + votes[m // 2]) / 2
+    fsec = sorted(pc["frame_s"] for _, pc in per if pc["frame_s"]) or [1 / 30.0]
+    tol = ALIGN_TOL_FRAMES * fsec[len(fsec) // 2] + 0.002
+    details, informative, first_bad = [], 0, None
+    for f, pc in per:
+        near = [c for c in pc["cands"] if abs(c["lag"] - lag) <= tol]
+        if not near:
+            r = {"same": False, "max_tile": None, "mean": None, "bias": None, "lag": None,
+                 "informative": pc["std_a"] >= INFORMATIVE_STD, "size": f"{w}x{h}", "bad_tiles": None}
+            why = f"frame at {f * 100:.0f}%: no frame of the other copy at the common offset {lag:+.3f}s"
+        else:
+            for cand in near:
+                _measure_cand(cand, pc["a"], w, h)
+            c = min(near, key=lambda c: c["key"])
+            r = _verdict(c["mx"], c["mean"], c["tiles"], c["bias"], f"{w}x{h}",
+                         (VIDEO_MAX_TILE, VIDEO_MEAN, VIDEO_BIAS))
+            r["lag"] = round(c["lag"], 4)
+            r["std_a"], r["std_b"] = round(pc["std_a"], 2), round(luma_std(c["b"]), 2)
+            r["informative"] = max(r["std_a"], r["std_b"]) >= INFORMATIVE_STD
+            why = (f"frame at {f * 100:.0f}% differs at the common offset {lag:+.3f}s (max tile "
+                   f"{r['max_tile']}, mean {r['mean']}, bias {r['bias']})")
+        details.append((f, r))
+        informative += int(bool(r["informative"]) and r["same"])
+        if not r["same"] and first_bad is None:
+            first_bad = why
+            if not all_points:
+                return False, why, details
+    if first_bad:
+        return False, first_bad, details
+    if informative < MIN_INFORMATIVE_POINTS:
+        return False, (f"only {informative} informative frame(s) of {len(pts)} - "
+                       f"near-uniform video cannot be proven identical"), details
+    return True, (f"all {len(pts)} points 10-90% match at offset {lag:+.3f}s "
+                  f"({informative} informative)"), details
 
-    1. at each point, every frame of B within +-ALIGN_SLACK_S of A's frame is measured;
-       the point votes for the lag of its matching frame closest to prior_lag;
-    2. the common offset is the MEDIAN vote of the informative points (re-uploads are
-       shifted by a constant few frames);
-    3. every point must match at that offset +- ALIGN_TOL_FRAMES frame (times from the
-       decoder, so variable frame rate is handled); uninformative points too (black
-       vs white fails), and at least MIN_INFORMATIVE_POINTS points must be informative.
-    Why one offset: with a free +-0.6 s search per point, a near-static clip whose middle
-    second was edited still found an unedited frame next to the edit (real calibration).
-    Returns (ok, reason, details); details = [(fraction, verdict dict)]. all_points=True
-    measures every point without early exit (calibration)."""
+
+def _verify_video_frames_eager(path_a, path_b, dims_a, dims_b, dur_a, dur_b, prior_lag=0.0,
+                               all_points=False):
+    """Pre-#352 eager candidate measurement, kept as the equivalence reference.
+
+    Every candidate in the +-slack window is tile-measured before voting. The
+    public verify_video_frames() dispatches here when lazy=False or when the
+    equivalence harness sets MEDIA_DEDUP_EAGER=1, so the suite can prove both
+    paths return identical (ok, reason, details)."""
     w, h = common_size(dims_a, dims_b)
     pts = verify_points(max(dur_a, dur_b))
     per = []
@@ -700,7 +808,7 @@ def verify_video_frames(path_a, path_b, dims_a, dims_b, dur_a, dur_b, prior_lag=
             why = (f"frame at {f * 100:.0f}% differs at the common offset {lag:+.3f}s (max tile "
                    f"{r['max_tile']}, mean {r['mean']}, bias {r['bias']})")
         details.append((f, r))
-        informative += bool(r["informative"]) and r["same"]
+        informative += int(bool(r["informative"]) and r["same"])
         if not r["same"] and first_bad is None:
             first_bad = why
             if not all_points:
@@ -712,6 +820,33 @@ def verify_video_frames(path_a, path_b, dims_a, dims_b, dur_a, dur_b, prior_lag=
                        f"near-uniform video cannot be proven identical"), details
     return True, (f"all {len(pts)} points 10-90% match at offset {lag:+.3f}s "
                   f"({informative} informative)"), details
+
+
+def verify_video_frames(path_a, path_b, dims_a, dims_b, dur_a, dur_b, prior_lag=0.0,
+                        all_points=False, lazy=None):
+    """Pixel verification at EVERY point of verify_points() with ONE time offset.
+
+    1. at each point, every frame of B within +-ALIGN_SLACK_S of A's frame is measured;
+       the point votes for the lag of its matching frame closest to prior_lag;
+    2. the common offset is the MEDIAN vote of the informative points (re-uploads are
+       shifted by a constant few frames);
+    3. every point must match at that offset +- ALIGN_TOL_FRAMES frame (times from the
+       decoder, so variable frame rate is handled); uninformative points too (black
+       vs white fails), and at least MIN_INFORMATIVE_POINTS points must be informative.
+    Why one offset: with a free +-0.6 s search per point, a near-static clip whose middle
+    second was edited still found an unedited frame next to the edit (real calibration).
+    Returns (ok, reason, details); details = [(fraction, verdict dict)]. all_points=True
+    measures every point without early exit (calibration).
+
+    #352: candidates are measured lazily (only the lag group that decides each
+    point's vote and the frames near the common offset are tile-diffed), which is
+    result-identical to measuring the whole window. lazy=False (or the harness
+    env MEDIA_DEDUP_EAGER=1) runs the eager reference for equivalence checks."""
+    if lazy is None:
+        lazy = os.environ.get("MEDIA_DEDUP_EAGER") != "1"
+    fn = _verify_video_frames_lazy if lazy else _verify_video_frames_eager
+    return fn(path_a, path_b, dims_a, dims_b, dur_a, dur_b, prior_lag=prior_lag,
+              all_points=all_points)
 
 
 # ------------------------------------------------------------------ audio

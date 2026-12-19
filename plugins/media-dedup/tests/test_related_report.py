@@ -236,6 +236,64 @@ class ReportHTMLDetails(unittest.TestCase):
         for r in rel:
             self.assertIn(r["a"], page)
 
+    def test_parallel_thumbnail_generation_is_identical(self):
+        # #352: report thumbnails decode in parallel on write_html(workers=N), with
+        # the same HTML and byte-identical files as the serial path.
+        import threading
+        import time
+        tmp = tempfile.mkdtemp(prefix="dedup_thumbpar_")
+        try:
+            paths = []
+            for i in range(4):
+                p = os.path.join(tmp, f"p{i}.jpg")
+                with open(p, "wb") as fh:
+                    fh.write(b"src-%d" % i)
+                paths.append(p)
+            groups = [{"tier": "same", "metadata_hints": [], "members": [
+                {"path": p, "keep": i == 0, "w": 4, "h": 3, "size": 10, "codec": "jpeg",
+                 "dto": "", "gps": False, "why": "same"}
+                for i, p in enumerate(paths[:3])]}]
+            rel = [{"a": paths[2], "b": paths[3], "why": NEAR_WHY}]
+            real = scan.sl.write_thumbnail
+            lock = threading.Lock()
+            active = [0, 0]
+
+            def fake(path, target, t=None):
+                with lock:
+                    active[0] += 1
+                    active[1] = max(active[1], active[0])
+                time.sleep(0.08)
+                with open(target, "wb") as fh:
+                    fh.write(b"thumb:" + os.path.basename(path).encode())
+                with lock:
+                    active[0] -= 1
+
+            scan.sl.write_thumbnail = fake
+            os.makedirs(os.path.join(tmp, "s"))
+            os.makedirs(os.path.join(tmp, "p"))
+            try:
+                scan.write_html(os.path.join(tmp, "s"), groups, rel, workers=1)
+                scan.write_html(os.path.join(tmp, "p"), groups, rel, workers=3)
+            finally:
+                scan.sl.write_thumbnail = real
+            self.assertGreaterEqual(active[1], 2, "workers=3 did not overlap thumb jobs")
+            with open(os.path.join(tmp, "s", "report.html"), "rb") as fh:
+                hs = fh.read()
+            with open(os.path.join(tmp, "p", "report.html"), "rb") as fh:
+                hp = fh.read()
+            self.assertEqual(hs, hp)
+            ts = sorted(os.listdir(os.path.join(tmp, "s", "thumbs")))
+            tp = sorted(os.listdir(os.path.join(tmp, "p", "thumbs")))
+            self.assertEqual(ts, tp)
+            for name in ts:
+                with open(os.path.join(tmp, "s", "thumbs", name), "rb") as fh:
+                    a = fh.read()
+                with open(os.path.join(tmp, "p", "thumbs", name), "rb") as fh:
+                    b = fh.read()
+                self.assertEqual(a, b)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_empty_rel_renders_no_pager(self):
         tmp = tempfile.mkdtemp(prefix="dedup_relempty_")
         try:

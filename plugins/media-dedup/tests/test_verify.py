@@ -587,6 +587,133 @@ class Videos(Tmp):
         self.assertIn("informative", why)
 
 
+class TileDiffExact(unittest.TestCase):
+    """#352: the map(sub/abs) tile_diff keeps every integer sum and float."""
+
+    def test_map_variant_matches_generator_reference(self):
+        import random
+        rnd = random.Random(352)
+        w, h = 64, 36
+        a = bytes(rnd.randrange(256) for _ in range(w * h * 3))
+        b = bytes(max(0, min(255, x + rnd.randrange(-9, 10))) for x in a)
+
+        def ref(a, b, w, h, grid=8):
+            tw, th = w // grid, h // grid
+            tiles, bias = [], 0.0
+            for gy in range(grid):
+                for gx in range(grid):
+                    s = n = 0
+                    sc = [0, 0, 0]
+                    for y in range(gy * th, (gy + 1) * th):
+                        base = (y * w + gx * tw) * 3
+                        ra, rb = a[base:base + tw * 3], b[base:base + tw * 3]
+                        s += sum(abs(x - z) for x, z in zip(ra, rb))
+                        for c in range(3):
+                            sc[c] += sum(ra[c::3]) - sum(rb[c::3])
+                        n += len(ra)
+                    tiles.append(s / n if n else 0)
+                    if n:
+                        bias = max(bias, max(abs(x) for x in sc) / (n / 3))
+            return max(tiles), sum(tiles) / len(tiles), tiles, bias
+
+        self.assertEqual(sl.tile_diff(a, b, w, h), ref(a, b, w, h))
+
+
+@unittest.skipUnless(HAVE, "needs ffmpeg + ffprobe")
+class VideoVerifyEquivalence(Tmp):
+    """#352: lazy candidate measurement must return the exact same tuple
+    (ok, reason, details) as the eager pre-optimization path on every branch:
+    same, middle-edit failure, shifted copy, all_points=False/True. The counter
+    check fails on the old eager code by behaviour (it measured the whole
+    +-slack window for every point)."""
+
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        cls.base = make_video(os.path.join(cls.tmp, "base.mp4"),
+                              video="testsrc2=size=96x54:rate=25", audio=None,
+                              seconds=4, crf=18)
+        cls.re = os.path.join(cls.tmp, "re.mp4")
+        ff("-i", cls.base, "-c:v", "libx264", "-crf", "18", "-pix_fmt", "yuv420p", "-an", cls.re)
+        cls.edit = os.path.join(cls.tmp, "edit.mp4")
+        ff("-i", cls.base, "-vf", "drawbox=x=10:y=5:w=50:h=30:color=white:t=fill:"
+           "enable='between(t,1.8,2.2)'", "-c:v", "libx264", "-crf", "18",
+           "-pix_fmt", "yuv420p", "-an", cls.edit)
+        cls.shift = os.path.join(cls.tmp, "shift.mp4")
+        ff("-ss", "0.08", "-i", cls.base, "-c:v", "libx264", "-crf", "18",
+           "-pix_fmt", "yuv420p", "-an", cls.shift)
+
+    @staticmethod
+    def duration(path):
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                              "-of", "csv=p=0", path], capture_output=True, text=True).stdout
+        return float(out)
+
+    def pairs(self):
+        for path in (self.re, self.edit, self.shift):
+            yield self.base, path
+
+    def test_lazy_and_eager_are_result_identical(self):
+        for a, b in self.pairs():
+            da, db = self.duration(a), self.duration(b)
+            for all_points in (False, True):
+                lazy = sl.verify_video_frames(a, b, (96, 54), (96, 54), da, db,
+                                              all_points=all_points, lazy=True)
+                eager = sl.verify_video_frames(a, b, (96, 54), (96, 54), da, db,
+                                               all_points=all_points, lazy=False)
+                self.assertEqual(lazy, eager,
+                                 f"{os.path.basename(b)} all_points={all_points}")
+
+    def test_env_eager_switch_is_honoured(self):
+        a, b = self.base, self.re
+        da, db = self.duration(a), self.duration(b)
+        old = os.environ.get("MEDIA_DEDUP_EAGER")
+        os.environ["MEDIA_DEDUP_EAGER"] = "1"
+        try:
+            via_env = sl.verify_video_frames(a, b, (96, 54), (96, 54), da, db)
+        finally:
+            if old is None:
+                os.environ.pop("MEDIA_DEDUP_EAGER", None)
+            else:
+                os.environ["MEDIA_DEDUP_EAGER"] = old
+        self.assertEqual(via_env, sl.verify_video_frames(a, b, (96, 54), (96, 54), da, db,
+                                                         lazy=False))
+
+    def test_lazy_measures_fewer_candidates(self):
+        real = sl.tile_diff
+        counts = []
+        # This test pins the default lazy path even when the whole suite is run
+        # with MEDIA_DEDUP_EAGER=1 for the equivalence harness.
+        env_old = os.environ.pop("MEDIA_DEDUP_EAGER", None)
+
+        def counting(*args, **kw):
+            counts.append(1)
+            return real(*args, **kw)
+
+        sl.tile_diff = counting
+        try:
+            a, b = self.base, self.re
+            da, db = self.duration(a), self.duration(b)
+            ok, why, _ = sl.verify_video_frames(a, b, (96, 54), (96, 54), da, db)
+            n_same = len(counts)
+            counts.clear()
+            a2, b2 = self.base, self.edit
+            db2 = self.duration(b2)
+            ok2, why2, _ = sl.verify_video_frames(a2, b2, (96, 54), (96, 54), da, db2)
+            n_edit = len(counts)
+        finally:
+            sl.tile_diff = real
+            if env_old is not None:
+                os.environ["MEDIA_DEDUP_EAGER"] = env_old
+        self.assertTrue(ok, why)
+        self.assertFalse(ok2, why2)
+        # 25 fps, +-0.6 s window: eager measured ~30 frames at each of 9 points
+        # (~270) for same and ~150 for the middle-edit pair. Lazy measures the
+        # deciding lag group + the frames near the common offset only.
+        self.assertLess(n_same, 120, f"same pair measured {n_same} candidates")
+        self.assertLess(n_edit, 120, f"edit pair measured {n_edit} candidates")
+
+
 @unittest.skipUnless(HAVE, "needs ffmpeg + ffprobe")
 class Audio(Tmp):
     def feats(self, name, lav, *enc):
