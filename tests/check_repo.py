@@ -88,8 +88,10 @@ Checks:
   24. eval grader parity fixtures (tests/test_eval_grader_parity.py): synthetic
      drift probe, canonical no-apply token regex (flag matches, injected
      filename does not), d-doctor doctor-ran + trace-order contract, p-lib
-     llm denied-call rule across all six skills and the media-repair router
-     deterministic trigger-quality + no-install/no-yes contract
+     llm denied-call rule and the d-apply re-ask contract (canonical rubric
+     wording + every SKILL.md's vague-answer explicit-yes rule) across all six
+     skills, plus the media-repair router deterministic trigger-quality +
+     no-install/no-yes contract
   Python 3.9+ standard library only.
 """
 import ast
