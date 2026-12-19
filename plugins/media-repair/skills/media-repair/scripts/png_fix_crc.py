@@ -6,34 +6,30 @@ Usage: python3 -I png_fix_crc.py INPUT.png OUTPUT.png
 Fixes files where only the CRC fields are wrong (bit flip in the checksum,
 buggy writer). If the chunk *data* itself is damaged the output may still not
 decode - diagnose it again afterwards. Never modifies INPUT; refuses to
-overwrite an existing OUTPUT.
+overwrite an existing OUTPUT and refuses any path inside a *.photoslibrary
+bundle (INPUT or OUTPUT, also through symlinks).
 """
 import os
 import struct
 import sys
 import zlib
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import medialib as ml  # noqa: E402
+
 SIG = b"\x89PNG\r\n\x1a\n"
 
 
-def _fix_stdio():
-    # same as medialib.fix_stdio() (this script is stdlib-only, no medialib
-    # import): never crash printing a non-ASCII path on a native Windows console.
-    for _s in (sys.stdout, sys.stderr):
-        _rec = getattr(_s, "reconfigure", None)
-        if _rec is not None:
-            try:
-                _rec(errors="backslashreplace")
-            except Exception:
-                pass
-
-
 def main():
-    _fix_stdio()
+    ml.fix_stdio()
     if len(sys.argv) != 3:
         print(__doc__)
         sys.exit(2)
     src, dst = sys.argv[1], sys.argv[2]
+    # never read or write inside a Photos library (also through symlinks)
+    ml.refuse_if_photos_library(src, what="INPUT")
+    ml.refuse_if_photos_library(dst, what="OUTPUT")
     if os.path.abspath(src) == os.path.abspath(dst) or os.path.exists(dst):
         sys.exit("refusing: OUTPUT must be a new file different from INPUT")
     data = open(src, "rb").read()

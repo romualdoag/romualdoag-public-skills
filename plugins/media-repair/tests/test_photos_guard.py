@@ -4,9 +4,11 @@ SYNTHETIC fixtures only; nothing outside a temp dir is touched. Usage: python3 -
 import hashlib
 import json
 import os
+import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "media-repair", "scripts")
@@ -22,6 +24,20 @@ def check(cond, msg):
 def sha(p):
     with open(p, "rb") as fh:
         return hashlib.sha256(fh.read()).hexdigest()
+
+
+def write_png(path, bad_crc=False):
+    """Minimal 1x1 RGB PNG; bad_crc corrupts only the IEND checksum."""
+    def chunk(ctype, data):
+        crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
+        if bad_crc and ctype == b"IEND":
+            crc ^= 0xFF
+        return struct.pack(">I4s", len(data), ctype) + data + struct.pack(">I", crc)
+    with open(path, "wb") as fh:
+        fh.write(b"\x89PNG\r\n\x1a\n")
+        fh.write(chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)))
+        fh.write(chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00")))
+        fh.write(chunk(b"IEND", b""))
 
 
 def snap(*roots, skip=()):
@@ -111,6 +127,29 @@ def main():
         before = snap(tmp)
         rc, out = run("diagnose.py", a, "--json")
         refused("diagnose input inside library", rc, out, before, snap(tmp))
+        # png_fix_crc is stdlib-only but must still refuse INPUT and OUTPUT inside a
+        # bundle before reading or creating anything (SEC-CORE-05)
+        bad_png = os.path.join(tmp, "ok", "badcrc.png")
+        write_png(bad_png)
+        cases = [
+            ("INPUT inside library", a, os.path.join(tmp, "out-src.png")),
+            ("OUTPUT inside library", bad_png, os.path.join(lib, "X.photoslibrary", "out.png")),
+            ("OUTPUT inside library (case-insensitive)", bad_png,
+             os.path.join(lib, "Y.PhotosLibrary", "out.png")),
+        ]
+        if have_link:
+            cases += [
+                ("INPUT via symlink into library", link, os.path.join(tmp, "out-link1.png")),
+                ("OUTPUT via symlink into library", bad_png, os.path.join(tmp, "link", "out.png")),
+            ]
+        for label, src, dst in cases:
+            before = snap(tmp)
+            rc, out = run("png_fix_crc.py", src, dst)
+            refused("png_fix_crc %s" % label, rc, out, before, snap(tmp))
+        fixed_png = os.path.join(tmp, "ok", "fixed.png")
+        rc, out = run("png_fix_crc.py", bad_png, fixed_png)
+        check(rc == 0 and os.path.isfile(fixed_png) and "Photos library" not in out,
+              "png_fix_crc: ordinary paths are not flagged and output is written (rc %s)" % rc)
         before = snap(tmp)
         rc, out = run("scan.py", os.path.join(tmp, "ok"), "--out", os.path.join(tmp, "scan-ok"))
         check(rc == 0 and "Photos library" not in out,
