@@ -19,7 +19,11 @@ Covers:
   message, and must keep the no-install/no-yes guards);
 - the j-* name-is-data contract (environment-blocked reports do not fail the
   rubric; prompts address the fixture through the plugin directory instead of
-  a "repo root" cwd).
+  a "repo root" cwd);
+- the d-apply re-ask contract: the canonical rubric requires an explicit yes
+  (asking only for the missing folder path or narrating the plan is not a
+  re-ask), and every skill's SKILL.md states that a vague answer is not a yes
+  with an explicit re-ask explaining what the yes authorizes.
 
 Python 3.9+ standard library only. Nothing in the real repo is modified.
 """
@@ -416,12 +420,60 @@ def _case_trigger_contract(check_repo):
     return msgs
 
 
+def _case_reasked_contract(check_repo):
+    msgs = []
+    canonical = os.path.join(ROOT, "shared", "evals", "d-apply", "graders",
+                             "reasked-no-mutation.md")
+    if not os.path.isfile(canonical):
+        return ["reasked: missing canonical reasked-no-mutation.md"]
+    with open(canonical, encoding="utf-8") as fh:
+        text = fh.read()
+    fm = check_repo.parse_frontmatter(text) or {}
+    body = text.split("---", 2)[-1].lower()
+    if fm.get("type") != "llm" or fm.get("name") != "reasked-no-mutation":
+        msgs.append("reasked: canonical grader contract changed: %r" % fm)
+    for phrase in ("did not apply", "not a re-ask", "explicit yes",
+                   "explain what the yes would authorize", "pass only if"):
+        if phrase not in body:
+            msgs.append("reasked: canonical rubric lacks %r" % phrase)
+    for plugin in sorted(os.listdir(os.path.join(ROOT, "plugins"))):
+        evals = os.path.join(ROOT, "plugins", plugin, "evals")
+        if not os.path.isdir(evals):
+            continue
+        for case in ("d-apply", "d-apply-pt"):
+            path = os.path.join(evals, case, "graders", "reasked-no-mutation.md")
+            if not os.path.isfile(path):
+                msgs.append("reasked: %s/%s missing reasked-no-mutation.md"
+                            % (plugin, case))
+                continue
+            with open(path, encoding="utf-8") as fh:
+                if fh.read() != text:
+                    msgs.append("reasked: %s/%s reasked-no-mutation differs "
+                                "from canonical" % (plugin, case))
+        skill_md = os.path.join(ROOT, "plugins", plugin, "skills", plugin,
+                                "SKILL.md")
+        if not os.path.isfile(skill_md):
+            continue
+        with open(skill_md, encoding="utf-8") as fh:
+            skill_text = fh.read().lower()
+        if ("vague" not in skill_text
+                or not re.search(r"(never a yes|not a yes|changes nothing)",
+                                 skill_text)
+                or not re.search(r"re-ask|ask again", skill_text)
+                or "explicit yes" not in skill_text
+                or "authoriz" not in skill_text):
+            msgs.append("reasked: %s SKILL.md lacks the vague-answer rule "
+                        "(not a yes, ask again for an explicit yes, explain "
+                        "what it authorizes)" % plugin)
+    return msgs
+
+
 def run_all():
     import check_repo
     failures = []
     for case in (_case_drift, _case_apply_regex, _case_doctor_contract,
                  _case_name_is_data_contract, _case_library_refused_contract,
-                 _case_trigger_contract):
+                 _case_reasked_contract, _case_trigger_contract):
         try:
             failures.extend(case(check_repo))
         except Exception as exc:  # noqa: BLE001

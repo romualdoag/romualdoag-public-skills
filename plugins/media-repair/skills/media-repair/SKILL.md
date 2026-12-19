@@ -38,6 +38,10 @@ first, repair second, and always prove the result.
    or propose anything inside it: tell the user to export originals first (Photos >
    File > Export > Export Unmodified Originals with Export XMP, or `osxphotos`),
    then work only on the export.
+9. **A vague answer is not a yes.** Silence or a vague reply ("ok I guess",
+   "pode ser", "faz o que achar melhor") is never a yes: do not repair, apply,
+   confirm or replace; say it is not a yes, restate what the yes authorizes and
+   ask again for an explicit yes - even if a folder path is still missing.
 
 ## Workflow
 
@@ -47,19 +51,16 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
 ```bash
 bash scripts/check_prereqs.sh --json
 ```
-Read `required_ok`, `tools`, `notes`. If something is missing: show the user
-`prerequisite_steps` + `install_required` (or `install_all` for the optional tools too -
-preview the exact plan with `--print-install`), ask,
-and only after a yes run `bash scripts/check_prereqs.sh --install --yes` (add `--all` for optional).
-If `install_blocked` is set (Homebrew or Packman missing) show `manual_steps` to the user: the
-script never runs those. On Fedora the plan enables RPM Fusion first (Fedora's ffmpeg-free lacks
+Read `required_ok`, `tools`, `notes`. If something is missing, show
+`prerequisite_steps` + `install_required` (or `install_all` for optional tools too -
+preview with `--print-install`), ask, and only after a yes run
+`bash scripts/check_prereqs.sh --install --yes` (add `--all` for optional). If
+`install_blocked` is set (Homebrew or Packman missing), show `manual_steps`: the script
+never runs those. On Fedora the plan enables RPM Fusion first (ffmpeg-free lacks
 libx264). A `heic-decode` status of `unknown` means it could not be tested: say so.
 `ffmpeg` (with `libx264`), `ffprobe` and `python3` are required; `exiftool` is
-recommended and everything else is optional and
-only needed by specific playbooks (including the `heic-decode` capability for
-iPhone photos). Full table with what/why/check/install:
-[references/prerequisites.md](references/prerequisites.md). If something is
-missing, show the user the printed `install:` line and ask before running it.
+recommended, the rest optional and only needed by specific playbooks (including
+`heic-decode` for iPhone photos). Full table: [references/prerequisites.md](references/prerequisites.md).
 
 ### 1. Safe copy
 ```bash
