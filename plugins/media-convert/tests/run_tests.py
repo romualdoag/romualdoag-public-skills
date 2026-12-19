@@ -3067,6 +3067,82 @@ def rollback_guard_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def sec_core_03_tests():
+    """SEC-CORE-03 (#392): undo adoption verifies sidecars before removing.
+
+    `_adopt_if_restored` (done item whose converted target is already gone and
+    whose original is intact) built `subs` from subtitle_sidecars +
+    sidecar_paths without deduplicating and removed every present path
+    blindly. A completed item has the same final `.mks` in both lists: the
+    first os.remove deleted it and the second raised FileNotFoundError,
+    aborting undo without journaling `undone`; an edited sidecar was deleted
+    too (data loss, violates WAL3 #328). Fail-before: the old code deletes the
+    edited/unverifiable sidecar and crashes on the duplicated path; the new
+    one refuses and keeps unverified sidecars and removes a verified sidecar
+    once, journaling the adoption.
+    """
+    import hashlib
+    tmp = tempfile.mkdtemp(prefix="mconv-seccore03-")
+    try:
+        original = b"original-bytes-" * 50
+        for tag, side_bytes, journaled, expect_removed in (
+                ("changed", b"user-edited-sidecar", True, False),
+                ("nohash", b"unverifiable-sidecar", False, False),
+                ("ok", b"sidecar-bytes", True, True)):
+            lib = os.path.join(tmp, "lib-" + tag)
+            os.makedirs(lib)
+            src = os.path.join(lib, "clip.mov")
+            with open(src, "wb") as fh:
+                fh.write(original)
+            target = os.path.join(lib, "clip.mp4")  # converted target already gone
+            sp = os.path.join(lib, "clip.por.mks")
+            with open(sp, "wb") as fh:
+                fh.write(side_bytes)
+            rec = {"op": "convert", "id": "c_" + tag, "src": src, "target": target,
+                   "rule": "M1", "class": "remux", "mode": "replace",
+                   "tool_versions": {}, "status": "done",
+                   "src_sha256": hashlib.sha256(original).hexdigest(),
+                   "target_sha256": hashlib.sha256(b"converted-bytes").hexdigest(),
+                   "backup": os.path.join(lib, "media-convert-backup", "clip.mov"),
+                   "backup_root": os.path.join(lib, "media-convert-backup"),
+                   "subtitle_sidecars": [], "sidecar_paths": [sp]}
+            if journaled:
+                # both lists carry the same .mks, like a real prepared/done record
+                rec["subtitle_sidecars"] = [[sp, hashlib.sha256(b"sidecar-bytes").hexdigest()]]
+            plan_dir = os.path.join(tmp, "plan-" + tag)
+            os.makedirs(plan_dir)
+            with open(os.path.join(plan_dir, "journal.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+            r = run_undo(plan_dir)
+            undoes = [x for x in journal(plan_dir)
+                      if x.get("op") == "undo" and x.get("id") == rec["id"]]
+            if expect_removed:
+                check(r.returncode == 0 and not os.path.lexists(sp)
+                      and os.path.isfile(src) and len(undoes) == 1
+                      and "Traceback" not in r.stderr,
+                      "SEC-CORE-03 undo adoption: verified sidecar listed twice is removed "
+                      "once and journaled undone (rc=%s out=%s err=%s)"
+                      % (r.returncode, r.stdout[-300:], r.stderr[-200:]))
+            elif journaled:
+                check(r.returncode == 1 and os.path.isfile(sp)
+                      and open(sp, "rb").read() == side_bytes
+                      and "subtitle sidecar changed since conversion, kept: " in r.stdout
+                      and not undoes and "Traceback" not in r.stderr,
+                      "SEC-CORE-03 undo adoption: edited sidecar with duplicated path is "
+                      "refused and kept, no undo line (rc=%s out=%s err=%s)"
+                      % (r.returncode, r.stdout[-300:], r.stderr[-200:]))
+            else:
+                check(r.returncode == 1 and os.path.isfile(sp)
+                      and open(sp, "rb").read() == side_bytes
+                      and "subtitle sidecar cannot be verified (no SHA-256 in the journal), kept: " in r.stdout
+                      and not undoes and "Traceback" not in r.stderr,
+                      "SEC-CORE-03 undo adoption: unverifiable sidecar is refused and kept, "
+                      "no undo line (rc=%s out=%s err=%s)"
+                      % (r.returncode, r.stdout[-300:], r.stderr[-200:]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def cprog_tests():
     """C-PROG #127: stderr progress (i/N + phase heartbeat + ffmpeg -progress intra-encode).
 
@@ -4660,6 +4736,7 @@ if __name__ == "__main__":
         n4b_tests()
         x03_tests()
         rollback_guard_tests()
+        sec_core_03_tests()
         win_placeholder_tests()
         sidecar_placeholder_tests()
         g2_excludes()
