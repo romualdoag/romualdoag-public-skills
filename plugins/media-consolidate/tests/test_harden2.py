@@ -188,7 +188,7 @@ class Harden2(unittest.TestCase):
         with open(os.path.join(skills, "media-convert", "SKILL.md"), "w",
                   encoding="utf-8") as fh:
             fh.write("---\nname: media-convert\ndescription: stub\nmetadata:\n"
-                     "  version: \"0.1.0\"\n---\n")
+                     "  version: \"1.0.0\"\n---\n")
         for name in ("scan.py", "apply.py", "undo.py"):
             with open(os.path.join(sdir, name), "w", encoding="utf-8") as fh:
                 fh.write("import sys\nprint('stub convert %s ok')\n" % name)
@@ -402,7 +402,7 @@ class Harden2(unittest.TestCase):
             skills_dir=[])
         with mock.patch.object(con, "find_skill", return_value="/fake/skill"), \
                 mock.patch.object(con, "read_frontmatter",
-                                  return_value=("media-organize", "0.1.0")), \
+                                  return_value=("media-organize", "1.0.0")), \
                 mock.patch.object(con, "tool_versions",
                                   return_value={"python": "x"}):
             con.cmd_init(args)

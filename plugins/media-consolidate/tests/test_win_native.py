@@ -285,7 +285,7 @@ class WinNative(unittest.TestCase):
         with open(os.path.join(sib, "SKILL.md"), "w",
                   encoding="utf-8") as fh:
             fh.write("---\nname: media-dedup\ndescription: stub\nmetadata:\n"
-                     '  version: "0.1.0"\n---\n')
+                     '  version: "1.0.0"\n---\n')
         own = os.path.join(cache, "media-consolidate", "skills",
                            "media-consolidate")
         os.makedirs(own)
@@ -387,7 +387,7 @@ class WinNative(unittest.TestCase):
         sk = os.path.join(base, skill)
         scripts = os.path.join(sk, "scripts")
         os.makedirs(scripts, exist_ok=True)
-        ver = "0.2.0" if skill == "media-sensitive" else "0.1.0"
+        ver = "1.0.0"
         with open(os.path.join(sk, "SKILL.md"), "w", encoding="utf-8") as fh:
             fh.write("---\nname: %s\ndescription: stub\nmetadata:\n"
                      "  version: \"%s\"\n---\n" % (skill, ver))
@@ -543,10 +543,10 @@ class UndoGlobal(unittest.TestCase):
     """
 
     STUB_VERSIONS = {
-        "media-dedup": "0.1.0",
-        "media-organize": "0.1.0",
-        "media-sensitive": "0.2.0",
-        "media-convert": "0.1.0",
+        "media-dedup": "1.0.0",
+        "media-organize": "1.0.0",
+        "media-sensitive": "1.0.0",
+        "media-convert": "1.0.0",
     }
     STUB_SCRIPTS = {
         "media-dedup": ["scan.py", "apply.py", "undo.py"],

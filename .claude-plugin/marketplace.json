@@ -30,7 +30,7 @@
     },
     {
       "name": "media-sensitive",
-      "version": "0.2.0",
+      "version": "1.0.0",
       "source": "./plugins/media-sensitive",
       "description": "Local read-only scan that flags photos/videos that may contain adult sexual content for review before sharing. Two-model agreement, blurred report, no network during scan.",
       "category": "productivity"
@@ -44,7 +44,7 @@
     },
     {
       "name": "media-consolidate",
-      "version": "0.1.0",
+      "version": "1.0.0",
       "source": "./plugins/media-consolidate",
       "description": "Consolidate photo/video dumps into one library by running repair, dedup, organize, sensitive and convert in order, with a user checkpoint before every stage. Plan, dry-run token, apply, full reverse undo; never deletes.",
       "category": "productivity"
