@@ -150,6 +150,12 @@ def main():
         rc, out = run("png_fix_crc.py", bad_png, fixed_png)
         check(rc == 0 and os.path.isfile(fixed_png) and "Photos library" not in out,
               "png_fix_crc: ordinary paths are not flagged and output is written (rc %s)" % rc)
+        with open(fixed_png, "rb") as fh:
+            fdata = fh.read()
+        iend = fdata.rfind(b"IEND")
+        check(iend >= 4 and len(fdata) >= iend + 8 and struct.unpack(">I", fdata[iend - 4:iend])[0] == 0
+              and struct.unpack(">I", fdata[iend + 4:iend + 8])[0] == (zlib.crc32(b"IEND") & 0xFFFFFFFF),
+              "png_fix_crc: ordinary path output has the IEND CRC corrected")
         before = snap(tmp)
         rc, out = run("scan.py", os.path.join(tmp, "ok"), "--out", os.path.join(tmp, "scan-ok"))
         check(rc == 0 and "Photos library" not in out,
