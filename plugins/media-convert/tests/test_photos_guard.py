@@ -140,6 +140,67 @@ def main():
             before = snap(tmp, skip=(jp,))
             rc, out = run("undo.py", pd)
             refused(label, rc, out, before, snap(tmp, skip=(jp,)))
+
+        # SEC-CORE-04 (#393): read-only scan must still refuse library roots
+        # (including a symlinked root), and --out/--cache/--backup-dir inside a
+        # bundle must be refused before anything is read or written.
+        out_outside = os.path.join(tmp, "scan-outside")
+        scan_cases = [
+            ("scan root inside library",
+             [os.path.join(lib, "X.photoslibrary"), "--out", out_outside]),
+            ("scan --out inside library (case-insensitive)",
+             [ok, "--out", os.path.join(lib, "Y.PhotosLibrary", "o")]),
+            ("scan --cache inside library",
+             [ok, "--out", out_outside, "--cache",
+              os.path.join(lib, "Y.PhotosLibrary", "cache.sqlite3")]),
+            ("scan --backup-dir inside library",
+             [ok, "--out", out_outside, "--backup-dir",
+              os.path.join(lib, "Y.PhotosLibrary", "bk")]),
+        ]
+        if have_link:
+            scan_cases += [
+                ("scan root via symlink into library",
+                 [os.path.join(tmp, "link"), "--out", out_outside]),
+                ("scan --out via symlink into library",
+                 [ok, "--out", os.path.join(tmp, "link", "o")]),
+            ]
+        for label, args in scan_cases:
+            argv = list(args)
+            if "--cache" not in argv:
+                argv += ["--cache", ""]
+            before = snap(tmp)
+            rc, out = run("scan.py", *(argv + ["--progress", "off"]))
+            refused(label, rc, out, before, snap(tmp))
+        if have_link:
+            # an ordinary symlinked root is refused too (never followed), with a
+            # message that names the symlink rather than a Photos library.
+            link_ok = os.path.join(tmp, "oklink")
+            try:
+                os.symlink(ok, link_ok)
+            except OSError:
+                link_ok = None
+            if link_ok:
+                before = snap(tmp)
+                rc, out = run("scan.py", link_ok, "--out", os.path.join(tmp, "scan-link-out"),
+                              "--cache", "", "--progress", "off")
+                check(rc != 0 and "REFUSED" in out.upper() and "symlink" in out.lower(),
+                      "scan symlink root (ordinary target): refused as symlink (rc %s)" % rc)
+                check(before == snap(tmp), "scan symlink root (ordinary target): nothing touched")
+        out_ok = os.path.join(tmp, "scan-ok-out")
+        rc, out = run("scan.py", ok, "--out", out_ok, "--cache", "", "--progress", "off")
+        check(rc == 0 and "Photos library" not in out,
+              "scan: ordinary paths are not flagged (rc %s)" % rc)
+        check(os.path.isfile(os.path.join(out_ok, "plan.json")),
+              "scan: ordinary paths still write plan.json")
+        # plan dir inside a bundle is refused before apply/undo read or write it
+        bad_pd = os.path.join(lib, "Y.PhotosLibrary", "plan_in")
+        os.makedirs(bad_pd, exist_ok=True)
+        before = snap(tmp)
+        rc, out = run("apply.py", bad_pd)
+        refused("apply plan dir inside library", rc, out, before, snap(tmp))
+        before = snap(tmp)
+        rc, out = run("undo.py", bad_pd)
+        refused("undo plan dir inside library", rc, out, before, snap(tmp))
     return finish()
 
 
