@@ -166,6 +166,7 @@ def main(argv=None):
             return 1
     bad, ok_units, ok_files = [], 0, 0
     with open(journal, "a", encoding="utf-8") as jf:
+        jf.write(ap.record_boundary(journal))
         # WAL (#225) pending pass: intentions of an interrupted run are
         # resolved before anything else - oldest first (journal order), so a
         # re-run or a second undo converges. Each file is independent here

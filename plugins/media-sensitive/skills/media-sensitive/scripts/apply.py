@@ -84,6 +84,23 @@ def is_under(path, folder):
     return ml.path_inside(path, folder)
 
 
+def record_boundary(path):
+    """'\n' when the journal ends mid-record (torn append tail from a kill).
+
+    Writers append one JSON line per record; without this the next valid
+    record glues onto the torn fragment and is skipped on every later read
+    (review of #464).
+    """
+    try:
+        if os.path.getsize(path) <= 0:
+            return ""
+        with open(path, "rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            return "" if fh.read(1) == b"\n" else "\n"
+    except OSError:
+        return ""
+
+
 def read_journal(path, warn=True):
     """Read journal.jsonl. A torn line (killed mid-append) or non-object line
     is skipped with a count-only warning, never fatal (same policy as the scan
@@ -463,6 +480,7 @@ def purge(a):
         print("REFUSED: missing or wrong confirmation token. Nothing was deleted.")
         return 1
     with open(journal, "a", encoding="utf-8") as jf:
+        jf.write(record_boundary(journal))
         for d in cands:
             os.remove(d)
             jf.write(json.dumps({"action": "purge", "dst": d, "sha256": live[d]["sha256"], "time": now()},
@@ -773,6 +791,8 @@ def main(argv=None):
                 return 1
     n_units = n_files = 0
     jf = open(journal, "a", encoding="utf-8") if a.apply else None
+    if jf is not None:
+        jf.write(record_boundary(journal))
     try:
         if not a.apply:
             for u, pairs in todo:
