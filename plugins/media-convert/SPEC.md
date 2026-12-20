@@ -523,6 +523,9 @@ any N; the in-process test seams apply only to `--jobs 1`):
 3. Encode or remux to a hidden temp file in the **target folder** (same filesystem, so the
    rename is atomic): `.<stem>.mcv-<id>-<token>.tmp.mp4` (per-run 16-hex token, created
    exclusively; the unique path is journaled in the pending record so undo sweeps only ours).
+   The encoder child is tied to its parent (Windows Job Object with kill-on-close; the pool
+   worker kills its active child before the parent-death watchdog exits; Linux serial children
+   get `PR_SET_PDEATHSIG`), so a killed `apply.py` or worker does not leave ffmpeg running.
 4. Run §4 metadata restore, §5.1 structural checks, §5.2 metrics and the §3 size guard.
    A structural/parity FAIL, a metric FAIL, or a WARN while the plan's
    `quality_warning_policy` is not `warn`: delete the temp file, journal `status:
@@ -581,6 +584,11 @@ intentions (§225) are resolved first, newest first:
   only; never pre-existing fixed-suffix files or symlinks) are swept - never user
   files - in `replace` and `beside`. A second undo pass is a
   silent no-op, never a false `backup is missing` refusal.
+- An owned temp that still exists after the sweep (Windows: ffmpeg still holds the
+  file open) makes the item `refused` (exit 1), keeps the intention open, and names
+  the file and the reason ("still in use; wait for ffmpeg to finish and run undo
+  again"); a later undo after ffmpeg exits sweeps it and completes (exit 0). A temp
+  that is already gone still counts as success.
 - Nothing else untouched: no-op.
 - Touched: the verified backup restores the original (SHA-256 against the
   journaled `src_sha256`); created outputs are removed. Unverifiable states

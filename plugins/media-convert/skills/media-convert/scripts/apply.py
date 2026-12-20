@@ -30,8 +30,11 @@ Write-ahead (#225): before any encode/mutation, one `committing` intention
 record per runnable item is appended and fsync'd in plan order; the terminal
 record follows in plan order. A kill/Ctrl+C mid-run leaves intentions without
 terminals - untouched ones are retried, touched ones are refused until
-undo.py restores them. Covered intentions are compacted away, so complete
-journals hold exactly the terminal records and are identical for any N.
+undo.py restores them. The encoder child is bound to its parent (Windows
+Job Object kill-on-close; POSIX worker watchdog kills it before exiting;
+Linux serial children get PR_SET_PDEATHSIG), so a killed apply.py/worker does
+not leave ffmpeg behind (#450). Covered intentions are compacted away, so
+complete journals hold exactly the terminal records and are identical for any N.
 Quality (C04, quality.py): full-length SSIM/PSNR (+VMAF with libvmaf) for re-encodes, decoded stream hashes for
 remuxes; below threshold = applied with a WARN (D4), never silent. --quality-sample N limits it to N 10 s segments.
 Results: journal `metrics`, PLAN_DIR/quality.csv, PLAN_DIR/metrics/<id>.frames.csv.gz, the refreshed
@@ -244,6 +247,155 @@ def _encode_line(item_id, out_s, duration_s, frame, speed, elapsed_s, finished=F
     return head + "%s (no duration: time only)" % ", ".join(parts)
 
 
+# --------------------------------------------------------------------------- encoder child lifetime (#450)
+# A killed apply.py (serial --jobs 1, direct ffmpeg child) or a pool worker
+# exiting abruptly (--jobs N, os._exit in the parent-death watchdog) must not
+# leave ffmpeg writing a temp file behind. Windows: every encoder Popen is
+# assigned to a per-process Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+# so the OS kills it when this process dies, however it dies. POSIX/Linux: the
+# serial encoder child gets PR_SET_PDEATHSIG, and every process tracks its live
+# encoder Procs so the worker watchdog kills them before os._exit.
+_ACTIVE_ENCODERS = set()
+_ACTIVE_ENCODERS_LOCK = threading.Lock()
+_WIN_JOB = None
+_WIN_JOB_FAILED = False
+_WIN_JOB_WARNED = False
+_WIN_JOB_LOCK = threading.Lock()
+_WIN_K32 = None
+_WORKER_PROCESS = False
+
+
+def _win_job():
+    """Create this process's kill-on-close Job Object once; None if unavailable."""
+    global _WIN_JOB, _WIN_JOB_FAILED, _WIN_K32
+    if os.name != "nt" or _WIN_JOB_FAILED:
+        return _WIN_JOB
+    with _WIN_JOB_LOCK:
+        if _WIN_JOB is not None or _WIN_JOB_FAILED:
+            return _WIN_JOB
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _Basic(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", wintypes.DWORD),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", wintypes.DWORD),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", wintypes.DWORD),
+                    ("SchedulingClass", wintypes.DWORD),
+                ]
+
+            class _IoCounters(ctypes.Structure):
+                _fields_ = [("Counters", ctypes.c_uint64 * 6)]
+
+            class _Extended(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _Basic),
+                    ("IoInfo", _IoCounters),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+            k32.CreateJobObjectW.restype = wintypes.HANDLE
+            k32.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                                    ctypes.c_void_p, wintypes.DWORD]
+            k32.SetInformationJobObject.restype = wintypes.BOOL
+            k32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+            k32.AssignProcessToJobObject.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.restype = wintypes.BOOL
+            job = k32.CreateJobObjectW(None, None)
+            if not job:
+                _WIN_JOB_FAILED = True
+                return None
+            info = _Extended()
+            info.BasicLimitInformation.LimitFlags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
+                k32.CloseHandle(job)
+                _WIN_JOB_FAILED = True
+                return None
+            _WIN_K32 = k32
+            _WIN_JOB = int(job)
+            return _WIN_JOB
+        except Exception:
+            _WIN_JOB_FAILED = True
+            return None
+
+
+def _attach_encoder(proc):
+    """Tie the encoder child to this process (Windows: kill-on-close Job Object)."""
+    global _WIN_JOB_WARNED
+    if os.name != "nt":
+        return
+    if proc.poll() is not None:
+        return  # already exited: nothing left to kill
+    job = _win_job()
+    if not job:
+        if not _WIN_JOB_WARNED:
+            _WIN_JOB_WARNED = True
+            elog("warning: could not create a Job Object for the encoder; "
+                 "a killed apply.py may leave ffmpeg running")
+        return
+    try:
+        import ctypes
+        from ctypes import wintypes
+        ok = _WIN_K32.AssignProcessToJobObject(wintypes.HANDLE(job),
+                                               wintypes.HANDLE(int(proc._handle)))
+        if ok:
+            return
+        err = ctypes.get_last_error()
+    except Exception as e:  # never break an encode for a best-effort binding
+        err = repr(e)
+    if not _WIN_JOB_WARNED:
+        _WIN_JOB_WARNED = True
+        elog("warning: could not bind the encoder to a Job Object (%s); "
+             "a killed apply.py may leave ffmpeg running" % (err,))
+
+
+def _linux_pdeathsig_preexec(parent_pid):
+    """preexec_fn: SIGKILL the serial encoder if apply.py dies (Linux)."""
+    def _pre():
+        if os.getppid() != parent_pid:  # parent died before prctl: do not run
+            os._exit(1)
+        try:
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            libc.prctl(1, int(signal.SIGKILL), 0, 0, 0)  # PR_SET_PDEATHSIG
+        except Exception:
+            pass
+    return _pre
+
+
+def _register_encoder(proc):
+    with _ACTIVE_ENCODERS_LOCK:
+        _ACTIVE_ENCODERS.add(proc)
+
+
+def _unregister_encoder(proc):
+    with _ACTIVE_ENCODERS_LOCK:
+        _ACTIVE_ENCODERS.discard(proc)
+
+
+def _kill_active_encoders():
+    """Kill every encoder child this process spawned (worker parent-death path)."""
+    with _ACTIVE_ENCODERS_LOCK:
+        procs = list(_ACTIVE_ENCODERS)
+    for p in procs:
+        try:
+            p.kill()
+        except Exception:
+            pass
+
+
 def run_encode_with_progress(cmd, prog_path, item_id, duration_s, enabled=True,
                              every_s=PROGRESS_EVERY_S):
     """Run the ffmpeg encode, streaming stderr to a file (never a pipe: no deadlock)
@@ -262,33 +414,45 @@ def run_encode_with_progress(cmd, prog_path, item_id, duration_s, enabled=True,
     emitted_first = False
     try:
         with open(err_path, "wb") as ef:
-            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                    stderr=ef)
+            if sys.platform.startswith("linux") and not _WORKER_PROCESS:
+                # serial path (--jobs 1): the parent can die abruptly; Linux
+                # delivers SIGKILL to the child when its parent exits.
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=ef,
+                                        preexec_fn=_linux_pdeathsig_preexec(os.getpid()))
+            else:
+                proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                        stderr=ef)
+            _attach_encoder(proc)
+            _register_encoder(proc)
             try:
-                while True:
-                    rc = proc.poll()
-                    try:
-                        with open(prog_path, encoding="utf-8", errors="replace") as fh:
-                            vals = parse_progress_values(fh.read())
-                    except OSError:
-                        vals = (None, None, None, False)
-                    out_s, frame, speed, _end = vals
-                    now = time.monotonic()
-                    finished = rc is not None
-                    if finished:
-                        out_s, frame, speed = _final_progress(prog_path, out_s, frame, speed)
-                    if enabled and (not emitted_first or finished or now - last_emit >= every_s):
-                        elog(_encode_line(item_id, out_s, duration_s, frame, speed,
-                                          now - t0, finished=finished))
-                        last_emit = now
-                        emitted_first = True
-                    if finished:
-                        break
-                    time.sleep(1.0)
+                try:
+                    while True:
+                        rc = proc.poll()
+                        try:
+                            with open(prog_path, encoding="utf-8", errors="replace") as fh:
+                                vals = parse_progress_values(fh.read())
+                        except OSError:
+                            vals = (None, None, None, False)
+                        out_s, frame, speed, _end = vals
+                        now = time.monotonic()
+                        finished = rc is not None
+                        if finished:
+                            out_s, frame, speed = _final_progress(prog_path, out_s, frame, speed)
+                        if enabled and (not emitted_first or finished or now - last_emit >= every_s):
+                            elog(_encode_line(item_id, out_s, duration_s, frame, speed,
+                                              now - t0, finished=finished))
+                            last_emit = now
+                            emitted_first = True
+                        if finished:
+                            break
+                        time.sleep(1.0)
+                finally:
+                    if proc.poll() is None:
+                        proc.wait()
+                    rc = proc.returncode
             finally:
-                if proc.poll() is None:
-                    proc.wait()
-                rc = proc.returncode
+                _unregister_encoder(proc)
     finally:
         for p in (prog_path,):
             try:
@@ -1394,6 +1558,8 @@ def _ignore_sigint():
     daemon thread ends them when the parent itself dies abruptly (see
     _watch_parent, #445).
     """
+    global _WORKER_PROCESS
+    _WORKER_PROCESS = True
     for name in ("SIGINT", "SIGBREAK"):
         try:
             signal.signal(getattr(signal, name), signal.SIG_IGN)
@@ -1432,6 +1598,7 @@ def _watch_parent():
             _mp_wait([sentinel])
         except Exception:
             return
+        _kill_active_encoders()  # no ffmpeg orphan when the worker dies (#450)
         os._exit(1)
 
     try:

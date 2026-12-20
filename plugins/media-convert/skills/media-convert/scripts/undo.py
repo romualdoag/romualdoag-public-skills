@@ -14,6 +14,10 @@ An item interrupted while committing (an earlier run crashed in commit(); the or
 sits in media-convert-backup/) is restored hash-verified too, and refused loudly when anything
 is unverifiable - it is never silently ignored.
 Each success appends an `undo` line, so running undo twice is a no-op.
+An owned encode temp that cannot be removed (Windows: the ffmpeg child still
+holds it open) makes the item `refused` (exit 1) and leaves the intention open,
+naming the file and reason; a later undo after ffmpeg exits sweeps it and
+completes (exit 0).
 Exit codes: 0 ok, 1 some items refused, 2 usage error.
 
 --jobs N: verify+restore N items on threads (default 1 = serial). Items are
@@ -65,12 +69,33 @@ def _sweep_encode_tmps(rec):
     (SEC-CORE-08). Never derives a path from the old fixed
     `.<stem>.mcv-<id>.tmp.*` suffix, so a pre-existing user file matching
     that suffix is left untouched; recorded paths must be regular files in
-    the target/sidecar folders and never symlinks."""
+    the target/sidecar folders and never symlinks.
+
+    Returns None when every owned temp is gone (including one already
+    removed before the sweep), or (path, err) for the first owned temp that
+    still exists after the attempt. On Windows an ffmpeg child still holding
+    the temp open makes os.remove fail; the caller must refuse and keep the
+    intention open (#450) instead of journaling `undone`."""
+    errors = {}
     for t in io_.owned_tmp_paths(rec):
         try:
             os.remove(t)
-        except OSError:
-            pass
+        except FileNotFoundError:
+            continue  # already gone: success
+        except OSError as e:
+            errors[t] = e
+    remaining = io_.owned_tmp_paths(rec)
+    if not remaining:
+        return None
+    path = remaining[0]
+    return path, errors.get(path, OSError("temporary encode file could not be removed"))
+
+
+def _tmp_in_use_msg(failed):
+    path, err = failed
+    reason = getattr(err, "strerror", None) or str(err)
+    return ("temporary encode file still in use, kept: %s (%s); "
+            "wait for ffmpeg to finish and run undo again" % (path, reason))
 
 
 def _output_hashes(rec):
@@ -133,7 +158,9 @@ def _restore_intention(rec, dry):
             # stayed silent forever and never journaled the resolution.
             if dry:
                 return "dry", "would drop the orphan intention of %s" % rec["id"]
-            _sweep_encode_tmps(rec)
+            bad = _sweep_encode_tmps(rec)
+            if bad:
+                return "refused", _tmp_in_use_msg(bad)
             return "undone", "interrupted before commit of %s (original untouched, nothing to remove)" % rec["id"]
         if dry:
             return "dry", "would remove %s (original untouched)" % ", ".join(present)
@@ -141,7 +168,9 @@ def _restore_intention(rec, dry):
             os.remove(p)
         # WAL3 review: a crash between link() and cleanup leaves the target
         # plus our own .mcv-<id>.tmp; sweep it now that the outputs are gone.
-        _sweep_encode_tmps(rec)
+        bad = _sweep_encode_tmps(rec)
+        if bad:
+            return "refused", _tmp_in_use_msg(bad)
         return "undone", "removed %s (original untouched)" % (target or present[0])
     # replace mode: the backup is the only trustworthy copy of the original.
     if backup and os.path.isfile(backup):
@@ -172,7 +201,9 @@ def _restore_intention(rec, dry):
                 rec["id"], "".join(" + " + p for p in present_side))
         for sp_ in present_side:
             os.remove(sp_)
-        _sweep_encode_tmps(rec)
+        bad = _sweep_encode_tmps(rec)
+        if bad:
+            return "refused", _tmp_in_use_msg(bad)
         return "undone", "interrupted before commit of %s (original intact, nothing to restore)" % rec["id"]
     if not bak_ok:
         return "refused", "backup is missing, cannot restore: %s" % src
@@ -196,7 +227,9 @@ def _restore_intention(rec, dry):
                 os.rename(n, o)
         if os.path.isfile(backup):
             os.remove(backup)
-        _sweep_encode_tmps(rec)
+        bad = _sweep_encode_tmps(rec)
+        if bad:
+            return "refused", _tmp_in_use_msg(bad)
         return "undone", "removed redundant outputs of %s" % src
     if os.path.lexists(src):
         return "refused", "original changed since conversion, kept: %s" % src
@@ -239,7 +272,9 @@ def _restore_intention(rec, dry):
         o, n = os.path.join(d, old), os.path.join(d, new)
         if os.path.isfile(n) and not os.path.lexists(o):
             os.rename(n, o)
-    _sweep_encode_tmps(rec)
+    bad = _sweep_encode_tmps(rec)
+    if bad:
+        return "refused", _tmp_in_use_msg(bad)
     return "undone", "restored %s" % src
 
 
@@ -381,7 +416,9 @@ def undo_committing(rec, dry):
         if stray:
             return "refused", ("interrupted while committing (beside); the original was never moved "
                                "but outputs exist that cannot be verified - inspect by hand: %s" % target)
-        _sweep_encode_tmps(rec)
+        bad = _sweep_encode_tmps(rec)
+        if bad:
+            return "refused", _tmp_in_use_msg(bad)
         return "undone", "nothing was committed for %s (interrupted commit)" % rec["id"]
     if not backup or not os.path.isfile(backup):
         return "refused", "interrupted while committing; backup is missing: %s" % backup
@@ -409,7 +446,9 @@ def undo_committing(rec, dry):
         for path, _sha in subs:
             if os.path.isfile(path):
                 os.remove(path)
-        _sweep_encode_tmps(rec)
+        bad = _sweep_encode_tmps(rec)
+        if bad:
+            return "refused", _tmp_in_use_msg(bad)
         return "undone", "original of %s already in place; redundant verified backup removed" % rec["id"]
     os.makedirs(os.path.dirname(src), exist_ok=True)
     try:
@@ -428,7 +467,9 @@ def undo_committing(rec, dry):
     for path, _sha in subs:
         if os.path.isfile(path):
             os.remove(path)
-    _sweep_encode_tmps(rec)
+    bad = _sweep_encode_tmps(rec)
+    if bad:
+        return "refused", _tmp_in_use_msg(bad)
     return "undone", "restored %s from backup (interrupted commit)" % src
 
 

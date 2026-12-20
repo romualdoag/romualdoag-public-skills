@@ -149,7 +149,8 @@ Ask the user, in this order, and do not continue without an answer. A vague or h
 4. Report `summary:` and every `rejected` / `refused` item with its reason (journal.jsonl, mapping.csv).
    A rejected item left the original untouched. Never retry by loosening a check.
 5. Undo on request: `python3 -I scripts/undo.py PLAN_DIR [--dry-run] [--only ID,...] [--jobs N]`. It restores originals only
-   when the converted file is still byte-identical to what was written; otherwise it refuses that item.
+   when the converted file is still byte-identical to what was written; otherwise it refuses that item. An encode temp an
+   ffmpeg child still holds open also refuses (exit 1) until ffmpeg exits; run undo again.
 6. Only the user empties `media-convert-backup/`.
 
 What apply checks before it replaces anything (any failure keeps the original and removes the temp file):
