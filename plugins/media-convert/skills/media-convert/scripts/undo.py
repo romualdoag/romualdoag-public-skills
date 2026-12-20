@@ -54,15 +54,33 @@ def same_dev(a, b):
 
 
 # --------------------------------------------------------------------------- write-ahead journal (WAL, #225)
+def _failed_after_committing_evidence(rec):
+    """`failed` after `committing` still needs undo when the original may be
+    parked in the backup or src is gone (unexpected exception after the
+    mutation; review of #533)."""
+    backup = rec.get("backup")
+    if isinstance(backup, str) and os.path.lexists(backup):
+        return True
+    src = rec.get("src")
+    return isinstance(src, str) and not os.path.lexists(src)
+
+
 def uncovered_committing(records):
     """Last `committing` convert record per id with no later terminal
-    (done/rejected/refused/failed/kept) or undo (journal order)."""
+    (done/rejected/refused/kept) or undo (journal order).
+
+    A `failed` terminal only clears the pending when there is no evidence of
+    a half-done mutation (backup present / src gone)."""
     terms = io_.TERMINAL_STATUSES
     pend = {}
     for r in records:
         if r.get("op") == "convert" and r.get("id") is not None:
             if r.get("status") == "committing":
                 pend[r["id"]] = r
+            elif r.get("status") == "failed":
+                rec = pend.get(r["id"])
+                if rec is None or not _failed_after_committing_evidence(rec):
+                    pend.pop(r["id"], None)
             elif r.get("status") in terms:
                 pend.pop(r["id"], None)
         elif r.get("op") == "undo" and r.get("status") == "undone":

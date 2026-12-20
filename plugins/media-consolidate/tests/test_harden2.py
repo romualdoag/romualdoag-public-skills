@@ -1471,6 +1471,39 @@ class ConsPartialUndo(unittest.TestCase):
                              "changed file must be kept untouched")
         self.assertTrue(os.path.exists(backup2))
 
+    def test_failed_after_committing_with_backup_is_undo_work(self):
+        """Review of #533: a `failed` record after a `committing` intention
+        that left the original parked in its backup must count as undo work."""
+        base = self._unique("failed-evidence")
+        os.makedirs(base)
+        state_dir = self._write_state(base, {"convert": {"status": "applied"}})
+        pdir = con.plan_dir({"config": {"dest": os.path.join(base, "dest")},
+                             "_state_dir": state_dir}, "convert")
+        os.makedirs(pdir, exist_ok=True)
+        backup = os.path.join(base, "backup-orig.bin")
+        with open(backup, "wb") as fh:
+            fh.write(b"ORIGINAL")
+        src_path = os.path.join(base, "src.avi")
+        with open(src_path, "wb") as fh:  # intact original: no src evidence
+            fh.write(b"ORIGINAL")
+        rec = {"op": "convert", "id": "000001",
+               "src": src_path,
+               "target": os.path.join(base, "out.mp4"), "backup": backup,
+               "status": "committing"}
+        failed = dict(rec, status="failed", failures=["boom"])
+        with open(os.path.join(pdir, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n" + json.dumps(failed) + "\n")
+        with open(os.path.join(state_dir, "consolidate.json"), encoding="utf-8") as fh:
+            state = json.load(fh)
+        state["_state_dir"] = state_dir
+        info = con.stage_journal_info(state, "convert")
+        self.assertTrue(info["has_work"],
+                        "failed after committing with backup evidence must be work: %r" % info)
+        os.remove(backup)
+        info2 = con.stage_journal_info(state, "convert")
+        self.assertFalse(info2["has_work"],
+                         "failed without evidence must not be work: %r" % info2)
+
     def test_repair_parallel_journal_identity(self):
         base = self._unique("repair-par")
         os.makedirs(base)

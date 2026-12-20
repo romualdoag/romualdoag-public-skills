@@ -1008,6 +1008,17 @@ def _convert_run_finished(state, proc, info):
     return True
 
 
+def _failed_convert_evidence(r):
+    """A `failed` record after a `committing` intention may still have parked
+    the original in its backup or removed src (unexpected exception after the
+    mutation; review of #533)."""
+    backup = r.get("backup")
+    if isinstance(backup, str) and os.path.lexists(backup):
+        return True
+    src = r.get("src")
+    return isinstance(src, str) and not os.path.lexists(src)
+
+
 def stage_journal_info(state, stage):
     """Journal-backed work summary for an undoable stage (#533).
 
@@ -1019,7 +1030,7 @@ def stage_journal_info(state, stage):
     if stage not in UNDO_ORDER or "_state_dir" not in state:
         return {"has_work": False, "counts": {}, "work": 0, "items": {}}
     if stage == "convert":
-        last = {}
+        last, committing = {}, {}
         for r in _journal_records(undo_journal_path(state, "convert")):
             rid = r.get("id")
             if rid is None:
@@ -1027,9 +1038,12 @@ def stage_journal_info(state, stage):
             if r.get("op") == "undo":
                 if r.get("status") == "undone":
                     last[rid] = {"status": "undone", "rec": r}
+                    committing.pop(rid, None)
             elif r.get("op") == "convert":
                 st = r.get("status")
                 if st is not None:
+                    if st == "committing":
+                        committing[rid] = r
                     last[rid] = {"status": st, "rec": r}
         counts = {}
         for item in last.values():
@@ -1037,8 +1051,19 @@ def stage_journal_info(state, stage):
             if st == "undone":
                 continue
             counts[st] = counts.get(st, 0) + 1
-        work = sum(1 for item in last.values()
-                   if item["status"] in ("done", "committing"))
+
+        def _is_work(rid, item):
+            st = item["status"]
+            if st in ("done", "committing"):
+                return True
+            # #533 review: a generic exception after `committing` can leave
+            # the original parked in its backup; that failed item is work.
+            if st == "failed":
+                rec = committing.get(rid)
+                return rec is not None and _failed_convert_evidence(rec)
+            return False
+
+        work = sum(1 for rid, item in last.items() if _is_work(rid, item))
         return {"has_work": work > 0, "counts": counts, "work": work,
                 "items": last}
     if stage == "dedup":
