@@ -27,10 +27,23 @@ def _copy_suite(tmp, plugin="media-organize"):
     return os.path.join(dst, "check.sh")
 
 
+def _bash_exe():
+    # On Windows a bare "bash" resolves C:\Windows\System32\bash.exe (the
+    # WSL stub) before PATH; use Git Bash explicitly like the CI steps do.
+    if os.name == "nt":
+        for cand in ("C:\\Program Files\\Git\\bin\\bash.exe",
+                     "C:\\Program Files (x86)\\Git\\bin\\bash.exe"):
+            if os.path.isfile(cand):
+                return cand
+    return shutil.which("bash") or "bash"
+
+
 def _run(check_path, cwd):
-    proc = subprocess.run(["bash", check_path], cwd=cwd,
-                          capture_output=True, text=True)
-    return proc.returncode, proc.stdout + proc.stderr
+    rel = os.path.relpath(check_path, cwd).replace(os.sep, "/")
+    proc = subprocess.run([_bash_exe(), rel], cwd=cwd,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          universal_newlines=True)
+    return proc.returncode, proc.stdout
 
 
 def _rewrite(path, old, new):
