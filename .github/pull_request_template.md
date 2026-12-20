@@ -20,6 +20,8 @@ Closes #
 - [ ] P14 derived-file caches keyed by content/version
 - [ ] P15 DEVLOG loop rows complete (URL, licence, gap, change, failing test)
 - [ ] P16 issue had no open blockers; no other PR in the same lane in flight
+- [ ] P17 CI green is not a review (full diff + surrounding code, all suites, fail-before swaps, overlapping PR combinations)
+- [ ] P18 reconcile merges never drop shipped cards (card diff reapplied onto current file; card tests + docs kept)
 
 ## Evidence
 - [ ] `python3 -I plugins/<name>/tests/run_tests.py` (all touched plugins)

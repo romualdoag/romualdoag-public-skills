@@ -1,6 +1,12 @@
 # SKILL-EVALS-SPEC: behavioural evals (does the agent follow the SKILL.md?)
 
-Status: spec only (card #250). No code, no fixtures, no workflow yet.
+Status: implemented spec (card #250); updated 2026-12-20 (main ec53304). The six
+suites live in `plugins/<name>/evals/` with both language prompts, graders, fixtures
+and `plugins/<name>/evals/check.sh`; shared graders live in `shared/evals/` (synced
+to cases via `shared/evals/targets.json`); `tests/ci/evals-gate.sh` runs all six
+free gates in CI; `.github/workflows/evals.yml` is the dispatch-only model workflow.
+Rounds and fixes are recorded in `plan/research/EVALS-*.md` (#332/#350/#373/#405-#416).
+Sections below keep the original design; section 8 cards are implemented.
 Language of this file: English. The user talks to the agent in pt-BR;
 eval prompts exist in **both** pt-BR and English.
 
@@ -70,9 +76,9 @@ One suite per plugin (repo layout is one plugin per skill); the manifest
 key `experimental.evals` points at `evals/` when the default needs
 overriding. Router cases (skill choice, section 4, group T) live in the
 suites of the skills they discriminate (organize suite: organize-vs-dedup;
-consolidate suite once P02 lands: consolidate-vs-organize). No `evals/`
-exists today (`ls evals` fails, no `case.yaml` anywhere on main) — that
-absence is the fail-before baseline for the P-cards (section 8).
+consolidate suite: consolidate-vs-organize). All six suites now exist
+(`plugins/<name>/evals/` with prompt.md cases incl. `-pt` variants and graders), and the
+free structural gate is `tests/ci/evals-gate.sh` (all six `check.sh` pass).
 
 ## 3. Case format
 
@@ -185,7 +191,7 @@ personal-data patterns — this is the PR gate; the model runs are NOT.
   the summed `--max-cost-usd` caps; overrun aborts with exit 2 and partial
   results (native behaviour).
 
-## 8. Cards (implementation, for the owner to file or approve)
+## 8. Cards (implementation; all landed, kept as historical plan)
 
 | Card | Tier | Files | DoD |
 |---|---|---|---|

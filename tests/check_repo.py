@@ -103,11 +103,13 @@ Checks:
      sensitive/consolidate parsers accept `--tz -03:00` on Python 3.9-3.13,
      reject invalid offsets and never swallow a following option; consolidate
      emits `--tz=VALUE` to the argparse sibling scan
-  26. media-sensitive tie-break docs (#466): SKILL.md and references/tie-break.md
-     match the code - no "empty by construction"/"no review frame can disagree"
-     claim (a lone high second opinion is `review` and disagrees, so the queue
-     can have items) and no "deletes before recording" (suggestions are
-     recorded first, then the export is deleted)
+  26. media-sensitive tie-break docs (#466, #503): SKILL.md, references/tie-break.md and
+     plugins/media-sensitive/README.md match the code - no "empty by construction"/"no
+     review frame can disagree"/"fila do tie-break vazia por construção" claim (a lone
+     high second opinion is `review` and disagrees, so the queue can have items) and no
+     "deletes before recording" (suggestions are recorded first, then the export is
+     deleted); the README must not claim `revisar` requires the detector or a suggestive
+     detector.
   Python 3.9+ standard library only.
 """
 import ast
@@ -1177,11 +1179,18 @@ def check_sensitive_tiebreak_docs():
     """
     skill = os.path.join(PLUGINS, "media-sensitive", "skills", "media-sensitive")
     docs = [os.path.join(skill, "SKILL.md"),
-            os.path.join(skill, "references", "tie-break.md")]
+            os.path.join(skill, "references", "tie-break.md"),
+            os.path.join(PLUGINS, "media-sensitive", "README.md")]
     forbidden = (
         ("empty by construction", "claims the tie-break queue is empty by construction"),
+        ("fila do tie-break vazia por construção",
+         "claims the tie-break queue is empty by construction"),
         ("no `review` frame can disagree", "claims no review frame can disagree"),
         ("deletes before recording", "claims --delete-export deletes before recording"),
+        ("exige detector sugestivo",
+         "claims `revisar` requires a suggestive detector (S04: a lone second >= 0.30 is review)"),
+        ("revisar` exige detector",
+         "claims `revisar` requires the detector (S04: a lone second >= 0.30 is review)"),
     )
     for path in docs:
         try:

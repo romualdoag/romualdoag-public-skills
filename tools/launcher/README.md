@@ -97,7 +97,7 @@ o teste `test_launcher.py` trava essa igualdade (fail-before da #210).
 ## Testes
 
 ```bash
-python3 -I tools/launcher/test_launcher.py   # 23 verificações, exit 0 = pass
+python3 -I tools/launcher/test_launcher.py   # 27 verificações, exit 0 = pass
 ```
 
 Mais os gates do repo: `python3 -I tests/check_repo.py`,

@@ -239,9 +239,11 @@ def _case_tiebreak_docs(check_repo):
     msgs = []
     base = tempfile.mkdtemp(prefix="skill-contract-tiebreak-")
     try:
-        def fails_for(skill_md, ref):
+        def fails_for(skill_md, ref, readme="# Media sensitive\n"):
             _make_plugin(base, "media-sensitive", skill_md,
                          refs={"gpu.md": "# GPU\n", "tie-break.md": ref})
+            _write(os.path.join(base, "plugins", "media-sensitive", "README.md"),
+                   readme)
             return _run_check(check_repo, base, check_repo.check_sensitive_tiebreak_docs)
 
         plain = "# Media sensitive\n\nSee [tie-break](references/tie-break.md).\n"
@@ -256,6 +258,13 @@ def _case_tiebreak_docs(check_repo):
                           FIXED_SENSITIVE_TIEBREAK)
         if not any("empty by construction" in f for f in fails):
             msgs.append("tiebreak: SKILL.md old claim did not fail: %r" % fails)
+        fails = fails_for(
+            plain, FIXED_SENSITIVE_TIEBREAK,
+            readme="# media-sensitive\n\n`revisar` exige detector sugestivo + "
+                   "segunda opinião >= 0.30 (fila do tie-break vazia por construção).\n")
+        if not any("queue is empty by construction" in f or
+                   "requires a suggestive detector" in f for f in fails):
+            msgs.append("tiebreak: README old claim did not fail: %r" % fails)
     finally:
         shutil.rmtree(base, ignore_errors=True)
     return msgs

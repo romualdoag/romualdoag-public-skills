@@ -83,7 +83,8 @@ scan -> review -> apply -> undo; melhorias registradas em [DEVLOG.md](DEVLOG.md)
 pessoal é usada ou versionada.
 
 Duração esperada: a suite completa (`run_tests.py`, end-to-end com biblioteca sintética)
-leva ~20-30 min (387 checks; medido 1641 s nesta máquina). Para retorno rápido, rode as
+leva ~20-30 min (447 checks; a última medição do gate R01 foi 443 checks em 1255 s em
+a98e678, mais 4 módulos adicionados desde então em #424/#489). Para retorno rápido, rode as
 fatias unitárias (segundos cada, sem fixtures pesadas):
 ```bash
 python3 -I plugins/media-dedup/tests/test_d06_loops.py      # argv/walk/undo/plano (~3 s)
