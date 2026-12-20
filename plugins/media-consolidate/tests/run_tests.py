@@ -3043,6 +3043,283 @@ def test_519_beside_flagged(base):
     check(len(marked) == 2, "519side both original and converted flagged (%s)" % marked)
 
 
+def test_546_release_flow(base):
+    """#546: end-to-end release after full flow, units, keepers, partial undo.
+
+    Fail-before: duplicates release was unavailable, size_grew was treated as
+    a warning, and convert undo refused every released item (blocking earlier
+    stage undo).
+    """
+    def jl(path):
+        if not os.path.isfile(path):
+            return []
+        with open(path, encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh if x.strip()]
+
+    def norm(p):
+        return os.path.normcase(os.path.abspath(p))
+
+    # ---- A: units (>1 MiB), skipped reason counts, sensitive explanation ----
+    fix = os.path.join(base, "t546size")
+    state = os.path.join(fix, "state")
+    dest = os.path.join(fix, "dest")
+    pdir = os.path.join(state, "plans", "04-convert")
+    sdir = os.path.join(state, "plans", "05-sensitive")
+    bdir = os.path.join(fix, "media-convert-backup")
+    os.makedirs(pdir)
+    os.makedirs(sdir)
+    os.makedirs(os.path.join(dest, "2020"))
+
+    def mkfile(path, size, byte):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as fh:
+            fh.write(byte * size)
+        return path
+
+    big = 1536 * 1024
+    backup_a = mkfile(os.path.join(bdir, "2020", "a.mov"), big, b"A")
+    target_a = mkfile(os.path.join(dest, "2020", "a.mp4"), 1024 * 1024, b"B")
+    backup_b = mkfile(os.path.join(bdir, "2020", "b.mov"), 1400 * 1024, b"C")
+    target_b = mkfile(os.path.join(dest, "2020", "b.mp4"), 900 * 1024, b"D")
+    recs = [
+        {"op": "convert", "id": "000001", "status": "done", "mode": "replace",
+         "src": os.path.join(dest, "2020", "a.mov"), "target": target_a,
+         "backup": backup_a, "src_sha256": sha256(backup_a),
+         "target_sha256": sha256(target_a), "warnings": ["size_grew"],
+         "verdicts": {"parity": "PASS", "structural": "PASS", "quality": "ok"}},
+        {"op": "convert", "id": "000002", "status": "done", "mode": "replace",
+         "src": os.path.join(dest, "2020", "b.mov"), "target": target_b,
+         "backup": backup_b, "src_sha256": sha256(backup_b),
+         "target_sha256": sha256(target_b),
+         "warnings": ["quality warning: SSIM 0.90 below 0.95"],
+         "verdicts": {"parity": "PASS", "structural": "PASS", "quality": "warn"}},
+    ]
+    with open(os.path.join(pdir, "journal.jsonl"), "w", encoding="utf-8") as fh:
+        for r in recs:
+            fh.write(json.dumps(r) + "\n")
+    with open(os.path.join(sdir, "journal.jsonl"), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"action": "apply", "unit": "u1", "src": target_a,
+                             "dst": os.path.join(dest, "2020", "a.nsfw.mp4"),
+                             "sha256": sha256(target_a)}) + "\n")
+    doc = {"schema": 1, "tool": "media-consolidate", "version": "1.0.0",
+           "stage_order": "convert-before-sensitive",
+           "config": {"sources": [], "work": None, "work_mode": "in-place",
+                      "dest": dest, "references": [], "tz": "local",
+                      "min_age_minutes": 0, "stages_selected": ["convert", "sensitive"]},
+           "stages": {"convert": {"status": "applied"},
+                      "sensitive": {"status": "applied"}}}
+    with open(os.path.join(state, "consolidate.json"), "w", encoding="utf-8") as fh:
+        json.dump(doc, fh)
+    p = con("release", "--state", state, "--what", "convert-backup", "--dry-run")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0, "546 dry-run rc=%d: %s" % (p.returncode, out[-400:]))
+    tok = token_of(p)
+    check(bool(tok), "546 dry-run printed a token")
+    check("1.5 MiB" in out and "0.0 MiB" not in out,
+          "546 size shown in MiB for a file above 1 MiB: %s" % out[-400:])
+    check("size_grew" in out, "546 size_grew reported as information: %s" % out[-400:])
+    check("quality warning" in out and "--include-warned" in out,
+          "546 skipped quality warning counted + --include-warned mentioned: %s" % out[-400:])
+    check("sensitive" in out.lower() and
+          ("warning" in out.lower() or "note" in out.lower()),
+          "546 release explained while sensitive is applied: %s" % out[-400:])
+    check(os.path.isfile(backup_a) and os.path.isfile(backup_b),
+          "546 dry-run deleted nothing")
+    p = con("release", "--state", state, "--what", "convert-backup",
+            "--confirm", tok or "missing")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0, "546 confirm rc=%d: %s" % (p.returncode, out[-400:]))
+    check(not os.path.exists(backup_a) and os.path.isfile(target_a),
+          "546 size_grew-only item released, converted file kept")
+    check(os.path.isfile(backup_b), "546 quality-warned item was not released")
+    check("1.5 MiB" in out and "0.0 MiB" not in out,
+          "546 confirm reports freed MiB: %s" % out[-400:])
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        sdoc = json.load(fh)
+    rel = sdoc["stages"]["convert"].get("release") or {}
+    check(rel.get("released") == 1 and rel.get("bytes", 0) >= big,
+          "546 release records the freed bytes (%r)" % (rel,))
+
+    # ---- A2: convert preflight shows backups until release + output estimate ----
+    spdir = os.path.join(base, "t546space")
+    os.makedirs(spdir)
+    spplan = {"roots": [spdir], "settings": {"output": "replace",
+                                              "backup_dir": "media-convert-backup"},
+              "items": [{"id": 1, "src": "a.mp4", "root": 0, "class": "reencode",
+                         "target": "a.mp4", "size": 400 << 20}]}
+    sppath = os.path.join(spdir, "plan.json")
+    with open(sppath, "w", encoding="utf-8") as fh:
+        json.dump(spplan, fh)
+    p = run([sys.executable, "-I", SPACE_PLAN, sppath])
+    out = (p.stdout or "") + (p.stderr or "")
+    check("backups kept until release" in out and "converted outputs after release" in out,
+          "546 convert preflight shows backups + output estimate: %s" % out[-400:])
+
+    # ---- B: dedup -> organize -> convert -> release duplicates -> release
+    #         originals -> undo ----
+    fix = os.path.join(base, "t546flow")
+    src = os.path.join(fix, "src")
+    os.makedirs(src)
+    mkjpg(os.path.join(src, "dup_keep.jpg"), "2023:05:06 07:08:09", variant=41)
+    shutil.copy(os.path.join(src, "dup_keep.jpg"), os.path.join(src, "dup_copy.jpg"))
+    mkjpg(os.path.join(src, "solo.jpg"), "2023:05:07 08:09:10", variant=42)
+    mkclip(os.path.join(src, "VID_20200102_101530.avi"), seconds=1, vcodec="mjpeg")
+    shutil.copy(os.path.join(src, "VID_20200102_101530.avi"),
+                os.path.join(src, "vid_copy.avi"))
+    orig_solo = sha256(os.path.join(src, "solo.jpg"))
+    orig_jpg = sha256(os.path.join(src, "dup_keep.jpg"))
+    dest = os.path.join(fix, "dest")
+    state = os.path.join(fix, "state")
+    p = con("init", "--state", state, "--source", src + "=src", "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place", "--min-age", "0",
+            "--skip", "repair", "--skip", "sensitive")
+    req(p.returncode == 0, "546 e2e init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    stage_flow(state, "dedup")
+    stage_flow(state, "organize", scan_opts=("--accept-date-only",))
+    stage_flow(state, "convert")
+    drec = jl(os.path.join(state, "plans", "02-dedup", "journal.jsonl"))
+    jpg_ap = [r for r in drec if r.get("action") == "apply"
+              and (r.get("src") or "").lower().endswith(".jpg")]
+    avi_ap = [r for r in drec if r.get("action") == "apply"
+              and (r.get("src") or "").lower().endswith(".avi")]
+    req(len(jpg_ap) == 1 and len(avi_ap) == 1,
+        "546 fixture: one quarantined jpg and one avi (%d/%d)" % (len(jpg_ap), len(avi_ap)))
+    jpg_keeper, jpg_loser = jpg_ap[0]["keeper"], jpg_ap[0]["dst"]
+    avi_keeper, avi_loser = avi_ap[0]["keeper"], avi_ap[0]["dst"]
+    check(os.path.isfile(jpg_loser) and os.path.isfile(avi_loser),
+          "546 fixture: duplicates are in quarantine before release")
+    orec = jl(os.path.join(state, "plans", "03-organize", "journal.jsonl"))
+    omap = {norm(r["src"]): r["dst"] for r in orec
+            if r.get("action") == "apply" and r.get("src") and r.get("dst")}
+    jpg_org = omap.get(norm(jpg_keeper))
+    avi_org = omap.get(norm(avi_keeper))
+    check(bool(jpg_org and avi_org), "546 fixture: organize moved both keepers")
+    crec = jl(os.path.join(state, "plans", "04-convert", "journal.jsonl"))
+    done = [r for r in crec if r.get("op") == "convert" and r.get("status") == "done"]
+    req(len(done) == 1 and norm(done[0]["src"]) == norm(avi_org),
+        "546 fixture: convert journal references the organized keeper (%r)" % done)
+    brec = done[0]
+    check(os.path.isfile(brec["backup"]) and os.path.isfile(brec["target"]),
+          "546 fixture: converted original backup + target exist")
+    # release duplicates (keeper converted; map goes through backup)
+    p = con("release", "--state", state, "--what", "duplicates", "--dry-run")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0, "546 duplicates dry-run rc=%d: %s" % (p.returncode, out[-400:]))
+    tok = token_of(p)
+    req(bool(tok), "546 duplicates dry-run printed a token")
+    p = con("release", "--state", state, "--what", "duplicates",
+            "--confirm", tok or "missing")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0, "546 duplicates confirm rc=%d: %s" % (p.returncode, out[-500:]))
+    check(not os.path.exists(jpg_loser) and not os.path.exists(avi_loser),
+          "546 duplicates released after organize (keeper resolved)")
+    check(os.path.isfile(jpg_org) and os.path.isfile(brec["target"]),
+          "546 duplicate release kept the keepers")
+    # release converted originals
+    p = con("release", "--state", state, "--what", "convert-backup", "--dry-run")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0, "546 convert release dry-run rc=%d: %s"
+          % (p.returncode, out[-400:]))
+    tok = token_of(p)
+    req(bool(tok), "546 convert release dry-run printed a token")
+    p = con("release", "--state", state, "--what", "convert-backup",
+            "--confirm", tok or "missing")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0 and not os.path.exists(brec["backup"]),
+          "546 converted original released: rc=%d %s" % (p.returncode, out[-400:]))
+    # undo after both releases: released stay converted, everything else back
+    p = con("undo", "--state", state, "--to", "dedup", "--dry-run")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0, "546 undo dry-run rc=%d: %s" % (p.returncode, out[-500:]))
+    check("1 item was released and stays converted" in out,
+          "546 undo dry-run says what stays converted: %s" % out[-500:])
+    utok = token_of(p)
+    req(bool(utok), "546 undo dry-run printed a token")
+    p = con("undo", "--state", state, "--to", "dedup", "--confirm", utok or "missing")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0, "546 undo after release rc=%d: %s" % (p.returncode, out[-800:]))
+    check(os.path.isfile(os.path.join(src, "solo.jpg"))
+          and sha256(os.path.join(src, "solo.jpg")) == orig_solo,
+          "546 undo restored an untouched file")
+    check(os.path.isfile(jpg_keeper) and sha256(jpg_keeper) == orig_jpg,
+          "546 undo restored the unconverted keeper")
+    check(os.path.isfile(avi_keeper)
+          and sha256(avi_keeper) == brec["target_sha256"],
+          "546 released item stays converted and organize moved it back")
+    check(not os.path.exists(jpg_loser) and not os.path.exists(avi_loser),
+          "546 released duplicates stay gone")
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    check(all(st["stages"][s]["status"] == "undone" for s in ("convert", "organize", "dedup")),
+          "546 undo reached every earlier stage (%s)"
+          % {s: st["stages"][s]["status"] for s in ("convert", "organize", "dedup")})
+
+    # ---- C: keeper changed / gone is refused; converted backup released
+    #         leaves the duplicate as the last copy ----
+    for mode in ("changed", "missing"):
+        sub = os.path.join(base, "t546refuse-" + mode)
+        rsrc = os.path.join(sub, "src")
+        os.makedirs(rsrc)
+        mkjpg(os.path.join(rsrc, "pair_a.jpg"), "2023:06:01 10:00:00", variant=43)
+        shutil.copy(os.path.join(rsrc, "pair_a.jpg"), os.path.join(rsrc, "pair_b.jpg"))
+        rdest = os.path.join(sub, "dest")
+        rstate = os.path.join(sub, "state")
+        p = con("init", "--state", rstate, "--source", rsrc + "=src", "--dest", rdest,
+                "--tz", "America/Sao_Paulo", "--work-mode", "in-place", "--min-age", "0",
+                "--skip", "repair", "--skip", "convert", "--skip", "sensitive")
+        req(p.returncode == 0, "546 %s init rc=%d" % (mode, p.returncode))
+        stage_flow(rstate, "dedup")
+        stage_flow(rstate, "organize", scan_opts=("--accept-date-only",))
+        dr = jl(os.path.join(rstate, "plans", "02-dedup", "journal.jsonl"))
+        ap = [r for r in dr if r.get("action") == "apply" and r.get("keeper")][0]
+        keeper, loser = ap["keeper"], ap["dst"]
+        rmap = {norm(r["src"]): r["dst"] for r in jl(
+            os.path.join(rstate, "plans", "03-organize", "journal.jsonl"))
+            if r.get("action") == "apply" and r.get("src") and r.get("dst")}
+        kcur = rmap.get(norm(keeper))
+        req(bool(kcur), "546 %s fixture: organizer moved keeper" % mode)
+        if mode == "missing":
+            os.unlink(kcur)
+        else:
+            with open(kcur, "ab") as fh:
+                fh.write(b"changed-after-organize")
+        p = con("release", "--state", rstate, "--what", "duplicates", "--dry-run")
+        out = (p.stdout or "") + (p.stderr or "")
+        check(p.returncode != 0 and "keeper" in out and "REFUSED" in out,
+              "546 keeper %s refused (rc=%d): %s" % (mode, p.returncode, out[-400:]))
+        check(os.path.isfile(loser), "546 keeper %s kept the duplicate" % mode)
+
+    sub = os.path.join(base, "t546lastcopy")
+    rsrc = os.path.join(sub, "src")
+    os.makedirs(rsrc)
+    mkclip(os.path.join(rsrc, "VID_20200103_101530.avi"), seconds=1, vcodec="mjpeg")
+    shutil.copy(os.path.join(rsrc, "VID_20200103_101530.avi"),
+                os.path.join(rsrc, "vid_b.avi"))
+    rdest = os.path.join(sub, "dest")
+    rstate = os.path.join(sub, "state")
+    p = con("init", "--state", rstate, "--source", rsrc + "=src", "--dest", rdest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place", "--min-age", "0",
+            "--skip", "repair", "--skip", "sensitive")
+    req(p.returncode == 0, "546 lastcopy init rc=%d" % p.returncode)
+    stage_flow(rstate, "dedup")
+    stage_flow(rstate, "organize", scan_opts=("--accept-date-only",))
+    stage_flow(rstate, "convert")
+    p = con("release", "--state", rstate, "--what", "convert-backup", "--dry-run")
+    tok = token_of(p)
+    p = con("release", "--state", rstate, "--what", "convert-backup",
+            "--confirm", tok or "missing")
+    check(p.returncode == 0, "546 lastcopy released the convert backup")
+    dr = jl(os.path.join(rstate, "plans", "02-dedup", "journal.jsonl"))
+    ap = [r for r in dr if r.get("action") == "apply" and r.get("keeper")][0]
+    loser = ap["dst"]
+    p = con("release", "--state", rstate, "--what", "duplicates", "--dry-run")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode != 0 and "keeper" in out and ("released" in out or "last copy" in out),
+          "546 converted keeper with released backup refuses the duplicate (rc=%d): %s"
+          % (p.returncode, out[-400:]))
+    check(os.path.isfile(loser), "546 last-copy duplicate was kept")
+
+
 def test_525_convert_batches(base):
     """#525: convert budgeted batches + explicit release under a small disk."""
     fix = os.path.join(base, "t525c")
@@ -3324,7 +3601,8 @@ def main():
                    test_sec_r02_09_doctor_failclosed,
                    test_527_intake_inplace, test_519_order_guards,
                    test_519_beside_flagged,
-                   test_525_storage_move, test_525_convert_batches):
+                   test_525_storage_move, test_525_convert_batches,
+                   test_546_release_flow):
             try:
                 fn(base)
             except _Abort as exc:

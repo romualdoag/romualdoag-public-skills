@@ -338,14 +338,17 @@ bytes). `undo --to STAGE` undoes every applied stage after and including STAGE, 
 | Stage | Command (adapter) | Restores |
 |---|---|---|
 | sensitive | `undo.py plans/05-sensitive/journal.jsonl` | names/locations; refuses changed units |
-| convert | `undo.py plans/04-convert` (takes the PLAN DIR) | originals from `media-convert-backup/` if output byte-identical; refused while sensitive is applied |
-| organize | `undo.py plans/03-organize/journal.jsonl` | moves DEST files back to WORK |
+| convert | `undo.py plans/04-convert` (takes the PLAN DIR) | originals from `media-convert-backup/` if output byte-identical; an item whose backup was released is a known final state (skipped, stays converted, never counted as refused) so earlier stages still undo; refused while sensitive is applied |
+| organize | `undo.py plans/03-organize/journal.jsonl [--kept-map FILE]` | moves DEST files back to WORK (a released-stay-converted item is moved back from its converted target path when the organized dst is gone; listed if occupied) |
 | dedup | `undo.py plans/02-dedup/journal.jsonl` | quarantined units back to their path |
 
 Flow: `consolidate.py undo --to STAGE [--dry-run]` runs every sibling undo with `--dry-run`, shows all,
 prints a token (bare `undo --to STAGE` dry-runs: dry-run is the default, only `--confirm TOKEN`
 mutates); `undo --to STAGE --confirm TOKEN` runs them in order and **stops at the first stage that
 reports a refused unit** (later stages are already undone, earlier ones untouched) and reports. A
+released convert item is skipped and reported in the dry-run ("1 item was released and stays
+converted"); it is not a refusal, so the earlier stages continue. Released duplicates are reported
+by the dedup undo and the unreleased ones are restored. A
 stage whose undo fails keeps its applied status and records `undo.exit != 0`; the next undo targets
 it first, and a broader `undo --to` that would include it is refused until the user retries
 `undo --to <failed stage>` successfully.
@@ -519,11 +522,25 @@ disk at init refuses before any state/DEST/WORK exists (exit 7, numbers per volu
 and the working area) and how to free each (counts/bytes only, no filenames).
 Convert can run in explicit budgeted batches with `dry-run/apply convert
 --max-new-bytes SIZE` (each batch has its own dry-run/token; never automatic and not
-in the free passthrough allowlist); `release --what convert-backup` has its own
-dry-run/confirm token, only releases journaled `done` items with matching target and
-backup SHA-256 (warned items need `--include-warned`), and is only allowed after the
-conversion was accepted. The skill never deletes archives, duplicates or backups by
-itself outside that explicit release.
+in the free passthrough allowlist). `release --what convert-backup` has its own
+dry-run/confirm token, delegates to the media-convert `--release-backup`
+implementation (one release journal in the convert journal; legacy
+`release.jsonl` is still read) and only releases journaled `done` items with
+matching target and backup SHA-256, blocking only on quality, parity or structure
+warnings (`size_grew` is reported as information; `--include-warned` overrides)
+and only after the conversion was accepted. `release --what duplicates` delegates
+to the media-dedup `--release-quarantine` implementation with a keeper map built
+from the organize and convert journals: the keeper is followed to its organized
+path, and when converted its converted target hash is checked and the original
+backup (matching the keeper SHA-256) becomes the resolved keeper; a changed or
+missing keeper is refused, and if the converted keeper's backup was already
+released the duplicate is the last copy of the original and is refused. Both
+release messages use `_size_str` (MiB/GiB, never GiB-labelled MiB). While
+sensitive is applied the release dry-run explains the backup/quarantine risk
+(counts only) before printing the token. The convert forecast reports both numbers:
+backups kept until release and the converted output estimate after release (actual
+output growth is shown after apply). The skill never deletes archives, duplicates
+or backups by itself outside that explicit release.
 
 7.6 **Privacy.** Chat summaries and `status --shareable` contain counts, sizes, durations, verdict
 classes and stage states only - no filenames, folder names, dates of individual files, GPS or labels.
@@ -551,11 +568,12 @@ consolidate.py skip     --state STATE STAGE --reason TEXT
 consolidate.py rescan   --state STATE STAGE [stage options] [--quiet]
 consolidate.py undo     --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
 # bare undo dry-runs (dry-run default); the token binds the journal SHA-256s.
-# convert undo is refused while sensitive is applied (undo --to sensitive first).
-consolidate.py release  --state STATE --what convert-backup [--include-warned]
+# convert undo is refused while sensitive is applied (undo --to sensitive first);
+# released items stay converted/gone and never block the earlier stages.
+consolidate.py release  --state STATE --what convert-backup|duplicates [--include-warned]
                         [--dry-run] [--confirm TOKEN] [--quiet]
-# explicit release: own dry-run/token; only journaled done items whose target and
-# backup SHA-256 still match; never automatic; duplicates release is the sibling's step.
+# explicit release: own dry-run/token; convert delegates to media-convert's release
+# and duplicates to media-dedup's release with the keeper map from organize/convert;
 consolidate.py report   --state STATE [--shareable]
 ```
 `--quiet` silences stderr progress (children inherit `MEDIA_QUIET`); tokens and dry-run text

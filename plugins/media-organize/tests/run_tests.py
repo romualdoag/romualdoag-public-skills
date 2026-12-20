@@ -1951,7 +1951,7 @@ def docs_audit_tests():
                        "include-sensitive", "cache", "exclude-list",
                        "no-resume", "incremental", "since", "state-file"],
            "apply.py": ["mode", "apply", "dry-run", "set-file-date", "limit", "jobs"],
-           "undo.py": ["dry-run", "jobs"],
+           "undo.py": ["dry-run", "jobs", "kept-map"],
            "recover_dates.py": ["search", "tz", "no-ocr", "sheets", "jobs"],
            "review_ui.py": ["out", "profile", "export", "force", "port", "no-browser"]}
     for f, want in cli.items():

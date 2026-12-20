@@ -7,7 +7,10 @@ metadados**. O `scan.py` (somente leitura) analisa cada vídeo e classifica em `
 o `apply.py` converte (com portão de paridade de metadados e verificações estruturais) e o `undo.py`
 desfaz. Originais nunca são apagados pelo apply: vão para `media-convert-backup/` com a mesma árvore
 de pastas. Em disco pequeno, converta em lotes (`--max-new-bytes SIZE`) e libere os backups em um
-passo separado e explícito (`--release-backup PLAN_DIR`, dry-run + token).
+passo separado e explícito (`--release-backup PLAN_DIR`, dry-run + token). No release, `size_grew`
+é informação; só avisos de qualidade/paridade/estrutura bloqueiam (`--allow-warned`/`--include-warned`).
+O undo pula itens já liberados (ficam convertidos) e continua restaurando os demais, sem travar as
+etapas anteriores.
 
 > English: read-only probe + decision engine for a video library, plus a gated apply/undo converter.
 

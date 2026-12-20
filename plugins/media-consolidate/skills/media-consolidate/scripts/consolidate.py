@@ -20,7 +20,7 @@ Usage:
   consolidate.py skip     --state STATE STAGE --reason TEXT
   consolidate.py rescan   --state STATE STAGE [stage options ...] [--quiet]
   consolidate.py undo     --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
-  consolidate.py release  --state STATE --what convert-backup [--include-warned]
+  consolidate.py release  --state STATE --what convert-backup|duplicates [--include-warned]
                           [--dry-run] [--confirm TOKEN] [--quiet]
   consolidate.py report   --state STATE [--shareable]
 
@@ -1609,6 +1609,7 @@ def space_forecast(state):
                 wv["end"] = max(wv["end"], wv["base"])
 
     # --- convert (budgeted batches when --max-new-bytes was recorded)
+    convert_breakdown = None
     if "convert" in selected:
         sizes = [s for s in _forecast_convert_items(state, rows) if s > 0]
         if sizes:
@@ -1616,6 +1617,7 @@ def space_forecast(state):
             bdir = convert_backup_dir(state) if cfg.get("dest") else "."
             bv = vol(bdir)
             dv = vol(cfg.get("dest") or ".")
+            backup_total = sum(sizes)
             if budget:
                 batches, cur, cur_sum = [], [], 0
                 for s in sizes:
@@ -1635,6 +1637,7 @@ def space_forecast(state):
                         bv["peak"] = max(bv["peak"], bv["base"] + bsum)
                         dv["peak"] = max(dv["peak"], dv["base"] + 2 * bbig)
                 # release after each accepted batch: nothing retained
+                backup_total = max(sum(b) for b in batches)
             else:
                 total, big = sum(sizes), max(sizes)
                 if bv["key"] == dv["key"]:
@@ -1642,6 +1645,8 @@ def space_forecast(state):
                 else:
                     add(bv, persistent=total, transient=0)
                     add(dv, persistent=0, transient=2 * big)
+            convert_breakdown = {"backup_bytes": backup_total,
+                                 "output_bytes": sum(sizes)}
 
     # --- sensitive rename/move inside DEST: 0 new bytes
     out = []
@@ -1663,7 +1668,10 @@ def space_forecast(state):
         short = max(0, peak + margin - free) if peak > 0 else 0
         out.append({"anchor": anchor, "free_now": free, "peak": peak,
                     "end_used": end, "margin": margin, "shortfall": short})
-    return {"volumes": out}
+    result = {"volumes": out}
+    if convert_breakdown:
+        result["convert"] = convert_breakdown
+    return result
 
 
 def _gil(n):
@@ -1689,6 +1697,12 @@ def format_space_forecast(fc, exact=False):
         if v["shortfall"] > 0:
             line += " -> SHORT by %s" % _size_str(v["shortfall"])
         lines.append(line)
+    c = fc.get("convert")
+    if isinstance(c, dict) and (c.get("backup_bytes") or c.get("output_bytes")):
+        lines.append(
+            "convert estimate: backups kept until release %s; converted outputs after release %s "
+            "(plan-time estimate uses source size; actual output growth is shown after apply)"
+            % (_size_str(c.get("backup_bytes", 0)), _size_str(c.get("output_bytes", 0))))
     if all(v["shortfall"] <= 0 for v in fc.get("volumes", [])):
         lines.append("space forecast: OK")
     return "\n".join(lines)
@@ -1696,7 +1710,10 @@ def format_space_forecast(fc, exact=False):
 
 def emit_space_forecast(state, exact=False, save=True):
     fc = space_forecast(state)
-    state["space_forecast"] = {"exact": bool(exact), "volumes": fc["volumes"]}
+    saved = {"exact": bool(exact), "volumes": fc["volumes"]}
+    if fc.get("convert"):
+        saved["convert"] = fc["convert"]
+    state["space_forecast"] = saved
     print(format_space_forecast(fc, exact=exact))
     if save and state.get("_state_dir"):
         save_state(state["_state_dir"], state)
@@ -5073,11 +5090,12 @@ def space_used_report(state):
         work = _dir_usage(cfg["work"])
     return {
         "duplicates": dict(dups, how_to_free=(
-            "review the duplicates folder in the work/source roots and delete its contents "
-            "by hand once no longer needed (this skill never deletes); a sibling release "
-            "step with its own confirm token will replace the manual delete later")),
+            "after organize, run `consolidate.py release --state STATE --what duplicates` "
+            "(own dry-run and confirm token; keeper resolved through the organize/convert "
+            "journals, SHA-256 verified); this skill never deletes by hand or automatically")),
         "convert_backup": dict(backup, how_to_free=(
-            "after the conversion is accepted, run the explicit release action (own dry-run "
+            "after the conversion is accepted, run "
+            "`consolidate.py release --state STATE --what convert-backup` (own dry-run "
             "and confirm token) or delete the backup folder by hand; keep it while undo "
             "is still needed")),
         "working_area": dict(work, how_to_free=(
@@ -5202,81 +5220,228 @@ def cmd_report(args):
 
 # ----------------------------------------------------------------- release
 
-def _convert_release_journal_path(state):
-    return os.path.join(plan_dir(state, "convert"), "release.jsonl")
+def _release_sibling_token(stdout):
+    for line in (stdout or "").splitlines():
+        if "confirmation token:" in line.lower():
+            tail = line.split(":", 1)[1].strip()
+            if tail:
+                return tail.split()[0]
+    return None
 
 
-def _append_release_record(path, rec):
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    with open(path, "a", encoding="utf-8") as fh:
-        fh.write(json.dumps(rec, sort_keys=True) + "\n")
-        fh.flush()
-        os.fsync(fh.fileno())
+def _release_candidate_paths(stdout):
+    paths = []
+    for line in (stdout or "").splitlines():
+        s = line.strip()
+        if s.startswith("[") and "] " in s:
+            rest = s.split("] ", 1)[1].strip()
+            if rest:
+                paths.append(rest)
+    return paths
 
 
-def _convert_release_candidates(state, include_warned=False):
-    """Eligible backup originals (journal done, target+backup SHA still match)."""
+def _release_paths_bytes(paths):
+    total = 0
+    for p in paths:
+        try:
+            total += os.path.getsize(p)
+        except OSError:
+            pass
+    return total
+
+
+def _organize_moves(state):
+    """{norm(src): dst} from the organize journal (apply arms, undo disarms)."""
+    moves = {}
+    for r in _read_jsonl_records(undo_journal_path(state, "organize")):
+        act = r.get("action")
+        if act == "apply" and r.get("src") and r.get("dst"):
+            moves[os.path.normcase(os.path.abspath(r["src"]))] = r["dst"]
+        elif act == "undo" and r.get("dst"):
+            gone = os.path.normcase(os.path.abspath(r["dst"]))
+            for k, v in list(moves.items()):
+                if os.path.normcase(os.path.abspath(v)) == gone:
+                    del moves[k]
+    return moves
+
+
+def _convert_release_view(state):
+    """(latest convert records, release states) from the convert journal.
+
+    Release states are keyed by str(id) and include the legacy consolidate
+    release.jsonl file so old states stay readable after the unified release.
+    """
     cjournal = os.path.join(plan_dir(state, "convert"), "journal.jsonl")
-    latest = {}
+    latest, rel = {}, {}
     for r in _read_jsonl_records(cjournal):
-        if r.get("op") == "convert" and r.get("id") is not None:
-            latest[str(r["id"])] = r
-        elif r.get("op") == "undo" and r.get("id") is not None \
-                and r.get("status") == "undone":
-            latest.pop(str(r["id"]), None)
-    released = set()
-    for r in _read_jsonl_records(_convert_release_journal_path(state)):
-        if r.get("status") == "released" and r.get("id") is not None:
-            released.add(str(r["id"]))
-    cands, skipped = [], {"already_released": 0, "missing_backup": 0,
-                          "missing_target": 0, "warned": 0, "changed": 0}
-    for id_, r in latest.items():
-        if r.get("op") != "convert" or r.get("status") != "done":
+        rid = r.get("id")
+        op = r.get("op")
+        if rid is None:
             continue
-        if id_ in released:
-            skipped["already_released"] += 1
+        rid_s = str(rid)
+        if op == "convert" and r.get("status") in (
+                "done", "rejected", "refused", "failed", "kept"):
+            latest[rid_s] = r
+            rel.pop(rid_s, None)
+        elif op == "undo" and r.get("status") == "undone":
+            latest.pop(rid_s, None)
+            rel.pop(rid_s, None)
+        elif op == "release" and r.get("status") in ("releasing", "released"):
+            rel[rid_s] = r
+    legacy = os.path.join(plan_dir(state, "convert"), "release.jsonl")
+    for r in _read_jsonl_records(legacy):
+        if r.get("op") == "release" and r.get("id") is not None \
+                and r.get("status") in ("releasing", "released"):
+            rel[str(r["id"])] = r
+    return latest, rel
+
+
+def _convert_is_released(rec, rel):
+    rst = rel.get(str(rec.get("id")))
+    if not rst:
+        return False
+    if rst.get("status") == "released":
+        return True
+    if rst.get("status") == "releasing":
+        backup = rec.get("backup")
+        return not (backup and os.path.isfile(backup))
+    return False
+
+
+def _dedup_keeper_entries(state):
+    """Map each journaled dedup keeper to its current path after organize/convert.
+
+    Organize moves/renames the keeper (journal src->dst). Convert may have
+    replaced it in place: the converted target hash is checked and the
+    original backup (which still carries the keeper SHA-256) becomes the
+    resolved keeper. When that backup was released the duplicate is the last
+    copy of the original, so the entry is marked unavailable and dedup
+    refuses it.
+    """
+    keepers = {}
+    for r in _read_jsonl_records(undo_journal_path(state, "dedup")):
+        if r.get("action") == "apply" and r.get("keeper"):
+            keepers[r["keeper"]] = r.get("keeper_sha256")
+    moves = _organize_moves(state)
+    latest, rel = _convert_release_view(state)
+    by_src = {}
+    for rid, rec in latest.items():
+        if rec.get("op") == "convert" and rec.get("src"):
+            by_src[os.path.normcase(os.path.abspath(rec["src"]))] = (rid, rec)
+    entries = {}
+    for kp in sorted(keepers):
+        ksha = keepers[kp]
+        cur = moves.get(os.path.normcase(os.path.abspath(kp)), kp)
+        conv = by_src.get(os.path.normcase(os.path.abspath(cur)))
+        entry = {"path": cur}
+        if conv and conv[1].get("status") == "done" and conv[1].get("mode") == "replace":
+            rid, rec = conv
+            src_sha, tgt_sha = rec.get("src_sha256"), rec.get("target_sha256")
+            target = rec.get("target")
+            backup = rec.get("backup")
+            if not src_sha or (ksha and src_sha != ksha):
+                entry = {"path": None,
+                         "reason": "keeper changed before conversion (source SHA-256 differs)"}
+            elif not target or not os.path.isfile(target) or not tgt_sha \
+                    or sha256_file(target) != tgt_sha:
+                entry = {"path": None,
+                         "reason": "converted keeper target is missing or changed"}
+            elif _convert_is_released(rec, rel):
+                entry = {"path": None,
+                         "reason": ("keeper was converted and its original backup was "
+                                    "released: duplicate is the last copy of the original")}
+            elif not backup or not os.path.isfile(backup):
+                entry = {"path": None,
+                         "reason": ("keeper was converted and its original backup is "
+                                    "missing: duplicate is the last copy of the original")}
+            elif ksha and sha256_file(backup) != ksha:
+                entry = {"path": None,
+                         "reason": "converted keeper original backup changed"}
+            else:
+                entry = {"path": backup}
+        entries[kp] = entry
+    return entries
+
+
+def _write_dedup_keeper_map(state):
+    path = os.path.join(plan_dir(state, "dedup"), "keeper-map.json")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    atomic_write_json(path, _dedup_keeper_entries(state))
+    return path
+
+
+def _organize_kept_map(state):
+    """{organized dst: current converted target} for released-stay-converted items."""
+    latest, rel = _convert_release_view(state)
+    out = {}
+    for _rid, rec in latest.items():
+        if rec.get("op") != "convert" or rec.get("status") != "done" \
+                or rec.get("mode") != "replace":
             continue
-        backup = r.get("backup")
-        target = r.get("target") or r.get("src")
-        if not backup:
+        if not _convert_is_released(rec, rel):
             continue
+        src, target = rec.get("src"), rec.get("target")
+        if not src or not target:
+            continue
+        if os.path.normcase(os.path.abspath(src)) == os.path.normcase(os.path.abspath(target)):
+            continue
+        if os.path.isfile(target):
+            out[os.path.abspath(src)] = os.path.abspath(target)
+    return out
+
+
+def _ensure_organize_kept_map(state):
+    path = os.path.join(plan_dir(state, "organize"), "undo-kept-map.json")
+    entries = _organize_kept_map(state)
+    if not entries:
         try:
-            st = os.lstat(backup)
+            os.remove(path)
         except OSError:
-            skipped["missing_backup"] += 1
-            continue
-        if (ml is not None and ml.link_kind(st)) or not stat.S_ISREG(st.st_mode) \
-                or os.path.islink(backup):
-            skipped["missing_backup"] += 1
-            continue
-        warnings = r.get("warnings") or []
-        verdicts = r.get("verdicts") or {}
-        if not include_warned and (warnings or verdicts.get("quality") in ("warn", "fail")):
-            skipped["warned"] += 1
-            continue
-        src_sha, tgt_sha = r.get("src_sha256"), r.get("target_sha256")
-        if not src_sha or not tgt_sha or not target:
-            skipped["changed"] += 1
-            continue
-        if not os.path.isfile(target) or os.path.islink(target):
-            skipped["missing_target"] += 1
-            continue
-        try:
-            if sha256_file(backup) != src_sha or sha256_file(target) != tgt_sha:
-                skipped["changed"] += 1
-                continue
-        except OSError:
-            skipped["changed"] += 1
-            continue
-        cands.append({"id": id_, "backup": backup, "target": target,
-                      "bytes": st.st_size, "src_sha256": src_sha,
-                      "target_sha256": tgt_sha})
-    cands.sort(key=lambda c: c["id"])
-    return cands, skipped
+            pass
+        return None
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    atomic_write_json(path, entries)
+    return path
+
+
+def _release_argv(state, what, include_warned=False):
+    if what == "convert-backup":
+        skill = "media-convert"
+        py = pick_python(state, skill)
+        apply = sibling_script(state, skill, "apply.py")
+        argv = [py, "-I", apply, plan_dir(state, "convert"), "--release-backup"]
+        if include_warned:
+            argv.append("--include-warned")
+        return argv
+    skill = "media-dedup"
+    py = pick_python(state, skill)
+    apply = sibling_script(state, skill, "apply.py")
+    journal = os.path.join(plan_dir(state, "dedup"), "journal.jsonl")
+    keeper_map = _write_dedup_keeper_map(state)
+    return [py, "-I", apply, "--release-quarantine", "--journal", journal,
+            "--keeper-map", keeper_map]
+
+
+def _release_sensitive_note(state, what):
+    """#519/#546: explain release while sensitive is applied (never silent)."""
+    if stage_status(state, "sensitive") in ("applied", "applied-with-refusals") \
+            or stage_undoable(state, "sensitive"):
+        warn = backup_warning(state)
+        if what == "convert-backup":
+            if warn:
+                print("warning: " + warn["message"]
+                      + "; releasing the backup permanently deletes those originals")
+            else:
+                print("note: sensitive is applied; releasing the convert backup "
+                      "permanently deletes originals outside DEST that sensitive did not scan")
+        else:
+            print("note: sensitive is applied; _duplicados is outside DEST and was not "
+                  "scanned by sensitive; releasing duplicates permanently deletes files "
+                  "that may be sensitive")
 
 
 def cmd_release(args):
-    """#525: explicit release of convert backups (own dry-run + token)."""
+    """#525/#546: explicit release via the sibling implementations (convert/dedup)."""
     state_dir = os.path.abspath(args.state)
     apply_quiet(args)
     state = load_state(state_dir)
@@ -5284,81 +5449,88 @@ def cmd_release(args):
     if args.dry_run and args.confirm:
         eprint("release: --dry-run and --confirm exclude each other")
         sys.exit(EXIT_USAGE)
-    if getattr(args, "what", "convert-backup") == "duplicates":
-        eprint("release: duplicates release belongs to the media-dedup sibling release "
-               "step (not available through consolidate yet); see report space_used."
-               "duplicates.how_to_free")
+    what = getattr(args, "what", "convert-backup")
+    if what not in ("convert-backup", "duplicates"):
+        eprint("release: --what must be convert-backup or duplicates")
         sys.exit(EXIT_USAGE)
     info = acquire_lock(state_dir)
     try:
-        rec = state["stages"].get("convert", {})
-        accepted = (stage_status(state, "convert") in ("applied", "applied-with-refusals")
-                    or bool(rec.get("batches")))
-        if not accepted:
-            eprint("release: convert has not been applied/accepted yet; release of the "
-                   "convert backup comes after the user accepted the conversion")
-            sys.exit(EXIT_USAGE)
-        cands, skipped = _convert_release_candidates(
-            state, include_warned=bool(args.include_warned))
+        if what == "convert-backup":
+            rec = state["stages"].get("convert", {})
+            accepted = (stage_status(state, "convert") in ("applied", "applied-with-refusals")
+                        or bool(rec.get("batches")))
+            if not accepted:
+                eprint("release: convert has not been applied/accepted yet; release of the "
+                       "convert backup comes after the user accepted the conversion")
+                sys.exit(EXIT_USAGE)
+        include_warned = bool(getattr(args, "include_warned", False)) and what == "convert-backup"
+        stage = "convert" if what == "convert-backup" else "dedup"
+        label = "convert-backup" if what == "convert-backup" else "duplicates"
         dry = bool(args.dry_run) or not args.confirm
-        total = sum(c["bytes"] for c in cands)
         if dry:
-            if not cands:
-                print("release convert-backup (dry-run): nothing eligible "
-                      "(0 files, 0.0 MiB)")
+            argv = _release_argv(state, what, include_warned)
+            proc = run_sibling(state, stage, argv)
+            out = proc.stdout or ""
+            if out:
+                print(out.rstrip("\n"))
+            if proc.returncode == 1:
+                eprint("release: refused; nothing was released")
+                sys.exit(1)
+            if proc.returncode not in (0, 2):
+                eprint("release: failed (exit %d): %s"
+                       % (proc.returncode, (proc.stderr or "")[-500:]))
+                sys.exit(1)
+            token = _release_sibling_token(out)
+            if not token:
+                print("release %s (dry-run): nothing eligible (0 files, 0 B)" % label)
                 return
-            print("release convert-backup (dry-run): %d file(s), %.1f MiB eligible; "
-                  "skipped: %d warned, %d changed, %d target missing, %d backup missing, "
-                  "%d already released"
-                  % (len(cands), _gil(total), skipped["warned"], skipped["changed"],
-                     skipped["missing_target"], skipped["missing_backup"],
-                     skipped["already_released"]))
-            print("confirm permanently deletes these backup originals; undo will not restore them")
-            token = sha256_bytes(json.dumps(cands, sort_keys=True).encode())[:8]
-            state["pending_release"] = {"what": "convert-backup", "token": token,
-                                        "candidates": cands,
+            paths = _release_candidate_paths(out)
+            total = _release_paths_bytes(paths)
+            print("release %s (dry-run): %d file(s), %s eligible"
+                  % (label, len(paths), _size_str(total)))
+            _release_sensitive_note(state, what)
+            print("confirm permanently deletes these originals; undo cannot restore them")
+            state["pending_release"] = {"what": what, "token": token,
+                                        "include_warned": include_warned,
                                         "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
             save_state(state_dir, state)
             print("CONFIRM TOKEN: %s" % token)
             return
         pending = state.get("pending_release") or {}
-        if pending.get("what") != "convert-backup" or pending.get("token") != args.confirm:
+        if pending.get("what") != what or pending.get("token") != args.confirm:
             eprint("release: token does not match the current release dry-run; refusing")
             sys.exit(EXIT_TOKEN)
-        if pending.get("candidates") != cands:
+        if what == "convert-backup" and not include_warned and pending.get("include_warned"):
+            include_warned = True
+        argv = _release_argv(state, what, include_warned)
+        proc = run_sibling(state, stage, argv)
+        out = proc.stdout or ""
+        token = _release_sibling_token(out)
+        if proc.returncode != 2 or not token or token != pending.get("token"):
             eprint("release: backups or converted targets changed since the dry-run; "
                    "re-run release --dry-run")
             sys.exit(EXIT_TOKEN)
-        jpath = _convert_release_journal_path(state)
-        freed = 0
-        try:
-            for c in cands:
-                if not os.path.isfile(c["backup"]) or os.path.islink(c["backup"]) \
-                        or sha256_file(c["backup"]) != c["src_sha256"] \
-                        or not os.path.isfile(c["target"]) \
-                        or sha256_file(c["target"]) != c["target_sha256"]:
-                    raise IOError("candidate changed before release: %s" % c["id"])
-                _append_release_record(jpath, {
-                    "op": "release", "id": c["id"], "backup": c["backup"],
-                    "src_sha256": c["src_sha256"], "target_sha256": c["target_sha256"],
-                    "status": "pending", "time": time.strftime("%Y-%m-%dT%H:%M:%S")})
-                os.remove(c["backup"])
-                _append_release_record(jpath, {
-                    "op": "release", "id": c["id"], "status": "released",
-                    "time": time.strftime("%Y-%m-%dT%H:%M:%S")})
-                freed += c["bytes"]
-        except OSError as exc:
-            rec["release"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 1,
-                              "error": str(exc)}
+        paths = _release_candidate_paths(out)
+        total = _release_paths_bytes(paths)
+        proc2 = run_sibling(state, stage, argv + ["--yes", "--confirm", token])
+        out2 = proc2.stdout or ""
+        if out2:
+            print(out2.rstrip("\n"))
+        stage_rec = state["stages"].setdefault(stage, {})
+        if proc2.returncode != 0:
+            stage_rec["release"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                                    "exit": proc2.returncode,
+                                    "error": (proc2.stderr or out2 or "").strip()[-300:]}
             save_state(state_dir, state)
-            eprint("release: stopped: %s" % exc)
+            eprint("release: stopped: %s"
+                   % ((proc2.stderr or out2 or "").strip()[-500:] or "sibling failed"))
             sys.exit(1)
-        rec["release"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 0,
-                          "released": len(cands), "bytes": freed}
+        stage_rec["release"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 0,
+                                "released": len(paths), "bytes": total}
         state.pop("pending_release", None)
         save_state(state_dir, state)
-        print("released %d convert-backup file(s), %.1f MiB freed"
-              % (len(cands), _gil(freed)))
+        print("released %d %s file(s), %s freed"
+              % (len(paths), label, _size_str(total)))
     finally:
         release_lock(state_dir, info)
 
@@ -5387,6 +5559,10 @@ def undo_argv(state, stage, dry):
         undo = sibling_script(state, skill, "undo.py")
         journal = os.path.join(pdir, "journal.jsonl")
         argv = [py, "-I", undo, journal]
+        if stage == "organize":
+            kept = _ensure_organize_kept_map(state)
+            if kept:
+                argv += ["--kept-map", kept]
     if dry:
         argv.append("--dry-run")
     argvs = [(stage, argv)]
@@ -5574,6 +5750,14 @@ def undo_journal_shas(state, stages):
                         blob += b"\0RECOVERY-MAP\0" + fh.read()
                 except OSError:
                     blob += b"\0RECOVERY-MAP-MISSING\0"
+        if stage == "organize" and blob is not None:
+            kept_path = _ensure_organize_kept_map(state)
+            if kept_path:
+                try:
+                    with open(kept_path, "rb") as fh:
+                        blob += b"\0KEPT-MAP\0" + fh.read()
+                except OSError:
+                    blob += b"\0KEPT-MAP-MISSING\0"
         if stage != "dedup" or blob is None:
             out[stage] = sha256_bytes(blob) if blob is not None else None
             continue

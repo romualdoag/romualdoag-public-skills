@@ -5344,8 +5344,9 @@ def storage_move_tests():
         check(r.returncode == 0 and "interrupted release" in r.stdout,
               "interrupted release is reconciled on the next release: %s" % r.stdout[-300:])
         r = run_undo(wpd)
-        check(r.returncode == 1 and "released" in r.stdout and os.path.isfile(rec["target"]),
-              "undo refuses a released item with a clear message and keeps the converted file: %s"
+        check(r.returncode == 0 and "released" in r.stdout and "stays converted" in r.stdout
+              and os.path.isfile(rec["target"]),
+              "undo skips a released item with a clear message and keeps the converted file: %s"
               % r.stdout[-300:])
 
         # undo after partial release restores the unreleased items and lists the released
@@ -5358,9 +5359,46 @@ def storage_move_tests():
         check(r.returncode == 0 and not os.path.exists(first["backup"]), "partial release released one item")
         second = [d for d in done if str(d["id"]) != str(first["id"])][0]
         r = run_undo(wpd)
-        check(r.returncode == 1 and "released" in r.stdout and os.path.isfile(second["src"]),
+        check(r.returncode == 0 and "released" in r.stdout and "stays converted" in r.stdout
+              and os.path.isfile(second["src"]),
               "undo after partial release restores unreleased items: %s" % r.stdout[-400:])
         check(os.path.isfile(first["target"]), "undo after partial release keeps the released item's converted file")
+
+        # size_grew is information; only quality/parity/structure warnings skip
+        wl, wpd = world("mixed", n=2)
+        done = [j for j in journal(wpd) if j.get("op") == "convert" and j.get("status") == "done"]
+        grew, warned = done[0], done[1]
+        jpath = os.path.join(wpd, "journal.jsonl")
+        lines = []
+        with open(jpath, encoding="utf-8") as fh:
+            for ln in fh:
+                if not ln.strip():
+                    continue
+                j = json.loads(ln)
+                if j.get("id") == grew["id"]:
+                    j["warnings"] = ["size_grew"]
+                    j["verdicts"] = {"parity": "PASS", "structural": "PASS", "quality": "ok"}
+                elif j.get("id") == warned["id"]:
+                    j["warnings"] = list(j.get("warnings") or []) + ["quality warning: SSIM 0.90"]
+                    j["verdicts"] = dict(j.get("verdicts") or {}, quality="warn", parity="PASS", structural="PASS")
+                lines.append(j)
+        with open(jpath, "w", encoding="utf-8") as fh:
+            for j in lines:
+                fh.write(json.dumps(j) + "\n")
+        r = run_apply(wpd, "--release-backup")
+        check(r.returncode == 2 and token_of(r)
+              and "size_grew" in r.stdout and "quality warning" in r.stdout
+              and "--include-warned" in r.stdout,
+              "release reports size_grew as info and skips quality warning: rc=%d %s"
+              % (r.returncode, r.stdout[-400:]))
+        check(os.path.isfile(grew["backup"]) and os.path.isfile(warned["backup"]),
+              "mixed release dry-run deleted nothing")
+        tok = token_of(r) or "missing"
+        r = run_apply(wpd, "--release-backup", "--yes", "--confirm", tok)
+        check(r.returncode == 0 and not os.path.exists(grew["backup"])
+              and os.path.isfile(grew["target"]) and os.path.isfile(warned["backup"]),
+              "size_grew-only item released; quality-warned item kept: rc=%d %s"
+              % (r.returncode, r.stdout[-400:]))
 
         # ---------------- forecast: same volume, other volume, after release ----------
         rp = [os.path.join(tmp, "fvol")]
