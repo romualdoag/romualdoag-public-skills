@@ -8,7 +8,8 @@
 #   bash check_prereqs.sh --json          # machine-readable (for agents)
 #   bash check_prereqs.sh --print-install # the plan: manual steps, prerequisite steps, install command
 #   bash check_prereqs.sh --install [--yes] [--all]   # run the plan (asks first; --all = optional too)
-# Exit code: 0 all required ok, 1 something required is missing.
+# Exit codes: 0 all required ok, 1 something required is missing,
+#             2 usage error or missing/unreadable requirements.tsv.
 # Testing: DOCTOR_PM=apt|dnf|pacman|zypper|apk|brew|brew-missing|winget|none simulates a package
 #          manager; DOCTOR_DRYRUN=1 makes --install print the plan and run NOTHING.
 #          DOCTOR_UNAME=MINGW64_NT-... simulates Git Bash on Windows (venv paths use Scripts/).
@@ -38,10 +39,16 @@ for a in "$@"; do
   case "$a" in
     --json) mode="json" ;; --print-install) mode="print" ;; --install) mode="install" ;;
     --yes) yes=1 ;; --all) all=1 ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) awk 'NR>1 && /^#/ {print; next} NR>1 {exit}' "$0"; exit 0 ;;
     *) echo "unknown option: $a (see Usage at the top of $0)" >&2; exit 2 ;;
   esac
 done
+# Fail closed: without a readable requirements.tsv the check loop would read
+# zero rows and report "required tools ok" (exit 0) for a partial copy.
+if [ ! -f "$REQ" ] || [ ! -r "$REQ" ]; then
+  echo "ERROR: requirements file missing or unreadable: $REQ" >&2
+  exit 2
+fi
 
 # Arch installs perl tools (exiftool) in /usr/bin/vendor_perl, which only login shells (/etc/profile.d)
 # add to PATH; non-login shells (containers, CI, agents) would report exiftool missing right after install.

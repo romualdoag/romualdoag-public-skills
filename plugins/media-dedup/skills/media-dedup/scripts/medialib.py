@@ -636,10 +636,64 @@ def parse_dt(value):
 _TZ_OFFSET_RE = re.compile(r"^([+-])(\d{1,2})(?::?(\d{2}))?$")
 
 
+def _local_zoneinfo():
+    """Best-effort IANA zone for the local clock, or None when no zone name
+    is available (e.g. native Windows without tzdata).
+
+    Order: TZ env var when it names an IANA zone, else the /etc/localtime
+    symlink target under .../zoneinfo/, else /etc/timezone. Returning a
+    ZoneInfo (not a fixed offset) keeps DST rules for every date.
+    """
+    if ZoneInfo is None:
+        return None
+    candidates = []
+    tz_env = os.environ.get("TZ")
+    if tz_env:
+        key = tz_env.strip()
+        if key.startswith(":"):
+            key = key[1:]
+        if key:
+            candidates.append(key)
+    else:
+        try:
+            target = os.path.realpath("/etc/localtime")
+            marker = "/zoneinfo/"
+            if marker in target:
+                key = target.split(marker, 1)[1]
+                candidates.append(key)
+                for prefix in ("posix/", "right/"):
+                    if key.startswith(prefix):
+                        candidates.append(key[len(prefix):])
+        except OSError:
+            pass
+        try:
+            with open("/etc/timezone", encoding="utf-8") as fh:
+                key = fh.read().strip()
+            if key:
+                candidates.append(key)
+        except OSError:
+            pass
+    for key in candidates:
+        try:
+            return ZoneInfo(key)
+        except Exception:  # invalid POSIX TZ string or no tzdb on this system
+            continue
+    return None
+
+
 def tzinfo(name):
     """Resolve --tz names. UTC/Z/fixed offsets never need the tzdata database;
-    IANA names still require it and fail with an actionable message."""
+    IANA names still require it and fail with an actionable message.
+
+    "local" resolves the system IANA zone (TZ, /etc/localtime, /etc/timezone)
+    so DST is applied at the converted instant, like any other IANA zone.
+    Only when no zone name is available (native Windows without tzdata) it
+    falls back to the current fixed UTC offset, documented in date-sources.md.
+    """
     if name in (None, "", "local"):
+        local = _local_zoneinfo()
+        if local is not None:
+            return local
         return dt.datetime.now().astimezone().tzinfo
     raw = str(name).strip()
     if raw.upper() in ("UTC", "Z"):
@@ -3095,7 +3149,7 @@ def parse_since(text, now=None):
         parsed = None
     if parsed is not None:
         if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=dt.datetime.now().astimezone().tzinfo)
+            parsed = parsed.replace(tzinfo=tzinfo("local"))
         return int(parsed.timestamp() * 1e9)
     raise ValueError("bad --since %r: use a relative age (90s/30m/24h/7d/1w), "
                      "epoch seconds, or ISO date/datetime (2026-11-01)" % text)

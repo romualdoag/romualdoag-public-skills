@@ -542,6 +542,91 @@ def run_all():
         check("review_ui: sec short-line repair keeps the good votes",
               len(tail_rows2) == 2, str(len(tail_rows2)))
 
+        # ---- REVIEW-UI-TAIL-NEWLINE (#460): newline path is a valid vote ------
+        nl_items = [
+            {"path": "a/photo.jpg\n",
+             "row": {"max_detector": "0.9", "max_second_opinion": "0.8",
+                     "evidence": "ev", "tier": "high"}},
+            {"path": "a/b\nc.jpg",
+             "row": {"max_detector": "0.4", "max_second_opinion": "0.3",
+                     "evidence": "ev", "tier": "mid"}},
+            {"path": "b.jpg",
+             "row": {"max_detector": "0.1", "max_second_opinion": "0.1",
+                     "evidence": "ev", "tier": "low"}},
+        ]
+        nl_path = os.path.join(work, "newline_labels.csv")
+        nl_state = ru.ReviewState(nl_items, nl_path, "sensitive", {})
+        ok0, _ = nl_state.vote(0, "sensitive")
+        ok1, _ = nl_state.vote(1, "not_sensitive")
+        ok2, _ = nl_state.vote(2, "not_sensitive")
+        got = ru.load_labels(nl_path)
+        check("review_ui: newline-tail path vote survives the next append",
+              ok0 and ok1 and ok2
+              and got.get(ru.normkey("a/photo.jpg")) == "sensitive"
+              and got.get(ru.normkey("a/b\nc.jpg")) == "not_sensitive"
+              and got.get(ru.normkey("b.jpg")) == "not_sensitive"
+              and len(got) == 3,
+              repr((ok0, ok1, ok2, got)))
+        with open(nl_path, "rb") as fh:
+            before_bytes = fh.read()
+        torn_path = os.path.join(work, "newline_torn.csv")
+        with open(torn_path, "wb") as fh:
+            fh.write(before_bytes + b'"half/torn')
+        repaired = ru.repair_truncated_tail(
+            torn_path, len(ru.PROFILE_LABELS["sensitive"].HEADER))
+        with open(torn_path, "rb") as fh:
+            after_bytes = fh.read()
+        check("review_ui: torn quoted tail keeps newline-path votes byte-identical",
+              repaired is True and after_bytes == before_bytes
+              and len(ru.load_labels(torn_path)) == 3,
+              repr((repaired, len(after_bytes), len(before_bytes))))
+
+        # ---- REVIEW-UI-MIME (#462): own tables, never the OS mime db ----------
+        try:
+            import medialib as _ml
+        except Exception as exc:  # noqa: BLE001
+            _ml = None
+            check("review_ui: medialib import for MIME table parity", False, repr(exc))
+        vids = ("a.3gp", "a.3g2", "a.mts", "a.m2ts", "a.insv", "a.lrv",
+                "a.vob", "a.mkv", "a.m4v")
+        bad = ["%s=%s/%s" % (n, ru.media_kind(n), ru.content_type(n))
+               for n in vids
+               if ru.media_kind(n) != "video"
+               or not ru.content_type(n).startswith("video/")]
+        check("review_ui: 3gp/3g2/mts/m2ts/insv/lrv/vob/mkv/m4v are video", not bad,
+              str(bad))
+        import mimetypes as _mt
+        orig_guess = _mt.guess_type
+        try:
+            _mt.guess_type = _mt.MimeTypes(filenames=()).guess_type
+            bare = ("a.mkv", "a.m4v", "a.wmv", "a.flv", "a.mts", "a.3gp", "a.mp4")
+            bad_bare = [n for n in bare
+                        if ru.media_kind(n) != "video"
+                        or not ru.content_type(n).startswith("video/")]
+            check("review_ui: bare OS mime db still maps video suffixes", not bad_bare,
+                  str(bad_bare))
+        finally:
+            _mt.guess_type = orig_guess
+        table = getattr(ru, "EXT_MIME", {})
+        if _ml is not None:
+            missing = sorted(set(_ml.MEDIA_EXT) - set(table))
+            check("review_ui: EXT_MIME covers every medialib.MEDIA_EXT",
+                  not missing, str(missing))
+            wrong = {e: m for e, m in table.items()
+                     if not (m.startswith("video/") if e in _ml.VIDEO_EXT
+                             else m.startswith("image/"))}
+            check("review_ui: EXT_MIME types agree with MEDIA_EXT/VIDEO_EXT",
+                  not wrong, str(wrong))
+            check("review_ui: VIDEO_EXT mirrors medialib.VIDEO_EXT",
+                  set(getattr(ru, "VIDEO_EXT", ())) == set(_ml.VIDEO_EXT),
+                  str(sorted(set(getattr(ru, "VIDEO_EXT", ())) ^ set(_ml.VIDEO_EXT))))
+            not_video = sorted(e for e in _ml.VIDEO_EXT
+                               if ru.media_kind("x." + e) != "video")
+            check("review_ui: every medialib.VIDEO_EXT suffix is kind video",
+                  not not_video, str(not_video))
+        else:
+            check("review_ui: EXT_MIME covers every medialib.MEDIA_EXT", False, "no medialib")
+
         # ---- CLI errors ---------------------------------------------------------
         r = subprocess.run([sys.executable, "-I",
                             os.path.join(ROOT, "shared", "review_ui.py"),

@@ -31,11 +31,13 @@ Run: python3 -I tests/test_medialib_real.py   (exit 0 = pass, or all skipped)
 Called from tests/check_repo.py via run_all() -> [failure messages].
 """
 import datetime as dt
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "shared"))
@@ -419,8 +421,69 @@ def tzinfo_checks(fail):
             msg = str(exc).lower()
             _check(fail, "tzinfo(IANA) error mentions tzdata and how to install it",
                    "tzdata" in msg and "install" in msg, repr(str(exc)))
+        # local without tzdata falls back to the current fixed offset (never crashes)
+        try:
+            local = ml.tzinfo("local")
+            _check(fail, "tzinfo(local) falls back to fixed offset without tzdata",
+                   local.utcoffset(dt.datetime(2026, 1, 15))
+                   == dt.datetime.now().astimezone().utcoffset(),
+                   repr(local))
+        except Exception as exc:  # noqa: BLE001
+            fail("tzinfo(local) must work without tzdata, raised %r" % (exc,))
     finally:
         ml.ZoneInfo = orig
+
+
+def tz_local_dst_checks(fail):
+    """TZ-LOCAL-DST (#459): tzinfo('local') follows the local zone's DST rules.
+
+    Fail-before: tzinfo('local') returned a fixed offset (today's), so in
+    America/New_York both January and July UTC sources came out at 07:00 and
+    parse_since used today's offset for every date in the year.
+    """
+    if os.name == "nt" or not hasattr(time, "tzset"):
+        print("test_medialib_real: SKIP TZ local DST (no tzset on this platform)")
+        return
+    shared = os.path.join(ROOT, "shared")
+    code = (
+        "import datetime as dt, json, sys, time\n"
+        "time.tzset()\n"
+        "sys.path.insert(0, %r)\n"
+        "import medialib as ml\n"
+        "tz = ml.tzinfo('local')\n"
+        "meta = {'QuickTime:CreateDate': '2026:07:15 12:00:00'}\n"
+        "out = {\n"
+        "  'jan': ml.utc_to_local(dt.datetime(2026, 1, 15, 12), tz).isoformat(sep=' '),\n"
+        "  'jul': ml.utc_to_local(dt.datetime(2026, 7, 15, 12), tz).isoformat(sep=' '),\n"
+        "  'resolve': ml.resolve_date('/x/clip.mp4', meta, None, None, tz)['datetime']"
+        ".isoformat(sep=' '),\n"
+        "  'since_jul': dt.datetime.fromtimestamp(ml.parse_since('2026-07-01') / 1e9,"
+        " dt.timezone.utc).isoformat(),\n"
+        "  'since_jan': dt.datetime.fromtimestamp(ml.parse_since('2026-01-01') / 1e9,"
+        " dt.timezone.utc).isoformat(),\n"
+        "}\n"
+        "print(json.dumps(out))\n"
+    ) % shared
+    env = dict(os.environ)
+    env["TZ"] = "America/New_York"
+    p = subprocess.run([sys.executable, "-I", "-c", code], env=env,
+                       capture_output=True, text=True, timeout=120)
+    try:
+        data = json.loads(p.stdout)
+    except ValueError:
+        fail("TZ-LOCAL-DST probe failed rc=%s out=%r err=%r"
+             % (p.returncode, p.stdout[-300:], p.stderr[-500:]))
+        return
+    _check(fail, "TZ-LOCAL-DST: winter UTC -> local is EST (-05:00)",
+           data["jan"] == "2026-01-15 07:00:00", str(data))
+    _check(fail, "TZ-LOCAL-DST: summer UTC -> local is EDT (-04:00)",
+           data["jul"] == "2026-07-15 08:00:00", str(data))
+    _check(fail, "TZ-LOCAL-DST: resolve_date QuickTime UTC uses summer DST",
+           data["resolve"] == "2026-07-15 08:00:00", str(data))
+    _check(fail, "TZ-LOCAL-DST: parse_since 2026-07-01 uses -04:00, not today's offset",
+           data["since_jul"] == "2026-07-01T04:00:00+00:00", str(data))
+    _check(fail, "TZ-LOCAL-DST: parse_since 2026-01-01 uses -05:00",
+           data["since_jan"] == "2026-01-01T05:00:00+00:00", str(data))
 
 
 def sec_core_01_checks(fail, tmp):
@@ -485,6 +548,7 @@ def run_all():
     failures = []
     fixture_checks(failures.append)
     tzinfo_checks(failures.append)
+    tz_local_dst_checks(failures.append)
     missing = _missing_tools()
     if missing:
         print("test_medialib_real: SKIP real exiftool checks (missing: %s)"
