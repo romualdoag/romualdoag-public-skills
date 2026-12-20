@@ -1329,6 +1329,10 @@ _DEFERRED_SIGINT = 0
 
 def _on_sigint(signum, frame):
     global _INTERRUPTED
+    if _INTERRUPTED:
+        # A second Ctrl+C always escapes, even while a deferred handshake is
+        # still stuck (review of #518: never turn Ctrl+C into a no-op).
+        raise KeyboardInterrupt
     _INTERRUPTED = True
     if _DEFERRED_SIGINT:
         return
