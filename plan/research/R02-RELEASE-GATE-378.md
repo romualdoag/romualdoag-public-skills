@@ -171,3 +171,25 @@ here for a future hardening card.
 - No open PRs at gate start; work done in branch `task/378-r02-gate` / worktree
   `wt-378-gate`; no `git stash`; no merge, no tag, no GitHub Release, no
   comments on issues.
+
+## Addendum 2026-12-19 (post-gate unblock)
+
+- **#450 fixed**: #452 (`2909d5a`, `CONVERT-FFMPEG-ORPHAN`) merged on main —
+  undo refuses (exit 1) while an owned encode temp is still locked (intention
+  kept open; later undo removes it and exits 0), and the encoder child is tied
+  to its parent (Windows Job Object kill-on-close; POSIX worker watchdog kills
+  before `os._exit`; Linux serial `PR_SET_PDEATHSIG`, resolved before the
+  Popen). Review fix applied: fork-safe PDEATHSIG preexec; documented gaps
+  (macOS serial, SIGKILLed worker).
+- **#453** (`1df0534`, test-only): `test_win_native.py::_process_table()`
+  reads `/proc/<pid>/stat` first (minimal fedora/alpine images have no `ps`);
+  `run_tests.py` prints the unittest stderr on failure.
+- **Fresh full matrix on the new base**: `workflow_dispatch full_matrix=true`
+  run **50570724692** on `1df0534` — **55/55 jobs success**. First pass had
+  three non-gate failures (media-dedup on debian:stable: known flake
+  `test_sigint_is_clean_and_resumable`; media-sensitive and media-organize on
+  opensuse/tumbleweed: upstream `zypper` repo refresh error before any test);
+  `gh run rerun --failed` finished green.
+- **Verdict after addendum**: all R02 technical gates PASS on `1df0534`; the
+  gate stays **pending owner decisions** #449 (v1.0.0 scope A/B), #40 (P03)
+  and the suspended full behavioural evals. #378 remains open.
