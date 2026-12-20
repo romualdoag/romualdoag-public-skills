@@ -253,8 +253,10 @@ def _encode_line(item_id, out_s, duration_s, frame, speed, elapsed_s, finished=F
 # leave ffmpeg writing a temp file behind. Windows: every encoder Popen is
 # assigned to a per-process Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 # so the OS kills it when this process dies, however it dies. POSIX/Linux: the
-# serial encoder child gets PR_SET_PDEATHSIG, and every process tracks its live
-# encoder Procs so the worker watchdog kills them before os._exit.
+# serial encoder child gets PR_SET_PDEATHSIG on Linux, and every process tracks
+# its live encoder Procs so the worker watchdog kills them before os._exit.
+# Documented gaps: macOS serial has no OS-level binding, and a worker killed
+# with SIGKILL (not through the watchdog) cannot run the kill.
 _ACTIVE_ENCODERS = set()
 _ACTIVE_ENCODERS_LOCK = threading.Lock()
 _WIN_JOB = None
@@ -362,14 +364,28 @@ def _attach_encoder(proc):
 
 
 def _linux_pdeathsig_preexec(parent_pid):
-    """preexec_fn: SIGKILL the serial encoder if apply.py dies (Linux)."""
+    """preexec_fn: SIGKILL the serial encoder if apply.py dies (Linux).
+
+    The ctypes/CDLL lookup happens here, before Popen: the forked child only
+    calls prctl(). Importing in the child would risk deadlocking on the import
+    lock while a sibling thread (the progress heartbeat) holds it.
+    """
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None, use_errno=True)
+        prctl = libc.prctl
+        prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong,
+                          ctypes.c_ulong, ctypes.c_ulong]
+        prctl.restype = ctypes.c_int
+        sigkill = int(signal.SIGKILL)
+    except Exception:
+        return None
+
     def _pre():
         if os.getppid() != parent_pid:  # parent died before prctl: do not run
             os._exit(1)
         try:
-            import ctypes
-            libc = ctypes.CDLL(None, use_errno=True)
-            libc.prctl(1, int(signal.SIGKILL), 0, 0, 0)  # PR_SET_PDEATHSIG
+            prctl(1, sigkill, 0, 0, 0)  # PR_SET_PDEATHSIG
         except Exception:
             pass
     return _pre
@@ -414,12 +430,14 @@ def run_encode_with_progress(cmd, prog_path, item_id, duration_s, enabled=True,
     emitted_first = False
     try:
         with open(err_path, "wb") as ef:
+            preexec = None
             if sys.platform.startswith("linux") and not _WORKER_PROCESS:
                 # serial path (--jobs 1): the parent can die abruptly; Linux
                 # delivers SIGKILL to the child when its parent exits.
+                preexec = _linux_pdeathsig_preexec(os.getpid())
+            if preexec is not None:
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                        stderr=ef,
-                                        preexec_fn=_linux_pdeathsig_preexec(os.getpid()))
+                                        stderr=ef, preexec_fn=preexec)
             else:
                 proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                         stderr=ef)
