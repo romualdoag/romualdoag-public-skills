@@ -302,10 +302,20 @@ class SummarySpaceTests(unittest.TestCase):
                       summary)
         self.assertTrue(m, summary)
         self.assertGreater(int(m.group(2)), 0, summary)
-        self.assertGreater(int(m.group(3)), 0, summary)
         with open(os.path.join(out, "report.html"), encoding="utf-8") as fh:
             html = fh.read()
         self.assertIn("space you can free:", html)
+        # tier split is exact: pure check with known counts/bytes per tier
+        sys.path.insert(0, SCRIPTS)
+        import scan as dedup_scan
+        line = dedup_scan.space_can_free([
+            {"tier": "exact", "members": [{"keep": True, "size": 9},
+                                          {"keep": False, "size": 1_000_000_000}]},
+            {"tier": "same", "members": [{"keep": True, "size": 9},
+                                         {"keep": False, "size": 2_000_000_000}]},
+        ])
+        self.assertEqual(line, "space you can free: 2 files, 3.00 GB "
+                               "(exact: 1 files, 1.00 GB; same: 1 files, 2.00 GB)")
 
 
 if __name__ == "__main__":
