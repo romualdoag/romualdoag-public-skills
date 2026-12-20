@@ -384,6 +384,15 @@ def repair_truncated_tail(path, header_len):
         err_at = cursor
     cut = None
     append_newline = False
+    if err_at is not None or bad_line is not None:
+        # Only a torn serialized tail is repaired. A complete, newline-
+        # terminated file whose malformed record (bad UTF-8 or an unbalanced
+        # quote) sits in the middle must never drop the valid votes after it:
+        # leave it untouched (review: mid-file corruption regression).
+        if raw.endswith(b"\n") and bad_line is None:
+            return False
+        if bad_line is not None and bad_line != len(phys) - 1:
+            return False
     if err_at is not None:
         # open quote (kill mid-field with newline) or malformed CSV tail
         cut = offsets[err_at]
