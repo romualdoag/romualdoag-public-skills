@@ -626,6 +626,27 @@ def undo_committing(rec, dry):
     return "undone", "restored %s from backup (interrupted commit)" % src
 
 
+def _rename_sidecars_back(rec):
+    """Undo only the sidecar renames of a released item (#553).
+
+    The converted file stays (its original backup was permanently released),
+    but the sidecars renamed with it belong back at their old names so an
+    organizer undo can find and return them to the library. A sidecar that
+    changed or collided is never overwritten: rename only when the old path is
+    free and the renamed file exists. Idempotent.
+    """
+    changed = []
+    d = os.path.dirname(rec.get("src") or "")
+    for old, new in rec.get("sidecars") or rec.get("sidecars_renamed") or []:
+        if not old or not new:
+            continue
+        o, n = os.path.join(d, old), os.path.join(d, new)
+        if os.path.isfile(n) and not os.path.lexists(o):
+            os.rename(n, o)
+            changed.append([old, new])
+    return changed
+
+
 def main(argv=None):
     ml.fix_stdio()
     ap = argparse.ArgumentParser(allow_abbrev=False)  # #287: no --dry-r for --dry-run
@@ -744,6 +765,11 @@ def main(argv=None):
             print("1 item was released and stays converted")
         else:
             print("%d items were released and stay converted" % len(released_items))
+    if not a.dry_run:
+        for rec in released_items:
+            changed = _rename_sidecars_back(rec)
+            if changed:
+                print("[%s] sidecar(s) renamed back to the pre-convert name" % rec["id"])
 
     def _note_undone(rec):
         io_.append_journal(plan_dir, {"op": "undo", "id": rec["id"], "status": "undone", "src": rec["src"],
@@ -797,7 +823,7 @@ def main(argv=None):
     if not a.dry_run:
         io_.compact_covered_intentions(plan_dir)
         io_.write_mapping(plan_dir)
-    print("%d item(s) %s, %d refused" % (len(todo) + len(committing) - refused, "would be reverted" if a.dry_run else "processed", refused))
+    print("%d item(s) %s, %d refused" % (len(ordered) + len(committing) - refused, "would be reverted" if a.dry_run else "processed", refused))
     return 1 if refused else 0
 
 

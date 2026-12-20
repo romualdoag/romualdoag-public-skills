@@ -45,7 +45,7 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
   `--apply` (sem a flag é dry-run, não escreve nada), `--dry-run`,
   `--set-file-date`, `--limit N` (no máximo N grupos; apoio a depuração/testes),
   `--jobs N` (grupos em paralelo; padrão: CPUs, 1 = serial).
-- **undo.py:** `--dry-run`, `--jobs N` (registros em paralelo; padrão: CPUs), `--kept-map FILE` (usado pelo consolidate para devolver à pasta original o arquivo convertido que ficou após release).
+- **undo.py:** `--dry-run`, `--jobs N` (registros em paralelo; padrão: CPUs), `--kept-map FILE` (usado pelo consolidate para devolver à pasta original o arquivo convertido que ficou após release, com a extensão do alvo — `<orig>.mp4`, nunca MP4 com nome `.mov` — e os sidecars renomeados de volta ao nome original).
   Resultados idênticos para qualquer N (só carimbos `time` variam); fases
   longas emitem heartbeat `[fase still working Ns]` no stderr
   (`MEDIA_ORGANIZE_HEARTBEAT_S` troca os 30 s).

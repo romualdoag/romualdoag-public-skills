@@ -5136,6 +5136,33 @@ def space_used_report(state):
     }
 
 
+def _release_audit(rec):
+    """Counts-only audit of a recorded permanent release (#553)."""
+    rel = rec.get("release") if isinstance(rec, dict) else None
+    if not isinstance(rel, dict):
+        return None
+    files, nbytes = rel.get("released"), rel.get("bytes")
+    if isinstance(files, bool) or isinstance(nbytes, bool):
+        return None
+    if isinstance(files, int) and isinstance(nbytes, int) and files >= 0 and nbytes >= 0:
+        return {"released": files, "files": files, "bytes": nbytes}
+    return None
+
+
+def _released_total(state):
+    """Top-level permanent-release audit (files/bytes + per-stage counts)."""
+    by_stage, total_files, total_bytes = {}, 0, 0
+    for stage in STAGES:
+        info = _release_audit(state.get("stages", {}).get(stage, {}))
+        if info:
+            by_stage[stage] = info
+            total_files += info["released"]
+            total_bytes += info["bytes"]
+    if not by_stage:
+        return None
+    return {"files": total_files, "bytes": total_bytes, "by_stage": by_stage}
+
+
 def shareable_report(state):
     """SEC-R02-06: shareable final report is an allowlist of status + counts.
 
@@ -5161,6 +5188,9 @@ def shareable_report(state):
                 info["social"] = sinfo
         if isinstance(rec.get("apply", {}).get("counts"), dict):
             info["apply_counts"] = dict(rec["apply"]["counts"])
+        rel = _release_audit(rec)
+        if rel:
+            info["release"] = rel
         if stage_is_partial(state, stage, rec):
             info["partial"] = True
         if stage in UNDO_ORDER:
@@ -5179,6 +5209,9 @@ def shareable_report(state):
     if warn:
         out["backup_warning"] = warn
     out["space_used"] = space_used_report(state)
+    released = _released_total(state)
+    if released:
+        out["released"] = released
     return out
 
 
@@ -5193,6 +5226,9 @@ def stage_counts_for_report(state, stage):
         out["social"] = rec["scan"]["social"]
     if isinstance(rec.get("apply", {}).get("counts"), dict):
         out["apply_counts"] = rec["apply"]["counts"]
+    rel = _release_audit(rec)
+    if rel:
+        out["release"] = rel
     if stage_is_partial(state, stage, rec):
         out["partial"] = True
     if stage in UNDO_ORDER:
@@ -5243,6 +5279,9 @@ def cmd_report(args):
             "hint": "rescan dedup/organize/sensitive/convert with "
                     "--exclude-list %s to hold them out (repair-first, explicit)" % first_rel}
     rep["space_used"] = space_used_report(state)
+    released = _released_total(state)
+    if released:
+        rep["released"] = released
     rep["cleanup_by_hand"] = [cfg.get("work"), "WORK/<label>/_duplicados",
                               "WORK/<label>/_social_stamp",
                               "media-convert-backup next to DEST"]
@@ -5403,7 +5442,14 @@ def _write_dedup_keeper_map(state):
 
 
 def _organize_kept_map(state):
-    """{organized dst: current converted target} for released-stay-converted items."""
+    """{organized dst: current path} for released-stay-converted items.
+
+    #553: a converted sidecar renamed with the target is mapped back to its
+    organized name too, so organize undo finds it and returns it to the
+    library instead of reporting "already gone". The media entry stays the
+    converted target path; organize undo gives it the target extension when
+    restoring to the original library folder.
+    """
     latest, rel = _convert_release_view(state)
     out = {}
     for _rid, rec in latest.items():
@@ -5419,6 +5465,16 @@ def _organize_kept_map(state):
             continue
         if os.path.isfile(target):
             out[os.path.abspath(src)] = os.path.abspath(target)
+            sdir, tdir = os.path.dirname(os.path.abspath(src)), os.path.dirname(os.path.abspath(target))
+            for pair in rec.get("sidecars") or rec.get("sidecars_renamed") or []:
+                if not isinstance(pair, (list, tuple)) or len(pair) < 2:
+                    continue
+                old, new = pair[0], pair[1]
+                if not isinstance(old, str) or not isinstance(new, str) or not old or not new:
+                    continue
+                cur = os.path.join(tdir, new)
+                if os.path.isfile(cur):
+                    out[os.path.join(sdir, old)] = cur
     return out
 
 

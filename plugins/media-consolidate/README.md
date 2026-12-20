@@ -65,7 +65,10 @@ apply --confirm TOKEN -> ... -> report
   explícita `release --what convert-backup` / `release --what duplicates` (dry-run
   e token próprios; o keeper é achado pelos journals, SHA-256 conferido; o aviso
   de tamanho em MiB/GiB é real) e a liberação não é automática. O `report` mostra o
-  espaço usado por `_duplicados/`, backup e área de trabalho e como liberar cada um.
+  espaço usado por `_duplicados/`, backup e área de trabalho e como liberar cada um,
+  além dos totais liberados permanentemente (arquivos/bytes, por etapa) para auditoria.
+  Depois de liberar o backup, o undo devolve sidecars renomeados e restaura o
+  convertido com a extensão nova (`<orig>.mp4`), sem deixar sobras no `DEST`.
 
 ## Dependências (skills irmãs)
 
