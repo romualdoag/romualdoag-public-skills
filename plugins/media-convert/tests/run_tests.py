@@ -4761,6 +4761,8 @@ if __name__ == "__main__":
         win = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_win_native.py")],
                              capture_output=True, text=True)
         print(win.stdout, end="")
+        if win.returncode != 0:
+            print(win.stderr, end="")  # unittest writes results to stderr
         check(win.returncode == 0, "native-Windows holes (test_win_native.py)")
         incr = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_incremental.py")],
                               capture_output=True, text=True)
