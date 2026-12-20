@@ -34,8 +34,9 @@ in the journal are candidates; stray files are never touched. A wrong/missing to
 refusal exits nonzero and releases nothing. Each release is journaled (`releasing`) before
 the backup is unlinked and (`released`) after, so a kill during release leaves a state the
 journal explains and the converted file intact. A released item is a known final state:
-`undo.py` skips it (it stays converted, saying `1 item was released and stays converted`)
-and restores the unreleased ones without blocking earlier stages.
+`undo.py` skips it (it stays converted, saying `1 item was released and stays converted`,
+not counted in the item total), renames its renamed sidecars back to the pre-convert
+names, and restores the unreleased ones without blocking earlier stages.
 
 ## Forecast
 

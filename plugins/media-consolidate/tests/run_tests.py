@@ -3259,9 +3259,12 @@ def test_546_release_flow(base):
           "546 undo restored an untouched file")
     check(os.path.isfile(jpg_keeper) and sha256(jpg_keeper) == orig_jpg,
           "546 undo restored the unconverted keeper")
-    check(os.path.isfile(avi_keeper)
-          and sha256(avi_keeper) == brec["target_sha256"],
-          "546 released item stays converted and organize moved it back")
+    avi_restored = os.path.splitext(avi_keeper)[0] + ".mp4"
+    check(os.path.isfile(avi_restored)
+          and sha256(avi_restored) == brec["target_sha256"],
+          "546 released item stays converted and organize moved it back with the .mp4 extension")
+    check(not os.path.exists(avi_keeper),
+          "546 old .avi name is not reused for the converted MP4")
     check(not os.path.exists(jpg_loser) and not os.path.exists(avi_loser),
           "546 released duplicates stay gone")
     with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
@@ -3334,6 +3337,108 @@ def test_546_release_flow(base):
           "546 converted keeper with released backup refuses the duplicate (rc=%d): %s"
           % (p.returncode, out[-400:]))
     check(os.path.isfile(loser), "546 last-copy duplicate was kept")
+
+
+def test_553_release_undo_sidecar(base):
+    """#553: undo after convert-backup release keeps sidecar/extension consistent.
+
+    Fail-before: convert undo skipped the released item without undoing the
+    sidecar rename, organize undo reported the old sidecar dst as already gone
+    (stranding it in DEST), and kept-map moved the MP4 back under the old
+    `.mov` name.  Also checks the released-only undo count and the shareable
+    report audit of permanently released files/bytes.
+    """
+    def jl(path):
+        if not os.path.isfile(path):
+            return []
+        with open(path, encoding="utf-8") as fh:
+            return [json.loads(x) for x in fh if x.strip()]
+
+    fix = os.path.join(base, "t553")
+    src = os.path.join(fix, "src")
+    os.makedirs(src)
+    media = os.path.join(src, "VID_20200102_101530.mov")
+    mkclip(media, seconds=1, vcodec="mpeg4")
+    exiftool("-overwrite_original", "-Keys:Make=TestMake", "-Keys:Model=TestModel", media)
+    side_orig = os.path.join(src, "VID_20200102_101530.mov.supplemental-metadata.json")
+    with open(side_orig, "w", encoding="utf-8") as fh:
+        json.dump({"title": "VID_20200102_101530.mov",
+                   "photoTakenTime": {"timestamp": "1577970930",
+                                      "formatted": "2 de jan. de 2020 10:15:30"}}, fh)
+    side_hash = sha256(side_orig)
+    media_size = os.path.getsize(media)
+    dest = os.path.join(fix, "dest")
+    state = os.path.join(fix, "state")
+    p = con("init", "--state", state, "--source", src + "=src", "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place", "--min-age", "0",
+            "--skip", "repair", "--skip", "dedup", "--skip", "sensitive")
+    req(p.returncode == 0, "553 init rc=%d: %s" % (p.returncode, p.stderr[-400:]))
+    stage_flow(state, "organize", scan_opts=("--accept-date-only",))
+    dest_org = dest_rel_names(dest)
+    check(any(n.endswith(".mov") for n in dest_org)
+          and any(n.endswith(".mov.json") for n in dest_org),
+          "553 organize placed the .mov and its JSON sidecar (%s)" % dest_org)
+    stage_flow(state, "convert")
+    crec = jl(os.path.join(state, "plans", "04-convert", "journal.jsonl"))
+    done = [r for r in crec if r.get("op") == "convert" and r.get("status") == "done"]
+    req(len(done) == 1, "553 fixture: one converted item (%r)" % done)
+    brec = done[0]
+    check(brec["target"].lower().endswith(".mp4")
+          and brec.get("sidecars") == [["2020-01-02_101530.mov.json",
+                                        "2020-01-02_101530.mp4.json"]],
+          "553 convert renamed the sidecar with the target (%r)" % brec.get("sidecars"))
+    dest_conv = dest_rel_names(dest)
+    check(any(n.endswith(".mp4") for n in dest_conv)
+          and any(n.endswith(".mp4.json") for n in dest_conv)
+          and not any(n.endswith(".mov") or n.endswith(".mov.json") for n in dest_conv),
+          "553 convert left target and renamed sidecar in DEST (%s)" % dest_conv)
+    # release the converted original (permanent), then audit in the report
+    p = con("release", "--state", state, "--what", "convert-backup", "--dry-run")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0, "553 release dry-run rc=%d: %s" % (p.returncode, out[-400:]))
+    tok = token_of(p)
+    req(bool(tok), "553 release dry-run printed a token")
+    p = con("release", "--state", state, "--what", "convert-backup",
+            "--confirm", tok or "missing")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0 and not os.path.exists(brec["backup"]),
+          "553 convert backup released rc=%d: %s" % (p.returncode, out[-400:]))
+    p = con("report", "--state", state, "--shareable")
+    rep = json.loads(p.stdout or "{}")
+    rel = ((rep.get("stages") or {}).get("convert") or {}).get("release") or {}
+    check(rel.get("released") == 1 and rel.get("bytes") == media_size,
+          "553 shareable report audits permanently released files/bytes (%r)" % rel)
+    tot = rep.get("released") or {}
+    check(tot.get("files") == 1 and tot.get("bytes") == media_size
+          and (tot.get("by_stage") or {}).get("convert") == rel,
+          "553 shareable report carries the released audit total and by stage (%r)" % tot)
+    # released-only undo dry-run must not count the released item as reverted
+    p = con("undo", "--state", state, "--to", "repair", "--dry-run")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0, "553 undo dry-run rc=%d: %s" % (p.returncode, out[-500:]))
+    check("1 item was released and stays converted" in out,
+          "553 undo dry-run says the item stays converted: %s" % out[-500:])
+    check("0 item(s) would be reverted, 0 refused" in out,
+          "553 released item is not counted as reverted in dry-run: %s" % out[-500:])
+    tok = token_of(p)
+    req(bool(tok), "553 undo dry-run printed a token")
+    p = con("undo", "--state", state, "--to", "repair", "--confirm", tok or "missing")
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0, "553 undo after release rc=%d: %s" % (p.returncode, out[-800:]))
+    check(dest_rel_names(dest) == [],
+          "553 undo leaves DEST empty (no stranded sidecar) (%s)" % dest_rel_names(dest))
+    restored = os.path.join(src, "VID_20200102_101530.mp4")
+    check(os.path.isfile(restored) and sha256(restored) == brec["target_sha256"],
+          "553 converted MP4 restored with the target extension and bytes")
+    check(not os.path.exists(media),
+          "553 old .mov name is not reused for the MP4 content")
+    check(os.path.isfile(side_orig) and sha256(side_orig) == side_hash,
+          "553 sidecar returned next to the media with its original bytes")
+    orec = jl(os.path.join(state, "plans", "03-organize", "journal.jsonl"))
+    media_undo = [r for r in orec if r.get("action") == "undo"
+                  and r.get("dst") == brec["src"]]
+    check(media_undo and media_undo[-1].get("restored") == restored,
+          "553 organize undo journal records the restored .mp4 path (%r)" % media_undo)
 
 
 def test_525_convert_batches(base):
@@ -3728,7 +3833,7 @@ def main():
                    test_527_intake_inplace, test_519_order_guards,
                    test_519_beside_flagged,
                    test_525_storage_move, test_525_convert_batches,
-                   test_546_release_flow):
+                   test_546_release_flow, test_553_release_undo_sidecar):
             try:
                 fn(base)
             except _Abort as exc:

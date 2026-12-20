@@ -5461,6 +5461,63 @@ def storage_move_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def release_sidecar_553_tests():
+    """#553: released undo restores renamed sidecars and excludes released count."""
+    tmp = tempfile.mkdtemp(prefix="mconv-553-")
+    try:
+        def token_of(proc):
+            import re
+            m = re.search(r"Confirmation token:\s*([0-9a-f]{8})", proc.stdout or "")
+            return m.group(1) if m else None
+
+        lib = os.path.join(tmp, "lib")
+        p = os.path.join(lib, "clip.mov")
+        make(p, ["-c:v", "mpeg4", "-q:v", "2"], w=160, h=90, r=10, d=1)
+        tag_keys(p)
+        old(p)
+        side = os.path.join(lib, "clip.mov.json")
+        with open(side, "w", encoding="utf-8") as fh:
+            json.dump({"title": "clip.mov"}, fh)
+        old(side)
+        pd = os.path.join(tmp, "plan")
+        plan = scan([lib], pd, "--cache", "")
+        item = plan["items"][0]
+        check(item.get("sidecars_renamed") == [["clip.mov.json", "clip.mp4.json"]],
+              "553 scan plans sidecar rename with target: %r" % item.get("sidecars_renamed"))
+        r = run_apply(pd, "--apply")
+        check(r.returncode == 0, "553 convert apply rc=%d: %s" % (r.returncode, r.stdout[-300:]))
+        rec = [j for j in journal(pd) if j.get("op") == "convert"
+               and j.get("status") == "done"][0]
+        renamed = os.path.join(lib, "clip.mp4.json")
+        check(os.path.isfile(renamed) and not os.path.exists(side),
+              "553 convert renamed sidecar with target")
+        r = run_apply(pd, "--release-backup")
+        tok = token_of(r) or "missing"
+        r = run_apply(pd, "--release-backup", "--yes", "--confirm", tok)
+        check(r.returncode == 0 and not os.path.exists(rec["backup"]),
+              "553 release removed backup rc=%d: %s" % (r.returncode, r.stdout[-300:]))
+        r = run_undo(pd, "--dry-run")
+        out = (r.stdout or "") + (r.stderr or "")
+        check(r.returncode == 0 and "1 item was released and stays converted" in out
+              and "0 item(s) would be reverted, 0 refused" in out,
+              "553 released item is not counted as reverted in dry-run: %s" % out[-400:])
+        check(os.path.isfile(renamed) and not os.path.exists(side),
+              "553 dry-run leaves sidecar renamed")
+        r = run_undo(pd)
+        out = (r.stdout or "") + (r.stderr or "")
+        check(r.returncode == 0, "553 undo after release rc=%d: %s" % (r.returncode, out[-400:]))
+        check("0 item(s) processed, 0 refused" in out,
+              "553 released item is not counted as processed: %s" % out[-400:])
+        check(os.path.isfile(rec["target"]) and not os.path.exists(rec["backup"]),
+              "553 converted target stays after released undo")
+        check(os.path.isfile(side) and not os.path.exists(renamed),
+              "553 released undo restores the sidecar's pre-convert name")
+        with open(side, encoding="utf-8") as fh:
+            check(json.load(fh) == {"title": "clip.mov"}, "553 sidecar bytes preserved")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def convert_535_tests():
     """CONVERT-HEADER-VERSION (#535): ffmpeg writes MP4 header version 1 once a duration
     reaches INT32_MAX ticks in that header's timescale, so a source with the SAME dates
@@ -5774,6 +5831,7 @@ if __name__ == "__main__":
         cwal_tests()
         convert_467_470_tests()
         storage_move_tests()
+        release_sidecar_553_tests()
         convert_535_tests()
         convert_550_tests()
         n4b_tests()

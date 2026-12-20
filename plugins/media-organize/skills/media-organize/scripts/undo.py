@@ -4,9 +4,12 @@
 Usage: python3 -I undo.py PLAN_DIR/journal.jsonl [--dry-run] [--jobs N]
                       [--kept-map FILE]
 
---kept-map FILE (consolidate #546): JSON {organized_dst: current_path} for
+--kept-map FILE (consolidate #546/#553): JSON {organized_dst: current_path} for
 items a later release left converted; when the organized dst is gone the
-current converted file is moved back to the source path (listed if occupied).
+current converted file is moved back to the source path (listed if occupied),
+using the converted file's extension for the media (`<orig>.mp4`, never MP4
+bytes under the old `.mov` name). Renamed sidecar entries map back to their
+original sidecar path.
 
 --jobs N (default: CPUs; 1 = serial): revert up to N records in parallel
 (threads). Records are independent (own src/dst); results are collected in
@@ -181,13 +184,29 @@ class _Heartbeat:
         return False
 
 
+def _restore_destination(src, actual):
+    """Restore path for a kept-map hit (#553).
+
+    A converted target keeps its bytes but changes container extension
+    (`.mov`/`.avi` -> `.mp4`): restoring it to the library must use the
+    original name with the target extension (`<orig>.mp4`), never MP4 bytes
+    under the old `.mov` name. Sidecars keep their own suffix (`.json`,
+    `.xmp`) and therefore regain their exact original path.
+    """
+    stem, ext = os.path.splitext(src)
+    aext = os.path.splitext(actual)[1]
+    if aext and aext.lower() != ext.lower():
+        return stem + aext
+    return src
+
+
 def _undo_record(r, dry, kept_map=None):
     """Revert one journal record (worker: no prints, no journal writes).
 
     Returns (kind, payload): ("gone", None) when the copy is already gone,
     ("kept", message) when it must stay, ("dry", line) for a dry-run print,
-    ("ok", dir_entry) on success - (dst dir, dest root) for the later
-    empty-folder cleanup.
+    ("ok", dir_entry) on success - (dst dir, dest root, restored path when
+    the destination changed) for the later empty-folder cleanup.
     """
     dst, src = r["dst"], r["src"]
     actual = dst
@@ -198,12 +217,13 @@ def _undo_record(r, dry, kept_map=None):
     if not os.path.exists(actual):
         return "gone", None
     if r["mode"] == "move":
-        if os.path.lexists(src):
-            return "kept", f"original path is occupied, left in place: {dst}"
+        dest = _restore_destination(src, actual) if actual != dst else src
+        if os.path.lexists(dest) or (dest != src and os.path.lexists(src)):
+            return "kept", f"original path is occupied, left in place: {dest}"
         if dry:
-            return "dry", f"[dry-run] move back {actual} -> {src}"
-        os.makedirs(os.path.dirname(src), exist_ok=True)
-        shutil.move(actual, src)
+            return "dry", f"[dry-run] move back {actual} -> {dest}"
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.move(actual, dest)
         _kill_hit()
     else:
         if sha256(actual) != r["sha256"]:
@@ -213,7 +233,8 @@ def _undo_record(r, dry, kept_map=None):
         os.remove(actual)
         _kill_hit()
     return "ok", (os.path.dirname(actual),
-                  os.path.abspath(r.get("dest_root") or os.path.dirname(actual)))
+                  os.path.abspath(r.get("dest_root") or os.path.dirname(actual)),
+                  dest if r["mode"] == "move" and dest != src else None)
 
 
 def sha256(path):
@@ -473,10 +494,13 @@ def main():
             else:
                 results = [_undo_record(r, dry, kept_map) for r in ordered]
 
-        def _journal_undo(dst):
+        def _journal_undo(dst, restored=None):
             if jf is not None:
-                jf.write(json.dumps({"action": "undo", "dst": dst,
-                                     "time": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
+                rec = {"action": "undo", "dst": dst,
+                       "time": dt.datetime.now().isoformat(timespec="seconds")}
+                if restored:
+                    rec["restored"] = restored
+                jf.write(json.dumps(rec, ensure_ascii=False) + "\n")
 
         _ui = 0
         resolved = set()
@@ -528,8 +552,8 @@ def main():
                 print(payload)
                 continue
             if not dry:
-                dirs.add(payload)
-                _journal_undo(r["dst"])
+                dirs.add((payload[0], payload[1]))
+                _journal_undo(r["dst"], payload[2] if len(payload) > 2 else None)
                 ok += 1
         progress("undo 1/1", len(todo) + len(pordered), len(todo) + len(pordered))
         if jf is not None:

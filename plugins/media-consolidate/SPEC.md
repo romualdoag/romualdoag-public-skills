@@ -341,8 +341,8 @@ bytes). `undo --to STAGE` undoes every applied stage after and including STAGE, 
 | Stage | Command (adapter) | Restores |
 |---|---|---|
 | sensitive | `undo.py plans/05-sensitive/journal.jsonl` | names/locations; refuses changed units |
-| convert | `undo.py plans/04-convert` (takes the PLAN DIR) | originals from `media-convert-backup/` if output byte-identical; an item whose backup was released is a known final state (skipped, stays converted, never counted as refused) so earlier stages still undo; refused while sensitive is applied |
-| organize | `undo.py plans/03-organize/journal.jsonl [--kept-map FILE]` | moves DEST files back to WORK (a released-stay-converted item is moved back from its converted target path when the organized dst is gone; listed if occupied) |
+| convert | `undo.py plans/04-convert` (takes the PLAN DIR) | originals from `media-convert-backup/` if output byte-identical; an item whose backup was released is a known final state (skipped, stays converted, never counted as refused or in the item total) so earlier stages still undo, and its renamed sidecars return to their pre-convert names; refused while sensitive is applied |
+| organize | `undo.py plans/03-organize/journal.jsonl [--kept-map FILE]` | moves DEST files back to WORK (a released-stay-converted item is moved back from its converted target path when the organized dst is gone, using the target extension for the media e.g. `<orig>.mp4`, never MP4 bytes under `.mov`; renamed sidecars map back to their original sidecar path; listed if occupied; the undo journal records the changed restored path) |
 | dedup | `undo.py plans/02-dedup/journal.jsonl` | quarantined units back to their path |
 
 Flow: `consolidate.py undo --to STAGE [--dry-run]` runs every sibling undo with `--dry-run`, shows all,
@@ -350,7 +350,9 @@ prints a token (bare `undo --to STAGE` dry-runs: dry-run is the default, only `-
 mutates); `undo --to STAGE --confirm TOKEN` runs them in order and **stops at the first stage that
 reports a refused unit** (later stages are already undone, earlier ones untouched) and reports. A
 released convert item is skipped and reported in the dry-run ("1 item was released and stays
-converted"); it is not a refusal, so the earlier stages continue. Released duplicates are reported
+converted"); it is not a refusal and does not count as reverted, so the earlier stages continue.
+Its renamed sidecars and the kept-map entry (media target extension, sidecar back to its original
+path) keep the library and DEST consistent (#553). Released duplicates are reported
 by the dedup undo and the unreleased ones are restored. A
 stage whose undo fails keeps its applied status and records `undo.exit != 0`; the next undo targets
 it first, and a broader `undo --to` that would include it is refused until the user retries
@@ -522,7 +524,9 @@ forecast (estimate at init, exact from plan.json after each scan) with free byte
 now, peak extra bytes needed and bytes that stay used at the end; an insufficient
 disk at init refuses before any state/DEST/WORK exists (exit 7, numbers per volume).
 `report` includes `space_used` (bytes/files for `_duplicados/`, `media-convert-backup/`
-and the working area) and how to free each (counts/bytes only, no filenames).
+and the working area) and how to free each (counts/bytes only, no filenames). `report` and
+`report --shareable` also carry `released` totals (files/bytes, per stage and overall) for
+permanent releases made with `release --what ...` (#553).
 Convert can run in explicit budgeted batches with `dry-run/apply convert
 --max-new-bytes SIZE` (each batch has its own dry-run/token; never automatic and not
 in the free passthrough allowlist). `release --what convert-backup` has its own
@@ -698,6 +702,12 @@ Checks:
     refused or failed stages. Fully applied dedup/organize are not partial; convert with
     rejections is; a convert apply promoted to exit 0 with only `done` counts no longer sets
     `apply.partial` (`tests/run_tests.py` `test_report_partial_551`).
+22. Release undo sidecar (#553): after `release --what convert-backup`, `undo --to repair`
+    returns renamed sidecars to the library, restores the converted media under the target
+    extension (`<orig>.mp4`) with no-replace and records it in the organize undo journal, leaves
+    DEST empty, excludes released items from the undo item count, and `report --shareable`
+    audits permanently released files/bytes per stage and overall (`tests/run_tests.py`
+    `test_553_release_undo_sidecar`; media-convert `release_sidecar_553_tests`).
 
 ## 10. Cards
 
