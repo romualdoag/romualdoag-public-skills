@@ -43,6 +43,7 @@ per-item quality column in PLAN_DIR/report.html, and the end-of-run summary.
 import argparse
 import concurrent.futures as cf
 import contextlib
+import hashlib
 import json
 import math
 import os
@@ -1577,6 +1578,17 @@ def parse_args(argv):
     ap.add_argument("--output", choices=["replace", "beside"])
     ap.add_argument("--backup-dir")
     ap.add_argument("--accept-growth", action="store_true")
+    ap.add_argument("--max-new-bytes", type=int, default=None, metavar="SIZE",
+                    help="budgeted run: stop cleanly between items once this run has added "
+                         "SIZE new bytes (converted outputs); re-run to continue from the plan")
+    ap.add_argument("--release-backup", action="store_true",
+                    help="separate permanent step: delete the backup originals of finished items "
+                         "(dry-run by default, needs --yes --confirm TOKEN)")
+    ap.add_argument("--allow-warned", "--allow-warnings", "--include-warned",
+                    dest="allow_warned", action="store_true",
+                    help="--release-backup: also release items that carry a quality warning")
+    ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--confirm")
     ap.add_argument("--quality-sample", type=int, default=0, metavar="N",
                     help="opt-in: compare only N segments of 10 s instead of every frame")
     ap.add_argument("--hwaccel", choices=hw.CHOICES, default=None,
@@ -1593,6 +1605,8 @@ def parse_args(argv):
         a.jobs = 1
     if a.jobs < 1:
         ap.error("--jobs must be >= 1")
+    if a.max_new_bytes is not None and a.max_new_bytes < 0:
+        ap.error("--max-new-bytes must be >= 0")
     return a
 
 
@@ -1748,6 +1762,7 @@ def _apply_worker(payload, item):
 # journal holds exactly the terminal records in plan order, identical for
 # any N.
 KILL_AFTER_ENV = "MEDIA_CONVERT_APPLY_KILL_AFTER"
+RELEASE_KILL_AFTER_ENV = "MEDIA_CONVERT_RELEASE_KILL_AFTER"
 # WAL2 (#291): kill DURING one item's encode, not after its terminal.
 # MEDIA_CONVERT_APPLY_KILL_MID=<id-prefix> makes the parent os._exit(1) while
 # the named item's encode is still running: with --jobs 1 the parent waits on
@@ -1817,6 +1832,144 @@ def kill_after():
         return None
 
 
+def release_kill_after():
+    """Test-only seam: kill the process during --release-backup after N backup removals."""
+    raw = os.environ.get(RELEASE_KILL_AFTER_ENV)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return None
+
+
+def release_backup(a):
+    """Permanently delete the backup originals of finished conversions (separate step).
+
+    Dry-run by default: lists eligible items and prints a confirmation token.
+    An original is released only when the journal says `done`, the converted
+    target exists with its journaled SHA-256, the backup still matches the
+    source SHA-256, and the item has no quality warning (warned items need
+    --allow-warned). Only journaled backups are candidates; stray files are
+    never touched. Each release is journaled (`releasing`) BEFORE the backup is
+    removed, then `released`, so a kill leaves a state undo can explain and the
+    converted file is never lost.
+    """
+    ml.refuse_if_photos_library(a.plan, what="plan dir")
+    plan_path = os.path.join(a.plan, "plan.json") if os.path.isdir(a.plan) else a.plan
+    plan_dir = os.path.dirname(os.path.abspath(plan_path))
+    ml.refuse_if_photos_library(plan_dir, what="plan dir")
+    if not os.path.isdir(plan_dir):
+        print("REFUSED: plan dir not found: %s" % plan_dir, file=sys.stderr)
+        return 2
+    recs = io_.read_journal(plan_dir)
+    state = io_.item_state(recs)
+    rel = io_.release_states(recs)
+    latest = {}
+    for r in recs:
+        if r.get("op") == "convert" and r.get("id") is not None \
+                and r.get("status") in io_.TERMINAL_STATUSES:
+            latest[r["id"]] = r
+    only = {str(x) for x in a.only.split(",")} if a.only else None
+    problems, notes, cands = [], [], []
+    matched_only = set()
+    for rid, rec in sorted(latest.items(), key=lambda kv: str(kv[0])):
+        rid_s = str(rid)
+        if only is not None and rid_s not in only:
+            continue
+        if only is not None:
+            matched_only.add(rid_s)
+        if state.get(rid) != "done" or rec.get("status") != "done":
+            if only is not None:
+                problems.append("item %s is not a finished conversion (status %s), never released"
+                                % (rid_s, state.get(rid) or rec.get("status")))
+            continue
+        if rec.get("mode") != "replace":
+            if only is not None:
+                problems.append("item %s has no backup (mode %s), nothing to release"
+                                % (rid_s, rec.get("mode")))
+            continue
+        backup, target = rec.get("backup"), rec.get("target")
+        rst = rel.get(rid)
+        if rst:
+            if rst.get("status") == "released":
+                notes.append("already released: %s" % rid_s)
+                continue
+            if rst.get("status") == "releasing" and not (backup and os.path.lexists(backup)):
+                notes.append("already released by an interrupted release (backup gone, converted file kept): %s"
+                             % rid_s)
+                continue
+        if not target or not os.path.isfile(target) or ml.is_in_photos_library(target):
+            problems.append("converted target is missing or invalid, backup kept: %s" % target)
+            continue
+        tsha = rec.get("target_sha256")
+        if not tsha or io_.sha256_file(target) != tsha:
+            problems.append("converted target changed since conversion, backup kept: %s" % target)
+            continue
+        if not backup or not os.path.isfile(backup) or ml.is_in_photos_library(backup):
+            problems.append("backup is missing or invalid, never released: %s" % backup)
+            continue
+        ssha = rec.get("src_sha256")
+        if not ssha or io_.sha256_file(backup) != ssha:
+            problems.append("backup changed since conversion, never released: %s" % backup)
+            continue
+        if io_.has_quality_warning(rec) and not a.allow_warned:
+            problems.append("item %s has a quality warning (use --allow-warned to release it), "
+                            "backup kept: %s" % (rid_s, backup))
+            continue
+        cands.append(rec)
+    if only is not None:
+        for oid in sorted(only - matched_only):
+            if oid not in {str(k) for k in latest}:
+                problems.append("not in the journal: %s" % oid)
+    print("backup originals recorded in the journal and still intact: %d" % len(cands))
+    for rec in cands:
+        print("  [%s] %s" % (rec["id"], rec["backup"]))
+    for n in notes:
+        print("  note: " + n)
+    if problems:
+        print("REFUSED - nothing was released:")
+        for p in problems:
+            print("  " + p)
+        return 1
+    if not cands:
+        print("nothing to release")
+        return 0
+    token = hashlib.sha256(("release-backup\n" + "\n".join(
+        "%s %s %s" % (r["id"], r.get("backup"), r.get("src_sha256")) for r in cands)).encode(
+            "utf-8", "surrogateescape")).hexdigest()[:8]
+    print("PERMANENT DELETION - backup originals will be removed; converted files stay. "
+          "Confirmation token: %s" % token)
+    if not a.yes or a.dry_run:
+        print("Not released. To release, re-run with --yes --confirm %s" % token)
+        return 2
+    given = a.confirm
+    if given is None and sys.stdin.isatty():
+        given = input("Type the token to confirm: ").strip()
+    if given != token:
+        print("REFUSED: missing or wrong confirmation token. Nothing was released.")
+        return 1
+    kill_n = release_kill_after()
+    removed_n = 0
+    for rec in cands:
+        base = {"op": "release", "id": rec["id"], "status": "releasing",
+                "src": rec.get("src"), "target": rec.get("target"), "backup": rec.get("backup"),
+                "src_sha256": rec.get("src_sha256"), "target_sha256": rec.get("target_sha256")}
+        io_.append_journal(plan_dir, base)
+        os.remove(rec["backup"])
+        bdir = rec.get("backup_root")
+        if bdir:
+            stop = os.path.dirname(bdir) if os.path.basename(bdir) == "media-convert-backup" else bdir
+            io_.remove_if_empty_upto(os.path.dirname(rec["backup"]), stop)
+        removed_n += 1
+        if kill_n and removed_n >= kill_n:
+            os._exit(1)
+        io_.append_journal(plan_dir, dict(base, status="released"))
+    print("released %d backup original(s); converted files kept; undo can no longer restore them"
+          % len(cands))
+    return 0
+
+
 def _kill_hit(done_n):
     """os._exit (no cleanup, like SIGKILL) once the kill budget is spent."""
     want = kill_after()
@@ -1827,6 +1980,11 @@ def _kill_hit(done_n):
 def main(argv=None):
     ml.fix_stdio()
     a = parse_args(sys.argv[1:] if argv is None else argv)
+    if a.release_backup:
+        if a.dry_run and a.yes:
+            print("use either --dry-run or --yes", file=sys.stderr)
+            return 2
+        return release_backup(a)
     if a.apply and a.dry_run:
         print("use either --apply or --dry-run", file=sys.stderr)
         return 2
@@ -1870,6 +2028,11 @@ def main(argv=None):
     counts, done_n, shown_n = {}, 0, 0
     fail_after = apply_fail_after()
     jobs = getattr(a, "jobs", 1) or 1
+    if a.max_new_bytes is not None:
+        if dry:
+            log("note: --max-new-bytes is a budget for --apply; dry-run lists every candidate")
+        else:
+            jobs = 1  # a budgeted run must stop between items, one at a time
     ctx["hooks"] = HOOKS  # serial seams; pool workers rebuild their own ctx with hooks None
     # Shared triage (WAL, #225): the same --limit, skipped-done and
     # committing rules for the serial loop and for Phase A, in plan order.
@@ -1899,7 +2062,36 @@ def main(argv=None):
     # our own recorded regular-file temp (never a fixed suffix by name).
     covered = set(pending)
     tmp_info = {}
-    if not dry:
+    budget_mode = (not dry and a.max_new_bytes is not None)
+
+    def prepare_budget_item(item):
+        """Journal one item's `committing` intention just before its encode."""
+        old = pending.get(item["id"])
+        if old is not None:
+            for t in io_.owned_tmp_paths(old):
+                try:
+                    os.remove(t)
+                except OSError:
+                    pass
+        info = io_.new_item_tmp_info(plan, item)
+        tmp_info[item["id"]] = info
+        if old is not None:
+            io_.append_journal(plan_dir, dict(old, tmp=info["tmp"],
+                                              sidecar_tmps=info["sidecar_tmps"],
+                                              time=io_.now()))
+            return
+        if item["id"] in covered:
+            return
+        root = plan["roots"][item["root"]]
+        base = commit_base(plan, st, a, item)
+        base["sidecar_paths"] = [os.path.join(root, g["name"])
+                                 for g in item.get("subtitle_sidecars") or []]
+        base["sidecars_renamed"] = item.get("sidecars_renamed")
+        io_.append_journal(plan_dir, dict(base, status="committing",
+                                          tmp=info["tmp"], sidecar_tmps=info["sidecar_tmps"]))
+        covered.add(item["id"])
+
+    if not dry and not budget_mode:
         for item in runnable:
             old = pending.get(item["id"])
             if old is not None:
@@ -1939,9 +2131,17 @@ def main(argv=None):
         serial = kill_mid is None
     else:
         serial = False
+    budget = a.max_new_bytes if not dry else None
+    used_bytes = 0
+    budget_stopped = False
     try:
         if serial:
             for item in runnable:
+                if budget is not None:
+                    if used_bytes >= budget:
+                        budget_stopped = True
+                        break
+                    prepare_budget_item(item)
                 shown_n += 1
                 t0 = time.monotonic()
                 if prog_on:
@@ -1961,6 +2161,12 @@ def main(argv=None):
                     io_.append_journal(plan_dir, rec)
                     appended += 1
                     log("    -> %s%s" % (rec["status"], ": " + "; ".join(rec.get("failures", [rec.get("reason", "")])) if rec["status"] != "done" else ""))
+                    if budget is not None and rec.get("status") == "done":
+                        out_sz = rec.get("out_size")
+                        used_bytes += out_sz if isinstance(out_sz, int) else 0
+                        if used_bytes >= budget:
+                            budget_stopped = True
+                            break
                     if fail_after and done_n >= fail_after:
                         raise KeyboardInterrupt("%s=%d reached" % (APPLY_FAIL_AFTER_ENV, fail_after))
         else:
@@ -2066,6 +2272,9 @@ def main(argv=None):
         elog("interrupted: progress kept in %s; re-run with --apply to resume (finished items are skipped)" %
              os.path.join(plan_dir, io_.JOURNAL))
         return 130
+    if budget_stopped:
+        log("budget: %d new byte(s) >= --max-new-bytes %d - stopped cleanly between items; "
+            "re-run with --apply to continue from the plan" % (used_bytes, budget))
     if not dry:
         io_.compact_covered_intentions(plan_dir)
         io_.write_mapping(plan_dir)

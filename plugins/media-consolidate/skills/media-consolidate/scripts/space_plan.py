@@ -24,11 +24,12 @@ Plan kinds are auto-detected:
     same-volume quarantines are renames (0).
   media-sensitive (schema 1): rename needs nothing (in place); move/quarantine
     charge unit files (+ sidecars) on the --dest volume (DEST/_sensivel/...).
-  media-convert (version 1): replace charges every original on the backup
-    volume (--backup-dir, else settings.backup_dir resolved per root, exactly
-    like apply.py) and 2x the biggest item transiently on the target volume;
-    beside charges every output size there. This mirrors apply.py's per-item
-    "need 2x size + 1 GiB" refusal at plan level.
+  media-convert (version 1): replace with a backup on another volume charges the
+  originals there (+ biggest temp on the target); with the backup on the same
+  volume (rename) the new bytes are the converted outputs (estimated as the
+  source size) plus the biggest temp; beside charges every estimated output
+  there. Reports the space after release too. The estimate mirrors apply.py's
+  "2x size + 1 GiB" per-item refusal at plan level.
 
 macOS + Windows: standard library only (shutil.disk_usage, os.stat st_dev).
 SPACE_PLAN_TEST_FREE fakes free bytes in tests (same seam as consolidate's
@@ -241,6 +242,10 @@ def _sensitive_need(plan, disposition, dest):
 
 
 def _convert_need(plan, output, backup_dir):
+    """Convert forecast: same-volume backup = converted outputs + biggest temp;
+    other-volume backup = originals on the backup volume (+ biggest temp on
+    the target). Estimated output = the source size, the only plan-time figure.
+    """
     need = _Need()
     settings = plan.get("settings", {})
     roots = plan.get("roots", [])
@@ -252,6 +257,7 @@ def _convert_need(plan, output, backup_dir):
         if item.get("class") not in CONVERT_WORK_CLASSES:
             continue
         size = item.get("size") or 0
+        est = size  # estimated converted output size
         need.planned += size
         need.files += 1
         try:
@@ -259,6 +265,7 @@ def _convert_need(plan, output, backup_dir):
         except (IndexError, TypeError):
             raise ValueError("item root out of range")
         src_abs = os.path.join(root, item.get("src", ""))
+        target_abs = os.path.join(root, item.get("target") or item.get("src", ""))
         if output == "replace":
             if configured:
                 if os.path.isabs(configured):
@@ -269,18 +276,51 @@ def _convert_need(plan, output, backup_dir):
                     bdir = os.path.join(root, configured)
             else:
                 bdir = os.path.join(root, "media-convert-backup")
-            # the original survives in the backup while the target is replaced
-            need.charge(os.path.join(bdir, item.get("src", "")), size)
-            if item.get("target"):
-                # transient encode temp next to the target (apply.py refuses
-                # per item below 2x size + 1 GiB; the plan peak is the max)
-                need.peak(os.path.join(root, item["target"]), 2 * size)
+            backup_abs = os.path.join(bdir, item.get("src", ""))
+            if same_volume(root, bdir):
+                # original backup is a same-volume rename (no extra bytes): the
+                # new bytes are the converted outputs + the biggest temp file.
+                need.charge(target_abs, est)
+                if item.get("target"):
+                    need.peak(target_abs, est)
+            else:
+                # other volume: the originals are copied to the backup volume
+                need.charge(backup_abs, size)
+                if item.get("target"):
+                    growth = max(0, est - size)
+                    if growth:
+                        need.charge(target_abs, growth)
+                    need.peak(target_abs, est)
         else:  # beside: originals stay, every output is new bytes
             if item.get("target"):
-                need.charge(os.path.join(root, item["target"]), size)
+                need.charge(target_abs, est)
             else:
-                need.charge(src_abs, size)
+                need.charge(src_abs, est)
     return need, output
+
+
+def _convert_after_release(plan, output, backup_dir):
+    """After release: backups deleted, converted outputs remain. Returns
+    {volume key: (anchor, sample path, net used delta bytes)} (negative = freed)."""
+    out = {}
+    if output != "replace":
+        return out
+    settings = plan.get("settings", {})
+    roots = plan.get("roots", [])
+    for item in plan.get("items", []):
+        if item.get("class") not in CONVERT_WORK_CLASSES:
+            continue
+        size = item.get("size") or 0
+        est = size
+        try:
+            root = roots[item.get("root", 0)]
+        except (IndexError, TypeError):
+            continue
+        target_abs = os.path.join(root, item.get("target") or item.get("src", ""))
+        key = _vol_key(target_abs)
+        anchor, sample, delta = out.get(key, (_anchor(target_abs), target_abs, 0))
+        out[key] = (anchor, sample, delta + (est - size))
+    return out
 
 
 def build_parser():
@@ -312,6 +352,7 @@ def main(argv=None):
         eprint("space-plan: unsupported plan (need a media-organize / media-dedup / "
                "media-sensitive / media-convert plan.json): %s" % args.plan)
         return EXIT_USAGE
+    after = {}
     try:
         if kind == "organize":
             need, extra = _organize_need(plan, args.mode), "mode=%s" % args.mode
@@ -323,34 +364,48 @@ def main(argv=None):
         else:
             need, output = _convert_need(plan, args.output, args.backup_dir)
             extra = "output=%s" % output
+            after = _convert_after_release(plan, output, args.backup_dir)
     except ValueError as exc:
         eprint("space-plan: %s" % exc)
         return EXIT_USAGE
     print("space-plan: %s plan (%d file(s), %.1f GiB planned; %s)"
           % (kind, need.files, _gb(need.planned), extra))
     totals = need.need()
+    short = []
     if not totals:
         print("needs no new bytes (same-volume moves/renames)")
+    else:
+        dupes = Counter(need.anchor.get(k, "?") for k in totals)
+        seen = Counter()
+        for key in sorted(totals, key=lambda k: str(need.anchor.get(k))):
+            want = totals[key]
+            anchor = need.anchor.get(key, "?")
+            if dupes[anchor] > 1:  # same anchor (e.g. `/`), different volumes
+                seen[anchor] += 1
+                anchor = "%s #%d" % (anchor, seen[anchor])
+            have = free_bytes(need.sample.get(key, "."))
+            ok = have >= want + MARGIN
+            print("volume %s: need %.1f GiB (+1.0 GiB margin), free %.1f GiB -> %s"
+                  % (anchor, _gb(want), _gb(have), "OK" if ok else "SHORT"))
+            if not ok:
+                short.append((anchor, want + MARGIN - have))
+        if short:
+            for anchor, missing in short:
+                print("shortfall on %s: %.1f GiB" % (anchor, _gb(missing)))
+    for key in sorted(after, key=lambda k: str(after[k][0])):
+        anchor, sample, delta = after[key]
+        have = free_bytes(sample)
+        freed = -delta
+        print("after release volume %s: net change %+.1f GiB, free %.1f GiB (was %.1f GiB)"
+              % (anchor, _gb(delta), _gb(have + freed), _gb(have)))
+    if kind == "convert" and after:
+        total_delta = sum(v[2] for v in after.values())
+        print("space after release: net target usage %+.1f GiB (%s)"
+              % (_gb(total_delta), "frees space" if total_delta <= 0 else "needs extra space"))
+    if not totals:
         print("result: OK")
         return EXIT_OK
-    short = []
-    dupes = Counter(need.anchor.get(k, "?") for k in totals)
-    seen = Counter()
-    for key in sorted(totals, key=lambda k: str(need.anchor.get(k))):
-        want = totals[key]
-        anchor = need.anchor.get(key, "?")
-        if dupes[anchor] > 1:  # same anchor (e.g. `/`), different volumes
-            seen[anchor] += 1
-            anchor = "%s #%d" % (anchor, seen[anchor])
-        have = free_bytes(need.sample.get(key, "."))
-        ok = have >= want + MARGIN
-        print("volume %s: need %.1f GiB (+1.0 GiB margin), free %.1f GiB -> %s"
-              % (anchor, _gb(want), _gb(have), "OK" if ok else "SHORT"))
-        if not ok:
-            short.append((anchor, want + MARGIN - have))
     if short:
-        for anchor, missing in short:
-            print("shortfall on %s: %.1f GiB" % (anchor, _gb(missing)))
         print("result: SHORT")
         return EXIT_SPACE
     print("result: OK")

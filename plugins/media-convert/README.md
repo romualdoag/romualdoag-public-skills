@@ -5,7 +5,9 @@ qualquer lugar (H.264 + AAC em MP4; HEVC Main 10 para HDR/10 bits), **sem perda 
 metadados**. O `scan.py` (somente leitura) analisa cada vídeo e classifica em `never`, `keep`, `remux`,
 `reencode`, `review` ou `repair-first`, com o id da regra e o motivo. Depois de revisar o plano,
 o `apply.py` converte (com portão de paridade de metadados e verificações estruturais) e o `undo.py`
-desfaz. Originais nunca são apagados: vão para `media-convert-backup/` com a mesma árvore de pastas.
+desfaz. Originais nunca são apagados pelo apply: vão para `media-convert-backup/` com a mesma árvore
+de pastas. Em disco pequeno, converta em lotes (`--max-new-bytes SIZE`) e libere os backups em um
+passo separado e explícito (`--release-backup PLAN_DIR`, dry-run + token).
 
 > English: read-only probe + decision engine for a video library, plus a gated apply/undo converter.
 
@@ -28,7 +30,9 @@ Opções avançadas (tabela completa em `skills/media-convert/SKILL.md`): `--pro
 `--include-excluded`, `--drop-data-streams` / `--drop-hdr10plus` /
 `--allow-lossy-from-master`, `--extract-bitmap-subs` (detalhe abaixo),
 `--sdr-copy` (planejado, sem efeito ainda: registrado no plano), `--progress off`, `--quality-sample N`,
-`--accept-growth`, `--jobs N`, `--only ID,...` / `--limit N`, `--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox`
+`--accept-growth`, `--jobs N`, `--only ID,...` / `--limit N`, `--max-new-bytes SIZE` (lote),
+`--release-backup PLAN_DIR` (libera backups; passo separado, dry-run + token), `--allow-warned`,
+`--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox`
 (opt-in: GPU com fallback automático para CPU; matriz de instalação em
 `skills/media-convert/references/hwaccel.md`).
 

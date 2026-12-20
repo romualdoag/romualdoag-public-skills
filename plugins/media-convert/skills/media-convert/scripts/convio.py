@@ -151,6 +151,35 @@ def item_state(records):
     return st
 
 
+def release_states(records):
+    """id -> last release record ('releasing'|'released') of the current convert cycle.
+
+    A later terminal convert record or an `undo` resets the state, so an item
+    converted again after undo starts fresh. A `releasing` record whose backup
+    is already gone means the release finished deleting and the final journal
+    line was missed (kill during release); callers resolve that by checking the
+    backup file.
+    """
+    rel = {}
+    for r in records:
+        rid = r.get("id")
+        if r.get("op") == "release" and rid is not None:
+            if r.get("status") in ("releasing", "released"):
+                rel[rid] = r
+        elif r.get("op") == "convert" and rid is not None and r.get("status") in TERMINAL_STATUSES:
+            rel.pop(rid, None)
+        elif r.get("op") == "undo" and rid is not None and r.get("status") == "undone":
+            rel.pop(rid, None)
+    return rel
+
+
+def has_quality_warning(rec):
+    """True when the record carries a quality warning (D4 WARN policy)."""
+    if any(str(w).startswith("quality warning") for w in (rec.get("warnings") or [])):
+        return True
+    return (rec.get("verdicts") or {}).get("quality") == "warn"
+
+
 def compact_covered_intentions(plan_dir):
     """Drop `committing` lines covered by a later terminal (WAL, #225).
 
