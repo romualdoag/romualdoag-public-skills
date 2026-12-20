@@ -3,7 +3,10 @@
 All names use the **local wall-clock time of capture**. UTC sources are
 converted with the **file's own offset** when it has one, else a reliable
 GPS-derived offset, else `--tz` (IANA zone, DST-aware via `zoneinfo`) - see
-"Offsets" below.
+"Offsets" below. The default `local` resolves the system IANA zone (TZ,
+/etc/localtime or /etc/timezone) so DST applies to every date; only when no
+zone name exists (native Windows without tzdata) it falls back to the current
+fixed UTC offset.
 
 | # | Source | Tag / origin | Timezone | Confidence |
 |---|---|---|---|---|

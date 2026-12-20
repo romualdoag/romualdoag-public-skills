@@ -120,6 +120,52 @@ def check_tsv_static(fail):
                          % (os.path.relpath(f, ROOT), ln, cols[0], cols[2]))
 
 
+def check_missing_requirements(fail, tmp):
+    """#461: the doctor must fail closed when requirements.tsv is missing or
+    unreadable (fail-before read zero rows and exited 0 with 'required tools ok')."""
+    base = os.path.join(tmp, "noreq")
+    d = os.path.join(base, "scripts")
+    os.makedirs(d)
+    script = os.path.join(d, "check_prereqs.sh")
+    shutil.copy(DOCTOR, script)
+    env = {"DOCTOR_PM": "none", "DOCTOR_DRYRUN": "1"}
+    for args in ([], ["--json"], ["--print-install"], ["--install", "--yes"]):
+        label = " ".join(args) or "table"
+        rc, out, err = run(script, args, env)
+        if rc != 2:
+            fail("doctor[missing tsv/%s]: expected exit 2, got rc=%s out=%r err=%r"
+                 % (label, rc, out[:200], err[-300:]))
+            continue
+        if "requirements.tsv" not in err:
+            fail("doctor[missing tsv/%s]: stderr must name requirements.tsv: %r"
+                 % (label, err[-300:]))
+        if "required tools ok" in out or '"required_ok":true' in out.replace(" ", ""):
+            fail("doctor[missing tsv/%s]: stdout must not claim success: %r"
+                 % (label, out[:200]))
+    rc, out, err = run(script, ["--help"])
+    if rc != 0 or "Amazon Linux is refused" not in out \
+            or "missing/unreadable requirements.tsv" not in out:
+        fail("doctor[missing tsv/--help]: help must print the whole header and exit 0: "
+             "rc=%s out=%r err=%r" % (rc, out[-300:], err[-300:]))
+    if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+        print("test_doctor: SKIP unreadable requirements.tsv (platform/root)")
+        return
+    script2 = make_fixture(os.path.join(tmp, "unreadable"))
+    req = os.path.join(os.path.dirname(script2), "requirements.tsv")
+    os.chmod(req, 0)
+    try:
+        for args in ([], ["--json"]):
+            label = " ".join(args) or "table"
+            rc, out, err = run(script2, args, env)
+            if rc != 2 or "requirements.tsv" not in err \
+                    or "required tools ok" in out \
+                    or '"required_ok":true' in out.replace(" ", ""):
+                fail("doctor[unreadable tsv/%s]: must exit 2 naming requirements.tsv: "
+                     "rc=%s out=%r err=%r" % (label, rc, out[:200], err[-300:]))
+    finally:
+        os.chmod(req, 0o644)
+
+
 def check_tz_requirements(fail):
     """#380/#417: every skill exposing --tz declares a tzdata row with a
     ZoneInfo capability check and per-distro package columns. The level is
@@ -703,6 +749,7 @@ def run_all():
     tmp = tempfile.mkdtemp(prefix="doctor-test-")
     try:
         check_tsv_static(failures.append)
+        check_missing_requirements(failures.append, tmp)
         check_tz_requirements(failures.append)
         check_bootstrap_static(failures.append)
         check_simulations(failures.append, tmp)

@@ -331,14 +331,18 @@ def ensure_labels_file(path, header):
 def repair_truncated_tail(path, header_len):
     """Drop a trailing partial row left by a kill mid-append (#229).
 
-    A vote is one CSV row; a kill between the write() and the fsync can leave
-    the file ending mid-row (bytes without the closing newline, or a newline
-    with fewer columns than the header). The next append would glue onto it:
-    the row parses as garbage and csv.DictReader silently drops the vote while
-    the UI already said "saved". Returns True when bytes were removed.
+    A vote is one CSV record, not one physical line: a quoted `path` can
+    contain embedded newlines (valid POSIX filenames, SEC-CORE-01 #390), so
+    this parses the file with csv.reader (strict) and uses line_num to map
+    each record back to its byte span. A kill between write() and fsync can
+    leave the file ending mid-record (bytes without the closing newline, an
+    open quote, a torn UTF-8 character, or a newline with fewer columns than
+    the header); only the last, incomplete record is dropped, rewriting the
+    exact prefix so earlier votes stay byte-identical. A complete vote whose
+    path ends in a newline (or has one in the middle) is never touched.
     Text-mode newlines are normalised (newline="") and decoding is strict
     UTF-8: a torn multibyte character makes the whole tail suspect, so it is
-    removed too. Only the last row is ever touched.
+    removed too. Only the last record is ever touched.
     """
     try:
         with open(path, "rb") as fh:
@@ -347,54 +351,104 @@ def repair_truncated_tail(path, header_len):
         return False
     if not raw:
         return False
-    lines = raw.split(b"\n")
-    # Trailing newline present -> the last row is complete; but a torn UTF-8
-    # sequence at the cut still fails strict decode below (handled there).
-    if raw.endswith(b"\n"):
-        last = lines[-2] if len(lines) >= 2 else b""
-        if not last:
-            return False
+    # Physical lines keeping their terminator, so byte offsets stay exact.
+    phys = []
+    start = 0
+    while start < len(raw):
+        nl = raw.find(b"\n", start)
+        if nl < 0:
+            phys.append(raw[start:])
+            break
+        phys.append(raw[start:nl + 1])
+        start = nl + 1
+    offsets = [0]
+    for line in phys:
+        offsets.append(offsets[-1] + len(line))
+    texts = []
+    bad_line = None
+    for idx, line in enumerate(phys):
         try:
-            ncols = len(next(csv.reader([last.decode("utf-8")])))
-        except (UnicodeDecodeError, csv.Error):
-            with open(path, "wb") as fh:
-                fh.write(b"\n".join(lines[:-2]) + b"\n")
-            return True
-        if ncols < header_len:
-            with open(path, "wb") as fh:
-                fh.write(b"\n".join(lines[:-2]) + b"\n")
+            texts.append(line.decode("utf-8"))
+        except UnicodeDecodeError:
+            bad_line = idx
+            break
+    records = []  # (start_byte, end_byte, ncols)
+    cursor = 0
+    err_at = None
+    try:
+        reader = csv.reader(texts, strict=True)
+        for row in reader:
+            records.append((offsets[cursor], offsets[reader.line_num], len(row)))
+            cursor = reader.line_num
+    except csv.Error:
+        err_at = cursor
+    cut = None
+    append_newline = False
+    if err_at is not None:
+        # open quote (kill mid-field with newline) or malformed CSV tail
+        cut = offsets[err_at]
+    elif records and records[-1][2] < header_len:
+        cut = records[-1][0]
+    elif bad_line is not None:
+        cut = offsets[bad_line]
+    elif not raw.endswith(b"\n"):
+        # last record is complete but lost only its newline: keep it, re-add
+        append_newline = True
+    if cut is None:
+        if append_newline:
+            with open(path, "ab") as fh:
+                fh.write(b"\n")
             return True
         return False
-    # No trailing newline: the last chunk is either a partial row (fewer
-    # columns -> drop) or a complete row that lost only its newline (full
-    # columns -> keep, re-add the newline so the next append starts clean).
-    last = lines[-1]
-    try:
-        ncols = len(next(csv.reader([last.decode("utf-8")])))
-    except (UnicodeDecodeError, csv.Error):
-        with open(path, "wb") as fh:
-            fh.write(b"\n".join(lines[:-1]) + b"\n")
-        return True
-    if ncols < header_len:
-        with open(path, "wb") as fh:
-            fh.write(b"\n".join(lines[:-1]) + b"\n")
-        return True
-    with open(path, "ab") as fh:
-        fh.write(b"\n")
-    return True
+    with open(path, "wb") as fh:
+        fh.write(raw[:cut])
+    return cut < len(raw)
+
+
+# Static media tables: the UI must not depend on the OS mime database
+# (native Windows / minimal containers lack mkv, m4v, mts, ...). Mirrors
+# medialib.VIDEO_EXT / MEDIA_EXT; tests assert the tables stay in sync.
+VIDEO_EXT = {"mp4", "mov", "m4v", "3gp", "3g2", "avi", "mkv", "webm", "mts", "m2ts",
+             "mpg", "mpeg", "wmv", "flv", "dv", "vob", "insv", "lrv"}
+EXT_MIME = {
+    # images
+    "jpg": "image/jpeg", "jpeg": "image/jpeg", "jpe": "image/jpeg",
+    "heic": "image/heic", "heif": "image/heif",
+    "png": "image/png", "gif": "image/gif", "webp": "image/webp",
+    "tif": "image/tiff", "tiff": "image/tiff", "bmp": "image/bmp",
+    "avif": "image/avif",
+    "dng": "image/x-adobe-dng", "cr2": "image/x-canon-cr2",
+    "cr3": "image/x-canon-cr3", "nef": "image/x-nikon-nef",
+    "arw": "image/x-sony-arw", "orf": "image/x-olympus-orf",
+    "rw2": "image/x-panasonic-rw2", "raf": "image/x-fuji-raf",
+    "pef": "image/x-pentax-pef", "srw": "image/x-samsung-srw",
+    # videos
+    "mp4": "video/mp4", "mov": "video/quicktime", "m4v": "video/mp4",
+    "3gp": "video/3gpp", "3g2": "video/3gpp2", "avi": "video/x-msvideo",
+    "mkv": "video/x-matroska", "webm": "video/webm",
+    "mts": "video/mp2t", "m2ts": "video/mp2t",
+    "mpg": "video/mpeg", "mpeg": "video/mpeg",
+    "wmv": "video/x-ms-wmv", "flv": "video/x-flv", "dv": "video/dv",
+    "vob": "video/dvd-video", "insv": "video/mp4", "lrv": "video/mp4",
+}
 
 
 def media_kind(path):
-    """'video' when the OS maps the suffix to video/*, else 'image'."""
-    guessed, _ = mimetypes.guess_type(path)
+    """'video' for a video suffix (own list first, then the OS mime db), else 'image'."""
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    if ext in VIDEO_EXT:
+        return "video"
+    guessed = EXT_MIME.get(ext)
+    if not guessed:
+        guessed, _ = mimetypes.guess_type(path)
     if guessed and guessed.split("/")[0] == "video":
         return "video"
     return "image"
 
 
 def content_type(path):
-    guessed, _ = mimetypes.guess_type(path)
-    return guessed or "application/octet-stream"
+    ext = os.path.splitext(path)[1].lower().lstrip(".")
+    return EXT_MIME.get(ext) or mimetypes.guess_type(path)[0] or "application/octet-stream"
 
 
 def group_of(profile, item):
