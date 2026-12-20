@@ -4389,6 +4389,27 @@ def undo_tmp_ownership_tests(work):
           "rc=%s out=%s" % (ru.returncode, (ru.stdout + ru.stderr)[-300:]))
 
 
+    # legacy pending (no tmp field) + stray fixed-suffix file: the evidence
+    # must survive compaction so apply refuses instead of silently proceeding
+    w = os.path.join(base, "legacy_evidence")
+    os.makedirs(w)
+    src = put(w, "src.jpg", b"intact-src")
+    dst = os.path.join(w, "dst.jpg")
+    stray = dst + ".media-sensitive-tmp"
+    with open(stray, "wb") as fh:
+        fh.write(b"MAYBE USER FILE")
+    rec = pending_rec(src, dst)
+    jr = os.path.join(w, "journal.jsonl")
+    with open(jr, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    ev = ap._pending_evidence(rec)
+    dropped = ap.compact_covered_pendings(jr)
+    kept = [json.loads(l) for l in open(jr, encoding="utf-8") if l.strip()]
+    check("undo493: legacy pending with stray fixed-suffix temp is evidence and survives compaction",
+          isinstance(ev, str) and "legacy" in ev and os.path.isfile(stray)
+          and dropped == 0 and len(kept) == 1 and kept[0].get("action") == "pending",
+          "ev=%r dropped=%r kept=%r" % (ev, dropped, kept))
+
 def takeout_index_tests(work):
     """#509: the Takeout matcher index is built once per folder by
     build_units/claim_takeout_jsons and stem_groups, with identical claims."""

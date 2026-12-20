@@ -625,8 +625,17 @@ def _pending_evidence(r):
     if not os.path.exists(r["src"]):
         return "source is gone: %s" % r["src"]
     tmp = r.get("tmp")
-    if isinstance(tmp, str) and is_own_tmp_path(r["dst"], tmp) and os.path.lexists(tmp):
-        return "temporary file left behind: %s" % tmp
+    if isinstance(tmp, str):
+        if is_own_tmp_path(r["dst"], tmp) and os.path.lexists(tmp):
+            return "temporary file left behind: %s" % tmp
+        return None
+    # Legacy pending (no recorded temp): a leftover at the old fixed suffix is
+    # evidence of an interrupted run, but it is not ours to delete (it may be
+    # the user's file, SEC-R02-07). Keep the pending and let the user resolve
+    # it before a re-run (review of #493).
+    legacy = r["dst"] + ".media-sensitive-tmp"
+    if os.path.lexists(legacy):
+        return "legacy temporary path present (kept, not ours to delete): %s" % legacy
     return None
 
 
