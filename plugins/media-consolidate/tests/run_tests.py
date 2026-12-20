@@ -172,6 +172,13 @@ def mkclip(path, seconds=2, vcodec="libx264", acodec="aac", size="64x64"):
         ffmpeg(*src, "-c:v", vcodec, "-pix_fmt", "yuv420p", "-c:a", acodec, "-shortest", path)
 
 
+def mk_noise_clip(path, q, seconds=1, size="160x120"):
+    """mpeg4 noise clip: q=2 shrinks on convert, q=31 grows >2x (rejected)."""
+    ffmpeg("-f", "lavfi", "-i",
+           "color=c=gray:s=%s:r=10:d=%d,noise=alls=100:allf=t+u" % (size, seconds),
+           "-c:v", "mpeg4", "-q:v", str(q), path)
+
+
 def repo_has_dedup():
     return os.path.isfile(os.path.join(
         os.path.dirname(ROOT), "media-dedup", "skills", "media-dedup", "scripts", "scan.py"))
@@ -3113,6 +3120,162 @@ def test_525_convert_batches(base):
     check(left == [], "525 all released backup originals are gone (%s)" % left)
 
 
+def _noise_source(base, tag, clips):
+    src = os.path.join(base, tag, "src")
+    os.makedirs(src)
+    for name, q in clips:
+        mk_noise_clip(os.path.join(src, name), q)
+    return src
+
+
+def test_undo_533_partial_convert(base):
+    """#533: convert with done+growth-rejected items is applied, and undo restores."""
+    tag = "533partial"
+    src = _noise_source(base, tag, [("VID_20200101_100000.avi", 2),
+                                    ("VID_20200102_100000.mp4", 31)])
+    original = tree_manifest(src)
+    dest = os.path.join(base, tag, "dest")
+    state = os.path.join(base, tag, "state")
+    skips = ["sensitive"] + ([] if repo_has_dedup() else ["dedup"])
+    args = ["init", "--state", state, "--source", src, "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place", "--min-age", "0"]
+    for s in skips:
+        args += ["--skip", s]
+    p = con(*args)
+    req(p.returncode == 0, "#533 partial init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    stage_flow(state, "repair")
+    if repo_has_dedup():
+        stage_flow(state, "dedup")
+    stage_flow(state, "organize", scan_opts=("--accept-date-only",))
+    p = con("scan", "--state", state, "convert")
+    req(p.returncode == 0, "#533 convert scan rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    p = con("dry-run", "--state", state, "convert")
+    tok = token_of(p)
+    req(bool(tok), "#533 convert dry-run printed token")
+    p = con("apply", "--state", state, "convert", "--confirm", tok)
+    jl = os.path.join(state, "plans", "05-convert", "journal.jsonl")
+    with open(jl, encoding="utf-8") as fh:
+        recs = [json.loads(x) for x in fh if x.strip()]
+    statuses = [r.get("status") for r in recs if r.get("op") == "convert"]
+    req("done" in statuses and "rejected" in statuses,
+        "#533 fixture: one convert done and one rejected growth (got %s)" % statuses)
+    check(p.returncode == 0,
+          "#533 growth-only convert partial apply exits 0 (rc=%d: %s)"
+          % (p.returncode, p.stderr[-300:]))
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    rec = st["stages"]["convert"]
+    check(rec["status"] == "applied", "#533 convert partial status=%s" % rec["status"])
+    check(rec.get("apply", {}).get("counts") == {"done": 1, "rejected": 1},
+          "#533 convert apply records counts (%s)" % rec.get("apply"))
+    p = con("next", "--state", state)
+    check("scan convert" not in p.stdout,
+          "#533 next must not suggest a new convert scan (%r)" % p.stdout.strip())
+    p = con("report", "--state", state)
+    rep = json.loads(p.stdout)
+    check(rep["stages"]["convert"].get("apply_counts") == {"done": 1, "rejected": 1},
+          "#533 report shows partial convert counts")
+    p = con("undo", "--state", state, "--to", "repair")
+    check(p.returncode == 0, "#533 undo dry-run rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    utok = token_of(p)
+    req(bool(utok), "#533 undo dry-run printed token")
+    p = con("undo", "--state", state, "--to", "repair", "--confirm", utok)
+    check(p.returncode == 0, "#533 undo rc=%d: %s" % (p.returncode, p.stderr[-500:]))
+    check(tree_manifest(src) == original,
+          "#533 undo restored every original hash at its original path")
+    check(dest_rel_names(dest) == [], "#533 undo left nothing in DEST")
+
+
+def test_undo_533_convert_killed(base):
+    """#533: convert killed/interrupted partway is still undoable (journal, not status)."""
+    for tag, env in (("kill", {"MEDIA_CONVERT_APPLY_KILL_AFTER": "1"}),
+                     ("intr", {"MEDIA_CONVERT_APPLY_FAIL_AFTER": "1"})):
+        src = _noise_source(base, "533" + tag,
+                            [("VID_20200101_100000.avi", 2),
+                             ("VID_20200102_100000.avi", 2)])
+        original = tree_manifest(src)
+        dest = os.path.join(base, "533" + tag, "dest")
+        state = os.path.join(base, "533" + tag, "state")
+        p = con("init", "--state", state, "--source", src, "--dest", dest,
+                "--tz", "America/Sao_Paulo", "--work-mode", "in-place",
+                "--min-age", "0", "--skip", "repair", "--skip", "dedup",
+                "--skip", "sensitive")
+        req(p.returncode == 0, "#533 %s init rc=%d" % (tag, p.returncode))
+        stage_flow(state, "organize", scan_opts=("--accept-date-only",))
+        p = con("scan", "--state", state, "convert")
+        req(p.returncode == 0, "#533 %s convert scan rc=%d" % (tag, p.returncode))
+        p = con("dry-run", "--state", state, "convert")
+        tok = token_of(p)
+        p = con("apply", "--state", state, "convert", "--confirm", tok or "x", env=env)
+        check(p.returncode != 0, "#533 %s convert apply stopped (rc=%d)" % (tag, p.returncode))
+        with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+            st = json.load(fh)
+        check(st["stages"]["convert"]["status"] == "failed",
+              "#533 %s convert status failed after stop" % tag)
+        p = con("next", "--state", state)
+        check("scan convert" not in p.stdout,
+              "#533 %s next must not suggest scan convert (%r)" % (tag, p.stdout.strip()))
+        p = con("undo", "--state", state, "--to", "organize")
+        utok = token_of(p)
+        check(p.returncode == 0 and bool(utok),
+              "#533 %s undo dry-run rc=%d: %s" % (tag, p.returncode, p.stderr[-300:]))
+        p = con("undo", "--state", state, "--to", "organize", "--confirm", utok or "x")
+        check(p.returncode == 0,
+              "#533 %s undo rc=%d: %s" % (tag, p.returncode, p.stderr[-500:]))
+        check(tree_manifest(src) == original,
+              "#533 %s undo restored every original hash" % tag)
+
+
+def test_repair_parallel_534(base):
+    """#534: repair scan --jobs N byte-identical, resume after kill, --jobs validated."""
+    tag = "534"
+    src = os.path.join(base, tag, "src")
+    os.makedirs(src)
+    for i in range(4):
+        mkjpg(os.path.join(src, "pic%d.jpg" % i), variant=30 + i)
+    dest = os.path.join(base, tag, "dest")
+    state = os.path.join(base, tag, "state")
+    p = con("init", "--state", state, "--source", src, "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place", "--min-age", "0",
+            "--skip", "dedup", "--skip", "sensitive", "--skip", "convert")
+    req(p.returncode == 0, "#534 init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    jl = os.path.join(state, "plans", "01-repair", "diagnose.jsonl")
+    p = con("scan", "--state", state, "repair", "--jobs", "1")
+    req(p.returncode == 0, "#534 repair scan --jobs 1 rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    with open(jl, "rb") as fh:
+        ref = fh.read()
+    n_ref = len([x for x in ref.splitlines() if x.strip()])
+    req(n_ref == 4, "#534 repair reference journal has 4 lines (%d)" % n_ref)
+    os.remove(jl)
+    p = con("scan", "--state", state, "repair", "--jobs", "4")
+    check(p.returncode == 0, "#534 repair scan --jobs 4 rc=%d: %s"
+          % (p.returncode, p.stderr[-300:]))
+    with open(jl, "rb") as fh:
+        check(fh.read() == ref, "#534 diagnose.jsonl byte-identical 1 vs 4 jobs")
+    check("ETA" in (p.stderr or ""), "#534 repair progress line shows ETA")
+    p = con("scan", "--state", state, "repair", "--jobs", "0")
+    check(p.returncode == 2, "#534 scan repair --jobs 0 refused (rc=%d)" % p.returncode)
+    p = con("scan", "--state", state, "repair", "--jobs", "banana")
+    check(p.returncode == 2, "#534 scan repair --jobs banana refused (rc=%d)" % p.returncode)
+    os.remove(jl)
+    p = con("scan", "--state", state, "repair", "--jobs", "4",
+            env={"CONSOLIDATE_TEST_CRASH_AFTER": "1"})
+    check(p.returncode != 0, "#534 repair kill --jobs 4 stopped (rc=%d)" % p.returncode)
+    if os.path.isfile(jl):
+        with open(jl, "rb") as fh:
+            crash_lines = [x for x in fh.read().splitlines() if x.strip()]
+    else:
+        crash_lines = []
+    check(0 < len(crash_lines) < n_ref,
+          "#534 repair kill left a partial journal (%d of %d)" % (len(crash_lines), n_ref))
+    p = con("scan", "--state", state, "repair", "--jobs", "4")
+    check(p.returncode == 0, "#534 repair resume --jobs 4 rc=%d: %s"
+          % (p.returncode, p.stderr[-300:]))
+    with open(jl, "rb") as fh:
+        check(fh.read() == ref, "#534 killed-and-resumed journal byte-identical (jobs 4)")
+
+
 def main():
     incr = subprocess.run([sys.executable, "-I",
                            os.path.join(ROOT, "tests", "test_incremental.py")],
@@ -3149,6 +3312,8 @@ def main():
                    test_stub_dedup_wiring, test_dedup_social_subflow,
                    test_undo_global_gates,
                    test_exit_code_contract,
+                   test_undo_533_partial_convert, test_undo_533_convert_killed,
+                   test_repair_parallel_534,
                    test_progress_streams_prefixed,
                    test_doctor_merge, test_denylist,
                    test_free_space, test_space_plan, test_photoslibrary_refused,

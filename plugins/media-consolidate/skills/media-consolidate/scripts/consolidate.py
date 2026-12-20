@@ -118,7 +118,7 @@ NEEDED_SCRIPTS = {
 # Stage options forwarded to siblings (allowlist; everything else is refused).
 ALLOWLIST = {
     "intake": {"--jobs"},
-    "repair": set(),
+    "repair": {"--jobs"},
     "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs",
               "--exclude-list", "--no-pixel", "--ocr", "--no-social",
               "--incremental", "--since", "--state-file"},
@@ -847,7 +847,8 @@ def _pump_sibling_stderr(pipe, stage, sink, echo=True):
         pipe.close()
 
 
-def run_sibling(state, stage, argv, log_note=""):
+def run_sibling(state, stage, argv, log_note="", track=None, untrack=None,
+                abort=None, crash_tick=True):
     """Run one sibling argv (list, never shell); journal it; return CompletedProcess.
 
     stdout is captured (exit codes, tokens and dry-run text are parsed from
@@ -856,18 +857,34 @@ def run_sibling(state, stage, argv, log_note=""):
     silent. `consolidate.log` keeps only the one-line summary per run.
     Under MEDIA_QUIET (--quiet) nothing is echoed live, but stderr is still
     collected: the failure path keeps reporting the tail.
+
+    Optional pool hooks (repair scan #534): `track` receives the Popen (so
+    the parent can kill in-flight diagnose.py children on Ctrl+C/error),
+    `abort` lets a worker kill its own child if the pool was aborted, and
+    `crash_tick=False` keeps the test crash seam single-threaded (the main
+    thread ticks it in walk order instead).
     """
-    maybe_crash()
+    if crash_tick:
+        maybe_crash()
     state_dir = state["_state_dir"]
     logf = os.path.join(state_dir, "log", "consolidate.log")
     os.makedirs(os.path.dirname(logf), exist_ok=True)
     echo = not os.environ.get("MEDIA_QUIET")
     start = time.time()
+    tracked = None
     try:
         # children print paths (fix_stdio keeps them locale-encodable): never
         # let an undecodable byte kill the parent on a native Windows code page.
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 universal_newlines=True, errors="replace", bufsize=1)
+        if track is not None:
+            track(proc)
+            tracked = proc
+        if abort is not None and abort.is_set():
+            try:
+                proc.kill()
+            except OSError:
+                pass
         out_sink, err_sink = [], []
         to = threading.Thread(target=_collect_pipe, args=(proc.stdout, out_sink))
         te = threading.Thread(target=_pump_sibling_stderr,
@@ -897,6 +914,9 @@ def run_sibling(state, stage, argv, log_note=""):
     except (OSError, subprocess.SubprocessError) as exc:
         rc = 1
         proc = subprocess.CompletedProcess(argv, 1, "", str(exc))
+    finally:
+        if untrack is not None and tracked is not None:
+            untrack(tracked)
     dur = time.time() - start
     with open(logf, "a", encoding="utf-8") as fh:
         fh.write("%s stage=%s exit=%d %.1fs %s%s\n" % (
@@ -932,15 +952,154 @@ def partial_accepted(state, stage):
     return False
 
 
+def _journal_records(path):
+    """Read journal dict lines; torn/malformed lines are skipped, never fatal."""
+    out = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except (ValueError, TypeError):
+                    continue
+                if isinstance(rec, dict):
+                    out.append(rec)
+    except OSError:
+        return []
+    return out
+
+
+def _convert_is_growth_rejection(rec):
+    """True when an item was rejected only by the >2x size growth guard."""
+    failures = [str(x) for x in (rec.get("failures") or [])]
+    return bool(failures) and all(
+        "--accept-growth" in x or ("output is " in x and "source" in x)
+        for x in failures)
+
+
+def _convert_run_finished(state, proc, info):
+    """True when a convert apply run finished (not killed mid-run)."""
+    if "summary:" in (proc.stdout or ""):
+        return True
+    items = info.get("items") if isinstance(info, dict) else None
+    if not isinstance(items, dict) or not items:
+        return False
+    if any(it.get("status") == "committing" for it in items.values()):
+        return False
+    terminal = ("done", "rejected", "refused", "failed", "kept")
+    if any(it.get("status") not in terminal for it in items.values()):
+        return False
+    try:
+        with open(sibling_plan_file(state, "convert"), encoding="utf-8") as fh:
+            plan = json.load(fh)
+        plan_items = plan.get("items")
+    except (OSError, ValueError):
+        plan_items = None
+    if isinstance(plan_items, list):
+        ids = [str(it.get("id")) for it in plan_items
+               if isinstance(it, dict) and it.get("id") is not None
+               and it.get("class") in ("remux", "reencode")]
+        if ids:
+            done_ids = {str(k) for k, it in items.items()
+                        if it.get("status") in terminal}
+            return all(rid in done_ids for rid in ids)
+    return True
+
+
+def stage_journal_info(state, stage):
+    """Journal-backed work summary for an undoable stage (#533).
+
+    Returns {"has_work": bool, "counts": {...}, "records": ...}. `has_work`
+    means there is applied work that was not undone, whatever the stage
+    status says (failed/interrupted partial apply included). Never mutates
+    state; missing/malformed journal = no work.
+    """
+    if stage not in UNDO_ORDER or "_state_dir" not in state:
+        return {"has_work": False, "counts": {}, "work": 0, "items": {}}
+    if stage == "convert":
+        last = {}
+        for r in _journal_records(undo_journal_path(state, "convert")):
+            rid = r.get("id")
+            if rid is None:
+                continue
+            if r.get("op") == "undo":
+                if r.get("status") == "undone":
+                    last[rid] = {"status": "undone", "rec": r}
+            elif r.get("op") == "convert":
+                st = r.get("status")
+                if st is not None:
+                    last[rid] = {"status": st, "rec": r}
+        counts = {}
+        for item in last.values():
+            st = item["status"]
+            if st == "undone":
+                continue
+            counts[st] = counts.get(st, 0) + 1
+        work = sum(1 for item in last.values()
+                   if item["status"] in ("done", "committing"))
+        return {"has_work": work > 0, "counts": counts, "work": work,
+                "items": last}
+    if stage == "dedup":
+        live, merges = {}, {}
+        for r in _journal_records(undo_journal_path(state, "dedup")):
+            action = r.get("action")
+            if action == "apply" and r.get("dst"):
+                live[r["dst"]] = r
+            elif action == "undo" and r.get("dst"):
+                live.pop(r["dst"], None)
+            if action == "xmp-merge" and r.get("keeper"):
+                merges[r["keeper"]] = r
+            elif action == "undo" and r.get("merge"):
+                merges.pop(r["merge"], None)
+        n = len(live) + len(merges)
+        return {"has_work": n > 0, "counts": {"applied": n} if n else {},
+                "work": n, "items": {}}
+    if stage in ("organize", "sensitive"):
+        armed, pending = {}, set()
+        for r in _journal_records(undo_journal_path(state, stage)):
+            action = r.get("action")
+            dst = r.get("dst")
+            if action == "apply" and dst:
+                armed[dst] = r
+                pending.discard(dst)
+            elif action in ("undo", "purge") and dst:
+                armed.pop(dst, None)
+                pending.discard(dst)
+            elif action == "pending" and dst and r.get("dir") == "apply":
+                pending.add(dst)
+        n = len(armed)
+        counts = {}
+        if n:
+            counts["applied"] = n
+        if pending:
+            counts["pending"] = len(pending)
+        return {"has_work": bool(armed or pending), "counts": counts,
+                "work": n + len(pending), "items": {}}
+    return {"has_work": False, "counts": {}, "work": 0, "items": {}}
+
+
+def format_counts(counts):
+    if not isinstance(counts, dict) or not counts:
+        return ""
+    return ", ".join("%s=%s" % (k, counts[k]) for k in sorted(counts))
+
+
 def stage_undoable(state, stage):
-    """True when the stage (or its recorded skip) still owns applied work."""
+    """True when the stage still owns applied work (status OR journal).
+
+    #533: decided from the journal too, not only from the recorded status:
+    a failed/interrupted apply that already changed files is always an undo
+    target, and a re-scan cannot hide its journal from undo.
+    """
     rec = state["stages"].get(stage, {})
     st = stage_status(state, stage)
     if st in ("applied", "applied-with-refusals"):
         return True
     if st == "skipped" and (rec.get("skip") or {}).get("was_applied"):
         return True
-    return False
+    return stage_journal_info(state, stage)["has_work"]
 
 
 def undo_failed(state, stage):
@@ -1608,6 +1767,71 @@ def _intake_jobs(opts):
         else:
             i += 1
     return jobs
+
+
+REPAIR_JOBS_CAP = 8  # CPU count cap for the per-file diagnose pool (#534)
+
+
+def _default_repair_jobs():
+    try:
+        n = os.cpu_count() or 1
+    except NotImplementedError:
+        n = 1
+    return max(1, min(n, REPAIR_JOBS_CAP))
+
+
+def _repair_jobs(opts):
+    """--jobs N for repair scan (default: CPU count capped; 1 = serial)."""
+    jobs = _default_repair_jobs()
+    i = 0
+    while i < len(opts):
+        o = opts[i]
+        if o == "--jobs":
+            if i + 1 >= len(opts):
+                eprint("--jobs needs a value (N >= 1)")
+                sys.exit(EXIT_USAGE)
+            jobs = _checked_jobs(opts[i + 1])
+            i += 2
+        elif o.startswith("--jobs="):
+            jobs = _checked_jobs(o.split("=", 1)[1])
+            i += 1
+        else:
+            i += 1
+    return jobs
+
+
+def _fmt_eta(seconds):
+    try:
+        s = max(0, int(round(float(seconds))))
+    except (TypeError, ValueError):
+        return "?"
+    if s >= 3600:
+        return "%dh%02dm" % (s // 3600, (s % 3600) // 60)
+    if s >= 60:
+        return "%dm%02ds" % (s // 60, s % 60)
+    return "%ds" % s
+
+
+def _repair_progress(done, total, t0, pstate):
+    """Stderr progress with an ETA estimate (throttled; MEDIA_QUIET silences)."""
+    if os.environ.get("MEDIA_QUIET"):
+        return
+    now = time.monotonic()
+    if total and done < total and pstate.get("t") is not None \
+            and now - pstate["t"] < 5.0:
+        return
+    pstate["t"] = now
+    if total <= 0:
+        eta = "0s"
+    elif done <= 0:
+        eta = "?"
+    else:
+        elapsed = max(now - t0, 1e-6)
+        eta_s = max(0.0, (total - done) * elapsed / done)
+        eta = _fmt_eta(eta_s)
+    sys.stderr.write("media-consolidate: repair: %d/%d ETA %s\n"
+                     % (done, total, eta))
+    sys.stderr.flush()
 
 
 def _start_manifest_heartbeat(counter, total, stop):
@@ -2745,7 +2969,7 @@ def _repair_reusable_entry(old, st, tools, path, sha=_NO_SHA):
             and _repair_reusable(old.record))
 
 
-def do_scan_repair(state):
+def do_scan_repair(state, jobs=None):
     """Diagnose every media file, journaling each verdict incrementally.
 
     plans/01-repair/diagnose.jsonl is opened in append mode and never
@@ -2756,6 +2980,12 @@ def do_scan_repair(state):
     rest; at the end the journal is rewritten atomically in walk order, so
     an interrupted-and-resumed scan is byte-identical to a full run.
     Ctrl+C flushes the journal and re-raises (main reports exit 130).
+
+    #534: the per-file diagnose subprocesses run in a thread pool of `jobs`
+    workers (default from CLI: CPU count capped). Workers only diagnose and
+    return records; the main thread is the single journal writer and commits
+    results in walk order (flush + fsync per record), so diagnose.jsonl is
+    byte-identical for 1 vs N jobs and resume stays deterministic.
     """
     cfg = state["config"]
     pdir = plan_dir(state, "repair")
@@ -2769,54 +2999,173 @@ def do_scan_repair(state):
     tools = _repair_tools(diag)
     files = media_files(roots)
     n_files = len(files)
-    pstate = {}  # caller-owned throttle memory for ml.progress
+    pstate = {}  # caller-owned throttle memory
+    t0 = time.monotonic()
     counts, rows = {}, []
     n = 0
+    if jobs is None:
+        jobs = _default_repair_jobs()
     try:
-        with open(out_path, "a", encoding="utf-8") as out:
-            for n, path in enumerate(files, 1):
-                if ml is not None:
-                    ml.progress("media-consolidate: repair", n, n_files, state=pstate)
-                try:
-                    st = os.stat(path)
-                except OSError:
-                    continue
-                # P6: hash the content at stat time, BEFORE diagnose runs; a
-                # same-size rewrite during the diagnosis must not pair the
-                # old verdict with the new content's hash.
-                sha = _repair_content_sha(path, st)
-                old = prev.get(path)
-                if old is not None and _repair_reusable_entry(old, st, tools, path, sha):
-                    continue  # journaled already: the line stays in the file
-                maybe_crash()
-                # P-U2: the whole video is decoded (thorough by default; correctness first)
-                proc = run_sibling(state, "repair", [py, "-I", diag, path, "--json", "--full"])
-                verdict, findings = "UNKNOWN", (proc.stdout or "")[-500:]
-                if proc.returncode == 0:
+        jobs = int(jobs)
+    except (TypeError, ValueError):
+        jobs = 1
+    if jobs < 1:
+        eprint("--jobs must be >= 1 (1 = serial)")
+        sys.exit(EXIT_USAGE)
+
+    def record_for(path, st, sha, proc):
+        verdict, findings = "UNKNOWN", (proc.stdout or "")[-500:]
+        if proc.returncode == 0:
+            try:
+                obj = json.loads(proc.stdout or "{}")
+                verdict = obj.get("verdict", "UNKNOWN")
+                findings = obj.get("explanation", obj.get("findings", findings))
+            except ValueError:
+                pass
+        else:
+            verdict = "ERROR"
+        return {"path": path, "size": st.st_size,
+                "mtime": st.st_mtime_ns,
+                "ctime": getattr(st, "st_ctime_ns", 0),
+                "sha256": sha,
+                "mode": REPAIR_MODE,
+                "tools": tools,
+                "verdict": verdict,
+                "findings": findings}
+
+    parallel = jobs > 1 and n_files > 1
+    if not parallel:
+        try:
+            with open(out_path, "a", encoding="utf-8") as out:
+                for n, path in enumerate(files, 1):
+                    _repair_progress(n, n_files, t0, pstate)
                     try:
-                        obj = json.loads(proc.stdout or "{}")
-                        verdict = obj.get("verdict", "UNKNOWN")
-                        findings = obj.get("explanation", obj.get("findings", findings))
-                    except ValueError:
+                        st = os.stat(path)
+                    except OSError:
+                        continue
+                    # P6: hash the content at stat time, BEFORE diagnose runs; a
+                    # same-size rewrite during the diagnosis must not pair the
+                    # old verdict with the new content's hash.
+                    sha = _repair_content_sha(path, st)
+                    old = prev.get(path)
+                    if old is not None and _repair_reusable_entry(old, st, tools, path, sha):
+                        continue  # journaled already: the line stays in the file
+                    maybe_crash()
+                    # P-U2: the whole video is decoded (thorough by default; correctness first)
+                    proc = run_sibling(state, "repair", [py, "-I", diag, path, "--json", "--full"])
+                    rec = record_for(path, st, sha, proc)
+                    out.write(json.dumps(rec, sort_keys=True) + "\n")
+                    out.flush()
+                    os.fsync(out.fileno())
+        except KeyboardInterrupt:
+            eprint("repair scan interrupted after %d/%d files: journal kept; re-run scan to resume"
+                   % (n, n_files))
+            raise
+        _repair_progress(n_files, n_files, t0, pstate)
+    else:
+        # Phase 1 (main): stat + hash + resume decision in walk order, BEFORE
+        # any diagnose subprocess runs (P6).
+        tasks = []
+        for path in files:
+            try:
+                st = os.stat(path)
+            except OSError:
+                tasks.append({"path": path, "st": None, "sha": None, "mode": "skip"})
+                continue
+            sha = _repair_content_sha(path, st)
+            old = prev.get(path)
+            if old is not None and _repair_reusable_entry(old, st, tools, path, sha):
+                tasks.append({"path": path, "st": st, "sha": sha, "mode": "reuse"})
+            else:
+                tasks.append({"path": path, "st": st, "sha": sha, "mode": "run"})
+        abort = threading.Event()
+        running = {}
+        rlock = threading.Lock()
+
+        def track(proc):
+            with rlock:
+                running[id(proc)] = proc
+
+        def untrack(proc):
+            with rlock:
+                running.pop(id(proc), None)
+
+        def kill_running():
+            with rlock:
+                procs = list(running.values())
+            for proc in procs:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+
+        def run_one(task):
+            if abort.is_set():
+                return None
+            proc = run_sibling(state, "repair",
+                               [py, "-I", diag, task["path"], "--json", "--full"],
+                               track=track, untrack=untrack, abort=abort,
+                               crash_tick=False)
+            return record_for(task["path"], task["st"], task["sha"], proc)
+
+        pool = None
+        completed = 0
+        fut_by_pos = {}
+        if any(t["mode"] == "run" for t in tasks):
+            pool = ThreadPoolExecutor(max_workers=jobs, thread_name_prefix="repair-scan")
+        try:
+            with open(out_path, "a", encoding="utf-8") as out:
+                next_submit = 0
+                next_commit = 0
+                window = max(1, jobs * 2)
+                while next_commit < len(tasks):
+                    while next_commit < len(tasks) and tasks[next_commit]["mode"] != "run":
+                        next_commit += 1
+                        completed += 1
+                        _repair_progress(completed, n_files, t0, pstate)
+                    while pool is not None and next_submit < len(tasks) \
+                            and len(fut_by_pos) < window:
+                        if tasks[next_submit]["mode"] == "run":
+                            fut_by_pos[next_submit] = pool.submit(run_one, tasks[next_submit])
+                        next_submit += 1
+                    if next_commit >= len(tasks):
+                        break
+                    fut = fut_by_pos.pop(next_commit)
+                    rec = fut.result()
+                    if rec is not None:
+                        out.write(json.dumps(rec, sort_keys=True) + "\n")
+                        out.flush()
+                        os.fsync(out.fileno())
+                    next_commit += 1
+                    completed += 1
+                    _repair_progress(completed, n_files, t0, pstate)
+                    maybe_crash()
+        except KeyboardInterrupt:
+            abort.set()
+            if pool is not None:
+                try:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                except Exception:
+                    pass
+                pool = None
+            for fut in list(fut_by_pos.values()):
+                fut.cancel()
+            kill_running()
+            eprint("repair scan interrupted after %d/%d files: journal kept; re-run scan to resume"
+                   % (completed, n_files))
+            raise
+        finally:
+            if pool is not None:
+                if sys.exc_info()[1] is not None:
+                    abort.set()
+                    try:
+                        pool.shutdown(wait=False, cancel_futures=True)
+                    except Exception:
                         pass
+                    kill_running()
                 else:
-                    verdict = "ERROR"
-                out.write(json.dumps({"path": path, "size": st.st_size,
-                                      "mtime": st.st_mtime_ns,
-                                      "ctime": getattr(st, "st_ctime_ns", 0),
-                                      "sha256": sha,
-                                      "mode": REPAIR_MODE,
-                                      "tools": tools,
-                                      "verdict": verdict,
-                                      "findings": findings}, sort_keys=True) + "\n")
-                out.flush()
-                os.fsync(out.fileno())
-    except KeyboardInterrupt:
-        eprint("repair scan interrupted after %d/%d files: journal kept; re-run scan to resume"
-               % (n, n_files))
-        raise
-    if ml is not None:
-        ml.progress("media-consolidate: repair", n_files, n_files, state=pstate)
+                    pool.shutdown(wait=True)
+        _repair_progress(n_files, n_files, t0, pstate)
     final = _load_repair_journal(out_path)
     tmp = out_path + ".tmp"
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -3684,6 +4033,27 @@ def do_apply_sibling(state, stage):
                 state, stage, sibling_social_apply_argv(state))
             rec["social_apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                    "exit": social_proc.returncode}
+    # #533: media-convert's apply still exits 1 on rejected/refused items; a
+    # run that finished (summary line) with some items done is a partial
+    # apply, not a failed stage. Growth-only rejections are the expected
+    # normal case (applied); any other post-apply verdict is a refusal
+    # (applied-with-refusals, exit 3). Runs that died before finishing keep
+    # failed, and the journal still makes them undo targets.
+    convert_counts = None
+    convert_growth_only = False
+    if stage == "convert" and proc.returncode not in (0, 3):
+        info = stage_journal_info(state, stage)
+        counts = dict(info["counts"])
+        if counts and _convert_run_finished(state, proc, info):
+            bad_items = [it for it in info["items"].values()
+                         if it["status"] in ("rejected", "refused", "failed")]
+            growth_only = all(
+                it["status"] == "rejected"
+                and _convert_is_growth_rejection(it["rec"])
+                for it in bad_items)
+            convert_counts = counts
+            convert_growth_only = growth_only
+            proc.returncode = 0 if growth_only else 3
     rcs = [proc.returncode] + ([social_proc.returncode] if social_proc else [])
     if any(rc not in (0, 3) for rc in rcs):
         if social_proc is not None and social_proc.returncode not in (0, 3):
@@ -3693,14 +4063,30 @@ def do_apply_sibling(state, stage):
         else:
             eprint("%s apply failed:\n%s" % (stage, (proc.stderr or "")[-2000:]))
             bad = proc.returncode
-        rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": bad}
+        apply_rec = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": bad}
+        info = stage_journal_info(state, stage)
+        if info["has_work"] and info["counts"]:
+            apply_rec["counts"] = dict(info["counts"])
+            apply_rec["partial"] = True
+        rec["apply"] = apply_rec
         set_status(state, stage, "failed")
         save_state(state["_state_dir"], state)
         sys.exit(1)
     if any(rc == 3 for rc in rcs):
         rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 3}
+        if convert_counts is not None:
+            rec["apply"]["counts"] = convert_counts
+            rec["apply"]["partial"] = True
+        else:
+            info = stage_journal_info(state, stage)
+            if info["counts"]:
+                rec["apply"]["counts"] = dict(info["counts"])
         set_status(state, stage, "applied-with-refusals")
-        print("%s applied with refusals (exit 3) - review them before continuing" % stage)
+        extra = ""
+        if rec["apply"].get("counts"):
+            extra = " [%s]" % format_counts(rec["apply"]["counts"])
+        print("%s applied with refusals (exit 3)%s - review them before continuing"
+              % (stage, extra))
         save_state(state["_state_dir"], state)
         sys.exit(EXIT_PARTIAL)
     if stage == "convert" and rec.get("convert_batch"):
@@ -3722,8 +4108,14 @@ def do_apply_sibling(state, stage):
             return
     rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 0,
                     "output_fingerprint": input_fingerprint(next_roots(state, stage))}
+    if convert_counts is not None:
+        rec["apply"]["counts"] = convert_counts
+        rec["apply"]["partial"] = True
     set_status(state, stage, "applied")
-    print("%s applied" % stage)
+    if convert_counts is not None:
+        print("%s applied [%s]" % (stage, format_counts(convert_counts)))
+    else:
+        print("%s applied" % stage)
     if stage == "sensitive":
         warn = backup_warning(state)
         if warn:
@@ -4138,15 +4530,19 @@ def cmd_skip(args):
             sys.exit(EXIT_USAGE)
         idx = STAGES.index(stage)
         for later in STAGES[idx + 1:]:
-            if stage_status(state, later) in ("applied", "applied-with-refusals", "done"):
+            if stage_status(state, later) in ("applied", "applied-with-refusals", "done") \
+                    or (later in UNDO_ORDER and stage_journal_info(state, later)["has_work"]):
                 eprint("skip: stage %s is already applied; undo it (and every later "
                        "applied stage) first" % later)
                 sys.exit(EXIT_USAGE)
         prior = stage_status(state, stage)
+        has_work = stage in UNDO_ORDER and stage_journal_info(state, stage)["has_work"]
         rec = state["stages"].setdefault(stage, {})
         skip = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": args.reason}
         if prior in ("applied", "applied-with-refusals"):
             skip["was_applied"] = prior
+        elif has_work:
+            skip["was_applied"] = prior or "applied-with-refusals"
         elif prior == "skipped":
             old_skip = rec.get("skip") or {}
             if old_skip.get("was_applied"):
@@ -4201,7 +4597,7 @@ def cmd_rescan(args):
             return
         idx = STAGES.index(stage)
         for later in STAGES[idx:]:
-            if stage_status(state, later) in ("applied", "applied-with-refusals", "done"):
+            if stage_undoable(state, later) or stage_status(state, later) == "done":
                 if later != stage:
                     eprint("rescan: stage %s is already applied; undo it (and every "
                            "later applied stage) first" % later)
@@ -4210,6 +4606,12 @@ def cmd_rescan(args):
                     eprint("rescan: stage %s applied with refusals; accept %s to continue, "
                            "retry the same apply token, or undo --to %s first"
                            % (stage, stage, stage))
+                elif stage_journal_info(state, stage)["has_work"]:
+                    counts = stage_journal_info(state, stage)["counts"]
+                    eprint("rescan: stage %s has partial applied work in its journal%s; "
+                           "retry the same apply token or undo --to %s first"
+                           % (stage, (" (%s)" % format_counts(counts)) if counts else "",
+                              stage))
                 else:
                     eprint("rescan: stage %s is already applied; undo --to %s first"
                            % (stage, stage))
@@ -4218,7 +4620,8 @@ def cmd_rescan(args):
             check_stage_opts(stage, args.opts or [])
             do_scan_intake(state, _intake_jobs(args.opts or []))
         elif stage == "repair":
-            do_scan_repair(state)
+            check_stage_opts(stage, args.opts or [])
+            do_scan_repair(state, _repair_jobs(args.opts or []))
         else:
             do_scan_sibling(state, stage, args.opts or [])
         emit_space_forecast(state, exact=True, save=False)
@@ -4256,12 +4659,19 @@ def cmd_scan(args):
             _intake_inplace_noop(state)
             save_state(state_dir, state)
             return
-        if stage_status(state, stage) in ("applied", "applied-with-refusals", "done"):
+        if stage_status(state, stage) in ("applied", "applied-with-refusals", "done") \
+                or stage_journal_info(state, stage)["has_work"]:
             st = stage_status(state, stage)
             if st == "applied-with-refusals":
                 eprint("scan: stage %s applied with refusals; accept %s to continue, "
                        "retry the same apply token, or undo --to %s first"
                        % (stage, stage, stage))
+            elif stage_journal_info(state, stage)["has_work"] and st not in ("applied", "done"):
+                counts = stage_journal_info(state, stage)["counts"]
+                eprint("scan: stage %s has partial applied work in its journal%s; "
+                       "retry the same apply token or undo --to %s first"
+                       % (stage, (" (%s)" % format_counts(counts)) if counts else "",
+                          stage))
             else:
                 eprint("scan: stage %s is already applied; undo --to %s first" % (stage, stage))
             sys.exit(EXIT_USAGE)
@@ -4281,7 +4691,8 @@ def cmd_scan(args):
             check_stage_opts(stage, args.opts or [])
             do_scan_intake(state, _intake_jobs(args.opts or []))
         elif stage == "repair":
-            do_scan_repair(state)
+            check_stage_opts(stage, args.opts or [])
+            do_scan_repair(state, _repair_jobs(args.opts or []))
         else:
             do_scan_sibling(state, stage, args.opts or [])
         emit_space_forecast(state, exact=True, save=False)
@@ -4410,6 +4821,10 @@ def shareable_summary(state):
             info["counts"] = scan["counts"]
         if rec.get("apply", {}).get("counts"):
             info["applied_counts"] = {k: v for k, v in rec["apply"]["counts"].items()}
+        if stage in UNDO_ORDER:
+            ji = stage_journal_info(state, stage)
+            if ji["has_work"] and ji["counts"]:
+                info["journal_counts"] = dict(ji["counts"])
         out["stages"][stage] = info
     return out
 
@@ -4417,24 +4832,45 @@ def shareable_summary(state):
 def cmd_status(args):
     state_dir = os.path.abspath(args.state)
     state = load_state(state_dir)
+    state["_state_dir"] = state_dir
     if args.json:
         if args.shareable:
             print(json.dumps(shareable_summary(state), indent=2, sort_keys=True))
         else:
             state = dict(state)
+            stages = dict(state.get("stages") or {})
+            for stage in UNDO_ORDER:
+                ji = stage_journal_info(state, stage)
+                if ji["has_work"] and ji["counts"]:
+                    rec = dict(stages.get(stage) or {})
+                    rec["journal_counts"] = dict(ji["counts"])
+                    stages[stage] = rec
+            state["stages"] = stages
             state.pop("_state_dir", None)
             print(json.dumps(state, indent=2, sort_keys=True))
         return
     if args.shareable:
         for stage in STAGES:
             rec = state["stages"].get(stage, {})
-            print("%-10s %s" % (stage, rec.get("status", "todo")))
+            st = rec.get("status", "todo")
+            extra = ""
+            if stage in UNDO_ORDER:
+                ji = stage_journal_info(state, stage)
+                if ji["has_work"] and ji["counts"]:
+                    extra = " (%s)" % format_counts(ji["counts"])
+            print("%-10s %s%s" % (stage, st, extra))
         return
     print("state: %s  lock: %s" % (state_dir, lock_status(state_dir)))
     for stage in STAGES:
         rec = state["stages"].get(stage, {})
-        print("%-10s %-20s %s" % (stage, rec.get("status", "todo"),
-                                  rec.get("scan", {}).get("counts", "")))
+        st = rec.get("status", "todo")
+        extra = rec.get("scan", {}).get("counts", "")
+        if stage in UNDO_ORDER and st not in ("applied", "undone"):
+            ji = stage_journal_info(state, stage)
+            if ji["has_work"]:
+                extra = "partial: %s" % (format_counts((rec.get("apply") or {}).get("counts")
+                                                       or ji["counts"]) or "?")
+        print("%-10s %-20s %s" % (stage, st, extra))
     print("next: %s" % next_step(state))
 
 
@@ -4444,11 +4880,25 @@ def next_step(state):
         if st == "applied-with-refusals":
             if partial_accepted(state, stage):
                 continue
-            return ("review %s refusals then accept %s (or undo --to %s)"
-                    % (stage, stage, stage))
+            counts = (state["stages"].get(stage, {}).get("apply") or {}).get("counts")
+            if not counts and stage in UNDO_ORDER:
+                counts = stage_journal_info(state, stage)["counts"]
+            extra = (" (%s)" % format_counts(counts)) if counts else ""
+            return ("review %s refusals%s then accept %s (or undo --to %s)"
+                    % (stage, extra, stage, stage))
         if st in ("applied", "skipped", "done"):
             continue
-        if st == "todo" or st == "failed" or st == "stale":
+        if st == "failed" or (stage in UNDO_ORDER
+                              and stage_journal_info(state, stage)["has_work"]):
+            info = stage_journal_info(state, stage) if stage in UNDO_ORDER \
+                else {"has_work": False, "counts": {}}
+            if info["has_work"]:
+                counts = (state["stages"].get(stage, {}).get("apply") or {}).get("counts") \
+                    or info["counts"]
+                extra = (" (%s)" % format_counts(counts)) if counts else ""
+                return ("review %s partial work%s then retry the same apply token "
+                        "or undo --to %s" % (stage, extra, stage))
+        if st in ("todo", "failed", "stale"):
             return "scan %s" % stage
         if st == "scanned":
             if stage == "convert":
@@ -4464,6 +4914,7 @@ def next_step(state):
 def cmd_next(args):
     state_dir = os.path.abspath(args.state)
     state = load_state(state_dir)
+    state["_state_dir"] = state_dir
     print(next_step(state))
 
 
@@ -4635,6 +5086,13 @@ def shareable_report(state):
                 info["social"] = sinfo
         if isinstance(rec.get("apply", {}).get("counts"), dict):
             info["apply_counts"] = dict(rec["apply"]["counts"])
+        if rec.get("apply", {}).get("partial") or rec.get("status") == "failed":
+            info["partial"] = True
+        if stage in UNDO_ORDER:
+            ji = stage_journal_info(state, stage)
+            if ji["has_work"] and ji["counts"]:
+                info["journal_counts"] = dict(ji["counts"])
+                info["partial"] = True
         if rec.get("skip"):
             info["skipped"] = True
         if stage == "sensitive":
@@ -4660,6 +5118,15 @@ def stage_counts_for_report(state, stage):
         out["social"] = rec["scan"]["social"]
     if isinstance(rec.get("apply", {}).get("counts"), dict):
         out["apply_counts"] = rec["apply"]["counts"]
+    if rec.get("apply", {}).get("partial") or rec.get("status") == "failed":
+        out["partial"] = True
+    if stage in UNDO_ORDER:
+        ji = stage_journal_info(state, stage)
+        if ji["has_work"] and ji["counts"]:
+            if "apply_counts" not in out:
+                out["apply_counts"] = dict(ji["counts"])
+            out["journal_counts"] = dict(ji["counts"])
+            out["partial"] = True
     if rec.get("skip"):
         out["skip_reason"] = rec["skip"].get("reason")
     return out
@@ -4888,6 +5355,9 @@ def undo_argv(state, stage, dry):
     if stage == "convert":
         undo = sibling_script(state, skill, "undo.py")
         argv = [py, "-I", undo, pdir]
+        recovery = _ensure_convert_recovery(state)
+        if recovery:
+            argv += ["--recover-map", recovery]
     else:
         undo = sibling_script(state, skill, "undo.py")
         journal = os.path.join(pdir, "journal.jsonl")
@@ -4941,6 +5411,28 @@ def undo_targets(state, to_stage):
     return [s for s in wanted if stage_undoable(state, s)]
 
 
+def undo_uncovered_applied(state, to_stage, targets):
+    """An applied/partial stage in the undo scope that targets does not cover.
+
+    #533 guard: refuse the whole undo before any change when later work would
+    be left behind (strict reverse coverage of every journal with applied
+    work). Returns the stage name or None.
+    """
+    idx = STAGES.index(to_stage)
+    covered = set(targets)
+    for stage in STAGES[idx:]:
+        if stage not in UNDO_ORDER:
+            continue
+        rec = state["stages"].get(stage, {})
+        applied = (stage_status(state, stage) in ("applied", "applied-with-refusals")
+                   or (stage_status(state, stage) == "skipped"
+                       and (rec.get("skip") or {}).get("was_applied")))
+        if (applied or stage_journal_info(state, stage)["has_work"]) \
+                and stage not in covered:
+            return stage
+    return None
+
+
 def undo_blocking_stage(state, to_stage):
     """Failed-undo stage in the scope of `undo --to to_stage`, or None.
 
@@ -4970,6 +5462,67 @@ def undo_journal_path(state, stage):
     return os.path.join(plan_dir(state, stage), "journal.jsonl")
 
 
+def _convert_recovery_entries(state):
+    """{id: {final_src, moved_output, target}} for an already-undone organize.
+
+    #533 fix 5: recovery for a broken state where organize undo moved the
+    converted output back to WORK while convert was skipped. Only used when
+    the organize stage is recorded undone (normal undo restores in the clean
+    order); paths come from the organize apply records, hashes from convert.
+    """
+    if stage_status(state, "organize") != "undone":
+        return {}
+    org_ops = {}
+    for r in _journal_records(undo_journal_path(state, "organize")):
+        if r.get("action") == "apply" and r.get("dst") and r.get("src"):
+            org_ops[os.path.normcase(os.path.abspath(r["dst"]))] = r["src"]
+    if not org_ops:
+        return {}
+    info = stage_journal_info(state, "convert")
+    out = {}
+    for rid, item in info["items"].items():
+        if item["status"] != "done":
+            continue
+        rec = item["rec"]
+        src, target = rec.get("src"), rec.get("target")
+        final = None
+        for p in (src, target):
+            if p:
+                final = org_ops.get(os.path.normcase(os.path.abspath(p)))
+                if final:
+                    break
+        if not final:
+            continue
+        tsha = rec.get("target_sha256")
+        moved = None
+        for p in (target, final):
+            try:
+                if p and os.path.isfile(p) and tsha and sha256_file(p) == tsha:
+                    moved = p
+                    break
+            except OSError:
+                pass
+        out[str(rid)] = {"final_src": final,
+                         "moved_output": moved or target,
+                         "target": target}
+    return out
+
+
+def _ensure_convert_recovery(state):
+    """Write/remove the deterministic convert recovery map; return its path."""
+    path = os.path.join(plan_dir(state, "convert"), "undo-recovery.json")
+    entries = _convert_recovery_entries(state)
+    if not entries:
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+        return None
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    atomic_write_json(path, {"version": 1, "items": entries})
+    return path
+
+
 def undo_journal_shas(state, stages):
     """{stage: sha256(journal)}; None when the journal is missing/unreadable.
 
@@ -4977,7 +5530,9 @@ def undo_journal_shas(state, stages):
     sub-step journal (or an empty marker when the sub-step never applied,
     mirroring the convert-empty rule). A social journal that vanishes after
     a real social apply binds as missing (None) and refuses like any other
-    hand-deleted journal.
+    hand-deleted journal. For convert the hash also binds the deterministic
+    recovery map (#533 fix 5) when one applies, so a changed organize journal
+    between dry-run and confirm invalidates the token (exit 6).
     """
     out = {}
     for stage in stages:
@@ -4986,6 +5541,14 @@ def undo_journal_shas(state, stages):
                 blob = fh.read()
         except OSError:
             blob = None
+        if stage == "convert" and blob is not None:
+            rec_path = _ensure_convert_recovery(state)
+            if rec_path:
+                try:
+                    with open(rec_path, "rb") as fh:
+                        blob += b"\0RECOVERY-MAP\0" + fh.read()
+                except OSError:
+                    blob += b"\0RECOVERY-MAP-MISSING\0"
         if stage != "dedup" or blob is None:
             out[stage] = sha256_bytes(blob) if blob is not None else None
             continue
@@ -5063,6 +5626,11 @@ def cmd_undo(args):
                    % (blocked, blocked, args.to))
             sys.exit(EXIT_PARTIAL)
         targets = undo_targets(state, args.to)
+        uncovered = undo_uncovered_applied(state, args.to, targets)
+        if uncovered is not None:
+            eprint("undo: stage %s has applied work outside this undo scope; "
+                   "refusing before any change" % uncovered)
+            sys.exit(EXIT_SIBLING_FAIL)
         if dry:
             if not targets:
                 print("nothing to undo (no applied stage at or after %s)" % args.to)
