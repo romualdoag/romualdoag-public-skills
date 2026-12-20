@@ -10,7 +10,7 @@ report e undo global), com testes sintéticos.
 
 > English: one entry point that consolidates photo/video dumps into a single
 > deduplicated, correctly dated library. Repair -> dedup -> organize ->
-> sensitive -> convert, with a user checkpoint before every stage.
+> convert -> sensitive, with a user checkpoint before every stage.
 > Plan -> dry-run token -> apply; full reverse undo; never deletes.
 
 ## Exemplo
@@ -22,8 +22,8 @@ takeout-parte1.zip + takeout-parte2.zip + exportacao-fotos/   (fontes intactas)
   repair (diagnóstico: 1 vídeo truncado listado, nada alterado)
   dedup (2 grupos exact -> quarentena _duplicados/, desfazer disponível)
   organize (AREA -> DESTINO/2023/2023-05-01_103000.jpg + _revisar/)
-  sensitive (renomeia .nsfw com sua aprovação; Live/HEIC nunca analisados)
   convert (AVI antigo -> MP4 H.264; original em media-convert-backup/)
+  sensitive (renomeia .nsfw com sua aprovação; Live/HEIC nunca analisados)
         |
   DESTINO/2023/2023-05-01_103000.jpg ...  (pronto; nada foi apagado)
 ```
@@ -35,9 +35,12 @@ init -> doctor -> scan -> resumo -> dry-run (TOKEN) -> "pode aplicar?" ->
 apply --confirm TOKEN -> ... -> report
 ```
 
-- **Padrão: trabalha direto nas pastas que você der** (elas já são uma cópia;
-  confirme isso uma vez). Com `--work-mode copy`, tudo é copiado antes com
-  verificação SHA-256 e as fontes nunca mais são tocadas.
+- **Padrão: trabalha direto nas pastas que você der (mover)** (elas já são uma
+  cópia; confirme isso uma vez; `--work-mode move` é alias de `in-place`, e as
+  pastas informadas são alteradas diretamente). Com `--work-mode copy` (copiar),
+  tudo é copiado antes com verificação SHA-256 e as fontes nunca mais são tocadas;
+  zips são extraídos um arquivo por vez e você pode apagar cada arquivo após a
+  conferência (a skill nunca apaga fontes). O intake só existe no modo copiar.
 - **Cada etapa precisa de um sim explícito seu.** O `dry-run` imprime um
   TOKEN; sem ele (ou com um TOKEN velho, de outro plano ou de outra etapa)
   nada é aplicado. No dedup, o `dry-run` também imprime a lista de vídeos
@@ -50,10 +53,16 @@ apply --confirm TOKEN -> ... -> report
 - **Conteúdo sensível**: a etapa pergunta antes de baixar os modelos (um tem
   licença AGPL), nunca analisa Live Photos nem HEIC, e nunca apaga nada
   (purga é proibida aqui; só na skill media-sensitive, com dupla confirmação).
-- **Desfazer é na ordem inversa** (convert -> sensitive -> organize -> dedup)
-  e para na primeira etapa que recusar uma unidade.
-- **Espaço livre** é conferido antes de cada aplicação (com 1 GiB de margem);
-  sem espaço, recusa antes de mudar qualquer coisa.
+- **Desfazer é na ordem inversa** (sensitive -> convert -> organize -> dedup)
+  e para na primeira etapa que recusar uma unidade; não se desfaz convert com
+  sensitive aplicado (desfaça sensitive primeiro).
+- **Espaço livre**: o `init` e cada `scan` mostram, por volume, o livre agora,
+  o pico extra e o que fica usado no fim (estimativa no init, exato após o scan);
+  sem espaço, recusa antes de mudar qualquer coisa (1 GiB de margem). Convert pode
+  rodar em lotes por orçamento (`dry-run/apply convert --max-new-bytes SIZE`) e o
+  backup do convert é liberado só por ação explícita `release` com token próprio.
+  O `report` mostra o espaço usado por `_duplicados/`, backup e área de trabalho e
+  como liberar cada um.
 
 ## Dependências (skills irmãs)
 

@@ -5,21 +5,32 @@ different stage decision only after showing the sibling report and getting an
 explicit yes.
 
 - **P-U1 work mode**: no working-area copy by default. Stages work directly on the
-  given folders (the user says they are already a copy); every stage still runs
-  plan -> dry-run -> confirm -> apply with undo. `--work-mode copy` first makes
+  given folders (the user says they are already a copy); `--work-mode move` is an
+  alias of `in-place` and the given folders are the ones changed. Every stage still
+  runs plan -> dry-run -> confirm -> apply with undo. `--work-mode copy` first makes
   SHA-256-verified copies into `WORK/` and the sources are then never touched again.
-  Zip/tgz sources require `--work-mode copy`.
+  Zip/tgz sources require `--work-mode copy`; in copy mode archives are extracted
+  one at a time (the skill never deletes them; it says which can be deleted).
+  Intake exists only in copy mode (#527: in-place intake commands are no-ops).
 - **P-U2 repair**: diagnose decodes the WHOLE video (`--json --full`), correctness first.
 - **P-U3 sensitive**: the sensitive stage is in the default flow; model download and
   the venv install each ask their own consent (AGPL-3.0 disclosed for NudeNet);
   skippable per run.
 - **P-U4 convert**: skips `_revisar/` until the user resolves those dates
   (opt in later with `--include-revisar`).
+- **Order (#519, owner 2026-12-20)**: convert runs BEFORE sensitive
+  (intake -> repair -> dedup -> organize -> convert -> sensitive); sensitive is
+  last (heaviest, optional), its journal covers the final files, and convert
+  backup may hold unmarked originals of flagged videos (report warns, counts only).
+- **Storage move (#525)**: total space forecast at init (estimate) and after each
+  scan (exact), per volume: free now, peak extra, bytes that stay used at the end.
+  Insufficient disk is refused before any change. Convert budgeted batches and the
+  convert-backup release are explicit actions with their own token, never automatic.
 
 Pipeline order (each stage needs the previous one done):
 
 ```
-0 intake -> 1 repair (diagnose) -> 2 dedup (+social-stamp) -> 3 organize -> 4 sensitive -> 5 convert
+0 intake -> 1 repair (diagnose) -> 2 dedup (+social-stamp) -> 3 organize -> 4 convert -> 5 sensitive
 ```
 
 `media-consolidate` is a thin state machine: no media logic of its own, never

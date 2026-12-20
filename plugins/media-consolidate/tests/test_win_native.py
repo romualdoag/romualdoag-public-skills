@@ -102,7 +102,8 @@ class WinNative(unittest.TestCase):
                   encoding="utf-8") as fh:
             fh.write("#!/bin/sh\necho '{}'\n")
         with open(os.path.join(state_dir, "consolidate.json"), "w", encoding="utf-8") as fh:
-            json.dump({"config": {"stages_selected": ["repair"],
+            json.dump({"stage_order": con.STAGE_ORDER,
+                       "config": {"stages_selected": ["repair"],
                                   "skills_dirs": [state_dir]},
                        "stages": {}}, fh)
         return state_dir
@@ -494,7 +495,7 @@ class WinNative(unittest.TestCase):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=300, env=env)
         self.assertEqual(r.returncode, 0, r.stderr.decode()[-500:])
-        for stage in ("intake", "dedup", "organize", "sensitive", "convert"):
+        for stage in ("intake", "dedup", "organize", "convert", "sensitive"):
             extra = []
             if stage == "convert":
                 # the stub organize apply creates no DEST content; plant one
@@ -594,6 +595,7 @@ class UndoGlobal(unittest.TestCase):
         os.makedirs(state_dir)
         state = {
             "schema": 1, "tool": "media-consolidate", "version": "0.1.0",
+            "stage_order": con.STAGE_ORDER,
             "created": "never", "updated": "never",
             "config": {"sources": [], "work": os.path.join(base, "work"),
                        "work_mode": "copy", "dest": os.path.join(base, "dest"),
@@ -604,7 +606,7 @@ class UndoGlobal(unittest.TestCase):
             "stages": {s: {"status": "applied"} for s in stages},
         }
         for stage, sub in (("dedup", "02-dedup"), ("organize", "03-organize"),
-                           ("sensitive", "04-sensitive"), ("convert", "05-convert")):
+                           ("convert", "04-convert"), ("sensitive", "05-sensitive")):
             pdir = os.path.join(state_dir, "plans", sub)
             os.makedirs(pdir, exist_ok=True)
             if stage in stages:

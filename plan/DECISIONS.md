@@ -82,8 +82,8 @@ Format: decision - date - where implemented.
 - S06 agent-vision tie-break: opt-in, consent per run, remote provider named, minor concern -> stop.
 
 ## media-consolidate (user 2026-12-10)
-- Name `media-consolidate`; runs repair -> dedup -> organize -> sensitive -> convert with a user checkpoint
-  between stages; no media logic of its own; resumable; full reverse undo (P01-P03).
+- Name `media-consolidate`; runs repair -> dedup -> organize -> convert -> sensitive with a user checkpoint
+  between stages (owner order 2026-12-20, #519: sensitive last); no media logic of its own; resumable; full reverse undo (P01-P03).
 - P-U1 (2026-12-10): NO working-area copy by default - stages work directly on the given folders (user says they
   are already a copy); every stage still plan -> dry-run -> confirm -> apply with undo. Copy mode stays an option.
 - P-U2: repair diagnose decodes the WHOLE video. P-U3: sensitive stage is in the default flow, asks before installing

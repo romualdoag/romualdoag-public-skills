@@ -2,7 +2,7 @@
 
 Goal: take a merged `TAKEOUT/` (Google Photos) + `APPLE_EXPORT/` (Apple Photos originals + XMP) and produce `LIB/` (`YYYY/YYYY-MM-DD_HHMMSS.ext`) deduplicated, date-correct, screened, and standardized. Nothing mutates sources; every mutation is plan -> review -> apply -> undo.
 
-Order (per `media-convert` SKILL + `media-organize` §1): `repair -> dedup -> organize -> sensitive -> convert`. Dedup BEFORE organize when consolidating (organize SKILL §1, O01).
+Order (per `media-convert` SKILL + `media-organize` §1, updated by owner decision #519): `repair -> dedup -> organize -> convert -> sensitive`. Dedup BEFORE organize when consolidating (organize SKILL §1, O01).
 
 ## 0. Sources (read-only, no tool writes inside)
 - Takeout: extract ALL zip parts into ONE folder first (a photo's `.json` is often in another part). Keep `.supplemental-metadata` jsons. Scan warns on missing jsons. `photoTakenTime.timestamp` UTC -> local via `--tz`.

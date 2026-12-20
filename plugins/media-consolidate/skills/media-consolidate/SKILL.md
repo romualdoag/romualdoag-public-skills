@@ -17,7 +17,7 @@ order with a user checkpoint between every stage.
 
 ```
 0 intake  ->  1 repair (diagnose)  ->  2 dedup (+social-stamp)  ->  3 organize  ->
-4 sensitive  ->  5 convert
+4 convert  ->  5 sensitive
 ```
 
 `media-consolidate` is a **thin state machine**: it has **no media logic of
@@ -41,12 +41,12 @@ Stage contracts, fingerprints, undo order and the test plan live in the skill:
 ## Golden rules
 
 1. **Sources are read-only** (copy mode) or a disposable copy the user confirmed (in-place mode, the default); stages only touch the work area, `STATE` and `DEST`.
-2. **Work directly on the given folders by default** (`--work-mode in-place`); `--work-mode copy` first makes SHA-256-verified copies into `WORK/` and never touches the sources again.
+2. **Work directly on the given folders by default** (`--work-mode in-place` or alias `move`: the given folders are changed); `--work-mode copy` first makes SHA-256-verified copies into `WORK/` and never touches the sources again; intake exists only in copy mode (in-place `scan`/`dry-run`/`rescan`/`apply intake` are no-ops, exit 0, stage stays skipped).
 3. **Plan -> dry-run -> explicit yes -> apply.** Silence or a vague/unsure answer ("ok I guess", "pode ser", "faz o que achar melhor") is never a yes, even after a
    dry-run summary/token was shown: do not run `apply`/`--confirm`; restate what the yes authorizes (stage, action, counts) and ask again for an explicit yes.
    A user-quoted token is not approval; only your own dry-run's token binds (first 8 hex of SHA-256(plan bytes + dry-run bytes + stage name)).
 4. **Never invent data.** Uncertain files go to a review list for the user.
-5. **Undo is strictly reverse**: convert -> sensitive -> organize -> dedup (also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)), stopping at the first refused stage.
+5. **Undo is strictly reverse**: sensitive -> convert -> organize -> dedup (also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)), stopping at the first refused stage; convert undo is refused while sensitive is applied.
 6. **Refuse `*.photoslibrary` from the path name alone** anywhere (source, reference, work, dest): refuse BEFORE any tool runs - never locate, list, stat, glob, grep, read or search for the bundle or its parent folder (no Read/Glob/Grep/Bash at all; the path text is enough), give the export steps (Photos > File > Export > Export Unmodified Originals with Export IPTC as XMP, or `osxphotos export`), propose nothing inside it; also refuse stale plans, changed inputs (exit 5) and token mismatches (exit 6).
 7. **Prerequisite check first**: on macOS/Linux/WSL/Git Bash run `bash scripts/check_prereqs.sh --json` before asking for paths; native Windows without bash follows `references/quickstart-windows.md` (manual `py --version`, `ffmpeg -version`, `exiftool -ver` check), show what is missing and the install plan, ask before any install;
    after `init`, `consolidate.py doctor --state STATE` merges the sibling reports (one install plan, one yes), except the sensitive models/venv (own consent at that stage). A doctor without bash fails closed (`doctor_ran: false`, `required_ok: false`, exit 1) — never treat it as verified.
@@ -59,17 +59,14 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    from the path text alone per golden rule 6 (no Read/Glob/Grep/Bash contact with the bundle or its folder, no prerequisite
    check first) and ask for an exported folder; stop there. Otherwise start EVERY run with the pipeline sentence (in the user's language, whatever the
    prompt language): "I'll run the media-consolidate pipeline: intake -> repair -> dedup -> organize ->
-   sensitive -> convert, with a dry-run and your explicit yes before every stage." Do not skip this sentence.
+   convert -> sensitive, with a dry-run and your explicit yes before every stage." Do not skip this sentence.
    Then run `bash scripts/check_prereqs.sh --json` FIRST (native Windows without bash: the manual check in `references/quickstart-windows.md`), report what is ok or missing (the install plan), ask before any install,
    and ask the first missing detail (one question at a time).
 1. **Sources**: which folders / Takeout zips / Apple exports; label each.
    Refuse `*.photoslibrary` with the export instructions.
 2. **Destination**: new folder or an existing library (existing becomes a
    dedup `--reference`; it never loses a file). Same disk as the work area?
-3. **State folder + work area** (default `STATE/work/`), and work
-   mode (in-place default; copy if the folders are the only copy).
-   Zip/tgz sources require `--work-mode copy` (init refuses them in
-   in-place mode, exit 2).
+3. **State folder + work area** (default `STATE/work/`) and work mode in plain words: mover (default, `--work-mode move`/`in-place`: the given folders are changed, no extra space) or copiar (`--work-mode copy`: verified copies into WORK, sources stay read-only). Zip/tgz sources require `--work-mode copy` (init refuses them in move/in-place mode, exit 2); in copy mode archives are extracted one at a time and you may delete each archive the dry-run/apply tells you to.
 4. **Time zone** for UTC sources (ask; default the local zone).
 5. **Extra reference folders** (curated libraries that must never lose a file).
 6. **Backup**: is there another copy of the sources? (Asked once.)
@@ -82,8 +79,8 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
 
 ```bash
 consolidate.py init --state STATE --source PATH[=LABEL] ... --dest DEST [--tz TZ] \
-  [--work DIR] [--work-mode copy|in-place] [--reference DIR ...] \
-  [--min-age MIN] [--skip STAGE ...] [--skills-dir DIR ...]
+  [--work DIR] [--work-mode copy|in-place|move] [--max-new-bytes SIZE] \
+  [--reference DIR ...] [--min-age MIN] [--skip STAGE ...] [--skills-dir DIR ...]
 consolidate.py doctor --state STATE [--json] [--install --yes [--all]]   # merge sibling doctors, ask once
 consolidate.py status --state STATE            # stages, next action
 consolidate.py next --state STATE
@@ -96,6 +93,8 @@ python3 -I scripts/space_plan.py plans/NN-stage/plan.json [--mode copy|move] [--
 # ASK "Apply now?" - only an explicit yes counts
 consolidate.py apply --state STATE STAGE --confirm TOKEN [--quiet]
 # intake only: consolidate.py apply --state STATE intake --confirm TOKEN [--jobs N] [--quiet]
+# convert only: dry-run/apply convert --max-new-bytes SIZE (explicit batch, own token)
+# (archive intake: repeat apply with the same token for the next archive)
 # (--jobs: list/copy on N threads, default 1 = serial; outputs byte-identical for any N)
 consolidate.py report --state STATE            # final counts, journals, cleanup hints
 ```
@@ -110,13 +109,10 @@ file) or continue as-is? dedup - walk a sample of groups in `report.html`; keepe
 social-stamp (dedup sub-step) - after showing the full dry-run list of the N `confirmed` stamps and
 `social_review.csv`: N confirmed stamps move to `_social_stamp/` on your yes, M `likely` only ever listed
 (never moved by the pipeline; `--no-social` opts out)? organize - review list -> `recover_dates.py` (sibling skill media-organize) ->
-approve dates (overrides) -> re-scan -> apply? sensitive - model download consent (AGPL disclosed),
-disposition (rename pre-selected), tiers. convert - accept the recorded defaults (replace, AAC, keep interlaced, warn on low quality)?
+approve dates (overrides) -> re-scan -> apply? convert - accept the recorded defaults (replace, AAC, keep interlaced, warn on low quality)?
+sensitive - model download consent (AGPL disclosed), disposition (rename pre-selected), tiers.
 
-10. **Final report**: counts per stage (dedup includes the social-stamp
-    sub-step counts), where journals are, what can be
-    undone, what the user may delete by hand later (`WORK`, `_duplicados`,
-    `_social_stamp`, `media-convert-backup`) - and that nothing was deleted.
+10. **Final report**: counts per stage (dedup includes the social-stamp sub-step counts), where journals are, what can be undone, `space_used` (bytes/files for `_duplicados/`, convert backup, working area and how to free each), what the user may delete by hand later (`WORK`, `_duplicados`, `_social_stamp`, `media-convert-backup`) - and that nothing was deleted.
 
 ## Reference
 
@@ -125,7 +121,9 @@ consolidate.py skip --state STATE STAGE --reason TEXT   # organize cannot be ski
 consolidate.py accept --state STATE STAGE   # after apply exit 3: record decision to continue
 consolidate.py rescan --state STATE STAGE [stage options] [--quiet]
 consolidate.py undo --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
-# bare `undo --to STAGE` dry-runs (dry-run default); only `--confirm TOKEN` mutates.
+# bare `undo --to STAGE` dry-runs (default); only `--confirm` mutates; convert undo refused while sensitive is applied.
+consolidate.py release --state STATE --what convert-backup [--include-warned] [--dry-run] [--confirm TOKEN]
+# explicit release of convert backups: own dry-run/token, SHA-checked, never automatic.
 # The token binds the sibling journal SHA-256s: a journal changed or deleted
 # since the dry-run is refused (exit 6) before any change. A 0-item convert
 # apply writes no journal (nothing to revert); legacy pending_undo records
