@@ -308,8 +308,11 @@ sensitive -> convert order) is refused with a clear message on load, never reord
   reserved for runs that did not finish. Journal-backed undo targets cover failed/interrupted
   partials too: `stage_journal_info` reads each sibling journal (convert done/committing, dedup
   apply/xmp-merge, organize/sensitive apply/pending), so `scan`/`rescan` over a stage with applied
-  journal work is refused until undo and `next`/`status`/`report` show the partial counts instead
-  of proposing a new scan.
+  journal work is refused until undo and `next`/`status`/`report` show the journal counts instead
+  of proposing a new scan. Reports (#551): journal work sets `undoable: true` with
+  `journal_counts`; `partial: true` only when the stage stopped early, was refused for some items
+  or failed (a fully applied dedup/organize is complete; convert with rejections stays partial,
+  and a clean convert promoted to exit 0 with only `done` counts is not partial).
 - Clean Ctrl+C: every long loop flushes its journal and exits 130 with a
   resume hint instead of a traceback (`CONSOLIDATE_TEST_CRASH_AFTER=N`
   simulates SIGKILL after N units, `CONSOLIDATE_TEST_INTERRUPT_AFTER=N`
@@ -689,6 +692,11 @@ Checks:
     `undo` refuses uncovered applied work before any change; moved-output recovery is hash-verified.
     Repair `--jobs N` gives byte-identical `diagnose.jsonl` for 1 vs N (kill + resume), ETA in
     progress, `--jobs 0`/non-int exit 2 (`tests/run_tests.py` + `test_harden2.py`).
+21. Report partial flag (#551): `report`, `report --shareable` and `status --shareable` mark
+    journal work as `undoable: true` + `journal_counts`; `partial: true` only for stopped-early,
+    refused or failed stages. Fully applied dedup/organize are not partial; convert with
+    rejections is; a convert apply promoted to exit 0 with only `done` counts no longer sets
+    `apply.partial` (`tests/run_tests.py` `test_report_partial_551`).
 
 ## 10. Cards
 

@@ -1127,6 +1127,30 @@ def stage_undoable(state, stage):
     return stage_journal_info(state, stage)["has_work"]
 
 
+def stage_is_partial(state, stage, rec=None):
+    """#551: True only when the stage stopped early, had refusals, or failed.
+
+    Journal work alone only makes the stage undoable (`undoable` in the
+    reports): a fully applied dedup/organize has journal counts for every
+    planned move and is still complete, not partial.
+    """
+    rec = state["stages"].get(stage, {}) if rec is None else rec
+    status = rec.get("status", "todo")
+    if status in ("failed", "applied-with-refusals"):
+        return True
+    apply = rec.get("apply") or {}
+    if apply.get("partial") or apply.get("exit") not in (0, None):
+        return True
+    if status == "skipped":
+        was = (rec.get("skip") or {}).get("was_applied")
+        if was and was not in ("applied", "done", "undone", "skipped"):
+            return True
+        return False
+    if stage in UNDO_ORDER and status not in ("applied", "done", "undone"):
+        return bool(stage_journal_info(state, stage)["has_work"])
+    return False
+
+
 def undo_failed(state, stage):
     rec = state["stages"].get(stage, {})
     undo = rec.get("undo")
@@ -4082,7 +4106,7 @@ def do_apply_sibling(state, stage):
     # (applied-with-refusals, exit 3). Runs that died before finishing keep
     # failed, and the journal still makes them undo targets.
     convert_counts = None
-    convert_growth_only = False
+    convert_partial = False
     if stage == "convert" and proc.returncode not in (0, 3):
         info = stage_journal_info(state, stage)
         counts = dict(info["counts"])
@@ -4094,7 +4118,7 @@ def do_apply_sibling(state, stage):
                 and _convert_is_growth_rejection(it["rec"])
                 for it in bad_items)
             convert_counts = counts
-            convert_growth_only = growth_only
+            convert_partial = bool(bad_items)
             proc.returncode = 0 if growth_only else 3
     rcs = [proc.returncode] + ([social_proc.returncode] if social_proc else [])
     if any(rc not in (0, 3) for rc in rcs):
@@ -4152,7 +4176,8 @@ def do_apply_sibling(state, stage):
                     "output_fingerprint": input_fingerprint(next_roots(state, stage))}
     if convert_counts is not None:
         rec["apply"]["counts"] = convert_counts
-        rec["apply"]["partial"] = True
+        if convert_partial:
+            rec["apply"]["partial"] = True
     set_status(state, stage, "applied")
     if convert_counts is not None:
         print("%s applied [%s]" % (stage, format_counts(convert_counts)))
@@ -4867,6 +4892,7 @@ def shareable_summary(state):
             ji = stage_journal_info(state, stage)
             if ji["has_work"] and ji["counts"]:
                 info["journal_counts"] = dict(ji["counts"])
+                info["undoable"] = True
         out["stages"][stage] = info
     return out
 
@@ -5129,13 +5155,13 @@ def shareable_report(state):
                 info["social"] = sinfo
         if isinstance(rec.get("apply", {}).get("counts"), dict):
             info["apply_counts"] = dict(rec["apply"]["counts"])
-        if rec.get("apply", {}).get("partial") or rec.get("status") == "failed":
+        if stage_is_partial(state, stage, rec):
             info["partial"] = True
         if stage in UNDO_ORDER:
             ji = stage_journal_info(state, stage)
             if ji["has_work"] and ji["counts"]:
                 info["journal_counts"] = dict(ji["counts"])
-                info["partial"] = True
+                info["undoable"] = True
         if rec.get("skip"):
             info["skipped"] = True
         if stage == "sensitive":
@@ -5161,7 +5187,7 @@ def stage_counts_for_report(state, stage):
         out["social"] = rec["scan"]["social"]
     if isinstance(rec.get("apply", {}).get("counts"), dict):
         out["apply_counts"] = rec["apply"]["counts"]
-    if rec.get("apply", {}).get("partial") or rec.get("status") == "failed":
+    if stage_is_partial(state, stage, rec):
         out["partial"] = True
     if stage in UNDO_ORDER:
         ji = stage_journal_info(state, stage)
@@ -5169,7 +5195,7 @@ def stage_counts_for_report(state, stage):
             if "apply_counts" not in out:
                 out["apply_counts"] = dict(ji["counts"])
             out["journal_counts"] = dict(ji["counts"])
-            out["partial"] = True
+            out["undoable"] = True
     if rec.get("skip"):
         out["skip_reason"] = rec["skip"].get("reason")
     return out
