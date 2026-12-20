@@ -127,6 +127,192 @@ def decode_timed(path, w, h, t, pix="rgb24"):
     return out, ts[0]
 
 
+# ------------------------------------------------------------------ batched video sampling (#480)
+# One ffmpeg decode pass per file selects all frames the verification points
+# need (`select` + `showinfo`).  Pipeline count is independent of the video
+# length / number of points, while the selected frames keep the exact
+# two-stage native RGB48 -> area-average pixel path of the per-point decoders.
+_SHOWINFO_FRAME = re.compile(r"\bn:\s*\d+\s+pts:\s*(-?\d+)\s+pts_time:")
+_SHOWINFO_TB = re.compile(r"time_base:\s*(\d+)/(\d+)")
+
+
+def _fmt_sec(x):
+    return format(max(0.0, x), ".6f")
+
+
+def _run_select_pipeline(path, w, h, expr, timeout=600):
+    """Selected raw rgb24 frames (+ [(pts_ticks, actual_seconds)]) or None.
+
+    Stage 1 decodes once with `select='expr',showinfo` at native size (RGB48);
+    stage 2 area-averages the selected frames to w x h exactly as the
+    per-point decoders do.  None on any decode/parse problem (caller falls
+    back to the point-by-point path)."""
+    one = [FFMPEG, "-nostdin", "-hide_banner", "-nostats", "-loglevel", "info",
+           "-threads", "1", "-i", path, "-fps_mode", "passthrough",
+           "-vf", "select='%s',showinfo" % expr, "-an",
+           "-sws_flags", SWS_CONVERT, "-pix_fmt", "rgb48le", "-c:v", "rawvideo",
+           "-f", "nut", "-"]
+    two = [FFMPEG, "-nostdin", "-v", "error", "-threads", "1", "-f", "nut", "-i", "-",
+           "-fps_mode", "passthrough", "-sws_flags", SWS_SCALE, "-s", f"{w}x{h}",
+           "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]
+    log = tempfile.TemporaryFile()
+    try:
+        try:
+            p1 = subprocess.Popen(one, stdout=subprocess.PIPE, stderr=log)
+        except OSError:
+            return None
+        try:
+            p2 = subprocess.Popen(two, stdin=p1.stdout, stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL)
+        except OSError:
+            p1.kill()
+            p1.wait()
+            return None
+        p1.stdout.close()
+        try:
+            out, _ = p2.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            p2.kill()
+            p1.kill()
+            p2.communicate()
+            p1.wait()
+            return None
+        p1.wait()
+        if p1.returncode != 0 or p2.returncode != 0:
+            return None
+        log.seek(0)
+        text = log.read().decode("utf-8", "replace")
+        m = _SHOWINFO_TB.search(text)
+        if not m:
+            return None
+        tb_num, tb_den = int(m.group(1)), int(m.group(2))
+        if tb_num <= 0 or tb_den <= 0:
+            return None
+        frm = w * h * 3
+        if frm <= 0 or len(out) % frm:
+            return None
+        frames = [out[i:i + frm] for i in range(0, len(out), frm)]
+        pts = [int(x.group(1)) for x in _SHOWINFO_FRAME.finditer(text)]
+        if len(pts) != len(frames):
+            return None
+        info = [(q, q * tb_num / tb_den) for q in pts]
+        return frames, info, tb_num, tb_den
+    finally:
+        log.close()
+
+
+def _select_expr_first_at(times):
+    """select expression: first frame at/after each time (same as -ss/-frames:v 1)."""
+    parts = []
+    for i, t in enumerate(times):
+        x = _fmt_sec(t)
+        if i == 0:
+            parts.append("gte(t,%s)*(isnan(prev_selected_t)+lt(prev_selected_t,%s))" % (x, x))
+        else:
+            parts.append("gte(t,%s)*lt(prev_selected_t,%s)" % (x, x))
+    return "+".join("min(1,%s)" % p for p in parts)
+
+
+def _select_expr_intervals(intervals):
+    merged = []
+    for a, b in sorted(intervals):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return "+".join("between(t,%s,%s)" % (_fmt_sec(a), _fmt_sec(b)) for a, b in merged)
+
+
+def _batch_verify_points(path_a, path_b, w, h, pts, dur_a):
+    """Pre-extract every point's A frame and B +-slack window in two passes.
+
+    Returns a list shaped like the old per-point `_point_frames` results; an
+    entry is None when that point's A frame or B window has no frames (the
+    verify loop then reports the same "could not decode frame at X%" it would
+    have produced decoding that point alone).  Returns None only if the whole
+    batched extraction could not run (caller falls back to the old path).
+    """
+    times = [dur_a * f for f in pts]
+    if not times:
+        return []
+    # A: one frame per point (first at/after the point), one pipeline.
+    expr_a = _select_expr_first_at(times)
+    if len(expr_a) > 60000:
+        return None
+    res_a = _run_select_pipeline(path_a, w, h, expr_a)
+    if res_a is None:
+        return None
+    fa, ia, num_a, den_a = res_a
+    ticks_per_s = den_a / num_a
+
+    def seek_ticks(t_raw):
+        s = float("%.3f" % max(0.0, t_raw))
+        return int(math.floor(s * ticks_per_s + 0.5))
+
+    a_for = []
+    for t_raw in times:
+        off = seek_ticks(t_raw)
+        idx = next((i for i, (q, _t) in enumerate(ia) if q >= off), None)
+        if idx is None:
+            a_for.append(None)
+            continue
+        ta = max(0.0, t_raw) + (ia[idx][0] - off) * num_a / den_a
+        a_for.append((fa[idx], ta))
+    # B: every frame inside [ta-slack, ta+slack] for each point, one pipeline.
+    windows = []
+    for pi, item in enumerate(a_for):
+        if item is None:
+            continue
+        _a_px, ta = item
+        start = max(0.0, ta - ALIGN_SLACK_S)
+        length = ta + ALIGN_SLACK_S - start
+        qs = float("%.3f" % start)
+        ql = float("%.3f" % length)
+        end_t = qs + ql
+        windows.append((pi, start, length, qs, end_t))
+    out = [None] * len(times)
+    if not windows:
+        return out
+    # Expand the selected intervals a little so boundary frames are present;
+    # the Python filter below applies the exact per-window rule.
+    margin = 0.1
+    intervals = []
+    for _pi, start, length, qs, end_t in windows:
+        lo = max(0.0, qs - margin)
+        hi = end_t + margin
+        if hi > lo:
+            intervals.append((lo, hi))
+    expr_b = _select_expr_intervals(intervals)
+    if not expr_b or len(expr_b) > 60000:
+        return None
+    res_b = _run_select_pipeline(path_b, w, h, expr_b)
+    if res_b is None:
+        return None
+    fb, ib, num_b, den_b = res_b
+    ticks_b = den_b / num_b
+    for pi, start, length, qs, end_t in windows:
+        a_px, ta = a_for[pi]
+        off = int(math.floor(qs * ticks_b + 0.5))
+        cands = []
+        ts_abs = []
+        for (q, _t), b_px in zip(ib, fb):
+            rel = (q - off) * num_b / den_b
+            if q >= off and rel < length - 1e-9:
+                tb_abs = start + rel
+                ts_abs.append(tb_abs)
+                cands.append({"lag": tb_abs - ta, "key": None, "b": b_px})
+        if not cands:
+            out[pi] = None
+            continue
+        gaps = sorted(y - x for x, y in zip(ts_abs, ts_abs[1:]) if y > x)
+        out[pi] = {"a": a_px, "t": ta, "cands": cands,
+                   "frame_s": gaps[len(gaps) // 2] if gaps else None}
+    return out
+
+def _batch_enabled():
+    return os.environ.get("MEDIA_DEDUP_NO_BATCH") != "1"
+
+
 # ------------------------------------------------------------------ report thumbnails
 # report.html thumbnails used to run a separate single-step `ffmpeg -vf scale`
 # command. That path differed from the verify pipeline: chroma/scaling noise (up to
@@ -704,9 +890,11 @@ def _verify_video_frames_lazy(path_a, path_b, dims_a, dims_b, dur_a, dur_b, prio
     """Lazy-candidate implementation of verify_video_frames (same results)."""
     w, h = common_size(dims_a, dims_b)
     pts = verify_points(max(dur_a, dur_b))
+    batch = _batch_verify_points(path_a, path_b, w, h, pts, dur_a) \
+        if _batch_enabled() else None
     per = []
-    for f in pts:
-        pc = _point_frames(path_a, path_b, w, h, dur_a * f)
+    for pi, f in enumerate(pts):
+        pc = batch[pi] if batch is not None else _point_frames(path_a, path_b, w, h, dur_a * f)
         if pc is None:
             return False, f"could not decode frame at {f * 100:.0f}%", []
         matched, vote_lag = _vote_lazy(pc, prior_lag, w, h)
@@ -772,9 +960,16 @@ def _verify_video_frames_eager(path_a, path_b, dims_a, dims_b, dur_a, dur_b, pri
     paths return identical (ok, reason, details)."""
     w, h = common_size(dims_a, dims_b)
     pts = verify_points(max(dur_a, dur_b))
+    batch = _batch_verify_points(path_a, path_b, w, h, pts, dur_a) \
+        if _batch_enabled() else None
     per = []
-    for f in pts:
-        pc = point_candidates(path_a, path_b, w, h, dur_a * f)
+    for pi, f in enumerate(pts):
+        if batch is not None:
+            pc = batch[pi]
+            for cand in pc["cands"]:
+                _measure_cand(cand, pc["a"], w, h)
+        else:
+            pc = point_candidates(path_a, path_b, w, h, dur_a * f)
         if pc is None:
             return False, f"could not decode frame at {f * 100:.0f}%", []
         if not all_points and min(c["key"] for c in pc["cands"]) > 1.0:
@@ -899,26 +1094,57 @@ def audio_features(samples):
     """Per 20-ms frame, every 5 ms: (log RMS dBFS, zero-crossing rate, high-frequency ratio).
     ZCR and HF ratio (energy of the first difference / energy) describe the spectrum,
     so two steady tones of different pitch differ although their envelopes are flat.
-    Prefix sums keep it linear in the number of samples."""
+    Sliding window sums keep memory O(1) in the number of samples (issue #479):
+    each frame's energy, difference energy and zero-crossing count are updated
+    by removing the hop that leaves the window and adding the hop that enters,
+    with the same integer sums and float formulas as the old prefix arrays."""
     n = len(samples)
-    sq, dq, zc = [0] * (n + 1), [0] * (n + 1), [0] * (n + 1)
-    prev = samples[0] if n else 0
-    for i in range(n):
-        x = samples[i]
-        sq[i + 1] = sq[i] + x * x
-        d = x - prev
-        dq[i + 1] = dq[i] + d * d
-        zc[i + 1] = zc[i] + ((x >= 0) != (prev >= 0))
-        prev = x
     env, zcr, hfr = [], [], []
     fl = AUDIO_FRAME
-    for i in range(0, n - fl + 1, AUDIO_HOP):
-        e = sq[i + fl] - sq[i]
+    hop = AUDIO_HOP
+    if n < fl:
+        return {"env": env, "zcr": zcr, "hfr": hfr}
+    window = list(samples[:fl])
+    e = sum(x * x for x in window)
+    d = 0
+    z = 0
+    prev = window[0]
+    for x in window[1:]:
+        diff = x - prev
+        d += diff * diff
+        z += (x >= 0) != (prev >= 0)
+        prev = x
+    pos = fl
+    i0 = 0
+    while True:
         rms = math.sqrt(e / fl) / 32768.0
         env.append(20 * math.log10(max(rms, 1e-5)))   # floor -100 dBFS: quiet passages count
-        zcr.append((zc[i + fl] - zc[i + 1]) / (fl - 1))        # pairs inside the frame
-        d = dq[i + fl] - dq[i + 1]
-        hfr.append(d / (4.0 * e) if e > 0 else 0.0)            # 0..1 (1 = Nyquist tone)
+        zcr.append(z / (fl - 1))                      # pairs inside the frame
+        hfr.append(d / (4.0 * e) if e > 0 else 0.0)   # 0..1 (1 = Nyquist tone)
+        if i0 + hop + fl > n:
+            break
+        # drop the leftmost hop: squares of window[0..hop-1], and the diff/edge
+        # terms between window[t] and window[t+1] for t = 0..hop-1
+        for t in range(hop):
+            x = window[t]
+            e -= x * x
+            y = window[t + 1]
+            diff = y - x
+            d -= diff * diff
+            if (y >= 0) != (x >= 0):
+                z -= 1
+        new = samples[pos:pos + hop]
+        prev = window[-1]
+        for x in new:
+            e += x * x
+            diff = x - prev
+            d += diff * diff
+            if (x >= 0) != (prev >= 0):
+                z += 1
+            prev = x
+        window = window[hop:] + list(new)
+        pos += hop
+        i0 += hop
     return {"env": env, "zcr": zcr, "hfr": hfr}
 
 

@@ -566,6 +566,152 @@ class WalkGuardsTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class SocialWalkLinkPolicyTest(unittest.TestCase):
+    """DEDUP-SOCIAL-WALK-JUNCTION (#481): social_scan.walk_videos follows the
+    shared medialib link policy: Windows junctions/mount points are pruned
+    (root and subfolder), and a directory alias/loop is visited once."""
+
+    IO_REPARSE_TAG_MOUNT_POINT = 0xA0000003
+
+    class FakeStat:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    def fake_lstat_for(self, target, fake):
+        from unittest import mock
+        target = os.path.normcase(os.path.abspath(target))
+        real = os.lstat
+
+        def fake_lstat(path, *a, **k):
+            try:
+                key = os.path.normcase(os.path.abspath(os.fspath(path)))
+            except TypeError:
+                key = None
+            if key == target:
+                return fake
+            return real(path, *a, **k)
+
+        return mock.patch.object(os, "lstat", side_effect=fake_lstat)
+
+    def load_mod(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "social_scan_links", os.path.join(SCRIPTS, "social_scan.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def blob(self, path, size=8192):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("x" * size)
+
+    def test_fake_junction_root_not_descended(self):
+        mod = self.load_mod()
+        tmp = tempfile.mkdtemp(prefix="social-jroot-")
+        try:
+            lib = os.path.join(tmp, "lib")
+            self.blob(os.path.join(lib, "clip.mp4"))
+            fake = self.FakeStat(st_mode=0o040755, st_reparse_tag=self.IO_REPARSE_TAG_MOUNT_POINT,
+                                 st_dev=1, st_ino=2, st_nlink=1, st_size=0, st_mtime=0)
+            with self.fake_lstat_for(lib, fake):
+                got = list(mod.walk_videos([lib], None, 0))
+            self.assertFalse(any(r is None for _p, r in got),
+                             "junction root was descended into: %r" % got)
+            self.assertTrue(any(p == lib and "junction" in (r or "").lower()
+                                for p, r in got),
+                            "junction root must be reported: %r" % got)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_fake_junction_subfolder_pruned_and_reported(self):
+        mod = self.load_mod()
+        tmp = tempfile.mkdtemp(prefix="social-jsub-")
+        try:
+            lib = os.path.join(tmp, "lib")
+            self.blob(os.path.join(lib, "ok.mp4"))
+            junc = os.path.join(lib, "junc")
+            self.blob(os.path.join(junc, "hidden.mp4"))
+            fake = self.FakeStat(st_mode=0o040755, st_reparse_tag=self.IO_REPARSE_TAG_MOUNT_POINT,
+                                 st_dev=1, st_ino=2, st_nlink=1, st_size=0, st_mtime=0)
+            with self.fake_lstat_for(junc, fake):
+                got = list(mod.walk_videos([lib], None, 0))
+            self.assertEqual([os.path.basename(p) for p, r in got if r is None], ["ok.mp4"])
+            self.assertFalse(any("hidden.mp4" in p for p, _r in got),
+                             "file behind junction was listed: %r" % got)
+            self.assertTrue(any(p == junc and "junction" in (r or "").lower()
+                                for p, r in got),
+                            "junction folder must be reported: %r" % got)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_fake_directory_identity_loop_visited_once(self):
+        mod = self.load_mod()
+        tmp = tempfile.mkdtemp(prefix="social-loop-")
+        try:
+            lib = os.path.join(tmp, "lib")
+            loop = os.path.join(lib, "loop")
+            self.blob(os.path.join(lib, "ok.mp4"))
+            self.blob(os.path.join(loop, "dup.mp4"))
+            real = os.lstat(lib)
+            fake = self.FakeStat(st_mode=0o040755, st_reparse_tag=0,
+                                 st_dev=real.st_dev, st_ino=real.st_ino, st_nlink=1,
+                                 st_size=0, st_mtime=0)
+            with self.fake_lstat_for(loop, fake):
+                got = list(mod.walk_videos([lib], None, 0))
+            listed = [os.path.basename(p) for p, r in got if r is None]
+            self.assertEqual(listed, ["ok.mp4"], "loop/alias duplicated videos: %r" % got)
+            self.assertTrue(any(p == loop and "loop or alias" in (r or "").lower()
+                                for p, r in got),
+                            "loop/alias directory must be reported: %r" % got)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+@unittest.skipUnless(sys.platform == "win32", "native Windows junction cases")
+class SocialWindowsJunctionTest(unittest.TestCase):
+    def mklink_junction(self, link, target):
+        os.makedirs(os.path.dirname(link), exist_ok=True)
+        r = subprocess.run('cmd /c mklink /J "%s" "%s"' % (link, target),
+                           capture_output=True, text=True)
+        if r.returncode != 0:
+            self.skipTest("mklink /J unavailable: %s" % (r.stderr or r.stdout).strip()[-120:])
+
+    def blob(self, path, size=8192):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("x" * size)
+
+    def test_native_junction_root_sub_and_loop(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "social_scan_wj", os.path.join(SCRIPTS, "social_scan.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        tmp = tempfile.mkdtemp(prefix="social-wj-")
+        try:
+            lib = os.path.join(tmp, "lib")
+            self.blob(os.path.join(lib, "ok.mp4"))
+            alias = os.path.join(tmp, "alias-root")
+            self.mklink_junction(alias, lib)
+            got = list(mod.walk_videos([alias], None, 0))
+            self.assertFalse(any(r is None for _p, r in got),
+                             "native junction root was descended into: %r" % got)
+            self.assertTrue(any("junction" in (r or "").lower() for _p, r in got))
+            sub = os.path.join(lib, "sub")
+            self.blob(os.path.join(sub, "hidden.mp4"))
+            loop = os.path.join(lib, "loop")
+            self.mklink_junction(loop, lib)
+            got2 = list(mod.walk_videos([lib], None, 0))
+            listed = [p for p, r in got2 if r is None]
+            self.assertEqual([os.path.basename(p) for p in listed], ["ok.mp4"],
+                             "junction sub/loop leaked videos: %r" % got2)
+            self.assertTrue(any(p == loop and "junction" in (r or "").lower()
+                                for p, r in got2))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 class ApplyGuardsTest(unittest.TestCase):
     def test_vanished_sidecar_refuses_whole(self):
         import importlib.util
