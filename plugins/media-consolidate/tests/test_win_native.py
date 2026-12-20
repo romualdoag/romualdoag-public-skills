@@ -677,6 +677,145 @@ class UndoGlobal(unittest.TestCase):
         self.assertNotIn("Traceback", err.getvalue())
 
 
+    def _script_dir(self, state_dir, skill):
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            skills = json.load(fh)["config"]["skills_dirs"][0]
+        return os.path.join(skills, skill, "scripts")
+
+    def _write_undo_failer(self, state_dir, skill, name, marker_name):
+        sdir = self._script_dir(state_dir, skill)
+        marker = os.path.join(sdir, marker_name)
+        with open(marker, "w", encoding="utf-8") as fh:
+            fh.write("fail\n")
+        with open(os.path.join(sdir, name), "w", encoding="utf-8") as fh:
+            fh.write(
+                "import os, sys\n"
+                "base = os.path.dirname(os.path.abspath(__file__))\n"
+                "marker = os.path.join(base, %r)\n"
+                "if '--dry-run' in sys.argv:\n"
+                "    print('stub %s undo dry ok')\n"
+                "    sys.exit(0)\n"
+                "if os.path.exists(marker):\n"
+                "    sys.stderr.write('stub %s undo refused\\n')\n"
+                "    sys.exit(1)\n"
+                "print('stub %s undo ok')\n" % (marker_name, skill, skill, skill))
+        return marker
+
+    def test_undo_failure_stays_in_reverse_order(self):
+        """#477: a failed undo keeps the stage applied and blocks broader undo."""
+        state_dir = self._undo_state("undo-fail", stages=("organize", "convert"))
+        marker = self._write_undo_failer(state_dir, "media-convert",
+                                         "undo.py", "fail.marker")
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            con.cmd_undo(self._args(state_dir, "organize", dry_run=True))
+        token = self._pending(state_dir)["token"]
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                con.cmd_undo(self._args(state_dir, "organize", confirm=token))
+        self.assertEqual(ctx.exception.code, 3)
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            st = json.load(fh)["stages"]
+        self.assertEqual(st["convert"]["status"], "applied",
+                         "a failed undo must keep the stage applied, not failed")
+        self.assertEqual(st["convert"]["undo"]["exit"], 1)
+        self.assertEqual(st["organize"]["status"], "applied")
+        # broader undo is refused while the failed stage is still applied
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                with redirect_stdout(io.StringIO()):
+                    con.cmd_undo(self._args(state_dir, "organize", dry_run=True))
+        self.assertNotEqual(ctx.exception.code, 0)
+        # narrower retry targets convert first
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            con.cmd_undo(self._args(state_dir, "convert", dry_run=True))
+        self.assertIn("convert undo dry-run", buf.getvalue())
+        token_c = self._pending(state_dir)["token"]
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                con.cmd_undo(self._args(state_dir, "convert", confirm=token_c))
+        self.assertEqual(ctx.exception.code, 3)
+        os.remove(marker)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            con.cmd_undo(self._args(state_dir, "convert", dry_run=True))
+        token_c = self._pending(state_dir)["token"]
+        with redirect_stdout(io.StringIO()):
+            con.cmd_undo(self._args(state_dir, "convert", confirm=token_c))
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            st = json.load(fh)["stages"]
+        self.assertEqual(st["convert"]["status"], "undone")
+        # once convert is undone, undo --to organize lists only organize
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            con.cmd_undo(self._args(state_dir, "organize", dry_run=True))
+        out = buf.getvalue()
+        self.assertIn("organize undo dry-run", out)
+        self.assertNotIn("convert undo dry-run", out)
+        token_o = self._pending(state_dir)["token"]
+        with redirect_stdout(io.StringIO()):
+            con.cmd_undo(self._args(state_dir, "organize", confirm=token_o))
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            st = json.load(fh)["stages"]
+        self.assertEqual(st["organize"]["status"], "undone")
+
+    def test_undo_failure_mid_chain_social_stamp(self):
+        """#477: social-stamp undo failing after convert/sensitive are undone."""
+        state_dir = self._undo_state(
+            "undo-fail-social",
+            stages=("dedup", "organize", "sensitive", "convert"))
+        social_dir = os.path.join(state_dir, "plans", "02-dedup", "social")
+        os.makedirs(social_dir, exist_ok=True)
+        with open(os.path.join(social_dir, "journal.jsonl"), "w",
+                  encoding="utf-8") as fh:
+            fh.write('{"action": "apply", "src": "a", "dst": "b"}\n')
+        marker = self._write_undo_failer(
+            state_dir, "media-dedup", "social_undo.py", "social.fail")
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        with redirect_stdout(io.StringIO()):
+            con.cmd_undo(self._args(state_dir, "dedup", dry_run=True))
+        token = self._pending(state_dir)["token"]
+        with redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit) as ctx:
+                con.cmd_undo(self._args(state_dir, "dedup", confirm=token))
+        self.assertEqual(ctx.exception.code, 3)
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            st = json.load(fh)["stages"]
+        self.assertEqual(st["convert"]["status"], "undone")
+        self.assertEqual(st["sensitive"]["status"], "undone")
+        self.assertEqual(st["organize"]["status"], "undone")
+        self.assertEqual(st["dedup"]["status"], "applied",
+                         "a failed dedup social undo must keep dedup applied")
+        self.assertEqual(st["dedup"]["undo"]["exit"], 1)
+        # retry dedup: only dedup remains applied
+        os.remove(marker)
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            con.cmd_undo(self._args(state_dir, "dedup", dry_run=True))
+        out = buf.getvalue()
+        self.assertIn("dedup (social-stamp) undo dry-run", out)
+        self.assertIn("dedup undo dry-run", out)
+        for other in ("convert undo dry-run", "sensitive undo dry-run",
+                      "organize undo dry-run"):
+            self.assertNotIn(other, out)
+        token2 = self._pending(state_dir)["token"]
+        with redirect_stdout(io.StringIO()):
+            con.cmd_undo(self._args(state_dir, "dedup", confirm=token2))
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            st = json.load(fh)["stages"]
+        self.assertEqual(st["dedup"]["status"], "undone")
+
+
 class SpacePlanNative(unittest.TestCase):
     """SPACE-PLAN #207: the plan.json forecast is stdlib-only (macOS + Windows).
 

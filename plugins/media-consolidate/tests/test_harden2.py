@@ -18,10 +18,13 @@ import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 import types
 import unicodedata
 import unittest
+import zipfile
 from contextlib import redirect_stdout
 from unittest import mock
 
@@ -702,6 +705,496 @@ class Harden2(unittest.TestCase):
         self.assertIn(os.path.join(state_dir, "plans", "01-repair",
                                    "repair-list.csv"),
                       rep.get("repair_first", {}).get("hint", ""))
+
+
+class ConsFixes(unittest.TestCase):
+    """Fail-before gates for CONS-ARCHIVE-MTIME, CONS-PARTIAL-REFUSAL-DEADEND,
+    CONS-UNDO-FAILED-SKIPPED and CONS-DEDUP-SPACE-INPLACE (#475-#478)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="con_consfix_"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _unique(self, tag):
+        return os.path.join(self.tmp, "%s-%d" % (tag, time.time_ns()))
+
+    def _run_con(self, *args, env=None):
+        e = dict(os.environ)
+        e.pop("CONSOLIDATE_TEST_CRASH_AFTER", None)
+        e.pop("CONSOLIDATE_TEST_INTERRUPT_AFTER", None)
+        if env:
+            e.update(env)
+        return subprocess.run(
+            [sys.executable, "-I", CONSOLIDATE_PY] + list(args),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, timeout=180, env=e)
+
+    @staticmethod
+    def _token(proc):
+        for line in (proc.stdout or "").splitlines():
+            if line.startswith("CONFIRM TOKEN:"):
+                return line.split(":", 1)[1].strip()
+        return None
+
+    def _set_script(self, skills, skill, name, code):
+        _write(os.path.join(skills, skill, "scripts", name), code)
+
+    def _skills(self, base):
+        """Stub sibling skills (works without ffmpeg/exiftool on any OS)."""
+        skills = os.path.join(base, "stub-skills")
+        versions = {"media-dedup": "1.0.0", "media-organize": "1.0.0",
+                    "media-sensitive": "1.0.0", "media-convert": "1.0.0"}
+        scripts = {
+            "media-dedup": ["scan.py", "apply.py", "undo.py"],
+            "media-organize": ["scan.py", "apply.py", "undo.py", "recover_dates.py"],
+            "media-sensitive": ["fetch_models.py", "scan.py", "apply.py",
+                                "undo.py", "exclusion.py"],
+            "media-convert": ["scan.py", "apply.py", "undo.py"],
+        }
+        for skill, names in scripts.items():
+            sdir = os.path.join(skills, skill, "scripts")
+            os.makedirs(sdir, exist_ok=True)
+            _write(os.path.join(skills, skill, "SKILL.md"),
+                   "---\nname: %s\ndescription: stub sibling for tests\n"
+                   "metadata:\n  version: \"%s\"\n---\n" % (skill, versions[skill]))
+            for name in names:
+                _write(os.path.join(sdir, name),
+                       "import sys\nprint('stub %s %s ok')\n" % (skill, name))
+        org_scan = ("import json, os, sys\n"
+                    "a = sys.argv\n"
+                    "out = a[a.index('--out') + 1]\n"
+                    "os.makedirs(out, exist_ok=True)\n"
+                    "json.dump({'schema': 1, 'tool': 'media-organize', "
+                    "'dest': '', 'operations': []}, "
+                    "open(os.path.join(out, 'plan.json'), 'w'))\n"
+                    "open(os.path.join(out, 'summary.txt'), 'w').write('stub organize\\n')\n"
+                    "print('stub organize scan ok')\n")
+        self._set_script(skills, "media-organize", "scan.py", org_scan)
+        return skills
+
+    def _init_inplace(self, state, src, dest, skills, tag=""):
+        return self._run_con(
+            "init", "--state", state, "--source", src, "--dest", dest,
+            "--tz", "local", "--work-mode", "in-place", "--skills-dir", skills,
+            "--skip", "repair", "--skip", "sensitive", "--skip", "convert")
+
+    # ------------------------------------------------- #475 CONS-ARCHIVE-MTIME
+    def test_archive_intake_preserves_mtime(self):
+        if con.ml is None:
+            self.skipTest("vendored medialib missing")
+        base = self._unique("arcmtime")
+        os.makedirs(base)
+        skills = self._skills(base)
+        scan_code = '''\
+import json, os, sys
+a = list(sys.argv[1:])
+out = a[a.index("--out") + 1]
+min_age = 0.0
+if "--min-age" in a:
+    min_age = float(a[a.index("--min-age") + 1])
+roots = [x for x in a if os.path.isdir(x)]
+sys.path.insert(0, %r)
+import medialib as ml
+young = 0
+checked = 0
+for r in roots:
+    for dp, dn, fn in os.walk(r):
+        for f in sorted(fn):
+            p = os.path.join(dp, f)
+            checked += 1
+            if ml.unit_skip_reason([p], min_age_s=min_age * 60) is not None:
+                young += 1
+os.makedirs(out, exist_ok=True)
+json.dump({"schema": 2, "tool": "media-dedup", "manifest": {}, "groups": [],
+           "version": "0.1.0", "age_skipped": young, "age_checked": checked},
+          open(os.path.join(out, "plan.json"), "w"))
+open(os.path.join(out, "summary.txt"), "w").write("stub dedup\\n")
+print("stub dedup scan ok age_skipped=%%d" %% young)
+''' % SCRIPTS
+        self._set_script(skills, "media-dedup", "scan.py", scan_code)
+        zpath = os.path.join(base, "takeout.zip")
+        with zipfile.ZipFile(zpath, "w") as zf:
+            zi = zipfile.ZipInfo("old_zip.jpg", date_time=(2020, 1, 2, 3, 4, 4))
+            zi.external_attr = 0o600 << 16
+            zf.writestr(zi, b"zip-bytes")
+        tpath = os.path.join(base, "takeout.tar")
+        ti = tarfile.TarInfo("old_tar.jpg")
+        ti.size = len(b"tar-bytes")
+        ti.mtime = 1577945044
+        with tarfile.open(tpath, "w") as tf:
+            tf.addfile(ti, io.BytesIO(b"tar-bytes"))
+        state = os.path.join(base, "state")
+        dest = os.path.join(base, "dest")
+        work = os.path.join(base, "work")
+        p = self._run_con(
+            "init", "--state", state,
+            "--source", zpath + "=zipsrc", "--source", tpath + "=tarsrc",
+            "--dest", dest, "--work", work, "--work-mode", "copy",
+            "--tz", "local", "--skills-dir", skills,
+            "--skip", "repair", "--skip", "sensitive", "--skip", "convert")
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        p = self._run_con("scan", "--state", state, "intake")
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        p = self._run_con("dry-run", "--state", state, "intake")
+        tok = self._token(p)
+        self.assertTrue(tok, p.stderr[-800:])
+        p = self._run_con("apply", "--state", state, "intake", "--confirm", tok)
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        with open(os.path.join(state, "plans", "00-intake", "plan.json"),
+                  encoding="utf-8") as fh:
+            plan = json.load(fh)
+        self.assertEqual(len(plan["items"]), 2)
+        for item in plan["items"]:
+            wp = os.path.join(work, item["rel"])
+            self.assertTrue(os.path.isfile(wp), wp)
+            self.assertEqual(
+                os.stat(wp).st_mtime_ns, item["mtime_ns"],
+                "archive member %s did not keep the planned mtime" % item["rel"])
+            self.assertIsNone(
+                con.ml.unit_skip_reason([wp], min_age_s=600),
+                "WORK file still reads as young after intake: %s" % item["rel"])
+        p = self._run_con("scan", "--state", state, "dedup")
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        with open(os.path.join(state, "plans", "02-dedup", "plan.json"),
+                  encoding="utf-8") as fh:
+            dplan = json.load(fh)
+        self.assertEqual(dplan.get("age_checked"), 2)
+        self.assertEqual(dplan.get("age_skipped"), 0,
+                         "dedup scan skipped freshly extracted members by age")
+
+    # ------------------------------------------- #476 CONS-PARTIAL-REFUSAL-DEADEND
+    def _partial_dedup(self, skills):
+        scan_code = '''\
+import json, os, sys
+a = list(sys.argv[1:])
+out = a[a.index("--out") + 1]
+roots = [x for x in a if os.path.isdir(x)]
+root = roots[0] if roots else ""
+os.makedirs(out, exist_ok=True)
+json.dump({"schema": 2, "tool": "media-dedup", "manifest": {}, "groups": [],
+           "version": "0.1.0", "root": root},
+          open(os.path.join(out, "plan.json"), "w"))
+open(os.path.join(out, "summary.txt"), "w").write("stub dedup\\n")
+print("stub dedup scan ok")
+'''
+        apply_code = '''\
+import json, os, shutil, sys
+plan = sys.argv[1]
+apply = "--apply" in sys.argv
+root = json.load(open(plan)).get("root", "")
+src = os.path.join(root, "b.jpg")
+dst = os.path.join(root, "_duplicados", "b.jpg")
+if not apply:
+    print("[dry-run] quarantine b.jpg -> _duplicados/b.jpg")
+    sys.exit(0)
+if os.path.exists(src):
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    shutil.move(src, dst)
+    with open(os.path.join(os.path.dirname(plan), "journal.jsonl"), "a") as fh:
+        fh.write(json.dumps({"action": "apply", "src": src, "dst": dst}) + "\\n")
+print("1 moved, 1 refused")
+sys.exit(3)
+'''
+        undo_code = '''\
+import json, os, shutil, sys
+journal = sys.argv[1]
+dry = "--dry-run" in sys.argv
+recs = []
+if os.path.exists(journal):
+    recs = [json.loads(l) for l in open(journal) if l.strip()]
+if dry:
+    print("would restore %d file(s)" % len(recs))
+    sys.exit(0)
+for r in recs:
+    if os.path.exists(r["dst"]):
+        os.makedirs(os.path.dirname(r["src"]), exist_ok=True)
+        shutil.move(r["dst"], r["src"])
+print("restored %d file(s)" % len(recs))
+'''
+        self._set_script(skills, "media-dedup", "scan.py", scan_code)
+        self._set_script(skills, "media-dedup", "apply.py", apply_code)
+        self._set_script(skills, "media-dedup", "undo.py", undo_code)
+
+    def _partial_setup(self, tag):
+        base = self._unique(tag)
+        os.makedirs(base)
+        src = os.path.join(base, "src")
+        os.makedirs(src)
+        _write(os.path.join(src, "a.jpg"), "a")
+        _write(os.path.join(src, "b.jpg"), "b")
+        dest = os.path.join(base, "dest")
+        skills = self._skills(base)
+        self._partial_dedup(skills)
+        state = os.path.join(base, "state")
+        p = self._init_inplace(state, src, dest, skills)
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        p = self._run_con("scan", "--state", state, "dedup")
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        p = self._run_con("dry-run", "--state", state, "dedup")
+        tok = self._token(p)
+        self.assertTrue(tok, p.stderr[-800:])
+        p = self._run_con("apply", "--state", state, "dedup", "--confirm", tok)
+        self.assertEqual(p.returncode, 3,
+                         "partial apply must exit 3: %s%s"
+                         % (p.stdout[-300:], p.stderr[-300:]))
+        return {"base": base, "src": src, "dest": dest, "state": state,
+                "tok": tok, "moved": os.path.join(src, "_duplicados", "b.jpg")}
+
+    def test_partial_refusal_recovery(self):
+        info = self._partial_setup("partial")
+        state, src, tok = info["state"], info["src"], info["tok"]
+        self.assertTrue(os.path.isfile(info["moved"]))
+        p = self._run_con("next", "--state", state)
+        self.assertEqual(p.returncode, 0, p.stderr[-300:])
+        nxt = p.stdout.strip()
+        self.assertIn("accept", nxt.lower(),
+                      "next must ask for the refusal decision, got %r" % nxt)
+        self.assertNotIn("scan organize", nxt)
+        p = self._run_con("scan", "--state", state, "organize")
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        p = self._run_con("dry-run", "--state", state, "organize")
+        otok = self._token(p)
+        self.assertTrue(otok, p.stderr[-500:])
+        p = self._run_con("apply", "--state", state, "organize", "--confirm", otok)
+        self.assertEqual(p.returncode, 6,
+                         "next stage must stay refused before accept (rc=%d)" % p.returncode)
+        p = self._run_con("apply", "--state", state, "dedup", "--confirm", tok)
+        self.assertNotEqual(p.returncode, 5,
+                            "retry of the same partial apply token went stale")
+        self.assertEqual(p.returncode, 3, p.stderr[-300:])
+        p = self._run_con("accept", "--state", state, "dedup")
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+            rec = json.load(fh)["stages"]["dedup"]
+        self.assertTrue(any(d.get("question") == "partial_refusals"
+                            and d.get("answer") == "continue"
+                            for d in rec.get("decisions", [])))
+        p = self._run_con("apply", "--state", state, "organize", "--confirm", otok)
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        # skip after a partial refusal must keep the undo coverage
+        info2 = self._partial_setup("partialskip")
+        state2, src2 = info2["state"], info2["src"]
+        p = self._run_con("skip", "--state", state2, "dedup", "--reason", "test skip")
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        p = self._run_con("undo", "--state", state2, "--to", "dedup", "--dry-run")
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        utok = self._token(p)
+        self.assertTrue(utok,
+                        "undo dry-run after skip printed no token: %s" % p.stdout[-300:])
+        p = self._run_con("undo", "--state", state2, "--to", "dedup", "--confirm", utok)
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        self.assertTrue(os.path.isfile(os.path.join(src2, "b.jpg")))
+        self.assertFalse(os.path.exists(os.path.join(src2, "_duplicados", "b.jpg")))
+
+    def test_partial_refusal_sensitive_accept(self):
+        base = self._unique("partialsens")
+        os.makedirs(base)
+        dest = os.path.join(base, "dest")
+        os.makedirs(dest)
+        state_dir = os.path.join(base, "state")
+        pdir = os.path.join(state_dir, "plans", "04-sensitive")
+        os.makedirs(pdir)
+        plan = {"schema": 1, "tool": "media-sensitive", "units": []}
+        with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
+            json.dump(plan, fh)
+        with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dry\n")
+        with open(os.path.join(pdir, "plan.json"), "rb") as fh:
+            pbytes = fh.read()
+        with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
+            dbytes = fh.read()
+        token = hashlib.sha256(pbytes + dbytes + b"sensitive").hexdigest()[:8]
+        state = {
+            "schema": 1, "tool": "media-consolidate", "version": "0.1.0",
+            "created": "never", "updated": "never",
+            "config": {"sources": [{"label": "S", "path": dest, "kind": "folder"}],
+                       "work": None, "work_mode": "in-place", "dest": dest,
+                       "references": [], "tz": "local", "min_age_minutes": 0,
+                       "skills_dirs": [], "stages_selected": ["sensitive"]},
+            "siblings": {}, "tool_versions": {},
+            "stages": {
+                "intake": {"status": "skipped"}, "repair": {"status": "skipped"},
+                "dedup": {"status": "skipped"}, "organize": {"status": "skipped"},
+                "sensitive": {
+                    "status": "dry-run",
+                    "dry_run": {"at": "never", "token": token,
+                                "output": "plans/04-sensitive/dryrun.txt"},
+                    "dry_run_argv": [sys.executable, "-c",
+                                     "import sys; sys.exit(3)"]},
+                "convert": {"status": "todo"}}}
+        with open(os.path.join(state_dir, "consolidate.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(state, fh)
+        p = self._run_con("apply", "--state", state_dir, "sensitive",
+                          "--confirm", token)
+        self.assertEqual(p.returncode, 3, p.stderr[-500:])
+        with open(os.path.join(state_dir, "consolidate.json"), encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertEqual(saved["stages"]["sensitive"]["status"],
+                         "applied-with-refusals")
+        self.assertFalse(con.prev_stages_ok(saved, "convert")[0])
+        p = self._run_con("next", "--state", state_dir)
+        self.assertIn("accept", p.stdout.lower())
+        self.assertNotIn("scan convert", p.stdout)
+        p = self._run_con("accept", "--state", state_dir, "sensitive")
+        self.assertEqual(p.returncode, 0, p.stderr[-500:])
+        with open(os.path.join(state_dir, "consolidate.json"), encoding="utf-8") as fh:
+            saved = json.load(fh)
+        self.assertTrue(any(d.get("question") == "partial_refusals"
+                            and d.get("answer") == "continue"
+                            for d in saved["stages"]["sensitive"].get("decisions", [])))
+        self.assertTrue(con.prev_stages_ok(saved, "convert")[0])
+
+    # ------------------------------------------- #478 CONS-DEDUP-SPACE-INPLACE
+    def test_dedup_space_inplace_uses_source_volume(self):
+        base = self._unique("space478")
+        os.makedirs(base)
+        src = os.path.join(base, "src")
+        dest = os.path.join(base, "dest")
+        os.makedirs(src)
+        os.makedirs(dest)
+        with open(os.path.join(src, "clip.jpg"), "wb") as fh:
+            fh.write(b"x" * 1000)
+        state = {
+            "_state_dir": os.path.join(base, "state"),
+            "config": {"sources": [{"label": "S", "path": src, "kind": "folder"}],
+                       "work": None, "work_mode": "in-place", "dest": dest},
+            "stages": {}}
+        real_stat = os.stat
+
+        def _fake(p, *a, **k):
+            ap = os.path.abspath(str(p))
+            if ap == dest or ap.startswith(dest + os.sep):
+                r = real_stat(p)
+                ns = types.SimpleNamespace(
+                    **{n: getattr(r, n) for n in dir(r) if n.startswith("st_")})
+                ns.st_dev = 222
+                return ns
+            if ap == src or ap.startswith(src + os.sep):
+                r = real_stat(p)
+                ns = types.SimpleNamespace(
+                    **{n: getattr(r, n) for n in dir(r) if n.startswith("st_")})
+                ns.st_dev = 111
+                return ns
+            return real_stat(p, *a, **k)
+
+        with mock.patch.object(con.os, "stat", side_effect=_fake):
+            self.assertEqual(
+                con.estimate_bytes(state, "dedup"), 0,
+                "in-place dedup quarantine is <root>/_duplicados (same volume, "
+                "rename, 0 bytes); estimated the whole source size instead")
+        calls = []
+        with mock.patch.object(con.os, "stat", side_effect=_fake), \
+                mock.patch.object(con, "free_bytes",
+                                  side_effect=lambda p: calls.append(p) or 0):
+            con.check_space(state, "dedup")
+        self.assertFalse(
+            any(os.path.abspath(p) == dest or
+                os.path.abspath(p).startswith(dest + os.sep) for p in calls),
+            "check_space queried the DEST volume for an in-place dedup apply: %r"
+            % (calls,))
+
+    def test_dedup_space_inplace_cli_apply_not_exit_7(self):
+        def _alt_volume(base):
+            try:
+                base_dev = os.stat(base).st_dev
+            except OSError:
+                return None
+            cands = ["/dev/shm",
+                     os.path.dirname(os.path.abspath(os.path.expanduser("~"))),
+                     "/tmp"]
+            for cand in cands:
+                if not os.path.isdir(cand) or not os.access(cand, os.W_OK):
+                    continue
+                try:
+                    if os.stat(cand).st_dev != base_dev:
+                        return cand
+                except OSError:
+                    pass
+            return None
+
+        base = self._unique("spacecli")
+        os.makedirs(base)
+        alt = _alt_volume(base)
+        if alt:
+            alt_dir = tempfile.mkdtemp(prefix="con_space_alt_", dir=alt)
+            self.addCleanup(shutil.rmtree, alt_dir, True)
+            src = os.path.join(alt_dir, "src")
+        else:
+            src = os.path.join(base, "src")
+        os.makedirs(src)
+        with open(os.path.join(src, "clip.jpg"), "wb") as fh:
+            fh.write(b"x" * 1000)
+        dest = os.path.join(base, "dest")
+        skills = self._skills(base)
+        self._set_script(
+            skills, "media-dedup", "scan.py",
+            "import json, os, sys\n"
+            "a = sys.argv\nout = a[a.index('--out') + 1]\n"
+            "os.makedirs(out, exist_ok=True)\n"
+            "json.dump({'schema': 2, 'tool': 'media-dedup', 'manifest': {}, "
+            "'groups': [], 'version': '0.1.0'}, open(os.path.join(out, 'plan.json'), 'w'))\n"
+            "open(os.path.join(out, 'summary.txt'), 'w').write('stub\\n')\n"
+            "print('stub dedup scan ok')\n")
+        self._set_script(
+            skills, "media-dedup", "apply.py",
+            "import os, sys\n"
+            "plan = sys.argv[1]\n"
+            "if '--apply' in sys.argv:\n"
+            "    open(os.path.join(os.path.dirname(plan), 'journal.jsonl'), 'a').write("
+            "'{\"action\": \"apply\"}\\n')\n"
+            "print('stub dedup apply ok')\n")
+        state = os.path.join(base, "state")
+        p = self._init_inplace(state, src, dest, skills)
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        p = self._run_con("scan", "--state", state, "dedup")
+        self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        p = self._run_con("dry-run", "--state", state, "dedup")
+        tok = self._token(p)
+        self.assertTrue(tok, p.stderr[-800:])
+        if alt:
+            p = self._run_con("apply", "--state", state, "dedup", "--confirm", tok,
+                              env={"CONSOLIDATE_TEST_STATVFS_FREE": "0"})
+            self.assertEqual(
+                p.returncode, 0,
+                "in-place dedup apply failed with low DEST free space (rc=%d): %s"
+                % (p.returncode, p.stderr[-500:]))
+        else:
+            # portable fallback: same CLI entry point with a mocked source/dest
+            # device split (no second real volume on this runner)
+            real_stat = os.stat
+
+            def _fake(p, *a, **k):
+                ap = os.path.abspath(str(p))
+                if ap == src or ap.startswith(src + os.sep):
+                    r = real_stat(p)
+                    ns = types.SimpleNamespace(
+                        **{n: getattr(r, n) for n in dir(r) if n.startswith("st_")})
+                    ns.st_dev = 111
+                    return ns
+                if ap == dest or ap.startswith(dest + os.sep):
+                    r = real_stat(p)
+                    ns = types.SimpleNamespace(
+                        **{n: getattr(r, n) for n in dir(r) if n.startswith("st_")})
+                    ns.st_dev = 222
+                    return ns
+                return real_stat(p, *a, **k)
+
+            with mock.patch.dict(os.environ,
+                                 {"CONSOLIDATE_TEST_STATVFS_FREE": "0"}):
+                with mock.patch.object(con.os, "stat", side_effect=_fake):
+                    try:
+                        rc = con.main(["apply", "--state", state, "dedup",
+                                       "--confirm", tok])
+                    except SystemExit as exc:
+                        rc = exc.code
+            self.assertEqual(
+                rc, 0,
+                "in-place dedup apply failed with low DEST free space (rc=%r)" % rc)
 
 
 if __name__ == "__main__":

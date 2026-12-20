@@ -281,7 +281,10 @@ Decisions store the choice (e.g. `disposition: rename`), never quotes of user te
 - Interrupted **apply**: every sibling apply is idempotent and journals per unit, so the orchestrator
   re-runs the same apply with the same token (token still valid because plan + dry-run unchanged);
   status `applying` -> `applied` only when the sibling exits 0 (exit 3 = partial refusals -> the CLI
-  saves status `applied-with-refusals` and exits 3; show them, ASK whether to continue).
+  saves status `applied-with-refusals` and exits 3; show them, ASK whether to continue). After exit
+  3 the same apply token can be retried without going stale, `accept STAGE` records the decision
+  `{"question": "partial_refusals", "answer": "continue"}` (the only way `next` advances and later
+  stages apply), and `skip STAGE` keeps the undo coverage (`skip.was_applied`).
 - Clean Ctrl+C: every long loop flushes its journal and exits 130 with a
   resume hint instead of a traceback (`CONSOLIDATE_TEST_CRASH_AFTER=N`
   simulates SIGKILL after N units, `CONSOLIDATE_TEST_INTERRUPT_AFTER=N`
@@ -317,7 +320,10 @@ bytes). `undo --to STAGE` undoes every applied stage after and including STAGE, 
 Flow: `consolidate.py undo --to STAGE [--dry-run]` runs every sibling undo with `--dry-run`, shows all,
 prints a token (bare `undo --to STAGE` dry-runs: dry-run is the default, only `--confirm TOKEN`
 mutates); `undo --to STAGE --confirm TOKEN` runs them in order and **stops at the first stage that
-reports a refused unit** (later stages are already undone, earlier ones untouched) and reports.
+reports a refused unit** (later stages are already undone, earlier ones untouched) and reports. A
+stage whose undo fails keeps its applied status and records `undo.exit != 0`; the next undo targets
+it first, and a broader `undo --to` that would include it is refused until the user retries
+`undo --to <failed stage>` successfully.
 The token binds the sibling journal SHA-256s (`plans/NN-stage/journal.jsonl` for every stage,
 including convert): a journal missing at dry-run is refused before any change (exit 1) - except a
 convert apply over a 0-item plan, which writes no journal by design (nothing to revert; the token
@@ -448,7 +454,7 @@ then holds only the new files; the existing `DEST` is a reference).
 |---|---|
 | intake | sum of source file sizes (zip: uncompressed sizes from the central directory) |
 | repair | 0 (diagnose only); repaired copies are the user's manual step |
-| dedup | 0 on the same volume (rename); quarantine on another volume: losers' size |
+| dedup | 0 on the same volume (rename); quarantine on another volume: losers' size (default quarantine is `<root>/_duplicados` on each root's own volume, so 0; `space_plan.py` models this too) |
 | organize | 0 when `WORK` and `DEST` share a volume, else total planned bytes |
 | sensitive | 0 (rename / move in `DEST`) |
 | convert | sum of planned item sizes (backup keeps every original) + convert's own per-item 2x+1 GiB (per volume: backups + 2x biggest when they share one volume, SPEC 9.18; the apply-time estimate reads the plan items, not the DEST walk) |

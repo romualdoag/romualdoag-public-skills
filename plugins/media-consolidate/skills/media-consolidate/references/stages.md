@@ -22,7 +22,9 @@ is recorded skipped and the stages work directly on the given folders.
 are listed and files copied on N threads, with the journal/plan/manifest drain
 in config/plan order (byte-identical for any N); a manifest heartbeat re-emits
 the stderr progress line while a single huge file stalls the per-item ticks
-(stderr only, `MEDIA_QUIET` silences it).
+(stderr only, `MEDIA_QUIET` silences it). Archive members keep their planned
+mtime after extraction (`os.utime`), so the sibling `--min-age` gate sees the
+real member age instead of the extraction time.
 
 ## 1 repair (diagnose only, P-U2: whole-video decode)
 

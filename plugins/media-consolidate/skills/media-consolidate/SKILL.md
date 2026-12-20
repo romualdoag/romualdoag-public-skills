@@ -122,6 +122,7 @@ disposition (rename pre-selected), tiers. convert - accept the recorded defaults
 
 ```bash
 consolidate.py skip --state STATE STAGE --reason TEXT   # organize cannot be skipped
+consolidate.py accept --state STATE STAGE   # after apply exit 3: record decision to continue
 consolidate.py rescan --state STATE STAGE [stage options] [--quiet]
 consolidate.py undo --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
 # bare `undo --to STAGE` dry-runs (dry-run default); only `--confirm TOKEN` mutates.
