@@ -355,7 +355,9 @@ class KillResume(ScanCase):
         self.assertEqual(r.returncode, 130,
                          "a swallowed SIGINT must still exit 130, not finish with 0:\n"
                          + (r.stderr or "")[-2000:])
-        self.assertIn("Exception ignored in:", r.stderr,
+        # CPython 3.12 prints "Exception ignored in: <function ...>"; 3.13
+        # prints "Exception ignored on calling weakref callback ...".
+        self.assertIn("Exception ignored", r.stderr,
                       "the test did not reproduce the swallowed weakref/GC callback:\n"
                       + (r.stderr or "")[-2000:])
         self.assertIn("resume", r.stderr.lower())
