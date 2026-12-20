@@ -7,6 +7,13 @@ Order per item: ffmpeg writes a temp MP4 in the target folder (`-map_metadata 0 
 mode, mtime/atime (`os.utime`) and macOS birth time (`SetFile -d`, second precision) are restored.
 A lossy 3GPP `loci` atom created by ffmpeg is removed when the source had none.
 
+QuickTime `ilst` (c) atoms of the source (`©xyz`, `©mak`, `©mod`, ...) are kept byte-for-byte: after the
+exiftool pass, `_sync_ilst_items` replaces/inserts the source boxes in `moov/udta/meta/ilst` and fixes the
+enclosing box sizes plus `stco`/`co64` chunk offsets when `moov` precedes `mdat`. When the source carries
+make/model/location only as those atoms (no mdta `Keys` counterpart), `build_cmd` tells ffmpeg to skip its
+own `make`/`model`/`location` metadata copy, so no coarser `Keys:Location` or second `loci` is written next
+to the preserved `©xyz`. Parity stays strict: a really different location or make is still rejected.
+
 Parity gate (`parity.py`): every source tag (exiftool `-j -G1 -a -n`) must exist with an equal value in the
 output unless a row of `parity-allowlist.tsv` allows it (pattern, condition, reason). Track groups are matched by
 (handler type, index), not by TrackN. Stream checks (ffprobe): counts per type, size (+1 px if padded), SAR,

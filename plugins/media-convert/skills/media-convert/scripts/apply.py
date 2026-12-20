@@ -51,6 +51,7 @@ import os
 import re
 import shutil
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -701,7 +702,28 @@ def encoder_for(item, st, probe, hwaccel=None):
     return "libx265" if prof == "hevc" else "libx264"
 
 
-def build_cmd(ffmpeg, src, tmp, item, st, probe, hwaccel=None):
+def _ffmpeg_meta_clears(src_meta):
+    """ffmpeg tags to skip because the source has them only as QuickTime ilst (c) atoms.
+
+    ffmpeg maps ilst (c)mak/(c)mod/(c)xyz to mdta Keys (make/model/location) and adds a
+    lossy 3GPP loci copy of the location. When the source has no Keys counterpart, the
+    raw ilst atoms are byte-copied back after the encode (_sync_ilst_items), so the
+    ffmpeg-written copies would only duplicate or coarsen them (CONVERT-ILST #550).
+    """
+    if not src_meta:
+        return []
+    clears = []
+    if "ItemList:UserData_mak" in src_meta and "Keys:Make" not in src_meta:
+        clears.append("make")
+    if "ItemList:UserData_mod" in src_meta and "Keys:Model" not in src_meta:
+        clears.append("model")
+    keys_loc = any(k.startswith("Keys:") and ("Location" in k or "GPS" in k) for k in src_meta)
+    if "ItemList:GPSCoordinates" in src_meta and not keys_loc:
+        clears.append("location")
+    return clears
+
+
+def build_cmd(ffmpeg, src, tmp, item, st, probe, hwaccel=None, src_meta=None):
     """ffmpeg command for one item. hwaccel = backend name (or None = CPU).
 
     The hardware path swaps only the video encoder (same maps, filters, colour
@@ -799,8 +821,147 @@ def build_cmd(ffmpeg, src, tmp, item, st, probe, hwaccel=None):
             cmd += ["-c:a:%d" % i, "aac", "-b:a:%d" % i, audio_bitrate(int(a.get("channels") or 2))]
     if text_subs:
         cmd += ["-c:s", "mov_text"]
+    for k in _ffmpeg_meta_clears(src_meta):
+        cmd += ["-metadata", k + "="]
     cmd += ["-movflags", "+faststart+use_metadata_tags", "-f", "mp4", tmp]
     return cmd
+
+
+def _mp4_boxes(data, start, end):
+    """Yield (offset, size, type, header_size) for the ISO-BMFF boxes in data[start:end]."""
+    i = start
+    while i + 8 <= end:
+        size = int.from_bytes(data[i:i + 4], "big")
+        typ = bytes(data[i + 4:i + 8])
+        hdr = 8
+        if size == 1:
+            if i + 16 > end:
+                break
+            size = int.from_bytes(data[i + 8:i + 16], "big")
+            hdr = 16
+        elif size == 0:
+            size = end - i
+        if size < hdr or i + size > end:
+            break
+        yield i, size, typ, hdr
+        i += size
+
+
+def _mp4_child_start(data, box):
+    """First child byte of a box; `meta` is a FullBox with a 4-byte version/flags prefix."""
+    off, size, typ, hdr = box
+    if typ != b"meta":
+        return off + hdr
+    full = off + hdr + 4
+    if full + 8 <= off + size:
+        first = int.from_bytes(data[full:full + 4], "big")
+        if first >= 8 and full + first <= off + size:
+            return full
+    return off + hdr
+
+
+def _mp4_path(data, names):
+    """The boxes (offset, size, type, header) along moov/.../names, or None."""
+    path, start, end = [], 0, len(data)
+    for name in names:
+        found = None
+        for box in _mp4_boxes(data, start, end):
+            if box[2] == name:
+                found = box
+                break
+        if found is None:
+            return None
+        path.append(found)
+        start, end = _mp4_child_start(data, found), found[0] + found[1]
+    return path
+
+
+def _mp4_ilst(data):
+    """Path to the movie-level meta/ilst box (under udta, else directly under moov)."""
+    for names in ((b"moov", b"udta", b"meta", b"ilst"), (b"moov", b"meta", b"ilst")):
+        path = _mp4_path(data, names)
+        if path:
+            return path
+    return None
+
+
+def _shift_chunk_offsets(d, delta):
+    """Add delta to every stco/co64 entry inside moov (mdat moved after moov grew)."""
+    def walk(start, end):
+        for o, sz, t, h in _mp4_boxes(d, start, end):
+            if t in (b"stco", b"co64"):
+                step = 4 if t == b"stco" else 8
+                count = int.from_bytes(d[o + h + 4:o + h + 8], "big")
+                base = o + h + 8
+                for k in range(count):
+                    pos = base + k * step
+                    if pos + step > o + sz:
+                        break
+                    val = int.from_bytes(d[pos:pos + step], "big")
+                    struct.pack_into(">I" if step == 4 else ">Q", d, pos, val + delta)
+            elif t in (b"moov", b"trak", b"mdia", b"minf", b"stbl", b"edts", b"dinf", b"mvex"):
+                walk(o + h, o + sz)
+            elif t == b"meta":
+                walk(_mp4_child_start(d, (o, sz, t, h)), o + sz)
+    moov = next((x for x in _mp4_boxes(d, 0, len(d)) if x[2] == b"moov"), None)
+    if moov:
+        walk(_mp4_child_start(d, moov), moov[0] + moov[1])
+
+
+def _sync_ilst_items(src, tmp):
+    """Keep the source's QuickTime ilst (c) atoms (xyz/mak/mod...) byte-for-byte.
+
+    exiftool cannot write the unknown ItemList:UserData_mak/_mod items and rewrites the
+    (c)xyz GPS string at a coarser precision; ffmpeg's copy lands in mdta Keys plus a
+    3GPP loci atom. After the exiftool restore, every source (c) item replaces the
+    output's copy of the same fourcc (or is appended), and the enclosing box sizes plus
+    stco/co64 chunk offsets are fixed when moov precedes mdat. Returns notes (failures)
+    only when the source has (c) items and the output cannot hold them.
+    """
+    with open(src, "rb") as fh:
+        sdata = fh.read()
+    spath = _mp4_ilst(sdata)
+    if not spath:
+        return []
+    spath_ilst = spath[-1]
+    s_types, s_items = set(), []
+    for o, sz, t, h in _mp4_boxes(sdata, _mp4_child_start(sdata, spath_ilst), spath_ilst[0] + spath_ilst[1]):
+        if t.startswith(b"\xa9"):
+            s_types.add(t)
+            s_items.append(sdata[o:o + sz])
+    if not s_items:
+        return []
+    with open(tmp, "rb") as fh:
+        d = bytearray(fh.read())
+    dpath = _mp4_ilst(d)
+    if not dpath:
+        return ["ilst atoms cannot be kept: output has no moov/udta/meta/ilst"]
+    dilst = dpath[-1]
+    dstart = _mp4_child_start(d, dilst)
+    dend = dilst[0] + dilst[1]
+    children = list(_mp4_boxes(d, dstart, dend))
+    old = b"".join(bytes(d[o:o + sz]) for o, sz, t, h in children)
+    keep = b"".join(bytes(d[o:o + sz]) for o, sz, t, h in children if t not in s_types)
+    new = keep + b"".join(s_items)
+    if new == old:
+        return []
+    delta = len(new) - len(old)
+    d[dstart:dend] = new
+    if delta:
+        for off, size, typ, hdr in dpath:
+            new_size = size + delta
+            if hdr == 8:
+                if new_size >= 0x100000000:
+                    return ["ilst atoms cannot be kept: box %s would exceed 4 GiB" % typ.decode("latin-1")]
+                struct.pack_into(">I", d, off, new_size)
+            else:
+                struct.pack_into(">Q", d, off + 8, new_size)
+        # moov grows before mdat (faststart): every chunk offset into mdat moves by delta
+        if any(o > dilst[0] for o, sz, t, h in _mp4_boxes(d, 0, len(d)) if t == b"mdat"):
+            _shift_chunk_offsets(d, delta)
+    with open(tmp, "wb") as fh:
+        fh.write(d)
+    return []
 
 
 def restore_metadata(src, tmp, src_meta, out_meta):
@@ -817,6 +978,11 @@ def restore_metadata(src, tmp, src_meta, out_meta):
     loc = "UserData:LocationInformation"
     if loc not in src_meta and loc in exif_meta(tmp):
         _run_exiftool(["-q", "-overwrite_original", "-P", "-UserData:LocationInformation="], [tmp])
+    # 2c: keep the source's raw ilst (c) atoms (location/make/model byte-for-byte)
+    try:
+        notes += _sync_ilst_items(src, tmp)
+    except Exception as e:  # a malformed box is a failed check, never a pass or a crash
+        notes.append("ilst restore: %r" % (e,))
     return notes
 
 
@@ -1232,7 +1398,7 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
     apple = side_done = op = opk = tstat = added = None
     for attempt_n, backend in enumerate(attempts):
         w = []  # per-attempt warnings (a size_grew from a failed HW attempt must not leak into the CPU record)
-        cmd = build_cmd(ffmpeg, src, tmp, item, st, sp, hwaccel=backend)
+        cmd = build_cmd(ffmpeg, src, tmp, item, st, sp, hwaccel=backend, src_meta=src_meta)
         if cmd is None:
             warnings.append("hwaccel_fallback: %s has no usable device args; retried on CPU" % backend)
             continue  # attempts always ends with None (CPU)

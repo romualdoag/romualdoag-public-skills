@@ -5585,6 +5585,151 @@ def convert_535_tests():
 
 
 
+def _ilst_items_add(path):
+    """Synthetic phone-style QuickTime ilst atoms (©xyz/©mak/©mod) for #550 (no real data)."""
+    import struct
+    with open(path, "rb") as fh:
+        d = bytearray(fh.read())
+
+    def boxes(b, s, e):
+        i = s
+        while i < e:
+            sz, t = struct.unpack(">I4s", b[i:i + 8])
+            yield i, sz, t
+            i += sz
+
+    def item(tag, val):
+        data = struct.pack(">I4sII", 16 + len(val), b"data", 1, 0) + val
+        return struct.pack(">I4s", 8 + len(data), tag) + data
+
+    new = item(b"\xa9xyz", b"-10.0000-020.0000+005.000/") + item(b"\xa9mak", b"Apple") + item(b"\xa9mod", b"iPhone 99")
+
+    def find(b, s, e, names):
+        for i, sz, t in boxes(b, s, e):
+            if t == names[0]:
+                hdr = 12 if t == b"meta" else 8
+                if len(names) == 1:
+                    return [(i, sz, t)]
+                r = find(b, i + hdr, i + sz, names[1:])
+                if r:
+                    return [(i, sz, t)] + r
+        return None
+
+    chain = find(d, 0, len(d), [b"moov", b"udta", b"meta", b"ilst"])
+    assert chain, "no ilst in synthetic fixture"
+    il = chain[-1]
+    ins = il[0] + il[1]
+    mdat = [x for x in boxes(d, 0, len(d)) if x[2] == b"mdat"][0]
+    assert mdat[0] < chain[0][0], "moov must follow mdat"
+    for i, sz, t in chain:
+        struct.pack_into(">I", d, i, sz + len(new))
+    d[ins:ins] = new
+    with open(path, "wb") as fh:
+        fh.write(d)
+
+
+def convert_550_tests():
+    """CONVERT-ILST-MAKE-LOCATION (#550): Takeout phone videos keep their ilst atoms.
+
+    The source carries make/model/location only as QuickTime ilst items (©mak/©mod/©xyz).
+    ffmpeg maps them to mdta Keys plus a lossy 3GPP loci, exiftool cannot write
+    ItemList:UserData_mak/_mod and rewrites ©xyz at lower precision, so the strict parity
+    gate rejected every video (location changed, make/model lost). Fail-before on the old
+    code: the synthetic clip below is rejected with exactly those three messages.
+    """
+    import apply as ap
+    import parity as par
+
+    # ---------- pure parity stays strict: a real location/make change is still rejected
+    base = {"ItemList:GPSCoordinates": "-10 -20 5", "ItemList:UserData_mak": "Apple",
+            "ItemList:UserData_mod": "iPhone 99", "Track1:HandlerType": "vide"}
+    check(par.meta_parity(base, dict(base), {})[0] == [], "#550 equal ilst tags pass parity")
+    for key, val in (("ItemList:GPSCoordinates", "11 21 6"), ("ItemList:UserData_mak", "Other")):
+        fails, _ = par.meta_parity(base, dict(base, **{key: val}), {})
+        check(any(key in f for f in fails), "#550 changed %s is still rejected: %s" % (key, fails))
+    sp = {"streams": [{"codec_type": "video", "index": 0, "width": 160, "height": 90}],
+          "format": {"tags": {"location": "-10.0000-020.0000+005.000/", "make": "Apple", "model": "iPhone 99"}},
+          "chapters": []}
+    op = json.loads(json.dumps(sp))
+    op["format"]["tags"]["location"] = "-11.0000-021.0000+006.000/"
+    check(any("location" in f for f in par.stream_parity(sp, op, {})),
+          "#550 changed location format tag is still rejected")
+
+    # ---------- end-to-end synthetic phone clip (moov after mdat, MPEG-4 -> E1 reencode)
+    tmp = tempfile.mkdtemp(prefix="mconv-550-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        os.makedirs(lib)
+        src = os.path.join(lib, "phone.mp4")
+        make(src, ["-c:v", "mpeg4"], w=160, h=90, r=10, d=2)
+        _ilst_items_add(src)
+        old(src)
+        before = exif(src)
+        check(before.get("ItemList:UserData_mak") == "Apple"
+              and before.get("ItemList:UserData_mod") == "iPhone 99"
+              and before.get("ItemList:GPSCoordinates") == "-10 -20 5",
+              "#550 setup: source carries the ilst items: %s"
+              % {k: v for k, v in before.items() if "ItemList" in k})
+        before_ftags = ftags(src)
+        check(before_ftags.get("location") == "-10.0000-020.0000+005.000/"
+              and before_ftags.get("make") == "Apple" and before_ftags.get("model") == "iPhone 99",
+              "#550 setup: source ffprobe tags: %s" % before_ftags)
+        pd = os.path.join(tmp, "plan")
+        plan = scan([lib], pd, "--cache", "")
+        it = plan["items"][0]
+        check(it["class"] == "reencode" and it["rule"] == "E1",
+              "#550 setup: synthetic phone clip plans E1 reencode: %s/%s" % (it["class"], it["rule"]))
+        r = run_apply(pd, "--apply", "--accept-growth")
+        recs = [x for x in journal(pd) if x.get("op") == "convert"]
+        check(r.returncode == 0 and len(recs) == 1 and recs[0].get("status") == "done",
+              "#550 synthetic phone clip converts: rc=%s rec=%s"
+              % (r.returncode, [(x.get("status"), x.get("failures")) for x in recs]))
+        out = os.path.join(lib, it["target"])
+        after = exif(out)
+        check(after.get("ItemList:UserData_mak") == before.get("ItemList:UserData_mak")
+              and after.get("ItemList:UserData_mod") == before.get("ItemList:UserData_mod")
+              and after.get("ItemList:GPSCoordinates") == before.get("ItemList:GPSCoordinates"),
+              "#550 exiftool: make/model/location equal to source: %s vs %s"
+              % ({k: v for k, v in after.items() if "ItemList" in k},
+                 {k: v for k, v in before.items() if "ItemList" in k}))
+        after_ftags = ftags(out)
+        check(after_ftags.get("location") == before_ftags.get("location")
+              and after_ftags.get("make") == before_ftags.get("make")
+              and after_ftags.get("model") == before_ftags.get("model"),
+              "#550 ffprobe: make/model/location equal to source (no second location): %s"
+              % after_ftags)
+        check("UserData:LocationInformation" not in after,
+              "#550 no 3GPP loci duplicate when the source had only (c)xyz")
+        p_dec = sh(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-i", out, "-f", "null", "-"], ok=False)
+        check(p_dec.returncode == 0 and p_dec.stderr.strip() == "",
+              "#550 converted output decodes cleanly after ilst atom restore: %s" % p_dec.stderr[:200])
+
+        # ---------- a real location change is still rejected end to end
+        lib2 = os.path.join(tmp, "lib2")
+        os.makedirs(lib2)
+        src2 = os.path.join(lib2, "phone2.mp4")
+        make(src2, ["-c:v", "mpeg4"], w=160, h=90, r=10, d=2)
+        _ilst_items_add(src2)
+        old(src2)
+        pd2 = os.path.join(tmp, "plan2")
+        scan([lib2], pd2, "--cache", "")
+        snap2 = tree_state(lib2)
+        ap.HOOKS["after_restore"] = lambda t: sh(
+            ["exiftool", "-q", "-overwrite_original", "-ItemList:GPSCoordinates=-11.0000-021.0000+006.000/", t],
+            ok=False)
+        try:
+            rc2 = ap.main([pd2, "--apply", "--accept-growth"])
+        finally:
+            ap.HOOKS["after_restore"] = None
+        j2 = [x for x in journal(pd2) if x.get("op") == "convert"][-1]
+        check(rc2 == 1 and j2.get("status") == "rejected"
+              and any("location" in f or "GPSCoordinates" in f for f in j2.get("failures", []))
+              and tree_state(lib2) == snap2,
+              "#550 a real location change is still rejected, original untouched: %s" % j2.get("failures"))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def abbrev_287_tests():
     # #287: an abbreviated flag exits 2, never expands to the real flag
     # (argparse allow_abbrev=False). Parsing fails before any file is
@@ -5630,6 +5775,7 @@ if __name__ == "__main__":
         convert_467_470_tests()
         storage_move_tests()
         convert_535_tests()
+        convert_550_tests()
         n4b_tests()
         x03_tests()
         rollback_guard_tests()
