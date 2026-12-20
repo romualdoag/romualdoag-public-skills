@@ -1197,8 +1197,9 @@ def takeout_resolve_claims(claims):
         # re-match with the same D14 matcher (takeout_json_for on the wip branch
         # is exactly this precomputed composition; the main-branch homonym kept
         # the older in-folder semantics and must not be used here).
+        pre = takeout_precompute([tj])
         own = [p for p in paths
-               if takeout_json_for_precomputed(p, takeout_precompute([tj])) == tj]
+               if takeout_json_for_precomputed(p, pre) == tj]
         if len(own) == 1:
             out[own[0]] = tj
     return out
@@ -2049,14 +2050,16 @@ def pair_atoms(pool):
 
 def claim_takeout_jsons(atoms, names):
     """Each Takeout json belongs to exactly the file it names; shared claims -> the file whose
-    full name (with extension) it carries, else nobody (returned as ambiguous)."""
+    full name (with extension) it carries, else nobody (returned as ambiguous). The folder's
+    Takeout index is built ONCE and reused for every atom (#509)."""
     claims = defaultdict(list)
+    pre = takeout_precompute(names)
     for a in atoms:
         p = a["path"]
-        tj = takeout_json_for(p, names)
+        tj = takeout_json_for_precomputed(p, pre)
         if not tj and has_nsfw_marker(os.path.basename(p)):
-            tj = takeout_json_for(os.path.join(os.path.dirname(p),
-                                                  strip_nsfw_marker(os.path.basename(p))), names)
+            tj = takeout_json_for_precomputed(os.path.join(os.path.dirname(p),
+                                                          strip_nsfw_marker(os.path.basename(p))), pre)
         if tj:
             claims[tj].append(a)
     ambiguous = []
@@ -2073,9 +2076,29 @@ def claim_takeout_jsons(atoms, names):
     return ambiguous
 
 
-def sidecar_claimants(name, atoms):
-    """Atoms a .xmp/.aae sidecar may belong to: exact `name.ext.xmp`, else by stem."""
+def sidecar_claimant_index(atoms):
+    """Lookup tables for sidecar_claimants: exact stripped folder name and stem ->
+    atoms in their original order (built once per folder, #509)."""
+    by_name = defaultdict(list)
+    by_stem = defaultdict(list)
+    for a in atoms:
+        by_name[nfc(strip_nsfw_marker(os.path.basename(a["path"]))).lower()].append(a)
+        by_stem[a["stem"]].append(a)
+    return by_name, by_stem
+
+
+def sidecar_claimants(name, atoms, index=None):
+    """Atoms a .xmp/.aae sidecar may belong to: exact `name.ext.xmp`, else by stem.
+    `index` is sidecar_claimant_index(atoms) built once per folder; without it the
+    original per-sidecar scan runs, so single-name callers keep the same interface."""
     inner = os.path.splitext(nfc(strip_nsfw_marker(name)).lower())[0]
+    if index is not None:
+        by_name, by_stem = index
+        exact = by_name.get(inner)
+        if exact:
+            return list(exact)
+        st = re.sub(r"^img_o(\d+)$", r"img_\1", inner)  # Apple IMG_O1234.AAE -> IMG_1234
+        return list(by_stem.get(st, ()))
     exact = [a for a in atoms
              if nfc(strip_nsfw_marker(os.path.basename(a["path"]))).lower() == inner]
     if exact:
@@ -2285,7 +2308,8 @@ def build_units(dirs, meta, tz, no_read=frozenset(), roots=None):
             atoms_by_path[p] = atoms[-1]
         amb_json = claim_takeout_jsons(atoms, list(side))
         ctx[d] = {"side": side, "atoms": atoms, "amb": amb_json, "key": album_key(d, roots),
-                  "used_json": {a["takeout_name"] for a in atoms if a["takeout_name"]}}
+                  "used_json": {a["takeout_name"] for a in atoms if a["takeout_name"]},
+                  "side_index": sidecar_claimant_index(atoms)}
     xjson, xamb = claim_cross_part_takeouts(ctx)
     for d, c in ctx.items():
         # Takeout times are grouping evidence: read them after every claim,
@@ -2352,7 +2376,7 @@ def build_units(dirs, meta, tz, no_read=frozenset(), roots=None):
         for name in sorted(side):
             if name in used or _ext(name) == "json":
                 continue
-            cl = sidecar_claimants(name, atoms)
+            cl = sidecar_claimants(name, atoms, c.get("side_index"))
             if not cl:
                 continue
             owner = None

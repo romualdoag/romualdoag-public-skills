@@ -2904,6 +2904,8 @@ def run(work):
         print("skip real-model test (onnxruntime or verified weights absent)")
 
     apply_tests(work)
+    undo_tmp_ownership_tests(work)
+    takeout_index_tests(work)
     sec_r02_tests(work)
     date_tests(work)
     exclusion_tests(work)
@@ -4132,6 +4134,377 @@ def apply_tests(work):
     check("--dest inside a Photos library refused", r.returncode != 0 and snap(lib) == before)
     r = run_apply([plan, "--disposition", "rename", "--tiers", "safe"])
     check("--tiers refuses `safe`", r.returncode != 0)
+
+
+def undo_tmp_ownership_tests(work):
+    """SEC-R02-07 (#493): undo removes only the tokenized temp path registered
+    by apply; legacy journals never delete an unknown
+    `<dst>.media-sensitive-tmp`; apply's copy path uses a unique O_EXCL temp."""
+    import undo as und  # noqa: F401 - imported for parity with other unit checks
+    base = os.path.join(work, "undo493")
+    os.makedirs(base)
+
+    def pending_rec(srcp, dstp, tmp=None):
+        st = os.stat(srcp)
+        rec = {"action": "pending", "dir": "apply", "disposition": "move",
+               "unit": "u1", "role": "still", "src": srcp, "dst": dstp,
+               "sha256": sha_of(srcp), "size": st.st_size, "time": "2026-01-01T00:00:00"}
+        if tmp is not None:
+            rec["tmp"] = tmp
+        return rec
+
+    # legacy pending: pre-existing user file at the old fixed suffix is preserved + reported
+    w = os.path.join(base, "legacy_file")
+    os.makedirs(w)
+    src = put(w, "src.jpg", b"intact-src")
+    dst = os.path.join(w, "dst.jpg")
+    user = dst + ".media-sensitive-tmp"
+    with open(user, "wb") as fh:
+        fh.write(b"PRE-EXISTING USER FILE")
+    jr = os.path.join(w, "journal.jsonl")
+    with open(jr, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(pending_rec(src, dst)) + "\n")
+    r = run_undo([jr])
+    check("undo493: legacy pending preserves user <dst>.media-sensitive-tmp and reports",
+          r.returncode != 0 and os.path.isfile(user) and not os.path.islink(user)
+          and open(user, "rb").read() == b"PRE-EXISTING USER FILE"
+          and not os.path.exists(dst) and open(src, "rb").read() == b"intact-src"
+          and "kept" in (r.stdout + r.stderr),
+          "rc=%s out=%s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+
+    # legacy pending: a planted symlink at the fixed suffix is preserved, never followed
+    w = os.path.join(base, "legacy_link")
+    os.makedirs(w)
+    src = put(w, "src.jpg", b"intact-src")
+    dst = os.path.join(w, "dst.jpg")
+    victim = put(w, "victim.txt", b"SECRET-VICTIM")
+    user = dst + ".media-sensitive-tmp"
+    try:
+        os.symlink(victim, user)
+        have_link = True
+    except OSError:
+        have_link = False
+    if have_link:
+        jr = os.path.join(w, "journal.jsonl")
+        with open(jr, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(pending_rec(src, dst)) + "\n")
+        r = run_undo([jr])
+        check("undo493: legacy pending preserves fixed-suffix symlink, target intact",
+              r.returncode != 0 and os.path.islink(user)
+              and open(victim, "rb").read() == b"SECRET-VICTIM"
+              and "kept" in (r.stdout + r.stderr),
+              "rc=%s out=%s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+    else:
+        print("skip undo493 legacy symlink case (cannot create symlinks here)")
+        check("undo493: legacy pending preserves fixed-suffix symlink (symlink unavailable: skipped)", True)
+
+    # legacy pending with equal SHA still removes dst (normal copy-undo flow)
+    w = os.path.join(base, "legacy_sha")
+    os.makedirs(w)
+    data = b"same-copy-bytes"
+    src = put(w, "src.jpg", data)
+    dst = put(w, "dst.jpg", data)
+    user = dst + ".media-sensitive-tmp"
+    with open(user, "wb") as fh:
+        fh.write(b"USER")
+    jr = os.path.join(w, "journal.jsonl")
+    with open(jr, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(pending_rec(src, dst)) + "\n")
+    r = run_undo([jr])
+    check("undo493: legacy pending with equal SHA removes dst, keeps source and unknown suffix",
+          r.returncode == 0 and not os.path.exists(dst)
+          and os.path.isfile(src) and open(src, "rb").read() == data
+          and os.path.isfile(user) and open(user, "rb").read() == b"USER",
+          "rc=%s out=%s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+
+    # legacy pending move-back (dst present, src missing) still restores src
+    w = os.path.join(base, "legacy_moveback")
+    os.makedirs(w)
+    data = b"moved-bytes"
+    src = os.path.join(w, "src.jpg")
+    dst = put(w, "dst.jpg", data)
+    # sha in pending must match dst: build from a temp file then remove it
+    tmp_src = put(w, "_ref.jpg", data)
+    rec = pending_rec(tmp_src, dst)
+    rec["src"] = src
+    os.unlink(tmp_src)
+    jr = os.path.join(w, "journal.jsonl")
+    with open(jr, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec) + "\n")
+    r = run_undo([jr])
+    check("undo493: legacy pending move-back restores src when dst is intact",
+          r.returncode == 0 and os.path.isfile(src) and not os.path.exists(dst)
+          and open(src, "rb").read() == data,
+          "rc=%s out=%s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+
+    # new pending: removes only the registered tokenized temp; user files stay
+    w = os.path.join(base, "registered")
+    os.makedirs(w)
+    src = put(w, "src.jpg", b"intact-src")
+    dst = os.path.join(w, "dst.jpg")
+    tmp = dst + ".media-sensitive-0123456789abcdef.tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(b"partial-copy")
+    fixed_user = dst + ".media-sensitive-tmp"
+    with open(fixed_user, "wb") as fh:
+        fh.write(b"PRE-EXISTING USER FILE")
+    other_tmp = dst + ".media-sensitive-fedcba9876543210.tmp"
+    with open(other_tmp, "wb") as fh:
+        fh.write(b"UNRELATED USER FILE")
+    jr = os.path.join(w, "journal.jsonl")
+    with open(jr, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(pending_rec(src, dst, tmp=tmp)) + "\n")
+    r = run_undo([jr])
+    check("undo493: registered tokenized temp is cleaned, user temps untouched",
+          r.returncode == 0 and not os.path.lexists(tmp)
+          and os.path.isfile(fixed_user)
+          and open(fixed_user, "rb").read() == b"PRE-EXISTING USER FILE"
+          and os.path.isfile(other_tmp)
+          and open(other_tmp, "rb").read() == b"UNRELATED USER FILE"
+          and open(src, "rb").read() == b"intact-src" and not os.path.exists(dst),
+          "rc=%s out=%s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+
+    # new pending with a symlink at the registered tmp path: keep, report, never follow
+    w = os.path.join(base, "registered_link")
+    os.makedirs(w)
+    src = put(w, "src.jpg", b"intact-src")
+    dst = os.path.join(w, "dst.jpg")
+    victim = put(w, "victim.txt", b"SECRET-VICTIM")
+    tmp = dst + ".media-sensitive-0123456789abcdef.tmp"
+    try:
+        os.symlink(victim, tmp)
+        have_link = True
+    except OSError:
+        have_link = False
+    if have_link:
+        jr = os.path.join(w, "journal.jsonl")
+        with open(jr, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(pending_rec(src, dst, tmp=tmp)) + "\n")
+        r = run_undo([jr])
+        check("undo493: registered temp symlink is kept (not followed), reported",
+              r.returncode != 0 and os.path.islink(tmp)
+              and open(victim, "rb").read() == b"SECRET-VICTIM"
+              and "kept" in (r.stdout + r.stderr),
+              "rc=%s out=%s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+    else:
+        print("skip undo493 registered symlink case (cannot create symlinks here)")
+        check("undo493: registered temp symlink kept (symlink unavailable: skipped)", True)
+
+    # apply copy path: unique tokenized temp does not collide with the old fixed suffix
+    w = os.path.join(base, "copy_unique")
+    os.makedirs(w)
+    data = b"copy-unique-bytes"
+    src = put(w, "src.jpg", data)
+    dst = os.path.join(w, "out", "dst.jpg")
+    os.makedirs(os.path.dirname(dst))
+    fixed_user = dst + ".media-sensitive-tmp"
+    with open(fixed_user, "wb") as fh:
+        fh.write(b"PRE-EXISTING USER FILE")
+    real_same = ap.same_device
+    err = None
+    ap.same_device = lambda a, b: False
+    try:
+        ap.move_file(src, dst, hashlib.sha256(data).hexdigest())
+    except Exception as exc:  # noqa: BLE001 - report as check failure
+        err = exc
+    finally:
+        ap.same_device = real_same
+    left = sorted(os.listdir(os.path.dirname(dst)))
+    check("undo493: apply copy uses unique tokenized temp, leaves fixed-suffix user file",
+          err is None and os.path.isfile(dst) and open(dst, "rb").read() == data
+          and not os.path.exists(src) and open(fixed_user, "rb").read() == b"PRE-EXISTING USER FILE"
+          and left == ["dst.jpg", "dst.jpg.media-sensitive-tmp"],
+          "err=%r left=%s" % (err, left))
+
+    # pre-planted symlink at the generated tokenized temp name: O_EXCL refuses, never follows
+    w = os.path.join(base, "copy_planted")
+    os.makedirs(w)
+    data = b"planted-bytes"
+    src = put(w, "src.jpg", data)
+    dst = os.path.join(w, "dst.jpg")
+    victim = put(w, "victim.txt", b"SECRET-VICTIM")
+    secrets_mod = getattr(ap, "secrets", None)
+    make_tmp = getattr(ap, "make_tmp_path", None)
+    if secrets_mod is None or make_tmp is None:
+        check("undo493: pre-planted tokenized-temp symlink refused by O_EXCL, not followed",
+              False, "missing tokenized temp helpers")
+    else:
+        real_same, real_token = ap.same_device, secrets_mod.token_hex
+        err = None
+        planted = None
+        ap.same_device = lambda a, b: False
+        secrets_mod.token_hex = lambda n: "0123456789abcdef"
+        try:
+            planted = make_tmp(dst)
+            try:
+                os.symlink(victim, planted)
+            except OSError:
+                planted = None
+            if planted is None:
+                print("skip undo493 O_EXCL symlink case (cannot create symlinks here)")
+                check("undo493: pre-planted tokenized-temp symlink refused (symlink unavailable: skipped)", True)
+            else:
+                try:
+                    ap.move_file(src, dst, hashlib.sha256(data).hexdigest())
+                except Exception as exc:  # noqa: BLE001 - report as check failure
+                    err = exc
+                check("undo493: pre-planted tokenized-temp symlink refused by O_EXCL, not followed",
+                      isinstance(err, RuntimeError) and "temporary file exists" in str(err)
+                      and os.path.islink(planted) and open(victim, "rb").read() == b"SECRET-VICTIM"
+                      and not os.path.exists(dst) and os.path.isfile(src)
+                      and open(src, "rb").read() == data,
+                      "err=%r planted=%s" % (err, planted))
+        finally:
+            ap.same_device, secrets_mod.token_hex = real_same, real_token
+
+    # killed apply journals the exact tokenized temp; undo resolves the pending run
+    w = os.path.join(base, "killed_apply")
+    lib, out = os.path.join(w, "lib"), os.path.join(w, "out")
+    os.makedirs(out)
+    put(lib, "a.jpg", b"a-bytes")
+    put(lib, "b.jpg", b"b-bytes")
+    plan = os.path.join(out, "plan.json")
+    mkplan(plan, lib, [("sensitive", [("a.jpg", "image")], [], {}),
+                       ("sensitive", [("b.jpg", "image")], [], {})])
+    jr = os.path.join(out, "journal.jsonl")
+    env = dict(os.environ, MEDIA_SENSITIVE_APPLY_KILL_AFTER="1")
+    r = sh([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), plan,
+            "--disposition", "rename", "--apply", "--progress", "off"], env=env)
+    recs = [json.loads(l) for l in open(jr, encoding="utf-8") if l.strip()]
+    pend = [x for x in recs if x.get("action") == "pending"]
+    owned = [x for x in pend if isinstance(x.get("tmp"), str)
+             and ap.is_own_tmp_path(x["dst"], x["tmp"])]
+    check("undo493: killed apply pending records carry unique tokenized tmp paths",
+          r.returncode == 1 and len(pend) == 2 and len(owned) == 2
+          and len({x["tmp"] for x in owned}) == 2
+          and all(x["tmp"] != x["dst"] + ".media-sensitive-tmp" for x in owned),
+          "rc=%s pend=%r" % (r.returncode, pend))
+    ru = run_undo([jr, "--progress", "off"])
+    check("undo493: undo resolves killed apply run and restores originals",
+          ru.returncode == 0 and os.path.isfile(os.path.join(lib, "a.jpg"))
+          and os.path.isfile(os.path.join(lib, "b.jpg"))
+          and not os.path.exists(os.path.join(lib, "a.nsfw.jpg"))
+          and open(os.path.join(lib, "a.jpg"), "rb").read() == b"a-bytes"
+          and open(os.path.join(lib, "b.jpg"), "rb").read() == b"b-bytes",
+          "rc=%s out=%s" % (ru.returncode, (ru.stdout + ru.stderr)[-300:]))
+
+
+def takeout_index_tests(work):
+    """#509: the Takeout matcher index is built once per folder by
+    build_units/claim_takeout_jsons and stem_groups, with identical claims."""
+    import medialib as ml
+    import scan as sc
+    from collections import defaultdict
+
+    d = os.path.join(work, "tk509_flat")
+    os.makedirs(d)
+    n = 2000
+    media = [(d, os.path.join(d, "IMG_%05d.jpg" % i)) for i in range(n)]
+    side = {"IMG_%05d.jpg.json" % i: (d, os.path.join(d, "IMG_%05d.jpg.json" % i))
+            for i in range(n)}
+    real_pre = ml.takeout_precompute
+    calls = []
+
+    def spy_pre(names):
+        calls.append(1)
+        return real_pre(names)
+
+    ml.takeout_precompute = spy_pre
+    try:
+        units, others, _stats = ml.build_units({d: {"media": media, "side": side}}, {}, None)
+    finally:
+        ml.takeout_precompute = real_pre
+    check("509: build_units builds the Takeout index once for a 2000-file flat folder",
+          len(calls) == 1 and len(units) == n and not others
+          and all(u["takeout"] == u["main"] + ".json" for u in units),
+          "calls=%d units=%d others=%d" % (len(calls), len(units), len(others)))
+
+    # batching keeps claims/ambiguous identical to direct matcher calls
+    names = ["A.jpg.json", "A.jpg.supplemental-metadata (1).json",
+             "B.jpg.supplemental-metadata.json", "C.jpg(1).json",
+             "C.jpg.supplemental-metadata.json"]
+    atoms = [{"path": os.path.join(d, nm), "takeout_name": None}
+             for nm in ("A.jpg", "A (1).jpg", "B.nsfw.jpg", "C.jpg", "C (1).jpg")]
+    ref_atoms = [{"path": a["path"], "takeout_name": None} for a in atoms]
+    ref_claims = defaultdict(list)
+    for a in ref_atoms:
+        p = a["path"]
+        tj = ml.takeout_json_for(p, names)
+        if not tj and ml.has_nsfw_marker(os.path.basename(p)):
+            tj = ml.takeout_json_for(os.path.join(os.path.dirname(p),
+                                                  ml.strip_nsfw_marker(os.path.basename(p))), names)
+        if tj:
+            ref_claims[tj].append(a)
+    ref_amb = []
+    for tj, xs in sorted(ref_claims.items()):
+        if len(xs) > 1:
+            low = ml.nfc(tj).lower()
+            xs = [a for a in xs if any(low.startswith(ml.nfc(b).lower() + ".") for b in
+                                       (os.path.basename(a["path"]),
+                                        ml.strip_nsfw_marker(os.path.basename(a["path"]))))]
+        if len(xs) == 1:
+            xs[0]["takeout_name"] = tj
+        else:
+            ref_amb.append(tj)
+    amb = ml.claim_takeout_jsons(atoms, names)
+    check("509: batched claim_takeout_jsons keeps the same claims and ambiguous list",
+          amb == ref_amb
+          and [a["takeout_name"] for a in atoms] == [a["takeout_name"] for a in ref_atoms],
+          "amb=%r ref=%r atoms=%r ref=%r" % (
+              amb, ref_amb, [a["takeout_name"] for a in atoms],
+              [a["takeout_name"] for a in ref_atoms]))
+
+    # sidecar_claimants index returns the same ordered atoms as the scan path
+    atoms2 = [{"path": os.path.join(d, nm), "stem": ml.base_stem(os.path.join(d, nm))}
+              for nm in ("A.jpg", "A.nsfw.jpg", "IMG_1234.HEIC", "B.jpg")]
+    probes = ("A.jpg.xmp", "A.xmp", "img_1234.xmp", "IMG_O1234.AAE", "B.nsfw.jpg.xmp", "none.xmp")
+    idx_fn = getattr(ml, "sidecar_claimant_index", None)
+    if idx_fn is None:
+        check("509: sidecar_claimants index matches the per-sidecar scan", False,
+              "missing sidecar_claimant_index")
+    else:
+        idx = idx_fn(atoms2)
+        check("509: sidecar_claimants index matches the per-sidecar scan",
+              all([a["path"] for a in ml.sidecar_claimants(nm, atoms2, index=idx)]
+                  == [a["path"] for a in ml.sidecar_claimants(nm, atoms2)] for nm in probes))
+
+    # stem_groups builds the folder index once for 1000 media + 1000 JSON files
+    sg_files = []
+    for i in range(1000):
+        sg_files.append((d, os.path.join(d, "S_%05d.jpg" % i)))
+        sg_files.append((d, os.path.join(d, "S_%05d.jpg.json" % i)))
+    calls.clear()
+    ml.takeout_precompute = spy_pre
+    try:
+        groups = sc.stem_groups(sg_files)
+    finally:
+        ml.takeout_precompute = real_pre
+    check("509: stem_groups builds the Takeout index once per folder (1000 media+JSON)",
+          len(calls) == 1 and len(groups) == 1000
+          and all(len(g["sidecars"]) == 1 and g["sidecars"][0] == g["members"][0] + ".json"
+                  for g in groups),
+          "calls=%d groups=%d" % (len(calls), len(groups)))
+
+    # find_excluded reuses precomputed groups instead of rebuilding them
+    rdir = os.path.join(work, "tk509_reuse")
+    put(rdir, "r1.jpg", b"r1")
+    put(rdir, "r1.jpg.json", b"{}")
+    rf = [(rdir, os.path.join(rdir, "r1.jpg")), (rdir, os.path.join(rdir, "r1.jpg.json"))]
+    rg = sc.stem_groups(rf)
+    real_sg, real_exif = sc.stem_groups, sc.exiftool_batched
+    sg_calls = []
+    sc.stem_groups = lambda files: sg_calls.append(1) or real_sg(files)
+    sc.exiftool_batched = lambda *a, **k: {}
+    try:
+        try:
+            sc.find_excluded(rf, cache=None, min_age_s=0, groups=rg)
+            reused = not sg_calls
+        except TypeError:
+            reused = False
+    finally:
+        sc.stem_groups, sc.exiftool_batched = real_sg, real_exif
+    check("509: find_excluded reuses precomputed stem_groups (no rebuild)", reused,
+          "sg_calls=%d" % len(sg_calls))
 
 
 def sec_r02_tests(work):

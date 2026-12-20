@@ -45,6 +45,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shutil
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -239,9 +240,36 @@ def _copy_excl(src, dst):
         os.fsync(fo.fileno())
 
 
-def move_file(src, dst, digest):
+TMP_MID = ".media-sensitive-"
+TMP_SUFFIX = ".tmp"
+
+
+def make_tmp_path(dst):
+    """Unique tokenized temp name beside dst (SEC-R02-07 #493: never the old
+    predictable `<dst>.media-sensitive-tmp` suffix)."""
+    return dst + TMP_MID + secrets.token_hex(8) + TMP_SUFFIX
+
+
+def is_own_tmp_path(dst, tmp):
+    """True only for our tokenized temp name in dst's own directory."""
+    if not isinstance(tmp, str) or not tmp:
+        return False
+    dst_dir = os.path.dirname(os.path.abspath(dst))
+    tmp_dir = os.path.dirname(os.path.abspath(tmp))
+    if dst_dir != tmp_dir:
+        return False
+    prefix = os.path.basename(dst) + TMP_MID
+    base = os.path.basename(tmp)
+    if not (base.startswith(prefix) and base.endswith(TMP_SUFFIX)):
+        return False
+    return len(base) > len(prefix) + len(TMP_SUFFIX)
+
+
+def move_file(src, dst, digest, tmp=None):
     """Never overwrites (atomic: os.link fails if dst exists, even if it appears mid-run); verifies
-    SHA-256 at the destination before the source is removed. Raises on failure."""
+    SHA-256 at the destination before the source is removed. Raises on failure.
+    `tmp`: pre-recorded tokenized temp path (the pending journal entry owns it);
+    without one, a fresh unique name is generated. Creation is always O_EXCL."""
     ml.refuse_if_photos_library(src, what="source")
     ml.refuse_if_photos_library(dst, what="destination")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -254,7 +282,10 @@ def move_file(src, dst, digest):
                 raise RuntimeError("SHA-256 differs after move: %s" % dst)
             os.unlink(src)
             return
-        tmp = dst + ".media-sensitive-tmp"
+        if tmp is None:
+            tmp = make_tmp_path(dst)
+        elif not is_own_tmp_path(dst, tmp):
+            raise RuntimeError("temporary path is not beside the target: %s" % tmp)
         try:
             _copy_excl(src, tmp)  # 'x': never reuses a stray tmp
         except FileExistsError:
@@ -514,15 +545,20 @@ def emit_progress(enabled, msg):
             pass
 
 
-def apply_unit_pairs(u, pairs):
+def apply_unit_pairs(u, pairs, tmp_paths=None):
     """Move every file of one unit; a failure rolls the unit back. Returns
     (done_pairs, None) or (None, error). No journal writes here: the caller
     drains workers in submission order and writes the journal serially, so the
-    journal (and mapping.csv) is byte-identical for any --jobs N."""
+    journal (and mapping.csv) is byte-identical for any --jobs N.
+    `tmp_paths`: {dst: tokenized temp path} recorded in the pending entries."""
     done = []
     try:
         for f, d in pairs:
-            move_file(f["path"], d, f["sha256"])
+            tmp = (tmp_paths or {}).get(d)
+            if tmp is None:
+                move_file(f["path"], d, f["sha256"])
+            else:
+                move_file(f["path"], d, f["sha256"], tmp)
             done.append((f, d))
             _kill_hit()
     except Exception as e:  # noqa: BLE001 - roll the unit back
@@ -580,13 +616,17 @@ def uncovered_pendings(recs):
 
 
 def _pending_evidence(r):
-    """Why a pending intention needs undo before any re-run (None = no trace)."""
+    """Why a pending intention needs undo before any re-run (None = no trace).
+    Only a tokenized temp registered in the pending record counts: the old
+    predictable `<dst>.media-sensitive-tmp` suffix is never asserted as ours
+    (SEC-R02-07 #493)."""
     if os.path.lexists(r["dst"]):
         return "target exists: %s" % r["dst"]
     if not os.path.exists(r["src"]):
         return "source is gone: %s" % r["src"]
-    if os.path.lexists(r["dst"] + ".media-sensitive-tmp"):
-        return "temporary file left behind: %s" % (r["dst"] + ".media-sensitive-tmp")
+    tmp = r.get("tmp")
+    if isinstance(tmp, str) and is_own_tmp_path(r["dst"], tmp) and os.path.lexists(tmp):
+        return "temporary file left behind: %s" % tmp
     return None
 
 
@@ -596,8 +636,8 @@ def compact_covered_pendings(journal):
 
     Also drops `pending` lines with no filesystem trace (#292): a unit that
     failed and rolled back cleanly leaves intentions without completions, but
-    `_pending_evidence` is None (target gone, source back, no tmp) so no undo
-    is needed and a complete journal must not keep them as unresolved.
+    `_pending_evidence` is None (target gone, source back, no registered tmp)
+    so no undo is needed and a complete journal must not keep them as unresolved.
 
     Crash-safe: the rewrite goes to a temp file (flush + fsync) + atomic
     os.replace, so an interruption leaves the previous valid journal behind.
@@ -803,13 +843,17 @@ def main(argv=None):
         else:
             # WAL (#225): the intention of every file is durable (flush +
             # fsync) BEFORE the first move, in plan order, for any --jobs N.
+            # #493: each intention also records the exact tokenized temp path
+            # the copy path may create, so undo can clean only its own temp.
             assert jf is not None  # --apply always opens the journal above
+            tmp_paths = {}
             for u, pairs in todo:
                 for f, d in pairs:
+                    tmp_paths[d] = make_tmp_path(d)
                     rec = {"action": "pending", "dir": "apply", "disposition": a.disposition,
                            "unit": u["id"], "role": f["role"],
                            "src": f["path"], "dst": d, "sha256": f["sha256"],
-                           "size": f["size"], "time": now()}
+                           "size": f["size"], "tmp": tmp_paths[d], "time": now()}
                     if dest:
                         rec["dest_root"] = os.path.join(dest, FOLDER)
                     if quarantine_root:
@@ -823,10 +867,10 @@ def main(argv=None):
             if jobs > 1 and len(todo) > 1:
                 with ThreadPoolExecutor(max_workers=min(jobs, len(todo)),
                                         thread_name_prefix="apply") as ex:
-                    futs = [ex.submit(apply_unit_pairs, u, pairs) for u, pairs in todo]
+                    futs = [ex.submit(apply_unit_pairs, u, pairs, tmp_paths) for u, pairs in todo]
                     ordered = [f.result() for f in futs]
             else:
-                ordered = [apply_unit_pairs(u, pairs) for u, pairs in todo]
+                ordered = [apply_unit_pairs(u, pairs, tmp_paths) for u, pairs in todo]
             for (u, pairs), (done, err) in zip(todo, ordered):
                 if err is not None:
                     refused.append((u, "failed and rolled back: %s" % err))
