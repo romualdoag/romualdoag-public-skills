@@ -110,6 +110,13 @@ Checks:
      "deletes before recording" (suggestions are recorded first, then the export is
      deleted); the README must not claim `revisar` requires the detector or a suggestive
      detector.
+  27. CI label triggers (#499): tests.yml pull_request.types includes labeled
+     and unlabeled, so adding/removing ci-full re-runs and recomputes the scope
+  28. CI detect fail-closed (#500): detect.sh rejects invalid/stale base or head
+     commits and git diff failures (non-zero, never plugins=[]); real diffs map
+     only affected plugins; empty and docs-only diffs keep the CI-FAST path
+  29. launcher gate (#502): check_repo runs tools/launcher/test_launcher.py
+     (G1-G6 consent/dry-run/log/purge/offline checks) in repo-check and run.sh
   Python 3.9+ standard library only.
 """
 import ast
@@ -1132,6 +1139,222 @@ def check_evals_ci_gate():
         fail("evals check.sh gate failed: %s" % (tail or ("exit %d" % rc)))
 
 
+def check_ci_label_events():
+    """CI-LABEL-UNLABEL (#499): removing the ci-full label must re-run the workflow.
+
+    tests.yml documents that adding/removing ci-full recomputes the scope, so
+    pull_request.types must include both `labeled` and `unlabeled`: the default
+    PR types omit label events, and removing the label would otherwise leave
+    the previous full-scope run as the latest status. Parses the
+    on.pull_request block of tests.yml.
+    """
+    where = ".github/workflows/tests.yml"
+    path = os.path.join(ROOT, ".github", "workflows", "tests.yml")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as exc:
+        fail("missing or unreadable %s (%s)" % (where, exc))
+        return
+    m = re.search(r"(?m)^  pull_request:\s*(?:#.*)?$", text)
+    if not m:
+        fail("%s: no pull_request trigger (removing ci-full cannot re-run)" % where)
+        return
+    rest = text[m.end():]
+    nxt = re.search(r"(?m)^(?:  [A-Za-z_][A-Za-z0-9_-]*:|[A-Za-z_])", rest)
+    block = rest[:nxt.start()] if nxt else rest
+    tm = re.search(r"(?m)^    types:\s*(.*)$", block)
+    kinds = []
+    if tm:
+        value = tm.group(1).split("#", 1)[0].strip()
+        if value.startswith("["):
+            kinds = [x.strip().strip("'\"")
+                     for x in value.strip("[]").split(",") if x.strip()]
+        elif value:
+            kinds = [value.strip("'\"")]
+        else:
+            for line in block[tm.end():].splitlines():
+                bm = re.match(r"^\s{6}-\s*['\"]?([A-Za-z0-9_-]+)", line)
+                if bm:
+                    kinds.append(bm.group(1))
+                elif line.strip() and not line.lstrip().startswith("#"):
+                    break
+    if not kinds:
+        fail("%s: pull_request.types missing/empty; the default types omit label "
+             "events (need labeled and unlabeled)" % where)
+        return
+    for event in ("labeled", "unlabeled"):
+        if event not in kinds:
+            fail("%s: pull_request.types lacks %r (adding/removing ci-full would "
+                 "not re-run the workflow): %r" % (where, event, kinds))
+
+
+def check_ci_detect_fail_closed():
+    """CI-DETECT-FAIL-OPEN (#500): PR detect fails closed, keeps docs fast path.
+
+    Runs tests/ci/detect.sh in a synthetic git repo. Nonexistent BASE/HEAD
+    commits and an unresolvable diff (unrelated histories: valid SHAs, git diff
+    exits non-zero) must fail non-zero with stderr, never write plugins=[].
+    A real diff maps only the affected plugin; a legitimate empty diff and a
+    docs-only diff stay rc=0 with plugins=[] and full=false (CI-FAST).
+    """
+    bash = shutil.which("bash") or "bash"
+    tmp = tempfile.mkdtemp(prefix="detect-ci-check-")
+    try:
+        repo = os.path.join(tmp, "repo")
+        os.makedirs(os.path.join(repo, "tests", "ci"))
+        for name in ("detect.sh", "detect-plugins.sh"):
+            shutil.copyfile(os.path.join(ROOT, "tests", "ci", name),
+                            os.path.join(repo, "tests", "ci", name))
+
+        def write(relpath, body):
+            path = os.path.join(repo, *relpath.split("/"))
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(body)
+
+        write("README.md", "# fixture\n")
+        write("plugins/media-one/.claude-plugin/plugin.json",
+              '{"name": "media-one"}\n')
+        write("plugins/media-two/.claude-plugin/plugin.json",
+              '{"name": "media-two"}\n')
+
+        def git(*args):
+            proc = subprocess.run(
+                ["git", "-C", repo,
+                 "-c", "user.name=check-repo",
+                 "-c", "user.email=check-repo@example.invalid",
+                 "-c", "commit.gpgsign=false", *args],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=60)
+            if proc.returncode != 0:
+                raise RuntimeError("git %s: %s" % (
+                    " ".join(args), (proc.stderr or proc.stdout or "").strip()))
+            return (proc.stdout or "").strip()
+
+        try:
+            git("init", "-q")
+            git("add", "-A")
+            git("commit", "-q", "-m", "base")
+            base = git("rev-parse", "HEAD")
+            write("README.md", "# fixture docs-only change\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "docs")
+            docs = git("rev-parse", "HEAD")
+            write("plugins/media-one/skills/media-one/scripts/scan.py", "# fixture\n")
+            git("add", "-A")
+            git("commit", "-q", "-m", "plugin change")
+            plugin = git("rev-parse", "HEAD")
+            # Valid commit object with no ancestry relation to `base`: both
+            # SHAs resolve, but `git diff base...orphan` fails (no merge base).
+            orphan = git("commit-tree", git("rev-parse", "HEAD^{tree}"),
+                         "-m", "unrelated root")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            fail("detect.sh fixture setup failed: %s" % exc)
+            return
+
+        run_count = [0]
+
+        def run_detect(base_sha, head_sha, labels=""):
+            run_count[0] += 1
+            out = os.path.join(tmp, "github-output-%d" % run_count[0])
+            env = os.environ.copy()
+            for var in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+                env.pop(var, None)
+            env["EVENT"] = "pull_request"
+            env["BASE_SHA"] = base_sha
+            env["HEAD_SHA"] = head_sha
+            env["LABELS"] = labels
+            env["FULL_MATRIX"] = "false"
+            env.pop("DISPATCH_PLUGINS", None)
+            env["GITHUB_OUTPUT"] = out
+            proc = subprocess.run(
+                [bash, "tests/ci/detect.sh"], cwd=repo, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True, timeout=60)
+            values = {}
+            if os.path.isfile(out):
+                with open(out, encoding="utf-8") as fh:
+                    for line in fh:
+                        if "=" in line:
+                            key, value = line.rstrip("\n").split("=", 1)
+                            values[key] = value
+            return proc.returncode, proc.stdout or "", proc.stderr or "", values
+
+        def expect_fail_closed(case, base_sha, head_sha, needle):
+            rc, out, err, values = run_detect(base_sha, head_sha)
+            if rc == 0:
+                fail("detect.sh %s: fail-open (rc=0, plugins=%r, full=%r); "
+                     "must fail closed" % (case, values.get("plugins"),
+                                           values.get("full")))
+                return
+            if needle not in err:
+                fail("detect.sh %s: failure lacks clear %r in stderr: %r"
+                     % (case, needle, err.strip()[-300:]))
+            if values.get("plugins") == "[]":
+                fail("detect.sh %s: wrote plugins=[] before failing "
+                     "(GITHUB_OUTPUT=%r)" % (case, values))
+
+        def expect_ok(case, base_sha, head_sha, want_plugins):
+            rc, out, err, values = run_detect(base_sha, head_sha)
+            if rc != 0:
+                fail("detect.sh %s: expected rc=0, got %d (stderr=%r)"
+                     % (case, rc, err.strip()[-300:]))
+                return
+            try:
+                got = json.loads(values.get("plugins", "null"))
+            except ValueError:
+                got = None
+            if got != want_plugins:
+                fail("detect.sh %s: plugins=%r != %r (GITHUB_OUTPUT=%r)"
+                     % (case, got, want_plugins, values))
+            if values.get("full") != "false":
+                fail("detect.sh %s: full=%r, expected false (CI-FAST)"
+                     % (case, values.get("full")))
+
+        zero = "0" * 40
+        one = "1" * 40
+        expect_fail_closed("invalid BASE_SHA", zero, plugin, "BASE_SHA")
+        expect_fail_closed("invalid HEAD_SHA", base, one, "HEAD_SHA")
+        expect_fail_closed("git diff failure", base, orphan, "git diff failed")
+        expect_ok("affected plugin diff", base, plugin, ["media-one"])
+        expect_ok("empty diff", base, base, [])
+        expect_ok("docs-only diff", base, docs, [])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def check_launcher():
+    """LAUNCHER-TESTS-UNWIRED (#502): repo gates run the launcher G1-G6 tests.
+
+    Executes tools/launcher/test_launcher.py in isolated mode (the command
+    documented in tools/launcher/README.md). repo-check does not run plugin
+    suites, so without this every launcher regression (consent token, dry-run
+    before apply, log, purge token, offline/stdlib, CLI abbreviations) passed
+    all gates. Also runs through tests/ci/run.sh (which ends in check_repo).
+    """
+    script = os.path.join(ROOT, "tools", "launcher", "test_launcher.py")
+    if not os.path.isfile(script):
+        fail("launcher tests missing: tools/launcher/test_launcher.py")
+        return
+    try:
+        proc = subprocess.run(
+            [sys.executable, "-I", script], cwd=ROOT,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            universal_newlines=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as exc:
+        fail("launcher tests could not run: %s" % exc)
+        return
+    output = proc.stdout or ""
+    if proc.returncode != 0:
+        tail = "\n".join(output.strip().splitlines()[-12:])
+        fail("launcher tests failed (rc=%d): %s"
+             % (proc.returncode, tail or "<no output>"))
+    elif "test_launcher: 0 failure(s)" not in output:
+        fail("launcher tests did not report their summary (rc=0 but no "
+             "'test_launcher: 0 failure(s)' in output; suite not wired?)")
+
+
 def check_medialib_real():
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     import test_medialib_real
@@ -1961,6 +2184,9 @@ def main():
     check_closed_card_api_surface()
     check_skill_contract()
     check_evals_workflow()
+    check_ci_label_events()
+    check_ci_detect_fail_closed()
+    check_launcher()
     if failures:
         for f in failures:
             print("FAIL: " + f)

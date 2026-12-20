@@ -13,8 +13,11 @@ Fast path on PRs, full scope on `main` (#168).
 | Manual dispatch with `full_matrix: true` | Full scope on the whole distro matrix (debian, fedora, arch, alpine, opensuse refusal) — for releases (R01). |
 
 `repo-check` (`python3 -I tests/check_repo.py`, no toolchain) is fail-before:
-suite jobs wait for it. `ci-gate` aggregates all jobs into one stable check name
-for branch protection; it tolerates legitimately skipped jobs (lean PRs).
+suite jobs wait for it. It also runs `tools/launcher/test_launcher.py`
+(`check_launcher`, G1-G6 consent/dry-run/log/purge/offline checks), so the
+launcher is gated on every PR and in `tests/ci/run.sh` as well. `ci-gate`
+aggregates all jobs into one stable check name for branch protection; it
+tolerates legitimately skipped jobs (lean PRs).
 
 ## Evals structural gate (#312)
 
@@ -36,8 +39,12 @@ by `evals-check` on Windows via Git Bash, never skipped silently.
 path), proves the runner fails on a broken synthetic suite and runs the real
 six suites; locally run `bash tests/ci/evals-gate.sh`.
 
-Adding/removing the `ci-full` label re-runs the workflow (`labeled` trigger)
-and recomputes the scope.
+Adding/removing the `ci-full` label re-runs the workflow (`labeled`/`unlabeled`
+triggers) and recomputes the scope. `tests/ci/detect.sh` validates both PR
+commits and runs `git diff` without swallowing errors: an unresolvable commit,
+shallow checkout or failed diff fails the `detect` job (fail-closed) instead of
+turning into a docs-only `plugins=[]` run; a legitimate empty/docs-only diff
+still takes the fast path.
 
 ## Mapping (single source of truth)
 

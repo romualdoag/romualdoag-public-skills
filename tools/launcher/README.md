@@ -13,6 +13,8 @@ Só monta comandos que já existem nos docs — a lógica dos plugins não muda.
   `--no-backup` no campo "Extra flags" e pede o `--expect-sha256` real do
   passo de diagnose (o placeholder nunca executa).
 - **Logs:** cada execução grava `launcher-logs/launcher-DATA-HORA-ms-op-PID.log`
+  (`-N` antes de `.log` só quando o relógio repete o carimbo; nunca sobrescreve
+  um log existente)
   com comando, pasta, saída e exit code; o exit code do comando é também o
   exit code do launcher (falha nunca aparece como OK).
 - **Gates:** dry-run é o padrão; `--apply` roda o dry-run primeiro e só
@@ -100,5 +102,7 @@ o teste `test_launcher.py` trava essa igualdade (fail-before da #210).
 python3 -I tools/launcher/test_launcher.py   # 27 verificações, exit 0 = pass
 ```
 
-Mais os gates do repo: `python3 -I tests/check_repo.py`,
-`python3 tools/sync_shared.py --check` e o grep de privacidade do `AGENTS.md`.
+Mais os gates do repo: `python3 -I tests/check_repo.py` (inclui
+`check_launcher`, que executa este teste no `repo-check` e no
+`tests/ci/run.sh`), `python3 tools/sync_shared.py --check` e o grep de
+privacidade do `AGENTS.md`.

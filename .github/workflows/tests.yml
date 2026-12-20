@@ -5,9 +5,10 @@ on:
     branches: [main, "wip/**"]
   pull_request:
     branches: [main, "wip/**"]
-    # `labeled` re-runs the workflow so adding the `ci-full` label (or removing
-    # it) recomputes the scope: heavy OS jobs only run under that label on PRs.
-    types: [opened, synchronize, reopened, labeled]
+    # `labeled`/`unlabeled` re-run the workflow so adding or removing the
+    # `ci-full` label recomputes the scope: heavy OS jobs only run under that
+    # label on PRs.
+    types: [opened, synchronize, reopened, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       plugins:
