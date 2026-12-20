@@ -93,8 +93,11 @@ consentimento próprio (licença AGPL-3.0 do detector divulgada); o
 
 Roda em macOS, Linux e Windows nativo. No Windows nativo, o fluxo Python roda
 direto com `py -I` (separadores `\`, caminhos com espaço entre aspas), sem
-Git Bash/WSL. A limitação é o **doctor combinado** (`consolidate.py doctor`),
-que chama o `check_prereqs.sh` de cada irmã via bash: sem bash ele registra a
-skill com uma nota em vez de rodar o doctor dela. `install.sh` e
-`check_prereqs.sh` também são scripts bash — no Windows nativo copie as pastas
-das skills manualmente ou rode o instalador no WSL/Git Bash.
+Git Bash/WSL; siga `skills/media-consolidate/references/quickstart-windows.md`
+(checagem manual `py --version`/`ffmpeg -version`/`exiftool -ver`). A limitação
+é o **doctor combinado** (`consolidate.py doctor`), que chama o
+`check_prereqs.sh` de cada irmã via bash: sem bash ele falha fechado
+(`doctor_ran: false`, `required_ok: false`, exit 1), nunca um relatório verde
+vazio. `install.sh` e `check_prereqs.sh` também são scripts bash — no Windows
+nativo copie as pastas das skills manualmente ou rode o instalador no WSL/Git
+Bash.

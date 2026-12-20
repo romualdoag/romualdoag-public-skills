@@ -2405,9 +2405,69 @@ def abbrev_287_tests():
               "rc=%d %s" % (p.returncode, out[-200:]))
 
 
+def sec_r02_10_tests():
+    """SEC-R02-10 (#497): native-Windows setup docs gate + pinned deps.
+
+    Fail-before: SKILL/quickstarts listed the provisioning win-setup.ps1
+    first with no ask-first gate, and win-setup.ps1 pip-installed numpy and
+    tzdata unpinned. Now: -VerifyOnly is the first check, a non-VerifyOnly
+    provisioning run requires an explicit user yes in both quickstarts and
+    SKILL.md, and numpy/tzdata are pinned per Python minor (plus tzdata).
+    """
+    skill = open(os.path.join(ROOT, "skills", "media-sensitive", "SKILL.md"),
+                 encoding="utf-8").read()
+    ref_qs = open(os.path.join(ROOT, "skills", "media-sensitive", "references",
+                               "quickstart-windows.md"), encoding="utf-8").read()
+    root_qs = open(os.path.join(ROOT, "QUICKSTART-WINDOWS.md"), encoding="utf-8").read()
+    ps1 = open(os.path.join(SCRIPTS, "win-setup.ps1"), encoding="utf-8-sig").read()
+
+    check("sec497 SKILL.md requires -VerifyOnly first and an explicit yes before provisioning",
+          "win-setup.ps1 -VerifyOnly" in skill
+          and "ask the user" in skill.lower()
+          and "explicit yes" in skill.lower()
+          and "without `-VerifyOnly`" in skill,
+          skill[skill.find("Native Windows without Git Bash"):][:400])
+    for label, text in (("references/quickstart-windows.md", ref_qs),
+                        ("QUICKSTART-WINDOWS.md", root_qs)):
+        check("sec497 %s has the ask-first gate" % label,
+              "Pergunte antes de provisionar" in text
+              and "sim explícito" in text
+              and "sem `-VerifyOnly`" in text,
+              text[:400])
+        cmd_lines = text.splitlines()
+        verify_idx = next((i for i, l in enumerate(cmd_lines)
+                           if "win-setup.ps1" in l and "-VerifyOnly" in l
+                           and "powershell" in l), None)
+        prov_idx = next((i for i, l in enumerate(cmd_lines)
+                         if "win-setup.ps1" in l and "powershell" in l
+                         and "-VerifyOnly" not in l and "-WithModels" not in l), None)
+        check("sec497 %s lists -VerifyOnly before the provisioning command" % label,
+              verify_idx is not None and prov_idx is not None and verify_idx < prov_idx,
+              "verify=%r prov=%r" % (verify_idx, prov_idx))
+    check("sec497 win-setup.ps1 pins numpy and tzdata per interpreter",
+          "function Numpy-Pin" in ps1 and "function Tzdata-Pin" in ps1
+          and '"numpy==$numpyPin"' in ps1
+          and ('"tzdata==$tzdataPin"' in ps1 or '"tzdata==$tzPin"' in ps1
+               or '"tzdata==$(Tzdata-Pin)"' in ps1),
+          "Numpy-Pin=%r Tzdata-Pin=%r" % ("function Numpy-Pin" in ps1,
+                                          "function Tzdata-Pin" in ps1))
+    pip_lines = [l for l in ps1.splitlines() if "pip install" in l]
+    check("sec497 no unpinned numpy/tzdata pip install remains",
+          pip_lines and not any(re.search(r'pip install[^\n]*"(?:numpy|tzdata)"', l)
+                                for l in pip_lines)
+          and not any(re.search(r'"numpy"|"tzdata"', l) for l in pip_lines),
+          repr(pip_lines))
+    # the GPU rollback restore keeps the same pins
+    check("sec497 GPU rollback restore uses the pinned numpy/tzdata specs",
+          all(("numpy==" in l and ("tzdata==" in l or "Tzdata-Pin" in l))
+              for l in pip_lines if "onnxruntime==$(Onnx-Pin" in l),
+          repr([l for l in pip_lines if "onnxruntime==$(Onnx-Pin" in l]))
+
+
 def run(work):
     th = tiers.thresholds()
     abbrev_287_tests()
+    sec_r02_10_tests()
 
     # ---- tier rules ------------------------------------------------------------------
     ft = lambda core=0, second=None, body=0, cov=0: tiers.frame_tier(
