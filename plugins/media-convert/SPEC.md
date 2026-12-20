@@ -243,9 +243,9 @@ Install matrix per OS/vendor (GPU drivers are manual, never auto-installed):
 
 ### 2.4 Containers and extension
 
-- Output is always MP4 with a lowercase `.mp4` extension.
-- In replace mode a source that is already `.mp4` keeps its name. Beside mode never takes
-  the source's own name (§6.2).
+- Output is always MP4. In replace mode a source whose extension is already `.mp4`
+  (case-insensitive, e.g. `.MP4`) keeps its own name; other sources get a lowercase
+  `.mp4` extension. Beside mode never takes the source's own name (§6.2).
 - A source in MOV/M4V that reaches remux or re-encode becomes `.mp4` (an MOV that needs
   work never holds Apple-only tracks, because N4-N8 and V2 caught those first).
 
@@ -482,15 +482,17 @@ files; the plan records the values used). See `references/quality.md` for the cu
 
 ### 6.1 scan (read-only)
 
-`scan.py` walks the roots (sorted, NFC-normalised, no symlink following) and runs the §1
+`scan.py` walks the roots (sorted, NFC-normalised comparison keys, raw on-disk names
+kept for filesystem access, no symlink following) and runs the §1
 rules per file. It writes:
 - `PLAN_DIR/plan.json`;
 - `report.csv`;
 - `report.html` (class counts, per-file reason, planned losses, estimated work, a `quality`
   section with the D4 thresholds from the plan settings, and a per-item `quality` column that
   reads `n/a (class X)` for never-touch classes and `pending (measured at apply time)` for
-  convertible items; apply re-renders it with the final status of every item — `REJECTED` /
-  `REFUSED` / `FAILED` with reasons, `not run` for items the run skipped — see §5.2);
+  convertible items; apply re-renders it with the final status of every item — `KEPT`
+  (e.g. `KEPT: size_guard: ...`), `REJECTED` / `REFUSED` / `FAILED` with reasons,
+  `not run` for items the run skipped — see §5.2);
 - `summary.txt` (includes the provisional quality thresholds);
 - `review.csv`.
 

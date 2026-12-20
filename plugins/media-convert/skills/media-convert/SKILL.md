@@ -82,7 +82,7 @@ its own loopback Host and every POST needs the per-run page token; `--export`
 refuses an existing destination (`--force` overwrites after a `.bak` backup).
 `report.html` carries a `quality` section
 (the quality thresholds) and a per-item quality column (`n/a` for never-touch classes, `pending` at scan time,
-the final item status afterwards — `REJECTED`/`REFUSED`/`FAILED` with reasons, `not run` for skipped items;
+the final item status afterwards — `KEPT` (e.g. `KEPT: size_guard: ...`), `REJECTED`/`REFUSED`/`FAILED` with reasons, `not run` for skipped items;
 numbers in `quality.csv`). Same input gives the same
 `plan.json` bytes except the `created` line. Long scans are resumable: every finished unit is
 appended (fsync) to `PLAN_DIR/units.jsonl`, so interrupting (Ctrl+C exits 130, no partial plan
@@ -142,7 +142,7 @@ Ask the user, in this order, and do not continue without an answer. A vague or h
    losses, items in review.csv left alone)?" Re-scan with other flags if they want something different.
 2. Run the dry-run and show it: `python3 -I scripts/apply.py PLAN_DIR` (checks staleness, writes nothing).
 3. "Apply now? Originals are moved to `media-convert-backup/` (same folder tree) and never deleted."
-   Then `python3 -I scripts/apply.py PLAN_DIR --apply [--only ID,...] [--limit N] [--jobs N]`. Re-running is safe: done items are skipped, and Ctrl+C exits 130 with the progress kept in `journal.jsonl`.
+   Then `python3 -I scripts/apply.py PLAN_DIR --apply [--only ID,...] [--limit N] [--jobs N]`. Re-running is safe: done/kept items are skipped, and Ctrl+C exits 130 with the progress kept in `journal.jsonl`.
    Write-ahead: one `committing` intention per item is journaled (fsync) before any encode, so a kill
    mid-run is recoverable - untouched intentions are retried, touched ones are refused until
    `undo.py` restores them.

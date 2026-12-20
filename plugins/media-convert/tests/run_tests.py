@@ -4692,6 +4692,417 @@ def hwaccel_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def convert_467_470_tests():
+    """CONVERT-WAL-REPLACE-MP4 (#467), CONVERT-E2-KEPT (#468),
+    CONVERT-NFD-PATHS (#469), CONVERT-EXT-CASE (#470): fail-before regressions.
+
+    #467: replace-mode .mp4 (target == src) interrupted before/after commit is
+    retried by apply and restored/undone by undo (old: target existence refuses
+    every retry, undo says backup missing / original changed).
+    #468: E2 size-guard `kept` is terminal: rerun skips, journal compacted,
+    report shows KEPT, undo is a no-op (old: rerun re-encodes, journal grows,
+    report says not run, undo journals a bogus line / refuses).
+    #469: NFD on-disk names stay raw in plan/journal/targets (old: scan writes
+    NFC and apply refuses source missing on Linux/Windows).
+    #470: uppercase .MP4 is already-MP4 in replace mode (old: target .mp4
+    collides V5 on a case-insensitive filesystem).
+    """
+    import hashlib
+    import unicodedata
+    import unittest.mock as mock
+    import scan as sc_mod
+    own_xdg = "XDG_CACHE_HOME" not in os.environ
+    if own_xdg:
+        os.environ["XDG_CACHE_HOME"] = tempfile.mkdtemp(prefix="mconv-467-470-xdg-")
+    tmp = tempfile.mkdtemp(prefix="mconv-467-470-")
+    enc = sh(["ffmpeg", "-hide_banner", "-encoders"]).stdout
+    try:
+        # ---------------- #467 CONVERT-WAL-REPLACE-MP4 (target == src) ----------
+        def mp4_fixture(tag, n=1):
+            ld = os.path.join(tmp, "lib-467-" + tag)
+            for k in range(n):
+                p = os.path.join(ld, ("clip%d.mp4" % (k + 1)) if n > 1 else "clip.mp4")
+                make(p, ["-c:v", "mpeg4"], w=160, h=120, r=10, d=1)
+                tag_keys(p)
+                old(p)
+            pd = os.path.join(tmp, "plan-467-" + tag)
+            plan = scan([ld], pd, "--cache", "")
+            return ld, pd, plan
+
+        def coarse_replace_rec(plan, it):
+            root = plan["roots"][it["root"]]
+            src = os.path.join(root, it["src"])
+            target = os.path.join(root, it["target"])
+            bdir = os.path.join(root, plan["settings"]["backup_dir"])
+            stem = os.path.splitext(os.path.basename(target))[0]
+            return {"op": "convert", "id": it["id"], "src": src, "target": target,
+                    "rule": it["rule"], "class": it["class"], "mode": "replace",
+                    "tool_versions": plan["tool_versions"], "src_sha256": it["sha256"],
+                    "backup": os.path.join(bdir, it["src"]), "backup_root": bdir,
+                    "status": "committing",
+                    "tmp": os.path.join(root, ".%s.mcv-%s-0123456789abcdef.tmp.mp4" % (stem, it["id"])),
+                    "sidecar_tmps": []}
+
+        def write_journal(pd, rec):
+            with open(os.path.join(pd, "journal.jsonl"), "w", encoding="utf-8") as fh:
+                fh.write(json.dumps(rec) + "\n")
+
+        # untouched (coarse intention, original intact, no backup): apply retries it
+        ld, pd, plan = mp4_fixture("untouched-apply")
+        it = plan["items"][0]
+        root = plan["roots"][it["root"]]
+        src = os.path.join(root, it["src"])
+        target = os.path.join(root, it["target"])
+        orig = open(src, "rb").read()
+        check(it["rule"] == "E1" and src == target,
+              "#467 setup: replace-mode .mp4 has target == src (rule %s, src %r, target %r)"
+              % (it["rule"], it["src"], it["target"]))
+        rec = coarse_replace_rec(plan, it)
+        write_journal(pd, rec)
+        r = run_apply(pd, "--apply")
+        recs = journal(pd)
+        done = [x for x in recs if x.get("id") == it["id"] and x.get("status") == "done"]
+        check(r.returncode == 0 and len(done) == 1 and "REFUSED" not in r.stdout
+              and open(src, "rb").read() != orig,
+              "#467 apply retries an untouched replace-mode .mp4 (not REFUSED converted file present): "
+              "rc=%s out=%s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+
+        # untouched: undo resolves the intention as undone (exit 0); second undo is a no-op
+        ld, pd, plan = mp4_fixture("untouched-undo")
+        it = plan["items"][0]
+        root = plan["roots"][it["root"]]
+        src = os.path.join(root, it["src"])
+        orig = open(src, "rb").read()
+        rec = coarse_replace_rec(plan, it)
+        write_journal(pd, rec)
+        r = run_undo(pd)
+        check(r.returncode == 0 and "[%s] undone" % it["id"] in r.stdout
+              and open(src, "rb").read() == orig,
+              "#467 undo resolves an untouched replace-mode .mp4 intention as undone, exit 0: "
+              "rc=%s out=%s" % (r.returncode, (r.stdout + r.stderr)[-300:]))
+        r2 = run_undo(pd)
+        check(r2.returncode == 0 and "0 item(s) processed" in r2.stdout
+              and open(src, "rb").read() == orig,
+              "#467 second undo after the untouched .mp4 resolution is a no-op: "
+              "rc=%s out=%s" % (r2.returncode, r2.stdout[-200:]))
+
+        # committed then killed before the terminal record: undo restores from backup
+        ld, pd, plan = mp4_fixture("committed-kill")
+        it = plan["items"][0]
+        root = plan["roots"][it["root"]]
+        src = os.path.join(root, it["src"])
+        backup = os.path.join(root, plan["settings"]["backup_dir"], it["src"])
+        orig = open(src, "rb").read()
+        orig_sha = hashlib.sha256(orig).hexdigest()
+        prev = os.environ.get("MEDIA_CONVERT_APPLY_KILL_AFTER")
+        os.environ["MEDIA_CONVERT_APPLY_KILL_AFTER"] = "0"
+        try:
+            rk = run_apply(pd, "--apply")
+        finally:
+            if prev is None:
+                os.environ.pop("MEDIA_CONVERT_APPLY_KILL_AFTER", None)
+            else:
+                os.environ["MEDIA_CONVERT_APPLY_KILL_AFTER"] = prev
+        same_committed = (rk.returncode == 1 and os.path.isfile(backup)
+                          and open(backup, "rb").read() == orig
+                          and io_sha(src) != orig_sha)
+        check(same_committed,
+              "#467 setup: kill after commit leaves converted .mp4 at src + verified backup: rc=%s %s"
+              % (rk.returncode, (rk.stdout + rk.stderr)[-300:]))
+        ru = run_undo(pd)
+        aside_left = [f for _r, _d, fs in os.walk(ld) for f in fs if ".mcv-undo" in f]
+        check(ru.returncode == 0 and io_sha(src) == orig_sha
+              and not os.path.lexists(backup) and not aside_left,
+              "#467 undo restores a committed replace-mode .mp4 from backup (converted bytes gone, "
+              "backup removed): rc=%s out=%s" % (ru.returncode, (ru.stdout + ru.stderr)[-300:]))
+        ru2 = run_undo(pd)
+        check(ru2.returncode == 0 and "0 item(s) processed" in ru2.stdout and io_sha(src) == orig_sha,
+              "#467 second undo after the committed restore is a no-op: rc=%s out=%s"
+              % (ru2.returncode, ru2.stdout[-200:]))
+
+        # ---------------- #468 CONVERT-E2-KEPT (kept is terminal) ----------------
+        if " libx265 " not in enc:
+            print("skip: #468 E2 kept checks need libx265")
+        else:
+            def kept_fixture(tag, ext, out_mode="replace"):
+                ld = os.path.join(tmp, "lib-468-" + tag)
+                src = os.path.join(ld, "tiny" + ext)
+                make(src, ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "40", "-tag:v", "avc1"],
+                     w=160, h=90, r=10, d=2)
+                old(src)
+                pd = os.path.join(tmp, "plan-468-" + tag)
+                args = ["--recompress", "--profile", "hevc", "--min-saving", "0.99"]
+                if out_mode == "beside":
+                    args += ["--output", "beside"]
+                plan = scan([ld], pd, *args)
+                return ld, pd, plan, src
+
+            ld, pd, plan, src = kept_fixture("replace-mp4", ".mp4")
+            it = plan["items"][0]
+            check(it["rule"] == "E2" and it["class"] == "reencode" and it["target"] == it["src"],
+                  "#468 setup: E2 kept .mp4 replace fixture has target == src: %s/%s %r"
+                  % (it["class"], it["rule"], it["target"]))
+            before = tree_state(ld)
+            r = run_apply(pd, "--apply")
+            recs = journal(pd)
+            check(r.returncode == 0 and len(recs) == 1 and recs[0].get("status") == "kept"
+                  and "size_guard" in recs[0].get("reason", "") and tree_state(ld) == before,
+                  "#468 E2 kept: complete run journals exactly one kept (intention compacted), "
+                  "original untouched: rc=%s recs=%s" % (r.returncode, recs[-2:]))
+            jpath = os.path.join(pd, "journal.jsonl")
+            j_first = open(jpath, encoding="utf-8").read()
+            html_text = open(os.path.join(pd, "report.html"), encoding="utf-8").read()
+            check("KEPT: size_guard" in html_text and "not run" not in html_text,
+                  "#468 report.html shows KEPT: size_guard, not 'not run'")
+            r2 = run_apply(pd, "--apply")
+            j_second = open(jpath, encoding="utf-8").read()
+            check(r2.returncode == 0 and j_second == j_first
+                  and sum(1 for x in journal(pd) if x.get("status") == "kept") == 1
+                  and "skipped-done" in r2.stdout,
+                  "#468 second apply skips kept: no re-encode, no new journal lines, exit 0: "
+                  "rc=%s out=%s" % (r2.returncode, r2.stdout[-300:]))
+            ru = run_undo(pd)
+            j_undo = open(jpath, encoding="utf-8").read()
+            check(ru.returncode == 0 and "0 item(s) processed" in ru.stdout
+                  and "] refused" not in ru.stdout and "] undone" not in ru.stdout
+                  and j_undo == j_second and tree_state(ld) == before,
+                  "#468 undo after kept run (.mp4 replace) is a no-op, appends no undo line, "
+                  "no refusal: rc=%s out=%s" % (ru.returncode, ru.stdout[-300:]))
+
+            for tag, ext, mode in (("replace-mov", ".mov", "replace"),
+                                   ("beside-mov", ".mov", "beside"),
+                                   ("beside-mp4", ".mp4", "beside")):
+                ld, pd, plan, src = kept_fixture(tag, ext, mode)
+                it = plan["items"][0]
+                before = tree_state(ld)
+                r = run_apply(pd, "--apply")
+                recs = journal(pd)
+                jpath = os.path.join(pd, "journal.jsonl")
+                j_first = open(jpath, encoding="utf-8").read()
+                ru = run_undo(pd)
+                j_undo = open(jpath, encoding="utf-8").read()
+                check(it["rule"] == "E2" and r.returncode == 0 and len(recs) == 1
+                      and recs[0].get("status") == "kept"
+                      and ru.returncode == 0 and "0 item(s) processed" in ru.stdout
+                      and "] refused" not in ru.stdout and "] undone" not in ru.stdout
+                      and j_undo == j_first and tree_state(ld) == before,
+                      "#468 kept (%s): undo after kept run appends no undo line, no refusal, exit 0: "
+                      "setup=%s/%s rc=%s out=%s"
+                      % (tag, it["rule"], it["target"], ru.returncode, ru.stdout[-300:]))
+
+        # ---------------- #469 CONVERT-NFD-PATHS (raw on-disk name) --------------
+        def _nfc(s):
+            return unicodedata.normalize("NFC", s)
+
+        ld = os.path.join(tmp, "lib-469-nfd")
+        nfd_name = "cafe\u0301.mov"
+        nfc_twin = "normal.mov"
+        # Tag while the fixture still has an ASCII name (tag_keys shells out to
+        # exiftool without the UTF-8 argfile; the NFD name is what we test in
+        # scan/apply/undo). Renaming keeps the metadata and the file bytes.
+        ascii_cafe = os.path.join(ld, "cafe_tmp.mov")
+        make(ascii_cafe, ["-c:v", "mpeg4"], w=160, h=90, r=10, d=1)
+        tag_keys(ascii_cafe)
+        os.replace(ascii_cafe, os.path.join(ld, nfd_name))
+        make(os.path.join(ld, nfc_twin), ["-c:v", "mpeg4"], w=160, h=90, r=10, d=1)
+        raw_cafe = [n for n in os.listdir(ld) if _nfc(n) == _nfc("caf\u00e9.mov")][0]
+        cafe_path = os.path.join(ld, raw_cafe)
+        tag_keys(os.path.join(ld, nfc_twin))
+        import apply as ap_mod
+        m_direct = ap_mod.exif_meta(cafe_path)
+        have_arg_seam = hasattr(ap_mod, "_EXIFTOOL_ARG_FILE")
+        m_arg = {}
+        restore_probe = os.path.join(tmp, "exiftool_restore_probe.mp4")
+        make(restore_probe, ["-c:v", "libx264", "-pix_fmt", "yuv420p"], w=64, h=64, r=10, d=1)
+        m_restore = ["missing _EXIFTOOL_ARG_FILE seam"]
+        if have_arg_seam:
+            old_flag = ap_mod._EXIFTOOL_ARG_FILE
+            try:
+                ap_mod._EXIFTOOL_ARG_FILE = True
+                m_arg = ap_mod.exif_meta(cafe_path)
+                m_restore = ap_mod.restore_metadata(cafe_path, restore_probe, m_direct, None)
+            finally:
+                ap_mod._EXIFTOOL_ARG_FILE = old_flag
+        check(have_arg_seam and m_direct.get("File:FileType") == "MOV"
+              and m_arg.get("File:FileType") == "MOV" and m_restore == [],
+              "#469 exiftool reads the NFD name via argv and via the Windows UTF-8 argfile, "
+              "and restores metadata through it: %s/%s restore=%s"
+              % (m_direct.get("File:FileType"), m_arg.get("File:FileType"), m_restore))
+        side_raw = raw_cafe + ".notes.txt"
+        with open(os.path.join(ld, side_raw), "wb") as fh:
+            fh.write(b"sidecar-original")
+        old(cafe_path)
+        old(os.path.join(ld, nfc_twin))
+        old(os.path.join(ld, side_raw))
+        before = tree_state(ld)
+        pd = os.path.join(tmp, "plan-469-nfd")
+        plan = scan([ld], pd, "--cache", "")
+        cafe_item = next((x for x in plan["items"] if _nfc(x["src"]) == _nfc("caf\u00e9.mov")), None)
+        twin_item = next((x for x in plan["items"] if x["src"] == nfc_twin), None)
+        check(cafe_item is not None and cafe_item["src"] == raw_cafe
+              and os.path.isfile(os.path.join(ld, cafe_item["src"])),
+              "#469 NFD scan stores the raw on-disk src (plan %r, on-disk %r)"
+              % (cafe_item and cafe_item["src"], raw_cafe))
+        want_target = os.path.splitext(raw_cafe)[0] + ".mp4"
+        check(cafe_item is not None and cafe_item["rule"] == "E1"
+              and cafe_item["class"] == "reencode" and cafe_item["target"] == want_target
+              and cafe_item.get("sidecars_renamed") == [[side_raw, os.path.splitext(raw_cafe)[0] + ".mp4.notes.txt"]],
+              "#469 NFD scan plans raw target/sidecar names: %s target=%r ren=%r"
+              % (cafe_item and cafe_item["rule"], cafe_item and cafe_item.get("target"),
+                 cafe_item and cafe_item.get("sidecars_renamed")))
+        check(twin_item is not None and twin_item["rule"] == "E1"
+              and twin_item["target"] == "normal.mp4" and twin_item["src"] == nfc_twin,
+              "#469 NFC twin stays planned unchanged")
+        p_resume = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"),
+                                   ld, "--out", pd, "--cache", ""],
+                                  capture_output=True, text=True)
+        check(p_resume.returncode == 0 and "resume: 2 reused" in p_resume.stderr,
+              "#469 NFD scan resume reuses the raw-path journal records: %s"
+              % p_resume.stderr[-300:])
+        r = run_apply(pd, "--dry-run")
+        check(r.returncode == 0 and "would reencode" in r.stdout
+              and "source is missing" not in r.stdout and "REFUSED" not in r.stdout,
+              "#469 apply --dry-run does not refuse NFD sources: rc=%s out=%s"
+              % (r.returncode, (r.stdout + r.stderr)[-300:]))
+        r = run_apply(pd, "--apply")
+        done = [x for x in journal(pd) if x.get("status") == "done"]
+        j_why = [(x.get("id"), x.get("status"),
+                  (x.get("reason") or "; ".join(x.get("failures") or [""]))[:300]) for x in journal(pd)]
+        check(r.returncode == 0 and len(done) == 2,
+              "#469 apply converts the NFD and NFC sources: rc=%s journal=%s out=%s"
+              % (r.returncode, j_why, (r.stdout + r.stderr)[-300:]))
+        nfd_target = os.path.join(ld, want_target)
+        nfd_side_new = os.path.join(ld, os.path.splitext(raw_cafe)[0] + ".mp4.notes.txt")
+        check(os.path.isfile(nfd_target) and os.path.isfile(os.path.join(ld, "normal.mp4"))
+              and os.path.isfile(nfd_side_new)
+              and open(nfd_side_new, "rb").read() == b"sidecar-original",
+              "#469 apply writes the raw NFD target and renamed sidecar on disk")
+        ru = run_undo(pd)
+        check(ru.returncode == 0 and tree_state(ld) == before,
+              "#469 full apply/undo round-trip restores the original NFD bytes and names: "
+              "rc=%s out=%s" % (ru.returncode, (ru.stdout + ru.stderr)[-300:]))
+
+        # NFD source with a bitmap-subtitle sidecar (`<stem>.<lang>.mks`) keeps raw names
+        lib_bs = os.path.join(tmp, "lib-469-side")
+        os.makedirs(lib_bs)
+        sup = os.path.join(tmp, "nfd.sup")
+        make_sup(sup, 160, 90, [(0.1, 0.5), (0.6, 1.0)])
+        raw_mkv_in = "cafe\u0301.mkv"
+        sh(FF + base_inputs(w=160, h=90, r=10, d=2) + ["-i", sup, "-map", "0:v", "-map", "1:a", "-map", "2:s",
+             "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", "-c:s", "copy",
+             "-metadata:s:s:0", "language=por", os.path.join(lib_bs, "cafe_tmp.mkv")])
+        os.replace(os.path.join(lib_bs, "cafe_tmp.mkv"), os.path.join(lib_bs, raw_mkv_in))
+        raw_mkv = [n for n in os.listdir(lib_bs) if _nfc(n) == _nfc("caf\u00e9.mkv")][0]
+        old(os.path.join(lib_bs, raw_mkv))
+        before_bs = tree_state(lib_bs)
+        pd_bs = os.path.join(tmp, "plan-469-side")
+        plan_bs = scan([lib_bs], pd_bs, "--extract-bitmap-subs", "--cache", "")
+        it_bs = plan_bs["items"][0]
+        stem_bs = os.path.splitext(raw_mkv)[0]
+        check(it_bs["src"] == raw_mkv and it_bs["target"] == stem_bs + ".mp4"
+              and [g["name"] for g in it_bs.get("subtitle_sidecars") or []] == [stem_bs + ".por.mks"],
+              "#469 NFD bitmap-subtitle sidecar planned with raw names: src=%r subs=%r"
+              % (it_bs.get("src"), it_bs.get("subtitle_sidecars")))
+        r = run_apply(pd_bs, "--dry-run")
+        check(r.returncode == 0 and "would remux" in r.stdout and "REFUSED" not in r.stdout,
+              "#469 apply --dry-run does not refuse the NFD bitmap-sidecar source: rc=%s out=%s"
+              % (r.returncode, (r.stdout + r.stderr)[-300:]))
+        r = run_apply(pd_bs, "--apply")
+        side_out = os.path.join(lib_bs, stem_bs + ".por.mks")
+        j_bs = journal(pd_bs)
+        j_why_bs = [(x.get("id"), x.get("status"),
+                     (x.get("reason") or "; ".join(x.get("failures") or [""]))[:300]) for x in j_bs]
+        check(r.returncode == 0 and os.path.isfile(side_out)
+              and os.path.isfile(os.path.join(lib_bs, stem_bs + ".mp4"))
+              and any(x.get("status") == "done" for x in j_bs),
+              "#469 apply writes the NFD .mks sidecar with the raw name: rc=%s journal=%s out=%s"
+              % (r.returncode, j_why_bs, (r.stdout + r.stderr)[-300:]))
+        ru_b = run_undo(pd_bs)
+        check(ru_b.returncode == 0 and tree_state(lib_bs) == before_bs,
+              "#469 bitmap-sidecar undo restores the NFD MKV, sidecar removed: rc=%s out=%s"
+              % (ru_b.returncode, (ru_b.stdout + ru_b.stderr)[-300:]))
+
+        # ---------------- #470 CONVERT-EXT-CASE (uppercase .MP4) -----------------
+        real_lexists = os.path.lexists
+
+        def ci_lexists(p):
+            if real_lexists(p):
+                return True
+            d, name = os.path.split(p)
+            try:
+                return name.casefold() in {n.casefold() for n in os.listdir(d or ".")}
+            except OSError:
+                return False
+
+        def scan_ci(ld, pd, *args):
+            with mock.patch("os.path.lexists", side_effect=ci_lexists):
+                rc_s = sc_mod.main([ld, "--out", pd, "--cache", "", "--progress", "off"] + list(args))
+            with open(os.path.join(pd, "plan.json"), encoding="utf-8") as fh:
+                return rc_s, json.load(fh)
+
+        # non-compliant CLIP.MP4 on a case-insensitive FS: E1 target CLIP.MP4, not V5
+        lib470 = os.path.join(tmp, "lib-470-upper")
+        os.makedirs(lib470)
+        tmpmp4 = os.path.join(tmp, "clip470_tmp.mp4")
+        make(tmpmp4, ["-c:v", "mpeg4"], w=160, h=90, r=10, d=1)
+        os.replace(tmpmp4, os.path.join(lib470, "CLIP.MP4"))
+        old(os.path.join(lib470, "CLIP.MP4"))
+        rc_s, plan470 = scan_ci(lib470, os.path.join(tmp, "plan-470-upper"))
+        it470 = plan470["items"][0]
+        check(rc_s == 0 and it470["class"] == "reencode" and it470["rule"] == "E1"
+              and it470["src"] == "CLIP.MP4" and it470["target"] == "CLIP.MP4",
+              "#470 uppercase .MP4 replace target == src (E1, not V5/V1) on a case-insensitive FS: "
+              "%s/%s target=%r" % (it470["class"], it470["rule"], it470["target"]))
+
+        # compliant .MP4 stays K1
+        lib470k = os.path.join(tmp, "lib-470-keep")
+        tmpkeep = os.path.join(tmp, "keep470_tmp.mp4")
+        make(tmpkeep, ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1"],
+             w=160, h=90, r=10, d=1)
+        os.makedirs(lib470k)
+        os.replace(tmpkeep, os.path.join(lib470k, "KEEP.MP4"))
+        old(os.path.join(lib470k, "KEEP.MP4"))
+        rc_k, plan470k = scan_ci(lib470k, os.path.join(tmp, "plan-470-keep"))
+        it470k = plan470k["items"][0]
+        check(rc_k == 0 and it470k["class"] == "keep" and it470k["rule"] == "K1",
+              "#470 compliant .MP4 stays K1: %s/%s" % (it470k["class"], it470k["rule"]))
+
+        # two real sources mapping to one target still collide V5
+        lib470c = os.path.join(tmp, "lib-470-collide")
+        make(os.path.join(lib470c, "a.mov"), ["-c:v", "mpeg4"], w=160, h=90, r=10, d=1)
+        tcol = os.path.join(tmp, "a470_tmp.mp4")
+        make(tcol, ["-c:v", "mpeg4"], w=160, h=90, r=10, d=1)
+        os.replace(tcol, os.path.join(lib470c, "a.mp4"))
+        old(os.path.join(lib470c, "a.mov"))
+        old(os.path.join(lib470c, "a.mp4"))
+        rc_c, plan470c = scan_ci(lib470c, os.path.join(tmp, "plan-470-collide"))
+        check(rc_c == 0 and len(plan470c["items"]) == 2
+              and all(x["class"] == "review" and x["rule"] == "V5" for x in plan470c["items"]),
+              "#470 two sources mapping to one target still collide V5: %s"
+              % [(x["rule"], x["target"]) for x in plan470c["items"]])
+
+        # beside mode CLIP.MP4 -> CLIP.conv.mp4 unchanged
+        rc_b, plan470b = scan_ci(lib470, os.path.join(tmp, "plan-470-beside"), "--output", "beside")
+        it470b = plan470b["items"][0]
+        check(rc_b == 0 and it470b["rule"] == "E1" and it470b["target"] == "CLIP.conv.mp4",
+              "#470 beside mode CLIP.MP4 -> CLIP.conv.mp4 unchanged: %s target=%r"
+              % (it470b["rule"], it470b["target"]))
+
+        # lower-case .mp4 unchanged
+        lib470l = os.path.join(tmp, "lib-470-lower")
+        make(os.path.join(lib470l, "low.mp4"), ["-c:v", "mpeg4"], w=160, h=90, r=10, d=1)
+        old(os.path.join(lib470l, "low.mp4"))
+        pd470l = os.path.join(tmp, "plan-470-lower")
+        plan470l = scan([lib470l], pd470l, "--cache", "")
+        it470l = plan470l["items"][0]
+        check(it470l["rule"] == "E1" and it470l["src"] == "low.mp4" and it470l["target"] == "low.mp4",
+              "#470 lower-case .mp4 target unchanged: %s target=%r" % (it470l["rule"], it470l["target"]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+        if own_xdg:
+            shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
+
+
 def abbrev_287_tests():
     # #287: an abbreviated flag exits 2, never expands to the real flag
     # (argparse allow_abbrev=False). Parsing fails before any file is
@@ -4734,6 +5145,7 @@ if __name__ == "__main__":
         cpar_tests()
         cache_identity_tests()
         cwal_tests()
+        convert_467_470_tests()
         n4b_tests()
         x03_tests()
         rollback_guard_tests()

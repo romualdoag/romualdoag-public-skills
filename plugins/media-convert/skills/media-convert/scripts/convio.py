@@ -14,6 +14,9 @@ import time
 
 JOURNAL = "journal.jsonl"
 MAPPING = "mapping.csv"
+# One shared terminal-status set: a convert record with any of these statuses
+# finishes its item (intentions are compacted, rerun skips it, undo ignores it).
+TERMINAL_STATUSES = ("done", "rejected", "refused", "failed", "kept")
 
 
 def sha256_file(path):
@@ -165,7 +168,7 @@ def compact_covered_intentions(plan_dir):
         lines = fh.readlines()
     if not any('"committing"' in ln for ln in lines):
         return 0
-    terms = ("done", "rejected", "refused", "failed")
+    terms = TERMINAL_STATUSES
     indexed = [(ln, json.loads(ln)) for ln in lines if ln.strip()]
     if not indexed:
         return 0
@@ -195,11 +198,11 @@ def compact_covered_intentions(plan_dir):
 
 def latest_convert_records(plan_dir):
     """The last 'convert' record of every item with a terminal status (done, rejected,
-    refused or failed), in journal order. Callers that only want measured items must
-    filter on `verdicts` (refused/failed-before-measure records carry none)."""
+    refused, failed or kept), in journal order. Callers that only want measured items must
+    filter on `verdicts` (refused/failed-before-measure/kept records carry none)."""
     last = {}
     for r in read_journal(plan_dir):
-        if r.get("op") == "convert" and r.get("status") in ("done", "rejected", "refused", "failed"):
+        if r.get("op") == "convert" and r.get("status") in TERMINAL_STATUSES:
             last[r["id"]] = r
     return list(last.values())
 

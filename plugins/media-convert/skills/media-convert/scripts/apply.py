@@ -516,11 +516,47 @@ def probe_json(ffprobe, path):
 
 
 def exif_meta(path):
-    p = run(["exiftool", "-j", "-G1", "-a", "-n", "-api", "LargeFileSupport=1", path])
+    p = _run_exiftool(["-j", "-G1", "-a", "-n", "-api", "LargeFileSupport=1"], [path])
     try:
         return json.loads(p.stdout)[0]
     except (ValueError, IndexError):
         return {}
+
+
+# Windows ExifTool Perl CLI cannot take non-ASCII file names on argv.
+_EXIFTOOL_ARG_FILE = (os.name == "nt")
+
+
+def _run_exiftool(args, paths):
+    """Run exiftool on paths that may be non-ASCII (NFD names, #469).
+
+    POSIX: direct argv with `-charset filename=utf8` (the path is one argv
+    entry; a newline is just a character, never an option boundary).
+    Windows: ExifTool's Perl CLI cannot decode non-ASCII file names from the
+    command line, so options + vetted paths go through a UTF-8 `-@` argfile
+    (same rule as medialib.exiftool_json, SEC-CORE-01); CR/LF are impossible
+    in Win32 names and refused anyway. `-tagsFromFile <src>` travels inside
+    the argfile as its option line plus the path line, so the source and the
+    destination keep their raw NFD spelling.
+    """
+    opts = ["exiftool", "-charset", "filename=utf8"] + list(args)
+    if not _EXIFTOOL_ARG_FILE:
+        return run(opts + list(paths))
+    lines = list(args) + list(paths)
+    for line in lines:
+        if "\n" in line or "\r" in line:
+            return subprocess.CompletedProcess(opts, 1, "", "newline in path refused")
+    with tempfile.NamedTemporaryFile("w", delete=False, suffix=".args", encoding="utf-8") as af:
+        for line in lines:
+            af.write(line + "\n")
+        argfile = af.name
+    try:
+        # Only the charset switch stays on the command line: every option and
+        # path (source in -tagsFromFile included) goes in the UTF-8 argfile, so
+        # no non-ASCII path ever rides on the Windows argv.
+        return run(["exiftool", "-charset", "filename=utf8", "-@", argfile])
+    finally:
+        os.unlink(argfile)
 
 
 def frac(x):
@@ -766,20 +802,19 @@ def build_cmd(ffmpeg, src, tmp, item, st, probe, hwaccel=None):
 
 
 def restore_metadata(src, tmp, src_meta, out_meta):
-    cmd = ["exiftool", "-q", "-api", "LargeFileSupport=1", "-api", "QuickTimeUTC", "-overwrite_original",
+    cmd = ["-q", "-api", "LargeFileSupport=1", "-api", "QuickTimeUTC", "-overwrite_original",
            "-tagsFromFile", src, "-XMP:all", "-Keys:all", "-UserData:all", "-ItemList:all",
            "--Keys:MajorBrand", "--Keys:MinorVersion", "--Keys:CompatibleBrands", "-FileModifyDate"]
     if sys.platform == "darwin":
         cmd.append("-FileCreateDate")
-    cmd.append(tmp)
-    p = run(cmd)
+    p = _run_exiftool(cmd, [tmp])
     notes = []
     if p.returncode != 0:
         notes.append("exiftool restore: " + (p.stderr or p.stdout).strip()[:200])
     # 2b: ffmpeg turns (c)xyz into a lossy 3GPP loci atom; drop it when the source had none
     loc = "UserData:LocationInformation"
     if loc not in src_meta and loc in exif_meta(tmp):
-        run(["exiftool", "-q", "-overwrite_original", "-P", "-UserData:LocationInformation=", tmp])
+        _run_exiftool(["-q", "-overwrite_original", "-P", "-UserData:LocationInformation="], [tmp])
     return notes
 
 
@@ -1726,7 +1761,7 @@ KILL_AFTER_ENV = "MEDIA_CONVERT_APPLY_KILL_AFTER"
 
 def uncovered_committing(records):
     """id -> last `committing` record with no later terminal record (journal order)."""
-    terms = ("done", "rejected", "refused", "failed")
+    terms = io_.TERMINAL_STATUSES
     pend = {}
     for r in records:
         if r.get("op") == "convert" and r.get("id") is not None:
@@ -1744,15 +1779,24 @@ def commit_evidence(root, item, crec):
 
     Only cheap existence stats: the item was interrupted mid-commit when its
     target, its backup, or a planned sidecar output exists (or its source is
-    gone in replace mode).
+    gone in replace mode). In replace mode with `target == src` (an .mp4
+    replaced in place) the target path always exists because it IS the source:
+    existence proves nothing, so untouched vs committed is decided from the
+    backup and the source's SHA-256 against the journaled `src_sha256`.
     """
-    if crec.get("target") and os.path.lexists(crec["target"]):
-        return "converted file present: %s" % crec["target"]
+    src, target = crec.get("src"), crec.get("target")
+    same = bool(src and target and src == target)
+    if target and not same and os.path.lexists(target):
+        return "converted file present: %s" % target
     if crec.get("mode") == "replace":
         if crec.get("backup") and os.path.lexists(crec["backup"]):
             return "backup present: %s" % crec["backup"]
-        if crec.get("src") and not os.path.lexists(crec["src"]):
-            return "original is gone: %s" % crec["src"]
+        if same:
+            sha = crec.get("src_sha256")
+            if not sha or not src or not os.path.isfile(src) or io_.sha256_file(src) != sha:
+                return "source changed or missing: %s" % src
+        elif src and not os.path.lexists(src):
+            return "original is gone: %s" % src
     for g in item.get("subtitle_sidecars") or []:
         sp_ = os.path.join(root, g["name"])
         if os.path.lexists(sp_):
@@ -1836,7 +1880,7 @@ def main(argv=None):
         if a.limit is not None and len(runnable) >= a.limit:
             break
         s = state.get(item["id"])
-        if s == "done":
+        if s in ("done", "kept"):
             counts["skipped-done"] = counts.get("skipped-done", 0) + 1
             continue
         if s == "committing" and item["id"] in pending:
