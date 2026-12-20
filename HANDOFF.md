@@ -18,11 +18,21 @@ github.com/romualdoag/romualdoag-public-skills.
 - Correct results matter more than runtime/hardware. Thorough checks by default; speed only opt-in.
 - User media is READ-ONLY during development. Never write, rename or delete inside a user library.
   Never touch `*.photoslibrary` (enforced in code since X01).
-- Plan -> review -> apply -> undo. Never overwrite, never delete by default; journal + SHA-256.
+- Plan -> review -> apply -> undo. Never overwrite; journal + SHA-256. Permanent deletion only
+  after an explicit user choice, the full list shown and a dry-run token bound to the SHA-256s:
+  exact byte-identical duplicates (`apply.py --exact-action delete`) and confirmed videos of
+  supported social networks (TikTok/Kwai, `social_apply.py --action delete`). Quarantine stays
+  the reversible option; without an explicit answer exact copies quarantine and stamps skip.
+  Alias/hard-link files, sidecars with extra metadata and non-exact Live pairs are never
+  deleted; undo reports deleted files as "deleted at the user's request, cannot be restored".
 - Never invent data (dates, duplicates, labels). Uncertain -> review list for the user.
 - Names `YYYY-MM-DD_HHMMSS.ext` (local capture time), `_NNNN` only on same-second collision; folders `YYYY/`.
-- Duplicates: keep the best version, losers to `_duplicados/` quarantine with undo; deletion only
-  through the explicit release step (dry-run + confirm token), never by default.
+- Duplicates: keep the best version; `exact` losers are deleted by default only after the user
+  explicitly chooses delete + dry-run token (quarantine to `_duplicados/` is the reversible
+  option; `same` always quarantines; `related` listed only); confirmed TikTok/Kwai stamps are
+  deleted by default only after explicit choice + token (quarantine to `_social_stamp/` is the
+  option; likely/editor marks/unsupported networks are never deleted). `--release-quarantine`
+  remains for `same` groups and older quarantined files (dry-run + token).
 - Conversion keeps ALL original metadata; Live Photo motion files are never converted.
 - Portability (decided 2026-12-18): **macOS, Linux and native Windows for the core** (media-repair,
   media-dedup, media-organize, media-convert); media-sensitive and media-consolidate keep the
@@ -54,9 +64,11 @@ github.com/romualdoag/romualdoag-public-skills.
   sensitive is applied.
 - Storage (owner decision, 2026-12-20, #522-#526): every skill measures source bytes and free
   space before changing anything; when a copy does not fit it warns and proposes move/in-place
-  (same volume), applied only after an explicit yes. Permanent release of quarantined duplicates
-  and converted originals is a separate explicit step with dry-run + confirm token, never the
-  default (#520/#521/#546).
+  (same volume), applied only after an explicit yes. Permanent deletion of exact duplicates /
+  confirmed supported stamps is the default answer of the question but needs the dry-run list
+  and token; quarantine is the reversible option (and the safe default without an explicit
+  answer); release of quarantined duplicates and converted originals remains a separate
+  explicit step (#520/#521/#546).
 - CI (owner decision, 2026-12-20, #544): pushes to `main` never cancel each other (group keyed by
   ref+SHA, `cancel-in-progress: false` on main); PR/branch runs stay cancellable. The release
   gate requires one completed green full matrix on the exact commit to tag.

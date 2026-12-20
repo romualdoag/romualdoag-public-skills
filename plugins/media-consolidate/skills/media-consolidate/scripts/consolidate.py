@@ -121,6 +121,7 @@ ALLOWLIST = {
     "repair": {"--jobs"},
     "dedup": {"--exact-only", "--workers", "--jobs", "--cache", "--no-thumbs",
               "--exclude-list", "--no-pixel", "--ocr", "--no-social",
+              "--social-action", "--dedup-exact-action",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
                  "--layout", "--video-local", "--exclude-list",
@@ -147,6 +148,7 @@ OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "
                   "--reference", "--min-age", "--tz", "--dest", "--work",
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
                   "--to", "--confirm", "--reason", "--ocr",
+                  "--social-action", "--dedup-exact-action",
                   "--since", "--state-file", "--exclude-list", "--only"}
 
 SKIP_RULES = {
@@ -1067,7 +1069,7 @@ def stage_journal_info(state, stage):
         return {"has_work": work > 0, "counts": counts, "work": work,
                 "items": last}
     if stage == "dedup":
-        live, merges = {}, {}
+        live, merges, deletions = {}, {}, {}
         for r in _journal_records(undo_journal_path(state, "dedup")):
             action = r.get("action")
             if action == "apply" and r.get("dst"):
@@ -1078,8 +1080,20 @@ def stage_journal_info(state, stage):
                 merges[r["keeper"]] = r
             elif action == "undo" and r.get("merge"):
                 merges.pop(r["merge"], None)
-        n = len(live) + len(merges)
-        return {"has_work": n > 0, "counts": {"applied": n} if n else {},
+            if action == "delete" and r.get("src"):
+                if r.get("status") == "deleted":
+                    deletions[r["src"]] = r
+                elif r.get("status") == "deleting":
+                    deletions[r["src"]] = r
+            elif action == "undo" and r.get("src") in deletions:
+                deletions.pop(r["src"], None)
+        n = len(live) + len(merges) + len(deletions)
+        counts = {}
+        if n:
+            counts["applied"] = n
+        if deletions:
+            counts["deleted"] = len(deletions)
+        return {"has_work": n > 0, "counts": counts,
                 "work": n, "items": {}}
     if stage in ("organize", "sensitive"):
         armed, pending = {}, set()
@@ -3338,6 +3352,7 @@ def fmt_min_age_convert(minutes):
 SCAN_ONLY_OPTS = {
     "dedup": {"--exact-only", "--workers", "--jobs", "--cache", "--no-thumbs",
               "--exclude-list", "--no-pixel", "--ocr", "--no-social",
+              "--social-action", "--dedup-exact-action",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
                  "--layout", "--video-local", "--exclude-list",
@@ -3349,7 +3364,7 @@ SCAN_ONLY_OPTS = {
                 "--incremental", "--since", "--state-file"},
 }
 APPLY_ONLY_OPTS = {
-    "dedup": set(),
+    "dedup": {"--social-action", "--dedup-exact-action"},
     "organize": set(),
     "sensitive": {"--disposition", "--tiers"},
     "convert": {"--only"},
@@ -3488,7 +3503,9 @@ def sibling_scan_argv(state, stage, extra_opts):
     if stage == "dedup":
         # The dedup scan never sees the social-stamp/consolidate flags: they
         # belong to the social sub-step (do_scan_social) or consolidate itself.
-        extra_opts = _strip_opts(list(extra_opts), {"--no-pixel", "--ocr", "--no-social"})
+        extra_opts = _strip_opts(list(extra_opts),
+                                 {"--no-pixel", "--ocr", "--no-social",
+                                  "--social-action", "--dedup-exact-action"})
     return argv + _rewrite_state_file_opts(stage, list(extra_opts))
 
 
@@ -3596,7 +3613,7 @@ def sibling_social_scan_argv(state, scan_opts):
     return argv
 
 
-def sibling_social_dryrun_argv(state):
+def sibling_social_dryrun_argv(state, action=None):
     """Argv for the social apply dry-run (confirmed tiers only, never --only).
 
     The journal defaults to journal.jsonl next to the social plan (inside
@@ -3605,7 +3622,7 @@ def sibling_social_dryrun_argv(state):
     skill = STAGE_SKILL["dedup"]
     py = pick_python(state, skill)
     argv = [py, "-I", sibling_script(state, skill, "social_apply.py"),
-            social_plan_file(state)]
+            social_plan_file(state), "--action", action or "skip"]
     for r in [os.path.abspath(x) for x in state["config"].get("references", [])]:
         argv += ["--reference", r]
     if state["config"].get("dest_existed"):
@@ -3615,15 +3632,58 @@ def sibling_social_dryrun_argv(state):
     return argv
 
 
+def _take_stage_opt(opts, name):
+    """Remove option `name` (with its value) from opts; return (value, rest)."""
+    out, val, i = [], None, 0
+    opts = list(opts)
+    while i < len(opts):
+        o = opts[i]
+        if o == name:
+            if i + 1 >= len(opts):
+                eprint("%s needs a value" % name)
+                sys.exit(EXIT_USAGE)
+            val = opts[i + 1]
+            i += 2
+            continue
+        if o.startswith(name + "="):
+            val = o.split("=", 1)[1]
+            i += 1
+            continue
+        out.append(o)
+        i += 1
+    if val is not None and val not in ("delete", "quarantine", "skip"):
+        eprint("%s accepts delete|quarantine|skip (got %r)" % (name, val))
+        sys.exit(EXIT_USAGE)
+    return val, out
+
+
+def _opt_value(opts, name):
+    """Value of option `name` in opts (or None)."""
+    for i, o in enumerate(opts or []):
+        if o == name and i + 1 < len(opts or []):
+            return opts[i + 1]
+        if o.startswith(name + "="):
+            return o.split("=", 1)[1]
+    return None
+
+
 def sibling_social_apply_argv(state):
     """Argv for the social apply (confirmed tiers only, never --only).
 
     Passes --allow-unreviewed: the consolidate dry-run prints the confirmed
     selection (and SKILL requires showing that list to the user), so the
     explicit yes to the confirm token IS the review; `likely` rows never
-    move (select() without --only picks confirmed rows only).
+    move (select() without --only picks confirmed rows only).  For `delete`
+    the child's own token from the dry-run is forwarded too.
     """
-    return sibling_social_dryrun_argv(state) + ["--apply", "--allow-unreviewed"]
+    rec = state["stages"].get("dedup", {})
+    dry = rec.get("dry_run") or {}
+    social = dry.get("social") if isinstance(dry.get("social"), dict) else {}
+    action = social.get("action") or "skip"
+    argv = sibling_social_dryrun_argv(state, action) + ["--apply", "--allow-unreviewed"]
+    if action == "delete" and social.get("token"):
+        argv += ["--confirm", social["token"]]
+    return argv
 
 
 def do_scan_social(state, scan_opts):
@@ -3743,6 +3803,20 @@ def sibling_dryrun_argv(state, stage, extra_opts):
             argv += ["--reference", r]
         if cfg.get("dest_existed"):
             argv += ["--reference", os.path.abspath(cfg["dest"])]
+        # consolidate's --dedup-exact-action maps to the sibling's --exact-action
+        i = 0
+        while i < len(extra_opts):
+            o = extra_opts[i]
+            if o == "--dedup-exact-action" and i + 1 < len(extra_opts):
+                argv += ["--exact-action", extra_opts[i + 1]]
+                i += 2
+                continue
+            if o.startswith("--dedup-exact-action="):
+                argv.append("--exact-action=" + o.split("=", 1)[1])
+                i += 1
+                continue
+            argv.append(o)
+            i += 1
     elif stage == "organize":
         apply = sibling_script(state, skill, "apply.py")
         argv = [py, "-I", apply, plan, "--mode", "move"]
@@ -3966,6 +4040,13 @@ def do_dryrun_sibling(state, stage, extra_opts):
         save_state(state["_state_dir"], state)
         sys.exit(EXIT_STALE)
     _scan_o, apply_o = split_opts(stage, list(extra_opts))
+    social_action = None
+    if stage == "dedup":
+        social_action, apply_o = _take_stage_opt(apply_o, "--social-action")
+        exact_val = _opt_value(apply_o, "--dedup-exact-action")
+        if exact_val is not None and exact_val not in ("delete", "quarantine", "skip"):
+            eprint("--dedup-exact-action accepts delete|quarantine|skip (got %r)" % exact_val)
+            sys.exit(EXIT_USAGE)
     if stage == "convert":
         if budget_arg is not None:
             budget = parse_size_arg(budget_arg, "--max-new-bytes")
@@ -3999,13 +4080,18 @@ def do_dryrun_sibling(state, stage, extra_opts):
             {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
              "disposition": disp or "rename", "tiers": tiers or "sensitive"}]
     rec["dry_run_opts"] = apply_o
+    exact_action = _opt_value(apply_o, "--dedup-exact-action") if stage == "dedup" else None
     proc = run_sibling(state, stage, argv)
-    if proc.returncode not in (0, 3):
+    allowed_rc = (0, 3, 2) if (stage == "dedup" and exact_action == "delete") else (0, 3)
+    if proc.returncode not in allowed_rc:
         eprint("%s dry-run failed:\n%s" % (stage, (proc.stderr or "")[-2000:]))
         set_status(state, stage, "failed")
         save_state(state["_state_dir"], state)
         sys.exit(1)
     partial = proc.returncode == 3
+    exact_delete_token = None
+    if stage == "dedup" and exact_action == "delete":
+        exact_delete_token = _release_sibling_token(proc.stdout or "")
     social = None
     if stage == "dedup" and social_dryrun_due(state, extra_opts):
         if not social_supported(state):
@@ -4014,8 +4100,9 @@ def do_dryrun_sibling(state, stage, extra_opts):
             set_status(state, stage, "failed")
             save_state(state["_state_dir"], state)
             sys.exit(1)
-        social = run_sibling(state, stage, sibling_social_dryrun_argv(state))
-        if social.returncode not in (0, 3):
+        social = run_sibling(state, stage, sibling_social_dryrun_argv(state, social_action))
+        social_allowed = (0, 3, 2) if social_action == "delete" else (0, 3)
+        if social.returncode not in social_allowed:
             eprint("%s social-stamp dry-run failed:\n%s"
                   % (stage, (social.stderr or "")[-2000:]))
             set_status(state, stage, "failed")
@@ -4041,9 +4128,19 @@ def do_dryrun_sibling(state, stage, extra_opts):
     rec["dry_run"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "token": token,
                       "output": os.path.join("plans", PLAN_SUBDIR[stage], "dryrun.txt")}
     if stage == "dedup":
-        rec["dry_run"]["social"] = (
-            {"status": "ran"} if social is not None else {"status": "skipped"})
+        if exact_delete_token:
+            rec["dry_run"]["exact_delete_token"] = exact_delete_token
+        social_info = {"status": "ran"} if social is not None else {"status": "skipped"}
+        if social is not None:
+            social_info["action"] = social_action or "skip"
+            if social_action == "delete":
+                social_info["token"] = _release_sibling_token(social.stdout or "")
+        rec["dry_run"]["social"] = social_info
     set_status(state, stage, "dry-run")
+    # The exact-delete dry-run prints the full permanent-deletion list and its
+    # own confirm token; surface it on stdout so the agent can show the user.
+    if stage == "dedup" and exact_action == "delete":
+        print((proc.stdout or "").rstrip("\n"))
     # The social sub-step applies confirmed rows with --allow-unreviewed on the
     # user's yes, so its dry-run list must reach stdout too (not only
     # dryrun.txt): the agent has to show the user which files would move.
@@ -4085,10 +4182,18 @@ def do_apply_sibling(state, stage):
     if not argv:
         # rebuild deterministically: dry-run argv + --apply
         argv = sibling_dryrun_argv(state, stage, rec.get("dry_run_opts", [])) + ["--apply"]
+    if stage == "dedup":
+        tok = (rec.get("dry_run") or {}).get("exact_delete_token")
+        if tok and "--confirm" not in argv:
+            argv += ["--confirm", tok]
     proc = run_sibling(state, stage, argv)
     social_proc = None
     if stage == "dedup" and proc.returncode in (0, 3):
-        social_due = rec.get("dry_run", {}).get("social", {}).get("status") == "ran"
+        social_info = rec.get("dry_run", {}).get("social", {})
+        social_due = social_info.get("status") == "ran"
+        social_action = social_info.get("action", "quarantine")
+        if social_due and social_action not in ("delete", "quarantine"):
+            social_due = False  # skip: no mutation, no journal to require on undo
         if social_due:
             if not social_supported(state):
                 eprint("dedup apply: the dry-run included social-stamp but media-dedup "
@@ -5285,7 +5390,9 @@ def cmd_report(args):
     rep["cleanup_by_hand"] = [cfg.get("work"), "WORK/<label>/_duplicados",
                               "WORK/<label>/_social_stamp",
                               "media-convert-backup next to DEST"]
-    rep["deleted"] = "nothing was deleted by media-consolidate"
+    rep["deleted"] = ("nothing is deleted unless the user explicitly chooses delete "
+                      "for exact copies or confirmed supported-network stamps "
+                      "(dry-run list + explicit confirm token)")
     print(json.dumps(rep, indent=2, sort_keys=True))
 
 

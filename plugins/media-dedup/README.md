@@ -3,14 +3,19 @@
 Skill portável (Agent Skills / `SKILL.md`) que encontra o **mesmo conteúdo** em arquivos
 diferentes (bytes idênticos, ou a mesma foto/vídeo reencodada, redimensionada, HEIC vs JPEG,
 recomprimida pelo WhatsApp/Google, girada pelo EXIF), escolhe **uma cópia a manter** por
-regra explícita e move as demais para `_duplicados/`. A quarentena é reversível (`undo`); o
-`apply.py` nunca apaga. Liberar espaço definitivamente é um passo separado e explícito
-(`apply.py --release-quarantine --journal ...`, dry-run + token, padrão só `exact`). Nunca
-mexe em pastas de referência.
+regra explícita e remove as demais. Por padrão, duplicados **exact** (bytes idênticos) e
+vídeos `confirmed` de TikTok/Kwai são **apagados definitivamente** — mas só depois de mostrar
+a lista completa, com resposta explícita do usuário e token do dry-run (`--exact-action
+delete` / `--action delete`); sem resposta explícita, exact vai para `_duplicados/` e selos
+são ignorados (`skip`). A quarentena em `_duplicados/` ou `_social_stamp/` continua sendo a
+opção reversível (`undo`); `same` sempre quarentena e só é liberado no passo separado
+`apply.py --release-quarantine --journal ...` (dry-run + token, `exact` por padrão). Nunca
+mexe em pastas de referência, aliases/hard links ou `*.photoslibrary`.
 
 > English: finds duplicate photos/videos by content, keeps one explained keeper per group,
-> quarantines the rest in `_duplicados/`. Plan -> review -> apply -> undo; apply never deletes.
-> Freeing the space for good is a separate explicit `--release-quarantine` step (dry run + token).
+> and deletes exact byte-identical copies / confirmed TikTok-Kwai stamps by default only
+> after an explicit user answer plus dry-run token; quarantine and undo remain the reversible
+> option (same is never deleted; `--release-quarantine` releases quarantined files).
 
 ## Como funciona
 
@@ -40,8 +45,13 @@ scan.py (só leitura) -> report.html / report.csv / summary.txt -> você revisa
 - **Junto com o arquivo:** sidecars (`.xmp`, `.aae`, `.json` do Takeout) e parceiro Live Photo.
 - **Segurança:** simulação por padrão; plano desatualizado (tamanho, mtime, SHA-256) recusa o
   grupo inteiro; nunca sobrescreve; cada movimento é verificado por SHA-256 e registrado em
-  diário (`journal.jsonl`, `mapping.csv`); recusa `*.photoslibrary`; pula arquivos alterados
-  nos últimos 10 min e placeholders de nuvem.
+  diário (`journal.jsonl`, `mapping.csv`); exclusão permanente de exact/selo social só com
+  lista completa, resposta explícita e token próprio do dry-run, conferindo SHA-256 e bytes
+  de perdedor e keeper antes de cada unlink (arquivo alterado recusa o lote inteiro; aliases,
+  sidecar com metadado extra e Live Photo não exato viram quarentena ou recusa; `--yes`
+  sozinho não apaga); recusa `*.photoslibrary`; pula arquivos alterados nos últimos 10 min e
+  placeholders de nuvem. `undo` reporta arquivos apagados como "deleted at the user's request,
+  cannot be restored" e continua o resto.
 - Metadados (data/GPS que só a cópia descartada tem) por padrão **não** são mesclados:
   aparecem como dica no resumo; opt-in `--merge-metadata` copia data/GPS para `<keeper>.xmp`
   (o arquivo de mídia nunca é modificado).
@@ -68,9 +78,11 @@ python3 -I skills/media-dedup/scripts/scan.py ~/Importadas --out ~/plano --refer
 python3 -I skills/media-dedup/scripts/cross_root_report.py ~/plano/plan.json  # qual fonte vence, por quê (só leitura)
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos            # simulação
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --apply
+python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --exact-action delete  # simulação + token
+python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --exact-action delete --apply --confirm TOKEN
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --apply --merge-metadata
 python3 -I skills/media-dedup/scripts/undo.py  ~/plano/journal.jsonl
-# Re-downloads com selo de rede social (TikTok/Kwai): detecta, classifica e quarentena
+# Re-downloads com selo de rede social (TikTok/Kwai): detecta, classifica e quarentena ou apaga
 # modelos PGM de palavra-chave (Liberation Sans Bold p/ TikTok 28-86 px, Noto Sans Bold
 # p/ Kwai 32-88 px; sem imagem de logo; render 150 px + margem 8 px, area-average), busca
 # por ffmpeg find_rect a 360 px em 5 quadros nos cantos do catálogo, convertendo para
@@ -82,10 +94,13 @@ python3 -I skills/media-dedup/scripts/undo.py  ~/plano/journal.jsonl
 # separado e nunca são confirmed. --jobs N dá saída idêntica; --cache reusa
 # metadados/probe do dedup; no-camera-tags sozinho nunca lista (exige segundo sinal
 # independente) e o resumo mostra quantas linhas ficaram de fora e a contagem por rede.
+# --action delete|quarantine|skip: confirmed TikTok/Kwai podem ser apagados (padrão da
+# pergunta, token do dry-run) ou ir para quarentena; sem resposta explícita = skip.
 python3 -I skills/media-dedup/scripts/social_scan.py ~/Importadas --out ~/plano-social --jobs 4
 python3 -I skills/media-dedup/scripts/review_ui.py ~/plano-social/social_review.csv --out labels.csv  # aprovar/rejeitar
-python3 -I skills/media-dedup/scripts/social_apply.py ~/plano-social/social_plan.json --only labels.csv  # simulação
-python3 -I skills/media-dedup/scripts/social_apply.py ~/plano-social/social_plan.json --only labels.csv --apply
+python3 -I skills/media-dedup/scripts/social_apply.py ~/plano-social/social_plan.json --action delete  # simulação + token
+python3 -I skills/media-dedup/scripts/social_apply.py ~/plano-social/social_plan.json --action delete --apply --confirm TOKEN
+python3 -I skills/media-dedup/scripts/social_apply.py ~/plano-social/social_plan.json --action quarantine --only labels.csv --apply
 python3 -I skills/media-dedup/scripts/social_undo.py  ~/plano-social/journal.jsonl
 ```
 
@@ -104,8 +119,8 @@ vs 4 byte-idênticos; find_rect ausente e tesseract ausente) com ciclo scan -> r
 undo; melhorias registradas em [DEVLOG.md](DEVLOG.md). Nenhuma mídia pessoal é usada ou versionada.
 
 Duração esperada: a suite completa (`run_tests.py`, end-to-end com biblioteca sintética)
-leva ~20-30 min (447 checks; a última medição do gate R01 foi 443 checks em 1255 s em
-a98e678, mais 4 módulos adicionados desde então em #424/#489). Para retorno rápido, rode as
+leva ~20-30 min (450 checks; última medição local: 450 checks em 1719 s com carga concorrente;
+inclui `test_delete_defaults.py` para os defaults de exclusão #555/#558). Para retorno rápido, rode as
 fatias unitárias (segundos cada, sem fixtures pesadas):
 ```bash
 python3 -I plugins/media-dedup/tests/test_d06_loops.py      # argv/walk/undo/plano (~3 s)

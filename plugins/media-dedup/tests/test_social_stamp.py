@@ -758,7 +758,7 @@ class ApplyUnreviewedTest(unittest.TestCase):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_apply_without_only_refuses_unreviewed(self):
-        rc = self.mod.main([self.plan_path, "--quarantine",
+        rc = self.mod.main([self.plan_path, "--action", "quarantine", "--quarantine",
                             os.path.join(self.tmp, "q"),
                             "--journal", os.path.join(self.tmp, "j.jsonl"),
                             "--apply"])
@@ -766,7 +766,7 @@ class ApplyUnreviewedTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(self.src))  # nothing moved
 
     def test_allow_unreviewed_moves_confirmed(self):
-        rc = self.mod.main([self.plan_path, "--quarantine",
+        rc = self.mod.main([self.plan_path, "--action", "quarantine", "--quarantine",
                             os.path.join(self.tmp, "q"),
                             "--journal", os.path.join(self.tmp, "j.jsonl"),
                             "--apply", "--allow-unreviewed"])
@@ -847,8 +847,8 @@ class ApplyPlaceholderTest(unittest.TestCase):
                 lambda p, st=None: os.path.abspath(p) == os.path.abspath(xmp))
             mod.ap.sha256 = lambda p: (hashed.append(p), real_sha(p))[1]
             try:
-                rc = mod.main([plan_path, "--only", labels, "--quarantine",
-                               os.path.join(tmp, "q"),
+                rc = mod.main([plan_path, "--only", labels, "--action", "quarantine",
+                               "--quarantine", os.path.join(tmp, "q"),
                                "--journal", os.path.join(tmp, "j.jsonl"),
                                "--apply"])
             finally:
@@ -1167,7 +1167,8 @@ class ApplyGuardsTest(unittest.TestCase):
             with open(plan_path, "w", encoding="utf-8") as fh:
                 json.dump(plan, fh)
             os.unlink(xmp)  # sidecar vanishes after the scan
-            rc = mod.main([plan_path, "--quarantine", os.path.join(tmp, "q"),
+            rc = mod.main([plan_path, "--action", "quarantine", "--quarantine",
+                           os.path.join(tmp, "q"),
                            "--journal", os.path.join(tmp, "journal.jsonl"),
                            "--apply", "--allow-unreviewed"])
             self.assertEqual(rc, 3)
@@ -1323,14 +1324,14 @@ class EndToEndTest(unittest.TestCase):
                 w.writerow([r.get(c, "") for c in header])
         q = os.path.join(self.tmp, "q")
         r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_apply.py"),
-                 plan, "--only", labels, "--quarantine", q, "--apply"])
+                 plan, "--only", labels, "--action", "quarantine", "--quarantine", q, "--apply"])
         self.assertEqual(r.returncode, 0, "apply failed:\n%s\n%s" % (r.stdout, r.stderr[-2000:]))
         self.assertFalse(os.path.exists(os.path.join(self.lib, "snaptik_funny.mp4")))
         self.assertTrue(os.path.isfile(os.path.join(q, "snaptik_funny.mp4")))
         self.assertTrue(os.path.exists(os.path.join(self.lib, "ssstik_clean.mp4")))
         # idempotent re-run
         r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_apply.py"),
-                 plan, "--only", labels, "--quarantine", q, "--apply"])
+                 plan, "--only", labels, "--action", "quarantine", "--quarantine", q, "--apply"])
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         # undo restores
         r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_undo.py"),
@@ -1356,7 +1357,7 @@ class EndToEndTest(unittest.TestCase):
             fh.write(b"\x00" * 64)
         q = os.path.join(self.tmp, "q2")
         r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_apply.py"),
-                 plan, "--only", labels, "--quarantine", q, "--apply"])
+                 plan, "--only", labels, "--action", "quarantine", "--quarantine", q, "--apply"])
         self.assertNotEqual(r.returncode, 0)
         self.assertIn("stale", (r.stdout + r.stderr).lower())
 
@@ -1803,7 +1804,7 @@ class SidecarStaleTest(unittest.TestCase):
                 fh.write(changed)
             os.utime(self.side, ns=(st.st_atime_ns, st.st_mtime_ns))
             r = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_apply.py"),
-                     plan_path, "--quarantine", q,
+                     plan_path, "--action", "quarantine", "--quarantine", q,
                      "--journal", os.path.join(self.tmp, "j-sidecar.jsonl"),
                      "--apply", "--allow-unreviewed"], env=test_env())
             out = (r.stdout + r.stderr).lower()

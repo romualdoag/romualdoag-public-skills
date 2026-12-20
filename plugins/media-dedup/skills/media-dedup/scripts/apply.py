@@ -37,6 +37,7 @@ import json
 import math
 import os
 import shutil
+import stat
 import subprocess
 import sys
 
@@ -75,6 +76,209 @@ def sha256(path):
 
 def now():
     return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def confirmation_token(scope, entries):
+    """Short token bound to (path, SHA-256) entries (permanent-delete gate)."""
+    lines = [str(scope)]
+    for path, digest in sorted(entries, key=lambda x: (x[0], x[1] or "")):
+        lines.append("%s %s" % (path, digest or ""))
+    return hashlib.sha256("\n".join(lines).encode("utf-8", "surrogateescape")).hexdigest()[:8]
+
+
+def _regular_file(path):
+    """True only for an existing regular file (never a symlink/junction/file alias)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def _same_bytes(a, b):
+    """Byte-by-byte equality of two regular files (extra guard before a delete)."""
+    try:
+        if os.stat(a).st_size != os.stat(b).st_size:
+            return False
+        with open(a, "rb") as fa, open(b, "rb") as fb:
+            while True:
+                ca = fa.read(1 << 20)
+                cb = fb.read(1 << 20)
+                if ca != cb:
+                    return False
+                if not ca:
+                    return True
+    except OSError:
+        return False
+
+
+def _journal_write(jf, rec):
+    jf.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    jf.flush()
+    try:
+        os.fsync(jf.fileno())
+    except OSError:
+        pass
+
+
+def keeper_location(path, roots, refs):
+    """(label, kind) of the keeper path relative to scanned roots/reference folders."""
+    for r in refs:
+        if is_under(path, r):
+            return ("reference folder %s" % r, "reference")
+    for r in roots:
+        if is_under(path, r):
+            return ("scanned root %s" % r, "root")
+    return ("outside scanned roots/reference folders", "outside")
+
+
+def _sidecars_equivalent(plan, loser_sidecars, keeper_sidecars):
+    """True when every loser sidecar is byte-identical to a keeper sidecar of the same type."""
+    manifest = plan["manifest"]
+    kmap = {}
+    for p in keeper_sidecars:
+        kmap.setdefault(os.path.splitext(p)[1].lower(), set()).add(
+            manifest.get(p, {}).get("sha256"))
+    for p in loser_sidecars:
+        ext = os.path.splitext(p)[1].lower()
+        digest = manifest.get(p, {}).get("sha256")
+        if digest is None or digest not in kmap.get(ext, set()):
+            return False, p
+    return True, None
+
+
+def _live_equivalent(plan, loser_live, keeper_live):
+    """Live Photo pair deletable only when the keeper has the matching exact pair."""
+    if not loser_live:
+        return True, None
+    manifest = plan["manifest"]
+    if len(loser_live) != len(keeper_live):
+        return False, loser_live[0]
+    lmap = sorted((os.path.splitext(p)[1].lower(), manifest.get(p, {}).get("sha256"))
+                  for p in loser_live)
+    kmap = sorted((os.path.splitext(p)[1].lower(), manifest.get(p, {}).get("sha256"))
+                  for p in keeper_live)
+    if lmap != kmap or any(d is None for _, d in lmap):
+        return False, loser_live[0]
+    return True, None
+
+
+def exact_delete_units(plan, refs):
+    """Build exact-tier delete candidates.
+
+    Returns (units, fallback, problems):
+      units: [{group, loser, keeper, files, keeper_files, keeper_path, keeper_sha,
+               keeper_location, root, location_label}]
+      fallback: [(gi, reason)] exact groups to quarantine instead of delete
+      problems: structural/missing-keeper/alias refusals (refuse the whole batch)
+    """
+    units, fallback, problems = [], [], []
+    manifest = plan["manifest"]
+    roots = plan["roots"]
+    alias_paths = {a.get("path") for a in (plan.get("aliases") or []) if isinstance(a, dict)}
+    for gi, g in enumerate(plan["groups"]):
+        if g.get("tier") != "exact":
+            continue
+        keepers = [m for m in g["members"] if m.get("keeper")]
+        losers = [m for m in g["members"]
+                  if not m.get("keep") and not m.get("keeper") and not m.get("reference")]
+        if not losers:
+            continue
+        if len(keepers) != 1:
+            problems.append("group of %s has no single keeper in the plan" % g.get("keeper"))
+            continue
+        km = keepers[0]
+        keeper = km["path"]
+        loc_label, loc_kind = keeper_location(keeper, roots, refs)
+        if loc_kind == "outside":
+            fallback.append((gi, "keeper is outside scanned roots/reference folders: %s"
+                             % keeper))
+            continue
+        fallback_why = None
+        for lm in losers:
+            ok, bad = _sidecars_equivalent(plan, lm.get("sidecars") or [],
+                                           km.get("sidecars") or [])
+            if not ok:
+                fallback_why = ("loser sidecar carries metadata the keeper lacks: %s" % bad)
+                break
+            ok, bad = _live_equivalent(plan, lm.get("live") or [], km.get("live") or [])
+            if not ok:
+                fallback_why = ("Live Photo pair is not an exact copy of the keeper pair: %s"
+                                % bad)
+                break
+        if fallback_why:
+            fallback.append((gi, fallback_why))
+            continue
+        for lm in losers:
+            lfiles = [("media", lm["path"])] + \
+                [("sidecar", p) for p in (lm.get("sidecars") or [])] + \
+                [("live", p) for p in (lm.get("live") or [])]
+            kfiles = [("media", km["path"])] + \
+                [("sidecar", p) for p in (km.get("sidecars") or [])] + \
+                [("live", p) for p in (km.get("live") or [])]
+            if lm["path"] in alias_paths:
+                problems.append("file to delete is a reported alias: %s" % lm["path"])
+            units.append({"group": g, "loser": lm, "keeper": km, "files": lfiles,
+                          "keeper_files": kfiles, "keeper_path": keeper,
+                          "keeper_sha": manifest.get(keeper, {}).get("sha256"),
+                          "keeper_location": loc_label, "root": lm["root"]})
+    return units, fallback, problems
+
+
+def preflight_exact_deletes(units, plan, refs):
+    """Verify every exact group (loser and keeper) before ANY deletion; [] when safe."""
+    manifest = plan["manifest"]
+    problems = []
+    seen = set()
+    for u in units:
+        lm, km = u["loser"], u["keeper"]
+        loser, keeper = lm["path"], km["path"]
+        # protect reference folders (keeper may live there; a loser never may)
+        for role, p in u["files"]:
+            if any(is_under(p, r) for r in refs):
+                problems.append("file to delete is inside a reference folder: %s" % p)
+            if p in seen:
+                problems.append("two deletions map to the same path: %s" % p)
+            seen.add(p)
+            if ml.photos_library_hit(p):
+                problems.append("refusing a Photos library path: %s" % p)
+            if not _regular_file(p):
+                problems.append("not a regular file (missing/symlink/junction): %s" % p)
+                continue
+            if os.stat(p).st_nlink > 1:
+                problems.append("file is a hard-link alias (deleting it frees nothing): %s" % p)
+        for role, p in u["keeper_files"]:
+            if ml.photos_library_hit(p):
+                problems.append("refusing a Photos library path: %s" % p)
+        # keeper must exist as a regular file and still match the plan
+        if not _regular_file(keeper):
+            problems.append("keeper is missing or not a regular file: %s" % keeper)
+            continue
+        for role, p in u["files"] + u["keeper_files"]:
+            why = check_file(p, manifest)
+            if why:
+                problems.append(why)
+        if manifest.get(loser, {}).get("sha256") != manifest.get(keeper, {}).get("sha256"):
+            problems.append("group is not byte-identical (SHA-256 differs): %s" % loser)
+        try:
+            lkeys = ml.physical_file_keys(loser)
+            kkeys = ml.physical_file_keys(keeper)
+        except OSError:
+            lkeys, kkeys = set(), set()
+        if lkeys & kkeys:
+            problems.append("file to delete is the same physical file as its keeper (alias): %s"
+                            % loser)
+        if not _same_bytes(loser, keeper):
+            problems.append("file and keeper bytes differ: %s" % loser)
+    return problems
+
+
+def delete_token_for_units(units, plan):
+    entries = []
+    for u in units:
+        for _role, p in u["files"] + u["keeper_files"]:
+            entries.append((p, plan["manifest"].get(p, {}).get("sha256")))
+    return confirmation_token("exact-delete", entries)
 
 
 def is_under(path, folder):
@@ -945,6 +1149,10 @@ def main(argv=None):
     ap.add_argument("--journal")
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--exact-action", choices=("delete", "quarantine", "skip"), default=None,
+                    help="what to do with exact-tier copies: the question defaults to delete; "
+                         "without an explicit answer (flag omitted) exact copies are quarantined; "
+                         "delete is permanent and needs the token from the --apply dry run")
     ap.add_argument("--merge-metadata", action="store_true",
                     help="also copy a capture date/GPS the keeper lacks from a quarantined "
                          "loser into <keeper>.xmp (created/extended via exiftool, journaled, "
@@ -992,12 +1200,75 @@ def main(argv=None):
         ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")
     moved = {r["src"]: r["dst"] for r in live.values()}
     merged_keepers = set(merged_live(read_journal(journal)))
+    exact_action = a.exact_action or "quarantine"
+
+    # ---- exact-tier permanent delete (owner decision: delete by default answer;
+    # quarantine when the agent has no explicit user answer, skip leaves exact alone).
+    delete_units, delete_fallback, delete_problems = [], [], []
+    delete_groups = set()
+    if exact_action == "delete":
+        delete_units, delete_fallback, delete_problems = exact_delete_units(plan, refs)
+        for u in delete_units:
+            for gi, g in enumerate(plan["groups"]):
+                if g is u["group"]:
+                    delete_groups.add(gi)
+                    break
+    delete_token = None
+    do_delete = False
+    if exact_action == "delete" and delete_units:
+        problems = list(delete_problems) + preflight_exact_deletes(delete_units, plan, refs)
+        if problems:
+            print("REFUSED - nothing was deleted:")
+            for p in problems[:40]:
+                print("  " + p)
+            return 3
+        delete_token = delete_token_for_units(delete_units, plan)
+        total_del = sum(plan["manifest"].get(u["loser"]["path"], {}).get("size") or 0
+                        for u in delete_units)
+        print("exact copies to delete permanently: %d file(s), %.1f MiB"
+              % (len(delete_units), total_del / float(1 << 20)))
+        by_loc = {}
+        for u in delete_units:
+            by_loc.setdefault(u["keeper_location"], []).append(u)
+        for loc in sorted(by_loc):
+            print("keeper location: %s" % loc)
+            for u in by_loc[loc]:
+                lsize = plan["manifest"].get(u["loser"]["path"], {}).get("size") or 0
+                print("  [delete] %s (%.1f MiB)  keeper: %s"
+                      % (u["loser"]["path"], lsize / float(1 << 20), u["keeper_path"]))
+                for role, p in u["files"]:
+                    if role != "media":
+                        print("    + %s %s" % (role, p))
+        for _gi, why in delete_fallback:
+            print("  [quarantine instead] %s" % why)
+        print("PERMANENT DELETION - exact copies deleted at the user's request cannot be undone.")
+        print("Confirmation token: %s" % delete_token)
+        if not a.apply or not a.confirm:
+            print("Not deleted. To delete, re-run with --apply --confirm %s" % delete_token)
+            return 2
+        if a.confirm != delete_token:
+            print("REFUSED: missing or wrong confirmation token. Nothing was deleted.")
+            return 1
+        do_delete = True
+    elif exact_action == "delete" and delete_problems:
+        print("REFUSED - nothing was deleted:")
+        for p in delete_problems[:40]:
+            print("  " + p)
+        return 3
+    elif exact_action == "delete" and delete_fallback and not a.apply:
+        for _gi, why in delete_fallback:
+            print("[dry-run] quarantine instead: %s" % why)
 
     todo, refused, claimed = [], [], {}
     merge_only = []  # (gi, g): everything moved already, but the merge is missing
     for gi, g in enumerate(plan["groups"]):
         if g["tier"] not in ("exact", "same"):
             continue
+        if g["tier"] == "exact":
+            if exact_action == "skip":
+                continue
+            if exact_action == "delete" and gi in delete_groups:
+                continue
         already_moved = {}
         jobs, problems = analyse_group(gi, g, plan, refs, qdir, live, already_moved)
         moved.update(already_moved)
@@ -1020,6 +1291,9 @@ def main(argv=None):
                 merge_only.append((gi, g))
 
     n_groups = n_files = 0
+    n_deleted = 0
+    n_deleted_bytes = 0
+    n_q_same = 0
     n_merged, n_conflicts = 0, 0
     # Cross-volume quarantine only: check that the destination volume can hold
     # every byte that must be copied there. Same-volume quarantine is a rename
@@ -1045,6 +1319,36 @@ def main(argv=None):
                 return 1
     jf = open(journal, "a", encoding="utf-8") if a.apply else None
     try:
+        if do_delete and jf is not None:
+            manifest = plan["manifest"]
+            for u in delete_units:
+                # verify again right before this deletion (changed file refuses it)
+                why = preflight_exact_deletes([u], plan, refs)
+                if why:
+                    refused.append((u["keeper_path"], ["deleted batch refused before %s: %s"
+                                                       % (u["loser"]["path"], why[0])]))
+                    break
+                loser = u["loser"]["path"]
+                keeper = u["keeper_path"]
+                lsha = manifest.get(loser, {}).get("sha256")
+                lsize = manifest.get(loser, {}).get("size") or 0
+                sides = [{"path": p, "role": role, "size": manifest.get(p, {}).get("size"),
+                          "sha256": manifest.get(p, {}).get("sha256")}
+                         for role, p in u["files"] if role != "media"]
+                base = {"action": "delete", "unit": "exact:" + loser, "role": "exact-copy",
+                        "tier": "exact", "src": loser, "path": loser, "sha256": lsha,
+                        "size": lsize, "keeper": keeper, "keeper_sha256": u["keeper_sha"],
+                        "sidecars": sides, "time": now()}
+                _journal_write(jf, dict(base, status="deleting"))
+                for role, p in u["files"]:
+                    if role != "media" and os.path.lexists(p):
+                        os.unlink(p)
+                os.unlink(loser)
+                _journal_write(jf, dict(base, status="deleted", time=now()))
+                prune_empty(os.path.dirname(loser), u["root"])
+                n_deleted += 1
+                n_deleted_bytes += lsize
+                print("deleted %s (keeper %s)" % (loser, keeper))
         for gi, g, jobs in todo + [(gi, g, []) for gi, g in merge_only]:
             merge_ops, merge_notes, donor_meta = {}, [], {}
             if a.merge_metadata:
@@ -1123,6 +1427,8 @@ def main(argv=None):
             jf.flush()
             n_groups += 1
             n_files += len(done)
+            if g.get("tier") == "same":
+                n_q_same += len(done)
             if merged:
                 merged_keepers.add(g["keeper"])
                 n_merged += 1
@@ -1140,6 +1446,10 @@ def main(argv=None):
         write_mapping(journal)
     print("%s: %d group(s), %d file(s) to quarantine" % (
         "applied" if a.apply else "would apply (dry run; add --apply)", n_groups, n_files))
+    if a.apply and exact_action == "delete":
+        print("%d exact copies deleted (%.1f MiB), %d quarantined (same), %d related listed"
+              % (n_deleted, n_deleted_bytes / float(1 << 20), n_q_same,
+                 len(plan.get("related") or [])))
     if a.merge_metadata:
         print("metadata merge: %d group(s) merged into <keeper>.xmp, %d conflict(s) reported (never merged)" % (
             n_merged, n_conflicts))

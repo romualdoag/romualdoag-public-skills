@@ -83,6 +83,12 @@ def main(argv=None):
             if r.get("status") == "released" or (
                     r.get("status") == "releasing" and not os.path.lexists(r["dst"])):
                 released[r["dst"]] = r
+    deleted = {}
+    for r in recs:
+        if r.get("action") == "delete" and r.get("src"):
+            if r.get("status") == "deleted" or (
+                    r.get("status") == "deleting" and not os.path.lexists(r["src"])):
+                deleted[r["src"]] = r
     units = {}
     for r in ap.live_records(recs).values():
         if r["dst"] in released:
@@ -171,6 +177,10 @@ def main(argv=None):
         print("cannot be restored (permanently released by --release-quarantine): %d file(s)"
               % len(released))
         for p in sorted(released):
+            print("  " + p)
+    if deleted:
+        print("deleted at the user's request, cannot be restored: %d file(s)" % len(deleted))
+        for p in sorted(deleted):
             print("  " + p)
     return 1 if bad else 0
 
