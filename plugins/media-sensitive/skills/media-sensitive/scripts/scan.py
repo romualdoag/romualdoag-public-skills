@@ -418,6 +418,7 @@ def stem_groups(files):
     groups = []
     for d, items in sorted(by_dir.items()):
         names = [os.path.basename(p) for _, p in items]
+        pre = ml.takeout_precompute(names)
         side = {os.path.basename(p): p for _, p in items if ext_of(p) in ml.SIDECAR_EXT}
         used = set()
         stems = defaultdict(list)
@@ -435,7 +436,7 @@ def stem_groups(files):
                     if cand in side and cand not in used:
                         g["sidecars"].append(side[cand])
                         used.add(cand)
-                tj = ml.takeout_json_for(p, names)
+                tj = ml.takeout_json_for_precomputed(p, pre)
                 if tj and tj not in used and tj in side:
                     g["sidecars"].append(side[tj])
                     used.add(tj)
@@ -443,9 +444,12 @@ def stem_groups(files):
     return groups
 
 
-def find_excluded(files, prog=None, cache=None, min_age_s=0):
+def find_excluded(files, prog=None, cache=None, min_age_s=0, groups=None):
     """Return ([{path, rel, reason, detail}], unreadable paths). Reads metadata/headers only,
     through the shared content cache (S-RESUME2 #202) like the grouping phase.
+
+    `groups` is a precomputed stem_groups(files): main reuses the same grouping for
+    its skip expansion instead of rebuilding the Takeout index twice (#509).
 
     P4-CORRECT (#238): files modified in the last `min_age_s` seconds (fresh,
     still syncing/extracting) and cloud placeholders are NEVER read - not even
@@ -488,7 +492,9 @@ def find_excluded(files, prog=None, cache=None, min_age_s=0):
     # metadata that could not be verified) holds back the whole unit: a reused
     # camera counter (IMG_1234.jpg settled + IMG_1234.MOV fresh, years apart)
     # must not let the settled file through while its stem pair is still syncing.
-    for g in stem_groups(files):
+    if groups is None:
+        groups = stem_groups(files)
+    for g in groups:
         hit = [m for m in g["members"] if m in why]
         if not hit:
             if any(m in unreadable for m in g["members"]):
@@ -1469,7 +1475,9 @@ def main(argv=None):
     # User rule: Live Photo units and HEIC/HEIF files are excluded BEFORE any decode, frame, thumbnail
     # or model call (only metadata/headers are read).
     try:
-        excluded, unreadable = find_excluded(files, prog, cache, a.min_age * 60)
+        stem_groups_all = stem_groups(files)
+        excluded, unreadable = find_excluded(files, prog, cache, a.min_age * 60,
+                                             groups=stem_groups_all)
     except RuntimeError as exc:
         sys.stderr.write("Cannot scan: %s\nWithout exiftool the Live Photo/HEIC exclusion cannot be "
                          "verified, so nothing was scanned.\n" % exc)
@@ -1481,7 +1489,7 @@ def main(argv=None):
     # a settled same-stem file waits with its fresh pair (reused camera
     # counter), and vice versa - neither reason invents a verdict.
     stem_of = {}
-    for g in stem_groups(files):
+    for g in stem_groups_all:
         for m in g["members"]:
             stem_of[m] = g["members"]
     for p in sorted(unreadable):

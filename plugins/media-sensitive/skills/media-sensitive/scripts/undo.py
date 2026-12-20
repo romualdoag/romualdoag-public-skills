@@ -18,6 +18,7 @@ journal is byte-identical for any --jobs N.
 """
 import json
 import os
+import stat
 import sys
 from concurrent.futures import ThreadPoolExecutor
 
@@ -79,8 +80,26 @@ def _pending_state(r):
     if dst_ok and src_ok:
         return "remove-dst", ""
     if not exists_dst and src_ok:
-        if os.path.lexists(r["dst"] + ".media-sensitive-tmp"):
+        if "tmp" in r:
+            # #493: only the tokenized temp recorded by apply is ours to
+            # remove; symlinks/non-regular/wrong-dir paths are kept (never followed).
+            tmp = r.get("tmp")
+            if not isinstance(tmp, str) or not ap.is_own_tmp_path(r["dst"], tmp):
+                return "impossible", "unrecognized temporary path kept: %s" % (tmp,)
+            if not os.path.lexists(tmp):
+                return "noop", ""
+            try:
+                st = os.lstat(tmp)
+            except OSError:
+                return "impossible", "cannot verify temporary file kept: %s" % tmp
+            if not stat.S_ISREG(st.st_mode):
+                return "impossible", "temporary path is not a regular file, kept: %s" % tmp
             return "clean-tmp", ""
+        # Legacy pending (no recorded temp): never derive the old fixed
+        # `<dst>.media-sensitive-tmp` suffix; an unknown file there is kept.
+        legacy = r["dst"] + ".media-sensitive-tmp"
+        if os.path.lexists(legacy):
+            return "impossible", "unknown temporary file kept: %s" % legacy
         return "noop", ""
     if exists_dst and exists_src:
         return "impossible", "target is not our file, kept: %s" % r["dst"]
@@ -105,12 +124,13 @@ def _restore_pending_file(r, op, dry):
         pass
     else:  # pragma: no cover - defensive: unknown kinds never queue
         raise ValueError("unknown pending op: %s" % op)
-    for tmp in (r["dst"] + ".media-sensitive-tmp",):
-        if os.path.lexists(tmp) and os.path.exists(r["src"]):
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+    tmp = r.get("tmp")
+    if isinstance(tmp, str) and ap.is_own_tmp_path(r["dst"], tmp) and os.path.lexists(tmp):
+        try:
+            if stat.S_ISREG(os.lstat(tmp).st_mode):  # our own regular temp only, never a symlink
+                os.unlink(tmp)
+        except OSError:
+            pass
     return True, ""
 
 
