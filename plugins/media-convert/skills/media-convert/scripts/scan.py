@@ -641,17 +641,18 @@ def video_summary(probe, hdr):
     return out
 
 
-def sidecar_moves(abs_src, abs_target, settings):
+def sidecar_moves(abs_src, abs_target, settings, names=None):
     """`<full name>.<ext>` sidecars follow a renamed file in replace mode (listing only)."""
     if settings["output"] != "replace" or abs_src == abs_target:
         return []
     d, name = os.path.split(abs_src)
     new = os.path.basename(abs_target)
     out = []
-    try:
-        names = sorted(os.listdir(d), key=nfc)
-    except OSError:
-        return []
+    if names is None:
+        try:
+            names = sorted(os.listdir(d), key=nfc)
+        except OSError:
+            return []
     for n in names:
         if n != name and n.startswith(name + ".") and not os.path.isdir(os.path.join(d, n)):
             out.append([n, new + n[len(name):]])
@@ -670,18 +671,40 @@ def still_key(name):
     return (m.group(1), copies, m.group(2)) if m else (stem, copies, "")
 
 
-def same_stem_stills(p):
+def same_stem_stills(p, index=None):
     d, name = os.path.split(p)
+    if index is None:
+        index = build_dir_index(d)
+    return list(index["stills_by_key"].get(still_key(name), [])), index["names"]
+
+
+def build_dir_index(d):
+    """One directory listing + sibling lookup tables per folder (#508).
+
+    `names` is the nfc-sorted os.listdir (same order as before), `stills_by_key`
+    groups still paths by still_key, `stills_by_stem` by casefolded stem and
+    `takeout` is the D14 precomputed sidecar index. Scans reuse this instead of
+    listing/sorting the folder for every video (old O(N^2 log N)).
+    """
     try:
-        siblings = sorted(os.listdir(d), key=nfc)
+        names = sorted(os.listdir(d), key=nfc)
     except OSError:
-        return [], []
-    key = still_key(name)
-    return [os.path.join(d, n) for n in siblings if ext_of(n) in STILL_EXT and still_key(n) == key], siblings
+        names = []
+    stills = []
+    by_key, by_stem = {}, {}
+    for n in names:
+        if ext_of(n) in STILL_EXT:
+            full = os.path.join(d, n)
+            stills.append(full)
+            by_key.setdefault(still_key(n), []).append(full)
+            by_stem.setdefault(os.path.splitext(n)[0].casefold(), []).append(full)
+    return {"names": names, "names_set": set(names), "stills": stills,
+            "stills_by_key": by_key, "stills_by_stem": by_stem,
+            "takeout": ml.takeout_precompute(names)}
 
 
-def motion_still_exists(p):
-    return bool(same_stem_stills(p)[0])
+def motion_still_exists(p, index=None):
+    return bool(same_stem_stills(p, index)[0])
 
 
 def still_is_local(s):
@@ -696,8 +719,15 @@ def still_is_local(s):
         return False
 
 
-def json_marks_motion(path, siblings):
-    j = ml.takeout_json_for(path, siblings)
+def json_marks_motion(path, siblings=None, takeout_pre=None):
+    if takeout_pre is None:
+        if siblings is None:
+            try:
+                siblings = sorted(os.listdir(os.path.dirname(path)), key=nfc)
+            except OSError:
+                siblings = []
+        takeout_pre = ml.takeout_precompute(siblings)
+    j = ml.takeout_json_for_precomputed(path, takeout_pre)
     if not j:
         return False
     jp = os.path.join(os.path.dirname(path), j)
@@ -731,23 +761,21 @@ def motion_marker_for(p):
             return False
     except OSError:
         return False
-    try:
-        siblings = sorted(os.listdir(os.path.dirname(p)), key=nfc)
-    except OSError:
-        siblings = []
+    index = build_dir_index(os.path.dirname(p))
+    siblings = index["names"]
     got = ml.exiftool_json_cached(None, [p], extra=["-a"], min_age_s=0)
     if cl_marks_motion(got.get(os.path.abspath(p), {})):
         return True
-    if json_marks_motion(p, siblings):
+    if json_marks_motion(p, siblings, index["takeout"]):
         return True
-    stills, _sibs = same_stem_stills(p)
+    stills, _sibs = same_stem_stills(p, index)
     stills = [s for s in stills if still_is_local(s)]
     if stills:
         got = ml.exiftool_json_cached(None, stills, extra=["-a"], min_age_s=0)
         for s in stills:
             if cl_marks_motion(got.get(os.path.abspath(s), {})):
                 return True
-            if json_marks_motion(s, siblings):
+            if json_marks_motion(s, siblings, index["takeout"]):
                 return True
     return False
 
@@ -787,6 +815,23 @@ def scan(a):
         if not os.path.isdir(r):
             sys.exit("not a directory: %s" % r)
     prog = getattr(a, "progress", "on") == "on"
+    # #508: one listing/sort + sibling index per directory, reused by every
+    # video (same_stem_stills/unit_members/xmp_unit_members/has_still_pair/
+    # motion_marker/takeout precompute). Built serially before the probe pool;
+    # the lock keeps lazy lookup safe for in-process/parallel callers.
+    dir_index_cache = {}
+    dir_index_lock = threading.Lock()
+
+    def index_of(p):
+        d = os.path.dirname(p)
+        idx = dir_index_cache.get(d)
+        if idx is None:
+            with dir_index_lock:
+                idx = dir_index_cache.get(d)
+                if idx is None:
+                    idx = build_dir_index(d)
+                    dir_index_cache[d] = idx
+        return idx
 
     with _phase(prog, "scan 1/4 walk"):
         entries = sorted(walk(roots, st["backup_dir"], st["include_excluded"]),
@@ -806,11 +851,14 @@ def scan(a):
     # video entry (the walk "sees" the sibling stills it consults for N4b,
     # not just the video files it plans - so a listed still still counts
     # as matched); the unlisted video itself is held out (no plan item).
-    seen = [p for _, _, k, p in entries if k == "file"]
-    for p in list(seen):
-        seen += same_stem_stills(p)[0]
-    st["exclude_list_unmatched"] = len(ml.find_unmatched_excludes(st["exclude_list"], seen)) \
-        if st["exclude_list"] else 0
+    st["exclude_list_unmatched"] = 0
+    if st["exclude_list"]:
+        seen = [p for _, _, k, p in entries if k == "file"]
+        for p in list(seen):
+            # fill the per-directory index once, then reuse it for every video
+            seen += same_stem_stills(p, index_of(p))[0]
+        st["exclude_list_unmatched"] = len(
+            ml.find_unmatched_excludes(st["exclude_list"], seen))
     # target-collision pre-pass: two sources -> same target name, or target already on disk
     counts = {}
     for _i, _r, kind, p in entries:
@@ -845,18 +893,8 @@ def scan(a):
     # X03 whole-unit gate: a capture unit (the video with its same-stem stills and
     # Takeout json) waits together when any member is young or a cloud placeholder,
     # so runs never plan half a capture. Units blocked here skip the metadata read.
-    sib_cache = {}
 
-    def siblings(p):
-        d = os.path.dirname(p)
-        if d not in sib_cache:
-            try:
-                sib_cache[d] = sorted(os.listdir(d), key=nfc)
-            except OSError:
-                sib_cache[d] = []
-        return sib_cache[d]
-
-    def unit_members(p):
+    def unit_members(p, index):
         # Same-stem stills of one walk entry. Here (the N0 expansion) the
         # walk entry p is always a video (walk yields VIDEO_EXT only), so
         # this is {video, its same-stem stills}. Sidecar types (.xmp/.aae/
@@ -866,29 +904,30 @@ def scan(a):
         # them). The still that would otherwise vanish becomes an N0 item.
         key = still_key(os.path.basename(p))
         members = [p]
-        for n in siblings(p):
-            full = os.path.join(os.path.dirname(p), n)
-            if full != p and ext_of(n) in STILL_EXT and still_key(n) == key:
+        for full in index["stills_by_key"].get(key, []):
+            if full != p:
                 members.append(full)
         return members
 
-    def xmp_unit_members(p):
+    def xmp_unit_members(p, index):
         # Superset used ONLY for the X03 whole-unit gate below (unchanged):
         # stills plus .xmp/.aae/Takeout-json sidecars.
-        members = unit_members(p)
-        for n in (os.path.basename(p) + ext for ext in (".xmp", ".aae")):
-            if n in siblings(p):
-                members.append(os.path.join(os.path.dirname(p), n))
-        tj = ml.takeout_json_for(p, siblings(p))
+        members = unit_members(p, index)
+        d = os.path.dirname(p)
+        base = os.path.basename(p)
+        for n in (base + ".xmp", base + ".aae"):
+            if n in index["names_set"]:
+                members.append(os.path.join(d, n))
+        tj = ml.takeout_json_for_precomputed(p, index["takeout"])
         if tj:
-            members.append(os.path.join(os.path.dirname(p), tj))
+            members.append(os.path.join(d, tj))
         return members
 
     unit_wait = {}
     for i, root, kind, p in entries:
         if kind != "file":
             continue
-        r = ml.unit_skip_reason(xmp_unit_members(p), now, st["min_age_s"])
+        r = ml.unit_skip_reason(xmp_unit_members(p, index_of(p)), now, st["min_age_s"])
         if r is not None:
             unit_wait[p] = r
     need_meta = [p for p in need_meta if p not in unit_wait]
@@ -918,14 +957,10 @@ def scan(a):
 
     def has_still_pair(p, meta):
         d, name = os.path.split(p)
+        index = index_of(p)
         stem = os.path.splitext(name)[0].casefold()
-        try:
-            siblings = sorted(os.listdir(d), key=nfc)
-        except OSError:
-            return False
-        stills = [os.path.join(d, n) for n in siblings if ext_of(n) in STILL_EXT]
-        if any(os.path.splitext(os.path.basename(s))[0].casefold() == stem
-               for s in stills if still_is_local(s)):
+        stills = index["stills"]
+        if any(still_is_local(s) for s in index["stills_by_stem"].get(stem, [])):
             return True
         cid = ml.tag(meta, "ContentIdentifier", "MediaGroupUUID")
         if not cid:
@@ -945,14 +980,16 @@ def scan(a):
     motion_cache = {}
 
     def motion_still_pair(p):
-        return motion_still_exists(p)
+        return motion_still_exists(p, index_of(p))
 
     def motion_marker(p, meta):
         if cl_marks_motion(meta):
             return True
-        stills, siblings = same_stem_stills(p)
+        index = index_of(p)
+        siblings = index["names"]
+        stills, _sibs = same_stem_stills(p, index)
         stills = [s for s in stills if still_is_local(s)]
-        if json_marks_motion(p, siblings):
+        if json_marks_motion(p, siblings, index["takeout"]):
             return True
         with cache_lock:
             todo = [s for s in stills if s not in motion_cache]
@@ -962,7 +999,7 @@ def scan(a):
             with cache_lock:
                 for s in todo:
                     if s not in motion_cache:
-                        motion_cache[s] = cl_marks_motion(got.get(os.path.abspath(s), {})) or json_marks_motion(s, siblings)
+                        motion_cache[s] = cl_marks_motion(got.get(os.path.abspath(s), {})) or json_marks_motion(s, siblings, index["takeout"])
         with cache_lock:
             return any(motion_cache.get(s) for s in stills)
 
@@ -981,7 +1018,9 @@ def scan(a):
                          "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
                          "pts_count": None, "sidecars_renamed": []})
             return _finish(item, d)
-        if ml.is_excluded(p, exclude_set) or any(ml.is_excluded(m, exclude_set) for m in unit_members(p) if m != p):
+        if exclude_set and (ml.is_excluded(p, exclude_set)
+                            or any(ml.is_excluded(m, exclude_set)
+                                   for m in unit_members(p, index_of(p)) if m != p)):
             # G5 + P2: N0 holds the whole relevant capture unit - every
             # listed video (walk() yields VIDEO_EXT only) plus every listed
             # same-stem still, which would otherwise vanish (stills are
@@ -993,7 +1032,7 @@ def scan(a):
             # listed still, out of the plan - never probed, decoded or
             # converted; a later scan without the list re-pairs it into
             # N4b `never` by siblings on disk).
-            held = sorted([p] + [m for m in unit_members(p)
+            held = sorted([p] + [m for m in unit_members(p, index_of(p))
                                  if m != p and ml.is_excluded(m, exclude_set)])
             if not ml.is_excluded(p, exclude_set):
                 # Bare listed still: only the still itself is N0. The
@@ -1052,7 +1091,8 @@ def scan(a):
             item["target"] = os.path.relpath(abs_t, root)
             if subs_out:
                 item["subtitle_sidecars"] = subs_out
-            item["sidecars_renamed"] = sidecar_moves(p, abs_t, st)
+            item["sidecars_renamed"] = sidecar_moves(
+                p, abs_t, st, index_of(p)["names"] if st["output"] == "replace" else None)
             item["sha256"] = ml.sha256_cached(cache, p, min_age_s=st["min_age_s"])
             item["video"] = video_summary(probe, hdr)
             pa = cl.pts_analysis(packet_pts(ffprobe, p))

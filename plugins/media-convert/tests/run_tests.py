@@ -5180,6 +5180,10 @@ if __name__ == "__main__":
                               capture_output=True, text=True)
         print(incr.stdout, end="")
         check(incr.returncode == 0, "incremental scan (test_incremental.py)")
+        sib = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_scan_siblings.py")],
+                             capture_output=True, text=True)
+        print(sib.stdout, end="")
+        check(sib.returncode == 0, "scan sibling index (test_scan_siblings.py)")
     finally:
         shutil.rmtree(os.environ["XDG_CACHE_HOME"], ignore_errors=True)
     print("%d checks, %d failed" % (CHECKS, len(FAILS)))
