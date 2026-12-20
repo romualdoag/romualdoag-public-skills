@@ -73,7 +73,9 @@ not its own skill or stage (no plan-dir renumbering; sibling quarantine/undo
 machinery is reused as-is). Position: inside dedup, before organize (stamped
 re-downloads leave before organize names anything). `scan dedup` also runs
 `social_scan.py` (sibling skill media-dedup) into `plans/02-dedup/social/` (same roots/refs/min-age, plus
-`--exclude-list`/`--no-pixel`/`--ocr` passthrough); `dry-run` appends the
+`--exclude-list`/`--no-pixel`/`--ocr`/`--jobs`/`--cache` passthrough; `--jobs` and `--cache` also reach the dedup
+scan, so the social sub-step has identical output for any N and reuses the shared metadata/probe cache; its own
+stderr progress and elapsed seconds are shown/recorded); `dry-run` appends the
 social dry-run (confirmed tiers only) to `dryrun.txt` AND prints its list on
 stdout, so the same confirm token binds both plans and the agent can show the
 user which files would move before asking for the explicit yes (a blind yes is

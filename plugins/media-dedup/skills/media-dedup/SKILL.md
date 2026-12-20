@@ -113,21 +113,25 @@ root is refused. Nothing moves in this step: review first, `apply.py` later.
 Takeout/import folders are full of re-downloads from TikTok, Kwai, Reels and the like (logo + `@user` burned in).
 They are low-value recompressed copies, but only the user decides they go - the skill only proves *provenance*
 (rule 4: never invent). Detection is layered and lives in [references/social_stamps.json](references/social_stamps.json)
-(textual and geometric stamp descriptions only, never logo images):
+(text/geometric descriptions plus small wordmark PGM templates rendered from open-source bold fonts, never logo images; TikTok Liberation Sans Bold 28-86 px wide, Kwai Noto Sans Bold 32-88 px, searched as min(R,G,B) so white on yellow stays visible):
 ```bash
 python3 -I scripts/social_scan.py ROOT [ROOT ...] --out SOCIAL_PLAN [--min-age N] \
-    [--quarantine DIR] [--reference DIR ...] [--no-pixel] [--ocr auto|on|off]
+    [--quarantine DIR] [--reference DIR ...] [--no-pixel] [--ocr auto|on|off] \
+    [--jobs N] [--cache FILE]
 ```
 The scan is read-only and writes `social_plan.json` (per-file and per-sidecar size/mtime/SHA-256 manifest, so apply
 refuses stale plans), `social_review.csv` (`path,label,group,tier,action,reason,evidence` - the media-dedup review_ui
-profile reads it directly) and `summary.txt` (counts only, no file names).
-Tiers: `confirmed` (pixel evidence plus an audited catalog platform: a stamp persisting across frames, a stamp that
-moves corners, or a platform outro card with a named *verified* platform) goes to quarantine; `likely` (downloader
-filename/metadata only, a mark of unknown origin - editor watermarks look the same - an `unverified` catalog entry, or
-a moving stamp with no verified platform) only ever lists for review.
-`--no-pixel` disables the frame analysis (then nothing can be `confirmed`); `--ocr` uses tesseract when installed to
-read the burned handle (recommended, never required - the doctor reports it). Videos with a same-stem still image
-(possible Live partner) are left alone, whole.
+profile reads it directly) and `summary.txt` (counts only, no file names: per-network tally, supported/experimental/
+name-only lists, and how many no-camera-tags-only rows were left out).
+Wordmark pixels are searched with ffmpeg `find_rect` at 360 px width over 5 frames, only in catalog corners: `confirmed` needs the wordmark at/below the network's measured cut in at least 2 frames on a `supported` network (TikTok, Kwai);
+`likely` is one frame, the uncertain band, an `experimental` network (none today), or a filename/metadata-only signal; Likee is `name-only` until measured.
+Instagram/Reels/Shorts and the others are `name-only` (never confirmed from pixels); editor marks (CapCut, KineMaster,
+PowerDirector) and screen recordings are a separate label (`editor-mark`, `screen-recording`), never confirmed.
+A second signal (wordmark changes corner, downloader file name, OCR) is shown as corroboration. `--no-pixel` disables
+frame analysis (nothing `confirmed`); `--ocr` adds optional tesseract corroboration (never required); `--jobs N` gives identical output for any N; `--cache FILE` reuses the shared dedup metadata/probe cache; `no-camera-tags` alone never
+lists a video (another independent signal is required). The doctor checks `ffmpeg-find_rect`; without `find_rect`
+(GPL builds have it) the summary says so clearly and the scan falls back to the legacy shape/contrast check, which
+never confirms (`likely` at most). Videos with a same-stem still image (possible Live partner) are left alone, whole.
 Review with the user (`python3 -I scripts/review_ui.py SOCIAL_PLAN/social_review.csv
 --out labels.csv` (on native Windows: `py -I scripts\\review_ui.py ...`): approve/reject, same shared labels.csv protocol), then:
 ```bash

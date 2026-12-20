@@ -1,6 +1,7 @@
 {
   "version": 1,
-  "note": "Textual/geometric descriptions of social-network burned-in stamps, for the SOCIAL-STAMP detector (issue #263). No logo images are stored here, ever. Every entry marked unverified must be confirmed against real samples (read-only audit) before it can confirm a quarantine on its own.",
+  "template_dir": "stamp_templates",
+  "note": "Textual/geometric descriptions of social-network burned-in stamps plus small wordmark templates rendered from open-source bold fonts (PGM, no logo image is stored anywhere): TikTok Liberation Sans Bold, Kwai Noto Sans Bold. status per network: supported = measured cut, may confirm; experimental = listed as likely only, never confirmed; name-only = never confirmed from the pixels. Editor watermarks and screen recordings are a separate label and never confirm (see class). Do not announce a network that was not measured.",
   "stamps": [
     {
       "platform": "tiktok",
@@ -13,7 +14,12 @@
       "size_hint": "~15-25% of width, ~4-7% of height",
       "end_card": {"seconds": 2.5, "texts": ["TikTok", "@<user>"], "layout": "black background, animated centered logo + @ below"},
       "aspect": "9:16",
-      "status": "verified-by-multiple-sources"
+      "status": "supported",
+      "template_font": "Liberation Sans Bold",
+      "cut": 0.46,
+      "likely_cut": 0.50,
+      "templates": ["tiktok_28.pgm", "tiktok_32.pgm", "tiktok_36.pgm", "tiktok_40.pgm", "tiktok_46.pgm", "tiktok_52.pgm", "tiktok_58.pgm", "tiktok_64.pgm", "tiktok_72.pgm", "tiktok_79.pgm", "tiktok_86.pgm"],
+      "cut_note": "owner measurement and revalidation (2026-12-20, two independent draws: 559 videos with 54 TikTok stamps + new 1000-video draw): Liberation Sans Bold templates 28-86 px wide at 360 px, rendered at 150 px + 8 px margin, find_rect 5 frames over min(R,G,B); worst real stamp 0.401, best video without it 0.530; 54/54 confirmed on draw 1 and 45/45 on draw 2, 0 wrong; cut 0.46 / likely_cut 0.50"
     },
     {
       "platform": "douyin",
@@ -24,24 +30,30 @@
       "moves": true,
       "end_card": {"seconds": 2.5, "texts": ["抖音", "抖音号"]},
       "aspect": "9:16",
-      "status": "unverified"
+      "status": "name-only"
     },
     {
       "platform": "kwai",
       "texts": ["Kwai", "@<user>", "Kwai ID"],
       "glyph": "Kwai logo (stylised camera, orange)",
-      "color": "orange/white",
-      "position": ["top-left", "top-right"],
-      "moves": "unknown",
+      "color": "orange/white; white text can sit on yellow",
+      "position": ["top-left", "top-right", "bottom-right"],
+      "moves": true,
+      "move_note": "seen top-left then bottom-right in a real sample (owner validation 2026-12-20)",
       "end_card": "unknown",
       "aspect": "9:16",
-      "status": "unverified"
+      "status": "supported",
+      "template_font": "Noto Sans Bold",
+      "cut": 0.38,
+      "likely_cut": 0.43,
+      "templates": ["kwai_32.pgm", "kwai_39.pgm", "kwai_45.pgm", "kwai_52.pgm", "kwai_58.pgm", "kwai_64.pgm", "kwai_69.pgm", "kwai_74.pgm", "kwai_80.pgm", "kwai_88.pgm"],
+      "cut_note": "owner measurement and revalidation (2026-12-20, same two draws: 559 + 1000 videos): Noto Sans Bold templates 32-88 px wide at 360 px, rendered at 150 px + 8 px margin, bottom-right added, find_rect over min(R,G,B); 8 real Kwai stamps scored 0.21-0.32 vs best video without a stamp 0.37 (draw 1) / 0.41 (draw 2); cut 0.38 / likely_cut 0.43 -> all 8 confirmed and none of the 6 videos without a stamp (8 stamps from one library; owner approved supported for v1.0.0)"
     },
     {
       "platform": "kuaishou",
       "texts": ["快手", "快手号"],
       "note": "Chinese version of Kwai; same signals",
-      "status": "unverified"
+      "status": "name-only"
     },
     {
       "platform": "instagram_reels",
@@ -53,13 +65,15 @@
       "extra": "audio attribution (song name / 'original audio') burned into the video",
       "end_card": "unknown",
       "aspect": "9:16",
-      "status": "verified-official (help.instagram.com)"
+      "status": "name-only",
+      "requested_status": "verified-official (help.instagram.com)",
+      "note": "word alone does not work (matches any horizontal line); no real stamp seen in the checked crops - name-only until measured"
     },
     {
       "platform": "facebook_reels",
       "texts": ["Facebook", "<user name>"],
       "position": ["bottom-left"],
-      "status": "unverified"
+      "status": "name-only"
     },
     {
       "platform": "youtube_shorts",
@@ -67,20 +81,23 @@
       "glyph": "Shorts logo (stylised red S)",
       "position": ["bottom-left", "top-left"],
       "trigger": "download via YouTube Studio",
-      "status": "verified-press (2022)"
+      "status": "name-only",
+      "requested_status": "verified-press (2022)",
+      "note": "word alone does not work; name-only until measured"
     },
     {
       "platform": "snapchat",
       "texts": ["Snapchat", "<user>", "<lens/filter name>"],
       "glyph": "Snapchat ghost (white)",
       "position": ["top-left", "bottom-center"],
-      "status": "unverified (sources disagree)"
+      "status": "name-only"
     },
     {
       "platform": "likee",
       "texts": ["Likee", "ID:<id>"],
       "position": ["top-left", "top-right"],
-      "status": "unverified"
+      "status": "name-only",
+      "note": "no real samples; the 1000-video revalidation draw gave 4 likely rows and none was real -> name-only until there are measured samples; never confirmed or listed from pixels"
     },
     {
       "platform": "capcut",
@@ -89,16 +106,24 @@
       "moves": false,
       "end_card": {"seconds": 2.0, "texts": ["CapCut"], "layout": "template outro, centered logo on black background"},
       "class": "editor_watermark",
-      "note": "editing-app outro/template watermark, NOT a social network: may be the user's own video edited in CapCut. Never 'confirmed' for quarantine; at most 'likely' + warning",
-      "status": "unverified"
+      "status": "name-only",
+      "note": "editing-app outro/template watermark, NOT a social network: may be the user's own video edited in CapCut. Never 'confirmed' for quarantine; separate label, at most 'likely' + warning"
     },
     {
       "platform": "kinemaster|inshot|vn|vivavideo|youcut",
-      "texts": ["KineMaster", "Made with KineMaster", "InShot", "VN", "VivaVideo", "YouCut"],
+      "texts": ["KineMaster", "Made with KineMaster", "InShot", "VN", "VivaVideo", "YouCut", "PowerDirector"],
       "position": ["top-right", "bottom-right"],
       "class": "editor_watermark",
-      "note": "NOT a social network: may be the user's own video edited on the phone. Never 'confirmed' for quarantine; at most 'likely' + warning",
-      "status": "unverified"
+      "status": "name-only",
+      "note": "NOT a social network: may be the user's own video edited on the phone. Separate label, never 'confirmed' for quarantine; at most 'likely' + warning"
+    },
+    {
+      "platform": "screen_recording",
+      "texts": [],
+      "position": ["center"],
+      "class": "screen_recording",
+      "status": "name-only",
+      "note": "screen recording of a story/video (e.g. Screen_Recording, RPReplay_Final): separate label, never 'confirmed' as a network download even if a wordmark is visible"
     }
   ],
   "filename_hints": {
@@ -107,15 +132,18 @@
       "(?i)snaptik", "(?i)ssstik", "(?i)musicaldown", "(?i)tikmate", "(?i)tiktok",
       "(?i)snapinsta", "(?i)igram", "(?i)fastdl", "(?i)instagram", "(?i)reels?",
       "(?i)savefrom", "(?i)y2mate", "(?i)kwai", "(?i)likee", "(?i)capcut",
-      "^\\d{19}\\.mp4$",
-      "^[0-9a-f]{32}\\.mp4$",
-      "^v[0-9]{2}[0-9a-z]{20,}\\.mp4$"
+      "(?i)kinemaster", "(?i)powerdirector", "(?i)inshot", "(?i)vivavideo", "(?i)youcut",
+      "(?i)screen[ _-]?record", "(?i)^rpreplay",
+      "^\\\\d{19}\\\\.mp4$",
+      "^[0-9a-f]{32}\\\\.mp4$",
+      "^v[0-9]{2}[0-9a-z]{20,}\\\\.mp4$"
     ]
   },
-  "metadata_hints": {
-    "note": "hypotheses to calibrate in the audit; no fixed threshold is set here",
+    "metadata_hints": {
+    "note": "hypotheses calibrated in the audit; no_camera_tags alone never lists or makes a candidate (#541); app resolution only counts with another independent signal; generic ffmpeg Encoder Lavf is weak and never counts alone",
     "no_camera_tags": ["Make", "Model", "GPSLatitude", "com.apple.quicktime.make"],
     "app_resolutions": ["540x960", "576x1024", "720x1280", "1080x1920"],
-    "encoder_substrings": ["Lavf", "ByteDance", "TikTok", "vid:", "aigc_info"]
+    "encoder_substrings": ["Lavf", "ByteDance", "TikTok", "vid:", "aigc_info"],
+    "weak_encoder_substrings": ["Lavf"]
   }
 }

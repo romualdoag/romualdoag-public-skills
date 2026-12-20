@@ -138,6 +138,17 @@ probe_ffmpeg_min() {
 }
 export -f probe_ffmpeg_min
 
+# ---- ffmpeg find_rect capability for media-dedup social-stamp wordmark search (GPL builds only) ----
+# Probe the filter, not the version string: git/snapshot builds lack a plain
+# version and non-GPL builds omit find_rect; strip CR from Windows ffmpeg output.
+probe_find_rect() {
+  command -v ffmpeg >/dev/null 2>&1 || return 1
+  ffmpeg -hide_banner -filters 2>/dev/null | tr -d '\r' | \
+    grep -q '[[:space:]]find_rect[[:space:]]' || return 1
+  echo "find_rect filter available"
+}
+export -f probe_find_rect
+
 # ---- onnxruntime / numpy for media-sensitive (a pip package: must live in the skill's own venv) ----
 # Wheel range of onnxruntime, hardcoded so the doctor needs no network. Checked 2026-12-09 against
 # https://pypi.org/pypi/onnxruntime/json : release 1.32.0 declares Python 3.11-3.14 (requires_python >=3.11);

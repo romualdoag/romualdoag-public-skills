@@ -51,7 +51,9 @@ Ordem recomendada do pipeline: **dedup -> organize** (depois sensitive/convert).
 ## Pré-requisitos
 
 `bash skills/media-dedup/scripts/check_prereqs.sh` - python3 3.9+, ffmpeg/ffprobe e exiftool
-(obrigatórios); ffmpeg lendo HEIC (recomendado, fotos de iPhone). Nunca instala nada sozinho.
+(obrigatórios); ffmpeg lendo HEIC e o filtro `find_rect` do ffmpeg (build GPL; recomendado -
+o doctor reporta `ffmpeg-find_rect`; sem ele o selo de rede cai para `likely` no máximo e o
+resumo avisa). Nunca instala nada sozinho.
 
 ## Instalação
 
@@ -68,8 +70,19 @@ python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/F
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --apply
 python3 -I skills/media-dedup/scripts/apply.py ~/plano/plan.json --reference ~/Fotos --apply --merge-metadata
 python3 -I skills/media-dedup/scripts/undo.py  ~/plano/journal.jsonl
-# Re-downloads com selo de rede social (TikTok/Kwai/Reels): detecta, classifica e quarentena
-python3 -I skills/media-dedup/scripts/social_scan.py ~/Importadas --out ~/plano-social
+# Re-downloads com selo de rede social (TikTok/Kwai): detecta, classifica e quarentena
+# modelos PGM de palavra-chave (Liberation Sans Bold p/ TikTok 28-86 px, Noto Sans Bold
+# p/ Kwai 32-88 px; sem imagem de logo; render 150 px + margem 8 px, area-average), busca
+# por ffmpeg find_rect a 360 px em 5 quadros nos cantos do catálogo, convertendo para
+# min(R,G,B) (texto branco aparece em fundo amarelo). TikTok (cut 0.46 / likely 0.50)
+# e Kwai (cut 0.38 / likely 0.43, bottom-right e moves) são "supported" após a
+# revalidação do dono em 559 + 1000 vídeos; Likee ficou "name-only" (4 likely, 0 reais);
+# Instagram/Reels/Shorts e outros são "name-only";
+# marcas de editor (CapCut/KineMaster/PowerDirector) e gravações de tela têm rótulo
+# separado e nunca são confirmed. --jobs N dá saída idêntica; --cache reusa
+# metadados/probe do dedup; no-camera-tags sozinho nunca lista (exige segundo sinal
+# independente) e o resumo mostra quantas linhas ficaram de fora e a contagem por rede.
+python3 -I skills/media-dedup/scripts/social_scan.py ~/Importadas --out ~/plano-social --jobs 4
 python3 -I skills/media-dedup/scripts/review_ui.py ~/plano-social/social_review.csv --out labels.csv  # aprovar/rejeitar
 python3 -I skills/media-dedup/scripts/social_apply.py ~/plano-social/social_plan.json --only labels.csv  # simulação
 python3 -I skills/media-dedup/scripts/social_apply.py ~/plano-social/social_plan.json --only labels.csv --apply
@@ -82,10 +95,13 @@ python3 -I skills/media-dedup/scripts/social_undo.py  ~/plano-social/journal.jso
 python3 -I plugins/media-dedup/tests/run_tests.py
 ```
 Biblioteca sintética (ffmpeg + exiftool) com casos exact/same/related/different, escolha do
-keeper e ciclo apply/undo, mais os fixtures do social-stamp (selo fixo, selo que muda de
-canto, cartão final, vídeo limpo, marca de editor, original de câmera) com ciclo
-scan -> review -> apply -> undo; melhorias registradas em [DEVLOG.md](DEVLOG.md). Nenhuma mídia
-pessoal é usada ou versionada.
+keeper e ciclo apply/undo, mais os fixtures do social-stamp (selos TikTok/Kwai com wordmark
+renderizado nos dois cantos, móvel, em fundo claro/escuro/ocupado, semitransparente, pequeno e
+grande; Kwai branco em amarelo no bottom-right e TikTok pequeno (~32 px a 360) em quadro quase
+quadrado; cartão final, vídeo limpo, marca de editor, gravação de tela, original de câmera e
+negativos: legenda, placa, outra palavra na mesma fonte, só @handle e vídeo sem tags; --jobs 1
+vs 4 byte-idênticos; find_rect ausente e tesseract ausente) com ciclo scan -> review -> apply ->
+undo; melhorias registradas em [DEVLOG.md](DEVLOG.md). Nenhuma mídia pessoal é usada ou versionada.
 
 Duração esperada: a suite completa (`run_tests.py`, end-to-end com biblioteca sintética)
 leva ~20-30 min (447 checks; a última medição do gate R01 foi 443 checks em 1255 s em
