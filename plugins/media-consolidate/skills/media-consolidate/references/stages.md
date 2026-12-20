@@ -7,9 +7,12 @@ where noted.
 ## 0 intake (consolidate itself)
 
 Inputs: folders and/or Takeout `.zip`/`.tgz` parts. Zip/tgz sources require
-`--work-mode copy` (init refuses them in in-place mode). In **copy mode** every
+`--work-mode copy` (init refuses them in move/in-place mode). In **copy mode** every
 Takeout part is extracted into ONE folder `WORK/<label>/` (a photo's `.json`
-is often in another part); folders are copied file by file into a hidden
+is often in another part); archives are extracted **one at a time** (verify
+zip CRC/size + SHA-256, journal, stop and tell the user which archive can be
+deleted; the skill never deletes sources; re-run the same apply/token for the
+next archive; pairing waits until all parts are extracted); folders are copied file by file into a hidden
 unique tokenized temp (`<basename>.consolidate-<token>.part`, created
 `O_CREAT|O_EXCL|O_NOFOLLOW`, 0600, fsync, SHA-256 over the copy + one temp
 verify, atomic rename; returned digest feeds the manifest with no re-hash).
@@ -21,8 +24,10 @@ counted: cloud placeholders, files younger than `--min-age`, anything inside
 are refused. Scan output: `plans/00-intake/plan.json`, `intake.jsonl`
 (progress journal: a re-run after interruption reuses it, section 3.4),
 `summary.txt`; after apply, `manifest.jsonl` (source, work path, size, mtime,
-sha256). Never writes into a source. In **in-place mode** (P-U1 default) intake
-is recorded skipped and the stages work directly on the given folders.
+sha256). Never writes into a source. In **in-place/move mode** (P-U1 default; `--work-mode move` is an alias) intake
+is recorded skipped and the stages work directly on the given folders (the
+given folders are changed); `scan`/`dry-run`/`rescan`/`apply intake` there
+print a notice, exit 0 and keep the stage skipped (#527).
 `scan`/`rescan`/`apply intake` accept `--jobs N` (default 1 = serial): sources
 are listed and files copied on N threads, with the journal/plan/manifest drain
 in config/plan order (byte-identical for any N); a manifest heartbeat re-emits
@@ -89,26 +94,33 @@ copy). Existing `.nsfw` markers are kept (O03); `_sensivel/` in a source is
 skipped unless `--include-sensitive`. Dry-run is the default (G3): the bare
 command only prints, `+ --apply` executes with a token.
 
-## 4 sensitive (P-U3: in the default flow, asks before installs)
+## 4 convert (P-U4: skips `_revisar/` until dates are resolved)
 
-`fetch_models.py` (sibling skill media-sensitive; consent + AGPL disclosure, its own question), then
-`scan.py DEST --out plans/04-sensitive --tz TZ --min-age M` (sibling skill media-sensitive; float minutes).
-Scan skips `_revisar`, `_duplicados`, `_sensivel` and never analyses Live
-Photo units or HEIC/HEIF (S09) - shown as excluded counts, never offered.
-Tests use `--mock` (test-only passthrough, no models). Apply with
-`--disposition rename|move|quarantine --tiers ... --dest DEST [--reference
-...]`; the disposition/tiers are chosen at `dry-run` time and recorded as the
-stage decision. Never `--purge-quarantine` (denylisted).
-
-## 5 convert (P-U4: skips `_revisar/` until dates are resolved)
-
-`scan.py <roots> --out plans/05-convert --min-age 10m [--reference R...]` (sibling skill media-convert)
+`scan.py <roots> --out plans/04-convert --min-age 10m [--reference R...]` (sibling skill media-convert)
 where `<roots>` is the explicit list of `DEST/YYYY/` folders (plus
 `DEST/_revisar/` only with `--include-revisar` at scan time). `_sensivel/`,
 `_duplicados`, `media-convert-backup` are skipped by the sibling itself (G2).
 Apply defaults are the recorded ones (replace, AAC, keep interlace, warn);
 backup goes to `media-convert-backup/` next to `DEST`. Space estimate:
-planned bytes + 2x the largest item + 1 GiB margin.
+planned bytes + 2x the largest item + 1 GiB margin. Explicit budgeted batches:
+`dry-run/apply convert --max-new-bytes SIZE` selects the next subset of items
+(own dry-run/token per batch; never automatic, not in the passthrough
+allowlist). `release --what convert-backup` has its own dry-run/confirm token
+(journaled `done` items, target + backup SHA-256 still matching, warned items
+need `--include-warned`) and runs only after the conversion was accepted.
+
+## 5 sensitive (P-U3: runs last, #519, asks before installs)
+
+`fetch_models.py` (sibling skill media-sensitive; consent + AGPL disclosure, its own question), then
+`scan.py DEST --out plans/05-sensitive --tz TZ --min-age M` (sibling skill media-sensitive; float minutes).
+Scan skips `_revisar`, `_duplicados`, `_sensivel` and never analyses Live
+Photo units or HEIC/HEIF (S09) - shown as excluded counts, never offered.
+Runs last on the converted files; the report/final summary warns (counts only)
+that `media-convert-backup/` may hold unmarked originals of flagged videos.
+Tests use `--mock` (test-only passthrough, no models). Apply with
+`--disposition rename|move|quarantine --tiers ... --dest DEST [--reference
+...]`; the disposition/tiers are chosen at `dry-run` time and recorded as the
+stage decision. Never `--purge-quarantine` (denylisted).
 
 ## Invariants (each one is covered by the plugin test suite, not installed with the skill)
 
@@ -119,6 +131,11 @@ planned bytes + 2x the largest item + 1 GiB margin.
 - I3 nothing under `_duplicados/`, `_social_stamp/`, `_sensivel/`, `_quarentena/`,
   `media-convert-backup/` is scanned by a later stage.
 - I4 a `.nsfw` unit keeps the marker on every member through organize re-runs.
+- I5 state files carry `stage_order: convert-before-sensitive`; older state files
+  (sensitive -> convert) are refused with a clear message, never reordered.
+- Storage move (#525): `--work-mode move` aliases in-place; init and each scan
+  print per-volume free/peak/end forecast; report has `space_used` counts/bytes
+  for `_duplicados/`, convert backup and working area with how to free each.
 
 ## Sibling discovery and versions
 

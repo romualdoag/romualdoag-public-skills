@@ -9,7 +9,7 @@ and Linux with ffmpeg/ffprobe/exiftool only. "Not touching a file" is always a v
 often the best, outcome.
 
 Pipeline position (documented in SKILL.md of C05; canonical order in `plan/DECISIONS.md`):
-`media-repair -> media-dedup -> media-organize -> media-sensitive -> media-convert`.
+`media-repair -> media-dedup -> media-organize -> media-convert -> media-sensitive`.
 Convert runs last, so dedup compares camera originals and organize has already fixed the
 final file names. A changed extension keeps the stem: `2019-05-01_120000.AVI` becomes
 `2019-05-01_120000.mp4`.

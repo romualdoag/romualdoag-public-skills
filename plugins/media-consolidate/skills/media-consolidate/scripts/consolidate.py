@@ -8,7 +8,7 @@ prints. Full checkpoint flow per stage: scan -> dry-run -> apply.
 
 Usage:
   consolidate.py init     --state STATE --source PATH[=LABEL] ... --dest DEST [--tz TZ]
-                          [--work DIR] [--work-mode copy|in-place] [--reference DIR ...]
+                          [--work DIR] [--work-mode copy|in-place|move] [--reference DIR ...]
                           [--min-age MIN] [--skip STAGE ...] [--skills-dir DIR ...]
   consolidate.py doctor   --state STATE [--json] [--install --yes [--all]]
   consolidate.py status   --state STATE [--json] [--shareable]
@@ -20,9 +20,11 @@ Usage:
   consolidate.py skip     --state STATE STAGE --reason TEXT
   consolidate.py rescan   --state STATE STAGE [stage options ...] [--quiet]
   consolidate.py undo     --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
+  consolidate.py release  --state STATE --what convert-backup [--include-warned]
+                          [--dry-run] [--confirm TOKEN] [--quiet]
   consolidate.py report   --state STATE [--shareable]
 
-Stages: intake -> repair -> dedup (+social-stamp sub-step) -> organize -> sensitive -> convert.
+Stages: intake -> repair -> dedup (+social-stamp sub-step) -> organize -> convert -> sensitive.
 The dedup stage also runs media-dedup's social_scan/social_apply (confirmed
 tiers only; `likely` rows are listed for review, never moved) and the global
 undo chains social_undo.py for it (--no-social opts the stage out).
@@ -67,14 +69,18 @@ except ImportError:  # pragma: no cover
 # (the WSL launcher) before PATH, running the sibling doctors under the wrong shell.
 BASH = shutil.which("bash") or "bash"
 
-STAGES = ["intake", "repair", "dedup", "organize", "sensitive", "convert"]
+STAGES = ["intake", "repair", "dedup", "organize", "convert", "sensitive"]
+# #519 (owner decision 2026-12-20): convert runs before sensitive (sensitive is
+# the heaviest stage and runs last). State files carry this marker so a run
+# created with the old order (sensitive -> convert) is refused, never reordered.
+STAGE_ORDER = "convert-before-sensitive"
 PLAN_SUBDIR = {
     "intake": "00-intake",
     "repair": "01-repair",
     "dedup": "02-dedup",
     "organize": "03-organize",
-    "sensitive": "04-sensitive",
-    "convert": "05-convert",
+    "convert": "04-convert",
+    "sensitive": "05-sensitive",
 }
 # Social-stamp (issue #290) runs as a SUB-STEP of the dedup stage, not as its own
 # stage (no renumbering of plans/NN-*, no new STAGES entry): the scripts live
@@ -141,7 +147,7 @@ OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "
                   "--reference", "--min-age", "--tz", "--dest", "--work",
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
                   "--to", "--confirm", "--reason", "--ocr",
-                  "--since", "--state-file", "--exclude-list"}
+                  "--since", "--state-file", "--exclude-list", "--only"}
 
 SKIP_RULES = {
     "intake": "only with --work-mode in-place",
@@ -210,13 +216,50 @@ def atomic_write_json(path, obj):
     os.replace(tmp, path)
 
 
+def _normalize_intake_inplace(state):
+    """#527 item 2: a bad in-place intake record goes back to skipped.
+
+    Before the fix, `scan/dry-run intake` in the default in-place mode was
+    accepted (work is None), leaving status scanned/dry-run/failed and
+    blocking every later stage. Such a state file is normalized on load.
+    Returns True when the state changed.
+    """
+    cfg = state.get("config") or {}
+    if cfg.get("work_mode") == "copy" or cfg.get("work") is not None:
+        return False
+    rec = (state.get("stages") or {}).get("intake")
+    if not isinstance(rec, dict) or rec.get("status") not in ("scanned", "dry-run", "failed"):
+        return False
+    for key in ("dry_run", "dry_run_opts", "apply", "decisions", "undo"):
+        rec.pop(key, None)
+    rec["status"] = "skipped"
+    rec["skip"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                   "reason": "work-mode in-place: sources are already a disposable copy"}
+    return True
+
+
+def _check_state_order(state):
+    """#519 item 5: refuse state files created with the old stage order."""
+    order = state.get("stage_order")
+    if order == STAGE_ORDER:
+        return
+    eprint("this state was created with an older stage order (sensitive before "
+           "convert); finish it with the previous media-consolidate version or "
+           "start a new state - refusing to reorder a run midway (#519)")
+    sys.exit(EXIT_USAGE)
+
+
 def load_state(state_dir):
     path = os.path.join(state_dir, "consolidate.json")
     if not os.path.isfile(path):
         eprint("no state at %s (run init first)" % path)
         sys.exit(EXIT_USAGE)
     with open(path, encoding="utf-8") as fh:
-        return json.load(fh)
+        state = json.load(fh)
+    _check_state_order(state)
+    if _normalize_intake_inplace(state):
+        save_state(state_dir, state)
+    return state
 
 
 def save_state(state_dir, state):
@@ -1026,18 +1069,32 @@ def space_needs(state, stage):
     """[(anchor, bytes)] to check on each target volume before apply."""
     if stage == "dedup":
         return _dedup_space_needs(state)
+    cfg = state["config"]
+    if stage == "organize":
+        # #525: organize is a same-volume move/rename in move/in-place mode
+        # (and work->dest in copy mode): it needs no extra bytes when both
+        # sides share a volume. Only a cross-volume organize charges bytes.
+        dest = os.path.abspath(cfg["dest"])
+        try:
+            dkey = os.stat(_nearest_existing(dest)).st_dev
+            roots = [r for r in work_roots(state) if os.path.exists(r)]
+            same = bool(roots) and all(os.stat(r).st_dev == dkey for r in roots)
+        except OSError:
+            same = False
+        if same:
+            return []
+        return [(dest, estimate_bytes(state, stage))]
     need = estimate_bytes(state, stage)
     if need <= 0:
         return []
-    cfg = state["config"]
     anchor = os.path.abspath(cfg["dest"])
     if stage == "intake":
         anchor = os.path.abspath(cfg.get("work") or state["_state_dir"])
     return [(anchor, need)]
 
 
-def check_space(state, stage):
-    needs = space_needs(state, stage)
+def check_space(state, stage, needs=None):
+    needs = space_needs(state, stage) if needs is None else needs
     by_volume = {}
     for anchor, need in needs:
         if need <= 0:
@@ -1050,10 +1107,11 @@ def check_space(state, stage):
         entry[1] += need
     for anchor, need in by_volume.values():
         free = free_bytes(anchor)
-        if free < need + (1 << 30):
-            eprint("not enough space on %s: need ~%.1f GiB + 1 GiB margin, free %.1f GiB "
+        margin = space_margin()
+        if free < need + margin:
+            eprint("not enough space on %s: need ~%s + %s margin, free %s "
                    "(refusing before any change)"
-                   % (anchor, need / (1 << 30), free / (1 << 30)))
+                   % (anchor, _size_str(need), _size_str(margin), _size_str(free)))
             sys.exit(EXIT_SPACE)
 
 
@@ -1089,6 +1147,376 @@ def stage_roots(state, stage):
                 roots.append(rev)
         return roots
     return []
+
+
+def space_margin():
+    """Reserved margin (1 GiB); tests may simulate a small disk margin."""
+    raw = os.environ.get("CONSOLIDATE_TEST_SPACE_MARGIN")
+    if raw is not None:
+        try:
+            return max(0, int(raw))
+        except ValueError:
+            pass
+    return 1 << 30
+
+
+def parse_size_arg(text, what="size"):
+    """Parse bytes or a KiB/MiB/GiB suffix (1024-based); exits 2 on bad input."""
+    if text is None:
+        return None
+    s = str(text).strip().lower().replace("_", "")
+    mult = 1
+    for suffix, power in (("kib", 1), ("kb", 1), ("k", 1),
+                          ("mib", 2), ("mb", 2), ("m", 2),
+                          ("gib", 3), ("gb", 3), ("g", 3),
+                          ("tib", 4), ("tb", 4), ("t", 4),
+                          ("b", 0)):
+        if s.endswith(suffix):
+            s = s[:-len(suffix)]
+            mult = 1 << (10 * power)
+            break
+    try:
+        value = float(s)
+    except ValueError:
+        eprint("%s: invalid %s %r (use bytes or a KiB/MiB/GiB suffix)" % (TOOL, what, text))
+        sys.exit(EXIT_USAGE)
+    if value < 0 or int(round(value * mult)) <= 0:
+        eprint("%s: %s must be > 0" % (TOOL, what))
+        sys.exit(EXIT_USAGE)
+    return int(round(value * mult))
+
+
+def _nearest_existing(path):
+    cur = os.path.abspath(path)
+    while not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return cur
+
+
+def _volume_key(path):
+    try:
+        return ("dev", os.stat(_nearest_existing(path)).st_dev)
+    except OSError:
+        drive, _ = os.path.splitdrive(os.path.abspath(path))
+        return ("anchor", (drive or os.sep).lower())
+
+
+def _volume_label(path):
+    drive, _ = os.path.splitdrive(os.path.abspath(path))
+    return (drive + os.sep) if drive else os.sep
+
+
+def _item_video_ext(name):
+    name = name.split(" :: ", 1)[-1]
+    return os.path.splitext(name)[1].lower() in _video_ext_set()
+
+
+def _source_space_rows(cfg):
+    """Per-source sizes for the forecast (stat/metadata only, no copy)."""
+    rows = []
+    for src in cfg.get("sources", []):
+        path, label = src["path"], src["label"]
+        kind = src.get("kind") or source_kind(path)
+        try:
+            st_size = os.path.getsize(path) if kind == "archive" else 0
+        except OSError:
+            st_size = 0
+        try:
+            items, _sk = _list_source_items(path, label, kind, -1e18, time.time())
+        except SystemExit:
+            raise
+        except Exception:
+            items = []
+        sizes = [(i.get("size") or 0) for i in items]
+        vid_sizes = [i.get("size") or 0 for i in items
+                     if _item_video_ext(i.get("src") or "")]
+        rows.append({"path": path, "label": label, "kind": kind,
+                     "bytes": sum(sizes), "largest": max(sizes) if sizes else 0,
+                     "archive_bytes": st_size, "video_sizes": vid_sizes,
+                     "n": len(items)})
+    return rows
+
+
+def _forecast_convert_items(state, rows):
+    plan = None
+    try:
+        with open(sibling_plan_file(state, "convert"), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError, KeyError):
+        plan = None
+    if isinstance(plan, dict) and isinstance(plan.get("items"), list):
+        items = []
+        for it in plan["items"]:
+            if isinstance(it, dict) and it.get("class") in ("remux", "reencode"):
+                try:
+                    items.append(int(it.get("size") or 0))
+                except (TypeError, ValueError):
+                    pass
+        return items
+    out = []
+    for r in rows:
+        out.extend(r.get("video_sizes") or [])
+    return out
+
+
+def _forecast_dedup_bytes(state, rows):
+    """Losers' bytes (quarantined in _duplicados; same-volume rename)."""
+    plan = None
+    try:
+        with open(sibling_plan_file(state, "dedup"), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError, KeyError):
+        plan = None
+    if not isinstance(plan, dict) or not isinstance(plan.get("groups"), list):
+        return 0
+    manifest = plan.get("manifest") or {}
+
+    def msize(path):
+        rec = manifest.get(path) if isinstance(manifest, dict) else None
+        return (rec or {}).get("size") or 0 if isinstance(rec, dict) else 0
+    total = 0
+    for g in plan["groups"]:
+        for m in g.get("members") or []:
+            if m.get("keep") or m.get("reference"):
+                continue
+            total += m.get("size") or msize(m.get("path"))
+            for p in list(m.get("sidecars") or []) + list(m.get("live") or []):
+                total += msize(p)
+    return total
+
+
+def _forecast_organize(state, rows):
+    """[(src, dst, size)] from the organize plan, or a source-size estimate."""
+    plan = None
+    try:
+        with open(sibling_plan_file(state, "organize"), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError, KeyError):
+        plan = None
+    ops = []
+    if isinstance(plan, dict) and isinstance(plan.get("operations"), list):
+        for op in plan["operations"]:
+            if not isinstance(op, dict):
+                continue
+            try:
+                ops.append((op.get("src") or "", op.get("dst") or "",
+                            int(op.get("size") or 0)))
+            except (TypeError, ValueError):
+                pass
+        return ops, plan.get("dest") or ""
+    cfg = state.get("config") or {}
+    dest = cfg.get("dest") or ""
+    for r in rows:
+        for _s in range(r.get("n") or 0):
+            pass
+        # estimate: whole source tree goes to dest; per-file detail unavailable
+        ops.append((r["path"], dest, r.get("bytes") or 0))
+    return ops, dest
+
+
+def space_forecast(state):
+    """#525: per-volume total forecast: free now, peak extra, end used.
+
+    Estimate at init (source/inventory based) and exact after a scan (uses the
+    sibling plan.json bytes). Figures are bytes only: no file names.
+    """
+    cfg = state.get("config") or {}
+    selected = cfg.get("stages_selected") or STAGES
+    rows = _source_space_rows(cfg)
+    volumes = {}
+
+    def vol(path):
+        key = _volume_key(path)
+        v = volumes.get(key)
+        if v is None:
+            v = volumes[key] = {"key": key, "anchor": _volume_label(path),
+                                "probe": _nearest_existing(path),
+                                "base": 0, "peak": 0, "end": 0}
+        return v
+
+    def add(v, persistent=0, transient=0):
+        v["peak"] = max(v["peak"], v["base"] + persistent + transient)
+        v["base"] += persistent
+        v["end"] = max(v["end"], v["base"])
+
+    # --- intake (copy mode only; archives one at a time, deleted by the user)
+    if "intake" in selected and cfg.get("work_mode") == "copy":
+        wpath = cfg.get("work") or os.path.join(state.get("_state_dir") or ".", "work")
+        wv = vol(wpath)
+        fixed = 0
+        arch_same = []
+        for r in rows:
+            sv = vol(r["path"])
+            if r["kind"] == "archive":
+                if sv["key"] == wv["key"]:
+                    arch_same.append(r)
+                else:
+                    add(wv, persistent=r["bytes"])
+                    add(sv, persistent=0, transient=0)
+            else:
+                fixed += r["bytes"]
+                add(sv, persistent=0, transient=0)
+        if fixed:
+            add(wv, persistent=fixed)
+        if arch_same:
+            cum_u = prev_a = peak_sched = 0
+            for r in arch_same:
+                cum_u += r["bytes"]
+                peak_sched = max(peak_sched, cum_u - prev_a)
+                prev_a += r["archive_bytes"]
+            final_extra = max(0, cum_u - prev_a)
+            # reset accounting: schedule replaces the naive sum for same-volume archives
+            v = wv
+            v["peak"] = max(v["peak"], v["base"] + peak_sched)
+            v["base"] += final_extra
+            v["end"] = max(v["end"], v["base"])
+
+    # --- organize (always move)
+    if "organize" in selected:
+        ops, _dest = _forecast_organize(state, rows)
+        total_by_dst = {}
+        for src, dst, size in ops:
+            if not dst or size <= 0:
+                continue
+            sv, dv = _volume_key(src), _volume_key(dst)
+            if sv == dv:
+                continue
+            key = dv
+            total_by_dst.setdefault(key, [dst, 0, 0])
+            total_by_dst[key][1] += size
+            total_by_dst[key][2] = max(total_by_dst[key][2], size)
+        for _k, (dst, total, _biggest) in total_by_dst.items():
+            dv = vol(dst)
+            old_base = dv["base"]
+            add(dv, persistent=total)
+            dv["peak"] = max(dv["peak"], old_base + total)
+        # copy mode work area frees what moved cross-volume to DEST
+        if cfg.get("work_mode") == "copy":
+            wpath = cfg.get("work")
+            if wpath:
+                wv = vol(wpath)
+                moved_out = 0
+                for src, dst, size in ops:
+                    if dst and size > 0 and _volume_key(src) == wv["key"] \
+                            and _volume_key(dst) != wv["key"]:
+                        moved_out += size
+                if moved_out:
+                    wv["base"] = max(0, wv["base"] - moved_out)
+                    wv["end"] = wv["base"]
+
+    # --- dedup quarantine (retained footprint; same-volume rename, no peak)
+    if "dedup" in selected:
+        qbytes = _forecast_dedup_bytes(state, rows)
+        if qbytes:
+            roots = stage_roots(state, "dedup") if hasattr(state, "get") else []
+            mode = cfg.get("work_mode")
+            if mode != "copy":
+                # in-place: _duplicados stays in each source root
+                for r in rows:
+                    if r["kind"] in ("folder", "file") and r["bytes"]:
+                        v = vol(r["path"])
+                        v["end"] = max(v["end"], v["base"] + qbytes)
+                        break
+            else:
+                wv = vol(cfg.get("work") or ".")
+                wv["end"] = max(wv["end"], wv["base"])
+
+    # --- convert (budgeted batches when --max-new-bytes was recorded)
+    if "convert" in selected:
+        sizes = [s for s in _forecast_convert_items(state, rows) if s > 0]
+        if sizes:
+            budget = cfg.get("convert_budget_bytes")
+            bdir = convert_backup_dir(state) if cfg.get("dest") else "."
+            bv = vol(bdir)
+            dv = vol(cfg.get("dest") or ".")
+            if budget:
+                batches, cur, cur_sum = [], [], 0
+                for s in sizes:
+                    if cur and cur_sum + s > budget:
+                        batches.append(cur)
+                        cur, cur_sum = [], 0
+                    cur.append(s)
+                    cur_sum += s
+                if cur:
+                    batches.append(cur)
+                for b in batches:
+                    bsum, bbig = sum(b), max(b)
+                    if bv["key"] == dv["key"]:
+                        v = dv
+                        v["peak"] = max(v["peak"], v["base"] + bsum + 2 * bbig)
+                    else:
+                        bv["peak"] = max(bv["peak"], bv["base"] + bsum)
+                        dv["peak"] = max(dv["peak"], dv["base"] + 2 * bbig)
+                # release after each accepted batch: nothing retained
+            else:
+                total, big = sum(sizes), max(sizes)
+                if bv["key"] == dv["key"]:
+                    add(dv, persistent=total, transient=2 * big)
+                else:
+                    add(bv, persistent=total, transient=0)
+                    add(dv, persistent=0, transient=2 * big)
+
+    # --- sensitive rename/move inside DEST: 0 new bytes
+    out = []
+    labels = {}
+    for key in sorted(volumes, key=lambda k: str(volumes[k]["anchor"])):
+        v = volumes[key]
+        anchor = v["anchor"]
+        if anchor in labels:
+            labels[anchor] += 1
+            anchor = "%s #%d" % (anchor, labels[anchor])
+        else:
+            labels[anchor] = 1
+        try:
+            free = free_bytes(v["probe"])
+        except Exception:
+            free = 0
+        peak, end = v["peak"], v["end"]
+        margin = space_margin() if peak > 0 else 0
+        short = max(0, peak + margin - free) if peak > 0 else 0
+        out.append({"anchor": anchor, "free_now": free, "peak": peak,
+                    "end_used": end, "margin": margin, "shortfall": short})
+    return {"volumes": out}
+
+
+def _gil(n):
+    return n / float(1 << 30)
+
+
+def _size_str(n):
+    n = float(n)
+    for unit, div in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if abs(n) >= div or unit == "KiB":
+            return "%.1f %s" % (n / div, unit)
+    return "%d B" % int(n)
+
+
+def format_space_forecast(fc, exact=False):
+    lines = ["space forecast (%s):" % ("exact" if exact else "estimate")]
+    for v in fc.get("volumes", []):
+        line = ("volume %s: free %s, peak +%s, end used %s"
+                % (v["anchor"], _size_str(v["free_now"]), _size_str(v["peak"]),
+                   _size_str(v["end_used"])))
+        if v["peak"] > 0:
+            line += " (+%s margin)" % _size_str(v["margin"])
+        if v["shortfall"] > 0:
+            line += " -> SHORT by %s" % _size_str(v["shortfall"])
+        lines.append(line)
+    if all(v["shortfall"] <= 0 for v in fc.get("volumes", [])):
+        lines.append("space forecast: OK")
+    return "\n".join(lines)
+
+
+def emit_space_forecast(state, exact=False, save=True):
+    fc = space_forecast(state)
+    state["space_forecast"] = {"exact": bool(exact), "volumes": fc["volumes"]}
+    print(format_space_forecast(fc, exact=exact))
+    if save and state.get("_state_dir"):
+        save_state(state["_state_dir"], state)
+    return fc
 
 
 def convert_backup_dir(state):
@@ -1783,6 +2211,22 @@ def _emit_journal_source(jf, spath, label, stat, items, skipped):
     os.fsync(jf.fileno())
 
 
+def _intake_inplace(state):
+    """True when intake is a no-op: in-place (move) mode has no working copy."""
+    return (state.get("config") or {}).get("work_mode", "in-place") != "copy"
+
+
+def _intake_inplace_noop(state):
+    """#527: in-place intake commands print a notice, leave the stage skipped."""
+    _normalize_intake_inplace(state)
+    if stage_status(state, "intake") != "skipped":
+        rec = state["stages"].setdefault("intake", {})
+        rec["status"] = "skipped"
+        rec["skip"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                       "reason": "work-mode in-place: sources are already a disposable copy"}
+    print("intake: nothing to do: in-place mode works directly on the given folders")
+
+
 def do_scan_intake(state, jobs=1):
     """List every source into plan.json, journaling progress incrementally.
 
@@ -1955,10 +2399,14 @@ def do_dryrun_intake(state):
         plan_bytes = fh.read()
     plan = json.loads(plan_bytes.decode("utf-8"))
     total = sum(i["size"] for i in plan["items"])
+    has_archives = any(" :: " in i["src"] for i in plan["items"])
     with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
         fh.write("intake will copy %d files (%.1f MiB) into the work area\n"
                  % (len(plan["items"]), total / (1 << 20)))
         fh.write("sources stay read-only; every copy is SHA-256 verified\n")
+        if has_archives:
+            fh.write("archives are extracted one at a time; after each one you may "
+                     "delete that archive (this skill never deletes sources)\n")
     with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
         dry_bytes = fh.read()
     token = sha256_bytes(plan_bytes + dry_bytes + b"intake")[:8]
@@ -1983,12 +2431,18 @@ def _copy_intake_item(item, dst, pending=None):
     if _slow is not None:
         time.sleep(_slow)  # keep the pool busy while the SIGINT test fires
     register = pending.register if pending is not None else None
-    if " :: " in item["src"]:
-        archive, member = item["src"].split(" :: ", 1)
-        digest = extract_member(archive, member, dst, mtime_ns=item.get("mtime_ns"),
-                                register=register)
-    else:
-        digest = copy_verified(item["src"], dst, register=register)
+    try:
+        if " :: " in item["src"]:
+            archive, member = item["src"].split(" :: ", 1)
+            digest = extract_member(archive, member, dst, mtime_ns=item.get("mtime_ns"),
+                                    register=register)
+        else:
+            digest = copy_verified(item["src"], dst, register=register)
+        if item.get("size") is not None and os.path.getsize(dst) != int(item["size"]):
+            raise IOError("size mismatch extracting/copying %s (expected %s, got %s)"
+                          % (item["src"], item["size"], os.path.getsize(dst)))
+    except zipfile.BadZipFile as exc:
+        raise IOError("archive member CRC/size check failed: %s" % exc)
     return {"src": item["src"], "rel": item["rel"], "work": dst, "size": item["size"],
             "mtime": item["mtime_ns"], "sha256": digest}
 
@@ -2035,16 +2489,44 @@ def do_apply_intake(state, jobs=1):
     pstate = {}  # caller-owned throttle memory for ml.progress
     # Ordered actions in plan order: the drain below (and only it) touches
     # the manifest, so the file is identical for any --jobs.
-    actions = []  # ("reuse", item, dst) | ("copy", item, dst)
+    all_actions = []  # ("reuse", item, dst) | ("copy", item, dst)
+    item_ok = {}
     for item in plan["items"]:
         dst = os.path.join(work, item["rel"])
         old = done.get(item["rel"])
         if old and old.get("size") == item["size"] and os.path.isfile(dst) \
                 and sha256_file(dst) == old.get("sha256"):
-            counts["reused"] += 1
-            actions.append(("reuse", item, dst))
+            all_actions.append(("reuse", item, dst))
+            item_ok[item["rel"]] = True
         else:
-            actions.append(("copy", item, dst))
+            all_actions.append(("copy", item, dst))
+
+    def _arc_of(item):
+        src = item.get("src") or ""
+        return src.split(" :: ", 1)[0] if " :: " in src else None
+
+    archive_groups = []
+    for src_cfg in cfg["sources"]:
+        if (src_cfg.get("kind") or source_kind(src_cfg["path"])) != "archive":
+            continue
+        apath = os.path.realpath(os.path.abspath(src_cfg["path"]))
+        members = [i for i in plan["items"] if _arc_of(i) in (apath, src_cfg["path"])]
+        archive_groups.append({"path": apath, "items": members})
+    selected_arch = None
+    if archive_groups:
+        for g in archive_groups:
+            if not all(item_ok.get(i["rel"]) for i in g["items"]):
+                selected_arch = g["path"]
+                break
+    if archive_groups and selected_arch is not None:
+        actions = [a for a in all_actions
+                   if _arc_of(a[1]) is None or _arc_of(a[1]) == selected_arch]
+    else:
+        actions = list(all_actions)
+    for kind, _item, _dst in actions:
+        if kind == "reuse":
+            counts["reused"] += 1
+    total_items = len(actions)
     copies = [(item, dst) for (kind, item, dst) in actions if kind == "copy"]
     counter = {"done": 0}  # completed units, read by the heartbeat thread
     stop = threading.Event()
@@ -2066,6 +2548,7 @@ def do_apply_intake(state, jobs=1):
                         mf.flush()
                         os.fsync(mf.fileno())
                         counts["copied"] += 1
+                        item_ok[item["rel"]] = True
 
                 if jobs > 1 and len(copies) > 1:
                     # CTRL-C-POOLS #239: created OUTSIDE the with-block so
@@ -2105,9 +2588,29 @@ def do_apply_intake(state, jobs=1):
         if hb is not None:
             hb.join()
     _prune_intake_pending(pending_path)
+    rec = state["stages"].setdefault("intake", {})
+    if archive_groups and selected_arch is not None:
+        grp = next(g for g in archive_groups if g["path"] == selected_arch)
+        gbytes = sum(i.get("size") or 0 for i in grp["items"])
+        print("intake: archive extracted and verified: %s (%d files, %.1f MiB); "
+              "you may delete this archive now (this skill never deletes sources)"
+              % (selected_arch, len(grp["items"]), gbytes / float(1 << 20)))
+        remaining = [g for g in archive_groups
+                     if not all(item_ok.get(i["rel"]) for i in g["items"])]
+        if remaining:
+            with open(os.path.join(pdir, "summary.txt"), "a", encoding="utf-8") as fh:
+                fh.write("part: archive verified (%d files); %d archive(s) remain\n"
+                         % (len(grp["items"]), len(remaining)))
+            rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "partial": True, "counts": counts,
+                            "archives_completed": len(archive_groups) - len(remaining),
+                            "archives_total": len(archive_groups)}
+            set_status(state, "intake", "dry-run")
+            print("intake: %d archive(s) remain; run apply again with the same token "
+                  "to extract the next one" % len(remaining))
+            return
     with open(os.path.join(pdir, "summary.txt"), "a", encoding="utf-8") as fh:
         fh.write("applied: %d copied, %d reused verified\n" % (counts["copied"], counts["reused"]))
-    rec = state["stages"].setdefault("intake", {})
     rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "output_fingerprint": input_fingerprint([work]),
                     "counts": counts}
@@ -2434,7 +2937,7 @@ APPLY_ONLY_OPTS = {
     "dedup": set(),
     "organize": set(),
     "sensitive": {"--disposition", "--tiers"},
-    "convert": {"--output"},
+    "convert": {"--only"},
 }
 
 
@@ -2883,6 +3386,23 @@ def social_dryrun_due(state, extra_opts):
     return os.path.isfile(social_plan_file(state))
 
 
+def convert_batch_resume_ok(state, stage):
+    """True while a budgeted convert run has unfinished batches (#525).
+
+    Converting a batch changes DEST bytes (target extension/content), so the
+    stage input fingerprint legitimately differs for the next batch; the plan
+    still protects every remaining item individually.
+    """
+    if stage != "convert":
+        return False
+    rec = state["stages"].get("convert", {})
+    if not rec.get("convert_budget_bytes"):
+        return False
+    if not (rec.get("batches") or rec.get("convert_batch")):
+        return False
+    return stage_status(state, stage) in ("scanned", "dry-run", "stale")
+
+
 def apply_resume_ok(state, stage, token):
     """True when retrying the recorded apply token of a partial/failed apply.
 
@@ -2891,6 +3411,12 @@ def apply_resume_ok(state, stage, token):
     re-runs the SAME token (SPEC 3.4) without going stale.
     """
     rec = state["stages"].get(stage, {})
+    if stage == "intake" and (rec.get("apply") or {}).get("partial"):
+        dry = rec.get("dry_run") or {}
+        return bool(dry.get("token")) and token == dry.get("token")
+    if convert_batch_resume_ok(state, stage) and rec.get("convert_batch"):
+        dry = rec.get("dry_run") or {}
+        return bool(dry.get("token")) and token == dry.get("token")
     if stage_status(state, stage) not in ("applied-with-refusals", "failed"):
         return False
     dry = rec.get("dry_run") or {}
@@ -2910,16 +3436,131 @@ def check_fresh(state, stage):
     return True
 
 
+_CONVERT_TERMINAL = ("done", "rejected", "refused", "failed", "kept")
+
+
+def _extract_budget_opt(opts):
+    """Pull the explicit --max-new-bytes option out of stage options."""
+    out, budget, i = [], None, 0
+    opts = list(opts)
+    while i < len(opts):
+        o = opts[i]
+        if o == "--max-new-bytes":
+            if i + 1 >= len(opts):
+                eprint("--max-new-bytes needs a value")
+                sys.exit(EXIT_USAGE)
+            budget = opts[i + 1]
+            i += 2
+            continue
+        if o.startswith("--max-new-bytes="):
+            budget = o.split("=", 1)[1]
+            i += 1
+            continue
+        out.append(o)
+        i += 1
+    return out, budget
+
+
+def _convert_plan_items(state):
+    try:
+        with open(sibling_plan_file(state, "convert"), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError, KeyError):
+        return []
+    items = []
+    for it in plan.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        if it.get("class") in ("remux", "reencode"):
+            try:
+                size = int(it.get("size") or 0)
+            except (TypeError, ValueError):
+                size = 0
+            items.append({"id": str(it.get("id")), "size": size})
+    return items
+
+
+def _convert_journal_terminal_ids(state):
+    p = os.path.join(plan_dir(state, "convert"), "journal.jsonl")
+    latest = {}
+    for r in _read_jsonl_records(p):
+        if r.get("op") == "convert" and r.get("id") is not None:
+            latest[str(r["id"])] = r.get("status")
+        elif r.get("op") == "undo" and r.get("id") is not None \
+                and r.get("status") == "undone":
+            latest[str(r["id"])] = "undone"
+    return {i for i, st in latest.items() if st in _CONVERT_TERMINAL}
+
+
+def _convert_remaining_items(state):
+    done = _convert_journal_terminal_ids(state)
+    return [it for it in _convert_plan_items(state) if it["id"] not in done]
+
+
+def _select_convert_batch(state, budget, what="--max-new-bytes"):
+    remaining = _convert_remaining_items(state)
+    if not remaining:
+        eprint("convert: no remaining convert items for a budgeted batch")
+        sys.exit(EXIT_USAGE)
+    ids, total, biggest = [], 0, 0
+    for it in remaining:
+        size = it["size"]
+        if ids and total + size > budget:
+            break
+        if not ids and size > budget:
+            eprint("convert: next item is %d bytes, larger than %s=%d; "
+                   "raise the budget" % (size, what, budget))
+            sys.exit(EXIT_USAGE)
+        ids.append(it["id"])
+        total += size
+        biggest = max(biggest, size)
+    return {"ids": ids, "batch_bytes": total, "biggest": biggest,
+            "remaining_before": len(remaining), "remaining_after": len(remaining) - len(ids)}
+
+
+def _convert_batch_needs(state, batch):
+    """[(anchor, need)] for one budgeted convert batch (backup + 2x temp)."""
+    cfg = state["config"]
+    need = batch.get("batch_bytes", 0) + 2 * batch.get("biggest", 0)
+    if need <= 0:
+        return []
+    return [(os.path.abspath(convert_backup_dir(state)), need)]
+
+
 def do_dryrun_sibling(state, stage, extra_opts):
+    opts = list(extra_opts)
+    budget_arg = None
+    if stage == "convert":
+        opts, budget_arg = _extract_budget_opt(opts)
+    elif any(o == "--max-new-bytes" or o.startswith("--max-new-bytes=") for o in opts):
+        eprint("--max-new-bytes is only supported for stage convert")
+        sys.exit(EXIT_USAGE)
+    extra_opts = opts
     check_stage_opts(stage, extra_opts)
     rec = state["stages"].get(stage)
     if not rec or not rec.get("scan"):
         eprint("%s: run scan first" % stage)
         sys.exit(EXIT_USAGE)
-    if not check_fresh(state, stage):
+    if not convert_batch_resume_ok(state, stage) and not check_fresh(state, stage):
         save_state(state["_state_dir"], state)
         sys.exit(EXIT_STALE)
     _scan_o, apply_o = split_opts(stage, list(extra_opts))
+    if stage == "convert":
+        if budget_arg is not None:
+            budget = parse_size_arg(budget_arg, "--max-new-bytes")
+            rec["convert_budget_bytes"] = budget
+        else:
+            budget = rec.get("convert_budget_bytes")
+        if budget:
+            batch = _select_convert_batch(state, budget)
+            rec["convert_batch"] = dict(batch, budget=budget)
+            apply_o = apply_o + ["--only", ",".join(batch["ids"])]
+            print("convert batch: %d item(s), %.1f MiB planned (budget %.1f MiB; "
+                  "%d item(s) remain after this batch)"
+                  % (len(batch["ids"]), batch["batch_bytes"] / float(1 << 20),
+                     budget / float(1 << 20), batch["remaining_after"]))
+        else:
+            rec.pop("convert_batch", None)
     argv = sibling_dryrun_argv(state, stage, apply_o)
     if stage == "sensitive":
         disp = tiers = None
@@ -3062,10 +3703,31 @@ def do_apply_sibling(state, stage):
         print("%s applied with refusals (exit 3) - review them before continuing" % stage)
         save_state(state["_state_dir"], state)
         sys.exit(EXIT_PARTIAL)
+    if stage == "convert" and rec.get("convert_batch"):
+        batch = rec.pop("convert_batch")
+        remaining = _convert_remaining_items(state)
+        if remaining:
+            rec.setdefault("batches", []).append(
+                {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "ids": batch.get("ids"),
+                 "budget": batch.get("budget"), "remaining": len(remaining),
+                 "exit": 0})
+            rec.pop("dry_run", None)
+            rec.pop("dry_run_opts", None)
+            set_status(state, stage, "scanned")
+            save_state(state["_state_dir"], state)
+            print("convert batch applied: %d item(s); %d item(s) remain - run dry-run "
+                  "convert --max-new-bytes %d for the next batch"
+                  % (len(batch.get("ids") or []), len(remaining),
+                     rec.get("convert_budget_bytes") or batch.get("budget") or 0))
+            return
     rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 0,
                     "output_fingerprint": input_fingerprint(next_roots(state, stage))}
     set_status(state, stage, "applied")
     print("%s applied" % stage)
+    if stage == "sensitive":
+        warn = backup_warning(state)
+        if warn:
+            print("warning: " + warn["message"])
 
 
 def next_roots(state, stage):
@@ -3129,8 +3791,10 @@ def cmd_init(args):
         eprint("init: refusing dest inside a Photos library: %s" % dest_raw)
         sys.exit(EXIT_USAGE)
     work_mode = args.work_mode or "in-place"  # P-U1: no working-area copy by default
+    if work_mode == "move":  # #525: move is an alias of in-place
+        work_mode = "in-place"
     if work_mode not in ("copy", "in-place"):
-        eprint("init: --work-mode must be copy or in-place")
+        eprint("init: --work-mode must be copy, in-place or move")
         sys.exit(EXIT_USAGE)
     sources = []
     for s in args.source:
@@ -3218,6 +3882,7 @@ def cmd_init(args):
         except Exception as exc:
             eprint("init: %s" % exc)
             sys.exit(EXIT_USAGE)
+    budget = getattr(args, "max_new_bytes", None)
     cfg = {"sources": sources,
            "work": work if work_mode == "copy" else None,
            "work_mode": work_mode,
@@ -3226,8 +3891,11 @@ def cmd_init(args):
            "tz": tz, "min_age_minutes": float(args.min_age if args.min_age is not None else 10),
            "stages_selected": [s for s in STAGES if s not in skips],
            "skills_dirs": [os.path.abspath(d) for d in (args.skills_dir or [])]}
+    if budget is not None:
+        cfg["convert_budget_bytes"] = parse_size_arg(budget, "--max-new-bytes")
     from datetime import datetime, timezone
     state = {"schema": SCHEMA, "tool": TOOL, "version": VERSION,
+             "stage_order": STAGE_ORDER,
              "created": datetime.now(timezone.utc).isoformat(timespec="seconds"),
              "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"),
              "config": cfg, "siblings": {}, "tool_versions": tool_versions(),
@@ -3264,6 +3932,14 @@ def cmd_init(args):
             sys.exit(EXIT_SIBLING)
         _name, ver = read_frontmatter(os.path.join(skill_dir, "SKILL.md"))
         state["siblings"][skill] = {"dir": skill_dir, "version": ver or "?"}
+    # #525: total forecast before any change; an insufficient disk is refused
+    # here with per-volume numbers, leaving STATE/DEST/WORK uncreated.
+    fc = space_forecast(state)
+    if any(v["shortfall"] > 0 for v in fc["volumes"]):
+        eprint(format_space_forecast(fc, exact=False))
+        eprint("init: not enough space for the selected flow; refusing before any change")
+        sys.exit(EXIT_SPACE)
+    state["space_forecast"] = {"exact": False, "volumes": fc["volumes"]}
     # Path validation (and sibling discovery) finished: only now create STATE,
     # log and lock, then DEST/WORK and the state file.
     os.makedirs(state_dir, exist_ok=True)
@@ -3281,8 +3957,13 @@ def cmd_init(args):
         cfg["dest_existed"] = dest_existed
         state["_state_dir"] = state_dir
         save_state(state_dir, state)
-        print("initialized %s (work_mode=%s, dest_existed=%s)"
-              % (state_dir, work_mode, dest_existed))
+        mode_note = ("move/in-place: the given folders are changed directly"
+                     if work_mode == "in-place" else
+                     "copy: verified copies into WORK; sources stay read-only")
+        print("initialized %s (work_mode=%s [%s], dest_existed=%s)"
+              % (state_dir, work_mode, mode_note, dest_existed))
+        print(format_space_forecast(
+            {"volumes": [dict(v, shortfall=0) for v in fc["volumes"]]}, exact=False))
     finally:
         release_lock(state_dir, info)
 
@@ -3514,6 +4195,10 @@ def cmd_rescan(args):
         if stage not in STAGES:
             eprint("rescan: unknown stage %r" % stage)
             sys.exit(EXIT_USAGE)
+        if stage == "intake" and _intake_inplace(state):
+            _intake_inplace_noop(state)
+            save_state(state_dir, state)
+            return
         idx = STAGES.index(stage)
         for later in STAGES[idx:]:
             if stage_status(state, later) in ("applied", "applied-with-refusals", "done"):
@@ -3536,6 +4221,7 @@ def cmd_rescan(args):
             do_scan_repair(state)
         else:
             do_scan_sibling(state, stage, args.opts or [])
+        emit_space_forecast(state, exact=True, save=False)
         save_state(state_dir, state)
     finally:
         release_lock(state_dir, info)
@@ -3566,6 +4252,10 @@ def cmd_scan(args):
         if stage not in STAGES:
             eprint("scan: unknown stage %r" % stage)
             sys.exit(EXIT_USAGE)
+        if stage == "intake" and _intake_inplace(state):
+            _intake_inplace_noop(state)
+            save_state(state_dir, state)
+            return
         if stage_status(state, stage) in ("applied", "applied-with-refusals", "done"):
             st = stage_status(state, stage)
             if st == "applied-with-refusals":
@@ -3594,6 +4284,7 @@ def cmd_scan(args):
             do_scan_repair(state)
         else:
             do_scan_sibling(state, stage, args.opts or [])
+        emit_space_forecast(state, exact=True, save=False)
         save_state(state_dir, state)
     finally:
         release_lock(state_dir, info)
@@ -3610,6 +4301,10 @@ def cmd_dryrun(args):
         if stage not in STAGES:
             eprint("dry-run: unknown stage %r" % stage)
             sys.exit(EXIT_USAGE)
+        if stage == "intake" and _intake_inplace(state):
+            _intake_inplace_noop(state)
+            save_state(state_dir, state)
+            return
         if stage_status(state, stage) in ("applied", "applied-with-refusals", "done"):
             eprint("dry-run: stage %s is already applied" % stage)
             sys.exit(EXIT_USAGE)
@@ -3641,9 +4336,26 @@ def cmd_apply(args):
         if stage not in STAGES:
             eprint("apply: unknown stage %r" % stage)
             sys.exit(EXIT_USAGE)
+        if stage == "intake" and _intake_inplace(state):
+            _intake_inplace_noop(state)
+            save_state(state_dir, state)
+            return
         if not args.confirm:
             eprint("apply: --confirm TOKEN is required (only an explicit yes applies)")
             sys.exit(EXIT_TOKEN)
+        if getattr(args, "max_new_bytes", None) is not None:
+            budget = parse_size_arg(args.max_new_bytes, "--max-new-bytes")
+            if stage != "convert":
+                eprint("apply: --max-new-bytes is only supported for stage convert")
+                sys.exit(EXIT_USAGE)
+            b = (state["stages"].get("convert") or {}).get("convert_batch") or {}
+            if not b:
+                eprint("apply: run dry-run convert --max-new-bytes first")
+                sys.exit(EXIT_USAGE)
+            if b.get("budget") != budget:
+                eprint("apply: --max-new-bytes %d does not match the dry-run batch "
+                       "budget %s; re-run dry-run" % (budget, b.get("budget")))
+                sys.exit(EXIT_TOKEN)
         if stage_status(state, stage) in ("applied", "done"):
             eprint("apply: stage %s is already applied" % stage)
             sys.exit(EXIT_USAGE)
@@ -3659,7 +4371,12 @@ def cmd_apply(args):
                 and not check_fresh(state, stage):
             save_state(state_dir, state)
             sys.exit(EXIT_STALE)
-        check_space(state, stage)
+        _rec = state["stages"].get(stage, {})
+        if stage == "convert" and _rec.get("convert_batch"):
+            check_space(state, stage,
+                        needs=_convert_batch_needs(state, _rec["convert_batch"]))
+        else:
+            check_space(state, stage)
         check_token(state, stage, args.confirm)
         if stage == "intake":
             jobs = args.jobs if args.jobs is not None else 1
@@ -3731,9 +4448,13 @@ def next_step(state):
                     % (stage, stage, stage))
         if st in ("applied", "skipped", "done"):
             continue
-        if st in ("todo", "failed", "stale"):
+        if st == "todo" or st == "failed" or st == "stale":
             return "scan %s" % stage
         if st == "scanned":
+            if stage == "convert":
+                budget = (state["stages"].get("convert") or {}).get("convert_budget_bytes")
+                if budget:
+                    return "dry-run convert --max-new-bytes %d" % budget
             return "dry-run %s" % stage
         if st == "dry-run":
             return "apply %s --confirm TOKEN (only after the user said yes)" % stage
@@ -3744,6 +4465,149 @@ def cmd_next(args):
     state_dir = os.path.abspath(args.state)
     state = load_state(state_dir)
     print(next_step(state))
+
+
+def _read_jsonl_records(path):
+    out = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                if line.strip():
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:
+                        continue
+                    if isinstance(rec, dict):
+                        out.append(rec)
+    except OSError:
+        pass
+    return out
+
+
+def _video_ext_set():
+    exts = getattr(ml, "VIDEO_EXT", None) if ml is not None else None
+    if exts:
+        return {("." + e.lower().lstrip(".")) for e in exts}
+    return {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".mpg", ".mpeg", ".wmv",
+            ".flv", ".3gp", ".webm", ".ts", ".mts", ".m2ts"}
+
+
+def backup_warning(state):
+    """#519 side effect 1: counts-only warning for unmarked originals.
+
+    Convert runs before sensitive now, so an original it backed up can still
+    carry no .nsfw marker. The backup lives outside DEST (the only root the
+    sensitive scan reads). Returns None unless a flagged video's converted
+    target has an original in the convert backup; never includes paths.
+    """
+    cconv = _read_jsonl_records(os.path.join(plan_dir(state, "convert"),
+                                             "journal.jsonl"))
+    if not cconv:
+        return None
+    csens = _read_jsonl_records(os.path.join(plan_dir(state, "sensitive"),
+                                             "journal.jsonl"))
+    if not csens:
+        return None
+    # Latest convert state per id; an undone item no longer owns its backup.
+    last = {}
+    for r in cconv:
+        if r.get("id") is not None:
+            last[r["id"]] = r
+    targets = {}
+    for r in last.values():
+        if r.get("op") != "convert" or r.get("status") != "done":
+            continue
+        backup = r.get("backup")
+        target = r.get("target") or r.get("src")
+        if not backup or not target or not os.path.isfile(backup):
+            continue
+        targets[_norm_path_key(target)] = backup
+    if not targets:
+        return None
+    # Live sensitive apply records (newest wins per dst, undo/purge clears).
+    live = {}
+    for r in csens:
+        act = r.get("action")
+        if act == "apply" and r.get("dst"):
+            live[r["dst"]] = r
+        elif act in ("undo", "purge") and r.get("dst"):
+            live.pop(r["dst"], None)
+    vex = _video_ext_set()
+    units, backups = set(), set()
+    for r in live.values():
+        src = r.get("src") or ""
+        dst = r.get("dst") or src
+        ext = os.path.splitext(src or dst)[1].lower()
+        if ext not in vex:
+            continue
+        backup = targets.get(_norm_path_key(src))
+        if not backup:
+            continue
+        units.add(r.get("unit") or src)
+        backups.add(_norm_path_key(backup))
+    if not backups:
+        return None
+    return {"flagged_videos": len(units), "backup_originals": len(backups),
+            "message": ("media-convert-backup may hold originals of flagged videos "
+                        "without the sensitive marker (%d flagged video(s), %d original(s) "
+                        "in the backup); the backup is outside DEST and was not "
+                        "scanned by media-sensitive" % (len(units), len(backups)))}
+
+
+def _dir_usage(path):
+    if not os.path.exists(path):
+        return {"bytes": 0, "files": 0}
+    total = files = 0
+    for dirpath, dirnames, filenames in _walk_dirs(path):
+        dirnames.sort()
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            try:
+                st = os.lstat(full)
+            except OSError:
+                continue
+            if ml is not None and ml.link_kind(st):
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+                files += 1
+    return {"bytes": total, "files": files}
+
+
+def space_used_report(state):
+    """#525 item 6: space used by _duplicados, convert backup and WORK."""
+    cfg = state.get("config") or {}
+    dup_paths = []
+    try:
+        roots = work_roots(state)
+    except Exception:
+        roots = []
+    for r in roots:
+        cand = os.path.join(r, "_duplicados")
+        if os.path.exists(cand):
+            dup_paths.append(cand)
+    dups = {"bytes": 0, "files": 0}
+    for p in dup_paths:
+        u = _dir_usage(p)
+        dups["bytes"] += u["bytes"]
+        dups["files"] += u["files"]
+    backup = _dir_usage(convert_backup_dir(state)) if cfg.get("dest") else {"bytes": 0, "files": 0}
+    work = {"bytes": 0, "files": 0}
+    if cfg.get("work_mode") == "copy" and cfg.get("work"):
+        work = _dir_usage(cfg["work"])
+    return {
+        "duplicates": dict(dups, how_to_free=(
+            "review the duplicates folder in the work/source roots and delete its contents "
+            "by hand once no longer needed (this skill never deletes); a sibling release "
+            "step with its own confirm token will replace the manual delete later")),
+        "convert_backup": dict(backup, how_to_free=(
+            "after the conversion is accepted, run the explicit release action (own dry-run "
+            "and confirm token) or delete the backup folder by hand; keep it while undo "
+            "is still needed")),
+        "working_area": dict(work, how_to_free=(
+            "in copy mode, the working area can be deleted by hand after the final report "
+            "and once undo is no longer needed; in move mode there is no working area")),
+    }
 
 
 def shareable_report(state):
@@ -3773,7 +4637,15 @@ def shareable_report(state):
             info["apply_counts"] = dict(rec["apply"]["counts"])
         if rec.get("skip"):
             info["skipped"] = True
+        if stage == "sensitive":
+            warn = backup_warning(state)
+            if warn:
+                info["backup_warning"] = warn
         out["stages"][stage] = info
+    warn = backup_warning(state)
+    if warn:
+        out["backup_warning"] = warn
+    out["space_used"] = space_used_report(state)
     return out
 
 
@@ -3805,7 +4677,7 @@ def cmd_report(args):
            "stages": {s: stage_counts_for_report(state, s) for s in STAGES}}
     rep["journals"] = {}
     for stage, sub in (("dedup", "02-dedup"), ("organize", "03-organize"),
-                       ("sensitive", "04-sensitive"), ("convert", "05-convert")):
+                       ("convert", "04-convert"), ("sensitive", "05-sensitive")):
         pdir = os.path.join(state_dir, "plans", sub)
         names = ("journal.jsonl", "mapping.csv", "plan.json")
         if stage == "dedup":
@@ -3816,14 +4688,19 @@ def cmd_report(args):
             if os.path.isfile(cand):
                 rep["journals"].setdefault(stage, []).append(
                     os.path.join("plans", sub, name))
-    rep["undo"] = ("undo --to STAGE reverses convert -> sensitive -> organize -> dedup "
+    rep["undo"] = ("undo --to STAGE reverses sensitive -> convert -> organize -> dedup "
                    "(the dedup step also restores _social_stamp/ via social_undo.py)")
+    warn = backup_warning(state)
+    if warn:
+        rep["stages"]["sensitive"]["backup_warning"] = warn
+        rep["backup_warning"] = warn
     n_first, first_rel = repair_exclude_list(state)
     if n_first:
         rep["repair_first"] = {
             "count": n_first, "list": first_rel,
             "hint": "rescan dedup/organize/sensitive/convert with "
                     "--exclude-list %s to hold them out (repair-first, explicit)" % first_rel}
+    rep["space_used"] = space_used_report(state)
     rep["cleanup_by_hand"] = [cfg.get("work"), "WORK/<label>/_duplicados",
                               "WORK/<label>/_social_stamp",
                               "media-convert-backup next to DEST"]
@@ -3831,9 +4708,172 @@ def cmd_report(args):
     print(json.dumps(rep, indent=2, sort_keys=True))
 
 
+# ----------------------------------------------------------------- release
+
+def _convert_release_journal_path(state):
+    return os.path.join(plan_dir(state, "convert"), "release.jsonl")
+
+
+def _append_release_record(path, rec):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(rec, sort_keys=True) + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+
+
+def _convert_release_candidates(state, include_warned=False):
+    """Eligible backup originals (journal done, target+backup SHA still match)."""
+    cjournal = os.path.join(plan_dir(state, "convert"), "journal.jsonl")
+    latest = {}
+    for r in _read_jsonl_records(cjournal):
+        if r.get("op") == "convert" and r.get("id") is not None:
+            latest[str(r["id"])] = r
+        elif r.get("op") == "undo" and r.get("id") is not None \
+                and r.get("status") == "undone":
+            latest.pop(str(r["id"]), None)
+    released = set()
+    for r in _read_jsonl_records(_convert_release_journal_path(state)):
+        if r.get("status") == "released" and r.get("id") is not None:
+            released.add(str(r["id"]))
+    cands, skipped = [], {"already_released": 0, "missing_backup": 0,
+                          "missing_target": 0, "warned": 0, "changed": 0}
+    for id_, r in latest.items():
+        if r.get("op") != "convert" or r.get("status") != "done":
+            continue
+        if id_ in released:
+            skipped["already_released"] += 1
+            continue
+        backup = r.get("backup")
+        target = r.get("target") or r.get("src")
+        if not backup:
+            continue
+        try:
+            st = os.lstat(backup)
+        except OSError:
+            skipped["missing_backup"] += 1
+            continue
+        if (ml is not None and ml.link_kind(st)) or not stat.S_ISREG(st.st_mode) \
+                or os.path.islink(backup):
+            skipped["missing_backup"] += 1
+            continue
+        warnings = r.get("warnings") or []
+        verdicts = r.get("verdicts") or {}
+        if not include_warned and (warnings or verdicts.get("quality") in ("warn", "fail")):
+            skipped["warned"] += 1
+            continue
+        src_sha, tgt_sha = r.get("src_sha256"), r.get("target_sha256")
+        if not src_sha or not tgt_sha or not target:
+            skipped["changed"] += 1
+            continue
+        if not os.path.isfile(target) or os.path.islink(target):
+            skipped["missing_target"] += 1
+            continue
+        try:
+            if sha256_file(backup) != src_sha or sha256_file(target) != tgt_sha:
+                skipped["changed"] += 1
+                continue
+        except OSError:
+            skipped["changed"] += 1
+            continue
+        cands.append({"id": id_, "backup": backup, "target": target,
+                      "bytes": st.st_size, "src_sha256": src_sha,
+                      "target_sha256": tgt_sha})
+    cands.sort(key=lambda c: c["id"])
+    return cands, skipped
+
+
+def cmd_release(args):
+    """#525: explicit release of convert backups (own dry-run + token)."""
+    state_dir = os.path.abspath(args.state)
+    apply_quiet(args)
+    state = load_state(state_dir)
+    state["_state_dir"] = state_dir
+    if args.dry_run and args.confirm:
+        eprint("release: --dry-run and --confirm exclude each other")
+        sys.exit(EXIT_USAGE)
+    if getattr(args, "what", "convert-backup") == "duplicates":
+        eprint("release: duplicates release belongs to the media-dedup sibling release "
+               "step (not available through consolidate yet); see report space_used."
+               "duplicates.how_to_free")
+        sys.exit(EXIT_USAGE)
+    info = acquire_lock(state_dir)
+    try:
+        rec = state["stages"].get("convert", {})
+        accepted = (stage_status(state, "convert") in ("applied", "applied-with-refusals")
+                    or bool(rec.get("batches")))
+        if not accepted:
+            eprint("release: convert has not been applied/accepted yet; release of the "
+                   "convert backup comes after the user accepted the conversion")
+            sys.exit(EXIT_USAGE)
+        cands, skipped = _convert_release_candidates(
+            state, include_warned=bool(args.include_warned))
+        dry = bool(args.dry_run) or not args.confirm
+        total = sum(c["bytes"] for c in cands)
+        if dry:
+            if not cands:
+                print("release convert-backup (dry-run): nothing eligible "
+                      "(0 files, 0.0 MiB)")
+                return
+            print("release convert-backup (dry-run): %d file(s), %.1f MiB eligible; "
+                  "skipped: %d warned, %d changed, %d target missing, %d backup missing, "
+                  "%d already released"
+                  % (len(cands), _gil(total), skipped["warned"], skipped["changed"],
+                     skipped["missing_target"], skipped["missing_backup"],
+                     skipped["already_released"]))
+            print("confirm permanently deletes these backup originals; undo will not restore them")
+            token = sha256_bytes(json.dumps(cands, sort_keys=True).encode())[:8]
+            state["pending_release"] = {"what": "convert-backup", "token": token,
+                                        "candidates": cands,
+                                        "at": time.strftime("%Y-%m-%dT%H:%M:%S")}
+            save_state(state_dir, state)
+            print("CONFIRM TOKEN: %s" % token)
+            return
+        pending = state.get("pending_release") or {}
+        if pending.get("what") != "convert-backup" or pending.get("token") != args.confirm:
+            eprint("release: token does not match the current release dry-run; refusing")
+            sys.exit(EXIT_TOKEN)
+        if pending.get("candidates") != cands:
+            eprint("release: backups or converted targets changed since the dry-run; "
+                   "re-run release --dry-run")
+            sys.exit(EXIT_TOKEN)
+        jpath = _convert_release_journal_path(state)
+        freed = 0
+        try:
+            for c in cands:
+                if not os.path.isfile(c["backup"]) or os.path.islink(c["backup"]) \
+                        or sha256_file(c["backup"]) != c["src_sha256"] \
+                        or not os.path.isfile(c["target"]) \
+                        or sha256_file(c["target"]) != c["target_sha256"]:
+                    raise IOError("candidate changed before release: %s" % c["id"])
+                _append_release_record(jpath, {
+                    "op": "release", "id": c["id"], "backup": c["backup"],
+                    "src_sha256": c["src_sha256"], "target_sha256": c["target_sha256"],
+                    "status": "pending", "time": time.strftime("%Y-%m-%dT%H:%M:%S")})
+                os.remove(c["backup"])
+                _append_release_record(jpath, {
+                    "op": "release", "id": c["id"], "status": "released",
+                    "time": time.strftime("%Y-%m-%dT%H:%M:%S")})
+                freed += c["bytes"]
+        except OSError as exc:
+            rec["release"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 1,
+                              "error": str(exc)}
+            save_state(state_dir, state)
+            eprint("release: stopped: %s" % exc)
+            sys.exit(1)
+        rec["release"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 0,
+                          "released": len(cands), "bytes": freed}
+        state.pop("pending_release", None)
+        save_state(state_dir, state)
+        print("released %d convert-backup file(s), %.1f MiB freed"
+              % (len(cands), _gil(freed)))
+    finally:
+        release_lock(state_dir, info)
+
+
 # ----------------------------------------------------------------- undo
 
-UNDO_ORDER = ["convert", "sensitive", "organize", "dedup"]  # strictly reverse
+UNDO_ORDER = ["sensitive", "convert", "organize", "dedup"]  # strictly reverse
 
 
 def undo_argv(state, stage, dry):
@@ -4005,6 +5045,12 @@ def cmd_undo(args):
     if args.dry_run and args.confirm:
         eprint("undo: --dry-run and --confirm exclude each other")
         sys.exit(EXIT_USAGE)
+    # #519 item 4: with sensitive last, convert cannot be undone while
+    # sensitive still sits on top of it; undo sensitive first.
+    if args.to == "convert" and stage_undoable(state, "sensitive"):
+        eprint("undo: sensitive is applied after convert; run `undo --to sensitive` "
+               "first (refusing to undo convert while sensitive is applied)")
+        sys.exit(EXIT_USAGE)
     # UNDO-GLOBAL (#211): bare `undo --to STAGE` dry-runs (dry-run default).
     # An explicit `--dry-run` is the same; only `--confirm TOKEN` mutates.
     dry = bool(args.dry_run) or not args.confirm
@@ -4122,7 +5168,10 @@ def build_parser():
     p.add_argument("--dest")
     p.add_argument("--tz")
     p.add_argument("--work")
-    p.add_argument("--work-mode", choices=["copy", "in-place"])
+    p.add_argument("--work-mode", choices=["copy", "in-place", "move"])
+    p.add_argument("--max-new-bytes", dest="max_new_bytes", default=None,
+                   help="convert budget (bytes or KiB/MiB/GiB): forecast/run "
+                        "convert in budgeted batches (default: whole stage)")
     p.add_argument("--reference", action="append", default=[])
     p.add_argument("--min-age", type=float)
     p.add_argument("--skip", action="append", default=[])
@@ -4166,6 +5215,9 @@ def build_parser():
     p.add_argument("--jobs", type=int, default=None,
                    help="intake only: copy N files in parallel (default 1 = serial; "
                         "manifest.jsonl is byte-identical for any N)")
+    p.add_argument("--max-new-bytes", dest="max_new_bytes", default=None,
+                   help="convert only: match the budget used by the dry-run batch "
+                        "(explicit action; never automatic)")
     p.add_argument("--quiet", action="store_true",
                    help="silence stderr progress (children inherit MEDIA_QUIET); "
                         "stdout tokens/dry-run text are unaffected")
@@ -4180,13 +5232,29 @@ def build_parser():
     p.add_argument("stage")
 
     p = sub.add_parser("undo", description="Reverse applied stages strictly reverse "
-                         "(convert -> sensitive -> organize -> dedup, the dedup step "
+                         "(sensitive -> convert -> organize -> dedup, the dedup step "
                          "including its social-stamp sub-step) from the sibling "
                          "journals. Bare `undo --to STAGE` dry-runs (dry-run default); "
                          "only `--confirm TOKEN` mutates. The token binds the journal "
                          "SHA-256s, so a journal changed since the dry-run is refused.")
     p.add_argument("--state", required=True)
     p.add_argument("--to", required=True)
+    p.add_argument("--dry-run", action="store_true",
+                   help="explicit dry-run (default when --confirm is absent)")
+    p.add_argument("--confirm")
+    p.add_argument("--quiet", action="store_true",
+                   help="silence stderr progress (children inherit MEDIA_QUIET); "
+                        "stdout tokens/dry-run text are unaffected")
+
+    p = sub.add_parser("release", description="Explicit release of convert backups "
+                         "(#525): dry-run by default, own confirm token; only files the "
+                         "convert journal recorded as done whose target and backup still "
+                         "match the journaled SHA-256; never automatic.")
+    p.add_argument("--state", required=True)
+    p.add_argument("--what", choices=["convert-backup", "duplicates"],
+                   default="convert-backup")
+    p.add_argument("--include-warned", action="store_true",
+                   help="also release items with a quality warning")
     p.add_argument("--dry-run", action="store_true",
                    help="explicit dry-run (default when --confirm is absent)")
     p.add_argument("--confirm")
@@ -4269,6 +5337,8 @@ def main(argv=None):
         cmd_rescan(args)
     elif args.cmd == "undo":
         cmd_undo(args)
+    elif args.cmd == "release":
+        cmd_release(args)
     elif args.cmd == "report":
         cmd_report(args)
     return 0

@@ -73,6 +73,7 @@ class Harden2(unittest.TestCase):
             dry_bytes = fh.read()
         token = hashlib.sha256(primary_bytes + dry_bytes + stage.encode()).hexdigest()[:8]
         state = {"schema": 1, "tool": "media-consolidate", "version": "0.1.0",
+                 "stage_order": con.STAGE_ORDER,
                  "created": "never", "updated": "never",
                  "config": {"sources": [], "work": os.path.join(base, "work"),
                             "work_mode": "copy", "dest": os.path.join(base, "dest"),
@@ -196,13 +197,14 @@ class Harden2(unittest.TestCase):
             with open(os.path.join(sdir, name), "w", encoding="utf-8") as fh:
                 fh.write("import sys\nprint('stub convert %s ok')\n" % name)
         state_dir = os.path.join(base, "state")
-        pdir = os.path.join(state_dir, "plans", "05-convert")
+        pdir = os.path.join(state_dir, "plans", "04-convert")
         os.makedirs(pdir)
         plan = {"version": 1, "tool_versions": {"python": "stub"},
                 "roots": [], "references": [], "settings": {}, "items": []}
         with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
             json.dump(plan, fh)
         state = {"schema": 1, "tool": "media-consolidate", "version": "0.1.0",
+                 "stage_order": con.STAGE_ORDER,
                  "created": "never", "updated": "never",
                  "config": {"sources": [], "work": os.path.join(base, "work"),
                             "work_mode": "copy", "dest": os.path.join(base, "dest"),
@@ -302,7 +304,7 @@ class Harden2(unittest.TestCase):
         with open(big, "wb") as fh:
             fh.write(b"z" * 100000)
         state_dir = os.path.join(base, "state")
-        pdir = os.path.join(state_dir, "plans", "05-convert")
+        pdir = os.path.join(state_dir, "plans", "04-convert")
         os.makedirs(pdir)
         plan = {"version": 1, "tool_versions": {}, "roots": [], "references": [],
                 "settings": {}, "items": [
@@ -466,6 +468,7 @@ class Harden2(unittest.TestCase):
             dbytes = fh.read()
         token = hashlib.sha256(pbytes + dbytes + b"organize").hexdigest()[:8]
         state = {"schema": 1, "tool": "media-consolidate", "version": "0.1.0",
+                 "stage_order": con.STAGE_ORDER,
                  "created": "never", "updated": "never",
                  "config": {"sources": [{"label": "S", "path": src}],
                             "work": None, "work_mode": "in-place",
@@ -683,6 +686,7 @@ class Harden2(unittest.TestCase):
         with open(os.path.join(state_dir, "consolidate.json"), "w",
                   encoding="utf-8") as fh:
             json.dump({"schema": 1, "tool": "media-consolidate", "version": "0.1.0",
+                       "stage_order": con.STAGE_ORDER,
                        "created": "never", "updated": "never",
                        "config": {"dest": os.path.join(base, "dest"),
                                   "references": [], "tz": "America/Sao_Paulo",
@@ -844,6 +848,14 @@ print("stub dedup scan ok age_skipped=%%d" %% young)
         self.assertTrue(tok, p.stderr[-800:])
         p = self._run_con("apply", "--state", state, "intake", "--confirm", tok)
         self.assertEqual(p.returncode, 0, p.stderr[-800:])
+        # #525: archives are extracted one at a time; continue with the same token
+        for _try in range(5):
+            with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+                _st = json.load(fh)["stages"]["intake"]["status"]
+            if _st == "applied":
+                break
+            p = self._run_con("apply", "--state", state, "intake", "--confirm", tok)
+            self.assertEqual(p.returncode, 0, p.stderr[-800:])
         with open(os.path.join(state, "plans", "00-intake", "plan.json"),
                   encoding="utf-8") as fh:
             plan = json.load(fh)
@@ -996,9 +1008,10 @@ print("restored %d file(s)" % len(recs))
         dest = os.path.join(base, "dest")
         os.makedirs(dest)
         state_dir = os.path.join(base, "state")
-        pdir = os.path.join(state_dir, "plans", "04-sensitive")
+        pdir = os.path.join(state_dir, "plans", "04-convert")
         os.makedirs(pdir)
-        plan = {"schema": 1, "tool": "media-sensitive", "units": []}
+        plan = {"version": 1, "tool_versions": {}, "roots": [], "references": [],
+                "settings": {}, "items": []}
         with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
             json.dump(plan, fh)
         with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
@@ -1007,47 +1020,48 @@ print("restored %d file(s)" % len(recs))
             pbytes = fh.read()
         with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
             dbytes = fh.read()
-        token = hashlib.sha256(pbytes + dbytes + b"sensitive").hexdigest()[:8]
+        token = hashlib.sha256(pbytes + dbytes + b"convert").hexdigest()[:8]
         state = {
             "schema": 1, "tool": "media-consolidate", "version": "0.1.0",
+            "stage_order": con.STAGE_ORDER,
             "created": "never", "updated": "never",
             "config": {"sources": [{"label": "S", "path": dest, "kind": "folder"}],
                        "work": None, "work_mode": "in-place", "dest": dest,
                        "references": [], "tz": "local", "min_age_minutes": 0,
-                       "skills_dirs": [], "stages_selected": ["sensitive"]},
+                       "skills_dirs": [], "stages_selected": ["convert", "sensitive"]},
             "siblings": {}, "tool_versions": {},
             "stages": {
                 "intake": {"status": "skipped"}, "repair": {"status": "skipped"},
                 "dedup": {"status": "skipped"}, "organize": {"status": "skipped"},
-                "sensitive": {
+                "convert": {
                     "status": "dry-run",
                     "dry_run": {"at": "never", "token": token,
-                                "output": "plans/04-sensitive/dryrun.txt"},
+                                "output": "plans/04-convert/dryrun.txt"},
                     "dry_run_argv": [sys.executable, "-c",
                                      "import sys; sys.exit(3)"]},
-                "convert": {"status": "todo"}}}
+                "sensitive": {"status": "todo"}}}
         with open(os.path.join(state_dir, "consolidate.json"), "w",
                   encoding="utf-8") as fh:
             json.dump(state, fh)
-        p = self._run_con("apply", "--state", state_dir, "sensitive",
+        p = self._run_con("apply", "--state", state_dir, "convert",
                           "--confirm", token)
         self.assertEqual(p.returncode, 3, p.stderr[-500:])
         with open(os.path.join(state_dir, "consolidate.json"), encoding="utf-8") as fh:
             saved = json.load(fh)
-        self.assertEqual(saved["stages"]["sensitive"]["status"],
+        self.assertEqual(saved["stages"]["convert"]["status"],
                          "applied-with-refusals")
-        self.assertFalse(con.prev_stages_ok(saved, "convert")[0])
+        self.assertFalse(con.prev_stages_ok(saved, "sensitive")[0])
         p = self._run_con("next", "--state", state_dir)
         self.assertIn("accept", p.stdout.lower())
-        self.assertNotIn("scan convert", p.stdout)
-        p = self._run_con("accept", "--state", state_dir, "sensitive")
+        self.assertNotIn("scan sensitive", p.stdout)
+        p = self._run_con("accept", "--state", state_dir, "convert")
         self.assertEqual(p.returncode, 0, p.stderr[-500:])
         with open(os.path.join(state_dir, "consolidate.json"), encoding="utf-8") as fh:
             saved = json.load(fh)
         self.assertTrue(any(d.get("question") == "partial_refusals"
                             and d.get("answer") == "continue"
-                            for d in saved["stages"]["sensitive"].get("decisions", [])))
-        self.assertTrue(con.prev_stages_ok(saved, "convert")[0])
+                            for d in saved["stages"]["convert"].get("decisions", [])))
+        self.assertTrue(con.prev_stages_ok(saved, "sensitive")[0])
 
     # ------------------------------------------- #478 CONS-DEDUP-SPACE-INPLACE
     def test_dedup_space_inplace_uses_source_volume(self):

@@ -41,7 +41,9 @@ py -I scripts\consolidate.py apply --state STATE intake --confirm TOKEN
 ```
 
 Repita `scan` -> `dry-run` -> pergunta explícita ("Aplicar agora?") ->
-`apply --confirm TOKEN` para cada etapa (repair, dedup, organize, sensitive,
-convert), como em `SKILL.md`. As etapas chamam os scripts irmãos com `py -I`;
+`apply --confirm TOKEN` para cada etapa (repair, dedup, organize, convert,
+sensitive), como em `SKILL.md`. `--work-mode move` é alias do padrão `in-place`
+(mover: as pastas informadas são alteradas); `--work-mode copy` é copiar (intake
+só existe no modo copiar; zips são extraídos um por vez). As etapas chamam os scripts irmãos com `py -I`;
 os modelos da sensitive pedem consentimento próprio (`fetch_models.py` da skill irmã media-sensitive:
 mostre tamanhos/licenças antes de `--yes`).

@@ -2266,11 +2266,11 @@ def docs_audit(base=None):
           "DOC-AUDIT decision-table documents rule N0 (--exclude-list)")
     check("| N0 |" in spec and "--exclude-list FILE" in spec,
           "DOC-AUDIT SPEC documents rule N0 (--exclude-list)")
-    # pipeline order is repair -> dedup -> organize -> sensitive -> convert (references/decisions.md)
+    # pipeline order is repair -> dedup -> organize -> convert -> sensitive (#519)
     check("media-dedup -> media-organize" in spec and "media-organize -> media-dedup" not in spec,
-          "DOC-AUDIT SPEC pipeline is repair -> dedup -> organize -> sensitive -> convert")
+          "DOC-AUDIT SPEC pipeline is repair -> dedup -> organize -> convert -> sensitive")
     check("media-dedup -> media-organize" in skill,
-          "DOC-AUDIT SKILL pipeline is repair -> dedup -> organize -> sensitive -> convert")
+          "DOC-AUDIT SKILL pipeline is repair -> dedup -> organize -> convert -> sensitive")
     # flags that never existed in code are gone from the spec (--jobs used to be
     # one of them; C-PAR #159 implemented it for real, so it is documented now)
     for stale in ("--keep-ac3", "--accept-quality-warnings"):
