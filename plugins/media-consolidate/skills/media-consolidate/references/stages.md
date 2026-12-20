@@ -63,7 +63,9 @@ with the absolute `repair-list.csv` path (sibling scans inherit the caller's cwd
 `scan.py WORK/<label>... --out plans/02-dedup [--reference R...] --min-age M` (sibling skill media-dedup)
 (float minutes). Outputs `plan.json` (schema 2 + manifest), `report.html`,
 `report.csv`, `summary.txt`. Apply adds `--apply` (same `--reference` list);
-losers with sidecars + Live partner go to `WORK/<label>/_duplicados/<rel>`.
+losers with sidecars + Live partner go to `WORK/<label>/_duplicados/<rel>`, unless
+the user explicitly chose `--dedup-exact-action delete` (permanent exact-tier deletion
+after the dry-run list and child confirm token; alias/sidecar/Live protections stay).
 Needs media-dedup on `main` (or `--skills-dir` to it); otherwise `init`
 refuses with the install command unless the stage is skipped (warn: duplicates
 get `_0001` names, no date evidence from copies).
@@ -85,10 +87,15 @@ not consent); the stage question also points to `social_review.csv`, and
 IS the review; `likely` rows never move - without `--only` the sibling
 selects confirmed rows only; dedup runs first because a social move
 only refuses its own file, while a dedup move after a social one would void
-the whole group). `--no-social` opts the stage
-out; a media-dedup without the social scripts degrades to `unsupported`
-(stage still green). `undo --to` chains `social_undo.py` (sibling skill media-dedup; social journal
-first, reverse of apply) and binds both journals in the token.
+the whole group). `--social-action delete|quarantine|skip` chooses the social
+action: delete (permanent, confirmed TikTok/Kwai supported networks only) needs
+the child confirm token from the dry-run and forwards it; quarantine keeps
+`_social_stamp/` with undo; without an explicit choice it skips. `--no-social`
+opts the stage out; a media-dedup without the social scripts degrades to
+`unsupported` (stage still green). `undo --to` chains `social_undo.py` (sibling skill media-dedup; social journal
+first, reverse of apply) and binds both journals in the token; permanent
+deletions are reported as "deleted at the user's request, cannot be restored"
+and the undo continues.
 
 ## 3 organize
 

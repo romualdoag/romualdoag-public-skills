@@ -1234,8 +1234,33 @@ d = os.path.dirname(plan)
 apply = '--apply' in sys.argv
 only = '--only' in sys.argv
 allow = '--allow-unreviewed' in sys.argv
+action = 'quarantine'
+if '--action' in sys.argv:
+    action = sys.argv[sys.argv.index('--action') + 1]
+if action == 'skip':
+    print('skip: 0 stamped videos deleted (0.0 MiB), 0 quarantined, 0 listed as likely')
+    sys.exit(0)
 plan_data = json.load(open(plan))
 todo = [f for f in plan_data.get('files', []) if f.get('tier') == 'confirmed']
+if action == 'delete':
+    if not apply or '--confirm' not in sys.argv:
+        print('Confirmation token: deadbeef')
+        print('PERMANENT DELETION - cannot be undone.')
+        sys.exit(2)
+    moved = 0
+    jf = open(os.path.join(d, 'journal.jsonl'), 'a')
+    try:
+        for f in todo:
+            src = f['path']
+            if os.path.exists(src):
+                os.unlink(src)
+            jf.write(json.dumps({'action': 'delete', 'status': 'deleted',
+                                 'src': src, 'path': src, 'sha256': f.get('sha256')}) + '\\n')
+            moved += 1
+    finally:
+        jf.close()
+    print('%d stamped videos deleted, 0 quarantined' % moved)
+    sys.exit(0)
 if apply and not only and not allow and todo:
     print('REFUSED: --apply without --only would quarantine %d unreviewed '
           'confirmed file(s)' % len(todo))
@@ -1320,10 +1345,25 @@ def _social_stub_skill(base, tag):
     with open(os.path.join(scripts, "social_undo.py"), "w",
               encoding="utf-8") as fh:
         fh.write(_SOCIAL_STUB_UNDO)
-    with open(os.path.join(scripts, "apply.py"), "w", encoding="utf-8") as fh:
-        fh.write("import os,sys\n"
-                 "d=os.path.dirname(sys.argv[1])\n"
-                 "open(os.path.join(d,'journal.jsonl'),'a').write('{\"action\": \"apply\"}\\n')\n"
+    with open(os.path.join(scripts, "apply.py"), "w",
+              encoding="utf-8") as fh:
+        fh.write("import json,os,sys\n"
+                 "args=sys.argv[1:]\n"
+                 "plan=args[0]\n"
+                 "d=os.path.dirname(plan)\n"
+                 "action=None\n"
+                 "if '--exact-action' in args:\n"
+                 "    action=args[args.index('--exact-action')+1]\n"
+                 "if action=='delete':\n"
+                 "    if '--confirm' not in args:\n"
+                 "        print('Confirmation token: c0ffee11')\n"
+                 "        print('PERMANENT DELETION - exact copies cannot be undone.')\n"
+                 "        sys.exit(2)\n"
+                 "    print('0 exact copies deleted (0.0 MiB), 0 quarantined (same), 0 related listed')\n"
+                 "    open(os.path.join(d,'journal.jsonl'),'a').write('{\\\"action\\\": \\\"delete\\\", \\\"status\\\": \\\"deleted\\\", \\\"src\\\": \\\"stub\\\"}\\\\n')\n"
+                 "    print('stub dedup delete apply ok')\n"
+                 "    sys.exit(0)\n"
+                 "open(os.path.join(d,'journal.jsonl'),'a').write('{\\\"action\\\": \\\"apply\\\"}\\\\n')\n"
                  "print('stub dedup apply ok')\n")
     with open(os.path.join(scripts, "undo.py"), "w", encoding="utf-8") as fh:
         fh.write("print('stub dedup undo ok')\n")
@@ -1366,7 +1406,7 @@ def test_dedup_social_subflow(base):
           "consolidate passes --jobs and --cache to social_scan: %r" % social_argv)
     check(cache_path in social_argv,
           "consolidate passes the shared cache path to social_scan: %r" % social_argv)
-    p = con("dry-run", "--state", state, "dedup")
+    p = con("dry-run", "--state", state, "dedup", "--social-action", "quarantine")
     check(p.returncode == 0, "dry-run dedup rc=%d: %s" % (p.returncode, p.stderr[-500:]))
     if p.returncode != 0:
         raise _Abort("dry-run dedup failed")
@@ -1512,6 +1552,59 @@ def _undo211_stub_state(base, tag, stages=("dedup", "organize")):
               encoding="utf-8") as fh:
         json.dump(doc, fh, indent=2, sort_keys=True)
     return state
+
+
+def test_dedup_delete_flags(base):
+    """#555/#558: consolidate forwards --social-action and --dedup-exact-action.
+
+    Dry-run lists the social delete candidates and forwards the child tokens;
+    apply deletes the confirmed stamped video only after the consolidate token
+    yes, and undo chains the social leg without stopping.
+    """
+    src = os.path.join(base, "t-del", "src")
+    os.makedirs(src, exist_ok=True)
+    clip = os.path.join(src, "clip.mp4")
+    with open(clip, "wb") as fh:
+        fh.write(b"stamped-video")
+    dest = os.path.join(base, "t-del", "dest")
+    stub = _social_stub_skill(base, "del")
+    state = init_state(base, "t-del-state", [src], dest,
+                       skips=("repair", "sensitive", "convert"),
+                       extra=("--skills-dir", stub), min_age="0")
+    stage_flow(state, "intake")
+    p = con("scan", "--state", state, "dedup")
+    check(p.returncode == 0, "delete flags: scan dedup rc=%d: %s"
+          % (p.returncode, p.stderr[-500:]))
+    p = con("dry-run", "--state", state, "dedup",
+            "--social-action", "delete", "--dedup-exact-action", "delete")
+    check(p.returncode == 0 and bool(token_of(p)),
+          "delete flags: dry-run rc=%d out=%r" % (p.returncode, (p.stdout or "")[-500:]))
+    out = p.stdout or ""
+    check("PERMANENT DELETION" in out, "delete flags: exact delete warning printed")
+    check("Confirmation token: c0ffee11" in out,
+          "delete flags: exact child token printed")
+    check("Confirmation token: deadbeef" in out,
+          "delete flags: social child token printed")
+    tok = token_of(p)
+    p = con("apply", "--state", state, "dedup", "--confirm", tok or "missing")
+    check(p.returncode == 0, "delete flags: apply rc=%d: %s"
+          % (p.returncode, p.stderr[-500:]))
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        work_clip = os.path.join(json.load(fh)["config"]["work"], "src", "clip.mp4")
+    check(not os.path.exists(work_clip),
+          "delete flags: social delete removed the work copy clip.mp4")
+    check(os.path.exists(clip), "delete flags: copy-mode source untouched")
+    social_j = os.path.join(state, "plans", "02-dedup", "social", "journal.jsonl")
+    recs = [json.loads(x) for x in open(social_j, encoding="utf-8") if x.strip()]
+    check(any(r.get("action") == "delete" for r in recs),
+          "delete flags: social journal recorded the delete")
+    p = con("undo", "--state", state, "--to", "dedup", "--dry-run")
+    check(p.returncode == 0 and "dedup (social-stamp)" in (p.stdout or ""),
+          "delete flags: undo dry-run chains the social leg (rc=%d)" % p.returncode)
+    utok = token_of(p)
+    p = con("undo", "--state", state, "--to", "dedup", "--confirm", utok or "x")
+    check(p.returncode == 0, "delete flags: undo after delete continues (rc=%d: %s)"
+          % (p.returncode, (p.stderr or "")[-300:]))
 
 
 def test_exit_code_contract(base):
@@ -3818,6 +3911,7 @@ def main():
                    test_win_placeholder,
                    test_stale, test_missing_sibling, test_incompatible_sibling,
                    test_stub_dedup_wiring, test_dedup_social_subflow,
+                   test_dedup_delete_flags,
                    test_undo_global_gates,
                    test_exit_code_contract,
                    test_undo_533_partial_convert, test_undo_533_convert_killed,

@@ -28,6 +28,7 @@ import argparse
 import csv
 import json
 import os
+import stat
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -35,10 +36,14 @@ import apply as ap  # noqa: E402 - move/journal primitives (move_file, sha256, .
 import medialib as ml  # noqa: E402
 
 QUARANTINE = "_social_stamp"
+# Networks whose confirmed stamps may be permanently deleted (owner decision).
+# `likely`, experimental/name-only/editor marks and all other networks are
+# never deleted (they keep the review-only behaviour).
+SUPPORTED_NETWORKS = ("tiktok", "kwai")
 
 
 def select(plan_files, only):
-    """(todo, problems): todo = plan file dicts to quarantine."""
+    """(todo, problems): plan file dicts to quarantine."""
     by_path = {f["path"]: f for f in plan_files}
     if not only:
         return [f for f in plan_files if f.get("tier") == "confirmed"], []
@@ -63,6 +68,99 @@ def select(plan_files, only):
         else:
             todo.append(by_path[p])
     return todo, problems
+
+
+def select_delete(plan_files, only):
+    """Only confirmed rows of a supported network are eligible for deletion.
+
+    Returns (todo, problems, skipped): `skipped` names rows that were selected
+    (or present) but are never deletable (likely / unsupported / editor mark).
+    """
+    by_path = {f["path"]: f for f in plan_files}
+    problems = []
+    if not only:
+        wanted = [f for f in plan_files if f.get("tier") == "confirmed"]
+    else:
+        with open(only, newline="", encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+        if not rows or "path" not in [h.strip().lower() for h in rows[0]]:
+            sys.exit("--only: the CSV needs a header with a `path` column (review.csv or labels.csv)")
+        header = [h.strip().lower() for h in rows[0]]
+        pi = header.index("path")
+        if "label" in header:
+            li = header.index("label")
+            names = [r[pi] for r in rows[1:]
+                     if r and len(r) > max(pi, li) and r[li].strip().lower() == "approve"]
+        else:
+            names = [r[pi] for r in rows[1:]
+                     if r and len(r) > pi and by_path.get(r[pi], {}).get("tier") == "confirmed"]
+        wanted = []
+        for p in names:
+            if p not in by_path:
+                problems.append("--only: not a file of this plan: %s" % p)
+            else:
+                wanted.append(by_path[p])
+    todo, skipped = [], []
+    for f in wanted:
+        pf = str(f.get("platform") or "").lower()
+        if f.get("tier") == "confirmed" and pf in SUPPORTED_NETWORKS:
+            todo.append(f)
+        else:
+            skipped.append(f)
+    return todo, problems, skipped
+
+
+def _root_of(path, roots):
+    for root in roots:
+        try:
+            rel = os.path.relpath(path, root)
+        except ValueError:
+            continue  # different drive (native Windows): not under this root
+        if not rel.startswith(".." + os.sep) and rel != "..":
+            return root
+    return None
+
+
+def _regular(path):
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode)
+
+
+def preflight_delete(todo, roots, refs):
+    """[(path, reason)] why the whole delete batch must be refused ([] = safe)."""
+    issues, seen = [], set()
+    for f in todo:
+        src = f["path"]
+        sidecars, side_err = plan_sidecars(f)
+        if side_err:
+            issues.append((src, side_err))
+            sidecars = []
+        if _root_of(src, roots) is None:
+            issues.append((src, "file is outside every scanned root: %s" % src))
+        for r in refs:
+            if ml.path_inside(src, r):
+                issues.append((src, "file is inside a reference folder (never touched): %s" % src))
+        for p, want in [(src, f)] + sidecars:
+            if p in seen:
+                issues.append((p, "two deletions map to the same path: %s" % p))
+            seen.add(p)
+            if ml.photos_library_hit(p):
+                issues.append((p, "refusing a Photos library path: %s" % p))
+            if not _regular(p):
+                issues.append((p, "not a regular file (missing/symlink/junction): %s" % p))
+                continue
+            try:
+                if os.stat(p).st_nlink > 1:
+                    issues.append((p, "file is a hard-link alias (deleting it frees nothing): %s" % p))
+            except OSError:
+                pass
+            why = stale_reason(p, want["size"], want["mtime_ns"], want["sha256"])
+            if why:
+                issues.append((p, why))
+    return issues
 
 
 def _placeholder_refusal(path, st=None):
@@ -124,6 +222,15 @@ def main(argv=None):
                                  allow_abbrev=False)  # #287
     pa.add_argument("plan")
     pa.add_argument("--only", default=None)
+    pa.add_argument("--action", choices=("delete", "quarantine", "skip"), default=None,
+                    help="confirmed supported-network videos: delete is the default answer "
+                         "of the question (permanent, needs --apply --confirm TOKEN from the "
+                         "dry run); quarantine moves to _social_stamp/; without an explicit "
+                         "answer the action is skip")
+    pa.add_argument("--yes", action="store_true",
+                    help="accepted for symmetry; alone it never confirms a permanent delete")
+    pa.add_argument("--confirm", default=None,
+                    help="confirmation token printed by the --action delete dry run")
     pa.add_argument("--allow-unreviewed", action="store_true", default=False,
                     help="with --apply and no --only, quarantine every "
                          "confirmed row sight unseen (default: refused, "
@@ -154,6 +261,102 @@ def main(argv=None):
     ml.refuse_if_photos_library(plan_path, journal, what="plan")
     if a.quarantine:
         ml.refuse_if_photos_library(os.path.abspath(a.quarantine), what="--quarantine")
+
+    action = a.action or "skip"
+    n_likely = sum(1 for f in plan["files"] if f.get("tier") == "likely")
+
+    if action == "delete":
+        todo, problems, skipped = select_delete(plan["files"], os.path.abspath(a.only) if a.only else None)
+        if problems:
+            print("REFUSED:")
+            for p in problems:
+                print("  " + p)
+            return 1
+        # idempotent re-run: files already journaled as deleted are skipped
+        deleted_paths = set()
+        if os.path.exists(journal):
+            for r in ap.read_journal(journal):
+                if r.get("action") == "delete" and r.get("status") == "deleted":
+                    deleted_paths.add(r.get("src"))
+        todo = [f for f in todo if f["path"] not in deleted_paths]
+        if not todo:
+            print("0 stamped videos deleted (0.0 MiB), 0 quarantined, %d listed as likely"
+                  % n_likely)
+            return 0
+        issues = preflight_delete(todo, roots, refs)
+        if issues:
+            print("REFUSED - nothing was deleted:")
+            for where, why in issues[:40]:
+                print("  %s: %s" % (where, why))
+            return 3
+        entries = []
+        for f in todo:
+            entries.append((f["path"], f["sha256"]))
+            sidecars, _err = plan_sidecars(f)
+            for p, want in sidecars:
+                entries.append((p, want["sha256"]))
+        token = ap.confirmation_token("social-delete", entries)
+        total = sum(f.get("size") or 0 for f in todo)
+        print("stamped videos to delete permanently: %d video(s), %.1f MiB"
+              % (len(todo), total / float(1 << 20)))
+        for f in todo:
+            print("  [delete] %s (%.1f MiB) platform=%s score=%s"
+                  % (f["path"], (f.get("size") or 0) / float(1 << 20),
+                     f.get("platform", "?"), f.get("score")))
+            sidecars, _err = plan_sidecars(f)
+            for p, _want in sidecars:
+                print("    + sidecar %s" % p)
+        if skipped:
+            print("  kept (never deleted): %d row(s) not confirmed/supported" % len(skipped))
+        print("PERMANENT DELETION - deleted at the user's request cannot be undone.")
+        print("Confirmation token: %s" % token)
+        if not a.apply or not a.confirm:
+            print("Not deleted. To delete, re-run with --apply --confirm %s" % token)
+            return 2
+        if a.confirm != token:
+            print("REFUSED: missing or wrong confirmation token. Nothing was deleted.")
+            return 1
+        jf = open(journal, "a", encoding="utf-8")
+        done = 0
+        try:
+            for f in todo:
+                src = f["path"]
+                issues = preflight_delete([f], roots, refs)
+                if issues:
+                    print("REFUSED before %s: %s" % (src, issues[0][1]))
+                    return 3
+                sidecars, _err = plan_sidecars(f)
+                sides = [{"path": p, "size": want.get("size"), "sha256": want.get("sha256")}
+                         for p, want in sidecars]
+                platform = f.get("platform")
+                base = {"action": "delete", "unit": "social:" + src, "role": "social-stamp",
+                        "src": src, "path": src, "sha256": f["sha256"], "size": f["size"],
+                        "tier": f.get("tier"), "platform": platform, "network": platform,
+                        "score": f.get("score"), "reason": f.get("reason"),
+                        "evidence": f.get("evidence"), "sidecars": sides, "time": ap.now()}
+                ap._journal_write(jf, dict(base, status="deleting"))
+                for p, _want in sidecars:
+                    if os.path.lexists(p):
+                        os.unlink(p)
+                os.unlink(src)
+                ap._journal_write(jf, dict(base, status="deleted", time=ap.now()))
+                root = _root_of(src, roots)
+                if root:
+                    ap.prune_empty(os.path.dirname(src), root)
+                done += 1
+                print("deleted %s" % src)
+        finally:
+            jf.close()
+        write_mapping(journal)
+        print("%d stamped videos deleted (%.1f MiB), 0 quarantined, %d listed as likely"
+              % (done, total / float(1 << 20), n_likely))
+        return 0
+
+    if action == "skip":
+        todo, problems = [], []
+        print("skip: 0 stamped videos deleted (0.0 MiB), 0 quarantined, %d listed as likely"
+              % n_likely)
+        return 1 if problems else 0
 
     todo, problems = select(plan["files"], os.path.abspath(a.only) if a.only else None)
     if problems:
@@ -263,14 +466,20 @@ def main(argv=None):
             jf.close()
     print("%s: %d file(s) quarantined, %d refused"
           % ("would quarantine" if not a.apply else "done", done, len(refused)))
+    if a.apply and action == "quarantine":
+        print("%d stamped videos deleted (0.0 MiB), %d quarantined, %d listed as likely"
+              % (0, done, n_likely))
     return 3 if refused else 0
 
 
 def write_mapping(journal):
     status = {}
+    deleted = []
     for r in ap.read_journal(journal):
         if r.get("action") == "apply":
             status[r["dst"]] = ("quarantined", r)
+        elif r.get("action") == "delete" and r.get("status") == "deleted":
+            deleted.append(r)
         elif r.get("action") == "undo" and r["dst"] in status:
             status[r["dst"]] = ("restored", status[r["dst"]][1])
     with open(os.path.join(os.path.dirname(journal), "mapping.csv"), "w",
@@ -280,6 +489,10 @@ def write_mapping(journal):
         for dst, (st, r) in status.items():
             w.writerow([r["src"], dst, r["sha256"], r.get("tier", ""),
                         r.get("platform", ""), r["time"], st])
+        for r in deleted:
+            w.writerow([r.get("src", r.get("path")), "", r.get("sha256", ""),
+                        r.get("tier", ""), r.get("platform", ""), r.get("time", ""),
+                        "deleted"])
 
 
 if __name__ == "__main__":

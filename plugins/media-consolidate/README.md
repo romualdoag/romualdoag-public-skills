@@ -11,7 +11,9 @@ report e undo global), com testes sintéticos.
 > English: one entry point that consolidates photo/video dumps into a single
 > deduplicated, correctly dated library. Repair -> dedup -> organize ->
 > convert -> sensitive, with a user checkpoint before every stage.
-> Plan -> dry-run token -> apply; full reverse undo; never deletes.
+> Plan -> dry-run token -> apply; full reverse undo; deletes exact copies or
+> confirmed supported-network stamps only after an explicit user choice + token
+> (quarantine is reversible).
 
 ## Exemplo
 
@@ -43,9 +45,13 @@ apply --confirm TOKEN -> ... -> report
   conferência (a skill nunca apaga fontes). O intake só existe no modo copiar.
 - **Cada etapa precisa de um sim explícito seu.** O `dry-run` imprime um
   TOKEN; sem ele (ou com um TOKEN velho, de outro plano ou de outra etapa)
-  nada é aplicado. No dedup, o `dry-run` também imprime a lista de vídeos
-  `confirmed` do selo social que iriam para `_social_stamp/`: mostre essa
-  lista antes de pedir o sim (um sim antes de ver a lista não vale).
+  nada é aplicado. No dedup, o `dry-run` também imprime a lista completa de
+  vídeos `confirmed` do selo social e, quando você escolhe apagar, a lista de
+  exclusão permanente: mostre tudo antes de pedir o sim (um sim antes de ver a
+  lista não vale). `--dedup-exact-action` e `--social-action` aceitam
+  `delete|quarantine|skip`: apagar é definitivo e só com escolha explícita sua
+  + token próprio do dry-run; sem escolha explícita, exact vai para
+  `_duplicados/` e selos são pulados; quarentena é sempre reversível (`undo`).
 - **Datas e duplicatas são decididas pelas skills irmãs**, nunca por esta:
   ela só chama os scripts delas e confere os planos (versão e esquema).
 - **Datas duvidosas vão para `_revisar/`** com o nome original, e a conversão

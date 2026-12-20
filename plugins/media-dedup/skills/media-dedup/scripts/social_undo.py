@@ -45,6 +45,12 @@ def main(argv=None):
         return 2
     journal = os.path.abspath(journal)
     recs = ap.read_journal(journal)
+    deleted = {}
+    for r in recs:
+        if r.get("action") == "delete" and r.get("src"):
+            if r.get("status") == "deleted" or (
+                    r.get("status") == "deleting" and not os.path.lexists(r["src"])):
+                deleted[r["src"]] = r
     units = {}
     for r in ap.live_records(recs).values():
         units.setdefault(r["unit"], []).append(r)
@@ -106,6 +112,10 @@ def main(argv=None):
     print("%s: %d unit(s), %d file(s)" % ("would restore" if dry else "restored", ok_units, ok_files))
     for b in bad:
         print("  " + b)
+    if deleted:
+        print("deleted at the user's request, cannot be restored: %d file(s)" % len(deleted))
+        for p in sorted(deleted):
+            print("  " + p)
     return 1 if bad else 0
 
 

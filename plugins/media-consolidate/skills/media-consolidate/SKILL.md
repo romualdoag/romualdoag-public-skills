@@ -1,6 +1,6 @@
 ---
 name: media-consolidate
-description: Consolidate several photo/video dumps (Google Takeout, Apple Photos exports, old backups, phone dumps) into one deduplicated, correctly dated library by running the sibling skills in a fixed order with a user checkpoint before every stage. Use when the user wants to merge or consolidate libraries. Plan, dry-run token, apply, full reverse undo; never deletes. Refuses `*.photoslibrary` bundles by path name alone (no tool contact) and gives the export steps.
+description: Consolidate several photo/video dumps (Google Takeout, Apple Photos exports, old backups, phone dumps) into one deduplicated, correctly dated library by running the sibling skills in a fixed order with a user checkpoint before every stage. Use when the user wants to merge or consolidate libraries. Plan, dry-run token, apply, full reverse undo; deletes exact copies or confirmed supported-network stamps only after an explicit user choice and dry-run token (quarantine is the reversible option). Refuses `*.photoslibrary` bundles by path name alone (no tool contact) and gives the export steps.
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; native Windows runs the Python flow with `py -I` (the combined doctor and the bash installer/prerequisite scripts need bash: use WSL/Git Bash or follow `references/quickstart-windows.md`).
 metadata:
@@ -25,7 +25,9 @@ its own** - no hashing for similarity, no date reading, no decoding, no
 classification, no conversion. Every media decision is made by a sibling
 script called through `subprocess` (argument list, never `shell=True`). It
 **never auto-applies** (each mutation needs the confirmation token that only
-the stage's own dry-run prints), **never deletes** user media, and the only
+the stage's own dry-run prints), **never deletes on its own** (exact copies or
+confirmed supported-network stamps are deleted only when the user explicitly
+chooses delete and confirms the dry-run token; quarantine is reversible), and the only
 files it writes itself are its state folder plus, in copy mode, the verified
 copies of the sources.
 
@@ -99,20 +101,14 @@ consolidate.py apply --state STATE STAGE --confirm TOKEN [--quiet]
 consolidate.py report --state STATE            # final counts, journals, cleanup hints
 ```
 
-Before asking the apply question for dedup, show the full social-stamp
-`confirmed` file list printed by the dry-run (or read it from
-`plans/02-dedup/dryrun.txt` if the output was truncated); a yes given before
-the user saw which files would move is not a yes.
+Before asking the apply question for dedup, show the full social-stamp `confirmed` file list printed by the dry-run (or read it from `plans/02-dedup/dryrun.txt` if stdout was truncated) and, when exact/social deletion is chosen, the full permanent-deletion list and warning; a yes given before the user saw which files would change is not a yes. Pass `--dedup-exact-action delete|quarantine|skip` and `--social-action delete|quarantine|skip` on the dedup dry-run (defaults without an explicit answer: exact quarantines, stamps skip); deletion needs the user's explicit choice.
 
 Stage questions: intake - copy into the work area? repair - N files look broken: repair now (playbook per
 file) or continue as-is? dedup - walk a sample of groups in `report.html`; keepers OK? any folder as reference?
-social-stamp (dedup sub-step) - after showing the full dry-run list of the N `confirmed` stamps and
-`social_review.csv`: N confirmed stamps move to `_social_stamp/` on your yes, M `likely` only ever listed
-(never moved by the pipeline; `--no-social` opts out)? organize - review list -> `recover_dates.py` (sibling skill media-organize) ->
-approve dates (overrides) -> re-scan -> apply? convert - accept the recorded defaults (replace, AAC, keep interlaced, warn on low quality)?
+social-stamp (dedup sub-step) - after showing the full dry-run list of the N `confirmed` stamps and `social_review.csv`: delete them permanently (default answer, cannot be undone), quarantine to `_social_stamp/` with undo, or skip; M `likely` only ever listed (never moved or deleted by the pipeline; `--no-social` opts out)? organize - review list -> `recover_dates.py` (sibling skill media-organize) -> approve dates (overrides) -> re-scan -> apply? convert - accept the recorded defaults (replace, AAC, keep interlaced, warn on low quality)?
 sensitive - model download consent (AGPL disclosed), disposition (rename pre-selected), tiers.
 
-10. **Final report**: counts per stage (dedup includes the social-stamp sub-step counts), where journals are, what can be undone, `space_used` (bytes/files for `_duplicados/`, convert backup, working area and how to free each with the explicit `release` commands), what the user may delete by hand later (`WORK`, `_social_stamp`), and that nothing was deleted.
+10. **Final report**: counts per stage (dedup includes the social-stamp sub-step counts), where journals are, what can be undone, `space_used` (bytes/files for `_duplicados/`, convert backup, working area and how to free each with the explicit `release` commands), what the user may delete by hand later (`WORK`, `_social_stamp`), and which files were permanently deleted at the user's request (if any; otherwise say nothing was deleted).
 
 ## Reference
 
