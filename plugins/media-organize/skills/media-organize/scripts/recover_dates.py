@@ -8,8 +8,9 @@ Usage:
 --jobs N (default: CPUs; 1 = serial): match N review rows in parallel
 (threads) and read exiftool chunks in parallel. Rows are independent;
 results are collected in review.csv order and recovery.csv is written
-serially, so recovery.csv/stdout are identical for any N. A `--sheets`
-contact sheet is still rendered serially (two rows can share a file name).
+serially, so recovery.csv/stdout are identical for any N. `--sheets`
+contact sheets are rendered serially; each row gets its own unique sheet
+name (row index + sanitised basename), so equal basenames never collide.
 --jobs 0 is refused.
 
 For every row of PLAN_DIR/review.csv it gathers:
@@ -93,6 +94,12 @@ def _default_jobs():
     return max(1, n)
 
 
+def _usage(msg):
+    """Usage error: stderr message and exit 2 (SKILL.md exit-code table)."""
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
 def _parse_jobs(value):
     """--jobs value: default CPUs; 1 = serial. Refuses 0/negative/non-integer."""
     if value is None:
@@ -100,9 +107,9 @@ def _parse_jobs(value):
     try:
         n = int(value)
     except (TypeError, ValueError):
-        sys.exit("--jobs needs an integer >= 1")
+        _usage("--jobs needs an integer >= 1")
     if n < 1:
-        sys.exit("--jobs must be >= 1")
+        _usage("--jobs must be >= 1")
     return n
 
 
@@ -386,6 +393,18 @@ def contact_sheet(path, is_video, out_jpg):
     return out_jpg if os.path.exists(out_jpg) else ""
 
 
+def sheet_path(plan_dir, index, src_path):
+    """Unique, deterministic contact-sheet path for one review row.
+
+    Row index in review.csv order + sanitised basename: two items with the
+    same basename in different folders never overwrite each other, on case-
+    insensitive filesystems either, and no full path is leaked into the name.
+    """
+    base = os.path.basename(src_path)
+    base = "".join("_" if (c in '/\\:*?"<>|' or ord(c) < 32) else c for c in base)
+    return os.path.join(plan_dir, "sheets", "%04d_%s.jpg" % (index, base))
+
+
 def _match_row(r, ctx):
     """Match one review row against every evidence source (worker: no prints,
     no file writes, read-only access to ctx).
@@ -531,33 +550,44 @@ def main():
     i = 1
     tzname, use_ocr, sheets, jobs_arg = "local", True, False, None
     while i < len(a):
-        if a[i] == "--search":
+        tok = a[i]
+        if tok == "--search":
             i += 1
+            before = len(search)
             while i < len(a) and not a[i].startswith("--"):
                 search.append(os.path.abspath(a[i]))
                 i += 1
+            if len(search) == before:
+                _usage("--search needs at least one folder or dedup plan")
             continue
-        if a[i] == "--tz":
+        if tok == "--tz":
+            if i + 1 >= len(a) or a[i + 1].startswith("--"):
+                _usage("--tz needs a timezone name")
             tzname = a[i + 1]
             i += 2
             continue
-        if a[i] == "--jobs":
-            try:
-                jobs_arg = a[i + 1]
-            except IndexError:
-                sys.exit("--jobs needs an integer >= 1")
+        if tok == "--jobs":
+            if i + 1 >= len(a) or a[i + 1].startswith("--"):
+                _usage("--jobs needs an integer >= 1")
+            jobs_arg = a[i + 1]
             i += 2
             continue
-        if a[i] == "--no-ocr":
+        if tok == "--no-ocr":
             use_ocr = False
-        if a[i] == "--sheets":
+            i += 1
+            continue
+        if tok == "--sheets":
             sheets = True
-        i += 1
+            i += 1
+            continue
+        if tok.startswith("--"):
+            _usage("unknown option %s" % tok)
+        _usage("unexpected argument %s" % tok)
     jobs = _parse_jobs(jobs_arg)
     try:
         tz = ml.tzinfo(tzname)
     except (ValueError, RuntimeError) as exc:
-        sys.exit(str(exc))
+        _usage(str(exc))
     plan = json.load(open(os.path.join(plan_dir, "plan.json"), encoding="utf-8"))
     rows = list(csv.DictReader(open(os.path.join(plan_dir, "review.csv"), encoding="utf-8")))
     rows = [r for r in rows if r["status"] in ("suspicious", "undated", "low-confidence")]
@@ -684,9 +714,9 @@ def main():
     if sheets:
         progress("recover 4/4 sheets", 0, len(rows))
     # O-PAR (#162): rows are independent (own probes/OCR/resolve), so they
-    # match in threads; the contact sheet stays serial (two rows can share a
-    # file name) and every progress line is emitted back in review.csv order,
-    # so recovery.csv/stdout are identical for any N.
+    # match in threads; contact sheets stay serial and each row gets its own
+    # deterministic name (sheet_path), and every progress line is emitted back
+    # in review.csv order, so recovery.csv/stdout are identical for any N.
     ctx = {"search_dirs": search_dirs, "by_size": by_size, "vid_meta": vid_meta,
            "folder_dates": folder_dates, "use_ocr": use_ocr,
            "dedup_members": dedup_members, "dedup_meta": dedup_meta,
@@ -706,9 +736,7 @@ def main():
         if sheets:
             parts = dict(parts)
             parts["sheet"] = contact_sheet(parts["path"], parts["_is_video"],
-                                           os.path.join(plan_dir, "sheets",
-                                                        os.path.basename(parts["path"])
-                                                        + ".jpg"))
+                                           sheet_path(plan_dir, _ri, parts["path"]))
             progress("recover 4/4 sheets", _ri, len(rows))
         parts = {k: v for k, v in parts.items() if not k.startswith("_")}
         out_rows.append(parts)

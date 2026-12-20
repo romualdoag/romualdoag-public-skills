@@ -18,7 +18,7 @@ Typical cases:
 | Date printed in the picture | OCR (`ffmpeg` with the `ocr` filter - Homebrew `ffmpeg-full`) on the first seconds of videos / on images; dd/mm/yyyy and yyyy-mm-dd | medium |
 | Name | Unix timestamps (`RPReplay_Final…`), camera patterns | medium |
 | Neighbours | date range of good files in the same source folder/album | hint only |
-| Visual | `--sheets`: 6-frame contact sheet per item for the agent/user to recognise the event (season, place, people, devices) | user-confirmed |
+| Visual | `--sheets`: 6-frame contact sheet per item for the agent/user to recognise the event (season, place, people, devices); each review row gets its own deterministic file (`<row>_<basename>.jpg`), so equal basenames never collide | user-confirmed |
 | Plausibility | earliest year the format allows (see date-sources.md) | rules out only |
 
 Also worth asking the user for: the Google Takeout of the account (the json

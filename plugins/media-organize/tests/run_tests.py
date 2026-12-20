@@ -3592,6 +3592,281 @@ def dedup_fixes_tests(w):
     return r
 
 
+def redone_471_tests(w):
+    """#471: apply -> undo -> apply re-applies (done_dst is last-wins)."""
+    r = {}
+    for mode in ("copy", "move"):
+        lib, dest, out = f"{w}/r471_{mode}lib", f"{w}/r471_{mode}dest", f"{w}/r471_{mode}out"
+        for i, dto in enumerate(("2020:01:02 10:00:00", "2020:01:03 10:00:05")):
+            p = f"{lib}/P{i}.jpg"
+            jpg(p)
+            exif(p, f"-DateTimeOriginal={dto}")
+        plan, _ = run_scan(lib, dest, out)
+        n = len(plan["operations"])
+        p1 = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+                 "--mode", mode, "--apply"])
+        p2 = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+                 "--mode", mode, "--apply"])
+        ru = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{out}/journal.jsonl"])
+        dest_after_undo = tree(dest)
+        p3 = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+                 "--mode", mode, "--apply"], ok=False)
+        want = sorted(_rel(o["dst"], dest) for o in plan["operations"])
+        got = sorted(k.replace(os.sep, "/") for k in tree(dest))
+        r[f"471 {mode} first apply applies files"] = (
+            n == 2 and p1.returncode == 0 and f"applied: {n} group(s), {n} file(s)" in p1.stdout)
+        r[f"471 {mode} second apply without undo is a no-op"] = (
+            p2.returncode == 0 and "applied: 0 group(s), 0 file(s)" in p2.stdout)
+        r[f"471 {mode} undo reverts files"] = (ru.returncode == 0 and dest_after_undo == [])
+        r[f"471 {mode} apply after undo reapplies every file"] = (
+            p3.returncode == 0 and f"applied: {n} group(s), {n} file(s)" in p3.stdout
+            and got == want)
+        if mode == "move":
+            r["471 move reapply leaves originals moved out"] = all(
+                not os.path.exists(o["src"]) for o in plan["operations"])
+        mp = open(f"{out}/mapping.csv", encoding="utf-8").read().splitlines()
+        r[f"471 {mode} mapping.csv matches the re-applied files"] = (
+            len(mp) == n + 1 and all(_rel(o["dst"], dest) in open(
+                f"{out}/mapping.csv", encoding="utf-8").read().replace(os.sep, "/")
+                for o in plan["operations"]))
+    return r
+
+
+def undo_wal_472_tests(w):
+    """#472: undo WAL before mutation, converged rerun, gone disarmed, mode-aware state."""
+    import importlib.util as _ilu
+    r = {}
+
+    def armed_dsts(recs):
+        armed = {}
+        for rec in recs:
+            if rec.get("action") == "apply" and rec.get("dst"):
+                armed[rec["dst"]] = rec
+            elif rec.get("action") == "undo" and rec.get("dst") in armed:
+                del armed[rec["dst"]]
+        return armed
+
+    spec = _ilu.spec_from_file_location("u472_apply", os.path.join(SCRIPTS, "apply.py"))
+    assert spec is not None and spec.loader is not None
+    ap = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(ap)
+    spec_u = _ilu.spec_from_file_location("u472_undo", os.path.join(SCRIPTS, "undo.py"))
+    assert spec_u is not None and spec_u.loader is not None
+    um = _ilu.module_from_spec(spec_u)
+    spec_u.loader.exec_module(um)
+
+    lib, dest, out = f"{w}/u472lib", f"{w}/u472dest", f"{w}/u472out"
+    for i, dto in enumerate(("2021:02:03 10:00:00", "2021:02:04 10:00:05")):
+        p = f"{lib}/P{i}.jpg"
+        jpg(p)
+        exif(p, f"-DateTimeOriginal={dto}")
+    plan, _ = run_scan(lib, dest, out)
+    n = len(plan["operations"])
+    before_lib = tree(lib)
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+        "--mode", "copy", "--apply"])
+    jr = f"{out}/journal.jsonl"
+    # kill right after the first revert mutation: intentions must already be fsync'd
+    prev = os.environ.get("MEDIA_ORGANIZE_UNDO_KILL_AFTER")
+    os.environ["MEDIA_ORGANIZE_UNDO_KILL_AFTER"] = "1"
+    try:
+        rk = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", jr, "--jobs", "1"], ok=False)
+    finally:
+        if prev is None:
+            os.environ.pop("MEDIA_ORGANIZE_UNDO_KILL_AFTER", None)
+        else:
+            os.environ["MEDIA_ORGANIZE_UNDO_KILL_AFTER"] = prev
+    after_kill = [json.loads(x) for x in open(jr, encoding="utf-8") if x.strip()]
+    pend = [x for x in after_kill if x.get("action") == "pending" and x.get("dir") == "undo"]
+    r["472 undo kill seam exits 1"] = rk.returncode == 1
+    r["472 killed undo left pending dir=undo fsync'd for every op"] = len(pend) == n
+    r["472 killed undo mutated before any completion line"] = (
+        len(tree(dest)) == n - 1 and not any(x.get("action") == "undo" for x in after_kill))
+    # rerun converges: everything reverted, no pending, no armed dst
+    ru = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", jr, "--jobs", "1"])
+    final = [json.loads(x) for x in open(jr, encoding="utf-8") if x.strip()]
+    r["472 rerun undo exits 0 and restores everything"] = (
+        ru.returncode == 0 and tree(dest) == [] and tree(lib) == before_lib)
+    r["472 rerun leaves no uncovered pending"] = (
+        not ap.uncovered_pendings(final)
+        and not any(x.get("action") == "pending" for x in final))
+    r["472 rerun leaves no armed dst"] = armed_dsts(final) == {}
+    rf = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out}/plan.json",
+             "--mode", "copy", "--apply"])
+    r["472 apply after recovered undo works"] = (
+        rf.returncode == 0 and f"applied: {n} group(s), {n} file(s)" in rf.stdout)
+
+    # already-gone target still journals undo and disarms the dst
+    lib2, dest2, out2 = f"{w}/u472glib", f"{w}/u472gdest", f"{w}/u472gout"
+    jpg(f"{lib2}/G.jpg")
+    exif(f"{lib2}/G.jpg", "-DateTimeOriginal=2021:03:04 05:06:07")
+    plan2, _ = run_scan(lib2, dest2, out2)
+    sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out2}/plan.json",
+        "--mode", "copy", "--apply"])
+    dst2 = plan2["operations"][0]["dst"]
+    os.remove(dst2)
+    ru2 = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{out2}/journal.jsonl"])
+    recs2 = [json.loads(x) for x in open(f"{out2}/journal.jsonl", encoding="utf-8") if x.strip()]
+    r["472 already-gone dst is journaled and disarmed"] = (
+        ru2.returncode == 0 and "already gone" in ru2.stdout
+        and any(x.get("action") == "undo" and x.get("dst") == dst2 for x in recs2)
+        and armed_dsts(recs2) == {})
+    rf2 = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out2}/plan.json",
+              "--mode", "copy", "--apply"])
+    r["472 apply works after already-gone undo"] = (
+        rf2.returncode == 0 and "applied: 1 group(s), 1 file(s)" in rf2.stdout
+        and os.path.isfile(dst2))
+
+    # unit: pending dir=undo in copy mode with dst+src present is remove-dst
+    base = f"{w}/u472unit"
+    os.makedirs(base, exist_ok=True)
+    usrc, udst = f"{base}/src.jpg", f"{base}/dst.jpg"
+    with open(usrc, "wb") as fh:
+        fh.write(b"copy-bytes")
+    with open(udst, "wb") as fh:
+        fh.write(b"copy-bytes")
+    urec = {"action": "pending", "dir": "undo", "mode": "copy", "src": usrc,
+            "dst": udst, "dest_root": base, "sha256": hashlib.sha256(b"copy-bytes").hexdigest()}
+    op, _note = um._pending_state(urec)
+    r["472 _pending_state copy undo with dst+src present returns remove-dst"] = op == "remove-dst"
+    with open(udst, "wb") as fh:
+        fh.write(b"changed")
+    op2, _note2 = um._pending_state(urec)
+    r["472 _pending_state copy undo keeps a changed dst"] = op2 == "impossible"
+
+    # unit: compact drops a later no-trace pending even when an earlier apply exists
+    cbase = f"{w}/u472compact"
+    os.makedirs(cbase, exist_ok=True)
+    csrc, cdst = f"{cbase}/src.jpg", f"{cbase}/dst.jpg"
+    with open(csrc, "wb") as fh:
+        fh.write(b"compact-bytes")
+    cjr = f"{cbase}/journal.jsonl"
+    with open(cjr, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"action": "apply", "mode": "copy", "src": csrc,
+                             "dst": cdst, "dest_root": cbase, "sha256": "x",
+                             "time": "2026-01-01T00:00:00"}) + "\n")
+        fh.write(json.dumps({"action": "pending", "dir": "undo", "mode": "copy",
+                             "src": csrc, "dst": cdst, "dest_root": cbase,
+                             "time": "2026-01-01T00:00:01"}) + "\n")
+    dropped = ap.compact_covered_pendings(cjr)
+    crecs = [json.loads(x) for x in open(cjr, encoding="utf-8") if x.strip()]
+    r["472 compact drops later no-trace pending after an earlier apply"] = (
+        dropped >= 1 and not any(x.get("action") == "pending" for x in crecs))
+    return r
+
+
+def sheets_collision_473_tests(w):
+    """#473: --sheets gives every review row its own contact sheet."""
+    r = {}
+    lib = f"{w}/s473lib"
+    colors = {"libA": "red", "libB": "blue", "libC": "green"}
+    for sub, color in colors.items():
+        jpg(f"{lib}/{sub}/IMG_0001.png", color)
+    run_scan(lib, f"{w}/s473dest", f"{w}/s473plan")
+    sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", f"{w}/s473plan",
+        "--tz", TZ, "--no-ocr", "--sheets"])
+    rec = list(csv.DictReader(open(f"{w}/s473plan/recovery.csv", encoding="utf-8")))
+    sheets = [x["sheet"] for x in rec]
+    r["473 --sheets renders one distinct sheet per review row"] = (
+        len(rec) == 3 and len(sheets) == 3 and len(set(sheets)) == 3
+        and all(s and os.path.isfile(s) for s in sheets))
+    bases = [os.path.basename(s) for s in sheets]
+    r["473 sheet names are unique case-insensitively and keep the basename"] = (
+        len({b.lower() for b in bases}) == 3 and all(b.endswith("IMG_0001.png.jpg") for b in bases))
+    if shutil.which("ffmpeg"):
+        def rgb1(path):
+            pp = subprocess.run(["ffmpeg", "-v", "error", "-i", path, "-vf", "scale=1:1",
+                                 "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                                capture_output=True)
+            return pp.stdout[:3]
+        okc = True
+        for row in rec:
+            norm = row["path"].replace(os.sep, "/")
+            key = next((k for k in colors if f"/{k}/" in norm), "")
+            rgb = rgb1(row["sheet"]) if row["sheet"] else b""
+            if len(rgb) != 3:
+                okc = False
+            elif key == "libA":
+                okc = okc and rgb[0] > 140 and rgb[1] < 100 and rgb[2] < 100
+            elif key == "libB":
+                okc = okc and rgb[2] > 140 and rgb[0] < 100 and rgb[1] < 100
+            else:
+                okc = okc and key == "libC" and rgb[1] > 80 and rgb[0] < 100 and rgb[2] < 100
+        r["473 each sheet shows its own item (colour match)"] = okc
+    else:
+        r["473 each sheet shows its own item (ffmpeg absent: colour check skipped)"] = True
+    return r
+
+
+def cli_usage_474_tests(w):
+    """#474: bad flags/values exit 2 with a stderr message and no traceback."""
+    r = {}
+    lib, dest, plan_dir = f"{w}/c474lib", f"{w}/c474dest", f"{w}/c474plan"
+    jpg(f"{lib}/undated.jpg")
+    run_scan(lib, dest, plan_dir)
+    plan_json = f"{plan_dir}/plan.json"
+    journal = f"{w}/c474journal.jsonl"
+    open(journal, "w", encoding="utf-8").close()
+    cases = [
+        ("recover --bogus", ["recover_dates.py", plan_dir, "--bogus"], "unknown option"),
+        ("recover --noocr", ["recover_dates.py", plan_dir, "--noocr"], "unknown option"),
+        ("recover --sheet", ["recover_dates.py", plan_dir, "--sheet"], "unknown option"),
+        ("recover --tz missing", ["recover_dates.py", plan_dir, "--tz"],
+         "--tz needs a timezone name"),
+        ("recover --search missing", ["recover_dates.py", plan_dir, "--search"],
+         "--search needs at least one"),
+        ("recover --jobs abc", ["recover_dates.py", plan_dir, "--jobs", "abc"],
+         "--jobs needs an integer"),
+        ("recover --jobs 0", ["recover_dates.py", plan_dir, "--jobs", "0"],
+         "--jobs must be >= 1"),
+        ("recover --tz invalid", ["recover_dates.py", plan_dir, "--tz", "Not/AZone"], ""),
+        ("scan --bogus", ["scan.py", lib, "--dest", dest, "--out", f"{w}/c474o2",
+                          "--bogus"], "unknown option"),
+        ("scan --min-age abc", ["scan.py", lib, "--dest", dest, "--out", f"{w}/c474o3",
+                                "--min-age", "abc"], "--min-age needs a number"),
+        ("scan --tz missing", ["scan.py", lib, "--dest", dest, "--out", f"{w}/c474o4",
+                               "--tz"], "--tz needs a value"),
+        ("scan --tz invalid", ["scan.py", lib, "--dest", dest, "--out", f"{w}/c474o5",
+                               "--tz", "Not/AZone"], ""),
+        ("scan --layout foo", ["scan.py", lib, "--dest", dest, "--out", f"{w}/c474o6",
+                               "--layout", "foo"], "--layout must be year or keep"),
+        ("apply --limit abc", ["apply.py", plan_json, "--limit", "abc"],
+         "--limit needs an integer"),
+        ("apply --limit missing", ["apply.py", plan_json, "--limit"],
+         "--limit needs a value"),
+        ("apply --mode foo", ["apply.py", plan_json, "--mode", "foo"],
+         "--mode must be copy or move"),
+        ("apply --mode missing", ["apply.py", plan_json, "--mode"],
+         "--mode needs a value"),
+        ("apply --jobs abc", ["apply.py", plan_json, "--jobs", "abc"],
+         "--jobs needs an integer"),
+        ("apply --jobs 0", ["apply.py", plan_json, "--jobs", "0"],
+         "--jobs must be >= 1"),
+        ("apply --bogus", ["apply.py", plan_json, "--bogus"], "unknown option"),
+        ("undo --jobs 0", ["undo.py", journal, "--jobs", "0"], "--jobs must be >= 1"),
+        ("undo --jobs abc", ["undo.py", journal, "--jobs", "abc"],
+         "--jobs needs an integer"),
+        ("undo --jobs missing", ["undo.py", journal, "--jobs"], "--jobs needs an integer"),
+        ("undo --bogus", ["undo.py", journal, "--bogus"], "unknown option"),
+    ]
+    for label, argv, want in cases:
+        p = sh([sys.executable, "-I", f"{SCRIPTS}/{argv[0]}"] + argv[1:], ok=False)
+        combined = p.stdout + p.stderr
+        r[f"474 {label} exits 2 without traceback"] = (
+            p.returncode == 2 and "Traceback" not in combined
+            and (not want or want in p.stderr))
+    # valid flags keep working
+    pr = sh([sys.executable, "-I", f"{SCRIPTS}/recover_dates.py", plan_dir,
+             "--tz", TZ, "--no-ocr", "--jobs", "1"])
+    pa = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", plan_json,
+             "--mode", "copy", "--limit", "1", "--jobs", "1"])
+    pu = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", journal,
+             "--dry-run", "--jobs", "1"])
+    r["474 valid flags still work (recover/apply/undo)"] = (
+        pr.returncode == 0 and pa.returncode == 0 and pu.returncode == 0)
+    return r
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
@@ -3851,6 +4126,10 @@ def main():
     loops.update(oprogress_tests(w))
     loops.update(opar_tests(w))
     loops.update(owal_tests(w))
+    loops.update(redone_471_tests(w))
+    loops.update(undo_wal_472_tests(w))
+    loops.update(sheets_collision_473_tests(w))
+    loops.update(cli_usage_474_tests(w))
     loops.update(xres_tests(w))
     loops.update(review_ui_tests(w))
     for name, ok in loops.items():

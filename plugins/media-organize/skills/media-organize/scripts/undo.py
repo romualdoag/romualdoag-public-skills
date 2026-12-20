@@ -83,6 +83,12 @@ def _default_jobs():
     return max(1, n)
 
 
+def _usage(msg):
+    """Usage error: stderr message and exit 2 (SKILL.md exit-code table)."""
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
 def _parse_jobs(args):
     """--jobs value: default CPUs; 1 = serial. Refuses 0/negative/non-integer."""
     if "--jobs" not in args:
@@ -90,10 +96,36 @@ def _parse_jobs(args):
     try:
         n = int(args[args.index("--jobs") + 1])
     except (IndexError, ValueError):
-        sys.exit("--jobs needs an integer >= 1")
+        _usage("--jobs needs an integer >= 1")
     if n < 1:
-        sys.exit("--jobs must be >= 1")
+        _usage("--jobs must be >= 1")
     return n
+
+
+# Test-only kill seam (same pattern as apply.py's MEDIA_ORGANIZE_APPLY_KILL_AFTER):
+# kills the process with os._exit(1) right after the Nth revert mutation, like a
+# SIGKILL between the filesystem change and the journal completion line.
+KILL_AFTER_ENV = "MEDIA_ORGANIZE_UNDO_KILL_AFTER"
+_kill_ops = 0
+
+
+def _kill_after():
+    """Test-only seam: kill the process after N revert mutations. Unset/invalid = off."""
+    try:
+        return max(0, int(os.environ.get(KILL_AFTER_ENV) or 0))
+    except ValueError:
+        return 0
+
+
+def _kill_hit():
+    """os._exit (no cleanup, like SIGKILL) once the kill budget is spent."""
+    global _kill_ops
+    want = _kill_after()
+    if not want:
+        return
+    _kill_ops += 1
+    if _kill_ops >= want:
+        os._exit(1)
 
 
 class _Heartbeat:
@@ -162,12 +194,14 @@ def _undo_record(r, dry):
             return "dry", f"[dry-run] move back {dst} -> {src}"
         os.makedirs(os.path.dirname(src), exist_ok=True)
         shutil.move(dst, src)
+        _kill_hit()
     else:
         if sha256(dst) != r["sha256"]:
             return "kept", f"changed after copy, kept: {dst}"
         if dry:
             return "dry", f"[dry-run] remove copy {dst}"
         os.remove(dst)
+        _kill_hit()
     return "ok", (os.path.dirname(dst),
                   os.path.abspath(r.get("dest_root") or os.path.dirname(dst)))
 
@@ -200,6 +234,27 @@ def _pending_state(r):
     src, dst = r["src"], r["dst"]
     exists_src, exists_dst = os.path.exists(src), os.path.lexists(dst)
     if r.get("dir") == "undo":
+        if r.get("mode") == "copy":
+            # Undo pending in copy mode removes dst; dst still present next to
+            # an intact src is still our copy when the SHA matches (the old
+            # generic branch called this "original path is occupied").
+            if not exists_dst:
+                if exists_src:
+                    return "adopt", ""
+                return "impossible", "cannot restore, neither side is intact: %s" % dst
+            if not exists_src:
+                return "impossible", "source is gone: %s" % src
+            try:
+                dst_sha = sha256(dst)
+                src_sha = sha256(src)
+            except OSError:
+                return "impossible", "cannot verify: %s" % dst
+            # Trust the recorded digest of our copy when present; fall back to
+            # the live source (never deleted in copy mode) for legacy records.
+            same = dst_sha == (r.get("sha256") or src_sha) or dst_sha == src_sha
+            if same:
+                return "remove-dst", ""
+            return "impossible", "target is not our copy, kept: %s" % dst
         if not exists_dst and exists_src:
             return "adopt", ""
         if exists_dst and not exists_src:
@@ -263,12 +318,14 @@ def _restore_pending(rec, kind, dry):
             return "dry", "[dry-run] move back %s -> %s" % (actual, src)
         os.makedirs(os.path.dirname(src), exist_ok=True)
         shutil.move(actual, src)
+        _kill_hit()
     elif kind == "remove-dst":
         if not os.path.lexists(dst):
             return "gone", None
         if dry:
             return "dry", "[dry-run] remove orphan %s" % dst
         os.remove(dst)
+        _kill_hit()
     elif kind == "clean-tmp":
         # Interrupted copy path: the source is intact and the target was
         # never placed. Removing our own recorded temp file is junk cleanup,
@@ -310,21 +367,19 @@ def main():
             sys.exit(2)
     journal = os.path.abspath(sys.argv[1])
     dry = "--dry-run" in sys.argv
-    recs = [json.loads(l) for l in open(journal, encoding="utf-8") if l.strip()]
+    jobs = _parse_jobs(sys.argv[1:])
+    try:
+        recs = [json.loads(l) for l in open(journal, encoding="utf-8") if l.strip()]
+    except (OSError, ValueError) as exc:
+        _usage("cannot read journal %s: %s" % (journal, exc))
     for r in recs:
         if r.get("action") in ("apply", "pending"):
             ml.refuse_if_photos_library(r["src"], what="journal source")
             ml.refuse_if_photos_library(r["dst"], what="journal destination")
     # Last-wins per dst (#225): an apply re-arms a dst a previous undo
     # disarmed, so apply -> undo -> apply is revertible again.
-    armed = {}
-    for r in recs:
-        if r.get("action") == "apply" and r.get("dst"):
-            armed[r["dst"]] = r
-        elif r.get("action") == "undo" and r.get("dst") in armed:
-            del armed[r["dst"]]
+    armed = ap.armed_apply(recs)
     todo = [armed[dst] for dst in reversed(list(armed))]
-    jobs = _parse_jobs(sys.argv[1:])
     kept, ok, dirs = [], 0, set()
     # WAL (#225) pending pass first: intentions of an interrupted run are
     # resolved before anything else. Each record is independent (own src/dst);
@@ -358,35 +413,61 @@ def main():
     ordered = list(reversed(todo))
     pordered = list(reversed(ptodo))
     progress("undo 1/1", 0, len(todo) + len(pordered))
-    with _Heartbeat("undo 1/1", len(todo) + len(pordered)):
-        def _guarded(rec, kind):
-            try:
-                return _restore_pending(rec, kind, dry)
-            except Exception as e:  # noqa: BLE001 - one bad intention never aborts the pass
-                return "kept", "not restored - %s" % e
+    # WAL (#225) for the restore itself: intentions durable (flush + fsync)
+    # BEFORE the first mutation, in revert order, for any --jobs N. The
+    # pending pass already has durable `pending` lines from the interrupted
+    # apply (that is how uncovered_pendings found it).
+    jf = None
+    if not dry:
+        jf = open(journal, "a", encoding="utf-8")
+        if ordered:
+            for r in ordered:
+                jf.write(json.dumps(dict(r, action="pending", dir="undo",
+                                         time=dt.datetime.now().isoformat(timespec="seconds")),
+                                    ensure_ascii=False) + "\n")
+            jf.flush()
+            os.fsync(jf.fileno())
+    try:
+        with _Heartbeat("undo 1/1", len(todo) + len(pordered)):
+            def _guarded(rec, kind):
+                try:
+                    return _restore_pending(rec, kind, dry)
+                except Exception as e:  # noqa: BLE001 - one bad intention never aborts the pass
+                    return "kept", "not restored - %s" % e
 
-        if jobs > 1 and len(pordered) > 1:
-            with ThreadPoolExecutor(max_workers=min(jobs, len(pordered)),
-                                    thread_name_prefix="undo-wal") as ex:
-                futs = [ex.submit(_guarded, r, op) for r, op in pordered]
-                pres = [f.result() for f in futs]
-        else:
-            pres = [_guarded(r, op) for r, op in pordered]
-        if jobs > 1 and len(ordered) > 1:
-            with ThreadPoolExecutor(max_workers=min(jobs, len(ordered)),
-                                    thread_name_prefix="undo") as ex:
-                futs = [ex.submit(_undo_record, r, dry) for r in ordered]
-                results = [f.result() for f in futs]
-        else:
-            results = [_undo_record(r, dry) for r in ordered]
-    with open(journal, "a", encoding="utf-8") as jf:
+            if jobs > 1 and len(pordered) > 1:
+                with ThreadPoolExecutor(max_workers=min(jobs, len(pordered)),
+                                        thread_name_prefix="undo-wal") as ex:
+                    futs = [ex.submit(_guarded, r, op) for r, op in pordered]
+                    pres = [f.result() for f in futs]
+            else:
+                pres = [_guarded(r, op) for r, op in pordered]
+            if jobs > 1 and len(ordered) > 1:
+                with ThreadPoolExecutor(max_workers=min(jobs, len(ordered)),
+                                        thread_name_prefix="undo") as ex:
+                    futs = [ex.submit(_undo_record, r, dry) for r in ordered]
+                    results = [f.result() for f in futs]
+            else:
+                results = [_undo_record(r, dry) for r in ordered]
+
+        def _journal_undo(dst):
+            if jf is not None:
+                jf.write(json.dumps({"action": "undo", "dst": dst,
+                                     "time": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
+
         _ui = 0
         resolved = set()
         for (r, op), (kind, payload) in zip(pordered, pres):
             progress("undo 1/1", _ui, len(todo) + len(pordered))
             _ui += 1
             if kind == "gone":
-                continue  # raced away between classify and restore; nothing to do
+                # Target vanished before the revert: still journal `undo` so
+                # the earlier apply is disarmed and the pending is covered.
+                if not dry:
+                    _journal_undo(r["dst"])
+                    resolved.add(r["dst"])
+                    ok += 1
+                continue
             if kind == "tmp":
                 continue  # junk cleanup, not a user-data operation: not journaled
             if kind == "kept":
@@ -396,31 +477,26 @@ def main():
                 print(payload)
                 continue
             if op == "adopt":
-                jf.write(json.dumps({"action": "undo", "dst": r["dst"],
-                                     "time": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
+                if not dry:
+                    _journal_undo(r["dst"])
+                    resolved.add(r["dst"])
+                    ok += 1
+                continue
+            if not dry:
+                dirs.add(payload)
+                _journal_undo(r["dst"])
                 resolved.add(r["dst"])
                 ok += 1
-                continue
-            dirs.add(payload)
-            jf.write(json.dumps({"action": "undo", "dst": r["dst"],
-                                 "time": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
-            resolved.add(r["dst"])
-            ok += 1
-        if todo and not dry:
-            # WAL (#225) for the restore itself: intentions durable before
-            # the first revert, in revert order, for any --jobs N.
-            for r in ordered:
-                jf.write(json.dumps(dict(r, action="pending", dir="undo",
-                                         time=dt.datetime.now().isoformat(timespec="seconds")),
-                                    ensure_ascii=False) + "\n")
-            jf.flush()
-            os.fsync(jf.fileno())
         for _ui2, (r, (kind, payload)) in enumerate(zip(ordered, results), 1):
             progress("undo 1/1", _ui + _ui2 - 1, len(todo) + len(pordered))
             if r["dst"] in resolved:
                 continue
             if kind == "gone":
                 kept.append(f"already gone: {r['dst']}")
+                if not dry:
+                    _journal_undo(r["dst"])
+                    resolved.add(r["dst"])
+                    ok += 1
                 continue
             if kind == "kept":
                 kept.append(payload)
@@ -428,14 +504,17 @@ def main():
             if kind == "dry":
                 print(payload)
                 continue
-            dirs.add(payload)
-            jf.write(json.dumps({"action": "undo", "dst": r["dst"],
-                                 "time": dt.datetime.now().isoformat(timespec="seconds")}) + "\n")
-            ok += 1
+            if not dry:
+                dirs.add(payload)
+                _journal_undo(r["dst"])
+                ok += 1
         progress("undo 1/1", len(todo) + len(pordered), len(todo) + len(pordered))
-        if not dry:
+        if jf is not None:
             jf.flush()
             os.fsync(jf.fileno())
+    finally:
+        if jf is not None:
+            jf.close()
     if not dry:
         ap.compact_covered_pendings(journal)
     # remove folders emptied by the undo, but never the destination root or anything above it

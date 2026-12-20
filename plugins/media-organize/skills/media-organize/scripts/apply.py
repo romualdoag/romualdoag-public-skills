@@ -99,6 +99,12 @@ def _default_jobs():
     return max(1, n)
 
 
+def _usage(msg):
+    """Usage error: stderr message and exit 2 (SKILL.md exit-code table)."""
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
 def _parse_jobs(args):
     """--jobs value: default CPUs; 1 = serial. Refuses 0/negative/non-integer."""
     if "--jobs" not in args:
@@ -106,9 +112,9 @@ def _parse_jobs(args):
     try:
         n = int(args[args.index("--jobs") + 1])
     except (IndexError, ValueError):
-        sys.exit("--jobs needs an integer >= 1")
+        _usage("--jobs needs an integer >= 1")
     if n < 1:
-        sys.exit("--jobs must be >= 1")
+        _usage("--jobs must be >= 1")
     return n
 
 
@@ -219,6 +225,22 @@ def _kill_hit():
         os._exit(1)
 
 
+def armed_apply(records):
+    """Apply records still armed per dst (last-wins: apply arms, undo disarms).
+
+    Shared by apply's preflight/work filter, its mapping.csv rebuild and
+    undo.py, so all three agree on apply -> undo -> apply. A dst disarmed by
+    an undo can be applied again; a second apply without undo stays a no-op.
+    """
+    armed = {}
+    for r in records:
+        if r.get("action") == "apply" and r.get("dst"):
+            armed[r["dst"]] = r
+        elif r.get("action") == "undo" and r.get("dst") in armed:
+            del armed[r["dst"]]
+    return armed
+
+
 def uncovered_pendings(recs):
     """`pending` records with no later `apply`/`undo` for the same dst (journal order)."""
     seen = set()
@@ -280,8 +302,9 @@ def compact_covered_pendings(journal):
     for i, (_ln, r) in enumerate(indexed):
         if i in drop or r.get("action") != "pending" or not r.get("dst"):
             continue
-        if r.get("dst") in seen:
-            continue
+        # A pending covered by a LATER apply/undo was already dropped above.
+        # `seen` now contains earlier completions too, which must NOT mask a
+        # later pending with no filesystem trace (apply, then pending(undo)).
         try:
             if _pending_evidence(r) is None:
                 drop.add(i)
@@ -456,8 +479,11 @@ def main():
     if not args or args[0].startswith("--"):
         print(__doc__)
         sys.exit(2)
-    for tok in args[1:]:  # #287: abbreviations are refused, never ignored
-        if tok.startswith("--") and tok not in _KNOWN_FLAGS:
+    for i, tok in enumerate(args[1:], 1):  # #287: abbreviations are refused, never ignored
+        if tok in ("--mode", "--limit", "--jobs"):
+            if i + 1 >= len(args) or args[i + 1].startswith("--"):
+                _usage("%s needs a value" % tok)
+        elif tok.startswith("--") and tok not in _KNOWN_FLAGS:
             print("unknown option %s" % tok, file=sys.stderr)
             sys.exit(2)
     plan_path = os.path.abspath(args[0])
@@ -465,24 +491,29 @@ def main():
     if "--mode" in args:
         mode = args[args.index("--mode") + 1]
     if mode not in ("copy", "move"):
-        sys.exit("--mode must be copy or move")
+        _usage("--mode must be copy or move")
     if "--apply" in args and "--dry-run" in args:
-        sys.exit("--apply and --dry-run are mutually exclusive")
+        _usage("--apply and --dry-run are mutually exclusive")
     dry = "--apply" not in args
     set_date = "--set-file-date" in args
-    limit = int(args[args.index("--limit") + 1]) if "--limit" in args else None
+    try:
+        limit = int(args[args.index("--limit") + 1]) if "--limit" in args else None
+    except ValueError:
+        _usage("--limit needs an integer")
     jobs = _parse_jobs(args)
 
-    plan = json.load(open(plan_path, encoding="utf-8"))
+    try:
+        plan = json.load(open(plan_path, encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        _usage("cannot read plan %s: %s" % (plan_path, exc))
     if plan.get("tool") != "media-organize" or plan.get("schema") != 1:
         if "schema" not in plan:
-            sys.exit("refusing plan without a 'schema' key (made by an older scan.py): "
-                     "re-run scan.py to make a new plan, then review it before applying")
-        sys.exit(f"refusing plan with unsupported schema {plan.get('schema')!r} "
-                 f"(tool={plan.get('tool')!r}; this apply.py handles media-organize schema 1): "
-                 "update media-organize and re-run scan.py")
+            _usage("refusing plan without a 'schema' key (made by an older scan.py): "
+                   "re-run scan.py to make a new plan, then review it before applying")
+        _usage(f"refusing plan with unsupported schema {plan.get('schema')!r} "
+               f"(tool={plan.get('tool')!r}; this apply.py handles media-organize schema 1): "
+               "update media-organize and re-run scan.py")
     journal = os.path.join(os.path.dirname(plan_path), "journal.jsonl")
-    done_dst = set()
     # WAL (#225): ops explained by an interrupted run (pending intentions
     # without apply) defer their missing-source/occupied-target verdict to the
     # triage below. Stale content (size/mtime) is still refused here.
@@ -490,12 +521,13 @@ def main():
     prev = []
     if os.path.exists(journal):
         prev = [json.loads(line) for line in open(journal, encoding="utf-8") if line.strip()]
-        for r in prev:
-            if r.get("action") == "apply":
-                done_dst.add(r["dst"])
+        # last-wins: an undo disarms the dst so apply -> undo -> apply re-applies
+        done_dst = set(armed_apply(prev))
         for r in uncovered_pendings(prev):
             if r.get("dir") == "apply":
                 pend_keys.add((r["src"], r["dst"]))
+    else:
+        done_dst = set()
     dates = {g["main"]: g["date"]["datetime"] for g in plan["groups"]}
 
     groups = OrderedDict()
@@ -640,12 +672,7 @@ def main():
         rows = [json.loads(l) for l in open(journal, encoding="utf-8") if l.strip()]
         # Last-wins per dst (#225): an apply re-arms a dst a previous undo
         # disarmed, so apply -> undo -> apply maps the re-applied file.
-        armed = {}
-        for r in rows:
-            if r.get("action") == "apply" and r.get("dst"):
-                armed[r["dst"]] = r
-            elif r.get("action") == "undo" and r.get("dst") in armed:
-                del armed[r["dst"]]
+        armed = armed_apply(rows)
         with open(mapping, "w", newline="", encoding="utf-8") as mf:
             w = csv.writer(mf)
             w.writerow(["original_path", "new_path", "sha256", "mode", "time"])

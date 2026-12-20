@@ -344,25 +344,41 @@ def _rewrite_journal(path, header, entries):
         raise
 
 
+def _usage(msg):
+    """Usage error: stderr message and exit 2 (SKILL.md exit-code table)."""
+    print(msg, file=sys.stderr)
+    sys.exit(2)
+
+
 def parse_args(argv):
     a = {"src": [], "dest": None, "out": None, "tz": "local", "video_utc": True,
          "overrides": None, "layout": "year", "date_only": False, "min_age": 10.0,
          "include_sensitive": False, "cache": ml.default_cache_path(), "exclude_list": None,
          "no_resume": False, "incremental": False, "since": None, "state_file": None}
     it = iter(argv)
+
+    def val(flag):
+        try:
+            v = next(it)
+        except StopIteration:
+            _usage("%s needs a value" % flag)
+        if v.startswith("--"):
+            _usage("%s needs a value" % flag)
+        return v
+
     for x in it:
         if x == "--dest":
-            a["dest"] = next(it)
+            a["dest"] = val(x)
         elif x == "--out":
-            a["out"] = next(it)
+            a["out"] = val(x)
         elif x == "--tz":
-            a["tz"] = next(it)
+            a["tz"] = val(x)
         elif x == "--video-local":
             a["video_utc"] = False
         elif x == "--overrides":
-            a["overrides"] = next(it)
+            a["overrides"] = val(x)
         elif x == "--layout":
-            a["layout"] = next(it)
+            a["layout"] = val(x)
         elif x == "--accept-date-only":
             a["date_only"] = True
         elif x == "--include-sensitive":
@@ -370,23 +386,29 @@ def parse_args(argv):
         elif x == "--incremental":
             a["incremental"] = True
         elif x == "--since":
-            a["since"] = next(it)
+            a["since"] = val(x)
             a["incremental"] = True
         elif x == "--state-file":
-            a["state_file"] = next(it)
+            a["state_file"] = val(x)
             a["incremental"] = True
         elif x == "--no-resume":
             a["no_resume"] = True
         elif x == "--cache":
-            a["cache"] = next(it) or None
+            a["cache"] = val(x) or None
         elif x == "--min-age":
-            a["min_age"] = float(next(it))
+            raw = val(x)
+            try:
+                a["min_age"] = float(raw)
+            except ValueError:
+                _usage("--min-age needs a number")
         elif x == "--exclude-list":
-            a["exclude_list"] = next(it)
+            a["exclude_list"] = val(x)
         elif x.startswith("--"):
-            sys.exit(f"unknown option {x}")
+            _usage("unknown option %s" % x)
         else:
             a["src"].append(x)
+    if a["layout"] not in ("year", "keep"):
+        _usage("--layout must be year or keep")
     if not a["src"] or not a["dest"] or not a["out"]:
         print(__doc__)
         sys.exit(2)
@@ -576,7 +598,7 @@ def main():
     try:
         tz = ml.tzinfo(a["tz"])
     except (ValueError, RuntimeError) as exc:
-        sys.exit(str(exc))
+        _usage(str(exc))
     dest = os.path.abspath(a["dest"])
     out = os.path.abspath(a["out"])
     ml.refuse_if_photos_library(*a["src"], out, what="scan root/--out")
@@ -602,7 +624,7 @@ def main():
             try:
                 incr_since_ns = ml.parse_since(a["since"])
             except ValueError as exc:
-                sys.exit(str(exc))
+                _usage(str(exc))
         else:
             incr_state = ml.load_scan_state(incr_path, "media-organize")
             incr_since_ns = incr_state.get("since_ns") if incr_state else None
