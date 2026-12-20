@@ -6,7 +6,7 @@ Gate card: #378. Scope: `media-sensitive` and `media-consolidate` at **1.0.0**
 (same checklist as R01 #60; core plugins already approved in
 `plan/research/R01-RELEASE-GATE-60.md`).
 
-**Verdict: BLOCK** — every R02 technical gate passes on the base above
+**Verdict at gate time (2026-12-19): BLOCK** — every R02 technical gate passes on the base above
 (suites, repo gates, validation, privacy, DEVLOG, security fixes and the full
 55/55 CI matrix are green), but the owner declared a new blocker on this
 card while the gate was running: **#450** (`CONVERT-FFMPEG-ORPHAN`, OPEN,
@@ -20,6 +20,12 @@ until the owner decides.
 Full behavioural evals remain suspended by the owner's order (no Claude
 model/eval invocation was made in this gate; only the free `evals/check.sh`
 gate and the deterministic `claude plugin validate` CLI check ran).
+
+**Current verdict (final refresh 2026-12-20, base `c17a000`): PASS técnico**
+— all R02 technical gates are green on the current main and #450 is fixed
+(#452); see the final addendum at the end. Pending owner decisions: #449
+(single v1.0.0 scope), #40 (P03), full behavioural evals (suspended); #518
+(dedup forkserver noise) remains open. `Refs #378` (not `Closes`).
 
 ## Environment
 
@@ -93,19 +99,20 @@ Evidence on 81c796d:
   in macOS/Windows) and #446/#447 (`68e73a9`, `81c796d`, repair wording and
   pool orphan exits).
 
-### Lower-severity findings (status on 81c796d)
+### Lower-severity findings (status on 81c796d → all fixed by 2026-12-20)
 
 | Finding | Severity | Status |
 |---|---|---|
-| SEC-R02-07 sensitive `undo.py` fixed-suffix temp cleanup without ownership proof | LOW | **OPEN (not fixed)** — `undo.py:82,108`; `apply.py:220,547` still use `<dst>.media-sensitive-tmp` (apply creates it exclusively with `"x"`) |
-| SEC-R02-08 consolidate intake `*.consolidate-part` predictable temp and sweep | LOW | **OPEN (not fixed)** — `consolidate.py:1275-1279` / `1293-1297` plain `open(part, "wb")`; sweep at `:1688-1690` skips symlinks via `lstat` now but still removes any matching user file without ownership proof |
-| SEC-R02-09 consolidate doctor `required_ok=true` with zero tools when bash is missing + native-Windows docs gap | LOW | **OPEN (not fixed)** — `consolidate.py:3008-3009` `all()` over empty `merged_tools`; missing-bash note path at `:2976-2981`; golden rule still points to bash doctor |
-| SEC-R02-10 sensitive native-Windows setup docs omit ask-before gate; unpinned `numpy`/`tzdata` | LOW | **OPEN (not fixed)** — `win-setup.ps1:305,371` install unpinned `"numpy"`/`"tzdata"`; `SKILL.md:53-57` and `quickstart-windows.md:20-21` / `QUICKSTART-WINDOWS.md:20-21` still show the provision command without an explicit ask-first rule |
+| SEC-R02-07 sensitive `undo.py` fixed-suffix temp cleanup without ownership proof | LOW | **FIXED** by #493 (PR #515) — `apply.py` uses a unique tokenized temp recorded in `pending`; `undo.py` removes only the registered regular temp (legacy fixed suffix preserved and reported) |
+| SEC-R02-08 consolidate intake `*.consolidate-part` predictable temp and sweep | LOW | **FIXED** by #492 (PR #514) — hidden unique tokenized `.consolidate-<16hex>.part` (`O_EXCL`/`O_NOFOLLOW`, 0600) registered in `pending.jsonl`; pre-apply sweep removes only registered owned regular temps |
+| SEC-R02-09 consolidate doctor `required_ok=true` with zero tools when bash is missing + native-Windows docs gap | LOW | **FIXED** by #495 (PR #514) — `doctor --json` fails closed (`required_ok=false`, exit 1) when the tool report is missing/empty; native-Windows path documented |
+| SEC-R02-10 sensitive native-Windows setup docs omit ask-before gate; unpinned `numpy`/`tzdata` | LOW | **FIXED** by #497 (PR #514) — `SKILL.md` + quickstarts require `win-setup.ps1 -VerifyOnly` first and an explicit ask-before-yes; `Numpy-Pin`/`Tzdata-Pin` used in install and GPU rollback |
 | SEC-R02-11 consolidate lock hostname | LOW | **FIXED** by #432 (`6734121`, #429 closed) — see above |
 
-No issue was opened for the remaining LOW items: the security review classified
-them as non-blocking hardening and the gate found no failure. They are recorded
-here for a future hardening card.
+At gate time (81c796d) no issue was opened for the remaining LOW items: the
+security review classified them as non-blocking hardening and the gate found no
+failure. They were later fixed on main (#493/#492/#495/#497, PRs #515/#514);
+see the 2026-12-20 addendum.
 
 ## Full CI matrix — run 50550506906
 
@@ -193,3 +200,68 @@ here for a future hardening card.
 - **Verdict after addendum**: all R02 technical gates PASS on `1df0534`; the
   gate stays **pending owner decisions** #449 (v1.0.0 scope A/B), #40 (P03)
   and the suspended full behavioural evals. #378 remains open.
+
+## Addendum 2026-12-20 (final refresh on the current main)
+
+- **Base**: `origin/main` **c17a00084b645c119b210e29cb92dd7cbae1e4a9**
+  (`EVALS-491-498: trigger-quality determinístico, Grep p-lib, STOP s-pare,
+  check.sh ancorado/pt-BR (#491 #494 #496 #498) (#511)`); 16 commits after
+  `1df0534` (merged PRs `#454`, `#483–#490`, `#511–#517`: review/security
+  fixes, perf, evals, docs, CI; 166 files changed, +9339/−1181). There were
+  no open PRs during the refresh; `#518` has no PR (remains open, see below).
+- **Local gates on `c17a000`** (all green):
+  - `python3 -I plugins/media-sensitive/tests/run_tests.py`: **689 passed,
+    0 failed**, exit 0 (was 645; adds SEC-R02-07 `undo_tmp_ownership_tests`,
+    SEC-R02-10 `sec_r02_10_tests`, Takeout matcher index checks).
+  - `python3 -I plugins/media-consolidate/tests/run_tests.py`: **checks: 554,
+    failures: 0**, exit 0 (was 501; adds SEC-R02-08/09 tests, intake rehash).
+  - `python3 -I tests/check_repo.py`: `check_repo: all checks passed`, rc 0
+    (3 pwsh-only SKIP on Linux; covered by the green `windows-native` job).
+  - `python3 tools/sync_shared.py --check`: `shared copies are in sync`, rc 0.
+  - Evals structural gates: `media-sensitive/evals/check.sh` 7 checks ok,
+    `media-consolidate/evals/check.sh` 6 checks ok, `tests/ci/evals-gate.sh`
+    `6 suites, 0 failure(s)`, `tests/test_eval_grader_parity.py`
+    `0 failure(s)`.
+  - `claude plugin validate --strict` on `.`, `media-sensitive` and
+    `media-consolidate`: `Validation passed`, rc 0, zero warnings.
+  - Privacy: `git diff origin/main` grep empty; whole-tree scan only the grep
+    literal itself (`AGENTS.md`, PR template, `plan/SKILL-EVALS-SPEC.md`,
+    6 × `evals/check.sh`); exiftool over 22 tracked media fixtures + 6 plugin
+    icons (28 files): no GPS/Artist/OwnerName/SerialNumber/Author/Copyright/
+    Creator/Make/Model/Software tags.
+  - DEVLOG: sensitive 91 rows / 17 sourced; consolidate 48 / 17 (both >= 10).
+  - Packaging at 1.0.0 aligned: `plugin.json`, `marketplace.json`, `SKILL.md`
+    metadata, README, `CHANGELOG.md` (`[1.0.0] - 2026-12-19`). `#449` is
+    still open: `plan/RELEASE-R01.md` still describes core-only `v1.0.0`
+    (sensitive 0.2.0 / consolidate 0.1.0 preview) while README/catalog show
+    the six skills at 1.0.0.
+- **Security review #430 — all SEC-R02-01..11 closed**: 01–06 and 11/#429
+  fixed earlier (table above); residual LOWs fixed on main — SEC-R02-07 by
+  #493 (PR #515), SEC-R02-08 by #492, SEC-R02-09 by #495, SEC-R02-10 by #497
+  (all three in PR #514); every one of those issues is CLOSED. No blocking
+  finding remains.
+- **CI on the final head** — push run **50638268067** on `main` / `c17a000`,
+  event `push` (created 2026-12-20T14:35:33Z, completed 2026-12-20T15:03:06Z,
+  ~28 min):
+  https://github.com/romualdoag/romualdoag-public-skills/actions/runs/50638268067
+  — **success, 25/25 jobs success**, 0 failed, 0 skipped: `detect`,
+  `repo-check`, `evals check.sh` × ubuntu/macos/windows, linux `ubuntu:latest`
+  × all 6 plugins, `macos-latest` × all 6, `windows-latest` (Git Bash) × all
+  6, `windows-native (pwsh only, no bash)` and `ci-gate`. The last full distro
+  matrix remains run **50570724692** (`55/55` on `1df0534`, addendum above);
+  on `c17a000` the push run covers the whole gate scope (all six plugins on
+  all three OSes + native Windows) and is green; the extra distro images
+  (debian/fedora/arch/alpine/opensuse) were not re-dispatched in this refresh.
+- **Known residual flake**: #518 (`DEDUP-FORKSERVER-NOISE`, OPEN) — Ctrl+C in
+  `media-dedup` on Linux/Python 3.14 can print a forkserver traceback
+  (`test_sigint_is_clean_and_resumable`); not hit in run 50638268067, no
+  data-loss impact, fix proposal in the issue.
+- **Final verdict (2026-12-20)**: **PASS técnico** on `c17a000` — R02
+  technical gates (suites, repo checks, shared sync, evals structural,
+  validation, privacy, DEVLOG, security, CI) are all green and `#450` is
+  fixed (#452). The gate stays **pending owner decisions**: #449 (single
+  v1.0.0 scope A/B), #40 (P03 real-library audit) and the full behavioural
+  evals (suspended by the owner's order; no Claude model/eval run was made).
+  #518 stays open as a known non-blocking flake. #378 remains open; this PR
+  uses `Refs #378` (not `Closes`). No code changed, no merge/tag/Release, no
+  `git stash`, no comments on issues.
