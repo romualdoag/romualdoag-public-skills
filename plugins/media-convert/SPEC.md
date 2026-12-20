@@ -228,7 +228,9 @@ says so.
 `--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox` (CPU `off` is the default).
 Auto-detection reads `ffmpeg -hwaccels` + `ffmpeg -encoders` (no GPU touched);
 any hardware failure falls back to CPU automatically and is journaled as a
-`hwaccel_fallback` warning — the gates are unchanged. The quality mapping is
+`hwaccel_fallback` warning — including a hardware encode below the severe
+quality floor (#531), which is retried on the CPU even under the `warn` policy —
+the gates are unchanged. The quality mapping is
 PROVISIONAL (no validated CRF correspondence; see `references/hwaccel.md`),
 so `quality.py` stays the arbiter. Remux and interlaced-kept sources stay CPU.
 Install matrix per OS/vendor (GPU drivers are manual, never auto-installed):
@@ -364,11 +366,11 @@ Kept as data in `references/parity-allowlist.tsv`
 |---|---|---|
 | `SourceFile`, `System:FileName`, `System:Directory`, `System:FileSize`, `System:FileAccessDate`, `System:FileInodeChangeDate` | changed | always |
 | `File:FileType`, `File:FileTypeExtension`, `File:MIMEType` | changed | container changed |
-| `QuickTime:MajorBrand`, `QuickTime:MinorVersion`, `QuickTime:CompatibleBrands`, `QuickTime:MediaDataOffset`, `QuickTime:MediaDataSize`, `QuickTime:TimeScale` | changed | always |
+| `QuickTime:MajorBrand`, `QuickTime:MinorVersion`, `QuickTime:CompatibleBrands`, `QuickTime:MediaDataOffset`, `QuickTime:MediaDataSize`, `QuickTime:TimeScale`, `QuickTime:MovieHeaderVersion` | changed | always |
 | `QuickTime:ModifyDate`, `Track*:TrackCreateDate`, `Track*:TrackModifyDate`, `Track*:MediaCreateDate`, `Track*:MediaModifyDate` | changed | **only if the source value is `0000:00:00 00:00:00`** (ffmpeg fills them from mvhd). A real source date must match |
 | `QuickTime:Duration`, `Track*:TrackDuration`, `Track*:MediaDuration` | changed | within 1 video frame + 1 audio frame |
 | `Composite:AvgBitrate`, `Track*:AverageBitrate`, `Track*:MaxBitrate`, `Track*:BufferSize` | changed/added | always |
-| `Track*:VendorID`, `Track*:HandlerClass`, `Track*:HandlerVendorID`, `Track*:HandlerDescription`, `Track*:LayoutFlags`, `Track*:PurchaseFileFormat`, `Track*:GraphicsMode`, `Track*:OpColor`, `Track*:MediaHeaderVersion` | changed/removed | always |
+| `Track*:VendorID`, `Track*:HandlerClass`, `Track*:HandlerVendorID`, `Track*:HandlerDescription`, `Track*:LayoutFlags`, `Track*:PurchaseFileFormat`, `Track*:GraphicsMode`, `Track*:OpColor`, `Track*:TrackHeaderVersion`, `Track*:MediaHeaderVersion` | changed/removed | always |
 | `Track*:MediaLanguageCode` | changed | only `32767`/empty → `und` |
 | `Track*:CompressorID`, `Track*:CompressorName`, `Track*:BitDepth`, `Track*:AudioFormat`, `Track*:AudioBitsPerSample`, `Track*:VideoFieldOrder` | changed | re-encode or audio transcode of that track (or planned deinterlace) |
 | `Keys:Encoder`, `Keys:CreationTime`, `Keys:Location`, `Keys:Location-eng`, `UserData:Encoder`, `ItemList:Encoder` | added | always |
@@ -459,7 +461,8 @@ must-match, in case a future rule lets such a file through.
   - For HDR sources VMAF is **informational only**: the model was trained on SDR.
 
 Thresholds (policy, user decision D4 in `plan/DECISIONS.md`: WARN applies the item and reports;
-severe floors apply too while `quality_warning_policy` is `warn`; calibrated in A03 on real
+severe floors apply too while `quality_warning_policy` is `warn`, except a hardware encode below a
+severe floor, which is retried on the CPU per `references/hwaccel.md` (#531); calibrated in A03 on real
 files; the plan records the values used). See `references/quality.md` for the current table:
 
 | Metric | WARN below | Severe floor below |

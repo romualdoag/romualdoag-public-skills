@@ -4,7 +4,10 @@ Opt-in GPU encoding for `apply.py` re-encodes (remux is `-c:v copy` and never
 touches an encoder). CPU (`libx264`/`libx265`) is the default and the
 automatic fallback: any hardware attempt that fails — missing GPU, missing
 driver, encode error, or an output the gates reject — is retried on CPU and
-the fallback is journaled as a `hwaccel_fallback` warning. The gates
+the fallback is journaled as a `hwaccel_fallback` warning. A hardware encode
+whose quality metrics fall below the **severe floor** is also discarded and
+retried on the CPU even under the default `warn` policy (#531): a SEVERE
+verdict is never shipped from a hardware encoder. The gates
 (structural, metadata parity, Apple, quality) are identical for both paths.
 
 ## Backends
@@ -63,18 +66,31 @@ What N means differs per backend, and none of it is calibrated (asked in #181,
 closed without calibration; #242 measured only the tables and the fallback,
 no GPU encode):
 - nvenc `-cq N` under `-rc vbr` is a VBR quality target - the closest analogue
-  to CRF, still not the same rate control as `libx264` CRF.
+  to CRF, still not the same rate control as `libx264` CRF. Known limit
+  (#531): with `-b:v 0` and no explicit `-maxrate`, NVENC applies a default
+  bitrate ceiling (~12 Mbps on the noisy 720p repro), so noisy/grainy video
+  ignores N and can land at SSIM 0.55. `-maxrate 200M -bufsize 400M` only
+  raised it to 0.815 (CPU 0.960); `-rc constqp -qp N` reached 0.966 but was
+  not calibrated on ordinary clips, so the 1:1 `-cq N` mapping stays
+  (ordinary clips matched or beat CPU in #353) and a result below the severe
+  quality floor is retried on the CPU automatically.
 - amf `-qp_i/-qp_p/-qp_b N` and vaapi `-qp N` are fixed-QP (CQP): no rate
   adaptation, so the same N behaves differently across easy/hard content.
 - qsv `-global_quality N` with `-preset medium` behaves like ICQ (quality
   target with lookahead), closer to CRF in spirit than CQP.
 - videotoolbox `-q:v` is an opaque 0-100 scale (higher is better): the linear
-  `100 - 1.6N` map is a guess, not a fit.
+  `100 - 1.6N` map is a guess, not a fit. ffmpeg maps it to the VideoToolbox
+  `Quality` property (constant-quality mode on Apple Silicon), not to an
+  average-bitrate property, so NVENC's VBR default ceiling does not apply to
+  videotoolbox; where `-q:v` is unavailable ffmpeg fails the hardware attempt
+  and the normal CPU fallback (now including the severe-floor retry) runs.
 
 So the same N does NOT mean the same quality across backends, nor the same as
 CPU CRF N - expect different `out_size`/SSIM/PSNR per backend at the same N.
 Calibrating needs one GPU per backend/OS: Windows x nvenc is issue #353 and
-macOS x videotoolbox is #354 (owner decision #333); other cells have no card. Until then the mapping stays PROVISIONAL and pinned by `hwaccel_tests`
+macOS x videotoolbox is #354 (owner decision #333); other cells have no card. #353 measured nvenc 1:1 `-cq N` as
+equal or better than CPU on ordinary clips (real/easy/hard groups) and opened #531 for the noisy
+default-bitrate ceiling; the exception is handled by the severe-floor CPU retry, not by a mapping change. Until then the mapping stays PROVISIONAL and pinned by `hwaccel_tests`
 (#299 extends the pin to a second CRF point; the per-backend/OS calibration
 protocol and the owner decision live in the CALIB-FOLLOWUP-299 research note).
 

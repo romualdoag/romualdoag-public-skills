@@ -48,7 +48,9 @@ pipeline only.
   `verdicts.quality = "warn"`, and the row in `quality.csv` and the end-of-run summary list it. The original is in
   the backup folder and `undo.py` restores it.
 * below a severe floor: same as WARN while `quality_warning_policy` is `warn` (the default), marked `SEVERE`; with any
-  other policy value the item is rejected.
+  other policy value the item is rejected. Exception (#531): a hardware encode (`--hwaccel`) below the severe floor is
+  discarded and retried on the CPU, whose result is then judged by the same thresholds (a SEVERE hardware result is
+  never applied under the `warn` policy).
 * a metric that cannot be computed (ffmpeg error, frame-count mismatch, non-finite value): `warn` with the reason,
   never `ok`.
 * structural failures (decode errors, duration/frame/timestamp mismatch, metadata parity) still reject the item; metrics
