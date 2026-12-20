@@ -75,8 +75,18 @@ def main(argv=None):
         return 2
     journal = os.path.abspath(journal)
     recs = ap.read_journal(journal)
+    # Files permanently released by apply.py --release-quarantine cannot be
+    # restored; report them explicitly instead of as a generic missing file.
+    released = {}
+    for r in recs:
+        if r.get("action") == "release" and r.get("dst"):
+            if r.get("status") == "released" or (
+                    r.get("status") == "releasing" and not os.path.lexists(r["dst"])):
+                released[r["dst"]] = r
     units = {}
     for r in ap.live_records(recs).values():
+        if r["dst"] in released:
+            continue
         units.setdefault(r["unit"], []).append(r)
     for r in recs:
         if r.get("action") == "apply":
@@ -157,6 +167,11 @@ def main(argv=None):
     print("%s: %d unit(s), %d file(s)" % ("would restore" if dry else "restored", ok_units, ok_files))
     for b in bad:
         print("  " + b)
+    if released:
+        print("cannot be restored (permanently released by --release-quarantine): %d file(s)"
+              % len(released))
+        for p in sorted(released):
+            print("  " + p)
     return 1 if bad else 0
 
 

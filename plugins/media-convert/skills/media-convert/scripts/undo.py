@@ -701,6 +701,26 @@ def main(argv=None):
                   and state.get(r["id"]) == "committing" and (not only or r["id"] in only)]
     ordered = list(reversed(todo))  # newest first, like the serial loop below
     refused = 0
+    rel = io_.release_states(recs)
+
+    def _released(rec):
+        """True when a release deleted this item's original backup (incl. kill during release)."""
+        r = rel.get(rec.get("id"))
+        if not r:
+            return False
+        if r.get("status") == "released":
+            return True
+        if r.get("status") == "releasing":
+            b = rec.get("backup")
+            return not (b and os.path.isfile(b))
+        return False
+
+    released_items = [r for r in ordered if _released(r)]
+    ordered = [r for r in ordered if not _released(r)]
+    for rec in released_items:
+        print("[%s] refused: original backup was released (permanently deleted); cannot restore"
+              % rec["id"])
+        refused += 1
 
     def _note_undone(rec):
         io_.append_journal(plan_dir, {"op": "undo", "id": rec["id"], "status": "undone", "src": rec["src"],

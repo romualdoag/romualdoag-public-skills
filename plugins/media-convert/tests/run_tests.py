@@ -5103,6 +5103,240 @@ def convert_467_470_tests():
             shutil.rmtree(os.environ.pop("XDG_CACHE_HOME"), ignore_errors=True)
 
 
+def storage_move_tests():
+    """STORAGE-MOVE media-convert (#521): budgeted runs, backup release, forecast."""
+    import scan as sc
+    import apply as ap
+    tmp = tempfile.mkdtemp(prefix="mconv-storage-")
+    try:
+        # ---------------- budgeted run: stops between items, rerun finishes ----------
+        lib = os.path.join(tmp, "lib-budget")
+        for n in ("a", "b", "c"):
+            make(os.path.join(lib, n + ".mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=160, h=90, r=10, d=1)
+            tag_keys(os.path.join(lib, n + ".mov"))
+        for root, _d, files in os.walk(lib):
+            for f in files:
+                old(os.path.join(root, f))
+        ref = os.path.join(tmp, "lib-ref")
+        shutil.copytree(lib, ref)
+        pd = os.path.join(tmp, "plan-budget")
+        plan = scan([lib], pd, "--cache", "")
+        pdr = os.path.join(tmp, "plan-ref")
+        scan([ref], pdr, "--cache", "")
+        r = run_apply(pd, "--apply", "--max-new-bytes", "1")
+        check(r.returncode == 0, "budget run rc=%d: %s" % (r.returncode, r.stdout[-400:] + r.stderr[-400:]))
+        done1 = [j for j in journal(pd) if j.get("op") == "convert" and j.get("status") == "done"]
+        check(len(done1) == 1, "budget run stopped between items after 1 done (got %d)" % len(done1))
+        check("budget:" in r.stdout and "stopped" in r.stdout, "budget stop is reported: %s" % r.stdout[-300:])
+        temps = []
+        for root, _d, files in os.walk(lib):
+            temps += [f for f in files if ".mcv-" in f and f.endswith(".tmp.mp4")]
+        check(not temps, "budget stop leaves no encode temp: %r" % temps)
+        r2 = run_apply(pd, "--apply")
+        check(r2.returncode == 0, "budget rerun finishes rc=%d: %s" % (r2.returncode, r2.stdout[-400:] + r2.stderr[-400:]))
+        done2 = sorted(j["id"] for j in journal(pd) if j.get("op") == "convert" and j.get("status") == "done")
+        check(len(done2) == 3, "budget rerun finishes all 3 items (got %d)" % len(done2))
+        rref = run_apply(pdr, "--apply")
+        check(rref.returncode == 0, "reference one-run apply rc=%d" % rref.returncode)
+        check(tree_state(lib) == tree_state(ref),
+              "budgeted+rerun results equal one full run (outputs + backups identical)")
+
+        # ---------------- release: token, refusals, no stray deletion ----------------
+        def world(name, n=1):
+            wl = os.path.join(tmp, "rel-" + name)
+            for k in range(n):
+                p = os.path.join(wl, "clip%d.mov" % k)
+                make(p, ["-c:v", "mpeg4", "-q:v", "2"], w=160, h=90, r=10, d=1)
+                tag_keys(p)
+            for root, _d, files in os.walk(wl):
+                for f in files:
+                    old(os.path.join(root, f))
+            wpd = os.path.join(tmp, "rel-" + name + "-plan")
+            scan([wl], wpd, "--cache", "")
+            rr = run_apply(wpd, "--apply")
+            check(rr.returncode == 0, "world %s apply rc=%d: %s" % (name, rr.returncode, rr.stdout[-400:] + rr.stderr[-400:]))
+            return wl, wpd
+
+        def token_of(r):
+            import re as _re
+            m = _re.search(r"Confirmation token:\s*([0-9a-f]{8})", r.stdout)
+            return m.group(1) if m else None
+
+        wl, wpd = world("basic")
+        recs = [j for j in journal(wpd) if j.get("op") == "convert" and j.get("status") == "done"]
+        backup = recs[0]["backup"]
+        target = recs[0]["target"]
+        r = run_apply(wpd, "--release-backup")
+        check(r.returncode == 2 and token_of(r) and os.path.isfile(backup),
+              "release dry-run lists/token/no deletion: rc=%d %s" % (r.returncode, r.stdout[-300:]))
+        tok = token_of(r) or "missing"
+        r = run_apply(wpd, "--release-backup", "--yes", "--confirm", "deadbeef")
+        check(r.returncode == 1 and os.path.isfile(backup), "release wrong token refused: rc=%d" % r.returncode)
+        r = run_apply(wpd, "--release-backup", "--yes", "--confirm", tok)
+        check(r.returncode == 0 and not os.path.exists(backup) and os.path.isfile(target),
+              "release with token deletes backup, converted file stays: rc=%d %s" % (r.returncode, r.stdout[-300:]))
+        check(any(j.get("op") == "release" and j.get("status") == "released" for j in journal(wpd)),
+              "release is journaled as released")
+
+        # missing / changed converted target and changed backup
+        for mode in ("missing-target", "changed-target", "changed-backup"):
+            wl, wpd = world(mode)
+            rec = [j for j in journal(wpd) if j.get("op") == "convert" and j.get("status") == "done"][0]
+            if mode == "missing-target":
+                os.unlink(rec["target"])
+            elif mode == "changed-target":
+                with open(rec["target"], "ab") as fh:
+                    fh.write(b"edited")
+            else:
+                with open(rec["backup"], "ab") as fh:
+                    fh.write(b"edited")
+            r = run_apply(wpd, "--release-backup")
+            check(r.returncode == 1 and os.path.isfile(rec["backup"]),
+                  "release refuses %s (rc=%d): %s" % (mode, r.returncode, r.stdout[-300:]))
+
+        # quality warning: refused unless --allow-warned
+        wl = os.path.join(tmp, "rel-warn")
+        make(os.path.join(wl, "clip.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=160, h=90, r=10, d=1)
+        tag_keys(os.path.join(wl, "clip.mov"))
+        old(os.path.join(wl, "clip.mov"))
+        wpd = os.path.join(tmp, "rel-warn-plan")
+        scan([wl], wpd, "--cache", "")
+        def worst(cmd):
+            cmd = list(cmd)
+            cmd[cmd.index("-crf") + 1] = "51"
+            return cmd
+        ap.HOOKS["build_cmd"] = worst
+        try:
+            rc = ap.main([wpd, "--apply"])
+        finally:
+            ap.HOOKS["build_cmd"] = None
+        rec = [j for j in journal(wpd) if j.get("op") == "convert" and j.get("status") == "done"][0]
+        check(rc == 0 and any(w.startswith("quality warning") for w in rec.get("warnings", [])),
+              "warn fixture applied with quality warning: %s" % rec.get("warnings"))
+        r = run_apply(wpd, "--release-backup")
+        check(r.returncode == 1 and "quality warning" in r.stdout and os.path.isfile(rec["backup"]),
+              "release refuses warned item by default: rc=%d %s" % (r.returncode, r.stdout[-300:]))
+        r = run_apply(wpd, "--release-backup", "--allow-warned")
+        check(r.returncode == 2 and os.path.isfile(rec["backup"]), "release --allow-warned dry-run rc=%d" % r.returncode)
+        tok = token_of(r) or "missing"
+        r = run_apply(wpd, "--release-backup", "--allow-warned", "--yes", "--confirm", tok)
+        check(r.returncode == 0 and not os.path.exists(rec["backup"]), "release --allow-warned removes backup")
+
+        # stray backup file and unknown --only are never released
+        wl, wpd = world("stray")
+        rec = [j for j in journal(wpd) if j.get("op") == "convert" and j.get("status") == "done"][0]
+        stray = os.path.join(os.path.dirname(rec["backup"]), "stray.mov")
+        with open(stray, "wb") as fh:
+            fh.write(b"stray")
+        r = run_apply(wpd, "--release-backup", "--only", "999999")
+        check(r.returncode == 1 and "not in the journal" in r.stdout and os.path.isfile(stray),
+              "release refuses --only id not in the journal: %s" % r.stdout[-300:])
+        r = run_apply(wpd, "--release-backup")
+        tok = token_of(r) or "missing"
+        r = run_apply(wpd, "--release-backup", "--yes", "--confirm", tok)
+        check(r.returncode == 0 and os.path.isfile(stray) and not os.path.exists(rec["backup"]),
+              "release removes only journaled backup (stray kept)")
+
+        # kill during release: journal explains state, converted file never lost
+        wl, wpd = world("kill")
+        rec = [j for j in journal(wpd) if j.get("op") == "convert" and j.get("status") == "done"][0]
+        r = run_apply(wpd, "--release-backup")
+        tok = token_of(r) or "missing"
+        env = dict(os.environ, MEDIA_CONVERT_RELEASE_KILL_AFTER="1")
+        p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), wpd,
+                            "--release-backup", "--yes", "--confirm", tok],
+                           capture_output=True, text=True, env=env)
+        check(p.returncode != 0 and not os.path.exists(rec["backup"]),
+              "kill during release: backup removed, process died: rc=%d" % p.returncode)
+        check(os.path.isfile(rec["target"]) and io_sha(rec["target"]) == rec["target_sha256"],
+              "kill during release: converted file intact")
+        jr = journal(wpd)
+        check(any(j.get("op") == "release" and j.get("status") == "releasing" for j in jr)
+              and not any(j.get("op") == "release" and j.get("status") == "released" for j in jr),
+              "kill during release: journal explains the releasing state")
+        r = run_apply(wpd, "--release-backup")
+        check(r.returncode == 0 and "interrupted release" in r.stdout,
+              "interrupted release is reconciled on the next release: %s" % r.stdout[-300:])
+        r = run_undo(wpd)
+        check(r.returncode == 1 and "released" in r.stdout and os.path.isfile(rec["target"]),
+              "undo refuses a released item with a clear message and keeps the converted file: %s"
+              % r.stdout[-300:])
+
+        # undo after partial release restores the unreleased items and lists the released
+        wl, wpd = world("partial", n=2)
+        done = [j for j in journal(wpd) if j.get("op") == "convert" and j.get("status") == "done"]
+        first = done[0]
+        r = run_apply(wpd, "--release-backup", "--only", str(first["id"]))
+        tok = token_of(r) or "missing"
+        r = run_apply(wpd, "--release-backup", "--only", str(first["id"]), "--yes", "--confirm", tok)
+        check(r.returncode == 0 and not os.path.exists(first["backup"]), "partial release released one item")
+        second = [d for d in done if str(d["id"]) != str(first["id"])][0]
+        r = run_undo(wpd)
+        check(r.returncode == 1 and "released" in r.stdout and os.path.isfile(second["src"]),
+              "undo after partial release restores unreleased items: %s" % r.stdout[-400:])
+        check(os.path.isfile(first["target"]), "undo after partial release keeps the released item's converted file")
+
+        # ---------------- forecast: same volume, other volume, after release ----------
+        rp = [os.path.join(tmp, "fvol")]
+        os.makedirs(rp[0])
+        plan = {"roots": rp, "settings": {"output": "replace", "backup_dir": "media-convert-backup"},
+                "items": [
+                    {"id": 1, "src": "a.mp4", "root": 0, "class": "reencode", "target": "a.mp4",
+                     "size": 1 << 30},
+                    {"id": 2, "src": "b.mp4", "root": 0, "class": "reencode", "target": "b.mp4",
+                     "size": 2 << 30},
+                ]}
+        lines = sc.space_forecast_lines(plan, same_volume_fn=lambda a, b: True)
+        joined = "\n".join(lines)
+        check("space forecast (same-volume backup): 5.00 GiB = 3.00 GiB estimated outputs + 2.00 GiB biggest temp" in joined,
+              "forecast same volume = sum outputs + biggest temp: %r" % joined)
+        check("space after release:" in joined, "forecast shows space after release")
+        lines = sc.space_forecast_lines(plan, same_volume_fn=lambda a, b: False)
+        joined = "\n".join(lines)
+        check("space forecast (other-volume backup): 3.00 GiB of originals on the backup volume (+ 2.00 GiB biggest temp on the target)" in joined,
+              "forecast other volume = originals there: %r" % joined)
+
+        # scan summary carries the forecast
+        wl = os.path.join(tmp, "sum-forecast")
+        make(os.path.join(wl, "clip.mov"), ["-c:v", "mpeg4", "-q:v", "2"], w=160, h=90, r=10, d=1)
+        tag_keys(os.path.join(wl, "clip.mov"))
+        old(os.path.join(wl, "clip.mov"))
+        spd = os.path.join(tmp, "sum-forecast-plan")
+        scan([wl], spd, "--cache", "")
+        text = open(os.path.join(spd, "summary.txt"), encoding="utf-8").read()
+        check("space forecast (same-volume backup):" in text and "space after release:" in text,
+              "scan summary shows space forecast + after release")
+
+        # space_plan.py convert model: same vs other volume (monkeypatch volumes)
+        sp_dir = os.path.join(os.path.dirname(ROOT), "media-consolidate", "skills",
+                              "media-consolidate", "scripts")
+        if os.path.isfile(os.path.join(sp_dir, "space_plan.py")):
+            sys.path.insert(0, sp_dir)
+            import space_plan as spmod
+            real_vol = spmod._vol_key
+            try:
+                spmod._vol_key = lambda p: ("test", "bak") if "media-convert-backup" in str(p) else ("test", "root")
+                need, _out = spmod._convert_need(plan, "replace", None)
+                totals = need.need()
+                check(sorted(totals.values()) == [2 << 30, 3 << 30] or
+                      sum(totals.values()) == (3 << 30) + (2 << 30),
+                      "space_plan other-volume: originals on backup + biggest temp on target: %r" % totals)
+                check(totals.get(("test", "bak")) == 3 << 30,
+                      "space_plan other-volume backup volume charges originals: %r" % totals)
+                spmod._vol_key = lambda p: ("test", "same")
+                need, _out = spmod._convert_need(plan, "replace", None)
+                totals = need.need()
+                check(list(totals.values()) == [5 << 30] and
+                      list(totals.keys()) == [("test", "same")],
+                      "space_plan same-volume: sum outputs + biggest temp on one volume: %r" % totals)
+            finally:
+                spmod._vol_key = real_vol
+        else:
+            check(False, "space_plan.py not found at %s" % sp_dir)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def abbrev_287_tests():
     # #287: an abbreviated flag exits 2, never expands to the real flag
     # (argparse allow_abbrev=False). Parsing fails before any file is
@@ -5146,6 +5380,7 @@ if __name__ == "__main__":
         cache_identity_tests()
         cwal_tests()
         convert_467_470_tests()
+        storage_move_tests()
         n4b_tests()
         x03_tests()
         rollback_guard_tests()

@@ -29,6 +29,7 @@ Journal: journal.jsonl + mapping.csv next to the plan (or --journal).
 Exit codes: 0 ok, 1 refused (bad plan / forbidden path), 2 usage, 3 some groups refused.
 """
 import argparse
+import ctypes
 import csv
 import datetime as dt
 import errno
@@ -92,12 +93,14 @@ def read_journal(path):
 
 
 def live_records(recs):
-    """apply records not yet undone, keyed by destination (newest wins)."""
+    """apply records not yet undone/released, keyed by destination (newest wins)."""
     state = {}
     for r in recs:
         if r.get("action") == "apply":
             state[r["dst"]] = r
         elif r.get("action") == "undo":
+            state.pop(r["dst"], None)
+        elif r.get("action") == "release" and r.get("status") == "released":
             state.pop(r["dst"], None)
     return state
 
@@ -399,11 +402,17 @@ def _apply_merge(g, ops, done, jf, moved=None):
 
 def write_mapping(journal):
     status = {}
+    released = set()
     for r in read_journal(journal):
         if r.get("action") == "apply":
             status[r["dst"]] = ("quarantined", r)
         elif r.get("action") == "undo" and r["dst"] in status:
             status[r["dst"]] = ("restored", status[r["dst"]][1])
+        elif r.get("action") == "release" and r.get("status") == "released":
+            released.add(r["dst"])
+    for dst in released:
+        if dst in status:
+            status[dst] = ("released", status[dst][1])
     with open(os.path.join(os.path.dirname(journal), "mapping.csv"), "w", newline="", encoding="utf-8") as mf:
         w = csv.writer(mf)
         w.writerow(["original_path", "quarantine_path", "sha256", "role", "keeper", "time", "status"])
@@ -412,6 +421,30 @@ def write_mapping(journal):
 
 
 # ---- file operations --------------------------------------------------------------------------
+def _existing(path):
+    """Nearest existing ancestor of path (abspath). Always returns a path."""
+    cur = os.path.abspath(path)
+    while not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return cur
+
+
+def _volume_key(path):
+    """Volume identity of path: device number, else the drive anchor."""
+    try:
+        return ("dev", os.stat(_existing(path)).st_dev)
+    except OSError:
+        drive, _ = os.path.splitdrive(os.path.abspath(path))
+        return ("anchor", (drive or os.sep).lower())
+
+
+def same_volume(a, b):
+    return _volume_key(a) == _volume_key(b)
+
+
 def same_device(a, d):
     try:
         return os.stat(a).st_dev == os.stat(d).st_dev
@@ -419,9 +452,23 @@ def same_device(a, d):
         return False
 
 
+def free_bytes(path):
+    """Free bytes on path's volume. SPACE_PLAN_TEST_FREE fakes it in tests."""
+    override = os.environ.get("SPACE_PLAN_TEST_FREE")
+    if override is not None:  # tests only: fake a nearly-full disk
+        try:
+            return int(override)
+        except ValueError:
+            return 0
+    try:
+        return shutil.disk_usage(_existing(path)).free
+    except OSError:
+        return 0
+
+
 def _link_noclobber(src, dst):
     """Atomically create dst as a second name of src; fails if dst exists. False when the filesystem
-    cannot hard-link (caller falls back to copying). FileExistsError propagates."""
+    cannot hard-link (caller falls back to a no-overwrite rename/copy). FileExistsError propagates."""
     try:
         os.link(src, dst)
         return True
@@ -434,6 +481,71 @@ def _link_noclobber(src, dst):
         raise
 
 
+def _rename_noclobber(src, dst):
+    """Rename src to dst without ever replacing an existing dst (no extra bytes).
+
+    Windows os.rename refuses an existing target. Linux renameat2(RENAME_NOREPLACE)
+    and macOS renamex_np(RENAME_EXCL) are atomic; the fallback creates an exclusive
+    placeholder at dst and renames over our own placeholder. FileExistsError when
+    dst already exists.
+    """
+    if os.path.lexists(dst):
+        raise FileExistsError("target exists: %s" % dst)
+    if os.name == "nt":
+        os.rename(src, dst)  # refuses an existing target on Windows
+        return
+    libc = None
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+    except OSError:
+        libc = None
+    if libc is not None:
+        try:
+            if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
+                AT_FDCWD, RENAME_NOREPLACE = -100, 1
+                ctypes.set_errno(0)
+                res = libc.renameat2(AT_FDCWD, os.fsencode(src), AT_FDCWD,
+                                     os.fsencode(dst), RENAME_NOREPLACE)
+                if res == 0:
+                    return
+                err = ctypes.get_errno()
+                if err == errno.EEXIST:
+                    raise FileExistsError("target exists: %s" % dst)
+                if err not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+                    raise OSError(err, os.strerror(err), dst)
+            elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
+                RENAME_EXCL = 0x00000002
+                ctypes.set_errno(0)
+                res = libc.renamex_np(os.fsencode(src), os.fsencode(dst), RENAME_EXCL)
+                if res == 0:
+                    return
+                err = ctypes.get_errno()
+                if err == errno.EEXIST:
+                    raise FileExistsError("target exists: %s" % dst)
+                if err not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
+                    raise OSError(err, os.strerror(err), dst)
+        except (AttributeError, TypeError):
+            pass
+    # Fallback: reserve dst exclusively (never overwrites a foreign file), then
+    # rename over our own placeholder atomically.
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(dst, flags, 0o600)
+    except FileExistsError:
+        raise FileExistsError("target exists: %s" % dst)
+    os.close(fd)
+    try:
+        os.rename(src, dst)
+    except OSError:
+        try:
+            os.unlink(dst)
+        except OSError:
+            pass
+        raise
+
+
 def _copy_excl(src, dst):
     with open(src, "rb") as fi, open(dst, "xb") as fo:
         shutil.copyfileobj(fi, fo, 1 << 20)
@@ -442,18 +554,34 @@ def _copy_excl(src, dst):
 
 
 def move_file(src, dst, digest):
-    """Never overwrites; verifies SHA-256 at the destination before the source is removed."""
+    """Never overwrites; verifies SHA-256 at the destination before the source is removed.
+
+    Same volume: hard link, else a no-overwrite rename (zero extra bytes, no
+    second copy). Cross volume: copy ONE file to a temp on the destination,
+    verify, then place it by rename (or hard link) and only then remove the
+    source; peak extra space is one file, never the library.
+    """
     ml.refuse_if_photos_library(src, what="source")
     ml.refuse_if_photos_library(dst, what="destination")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if os.path.lexists(dst):
         raise RuntimeError("target exists: %s" % dst)
     try:
-        if same_device(src, os.path.dirname(dst)) and _link_noclobber(src, dst):
+        if same_volume(src, os.path.dirname(dst)):
+            if _link_noclobber(src, dst):
+                if sha256(dst) != digest:
+                    os.unlink(dst)
+                    raise RuntimeError("SHA-256 differs after move: %s" % dst)
+                os.unlink(src)
+                return
+            # No hard links (e.g. exFAT): a same-volume rename needs no new bytes.
+            _rename_noclobber(src, dst)
             if sha256(dst) != digest:
-                os.unlink(dst)
+                try:
+                    _rename_noclobber(dst, src)
+                except OSError:
+                    pass
                 raise RuntimeError("SHA-256 differs after move: %s" % dst)
-            os.unlink(src)
             return
         tmp = dst + TMP
         try:
@@ -464,15 +592,16 @@ def move_file(src, dst, digest):
             shutil.copystat(src, tmp)
             if sha256(tmp) != digest:
                 raise RuntimeError("copy verification failed: %s" % src)
-            linked = _link_noclobber(tmp, dst)
+            if _link_noclobber(tmp, dst):
+                os.unlink(tmp)
+            else:
+                # No hard links: rename the VERIFIED temp instead of copying again.
+                _rename_noclobber(tmp, dst)
+        except FileExistsError:
+            raise RuntimeError("target exists: %s" % dst)
         finally:
-            os.unlink(tmp)
-        if not linked:
-            _copy_excl(src, dst)
-            shutil.copystat(src, dst)
-            if sha256(dst) != digest:
-                os.unlink(dst)
-                raise RuntimeError("copy verification failed: %s" % src)
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
         os.unlink(src)
     except FileExistsError:
         raise RuntimeError("target exists: %s" % dst)
@@ -653,11 +782,164 @@ def analyse_group(gi, g, plan, refs, qdir, live, already_moved=None):
     return jobs, problems
 
 
+def _release_records(recs):
+    """State of release records per quarantined path: dst -> last release record."""
+    rel = {}
+    for r in recs:
+        if r.get("action") == "release" and r.get("dst"):
+            rel[r["dst"]] = r
+    return rel
+
+
+def release_quarantine(a):
+    """Permanently free space used by quarantined duplicates (separate, explicit step).
+
+    Dry-run by default: lists eligible files and prints a confirmation token. Only
+    files the journal recorded as quarantined are candidates; exact groups only
+    unless `same` is requested. Each file's keeper must still exist with the
+    planned SHA-256 and the quarantined file must still match its journaled
+    SHA-256; otherwise nothing is released. Every release is journaled before the
+    file is unlinked, so undo.py reports what can no longer be restored.
+    """
+    if not a.journal:
+        sys.exit("--release-quarantine needs --journal FILE")
+    if a.dry_run and a.yes:
+        sys.exit("--dry-run and --yes are mutually exclusive")
+    journal = os.path.abspath(a.journal)
+    ml.refuse_if_photos_library(journal, what="--journal")
+    if a.include_same:
+        tiers = ["exact", "same"]
+    else:
+        tiers = [t.strip() for t in (a.tiers or "").split(",") if t.strip()]
+    if not tiers or any(t not in ("exact", "same") for t in tiers):
+        sys.exit("--tiers accepts only: exact, same (comma separated)")
+    recs = read_journal(journal)
+    live = live_records(recs)
+    rel = _release_records(recs)
+    only = [os.path.abspath(p) for p in (a.only or [])]
+    live_by_path = {}
+    for r in live.values():
+        live_by_path[os.path.abspath(r["dst"])] = r
+        live_by_path[os.path.abspath(r["src"])] = r
+    problems = []
+    selected = []
+    if only:
+        seen_only = set()
+        for p in only:
+            r = live_by_path.get(p)
+            if r is None or p not in (os.path.abspath(r["dst"]), os.path.abspath(r["src"])):
+                problems.append("not in the journal (never released): %s" % p)
+                continue
+            if r["dst"] in seen_only:
+                continue
+            seen_only.add(r["dst"])
+            selected.append(r)
+    else:
+        selected = list(live.values())
+    if problems:
+        print("REFUSED - nothing was released:")
+        for p in problems:
+            print("  " + p)
+        return 1
+    cands, notes = [], []
+    seen_units = {}
+    for r in sorted(selected, key=lambda x: (x.get("time", ""), x["dst"])):
+        dst = r["dst"]
+        if dst in rel and rel[dst].get("status") == "released":
+            continue  # already released
+        if rel.get(dst, {}).get("status") == "releasing" and not os.path.lexists(dst):
+            notes.append("already released by an interrupted run: %s" % dst)
+            continue
+        tier = r.get("tier")
+        if tier not in ("exact", "same"):
+            problems.append("journal record has no tier (older apply journal), not released: %s" % dst)
+            continue
+        if tier not in tiers:
+            notes.append("tier %s not requested (default exact; use --include-same/--tiers): %s"
+                         % (tier, dst))
+            continue
+        root = r.get("quarantine_root")
+        if not root or not is_under(dst, root) or ml.photos_library_hit(dst):
+            problems.append("not inside the journal's quarantine folder, never released: %s" % dst)
+            continue
+        ph = _refuse_placeholder(dst)
+        if ph:
+            problems.append(ph)
+            continue
+        if not os.path.isfile(dst):
+            problems.append("already gone: %s" % dst)
+            continue
+        if sha256(dst) != r["sha256"]:
+            problems.append("changed since quarantine, never released: %s" % dst)
+            continue
+        keeper = r.get("keeper")
+        ksha = r.get("keeper_sha256")
+        if not ksha:
+            problems.append("journal record has no keeper SHA-256 (older apply journal), not released: %s" % dst)
+            continue
+        kp = _refuse_placeholder(keeper)
+        if kp:
+            problems.append("keeper is a cloud placeholder, not released: %s" % keeper)
+            continue
+        if not keeper or not os.path.isfile(keeper):
+            problems.append("keeper is missing, duplicate kept: %s" % keeper)
+            continue
+        if sha256(keeper) != ksha:
+            problems.append("keeper changed since the scan, duplicate kept: %s" % keeper)
+            continue
+        cands.append(r)
+        seen_units.setdefault(r.get("unit"), []).append(r)
+    print("quarantined files recorded in the journal and still intact (tiers: %s): %d"
+          % (",".join(tiers), len(cands)))
+    for r in cands:
+        print("  [%s] %s" % (r.get("tier"), r["dst"]))
+    for n in notes:
+        print("  note: " + n)
+    if problems:
+        print("REFUSED - nothing was released:")
+        for p in problems:
+            print("  " + p)
+        return 1
+    if not cands:
+        print("nothing to release")
+        return 0
+    token = hashlib.sha256(("release-quarantine\n" + "\n".join(
+        "%s %s" % (r["dst"], r["sha256"]) for r in cands)).encode(
+            "utf-8", "surrogateescape")).hexdigest()[:8]
+    print("PERMANENT DELETION - released duplicates cannot be restored. Confirmation token: %s" % token)
+    if not a.yes or a.dry_run:
+        print("Not released. To release, re-run with --yes --confirm %s" % token)
+        return 2
+    given = a.confirm
+    if given is None and sys.stdin.isatty():
+        given = input("Type the token to confirm: ").strip()
+    if given != token:
+        print("REFUSED: missing or wrong confirmation token. Nothing was released.")
+        return 1
+    with open(journal, "a", encoding="utf-8") as jf:
+        for r in cands:
+            base = {"action": "release", "status": "releasing", "unit": r.get("unit"),
+                    "role": r.get("role"), "keeper": r.get("keeper"), "src": r["src"],
+                    "dst": r["dst"], "sha256": r["sha256"], "size": r.get("size"),
+                    "quarantine_root": r.get("quarantine_root"), "time": now()}
+            jf.write(json.dumps(base, ensure_ascii=False) + "\n")
+            jf.flush()
+            os.fsync(jf.fileno())
+            os.remove(r["dst"])
+            prune_empty(os.path.dirname(r["dst"]), r.get("quarantine_root") or r["dst"])
+            jf.write(json.dumps(dict(base, status="released", time=now()), ensure_ascii=False) + "\n")
+            jf.flush()
+            os.fsync(jf.fileno())
+    write_mapping(journal)
+    print("released %d file(s); undo can no longer restore them" % len(cands))
+    return 0
+
+
 def main(argv=None):
     ml.fix_stdio()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)  # #287
-    ap.add_argument("plan")
+    ap.add_argument("plan", nargs="?")
     ap.add_argument("--quarantine")
     ap.add_argument("--reference", action="append", default=[])
     ap.add_argument("--journal")
@@ -667,7 +949,22 @@ def main(argv=None):
                     help="also copy a capture date/GPS the keeper lacks from a quarantined "
                          "loser into <keeper>.xmp (created/extended via exiftool, journaled, "
                          "undone by undo.py); conflicting dates are reported, never merged")
+    ap.add_argument("--release-quarantine", action="store_true",
+                    help="separate permanent step: delete quarantined duplicates (dry-run by "
+                         "default, needs --yes --confirm TOKEN; exact groups only unless same is asked)")
+    ap.add_argument("--tiers", default="exact",
+                    help="release-quarantine tiers (default exact; use exact,same or --include-same)")
+    ap.add_argument("--include-same", action="store_true",
+                    help="release-quarantine: also allow tier same")
+    ap.add_argument("--only", action="append", default=[],
+                    help="release-quarantine: only this journaled path (repeatable)")
+    ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--confirm")
     a = ap.parse_args(argv)
+    if a.release_quarantine:
+        return release_quarantine(a)
+    if not a.plan:
+        ap.error("plan is required")
     if a.apply and a.dry_run:
         ap.error("--apply and --dry-run are mutually exclusive")
     if a.merge_metadata and not shutil.which("exiftool"):
@@ -721,6 +1018,28 @@ def main(argv=None):
 
     n_groups = n_files = 0
     n_merged, n_conflicts = 0, 0
+    # Cross-volume quarantine only: check that the destination volume can hold
+    # every byte that must be copied there. Same-volume quarantine is a rename
+    # and needs no new space, so it is never blocked by this check.
+    if a.apply:
+        need_by_vol = {}
+        sample_by_vol = {}
+        for _gi, _g, jobs in todo:
+            for _unit, _role, src, dst, _qroot in jobs:
+                if same_volume(src, os.path.dirname(dst)):
+                    continue
+                key = _volume_key(dst)
+                sample_by_vol.setdefault(key, os.path.dirname(dst))
+                need_by_vol[key] = need_by_vol.get(key, 0) + (
+                    plan["manifest"].get(src, {}).get("size") or 0)
+        for key, need in sorted(need_by_vol.items(), key=lambda kv: str(kv[0])):
+            if need <= 0:
+                continue
+            have = free_bytes(sample_by_vol[key])
+            if have < need:
+                print("REFUSED: quarantine is on another volume and needs %d byte(s), "
+                      "only %d free; nothing was changed" % (need, have))
+                return 1
     jf = open(journal, "a", encoding="utf-8") if a.apply else None
     try:
         for gi, g, jobs in todo + [(gi, g, []) for gi, g in merge_only]:
@@ -794,6 +1113,8 @@ def main(argv=None):
             for unit, role, src, dst, qroot in done:
                 m = plan["manifest"][src]
                 jf.write(json.dumps({"action": "apply", "unit": unit, "role": role, "keeper": g["keeper"],
+                                     "tier": g.get("tier"),
+                                     "keeper_sha256": plan["manifest"].get(g["keeper"], {}).get("sha256"),
                                      "src": src, "dst": dst, "sha256": m["sha256"], "size": m["size"],
                                      "quarantine_root": qroot, "time": now()}, ensure_ascii=False) + "\n")
             jf.flush()

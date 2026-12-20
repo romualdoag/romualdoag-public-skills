@@ -1340,6 +1340,88 @@ def _finish(item, d):
 CLASSES = ["never", "keep", "remux", "reencode", "review", "repair-first"]
 
 
+def _existing_path(path):
+    cur = os.path.abspath(path)
+    while not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return cur
+
+
+def _same_vol(a, b):
+    try:
+        return os.stat(_existing_path(a)).st_dev == os.stat(_existing_path(b)).st_dev
+    except OSError:
+        return os.path.splitdrive(os.path.abspath(a))[0].lower() == \
+            os.path.splitdrive(os.path.abspath(b))[0].lower()
+
+
+def space_forecast_lines(plan, same_volume_fn=None):
+    """Disk forecast from the plan (counts/bytes only, no file names).
+
+    replace + backup on the same volume: new bytes are the converted outputs
+    (estimated as the source size, the only plan-time figure) plus the biggest
+    temp file. replace + backup on another volume: the originals are copied to
+    that backup volume, plus the biggest temp on the target. Also reports the
+    space after release (backups removed, converted files stay).
+    """
+    same_volume_fn = same_volume_fn or _same_vol
+    s = plan.get("settings") or {}
+    roots = plan.get("roots") or []
+    work = [i for i in plan.get("items", []) if i.get("class") in ("remux", "reencode")]
+    if not work:
+        return []
+    mode = s.get("output", "replace")
+    if mode != "replace":
+        total = sum(i.get("size") or 0 for i in work)
+        return ["space forecast (beside): %.2f GiB of new outputs (originals kept)" % (total / 2 ** 30),
+                "space after release: not applicable (beside keeps originals; nothing to release)"]
+    configured = s.get("backup_dir") or "media-convert-backup"
+    same_n, same_out, same_max = 0, 0, 0
+    other_n, other_src, other_max, other_growth = 0, 0, 0, 0
+    total_out = total_src = 0
+    for it in work:
+        size = it.get("size") or 0
+        est = size  # estimated output at plan time
+        try:
+            root = roots[it.get("root", 0)]
+        except (IndexError, TypeError):
+            continue
+        if os.path.isabs(configured):
+            bdir = configured
+        else:
+            bdir = os.path.join(root, configured)
+        total_out += est
+        total_src += size
+        if same_volume_fn(root, bdir):
+            same_n += 1
+            same_out += est
+            same_max = max(same_max, est)
+        else:
+            other_n += 1
+            other_src += size
+            other_max = max(other_max, est)
+            other_growth += max(0, est - size)
+    lines = []
+    if same_n:
+        need = same_out + same_max
+        lines.append("space forecast (same-volume backup): %.2f GiB = %.2f GiB estimated outputs "
+                     "+ %.2f GiB biggest temp" % (need / 2 ** 30, same_out / 2 ** 30, same_max / 2 ** 30))
+    if other_n:
+        lines.append("space forecast (other-volume backup): %.2f GiB of originals on the backup volume "
+                     "(+ %.2f GiB biggest temp on the target%s)"
+                     % (other_src / 2 ** 30, other_max / 2 ** 30,
+                        ", + %.2f GiB output growth" % (other_growth / 2 ** 30) if other_growth else ""))
+    net = total_out - total_src
+    lines.append("space after release: %.2f GiB estimated outputs remain, %.2f GiB originals released; "
+                 "net target usage %+.2f GiB (%s)"
+                 % (total_out / 2 ** 30, total_src / 2 ** 30, net / 2 ** 30,
+                    "frees space" if net <= 0 else "needs extra space"))
+    return lines
+
+
 def summary_lines(plan, after_apply=False, terminal=None):
     """Shared scan-summary block (C05): one helper, no drift between report.html and summary.txt.
 
@@ -1369,7 +1451,9 @@ def summary_lines(plan, after_apply=False, terminal=None):
                   "(see plan.json settings exclude_list_unmatched)" % s["exclude_list_unmatched"]]
     lines += ["", "by rule: " + ", ".join("%s=%d" % kv for kv in sorted(by_rule.items())), "",
               "to write: %d files, %.2f GiB; re-encode media time: %.1f h" % (
-                  len(work), work_bytes / 2 ** 30, re_secs / 3600.0),
+                  len(work), work_bytes / 2 ** 30, re_secs / 3600.0)]
+    lines += space_forecast_lines(plan)
+    lines += [
               "settings: profile=%s output=%s deinterlace=%s ac3=%s quality warnings=%s hwaccel=%s preset=%s crf=%s/%s/%s min_saving=%.2f" % (
                   s["profile"], s["output"], s["deinterlace"], s["ac3"], s["quality_warning_policy"],
                   s.get("hwaccel", "off"), s["preset"], s["crf_h264_sd"], s["crf_h264"], s["crf_hevc"],

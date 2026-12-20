@@ -3396,6 +3396,7 @@ def _main():
              f"duplicate groups: {len(out_groups)} (exact {sum(g['tier'] == 'exact' for g in out_groups)}, "
              f"same content {sum(g['tier'] == 'same' for g in out_groups)})",
              f"to quarantine after approval: {n_q} files, {freed / 1e6:.1f} MB",
+             space_can_free(out_groups),
              (f"related (review only, never moved): {rel_pairs} pair(s)"
               + (f" in {len(rel)} record(s)" if rel_compact else "")
               + f", in {len({r['series'] for r in rel if r['series']})} series + "
@@ -3464,6 +3465,23 @@ def thumb_name(path, size, mtime_ns, version=None):
     ver = sl.THUMB_VERSION if version is None else version
     key = f"{ver}|{size}|{mtime_ns}|{path}"
     return hashlib.sha1(key.encode()).hexdigest()[:16] + ".jpg"
+
+
+def space_can_free(groups):
+    """Counts and bytes only (no file names): freeable space split by tier."""
+    stats = {"exact": [0, 0], "same": [0, 0]}
+    for g in groups:
+        tier = g.get("tier") if g.get("tier") in stats else "same"
+        for m in g.get("members", []):
+            if not m.get("keep"):
+                stats[tier][0] += 1
+                stats[tier][1] += m.get("size") or 0
+    n = stats["exact"][0] + stats["same"][0]
+    total = stats["exact"][1] + stats["same"][1]
+    return ("space you can free: %d files, %.2f GB (exact: %d files, %.2f GB; "
+            "same: %d files, %.2f GB)"
+            % (n, total / 1e9, stats["exact"][0], stats["exact"][1] / 1e9,
+               stats["same"][0], stats["same"][1] / 1e9))
 
 
 def write_html(out, groups, rel, workers=1):
@@ -3610,6 +3628,7 @@ def write_html(out, groups, rel, workers=1):
             "@media(prefers-color-scheme:dark){body{background:#111;color:#ddd}.g{background:#1b1b1b;border-color:#333}.pager{background:#111}}"
             "</style><h1>media-dedup report</h1>"
             f"<p>{len(groups)} group(s). Green = keep, red = quarantine after approval. "
+            f"{e(space_can_free(groups))}. "
             f"{total_pairs} related pair(s) at the end (never moved), ordered by risk "
             f"(closest to 'same' first): {len(series)} template series "
             f"({n_series_pairs} pairs, collapsed below) + {flat_pairs} single pair(s)."

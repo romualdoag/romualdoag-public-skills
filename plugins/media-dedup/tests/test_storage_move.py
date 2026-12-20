@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""STORAGE-MOVE media-dedup (#520): no extra copies, space check, release.
+
+Synthetic files only. Run: python3 -I plugins/media-dedup/tests/test_storage_move.py
+"""
+import contextlib
+import hashlib
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "media-dedup", "scripts")
+sys.path.insert(0, SCRIPTS)
+import apply as ap  # noqa: E402
+
+
+def sha256(p):
+    h = hashlib.sha256()
+    with open(p, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def tree(root):
+    out = {}
+    for d, _, files in os.walk(root):
+        for f in files:
+            p = os.path.join(d, f)
+            out[os.path.relpath(p, root)] = sha256(p)
+    return out
+
+
+def make_world(tmp, exact_pair=True, same_pair=False):
+    """Craft a schema-2 plan with real files + manifest and journaled apply."""
+    root = os.path.join(tmp, "lib")
+    os.makedirs(root)
+    files = [("e1.jpg", b"exact-keeper-bytes"), ("e2.jpg", b"exact-keeper-bytes")]
+    groups = []
+    if exact_pair:
+        groups.append(("exact", "e1.jpg", "e2.jpg"))
+    if same_pair:
+        files += [("s1.jpg", b"same-keeper-bytes"), ("s2.jpg", b"same-other-bytes")]
+        groups.append(("same", "s1.jpg", "s2.jpg"))
+    manifest = {}
+    for name, data in files:
+        p = os.path.join(root, name)
+        with open(p, "wb") as fh:
+            fh.write(data)
+        st = os.stat(p)
+        manifest[p] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": sha256(p)}
+    out_groups = []
+    for tier, keeper, loser in groups:
+        kp, lp = os.path.join(root, keeper), os.path.join(root, loser)
+        out_groups.append({
+            "tier": tier, "keeper": kp,
+            "members": [
+                {"path": kp, "keep": True, "keeper": True, "reference": False,
+                 "sidecars": [], "live": [], "root": root, "size": manifest[kp]["size"]},
+                {"path": lp, "keep": False, "keeper": False, "reference": False,
+                 "sidecars": [], "live": [], "root": root, "size": manifest[lp]["size"]},
+            ],
+        })
+    out = os.path.join(tmp, "out")
+    os.makedirs(out)
+    plan = {"schema": 2, "roots": [root], "manifest": manifest, "groups": out_groups,
+            "reference": [], "scan_options": {"quarantine": None}}
+    pp = os.path.join(out, "plan.json")
+    with open(pp, "w", encoding="utf-8") as fh:
+        json.dump(plan, fh)
+    return root, out, pp
+
+
+def run_main(argv):
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        try:
+            rc = ap.main(argv)
+        except SystemExit as e:
+            rc = e.code if isinstance(e.code, int) else 1
+    return rc, buf.getvalue()
+
+
+class MoveFileTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_sm_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_link_failure_same_volume_renames_without_copy(self):
+        """Without hard links the same-volume move is a rename, never a full copy."""
+        src = os.path.join(self.tmp, "src.bin")
+        dst = os.path.join(self.tmp, "dst.bin")
+        with open(src, "wb") as fh:
+            fh.write(b"x" * 4096)
+        copies = []
+
+        def no_copy(a, b):
+            copies.append((a, b))
+            raise AssertionError("copy must not run when a rename is possible")
+
+        with mock.patch.object(ap, "_link_noclobber", return_value=False), \
+                mock.patch.object(ap, "_copy_excl", side_effect=no_copy):
+            ap.move_file(src, dst, sha256(src))
+        self.assertEqual(copies, [])
+        self.assertFalse(os.path.exists(src))
+        self.assertTrue(os.path.isfile(dst))
+        self.assertEqual(os.path.getsize(dst), 4096)
+
+    def test_rename_fallback_never_overwrites_existing_target(self):
+        src = os.path.join(self.tmp, "src.bin")
+        dst = os.path.join(self.tmp, "dst.bin")
+        with open(src, "wb") as fh:
+            fh.write(b"source")
+        with open(dst, "wb") as fh:
+            fh.write(b"occupied")
+        with mock.patch.object(ap, "_link_noclobber", return_value=False):
+            with self.assertRaises(RuntimeError):
+                ap.move_file(src, dst, sha256(src))
+        with open(dst, "rb") as fh:
+            self.assertEqual(fh.read(), b"occupied")
+        self.assertTrue(os.path.isfile(src))
+
+
+class SpaceCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_space_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_cross_volume_quarantine_that_does_not_fit_is_refused_with_zero_changes(self):
+        root, out, pp = make_world(self.tmp)
+        qdir = os.path.join(self.tmp, "other-volume", "q")
+        before = tree(self.tmp)
+        real_key = ap._volume_key
+
+        def fake_key(path):
+            if os.path.abspath(path).startswith(os.path.abspath(qdir)):
+                return ("test-vol", "other")
+            return real_key(path)
+
+        with mock.patch.object(ap, "_volume_key", side_effect=fake_key), \
+                mock.patch.dict(os.environ, {"SPACE_PLAN_TEST_FREE": "1"}):
+            rc, text = run_main([pp, "--quarantine", qdir, "--apply"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("REFUSED", text)
+        self.assertIn("another volume", text)
+        self.assertEqual(tree(self.tmp), before)
+        self.assertFalse(os.path.exists(os.path.join(out, "journal.jsonl")))
+        self.assertFalse(os.path.exists(qdir))
+
+    def test_same_volume_quarantine_ignores_free_space_check(self):
+        root, out, pp = make_world(self.tmp)
+        with mock.patch.dict(os.environ, {"SPACE_PLAN_TEST_FREE": "1"}):
+            rc, text = run_main([pp, "--apply"])
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(os.path.exists(os.path.join(root, "e2.jpg")))
+        self.assertTrue(os.path.isfile(os.path.join(root, "_duplicados", "e2.jpg")))
+
+
+class ReleaseTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_rel_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def token(self, text):
+        m = re.search(r"Confirmation token:\s*([0-9a-f]{8})", text)
+        self.assertTrue(m, text)
+        return m.group(1)
+
+    def test_release_requires_token_and_exact_default_and_undo_reports(self):
+        root, out, pp = make_world(self.tmp, exact_pair=True, same_pair=True)
+        rc, text = run_main([pp, "--apply"])
+        self.assertEqual(rc, 0, text)
+        jr = os.path.join(out, "journal.jsonl")
+        q = os.path.join(root, "_duplicados")
+        e2, s2 = os.path.join(q, "e2.jpg"), os.path.join(q, "s2.jpg")
+        self.assertTrue(os.path.isfile(e2) and os.path.isfile(s2))
+
+        rc, text = run_main(["--release-quarantine", "--journal", jr])
+        self.assertEqual(rc, 2, text)
+        tok = self.token(text)
+        self.assertTrue(os.path.isfile(e2) and os.path.isfile(s2))
+
+        rc, text = run_main(["--release-quarantine", "--journal", jr, "--yes",
+                             "--confirm", "deadbeef"])
+        self.assertEqual(rc, 1, text)
+        self.assertIn("Nothing was released", text)
+        self.assertTrue(os.path.isfile(e2) and os.path.isfile(s2))
+
+        # default = exact only: the same-tier duplicate is kept
+        rc, text = run_main(["--release-quarantine", "--journal", jr, "--yes",
+                             "--confirm", tok])
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(os.path.exists(e2))
+        self.assertTrue(os.path.isfile(s2))
+        self.assertTrue(os.path.isfile(os.path.join(root, "e1.jpg")))
+
+        # same is released only when asked explicitly
+        rc, text = run_main(["--release-quarantine", "--journal", jr])
+        self.assertEqual(rc, 0, text)
+        self.assertIn("tier same not requested", text)
+        self.assertTrue(os.path.isfile(s2))
+
+        rc, text = run_main(["--release-quarantine", "--journal", jr, "--include-same"])
+        self.assertEqual(rc, 2, text)
+        tok2 = self.token(text)
+        rc, text = run_main(["--release-quarantine", "--journal", jr, "--include-same",
+                             "--yes", "--confirm", tok2])
+        self.assertEqual(rc, 0, text)
+        self.assertFalse(os.path.exists(s2))
+
+        # undo still restores the unreleased items and reports the released ones
+        p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"), jr],
+                           capture_output=True, text=True)
+        self.assertIn("cannot be restored", p.stdout)
+        self.assertIn("e2.jpg", p.stdout)
+        self.assertIn("s2.jpg", p.stdout)
+
+    def test_release_refuses_missing_or_changed_keeper(self):
+        for mode in ("missing", "changed"):
+            with self.subTest(mode=mode):
+                sub = os.path.join(self.tmp, mode)
+                os.makedirs(sub)
+                root, out, pp = make_world(sub)
+                rc, text = run_main([pp, "--apply"])
+                self.assertEqual(rc, 0, text)
+                jr = os.path.join(out, "journal.jsonl")
+                keeper = os.path.join(root, "e1.jpg")
+                loser = os.path.join(root, "_duplicados", "e2.jpg")
+                if mode == "missing":
+                    os.unlink(keeper)
+                else:
+                    with open(keeper, "wb") as fh:
+                        fh.write(b"keeper-edited")
+                rc, text = run_main(["--release-quarantine", "--journal", jr])
+                self.assertNotEqual(rc, 0, text)
+                self.assertIn("REFUSED", text)
+                self.assertIn("keeper", text)
+                self.assertTrue(os.path.isfile(loser))
+
+    def test_release_refuses_files_not_in_journal_and_keeps_stray(self):
+        root, out, pp = make_world(self.tmp)
+        rc, text = run_main([pp, "--apply"])
+        self.assertEqual(rc, 0, text)
+        jr = os.path.join(out, "journal.jsonl")
+        q = os.path.join(root, "_duplicados")
+        stray = os.path.join(q, "stray.jpg")
+        with open(stray, "wb") as fh:
+            fh.write(b"not journaled")
+        rc, text = run_main(["--release-quarantine", "--journal", jr, "--only", stray])
+        self.assertEqual(rc, 1, text)
+        self.assertIn("not in the journal", text)
+        self.assertTrue(os.path.isfile(stray))
+
+        rc, text = run_main(["--release-quarantine", "--journal", jr])
+        self.assertEqual(rc, 2, text)
+        tok = self.token(text)
+        rc, text = run_main(["--release-quarantine", "--journal", jr, "--yes",
+                             "--confirm", tok])
+        self.assertEqual(rc, 0, text)
+        self.assertTrue(os.path.isfile(stray))
+        self.assertFalse(os.path.exists(os.path.join(q, "e2.jpg")))
+
+
+class SummarySpaceTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_sum_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("exiftool"),
+                         "needs ffmpeg + exiftool")
+    def test_summary_and_report_show_space_you_can_free_by_tier(self):
+        root = os.path.join(self.tmp, "lib")
+        os.makedirs(root)
+        a = os.path.join(root, "a.jpg")
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "testsrc2=size=320x240", "-frames:v", "1", "-q:v", "2", a], check=True)
+        shutil.copy2(a, os.path.join(root, "a_copy.jpg"))
+        b = os.path.join(root, "b.jpg")
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "testsrc=size=320x240", "-frames:v", "1", "-q:v", "2", b], check=True)
+        small = os.path.join(root, "b_small.jpg")
+        subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", b, "-vf",
+                        "scale=160:120", "-q:v", "5", small], check=True)
+        out = os.path.join(self.tmp, "out")
+        r = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), root,
+                            "--out", out, "--min-age", "0", "--cache", ""],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        with open(os.path.join(out, "summary.txt"), encoding="utf-8") as fh:
+            summary = fh.read()
+        self.assertIn("space you can free:", summary)
+        m = re.search(r"space you can free: (\d+) files, [0-9.]+ GB "
+                      r"\(exact: (\d+) files, [0-9.]+ GB; same: (\d+) files, [0-9.]+ GB\)",
+                      summary)
+        self.assertTrue(m, summary)
+        self.assertGreater(int(m.group(2)), 0, summary)
+        self.assertGreater(int(m.group(3)), 0, summary)
+        with open(os.path.join(out, "report.html"), encoding="utf-8") as fh:
+            html = fh.read()
+        self.assertIn("space you can free:", html)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

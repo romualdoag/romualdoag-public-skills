@@ -3,11 +3,14 @@
 Skill portável (Agent Skills / `SKILL.md`) que encontra o **mesmo conteúdo** em arquivos
 diferentes (bytes idênticos, ou a mesma foto/vídeo reencodada, redimensionada, HEIC vs JPEG,
 recomprimida pelo WhatsApp/Google, girada pelo EXIF), escolhe **uma cópia a manter** por
-regra explícita e move as demais para `_duplicados/`. **Nunca apaga**, nunca mexe em
-pastas de referência, e tem `undo`.
+regra explícita e move as demais para `_duplicados/`. A quarentena é reversível (`undo`); o
+`apply.py` nunca apaga. Liberar espaço definitivamente é um passo separado e explícito
+(`apply.py --release-quarantine --journal ...`, dry-run + token, padrão só `exact`). Nunca
+mexe em pastas de referência.
 
 > English: finds duplicate photos/videos by content, keeps one explained keeper per group,
-> quarantines the rest in `_duplicados/`. Plan -> review -> apply -> undo; never deletes.
+> quarantines the rest in `_duplicados/`. Plan -> review -> apply -> undo; apply never deletes.
+> Freeing the space for good is a separate explicit `--release-quarantine` step (dry run + token).
 
 ## Como funciona
 
