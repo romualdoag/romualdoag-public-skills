@@ -109,8 +109,8 @@ file) or continue as-is? dedup - walk a sample of groups in `report.html`; keepe
 social-stamp (dedup sub-step) - after showing the full dry-run list of the N `confirmed` stamps and
 `social_review.csv`: N confirmed stamps move to `_social_stamp/` on your yes, M `likely` only ever listed
 (never moved by the pipeline; `--no-social` opts out)? organize - review list -> `recover_dates.py` (sibling skill media-organize) ->
-approve dates (overrides) -> re-scan -> apply? sensitive - model download consent (AGPL disclosed),
-disposition (rename pre-selected), tiers. convert - accept the recorded defaults (replace, AAC, keep interlaced, warn on low quality)?
+approve dates (overrides) -> re-scan -> apply? convert - accept the recorded defaults (replace, AAC, keep interlaced, warn on low quality)?
+sensitive - model download consent (AGPL disclosed), disposition (rename pre-selected), tiers.
 
 10. **Final report**: counts per stage (dedup includes the social-stamp sub-step counts), where journals are, what can be undone, `space_used` (bytes/files for `_duplicados/`, convert backup, working area and how to free each), what the user may delete by hand later (`WORK`, `_duplicados`, `_social_stamp`, `media-convert-backup`) - and that nothing was deleted.
 
