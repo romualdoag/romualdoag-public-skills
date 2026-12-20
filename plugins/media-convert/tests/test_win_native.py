@@ -307,6 +307,28 @@ def _process_table():
         except Exception:
             pass
         return table
+    # /proc first: minimal containers (fedora/alpine images, #448-sibling
+    # matrix run) have no ps/procps installed, so a ps-only table is empty
+    # and TestEncoderOrphans cannot see the ffmpeg child.
+    if os.path.isdir("/proc"):
+        try:
+            for name in os.listdir("/proc"):
+                if not name.isdigit():
+                    continue
+                try:
+                    with open("/proc/%s/stat" % name, encoding="utf-8",
+                              errors="replace") as fh:
+                        data = fh.read()
+                    lp = data.rindex(")")
+                    comm = data[data.index("(") + 1:lp]
+                    rest = data[lp + 2:].split()
+                    table[int(name)] = (int(rest[1]), comm)
+                except (OSError, ValueError, IndexError):
+                    continue
+        except OSError:
+            table = {}
+        if table:
+            return table
     try:
         p = subprocess.run(["ps", "-ax", "-o", "pid=,ppid=,comm="],
                            capture_output=True, text=True)
