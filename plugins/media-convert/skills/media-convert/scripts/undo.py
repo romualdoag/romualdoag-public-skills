@@ -2,6 +2,11 @@
 """Revert what apply.py did (SPEC section 6.3), newest first, from PLAN_DIR/journal.jsonl.
 
 Usage: python3 -I undo.py PLAN_DIR [--only ID,...] [--dry-run] [--jobs N]
+       [--recover-map FILE]
+
+`--recover-map FILE` (consolidate #533 recovery): JSON {"items": {id: {"final_src": PATH,
+"moved_output": PATH}}}; restores the original from the backup to its pre-organize path when
+the converted output was moved there by a sibling undo, verified by SHA-256 against the journal.
 
 Per converted item:
   - the converted file is removed ONLY if its SHA-256 still equals `target_sha256`; otherwise the
@@ -33,6 +38,7 @@ failure. Complete journals are identical for any N.
 """
 import argparse
 import concurrent.futures as cf
+import json
 import os
 import secrets
 import shutil
@@ -48,15 +54,33 @@ def same_dev(a, b):
 
 
 # --------------------------------------------------------------------------- write-ahead journal (WAL, #225)
+def _failed_after_committing_evidence(rec):
+    """`failed` after `committing` still needs undo when the original may be
+    parked in the backup or src is gone (unexpected exception after the
+    mutation; review of #533)."""
+    backup = rec.get("backup")
+    if isinstance(backup, str) and os.path.lexists(backup):
+        return True
+    src = rec.get("src")
+    return isinstance(src, str) and not os.path.lexists(src)
+
+
 def uncovered_committing(records):
     """Last `committing` convert record per id with no later terminal
-    (done/rejected/refused/failed/kept) or undo (journal order)."""
+    (done/rejected/refused/kept) or undo (journal order).
+
+    A `failed` terminal only clears the pending when there is no evidence of
+    a half-done mutation (backup present / src gone)."""
     terms = io_.TERMINAL_STATUSES
     pend = {}
     for r in records:
         if r.get("op") == "convert" and r.get("id") is not None:
             if r.get("status") == "committing":
                 pend[r["id"]] = r
+            elif r.get("status") == "failed":
+                rec = pend.get(r["id"])
+                if rec is None or not _failed_after_committing_evidence(rec):
+                    pend.pop(r["id"], None)
             elif r.get("status") in terms:
                 pend.pop(r["id"], None)
         elif r.get("op") == "undo" and r.get("status") == "undone":
@@ -355,7 +379,107 @@ def _guarded_intention(rec, dry):
         return "refused", "restore failed: %s" % e
 
 
-def undo_item(rec, dry):
+def _undo_recovered(rec, spec, dry):
+    """Restore an original whose converted output was moved to another path.
+
+    #533 recovery: `spec` maps the record to final_src (pre-organize path)
+    and moved_output (where the converted bytes are now). Every path is
+    verified by SHA-256 against the journal (original hash for the backup,
+    converted hash for outputs); anything else is refused and kept.
+    """
+    src, target, backup = rec.get("src"), rec.get("target"), rec.get("backup")
+    final = spec.get("final_src") if isinstance(spec, dict) else None
+    moved = spec.get("moved_output") if isinstance(spec, dict) else None
+    expected = rec.get("src_sha256")
+    tsha = rec.get("target_sha256")
+    if not final:
+        return "refused", "recovery map entry has no final_src"
+    if rec.get("mode", "replace") != "replace":
+        return "refused", "recovery only applies to replace mode: %s" % rec.get("id")
+    if rec.get("sidecars") or rec.get("subtitle_sidecars"):
+        return "refused", "recovery with sidecar moves is manual: %s" % rec.get("id")
+    if not backup or not os.path.isfile(backup):
+        return "refused", "backup is missing: %s" % backup
+    bsha = rec.get("backup_sha256") or expected
+    if not expected or not bsha or io_.sha256_file(backup) != bsha:
+        return "refused", "backup changed, not restoring: " + backup
+    converted, originals, seen = [], [], set()
+    for p in (final, moved, target, src):
+        if not p or p in seen:
+            continue
+        seen.add(p)
+        if not os.path.lexists(p):
+            continue
+        if not os.path.isfile(p) or os.path.islink(p):
+            return "refused", "unexpected non-regular path, kept: " + p
+        try:
+            h = io_.sha256_file(p)
+        except OSError as e:
+            return "refused", "cannot verify, kept: %s (%s)" % (p, e)
+        if h == expected:
+            originals.append(p)
+        elif tsha and h == tsha:
+            converted.append(p)
+        else:
+            return "refused", "file changed since conversion, kept: " + p
+    if final in originals:
+        if dry:
+            return "dry", "would adopt completed restore of %s" % final
+        for p in converted:
+            if os.path.lexists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+        try:
+            os.remove(backup)
+        except OSError:
+            pass
+        return "undone", "adopted completed restore of %s" % final
+    if os.path.lexists(final) and final not in converted:
+        return "refused", "original path is occupied: " + final
+    if dry:
+        return "dry", "would restore %s from backup (recovered moved output)" % final
+    aside = None
+    try:
+        if final in converted:
+            aside = _aside_for(final)
+            os.rename(final, aside)
+        os.makedirs(os.path.dirname(final), exist_ok=True)
+        if same_dev(os.path.dirname(backup), os.path.dirname(final)):
+            os.rename(backup, final)
+        else:
+            shutil.copy2(backup, final)
+            if io_.sha256_file(final) != expected:
+                os.remove(final)
+                raise OSError("restored copy failed verification")
+            os.remove(backup)
+        if io_.sha256_file(final) != expected:
+            raise OSError("restored file does not match the original SHA-256")
+    except OSError as e:
+        if aside and os.path.exists(aside) and not os.path.lexists(final):
+            os.rename(aside, final)
+        return "refused", "restore failed, converted file kept: %s" % e
+    if aside:
+        os.remove(aside)
+    for p in converted:
+        if p != final and os.path.lexists(p):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
+    if target and target not in seen and os.path.isfile(target):
+        try:
+            if tsha and io_.sha256_file(target) == tsha:
+                os.remove(target)
+        except OSError:
+            pass
+    return "undone", "restored %s from backup (recovered moved output)" % final
+
+
+def undo_item(rec, dry, recovery=None):
+    if recovery:
+        return _undo_recovered(rec, recovery, dry)
     src, target, backup = rec["src"], rec["target"], rec.get("backup")
     if not os.path.isfile(target):
         adopted = _adopt_if_restored(rec, dry)
@@ -510,7 +634,19 @@ def main(argv=None):
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--jobs", type=int, default=1, metavar="N",
                     help="restore N items on threads (default 1 = serial); journal identical for any N")
+    ap.add_argument("--recover-map", metavar="FILE",
+                    help="consolidate #533 recovery: JSON map restoring moved converted outputs")
     a = ap.parse_args(sys.argv[1:] if argv is None else argv)
+    recovery = {}
+    if getattr(a, "recover_map", None):
+        try:
+            with open(a.recover_map, encoding="utf-8") as fh:
+                data = json.load(fh)
+            items = data.get("items") if isinstance(data, dict) else None
+            if isinstance(items, dict):
+                recovery = items
+        except (OSError, ValueError) as e:
+            ap.error("cannot read --recover-map %s: %s" % (a.recover_map, e))
     if a.jobs is None:
         a.jobs = 1
     if a.jobs < 1:
@@ -584,7 +720,7 @@ def main(argv=None):
             _note_undone(rec)
     if a.jobs == 1 or not ordered:
         for rec in ordered:
-            status, msg = undo_item(rec, a.dry_run)
+            status, msg = undo_item(rec, a.dry_run, recovery.get(str(rec["id"])))
             print("[%s] %s: %s" % (rec["id"], status, msg))
             if status == "refused":
                 refused += 1
@@ -602,7 +738,8 @@ def main(argv=None):
         # journal is identical for any --jobs.
         with cf.ThreadPoolExecutor(max_workers=min(a.jobs, len(ordered)),
                                    thread_name_prefix="mcv-undo") as ex:
-            got = list(ex.map(lambda rec: undo_item(rec, a.dry_run), ordered))
+            got = list(ex.map(lambda rec: undo_item(rec, a.dry_run,
+                                                    recovery.get(str(rec["id"]))), ordered))
         for rec, (status, msg) in zip(ordered, got):
             print("[%s] %s: %s" % (rec["id"], status, msg))
             if status == "refused":

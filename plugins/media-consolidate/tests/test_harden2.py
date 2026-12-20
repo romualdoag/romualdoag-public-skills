@@ -1211,5 +1211,340 @@ print("restored %d file(s)" % len(recs))
                 "in-place dedup apply failed with low DEST free space (rc=%r)" % rc)
 
 
+class ConsPartialUndo(unittest.TestCase):
+    """Fail-before gates for #533 (journal-based undo, partial convert) and
+    #534 (repair scan parallel journal identity). Stdlib only."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = os.path.realpath(tempfile.mkdtemp(prefix="con_partial533_"))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def _unique(self, tag):
+        return os.path.join(self.tmp, "%s-%d" % (tag, time.time_ns()))
+
+    def _run_con(self, *args):
+        return subprocess.run(
+            [sys.executable, "-I", CONSOLIDATE_PY] + list(args),
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            universal_newlines=True, timeout=180)
+
+    @staticmethod
+    def _token(proc):
+        for line in (proc.stdout or "").splitlines():
+            if line.startswith("CONFIRM TOKEN:"):
+                return line.split(":", 1)[1].strip()
+        return None
+
+    def _write_state(self, base, stages, extra_cfg=None):
+        state_dir = os.path.join(base, "state")
+        os.makedirs(state_dir, exist_ok=True)
+        cfg = {"sources": [], "work": os.path.join(base, "work"),
+               "work_mode": "in-place", "dest": os.path.join(base, "dest"),
+               "references": [], "tz": "America/Sao_Paulo",
+               "min_age_minutes": 0, "skills_dirs": [],
+               "stages_selected": list(con.STAGES)}
+        if extra_cfg:
+            cfg.update(extra_cfg)
+        state = {"schema": 1, "tool": "media-consolidate", "version": "1.0.0",
+                 "created": "never", "updated": "never", "config": cfg,
+                 "stage_order": con.STAGE_ORDER,
+                 "siblings": {}, "tool_versions": {}, "stages": stages}
+        with open(os.path.join(state_dir, "consolidate.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2, sort_keys=True)
+        return state_dir
+
+    def _stub_undo_skill(self, base, skill):
+        skills = os.path.join(base, "stub-skills")
+        sdir = os.path.join(skills, skill, "scripts")
+        os.makedirs(sdir, exist_ok=True)
+        _write(os.path.join(skills, skill, "SKILL.md"),
+               "---\nname: %s\ndescription: stub\nmetadata:\n  version: \"1.0.0\"\n---\n" % skill)
+        for name in con.NEEDED_SCRIPTS[skill]:
+            code = ("import os, sys\n"
+                    "if os.path.basename(__file__) == 'undo.py':\n"
+                    "    j = sys.argv[1]\n"
+                    "    open(os.path.join(os.path.dirname(j), 'undo-ran'), 'w').write('ok')\n"
+                    "print('stub %s ok')\n" % skill)
+            _write(os.path.join(sdir, name), code)
+        return skills
+
+    def _journal(self, state_dir, stage, lines):
+        sub = con.PLAN_SUBDIR[stage]
+        pdir = os.path.join(state_dir, "plans", sub)
+        os.makedirs(pdir, exist_ok=True)
+        with open(os.path.join(pdir, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            for rec in lines:
+                fh.write(json.dumps(rec) + "\n")
+        return pdir
+
+    def test_failed_stage_with_journal_is_undo_target(self):
+        for stage in ("dedup", "organize", "sensitive"):
+            base = self._unique("failed-" + stage)
+            os.makedirs(base)
+            skills = self._stub_undo_skill(base, con.STAGE_SKILL[stage])
+            stages = {s: {"status": "skipped"} for s in con.STAGES}
+            stages[stage] = {"status": "failed", "apply": {"exit": 1}}
+            state_dir = self._write_state(base, stages, {"skills_dirs": [skills]})
+            src, dst = os.path.join(base, "src.jpg"), os.path.join(base, "dst.jpg")
+            rec = {"action": "apply", "unit": "u1", "src": src, "dst": dst,
+                   "sha256": "0" * 64, "mode": "move"}
+            pdir = self._journal(state_dir, stage, [rec])
+            p = self._run_con("undo", "--state", state_dir, "--to", stage)
+            tok = self._token(p)
+            self.assertTrue(tok, "%s failed stage not offered for undo: %s"
+                            % (stage, (p.stdout + p.stderr)[-500:]))
+            p = self._run_con("undo", "--state", state_dir, "--to", stage,
+                              "--confirm", tok)
+            self.assertEqual(p.returncode, 0, p.stderr[-500:])
+            self.assertTrue(os.path.isfile(os.path.join(pdir, "undo-ran")),
+                            "%s undo did not run for failed partial stage" % stage)
+            with open(os.path.join(state_dir, "consolidate.json"),
+                      encoding="utf-8") as fh:
+                st = json.load(fh)["stages"][stage]
+            self.assertEqual(st["status"], "undone")
+
+    def test_scan_refuses_partial_failed_journal(self):
+        base = self._unique("scan-refuse")
+        os.makedirs(base)
+        skills = os.path.join(base, "stub-skills")
+        sdir = os.path.join(skills, "media-convert", "scripts")
+        os.makedirs(sdir)
+        _write(os.path.join(skills, "media-convert", "SKILL.md"),
+               "---\nname: media-convert\ndescription: stub\nmetadata:\n  version: \"1.0.0\"\n---\n")
+        _write(os.path.join(sdir, "scan.py"),
+               "import json, os, sys\n"
+               "# N4b marker for capability probe\n"
+               "a = sys.argv\n"
+               "out = a[a.index('--out') + 1]\n"
+               "os.makedirs(out, exist_ok=True)\n"
+               "json.dump({'version': 1, 'tool_versions': {}, 'items': []}, "
+               "open(os.path.join(out, 'plan.json'), 'w'))\n")
+        dest = os.path.join(base, "dest", "2020")
+        os.makedirs(dest)
+        _write(os.path.join(dest, "clip.avi"), "x")
+        stages = {s: {"status": "skipped"} for s in con.STAGES}
+        stages["convert"] = {"status": "failed", "apply": {"exit": 1}}
+        state_dir = self._write_state(base, stages, {"skills_dirs": [skills]})
+        pdir = self._journal(state_dir, "convert", [{
+            "op": "convert", "id": "000001", "status": "done",
+            "src": os.path.join(dest, "clip.avi"),
+            "target": os.path.join(dest, "clip.mp4")}])
+        jpath = os.path.join(pdir, "journal.jsonl")
+        with open(jpath, "rb") as fh:
+            before = fh.read()
+        p = self._run_con("scan", "--state", state_dir, "convert")
+        self.assertNotEqual(p.returncode, 0, "scan allowed over partial journal")
+        self.assertIn("partial applied work", p.stderr)
+        with open(os.path.join(state_dir, "consolidate.json"),
+                  encoding="utf-8") as fh:
+            st = json.load(fh)["stages"]["convert"]
+        self.assertEqual(st["status"], "failed")
+        with open(jpath, "rb") as fh:
+            self.assertEqual(fh.read(), before)
+        self.assertTrue(con.stage_undoable(
+            con.load_state(state_dir) | {"_state_dir": state_dir}, "convert"))
+
+    def test_convert_partial_nongrowth_is_applied_with_refusals(self):
+        base = self._unique("convpartial")
+        os.makedirs(base)
+        dest = os.path.join(base, "dest", "2020")
+        os.makedirs(dest)
+        _write(os.path.join(dest, "clip.avi"), "x")
+        pdir = os.path.join(base, "state", "plans", "04-convert")
+        os.makedirs(pdir)
+        with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "tool_versions": {}, "items": []}, fh)
+        with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
+            fh.write("dry\n")
+        with open(os.path.join(pdir, "plan.json"), "rb") as fh:
+            pb = fh.read()
+        with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
+            db = fh.read()
+        token = hashlib.sha256(pb + db + b"convert").hexdigest()[:8]
+        journal = os.path.join(pdir, "journal.jsonl")
+        code = (
+            "import json, sys\n"
+            "jp = %r\n"
+            "with open(jp, 'w') as fh:\n"
+            "    fh.write(json.dumps({'op':'convert','id':'1','status':'done','src':'a','target':'b'}) + '\\n')\n"
+            "    fh.write(json.dumps({'op':'convert','id':'2','status':'rejected','src':'c','target':'d',"
+            "'failures':['structural check failed']}) + '\\n')\n"
+            "print('summary: done=1, rejected=1')\n"
+            "sys.exit(1)\n" % journal)
+        stages = {s: {"status": "skipped"} for s in con.STAGES}
+        stages["convert"] = {
+            "status": "dry-run",
+            "scan": {"at": "never", "counts": {"done": 0}},
+            "dry_run": {"at": "never", "token": token,
+                        "output": "plans/04-convert/dryrun.txt"},
+            "dry_run_argv": [sys.executable, "-c", code]}
+        state_dir = self._write_state(base, stages)
+        p = self._run_con("apply", "--state", state_dir, "convert", "--confirm", token)
+        self.assertEqual(p.returncode, 3, (p.stdout + p.stderr)[-600:])
+        with open(os.path.join(state_dir, "consolidate.json"), encoding="utf-8") as fh:
+            rec = json.load(fh)["stages"]["convert"]
+        self.assertEqual(rec["status"], "applied-with-refusals")
+        self.assertEqual(rec["apply"].get("counts"), {"done": 1, "rejected": 1})
+
+    def test_convert_undo_recovers_moved_output(self):
+        """#533 fix 5: convert undo restores from backup when organize moved the output."""
+        undo_py = os.path.join(os.path.dirname(os.path.dirname(HERE)),
+                               "media-convert", "skills", "media-convert",
+                               "scripts", "undo.py")
+        base = self._unique("recover-moved")
+        os.makedirs(base)
+        work = os.path.join(base, "work")
+        dest = os.path.join(base, "dest")
+        backup_dir = os.path.join(base, "backup")
+        os.makedirs(work)
+        os.makedirs(dest)
+        os.makedirs(backup_dir)
+        orig_bytes, conv_bytes = b"original-bytes", b"converted-bytes"
+        orig_sha = hashlib.sha256(orig_bytes).hexdigest()
+        conv_sha = hashlib.sha256(conv_bytes).hexdigest()
+        # replace-mode .mp4: converted bytes were moved by organize undo to WORK
+        final_src = os.path.join(work, "clip.mp4")
+        target = os.path.join(dest, "clip.mp4")
+        backup = os.path.join(backup_dir, "clip.mp4")
+        with open(final_src, "wb") as fh:
+            fh.write(conv_bytes)
+        with open(backup, "wb") as fh:
+            fh.write(orig_bytes)
+        pdir = os.path.join(base, "state", "plans", "04-convert")
+        os.makedirs(pdir)
+        rec = {"op": "convert", "id": "000001", "status": "done",
+               "mode": "replace", "src": target, "target": target,
+               "backup": backup, "src_sha256": orig_sha,
+               "backup_sha256": orig_sha, "target_sha256": conv_sha,
+               "sidecars": [], "subtitle_sidecars": []}
+        with open(os.path.join(pdir, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n")
+        rmap = os.path.join(pdir, "undo-recovery.json")
+        with open(rmap, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "items": {"000001": {
+                "final_src": final_src, "moved_output": final_src,
+                "target": target}}}, fh)
+        p = subprocess.run([sys.executable, "-I", undo_py, pdir,
+                            "--recover-map", rmap],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=60)
+        self.assertEqual(p.returncode, 0, (p.stdout + p.stderr)[-500:])
+        with open(final_src, "rb") as fh:
+            self.assertEqual(fh.read(), orig_bytes,
+                             "recovered original bytes at pre-organize path")
+        self.assertFalse(os.path.exists(target))
+        self.assertFalse(os.path.exists(backup))
+        # tampered moved output is refused and kept
+        base2 = self._unique("recover-bad")
+        os.makedirs(base2)
+        final_src2 = os.path.join(base2, "work", "clip.mp4")
+        target2 = os.path.join(base2, "dest", "clip.mp4")
+        backup2 = os.path.join(base2, "backup", "clip.mp4")
+        for d in (os.path.dirname(final_src2), os.path.dirname(target2),
+                  os.path.dirname(backup2)):
+            os.makedirs(d, exist_ok=True)
+        with open(final_src2, "wb") as fh:
+            fh.write(b"user-edited")
+        with open(backup2, "wb") as fh:
+            fh.write(orig_bytes)
+        pdir2 = os.path.join(base2, "state", "plans", "04-convert")
+        os.makedirs(pdir2)
+        rec2 = dict(rec, src=target2, target=target2, backup=backup2)
+        with open(os.path.join(pdir2, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec2) + "\n")
+        rmap2 = os.path.join(pdir2, "undo-recovery.json")
+        with open(rmap2, "w", encoding="utf-8") as fh:
+            json.dump({"version": 1, "items": {"000001": {
+                "final_src": final_src2, "moved_output": final_src2,
+                "target": target2}}}, fh)
+        p = subprocess.run([sys.executable, "-I", undo_py, pdir2,
+                            "--recover-map", rmap2],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           universal_newlines=True, timeout=60)
+        self.assertNotEqual(p.returncode, 0, "changed output must be refused")
+        with open(final_src2, "rb") as fh:
+            self.assertEqual(fh.read(), b"user-edited",
+                             "changed file must be kept untouched")
+        self.assertTrue(os.path.exists(backup2))
+
+    def test_failed_after_committing_with_backup_is_undo_work(self):
+        """Review of #533: a `failed` record after a `committing` intention
+        that left the original parked in its backup must count as undo work."""
+        base = self._unique("failed-evidence")
+        os.makedirs(base)
+        state_dir = self._write_state(base, {"convert": {"status": "applied"}})
+        pdir = con.plan_dir({"config": {"dest": os.path.join(base, "dest")},
+                             "_state_dir": state_dir}, "convert")
+        os.makedirs(pdir, exist_ok=True)
+        backup = os.path.join(base, "backup-orig.bin")
+        with open(backup, "wb") as fh:
+            fh.write(b"ORIGINAL")
+        src_path = os.path.join(base, "src.avi")
+        with open(src_path, "wb") as fh:  # intact original: no src evidence
+            fh.write(b"ORIGINAL")
+        rec = {"op": "convert", "id": "000001",
+               "src": src_path,
+               "target": os.path.join(base, "out.mp4"), "backup": backup,
+               "status": "committing"}
+        failed = dict(rec, status="failed", failures=["boom"])
+        with open(os.path.join(pdir, "journal.jsonl"), "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(rec) + "\n" + json.dumps(failed) + "\n")
+        with open(os.path.join(state_dir, "consolidate.json"), encoding="utf-8") as fh:
+            state = json.load(fh)
+        state["_state_dir"] = state_dir
+        info = con.stage_journal_info(state, "convert")
+        self.assertTrue(info["has_work"],
+                        "failed after committing with backup evidence must be work: %r" % info)
+        os.remove(backup)
+        info2 = con.stage_journal_info(state, "convert")
+        self.assertFalse(info2["has_work"],
+                         "failed without evidence must not be work: %r" % info2)
+
+    def test_repair_parallel_journal_identity(self):
+        base = self._unique("repair-par")
+        os.makedirs(base)
+        src = os.path.join(base, "src")
+        os.makedirs(src)
+        for i in range(4):
+            _write(os.path.join(src, "clip%d.mp4" % i), "x" * (20 + i))
+        skills = os.path.join(base, "stub-skills")
+        sdir = os.path.join(skills, "media-repair", "scripts")
+        os.makedirs(sdir)
+        _write(os.path.join(skills, "media-repair", "SKILL.md"),
+               "---\nname: media-repair\ndescription: stub\nmetadata:\n  version: \"1.0.0\"\n---\n")
+        _write(os.path.join(sdir, "diagnose.py"),
+               "import json, os, sys, time\n"
+               "time.sleep(0.005)\n"
+               "print(json.dumps({'verdict': 'OK', 'explanation': os.path.basename(sys.argv[1])}))\n")
+        state_dir = os.path.join(base, "state")
+        os.makedirs(state_dir)
+        state = {"_state_dir": state_dir,
+                 "config": {"sources": [{"label": "S", "path": src}],
+                            "work": None, "work_mode": "in-place",
+                            "dest": os.path.join(base, "dest"), "references": [],
+                            "tz": "local", "min_age_minutes": 0,
+                            "skills_dirs": [skills],
+                            "stages_selected": ["repair"]},
+                 "stages": {}}
+        try:
+            con.do_scan_repair(state, jobs=1)
+        except TypeError:
+            self.fail("old do_scan_repair has no jobs parameter (#534 requires parallel)")
+        jl = os.path.join(state_dir, "plans", "01-repair", "diagnose.jsonl")
+        with open(jl, "rb") as fh:
+            ref = fh.read()
+        self.assertEqual(len([x for x in ref.splitlines() if x.strip()]), 4)
+        os.remove(jl)
+        con.do_scan_repair(state, jobs=4)
+        with open(jl, "rb") as fh:
+            self.assertEqual(fh.read(), ref,
+                             "diagnose.jsonl must be byte-identical for 1 vs 4 jobs")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

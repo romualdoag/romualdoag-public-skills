@@ -45,6 +45,11 @@ mode, tool versions, verdict, explanation) with `--json --full` (the whole video
 Resumable: a line whose `(size, mtime, ctime)` still matches AND was recorded
 under the same diagnose mode and decoder versions (ffmpeg/ffprobe/diagnose.py)
 is not re-run (P6; transient `ERROR` lines are always re-diagnosed).
+`scan`/`rescan repair --jobs N` runs the per-file `diagnose.py` (sibling skill media-repair) subprocesses in
+a thread pool (default: CPU count capped at 8; 1 = serial); the main thread is
+the single `diagnose.jsonl` writer, committing records in walk order (flush +
+fsync per record), so the journal is byte-identical for any N and resumable
+after kill/Ctrl+C. Progress lines include an ETA.
 Output: `summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files).
 Fixing is NOT automated: the media-repair playbooks apply file by file.
 Repair-first (HARDEN2 #232, gap G6 closed): dedup/organize/sensitive/convert scans accept
@@ -102,7 +107,13 @@ where `<roots>` is the explicit list of `DEST/YYYY/` folders (plus
 `_duplicados`, `media-convert-backup` are skipped by the sibling itself (G2).
 Apply defaults are the recorded ones (replace, AAC, keep interlace, warn);
 backup goes to `media-convert-backup/` next to `DEST`. Space estimate:
-planned bytes + 2x the largest item + 1 GiB margin. Explicit budgeted batches:
+planned bytes + 2x the largest item + 1 GiB margin. A completed apply with
+some items done and others rejected is `applied` when the only rejections are
+the growth guard, else `applied-with-refusals` (exit 3), with journal counts
+recorded; `failed` is reserved for runs that did not finish. Partial journals
+are always undo targets, even when the status is `failed`; if organize was
+already undone, convert undo uses the hash-bound recovery map to restore the
+original to its pre-organize path. Explicit budgeted batches:
 `dry-run/apply convert --max-new-bytes SIZE` selects the next subset of items
 (own dry-run/token per batch; never automatic, not in the passthrough
 allowlist). `release --what convert-backup` has its own dry-run/confirm token

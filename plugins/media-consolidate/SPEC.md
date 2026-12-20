@@ -75,7 +75,13 @@ first). Resumable: a line whose `(size, mtime, ctime)` still matches AND was
 recorded under the same diagnose mode (`full`) and decoder versions
 (ffmpeg/ffprobe/diagnose.py) is not re-run (transient `ERROR` lines are
 always re-diagnosed; P6: ctime catches a same-size rewrite that restores
-size+mtime, versions catch a decoder upgrade). Pre-HARDEN2 lines without
+size+mtime, versions catch a decoder upgrade). `scan`/`rescan repair` accept
+`--jobs N` (default: CPU count capped at 8; 1 = serial): the per-file
+`diagnose.py` subprocesses run in a thread pool, while the main thread is the
+single `diagnose.jsonl` writer and commits records in walk order (flush +
+fsync per record) - the journal is byte-identical for any N and a kill/Ctrl+C
+leaves the same resumable journal, with an ETA in the stderr progress line
+(#534). Pre-HARDEN2 lines without
 `ctime` and pre-#293 lines without `mode`/`tools` are re-diagnosed once,
 then rewritten with them. Output:
 `plans/01-repair/summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files, local only).
@@ -296,6 +302,14 @@ sensitive -> convert order) is refused with a clear message on load, never reord
   3 the same apply token can be retried without going stale, `accept STAGE` records the decision
   `{"question": "partial_refusals", "answer": "continue"}` (the only way `next` advances and later
   stages apply), and `skip STAGE` keeps the undo coverage (`skip.was_applied`).
+  Convert partials (#533): a media-convert apply that finished (prints its `summary:` line) with
+  some items done and others rejected/refused is `applied` when the only rejections are the >2x
+  growth guard, else `applied-with-refusals` (exit 3), with counts in `apply.counts`; `failed` is
+  reserved for runs that did not finish. Journal-backed undo targets cover failed/interrupted
+  partials too: `stage_journal_info` reads each sibling journal (convert done/committing, dedup
+  apply/xmp-merge, organize/sensitive apply/pending), so `scan`/`rescan` over a stage with applied
+  journal work is refused until undo and `next`/`status`/`report` show the partial counts instead
+  of proposing a new scan.
 - Clean Ctrl+C: every long loop flushes its journal and exits 130 with a
   resume hint instead of a traceback (`CONSOLIDATE_TEST_CRASH_AFTER=N`
   simulates SIGKILL after N units, `CONSOLIDATE_TEST_INTERRUPT_AFTER=N`
@@ -335,6 +349,13 @@ reports a refused unit** (later stages are already undone, earlier ones untouche
 stage whose undo fails keeps its applied status and records `undo.exit != 0`; the next undo targets
 it first, and a broader `undo --to` that would include it is refused until the user retries
 `undo --to <failed stage>` successfully.
+Undo targets are backed by the **journals** as well as the recorded statuses (#533): a stage whose
+journal has applied work not undone is always included whatever its status (`failed`/interrupted
+partial apply included); if any applied/partial stage in the scope would be left uncovered, the
+whole undo is refused (non-zero) before any change. When organize is already undone and convert is
+retried (the old broken state where organize undo moved converted outputs), a deterministic
+recovery map in the convert plan dir binds organize's apply paths into the token and convert undo
+restores each original to its pre-organize path, verified by SHA-256 (`undo.py --recover-map`).
 The token binds the sibling journal SHA-256s (`plans/NN-stage/journal.jsonl` for every stage,
 including convert): a journal missing at dry-run is refused before any change (exit 1) - except a
 convert apply over a 0-item plan, which writes no journal by design (nothing to revert; the token
@@ -410,8 +431,11 @@ script's `--help`/usage text or a file's presence, never by guessing.
 | sensitive | float minutes (`10`) | `--out DIR` | `apply.py plan.json --disposition D --tiers T` | `+ --apply` | `journal.jsonl` |
 | convert | duration string (`10m`) | `--out DIR` | `apply.py PLAN_DIR` | `+ --apply` | `PLAN_DIR` |
 All siblings are run as `<python> -I <script>`; sensitive with the interpreter its doctor selected
-(`MEDIA_SENSITIVE_PYTHON` or its venv). Exit codes: 0 ok, 3 partial refusal (dedup/sensitive), other
-non-zero = failure -> status `failed`, stderr tail shown, never retried with looser flags.
+(`MEDIA_SENSITIVE_PYTHON` or its venv). `scan`/`rescan repair` accept `--jobs N` (default CPU count
+capped at 8). Exit codes: 0 ok, 3 partial refusal (dedup/sensitive/convert), other non-zero =
+failure -> status `failed`, stderr tail shown, never retried with looser flags (a completed
+media-convert run with a `summary:` line and some done items is classified from its journal counts
+into `applied`/`applied-with-refusals` as in 3.4, not `failed`).
 
 ## 6. Combined doctor
 `consolidate.py doctor [--json]`:
@@ -640,6 +664,13 @@ Checks:
     `pending_undo` refused; same-volume space need = backups + 2x biggest; convert estimate from
     plan items (P6: repair journal + archive resume keyed on size+mtime+ctime); `--exclude-list`
     forwarded for organize/sensitive/convert (G6 closed, explicit) + `report` repair-first hint.
+20. Partial undo + parallel repair (#533 #534): two-clip convert partial (one done, one rejected)
+    is applied with counts and `undo --to repair` restores every original hash (also kill/Ctrl+C
+    partway); failed dedup/organize/sensitive with journal work are undo targets; scan/rescan
+    refuses partial journals; incomplete convert partial is `applied-with-refusals` (exit 3);
+    `undo` refuses uncovered applied work before any change; moved-output recovery is hash-verified.
+    Repair `--jobs N` gives byte-identical `diagnose.jsonl` for 1 vs N (kill + resume), ETA in
+    progress, `--jobs 0`/non-int exit 2 (`tests/run_tests.py` + `test_harden2.py`).
 
 ## 10. Cards
 
