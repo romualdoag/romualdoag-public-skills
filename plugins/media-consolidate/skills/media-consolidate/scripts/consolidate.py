@@ -16,6 +16,7 @@ Usage:
   consolidate.py scan     --state STATE STAGE [stage options ...] [--quiet]
   consolidate.py dry-run  --state STATE STAGE [stage options ...] [--quiet]
   consolidate.py apply    --state STATE STAGE --confirm TOKEN [--quiet]
+  consolidate.py accept   --state STATE STAGE
   consolidate.py skip     --state STATE STAGE --reason TEXT
   consolidate.py rescan   --state STATE STAGE [stage options ...] [--quiet]
   consolidate.py undo     --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
@@ -876,11 +877,43 @@ def set_status(state, stage, status):
     state["stages"].setdefault(stage, {})["status"] = status
 
 
+def partial_accepted(state, stage):
+    """True when the user accepted a stage's partial refusals (exit 3)."""
+    rec = state["stages"].get(stage, {})
+    for decision in rec.get("decisions") or []:
+        if isinstance(decision, dict) \
+                and decision.get("question") == "partial_refusals" \
+                and decision.get("answer") == "continue":
+            return True
+    return False
+
+
+def stage_undoable(state, stage):
+    """True when the stage (or its recorded skip) still owns applied work."""
+    rec = state["stages"].get(stage, {})
+    st = stage_status(state, stage)
+    if st in ("applied", "applied-with-refusals"):
+        return True
+    if st == "skipped" and (rec.get("skip") or {}).get("was_applied"):
+        return True
+    return False
+
+
+def undo_failed(state, stage):
+    rec = state["stages"].get(stage, {})
+    undo = rec.get("undo")
+    return isinstance(undo, dict) and undo.get("exit") not in (0, None)
+
+
 def prev_stages_ok(state, stage, ok=("applied", "skipped", "done")):
     idx = STAGES.index(stage)
     for prev in STAGES[:idx]:
-        if stage_status(state, prev) not in ok:
-            return False, prev
+        st = stage_status(state, prev)
+        if st in ok:
+            continue
+        if st == "applied-with-refusals" and partial_accepted(state, prev):
+            continue
+        return False, prev
     return True, None
 
 
@@ -907,16 +940,7 @@ def estimate_bytes(state, stage):
         total, _n = intake_plan_size(cfg)
         return total
     if stage == "dedup":
-        roots = stage_roots(state, stage)
-        qdevs = {os.stat(r).st_dev for r in roots if os.path.exists(r)}
-        dest = quarantine_guess(state)
-        try:
-            same = os.stat(dest).st_dev in qdevs if os.path.exists(dest) else True
-        except OSError:
-            same = True
-        if same:
-            return 0
-        return dir_size(roots)
+        return sum(need for _anchor, need in _dedup_space_needs(state))
     if stage == "organize":
         roots = stage_roots(state, stage)
         dest = os.path.abspath(cfg["dest"])
@@ -973,19 +997,63 @@ def dir_size(roots):
     return sum(size for _rel, size, _mt in walk_files(roots))
 
 
-def check_space(state, stage):
+def _dedup_space_needs(state):
+    """[(anchor, need)] per dedup root: the default quarantine is a rename.
+
+    consolidate never forwards --quarantine, so the sibling default applies:
+    `<root>/_duplicados`, on the root's own volume (SPEC 7.5, 0 new bytes).
+    Only a quarantine that actually sits on another device charges bytes.
+    """
+    needs = []
+    for root in stage_roots(state, "dedup"):
+        root = os.path.abspath(root)
+        if not os.path.exists(root):
+            continue
+        qdir = os.path.join(root, "_duplicados")
+        try:
+            same = True if not os.path.exists(qdir) \
+                else os.stat(qdir).st_dev == os.stat(root).st_dev
+        except OSError:
+            same = True
+        if same:
+            continue
+        needs.append((qdir, dir_size([root])))
+    return needs
+
+
+def space_needs(state, stage):
+    """[(anchor, bytes)] to check on each target volume before apply."""
+    if stage == "dedup":
+        return _dedup_space_needs(state)
     need = estimate_bytes(state, stage)
     if need <= 0:
-        return
+        return []
     cfg = state["config"]
-    target = os.path.abspath(cfg["dest"])
+    anchor = os.path.abspath(cfg["dest"])
     if stage == "intake":
-        target = os.path.abspath(cfg.get("work") or state["_state_dir"])
-    free = free_bytes(target)
-    if free < need + (1 << 30):
-        eprint("not enough space on %s: need ~%.1f GiB + 1 GiB margin, free %.1f GiB "
-               "(refusing before any change)" % (target, need / (1 << 30), free / (1 << 30)))
-        sys.exit(EXIT_SPACE)
+        anchor = os.path.abspath(cfg.get("work") or state["_state_dir"])
+    return [(anchor, need)]
+
+
+def check_space(state, stage):
+    needs = space_needs(state, stage)
+    by_volume = {}
+    for anchor, need in needs:
+        if need <= 0:
+            continue
+        try:
+            key = os.stat(anchor).st_dev
+        except OSError:
+            key = os.path.abspath(anchor)
+        entry = by_volume.setdefault(key, [anchor, 0])
+        entry[1] += need
+    for anchor, need in by_volume.values():
+        free = free_bytes(anchor)
+        if free < need + (1 << 30):
+            eprint("not enough space on %s: need ~%.1f GiB + 1 GiB margin, free %.1f GiB "
+                   "(refusing before any change)"
+                   % (anchor, need / (1 << 30), free / (1 << 30)))
+            sys.exit(EXIT_SPACE)
 
 
 # ----------------------------------------------------------------- stage roots
@@ -1020,13 +1088,6 @@ def stage_roots(state, stage):
                 roots.append(rev)
         return roots
     return []
-
-
-def quarantine_guess(state):
-    cfg = state["config"]
-    if cfg.get("work_mode") == "copy":
-        return os.path.abspath(cfg["work"])
-    return os.path.abspath(cfg["dest"])
 
 
 def convert_backup_dir(state):
@@ -1290,7 +1351,7 @@ def copy_verified(src, dst):
     os.replace(part, dst)
 
 
-def extract_member(archive, member, dst):
+def extract_member(archive, member, dst, mtime_ns=None):
     """Extract one archive member with the same verify+rename discipline."""
     part = dst + ".consolidate-part"
     os.makedirs(os.path.dirname(dst), exist_ok=True)
@@ -1308,6 +1369,10 @@ def extract_member(archive, member, dst):
                 shutil.copyfileobj(fin, fout, 1 << 20)
                 fout.flush()
                 os.fsync(fout.fileno())
+    if mtime_ns is not None:
+        # Same mtime the plan/manifest recorded (archive member date), so the
+        # sibling --min-age gate sees the real age, not the extraction time.
+        os.utime(part, ns=(int(mtime_ns), int(mtime_ns)))
     os.replace(part, dst)
 
 
@@ -1648,7 +1713,7 @@ def _copy_intake_item(item, dst):
         time.sleep(_slow)  # keep the pool busy while the SIGINT test fires
     if " :: " in item["src"]:
         archive, member = item["src"].split(" :: ", 1)
-        extract_member(archive, member, dst)
+        extract_member(archive, member, dst, mtime_ns=item.get("mtime_ns"))
     else:
         copy_verified(item["src"], dst)
     return {"src": item["src"], "rel": item["rel"], "work": dst, "size": item["size"],
@@ -2551,6 +2616,20 @@ def social_dryrun_due(state, extra_opts):
     return os.path.isfile(social_plan_file(state))
 
 
+def apply_resume_ok(state, stage, token):
+    """True when retrying the recorded apply token of a partial/failed apply.
+
+    A partial apply (exit 3) moved files itself, so the pre-apply input
+    fingerprint no longer matches; the sibling is idempotent per unit and
+    re-runs the SAME token (SPEC 3.4) without going stale.
+    """
+    rec = state["stages"].get(stage, {})
+    if stage_status(state, stage) not in ("applied-with-refusals", "failed"):
+        return False
+    dry = rec.get("dry_run") or {}
+    return bool(dry.get("token")) and token == dry.get("token")
+
+
 def check_fresh(state, stage):
     """Refuse when the inputs changed since the scan (exit 5, mark stale)."""
     rec = state["stages"].get(stage, {})
@@ -3081,11 +3160,44 @@ def cmd_skip(args):
                 eprint("skip: stage %s is already applied; undo it (and every later "
                        "applied stage) first" % later)
                 sys.exit(EXIT_USAGE)
+        prior = stage_status(state, stage)
         rec = state["stages"].setdefault(stage, {})
-        rec["skip"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": args.reason}
+        skip = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "reason": args.reason}
+        if prior in ("applied", "applied-with-refusals"):
+            skip["was_applied"] = prior
+        elif prior == "skipped":
+            old_skip = rec.get("skip") or {}
+            if old_skip.get("was_applied"):
+                skip["was_applied"] = old_skip["was_applied"]
+        rec["skip"] = skip
         set_status(state, stage, "skipped")
         save_state(state_dir, state)
         print("%s skipped (%s)" % (stage, args.reason))
+    finally:
+        release_lock(state_dir, info)
+
+
+def cmd_accept(args):
+    """Record the user's decision to continue after a partial refusal (exit 3)."""
+    state_dir = os.path.abspath(args.state)
+    state = load_state(state_dir)
+    state["_state_dir"] = state_dir
+    info = acquire_lock(state_dir)
+    try:
+        stage = args.stage
+        if stage not in STAGES:
+            eprint("accept: unknown stage %r" % stage)
+            sys.exit(EXIT_USAGE)
+        if stage_status(state, stage) != "applied-with-refusals":
+            eprint("accept: stage %s is not awaiting a partial-refusal decision "
+                   "(status=%s)" % (stage, stage_status(state, stage)))
+            sys.exit(EXIT_USAGE)
+        rec = state["stages"].setdefault(stage, {})
+        rec["decisions"] = rec.get("decisions", []) + [
+            {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+             "question": "partial_refusals", "answer": "continue"}]
+        save_state(state_dir, state)
+        print("%s refusals accepted; recorded decision to continue" % stage)
     finally:
         release_lock(state_dir, info)
 
@@ -3108,7 +3220,13 @@ def cmd_rescan(args):
                     eprint("rescan: stage %s is already applied; undo it (and every "
                            "later applied stage) first" % later)
                     sys.exit(EXIT_USAGE)
-                eprint("rescan: stage %s is already applied; undo --to %s first" % (stage, stage))
+                if stage_status(state, stage) == "applied-with-refusals":
+                    eprint("rescan: stage %s applied with refusals; accept %s to continue, "
+                           "retry the same apply token, or undo --to %s first"
+                           % (stage, stage, stage))
+                else:
+                    eprint("rescan: stage %s is already applied; undo --to %s first"
+                           % (stage, stage))
                 sys.exit(EXIT_USAGE)
         if stage in ("intake",):
             check_stage_opts(stage, args.opts or [])
@@ -3148,7 +3266,13 @@ def cmd_scan(args):
             eprint("scan: unknown stage %r" % stage)
             sys.exit(EXIT_USAGE)
         if stage_status(state, stage) in ("applied", "applied-with-refusals", "done"):
-            eprint("scan: stage %s is already applied; undo --to %s first" % (stage, stage))
+            st = stage_status(state, stage)
+            if st == "applied-with-refusals":
+                eprint("scan: stage %s applied with refusals; accept %s to continue, "
+                       "retry the same apply token, or undo --to %s first"
+                       % (stage, stage, stage))
+            else:
+                eprint("scan: stage %s is already applied; undo --to %s first" % (stage, stage))
             sys.exit(EXIT_USAGE)
         # section 3.3: warn when the previous output changed under our feet
         idx = STAGES.index(stage)
@@ -3230,7 +3354,8 @@ def cmd_apply(args):
                 ("dry-run", "scanned", "failed", "stale", "applied-with-refusals"):
             eprint("apply: run scan and dry-run for %s first" % stage)
             sys.exit(EXIT_TOKEN)
-        if not check_fresh(state, stage):
+        if not apply_resume_ok(state, stage, args.confirm) \
+                and not check_fresh(state, stage):
             save_state(state_dir, state)
             sys.exit(EXIT_STALE)
         check_space(state, stage)
@@ -3298,7 +3423,12 @@ def cmd_status(args):
 def next_step(state):
     for stage in STAGES:
         st = stage_status(state, stage)
-        if st in ("applied", "skipped", "done", "applied-with-refusals"):
+        if st == "applied-with-refusals":
+            if partial_accepted(state, stage):
+                continue
+            return ("review %s refusals then accept %s (or undo --to %s)"
+                    % (stage, stage, stage))
+        if st in ("applied", "skipped", "done"):
             continue
         if st in ("todo", "failed", "stale"):
             return "scan %s" % stage
@@ -3467,8 +3597,23 @@ def undo_targets(state, to_stage):
     """Applied stages at and after TO, in strictly reverse order (section 4.1)."""
     idx = STAGES.index(to_stage)
     wanted = [s for s in UNDO_ORDER if STAGES.index(s) >= idx]
-    return [s for s in wanted
-            if stage_status(state, s) in ("applied", "applied-with-refusals")]
+    return [s for s in wanted if stage_undoable(state, s)]
+
+
+def undo_blocking_stage(state, to_stage):
+    """Failed-undo stage in the scope of `undo --to to_stage`, or None.
+
+    A stage whose undo failed keeps its applied status; a broader undo that
+    would include it must be refused until the user retries `undo --to STAGE`
+    on the failed stage itself (strict reverse order, SPEC 4.1).
+    """
+    idx = STAGES.index(to_stage)
+    for stage in UNDO_ORDER:
+        if STAGES.index(stage) < idx:
+            continue
+        if stage != to_stage and undo_failed(state, stage):
+            return stage
+    return None
 
 
 def undo_journal_path(state, stage):
@@ -3564,6 +3709,12 @@ def cmd_undo(args):
     dry = bool(args.dry_run) or not args.confirm
     info = acquire_lock(state_dir)
     try:
+        blocked = undo_blocking_stage(state, args.to)
+        if blocked is not None:
+            eprint("undo: stage %s failed to undo earlier; retry `undo --to %s` "
+                   "first (refusing broader undo to %s)"
+                   % (blocked, blocked, args.to))
+            sys.exit(EXIT_PARTIAL)
         targets = undo_targets(state, args.to)
         if dry:
             if not targets:
@@ -3636,11 +3787,13 @@ def cmd_undo(args):
                 rec = state["stages"].setdefault(stage, {})
                 if proc.returncode != 0:
                     rec["undo"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                                   "exit": proc.returncode}
-                    set_status(state, stage, "failed")
+                                   "exit": proc.returncode, "label": label,
+                                   "failed": True}
                     save_state(state_dir, state)
                     # stop at the first refused stage (4.1): later stages are
-                    # already undone; earlier ones stay untouched
+                    # already undone; earlier ones stay untouched. The stage
+                    # keeps its applied status so the next undo retries it
+                    # first instead of skipping it.
                     eprint("undo stopped at %s (a unit was refused); earlier stages untouched"
                            % label)
                     sys.exit(EXIT_PARTIAL if proc.returncode == 1 else 1)
@@ -3720,6 +3873,10 @@ def build_parser():
     p.add_argument("--state", required=True)
     p.add_argument("stage")
     p.add_argument("--reason")
+
+    p = sub.add_parser("accept")
+    p.add_argument("--state", required=True)
+    p.add_argument("stage")
 
     p = sub.add_parser("undo", description="Reverse applied stages strictly reverse "
                          "(convert -> sensitive -> organize -> dedup, the dedup step "
@@ -3803,6 +3960,8 @@ def main(argv=None):
         cmd_dryrun(args)
     elif args.cmd == "apply":
         cmd_apply(args)
+    elif args.cmd == "accept":
+        cmd_accept(args)
     elif args.cmd == "skip":
         cmd_skip(args)
     elif args.cmd == "rescan":
