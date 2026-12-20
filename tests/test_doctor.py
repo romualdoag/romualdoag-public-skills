@@ -744,6 +744,54 @@ def check_hw_note_cr(fail, tmp):
         fail("sensitive hw note: methods missing: %r" % hw[0])
 
 
+def check_find_rect_probe(fail, tmp):
+    """#542: doctor checks ffmpeg find_rect (GPL-only filter) with a probe."""
+    rows = [("ffmpeg-find_rect", "recommended",
+             "command -v ffmpeg >/dev/null 2>&1 && probe_find_rect",
+             "social wordmark search", ["ffmpeg"] * 7,
+             "https://example.invalid/ffmpeg", "never required; falls back")]
+    script = make_fixture(os.path.join(tmp, "findrect"), rows)
+    tools = tool_dir(tmp, BASIC_TOOLS + ["bash"])
+    fake = os.path.join(tools, "ffmpeg")
+    try:
+        for present in (True, False):
+            line = (" ... find_rect         V->V       Find a user specified object."
+                    if present else
+                    " ... scale              V->V       Scale the input video.")
+            with open(fake, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write("#!/bin/sh\n"
+                         "if [ \"$1\" = \"-hide_banner\" ] && [ \"$2\" = \"-filters\" ]; then\n"
+                         "  echo \"%s\"\n"
+                         "  exit 0\n"
+                         "fi\n"
+                         "echo \"ffmpeg version fake\"\n"
+                         "exit 0\n" % line)
+            if os.name == "nt":
+                subprocess.run([BASH, "-c", 'chmod +x "$1"', "_",
+                                fake.replace(os.sep, "/")],
+                               capture_output=True, timeout=60)
+            else:
+                os.chmod(fake, 0o755)
+            rc, out, _ = run(script, ["--json"], {"DOCTOR_PM": "none"}, path=tools)
+            try:
+                data = json.loads(out)
+            except ValueError as exc:
+                fail("doctor[find_rect %s]: --json invalid (%s): %r"
+                     % (present, exc, out[:200]))
+                continue
+            row = next((t for t in data.get("tools", [])
+                        if t.get("name") == "ffmpeg-find_rect"), {})
+            want = "ok" if present else "missing"
+            if row.get("status") != want:
+                fail("doctor[find_rect present=%s]: expected status %s, got %r "
+                     "(rc=%s)" % (present, want, row, rc))
+    finally:
+        try:
+            os.unlink(fake)
+        except OSError:
+            pass
+
+
 def run_all():
     failures = []
     tmp = tempfile.mkdtemp(prefix="doctor-test-")
@@ -763,6 +811,7 @@ def run_all():
         check_tzdata_win_doctor(failures.append, tmp)
         check_required_has_action(failures.append, tmp)
         check_hw_note_cr(failures.append, tmp)
+        check_find_rect_probe(failures.append, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return failures

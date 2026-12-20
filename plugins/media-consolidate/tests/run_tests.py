@@ -1183,7 +1183,7 @@ assert '--no-social' not in a, 'social_scan must never see --no-social'
 out = a[a.index('--out') + 1]
 toks = list(a[1:])
 take = {'--out': 1, '--min-age': 1, '--quarantine': 1, '--ocr': 1,
-        '--exclude-list': 1, '--no-pixel': 0}
+        '--exclude-list': 1, '--jobs': 1, '--cache': 1, '--no-pixel': 0}
 pos, k = [], 0
 while k < len(toks):
     t = toks[k]
@@ -1198,6 +1198,7 @@ seen = set()
 roots = [r for r in (os.path.abspath(x) for x in pos if os.path.isdir(x))
          if not (r in seen or seen.add(r))]
 os.makedirs(out, exist_ok=True)
+json.dump(a, open(os.path.join(out, 'social_argv.json'), 'w'))
 vids = []
 for r in roots:
     for dp, dn, fn in os.walk(r):
@@ -1348,10 +1349,23 @@ def test_dedup_social_subflow(base):
                        skips=("repair", "sensitive", "convert"),
                        extra=("--skills-dir", stub), min_age="0")
     stage_flow(state, "intake")
-    p = con("scan", "--state", state, "dedup")
+    cache_path = os.path.join(state, "cache.sqlite")
+    p = con("scan", "--state", state, "dedup", "--jobs", "2",
+            "--cache", cache_path)
     check(p.returncode == 0, "scan dedup rc=%d: %s" % (p.returncode, p.stderr[-500:]))
     if p.returncode != 0:
         raise _Abort("scan dedup failed")
+    check("social-stamp sub-step" in (p.stdout or ""),
+          "scan dedup progress names the social-stamp sub-step")
+    check("in " in (p.stdout or "") and "s\n" in (p.stdout or ""),
+          "social-stamp progress prints its own elapsed time")
+    with open(os.path.join(state, "plans", "02-dedup", "social",
+                           "social_argv.json"), encoding="utf-8") as fh:
+        social_argv = json.load(fh)
+    check("--jobs" in social_argv and "--cache" in social_argv,
+          "consolidate passes --jobs and --cache to social_scan: %r" % social_argv)
+    check(cache_path in social_argv,
+          "consolidate passes the shared cache path to social_scan: %r" % social_argv)
     p = con("dry-run", "--state", state, "dedup")
     check(p.returncode == 0, "dry-run dedup rc=%d: %s" % (p.returncode, p.stderr[-500:]))
     if p.returncode != 0:
@@ -1375,6 +1389,8 @@ def test_dedup_social_subflow(base):
     check(social.get("status") == "ran", "social sub-step ran (got %r)" % (social,))
     check(social.get("confirmed") == 1 and social.get("likely") == 0,
           "social counts 1 confirmed / 0 likely (got %r)" % (social,))
+    check(isinstance(social.get("seconds"), (int, float)),
+          "social sub-step records its own elapsed seconds: %r" % (social,))
     work = st["config"]["work"]
     stamped = os.path.join(work, "src", "_social_stamp", "clip.mp4")
     check(os.path.isfile(stamped), "_social_stamp/ quarantine holds clip.mp4")

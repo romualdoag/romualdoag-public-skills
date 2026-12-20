@@ -119,7 +119,7 @@ NEEDED_SCRIPTS = {
 ALLOWLIST = {
     "intake": {"--jobs"},
     "repair": {"--jobs"},
-    "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs",
+    "dedup": {"--exact-only", "--workers", "--jobs", "--cache", "--no-thumbs",
               "--exclude-list", "--no-pixel", "--ocr", "--no-social",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
@@ -3312,7 +3312,7 @@ def fmt_min_age_convert(minutes):
 
 
 SCAN_ONLY_OPTS = {
-    "dedup": {"--exact-only", "--workers", "--cache", "--no-thumbs",
+    "dedup": {"--exact-only", "--workers", "--jobs", "--cache", "--no-thumbs",
               "--exclude-list", "--no-pixel", "--ocr", "--no-social",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
@@ -3483,8 +3483,9 @@ def sibling_plan_file(state, stage):
 
 # Sibling-bound, never forwarded to the dedup scan itself (scan.py rejects
 # unknown options): --no-social is consumed by consolidate, --no-pixel/--ocr
-# belong to social_scan.py only.
-SOCIAL_SCAN_OPTS = {"--exclude-list", "--no-pixel", "--ocr"}
+# belong to social_scan.py only. --jobs/--cache are shared: the dedup scan and
+# its social sub-step both accept them (same output for any N; cache reused).
+SOCIAL_SCAN_OPTS = {"--exclude-list", "--no-pixel", "--ocr", "--jobs", "--cache"}
 
 
 def _strip_opts(opts, drop):
@@ -3610,7 +3611,8 @@ def do_scan_social(state, scan_opts):
     stage (explicit, never a silent skip: --no-social is the escape hatch).
     A disabled/unsupported sub-step removes a stale social subdir left by an
     earlier scan, so dry-run/apply/undo never act on a plan the user opted
-    out of.
+    out of. The sub-step has its own progress (social_scan stderr) and its
+    own elapsed time shown/recorded, so a long wait is explained (#541).
     """
     if "--no-social" in scan_opts or not social_supported(state):
         try:
@@ -3621,7 +3623,10 @@ def do_scan_social(state, scan_opts):
             return {"status": "disabled", "reason": "--no-social"}
         return {"status": "unsupported",
                 "reason": "media-dedup without social_scan.py (update media-dedup)"}
+    print("dedup social-stamp sub-step: scanning (own step, own time) ...", flush=True)
+    t0 = time.time()
     proc = run_sibling(state, "dedup", sibling_social_scan_argv(state, scan_opts))
+    elapsed = round(time.time() - t0, 1)
     if proc.returncode != 0:
         eprint("dedup social-stamp scan failed:\\n%s" % ((proc.stderr or "")[-2000:]))
         set_status(state, "dedup", "failed")
@@ -3632,9 +3637,10 @@ def do_scan_social(state, scan_opts):
         save_state(state["_state_dir"], state)
         sys.exit(1)
     confirmed, likely = social_plan_counts(state)
-    print("dedup social-stamp scanned: %s (%d confirmed, %d likely)"
-          % (social_plan_file(state), confirmed, likely))
+    print("dedup social-stamp scanned: %s (%d confirmed, %d likely) in %.1fs"
+          % (social_plan_file(state), confirmed, likely, elapsed))
     return {"status": "ran", "confirmed": confirmed, "likely": likely,
+            "seconds": elapsed,
             "plan": os.path.join("plans", PLAN_SUBDIR["dedup"], SOCIAL_SUBDIR, SOCIAL_PLAN)}
 
 

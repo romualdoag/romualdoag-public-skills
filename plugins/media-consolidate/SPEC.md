@@ -578,8 +578,9 @@ consolidate.py report   --state STATE [--shareable]
 ```
 `--quiet` silences stderr progress (children inherit `MEDIA_QUIET`); tokens and dry-run text
 are unaffected. Zip/tgz sources require `--work-mode copy` (init refuses them in-place, exit 2).
-Stage options forwarded through an allowlist only (dedup `--exact-only --workers --cache
---no-thumbs --exclude-list`; organize `--accept-date-only --overrides --include-sensitive --layout
+Stage options forwarded through an allowlist only (dedup `--exact-only --workers --jobs --cache
+--no-thumbs --exclude-list --no-pixel --ocr --no-social` [--jobs/--cache also reach the social
+sub-step, whose own progress shows its elapsed time]; organize `--accept-date-only --overrides --include-sensitive --layout
 --video-local`; sensitive `--disposition --tiers --no-second-opinion --mock`; convert `--profile
 --output --ac3 --deinterlace --recompress --preset --crf --min-saving --include-revisar`;
 sensitive `--disposition/--tiers` and convert `--output` apply at apply time, the rest at
