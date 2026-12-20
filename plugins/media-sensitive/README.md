@@ -7,15 +7,16 @@ adulto, para você revisar antes de compartilhar, exportar ou reimportar uma bib
 opt-in (S06) + `review_app` local (S-LABEL #143; `labels.csv` vale no apply desde
 S-LABEL2 #178) + `--dense` (S07) + `--jobs` (S-PAR #140) + resume por `units.jsonl`
 (S-RESUME #146). Regra atual: `sensivel` só com os dois modelos de acordo; `revisar`
-exige detector sugestivo + segunda opinião >= 0.30; segunda ausente/baixa = seguro
-(fila do tie-break vazia por construção). Depois de revisar o relatório, a skill
+exige segunda opinião >= 0.30, com ou sem detector sugestivo (um second alto sozinho é `review`
+e pode discordar); segunda ausente/baixa (< 0.30) = seguro. A fila do tie-break pode ter
+unidades `review` divergentes. Depois de revisar o relatório, a skill
 sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, mover para
 `_sensivel/`, ou quarentena).
 
 ## O que faz
 - Detector de nudez (NudeNet 320n, ONNX) + segunda opinião (ViT int8, ONNX). `sensivel` só quando
-  os dois concordam; `revisar` exige detector sugestivo com segunda opinião >= 0.30;
-  sem segunda opinião (ou abaixo de 0.30) é seguro (S-TIE2 #177).
+  os dois concordam; `revisar` exige segunda opinião >= 0.30, com ou sem detector sugestivo;
+  sem segunda opinião (ou abaixo de 0.30) é seguro (S-TIE2 #177 / S04 #46).
 - Vídeos: quadros em mudanças de cena + 20 pontos igualmente espaçados; `sensivel` exige >= 2
   quadros (>= 1 s de distância) ou um quadro muito forte.
 - **Regra do usuário: Live Photos e arquivos HEIC/HEIF nunca são analisados.** O scan os exclui antes

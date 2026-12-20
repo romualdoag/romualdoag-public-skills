@@ -51,8 +51,10 @@ Format: decision - date - where implemented.
 - `--min-age` (default 10 min) and cloud placeholders skip the WHOLE unit.
 
 ## media-dedup
-- Keeper ranking: reference > pixels > bit depth > camera original > codec class > bitrate (only when the whole
-  group shares the codec) > Live Photo > metadata richness > older capture > path (D01).
+- Keeper ranking: reference > pixels > bit depth > camera original > capture date present > codec
+  class > bitrate/size (only when the whole group shares the codec) > Live Photo > metadata richness >
+  older capture > clean name (no Takeout/Drive `(N)` counter) > path (D01; detailed table in
+  `plugins/media-dedup/skills/media-dedup/references/keeper.md`).
 - Images compared at 512 px with exact two-stage decode; video: every informative point 10-90 % at one common
   offset (+-1 frame); decoded audio compared; thresholds in references/thresholds.md (D02).
 - Apply moves non-keepers + sidecars + Live partner to `_duplicados/<rel>`; plan schema 2 has a SHA-256 manifest;

@@ -1,4 +1,4 @@
-# HANDOFF - START HERE (state as of 2026-12-19, main bc3a578)
+# HANDOFF - START HERE (state as of 2026-12-20, main ec53304)
 
 Any agent/model: read this file, then `AGENTS.md` (contract), `plan/DECISIONS.md` (every user
 decision, do not re-ask), `plan/ROADMAP.md` (path to R02 and post-backlog), `plan/PITFALLS.md` (mistakes already
@@ -43,26 +43,29 @@ github.com/romualdoag/romualdoag-public-skills.
   (real bugs/risks -> issue + PR) and reference research (equivalent projects/tools/patterns) to
   improve the application; the loop stops only when the owner says so (owner order 2026-12-19).
 
-## 2. Status per skill (main bc3a578, 2026-12-19)
-All six skills are implemented in main (no skill is branch-only any more). Release decision
-(2026-12-18): **core first** - media-repair, media-dedup, media-organize, media-convert under
-R01 (#60); media-sensitive + media-consolidate in the second release under R02 (#378).
+## 2. Status per skill (main ec53304, 2026-12-20)
+All six skills are implemented in main (no skill is branch-only any more); all six
+`plugin.json`/`marketplace.json`/SKILL metadata versions are **1.0.0** since #427/#440. Release
+decision (2026-12-18): **core first** - media-repair, media-dedup, media-organize, media-convert
+under R01 (#60); media-sensitive + media-consolidate in the second release under R02 (#378).
 R01 is approved: #60 closed by #420 after the gate report on a98e678 (full CI matrix run
 50499038458: 55/55 jobs green; security review #377 APPROVE; all code/CI/evidence cards #352,
-#369-#383, #405-#417, #419 closed). Main bc3a578 additionally carries the post-gate fixes
-#421-#424
-(#416 generic reasked rubric, #419 negative `--tz` and `cross_root_report --out` guard, #417
-Windows tzdata doctor, #415 path-alias/junction policy). Tag/Release v1.0.0 is still the owner's
-step in `plan/RELEASE-R01.md` (run a fresh full matrix on the release commit).
+#369-#383, #405-#417, #419 closed). Main ec53304 carries 23 commits after bc3a578: post-gate
+fixes #421-#424, R02 packaging #427/#440, security review #430/#441 and fixes #434-#439
+(#442/#443), the R02 gate report #451 + addendum #454 (technical gates green; full matrix
+55/55 on 1df0534), and the review fix batches #455-#490 (repair #486, convert #487, organize
+#484, consolidate #485, sensitive #483, shared #488, dedup #489/#490). Tag/Release v1.0.0
+remains the owner's step: #449 (v1.0.0 scope: four core vs all six) and R02 gate #378 are
+still open owner decisions (`plan/RELEASE-R01.md`, `plan/RELEASE-R02.md`).
 
 | Skill | State | Tests | What is missing (open issues) |
 |---|---|---|---|
-| media-repair | implemented: diagnose/replace/undo, incremental, review UI, exit codes; core 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`; gate #60 suite green (0 failures); full_matrix a98e678 green | none (no open card for this skill) |
-| media-organize | implemented: scan/apply/undo, O01-O15, G1/G3/G4, incremental, review UI, iCloud Windows, `win-setup.ps1`; core 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_journal_compact.py`, `test_path_guards.py`, `test_photos_guard.py`, `test_sec_core.py`; gate #60 suite green (0 failures); full_matrix a98e678 green | none (no open card for this skill) |
-| media-dedup | implemented: scan/apply/undo, D01 keeper (#367 upright-orientation rule reverted by #369/#389), thresholds, social-stamp, cache/journal guards, path-alias dedup (#415/#424: junction/share/subst/bind mount/hard link count once), lazy video verification perf (#352); core 1.0.0 | `run_tests.py` + `test_*.py` (incl. `test_keeper`, `test_parallel`, `test_social_stamp`, `test_win_native`, `test_path_alias`, `test_sec_core`); gate #60 suite green (443 checks at a98e678); full_matrix a98e678 green | none (no open card for this skill) |
-| media-convert | implemented: scan/apply/undo, parity, quality report, WAL2/WAL3, hwaccel, `win-setup.ps1`; core 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`; gate #60 suite green (847 checks at a98e678); full_matrix a98e678 green | #57 (A03 real-library audit), #353 (win nvenc calib), #354 (mac videotoolbox calib) - all post-release owner cards |
-| media-sensitive | implemented (1.0.0): scan/apply/undo, tie-break opt-in, `review_app`, dense sampling, jobs/resume, pinned models; second release (R02) | `run_tests.py` (626 checks at #360) + `test_real_models.py`, `test_incremental.py`, `test_photos_guard.py`; full_matrix a98e678 green | #378 (R02) |
-| media-consolidate | implemented (P02, 1.0.0): init/doctor/scan/dry-run/apply/undo, `space_plan.py`, six stages; second release (R02) | `run_tests.py` (446 checks, per DEVLOG) + `test_harden2.py`, `test_incremental.py`, `test_win_native.py`; full_matrix a98e678 green | #378 (R02), #40 (P03 real-library audit) |
+| media-repair | implemented: diagnose/replace/undo, incremental, review UI, exit codes; core 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`; gate #60 suite green (0 failures); full_matrix a98e678 green | no skill-specific bug open; shared evals/CI review cards #491-#502 |
+| media-organize | implemented: scan/apply/undo, O01-O15, G1/G3/G4, incremental, review UI, iCloud Windows, `win-setup.ps1`; core 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_journal_compact.py`, `test_path_guards.py`, `test_photos_guard.py`, `test_sec_core.py`; gate #60 suite green (0 failures); full_matrix a98e678 green | #491 (eval trigger parity) |
+| media-dedup | implemented: scan/apply/undo, D01 keeper (#367 upright-orientation rule reverted by #369/#389), thresholds, social-stamp, cache/journal guards, path-alias dedup (#415/#424: junction/share/subst/bind mount/hard link count once), lazy video verification perf (#352); core 1.0.0 | `run_tests.py` + `test_*.py` (incl. `test_keeper`, `test_parallel`, `test_social_stamp`, `test_win_native`, `test_path_alias`, `test_sec_core`); gate #60 suite green (443 checks at a98e678); full_matrix a98e678 green | #491 (eval trigger parity), #494/#496/#498 (evals gates), #501 (SIGINT flake), #507 (related expansion) |
+| media-convert | implemented: scan/apply/undo, parity, quality report, WAL2/WAL3, hwaccel, `win-setup.ps1`; core 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`; gate #60 suite green (847 checks at a98e678); full_matrix a98e678 green | #57 (A03 real-library audit), #353 (win nvenc calib), #354 (mac videotoolbox calib) - post-release owner cards; #508 (sibling scan) |
+| media-sensitive | implemented (1.0.0): scan/apply/undo, tie-break opt-in, `review_app`, dense sampling, jobs/resume, pinned models; second release (R02) | `run_tests.py` (645 passed at R02 gate #451) + `test_real_models.py`, `test_incremental.py`, `test_photos_guard.py`; full_matrix a98e678 green | #378 (R02), #491 (eval trigger parity), #493 (SEC-R02-07 undo tmp), #496/#498 (evals gates), #497 (SEC-R02-10 win-setup docs) |
+| media-consolidate | implemented (P02, 1.0.0): init/doctor/scan/dry-run/apply/undo, `space_plan.py`, six stages; second release (R02) | `run_tests.py` (501 checks at R02 gate #451) + `test_harden2.py`, `test_incremental.py`, `test_win_native.py`; full_matrix a98e678 green | #378 (R02), #40 (P03 real-library audit), #491 (eval trigger parity), #492 (SEC-R02-08 intake temp), #495 (SEC-R02-09 doctor), #498 (evals check.sh), #510 (intake rehash) |
 
 Shared infra (main): `shared/` canonical `medialib.py`, `review_ui.py`, `check_prereqs.sh`,
 `apple_playable.swift` synced by `tools/sync_shared.py` per `shared/targets.json`;
@@ -74,7 +77,7 @@ model workflow `.github/workflows/evals.yml` (E-U1: local, on demand; full core 
 reasked rubric #416/#421). GitHub Actions matrix:
 linux distros (debian, ubuntu, fedora, archlinux, alpine, opensuse refusal asserted), macos,
 windows (Git Bash, full scope on main) and windows-native (pwsh only, no bash); full matrix on
-a98e678 (run 50499038458) was 55/55 green.
+a98e678 (run 50499038458) and latest on 1df0534 (#454 addendum, run 50550506906) was 55/55 green.
 
 ## 3. Real-library evidence (counts only; details private)
 - Sample library: path in `~/media-skills-handoff-private.md` (NOT in repo). ~124k files / 139 GB:
@@ -90,19 +93,22 @@ a98e678 (run 50499038458) was 55/55 green.
   duplicates lost. `LOCAL_MAX=3` / `LOCAL_TOL=32` kept; see `plan/research/CALIB-FOLLOWUP-299.md` §1.
 - Private audit notes live only on the user's machine; never copy names/paths from them into the repo.
 
-## 4. In flight at hand-off (2026-12-19)
+## 4. In flight at hand-off (2026-12-20)
 Check `gh pr list` and the board's In Progress column first; if a PR is open, review it (privacy
 grep, CI green, DoD), merge, move its issue to Done.
-- No open PR at this hand-off; this docs refresh is #418 (branch `task/418-docs-final`), the last
-  PR before the R01 tag. R01 gate #60 is approved/closed (#420 on a98e678); the #369+ path is done
-  (all code/CI/evidence cards #352, #369-#383, #405-#417, #419 closed; #418 closes here).
-- Next: R02 release gate #378 (media-sensitive + media-consolidate), plus the owner-only
-  post-release cards #57 (convert real-library audit), #353/#354 (hardware/mac calibration) and
-  #40 (consolidate audit, R02 decision). After the backlog is zero (outside owner/device cards),
-  the owner's order of 2026-12-19 is a continuous loop of code review (real bugs/risks -> issue +
-  PR) and reference research (equivalent projects/tools/patterns) to improve the application.
-  The R01 `v1.0.0` tag/GitHub Release is the owner's step via `plan/RELEASE-R01.md`; preflight
-  includes a fresh full matrix on the exact release commit.
+- No open PR at this hand-off; this docs refresh closes #503-#506. #418 is closed (#425).
+- Open cards (`gh issue list --state open`, 2026-12-20, main ec53304): #378 (R02 release gate;
+  technical gates green #451/#454, open for owner decisions), #449 (owner: v1.0.0 scope,
+  four core vs all six), owner/audit #40/#57/#353/#354; review-loop findings #491-#502
+  (#491 eval trigger parity, #492/#493/#495/#497 SEC-R02 findings, #494/#496/#498 eval gates,
+  #499/#500 CI workflow, #501 dedup SIGINT flake, #502 launcher tests unwired); performance
+  cards #507-#510 (#507 dedup related expansion, #508 convert sibling scan, #509 Takeout
+  matcher rebuild, #510 consolidate intake rehash).
+- Next: owner decisions on #449, #378 and #40; R01 tag/Release v1.0.0 remains the owner's step
+  in `plan/RELEASE-R01.md` (scope conflict tracked in #449) and R02 tag/Release in
+  `plan/RELEASE-R02.md` once #378 closes. After the backlog is zero outside owner/device cards,
+  the owner's order of 2026-12-19 is a continuous loop of code review (real bugs/risks -> issue
+  + PR) and reference research (equivalent projects/tools/patterns) to improve the application.
 - Stale remote branches/worktrees of merged PRs may remain: safe to delete only your own.
 
 ## 5. How to work (multi-agent protocol, learned in practice)

@@ -1,4 +1,4 @@
-# BACKLOG - MOVED to GitHub Issues + Project (updated 2026-12-19)
+# BACKLOG - MOVED to GitHub Issues + Project (updated 2026-12-20)
 
 **Do not add or update cards in this file.** Work items live in GitHub:
 - Board: https://github.com/users/romualdoag/projects/1 (columns Todo / In Progress / Done)
@@ -10,19 +10,41 @@ Deps/tier. Read it with `gh issue view <N>` (if the Projects-classic GraphQL fie
 (`gh project item-edit`) instead of editing files. New work = new issue (same template, no personal data).
 Finished cards up to 2026-12-10 are in git history of this file (`git log -p plan/BACKLOG.md`) and in each plugin's DEVLOG.
 
-## Open cards on 2026-12-19 (snapshot; ordered path in plan/ROADMAP.md)
-GitHub is still the source of truth. R01 (#60) is approved and closed by #420 (gate report on
-a98e678); the only open cards are R02 #378, the owner's post-release/audit cards #40/#57/#353/#354
-and #418 (this final docs PR, closing).
+## Open cards on 2026-12-20 (snapshot; ordered path in plan/ROADMAP.md)
+GitHub is still the source of truth (`gh issue list --state open`, main `ec53304` at this
+snapshot). R01 (#60) is approved and closed by #420 (gate report on a98e678). #418 is closed
+(#425); #503-#506 close in this docs PR. Open work: R02 gate #378 for owner decisions,
+release scope #449, the owner's audits/calibrations #40/#57/#353/#354, review-loop findings
+#491-#502 and performance cards #507-#510.
 
 | Issue | Card | Tier | Lane | Gate/Status |
 |---|---|---|---|---|
-| #378 | R02: second release gate (sensitive + consolidate) | tier:L | cross-cutting | next release |
+| #378 | R02: second release gate (sensitive + consolidate) | tier:L | cross-cutting | next release; technical gates green #451/#454; owner decisions |
+| #449 | RELEASE-SCOPE: v1.0.0 scope (core four vs six) | tier:M | cross-cutting | owner decision |
 | #40 | P03: consolidate real-library audit | tier:L | consolidate | owner; R02 decision |
 | #57 | A03: convert real-library audit | tier:L | audits | owner; post-release |
-| #353 | HW-CALIB-WIN-NVENC: CRF->cq calibration on Windows | tier:L | audits | owner; post-release |
-| #354 | HW-CALIB-MAC-VT: CRF->q:v calibration on macOS | tier:L | audits | owner; post-release |
-| #418 | DOCS-STATE-FINAL: final HANDOFF/DECISIONS/security report state | tier:M | cross-cutting | closing (this docs PR) |
+| #353 | HW-CALIB-WIN-NVENC: CRF->cq on Windows | tier:L | audits | owner; post-release |
+| #354 | HW-CALIB-MAC-VT: CRF->q:v on macOS | tier:L | audits | owner; post-release |
+| #491 | EVALS-TRIGGER-PARITY | tier:M | audits | review loop |
+| #492 | SEC-R02-08: consolidate intake fixed temp | tier:M | consolidate | review loop |
+| #493 | SEC-R02-07: sensitive undo tmp ownership | tier:S | sensitive | review loop |
+| #494 | EVALS-PLIB-GREP | tier:M | audits | review loop |
+| #495 | SEC-R02-09: consolidate doctor without bash | tier:S | consolidate | review loop |
+| #496 | EVALS-PARE-STOP | tier:S | audits | review loop |
+| #497 | SEC-R02-10: sensitive win-setup docs | tier:S | sensitive | review loop |
+| #498 | EVALS-CHECK-SH: prefixes and pt-BR prompt | tier:S | audits | review loop |
+| #499 | CI-LABEL-UNLABEL | tier:S | cross-cutting | review loop |
+| #500 | CI-DETECT-FAIL-OPEN | tier:S | cross-cutting | review loop |
+| #501 | DEDUP-SIGINT-FLAKE | tier:M | dedup | review loop |
+| #502 | LAUNCHER-TESTS-UNWIRED | tier:S | cross-cutting | review loop |
+| #503 | SENS-README-DRIFT | tier:S | sensitive | closing (this docs PR) |
+| #504 | DECISIONS-D01: keeper ranking criteria | tier:S | cross-cutting | closing (this docs PR) |
+| #505 | DOCS-STATE-STALE: HANDOFF/ROADMAP/BACKLOG | tier:M | cross-cutting | closing (this docs PR) |
+| #506 | PLAN-DOCS-STALE: RISKS/SKILL-EVALS-SPEC | tier:S | cross-cutting | closing (this docs PR) |
+| #507 | DEDUP-RELATED-EXPANSION | tier:M | dedup | review loop |
+| #508 | CONVERT-SCAN-SIBLINGS | tier:M | convert | review loop |
+| #509 | TAKEOUT-MATCHER-REBUILD | tier:M | cross-cutting | review loop |
+| #510 | CONS-INTAKE-REHASH | tier:S | consolidate | review loop |
 
 **Post-backlog phase (owner order 2026-12-19):** with open work at zero outside owner/device
 cards, keep a continuous loop of code review (real bugs/risks -> issue + PR) and reference
