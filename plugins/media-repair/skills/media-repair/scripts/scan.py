@@ -386,7 +386,7 @@ def main():
     # (flush + fsync) as it finishes; the file is only ever appended to
     # mid-run, so a kill -9 keeps every completed unit and a re-run resumes
     # from valid lines (torn tail lines are skipped by the loader above).
-    jl_fh = open(jl_path, "a", encoding="utf-8")
+    jl_fh = open(jl_path, "a", encoding="utf-8", errors="backslashreplace")
     jlock = threading.Lock()
     running = {}  # path -> Popen, for kill-on-Ctrl+C
     # #329 review: a worker that dequeued an item can Popen AFTER the abort
@@ -708,7 +708,7 @@ def main():
 
     ordered = [records[p] for p in media if p in records]
     tmp = os.path.join(out, ".diagnose.jsonl.tmp")
-    with open(tmp, "w", encoding="utf-8") as fh:
+    with open(tmp, "w", encoding="utf-8", errors="backslashreplace") as fh:
         for rec in ordered:
             fh.write(json.dumps(rec, ensure_ascii=False) + "\n")
     os.replace(tmp, jl_path)
@@ -740,9 +740,11 @@ def main():
         ml.save_scan_state(incr_path, "media-repair",
                            [os.path.abspath(r) for r in roots], max_ns,
                            {"reused": reused, "diagnosed": diagnosed})
-    with open(os.path.join(out, "stats.json"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(out, "stats.json"), "w", encoding="utf-8",
+              errors="backslashreplace") as fh:
         json.dump(stats, fh, indent=2, ensure_ascii=False)
-    with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8") as fh:
+    with open(os.path.join(out, "summary.txt"), "w", encoding="utf-8",
+              errors="backslashreplace") as fh:
         fh.write(f"repair scan of {total} media file(s) in {fmt_dur(time.time() - t0).lstrip('~')} "
                  f"({stats['mode']}, {jobs} jobs)\n")
         for v in sorted(counts):
@@ -756,7 +758,8 @@ def main():
             fh.write(f"  {'incremental':16s} {reused} reused, {diagnosed} diagnosed at full cost; "
                      f"pointer saved to {os.path.basename(incr_path or ml.SCAN_STATE_NAME)}\n")
         fh.write("repair-list.csv lists the non-OK files (local only).\n")
-    with open(os.path.join(out, "repair-list.csv"), "w", encoding="utf-8", newline="") as fh:
+    with open(os.path.join(out, "repair-list.csv"), "w", encoding="utf-8",
+              errors="backslashreplace", newline="") as fh:
         w = csv.writer(fh)
         w.writerow(["path", "verdict", "size", "sha256", "findings"])
         for rec in ordered:

@@ -37,7 +37,9 @@ Copy metadata back: `exiftool -tagsFromFile IN.jpg -all:all -o OUT_meta.jpg OUT.
 
 ## HEIC / HEIF (iPhone)
 
-Usually `OK` but unsupported on Windows/Android/web. Convert:
+Diagnose reports `OK` or `DECODE_ERRORS` for these ISO-BMFF stills (never
+`MISSING_INDEX` and no extension-mismatch/`untrunc` advice). Usually `OK`
+but unsupported on Windows/Android/web. Convert:
 ```bash
 sips -s format jpeg IN.heic --out OUT.jpg           # macOS built-in
 # or: ffmpeg -nostdin -i IN.heic -frames:v 1 OUT.jpg           (recent ffmpeg)

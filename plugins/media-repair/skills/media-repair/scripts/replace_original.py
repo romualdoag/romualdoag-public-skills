@@ -12,8 +12,9 @@ Safety gates (all must pass, otherwise nothing is touched):
      (with --apple, AVFoundation must also report it playable) - or, with
      --from-jsonl, a fresh diagnose.jsonl line for FIXED (same path, size,
      mtime and sha256, VERDICT: OK, scanned under compatible flags: a
-     recorded scan mode, and --apple coverage when --apple is passed)
-     is accepted instead of re-decoding.
+     recorded scan mode, --apple coverage when --apple is passed, and from a
+     scan that actually decoded the file - a --fast still line with
+     decode_skipped true never vouches) is accepted instead of re-decoding.
   2. ORIGINAL must still have the SHA-256 recorded before the repair
      (--expect-sha256), so a file that changed meanwhile is never clobbered.
   3. ORIGINAL and FIXED must be different files.
@@ -133,6 +134,11 @@ def jsonl_verdict(path, fixed, fixed_sha, want_apple):
                 if not _fresh(rec, st):
                     hint = hint or "a line exists but does not vouch for THIS file"
                     continue
+                if rec.get("decode_skipped") is True:
+                    hint = ("a fresh OK line exists but its decode was skipped "
+                            "(--fast still path); re-run scan.py without --fast "
+                            "or drop --from-jsonl")
+                    continue
                 if rec.get("mode") not in ("fast", "full", "default"):
                     hint = ("a fresh OK line exists but carries no scan mode "
                             "(not from scripts/scan.py?); re-run scan.py first")
@@ -145,6 +151,27 @@ def jsonl_verdict(path, fixed, fixed_sha, want_apple):
     except OSError:
         return None, None
     return None, hint
+
+
+def pick_backup_path(bdir, stamp, name, exclusive):
+    """Free backup path `<stamp>__<stem>[-N]<ext>`; with exclusive=True the
+    file is created with O_CREAT|O_EXCL so an existing backup is never reused
+    or overwritten (two same-second replacements of same-named files)."""
+    stem, ext = os.path.splitext(name)
+    for n in range(10000):
+        suffix = "" if n == 0 else "-%d" % n
+        candidate = os.path.join(bdir, "%s__%s%s%s" % (stamp, stem, suffix, ext))
+        if not exclusive:
+            if not os.path.exists(candidate):
+                return candidate
+            continue
+        try:
+            fd = os.open(candidate, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o666)
+        except FileExistsError:
+            continue
+        os.close(fd)
+        return candidate
+    raise RuntimeError("no free backup name for %s in %s" % (name, bdir))
 
 
 def main():
@@ -212,10 +239,13 @@ def main():
     folder = os.path.dirname(orig)
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = None
+    bdir = None
+    dry_run = "--dry-run" in opt
     if "--no-backup" not in opt:
         bdir = os.path.abspath(opt.get("--backup-dir") or os.path.join(folder, "media-repair-backup"))
         ml.refuse_if_photos_library(bdir, what="backup folder")
-        backup = os.path.join(bdir, f"{stamp}__{os.path.basename(orig)}")
+        if dry_run:
+            backup = pick_backup_path(bdir, stamp, os.path.basename(orig), exclusive=False)
 
     st = os.stat(orig)
     record = {"time": stamp, "original": orig, "original_sha256": actual,
@@ -223,7 +253,7 @@ def main():
               "keep_mtime": bool(opt.get("--keep-mtime"))}
     if via:
         record["verified_via"] = via
-    if "--dry-run" in opt:
+    if dry_run:
         record["dry_run"] = True
         print(json.dumps(record, ensure_ascii=False))
         return
@@ -236,11 +266,20 @@ def main():
         if record["fixed_sha256"] != sha256(tmp):
             die("copy of FIXED is not identical; nothing replaced")
         os.chmod(tmp, st.st_mode & 0o7777)
-        if backup:
-            os.makedirs(os.path.dirname(backup), exist_ok=True)
-            shutil.copy2(orig, backup)              # copy, verify, then replace
-            if sha256(backup) != actual:
-                die("backup verification failed; nothing replaced")
+        if bdir:
+            os.makedirs(bdir, exist_ok=True)
+            backup = pick_backup_path(bdir, stamp, os.path.basename(orig), exclusive=True)
+            record["backup"] = backup
+            try:
+                shutil.copy2(orig, backup)          # copy, verify, then replace
+                if sha256(backup) != actual:
+                    die("backup verification failed; nothing replaced")
+            except BaseException:
+                try:
+                    os.remove(backup)
+                except OSError:
+                    pass
+                raise
         os.replace(tmp, orig)
         tmp = None
     finally:
@@ -254,7 +293,8 @@ def main():
     # paths go through here: pin UTF-8 so a native Windows locale (cp1252)
     # never corrupts or refuses a non-ASCII name.
     if backup:
-        with open(os.path.join(os.path.dirname(backup), "replace-log.jsonl"), "a", encoding="utf-8") as f:
+        with open(os.path.join(os.path.dirname(backup), "replace-log.jsonl"), "a",
+                  encoding="utf-8", errors="backslashreplace") as f:
             f.write(line + "\n")
     print(line)
     print(f"REPLACED: {orig}" + (f"\nBACKUP:   {backup}" if backup else "\nBACKUP:   none (--no-backup)"))

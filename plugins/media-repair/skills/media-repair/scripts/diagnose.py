@@ -74,7 +74,7 @@ _ZERO_SUSPECT = 0.05
 # marker, chunk CRCs, RIFF size), so --fast may skip the ffmpeg decode when no
 # finding was recorded. Video always decodes (temporal damage is the common
 # case) and so does audio (cheap, and bit damage is only visible in decode).
-STILL_SIGS = {"jpeg", "png", "gif", "tiff", "heic", "webp", "bmp"}
+STILL_SIGS = {"jpeg", "png", "gif", "tiff", "heic", "avif", "webp", "bmp"}
 
 
 def run(cmd, timeout=600):
@@ -91,7 +91,19 @@ def run(cmd, timeout=600):
 
 
 def sniff(head):
-    if head[4:8] in (b"ftyp", b"moov", b"mdat", b"wide", b"free", b"skip"):
+    if head[4:8] == b"ftyp":
+        # ISO BMFF stills (HEIF/HEIC/AVIF) are also ftyp boxes but have no moov
+        # atom: classify by major + compatible brands before the MP4 default,
+        # or every iPhone/Android photo takes the MISSING_INDEX path.
+        brands = {head[8:12]}
+        for off in range(16, min(len(head), 64) - 3, 4):
+            brands.add(head[off:off + 4])
+        if brands & {b"avif", b"avis"}:
+            return "avif"
+        if brands & {b"heic", b"heix", b"hevc", b"hevx", b"mif1", b"msf1"}:
+            return "heic"
+        return "mp4"
+    if head[4:8] in (b"moov", b"mdat", b"wide", b"free", b"skip"):
         return "mp4"
     if head[:3] == b"\xff\xd8\xff":
         return "jpeg"
@@ -113,8 +125,6 @@ def sniff(head):
         return "gif"
     if head[:4] in (b"II*\x00", b"MM\x00*"):
         return "tiff"  # also most camera RAW formats
-    if head[4:12] in (b"ftypheic", b"ftypheix", b"ftypmif1"):
-        return "heic"
     return None
 
 
@@ -360,6 +370,8 @@ def main():
     if sig and ext and sig not in ext and not (sig == "mp4" and ext in ("mov", "m4a", "m4v", "3gp")) \
             and not (sig == "jpeg" and ext in ("jpg", "jpe")) and not (sig == "tiff" and ext in (
                 "tif", "dng", "cr2", "nef", "arw", "orf", "rw2", "pef")) \
+            and not (sig == "heic" and ext in ("heic", "heif")) \
+            and not (sig == "avif" and ext == "avif") \
             and not (sig == "matroska" and ext in ("mkv", "webm", "mka")):
         find(f"extension .{ext} does not match content ({sig}) - renaming may be all it needs")
 

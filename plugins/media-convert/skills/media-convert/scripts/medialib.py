@@ -2506,6 +2506,20 @@ def exiftool_version():
     return _EXIFTOOL_VERSION
 
 
+def _sqlite_text_ok(value):
+    """False for a POSIX path carrying undecodable bytes (lone surrogates).
+
+    SQLite binds str as strict UTF-8, so such paths raise UnicodeEncodeError;
+    skip cache access for them instead of failing the scan (REPAIR-NONUTF8)."""
+    if not isinstance(value, str):
+        return False
+    try:
+        value.encode("utf-8")
+        return True
+    except UnicodeEncodeError:
+        return False
+
+
 class SharedCache:
     """sqlite key/value store: (realpath, versions, key) -> JSON value.
 
@@ -2610,7 +2624,7 @@ class SharedCache:
                 self._count("miss", key)
             return None
         with self.lock:
-            if self.db is None:
+            if self.db is None or not _sqlite_text_ok(real):
                 self._count("miss", key)
                 return None
             try:
@@ -2656,6 +2670,8 @@ class SharedCache:
         if self.db is None:
             return False
         real = os.path.realpath(path)
+        if not _sqlite_text_ok(real):
+            return False
         try:
             if time.time() - st0.st_mtime < RACY_WINDOW_S:
                 return False
@@ -2703,7 +2719,7 @@ class SharedCache:
             mtime_s = mtime_ns / 1e9
         except (TypeError, ValueError):
             return False
-        if os.path.realpath(path) != real:
+        if not _sqlite_text_ok(real) or os.path.realpath(path) != real:
             return False
         try:
             if time.time() - mtime_s < RACY_WINDOW_S:
@@ -3121,7 +3137,7 @@ def save_scan_state(path, tool, roots, since_ns, counts=None):
                    "roots": sorted(os.path.abspath(r) for r in (roots or [])),
                    "counts": dict(counts or {})}
         tmp = os.path.join(parent, ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
-        with open(tmp, "w", encoding="utf-8") as fh:
+        with open(tmp, "w", encoding="utf-8", errors="backslashreplace") as fh:
             fh.write(json.dumps(payload, sort_keys=True, ensure_ascii=False) + "\n")
         os.replace(tmp, path)
         return True

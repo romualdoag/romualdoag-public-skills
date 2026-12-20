@@ -190,10 +190,8 @@ python3 -I scripts/replace_original.py "ORIGINAL" COPY_fixed.ext \
 It refuses unless the repair re-verifies as `VERDICT: OK` and the original
 still has the hash recorded in step 1. With `--from-jsonl`, a fresh `OK` line
 for the repair (same path, size, mtime and sha256, from `scripts/scan.py`,
-scanned under compatible flags - a recorded scan mode, and `--apple`
-coverage when `--apple` is passed) counts as the re-verification, so a
-known-good file is not decoded twice. A line scanned without `--apple` never
-vouches for an `--apple` replace (re-run `scan.py` with `--apple` instead).
+scanned under compatible flags - a recorded scan mode, `--apple` coverage when `--apple` is passed, and from a scan that actually decoded the file: a `--fast` still line with `decode_skipped: true` never vouches) counts as the re-verification, so a known-good
+file is not decoded twice. A line scanned without `--apple` never vouches for an `--apple` replace (re-run `scan.py` with `--apple` instead).
 It keeps a verified backup in
 `media-repair-backup/` next to the original (plus `replace-log.jsonl`) and
 swaps the file atomically under the same name. Use `--no-backup` only if the
