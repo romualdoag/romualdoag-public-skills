@@ -16,8 +16,7 @@ check. Below the provisional thresholds the item is still applied and the warnin
 `quality.csv` and the journal (quality-warning policy). `--quality-sample N` is opt-in; see `references/quality.md`.
 Small disk: convert a batch with `--max-new-bytes SIZE`, review, then release with `--release-backup` (separate permanent step; `references/storage-batching.md`).
 
-Pipeline position: `media-repair -> media-dedup -> media-organize -> media-convert -> media-sensitive`
-(sensitive runs last; a changed extension keeps the stem: `X.AVI` -> `X.mp4`).
+Pipeline position: `media-repair -> media-dedup -> media-organize -> media-convert -> media-sensitive` (sensitive runs last; a changed extension keeps the stem: `X.AVI` -> `X.mp4`).
 
 ## Golden rules
 1. **Not touching a file is a valid, often the best, outcome.** Most files end as `keep` or `never`.
