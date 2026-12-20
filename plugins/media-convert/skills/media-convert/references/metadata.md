@@ -59,6 +59,8 @@ Every row and its reason:
 | `QuickTime:MajorBrand`, `MinorVersion`, `CompatibleBrands` | always | `ftyp` brands written by the muxer |
 | `QuickTime:MediaDataOffset`, `MediaDataSize` | always | byte layout (faststart, new stream sizes) |
 | `QuickTime:TimeScale` | always | movie time scale picked by the muxer; timing is verified packet by packet (PTS check) |
+| `QuickTime:MovieHeaderVersion` | always | `mvhd` version (32/64-bit times), no user content; ffmpeg's `mov_mdhd_mvhd_tkhd_version()` writes 1 once the duration reaches `INT32_MAX` ticks in the header's timescale, so the same values can be v0 in the source and v1 in the output. Dates and durations are still compared by their own tags |
+| `Track*:TrackHeaderVersion` | always | `tkhd` version (32/64-bit times), same INT32_MAX tick rule; dates and durations still compared |
 | `QuickTime:HandlerType`, `QuickTime:HandlerVendorID` | meta_box | movie `meta` box format, see above |
 | `QuickTime:ModifyDate`, `Track*:TrackCreateDate`, `TrackModifyDate`, `MediaCreateDate`, `MediaModifyDate` | zero_date | only an unset (zero) source date; it may become zero or the source movie's own CreateDate |
 | `QuickTime:Duration`, `Track*:TrackDuration`, `Track*:MediaDuration`, `Composite:Duration` | duration | within 1 video frame + 1 audio frame (AAC priming); the structural check is stricter per stream |
@@ -69,7 +71,7 @@ Every row and its reason:
 | `Track*:LayoutFlags`, `Track*:AudioChannelTypes`, `Track*:AudioChannelBitmap`, `Track*:NumChannelDescriptions` | container_changed\|transcoded | QuickTime `chan` atom fields (names differ between exiftool versions: CI with exiftool 13.25/13.50 reported the last three for an ffmpeg-written MOV with mp2 audio); the channel layout is checked by ffprobe |
 | `Track*:PurchaseFileFormat` | container_changed\|transcoded | QuickTime sound-description fourcc |
 | `Track*:GraphicsMode`, `Track*:OpColor` | always | `vmhd` rendering hint (copy mode), no user content |
-| `Track*:MediaHeaderVersion` | always | `mdhd` version (32/64-bit times), no user content |
+| `Track*:MediaHeaderVersion` | always | `mdhd` version (32/64-bit times), no user content; same INT32_MAX tick rule as the movie/track header version |
 | `Track*:MediaLanguageCode` | und_language | only `32767`/empty -> `und`; a real language must match (and ffprobe checks stream languages) |
 | `Track*:CompressorID` | transcoded\|retagged | codec fourcc of a re-encoded track, or the planned hev1->hvc1 / avc3->avc1 retag |
 | `Track*:CompressorName`, `Track*:BitDepth` | transcoded | encoder name / sample depth of a re-encoded track (pix_fmt checked by ffprobe) |

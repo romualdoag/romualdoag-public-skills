@@ -17,7 +17,9 @@ without a hardware device (software frames go through `hwupload`).
 Quality mapping is PROVISIONAL (there is no validated CRF correspondence for
 these encoders): the numbers below are starting points, and the quality gate
 (`quality.py` thresholds, policy `warn`) stays the arbiter -- a hardware
-encode that measures badly is applied with a WARN exactly like a CPU one.
+encode that measures below a warn threshold is applied with a WARN exactly
+like a CPU one; one below the severe floor is discarded and retried on the CPU
+(#531).
 """
 
 import os

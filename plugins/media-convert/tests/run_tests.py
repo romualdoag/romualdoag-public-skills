@@ -4367,6 +4367,16 @@ def hwaccel_tests():
         check(hw.quality_args("nvenc", 23) == ["-preset", "p4", "-tune", "hq",
               "-rc", "vbr", "-cq", "23", "-b:v", "0"],
               "hwaccel nvenc exact flags at CRF 23")
+        # #531: a hardware encode below the severe quality floor is retried on the CPU;
+        # quality.is_severe() is the predicate (SEVERE marker in the warn-policy result).
+        import quality as qual
+        _sev_msgs = qual.evaluate({"ssim_mean": 0.5}, cl.DEFAULT_SETTINGS["thresholds"], False, "warn")[1]
+        _sev_fn = getattr(qual, "is_severe", None)
+        check(_sev_fn is not None
+              and _sev_fn({"status": "warn", "messages": _sev_msgs})
+              and not _sev_fn({"status": "warn", "messages": ["SSIM mean 0.98 is below 0.985"]})
+              and not _sev_fn({"status": "ok", "messages": []}),
+              "quality is_severe marks only SEVERE floor failures: %s" % (_sev_msgs,))
         check(hw.quality_args("amf", 23) == ["-usage", "transcoding", "-quality", "balanced",
               "-rc", "cqp", "-qp_i", "23", "-qp_p", "23", "-qp_b", "23"],
               "hwaccel amf exact flags at CRF 23")
@@ -4583,6 +4593,82 @@ def hwaccel_tests():
             check(_rec.get("encoder") == "libx264" and _rec.get("hwaccel") == "off",
                   "hwaccel E2 retry records the CPU encoder used: %s/%s" %
                   (_rec.get("encoder"), _rec.get("hwaccel")))
+
+            # ---------- #531: HW encode below the severe quality floor -> CPU retry
+            # (in-process, mocked encoder: the HW attempt writes a real CRF 51 file whose
+            # SSIM is far below the 0.95 floor; the CPU retry writes a normal CRF 18 file).
+            _svdir = tempfile.mkdtemp(prefix="mconv-hw-sev-")
+            try:
+                _svsrc = os.path.join(_svdir, "src.mp4")
+                make(_svsrc, ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18",
+                              "-tag:v", "avc1"], w=160, h=90, r=10, d=1)
+                old(_svsrc)
+                _svprobe = ap.probe_json("ffprobe", _svsrc)
+                _svst = dict(cl.DEFAULT_SETTINGS)
+                _svitem = {"class": "reencode", "profile": "compat", "rule": "E1",
+                           "video": {"duration": 1.0}, "size": os.path.getsize(_svsrc),
+                           "mtime_ns": os.stat(_svsrc).st_mtime_ns,
+                           "sha256": "x", "id": "000001", "root": 0, "src": "src.mp4",
+                           "target": os.path.join(_svdir, "out.mp4")}
+                _svctx = {"settings": _svst, "ffmpeg": "ffmpeg", "ffprobe": "ffprobe",
+                          "args": argparse.Namespace(hwaccel="auto", accept_growth=False,
+                                                     quality_sample=0),
+                          "plan": {"roots": [_svdir], "settings": _svst},
+                          "plan_dir": _svdir, "logs": os.path.join(_svdir, "logs"),
+                          "allowlist": ap.par.load_allowlist(), "progress": False,
+                          "hooks": {"hwaccel": "nvenc"},
+                          "bwdif": lambda item, sv: False,
+                          "dry": False, "wal_covered": ("000001",)}
+                _svbase = {"op": "convert", "id": "000001", "src": _svsrc,
+                           "target": os.path.join(_svdir, "out.mp4"),
+                           "rule": "E1", "class": "reencode", "mode": "beside",
+                           "tool_versions": {}, "backup": None, "backup_root": None}
+                _svtmp = os.path.join(_svdir, "out.tmp.mp4")
+                open(_svtmp, "wb").close()
+                _svcalls = []
+
+                def _fake_sev(cmd, prog_path, item_id, duration_s, enabled=True):
+                    import subprocess as _sp
+                    backend = "hw" if "h264_nvenc" in " ".join(cmd) else "cpu"
+                    _svcalls.append(backend)
+                    size_cmd, skip_next = [], False
+                    for _x in cmd:
+                        if skip_next:
+                            skip_next = False
+                            continue
+                        if _x in ("-preset", "-tune", "-rc", "-cq", "-b:v"):
+                            skip_next = True
+                            continue
+                        if _x == "h264_nvenc":
+                            size_cmd.append("libx264")
+                            if backend == "hw":
+                                size_cmd += ["-crf", "51"]  # simulated nvenc cap: SSIM ~0.68
+                            continue
+                        size_cmd.append(_x)
+                    p = _sp.run(size_cmd, capture_output=True, text=True)
+                    assert p.returncode == 0, p.stderr[-300:]
+                    return 0, ""
+                ap.run_encode_with_progress = _fake_sev
+                with _umock.patch.object(ap, "commit",
+                                         side_effect=lambda ctx, item, base, src, target, tmp,
+                                         backup, times, side, side_done:
+                                         dict(base, status="done", warnings=base.get("warnings", []))):
+                    _srec = ap.run_item(_svctx, _svitem, dict(_svbase), _svsrc,
+                                        _svitem["target"], _svtmp, None)
+                check(_srec.get("status") == "done" and _svcalls == ["hw", "cpu"],
+                      "#531 severe HW quality retries on CPU (done, mock calls %s): %s" % (_svcalls, _srec))
+                _sfb = [w for w in _srec.get("warnings", []) if str(w).startswith("hwaccel_fallback: nvenc")]
+                check(any("severe quality floor" in w and "SEVERE" in w and "retried on CPU" in w
+                          for w in _sfb),
+                      "#531 severe HW quality journals a fallback naming nvenc + SEVERE: %s"
+                      % (_srec.get("warnings"),))
+                check(_srec.get("encoder") == "libx264" and _srec.get("hwaccel") == "off"
+                      and _srec.get("verdicts", {}).get("quality") == "ok",
+                      "#531 CPU retry records libx264/off and the CPU quality verdict: %s/%s %s"
+                      % (_srec.get("encoder"), _srec.get("hwaccel"), _srec.get("verdicts")))
+            finally:
+                ap.run_encode_with_progress = _saved_runenc
+                shutil.rmtree(_svdir, ignore_errors=True)
         finally:
             ap.run_encode_with_progress = _saved_runenc
             shutil.rmtree(_e2dir, ignore_errors=True)
@@ -5337,6 +5423,130 @@ def storage_move_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def convert_535_tests():
+    """CONVERT-HEADER-VERSION (#535): ffmpeg writes MP4 header version 1 once a duration
+    reaches INT32_MAX ticks in that header's timescale, so a source with the SAME dates
+    and durations can carry version 0 and the converted MP4 version 1. The version byte is
+    container structure (32/64-bit times), not user metadata; every date/duration tag is
+    still compared and must match.
+
+    Fail-before on the old allowlist: meta_parity rejects the version tags and the real
+    synthetic conversion below is rejected by apply with `tag changed: ...HeaderVersion`.
+    """
+    import fnmatch
+    import apply as ap
+    import parity as par
+
+    # ---------- pure: version 0->1 on movie/video/sound headers passes; dates still must match
+    allow = par.load_allowlist()
+    for key in ("QuickTime:MovieHeaderVersion", "Track_vide_0:TrackHeaderVersion",
+                "Track_soun_0:TrackHeaderVersion", "Track_vide_0:MediaHeaderVersion",
+                "Track_soun_0:MediaHeaderVersion"):
+        check(any(fnmatch.fnmatchcase(key, r[0]) for r in allow),
+              "#535 allowlist covers %s" % key)
+    src_meta = {
+        "QuickTime:MovieHeaderVersion": 0,
+        "QuickTime:CreateDate": "2001:02:03 04:05:06",
+        "QuickTime:ModifyDate": "2001:02:03 04:05:06",
+        "QuickTime:Duration": 2160000.0,
+        "Track1:HandlerType": "vide",
+        "Track1:TrackHeaderVersion": 0,
+        "Track1:MediaHeaderVersion": 0,
+        "Track1:TrackCreateDate": "2001:02:03 04:05:06",
+        "Track1:TrackModifyDate": "2001:02:03 04:05:06",
+        "Track1:MediaCreateDate": "2001:02:03 04:05:06",
+        "Track1:TrackDuration": 2160000.0,
+        "Track2:HandlerType": "soun",
+        "Track2:TrackHeaderVersion": 0,
+        "Track2:MediaHeaderVersion": 0,
+        "Track2:TrackCreateDate": "2001:02:03 04:05:06",
+        "Track2:TrackModifyDate": "2001:02:03 04:05:06",
+        "Track2:MediaCreateDate": "2001:02:03 04:05:06",
+        "Track2:TrackDuration": 2160000.0,
+    }
+    out_meta = dict(src_meta, **{
+        "QuickTime:MovieHeaderVersion": 1,
+        "Track1:TrackHeaderVersion": 1, "Track1:MediaHeaderVersion": 1,
+        "Track2:TrackHeaderVersion": 1, "Track2:MediaHeaderVersion": 1})
+    f, _ = par.meta_parity(src_meta, out_meta, {})
+    check(f == [], "#535 MP4 header version 0->1 on movie/video/sound tracks is container structure: %s" % f)
+    for key, val in (("QuickTime:CreateDate", "2002:01:01 00:00:00"),
+                     ("Track1:TrackCreateDate", "2002:01:01 00:00:00"),
+                     ("Track1:TrackModifyDate", "2002:01:01 00:00:00")):
+        bad = dict(out_meta, **{key: val})
+        f, _ = par.meta_parity(src_meta, bad, {})
+        check(any(key.split(":", 1)[1] in x for x in f),
+              "#535 a real date change (%s) is still rejected: %s" % (key, f))
+
+    # ---------- end-to-end: synthetic 25-day file (track/movie timescale 600) is converted
+    # Source: 30 normal 30 fps frames then 26 frames one day apart -> duration 25 days; at
+    # timescale 600 the source duration is 1.296e9 ticks (< INT32_MAX -> version 0). The
+    # converted MP4 uses the muxer's default movie timescale 1000 -> 2.16e9 ticks -> version 1.
+    # The build_cmd hook pins the output VIDEO track timescale to the source's 600 so only
+    # the movie/track header version changes (the muxer would otherwise bump it to 19200);
+    # dates and durations stay equal.
+    tmp = tempfile.mkdtemp(prefix="mconv-535-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        os.makedirs(lib)
+        src = os.path.join(lib, "long.mp4")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc=size=160x120:rate=30:duration=1.9",
+                 "-vf", "select='lt(n,56)',settb=1/600,setpts='if(lt(N,30),N*20,600+(N-30)*86400*600)'",
+                 "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "ultrafast", "-bf", "0",
+                 "-pix_fmt", "yuv420p", "-tag:v", "avc3", "-video_track_timescale", "600",
+                 "-movie_timescale", "600", "-metadata", "creation_time=2001-02-03T04:05:06Z", src])
+        old(src)
+        before = exif(src)
+        check(before.get("QuickTime:MovieHeaderVersion") == 0
+              and before.get("Track1:TrackHeaderVersion") == 0
+              and before.get("QuickTime:CreateDate") == "2001:02:03 04:05:06",
+              "#535 setup: source MP4 is header version 0 with its date: %s"
+              % {k: v for k, v in before.items() if "Version" in k or "Date" in k})
+        pd = os.path.join(tmp, "plan")
+        plan = scan([lib], pd)
+        it = plan["items"][0]
+        check(it["class"] == "remux" and it["rule"] == "M1",
+              "#535 setup: synthetic long file plans M1 remux: %s/%s" % (it["class"], it["rule"]))
+
+        def _keep_track_timescale(cmd):
+            i = cmd.index("-movflags")
+            return cmd[:i] + ["-video_track_timescale", "600"] + cmd[i:]
+
+        saved_hook = ap.HOOKS.get("build_cmd")
+        ap.HOOKS["build_cmd"] = _keep_track_timescale
+        try:
+            rc = ap.main([pd, "--apply"])
+        finally:
+            ap.HOOKS["build_cmd"] = saved_hook
+        recs = [x for x in journal(pd) if x.get("op") == "convert" and x.get("status") == "done"]
+        check(rc == 0 and len(recs) == 1,
+              "#535 synthetic MP4 with header version 0->1 is converted: rc=%s journal=%s"
+              % (rc, [(x.get("status"), x.get("failures")) for x in journal(pd)]))
+        after = exif(src)
+        check(after.get("QuickTime:MovieHeaderVersion") == 1
+              and after.get("Track1:TrackHeaderVersion") == 1,
+              "#535 converted output header version is 1 (movie+tracks): %s"
+              % {k: v for k, v in after.items() if "Version" in k})
+        check(after.get("QuickTime:CreateDate") == before.get("QuickTime:CreateDate")
+              and after.get("QuickTime:ModifyDate") == before.get("QuickTime:ModifyDate")
+              and after.get("Track1:TrackCreateDate") == before.get("Track1:TrackCreateDate")
+              and after.get("Track1:TrackModifyDate") == before.get("Track1:TrackModifyDate"),
+              "#535 converted output keeps every date equal to the source: %s vs %s"
+              % ({k: v for k, v in before.items() if "Date" in k},
+                 {k: v for k, v in after.items() if "Date" in k}))
+        for k in ("QuickTime:Duration", "Track1:TrackDuration", "Track1:MediaDuration"):
+            try:
+                delta = abs(float(after.get(k)) - float(before.get(k)))
+            except (TypeError, ValueError):
+                delta = 1e9
+            check(delta <= 0.001,
+                  "#535 converted output keeps duration %s equal to the source (%s -> %s)"
+                  % (k, before.get(k), after.get(k)))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+
 def abbrev_287_tests():
     # #287: an abbreviated flag exits 2, never expands to the real flag
     # (argparse allow_abbrev=False). Parsing fails before any file is
@@ -5381,6 +5591,7 @@ if __name__ == "__main__":
         cwal_tests()
         convert_467_470_tests()
         storage_move_tests()
+        convert_535_tests()
         n4b_tests()
         x03_tests()
         rollback_guard_tests()

@@ -7,7 +7,8 @@ different flag when the user wants something else.
   never deleted. Only the user empties the backup folder.
 - **D2 audio**: AC-3/E-AC-3 become AAC (`copy` keeps them and stays compliant).
 - **D3 interlaced**: kept interlaced; `bwdif` is opt-in (frame count x2).
-- **D4 quality**: metrics below threshold apply and warn, including severe floors;
+- **D4 quality**: metrics below threshold apply and warn, including severe floors
+  (a hardware encode below the severe floor is retried on the CPU instead, #531);
   structural and metadata-parity failures still block (`quality_warning_policy`).
 - **Never touch**: Live motion parts (rule N4) and probable Live motion without
   ContentIdentifier (rule N4b: short video + same-stem still or motion-photo marker),

@@ -36,7 +36,8 @@ Linux serial children get PR_SET_PDEATHSIG), so a killed apply.py/worker does
 not leave ffmpeg behind (#450). Covered intentions are compacted away, so
 complete journals hold exactly the terminal records and are identical for any N.
 Quality (C04, quality.py): full-length SSIM/PSNR (+VMAF with libvmaf) for re-encodes, decoded stream hashes for
-remuxes; below threshold = applied with a WARN (D4), never silent. --quality-sample N limits it to N 10 s segments.
+remuxes; below threshold = applied with a WARN (D4), never silent, except that a hardware encode below the severe
+quality floor is discarded and retried on the CPU (#531). --quality-sample N limits it to N 10 s segments.
 Results: journal `metrics`, PLAN_DIR/quality.csv, PLAN_DIR/metrics/<id>.frames.csv.gz, the refreshed
 per-item quality column in PLAN_DIR/report.html, and the end-of-run summary.
 """
@@ -1344,9 +1345,17 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
             failures.append("quality: " + "; ".join(q.get("messages", [])))
         elif q["status"] == "warn":
             w.append("quality warning: " + "; ".join(q.get("messages", [])))
+        severe = q["status"] != "not_run" and qual.is_severe(q)
         if failures and backend is not None:
             warnings.append("hwaccel_fallback: %s output failed (%s); retried on CPU" %
                             (backend, failures[0][:200]))
+            continue
+        if backend is not None and severe:
+            # #531: NVENC's VBR mode applies a default bitrate ceiling, so noisy video can land
+            # below the severe quality floor with any -cq; a hardware encode is never shipped with
+            # a SEVERE verdict under the warn policy - retry the item explicitly on the CPU.
+            warnings.append("hwaccel_fallback: %s output is below the severe quality floor (%s); retried on CPU" %
+                            (backend, "; ".join(q.get("messages", []))[:200]))
             continue
         warnings.extend(w)
         qm = q.get("metrics")

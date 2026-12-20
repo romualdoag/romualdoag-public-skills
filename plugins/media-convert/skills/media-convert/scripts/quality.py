@@ -123,6 +123,15 @@ def evaluate(metrics, thresholds, hdr, policy):
     return ("fail" if floor and policy != "warn" else "warn"), msgs
 
 
+def is_severe(result):
+    """True when a quality result has a metric below its FAIL floor (the SEVERE marker).
+
+    Under the default `warn` policy evaluate() still returns status 'warn'; apply.py uses this
+    predicate to discard a hardware encode below the severe floor and retry it on the CPU (#531).
+    """
+    return any(str(m).startswith("SEVERE:") for m in (result.get("messages") or []))
+
+
 # --------------------------------------------------------------------------- the metric run
 def _segments(duration, n):
     """n segment start offsets (seconds) spread over the file; None = whole file."""
