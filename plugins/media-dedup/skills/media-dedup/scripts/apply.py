@@ -29,7 +29,6 @@ Journal: journal.jsonl + mapping.csv next to the plan (or --journal).
 Exit codes: 0 ok, 1 refused (bad plan / forbidden path), 2 usage, 3 some groups refused.
 """
 import argparse
-import ctypes
 import csv
 import datetime as dt
 import errno
@@ -484,66 +483,12 @@ def _link_noclobber(src, dst):
 def _rename_noclobber(src, dst):
     """Rename src to dst without ever replacing an existing dst (no extra bytes).
 
-    Windows os.rename refuses an existing target. Linux renameat2(RENAME_NOREPLACE)
-    and macOS renamex_np(RENAME_EXCL) are atomic; the fallback creates an exclusive
-    placeholder at dst and renames over our own placeholder. FileExistsError when
-    dst already exists.
+    Delegates to the shared ``medialib.no_replace_rename`` (Linux
+    renameat2(RENAME_NOREPLACE), macOS renamex_np(RENAME_EXCL = 0x4), Windows
+    os.rename, atomic hard-link fallback when the filesystem rejects the flag).
+    Raises FileExistsError when dst already exists.
     """
-    if os.path.lexists(dst):
-        raise FileExistsError("target exists: %s" % dst)
-    if os.name == "nt":
-        os.rename(src, dst)  # refuses an existing target on Windows
-        return
-    libc = None
-    try:
-        libc = ctypes.CDLL(None, use_errno=True)
-    except OSError:
-        libc = None
-    if libc is not None:
-        try:
-            if sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
-                AT_FDCWD, RENAME_NOREPLACE = -100, 1
-                ctypes.set_errno(0)
-                res = libc.renameat2(AT_FDCWD, os.fsencode(src), AT_FDCWD,
-                                     os.fsencode(dst), RENAME_NOREPLACE)
-                if res == 0:
-                    return
-                err = ctypes.get_errno()
-                if err == errno.EEXIST:
-                    raise FileExistsError("target exists: %s" % dst)
-                if err not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
-                    raise OSError(err, os.strerror(err), dst)
-            elif sys.platform == "darwin" and hasattr(libc, "renamex_np"):
-                RENAME_EXCL = 0x00000002
-                ctypes.set_errno(0)
-                res = libc.renamex_np(os.fsencode(src), os.fsencode(dst), RENAME_EXCL)
-                if res == 0:
-                    return
-                err = ctypes.get_errno()
-                if err == errno.EEXIST:
-                    raise FileExistsError("target exists: %s" % dst)
-                if err not in (errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, errno.ENOTSUP):
-                    raise OSError(err, os.strerror(err), dst)
-        except (AttributeError, TypeError):
-            pass
-    # Fallback: reserve dst exclusively (never overwrites a foreign file), then
-    # rename over our own placeholder atomically.
-    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
-    if hasattr(os, "O_NOFOLLOW"):
-        flags |= os.O_NOFOLLOW
-    try:
-        fd = os.open(dst, flags, 0o600)
-    except FileExistsError:
-        raise FileExistsError("target exists: %s" % dst)
-    os.close(fd)
-    try:
-        os.rename(src, dst)
-    except OSError:
-        try:
-            os.unlink(dst)
-        except OSError:
-            pass
-        raise
+    ml.no_replace_rename(src, dst)
 
 
 def _copy_excl(src, dst):

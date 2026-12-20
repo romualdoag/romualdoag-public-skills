@@ -4,6 +4,7 @@
 Synthetic files only. Run: python3 -I plugins/media-dedup/tests/test_storage_move.py
 """
 import contextlib
+import errno
 import hashlib
 import io
 import json
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -127,6 +129,88 @@ class MoveFileTests(unittest.TestCase):
         with open(dst, "rb") as fh:
             self.assertEqual(fh.read(), b"occupied")
         self.assertTrue(os.path.isfile(src))
+
+
+class NoReplaceRenameTests(unittest.TestCase):
+    """DEDUP-MAC-RENAME-SWAP (#543): macOS uses RENAME_EXCL = 0x4, never RENAME_SWAP = 0x2."""
+
+    def setUp(self):
+        self.tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_rn_"))
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_race_target_created_after_lexists_check_is_refused_without_swap(self):
+        """Target created after the pre-check: must refuse, both files intact."""
+        src = os.path.join(self.tmp, "src.bin")
+        dst = os.path.join(self.tmp, "dst.bin")
+        with open(src, "wb") as fh:
+            fh.write(b"source")
+        with open(dst, "wb") as fh:
+            fh.write(b"occupied")
+        with mock.patch.object(ap.os.path, "lexists", return_value=False):
+            with self.assertRaises(FileExistsError):
+                ap._rename_noclobber(src, dst)
+        with open(src, "rb") as fh:
+            self.assertEqual(fh.read(), b"source")
+        with open(dst, "rb") as fh:
+            self.assertEqual(fh.read(), b"occupied")
+
+    @unittest.skipIf(os.name == "nt", "POSIX renamex_np path")
+    def test_race_fake_darwin_swap_semantics_is_refused(self):
+        """Simulate macOS renamex_np: 0x2 swaps, 0x4 refuses an existing target."""
+        src = os.path.join(self.tmp, "src.bin")
+        dst = os.path.join(self.tmp, "dst.bin")
+        with open(src, "wb") as fh:
+            fh.write(b"source")
+        with open(dst, "wb") as fh:
+            fh.write(b"occupied")
+        state = {"errno": 0}
+
+        def fake_renamex_np(src_b, dst_b, flags):
+            s, d = os.fsdecode(src_b), os.fsdecode(dst_b)
+            if flags == 0x00000002:  # RENAME_SWAP on macOS
+                with open(s, "rb") as fh:
+                    s_bytes = fh.read()
+                with open(d, "rb") as fh:
+                    d_bytes = fh.read()
+                with open(s, "wb") as fh:
+                    fh.write(d_bytes)
+                with open(d, "wb") as fh:
+                    fh.write(s_bytes)
+                return 0
+            if os.path.exists(d):
+                state["errno"] = errno.EEXIST
+                return -1
+            os.rename(s, d)
+            return 0
+
+        fake_libc = types.SimpleNamespace(renamex_np=fake_renamex_np)
+        with mock.patch.object(ap.os.path, "lexists", return_value=False), \
+                mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch("ctypes.CDLL", return_value=fake_libc), \
+                mock.patch("ctypes.get_errno", side_effect=lambda: state["errno"]), \
+                mock.patch("ctypes.set_errno", side_effect=lambda _v: None):
+            with self.assertRaises(FileExistsError):
+                ap._rename_noclobber(src, dst)
+        with open(src, "rb") as fh:
+            self.assertEqual(fh.read(), b"source")
+        with open(dst, "rb") as fh:
+            self.assertEqual(fh.read(), b"occupied")
+
+    @unittest.skipIf(os.name == "nt", "POSIX renamex_np path")
+    def test_darwin_rename_uses_rename_excl_not_rename_swap(self):
+        src = os.path.join(self.tmp, "src.bin")
+        dst = os.path.join(self.tmp, "dst.bin")
+        calls = []
+
+        def fake_renamex_np(src_b, dst_b, flags):
+            calls.append(flags)
+            return 0
+
+        fake_libc = types.SimpleNamespace(renamex_np=fake_renamex_np)
+        with mock.patch.object(sys, "platform", "darwin"), \
+                mock.patch("ctypes.CDLL", return_value=fake_libc):
+            ap._rename_noclobber(src, dst)
+        self.assertEqual(calls, [0x00000004])
 
 
 class SpaceCheckTests(unittest.TestCase):
