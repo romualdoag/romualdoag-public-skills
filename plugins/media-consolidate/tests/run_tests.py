@@ -2372,7 +2372,9 @@ def test_sec_r02_08_intake_temp(base):
         check(fh.read() == b"IMPORTANT-USER-DATA",
               "sec492 copy_verified never wrote through the planted symlink")
     if linked:
-        check(os.path.islink(planted) and os.readlink(planted) == victim,
+        # Windows readlink may return the extended \\?\ prefix; compare the
+        # resolved target instead of the raw link text.
+        check(os.path.islink(planted) and os.path.samefile(planted, victim),
               "sec492 copy_verified preserved the unrelated planted symlink")
 
     # (2) explicit planned temp path that exists (symlink or file) is refused
@@ -2626,7 +2628,11 @@ def test_sec_r02_09_doctor_failclosed(base):
           any(s.get("skill") == "media-repair" for s in doc.get("stages_skipped", [])),
           "sec495 doctor without bash names the skipped stage")
     notes = doc.get("by_skill", {}).get("media-repair", {}).get("notes", [])
-    check(any("doctor could not run" in n for n in notes),
+    # Windows resolves `bash` to the WSL stub in System32 even with an empty
+    # PATH: that path lands in the "no valid tool report" branch instead of
+    # the OSError "could not run" one. Both keep a failure reason in notes.
+    check(any(("doctor could not run" in n) or
+              ("doctor returned no valid tool report" in n) for n in notes),
           "sec495 by_skill keeps the failure reason")
     p = run([sys.executable, "-I", CON, "doctor", "--state", state, "--install",
              "--yes", "--json"], env=e)
