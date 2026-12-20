@@ -103,6 +103,11 @@ Checks:
      sensitive/consolidate parsers accept `--tz -03:00` on Python 3.9-3.13,
      reject invalid offsets and never swallow a following option; consolidate
      emits `--tz=VALUE` to the argparse sibling scan
+  26. media-sensitive tie-break docs (#466): SKILL.md and references/tie-break.md
+     match the code - no "empty by construction"/"no review frame can disagree"
+     claim (a lone high second opinion is `review` and disagrees, so the queue
+     can have items) and no "deletes before recording" (suggestions are
+     recorded first, then the export is deleted)
   Python 3.9+ standard library only.
 """
 import ast
@@ -1160,6 +1165,46 @@ def check_win_setup_integrity():
         fail(msg)
 
 
+def check_sensitive_tiebreak_docs():
+    """SENS-TIEBREAK-DOCS-DRIFT (#466): tie-break docs match scan.py/merge_tie_break.py.
+
+    The review queue is not empty by construction: since the lone-second rule
+    a frame whose second opinion is >= 0.30 with a silent detector is `review`
+    and disagrees, so `--export-review` can queue it. `--delete-export` records
+    `tie_break_suggestions.json` first (atomic tmp + replace) and only then
+    deletes the export. Fails on the old drift claims "empty by construction",
+    "no `review` frame can disagree" and "deletes before recording".
+    """
+    skill = os.path.join(PLUGINS, "media-sensitive", "skills", "media-sensitive")
+    docs = [os.path.join(skill, "SKILL.md"),
+            os.path.join(skill, "references", "tie-break.md")]
+    forbidden = (
+        ("empty by construction", "claims the tie-break queue is empty by construction"),
+        ("no `review` frame can disagree", "claims no review frame can disagree"),
+        ("deletes before recording", "claims --delete-export deletes before recording"),
+    )
+    for path in docs:
+        try:
+            with open(path, encoding="utf-8") as fh:
+                flat = " ".join(fh.read().lower().split())
+        except OSError:
+            fail("tie-break docs: missing %s" % rel(path))
+            continue
+        for needle, why in forbidden:
+            if needle in flat:
+                fail("%s: %s (contradicts scan.frame_disagree / merge_tie_break.py)"
+                     % (rel(path), why))
+    tb = os.path.join(skill, "references", "tie-break.md")
+    try:
+        with open(tb, encoding="utf-8") as fh:
+            flat_tb = " ".join(fh.read().lower().split())
+    except OSError:
+        return
+    if "then deletes" not in flat_tb and "then delete" not in flat_tb:
+        fail("%s: does not state that the suggestions are recorded before the export is deleted"
+             % rel(tb))
+
+
 def check_skill_contract():
     """Synthetic fixtures for the skill contract gates (#330)."""
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -1900,6 +1945,7 @@ def main():
     check_skill_budgets()
     check_skill_commands()
     check_skill_context()
+    check_sensitive_tiebreak_docs()
     check_exit_codes()
     check_catalogs()
     check_skill_selfcontained()

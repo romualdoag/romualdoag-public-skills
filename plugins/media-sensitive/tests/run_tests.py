@@ -2152,6 +2152,219 @@ def wal_tests(work):
         shutil.rmtree(_base, ignore_errors=True)
 
 
+def sensitive_463_tests(work):
+    """SENS-APPLY-ONLY-DECISION (#463): --only finds the `decision` column by
+    name in any position (never falls back to every row when a decision column
+    exists), keeps labels.csv working and the documented no-decision contract."""
+    w = os.path.join(work, "s463")
+    lib = os.path.join(w, "lib")
+    put(lib, "a.jpg", b"s463-a")
+    put(lib, "b.jpg", b"s463-b")
+    plan_path = os.path.join(w, "plan.json")
+    plan = mkplan(plan_path, lib, [("review", [("a.jpg", "image")], [], {}),
+                                   ("review", [("b.jpg", "image")], [], {})])
+    pa, pb = os.path.join(lib, "a.jpg"), os.path.join(lib, "b.jpg")
+
+    def sel(name, header, rows):
+        p = os.path.join(w, name)
+        with open(p, "w", newline="", encoding="utf-8") as fh:
+            wr = csv.writer(fh)
+            wr.writerow(header)
+            for r in rows:
+                wr.writerow(r)
+        return sorted(u["files"][0]["path"] for u in ap.select_units(plan, ["review"], p))
+
+    check("s463: decision in the last column keeps the old behaviour",
+          sel("dlast.csv", ["tier", "path", "decision (keep / sensitive)"],
+              [["review", pa, "sensitive"], ["review", pb, "keep"]]) == [pa])
+    check("s463: decision followed by an extra column selects only sensitive (no fail-open)",
+          sel("dextra.csv", ["tier", "path", "decision (keep / sensitive)", "notes"],
+              [["review", pa, "sensitive", "checked by hand"],
+               ["review", pb, "keep", "not this one"]]) == [pa])
+    check("s463: decision column before path/notes is still found by name",
+          sel("dmiddle.csv", ["Decision", "notes", "path"],
+              [["sensitive", "x", pa], ["keep", "y", pb]]) == [pa])
+    check("s463: labels.csv label column keeps selecting only label==sensitive",
+          sel("labels.csv", ["path", "label", "tier"],
+              [[pa, "sensitive", "review"], [pb, "not_sensitive", "review"]]) == [pa])
+    check("s463: CSV with neither decision nor label keeps the documented all-rows contract",
+          sel("plain.csv", ["tier", "path"], [["review", pa], ["review", pb]]) == sorted([pa, pb]))
+
+    csvp = os.path.join(w, "cli_extra.csv")
+    with open(csvp, "w", newline="", encoding="utf-8") as fh:
+        wr = csv.writer(fh)
+        wr.writerow(["tier", "path", "decision (keep / sensitive)", "notes"])
+        wr.writerow(["review", pa, "sensitive", "yes"])
+        wr.writerow(["review", pb, "keep", "no"])
+    r = run_apply([plan_path, "--disposition", "rename", "--only", csvp, "--dry-run"])
+    check("s463: --only dry-run skips the keep row even with a trailing column",
+          r.returncode == 0 and os.path.basename(pa) in r.stdout
+          and os.path.basename(pb) not in r.stdout, (r.stdout + r.stderr)[-400:])
+
+
+def sensitive_464_tests(work):
+    """SENS-JOURNAL-TORN-LINE (#464): a truncated last journal line (kill
+    mid-append) is skipped with a count-only warning; undo/apply/purge/mapping
+    keep processing the complete records and compaction rewrites a clean journal."""
+    def world(name):
+        w = os.path.join(work, name)
+        lib, out = os.path.join(w, "lib"), os.path.join(w, "out")
+        os.makedirs(out)
+        put(lib, "a.jpg", b"torn-a")
+        put(lib, "b.jpg", b"torn-b")
+        plan = os.path.join(out, "plan.json")
+        mkplan(plan, lib, [("sensitive", [("a.jpg", "image")], [], {}),
+                           ("sensitive", [("b.jpg", "image")], [], {})])
+        return lib, out, plan, os.path.join(w, "dest")
+
+    lib, out, plan, dest = world("s464_apply")
+    before = snap(lib)
+    jr = os.path.join(out, "journal.jsonl")
+    r = run_apply([plan, "--disposition", "rename", "--apply", "--jobs", "1", "--progress", "off"])
+    check("s464: setup applied the two files", r.returncode == 0 and snap(lib) != before,
+          (r.stdout + r.stderr)[-300:])
+    clean = open(jr, "rb").read()
+    with open(jr, "ab") as fh:
+        fh.write(b'{"action": "undo", "dst": "C:\\\\half')
+    ru = run_undo([jr, "--dry-run"])
+    check("s464: undo --dry-run skips the torn line and lists the complete records",
+          ru.returncode == 0 and "Traceback" not in ru.stderr
+          and "torn" in ru.stderr.lower() and "restore" in ru.stdout
+          and "a.nsfw.jpg" in ru.stdout and "b.nsfw.jpg" in ru.stdout,
+          (ru.stdout + ru.stderr)[-500:])
+    ra = run_apply([plan, "--disposition", "rename", "--dry-run"])
+    check("s464: apply --dry-run reads a journal with a torn line (no traceback)",
+          ra.returncode == 0 and "Traceback" not in ra.stderr,
+          (ra.stdout + ra.stderr)[-500:])
+    try:
+        ap.write_mapping(jr)
+        map_ok = True
+        with open(os.path.join(out, "mapping.csv"), encoding="utf-8") as fh:
+            map_rows = fh.read().splitlines()
+    except Exception as exc:  # noqa: BLE001
+        map_ok, map_rows = False, [repr(exc)]
+    check("s464: write_mapping generates mapping.csv despite the torn line",
+          map_ok and len(map_rows) == 3 and map_rows[0].startswith("original_path"),
+          str(map_rows[:2]))
+    jclean = os.path.join(out, "clean.jsonl")
+    with open(jclean, "wb") as fh:
+        fh.write(clean)
+    dropped = ap.compact_covered_pendings(jr)
+    raw = open(jr, "rb").read()
+    lines_ok = True
+    try:
+        for ln in raw.splitlines():
+            if ln.strip():
+                json.loads(ln.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        lines_ok = False
+    check("s464: compaction drops the torn line and leaves a valid journal",
+          lines_ok and dropped >= 1, "dropped=%r raw=%r" % (dropped, raw[-80:]))
+    check("s464: recovery compaction equals the clean twin; clean compaction is byte-identical",
+          raw == clean and ap.compact_covered_pendings(jclean) == 0
+          and open(jclean, "rb").read() == clean,
+          "raw=%r clean=%r" % (raw[-80:], clean[-80:]))
+
+    lib, out, plan, dest = world("s464_purge")
+    jr = os.path.join(out, "journal.jsonl")
+    r = run_apply([plan, "--disposition", "quarantine", "--dest", dest, "--apply", "--progress", "off"])
+    with open(jr, "ab") as fh:
+        fh.write(b'{"action": "purge", "dst": "')
+    rp = run_apply(["--purge-quarantine", "--journal", jr])
+    check("s464: --purge-quarantine lists candidates from a journal with a torn line",
+          r.returncode == 0 and rp.returncode == 2 and "Traceback" not in rp.stderr
+          and "quarantined files" in rp.stdout and token_of(rp),
+          (rp.stdout + rp.stderr)[-400:])
+
+    lib, out, plan, dest = world("s464_pending")
+    before = snap(lib)
+    jr = os.path.join(out, "journal.jsonl")
+    env = dict(os.environ, MEDIA_SENSITIVE_APPLY_KILL_AFTER="1")
+    rk = sh([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"), plan,
+             "--disposition", "rename", "--apply", "--jobs", "1", "--progress", "off"], env=env)
+    with open(jr, "ab") as fh:
+        fh.write(b'{"action": "undo", "dst": "/tmp/truncated')
+    ru = run_undo([jr, "--jobs", "1", "--progress", "off"])
+    check("s464: a complete pending before the torn line is still restored by undo",
+          rk.returncode == 1 and ru.returncode == 0 and "Traceback" not in ru.stderr
+          and snap(lib) == before,
+          "rk=%s ru=%s out=%s lib=%s" % (rk.returncode, ru.returncode,
+                                         (ru.stdout + ru.stderr)[-300:], sorted(snap(lib))))
+
+
+def sensitive_465_tests(work):
+    """SENS-SCAN-OVERLAP-ROOTS (#465): overlapping, repeated and aliased roots
+    yield one capture unit per physical file, one uid, no temp/thumb race and
+    no false apply target collision."""
+    w = os.path.join(work, "s465")
+    lib = os.path.join(w, "lib")
+    img(os.path.join(lib, "pic.jpg"))
+    img(os.path.join(lib, "sub", "other.jpg"))
+    mock = write_json(os.path.join(w, "mock.json"), {"files": {
+        "pic.jpg": {"det_core": 0.02, "second": 0.05},
+        "other.jpg": {"det_core": 0.9, "second": 0.85},
+    }})
+    sub = os.path.join(lib, "sub")
+
+    def run_case(name, roots, jobs="1"):
+        out = os.path.join(w, name)
+        r = scan(roots, out, mock, ["--min-age", "0", "--jobs", str(jobs), "--progress", "off"])
+        return r, out
+
+    r, out = run_case("overlap", [lib, sub])
+    plan = plan_of(out) if r.returncode == 0 else {"units": [], "summary": {}}
+    ufiles = sorted(os.path.relpath(f["path"], os.path.realpath(lib))
+                    for u in plan["units"] for f in u["files"])
+    uids = [u["id"] for u in plan["units"]]
+    ulines = open(os.path.join(out, "units.jsonl"), encoding="utf-8").read().splitlines() \
+        if r.returncode == 0 else []
+    check("s465: overlapping roots scan 2 files as 2 units (not 3)",
+          r.returncode == 0 and len(plan["units"]) == 2 and plan["summary"].get("units") == 2
+          and ufiles == ["pic.jpg", os.path.join("sub", "other.jpg")],
+          "rc=%s err=%s units=%r" % (r.returncode, r.stderr[-300:], ufiles))
+    check("s465: units.jsonl has no duplicate unit for the overlapping file",
+          len(ulines) == 3 and len(set(uids)) == 2, str(ulines[-2:]))
+
+    rp = run_apply([os.path.join(out, "plan.json"), "--disposition", "rename",
+                    "--tiers", "sensitive", "--dry-run"])
+    check("s465: apply dry-run on the deduplicated plan does not refuse a false collision",
+          rp.returncode == 0 and "also wanted by another unit" not in rp.stdout,
+          (rp.stdout + rp.stderr)[-400:])
+
+    r2, out2 = run_case("dup", [lib, lib])
+    p2 = plan_of(out2) if r2.returncode == 0 else {"units": []}
+    check("s465: repeated root ROOT ROOT still yields one unit per file",
+          r2.returncode == 0 and len(p2["units"]) == 2,
+          "rc=%s units=%d" % (r2.returncode, len(p2["units"])))
+
+    link = os.path.join(w, "alias")
+    try:
+        os.symlink(lib, link, target_is_directory=True)
+    except (OSError, NotImplementedError) as exc:
+        print("skip s465 symlink alias (%r)" % (exc,))
+    else:
+        r3, out3 = run_case("alias_out", [lib, link])
+        p3 = plan_of(out3) if r3.returncode == 0 else {"units": []}
+        check("s465: symlinked root alias yields one unit per file",
+              r3.returncode == 0 and len(p3["units"]) == 2,
+              "rc=%s units=%d" % (r3.returncode, len(p3["units"])))
+
+    views = {}
+    ok_jobs = True
+    for jobs in ("1", "2", "4"):
+        rj, outj = run_case("jobs" + jobs, [lib, sub], jobs=jobs)
+        if rj.returncode != 0:
+            ok_jobs = False
+            views[jobs] = "rc=%s %s" % (rj.returncode, rj.stderr[-200:])
+            continue
+        pj = plan_of(outj)
+        views[jobs] = sorted((os.path.basename(u["files"][0]["path"]), u["tier"], u["id"])
+                             for u in pj["units"])
+    check("s465: --jobs 1/2/4 give the same 2 deduplicated verdicts (no temp/thumb race)",
+          ok_jobs and views["1"] == views["2"] == views["4"] and len(views["1"]) == 2
+          and len({v[2] for v in views["1"]}) == 2, str(views))
+
+
 def main():
     work = tempfile.mkdtemp(prefix="ms-tests-")
     os.environ["XDG_CACHE_HOME"] = os.path.join(work, "xdg")  # P7: never the real user cache
@@ -2594,6 +2807,9 @@ def run(work):
     resume_exif_cache_tests(work)
     par2_tests(work)
     wal_tests(work)
+    sensitive_463_tests(work)
+    sensitive_464_tests(work)
+    sensitive_465_tests(work)
 
     # ---- fetch_models ------------------------------------------------------------------
     blob = os.path.join(work, "fake.onnx")

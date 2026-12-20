@@ -1338,12 +1338,19 @@ def main(argv=None):
             return rc
     prog = _Progress(a.progress == "on")
 
-    roots = [os.path.realpath(r) for r in a.roots]
-    for r in roots:
+    roots = []
+    for raw in a.roots:
+        r = os.path.realpath(raw)
         if not os.path.isdir(r):
-            sys.exit("not a folder: %s" % r)
+            sys.exit("not a folder: %s" % raw)
         if in_photoslibrary(r):
             sys.exit("refusing to scan inside a Photos library: %s (export the originals first)" % r)
+        # SENS-SCAN-OVERLAP-ROOTS (#465): a repeated, nested or symlink-aliased
+        # root is already covered by an earlier/outer root; never walk it twice.
+        if any(ml.path_inside(r, kept) for kept in roots):
+            continue
+        roots = [kept for kept in roots if not ml.path_inside(kept, r)]
+        roots.append(r)
     out = os.path.realpath(a.out)
     # Golden rule: refuse *.photoslibrary before any read/write (SEC-R02-02).
     ml.refuse_if_photos_library(a.out, out, what="--out")
@@ -1436,7 +1443,15 @@ def main(argv=None):
     now = time.time()
     cache = ml.SharedCache(a.cache) if a.cache else None
     files, placeholders, fresh = [], set(), set()
+    seen_files = set()
     for root, p in walk(roots, skipped):
+        # #465: one physical file belongs to exactly one capture unit even when
+        # overlapping/aliased roots reach it; the canonical key (realpath + NFC
+        # + casefold) also keeps uid/temp PNG/thumb names unique per unit.
+        key = ml.norm_path_key(p)
+        if key in seen_files:
+            continue
+        seen_files.add(key)
         files.append((root, p))
     prog.walk(len(files))
     # G5: files the user listed (e.g. repair-first from media-repair). Loaded
