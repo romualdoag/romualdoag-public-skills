@@ -496,11 +496,23 @@ def _execute(argv, cwd, log_dir, op):
     except OSError as exc:
         raise Refused("cannot create log dir %r: %s" % (log_dir, exc))
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
-    path = os.path.join(log_dir, "launcher-%s-%s-%d.log" % (stamp, op, os.getpid()))
-    try:
-        fh = open(path, "w", encoding="utf-8")
-    except OSError as exc:
-        raise Refused("cannot write log %r: %s" % (path, exc))
+    base = os.path.join(log_dir, "launcher-%s-%s-%d" % (stamp, op, os.getpid()))
+    # Windows datetime.now() can repeat for back-to-back calls (coarse
+    # clock). Exclusive create + a suffix keeps one log per run and never
+    # overwrites an existing log (G4).
+    fh = None
+    path = base + ".log"
+    for n in range(1, 1000):
+        path = base + (".log" if n == 1 else "-%d.log" % n)
+        try:
+            fh = open(path, "x", encoding="utf-8")
+            break
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            raise Refused("cannot write log %r: %s" % (path, exc))
+    if fh is None:
+        raise Refused("cannot allocate a unique log name in %r" % log_dir)
     started = time.time()
     with fh:
         fh.write("launcher log\nop: %s\nwhen: %s\ncwd: %s\nargv: %s\n\n"

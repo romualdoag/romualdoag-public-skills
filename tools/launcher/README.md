@@ -13,6 +13,8 @@ Só monta comandos que já existem nos docs — a lógica dos plugins não muda.
   `--no-backup` no campo "Extra flags" e pede o `--expect-sha256` real do
   passo de diagnose (o placeholder nunca executa).
 - **Logs:** cada execução grava `launcher-logs/launcher-DATA-HORA-ms-op-PID.log`
+  (`-N` antes de `.log` só quando o relógio repete o carimbo; nunca sobrescreve
+  um log existente)
   com comando, pasta, saída e exit code; o exit code do comando é também o
   exit code do launcher (falha nunca aparece como OK).
 - **Gates:** dry-run é o padrão; `--apply` roda o dry-run primeiro e só

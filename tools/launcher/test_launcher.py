@@ -546,6 +546,28 @@ def t_230_log_names_unique():
             fail("back-to-back runs must not share a log path")
         if not (os.path.isfile(p1) and os.path.isfile(p2)):
             fail("both run logs must exist on disk")
+        # Freeze the clock (Windows datetime.now() can repeat): a collision
+        # must allocate a distinct file instead of overwriting the first log.
+        real_datetime = L.datetime
+
+        class _FixedDateTime(real_datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2026, 1, 2, 3, 4, 5, 123456)
+
+        class _FixedDatetimeModule(object):
+            datetime = _FixedDateTime
+
+        L.datetime = _FixedDatetimeModule()
+        try:
+            p3, _ = L.run(argv, cwd=ROOT, log_dir=tmp, op="uniq")
+            p4, _ = L.run(argv, cwd=ROOT, log_dir=tmp, op="uniq")
+            if p3 == p4:
+                fail("same-timestamp runs must not share a log path")
+            if not (os.path.isfile(p3) and os.path.isfile(p4)):
+                fail("same-timestamp logs must both exist on disk")
+        finally:
+            L.datetime = real_datetime
     finally:
         L._spawn = L._real_spawn
 
