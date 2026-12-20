@@ -32,6 +32,7 @@ Then:
 Use --no-backup only if the user explicitly said they do not want a backup.
 """
 import datetime
+import errno
 import hashlib
 import json
 import os
@@ -62,7 +63,7 @@ def die(msg, code=1):
 # abbreviation like --dry-r, is refused with exit 2 instead of ignored).
 _KNOWN_FLAGS = frozenset((
     "--expect-sha256", "--backup-dir", "--from-jsonl",
-    "--no-backup", "--keep-mtime", "--apple", "--dry-run",
+    "--no-backup", "--keep-mtime", "--apple", "--dry-run", "--move-fixed",
 ))
 
 
@@ -174,6 +175,32 @@ def pick_backup_path(bdir, stamp, name, exclusive):
     raise RuntimeError("no free backup name for %s in %s" % (name, bdir))
 
 
+def link_backup(orig, bdir, stamp, name):
+    """Hard-link ORIGINAL to a fresh backup name; None if links are unsupported.
+
+    The backup shares the original's inode (no new bytes) and keeps the
+    original bytes after os.replace swaps the new file in. FileExistsError
+    retries the next candidate so an existing backup is never touched; any
+    filesystem that cannot hard-link (or crosses volumes) returns None so the
+    caller falls back to the verified copy.
+    """
+    stem, ext = os.path.splitext(name)
+    for n in range(10000):
+        suffix = "" if n == 0 else "-%d" % n
+        candidate = os.path.join(bdir, "%s__%s%s%s" % (stamp, stem, suffix, ext))
+        try:
+            os.link(orig, candidate)
+            return candidate
+        except FileExistsError:
+            continue
+        except OSError as exc:
+            if exc.errno in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP,
+                             errno.EMLINK, errno.EACCES, errno.ENOSYS):
+                return None
+            raise
+    raise RuntimeError("no free backup name for %s in %s" % (name, bdir))
+
+
 def main():
     ml.fix_stdio()
     pos, opt = parse(sys.argv[1:])
@@ -241,6 +268,7 @@ def main():
     backup = None
     bdir = None
     dry_run = "--dry-run" in opt
+    move_fixed = "--move-fixed" in opt
     if "--no-backup" not in opt:
         bdir = os.path.abspath(opt.get("--backup-dir") or os.path.join(folder, "media-repair-backup"))
         ml.refuse_if_photos_library(bdir, what="backup folder")
@@ -248,9 +276,17 @@ def main():
             backup = pick_backup_path(bdir, stamp, os.path.basename(orig), exclusive=False)
 
     st = os.stat(orig)
+    # STORAGE-MOVE (#523): check free space before touching anything, with
+    # numbers only (counts/bytes, never file names).
+    space = ml.storage_preflight(
+        [{"path": orig, "size": st.st_size}], dest=folder, backup=bdir,
+        mode="replace", output_bytes=os.path.getsize(fixed))
+    if space["verdict"] != "fits":
+        die("not enough free space:\n" + ml.storage_format_report(space))
+
     record = {"time": stamp, "original": orig, "original_sha256": actual,
               "fixed": fixed, "fixed_sha256": fixed_sha_now, "backup": backup,
-              "keep_mtime": bool(opt.get("--keep-mtime"))}
+              "keep_mtime": bool(opt.get("--keep-mtime")), "move_fixed": move_fixed}
     if via:
         record["verified_via"] = via
     if dry_run:
@@ -258,33 +294,66 @@ def main():
         print(json.dumps(record, ensure_ascii=False))
         return
 
-    # copy FIXED next to ORIGINAL first (same file system -> atomic rename)
-    fd, tmp = tempfile.mkstemp(prefix=".media-repair-", suffix=o_ext, dir=folder)
-    os.close(fd)
+    tmp = None
+    backup_created = None
+    moved_from = None
     try:
-        shutil.copyfile(fixed, tmp)
-        if record["fixed_sha256"] != sha256(tmp):
-            die("copy of FIXED is not identical; nothing replaced")
-        os.chmod(tmp, st.st_mode & 0o7777)
+        if move_fixed and ml.storage_same_volume(orig, fixed):
+            # Use the verified repair file itself: no temp copy, and it does
+            # not remain after the swap (same volume only).
+            tmp = fixed
+        else:
+            # copy FIXED next to ORIGINAL first (same file system -> atomic rename)
+            fd, tmp = tempfile.mkstemp(prefix=".media-repair-", suffix=o_ext, dir=folder)
+            os.close(fd)
+            shutil.copyfile(fixed, tmp)
+            if record["fixed_sha256"] != sha256(tmp):
+                die("copy of FIXED is not identical; nothing replaced")
+            os.chmod(tmp, st.st_mode & 0o7777)
+            if move_fixed:
+                moved_from = fixed  # verified copy above; remove after the swap
         if bdir:
             os.makedirs(bdir, exist_ok=True)
-            backup = pick_backup_path(bdir, stamp, os.path.basename(orig), exclusive=True)
-            record["backup"] = backup
-            try:
-                shutil.copy2(orig, backup)          # copy, verify, then replace
-                if sha256(backup) != actual:
-                    die("backup verification failed; nothing replaced")
-            except BaseException:
+            # Same volume: hard link the original to the backup (no new bytes)
+            # then swap atomically; without hard links / across volumes keep
+            # the verified copy.
+            if ml.storage_same_volume(orig, bdir):
+                backup = link_backup(orig, bdir, stamp, os.path.basename(orig))
+                if backup is not None:
+                    record["backup"] = backup
+                    record["backup_mode"] = "hardlink"
+                    backup_created = backup
+            if backup is None:
+                backup = pick_backup_path(bdir, stamp, os.path.basename(orig), exclusive=True)
+                record["backup"] = backup
+                backup_created = backup
                 try:
-                    os.remove(backup)
-                except OSError:
-                    pass
-                raise
+                    shutil.copy2(orig, backup)          # copy, verify, then replace
+                    if sha256(backup) != actual:
+                        die("backup verification failed; nothing replaced")
+                except BaseException:
+                    raise
+                record["backup_mode"] = "copy"
         os.replace(tmp, orig)
+        if moved_from:
+            try:
+                os.remove(moved_from)
+            except OSError as exc:
+                print("warning: repaired copy could not be removed after the swap: %s"
+                      % exc, file=sys.stderr)
         tmp = None
+        backup_created = None  # replacement succeeded: keep the backup
     finally:
-        if tmp and os.path.exists(tmp):
-            os.remove(tmp)
+        if tmp and tmp != fixed and os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+        if backup_created and os.path.lexists(backup_created):
+            try:
+                os.remove(backup_created)
+            except OSError:
+                pass
     if opt.get("--keep-mtime"):
         os.utime(orig, (st.st_atime, st.st_mtime))
 

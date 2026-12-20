@@ -332,10 +332,7 @@ def sha256(path):
 
 
 def same_device(a, b_dir):
-    try:
-        return os.stat(a).st_dev == os.stat(b_dir).st_dev
-    except OSError:
-        return False
+    return ml.storage_same_volume(a, b_dir)
 
 
 def new_tmp_path(dst):
@@ -572,6 +569,35 @@ def main():
         print("REFUSED - re-run scan.py:\n  " + "\n  ".join(problems[:30]))
         if len(problems) > 30:
             print(f"  ... and {len(problems) - 30} more")
+        sys.exit(1)
+
+    # SPACE-PREFLIGHT: repeat the space forecast from the plan before the first
+    # file (free space may have changed since the scan). Deterministic cost
+    # lines only (copy/move needs), never free bytes, so stdout stays
+    # byte-identical for any --jobs N and between runs.
+    space_ops = []
+    _space_groups = 0
+    for gid, ops in groups.items():
+        todo_space = [op for op in ops if op["dst"] not in done_dst]
+        if not todo_space:
+            continue
+        if limit is not None and _space_groups >= limit:
+            break
+        _space_groups += 1
+        space_ops.extend(todo_space)
+    space_report = ml.storage_preflight(
+        [{"path": op["src"], "size": op.get("size") or 0, "dst": op["dst"]}
+         for op in space_ops],
+        dest=plan.get("dest"), mode=mode)
+    print(ml.storage_format_costs(space_report))
+    if space_report["verdict"] != "fits":
+        print(ml.storage_format_report(space_report))
+        if space_report["verdict"] == "only-move":
+            print("REFUSED - not enough free space for --mode copy; "
+                  "--mode move fits (same-volume renames need no extra space)")
+        else:
+            print("REFUSED - not enough free space for --mode %s; no mode fits"
+                  % mode)
         sys.exit(1)
 
     n_groups = n_ops = 0

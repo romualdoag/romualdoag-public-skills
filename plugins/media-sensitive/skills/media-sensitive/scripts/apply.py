@@ -212,10 +212,7 @@ def plan_targets(unit, disposition, dest):
 
 # ---- file operations ------------------------------------------------------------------------
 def same_device(a, d):
-    try:
-        return os.stat(a).st_dev == os.stat(d).st_dev
-    except OSError:
-        return False
+    return ml.storage_same_volume(a, d)
 
 
 def _link_noclobber(src, dst):
@@ -269,19 +266,38 @@ def move_file(src, dst, digest, tmp=None):
     """Never overwrites (atomic: os.link fails if dst exists, even if it appears mid-run); verifies
     SHA-256 at the destination before the source is removed. Raises on failure.
     `tmp`: pre-recorded tokenized temp path (the pending journal entry owns it);
-    without one, a fresh unique name is generated. Creation is always O_EXCL."""
+    without one, a fresh unique name is generated. Creation is always O_EXCL.
+    Without hard links the verified temp is renamed into place (no second full copy);
+    on the same volume a real no-overwrite rename is used directly."""
     ml.refuse_if_photos_library(src, what="source")
     ml.refuse_if_photos_library(dst, what="destination")
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     if os.path.lexists(dst):
         raise RuntimeError("target exists: %s" % dst)
     try:
-        if same_device(src, os.path.dirname(dst)) and _link_noclobber(src, dst):
-            if sha256(dst) != digest:
-                os.unlink(dst)
-                raise RuntimeError("SHA-256 differs after move: %s" % dst)
-            os.unlink(src)
-            return
+        if same_device(src, os.path.dirname(dst)):
+            if _link_noclobber(src, dst):
+                if sha256(dst) != digest:
+                    os.unlink(dst)
+                    raise RuntimeError("SHA-256 differs after move: %s" % dst)
+                os.unlink(src)
+                return
+            # Same volume without hard links (exFAT): a real no-overwrite
+            # rename is the move itself and costs no copy at all.
+            try:
+                ml.no_replace_rename(src, dst)
+            except FileExistsError:
+                raise RuntimeError("target exists: %s" % dst)
+            except OSError:
+                pass  # rename flags unsupported here: fall through to the copy path
+            else:
+                if sha256(dst) != digest:
+                    try:
+                        ml.no_replace_rename(dst, src)
+                    except OSError:
+                        pass
+                    raise RuntimeError("SHA-256 differs after move: %s" % dst)
+                return
         if tmp is None:
             tmp = make_tmp_path(dst)
         elif not is_own_tmp_path(dst, tmp):
@@ -290,19 +306,31 @@ def move_file(src, dst, digest, tmp=None):
             _copy_excl(src, tmp)  # 'x': never reuses a stray tmp
         except FileExistsError:
             raise RuntimeError("temporary file exists: %s" % tmp)
+        placed = False
         try:
             shutil.copystat(src, tmp)
             if sha256(tmp) != digest:
                 raise RuntimeError("copy verification failed: %s" % src)
-            linked = _link_noclobber(tmp, dst)
+            if _link_noclobber(tmp, dst):
+                placed = True
+                os.unlink(tmp)
+            else:
+                # No hard links on the destination filesystem: rename the
+                # verified temp instead of copying the source a second time.
+                try:
+                    ml.no_replace_rename(tmp, dst)
+                    placed = True
+                except FileExistsError:
+                    raise RuntimeError("target exists: %s" % dst)
         finally:
-            os.unlink(tmp)
-        if not linked:  # no hard links here (e.g. exFAT): exclusive create of dst itself
-            _copy_excl(src, dst)
-            shutil.copystat(src, dst)
-            if sha256(dst) != digest:
-                os.unlink(dst)  # we created it just now
-                raise RuntimeError("copy verification failed: %s" % src)
+            if not placed and os.path.lexists(tmp):
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+        if sha256(dst) != digest:
+            os.unlink(dst)  # we placed it just now
+            raise RuntimeError("copy verification failed: %s" % src)
         os.unlink(src)
     except FileExistsError:
         raise RuntimeError("target exists: %s" % dst)
@@ -813,6 +841,19 @@ def main(argv=None):
             for k in keys:
                 claimed[k] = u["files"][0]["path"]
             todo.append((u, pairs))
+
+    if a.disposition in ("move", "quarantine") and dest and todo:
+        # STORAGE-MOVE (#524): only a cross-volume destination charges bytes;
+        # check free space before the first move and refuse with the numbers.
+        space_report = ml.storage_preflight(
+            [{"path": f["path"], "size": f.get("size") or 0, "dst": d}
+             for _u, pairs in todo for f, d in pairs],
+            dest=dest, mode="move")
+        if space_report["cross_volume"] and not space_report["fits"]:
+            print("REFUSED - not enough free space on the destination volume; "
+                  "nothing was changed:")
+            print(ml.storage_format_report(space_report))
+            return 1
 
     quarantine_root = os.path.join(dest, FOLDER, QUARANTINE) if a.disposition == "quarantine" else None
     if a.apply:

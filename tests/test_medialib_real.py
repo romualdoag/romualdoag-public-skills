@@ -549,6 +549,12 @@ def run_all():
     fixture_checks(failures.append)
     tzinfo_checks(failures.append)
     tz_local_dst_checks(failures.append)
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import test_storage_preflight
+        failures.extend(test_storage_preflight.run_all())
+    except Exception as exc:  # noqa: BLE001 - report import/run failure as a check
+        failures.append("storage preflight tests crashed: %r" % (exc,))
     missing = _missing_tools()
     if missing:
         print("test_medialib_real: SKIP real exiftool checks (missing: %s)"

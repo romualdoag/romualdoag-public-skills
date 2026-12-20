@@ -12,6 +12,7 @@ folder stays self-contained (portable Agent Skills). Keep the copies identical
 """
 import csv
 import datetime as dt
+import errno
 import functools
 import hashlib
 import json
@@ -3237,6 +3238,678 @@ def changed_since(path, since_ns, st=None):
     return stamp > since_ns
 
 
+# ------------------------------------------------------------------ storage preflight
+# STORAGE-PREFLIGHT (#526): one read-only forecast shared by every skill.
+# It only stats files and reads archive indexes / free space: no hashing, no
+# media bytes. Counts and bytes only, never file names, so the text and JSON
+# outputs are safe to paste into reports. Tests simulate a second volume and
+# a full disk with the seams below (same spirit as media-consolidate's
+# SPACE_PLAN_TEST_FREE):
+#   SPACE_PLAN_TEST_FREE      integer free bytes for every volume, or "unknown"
+#   SPACE_PLAN_TEST_VOLUMES   JSON {"<path prefix>": "<volume name>", ...}
+#                             (longest matching prefix wins) to fake volumes
+STORAGE_GIB = 1 << 30
+STORAGE_MARGIN = STORAGE_GIB
+STORAGE_MODES = ("copy", "move", "replace")
+STORAGE_TEST_FREE_ENV = "SPACE_PLAN_TEST_FREE"
+STORAGE_TEST_VOLUMES_ENV = "SPACE_PLAN_TEST_VOLUMES"
+STORAGE_ARCHIVE_SUFFIXES = (
+    ".zip", ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz",
+)
+
+
+def storage_existing(path):
+    """Nearest existing ancestor of path (absolute). Always returns a path."""
+    cur = os.path.abspath(os.fspath(path))
+    while not os.path.exists(cur):
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    return cur
+
+
+def _storage_anchor(path):
+    """Display root of path's volume: `C:\\` on Windows, `/` on POSIX."""
+    drive, _ = os.path.splitdrive(os.path.abspath(os.fspath(path)))
+    if drive:
+        return drive + os.sep
+    return os.sep
+
+
+def _storage_test_volume(path):
+    """Faked volume name from SPACE_PLAN_TEST_VOLUMES, or None."""
+    raw = os.environ.get(STORAGE_TEST_VOLUMES_ENV)
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except (TypeError, ValueError):
+        return None
+    pairs = data.items() if isinstance(data, dict) else data
+    try:
+        pairs = list(pairs)
+    except TypeError:
+        return None
+    cur = os.path.normcase(os.path.abspath(os.fspath(path)))
+    best = None
+    for pair in pairs:
+        if not (isinstance(pair, (list, tuple)) and len(pair) == 2):
+            continue
+        prefix, label = pair
+        if not isinstance(prefix, str) or not isinstance(label, str) or not label:
+            continue
+        pref = os.path.normcase(os.path.abspath(prefix)).rstrip("\\/")
+        if pref and (cur == pref or cur.startswith(pref + os.sep)):
+            if best is None or len(pref) > best[0]:
+                best = (len(pref), label)
+    return best[1] if best else None
+
+
+def storage_volume(path):
+    """Volume holding `path` (nearest existing parent when it does not exist).
+
+    Returns {"key": hashable identity, "anchor": display root, "sample": path
+    used to read free space}. The file name is never included in `anchor`.
+    """
+    p = os.fspath(path)
+    test = _storage_test_volume(p)
+    anchor = _storage_anchor(p)
+    sample = storage_existing(p)
+    if test is not None:
+        return {"key": ("test", test), "anchor": test, "sample": sample}
+    try:
+        return {"key": ("dev", os.stat(sample).st_dev), "anchor": anchor, "sample": sample}
+    except OSError:
+        drive, _ = os.path.splitdrive(os.path.abspath(p))
+        return {"key": ("anchor", (drive or os.sep).lower()), "anchor": anchor, "sample": sample}
+
+
+def storage_same_volume(a, b):
+    """True when both paths resolve to the same volume (nearest existing parent)."""
+    return storage_volume(a)["key"] == storage_volume(b)["key"]
+
+
+def storage_free_bytes(path):
+    """Free bytes on path's volume, or None when free space cannot be read.
+
+    None means "unknown" and is never treated as fits by callers.
+    """
+    override = os.environ.get(STORAGE_TEST_FREE_ENV)
+    if override is not None:
+        text = str(override).strip().lower()
+        if text in ("", "unknown", "none", "?", "null"):
+            return None
+        try:
+            return max(0, int(override))
+        except ValueError:
+            return None
+    try:
+        return int(shutil.disk_usage(storage_existing(path)).free)
+    except OSError:
+        return None
+
+
+def storage_archive_size(path):
+    """(uncompressed_bytes, files) from a zip/tar index, or None when unavailable.
+
+    Reads only the archive index (zip central directory / tar headers), never
+    extracts files. Falls back to None on corrupt/unsupported archives.
+    """
+    low = os.fspath(path).lower()
+    try:
+        if low.endswith(".zip"):
+            import zipfile
+            with zipfile.ZipFile(path) as zf:
+                infos = [i for i in zf.infolist() if not i.is_dir()]
+            return sum(int(i.file_size or 0) for i in infos), len(infos)
+        if low.endswith(tuple(s for s in STORAGE_ARCHIVE_SUFFIXES if s != ".zip")):
+            import tarfile
+            total = count = 0
+            with tarfile.open(path, "r:*") as tf:
+                for member in tf.getmembers():
+                    if member.isfile():
+                        total += int(member.size or 0)
+                        count += 1
+            return total, count
+    except Exception:  # noqa: BLE001 - unreadable archive index just falls back
+        return None
+    return None
+
+
+def _storage_scan_folder(root, archive_index=True):
+    """(local_bytes, local_files, placeholder_bytes, placeholder_files) under root.
+
+    Metadata only: os.scandir/stat, never reads a regular file's content.
+    Symlinks and junctions are skipped (not followed). Archives count by their
+    uncompressed index size when available.
+    """
+    local_bytes = local_files = ph_bytes = ph_files = 0
+    stack = [root]
+    while stack:
+        folder = stack.pop()
+        try:
+            with os.scandir(folder) as it:
+                children = list(it)
+        except OSError:
+            continue
+        for child in children:
+            try:
+                if child.is_dir(follow_symlinks=False):
+                    stack.append(child.path)
+                    continue
+                if not child.is_file(follow_symlinks=False):
+                    continue
+                st = child.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            size = int(st.st_size or 0)
+            count = 1
+            if archive_index:
+                packed = storage_archive_size(child.path)
+                if packed is not None:
+                    size, count = int(packed[0]), int(packed[1])
+            if is_placeholder(child.path, st):
+                ph_bytes += size
+                ph_files += count
+            else:
+                local_bytes += size
+                local_files += count
+    return local_bytes, local_files, ph_bytes, ph_files
+
+
+def _storage_entry(entry, archive_index=True):
+    """Normalize one source entry (path or dict) without reading file content."""
+    dst = output = None
+    explicit_size = explicit_files = explicit_placeholder = None
+    if isinstance(entry, dict):
+        path = entry.get("path") or entry.get("src")
+        if not path:
+            raise ValueError("storage source entry needs a path")
+        dst = entry.get("dst")
+        output = entry.get("output_bytes")
+        explicit_size = entry.get("size")
+        explicit_files = entry.get("files")
+        explicit_placeholder = entry.get("placeholder")
+    else:
+        path = entry
+    path = os.fspath(path)
+    if explicit_size is not None:
+        size = max(0, int(explicit_size))
+        count = max(0, int(explicit_files)) if explicit_files is not None else 1
+        placeholder = bool(explicit_placeholder) if explicit_placeholder is not None else False
+        if explicit_placeholder is None and os.path.isfile(path):
+            try:
+                st = os.stat(path)
+            except OSError:
+                st = None
+            if st is not None and is_placeholder(path, st):
+                placeholder = True
+        if placeholder:
+            return {"path": path, "dst": dst, "output_bytes": output,
+                    "local_bytes": 0, "files": 0,
+                    "placeholder_bytes": size, "placeholders": count,
+                    "charge": size}
+        return {"path": path, "dst": dst, "output_bytes": output,
+                "local_bytes": size, "files": count,
+                "placeholder_bytes": 0, "placeholders": 0, "charge": size}
+    if os.path.isdir(path):
+        lb, lf, pb, pf = _storage_scan_folder(path, archive_index)
+    else:
+        lb = lf = pb = pf = 0
+        try:
+            st = os.stat(path)
+        except OSError:
+            st = None
+        if st is not None and os.path.isfile(path):
+            size = int(st.st_size or 0)
+            count = 1
+            if archive_index:
+                packed = storage_archive_size(path)
+                if packed is not None:
+                    size, count = int(packed[0]), int(packed[1])
+            if is_placeholder(path, st):
+                pb, pf = size, count
+            else:
+                lb, lf = size, count
+    return {"path": path, "dst": dst, "output_bytes": output,
+            "local_bytes": lb, "files": lf,
+            "placeholder_bytes": pb, "placeholders": pf, "charge": lb + pb}
+
+
+def _storage_fmt_bytes(n):
+    if n is None:
+        return "unknown"
+    return "%d bytes (%.2f GiB)" % (n, n / float(STORAGE_GIB))
+
+
+def storage_preflight(sources, *, dest=None, work=None, backup=None, mode="copy",
+                      output_bytes=None, margin=STORAGE_MARGIN, archive_index=True):
+    """Read-only space forecast for a copy, move or replace operation.
+
+    `sources`: iterable of paths or dicts {"path", "size"?, "files"?,
+    "placeholder"?, "dst"?, "output_bytes"?}. Directories are measured
+    recursively from metadata; archives use their uncompressed index size
+    when available; cloud placeholders are counted separately.
+    `dest` / `work` / `backup`: destination / staging / backup paths (they may
+    not exist yet; the nearest existing parent decides their volume).
+    `mode`: requested operation ("copy", "move" or "replace").
+    Returns a JSON-serialisable dict; per volume and overall it reports source
+    bytes/files, placeholders, free bytes (None = unknown), need for copy,
+    move and replace, verdict ("fits", "only-move", "none") and bytes missing.
+    Text/JSON outputs contain counts and bytes only, never file names.
+    """
+    if mode not in STORAGE_MODES:
+        raise ValueError("mode must be one of: %s" % ", ".join(STORAGE_MODES))
+    margin = 0 if margin is None else max(0, int(margin))
+    if sources is None:
+        sources = []
+    if isinstance(sources, (str, bytes, os.PathLike)) or isinstance(sources, dict):
+        sources = [sources]
+    entries = [_storage_entry(s, archive_index) for s in sources]
+
+    volumes = {}
+    samples = {}
+    target_vols = {m: set() for m in STORAGE_MODES}
+
+    def vol(path):
+        info = storage_volume(path)
+        key = info["key"]
+        if key not in volumes:
+            volumes[key] = {
+                "volume_key": key, "anchor": info["anchor"],
+                "source_bytes": 0, "source_files": 0,
+                "placeholder_bytes": 0, "placeholder_files": 0,
+                "need_copy": 0, "need_move": 0, "need_replace": 0,
+            }
+            samples[key] = info["sample"]
+        return key
+
+    total_source = total_files = total_ph = total_ph_files = 0
+    cross_volume = False
+    for entry in entries:
+        skey = vol(entry["path"])
+        volumes[skey]["source_bytes"] += entry["local_bytes"]
+        volumes[skey]["source_files"] += entry["files"]
+        volumes[skey]["placeholder_bytes"] += entry["placeholder_bytes"]
+        volumes[skey]["placeholder_files"] += entry["placeholders"]
+        total_source += entry["local_bytes"]
+        total_files += entry["files"]
+        total_ph += entry["placeholder_bytes"]
+        total_ph_files += entry["placeholders"]
+
+        target = entry["dst"] or dest or (work if mode == "copy" else None)
+        charge = entry["charge"]
+        if mode == "copy":
+            if not target:
+                raise ValueError("copy needs a destination (dest or per-entry dst)")
+            tkey = vol(target)
+            target_vols["copy"].add(tkey)
+            volumes[tkey]["need_copy"] += charge
+            if work:
+                wkey = vol(work)
+                target_vols["copy"].add(wkey)
+                if wkey != tkey:
+                    volumes[wkey]["need_copy"] += charge
+        elif mode == "move":
+            if not target:
+                raise ValueError("move needs a destination (dest or per-entry dst)")
+            tkey = vol(target)
+            target_vols["move"].add(tkey)
+            if storage_same_volume(entry["path"], target):
+                pass  # same-volume move is a rename: zero new bytes
+            else:
+                cross_volume = True
+                volumes[tkey]["need_move"] += charge
+
+    # copy/move needs are also reported for the unrequested mode so a caller
+    # can print both costs (and compare them) from the same report.
+    for entry in entries:
+        target = entry["dst"] or dest or work
+        if not target:
+            continue
+        tkey = vol(target)
+        charge = entry["charge"]
+        if mode != "copy":
+            target_vols["copy"].add(tkey)
+            volumes[tkey]["need_copy"] += charge
+            if work:
+                wkey = vol(work)
+                target_vols["copy"].add(wkey)
+                if wkey != tkey:
+                    volumes[wkey]["need_copy"] += charge
+        if mode != "move":
+            target_vols["move"].add(tkey)
+            if not storage_same_volume(entry["path"], target):
+                cross_volume = True
+                volumes[tkey]["need_move"] += charge
+
+    # replace: originals stay in the backup; new space = estimated outputs.
+    total_charge = sum(e["charge"] for e in entries)
+    outputs = []
+    for entry in entries:
+        if entry["output_bytes"] is not None:
+            outputs.append(max(0, int(entry["output_bytes"])))
+        elif output_bytes is not None:
+            outputs.append(None)  # allocated below
+        else:
+            outputs.append(entry["charge"])
+    if output_bytes is not None and any(o is None for o in outputs):
+        wanted = max(0, int(output_bytes))
+        if total_charge > 0:
+            assigned = 0
+            for idx, entry in enumerate(entries):
+                if outputs[idx] is not None:
+                    assigned += outputs[idx]
+                    continue
+                if idx == len(entries) - 1:
+                    out = max(0, wanted - assigned)
+                else:
+                    out = wanted * entry["charge"] // total_charge
+                outputs[idx] = out
+                assigned += out
+        else:
+            q, r = divmod(wanted, max(1, len(entries)))
+            for idx in range(len(entries)):
+                if outputs[idx] is None:
+                    outputs[idx] = q + (1 if idx < r else 0)
+    for entry, out in zip(entries, outputs):
+        target = entry["dst"] or dest or entry["path"]
+        tkey = vol(target)
+        target_vols["replace"].add(tkey)
+        volumes[tkey]["need_replace"] += max(0, int(out))
+    if backup:
+        bkey = vol(backup)
+        target_vols["replace"].add(bkey)
+        for entry in entries:
+            if not storage_same_volume(entry["path"], backup):
+                volumes[bkey]["need_replace"] += entry["charge"]
+
+    # deterministic display labels: anchor, numbered only when shared
+    ordered = sorted(volumes, key=lambda k: (volumes[k]["anchor"], str(k)))
+    anchor_counts = {}
+    for key in ordered:
+        anchor_counts[volumes[key]["anchor"]] = anchor_counts.get(volumes[key]["anchor"], 0) + 1
+    seen_anchor = {}
+    free_by_key = {}
+    vol_reports = []
+    for key in ordered:
+        info = volumes[key]
+        anchor = info["anchor"]
+        if anchor_counts[anchor] > 1:
+            seen_anchor[anchor] = seen_anchor.get(anchor, 0) + 1
+            label = "%s #%d" % (anchor, seen_anchor[anchor])
+        else:
+            label = anchor
+        free = storage_free_bytes(samples[key])
+        free_by_key[key] = free
+
+        def fits(need):
+            return free is not None and free >= need + margin
+
+        def missing(need):
+            if free is None:
+                return None
+            return max(0, need + margin - free)
+
+        fc, fm, fr = fits(info["need_copy"]), fits(info["need_move"]), fits(info["need_replace"])
+        if fc:
+            verdict = "fits"
+        elif fm:
+            verdict = "only-move"
+        else:
+            verdict = "none"
+        vol_reports.append({
+            "volume": label,
+            "anchor": anchor,
+            "source_bytes": info["source_bytes"],
+            "source_files": info["source_files"],
+            "placeholder_bytes": info["placeholder_bytes"],
+            "placeholder_files": info["placeholder_files"],
+            "free_bytes": free,
+            "free_status": "known" if free is not None else "unknown",
+            "need_copy": info["need_copy"],
+            "need_move": info["need_move"],
+            "need_replace": info["need_replace"],
+            "fits_copy": fc, "fits_move": fm, "fits_replace": fr,
+            "missing_bytes": missing(info["need_copy"]),
+            "missing_copy_bytes": missing(info["need_copy"]),
+            "missing_move_bytes": missing(info["need_move"]),
+            "missing_replace_bytes": missing(info["need_replace"]),
+            "verdict": verdict,
+        })
+
+    def mode_result(m):
+        keys = sorted(target_vols[m], key=lambda k: (volumes[k]["anchor"], str(k)))
+        if not keys:
+            return {"fits": True, "missing_bytes": 0}
+        ok = True
+        unknown = False
+        missing_total = 0
+        for key in keys:
+            need = volumes[key]["need_" + m]
+            free = free_by_key[key]
+            if free is None:
+                ok = False
+                unknown = True
+            elif free < need + margin:
+                ok = False
+                missing_total += need + margin - free
+        return {"fits": ok, "missing_bytes": None if unknown else missing_total}
+
+    mode_results = {m: mode_result(m) for m in STORAGE_MODES}
+    if mode == "copy":
+        if mode_results["copy"]["fits"]:
+            verdict = "fits"
+        elif mode_results["move"]["fits"]:
+            verdict = "only-move"
+        else:
+            verdict = "none"
+    else:
+        verdict = "fits" if mode_results[mode]["fits"] else "none"
+
+    notes = []
+    if cross_volume:
+        notes.append("source and destination are on different volumes: move also needs "
+                     "the source size on the destination, so move does not save space "
+                     "there; use a destination on the source volume.")
+    if mode == "replace":
+        notes.append("replace keeps the originals in the backup: new space is the "
+                     "estimated outputs; replace alone does not free space (use batches "
+                     "or a backup folder on another drive).")
+    if total_ph_files:
+        notes.append("%d cloud placeholder(s), %s: opening them downloads data and "
+                     "they are counted separately." % (total_ph_files, _storage_fmt_bytes(total_ph)))
+    unknown_vols = sum(1 for v in vol_reports if v["free_status"] == "unknown")
+    if unknown_vols:
+        notes.append("free space is unknown on %d volume(s): unknown is never treated "
+                     "as fits." % unknown_vols)
+
+    needs = {m: sum(v["need_" + m] for v in vol_reports) for m in STORAGE_MODES}
+    report = {
+        "mode": mode,
+        "verdict": verdict,
+        "fits": mode_results[mode]["fits"],
+        "missing_bytes": mode_results[mode]["missing_bytes"],
+        "missing": {m: mode_results[m]["missing_bytes"] for m in STORAGE_MODES},
+        "modes": mode_results,
+        "needs": needs,
+        "source_bytes": total_source,
+        "source_files": total_files,
+        "placeholder_bytes": total_ph,
+        "placeholder_files": total_ph_files,
+        "total_source_bytes": total_source + total_ph,
+        "margin_bytes": margin,
+        "cross_volume": cross_volume,
+        "move_saves_bytes": needs["copy"] - needs["move"],
+        "volumes": vol_reports,
+        "notes": notes,
+    }
+    return report
+
+
+def storage_format_report(report):
+    """Human text for a storage_preflight report: counts and bytes only."""
+    needs = report.get("needs") or {}
+    lines = [
+        "storage preflight (%s): %d file(s), %s source (+ %d placeholder(s), %s); "
+        "copy needs %s; move needs %s; replace needs %s; margin %s" % (
+            report.get("mode", "copy"), report.get("source_files", 0),
+            _storage_fmt_bytes(report.get("source_bytes", 0)),
+            report.get("placeholder_files", 0),
+            _storage_fmt_bytes(report.get("placeholder_bytes", 0)),
+            _storage_fmt_bytes(needs.get("copy", 0)),
+            _storage_fmt_bytes(needs.get("move", 0)),
+            _storage_fmt_bytes(needs.get("replace", 0)),
+            _storage_fmt_bytes(report.get("margin_bytes", STORAGE_MARGIN)),
+        )
+    ]
+    for v in report.get("volumes", []):
+        free = v.get("free_bytes")
+        free_txt = "unknown" if free is None else "%s (%s)" % (
+            _storage_fmt_bytes(free), v.get("free_status", "known"))
+        lines.append(
+            "  volume %s: source %d file(s), %s; placeholders %d file(s), %s; "
+            "free %s; copy needs %s, move needs %s, replace needs %s -> %s" % (
+                v["volume"], v["source_files"], _storage_fmt_bytes(v["source_bytes"]),
+                v["placeholder_files"], _storage_fmt_bytes(v["placeholder_bytes"]),
+                free_txt, _storage_fmt_bytes(v["need_copy"]),
+                _storage_fmt_bytes(v["need_move"]),
+                _storage_fmt_bytes(v["need_replace"]), v["verdict"],
+            ))
+    missing = report.get("missing_bytes")
+    verdict_line = "verdict: %s (mode=%s)" % (report.get("verdict"), report.get("mode"))
+    if missing is not None:
+        verdict_line += " missing %s" % _storage_fmt_bytes(missing)
+    lines.append(verdict_line)
+    for note in report.get("notes") or []:
+        lines.append("note: " + note)
+    return "\n".join(lines)
+
+
+def storage_format_costs(report):
+    """Deterministic per-volume copy/move cost lines (no free bytes).
+
+    Used by apply steps that must stay byte-identical for any --jobs N even
+    when the disk's free bytes move between two runs.
+    """
+    lines = []
+    for v in report.get("volumes", []):
+        if not (v.get("need_copy") or v.get("need_move")):
+            continue
+        lines.append("space on %s: copy needs %s, move needs %s" % (
+            v["volume"], _storage_fmt_bytes(v["need_copy"]),
+            _storage_fmt_bytes(v["need_move"])))
+    if not lines:
+        needs = report.get("needs") or {}
+        lines.append("space: copy needs %s, move needs %s" % (
+            _storage_fmt_bytes(needs.get("copy", 0)),
+            _storage_fmt_bytes(needs.get("move", 0))))
+    return "\n".join(lines)
+
+
+def _storage_cli(argv=None):
+    """CLI: python3 -I medialib.py storage-preflight SRC... --dest DIR [--json]."""
+    import argparse
+    ap = argparse.ArgumentParser(prog="medialib.py", allow_abbrev=False)
+    ap.add_argument("command", choices=("storage-preflight",))
+    ap.add_argument("sources", nargs="+")
+    ap.add_argument("--dest", default=None)
+    ap.add_argument("--work", default=None)
+    ap.add_argument("--backup", default=None)
+    ap.add_argument("--mode", choices=STORAGE_MODES, default="copy")
+    ap.add_argument("--output-bytes", type=int, default=None)
+    ap.add_argument("--margin-bytes", type=int, default=None)
+    ap.add_argument("--json", action="store_true")
+    args = ap.parse_args(argv)
+    report = storage_preflight(
+        args.sources, dest=args.dest, work=args.work, backup=args.backup,
+        mode=args.mode, output_bytes=args.output_bytes,
+        margin=STORAGE_MARGIN if args.margin_bytes is None else args.margin_bytes)
+    if args.json:
+        print(json.dumps(report, sort_keys=True, ensure_ascii=False))
+    else:
+        print(storage_format_report(report))
+    return 0
+
+
+def no_replace_rename(src, dst):
+    """Rename src to dst without ever replacing an existing dst.
+
+    Windows os.rename refuses an existing target natively. On POSIX uses
+    renameat2(RENAME_NOREPLACE) on Linux and renamex_np(RENAME_EXCL) on macOS;
+    only filesystems that reject the flag fall back to a lexists check plus
+    os.rename. Raises FileExistsError when dst exists and OSError otherwise.
+    """
+    src_s, dst_s = os.fspath(src), os.fspath(dst)
+    if os.name == "nt":
+        try:
+            os.rename(src_s, dst_s)
+            return
+        except OSError as exc:
+            if os.path.lexists(dst_s):
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst_s) from exc
+            raise
+    if os.path.lexists(dst_s):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst_s)
+    sysname = sys.platform
+    flags = None
+    func_name = None
+    if sysname.startswith("linux"):
+        func_name, flags = "renameat2", 1  # RENAME_NOREPLACE
+    elif sysname == "darwin":
+        func_name, flags = "renamex_np", 0x00000004  # RENAME_EXCL
+    if func_name:
+        try:
+            import ctypes
+            libc = ctypes.CDLL(None, use_errno=True)
+            fn = getattr(libc, func_name, None)
+            if fn is not None:
+                ctypes.set_errno(0)
+                if func_name == "renameat2":
+                    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                                   ctypes.c_char_p, ctypes.c_uint]
+                    fn.restype = ctypes.c_int
+                    rc = fn(-100, os.fsencode(src_s), -100, os.fsencode(dst_s), flags)
+                else:
+                    fn.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_uint]
+                    fn.restype = ctypes.c_int
+                    rc = fn(os.fsencode(src_s), os.fsencode(dst_s), flags)
+                if rc == 0:
+                    return
+                err = ctypes.get_errno()
+                if err in (errno.EEXIST, errno.ENOTEMPTY):
+                    raise FileExistsError(errno.EEXIST, os.strerror(err), dst_s)
+                if err not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP,
+                               errno.EOPNOTSUPP):
+                    raise OSError(err, os.strerror(err), src_s)
+        except ImportError:
+            pass
+    if os.path.lexists(dst_s):
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst_s)
+    # Fallback when the FS rejects renameat2/RENAME_EXCL: hard link + unlink
+    # is an atomic no-replace for regular files (a dst created in between
+    # makes link() fail with EEXIST instead of being overwritten; review gap
+    # of #536). Directories/symlinks fall through to the old check+rename.
+    try:
+        os.link(src_s, dst_s, follow_symlinks=False)
+    except FileExistsError:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst_s)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        try:
+            os.unlink(src_s)
+        except OSError:
+            try:
+                os.unlink(dst_s)
+            except OSError:
+                pass
+            raise
+        return
+    os.rename(src_s, dst_s)
+
+
 # ------------------------------------------------------------------ progress
 QUIET_ENV = "MEDIA_QUIET"
 
@@ -3273,3 +3946,7 @@ def progress(msg, done, total=None, every=5.0, state=None):
         state[msg] = now
     sys.stderr.write("%s: %s%s\n" % (msg, done, ("/%s" % total) if total is not None else ""))
     sys.stderr.flush()
+
+
+if __name__ == "__main__":
+    _storage_cli()

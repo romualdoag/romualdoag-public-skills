@@ -2987,6 +2987,10 @@ def run(work):
                           capture_output=True, text=True)
     print(incr.stdout, end="")
     check("incremental scan (test_incremental.py)", incr.returncode == 0, incr.stderr[-500:])
+    storage = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_storage.py")],
+                             capture_output=True, text=True)
+    print(storage.stdout, end="")
+    check("storage move/preflight (test_storage.py)", storage.returncode == 0, storage.stderr[-500:])
 
 
 # ---- S-TIE recalibration on user labels (issue #141) -----------------------------------------
