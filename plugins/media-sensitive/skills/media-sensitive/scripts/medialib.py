@@ -3887,6 +3887,26 @@ def no_replace_rename(src, dst):
             pass
     if os.path.lexists(dst_s):
         raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst_s)
+    # Fallback when the FS rejects renameat2/RENAME_EXCL: hard link + unlink
+    # is an atomic no-replace for regular files (a dst created in between
+    # makes link() fail with EEXIST instead of being overwritten; review gap
+    # of #536). Directories/symlinks fall through to the old check+rename.
+    try:
+        os.link(src_s, dst_s, follow_symlinks=False)
+    except FileExistsError:
+        raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), dst_s)
+    except (OSError, NotImplementedError):
+        pass
+    else:
+        try:
+            os.unlink(src_s)
+        except OSError:
+            try:
+                os.unlink(dst_s)
+            except OSError:
+                pass
+            raise
+        return
     os.rename(src_s, dst_s)
 
 
