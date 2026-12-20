@@ -176,12 +176,12 @@ Open `PLAN_DIR/report.html` (or show `summary.txt` + `report.csv`). Explain the 
   are related, not same); videos also match at every checkpoint (10-90 %) at one common time
   offset, and their decoded audio. Every file in a group was compared directly with the
   keeper and with every other member - groups never chain (A like B, B like C, A not like C).
-- **related** - looks alike but is NOT the same (burst neighbour, crop, filter, B&W,
-  brightness, local edit, trimmed or re-dubbed video). Listed at the end, **never moved**,
-  ordered by risk (closest to "same" first); template-like clusters collapse into one
-  expandable row per series, the rest paginate (nothing is cut). `report.csv` keeps
-  every pair with its risk and series.
-  Offer to look at them; the user may keep both or handle them by hand.
+- **related** - looks alike but is NOT the same (burst, crop, filter, B&W, brightness, local
+  edit, trimmed/re-dubbed video). Listed at the end, **never moved**, risk-ordered (closest
+  to "same" first); template clusters collapse into one row per series, rest paginate (nothing
+  is cut). `report.csv` keeps every pair with risk + series; a related pair of exact classes
+  with >1 member is one compact class-pair record (`class_pair`, `pair_count`, `members_a`,
+  `members_b`) naming every file; 1-a-1 pairs stay per-file. Offer to look; user may keep/handle by hand.
 
 In each exact/same group: green = keeper, red = goes to quarantine, with the **reason** each
 loser lost (e.g. "fewer pixels 1600x1200 < 4032x3024", "re-encoded by a service/tool (not the

@@ -243,10 +243,12 @@ def walk(roots, min_age=None, min_size=0, exclude=()):
                                       "not descended into)"))
 
         for d, dirs, fs in ml.walk_dirs(root, skip_dir=skip_dir, on_prune=on_prune):
+            _check_interrupted()
             # rd resolves a symlinked ancestor once per directory, so the per-file
             # exclusion check below is a lexical join (no stat storm on big trees).
             rd = os.path.realpath(d)
             for f in sorted(fs):
+                _check_interrupted()
                 if f.startswith("."):
                     continue
                 p = os.path.join(d, f)
@@ -1306,6 +1308,26 @@ _RESULT_POLL_S = 0.05  # Future.result() slice: prompt Ctrl+C even where the
 # platform wait is not directly interruptible (macOS spawn/kqueue), and the
 # batch order is unchanged (results are still consumed in submit order).
 
+# Explicit interrupt state (#501): a SIGINT/SIGBREAK delivered while CPython is
+# running a weakref/GC callback raises KeyboardInterrupt inside that callback,
+# where Python prints it as "Exception ignored" and clears it. Relying only on
+# the exception reaching main() then lets the scan finish with exit 0. The
+# handler records the interrupt before raising, and every polling/long loop
+# re-raises from that flag even when the original exception was swallowed.
+_INTERRUPTED = False
+
+
+def _on_sigint(signum, frame):
+    global _INTERRUPTED
+    _INTERRUPTED = True
+    raise KeyboardInterrupt
+
+
+def _check_interrupted():
+    """Abort from the flag even if the handler's exception was swallowed (#501)."""
+    if _INTERRUPTED:
+        raise KeyboardInterrupt
+
 
 def _pool(workers):
     """A process pool, or None when workers <= 1 (serial path, same results)."""
@@ -1341,10 +1363,12 @@ def _map(pool, fn, tasks, chunksize=1):
     if pool is None:
         out = []
         for t in tasks:
+            _check_interrupted()
             try:
                 out.append(fn(t))
             except Exception:
                 out.append(_FAILED)
+            _check_interrupted()
         return out
     try:
         futs = [pool.submit(fn, t) for t in tasks]
@@ -1354,16 +1378,19 @@ def _map(pool, fn, tasks, chunksize=1):
     try:
         for f in futs:
             while True:
+                _check_interrupted()
                 try:
                     out.append(f.result(timeout=_RESULT_POLL_S))
                     break
                 except cf.TimeoutError:
+                    _check_interrupted()
                     continue
                 except _BrokenPool:
                     raise _PoolBroken()
                 except Exception:
                     out.append(_FAILED)
                     break
+            _check_interrupted()
     except KeyboardInterrupt:
         # Ctrl+C mid-batch (macos/windows pool path): never wait for the batch
         # to drain - cancel it so the caller exits 130 at once. Orphaned
@@ -1656,6 +1683,9 @@ def _fmt_dur(sec):
 def _progress(msg, done, total=None, phase=None, t0=None, force=False, _state={}):
     """Throttled stderr progress (every ~5 s or at 100 %): never into plan.json.
 
+    Also an interrupt checkpoint: every phase/batch boundary reaches this, so
+    a SIGINT swallowed in a GC/weakref callback still aborts promptly (#501).
+
     total=None means 'unknown yet' (streaming phases): print on throttle only,
     the caller prints the exact final line with total=done at the end.
 
@@ -1675,6 +1705,7 @@ def _progress(msg, done, total=None, phase=None, t0=None, force=False, _state={}
     any application of verdicts (card D12 guarantee).
     """
     now = time.monotonic()
+    _check_interrupted()
     if t0 is not None:
         _state[msg + "#t0"] = t0
     last = _state.get(msg, None)
@@ -2355,11 +2386,39 @@ def related_risk(why):
     return 0.3
 
 
+def _rel_members(r):
+    """All file paths a related record stands for (#507).
+
+    Legacy 1-a-1 pairs carry only a/b; a compact class-pair record carries
+    members_a/members_b so every file stays reachable without materialising
+    the |A| x |B| Cartesian product.
+    """
+    if "members_a" in r or "members_b" in r:
+        return list(r.get("members_a") or []) + list(r.get("members_b") or [])
+    return [r["a"], r["b"]]
+
+
+def _rel_pair_count(r):
+    """Number of underlying file pairs a related record represents (#507)."""
+    if "pair_count" in r:
+        try:
+            return max(1, int(r["pair_count"]))
+        except (TypeError, ValueError):
+            pass
+    if "members_a" in r or "members_b" in r:
+        ma = r.get("members_a") or [r["a"]]
+        mb = r.get("members_b") or [r["b"]]
+        return max(1, len(ma) * len(mb))
+    return 1
+
+
 def assign_series(rel):
     """{(a, b): series_id} for pairs in a large homogeneous related component.
 
     Union-find over the related graph, edges kept within one category so a burst
-    cluster never merges with an edit cluster through a shared file. Components
+    cluster never merges with an edit cluster through a shared file. Compact
+    class-pair records (#507) connect every member of both classes (the record
+    is one node per file, not the full Cartesian product). Components
     with >= SERIES_MIN_MEMBERS members collapse into one expandable html block
     (S1, S2, ... ordered by size, then first path). Deterministic.
     """
@@ -2374,16 +2433,25 @@ def assign_series(rel):
 
     for r in rel:
         c = related_category(r["why"])
-        a, b = find((c, r["a"])), find((c, r["b"]))
-        if a != b:
-            parent[max(a, b)] = min(a, b)
+        ms = _rel_members(r)
+        if not ms:
+            continue
+        root = find((c, ms[0]))
+        for p in ms[1:]:
+            b = find((c, p))
+            if root != b:
+                parent[max(root, b)] = min(root, b)
+                root = find((c, ms[0]))
     members = defaultdict(set)
     comp_of = {}
     for r in rel:
-        k = find((related_category(r["why"]), r["a"]))
+        ms = _rel_members(r)
+        if not ms:
+            continue
+        k = find((related_category(r["why"]), ms[0]))
         comp_of[(r["a"], r["b"])] = k
-        members[k].add(r["a"])
-        members[k].add(r["b"])
+        for p in ms:
+            members[k].add(p)
     big = sorted((k for k, m in members.items() if len(m) >= SERIES_MIN_MEMBERS),
                  key=lambda k: (-len(members[k]), sorted(members[k])[0]))
     ids = {k: f"S{i + 1}" for i, k in enumerate(big)}
@@ -2397,19 +2465,21 @@ def _now():
 
 def main():
     ml.fix_stdio()
-    if sys.platform == "win32":
-        # CTRL_BREAK_EVENT is the only interrupt Windows can deliver to a
-        # console-less child (send_signal(SIGINT) is unsupported), but Python
-        # leaves SIGBREAK at SIG_DFL, so the break kills the process with
-        # STATUS_CONTROL_C_EXIT instead of raising KeyboardInterrupt. Map it
-        # to the standard Ctrl+C handler: the pool path then aborts and exits
-        # 130 with the resume hint like everywhere else.
+    # SIGINT (Ctrl+C) and, on Windows, CTRL_BREAK_EVENT: record the interrupt
+    # in the module flag AND raise KeyboardInterrupt. The flag is the durable
+    # signal (#501): even if CPython swallows the exception inside a weakref/GC
+    # callback ("Exception ignored in ..."), the polling loops and phase
+    # checkpoints re-raise and main exits 130 with the resume hint.
+    global _INTERRUPTED
+    _INTERRUPTED = False
+    for _name in ("SIGINT", "SIGBREAK"):
         try:
-            signal.signal(signal.SIGBREAK, signal.default_int_handler)
+            signal.signal(getattr(signal, _name), _on_sigint)
         except (AttributeError, OSError, ValueError):
             pass
     try:
         _main()
+        _check_interrupted()
     except KeyboardInterrupt:
         for j in list(_OPEN_JOURNALS):
             try:
@@ -2513,6 +2583,7 @@ def _main():
     t_gate = time.monotonic()
     _progress("gate", 0, len(units), phase="1/8", t0=t_gate, force=True)
     for gi, u in enumerate(units, 1):
+        _check_interrupted()
         _progress("gate", gi, len(units), phase="1/8", t0=t_gate)
         reason = ml.unit_skip_reason([u["path"]] + u["sidecars"] + u["live"], now, min_age_s)
         if reason is None:
@@ -2565,6 +2636,7 @@ def _main():
     else:
         _progress("metadata", 0, len(all_meta_paths), phase="2/8", t0=t_meta, force=True)
     for m0 in range(0, len(all_meta_paths), META_CHUNK):
+        _check_interrupted()
         chunk = all_meta_paths[m0:m0 + META_CHUNK]
         if cache.db is not None:
             meta.update(ml.exiftool_json_cached(cache, chunk, min_age_s=min_age_s))
@@ -2612,6 +2684,7 @@ def _main():
     _ex_hard = False
     try:
         for size, ids in exact_groups:
+            _check_interrupted()
             # cached rows first, the rest hashed in threads. A computed value
             # is used even when the cache refuses to store it (a young file is
             # read but never stored), exactly like part_hash/sha256_cached.
@@ -2620,6 +2693,7 @@ def _main():
                 ph_of[i] = cache.get(units[i], "p")
             need = [i for i in ids if ph_of[i] is None]
             for i, ph in zip(need, ex.map(lambda i: sha256(units[i]["path"], True), need)):
+                _check_interrupted()
                 cache.put(units[i], "p", ph)
                 ph_of[i] = cache.get(units[i], "p")
                 if ph_of[i] is None:
@@ -2635,6 +2709,7 @@ def _main():
                     hh_of[i] = cache.get(units[i], "s")
                 need = [i for i in sub if hh_of[i] is None]
                 for i, hh in zip(need, ex.map(lambda i: sha256(units[i]["path"]), need)):
+                    _check_interrupted()
                     cache.put(units[i], "s", hh)
                     hh_of[i] = cache.get(units[i], "s")
                     if hh_of[i] is None:
@@ -2722,6 +2797,7 @@ def _main():
         pool = _Pool(a["workers"])
         try:
             for s in range(0, len(missing), FEATURE_CHUNK):
+                _check_interrupted()
                 blk = missing[s:s + FEATURE_CHUNK]
                 tasks = [(units[i]["path"], units[i]["kind"], units[i]["duration"]) for i in blk]
                 # P6 stat-before: identity of every file BEFORE the hashes run.
@@ -2829,9 +2905,11 @@ def _main():
 
             n_done = 0
             for bk in sorted(included):
+                _check_interrupted()
                 n_done += 1
                 ids = included[bk]
                 for xi in range(len(ids)):
+                    _check_interrupted()
                     x = ids[xi]
                     kx = key8[x]
                     for yi in range(xi + 1, len(ids)):
@@ -2946,11 +3024,13 @@ def _main():
                     cache.commit()
                     _progress("video verify", done, total, phase="6/8", t0=t_vid)
             for ids in vb.values():
+                _check_interrupted()
                 ids.sort(key=lambda r: (units[r]["duration"], r))
                 # x-slices bound the visit list (a bucket of N same-duration videos has
                 # ~N^2/2 gated pairs); slices run in the original nested-loop order,
                 # so decisions are unchanged.
                 for xs in range(0, len(ids), VERIFY_CHUNK):
+                    _check_interrupted()
                     visit = []  # (x, y) in the original nested-loop order
                     for x in range(xs, min(len(ids), xs + VERIFY_CHUNK)):
                         for y in range(x + 1, len(ids)):
@@ -3019,6 +3099,7 @@ def _main():
     for root in sorted(components):
         remaining = components[root]
         while remaining:
+            _check_interrupted()
             if len(remaining) == 1:
                 final.append(remaining)
                 break
@@ -3042,6 +3123,7 @@ def _main():
     else:
         _progress("groups", 0, len(final), phase="7/8", t0=t_gr, force=True)
     for gn, group in enumerate(final):
+        _check_interrupted()
         _progress("groups", gn + 1, len(final), phase="7/8", t0=t_gr)
         ids = [i for r in group for i in members_of[r]]
         for r in group:
@@ -3104,9 +3186,15 @@ def _main():
         g["metadata_hints"].extend(sidecar_hints(km, g["members"]))
 
     # related: every pair of classes that looks alike but is not in one final group, including
-    # "same" pairs split by the clique rule (reported, never moved)
+    # "same" pairs split by the clique rule (reported, never moved).
+    #
+    # #507: never materialise |Cx| x |Cy| file pairs. A 1-a-1 class pair keeps
+    # the legacy per-file record ({a, b, why}); a pair of larger exact classes
+    # becomes ONE compact class-pair record carrying both member lists, the
+    # pair count and representative a/b paths (same verdict/risk/series keys).
+    # No `seen` tuple set of all file pairs: class pairs in `verdicts` are
+    # already unique (one entry per exact-class pair).
     rel = []
-    seen = set()
     nondiff = sorted((k, val) for k, val in verdicts.items() if val[0] != "different")
     for (x, y), (v, why) in nondiff:
         if group_of[x] == group_of[y]:
@@ -3114,14 +3202,23 @@ def _main():
         if v == "same":
             why = (f"looks the same ({why}), but not grouped: not the same as every member of the "
                    f"other's group (chained match) - review")
-        for i in members_of[x]:
-            for j in members_of[y]:
-                k = (min(i, j), max(i, j))
-                if k not in seen:
-                    seen.add(k)
-                    if units[i]["kind"] == "video":   # shorter video first (as before D13)
-                        k = tuple(sorted(k, key=lambda n: (units[n]["duration"], n)))
-                    rel.append({"a": units[k[0]]["path"], "b": units[k[1]]["path"], "why": why})
+        mx, my = members_of[x], members_of[y]
+        if len(mx) == 1 and len(my) == 1:
+            i, j = mx[0], my[0]
+            k = (i, j) if i < j else (j, i)
+            if units[i]["kind"] == "video":   # shorter video first (as before D13)
+                k = tuple(sorted(k, key=lambda n: (units[n]["duration"], n)))
+            rel.append({"a": units[k[0]]["path"], "b": units[k[1]]["path"], "why": why})
+            continue
+        classes = [(x, mx), (y, my)]
+        if units[x]["kind"] == "video":
+            classes.sort(key=lambda cm: (units[cm[0]]["duration"], cm[1][0], cm[0]))
+        (cx, mx_o), (cy, my_o) = classes
+        ma = [units[i]["path"] for i in mx_o]
+        mb = [units[i]["path"] for i in my_o]
+        rel.append({"a": ma[0], "b": mb[0], "why": why, "class_pair": True,
+                    "pair_count": len(ma) * len(mb),
+                    "members_a": ma, "members_b": mb})
     series_of = assign_series(rel)
     for r in rel:
         r["risk"] = related_risk(r["why"])
@@ -3142,6 +3239,7 @@ def _main():
     for g in out_groups:
         for mbr in g["members"]:
             for p in [mbr["path"]] + list(mbr["sidecars"]) + list(mbr["live"]):
+                _check_interrupted()
                 n_manifest_done += 1
                 _progress("manifest", n_manifest_done, n_manifest, phase="7/8", t0=t_gr)
                 if p not in manifest and p not in vanished:
@@ -3173,11 +3271,29 @@ def _main():
         out_groups = kept
         if dropped_paths:
             dropped_paths |= dropped_units
-            rel = [r for r in rel if r["a"] not in dropped_paths and r["b"] not in dropped_paths]
+            kept_rel = []
+            for r in rel:
+                if "members_a" in r or "members_b" in r:
+                    # compact class pair (#507): drop vanished members from both
+                    # sides, recompute count, drop the record when a side empties
+                    ma = [p for p in (r.get("members_a") or [r["a"]])
+                          if p not in dropped_paths]
+                    mb = [p for p in (r.get("members_b") or [r["b"]])
+                          if p not in dropped_paths]
+                    if not ma or not mb:
+                        continue
+                    nr = dict(r)
+                    nr.update({"a": ma[0], "b": mb[0], "members_a": ma,
+                               "members_b": mb, "pair_count": len(ma) * len(mb)})
+                    kept_rel.append(nr)
+                elif r["a"] not in dropped_paths and r["b"] not in dropped_paths:
+                    kept_rel.append(r)
+            rel = kept_rel
             for p in list(manifest):
                 if p in dropped_paths:
                     manifest.pop(p, None)
 
+    _check_interrupted()
     plan = {"created": dt.datetime.now().isoformat(timespec="seconds"), "roots": a["roots"],
             "schema": 2, "manifest": manifest,
             "scan_options": {"exact_only": a["exact_only"], "min_age_min": a["min_age"],
@@ -3201,6 +3317,7 @@ def _main():
             "state_file": incr_path}
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as pf:
         json.dump(plan, pf, indent=1, ensure_ascii=False, sort_keys=True)
+    _check_interrupted()
     with open(os.path.join(out, "report.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["group", "tier", "action", "path", "resolution", "size_bytes", "duration",
@@ -3211,9 +3328,19 @@ def _main():
                             f"{mbr['w']}x{mbr['h']}", mbr["size"], mbr["duration"] or "", mbr["codec"],
                             mbr["dto"], mbr["gps"], mbr["why"], " | ".join(mbr["evidence"]), "", ""])
         for r in rel:
-            w.writerow(["", "related", "review", r["a"], "", "", "", "", "", "", r["why"], r["b"],
+            why_cell = r["why"]
+            if "members_a" in r or "members_b" in r:
+                # Compact class pair (#507): one line per class pair, with the
+                # count and every member path, never |A| x |B| CSV rows.
+                ma = list(r.get("members_a") or [r["a"]])
+                mb = list(r.get("members_b") or [r["b"]])
+                why_cell = (f"{r['why']} [class pair {len(ma)}x{len(mb)} = "
+                            f"{_rel_pair_count(r)} pairs; members: "
+                            + " | ".join(ma + mb) + "]")
+            w.writerow(["", "related", "review", r["a"], "", "", "", "", "", "", why_cell, r["b"],
                         f"{r['risk']:.3f}", r["series"] or ""])
     if a["thumbs"]:
+        _check_interrupted()
         write_html(out, out_groups, rel, workers=a["workers"])
     if journal is not None:
         journal.finish(units)
@@ -3230,14 +3357,17 @@ def _main():
     j_wrote = journal.wrote if journal is not None else 0
     n_q = sum(1 for g in out_groups for m in g["members"] if not m["keep"])
     freed = sum(m["size"] for g in out_groups for m in g["members"] if not m["keep"])
+    rel_pairs = sum(_rel_pair_count(r) for r in rel)
+    rel_compact = sum(1 for r in rel if "members_a" in r or "members_b" in r)
     lines = [f"scanned: {len(files)} files, {len(units)} media units ({n_img} "
              f"images, {n_vid} videos)",
              f"duplicate groups: {len(out_groups)} (exact {sum(g['tier'] == 'exact' for g in out_groups)}, "
              f"same content {sum(g['tier'] == 'same' for g in out_groups)})",
              f"to quarantine after approval: {n_q} files, {freed / 1e6:.1f} MB",
-             f"related (review only, never moved): {len(rel)} pair(s), "
-             f"in {len({r['series'] for r in rel if r['series']})} series + "
-             f"{sum(1 for r in rel if not r['series'])} single pair(s)",
+             (f"related (review only, never moved): {rel_pairs} pair(s)"
+              + (f" in {len(rel)} record(s)" if rel_compact else "")
+              + f", in {len({r['series'] for r in rel if r['series']})} series + "
+              + f"{sum(_rel_pair_count(r) for r in rel if not r['series'])} single pair(s)"),
              f"related risk order: highest {max((r['risk'] for r in rel), default=0):.3f}, "
              f"lowest {min((r['risk'] for r in rel), default=0):.3f}",
              f"metadata hints (keeper lacks date/GPS/people tags a duplicate has): "
@@ -3386,6 +3516,20 @@ def write_html(out, groups, rel, workers=1):
         ia = f"<img loading='lazy' decoding='async' src='{ta}'>" if ta else "<span class=np>(no preview)</span>"
         ib = f"<img loading='lazy' decoding='async' src='{tb}'>" if tb else "<span class=np>(no preview)</span>"
         sid = f" [{e(r['series'])}]" if r["series"] else ""
+        if "members_a" in r or "members_b" in r:
+            # Compact class pair (#507): one expandable block with the count and
+            # every member path, never |A| x |B| pair rows (nothing hidden).
+            ma = list(r.get("members_a") or [r["a"]])
+            mb = list(r.get("members_b") or [r["b"]])
+            return (f"<div class='g rp cp'><div class=m>{ia}{e(r['a'])}</div>"
+                    f"<div class=m>{ib}{e(r['b'])}</div>"
+                    f"<p>risk {r['risk']:.3f}{sid} - {e(r['why'])} - class pair: "
+                    f"{len(ma)} x {len(mb)} = {_rel_pair_count(r)} pair(s)</p>"
+                    f"<details><summary>all {len(ma) + len(mb)} file(s) in this class pair"
+                    f"</summary><p>A, {len(ma)} file(s):<br>"
+                    + "<br>".join(e(p) for p in ma) + "</p><p>B, "
+                    + f"{len(mb)} file(s):<br>" + "<br>".join(e(p) for p in mb)
+                    + "</p></details></div>")
         return (f"<div class='g rp'><div class=m>{ia}{e(r['a'])}</div>"
                 f"<div class=m>{ib}{e(r['b'])}</div>"
                 f"<p>risk {r['risk']:.3f}{sid} - {e(r['why'])}</p></div>")
@@ -3420,7 +3564,10 @@ def write_html(out, groups, rel, workers=1):
             return None
         return "thumbs/" + name if os.path.exists(os.path.join(tdir, name)) else None
     e = html.escape
-    n_series_pairs = sum(len(v) for v in series.values())
+    total_pairs = sum(_rel_pair_count(r) for r in shown)
+    n_series_pairs = sum(_rel_pair_count(r) for v in series.values() for r in v)
+    flat_pairs = sum(_rel_pair_count(r) for r in flat)
+    n_compact = sum(1 for r in shown if "members_a" in r or "members_b" in r)
     rows = ["<!doctype html><meta charset=utf-8><title>media-dedup report</title><style>"
             "body{font:14px system-ui;margin:16px;background:#fafafa;color:#222}"
             ".g{background:#fff;border:1px solid #ddd;border-radius:8px;padding:12px;margin:12px 0}"
@@ -3431,9 +3578,11 @@ def write_html(out, groups, rel, workers=1):
             "@media(prefers-color-scheme:dark){body{background:#111;color:#ddd}.g{background:#1b1b1b;border-color:#333}.pager{background:#111}}"
             "</style><h1>media-dedup report</h1>"
             f"<p>{len(groups)} group(s). Green = keep, red = quarantine after approval. "
-            f"{len(rel)} related pair(s) at the end (never moved), ordered by risk "
+            f"{total_pairs} related pair(s) at the end (never moved), ordered by risk "
             f"(closest to 'same' first): {len(series)} template series "
-            f"({n_series_pairs} pairs, collapsed below) + {len(flat)} single pair(s).</p>"]
+            f"({n_series_pairs} pairs, collapsed below) + {flat_pairs} single pair(s)."
+            + (f" {n_compact} class pair(s) listed once with every member." if n_compact else "")
+            + "</p>"]
     for n, g in enumerate(groups, 1):
         rows.append(f"<div class=g><b>#{n} {g['tier']}</b>")
         for m in g["members"]:
@@ -3450,10 +3599,11 @@ def write_html(out, groups, rel, workers=1):
         rows.append("<h2>Related (review only, never moved - closest to 'same' first)</h2>")
         spgs = {}
         for sid in series_ids:
-            members = sorted({p for r in series[sid] for p in (r["a"], r["b"])})
+            members = sorted({p for r in series[sid] for p in _rel_members(r)})
             top = max(r["risk"] for r in series[sid])
+            npairs = sum(_rel_pair_count(r) for r in series[sid])
             rows.append(f"<details class=g><summary>{e(sid)}: {len(members)} files, "
-                        f"{len(series[sid])} pairs (highest risk {top:.3f}) - click to expand</summary>")
+                        f"{npairs} pairs (highest risk {top:.3f}) - click to expand</summary>")
             rows.append("<p>" + "<br>".join(e(p) for p in members) + "</p>")
             chunks = [series[sid][i:i + RELATED_PAGE_SIZE]
                       for i in range(0, len(series[sid]), RELATED_PAGE_SIZE)]

@@ -100,6 +100,53 @@ def scan_args(lib, out, cache, workers=2):
             "--cache", cache]
 
 
+# #501: run scan.main() with one deterministic SIGINT delivered while CPython
+# is running a weakref callback during GC (os._exit(130) still expected). The
+# hook fires at the first fingerprints progress checkpoint after >= 2 units
+# were journaled; on POSIX the real SIGINT is sent to this process, on native
+# Windows (where os.kill(SIGINT) terminates) the installed SIGINT handler is
+# invoked directly - both raise KeyboardInterrupt inside the weakref callback,
+# exactly the "Exception ignored in: ... WeakSet._remove" swallow.
+_GC_SWALLOW_WRAPPER = r"""
+import gc, os, signal, sys, weakref
+scripts, lib, out, cache = sys.argv[1:]
+sys.path.insert(0, scripts)
+import scan as sc
+_orig_progress = sc._progress
+_state = {"fired": False}
+
+class _Cycle:
+    pass
+
+def _trigger():
+    def cb(_ref):
+        if sys.platform == "win32":
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)
+        else:
+            os.kill(os.getpid(), signal.SIGINT)
+        x = 0
+        for i in range(100000):
+            x += i
+    x = _Cycle()
+    x.me = x
+    ref = weakref.ref(x, cb)
+    del x
+    gc.collect()
+    assert ref() is None
+
+def _wrapped(msg, done, total=None, phase=None, t0=None, force=False):
+    if not _state["fired"] and msg == "fingerprints" and done >= 2:
+        _state["fired"] = True
+        _trigger()
+    return _orig_progress(msg, done, total, phase, t0, force)
+
+sc._progress = _wrapped
+sys.argv = ["scan.py", lib, "--out", out, "--min-age", "0",
+            "--workers", "2", "--no-thumbs", "--cache", cache]
+sc.main()
+"""
+
+
 def load(out):
     with open(os.path.join(out, "plan.json")) as f:
         plan = json.load(f)
@@ -295,6 +342,39 @@ class KillResume(ScanCase):
         plan, csv_bytes, _ = load(out)
         assertPlansEqual(self, self.ref_plan, plan)
         self.assertEqual(self.ref_csv, csv_bytes, "report.csv differs after SIGINT resume")
+
+    def test_sigint_swallowed_in_gc_callback_still_exits_130(self):
+        """#501 deterministic regression: SIGINT landing in a weakref/GC callback
+        is printed as 'Exception ignored' and the KeyboardInterrupt is swallowed
+        by CPython; the explicit interrupt flag must still abort the scan with
+        exit 130 + the resume hint, and the journal must stay resumable."""
+        out = os.path.join(self.tmp, "gcintr")
+        cache = os.path.join(self.tmp, "gcintr.sqlite")
+        r = run([sys.executable, "-I", "-c", _GC_SWALLOW_WRAPPER,
+                 SCRIPTS, self.lib, out, cache], timeout=300)
+        self.assertEqual(r.returncode, 130,
+                         "a swallowed SIGINT must still exit 130, not finish with 0:\n"
+                         + (r.stderr or "")[-2000:])
+        self.assertIn("Exception ignored in:", r.stderr,
+                      "the test did not reproduce the swallowed weakref/GC callback:\n"
+                      + (r.stderr or "")[-2000:])
+        self.assertIn("resume", r.stderr.lower())
+        self.assertNotIn("Traceback", _spawn_noise_filter()(
+            "\n".join(ln for ln in r.stderr.splitlines()
+                      if not ln.startswith(("Exception ignored", "Traceback", "  File ",
+                                            "    ", "KeyboardInterrupt")))))
+        self.assertFalse(os.path.isfile(os.path.join(out, "plan.json")),
+                         "an interrupted scan must not leave a complete plan.json")
+        lines = journal_lines(out)
+        self.assertGreaterEqual(len(lines), 3, "journal was not flushed before exit 130")
+        for ln in lines:
+            json.loads(ln)
+        r2 = run(scan_args(self.lib, out, cache))
+        self.assertEqual(r2.returncode, 0, "post-SIGINT resume failed:\n" + r2.stderr[-2000:])
+        plan, csv_bytes, summary = load(out)
+        assertPlansEqual(self, self.ref_plan, plan)
+        self.assertEqual(self.ref_csv, csv_bytes, "report.csv differs after SIGINT resume")
+        self.assertIn("journal:", summary)
 
     def test_spawn_noise_is_not_a_traceback(self):
         """A Windows child spawn_main WinError 5 block is startup noise, not
