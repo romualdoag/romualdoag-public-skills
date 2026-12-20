@@ -24,8 +24,12 @@ permissions:
   contents: read
 
 concurrency:
-  group: tests-${{ github.ref }}
-  cancel-in-progress: true
+  # CI-MAIN-CANCELLED (#544): PR/branch runs stay cancellable, but every push
+  # to main gets its own group (ref + commit SHA) and never cancels: quick
+  # merges would otherwise kill the previous full-OS matrix run before it
+  # finishes and regressions on macOS/Windows would go unnoticed.
+  group: tests-${{ github.ref }}-${{ github.ref == 'refs/heads/main' && github.sha || 'latest' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # CI-FAST (#168): maps changed files -> affected plugins (tests/ci/detect.sh,
