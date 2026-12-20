@@ -1412,6 +1412,446 @@ def test_scan_reusable_identity(w):
     return [(n, ok) for n, ok, *_ in results]
 
 
+def _toolbin_without(w, tool):
+    """Env whose PATH has only ffmpeg/ffprobe symlinks when `tool` is installed.
+
+    Optional diagnostic helpers (jpeginfo) add a finding to every JPEG, which
+    would prevent the --fast decode skip the #458 gate test needs."""
+    if os.name == "nt" or not shutil.which(tool):
+        return None
+    d = os.path.join(w, "toolbin-no-" + tool)
+    os.makedirs(d, exist_ok=True)
+    try:
+        for exe in ("ffmpeg", "ffprobe"):
+            src = shutil.which(exe)
+            if not src:
+                return None
+            dst = os.path.join(d, exe)
+            if not os.path.exists(dst):
+                os.symlink(src, dst)
+    except OSError:
+        return None
+    env = dict(os.environ)
+    env["PATH"] = d
+    return env
+
+
+def test_diagnose_heic_avif(w):
+    """HEIC/HEIF/AVIF stills must sniff by ftyp brand (#455).
+
+    Fails on origin/main: sniff() returns "mp4" for any ftyp, so synthetic
+    ftyp heic/avif + meta + mdat get MISSING_INDEX, an extension-mismatch
+    finding and untrunc advice, and a real -brand heic sample gets the false
+    extension finding."""
+    import importlib.util as _ilu
+    import struct as _st
+    results = []
+    try:
+        spec = _ilu.spec_from_file_location("media_repair_diagnose_heic", DIAG)
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        results.append(("heic/avif: avif is in STILL_SIGS", "avif" in mod.STILL_SIGS))
+        d = os.path.join(w, "heic-avif")
+        os.makedirs(d, exist_ok=True)
+
+        def box(typ, payload=b""):
+            return _st.pack(">I", len(payload) + 8) + typ + payload
+
+        def ftyp(major, compat):
+            return box(b"ftyp", major + b"\x00\x00\x00\x00" + compat)
+
+        samples = [
+            ("synth_heic.HEIC", "heic", ftyp(b"heic", b"mif1heic")),
+            ("synth_heif.heif", "heic", ftyp(b"mif1", b"mif1heic")),
+            ("synth_avif.avif", "avif", ftyp(b"avif", b"avifmif1miaf")),
+        ]
+        for leaf, want_sig, head in samples:
+            p = os.path.join(d, leaf)
+            open(p, "wb").write(head + box(b"meta", b"\x00" * 16)
+                                + box(b"mdat", b"\x00" * 64))
+            got = diagnose(p)
+            findings = " | ".join(got.get("findings", []))
+            steps = " | ".join(got.get("next_steps", []))
+            ok = (got.get("signature") == want_sig
+                  and got.get("verdict") != "MISSING_INDEX"
+                  and "does not match content" not in findings
+                  and "untrunc" not in steps)
+            results.append(("heic/avif: %s sniff=%s verdict=%s%s" % (
+                leaf, got.get("signature"), got.get("verdict"),
+                "" if ok else " findings=%s steps=%s" % (findings, steps)), ok))
+        for leaf, major in (("plain_isom.mp4", b"isom"), ("plain_qt.mov", b"qt  ")):
+            p = os.path.join(d, leaf)
+            open(p, "wb").write(ftyp(major, b"isomiso2") + box(b"mdat", b"\x00" * 64))
+            got = diagnose(p)
+            results.append(("heic/avif: %s without moov stays MISSING_INDEX" % leaf,
+                            got.get("signature") == "mp4"
+                            and got.get("verdict") == "MISSING_INDEX"))
+        enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
+                             capture_output=True, text=True)
+        if "libx265" not in (enc.stdout or ""):
+            results.append(("heic/avif: real ffmpeg -brand heic (skipped: no libx265)", None))
+        else:
+            real = os.path.join(d, "real_heic.heic")
+            sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=1280x720", "-frames:v", "1",
+                     "-c:v", "libx265", "-crf", "18", "-f", "mp4",
+                     "-brand", "heic", real])
+            got = diagnose(real)
+            fast = diagnose_fast(real)
+            results.append(("heic/avif: real -brand heic signature=heic verdict=OK",
+                            got.get("signature") == "heic"
+                            and got.get("verdict") == "OK"
+                            and not any("does not match content" in f or "extension" in f
+                                        for f in got.get("findings", []))))
+            results.append(("heic/avif: real -brand heic fast path skips decode",
+                            fast.get("signature") == "heic"
+                            and fast.get("verdict") == "OK"
+                            and fast.get("decode_skipped") is True))
+    except Exception as e:  # noqa: BLE001
+        results.append(("heic/avif (%s)" % e, False))
+    return results
+
+
+def test_backup_collision(w):
+    """Same-second backups of same-basename originals must never collide (#456).
+
+    Fails on origin/main: the second copy2 overwrote `<stamp>__photo.jpg`
+    (one backup left holding orig-two) and both log lines named the same file."""
+    import contextlib
+    import datetime as _dt
+    import hashlib
+    import importlib.util as _ilu
+    import io
+    import types
+    results = []
+    try:
+        rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
+        spec = _ilu.spec_from_file_location("media_repair_replace_collision", rep)
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        fixed_dt = _dt.datetime(2026, 12, 20, 0, 23, 40)
+
+        class _FixedNow:
+            def now(self, tz=None):
+                return fixed_dt
+
+        mod.datetime = types.SimpleNamespace(datetime=_FixedNow())
+        stamp = "20261220-002340"
+        d = os.path.join(w, "backup-collision")
+        os.makedirs(d, exist_ok=True)
+        fixed = os.path.join(d, "fixed.jpg")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=64x64", "-frames:v", "1",
+                 "-q:v", "2", fixed])
+        h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()  # noqa: E731
+
+        def call(args):
+            old = sys.argv
+            sys.argv = [rep] + list(args)
+            out, err = io.StringIO(), io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    mod.main()
+                rc = 0
+            except SystemExit as exc:
+                rc = exc.code if isinstance(exc.code, int) else 1
+            finally:
+                sys.argv = old
+            return rc, out.getvalue(), err.getvalue()
+
+        bk = os.path.join(d, "bk")
+        rows = []
+        for idx, content in enumerate((b"orig-one", b"orig-two"), 1):
+            cdir = os.path.join(d, "c%d" % idx)
+            os.makedirs(cdir, exist_ok=True)
+            orig = os.path.join(cdir, "photo.jpg")
+            open(orig, "wb").write(content)
+            rc, out, err = call([orig, fixed, "--expect-sha256", h(orig),
+                                 "--backup-dir", bk])
+            rec = {}
+            try:
+                rec = json.loads(out.splitlines()[0])
+            except (ValueError, IndexError):
+                pass
+            rows.append((orig, content, rec.get("backup"), rc, err))
+        results.append(("backup collision: both replacements succeed",
+                        all(r[3] == 0 for r in rows)))
+        paths = [r[2] for r in rows]
+        results.append(("backup collision: two distinct backup paths",
+                        all(paths) and len(set(paths)) == 2))
+        results.append(("backup collision: each backup holds its own original",
+                        all(r[2] and os.path.isfile(r[2])
+                            and open(r[2], "rb").read() == r[1] for r in rows)))
+        logp = os.path.join(bk, "replace-log.jsonl")
+        lines = []
+        if os.path.isfile(logp):
+            with open(logp, encoding="utf-8") as fh:
+                lines = [json.loads(x) for x in fh if x.strip()]
+        results.append(("backup collision: log lines name different backups",
+                        len(lines) == 2
+                        and lines[0].get("backup") != lines[1].get("backup")
+                        and all(os.path.isfile(x.get("backup") or "") for x in lines)))
+        # an existing backup with the exact expected name is never modified
+        bk2 = os.path.join(d, "bk2")
+        os.makedirs(bk2, exist_ok=True)
+        sentinel = os.path.join(bk2, stamp + "__photo.jpg")
+        open(sentinel, "wb").write(b"older-backup")
+        c3 = os.path.join(d, "c3")
+        os.makedirs(c3, exist_ok=True)
+        orig3 = os.path.join(c3, "photo.jpg")
+        open(orig3, "wb").write(b"orig-three")
+        rc3, out3, err3 = call([orig3, fixed, "--expect-sha256", h(orig3),
+                                "--backup-dir", bk2])
+        rec3 = {}
+        try:
+            rec3 = json.loads(out3.splitlines()[0])
+        except (ValueError, IndexError):
+            pass
+        newb = rec3.get("backup") or ""
+        results.append(("backup collision: existing backup untouched, new path chosen",
+                        rc3 == 0 and newb != sentinel and os.path.isfile(newb)
+                        and open(sentinel, "rb").read() == b"older-backup"
+                        and open(newb, "rb").read() == b"orig-three"))
+    except Exception as e:  # noqa: BLE001
+        results.append(("backup collision (%s)" % e, False))
+    return results
+
+
+def test_nonutf8_names(w):
+    """Non-UTF-8 file names must not abort scan or replace (#457).
+
+    Fails on origin/main: journal append raises UnicodeEncodeError (scan exits
+    with a traceback, no reports) and replace_original crashes after the swap,
+    before the replace-log line."""
+    import hashlib
+    results = []
+    if os.name == "nt":
+        return [("non-UTF-8 names: skipped on Windows (NTFS names are Unicode)", None)]
+    try:
+        d = os.path.join(w, "nonutf8")
+        os.makedirs(d, exist_ok=True)
+        healthy = os.path.join(d, "healthy.jpg")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=64x64", "-frames:v", "1",
+                 "-q:v", "2", healthy])
+        src = os.path.join(w, "nonutf8-lib")
+        os.makedirs(src, exist_ok=True)
+        ok_src = os.path.join(src, "ok.jpg")
+        shutil.copy(healthy, ok_src)
+        raw_path = os.path.join(os.fsencode(src), b"caf\xe9.jpg")
+        try:
+            shutil.copy(healthy, raw_path)
+        except OSError as exc:
+            return [("non-UTF-8 names: skipped (filesystem rejects non-UTF-8 names: %s)"
+                     % (exc.strerror or exc), None)]
+        backdate(ok_src)
+        backdate(os.fsdecode(raw_path))
+        out = os.path.join(w, "nonutf8-out")
+        cache = os.path.join(w, "nonutf8-cache.sqlite3")
+        args = [os.fsdecode(src), "--out", out, "--jobs", "1", "--min-age", "0",
+                "--cache", cache]
+        r1 = run_scan(*args)
+        results.append(("non-UTF-8: scan exits 0", r1.returncode == 0))
+        if r1.returncode != 0:
+            results.append(("non-UTF-8: scan stderr (%s)" % (r1.stderr or "")[-200:], False))
+            return results
+        jl = os.path.join(out, "diagnose.jsonl")
+        recs = []
+        try:
+            with open(jl, encoding="utf-8") as fh:
+                recs = [json.loads(x) for x in fh if x.strip()]
+        except (OSError, ValueError) as exc:
+            results.append(("non-UTF-8: journal parseable as UTF-8 JSON (%s)" % exc, False))
+        else:
+            results.append(("non-UTF-8: journal has both lines",
+                            len(recs) == 2
+                            and all(x.get("verdict") not in (None, "ERROR") for x in recs)))
+        results.append(("non-UTF-8: surrogate path preserved in journal",
+                        os.fsdecode(raw_path) in {x.get("path") for x in recs}))
+        results.append(("non-UTF-8: reports written",
+                        all(os.path.isfile(os.path.join(out, n)) for n in
+                            ("stats.json", "summary.txt", "repair-list.csv"))))
+        try:
+            st1 = scan_stats(out)
+            with open(jl, "rb") as fh:
+                j1 = fh.read()
+            with open(os.path.join(out, "repair-list.csv"), "rb") as fh:
+                rl1 = fh.read()
+        except Exception as exc:  # noqa: BLE001
+            results.append(("non-UTF-8: read run-1 outputs (%s)" % exc, False))
+            return results
+        r2 = run_scan(*args)
+        results.append(("non-UTF-8: second scan (resume) exits 0", r2.returncode == 0))
+        st2, j2, rl2 = {}, b"", b""
+        if r2.returncode == 0:
+            st2 = scan_stats(out)
+            with open(jl, "rb") as fh:
+                j2 = fh.read()
+            with open(os.path.join(out, "repair-list.csv"), "rb") as fh:
+                rl2 = fh.read()
+        results.append(("non-UTF-8: resume reuses both lines",
+                        st1.get("diagnosed") == 2 and st2.get("reused") == 2
+                        and st2.get("diagnosed") == 0))
+        results.append(("non-UTF-8: resume outputs byte-identical", j1 == j2 and rl1 == rl2))
+        # replace_original on a raw 0xe9 original name
+        rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
+        rdir = os.path.join(w, "nonutf8-replace")
+        os.makedirs(rdir, exist_ok=True)
+        orig_raw = os.path.join(os.fsencode(rdir), b"caf\xe9.jpg")
+        orig_bytes = b"original-bytes-" + open(healthy, "rb").read()
+        open(orig_raw, "wb").write(orig_bytes)
+        fixed = os.path.join(rdir, "fixed.jpg")
+        shutil.copy(healthy, fixed)
+        p = subprocess.run([sys.executable, "-I", rep, os.fsdecode(orig_raw), fixed,
+                            "--expect-sha256", hashlib.sha256(orig_bytes).hexdigest()],
+                           capture_output=True, text=True, encoding="utf-8",
+                           errors="replace")
+        results.append(("non-UTF-8: replace exits 0 and prints REPLACED",
+                        p.returncode == 0 and "REPLACED:" in (p.stdout or "")))
+        logp = os.path.join(rdir, "media-repair-backup", "replace-log.jsonl")
+        rec, parse_ok = {}, False
+        try:
+            with open(logp, encoding="utf-8") as fh:
+                rec = json.loads(fh.readline())
+            parse_ok = True
+        except (OSError, ValueError):
+            parse_ok = False
+        results.append(("non-UTF-8: replace-log has one parseable line",
+                        parse_ok
+                        and rec.get("original") == os.path.abspath(os.fsdecode(orig_raw))))
+        backup = rec.get("backup") if isinstance(rec, dict) else None
+        results.append(("non-UTF-8: backup verified and original now FIXED",
+                        bool(backup) and os.path.isfile(backup)
+                        and open(backup, "rb").read() == orig_bytes
+                        and open(orig_raw, "rb").read() == open(fixed, "rb").read()))
+    except Exception as e:  # noqa: BLE001
+        results.append(("non-UTF-8 names (%s)" % e, False))
+    return results
+
+
+def test_fast_jsonl_gate(w):
+    """--from-jsonl must reject an OK line whose decode was skipped (#458).
+
+    Fails on origin/main: jsonl_verdict accepted a fresh --fast still line
+    (decode_skipped true), replacing a healthy original with a corrupt JPEG
+    whose full diagnose is DECODE_ERRORS."""
+    import hashlib
+    results = []
+    try:
+        d = os.path.join(w, "fast-jsonl")
+        os.makedirs(d, exist_ok=True)
+        base = os.path.join(d, "base.jpg")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=320x240", "-frames:v", "1",
+                 "-q:v", "2", base])
+        data = open(base, "rb").read()
+        i, sos = 2, None
+        while i + 4 <= len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            m = data[i + 1]
+            if m in (0xD8, 0xD9, 0x01) or 0xD0 <= m <= 0xD7:
+                i += 2
+                continue
+            seglen = int.from_bytes(data[i + 2:i + 4], "big")
+            if m == 0xDA:
+                sos = i + 2 + seglen
+                break
+            i += 2 + seglen
+        env = _toolbin_without(w, "jpeginfo")
+
+        def diag_env(path, fast):
+            cmd = [sys.executable, "-I", DIAG, path, "--json"]
+            if fast:
+                cmd.append("--fast")
+            pr = subprocess.run(cmd, capture_output=True, text=True, env=env)
+            return json.loads(pr.stdout)
+
+        bad_bytes, full = None, {}
+        if sos is not None:
+            for frac in (0.6, 0.55, 0.65, 0.5, 0.7):
+                start = int(sos + (len(data) - 2 - sos) * frac)
+                if start + 300 >= len(data) - 2:
+                    continue
+                cand = bytearray(data)
+                for k in range(300):
+                    cand[start + k] ^= 0xFF
+                cp = os.path.join(d, "candidate.jpg")
+                open(cp, "wb").write(cand)
+                full = diag_env(cp, False)
+                fast = diag_env(cp, True)
+                if (full.get("verdict") == "DECODE_ERRORS"
+                        and not full.get("findings")
+                        and fast.get("verdict") == "OK"
+                        and fast.get("decode_skipped") is True
+                        and (full.get("zero_ratio") or 0) < 0.05):
+                    bad_bytes = bytes(cand)
+                    break
+        results.append(("fast-jsonl: built corrupt JPEG that --fast skips decoding",
+                        bad_bytes is not None and full.get("verdict") == "DECODE_ERRORS"))
+        if bad_bytes is None:
+            return results
+        scan_dir = os.path.join(w, "fast-jsonl-scan")
+        os.makedirs(scan_dir, exist_ok=True)
+        fixed = os.path.join(scan_dir, "photo_fixed.jpg")
+        open(fixed, "wb").write(bad_bytes)
+        backdate(fixed)
+        out = os.path.join(w, "fast-jsonl-out")
+        r = run_scan(scan_dir, "--out", out, "--jobs", "1", "--min-age", "0",
+                     "--no-cache", "--fast", env=env)
+        results.append(("fast-jsonl: --fast scan exits 0", r.returncode == 0))
+        if r.returncode != 0:
+            results.append(("fast-jsonl: scan stderr (%s)" % (r.stderr or "")[-200:], False))
+            return results
+        rec = scan_records(out).get(os.path.abspath(fixed), {})
+        results.append(("fast-jsonl: journal has OK line with decode_skipped true",
+                        rec.get("verdict") == "OK" and rec.get("decode_skipped") is True
+                        and rec.get("mode") == "fast"))
+        orig_dir = os.path.join(w, "fast-jsonl-replace")
+        os.makedirs(orig_dir, exist_ok=True)
+        orig = os.path.join(orig_dir, "photo.jpg")
+        shutil.copy(base, orig)
+        orig_bytes = open(orig, "rb").read()
+        rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
+        jl = os.path.join(out, "diagnose.jsonl")
+        bk = os.path.join(w, "fast-jsonl-backup")
+        p = subprocess.run([sys.executable, "-I", rep, orig, fixed,
+                            "--expect-sha256", hashlib.sha256(orig_bytes).hexdigest(),
+                            "--from-jsonl", jl, "--backup-dir", bk],
+                           capture_output=True, text=True)
+        err = (p.stderr or "").lower()
+        results.append(("fast-jsonl: --from-jsonl refuses skipped decode (exit 1)",
+                        p.returncode == 1 and "decode" in err and "skipped" in err))
+        results.append(("fast-jsonl: refusal leaves ORIGINAL and backup untouched",
+                        open(orig, "rb").read() == orig_bytes
+                        and not os.path.isdir(bk)))
+        # a real decoded OK line (scan without --fast) still replaces as before
+        decoded_dir = os.path.join(w, "fast-jsonl-decoded")
+        os.makedirs(decoded_dir, exist_ok=True)
+        fixed2 = os.path.join(decoded_dir, "good_fixed.jpg")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=64x64", "-frames:v", "1",
+                 "-q:v", "2", fixed2])
+        backdate(fixed2)
+        out2 = os.path.join(w, "fast-jsonl-out2")
+        r2 = run_scan(decoded_dir, "--out", out2, "--jobs", "1", "--min-age", "0",
+                      "--no-cache")
+        rec2 = scan_records(out2).get(os.path.abspath(fixed2), {}) if r2.returncode == 0 else {}
+        results.append(("fast-jsonl: default scan journals OK without decode_skipped",
+                        r2.returncode == 0 and rec2.get("verdict") == "OK"
+                        and "decode_skipped" not in rec2))
+        if r2.returncode == 0:
+            orig2 = os.path.join(decoded_dir, "orig2.jpg")
+            shutil.copy(base, orig2)
+            p2 = subprocess.run(
+                [sys.executable, "-I", rep, orig2, fixed2,
+                 "--expect-sha256", hashlib.sha256(open(orig2, "rb").read()).hexdigest(),
+                 "--from-jsonl", os.path.join(out2, "diagnose.jsonl"), "--no-backup"],
+                capture_output=True, text=True)
+            results.append(("fast-jsonl: decoded OK line still replaces",
+                            p2.returncode == 0
+                            and open(orig2, "rb").read() == open(fixed2, "rb").read()))
+    except Exception as e:  # noqa: BLE001
+        results.append(("fast-jsonl gate (%s)" % e, False))
+    return results
+
+
 def test_replace(w):
     import hashlib
     rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
@@ -1572,6 +2012,28 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     print()
     for name, ok in test_scan_reusable_identity(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_diagnose_heic_avif(w):
+        if ok is None:
+            print(f"SKIP  {name}")
+        else:
+            fails += not ok
+            print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_backup_collision(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_nonutf8_names(w):
+        if ok is None:
+            print(f"SKIP  {name}")
+        else:
+            fails += not ok
+            print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_fast_jsonl_gate(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     print()
