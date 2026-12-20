@@ -139,37 +139,55 @@ def tool_versions():
 def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=()):
     """Yield (path, skip_reason|None); placeholders are never read (P1).
 
-    Mirrors the media-dedup walk guards: symlinked roots are not scanned,
-    `*.photoslibrary` trees are pruned whole (export originals first),
-    symlinked folders are recorded but never descended into, the custom
-    --quarantine subtree is pruned, and reference folders are reported but
-    never listed (their files can never be quarantined). Files on the
-    --exclude-list (repair-first) are held out with EXCLUDE_LIST_REASON.
+    Mirrors the media-dedup walk guards through the shared medialib helpers:
+    symlinked/junction roots are not scanned, `*.photoslibrary` trees are
+    pruned whole (export originals first), symlinked folders and Windows
+    junctions/mount points are recorded but never descended into, directory
+    loops/aliases (same identity) are visited once, the custom --quarantine
+    subtree is pruned, and reference folders are reported but never listed
+    (their files can never be quarantined). Files on the --exclude-list
+    (repair-first) are held out with EXCLUDE_LIST_REASON.
     """
     qdirs = {os.path.normcase(os.path.abspath(quarantine))} if quarantine else set()
     refdirs = [os.path.abspath(r) for r in refs]
     for root in roots:
-        if os.path.islink(root):
-            yield root, "symlink (not followed: scan the target folder instead)"
-            continue
         if ml.is_in_photos_library(root):
             yield root, "inside a Photos library (export originals first)"
             continue
-        for dirpath, dirs, files in os.walk(root):
-            for sub in sorted(dirs):
-                full = os.path.join(dirpath, sub)
-                if os.path.islink(full):
-                    yield full, "symlinked folder (not descended into)"
-                    dirs.remove(sub)
-                elif sub.lower().endswith(".photoslibrary"):
-                    yield full, "inside a Photos library (export originals first)"
-                    dirs.remove(sub)
-                elif os.path.normcase(os.path.abspath(full)) in qdirs or \
-                        any(ml.path_inside(os.path.abspath(full), q) for q in qdirs):
-                    yield full, "inside --quarantine (scan output, not media)"
-                    dirs.remove(sub)
-            dirs[:] = sorted(d for d in dirs
-                             if d not in SKIP_DIRS and not d.startswith("."))
+        kind = ml.link_kind_at(root)
+        if kind:
+            yield root, "%s (not followed: scan the target folder instead)" % kind
+            continue
+        pending = []
+
+        def skip_dir(sub, full):
+            try:
+                kind = ml.link_kind(os.lstat(full))
+            except OSError:
+                kind = ""
+            if kind:
+                return False  # walk_dirs prunes and reports through on_prune
+            if sub.lower().endswith(".photoslibrary"):
+                pending.append((full, "inside a Photos library (export originals first)"))
+                return True
+            if os.path.normcase(os.path.abspath(full)) in qdirs or \
+                    any(ml.path_inside(os.path.abspath(full), q) for q in qdirs):
+                pending.append((full, "inside --quarantine (scan output, not media)"))
+                return True
+            return sub in SKIP_DIRS or sub.startswith(".")
+
+        def on_prune(full, why):
+            if why == "symlink":
+                pending.append((full, "symlinked folder (not descended into)"))
+            elif why == "junction":
+                pending.append((full, "junction/mount point (not descended into)"))
+            else:
+                pending.append((full, "directory already visited (loop or alias, "
+                                      "not descended into)"))
+
+        for dirpath, _dirs, files in ml.walk_dirs(root, skip_dir=skip_dir, on_prune=on_prune):
+            while pending:
+                yield pending.pop(0)
             for f in sorted(files):
                 if f.startswith("."):
                     continue
@@ -187,13 +205,14 @@ def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=()):
                 ext = os.path.splitext(f)[1].lower().lstrip(".")
                 if ext not in ml.VIDEO_EXT:
                     continue
-                if os.path.islink(p):
-                    yield p, "symlink (never followed)"
-                    continue
                 try:
-                    st = os.stat(p)
+                    st = os.lstat(p)
                 except OSError:
                     yield p, "unreadable"
+                    continue
+                kind = ml.link_kind(st)
+                if kind:
+                    yield p, "%s (never followed)" % kind
                     continue
                 if st.st_size == 0:
                     yield p, "empty file (0 bytes, nothing to compare)"
@@ -205,7 +224,6 @@ def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=()):
                     yield p, "modified in the last %.0f s (still syncing)" % min_age_s
                     continue
                 yield p, None
-
 
 def sidecars(path):
     """Same-stem .xmp/.aae/.json travel with the video (whole unit, P2)."""
@@ -297,6 +315,7 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     a = parse_args(argv)
     for r in a["roots"] + a["ref"]:
+        ml.refuse_link_root(r, what="scan root")
         if not os.path.isdir(r):
             sys.exit("not a directory (check for typos): %s" % r)
         ml.refuse_if_photos_library(r, what="scan root")

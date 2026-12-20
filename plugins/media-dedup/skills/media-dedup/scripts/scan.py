@@ -3132,6 +3132,7 @@ def _main():
     # identity of every file apply.py may touch (members, sidecars, Live Photo partners) so a stale
     # plan is detected by size + mtime + SHA-256, not just size/mtime
     manifest = {}
+    vanished = set()
     n_manifest = 0
     for g in out_groups:
         for mbr in g["members"]:
@@ -3143,10 +3144,39 @@ def _main():
             for p in [mbr["path"]] + list(mbr["sidecars"]) + list(mbr["live"]):
                 n_manifest_done += 1
                 _progress("manifest", n_manifest_done, n_manifest, phase="7/8", t0=t_gr)
-                if p not in manifest:
-                    st = os.stat(p)
+                if p not in manifest and p not in vanished:
+                    try:
+                        st = os.stat(p)
+                        digest = ml.sha256_cached(cache, p, None, min_age_s)
+                    except OSError:
+                        # A file/sidecar/Live partner that vanished or became
+                        # unreadable during a long scan must not abort the whole
+                        # run at the last phase: report it, drop every group
+                        # and related pair that references it, keep going.
+                        vanished.add(p)
+                        skipped.append((p, "vanished or unreadable during manifest (re-run scan.py)"))
+                        continue
                     manifest[p] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns,
-                                   "sha256": ml.sha256_cached(cache, p, None, min_age_s)}
+                                   "sha256": digest}
+    dropped_paths = set()
+    dropped_units = set()
+    if vanished:
+        kept = []
+        for g in out_groups:
+            paths = [mbr["path"] for mbr in g["members"]] + \
+                    [p for mbr in g["members"] for p in list(mbr["sidecars"]) + list(mbr["live"])]
+            if any(p in vanished or p not in manifest for p in paths):
+                dropped_paths.update(paths)
+                dropped_units.update(mbr["path"] for mbr in g["members"])
+            else:
+                kept.append(g)
+        out_groups = kept
+        if dropped_paths:
+            dropped_paths |= dropped_units
+            rel = [r for r in rel if r["a"] not in dropped_paths and r["b"] not in dropped_paths]
+            for p in list(manifest):
+                if p in dropped_paths:
+                    manifest.pop(p, None)
 
     plan = {"created": dt.datetime.now().isoformat(timespec="seconds"), "roots": a["roots"],
             "schema": 2, "manifest": manifest,
@@ -3159,7 +3189,8 @@ def _main():
             "reference": a["ref"], "groups": out_groups, "related": rel,
             "aliases": aliases,
             "skipped": [{"path": p, "reason": r} for p, r in skipped],
-            "files": {u["path"]: [u["size"], u["mtime"]] for u in units}}
+            "files": {u["path"]: [u["size"], u["mtime"]]
+                      for u in units if u["path"] not in dropped_units}}
     if a["incremental"]:
         # Complete outputs, like a full run: only new/modified units were
         # hashed at full cost, the rest came from the journal/cache.
@@ -3225,6 +3256,9 @@ def _main():
              f"(reruns resume instead of recomputing)",
              f"journal: {j_resumed} units resumed from units.jsonl, {j_wrote} recorded "
              f"(rerun the same command to resume an interrupted scan)"]
+    if vanished:
+        lines.append(f"vanished during manifest: {len(vanished)} file(s) "
+                     "(removed from plan; re-run scan.py)")
     if aliases:
         lines.append(f"aliases (same physical file, counted once): {len(aliases)}")
     if exclude_src:

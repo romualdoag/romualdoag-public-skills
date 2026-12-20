@@ -278,6 +278,16 @@ pairs already linked through a third copy are no longer skipped (fixture library
 Pixel verification runs at **every** point 10 %, 20 % ... 90 %. Points are added so that no
 two are more than 5 s apart.
 
+Extraction pass (#480): all frames a pair needs are selected in one decode pass per side
+(two `ffmpeg` pipelines instead of two per point). The selected frames still go through the
+same two-stage native RGB48 -> area-average path and timestamps are rebuilt from the
+`showinfo` pts/timebase, so pixel metrics and all thresholds/margins below are unchanged.
+Calibration (default synthetic set, ffmpeg 7.1.5): 0 new WRONG — the same 3
+pre-existing WRONG remain and old/new produce identical metrics on them (`h264_crf28`
+max tile 10.37 x1.04 and `vp9_xcode` max tile 12.43 x1.24 on the mandelbrot clip;
+`vp9_gen2` audio level dev 4.58 dB on the static clip); 120 s / 600 s parity and the
+pipeline count are pinned in the plugin test suite (repo checkout).
+
 **One common time offset:**
 1. For each point, every frame of the other copy within +-0.6 s is measured. Frame times
    come from the decoder, so variable frame rate is handled.
@@ -381,7 +391,8 @@ it is at most 5 s. The audio check may still catch it.
 
 ## Audio
 
-The audio is decoded to mono 8 kHz PCM, then:
+The audio is decoded to mono 8 kHz PCM, then (features computed with O(1) sliding-window
+sums, #479, preserving the exact `env`/`zcr`/`hfr` values and thresholds below):
 1. A 20-ms RMS envelope is computed every 5 ms.
 2. The lag is searched within +-0.6 s.
 3. At that lag, the copies are compared on:
