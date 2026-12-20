@@ -372,6 +372,36 @@ class ReleaseTests(unittest.TestCase):
         self.assertIn("last copy", text)
         self.assertTrue(os.path.isfile(loser2))
 
+    def test_release_keeper_map_self_or_quarantine_refused(self):
+        """Review of #546: keeper map pointing at the duplicate itself (or into
+        the quarantine tree) must be refused and never unlink the last copy."""
+        root, out, pp = make_world(self.tmp)
+        rc, text = run_main([pp, "--apply"])
+        self.assertEqual(rc, 0, text)
+        jr = os.path.join(out, "journal.jsonl")
+        keeper = os.path.join(root, "e1.jpg")
+        loser = os.path.join(root, "_duplicados", "e2.jpg")
+        km = os.path.join(self.tmp, "self-map.json")
+        with open(km, "w", encoding="utf-8") as fh:
+            json.dump({keeper: loser}, fh)
+        rc, text = run_main(["--release-quarantine", "--journal", jr,
+                             "--keeper-map", km])
+        self.assertEqual(rc, 1, text)
+        self.assertIn("REFUSED", text)
+        self.assertIn("duplicate itself", text)
+        self.assertTrue(os.path.isfile(loser))
+        # resolved keeper inside the quarantine tree (a sibling file there)
+        other = os.path.join(root, "_duplicados", "other.jpg")
+        with open(other, "wb") as fh:
+            fh.write(open(loser, "rb").read())
+        with open(km, "w", encoding="utf-8") as fh:
+            json.dump({keeper: other}, fh)
+        rc, text = run_main(["--release-quarantine", "--journal", jr,
+                             "--keeper-map", km])
+        self.assertEqual(rc, 1, text)
+        self.assertIn("quarantine tree", text)
+        self.assertTrue(os.path.isfile(loser))
+
     def test_release_refuses_files_not_in_journal_and_keeps_stray(self):
         root, out, pp = make_world(self.tmp)
         rc, text = run_main([pp, "--apply"])

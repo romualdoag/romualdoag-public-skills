@@ -860,6 +860,23 @@ def release_quarantine(a):
             elif isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"]:
                 keeper = entry["path"]
         label = keeper if keeper == original_keeper else "%s (resolved from %s)" % (keeper, original_keeper)
+        # Review of #546: a wrong/malicious keeper map must never point the
+        # keeper at the duplicate itself (or an alias) nor into the quarantine
+        # tree, or the unlink would destroy the last copy.
+        qroot = r.get("quarantine_root")
+        try:
+            same = bool(keeper) and (os.path.normcase(os.path.abspath(keeper)) ==
+                                     os.path.normcase(os.path.abspath(dst)))
+            if not same and keeper and os.path.exists(keeper) and os.path.lexists(dst):
+                same = os.path.samefile(keeper, dst)
+        except OSError:
+            same = True  # cannot prove they differ: refuse
+        if same or not keeper:
+            problems.append("keeper resolves to the duplicate itself, not released: %s" % label)
+            continue
+        if qroot and ml.path_inside(os.path.abspath(keeper), os.path.abspath(qroot)):
+            problems.append("keeper is inside the quarantine tree, not released: %s" % label)
+            continue
         kp = _refuse_placeholder(keeper)
         if kp:
             problems.append("keeper is a cloud placeholder, not released: %s" % label)
