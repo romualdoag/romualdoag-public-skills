@@ -36,14 +36,17 @@ STAMP = 1_600_000_000
 
 
 def _strip_spawn_noise(text):
-    """Drop traceback blocks from Windows multiprocessing spawn_main children.
+    """Drop traceback blocks from multiprocessing startup noise.
 
-    After Ctrl+C on Windows a child that never finished starting fails
-    duplicating its pipe handle inside spawn.py (WinError 5) and prints its
-    own traceback into the shared stderr. Only that exact block (spawn.py
-    frame + spawn_main + DuplicateHandle + [WinError 5]) is dropped; any
-    other Traceback - even one inside spawn.py without those - is kept so
-    the assertions still fail on a real crash.
+    Two exact startup blocks are dropped, never a real crash:
+    - Windows spawn_main children after Ctrl+C: a child that never finished
+      starting fails duplicating its pipe handle inside spawn.py (WinError 5)
+      and prints its own traceback into the shared stderr.
+    - Linux Python 3.14+ fork server interrupted mid-handshake (#518): the
+      forkserver.py main frame at answer_challenge ends in
+      ConnectionResetError or EOFError when the parent closes the socket.
+    Any other Traceback - even one inside spawn.py/forkserver.py without those
+    tokens - is kept so the assertions still fail on a real crash.
     """
     marker = "Traceback (most recent call last):"
     parts = (text or "").split(marker)
@@ -53,8 +56,29 @@ def _strip_spawn_noise(text):
         if ("spawn.py" in head and "spawn_main" in head
                 and "DuplicateHandle" in block and "WinError 5" in block):
             continue
+        if _is_forkserver_startup_noise(block):
+            continue
         out.append(marker + block)
     return "".join(out)
+
+
+def _is_forkserver_startup_noise(block):
+    """True only for the fork server's interrupted handshake traceback (#518).
+
+    Requires the multiprocessing/forkserver.py frame in main, an
+    answer_challenge frame, and a final ConnectionResetError/EOFError line
+    (the parent closed the socket before the auth exchange finished). Anything
+    else stays visible.
+    """
+    lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+    if len(lines) < 3:
+        return False
+    frames = lines[:-1]
+    if not any("forkserver.py" in ln and ln.endswith(", in main") for ln in frames):
+        return False
+    if not any("answer_challenge" in ln for ln in frames):
+        return False
+    return lines[-1].startswith(("ConnectionResetError", "EOFError"))
 
 
 def _spawn_noise_filter():
@@ -141,6 +165,53 @@ def _wrapped(msg, done, total=None, phase=None, t0=None, force=False):
     return _orig_progress(msg, done, total, phase, t0, force)
 
 sc._progress = _wrapped
+sys.argv = ["scan.py", lib, "--out", out, "--min-age", "0",
+            "--workers", "2", "--no-thumbs", "--cache", cache]
+sc.main()
+"""
+
+
+# #518: deterministic SIGINT during the fork server authentication handshake
+# (Python 3.14 Linux default start method). The patched parent waits until the
+# fork server has sent its challenge response, then raises SIGINT before the
+# parent reads it: closing the socket at that point made the fork server's
+# answer_challenge() print ConnectionResetError. With the deferred-interrupt
+# guard the handshake finishes, the scan aborts right after with exit 130 and
+# the resume hint, and no fork server traceback reaches stderr.
+_FORKSERVER_HANDSHAKE_SIGINT_WRAPPER = r"""
+import multiprocessing, os, select, signal, sys
+scripts, lib, out, cache = sys.argv[1:]
+sys.path.insert(0, scripts)
+if multiprocessing.get_start_method() != "forkserver":
+    print("SKIP not forkserver")
+    raise SystemExit(0)
+import multiprocessing.connection as mpc
+import scan as sc
+_orig_deliver = mpc.deliver_challenge
+_orig_recv = mpc.Connection.recv_bytes
+_state = {"fired": False, "in_deliver": False}
+
+def _deliver(connection, authkey, *a, **k):
+    _state["in_deliver"] = True
+    try:
+        return _orig_deliver(connection, authkey, *a, **k)
+    finally:
+        _state["in_deliver"] = False
+
+def _recv(self, *a, **k):
+    if _state["in_deliver"] and not _state["fired"]:
+        try:
+            select.select([self], [], [], 2)
+        except Exception:
+            pass
+        _state["fired"] = True
+        sys.stderr.write("forkserver handshake SIGINT\n")
+        sys.stderr.flush()
+        os.kill(os.getpid(), signal.SIGINT)
+    return _orig_recv(self, *a, **k)
+
+mpc.deliver_challenge = _deliver
+mpc.Connection.recv_bytes = _recv
 sys.argv = ["scan.py", lib, "--out", out, "--min-age", "0",
             "--workers", "2", "--no-thumbs", "--cache", cache]
 sc.main()
@@ -402,6 +473,77 @@ class KillResume(ScanCase):
                        '  File "C:\\Lib\\multiprocessing\\spawn.py", line 50, in spawn_main\n'
                        "ValueError: bad state\n")
         self.assertIn("Traceback", strip(other_spawn))
+
+    def test_forkserver_noise_is_not_a_traceback(self):
+        """A fork server answer_challenge ConnectionResetError/EOFError block
+        from an interrupted handshake is startup noise, not a crash; any other
+        forkserver.py traceback still fails the assertion (#518)."""
+        noise = ("dedup scan interrupted (Ctrl+C): progress kept; rerun to resume.\n"
+                 "Traceback (most recent call last):\n"
+                 '  File "/usr/lib/python3.14/multiprocessing/forkserver.py", line 326, in main\n'
+                 "    connection.answer_challenge(\n"
+                 '  File "/usr/lib/python3.14/multiprocessing/connection.py", line 1004, in answer_challenge\n'
+                 "    response = connection.recv_bytes(256)\n"
+                 '  File "/usr/lib/python3.14/multiprocessing/connection.py", line 416, in _recv\n'
+                 "    chunk = read(handle, to_read)\n"
+                 "ConnectionResetError: [Errno 104] Connection reset by peer\n")
+        eof_noise = ("Traceback (most recent call last):\n"
+                     '  File "/usr/lib/python3.14/multiprocessing/forkserver.py", line 326, in main\n'
+                     "    connection.answer_challenge(\n"
+                     '  File "/usr/lib/python3.14/multiprocessing/connection.py", line 413, in _recv\n'
+                     "    raise EOFError\n"
+                     "EOFError\n")
+        strip = _spawn_noise_filter()
+        self.assertNotIn("Traceback", strip(noise),
+                         "the fork server answer_challenge ConnectionResetError "
+                         "noise must be filtered out (#518)")
+        self.assertNotIn("Traceback", strip(eof_noise),
+                         "the fork server answer_challenge EOFError noise must "
+                         "be filtered out (#518)")
+        self.assertIn("resume", strip(noise))  # the hint survives the filter
+        # a forkserver.py traceback ending in any other exception is a real
+        # failure and must stay visible
+        real_crash = noise.replace(
+            "ConnectionResetError: [Errno 104] Connection reset by peer",
+            "RuntimeError: fork server broke")
+        self.assertIn("Traceback", strip(real_crash))
+        # a forkserver.py traceback outside answer_challenge must stay visible
+        other_fs = ("Traceback (most recent call last):\n"
+                    '  File "/usr/lib/python3.14/multiprocessing/forkserver.py", line 333, in main\n'
+                    "    raise RuntimeError('bad forkserver state')\n"
+                    "RuntimeError: bad forkserver state\n")
+        self.assertIn("Traceback", strip(other_fs))
+        # ConnectionResetError from a non-forkserver frame is a real failure
+        other_reset = ("Traceback (most recent call last):\n"
+                       '  File "/usr/lib/python3.14/multiprocessing/connection.py", line 416, in _recv\n'
+                       "    chunk = read(handle, to_read)\n"
+                       "ConnectionResetError: [Errno 104] Connection reset by peer\n")
+        self.assertIn("Traceback", strip(other_reset))
+
+    def test_forkserver_handshake_sigint_is_clean(self):
+        """#518 deterministic: SIGINT during the fork server authentication
+        handshake must end in 130 + resume hint with no traceback on stderr.
+
+        Runs where the default start method is forkserver (Linux / Python
+        3.14); other platforms skip cleanly.
+        """
+        out = os.path.join(self.tmp, "fsintr")
+        cache = os.path.join(self.tmp, "fsintr.sqlite")
+        r = run([sys.executable, "-I", "-c",
+                 _FORKSERVER_HANDSHAKE_SIGINT_WRAPPER,
+                 SCRIPTS, self.lib, out, cache], timeout=300)
+        if "SKIP not forkserver" in (r.stdout or ""):
+            self.skipTest("default start method is not forkserver on this Python")
+        self.assertIn("forkserver handshake SIGINT", r.stderr or "",
+                      "the deterministic handshake SIGINT did not fire:\n"
+                      + (r.stderr or "")[-2000:])
+        self.assertEqual(r.returncode, 130,
+                         "SIGINT during fork server handshake must exit 130:\n"
+                         + (r.stderr or "")[-2000:])
+        self.assertNotIn("Traceback", r.stderr or "",
+                         "the fork server handshake traceback must not reach stderr:\n"
+                         + (r.stderr or "")[-2000:])
+        self.assertIn("resume", (r.stderr or "").lower())
 
     def test_changed_option_restarts_journal(self):
         out = os.path.join(self.tmp, "optchange")

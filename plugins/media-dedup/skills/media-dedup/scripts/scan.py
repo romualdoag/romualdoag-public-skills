@@ -1316,11 +1316,36 @@ _RESULT_POLL_S = 0.05  # Future.result() slice: prompt Ctrl+C even where the
 # re-raises from that flag even when the original exception was swallowed.
 _INTERRUPTED = False
 
+# #518: Python 3.14 starts Linux process pools with the forkserver method. A
+# SIGINT that raises KeyboardInterrupt inside connect_to_new_process() closes
+# the socket mid-handshake and the fork server's answer_challenge() then prints
+# a ConnectionResetError traceback on the shared stderr (CPython only catches
+# EOFError/BrokenPipeError there). Defer only the exception while pool.submit()
+# starts/spawns workers: the durable _INTERRUPTED flag still records the
+# interrupt, the handshake finishes normally, and _check_interrupted() aborts
+# right after, so the pool is cancelled without resetting the fork server.
+_DEFERRED_SIGINT = 0
+
 
 def _on_sigint(signum, frame):
     global _INTERRUPTED
     _INTERRUPTED = True
+    if _DEFERRED_SIGINT:
+        return
     raise KeyboardInterrupt
+
+
+class _DeferInterrupt:
+    """Hold SIGINT as a flag during a process-pool start/spawn handshake (#518)."""
+
+    def __enter__(self):
+        global _DEFERRED_SIGINT
+        _DEFERRED_SIGINT += 1
+
+    def __exit__(self, *exc):
+        global _DEFERRED_SIGINT
+        _DEFERRED_SIGINT -= 1
+        return False
 
 
 def _check_interrupted():
@@ -1371,9 +1396,11 @@ def _map(pool, fn, tasks, chunksize=1):
             _check_interrupted()
         return out
     try:
-        futs = [pool.submit(fn, t) for t in tasks]
+        with _DeferInterrupt():
+            futs = [pool.submit(fn, t) for t in tasks]
     except Exception:
         raise _PoolBroken()
+    _check_interrupted()
     out = []
     try:
         for f in futs:
@@ -2470,8 +2497,9 @@ def main():
     # signal (#501): even if CPython swallows the exception inside a weakref/GC
     # callback ("Exception ignored in ..."), the polling loops and phase
     # checkpoints re-raise and main exits 130 with the resume hint.
-    global _INTERRUPTED
+    global _INTERRUPTED, _DEFERRED_SIGINT
     _INTERRUPTED = False
+    _DEFERRED_SIGINT = 0
     for _name in ("SIGINT", "SIGBREAK"):
         try:
             signal.signal(getattr(signal, _name), _on_sigint)
