@@ -34,6 +34,7 @@ failure. Complete journals are identical for any N.
 import argparse
 import concurrent.futures as cf
 import os
+import secrets
 import shutil
 import sys
 
@@ -49,8 +50,8 @@ def same_dev(a, b):
 # --------------------------------------------------------------------------- write-ahead journal (WAL, #225)
 def uncovered_committing(records):
     """Last `committing` convert record per id with no later terminal
-    (done/rejected/refused/failed) or undo (journal order)."""
-    terms = ("done", "rejected", "refused", "failed")
+    (done/rejected/refused/failed/kept) or undo (journal order)."""
+    terms = io_.TERMINAL_STATUSES
     pend = {}
     for r in records:
         if r.get("op") == "convert" and r.get("id") is not None:
@@ -127,6 +128,22 @@ def _check_outputs(rec, paths, label="output"):
     return True, ""
 
 
+def _aside_for(target):
+    """Unique parked path for a converted file that is restored over itself.
+
+    `src == target` (replace-mode .mp4/.MP4) means the converted output sits at
+    the original path; it is parked aside, the verified backup becomes the
+    original, and the parked file is dropped only after the restore verifies.
+    The random token keeps the parked name from colliding with an existing file.
+    """
+    d, name = os.path.split(target)
+    for _ in range(100):
+        p = os.path.join(d, ".%s.mcv-undo-%s.tmp" % (name, secrets.token_hex(8)))
+        if not os.path.lexists(p):
+            return p
+    raise OSError("could not allocate a parked undo path for %s" % target)
+
+
 def _restore_intention(rec, dry):
     """Restore one interrupted commit (worker: no prints, no journal writes).
 
@@ -137,10 +154,17 @@ def _restore_intention(rec, dry):
     only when their SHA-256 still matches the journal (WAL3 #328) and the
     original is intact or restored; unverifiable or user-changed outputs are
     kept and reported; user data is never overwritten.
+
+    Replace mode with `src == target` (CONVERT-WAL-REPLACE-MP4 #467): the
+    target path is the source itself, so its existence is not commit evidence.
+    An intact source (SHA-256 == src_sha256) with no backup is the untouched
+    pre-commit state; a verified backup with converted bytes at the shared
+    path is the committed state (parked aside, restored, parked file dropped).
     """
     src, target, backup = rec["src"], rec["target"], rec.get("backup")
     mode = rec.get("mode", "replace")
     src_sha = rec.get("src_sha256")
+    same = bool(target) and src == target
     side_paths = [p for p in (rec.get("sidecar_paths") or []) if p]
     if mode != "replace":
         if not os.path.lexists(src):
@@ -181,7 +205,7 @@ def _restore_intention(rec, dry):
         bak_ok = False
     src_ok = os.path.isfile(src) and src_sha and io_.sha256_file(src) == src_sha
     tgt = target and os.path.lexists(target)
-    if not bak_ok and not tgt and src_ok:
+    if not bak_ok and src_ok and (not tgt or same):
         # The commit never started (or fully rolled back): nothing to do.
         # WAL2 (#291): a pre-encode kill leaves exactly this state - the
         # intention journaled, src intact, no backup/target yet. Report it as
@@ -192,6 +216,8 @@ def _restore_intention(rec, dry):
         # proof of an interrupted run of THIS id, never user data. WAL3
         # (#328): planned sidecars are removed only when their SHA-256 still
         # matches the journal (never a user-changed file).
+        # #467: with src == target the shared path exists as the intact
+        # original; it is still the untouched branch, not a missing backup.
         ok, why = _check_outputs(rec, side_paths, "subtitle sidecar")
         if not ok:
             return "refused", why
@@ -209,13 +235,15 @@ def _restore_intention(rec, dry):
         return "refused", "backup is missing, cannot restore: %s" % src
     if src_ok:
         # The original is intact: drop our redundant outputs (hash-verified).
-        outs = ([target] if tgt else []) + side_paths
+        # #467: when src == target the shared path is the intact original,
+        # never a redundant converted output.
+        outs = ([target] if (tgt and not same) else []) + side_paths
         ok, why = _check_outputs(rec, outs)
         if not ok:
             return "refused", why
         if dry:
             return "dry", "would drop redundant outputs of %s" % src
-        if tgt:
+        if tgt and not same:
             os.remove(target)
         for sp_ in side_paths:
             if os.path.lexists(sp_):
@@ -231,9 +259,10 @@ def _restore_intention(rec, dry):
         if bad:
             return "refused", _tmp_in_use_msg(bad)
         return "undone", "removed redundant outputs of %s" % src
-    if os.path.lexists(src):
+    if os.path.lexists(src) and not same:
         return "refused", "original changed since conversion, kept: %s" % src
-    # The original is gone but the backup is verified: restore it.
+    # The original is gone (or, for src == target, the shared path now holds
+    # the converted bytes) and the backup is verified: restore it.
     outs = ([target] if tgt else []) + side_paths
     ok, why = _check_outputs(rec, outs)
     if not ok:
@@ -242,7 +271,7 @@ def _restore_intention(rec, dry):
         return "dry", "would restore %s from backup" % src
     aside = None
     if tgt and src == target:
-        aside = os.path.join(os.path.dirname(target), ".%s.mcv-undo.tmp" % os.path.basename(target))
+        aside = _aside_for(target)
         os.rename(target, aside)
     try:
         os.makedirs(os.path.dirname(src), exist_ok=True)
@@ -358,7 +387,7 @@ def undo_item(rec, dry):
         return "dry", "would restore %s from backup" % src
     aside = None
     if src == target:  # same name (e.g. MP4 -> MP4): park the converted file, restore, then drop it
-        aside = os.path.join(os.path.dirname(target), ".%s.mcv-undo.tmp" % os.path.basename(target))
+        aside = _aside_for(target)
         os.rename(target, aside)
     try:
         os.makedirs(os.path.dirname(src), exist_ok=True)

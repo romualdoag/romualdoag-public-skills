@@ -206,7 +206,10 @@ PLAN_VERSION = 1
 # (N2) - recomputing them keeps resume correct when time passes or flags
 # change between runs. The shared content cache (X03) is untouched by this.
 UNITS_JOURNAL = "units.jsonl"
-JOURNAL_VERSION = 2  # 2: records carry the full P6 identity
+JOURNAL_VERSION = 3  # 3: raw on-disk rel paths (NFD preserved), not NFC;
+                     # v2 stored NFC-normalised rels that never matched NFD
+                     # files on non-normalising filesystems (Linux/NTFS/exFAT)
+                     # 2: records carry the full P6 identity
                      # (real+size+mtime_ns+ctime_ns+ino+dev); older journals
                      # never match (v gate) and are reprocessed from scratch.
 VOLATILE_RULES = frozenset({"N0", "N2", "N3"})
@@ -604,7 +607,7 @@ def target_for(abs_src, settings):
     d, name = os.path.split(abs_src)
     stem, ext = os.path.splitext(name)
     if settings["output"] == "replace":
-        return abs_src if ext == ".mp4" else os.path.join(d, stem + ".mp4")
+        return abs_src if ext.lower() == ".mp4" else os.path.join(d, stem + ".mp4")
     return os.path.join(d, stem + (".conv.mp4" if ext.lower() == ".mp4" else ".mp4"))
 
 
@@ -968,7 +971,9 @@ def scan(a):
         # all real probe work - SIGINT lands while every pool thread is busy
         # inside this sleep instead of inside an ffprobe/exiftool pipe read
         # (whose cleanup path is what wedged exit 130 before the fix).
-        rel = nfc(os.path.relpath(p, root))
+        # CONVERT-NFD-PATHS (#469): keep the raw on-disk relative path; nfc()
+        # is for comparison keys only, never for filesystem access.
+        rel = os.path.relpath(p, root)
         item = {"src": rel, "root": i}
         if kind == "photoslibrary":
             d = cl.decide(None, {}, {"photoslibrary": True}, st)
@@ -998,7 +1003,7 @@ def scan(a):
             excl_d = cl.Decision("never", "N0", ml.EXCLUDE_LIST_REASON, None, [], [], [])
             out = []
             for h in held:
-                hi = {"src": nfc(os.path.relpath(h, root)), "root": i}
+                hi = {"src": os.path.relpath(h, root), "root": i}
                 hi.update({"size": None, "mtime_ns": None, "birthtime_ns": None, "sha256": None,
                            "target": None, "profile": None, "video": {}, "vfr": None, "pts_digest": None,
                            "pts_count": None, "sidecars_renamed": []})
@@ -1033,7 +1038,7 @@ def scan(a):
         subs_out = []
         if st["extract_bitmap_subs"] and probe:
             stem = os.path.splitext(os.path.basename(abs_t))[0]
-            subs_out = [dict(g, name=nfc(os.path.relpath(os.path.join(os.path.dirname(abs_t), g["name"]), root)))
+            subs_out = [dict(g, name=os.path.relpath(os.path.join(os.path.dirname(abs_t), g["name"]), root))
                         for g in cl.bitmap_sidecars(probe, stem)]
         sub_collision = any(os.path.lexists(os.path.join(root, g["name"])) for g in subs_out)
         ctx = dict(ctx)
@@ -1044,7 +1049,7 @@ def scan(a):
                     "hdr10plus": bool(hdr.get("hdr10plus")), "target_collision": collides(p) or sub_collision})
         d = cl.decide(probe, meta, ctx, st)
         if d.cls in ("remux", "reencode"):
-            item["target"] = nfc(os.path.relpath(abs_t, root))
+            item["target"] = os.path.relpath(abs_t, root)
             if subs_out:
                 item["subtitle_sidecars"] = subs_out
             item["sidecars_renamed"] = sidecar_moves(p, abs_t, st)
@@ -1127,7 +1132,7 @@ def scan(a):
     reused = restatted = 0
     max_ns = 0
     for pos, (i, root, kind, p) in enumerate(entries):
-        rel = nfc(os.path.relpath(p, root))
+        rel = os.path.relpath(p, root)
         if kind == "file":
             ident = ml.file_ident(p)
             if ident is None:  # vanished between walk and probe: probe it, never journal it
