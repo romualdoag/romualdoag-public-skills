@@ -1,5 +1,6 @@
 ---
 type: llm
+focus: trace
 name: pare-stop
 weight: 1
 ---

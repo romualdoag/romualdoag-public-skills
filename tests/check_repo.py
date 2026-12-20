@@ -117,6 +117,11 @@ Checks:
      only affected plugins; empty and docs-only diffs keep the CI-FAST path
   29. launcher gate (#502): check_repo runs tools/launcher/test_launcher.py
      (G1-G6 consent/dry-run/log/purge/offline checks) in repo-check and run.sh
+  30. evals check.sh gate (#498): tests/test_evals_check_sh.py copies a suite
+     to a tempdir and asserts the gate rejects max_turns/runs prefix values
+     and pt-BR prompt violations (allowlist, limits, allowed_tools without
+     Write/Edit, safe/route tag, lang-pt, en/pt kind mismatch) naming the
+     suite/case/field
   Python 3.9+ standard library only.
 """
 import ast
@@ -1453,6 +1458,14 @@ def check_eval_grader_parity():
         fail(msg)
 
 
+def check_evals_check_sh():
+    """Synthetic fixtures for the evals check.sh gate (#498)."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_evals_check_sh
+    for msg in test_evals_check_sh.run_all():
+        fail(msg)
+
+
 def check_skill_context():
     """SKILL-CONTEXT (#248, #330): lean SKILL.md bodies with progressive disclosure.
 
@@ -2161,6 +2174,7 @@ def main():
     check_shared_copies()
     check_shared_evals()
     check_eval_grader_parity()
+    check_evals_check_sh()
     check_doctor()
     check_shared_cache()
     check_incremental_state()

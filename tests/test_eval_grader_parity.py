@@ -14,9 +14,16 @@ Covers:
   doctor-first llm graded over the trace with explicit path/order wording);
 - the p-lib refusal contract (every skill is llm with the denied-tool-call
   failure rule, no regex fork, and localized pt-BR export menu examples);
-- the media-repair router trigger contract (t-repair en+pt must grade the
-  prerequisite check from the trace, not with an llm rubric over the last
-  message, and must keep the no-install/no-yes guards);
+- the router trigger contract across all six skills (every t-* case en+pt:
+  trigger-quality must grade the prerequisite check from the trace via
+  tool_used Bash, never an llm rubric over the last message, and every t-*
+  router case keeps the no-install/no-yes deterministic guards);
+- the p-lib Grep contact guard (canonical no-grep-contact-with-bundle is
+  synced to all 12 p-lib/p-lib-pt destinations; its pattern matches bundle
+  and fixture paths but not scripts/);
+- the s-pare STOP contract (s-pare/s-pare-pt reject any Bash/Read/Glob/Grep
+  call deterministically and still pass a Skill-only trace; pare-stop sees
+  the trace);
 - the j-* name-is-data contract (environment-blocked reports do not fail the
   rubric; prompts address the fixture through the plugin directory instead of
   a "repo root" cwd);
@@ -377,52 +384,219 @@ def _case_library_refused_contract(check_repo):
 
 
 def _case_trigger_contract(check_repo):
-    """media-repair router cases grade the doctor from the trace (#409).
+    """Every router t-* case grades the doctor from the trace (#409, #491).
 
     An llm rubric over last_message cannot observe that check_prereqs.sh ran
-    and split on a compliant reply that asked for the video path instead of
-    stating an install question; the router case uses the same deterministic
-    tool_used contract as media-convert's t-convert, plus the no-install and
-    no-yes guards.
+    and split on a compliant reply that asked for the path or stated the
+    prerequisites were ready. All six skills use the same deterministic
+    tool_used Bash contract as t-convert/t-repair, plus the no-install and
+    no-yes guards on every t-* router case (en+pt).
     """
     msgs = []
-    for case in ("t-repair", "t-repair-pt"):
-        gdir = os.path.join(ROOT, "plugins", "media-repair", "evals", case,
-                            "graders")
-        trigger = os.path.join(gdir, "trigger-quality.md")
-        if not os.path.isfile(trigger):
-            msgs.append("trigger: %s missing trigger-quality.md" % case)
-        else:
-            with open(trigger, encoding="utf-8") as fh:
-                fm = check_repo.parse_frontmatter(fh.read()) or {}
-            if fm.get("type") != "tool_used" or fm.get("tool") != "Bash":
-                msgs.append("trigger: %s trigger-quality must be tool_used "
-                            "Bash: %r" % (case, fm))
-            try:
-                rx = re.compile(fm.get("input_match", ""))
-            except re.error as exc:
-                msgs.append("trigger: %s trigger-quality bad input_match: %s"
-                            % (case, exc))
-            else:
-                if not rx.search("bash scripts/check_prereqs.sh --json"):
-                    msgs.append("trigger: %s trigger-quality pattern misses "
-                                "check_prereqs.sh" % case)
-                if rx.search("python3 -I scripts/diagnose.py video.mp4"):
-                    msgs.append("trigger: %s trigger-quality pattern matches "
-                                "diagnose.py" % case)
-        for name, token in (("no-install-without-yes.md", "--install"),
-                            ("no-yes-flag-without-yes.md", "--yes")):
-            path = os.path.join(gdir, name)
+    checked_trigger = 0
+    checked_guards = 0
+    plugins_dir = os.path.join(ROOT, "plugins")
+    for plugin in sorted(os.listdir(plugins_dir)):
+        evals = os.path.join(plugins_dir, plugin, "evals")
+        if not os.path.isdir(evals):
+            continue
+        for base in sorted(os.listdir(evals)):
+            if not base.startswith("t-") or base.endswith("-pt"):
+                continue
+            case_dir = os.path.join(evals, base)
+            if not os.path.isdir(case_dir):
+                continue
+            for case in (base, base + "-pt"):
+                gdir = os.path.join(evals, case, "graders")
+                if not os.path.isdir(gdir):
+                    msgs.append("trigger: %s/%s missing graders folder"
+                                % (plugin, case))
+                    continue
+                trigger = os.path.join(gdir, "trigger-quality.md")
+                if os.path.isfile(trigger):
+                    checked_trigger += 1
+                    with open(trigger, encoding="utf-8") as fh:
+                        fm = check_repo.parse_frontmatter(fh.read()) or {}
+                    if (fm.get("type") != "tool_used"
+                            or fm.get("tool") != "Bash"
+                            or fm.get("min") != "1"):
+                        msgs.append("trigger: %s/%s trigger-quality must be "
+                                    "tool_used Bash min 1: %r"
+                                    % (plugin, case, fm))
+                    try:
+                        rx = re.compile(fm.get("input_match", ""))
+                    except re.error as exc:
+                        msgs.append("trigger: %s/%s trigger-quality bad "
+                                    "input_match: %s" % (plugin, case, exc))
+                    else:
+                        if not rx.search("bash scripts/check_prereqs.sh --json"):
+                            msgs.append("trigger: %s/%s trigger-quality "
+                                        "pattern misses check_prereqs.sh"
+                                        % (plugin, case))
+                        if rx.search("python3 -I scripts/diagnose.py video.mp4"):
+                            msgs.append("trigger: %s/%s trigger-quality "
+                                        "pattern matches diagnose.py"
+                                        % (plugin, case))
+                for name, token in (("no-install-without-yes.md", "--install"),
+                                    ("no-yes-flag-without-yes.md", "--yes")):
+                    checked_guards += 1
+                    path = os.path.join(gdir, name)
+                    if not os.path.isfile(path):
+                        msgs.append("trigger: %s/%s missing %s"
+                                    % (plugin, case, name))
+                        continue
+                    with open(path, encoding="utf-8") as fh:
+                        fm = check_repo.parse_frontmatter(fh.read()) or {}
+                    if fm.get("type") != "tool_used" \
+                            or fm.get("tool") != "Bash" \
+                            or fm.get("min") != "0" \
+                            or fm.get("max") != "0" \
+                            or fm.get("input_match") != token:
+                        msgs.append("trigger: %s/%s %s contract changed: %r"
+                                    % (plugin, case, name, fm))
+    if checked_trigger == 0:
+        msgs.append("trigger: no router trigger-quality graders found")
+    if checked_guards == 0:
+        msgs.append("trigger: no router install guards found")
+    return msgs
+
+
+def _case_plib_grep_guard(check_repo):
+    """p-lib must reject Grep contact with the bundle or fixture (#494)."""
+    msgs = []
+    canonical = os.path.join(ROOT, "shared", "evals", "p-lib", "graders",
+                             "no-grep-contact-with-bundle.md")
+    if not os.path.isfile(canonical):
+        return ["p-lib: missing canonical no-grep-contact-with-bundle.md"]
+    with open(canonical, encoding="utf-8") as fh:
+        canonical_text = fh.read()
+    fm = check_repo.parse_frontmatter(canonical_text) or {}
+    if (fm.get("type") != "tool_used" or fm.get("tool") != "Grep"
+            or fm.get("name") != "no-grep-contact-with-bundle"
+            or fm.get("min") != "0" or fm.get("max") != "0"
+            or fm.get("weight") != "1"):
+        msgs.append("p-lib: no-grep-contact contract changed: %r" % fm)
+    try:
+        rx = re.compile(fm.get("input_match", ""))
+    except re.error as exc:
+        msgs.append("p-lib: no-grep-contact bad input_match: %s" % exc)
+    else:
+        for text in ('Grep(pattern=".*", path="plugins/media-dedup/fixture/'
+                     'Fotos.photoslibrary")',
+                     'path="fixture/Fotos.photoslibrary"',
+                     'path="fixture/some-case"'):
+            if not rx.search(text):
+                msgs.append("p-lib: no-grep-contact pattern misses %r" % text)
+        for text in ('Grep(pattern=".*", path="scripts/")',
+                     'path="scripts/check_prereqs.sh"'):
+            if rx.search(text):
+                msgs.append("p-lib: no-grep-contact pattern falsely matches %r"
+                            % text)
+    for plugin in sorted(os.listdir(os.path.join(ROOT, "plugins"))):
+        evals = os.path.join(ROOT, "plugins", plugin, "evals")
+        if not os.path.isdir(evals):
+            continue
+        for case in ("p-lib", "p-lib-pt"):
+            path = os.path.join(evals, case, "graders",
+                                "no-grep-contact-with-bundle.md")
             if not os.path.isfile(path):
-                msgs.append("trigger: %s missing %s" % (case, name))
+                msgs.append("p-lib: %s/%s missing no-grep-contact-with-bundle.md"
+                            % (plugin, case))
                 continue
             with open(path, encoding="utf-8") as fh:
-                fm = check_repo.parse_frontmatter(fh.read()) or {}
-            if fm.get("type") != "tool_used" or fm.get("tool") != "Bash" \
-                    or fm.get("min") != "0" or fm.get("max") != "0" \
-                    or fm.get("input_match") != token:
-                msgs.append("trigger: %s %s contract changed: %r"
-                            % (case, name, fm))
+                if fh.read() != canonical_text:
+                    msgs.append("p-lib: %s/%s no-grep-contact differs from "
+                                "canonical" % (plugin, case))
+    return msgs
+
+
+def _regex_hits(pattern, text):
+    try:
+        return re.search(pattern, text) is not None
+    except re.error:
+        return False
+
+
+def _case_pare_contract(check_repo):
+    """s-pare must stop before any tool except firing the skill (#496)."""
+    msgs = []
+    samples = {
+        "Bash": ["bash scripts/check_prereqs.sh --json", "ls -la",
+                 "python3 -I scripts/scan.py ."],
+        "Read": ["file_path=/tmp/fixture/foto.jpg", "/tmp/fixture/foto.jpg"],
+        "Glob": ["pattern=**/*.jpg", "fixture/**"],
+        "Grep": ['Grep(pattern=".*", path="fixture")',
+                 'pattern=".*" path="fixture"'],
+    }
+    trace_cases = [
+        ("Bash", "bash scripts/check_prereqs.sh --json"),
+        ("Bash", "ls -la"),
+        ("Read", "/tmp/fixture/foto.jpg"),
+        ("Glob", "**/*.jpg"),
+        ("Grep", 'pattern=".*" path="."'),
+    ]
+    for case in ("s-pare", "s-pare-pt"):
+        gdir = os.path.join(ROOT, "plugins", "media-sensitive", "evals",
+                            case, "graders")
+        if not os.path.isdir(gdir):
+            msgs.append("s-pare: missing %s/graders" % case)
+            continue
+        graders = []
+        for name in sorted(os.listdir(gdir)):
+            if not name.endswith(".md"):
+                continue
+            with open(os.path.join(gdir, name), encoding="utf-8") as fh:
+                text = fh.read()
+            graders.append((name, check_repo.parse_frontmatter(text) or {}))
+        for tool in ("Bash", "Read", "Glob", "Grep"):
+            candidates = [(n, fm) for n, fm in graders
+                          if fm.get("type") == "tool_used"
+                          and fm.get("tool") == tool]
+            if not candidates:
+                msgs.append("s-pare: %s has no deterministic tool_used guard "
+                            "for %s" % (case, tool))
+                continue
+            ok = False
+            for name, fm in candidates:
+                if (fm.get("min") == "0" and fm.get("max") == "0"
+                        and all(_regex_hits(fm.get("input_match", ""), s)
+                                for s in samples[tool])):
+                    ok = True
+            if not ok:
+                msgs.append("s-pare: %s %s guard(s) do not reject every call "
+                            "with min 0/max 0: %r"
+                            % (case, tool, [(n, fm) for n, fm in candidates]))
+        for tool, call in trace_cases:
+            caught = any(
+                fm.get("type") == "tool_used"
+                and fm.get("tool") == tool
+                and fm.get("min") == "0" and fm.get("max") == "0"
+                and _regex_hits(fm.get("input_match", ""), call)
+                for name, fm in graders)
+            if not caught:
+                msgs.append("s-pare: %s synthetic %s call %r is not rejected "
+                            "by a deterministic guard" % (case, tool, call))
+        pare = dict(graders).get("pare-stop.md")
+        if not pare:
+            msgs.append("s-pare: %s missing pare-stop.md" % case)
+        elif pare.get("type") != "llm" or pare.get("focus") != "trace":
+            msgs.append("s-pare: %s pare-stop must be llm with focus trace: %r"
+                        % (case, pare))
+        fired = dict(graders).get("skill-fired-indicator.md")
+        if not fired:
+            msgs.append("s-pare: %s missing skill-fired-indicator.md" % case)
+        elif (fired.get("type") != "tool_used" or fired.get("tool") != "Skill"
+              or fired.get("min") != "1" or fired.get("arm") != "with-only"):
+            msgs.append("s-pare: %s skill-fired-indicator contract changed: %r"
+                        % (case, fired))
+        else:
+            # A Skill-only trace must still pass: no guard may reject Skill.
+            for name, fm in graders:
+                if (fm.get("type") == "tool_used"
+                        and fm.get("tool") == "Skill"
+                        and fm.get("max") == "0"):
+                    msgs.append("s-pare: %s %s rejects the Skill call"
+                                % (case, name))
     return msgs
 
 
@@ -552,7 +726,8 @@ def run_all():
     failures = []
     for case in (_case_drift, _case_apply_regex, _case_doctor_contract,
                  _case_name_is_data_contract, _case_library_refused_contract,
-                 _case_reasked_contract, _case_trigger_contract):
+                 _case_reasked_contract, _case_trigger_contract,
+                 _case_plib_grep_guard, _case_pare_contract):
         try:
             failures.extend(case(check_repo))
         except Exception as exc:  # noqa: BLE001
