@@ -3153,7 +3153,7 @@ def test_undo_533_partial_convert(base):
     tok = token_of(p)
     req(bool(tok), "#533 convert dry-run printed token")
     p = con("apply", "--state", state, "convert", "--confirm", tok)
-    jl = os.path.join(state, "plans", "05-convert", "journal.jsonl")
+    jl = os.path.join(state, "plans", "04-convert", "journal.jsonl")
     with open(jl, encoding="utf-8") as fh:
         recs = [json.loads(x) for x in fh if x.strip()]
     statuses = [r.get("status") for r in recs if r.get("op") == "convert"]

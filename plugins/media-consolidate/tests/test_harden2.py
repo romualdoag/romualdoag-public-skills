@@ -1251,6 +1251,7 @@ class ConsPartialUndo(unittest.TestCase):
             cfg.update(extra_cfg)
         state = {"schema": 1, "tool": "media-consolidate", "version": "1.0.0",
                  "created": "never", "updated": "never", "config": cfg,
+                 "stage_order": con.STAGE_ORDER,
                  "siblings": {}, "tool_versions": {}, "stages": stages}
         with open(os.path.join(state_dir, "consolidate.json"), "w",
                   encoding="utf-8") as fh:
@@ -1354,7 +1355,7 @@ class ConsPartialUndo(unittest.TestCase):
         dest = os.path.join(base, "dest", "2020")
         os.makedirs(dest)
         _write(os.path.join(dest, "clip.avi"), "x")
-        pdir = os.path.join(base, "state", "plans", "05-convert")
+        pdir = os.path.join(base, "state", "plans", "04-convert")
         os.makedirs(pdir)
         with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
             json.dump({"version": 1, "tool_versions": {}, "items": []}, fh)
@@ -1380,7 +1381,7 @@ class ConsPartialUndo(unittest.TestCase):
             "status": "dry-run",
             "scan": {"at": "never", "counts": {"done": 0}},
             "dry_run": {"at": "never", "token": token,
-                        "output": "plans/05-convert/dryrun.txt"},
+                        "output": "plans/04-convert/dryrun.txt"},
             "dry_run_argv": [sys.executable, "-c", code]}
         state_dir = self._write_state(base, stages)
         p = self._run_con("apply", "--state", state_dir, "convert", "--confirm", token)
@@ -1414,7 +1415,7 @@ class ConsPartialUndo(unittest.TestCase):
             fh.write(conv_bytes)
         with open(backup, "wb") as fh:
             fh.write(orig_bytes)
-        pdir = os.path.join(base, "state", "plans", "05-convert")
+        pdir = os.path.join(base, "state", "plans", "04-convert")
         os.makedirs(pdir)
         rec = {"op": "convert", "id": "000001", "status": "done",
                "mode": "replace", "src": target, "target": target,
@@ -1451,7 +1452,7 @@ class ConsPartialUndo(unittest.TestCase):
             fh.write(b"user-edited")
         with open(backup2, "wb") as fh:
             fh.write(orig_bytes)
-        pdir2 = os.path.join(base2, "state", "plans", "05-convert")
+        pdir2 = os.path.join(base2, "state", "plans", "04-convert")
         os.makedirs(pdir2)
         rec2 = dict(rec, src=target2, target=target2, backup=backup2)
         with open(os.path.join(pdir2, "journal.jsonl"), "w", encoding="utf-8") as fh:
