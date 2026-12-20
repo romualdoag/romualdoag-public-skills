@@ -67,7 +67,21 @@ case "${EVENT:-}" in
       *)
         [ -n "${BASE_SHA:-}" ] && [ -n "${HEAD_SHA:-}" ] \
           || { echo "detect.sh: BASE_SHA/HEAD_SHA required for pull_request" >&2; exit 1; }
-        changed="$(git diff --name-only "$BASE_SHA...$HEAD_SHA" 2>/dev/null || true)"
+        # Fail closed (#500): an invalid/missing commit (stale SHA, shallow
+        # checkout, force-push) must fail detect instead of looking like an
+        # empty diff -> plugins=[] -> all suites skipped with a green ci-gate.
+        for pair in "BASE_SHA=${BASE_SHA}" "HEAD_SHA=${HEAD_SHA}"; do
+          name="${pair%%=*}"
+          sha="${pair#*=}"
+          if ! git cat-file -e "${sha}^{commit}" 2>/dev/null; then
+            echo "detect.sh: ${name} is not a commit in this checkout: ${sha}" >&2
+            exit 1
+          fi
+        done
+        if ! changed="$(git diff --name-only "$BASE_SHA...$HEAD_SHA")"; then
+          echo "detect.sh: git diff failed for ${BASE_SHA}...${HEAD_SHA} (refusing to guess scope)" >&2
+          exit 1
+        fi
         if [ -z "$changed" ]; then
           plugins="" # empty diff (e.g. label-only event): repo-check alone covers it
         else
