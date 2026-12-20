@@ -370,6 +370,14 @@ def main(argv=None):
         return EXIT_USAGE
     print("space-plan: %s plan (%d file(s), %.1f GiB planned; %s)"
           % (kind, need.files, _gb(need.planned), extra))
+    if kind == "convert":
+        work = [it for it in plan.get("items", [])
+                if it.get("class") in CONVERT_WORK_CLASSES]
+        total_src = sum(it.get("size") or 0 for it in work)
+        total_out = total_src  # plan-time estimate: source size
+        print("convert preflight: backups kept until release %.1f GiB; converted outputs "
+              "after release %.1f GiB (estimated from source size; net target change %+.1f GiB)"
+              % (_gb(total_src), _gb(total_out), _gb(total_out - total_src)))
     totals = need.need()
     short = []
     if not totals:

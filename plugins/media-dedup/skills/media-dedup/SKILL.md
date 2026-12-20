@@ -220,10 +220,10 @@ to the keeper.
 Quarantine is reversible; releasing is not. Run the dry run first, show the list and token,
 and only after an explicit yes confirm:
 ```bash
-python3 -I scripts/apply.py --release-quarantine --journal PLAN_DIR/journal.jsonl [--yes --confirm TOKEN] [--include-same | --tiers exact,same] [--only PATH]
+python3 -I scripts/apply.py --release-quarantine --journal PLAN_DIR/journal.jsonl [--yes --confirm TOKEN] [--include-same | --tiers exact,same] [--only PATH] [--keeper-map FILE]
 ```
 Default is dry run and `exact` only; every file/keeper must match its journaled/planned
-SHA-256 and the path must be in the journal, otherwise nothing is released (exit 1). Details:
+SHA-256 and the path must be in the journal, otherwise nothing is released (exit 1); `--keeper-map FILE` resolves a keeper moved/converted by a sibling stage (SHA-256 still enforced). Details:
 [references/release.md](references/release.md).
 
 ### 5. Undo (if asked)

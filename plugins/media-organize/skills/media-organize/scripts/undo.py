@@ -2,6 +2,11 @@
 """Revert what apply.py did, using its journal.
 
 Usage: python3 -I undo.py PLAN_DIR/journal.jsonl [--dry-run] [--jobs N]
+                      [--kept-map FILE]
+
+--kept-map FILE (consolidate #546): JSON {organized_dst: current_path} for
+items a later release left converted; when the organized dst is gone the
+current converted file is moved back to the source path (listed if occupied).
 
 --jobs N (default: CPUs; 1 = serial): revert up to N records in parallel
 (threads). Records are independent (own src/dst); results are collected in
@@ -176,7 +181,7 @@ class _Heartbeat:
         return False
 
 
-def _undo_record(r, dry):
+def _undo_record(r, dry, kept_map=None):
     """Revert one journal record (worker: no prints, no journal writes).
 
     Returns (kind, payload): ("gone", None) when the copy is already gone,
@@ -185,25 +190,30 @@ def _undo_record(r, dry):
     empty-folder cleanup.
     """
     dst, src = r["dst"], r["src"]
-    if not os.path.exists(dst):
+    actual = dst
+    if not os.path.exists(dst) and kept_map:
+        mapped = kept_map.get(os.path.normcase(os.path.abspath(dst)))
+        if mapped and os.path.exists(mapped):
+            actual = mapped
+    if not os.path.exists(actual):
         return "gone", None
     if r["mode"] == "move":
         if os.path.lexists(src):
             return "kept", f"original path is occupied, left in place: {dst}"
         if dry:
-            return "dry", f"[dry-run] move back {dst} -> {src}"
+            return "dry", f"[dry-run] move back {actual} -> {src}"
         os.makedirs(os.path.dirname(src), exist_ok=True)
-        shutil.move(dst, src)
+        shutil.move(actual, src)
         _kill_hit()
     else:
-        if sha256(dst) != r["sha256"]:
-            return "kept", f"changed after copy, kept: {dst}"
+        if sha256(actual) != r["sha256"]:
+            return "kept", f"changed after copy, kept: {actual}"
         if dry:
-            return "dry", f"[dry-run] remove copy {dst}"
-        os.remove(dst)
+            return "dry", f"[dry-run] remove copy {actual}"
+        os.remove(actual)
         _kill_hit()
-    return "ok", (os.path.dirname(dst),
-                  os.path.abspath(r.get("dest_root") or os.path.dirname(dst)))
+    return "ok", (os.path.dirname(actual),
+                  os.path.abspath(r.get("dest_root") or os.path.dirname(actual)))
 
 
 def sha256(path):
@@ -359,8 +369,8 @@ def main():
         if _skip:
             _skip = False
             continue
-        if tok == "--jobs":
-            _skip = True  # its integer value follows; validated in _parse_jobs
+        if tok in ("--jobs", "--kept-map"):
+            _skip = True  # its value follows
             continue
         if tok.startswith("--") and tok != "--dry-run":
             print("unknown option %s" % tok, file=sys.stderr)
@@ -368,6 +378,19 @@ def main():
     journal = os.path.abspath(sys.argv[1])
     dry = "--dry-run" in sys.argv
     jobs = _parse_jobs(sys.argv[1:])
+    kept_map = {}
+    if "--kept-map" in sys.argv[2:]:
+        try:
+            km_path = sys.argv[sys.argv.index("--kept-map") + 1]
+            with open(km_path, encoding="utf-8") as fh:
+                raw_map = json.load(fh)
+            if not isinstance(raw_map, dict):
+                raise ValueError("kept map must be a JSON object")
+            for k, v in raw_map.items():
+                if isinstance(k, str) and isinstance(v, str) and k and v:
+                    kept_map[os.path.normcase(os.path.abspath(k))] = v
+        except (IndexError, OSError, ValueError) as exc:
+            _usage("cannot read --kept-map: %s" % exc)
     try:
         recs = [json.loads(l) for l in open(journal, encoding="utf-8") if l.strip()]
     except (OSError, ValueError) as exc:
@@ -445,10 +468,10 @@ def main():
             if jobs > 1 and len(ordered) > 1:
                 with ThreadPoolExecutor(max_workers=min(jobs, len(ordered)),
                                         thread_name_prefix="undo") as ex:
-                    futs = [ex.submit(_undo_record, r, dry) for r in ordered]
+                    futs = [ex.submit(_undo_record, r, dry, kept_map) for r in ordered]
                     results = [f.result() for f in futs]
             else:
-                results = [_undo_record(r, dry) for r in ordered]
+                results = [_undo_record(r, dry, kept_map) for r in ordered]
 
         def _journal_undo(dst):
             if jf is not None:

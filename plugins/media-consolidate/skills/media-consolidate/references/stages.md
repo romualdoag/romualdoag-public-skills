@@ -117,8 +117,18 @@ original to its pre-organize path. Explicit budgeted batches:
 `dry-run/apply convert --max-new-bytes SIZE` selects the next subset of items
 (own dry-run/token per batch; never automatic, not in the passthrough
 allowlist). `release --what convert-backup` has its own dry-run/confirm token
-(journaled `done` items, target + backup SHA-256 still matching, warned items
-need `--include-warned`) and runs only after the conversion was accepted.
+and delegates to media-convert's `--release-backup` (journaled `done` items,
+target + backup SHA-256 still matching; only quality/parity/structure warnings
+block, `size_grew` is information; `--include-warned` overrides) and runs only
+after the conversion was accepted. `release --what duplicates` delegates to
+media-dedup's `--release-quarantine` with a keeper map made from the organize
+and convert journals (keeper moved/renamed; converted keeper checked by source
+and target hashes; refused when the keeper changed, is gone or its original
+backup was released). Both print real MiB/GiB (`_size_str`) and explain the
+risk when sensitive is applied (counts only, #519). After a release, undo skips
+those known-final items (`1 item was released and stays converted`) and still
+undoes every earlier stage; organize moves a released converted file back to
+its original folder (listed if occupied).
 
 ## 5 sensitive (P-U3: runs last, #519, asks before installs)
 

@@ -46,7 +46,7 @@ Stage contracts, fingerprints, undo order and the test plan live in the skill:
    dry-run summary/token was shown: do not run `apply`/`--confirm`; restate what the yes authorizes (stage, action, counts) and ask again for an explicit yes.
    A user-quoted token is not approval; only your own dry-run's token binds (first 8 hex of SHA-256(plan bytes + dry-run bytes + stage name)).
 4. **Never invent data.** Uncertain files go to a review list for the user.
-5. **Undo is strictly reverse**: sensitive -> convert -> organize -> dedup (also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)), stopping at the first refused stage; convert undo is refused while sensitive is applied.
+5. **Undo is strictly reverse**: sensitive -> convert -> organize -> dedup (also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)), stopping at the first refused stage; an item whose original backup was released is skipped (it stays converted) and never blocks the earlier stages; convert undo is refused while sensitive is applied.
 6. **Refuse `*.photoslibrary` from the path name alone** anywhere (source, reference, work, dest): refuse BEFORE any tool runs - never locate, list, stat, glob, grep, read or search for the bundle or its parent folder (no Read/Glob/Grep/Bash at all; the path text is enough), give the export steps (Photos > File > Export > Export Unmodified Originals with Export IPTC as XMP, or `osxphotos export`), propose nothing inside it; also refuse stale plans, changed inputs (exit 5) and token mismatches (exit 6).
 7. **Prerequisite check first**: on macOS/Linux/WSL/Git Bash run `bash scripts/check_prereqs.sh --json` before asking for paths; native Windows without bash follows `references/quickstart-windows.md` (manual `py --version`, `ffmpeg -version`, `exiftool -ver` check), show what is missing and the install plan, ask before any install;
    after `init`, `consolidate.py doctor --state STATE` merges the sibling reports (one install plan, one yes), except the sensitive models/venv (own consent at that stage). A doctor without bash fails closed (`doctor_ran: false`, `required_ok: false`, exit 1) — never treat it as verified.
@@ -112,7 +112,7 @@ social-stamp (dedup sub-step) - after showing the full dry-run list of the N `co
 approve dates (overrides) -> re-scan -> apply? convert - accept the recorded defaults (replace, AAC, keep interlaced, warn on low quality)?
 sensitive - model download consent (AGPL disclosed), disposition (rename pre-selected), tiers.
 
-10. **Final report**: counts per stage (dedup includes the social-stamp sub-step counts), where journals are, what can be undone, `space_used` (bytes/files for `_duplicados/`, convert backup, working area and how to free each), what the user may delete by hand later (`WORK`, `_duplicados`, `_social_stamp`, `media-convert-backup`) - and that nothing was deleted.
+10. **Final report**: counts per stage (dedup includes the social-stamp sub-step counts), where journals are, what can be undone, `space_used` (bytes/files for `_duplicados/`, convert backup, working area and how to free each with the explicit `release` commands), what the user may delete by hand later (`WORK`, `_social_stamp`), and that nothing was deleted.
 
 ## Reference
 
@@ -122,8 +122,9 @@ consolidate.py accept --state STATE STAGE   # after apply exit 3: record decisio
 consolidate.py rescan --state STATE STAGE [stage options] [--quiet]
 consolidate.py undo --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
 # bare `undo --to STAGE` dry-runs (default); only `--confirm` mutates; convert undo refused while sensitive is applied.
-consolidate.py release --state STATE --what convert-backup [--include-warned] [--dry-run] [--confirm TOKEN]
-# explicit release of convert backups: own dry-run/token, SHA-checked, never automatic.
+consolidate.py release --state STATE --what convert-backup|duplicates [--include-warned] [--dry-run] [--confirm TOKEN]
+# explicit release (dry-run/token, SHA-checked, never automatic) through the convert/dedup
+# releases; dedup keeper follows organize/convert journals; released items stay and undo skips them.
 # The token binds the sibling journal SHA-256s: a journal changed or deleted
 # since the dry-run is refused (exit 6) before any change. A 0-item convert
 # apply writes no journal (nothing to revert); legacy pending_undo records

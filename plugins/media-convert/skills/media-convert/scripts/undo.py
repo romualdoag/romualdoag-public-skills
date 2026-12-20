@@ -702,10 +702,29 @@ def main(argv=None):
     ordered = list(reversed(todo))  # newest first, like the serial loop below
     refused = 0
     rel = io_.release_states(recs)
+    # Backward compatibility: older consolidate releases recorded the same
+    # state in plans/04-convert/release.jsonl instead of the convert journal.
+    legacy_rel = {}
+    legacy_path = os.path.join(plan_dir, "release.jsonl")
+    if os.path.isfile(legacy_path):
+        try:
+            with open(legacy_path, encoding="utf-8") as fh:
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    try:
+                        lr = json.loads(line)
+                    except ValueError:
+                        continue
+                    if lr.get("op") == "release" and lr.get("id") is not None \
+                            and lr.get("status") in ("releasing", "released"):
+                        legacy_rel[str(lr["id"])] = lr
+        except OSError:
+            pass
 
     def _released(rec):
         """True when a release deleted this item's original backup (incl. kill during release)."""
-        r = rel.get(rec.get("id"))
+        r = rel.get(rec.get("id")) or legacy_rel.get(str(rec.get("id")))
         if not r:
             return False
         if r.get("status") == "released":
@@ -718,9 +737,13 @@ def main(argv=None):
     released_items = [r for r in ordered if _released(r)]
     ordered = [r for r in ordered if not _released(r)]
     for rec in released_items:
-        print("[%s] refused: original backup was released (permanently deleted); cannot restore"
+        print("[%s] released: original backup was released earlier; converted file stays"
               % rec["id"])
-        refused += 1
+    if released_items:
+        if len(released_items) == 1:
+            print("1 item was released and stays converted")
+        else:
+            print("%d items were released and stay converted" % len(released_items))
 
     def _note_undone(rec):
         io_.append_journal(plan_dir, {"op": "undo", "id": rec["id"], "status": "undone", "src": rec["src"],

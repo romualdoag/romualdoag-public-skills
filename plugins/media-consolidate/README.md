@@ -54,15 +54,18 @@ apply --confirm TOKEN -> ... -> report
   licença AGPL), nunca analisa Live Photos nem HEIC, e nunca apaga nada
   (purga é proibida aqui; só na skill media-sensitive, com dupla confirmação).
 - **Desfazer é na ordem inversa** (sensitive -> convert -> organize -> dedup)
-  e para na primeira etapa que recusar uma unidade; não se desfaz convert com
-  sensitive aplicado (desfaça sensitive primeiro).
+  e para na primeira etapa que recusar uma unidade; itens já liberados ficam
+  como estão (convertido ou apagado) e não bloqueiam as etapas anteriores;
+  não se desfaz convert com sensitive aplicado (desfaça sensitive primeiro).
 - **Espaço livre**: o `init` e cada `scan` mostram, por volume, o livre agora,
   o pico extra e o que fica usado no fim (estimativa no init, exato após o scan);
   sem espaço, recusa antes de mudar qualquer coisa (1 GiB de margem). Convert pode
-  rodar em lotes por orçamento (`dry-run/apply convert --max-new-bytes SIZE`) e o
-  backup do convert é liberado só por ação explícita `release` com token próprio.
-  O `report` mostra o espaço usado por `_duplicados/`, backup e área de trabalho e
-  como liberar cada um.
+  rodar em lotes por orçamento (`dry-run/apply convert --max-new-bytes SIZE`); o
+  backup do convert e os duplicados de `_duplicados/` são liberados só por ação
+  explícita `release --what convert-backup` / `release --what duplicates` (dry-run
+  e token próprios; o keeper é achado pelos journals, SHA-256 conferido; o aviso
+  de tamanho em MiB/GiB é real) e a liberação não é automática. O `report` mostra o
+  espaço usado por `_duplicados/`, backup e área de trabalho e como liberar cada um.
 
 ## Dependências (skills irmãs)
 

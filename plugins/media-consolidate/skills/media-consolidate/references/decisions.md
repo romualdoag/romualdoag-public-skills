@@ -26,6 +26,15 @@ explicit yes.
   scan (exact), per volume: free now, peak extra, bytes that stay used at the end.
   Insufficient disk is refused before any change. Convert budgeted batches and the
   convert-backup release are explicit actions with their own token, never automatic.
+- **Release flow (#546)**: the convert forecast shows both the backups kept until
+  release and the converted output estimate after release. `release --what
+  duplicates` and `--what convert-backup` delegate to the sibling releases; a
+  duplicate is only released after the keeper is resolved through organize/convert
+  and its SHA-256 matches (converted keeper via backup, target hash checked;
+  released backup when it is the last copy refuses). `size_grew` is information;
+  quality/parity/structure warnings need `--include-warned`. A released item is a
+  known final state: undo skips it, reports what stays converted, and continues
+  through the earlier stages (organize moves a kept converted file back).
 
 Pipeline order (each stage needs the previous one done):
 

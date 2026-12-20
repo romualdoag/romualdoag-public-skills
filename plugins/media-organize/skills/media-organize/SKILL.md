@@ -193,7 +193,7 @@ Re-running continues where it stopped.
 
 ### 5. Undo (if asked)
 ```bash
-python3 -I scripts/undo.py PLAN_DIR/journal.jsonl [--dry-run]
+python3 -I scripts/undo.py PLAN_DIR/journal.jsonl [--dry-run] [--kept-map FILE]
 ```
 
 ### 6. Report

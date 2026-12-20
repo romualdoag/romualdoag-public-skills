@@ -736,6 +736,20 @@ def _release_records(recs):
     return rel
 
 
+def _load_keeper_map(path):
+    """Load consolidate's keeper path map: original keeper -> current path/entry."""
+    with open(path, encoding="utf-8") as fh:
+        raw = json.load(fh)
+    if not isinstance(raw, dict):
+        raise ValueError("keeper map must be a JSON object")
+    out = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or not key:
+            raise ValueError("keeper map keys must be non-empty paths")
+        out[os.path.normcase(os.path.abspath(key))] = val
+    return out
+
+
 def release_quarantine(a):
     """Permanently free space used by quarantined duplicates (separate, explicit step).
 
@@ -743,8 +757,10 @@ def release_quarantine(a):
     files the journal recorded as quarantined are candidates; exact groups only
     unless `same` is requested. Each file's keeper must still exist with the
     planned SHA-256 and the quarantined file must still match its journaled
-    SHA-256; otherwise nothing is released. Every release is journaled before the
-    file is unlinked, so undo.py reports what can no longer be restored.
+    SHA-256; otherwise nothing is released. `--keeper-map FILE` resolves a
+    keeper moved/renamed by a sibling stage (consolidate's organize/convert
+    journals); the SHA-256 rule is unchanged. Every release is journaled before
+    the file is unlinked, so undo.py reports what can no longer be restored.
     """
     if not a.journal:
         sys.exit("--release-quarantine needs --journal FILE")
@@ -752,6 +768,14 @@ def release_quarantine(a):
         sys.exit("--dry-run and --yes are mutually exclusive")
     journal = os.path.abspath(a.journal)
     ml.refuse_if_photos_library(journal, what="--journal")
+    keeper_map = {}
+    if getattr(a, "keeper_map", None):
+        km = os.path.abspath(a.keeper_map)
+        ml.refuse_if_photos_library(km, what="--keeper-map")
+        try:
+            keeper_map = _load_keeper_map(km)
+        except (OSError, ValueError) as exc:
+            sys.exit("--keeper-map: cannot read %s: %s" % (km, exc))
     if a.include_same:
         tiers = ["exact", "same"]
     else:
@@ -822,15 +846,46 @@ def release_quarantine(a):
         if not ksha:
             problems.append("journal record has no keeper SHA-256 (older apply journal), not released: %s" % dst)
             continue
+        original_keeper = keeper
+        if keeper_map and keeper:
+            entry = keeper_map.get(os.path.normcase(os.path.abspath(keeper)))
+            if isinstance(entry, dict) and (entry.get("unavailable") or entry.get("path") is None):
+                why = (entry.get("reason") or entry.get("unavailable")
+                       or "keeper is unavailable")
+                problems.append("keeper is unavailable, duplicate kept: %s (%s)"
+                                % (original_keeper, why))
+                continue
+            if isinstance(entry, str) and entry:
+                keeper = entry
+            elif isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"]:
+                keeper = entry["path"]
+        label = keeper if keeper == original_keeper else "%s (resolved from %s)" % (keeper, original_keeper)
+        # Review of #546: a wrong/malicious keeper map must never point the
+        # keeper at the duplicate itself (or an alias) nor into the quarantine
+        # tree, or the unlink would destroy the last copy.
+        qroot = r.get("quarantine_root")
+        try:
+            same = bool(keeper) and (os.path.normcase(os.path.abspath(keeper)) ==
+                                     os.path.normcase(os.path.abspath(dst)))
+            if not same and keeper and os.path.exists(keeper) and os.path.lexists(dst):
+                same = os.path.samefile(keeper, dst)
+        except OSError:
+            same = True  # cannot prove they differ: refuse
+        if same or not keeper:
+            problems.append("keeper resolves to the duplicate itself, not released: %s" % label)
+            continue
+        if qroot and ml.path_inside(os.path.abspath(keeper), os.path.abspath(qroot)):
+            problems.append("keeper is inside the quarantine tree, not released: %s" % label)
+            continue
         kp = _refuse_placeholder(keeper)
         if kp:
-            problems.append("keeper is a cloud placeholder, not released: %s" % keeper)
+            problems.append("keeper is a cloud placeholder, not released: %s" % label)
             continue
         if not keeper or not os.path.isfile(keeper):
-            problems.append("keeper is missing, duplicate kept: %s" % keeper)
+            problems.append("keeper is missing, duplicate kept: %s" % label)
             continue
         if sha256(keeper) != ksha:
-            problems.append("keeper changed since the scan, duplicate kept: %s" % keeper)
+            problems.append("keeper changed since the scan, duplicate kept: %s" % label)
             continue
         cands.append(r)
         seen_units.setdefault(r.get("unit"), []).append(r)
@@ -903,6 +958,9 @@ def main(argv=None):
                     help="release-quarantine: also allow tier same")
     ap.add_argument("--only", action="append", default=[],
                     help="release-quarantine: only this journaled path (repeatable)")
+    ap.add_argument("--keeper-map",
+                    help="release-quarantine: JSON mapping of original keeper paths to their "
+                         "current path (or {path, unavailable/reason}) from a sibling journal")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--confirm")
     a = ap.parse_args(argv)

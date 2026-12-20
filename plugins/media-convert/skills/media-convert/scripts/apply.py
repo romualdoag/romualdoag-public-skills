@@ -1852,14 +1852,58 @@ def release_kill_after():
         return None
 
 
+def _size_str(n):
+    n = float(n)
+    for unit, div in (("GiB", 1 << 30), ("MiB", 1 << 20), ("KiB", 1 << 10)):
+        if abs(n) >= div or unit == "KiB":
+            return "%.1f %s" % (n / div, unit)
+    return "%d B" % int(n)
+
+
+def _release_warning_reasons(rec):
+    """Blocking release warnings only: quality, parity or structure.
+
+    Growth warnings (`size_grew`, `remux_grew`) and encoder fallback notes say
+    nothing about quality and stay informational.
+    """
+    reasons = []
+    for w in rec.get("warnings") or []:
+        s = str(w)
+        low = s.lower()
+        if low.startswith("quality warning") or low.startswith("parity") \
+                or low.startswith("structural") or low.startswith("structure"):
+            reasons.append(s)
+    v = rec.get("verdicts") or {}
+    q = v.get("quality")
+    if q in ("warn", "fail") and not any("quality" in x.lower() for x in reasons):
+        reasons.append("quality warning: verdict %s" % q)
+    for key, label in (("parity", "parity"), ("structural", "structure")):
+        val = v.get(key)
+        if val not in (None, "PASS", "n/a") and not any(label in x.lower() for x in reasons):
+            reasons.append("%s warning: verdict %s" % (label, val))
+    return reasons
+
+
+def _release_warning_group(reasons):
+    low = " ".join(reasons).lower()
+    if "quality" in low:
+        return "quality warning"
+    if "parity" in low:
+        return "parity warning"
+    if "structural" in low or "structure" in low:
+        return "structure warning"
+    return "warning"
+
+
 def release_backup(a):
     """Permanently delete the backup originals of finished conversions (separate step).
 
     Dry-run by default: lists eligible items and prints a confirmation token.
     An original is released only when the journal says `done`, the converted
     target exists with its journaled SHA-256, the backup still matches the
-    source SHA-256, and the item has no quality warning (warned items need
-    --allow-warned). Only journaled backups are candidates; stray files are
+    source SHA-256, and the item has no quality, parity or structure warning
+    (warned items need --allow-warned/--include-warned); `size_grew` is
+    informational. Only journaled backups are candidates; stray files are
     never touched. Each release is journaled (`releasing`) BEFORE the backup is
     removed, then `released`, so a kill leaves a state undo can explain and the
     converted file is never lost.
@@ -1881,6 +1925,8 @@ def release_backup(a):
             latest[r["id"]] = r
     only = {str(x) for x in a.only.split(",")} if a.only else None
     problems, notes, cands = [], [], []
+    skipped_warn = {}
+    size_grew_info = 0
     matched_only = set()
     for rid, rec in sorted(latest.items(), key=lambda kv: str(kv[0])):
         rid_s = str(rid)
@@ -1922,16 +1968,32 @@ def release_backup(a):
         if not ssha or io_.sha256_file(backup) != ssha:
             problems.append("backup changed since conversion, never released: %s" % backup)
             continue
-        if io_.has_quality_warning(rec) and not a.allow_warned:
-            problems.append("item %s has a quality warning (use --allow-warned to release it), "
-                            "backup kept: %s" % (rid_s, backup))
+        reasons = _release_warning_reasons(rec)
+        if reasons and not a.allow_warned:
+            group = _release_warning_group(reasons)
+            skipped_warn[group] = skipped_warn.get(group, 0) + 1
             continue
+        if "size_grew" in [str(w) for w in rec.get("warnings") or []]:
+            size_grew_info += 1
         cands.append(rec)
     if only is not None:
         for oid in sorted(only - matched_only):
             if oid not in {str(k) for k in latest}:
                 problems.append("not in the journal: %s" % oid)
-    print("backup originals recorded in the journal and still intact: %d" % len(cands))
+    total_size = 0
+    for rec in cands:
+        try:
+            total_size += os.path.getsize(rec["backup"])
+        except OSError:
+            pass
+    print("backup originals recorded in the journal and still intact: %d (%s)"
+          % (len(cands), _size_str(total_size)))
+    for group in sorted(skipped_warn):
+        print("  skipped: %d item(s) %s (use --include-warned to release them)"
+              % (skipped_warn[group], group))
+    if size_grew_info:
+        print("  note: size_grew on %d item(s) (information only; not a quality warning)"
+              % size_grew_info)
     for rec in cands:
         print("  [%s] %s" % (rec["id"], rec["backup"]))
     for n in notes:
@@ -1943,7 +2005,7 @@ def release_backup(a):
         return 1
     if not cands:
         print("nothing to release")
-        return 0
+        return 1 if skipped_warn else 0
     token = hashlib.sha256(("release-backup\n" + "\n".join(
         "%s %s %s" % (r["id"], r.get("backup"), r.get("src_sha256")) for r in cands)).encode(
             "utf-8", "surrogateescape")).hexdigest()[:8]
@@ -1974,8 +2036,8 @@ def release_backup(a):
         if kill_n and removed_n >= kill_n:
             os._exit(1)
         io_.append_journal(plan_dir, dict(base, status="released"))
-    print("released %d backup original(s); converted files kept; undo can no longer restore them"
-          % len(cands))
+    print("released %d backup original(s) (%s); converted files kept; undo can no longer restore them"
+          % (len(cands), _size_str(total_size)))
     return 0
 
 
