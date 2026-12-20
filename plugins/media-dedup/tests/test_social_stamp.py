@@ -699,12 +699,15 @@ class SocialWindowsJunctionTest(unittest.TestCase):
                              "native junction root was descended into: %r" % got)
             self.assertTrue(any("junction" in (r or "").lower() for _p, r in got))
             sub = os.path.join(lib, "sub")
-            self.blob(os.path.join(sub, "hidden.mp4"))
+            self.blob(os.path.join(sub, "nested.mp4"))
             loop = os.path.join(lib, "loop")
             self.mklink_junction(loop, lib)
             got2 = list(mod.walk_videos([lib], None, 0))
             listed = [p for p, r in got2 if r is None]
-            self.assertEqual([os.path.basename(p) for p in listed], ["ok.mp4"],
+            # A real subfolder is walked once; the loop junction is pruned,
+            # so only the two real files show up (no repeats through loop).
+            self.assertEqual(sorted(os.path.basename(p) for p in listed),
+                             ["nested.mp4", "ok.mp4"],
                              "junction sub/loop leaked videos: %r" % got2)
             self.assertTrue(any(p == loop and "junction" in (r or "").lower()
                                 for p, r in got2))
