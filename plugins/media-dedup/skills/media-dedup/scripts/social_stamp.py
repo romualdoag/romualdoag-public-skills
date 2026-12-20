@@ -65,10 +65,14 @@ ENDCARD_DARK_MEAN = 60.0  # outro background must be this dark on average
 # Wordmark search constants (#542): 360 px wide frame, 5 body frames, search
 # only inside the catalog corners. mipmaps=2: the default 3 misses small word
 # marks on busy backgrounds at this resolution (measured, see DEVLOG).
+# The multi-branch find_rect filter graph can segfault intermittently on
+# ffmpeg 8.0.x (SIGSEGV, no output); a few retries make the scan reliable
+# (the failure is a process crash, not a timer, so retries are cheap).
 SEARCH_WIDTH = 360
 SEARCH_FRAMES = 5
 SEARCH_TIME_FRACTIONS = (0.08, 0.30, 0.50, 0.70, 0.92)
 FIND_RECT_MIPMAPS = 2
+FIND_RECT_ATTEMPTS = 6
 
 OCR_MIN_CHARS = 3
 
@@ -488,13 +492,21 @@ def search_wordmarks(src, catalog, width=None, height=None, duration=None,
         ["-an", "-sn", "-dn", "-f", "null", "-"]
     env = dict(os.environ)
     env["LC_ALL"] = "C"
-    try:
-        p = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
-                           timeout=timeout, stdin=subprocess.DEVNULL,
-                           cwd=os.path.dirname(specs[0]["path"]), env=env)
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
-    if p.returncode != 0:
+    p = None
+    for attempt in range(FIND_RECT_ATTEMPTS):
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True,
+                               errors="replace", timeout=timeout,
+                               stdin=subprocess.DEVNULL,
+                               cwd=os.path.dirname(specs[0]["path"]), env=env)
+        except OSError:
+            return {}
+        except subprocess.TimeoutExpired:
+            p = None
+            continue
+        if p.returncode == 0:
+            break
+    if p is None or p.returncode != 0:
         return {}
     raw = {}
     for ln in ((p.stderr or "") + "\n" + (p.stdout or "")).splitlines():

@@ -22,12 +22,14 @@ import csv
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.normpath(os.path.join(HERE, os.pardir, "skills", "media-dedup", "scripts"))
@@ -668,6 +670,36 @@ class WordmarkDecisionTest(unittest.TestCase):
         self.assertEqual(m.group(1), "tiktok_1_top_left")
         self.assertEqual(m.group(2), "2")
         self.assertEqual(m.group(6), "0.123456")
+
+    def test_find_rect_retries_crashed_ffmpeg(self):
+        """ffmpeg 8.0.x can SIGSEGV in the many-branch find_rect graph."""
+        if not have_tools() or not stamp.find_rect_available():
+            self.skipTest("ffmpeg find_rect missing")
+        cat = stamp.load_catalog(os.path.join(REFS, "social_stamps.json"))
+        specs = [s for s in stamp.template_specs(cat)
+                 if s["platform"] == "tiktok"][:1]
+        calls = []
+
+        class R(object):
+            def __init__(self, rc, err=""):
+                self.returncode = rc
+                self.stdout = ""
+                self.stderr = err
+
+        def fake_run(cmd, **kw):
+            calls.append(cmd)
+            if len(calls) < 3:  # first two attempts crash like ffmpeg 8.0.1
+                return R(-11, "segfault")
+            lines = "".join(
+                "[find_rect@%s @ 0x1] Found at n=0 pts_time=0.400000 "
+                "x=12 y=12 with score=0.050000\n"
+                % stamp._branch_name("tiktok", 0, c) for c in specs[0]["corners"])
+            return R(0, lines)
+
+        with mock.patch.object(stamp.subprocess, "run", side_effect=fake_run):
+            raw = stamp.search_wordmarks("dummy.mp4", cat, 360, 640, 5, specs=specs)
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(raw["tiktok"]["scores"][0], 0.05)
 
     def test_ci_ffmpeg_has_find_rect(self):
         """DoD: find_rect checked on the CI ffmpeg of Linux, macOS, Windows."""
@@ -1384,6 +1416,15 @@ class WordmarkDoDTest(unittest.TestCase):
            "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "5", yellow)
         burn_word(os.path.join(cls.lib, "kwai_yellow.mp4"), yellow,
                   [("kwai_58.pgm", W - kw - 12, H - kh - 12, 0, 5, 1.0)])
+        # Hard case kept from the real-CI failure: same white Kwai word on a
+        # LIGHT yellow (low contrast in luma); must stay listed (likely or
+        # confirmed), never silently disappear.
+        light_yellow = os.path.join(cls.tmp, "light_yellow.mp4")
+        ff("-f", "lavfi", "-i",
+           "gradients=s=%dx%d:c0=0xffe810:c1=0xffd040:d=5:r=25" % (W, H),
+           "-pix_fmt", "yuv420p", "-c:v", "mpeg4", "-q:v", "5", light_yellow)
+        burn_word(os.path.join(cls.lib, "kwai_yellow_light.mp4"), light_yellow,
+                  [("kwai_58.pgm", W - kw - 12, H - kh - 12, 0, 5, 1.0)])
         # Small TikTok (~30 px wide at 360) in a near-square frame, bottom-right
         ns_h = 357
         nearsq = os.path.join(cls.tmp, "nearsq.mp4")
@@ -1431,6 +1472,22 @@ class WordmarkDoDTest(unittest.TestCase):
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
+    def positive_score(self, name, platform):
+        """Print best/second/cut and require a margin under the cut."""
+        row = self.rows[name]
+        m = re.search(r"wordmark:(\w+) frames=\d+/\d+ best=([\d.]+) "
+                      r"second=([\d.]+) cut=([\d.]+)", row["evidence"])
+        self.assertIsNotNone(m, "no numeric wordmark score in %r" % row)
+        self.assertEqual(m.group(1), platform)
+        best, second, cut = (float(m.group(2)), float(m.group(3)),
+                             float(m.group(4)))
+        margin = cut - second
+        print("score %-28s best=%.4f second=%.4f cut=%.2f margin=%.4f"
+              % (name, best, second, cut, margin))
+        self.assertGreaterEqual(margin, 0.05,
+                                "%s margin %.4f under cut %.2f is too thin"
+                                % (name, margin, cut))
+
     def test_positive_wordmarks_confirmed_right_network(self):
         for name in ("tl_busy.mp4", "br_busy.mp4", "tl_bright.mp4",
                      "tl_dark.mp4", "semi_busy.mp4", "small_busy.mp4",
@@ -1440,11 +1497,14 @@ class WordmarkDoDTest(unittest.TestCase):
                 self.assertIn(name, sorted(self.rows))
                 self.assertEqual(self.rows[name]["tier"], "confirmed")
                 self.assertEqual(self.rows[name]["group"], "tiktok")
+                self.positive_score(name, "tiktok")
         for name in ("clip_gamma.mp4", "kwai_yellow.mp4"):
             with self.subTest(name=name):
                 self.assertIn(name, sorted(self.rows))
                 self.assertEqual(self.rows[name]["tier"], "confirmed")
                 self.assertEqual(self.rows[name]["group"], "kwai")
+                self.positive_score(name, "kwai")
+        self.assertIn("moving_busy.mp4", sorted(self.rows))
         self.assertIn("corner-changes", self.rows["moving_busy.mp4"]["evidence"])
 
     def test_small_tiktok_and_yellow_kwai_corners(self):
@@ -1453,14 +1513,25 @@ class WordmarkDoDTest(unittest.TestCase):
         raw = stamp.search_wordmarks(
             os.path.join(self.lib, "tiktok_small_nearsquare.mp4"),
             cat, 360, 357, 5, specs=specs)
-        self.assertLessEqual(raw["tiktok"]["scores"][0], 0.46)
+        self.assertLessEqual(raw["tiktok"]["scores"][0], 0.46 - 0.05)
         self.assertEqual(raw["tiktok"]["corners"][0], "bottom-right")
         raw = stamp.search_wordmarks(
             os.path.join(self.lib, "kwai_yellow.mp4"),
             cat, 360, 640, 5, specs=specs)
         # white-on-yellow works via min(R,G,B) and the bottom-right corner
-        self.assertLessEqual(raw["kwai"]["scores"][0], 0.38)
+        self.assertLessEqual(raw["kwai"]["scores"][0], 0.38 - 0.05)
         self.assertEqual(raw["kwai"]["corners"][0], "bottom-right")
+
+    def test_hard_light_yellow_kwai_still_listed(self):
+        # Owner's failed fixture kept as a hard case: light yellow can land
+        # in likely or confirmed on some builds, but must never vanish.
+        name = "kwai_yellow_light.mp4"
+        self.assertIn(name, sorted(self.rows))
+        row = self.rows[name]
+        self.assertEqual(row["group"], "kwai")
+        self.assertIn(row["tier"], ("likely", "confirmed"))
+        self.assertIn("wordmark:kwai", row["evidence"] + row["reason"])
+        print("hard-case %s tier=%s %s" % (name, row["tier"], row["evidence"]))
 
     def test_negatives_not_listed(self):
         for name in ("caption_box.mp4", "sign_bar.mp4", "plain_no_tags.mp4"):
