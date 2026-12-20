@@ -46,6 +46,21 @@ shallow checkout or failed diff fails the `detect` job (fail-closed) instead of
 turning into a docs-only `plugins=[]` run; a legitimate empty/docs-only diff
 still takes the fast path.
 
+## Concurrency (#544)
+
+PR, `wip/**` and manual runs keep one group per ref (`tests-<ref>-latest`) and
+`cancel-in-progress` stays on for them, so a new push cancels the stale run of
+the same PR/branch. Pushes to `main` are never cancelled: `cancel-in-progress`
+is `false` on `main` and the group adds the commit SHA
+(`tests-<ref>-<sha>`), so two quick merges each get their own full matrix run
+(including macOS and Windows) that runs to completion instead of cancelling
+the previous one. `evals.yml` is dispatch-only with `cancel-in-progress: false`
+and is unaffected. Before a release gate, require one completed green full
+run on the exact commit being tagged. `tests/check_repo.py`
+(`check_ci_main_concurrency`) guards the workflow wiring, rejects the old
+`tests-${{ github.ref }}` + `cancel-in-progress: true` block, and requires this
+section to stay in the docs.
+
 ## Mapping (single source of truth)
 
 `tests/ci/detect-plugins.sh`: changed files (args or stdin, one per line) →

@@ -122,6 +122,11 @@ Checks:
      and pt-BR prompt violations (allowlist, limits, allowed_tools without
      Write/Edit, safe/route tag, lang-pt, en/pt kind mismatch) naming the
      suite/case/field
+  31. CI main concurrency (#544): no workflow cancels pushes to main —
+     tests.yml keys main runs by ref+commit SHA and disables cancel-in-progress
+     on main (PR/branch runs stay cancellable); other workflows must not cancel
+     main either; self-test rejects the old tests-${{ github.ref }} / true
+     config; tests/ci/README.md documents the rule
   Python 3.9+ standard library only.
 """
 import ast
@@ -1194,6 +1199,189 @@ def check_ci_label_events():
                  "not re-run the workflow): %r" % (where, event, kinds))
 
 
+def _workflow_top_block(text, key):
+    """Return the indented block under the top-level `key:` line, or None."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if re.match(r"^%s:\s*(?:#.*)?$" % re.escape(key), line):
+            body = []
+            for nxt in lines[i + 1:]:
+                if nxt.strip() and not nxt.startswith((" ", "\t")):
+                    break
+                body.append(nxt)
+            return "\n".join(body)
+    return None
+
+
+def _workflow_pushes_main(text):
+    """True when the workflow triggers on push to main (or every branch)."""
+    block = _workflow_top_block(text, "on")
+    if block is None:
+        return False
+    m = re.search(r"(?m)^  push:\s*(?:#.*)?$", block)
+    if not m:
+        return False
+    rest = block[m.end():]
+    nxt = re.search(r"(?m)^  [A-Za-z_][A-Za-z0-9_-]*:", rest)
+    sub = rest[:nxt.start()] if nxt else rest
+    bm = re.search(r"(?m)^\s+branches:\s*(.*)$", sub)
+    if not bm:
+        return True
+    value = bm.group(1).split("#", 1)[0].strip()
+    if value.startswith("["):
+        branches = [x.strip().strip("'\"")
+                    for x in value.strip("[]").split(",") if x.strip()]
+    elif value:
+        branches = [value.strip("'\"")]
+    else:
+        branches = []
+        for line in sub[bm.end():].splitlines():
+            mm = re.match(r"^\s+-\s*['\"]?([^'\"\s#]+)", line)
+            if mm:
+                branches.append(mm.group(1))
+            elif line.strip() and not line.lstrip().startswith("#"):
+                break
+    return "main" in branches or "*" in branches
+
+
+def _workflow_concurrency(text):
+    """Return (group, cancel-in-progress) strings from top-level concurrency."""
+    block = _workflow_top_block(text, "concurrency")
+    if block is None:
+        return None
+    group = cancel = None
+    for line in block.splitlines():
+        gm = re.match(r"^\s+group:\s*(.*?)\s*$", line)
+        if gm:
+            group = gm.group(1).split(" #", 1)[0].strip()
+        cm = re.match(r"^\s+cancel-in-progress:\s*(.*?)\s*$", line)
+        if cm:
+            cancel = cm.group(1).split(" #", 1)[0].strip()
+    if group is not None:
+        group = group.strip("'\"")
+    if cancel is not None:
+        cancel = cancel.strip("'\"")
+    return group, cancel
+
+
+def _main_push_concurrency_failures(text, where):
+    """Failures for a workflow whose concurrency can cancel pushes to main."""
+    if not _workflow_pushes_main(text):
+        return []
+    conc = _workflow_concurrency(text)
+    if conc is None:
+        return []
+    group, cancel = conc
+    errs = []
+    if not group:
+        errs.append("%s: concurrency.group is missing/empty" % where)
+    else:
+        if "github.ref" not in group:
+            errs.append("%s: concurrency.group must include github.ref so PR/branch "
+                        "runs stay grouped and cancellable" % where)
+        if "github.sha" not in group or "refs/heads/main" not in group:
+            errs.append("%s: concurrency.group must key main pushes by commit SHA "
+                        "(ref + github.sha gated on refs/heads/main) so quick merges "
+                        "do not share a group" % where)
+    if not cancel:
+        errs.append("%s: concurrency.cancel-in-progress is missing/empty "
+                    "(must be false on main)" % where)
+    else:
+        low = cancel.lower()
+        if low == "true":
+            errs.append("%s: concurrency.cancel-in-progress is true; pushes to main "
+                        "must never cancel each other" % where)
+        elif low != "false" and not (
+                "github.ref" in cancel and "refs/heads/main" in cancel
+                and "!=" in cancel):
+            errs.append("%s: concurrency.cancel-in-progress must be false on main "
+                        "(literal false or a github.ref != 'refs/heads/main' "
+                        "condition): %r" % (where, cancel))
+    return errs
+
+
+def check_ci_main_concurrency():
+    """CI-MAIN-CANCELLED (#544): merges to main must never cancel the full run.
+
+    Every push to main gets its own concurrency group (ref + commit SHA) and
+    cancel-in-progress stays false for main, so two quick merges both keep a
+    complete matrix run (macOS/Windows included). PR and wip/** runs keep one
+    group per ref and stay cancellable on new pushes. Scans every workflow for
+    push-to-main triggers (evals.yml is dispatch-only with
+    cancel-in-progress: false and must not be flagged), self-tests against the
+    old `tests-${{ github.ref }}` + `cancel-in-progress: true` block, and
+    requires tests/ci/README.md to document the rule.
+    """
+    wf_dir = os.path.join(ROOT, ".github", "workflows")
+    try:
+        names = sorted(n for n in os.listdir(wf_dir)
+                       if n.endswith((".yml", ".yaml")))
+    except OSError as exc:
+        fail("missing .github/workflows (%s)" % exc)
+        return
+    if "tests.yml" not in names:
+        fail(".github/workflows/tests.yml missing (cannot verify main concurrency)")
+        return
+    for name in names:
+        where = ".github/workflows/" + name
+        try:
+            with open(os.path.join(wf_dir, name), encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as exc:
+            fail("cannot read %s (%s)" % (where, exc))
+            continue
+        for msg in _main_push_concurrency_failures(text, where):
+            fail(msg)
+    try:
+        with open(os.path.join(wf_dir, "tests.yml"), encoding="utf-8") as fh:
+            tests_text = fh.read()
+    except OSError:
+        tests_text = ""
+    if _workflow_concurrency(tests_text) is None:
+        fail(".github/workflows/tests.yml: no top-level concurrency block "
+             "(PR runs must stay cancellable and main runs must never cancel)")
+    # Fail-before self-test: the old block (which cancelled main runs) must be
+    # rejected, the fixed shape accepted, and dispatch-only workflows ignored.
+    old = (
+        "name: tests\non:\n  push:\n    branches: [main]\n"
+        "concurrency:\n  group: tests-${{ github.ref }}\n"
+        "  cancel-in-progress: true\n"
+        "jobs:\n  linux:\n    runs-on: ubuntu-latest\n"
+    )
+    if not _main_push_concurrency_failures(old, "old-tests.yml"):
+        fail("ci main concurrency self-test: old tests-${{ github.ref }} + "
+             "cancel-in-progress true was accepted")
+    fixed = (
+        "name: tests\non:\n  push:\n    branches: [main]\n"
+        "concurrency:\n"
+        "  group: tests-${{ github.ref }}-${{ github.ref == 'refs/heads/main' "
+        "&& github.sha || 'latest' }}\n"
+        "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n"
+        "jobs:\n  linux:\n    runs-on: ubuntu-latest\n"
+    )
+    fixed_errs = _main_push_concurrency_failures(fixed, "fixed-tests.yml")
+    if fixed_errs:
+        fail("ci main concurrency self-test: fixed config rejected: %s"
+             % "; ".join(fixed_errs))
+    dispatch_only = (
+        "name: evals\non:\n  workflow_dispatch:\n"
+        "concurrency:\n  group: evals\n  cancel-in-progress: false\n"
+        "jobs:\n  gate:\n    runs-on: ubuntu-latest\n"
+    )
+    if _main_push_concurrency_failures(dispatch_only, "dispatch-only.yml"):
+        fail("ci main concurrency self-test: dispatch-only workflow was flagged")
+    doc = os.path.join(ROOT, "tests", "ci", "README.md")
+    try:
+        with open(doc, encoding="utf-8") as fh:
+            doc_text = fh.read()
+    except OSError as exc:
+        fail("missing tests/ci/README.md (%s)" % exc)
+    else:
+        if "## Concurrency" not in doc_text or "cancel-in-progress" not in doc_text:
+            fail("tests/ci/README.md must document the main concurrency rule "
+                 "(a '## Concurrency' section mentioning cancel-in-progress)")
+
+
 def check_ci_detect_fail_closed():
     """CI-DETECT-FAIL-OPEN (#500): PR detect fails closed, keeps docs fast path.
 
@@ -2199,6 +2387,7 @@ def main():
     check_skill_contract()
     check_evals_workflow()
     check_ci_label_events()
+    check_ci_main_concurrency()
     check_ci_detect_fail_closed()
     check_launcher()
     if failures:
