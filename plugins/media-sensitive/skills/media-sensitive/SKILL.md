@@ -51,10 +51,12 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    scan then uses that venv automatically, or the interpreter in `MEDIA_SENSITIVE_PYTHON`
    (a bad value stops the scan with a short error, exit 3, never a traceback).
    Native Windows without Git Bash/WSL: skip the doctor (it needs bash) and follow
-   `references/quickstart-windows.md` instead — one `win-setup.ps1` run installs the same
-   numpy/onnxruntime pins (no admin); `win-setup.ps1 -WithModels` IS the model-download
-   consent (shows sizes/licences, like `fetch_models.py --yes`), and
-   `win-setup.ps1 -VerifyOnly` is the check (the two flags cannot be combined).
+   `references/quickstart-windows.md`. Run `win-setup.ps1 -VerifyOnly` first (read-only check);
+   before any provisioning `win-setup.ps1` run (without `-VerifyOnly`), ask the user explicitly and
+   proceed only after an explicit yes — it downloads portable tools and installs the pinned
+   numpy/onnxruntime/tzdata Python packages globally (no admin). `win-setup.ps1 -WithModels` also
+   needs that yes and IS the model-download consent (shows sizes/licences, like `fetch_models.py --yes`);
+   `-WithModels` cannot be combined with `-VerifyOnly`.
 2. **Models** - `python3 -I scripts/fetch_models.py` (`py -I scripts\fetch_models.py` on native
    Windows, no bash needed: stdlib only) shows sizes and licences (NudeNet is AGPL-3.0 /
    unclear upstream) and asks before downloading into the user cache, verifying SHA-256. Use

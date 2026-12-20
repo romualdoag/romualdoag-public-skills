@@ -46,8 +46,12 @@ and was fixed in P02.)
 
 **Stage 0 intake.** Inputs: folders and/or Takeout `.zip`/`.tgz` parts. Every Takeout part is extracted
 into ONE folder `WORK/<label>/` (a photo's `.json` is often in another part). Folders are copied
-file by file (`copy2`, write to `<name>.consolidate-part`, fsync, SHA-256 compare with the source,
-atomic rename). Skipped and counted: cloud placeholders, files younger than `--min-age`, anything
+file by file (hidden tokenized temp `<basename>.consolidate-<token>.part` created exclusively
+`O_CREAT|O_EXCL|O_NOFOLLOW` mode 0600, fsync, SHA-256 computed during the copy + one temp verify,
+atomic rename; the returned digest goes to the manifest so the renamed file is not hashed again).
+Pending temps are registered in `plans/00-intake/pending.jsonl`; the pre-apply sweep removes only
+registered owned regular temps under `WORK` and preserves/reports unknown `*.consolidate-part`
+files and links without following them. Skipped and counted: cloud placeholders, files younger than `--min-age`, anything
 inside `*.photoslibrary` (the whole source is refused - section 7.3). Scan output:
 `plans/00-intake/plan.json`, `intake.jsonl` (progress journal: skips first, then one line
 per listed item with flush + fsync; a re-run after interruption reuses it, section 3.4),
@@ -256,9 +260,10 @@ Decisions store the choice (e.g. `disposition: rename`), never quotes of user te
   archive is unchanged); journaled skips are re-resolved with the resume-time
   clock, so a member that aged past `--min-age` mid-interruption is picked
   up. The resumed `plan.json` is byte-identical to an uninterrupted run.
-- Interrupted **intake apply**: manifest lines are written after each verified copy; leftover
-  `*.consolidate-part` files (its own temp files, never user media) are overwritten from the start
-  on resume; copies are re-verified by SHA-256 before being reused.
+- Interrupted **intake apply**: manifest lines are written after each verified copy; the temp is a
+  unique hidden tokenized path registered in `plans/00-intake/pending.jsonl`, so resume sweeps only
+  its own registered regular leftover temps (unknown `*.consolidate-part` files/symlinks are
+  preserved and reported, never followed or deleted); copies are re-verified by SHA-256 before reuse.
 - Interrupted **repair scan**: `plans/01-repair/diagnose.jsonl` is append-only
   mid-run (flush + fsync per diagnosed file, never truncated); a re-run keeps
   journaled lines whose `(size, mtime)` still match, re-diagnoses only the
@@ -416,7 +421,12 @@ non-zero = failure -> status `failed`, stderr tail shown, never retried with loo
 5. `manual_steps` (Homebrew / Packman install) are shown, never run.
 Not part of this single ask (separate consent at the sensitive stage, as its SKILL.md requires): the
 onnxruntime/numpy venv and the model downloads with the AGPL disclosure.
-`--json` output: `{"required_ok": bool, "by_skill": {...}, "tools": [...merged...], "install_required": "...", ...}`.
+`--json` output: `{"required_ok": bool, "doctor_ran": bool, "stages_skipped": [...], "by_skill": {...}, "tools": [...merged...], "install_required": "...", ...}`.
+Fail-closed: if no selected sibling doctor ran (missing bash, missing skill/doctor, invalid or
+empty JSON report, unexpected exit code) `doctor_ran=false`, `stages_skipped` names the reason,
+`required_ok=false` and the command exits 1; `--install` refuses to install anything without a
+valid doctor report (still requires `--yes`). Without bash on native Windows follow
+`references/quickstart-windows.md` and verify manually.
 Optional later improvement (shared lane, not P02): `DOCTOR_REQ=<merged tsv>` support in the shared
 `check_prereqs.sh` to produce one native install command.
 

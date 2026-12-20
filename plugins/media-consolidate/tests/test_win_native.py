@@ -108,20 +108,26 @@ class WinNative(unittest.TestCase):
         return state_dir
 
     def test_doctor_without_bash(self):
-        """no bash on the box: the skill is recorded with a note, no traceback."""
+        """no bash on the box: fail closed with a note, never required_ok=true."""
         state_dir = self._doctor_state()
         args = argparse.Namespace(state=state_dir, install=False, yes=False,
                                   all=False, json=True)
         import io
         from contextlib import redirect_stdout
         buf = io.StringIO()
+        code = None
         with mock.patch.object(con, "BASH", "/nonexistent-bash-xyz"):
             with redirect_stdout(buf):
                 try:
                     con.cmd_doctor(args)
                 except SystemExit as e:
-                    self.assertIn(e.code, (0, 1))
+                    code = e.code
+        self.assertEqual(code, 1, "missing bash must exit nonzero (got %r)" % (code,))
         doc = json.loads(buf.getvalue())
+        self.assertIs(doc.get("required_ok"), False)
+        self.assertIs(doc.get("doctor_ran"), False)
+        self.assertTrue(any(s.get("skill") == "media-repair"
+                            for s in doc.get("stages_skipped", [])))
         notes = doc["by_skill"]["media-repair"]["notes"]
         self.assertTrue(any("doctor could not run" in n for n in notes),
                         "missing-bash note not recorded: %r" % notes)

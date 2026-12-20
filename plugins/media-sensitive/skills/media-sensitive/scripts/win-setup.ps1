@@ -6,7 +6,7 @@
 
 .DESCRIPTION
   Checks Python (>= 3.9), installs the pinned numpy + onnxruntime wheels plus
-  tzdata (Windows has no system zoneinfo database and the scan resolves
+  pinned tzdata (Windows has no system zoneinfo database and the scan resolves
   --tz through it) into every usable interpreter (`python` plus the
   `py`-launcher default when they differ)
   globally (no --user: the skill runs as `py -I scripts\...` and isolated
@@ -94,6 +94,24 @@ function Onnx-Pin([string]$ver) {
     if ($minor -eq 10) { return "1.23.2" }
     if ($minor -ge 11 -and $minor -le 14) { return "1.32.0" }
     return ""
+}
+
+function Numpy-Pin([string]$ver) {
+    # numpy Windows-wheel pins per interpreter (checked against PyPI
+    # 2026-12-20): 3.9: 2.0.2, 3.10: 2.2.6, 3.11: 2.4.6, 3.12-3.14: 2.5.5.
+    $minor = $null
+    if ($ver -match "^3\.(\d+)") { $minor = [int]$Matches[1] }
+    if ($null -eq $minor) { return "" }
+    if ($minor -eq 9) { return "2.0.2" }
+    if ($minor -eq 10) { return "2.2.6" }
+    if ($minor -eq 11) { return "2.4.6" }
+    if ($minor -ge 12 -and $minor -le 14) { return "2.5.5" }
+    return ""
+}
+
+function Tzdata-Pin {
+    # Pure-Python wheel (all interpreters); pinned like every other install.
+    return "2026.6"
 }
 
 function Dml-Pin([string]$ver) {
@@ -295,14 +313,15 @@ if (-not $fail) {
         $ver = ([string]$ver).Trim()
         if ($script:LASTNATIVE -ne 0 -or -not $ver) { Say "skipping $interp (does not run)"; continue }
         $pin = Onnx-Pin $ver
-        if (-not $pin) { Say "skipping $interp (python $ver has no onnxruntime wheel, supported 3.9-3.14)"; continue }
+        $numpyPin = Numpy-Pin $ver
+        if (-not $pin -or -not $numpyPin) { Say "skipping $interp (python $ver has no pinned onnxruntime/numpy wheel, supported 3.9-3.14)"; continue }
         $got = Invoke-Native { & $interp -I -c $probe }
         $depsOk = ($script:LASTNATIVE -eq 0 -and $got)
         $null = Invoke-Native { & $interp -I -c $tzprobe }
         $tzOk = ($script:LASTNATIVE -eq 0)
         if (-not ($depsOk -and $tzOk) -and -not $VerifyOnly) {
-            Say "installing numpy + onnxruntime==$pin + tzdata for $interp (global: py -I ignores user site-packages)..."
-            $null = Invoke-Native { & $interp -m pip install --disable-pip-version-check "numpy" "onnxruntime==$pin" "tzdata" }
+            Say "installing numpy==$numpyPin + onnxruntime==$pin + tzdata==$(Tzdata-Pin) for $interp (global: py -I ignores user site-packages)..."
+            $null = Invoke-Native { & $interp -m pip install --disable-pip-version-check "numpy==$numpyPin" "onnxruntime==$pin" "tzdata==$(Tzdata-Pin)" }
             if ($script:LASTNATIVE -ne 0) { Say "${interp}: pip install failed (see above)"; continue }
             $got = Invoke-Native { & $interp -I -c $probe }
             $depsOk = ($script:LASTNATIVE -eq 0 -and $got)
@@ -367,8 +386,9 @@ if ($Gpu -ne "None" -and -not $fail) {
             Say "installing $wantPkg==$pin for $interp (consent: you passed -Gpu $Gpu; replaces plain onnxruntime)..."
             $null = Invoke-Native { & $interp -m pip install --disable-pip-version-check "$wantPkg==$pin" }
             if ($script:LASTNATIVE -ne 0) {
-                Say "${interp}: $wantPkg install failed; restoring plain onnxruntime==$(Onnx-Pin $ver)..."
-                $null = Invoke-Native { & $interp -m pip install --disable-pip-version-check "numpy" "onnxruntime==$(Onnx-Pin $ver)" "tzdata" }
+                $numpyPin = Numpy-Pin $ver
+                Say "${interp}: $wantPkg install failed; restoring plain numpy==$numpyPin + onnxruntime==$(Onnx-Pin $ver) + tzdata==$(Tzdata-Pin)..."
+                $null = Invoke-Native { & $interp -m pip install --disable-pip-version-check "numpy==$numpyPin" "onnxruntime==$(Onnx-Pin $ver)" "tzdata==$(Tzdata-Pin)" }
                 continue
             }
             $eps = Invoke-Native { & $interp -I -c $epProbe }

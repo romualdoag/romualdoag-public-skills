@@ -49,7 +49,9 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   onnxruntime). `check_prereqs.sh --json` mostra as linhas `gpu-*`; CI roda só CPU + `--mock`.
 - Revisão em escala: `scripts/review_app.py` serve o `review.csv` no navegador local
   (só 127.0.0.1) para rotular Sensível/Não sensível em lote. No Windows nativo
-  (sem Git Bash/WSL), siga o `QUICKSTART-WINDOWS.md`.
+  (sem Git Bash/WSL), siga o `QUICKSTART-WINDOWS.md`: rode `win-setup.ps1 -VerifyOnly`
+  primeiro e só rode a forma provisionadora (sem `-VerifyOnly`) após pergunta explícita
+  e sim do usuário (baixa ferramentas portáteis e instala os pacotes Python com pin).
 
 ## Uso
 ```bash

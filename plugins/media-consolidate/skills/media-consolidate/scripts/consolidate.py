@@ -40,6 +40,7 @@ import csv
 import hashlib
 import json
 import os
+import secrets
 import shutil
 import stat
 import subprocess
@@ -1333,47 +1334,315 @@ def intake_plan_size(cfg):
     return sum(i["size"] for i in items), len(items)
 
 
-def copy_verified(src, dst):
-    """Copy one file (copy2) via a temp part file, fsync, SHA-256 compare, rename."""
-    part = dst + ".consolidate-part"
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    with open(src, "rb") as fin, open(part, "wb") as fout:
-        shutil.copyfileobj(fin, fout, 1 << 20)
-        fout.flush()
-        os.fsync(fout.fileno())
-    if sha256_file(src) != sha256_file(part):
-        try:
-            os.remove(part)  # our own temp file, safe to drop
-        except OSError:
-            pass
-        raise IOError("SHA-256 mismatch copying %s" % src)
-    shutil.copystat(src, part)
-    os.replace(part, dst)
+def _intake_tmp_token_ok(token):
+    return (isinstance(token, str) and len(token) == 16
+            and all(c in "0123456789abcdef" for c in token))
 
 
-def extract_member(archive, member, dst, mtime_ns=None):
-    """Extract one archive member with the same verify+rename discipline."""
-    part = dst + ".consolidate-part"
+def _new_intake_tmp(dst):
+    """Hidden unique tokenized temp path beside dst and its ownership token.
+
+    The name is unpredictable (secrets.token_hex) so a pre-planted file or
+    symlink cannot sit at the planned path; the pending journal records the
+    exact path+token before creation so the sweep removes only our own temps.
+    """
+    token = secrets.token_hex(8)
+    name = ".%s.consolidate-%s.part" % (os.path.basename(dst), token)
+    return os.path.join(os.path.dirname(dst), name), token
+
+
+def _open_exclusive_tmp(path):
+    """Create path exclusively (O_CREAT|O_EXCL|O_NOFOLLOW, 0600).
+
+    Never follows or truncates a pre-existing file/symlink: an existing path
+    is refused with IOError instead of silently replacing it.
+    """
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_BINARY", 0)
+    try:
+        return os.open(path, flags, 0o600)
+    except OSError as exc:
+        raise IOError("refusing existing or unusable temp path %s: %s" % (path, exc))
+
+
+def _lstat_regular_same(path, created_st):
+    """True when path is still the regular inode we created (never a link)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if ml is not None and ml.link_kind(st):
+        return False
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if created_st is not None and (st.st_dev != created_st.st_dev
+                                   or st.st_ino != created_st.st_ino):
+        return False
+    return True
+
+
+def _remove_own_tmp(path, created_st):
+    """Remove ONLY the regular temp inode we created; never a link/other file."""
+    if created_st is None or not _lstat_regular_same(path, created_st):
+        return False
+    try:
+        os.remove(path)
+        return True
+    except OSError:
+        return False
+
+
+def copy_verified(src, dst, part=None, register=None):
+    """Copy one file via an exclusive tokenized temp; verify once; rename.
+
+    Hashes src while it is copied (one read), fsyncs, then hashes the temp
+    once to verify the persisted bytes (<=2 full reads; returns the digest
+    for the manifest so nothing re-reads the renamed file). `part`/`register`
+    are test and pending-journal hooks; production generates a unique hidden
+    `<basename>.consolidate-<token>.part` beside dst.
+    """
     os.makedirs(os.path.dirname(dst), exist_ok=True)
-    if zipfile.is_zipfile(archive):
-        with zipfile.ZipFile(archive) as zf, zf.open(member) as fin, open(part, "wb") as fout:
-            shutil.copyfileobj(fin, fout, 1 << 20)
-            fout.flush()
-            os.fsync(fout.fileno())
+    if part is None:
+        part, token = _new_intake_tmp(dst)
     else:
-        with tarfile.open(archive) as tf:
-            fin = tf.extractfile(member)
-            if fin is None:
-                raise IOError("cannot extract %s from %s" % (member, archive))
-            with fin, open(part, "wb") as fout:
-                shutil.copyfileobj(fin, fout, 1 << 20)
+        token = None
+    if register is not None:
+        register(part, dst, token)
+    h_src = hashlib.sha256()
+    st_created = None
+    try:
+        with open(src, "rb") as fin:
+            fd = _open_exclusive_tmp(part)
+            st_created = os.fstat(fd)
+            with os.fdopen(fd, "wb") as fout:
+                while True:
+                    chunk = fin.read(1 << 20)
+                    if not chunk:
+                        break
+                    h_src.update(chunk)
+                    fout.write(chunk)
                 fout.flush()
                 os.fsync(fout.fileno())
-    if mtime_ns is not None:
-        # Same mtime the plan/manifest recorded (archive member date), so the
-        # sibling --min-age gate sees the real age, not the extraction time.
-        os.utime(part, ns=(int(mtime_ns), int(mtime_ns)))
-    os.replace(part, dst)
+        h_part = sha256_file(part)
+        if h_part != h_src.hexdigest():
+            raise IOError("SHA-256 mismatch copying %s" % src)
+        if not _lstat_regular_same(part, st_created):
+            raise IOError("refusing changed temp path %s" % part)
+        shutil.copystat(src, part)
+        if not _lstat_regular_same(part, st_created):
+            raise IOError("refusing changed temp path %s" % part)
+        os.replace(part, dst)
+        return h_part
+    except BaseException:
+        if st_created is not None:
+            _remove_own_tmp(part, st_created)
+        raise
+
+
+def extract_member(archive, member, dst, mtime_ns=None, part=None, register=None):
+    """Extract one archive member via the same exclusive tokenized temp.
+
+    Hashes the member stream while extracting and the fsynced temp once
+    (SHA-256 compare; <=2 reads) and returns the verified digest for the
+    manifest. Same ownership/O_EXCL/no-follow rules as copy_verified.
+    """
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    if part is None:
+        part, token = _new_intake_tmp(dst)
+    else:
+        token = None
+    if register is not None:
+        register(part, dst, token)
+    h_ext = hashlib.sha256()
+    st_created = None
+
+    def _stream(fin, fout):
+        while True:
+            chunk = fin.read(1 << 20)
+            if not chunk:
+                break
+            h_ext.update(chunk)
+            fout.write(chunk)
+        fout.flush()
+        os.fsync(fout.fileno())
+
+    try:
+        if zipfile.is_zipfile(archive):
+            with zipfile.ZipFile(archive) as zf:
+                with zf.open(member) as fin:
+                    fd = _open_exclusive_tmp(part)
+                    st_created = os.fstat(fd)
+                    with os.fdopen(fd, "wb") as fout:
+                        _stream(fin, fout)
+        else:
+            with tarfile.open(archive) as tf:
+                fin = tf.extractfile(member)
+                if fin is None:
+                    raise IOError("cannot extract %s from %s" % (member, archive))
+                with fin:
+                    fd = _open_exclusive_tmp(part)
+                    st_created = os.fstat(fd)
+                    with os.fdopen(fd, "wb") as fout:
+                        _stream(fin, fout)
+        h_part = sha256_file(part)
+        if h_part != h_ext.hexdigest():
+            raise IOError("SHA-256 mismatch extracting %s from %s" % (member, archive))
+        if mtime_ns is not None:
+            # Same mtime the plan/manifest recorded (archive member date), so
+            # the sibling --min-age gate sees the real age, not extraction time.
+            if not _lstat_regular_same(part, st_created):
+                raise IOError("refusing changed temp path %s" % part)
+            os.utime(part, ns=(int(mtime_ns), int(mtime_ns)))
+        if not _lstat_regular_same(part, st_created):
+            raise IOError("refusing changed temp path %s" % part)
+        os.replace(part, dst)
+        return h_part
+    except BaseException:
+        if st_created is not None:
+            _remove_own_tmp(part, st_created)
+        raise
+
+
+def _path_under(root, path):
+    root_a = os.path.normcase(os.path.abspath(root))
+    path_a = os.path.normcase(os.path.abspath(path))
+    try:
+        return os.path.commonpath([root_a, path_a]) == root_a
+    except ValueError:
+        return False
+
+
+def _intake_tmp_matches(tmp, dst, token):
+    """True when tmp is the hidden tokenized temp path beside dst (and token)."""
+    if not _intake_tmp_token_ok(token):
+        return False
+    tmp_a = os.path.abspath(tmp)
+    dst_a = os.path.abspath(dst)
+    if os.path.dirname(tmp_a) != os.path.dirname(dst_a):
+        return False
+    want = ".%s.consolidate-%s.part" % (os.path.basename(dst_a), token)
+    return os.path.basename(tmp_a) == want
+
+
+def _load_intake_pending(path):
+    """Read pending temp ownership records; torn/malformed lines are skipped."""
+    out = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(rec, dict) and all(
+                        isinstance(rec.get(k), str) for k in ("tmp", "dst", "token")):
+                    out.append(rec)
+    except OSError:
+        pass
+    return out
+
+
+class _IntakePending:
+    """Append-only ownership journal for tokenized intake temps (thread-safe)."""
+
+    def __init__(self, path):
+        self.path = path
+        self.lock = threading.Lock()
+
+    def register(self, tmp, dst, token):
+        if not token:
+            return
+        line = json.dumps({"tmp": tmp, "dst": dst, "token": token}, sort_keys=True) + "\n"
+        with self.lock:
+            with open(self.path, "a", encoding="utf-8") as fh:
+                fh.write(line)
+                fh.flush()
+                os.fsync(fh.fileno())
+
+
+def _prune_intake_pending(path):
+    """Drop pending records whose temp path no longer exists (success/cleanup)."""
+    recs = _load_intake_pending(path)
+    keep = [r for r in recs if os.path.lexists(r["tmp"])]
+    try:
+        if keep:
+            tmp_path = path + ".new"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                for rec in keep:
+                    fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, path)
+        elif os.path.isfile(path):
+            os.remove(path)
+    except OSError:
+        pass
+
+
+def _sweep_intake_temps(work, pdir):
+    """Remove only tokenized temps registered in our pending journal.
+
+    Never follows or deletes links/unknown files: a pre-planted symlink or
+    user file ending `.consolidate-part` (or any unregistered temp-like path)
+    is preserved and reported on stderr. Owned temps must be regular lstat
+    files at the exact recorded dst/token path under WORK.
+    """
+    work = os.path.abspath(work)
+    pending_path = os.path.join(pdir, "pending.jsonl")
+    records = _load_intake_pending(pending_path)
+    handled = set()
+    kept = []
+    for rec in records:
+        tmp, dst, token = rec["tmp"], rec["dst"], rec["token"]
+        tmp_a, dst_a = os.path.abspath(tmp), os.path.abspath(dst)
+        handled.add(os.path.normcase(tmp_a))
+        if not (_path_under(work, tmp_a) and _path_under(work, dst_a)
+                and _intake_tmp_matches(tmp_a, dst_a, token)):
+            eprint("intake: preserving unowned pending temp entry (%s)" % os.path.basename(tmp_a))
+            kept.append(rec)
+            continue
+        try:
+            st = os.lstat(tmp_a)
+        except OSError:
+            continue  # already gone (renamed or cleaned before crash)
+        if (ml is not None and ml.link_kind(st)) or not stat.S_ISREG(st.st_mode):
+            eprint("intake: preserving non-regular file at owned temp path (%s)"
+                   % os.path.basename(tmp_a))
+            kept.append(rec)
+            continue
+        try:
+            os.remove(tmp_a)
+        except OSError as exc:
+            eprint("intake: could not remove owned temp (%s): %s"
+                   % (os.path.basename(tmp_a), exc))
+            kept.append(rec)
+    # Unknown temp-like leftovers are preserved and reported, never removed.
+    for dirpath, _dn, filenames in _walk_dirs(work):
+        for name in sorted(filenames):
+            full = os.path.join(dirpath, name)
+            if os.path.normcase(os.path.abspath(full)) in handled:
+                continue
+            if name.endswith(".consolidate-part") or (
+                    name.startswith(".") and ".consolidate-" in name
+                    and name.endswith(".part")):
+                eprint("intake: preserving unknown temp-like file: %s" % name)
+    try:
+        if kept:
+            tmp_path = pending_path + ".new"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                for rec in kept:
+                    fh.write(json.dumps(rec, sort_keys=True) + "\n")
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.replace(tmp_path, pending_path)
+        elif os.path.isfile(pending_path):
+            os.remove(pending_path)
+    except OSError:
+        pass
 
 
 def _load_intake_journal(path):
@@ -1701,23 +1970,27 @@ def do_dryrun_intake(state):
     print("CONFIRM TOKEN: %s" % token)
 
 
-def _copy_intake_item(item, dst):
-    """Copy/extract one planned intake item and hash the result (worker body).
+def _copy_intake_item(item, dst, pending=None):
+    """Copy/extract one planned intake item and return its verified hash.
 
     Runs on the caller thread when jobs=1, on pool threads otherwise; every
     item writes its own dst, so any worker count yields the same rec. The
-    manifest append stays on the caller thread in plan order.
+    manifest append stays on the caller thread in plan order. copy_verified/
+    extract_member return the digest computed while copying (+ one temp
+    verification), so the renamed file is never hashed again here.
     """
     _slow = _slow_copy_delay()  # CTRL-C-POOLS #239 test seam (None in production)
     if _slow is not None:
         time.sleep(_slow)  # keep the pool busy while the SIGINT test fires
+    register = pending.register if pending is not None else None
     if " :: " in item["src"]:
         archive, member = item["src"].split(" :: ", 1)
-        extract_member(archive, member, dst, mtime_ns=item.get("mtime_ns"))
+        digest = extract_member(archive, member, dst, mtime_ns=item.get("mtime_ns"),
+                                register=register)
     else:
-        copy_verified(item["src"], dst)
+        digest = copy_verified(item["src"], dst, register=register)
     return {"src": item["src"], "rel": item["rel"], "work": dst, "size": item["size"],
-            "mtime": item["mtime_ns"], "sha256": sha256_file(dst)}
+            "mtime": item["mtime_ns"], "sha256": digest}
 
 
 def do_apply_intake(state, jobs=1):
@@ -1749,18 +2022,11 @@ def do_apply_intake(state, jobs=1):
                         done[rel] = r
                     except (ValueError, KeyError):
                         continue
-    # leftover temp files of an interrupted run are ours: drop them
-    for dirpath, _dn, filenames in _walk_dirs(work):
-        for name in filenames:
-            if name.endswith(".consolidate-part"):
-                p = os.path.join(dirpath, name)
-                try:
-                    st = os.lstat(p)
-                    if ml is not None and ml.link_kind(st):
-                        continue
-                    os.remove(p)  # own temp file
-                except OSError:
-                    pass
+    # Sweep only our registered tokenized temps (never unknown *.consolidate-part
+    # user files/symlinks; links are preserved and reported, never followed).
+    pending_path = os.path.join(pdir, "pending.jsonl")
+    _sweep_intake_temps(work, pdir)
+    pending = _IntakePending(pending_path)
     if jobs < 1:
         eprint("--jobs must be >= 1 (1 = serial)")
         sys.exit(EXIT_USAGE)
@@ -1809,7 +2075,7 @@ def do_apply_intake(state, jobs=1):
                     ex = ThreadPoolExecutor(max_workers=min(jobs, len(copies)),
                                             thread_name_prefix="intake-copy")
                     try:
-                        futs = {item["rel"]: ex.submit(_copy_intake_item, item, dst)
+                        futs = {item["rel"]: ex.submit(_copy_intake_item, item, dst, pending)
                                 for item, dst in copies}
                         # collect in plan (submission) order, never from a worker
                         drain(lambda item, dst: futs[item["rel"]].result())
@@ -1825,7 +2091,7 @@ def do_apply_intake(state, jobs=1):
                             ex.shutdown(wait=True)
                             ex = None
                 else:
-                    drain(_copy_intake_item)
+                    drain(lambda item, dst: _copy_intake_item(item, dst, pending))
             except KeyboardInterrupt:
                 try:
                     mf.flush()
@@ -1838,6 +2104,7 @@ def do_apply_intake(state, jobs=1):
         stop.set()
         if hb is not None:
             hb.join()
+    _prune_intake_pending(pending_path)
     with open(os.path.join(pdir, "summary.txt"), "a", encoding="utf-8") as fh:
         fh.write("applied: %d copied, %d reused verified\n" % (counts["copied"], counts["reused"]))
     rec = state["stages"].setdefault("intake", {})
@@ -3036,29 +3303,58 @@ def cmd_doctor(args):
         by_skill, merged = {}, {"tools": {}, "notes": [], "prerequisite_steps": [],
                                 "manual_steps": [], "install_blocked": False,
                                 "install_required": "", "install_all": ""}
+        doctor_ran = False
+        stages_skipped = []
+        indeterminate = False
         for stage in stages:
             skill = STAGE_SKILL[stage]
             skill_dir = find_skill(skill, cfg.get("skills_dirs", []))
             if skill_dir is None:
+                indeterminate = True
+                stages_skipped.append({"stage": stage, "skill": skill,
+                                       "reason": "sibling skill not found"})
+                merged["notes"].append("doctor skipped %s: sibling skill not found" % skill)
                 continue
             doctor = os.path.join(skill_dir, "scripts", "check_prereqs.sh")
             if not os.path.isfile(doctor):
+                indeterminate = True
+                stages_skipped.append({"stage": stage, "skill": skill,
+                                       "reason": "check_prereqs.sh not found"})
+                merged["notes"].append("doctor skipped %s: check_prereqs.sh not found" % skill)
                 continue
-            # No bash on native Windows (no Git Bash/WSL): record it and move on
-            # instead of a traceback; every stage runs through sys.executable.
+            # No bash on native Windows (no Git Bash/WSL): record the failure
+            # and fail closed instead of a traceback or a vacuous required_ok.
             try:
                 proc = subprocess.run([BASH, doctor, "--json"], stdout=subprocess.PIPE,
                                       stderr=subprocess.PIPE, universal_newlines=True,
                                       errors="replace", timeout=600)
             except OSError as exc:
-                by_skill[skill] = {"tools": [], "notes": [
-                    "doctor could not run (%s): native Windows without Git Bash/WSL" % exc]}
+                note = ("doctor could not run (%s): native Windows without Git Bash/WSL" % exc)
+                by_skill[skill] = {"tools": [], "notes": [note]}
+                indeterminate = True
+                stages_skipped.append({"stage": stage, "skill": skill,
+                                       "reason": "doctor could not run"})
                 continue
             try:
-                data = json.loads(proc.stdout or "{}")
+                data = json.loads(proc.stdout or "")
             except ValueError:
-                data = {}
+                data = None
+            if (not isinstance(data, dict) or not isinstance(data.get("tools"), list)
+                    or not data["tools"] or proc.returncode not in (0, 1)):
+                note = "doctor returned no valid tool report (rc=%d)" % proc.returncode
+                entry = data if isinstance(data, dict) else {}
+                entry = dict(entry)
+                entry["tools"] = entry.get("tools") if isinstance(entry.get("tools"), list) else []
+                notes = list(entry.get("notes") or []) if isinstance(entry.get("notes"), list) else []
+                notes.append(note)
+                entry["notes"] = notes
+                by_skill[skill] = entry
+                indeterminate = True
+                stages_skipped.append({"stage": stage, "skill": skill,
+                                       "reason": note})
+                continue
             by_skill[skill] = data
+            doctor_ran = True
             for t in data.get("tools", []):
                 name = t.get("name")
                 cur = merged["tools"].get(name)
@@ -3084,17 +3380,22 @@ def cmd_doctor(args):
                 if val and val not in merged[key]:
                     merged[key] = (merged[key] + "\n" + val).strip()
         merged_tools = sorted(merged["tools"].values(), key=lambda t: t.get("name", ""))
-        required_ok = all(t.get("status") == "ok" for t in merged_tools
-                          if t.get("level") == "required")
-        if args.json or True:
-            doc = {"required_ok": required_ok, "by_skill": by_skill,
-                   "tools": merged_tools, "notes": merged["notes"],
-                   "prerequisite_steps": merged["prerequisite_steps"],
-                   "manual_steps": merged["manual_steps"],
-                   "install_blocked": merged["install_blocked"],
-                   "install_required": merged["install_required"],
-                   "install_all": merged["install_all"]}
+        required_ok = (doctor_ran and not indeterminate and bool(merged_tools)
+                       and all(t.get("status") == "ok" for t in merged_tools
+                               if t.get("level") == "required"))
+        doc = {"required_ok": required_ok, "doctor_ran": doctor_ran,
+               "stages_skipped": stages_skipped, "by_skill": by_skill,
+               "tools": merged_tools, "notes": merged["notes"],
+               "prerequisite_steps": merged["prerequisite_steps"],
+               "manual_steps": merged["manual_steps"],
+               "install_blocked": merged["install_blocked"],
+               "install_required": merged["install_required"],
+               "install_all": merged["install_all"]}
         if args.install:
+            if not doctor_ran or indeterminate:
+                eprint("doctor: no valid doctor report; refusing --install "
+                       "(cannot verify prerequisites)")
+                sys.exit(1)
             for stage in stages:
                 skill = STAGE_SKILL[stage]
                 skill_dir = find_skill(skill, cfg.get("skills_dirs", []))

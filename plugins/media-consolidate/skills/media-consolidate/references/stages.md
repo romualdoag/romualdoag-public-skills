@@ -9,8 +9,13 @@ where noted.
 Inputs: folders and/or Takeout `.zip`/`.tgz` parts. Zip/tgz sources require
 `--work-mode copy` (init refuses them in in-place mode). In **copy mode** every
 Takeout part is extracted into ONE folder `WORK/<label>/` (a photo's `.json`
-is often in another part); folders are copied file by file (`copy2` to
-`<name>.consolidate-part`, fsync, SHA-256 compare, atomic rename). Skipped and
+is often in another part); folders are copied file by file into a hidden
+unique tokenized temp (`<basename>.consolidate-<token>.part`, created
+`O_CREAT|O_EXCL|O_NOFOLLOW`, 0600, fsync, SHA-256 over the copy + one temp
+verify, atomic rename; returned digest feeds the manifest with no re-hash).
+Pending temps are recorded in `plans/00-intake/pending.jsonl`; the pre-apply
+sweep removes only registered regular owned temps and preserves/reports
+unknown `*.consolidate-part` files and links (never follows them). Skipped and
 counted: cloud placeholders, files younger than `--min-age`, anything inside
 `*.photoslibrary` (the whole source is refused). Zip-slip/tar-slip members
 are refused. Scan output: `plans/00-intake/plan.json`, `intake.jsonl`

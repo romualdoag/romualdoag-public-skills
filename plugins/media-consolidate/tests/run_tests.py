@@ -1645,6 +1645,9 @@ def test_doctor_merge(base):
     check("exiftool" in names and "ffmpeg" in names, "merged tools include exiftool+ffmpeg")
     for key in ("install_required", "notes"):
         check(key in doc, "doctor --json has %s" % key)
+    check(doc.get("doctor_ran") is True, "doctor --json reports doctor_ran true when doctors ran")
+    check(isinstance(doc.get("stages_skipped"), list) and not doc["stages_skipped"],
+          "doctor --json reports no skipped stages on a healthy run")
 
 
 def test_lock_no_hostname():
@@ -2320,6 +2323,352 @@ def _report_subprocess_failure(name, p):
         print(p.stderr, end="" if p.stderr.endswith("\n") else "\n")
 
 
+def test_sec_r02_08_intake_temp(base):
+    """SEC-R02-08 (#492): tokenized exclusive intake temps + owned sweep.
+
+    Fail-before: copy_verified/extract_member wrote the fixed
+    `<dst>.consolidate-part` with open("wb") (following a planted symlink to
+    victim.txt, overwriting it) and the pre-apply sweep removed every
+    `*.consolidate-part` under WORK (deleting a user file with that suffix).
+    Now: unique tokenized hidden temp created O_EXCL|O_NOFOLLOW, pending
+    journal ownership, sweep only removes registered regular temps and
+    preserves/report unknown suffix files and links.
+    """
+    import tarfile
+    import unittest.mock as mock
+    import consolidate as con_mod
+
+    fix = os.path.join(base, "sec492")
+    os.makedirs(fix)
+    src_dir = os.path.join(fix, "src")
+    os.makedirs(src_dir)
+    src = os.path.join(src_dir, "photo.jpg")
+    data = b"REAL-MEDIA-BYTES" * 100
+    with open(src, "wb") as fh:
+        fh.write(data)
+    want = hashlib.sha256(data).hexdigest()
+    victim = os.path.join(fix, "victim.txt")
+    with open(victim, "wb") as fh:
+        fh.write(b"IMPORTANT-USER-DATA")
+
+    def symlink_or_none(target, link):
+        try:
+            os.symlink(target, link)
+            return True
+        except (OSError, AttributeError, TypeError):
+            return False
+
+    # (1) direct copy: planted fixed-suffix symlink must be ignored/preserved
+    dst = os.path.join(fix, "out", "photo.jpg")
+    os.makedirs(os.path.dirname(dst))
+    planted = dst + ".consolidate-part"
+    linked = symlink_or_none(victim, planted)
+    digest = con_mod.copy_verified(src, dst)
+    check(digest == want, "sec492 copy_verified returns the content digest")
+    with open(dst, "rb") as fh:
+        check(fh.read() == data and not os.path.islink(dst),
+              "sec492 copy_verified wrote a regular destination")
+    with open(victim, "rb") as fh:
+        check(fh.read() == b"IMPORTANT-USER-DATA",
+              "sec492 copy_verified never wrote through the planted symlink")
+    if linked:
+        check(os.path.islink(planted) and os.readlink(planted) == victim,
+              "sec492 copy_verified preserved the unrelated planted symlink")
+
+    # (2) explicit planned temp path that exists (symlink or file) is refused
+    dst2 = os.path.join(fix, "out2", "photo2.jpg")
+    os.makedirs(os.path.dirname(dst2))
+    bad_part = os.path.join(os.path.dirname(dst2), ".photo2.jpg.consolidate-0123456789abcdef.part")
+    if symlink_or_none(victim, bad_part):
+        refused = False
+        try:
+            con_mod.copy_verified(src, dst2, part=bad_part)
+        except TypeError:
+            refused = False
+        except (IOError, OSError):
+            refused = True
+        check(refused, "sec492 copy_verified refuses a pre-planted symlink at the temp path")
+        check(not os.path.exists(dst2), "sec492 refused copy left no destination")
+        with open(victim, "rb") as fh:
+            check(fh.read() == b"IMPORTANT-USER-DATA",
+                  "sec492 refused copy left victim intact")
+        check(os.path.islink(bad_part), "sec492 refused copy preserved the symlink")
+    dst3 = os.path.join(fix, "out3", "photo3.jpg")
+    os.makedirs(os.path.dirname(dst3))
+    bad_file = os.path.join(os.path.dirname(dst3), ".photo3.jpg.consolidate-0123456789abcdef.part")
+    with open(bad_file, "wb") as fh:
+        fh.write(b"KEEP-EXISTING")
+    refused = False
+    try:
+        con_mod.copy_verified(src, dst3, part=bad_file)
+    except TypeError:
+        refused = False
+    except (IOError, OSError):
+        refused = True
+    check(refused, "sec492 copy_verified refuses an existing file at the temp path")
+    with open(bad_file, "rb") as fh:
+        check(fh.read() == b"KEEP-EXISTING",
+              "sec492 refused copy did not clobber the existing temp-like file")
+
+    # (3) zip + tar entry points: same exclusive temp + digest contract
+    zip_path = os.path.join(fix, "arch.zip")
+    with zipfile.ZipFile(zip_path, "w") as zf:
+        zf.writestr("member.txt", data)
+    tar_path = os.path.join(fix, "arch.tar.gz")
+    with tarfile.open(tar_path, "w:gz") as tf:
+        import io
+        info = tarfile.TarInfo("member.txt")
+        info.size = len(data)
+        tf.addfile(info, io.BytesIO(data))
+    for tag, archive in (("zip", zip_path), ("tar", tar_path)):
+        edst = os.path.join(fix, "extract-" + tag, "member.txt")
+        os.makedirs(os.path.dirname(edst))
+        eplant = edst + ".consolidate-part"
+        elinked = symlink_or_none(victim, eplant)
+        edigest = con_mod.extract_member(archive, "member.txt", edst,
+                                         mtime_ns=1600000000000000000)
+        check(edigest == want, "sec492 %s extract_member returns the digest" % tag)
+        with open(edst, "rb") as fh:
+            check(fh.read() == data and not os.path.islink(edst),
+                  "sec492 %s extraction wrote a regular destination" % tag)
+        with open(victim, "rb") as fh:
+            check(fh.read() == b"IMPORTANT-USER-DATA",
+                  "sec492 %s extraction never wrote through the planted symlink" % tag)
+        if elinked:
+            check(os.path.islink(eplant), "sec492 %s extraction preserved planted symlink" % tag)
+        # explicit symlink at planned temp path refused
+        edst2 = os.path.join(fix, "extract2-" + tag, "member.txt")
+        os.makedirs(os.path.dirname(edst2))
+        ebad = os.path.join(os.path.dirname(edst2),
+                            ".member.txt.consolidate-0123456789abcdef.part")
+        if symlink_or_none(victim, ebad):
+            refused = False
+            try:
+                con_mod.extract_member(archive, "member.txt", edst2, part=ebad)
+            except TypeError:
+                refused = False
+            except (IOError, OSError):
+                refused = True
+            check(refused, "sec492 %s extract_member refuses a temp symlink" % tag)
+            with open(victim, "rb") as fh:
+                check(fh.read() == b"IMPORTANT-USER-DATA",
+                      "sec492 %s refused extraction left victim intact" % tag)
+
+    # (4) end-to-end intake apply around the same planted files + sweep
+    esrc = os.path.join(fix, "esrc")
+    os.makedirs(esrc)
+    with open(os.path.join(esrc, "a.txt"), "wb") as fh:
+        fh.write(b"AAA-content")
+    with open(os.path.join(esrc, "b.txt"), "wb") as fh:
+        fh.write(b"BBB-content")
+    edest = os.path.join(fix, "edest")
+    estate = init_state(base, "sec492-state", [esrc], edest,
+                        ["dedup", "repair", "sensitive", "convert"])
+    p = con("scan", "--state", estate, "intake")
+    check(p.returncode == 0, "sec492 intake scan rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    if p.returncode != 0:
+        return
+    p = con("dry-run", "--state", estate, "intake")
+    tok = token_of(p)
+    check(p.returncode == 0 and bool(tok), "sec492 intake dry-run printed a token")
+    with open(os.path.join(estate, "consolidate.json"), encoding="utf-8") as fh:
+        work = json.load(fh)["config"]["work"]
+    label = os.path.basename(esrc)
+    ldir = os.path.join(work, label)
+    os.makedirs(ldir, exist_ok=True)
+    user_file = os.path.join(ldir, "user.consolidate-part")
+    with open(user_file, "wb") as fh:
+        fh.write(b"USER-OWN-FILE")
+    old_link = os.path.join(ldir, "a.txt.consolidate-part")
+    old_linked = symlink_or_none(victim, old_link)
+    # unregistered tokenized-looking temp must survive (no ownership record)
+    unknown_tok = os.path.join(ldir, ".a.txt.consolidate-0123456789abcdef.part")
+    with open(unknown_tok, "wb") as fh:
+        fh.write(b"UNREGISTERED")
+    # registered owned temp from a pretend previous crash must be swept
+    owned_tok = os.path.join(ldir, ".b.txt.consolidate-abcdef0123456789.part")
+    with open(owned_tok, "wb") as fh:
+        fh.write(b"OWNED-LEFTOVER")
+    pending = os.path.join(estate, "plans", "00-intake", "pending.jsonl")
+    with open(pending, "w", encoding="utf-8") as fh:
+        json.dump({"tmp": owned_tok, "dst": os.path.join(ldir, "b.txt"),
+                   "token": "abcdef0123456789", "rel": os.path.join(label, "b.txt")}, fh)
+        fh.write("\n")
+    p = con("apply", "--state", estate, "intake", "--confirm", tok or "x")
+    check(p.returncode == 0, "sec492 intake apply rc=%d: %s" % (p.returncode, p.stderr[-400:]))
+    with open(victim, "rb") as fh:
+        check(fh.read() == b"IMPORTANT-USER-DATA",
+              "sec492 apply left victim.txt unchanged")
+    if os.path.isfile(user_file):
+        with open(user_file, "rb") as fh:
+            check(fh.read() == b"USER-OWN-FILE",
+                  "sec492 apply preserved the user's *.consolidate-part file")
+    else:
+        check(False, "sec492 apply deleted the user's *.consolidate-part file")
+    with open(unknown_tok, "rb") as fh:
+        check(fh.read() == b"UNREGISTERED",
+              "sec492 sweep preserved an unregistered tokenized temp")
+    check(not os.path.exists(owned_tok), "sec492 sweep removed the registered owned temp")
+    if old_linked:
+        check(os.path.islink(old_link), "sec492 sweep preserved the planted old-suffix symlink")
+    for name, want_bytes in (("a.txt", b"AAA-content"), ("b.txt", b"BBB-content")):
+        target = os.path.join(ldir, name)
+        check(os.path.isfile(target) and not os.path.islink(target),
+              "sec492 %s is a regular copied file" % name)
+        with open(target, "rb") as fh:
+            check(fh.read() == want_bytes, "sec492 %s content matches source" % name)
+
+
+def test_cons_intake_rehash(base):
+    """CONS-INTAKE-REHASH (#510): copy hashes source during the copy and
+    verifies the temp once (<=2 passes), returning the digest for manifest.
+    Fail-before: copy_verified hashed src + temp via sha256_file and
+    _copy_intake_item hashed dst again (3 sha256_file calls, 4 reads).
+    """
+    import unittest.mock as mock
+    import consolidate as con_mod
+    fix = os.path.join(base, "rehash510")
+    os.makedirs(fix)
+    src = os.path.join(fix, "big.bin")
+    data = b"0123456789abcdef" * (4096 * 8)  # 512 KiB
+    with open(src, "wb") as fh:
+        fh.write(data)
+    want = hashlib.sha256(data).hexdigest()
+    real_sha = con_mod.sha256_file
+    calls = []
+
+    def counting(path):
+        calls.append(path)
+        return real_sha(path)
+
+    item = {"src": src, "rel": "lab/big.bin", "size": len(data),
+            "mtime_ns": os.stat(src).st_mtime_ns, "kind": "file"}
+    dst = os.path.join(fix, "work", "big.bin")
+    with mock.patch.object(con_mod, "sha256_file", side_effect=counting):
+        rec = con_mod._copy_intake_item(item, dst)
+    check(rec.get("sha256") == want, "rehash510 manifest sha256 matches the source hash")
+    check(len(calls) <= 1,
+          "rehash510 copy path calls sha256_file at most once (got %d)" % len(calls))
+    with open(dst, "rb") as fh:
+        check(fh.read() == data, "rehash510 copied file content matches")
+    # archive member path also returns the digest with at most one sha256_file
+    archive = os.path.join(fix, "arch.zip")
+    with zipfile.ZipFile(archive, "w") as zf:
+        zf.writestr("member.bin", data)
+    item2 = {"src": archive + " :: member.bin", "rel": "lab2/member.bin",
+             "size": len(data), "mtime_ns": 1600000000000000000, "kind": "zip-member"}
+    dst2 = os.path.join(fix, "work2", "member.bin")
+    calls[:] = []
+    with mock.patch.object(con_mod, "sha256_file", side_effect=counting):
+        rec2 = con_mod._copy_intake_item(item2, dst2)
+    check(rec2.get("sha256") == want, "rehash510 archive manifest sha256 matches")
+    check(len(calls) <= 1,
+          "rehash510 extract path calls sha256_file at most once (got %d)" % len(calls))
+    # mismatch removes the temp and raises (no destination)
+    bad_dst = os.path.join(fix, "bad", "big.bin")
+    raised = False
+    with mock.patch.object(con_mod, "sha256_file", return_value="0" * 64):
+        try:
+            con_mod.copy_verified(src, bad_dst)
+        except (IOError, OSError):
+            raised = True
+    check(raised, "rehash510 mismatch raises")
+    check(not os.path.exists(bad_dst), "rehash510 mismatch left no destination")
+    if os.path.isdir(os.path.dirname(bad_dst)):
+        check(not [n for n in os.listdir(os.path.dirname(bad_dst))
+                   if "consolidate" in n or n.endswith(".part")],
+              "rehash510 mismatch removed its temp")
+
+
+def test_sec_r02_09_doctor_failclosed(base):
+    """SEC-R02-09 (#495): doctor fails closed when no sibling doctor ran.
+
+    Fail-before: missing bash returned exit 0 with required_ok=true, tools=[].
+    Now required_ok=false, doctor_ran=false, stages_skipped names the skill,
+    exit 1; --install without a doctor report refuses; a doctor that did run
+    with a missing required tool still exits 1.
+    """
+    fix = os.path.join(base, "sec495")
+    state = os.path.join(fix, "state")
+
+    def make_stub(root, content):
+        sk = os.path.join(root, "media-repair")
+        scripts = os.path.join(sk, "scripts")
+        os.makedirs(scripts, exist_ok=True)
+        with open(os.path.join(sk, "SKILL.md"), "w", encoding="utf-8") as fh:
+            fh.write("---\nname: media-repair\ndescription: stub\nmetadata:\n"
+                     "  version: \"1.0.0\"\n---\n")
+        with open(os.path.join(scripts, "diagnose.py"), "w", encoding="utf-8") as fh:
+            fh.write("# stub diagnose\n")
+        with open(os.path.join(scripts, "check_prereqs.sh"), "w", encoding="utf-8") as fh:
+            fh.write(content)
+
+    make_stub(state, "#!/bin/sh\necho '{}'\n")
+    with open(os.path.join(state, "consolidate.json"), "w", encoding="utf-8") as fh:
+        json.dump({"config": {"stages_selected": ["repair"],
+                              "skills_dirs": [state]}, "stages": {}}, fh)
+    emptybin = os.path.join(fix, "empty-bin")
+    os.makedirs(emptybin)
+    e = dict(os.environ)
+    e["PATH"] = emptybin
+    p = run([sys.executable, "-I", CON, "doctor", "--state", state, "--json"], env=e)
+    check(p.returncode == 1,
+          "sec495 doctor without bash exits 1 (got %d)" % p.returncode)
+    try:
+        doc = json.loads(p.stdout or "{}")
+    except ValueError:
+        doc = {}
+    check(doc.get("required_ok") is False,
+          "sec495 doctor without bash reports required_ok=false")
+    check(doc.get("doctor_ran") is False,
+          "sec495 doctor without bash reports doctor_ran=false")
+    check(isinstance(doc.get("stages_skipped"), list) and
+          any(s.get("skill") == "media-repair" for s in doc.get("stages_skipped", [])),
+          "sec495 doctor without bash names the skipped stage")
+    notes = doc.get("by_skill", {}).get("media-repair", {}).get("notes", [])
+    check(any("doctor could not run" in n for n in notes),
+          "sec495 by_skill keeps the failure reason")
+    p = run([sys.executable, "-I", CON, "doctor", "--state", state, "--install",
+             "--yes", "--json"], env=e)
+    check(p.returncode == 1,
+          "sec495 doctor --install refuses when no doctor ran (got %d)" % p.returncode)
+
+    # in-process: a stub doctor that does run (BASH = python) with a missing
+    # required tool -> doctor_ran true, required_ok false, exit 1; all-ok -> 0
+    import argparse
+    import contextlib
+    import io
+    import unittest.mock as mock
+    import consolidate as con_mod
+    for tag, status, rc_want, ok_want in (("missing", "missing", 1, False),
+                                          ("ok", "ok", 0, True)):
+        st = os.path.join(fix, "stub-" + tag)
+        payload = {"tools": [{"name": "python3", "level": "required",
+                              "status": status, "purpose": "runs scripts"}],
+                   "notes": []}
+        make_stub(st, "print(%r)\n" % json.dumps(payload))
+        with open(os.path.join(st, "consolidate.json"), "w", encoding="utf-8") as fh:
+            json.dump({"config": {"stages_selected": ["repair"],
+                                  "skills_dirs": [st]}, "stages": {}}, fh)
+        args = argparse.Namespace(state=st, install=False, yes=False, all=False, json=True)
+        buf = io.StringIO()
+        code = 0
+        try:
+            with mock.patch.object(con_mod, "BASH", sys.executable), \
+                    contextlib.redirect_stdout(buf):
+                con_mod.cmd_doctor(args)
+        except SystemExit as exc:
+            code = exc.code or 0
+        try:
+            doc = json.loads(buf.getvalue())
+        except ValueError:
+            doc = {}
+        check(code == rc_want and doc.get("required_ok") is ok_want
+              and doc.get("doctor_ran") is True,
+              "sec495 stub doctor %s: rc=%d required_ok=%r doctor_ran=%r"
+              % (tag, code, doc.get("required_ok"), doc.get("doctor_ran")))
+
+
 def main():
     incr = subprocess.run([sys.executable, "-I",
                            os.path.join(ROOT, "tests", "test_incremental.py")],
@@ -2361,7 +2710,9 @@ def main():
                    test_free_space, test_space_plan, test_photoslibrary_refused,
                    test_sec_r02_04_photos_guard, test_sec_r02_04_walk_links,
                    test_sec_r02_05_init_containment, test_inplace_default,
-                   test_spaces_stages_all_green):
+                   test_spaces_stages_all_green,
+                   test_sec_r02_08_intake_temp, test_cons_intake_rehash,
+                   test_sec_r02_09_doctor_failclosed):
             try:
                 fn(base)
             except _Abort as exc:

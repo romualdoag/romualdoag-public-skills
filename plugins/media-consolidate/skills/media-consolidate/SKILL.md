@@ -2,7 +2,7 @@
 name: media-consolidate
 description: Consolidate several photo/video dumps (Google Takeout, Apple Photos exports, old backups, phone dumps) into one deduplicated, correctly dated library by running the sibling skills in a fixed order with a user checkpoint before every stage. Use when the user wants to merge or consolidate libraries. Plan, dry-run token, apply, full reverse undo; never deletes. Refuses `*.photoslibrary` bundles by path name alone (no tool contact) and gives the export steps.
 license: MIT
-compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; native Windows runs the Python flow with `py -I` (the combined doctor and the bash installer/prerequisite scripts need bash: use WSL/Git Bash or install the skill folders manually).
+compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; native Windows runs the Python flow with `py -I` (the combined doctor and the bash installer/prerequisite scripts need bash: use WSL/Git Bash or follow `references/quickstart-windows.md`).
 metadata:
   author: romualdoag
   version: "1.0.0"
@@ -48,8 +48,8 @@ Stage contracts, fingerprints, undo order and the test plan live in the skill:
 4. **Never invent data.** Uncertain files go to a review list for the user.
 5. **Undo is strictly reverse**: convert -> sensitive -> organize -> dedup (also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)), stopping at the first refused stage.
 6. **Refuse `*.photoslibrary` from the path name alone** anywhere (source, reference, work, dest): refuse BEFORE any tool runs - never locate, list, stat, glob, grep, read or search for the bundle or its parent folder (no Read/Glob/Grep/Bash at all; the path text is enough), give the export steps (Photos > File > Export > Export Unmodified Originals with Export IPTC as XMP, or `osxphotos export`), propose nothing inside it; also refuse stale plans, changed inputs (exit 5) and token mismatches (exit 6).
-7. **Prerequisite check first**: run `bash scripts/check_prereqs.sh --json` before asking for paths, show what is missing and the install plan, ask before any install;
-   after `init`, `consolidate.py doctor --state STATE` merges the sibling reports (one install plan, one yes), except the sensitive models/venv (own consent at that stage).
+7. **Prerequisite check first**: on macOS/Linux/WSL/Git Bash run `bash scripts/check_prereqs.sh --json` before asking for paths; native Windows without bash follows `references/quickstart-windows.md` (manual `py --version`, `ffmpeg -version`, `exiftool -ver` check), show what is missing and the install plan, ask before any install;
+   after `init`, `consolidate.py doctor --state STATE` merges the sibling reports (one install plan, one yes), except the sensitive models/venv (own consent at that stage). A doctor without bash fails closed (`doctor_ran: false`, `required_ok: false`, exit 1) — never treat it as verified.
 
 ## Workflow (in the user's language: first reply, then one question at a time)
 
@@ -60,7 +60,7 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    check first) and ask for an exported folder; stop there. Otherwise start EVERY run with the pipeline sentence (in the user's language, whatever the
    prompt language): "I'll run the media-consolidate pipeline: intake -> repair -> dedup -> organize ->
    sensitive -> convert, with a dry-run and your explicit yes before every stage." Do not skip this sentence.
-   Then run `bash scripts/check_prereqs.sh --json` FIRST, report what is ok or missing (the install plan), ask before any install,
+   Then run `bash scripts/check_prereqs.sh --json` FIRST (native Windows without bash: the manual check in `references/quickstart-windows.md`), report what is ok or missing (the install plan), ask before any install,
    and ask the first missing detail (one question at a time).
 1. **Sources**: which folders / Takeout zips / Apple exports; label each.
    Refuse `*.photoslibrary` with the export instructions.

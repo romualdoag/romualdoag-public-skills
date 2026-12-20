@@ -16,9 +16,16 @@ Só Python oficial + pip + downloads verificados por SHA-256. Nada de bash.
 
 No PowerShell, dentro da pasta `scripts/` do skill:
 
+> **Pergunte antes de provisionar:** rode primeiro `win-setup.ps1 -VerifyOnly`
+> (só confere, não instala nada). Só rode a forma provisionadora
+> `win-setup.ps1` (sem `-VerifyOnly`) depois de perguntar ao usuário e obter
+> um sim explícito: ela baixa ferramentas portáteis e instala globalmente os
+> pacotes Python com pin (`numpy` e `onnxruntime` por Python, `tzdata`).
+
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\win-setup.ps1
 powershell -ExecutionPolicy Bypass -File .\win-setup.ps1 -VerifyOnly
+# somente depois da pergunta explícita e de um sim do usuário (provisiona; baixa ferramentas portáteis + pacotes Python globais):
+powershell -ExecutionPolicy Bypass -File .\win-setup.ps1
 ```
 
 O script provisiona **todo** interpretador utilizável: `python` primeiro e o
@@ -28,9 +35,10 @@ alvo do lançador `py` quando for outro binário. Atenção: `py` escolhe o Pyth
 wheel de onnxruntime.
 
 Instala globalmente (sem `--user`: o skill roda como `py -I`, e o modo
-isolado ignora site-packages de usuário) `numpy` + o `onnxruntime` pinado
-para o seu Python (3.9: 1.19.2; 3.10: 1.23.2; 3.11–3.14: 1.32.0) + `tzdata`
-(o Windows não tem banco de fusos do sistema e o scan resolve `--tz` por ele)
+isolado ignora site-packages de usuário) os pins por Python: `numpy`
+(3.9: 2.0.2; 3.10: 2.2.6; 3.11: 2.4.6; 3.12–3.14: 2.5.5), `onnxruntime`
+(3.9: 1.19.2; 3.10: 1.23.2; 3.11–3.14: 1.32.0) e `tzdata` 2026.6 (o Windows
+não tem banco de fusos do sistema e o scan resolve `--tz` por ele)
 e confere que `ffmpeg`/`exiftool` rodam. Sem bash, sem WSL, sem admin.
 
 ## 3. Modelos (seção sensitive: download único, ~100 MB, com consentimento)
