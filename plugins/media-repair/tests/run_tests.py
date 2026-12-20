@@ -2056,6 +2056,10 @@ def main():
                           capture_output=True, text=True)
     print(incr.stdout, end="")
     fails += incr.returncode != 0
+    storage = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_storage.py")],
+                             capture_output=True, text=True)
+    print(storage.stdout, end="")
+    fails += storage.returncode != 0
     print(f"\n{fails} failure(s)")
     sys.exit(1 if fails else 0)
 

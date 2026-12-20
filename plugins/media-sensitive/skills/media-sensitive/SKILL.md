@@ -209,6 +209,8 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    Write-ahead: one `pending` intention per file is journaled (fsync) before the first move, so a kill
    mid-run is recoverable - untouched intentions are retried, touched ones are refused until
    `undo.py` resolves them. Complete journals keep no `pending` lines and are byte-identical for any N.
+   Space: rename uses no extra space; move/quarantine use no extra space on the same volume and only
+   copy across volumes (free space is checked before the first move and refused with the numbers when it does not fit).
 9. **Undo** - `python3 -I scripts/undo.py OUT/journal.jsonl [--dry-run]` restores units whole and
    refuses any unit whose file changed since apply. Same `--jobs N` / `--progress on|off`
    (default `on`, stderr `undo: [i/N] units`) as apply.

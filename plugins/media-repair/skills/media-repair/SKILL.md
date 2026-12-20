@@ -179,23 +179,20 @@ how to undo it (before any replacement, delete the new `*_fixed.*` files; after 
 Then offer the two delivery options: **keep both** (default) or **replace the problem file** (step 7).
 
 ### 7. Optional: replace the problem file (only if the user asks)
-Overwrite only when the user explicitly chose it for these files (in the
-current conversation - "fix them in place", "overwrite", "substituir"). Ask
-if unclear. Use the script, never `cp`/`mv`/ffmpeg `-y`:
+Overwrite only when the user explicitly chose it for these files (in the current conversation - "fix them in place", "overwrite", "substituir"). Ask if unclear. Use the script, never `cp`/`mv`/ffmpeg `-y`:
 ```bash
 python3 -I scripts/replace_original.py "ORIGINAL" COPY_fixed.ext \
         --expect-sha256 <hash from step 1> [--apple] [--keep-mtime] [--dry-run] \
-        [--from-jsonl plans/01-repair/diagnose.jsonl]
+        [--move-fixed] [--from-jsonl plans/01-repair/diagnose.jsonl]
 ```
 It refuses unless the repair re-verifies as `VERDICT: OK` and the original
 still has the hash recorded in step 1. With `--from-jsonl`, a fresh `OK` line
 for the repair (same path, size, mtime and sha256, from `scripts/scan.py`,
 scanned under compatible flags - a recorded scan mode, `--apple` coverage when `--apple` is passed, and from a scan that actually decoded the file: a `--fast` still line with `decode_skipped: true` never vouches) counts as the re-verification, so a known-good
 file is not decoded twice. A line scanned without `--apple` never vouches for an `--apple` replace (re-run `scan.py` with `--apple` instead).
-It keeps a verified backup in
-`media-repair-backup/` next to the original (plus `replace-log.jsonl`) and
-swaps the file atomically under the same name. Use `--no-backup` only if the
-user explicitly declines a backup; `--backup-dir DIR` to put it elsewhere.
+It keeps a verified backup in `media-repair-backup/` next to the original (plus `replace-log.jsonl`) and swaps the file atomically under the same name. On the same volume the backup is a hard link (no new bytes); without hard links or across volumes it is a verified copy.
+Space per option: default copies the repair to a temp file while the original exists; `--move-fixed` uses the verified `*_fixed.*` file itself (same volume: no copy; another volume: copy, verify, then remove it) so only the backup and the repaired file remain.
+Never suggest `--no-backup` to save space: it drops the fallback (use `--move-fixed` or `--backup-dir DIR` on another drive). Free space is checked before starting and the replace is refused with the numbers when it does not fit. Use `--no-backup` only if the user explicitly declines a backup.
 `--keep-mtime` keeps the original file date (galleries that sort by date).
 `--dry-run` prints the record and changes nothing. With `--apple`, gate 1 also
 requires AVFoundation to report the repair playable (otherwise the verdict is
