@@ -22,10 +22,13 @@ For disagreeing `review` units only, the export writes:
   reasons and scores: never send this file anywhere);
 - a `.tie-break-export` marker.
 
-It needs the local second opinion. The queue is empty by construction:
-every `review` frame already carries a corroborating second opinion
-(>= 0.30), so no `review` frame can disagree (detector-only frames are
-`safe`); with `--no-second-opinion` there are no `review` units at all.
+It needs the local second opinion. The queue can have items: since the
+lone-second rule (see [thresholds.md](thresholds.md)), a frame whose second
+opinion is >= 0.30 while the detector stays silent is `review`, and the two
+models genuinely disagree on it, so `--export-review` queues those units.
+Frames where both models agree (e.g. a moderate detector score corroborated by
+the second opinion) stay local; with `--no-second-opinion` every frame is
+`safe`, so there are no `review` units and the queue is empty.
 
 Before exporting, show the per-run consent from the skill body (step 5):
 only frame images, unit ids and instants leave this machine; file paths,
@@ -51,9 +54,12 @@ warning.
 
 `--delete-export` needs the marker, refuses a symlinked `frames/`, removes
 only tool-named frames (anything else in `frames/` is preserved) plus the
-queue and sources files, and deletes before recording: a failed cleanup
-refuses with exit 2 and records nothing. Record the suggestions, then delete
-the export folder.
+queue and sources files. It records the suggestions first:
+`tie_break_suggestions.json` is written to a temp file (flush + fsync) and
+atomically replaced, then deletes the export folder. A failed write keeps the
+export intact, records nothing and refuses with exit 2; a failed cleanup keeps
+the suggestions already recorded and refuses with exit 2, listing what to
+remove by hand.
 
 The export/merge lifecycle stays pinned by the plugin test suite on
 hand-written queues.

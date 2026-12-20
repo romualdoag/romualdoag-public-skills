@@ -15,9 +15,9 @@ Dispositions (the agent ALWAYS asks the user first; rename is the pre-selected s
   quarantine  DEST/_sensivel/_quarentena/<path relative to the scanned root>; reversible.
 
 Selection: units of the plan whose tier is in --tiers (default: sensitive only), or exactly the rows
-of --only (a review.csv edited by the user: rows whose last `decision` column is `sensitive`, or
-every row if the file has no decision column; or a labels.csv written by review_app.py:
-rows whose `label` column is `sensitive`). `safe` units are never touched.
+of --only (a review.csv edited by the user: rows whose `decision` column, wherever it sits in the
+header, is `sensitive`, or every row if the file has neither a decision nor a label column; or a
+labels.csv written by review_app.py: rows whose `label` column is `sensitive`). `safe` units are never touched.
 
 Safety: dry run unless --apply (explicit --dry-run is the same, mutually exclusive with --apply); refuses the whole run if a selected file changed since the scan
 (missing, size, mtime or SHA-256); refuses *.photoslibrary and --reference folders; never overwrites
@@ -84,11 +84,31 @@ def is_under(path, folder):
     return ml.path_inside(path, folder)
 
 
-def read_journal(path):
+def read_journal(path, warn=True):
+    """Read journal.jsonl. A torn line (killed mid-append) or non-object line
+    is skipped with a count-only warning, never fatal (same policy as the scan
+    journal): every complete record, including earlier `pending` intentions,
+    stays usable by apply/undo/purge/mapping."""
     if not os.path.exists(path):
         return []
-    with open(path, encoding="utf-8") as fh:
-        return [json.loads(line) for line in fh if line.strip()]
+    recs, torn = [], 0
+    with open(path, "rb") as fh:
+        for raw in fh:
+            if not raw.strip():
+                continue
+            try:
+                rec = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                torn += 1
+                continue
+            if not isinstance(rec, dict):
+                torn += 1
+                continue
+            recs.append(rec)
+    if torn and warn:
+        sys.stderr.write("warning: ignored %d torn journal line(s); complete records kept\n"
+                         % torn)
+    return recs
 
 
 def live_records(recs):
@@ -330,12 +350,15 @@ def select_units(plan, tiers, only):
         sys.exit("--only: the CSV needs a header with a `path` column (review.csv or labels.csv)")
     header = [h.strip().lower() for h in rows[0]]
     pi = header.index("path")
-    # review.csv edited by the user: the last `decision` column decides; a labels.csv
-    # written by review_app.py carries a `label` column with the same values, so it is
-    # accepted directly (label==sensitive == decision==sensitive). A review.csv with
-    # neither column keeps the old behaviour: every row is selected.
-    if rows[0][-1].lower().strip().startswith("decision"):
-        di = len(rows[0]) - 1
+    # review.csv edited by the user: the `decision` column decides, wherever it
+    # sits in the header (a comment column added after it must never turn the
+    # filter off and select every row); a labels.csv written by review_app.py
+    # carries a `label` column with the same values, so it is accepted directly
+    # (label==sensitive == decision==sensitive). A review.csv with neither
+    # column keeps the old behaviour: every row is selected.
+    dec = [i for i, h in enumerate(header) if h.startswith("decision")]
+    if dec:
+        di = dec[-1]
         wanted = [r[pi] for r in rows[1:]
                   if r and len(r) > max(pi, di) and r[di].strip().lower() == "sensitive"]
     elif "label" in header:
@@ -550,7 +573,8 @@ def _pending_evidence(r):
 
 
 def compact_covered_pendings(journal):
-    """Drop `pending` lines covered by a later apply/undo for the same dst.
+    """Drop `pending` lines covered by a later apply/undo for the same dst, and
+    any torn or non-object line left by a kill mid-append.
 
     Also drops `pending` lines with no filesystem trace (#292): a unit that
     failed and rolled back cleanly leaves intentions without completions, but
@@ -559,15 +583,27 @@ def compact_covered_pendings(journal):
 
     Crash-safe: the rewrite goes to a temp file (flush + fsync) + atomic
     os.replace, so an interruption leaves the previous valid journal behind.
+    Without a dropped line the file is left byte-identical.
     Returns the number of dropped lines (0 = file untouched)."""
     if not os.path.exists(journal):
         return 0
-    with open(journal, encoding="utf-8") as fh:
-        lines = fh.readlines()
-    if not any('"pending"' in ln for ln in lines):
-        return 0
-    indexed = [(ln, json.loads(ln)) for ln in lines if ln.strip()]
-    if not indexed:
+    indexed, torn = [], 0
+    with open(journal, "rb") as fh:
+        raw_lines = fh.readlines()
+    for raw in raw_lines:
+        if not raw.strip():
+            continue
+        try:
+            ln = raw.decode("utf-8")
+            r = json.loads(ln)
+        except (UnicodeDecodeError, ValueError):
+            torn += 1
+            continue
+        if not isinstance(r, dict):
+            torn += 1
+            continue
+        indexed.append((ln, r))
+    if not indexed and not torn:
         return 0
     seen, drop = set(), set()
     for i in range(len(indexed) - 1, -1, -1):
@@ -592,17 +628,19 @@ def compact_covered_pendings(journal):
                 drop.add(i)
         except OSError:
             pass
-    if not drop:
+    if not drop and not torn:
         return 0
     tmp = journal + ".wal-compact-tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
+    with open(tmp, "w", encoding="utf-8", newline="") as fh:
         for i, (ln, _r) in enumerate(indexed):
             if i not in drop:
                 fh.write(ln if ln.endswith("\n") else ln + "\n")
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, journal)
-    return len(drop)
+    if torn:
+        sys.stderr.write("warning: dropped %d torn journal line(s) while compacting\n" % torn)
+    return len(drop) + torn
 
 
 # ---- main -----------------------------------------------------------------------------------
@@ -654,12 +692,13 @@ def main(argv=None):
     refs += [os.path.abspath(r) for r in plan.get("settings", {}).get("references", [])]
     journal = os.path.abspath(a.journal) if a.journal else os.path.join(os.path.dirname(plan_path), "journal.jsonl")
     ml.refuse_if_photos_library(a.journal, journal, what="--journal")
-    live = live_records(read_journal(journal))
+    recs = read_journal(journal)
+    live = live_records(recs)
     for r in live.values():
         ml.refuse_if_photos_library(r["src"], r["dst"], what="journal path")
     # WAL (#225): sources explained by an interrupted run (pending intentions
     # without apply) defer their missing/stale verdict to the triage below.
-    pending_srcs = {r["src"] for r in uncovered_pendings(read_journal(journal))
+    pending_srcs = {r["src"] for r in uncovered_pendings(recs)
                     if r.get("dir") == "apply"}
     units = select_units(plan, tiers, a.only)
     jobs = _default_jobs() if a.jobs is None else a.jobs
@@ -721,7 +760,7 @@ def main(argv=None):
             for f, d in pairs_u:
                 sel_srcs.add(f["path"])
                 sel_dsts.add(d)
-        for r in uncovered_pendings(read_journal(journal)):
+        for r in uncovered_pendings(recs):
             if r.get("dir") != "apply":
                 continue
             if r["src"] not in sel_srcs and r["dst"] not in sel_dsts:

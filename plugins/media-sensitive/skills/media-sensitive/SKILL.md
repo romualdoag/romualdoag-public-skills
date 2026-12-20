@@ -172,10 +172,10 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    leave this machine to the named provider; file paths, names, dates and scores stay
    local; the export folder stays private and is deleted after merging. Get an explicit
    yes before exporting. If a minor is suspected: STOP, report, do not export.
-   It needs the local second opinion, and the queue is empty by construction: every
-   `review` frame already carries a corroborating second opinion (>= 0.30), so no
-   `review` frame can disagree; with `--no-second-opinion` there are no `review` units
-   at all. The host agent shows only the frame images to the named provider and writes
+   It needs the local second opinion. The queue can have items: a `review` unit whose
+   second opinion is high (>= 0.30) while the detector stays silent genuinely disagrees
+   and is queued; frames where both models agree stay local. With `--no-second-opinion`
+   there are no `review` units at all. The host agent shows only the frame images to the named provider and writes
    per-unit verdicts (`adult|not_adult|abstain` with numeric confidence); merging them
    only writes suggestions, never rewrites `plan.json` - the user still decides in
    `review.csv`. Full lifecycle (queue schema, verdict validation, export cleanup):

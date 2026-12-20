@@ -213,6 +213,54 @@ def _case_sibling_owner(check_repo):
     return msgs
 
 
+OLD_SENSITIVE_TIEBREAK = """# Tie-break
+
+It needs the local second opinion. The queue is empty by construction:
+every `review` frame already carries a corroborating second opinion
+(>= 0.30), so no `review` frame can disagree.
+
+`--delete-export` deletes before recording: a failed cleanup refuses with
+exit 2 and records nothing. Record the suggestions, then delete the export folder.
+"""
+
+FIXED_SENSITIVE_TIEBREAK = """# Tie-break
+
+It needs the local second opinion. The queue can have items: a frame whose
+second opinion is >= 0.30 with a silent detector is `review` and the models
+disagree, so it can be queued. With `--no-second-opinion` there are no
+`review` units.
+
+`--delete-export` records the suggestions first, then deletes the export;
+a failed write keeps the export intact and refuses with exit 2.
+"""
+
+
+def _case_tiebreak_docs(check_repo):
+    msgs = []
+    base = tempfile.mkdtemp(prefix="skill-contract-tiebreak-")
+    try:
+        def fails_for(skill_md, ref):
+            _make_plugin(base, "media-sensitive", skill_md,
+                         refs={"gpu.md": "# GPU\n", "tie-break.md": ref})
+            return _run_check(check_repo, base, check_repo.check_sensitive_tiebreak_docs)
+
+        plain = "# Media sensitive\n\nSee [tie-break](references/tie-break.md).\n"
+        fails = fails_for(plain, OLD_SENSITIVE_TIEBREAK)
+        text = " ".join(" ".join(fails).split()).lower()
+        if "empty by construction" not in text or "deletes before recording" not in text:
+            msgs.append("tiebreak: old reference docs did not fail both claims: %r" % fails)
+        fails = fails_for(plain, FIXED_SENSITIVE_TIEBREAK)
+        if fails:
+            msgs.append("tiebreak: fixed reference docs still fail: %r" % fails)
+        fails = fails_for(plain.replace("See", "The queue is empty by construction.\n\nSee"),
+                          FIXED_SENSITIVE_TIEBREAK)
+        if not any("empty by construction" in f for f in fails):
+            msgs.append("tiebreak: SKILL.md old claim did not fail: %r" % fails)
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+    return msgs
+
+
 EXIT_SKILL = """---
 name: x
 description: Synthetic exit-code fixture.
@@ -250,7 +298,7 @@ def run_all():
     import check_repo
     failures = []
     for case in (_case_consent, _case_budget, _case_sibling_owner,
-                 _case_exit_tests):
+                 _case_exit_tests, _case_tiebreak_docs):
         try:
             failures.extend(case(check_repo))
         except Exception as exc:  # noqa: BLE001
