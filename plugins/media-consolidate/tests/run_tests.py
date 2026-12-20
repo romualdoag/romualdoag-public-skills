@@ -3405,6 +3405,113 @@ def _noise_source(base, tag, clips):
     return src
 
 
+def test_report_partial_551():
+    """#551: fully applied stages are not partial; refusals/early stop/failure are."""
+    import consolidate as con_mod
+    base = tempfile.mkdtemp(prefix="con_551_")
+    try:
+        state_dir = os.path.join(base, "state")
+        os.makedirs(state_dir)
+        stages = {s: {"status": "skipped"} for s in con_mod.STAGES}
+        stages["repair"] = {"status": "applied", "apply": {"at": "never", "exit": 0}}
+        stages["dedup"] = {"status": "applied", "apply": {"at": "never", "exit": 0}}
+        stages["organize"] = {"status": "applied", "apply": {"at": "never", "exit": 0}}
+        stages["convert"] = {"status": "applied-with-refusals",
+                             "apply": {"at": "never", "exit": 3,
+                                       "counts": {"done": 1, "rejected": 1},
+                                       "partial": True}}
+        stages["sensitive"] = {"status": "applied", "apply": {"at": "never", "exit": 0}}
+        state = {"schema": 1, "tool": "media-consolidate", "version": "1.0.0",
+                 "created": "never", "updated": "never",
+                 "stage_order": con_mod.STAGE_ORDER,
+                 "config": {"sources": [], "work": None, "work_mode": "in-place",
+                            "dest": os.path.join(base, "dest"),
+                            "references": [], "tz": "America/Sao_Paulo",
+                            "min_age_minutes": 0, "skills_dirs": [],
+                            "stages_selected": list(con_mod.STAGES)},
+                 "siblings": {}, "tool_versions": {}, "stages": stages}
+        with open(os.path.join(state_dir, "consolidate.json"), "w",
+                  encoding="utf-8") as fh:
+            json.dump(state, fh)
+
+        def keep_journal(stage, records):
+            pdir = os.path.join(state_dir, "plans", con_mod.PLAN_SUBDIR[stage])
+            os.makedirs(pdir, exist_ok=True)
+            with open(os.path.join(pdir, "journal.jsonl"), "w",
+                      encoding="utf-8") as fh:
+                for rec in records:
+                    fh.write(json.dumps(rec) + "\n")
+
+        keep_journal("dedup", [
+            {"action": "apply", "unit": "u1", "src": "/s/a", "dst": "/d/a"},
+            {"action": "apply", "unit": "u2", "src": "/s/b", "dst": "/d/b"}])
+        keep_journal("organize", [
+            {"action": "apply", "unit": "u1", "src": "/s/a", "dst": "/d/2020/a"}])
+        keep_journal("convert", [
+            {"op": "convert", "id": "1", "status": "done",
+             "src": "/a.avi", "target": "/a.mp4"},
+            {"op": "convert", "id": "2", "status": "rejected",
+             "src": "/b.avi", "target": "/b.mp4",
+             "failures": ["structural check failed"]}])
+        keep_journal("sensitive", [
+            {"action": "apply", "unit": "u1", "src": "/d/x.mp4", "dst": "/d/x.nsfw.mp4"}])
+
+        p = con("report", "--state", state_dir, "--shareable")
+        check(p.returncode == 0, "#551 shareable report rc=%d: %s"
+              % (p.returncode, p.stderr[-300:]))
+        st = json.loads(p.stdout or "{}").get("stages", {})
+        for stage in ("dedup", "organize"):
+            info = st.get(stage) or {}
+            check(not info.get("partial"),
+                  "#551 fully applied %s is not partial (%r)" % (stage, info))
+            check(info.get("undoable") is True,
+                  "#551 %s journal work is undoable (%r)" % (stage, info))
+            check((info.get("journal_counts") or {}).get("applied", 0) >= 1,
+                  "#551 %s keeps journal_counts (%r)" % (stage, info))
+        conv = st.get("convert") or {}
+        check(conv.get("partial") is True,
+              "#551 convert with rejections stays partial (%r)" % (conv,))
+        check(conv.get("undoable") is True,
+              "#551 convert journal work is undoable (%r)" % (conv,))
+
+        p = con("report", "--state", state_dir)
+        check(p.returncode == 0, "#551 report rc=%d: %s"
+              % (p.returncode, p.stderr[-300:]))
+        st2 = json.loads(p.stdout or "{}").get("stages", {})
+        for stage in ("dedup", "organize"):
+            info = st2.get(stage) or {}
+            check(not info.get("partial"),
+                  "#551 report %s applied is not partial (%r)" % (stage, info))
+            check(info.get("undoable") is True,
+                  "#551 report %s undoable is true (%r)" % (stage, info))
+        check((st2.get("convert") or {}).get("partial") is True,
+              "#551 report convert stays partial (%r)" % (st2.get("convert"),))
+
+        p = con("status", "--state", state_dir, "--json", "--shareable")
+        check(p.returncode == 0, "#551 status shareable rc=%d: %s"
+              % (p.returncode, p.stderr[-300:]))
+        ss = json.loads(p.stdout or "{}").get("stages", {})
+        check((ss.get("dedup") or {}).get("undoable") is True,
+              "#551 status shareable dedup undoable (%r)" % (ss.get("dedup"),))
+
+        state["_state_dir"] = state_dir
+        state["stages"]["organize"] = {"status": "failed", "apply": {"exit": 1}}
+        state["stages"]["dedup"] = {"status": "scanned"}
+        rep = con_mod.shareable_report(state)["stages"]
+        check(rep["organize"].get("partial") is True,
+              "#551 failed organize stays partial (%r)" % (rep["organize"],))
+        check(rep["dedup"].get("partial") is True,
+              "#551 stopped-early dedup stays partial (%r)" % (rep["dedup"],))
+        state["stages"]["convert"] = {"status": "applied",
+                                      "apply": {"exit": 0, "counts": {"done": 2}}}
+        rep2 = con_mod.shareable_report(state)["stages"]
+        check(not rep2["convert"].get("partial"),
+              "#551 clean convert with counts only is not partial (%r)"
+              % (rep2["convert"],))
+    finally:
+        shutil.rmtree(base, ignore_errors=True)
+
+
 def test_undo_533_partial_convert(base):
     """#533: convert with done+growth-rejected items is applied, and undo restores."""
     tag = "533partial"
@@ -3452,6 +3559,8 @@ def test_undo_533_partial_convert(base):
     rep = json.loads(p.stdout)
     check(rep["stages"]["convert"].get("apply_counts") == {"done": 1, "rejected": 1},
           "#533 report shows partial convert counts")
+    check(rep["stages"]["convert"].get("partial") is True,
+          "#551 convert with a rejected item stays partial")
     p = con("undo", "--state", state, "--to", "repair")
     check(p.returncode == 0, "#533 undo dry-run rc=%d: %s" % (p.returncode, p.stderr[-300:]))
     utok = token_of(p)
@@ -3563,6 +3672,7 @@ def main():
     test_287_abbrev()
     test_requirements_prereqs()
     test_lock_no_hostname()
+    test_report_partial_551()
     win = subprocess.run([sys.executable, "-I",
                           os.path.join(ROOT, "tests", "test_win_native.py")],
                          capture_output=True, text=True)
