@@ -7,10 +7,12 @@ Symptoms: lower part grey/green, "file is damaged", thumbnail OK but full image 
 - `TRUNCATED` (no `FFD9` end marker): the bottom of the picture is missing.
   Re-encode what decodes - the missing area becomes grey:
   ```bash
-  ffmpeg -nostdin -err_detect ignore_err -i IN.jpg -frames:v 1 -update 1 -q:v 2 OUT.jpg
+  ffmpeg -nostdin -err_detect ignore_err -noautorotate -i IN.jpg -frames:v 1 -update 1 -q:v 2 OUT.jpg
   ```
-  Often the camera embedded a full-size or large preview in the EXIF block.
-  Extract it - it may be complete even when the main image is not:
+  `-noautorotate` keeps the stored pixels in the original orientation (see
+  "Copy metadata back" below). Often the camera embedded a full-size or large
+  preview in the EXIF block. Extract it - it may be complete even when the
+  main image is not:
   ```bash
   exiftool -b -PreviewImage IN.jpg > OUT_preview.jpg
   exiftool -b -JpgFromRaw  IN.jpg > OUT_fromraw.jpg   # some cameras
@@ -27,7 +29,48 @@ Symptoms: lower part grey/green, "file is damaged", thumbnail OK but full image 
 - `jpeginfo -c FILE` is a good second opinion. **Never** use `jpeginfo -d`
   (deletes files).
 
-Copy metadata back: `exiftool -tagsFromFile IN.jpg -all:all -o OUT_meta.jpg OUT.jpg`.
+Copy metadata back (keep `-noautorotate` in the re-encode so the stored pixels
+are still in the original orientation, then copying `Orientation` is safe):
+```bash
+exiftool -tagsFromFile IN.jpg -all:all -o OUT_meta.jpg OUT.jpg
+```
+Without `-noautorotate`, ffmpeg applies the EXIF rotation to the pixels and
+then `-tagsFromFile ... -all:all` copies `Orientation` again - viewers rotate
+the picture a second time. In that case exclude the tag:
+```bash
+exiftool -tagsFromFile IN.jpg -all:all --Orientation -o OUT_meta.jpg OUT.jpg
+```
+
+## Trailing data after EOI
+
+Symptom: `diagnose.py` reports `OK` with `finding: trailing padding after EOI:
+N bytes` - a complete JPEG followed by zero/fill padding (common in phone and
+cloud-photo exports). The image data is complete; only the tail is padding.
+Cut the file right after the last `FFD9` (lossless, no re-encode):
+```bash
+python3 -I -c '
+import sys
+src, dst = sys.argv[1], sys.argv[2]
+data = open(src, "rb").read()
+i = data.rfind(b"\xff\xd9")
+if i < 0:
+    raise SystemExit("no EOI marker")
+open(dst, "wb").write(data[:i + 2])
+' IN.jpg OUT_trimmed.jpg
+```
+(or `head -c N IN.jpg > OUT_trimmed.jpg`, where `N` is the last EOI offset
+plus 2). Verify - decoded pixels and metadata must be identical and the file
+smaller:
+```bash
+python3 -I scripts/diagnose.py OUT_trimmed.jpg --full      # VERDICT: OK
+ffmpeg -nostdin -v error -i IN.jpg -f md5 -                # decoded-pixel MD5
+ffmpeg -nostdin -v error -i OUT_trimmed.jpg -f md5 -
+exiftool -a -G1 -s -x System:all IN.jpg > IN.exif.txt
+exiftool -a -G1 -s -x System:all OUT_trimmed.jpg > OUT.exif.txt
+diff IN.exif.txt OUT.exif.txt                              # no output = equal
+```
+Re-encode is only for files that really lost image data (no EOI / decode
+errors); never re-encode a complete JPEG just to remove trailing padding.
 
 ## PNG
 

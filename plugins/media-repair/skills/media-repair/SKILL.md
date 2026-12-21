@@ -167,7 +167,7 @@ the difference. Re-hash the original to show it was not modified. When
 possible, ask the user to open the result in the app that originally failed.
 
 ### 5. Metadata
-Re-encoding may drop camera metadata. Restore it from the copy:
+Re-encoding may drop camera metadata (ffmpeg autorotates by default: keep `-noautorotate` or exclude `Orientation` with `--Orientation`). Restore it from the copy:
 ```bash
 exiftool -tagsFromFile COPY -all:all -o COPY_fixed_meta.ext COPY_fixed.ext
 ```

@@ -2098,6 +2098,143 @@ def test_decode_false_positive_571(w):
     return results
 
 
+def _ffmpeg_md5(path):
+    p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error",
+                        "-i", path, "-f", "md5", "-"], capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError("ffmpeg md5: " + p.stderr)
+    return p.stdout.strip()
+
+
+def _exiftool_meta(path):
+    p = subprocess.run(["exiftool", "-a", "-G1", "-s", "-x", "System:all", path],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError("exiftool meta: " + p.stderr)
+    return p.stdout
+
+
+def _exiftool_dims_orient(path):
+    p = subprocess.run(["exiftool", "-j", "-ImageSize", "-Orientation", path],
+                       capture_output=True, text=True)
+    if p.returncode != 0:
+        raise RuntimeError("exiftool json: " + p.stderr)
+    rec = json.loads(p.stdout)[0]
+    return rec.get("ImageSize"), rec.get("Orientation")
+
+
+def test_jpeg_trailing_padding_576(w):
+    """#576: complete JPEG + padding after EOI is not TRUNCATED; the trim
+    recipe is lossless and the re-encode recipe does not rotate twice.
+
+    Fail-before: origin/main marks the padded JPEG TRUNCATED (or ZEROED when
+    the padding dominates) from the zero-ratio/tail heuristic, and the
+    documented re-encode autorotates the pixels before copying Orientation.
+    """
+    results = []
+    d = os.path.join(w, "jpeg-pad-576")
+    os.makedirs(d, exist_ok=True)
+    try:
+        base = os.path.join(d, "base.jpg")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=1920x1080", "-frames:v", "1",
+                 "-q:v", "2", base])
+        raw = open(base, "rb").read()
+        # 1) valid JPEG + 5 MB zeros after EOI -> OK with finding, not TRUNCATED
+        padded = os.path.join(d, "padded.jpg")
+        open(padded, "wb").write(raw + b"\x00" * 5_000_000)
+        got = diagnose(padded)
+        fast = diagnose_fast(padded)
+        finding = "trailing padding after EOI: 5000000 bytes"
+        ok = (got.get("verdict") == "OK" and fast.get("verdict") == "OK"
+              and got.get("fast_path") is False and fast.get("fast_path") is True
+              and got.get("trailing_padding_bytes") == 5_000_000
+              and any(f == finding for f in got.get("findings", []))
+              and any(f == finding for f in fast.get("findings", []))
+              and got.get("decode_error_lines") == 0
+              and fast.get("decode_skipped") is False)
+        results.append(("576 padded JPEG: OK + finding, fast/full parity", ok))
+        # 2) stray non-zero bytes before the zero padding (real export shape)
+        padded9 = os.path.join(d, "padded9.jpg")
+        open(padded9, "wb").write(raw + b"123456789" + b"\x00" * 5_000_000)
+        got9 = diagnose(padded9)
+        ok9 = (got9.get("verdict") == "OK"
+               and got9.get("trailing_padding_bytes") == 5_000_009
+               and any(f == "trailing padding after EOI: 5000009 bytes"
+                       for f in got9.get("findings", [])))
+        results.append(("576 padded JPEG with 9 non-zero bytes: still padding", ok9))
+        # 3) small JPEG + 5 MB zeros (zero ratio > 98%) is not ZEROED/TRUNCATED
+        small = os.path.join(d, "small.jpg")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=320x240", "-frames:v", "1",
+                 "-q:v", "2", small])
+        padded_small = os.path.join(d, "padded_small.jpg")
+        open(padded_small, "wb").write(open(small, "rb").read() + b"\x00" * 5_000_000)
+        got_small = diagnose(padded_small)
+        results.append(("576 tiny JPEG + 5 MB zeros: OK (not ZEROED/TRUNCATED)",
+                        got_small.get("verdict") == "OK"
+                        and got_small.get("trailing_padding_bytes") == 5_000_000))
+        # 4) JPEG cut in the middle of the scan stays TRUNCATED
+        cutp = os.path.join(d, "cut.jpg")
+        open(cutp, "wb").write(raw[: int(len(raw) * 0.6)])
+        got_cut = diagnose(cutp)
+        results.append(("576 JPEG cut mid-scan stays TRUNCATED",
+                        got_cut.get("verdict") == "TRUNCATED"))
+        # 5) trim recipe (images.md): copy through last FFD9, no re-encode
+        trimmed = os.path.join(d, "trimmed.jpg")
+        i = raw.rfind(b"\xff\xd9")
+        open(trimmed, "wb").write(raw[:i + 2])
+        md5_base = _ffmpeg_md5(base)
+        md5_trim = _ffmpeg_md5(trimmed)
+        md5_padded = _ffmpeg_md5(padded)
+        ok_trim = (os.path.getsize(trimmed) < os.path.getsize(padded)
+                   and os.path.getsize(trimmed) == i + 2
+                   and md5_base == md5_trim == md5_padded)
+        results.append(("576 trim recipe: size smaller, decoded MD5 equal", ok_trim))
+        results.append(("576 trimmed file diagnoses OK",
+                        diagnose(trimmed).get("verdict") == "OK"))
+        if not shutil.which("exiftool"):
+            results.append(("576 trim recipe: exiftool metadata identical (skipped: no exiftool)", None))
+        else:
+            results.append(("576 trim recipe: exiftool metadata identical",
+                            _exiftool_meta(base) == _exiftool_meta(trimmed)))
+        # 6) re-encode recipe with Orientation=6: stored dims + tag match
+        if not shutil.which("exiftool"):
+            results.append(("576 re-encode Orientation=6 (skipped: no exiftool)", None))
+        else:
+            rot = os.path.join(d, "rot.jpg")
+            sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=320x240", "-frames:v", "1",
+                     "-q:v", "2", rot])
+            sh(["exiftool", "-overwrite_original", "-Orientation#=6", rot])
+            orig_dims, orig_orient = _exiftool_dims_orient(rot)
+            fixed = os.path.join(d, "rot_fixed.jpg")
+            meta = os.path.join(d, "rot_fixed_meta.jpg")
+            sh(FF + ["-err_detect", "ignore_err", "-noautorotate", "-i", rot,
+                     "-frames:v", "1", "-update", "1", "-q:v", "2", fixed])
+            sh(["exiftool", "-tagsFromFile", rot, "-all:all", "-o", meta, fixed])
+            new_dims, new_orient = _exiftool_dims_orient(meta)
+            results.append(("576 re-encode Orientation=6: stored dims + tag equal original",
+                            (new_dims, new_orient) == (orig_dims, orig_orient)
+                            and orig_orient == "Rotate 90 CW"))
+            # fail-before: the old recipe (no -noautorotate) rotates twice
+            old = os.path.join(d, "rot_old.jpg")
+            old_meta = os.path.join(d, "rot_old_meta.jpg")
+            sh(FF + ["-err_detect", "ignore_err", "-i", rot,
+                     "-frames:v", "1", "-update", "1", "-q:v", "2", old])
+            sh(["exiftool", "-tagsFromFile", rot, "-all:all", "-o", old_meta, old])
+            old_dims, old_orient = _exiftool_dims_orient(old_meta)
+            results.append(("576 old re-encode without -noautorotate: dims differ (double rotation)",
+                            old_dims != orig_dims and old_orient == "Rotate 90 CW"))
+            # --Orientation exclusion keeps the upright pixels from double-rotating
+            old_no = os.path.join(d, "rot_old_noorient.jpg")
+            sh(["exiftool", "-tagsFromFile", rot, "-all:all", "--Orientation",
+                "-o", old_no, old])
+            no_dims, no_orient = _exiftool_dims_orient(old_no)
+            results.append(("576 old re-encode + --Orientation drops the tag",
+                            no_orient in (None, "-") and no_dims == old_dims))
+    except Exception as e:  # noqa: BLE001
+        results.append(("jpeg trailing padding 576 (%s)" % e, False))
+    return results
+
+
 def test_repair_backup_575(w):
     """#575: replace_original --backup-dir behaviour, absolute backup in the
     log (undo from anywhere) and the one-line warning when the original sits
@@ -2377,6 +2514,13 @@ def main():
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     print()
     for name, ok in test_decode_false_positive_571(w):
+        if ok is None:
+            print(f"SKIP  {name}")
+        else:
+            fails += not ok
+            print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_jpeg_trailing_padding_576(w):
         if ok is None:
             print(f"SKIP  {name}")
         else:
