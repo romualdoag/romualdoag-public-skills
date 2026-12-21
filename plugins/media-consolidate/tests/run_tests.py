@@ -3881,6 +3881,130 @@ def test_repair_parallel_534(base):
         check(fh.read() == ref, "#534 killed-and-resumed journal byte-identical (jobs 4)")
 
 
+def test_repair_list_codec_569(base):
+    """#569: repair-list.csv only broken; INCOMPATIBLE_CODEC -> transcode-list.csv.
+
+    Fail-before: old code put the valid VP9 mp4 in repair-list.csv, printed a
+    single non-OK count and fed that list as --exclude-list, holding valid
+    files back from convert.
+    """
+    tag = "569"
+    src = os.path.join(base, tag, "src")
+    build = os.path.join(base, tag, "_build")
+    os.makedirs(src)
+    os.makedirs(build)
+    vp9 = os.path.join(src, "vp9_clip.mp4")
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2",
+           "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+           "-c:v", "libvpx-vp9", "-b:v", "300k", "-c:a", "aac",
+           "-shortest", vp9)
+    full = os.path.join(build, "full.mp4")
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2",
+           "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+           "-movflags", "+faststart", "-shortest", full)
+    with open(full, "rb") as fh:
+        data = fh.read()
+    cut = os.path.join(src, "cut.mp4")
+    with open(cut, "wb") as fh:
+        fh.write(data[:int(len(data) * 0.6)])
+    dest = os.path.join(base, tag, "dest")
+    state = os.path.join(base, tag, "state")
+    p = con("init", "--state", state, "--source", src, "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place",
+            "--min-age", "0", "--skip", "dedup", "--skip", "sensitive")
+    req(p.returncode == 0, "#569 init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    p = con("scan", "--state", state, "repair", "--jobs", "1")
+    req(p.returncode == 0, "#569 repair scan rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    pdir = os.path.join(state, "plans", "01-repair")
+    out = p.stdout or ""
+    check("1 broken" in out, "#569 printed line reports broken count (%r)" % out)
+    check("1 valid but not widely playable (convert handles them)" in out,
+          "#569 printed line reports valid-but-unsupported count (%r)" % out)
+    with open(os.path.join(pdir, "summary.txt"), encoding="utf-8") as fh:
+        summary = fh.read()
+    check("1 broken" in summary and
+          "1 valid but not widely playable (convert handles them)" in summary,
+          "#569 summary.txt separates the two counts (%r)" % summary)
+    with open(os.path.join(pdir, "repair-list.csv"), encoding="utf-8",
+              newline="") as fh:
+        repair_rows = list(csv.DictReader(fh))
+    repair_paths = [r.get("path", "") for r in repair_rows]
+    check(len(repair_paths) == 1 and repair_paths[0].endswith("cut.mp4"),
+          "#569 repair-list.csv holds only the broken file (%r)" % repair_paths)
+    check(repair_rows and repair_rows[0].get("verdict") == "TRUNCATED",
+          "#569 broken row keeps its TRUNCATED verdict (%r)" % repair_rows)
+    trans_path = os.path.join(pdir, "transcode-list.csv")
+    check(os.path.isfile(trans_path),
+          "#569 transcode-list.csv written for INCOMPATIBLE_CODEC")
+    trans_paths = []
+    if os.path.isfile(trans_path):
+        with open(trans_path, encoding="utf-8", newline="") as fh:
+            trans_paths = [r.get("path", "") for r in csv.DictReader(fh)]
+    check(len(trans_paths) == 1 and trans_paths[0].endswith("vp9_clip.mp4"),
+          "#569 transcode-list.csv holds the valid VP9 file (%r)" % trans_paths)
+    # diagnose.jsonl stays the same fingerprint input: both verdicts recorded,
+    # rescan reuses the journal byte-identically
+    diag_path = os.path.join(pdir, "diagnose.jsonl")
+    with open(diag_path, "rb") as fh:
+        diag_before = fh.read()
+    recs = [json.loads(x) for x in diag_before.decode("utf-8").splitlines() if x.strip()]
+    verdicts = {os.path.basename(r["path"]): r["verdict"] for r in recs}
+    check(verdicts.get("vp9_clip.mp4") == "INCOMPATIBLE_CODEC" and
+          verdicts.get("cut.mp4") == "TRUNCATED",
+          "#569 diagnose.jsonl keeps both verdicts (%r)" % verdicts)
+    p = con("rescan", "--state", state, "repair", "--jobs", "1")
+    req(p.returncode == 0, "#569 repair rescan rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    with open(diag_path, "rb") as fh:
+        check(fh.read() == diag_before,
+              "#569 rescan keeps diagnose.jsonl byte-identical")
+    # the report's repair-first exclude list carries only the broken file
+    p = con("report", "--state", state)
+    req(p.returncode == 0, "#569 report rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    rep = json.loads(p.stdout)
+    rf = rep.get("repair_first") or {}
+    check(rf.get("count") == 1,
+          "#569 report repair_first count is broken-only (%r)" % rf)
+    check(str(rf.get("list", "")).endswith("repair-list.csv"),
+          "#569 report points at repair-list.csv (%r)" % rf)
+    # a convert rescan with that exclude list still passes the VP9 file
+    year = os.path.join(dest, "2024")
+    os.makedirs(year)
+    shutil.copy(vp9, os.path.join(year, "vp9_clip.mp4"))
+    shutil.copy(cut, os.path.join(year, "cut.mp4"))
+    excl = os.path.join(pdir, "repair-list.csv")
+    p = con("rescan", "--state", state, "convert", "--exclude-list", excl)
+    req(p.returncode == 0, "#569 convert rescan rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    with open(os.path.join(state, "plans", "04-convert", "plan.json"),
+              encoding="utf-8") as fh:
+        cplan = json.load(fh)
+    items = cplan.get("items", [])
+    vp9_items = [i for i in items if i.get("src", "").endswith("vp9_clip.mp4")]
+    cut_items = [i for i in items if i.get("src", "").endswith("cut.mp4")]
+    check(bool(vp9_items) and all(i.get("rule") not in ("N0", "R1") and
+                                  i.get("class") not in ("never", "repair-first")
+                                  for i in vp9_items),
+          "#569 convert scan with exclude list still scans the VP9 file (%r)" % vp9_items)
+    check(bool(cut_items) and all(i.get("rule") in ("N0", "R1") or
+                                  i.get("class") in ("never", "repair-first")
+                                  for i in cut_items),
+          "#569 convert scan with exclude list holds the broken file out (%r)" % cut_items)
+    # docs: the repair question counts broken files only and names the split
+    skill_md = open(os.path.join(ROOT, "skills", "media-consolidate",
+                                 "SKILL.md"), encoding="utf-8").read()
+    stages_md = open(os.path.join(ROOT, "skills", "media-consolidate",
+                                  "references", "stages.md"), encoding="utf-8").read()
+    check("N files look broken" not in skill_md,
+          "#569 SKILL.md repair question no longer counts all non-OK as broken")
+    check("transcode-list.csv" in skill_md and "transcode-list.csv" in stages_md,
+          "#569 SKILL.md/stages.md document transcode-list.csv")
+    check("non-OK files" not in stages_md,
+          "#569 stages.md repair-list.csv is broken-only, not every non-OK")
+
+
 def main():
     incr = subprocess.run([sys.executable, "-I",
                            os.path.join(ROOT, "tests", "test_incremental.py")],
@@ -3921,6 +4045,7 @@ def main():
                    test_exit_code_contract,
                    test_undo_533_partial_convert, test_undo_533_convert_killed,
                    test_repair_parallel_534,
+                   test_repair_list_codec_569,
                    test_progress_streams_prefixed,
                    test_doctor_merge, test_denylist,
                    test_free_space, test_space_plan, test_photoslibrary_refused,

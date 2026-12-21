@@ -38,10 +38,12 @@ re-run the same command to resume).
 Python 3.9+ standard library only; no network; no media logic.
 """
 import argparse
+import ast
 import csv
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import stat
@@ -3049,6 +3051,43 @@ def _repair_reusable_entry(old, st, tools, path, sha=_NO_SHA):
             and _repair_reusable(old.record))
 
 
+def _repair_verdict_classes(diag=None):
+    """(broken, convert) verdict sets read from media-repair diagnose.py (#569).
+
+    The verdict codes have one owner: media-repair's diagnose.py documents
+    them in its module docstring ("Verdict codes" block); read that list
+    from the sibling source instead of keeping a second hard-coded copy
+    here (and without touching diagnose.py, so its content hash and the
+    diagnose.jsonl `tools` fingerprint stay unchanged). Only the
+    convert-handled class (INCOMPATIBLE_CODEC) is named here: it is the
+    split this stage applies. A stub/missing diagnose.py yields an empty
+    verdict list, so every non-OK verdict counts as broken.
+    """
+    verdicts = ()
+    if diag:
+        try:
+            with open(diag, encoding="utf-8") as fh:
+                tree = ast.parse(fh.read())
+            doc = ast.get_docstring(tree) or ""
+            found, in_block = [], False
+            for line in doc.splitlines():
+                if not in_block:
+                    if line.strip().startswith("Verdict codes"):
+                        in_block = True
+                    continue
+                m = re.match(r"^ {4}([A-Z][A-Z0-9_]+)\s", line)
+                if m:
+                    found.append(m.group(1))
+            verdicts = tuple(found)
+        except (OSError, SyntaxError, ValueError):
+            verdicts = ()
+    convert = set()
+    if not verdicts or "INCOMPATIBLE_CODEC" in verdicts:
+        convert.add("INCOMPATIBLE_CODEC")
+    broken = set(verdicts) - {"OK"} - convert
+    return broken, convert
+
+
 def do_scan_repair(state, jobs=None):
     """Diagnose every media file, journaling each verdict incrementally.
 
@@ -3073,6 +3112,7 @@ def do_scan_repair(state, jobs=None):
     reset_stage_records(state, "repair")
     roots = stage_roots(state, "repair")
     diag = sibling_script(state, "media-repair", "diagnose.py")
+    broken_verdicts, transcode_verdicts = _repair_verdict_classes(diag)
     py = pick_python(state, "media-repair")
     out_path = os.path.join(pdir, "diagnose.jsonl")
     prev = _load_repair_journal(out_path)
@@ -3081,7 +3121,7 @@ def do_scan_repair(state, jobs=None):
     n_files = len(files)
     pstate = {}  # caller-owned throttle memory
     t0 = time.monotonic()
-    counts, rows = {}, []
+    counts, broken_rows, transcode_rows = {}, [], []
     n = 0
     if jobs is None:
         jobs = _default_repair_jobs()
@@ -3262,18 +3302,30 @@ def do_scan_repair(state, jobs=None):
                     r = json.loads(line)
                 except ValueError:
                     continue
-                counts[r.get("verdict", "UNKNOWN")] = counts.get(r.get("verdict", "UNKNOWN"), 0) + 1
-                if r.get("verdict") != "OK":
-                    rows.append(r)
+                v = r.get("verdict", "UNKNOWN")
+                counts[v] = counts.get(v, 0) + 1
+                if v == "OK":
+                    continue
+                if v in transcode_verdicts:
+                    transcode_rows.append(r)
+                elif v in broken_verdicts or v != "OK":
+                    broken_rows.append(r)
+    n_broken, n_transcode = len(broken_rows), len(transcode_rows)
     with open(os.path.join(pdir, "summary.txt"), "w", encoding="utf-8") as fh:
         fh.write("repair diagnose: %d files\n" % sum(counts.values()))
         for verdict in sorted(counts):
             fh.write("  %s: %d\n" % (verdict, counts[verdict]))
-    with open(os.path.join(pdir, "repair-list.csv"), "w", encoding="utf-8", newline="") as fh:
-        w = csv.writer(fh)
-        w.writerow(["path", "verdict", "findings"])
-        for r in rows:
-            w.writerow([r["path"], r["verdict"], str(r.get("findings", ""))[:200]])
+        fh.write("%s broken, %s valid but not widely playable (convert handles them)\n"
+                 % (format(n_broken, ","), format(n_transcode, ",")))
+    for name, list_rows in (("repair-list.csv", broken_rows),
+                            ("transcode-list.csv", transcode_rows)):
+        with open(os.path.join(pdir, name), "w", encoding="utf-8",
+                  newline="") as fh:
+            w = csv.writer(fh)
+            w.writerow(["path", "verdict", "findings"])
+            for r in list_rows:
+                w.writerow([r["path"], r["verdict"],
+                            str(r.get("findings", ""))[:200]])
     rec = state["stages"].setdefault("repair", {})
     rec["scan"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                    "plan": os.path.join("plans", PLAN_SUBDIR["repair"], "diagnose.jsonl"),
@@ -3283,8 +3335,10 @@ def do_scan_repair(state, jobs=None):
                    "counts": counts}
     set_status(state, "repair", "scanned")
     mark_later_scanned_stale(state, "repair")
-    nok = sum(n for v, n in counts.items() if v != "OK")
-    print("repair: %d files diagnosed, %d non-OK (see repair-list.csv)" % (sum(counts.values()), nok))
+    print("repair: %d files diagnosed, %s broken, %s valid but not widely playable "
+          "(convert handles them) (see repair-list.csv / transcode-list.csv)"
+          % (sum(counts.values()), format(n_broken, ","),
+             format(n_transcode, ",")))
 
 
 def do_dryrun_repair(state):
@@ -3439,11 +3493,14 @@ def repair_exclude_list(state):
 
     Counts data rows (beyond the header) of plans/01-repair/repair-list.csv
     when the header carries a `path` column the sibling scanners accept as
-    --exclude-list (G5/G6: dedup/organize/sensitive/convert scans). The report
-    surfaces the count + absolute path (never file contents) so the
-    agent can re-scan with the list; absolute because sibling scans inherit
-    the caller's cwd (consolidate never chdir's), so a state-relative path
-    would resolve against the wrong directory. Nothing is forwarded
+    --exclude-list (G5/G6: dedup/organize/sensitive/convert scans). Since
+    #569 repair-list.csv lists only broken verdicts; valid INCOMPATIBLE_CODEC
+    files live in transcode-list.csv (convert handles them) and a legacy
+    repair-list.csv row with OK/INCOMPATIBLE_CODEC is never counted here.
+    The report surfaces the count + absolute path (never file contents) so
+    the agent can re-scan with the list; absolute because sibling scans
+    inherit the caller's cwd (consolidate never chdir's), so a state-relative
+    path would resolve against the wrong directory. Nothing is forwarded
     silently (repair-first stays an explicit, recorded decision).
     """
     cand = os.path.abspath(os.path.join(plan_dir(state, "repair"),
@@ -3458,7 +3515,27 @@ def repair_exclude_list(state):
     header = [c.strip().strip("\"'").lower() for c in rows[0]]
     if "path" not in header:
         return 0, None
-    n = sum(1 for r in rows[1:] if any(c.strip() for c in r))
+    diag = None
+    try:
+        skill_dir = find_skill("media-repair",
+                               state.get("config", {}).get("skills_dirs", []))
+        if skill_dir:
+            diag = os.path.join(skill_dir, "scripts", "diagnose.py")
+    except (OSError, ValueError, KeyError):
+        diag = None
+    _broken, transcode = _repair_verdict_classes(diag)
+    vi = header.index("verdict") if "verdict" in header else None
+
+    def counts_row(r):
+        if not any(c.strip() for c in r):
+            return False
+        if vi is not None and vi < len(r):
+            v = r[vi].strip().strip("\"'")
+            if v == "OK" or v in transcode:
+                return False
+        return True
+
+    n = sum(1 for r in rows[1:] if counts_row(r))
     return n, (cand if n else None)
 
 
@@ -5382,7 +5459,7 @@ def cmd_report(args):
         rep["repair_first"] = {
             "count": n_first, "list": first_rel,
             "hint": "rescan dedup/organize/sensitive/convert with "
-                    "--exclude-list %s to hold them out (repair-first, explicit)" % first_rel}
+                    "--exclude-list %s to hold the broken files out (repair-first, explicit)" % first_rel}
     rep["space_used"] = space_used_report(state)
     released = _released_total(state)
     if released:

@@ -50,13 +50,18 @@ a thread pool (default: CPU count capped at 8; 1 = serial); the main thread is
 the single `diagnose.jsonl` writer, committing records in walk order (flush +
 fsync per record), so the journal is byte-identical for any N and resumable
 after kill/Ctrl+C. Progress lines include an ETA.
-Output: `summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files).
+Output: `summary.txt` (counts per verdict, broken vs valid-but-not-widely-playable
+separated), `repair-list.csv` (broken verdicts only: MISSING_INDEX/TRUNCATED/DECODE_ERRORS/
+BAD_HEADER/ZEROED/NOT_MEDIA) and `transcode-list.csv` (INCOMPATIBLE_CODEC: valid files
+media-convert handles). Verdict classes come from the verdict list documented in
+media-repair `diagnose.py` (read from its docstring, never a second hard-coded list).
 Fixing is NOT automated: the media-repair playbooks apply file by file.
 Repair-first (HARDEN2 #232, gap G6 closed): dedup/organize/sensitive/convert scans accept
 `--exclude-list`, and the consolidate passthrough forwards it (scan side); a listed file
 holds back its whole capture unit. Forwarding
-stays explicit (no auto): the final report prints the count + the re-scan hint
-with the absolute `repair-list.csv` path (sibling scans inherit the caller's cwd).
+stays explicit (no auto): the final report prints the broken count + the re-scan hint
+with the absolute `repair-list.csv` path (sibling scans inherit the caller's cwd); valid
+INCOMPATIBLE_CODEC files are never in the exclude list.
 
 ## 2 dedup (+social-stamp sub-step, #290)
 
