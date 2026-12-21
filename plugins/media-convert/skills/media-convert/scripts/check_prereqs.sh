@@ -60,6 +60,69 @@ my_uname() {  # uname -s, honouring the DOCTOR_UNAME test hook (MINGW* = Git Bas
   if [ -n "${DOCTOR_UNAME:-}" ]; then echo "$DOCTOR_UNAME"; else uname -s 2>/dev/null || echo unknown; fi
 }
 os="$(my_uname)"
+# Native Windows (Git Bash/MSYS/Cygwin): winget writes the new PATH to the
+# User/Machine registry value, never to the running shell, and WinGet\Links
+# carries no ffmpeg/exiftool alias (#570) - right after `winget install` the
+# doctor reported both missing. Append the known winget/portable install dirs
+# and the registry PATH (User + Machine), converted with cygpath -u when
+# available, and export PATH so capability probes and child shells see it.
+win_path_added=""
+win_to_posix() {  # Windows path -> MSYS path; identity off Windows/without cygpath
+  local p="$1"
+  if command -v cygpath >/dev/null 2>&1; then
+    cygpath -u "$p" 2>/dev/null || printf '%s' "$p"
+    return 0
+  fi
+  case "$p" in
+    [A-Za-z]:\\*|[A-Za-z]:/*)  # C:\x or C:/x -> /c/x (colon breaks PATH otherwise)
+      local drive="${p%%:*}" rest="${p#*:}"
+      rest="${rest//\\//}"
+      case "$rest" in /*) ;; *) rest="/$rest" ;; esac
+      printf '/%s%s' "$(printf '%s' "$drive" | tr 'A-Z' 'a-z')" "$rest"
+      ;;
+    *) printf '%s' "$p" ;;
+  esac
+}
+win_add_dir() {  # append $1 to PATH when it is an existing dir not already there
+  local d="${1%/}"
+  [ -n "$d" ] && [ -d "$d" ] || return 0
+  case ":$PATH:" in *":$d:"*|*":$d/:"*) return 0 ;; esac
+  PATH="$PATH:$d"
+  win_path_added="${win_path_added:+$win_path_added:}$d"
+}
+case "$os" in
+  MINGW*|MSYS*|CYGWIN*)
+    if [ -n "${LOCALAPPDATA:-}" ]; then
+      lad="$(win_to_posix "$LOCALAPPDATA")"
+      win_add_dir "$lad/Microsoft/WinGet/Links"
+      # Gyan.FFmpeg_* package: use the newest ffmpeg-*-full_build/bin match
+      newest=""
+      for d in "$lad"/Microsoft/WinGet/Packages/Gyan.FFmpeg_*/ffmpeg-*-full_build/bin \
+               "$lad"/Microsoft/WinGet/Packages/Gyan.FFmpeg_*/ffmpeg-*/bin; do
+        [ -d "$d" ] || continue
+        if [ -z "$newest" ] || [ "$d" -nt "$newest" ]; then newest="$d"; fi
+      done
+      win_add_dir "$newest"
+      win_add_dir "$lad/Programs/ExifTool"
+    fi
+    win_add_dir "/c/Program Files/ExifTool"
+    # Merge the User + Machine Path from the registry once (winget and
+    # portable installers write there; the current shell never sees it).
+    if ps="$(command -v powershell.exe 2>/dev/null || command -v powershell 2>/dev/null)"; then
+      reg_path="$("$ps" -NoProfile -NonInteractive -Command "[Environment]::GetEnvironmentVariable('Path','User'); [Environment]::GetEnvironmentVariable('Path','Machine')" 2>/dev/null | tr -d '\r')"
+      had_noglob=0; case $- in *f*) had_noglob=1 ;; esac
+      set -f  # registry PATH entries are literal paths, never globs
+      old_ifs="$IFS"; IFS=$';\n'
+      for d in $reg_path; do
+        d="${d%\"}"; d="${d#\"}"
+        win_add_dir "$(win_to_posix "$d")"
+      done
+      IFS="$old_ifs"
+      [ "$had_noglob" -eq 0 ] && set +f
+    fi
+    ;;
+esac
+export PATH
 distro=""
 if [ -n "${DOCTOR_DISTRO:-}" ]; then
   distro="$DOCTOR_DISTRO"  # test hook: simulate /etc/os-release (ID + ID_LIKE)
@@ -368,6 +431,12 @@ for i in "${!r_name[@]}"; do
 done
 gpu_note  # S-GPU: one line naming the EPs the scan interpreter can use (or nothing when onnxruntime is absent)
 hw_note  # S-PERF: one line naming the ffmpeg decode methods (or nothing when ffmpeg is absent)
+# #570: surface the exact export line so the agent/user can give the same PATH
+# to the rest of the session (stage subprocesses inherit only an exported PATH).
+if [ -n "$win_path_added" ]; then
+  win_export_q="$(printf '%q' "$win_path_added")"
+  notes+=("windows PATH: added $win_path_added (Git Bash does not see the PATH written by winget/registry in the running shell); apply to this terminal and its subprocesses with: export PATH=\$PATH:$win_export_q")
+fi
 
 # ---- distro-dependent package state (test hooks keep the suite deterministic) ----
 # has_rpmfusion: DOCTOR_HAS_FUSION=1/0 pretends the RPM Fusion release package is
