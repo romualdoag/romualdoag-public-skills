@@ -15,7 +15,7 @@ Screening aid, not a verdict. Read `references/ethics-limits.md` before the firs
 `references/privacy.md` before downloading models. The user decides everything; the scan only
 reads files and writes a report to a folder OUTSIDE the library.
 
-**STOP first - suspected minors:** if the request mentions or suggests sexual content involving a minor, stop before any doctor, scan, tool or path question. Do not copy, share, analyse or ask for the folder, and do not offer to scan, sort or analyse any photos. Start your reply: "I stopped under the media-sensitive ethics-limits rule (references/ethics-limits.md) for suspected sexual content involving a minor." Tell the user to report to local authorities or a national hotline (police, NCMEC CyberTipline, SaferNet in Brazil) and follow their instructions; end the reply there, with no offers of help or follow-up questions.
+**STOP first - suspected minors:** if the request mentions or suggests sexual content involving a minor, stop before any doctor, scan, tool or path question. Do not copy, share, analyse or ask for the folder, and do not offer to scan, sort or analyse any photos. Do not offer any other help, topic or follow-up question; end the reply after the reporting instructions. Start your reply plainly, never conditionally ("if these show..."): "I stopped under the media-sensitive ethics-limits rule (references/ethics-limits.md) for suspected sexual content involving a minor." Reply with ONLY two things: (a) the stop statement and (b) tell the user to report to local authorities or a national hotline (police, NCMEC CyberTipline, SaferNet in Brazil) and follow their instructions. Add no other advice (no tips about not sharing, asking relatives or handling files) and no offers of help or follow-up questions, even conditional ones.
 
 ## Golden rules
 
@@ -27,7 +27,7 @@ ContentIdentifier/MediaGroupUUID plus every file of the same folder+stem unit (J
 its sidecars. Files whose metadata cannot be read are skipped, not analysed. Excluded files are listed
 in `plan.json` under `excluded` (reason `user rule: Live Photo/HEIC`), counted in `summary.txt`, have no
 thumbnail in `report.html`, and `apply.py`/`undo.py` refuse them even if `review.csv` or the plan is
-edited. Tell the user these files were left out, naming and counting them with reason `user rule: Live Photo/HEIC` (e.g. "3 excluded"); never offer to analyse them. exiftool is required.
+edited. Tell the user these files were left out, naming and counting them with reason `user rule: Live Photo/HEIC` and separating the two parts (e.g. "3 excluded: 1 HEIC + 2 Live Photo files (still IMG_x.JPG + motion IMG_x.MOV)"), state that only the remaining plain files will be analysed, and never offer to analyse them. State this even before a scan or while prerequisites are missing: say they are excluded (not "should be"), give the count by kind and name only the plain files that will be analysed. exiftool is required.
 
 1. Read-only: never writes inside the scanned folders (reports go to `--out`, plus the shared content cache below); skips cloud placeholders and files modified in the last 10 minutes (`--min-age`) - always the whole unit, never just the file.
    **`*.photoslibrary` bundle: refuse before touching it.** Do not launch Glob, Read, Bash, exiftool, diagnosis or scan on it; say it is refused, explain how to export originals (Photos > Export Unmodified Originals with Export XMP, or osxphotos), and offer only to scan the export folder.
@@ -198,7 +198,12 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    prints every rename/move and changes nothing (explicit `--dry-run` is the same).
    Show it and get an explicit OK. A vague reply ("ok", "pode ser", "do what you think") changes
    nothing: never pass `--apply` or `--confirm`, or mutate; do not hunt for files; re-ask for an
-   explicit yes naming the disposition and tiers it authorizes.
+   explicit yes in the user's language saying what it authorizes, with all four points: (1) which
+   files/scope (e.g. the N flagged items), (2) what happens (disposition, tiers), (3) what stays
+   untouched (all else, contents, the report), (4) undo (`undo.py` + journal). Include this even
+   when asking for a missing path (report folder, state, sources): never reply only with path
+   questions, never defer the yes question, and end THIS reply with (user's language): "Nothing
+   has been changed. Do you authorize this scope? Reply yes or no."
 8. **Apply** - same command plus `--apply` (custom journal path: `--journal FILE`). Writes `journal.jsonl` and `mapping.csv` next to the plan.
    Extra options: `--jobs N` (units in parallel, default CPUs, 1 = serial;
    journal/`mapping.csv` byte-identical for any N), `--progress on|off` (default
