@@ -141,6 +141,9 @@ since #547.
     undo returned all 592 files to the original path with identical SHA-256; findings #550/#551.
   - Windows, main c66fa75 + #539 + #540, 604-file sample: every stage finished, full undo exit 0,
     every path and SHA-256 identical; dedup scan 439 s, mostly the social sub-step (#541).
+  - Full aggregate report with both runs: `plan/research/P03-AUDIT-40.md` (#40 closed
+    by owner decision 2026-12-20: the final audit runs on the whole library; the
+    sample evidence stays as release-gate evidence).
 - Private audit notes live only on the user's machine; never copy names/paths from them into the repo.
 
 ## 4. In flight at hand-off (2026-12-20)
