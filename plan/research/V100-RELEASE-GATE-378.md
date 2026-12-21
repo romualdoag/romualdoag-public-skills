@@ -36,9 +36,12 @@ that depend on the owner/credential are still open:
    2026-12-21T00:06Z with the owner's decision that the final audit runs on the
    **whole library**, not on a sample; that final run (including the release
    steps of #538) is still required before the tag.
-4. **Full CI matrix on the exact final commit**: dispatched on `c8aa4c7` (run
-   below); the final release commit after #449 and this docs PR need their own
-   completed green full matrix, with no merge to `main` while it runs.
+4. **Full CI matrix on the exact final commit**: full-matrix run **50698965338**
+   on `c8aa4c7` finished **51/55 jobs success** (failures: `media-repair on
+   alpine:latest`, `media-dedup on alpine:latest`, `media-dedup on
+   windows-latest`, `ci-gate`); see the matrix section below. A fix PR for the
+   two test/harness failures and a fresh completed green full matrix on the
+   exact final release commit are required.
 5. **Tag / GitHub Release**: owner step (`v1.0.0`, one tag, six skills), after
    the items above. #353/#354 (hardware calibration) stay `post-release`
    per their labels.
@@ -69,7 +72,7 @@ is green and the owner creates the tag.
 | 6 | README pt-BR / status / versions | Root `README.md`, plugin READMEs, `plugin.json`, `marketplace.json`, `SKILL.md` metadata, `CHANGELOG.md`; `check_release_packaging` | **PASS on versions** — all six aligned at 1.0.0; root README and plugin READMEs in pt-BR; `check_repo` packaging check green. **#449 open**: two-release / "2º lançamento (R02)" wording remains in README/CHANGELOG/RELEASE-*/DECISIONS/HANDOFF (PR #562) |
 | 7 | Security review #430 and post-gate hardening | `plan/research/SECURITY-REVIEW-R02-430.md`; fixes merged; fail-before tests in the suites | **PASS** — SEC-R02-01..11 all closed; security-sensitive paths touched after the previous gate by #483/#485/#514/#515 are covered by the current suites and matrix; no open SEC issue |
 | 8 | Full behavioural evals on main | Owner decision 2026-12-20 (one full round, sensitive + consolidate) | **BLOCK — NOT RUN**: no `ANTHROPIC_API_KEY`; only path is the `claude` CLI, forbidden for evals in this round (see below). Free structural/parity gates are green |
-| 9 | Full CI matrix | `gh workflow run tests --ref main -f full_matrix=true`; run **50698965338** on `c8aa4c7` | **PENDING at report time** — dispatched 2026-12-21T00:09:33Z; result to be recorded below; the final release commit needs a completed green run |
+| 9 | Full CI matrix | `gh workflow run tests --ref main -f full_matrix=true`; run **50698965338** on `c8aa4c7` | **FAIL — 51/55 jobs success** (4 failures: alpine repair/dedup TZ-DST harness gap, windows dedup `min_age_s=0` timing assertion, `ci-gate` aggregate); details below. Push run 50698066888 on the same SHA was **25/25 success** |
 | 10 | Dependencies / pitfalls | Open cards and owner steps | **BLOCK** — #449 (docs PR #562) open; final whole-library audit pending; evals pending; tag/Release owner step. Report-only PR: no code, no `git stash`, no merge/tag/comment |
 
 ## Full behavioural evals — blocker and exact commands (NOT RUN)
@@ -160,18 +163,42 @@ run (or provides an API key), run the four invocations above, record
 - `c8aa4c7` is the head of `main` at gate time (19 commits after the previous
   R02 refresh `c17a000`, 138 files changed, +17831/−825 across all six
   skills, shared code, CI and docs).
-- Push run **50698066888** on `main` / `c8aa4c7` (push event) is the regular
-  25-job matrix; full-matrix dispatch **50698965338** was requested on
-  `main` / `c8aa4c7` with `full_matrix=true` at 2026-12-21T00:09:33Z
-  (https://github.com/romualdoag/romualdoag-public-skills/actions/runs/50698965338).
-  It is queued behind the same-SHA push run in the `main` concurrency group
-  (`cancel-in-progress: false` for main, #544). Result: **pending at report
-  time** — this file is updated when the run finishes; the gate requires a
-  completed green full matrix (55/55 jobs as in R01/R02) on the exact final
-  commit.
+- Push run **50698066888** on `main` / `c8aa4c7` (push event) finished
+  **success, 25/25 jobs success** (all six plugins on ubuntu/macos/windows +
+  `windows-native`, repo-check, evals check.sh ×3, `ci-gate`).
+  https://github.com/romualdoag/romualdoag-public-skills/actions/runs/50698066888
+- Full-matrix dispatch **50698965338** on `main` / `c8aa4c7` with
+  `full_matrix=true` (2026-12-21T00:09:33Z, created after the push run; queued
+  behind it in the same `main` concurrency group, `cancel-in-progress: false`,
+  #544) finished **failure: 51/55 jobs success, 4 failed** (completed
+  2026-12-21T01:05:02Z):
+  https://github.com/romualdoag/romualdoag-public-skills/actions/runs/50698965338
+  - `media-repair on alpine:latest` (job 156452998268) and `media-dedup on
+    alpine:latest` (job 156452998097): `check_repo` fails all 5
+    `TZ-LOCAL-DST` asserts in `tests/test_medialib_real.py`. The alpine image
+    has no `tzdata`, and those two plugins' doctors/requirements do not
+    install it; the shared `ml.tzinfo("local")` falls back to a fixed offset
+    (documented behavior) while the test expects `America/New_York` EST/EDT.
+    The other alpine plugin jobs pass because their doctors install tzdata.
+    Deterministic harness gap: `tz_local_dst_checks` should skip (or the CI
+    image must install tzdata) when system zoneinfo lacks `America/New_York`;
+    fix in a code/test PR and re-run the full matrix on the final SHA.
+  - `media-dedup on windows-latest` (job 156452997644): `test_social_stamp.py::
+    SocialWalkLinkPolicyTest::test_fake_directory_identity_loop_visited_once`
+    fails `[] != ['ok.mp4']` because `walk_videos(..., min_age_s=0)` yields
+    `ok.mp4` with `modified in the last 0 s (still syncing)`: in
+    `social_scan.py` the age check `_t.time() - st.st_mtime < min_age_s` is
+    true when a freshly created Windows file's mtime is a hair ahead of
+    `time.time()` at `min_age_s=0` (negative age). `min_age_s <= 0` should
+    disable the age gate (or the test must use aged files); local Linux
+    suites passed. Fix in a code/test PR and re-run the matrix.
+  - `ci-gate` (job 156462545638) correctly aggregates `linux=failure,
+    windows=failure` (macos, windows-native, repo-check, evals-check and
+    detect are success).
 - The previous push on `4c5c144` failed `media-consolidate on windows-latest`,
   `media-consolidate on macos-latest` and `windows-native` on the new `#553`
-  test assertion; `c8aa4c7` is the test-only realpath fix for those paths.
+  test assertion; `c8aa4c7` is the test-only realpath fix for those paths and
+  the same push run above confirms those jobs now pass (25/25).
 
 ## Pending items before the tag
 
@@ -184,9 +211,11 @@ run (or provides an API key), run the four invocations above, record
    the results (model, date, commit, per-case pass/fail, cost) recorded here.
 3. **Final whole-library audit** — owner step on the release commit (#40
    closed with that decision; sample evidence recorded above).
-4. **Full matrix on the exact final commit** — no merge to `main` while it
-   runs; wait for 55/55 success (or record the standard informational-distro
-   handling if a non-gate image fails).
+4. **Full matrix on the exact final commit** — first fix the two failures
+   above (alpine TZ-DST harness gap; Windows `min_age_s=0` age check) in a
+   code/test PR, then re-dispatch `tests -f full_matrix=true` on the final SHA
+   with no merge to `main` while it runs; wait for 55/55 success (or record the
+   standard informational-distro handling if a non-gate image fails).
 5. **Tag/Release** — owner creates `v1.0.0` after the gate is approved; this
    PR does not tag, release, merge or close #378.
 6. **#353/#354** — HW calibration cards remain `post-release` by label.
