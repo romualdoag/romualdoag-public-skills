@@ -76,12 +76,11 @@ Checks:
   20. ffmpeg capability probe (#371): probe_ffmpeg_min accepts release, n9.1,
      date/git and N-12345-g builds that expose force_divisible_by and rejects
      builds that lack it (fake ffmpeg script per version format, doctor JSON)
-  21. release packaging (#374, #427): every plugin.json has an author (public
+  21. release packaging (#374, #427, #449): every plugin.json has an author (public
      GitHub handle, no e-mail), the version agrees across plugin.json,
      marketplace.json, SKILL.md metadata and any script VERSION constant,
-     the six packaged plugins (core and R02) ship a square 512-2048 px PNG
-     icon, each release group shares one version and CHANGELOG.md has a
-     section for it
+     all six packaged plugins ship a square 512-2048 px PNG icon, share one
+     release version and have a matching CHANGELOG.md section
   22. DEVLOG loops (#376, #426, P15): every skill (media-repair, media-dedup,
      media-organize, media-convert, media-sensitive, media-consolidate) has
      >= 10 DEVLOG table rows carrying both a project URL and a licence
@@ -805,17 +804,17 @@ def check_install_docs():
                 fail("plugins/%s/README.md lacks install line: %s" % (name, line))
 
 
-RELEASE_CORE = ("media-repair", "media-dedup", "media-organize", "media-convert")
-RELEASE_R02 = ("media-sensitive", "media-consolidate")
-RELEASE_GROUPS = (("core", RELEASE_CORE), ("R02", RELEASE_R02))
-RELEASE_PLUGINS = RELEASE_CORE + RELEASE_R02
+RELEASE_PLUGINS = (
+    "media-repair", "media-dedup", "media-organize", "media-convert",
+    "media-sensitive", "media-consolidate",
+)
 
 
 def check_release_packaging():
-    """Release packaging contract (#374, #427): public author handle (no e-mail),
+    """Release packaging contract (#374, #427, #449): public author handle (no e-mail),
     aligned versions (plugin.json == marketplace.json == SKILL.md metadata ==
     script VERSION constants), a synthetic square PNG icon for each packaged
-    plugin, and a CHANGELOG entry for each release-group version."""
+    plugin, and a single release version with a matching CHANGELOG entry."""
     import struct
     marketplace_path = os.path.join(ROOT, ".claude-plugin", "marketplace.json")
     try:
@@ -831,7 +830,7 @@ def check_release_packaging():
     except OSError:
         fail("missing CHANGELOG.md (release notes)")
         changelog = ""
-    group_versions = {"core": {}, "R02": {}}
+    release_versions = {}
     for name in folder_plugins():
         manifest_path = os.path.join(PLUGINS, name, ".claude-plugin", "plugin.json")
         with open(manifest_path, encoding="utf-8") as fh:
@@ -881,8 +880,7 @@ def check_release_packaging():
                          % (rel(script_path), sv.group(1), version))
         icon = os.path.join(PLUGINS, name, ".claude-plugin", "icon.png")
         if name in RELEASE_PLUGINS and not os.path.isfile(icon):
-            fail("%s plugin %s is missing .claude-plugin/icon.png"
-                 % ("core" if name in RELEASE_CORE else "R02", name))
+            fail("plugin %s is missing .claude-plugin/icon.png" % name)
         if os.path.isfile(icon):
             try:
                 with open(icon, "rb") as fh:
@@ -898,21 +896,19 @@ def check_release_packaging():
                     fail("%s: icon is over 2 MB" % rel(icon))
             except OSError as exc:
                 fail("%s: cannot read icon (%s)" % (rel(icon), exc))
-        if name in RELEASE_CORE:
-            group_versions["core"][name] = version
-        if name in RELEASE_R02:
-            group_versions["R02"][name] = version
-    for label, _members in RELEASE_GROUPS:
-        versions = group_versions[label]
-        distinct = sorted(set(str(v) for v in versions.values()))
-        if len(distinct) > 1:
-            fail("%s plugins do not share one release version: %s"
-                 % (label, ", ".join("%s=%s" % kv for kv in sorted(versions.items()))))
-        for version in distinct:
-            if changelog and not re.search(r"(?m)^## \[%s\]" % re.escape(version),
-                                           changelog):
-                fail("CHANGELOG.md has no '## [%s]' section for the %s release"
-                     % (version, label))
+        if name in RELEASE_PLUGINS:
+            release_versions[name] = version
+    missing = sorted(set(RELEASE_PLUGINS) - set(release_versions))
+    if missing:
+        fail("release plugins missing from plugins/: %s" % ", ".join(missing))
+    distinct = sorted(set(str(v) for v in release_versions.values()))
+    if len(distinct) > 1:
+        fail("release plugins do not share one release version: %s"
+             % ", ".join("%s=%s" % kv for kv in sorted(release_versions.items())))
+    for version in distinct:
+        if changelog and not re.search(r"(?m)^## \[%s\]" % re.escape(version),
+                                       changelog):
+            fail("CHANGELOG.md has no '## [%s]' section for the release" % version)
 
 
 def check_closed_card_api_surface():

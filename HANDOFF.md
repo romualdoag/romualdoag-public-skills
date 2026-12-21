@@ -79,31 +79,29 @@ All six skills are implemented in main (no skill is branch-only any more); all s
 Release decision (owner, 2026-12-20, #449 option B): **one public release, one tag `v1.0.0`,
 all six skills** - replaces the 2026-12-18 core-first split. `#378` is now the v1.0.0 release
 gate; `#40` blocks v1.0.0; `#542` is required for v1.0.0; the full behavioural evals of
-media-sensitive + media-consolidate run once before the tag. Some state docs still describe the
-superseded two-release split (e.g. `plan/DECISIONS.md`, `plan/RELEASE-R01.md`,
-`plan/RELEASE-R02.md`, `CHANGELOG.md`, `README.md`, `AGENTS.md`) until #449 lands.
+media-sensitive + media-consolidate run once before the tag. All state docs describe this single
+`v1.0.0` release after #449 (`plan/RELEASE-R01.md` is the only runbook).
 
-R01 is approved: #60 closed by #420 after the gate report on a98e678 (full CI matrix run
+Gate #60 is approved: closed by #420 after the gate report on a98e678 (full CI matrix run
 50499038458: 55/55 jobs green; security review #377 APPROVE; all code/CI/evidence cards #352,
 #369-#383, #405-#417, #419 closed). The path from bc3a578 to ec53304 carried post-gate fixes
 #421-#424, packaging/security #427-#454 and the review batches #455-#490. After ec53304, main
 received 19 commits up to 54de303:
-evals/docs/CI fixes #511-#517 (#491-#510), owner audit/calibration kits #528/#529, the R02 gate
+evals/docs/CI fixes #511-#517 (#491-#510), owner audit/calibration kits #528/#529, the release-gate
 final refresh #530 (technical PASS on c17a000, push CI 25/25 run 50638268067, SEC-R02-01..11
 closed), dedup forkserver fix #532 (#518), storage preflight/move #536/#537/#538 (#526, #522-#525,
 #519, #527, #520, #521), consolidate undo/repair #540 (#533/#534), convert HW/header fixes #539
 (#531/#535), dedup macOS rename #545 (#543), main CI concurrency #547 (#544) and release flow
-#549 (#546). Tag/Release v1.0.0 remains the owner's step (`plan/RELEASE-R01.md`; #449 aligns the
-remaining documents).
+#549 (#546). Tag/Release v1.0.0 remains the owner's step (`plan/RELEASE-R01.md`).
 
 | Skill | State | Tests | What is missing (open issues) |
 |---|---|---|---|
-| media-repair | implemented: diagnose/replace/undo, incremental, review UI, exit codes, storage preflight + `--move-fixed` (#523/#536); 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`, `test_storage.py`; suite green at #536; R01 gate a98e678 green | none skill-specific; release gate #378 / docs #449 |
-| media-organize | implemented: scan/apply/undo, O01-O15, G1/G3/G4, incremental, review UI, iCloud Windows, `win-setup.ps1`, storage preflight + copy/move refusal (#522/#526); 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_journal_compact.py`, `test_path_guards.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_storage.py`; suite green at #536/#549; R01 gate a98e678 green | none skill-specific; release gate #378 / docs #449 |
-| media-dedup | implemented: scan/apply/undo, D01 keeper (#367 upright-orientation rule reverted by #369/#389), thresholds, social-stamp, cache/journal guards, path-alias dedup (#415/#424: junction/share/subst/bind mount/hard link count once), lazy video verification perf (#352), storage move without extra copies + release (#520/#538), macOS `RENAME_EXCL` via shared `no_replace_rename` (#543/#545), forkserver SIGINT fix (#518/#532); 1.0.0 | `run_tests.py` + `test_*.py` (incl. `test_keeper`, `test_parallel`, `test_social_stamp`, `test_win_native`, `test_path_alias`, `test_sec_core`, `test_storage_move`); 449 checks at #549; R01 gate a98e678 green | #541 (social scan serial, all Takeout videos `likely`), #542 (TikTok/Kwai pixel detection, required for v1.0.0; PR #548 open); gate #378 |
-| media-convert | implemented: scan/apply/undo, parity, quality report, WAL2/WAL3, hwaccel, `win-setup.ps1`, storage move/batches/release (#521/#538), severe-HW CPU retry (#531/#539), MP4 header version allowlist (#535/#539); 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`, `test_scan_siblings.py`; 947 checks at #549; R01 gate a98e678 green | #550 (Takeout phone videos rejected: `ilst` make/model/location), #57 (A03 real-library audit), #353/#354 (win nvenc / mac videotoolbox calibration - owner); gate #378 |
-| media-sensitive | implemented (1.0.0): scan/apply/undo, tie-break opt-in, `review_app`, dense sampling, jobs/resume, pinned models, storage move/preflight (#524/#536); runs last in consolidate (#519/#537) | `run_tests.py` (689 passed at #530 refresh on c17a000; green at #536) + `test_real_models.py`, `test_incremental.py`, `test_photos_guard.py`, `test_storage.py`; gate #451/#530 green | none skill-specific; gate #378 (full evals once before v1.0.0) / docs #449 |
-| media-consolidate | implemented (P02, 1.0.0): init/doctor/scan/dry-run/apply/undo, `space_plan.py`, six stages `intake -> repair -> dedup -> organize -> convert -> sensitive`, storage preflight/move (#525/#537), undo partial + repair serial (#533/#534/#540), release flow (#546/#549) | `run_tests.py` (819 checks at #549) + `test_harden2.py`, `test_incremental.py`, `test_win_native.py`; suite green at #530 refresh on c17a000 | #40 (P03 real-library audit, blocks v1.0.0), #551 (`partial` on fully applied stages), gate #378 / docs #449 |
+| media-repair | implemented: diagnose/replace/undo, incremental, review UI, exit codes, storage preflight + `--move-fixed` (#523/#536); 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`, `test_storage.py`; suite green at #536; gate #60 a98e678 green | none skill-specific; release gate #378 |
+| media-organize | implemented: scan/apply/undo, O01-O15, G1/G3/G4, incremental, review UI, iCloud Windows, `win-setup.ps1`, storage preflight + copy/move refusal (#522/#526); 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_journal_compact.py`, `test_path_guards.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_storage.py`; suite green at #536/#549; gate #60 a98e678 green | none skill-specific; release gate #378 |
+| media-dedup | implemented: scan/apply/undo, D01 keeper (#367 upright-orientation rule reverted by #369/#389), thresholds, social-stamp, cache/journal guards, path-alias dedup (#415/#424: junction/share/subst/bind mount/hard link count once), lazy video verification perf (#352), storage move without extra copies + release (#520/#538), macOS `RENAME_EXCL` via shared `no_replace_rename` (#543/#545), forkserver SIGINT fix (#518/#532); 1.0.0 | `run_tests.py` + `test_*.py` (incl. `test_keeper`, `test_parallel`, `test_social_stamp`, `test_win_native`, `test_path_alias`, `test_sec_core`, `test_storage_move`); 449 checks at #549; gate #60 a98e678 green | #541 (social scan serial, all Takeout videos `likely`), #542 (TikTok/Kwai pixel detection, required for v1.0.0; PR #548 open); gate #378 |
+| media-convert | implemented: scan/apply/undo, parity, quality report, WAL2/WAL3, hwaccel, `win-setup.ps1`, storage move/batches/release (#521/#538), severe-HW CPU retry (#531/#539), MP4 header version allowlist (#535/#539); 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`, `test_scan_siblings.py`; 947 checks at #549; gate #60 a98e678 green | #550 (Takeout phone videos rejected: `ilst` make/model/location), #57 (A03 real-library audit), #353/#354 (win nvenc / mac videotoolbox calibration - owner); gate #378 |
+| media-sensitive | implemented (1.0.0): scan/apply/undo, tie-break opt-in, `review_app`, dense sampling, jobs/resume, pinned models, storage move/preflight (#524/#536); runs last in consolidate (#519/#537) | `run_tests.py` (689 passed at #530 refresh on c17a000; green at #536) + `test_real_models.py`, `test_incremental.py`, `test_photos_guard.py`, `test_storage.py`; gate #451/#530 green | none skill-specific; gate #378 (full evals once before v1.0.0) |
+| media-consolidate | implemented (P02, 1.0.0): init/doctor/scan/dry-run/apply/undo, `space_plan.py`, six stages `intake -> repair -> dedup -> organize -> convert -> sensitive`, storage preflight/move (#525/#537), undo partial + repair serial (#533/#534/#540), release flow (#546/#549) | `run_tests.py` (819 checks at #549) + `test_harden2.py`, `test_incremental.py`, `test_win_native.py`; suite green at #530 refresh on c17a000 | #40 (P03 real-library audit, blocks v1.0.0), #551 (`partial` on fully applied stages), gate #378 |
 
 Shared infra (main): `shared/` canonical `medialib.py`, `review_ui.py`, `check_prereqs.sh`,
 `apple_playable.swift` synced by `tools/sync_shared.py` per `shared/targets.json`; `medialib.py`
@@ -149,26 +147,22 @@ since #547.
 ## 4. In flight at hand-off (2026-12-20)
 Check `gh pr list` and the board's In Progress column first; if a PR is open, review it (privacy
 grep, CI green, DoD), merge, move its issue to Done.
-- Open PR: #548 (`task/social-541-542`, cards #541/#542) - TikTok/Kwai wordmark detection from
-  the pixels + parallel social scan. It is CONFLICTING with main after #536-#549 and needs a
-  rebase + review; it does not touch HANDOFF.md.
-- Open cards (`gh issue list --state open`, 2026-12-20, main 54de303): #378 (v1.0.0 release gate;
-  technical PASS on c17a000 in #530, must be re-run on the release commit), #449 (owner decision
-  recorded: one v1.0.0 with all six skills; remaining docs alignment), #40 (P03 consolidate audit,
-  blocks v1.0.0), #57/#353/#354 (owner audits/calibrations), #541/#542 (dedup social-stamp
-  noise/parallel + TikTok/Kwai detection; PR #548), #550 (convert `ilst` make/model/location),
-  #551 (consolidate report marks fully applied stages partial), #552 (this HANDOFF refresh,
-  closes with this PR).
+- Open PR: none (`gh pr list`, 2026-12-20).
+- Open cards (`gh issue list --state open`, 2026-12-20, main c8aa4c7): #378 (v1.0.0 release gate;
+  technical PASS on c17a000 in #530, must be re-run on the release commit), #40 (P03 consolidate
+  audit, blocks v1.0.0), #57/#353/#354 (owner audits/calibrations). #449 (docs alignment) closes
+  with this PR.
 - Release-gate evidence: `plan/research/R02-RELEASE-GATE-378.md` (#530) is a technical PASS on
   c17a000 (push CI run 50638268067, 25/25 jobs green; SEC-R02-01..11 closed), but the 2026-12-20
-  merges #536/#537/#540/#538/#539/#545/#547/#549 changed all six skills. The gate evidence
-  (suites, full 55/55 distro matrix, repeat #40 audit including sensitive + release steps, full
-  behavioural evals) must be refreshed on the exact commit to be tagged. Main runs no longer
-  cancel each other (#544/#547), so the final full matrix can run while the commit is fixed.
-- Next: finish PR #548 (#541/#542) and #550/#551; repeat the #40 audit on the release commit with
-  sensitive included and verify full undo including release steps; run the full behavioural evals
-  of media-sensitive and media-consolidate once (#378 owner decision); refresh the gate and full
-  matrix on the exact commit; the owner creates tag/Release v1.0.0. After the backlog is zero
+  merges #536/#537/#540/#538/#539/#545/#547/#549 and later merges (#548-#561) changed all six
+  skills. The gate evidence (suites, full 55/55 distro matrix, repeat #40 audit including
+  sensitive + release steps, full behavioural evals) must be refreshed on the exact commit to be
+  tagged. Main runs no longer cancel each other (#544/#547), so the final full matrix can run
+  while the commit is fixed.
+- Next: repeat the #40 audit on the release commit with sensitive included and verify full undo
+  including release steps; run the full behavioural evals of media-sensitive and
+  media-consolidate once (#378 owner decision); refresh the gate and full matrix on the exact
+  commit; the owner creates tag/Release v1.0.0 from `plan/RELEASE-R01.md`. After the backlog is zero
   outside owner/device cards, the owner's order of 2026-12-19 is a continuous loop of code review
   (real bugs/risks -> issue + PR) and reference research (equivalent projects/tools/patterns) to
   improve the application.
