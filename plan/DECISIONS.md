@@ -11,10 +11,15 @@ Format: decision - date - where implemented.
 - Sample library location (U1): private handoff only, never in repo - 2026-12-09.
 
 ## Release and December 2026 decisions
+- Release scope: one public release, one tag `v1.0.0` with all six skills (media-repair,
+  media-dedup, media-organize, media-convert, media-sensitive, media-consolidate) - 2026-12-20 -
+  owner decision in #449 (option B); single runbook `plan/RELEASE-R01.md`; release gate #378
+  (with #60, approved/closed by #420 on 2026-12-19, as the earlier gate).
 - Release scope: core first - media-repair, media-dedup, media-organize, media-convert in R01
   (#60); media-sensitive and media-consolidate in the second release R02 (#378) - 2026-12-18 -
-  tracked in #60 (approved/closed by #420 on 2026-12-19), #378 and #374 (packaging); HANDOFF.md
-  and plan/ROADMAP.md updated by #375 and #418.
+  **replaced** by the 2026-12-20 decision in #449 (kept as history); originally tracked in #60
+  (approved/closed by #420 on 2026-12-19), #378 and #374 (packaging); HANDOFF.md and
+  plan/ROADMAP.md updated by #375 and #418.
 - E-U1: behavioural evals run on demand, locally via the `claude` CLI login (no
   `ANTHROPIC_API_KEY`), hard cap US$ 2 per invocation; first real round cost US$ 2.30 -
   2026-12-16 - #332/#350 (commit 2872c82), plan/SKILL-EVALS-SPEC.md §9,

@@ -19,15 +19,12 @@ CLI e qualquer cliente compatível com
 | [media-dedup](plugins/media-dedup) | Encontra fotos/vídeos duplicados por conteúdo (bytes idênticos ou a mesma imagem reencodada/redimensionada), mantém uma cópia por regra explícita e move as demais para `_duplicados/` - nunca apaga, `related` só listado, com `undo` | 1.0.0 - núcleo estável |
 | [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 1.0.0 - núcleo estável |
 | [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - plano somente leitura com regra e motivo por arquivo, depois `apply` (cópia verificada, nunca sobrescreve) e `undo` | 1.0.0 - núcleo estável |
-| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 1.0.0 - 2º lançamento (R02) |
-| [media-consolidate](plugins/media-consolidate) | Junta várias pastas de fotos/vídeos (Takeout, exportações do Fotos, backups) numa biblioteca só, rodando reparo, dedup, organização, triagem sensível e conversão em ordem, com sua aprovação antes de cada etapa | 1.0.0 - 2º lançamento (R02) |
+| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 1.0.0 - estável |
+| [media-consolidate](plugins/media-consolidate) | Junta várias pastas de fotos/vídeos (Takeout, exportações do Fotos, backups) numa biblioteca só, rodando reparo, dedup, organização, triagem sensível e conversão em ordem, com sua aprovação antes de cada etapa | 1.0.0 - estável |
 
-**Status do lançamento:** o **1.0.0** reúne as seis skills: o **núcleo**
-(`media-repair`, `media-dedup`, `media-organize`, `media-convert`, estáveis) no
-primeiro lançamento e `media-sensitive` e `media-consolidate` no **segundo
-lançamento (R02)**, com versão 1.0.0 e empacotamento completo (ícone, autor,
-versões alinhadas e CHANGELOG). A tag/Release do R02 é definida pelo dono no
-fechamento do gate de release. O histórico está no [CHANGELOG.md](CHANGELOG.md).
+**Status do lançamento:** o **1.0.0** reúne as seis skills em um único
+lançamento público (tag `v1.0.0`), com empacotamento completo (ícone, autor,
+versões alinhadas e CHANGELOG). O histórico está no [CHANGELOG.md](CHANGELOG.md).
 
 ## Plataformas suportadas
 

@@ -30,8 +30,9 @@
 - R10 Scale: organize scan of 124k files = 10.5 min on an idle machine; dedup full scan measured 8h05 on
   the 24k-file sample before #352, while the 310-video synthetic profile dropped 515 s -> 318 s (warm
   cache 3 s); VMAF full length is slow (use `--quality-sample` only if the user accepts sampling).
-- R11 Release: R01 is approved/closed (#60/#420; security review #377 APPROVE; full matrix 55/55 on
-  a98e678) and R02 technical gates are green (#378 report #451 + addendum #454, full matrix 55/55 on
-  1df0534; security review #430/#441, blocking SEC-R02-01..06 fixed); residual: #449 (single v1.0.0
-  scope, four core vs six), #378 and #40 remain owner decisions, low SEC-R02-07..10 findings are open
-  (#492/#493/#495/#497), and `npx skills add`/Muse are unverified.
+- R11 Release: gate #60 is approved/closed (#60/#420; security review #377 APPROVE; full matrix
+  55/55 on a98e678) and #378's last technical refresh is green (report #451 + addendum #454,
+  full matrix 55/55 on 1df0534; security review #430/#441, blocking SEC-R02-01..06 fixed);
+  residual: #378 (v1.0.0 release gate, all six skills per #449) and #40 remain owner decisions,
+  low SEC-R02-07..10 findings are fixed (#492/#493/#495/#497), and `npx skills add`/Muse are
+  unverified.

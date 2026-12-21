@@ -11,17 +11,16 @@ Deps/tier. Read it with `gh issue view <N>` (if the Projects-classic GraphQL fie
 Finished cards up to 2026-12-10 are in git history of this file (`git log -p plan/BACKLOG.md`) and in each plugin's DEVLOG.
 
 ## Open cards on 2026-12-20 (snapshot; ordered path in plan/ROADMAP.md)
-GitHub is still the source of truth (`gh issue list --state open`, main `ec53304` at this
-snapshot). R01 (#60) is approved and closed by #420 (gate report on a98e678). #418 is closed
-(#425); #503-#506 close in this docs PR. Open work: R02 gate #378 for owner decisions,
-release scope #449, the owner's audits/calibrations #40/#57/#353/#354, review-loop findings
-#491-#502 and performance cards #507-#510.
+GitHub is still the source of truth (`gh issue list --state open`, main `c8aa4c7` at this
+snapshot). #60 was approved and closed by #420 (gate report on a98e678). #378 is the v1.0.0
+release gate for all six skills (#449 option B). Open work: #378, the owner's audits/calibrations
+#40/#57/#353/#354. #449 closes with this docs PR.
 
 | Issue | Card | Tier | Lane | Gate/Status |
 |---|---|---|---|---|
-| #378 | R02: second release gate (sensitive + consolidate) | tier:L | cross-cutting | next release; technical gates green #451/#454; owner decisions |
-| #449 | RELEASE-SCOPE: v1.0.0 scope (core four vs six) | tier:M | cross-cutting | owner decision |
-| #40 | P03: consolidate real-library audit | tier:L | consolidate | owner; R02 decision |
+| #378 | v1.0.0 release gate (all six skills) | tier:L | cross-cutting | technical gates green #451/#454; re-run on release commit; owner decisions |
+| #449 | RELEASE-SCOPE: one v1.0.0 with all six skills | tier:M | cross-cutting | closing (this docs PR) |
+| #40 | P03: consolidate real-library audit | tier:L | consolidate | owner; blocks v1.0.0 |
 | #57 | A03: convert real-library audit | tier:L | audits | owner; post-release |
 | #353 | HW-CALIB-WIN-NVENC: CRF->cq on Windows | tier:L | audits | owner; post-release |
 | #354 | HW-CALIB-MAC-VT: CRF->q:v on macOS | tier:L | audits | owner; post-release |

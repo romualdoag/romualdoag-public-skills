@@ -1,27 +1,25 @@
-# R01 release runbook - core 1.0.0 (tag + GitHub Release)
+# v1.0.0 release runbook - all six skills (tag + GitHub Release)
 
-Status: prepared by #374 (release packaging). **Do not run the tag/Release steps
-until #60 (R01 release gate) is approved and closed**; #374 itself creates no tag
-and no GitHub Release.
+Status: prepared by #374 (release packaging) and updated by #449 (owner decision
+2026-12-20: one public release, one tag `v1.0.0`, all six skills). **Do not run
+the tag/Release steps until #378 (v1.0.0 release gate) is approved and closed,
+with #60 (the earlier gate) approved and closed**; no PR creates a tag or a
+GitHub Release.
 
 ## Scope
 
-- Release: `v1.0.0`, the **core** of the repository:
+- Release: `v1.0.0`, all six skills of the repository:
   - `media-repair` 1.0.0
   - `media-dedup` 1.0.0
   - `media-organize` 1.0.0
   - `media-convert` 1.0.0
-- Not in this release: `media-sensitive` 0.2.0 and `media-consolidate` 0.1.0 stay
-  **preview** (second release, R02). They keep their versions and are not
-  submitted to the Claude plugin directory in R01; their icons are deferred to
-  R02 (the validator's `ICON_MISSING` warning is expected and justified for
-  those two preview plugins only).
+  - `media-sensitive` 1.0.0
+  - `media-consolidate` 1.0.0
 - Tag scheme decision: **one annotated repo tag `v1.0.0`** pointing at the release
   commit on `main`, with one GitHub Release whose notes are the `[1.0.0]` section
   of `CHANGELOG.md`. Per-plugin tags (`media-<skill>--v1.0.0` / `claude plugin
-  tag`) are not used for this first launch because all four core plugins ship
-  together at the same version; revisit if a single plugin ever needs its own
-  release.
+  tag`) are not used because all six plugins ship together at the same version;
+  revisit if a single plugin ever needs its own release.
 
 ## Preflight (all must pass on the exact commit being tagged)
 
@@ -31,41 +29,52 @@ git switch main
 git pull --ff-only
 git rev-parse HEAD                     # record the release commit SHA
 
-# 1. Release gate #60 approved (security review + checklist recorded in its PR)
-gh issue view 60 --json state,title
+# 1. Release gates approved (security review + checklist recorded in their PRs)
+gh issue view 378 --json state,title   # v1.0.0 release gate (all six skills)
+gh issue view 60 --json state,title    # earlier gate, approved/closed by #420
 
 # 2. Repo gates
 python3 -I tests/check_repo.py
 python3 tools/sync_shared.py --check
 
-# 3. Plugin validation: zero warnings for the core and the marketplace
+# 3. Plugin validation: zero warnings for all six plugins and the marketplace
 claude plugin validate --strict plugins/media-repair
 claude plugin validate --strict plugins/media-dedup
 claude plugin validate --strict plugins/media-organize
 claude plugin validate --strict plugins/media-convert
+claude plugin validate --strict plugins/media-sensitive
+claude plugin validate --strict plugins/media-consolidate
 claude plugin validate --strict .
 
-# 4. Full distribution matrix required for R01 (ubuntu + macos + windows, all
+# 4. Plugin suites
+python3 -I plugins/media-repair/tests/run_tests.py
+python3 -I plugins/media-dedup/tests/run_tests.py
+python3 -I plugins/media-organize/tests/run_tests.py
+python3 -I plugins/media-convert/tests/run_tests.py
+python3 -I plugins/media-sensitive/tests/run_tests.py
+python3 -I plugins/media-consolidate/tests/run_tests.py
+
+# 5. Full distribution matrix required for v1.0.0 (ubuntu + macos + windows, all
 #    plugins, plus distro matrix). Wait for it to finish green:
 gh workflow run tests -f full_matrix=true
 gh run list --workflow=tests --limit 1
 gh run watch <RUN_ID>
 
-# 5. Run the privacy grep from AGENTS.md ("Before committing") over the
+# 6. Run the privacy grep from AGENTS.md ("Before committing") over the
 #    release diff (it must print nothing; the exact pattern lives in AGENTS.md)
 ```
 
-`claude plugin validate plugins/media-sensitive` and `.../media-consolidate`
-still report `ICON_MISSING`; that is expected until R02 (do not submit them to
-the plugin directory now). `claude plugin validate .` must stay clean.
+All six plugins ship `.claude-plugin/icon.png` (square 512-2048 px PNG), so
+`claude plugin validate --strict` must be clean for all six plugins and the
+marketplace root.
 
 Versions must agree before tagging: `plugin.json` = `marketplace.json` =
-`SKILL.md` metadata = README status (`1.0.0` for the four core plugins;
-`0.2.0` sensitive, `0.1.0` consolidate). `CHANGELOG.md` has the `## [1.0.0]`
-section with the release date (if the tag is created on another day, update that
-date first through a normal PR).
+`SKILL.md` metadata = README status = script `VERSION` constants (when present)
+= `1.0.0` for all six plugins. `CHANGELOG.md` has the `## [1.0.0]` section with
+the release date (if the tag is created on another day, update that date first
+through a normal PR).
 
-## Tag and GitHub Release (execute only when #60 is closing)
+## Tag and GitHub Release (execute only when #378 is closing)
 
 ```bash
 # 1. Extract the [1.0.0] section of CHANGELOG.md as the Release notes
@@ -81,12 +90,12 @@ PY
 test -s "$NOTES"
 
 # 2. Annotated tag on the release commit (already on main, gates green)
-git tag -a v1.0.0 -m "v1.0.0 - core release: media-repair, media-dedup, media-organize, media-convert"
+git tag -a v1.0.0 -m "v1.0.0 - release: media-repair, media-dedup, media-organize, media-convert, media-sensitive, media-consolidate"
 git push origin v1.0.0
 
 # 3. GitHub Release from the CHANGELOG notes
 gh release create v1.0.0 \
-  --title "v1.0.0 - núcleo: media-repair, media-dedup, media-organize, media-convert" \
+  --title "v1.0.0 - media-repair, media-dedup, media-organize, media-convert, media-sensitive, media-consolidate" \
   --notes-file "$NOTES" \
   --verify-tag
 rm -f "$NOTES"
@@ -100,10 +109,9 @@ gh release view v1.0.0                         # notes and title are correct
 git tag -l v1.0.0 --format='%(objecttype) %(objectname:short) %(subject)'
 ```
 
-- Confirm the Release lists the four core plugins and states that
-  `media-sensitive` and `media-consolidate` are preview/out of scope.
-- Close #60 and move the card to Done on the board; open/keep the R02 card for
-  the second release (sensitive + consolidate, with their icons).
+- Confirm the Release lists all six plugins at 1.0.0 and the notes are the
+  `[1.0.0]` section of `CHANGELOG.md`.
+- Close #378 (and #60 if still open) and move the card to Done on the board.
 - Do not move `main` or re-point the tag after publishing.
 
 ## Rollback (only if the release itself is wrong)

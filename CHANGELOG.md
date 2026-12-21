@@ -4,13 +4,12 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
-## [1.0.0] - 2026-12-19
+## [1.0.0] - 2026-12-20
 
 Primeiro lançamento público das skills para bibliotecas pessoais de fotos e
-vídeos: o **núcleo** (`media-repair`, `media-dedup`, `media-organize` e
-`media-convert`) no primeiro lançamento e `media-sensitive` e
-`media-consolidate` no segundo lançamento (R02), todos na 1.0.0, estáveis e com
-testes sintéticos.
+vídeos: as seis skills (`media-repair`, `media-dedup`, `media-organize`,
+`media-convert`, `media-sensitive` e `media-consolidate`), todas na 1.0.0,
+estáveis e com testes sintéticos.
 
 ### Adicionado
 
@@ -41,6 +40,13 @@ testes sintéticos.
   originais em `media-convert-backup/` e `undo` restaura. Nunca toca Live Photo
   motion, Dolby Vision, vídeo espacial, câmera lenta, `*.photoslibrary` nem
   placeholders de nuvem.
+- **media-sensitive 1.0.0** - varredura local e somente leitura que sinaliza
+  possível conteúdo sexual adulto para revisão, com dois modelos em concordância
+  e relatório de miniaturas borradas; inclui revisão local em escala, exclusão
+  obrigatória de Live Photos e HEIC e apply/undo com diário e SHA-256.
+- **media-consolidate 1.0.0** - orquestra as skills irmãs em ordem fixa com
+  aprovação antes de cada etapa; plano, dry-run com token, apply e undo completo,
+  sem apagar arquivos.
 
 ### Segurança
 
@@ -90,23 +96,12 @@ testes sintéticos.
   veredictos nem thresholds (plano, relatório e miniaturas byte-idênticos no perfil
   sintético).
 
-### Segundo lançamento (R02) - media-sensitive e media-consolidate
-
-- **media-sensitive 1.0.0** - varredura local e somente leitura que sinaliza
-  possível conteúdo sexual adulto para revisão, com dois modelos em concordância
-  e relatório de miniaturas borradas; inclui revisão local em escala, exclusão
-  obrigatória de Live Photos e HEIC e apply/undo com diário e SHA-256.
-- **media-consolidate 1.0.0** - orquestra as skills irmãs em ordem fixa com
-  aprovação antes de cada etapa; plano, dry-run com token, apply e undo completo,
-  sem apagar arquivos.
-
 ### Notas
 
-- Seção atualizada em 2026-12-19 no gate R01 (#60/#420) para incluir as correções
-  de segurança e compatibilidade mergeadas após 2026-12-18; a subseção do R02 foi
-  adicionada pelo empacotamento #427 (versão 1.0.0 para as duas skills; tag/Release
-  do R02 é decisão do dono no fechamento do #378, ver `plan/RELEASE-R02.md`).
-  Atualize a data se a tag/Release for criada em outro dia.
+- Seção atualizada em 2026-12-20 para o lançamento único v1.0.0 com as seis
+  skills (decisão do dono em #449) e para incluir as correções de segurança e
+  compatibilidade mergeadas após 2026-12-18. Atualize a data se a tag/Release
+  for criada em outro dia.
 - Requisitos: Python 3.9+, ffmpeg/ffprobe e exiftool; cada skill verifica o que
   falta com `check_prereqs.sh --json` e nada é instalado sem autorização.
 - Plataformas: macOS, Linux e Windows nativo (PowerShell, `py -I`); detalhes de
