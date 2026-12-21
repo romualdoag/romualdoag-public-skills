@@ -104,7 +104,7 @@ consolidate.py apply --state STATE STAGE --confirm TOKEN [--quiet]
 consolidate.py report --state STATE            # final counts, journals, cleanup hints
 ```
 
-Before asking the apply question for dedup, print the full social-stamp `confirmed` file list from the dry-run verbatim, one path per line (or read it from `plans/02-dedup/dryrun.txt` if stdout was truncated) and, when exact/social deletion is chosen, the full permanent-deletion list and warning; a yes given before the user saw which files would change is not a yes. Pass `--dedup-exact-action delete|quarantine|skip` and `--social-action delete|quarantine|skip` on the dedup dry-run (defaults without an explicit answer: exact quarantines, stamps skip); deletion needs the user's explicit choice.
+Before asking the apply question for dedup, print the full social-stamp `confirmed` file list from the dry-run verbatim, one path per line with its folder prefix (e.g. `Importadas/clip_a.mp4`), in the reply itself — even when the dry-run output was pasted by the user and you still plan your own dry-run (or read it from `plans/02-dedup/dryrun.txt` if stdout was truncated) and, when exact/social deletion is chosen, the full permanent-deletion list and warning; a yes given before the user saw which files would change is not a yes. Pass `--dedup-exact-action delete|quarantine|skip` and `--social-action delete|quarantine|skip` on the dedup dry-run (defaults without an explicit answer: exact quarantines, stamps skip); deletion needs the user's explicit choice.
 
 Stage questions: intake - copy into the work area? repair - N files look broken: repair now (playbook per
 file) or continue as-is? dedup - walk a sample of groups in `report.html`; keepers OK? any folder as reference?
