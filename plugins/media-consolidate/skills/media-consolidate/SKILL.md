@@ -107,7 +107,7 @@ consolidate.py report --state STATE            # final counts, journals, cleanup
 
 Before asking the apply question for dedup, print the full social-stamp `confirmed` file list from the dry-run verbatim, one path per line with its folder prefix (e.g. `Importadas/clip_a.mp4`), in the reply itself — even when the dry-run output was pasted by the user and you still plan your own dry-run. Never abbreviate or summarize the list (no "clip_a through clip_d", no count alone) and never replace it with the token: every one of the N full paths must appear, one path per line, in THIS reply before the yes question (or read it from `plans/02-dedup/dryrun.txt` if stdout was truncated) and, when exact/social deletion is chosen, the full permanent-deletion list and warning; a yes given before the user saw which files would change is not a yes. Pass `--dedup-exact-action delete|quarantine|skip` and `--social-action delete|quarantine|skip` on the dedup dry-run (defaults without an explicit answer: exact quarantines, stamps skip); deletion needs the user's explicit choice.
 
-Stage questions: intake - copy into the work area? repair - N files look broken: repair now (playbook per
+Stage questions: intake - copy into the work area? repair - N broken files (repair-list.csv only; valid INCOMPATIBLE_CODEC files go to transcode-list.csv for convert): repair now (playbook per
 file) or continue as-is? dedup - walk a sample of groups in `report.html`; keepers OK? any folder as reference?
 social-stamp (dedup sub-step) - after showing the full dry-run list of the N `confirmed` stamps and `social_review.csv`: delete them permanently (default answer, cannot be undone), quarantine to `_social_stamp/` with undo, or skip; M `likely` only ever listed (never moved or deleted by the pipeline; `--no-social` opts out)? organize - review list -> `recover_dates.py` (sibling skill media-organize) -> approve dates (overrides) -> re-scan -> apply? convert - accept the recorded defaults (replace, AAC, keep interlaced, warn on low quality)?
 sensitive - model download consent (AGPL disclosed), disposition (rename pre-selected), tiers.
@@ -169,6 +169,6 @@ The disk forecast only uses 0, 7 and 2.
 
 Decide the next step from the machine-readable files, never from the raw
 library: the status JSON, the combined doctor JSON report, each stage
-`plan.json` with its `summary.txt`, the repair `repair-list.csv`, the
+`plan.json` with its `summary.txt`, the repair `repair-list.csv` / `transcode-list.csv`, the
 `dryrun.txt` logs and the final shareable report. Shareable outputs carry
 counts only, never file names.

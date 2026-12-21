@@ -84,9 +84,13 @@ leaves the same resumable journal, with an ETA in the stderr progress line
 (#534). Pre-HARDEN2 lines without
 `ctime` and pre-#293 lines without `mode`/`tools` are re-diagnosed once,
 then rewritten with them. Output:
-`plans/01-repair/summary.txt` (counts per verdict) and `repair-list.csv` (non-OK files, local only).
+`plans/01-repair/summary.txt` (counts per verdict, broken vs valid-but-not-widely-playable
+separated), `repair-list.csv` (broken verdicts only, local only) and `transcode-list.csv`
+(INCOMPATIBLE_CODEC: valid files media-convert handles; never in the exclude list). Verdict
+classes are read from the verdict list in media-repair `diagnose.py` (module docstring),
+not duplicated here.
 `repair-list.csv` has a header with at least a `path` column holding absolute `WORK/` paths
-(one row per non-OK file, e.g. `path,verdict,findings`); it can be passed as
+(one row per broken file, e.g. `path,verdict,findings`); it can be passed as
 `--exclude-list FILE` to the dedup, organize, sensitive and convert scans (the list readers accept
 a CSV with a `path` column, matching NFC + case-insensitively), so repair-first files are
 held out of those plans until fixed (HARDEN2 #232 closes gap G6: the consolidate passthrough
@@ -198,7 +202,7 @@ What the agent shows and asks per stage:
 | Stage | Show (counts, no filenames in chat unless the user asks) | Ask |
 |---|---|---|
 | intake | sources, files/GB per source, skipped (young, placeholder), zip parts merged, free space | "Copy into the work area?" |
-| repair | counts per verdict | "N files look broken. Repair now (playbook per file), or continue and keep them as they are?" |
+| repair | counts per verdict, broken and valid-but-not-widely-playable separated | "N broken files (repair-list.csv). Repair now (playbook per file), or continue and keep them as they are? Valid INCOMPATIBLE_CODEC files go to transcode-list.csv for convert." |
 | dedup | groups exact/same, files+GB to quarantine, related pairs (never moved), refused, metadata hints | walk a sample of groups in `report.html`; "Keepers OK? Any folder to mark as reference?" then the apply question |
 | organize | status counts, date sources, `_revisar` count, sequences, WhatsApp invented-time count, skipped | review list -> `recover_dates.py` -> "Approve these dates?" (overrides) -> re-scan -> apply question |
 | sensitive | analysed / excluded (Live/HEIC) / sensitive / review counts, limits text | disposition (rename pre-selected), tiers, then apply question; never a purge |
