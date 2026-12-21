@@ -10,6 +10,9 @@ Só Python oficial + pip + downloads verificados por SHA-256. Nada de bash.
 - ffmpeg + exiftool no PATH (o scan decodifica e lê metadados com eles):
   rode o `win-setup.ps1` do media-organize, ou
   `winget install -e --id Gyan.FFmpeg` + `winget install -e --id OliverBetz.ExifTool`.
+  Depois de `winget install`, abra um terminal novo ou rode a linha `export PATH=...`
+  que o `check_prereqs.sh` imprime no doctor (o Git Bash da sessão atual não
+  herda o PATH que o winget grava no registro).
 - Este skill (pasta `../scripts/` com `win-setup.ps1`, `fetch_models.py`, `scan.py`).
 
 ## 2. Uma vez por máquina (pacotes Python, ~1 min)

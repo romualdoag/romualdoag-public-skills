@@ -23,6 +23,9 @@ O script baixa exiftool + ffmpeg portáteis (só deszipa em
 (global, sem `--user`: o `py -I` ignora o user site-packages) e confere que
 tudo roda. Para valer depois de reiniciar, ponha essa
 pasta no PATH do usuário uma vez (Configurações > variáveis de ambiente).
+Se instalar por `winget`, abra um terminal novo ou rode a linha `export PATH=...`
+que o `check_prereqs.sh` imprime no doctor (a sessão atual do Git Bash não
+herda o PATH que o winget grava no registro).
 
 ## 3. Organizar (sempre leitura antes: planejar → revisar → aplicar)
 

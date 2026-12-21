@@ -22,7 +22,10 @@ exiftool -ver
 3.9-3.14 para os wheels de onnxruntime/numpy). Se `ffmpeg`/`exiftool`
 faltarem, instale as ferramentas portáteis pelo win-setup.ps1 da skill media-organize
 (ou `winget install -e --id Gyan.FFmpeg` e
-`winget install -e --id OliverBetz.ExifTool`) e confira de novo. Para as
+`winget install -e --id OliverBetz.ExifTool`) e confira de novo. Depois de
+`winget install`, abra um terminal novo ou rode a linha `export PATH=...` que o
+`check_prereqs.sh` imprime no doctor (a sessão atual do Git Bash não herda o
+PATH que o winget grava no registro). Para as
 demais skills irmãs, copie as pastas de plugins manualmente ou rode o
 instalador no WSL/Git Bash.
 

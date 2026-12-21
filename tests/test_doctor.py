@@ -55,7 +55,8 @@ def make_fixture(tmp, rows=SYN_ROWS):
 def run(script, args, env_extra=None, path=None, stdin=""):
     env = dict(os.environ)
     for var in ("DOCTOR_PM", "DOCTOR_DRYRUN", "DOCTOR_DISTRO", "DOCTOR_HAS_FUSION",
-                "DOCTOR_PACMAN_JACK2", "DOCTOR_PACMAN_PIPEWIRE"):
+                "DOCTOR_PACMAN_JACK2", "DOCTOR_PACMAN_PIPEWIRE", "DOCTOR_UNAME",
+                "LOCALAPPDATA"):
         env.pop(var, None)
     if path is not None:
         env["PATH"] = path
@@ -792,6 +793,124 @@ def check_find_rect_probe(fail, tmp):
             pass
 
 
+def _stub_tool(path, body):
+    """Executable sh script stub (chmod via MSYS on Windows so Git Bash sees +x)."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write("#!/bin/sh\n" + body + "\n")
+    os.chmod(path, 0o755)
+    if os.name == "nt":
+        subprocess.run([BASH, "-c", 'chmod +x "$1"', "_", path.replace(os.sep, "/")],
+                       capture_output=True, timeout=60)
+
+
+def check_windows_winget_path(fail, tmp):
+    """#570: Git Bash right after `winget install` must see ffmpeg/ffprobe/exiftool.
+
+    winget writes PATH to the registry (never the running shell) and WinGet\\Links
+    has no ffmpeg/exiftool alias; the shared doctor must append the winget
+    package/portable dirs and the User+Machine registry PATH, export PATH to its
+    probes, and print the exact `export PATH=...` line. Linux/macOS unchanged.
+    """
+    rows = [
+        ("ffmpeg", "required", "command -v ffmpeg >/dev/null 2>&1 && ffmpeg -version",
+         "video", ["ffmpeg"] * 7, "https://example.invalid/ff", "-"),
+        ("ffprobe", "required", "command -v ffprobe >/dev/null 2>&1 && ffprobe -version",
+         "probe", ["ffmpeg"] * 7, "https://example.invalid/ff", "-"),
+        ("exiftool", "required", "command -v exiftool >/dev/null 2>&1 && exiftool -ver",
+         "exif", ["exiftool"] * 7, "https://example.invalid/ex", "-"),
+    ]
+    base = os.path.join(tmp, "winpath")
+    script = make_fixture(base, rows)
+    tools = tool_dir(base, BASIC_TOOLS + ["bash"])
+    lad = os.path.join(base, "localappdata")
+    lad_env = lad.replace(os.sep, "/")
+    ffbin = os.path.join(lad, "Microsoft", "WinGet", "Packages",
+                         "Gyan.FFmpeg_Microsoft.Winget.Source_8wekyb3d8bbwe",
+                         "ffmpeg-9.1-full_build", "bin")
+    exdir = os.path.join(lad, "Programs", "ExifTool")
+    links = os.path.join(lad, "Microsoft", "WinGet", "Links")
+    _stub_tool(os.path.join(ffbin, "ffmpeg"), "echo 'ffmpeg version 9.1-full_build'")
+    _stub_tool(os.path.join(ffbin, "ffprobe"), "echo 'ffprobe version 9.1-full_build'")
+    _stub_tool(os.path.join(exdir, "exiftool"), "echo '13.69'")
+    _stub_tool(os.path.join(links, "ffmpeg"), "echo 'ffmpeg version 9.1-full_build'")
+    _stub_tool(os.path.join(links, "ffprobe"), "echo 'ffprobe version 9.1-full_build'")
+    _stub_tool(os.path.join(links, "exiftool"), "echo '13.69'")
+
+    def run_json(env, path=tools):
+        rc, out, err = run(script, ["--json"], env, path=path)
+        try:
+            return rc, json.loads(out), err
+        except ValueError as e:
+            fail("doctor[winpath]: --json invalid (%s): %r" % (e, out[:200]))
+            return rc, None, err
+
+    # 1) winget package dir + Programs\ExifTool (fake LOCALAPPDATA, MINGW hook)
+    rc, data, err = run_json({"DOCTOR_PM": "winget", "DOCTOR_UNAME": "MINGW64_NT-10.0",
+                              "LOCALAPPDATA": lad_env})
+    if data is None:
+        return
+    statuses = {t["name"]: t["status"] for t in data["tools"]}
+    if rc != 0 or data.get("required_ok") is not True \
+            or any(statuses.get(n) != "ok" for n in ("ffmpeg", "ffprobe", "exiftool")):
+        fail("doctor[winpath]: winget dirs must make tools ok on MINGW (rc=%s %r err=%r)"
+             % (rc, statuses, err[-300:]))
+    notes = "\n".join(data.get("notes", []))
+    if "export PATH=" not in notes or ffbin.replace(os.sep, "/") not in notes \
+            or exdir.replace(os.sep, "/") not in notes:
+        fail("doctor[winpath]: notes must print the export PATH line with the added dirs: %r"
+             % notes)
+
+    # 2) WinGet\Links dir alone is enough
+    only = os.path.join(base, "only-links")
+    _stub_tool(os.path.join(only, "Microsoft", "WinGet", "Links", "ffmpeg"),
+               "echo 'ffmpeg version 9.1-full_build'")
+    _stub_tool(os.path.join(only, "Microsoft", "WinGet", "Links", "ffprobe"),
+               "echo 'ffprobe version 9.1-full_build'")
+    _stub_tool(os.path.join(only, "Microsoft", "WinGet", "Links", "exiftool"),
+               "echo '13.69'")
+    rc, data, err = run_json({"DOCTOR_PM": "winget", "DOCTOR_UNAME": "MINGW64_NT-10.0",
+                              "LOCALAPPDATA": only.replace(os.sep, "/")})
+    if data is None:
+        return
+    statuses = {t["name"]: t["status"] for t in data["tools"]}
+    if rc != 0 or data.get("required_ok") is not True \
+            or any(statuses.get(n) != "ok" for n in ("ffmpeg", "ffprobe", "exiftool")):
+        fail("doctor[winpath/links]: WinGet/Links dir must be probed (rc=%s %r)" % (rc, statuses))
+
+    # 3) User+Machine Path read once from the registry (fake powershell)
+    regbin = os.path.join(base, "registry-bin")
+    _stub_tool(os.path.join(regbin, "ffmpeg"), "echo 'ffmpeg version 9.1-full_build'")
+    _stub_tool(os.path.join(regbin, "ffprobe"), "echo 'ffprobe version 9.1-full_build'")
+    _stub_tool(os.path.join(regbin, "exiftool"), "echo '13.69'")
+    tools_ps = tool_dir(os.path.join(base, "with-ps"), BASIC_TOOLS + ["bash"])
+    _stub_tool(os.path.join(tools_ps, "powershell"),
+               "printf '%%s\\n' '%s;%s'" % (regbin.replace(os.sep, "/"),
+                                           "/nonexistent-winpath-entry"))
+    rc, data, err = run_json({"DOCTOR_PM": "winget", "DOCTOR_UNAME": "MINGW64_NT-10.0"},
+                             path=tools_ps)
+    if data is None:
+        return
+    statuses = {t["name"]: t["status"] for t in data["tools"]}
+    if rc != 0 or data.get("required_ok") is not True \
+            or any(statuses.get(n) != "ok" for n in ("ffmpeg", "ffprobe", "exiftool")):
+        fail("doctor[winpath/registry]: User/Machine Path must be merged (rc=%s %r err=%r)"
+             % (rc, statuses, err[-300:]))
+
+    # 4) Linux/macOS control: same fake LOCALAPPDATA must NOT be probed
+    rc, data, err = run_json({"DOCTOR_PM": "winget", "DOCTOR_UNAME": "Linux",
+                              "LOCALAPPDATA": lad_env})
+    if data is None:
+        return
+    statuses = {t["name"]: t["status"] for t in data["tools"]}
+    if rc != 1 or data.get("required_ok") is not False \
+            or any(statuses.get(n) != "missing" for n in ("ffmpeg", "ffprobe", "exiftool")):
+        fail("doctor[winpath/linux]: non-Windows must keep PATH untouched (rc=%s %r)"
+             % (rc, statuses))
+    if any("export PATH=" in n for n in data.get("notes", [])):
+        fail("doctor[winpath/linux]: non-Windows must not emit the Windows PATH note")
+
+
 def run_all():
     failures = []
     tmp = tempfile.mkdtemp(prefix="doctor-test-")
@@ -812,6 +931,7 @@ def run_all():
         check_required_has_action(failures.append, tmp)
         check_hw_note_cr(failures.append, tmp)
         check_find_rect_probe(failures.append, tmp)
+        check_windows_winget_path(failures.append, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return failures
