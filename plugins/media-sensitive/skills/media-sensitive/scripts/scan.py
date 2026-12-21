@@ -168,7 +168,7 @@ import tiers  # noqa: E402
 
 VERSION = "1.0.0"
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
-             "_revisar", "_duplicados", "_sensivel", "_social_stamp"}
+             "_revisar", "_duplicados", "_sensivel", "_social_stamp", "media-repair-backup"}
 
 EXIFTOOL_PROGRESS_BATCH = 100  # files per `exiftool: batch i/k` line (reporting only)
 HEARTBEAT_EVERY_S = 30.0  # heartbeat cadence inside long phases (S-PROG)

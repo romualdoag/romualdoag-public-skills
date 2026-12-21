@@ -148,6 +148,48 @@ def g5_exclude_list(work):
           r.returncode != 0 and "--exclude-list not found" in (r.stderr + r.stdout))
 
 
+def repair_backup_575_tests(work):
+    """#575: media-repair-backup/ never scanned (exact dir name only).
+
+    Fail-before: the backup of a replaced original was grouped/analysed as
+    another photo and counted in the plan. A <stamp>__<name> file in a normal
+    folder and a look-alike folder name stay scanned.
+    """
+    lib = os.path.join(work, "rb575lib")
+    stamp = "20261221-120000"
+    img(os.path.join(lib, "a.jpg"))
+    img(os.path.join(lib, "media-repair-backup", stamp + "__a.jpg"))
+    img(os.path.join(lib, "normal", stamp + "__b.jpg"))
+    img(os.path.join(lib, "media-repair-backup-old", "c.jpg"))
+    cold = {"det_core": 0.02, "second": 0.05}
+    m = write_json(os.path.join(work, "rb575mock.json"), {"files": {
+        "a.jpg": cold, stamp + "__a.jpg": cold,
+        stamp + "__b.jpg": cold, "c.jpg": cold}})
+    out = os.path.join(work, "rb575out")
+    r = scan([lib], out, m, ["--min-age", "10"])
+    check("575 sensitive scan ok", r.returncode == 0, r.stdout + r.stderr)
+    plan = plan_of(out)
+    paths = [f["path"] for u in plan["units"] for f in u["files"]]
+    norm = [p.replace("\\", "/") for p in paths]
+    check("575 repair backup dir not scanned; pattern file and look-alike kept",
+          any(p.endswith("/a.jpg") for p in norm)
+          and any(p.endswith("normal/" + stamp + "__b.jpg") for p in norm)
+          and any(p.endswith("media-repair-backup-old/c.jpg") for p in norm)
+          and not any("media-repair-backup/" in p for p in norm),
+          str(norm))
+    skipped_paths = [s["path"].replace("\\", "/") for s in plan.get("skipped", [])]
+    check("575 repair backup dir not counted as skipped",
+          not any("media-repair-backup/" in p for p in skipped_paths),
+          str(skipped_paths))
+    for name in ("plan.json", "report.csv", "report.html", "summary.txt"):
+        path = os.path.join(out, name)
+        if os.path.isfile(path):
+            text = open(path, encoding="utf-8", errors="replace").read()
+            check("575 sensitive %s mentions no repair backup path" % name,
+                  "media-repair-backup/" not in text
+                  and "media-repair-backup\\" not in text)
+
+
 def g5_unit_holdback(work):
     """G5 fixes. S09-first: a listed HEIC never leaks its motion part into the
     models - the pair is excluded as a Live/HEIC unit with 0 frames analysed
@@ -2855,6 +2897,7 @@ def run(work):
     scan([lib], os.path.join(work, "o6"), nm)
     check("second opinion unavailable -> safe, never sensitive (#177)", tier_of(plan_of(os.path.join(work, "o6")), "a_agree.jpg") == "safe")
     g5_exclude_list(work)
+    repair_backup_575_tests(work)
     g5_unit_holdback(work)
     progress_tests(work)
     jobs_tests(work)

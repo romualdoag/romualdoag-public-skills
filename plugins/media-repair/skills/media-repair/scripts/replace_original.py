@@ -59,6 +59,29 @@ def die(msg, code=1):
     sys.exit(code)
 
 
+def _under_consolidate_state(orig):
+    """True when ORIGINAL is under a tree tracked by the consolidate state named
+    by MEDIA_CONSOLIDATE_STATE (sources, work or dest). Never raises."""
+    state_dir = os.environ.get(ml.CONSOLIDATE_STATE_ENV)
+    if not state_dir:
+        return False
+    try:
+        with open(os.path.join(state_dir, "consolidate.json"), encoding="utf-8") as fh:
+            cfg = (json.load(fh) or {}).get("config") or {}
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+    roots = [s.get("path") for s in (cfg.get("sources") or []) if isinstance(s, dict)]
+    roots += [cfg.get("work"), cfg.get("dest")]
+    for root in roots:
+        if isinstance(root, str) and root:
+            try:
+                if ml.path_inside(orig, root):
+                    return True
+            except (OSError, ValueError):
+                continue
+    return False
+
+
 # Every --flag this script accepts (#287: anything else, including an
 # abbreviation like --dry-r, is refused with exit 2 instead of ignored).
 _KNOWN_FLAGS = frozenset((
@@ -269,6 +292,11 @@ def main():
     bdir = None
     dry_run = "--dry-run" in opt
     move_fixed = "--move-fixed" in opt
+    if ("--no-backup" not in opt and not opt.get("--backup-dir")
+            and _under_consolidate_state(orig)):
+        print("warning: ORIGINAL is inside a media-consolidate tree; the default "
+              "media-repair-backup/ lands inside it - pass --backup-dir "
+              "STATE/repair-backups/<rel> to keep the backup outside", file=sys.stderr)
     if "--no-backup" not in opt:
         bdir = os.path.abspath(opt.get("--backup-dir") or os.path.join(folder, "media-repair-backup"))
         ml.refuse_if_photos_library(bdir, what="backup folder")
@@ -285,7 +313,8 @@ def main():
         die("not enough free space:\n" + ml.storage_format_report(space))
 
     record = {"time": stamp, "original": orig, "original_sha256": actual,
-              "fixed": fixed, "fixed_sha256": fixed_sha_now, "backup": backup,
+              "fixed": fixed, "fixed_sha256": fixed_sha_now,
+              "backup": os.path.abspath(backup) if backup else None,
               "keep_mtime": bool(opt.get("--keep-mtime")), "move_fixed": move_fixed}
     if via:
         record["verified_via"] = via
@@ -320,11 +349,13 @@ def main():
             if ml.storage_same_volume(orig, bdir):
                 backup = link_backup(orig, bdir, stamp, os.path.basename(orig))
                 if backup is not None:
+                    backup = os.path.abspath(backup)
                     record["backup"] = backup
                     record["backup_mode"] = "hardlink"
                     backup_created = backup
             if backup is None:
                 backup = pick_backup_path(bdir, stamp, os.path.basename(orig), exclusive=True)
+                backup = os.path.abspath(backup)
                 record["backup"] = backup
                 backup_created = backup
                 try:

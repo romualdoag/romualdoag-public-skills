@@ -143,7 +143,8 @@ Sensitive material (made by `media-sensitive`):
   unit gets it (`.nsfw.jpg.json` for Takeout json). The marker never affects the date,
   sequence numbers or collision checks; undo restores the exact original names.
 - Everything under a `_sensivel/` folder is SKIPPED by default (counted in `summary.txt`).
-  `--include-sensitive` organises it into `DEST/_sensivel/YYYY/` (undated:
+  A folder named exactly `media-repair-backup/` (backups of replaced originals) is always
+  skipped too, never counted or planned. `--include-sensitive` organises it into `DEST/_sensivel/YYYY/` (undated:
   `DEST/_sensivel/_revisar/`), keeping the segregation. `_sensivel/_quarentena/` is never
   touched. Ask the user before using the flag.
 

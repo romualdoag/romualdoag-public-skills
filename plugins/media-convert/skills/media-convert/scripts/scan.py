@@ -31,7 +31,10 @@ present and settled, so runs never split a capture in two.
 Folders `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter case,
 at any depth) are quarantine/output areas of sibling skills and of a previous convert
 run: scan skips them by default and records `include_excluded: false` in the plan
-settings. Pass `--include-excluded` to scan them anyway.
+settings. Pass `--include-excluded` to scan them anyway. A folder named exactly
+`media-repair-backup/` (media-repair replace backups) is always skipped, even with
+`--include-excluded` (exact name; a `<stamp>__<name>` file in a normal folder stays
+scanned).
 `--exclude-list FILE` holds back the listed files (one path per line, `#` comments
 allowed; a CSV with a `path` column, e.g. consolidate's repair-list.csv, is
 accepted directly; matching is NFC + case-insensitive) - e.g. files
@@ -167,11 +170,13 @@ def _phase(enabled, label, every_s=HEARTBEAT_EVERY_S):
             hb.close()
             _stderr("[%s] done in %ds" % (label, int(time.monotonic() - t0)))
 
-SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd"}
+SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
+             "media-repair-backup"}
 # G2: quarantine/output folders of sibling skills and of a previous convert run.
 # Skipped by default (matched case-insensitively, at any depth) unless
 # --include-excluded is given. The backup folder is also skipped when --backup-dir
-# renames it (walk compares against settings["backup_dir"] too).
+# renames it (walk compares against settings["backup_dir"] too). SKIP_DIRS adds
+# media-repair-backup (exact name, always skipped like .git).
 DEFAULT_EXCLUDED_DIRS = frozenset({"_sensivel", "_duplicados", "_social_stamp", "media-convert-backup"})
 STILL_EXT = {"jpg", "jpeg", "jpe", "heic", "heif"}
 

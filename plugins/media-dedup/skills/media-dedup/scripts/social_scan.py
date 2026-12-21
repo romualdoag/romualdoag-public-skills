@@ -61,7 +61,7 @@ import social_stamp as stamp  # noqa: E402
 PLAN_VERSION = 1
 QUARANTINE = "_social_stamp"
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
-             "_duplicados", "_revisar", QUARANTINE}
+             "_duplicados", "_revisar", QUARANTINE, "media-repair-backup"}
 META_CHUNK = 500
 PROBE_VERSION = 1
 PROGRESS_EVERY = 5.0

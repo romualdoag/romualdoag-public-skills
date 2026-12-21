@@ -411,6 +411,8 @@ def _walk_dirs(root, skip_dir=None):
             kept = []
             for name in sorted(dirs):
                 full = os.path.join(d, name)
+                if name == "media-repair-backup":
+                    continue
                 if skip_dir is not None and skip_dir(name, full):
                     continue
                 if os.path.islink(full):
@@ -557,6 +559,40 @@ def tool_versions():
 
 
 REPAIR_MODE = "full"  # do_scan_repair always runs diagnose.py --json --full (P-U2)
+# #575: repair backups live under STATE (outside every source/work/dest root);
+# repair_batch (#574) passes repair_backup_dir() as replace_original --backup-dir.
+REPAIR_BACKUP_ROOT = "repair-backups"
+
+
+def repair_backup_root(state):
+    """Absolute folder under STATE where repair replaces park backups."""
+    base = state.get("_state_dir") or "."
+    return os.path.join(os.path.abspath(base), REPAIR_BACKUP_ROOT)
+
+
+def repair_backup_dir(state, path):
+    """--backup-dir for replacing `path`: STATE/repair-backups/<rel dir>.
+
+    Mirrors the source/work folder layout so two same-named files in
+    different albums never share a backup folder; the backup stays outside
+    every source/work/dest root by construction (hook for #574).
+    """
+    path = os.path.abspath(path)
+    cfg = state["config"]
+    base = None
+    if cfg.get("work_mode") == "copy" and cfg.get("work"):
+        base = os.path.abspath(cfg["work"])
+    else:
+        for src in cfg.get("sources", []):
+            root = src.get("path")
+            if isinstance(root, str) and _path_inside(path, root):
+                base = os.path.abspath(root)
+                break
+    parts = []
+    if base is not None and _path_inside(path, base):
+        rel_dir = os.path.dirname(os.path.relpath(path, base))
+        parts = [x for x in rel_dir.split(os.sep) if x and x != "."]
+    return os.path.join(repair_backup_root(state), *parts) if parts else repair_backup_root(state)
 
 
 def _repair_tools(diag_path):
@@ -879,8 +915,14 @@ def run_sibling(state, stage, argv, log_note="", track=None, untrack=None,
     try:
         # children print paths (fix_stdio keeps them locale-encodable): never
         # let an undecodable byte kill the parent on a native Windows code page.
+        # #575: siblings see the state dir (replace_original.py warns when a
+        # default backup would land inside a tree this state tracks).
+        child_env = dict(os.environ)
+        child_env[ml.CONSOLIDATE_STATE_ENV if ml is not None
+                  else "MEDIA_CONSOLIDATE_STATE"] = state_dir
         proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                universal_newlines=True, errors="replace", bufsize=1)
+                                universal_newlines=True, errors="replace", bufsize=1,
+                                env=child_env)
         if track is not None:
             track(proc)
             tracked = proc
@@ -3354,6 +3396,7 @@ def do_scan_repair(state, jobs=None):
                 w.writerow([r["path"], r["verdict"],
                             _repair_row_findings(r)])
     rec = state["stages"].setdefault("repair", {})
+    rec["backup_root"] = REPAIR_BACKUP_ROOT
     rec["scan"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                    "plan": os.path.join("plans", PLAN_SUBDIR["repair"], "diagnose.jsonl"),
                    "plan_sha256": sha256_file(out_path),
@@ -3380,6 +3423,7 @@ def do_dryrun_repair(state):
         dry_bytes = fh.read()
     token = sha256_bytes(diag_bytes + dry_bytes + b"repair")[:8]
     rec = state["stages"].setdefault("repair", {})
+    rec.setdefault("backup_root", REPAIR_BACKUP_ROOT)
     rec["dry_run"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "token": token,
                       "output": os.path.join("plans", PLAN_SUBDIR["repair"], "dryrun.txt")}
     set_status(state, "repair", "dry-run")
@@ -3388,6 +3432,7 @@ def do_dryrun_repair(state):
 
 def do_apply_repair(state):
     rec = state["stages"].setdefault("repair", {})
+    rec.setdefault("backup_root", REPAIR_BACKUP_ROOT)
     rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "output_fingerprint": input_fingerprint(stage_roots(state, "repair")),
                     "counts": rec.get("scan", {}).get("counts", {})}
@@ -5481,6 +5526,9 @@ def stage_counts_for_report(state, stage):
             out["undoable"] = True
     if rec.get("skip"):
         out["skip_reason"] = rec["skip"].get("reason")
+    if stage == "repair":
+        out["backup_root"] = (repair_backup_root(state)
+                              if state.get("_state_dir") else REPAIR_BACKUP_ROOT)
     return out
 
 
