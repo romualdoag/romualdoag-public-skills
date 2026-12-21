@@ -299,7 +299,7 @@ def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=()):
                 if ml.is_placeholder(p, st):
                     yield p, "cloud placeholder (never read)"
                     continue
-                if _t.time() - st.st_mtime < min_age_s:
+                if min_age_s > 0 and _t.time() - st.st_mtime < min_age_s:
                     yield p, "modified in the last %.0f s (still syncing)" % min_age_s
                     continue
                 yield p, None

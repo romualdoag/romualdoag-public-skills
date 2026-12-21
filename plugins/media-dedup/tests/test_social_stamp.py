@@ -1094,6 +1094,66 @@ class SocialWalkLinkPolicyTest(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class SocialWalkMinAgeTest(unittest.TestCase):
+    """MATRIX-378: min_age_s <= 0 disables the age gate even when a file's
+    mtime is ahead of the clock (Windows mtime/time() skew made a fresh
+    min_age_s=0 walk report 'still syncing'). Positive ages still gate."""
+
+    def load_mod(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "social_scan_min_age", os.path.join(SCRIPTS, "social_scan.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def blob(self, path, size=8192):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("x" * size)
+
+    def test_zero_min_age_ignores_future_mtime(self):
+        mod = self.load_mod()
+        tmp = tempfile.mkdtemp(prefix="social-minage-")
+        try:
+            lib = os.path.join(tmp, "lib")
+            path = os.path.join(lib, "ok.mp4")
+            self.blob(path)
+            future = time.time() + 3600
+            os.utime(path, (future, future))
+            got = list(mod.walk_videos([lib], None, 0))
+            listed = [os.path.basename(p) for p, r in got if r is None]
+            self.assertEqual(listed, ["ok.mp4"],
+                             "min_age_s=0 must ignore mtime: %r" % got)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_positive_min_age_still_gates_future_and_young_files(self):
+        mod = self.load_mod()
+        tmp = tempfile.mkdtemp(prefix="social-minage-pos-")
+        try:
+            lib = os.path.join(tmp, "lib")
+            future = os.path.join(lib, "future.mp4")
+            young = os.path.join(lib, "young.mp4")
+            old = os.path.join(lib, "old.mp4")
+            for path in (future, young, old):
+                self.blob(path)
+            now = time.time()
+            os.utime(future, (now + 3600, now + 3600))
+            os.utime(young, (now - 30, now - 30))
+            os.utime(old, (now - 7200, now - 7200))
+            got = list(mod.walk_videos([lib], None, 60))
+            by_base = {os.path.basename(p): r for p, r in got}
+            self.assertIsNone(by_base.get("old.mp4"),
+                              "aged video must be listed: %r" % got)
+            self.assertIn("still syncing", by_base.get("young.mp4") or "",
+                          "young video must be gated: %r" % got)
+            self.assertIn("still syncing", by_base.get("future.mp4") or "",
+                          "future mtime at positive min_age must be gated: %r" % got)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 @unittest.skipUnless(sys.platform == "win32", "native Windows junction cases")
 class SocialWindowsJunctionTest(unittest.TestCase):
     def mklink_junction(self, link, target):

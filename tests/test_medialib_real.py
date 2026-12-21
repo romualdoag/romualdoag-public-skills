@@ -30,7 +30,9 @@ Two parts (Python 3.9+ standard library only, synthetic files only):
 Run: python3 -I tests/test_medialib_real.py   (exit 0 = pass, or all skipped)
 Called from tests/check_repo.py via run_all() -> [failure messages].
 """
+import contextlib
 import datetime as dt
+import io
 import json
 import os
 import shutil
@@ -434,15 +436,40 @@ def tzinfo_checks(fail):
         ml.ZoneInfo = orig
 
 
+def _tzdb_has_zone(name):
+    """True when the IANA zone `name` resolves in this interpreter's tzdb.
+
+    Slim images such as alpine:latest ship no tzdata; medialib.tzinfo('local')
+    documents a fixed-offset fallback there (covered by tzinfo_checks), so the
+    DST probe only applies when the zone database exists.
+    """
+    if getattr(ml, "ZoneInfo", None) is None:
+        return False
+    try:
+        ml.ZoneInfo(name)
+        return True
+    except Exception:  # noqa: BLE001 - missing/invalid tzdb entry
+        return False
+
+
 def tz_local_dst_checks(fail):
     """TZ-LOCAL-DST (#459): tzinfo('local') follows the local zone's DST rules.
 
     Fail-before: tzinfo('local') returned a fixed offset (today's), so in
     America/New_York both January and July UTC sources came out at 07:00 and
     parse_since used today's offset for every date in the year.
+
+    Skips explicitly when the host has no tzdata for America/New_York (e.g.
+    alpine:latest with a doctor that does not declare it); the fixed-offset
+    fallback without tzdata is asserted in tzinfo_checks.
     """
     if os.name == "nt" or not hasattr(time, "tzset"):
         print("test_medialib_real: SKIP TZ local DST (no tzset on this platform)")
+        return
+    zone = "America/New_York"
+    if not _tzdb_has_zone(zone):
+        print("test_medialib_real: SKIP TZ local DST "
+              "(no tzdata: %s not in the zone database)" % zone)
         return
     shared = os.path.join(ROOT, "shared")
     code = (
@@ -450,6 +477,11 @@ def tz_local_dst_checks(fail):
         "time.tzset()\n"
         "sys.path.insert(0, %r)\n"
         "import medialib as ml\n"
+        "try:\n"
+        "    ml.ZoneInfo('America/New_York')\n"
+        "except Exception:\n"
+        "    print(json.dumps({'skip': 'no tzdata: America/New_York missing'}))\n"
+        "    raise SystemExit(0)\n"
         "tz = ml.tzinfo('local')\n"
         "meta = {'QuickTime:CreateDate': '2026:07:15 12:00:00'}\n"
         "out = {\n"
@@ -465,7 +497,7 @@ def tz_local_dst_checks(fail):
         "print(json.dumps(out))\n"
     ) % shared
     env = dict(os.environ)
-    env["TZ"] = "America/New_York"
+    env["TZ"] = zone
     p = subprocess.run([sys.executable, "-I", "-c", code], env=env,
                        capture_output=True, text=True, timeout=120)
     try:
@@ -473,6 +505,9 @@ def tz_local_dst_checks(fail):
     except ValueError:
         fail("TZ-LOCAL-DST probe failed rc=%s out=%r err=%r"
              % (p.returncode, p.stdout[-300:], p.stderr[-500:]))
+        return
+    if data.get("skip"):
+        print("test_medialib_real: SKIP TZ local DST (%s)" % data["skip"])
         return
     _check(fail, "TZ-LOCAL-DST: winter UTC -> local is EST (-05:00)",
            data["jan"] == "2026-01-15 07:00:00", str(data))
@@ -484,6 +519,37 @@ def tz_local_dst_checks(fail):
            data["since_jul"] == "2026-07-01T04:00:00+00:00", str(data))
     _check(fail, "TZ-LOCAL-DST: parse_since 2026-01-01 uses -05:00",
            data["since_jan"] == "2026-01-01T05:00:00+00:00", str(data))
+
+
+def tz_local_dst_skip_checks(fail):
+    """TZ-LOCAL-DST harness: no zone database -> explicit SKIP, not 5 failures.
+
+    Fail-before: on alpine:latest (no tzdata; repair/dedup doctors do not
+    declare it) tz_local_dst_checks ran with the documented fixed-offset
+    fallback and failed all five DST assertions.
+    """
+    if os.name == "nt" or not hasattr(time, "tzset"):
+        print("test_medialib_real: SKIP TZ local DST guard (no tzset on this platform)")
+        return
+
+    class _NoZone:
+        def __init__(self, name):
+            raise RuntimeError("No time zone found with key %s" % name)
+
+    orig = ml.ZoneInfo
+    ml.ZoneInfo = _NoZone
+    buf = io.StringIO()
+    inner = []
+    try:
+        with contextlib.redirect_stdout(buf):
+            tz_local_dst_checks(inner.append)
+    finally:
+        ml.ZoneInfo = orig
+    out = buf.getvalue()
+    _check(fail, "TZ-LOCAL-DST: missing tzdata skips with no failures",
+           inner == [], repr(inner))
+    _check(fail, "TZ-LOCAL-DST: skip message names tzdata",
+           "SKIP TZ local DST" in out and "tzdata" in out, repr(out))
 
 
 def sec_core_01_checks(fail, tmp):
@@ -548,6 +614,7 @@ def run_all():
     failures = []
     fixture_checks(failures.append)
     tzinfo_checks(failures.append)
+    tz_local_dst_skip_checks(failures.append)
     tz_local_dst_checks(failures.append)
     try:
         sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

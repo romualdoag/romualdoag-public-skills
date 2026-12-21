@@ -13,7 +13,8 @@ Checks:
      package manager, JSON validity, RPM Fusion/Packman handling, ffmpeg CRLF note cleaned
   6. installer tests (tests/test_install.py) and install docs (README versions, install lines)
   7. medialib tag tests (tests/test_medialib_real.py): X07 fixture preferences +
-     tzinfo fixed zones without tzdata (ZoneInfo mocked to fail) +
+     tzinfo fixed zones without tzdata (ZoneInfo mocked to fail) + TZ local DST
+     follows America/New_York when zoneinfo exists and skips explicitly without it +
      real exiftool/ffmpeg/ffprobe round-trip (skipped when tools are missing)
   8. Windows layout tests (tests/test_windows_paths.py): Takeout + iCloud Photos
      root formats, spaces in paths, mixed separators (synthetic fixtures only)
