@@ -2676,6 +2676,48 @@ def g2_excludes():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def repair_backup_575_tests():
+    """#575: media-repair-backup/ never scanned (exact dir name only).
+
+    Fail-before: the backup of a replaced original was planned as another
+    video (converted/counted). A <stamp>__<name> file in a normal folder and a
+    look-alike folder stay scanned; --include-excluded does not reopen it.
+    """
+    tmp = tempfile.mkdtemp(prefix="mc-rb575-")
+    h264 = ["-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1"]
+    stamp = "20261221-120000"
+    try:
+        lib = os.path.join(tmp, "lib")
+        rels = ["a.mov",
+                os.path.join("media-repair-backup", stamp + "__a.mov"),
+                os.path.join("normal", stamp + "__b.mov"),
+                os.path.join("media-repair-backup-old", "c.mov")]
+        for rel in rels:
+            p = os.path.join(lib, rel)
+            make(p, h264, w=160, h=90, r=10, d=1)
+            old(p)
+        plan = scan([lib], os.path.join(tmp, "plan"))
+        srcs = sorted(it["src"].replace(os.sep, "/") for it in plan["items"])
+        want = ["a.mov", "media-repair-backup-old/c.mov",
+                "normal/%s__b.mov" % stamp]
+        check(srcs == want,
+              "#575 media-repair-backup/ not scanned, look-alike and pattern file kept: got %s"
+              % (srcs,))
+        full = scan([lib], os.path.join(tmp, "plan-full"), "--include-excluded")
+        got = sorted(it["src"].replace(os.sep, "/") for it in full["items"])
+        check(got == want,
+              "#575 --include-excluded does not reopen media-repair-backup/: got %s" % (got,))
+        for name in ("plan.json", "report.csv", "report.html", "summary.txt"):
+            path = os.path.join(tmp, "plan", name)
+            if os.path.isfile(path):
+                text = open(path, encoding="utf-8", errors="replace").read()
+                check("media-repair-backup/" not in text
+                      and "media-repair-backup\\" not in text,
+                      "#575 plan %s mentions the repair backup" % name)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def g5_exclude_list():
     """G5: --exclude-list FILE holds back the whole relevant capture unit
     (P2, like X03 min-age/placeholders and the organize/sensitive scans).
@@ -5841,6 +5883,7 @@ if __name__ == "__main__":
         win_placeholder_tests()
         sidecar_placeholder_tests()
         g2_excludes()
+        repair_backup_575_tests()
         c05_docs()
         docs_audit()
         c05_decide()

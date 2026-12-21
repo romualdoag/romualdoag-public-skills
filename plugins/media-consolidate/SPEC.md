@@ -110,7 +110,12 @@ so a state-relative path would resolve against the wrong directory) so the
 agent asks the user to re-scan with the list. Convert re-derives repair-first itself anyway
 (R1 `repair-first`, full decode) - nothing is silently converted.
 Fixing is NOT automated: the agent offers the media-repair playbooks file by file (the repair
-skill writes `*_fixed.*` copies; `replace_original.py` only on explicit request, with backup).
+skill writes `*_fixed.*` copies; `replace_original.py` (sibling skill media-repair) only on explicit request, with backup).
+Repair backups (#575): every walk skips a folder named exactly `media-repair-backup/` (the
+backups written next to a replaced original), so broken originals never come back as media.
+When a replace runs under this state pass `--backup-dir STATE/repair-backups/<rel>`
+(`repair_backup_dir()` hook, ready for `repair_batch` #574); the stage records `backup_root`
+in state and the non-shareable `report` shows the absolute path.
 How the result feeds later stages - honest statement of today's code:
 - convert recomputes it itself (R1 `repair-first`, full decode) - nothing to pass;
 - dedup: a file that cannot be decoded cannot reach `same` (no pHash); `exact` byte copies of a broken
@@ -167,7 +172,8 @@ unmarked originals of flagged videos.
   still gets its own name (`..._0002.mp4` vs `..._0001.jpg`), so N4b and S09's same-stem rule lose the
   pairing. P02 fixture must cover it; if it fails, a sibling card (organize pairing or convert/sensitive
   accepting `organize mapping.csv` as evidence) is required before P03 - never patched in consolidate.
-- I3 nothing under `_duplicados/`, `_sensivel/_quarentena/`, `media-convert-backup/` is scanned by a later stage.
+- I3 nothing under `_duplicados/`, `_sensivel/_quarentena/`, `media-convert-backup/`,
+  `media-repair-backup/` is scanned by a later stage.
 - I4 a `.nsfw` unit keeps the marker on every member through organize re-runs.
 
 ### 1.3 Skipping stages

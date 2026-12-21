@@ -609,10 +609,42 @@ def sec_core_01_checks(fail, tmp):
            "rows=%r" % list(drow)[:3])
 
 
+def walk_repair_backup_checks(fail):
+    """#575: walk_dirs skips the exact directory name media-repair-backup and
+    nothing else (a look-alike folder and a <stamp>__<name> file in a normal
+    folder stay listed). Fails on the old medialib walk."""
+    tmp = tempfile.mkdtemp(prefix="x07-rb575-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        rels = [
+            "a.jpg",
+            os.path.join("media-repair-backup", "20261221-120000__a.jpg"),
+            os.path.join("media-repair-backup", "replace-log.jsonl"),
+            os.path.join("normal", "20261221-120000__b.jpg"),
+            os.path.join("media-repair-backup-old", "c.jpg"),
+        ]
+        for rel in rels:
+            p = os.path.join(lib, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as fh:
+                fh.write("x")
+        got = []
+        for d, _dirs, files in ml.walk_dirs(lib):
+            got += [os.path.join(d, f) for f in files]
+        got = sorted(os.path.relpath(p, lib).replace(os.sep, "/") for p in got)
+        want = ["a.jpg", "media-repair-backup-old/c.jpg",
+                "normal/20261221-120000__b.jpg"]
+        _check(fail, "walk_dirs skips media-repair-backup/ (exact dir name only)",
+               got == want, "got %r" % (got,))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def run_all():
     """Return [failure messages] (empty = pass). Real-tool part skips cleanly."""
     failures = []
     fixture_checks(failures.append)
+    walk_repair_backup_checks(failures.append)
     tzinfo_checks(failures.append)
     tz_local_dst_skip_checks(failures.append)
     tz_local_dst_checks(failures.append)

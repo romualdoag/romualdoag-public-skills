@@ -47,6 +47,16 @@ VIDEO_EXT = {"mp4", "mov", "m4v", "3gp", "3g2", "avi", "mkv", "webm", "mts", "m2
              "mpeg", "wmv", "flv", "dv", "vob", "insv", "lrv"}
 RAW_EXT = {"dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "raf", "pef", "srw"}
 SIDECAR_EXT = {"xmp", "aae", "json"}
+# Directory created by media-repair replace_original.py next to a replaced
+# original (the damaged originals plus replace-log.jsonl). Every walk skips it
+# by exact directory name - only the name, never a <stamp>__<name> file in a
+# normal folder or a look-alike folder name. Same rule as the sibling output
+# folders (_duplicados/, _revisar/, _social_stamp/) plus this shared guard.
+REPAIR_BACKUP_DIR = "media-repair-backup"
+# Env var media-consolidate sets for its sibling subprocesses: the state dir
+# of the running pipeline, so media-repair replace_original.py can warn when a
+# replacement's default backup would land inside a tracked tree.
+CONSOLIDATE_STATE_ENV = "MEDIA_CONSOLIDATE_STATE"
 
 EXIF_TAGS = [
     "-time:all", "-ContentIdentifier", "-MediaGroupUUID", "-BurstUUID", "-RunTimeValue",
@@ -219,7 +229,9 @@ def walk_dirs(root, skip_dir=None, on_prune=None, sort_key=None):
 
     - Symlinks and Windows directory junctions/mount-point reparse points are
       never descended into. `skip_dir(name, full)` runs first for the caller's
-      own filters; `on_prune(full, kind)` reports a pruned entry (`kind` is
+      own filters; a directory named exactly `media-repair-backup` (the
+      replace_original.py backup folder) is always skipped first, like the
+      link policy; `on_prune(full, kind)` reports a pruned entry (`kind` is
       'symlink', 'junction' or 'loop').
     - Every directory identity (st_dev, st_ino; realpath fallback) is visited
       at most once per generator call, so a junction/bind-mount loop or an
@@ -236,6 +248,8 @@ def walk_dirs(root, skip_dir=None, on_prune=None, sort_key=None):
         kept = []
         for name in sorted(dirs, key=key):
             full = os.path.join(d, name)
+            if name == REPAIR_BACKUP_DIR:
+                continue
             if skip_dir is not None and skip_dir(name, full):
                 continue
             try:

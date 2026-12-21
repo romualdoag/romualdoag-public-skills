@@ -3023,6 +3023,44 @@ def g5_unit_exclusion(w):
     return r
 
 
+def repair_backup_tests(w):
+    """#575: media-repair-backup/ is never scanned (exact dir name only).
+
+    Fail-before: the old walker planned the backup of a replaced original as
+    another photo (renamed/dated into YYYY or _revisar). A <stamp>__<name>
+    file in a normal folder and a look-alike folder name stay scanned.
+    """
+    r = {}
+    lib = f"{w}/rb575lib"
+    dest = f"{w}/rb575dest"
+    out = f"{w}/rb575plan"
+    stamp = "20261221-120000"
+    jpg(f"{lib}/a.jpg", "red")
+    exif(f"{lib}/a.jpg", "-DateTimeOriginal=2020:01:02 10:00:00")
+    jpg(f"{lib}/media-repair-backup/{stamp}__a.jpg", "red")
+    open(f"{lib}/media-repair-backup/replace-log.jsonl", "w").write("{}\n")
+    jpg(f"{lib}/normal/{stamp}__b.jpg", "blue")
+    exif(f"{lib}/normal/{stamp}__b.jpg", "-DateTimeOriginal=2020:01:03 10:00:00")
+    jpg(f"{lib}/media-repair-backup-old/c.jpg", "green")
+    exif(f"{lib}/media-repair-backup-old/c.jpg", "-DateTimeOriginal=2020:01:04 10:00:00")
+    plan, _out = run_scan(lib, dest, out)
+    ops = {_rel(o["src"], lib) for o in plan["operations"]}
+    r["575 repair backup dir is not planned"] = (
+        "a.jpg" in ops
+        and f"normal/{stamp}__b.jpg" in ops
+        and "media-repair-backup-old/c.jpg" in ops
+        and not any("media-repair-backup/" in k for k in ops)
+    )
+    texts = ""
+    for name in sorted(os.listdir(out)):
+        p = os.path.join(out, name)
+        if os.path.isfile(p):
+            texts += open(p, encoding="utf-8", errors="replace").read()
+    r["575 repair backup dir is absent from plan outputs"] = (
+        "media-repair-backup/" not in texts and "media-repair-backup\\" not in texts)
+    return r
+
+
 def review_ui_tests(w):
     """Shared review UI (#204): the synced scripts/review_ui.py copy serves the
     organize profile (datas) on 127.0.0.1 and exports overrides.csv. Fails on
@@ -4131,6 +4169,7 @@ def main():
     loops.update(sheets_collision_473_tests(w))
     loops.update(cli_usage_474_tests(w))
     loops.update(xres_tests(w))
+    loops.update(repair_backup_tests(w))
     loops.update(review_ui_tests(w))
     for name, ok in loops.items():
         fails += not ok

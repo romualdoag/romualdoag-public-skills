@@ -142,7 +142,7 @@ def part1():
                 "test_cache_identity.py", "test_social_stamp.py",
                 "test_audio_memory.py", "test_video_passes.py",
                 "test_manifest_vanished.py", "test_storage_move.py",
-                "test_delete_defaults.py"):
+                "test_delete_defaults.py", "test_repair_backup.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
         # full output on failure (CI-only failures are undebuggable from a tail)

@@ -2098,6 +2098,99 @@ def test_decode_false_positive_571(w):
     return results
 
 
+def test_repair_backup_575(w):
+    """#575: replace_original --backup-dir behaviour, absolute backup in the
+    log (undo from anywhere) and the one-line warning when the original sits
+    under a consolidate-tracked tree and --backup-dir was not given."""
+    import hashlib
+    rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
+    h = lambda p: hashlib.sha256(open(p, "rb").read()).hexdigest()
+    d = os.path.join(w, "rb575")
+    src = os.path.join(d, "lib")
+    os.makedirs(src)
+    orig = os.path.join(src, "a.mp4")
+    shutil.copy(fx_ok(w), orig)
+    orig_bytes = open(orig, "rb").read()
+    fixed = os.path.join(d, "a_fixed.mp4")
+    shutil.copy(fx_ok(w), fixed)
+    h0 = h(orig)
+    state = os.path.join(d, "state")
+    os.makedirs(state)
+    with open(os.path.join(state, "consolidate.json"), "w", encoding="utf-8") as fh:
+        json.dump({"config": {"sources": [{"label": "lib", "path": src}],
+                              "work": None, "dest": os.path.join(d, "dest")}}, fh)
+
+    def run_env(env_extra, *args, cwd=None):
+        env = dict(os.environ)
+        env.update(env_extra)
+        return subprocess.run([sys.executable, "-I", rep, *args],
+                              capture_output=True, text=True, env=env, cwd=cwd)
+
+    def restore():
+        with open(orig, "wb") as fh:
+            fh.write(orig_bytes)
+        os.utime(orig, (1_600_000_000, 1_600_000_000))
+
+    results = []
+    # 1. tracked tree, no --backup-dir: one-line warning + default in-tree backup
+    r = run_env({"MEDIA_CONSOLIDATE_STATE": state}, orig, fixed, "--expect-sha256", h0)
+    lines = [x for x in (r.stderr or "").splitlines() if x.strip()]
+    rec = json.loads(r.stdout.splitlines()[0]) if r.returncode == 0 else {}
+    results.append(("575 warning when --backup-dir omitted under consolidate tree",
+                    r.returncode == 0 and len(lines) == 1
+                    and "media-repair-backup" in lines[0]
+                    and "--backup-dir" in lines[0]))
+    results.append(("575 default backup path logged absolute",
+                    bool(rec.get("backup")) and os.path.isabs(rec["backup"])
+                    and os.path.isfile(rec["backup"])
+                    and os.path.dirname(rec["backup"]) == os.path.join(src, "media-repair-backup")))
+    restore()
+    # 2. relative --backup-dir from another cwd: log stores the absolute path
+    other = os.path.join(d, "cwd")
+    os.makedirs(other)
+    r = run_env({"MEDIA_CONSOLIDATE_STATE": state}, orig, fixed,
+                "--expect-sha256", h0, "--backup-dir", os.path.join("..", "rel-backups"),
+                cwd=other)
+    rec = json.loads(r.stdout.splitlines()[0]) if r.returncode == 0 else {}
+    want_dir = os.path.abspath(os.path.join(other, "..", "rel-backups"))
+    logf = os.path.join(want_dir, "replace-log.jsonl")
+    logged = {}
+    if os.path.isfile(logf):
+        logged = json.loads(open(logf, encoding="utf-8").read().splitlines()[-1])
+    results.append(("575 --backup-dir used and logged absolute",
+                    r.returncode == 0 and bool(rec.get("backup"))
+                    and os.path.isabs(rec["backup"])
+                    and os.path.normcase(os.path.realpath(rec["backup"]))
+                    == os.path.normcase(os.path.realpath(logged.get("backup", "")))
+                    and os.path.isfile(logged.get("backup", ""))
+                    and "warning:" not in (r.stderr or "")))
+    restore()
+    # 3. --no-backup: no warning, no backup
+    r = run_env({"MEDIA_CONSOLIDATE_STATE": state}, orig, fixed,
+                "--expect-sha256", h0, "--no-backup")
+    results.append(("575 --no-backup prints no warning",
+                    r.returncode == 0 and "warning:" not in (r.stderr or "")))
+    restore()
+    # 4. env unset: no warning (default backup still absolute)
+    r = run_env({}, orig, fixed, "--expect-sha256", h0)
+    rec = json.loads(r.stdout.splitlines()[0]) if r.returncode == 0 else {}
+    results.append(("575 no warning outside a consolidate state",
+                    r.returncode == 0 and "warning:" not in (r.stderr or "")
+                    and bool(rec.get("backup")) and os.path.isabs(rec["backup"])))
+    restore()
+    # 5. state exists but original is outside its roots: no warning
+    other_state = os.path.join(d, "state-other")
+    os.makedirs(other_state)
+    with open(os.path.join(other_state, "consolidate.json"), "w", encoding="utf-8") as fh:
+        json.dump({"config": {"sources": [{"label": "x", "path": os.path.join(d, "elsewhere")}],
+                              "work": None, "dest": os.path.join(d, "dest2")}}, fh)
+    r = run_env({"MEDIA_CONSOLIDATE_STATE": other_state}, orig, fixed,
+                "--expect-sha256", h0, "--no-backup")
+    results.append(("575 original outside state roots prints no warning",
+                    r.returncode == 0 and "warning:" not in (r.stderr or "")))
+    return results
+
+
 def test_replace(w):
     import hashlib
     rep = os.path.join(os.path.dirname(DIAG), "replace_original.py")
@@ -2289,6 +2382,10 @@ def main():
         else:
             fails += not ok
             print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_repair_backup_575(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  replace_original: {name}")
     print()
     for name, ok in test_replace(w):
         fails += not ok

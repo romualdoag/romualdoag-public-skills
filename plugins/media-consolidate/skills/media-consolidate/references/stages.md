@@ -64,6 +64,13 @@ and, non-shareable, `decode_samples` with the first decoder lines (no paths). Ve
 classes come from the verdict list documented in media-repair `diagnose.py` (read from
 its docstring, never a second hard-coded list).
 Fixing is NOT automated: the media-repair playbooks apply file by file.
+Repair backups (#575): every walk skips a folder named exactly `media-repair-backup/`
+(backups written by `replace_original.py` (sibling skill media-repair) next to a replaced original), so those
+broken originals are never diagnosed again or ingested by a later stage. When a
+replacement runs under this state, pass `--backup-dir STATE/repair-backups/<rel>`
+(hook `repair_backup_dir()`; the stage records `backup_root` in state and the
+non-shareable report shows the absolute path) so the backup stays outside every
+source/work/dest root; `repair_batch` (#574) will pass it on every replace.
 Repair-first (HARDEN2 #232, gap G6 closed): dedup/organize/sensitive/convert scans accept
 `--exclude-list`, and the consolidate passthrough forwards it (scan side); a listed file
 holds back its whole capture unit. Forwarding
@@ -175,7 +182,7 @@ stage decision. Never `--purge-quarantine` (denylisted).
 - I2 Live still + motion end in DEST with the same name stem; convert still
   classifies the motion part `never`; sensitive still excludes the unit.
 - I3 nothing under `_duplicados/`, `_social_stamp/`, `_sensivel/`, `_quarentena/`,
-  `media-convert-backup/` is scanned by a later stage.
+  `media-convert-backup/`, `media-repair-backup/` is scanned by a later stage.
 - I4 a `.nsfw` unit keeps the marker on every member through organize re-runs.
 - I5 state files carry `stage_order: convert-before-sensitive`; older state files
   (sensitive -> convert) are refused with a clear message, never reordered.

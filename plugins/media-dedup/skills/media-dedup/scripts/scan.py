@@ -121,7 +121,7 @@ FEATURE_CHUNK = 256    # feature tasks per process-pool batch (bounded memory, p
 VERIFY_CHUNK = 512     # image/video verification pairs per process-pool batch
 META_CHUNK = 500       # metadata exiftool paths per progress batch (same as the medialib chunk)
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
-             "_duplicados", "_revisar", "_social_stamp"}
+             "_duplicados", "_revisar", "_social_stamp", "media-repair-backup"}
 IMAGE_EXT = ml.MEDIA_EXT - ml.VIDEO_EXT
 
 # Live-partner pairing guard (card D16; organize E1a/E1c, convert N4b): a same-stem

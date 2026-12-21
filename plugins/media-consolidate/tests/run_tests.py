@@ -3881,6 +3881,108 @@ def test_repair_parallel_534(base):
         check(fh.read() == ref, "#534 killed-and-resumed journal byte-identical (jobs 4)")
 
 
+def test_repair_backup_575(base):
+    """#575: media-repair-backup/ skipped by every consolidate walk; the repair
+    stage prepares STATE/repair-backups/<rel> as --backup-dir (hook for
+    repair_batch #574) and records the path in state/report.
+
+    Fail-before: old walkers listed the backup of a replaced original in
+    diagnose.jsonl/report; no backup_root hook existed.
+    """
+    import consolidate as con_mod
+    tag = "575"
+    root = os.path.join(base, tag)
+    src = os.path.join(root, "src")
+    dest = os.path.join(root, "dest")
+    state = os.path.join(root, "state")
+    stamp = "20261221-120000"
+    os.makedirs(src, exist_ok=True)
+    mkjpg(os.path.join(src, "a.jpg"), dto="2020:01:02 10:00:00")
+    os.makedirs(os.path.join(src, "media-repair-backup"), exist_ok=True)
+    mkjpg(os.path.join(src, "media-repair-backup", stamp + "__a.jpg"), variant=3)
+    with open(os.path.join(src, "media-repair-backup", "replace-log.jsonl"),
+              "w", encoding="utf-8") as fh:
+        fh.write("{}\n")
+    os.makedirs(os.path.join(src, "normal"), exist_ok=True)
+    mkjpg(os.path.join(src, "normal", stamp + "__b.jpg"), variant=4)
+    os.makedirs(os.path.join(src, "media-repair-backup-old"), exist_ok=True)
+    mkjpg(os.path.join(src, "media-repair-backup-old", "c.jpg"), variant=5)
+    p = con("init", "--state", state, "--source", src, "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place",
+            "--min-age", "0", "--skip", "dedup", "--skip", "sensitive",
+            "--skip", "convert")
+    req(p.returncode == 0, "#575 init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    want_walk = sorted(["a.jpg", "normal/%s__b.jpg" % stamp,
+                        "media-repair-backup-old/c.jpg"])
+    files = sorted(r.replace(os.sep, "/") for r, _s, _m in con_mod.walk_files([src]))
+    check(files == want_walk,
+          "#575 walk_files skips media-repair-backup/ exactly: %r" % (files,))
+    mfiles = sorted(os.path.relpath(x, src).replace(os.sep, "/")
+                    for x in con_mod.media_files([src]))
+    check(mfiles == want_walk,
+          "#575 media_files skips media-repair-backup/ exactly: %r" % (mfiles,))
+    p = con("scan", "--state", state, "repair", "--jobs", "1")
+    req(p.returncode == 0, "#575 repair scan rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    pdir = os.path.join(state, "plans", "01-repair")
+    with open(os.path.join(pdir, "diagnose.jsonl"), encoding="utf-8") as fh:
+        recs = [json.loads(x) for x in fh if x.strip()]
+    diag_paths = [r["path"].replace("\\", "/") for r in recs]
+    check(not any("media-repair-backup/" in x for x in diag_paths),
+          "#575 diagnose.jsonl lists no repair backup: %r" % diag_paths)
+    bases = {os.path.basename(x) for x in diag_paths}
+    check({"a.jpg", stamp + "__b.jpg", "c.jpg"} <= bases,
+          "#575 repair scan still lists normal files: %r" % sorted(bases))
+    for name in ("diagnose.jsonl", "repair-list.csv", "transcode-list.csv",
+                 "summary.txt"):
+        path = os.path.join(pdir, name)
+        if os.path.isfile(path):
+            text = open(path, encoding="utf-8", errors="replace").read()
+            check("#575 repair %s mentions no repair backup" % name,
+                  "media-repair-backup/" not in text
+                  and "media-repair-backup\\" not in text)
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    check(st["stages"]["repair"].get("backup_root") == "repair-backups",
+          "#575 state records repair backup_root: %r"
+          % (st["stages"]["repair"].get("backup_root"),))
+    p = con("report", "--state", state)
+    req(p.returncode == 0, "#575 report rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    rep = json.loads(p.stdout)
+    rrep = (rep.get("stages") or {}).get("repair") or {}
+    check(rrep.get("backup_root") == os.path.join(state, "repair-backups"),
+          "#575 report shows the repair backup root: %r" % (rrep.get("backup_root"),))
+    p = con("report", "--state", state, "--shareable")
+    req(p.returncode == 0, "#575 shareable report rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    check(state not in p.stdout and "repair-backups" not in p.stdout,
+          "#575 shareable report carries no repair backup path")
+    # hook ready for repair_batch (#574): --backup-dir outside every root
+    st["_state_dir"] = state
+    hook = con_mod.repair_backup_dir(st, os.path.join(src, "album", "a.jpg"))
+    check(hook == os.path.join(state, "repair-backups", "album"),
+          "#575 repair_backup_dir mirrors the relative folder: %r" % (hook,))
+    check(not con_mod._path_inside(hook, src)
+          and not con_mod._path_inside(hook, dest),
+          "#575 repair_backup_dir stays outside source/dest: %r" % (hook,))
+    check(con_mod.repair_backup_dir(st, os.path.join(src, "a.jpg"))
+          == os.path.join(state, "repair-backups"),
+          "#575 repair_backup_dir for a root-level file is STATE/repair-backups")
+    st2 = {"_state_dir": state, "config": {
+        "work_mode": "copy", "work": os.path.join(root, "work"),
+        "sources": [{"label": "lib", "path": src}], "dest": dest}}
+    hook2 = con_mod.repair_backup_dir(
+        st2, os.path.join(root, "work", "lib", "album", "a.jpg"))
+    check(hook2 == os.path.join(state, "repair-backups", "lib", "album"),
+          "#575 copy-mode repair_backup_dir includes the source label: %r" % (hook2,))
+    p = con_mod.run_sibling(
+        st, "repair",
+        [sys.executable, "-I", "-c",
+         "import os; print(os.environ.get('MEDIA_CONSOLIDATE_STATE', ''))"])
+    check((p.stdout or "").strip() == state,
+          "#575 siblings receive MEDIA_CONSOLIDATE_STATE: %r" % (p.stdout,))
+
+
 def test_repair_list_codec_569(base):
     """#569: repair-list.csv only broken; INCOMPATIBLE_CODEC -> transcode-list.csv.
 
@@ -4163,6 +4265,7 @@ def main():
                    test_exit_code_contract,
                    test_undo_533_partial_convert, test_undo_533_convert_killed,
                    test_repair_parallel_534,
+                   test_repair_backup_575,
                    test_repair_list_codec_569,
                    test_decode_false_positive_571,
                    test_progress_streams_prefixed,
