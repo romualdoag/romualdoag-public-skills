@@ -191,7 +191,10 @@ run (or provides an API key), run the four invocations above, record
     true when a freshly created Windows file's mtime is a hair ahead of
     `time.time()` at `min_age_s=0` (negative age). `min_age_s <= 0` should
     disable the age gate (or the test must use aged files); local Linux
-    suites passed. Fix in a code/test PR and re-run the matrix.
+    suites passed and the same-SHA push run **50698066888** passed
+    `media-dedup on windows-latest` (completed 00:36:04Z, 25/25), so this is an
+    intermittent Windows timing boundary. Fix in a code/test PR and re-run the
+    matrix.
   - `ci-gate` (job 156462545638) correctly aggregates `linux=failure,
     windows=failure` (macos, windows-native, repo-check, evals-check and
     detect are success).
