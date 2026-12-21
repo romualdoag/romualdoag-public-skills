@@ -169,12 +169,138 @@ above. CPU default, HW opt-in and the gate as arbiter stay. The other cells
 until hardware is available. A mapping change lands only with its paired
 `quality.csv` delta and the updated `hwaccel_tests` pin.
 
+### Result of the calibration — Windows x nvenc (#353)
+
+Environment: Windows 11, NVIDIA RTX 5060 Ti, driver 621.47, ffmpeg
+2026-12-10 git essentials; VMAF reported. 13 clips of up to
+10 s: 3 synthetic easy (one of them a still image), 2 synthetic hard and 8
+copies of real videos. Group means, aggregated numbers only; no media names,
+dates, places or paths.
+
+| encoder | N | real SSIM | real PSNR-Y | real VMAF | easy SSIM | hard SSIM | total output |
+|---|---|---|---|---|---|---|---|
+| CPU | 18 | 0.9936 | 45.75 | 97.62 | 0.9990 | 0.9768 | 136.5 MB |
+| CPU | 23 | 0.9889 | 42.47 | 95.63 | 0.9979 | 0.9243 | 76.5 MB |
+| nvenc | 14 | 0.9970 | 51.39 | 98.72 | 0.9996 | 0.7716 | 120.3 MB |
+| nvenc | 16 | 0.9964 | 50.22 | 98.64 | 0.9995 | 0.7716 | 112.8 MB |
+| nvenc | 18 | 0.9956 | 49.04 | 98.54 | 0.9993 | 0.7714 | 104.5 MB |
+| nvenc | 20 | 0.9945 | 47.80 | 98.35 | 0.9992 | 0.7708 | 87.2 MB |
+| nvenc | 21 | 0.9939 | 47.19 | 98.23 | 0.9991 | 0.7705 | 79.3 MB |
+| nvenc | 23 | 0.9924 | 45.90 | 97.90 | 0.9988 | 0.7612 | 63.7 MB |
+| nvenc | 25 | 0.9906 | 44.68 | 97.41 | 0.9983 | 0.7446 | 49.8 MB |
+
+- Recommendation: **keep the 1:1 mapping (`-cq N`)**. On ordinary video the
+  nvenc at the same N matched or beat the CPU on all three metrics.
+- Exception (#531): noisy video hits a bitrate ceiling and falls to SSIM 0.55
+  at any N (mean of the hard group above); total output in MB is affected by
+  it, so it is not a fair efficiency comparison. Handled by the severe-floor
+  CPU retry, not by a mapping change.
+- Limitation: encode time stayed inconclusive — another audit was using the
+  machine at the same time and apply time includes the quality measurement
+  (CPU 114-123 s; nvenc 89-245 s). Measuring wall time on an idle machine
+  remains open.
+- No code or mapping change in this PR: the nvenc table stays pinned 1:1 by
+  `hwaccel_tests` and the mapping stays PROVISIONAL.
+
+### Result of the calibration — macOS x videotoolbox (#354)
+
+Environment: Apple M5, 32 GB, macOS 27.2.1, ffmpeg 9.1 (Homebrew), Python
+3.15.3, exiftool 13.68, repo main ec977a2; VMAF reported. 29
+clips of up to 10 s: 3 synthetic easy (one of them a still image), 2 synthetic
+hard and 24 copies of real videos (VP9, HEVC and H.264, SD to 1440p). One real
+clip is slow motion and was excluded by rule N7, so the numbers cover 28 clips
+converted, 23 of them real; every hardware row used the `*_videotoolbox`
+encoder with no fallback. Aggregated numbers only.
+
+H.264 (`compat`):
+
+| encoder | N | `-q:v` | real SSIM | real PSNR-Y | real VMAF | easy SSIM | hard SSIM | alerts | total output |
+|---|---|---|---|---|---|---|---|---|---|
+| CPU | 18 | - | 0.9933 | 46.48 | 98.25 | 0.9991 | 0.9767 | 1 | 213.4 MB |
+| CPU | 23 | - | 0.9892 | 43.58 | 96.40 | 0.9981 | 0.9241 | 7 | 118.4 MB |
+| vt | 14 | 78 | 0.9941 | 47.96 | 98.64 | 0.9993 | 0.9862 | 1 | 326.2 MB |
+| vt | 16 | 74 | 0.9928 | 46.81 | 98.28 | 0.9991 | 0.9786 | 1 | 261.3 MB |
+| vt | 18 | 71 | 0.9911 | 45.58 | 97.66 | 0.9988 | 0.9675 | 1 | 208.2 MB |
+| vt | 20 | 68 | 0.9902 | 45.01 | 97.30 | 0.9986 | 0.9590 | 2 | 187.5 MB |
+| vt | 21 | 66 | 0.9896 | 44.61 | 97.02 | 0.9985 | 0.9513 | 4 | 173.4 MB |
+| vt | 23 | 63 | 0.9869 | 43.39 | 95.82 | 0.9978 | 0.9223 | 10 | 131.8 MB |
+| vt | 25 | 60 | 0.9856 | 42.81 | 94.91 | 0.9975 | 0.8998 | 14 | 115.6 MB |
+
+HEVC (`hevc`):
+
+| encoder | N | `-q:v` | real SSIM | real PSNR-Y | real VMAF | hard SSIM | alerts | total output |
+|---|---|---|---|---|---|---|---|---|
+| CPU | 20 | - | 0.9920 | 46.23 | 97.94 | 0.9485 | 1 | 153.0 MB |
+| vt | 16 | 74 | 0.9913 | 45.87 | 98.05 | 0.9768 | 1 | 228.4 MB |
+| vt | 18 | 71 | 0.9901 | 44.96 | 97.17 | 0.9645 | 3 | 183.7 MB |
+| vt | 20 | 68 | 0.9891 | 44.42 | 96.75 | 0.9563 | 5 | 165.2 MB |
+| vt | 22 | 65 | 0.9866 | 43.21 | 95.57 | 0.9232 | 10 | 124.9 MB |
+
+Per-clip comparison (vt minus CPU, 23 real):
+
+| comparison | SSIM median | PSNR-Y median | VMAF median | clips with VMAF equal or better |
+|---|---|---|---|---|
+| H.264 vt 18 x CPU 18 | -0.0018 | -0.60 | -0.39 | 3 |
+| H.264 vt 16 x CPU 18 | -0.0001 | +0.53 | +0.01 | 13 |
+| H.264 vt 14 x CPU 18 | +0.0009 | +1.66 | +0.23 | 21 |
+| H.264 vt 23 x CPU 23 | -0.0016 | +0.19 | -0.12 | 7 |
+| H.264 vt 21 x CPU 23 | +0.0008 | +1.26 | +0.82 | 21 |
+| HEVC vt 20 x CPU 20 | -0.0025 | -1.54 | -0.93 | 0 |
+| HEVC vt 16 x CPU 20 | -0.0005 | -0.04 | +0.15 | 16 |
+
+Encode time (H.264 only, 29 clips one at a time, median of 3 passes, no other
+load of ours): CPU N=18 **163.6 s**, CPU N=23 **126.8 s**, videotoolbox
+**19.1 s** (`-q:v` 74 and 66) — 6.6x to 8.6x faster. The full `apply` gains
+much less (~140-146 s against 178-193 s) because it includes quality
+measurement and parity. Isolated HEVC encode was not measured.
+
+- Answer: CPU N=18 (H.264) — vt **N=16** is practically equivalent, with a
+  22% larger output; matching or beating the three means of the real clips
+  needs N=14, 53% larger. CPU N=23 (H.264) — vt **N=21**, 46% larger output.
+  CPU N=20 (HEVC) — vt **N=16** is the closest, 49% larger output. At the
+  same N, videotoolbox is below the CPU (unlike nvenc in #353).
+- Recommendation (proposal; nothing was changed):
+  1. **H.264:** `-q:v round(103 - 1.6*N)`, clamped to 1-100. Gives 74 at N=18
+     and 66 at N=23, the measured points above.
+  2. **HEVC:** separate from H.264. Today `vt_quality()` is the same for both
+     profiles, and HEVC needs `-q:v` 74 at N=20 (~+6). Only one CPU point was
+     measured, so the slope stays open.
+  3. Changing the mapping requires updating the `hwaccel_tests` pin (today
+     71/63) and carrying these tables to this note §2 and the DEVLOG in the
+     same PR. The cost is a larger file; if that is not acceptable, the
+     alternative is to keep the formula and document the difference.
+- Relation to #531 and PR #539: videotoolbox did **not** show the nvenc
+  bitrate ceiling — on the noise clip SSIM responds to N (0.977 at N=14, 0.942
+  at N=18, 0.855 at N=23). Even so, the severe floor (0.95) triggers on that
+  clip from N=18 with the current mapping; with #539 it would be redone on the
+  CPU, while `-q:v` 74 leaves it at 0.962 and does not trigger. The retry does
+  not always solve it: on that same clip the CPU itself is below the floor at
+  N=23 (0.859) and HEVC N=20 (0.905).
+- Limits: single chip (M5), other Apple Silicon and Intel Macs not measured;
+  as in #353 the sources pass first through 8-bit mpeg4, so HDR and 10-bit are
+  not covered; the real clips are not the same as #353 (compare the CPU x HW
+  difference, not absolute values); total output includes the noise clip,
+  which weighs heavily; for video up to 576 lines the skill uses N-1 on both
+  sides. The issue script keeps each `quality.csv` (one extra line) and the
+  HEVC round only adds `--profile hevc`.
+- Decision in this PR: the data available are the aggregated tables from the
+  issue comments, not the raw paired `quality.csv` (the CSV carries scratch
+  paths and is not published). Per the #333 rule — a mapping change lands only
+  with its paired `quality.csv` delta and the updated `hwaccel_tests` pin —
+  this PR changes **no code**: `vt_quality()` keeps
+  `max(1, round(100 - N*1.6))` and the pin stays 71/63. The proposed H.264/HEVC
+  remap goes to a separate card/PR that must carry the paired `quality.csv`
+  delta and the updated `hwaccel_tests`.
+
 ## Follow-ups (owner decisions #333; thresholds/mappings unchanged until they report)
 
 - Dedup veto re-run at scale (protocol §1) — #351, done (result above).
 - Dedup veto bounds work (memoise/early-exit/verdict cache; overflow to
   related) — #352, blocked by #351.
-- HW quality calibration, Windows x nvenc — #353; macOS x videotoolbox — #354.
+- HW quality calibration, Windows x nvenc — #353, done (result in §2; mapping
+  kept 1:1 `-cq N`, noisy-clip exception in #531, wall time inconclusive).
+  macOS x videotoolbox — #354, measured (result in §2; vt below CPU at same N,
+  proposed remap pending a separate card/PR with paired `quality.csv` and pin).
   Remaining cells: no hardware, no card (stay PROVISIONAL).
 - Sensitive recalibration on new owner labels — standing invitation in
   `thresholds.md`, unchanged.

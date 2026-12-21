@@ -90,7 +90,7 @@ CPU CRF N - expect different `out_size`/SSIM/PSNR per backend at the same N.
 Calibrating needs one GPU per backend/OS: Windows x nvenc is issue #353 and
 macOS x videotoolbox is #354 (owner decision #333); other cells have no card. #353 measured nvenc 1:1 `-cq N` as
 equal or better than CPU on ordinary clips (real/easy/hard groups) and opened #531 for the noisy
-default-bitrate ceiling; the exception is handled by the severe-floor CPU retry, not by a mapping change. Until then the mapping stays PROVISIONAL and pinned by `hwaccel_tests`
+default-bitrate ceiling; the exception is handled by the severe-floor CPU retry, not by a mapping change. #354 measured videotoolbox below the CPU at the same N (H.264 and HEVC): the proposed remap (`-q:v round(103 - 1.6*N)` for H.264, separate HEVC) is not applied here — it waits for a separate card/PR with the paired `quality.csv` delta and the updated `hwaccel_tests` pin (still 71/63). Until then the mapping stays PROVISIONAL and pinned by `hwaccel_tests`
 (#299 extends the pin to a second CRF point; the per-backend/OS calibration
 protocol and the owner decision live in the CALIB-FOLLOWUP-299 research note).
 
