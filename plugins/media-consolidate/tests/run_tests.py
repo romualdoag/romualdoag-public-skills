@@ -3530,7 +3530,12 @@ def test_553_release_undo_sidecar(base):
     orec = jl(os.path.join(state, "plans", "03-organize", "journal.jsonl"))
     media_undo = [r for r in orec if r.get("action") == "undo"
                   and r.get("dst") == brec["src"]]
-    check(media_undo and media_undo[-1].get("restored") == restored,
+    # macOS /var -> /private/var and Windows short temp names make the
+    # journal path differ textually from the tmpdir spelling; compare realpaths.
+    want_real = os.path.normcase(os.path.realpath(restored))
+    got = media_undo[-1].get("restored") if media_undo else None
+    got_real = os.path.normcase(os.path.realpath(got)) if got else ""
+    check(bool(media_undo) and got_real == want_real,
           "553 organize undo journal records the restored .mp4 path (%r)" % media_undo)
 
 
