@@ -29,8 +29,8 @@ libraries: `media-repair`, `media-organize`, `media-dedup`, `media-convert`,
 6. **Portability.** Python 3.9+ standard library + ffmpeg/ffprobe + exiftool. No pip deps
    unless a skill states otherwise (media-sensitive may need ONNX Runtime: `recommended`).
    Supported platforms: **macOS, Linux and native Windows** for the core skills
-   (media-repair, media-dedup, media-organize, media-convert); media-sensitive and
-   media-consolidate are the second release and document the native-Windows path in their
+   (media-repair, media-dedup, media-organize, media-convert) and for media-sensitive and
+   media-consolidate, which document the native-Windows path in their
    SKILL.md/references (the combined consolidate doctor needs bash). WSL is supported, not
    required. CI enforces this: `linux` distros (debian/ubuntu/fedora/archlinux/alpine,
    openSUSE refusal asserted), `macos`, `windows` (Git Bash) and `windows-native` (pwsh only,
