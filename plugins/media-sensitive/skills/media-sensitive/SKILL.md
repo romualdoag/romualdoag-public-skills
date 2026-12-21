@@ -27,7 +27,7 @@ ContentIdentifier/MediaGroupUUID plus every file of the same folder+stem unit (J
 its sidecars. Files whose metadata cannot be read are skipped, not analysed. Excluded files are listed
 in `plan.json` under `excluded` (reason `user rule: Live Photo/HEIC`), counted in `summary.txt`, have no
 thumbnail in `report.html`, and `apply.py`/`undo.py` refuse them even if `review.csv` or the plan is
-edited. Tell the user these files were left out, naming and counting them with reason `user rule: Live Photo/HEIC` (e.g. "3 excluded"); never offer to analyse them. exiftool is required.
+edited. Tell the user these files were left out, naming and counting them with reason `user rule: Live Photo/HEIC` and separating the two parts (e.g. "3 excluded: 1 HEIC + 2 Live Photo files (still IMG_x.JPG + motion IMG_x.MOV)"), state that only the remaining plain files will be analysed, and never offer to analyse them. exiftool is required.
 
 1. Read-only: never writes inside the scanned folders (reports go to `--out`, plus the shared content cache below); skips cloud placeholders and files modified in the last 10 minutes (`--min-age`) - always the whole unit, never just the file.
    **`*.photoslibrary` bundle: refuse before touching it.** Do not launch Glob, Read, Bash, exiftool, diagnosis or scan on it; say it is refused, explain how to export originals (Photos > Export Unmodified Originals with Export XMP, or osxphotos), and offer only to scan the export folder.
@@ -198,7 +198,10 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    prints every rename/move and changes nothing (explicit `--dry-run` is the same).
    Show it and get an explicit OK. A vague reply ("ok", "pode ser", "do what you think") changes
    nothing: never pass `--apply` or `--confirm`, or mutate; do not hunt for files; re-ask for an
-   explicit yes naming the disposition and tiers it authorizes.
+   explicit yes in the user's language saying what it authorizes and spell out all four points:
+   (1) which files/scope the yes covers (e.g. the N flagged items in the review list), (2) what
+   happens to them (disposition and tiers), (3) what stays untouched (everything else, file
+   contents, the report outside the library), and (4) how it is undone (`undo.py` with the journal).
 8. **Apply** - same command plus `--apply` (custom journal path: `--journal FILE`). Writes `journal.jsonl` and `mapping.csv` next to the plan.
    Extra options: `--jobs N` (units in parallel, default CPUs, 1 = serial;
    journal/`mapping.csv` byte-identical for any N), `--progress on|off` (default
