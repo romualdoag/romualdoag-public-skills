@@ -69,7 +69,10 @@ missing part back.
 ## Decode errors
 
 `DECODE_ERRORS`: container OK, damaged packets (bit rot, bad sectors, network
-corruption). Escalate:
+corruption). `diagnose.py` runs the strict check `-err_detect crccheck+bitstream+buffer`
+and names it in the verdict; the first lines are stored in `decode_lines`
+(and `decode_errors_sample`). Muxer-only noise (`[null @ ...]` non-monotonic
+dts on playable multi-stream HEVC) is informational, not damage. Escalate:
 ```bash
 # 1) remux tolerating errors (no quality loss)
 ffmpeg -nostdin -err_detect ignore_err -fflags +genpts+discardcorrupt -i IN -map 0 -c copy OUT_remux.mp4
@@ -79,8 +82,14 @@ ffmpeg -nostdin -err_detect ignore_err -fflags +discardcorrupt -i IN \
        -movflags +faststart OUT_reenc.mp4
 ```
 Expect visible glitches where data was damaged; report their timestamps from
-the `decode_errors_sample` lines. If only one stream is broken, re-encode that
-stream and `-c copy` the other.
+the `decode_lines` / `decode_errors_sample` lines. If only one stream is broken,
+re-encode that stream and `-c copy` the other. Audio-only errors (e.g.
+`[aac @ ...] TNS filter order ...` or `Error submitting packet to decoder:
+Invalid data found`, video clean) are marked `decode_audio_only`: copy the
+video and re-encode only the audio:
+```bash
+ffmpeg -nostdin -err_detect ignore_err -i IN -map 0:v? -c:v copy -map 0:a? -c:a aac -b:a 192k OUT.mp4
+```
 
 ## Other containers
 

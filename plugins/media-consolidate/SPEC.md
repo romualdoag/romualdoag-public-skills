@@ -69,9 +69,14 @@ huge file stalls the per-item ticks (stderr only, `MEDIA_QUIET` silences it).
 **Stage 1 repair (diagnose only).** `diagnose.py` takes ONE file and has no plan/journal/undo, so the
 orchestrator loops over every media file in `WORK/` and stores one line per file in
 `plans/01-repair/diagnose.jsonl` (`work path, size, mtime, ctime, mode, tool
-versions, verdict, findings` from `--json`). The orchestrator always passes
+versions, verdict, findings, decode_lines, decode_error_lines,
+decode_benign_lines, decode_class` from `--json`). The orchestrator always passes
 `--json --full` (decided P-U2: the whole video is decoded; correctness
-first). Resumable: a line whose `(size, mtime, ctime)` still matches AND was
+first). `decode_lines` keeps up to 8 unique scrubbed decoder lines (truncated)
+so a broken file can be triaged without re-running ffmpeg; benign muxer/probe
+noise (null-muxer dts, `[mjpeg] overread` with exit 0 and SOI/EOI, HEIC
+alphamerge retried with `-map 0:v:0`) stays informational with verdict OK.
+Resumable: a line whose `(size, mtime, ctime)` still matches AND was
 recorded under the same diagnose mode (`full`) and decoder versions
 (ffmpeg/ffprobe/diagnose.py) is not re-run (transient `ERROR` lines are
 always re-diagnosed; P6: ctime catches a same-size rewrite that restores
@@ -85,9 +90,12 @@ leaves the same resumable journal, with an ETA in the stderr progress line
 `ctime` and pre-#293 lines without `mode`/`tools` are re-diagnosed once,
 then rewritten with them. Output:
 `plans/01-repair/summary.txt` (counts per verdict, broken vs valid-but-not-widely-playable
-separated), `repair-list.csv` (broken verdicts only, local only) and `transcode-list.csv`
-(INCOMPATIBLE_CODEC: valid files media-convert handles; never in the exclude list). Verdict
-classes are read from the verdict list in media-repair `diagnose.py` (module docstring),
+separated, plus the informational count), `repair-list.csv` (broken verdicts only, local only;
+findings shows the explanation plus the first 1-3 decoder lines) and `transcode-list.csv`
+(INCOMPATIBLE_CODEC: valid files media-convert handles; never in the exclude list). The scan
+records `classes` (broken / transcode / informational); `report` shows those class counts
+(also in `--shareable`) and, in the non-shareable form, `decode_samples` with the first decoder
+lines (no paths). Verdict classes are read from the verdict list in media-repair `diagnose.py` (module docstring),
 not duplicated here.
 `repair-list.csv` has a header with at least a `path` column holding absolute `WORK/` paths
 (one row per broken file, e.g. `path,verdict,findings`); it can be passed as
@@ -202,7 +210,7 @@ What the agent shows and asks per stage:
 | Stage | Show (counts, no filenames in chat unless the user asks) | Ask |
 |---|---|---|
 | intake | sources, files/GB per source, skipped (young, placeholder), zip parts merged, free space | "Copy into the work area?" |
-| repair | counts per verdict, broken and valid-but-not-widely-playable separated | "N broken files (repair-list.csv). Repair now (playbook per file), or continue and keep them as they are? Valid INCOMPATIBLE_CODEC files go to transcode-list.csv for convert." |
+| repair | counts per verdict, broken and valid-but-not-widely-playable separated, informational count | "N broken files (repair-list.csv, findings with decoder lines). Repair now (playbook per file), or continue and keep them as they are? M informational benign decoder-noise files stay OK; valid INCOMPATIBLE_CODEC files go to transcode-list.csv for convert." |
 | dedup | groups exact/same, files+GB to quarantine, related pairs (never moved), refused, metadata hints | walk a sample of groups in `report.html`; "Keepers OK? Any folder to mark as reference?" then the apply question |
 | organize | status counts, date sources, `_revisar` count, sequences, WhatsApp invented-time count, skipped | review list -> `recover_dates.py` -> "Approve these dates?" (overrides) -> re-scan -> apply question |
 | sensitive | analysed / excluded (Live/HEIC) / sensitive / review counts, limits text | disposition (rename pre-selected), tiers, then apply question; never a purge |
@@ -555,6 +563,8 @@ or backups by itself outside that explicit release.
 
 7.6 **Privacy.** Chat summaries and `status --shareable` contain counts, sizes, durations, verdict
 classes and stage states only - no filenames, folder names, dates of individual files, GPS or labels.
+`report --shareable` keeps class counts only; the non-shareable `report` `decode_samples` carry
+decoder lines with paths scrubbed to `FILE` (never filenames).
 `consolidate.json`, plans and logs contain real paths: they stay in `STATE` on the user's machine, are
 never uploaded and must never be committed. Report thumbnails are the siblings' own (sensitive:
 blurred). The organize `summary.txt` WARNING lines can print real names (known, O08 note): consolidate

@@ -18,14 +18,21 @@ skip the first 44 bytes with `-skip_initial_bytes 44` if the old header remains.
 ## Decode errors (MP3, AAC/M4A, FLAC, OGG)
 
 The decoders conceal damage silently; `diagnose.py` enables strict checks
-(`-err_detect crccheck+bitstream+buffer`) so it surfaces as `DECODE_ERRORS`.
-Re-encode only the audio, tolerating errors:
+(`-err_detect crccheck+bitstream+buffer`, named in the verdict) so it surfaces
+as `DECODE_ERRORS`. The first lines are stored in `decode_lines` /
+`decode_errors_sample`. Re-encode only the audio, tolerating errors:
 ```bash
 ffmpeg -nostdin -err_detect ignore_err -i IN.mp3 -map 0:a -c:a libmp3lame -q:a 2 OUT.mp3
 ffmpeg -nostdin -err_detect ignore_err -i IN.m4a -map 0:a -c:a aac -b:a 256k OUT.m4a
 ffmpeg -nostdin -err_detect ignore_err -i IN.flac -map 0:a -c:a flac OUT.flac
 ```
-Damaged spots become short gaps/clicks; report where (`decode_errors_sample`).
+Damaged spots become short gaps/clicks; report where (`decode_lines` /
+`decode_errors_sample`). For an MP4/MOV whose video decodes cleanly and only
+the audio stream errors (e.g. AAC `TNS filter order` / `Invalid data found`),
+copy the video and re-encode only the audio:
+```bash
+ffmpeg -nostdin -err_detect ignore_err -i IN.mp4 -map 0:v? -c:v copy -map 0:a? -c:a aac -b:a 192k OUT.mp4
+```
 For lossless sources (FLAC/WAV) prefer a lossless output.
 
 ## Truncated

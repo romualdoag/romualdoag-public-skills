@@ -41,7 +41,12 @@ real member age instead of the extraction time.
 `diagnose.py` (sibling skill media-repair) takes ONE file and has no plan/journal/undo, so the
 orchestrator loops over every media file in the work roots and stores one
 line per file in `plans/01-repair/diagnose.jsonl` (path, size, mtime, ctime,
-mode, tool versions, verdict, explanation) with `--json --full` (the whole video, not just 10 minutes).
+mode, tool versions, verdict, explanation, decode_lines, decode_error_lines,
+decode_benign_lines, decode_class) with `--json --full` (the whole video, not just 10 minutes).
+`decode_lines` keeps up to 8 unique scrubbed decoder lines; benign muxer/probe
+noise (null-muxer dts, `[mjpeg] overread` with exit 0 and SOI/EOI, HEIC
+alphamerge retried with `-map 0:v:0`) is informational (verdict OK), real
+decoder lines are DECODE_ERRORS (strict `-err_detect crccheck+bitstream+buffer`).
 Resumable: a line whose `(size, mtime, ctime)` still matches AND was recorded
 under the same diagnose mode and decoder versions (ffmpeg/ffprobe/diagnose.py)
 is not re-run (P6; transient `ERROR` lines are always re-diagnosed).
@@ -51,10 +56,13 @@ the single `diagnose.jsonl` writer, committing records in walk order (flush +
 fsync per record), so the journal is byte-identical for any N and resumable
 after kill/Ctrl+C. Progress lines include an ETA.
 Output: `summary.txt` (counts per verdict, broken vs valid-but-not-widely-playable
-separated), `repair-list.csv` (broken verdicts only: MISSING_INDEX/TRUNCATED/DECODE_ERRORS/
-BAD_HEADER/ZEROED/NOT_MEDIA) and `transcode-list.csv` (INCOMPATIBLE_CODEC: valid files
-media-convert handles). Verdict classes come from the verdict list documented in
-media-repair `diagnose.py` (read from its docstring, never a second hard-coded list).
+separated, plus informational benign decoder noise), `repair-list.csv` (broken verdicts only:
+MISSING_INDEX/TRUNCATED/DECODE_ERRORS/BAD_HEADER/ZEROED/NOT_MEDIA; findings show the first
+1-3 decoder lines) and `transcode-list.csv` (INCOMPATIBLE_CODEC: valid files
+media-convert handles). `report` carries class counts (broken/transcode/informational)
+and, non-shareable, `decode_samples` with the first decoder lines (no paths). Verdict
+classes come from the verdict list documented in media-repair `diagnose.py` (read from
+its docstring, never a second hard-coded list).
 Fixing is NOT automated: the media-repair playbooks apply file by file.
 Repair-first (HARDEN2 #232, gap G6 closed): dedup/organize/sensitive/convert scans accept
 `--exclude-list`, and the consolidate passthrough forwards it (scan side); a listed file
