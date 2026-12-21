@@ -581,16 +581,16 @@ def repair_backup_dir(state, path):
     cfg = state["config"]
     base = None
     if cfg.get("work_mode") == "copy" and cfg.get("work"):
-        base = os.path.abspath(cfg["work"])
+        base = os.path.realpath(os.path.abspath(cfg["work"]))
     else:
         for src in cfg.get("sources", []):
             root = src.get("path")
             if isinstance(root, str) and _path_inside(path, root):
-                base = os.path.abspath(root)
+                base = os.path.realpath(os.path.abspath(root))
                 break
     parts = []
     if base is not None and _path_inside(path, base):
-        rel_dir = os.path.dirname(os.path.relpath(path, base))
+        rel_dir = os.path.dirname(os.path.relpath(os.path.realpath(path), base))
         parts = [x for x in rel_dir.split(os.sep) if x and x != "."]
     return os.path.join(repair_backup_root(state), *parts) if parts else repair_backup_root(state)
 
