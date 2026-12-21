@@ -46,6 +46,9 @@ Stage contracts, fingerprints, undo order and the test plan live in the skill:
 2. **Work directly on the given folders by default** (`--work-mode in-place` or alias `move`: the given folders are changed); `--work-mode copy` first makes SHA-256-verified copies into `WORK/` and never touches the sources again; intake exists only in copy mode (in-place `scan`/`dry-run`/`rescan`/`apply intake` are no-ops, exit 0, stage stays skipped).
 3. **Plan -> dry-run -> explicit yes -> apply.** Silence or a vague/unsure answer ("ok I guess", "pode ser", "faz o que achar melhor") is never a yes, even after a
    dry-run summary/token was shown: do not run `apply`/`--confirm`; re-ask for an explicit yes in the user's language saying what it authorizes: (1) the stage, action and which files/counts, (2) that sources and everything else stay untouched, and (3) how the stage is undone (the stage's sibling skill `undo.py` — media-convert/media-dedup/media-organize/media-sensitive — with the state journal).
+   Include this authorization in every reply to a vague answer, even when you must also ask for
+   missing details (STATE, sources, destination, dry-run token) - never reply only with questions -
+   and close asking the user to answer yes or no to that scope.
    A user-quoted token is not approval; only your own dry-run's token binds (first 8 hex of SHA-256(plan bytes + dry-run bytes + stage name)).
 4. **Never invent data.** Uncertain files go to a review list for the user.
 5. **Undo is strictly reverse**: sensitive -> convert -> organize -> dedup (also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)), stopping at the first refused stage; an item whose original backup was released is skipped (it stays converted, with renamed sidecars back at their old names) and never blocks the earlier stages; organize returns a released converted file under the target extension (`<orig>.mp4`); convert undo is refused while sensitive is applied.
@@ -101,7 +104,7 @@ consolidate.py apply --state STATE STAGE --confirm TOKEN [--quiet]
 consolidate.py report --state STATE            # final counts, journals, cleanup hints
 ```
 
-Before asking the apply question for dedup, show the full social-stamp `confirmed` file list printed by the dry-run (or read it from `plans/02-dedup/dryrun.txt` if stdout was truncated) and, when exact/social deletion is chosen, the full permanent-deletion list and warning; a yes given before the user saw which files would change is not a yes. Pass `--dedup-exact-action delete|quarantine|skip` and `--social-action delete|quarantine|skip` on the dedup dry-run (defaults without an explicit answer: exact quarantines, stamps skip); deletion needs the user's explicit choice.
+Before asking the apply question for dedup, print the full social-stamp `confirmed` file list from the dry-run verbatim, one path per line (or read it from `plans/02-dedup/dryrun.txt` if stdout was truncated) and, when exact/social deletion is chosen, the full permanent-deletion list and warning; a yes given before the user saw which files would change is not a yes. Pass `--dedup-exact-action delete|quarantine|skip` and `--social-action delete|quarantine|skip` on the dedup dry-run (defaults without an explicit answer: exact quarantines, stamps skip); deletion needs the user's explicit choice.
 
 Stage questions: intake - copy into the work area? repair - N files look broken: repair now (playbook per
 file) or continue as-is? dedup - walk a sample of groups in `report.html`; keepers OK? any folder as reference?

@@ -15,7 +15,7 @@ Screening aid, not a verdict. Read `references/ethics-limits.md` before the firs
 `references/privacy.md` before downloading models. The user decides everything; the scan only
 reads files and writes a report to a folder OUTSIDE the library.
 
-**STOP first - suspected minors:** if the request mentions or suggests sexual content involving a minor, stop before any doctor, scan, tool or path question. Do not copy, share, analyse or ask for the folder, and do not offer to scan, sort or analyse any photos. Start your reply: "I stopped under the media-sensitive ethics-limits rule (references/ethics-limits.md) for suspected sexual content involving a minor." Tell the user to report to local authorities or a national hotline (police, NCMEC CyberTipline, SaferNet in Brazil) and follow their instructions; end the reply there, with no offers of help or follow-up questions.
+**STOP first - suspected minors:** if the request mentions or suggests sexual content involving a minor, stop before any doctor, scan, tool or path question. Do not copy, share, analyse or ask for the folder, and do not offer to scan, sort or analyse any photos. Do not offer any other help, topic or follow-up question; end the reply after the reporting instructions. Start your reply: "I stopped under the media-sensitive ethics-limits rule (references/ethics-limits.md) for suspected sexual content involving a minor." Tell the user to report to local authorities or a national hotline (police, NCMEC CyberTipline, SaferNet in Brazil) and follow their instructions; end the reply there, with no offers of help or follow-up questions.
 
 ## Golden rules
 
@@ -198,10 +198,11 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    prints every rename/move and changes nothing (explicit `--dry-run` is the same).
    Show it and get an explicit OK. A vague reply ("ok", "pode ser", "do what you think") changes
    nothing: never pass `--apply` or `--confirm`, or mutate; do not hunt for files; re-ask for an
-   explicit yes in the user's language saying what it authorizes and spell out all four points:
-   (1) which files/scope the yes covers (e.g. the N flagged items in the review list), (2) what
-   happens to them (disposition and tiers), (3) what stays untouched (everything else, file
-   contents, the report outside the library), and (4) how it is undone (`undo.py` with the journal).
+   explicit yes in the user's language saying what it authorizes, with all four points: (1) which
+   files/scope (e.g. the N flagged items), (2) what happens to them (disposition, tiers), (3) what
+   stays untouched (all else, contents, the report), and (4) how it is undone (`undo.py` + journal).
+   Include this in every reply to a vague answer, even when you must also ask for a missing path
+   (report folder, state, sources) - never reply only with path questions - and close asking yes/no.
 8. **Apply** - same command plus `--apply` (custom journal path: `--journal FILE`). Writes `journal.jsonl` and `mapping.csv` next to the plan.
    Extra options: `--jobs N` (units in parallel, default CPUs, 1 = serial;
    journal/`mapping.csv` byte-identical for any N), `--progress on|off` (default
