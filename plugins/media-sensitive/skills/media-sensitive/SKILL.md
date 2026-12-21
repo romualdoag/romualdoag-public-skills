@@ -199,10 +199,11 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    Show it and get an explicit OK. A vague reply ("ok", "pode ser", "do what you think") changes
    nothing: never pass `--apply` or `--confirm`, or mutate; do not hunt for files; re-ask for an
    explicit yes in the user's language saying what it authorizes, with all four points: (1) which
-   files/scope (e.g. the N flagged items), (2) what happens to them (disposition, tiers), (3) what
-   stays untouched (all else, contents, the report), and (4) how it is undone (`undo.py` + journal).
-   Include this in every reply to a vague answer, even when you must also ask for a missing path
-   (report folder, state, sources) - never reply only with path questions - and close asking yes/no.
+   files/scope (e.g. the N flagged items), (2) what happens (disposition, tiers), (3) what stays
+   untouched (all else, contents, the report), (4) undo (`undo.py` + journal). Include this even
+   when asking for a missing path (report folder, state, sources): never reply only with path
+   questions, never defer the yes question, and end THIS reply with (user's language): "Nothing
+   has been changed. Do you authorize this scope? Reply yes or no."
 8. **Apply** - same command plus `--apply` (custom journal path: `--journal FILE`). Writes `journal.jsonl` and `mapping.csv` next to the plan.
    Extra options: `--jobs N` (units in parallel, default CPUs, 1 = serial;
    journal/`mapping.csv` byte-identical for any N), `--progress on|off` (default
