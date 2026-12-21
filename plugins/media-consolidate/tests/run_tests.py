@@ -4005,6 +4005,124 @@ def test_repair_list_codec_569(base):
           "#569 stages.md repair-list.csv is broken-only, not every non-OK")
 
 
+def test_decode_false_positive_571(base):
+    """#571: decode_lines stored/shown and broken vs informational classes.
+
+    Fail-before: old record_for keeps only the explanation (no decode_lines),
+    repair-list.csv lacks decoder lines, summary/report have no informational
+    class and no decode_samples; noisy HEVC/JPEG files are DECODE_ERRORS.
+    """
+    import random
+    tag = "571"
+    src = os.path.join(base, tag, "src")
+    build = os.path.join(base, tag, "_build")
+    os.makedirs(src)
+    os.makedirs(build)
+    full = os.path.join(build, "full.mp4")
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2",
+           "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+           "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p", "-c:a", "aac",
+           "-movflags", "+faststart", "-shortest", full)
+    data = bytearray(open(full, "rb").read())
+    rnd = random.Random(7)
+    b = int(len(data) * 0.35)
+    for i in range(400):
+        data[b + (i * 97) % max(1, len(data) - b)] = rnd.randrange(256)
+    bad = os.path.join(src, "decode_errors.mp4")
+    open(bad, "wb").write(bytes(data))
+    noisy = 0
+    base_jpg = os.path.join(build, "base.jpg")
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=320x240", "-frames:v", "1",
+           "-q:v", "2", base_jpg)
+    raw = open(base_jpg, "rb").read()
+    for cut_n in (5, 20, 500, 1000):
+        cp = os.path.join(src, "overread.jpg")
+        open(cp, "wb").write(raw[:-2 - cut_n] + raw[-2:])
+        pr = run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-err_detect",
+                  "crccheck+bitstream+buffer", "-i", cp, "-f", "null", "-"])
+        err = pr.stderr or ""
+        if (pr.returncode == 0 and "overread" in err
+                and "error" not in err.replace("overread", "")):
+            noisy += 1
+            break
+        os.remove(cp)
+    enc = run(["ffmpeg", "-hide_banner", "-encoders"])
+    if "libx265" in (enc.stdout or ""):
+        dup = os.path.join(build, "dup.mp4")
+        ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2",
+               "-vf", "setpts='if(gte(N,10),PTS-0.1/TB,PTS)'",
+               "-fps_mode", "passthrough", "-c:v", "libx265",
+               "-x265-params", "log-level=error", "-pix_fmt", "yuv420p",
+               "-tag:v", "hvc1", dup)
+        multi = os.path.join(src, "multi_hevc.mp4")
+        ffmpeg("-i", dup, "-i", dup, "-i", dup, "-i", dup,
+               "-map", "0:v", "-map", "1:v", "-map", "2:v", "-map", "3:v",
+               "-c", "copy", multi)
+        noisy += 1
+    dest = os.path.join(base, tag, "dest")
+    state = os.path.join(base, tag, "state")
+    p = con("init", "--state", state, "--source", src, "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place",
+            "--min-age", "0", "--skip", "dedup", "--skip", "sensitive")
+    req(p.returncode == 0, "#571 init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    p = con("scan", "--state", state, "repair", "--jobs", "1")
+    req(p.returncode == 0, "#571 repair scan rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    pdir = os.path.join(state, "plans", "01-repair")
+    summary = open(os.path.join(pdir, "summary.txt"), encoding="utf-8").read()
+    check("1 broken" in summary, "#571 summary.txt keeps broken count (%r)" % summary)
+    check("informational (benign decoder noise, not damage)" in summary,
+          "#571 summary.txt reports the informational class (%r)" % summary)
+    if noisy:
+        check("%d informational" % noisy in summary,
+              "#571 summary.txt counts %d informational (%r)" % (noisy, summary))
+    with open(os.path.join(pdir, "diagnose.jsonl"), encoding="utf-8") as fh:
+        recs = [json.loads(x) for x in fh if x.strip()]
+    by_name = {os.path.basename(r["path"]): r for r in recs}
+    drec = by_name.get("decode_errors.mp4", {})
+    check(drec.get("verdict") == "DECODE_ERRORS" and bool(drec.get("decode_lines")),
+          "#571 diagnose.jsonl keeps decode_lines (%r)" % drec.get("decode_lines"))
+    first_line = (drec.get("decode_lines") or [""])[0]
+    with open(os.path.join(pdir, "repair-list.csv"), encoding="utf-8",
+              newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    check(len(rows) == 1 and rows[0]["path"].endswith("decode_errors.mp4"),
+          "#571 repair-list.csv holds only the broken file (%r)"
+          % [r.get("path") for r in rows])
+    check(bool(first_line) and first_line in rows[0].get("findings", ""),
+          "#571 repair-list.csv findings show decoder lines (%r)"
+          % rows[0].get("findings"))
+    if noisy:
+        info_recs = [r for r in recs if r.get("verdict") == "OK"
+                     and r.get("decode_benign_lines")]
+        check(len(info_recs) == noisy
+              and all(r.get("decode_lines") for r in info_recs),
+              "#571 informational OK records keep decode_lines (%d)" % len(info_recs))
+    p = con("report", "--state", state)
+    req(p.returncode == 0, "#571 report rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    rep = json.loads(p.stdout)
+    rep_repair = rep.get("stages", {}).get("repair", {})
+    classes = rep_repair.get("classes") or {}
+    check(classes.get("broken") == 1, "#571 report classes.broken=1 (%r)" % classes)
+    if noisy:
+        check(classes.get("informational") == noisy,
+              "#571 report classes.informational=%d (%r)" % (noisy, classes))
+    samples = rep_repair.get("decode_samples") or []
+    check(any(s.get("verdict") == "DECODE_ERRORS"
+              and first_line in " | ".join(s.get("lines", [])) for s in samples),
+          "#571 report decode_samples show decoder lines (%r)" % samples)
+    p = con("report", "--state", state, "--shareable")
+    req(p.returncode == 0, "#571 shareable report rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    shared = json.loads(p.stdout)
+    sclasses = (shared.get("stages", {}).get("repair", {}) or {}).get("classes") or {}
+    check(sclasses.get("broken") == 1,
+          "#571 shareable report carries class counts (%r)" % sclasses)
+    check("decode_errors.mp4" not in p.stdout and "overread.jpg" not in p.stdout
+          and "multi_hevc.mp4" not in p.stdout,
+          "#571 shareable report has no filenames")
+
+
 def main():
     incr = subprocess.run([sys.executable, "-I",
                            os.path.join(ROOT, "tests", "test_incremental.py")],
@@ -4046,6 +4164,7 @@ def main():
                    test_undo_533_partial_convert, test_undo_533_convert_killed,
                    test_repair_parallel_534,
                    test_repair_list_codec_569,
+                   test_decode_false_positive_571,
                    test_progress_streams_prefixed,
                    test_doctor_merge, test_denylist,
                    test_free_space, test_space_plan, test_photoslibrary_refused,

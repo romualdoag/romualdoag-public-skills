@@ -18,7 +18,12 @@ Symptoms: lower part grey/green, "file is damaged", thumbnail OK but full image 
   ```
   (delete an empty output file if the tag does not exist)
 - `DECODE_ERRORS`: same ffmpeg command; colour shifts after the damaged
-  point usually cannot be fully undone.
+  point usually cannot be fully undone. The first decoder lines are stored in
+  `decode_lines`.
+- `[mjpeg @ ...] overread N` with exit 0 and SOI (`FFD8`) at the start plus EOI
+  (`FFD9`) at the end is informational, not damage (phone JPEGs with embedded
+  extra images): the verdict stays `OK` and the line is kept in `decode_lines` /
+  `decode_warnings`.
 - `jpeginfo -c FILE` is a good second opinion. **Never** use `jpeginfo -d`
   (deletes files).
 
@@ -38,8 +43,11 @@ Copy metadata back: `exiftool -tagsFromFile IN.jpg -all:all -o OUT_meta.jpg OUT.
 ## HEIC / HEIF (iPhone)
 
 Diagnose reports `OK` or `DECODE_ERRORS` for these ISO-BMFF stills (never
-`MISSING_INDEX` and no extension-mismatch/`untrunc` advice). Usually `OK`
-but unsupported on Windows/Android/web. Convert:
+`MISSING_INDEX` and no extension-mismatch/`untrunc` advice). An alphamerge
+"Input frame sizes do not match" failure (auxiliary alpha layer differs by a
+pixel) is a probe artifact: `diagnose.py` retries the still with `-map 0:v:0`
+and keeps the lines as informational. Usually `OK` but unsupported on
+Windows/Android/web. Convert:
 ```bash
 sips -s format jpeg IN.heic --out OUT.jpg           # macOS built-in
 # or: ffmpeg -nostdin -i IN.heic -frames:v 1 OUT.jpg           (recent ffmpeg)

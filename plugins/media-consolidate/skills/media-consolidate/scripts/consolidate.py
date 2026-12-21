@@ -3088,6 +3088,17 @@ def _repair_verdict_classes(diag=None):
     return broken, convert
 
 
+def _repair_row_findings(rec):
+    """Findings text for repair-list.csv: explanation plus first decoder lines."""
+    text = str(rec.get("findings", "") or "")
+    parts = [text] if text else []
+    for line in (rec.get("decode_lines") or [])[:3]:
+        line = str(line)
+        if line and not any(line in p for p in parts):
+            parts.append(line[:300])
+    return " | ".join(parts)[:1000]
+
+
 def do_scan_repair(state, jobs=None):
     """Diagnose every media file, journaling each verdict incrementally.
 
@@ -3135,23 +3146,32 @@ def do_scan_repair(state, jobs=None):
 
     def record_for(path, st, sha, proc):
         verdict, findings = "UNKNOWN", (proc.stdout or "")[-500:]
+        decode_lines, decode_meta = [], {}
         if proc.returncode == 0:
             try:
                 obj = json.loads(proc.stdout or "{}")
                 verdict = obj.get("verdict", "UNKNOWN")
                 findings = obj.get("explanation", obj.get("findings", findings))
+                decode_lines = obj.get("decode_lines") or []
+                for key in ("decode_error_lines", "decode_benign_lines",
+                            "decode_class"):
+                    if key in obj:
+                        decode_meta[key] = obj.get(key)
             except ValueError:
                 pass
         else:
             verdict = "ERROR"
-        return {"path": path, "size": st.st_size,
-                "mtime": st.st_mtime_ns,
-                "ctime": getattr(st, "st_ctime_ns", 0),
-                "sha256": sha,
-                "mode": REPAIR_MODE,
-                "tools": tools,
-                "verdict": verdict,
-                "findings": findings}
+        rec = {"path": path, "size": st.st_size,
+               "mtime": st.st_mtime_ns,
+               "ctime": getattr(st, "st_ctime_ns", 0),
+               "sha256": sha,
+               "mode": REPAIR_MODE,
+               "tools": tools,
+               "verdict": verdict,
+               "findings": findings,
+               "decode_lines": decode_lines}
+        rec.update(decode_meta)
+        return rec
 
     parallel = jobs > 1 and n_files > 1
     if not parallel:
@@ -3295,6 +3315,7 @@ def do_scan_repair(state, jobs=None):
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, out_path)
+    n_informational = 0
     with open(out_path, encoding="utf-8") as fh:
         for line in fh:
             if line.strip():
@@ -3305,18 +3326,24 @@ def do_scan_repair(state, jobs=None):
                 v = r.get("verdict", "UNKNOWN")
                 counts[v] = counts.get(v, 0) + 1
                 if v == "OK":
+                    if (r.get("decode_benign_lines") or 0) > 0:
+                        n_informational += 1
                     continue
                 if v in transcode_verdicts:
                     transcode_rows.append(r)
                 elif v in broken_verdicts or v != "OK":
                     broken_rows.append(r)
     n_broken, n_transcode = len(broken_rows), len(transcode_rows)
+    classes = {"broken": n_broken, "transcode": n_transcode,
+               "informational": n_informational}
     with open(os.path.join(pdir, "summary.txt"), "w", encoding="utf-8") as fh:
         fh.write("repair diagnose: %d files\n" % sum(counts.values()))
         for verdict in sorted(counts):
             fh.write("  %s: %d\n" % (verdict, counts[verdict]))
         fh.write("%s broken, %s valid but not widely playable (convert handles them)\n"
                  % (format(n_broken, ","), format(n_transcode, ",")))
+        fh.write("%s informational (benign decoder noise, not damage)\n"
+                 % format(n_informational, ","))
     for name, list_rows in (("repair-list.csv", broken_rows),
                             ("transcode-list.csv", transcode_rows)):
         with open(os.path.join(pdir, name), "w", encoding="utf-8",
@@ -3325,20 +3352,20 @@ def do_scan_repair(state, jobs=None):
             w.writerow(["path", "verdict", "findings"])
             for r in list_rows:
                 w.writerow([r["path"], r["verdict"],
-                            str(r.get("findings", ""))[:200]])
+                            _repair_row_findings(r)])
     rec = state["stages"].setdefault("repair", {})
     rec["scan"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                    "plan": os.path.join("plans", PLAN_SUBDIR["repair"], "diagnose.jsonl"),
                    "plan_sha256": sha256_file(out_path),
                    "input_fingerprint": input_fingerprint(roots),
                    "tool_versions": tool_versions(),
-                   "counts": counts}
+                   "counts": counts, "classes": classes}
     set_status(state, "repair", "scanned")
     mark_later_scanned_stale(state, "repair")
     print("repair: %d files diagnosed, %s broken, %s valid but not widely playable "
-          "(convert handles them) (see repair-list.csv / transcode-list.csv)"
+          "(convert handles them), %s informational (see repair-list.csv / transcode-list.csv)"
           % (sum(counts.values()), format(n_broken, ","),
-             format(n_transcode, ",")))
+             format(n_transcode, ","), format(n_informational, ",")))
 
 
 def do_dryrun_repair(state):
@@ -3537,6 +3564,34 @@ def repair_exclude_list(state):
 
     n = sum(1 for r in rows[1:] if counts_row(r))
     return n, (cand if n else None)
+
+
+def repair_decode_samples(state, limit=20):
+    """First decoder lines per diagnosed file for the final report (no paths)."""
+    p = os.path.join(plan_dir(state, "repair"), "diagnose.jsonl")
+    out = []
+    try:
+        with open(p, encoding="utf-8", errors="backslashreplace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                lines = r.get("decode_lines") or []
+                v = r.get("verdict", "UNKNOWN")
+                if not lines or v in ("SKIPPED", "ERROR"):
+                    continue
+                out.append({"verdict": v,
+                            "class": "informational" if v == "OK" else "real",
+                            "lines": [str(x)[:300] for x in lines[:3]]})
+                if len(out) >= limit:
+                    break
+    except (OSError, ValueError):
+        return []
+    return out
 
 
 def sibling_scan_argv(state, stage, extra_opts):
@@ -5358,6 +5413,8 @@ def shareable_report(state):
         scan = rec.get("scan", {})
         if isinstance(scan.get("counts"), dict):
             info["scan_counts"] = dict(scan["counts"])
+        if isinstance(scan.get("classes"), dict):
+            info["classes"] = dict(scan["classes"])
         social = scan.get("social")
         if isinstance(social, dict):
             sinfo = {}
@@ -5404,6 +5461,8 @@ def stage_counts_for_report(state, stage):
     counts = rec.get("scan", {}).get("counts")
     if isinstance(counts, dict):
         out["scan_counts"] = counts
+    if isinstance(rec.get("scan", {}).get("classes"), dict):
+        out["classes"] = rec["scan"]["classes"]
     if isinstance(rec.get("scan", {}).get("social"), dict):
         out["social"] = rec["scan"]["social"]
     if isinstance(rec.get("apply", {}).get("counts"), dict):
@@ -5460,6 +5519,9 @@ def cmd_report(args):
             "count": n_first, "list": first_rel,
             "hint": "rescan dedup/organize/sensitive/convert with "
                     "--exclude-list %s to hold the broken files out (repair-first, explicit)" % first_rel}
+    samples = repair_decode_samples(state)
+    if samples:
+        rep["stages"]["repair"]["decode_samples"] = samples
     rep["space_used"] = space_used_report(state)
     released = _released_total(state)
     if released:

@@ -26,11 +26,23 @@ Verdict codes (see references/*.md for the matching playbook):
     MISSING_INDEX      MP4/MOV with media data but no 'moov' atom (recording
                        interrupted) -> needs untrunc + a healthy reference file
     TRUNCATED          file ends early (container sizes / offsets point past EOF)
-    DECODE_ERRORS      container is fine, bitstream has damaged packets
+    DECODE_ERRORS      container is fine, bitstream has damaged packets at the
+                       strict decoder check (-err_detect crccheck+bitstream+buffer)
     BAD_HEADER         header fields wrong (e.g. WAV/RIFF size), payload intact
     ZEROED             file is (almost) all zero bytes -> nothing to repair here,
                        recover from the original medium/backups instead
     NOT_MEDIA          unknown signature / ffprobe cannot identify the file
+
+Muxer/probe-only stderr noise is not damage (REPAIR-DECODE-FP #571): the null
+muxer's non-monotonic dts warnings, `[mjpeg] overread` with exit 0 and intact
+SOI/EOI markers (embedded preview data), and HEIC alphamerge size mismatches
+(retried with -map 0:v:0 for stills). Those lines stay in the record as
+informational (`decode_warnings`/`decode_benign_lines`/`decode_class`) and the
+verdict stays OK; real decoder-origin lines remain DECODE_ERRORS. The JSON
+record stores `decode_lines` (up to 8 unique scrubbed lines, truncated),
+`decode_error_lines`, `decode_benign_lines`, `decode_errors_sample`,
+`decode_warnings`, `decode_class`, `decode_strictness`, `decode_audio_only`
+and `decode_retry` when a still was re-decoded without the alpha layer.
 """
 import json
 import os
@@ -75,6 +87,30 @@ _ZERO_SUSPECT = 0.05
 # finding was recorded. Video always decodes (temporal damage is the common
 # case) and so does audio (cheap, and bit damage is only visible in decode).
 STILL_SIGS = {"jpeg", "png", "gif", "tiff", "heic", "avif", "webp", "bmp"}
+
+# Decoder stderr classification (REPAIR-DECODE-FP #571): only real decoder
+# failures are DECODE_ERRORS. The record keeps the first lines (deduplicated,
+# truncated, scrubbed) so repair-list.csv/report can be triaged without a
+# second ffmpeg pass.
+DECODE_LINES_MAX = 8
+DECODE_LINE_CHARS = 300
+DECODE_STRICTNESS = "-err_detect crccheck+bitstream+buffer"
+# Muxer/probe-only noise: the null muxer complaining about equal consecutive
+# dts on playable multi-stream files, ffmpeg's auto-inserted alphamerge filter
+# on HEIC stills whose auxiliary layer differs by a pixel, and the mjpeg
+# decoder walking embedded preview data (only benign with exit 0 and SOI/EOI).
+MUXER_DTS_RE = re.compile(
+    r"^\[(?:out#[^\]\s]*/)?null @ 0xADDR\] .*non monotonically increasing dts to muxer\b")
+ALPHAMERGE_RE = re.compile(
+    r"^\[Parsed_alphamerge_\d+ @ 0xADDR\] Input frame sizes do not match\b")
+MJPEG_OVERREAD_RE = re.compile(r"^\[mjpeg @ 0xADDR\] overread \d+\b")
+# Decoder tags whose errors mean only the audio stream is damaged (video
+# decoded cleanly -> copy video, re-encode audio).
+AUDIO_DECODERS = {
+    "aac", "aac_at", "aac_fixed", "ac3", "eac3", "alac", "dca", "truehd",
+    "flac", "mp3", "mp3adu", "mp3adufloat", "mp3float", "mp3on4",
+    "mp3on4float", "opus", "libopus", "vorbis", "libvorbis", "wmav1", "wmav2",
+}
 
 
 def run(cmd, timeout=600):
@@ -252,16 +288,134 @@ def ffprobe(path):
     return rc, data, err.strip()
 
 
-def decode_test(path, full):
+def decode_test(path, full, map_first=False):
     # strict error detection: without it, e.g. the MP3 decoder conceals damage silently
     cmd = ["ffmpeg", "-nostdin", "-hide_banner", "-v", "error",
            "-err_detect", "crccheck+bitstream+buffer", "-i", path]
     if not full:
         cmd += ["-t", "600"]  # first 10 minutes is plenty for triage
+    if map_first:
+        # HEIC/AVIF stills with an auxiliary alpha layer of a different size
+        # break the auto-inserted alphamerge graph; decode only the primary
+        # video stream and retry before calling it a decode error.
+        cmd += ["-map", "0:v:0"]
     cmd += ["-f", "null", "-"]
     rc, _, err = run(cmd, timeout=3600)
-    lines = [_scrub(l) for l in err.splitlines() if l.strip()]
+    lines = [_scrub_decode(l, path) for l in err.splitlines() if l.strip()]
     return rc, lines
+
+
+def _scrub_decode(line, path):
+    """Scrub addresses and the diagnosed path (ffmpeg may echo it) for storage."""
+    line = _scrub(line)
+    if path:
+        for p in (path, os.path.abspath(path)):
+            if p:
+                line = line.replace(p, "FILE")
+    return line
+
+
+def _decode_lines_store(lines, max_n=DECODE_LINES_MAX):
+    """First max_n unique lines, each truncated (stable across runs/OS)."""
+    out, seen = [], set()
+    for line in lines or []:
+        line = (line or "").strip()[:DECODE_LINE_CHARS]
+        if not line or line in seen:
+            continue
+        seen.add(line)
+        out.append(line)
+        if len(out) >= max_n:
+            break
+    return out
+
+
+def _line_decoder(line):
+    """Decoder tag of an ffmpeg log line (`[aac @ 0xADDR]`, `[aist#0:1/aac @ ...]`)."""
+    m = re.match(r"^\[([^\]\s]+) @ 0xADDR\]", line or "")
+    if not m:
+        return ""
+    tag = m.group(1)
+    if "/" in tag:
+        tag = tag.rsplit("/", 1)[1]
+    if tag.startswith("dec:"):
+        tag = tag[4:]
+    return tag
+
+
+def _jpeg_markers_ok(path, sig):
+    """SOI at the start and EOI at the end (JPEG); embedded JPEG for HEIC/AVIF.
+
+    The `[mjpeg] overread` line is only informational when ffmpeg exits 0 and
+    the markers prove the main image (or the embedded preview) is intact
+    (REPAIR-DECODE-FP #571).
+    """
+    try:
+        if sig == "jpeg":
+            if os.path.getsize(path) < 4:
+                return False
+            with open(path, "rb") as f:
+                if f.read(2) != b"\xff\xd8":
+                    return False
+                f.seek(-2, os.SEEK_END)
+                return f.read(2) == b"\xff\xd9"
+        seen_soi, prev = False, b""
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    return False
+                data = prev + chunk
+                if not seen_soi:
+                    i = data.find(b"\xff\xd8")
+                    if i < 0:
+                        prev = data[-1:]
+                        continue
+                    seen_soi = True
+                    data = data[i + 2:]
+                if b"\xff\xd9" in data:
+                    return True
+                prev = data[-1:]
+    except OSError:
+        return False
+
+
+def _audio_only_errors(lines):
+    """True when every tagged line is from an audio decoder (video clean)."""
+    tags = [_line_decoder(l) for l in lines]
+    audio = [t for t in tags if t in AUDIO_DECODERS or t.startswith("pcm_")]
+    other = [t for t in tags if t and t not in AUDIO_DECODERS
+             and not t.startswith("pcm_")]
+    return bool(audio) and not other
+
+
+def classify_decode_lines(lines, rc, sig, path):
+    """Split scrubbed stderr lines into (real, benign, classes).
+
+    Real decoder-origin lines stay errors; muxer/probe-only noise is benign.
+    An overread line is benign only with exit 0 AND intact SOI/EOI markers.
+    A non-zero exit with no real line is never OK (synthetic error line).
+    """
+    real, benign, classes = [], [], {}
+    overread_ok = rc == 0 and _jpeg_markers_ok(path, sig)
+    for line in lines or []:
+        if MUXER_DTS_RE.search(line):
+            benign.append(line)
+            kind = "muxer_dts"
+        elif ALPHAMERGE_RE.search(line):
+            benign.append(line)
+            kind = "alphamerge"
+        elif MJPEG_OVERREAD_RE.search(line) and overread_ok:
+            benign.append(line)
+            kind = "mjpeg_overread"
+        else:
+            real.append(line)
+            kind = "decoder"
+        classes[kind] = classes.get(kind, 0) + 1
+    if rc != 0 and not real:
+        real = list(lines) or ["ffmpeg exited with code %s" % rc]
+        classes = {"decoder": len(real)}
+        benign = []
+    return real, benign, {k: v for k, v in classes.items() if v}
 
 
 def _scrub(line):
@@ -468,13 +622,55 @@ def main():
                                                 "bad_header", "png_errors")))
     if skip_decode:
         r["decode_skipped"] = True
-        drc, errs = 0, []
+        decode_ran = False
+        drc, raw_lines, rlines, retry = 0, [], [], None
+        real_errs, benign_lines, classes = [], [], {}
     else:
         if "--fast" in flags:
             r["decode_skipped"] = False
-        drc, errs = decode_test(path, "--full" in flags)
-    r["decode_error_lines"] = len(errs)
-    r["decode_errors_sample"] = errs[:8]
+        decode_ran = True
+        drc, raw_lines = decode_test(path, "--full" in flags)
+        rlines, retry = [], None
+        if sig in STILL_SIGS and any(ALPHAMERGE_RE.search(l) for l in raw_lines):
+            # Probe artifact on HEIC stills: retry the primary video stream
+            # without the auxiliary alpha layer before calling it an error.
+            retry = "-map 0:v:0"
+            rrc, rlines = decode_test(path, "--full" in flags, map_first=True)
+            r_real, r_benign, r_classes = classify_decode_lines(
+                rlines, rrc, sig, path)
+            real_errs = r_real
+            benign_lines = list(raw_lines) + list(r_benign)
+            classes = {"alphamerge": len(raw_lines)}
+            for k, v in r_classes.items():
+                classes[k] = classes.get(k, 0) + v
+            drc = rrc
+        else:
+            real_errs, benign_lines, classes = classify_decode_lines(
+                raw_lines, drc, sig, path)
+        if retry:
+            r["decode_retry"] = retry
+    all_lines = list(raw_lines) + list(rlines)
+    r["decode_lines"] = _decode_lines_store(all_lines)
+    r["decode_error_lines"] = len(real_errs)
+    r["decode_benign_lines"] = len(benign_lines)
+    r["decode_errors_sample"] = _decode_lines_store(real_errs)
+    r["decode_warnings"] = _decode_lines_store(benign_lines)
+    if decode_ran:
+        r["decode_exit"] = drc
+        r["decode_strictness"] = DECODE_STRICTNESS
+        r["decode_class"] = ("real" if real_errs else
+                             "informational" if benign_lines else "clean")
+        r["decode_audio_only"] = bool(real_errs) and _audio_only_errors(real_errs)
+        if classes:
+            r["decode_classes"] = classes
+    else:
+        r["decode_class"] = "skipped"
+    if real_errs:
+        for line in r["decode_errors_sample"][:3]:
+            find("decoder: " + line)
+    elif benign_lines:
+        for line in r["decode_warnings"][:3]:
+            find("decoder noise (informational, not damage): " + line)
 
     # ---- compatibility --------------------------------------------------
     incompatible = []
@@ -512,11 +708,22 @@ def main():
         r["next_steps"] = ["remux what is readable: references/video.md#truncated "
                            "(or images.md / audio.md for those types)",
                            "the missing tail cannot be recreated - look for a complete copy"]
-    elif len(errs) > 0:
-        r["verdict"], r["explanation"] = "DECODE_ERRORS", (
-            f"container is readable but the decoder reported {len(errs)} error line(s)")
-        r["next_steps"] = ["remux with error tolerance first, re-encode only if needed: "
-                           "references/video.md#decode-errors (images.md / audio.md for those)"]
+    elif r.get("decode_error_lines", 0) > 0:
+        n = r["decode_error_lines"]
+        expl = (f"container is readable but the decoder reported {n} error line(s) "
+                f"at {DECODE_STRICTNESS}")
+        if r.get("decode_audio_only"):
+            expl += " (audio stream only; video decoded cleanly)"
+        r["verdict"], r["explanation"] = "DECODE_ERRORS", expl
+        steps = []
+        if r.get("decode_audio_only"):
+            steps.append("copy the video and re-encode only the audio: "
+                         "ffmpeg -nostdin -err_detect ignore_err -i IN -map 0:v? -c:v copy "
+                         "-map 0:a? -c:a aac -b:a 192k OUT.mp4 "
+                         "(references/audio.md#decode-errors)")
+        steps.append("remux with error tolerance first, re-encode only if needed: "
+                     "references/video.md#decode-errors (images.md / audio.md for those)")
+        r["next_steps"] = steps
     elif r.get("bad_header") or r.get("png_errors"):
         r["verdict"], r["explanation"] = "BAD_HEADER", (
             "payload decodes, but header/checksum fields are wrong - strict players may refuse it")
@@ -548,9 +755,16 @@ def report(r, flags):
     for s in r["streams"]:
         print("stream:     " + ", ".join(f"{k}={v}" for k, v in s.items() if v is not None))
     if "decode_error_lines" in r:
-        print(f"decode:     {r['decode_error_lines']} error line(s)")
-        for l in r.get("decode_errors_sample", []):
+        extra = (f", {r['decode_benign_lines']} informational line(s)"
+                 if r.get("decode_benign_lines") else "")
+        print(f"decode:     {r['decode_error_lines']} error line(s){extra}")
+        for l in r.get("decode_errors_sample", [])[:3]:
             print("            " + l[:160])
+        if not r.get("decode_error_lines"):
+            for l in r.get("decode_warnings", [])[:3]:
+                print("            (info) " + l[:160])
+        if r.get("decode_retry"):
+            print(f"retry:      {r['decode_retry']} (still image without alpha layer)")
     if r.get("apple_avfoundation") is not None:
         print(f"apple:      {json.dumps(r['apple_avfoundation'])}")
     for f in r["findings"]:

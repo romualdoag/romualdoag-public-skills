@@ -7,9 +7,9 @@ Usage:
                      [--incremental] [--since AGE|DATE] [--state-file FILE]
 
 Walks every ROOT, runs diagnose.py on every media file and stores one line per
-file in <DIR>/diagnose.jsonl (path, size, mtime, sha256, verdict, findings),
-plus <DIR>/summary.txt, <DIR>/stats.json and <DIR>/repair-list.csv (non-OK
-files, local only: it contains file names).
+file in <DIR>/diagnose.jsonl (path, size, mtime, sha256, verdict, findings,
+decode_lines), plus <DIR>/summary.txt, <DIR>/stats.json and <DIR>/repair-list.csv (non-OK
+files, local only: it contains file names; findings shows the first decoder lines).
 
 Resumable (the issue #129 bug it fixes): a previous diagnose.jsonl line whose
 file identity (size, mtime, ctime, inode, device), flags (mode, apple) and
@@ -716,10 +716,18 @@ def main():
     counts: dict = {}
     for rec in ordered:
         counts[rec.get("verdict", "?")] = counts.get(rec.get("verdict", "?"), 0) + 1
+    n_incompat = counts.get("INCOMPATIBLE_CODEC", 0)
+    n_broken = sum(v for k, v in counts.items()
+                   if k not in ("OK", "SKIPPED", "INCOMPATIBLE_CODEC"))
+    n_informational = sum(1 for rec in ordered
+                          if rec.get("verdict") == "OK"
+                          and (rec.get("decode_benign_lines") or 0) > 0)
+    classes = {"broken": n_broken, "informational": n_informational,
+               "valid_but_not_playable": n_incompat}
     stats = {"roots": [os.path.abspath(r) for r in roots], "total": total,
              "diagnosed": diagnosed, "reused": reused, "cache_hits": cache_hits,
              "skipped_placeholder": skipped_ph, "skipped_fresh": skipped_fresh,
-             "verdicts": counts, "jobs": jobs,
+             "verdicts": counts, "classes": classes, "jobs": jobs,
              "mode": "fast" if opt.get("fast") else ("full" if opt.get("full") else "default"),
              "min_age_min": min_age,
              "elapsed_s": round(time.time() - t0, 1)}
@@ -749,6 +757,9 @@ def main():
                  f"({stats['mode']}, {jobs} jobs)\n")
         for v in sorted(counts):
             fh.write(f"  {v:16s} {counts[v]}\n")
+        fh.write(f"  {'broken (real)':16s} {n_broken}\n")
+        fh.write(f"  {'informational':16s} {n_informational}\n")
+        fh.write(f"  {'valid (codec)':16s} {n_incompat}\n")
         fh.write(f"  {'diagnosed':16s} {diagnosed}\n")
         fh.write(f"  {'resumed (prev run)':16s} {reused}\n")
         fh.write(f"  {'cache hits':16s} {cache_hits}\n")
@@ -764,9 +775,13 @@ def main():
         w.writerow(["path", "verdict", "size", "sha256", "findings"])
         for rec in ordered:
             if rec.get("verdict") not in ("OK", "SKIPPED"):
+                parts = list(rec.get("findings", []) or [])
+                for line in (rec.get("decode_lines") or [])[:3]:
+                    if line and not any(line in p for p in parts):
+                        parts.append(line)
                 w.writerow([rec.get("path"), rec.get("verdict"), rec.get("size"),
                             rec.get("sha256", ""),
-                            " | ".join(rec.get("findings", []) or [])[:2000]])
+                            " | ".join(parts)[:2000]])
     print(f"wrote {out} ({total} files: {diagnosed} diagnosed, {reused} resumed, "
           f"{cache_hits} cache hits, {skipped_ph + skipped_fresh} skipped)")
 

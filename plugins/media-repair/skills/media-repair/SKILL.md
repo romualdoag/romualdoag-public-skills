@@ -83,6 +83,7 @@ Mac/iPhone. `--full` decodes the whole file (default: first 10 minutes).
 no decode for still images with clean structural checks (videos, audio and
 suspect files still decode fully, so verdicts are unchanged). `--json` prints
 the machine-readable object instead of the human summary.
+Decoder stderr is classified: muxer/probe noise (null-muxer non-monotonic dts, `[mjpeg] overread` with exit 0 and intact SOI/EOI, HEIC alphamerge retried with `-map 0:v:0`) is informational and kept in `decode_lines`/`decode_warnings`; only real decoder lines make `DECODE_ERRORS` (the strict check is named in the verdict). `decode_lines` stores the first 8 unique scrubbed lines; an audio-only error adds the copy-video/re-encode-audio recipe.
 
 The last line is `VERDICT: <CODE>`. Pick the playbook:
 
@@ -106,9 +107,9 @@ python3 -I scripts/scan.py WORK/... --out plans/01-repair [--full | --fast] [--a
 ```
 Runs `diagnose.py` on every image/video file (`MEDIA_EXT` in `scripts/medialib.py`)
 plus audio files (`mp3`/`wav`/`flac`/`m4a`/`ogg`, triaged by `diagnose.py`) and writes `diagnose.jsonl` (one line
-per file: path, size, mtime, verdict, findings - plus sha256/mode for diagnosed files) plus `summary.txt`,
+per file: path, size, mtime, verdict, findings, decode_lines - plus sha256/mode for diagnosed files) plus `summary.txt`,
 `stats.json` and `repair-list.csv` (non-OK, non-skipped files, local only: it contains
-file names). Re-running is cheap and safe:
+file names; findings shows the first 1-3 decoder lines). Re-running is cheap and safe:
 - **resume**: every completed unit is appended to the journal (flush + fsync)
   as its walk-order turn commits (parallel workers buffer completions and
   commit head-of-line first, so the append order is deterministic for any

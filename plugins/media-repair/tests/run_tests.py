@@ -1778,7 +1778,8 @@ def test_fast_jsonl_gate(w):
                 full = diag_env(cp, False)
                 fast = diag_env(cp, True)
                 if (full.get("verdict") == "DECODE_ERRORS"
-                        and not full.get("findings")
+                        and all(str(f).startswith("decoder")
+                                for f in full.get("findings", []))
                         and fast.get("verdict") == "OK"
                         and fast.get("decode_skipped") is True
                         and (full.get("zero_ratio") or 0) < 0.05):
@@ -1849,6 +1850,251 @@ def test_fast_jsonl_gate(w):
                             and open(orig2, "rb").read() == open(fixed2, "rb").read()))
     except Exception as e:  # noqa: BLE001
         results.append(("fast-jsonl gate (%s)" % e, False))
+    return results
+
+
+def test_decode_false_positive_571(w):
+    """#571: only real decoder failures are DECODE_ERRORS; decode_lines stored.
+
+    Fail-before: origin/main counts every ffmpeg stderr line as an error, so
+    the null-muxer dts warning (multi-stream HEVC), the JPEG `[mjpeg] overread`
+    with exit 0 and SOI/EOI, and the HEIC alphamerge probe artifact all become
+    DECODE_ERRORS; no decode_lines field exists in the record.
+    """
+    import contextlib
+    import csv
+    import importlib.util as _ilu
+    import io
+    import struct as _st
+    results = []
+    d = os.path.join(w, "decode-fp-571")
+    os.makedirs(d, exist_ok=True)
+    try:
+        spec = _ilu.spec_from_file_location("media_repair_diagnose_571", DIAG)
+        mod = _ilu.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        # 1) multi-stream HEVC with equal consecutive dts -> only [null @] noise
+        enc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"],
+                             capture_output=True, text=True)
+        multi = None
+        if "libx265" not in (enc.stdout or ""):
+            results.append(("571 hevc dts noise: skipped (no libx265)", None))
+        else:
+            dup = os.path.join(d, "dup_hevc.mp4")
+            sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2",
+                     "-vf", "setpts='if(gte(N,10),PTS-0.1/TB,PTS)'",
+                     "-fps_mode", "passthrough", "-c:v", "libx265",
+                     "-x265-params", "log-level=error", "-pix_fmt", "yuv420p",
+                     "-tag:v", "hvc1", dup])
+            multi = os.path.join(d, "multi_hevc.mp4")
+            sh(FF + ["-i", dup, "-i", dup, "-i", dup, "-i", dup,
+                     "-map", "0:v", "-map", "1:v", "-map", "2:v", "-map", "3:v",
+                     "-c", "copy", multi])
+            got = diagnose(multi)
+            fast = diagnose_fast(multi)
+            lines = " | ".join(got.get("decode_lines", []))
+            ok = (got.get("verdict") == "OK" and fast.get("verdict") == "OK"
+                  and got.get("decode_error_lines") == 0
+                  and got.get("decode_benign_lines", 0) > 0
+                  and "non monotonically increasing dts" in lines
+                  and got.get("decode_class") == "informational")
+            results.append(("571 hevc dts noise: OK informational, fast/full parity", ok))
+
+        # 2) JPEG overread: exit 0 with SOI at start and EOI at end
+        base = os.path.join(d, "base.jpg")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=320x240", "-frames:v", "1",
+                 "-q:v", "2", base])
+        raw = open(base, "rb").read()
+        over = None
+        for cut_n in (5, 20, 500, 1000):
+            cp = os.path.join(d, "overread.jpg")
+            open(cp, "wb").write(raw[:-2 - cut_n] + raw[-2:])
+            pr = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error",
+                                 "-err_detect", "crccheck+bitstream+buffer",
+                                 "-i", cp, "-f", "null", "-"],
+                                capture_output=True, text=True)
+            err = pr.stderr or ""
+            if (pr.returncode == 0 and "overread" in err
+                    and "error" not in err.replace("overread", "")):
+                over = cp
+                break
+        if over is None:
+            results.append(("571 jpeg overread: skipped (ffmpeg did not emit overread)", None))
+        else:
+            got = diagnose(over)
+            fast = diagnose_fast(over)
+            lines = " | ".join(got.get("decode_lines", []))
+            ok = (got.get("verdict") == "OK" and fast.get("verdict") == "OK"
+                  and got.get("decode_error_lines") == 0
+                  and got.get("decode_benign_lines", 0) > 0
+                  and "overread" in lines
+                  and "decoder noise (informational" in " | ".join(got.get("findings", [])))
+            results.append(("571 jpeg overread exit0 SOI/EOI: OK informational", ok))
+            trail = os.path.join(d, "overread_trailing.jpg")
+            open(trail, "wb").write(raw[:-2 - 5] + raw[-2:] + b"\x00")
+            real_t, benign_t, _ = mod.classify_decode_lines(
+                ["[mjpeg @ 0xADDR] overread 8"], 0, "jpeg", trail)
+            results.append(("571 jpeg overread without EOI at end stays DECODE_ERRORS",
+                            bool(real_t) and not benign_t))
+            real_r, benign_r, _ = mod.classify_decode_lines(
+                ["[mjpeg @ 0xADDR] overread 8"], 1, "jpeg", over)
+            results.append(("571 jpeg overread with non-zero exit stays DECODE_ERRORS",
+                            bool(real_r) and not benign_r))
+
+        # 3) HEIC alphamerge aux layer 1px off: retry with -map 0:v:0
+        def box(typ, payload=b""):
+            return _st.pack(">I", len(payload) + 8) + typ + payload
+
+        heic = os.path.join(d, "aux_layer.heic")
+        open(heic, "wb").write(
+            box(b"ftyp", b"heic\x00\x00\x00\x00mif1heic")
+            + box(b"meta", b"\x00" * 16) + box(b"mdat", b"\x00" * 64))
+        probe_json = json.dumps({
+            "streams": [{"index": 0, "codec_type": "video", "codec_name": "hevc",
+                         "width": 2738, "height": 3650}],
+            "format": {"format_name": "mov,mp4,m4a,3gp,3g2,mj2", "duration": "0.04"}})
+
+        def run_stub(retry_err=""):
+            calls = []
+
+            def fake_run(cmd, timeout=600):
+                calls.append(list(cmd))
+                if cmd and cmd[0] == "ffprobe":
+                    return 0, probe_json, ""
+                if "-map" in cmd and "0:v:0" in cmd:
+                    return 0, "", retry_err
+                return 22, "", (
+                    "[Parsed_alphamerge_0 @ 0x7f1234567890] Input frame sizes do not "
+                    "match (2738x3650 vs 2738x3651)\nFailed to configure output pad\n")
+            return fake_run, calls
+
+        def run_main(fake_run):
+            old_run, old_argv = mod.run, mod.sys.argv
+            mod.run, mod.sys.argv = fake_run, ["diagnose.py", heic, "--json"]
+            buf = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(buf):
+                    mod.main()
+            finally:
+                mod.run, mod.sys.argv = old_run, old_argv
+            return json.loads(buf.getvalue())
+
+        fake_run, calls = run_stub()
+        got = run_main(fake_run)
+        ok = (got.get("verdict") == "OK"
+              and got.get("decode_retry") == "-map 0:v:0"
+              and got.get("decode_error_lines") == 0
+              and got.get("decode_benign_lines", 0) >= 1
+              and "Input frame sizes do not match" in " | ".join(got.get("decode_lines", []))
+              and any("-map" in c and "0:v:0" in c for c in calls))
+        results.append(("571 heic alphamerge aux 1px: retried with -map 0:v:0 -> OK", ok))
+        fake_run2, _ = run_stub("[hevc @ 0x7f1234567890] Could not find ref with POC 3\n")
+        g2 = run_main(fake_run2)
+        results.append(("571 heic alphamerge retry with real hevc error stays DECODE_ERRORS",
+                        g2.get("verdict") == "DECODE_ERRORS"
+                        and "Could not find ref with POC" in " | ".join(g2.get("decode_lines", []))))
+
+        # 4) real damaged packets + damaged AAC only (audio stream, clean video)
+        dmg_dir = os.path.join(d, "dmg")
+        os.makedirs(dmg_dir, exist_ok=True)
+        bad = fx_decode_errors(dmg_dir)
+        got = diagnose(bad)
+        ok = (got.get("verdict") == "DECODE_ERRORS"
+              and got.get("decode_error_lines", 0) > 0
+              and 1 <= len(got.get("decode_lines", [])) <= 8
+              and len(got.get("decode_errors_sample", [])) <= 8
+              and "-err_detect crccheck+bitstream+buffer" in got.get("explanation", "")
+              and any(f.startswith("decoder: ") for f in got.get("findings", [])))
+        results.append(("571 damaged packets: DECODE_ERRORS names strictness + lines", ok))
+
+        vid = os.path.join(d, "_vid.mp4")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=3",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", vid])
+        aud = os.path.join(d, "_aud.m4a")
+        sh(FF + ["-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+                 "-c:a", "aac", "-b:a", "128k", aud])
+        ad = bytearray(open(aud, "rb").read())
+        rnd = random.Random(4)
+        base_i = int(len(ad) * 0.4)
+        for i in range(2000):
+            ad[base_i + i * 3 % (len(ad) - base_i)] = rnd.randrange(256)
+        bad_aud = os.path.join(d, "_bad.m4a")
+        open(bad_aud, "wb").write(ad)
+        bad_audio = os.path.join(d, "bad_audio.mp4")
+        sh(FF + ["-i", vid, "-i", bad_aud, "-map", "0:v", "-map", "1:a",
+                 "-c", "copy", bad_audio])
+        got = diagnose(bad_audio)
+        ok = (got.get("verdict") == "DECODE_ERRORS"
+              and got.get("decode_audio_only") is True
+              and "audio stream only" in got.get("explanation", "")
+              and "-err_detect crccheck+bitstream+buffer" in got.get("explanation", "")
+              and got.get("decode_error_lines", 0) > 0
+              and any("aac" in l for l in got.get("decode_lines", []))
+              and any("copy the video" in s for s in got.get("next_steps", [])))
+        results.append(("571 damaged AAC only: DECODE_ERRORS + copy-video recipe + lines", ok))
+        real, benign, classes = mod.classify_decode_lines(
+            ["[aac @ 0xADDR] TNS filter order 18 is greater than maximum 12.",
+             "[aist#0:0/aac @ 0xADDR] [dec:aac @ 0xADDR] Error submitting packet "
+             "to decoder: Invalid data found when processing input"],
+            0, "mp4", bad_audio)
+        results.append(("571 AAC TNS/Invalid data lines stay real decoder errors",
+                        len(real) == 2 and not benign
+                        and classes.get("decoder") == 2))
+        real2, _, _ = mod.classify_decode_lines(
+            ["[aac @ 0xADDR] TNS filter order 18 is greater than maximum 12.",
+             "Error submitting packet to decoder: Invalid data found when processing input"],
+            0, "mp4", bad_audio)
+        results.append(("571 audio-only class accepts untagged packet error line",
+                        mod._audio_only_errors(real2) is True))
+
+        # 5) decode_lines dedupe / max / truncate
+        long_line = "[mjpeg @ 0xADDR] " + "x" * 500
+        stored = mod._decode_lines_store(
+            ["a", "a", "b", long_line] + ["l%d" % i for i in range(20)])
+        results.append(("571 decode_lines dedupe/max/truncate",
+                        len(stored) <= 8 and len(stored) == len(set(stored))
+                        and stored.count("a") == 1
+                        and all(len(x) <= 300 for x in stored)))
+
+        # 6) scan journal + repair-list.csv carry decode_lines and class counts
+        scan_src = os.path.join(d, "scan_src")
+        os.makedirs(scan_src, exist_ok=True)
+        shutil.copy(bad, os.path.join(scan_src, "decode_errors.mp4"))
+        if multi:
+            shutil.copy(multi, os.path.join(scan_src, "multi_hevc.mp4"))
+        if over:
+            shutil.copy(over, os.path.join(scan_src, "overread.jpg"))
+        for leaf in os.listdir(scan_src):
+            backdate(os.path.join(scan_src, leaf))
+        out = os.path.join(d, "scan_out")
+        r = run_scan(scan_src, "--out", out, "--jobs", "1", "--min-age", "0",
+                     "--no-cache")
+        ok = r.returncode == 0
+        results.append(("571 scan exits 0", ok))
+        if ok:
+            recs = scan_records(out)
+            dmg_rec = recs.get(os.path.abspath(os.path.join(scan_src, "decode_errors.mp4")), {})
+            with open(os.path.join(out, "repair-list.csv"), encoding="utf-8",
+                      newline="") as fh:
+                rows = list(csv.DictReader(fh))
+            dmg_row = next((x for x in rows if x.get("path", "").endswith(
+                "decode_errors.mp4")), {})
+            first_line = (dmg_rec.get("decode_lines") or [""])[0]
+            results.append(("571 scan journal keeps decode_lines",
+                            bool(dmg_rec.get("decode_lines"))
+                            and dmg_rec.get("decode_class") == "real"))
+            results.append(("571 repair-list.csv findings show decoder lines",
+                            bool(first_line) and first_line in dmg_row.get("findings", "")))
+            summary = open(os.path.join(out, "summary.txt"), encoding="utf-8").read()
+            stats = scan_stats(out)
+            classes = stats.get("classes", {})
+            results.append(("571 scan summary/stats separate broken vs informational",
+                            "broken (real)" in summary and "informational" in summary
+                            and classes.get("broken", 0) >= 1
+                            and classes.get("informational", 0) >= 1))
+    except Exception as e:  # noqa: BLE001
+        results.append(("decode false positive 571 (%s)" % e, False))
     return results
 
 
@@ -2036,6 +2282,13 @@ def main():
     for name, ok in test_fast_jsonl_gate(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    print()
+    for name, ok in test_decode_false_positive_571(w):
+        if ok is None:
+            print(f"SKIP  {name}")
+        else:
+            fails += not ok
+            print(f"{'PASS' if ok else 'FAIL'}  {name}")
     print()
     for name, ok in test_replace(w):
         fails += not ok
