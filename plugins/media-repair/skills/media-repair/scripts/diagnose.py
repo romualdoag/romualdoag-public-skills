@@ -43,6 +43,13 @@ record stores `decode_lines` (up to 8 unique scrubbed lines, truncated),
 `decode_error_lines`, `decode_benign_lines`, `decode_errors_sample`,
 `decode_warnings`, `decode_class`, `decode_strictness`, `decode_audio_only`
 and `decode_retry` when a still was re-decoded without the alpha layer.
+
+A complete JPEG followed by zero/fill padding after its last EOI is not
+TRUNCATED: the bytes through that EOI decode cleanly under the strict flags
+and the tail is only padding, so the verdict is OK with a finding
+`trailing padding after EOI: N bytes` (record field trailing_padding_bytes).
+The file is read once for both the exact zero ratio and the last-EOI/tail
+stats; a JPEG cut mid-scan still has no final EOI and stays TRUNCATED.
 """
 import json
 import os
@@ -278,6 +285,75 @@ def zero_ratio(path, size, sample=False):
     return zeros / total if total else 1.0
 
 
+def _jpeg_scan(path, size, chunk=1 << 20):
+    """One sequential pass over a JPEG: (exact zero ratio, tail info).
+
+    Tracks the last EOI (FFD9) marker and the bytes that follow it. A
+    complete JPEG followed by zero/fill padding is common in phone/Takeout
+    exports; reading the file once here (instead of a zero-ratio pass plus a
+    second scan for the marker) keeps padded files from being read twice.
+    info is None when no EOI exists, else a dict with the last EOI offset and
+    the trailing byte count/zeros/all-same stats.
+    """
+    zeros = 0
+    eoi = None
+    trailing_len = 0
+    trailing_zeros = 0
+    trailing_all_same = True
+    trailing_fill = None
+    prev_ff = False
+    pos = 0
+    with open(path, "rb") as f:
+        while True:
+            buf = f.read(chunk)
+            if not buf:
+                break
+            zeros += buf.count(0)
+            last_in = buf.rfind(b"\xff\xd9")
+            boundary = prev_ff and buf[:1] == b"\xd9"
+            if last_in >= 0 or boundary:
+                if last_in >= 0:
+                    eoi = pos + last_in
+                    start = last_in + 2
+                else:
+                    eoi = pos - 1
+                    start = 1
+                tail = buf[start:]
+                trailing_len = len(tail)
+                trailing_zeros = tail.count(0)
+                trailing_all_same = not tail or tail.count(tail[:1]) == len(tail)
+                trailing_fill = tail[0] if tail else None
+            elif eoi is not None:
+                if trailing_fill is None:
+                    trailing_fill = buf[0]
+                if trailing_all_same and buf.count(bytes((trailing_fill,))) != len(buf):
+                    trailing_all_same = False
+                trailing_len += len(buf)
+                trailing_zeros += buf.count(0)
+            prev_ff = buf[-1:] == b"\xff"
+            pos += len(buf)
+    ratio = (zeros / size) if size else 1.0
+    if eoi is None:
+        return ratio, None
+    return ratio, {"eoi": eoi, "trailing": trailing_len,
+                   "zeros": trailing_zeros, "all_same": trailing_all_same}
+
+
+def _jpeg_trailing_is_padding(info):
+    """True when bytes after the last EOI are zero/fill padding (not image data).
+
+    Allows a few stray non-zero bytes at the start of the tail (real exports
+    have shown 9 non-zero bytes before megabytes of zeros), so the tail is
+    padding when it is one repeated fill byte or >= 99% zero bytes.
+    """
+    n = info.get("trailing", 0)
+    if n <= 0:
+        return False
+    if info.get("all_same"):
+        return True
+    return info.get("zeros", 0) * 100 >= n * 99
+
+
 def ffprobe(path):
     rc, out, err = run(["ffprobe", "-v", "error", "-show_format", "-show_streams",
                         "-of", "json", path], timeout=120)
@@ -500,23 +576,30 @@ def main():
          "streams": [], "verdict": None, "explanation": "", "next_steps": []}
     find = r["findings"].append
 
-    zr = zero_ratio(path, size, sample="--fast" in flags)
-    if "--fast" in flags and (sig in STILL_SIGS or zr > _ZERO_SUSPECT):
-        # The sample can miss a zeroed region outside it (REPAIR-GATES #231):
-        # still images would skip the decode below, so the sampled ratio
-        # would stand unchallenged; any other file with a suspicious sample
-        # gets the exact ratio too, so the ZEROED early-return sees truth.
-        zr = zero_ratio(path, size, sample=False)
+    jpeg_info = None
+    if sig == "jpeg":
+        zr, jpeg_info = _jpeg_scan(path, size)
+    else:
+        zr = zero_ratio(path, size, sample="--fast" in flags)
+        if "--fast" in flags and (sig in STILL_SIGS or zr > _ZERO_SUSPECT):
+            # The sample can miss a zeroed region outside it (REPAIR-GATES #231):
+            # still images would skip the decode below, so the sampled ratio
+            # would stand unchallenged; any other file with a suspicious sample
+            # gets the exact ratio too, so the ZEROED early-return sees truth.
+            zr = zero_ratio(path, size, sample=False)
     r["zero_ratio"] = round(zr, 4)
     r["fast_path"] = "--fast" in flags
-    if size == 0 or zr > 0.98:
+    jpeg_padded = bool(sig == "jpeg" and jpeg_info
+                       and jpeg_info["eoi"] is not None
+                       and _jpeg_trailing_is_padding(jpeg_info))
+    if (size == 0 or zr > 0.98) and not jpeg_padded:
         r["verdict"], r["explanation"] = "ZEROED", (
             "file is empty or (almost) entirely zero bytes; the data is not in this copy")
         r["next_steps"] = ["look for another copy (cloud, backup, original device)",
                            "if the original card/disk still exists: image it with ddrescue, "
                            "then run PhotoRec on the image (references/recovery.md)"]
         return report(r, flags)
-    if zr > 0.30 and size > 65536:
+    if zr > 0.30 and size > 65536 and not jpeg_padded:
         find(f"{zr:.0%} of the bytes are zero - large zero-filled regions suggest "
              "an incomplete download/sync or overwritten sectors")
 
@@ -590,10 +673,19 @@ def main():
             find(f"RIFF header says {riff + 8} bytes, file has {size}")
             r["bad_header"] = True
     if sig == "jpeg":
-        with open(path, "rb") as f:
-            f.seek(max(0, size - 4096))
-            tail = f.read()
-        if b"\xff\xd9" not in tail:
+        info = jpeg_info or {"eoi": -1, "trailing": 0}
+        if info["eoi"] < 0:
+            find("JPEG has no end-of-image marker (FFD9) - file was cut short")
+            r["truncated_by_atoms"] = True
+        elif _jpeg_trailing_is_padding(info):
+            # A complete JPEG followed by zero/fill padding (phone/Takeout
+            # exports): the image decodes; only the tail is padding.
+            n = info["trailing"]
+            find(f"trailing padding after EOI: {n} bytes")
+            r["trailing_padding_bytes"] = n
+        elif info["trailing"] > 4094:
+            # EOI exists only earlier in the file (e.g. an embedded preview)
+            # and is not the end of the decodable scan: keep TRUNCATED.
             find("JPEG has no end-of-image marker (FFD9) - file was cut short")
             r["truncated_by_atoms"] = True
         if shutil.which("jpeginfo"):
@@ -740,6 +832,10 @@ def main():
         r["verdict"], r["explanation"] = "OK", (
             "decodes cleanly with ffmpeg; if a specific app still refuses it, check the "
             "extension, file permissions/quarantine, or iCloud 'download pending' state")
+        if r.get("trailing_padding_bytes"):
+            r["next_steps"] = [
+                "trailing padding is harmless; trim it losslessly if you want a smaller "
+                "file: references/images.md#trailing-data-after-eoi"]
     return report(r, flags)
 
 
