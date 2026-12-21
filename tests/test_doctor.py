@@ -856,8 +856,13 @@ def check_windows_winget_path(fail, tmp):
         fail("doctor[winpath]: winget dirs must make tools ok on MINGW (rc=%s %r err=%r)"
              % (rc, statuses, err[-300:]))
     notes = "\n".join(data.get("notes", []))
-    if "export PATH=" not in notes or ffbin.replace(os.sep, "/") not in notes \
-            or exdir.replace(os.sep, "/") not in notes:
+    def posix_expected(p):
+        q = p.replace(os.sep, "/")
+        if len(q) > 1 and q[1] == ":" and q[0].isalpha():
+            q = "/" + q[0].lower() + q[2:]
+        return q
+    if "export PATH=" not in notes or posix_expected(ffbin) not in notes \
+            or posix_expected(exdir) not in notes:
         fail("doctor[winpath]: notes must print the export PATH line with the added dirs: %r"
              % notes)
 

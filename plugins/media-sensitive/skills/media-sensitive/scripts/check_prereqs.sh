@@ -68,11 +68,20 @@ os="$(my_uname)"
 # available, and export PATH so capability probes and child shells see it.
 win_path_added=""
 win_to_posix() {  # Windows path -> MSYS path; identity off Windows/without cygpath
+  local p="$1"
   if command -v cygpath >/dev/null 2>&1; then
-    cygpath -u "$1" 2>/dev/null || printf '%s' "$1"
-  else
-    printf '%s' "$1"
+    cygpath -u "$p" 2>/dev/null || printf '%s' "$p"
+    return 0
   fi
+  case "$p" in
+    [A-Za-z]:\\*|[A-Za-z]:/*)  # C:\x or C:/x -> /c/x (colon breaks PATH otherwise)
+      local drive="${p%%:*}" rest="${p#*:}"
+      rest="${rest//\\//}"
+      case "$rest" in /*) ;; *) rest="/$rest" ;; esac
+      printf '/%s%s' "$(printf '%s' "$drive" | tr 'A-Z' 'a-z')" "$rest"
+      ;;
+    *) printf '%s' "$p" ;;
+  esac
 }
 win_add_dir() {  # append $1 to PATH when it is an existing dir not already there
   local d="${1%/}"
