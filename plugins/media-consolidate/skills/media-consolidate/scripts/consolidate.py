@@ -641,6 +641,25 @@ def _repair_tools(diag_path):
             "diagnose": digest}
 
 
+def repair_batch_script(state):
+    """Path to media-repair's repair_batch.py, or None when the sibling lacks it.
+
+    Old/stub media-repair installs only have diagnose.py: the repair stage
+    still scans, and degrades to the previous diagnose-only dry-run/apply
+    behavior instead of failing (NEEDED_SCRIPTS stays diagnose.py so doctor
+    stubs keep working).
+    """
+    try:
+        skill_dir = find_skill("media-repair",
+                               state.get("config", {}).get("skills_dirs", []))
+    except (OSError, ValueError, KeyError):
+        return None
+    if not skill_dir:
+        return None
+    p = os.path.join(skill_dir, "scripts", "repair_batch.py")
+    return p if os.path.isfile(p) else None
+
+
 # ----------------------------------------------------------------- siblings
 
 def candidate_skill_dirs(skill, extra_dirs):
@@ -1188,6 +1207,18 @@ def stage_journal_info(state, stage):
             counts["pending"] = len(pending)
         return {"has_work": bool(armed or pending), "counts": counts,
                 "work": n + len(pending), "items": {}}
+    if stage == "repair":
+        live = {}
+        for r in _journal_records(undo_journal_path(state, "repair")):
+            if r.get("op") == "repair" and r.get("status") == "created" \
+                    and r.get("output"):
+                live[r["output"]] = r
+            elif r.get("op") == "undo" and r.get("status") == "undone" \
+                    and r.get("output"):
+                live.pop(r["output"], None)
+        counts = {"fixed": len(live)} if live else {}
+        return {"has_work": bool(live), "counts": counts, "work": len(live),
+                "items": {}}
     return {"has_work": False, "counts": {}, "work": 0, "items": {}}
 
 
@@ -3296,7 +3327,11 @@ def do_scan_repair(state, jobs=None):
                 findings = obj.get("explanation", obj.get("findings", findings))
                 decode_lines = obj.get("decode_lines") or []
                 for key in ("decode_error_lines", "decode_benign_lines",
-                            "decode_class"):
+                            "decode_class", "decode_audio_only",
+                            "decode_classes", "trailing_padding_bytes",
+                            "truncated_by_index", "truncated_by_atoms",
+                            "png_errors", "bad_header", "decode_errors_sample",
+                            "signature", "format", "duration", "streams"):
                     if key in obj:
                         decode_meta[key] = obj.get(key)
             except ValueError:
@@ -3498,6 +3533,18 @@ def do_scan_repair(state, jobs=None):
             for r in list_rows:
                 w.writerow([r["path"], r["verdict"],
                             _repair_row_findings(r)])
+    repair_plan = None
+    rb = repair_batch_script(state)
+    if rb and broken_rows:
+        repair_plan = os.path.join(pdir, "repair-plan.json")
+        py = pick_python(state, "media-repair")
+        proc = run_sibling(state, "repair",
+                           [py, "-I", rb, "plan", "--diagnose", out_path,
+                            "--out", repair_plan])
+        if proc.returncode != 0:
+            eprint("repair plan failed: %s"
+                   % ((proc.stderr or proc.stdout or "")[-500:]))
+            repair_plan = None
     rec = state["stages"].setdefault("repair", {})
     rec["backup_root"] = REPAIR_BACKUP_ROOT
     rec["scan"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -3506,6 +3553,9 @@ def do_scan_repair(state, jobs=None):
                    "input_fingerprint": input_fingerprint(roots, include_takeout_trash(state)),
                    "tool_versions": tool_versions(),
                    "counts": counts, "classes": classes}
+    if repair_plan:
+        rec["scan"]["repair_plan"] = os.path.join(
+            "plans", PLAN_SUBDIR["repair"], "repair-plan.json")
     if trash_info["folders"]:
         rec["scan"]["takeout_trash"] = trash_info
     set_status(state, "repair", "scanned")
@@ -3518,26 +3568,144 @@ def do_scan_repair(state, jobs=None):
 
 def do_dryrun_repair(state):
     pdir = plan_dir(state, "repair")
-    with open(os.path.join(pdir, "diagnose.jsonl"), "rb") as fh:
+    diag_path = os.path.join(pdir, "diagnose.jsonl")
+    plan_path = os.path.join(pdir, "repair-plan.json")
+    dry_path = os.path.join(pdir, "dryrun.txt")
+    rec = state["stages"].setdefault("repair", {})
+    rec.setdefault("backup_root", REPAIR_BACKUP_ROOT)
+    rb = repair_batch_script(state)
+    if rb:
+        py = pick_python(state, "media-repair")
+        if not os.path.isfile(plan_path):
+            proc = run_sibling(state, "repair",
+                               [py, "-I", rb, "plan", "--diagnose", diag_path,
+                                "--out", plan_path])
+            if proc.returncode != 0:
+                eprint("repair plan failed: %s"
+                       % ((proc.stderr or proc.stdout or "")[-1000:]))
+                set_status(state, "repair", "failed")
+                if state.get("_state_dir"):
+                    save_state(state["_state_dir"], state)
+                sys.exit(1)
+        proc = run_sibling(state, "repair",
+                           [py, "-I", rb, "dry-run", "--plan", plan_path,
+                            "--out", dry_path])
+        if proc.returncode == EXIT_STALE:
+            set_status(state, "repair", "stale")
+            if state.get("_state_dir"):
+                save_state(state["_state_dir"], state)
+            eprint("repair: plan is stale; re-run scan repair")
+            sys.exit(EXIT_STALE)
+        if proc.returncode != 0:
+            eprint("repair dry-run failed: %s"
+                   % ((proc.stderr or proc.stdout or "")[-1000:]))
+            set_status(state, "repair", "failed")
+            if state.get("_state_dir"):
+                save_state(state["_state_dir"], state)
+            sys.exit(1)
+        with open(dry_path, "rb") as fh:
+            dry_bytes = fh.read()
+        token = sha256_bytes(primary_bytes(state, "repair") + dry_bytes + b"repair")[:8]
+        rec["dry_run"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "token": token,
+                          "output": os.path.join("plans", PLAN_SUBDIR["repair"],
+                                                 "dryrun.txt")}
+        set_status(state, "repair", "dry-run")
+        out = (proc.stdout or "").rstrip("\n")
+        if out:
+            print(out)
+        if "CONFIRM TOKEN:" not in out:
+            print("CONFIRM TOKEN: %s" % token)
+        return
+    # legacy fallback: a media-repair install without repair_batch.py
+    with open(diag_path, "rb") as fh:
         diag_bytes = fh.read()
-    with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
+    with open(dry_path, "w", encoding="utf-8") as fh:
         fh.write("repair is diagnose-only: fixing is manual, one file at a time,\n"
                  "with the media-repair playbooks. This apply only records that the\n"
                  "list was reviewed; nothing is modified.\n")
-    with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
+    with open(dry_path, "rb") as fh:
         dry_bytes = fh.read()
     token = sha256_bytes(diag_bytes + dry_bytes + b"repair")[:8]
-    rec = state["stages"].setdefault("repair", {})
-    rec.setdefault("backup_root", REPAIR_BACKUP_ROOT)
     rec["dry_run"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "token": token,
                       "output": os.path.join("plans", PLAN_SUBDIR["repair"], "dryrun.txt")}
     set_status(state, "repair", "dry-run")
     print("CONFIRM TOKEN: %s" % token)
 
 
+def repair_journal_counts(state):
+    """fixed/failed/manual counts from plans/01-repair/journal.jsonl (#574)."""
+    p = os.path.join(plan_dir(state, "repair"), "journal.jsonl")
+    latest = {}
+    for r in _read_jsonl_records(p):
+        if r.get("op") == "repair" and r.get("source"):
+            latest[r["source"]] = r
+        elif r.get("op") == "undo" and r.get("status") == "undone" \
+                and r.get("source"):
+            cur = latest.get(r["source"])
+            if cur is not None and cur.get("output") == r.get("output"):
+                latest.pop(r["source"], None)
+    return {"fixed": sum(1 for r in latest.values() if r.get("status") == "created"),
+            "failed": sum(1 for r in latest.values() if r.get("status") == "failed"),
+            "manual": sum(1 for r in latest.values() if r.get("status") == "manual")}
+
+
 def do_apply_repair(state):
     rec = state["stages"].setdefault("repair", {})
     rec.setdefault("backup_root", REPAIR_BACKUP_ROOT)
+    pdir = plan_dir(state, "repair")
+    rb = repair_batch_script(state)
+    if rb:
+        plan_path = os.path.join(pdir, "repair-plan.json")
+        dry_path = os.path.join(pdir, "dryrun.txt")
+        journal = os.path.join(pdir, "journal.jsonl")
+        token = (rec.get("dry_run") or {}).get("token")
+        if not token:
+            eprint("repair: run dry-run first (no token recorded); refusing")
+            sys.exit(EXIT_TOKEN)
+        py = pick_python(state, "media-repair")
+        proc = run_sibling(state, "repair",
+                           [py, "-I", rb, "apply", "--plan", plan_path,
+                            "--confirm", token, "--dryrun", dry_path,
+                            "--journal", journal])
+        out = (proc.stdout or "").strip()
+        if out:
+            print(out)
+        counts = repair_journal_counts(state)
+        fingerprint = input_fingerprint(stage_roots(state, "repair"),
+                                        include_takeout_trash(state))
+        if proc.returncode == EXIT_STALE:
+            set_status(state, "repair", "stale")
+            if state.get("_state_dir"):
+                save_state(state["_state_dir"], state)
+            eprint("repair: plan is stale; re-run scan repair")
+            sys.exit(EXIT_STALE)
+        if proc.returncode == EXIT_TOKEN:
+            eprint("repair: token does not match the current plan + dry-run")
+            sys.exit(EXIT_TOKEN)
+        if proc.returncode not in (0, 3):
+            rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "exit": proc.returncode, "counts": counts,
+                            "output_fingerprint": fingerprint}
+            set_status(state, "repair", "failed")
+            if state.get("_state_dir"):
+                save_state(state["_state_dir"], state)
+            eprint("repair apply failed:\n%s"
+                   % ((proc.stderr or "")[-2000:]))
+            sys.exit(1)
+        rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                        "exit": proc.returncode, "counts": counts,
+                        "output_fingerprint": fingerprint}
+        if proc.returncode == 3:
+            set_status(state, "repair", "applied-with-refusals")
+            print("repair applied with refusals (exit 3) - review the journal "
+                  "and repair-list before continuing")
+            if state.get("_state_dir"):
+                save_state(state["_state_dir"], state)
+            sys.exit(EXIT_PARTIAL)
+        else:
+            set_status(state, "repair", "applied")
+        return
+    # legacy fallback: media-repair without repair_batch.py
     rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                     "output_fingerprint": input_fingerprint(stage_roots(state, "repair"),
                                                              include_takeout_trash(state)),
@@ -4158,6 +4326,13 @@ def sibling_dryrun_argv(state, stage, extra_opts):
 def primary_bytes(state, stage):
     pdir = plan_dir(state, stage)
     if stage == "repair":
+        # #574: the repair token binds repair-plan.json (plan bytes + dry-run
+        # bytes + "repair", the same scheme repair_batch.py uses); legacy
+        # states without a plan keep binding diagnose.jsonl.
+        plan_p = os.path.join(pdir, "repair-plan.json")
+        if os.path.isfile(plan_p):
+            with open(plan_p, "rb") as fh:
+                return fh.read()
         name = "diagnose.jsonl"
     else:
         name = "plan.json"
@@ -5446,6 +5621,12 @@ def shareable_summary(state):
             if ji["has_work"] and ji["counts"]:
                 info["journal_counts"] = dict(ji["counts"])
                 info["undoable"] = True
+        if stage == "repair":
+            rc = repair_journal_counts(state)
+            info["repair_counts"] = rc
+            info["fixed"] = rc["fixed"]
+            info["failed"] = rc["failed"]
+            info["manual"] = rc["manual"]
         out["stages"][stage] = info
     return out
 
@@ -5789,6 +5970,12 @@ def shareable_report(state):
             if ji["has_work"] and ji["counts"]:
                 info["journal_counts"] = dict(ji["counts"])
                 info["undoable"] = True
+        if stage == "repair":
+            rc = repair_journal_counts(state)
+            info["repair_counts"] = rc
+            info["fixed"] = rc["fixed"]
+            info["failed"] = rc["failed"]
+            info["manual"] = rc["manual"]
         if rec.get("skip"):
             info["skipped"] = True
         if stage == "sensitive":
@@ -5839,6 +6026,11 @@ def stage_counts_for_report(state, stage):
     if stage == "repair":
         out["backup_root"] = (repair_backup_root(state)
                               if state.get("_state_dir") else REPAIR_BACKUP_ROOT)
+        rc = repair_journal_counts(state)
+        out["repair_counts"] = rc
+        out["fixed"] = rc["fixed"]
+        out["failed"] = rc["failed"]
+        out["manual"] = rc["manual"]
     return out
 
 
@@ -5853,10 +6045,14 @@ def cmd_report(args):
     rep = {"tool": TOOL, "version": VERSION,
            "stages": {s: stage_counts_for_report(state, s) for s in STAGES}}
     rep["journals"] = {}
-    for stage, sub in (("dedup", "02-dedup"), ("organize", "03-organize"),
-                       ("convert", "04-convert"), ("sensitive", "05-sensitive")):
+    for stage, sub in (("repair", "01-repair"), ("dedup", "02-dedup"),
+                       ("organize", "03-organize"), ("convert", "04-convert"),
+                       ("sensitive", "05-sensitive")):
         pdir = os.path.join(state_dir, "plans", sub)
-        names = ("journal.jsonl", "mapping.csv", "plan.json")
+        if stage == "repair":
+            names = ("journal.jsonl", "repair-plan.json", "dryrun.txt")
+        else:
+            names = ("journal.jsonl", "mapping.csv", "plan.json")
         if stage == "dedup":
             names += ("social/social_plan.json", "social/social_review.csv",
                       "social/journal.jsonl", "social/mapping.csv")
@@ -5866,7 +6062,9 @@ def cmd_report(args):
                 rep["journals"].setdefault(stage, []).append(
                     os.path.join("plans", sub, name))
     rep["undo"] = ("undo --to STAGE reverses sensitive -> convert -> organize -> dedup "
-                   "(the dedup step also restores _social_stamp/ via social_undo.py)")
+                   "-> repair (the dedup step also restores _social_stamp/ via "
+                   "social_undo.py; repair is last, its journal removes only the "
+                   "*_fixed.* files it created)")
     warn = backup_warning(state)
     if warn:
         rep["stages"]["sensitive"]["backup_warning"] = warn
@@ -6230,7 +6428,7 @@ def cmd_release(args):
 
 # ----------------------------------------------------------------- undo
 
-UNDO_ORDER = ["sensitive", "convert", "organize", "dedup"]  # strictly reverse
+UNDO_ORDER = ["sensitive", "convert", "organize", "dedup", "repair"]  # strictly reverse
 
 
 def undo_argv(state, stage, dry):
@@ -6248,6 +6446,13 @@ def undo_argv(state, stage, dry):
         recovery = _ensure_convert_recovery(state)
         if recovery:
             argv += ["--recover-map", recovery]
+    elif stage == "repair":
+        rb = sibling_script(state, skill, "repair_batch.py")
+        if not os.path.isfile(rb):
+            eprint("missing repair_batch.py in media-repair (stage repair); "
+                   "update media-repair to undo repair outputs")
+            sys.exit(EXIT_SIBLING)
+        argv = [py, "-I", rb, "undo", os.path.join(pdir, "journal.jsonl")]
     else:
         undo = sibling_script(state, skill, "undo.py")
         journal = os.path.join(pdir, "journal.jsonl")
@@ -6477,6 +6682,12 @@ def _undo_stage_is_empty(state, stage):
     exit 0. Other stages always write their journal on apply, so a missing
     journal there means hand deletion and must keep refusing.
     """
+    if stage == "repair":
+        # #574: repair_batch apply always writes journal.jsonl (even empty);
+        # a legacy diagnose-only repair state has no repair-plan.json and
+        # nothing to undo.
+        plan_p = os.path.join(plan_dir(state, "repair"), "repair-plan.json")
+        return not os.path.isfile(plan_p)
     if stage != "convert":
         return False
     try:
@@ -6705,8 +6916,8 @@ def build_parser():
     p.add_argument("stage")
 
     p = sub.add_parser("undo", description="Reverse applied stages strictly reverse "
-                         "(sensitive -> convert -> organize -> dedup, the dedup step "
-                         "including its social-stamp sub-step) from the sibling "
+                         "(sensitive -> convert -> organize -> dedup -> repair, the dedup "
+                         "step including its social-stamp sub-step) from the sibling "
                          "journals. Bare `undo --to STAGE` dry-runs (dry-run default); "
                          "only `--confirm TOKEN` mutates. The token binds the journal "
                          "SHA-256s, so a journal changed since the dry-run is refused.")

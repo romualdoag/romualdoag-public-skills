@@ -106,59 +106,57 @@ that does not match the content, index pointing past end-of-file.
 python3 -I scripts/scan.py WORK/... --out plans/01-repair [--full | --fast] [--apple] [--jobs N] [--min-age MINUTES] [--cache FILE | --no-cache]
 ```
 Runs `diagnose.py` on every image/video file (`MEDIA_EXT` in `scripts/medialib.py`)
-plus audio files (`mp3`/`wav`/`flac`/`m4a`/`ogg`, triaged by `diagnose.py`) and writes `diagnose.jsonl` (one line
-per file: path, size, mtime, verdict, findings, decode_lines - plus sha256/mode for diagnosed files) plus `summary.txt`,
-`stats.json` and `repair-list.csv` (non-OK, non-skipped files, local only: it contains
-file names; findings shows the first 1-3 decoder lines). Re-running is cheap and safe:
-- **resume**: every completed unit is appended to the journal (flush + fsync)
-  as its walk-order turn commits (parallel workers buffer completions and
-  commit head-of-line first, so the append order is deterministic for any
-  `--jobs N`), so a kill loses at most the in-flight files plus head-of-line-blocked
-  results; a re-run
-  keeps lines whose file identity (size, mtime, ctime, inode, device),
-  flags (`--fast`/`--full`/default, `--apple`) and tool versions
-  (ffmpeg/ffprobe/diagnose.py) still match the current run, and
-  rewrites the journal atomically in walk order at the end (resumed output
-  is byte-identical to a full run). A same-size same-mtime swap (restored
-  copy backdated to the old date) or a decoder upgrade is re-diagnosed, not
-  reused. Transient `ERROR` and time-dependent
-  skipped lines are always re-processed. Ctrl+C exits 130 with a resume
-  hint instead of a traceback;
-  - **incremental** (`--incremental`): only new/modified files are
-  diagnosed at full cost - the rest reuses the journal + cache. Outputs stay
-  complete; `stats.json` carries an `incremental` block, `summary.txt` a line,
-  and the pointer is saved to `--out/scan-state.json` (or `--state-file`).
-  `--since 7d|2026-11-01|1700000000` re-diagnoses journal hits newer than the
-  cutoff. Full scans stay the default (no state file, byte-identical outputs);
-- **skips before any read**: cloud placeholders (reading one would trigger
-  a download) and files younger than `--min-age` minutes (default 10); a
-  Google Takeout trash folder (`Takeout/Google Fotos/Lixeira`, localized) is
-  skipped by default and counted in `stats.json`/`summary.txt` unless
+plus audio files (`mp3`/`wav`/`flac`/`m4a`/`ogg`) and writes `diagnose.jsonl` (one line
+per file: path, size, mtime, verdict, findings, decode_lines - plus sha256/mode for
+diagnosed files) plus `summary.txt`, `stats.json` and `repair-list.csv` (non-OK,
+non-skipped files, local only: it contains file names; findings shows the first 1-3
+decoder lines). Re-running is cheap and safe:
+- **resume**: every completed unit is appended to the journal (flush + fsync) in walk order
+  (parallel workers buffer and commit head-of-line first, so order is deterministic for any
+  `--jobs N`); a re-run keeps lines whose file identity (size, mtime, ctime, inode, device),
+  flags (`--fast`/`--full`/default, `--apple`) and tool versions (ffmpeg/ffprobe/diagnose.py)
+  still match and rewrites the journal atomically in walk order (resumed output is
+  byte-identical to a full run). Same-size same-mtime swaps or decoder upgrades are
+  re-diagnosed; transient `ERROR` and time-dependent skipped lines are re-processed.
+  Ctrl+C exits 130 with a resume hint instead of a traceback;
+  - **incremental** (`--incremental`): only new/modified files are diagnosed at full cost;
+    outputs stay complete, `stats.json` has an `incremental` block and the pointer is saved
+    to `--out/scan-state.json` (or `--state-file`). `--since 7d|2026-11-01|1700000000`
+    re-diagnoses journal hits newer than the cutoff. Full scans stay the default;
+- **skips before any read**: cloud placeholders (reading one would trigger a download) and
+  files younger than `--min-age` minutes (default 10); a Google Takeout trash folder
+  (`Takeout/Google Fotos/Lixeira`, localized) is skipped by default and counted unless
   `--include-takeout-trash` is given;
-- **fast path**: `--fast` decodes only videos, audio and suspect files. A
-  sampled zero ratio is confirmed with an exact full read whenever the
-  verdict could stand on it alone (stills that would skip the decode, or
-  any file whose sample already looks suspicious), and a suspect still
-  (exact zero ratio above ~5%) decodes too - verdicts unchanged; `--full`
+- **fast path**: `--fast` decodes only videos, audio and suspect files; sampled zero ratios
+  are confirmed with an exact read whenever the verdict could stand on it alone; `--full`
   decodes everything;
-- **cache**: results live in the shared cache (`~/.cache/media-tools/`,
-  `--cache FILE` / `--no-cache`), so an unchanged tree re-diagnoses 0 files.
-Progress with ETA goes to stderr (default 4 jobs; `--jobs 1` is the sequential fallback).
-Commits happen in walk submission order, so the journal is byte-identical for any `--jobs N`.
-With `--jobs N` Ctrl+C never waits for the pool: daemon
-workers are cancelled with a no-wait shutdown, the diagnose.py children are
-killed, the journal is flushed, and the run exits 130 in < 2 s
-(`REPAIR_TEST_SLOW_S` seconds is the test-only per-file sleep for that
-prompt-exit test). Any other error in the commit loop (a diagnose result
-re-raise, a journal/cache write failure) also cancels queued work and exits
-immediately with a traceback; committed journal lines stay valid and the next
-run resumes from them.
+- **cache**: results live in `~/.cache/media-tools/` (`--cache FILE` / `--no-cache`).
+Progress with ETA goes to stderr (default 4 jobs; `--jobs 1` is the sequential fallback);
+commits happen in walk submission order, so the journal is byte-identical for any `--jobs N`.
+With `--jobs N` Ctrl+C kills the diagnose.py children, flushes the journal and exits 130 in
+< 2 s (`REPAIR_TEST_SLOW_S` is the test-only per-file sleep). Any other error in the commit
+loop cancels queued work and exits immediately; committed journal lines stay valid.
 Refuses any path inside a `*.photoslibrary` bundle.
 
 ### 3. Repair
 Follow the playbook. Escalate from least to most invasive:
 **rename → remux (`-c copy`) → targeted re-encode → specialist tool (untrunc) → carving (PhotoRec)**.
 Prefer converting only the broken/incompatible stream and copying the rest.
+
+### 3b. Batch repair (many broken files)
+```bash
+python3 -I scripts/repair_batch.py plan --diagnose plans/01-repair/diagnose.jsonl [--out repair-plan.json]
+python3 -I scripts/repair_batch.py dry-run --plan repair-plan.json [--out dryrun.txt]
+python3 -I scripts/repair_batch.py apply --plan repair-plan.json --confirm TOKEN [--jobs N]
+python3 -I scripts/repair_batch.py undo journal.jsonl [--dry-run]
+python3 -I scripts/repair_batch.py replace --plan repair-plan.json --journal journal.jsonl [--dry-run | --confirm TOKEN] [--backup-dir DIR]
+```
+`plan` picks the least invasive recipe per verdict and failing stream (remux, audio-only or
+video/image re-encode, PNG CRC, WAV header, lossless JPEG trim), lists unrepairable files as
+`manual` (restore from backup / untrunc + reference), never touches originals, creates only
+`<stem>_fixed.<ext>`, re-diagnoses every output and keeps only `VERDICT: OK`; `undo` removes
+only its own SHA-verified outputs; `replace` is opt-in with its own dry-run/token and the
+backup outside the tree. Full contract: [references/batch.md](references/batch.md).
 
 ### 4. Verify (required before claiming success)
 ```bash
@@ -217,11 +215,13 @@ is validated by the repo consistency check against the code, so a stale code set
 
 | Code | Meaning | Read next |
 |---|---|---|
-| 0 | ok: diagnose printed a verdict; the batch scan wrote its outputs; replace wrote the verified file plus the backup; the CRC rewrite wrote a new file | the diagnose JSON or VERDICT line; the scan diagnose.jsonl with stats.json, summary.txt and repair-list.csv |
-| 1 | refused or failed: an unknown diagnose option; a replace gate failed (the repair is not verified, the original changed meanwhile, or the copy or backup did not verify); the rewrite input is not a PNG or the output already exists | the printed reason; never force a refused replace by hand |
+| 0 | ok: diagnose printed a verdict; the batch scan wrote its outputs; repair_batch planned/dry-ran/applied/undid (outputs verified) or replace wrote the verified file plus the backup; the CRC rewrite wrote a new file | the diagnose JSON or VERDICT line; diagnose.jsonl with stats.json, summary.txt and repair-list.csv; repair-plan.json/journal.jsonl |
+| 1 | refused or failed: an unknown diagnose option; a replace gate failed (the repair is not verified, the original changed meanwhile, or the copy or backup did not verify); a batch undo output was modified; the rewrite input is not a PNG or the output already exists | the printed reason; never force a refused replace by hand |
 | 2 | usage error (bad flags, not a file, a missing required value) | the command help text |
-| 3 | missing decoder: diagnose needs the multimedia tools installed | the doctor JSON report; install, then diagnose again |
-| 130 | interrupted scan: the journal kept every finished file, so re-run the same scan to resume | re-run the same command |
+| 3 | missing decoder: diagnose needs the multimedia tools installed; or a batch recipe failed verification and its output was removed (journal records the reason) | the doctor JSON report; install, then diagnose again; the batch journal |
+| 5 | stale plan: the plan or its inputs changed since plan/dry-run | re-run plan (or scan repair) and dry-run |
+| 6 | token mismatch or missing approval: batch apply/replace without the dry-run token or after an edited plan | re-run dry-run and confirm the fresh token |
+| 130 | interrupted scan or batch apply: the journal kept every finished file, so re-run the same command to resume | re-run the same command |
 
 Decide the next step from the machine-readable outputs: the diagnose JSON
 object (or its VERDICT line), `diagnose.jsonl` (one line per file),

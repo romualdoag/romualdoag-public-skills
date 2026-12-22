@@ -2558,6 +2558,12 @@ def main():
                            capture_output=True, text=True)
     print(trash.stdout, end="")
     fails += trash.returncode != 0
+    batch = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_repair_batch.py")],
+                           capture_output=True, text=True)
+    print(batch.stdout, end="")
+    if batch.stderr:
+        print(batch.stderr, end="")
+    fails += batch.returncode != 0
     print(f"\n{fails} failure(s)")
     sys.exit(1 if fails else 0)
 

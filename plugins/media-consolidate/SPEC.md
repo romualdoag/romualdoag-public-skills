@@ -27,7 +27,7 @@ verify a copy, zip extraction with path guards, free-space query, cloud-placehol
 ## 1. Stages, order and why
 
 ```
-0 intake  ->  1 repair (diagnose)  ->  2 dedup  ->  3 organize  ->  4 convert  ->  5 sensitive
+0 intake  ->  1 repair (diagnose + batch fix)  ->  2 dedup  ->  3 organize  ->  4 convert  ->  5 sensitive
 ```
 Order comes from `plan/PIPELINE-takeout-apple.md` and the dedup/organize SKILL.md files.
 #519 (owner decision 2026-12-20): convert runs before sensitive (sensitive is the heaviest
@@ -38,7 +38,7 @@ and was fixed in P02.)
 | # | Stage | Sibling scripts | Input roots | Mutates | Why here |
 |---|---|---|---|---|---|
 | 0 | intake | (consolidate itself) | user sources | creates `WORK/` copies only | sources stay read-only; dedup/organize need a tree they may move files in |
-| 1 | repair | `media-repair/diagnose.py` | `WORK/` | nothing (diagnose only) | broken files must be known before anything is compared, renamed or converted |
+| 1 | repair | `media-repair/diagnose.py`, `repair_batch.py` | `WORK/` | creates `*_fixed.*` beside broken files only (never replaces originals; replacement is a separate opt-in) | broken files must be known before anything is compared, renamed or converted |
 | 2 | dedup | `media-dedup/scan.py`, `apply.py`, `undo.py` | `WORK/` (+ `DEST` as reference if it already exists) | moves losers to `WORK/<label>/_duplicados/` | removing copies first means organize names each capture once (no `_0001` for duplicates) and the quarantined copies become date evidence for organize |
 | 3 | organize | `media-organize/scan.py`, `recover_dates.py`, `apply.py`, `undo.py` | `WORK/` | moves `WORK -> DEST` | produces the library; needs dedup done so losers are not organised |
 | 4 | convert | `media-convert/scan.py`, `apply.py`, `undo.py` | `DEST/` year folders | replaces videos, originals to `media-convert-backup/` | before sensitive: re-encoding changes bytes; sensitive then scans the final converted files |
@@ -71,11 +71,12 @@ and manifest appends stay in config/plan order - outputs are byte-identical for
 any N. A manifest heartbeat re-emits the stderr progress line while a single
 huge file stalls the per-item ticks (stderr only, `MEDIA_QUIET` silences it).
 
-**Stage 1 repair (diagnose only).** `diagnose.py` takes ONE file and has no plan/journal/undo, so the
+**Stage 1 repair (diagnose + batch fix).** `diagnose.py` takes ONE file and has no plan/journal/undo, so the
 orchestrator loops over every media file in `WORK/` and stores one line per file in
 `plans/01-repair/diagnose.jsonl` (`work path, size, mtime, ctime, mode, tool
 versions, verdict, findings, decode_lines, decode_error_lines,
-decode_benign_lines, decode_class` from `--json`). The orchestrator always passes
+decode_benign_lines, decode_class, decode_audio_only, decode_classes,
+trailing_padding_bytes, signature, format, duration, streams` from `--json`). The orchestrator always passes
 `--json --full` (decided P-U2: the whole video is decoded; correctness
 first). `decode_lines` keeps up to 8 unique scrubbed decoder lines (truncated)
 so a broken file can be triaged without re-running ffmpeg; benign muxer/probe
@@ -114,13 +115,31 @@ list and hint carry the absolute `repair-list.csv` path: sibling scans inherit t
 so a state-relative path would resolve against the wrong directory) so the
 agent asks the user to re-scan with the list. Convert re-derives repair-first itself anyway
 (R1 `repair-first`, full decode) - nothing is silently converted.
-Fixing is NOT automated: the agent offers the media-repair playbooks file by file (the repair
-skill writes `*_fixed.*` copies; `replace_original.py` (sibling skill media-repair) only on explicit request, with backup).
+Fixing is a batch flow driven by media-repair's `repair_batch.py` (#574):
+`scan repair` runs `repair_batch.py plan --diagnose diagnose.jsonl --out
+repair-plan.json` (read-only; healthy/`INCOMPATIBLE_CODEC` rows stay out;
+unrepairable rows are `manual` with a reason; per-file recipe/output/sha256).
+`dry-run repair` calls `repair_batch.py dry-run` (recipe counts, disk
+forecast, token) and `apply repair` passes the same token to `repair_batch.py
+apply`: recipes run with `--jobs` (default 4), write only `<stem>_fixed.<ext>`
+beside the originals, never touch the originals, re-diagnose every output
+(`diagnose.py --full`) and keep only `VERDICT: OK`; failures are removed and
+journaled (`failed`), manual rows are journaled (`manual`), and the journal
+(`plans/01-repair/journal.jsonl`) is deterministic for any `--jobs N` and
+resumable. A run with failed rows exits 3 -> `applied-with-refusals`;
+otherwise `applied`. `report` (also `--shareable`, counts only) shows
+fixed/failed/manual counts; the non-shareable report lists the repair journal
+and plan files. Replacement is a separate opt-in (`repair_batch.py replace`,
+own dry-run/token) passing each verified pair through `replace_original.py`
+with `--keep-mtime --move-fixed`; under this state the backup goes to
+`STATE/repair-backups/<rel>` (outside every source/work/dest root) via
+`--backup-dir`/`MEDIA_CONSOLIDATE_STATE`, and the replace log records the
+absolute backup path. Global undo runs repair last (first stage of the
+pipeline): `repair_batch.py undo` deletes only `_fixed` files its journal
+created whose SHA-256 still matches, refusing modified outputs.
 Repair backups (#575): every walk skips a folder named exactly `media-repair-backup/` (the
 backups written next to a replaced original), so broken originals never come back as media.
-When a replace runs under this state pass `--backup-dir STATE/repair-backups/<rel>`
-(`repair_backup_dir()` hook, ready for `repair_batch` #574); the stage records `backup_root`
-in state and the non-shareable `report` shows the absolute path.
+The stage records `backup_root` in state and the non-shareable `report` shows the absolute path.
 How the result feeds later stages - honest statement of today's code:
 - convert recomputes it itself (R1 `repair-first`, full decode) - nothing to pass;
 - dedup: a file that cannot be decoded cannot reach `same` (no pHash); `exact` byte copies of a broken
@@ -208,7 +227,7 @@ Each stage is the same five-step loop. The orchestrator stops at every `ASK`.
    move before asking for the yes. Prints `CONFIRM TOKEN: <8 hex>` =
    first 8 hex of SHA-256(plan bytes + dryrun.txt bytes + stage name), where plan bytes are
    `plan.json` (intake: archived members included; siblings: their plan.json) or
-   `diagnose.jsonl` (repair). The apply re-reads both files, so a hand edit after the
+   `repair-plan.json` (repair; legacy states without it bind `diagnose.jsonl`). The apply re-reads both files, so a hand edit after the
    dry-run invalidates the token (exit 6) for every stage (HARDEN2 #232).
 4. **ASK** "Apply now?" - only an explicit yes in the conversation counts ("sim", "pode aplicar").
    Silence, "ok I guess", a yes to a different question, or a yes given before the dry-run was shown
@@ -221,7 +240,7 @@ What the agent shows and asks per stage:
 | Stage | Show (counts, no filenames in chat unless the user asks) | Ask |
 |---|---|---|
 | intake | sources, files/GB per source, skipped (young, placeholder), zip parts merged, free space | "Copy into the work area?" |
-| repair | counts per verdict, broken and valid-but-not-widely-playable separated, informational count | "N broken files (repair-list.csv, findings with decoder lines). Repair now (playbook per file), or continue and keep them as they are? M informational benign decoder-noise files stay OK; valid INCOMPATIBLE_CODEC files go to transcode-list.csv for convert." |
+| repair | counts per verdict, broken and valid-but-not-widely-playable separated, informational count; batch recipe counts and manual rows | "N broken files (repair-list.csv, findings with decoder lines). Repair now in batch (repair_batch plan -> dry-run -> apply creates `*_fixed.*` beside originals, keeps only verified OK, manual rows need the playbook; replacement is a separate opt-in with backup under STATE/repair-backups), or continue and keep them as they are? M informational benign decoder-noise files stay OK; valid INCOMPATIBLE_CODEC files go to transcode-list.csv for convert." |
 | dedup | groups exact/same, files+GB to quarantine, related pairs (never moved), refused, metadata hints | walk a sample of groups in `report.html`; "Keepers OK? Any folder to mark as reference?" then the apply question |
 | organize | status counts, date sources, `_revisar` count, sequences, WhatsApp invented-time count, skipped | review list -> `recover_dates.py` -> "Approve these dates?" (overrides) -> re-scan -> apply question |
 | sensitive | analysed / excluded (Live/HEIC) / sensitive / review counts, limits text | disposition (rename pre-selected), tiers, then apply question; never a purge |
@@ -357,10 +376,12 @@ stage first (section 4). Rescanning stage N marks every later stage that was onl
 ## 4. Undo
 
 ### 4.1 Order: strictly reverse
-`sensitive -> convert -> organize -> dedup -> (repair: nothing) -> (intake: nothing to restore)`.
+`sensitive -> convert -> organize -> dedup -> repair -> (intake: nothing to restore)`.
 Reason: each later stage renamed/replaced files that the earlier journal points to (organize undo
 after a sensitive rename would find renamed files; organize undo after convert would find changed
 bytes). `undo --to STAGE` undoes every applied stage after and including STAGE, never a middle one.
+Repair is last (first stage of the pipeline): its undo removes only the `*_fixed.*` files its
+journal created whose SHA-256 still matches, refusing modified outputs.
 
 | Stage | Command (adapter) | Restores |
 |---|---|---|
@@ -368,6 +389,7 @@ bytes). `undo --to STAGE` undoes every applied stage after and including STAGE, 
 | convert | `undo.py plans/04-convert` (takes the PLAN DIR) | originals from `media-convert-backup/` if output byte-identical; an item whose backup was released is a known final state (skipped, stays converted, never counted as refused or in the item total) so earlier stages still undo, and its renamed sidecars return to their pre-convert names; refused while sensitive is applied |
 | organize | `undo.py plans/03-organize/journal.jsonl [--kept-map FILE]` | moves DEST files back to WORK (a released-stay-converted item is moved back from its converted target path when the organized dst is gone, using the target extension for the media e.g. `<orig>.mp4`, never MP4 bytes under `.mov`; renamed sidecars map back to their original sidecar path; listed if occupied; the undo journal records the changed restored path) |
 | dedup | `undo.py plans/02-dedup/journal.jsonl` | quarantined units back to their path |
+| repair | `repair_batch.py undo plans/01-repair/journal.jsonl` | deletes only the journal-created `*_fixed.*` outputs whose SHA-256 still matches; refuses modified files; never deletes anything it did not create |
 
 Flow: `consolidate.py undo --to STAGE [--dry-run]` runs every sibling undo with `--dry-run`, shows all,
 prints a token (bare `undo --to STAGE` dry-runs: dry-run is the default, only `--confirm TOKEN`
@@ -445,7 +467,7 @@ No partial run with a missing required sibling (organize is always required).
 Read `metadata.version` from each SKILL.md; read the plan after scan and check the schema key.
 | Sibling | min version | Plan check (today's real keys) | Needed capability |
 |---|---|---|---|
-| media-repair | 1.0.0 | none (`diagnose.py --json` object per file) | `--json` |
+| media-repair | 1.0.0 | none (`diagnose.py --json` object per file); `repair-plan.json` read when `repair_batch.py` is present | `--json`, `repair_batch.py` |
 | media-dedup | 1.0.0 | `schema == 2` and `manifest`, `groups` present | apply `--reference`, `--quarantine` |
 | media-organize | 1.0.0 | `schema == 1` and `tool == "media-organize"` | `--min-age`, `--include-sensitive`, `.nsfw` (O03) |
 | media-sensitive | 1.0.0 | `tool == "media-sensitive"` and `schema == 1` | S09 exclusion (`exclusion.py` present) |
@@ -457,7 +479,7 @@ script's `--help`/usage text or a file's presence, never by guessing.
 ### 5.4 Per-sibling argument adapter (P02 must encode exactly this)
 | Sibling | `--min-age` format | scan `--out` | dry-run | apply | undo arg |
 |---|---|---|---|---|---|
-| repair | n/a | n/a | n/a | n/a | n/a |
+| repair | n/a | n/a | `repair_batch.py dry-run --plan repair-plan.json` | `repair_batch.py apply --plan repair-plan.json --confirm TOKEN` | `journal.jsonl` |
 | dedup | float minutes (`10`) | `--out DIR` | `apply.py plan.json` | `+ --apply` | `journal.jsonl` |
 | organize | integer minutes (`10`) | `--out DIR` | `apply.py plan.json --mode move` (default) | `+ --apply` | `journal.jsonl` |
 | sensitive | float minutes (`10`) | `--out DIR` | `apply.py plan.json --disposition D --tiers T` | `+ --apply` | `journal.jsonl` |
@@ -525,7 +547,7 @@ then holds only the new files; the existing `DEST` is a reference).
 | Stage | Estimate on the target volume |
 |---|---|
 | intake | sum of source file sizes (zip: uncompressed sizes from the central directory) |
-| repair | 0 (diagnose only); repaired copies are the user's manual step |
+| repair | sum of planned output sizes (upper bound = source sizes; outputs are new `*_fixed.*` files) |
 | dedup | 0 on the same volume (rename); quarantine on another volume: losers' size (default quarantine is `<root>/_duplicados` on each root's own volume, so 0; `space_plan.py` models this too) |
 | organize | 0 when `WORK` and `DEST` share a volume, else total planned bytes |
 | convert | sum of planned item sizes (backup keeps every original) + convert's own per-item 2x+1 GiB (per volume: backups + 2x biggest when they share one volume, SPEC 9.18; the apply-time estimate reads the plan items, not the DEST walk); with `--max-new-bytes` explicit budgeted batches, per batch, release between batches frees the backup |

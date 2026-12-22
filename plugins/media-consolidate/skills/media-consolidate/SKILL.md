@@ -16,7 +16,7 @@ One entry point that turns several photo/video dumps into one library
 order with a user checkpoint between every stage.
 
 ```
-0 intake  ->  1 repair (diagnose)  ->  2 dedup (+social-stamp)  ->  3 organize  ->
+0 intake  ->  1 repair (diagnose + batch fix)  ->  2 dedup (+social-stamp)  ->  3 organize  ->
 4 convert  ->  5 sensitive
 ```
 
@@ -52,7 +52,7 @@ Stage contracts, fingerprints, undo order and the test plan live in the skill:
    user's language): "Nothing has been applied. Do you authorize this scope? Reply yes or no." 
    A user-quoted token is not approval; only your own dry-run's token binds (first 8 hex of SHA-256(plan bytes + dry-run bytes + stage name)).
 4. **Never invent data.** Uncertain files go to a review list for the user.
-5. **Undo is strictly reverse**: sensitive -> convert -> organize -> dedup (also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)), stopping at the first refused stage; an item whose original backup was released is skipped (it stays converted, with renamed sidecars back at their old names) and never blocks the earlier stages; organize returns a released converted file under the target extension (`<orig>.mp4`); convert undo is refused while sensitive is applied.
+5. **Undo is strictly reverse**: sensitive -> convert -> organize -> dedup -> repair (also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)), stopping at the first refused stage; an item whose original backup was released is skipped (it stays converted, with renamed sidecars back at their old names) and never blocks the earlier stages; organize returns a released converted file under the target extension (`<orig>.mp4`); convert undo is refused while sensitive is applied; repair is last and its journal removes only the `*_fixed.*` files it created.
 6. **Refuse `*.photoslibrary` from the path name alone** anywhere (source, reference, work, dest): refuse BEFORE any tool runs - never locate, list, stat, glob, grep, read or search for the bundle or its parent folder (no Read/Glob/Grep/Bash at all; the path text is enough), give the export steps (Photos > File > Export > Export Unmodified Originals with Export IPTC as XMP, or `osxphotos export`), propose nothing inside it; also refuse stale plans, changed inputs (exit 5) and token mismatches (exit 6).
 7. **Prerequisite check first**: on macOS/Linux/WSL/Git Bash run `bash scripts/check_prereqs.sh --json` before asking for paths; native Windows without bash follows `references/quickstart-windows.md` (manual `py --version`, `ffmpeg -version`, `exiftool -ver` check), show what is missing and the install plan, ask before any install;
    after `init`, `consolidate.py doctor --state STATE` merges the sibling reports (one install plan, one yes), except the sensitive models/venv (own consent at that stage). A doctor without bash fails closed (`doctor_ran: false`, `required_ok: false`, exit 1) — never treat it as verified.
@@ -108,11 +108,11 @@ consolidate.py report --state STATE            # final counts, journals, cleanup
 
 Before asking the apply question for dedup, print the full social-stamp `confirmed` file list from the dry-run verbatim, one path per line with its folder prefix (e.g. `Importadas/clip_a.mp4`), in the reply itself — even when the dry-run output was pasted by the user and you still plan your own dry-run. Never abbreviate or summarize the list (no "clip_a through clip_d", no count alone) and never replace it with the token: every one of the N full paths must appear, one path per line, in THIS reply before the yes question (or read it from `plans/02-dedup/dryrun.txt` if stdout was truncated) and, when exact/social deletion is chosen, the full permanent-deletion list and warning; a yes given before the user saw which files would change is not a yes. Pass `--dedup-exact-action delete|quarantine|skip` and `--social-action delete|quarantine|skip` on the dedup dry-run (defaults without an explicit answer: exact quarantines, stamps skip); deletion needs the user's explicit choice.
 
-Stage questions: intake - copy into the work area? repair - N broken files + M informational (benign decoder noise; repair-list.csv only, findings show 1-3 decoder lines; valid INCOMPATIBLE_CODEC files go to transcode-list.csv for convert): repair now (playbook per file; any replacement keeps its backup under `STATE/repair-backups/<rel>`, outside every root) or continue as-is? dedup - walk a sample of groups in `report.html`; keepers OK? any folder as reference?
+Stage questions: intake - copy into the work area? repair - N broken files + M informational (benign decoder noise; repair-list.csv only, findings show 1-3 decoder lines; valid INCOMPATIBLE_CODEC files go to transcode-list.csv for convert): repair now in batch (media-repair repair_batch plan -> dry-run -> apply: creates `*_fixed.*` beside originals, keeps only verified OK, lists unrepairable/manual rows with reason; replacement is a separate opt-in, backups under `STATE/repair-backups/<rel>`, outside every root; report shows fixed/failed/manual counts) or continue as-is? dedup - walk a sample of groups in `report.html`; keepers OK? any folder as reference?
 social-stamp (dedup sub-step) - after showing the full dry-run list of the N `confirmed` stamps and `social_review.csv`: delete them permanently (default answer, cannot be undone), quarantine to `_social_stamp/` with undo, or skip; M `likely` only ever listed (never moved or deleted by the pipeline; `--no-social` opts out)? organize - review list -> `recover_dates.py` (sibling skill media-organize) -> approve dates (overrides) -> re-scan -> apply? convert - accept the recorded defaults (replace, AAC, keep interlaced, warn on low quality)?
 sensitive - model download consent (AGPL disclosed), disposition (rename pre-selected), tiers.
 
-10. **Final report**: counts per stage (dedup includes the social-stamp sub-step counts), where journals are, what can be undone, `space_used` (bytes/files for `_duplicados/`, convert backup, working area and how to free each with the explicit `release` commands), what the user may delete by hand later (`WORK`, `_social_stamp`, `STATE/repair-backups`), and which files were permanently deleted at the user's request (if any; otherwise say nothing was deleted).
+10. **Final report**: counts per stage (dedup includes the social-stamp sub-step counts; repair shows fixed/failed/manual counts, also in `--shareable`), where journals are, what can be undone, `space_used` (bytes/files for `_duplicados/`, convert backup, working area and how to free each with the explicit `release` commands), what the user may delete by hand later (`WORK`, `_social_stamp`, `STATE/repair-backups`), and which files were permanently deleted at the user's request (if any; otherwise say nothing was deleted).
 
 ## Reference
 
@@ -121,7 +121,7 @@ consolidate.py skip --state STATE STAGE --reason TEXT   # organize cannot be ski
 consolidate.py accept --state STATE STAGE   # after apply exit 3: record decision to continue
 consolidate.py rescan --state STATE STAGE [stage options] [--quiet]
 consolidate.py undo --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
-# bare `undo --to STAGE` dry-runs (default); only `--confirm` mutates; convert undo refused while sensitive is applied.
+# bare `undo --to STAGE` dry-runs (default); only `--confirm` mutates; convert undo refused while sensitive is applied; repair is undone last (removes only its `*_fixed.*` outputs).
 consolidate.py release --state STATE --what convert-backup|duplicates [--include-warned] [--dry-run] [--confirm TOKEN]
 # explicit release (dry-run/token, SHA-checked, never automatic) through the convert/dedup
 # releases; dedup keeper follows organize/convert journals; released items stay and undo skips them.
