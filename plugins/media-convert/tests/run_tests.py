@@ -3234,6 +3234,9 @@ def cprog_tests():
           "C-PROG line: unknown duration falls back to time/speed, never a fake %%")
     check(ap._fmt_eta(45) == "~45s" and ap._fmt_eta(125) == "~2m05s" and ap._fmt_eta(3700) == "~1h01m",
           "C-PROG ETA: s/m/h formatting with ~ (approximate)")
+    check(sc._fmt_eta(45) == "~45s" and sc._fmt_eta(125) == "~2m05s"
+          and sc._fmt_eta(3700) == "~1h01m",
+          "C-PROG scan ETA: s/m/h formatting with ~ (approximate)")
     # --- pure: heartbeat + phase announce (short intervals, in-process)
     # Deadline-poll, never a fixed sleep: on a loaded CI box a scheduling
     # stall eats fixed windows and flakes the count (macos-only failure).
@@ -3316,8 +3319,10 @@ def cprog_tests():
 
         check(no_progress_key(p_on), "C-PROG scan: no progress field leaks into the plan schema")
         check("[scan 3/4 probe] 1/2" in r_on.stderr and "[scan 3/4 probe] 2/2" in r_on.stderr and
-              "[scan 1/4]" in r_on.stderr and "[scan 4/4]" in r_on.stderr,
-              "C-PROG scan: i/N + phase lines on stderr: " + r_on.stderr[-300:])
+              "[scan 1/4]" in r_on.stderr and "[scan 4/4]" in r_on.stderr and
+              "[scan 3/4 probe] 1/2 ETA " in r_on.stderr and
+              "[scan 3/4 probe] 2/2 ETA ~0s" in r_on.stderr,
+              "C-PROG scan: i/N + ETA + phase lines on stderr: " + r_on.stderr[-300:])
         check(r_off.stderr == "", "C-PROG scan: --progress off silences stderr")
 
         # --- apply: --progress on vs off on two identical fixture copies

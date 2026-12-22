@@ -133,7 +133,7 @@ ALLOWLIST = {
                   "--incremental", "--since", "--state-file"},
     "convert": {"--profile", "--output", "--ac3", "--deinterlace", "--recompress",
                 "--preset", "--crf", "--min-saving", "--include-revisar",
-                "--exclude-list",
+                "--jobs", "--exclude-list",
                 "--incremental", "--since", "--state-file"},
 }
 # Never forwarded to a sibling apply/scan (our own --confirm/--apply govern that).
@@ -1975,6 +1975,7 @@ def _intake_takeout_trash(opts):
 
 
 REPAIR_JOBS_CAP = 8  # CPU count cap for the per-file diagnose pool (#534)
+CONVERT_JOBS_CAP = 8  # CPU count cap for the convert probe pool (#596)
 
 
 def _default_repair_jobs():
@@ -1983,6 +1984,45 @@ def _default_repair_jobs():
     except NotImplementedError:
         n = 1
     return max(1, min(n, REPAIR_JOBS_CAP))
+
+
+def _default_convert_jobs():
+    """CPU-based default for the convert scan probe pool (#596).
+
+    Same policy as repair scan: CPU count capped at 8 (CONVERT_JOBS_CAP), at
+    least 1. `--jobs 1` is serial; `--jobs N` is forwarded verbatim.
+    """
+    try:
+        n = os.cpu_count() or 1
+    except NotImplementedError:
+        n = 1
+    return max(1, min(n, CONVERT_JOBS_CAP))
+
+
+def _extract_jobs_opt(opts):
+    """Pull every --jobs option out of opts -> (jobs or None, rest).
+
+    Validates the value (exit 2 on missing/0/non-integer) and normalizes
+    `--jobs=N` to an integer so callers can rebuild one canonical pair.
+    """
+    out, jobs, i = [], None, 0
+    opts = list(opts)
+    while i < len(opts):
+        o = opts[i]
+        if o == "--jobs":
+            if i + 1 >= len(opts):
+                eprint("--jobs needs a value (N >= 1)")
+                sys.exit(EXIT_USAGE)
+            jobs = _checked_jobs(opts[i + 1])
+            i += 2
+            continue
+        if o.startswith("--jobs="):
+            jobs = _checked_jobs(o.split("=", 1)[1])
+            i += 1
+            continue
+        out.append(o)
+        i += 1
+    return jobs, out
 
 
 def _repair_jobs(opts):
@@ -3760,7 +3800,7 @@ SCAN_ONLY_OPTS = {
     "sensitive": {"--no-second-opinion", "--mock", "--exclude-list",
                   "--incremental", "--since", "--state-file"},
     "convert": {"--profile", "--ac3", "--deinterlace", "--recompress",
-                "--preset", "--crf", "--min-saving", "--exclude-list",
+                "--preset", "--crf", "--min-saving", "--jobs", "--exclude-list",
                 "--incremental", "--since", "--state-file"},
 }
 APPLY_ONLY_OPTS = {
@@ -3769,24 +3809,40 @@ APPLY_ONLY_OPTS = {
     "sensitive": {"--disposition", "--tiers"},
     "convert": {"--only"},
 }
+# Options valid on both the sibling scan and its dry-run/apply (#596: convert
+# --jobs probes N files on scan and converts N items on dry-run/apply).
+BOTH_OPTS = {
+    "convert": {"--jobs"},
+}
 
 
 def split_opts(stage, extra_opts):
     """Split passthrough options into (scan_opts, apply_opts)."""
     scan_o, apply_o = [], []
+    apply_only = APPLY_ONLY_OPTS.get(stage, set())
+    both = BOTH_OPTS.get(stage, set())
     i = 0
     while i < len(extra_opts):
         o = extra_opts[i]
         name = o.split("=", 1)[0] if o.startswith("--") else o
-        if name in APPLY_ONLY_OPTS.get(stage, set()):
+        takes_val = "=" not in o and name in OPT_WITH_VALUE and o.startswith("--")
+        if name in apply_only:
             apply_o.append(o)
-            if "=" not in o and name in OPT_WITH_VALUE:
+            if takes_val:
                 i += 1
                 if i < len(extra_opts):
                     apply_o.append(extra_opts[i])
+        elif name in both:
+            scan_o.append(o)
+            apply_o.append(o)
+            if takes_val:
+                i += 1
+                if i < len(extra_opts):
+                    scan_o.append(extra_opts[i])
+                    apply_o.append(extra_opts[i])
         else:
             scan_o.append(o)
-            if "=" not in o and name in OPT_WITH_VALUE and o.startswith("--"):
+            if takes_val:
                 i += 1
                 if i < len(extra_opts):
                     scan_o.append(extra_opts[i])
@@ -4213,11 +4269,20 @@ def do_scan_sibling(state, stage, extra_opts):
         eprint("convert: nothing to scan")
         sys.exit(EXIT_USAGE)
     opts, _apply_opts = split_opts(stage, list(extra_opts))
+    convert_jobs = None
     if stage == "convert" and "--include-revisar" in opts:
         rec = state["stages"].setdefault("convert", {})
         rec["scan_opts"] = {"include_revisar": True}
         roots = stage_roots(state, stage)  # recompute with _revisar
         opts = [o for o in opts if o != "--include-revisar"]
+    if stage == "convert":
+        # #596: probe parallelism. Default is CPU-based like repair scan
+        # (CPU count capped at 8, 1 = serial); --jobs N / --jobs=N is
+        # validated here and forwarded as one canonical pair. --jobs stays
+        # out of the sibling plan settings, so resume is N-independent.
+        jobs, opts = _extract_jobs_opt(opts)
+        convert_jobs = _default_convert_jobs() if jobs is None else jobs
+        opts = opts + ["--jobs", str(convert_jobs)]
     if stage == "sensitive":
         caps = sibling_caps(state, "media-sensitive")
         if not caps.get("s09_exclusion", True):
@@ -4251,6 +4316,8 @@ def do_scan_sibling(state, stage, extra_opts):
     tt_info = _plan_takeout_trash(plan_path)
     if tt_info:
         rec["scan"]["takeout_trash"] = tt_info
+    if stage == "convert":
+        rec["scan"]["jobs"] = convert_jobs
     if stage == "dedup":
         rec["scan"]["social"] = do_scan_social(state, list(extra_opts))
     rec["scan_opts"] = rec.get("scan_opts", {})
@@ -4258,7 +4325,10 @@ def do_scan_sibling(state, stage, extra_opts):
         rec["scan_opts"]["include_revisar"] = True
     set_status(state, stage, "scanned")
     mark_later_scanned_stale(state, stage)
-    print("%s scanned: %s" % (stage, plan_path))
+    if stage == "convert":
+        print("convert scanned: %s (jobs=%d)" % (plan_path, convert_jobs))
+    else:
+        print("%s scanned: %s" % (stage, plan_path))
 
 
 def sibling_dryrun_argv(state, stage, extra_opts):
@@ -4657,6 +4727,11 @@ def do_dryrun_sibling(state, stage, extra_opts):
             eprint("--dedup-exact-action accepts delete|quarantine|skip (got %r)" % exact_val)
             sys.exit(EXIT_USAGE)
     if stage == "convert":
+        # #596: convert apply.py also takes --jobs N (parallel item encode);
+        # it is recorded in dry_run_opts and reused verbatim on apply.
+        jobs, apply_o = _extract_jobs_opt(apply_o)
+        if jobs is not None:
+            apply_o = apply_o + ["--jobs", str(jobs)]
         if budget_arg is not None:
             budget = parse_size_arg(budget_arg, "--max-new-bytes")
             rec["convert_budget_bytes"] = budget

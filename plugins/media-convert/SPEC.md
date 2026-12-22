@@ -499,6 +499,10 @@ rules per file. It writes:
 - `summary.txt` (includes the provisional quality thresholds);
 - `review.csv`.
 
+Stderr progress (`--progress on`, default) prints phase counters (`[scan 3/4 probe] i/N`) with an
+approximate ETA (`ETA ~Xs/~XmYYs/~XhYYm`) computed from elapsed time; it stays out of stdout and
+every output file, so `--progress off` is byte-identical.
+
 `plan.json` (keys sorted, deterministic; the same input gives the same bytes apart from
 `created`):
 ```json
@@ -657,6 +661,8 @@ the `with` block and torn down with cancel + no-wait shutdown on Ctrl+C
 (never joining queued futures), so SIGINT --jobs 4 exits 130 in < 2 s with
 the journal kept + resumable; `MEDIA_CONVERT_SCAN_TEST_SLOW_S` (seconds) is
 the test-only per-probe sleep for that prompt-exit test.
+The scan progress counter includes an ETA (`[scan 3/4 probe] 12/128 ETA ~1m40s`)
+from elapsed time; it is stderr-only and `--progress off` silences it.
 ```
 
 Loss-accepting flags are recorded in plan.json at scan time; apply cannot add new losses.
