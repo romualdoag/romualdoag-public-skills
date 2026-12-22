@@ -3314,6 +3314,58 @@ def icloud_win_tests(w):
     return r
 
 
+def cp1252_script(script, *args):
+    """Run a skill script with stdout/stderr forced to strict cp1252 (a native
+    Windows code page, without needing Windows). Returns raw bytes."""
+    code = (
+        "import runpy, sys; "
+        "sys.stdout.reconfigure(encoding='cp1252', errors='strict'); "
+        "sys.stderr.reconfigure(encoding='cp1252', errors='strict'); "
+        "sys.argv = [%r] + sys.argv[1:]; "
+        "runpy.run_path(%r, run_name='__main__')"
+        % (os.path.basename(script), os.path.join(SCRIPTS, script))
+    )
+    return subprocess.run([sys.executable, "-I", "-c", code] + list(args),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=300)
+
+
+def unicode_console_tests(w):
+    """WIN-UNICODE-CRASH (#594): a CJK/emoji file name with stdout/stderr forced
+    to strict cp1252 must not kill scan, apply (dry-run and --apply) or undo.
+    Fails on the pre-fix scripts (UnicodeEncodeError printing the path)."""
+    r = {}
+    lib, dest = f"{w}/unilib", f"{w}/unidest"
+    out = f"{w}/uniplan_日本_😀"
+    jpg(f"{lib}/plain.jpg")
+    exif(f"{lib}/plain.jpg", "-DateTimeOriginal=2020:01:02 10:00:00")
+    name = "foto_日本_😀.jpg"
+    os.rename(f"{lib}/plain.jpg", f"{lib}/{name}")
+    p = cp1252_script("scan.py", lib, "--dest", dest, "--out", out,
+                      "--tz", TZ, "--min-age", "0", "--cache", "")
+    r["WIN-UNICODE scan.py exits 0 on cp1252 stdout (CJK/emoji name)"] = (
+        p.returncode == 0)
+    if p.returncode != 0:
+        print("scan cp1252 stderr:", p.stderr.decode("cp1252", "replace")[-500:])
+    plan = json.load(open(f"{out}/plan.json", encoding="utf-8"))
+    r["WIN-UNICODE scan.py plans the CJK/emoji file"] = bool(plan["operations"])
+    p = cp1252_script("apply.py", f"{out}/plan.json", "--mode", "copy")
+    r["WIN-UNICODE apply.py dry-run exits 0 on cp1252 stdout"] = (
+        p.returncode == 0
+        and "[dry-run]" in p.stdout.decode("cp1252", "replace"))
+    p = cp1252_script("apply.py", f"{out}/plan.json", "--mode", "copy", "--apply")
+    r["WIN-UNICODE apply.py --apply exits 0 on cp1252 stdout"] = (
+        p.returncode == 0 and os.path.isfile(f"{out}/journal.jsonl"))
+    p = cp1252_script("undo.py", f"{out}/journal.jsonl", "--dry-run")
+    r["WIN-UNICODE undo.py --dry-run exits 0 on cp1252 stdout"] = (
+        p.returncode == 0)
+    p = cp1252_script("undo.py", f"{out}/journal.jsonl")
+    r["WIN-UNICODE undo.py exits 0 on cp1252 stdout"] = (
+        p.returncode == 0
+        and not any(n.endswith(".jpg") for n in tree(dest)))
+    return r
+
+
 def windows_native_tests():
     """Native Windows without Git Bash/WSL: `--out` on another drive than
     `--src` (library on D:, plan on C:) must not crash scan.py.
@@ -4155,6 +4207,7 @@ def main():
     loops.update(consensus_tests(w))
     loops.update(o21_gps_and_quarter_hour_tests(w))
     loops.update(windows_native_tests())
+    loops.update(unicode_console_tests(w))
     loops.update(icloud_win_tests(w))
     loops.update(x05_tag_tests())
     loops.update(o08_unit_tests())

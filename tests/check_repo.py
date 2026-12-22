@@ -127,6 +127,13 @@ Checks:
      on main (PR/branch runs stay cancellable); other workflows must not cancel
      main either; self-test rejects the old tests-${{ github.ref }} / true
      config; tests/ci/README.md documents the rule
+ 32. CLI stdio safety (#594): every script under
+     plugins/<plugin>/skills/<plugin>/scripts/ that is a CLI (top-level main()
+     or if __name__ == "__main__" guard) starts its entry point by calling
+     fix_stdio() (ml.fix_stdio()/_fix_stdio()), so printing a CJK/emoji path
+     never raises UnicodeEncodeError on a native Windows code page; synthetic
+     fixtures (tests/test_fix_stdio_cli.py) prove the rule rejects missing or
+     late calls and accepts both entry shapes
   Python 3.9+ standard library only.
 """
 import ast
@@ -2350,6 +2357,119 @@ def check_devlog_loops():
                  % (rel(path), sourced, rows))
 
 
+def _is_main_guard(test):
+    """True for `if __name__ == "__main__":` (either operand order)."""
+    if not (isinstance(test, ast.Compare) and len(test.ops) == 1
+            and isinstance(test.ops[0], ast.Eq)):
+        return False
+    left, right = test.left, test.comparators[0]
+    name_const = (isinstance(left, ast.Name) and left.id == "__name__"
+                  and isinstance(right, ast.Constant) and right.value == "__main__")
+    rev_const = (isinstance(right, ast.Name) and right.id == "__name__"
+                 and isinstance(left, ast.Constant) and left.value == "__main__")
+    return name_const or rev_const
+
+
+def _top_function(tree, name):
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return node
+    return None
+
+
+def _is_fix_stdio_stmt(stmt):
+    """True for a bare statement calling fix_stdio()/_fix_stdio()/ml.fix_stdio()."""
+    if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Call)):
+        return False
+    func = stmt.value.func
+    if isinstance(func, ast.Name):
+        return func.id in ("fix_stdio", "_fix_stdio")
+    if isinstance(func, ast.Attribute):
+        return func.attr in ("fix_stdio", "_fix_stdio")
+    return False
+
+
+def _first_body_stmt(body):
+    """First executable statement, skipping a docstring."""
+    for stmt in body:
+        if (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant)
+                and isinstance(stmt.value.value, str)):
+            continue
+        return stmt
+    return None
+
+
+def cli_fix_stdio_problem(source):
+    """Return why a parsed CLI script is unsafe, or None when it starts with fix_stdio().
+
+    A CLI script is one with a top-level `def main` or an
+    `if __name__ == "__main__"` guard. Its entry point (main(), the guard
+    block, or the helper the guard delegates to) must call fix_stdio() first.
+    Library modules (no main/guard) are ignored.
+    """
+    try:
+        tree = ast.parse(source)
+    except SyntaxError as exc:
+        return "cannot parse Python source: %s" % exc
+    entry = None
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == "main":
+            entry = ("main()", node.body)
+            break
+    if entry is None:
+        for node in tree.body:
+            if not (isinstance(node, ast.If) and _is_main_guard(node.test)):
+                continue
+            first = _first_body_stmt(node.body)
+            if (first is not None and isinstance(first, ast.Expr)
+                    and isinstance(first.value, ast.Call)
+                    and isinstance(first.value.func, ast.Name)):
+                fn = _top_function(tree, first.value.func.id)
+                if fn is not None:
+                    entry = ("__main__ guard -> %s()" % fn.name, fn.body)
+                    break
+            entry = ("__main__ guard", node.body)
+            break
+    if entry is None:
+        return None
+    label, body = entry
+    first = _first_body_stmt(body)
+    if first is not None and _is_fix_stdio_stmt(first):
+        return None
+    return ("%s must start by calling fix_stdio() (e.g. ml.fix_stdio(); "
+            "printing a non-ASCII path crashes on a cp1252 console)" % label)
+
+
+def check_fix_stdio_clis():
+    """#594: every media-* CLI starts its main()/guard by calling fix_stdio()."""
+    for plugin in sorted(os.listdir(PLUGINS)):
+        scripts = os.path.join(PLUGINS, plugin, "skills", plugin, "scripts")
+        if not os.path.isdir(scripts):
+            continue
+        for name in sorted(os.listdir(scripts)):
+            if not name.endswith(".py"):
+                continue
+            path = os.path.join(scripts, name)
+            try:
+                with open(path, encoding="utf-8") as fh:
+                    source = fh.read()
+            except OSError as exc:
+                fail("fix_stdio: cannot read %s: %s" % (rel(path), exc))
+                continue
+            problem = cli_fix_stdio_problem(source)
+            if problem:
+                fail("fix_stdio: %s: %s" % (rel(path), problem))
+
+
+def check_fix_stdio():
+    """CLI stdio safety (#594): real tree scan + synthetic rule fixtures."""
+    check_fix_stdio_clis()
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_fix_stdio_cli
+    for msg in test_fix_stdio_cli.run_all():
+        fail(msg)
+
+
 def main():
     check_devlog_loops()
     check_evals_ci_gate()
@@ -2382,6 +2502,7 @@ def main():
     check_skill_selfcontained()
     check_closed_card_api_surface()
     check_skill_contract()
+    check_fix_stdio()
     check_evals_workflow()
     check_ci_label_events()
     check_ci_main_concurrency()

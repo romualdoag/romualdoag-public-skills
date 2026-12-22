@@ -612,6 +612,7 @@ def out_inside_src(src_abs, out_abs):
 
 
 def main():
+    ml.fix_stdio()
     a = parse_args(sys.argv[1:])
     try:
         tz = ml.tzinfo(a["tz"])

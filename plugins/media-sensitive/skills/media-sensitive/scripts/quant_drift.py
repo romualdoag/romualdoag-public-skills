@@ -25,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import fetch_models as fm  # noqa: E402
 import frames as fr  # noqa: E402
+import medialib as ml  # noqa: E402
 
 # Benign synthetic inputs only (same spirit as tests/test_real_models.py SYNTHETIC).
 SYNTHETIC = [
@@ -64,6 +65,7 @@ def second_score(sess, np, png, pre):
 
 
 def main(argv=None):
+    ml.fix_stdio()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--models-dir")
     ap.add_argument("--int8", default="adamcodd-vit-int8")

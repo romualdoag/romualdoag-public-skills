@@ -27,6 +27,9 @@ import re
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import medialib as ml  # noqa: E402
+
 BACKENDS = ("nvenc", "amf", "qsv", "vaapi", "videotoolbox")
 OFF = "off"
 AUTO = "auto"
@@ -212,6 +215,7 @@ def describe(ffmpeg, profile="compat"):
 
 
 if __name__ == "__main__":
+    ml.fix_stdio()
     ff = sys.argv[1] if len(sys.argv) > 1 else "ffmpeg"
     prof = sys.argv[2] if len(sys.argv) > 2 else "compat"
     print(describe(ff, prof))

@@ -80,6 +80,58 @@ def scan(roots, out, mock=None, extra=(), env=None):
     return sh(cmd + list(extra), env=env)
 
 
+def cp1252_script(script, *args):
+    """Run a skill script with stdout/stderr forced to strict cp1252 (a native
+    Windows code page, without needing Windows). Returns raw bytes."""
+    code = (
+        "import runpy, sys; "
+        "sys.stdout.reconfigure(encoding='cp1252', errors='strict'); "
+        "sys.stderr.reconfigure(encoding='cp1252', errors='strict'); "
+        "sys.argv = [%r] + sys.argv[1:]; "
+        "runpy.run_path(%r, run_name='__main__')"
+        % (script, os.path.join(SCRIPTS, script))
+    )
+    return subprocess.run([sys.executable, "-I", "-c", code] + list(args),
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                          timeout=300)
+
+
+def unicode_console_tests(work):
+    """WIN-UNICODE-CRASH (#594): a CJK/emoji file name with stdout/stderr forced
+    to strict cp1252 must not crash scan, apply (dry-run and --apply) or undo.
+    Fails on the pre-fix scripts (UnicodeEncodeError printing the path)."""
+    w = os.path.join(work, "unicode594")
+    lib = os.path.join(w, "lib")
+    out = os.path.join(w, "plan_日本_😀")
+    name = "foto_日本_😀.jpg"
+    img(os.path.join(lib, "plain.jpg"))
+    os.rename(os.path.join(lib, "plain.jpg"), os.path.join(lib, name))
+    mock = write_json(os.path.join(w, "mock.json"), {"files": {
+        name: {"det_core": 0.8, "second": 0.7}}})
+    r = cp1252_script("scan.py", lib, "--out", out, "--mock", mock, "--min-age", "10")
+    check("WIN-UNICODE sensitive scan.py exits 0 on cp1252 stdout",
+          r.returncode == 0, r.stderr.decode("cp1252", "replace")[-300:])
+    plan = os.path.join(out, "plan.json")
+    r = cp1252_script("apply.py", plan, "--disposition", "rename",
+                      "--progress", "off")
+    check("WIN-UNICODE sensitive apply.py dry-run exits 0 on cp1252 stdout",
+          r.returncode == 0 and b"[dry-run]" in r.stdout,
+          r.stderr.decode("cp1252", "replace")[-300:])
+    r = cp1252_script("apply.py", plan, "--disposition", "rename",
+                      "--apply", "--progress", "off")
+    check("WIN-UNICODE sensitive apply.py --apply exits 0 on cp1252 stdout",
+          r.returncode == 0 and os.path.exists(os.path.join(out, "journal.jsonl")),
+          r.stderr.decode("cp1252", "replace")[-300:])
+    jr = os.path.join(out, "journal.jsonl")
+    r = cp1252_script("undo.py", jr, "--dry-run", "--progress", "off")
+    check("WIN-UNICODE sensitive undo.py --dry-run exits 0 on cp1252 stdout",
+          r.returncode == 0, r.stderr.decode("cp1252", "replace")[-300:])
+    r = cp1252_script("undo.py", jr, "--progress", "off")
+    check("WIN-UNICODE sensitive undo.py exits 0 on cp1252 stdout",
+          r.returncode == 0 and os.path.isfile(os.path.join(lib, name)),
+          r.stderr.decode("cp1252", "replace")[-300:])
+
+
 def write_json(path, data):
     with open(path, "w", encoding="utf-8") as fh:
         json.dump(data, fh)
@@ -3007,6 +3059,7 @@ def run(work):
         print("skip real-model test (onnxruntime or verified weights absent)")
 
     apply_tests(work)
+    unicode_console_tests(work)
     undo_tmp_ownership_tests(work)
     takeout_index_tests(work)
     sec_r02_tests(work)

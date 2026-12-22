@@ -382,6 +382,7 @@ def _restore_pending(rec, kind, dry):
 
 
 def main():
+    ml.fix_stdio()
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(2)

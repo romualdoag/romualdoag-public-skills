@@ -36,6 +36,8 @@ import urllib.parse
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import medialib as ml  # noqa: E402
 DEFAULT_MANIFEST = os.path.join(HERE, "models.json")
 ALLOWED_SCHEMES = ("https", "file")  # file:// exists for offline tests with local fake models
 
@@ -176,6 +178,7 @@ def select(models, only):
 
 
 def main(argv=None):
+    ml.fix_stdio()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)  # #287
     ap.add_argument("--models-dir")
