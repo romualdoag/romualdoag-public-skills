@@ -417,3 +417,36 @@ run (or provides an API key), run the four invocations above, record
   no filenames/paths in shareable output. No `git stash`, no merge, no tag, no
   GitHub Release, no comments on issues. Thread contract: branch
   `task/378-gate-v100`, worktree `<scratch>/wt-fix-378b`, `Refs #378`.
+
+## Final matrix addendum — main `a0f11c8` (2026-12-22)
+
+After the `#584` fix merged as `#585` (`a0f11c8`, Arch `vendor_perl` guard:
+`os` is computed before the Linux-only perl dirs; `DOCTOR_PERL_DIRS` test hook;
+`check_arch_perl_path`), the release-candidate tree was re-verified on the
+exact commit:
+
+- **Push run** `50971383422` on `a0f11c8`: **success 25/25**.
+- **Full matrix run** `50971393979` (`workflow_dispatch`, `full_matrix=true`)
+  on `a0f11c8`: **success 55/55 (run attempt 3)**. All six
+  `archlinux:latest` jobs passed. Two `fedora:latest` jobs
+  (`media-consolidate`, `media-dedup`) timed out at the 45-minute job limit
+  while `doctor --install --yes` was stuck in dnf inside the runner (38 min
+  with no progress); each was rerun individually (`gh run rerun --job`) and
+  passed, after which `ci-gate` passed. No test assertion failed in this
+  matrix run.
+- Gates recorded in the previous addendum on `0cb9ab3` remain valid for
+  `a0f11c8`: the only code change between them is `shared/check_prereqs.sh`
+  (Linux guard for the Arch perl dirs) and its test; local
+  `tests/test_doctor.py`, `check_repo`, `sync_shared --check`,
+  `evals-gate.sh`, `claude plugin validate --strict` and privacy grep were
+  green on `#585`.
+
+### Remaining owner steps before the tag
+
+1. **Behavioural evals**: the authorized round is recorded in the previous
+   addendum (routers 1.0; safety best 0.994/0.983 vs strict threshold 1.0,
+   ran on the `916944b` skill tree, not re-run on `a0f11c8`). Owner decision
+   needed: accept the recorded results or schedule another round.
+2. **Final whole-library audit** on the release commit (owner machine, #40
+   decision).
+3. **Tag/Release `v1.0.0`** by the owner after the gate is approved.
