@@ -4669,6 +4669,13 @@ def main():
     print(minskip.stdout, end="")
     _report_subprocess_failure("test_min_age_skip.py", minskip)
     check(minskip.returncode == 0, "min-age skip visibility (#593, test_min_age_skip.py)")
+    soclikely = subprocess.run([sys.executable, "-I",
+                                os.path.join(ROOT, "tests", "test_social_likely_592.py")],
+                               capture_output=True, text=True)
+    print(soclikely.stdout, end="")
+    _report_subprocess_failure("test_social_likely_592.py", soclikely)
+    check(soclikely.returncode == 0,
+          "social likely labels (#592, test_social_likely_592.py)")
     if shutil.which("ffmpeg") is None or shutil.which("exiftool") is None:
         print("SKIP: ffmpeg/exiftool not installed (needed for synthetic fixtures)")
         print("checks: %d, failures: %d" % (CHECKS, len(FAILS)))
