@@ -56,7 +56,7 @@ def run(script, args, env_extra=None, path=None, stdin=""):
     env = dict(os.environ)
     for var in ("DOCTOR_PM", "DOCTOR_DRYRUN", "DOCTOR_DISTRO", "DOCTOR_HAS_FUSION",
                 "DOCTOR_PACMAN_JACK2", "DOCTOR_PACMAN_PIPEWIRE", "DOCTOR_UNAME",
-                "LOCALAPPDATA"):
+                "DOCTOR_PERL_DIRS", "LOCALAPPDATA"):
         env.pop(var, None)
     if path is not None:
         env["PATH"] = path
@@ -916,6 +916,83 @@ def check_windows_winget_path(fail, tmp):
         fail("doctor[winpath/linux]: non-Windows must not emit the Windows PATH note")
 
 
+def check_arch_perl_path(fail, tmp):
+    """#584: Arch perl dirs are Linux-only and must not shadow the winpath stubs.
+
+    On archlinux:latest /usr/bin/vendor_perl holds the real exiftool; appending
+    it unconditionally put it ahead of the synthetic winpath stub, so the
+    DOCTOR_UNAME=MINGW64 winpath tests reported exiftool missing. Guard the
+    block with os=Linux; DOCTOR_PERL_DIRS simulates the Arch dirs without root:
+    MINGW64 and Darwin ignore them, Linux still appends them.
+    """
+    rows = [
+        ("exiftool", "required", "command -v exiftool >/dev/null 2>&1 && exiftool -ver",
+         "exif", ["exiftool"] * 7, "https://example.invalid/ex", "-"),
+    ]
+    base = os.path.join(tmp, "archperl")
+    script = make_fixture(base, rows)
+    tools = tool_dir(base, BASIC_TOOLS + ["bash"])
+    shadow = os.path.join(base, "vendor_perl")
+    _stub_tool(os.path.join(shadow, "exiftool"),
+               "echo 'SHADOW-PERL-EXIFTOOL' >&2; exit 1")
+    good = os.path.join(base, "site_perl")
+    _stub_tool(os.path.join(good, "exiftool"), "echo '13.68'")
+    lad = os.path.join(base, "localappdata")
+    _stub_tool(os.path.join(lad, "Programs", "ExifTool", "exiftool"), "echo '13.69'")
+
+    def to_posix(p):
+        # MSYS PATH entries cannot carry a drive-letter colon (see win_to_posix).
+        q = p.replace(os.sep, "/")
+        if os.name == "nt" and len(q) > 1 and q[1] == ":" and q[0].isalpha():
+            q = "/" + q[0].lower() + q[2:]
+        return q
+
+    def run_json(env):
+        rc, out, err = run(script, ["--json"], env, path=tools)
+        try:
+            return rc, json.loads(out), err
+        except ValueError as e:
+            fail("doctor[archperl]: --json invalid (%s): %r" % (e, out[:200]))
+            return rc, None, err
+
+    def row_of(data):
+        return next((t for t in data.get("tools", []) if t.get("name") == "exiftool"), {})
+
+    # 1) MINGW64 + fake Arch perl dir + winpath stub appended after it: stub wins.
+    rc, data, err = run_json({"DOCTOR_PM": "winget", "DOCTOR_UNAME": "MINGW64_NT-10.0",
+                              "LOCALAPPDATA": lad.replace(os.sep, "/"),
+                              "DOCTOR_PERL_DIRS": to_posix(shadow)})
+    if data is None:
+        return
+    row = row_of(data)
+    if rc != 0 or data.get("required_ok") is not True or row.get("status") != "ok" \
+            or row.get("version") != "13.69":
+        fail("doctor[archperl/mingw]: Linux perl dirs must not shadow the MINGW winpath stub "
+             "(rc=%s %r err=%r)" % (rc, row, err[-300:]))
+
+    # 2) Linux still appends the perl dirs (real Arch behavior unchanged).
+    rc, data, err = run_json({"DOCTOR_PM": "pacman", "DOCTOR_UNAME": "Linux",
+                              "DOCTOR_PERL_DIRS": to_posix(good + " "
+                                                           + os.path.join(base, "core_perl"))})
+    if data is None:
+        return
+    row = row_of(data)
+    if rc != 0 or data.get("required_ok") is not True or row.get("status") != "ok" \
+            or row.get("version") != "13.68":
+        fail("doctor[archperl/linux]: Linux must still append the perl dirs (rc=%s %r err=%r)"
+             % (rc, row, err[-300:]))
+
+    # 3) Darwin (non-Linux) ignores the perl dirs.
+    rc, data, err = run_json({"DOCTOR_PM": "brew", "DOCTOR_UNAME": "Darwin",
+                              "DOCTOR_PERL_DIRS": to_posix(good)})
+    if data is None:
+        return
+    row = row_of(data)
+    if rc != 1 or data.get("required_ok") is not False or row.get("status") != "missing":
+        fail("doctor[archperl/darwin]: non-Linux must ignore the perl dirs (rc=%s %r err=%r)"
+             % (rc, row, err[-300:]))
+
+
 def run_all():
     failures = []
     tmp = tempfile.mkdtemp(prefix="doctor-test-")
@@ -937,6 +1014,7 @@ def run_all():
         check_hw_note_cr(failures.append, tmp)
         check_find_rect_probe(failures.append, tmp)
         check_windows_winget_path(failures.append, tmp)
+        check_arch_perl_path(failures.append, tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return failures
