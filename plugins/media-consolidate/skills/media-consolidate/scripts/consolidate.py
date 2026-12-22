@@ -98,6 +98,11 @@ SOCIAL_SCRIPTS = ("social_scan.py", "social_apply.py", "social_undo.py")
 SOCIAL_SUBDIR = "social"
 SOCIAL_PLAN = "social_plan.json"
 SOCIAL_JOURNAL = "journal.jsonl"
+# #591: when a selected social row is a duplicate that dedup moves/moved, the
+# social child gets a filtered copy of the plan (and labels) without it, and
+# consolidate reports it as already handled by dedup instead of a refusal.
+SOCIAL_EFFECTIVE_PLAN = "social_plan.effective.json"
+SOCIAL_EFFECTIVE_LABELS = "labels.effective.csv"
 # stage -> sibling skill (intake is done by consolidate itself)
 STAGE_SKILL = {
     "repair": "media-repair",
@@ -4262,18 +4267,20 @@ def sibling_social_scan_argv(state, scan_opts):
     return argv
 
 
-def sibling_social_dryrun_argv(state, action=None, labels=None):
+def sibling_social_dryrun_argv(state, action=None, labels=None, plan_path=None):
     """Argv for the social apply dry-run (confirmed rows by default).
 
     With `labels` (the reviewed path,label CSV) it passes `--only FILE` so the
     sibling selects only approve rows, including reviewed `likely` rows.
-    The journal defaults to journal.jsonl next to the social plan (inside
+    `plan_path` is the original social plan, or the #591 filtered copy when
+    some selected rows are already handled by the dedup sub-step.
+    The journal defaults to journal.jsonl next to the plan (inside
     plans/02-dedup/social/), so it never touches the dedup sibling's files.
     """
     skill = STAGE_SKILL["dedup"]
     py = pick_python(state, skill)
     argv = [py, "-I", sibling_script(state, skill, "social_apply.py"),
-            social_plan_file(state), "--action", action or "skip"]
+            plan_path or social_plan_file(state), "--action", action or "skip"]
     if labels:
         argv += ["--only", os.path.abspath(labels)]
     for r in [os.path.abspath(x) for x in state["config"].get("references", [])]:
@@ -4390,7 +4397,7 @@ def _opt_value(opts, name):
     return None
 
 
-def sibling_social_apply_argv(state):
+def sibling_social_apply_argv(state, plan_path=None, labels_path=None):
     """Argv for the social apply (confirmed rows by default, or --only labels).
 
     Without labels it passes --allow-unreviewed: the consolidate dry-run prints
@@ -4400,23 +4407,331 @@ def sibling_social_apply_argv(state):
     sibling gets `--only labels.csv --action quarantine`: only approve rows
     move, likely rows are never deleted, and the labels file is bound by the
     consolidate token.  For `delete` the child's own token from the dry-run is
-    forwarded too.
+    forwarded too.  #591: `plan_path`/`labels_path` may point to the filtered
+    effective copies when selected rows were already handled by dedup.
     """
     rec = state["stages"].get("dedup", {})
     dry = rec.get("dry_run") or {}
     social = dry.get("social") if isinstance(dry.get("social"), dict) else {}
     action = social.get("action") or "skip"
-    labels = social.get("labels")
+    labels = labels_path if labels_path is not None else social.get("labels")
     if labels:
         if action != "quarantine":
             eprint("dedup apply: --social-labels only quarantines approved rows "
                    "(likely rows are never deleted); refusing action %r" % action)
             sys.exit(EXIT_USAGE)
-        return sibling_social_dryrun_argv(state, "quarantine", labels) + ["--apply"]
-    argv = sibling_social_dryrun_argv(state, action) + ["--apply", "--allow-unreviewed"]
+        return sibling_social_dryrun_argv(state, "quarantine", labels, plan_path) + ["--apply"]
+    argv = sibling_social_dryrun_argv(state, action, None, plan_path) + ["--apply", "--allow-unreviewed"]
     if action == "delete" and social.get("token"):
         argv += ["--confirm", social["token"]]
     return argv
+
+
+def _load_json_file(path):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _dedup_plan_info(state):
+    """(groups, manifest) from the dedup scan plan; empty when unreadable."""
+    plan = _load_json_file(sibling_plan_file(state, "dedup"))
+    if not isinstance(plan, dict):
+        return [], {}
+    groups = plan.get("groups") if isinstance(plan.get("groups"), list) else []
+    manifest = plan.get("manifest") if isinstance(plan.get("manifest"), dict) else {}
+    return groups, manifest
+
+
+def _dedup_losers(state, exact_action="quarantine"):
+    """Media paths the dedup plan marks as losers to move/delete."""
+    groups, _manifest = _dedup_plan_info(state)
+    out = set()
+    for g in groups:
+        if not isinstance(g, dict):
+            continue
+        tier = g.get("tier")
+        if tier not in ("exact", "same"):
+            continue
+        if tier == "exact" and exact_action == "skip":
+            continue
+        for m in g.get("members") or []:
+            if not isinstance(m, dict):
+                continue
+            if m.get("keep") or m.get("keeper") or m.get("reference"):
+                continue
+            p = m.get("path")
+            if isinstance(p, str):
+                out.add(p)
+    return out
+
+
+def _split_quarantine_src(rest, manifest):
+    """Source path of a dedup `[dry-run] quarantine` line (handles ' -> ' in names)."""
+    keys = set(manifest) if manifest else set()
+    positions, start = [], 0
+    while True:
+        i = rest.find(" -> ", start)
+        if i < 0:
+            break
+        positions.append(i)
+        start = i + 4
+    for i in positions:
+        src = rest[:i]
+        if src in keys:
+            return src
+    return rest[:positions[0]] if positions else None
+
+
+def _dedup_dryrun_handled(state, stdout, exact_action="quarantine", rc=None):
+    """Media paths dedup dry-run says it will move/delete (#591 overlap).
+
+    Parsing the sibling dry-run output respects groups it refused (their
+    paths never appear as planned moves); a sibling that prints no move
+    lines and no REFUSED marker falls back to the plan losers so simple
+    stubs still work. With --dedup-exact-action delete the dry-run stops at
+    the delete confirmation token (rc 2) before listing same-group moves, so
+    every plan loser is planned to leave (deleted or quarantined) once the
+    confirm token is passed on apply.
+    """
+    if exact_action == "delete" and rc == 2:
+        return _dedup_losers(state, "delete")
+    _groups, manifest = _dedup_plan_info(state)
+    moved = set()
+    saw_move = False
+    q_prefix = "[dry-run] quarantine (media) "
+    d_prefix = "  [delete] "
+    for raw in (stdout or "").splitlines():
+        line = raw.rstrip("\r")
+        if line.startswith(q_prefix):
+            src = _split_quarantine_src(line[len(q_prefix):], manifest)
+            if src:
+                moved.add(src)
+                saw_move = True
+        elif line.startswith(d_prefix):
+            m = re.match(r"^(.*?) \(\d+(?:\.\d+)? MiB\)  keeper: ",
+                         line[len(d_prefix):])
+            if m:
+                moved.add(m.group(1))
+                saw_move = True
+    if saw_move:
+        return moved
+    if "REFUSED" in (stdout or ""):
+        return set()
+    return _dedup_losers(state, exact_action)
+
+
+def _dedup_apply_handled(state):
+    """Media paths dedup has moved/deleted (#591 overlap at apply time).
+
+    Reads the live dedup journal records; also trusts a missing origin whose
+    expected `_duplicados/` copy exists with the plan's SHA-256 (crashed run
+    or a stub that moves without journaling the source path).
+    """
+    pdir = plan_dir(state, "dedup")
+    journal = os.path.join(pdir, "journal.jsonl")
+    live = {}
+    deleted = set()
+    for r in _journal_records(journal):
+        action = r.get("action")
+        if action == "apply" and r.get("dst"):
+            live[r["dst"]] = r
+        elif action == "undo" and r.get("dst"):
+            live.pop(r["dst"], None)
+        if action == "delete" and r.get("src"):
+            if r.get("status") in ("deleted", "deleting"):
+                deleted.add(r["src"])
+        elif action == "undo" and r.get("src") in deleted:
+            deleted.discard(r["src"])
+    handled = set(deleted)
+    for r in live.values():
+        src = r.get("src")
+        if isinstance(src, str):
+            handled.add(src)
+    plan = _load_json_file(sibling_plan_file(state, "dedup"))
+    groups = plan.get("groups") if isinstance(plan, dict) and isinstance(plan.get("groups"), list) else []
+    manifest = plan.get("manifest") if isinstance(plan, dict) and isinstance(plan.get("manifest"), dict) else {}
+    roots = plan.get("roots") if isinstance(plan, dict) and isinstance(plan.get("roots"), list) else []
+    for g in groups:
+        if not isinstance(g, dict) or g.get("tier") not in ("exact", "same"):
+            continue
+        for m in g.get("members") or []:
+            if not isinstance(m, dict):
+                continue
+            if m.get("keep") or m.get("keeper") or m.get("reference"):
+                continue
+            p = m.get("path")
+            if not isinstance(p, str) or os.path.lexists(p):
+                continue
+            root = m.get("root")
+            if not isinstance(root, str):
+                root = next((r for r in roots if isinstance(r, str) and _path_inside(p, r)), None)
+            if not root:
+                continue
+            try:
+                rel = os.path.relpath(p, root)
+            except ValueError:
+                continue
+            if rel == ".." or rel.startswith(".." + os.sep):
+                continue
+            expected = os.path.join(root, "_duplicados", rel)
+            if not os.path.isfile(expected):
+                continue
+            meta = manifest.get(p)
+            digest = meta.get("sha256") if isinstance(meta, dict) else None
+            if digest and sha256_file(expected) != digest:
+                continue
+            handled.add(p)
+    return handled
+
+
+def _social_plan_data(state):
+    plan = _load_json_file(social_plan_file(state))
+    if not isinstance(plan, dict) or not isinstance(plan.get("files"), list):
+        return None
+    return plan
+
+
+def _labels_approve_paths(labels):
+    """Paths with label==approve in a review_ui labels CSV."""
+    out = []
+    try:
+        with open(labels, newline="", encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+    except (OSError, ValueError):
+        return out
+    if not rows:
+        return out
+    header = [h.strip().lower() for h in rows[0]]
+    if "path" not in header or "label" not in header:
+        return out
+    pi, li = header.index("path"), header.index("label")
+    for r in rows[1:]:
+        if r and len(r) > max(pi, li) and r[li].strip().lower() == "approve":
+            out.append(r[pi])
+    return out
+
+
+def social_selected_paths(state, action, labels):
+    """Plan paths social_apply selects for action/labels (same rules as select())."""
+    plan = _social_plan_data(state)
+    if plan is None or action == "skip":
+        return []
+    files = [f for f in plan["files"]
+             if isinstance(f, dict) and isinstance(f.get("path"), str)]
+    by_path = {f["path"]: f for f in files}
+    if action == "delete":
+        if labels:
+            wanted = [by_path[p] for p in _labels_approve_paths(labels) if p in by_path]
+        else:
+            wanted = [f for f in files if f.get("tier") == "confirmed"]
+        return [f["path"] for f in wanted
+                if f.get("tier") == "confirmed"
+                and str(f.get("platform") or "").lower() in ("tiktok", "kwai")]
+    if action != "quarantine":
+        return []
+    if labels:
+        return [p for p in _labels_approve_paths(labels) if p in by_path]
+    return [f["path"] for f in files if f.get("tier") == "confirmed"]
+
+
+def _write_filtered_labels(src, dst, overlap_keys, overlap_raw):
+    with open(src, newline="", encoding="utf-8") as fh:
+        rows = list(csv.reader(fh))
+    if not rows:
+        with open(dst, "w", encoding="utf-8"):
+            pass
+        return
+    header = [h.strip().lower() for h in rows[0]]
+    pi = header.index("path") if "path" in header else None
+    out = [rows[0]]
+    for r in rows[1:]:
+        if pi is not None and r and len(r) > pi:
+            if r[pi] in overlap_raw or _norm_path_key(r[pi]) in overlap_keys:
+                continue
+        out.append(r)
+    with open(dst, "w", newline="", encoding="utf-8") as fh:
+        csv.writer(fh).writerows(out)
+
+
+def prepare_social_effective(state, action, labels, handled):
+    """Filter dedup-handled rows out of the social child's plan/labels (#591).
+
+    Returns (plan_path, labels_path, overlap_paths, selected_paths). When no
+    selected row is handled by dedup the original files are used unchanged;
+    otherwise a filtered copy lives next to the social journal (same dir, so
+    social_apply still writes its journal/mapping beside social_plan.json).
+    """
+    plan_path = social_plan_file(state)
+    plan = _social_plan_data(state)
+    selected = social_selected_paths(state, action, labels) if plan is not None else []
+    handled_keys = {_norm_path_key(p) for p in handled if isinstance(p, str)}
+    overlap, seen = [], set()
+    for p in selected:
+        k = _norm_path_key(p)
+        if k in handled_keys and k not in seen:
+            overlap.append(p)
+            seen.add(k)
+    if not overlap or plan is None:
+        return plan_path, labels, overlap, selected
+    eff = dict(plan)
+    eff["files"] = [f for f in plan["files"]
+                    if not (isinstance(f, dict) and isinstance(f.get("path"), str)
+                            and _norm_path_key(f["path"]) in seen)]
+    eff_plan = os.path.join(social_subdir(state), SOCIAL_EFFECTIVE_PLAN)
+    atomic_write_json(eff_plan, eff)
+    eff_labels = labels
+    if labels:
+        eff_labels = os.path.join(social_subdir(state), SOCIAL_EFFECTIVE_LABELS)
+        _write_filtered_labels(labels, eff_labels, seen, set(overlap))
+    return eff_plan, eff_labels, overlap, selected
+
+
+def social_group_warnings(state, selected, handled):
+    """(all_stamped, no_copy) duplicate-group keeper lists (#591 warning).
+
+    all_stamped: every copy of the group is a selected social row.
+    no_copy: every copy leaves the active library (selected social rows plus
+    dedup losers); the keeper being stamped is enough to leave no copy.
+    """
+    groups, _manifest = _dedup_plan_info(state)
+    sel = {_norm_path_key(p) for p in selected if isinstance(p, str)}
+    hnd = {_norm_path_key(p) for p in handled if isinstance(p, str)}
+    all_stamped, no_copy = [], []
+    for g in groups:
+        if not isinstance(g, dict) or g.get("tier") not in ("exact", "same"):
+            continue
+        members = [m.get("path") for m in (g.get("members") or [])
+                   if isinstance(m, dict) and isinstance(m.get("path"), str)]
+        if not members:
+            continue
+        keys = [_norm_path_key(p) for p in members]
+        keeper = g.get("keeper") or members[0]
+        if all(k in sel for k in keys):
+            all_stamped.append(keeper)
+        if all(k in sel or k in hnd for k in keys):
+            no_copy.append(keeper)
+    return all_stamped, no_copy
+
+
+def format_social_no_copy_warning(no_copy, all_stamped=0):
+    msg = ("WARNING: %d duplicate group(s) would leave no copy in the library "
+           "(stamped copies quarantined and duplicates moved by dedup)" % no_copy)
+    if all_stamped:
+        msg += " (%d with every copy stamped)" % all_stamped
+    return msg + "\n"
+
+
+def _social_summary_counts(stdout):
+    """(quarantined, refused) from the social_apply summary line, or None."""
+    for line in reversed((stdout or "").splitlines()):
+        m = re.match(r"^(?:would quarantine|done): (\d+) file\(s\) quarantined, (\d+) refused$",
+                     line.strip())
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    return None
 
 
 def do_scan_social(state, scan_opts):
@@ -5035,6 +5350,8 @@ def do_dryrun_sibling(state, stage, extra_opts):
     if stage == "dedup" and exact_action == "delete":
         exact_delete_token = _release_sibling_token(proc.stdout or "")
     social = None
+    social_overlap = []
+    social_all_stamped, social_no_copy = [], []
     if stage == "dedup" and social_dryrun_due(state, extra_opts):
         if not social_supported(state):
             eprint("dedup dry-run: the social-stamp plan exists but media-dedup "
@@ -5042,8 +5359,17 @@ def do_dryrun_sibling(state, stage, extra_opts):
             set_status(state, stage, "failed")
             save_state(state["_state_dir"], state)
             sys.exit(1)
+        dedup_handled = _dedup_dryrun_handled(
+            state, proc.stdout or "",
+            _opt_value(apply_o, "--dedup-exact-action") or "quarantine",
+            rc=proc.returncode)
+        eff_plan, eff_labels, social_overlap, social_selected = \
+            prepare_social_effective(state, social_action, social_labels, dedup_handled)
+        social_all_stamped, social_no_copy = social_group_warnings(
+            state, social_selected, dedup_handled)
         social = run_sibling(
-            state, stage, sibling_social_dryrun_argv(state, social_action, social_labels))
+            state, stage,
+            sibling_social_dryrun_argv(state, social_action, eff_labels, eff_plan))
         social_allowed = (0, 3, 2) if social_action == "delete" else (0, 3)
         if social.returncode not in social_allowed:
             eprint("%s social-stamp dry-run failed:\n%s"
@@ -5058,12 +5384,23 @@ def do_dryrun_sibling(state, stage, extra_opts):
     if social is not None:
         if social_labels:
             social_approved = social_labels_approved_counts(state, social_labels)
-            social_block = ("\n--- social-stamp sub-step (approved labels: "
-                            "%d confirmed, %d likely; quarantine only) ---\n"
-                            % social_approved + (social.stdout or ""))
+            header = ("\n--- social-stamp sub-step (approved labels: "
+                      "%d confirmed, %d likely; quarantine only) ---\n"
+                      % social_approved)
         else:
-            social_block = ("\n--- social-stamp sub-step (confirmed tiers only) ---\n"
-                            + (social.stdout or ""))
+            header = "\n--- social-stamp sub-step (confirmed tiers only) ---\n"
+        body = "".join("[already handled by dedup] %s\n" % p
+                       for p in social_overlap)
+        body += (social.stdout or "")
+        if body and not body.endswith("\n"):
+            body += "\n"
+        if social_overlap:
+            body += ("already handled by dedup: %d file(s) "
+                     "(dedup moves them; not refused)\n" % len(social_overlap))
+        if social_no_copy:
+            body += format_social_no_copy_warning(
+                len(social_no_copy), len(social_all_stamped))
+        social_block = header + body
         if social.returncode == 3:
             social_block += "\n[social-stamp partial refusal: exit 3]\n"
     recent = organize_recent_skipped(state) if stage == "organize" else None
@@ -5089,6 +5426,11 @@ def do_dryrun_sibling(state, stage, extra_opts):
         social_info = {"status": "ran"} if social is not None else {"status": "skipped"}
         if social is not None:
             social_info["action"] = social_action or "skip"
+            social_info["overlap"] = len(social_overlap)
+            if social_all_stamped:
+                social_info["all_stamped_groups"] = len(social_all_stamped)
+            if social_no_copy:
+                social_info["no_copy_groups"] = len(social_no_copy)
             if social_labels:
                 social_info["labels"] = social_labels
                 social_info["labels_sha256"] = sha256_file(social_labels)
@@ -5180,10 +5522,44 @@ def do_apply_sibling(state, stage):
             # Dedup first, social second: a social move only refuses its own
             # file (others proceed), while a dedup move after a social one
             # would void the whole dedup group (exit 3, P8-safe but coarser).
+            # #591: rows dedup already moved (journal/_duplicados) are filtered
+            # out of the social child's plan and reported as already handled,
+            # so dry-run and apply count the same files and apply exits 0.
+            dedup_handled = _dedup_apply_handled(state)
+            eff_plan, eff_labels, overlap, selected = prepare_social_effective(
+                state, social_action, social_info.get("labels"), dedup_handled)
+            all_stamped, no_copy = social_group_warnings(
+                state, selected, dedup_handled)
             social_proc = run_sibling(
-                state, stage, sibling_social_apply_argv(state))
+                state, stage, sibling_social_apply_argv(state, eff_plan, eff_labels))
+            if social_proc.returncode == 0 and not os.path.isfile(social_journal_file(state)):
+                # social_apply returns early for an empty delete selection
+                # without opening its journal; keep the undo contract (a
+                # journal always exists after a successful social apply) so
+                # `undo --to dedup` can chain the empty social leg and then
+                # restore the dedup-handled rows from the dedup journal.
+                try:
+                    os.makedirs(social_subdir(state), exist_ok=True)
+                    with open(social_journal_file(state), "a", encoding="utf-8"):
+                        pass
+                except OSError:
+                    pass
             rec["social_apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                                    "exit": social_proc.returncode}
+            if overlap:
+                rec["social_apply"]["overlap"] = len(overlap)
+            if no_copy:
+                rec["social_apply"]["no_copy_groups"] = len(no_copy)
+            counts = _social_summary_counts(social_proc.stdout or "")
+            if counts is not None:
+                rec["social_apply"]["quarantined"] = counts[0]
+                rec["social_apply"]["refused"] = counts[1]
+                print("dedup social-stamp: %d file(s) quarantined, %d refused, "
+                      "%d already handled by dedup"
+                      % (counts[0], counts[1], len(overlap)))
+            if no_copy:
+                print(format_social_no_copy_warning(
+                    len(no_copy), len(all_stamped)).rstrip("\n"))
     # #533: media-convert's apply still exits 1 on rejected/refused items; a
     # run that finished (summary line) with some items done is a partial
     # apply, not a failed stage. Growth-only rejections are the expected
