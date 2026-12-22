@@ -524,20 +524,8 @@ def apple_playable(path):
         return {"error": (err or out).strip()[-300:]}
 
 
-def _fix_stdio():
-    # same as medialib.fix_stdio(): never crash printing a non-ASCII path on a
-    # native Windows console.
-    for _s in (sys.stdout, sys.stderr):
-        _rec = getattr(_s, "reconfigure", None)
-        if _rec is not None:
-            try:
-                _rec(errors="backslashreplace")
-            except Exception:
-                pass
-
-
 def main():
-    _fix_stdio()
+    ml.fix_stdio()
     # #292 test-only slow seam (subprocess-visible, Windows-safe): when the
     # scan SIGINT test sets REPAIR_TEST_SLOW_S, the child stays alive long
     # enough for the parent's `running` table to hold a live diagnose.py

@@ -42,6 +42,10 @@ import shutil
 import sys
 from collections import Counter
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import medialib as ml  # noqa: E402
+
 GIB = 1 << 30
 MARGIN = GIB  # same 1 GiB margin consolidate check_space applies
 
@@ -340,6 +344,7 @@ def build_parser():
 
 
 def main(argv=None):
+    ml.fix_stdio()
     args = build_parser().parse_args(argv)
     try:
         with open(args.plan, encoding="utf-8") as fh:

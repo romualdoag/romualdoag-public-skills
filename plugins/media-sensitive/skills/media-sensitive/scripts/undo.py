@@ -135,6 +135,7 @@ def _restore_pending_file(r, op, dry):
 
 
 def main(argv=None):
+    ml.fix_stdio()
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0].startswith("--"):
         print(__doc__)

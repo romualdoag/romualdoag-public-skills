@@ -740,6 +740,7 @@ def compact_covered_pendings(journal):
 
 # ---- main -----------------------------------------------------------------------------------
 def main(argv=None):
+    ml.fix_stdio()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)  # #287
     ap.add_argument("plan", nargs="?")

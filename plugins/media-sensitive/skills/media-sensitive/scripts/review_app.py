@@ -57,6 +57,9 @@ import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import medialib as ml  # noqa: E402
+
 HOST = "127.0.0.1"
 VERSION = "1.0.0"
 # Session token for CSRF: minted at startup, injected into the served page;
@@ -768,6 +771,7 @@ def serve(state, port, token=None):
 
 
 def main(argv=None):
+    ml.fix_stdio()
     args = build_parser().parse_args(argv)
     try:
         items = load_review(args.review_csv)

@@ -1278,6 +1278,7 @@ def parse_tz(text):
 
 
 def main(argv=None):
+    ml.fix_stdio()
     argv = ml.normalize_tz_argv(list(sys.argv[1:] if argv is None else argv))
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
                                  allow_abbrev=False)  # #287

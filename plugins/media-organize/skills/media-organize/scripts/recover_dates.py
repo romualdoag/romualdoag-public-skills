@@ -541,6 +541,7 @@ def _match_row(r, ctx):
 
 
 def main():
+    ml.fix_stdio()
     a = sys.argv[1:]
     if not a or a[0].startswith("--"):
         print(__doc__)

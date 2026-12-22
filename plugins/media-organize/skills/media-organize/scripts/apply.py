@@ -472,6 +472,7 @@ _KNOWN_FLAGS = frozenset((
 
 
 def main():
+    ml.fix_stdio()
     args = [a for a in sys.argv[1:]]
     if not args or args[0].startswith("--"):
         print(__doc__)

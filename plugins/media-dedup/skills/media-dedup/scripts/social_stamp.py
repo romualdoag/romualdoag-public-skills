@@ -38,6 +38,9 @@ import shutil
 import subprocess
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import medialib as ml  # noqa: E402
+
 CATALOG_VERSION = 1
 
 # Corner/center regions examined, as (x, y, w, h) fractions of the frame.
@@ -874,5 +877,6 @@ def end_card_signal(frames):
 
 
 if __name__ == "__main__":
+    ml.fix_stdio()
     print(__doc__)
     sys.exit(0)

@@ -36,15 +36,6 @@ def fail(msg):
     sys.exit(2)
 
 
-def fix_stdio():  # native Windows consoles (cp1252) must not crash on CJK paths
-    try:
-        for stream in (sys.stdout, sys.stderr):
-            if hasattr(stream, "reconfigure"):
-                stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    except Exception:
-        pass
-
-
 def _ends_with(path, cand):
     # PATH-P11: compare canonically (NFC + casefold) like norm() below, never
     # os.path.normcase (identity on macOS and POSIX, so an NFD- or
@@ -224,7 +215,7 @@ def load_plan(path):
 
 
 def main(argv):
-    fix_stdio()
+    ml.fix_stdio()
     a = parse_args(argv)
     ml.refuse_if_photos_library(a["out"], what="--out")
     plan = load_plan(a["plan"])

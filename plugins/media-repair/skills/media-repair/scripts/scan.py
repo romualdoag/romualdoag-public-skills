@@ -323,6 +323,7 @@ def fmt_dur(s):
 
 
 def main():
+    ml.fix_stdio()
     roots, opt = parse(sys.argv[1:])
     if not roots or not opt.get("out"):
         print(__doc__.strip())

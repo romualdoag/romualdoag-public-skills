@@ -3950,6 +3950,7 @@ def storage_format_costs(report):
 
 def _storage_cli(argv=None):
     """CLI: python3 -I medialib.py storage-preflight SRC... --dest DIR [--json]."""
+    fix_stdio()
     import argparse
     ap = argparse.ArgumentParser(prog="medialib.py", allow_abbrev=False)
     ap.add_argument("command", choices=("storage-preflight",))

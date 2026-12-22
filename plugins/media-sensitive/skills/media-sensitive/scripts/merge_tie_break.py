@@ -49,6 +49,10 @@ import re
 import sys
 from typing import NoReturn
 
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import medialib as ml  # noqa: E402
+
 VERDICTS = ("adult", "not_adult", "abstain")
 SUGGESTION = {"adult": "suggest_sensitive", "not_adult": "suggest_safe",
               "abstain": "stays_review"}
@@ -68,6 +72,7 @@ def refuse(msg) -> NoReturn:
 
 
 def main(argv=None):
+    ml.fix_stdio()
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("queue")
