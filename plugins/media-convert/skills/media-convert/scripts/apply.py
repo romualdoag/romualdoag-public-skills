@@ -4,7 +4,7 @@
 Usage:
   python3 -I apply.py PLAN_DIR|PLAN_DIR/plan.json [--apply] [--dry-run]
         [--only ID,...] [--limit N] [--backup-dir DIR] [--output replace|beside]
-        [--accept-growth] [--quality-sample N] [--ffmpeg PATH] [--ffprobe PATH]
+        [--accept-growth] [--skip-growth-risk] [--quality-sample N] [--ffmpeg PATH] [--ffprobe PATH]
         [--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox]
         [--progress on|off] [--jobs N]
 
@@ -1753,6 +1753,9 @@ def parse_args(argv):
     ap.add_argument("--output", choices=["replace", "beside"])
     ap.add_argument("--backup-dir")
     ap.add_argument("--accept-growth", action="store_true")
+    ap.add_argument("--skip-growth-risk", action="store_true",
+                    help="skip re-encode items whose forecast range may exceed the 2.0x "
+                         "growth guard (estimate by source codec; they stay untouched)")
     ap.add_argument("--max-new-bytes", type=int, default=None, metavar="SIZE",
                     help="budgeted run: stop cleanly between items once this run has added "
                          "SIZE new bytes (converted outputs); re-run to continue from the plan")
@@ -2260,9 +2263,28 @@ def main(argv=None):
     state = io_.item_state(records)
     pending = uncovered_committing(records)
     only = set(a.only.split(",")) if a.only else None
+    if a.accept_growth and a.skip_growth_risk:
+        print("use either --accept-growth or --skip-growth-risk", file=sys.stderr)
+        return 2
     todo = [i for i in plan["items"] if i["class"] in ("remux", "reencode") and (not only or i["id"] in only)]
-    log("%s: %d candidate item(s)" % ("DRY-RUN (nothing is written; use --apply)" if dry else "APPLY", len(todo)))
     counts, done_n, shown_n = {}, 0, 0
+    if a.skip_growth_risk:
+        # #597: skip before encoding the items whose forecast range may trip
+        # the >2.0x growth guard; they stay untouched and pending for a later
+        # run (--accept-growth or without this flag).
+        fc = sc.ensure_growth_forecast(plan)
+        skipped = [i for i in todo if sc.growth_risk_item(i, fc)]
+        if skipped:
+            skip_ids = {i["id"] for i in skipped}
+            todo = [i for i in todo if i["id"] not in skip_ids]
+            counts["skipped-growth"] = len(skipped)
+            log("growth guard forecast: skipped %d item(s) whose forecast range may exceed 2.0x "
+                "(--skip-growth-risk; not encoded)" % len(skipped))
+    log("%s: %d candidate item(s)" % ("DRY-RUN (nothing is written; use --apply)" if dry else "APPLY", len(todo)))
+    if dry:
+        for line in sc.growth_forecast_lines(plan, accept_growth=a.accept_growth,
+                                             skip_growth_risk=a.skip_growth_risk):
+            log(line)
     fail_after = apply_fail_after()
     jobs = getattr(a, "jobs", 1) or 1
     if a.max_new_bytes is not None:

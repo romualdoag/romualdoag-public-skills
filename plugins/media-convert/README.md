@@ -33,7 +33,7 @@ Opções avançadas (tabela completa em `skills/media-convert/SKILL.md`): `--pro
 `--include-excluded`, `--include-takeout-trash` (lixeira do Takeout: `Lixeira`/`Trash`/...), `--drop-data-streams` / `--drop-hdr10plus` /
 `--allow-lossy-from-master`, `--extract-bitmap-subs` (detalhe abaixo),
 `--sdr-copy` (planejado, sem efeito ainda: registrado no plano), `--progress off`, `--quality-sample N`,
-`--accept-growth`, `--jobs N`, `--only ID,...` / `--limit N`, `--max-new-bytes SIZE` (lote),
+`--accept-growth`, `--skip-growth-risk`, `--jobs N`, `--only ID,...` / `--limit N`, `--max-new-bytes SIZE` (lote),
 `--release-backup PLAN_DIR` (libera backups; passo separado, dry-run + token), `--allow-warned`,
 `--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox`
 (opt-in: GPU com fallback automático para CPU; matriz de instalação em

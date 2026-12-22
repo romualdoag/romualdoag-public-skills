@@ -142,7 +142,8 @@ ALLOWLIST = {
                   "--incremental", "--since", "--state-file"},
     "convert": {"--profile", "--output", "--ac3", "--deinterlace", "--recompress",
                 "--preset", "--crf", "--min-saving", "--include-revisar",
-                "--jobs", "--exclude-list",
+                "--jobs", "--exclude-list", "--accept-growth", "--skip-growth-risk",
+                "--hwaccel",
                 "--incremental", "--since", "--state-file"},
 }
 # Never forwarded to a sibling apply/scan (our own --confirm/--apply govern that).
@@ -156,6 +157,7 @@ DENYLIST = {"--purge-quarantine", "--yes", "--confirm", "--no-backup", "--force"
 OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "--disposition",
                   "--tiers", "--mock", "--profile", "--output", "--ac3",
                   "--deinterlace", "--preset", "--crf", "--min-saving",
+                  "--hwaccel",
                   "--reference", "--min-age", "--tz", "--dest", "--work",
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
                   "--to", "--confirm", "--reason", "--ocr", "--takeout-trash",
@@ -1576,25 +1578,87 @@ def _source_space_rows(cfg):
     return rows
 
 
-def _forecast_convert_items(state, rows):
-    plan = None
+def _convert_plan_json(state):
     try:
         with open(sibling_plan_file(state, "convert"), encoding="utf-8") as fh:
-            plan = json.load(fh)
+            return json.load(fh)
     except (OSError, ValueError, KeyError):
-        plan = None
+        return None
+
+
+def _convert_item_forecast(plan, item):
+    """(size, est, low, high) bytes for one convert work item (#597).
+
+    Uses the plan's growth_forecast (by source codec) when present; old plans
+    without it keep the source-size estimate (factor 1.0).
+    """
+    try:
+        size = int(item.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    if item.get("class") != "reencode":
+        return {"size": size, "est": size, "low": size, "high": size}
+    fc = plan.get("growth_forecast") if isinstance(plan, dict) else None
+    codecs = fc.get("codecs") if isinstance(fc, dict) else None
+    codec = ((item.get("video") or {}).get("codec_name") or "unknown").lower()
+    ent = None
+    if isinstance(codecs, dict):
+        ent = codecs.get(codec) or (fc.get("default") if isinstance(fc, dict) else None)
+    if not isinstance(ent, dict):
+        ent = {"factor": 1.0, "low": 1.0, "high": 1.0}
+    return {"size": size,
+            "est": int(round(size * float(ent.get("factor", 1.0)))),
+            "low": int(round(size * float(ent.get("low", 1.0)))),
+            "high": int(round(size * float(ent.get("high", 1.0))))}
+
+
+def convert_growth_lines(plan, accept_growth=False, skip_growth_risk=False):
+    """Growth forecast + growth-guard rejection risk lines from a convert plan (#597)."""
+    fc = plan.get("growth_forecast") if isinstance(plan, dict) else None
+    if not isinstance(fc, dict) or not fc.get("reencode_items"):
+        return []
+    lines = ["convert growth forecast (estimate; output/input ratio by source codec; actual output varies):"]
+    for codec in sorted(fc.get("codecs") or {}):
+        e = fc["codecs"][codec]
+        lines.append(
+            "  %s: %d item(s), %.2f GiB -> ~%.2f GiB (range %.2f-%.2f GiB; ~%.1fx, range %.1f-%.1fx)" % (
+                codec, e.get("items", 0), _gil(e.get("src_bytes", 0)),
+                _gil(e.get("out_bytes", 0)), _gil(e.get("low_bytes", 0)),
+                _gil(e.get("high_bytes", 0)), e.get("factor", 1.0),
+                e.get("low", 1.0), e.get("high", 1.0)))
+    if fc.get("hwaccel") and fc.get("hwaccel") != "off":
+        lines.append("  hardware encode (%s): higher growth assumed (NVENC field median 2.4x vs CPU ~2.0x)"
+                     % fc["hwaccel"])
+    n = fc.get("reject_candidates", 0)
+    exp = fc.get("reject_expected", 0)
+    risk = fc.get("reject_at_risk", 0)
+    gr = fc.get("guard_ratio", 2.0)
+    if accept_growth:
+        lines.append("convert growth guard (>%.1fx): --accept-growth is set: ~%d of %d re-encode item(s) "
+                     "above %.1fx will be applied instead of rejected (estimate)" % (gr, exp, n, gr))
+    elif skip_growth_risk:
+        lines.append("convert growth guard (>%.1fx): --skip-growth-risk is set: %d of %d re-encode item(s) "
+                     "whose forecast range may exceed %.1fx will be skipped before encoding (estimate)"
+                     % (gr, risk, n, gr))
+    elif n:
+        lines.append("convert growth guard (>%.1fx): ~%d of %d re-encode item(s) estimated to be rejected "
+                     "(estimate; up to %d could exceed %.1fx); --accept-growth applies them, "
+                     "--skip-growth-risk skips them, or skip the stage" % (gr, exp, n, risk, gr))
+    return lines
+
+
+def _forecast_convert_items(state, rows):
+    plan = _convert_plan_json(state)
     if isinstance(plan, dict) and isinstance(plan.get("items"), list):
         items = []
         for it in plan["items"]:
             if isinstance(it, dict) and it.get("class") in ("remux", "reencode"):
-                try:
-                    items.append(int(it.get("size") or 0))
-                except (TypeError, ValueError):
-                    pass
+                items.append(_convert_item_forecast(plan, it))
         return items
     out = []
     for r in rows:
-        out.extend(r.get("video_sizes") or [])
+        for size in r.get("video_sizes") or []:
+            out.append({"size": size, "est": size, "low": size, "high": size})
     return out
 
 
@@ -1763,42 +1827,52 @@ def space_forecast(state):
     # --- convert (budgeted batches when --max-new-bytes was recorded)
     convert_breakdown = None
     if "convert" in selected:
-        sizes = [s for s in _forecast_convert_items(state, rows) if s > 0]
-        if sizes:
+        citems = [x for x in _forecast_convert_items(state, rows) if x.get("size", 0) > 0]
+        if citems:
             budget = cfg.get("convert_budget_bytes")
             bdir = convert_backup_dir(state) if cfg.get("dest") else "."
             bv = vol(bdir)
             dv = vol(cfg.get("dest") or ".")
-            backup_total = sum(sizes)
+            backup_total = sum(x["size"] for x in citems)
             if budget:
                 batches, cur, cur_sum = [], [], 0
-                for s in sizes:
-                    if cur and cur_sum + s > budget:
+                for x in citems:
+                    if cur and cur_sum + x["size"] > budget:
                         batches.append(cur)
                         cur, cur_sum = [], 0
-                    cur.append(s)
-                    cur_sum += s
+                    cur.append(x)
+                    cur_sum += x["size"]
                 if cur:
                     batches.append(cur)
                 for b in batches:
-                    bsum, bbig = sum(b), max(b)
+                    bback = sum(x["size"] for x in b)
+                    bbig = max(x["est"] for x in b)
                     if bv["key"] == dv["key"]:
                         v = dv
-                        v["peak"] = max(v["peak"], v["base"] + bsum + 2 * bbig)
+                        v["peak"] = max(v["peak"], v["base"] + bback + 2 * bbig)
                     else:
-                        bv["peak"] = max(bv["peak"], bv["base"] + bsum)
+                        bv["peak"] = max(bv["peak"], bv["base"] + bback)
                         dv["peak"] = max(dv["peak"], dv["base"] + 2 * bbig)
                 # release after each accepted batch: nothing retained
-                backup_total = max(sum(b) for b in batches)
+                backup_total = max(sum(x["size"] for x in b) for b in batches)
             else:
-                total, big = sum(sizes), max(sizes)
+                total = sum(x["size"] for x in citems)
+                big = max(x["est"] for x in citems)
                 if bv["key"] == dv["key"]:
                     add(dv, persistent=total, transient=2 * big)
                 else:
                     add(bv, persistent=total, transient=0)
                     add(dv, persistent=0, transient=2 * big)
+            plan = _convert_plan_json(state)
+            fc = plan.get("growth_forecast") if isinstance(plan, dict) else None
+            fc = fc if isinstance(fc, dict) else {}
             convert_breakdown = {"backup_bytes": backup_total,
-                                 "output_bytes": sum(sizes)}
+                                 "output_bytes": sum(x["est"] for x in citems),
+                                 "output_low_bytes": sum(x["low"] for x in citems),
+                                 "output_high_bytes": sum(x["high"] for x in citems),
+                                 "reject_candidates": fc.get("reject_candidates", 0),
+                                 "reject_expected": fc.get("reject_expected", 0),
+                                 "reject_at_risk": fc.get("reject_at_risk", 0)}
 
     # --- sensitive rename/move inside DEST: 0 new bytes
     out = []
@@ -1851,10 +1925,19 @@ def format_space_forecast(fc, exact=False):
         lines.append(line)
     c = fc.get("convert")
     if isinstance(c, dict) and (c.get("backup_bytes") or c.get("output_bytes")):
+        out_b = c.get("output_bytes", 0)
+        low_b = c.get("output_low_bytes", out_b)
+        high_b = c.get("output_high_bytes", out_b)
         lines.append(
             "convert estimate: backups kept until release %s; converted outputs after release %s "
-            "(plan-time estimate uses source size; actual output growth is shown after apply)"
-            % (_size_str(c.get("backup_bytes", 0)), _size_str(c.get("output_bytes", 0))))
+            "(range %s-%s; estimate, not a guarantee; actual output growth is shown after apply)"
+            % (_size_str(c.get("backup_bytes", 0)), _size_str(out_b),
+               _size_str(low_b), _size_str(high_b)))
+        if c.get("reject_candidates"):
+            lines.append(
+                "convert growth guard (>2.0x): ~%d of %d re-encode item(s) estimated to be rejected "
+                "(estimate); --accept-growth applies them, --skip-growth-risk skips them, "
+                "or skip the stage" % (c.get("reject_expected", 0), c.get("reject_candidates", 0)))
     if all(v["shortfall"] <= 0 for v in fc.get("volumes", [])):
         lines.append("space forecast: OK")
     return "\n".join(lines)
@@ -3812,6 +3895,7 @@ SCAN_ONLY_OPTS = {
                   "--incremental", "--since", "--state-file"},
     "convert": {"--profile", "--ac3", "--deinterlace", "--recompress",
                 "--preset", "--crf", "--min-saving", "--jobs", "--exclude-list",
+                "--hwaccel",
                 "--incremental", "--since", "--state-file"},
 }
 APPLY_ONLY_OPTS = {
@@ -3819,12 +3903,13 @@ APPLY_ONLY_OPTS = {
               "--merge-metadata"},
     "organize": set(),
     "sensitive": {"--disposition", "--tiers"},
-    "convert": {"--only"},
+    "convert": {"--only", "--accept-growth", "--skip-growth-risk"},
 }
 # Options valid on both the sibling scan and its dry-run/apply (#596: convert
-# --jobs probes N files on scan and converts N items on dry-run/apply).
+# --jobs probes N files on scan and converts N items on dry-run/apply; #597:
+# --hwaccel selects the encoder on scan and on dry-run/apply).
 BOTH_OPTS = {
-    "convert": {"--jobs"},
+    "convert": {"--jobs", "--hwaccel"},
 }
 
 
@@ -4779,6 +4864,13 @@ def do_scan_social(state, scan_opts):
 def do_scan_sibling(state, stage, extra_opts):
     cfg = state["config"]
     check_stage_opts(stage, extra_opts)
+    if stage == "convert":
+        # #597: apply-only options are never forwarded to the scan; refuse
+        # them explicitly instead of silently dropping them.
+        for bad in ("--accept-growth", "--skip-growth-risk"):
+            if bad in extra_opts or any(o.startswith(bad + "=") for o in extra_opts):
+                eprint("%s is only supported on `dry-run convert` (apply option)" % bad)
+                sys.exit(EXIT_USAGE)
     if stage == "dedup" and _opt_value(extra_opts, "--social-labels") is not None:
         eprint("--social-labels is only supported on `dry-run dedup` (it binds "
                "the reviewed labels to the confirm token)")
@@ -5405,8 +5497,19 @@ def do_dryrun_sibling(state, stage, extra_opts):
             social_block += "\n[social-stamp partial refusal: exit 3]\n"
     recent = organize_recent_skipped(state) if stage == "organize" else None
     recent_warn = format_recent_skipped_warning(recent) if recent else None
+    convert_growth_block = ""
+    if stage == "convert":
+        # #597: forecast output growth and growth-guard rejection risk before apply.
+        glines = convert_growth_lines(
+            _convert_plan_json(state),
+            accept_growth=("--accept-growth" in apply_o),
+            skip_growth_risk=("--skip-growth-risk" in apply_o))
+        if glines:
+            convert_growth_block = "\n".join(glines) + "\n"
     with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
         fh.write(proc.stdout or "")
+        if convert_growth_block and "growth guard" not in (proc.stdout or ""):
+            fh.write(convert_growth_block)
         if recent_warn and "still changing" not in (proc.stdout or ""):
             fh.write(recent_warn + "\n")
         if proc.returncode == 3:
@@ -5454,6 +5557,10 @@ def do_dryrun_sibling(state, stage, extra_opts):
     # #593: surface min-age holdbacks at the organize stage question too.
     if recent_warn:
         print(recent_warn)
+    # #597: the convert dry-run shows the growth forecast/rejection risk on
+    # stdout too (the sibling dry-run output stays in dryrun.txt).
+    if convert_growth_block:
+        print(convert_growth_block.rstrip("\n"))
     print("CONFIRM TOKEN: %s" % token)
 
 

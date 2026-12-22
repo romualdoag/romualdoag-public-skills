@@ -68,3 +68,30 @@ pipeline only.
 
 A re-encode whose output is larger than the source is applied with the `size_grew` warning up to 2.0x the source size;
 above 2.0x it is rejected unless `--accept-growth` is given.
+
+### Growth forecast (scan / dry-run)
+
+Re-encoding VP9/AV1/HEVC (and other incompatible codecs) to H.264 at CRF 18/17 preset slow often
+produces a larger file than the source. `scan.py` records `plan.growth_forecast` and prints an
+estimate by source codec (GiB range + expected rejection count for the >2.0x guard) in
+`summary.txt`/`report.html`; `apply.py --dry-run` prints the same block before apply.
+
+| Source codec | Point | Range | Share > 2x |
+|---|---|---|---|
+| vp9 | 2.0x | 1.3-3.1x | 58% |
+| av1 | 1.7x | 1.2-2.6x | 25% |
+| hevc | 1.6x | 1.1-2.6x | 25% |
+| vp8 | 2.2x | 1.4-4.0x | 50% |
+| mpeg2video | 1.0x | 0.5-2.0x | 5% |
+| mpeg4 | 0.7x | 0.3-1.5x | 0% |
+| other/unknown | 1.0x | 0.5-2.0x | 5% |
+
+Limits and method: measured on synthetic fixtures (testsrc2/mandelbrot/life/cellauto, 640x360 and
+1280x720, 5 s) and anchored on a field sample of 15,136 VP9 Takeout files (CPU preset slow:
+median ~2.0x, 23/40 rejected by the >2.0x guard, 2.0-3.1x; NVENC median 2.4x, 9/16 >2x). Hardware
+encode (`--hwaccel` other than `off`) multiplies the point and high end by 1.2. The estimate is not
+a guarantee: source bitrate, grain and content dominate (synthetic gradients reached 5.6x, mpeg4
+low-bitrate sources shrank to 0.3-0.7x). Remux and E2 (`--recompress`) are estimated at source
+size. `--accept-growth` applies items above 2.0x instead of rejecting them; `--skip-growth-risk`
+skips items whose forecast range may exceed 2.0x before encoding (they stay untouched and pending).
+
