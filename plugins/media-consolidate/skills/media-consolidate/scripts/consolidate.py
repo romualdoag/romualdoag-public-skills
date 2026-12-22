@@ -26,8 +26,11 @@ Usage:
 
 Stages: intake -> repair -> dedup (+social-stamp sub-step) -> organize -> convert -> sensitive.
 The dedup stage also runs media-dedup's social_scan/social_apply (confirmed
-tiers only; `likely` rows are listed for review, never moved) and the global
-undo chains social_undo.py for it (--no-social opts the stage out).
+tiers only by default; `likely` rows are listed for review, never moved) and the
+global undo chains social_undo.py for it (--no-social opts the stage out).
+`dry-run dedup --social-labels labels.csv` selects only `approve` rows from the
+review labels (including reviewed `likely` rows), quarantines only (never
+deletes) and binds the labels file to the confirm token.
 `--quiet` silences stderr progress (children inherit MEDIA_QUIET); tokens and
 dry-run text are unaffected. Zip/tgz sources require `--work-mode copy`.
 Exit codes: 0 ok, 1 sibling failed, 2 usage, 3 sibling partial refusal,
@@ -124,8 +127,8 @@ ALLOWLIST = {
     "repair": {"--jobs"},
     "dedup": {"--exact-only", "--workers", "--jobs", "--cache", "--no-thumbs",
               "--exclude-list", "--no-pixel", "--ocr", "--no-social",
-              "--social-action", "--dedup-exact-action", "--merge-metadata",
-              "--incremental", "--since", "--state-file"},
+              "--social-action", "--social-labels", "--dedup-exact-action",
+              "--merge-metadata", "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
                  "--layout", "--video-local", "--exclude-list",
                  "--incremental", "--since", "--state-file"},
@@ -151,7 +154,7 @@ OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "
                   "--reference", "--min-age", "--tz", "--dest", "--work",
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
                   "--to", "--confirm", "--reason", "--ocr", "--takeout-trash",
-                  "--social-action", "--dedup-exact-action",
+                  "--social-action", "--social-labels", "--dedup-exact-action",
                   "--since", "--state-file", "--exclude-list", "--only"}
 
 SKIP_RULES = {
@@ -1299,7 +1302,8 @@ def mark_later_scanned_stale(state, stage):
 def reset_stage_records(state, stage):
     """A new scan invalidates the old token, apply record and pending undo."""
     rec = state["stages"].setdefault(stage, {})
-    for key in ("dry_run", "dry_run_opts", "apply", "decisions", "undo", "skip"):
+    for key in ("dry_run", "dry_run_opts", "apply", "decisions", "undo", "skip",
+                "social_labels"):
         rec.pop(key, None)
     state.pop("pending_undo", None)
 
@@ -3794,7 +3798,7 @@ def fmt_min_age_convert(minutes):
 SCAN_ONLY_OPTS = {
     "dedup": {"--exact-only", "--workers", "--jobs", "--cache", "--no-thumbs",
               "--exclude-list", "--no-pixel", "--ocr", "--no-social",
-              "--social-action", "--dedup-exact-action",
+              "--social-action", "--social-labels", "--dedup-exact-action",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
                  "--layout", "--video-local", "--exclude-list",
@@ -3806,7 +3810,8 @@ SCAN_ONLY_OPTS = {
                 "--incremental", "--since", "--state-file"},
 }
 APPLY_ONLY_OPTS = {
-    "dedup": {"--social-action", "--dedup-exact-action", "--merge-metadata"},
+    "dedup": {"--social-action", "--social-labels", "--dedup-exact-action",
+              "--merge-metadata"},
     "organize": set(),
     "sensitive": {"--disposition", "--tiers"},
     "convert": {"--only"},
@@ -4014,7 +4019,8 @@ def sibling_scan_argv(state, stage, extra_opts):
         # belong to the social sub-step (do_scan_social) or consolidate itself.
         extra_opts = _strip_opts(list(extra_opts),
                                  {"--no-pixel", "--ocr", "--no-social",
-                                  "--social-action", "--dedup-exact-action"})
+                                  "--social-action", "--social-labels",
+                                  "--dedup-exact-action"})
     if include_takeout_trash(state):
         argv.append("--include-takeout-trash")
     return argv + _rewrite_state_file_opts(stage, list(extra_opts))
@@ -4256,9 +4262,11 @@ def sibling_social_scan_argv(state, scan_opts):
     return argv
 
 
-def sibling_social_dryrun_argv(state, action=None):
-    """Argv for the social apply dry-run (confirmed tiers only, never --only).
+def sibling_social_dryrun_argv(state, action=None, labels=None):
+    """Argv for the social apply dry-run (confirmed rows by default).
 
+    With `labels` (the reviewed path,label CSV) it passes `--only FILE` so the
+    sibling selects only approve rows, including reviewed `likely` rows.
     The journal defaults to journal.jsonl next to the social plan (inside
     plans/02-dedup/social/), so it never touches the dedup sibling's files.
     """
@@ -4266,6 +4274,8 @@ def sibling_social_dryrun_argv(state, action=None):
     py = pick_python(state, skill)
     argv = [py, "-I", sibling_script(state, skill, "social_apply.py"),
             social_plan_file(state), "--action", action or "skip"]
+    if labels:
+        argv += ["--only", os.path.abspath(labels)]
     for r in [os.path.abspath(x) for x in state["config"].get("references", [])]:
         argv += ["--reference", r]
     if state["config"].get("dest_existed"):
@@ -4300,6 +4310,76 @@ def _take_stage_opt(opts, name):
     return val, out
 
 
+def _take_labels_opt(opts):
+    """Remove `--social-labels FILE` (or =FILE) from opts; return (value, rest)."""
+    out, val, i = [], None, 0
+    opts = list(opts)
+    while i < len(opts):
+        o = opts[i]
+        if o == "--social-labels":
+            if i + 1 >= len(opts):
+                eprint("--social-labels needs a CSV file")
+                sys.exit(EXIT_USAGE)
+            val = opts[i + 1]
+            i += 2
+            continue
+        if o.startswith("--social-labels="):
+            val = o.split("=", 1)[1]
+            i += 1
+            continue
+        out.append(o)
+        i += 1
+    return val, out
+
+
+def validate_social_labels(path):
+    """Absolute labels CSV path; requires the review_ui `path,label` header."""
+    labels = os.path.abspath(path)
+    if not os.path.isfile(labels):
+        eprint("--social-labels: file not found: %s" % path)
+        sys.exit(EXIT_USAGE)
+    try:
+        with open(labels, newline="", encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+    except (OSError, ValueError) as exc:
+        eprint("--social-labels: cannot read %s: %s" % (path, exc))
+        sys.exit(EXIT_USAGE)
+    header = [h.strip().lower() for h in rows[0]] if rows else []
+    if "path" not in header or "label" not in header:
+        eprint("--social-labels: the CSV needs `path` and `label` columns "
+               "(the review_ui labels.csv format): %s" % path)
+        sys.exit(EXIT_USAGE)
+    return labels
+
+
+def social_labels_approved_counts(state, labels):
+    """(confirmed, likely) approved rows matching the social plan (counts only)."""
+    try:
+        with open(social_plan_file(state), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError):
+        return 0, 0
+    tiers = {}
+    for f in plan.get("files") or []:
+        if isinstance(f, dict) and isinstance(f.get("path"), str):
+            tiers[f["path"]] = f.get("tier")
+    approved = []
+    try:
+        with open(labels, newline="", encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+    except (OSError, ValueError):
+        return 0, 0
+    if rows:
+        header = [h.strip().lower() for h in rows[0]]
+        if "path" in header and "label" in header:
+            pi, li = header.index("path"), header.index("label")
+            for r in rows[1:]:
+                if len(r) > max(pi, li) and r[li].strip().lower() == "approve":
+                    approved.append(r[pi])
+    return (sum(1 for p in approved if tiers.get(p) == "confirmed"),
+            sum(1 for p in approved if tiers.get(p) == "likely"))
+
+
 def _opt_value(opts, name):
     """Value of option `name` in opts (or None)."""
     for i, o in enumerate(opts or []):
@@ -4311,18 +4391,28 @@ def _opt_value(opts, name):
 
 
 def sibling_social_apply_argv(state):
-    """Argv for the social apply (confirmed tiers only, never --only).
+    """Argv for the social apply (confirmed rows by default, or --only labels).
 
-    Passes --allow-unreviewed: the consolidate dry-run prints the confirmed
-    selection (and SKILL requires showing that list to the user), so the
-    explicit yes to the confirm token IS the review; `likely` rows never
-    move (select() without --only picks confirmed rows only).  For `delete`
-    the child's own token from the dry-run is forwarded too.
+    Without labels it passes --allow-unreviewed: the consolidate dry-run prints
+    the confirmed selection (and SKILL requires showing that list to the user),
+    so the explicit yes to the confirm token IS the review; `likely` rows never
+    move (select() without --only picks confirmed rows only).  With labels the
+    sibling gets `--only labels.csv --action quarantine`: only approve rows
+    move, likely rows are never deleted, and the labels file is bound by the
+    consolidate token.  For `delete` the child's own token from the dry-run is
+    forwarded too.
     """
     rec = state["stages"].get("dedup", {})
     dry = rec.get("dry_run") or {}
     social = dry.get("social") if isinstance(dry.get("social"), dict) else {}
     action = social.get("action") or "skip"
+    labels = social.get("labels")
+    if labels:
+        if action != "quarantine":
+            eprint("dedup apply: --social-labels only quarantines approved rows "
+                   "(likely rows are never deleted); refusing action %r" % action)
+            sys.exit(EXIT_USAGE)
+        return sibling_social_dryrun_argv(state, "quarantine", labels) + ["--apply"]
     argv = sibling_social_dryrun_argv(state, action) + ["--apply", "--allow-unreviewed"]
     if action == "delete" and social.get("token"):
         argv += ["--confirm", social["token"]]
@@ -4374,6 +4464,10 @@ def do_scan_social(state, scan_opts):
 def do_scan_sibling(state, stage, extra_opts):
     cfg = state["config"]
     check_stage_opts(stage, extra_opts)
+    if stage == "dedup" and _opt_value(extra_opts, "--social-labels") is not None:
+        eprint("--social-labels is only supported on `dry-run dedup` (it binds "
+               "the reviewed labels to the confirm token)")
+        sys.exit(EXIT_USAGE)
     roots = stage_roots(state, stage)
     if not roots or not any(os.path.exists(r) for r in roots):
         if stage == "convert":
@@ -4554,6 +4648,15 @@ def primary_bytes(state, stage):
                 data += b"\0SOCIAL-STAMP\0" + fh.read()
         except OSError:
             pass
+        # #592: a --social-labels run binds the reviewed labels CSV too, so
+        # editing the approval list after the dry-run refuses the old token.
+        labels = (state.get("stages", {}).get("dedup") or {}).get("social_labels")
+        if labels:
+            try:
+                with open(labels, "rb") as fh:
+                    data += b"\0SOCIAL-LABELS\0" + fh.read()
+            except OSError:
+                data += b"\0SOCIAL-LABELS-MISSING\0"
     return data
 
 
@@ -4857,8 +4960,26 @@ def do_dryrun_sibling(state, stage, extra_opts):
         sys.exit(EXIT_STALE)
     _scan_o, apply_o = split_opts(stage, list(extra_opts))
     social_action = None
+    social_labels = None
     if stage == "dedup":
         social_action, apply_o = _take_stage_opt(apply_o, "--social-action")
+        social_labels, apply_o = _take_labels_opt(apply_o)
+        if social_labels is not None:
+            social_labels = validate_social_labels(social_labels)
+            if social_action not in (None, "quarantine"):
+                eprint("--social-labels only quarantines approved rows "
+                       "(likely rows are never deleted); refusing "
+                       "--social-action %s" % social_action)
+                sys.exit(EXIT_USAGE)
+            social_action = "quarantine"
+            if not social_dryrun_due(state, extra_opts):
+                eprint("--social-labels needs the social-stamp scan plan "
+                       "(run scan dedup first, without --no-social)")
+                sys.exit(EXIT_USAGE)
+        if social_labels:
+            rec["social_labels"] = social_labels
+        else:
+            rec.pop("social_labels", None)
         exact_val = _opt_value(apply_o, "--dedup-exact-action")
         if exact_val is not None and exact_val not in ("delete", "quarantine", "skip"):
             eprint("--dedup-exact-action accepts delete|quarantine|skip (got %r)" % exact_val)
@@ -4921,7 +5042,8 @@ def do_dryrun_sibling(state, stage, extra_opts):
             set_status(state, stage, "failed")
             save_state(state["_state_dir"], state)
             sys.exit(1)
-        social = run_sibling(state, stage, sibling_social_dryrun_argv(state, social_action))
+        social = run_sibling(
+            state, stage, sibling_social_dryrun_argv(state, social_action, social_labels))
         social_allowed = (0, 3, 2) if social_action == "delete" else (0, 3)
         if social.returncode not in social_allowed:
             eprint("%s social-stamp dry-run failed:\n%s"
@@ -4932,9 +5054,16 @@ def do_dryrun_sibling(state, stage, extra_opts):
         partial = partial or social.returncode == 3
     pdir = plan_dir(state, stage)
     social_block = None
+    social_approved = None
     if social is not None:
-        social_block = ("\n--- social-stamp sub-step (confirmed tiers only) ---\n"
-                        + (social.stdout or ""))
+        if social_labels:
+            social_approved = social_labels_approved_counts(state, social_labels)
+            social_block = ("\n--- social-stamp sub-step (approved labels: "
+                            "%d confirmed, %d likely; quarantine only) ---\n"
+                            % social_approved + (social.stdout or ""))
+        else:
+            social_block = ("\n--- social-stamp sub-step (confirmed tiers only) ---\n"
+                            + (social.stdout or ""))
         if social.returncode == 3:
             social_block += "\n[social-stamp partial refusal: exit 3]\n"
     recent = organize_recent_skipped(state) if stage == "organize" else None
@@ -4960,7 +5089,14 @@ def do_dryrun_sibling(state, stage, extra_opts):
         social_info = {"status": "ran"} if social is not None else {"status": "skipped"}
         if social is not None:
             social_info["action"] = social_action or "skip"
-            if social_action == "delete":
+            if social_labels:
+                social_info["labels"] = social_labels
+                social_info["labels_sha256"] = sha256_file(social_labels)
+                if social_approved is not None:
+                    social_info["approved"] = {
+                        "confirmed": social_approved[0],
+                        "likely": social_approved[1]}
+            elif social_action == "delete":
                 social_info["token"] = _release_sibling_token(social.stdout or "")
         rec["dry_run"]["social"] = social_info
     set_status(state, stage, "dry-run")
@@ -5022,6 +5158,14 @@ def do_apply_sibling(state, stage):
         social_info = rec.get("dry_run", {}).get("social", {})
         social_due = social_info.get("status") == "ran"
         social_action = social_info.get("action", "quarantine")
+        if social_info.get("labels") and social_action != "quarantine":
+            eprint("dedup apply: --social-labels only quarantines approved rows "
+                   "(likely rows are never deleted); refusing action %r"
+                   % social_action)
+            rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 1}
+            set_status(state, stage, "failed")
+            save_state(state["_state_dir"], state)
+            sys.exit(1)
         if social_due and social_action not in ("delete", "quarantine"):
             social_due = False  # skip: no mutation, no journal to require on undo
         if social_due:

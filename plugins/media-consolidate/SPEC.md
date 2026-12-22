@@ -156,6 +156,21 @@ How the result feeds later stages - honest statement of today's code:
 **Stage 2 dedup.** `scan.py WORK/<label>... --out plans/02-dedup [--reference R...] --min-age M`.
 Outputs `plan.json` (schema 2 + manifest), `report.html`, `report.csv`, `summary.txt`. Apply with the same
 `--reference` list; losers go to `WORK/<label>/_duplicados/<rel>` with sidecars + Live partner.
+Social-stamp sub-step (#290): `scan dedup` also runs `social_scan.py` into
+`plans/02-dedup/social/`; `dry-run dedup` lists the social rows on stdout and
+`apply` runs `social_apply.py` after dedup (confirmed rows only by default;
+`--social-action delete|quarantine|skip`; undo chains `social_undo.py`).
+Owner-reviewed `likely` rows (#592): `dry-run dedup --social-labels FILE`
+(path,label CSV as `review_ui.py` writes it) validates the CSV, passes
+`--only FILE --action quarantine` to the social dry-run, lists the approved
+rows (confirmed and likely tiers) in `dryrun.txt`/stdout and stores
+`dry_run.social.{labels,labels_sha256,approved}` plus `social_labels` in state;
+the labels file bytes are part of the confirm token, so editing the labels
+after the dry-run refuses the old token (exit 6). With labels the action is
+forced to quarantine (delete is refused: `likely` is never permanently deleted),
+`apply` passes `--only FILE --action quarantine` to `social_apply.py` so only
+approved rows move and unapproved ones stay, and `undo` restores them through
+the same social journal. Dedup/social overlap remains #591.
 Feeds organize: (a) organize and sensitive scans skip `_duplicados/` already; (b) running
 `recover_dates.py --search` over the quarantine folders (`WORK/<label>/_duplicados`) is a manual
 agent step (consolidate never passes `--search` today); feeding `plans/02-dedup/plan.json` to
@@ -660,8 +675,10 @@ consolidate.py report   --state STATE [--shareable]
 `--quiet` silences stderr progress (children inherit `MEDIA_QUIET`); tokens and dry-run text
 are unaffected. Zip/tgz sources require `--work-mode copy` (init refuses them in-place, exit 2).
 Stage options forwarded through an allowlist only (dedup `--exact-only --workers --jobs --cache
---no-thumbs --exclude-list --no-pixel --ocr --no-social` [--jobs/--cache also reach the social
-sub-step, whose own progress shows its elapsed time]; organize `--accept-date-only --overrides --include-sensitive --layout
+--no-thumbs --exclude-list --no-pixel --ocr --no-social --social-action --social-labels
+--dedup-exact-action --merge-metadata` [--jobs/--cache also reach the social
+sub-step, whose own progress shows its elapsed time; `--social-labels FILE` is dry-run only and
+quarantines approved rows including reviewed likely ones, bound to the token]; organize `--accept-date-only --overrides --include-sensitive --layout
 --video-local`; sensitive `--disposition --tiers --no-second-opinion --mock`; convert `--profile
 --output --ac3 --deinterlace --recompress --preset --crf --min-saving --include-revisar --jobs`
 [`--jobs` on convert defaults to CPU count capped at 8 on scan and 1 on dry-run/apply]);
@@ -791,6 +808,15 @@ Checks:
     interrupted scan resumes to the same plan (`tests/run_tests.py`
     `test_convert_jobs_596`, `test_convert_jobs_plan_identity_596`, `test_convert_jobs_resume_596`;
     media-convert progress ETA check).
+24. Social likely labels (#592): `dry-run dedup --social-labels labels.csv` (path,label from
+    `review_ui.py`) validates the CSV, passes `--only FILE --action quarantine` to the social
+    dry-run, lists only approve rows (confirmed and reviewed likely tiers) and binds the labels
+    bytes to the confirm token (editing labels after the dry-run refuses exit 6). `apply` passes
+    `--only FILE --action quarantine` to `social_apply.py`; approved likely rows move to
+    `_social_stamp/`, unapproved rows stay, `--social-action delete` with labels is refused
+    (likely is never deleted), and `undo --to dedup` restores the moved likely rows
+    (`plugins/media-consolidate/tests/test_social_likely_592.py`; dedup/social overlap stays
+    #591).
 
 ## 10. Cards
 

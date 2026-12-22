@@ -145,10 +145,21 @@ action: delete (permanent, confirmed TikTok/Kwai supported networks only) needs
 the child confirm token from the dry-run and forwards it; quarantine keeps
 `_social_stamp/` with undo; without an explicit choice it skips. `--no-social`
 opts the stage out; a media-dedup without the social scripts degrades to
-`unsupported` (stage still green). `undo --to` chains `social_undo.py` (sibling skill media-dedup; social journal
+`unsupported` (stage still green). `dry-run dedup --social-labels FILE`
+(path,label CSV written by `review_ui.py` (sibling skill media-dedup); `approve` rows only) lets the owner
+move reviewed `likely` rows too: the labels file is validated, listed in the
+dry-run (header shows approved confirmed/likely counts and the sibling dry-run
+lists each approved path with its tier), stored in state
+(`dry_run.social.labels` + `labels_sha256`, `social_labels` path) and bound to
+the confirm token, so editing the labels after the dry-run refuses the old
+token (exit 6). With labels the social action is forced to `quarantine`
+(delete is refused, likely rows are never permanently deleted); `apply` passes
+`--only labels.csv --action quarantine` to `social_apply.py` (sibling skill media-dedup), so only approved
+rows move and unapproved ones stay; `undo --to` chains `social_undo.py` (sibling skill media-dedup; social journal
 first, reverse of apply) and binds both journals in the token; permanent
 deletions are reported as "deleted at the user's request, cannot be restored"
-and the undo continues.
+and the undo continues. Dedup/social overlap (a stamped file dedup already
+moved) remains #591.
 
 ## 3 organize
 
