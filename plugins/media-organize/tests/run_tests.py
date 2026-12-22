@@ -1949,6 +1949,7 @@ def docs_audit_tests():
     cli = {"scan.py": ["dest", "out", "tz", "video-local", "overrides",
                        "layout", "accept-date-only", "min-age",
                        "include-sensitive", "cache", "exclude-list",
+                       "pipeline-written",
                        "no-resume", "incremental", "since", "state-file",
                        "include-takeout-trash"],
            "apply.py": ["mode", "apply", "dry-run", "set-file-date", "limit", "jobs"],
@@ -1963,7 +1964,7 @@ def docs_audit_tests():
     # --flags SKILL/QUICKSTART may name that belong to sibling tools, not to
     # the .py CLIs: the doctor (check_prereqs.sh), pip, repo tooling.
     sibling_flags = {"json", "print-install", "install", "yes", "all",
-                     "user", "check"}
+                     "user", "check", "merge-metadata"}
 
     def flags(src):
         return set(re.findall(r"--([a-z0-9][a-z0-9-]*)", src))
@@ -4261,6 +4262,11 @@ def main():
                            capture_output=True, text=True)
     print(trash.stdout, end="")
     fails += trash.returncode != 0
+    minskip = subprocess.run([sys.executable, "-I",
+                              os.path.join(ROOT, "tests", "test_min_age_skip.py")],
+                             capture_output=True, text=True)
+    print(minskip.stdout, end="")
+    fails += minskip.returncode != 0
     print(f"\n{fails} failure(s)   workdir: {w}")
     sys.exit(1 if fails else 0)
 

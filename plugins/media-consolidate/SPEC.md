@@ -170,6 +170,16 @@ review list; user-approved dates -> `plans/03-organize/overrides.csv` -> re-scan
 **Dry-run is the default for organize `apply.py` (G3, #63): without `--apply` it only
 prints the plan, like every other sibling. The orchestrator runs the bare command for
 dry-run and adds `--apply` only with a token.**
+Min-age holdbacks (#593): `plan.json` records `min_age` and `skipped_recent`
+(path/mtime/wait_until), the plan folder gets `skipped_recent.txt`, and the
+summary plus `apply.py` dry-run print a counts-only WARNING with the wait time
+until those files are eligible. `scan`/`dry-run organize` surface that WARNING
+on stdout and record it in the state; the SKILL stage question asks the user to
+wait/re-scan or continue without them. Consolidate writes
+`plans/03-organize/pipeline_written.txt` from live journal records (repair
+`*_fixed.*` outputs, dedup `xmp-merge` XMP sidecars while SHA-256 matches) and
+passes `--pipeline-written` so files the pipeline just wrote are exempt from
+`--min-age`.
 
 **Stage 4 convert.** `scan.py <roots> --out plans/04-convert --min-age 10m [--reference R...]` where
 `<roots>` is the explicit list of `DEST/YYYY/` folders (plus `DEST/_revisar/` only with
@@ -252,7 +262,7 @@ What the agent shows and asks per stage:
 | intake | sources, files/GB per source, skipped (young, placeholder), zip parts merged, free space | "Copy into the work area?" |
 | repair | counts per verdict, broken and valid-but-not-widely-playable separated, informational count; batch recipe counts and manual rows | "N broken files (repair-list.csv, findings with decoder lines). Repair now in batch (repair_batch plan -> dry-run -> apply creates `*_fixed.*` beside originals, keeps only verified OK, manual rows need the playbook; replacement is a separate opt-in with backup under STATE/repair-backups), or continue and keep them as they are? M informational benign decoder-noise files stay OK; valid INCOMPATIBLE_CODEC files go to transcode-list.csv for convert." |
 | dedup | groups exact/same, files+GB to quarantine, related pairs (never moved), refused, metadata hints | walk a sample of groups in `report.html`; "Keepers OK? Any folder to mark as reference?" then the apply question |
-| organize | status counts, date sources, `_revisar` count, sequences, WhatsApp invented-time count, skipped | review list -> `recover_dates.py` -> "Approve these dates?" (overrides) -> re-scan -> apply question |
+| organize | status counts, date sources, `_revisar` count, sequences, WhatsApp invented-time count, skipped, min-age WARNING count + wait time | if the min-age WARNING is present: wait/re-scan or continue without those files? then review list -> `recover_dates.py` -> "Approve these dates?" (overrides) -> re-scan -> apply question |
 | sensitive | analysed / excluded (Live/HEIC) / sensitive / review counts, limits text | disposition (rename pre-selected), tiers, then apply question; never a purge |
 | convert | keep / never / remux / re-encode / review counts, planned losses, estimated space; scan worker count and ETA for a large library | "Accept the plan with the recorded defaults?" then apply question |
 

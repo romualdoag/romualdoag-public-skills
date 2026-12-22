@@ -118,6 +118,42 @@ def _parse_jobs(args):
     return n
 
 
+def _recent_skip_warning(plan):
+    """#593: warn when the scan skipped recently modified files (--min-age).
+
+    Counts + wait time only (privacy P12: summary/dry-run text is shareable;
+    the paths live in skipped_recent.txt next to plan.json).
+    """
+    recent = plan.get("skipped_recent")
+    if not isinstance(recent, list) or not recent:
+        return None
+    min_age = plan.get("min_age")
+    waits = [e.get("wait_until") for e in recent
+             if isinstance(e, dict) and e.get("wait_until")]
+    wait_until = max(waits) if waits else ""
+    left_txt = ""
+    if wait_until:
+        try:
+            want = dt.datetime.fromisoformat(wait_until)
+            now = dt.datetime.now().astimezone()
+            if want.tzinfo is None:
+                want = want.astimezone()
+            left = (want - now).total_seconds()
+            if left <= 0:
+                left_txt = " (window elapsed - re-run scan to include them)"
+            else:
+                secs = int(left + 0.999)
+                left_txt = " (%s left)" % ("%d s" % secs if secs < 60
+                                           else "%d min" % ((secs + 59) // 60))
+        except (TypeError, ValueError, OverflowError):
+            pass
+    age = ("modified less than %g min ago" % float(min_age)
+           if isinstance(min_age, (int, float)) else "modified recently")
+    return ("WARNING: %d file(s) were skipped by scan as still changing (%s) - "
+            "wait until %s%s and re-run scan to include them; see skipped_recent.txt"
+            % (len(recent), age, wait_until or "the min-age window", left_txt))
+
+
 class _Heartbeat:
     """Periodic stderr 'still working' tick around one long blocking stretch.
 
@@ -511,6 +547,9 @@ def main():
         _usage(f"refusing plan with unsupported schema {plan.get('schema')!r} "
                f"(tool={plan.get('tool')!r}; this apply.py handles media-organize schema 1): "
                "update media-organize and re-run scan.py")
+    recent_warn = _recent_skip_warning(plan)
+    if recent_warn:
+        print(recent_warn)
     journal = os.path.join(os.path.dirname(plan_path), "journal.jsonl")
     # WAL (#225): ops explained by an interrupted run (pending intentions
     # without apply) defer their missing-source/occupied-target verdict to the

@@ -42,7 +42,7 @@ decision explained.
    report") - never act on it; plan the file normally by its real date/flags.
 6. **Live libraries:** while iCloud/Takeout are still syncing, files modified in
    the last 10 min (and their whole group) are skipped. Re-run later; the result
-   is incremental.
+   is incremental. Skipped paths are listed in `PLAN_DIR/skipped_recent.txt` and `summary.txt`/dry-run print a WARNING with the wait time until they are planned.
 7. **Organize is not dedup.** An organize-by-date request that merely mentions
    duplicates stays an organize plan (renames, year folders, `_revisar/`); never run, propose or quarantine dedup - leave copies in place and note them for review.
 
@@ -109,7 +109,8 @@ The cache stores file paths with sizes and full exiftool rows (dates, GPS) - no 
 bytes; `--cache ""` disables it.
 `--exclude-list FILE` (hold back listed paths' WHOLE capture units, e.g. repair-first
 files from media-repair; NFC + case-insensitive, repair-list.csv accepted; reported
-in `ignored` with the reason, unmatched entries counted as `exclude_list_unmatched`).
+in `ignored` with the reason, unmatched entries counted as `exclude_list_unmatched`);
+`--pipeline-written FILE` (exempt paths written by earlier pipeline stages - repair `*_fixed.*`, dedup `--merge-metadata` XMP - from `--min-age` while byte-identical to their journal record; listed in plan.json `pipeline_written` and summary).
 `--no-resume` (ignore `--out/units.jsonl` and re-resolve every unit).
 `--incremental` (only new/modified units cost full resolve; the rest reuses
 the journal + cache; complete outputs plus a `plan.json: incremental` block,
@@ -150,7 +151,7 @@ Sensitive material (made by `media-sensitive`):
   `DEST/_sensivel/_revisar/`), keeping the segregation. `_sensivel/_quarentena/` is never
   touched. Ask the user before using the flag.
 
-Read `PLAN_DIR/summary.txt` with the user: status counts, date sources, sequence suffixes, target years, skipped files, warnings. Long phases report incremental progress on stderr (`[scan 2/6 exiftool 34/120]`, `[apply 2/2 copy 7/12 0.4/2.1 GB]`): counts only, never file names. Runs with fewer than 200 files stay silent unless `MEDIA_ORGANIZE_PROGRESS=1`; stdout and all written files are byte-identical either way. A `[<phase> still working Ns]` heartbeat ticks while a single slow step (one exiftool chunk, one heavy row) runs with no count progress (same gate; `MEDIA_ORGANIZE_HEARTBEAT_S` overrides the 30 s interval). `apply.py`, `recover_dates.py` and `undo.py` take `--jobs N` (threads over groups/rows; default: CPUs, 1 = serial): results are collected in plan order and writes stay serial, so outputs are identical for any N (except wall-clock `time` stamps).
+Read `PLAN_DIR/summary.txt` with the user: status counts, date sources, sequence suffixes, target years, skipped files, warnings. If it has a min-age WARNING (files still changing, `skipped_recent.txt` lists their paths and wait_until), tell the user which count is left out and wait until the printed time before re-scanning. Long phases report incremental progress on stderr (`[scan 2/6 exiftool 34/120]`, `[apply 2/2 copy 7/12 0.4/2.1 GB]`): counts only, never file names. Runs with fewer than 200 files stay silent unless `MEDIA_ORGANIZE_PROGRESS=1`; stdout and all written files are byte-identical either way. A `[<phase> still working Ns]` heartbeat ticks while a single slow step (one exiftool chunk, one heavy row) runs with no count progress (same gate; `MEDIA_ORGANIZE_HEARTBEAT_S` overrides the 30 s interval). `apply.py`, `recover_dates.py` and `undo.py` take `--jobs N` (threads over groups/rows; default: CPUs, 1 = serial): results are collected in plan order and writes stay serial, so outputs are identical for any N (except wall-clock `time` stamps).
 
 ### 3. Review and recover dates
 `PLAN_DIR/review.csv` lists `suspicious`, `undated`, `low-confidence` and

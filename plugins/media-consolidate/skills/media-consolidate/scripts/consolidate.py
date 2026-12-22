@@ -40,6 +40,7 @@ Python 3.9+ standard library only; no network; no media logic.
 import argparse
 import ast
 import csv
+import datetime as dt
 import hashlib
 import json
 import os
@@ -123,7 +124,7 @@ ALLOWLIST = {
     "repair": {"--jobs"},
     "dedup": {"--exact-only", "--workers", "--jobs", "--cache", "--no-thumbs",
               "--exclude-list", "--no-pixel", "--ocr", "--no-social",
-              "--social-action", "--dedup-exact-action",
+              "--social-action", "--dedup-exact-action", "--merge-metadata",
               "--incremental", "--since", "--state-file"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
                  "--layout", "--video-local", "--exclude-list",
@@ -838,6 +839,7 @@ def sibling_caps(state, skill):
             caps["min_age"] = "--min-age" in text
             caps["include_sensitive"] = "--include-sensitive" in text
             caps["nsfw_marker"] = ".nsfw" in text
+            caps["pipeline_written"] = "--pipeline-written" in text
         elif skill == "media-dedup":
             caps["exact_only"] = True
             caps["social"] = all(
@@ -3804,7 +3806,7 @@ SCAN_ONLY_OPTS = {
                 "--incremental", "--since", "--state-file"},
 }
 APPLY_ONLY_OPTS = {
-    "dedup": {"--social-action", "--dedup-exact-action"},
+    "dedup": {"--social-action", "--dedup-exact-action", "--merge-metadata"},
     "organize": set(),
     "sensitive": {"--disposition", "--tiers"},
     "convert": {"--only"},
@@ -4040,6 +4042,123 @@ def _plan_takeout_trash(plan_path):
     if isinstance(tt, dict) and tt.get("folders"):
         return tt
     return None
+
+
+# ----------------------------------------------------------------- #593 min-age visibility
+def _intact_written_file(path, sha):
+    """True when `path` is a regular file still matching its journal SHA-256."""
+    if not isinstance(path, str) or not path:
+        return False
+    try:
+        if not os.path.isfile(path) or os.path.islink(path):
+            return False
+        return (not sha) or sha256_file(path) == sha
+    except OSError:
+        return False
+
+
+def pipeline_written_paths(state):
+    """Paths written by earlier pipeline stages that are safe to exempt from
+    organize's --min-age (#593): live repair `*_fixed.*` outputs and live dedup
+    `--merge-metadata` XMP sidecars, only while still byte-identical to the
+    journal record. A file edited by hand after the journal is not exempt."""
+    if "_state_dir" not in state:
+        return []
+    out = set()
+    live = {}
+    for r in _journal_records(undo_journal_path(state, "repair")):
+        if r.get("op") == "repair" and r.get("status") == "created" and r.get("output"):
+            live[r["output"]] = r
+        elif r.get("op") == "undo" and r.get("status") == "undone" and r.get("output"):
+            live.pop(r["output"], None)
+    for path, rec in live.items():
+        if _intact_written_file(path, rec.get("output_sha256")):
+            out.add(os.path.abspath(path))
+    merges = {}
+    for r in _journal_records(undo_journal_path(state, "dedup")):
+        action = r.get("action")
+        if action == "xmp-merge" and r.get("keeper"):
+            merges[r["keeper"]] = r
+        elif action == "undo" and r.get("merge"):
+            merges.pop(r["merge"], None)
+    for _keeper, rec in merges.items():
+        xmp = rec.get("xmp")
+        if _intact_written_file(xmp, rec.get("sha_after")):
+            out.add(os.path.abspath(xmp))
+    return sorted(out)
+
+
+def _parse_iso_dt(value):
+    try:
+        got = dt.datetime.fromisoformat(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if got.tzinfo is None:
+        got = got.astimezone()
+    return got
+
+
+def organize_recent_skipped(state, now=None):
+    """Counts + wait time of organize files held back by --min-age (#593).
+
+    Reads plans/03-organize/plan.json skipped_recent (paths stay in the plan
+    folder; consolidate only surfaces counts/time). Returns None when empty or
+    when an older media-organize did not record the field.
+    """
+    try:
+        with open(sibling_plan_file(state, "organize"), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    entries = plan.get("skipped_recent") if isinstance(plan, dict) else None
+    if not isinstance(entries, list) or not entries:
+        return None
+    waits = []
+    for e in entries:
+        if isinstance(e, dict) and e.get("wait_until"):
+            got = _parse_iso_dt(e["wait_until"])
+            if got is not None:
+                waits.append((got, e["wait_until"]))
+    latest = max(waits, key=lambda x: x[0]) if waits else None
+    now_dt = now or dt.datetime.now().astimezone()
+    if now_dt.tzinfo is None:
+        now_dt = now_dt.astimezone()
+    wait_seconds = None
+    if latest is not None:
+        wait_seconds = max(0, int((latest[0] - now_dt).total_seconds()))
+    return {"count": len(entries), "min_age": plan.get("min_age"),
+            "wait_until": latest[1] if latest else None,
+            "wait_seconds": wait_seconds,
+            "file": os.path.join("plans", PLAN_SUBDIR["organize"],
+                                 "skipped_recent.txt")}
+
+
+def _recent_record(info):
+    return {k: info.get(k) for k in ("count", "min_age", "wait_until", "file")
+            if info.get(k) is not None}
+
+
+def format_recent_skipped_warning(info):
+    """Human WARNING line for scan/dry-run stdout (counts + wait time only)."""
+    if not info:
+        return None
+    left = info.get("wait_seconds")
+    if left is None:
+        wait_txt = ""
+    elif left <= 0:
+        wait_txt = " (window elapsed - re-run scan to include them)"
+    else:
+        secs = int(left + 0.999)
+        wait_txt = " (%s left)" % ("%d s" % secs if secs < 60
+                                   else "%d min" % ((secs + 59) // 60))
+    min_age = info.get("min_age")
+    age = ("modified less than %g min ago" % float(min_age)
+           if isinstance(min_age, (int, float)) else "modified recently")
+    return ("WARNING: organize skipped %d file(s) as still changing (%s) - "
+            "wait until %s%s and re-run scan; see %s"
+            % (info.get("count", 0), age,
+               info.get("wait_until") or "the min-age window", wait_txt,
+               info.get("file") or "skipped_recent.txt"))
 
 
 # ----------------------------------------------------------------- social-stamp sub-step (dedup stage, issue #290)
@@ -4296,6 +4415,17 @@ def do_scan_sibling(state, stage, extra_opts):
                    "(update media-convert)")
             sys.exit(EXIT_SIBLING)
     argv = sibling_scan_argv(state, stage, opts)
+    pipeline_written = []
+    if stage == "organize" and sibling_caps(state, "media-organize").get("pipeline_written"):
+        pipeline_written = pipeline_written_paths(state)
+        if pipeline_written:
+            pw_file = os.path.join(plan_dir(state, "organize"), "pipeline_written.txt")
+            os.makedirs(os.path.dirname(pw_file), exist_ok=True)
+            with open(pw_file, "w", encoding="utf-8") as fh:
+                fh.write("# paths written by earlier pipeline stages (exempt from --min-age)\n")
+                for path in pipeline_written:
+                    fh.write(path + "\n")
+            argv = argv + ["--pipeline-written", pw_file]
     proc = run_sibling(state, stage, argv)
     if proc.returncode != 0:
         eprint("%s scan failed:\n%s" % (stage, (proc.stderr or "")[-2000:]))
@@ -4313,6 +4443,8 @@ def do_scan_sibling(state, stage, extra_opts):
                    "input_fingerprint": input_fingerprint(stage_roots(state, stage),
                                                             include_takeout_trash(state)),
                    "tool_versions": tool_versions()}
+    if pipeline_written:
+        rec["scan"]["pipeline_written"] = len(pipeline_written)
     tt_info = _plan_takeout_trash(plan_path)
     if tt_info:
         rec["scan"]["takeout_trash"] = tt_info
@@ -4320,6 +4452,9 @@ def do_scan_sibling(state, stage, extra_opts):
         rec["scan"]["jobs"] = convert_jobs
     if stage == "dedup":
         rec["scan"]["social"] = do_scan_social(state, list(extra_opts))
+    recent = organize_recent_skipped(state) if stage == "organize" else None
+    if recent:
+        rec["scan"]["recent_skipped"] = _recent_record(recent)
     rec["scan_opts"] = rec.get("scan_opts", {})
     if stage == "convert" and "--include-revisar" in extra_opts:
         rec["scan_opts"]["include_revisar"] = True
@@ -4329,6 +4464,8 @@ def do_scan_sibling(state, stage, extra_opts):
         print("convert scanned: %s (jobs=%d)" % (plan_path, convert_jobs))
     else:
         print("%s scanned: %s" % (stage, plan_path))
+    if recent:
+        print(format_recent_skipped_warning(recent))
 
 
 def sibling_dryrun_argv(state, stage, extra_opts):
@@ -4800,8 +4937,12 @@ def do_dryrun_sibling(state, stage, extra_opts):
                         + (social.stdout or ""))
         if social.returncode == 3:
             social_block += "\n[social-stamp partial refusal: exit 3]\n"
+    recent = organize_recent_skipped(state) if stage == "organize" else None
+    recent_warn = format_recent_skipped_warning(recent) if recent else None
     with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
         fh.write(proc.stdout or "")
+        if recent_warn and "still changing" not in (proc.stdout or ""):
+            fh.write(recent_warn + "\n")
         if proc.returncode == 3:
             fh.write("\n[sibling partial refusal: exit 3]\n")
         if social_block is not None:
@@ -4811,6 +4952,8 @@ def do_dryrun_sibling(state, stage, extra_opts):
     token = sha256_bytes(primary_bytes(state, stage) + dry_bytes + stage.encode())[:8]
     rec["dry_run"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "token": token,
                       "output": os.path.join("plans", PLAN_SUBDIR[stage], "dryrun.txt")}
+    if recent:
+        rec["dry_run"]["recent_skipped"] = _recent_record(recent)
     if stage == "dedup":
         if exact_delete_token:
             rec["dry_run"]["exact_delete_token"] = exact_delete_token
@@ -4830,6 +4973,9 @@ def do_dryrun_sibling(state, stage, extra_opts):
     # dryrun.txt): the agent has to show the user which files would move.
     if social_block is not None:
         print(social_block.rstrip("\n"))
+    # #593: surface min-age holdbacks at the organize stage question too.
+    if recent_warn:
+        print(recent_warn)
     print("CONFIRM TOKEN: %s" % token)
 
 
