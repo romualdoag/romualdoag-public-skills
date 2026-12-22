@@ -158,8 +158,7 @@ token (exit 6). With labels the social action is forced to `quarantine`
 rows move and unapproved ones stay; `undo --to` chains `social_undo.py` (sibling skill media-dedup; social journal
 first, reverse of apply) and binds both journals in the token; permanent
 deletions are reported as "deleted at the user's request, cannot be restored"
-and the undo continues. Dedup/social overlap (a stamped file dedup already
-moved) remains #591.
+and the undo continues. Dedup/social overlap (#591): in the social dry-run and apply, a selected row whose file dedup will move/moved (dedup dry-run output; apply journal or expected `_duplicados/` copy) is reported as already handled by dedup, not refused; the social child gets a filtered `social_plan.effective.json` (and `labels.effective.csv` with `--social-labels`, while the original plan/labels stay bound to the token), the dry-run lists each overlap path plus `already handled by dedup: N file(s)` and records `dry_run.social.overlap`, apply reports the same social/overlap counts and exits 0, and `WARNING: N duplicate group(s) would leave no copy in the library` appears when every copy of a duplicate group leaves (all stamped or stamped keeper plus dedup losers; `no_copy_groups`/`all_stamped_groups` in state). Undo restores both sub-steps (dedup journal + social journal).
 
 ## 3 organize
 

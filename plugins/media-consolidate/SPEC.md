@@ -170,7 +170,15 @@ after the dry-run refuses the old token (exit 6). With labels the action is
 forced to quarantine (delete is refused: `likely` is never permanently deleted),
 `apply` passes `--only FILE --action quarantine` to `social_apply.py` so only
 approved rows move and unapproved ones stay, and `undo` restores them through
-the same social journal. Dedup/social overlap remains #591.
+the same social journal. Dedup/social overlap (#591): a selected social row
+whose file dedup moves/moved (dry-run planned moves; apply journal or expected
+`_duplicados/` copy) is reported as already handled by dedup instead of
+refused; the social child receives a filtered `social_plan.effective.json`
+(and `labels.effective.csv`, original plan/labels still token-bound), the
+dry-run lists the overlap paths and `dry_run.social.overlap`, apply reports
+the same counts and exits 0, and `dry_run.social.no_copy_groups` /
+`all_stamped_groups` drive the warning when a duplicate group keeps no copy in
+the library; undo restores both sub-steps.
 Feeds organize: (a) organize and sensitive scans skip `_duplicados/` already; (b) running
 `recover_dates.py --search` over the quarantine folders (`WORK/<label>/_duplicados`) is a manual
 agent step (consolidate never passes `--search` today); feeding `plans/02-dedup/plan.json` to
@@ -815,8 +823,15 @@ Checks:
     `--only FILE --action quarantine` to `social_apply.py`; approved likely rows move to
     `_social_stamp/`, unapproved rows stay, `--social-action delete` with labels is refused
     (likely is never deleted), and `undo --to dedup` restores the moved likely rows
-    (`plugins/media-consolidate/tests/test_social_likely_592.py`; dedup/social overlap stays
-    #591).
+    (`plugins/media-consolidate/tests/test_social_likely_592.py`).
+25. Social/dedup overlap (#591): in the social sub-step (dry-run and apply) a selected row whose
+    file dedup moves/moved (dedup dry-run planned moves; apply journal or expected `_duplicados/`
+    copy) is listed as `[already handled by dedup]`, counted in `dry_run.social.overlap` and
+    filtered out of the child's `social_plan.effective.json` / `labels.effective.csv` (original
+    plan/labels still token-bound), so dry-run and apply report the same counts and apply exits 0.
+    `dry_run.social.no_copy_groups`/`all_stamped_groups` drive the warning when a duplicate group
+    keeps no copy in the library; a really missing/changed row is still refused; undo restores
+    both sub-steps (`plugins/media-consolidate/tests/test_social_dedup_overlap_591.py`).
 
 ## 10. Cards
 
