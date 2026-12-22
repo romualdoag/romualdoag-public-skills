@@ -4446,12 +4446,12 @@ def test_convert_growth_597(base):
         print("skip: #597 needs libvpx-vp9")
         return
     clip = os.path.join(src, "clip.webm")
+    # video-only VP9: ffmpeg 8.0.1 cannot decode its own VP9+Opus WebM, which
+    # would classify the fixture as repair-first/R1 on CI.
     p = run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y",
              "-f", "lavfi", "-i", "testsrc2=s=320x180:r=10:d=1",
-             "-f", "lavfi", "-i", "sine=d=1",
              "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "38", "-deadline", "good",
-             "-cpu-used", "4", "-row-mt", "1", "-c:a", "libopus", "-b:a", "64k",
-             "-shortest", clip])
+             "-cpu-used", "4", "-row-mt", "1", "-an", clip])
     req(p.returncode == 0, "#597 VP9 fixture generated: %s" % (p.stderr or "")[-300:])
     t = 1577944800
     os.utime(clip, (t, t))

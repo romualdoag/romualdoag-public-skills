@@ -5848,8 +5848,10 @@ def growth_forecast_597_tests():
         lib = os.path.join(tmp, "lib")
         os.makedirs(lib)
         src = os.path.join(lib, "clip.webm")
+        # video-only: ffmpeg 8.0.1 cannot decode its own VP9+Opus WebM (Opus
+        # packet header error), which would make the fixture repair-first/R1.
         make(src, ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "38", "-deadline", "good",
-                   "-cpu-used", "4", "-row-mt", "1", "-c:a", "libopus", "-b:a", "96k"],
+                   "-cpu-used", "4", "-row-mt", "1", "-an"],
              w=640, h=360, r=30, d=2, audio=())
         old(src)
         pd = os.path.join(tmp, "plan")
