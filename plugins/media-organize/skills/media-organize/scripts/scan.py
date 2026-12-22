@@ -8,9 +8,12 @@ Usage:
                      [--accept-date-only] [--min-age MINUTES] [--include-sensitive]
                      [--cache FILE]
                      [--exclude-list FILE]
-                     [--no-resume]
+                     [--no-resume] [--include-takeout-trash]
                      [--incremental] [--since AGE|DATE] [--state-file FILE]
 
+A Google Takeout trash folder (`Takeout/Google Fotos/Lixeira` or
+`Google Photos/Trash`, localized) is skipped by default and counted in the
+summary; `--include-takeout-trash` organises it like any other folder.
 --min-age (default 10): skip files modified in the last N minutes - they may still
 be syncing (iCloud) or extracting (Takeout). Re-run later; finished files are kept.
 A young file or a cloud placeholder holds back its WHOLE capture unit (Live Photo
@@ -354,7 +357,8 @@ def parse_args(argv):
     a = {"src": [], "dest": None, "out": None, "tz": "local", "video_utc": True,
          "overrides": None, "layout": "year", "date_only": False, "min_age": 10.0,
          "include_sensitive": False, "cache": ml.default_cache_path(), "exclude_list": None,
-         "no_resume": False, "incremental": False, "since": None, "state_file": None}
+         "no_resume": False, "incremental": False, "since": None, "state_file": None,
+         "include_takeout_trash": False}
     it = iter(argv)
 
     def val(flag):
@@ -383,6 +387,8 @@ def parse_args(argv):
             a["date_only"] = True
         elif x == "--include-sensitive":
             a["include_sensitive"] = True
+        elif x == "--include-takeout-trash":
+            a["include_takeout_trash"] = True
         elif x == "--incremental":
             a["incremental"] = True
         elif x == "--since":
@@ -426,19 +432,31 @@ def refuse_symlink_root(root):
     ml.refuse_link_root(root, what="scan root")
 
 
-def walk(roots):
+def walk(roots, include_takeout_trash=False, trash_dirs=None):
     """Walk scan roots with the repository link policy: symlinked/junction roots
     are refused (never followed), symlinked/junction folders are pruned (shared
     walk helper also guards loops/bind aliases by directory identity), and link
-    files are skipped via lstat (no islink-then-stat window)."""
+    files are skipped via lstat (no islink-then-stat window). A Google Takeout
+    trash folder is pruned (recorded in `trash_dirs`) unless
+    `include_takeout_trash` is true."""
     for root in roots:
         root = os.path.abspath(root)
         refuse_symlink_root(root)
         if ml.is_in_photos_library(root):
             sys.exit(f"refusing to scan inside a Photos library: {root} "
                      "(export the originals first, see SKILL.md)")
-        skip = lambda x, full: (x in SKIP_DIRS or x.startswith(".")
-                                or x.lower().endswith(".photoslibrary"))
+
+        def skip(x, full):
+            if x in SKIP_DIRS or x.startswith(".") or x.lower().endswith(".photoslibrary"):
+                return True
+            if ml.is_takeout_trash_dir(full, root):
+                if trash_dirs is not None:
+                    trash_dirs.append({
+                        "path": full, "name": x,
+                        "files": ml.count_takeout_trash_files(full, ml.MEDIA_EXT)})
+                return not include_takeout_trash
+            return False
+
         for d, dirs, files in ml.walk_dirs(root, skip_dir=skip):
             for f in sorted(files):
                 if f.startswith(".") or f.startswith("._"):
@@ -634,6 +652,7 @@ def main():
 
     files, placeholders, fresh = [], [], []
     walked = []
+    trash_dirs = []
     now = dt.datetime.now().timestamp()
     sens_skipped = []
     excluded = []
@@ -644,7 +663,8 @@ def main():
         if not os.path.isfile(exclude_src):
             sys.exit(f"--exclude-list not found: {a['exclude_list']}")
         exclude_set = ml.load_exclude_list(exclude_src)
-    for root, p in walk(a["src"]):
+    for root, p in walk(a["src"], include_takeout_trash=a["include_takeout_trash"],
+                        trash_dirs=trash_dirs):
         walked.append(p)
         if ml.is_excluded(p, exclude_set):
             excluded.append((root, p))
@@ -1016,6 +1036,9 @@ def main():
                         "date": {**g["date"], "datetime": g["date"]["datetime"].isoformat(sep=" ")
                                  if g["date"]["datetime"] else None}} for g in planned],
             "ignored": [{"path": p, "reason": r} for _, p, r in others]}
+    trash_info = ml.takeout_trash_info(trash_dirs, a["include_takeout_trash"])
+    if trash_info["folders"]:
+        plan["takeout_trash"] = trash_info
     if incr_info is not None:
         plan["incremental"] = incr_info
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as f:
@@ -1112,6 +1135,9 @@ def main():
     elif a["include_sensitive"] and any(g["sensitive"] for g in planned):
         lines.append(f"sensitive units organised into DEST/{SENSITIVE_DIR}/: "
                      f"{sum(1 for g in planned if g['sensitive'])}")
+    tt_line = ml.takeout_trash_line(trash_info)
+    if tt_line:
+        lines.append(tt_line)
     if no_json:
         # privacy: counts + category only - never a real filename (summary.txt and
         # stdout are pasted into PRs; the affected files are in plan.json/plan.csv).

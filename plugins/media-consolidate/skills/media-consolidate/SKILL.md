@@ -70,6 +70,7 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    and ask the first missing detail (one question at a time).
 1. **Sources**: which folders / Takeout zips / Apple exports; label each.
    Refuse `*.photoslibrary` with the export instructions.
+   **Takeout trash folder** (asked once): exclude (default) or include `Takeout/Google Fotos/Lixeira` / `Google Photos/Trash`? Record with `--takeout-trash exclude|include`; `report` shows excluded counts per trash.
 2. **Destination**: new folder or an existing library (existing becomes a
    dedup `--reference`; it never loses a file). Same disk as the work area?
 3. **State folder + work area** (default `STATE/work/`) and work mode in plain words: mover (default, `--work-mode move`/`in-place`: the given folders are changed, no extra space) or copiar (`--work-mode copy`: verified copies into WORK, sources stay read-only). Zip/tgz sources require `--work-mode copy` (init refuses them in move/in-place mode, exit 2); in copy mode archives are extracted one at a time and you may delete each archive the dry-run/apply tells you to.
@@ -86,7 +87,7 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
 ```bash
 consolidate.py init --state STATE --source PATH[=LABEL] ... --dest DEST [--tz TZ] \
   [--work DIR] [--work-mode copy|in-place|move] [--max-new-bytes SIZE] \
-  [--reference DIR ...] [--min-age MIN] [--skip STAGE ...] [--skills-dir DIR ...]
+  [--reference DIR ...] [--min-age MIN] [--takeout-trash exclude|include] [--skip STAGE ...] [--skills-dir DIR ...]
 consolidate.py doctor --state STATE [--json] [--install --yes [--all]]   # merge sibling doctors, ask once
 consolidate.py status --state STATE            # stages, next action
 consolidate.py next --state STATE

@@ -640,11 +640,54 @@ def walk_repair_backup_checks(fail):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def walk_takeout_trash_checks(fail):
+    """#577: Takeout trash folder detection lives in shared medialib: only a
+    top-level locale trash dir under Takeout/Google Photos|Fotos (or a
+    Google Photos/Fotos scan root); a Lixeira elsewhere stays library."""
+    tmp = tempfile.mkdtemp(prefix="x07-trash577-")
+    try:
+        gf = os.path.join(tmp, "Takeout", "Google Fotos")
+        for name in ("Trash", "Bin", "Lixeira", "Papelera", "Corbeille",
+                     "Papierkorb", "Cestino"):
+            _check(fail, "takeout trash locale %s detected" % name,
+                   ml.is_takeout_trash_dir(os.path.join(gf, name)))
+        _check(fail, "Google Photos root detected",
+               ml.is_takeout_trash_dir(os.path.join(tmp, "Takeout", "Google Photos", "Bin")))
+        _check(fail, "Lixeira outside Takeout is not trash",
+               not ml.is_takeout_trash_dir(os.path.join(tmp, "Lixeira")))
+        _check(fail, "nested Lixeira is not top-level trash",
+               not ml.is_takeout_trash_dir(os.path.join(gf, "Album", "Lixeira")))
+        _check(fail, "Google Fotos scan root detects its Lixeira child",
+               ml.is_takeout_trash_dir(os.path.join(tmp, "Google Fotos", "Lixeira"),
+                                       root=os.path.join(tmp, "Google Fotos")))
+        _check(fail, "takeout_trash_dir_for returns the trash ancestor",
+               ml.takeout_trash_dir_for(os.path.join(gf, "Lixeira", "a", "b.jpg"))
+               == os.path.join(gf, "Lixeira"))
+        _check(fail, "in_takeout_trash is False outside Takeout",
+               not ml.in_takeout_trash(os.path.join(tmp, "Lixeira", "a.jpg")))
+        trash = os.path.join(gf, "Lixeira")
+        os.makedirs(trash)
+        for rel in ("a.jpg", "b.mp4", "note.txt", ".hidden.jpg"):
+            with open(os.path.join(trash, rel), "w") as fh:
+                fh.write("x")
+        _check(fail, "count_takeout_trash_files counts media extensions only",
+               ml.count_takeout_trash_files(trash, ml.MEDIA_EXT) == 2)
+        info = ml.takeout_trash_info([{"path": trash, "name": "Lixeira", "files": 2}], False)
+        _check(fail, "takeout_trash_info collapses and totals",
+               info["folders"] == 1 and info["files"] == 2 and info["included"] is False)
+        _check(fail, "takeout_trash_line mentions excluded count and flag",
+               "2 media file(s) excluded" in (ml.takeout_trash_line(info) or "")
+               and "--include-takeout-trash" in (ml.takeout_trash_line(info) or ""))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def run_all():
     """Return [failure messages] (empty = pass). Real-tool part skips cleanly."""
     failures = []
     fixture_checks(failures.append)
     walk_repair_backup_checks(failures.append)
+    walk_takeout_trash_checks(failures.append)
     tzinfo_checks(failures.append)
     tz_local_dst_skip_checks(failures.append)
     tz_local_dst_checks(failures.append)

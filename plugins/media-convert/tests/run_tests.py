@@ -2300,8 +2300,9 @@ def docs_audit(base=None):
     check("setpts=N*1000" in spec and "settb=AVTB" not in spec,
           "DOC-AUDIT SPEC quality chain pairs frames by decode index")
     # the CLI sketch names every script flag (scan + apply + undo)
-    for flag in ("--cache", "--include-excluded", "--exclude-list", "--backup-dir",
-                 "--output", "--progress", "--jobs", "--apply", "--quality-sample", "--tz"):
+    for flag in (("--cache", "--include-excluded", "--include-takeout-trash",
+                  "--exclude-list", "--backup-dir",
+                  "--output", "--progress", "--jobs", "--apply", "--quality-sample", "--tz")):
         check(flag in spec, "DOC-AUDIT SPEC CLI sketch names %r" % flag)
     # C05 references that were never created are gone
     check("profiles.md" not in spec and "hdr.md" not in spec
@@ -2310,13 +2311,15 @@ def docs_audit(base=None):
     check("BACKLOG separately" not in spec, "DOC-AUDIT SPEC card breakdown no longer points at BACKLOG")
     # SKILL plan table covers the remaining flags (scan tuning + apply)
     for flag in ("--crf", "--preset", "--min-saving", "--backup-dir", "--sdr-copy",
-                 "--tz", "--accept-growth", "--quality-sample", "--jobs"):
+                 "--tz", "--accept-growth", "--quality-sample", "--jobs",
+                 "--include-takeout-trash"):
         check(flag in skill, "DOC-AUDIT SKILL plan table documents %r" % flag)
     check("references/decisions.md" in skill, "DOC-AUDIT SKILL defaults point at references/decisions.md")
     # README (pt-BR) shows undo and points at the advanced flags
     check("undo.py PLANO" in readme, "DOC-AUDIT README shows the undo commands")
     for flag in ("--profile hevc", "--recompress", "--sdr-copy", "--accept-growth",
-                 "--quality-sample", "--jobs", "--reference", "--cache", "--only"):
+                 "--quality-sample", "--jobs", "--reference", "--cache", "--only",
+                 "--include-takeout-trash"):
         check(flag in readme, "DOC-AUDIT README advanced flags name %r" % flag)
 
 
@@ -5915,6 +5918,10 @@ if __name__ == "__main__":
                              capture_output=True, text=True)
         print(sib.stdout, end="")
         check(sib.returncode == 0, "scan sibling index (test_scan_siblings.py)")
+        trash = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_takeout_trash.py")],
+                               capture_output=True, text=True)
+        print(trash.stdout, end="")
+        check(trash.returncode == 0, "Takeout trash scope (#577, test_takeout_trash.py)")
     finally:
         shutil.rmtree(os.environ["XDG_CACHE_HOME"], ignore_errors=True)
     print("%d checks, %d failed" % (CHECKS, len(FAILS)))

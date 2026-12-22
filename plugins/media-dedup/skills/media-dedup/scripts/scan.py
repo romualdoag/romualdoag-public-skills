@@ -53,12 +53,16 @@ Groups are not transitive (card D13): a file joins a group only when it is verif
 DIRECTLY with the keeper and with every other member (A~B and B~C with A != C never puts A
 and C together); a same pair left out this way is listed as related.
 
-In every exact/same group one keeper is chosen (see keeper_compare): reference folder >
-most pixels > bit depth > camera original (not re-encoded) > capture date present >
-codec class (real file type, not the extension) > bitrate/size (same codec only) >
-Live Photo > richer metadata (sidecar contents count) > older capture date >
-clean file name (no duplicate counter) > lexicographic path. Output is deterministic
-(sorted, sort_keys); each loser records why it lost.
+In every exact/same group one keeper is chosen (see keeper_compare): outside the
+Google Takeout trash folder > reference folder > most pixels > bit depth > camera
+original (not re-encoded) > capture date present > codec class (real file type,
+not the extension) > bitrate/size (same codec only) > Live Photo > richer
+metadata (sidecar contents count) > older capture date > clean file name (no
+duplicate counter) > lexicographic path. A Google Takeout trash folder
+(`Takeout/Google Fotos/Lixeira` or `Google Photos/Trash`, localized) is skipped
+by default and counted in the summary; `--include-takeout-trash` scans it (and
+then a copy outside the trash always wins keeper over a trash copy). Output is
+deterministic (sorted, sort_keys); each loser records why it lost.
 
 Outputs in PLAN_DIR: plan.json, report.csv, report.html (+ thumbs/), summary.txt.
 units.jsonl is the incremental resume journal: every finished capture unit
@@ -139,7 +143,8 @@ def parse_args(argv):
     a = {"roots": [], "out": None, "ref": [], "cache": ml.default_cache_path(),
          "workers": os.cpu_count() or 4,
          "min_age": 10.0, "exact_only": False, "thumbs": True, "min_size": 0, "quarantine": None,
-         "incremental": False, "since": None, "state_file": None, "exclude_list": None}
+         "incremental": False, "since": None, "state_file": None, "exclude_list": None,
+         "include_takeout_trash": False}
     jobs = workers_flag = None
     i = 0
     while i < len(argv):
@@ -176,6 +181,8 @@ def parse_args(argv):
             a["exclude_list"] = argv[i + 1]; i += 2; continue
         if x == "--exact-only":
             a["exact_only"] = True
+        elif x == "--include-takeout-trash":
+            a["include_takeout_trash"] = True
         elif x == "--no-thumbs":
             a["thumbs"] = False
         elif x.startswith("--"):
@@ -198,11 +205,14 @@ def parse_args(argv):
     return a
 
 
-def walk(roots, min_age=None, min_size=0, exclude=()):
+def walk(roots, min_age=None, min_size=0, exclude=(), include_takeout_trash=False,
+         trash_dirs=None):
     """Hardened walk: symlinks and Windows junctions/mount-point reparse points
     are never followed (a linked/junction scan root is skipped), only regular
     non-empty files are listed (plus --min-size / --quarantine exclusion), and
     each directory identity is visited once per root (loop/bind-alias guard).
+    A Google Takeout trash folder is pruned (recorded in `trash_dirs`) unless
+    `include_takeout_trash` is true.
     Freshness (min_age) and cloud placeholders are NOT decided here: they wait
     for the WHOLE capture unit gate after build_units (see main), so a young
     Live video or sidecar still holds back its still - never just itself.
@@ -230,6 +240,12 @@ def walk(roots, min_age=None, min_size=0, exclude=()):
             if any(ml.path_inside(rf, e) for e in excl):
                 skipped.append((full, "inside --quarantine (scan output, not media)"))
                 return True
+            if ml.is_takeout_trash_dir(full, root):
+                if trash_dirs is not None:
+                    trash_dirs.append({
+                        "path": full, "name": sub,
+                        "files": ml.count_takeout_trash_files(full, ml.MEDIA_EXT)})
+                return not include_takeout_trash
             return (sub in SKIP_DIRS or sub.startswith(".")
                     or sub.lower().endswith(".photoslibrary"))
 
@@ -2260,7 +2276,8 @@ def collapse_physical_aliases(units, refs):
         if len(idxs) == 1:
             keep.add(idxs[0])
             continue
-        ranked = sorted(idxs, key=lambda i: (0 if is_reference(units[i], refs) else 1,
+        ranked = sorted(idxs, key=lambda i: (_unit_in_takeout_trash(units[i]),
+                                             0 if is_reference(units[i], refs) else 1,
                                              pathkey(units[i]), i))
         canon = ranked[0]
         keep.add(canon)
@@ -2309,20 +2326,24 @@ def has_counter_suffix(path):
     return bool(COUNTER_SUFFIX_RE.search(stem))
 
 
+def _unit_in_takeout_trash(u):
+    return ml.in_takeout_trash(u.get("path"), u.get("root"))
+
+
 def keeper_sort_key(u, refs, use_rate):
     """Ascending tuple: sorted(units, key=...) puts the keeper FIRST. Most important first;
     bigger-is-better values are negated, so only older date and path compare ascending."""
     ts = capture_ts(u)
     has_date = bool(u["dto"]) or bool(u.get("sidecar_date"))
-    return (-is_reference(u, refs), -u["pixels"], -u["bitdepth"], -(not u["transcoded"]),
-            -has_date, -codec_class(u), -(rate(u) if use_rate else 0), -bool(u["live"]),
-            -meta_richness(u), ts is None, ts or 0.0, has_counter_suffix(u["path"]),
-            pathkey(u))
+    return (_unit_in_takeout_trash(u), -is_reference(u, refs), -u["pixels"], -u["bitdepth"],
+            -(not u["transcoded"]), -has_date, -codec_class(u),
+            -(rate(u) if use_rate else 0), -bool(u["live"]), -meta_richness(u),
+            ts is None, ts or 0.0, has_counter_suffix(u["path"]), pathkey(u))
 
 
-KEY_NAMES = ["reference", "pixels", "bit depth", "camera original", "capture date present",
-             "codec class", "bitrate/size", "Live Photo", "metadata", "capture date",
-             "capture date", "source name", "path"]
+KEY_NAMES = ["Takeout trash", "reference", "pixels", "bit depth", "camera original",
+             "capture date present", "codec class", "bitrate/size", "Live Photo", "metadata",
+             "capture date", "capture date", "source name", "path"]
 
 
 def keeper_compare(win, lose, refs, use_rate):
@@ -2335,6 +2356,7 @@ def keeper_compare(win, lose, refs, use_rate):
     else:
         return "identical", "same path"
     reasons = {
+        "Takeout trash": "inside the Google Takeout trash folder (a copy outside it is preferred)",
         "reference": "not under a --reference folder",
         "pixels": f"fewer pixels {lose['w']}x{lose['h']} < {win['w']}x{win['h']}",
         "bit depth": f"lower bit depth {lose['bitdepth']} < {win['bitdepth']}",
@@ -2594,7 +2616,11 @@ def _main():
     pstate = {}  # caller-owned throttle memory for ml.progress (X-PROG)
     t0 = _now()
     excl = [a["quarantine"]] if a["quarantine"] else []
-    files, skipped = walk(a["roots"], a["min_age"], a["min_size"], excl)
+    trash_dirs = []
+    files, skipped = walk(a["roots"], a["min_age"], a["min_size"], excl,
+                          include_takeout_trash=a["include_takeout_trash"],
+                          trash_dirs=trash_dirs)
+    trash_info = ml.takeout_trash_info(trash_dirs, a["include_takeout_trash"])
     files = list({f[1]: f for f in files}.values())  # a reference nested in a root is walked twice
     units, tq = build_units(files)
     units.sort(key=pathkey)  # no dependence on walk order
@@ -3339,6 +3365,10 @@ def _main():
             "skipped": [{"path": p, "reason": r} for p, r in skipped],
             "files": {u["path"]: [u["size"], u["mtime"]]
                       for u in units if u["path"] not in dropped_units}}
+    if a["include_takeout_trash"]:
+        plan["scan_options"]["include_takeout_trash"] = True
+    if trash_info["folders"]:
+        plan["takeout_trash"] = trash_info
     if a["incremental"]:
         # Complete outputs, like a full run: only new/modified units were
         # hashed at full cost, the rest came from the journal/cache.
@@ -3430,6 +3460,9 @@ def _main():
         if unmatched:
             lines.append(f"WARNING: {len(unmatched)} --exclude-list entrie(s) matched "
                          "nothing (see plan.json exclude_list_unmatched)")
+    tt_line = ml.takeout_trash_line(trash_info)
+    if tt_line:
+        lines.append(tt_line)
     if a["incremental"]:
         # Counts only, never file names (privacy: summary.txt is pasted into PRs).
         inc = plan["scan_options"]["incremental"]

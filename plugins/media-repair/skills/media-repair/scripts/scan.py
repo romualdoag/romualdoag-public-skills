@@ -5,11 +5,15 @@ Usage:
     python3 -I scan.py ROOT... --out DIR [--jobs N] [--full | --fast] [--apple]
                      [--min-age MINUTES] [--cache FILE | --no-cache]
                      [--incremental] [--since AGE|DATE] [--state-file FILE]
+                     [--include-takeout-trash]
 
 Walks every ROOT, runs diagnose.py on every media file and stores one line per
 file in <DIR>/diagnose.jsonl (path, size, mtime, sha256, verdict, findings,
 decode_lines), plus <DIR>/summary.txt, <DIR>/stats.json and <DIR>/repair-list.csv (non-OK
 files, local only: it contains file names; findings shows the first decoder lines).
+A Google Takeout trash folder (`Takeout/Google Fotos/Lixeira` or `Google
+Photos/Trash`, localized) is skipped by default and counted in the summary;
+`--include-takeout-trash` scans it.
 
 Resumable (the issue #129 bug it fixes): a previous diagnose.jsonl line whose
 file identity (size, mtime, ctime, inode, device), flags (mode, apple) and
@@ -85,7 +89,8 @@ PROGRESS_EVERY_S = 1.0
 
 def parse(argv):
     roots, opt, i = [], {"jobs": 4, "min_age": 10.0, "cache": None, "no_cache": False,
-                         "incremental": False, "since": None, "state_file": None}, 0
+                         "incremental": False, "since": None, "state_file": None,
+                         "include_takeout_trash": False}, 0
     while i < len(argv):
         a = argv[i]
         if a in ("--out", "--jobs", "--min-age", "--cache", "--since", "--state-file"):
@@ -95,7 +100,8 @@ def parse(argv):
             if a in ("--since", "--state-file"):
                 opt["incremental"] = True
             i += 2
-        elif a in ("--full", "--fast", "--apple", "--no-cache", "--incremental"):
+        elif a in ("--full", "--fast", "--apple", "--no-cache", "--incremental",
+                   "--include-takeout-trash"):
             opt[a[2:].replace("-", "_")] = True
             i += 1
         elif a.startswith("--"):
@@ -265,19 +271,32 @@ def refuse_symlink_root(root):
     ml.refuse_link_root(root, what="scan root")
 
 
-def walk(roots):
+def walk(roots, include_takeout_trash=False, trash_dirs=None):
     """Walk scan roots with the repository link policy: symlinked/junction roots
     are refused (never followed), symlinked/junction folders are pruned (shared
     walk helper also guards loops/bind aliases by directory identity), and link
-    files are skipped via lstat (no islink-then-stat window)."""
+    files are skipped via lstat (no islink-then-stat window). A Google Takeout
+    trash folder is pruned (and recorded in `trash_dirs`) unless
+    `include_takeout_trash` is true."""
+    exts = ml.MEDIA_EXT | AUDIO_EXT
     for root in roots:
         root = os.path.abspath(root)
         refuse_symlink_root(root)
         if ml.is_in_photos_library(root):
             sys.exit(f"REFUSED: refusing to scan inside a Photos library: {root} "
                      "(export the originals first, see SKILL.md)")
-        skip = lambda x, full: (x.startswith(".")
-                                or x.lower().endswith(".photoslibrary"))
+
+        def skip(x, full):
+            if x.startswith(".") or x.lower().endswith(".photoslibrary"):
+                return True
+            if ml.is_takeout_trash_dir(full, root):
+                if trash_dirs is not None:
+                    trash_dirs.append({
+                        "path": full, "name": x,
+                        "files": ml.count_takeout_trash_files(full, exts)})
+                return not include_takeout_trash
+            return False
+
         for d, dirs, files in ml.walk_dirs(root, skip_dir=skip):
             for f in sorted(files):
                 if f.startswith(".") or f.startswith("._"):
@@ -401,9 +420,13 @@ def main():
             jl_fh.flush()
             os.fsync(jl_fh.fileno())
 
-    media = [p for p in (os.path.abspath(p) for p in walk(roots))
+    trash_dirs = []
+    media = [p for p in (os.path.abspath(p) for p in walk(
+                 roots, include_takeout_trash=opt.get("include_takeout_trash", False),
+                 trash_dirs=trash_dirs))
              if os.path.isfile(p)
              and os.path.splitext(p)[1].lower().lstrip(".") in ml.MEDIA_EXT | AUDIO_EXT]
+    trash_info = ml.takeout_trash_info(trash_dirs, opt.get("include_takeout_trash", False))
     total = len(media)
     records, todo = {}, []
     skipped_ph, skipped_fresh, reused = 0, 0, 0
@@ -731,6 +754,8 @@ def main():
              "mode": "fast" if opt.get("fast") else ("full" if opt.get("full") else "default"),
              "min_age_min": min_age,
              "elapsed_s": round(time.time() - t0, 1)}
+    if trash_info["folders"]:
+        stats["takeout_trash"] = trash_info
     if opt.get("incremental"):
         # Complete outputs, like a full run: only new/modified files were
         # diagnosed at full cost, the rest came from the journal/cache.
@@ -765,6 +790,9 @@ def main():
         fh.write(f"  {'cache hits':16s} {cache_hits}\n")
         fh.write(f"  {'skipped placeholder':16s} {skipped_ph}\n")
         fh.write(f"  {'skipped fresh':16s} {skipped_fresh}\n")
+        tt_line = ml.takeout_trash_line(trash_info)
+        if tt_line:
+            fh.write("  " + tt_line + "\n")
         if opt.get("incremental"):
             fh.write(f"  {'incremental':16s} {reused} reused, {diagnosed} diagnosed at full cost; "
                      f"pointer saved to {os.path.basename(incr_path or ml.SCAN_STATE_NAME)}\n")

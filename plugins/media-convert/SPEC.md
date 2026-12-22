@@ -641,7 +641,7 @@ scan.py ROOT [ROOT...] --out PLAN_DIR
         [--crf N] [--preset slow|slower|veryslow] [--min-saving 0.10]
         [--deinterlace keep|bwdif] [--ac3 aac|copy] [--sdr-copy]
         [--drop-data-streams] [--extract-bitmap-subs] [--drop-hdr10plus] [--allow-lossy-from-master]
-        [--output replace|beside] [--backup-dir NAME] [--include-excluded] [--exclude-list FILE]
+        [--output replace|beside] [--backup-dir NAME] [--include-excluded] [--include-takeout-trash] [--exclude-list FILE]
         [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City] [--progress on|off] [--jobs N]
         -> plan.json, report.csv, report.html, review.csv, summary.txt   (read-only)
 
