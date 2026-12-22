@@ -3034,6 +3034,11 @@ def run(work):
                              capture_output=True, text=True)
     print(storage.stdout, end="")
     check("storage move/preflight (test_storage.py)", storage.returncode == 0, storage.stderr[-500:])
+    trash = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_takeout_trash.py")],
+                           capture_output=True, text=True)
+    print(trash.stdout, end="")
+    check("Takeout trash scope (#577, test_takeout_trash.py)", trash.returncode == 0,
+          trash.stderr[-500:])
 
 
 # ---- S-TIE recalibration on user labels (issue #141) -----------------------------------------

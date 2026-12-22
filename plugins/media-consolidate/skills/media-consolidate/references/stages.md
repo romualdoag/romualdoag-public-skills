@@ -20,7 +20,13 @@ Pending temps are recorded in `plans/00-intake/pending.jsonl`; the pre-apply
 sweep removes only registered regular owned temps and preserves/reports
 unknown `*.consolidate-part` files and links (never follows them). Skipped and
 counted: cloud placeholders, files younger than `--min-age`, anything inside
-`*.photoslibrary` (the whole source is refused). Zip-slip/tar-slip members
+`*.photoslibrary` (the whole source is refused), and a Google Takeout trash
+folder (`Takeout/Google Photos|Fotos/<Lixeira|Trash|Bin|Papelera|Corbeille|Papierkorb|Cestino>`,
+only top level of a Takeout root; never a same-named folder elsewhere). The
+single init/intake question `--takeout-trash exclude|include` records the
+answer in `config.takeout_trash` (default `exclude`); `report` shows the
+excluded count per trash folder, and `include` forwards `--include-takeout-trash`
+to every sibling scan (dedup never prefers a trash copy as keeper). Zip-slip/tar-slip members
 are refused. Scan output: `plans/00-intake/plan.json`, `intake.jsonl`
 (progress journal: a re-run after interruption reuses it, section 3.4),
 `summary.txt`; after apply, `manifest.jsonl` (source, work path, size, mtime,

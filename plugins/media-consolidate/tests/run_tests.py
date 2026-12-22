@@ -4242,6 +4242,12 @@ def main():
     print(win.stdout, end="")
     _report_subprocess_failure("test_win_native.py", win)
     check(win.returncode == 0, "native-Windows holes (test_win_native.py)")
+    trash = subprocess.run([sys.executable, "-I",
+                            os.path.join(ROOT, "tests", "test_takeout_trash.py")],
+                           capture_output=True, text=True)
+    print(trash.stdout, end="")
+    _report_subprocess_failure("test_takeout_trash.py", trash)
+    check(trash.returncode == 0, "Takeout trash scope (#577, test_takeout_trash.py)")
     if shutil.which("ffmpeg") is None or shutil.which("exiftool") is None:
         print("SKIP: ffmpeg/exiftool not installed (needed for synthetic fixtures)")
         print("checks: %d, failures: %d" % (CHECKS, len(FAILS)))

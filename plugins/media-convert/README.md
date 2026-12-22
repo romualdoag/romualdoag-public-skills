@@ -30,7 +30,7 @@ python3 -I plugins/media-convert/skills/media-convert/scripts/undo.py PLANO
 Opções avançadas (tabela completa em `skills/media-convert/SKILL.md`): `--profile hevc`
 + `--recompress` (economia de espaço, com trava de tamanho), `--crf N` / `--preset`,
 `--output beside` / `--backup-dir NOME`, `--reference DIR`, `--cache ARQUIVO` /
-`--include-excluded`, `--drop-data-streams` / `--drop-hdr10plus` /
+`--include-excluded`, `--include-takeout-trash` (lixeira do Takeout: `Lixeira`/`Trash`/...), `--drop-data-streams` / `--drop-hdr10plus` /
 `--allow-lossy-from-master`, `--extract-bitmap-subs` (detalhe abaixo),
 `--sdr-copy` (planejado, sem efeito ainda: registrado no plano), `--progress off`, `--quality-sample N`,
 `--accept-growth`, `--jobs N`, `--only ID,...` / `--limit N`, `--max-new-bytes SIZE` (lote),

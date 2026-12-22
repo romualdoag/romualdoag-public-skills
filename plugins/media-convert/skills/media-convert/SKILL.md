@@ -61,7 +61,7 @@ The cache stores file paths with sizes, hashes and full exiftool rows (dates, GP
 A young file or a cloud placeholder holds back its WHOLE capture unit (the video with its
 same-stem stills and Takeout json), which is then planned as `never`/`N3`.
 Scan skips `_sensivel/`, `_duplicados/` and `media-convert-backup/` (any letter case, at any depth)
-by default; `--include-excluded` scans them anyway. `media-repair-backup/` (exact folder name) is always skipped, even with `--include-excluded`. The choice is recorded as
+by default; `--include-excluded` scans them anyway. `media-repair-backup/` (exact folder name) is always skipped, even with `--include-excluded`. A Google Takeout trash folder (`Takeout/Google Fotos/Lixeira` or `Google Photos/Trash`, localized) is skipped by default and counted in `summary.txt`; `--include-takeout-trash` scans it. The choice is recorded as
 `include_excluded` in the plan settings. `--exclude-list FILE` holds back the listed files
 (one path per line; NFC + case-insensitive; a CSV with a `path` column, e.g. consolidate's
 repair-list.csv, is accepted directly; e.g. repair-first files from media-repair): each
@@ -114,7 +114,7 @@ settings, so resume works across N.
 | `--recompress` | off | opt-in rule E2 (compliant H.264 -> HEVC, size guard later) |
 | `--allow-lossy-from-master`, `--drop-data-streams`, `--drop-hdr10plus` | off | waive V1 / V2 / V4; the loss is listed in `planned_losses` |
 | `--extract-bitmap-subs` | off | waive V3: DVD/PGS/DVB bitmap subtitles are copied bit-exact into `<stem>.<lang>.mks` next to the MP4 (one file per language, verified packet by packet, removed by undo); `xsub` stays V3 |
-| `--include-excluded` | off | scan the default-excluded folders `_sensivel/`, `_duplicados/`, `media-convert-backup/` (skipped otherwise, any case, any depth); `media-repair-backup/` (exact name) is always skipped |
+| `--include-excluded` | off | scan the default-excluded folders `_sensivel/`, `_duplicados/`, `media-convert-backup/` (skipped otherwise, any case, any depth); `media-repair-backup/` (exact name) is always skipped; Takeout trash (`Lixeira`/`Trash`/...) is separate: skipped by default, `--include-takeout-trash` scans it |
 | `--exclude-list FILE` | off | hold back the whole relevant capture unit (repair-first from media-repair): each listed video plus its listed same-stem stills is a `never` item, rule N0, with the reason (a bare listed still becomes N0 too via the video entry); unmatched entries counted |
 | `--crf N` | profile default (18 / 17 SD / 20 HEVC) | base CRF of the profile in use (the SD variant stays one lower) |
 | `--preset slow\|slower\|veryslow` | `slow` | x264/x265 preset; `placebo` is refused |

@@ -72,7 +72,8 @@ REVIEW_HEADER = ["path", "label", "group", "tier", "action", "reason", "evidence
 def parse_args(argv):
     a = {"roots": [], "out": None, "min_age": 10.0, "quarantine": None, "ref": [],
          "no_pixel": False, "ocr": "auto", "exclude_list": None,
-         "jobs": os.cpu_count() or 4, "cache": ml.default_cache_path()}
+         "jobs": os.cpu_count() or 4, "cache": ml.default_cache_path(),
+         "include_takeout_trash": False}
     i = 0
     while i < len(argv):
         x = argv[i]
@@ -92,6 +93,8 @@ def parse_args(argv):
             continue
         if x == "--no-pixel":
             a["no_pixel"] = True; i += 1; continue
+        if x == "--include-takeout-trash":
+            a["include_takeout_trash"] = True; i += 1; continue
         if x == "--ocr":
             if argv[i + 1] not in ("auto", "on", "off"):
                 sys.exit("--ocr must be auto|on|off")
@@ -215,7 +218,8 @@ def probe_info_cached(path, meta, cache, min_age_s, versions):
     return w or fw, h or fh, dur if dur is not None else fd, enc or fenc
 
 
-def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=()):
+def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=(),
+                include_takeout_trash=False, trash_dirs=None):
     """Yield (path, skip_reason|None); placeholders are never read (P1).
 
     Mirrors the media-dedup walk guards through the shared medialib helpers:
@@ -224,8 +228,10 @@ def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=()):
     junctions/mount points are recorded but never descended into, directory
     loops/aliases (same identity) are visited once, the custom --quarantine
     subtree is pruned, and reference folders are reported but never listed
-    (their files can never be quarantined). Files on the --exclude-list
-    (repair-first) are held out with EXCLUDE_LIST_REASON.
+    (their files can never be quarantined). A Google Takeout trash folder is
+    pruned (recorded in `trash_dirs`) unless `include_takeout_trash` is true.
+    Files on the --exclude-list (repair-first) are held out with
+    EXCLUDE_LIST_REASON.
     """
     qdirs = {os.path.normcase(os.path.abspath(quarantine))} if quarantine else set()
     refdirs = [os.path.abspath(r) for r in refs]
@@ -253,6 +259,12 @@ def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=()):
                     any(ml.path_inside(os.path.abspath(full), q) for q in qdirs):
                 pending.append((full, "inside --quarantine (scan output, not media)"))
                 return True
+            if ml.is_takeout_trash_dir(full, root):
+                if trash_dirs is not None:
+                    trash_dirs.append({
+                        "path": full, "name": sub,
+                        "files": ml.count_takeout_trash_files(full, ml.MEDIA_EXT)})
+                return not include_takeout_trash
             return sub in SKIP_DIRS or sub.startswith(".")
 
         def on_prune(full, why):
@@ -487,14 +499,18 @@ def main(argv=None):
             sys.exit("--exclude-list not found: %s" % a["exclude_list"])
         exclude_set = ml.load_exclude_list(exclude_src)
     walked_all = []
+    trash_dirs = []
     for p, why in walk_videos(a["roots"], qroot, a["min_age"] * 60, a["ref"],
-                              exclude_set):
+                              exclude_set,
+                              include_takeout_trash=a["include_takeout_trash"],
+                              trash_dirs=trash_dirs):
         walked_all.append(p)
         if why:
             skipped.append((p, why))
         else:
             todo.append(p)
     scanned = todo
+    trash_info = ml.takeout_trash_info(trash_dirs, a["include_takeout_trash"])
     unmatched = ml.find_unmatched_excludes(exclude_src, walked_all) \
         if exclude_src else []
 
@@ -663,7 +679,7 @@ def main(argv=None):
         "name_only_networks": name_only,
     }
     with open(os.path.join(out, "social_plan.json"), "w", encoding="utf-8") as fh:
-        json.dump({"version": PLAN_VERSION, "created": dt.datetime.now().isoformat(timespec="seconds"),
+        plan_doc = {"version": PLAN_VERSION, "created": dt.datetime.now().isoformat(timespec="seconds"),
                    "catalog_version": catalog["version"],
                    "roots": [os.path.abspath(r) for r in a["roots"]],
                    "quarantine": qroot,
@@ -676,7 +692,12 @@ def main(argv=None):
                                "templates": len(templates)},
                    "stats": stats,
                    "tool_versions": versions,
-                   "files": files}, fh, indent=1, sort_keys=True)
+                   "files": files}
+        if a["include_takeout_trash"]:
+            plan_doc["options"]["include_takeout_trash"] = True
+        if trash_info["folders"]:
+            plan_doc["takeout_trash"] = trash_info
+        json.dump(plan_doc, fh, indent=1, sort_keys=True)
     with open(os.path.join(out, "social_review.csv"), "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
         w.writerow(REVIEW_HEADER)
@@ -708,6 +729,9 @@ def main(argv=None):
     if unmatched:
         lines.append("exclude-list unmatched: %d (entries matching nothing, "
                      "never silently ignored)" % len(unmatched))
+    tt_line = ml.takeout_trash_line(trash_info)
+    if tt_line:
+        lines.append(tt_line)
     for reason in sorted({r for _, r in skipped}):
         lines.append("  - %s: %d" % (reason, sum(1 for _, r in skipped if r == reason)))
     lines += ["Pixel wordmarks were measured on synthetic fixtures and the owner's "

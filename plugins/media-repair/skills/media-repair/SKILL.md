@@ -131,7 +131,10 @@ file names; findings shows the first 1-3 decoder lines). Re-running is cheap and
   `--since 7d|2026-11-01|1700000000` re-diagnoses journal hits newer than the
   cutoff. Full scans stay the default (no state file, byte-identical outputs);
 - **skips before any read**: cloud placeholders (reading one would trigger
-  a download) and files younger than `--min-age` minutes (default 10);
+  a download) and files younger than `--min-age` minutes (default 10); a
+  Google Takeout trash folder (`Takeout/Google Fotos/Lixeira`, localized) is
+  skipped by default and counted in `stats.json`/`summary.txt` unless
+  `--include-takeout-trash` is given;
 - **fast path**: `--fast` decodes only videos, audio and suspect files. A
   sampled zero ratio is confirmed with an exact full read whenever the
   verdict could stand on it alone (stills that would skip the decode, or

@@ -9,6 +9,7 @@ sample/audit/card logs and do not count toward the 10-loop rule (P15).
 
 | # | Confronted with | Gap found | Change | Test |
 |---|---|---|---|---|
+| ORGANIZE-TAKEOUT-TRASH (#577) | Takeout PT real: `Lixeira` top-level organizada como álbum normal; `SKIP_DIRS` não reconhecia lixeira localizada | `shared/medialib.py` ganha detecção de lixeira do Takeout só no topo de `Google Photos`/`Google Fotos`; `scan.py` poda por default, registra `takeout_trash` em `plan.json`/`summary.txt` e aceita `--include-takeout-trash`; `Lixeira` fora de raiz Takeout continua escaneada | `plugins/media-organize/tests/test_takeout_trash.py` (fail-before no código antigo) + suíte organize verde |
 | 0a | Real Apple Photos export (sample, read-only) | VP9 codec floor marked genuine 2009 GoPro clips as impossible - the codec dates the **re-encode**, not the capture | codec floors only for camera-native files; `is_transcoded()` (Google/WhatsApp/ffmpeg handlers) | sample: 2009 clips organised |
 | 0b | Real sample | portrait 1080x1920 videos dated 2008/2010 slipped through | portrait full-HD floor 2011 vs landscape 2005; `uncorroborated` flag | sample: 9 to review |
 | 0c | Real sample: `RPReplay_Final1700000000.mp4` | Unix timestamps in names ignored; 15-year conflict silently accepted | Unix-time pattern; `conflict` (> 1 day) sends to review | synthetic RPReplay |

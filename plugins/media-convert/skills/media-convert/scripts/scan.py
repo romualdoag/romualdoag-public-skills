@@ -7,7 +7,7 @@ Usage:
         [--crf N] [--preset slow|slower|veryslow] [--min-saving 0.10]
         [--output replace|beside] [--backup-dir NAME] [--deinterlace keep|bwdif]
         [--ac3 aac|copy] [--sdr-copy] [--drop-data-streams] [--extract-bitmap-subs]
-        [--include-excluded] [--exclude-list FILE] [--drop-hdr10plus] [--allow-lossy-from-master]
+        [--include-excluded] [--include-takeout-trash] [--exclude-list FILE] [--drop-hdr10plus] [--allow-lossy-from-master]
         [--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox]
         [--ffmpeg PATH] [--ffprobe PATH] [--tz Area/City] [--progress on|off]
         [--jobs N]
@@ -34,7 +34,9 @@ run: scan skips them by default and records `include_excluded: false` in the pla
 settings. Pass `--include-excluded` to scan them anyway. A folder named exactly
 `media-repair-backup/` (media-repair replace backups) is always skipped, even with
 `--include-excluded` (exact name; a `<stamp>__<name>` file in a normal folder stays
-scanned).
+scanned). A Google Takeout trash folder (`Takeout/Google Fotos/Lixeira` or
+`Google Photos/Trash`, localized) is skipped by default and counted in the
+summary; `--include-takeout-trash` scans it (even with `--include-excluded`).
 `--exclude-list FILE` holds back the listed files (one path per line, `#` comments
 allowed; a CSV with a `path` column, e.g. consolidate's repair-list.csv, is
 accepted directly; matching is NFC + case-insensitive) - e.g. files
@@ -410,6 +412,8 @@ def parse_args(argv):
     ap.add_argument("--extract-bitmap-subs", action="store_true")
     ap.add_argument("--include-excluded", action="store_true",
                     help="also scan default-excluded folders (_sensivel/, _duplicados/, media-convert-backup/)")
+    ap.add_argument("--include-takeout-trash", action="store_true",
+                    help="also scan the Google Takeout trash folder (Takeout/Google Fotos/Lixeira, localized)")
     ap.add_argument("--exclude-list", default=None,
                     help="skip files listed here (one path per line), e.g. repair-first files from media-repair")
     ap.add_argument("--drop-hdr10plus", action="store_true")
@@ -455,6 +459,8 @@ def build_settings(a):
         "exclude_list": os.path.abspath(a.exclude_list) if a.exclude_list else None,
         "hwaccel": a.hwaccel,
     })
+    if a.include_takeout_trash:
+        st["include_takeout_trash"] = True
     if a.crf is not None:  # --crf N: base CRF of the profile in use; the SD variant stays one lower
         st["crf_h264"] = a.crf
         st["crf_h264_sd"] = a.crf - 1
@@ -561,14 +567,16 @@ def is_placeholder(st):
     return ml.is_placeholder(None, st)
 
 
-def walk(roots, backup_name, include_excluded=False):
+def walk(roots, backup_name, include_excluded=False, include_takeout_trash=False,
+         trash_dirs=None):
     """Yield (root_idx, root_abs, kind, abs_path); kind is 'file' or 'photoslibrary'.
     Never follows symlinks/junctions (a link/kernel-junction root is refused, not
     descended into; the shared walk helper also prunes by directory identity so
     junction/bind loops cannot multiply entries); never descends into
     *.photoslibrary (reported once); a root inside a bundle is refused.
     The configured backup folder and DEFAULT_EXCLUDED_DIRS (case-insensitive) are
-    skipped unless include_excluded is True."""
+    skipped unless include_excluded is True. A Google Takeout trash folder is
+    pruned (recorded in `trash_dirs`) unless include_takeout_trash is True."""
     for i, root in enumerate(roots):
         root = os.path.abspath(root)
         ml.refuse_if_photos_library(root, what="scan root")
@@ -580,6 +588,14 @@ def walk(roots, backup_name, include_excluded=False):
                 if x.lower().endswith(".photoslibrary"):
                     yield i, root, "photoslibrary", full
                 elif x in SKIP_DIRS or x.startswith("."):
+                    continue
+                elif ml.is_takeout_trash_dir(full, root):
+                    if trash_dirs is not None:
+                        trash_dirs.append({
+                            "path": full, "name": x,
+                            "files": ml.count_takeout_trash_files(full, ml.MEDIA_EXT)})
+                    if include_takeout_trash:
+                        keep.append(x)
                     continue
                 elif not include_excluded and (x == backup_name or x.casefold() in DEFAULT_EXCLUDED_DIRS):
                     continue
@@ -839,8 +855,12 @@ def scan(a):
         return idx
 
     with _phase(prog, "scan 1/4 walk"):
-        entries = sorted(walk(roots, st["backup_dir"], st["include_excluded"]),
+        trash_dirs = []
+        entries = sorted(walk(roots, st["backup_dir"], st["include_excluded"],
+                              include_takeout_trash=a.include_takeout_trash,
+                              trash_dirs=trash_dirs),
                          key=lambda e: (e[0], nfc(os.path.relpath(e[3], e[1]))))
+        trash_info = ml.takeout_trash_info(trash_dirs, a.include_takeout_trash)
     if prog:
         n_files = sum(1 for _i, _r, k, _p in entries if k == "file")
         _stderr("[scan 1/4] walk: %d entries (%d files)" % (len(entries), n_files))
@@ -1321,6 +1341,8 @@ def scan(a):
             "created": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "tool_versions": versions, "settings": st,
             "roots": roots, "references": refs, "items": items}
+    if trash_info["folders"]:
+        plan["takeout_trash"] = trash_info
     if incremental:
         # Complete outputs, like a full run: only new/modified units were
         # probed at full cost, the rest came from the journal/cache.
@@ -1451,6 +1473,9 @@ def summary_lines(plan, after_apply=False, terminal=None):
     n_excl = sum(1 for it in items if it["rule"] == "N0")
     if n_excl:
         lines += ["excluded via --exclude-list: %d (repair-first: fix with media-repair first)" % n_excl]
+    tt_line = ml.takeout_trash_line(plan.get("takeout_trash"))
+    if tt_line:
+        lines += [tt_line]
     if s.get("exclude_list") and s.get("exclude_list_unmatched"):
         lines += ["WARNING: %d --exclude-list entrie(s) matched nothing "
                   "(see plan.json settings exclude_list_unmatched)" % s["exclude_list_unmatched"]]

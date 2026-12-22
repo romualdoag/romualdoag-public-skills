@@ -113,6 +113,132 @@ def is_in_photos_library(path):
     return photos_library_hit(path) is not None
 
 
+# ------------------------------------------------------------ Google Takeout trash (#577)
+# Google Takeout exports Google Photos as `Takeout/Google Photos/...` or
+# `Takeout/Google Fotos/...` (localized). The Photos trash is a top-level
+# folder inside that root, named in the export locale: Trash (en-US), Bin
+# (en-GB), Lixeira (pt-BR), Papelera (es), Corbeille (fr), Papierkorb (de),
+# Cestino (it). Only that exact position is the trash: a user folder named
+# `Lixeira` anywhere else stays part of the library.
+TAKEOUT_DIR_NAME = "takeout"
+GOOGLE_PHOTOS_ROOT_NAMES = frozenset({"google photos", "google fotos"})
+TAKEOUT_TRASH_DIR_NAMES = frozenset({
+    "trash", "bin", "lixeira", "papelera", "corbeille", "papierkorb", "cestino",
+})
+
+
+def _fold_dir_name(name):
+    return unicodedata.normalize("NFC", name or "").casefold()
+
+
+def is_takeout_trash_dir(path, root=None):
+    """True when `path` is the top-level trash folder of a Google Takeout
+    Google Photos/Fotos root.
+
+    Accepted layout: `<...>/Takeout/Google Photos|Google Fotos/<Trash>/` (or
+    the same when `root` is the Google Photos/Fotos folder itself, so
+    `Google Fotos/Lixeira` is recognised when that folder is the scan root).
+    A folder named `Lixeira` (or any other locale name) anywhere else is
+    False: the rule never triggers outside a Takeout Google Photos root.
+    """
+    if path is None:
+        return False
+    try:
+        p = os.path.normpath(os.fspath(path))
+    except TypeError:
+        return False
+    if _fold_dir_name(os.path.basename(p)) not in TAKEOUT_TRASH_DIR_NAMES:
+        return False
+    parent = os.path.dirname(p)
+    if _fold_dir_name(os.path.basename(parent)) not in GOOGLE_PHOTOS_ROOT_NAMES:
+        return False
+    if _fold_dir_name(os.path.basename(os.path.dirname(parent))) == TAKEOUT_DIR_NAME:
+        return True
+    if root is not None:
+        try:
+            if norm_path_key(parent) == norm_path_key(os.path.abspath(os.fspath(root))):
+                return True
+        except (TypeError, OSError, ValueError):
+            pass
+    return False
+
+
+def takeout_trash_dir_for(path, root=None):
+    """The Google Takeout trash folder containing `path` (or itself), else None."""
+    if path is None:
+        return None
+    try:
+        cur = os.path.abspath(os.fspath(path))
+    except TypeError:
+        return None
+    while True:
+        if is_takeout_trash_dir(cur, root):
+            return cur
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return None
+        cur = parent
+
+
+def in_takeout_trash(path, root=None):
+    """True when `path` is inside a Google Takeout trash folder (or is one)."""
+    return takeout_trash_dir_for(path, root) is not None
+
+
+def count_takeout_trash_files(path, exts=None):
+    """Count regular non-hidden files under `path` (all, or extensions in `exts`)."""
+    total = 0
+    exts = {e.lower().lstrip(".") for e in exts} if exts else None
+    for d, _dirs, files in walk_dirs(path, skip_dir=lambda name, full: name.startswith(".")):
+        for name in files:
+            if name.startswith("."):
+                continue
+            p = os.path.join(d, name)
+            try:
+                st = os.lstat(p)
+            except OSError:
+                continue
+            if link_kind(st) or not stat.S_ISREG(st.st_mode):
+                continue
+            if exts is not None and os.path.splitext(name)[1].lower().lstrip(".") not in exts:
+                continue
+            total += 1
+    return total
+
+
+def takeout_trash_info(dirs, included=False):
+    """Report shape for the trash folders detected by a scan.
+
+    `dirs` is a list of {"path", "name", "files"} records (duplicates by path
+    are collapsed). Returns {"included", "folders", "files", "dirs"}.
+    """
+    seen, out = set(), []
+    for rec in dirs or []:
+        p = rec.get("path")
+        if not p:
+            continue
+        key = norm_path_key(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"name": rec.get("name") or os.path.basename(p),
+                    "path": p, "files": int(rec.get("files") or 0)})
+    out.sort(key=lambda r: os.path.normcase(r["path"]))
+    return {"included": bool(included), "folders": len(out),
+            "files": sum(r["files"] for r in out), "dirs": out}
+
+
+def takeout_trash_line(info):
+    """One summary line for a takeout_trash_info() record (None when empty)."""
+    if not info or not info.get("folders"):
+        return None
+    verb = "included" if info.get("included") else "excluded"
+    tail = ("(included with --include-takeout-trash)" if info.get("included")
+            else "(Google Takeout trash; --include-takeout-trash scans it)")
+    return ("takeout trash: %d folder(s), %d media file(s) %s %s"
+            % (info["folders"], info["files"], verb, tail))
+
+
 # ------------------------------------------------------------ path comparisons (PATH-P11)
 def norm_path_key(p):
     """Canonical comparison key for one filesystem path: realpath (resolves

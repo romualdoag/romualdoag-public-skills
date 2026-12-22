@@ -1949,7 +1949,8 @@ def docs_audit_tests():
     cli = {"scan.py": ["dest", "out", "tz", "video-local", "overrides",
                        "layout", "accept-date-only", "min-age",
                        "include-sensitive", "cache", "exclude-list",
-                       "no-resume", "incremental", "since", "state-file"],
+                       "no-resume", "incremental", "since", "state-file",
+                       "include-takeout-trash"],
            "apply.py": ["mode", "apply", "dry-run", "set-file-date", "limit", "jobs"],
            "undo.py": ["dry-run", "jobs", "kept-map"],
            "recover_dates.py": ["search", "tz", "no-ocr", "sheets", "jobs"],
@@ -4203,6 +4204,10 @@ def main():
                              capture_output=True, text=True)
     print(storage.stdout, end="")
     fails += storage.returncode != 0
+    trash = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_takeout_trash.py")],
+                           capture_output=True, text=True)
+    print(trash.stdout, end="")
+    fails += trash.returncode != 0
     print(f"\n{fails} failure(s)   workdir: {w}")
     sys.exit(1 if fails else 0)
 

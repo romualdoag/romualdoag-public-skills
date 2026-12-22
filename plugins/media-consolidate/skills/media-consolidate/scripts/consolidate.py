@@ -119,7 +119,7 @@ NEEDED_SCRIPTS = {
 }
 # Stage options forwarded to siblings (allowlist; everything else is refused).
 ALLOWLIST = {
-    "intake": {"--jobs"},
+    "intake": {"--jobs", "--takeout-trash"},
     "repair": {"--jobs"},
     "dedup": {"--exact-only", "--workers", "--jobs", "--cache", "--no-thumbs",
               "--exclude-list", "--no-pixel", "--ocr", "--no-social",
@@ -149,7 +149,7 @@ OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "
                   "--deinterlace", "--preset", "--crf", "--min-saving",
                   "--reference", "--min-age", "--tz", "--dest", "--work",
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
-                  "--to", "--confirm", "--reason", "--ocr",
+                  "--to", "--confirm", "--reason", "--ocr", "--takeout-trash",
                   "--social-action", "--dedup-exact-action",
                   "--since", "--state-file", "--exclude-list", "--only"}
 
@@ -453,7 +453,34 @@ def _path_inside(path, folder):
     return p.startswith(base + os.sep)
 
 
-def walk_files(roots):
+def takeout_trash_mode(state):
+    """#577: `exclude` (default) or `include` from the state config."""
+    cfg = (state or {}).get("config") or {}
+    return "include" if cfg.get("takeout_trash") == "include" else "exclude"
+
+
+def include_takeout_trash(state):
+    return takeout_trash_mode(state) == "include"
+
+
+def _trash_skip(root, include_trash, trash_dirs=None, exts=None):
+    """skip_dir callback for _walk_dirs: prune Google Takeout trash folders.
+
+    Records each detected trash folder in `trash_dirs` (name/path/media count)
+    even when included; returns True (prune) unless include_trash.
+    """
+    def skip(name, full):
+        if ml is not None and ml.is_takeout_trash_dir(full, root):
+            if trash_dirs is not None:
+                trash_dirs.append({
+                    "path": full, "name": name,
+                    "files": ml.count_takeout_trash_files(full, exts)})
+            return not include_trash
+        return False
+    return skip
+
+
+def walk_files(roots, include_takeout_trash=False):
     """Sorted (relpath, size, mtime_ns) of every regular file under roots."""
     out = []
     for root in roots:
@@ -466,7 +493,8 @@ def walk_files(roots):
             except OSError:
                 continue
             continue
-        for dirpath, dirnames, filenames in _walk_dirs(root):
+        skip = _trash_skip(root, include_takeout_trash)
+        for dirpath, dirnames, filenames in _walk_dirs(root, skip_dir=skip):
             dirnames.sort()
             for name in sorted(filenames):
                 p = os.path.join(dirpath, name)
@@ -483,9 +511,9 @@ def walk_files(roots):
     return out
 
 
-def input_fingerprint(roots):
+def input_fingerprint(roots, include_takeout_trash=False):
     h = hashlib.sha256()
-    for rel, size, mtime_ns in walk_files(roots):
+    for rel, size, mtime_ns in walk_files(roots, include_takeout_trash):
         h.update(("%s\x00%d\x00%d\x00" % (rel, size, mtime_ns)).encode("utf-8"))
     return h.hexdigest()
 
@@ -1259,7 +1287,7 @@ def estimate_bytes(state, stage):
                        for r in roots if os.path.exists(r)) if os.path.exists(dest) else True
         except OSError:
             same = True
-        return 0 if same else dir_size(roots)
+        return 0 if same else dir_size(roots, include_takeout_trash(state))
     if stage == "convert":
         # SPEC 7.5: sum of PLANNED item sizes (backup keeps every original) +
         # the convert per-item 2x + 1 GiB rule. Read the plan when one exists
@@ -1271,7 +1299,7 @@ def estimate_bytes(state, stage):
         else:
             roots = stage_roots(state, stage)
             vids, biggest = 0, 0
-            for _rel, size, _mt in walk_files(roots):
+            for _rel, size, _mt in walk_files(roots, include_takeout_trash(state)):
                 vids += size
                 biggest = max(biggest, size)
         return vids + 2 * biggest + (1 << 30)  # backup + per-item 2x + 1 GiB margin
@@ -1303,8 +1331,8 @@ def _planned_convert_sizes(state):
     return vids, biggest
 
 
-def dir_size(roots):
-    return sum(size for _rel, size, _mt in walk_files(roots))
+def dir_size(roots, include_takeout_trash=False):
+    return sum(size for _rel, size, _mt in walk_files(roots, include_takeout_trash))
 
 
 def _dedup_space_needs(state):
@@ -1327,7 +1355,7 @@ def _dedup_space_needs(state):
             same = True
         if same:
             continue
-        needs.append((qdir, dir_size([root])))
+        needs.append((qdir, dir_size([root], include_takeout_trash(state))))
     return needs
 
 
@@ -1893,6 +1921,28 @@ def _intake_jobs(opts):
     return jobs
 
 
+def _intake_takeout_trash(opts):
+    """Explicit --takeout-trash value on `scan/rescan intake` (None when absent)."""
+    val = None
+    i = 0
+    while i < len(opts or []):
+        o = opts[i]
+        if o == "--takeout-trash":
+            if i + 1 >= len(opts):
+                eprint("--takeout-trash needs exclude|include")
+                sys.exit(EXIT_USAGE)
+            val = opts[i + 1]
+            i += 2
+            continue
+        if o.startswith("--takeout-trash="):
+            val = o.split("=", 1)[1]
+        i += 1
+    if val is not None and val not in ("exclude", "include"):
+        eprint("--takeout-trash accepts exclude|include (got %r)" % val)
+        sys.exit(EXIT_USAGE)
+    return val
+
+
 REPAIR_JOBS_CAP = 8  # CPU count cap for the per-file diagnose pool (#534)
 
 
@@ -1984,16 +2034,39 @@ def _start_manifest_heartbeat(counter, total, stop):
     return th
 
 
-def _list_source_items(path, label, kind, min_age_s, now):
+def _list_source_items(path, label, kind, min_age_s, now,
+                       include_takeout_trash=False, trash_dirs=None):
     """Planned (src, rel, size, mtime_ns, kind) items for ONE source.
 
     Same rules as the former whole-tree intake_items: archives contribute
     their members, young files and cloud placeholders are skipped and
-    counted, never copied. Returns (items, skipped) where skipped holds
-    one record per skipped file (src/rel/size/mtime_ns/kind/reason), so a
-    resume can re-apply the age gate with its own clock.
+    counted, never copied. A Google Takeout trash folder is skipped by
+    default (recorded in `trash_dirs`) unless `include_takeout_trash` is true.
+    Returns (items, skipped) where skipped holds one record per skipped file
+    (src/rel/size/mtime_ns/kind/reason), so a resume can re-apply the age gate
+    with its own clock.
     """
     items, skipped = [], []
+    media_ext = ml.MEDIA_EXT if ml is not None else {
+        "jpg", "jpeg", "png", "heic", "heif", "mp4", "mov", "avi", "mkv"}
+    arch_trash = {}
+
+    def record_arch_trash(member):
+        if ml is None:
+            return None
+        norm = member.replace("\\", "/")
+        parts = [x for x in norm.split("/") if x not in ("", ".")]
+        for i in range(len(parts) - 2):
+            if (parts[i].casefold() == ml.TAKEOUT_DIR_NAME
+                    and parts[i + 1].casefold() in ml.GOOGLE_PHOTOS_ROOT_NAMES
+                    and parts[i + 2].casefold() in ml.TAKEOUT_TRASH_DIR_NAMES):
+                tdir = os.path.join(path, *parts[:i + 3])
+                rec = arch_trash.setdefault(
+                    tdir, {"path": tdir, "name": parts[i + 2], "files": 0})
+                if os.path.splitext(member)[1].lower().lstrip(".") in media_ext:
+                    rec["files"] += 1
+                return tdir
+        return None
 
     def skip(src, rel, size, mtime_ns, kind, reason):
         skipped.append({"src": src, "rel": rel, "size": size,
@@ -2009,6 +2082,9 @@ def _list_source_items(path, label, kind, min_age_s, now):
                         rel = os.path.join(label, info.filename)
                         if safe_member_path(os.path.abspath(os.path.join("work", label)),
                                             info.filename) is None:
+                            continue
+                        in_trash = record_arch_trash(info.filename) is not None
+                        if in_trash and not include_takeout_trash:
                             continue
                         dt = time.mktime(info.date_time + (0, 0, -1))
                         if now - dt < min_age_s and dt <= now:
@@ -2026,6 +2102,9 @@ def _list_source_items(path, label, kind, min_age_s, now):
                         rel = os.path.join(label, m.name)
                         if safe_member_path("work", m.name) is None and \
                                 safe_member_path(os.path.abspath("work"), m.name) is None:
+                            continue
+                        in_trash = record_arch_trash(m.name) is not None
+                        if in_trash and not include_takeout_trash:
                             continue
                         if now - m.mtime < min_age_s:
                             skip(path + " :: " + m.name, rel, m.size,
@@ -2046,7 +2125,8 @@ def _list_source_items(path, label, kind, min_age_s, now):
         # folders are pruned; link files are skipped via lstat (never followed
         # into a *.photoslibrary bundle).
         _refuse_link_root(path, what="source")
-        for dirpath, dirnames, filenames in _walk_dirs(path):
+        skip_dir = _trash_skip(path, include_takeout_trash, trash_dirs, media_ext)
+        for dirpath, dirnames, filenames in _walk_dirs(path, skip_dir=skip_dir):
             if photos_hit(dirpath):
                 eprint("refusing: source inside a Photos library: %s" % dirpath)
                 sys.exit(EXIT_USAGE)
@@ -2081,6 +2161,8 @@ def _list_source_items(path, label, kind, min_age_s, now):
         st = os.stat(path)
         items.append({"src": path, "rel": os.path.join(label, os.path.basename(path)),
                       "size": st.st_size, "mtime_ns": st.st_mtime_ns, "kind": "file"})
+    if arch_trash and trash_dirs is not None:
+        trash_dirs.extend(arch_trash.values())
     return items, skipped
 
 
@@ -2092,11 +2174,13 @@ def intake_items(cfg):
     """
     min_age_s = float(cfg.get("min_age_minutes", 10)) * 60.0
     now = time.time()
+    include_trash = cfg.get("takeout_trash") == "include"
     items, skipped = [], {"young": 0, "placeholder": 0}
     for src in cfg["sources"]:
         path, label = src["path"], src["label"]
         kind = src.get("kind") or source_kind(path)
-        src_items, src_skipped = _list_source_items(path, label, kind, min_age_s, now)
+        src_items, src_skipped = _list_source_items(path, label, kind, min_age_s, now,
+                                                    include_takeout_trash=include_trash)
         items.extend(src_items)
         for sk in src_skipped:
             if sk.get("reason") in skipped:
@@ -2606,10 +2690,12 @@ def do_scan_intake(state, jobs=1):
         sys.exit(EXIT_USAGE)
     min_age_s = float(cfg.get("min_age_minutes", 10)) * 60.0
     now = time.time()
+    include_trash = include_takeout_trash(state)
     sources = [(os.path.abspath(s["path"]), s["label"]) for s in cfg["sources"]]
     kinds = {os.path.abspath(s["path"]): (s.get("kind") or source_kind(s["path"]))
              for s in cfg["sources"]}
     items, skipped = [], {"young": 0, "placeholder": 0}
+    trash_dirs = []
     used, pstate = [], {}
     nsrc = len(sources)
 
@@ -2641,7 +2727,8 @@ def do_scan_intake(state, jobs=1):
                         and old["stat"] == st:
                     continue  # resume fast path: nothing to list
                 futs[key] = (st, ex.submit(_list_source_items, spath, label,
-                                           kind, min_age_s, now))
+                                           kind, min_age_s, now, include_trash,
+                                           trash_dirs))
             for (spath, label) in sources:
                 key = (spath, label)
                 if key not in futs:
@@ -2698,7 +2785,8 @@ def do_scan_intake(state, jobs=1):
                     src_items, src_skipped = fresh[key][1]
                 else:
                     src_items, src_skipped = _list_source_items(spath, label, kind,
-                                                               min_age_s, now)
+                                                               min_age_s, now,
+                                                               include_trash, trash_dirs)
                 _emit_journal_source(jf, spath, label, st, src_items, src_skipped)
                 for sk in src_skipped:
                     count_skip(sk)
@@ -2719,8 +2807,11 @@ def do_scan_intake(state, jobs=1):
     if ml is not None:
         ml.progress("media-consolidate: intake scan", nsrc, nsrc, state=pstate)
     items.sort(key=lambda i: i["rel"])
+    trash_info = ml.takeout_trash_info(trash_dirs, include_trash)
     plan = {"tool": TOOL, "stage": "intake", "version": VERSION,
             "items": items, "skipped": skipped}
+    if trash_info["folders"]:
+        plan["takeout_trash"] = trash_info
     atomic_write_json(os.path.join(pdir, "plan.json"), plan)
     _compact_intake_journal(journal_path, used)
     with open(os.path.join(pdir, "summary.txt"), "w", encoding="utf-8") as fh:
@@ -2728,13 +2819,19 @@ def do_scan_intake(state, jobs=1):
                  % (len(items), sum(i["size"] for i in items) / (1 << 20), len(cfg["sources"])))
         fh.write("skipped: %d young (< %s min), %d cloud placeholders\n"
                  % (skipped["young"], cfg.get("min_age_minutes", 10), skipped["placeholder"]))
-    fg = input_fingerprint([s["path"] for s in cfg["sources"]])
+        tt_line = ml.takeout_trash_line(trash_info)
+        if tt_line:
+            fh.write(tt_line + "\n")
+    fg = input_fingerprint([s["path"] for s in cfg["sources"]],
+                           include_takeout_trash(state))
     rec = state["stages"].setdefault("intake", {})
     rec["scan"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                    "plan": os.path.join("plans", PLAN_SUBDIR["intake"], "plan.json"),
                    "plan_sha256": sha256_file(os.path.join(pdir, "plan.json")),
                    "input_fingerprint": fg, "tool_versions": tool_versions(),
                    "counts": {"files": len(items)}}
+    if trash_info["folders"]:
+        rec["scan"]["takeout_trash"] = trash_info
     set_status(state, "intake", "scanned")
     mark_later_scanned_stale(state, "intake")
     print("intake: %d files planned, %d young skipped, %d placeholders skipped"
@@ -2960,7 +3057,7 @@ def do_apply_intake(state, jobs=1):
     with open(os.path.join(pdir, "summary.txt"), "a", encoding="utf-8") as fh:
         fh.write("applied: %d copied, %d reused verified\n" % (counts["copied"], counts["reused"]))
     rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "output_fingerprint": input_fingerprint([work]),
+                    "output_fingerprint": input_fingerprint([work], include_takeout_trash(state)),
                     "counts": counts}
     set_status(state, "intake", "applied")
     print("intake applied: %d copied, %d reused verified" % (counts["copied"], counts["reused"]))
@@ -2968,7 +3065,7 @@ def do_apply_intake(state, jobs=1):
 
 # ----------------------------------------------------------------- repair
 
-def media_files(roots):
+def media_files(roots, include_takeout_trash=False, trash_dirs=None):
     if ml is not None:
         exts = ml.MEDIA_EXT
     else:
@@ -2977,7 +3074,8 @@ def media_files(roots):
     for root in roots:
         root = os.path.abspath(root)
         _refuse_link_root(root, what="scan root")
-        for dirpath, dirnames, filenames in _walk_dirs(root):
+        skip = _trash_skip(root, include_takeout_trash, trash_dirs, exts)
+        for dirpath, dirnames, filenames in _walk_dirs(root, skip_dir=skip):
             dirnames.sort()
             for name in sorted(filenames):
                 if name.startswith("."):
@@ -3170,7 +3268,9 @@ def do_scan_repair(state, jobs=None):
     out_path = os.path.join(pdir, "diagnose.jsonl")
     prev = _load_repair_journal(out_path)
     tools = _repair_tools(diag)
-    files = media_files(roots)
+    trash_dirs = []
+    files = media_files(roots, include_takeout_trash(state), trash_dirs=trash_dirs)
+    trash_info = ml.takeout_trash_info(trash_dirs, include_takeout_trash(state))
     n_files = len(files)
     pstate = {}  # caller-owned throttle memory
     t0 = time.monotonic()
@@ -3386,6 +3486,9 @@ def do_scan_repair(state, jobs=None):
                  % (format(n_broken, ","), format(n_transcode, ",")))
         fh.write("%s informational (benign decoder noise, not damage)\n"
                  % format(n_informational, ","))
+        tt_line = ml.takeout_trash_line(trash_info)
+        if tt_line:
+            fh.write(tt_line + "\n")
     for name, list_rows in (("repair-list.csv", broken_rows),
                             ("transcode-list.csv", transcode_rows)):
         with open(os.path.join(pdir, name), "w", encoding="utf-8",
@@ -3400,9 +3503,11 @@ def do_scan_repair(state, jobs=None):
     rec["scan"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                    "plan": os.path.join("plans", PLAN_SUBDIR["repair"], "diagnose.jsonl"),
                    "plan_sha256": sha256_file(out_path),
-                   "input_fingerprint": input_fingerprint(roots),
+                   "input_fingerprint": input_fingerprint(roots, include_takeout_trash(state)),
                    "tool_versions": tool_versions(),
                    "counts": counts, "classes": classes}
+    if trash_info["folders"]:
+        rec["scan"]["takeout_trash"] = trash_info
     set_status(state, "repair", "scanned")
     mark_later_scanned_stale(state, "repair")
     print("repair: %d files diagnosed, %s broken, %s valid but not widely playable "
@@ -3434,7 +3539,8 @@ def do_apply_repair(state):
     rec = state["stages"].setdefault("repair", {})
     rec.setdefault("backup_root", REPAIR_BACKUP_ROOT)
     rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                    "output_fingerprint": input_fingerprint(stage_roots(state, "repair")),
+                    "output_fingerprint": input_fingerprint(stage_roots(state, "repair"),
+                                                             include_takeout_trash(state)),
                     "counts": rec.get("scan", {}).get("counts", {})}
     set_status(state, "repair", "applied")
     print("repair recorded as reviewed (diagnose-only; files unchanged)")
@@ -3683,6 +3789,8 @@ def sibling_scan_argv(state, stage, extra_opts):
         extra_opts = _strip_opts(list(extra_opts),
                                  {"--no-pixel", "--ocr", "--no-social",
                                   "--social-action", "--dedup-exact-action"})
+    if include_takeout_trash(state):
+        argv.append("--include-takeout-trash")
     return argv + _rewrite_state_file_opts(stage, list(extra_opts))
 
 
@@ -3695,6 +3803,19 @@ def sibling_plan_file(state, stage):
                 return cand
         return os.path.join(pdir, "plan.json")
     return os.path.join(pdir, "plan.json")
+
+
+def _plan_takeout_trash(plan_path):
+    """The sibling scan's takeout_trash record (counts-only when present)."""
+    try:
+        with open(plan_path, encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    tt = plan.get("takeout_trash") if isinstance(plan, dict) else None
+    if isinstance(tt, dict) and tt.get("folders"):
+        return tt
+    return None
 
 
 # ----------------------------------------------------------------- social-stamp sub-step (dedup stage, issue #290)
@@ -3787,6 +3908,8 @@ def sibling_social_scan_argv(state, scan_opts):
             argv += ["--reference", dest]
     for o in _strip_opts(list(scan_opts), set(ALLOWLIST["dedup"]) - SOCIAL_SCAN_OPTS):
         argv.append(o)
+    if include_takeout_trash(state):
+        argv.append("--include-takeout-trash")
     return argv
 
 
@@ -3954,8 +4077,12 @@ def do_scan_sibling(state, stage, extra_opts):
                    "argv": argv,
                    "plan": os.path.join("plans", PLAN_SUBDIR[stage], "plan.json"),
                    "plan_sha256": sha256_file(plan_path),
-                   "input_fingerprint": input_fingerprint(stage_roots(state, stage)),
+                   "input_fingerprint": input_fingerprint(stage_roots(state, stage),
+                                                            include_takeout_trash(state)),
                    "tool_versions": tool_versions()}
+    tt_info = _plan_takeout_trash(plan_path)
+    if tt_info:
+        rec["scan"]["takeout_trash"] = tt_info
     if stage == "dedup":
         rec["scan"]["social"] = do_scan_social(state, list(extra_opts))
     rec["scan_opts"] = rec.get("scan_opts", {})
@@ -4095,11 +4222,141 @@ def apply_resume_ok(state, stage, token):
     return bool(dry.get("token")) and token == dry.get("token")
 
 
+def _snapshot_media(roots, include_trash=False):
+    """{norm_path_key(abs): {rel, size, mtime_ns}} for media files under roots."""
+    exts = ml.MEDIA_EXT if ml is not None else {
+        "jpg", "jpeg", "png", "heic", "heif", "mp4", "mov", "avi", "mkv"}
+    out = {}
+    for root in roots:
+        root = os.path.abspath(root)
+        if os.path.isfile(root):
+            if os.path.splitext(root)[1].lower().lstrip(".") in exts:
+                try:
+                    st = os.lstat(root)
+                except OSError:
+                    continue
+                out[_norm_path_key(root)] = {
+                    "rel": os.path.basename(root), "size": st.st_size,
+                    "mtime_ns": st.st_mtime_ns}
+            continue
+        if not os.path.isdir(root):
+            continue
+        skip = _trash_skip(root, include_trash)
+        for dirpath, dirnames, filenames in _walk_dirs(root, skip_dir=skip):
+            dirnames.sort()
+            for name in sorted(filenames):
+                if name.startswith("."):
+                    continue
+                if os.path.splitext(name)[1].lower().lstrip(".") not in exts:
+                    continue
+                p = os.path.join(dirpath, name)
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if ml is not None and ml.link_kind(st):
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    continue
+                out[_norm_path_key(p)] = {
+                    "rel": os.path.relpath(p, root).replace(os.sep, "/"),
+                    "size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    return out
+
+
+def _rel_to_roots(path, roots):
+    for root in sorted([os.path.abspath(r) for r in roots if r],
+                       key=len, reverse=True):
+        if _path_inside(path, root):
+            return os.path.relpath(path, root).replace(os.sep, "/")
+    return os.path.basename(path)
+
+
+def _previous_repair_snapshot(state, roots):
+    """Previous media snapshot from plans/01-repair/diagnose.jsonl (or None)."""
+    path = os.path.join(plan_dir(state, "repair"), "diagnose.jsonl")
+    if not os.path.isfile(path):
+        return None
+    out = {}
+    try:
+        with open(path, encoding="utf-8", errors="backslashreplace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(rec, dict) or not rec.get("path"):
+                    continue
+                mtime = rec.get("mtime_ns")
+                if mtime is None:
+                    mtime = rec.get("mtime")
+                if (isinstance(mtime, (int, float)) and not isinstance(mtime, bool)
+                        and mtime < 1e12):
+                    mtime = int(mtime * 1e9)
+                out[_norm_path_key(rec["path"])] = {
+                    "rel": _rel_to_roots(rec["path"], roots),
+                    "size": rec.get("size"), "mtime_ns": mtime}
+    except OSError:
+        return None
+    return out
+
+
+def inputs_changed_detail(state, stage, prev):
+    """Counts removed/added/modified + top folders for the changed-inputs warning.
+
+    Uses the previous repair journal when the previous stage is repair (the
+    case the operator hits: trash folder deleted after repair), else None.
+    """
+    if prev != "repair":
+        return None
+    roots = stage_roots(state, stage)
+    cur = _snapshot_media(roots, include_takeout_trash(state))
+    old = _previous_repair_snapshot(state, roots)
+    if old is None:
+        return None
+    removed = [k for k in old if k not in cur]
+    added = [k for k in cur if k not in old]
+    modified = [k for k in old if k in cur
+                and (old[k]["size"] != cur[k]["size"]
+                     or old[k]["mtime_ns"] != cur[k]["mtime_ns"])]
+    folders = {}
+
+    def bump(rel):
+        folder = os.path.dirname(rel).replace("\\", "/") or "."
+        folders[folder] = folders.get(folder, 0) + 1
+
+    for k in removed:
+        bump(old[k]["rel"])
+    for k in added:
+        bump(cur[k]["rel"])
+    for k in modified:
+        bump(cur[k]["rel"])
+    detail = "%d removed, %d added, %d modified" % (len(removed), len(added), len(modified))
+    top = sorted(folders.items(), key=lambda kv: (-kv[1], kv[0]))[:3]
+    if top:
+        detail += "; top folders: " + ", ".join("%s=%d" % kv for kv in top)
+    return detail
+
+
+def inputs_changed_warning(state, stage, prev):
+    """Full warning text for cmd_scan when the previous output changed."""
+    msg = ("%s: inputs changed since %s applied "
+           "(still syncing or edited by hand); continuing, but a re-scan "
+           "of %s may be needed" % (stage, prev, prev))
+    detail = inputs_changed_detail(state, stage, prev)
+    if detail:
+        msg += " (%s)" % detail
+    return msg
+
+
 def check_fresh(state, stage):
     """Refuse when the inputs changed since the scan (exit 5, mark stale)."""
     rec = state["stages"].get(stage, {})
     old = rec.get("scan", {}).get("input_fingerprint")
-    now = input_fingerprint(stage_roots(state, stage))
+    now = input_fingerprint(stage_roots(state, stage), include_takeout_trash(state))
     if old is not None and now != old:
         set_status(state, stage, "stale")
         eprint("%s: files changed since the scan (still syncing or edited by hand); "
@@ -4461,7 +4718,8 @@ def do_apply_sibling(state, stage):
                      rec.get("convert_budget_bytes") or batch.get("budget") or 0))
             return
     rec["apply"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "exit": 0,
-                    "output_fingerprint": input_fingerprint(next_roots(state, stage))}
+                    "output_fingerprint": input_fingerprint(next_roots(state, stage),
+                                                             include_takeout_trash(state))}
     if convert_counts is not None:
         rec["apply"]["counts"] = convert_counts
         if convert_partial:
@@ -4630,12 +4888,14 @@ def cmd_init(args):
             eprint("init: %s" % exc)
             sys.exit(EXIT_USAGE)
     budget = getattr(args, "max_new_bytes", None)
+    takeout_trash = getattr(args, "takeout_trash", None) or "exclude"
     cfg = {"sources": sources,
            "work": work if work_mode == "copy" else None,
            "work_mode": work_mode,
            "dest": dest, "dest_existed": False,
            "references": references,
            "tz": tz, "min_age_minutes": float(args.min_age if args.min_age is not None else 10),
+           "takeout_trash": takeout_trash,
            "stages_selected": [s for s in STAGES if s not in skips],
            "skills_dirs": [os.path.abspath(d) for d in (args.skills_dir or [])]}
     if budget is not None:
@@ -4973,6 +5233,9 @@ def cmd_rescan(args):
                 sys.exit(EXIT_USAGE)
         if stage in ("intake",):
             check_stage_opts(stage, args.opts or [])
+            tt_mode = _intake_takeout_trash(args.opts or [])
+            if tt_mode is not None:
+                state["config"]["takeout_trash"] = tt_mode
             do_scan_intake(state, _intake_jobs(args.opts or []))
         elif stage == "repair":
             check_stage_opts(stage, args.opts or [])
@@ -5035,15 +5298,17 @@ def cmd_scan(args):
         if idx > 0:
             prev = STAGES[idx - 1]
             out_fg = state["stages"].get(prev, {}).get("apply", {}).get("output_fingerprint")
-            if out_fg and out_fg != input_fingerprint(stage_roots(state, stage)):
-                msg = ("%s: inputs changed since %s applied "
-                       "(still syncing or edited by hand); continuing, but a re-scan "
-                       "of %s may be needed" % (stage, prev, prev))
+            if out_fg and out_fg != input_fingerprint(stage_roots(state, stage),
+                                                       include_takeout_trash(state)):
+                msg = inputs_changed_warning(state, stage, prev)
                 eprint("warning: " + msg)
                 state.setdefault("warnings", []).append(
                     {"at": time.strftime("%Y-%m-%dT%H:%M:%S"), "message": msg})
         if stage == "intake":
             check_stage_opts(stage, args.opts or [])
+            tt_mode = _intake_takeout_trash(args.opts or [])
+            if tt_mode is not None:
+                state["config"]["takeout_trash"] = tt_mode
             do_scan_intake(state, _intake_jobs(args.opts or []))
         elif stage == "repair":
             check_stage_opts(stage, args.opts or [])
@@ -5445,6 +5710,48 @@ def _released_total(state):
     return {"files": total_files, "bytes": total_bytes, "by_stage": by_stage}
 
 
+def _find_takeout_trash_dirs(roots):
+    found = []
+    for root in roots:
+        if not root:
+            continue
+        root = os.path.abspath(root)
+        if not os.path.isdir(root):
+            continue
+        exts = ml.MEDIA_EXT if ml is not None else None
+        skip = _trash_skip(root, False, found, exts)
+        for _d, _dirs, _files in _walk_dirs(root, skip_dir=skip):
+            pass
+    return found
+
+
+def takeout_trash_report(state):
+    """#577: per-trash excluded/included counts for the final report."""
+    cfg = state.get("config") or {}
+    mode = takeout_trash_mode(state)
+    if ml is None:
+        return {"mode": mode, "excluded": mode == "exclude",
+                "folders": 0, "files": 0, "dirs": []}
+    try:
+        roots = work_roots(state)
+    except Exception:
+        roots = []
+    found = _find_takeout_trash_dirs(roots)
+    if not found:
+        found = _find_takeout_trash_dirs(
+            [s.get("path") for s in cfg.get("sources", [])
+             if isinstance(s.get("path"), str) and os.path.isdir(s.get("path"))])
+    if not found:
+        for st in (state.get("stages") or {}).values():
+            tt = ((st or {}).get("scan") or {}).get("takeout_trash")
+            if isinstance(tt, dict):
+                found.extend(tt.get("dirs") or [])
+    info = ml.takeout_trash_info(found, mode == "include")
+    return {"mode": mode, "excluded": mode == "exclude",
+            "folders": info["folders"], "files": info["files"],
+            "dirs": info["dirs"]}
+
+
 def shareable_report(state):
     """SEC-R02-06: shareable final report is an allowlist of status + counts.
 
@@ -5496,6 +5803,9 @@ def shareable_report(state):
     released = _released_total(state)
     if released:
         out["released"] = released
+    tt = takeout_trash_report(state)
+    out["trash"] = {"mode": tt["mode"], "excluded": tt["excluded"],
+                    "folders": tt["folders"], "files": tt["files"]}
     return out
 
 
@@ -5574,6 +5884,7 @@ def cmd_report(args):
     released = _released_total(state)
     if released:
         rep["released"] = released
+    rep["takeout_trash"] = takeout_trash_report(state)
     rep["cleanup_by_hand"] = [cfg.get("work"), "WORK/<label>/_duplicados",
                               "WORK/<label>/_social_stamp",
                               "media-convert-backup next to DEST"]
@@ -6333,6 +6644,9 @@ def build_parser():
                         "convert in budgeted batches (default: whole stage)")
     p.add_argument("--reference", action="append", default=[])
     p.add_argument("--min-age", type=float)
+    p.add_argument("--takeout-trash", choices=["exclude", "include"], default=None,
+                   help="Google Takeout trash folder (Lixeira/Trash/Bin/...): "
+                        "exclude (default) or include it in every stage")
     p.add_argument("--skip", action="append", default=[])
     p.add_argument("--skills-dir", action="append", default=[])
 

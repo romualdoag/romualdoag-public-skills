@@ -54,7 +54,12 @@ atomic rename; the returned digest goes to the manifest so the renamed file is n
 Pending temps are registered in `plans/00-intake/pending.jsonl`; the pre-apply sweep removes only
 registered owned regular temps under `WORK` and preserves/reports unknown `*.consolidate-part`
 files and links without following them. Skipped and counted: cloud placeholders, files younger than `--min-age`, anything
-inside `*.photoslibrary` (the whole source is refused - section 7.3). Scan output:
+inside `*.photoslibrary` (the whole source is refused - section 7.3), and a Google Takeout trash
+folder (`Takeout/Google Photos|Fotos/<Lixeira|Trash|Bin|Papelera|Corbeille|Papierkorb|Cestino>`,
+only top level of a Takeout root; a same-named folder elsewhere is ordinary media). `init --takeout-trash
+exclude|include` (default `exclude`) asks once and records `config.takeout_trash`; `scan/rescan intake
+--takeout-trash` may override it; `report` shows the count per trash folder; `include` forwards
+`--include-takeout-trash` to every sibling scan (dedup keeper never prefers a trash copy). Scan output:
 `plans/00-intake/plan.json`, `intake.jsonl` (progress journal: skips first, then one line
 per listed item with flush + fsync; a re-run after interruption reuses it, section 3.4),
 `summary.txt`. Apply output: `plans/00-intake/manifest.jsonl`
@@ -245,6 +250,7 @@ Plan folders are outside the scanned roots (every sibling refuses `--out` inside
   "config": {"sources": [{"label": "takeout", "path": "...", "kind": "takeout-zip|folder"}],
              "work": "...", "work_mode": "copy", "dest": "...", "dest_existed": false,
              "references": ["..."], "tz": "America/Sao_Paulo", "min_age_minutes": 10,
+             "takeout_trash": "exclude|include",
              "stages_selected": ["intake","repair","dedup","organize","sensitive","convert"]},
   "siblings": {"media-dedup": {"dir": "...", "version": "1.0.0", "plan_schema": 2, "caps": ["search-plan"]}},
   "tool_versions": {"python": "...", "ffmpeg": "...", "ffprobe": "...", "exiftool": "..."},
@@ -542,9 +548,13 @@ forecast (estimate at init, exact from plan.json after each scan) with free byte
 now, peak extra bytes needed and bytes that stay used at the end; an insufficient
 disk at init refuses before any state/DEST/WORK exists (exit 7, numbers per volume).
 `report` includes `space_used` (bytes/files for `_duplicados/`, `media-convert-backup/`
-and the working area) and how to free each (counts/bytes only, no filenames). `report` and
+and the working area) and how to free each (counts/bytes only, no filenames), plus
+`takeout_trash` (`mode`, `excluded`, `folders`, `files` and per-trash `dirs`
+counts; `--shareable` exposes only `trash: {mode, excluded, folders, files}`). `report` and
 `report --shareable` also carry `released` totals (files/bytes, per stage and overall) for
-permanent releases made with `release --what ...` (#553).
+permanent releases made with `release --what ...` (#553). When the next stage sees inputs
+changed since the previous stage applied, the warning lists removed/added/modified
+counts and the top folders (diff against the repair `diagnose.jsonl`).
 Convert can run in explicit budgeted batches with `dry-run/apply convert
 --max-new-bytes SIZE` (each batch has its own dry-run/token; never automatic and not
 in the free passthrough allowlist). `release --what convert-backup` has its own

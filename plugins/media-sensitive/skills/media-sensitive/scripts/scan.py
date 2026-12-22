@@ -18,6 +18,9 @@ Usage:
                        media-repair; reported as skipped with the reason. Runs AFTER
                        the Live/HEIC exclusion, so a listed still never leaks its
                        motion part into the models.
+  --include-takeout-trash  also scan the Google Takeout trash folder
+                       (`Takeout/Google Fotos/Lixeira` or `Google Photos/Trash`,
+                       localized), skipped by default and counted in the summary
   --sensitive-at X     detector score needed for `sensitive` (default 0.60; lower = stricter)
   --review-at X        detector score needed for `review` (default 0.65)
   --no-second-opinion  run the detector alone: NOTHING can then be `sensitive` or `review` (every frame `safe`; S-TIE2 #177 cut: a missing second opinion never flags)
@@ -326,18 +329,26 @@ def in_photoslibrary(path):
     return ml.is_in_photos_library(path)
 
 
-def walk(roots, skipped):
+def walk(roots, skipped, include_takeout_trash=False, trash_dirs=None):
     """Walk with the shared link policy: symlinks/junctions never followed.
 
     Linked folders/junctions are pruned by medialib.walk_dirs (loops and bind
     aliases included), and a linked file is skipped via lstat - a symlink into
     a Photos library bundle is never opened, read, hashed or thumbnailed.
+    A Google Takeout trash folder is pruned (recorded in `trash_dirs`) unless
+    `include_takeout_trash` is true.
     """
     for root in roots:
         def skip_dir(name, full):
             if name.lower().endswith(".photoslibrary"):
                 skipped.append({"path": full, "reason": "Photos library skipped (export originals first)"})
                 return True
+            if ml.is_takeout_trash_dir(full, root):
+                if trash_dirs is not None:
+                    trash_dirs.append({
+                        "path": full, "name": name,
+                        "files": ml.count_takeout_trash_files(full, ml.MEDIA_EXT)})
+                return not include_takeout_trash
             return name in SKIP_DIRS or name.startswith(".")
 
         def on_prune(full, why):
@@ -921,6 +932,7 @@ def journal_settings(a, th, second_on, backend, hw_requested="off", hw_used="cpu
             "second_opinion": second_on, "even_points": a.even_points,
             "scene_threshold": a.scene_threshold, "dense_rate": a.dense,
             "blur": not a.no_blur, "tz": a.tz,
+            "include_takeout_trash": bool(getattr(a, "include_takeout_trash", False)),
             "hwaccel": hw_requested, "hwaccel_used": hw_used,
             "mock": os.path.abspath(a.mock) if a.mock else None,
             "models_dir": os.path.abspath(a.models_dir) if a.models_dir else None,
@@ -949,6 +961,7 @@ def header_diff(old, new):
 HEADER_BACKFILL = {
     "dense_rate": None,
     "hwaccel": "off", "hwaccel_used": "cpu",
+    "include_takeout_trash": False,
     "mock": None, "models_dir": None,
 }
 CLASSIFIER_BACKFILL = {
@@ -1075,7 +1088,8 @@ def compact_journal(path, settings, units):
     os.replace(tmp, path)
 
 
-def write_outputs(out, units, skipped, excluded, settings, a, incremental=None):
+def write_outputs(out, units, skipped, excluded, settings, a, incremental=None,
+                  takeout_trash=None):
     # S41 (S05 ethics): the skill must never estimate age. Fail closed: even a
     # future model/threshold change that mentions age in a verdict must stop the
     # run instead of leaking it into the shareable outputs. Paths are user data
@@ -1092,6 +1106,8 @@ def write_outputs(out, units, skipped, excluded, settings, a, incremental=None):
             "summary": {"units": len(units), "sensitive": counts["sensitive"], "review": counts["review"],
                         "safe": counts["safe"], "skipped": len(skipped), "excluded": len(excluded)},
             "units": units, "skipped": skipped, "excluded": excluded}
+    if takeout_trash:
+        plan["takeout_trash"] = takeout_trash
     if incremental is not None:
         # Complete outputs, like a full run: only new/modified units were
         # scanned at full cost, the rest came from the journal/cache.
@@ -1135,6 +1151,9 @@ def write_outputs(out, units, skipped, excluded, settings, a, incremental=None):
     if settings["exclude_list"] and settings["exclude_list_unmatched"]:
         lines.append("WARNING: %d --exclude-list entrie(s) matched nothing "
                      "(see plan.json exclude_list_unmatched)" % settings["exclude_list_unmatched"])
+    tt_line = ml.takeout_trash_line(takeout_trash)
+    if tt_line:
+        lines.append(tt_line)
     for k in sorted({s["reason"] for s in skipped}):
         lines.append("  - %s: %d" % (k, sum(1 for s in skipped if s["reason"] == k)))
     if settings["second_opinion"] is False:
@@ -1269,6 +1288,8 @@ def main(argv=None):
                     help="shared content cache (default: %(default)s; pass \"\" to disable)")
     ap.add_argument("--exclude-list", default=None,
                     help="skip files listed here (one path per line), e.g. repair-first files from media-repair")
+    ap.add_argument("--include-takeout-trash", action="store_true",
+                    help="also scan the Google Takeout trash folder (Takeout/Google Fotos/Lixeira, localized)")
     ap.add_argument("--sensitive-at", type=float)
     ap.add_argument("--review-at", type=float)
     ap.add_argument("--no-second-opinion", action="store_true")
@@ -1450,7 +1471,10 @@ def main(argv=None):
     cache = ml.SharedCache(a.cache) if a.cache else None
     files, placeholders, fresh = [], set(), set()
     seen_files = set()
-    for root, p in walk(roots, skipped):
+    trash_dirs = []
+    for root, p in walk(roots, skipped,
+                        include_takeout_trash=a.include_takeout_trash,
+                        trash_dirs=trash_dirs):
         # #465: one physical file belongs to exactly one capture unit even when
         # overlapping/aliased roots reach it; the canonical key (realpath + NFC
         # + casefold) also keeps uid/temp PNG/thumb names unique per unit.
@@ -1792,6 +1816,9 @@ def main(argv=None):
                 "tie_break": {"exported": bool(export_dir), "provider": provider or None,
                               "size": a.review_size if export_dir else None,
                               "second_opinion": second_on if export_dir else None}}
+    if a.include_takeout_trash:
+        settings["include_takeout_trash"] = True
+    trash_info = ml.takeout_trash_info(trash_dirs, a.include_takeout_trash)
     incr_info = None
     if incremental:
         # Complete outputs, like a full run: only new/modified units were
@@ -1801,7 +1828,8 @@ def main(argv=None):
                      "since_ns": incr_since_ns,
                      "reused": n_resumed, "processed": len(tasks) - n_resumed,
                      "state_file": incr_path}
-    write_outputs(out, units, skipped, excluded, settings, a, incremental=incr_info)
+    write_outputs(out, units, skipped, excluded, settings, a, incremental=incr_info,
+                  takeout_trash=trash_info if trash_info["folders"] else None)
     if incr_info is not None:
         # State pointer for the next --incremental run (only on success).
         max_ns = incr_since_ns or 0

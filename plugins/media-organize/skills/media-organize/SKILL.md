@@ -144,7 +144,9 @@ Sensitive material (made by `media-sensitive`):
   sequence numbers or collision checks; undo restores the exact original names.
 - Everything under a `_sensivel/` folder is SKIPPED by default (counted in `summary.txt`).
   A folder named exactly `media-repair-backup/` (backups of replaced originals) is always
-  skipped too, never counted or planned. `--include-sensitive` organises it into `DEST/_sensivel/YYYY/` (undated:
+  skipped too, never counted or planned. A Google Takeout trash folder (`Takeout/Google Fotos/Lixeira` or
+  `Google Photos/Trash`, localized) is skipped by default and counted in `summary.txt`; `--include-takeout-trash`
+  organises it too. `--include-sensitive` organises `_sensivel/` into `DEST/_sensivel/YYYY/` (undated:
   `DEST/_sensivel/_revisar/`), keeping the segregation. `_sensivel/_quarentena/` is never
   touched. Ask the user before using the flag.
 
