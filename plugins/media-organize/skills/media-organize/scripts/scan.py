@@ -7,7 +7,7 @@ Usage:
                      [--overrides overrides.csv] [--layout year|keep]
                      [--accept-date-only] [--min-age MINUTES] [--include-sensitive]
                      [--cache FILE]
-                     [--exclude-list FILE]
+                     [--exclude-list FILE] [--pipeline-written FILE]
                      [--no-resume] [--include-takeout-trash]
                      [--incremental] [--since AGE|DATE] [--state-file FILE]
 
@@ -29,6 +29,10 @@ are reused across scans - an unchanged library is barely re-read on the second r
   in the summary and listed in plan.json `ignored` with the reason; nothing
   about them is planned or dated. Entries matching nothing are reported as
   `exclude_list_unmatched` (plan + summary).
+--pipeline-written FILE: paths written by an earlier pipeline stage (repair
+  `*_fixed.*` outputs, dedup `--merge-metadata` XMP sidecars) that are exempt
+  from --min-age when they are still byte-identical to their journal record;
+  one path per line, `#` comments allowed, same matching as --exclude-list.
 --accept-date-only: organise files whose only evidence is a date without time
 (WhatsApp IMG-YYYYMMDD-WAnnnn, "holiday 2019-07-04.jpg") as YYYY-MM-DD_000000,
 ordered by the WhatsApp counter / original name. Default: send them to review.
@@ -71,6 +75,7 @@ Writes to PLAN_DIR (never touches SRC or DEST):
   plan.csv     the same, for spreadsheets
   review.csv   files that need a human decision (suspicious / undated / conflicts)
   summary.txt  counts per date source, status and target folder
+  skipped_recent.txt  paths skipped by --min-age (still changing) + wait_until
   units.jsonl  per-unit date journal for resume (see above)
 
 Naming: DEST/YYYY/YYYY-MM-DD_HHMMSS.ext (local capture time). When more than one
@@ -357,6 +362,7 @@ def parse_args(argv):
     a = {"src": [], "dest": None, "out": None, "tz": "local", "video_utc": True,
          "overrides": None, "layout": "year", "date_only": False, "min_age": 10.0,
          "include_sensitive": False, "cache": ml.default_cache_path(), "exclude_list": None,
+         "pipeline_written": None,
          "no_resume": False, "incremental": False, "since": None, "state_file": None,
          "include_takeout_trash": False}
     it = iter(argv)
@@ -409,6 +415,8 @@ def parse_args(argv):
                 _usage("--min-age needs a number")
         elif x == "--exclude-list":
             a["exclude_list"] = val(x)
+        elif x == "--pipeline-written":
+            a["pipeline_written"] = val(x)
         elif x.startswith("--"):
             _usage("unknown option %s" % x)
         else:
@@ -611,6 +619,26 @@ def out_inside_src(src_abs, out_abs):
         return False
 
 
+def _iso_local(ts):
+    """Local-time ISO timestamp (with offset) for plan/skipped_recent files."""
+    return dt.datetime.fromtimestamp(ts).astimezone().isoformat(timespec="seconds")
+
+
+def _fmt_local(ts):
+    """Local wall-clock time for the human summary line."""
+    return dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _wait_text(seconds):
+    """Remaining wait for the summary WARNING (ceil so '1 s' never reads 0)."""
+    secs = max(0, int(seconds + 0.999))
+    if secs <= 0:
+        return "window elapsed - re-run scan"
+    if secs < 60:
+        return "%d s left" % secs
+    return "%d min left" % ((secs + 59) // 60)
+
+
 def main():
     ml.fix_stdio()
     a = parse_args(sys.argv[1:])
@@ -664,6 +692,14 @@ def main():
         if not os.path.isfile(exclude_src):
             sys.exit(f"--exclude-list not found: {a['exclude_list']}")
         exclude_set = ml.load_exclude_list(exclude_src)
+    pipeline_src = None
+    pipeline_set = set()
+    if a["pipeline_written"]:
+        pipeline_src = os.path.abspath(a["pipeline_written"])
+        if not os.path.isfile(pipeline_src):
+            sys.exit(f"--pipeline-written not found: {a['pipeline_written']}")
+        pipeline_set = ml.load_exclude_list(pipeline_src)
+    pipeline_exempt = set()
     for root, p in walk(a["src"], include_takeout_trash=a["include_takeout_trash"],
                         trash_dirs=trash_dirs):
         walked.append(p)
@@ -675,7 +711,11 @@ def main():
         if is_placeholder(p):
             placeholders.append((root, p))
         elif a["min_age"] and now - os.stat(p).st_mtime < a["min_age"] * 60:
-            fresh.append((root, p))
+            if ml.is_excluded(p, pipeline_set):
+                pipeline_exempt.add(os.path.abspath(p))
+                files.append((root, p))
+            else:
+                fresh.append((root, p))
         else:
             files.append((root, p))
     progress("scan 1/6 walk", len(walked), len(walked))
@@ -1024,12 +1064,31 @@ def main():
                      "since_ns": incr_since_ns,
                      "reused": resumed, "processed": len(groups) - resumed,
                      "forced": len(incr_forced), "state_file": incr_path}
+    # #593: files skipped by --min-age are listed in the plan folder with the
+    # exact time they become eligible, and the summary warns with the wait left.
+    min_age_s = a["min_age"] * 60.0
+    recent_entries = []
+    recent_wait_ts = None
+    for _r, p in fresh:
+        try:
+            m = os.stat(p).st_mtime
+        except OSError:
+            m = now
+        wait_ts = m + min_age_s
+        recent_entries.append({"path": os.path.abspath(p),
+                               "mtime": _iso_local(m),
+                               "wait_until": _iso_local(wait_ts)})
+        if recent_wait_ts is None or wait_ts > recent_wait_ts:
+            recent_wait_ts = wait_ts
+    recent_entries.sort(key=lambda e: e["path"])
     plan = {"schema": 1, "tool": "media-organize",
             "created": dt.datetime.now().isoformat(timespec="seconds"), "dest": dest,
             "sources": [os.path.abspath(s) for s in a["src"]], "tz": a["tz"],
             "video_utc": a["video_utc"], "operations": ops,
             "exclude_list": exclude_src,
             "exclude_list_unmatched": len(unmatched),
+            "min_age": a["min_age"],
+            "skipped_recent": recent_entries,
             "groups": [{"main": g["main"], "members": g["members"], "sidecars": g["sidecars"],
                         "edited": g["edited"], "takeout": g["takeout"],
                         "takeouts": g["takeouts"], "final": g.get("final"),
@@ -1037,6 +1096,9 @@ def main():
                         "date": {**g["date"], "datetime": g["date"]["datetime"].isoformat(sep=" ")
                                  if g["date"]["datetime"] else None}} for g in planned],
             "ignored": [{"path": p, "reason": r} for _, p, r in others]}
+    if pipeline_src:
+        plan["pipeline_written"] = {"source": pipeline_src,
+                                    "exempted": len(pipeline_exempt)}
     trash_info = ml.takeout_trash_info(trash_dirs, a["include_takeout_trash"])
     if trash_info["folders"]:
         plan["takeout_trash"] = trash_info
@@ -1044,6 +1106,15 @@ def main():
         plan["incremental"] = incr_info
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as f:
         json.dump(plan, f, indent=1, ensure_ascii=False)
+    # #593: local list of the min-age holdbacks (paths stay in the plan folder;
+    # summary.txt/stdout keep counts only, privacy P12). Always rewritten so a
+    # re-scan after the window clears never leaves a stale list behind.
+    with open(os.path.join(out, "skipped_recent.txt"), "w", newline="",
+              encoding="utf-8") as f:
+        w = csv.writer(f, delimiter="\t")
+        w.writerow(["path", "mtime", "wait_until"])
+        for e in recent_entries:
+            w.writerow([e["path"], e["mtime"], e["wait_until"]])
     with open(os.path.join(out, "plan.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
         w.writerow(["src", "dst", "role", "date", "source", "confidence", "status", "flags",
@@ -1114,6 +1185,15 @@ def main():
              tfolders_line,
              f"review needed: {len(review)} (see review.csv)",
              f"skipped: {n_ph} cloud placeholder(s), {len(fresh)} still changing"]
+    if recent_entries:
+        lines.append(
+            f"WARNING: {len(recent_entries)} file(s) skipped as still changing "
+            f"(modified less than {a['min_age']:g} min ago) - wait until "
+            f"{_fmt_local(recent_wait_ts)} ({_wait_text(recent_wait_ts - now)}) "
+            "and re-run; list in skipped_recent.txt")
+    if pipeline_exempt:
+        lines.append(f"pipeline-written files exempt from --min-age: "
+                     f"{len(pipeline_exempt)} (see plan.json pipeline_written)")
     n_excl = sum(1 for _, _, r in others if r == ml.EXCLUDE_LIST_REASON)
     if exclude_src:
         lines.append(f"excluded: {n_excl} file(s) via --exclude-list "
@@ -1204,7 +1284,7 @@ def main():
     # itself is the user's local directory, so collapse $HOME to ~ on stdout.
     home = os.path.expanduser("~")
     out_shown = ("~" + out[len(home):]) if out.startswith(home + os.sep) else out
-    print(f"\nplan written to {out_shown}/ (plan.json, plan.csv, review.csv, summary.txt)")
+    print(f"\nplan written to {out_shown}/ (plan.json, plan.csv, review.csv, summary.txt, skipped_recent.txt)")
 
 
 if __name__ == "__main__":

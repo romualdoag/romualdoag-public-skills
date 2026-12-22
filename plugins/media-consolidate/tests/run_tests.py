@@ -4663,6 +4663,12 @@ def main():
     print(trash.stdout, end="")
     _report_subprocess_failure("test_takeout_trash.py", trash)
     check(trash.returncode == 0, "Takeout trash scope (#577, test_takeout_trash.py)")
+    minskip = subprocess.run([sys.executable, "-I",
+                              os.path.join(ROOT, "tests", "test_min_age_skip.py")],
+                             capture_output=True, text=True)
+    print(minskip.stdout, end="")
+    _report_subprocess_failure("test_min_age_skip.py", minskip)
+    check(minskip.returncode == 0, "min-age skip visibility (#593, test_min_age_skip.py)")
     if shutil.which("ffmpeg") is None or shutil.which("exiftool") is None:
         print("SKIP: ffmpeg/exiftool not installed (needed for synthetic fixtures)")
         print("checks: %d, failures: %d" % (CHECKS, len(FAILS)))

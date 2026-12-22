@@ -118,7 +118,10 @@ the user explicitly chose `--dedup-exact-action delete` (permanent exact-tier de
 after the dry-run list and child confirm token; alias/sidecar/Live protections stay).
 Needs media-dedup on `main` (or `--skills-dir` to it); otherwise `init`
 refuses with the install command unless the stage is skipped (warn: duplicates
-get `_0001` names, no date evidence from copies).
+get `_0001` names, no date evidence from copies). `--merge-metadata` is
+forwarded to the dedup apply/dry-run (apply-only, never the scan) so a keeper
+missing date/GPS can receive them in `<keeper>.xmp`; organize then exempts that
+just-written sidecar from `--min-age` (#593).
 
 Decision (#290, tier L): the social-stamp flow is a sub-step of this stage,
 not its own skill or stage (no plan-dir renumbering; sibling quarantine/undo
@@ -157,6 +160,19 @@ user-approved dates -> `overrides.csv` -> re-scan. Apply uses `--mode move`
 copy). Existing `.nsfw` markers are kept (O03); `_sensivel/` in a source is
 skipped unless `--include-sensitive`. Dry-run is the default (G3): the bare
 command only prints, `+ --apply` executes with a token.
+Min-age visibility (#593): the organize scan writes `plans/03-organize/skipped_recent.txt`
+(paths + mtime + wait_until) and `plan.json` `skipped_recent`/`min_age`; its
+`summary.txt` and `apply.py` (sibling skill media-organize) dry-run print a counts-only `WARNING: ... still
+changing ... wait until ...`. `scan`/`dry-run organize` re-print that warning
+on stdout (counts + wait time, no filenames) and record it in
+`stages.organize.scan.recent_skipped` / `dry_run.recent_skipped`; the SKILL
+stage question asks the user to wait/re-scan or continue without those files.
+Before the organize scan, consolidate collects live journal-written paths
+(repair `*_fixed.*` outputs, dedup `--merge-metadata` XMP sidecars, only while
+byte-identical to the journal SHA-256), writes
+`plans/03-organize/pipeline_written.txt` and passes `--pipeline-written` so
+those just-written files are exempt from `--min-age` and their capture unit is
+planned instead of held back.
 
 ## 4 convert (P-U4: skips `_revisar/` until dates are resolved)
 
