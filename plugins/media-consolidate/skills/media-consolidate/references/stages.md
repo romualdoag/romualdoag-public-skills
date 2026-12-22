@@ -164,6 +164,20 @@ command only prints, `+ --apply` executes with a token.
 where `<roots>` is the explicit list of `DEST/YYYY/` folders (plus
 `DEST/_revisar/` only with `--include-revisar` at scan time). `_sensivel/`,
 `_duplicados`, `media-convert-backup` are skipped by the sibling itself (G2).
+`scan`/`rescan convert --jobs N` forwards `--jobs N` to the sibling probe pool
+(default: CPU count capped at 8, same policy as repair scan; `1` = serial;
+`--jobs 0`/non-integer exit 2). `--jobs` is validated/normalized by
+consolidate, stays out of the sibling plan settings, and is recorded as
+`scan.jobs`; the plan/report outputs are identical for any N, the stderr
+progress line carries an ETA, and an interrupted scan resumes from
+`plans/04-convert/units.jsonl` (re-run the same command). The scan summary line
+shows `(jobs=N)` so the stage question can state the worker count/ETA for a
+large library. `dry-run convert --jobs N` also forwards `--jobs N` to
+media-convert's apply (recorded in `dry_run_opts` and reused on apply; default
+remains the sibling's `1`).
+Why a probe costs seconds per file: each video runs ffprobe metadata, a
+full-file packet PTS scan, a SHA-256 over the file, and for some rules a full
+`ffmpeg -f null` decode; `--jobs N` overlaps those processes across cores/I/O.
 Apply defaults are the recorded ones (replace, AAC, keep interlace, warn);
 backup goes to `media-convert-backup/` next to `DEST`. Space estimate:
 planned bytes + 2x the largest item + 1 GiB margin. A completed apply with

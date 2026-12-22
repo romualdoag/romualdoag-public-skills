@@ -176,7 +176,17 @@ dry-run and adds `--apply` only with a token.**
 `--include-revisar` at scan time). The sibling itself skips `_sensivel/`, `_duplicados/` and
 `media-convert-backup/` (gap G2, closed on the convert lane); top-level `_quarentena/` is never
 passed because the roots are explicit. Convert itself never touches N1-N8 (Live motion N4,
-N4b from C07, Dolby Vision, spatial, >61 fps, Apple-paired). Apply defaults = DECISIONS D-convert
+N4b from C07, Dolby Vision, spatial, >61 fps, Apple-paired). `scan`/`rescan convert --jobs N`
+forwards `--jobs N` to the sibling probe pool (default: CPU count capped at 8, same policy as
+repair scan; `1` = serial; `--jobs 0`/non-integer exit 2); consolidate validates/normalizes the
+value, records `scan.jobs`, and prints `convert scanned: ... (jobs=N)` so the stage question can
+state the worker count. The sibling keeps `--jobs` out of `plan.json` settings, so plans/reports
+are identical for any N and an interrupted scan resumes from `plans/04-convert/units.jsonl`; its
+stderr progress line now carries an ETA. `dry-run convert --jobs N` also forwards `--jobs N` to
+media-convert's apply (recorded in `dry_run_opts`, reused on apply; default remains the sibling's
+1). Why a probe costs seconds per file: ffprobe metadata, a full-file packet PTS scan, a SHA-256
+over the file and, for some rules, a full `ffmpeg -f null` decode; `--jobs N` overlaps them.
+Apply defaults = DECISIONS D-convert
 (`replace`, `aac`, `keep` interlace, quality warn).
 
 **Stage 5 sensitive.** `fetch_models.py` (consent + AGPL disclosure, its own question), then
@@ -244,7 +254,7 @@ What the agent shows and asks per stage:
 | dedup | groups exact/same, files+GB to quarantine, related pairs (never moved), refused, metadata hints | walk a sample of groups in `report.html`; "Keepers OK? Any folder to mark as reference?" then the apply question |
 | organize | status counts, date sources, `_revisar` count, sequences, WhatsApp invented-time count, skipped | review list -> `recover_dates.py` -> "Approve these dates?" (overrides) -> re-scan -> apply question |
 | sensitive | analysed / excluded (Live/HEIC) / sensitive / review counts, limits text | disposition (rename pre-selected), tiers, then apply question; never a purge |
-| convert | keep / never / remux / re-encode / review counts, planned losses, estimated space | "Accept the plan with the recorded defaults?" then apply question |
+| convert | keep / never / remux / re-encode / review counts, planned losses, estimated space; scan worker count and ETA for a large library | "Accept the plan with the recorded defaults?" then apply question |
 
 ## 3. State and resume
 
@@ -486,7 +496,9 @@ script's `--help`/usage text or a file's presence, never by guessing.
 | convert | duration string (`10m`) | `--out DIR` | `apply.py PLAN_DIR` | `+ --apply` | `PLAN_DIR` |
 All siblings are run as `<python> -I <script>`; sensitive with the interpreter its doctor selected
 (`MEDIA_SENSITIVE_PYTHON` or its venv). `scan`/`rescan repair` accept `--jobs N` (default CPU count
-capped at 8). Exit codes: 0 ok, 3 partial refusal (dedup/sensitive/convert), other non-zero =
+capped at 8); `scan`/`rescan convert --jobs N` forwards to the convert probe pool with the same
+CPU-capped default, and `dry-run/apply convert --jobs N` forwards to the convert item pool (default
+1). Exit codes: 0 ok, 3 partial refusal (dedup/sensitive/convert), other non-zero =
 failure -> status `failed`, stderr tail shown, never retried with looser flags (a completed
 media-convert run with a `summary:` line and some done items is classified from its journal counts
 into `applied`/`applied-with-refusals` as in 3.4, not `failed`).
@@ -641,7 +653,8 @@ Stage options forwarded through an allowlist only (dedup `--exact-only --workers
 --no-thumbs --exclude-list --no-pixel --ocr --no-social` [--jobs/--cache also reach the social
 sub-step, whose own progress shows its elapsed time]; organize `--accept-date-only --overrides --include-sensitive --layout
 --video-local`; sensitive `--disposition --tiers --no-second-opinion --mock`; convert `--profile
---output --ac3 --deinterlace --recompress --preset --crf --min-saving --include-revisar`;
+--output --ac3 --deinterlace --recompress --preset --crf --min-saving --include-revisar --jobs`
+[`--jobs` on convert defaults to CPU count capped at 8 on scan and 1 on dry-run/apply]);
 sensitive `--disposition/--tiers` and convert `--output` apply at apply time, the rest at
 scan time; `--exclude-list` rides scan-side for dedup/organize/sensitive/convert (HARDEN2 #232, G6).
 Denylisted
@@ -760,6 +773,14 @@ Checks:
     DEST empty, excludes released items from the undo item count, and `report --shareable`
     audits permanently released files/bytes per stage and overall (`tests/run_tests.py`
     `test_553_release_undo_sidecar`; media-convert `release_sidecar_553_tests`).
+23. Convert jobs passthrough (#596): `consolidate scan convert --jobs N` reaches media-convert's
+    scan with `--jobs N` (stub sibling records argv), `--jobs=N` normalizes, default is CPU count
+    capped at 8 (same as repair scan; recorded as `scan.jobs` and shown as `(jobs=N)` in the scan
+    summary), `--jobs 0`/non-integer exit 2, and `dry-run convert --jobs N` reaches apply.py and
+    is reused on apply. Real convert scan plan/reports are identical for `--jobs 1` vs `8`, and an
+    interrupted scan resumes to the same plan (`tests/run_tests.py`
+    `test_convert_jobs_596`, `test_convert_jobs_plan_identity_596`, `test_convert_jobs_resume_596`;
+    media-convert progress ETA check).
 
 ## 10. Cards
 

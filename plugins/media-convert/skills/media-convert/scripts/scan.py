@@ -111,8 +111,18 @@ def _stderr(msg):
     print(msg, file=sys.stderr, flush=True)
 
 
+def _fmt_eta(seconds):
+    """Approximate remaining time for the stderr progress counter (#596)."""
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return "~%ds" % seconds
+    if seconds < 3600:
+        return "~%dm%02ds" % (seconds // 60, seconds % 60)
+    return "~%dh%02dm" % (seconds // 3600, (seconds % 3600) // 60)
+
+
 class _Progress:
-    """Throttled `label cur/total` counter on stderr. First and last always emit."""
+    """Throttled `label cur/total ETA` counter on stderr. First and last always emit."""
 
     def __init__(self, enabled, label, total, every_s=PROGRESS_EVERY_S):
         self.enabled, self.label, self.total = enabled, label, total
@@ -127,7 +137,12 @@ class _Progress:
             cur = self.total
         if cur <= 1 or cur >= self.total or now - self.last >= self.every_s:
             self.last = now
-            line = "[%s] %d/%d" % (self.label, cur, self.total)
+            if cur <= 0:
+                eta = "?"
+            else:
+                elapsed = max(now - self.t0, 1e-6)
+                eta = _fmt_eta(max(0.0, (self.total - cur) * elapsed / cur))
+            line = "[%s] %d/%d ETA %s" % (self.label, cur, self.total, eta)
             if extra:
                 line += " " + extra
             _stderr(line)

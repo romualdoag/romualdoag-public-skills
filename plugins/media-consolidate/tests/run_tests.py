@@ -4435,6 +4435,211 @@ def test_decode_false_positive_571(base):
           "#571 shareable report has no filenames")
 
 
+def _convert_jobs_stub(base, tag):
+    """Minimal media-convert sibling that records its argv (#596)."""
+    root = os.path.join(base, "596-stub-%s" % tag)
+    d = os.path.join(root, "media-convert")
+    scripts = os.path.join(d, "scripts")
+    os.makedirs(scripts, exist_ok=True)
+    with open(os.path.join(d, "SKILL.md"), "w", encoding="utf-8") as fh:
+        fh.write("---\nname: media-convert\ndescription: stub sibling for media-consolidate tests\n"
+                 "metadata:\n  version: \"1.0.0\"\n---\n")
+    with open(os.path.join(scripts, "scan.py"), "w", encoding="utf-8") as fh:
+        fh.write("#!/usr/bin/env python3\n"
+                 "# N4b probable-Live-motion marker (adapter capability probe)\n"
+                 "import json,os,sys\n"
+                 "a=sys.argv[1:]\n"
+                 "out=a[a.index('--out')+1]\n"
+                 "os.makedirs(out,exist_ok=True)\n"
+                 "json.dump(a,open(os.path.join(out,'scan_argv.json'),'w'))\n"
+                 "json.dump({'version':1,'tool_versions':{'python':'stub'},"
+                 "'settings':{},'items':[],'roots':[]},"
+                 "open(os.path.join(out,'plan.json'),'w'))\n"
+                 "open(os.path.join(out,'summary.txt'),'w').write('stub\\n')\n"
+                 "print('stub scanned: '+out)\n")
+    with open(os.path.join(scripts, "apply.py"), "w", encoding="utf-8") as fh:
+        fh.write("#!/usr/bin/env python3\n"
+                 "import json,os,sys\n"
+                 "a=sys.argv[1:]\n"
+                 "json.dump(a,open(os.path.join(a[0],'apply_argv.json'),'w'))\n"
+                 "print('stub apply ok')\n")
+    with open(os.path.join(scripts, "undo.py"), "w", encoding="utf-8") as fh:
+        fh.write("#!/usr/bin/env python3\nprint('stub undo ok')\n")
+    return root
+
+
+def test_convert_jobs_596(base):
+    """#596: consolidate forwards --jobs to convert scan (and apply)."""
+    import consolidate as con_mod
+    root = os.path.join(base, "596")
+    src = os.path.join(root, "src")
+    os.makedirs(src)
+    clip = os.path.join(src, "VID_20200102_101530.avi")
+    mkclip(clip, seconds=1, vcodec="mjpeg")
+    os.utime(clip, (1577944800, 1577944800))
+    dest = os.path.join(root, "dest")
+    stub = _convert_jobs_stub(base, "argv")
+    state = os.path.join(root, "state")
+    p = con("init", "--state", state, "--source", src, "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place",
+            "--min-age", "0", "--skip", "repair", "--skip", "dedup",
+            "--skip", "sensitive", "--skills-dir", stub)
+    req(p.returncode == 0, "#596 init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    stage_flow(state, "organize", scan_opts=("--accept-date-only",))
+    pdir = os.path.join(state, "plans", "04-convert")
+    scan_argv = os.path.join(pdir, "scan_argv.json")
+    apply_argv = os.path.join(pdir, "apply_argv.json")
+
+    p = con("scan", "--state", state, "convert", "--jobs", "8")
+    req(p.returncode == 0, "#596 scan convert --jobs 8 rc=%d: %s"
+        % (p.returncode, p.stderr[-500:]))
+    with open(scan_argv, encoding="utf-8") as fh:
+        argv = json.load(fh)
+    check("--jobs" in argv and argv[argv.index("--jobs") + 1] == "8",
+          "#596 scan convert --jobs 8 reaches the sibling with --jobs 8: %r" % argv)
+    check("(jobs=8)" in (p.stdout or ""),
+          "#596 scan summary shows the worker count: %r" % (p.stdout or ""))
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    check(st["stages"]["convert"]["scan"].get("jobs") == 8,
+          "#596 state records convert scan jobs=8 (%r)" % st["stages"]["convert"]["scan"])
+
+    # --jobs=N spelling is normalized to one canonical pair
+    p = con("scan", "--state", state, "convert", "--jobs=6")
+    req(p.returncode == 0, "#596 scan convert --jobs=6 rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    with open(scan_argv, encoding="utf-8") as fh:
+        argv = json.load(fh)
+    check(argv.count("--jobs") == 1 and argv[argv.index("--jobs") + 1] == "6",
+          "#596 --jobs=6 normalized to one pair: %r" % argv)
+
+    # default: CPU count capped at 8, same policy as repair scan
+    expected = max(1, min(os.cpu_count() or 1, 8))
+    check(con_mod.CONVERT_JOBS_CAP == 8 and con_mod._default_convert_jobs() == expected,
+          "#596 default convert jobs is CPU count capped at 8 (%d)" % expected)
+    p = con("scan", "--state", state, "convert")
+    req(p.returncode == 0, "#596 default scan convert rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    with open(scan_argv, encoding="utf-8") as fh:
+        argv = json.load(fh)
+    check("--jobs" in argv and argv[argv.index("--jobs") + 1] == str(expected),
+          "#596 default reaches the sibling as --jobs %d: %r" % (expected, argv))
+    check("(jobs=%d)" % expected in (p.stdout or ""),
+          "#596 default scan summary shows jobs=%d" % expected)
+
+    # invalid values are refused before the sibling runs
+    for bad in ("0", "banana"):
+        p = con("scan", "--state", state, "convert", "--jobs", bad)
+        check(p.returncode == 2 and "--jobs" in (p.stderr or ""),
+              "#596 scan convert --jobs %s refused (rc=%d: %s)"
+              % (bad, p.returncode, p.stderr[-200:]))
+
+    # dry-run/apply convert --jobs reaches apply.py (recorded and reused)
+    p = con("dry-run", "--state", state, "convert", "--jobs", "3")
+    req(p.returncode == 0, "#596 dry-run convert --jobs 3 rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    with open(apply_argv, encoding="utf-8") as fh:
+        argv = json.load(fh)
+    check("--jobs" in argv and argv[argv.index("--jobs") + 1] == "3",
+          "#596 dry-run convert --jobs 3 reaches apply.py: %r" % argv)
+    tok = token_of(p)
+    p = con("apply", "--state", state, "convert", "--confirm", tok or "x")
+    req(p.returncode == 0, "#596 apply convert rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    with open(apply_argv, encoding="utf-8") as fh:
+        argv = json.load(fh)
+    check("--apply" in argv and "--jobs" in argv
+          and argv[argv.index("--jobs") + 1] == "3",
+          "#596 apply convert keeps --jobs 3: %r" % argv)
+
+
+def _convert_jobs_fixture(base, tag, n=3):
+    root = os.path.join(base, "596-%s" % tag)
+    dest = os.path.join(root, "dest")
+    year = os.path.join(dest, "2020")
+    os.makedirs(year)
+    specs = (("a.mp4", "libx264"), ("b.mov", "mpeg4"), ("c.avi", "mjpeg"))
+    for name, vcodec in specs[:n]:
+        mkclip(os.path.join(year, name), seconds=1, vcodec=vcodec)
+    t = 1577944800
+    for name in os.listdir(year):
+        os.utime(os.path.join(year, name), (t, t))
+    src = os.path.join(root, "src")
+    os.makedirs(src)
+    with open(os.path.join(src, "dummy.txt"), "wb") as fh:
+        fh.write(b"x")
+    xdg = os.path.join(root, "xdg")
+    os.makedirs(xdg)
+    return root, src, dest, {"XDG_CACHE_HOME": xdg}
+
+
+def _init_convert_jobs_state(root, src, dest, tag):
+    state = os.path.join(root, "state-%s" % tag)
+    p = con("init", "--state", state, "--source", src, "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place",
+            "--min-age", "0", "--skip", "repair", "--skip", "dedup",
+            "--skip", "sensitive")
+    req(p.returncode == 0, "#596 init %s rc=%d: %s"
+        % (tag, p.returncode, p.stderr[-300:]))
+    return state
+
+
+def _plan_nocreated(state):
+    with open(os.path.join(state, "plans", "04-convert", "plan.json"),
+              encoding="utf-8") as fh:
+        plan = json.load(fh)
+    plan.pop("created", None)
+    return json.dumps(plan, sort_keys=True)
+
+
+def test_convert_jobs_plan_identity_596(base):
+    """#596: convert scan plan is identical for --jobs 1 vs --jobs 8."""
+    root, src, dest, env = _convert_jobs_fixture(base, "id")
+    states = {}
+    for tag in ("1", "8"):
+        state = _init_convert_jobs_state(root, src, dest, tag)
+        p = con("scan", "--state", state, "convert", "--jobs", tag, env=env)
+        req(p.returncode == 0, "#596 scan convert --jobs %s rc=%d: %s"
+            % (tag, p.returncode, p.stderr[-500:]))
+        check("(jobs=%s)" % tag in (p.stdout or ""),
+              "#596 scan summary reports jobs=%s" % tag)
+        states[tag] = state
+    check(_plan_nocreated(states["1"]) == _plan_nocreated(states["8"]),
+          "#596 convert plan.json identical for --jobs 1 vs 8 (minus created)")
+    for name in ("report.csv", "review.csv", "summary.txt"):
+        a = open(os.path.join(states["1"], "plans", "04-convert", name), "rb").read()
+        b = open(os.path.join(states["8"], "plans", "04-convert", name), "rb").read()
+        check(a == b, "#596 convert %s byte-identical for --jobs 1 vs 8" % name)
+
+
+def test_convert_jobs_resume_596(base):
+    """#596: an interrupted convert scan resumes and matches a full run."""
+    root, src, dest, env = _convert_jobs_fixture(base, "resume")
+    full = _init_convert_jobs_state(root, src, dest, "full")
+    p = con("scan", "--state", full, "convert", "--jobs", "2", env=env)
+    req(p.returncode == 0, "#596 full convert scan rc=%d: %s"
+        % (p.returncode, p.stderr[-500:]))
+    ref_plan = _plan_nocreated(full)
+
+    part = _init_convert_jobs_state(root, src, dest, "part")
+    int_env = dict(env)
+    int_env["MEDIA_CONVERT_SCAN_FAIL_AFTER"] = "1"
+    p = con("scan", "--state", part, "convert", "--jobs", "2", env=int_env)
+    check(p.returncode != 0, "#596 interrupted convert scan exits non-zero (rc=%d)"
+          % p.returncode)
+    uj = os.path.join(part, "plans", "04-convert", "units.jsonl")
+    n_units = sum(1 for line in open(uj, encoding="utf-8") if line.strip()) \
+        if os.path.isfile(uj) else -1
+    check(n_units >= 1, "#596 interrupted scan keeps journaled units (%d)" % n_units)
+    check(not os.path.isfile(os.path.join(part, "plans", "04-convert", "plan.json")),
+          "#596 interrupted scan writes no partial plan")
+    p = con("scan", "--state", part, "convert", "--jobs", "2", env=env)
+    req(p.returncode == 0, "#596 resumed convert scan rc=%d: %s"
+        % (p.returncode, p.stderr[-500:]))
+    check(_plan_nocreated(part) == ref_plan,
+          "#596 resumed convert plan.json equals the uninterrupted run")
+
+
 def main():
     incr = subprocess.run([sys.executable, "-I",
                            os.path.join(ROOT, "tests", "test_incremental.py")],
@@ -4481,6 +4686,8 @@ def main():
                    test_exit_code_contract,
                    test_undo_533_partial_convert, test_undo_533_convert_killed,
                    test_repair_parallel_534,
+                   test_convert_jobs_596, test_convert_jobs_plan_identity_596,
+                   test_convert_jobs_resume_596,
                    test_repair_backup_575,
                    test_repair_batch_574,
                    test_repair_list_codec_569,

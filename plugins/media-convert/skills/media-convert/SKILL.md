@@ -94,7 +94,7 @@ top-level `plan.json: incremental` block, a summary line and the
 scans stay the default (byte-identical outputs, no state file).
 
 Progress: both `scan.py` and `apply.py` accept `--progress on|off` (default `on`). Counters
-(`[scan 3/4] probe 12/128`), per-item `[apply 3/12]`, intra-encode `%` with ETA (time-based, so
+(`[scan 3/4] probe 12/128` with ETA), per-item `[apply 3/12]`, intra-encode `%` with ETA (time-based, so
 VFR/bwdif stay honest) and phase heartbeats go to **stderr only** — stdout, `plan.json` and the
 journal are byte-identical on/off. Use `--progress off` when piping stderr.
 Parallelism (`--jobs N`, default `1`): `apply.py` converts items in parallel
