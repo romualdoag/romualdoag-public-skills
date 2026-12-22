@@ -13,6 +13,8 @@
 # Testing: DOCTOR_PM=apt|dnf|pacman|zypper|apk|brew|brew-missing|winget|none simulates a package
 #          manager; DOCTOR_DRYRUN=1 makes --install print the plan and run NOTHING.
 #          DOCTOR_UNAME=MINGW64_NT-... simulates Git Bash on Windows (venv paths use Scripts/).
+#          DOCTOR_PERL_DIRS="/fake/vendor_perl /fake/site_perl" replaces the Linux perl dirs
+#          appended to PATH (test hook: simulate Arch without root).
 #          DOCTOR_DISTRO="rocky rhel centos fedora" simulates /etc/os-release
 #          (ID + ID_LIKE); DOCTOR_HAS_FUSION=1/0 pretends the RPM Fusion release
 #          package is installed/absent; DOCTOR_PACMAN_JACK2 / DOCTOR_PACMAN_PIPEWIRE
@@ -50,16 +52,21 @@ if [ ! -f "$REQ" ] || [ ! -r "$REQ" ]; then
   exit 2
 fi
 
-# Arch installs perl tools (exiftool) in /usr/bin/vendor_perl, which only login shells (/etc/profile.d)
-# add to PATH; non-login shells (containers, CI, agents) would report exiftool missing right after install.
-for d in /usr/bin/vendor_perl /usr/bin/site_perl /usr/bin/core_perl; do
-  [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$PATH:$d" ;; esac
-done
-export PATH
 my_uname() {  # uname -s, honouring the DOCTOR_UNAME test hook (MINGW* = Git Bash on Windows)
   if [ -n "${DOCTOR_UNAME:-}" ]; then echo "$DOCTOR_UNAME"; else uname -s 2>/dev/null || echo unknown; fi
 }
 os="$(my_uname)"
+# Arch installs perl tools (exiftool) in /usr/bin/vendor_perl, which only login shells (/etc/profile.d)
+# add to PATH; non-login shells (containers, CI, agents) would report exiftool missing right after install.
+# These paths are Linux-only: guard with $os so a MINGW*/Darwin run (or a DOCTOR_UNAME test) never
+# picks up the host's perl tools, which shadowed the synthetic winpath stub on archlinux (#584).
+# DOCTOR_PERL_DIRS overrides the list (test hook: simulate the Arch dirs without root).
+if [ "$os" = "Linux" ]; then
+  for d in ${DOCTOR_PERL_DIRS:-/usr/bin/vendor_perl /usr/bin/site_perl /usr/bin/core_perl}; do
+    [ -d "$d" ] && case ":$PATH:" in *":$d:"*) ;; *) PATH="$PATH:$d" ;; esac
+  done
+fi
+export PATH
 # Native Windows (Git Bash/MSYS/Cygwin): winget writes the new PATH to the
 # User/Machine registry value, never to the running shell, and WinGet\Links
 # carries no ffmpeg/exiftool alias (#570) - right after `winget install` the
