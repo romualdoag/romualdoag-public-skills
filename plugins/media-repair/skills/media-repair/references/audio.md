@@ -29,9 +29,13 @@ ffmpeg -nostdin -err_detect ignore_err -i IN.flac -map 0:a -c:a flac OUT.flac
 Damaged spots become short gaps/clicks; report where (`decode_lines` /
 `decode_errors_sample`). For an MP4/MOV whose video decodes cleanly and only
 the audio stream errors (e.g. AAC `TNS filter order` / `Invalid data found`),
-copy the video and re-encode only the audio:
+copy the video and re-encode only the audio, keeping the source sample
+rate/channels (`scripts/repair_batch.py` does this automatically and reports
+the audio duration delta; [batch.md](batch.md)):
 ```bash
-ffmpeg -nostdin -err_detect ignore_err -i IN.mp4 -map 0:v? -c:v copy -map 0:a? -c:a aac -b:a 192k OUT.mp4
+ffmpeg -nostdin -err_detect ignore_err -i IN.mp4 -map 0:v:0 -map 0:a:0 \
+       -c:v copy -c:a aac -b:a 32k -ar 8000 -ac 1 -af aresample=async=1 \
+       -movflags +faststart -map_metadata 0 OUT.mp4
 ```
 For lossless sources (FLAC/WAV) prefer a lossless output.
 

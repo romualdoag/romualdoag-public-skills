@@ -71,6 +71,8 @@ diff IN.exif.txt OUT.exif.txt                              # no output = equal
 ```
 Re-encode is only for files that really lost image data (no EOI / decode
 errors); never re-encode a complete JPEG just to remove trailing padding.
+`scripts/repair_batch.py` trims such padding losslessly (`trim_jpeg`) and
+re-encodes cut JPEGs with `-noautorotate` ([batch.md](batch.md)).
 
 ## PNG
 

@@ -86,10 +86,18 @@ the `decode_lines` / `decode_errors_sample` lines. If only one stream is broken,
 re-encode that stream and `-c copy` the other. Audio-only errors (e.g.
 `[aac @ ...] TNS filter order ...` or `Error submitting packet to decoder:
 Invalid data found`, video clean) are marked `decode_audio_only`: copy the
-video and re-encode only the audio:
+video and re-encode only the audio, preserving the source sample rate and
+channels (a full video re-encode is needless):
 ```bash
-ffmpeg -nostdin -err_detect ignore_err -i IN -map 0:v? -c:v copy -map 0:a? -c:a aac -b:a 192k OUT.mp4
+ffmpeg -nostdin -err_detect ignore_err -i IN -map 0:v:0 -map 0:a:0 \
+       -c:v copy -c:a aac -b:a 32k -ar 8000 -ac 1 -af aresample=async=1 \
+       -movflags +faststart -map_metadata 0 OUT.mp4
 ```
+Use the source's `sample_rate`/`channels` and a compatible `-b:a` (32k for
+8 kHz mono, 64k mono, 128k stereo); report the exact audio duration delta
+(one AAC frame may be dropped). `scripts/repair_batch.py` picks this recipe
+automatically from `decode_audio_only` and reports the delta in its journal
+([batch.md](batch.md)).
 
 ## Other containers
 

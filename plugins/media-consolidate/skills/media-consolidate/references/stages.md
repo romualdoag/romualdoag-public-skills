@@ -42,7 +42,7 @@ the stderr progress line while a single huge file stalls the per-item ticks
 mtime after extraction (`os.utime`), so the sibling `--min-age` gate sees the
 real member age instead of the extraction time.
 
-## 1 repair (diagnose only, P-U2: whole-video decode)
+## 1 repair (diagnose + batch fix, P-U2: whole-video decode)
 
 `diagnose.py` (sibling skill media-repair) takes ONE file and has no plan/journal/undo, so the
 orchestrator loops over every media file in the work roots and stores one
@@ -64,19 +64,43 @@ after kill/Ctrl+C. Progress lines include an ETA.
 Output: `summary.txt` (counts per verdict, broken vs valid-but-not-widely-playable
 separated, plus informational benign decoder noise), `repair-list.csv` (broken verdicts only:
 MISSING_INDEX/TRUNCATED/DECODE_ERRORS/BAD_HEADER/ZEROED/NOT_MEDIA; findings show the first
-1-3 decoder lines) and `transcode-list.csv` (INCOMPATIBLE_CODEC: valid files
-media-convert handles). `report` carries class counts (broken/transcode/informational)
-and, non-shareable, `decode_samples` with the first decoder lines (no paths). Verdict
-classes come from the verdict list documented in media-repair `diagnose.py` (read from
+1-3 decoder lines), `transcode-list.csv` (INCOMPATIBLE_CODEC: valid files
+media-convert handles) and `repair-plan.json` (batch recipes per broken file).
+`report` carries class counts (broken/transcode/informational) and fixed/failed/manual
+repair counts (also in `--shareable`, counts only) and, non-shareable,
+`decode_samples` with the first decoder lines (no paths). Verdict
+classes come from the verdict list documented in media-repair `diagnose.py` (sibling skill media-repair) (read from
 its docstring, never a second hard-coded list).
-Fixing is NOT automated: the media-repair playbooks apply file by file.
+Fixing is a batch flow driven by media-repair's `repair_batch.py` (sibling skill media-repair) (#574):
+after `scan repair` writes `diagnose.jsonl`, it runs `repair_batch.py` (sibling skill media-repair) plan
+--diagnose plans/01-repair/diagnose.jsonl --out plans/01-repair/repair-plan.json
+(read-only; healthy/`INCOMPATIBLE_CODEC` rows stay out; unrepairable rows are
+`manual` with a reason). `dry-run repair` calls `repair_batch.py` (sibling skill media-repair) dry-run
+(counts per recipe, disk forecast, token) and the stage token is still
+`SHA-256(plan bytes + dry-run bytes + "repair")[:8]`, with `plan bytes` now
+being `repair-plan.json` (legacy states without it keep binding
+`diagnose.jsonl`). `apply repair` passes the same token to `repair_batch.py` (sibling skill media-repair)
+apply: recipes run with `--jobs` (default 4), write only `<stem>_fixed.<ext>`
+beside the originals, never touch the originals, re-diagnose every output
+(`diagnose.py` (sibling skill media-repair) `--full`) and keep only `VERDICT: OK`; failures are removed and
+journaled, manual rows are journaled without touching the file, and the
+journal (`plans/01-repair/journal.jsonl`) is deterministic/resumable. A run
+with failed rows exits 3 -> `applied-with-refusals`; otherwise `applied`.
+`report` (and `--shareable`, counts only) shows `fixed` / `failed` / `manual`
+counts; the non-shareable report lists the repair journal/plan files.
+Replacement is a separate opt-in (`repair_batch.py` (sibling skill media-repair) replace, own dry-run and
+token) that passes each verified pair through `replace_original.py` (sibling skill media-repair); its
+backup goes to `STATE/repair-backups/<rel>` (outside every source/work/dest
+root) via `--backup-dir`/`MEDIA_CONSOLIDATE_STATE`, and the replace log
+records the absolute backup path. Global undo runs repair last (first stage
+of the pipeline): `repair_batch.py` (sibling skill media-repair) undo deletes only the `_fixed` files its
+journal created whose SHA-256 still matches, refusing modified outputs.
 Repair backups (#575): every walk skips a folder named exactly `media-repair-backup/`
 (backups written by `replace_original.py` (sibling skill media-repair) next to a replaced original), so those
-broken originals are never diagnosed again or ingested by a later stage. When a
-replacement runs under this state, pass `--backup-dir STATE/repair-backups/<rel>`
-(hook `repair_backup_dir()`; the stage records `backup_root` in state and the
-non-shareable report shows the absolute path) so the backup stays outside every
-source/work/dest root; `repair_batch` (#574) will pass it on every replace.
+broken originals are never diagnosed again or ingested by a later stage. The
+stage records `backup_root` in state and the non-shareable report shows the
+absolute path; `repair_batch` passes `--backup-dir` on every replace so the
+backup stays outside every source/work/dest root.
 Repair-first (HARDEN2 #232, gap G6 closed): dedup/organize/sensitive/convert scans accept
 `--exclude-list`, and the consolidate passthrough forwards it (scan side); a listed file
 holds back its whole capture unit. Forwarding

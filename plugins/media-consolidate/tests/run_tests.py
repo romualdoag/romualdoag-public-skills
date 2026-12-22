@@ -3983,6 +3983,216 @@ def test_repair_backup_575(base):
           "#575 siblings receive MEDIA_CONSOLIDATE_STATE: %r" % (p.stdout,))
 
 
+def test_repair_batch_574(base):
+    """#574: consolidate apply repair drives repair_batch (plan -> dry-run token
+    -> apply -> journal -> undo last), report shows fixed/failed/manual counts."""
+    import consolidate as con_mod
+    tag = "574"
+    root = os.path.join(base, tag)
+    src = os.path.join(root, "src")
+    dest = os.path.join(root, "dest")
+    state = os.path.join(root, "state")
+    os.makedirs(src)
+    # truncated MP4 (faststart cut): repairable by remux
+    full = os.path.join(root, "full.mp4")
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=3",
+           "-f", "lavfi", "-i", "sine=frequency=440:duration=3",
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+           "-movflags", "+faststart", "-shortest", full)
+    data = open(full, "rb").read()
+    trunc = os.path.join(src, "trunc.mp4")
+    open(trunc, "wb").write(data[:int(len(data) * 0.6)])
+    # MP4 without moov: manual (untrunc + reference)
+    full2 = os.path.join(root, "full2.mp4")
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2",
+           "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+           "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+           "-shortest", full2)
+    open(os.path.join(src, "broken.mp4"), "wb").write(open(full2, "rb").read()[:300])
+    mkjpg(os.path.join(src, "healthy.jpg"))
+    p = con("init", "--state", state, "--source", src, "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place",
+            "--min-age", "0", "--skip", "dedup", "--skip", "sensitive",
+            "--skip", "convert")
+    req(p.returncode == 0, "#574 init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    p = con("scan", "--state", state, "repair", "--jobs", "1")
+    req(p.returncode == 0, "#574 repair scan rc=%d: %s"
+        % (p.returncode, p.stderr[-500:]))
+    pdir = os.path.join(state, "plans", "01-repair")
+    plan_path = os.path.join(pdir, "repair-plan.json")
+    check(os.path.isfile(plan_path), "#574 scan writes repair-plan.json")
+    plan = json.load(open(plan_path, encoding="utf-8"))
+    by = {os.path.basename(it["path"]): it for it in plan["items"]}
+    check(by.get("trunc.mp4", {}).get("recipe") == "remux",
+          "#574 plan picks remux for truncated mp4 (%r)" % by.get("trunc.mp4"))
+    check(by.get("broken.mp4", {}).get("recipe") == "manual"
+          and by.get("broken.mp4", {}).get("manual") is True,
+          "#574 plan marks missing-moov mp4 manual")
+    check("healthy.jpg" not in by, "#574 healthy file stays out of the plan")
+    # dry-run child prints the token; consolidate binds plan + dryrun + repair
+    p = con("dry-run", "--state", state, "repair")
+    req(p.returncode == 0, "#574 dry-run rc=%d: %s"
+        % (p.returncode, p.stderr[-500:]))
+    tok = token_of(p)
+    with open(plan_path, "rb") as fh:
+        plan_b = fh.read()
+    with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
+        dry_b = fh.read()
+    want = hashlib.sha256(plan_b + dry_b + b"repair").hexdigest()[:8]
+    check(tok == want, "#574 repair token = sha256(plan + dryrun + 'repair')[:8]")
+    check("repair batch dry-run" in (p.stdout or ""),
+          "#574 dry-run output comes from repair_batch")
+    h_trunc = sha256(trunc)
+    # apply without/with wrong token -> exit 6
+    p = con("apply", "--state", state, "repair")
+    check(p.returncode == 6, "#574 apply repair without token -> exit 6 (rc=%d)"
+          % p.returncode)
+    p = con("apply", "--state", state, "repair", "--confirm", "00000000")
+    check(p.returncode == 6, "#574 apply repair wrong token -> exit 6 (rc=%d)"
+          % p.returncode)
+    # edited plan after dry-run invalidates the token (exit 6)
+    with open(plan_path, "ab") as fh:
+        fh.write(b"\n")
+    p = con("apply", "--state", state, "repair", "--confirm", tok or "x")
+    check(p.returncode == 6, "#574 edited repair-plan.json -> exit 6 (rc=%d)"
+          % p.returncode)
+    with open(plan_path, "wb") as fh:
+        fh.write(plan_b)
+    # touched source after dry-run -> stale (exit 5)
+    st_old = os.stat(trunc)
+    os.utime(trunc, (st_old.st_atime, st_old.st_mtime + 3600))
+    p = con("apply", "--state", state, "repair", "--confirm", tok or "x")
+    check(p.returncode == 5, "#574 touched input -> exit 5 (rc=%d)" % p.returncode)
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    check(st["stages"]["repair"]["status"] == "stale",
+          "#574 stale repair stage marked stale (%s)" % st["stages"]["repair"]["status"])
+    os.utime(trunc, ns=(st_old.st_atime_ns, st_old.st_mtime_ns))
+    p = con("rescan", "--state", state, "repair", "--jobs", "1")
+    req(p.returncode == 0, "#574 rescan repair rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    p = con("dry-run", "--state", state, "repair")
+    req(p.returncode == 0, "#574 second dry-run rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    tok = token_of(p)
+    p = con("apply", "--state", state, "repair", "--confirm", tok or "x")
+    check(p.returncode == 0, "#574 apply repair rc=%d: %s"
+          % (p.returncode, p.stderr[-500:]))
+    fixed = os.path.join(src, "trunc_fixed.mp4")
+    check(os.path.isfile(fixed), "#574 apply created trunc_fixed.mp4 beside original")
+    d = run([sys.executable, "-I",
+             os.path.join(os.path.dirname(ROOT), "media-repair", "skills",
+                          "media-repair", "scripts", "diagnose.py"),
+             fixed, "--json", "--full"])
+    try:
+        drec = json.loads(d.stdout or "{}")
+    except ValueError:
+        drec = {}
+    check(drec.get("verdict") == "OK", "#574 fixed output diagnoses OK (%r)"
+          % drec.get("verdict"))
+    check(sha256(trunc) == h_trunc, "#574 original bytes unchanged by apply")
+    check(not os.path.exists(os.path.join(src, "broken_fixed.mp4")),
+          "#574 manual row created no output")
+    journal = os.path.join(pdir, "journal.jsonl")
+    check(os.path.isfile(journal), "#574 journal written")
+    recs = [json.loads(x) for x in open(journal, encoding="utf-8") if x.strip()]
+    jby = {os.path.basename(r["source"]): r for r in recs}
+    check(jby.get("trunc.mp4", {}).get("status") == "created"
+          and jby.get("broken.mp4", {}).get("status") == "manual",
+          "#574 journal records created + manual entries")
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    check(st["stages"]["repair"]["status"] == "applied",
+          "#574 repair stage applied (%s)" % st["stages"]["repair"]["status"])
+    check(st["stages"]["repair"].get("apply", {}).get("counts")
+          == {"fixed": 1, "failed": 0, "manual": 1},
+          "#574 apply counts fixed/failed/manual (%r)"
+          % st["stages"]["repair"].get("apply", {}).get("counts"))
+    p = con("report", "--state", state)
+    req(p.returncode == 0, "#574 report rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    rep = json.loads(p.stdout)
+    rr = rep["stages"]["repair"]
+    check(rr.get("repair_counts") == {"fixed": 1, "failed": 0, "manual": 1}
+          and rr.get("fixed") == 1 and rr.get("manual") == 1,
+          "#574 report shows fixed/failed/manual counts (%r)"
+          % rr.get("repair_counts"))
+    check(any("journal.jsonl" in x for x in rep.get("journals", {}).get("repair", [])),
+          "#574 report lists the repair journal")
+    p = con("report", "--state", state, "--shareable")
+    req(p.returncode == 0, "#574 shareable report rc=%d" % p.returncode)
+    sh = json.loads(p.stdout)
+    sr = sh["stages"]["repair"]
+    check(sr.get("repair_counts") == {"fixed": 1, "failed": 0, "manual": 1},
+          "#574 shareable report carries repair counts (%r)" % sr.get("repair_counts"))
+    check("trunc.mp4" not in p.stdout and "broken.mp4" not in p.stdout
+          and state not in p.stdout,
+          "#574 shareable report carries no filenames/paths")
+    # undo last: repair output removed, originals untouched
+    check(con_mod.UNDO_ORDER[-1] == "repair",
+          "#574 repair is last in UNDO_ORDER (%r)" % con_mod.UNDO_ORDER)
+    st_units = {"stages": {s: {"status": "applied"} for s in con_mod.STAGES}}
+    st_units["_state_dir"] = state
+    check(con_mod.undo_targets(st_units, "repair")
+          == ["sensitive", "convert", "organize", "dedup", "repair"],
+          "#574 global undo order ends with repair")
+    p = con("undo", "--state", state, "--to", "repair", "--dry-run")
+    req(p.returncode == 0, "#574 undo dry-run rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    utok = token_of(p)
+    check(bool(utok) and "would remove" in (p.stdout or ""),
+          "#574 undo dry-run lists the created output")
+    p = con("undo", "--state", state, "--to", "repair", "--confirm", utok or "x")
+    check(p.returncode == 0, "#574 undo rc=%d: %s"
+          % (p.returncode, p.stderr[-500:]))
+    check(not os.path.exists(fixed), "#574 undo removed the created _fixed file")
+    check(sha256(trunc) == h_trunc, "#574 undo left the original untouched")
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    check(st["stages"]["repair"]["status"] == "undone",
+          "#574 repair undone (%s)" % st["stages"]["repair"]["status"])
+
+    # failed recipe -> applied-with-refusals (exit 3), failed count in report
+    root2 = os.path.join(base, tag + "fail")
+    src2 = os.path.join(root2, "src")
+    state2 = os.path.join(root2, "state")
+    os.makedirs(src2)
+    fullp = os.path.join(root2, "full.png")
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=160x120", "-frames:v", "1", fullp)
+    pd = bytearray(open(fullp, "rb").read())
+    i = pd.find(b"IDAT")
+    pd[i + 8] ^= 0xFF
+    crc_pos = i + 4 + int.from_bytes(pd[i - 4:i], "big")
+    pd[crc_pos] ^= 0xFF
+    bad = os.path.join(src2, "bad_data.png")
+    open(bad, "wb").write(bytes(pd))
+    p = con("init", "--state", state2, "--source", src2, "--dest",
+            os.path.join(root2, "dest"), "--tz", "America/Sao_Paulo",
+            "--work-mode", "in-place", "--min-age", "0", "--skip", "dedup",
+            "--skip", "sensitive", "--skip", "convert")
+    req(p.returncode == 0, "#574 fail init rc=%d" % p.returncode)
+    p = con("scan", "--state", state2, "repair", "--jobs", "1")
+    req(p.returncode == 0, "#574 fail scan rc=%d: %s"
+        % (p.returncode, p.stderr[-300:]))
+    p = con("dry-run", "--state", state2, "repair")
+    tok2 = token_of(p)
+    p = con("apply", "--state", state2, "repair", "--confirm", tok2 or "x")
+    check(p.returncode == 3, "#574 failed recipe apply -> exit 3 (rc=%d)"
+          % p.returncode)
+    with open(os.path.join(state2, "consolidate.json"), encoding="utf-8") as fh:
+        st2 = json.load(fh)
+    check(st2["stages"]["repair"]["status"] == "applied-with-refusals",
+          "#574 failed recipe stage applied-with-refusals (%s)"
+          % st2["stages"]["repair"]["status"])
+    p = con("report", "--state", state2)
+    rep2 = json.loads(p.stdout)
+    check(rep2["stages"]["repair"].get("repair_counts")
+          == {"fixed": 0, "failed": 1, "manual": 0},
+          "#574 report counts the failed recipe (%r)"
+          % rep2["stages"]["repair"].get("repair_counts"))
+    check(sha256(bad) == hashlib.sha256(bytes(pd)).hexdigest(),
+          "#574 failed recipe left original unchanged")
+
+
 def test_repair_list_codec_569(base):
     """#569: repair-list.csv only broken; INCOMPATIBLE_CODEC -> transcode-list.csv.
 
@@ -4272,6 +4482,7 @@ def main():
                    test_undo_533_partial_convert, test_undo_533_convert_killed,
                    test_repair_parallel_534,
                    test_repair_backup_575,
+                   test_repair_batch_574,
                    test_repair_list_codec_569,
                    test_decode_false_positive_571,
                    test_progress_streams_prefixed,
