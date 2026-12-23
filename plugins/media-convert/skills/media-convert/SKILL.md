@@ -100,7 +100,7 @@ journal are byte-identical on/off. Use `--progress off` when piping stderr.
 Parallelism (`--jobs N`, default `1`): `apply.py` converts items in parallel
 processes, `undo.py` restores on threads, and `quality.py` measures sample
 segments (and remux stream pairs) on threads — every output is written in plan
-order, so results are identical for any N. `--jobs` stays out of the plan
+order, so results are identical for any N. `--hwaccel hybrid` adds GPU workers (`--gpu-jobs N`) pulling from the same queue/journal/lock; `--jobs` stays out of the plan
 settings, so resume works across N.
 
 ### Plan parameters (defaults are the user's recorded decisions, `references/decisions.md`)
@@ -127,7 +127,7 @@ settings, so resume works across N.
 | `--release-backup PLAN_DIR` (apply) | off | separate permanent step: delete backup originals (dry run by default; `--yes --confirm TOKEN`, `--allow-warned`, `--only ID,...`; never combined with convert) |
 | `--quality-sample N` (apply) | full length | compare only N segments of 10 s instead of every frame |
 | `--jobs N` (apply/undo) | `1` | convert/restore N items in parallel (apply: processes, undo: threads); outputs identical for any N |
-| `--hwaccel off\|auto\|nvenc\|amf\|qsv\|vaapi\|videotoolbox` (scan/apply) | `off` | opt-in GPU encode (auto-detect via `ffmpeg -hwaccels`/`-encoders`); CPU is the default and the automatic fallback (fallback journaled as `hwaccel_fallback`); remux and interlaced-kept stay CPU; quality mapping PROVISIONAL, gates unchanged; needs a GPU + driver per `references/hwaccel.md` (doctor rows `hw-*`, all optional) |
+| `--hwaccel off\|auto\|hybrid\|nvenc\|amf\|qsv\|vaapi\|videotoolbox` (scan/apply) | `off` | opt-in GPU encode (auto-detect via `ffmpeg -hwaccels`/`-encoders`); CPU is the default and the automatic fallback (fallback journaled as `hwaccel_fallback`); `hybrid` runs CPU (`--jobs`) and GPU (`--gpu-jobs`) worker pools from one shared queue/journal/lock with optional `--hybrid-route large` (>=1080p or >=100 MiB to GPU), same gates/fallback, per-item backend in the journal; without a usable GPU it runs CPU-only; remux and interlaced-kept stay CPU; quality mapping PROVISIONAL, gates unchanged; needs a GPU + driver per `references/hwaccel.md` (doctor rows `hw-*`, all optional) |
 
 ### 2. Reading the plan
 Each item has `class`, `rule` (first match wins), `reason`, `planned_changes`, `planned_losses`, `flags`.
@@ -142,7 +142,7 @@ Ask the user, in this order, and do not continue without an answer. A vague or h
    losses, items in review.csv left alone)?" Re-scan with other flags if they want something different.
 2. Run the dry-run and show it: `python3 -I scripts/apply.py PLAN_DIR` (checks staleness, writes nothing; prints the growth forecast and the expected >2x rejection count before apply).
 3. "Apply now? Originals are moved to `media-convert-backup/` (same folder tree); apply never deletes them."
-   Then `python3 -I scripts/apply.py PLAN_DIR --apply [--only ID,...] [--limit N] [--jobs N] [--max-new-bytes SIZE]`. Re-running is safe: done/kept items are skipped, and Ctrl+C exits 130 with the progress kept in `journal.jsonl`. `--max-new-bytes SIZE` stops cleanly between items once this run added SIZE bytes of outputs (no temp left; re-run continues). Small-disk flow: convert a batch -> review -> release that batch -> next batch; never combine convert and release in one command (`references/storage-batching.md`).
+   Then `python3 -I scripts/apply.py PLAN_DIR --apply [--only ID,...] [--limit N] [--jobs N] [--hwaccel hybrid [--gpu-jobs N] [--hybrid-route large]] [--max-new-bytes SIZE]`. Re-running is safe: done/kept items are skipped, and Ctrl+C exits 130 with the progress kept in `journal.jsonl`. `--max-new-bytes SIZE` stops cleanly between items once this run added SIZE bytes of outputs (no temp left; re-run continues). Small-disk flow: convert a batch -> review -> release that batch -> next batch; never combine convert and release in one command (`references/storage-batching.md`).
    Write-ahead: one `committing` intention per item is journaled (fsync) before any encode, so a kill
    mid-run is recoverable - untouched intentions are retried, touched ones are refused until
    `undo.py` restores them.

@@ -33,7 +33,8 @@ import medialib as ml  # noqa: E402
 BACKENDS = ("nvenc", "amf", "qsv", "vaapi", "videotoolbox")
 OFF = "off"
 AUTO = "auto"
-CHOICES = (OFF, AUTO) + BACKENDS
+HYBRID = "hybrid"
+CHOICES = (OFF, AUTO, HYBRID) + BACKENDS
 
 # Preference order for `auto`: discrete GPUs first, then integrated/generic.
 PREFERENCE = ("nvenc", "amf", "qsv", "vaapi", "videotoolbox")
@@ -142,9 +143,12 @@ def available(ffmpeg, profile="compat"):
 def resolve(requested, ffmpeg, profile="compat"):
     """requested (`off`/`auto`/backend) -> backend name or None (CPU).
 
-    Never raises: anything unreadable means CPU.
+    Never raises: anything unreadable means CPU. `hybrid` is a run-level mode
+    handled by apply.py (it resolves the GPU backend with `resolve_hybrid`);
+    resolving it directly means CPU so no single-backend caller treats it as a
+    backend name.
     """
-    if not requested or requested == OFF:
+    if not requested or requested in (OFF, HYBRID):
         return None
     try:
         avail = available(ffmpeg, profile)
@@ -158,6 +162,15 @@ def resolve(requested, ffmpeg, profile="compat"):
     if requested in BACKENDS:
         return requested if avail.get(requested) else None
     return None
+
+
+def resolve_hybrid(ffmpeg, profile="compat"):
+    """GPU backend usable for a `--hwaccel hybrid` run, or None (CPU-only).
+
+    Uses the `auto` preference order; a machine with no usable GPU backend
+    returns None and apply.py then behaves exactly like a CPU-only run.
+    """
+    return resolve(AUTO, ffmpeg, profile)
 
 
 def encoder_name(backend, profile="compat"):

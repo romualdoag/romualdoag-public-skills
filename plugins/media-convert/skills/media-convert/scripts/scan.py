@@ -1552,7 +1552,11 @@ def growth_forecast_lines(plan, accept_growth=False, skip_growth_risk=False):
                 _gib(ent.get("out_bytes", 0)), _gib(ent.get("low_bytes", 0)),
                 _gib(ent.get("high_bytes", 0)), ent.get("factor", 1.0),
                 ent.get("low", 1.0), ent.get("high", 1.0)))
-    if fc.get("hwaccel") and fc.get("hwaccel") != "off":
+    if fc.get("hwaccel") == "hybrid":
+        lines.append("  hybrid encode: CPU + GPU pools share one queue; GPU-routed items use "
+                     "hardware encoding (higher size/quality trade-off, NVENC field median "
+                     "2.4x vs CPU ~2.0x); --gpu-jobs N and --hybrid-route large control it")
+    elif fc.get("hwaccel") and fc.get("hwaccel") != "off":
         lines.append("  hardware encode (%s): +%.0f%% growth assumed (NVENC field median 2.4x vs CPU ~2.0x)"
                      % (fc["hwaccel"], (HWACCEL_GROWTH_MULT - 1.0) * 100))
     n = fc.get("reject_candidates", 0)

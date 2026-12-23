@@ -763,6 +763,23 @@ def main():
     progress("scan 3/6 units", 0, len(paths))
     groups, side_others, xstats = ml.build_units(dirs, meta, tz, no_read=ph_set, roots=roots)
     progress("scan 3/6 units", len(paths), len(paths))
+    # #595: verify every Takeout JSON pairing (camera date vs photoTakenTime;
+    # same-folder same-base-name sibling re-pairing; per-family agreement rate
+    # for files without a camera date). An untrusted JSON is detached from its
+    # unit and reported as ignored, never used for date/GPS/people.
+    folder_jsons = {d: [p for n, (_r, p) in info["side"].items()
+                        if n.lower().endswith(".json")] for d, info in dirs.items()}
+    tstats = ml.verify_takeout_pairings(groups, meta, folder_jsons, organize=True)
+    if tstats["claimed"] or tstats["dropped"]:
+        drop_abs = {os.path.abspath(x["path"]) for x in tstats["dropped"]}
+        claim_abs = {os.path.abspath(x) for x in tstats["claimed"]}
+        side_others = [o for o in side_others
+                       if os.path.abspath(o[1]) not in drop_abs
+                       and os.path.abspath(o[1]) not in claim_abs]
+        root_by_abs = {os.path.abspath(p): r for r, p in files + fresh + placeholders}
+        for x in tstats["dropped"]:
+            side_others.append((root_by_abs.get(os.path.abspath(x["path"]), x.get("root")),
+                                x["path"], x["reason"]))
     others += side_others
     # G5: a listed file holds back its WHOLE capture unit (Live partner, XMP/AAE
     # sidecars, edited variants, Takeout jsons) - same rule as min-age and
@@ -906,6 +923,12 @@ def main():
                 tko = ml.read_takeout_time(g["takeout"]) if g["takeout"] else None
                 info = ml.resolve_date(g["main"], m, smeta, tko, tz, a["video_utc"],
                                        filename_date_counts=filename_date_counts)
+                if g.get("takeout_flags"):
+                    for f in g["takeout_flags"]:
+                        if f not in info["flags"]:
+                            info["flags"].append(f)
+                    if info["status"] == "ok":
+                        info["status"] = "low-confidence"
                 if os.path.abspath(g["main"]) in overrides:
                     info.update({"datetime": overrides[os.path.abspath(g["main"])], "subsec": "",
                                  "source": "user override", "confidence": "high", "status": "ok"})
@@ -1092,10 +1115,15 @@ def main():
             "groups": [{"main": g["main"], "members": g["members"], "sidecars": g["sidecars"],
                         "edited": g["edited"], "takeout": g["takeout"],
                         "takeouts": g["takeouts"], "final": g.get("final"),
+                        "takeout_verdict": g.get("takeout_verdict"),
                         "nsfw": g["nsfw"], "sensitive": g["sensitive"],
                         "date": {**g["date"], "datetime": g["date"]["datetime"].isoformat(sep=" ")
                                  if g["date"]["datetime"] else None}} for g in planned],
             "ignored": [{"path": p, "reason": r} for _, p, r in others]}
+    if tstats["json_total"] or tstats["repaired"] or tstats["untrusted"]:
+        plan["takeout_verification"] = {k: tstats[k] for k in
+                                        ("verified", "repaired", "untrusted",
+                                         "unclaimed_json", "judged", "agreed")}
     if pipeline_src:
         plan["pipeline_written"] = {"source": pipeline_src,
                                     "exempted": len(pipeline_exempt)}
@@ -1149,8 +1177,11 @@ def main():
 
     takeout_dirs = {g["dir"] for g in planned if g["takeouts"]} | \
         {d for d in dirs if ml.album_key(d, roots) is not None}
+    untrusted_mains = {os.path.abspath(g["main"]) for g in planned
+                       if (g.get("takeout_verdict") or {}).get("status") == "untrusted"}
     no_json = [p for g in planned if g["dir"] in takeout_dirs
-               for p in g["members"] if p not in g["takeouts"]]
+               for p in g["members"] if p not in g["takeouts"]
+               and os.path.abspath(p) not in untrusted_mains]
     no_json_dirs = {os.path.dirname(p) for p in no_json}
     # every scanned file appears exactly once: an operation, a no-op in-place
     # rename, or `ignored` with a reason (references/grouping.md)
@@ -1235,6 +1266,12 @@ def main():
         lines.append(f"Takeout sibling parts ambiguous: {xstats['xamb']} file(s) with several "
                      "candidates left unmatched (counts only) - attach them by hand, "
                      "see plan.json \"ignored\"")
+    if tstats["json_total"] or tstats["repaired"] or tstats["untrusted"]:
+        lines.append(
+            f"Takeout sidecar verification: {tstats['verified']} verified, "
+            f"{tstats['repaired']} re-paired, {tstats['untrusted']} untrusted "
+            "(ignored: no date/GPS/people taken from them), "
+            f"{tstats['unclaimed_json']} unclaimed json(s)")
     nx_orphan = sum(1 for _, p, r in others if ext_of(p) in ("xmp", "aae")
                     and r.startswith("orphan sidecar"))
     nx_amb = sum(1 for _, p, r in others if ext_of(p) in ("xmp", "aae")
