@@ -270,6 +270,18 @@ class NoReplaceRenameTests(unittest.TestCase):
         self.assertTrue(os.path.isfile(src))
         self.assertFalse(os.path.exists(dst))
 
+    def test_hardlink_fallback_success_moves_without_replace(self):
+        """renameat2/RENAME_EXCL rejected: hard link + unlink still moves."""
+        src = os.path.join(self.tmp, "src.bin")
+        dst = os.path.join(self.tmp, "dst.bin")
+        with open(src, "wb") as fh:
+            fh.write(b"fallback-bytes")
+        with self._force_link_fallback():
+            ap.ml.no_replace_rename(src, dst)
+        self.assertFalse(os.path.exists(src))
+        with open(dst, "rb") as fh:
+            self.assertEqual(fh.read(), b"fallback-bytes")
+
     def test_final_fallback_never_overwrites_existing_dst(self):
         """No plain os.rename fallback: a dst created in the race stays intact."""
         src = os.path.join(self.tmp, "src.bin")
