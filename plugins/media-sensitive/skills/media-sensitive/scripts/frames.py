@@ -333,6 +333,155 @@ def raw_rgb_vf(width, height, pad_square=False):
     return vf + "scale=%d:%d:flags=bilinear,format=rgb24" % (width, height)
 
 
+def probe_geometry(path):
+    """(width, height) of the first video stream/image, rotation-aware; None on failure."""
+    try:
+        p = run(["ffprobe", "-v", "error", "-select_streams", "v:0",
+                 "-show_entries", "stream=width,height:stream_tags=rotate:stream_side_data=rotation",
+                 "-of", "json", path], 120)
+        stream = json.loads(p.stdout or "{}").get("streams", [{}])[0]
+        w, h = int(stream["width"]), int(stream["height"])
+        if w <= 0 or h <= 0:
+            return None
+        rot = (stream.get("tags") or {}).get("rotate")
+        if rot is None:
+            for item in stream.get("side_data_list") or []:
+                if "rotation" in item:
+                    rot = item["rotation"]
+                    break
+        try:
+            deg = abs(int(round(float(rot)))) % 180 if rot is not None else 0
+        except (TypeError, ValueError):
+            deg = 0
+        if deg == 90:
+            w, h = h, w
+        return w, h
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, KeyError, IndexError):
+        return None
+
+
+def raw_rgb_native(path):
+    """Decode one still image to raw rgb24 bytes at native size: (bytes, width, height).
+
+    One ffmpeg call (no scaling); used by the Catmull-Rom exact resize path
+    (#623) which resizes in numpy instead of ffmpeg's bilinear scale filter.
+    """
+    geom = probe_geometry(path)
+    p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-i", path,
+                        "-frames:v", "1", "-an", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                       capture_output=True, timeout=120)
+    if p.returncode != 0:
+        raise RuntimeError("could not decode frame for the classifier")
+    data = p.stdout
+    if geom is not None:
+        w, h = geom
+        if len(data) == w * h * 3:
+            return data, w, h
+        if len(data) == h * w * 3:
+            return data, h, w
+    raise RuntimeError("could not decode frame for the classifier")
+
+
+def _native_filter(times):
+    return ";".join("[%d:v]format=rgb24[o%d]" % (i, i) for i in range(len(times)))
+
+
+def _extract_native_chunk(path, times, out_prefixes, hwaccel=None, timeout=300):
+    """One ffmpeg invocation decoding len(times) native-size RGB frames.
+
+    Used by the Catmull-Rom exact preprocessing path (#623): every chosen frame
+    of a video comes out of ONE ffmpeg call (same #601 batching rule), without
+    the bilinear scale filter, so numpy can apply the exact filter.
+    Returns [(raw_path or None, width, height)].
+    """
+    geom = probe_geometry(path)
+    if geom is None:
+        return [(None, 0, 0)] * len(times)
+    w, h = geom
+    script = out_prefixes[0] + ".native.filter"
+    try:
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(_native_filter(times))
+        cmd = list(FF)
+        for t in times:
+            cmd += ["-ss", "%.3f" % t] + hwaccel_input_args(hwaccel) + ["-i", path]
+        cmd += [filter_script_flag(), script]
+        for i, prefix in enumerate(out_prefixes):
+            cmd += ["-map", "[o%d]" % i, "-frames:v", "1", "-an",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24", "%s.native.raw" % prefix]
+        p = run(cmd, timeout)
+    finally:
+        try:
+            if os.path.isfile(script):
+                os.remove(script)
+        except OSError:
+            pass
+    out = []
+    for prefix in out_prefixes:
+        rp = "%s.native.raw" % prefix
+        ok, dims = False, (0, 0)
+        if p.returncode == 0 and os.path.isfile(rp):
+            size = os.path.getsize(rp)
+            if size == w * h * 3:
+                ok, dims = True, (w, h)
+            elif size == h * w * 3:
+                ok, dims = True, (h, w)
+        if not ok:
+            try:
+                if os.path.isfile(rp):
+                    os.remove(rp)
+            except OSError:
+                pass
+            rp = None
+        out.append((rp, dims[0], dims[1]))
+    return out
+
+
+def extract_video_native_raw(path, times, out_prefixes, batch=None, hwaccel=None,
+                             timeout=300, _hw_failed=None):
+    """Extract chosen video instants as native-size raw RGB, one ffmpeg call
+    per video when the frames fit (batch=None packs all; #601/#623).
+
+    Returns (oks, fell_back, frames) where frames[i] = (raw_path_or_None, w, h).
+    """
+    n = len(times)
+    frames = [(None, 0, 0)] * n
+    if n == 0:
+        return [], False, frames
+    if len(out_prefixes) != n:
+        raise ValueError("times (%d) and prefixes (%d) must match" % (n, len(out_prefixes)))
+    if batch is not None and batch < 1:
+        raise ValueError("batch must be >= 1, got %r" % (batch,))
+    if batch is not None:
+        chunks = [list(range(i, min(i + batch, n))) for i in range(0, n, batch)]
+    else:
+        chunks = [list(range(n))]
+    skip_hw = hwaccel is not None and _hw_failed is not None and hwaccel in _hw_failed
+    oks, fell_back = [False] * n, False
+    for idxs in chunks:
+        ts = [times[k] for k in idxs]
+        pfs = [out_prefixes[k] for k in idxs]
+        if hwaccel is None or skip_hw:
+            chunk = _extract_native_chunk(path, ts, pfs, None, timeout)
+        else:
+            hw = [(None, 0, 0)] * len(idxs) if os.environ.get(FAIL_HW_ENV) == "1" \
+                else _extract_native_chunk(path, ts, pfs, hwaccel, timeout)
+            if all(item[0] for item in hw):
+                chunk = hw
+            else:
+                cpu = _extract_native_chunk(path, ts, pfs, None, timeout)
+                if any(c[0] and not h[0] for c, h in zip(cpu, hw)):
+                    fell_back = True
+                if _hw_failed is not None:
+                    _hw_failed.add(hwaccel)
+                    skip_hw = True
+                chunk = cpu
+        for k, item in zip(idxs, chunk):
+            frames[k] = item
+            oks[k] = item[0] is not None
+    return oks, fell_back, frames
+
+
 def raw_rgb_multi(png, specs):
     """Decode one PNG once into raw rgb24 tensors for several (name, w, h, pad_square)
     specs in ONE ffmpeg spawn (SENS-SPAWN-PERF #601). Byte-identical to raw_rgb per

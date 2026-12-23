@@ -4,6 +4,32 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.2] - 2026-12-23
+
+### Adicionado
+
+- **media-sensitive** - passes extras locais opt-in no `review` (#621/#623):
+  `scripts/tiebreak.py --out OUT --tiebreak-model NAME` roda um modelo ONNX
+  por invocação só nas unidades `review` (nunca `sensitive`/`safe`), reusa os
+  tempos/scores armazenados, extrai todos os frames escolhidos de cada vídeo
+  em uma chamada ffmpeg (#601) e mantém journal próprio retomável por modelo
+  (`tiebreak-<model>.jsonl`). Grava score e bucket advisory
+  (`likely_safe`/`unsure`/`likely_sensitive`) em `report.csv`, `report.html` e
+  `review.csv`, com concordância entre passes em `tiebreak.json`; com N
+  modelos o bucket só fecha com quórum `ceil(0.75*N)` (`--tiebreak-quorum`,
+  default 0.75), 1 modelo não finge quórum, `--only-unsure` permite funilar os
+  incertos e `--labels` reporta precision/miss rate por bucket. Buckets nunca
+  mudam tier nem auto-limpam; mover para `sensitive` continua decisão
+  explícita do dono. `marqo-nsfw-384-onnx` (Apache-2.0, 22.5 MB, hash fixado
+  em `bakeoff_models.json`) é o primeiro passe extra, selecionável por nome,
+  com recusa/consentimento antes de download e preprocessamento Catmull-Rom
+  exato (paridade com o PyTorch upstream não validada; `bilinear` vs
+  `catmullrom` medido em fixtures sintéticas e documentado em
+  `references/tiebreak-models.md`). As UIs de revisão (`review_app.py` e
+  `review_ui.py --profile sensitive`) ordenam e fazem voto em lote por bucket
+  (ação explícita, sem propagação). Sem o passe extra, as saídas do scan
+  continuam byte-idênticas.
+
 ## [2.0.1] - 2026-12-23
 
 Correções depois da 2.0.0. Quem já tem os plugins instalados precisa atualizar

@@ -175,7 +175,7 @@ import frames as fr  # noqa: E402
 import medialib as ml  # noqa: E402
 import tiers  # noqa: E402
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_revisar", "_duplicados", "_sensivel", "_social_stamp", "media-repair-backup"}
 
@@ -1220,7 +1220,7 @@ def compact_journal(path, settings, units):
 
 
 def write_outputs(out, units, skipped, excluded, settings, a, incremental=None,
-                  takeout_trash=None):
+                  takeout_trash=None, tiebreak=None):
     # S41 (S05 ethics): the skill must never estimate age. Fail closed: even a
     # future model/threshold change that mentions age in a verdict must stop the
     # run instead of leaking it into the shareable outputs. Paths are user data
@@ -1247,18 +1247,32 @@ def write_outputs(out, units, skipped, excluded, settings, a, incremental=None,
         json.dump(plan, fh, indent=1, sort_keys=True, ensure_ascii=False)
         fh.write("\n")
 
-    head = ["tier", "path", "kind", "frames", "hit_frames", "max_detector", "max_second_opinion",
-            "first_hit_s", "evidence", "reason", "notes"]
+    base_head = ["tier", "path", "kind", "frames", "hit_frames", "max_detector", "max_second_opinion",
+                 "first_hit_s", "evidence", "reason", "notes"]
+    tb_items = (tiebreak or {}).get("items") or {}
+    tb_extra_head = ["tiebreak_bucket", "tiebreak_score", "tiebreak_agreement",
+                     "tiebreak_scores"]
+    head = base_head + (tb_extra_head if tiebreak is not None else [])
 
     def row(u):
         main = u["files"][0]["path"]
         kind = "video" if any(ext_of(f["path"]) in ml.VIDEO_EXT for f in u["files"]) else "image"
         if len(u["files"]) > 1:
             kind += "+%d linked" % (len(u["files"]) - 1)
-        return [u["tier"], main, kind, u["n_frames"], u["n_hit_frames"], u["max_det_core"],
+        vals = [u["tier"], main, kind, u["n_frames"], u["n_hit_frames"], u["max_det_core"],
                 "" if u["max_second"] is None else u["max_second"],
-                "" if u["first_hit_t"] is None else u["first_hit_t"], evidence_label(u), u["reason"],
-                "; ".join(u["notes"])]
+                "" if u["first_hit_t"] is None else u["first_hit_t"], evidence_label(u),
+                u["reason"], "; ".join(u["notes"])]
+        if tiebreak is not None:
+            tb = tb_items.get(u["id"]) or {}
+            score = tb.get("score")
+            vals += [
+                tb.get("bucket") or "",
+                "" if score is None else score,
+                tb.get("agreement") or "",
+                "; ".join("%s=%s" % (m, s) for m, s in (tb.get("scores") or {}).items()),
+            ]
+        return vals
     order = sorted(units, key=lambda u: (-tiers.RANK[u["tier"]], u["files"][0]["path"]))
     with open(os.path.join(out, "report.csv"), "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
@@ -1287,6 +1301,31 @@ def write_outputs(out, units, skipped, excluded, settings, a, incremental=None,
         lines.append(tt_line)
     for k in sorted({s["reason"] for s in skipped}):
         lines.append("  - %s: %d" % (k, sum(1 for s in skipped if s["reason"] == k)))
+    if tiebreak is not None:
+        tb_counts = defaultdict(int)
+        for u in units:
+            if u["tier"] == "review":
+                tb = tb_items.get(u["id"]) or {}
+                tb_counts["unscored" if tb.get("unscored")
+                          else (tb.get("bucket") or "unscored")] += 1
+        passes = tiebreak.get("passes") or []
+        model_txt = ", ".join(p.get("model") or p.get("name") or "?" for p in passes) or "mock"
+        lines.append("extra review pass (opt-in, advisory): %d review unit(s); %d likely_sensitive, "
+                     "%d unsure, %d likely_safe, %d unscored" % (
+                         counts["review"], tb_counts.get("likely_sensitive", 0),
+                         tb_counts.get("unsure", 0), tb_counts.get("likely_safe", 0),
+                         tb_counts.get("unscored", 0)))
+        lines.append("  models: %s; quorum %.2f; buckets are advisory only - no tier changed, "
+                     "no auto-clear; moving to sensitive is the owner's explicit decision" % (
+                         model_txt, float(tiebreak.get("quorum", 0.75))))
+        ev = tiebreak.get("evaluation")
+        if ev:
+            for b in ("likely_sensitive", "unsure", "likely_safe"):
+                rowb = (ev.get("buckets") or {}).get(b) or {}
+                if rowb.get("labelled"):
+                    lines.append("  labels %s: %d/%d sensitive (precision %.3f, miss rate %.3f)" % (
+                        b, rowb.get("sensitive", 0), rowb.get("labelled", 0),
+                        float(rowb.get("precision") or 0.0), float(rowb.get("miss_rate") or 0.0)))
     if settings["second_opinion"] is False:
         lines += ["", "WARNING: no second opinion was used, so nothing can be `sensitive`; only `review`."]
     if settings["blur"] is False:
@@ -1310,18 +1349,54 @@ def write_outputs(out, units, skipped, excluded, settings, a, incremental=None,
             continue
         img = '<img src="%s" alt="blurred preview">' % esc(u["thumb"]) if u["thumb"] else \
             '<div class="nothumb">no preview</div>'
+        extra = ""
+        if tiebreak is not None and u["tier"] == "review":
+            tb = tb_items.get(u["id"])
+            if tb:
+                score = tb.get("score")
+                extra = "<br>tiebreak: %s (score %s; %s; %s)" % (
+                    esc(tb.get("bucket") or "unscored"),
+                    "n/a" if score is None else "%.2f" % float(score),
+                    esc(tb.get("agreement") or ""),
+                    esc("; ".join("%s=%s" % (m, "n/a" if s is None else "%.2f" % float(s))
+                                  for m, s in (tb.get("scores") or {}).items())))
         cards.append('<div class="card %s">%s<div><b>%s</b><br><code>%s</code><br>%s<br>'
-                     'detector %.2f - second opinion %s - frames %d (hits %d)%s</div></div>' % (
+                     'detector %.2f - second opinion %s - frames %d (hits %d)%s%s</div></div>' % (
                          u["tier"], img, esc(u["tier"]), esc(u["files"][0]["path"]),
                          esc(u["reason"] + " - " + evidence_label(u)), u["max_det_core"],
                          "n/a" if u["max_second"] is None else "%.2f" % u["max_second"],
                          u["n_frames"], u["n_hit_frames"],
-                         "" if u["first_hit_t"] is None else " - first hit at %.1f s" % u["first_hit_t"]))
+                         "" if u["first_hit_t"] is None else " - first hit at %.1f s" % u["first_hit_t"],
+                         extra))
     banner = ""
     if not settings["blur"]:
         banner += '<p class="warn">WARNING: previews are NOT blurred (--no-blur).</p>'
     if settings["second_opinion"] is False:
         banner += '<p class="warn">No second opinion: nothing can be marked sensitive.</p>'
+    if tiebreak is not None:
+        tb_counts = defaultdict(int)
+        for u in units:
+            if u["tier"] == "review":
+                tb = tb_items.get(u["id"]) or {}
+                tb_counts["unscored" if tb.get("unscored")
+                          else (tb.get("bucket") or "unscored")] += 1
+        banner += ('<p class="warn">Extra review pass (opt-in): buckets are advisory only - '
+                   'tiers unchanged, no auto-clear. %d likely_sensitive, %d unsure, %d likely_safe, '
+                   '%d unscored. Moving to sensitive is your explicit decision.</p>' % (
+                       tb_counts.get("likely_sensitive", 0), tb_counts.get("unsure", 0),
+                       tb_counts.get("likely_safe", 0), tb_counts.get("unscored", 0)))
+        ev = tiebreak.get("evaluation")
+        if ev:
+            parts = []
+            for b in ("likely_sensitive", "unsure", "likely_safe"):
+                rowb = (ev.get("buckets") or {}).get(b) or {}
+                if rowb.get("labelled"):
+                    parts.append("%s: precision %.3f / miss rate %.3f (%d/%d sensitive)" % (
+                        b, float(rowb.get("precision") or 0.0),
+                        float(rowb.get("miss_rate") or 0.0),
+                        rowb.get("sensitive", 0), rowb.get("labelled", 0)))
+            if parts:
+                banner += '<p class="tb">Labels (#611): %s</p>' % esc("; ".join(parts))
     doc = ("<!doctype html><html><head><meta charset='utf-8'>"
            "<meta name=\"robots\" content=\"noindex,nofollow\">"
            "<title>media-sensitive report</title>"

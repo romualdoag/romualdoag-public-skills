@@ -75,7 +75,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 
 HOST = "127.0.0.1"
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 # Session token for CSRF: minted at startup, injected into the served page;
 # every POST must echo it (X-Review-Token). simple text cross-origin POSTs
 # (text/plain) carry neither this token nor Content-Type: application/json.
@@ -90,6 +90,21 @@ def allowed_hosts(port):
 
 APPROVE = "approve"
 REJECT = "reject"
+
+# Advisory extra-pass buckets (tiebreak.py, #621): sensitive profile only.
+# Ordering + explicit batch votes by bucket; never changes tiers/labels by
+# itself and never propagates a vote to another bucket or item.
+TIEBREAK_BUCKETS = ("likely_sensitive", "unsure", "likely_safe")
+TIEBREAK_TITLES = {
+    "likely_sensitive": "Tiebreak: provavelmente sensível",
+    "unsure": "Tiebreak: incerto",
+    "likely_safe": "Tiebreak: provavelmente seguro",
+}
+
+
+def bucket_rank(bucket):
+    b = (bucket or "").strip()
+    return TIEBREAK_BUCKETS.index(b) if b in TIEBREAK_BUCKETS else len(TIEBREAK_BUCKETS)
 
 
 class _Profile:
@@ -476,6 +491,13 @@ def group_of(profile, item):
     return _row_get(row, "tier") or "sem-tier"
 
 
+def bucket_of(profile, item):
+    """Advisory tiebreak bucket column for sensitive items ('' when absent)."""
+    if profile != "sensitive":
+        return ""
+    return _row_get(item.get("row"), "tiebreak_bucket")
+
+
 def meta_of(profile, item):
     """One-line summary shown under the media (never parsed as markup)."""
     row = item["row"]
@@ -484,6 +506,11 @@ def meta_of(profile, item):
                  "2ª opinião " + (_row_get(row, "max_second_opinion") or "?")]
         if _row_get(row, "evidence"):
             parts.append(_row_get(row, "evidence"))
+        if _row_get(row, "tiebreak_bucket"):
+            tb = "tiebreak " + _row_get(row, "tiebreak_bucket")
+            if _row_get(row, "tiebreak_score"):
+                tb += " (" + _row_get(row, "tiebreak_score") + ")"
+            parts.append(tb)
         return "  ·  ".join(parts)
     if profile == "organize":
         parts = []
@@ -688,12 +715,16 @@ class ReviewState:
             if self.learn_model is not None:
                 def learn_key(q):
                     score = self.learn_scores.get(q["index"])
-                    return (0 if score is not None else 1,
+                    item = self.items[q["index"]]
+                    return (bucket_rank(bucket_of(self.profile, item)),
+                            0 if score is not None else 1,
                             -(score if score is not None else 0.0),
-                            _sens_sort_key(self.items[q["index"]]))
+                            _sens_sort_key(item))
                 return sorted(indexed, key=learn_key)
             return sorted(indexed,
-                          key=lambda q: _sens_sort_key(self.items[q["index"]]))
+                          key=lambda q: (bucket_rank(bucket_of(self.profile,
+                                                               self.items[q["index"]])),
+                                         _sens_sort_key(self.items[q["index"]])))
         return sorted(indexed, key=lambda q: (q["index"],))
 
     def remaining(self):
@@ -707,6 +738,8 @@ class ReviewState:
                            "kind": media_kind(it["path"]),
                            "group": group_of(self.profile, it),
                            "meta": meta_of(self.profile, it)}
+                    if bucket_of(self.profile, it):
+                        row["bucket"] = bucket_of(self.profile, it)
                     if self.profile == "sensitive" and self.learn_model is not None \
                             and i in self.learn_scores:
                         row["learn_score"] = round(self.learn_scores[i], 6)
@@ -715,6 +748,58 @@ class ReviewState:
                         row["dup_group"] = self.dup_groups_by_index[i]
                     out.append(row)
         return self._order(out)
+
+    def has_buckets(self):
+        return self.profile == "sensitive" and any(
+            bucket_of(self.profile, it) for it in self.items)
+
+    def bucket_info(self):
+        """Advisory tiebreak bucket counters (total and still unlabelled)."""
+        if self.profile != "sensitive" or not self.has_buckets():
+            return []
+        with self.lock:
+            counts = {b: [0, 0] for b in TIEBREAK_BUCKETS}
+            for it in self.items:
+                b = bucket_of(self.profile, it)
+                if b not in counts:
+                    continue
+                counts[b][0] += 1
+                if normkey(it["path"]) not in self.voted:
+                    counts[b][1] += 1
+            return [{"key": b, "title": TIEBREAK_TITLES[b], "total": counts[b][0],
+                     "remaining": counts[b][1]} for b in TIEBREAK_BUCKETS]
+
+    def vote_bucket(self, bucket, label):
+        """Explicit one-click batch vote for one advisory bucket only.
+
+        No automatic labelling and no propagation to other buckets/items; each
+        selected row is appended immediately (resume-safe). Returns (ok, info).
+        """
+        if self.profile != "sensitive":
+            return False, "tiebreak buckets are only available for the sensitive profile"
+        if bucket not in TIEBREAK_BUCKETS:
+            return False, "unknown tiebreak bucket %r" % (bucket,)
+        vocab = PROFILE_LABELS[self.profile].LABELS
+        if label not in vocab:
+            return False, "label must be one of %s" % (list(vocab),)
+        with self.lock:
+            targets = [it for it in self.items
+                       if bucket_of(self.profile, it) == bucket
+                       and normkey(it["path"]) not in self.voted]
+            targets.sort(key=lambda it: _sens_sort_key(it))
+            applied = 0
+            try:
+                self._append_locked(
+                    [label_row(self.profile, it, label) for it in targets])
+                for it in targets:
+                    self.voted[normkey(it["path"])] = label
+                    applied += 1
+            except OSError as exc:
+                return False, {"applied": applied,
+                               "error": "cannot append to labels.csv: %s" % exc}
+            labelled, total = self._counts_locked()
+        return True, {"applied": applied, "labelled": labelled, "total": total,
+                      "saved_in": self.labels_path}
 
     def dup_groups(self):
         """Near-duplicate groups (advisory grouping only; no auto-labels)."""
@@ -894,12 +979,14 @@ class ReviewState:
 
 # ---- HTTP ------------------------------------------------------------------
 
-def build_page(profile, token, learn=False):
+def build_page(profile, token, learn=False, buckets=False):
     """Single inline HTML document (no external requests of any kind).
 
     The page carries the per-run CSRF token; fetch() echoes it on every POST
     via the X-Review-Token header.  `learn` appends the opt-in near-duplicate
-    group section (sensitive profile only); default output is unchanged.
+    group section (sensitive profile only); `buckets` appends the advisory
+    tiebreak bucket section when review.csv carries tiebreak_bucket columns.
+    Default output is unchanged.
     """
     prof = PROFILE_LABELS[profile]
     yes, no = prof.BUTTONS
@@ -1072,6 +1159,8 @@ loadGroups();
                 .replace("@@TOKENJS@@", json.dumps(token)))
     if learn:
         page = page.replace("</body>", DUP_GROUP_PAGE + "\n</body>")
+    if buckets:
+        page = page.replace("</body>", BUCKET_GROUP_PAGE + "\n</body>")
     return page
 
 
@@ -1114,6 +1203,49 @@ function showDupExample(key) {
   if (i >= 0) { pos = i; render(); document.getElementById("stage").scrollIntoView(); }
 }
 loadDupGroups();
+</script>
+"""
+
+
+BUCKET_GROUP_PAGE = """
+<h2>Buckets do passe extra (tiebreak, opt-in)</h2>
+<p style="color:#999">Os buckets são só orientação do modelo extra: nada muda de tier e nada é auto-limpo. A fila ordena por bucket (provavelmente sensível, incerto, provavelmente seguro). Rotular um bucket inteiro é uma ação explícita sua e não propaga o voto para outros buckets ou itens.</p>
+<div id="tbbuckets"></div>
+<script>
+async function loadBuckets() {
+  const r = await (await fetch("/api/buckets")).json();
+  const box = document.getElementById("tbbuckets");
+  box.textContent = "";
+  (r.buckets || []).forEach(function (g) {
+    const div = document.createElement("div");
+    div.style.cssText = "border:1px solid #444;padding:.5em 1em;margin:.4em 0";
+    const head = document.createElement("b");
+    head.textContent = g.title + " — restam " + g.remaining + " de " + g.total;
+    div.appendChild(head);
+    div.appendChild(document.createElement("br"));
+    function btn(text, fn, disabled) {
+      const b = document.createElement("button");
+      b.textContent = text;
+      b.disabled = !!disabled;
+      b.onclick = fn;
+      div.appendChild(b);
+      return b;
+    }
+    btn(YES + " (bucket explícito)", function () { voteBucket(g.key, YES); }, g.remaining === 0);
+    btn(NO + " (bucket explícito)", function () { voteBucket(g.key, NO); }, g.remaining === 0);
+    btn("ver exemplos", function () { showBucketExample(g.key); }, g.remaining === 0);
+    box.appendChild(div);
+  });
+}
+async function voteBucket(key, label) {
+  await fetch("/api/vote_bucket", postOpts({bucket: key, label: label}));
+  loadQueue(); loadGroups(); loadBuckets();
+}
+function showBucketExample(key) {
+  const i = queue.findIndex(function (q) { return q.bucket === key; });
+  if (i >= 0) { pos = i; render(); document.getElementById("stage").scrollIntoView(); }
+}
+loadBuckets();
 </script>
 """
 
@@ -1188,7 +1320,8 @@ class Handler(BaseHTTPRequestHandler):
     def _page(self):
         token = getattr(self.server, "token", "") or ""
         body = build_page(self._state().profile, token,
-                          learn=self._state().learn_near_dup).encode("utf-8")
+                          learn=self._state().learn_near_dup,
+                          buckets=self._state().has_buckets()).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -1197,7 +1330,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         parts = urlsplit(self.path)
-        if parts.path in ("/", "/api/queue", "/api/groups", "/media") \
+        if parts.path in ("/", "/api/queue", "/api/groups", "/media", "/api/buckets") \
                 and not self._host_ok():
             return self._json({"error": "bad host"}, 403)
         if parts.path == "/":
@@ -1209,6 +1342,8 @@ class Handler(BaseHTTPRequestHandler):
                                "remaining": state.remaining()})
         if parts.path == "/api/groups":
             return self._json({"groups": self._state().group_info()})
+        if parts.path == "/api/buckets":
+            return self._json({"buckets": self._state().bucket_info()})
         if parts.path == "/api/dup_groups":
             if not self._state().learn_near_dup:
                 return self._json({"error": "not found"}, 404)
@@ -1253,7 +1388,7 @@ class Handler(BaseHTTPRequestHandler):
             if not self._state().learn_near_dup:
                 return self._json({"error": "not found"}, 404)
         if parts.path not in ("/api/stop", "/api/vote", "/api/vote_group",
-                              "/api/vote_dup_group"):
+                              "/api/vote_dup_group", "/api/vote_bucket"):
             return self._json({"error": "not found"}, 404)
         if not self._host_ok():
             return self._json({"error": "bad host"}, 403)
@@ -1303,6 +1438,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": "group must be a string"}, 422)
             ok, info = self._state().vote_dup_group(payload.get("group"),
                                                     payload.get("label"))
+            if ok:
+                return self._json({"ok": True, "applied": info["applied"],
+                                   "detail": info})
+            if isinstance(info, dict):
+                return self._json({"error": info.get("error"),
+                                   "applied": info.get("applied")}, 500)
+            return self._json({"error": info}, 422)
+        if parts.path == "/api/vote_bucket":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            except (ValueError, UnicodeDecodeError):
+                return self._json({"error": "bad json"}, 400)
+            if not isinstance(payload.get("bucket"), str):
+                return self._json({"error": "bucket must be a string"}, 422)
+            ok, info = self._state().vote_bucket(payload.get("bucket"),
+                                                 payload.get("label"))
             if ok:
                 return self._json({"ok": True, "applied": info["applied"],
                                    "detail": info})
