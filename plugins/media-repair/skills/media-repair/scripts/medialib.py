@@ -3359,7 +3359,10 @@ class SharedCache:
     def put_if_unchanged(self, path, key, value, versions, st0, min_age_s=0):
         """Store `value` against `st0`, but only when a fresh stat still matches
         it (size, mtime_ns, ctime_ns, ino, dev): a file that changed while it
-        was being hashed/read is never cached (TOCTOU). Returns True if stored."""
+        was being hashed/read is never cached (TOCTOU). Returns True if stored.
+        #649: on Windows the pre-read ChangeTime is not in `st0`, so callers
+        doing slow work must capture `file_ident` BEFORE the work and store with
+        `put_ident` (this helper stays for the immediate `put()` path)."""
         if self.db is None:
             return False
         real = os.path.realpath(path)
@@ -3591,20 +3594,20 @@ def sha256_cached(cache, path, versions=None, min_age_s=0):
 
     Young files (younger than RACY_WINDOW_S or `min_age_s`) are always hashed
     but never stored; a file that changed while it was hashed is not stored
-    either (the stat is compared before and after the read)."""
+    either (the full pre-read identity is compared before and after, #649)."""
     if cache is None:
         return sha256_file(path)
-    try:
-        st0 = os.stat(os.path.realpath(path))
-    except OSError:
-        st0 = None
-    if st0 is not None:
+    ident0 = cache.ident(path) if hasattr(cache, "ident") else None
+    if ident0 is None:
+        # plain SharedCache (no ident helper): capture the identity here
+        ident0 = file_ident(path)
+    if ident0 is not None:
         got = cache.get(path, "sha256", versions)
         if got is not None:
             return got
     got = sha256_file(path)
-    if st0 is not None:
-        cache.put_if_unchanged(path, "sha256", got, versions, st0, min_age_s)
+    if ident0 is not None:
+        cache.put_ident(path, "sha256", got, versions, ident0, min_age_s)
     return got
 
 
@@ -3641,14 +3644,16 @@ def exiftool_json_cached(cache, paths, versions=None, extra=None, min_age_s=0):
     for p in paths:
         a = os.path.abspath(p)
         by_real.setdefault(os.path.realpath(p), []).append(a)
-    out, miss, st0 = {}, {}, {}
+    out, miss, ident0 = {}, {}, {}
     for real, abspaths in by_real.items():
         row = cache.get(abspaths[0], key, versions)
         if row is None:
             try:
-                st0[real] = os.stat(real)
+                st = os.stat(real)
             except OSError:
                 continue  # vanished mid-scan: no row, like a direct read would give
+            ident = ident_tuple(real, st)  # change time captured BEFORE the read
+            ident0[real] = ident if ident[3] is not None else None
             miss[real] = abspaths[0]
         else:
             for a in abspaths:
@@ -3660,7 +3665,8 @@ def exiftool_json_cached(cache, paths, versions=None, extra=None, min_age_s=0):
             if row is None:
                 continue
             row = _stable_row(row)
-            cache.put_if_unchanged(rep, key, row, versions, st0[real], min_age_s)
+            if ident0.get(real) is not None:
+                cache.put_ident(rep, key, row, versions, ident0[real], min_age_s)
             for a in by_real[real]:
                 out[a] = dict(row)
     return out

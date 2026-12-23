@@ -207,14 +207,11 @@ def probe_info_cached(path, meta, cache, min_age_s, versions):
     got = cache.get(path, "probe", key_versions) if cache is not None else None
     if isinstance(got, dict):
         return (got.get("w"), got.get("h"), got.get("dur"), got.get("enc", ""))
-    try:
-        st0 = os.stat(os.path.realpath(path))
-    except OSError:
-        st0 = None
+    ident0 = ml.file_ident(path) if cache is not None else None
     fw, fh, fd, fenc = ffprobe_info(path)
     value = {"w": fw, "h": fh, "dur": fd, "enc": fenc}
-    if cache is not None and st0 is not None:
-        cache.put_if_unchanged(path, "probe", value, key_versions, st0, min_age_s)
+    if cache is not None and ident0 is not None:
+        cache.put_ident(path, "probe", value, key_versions, ident0, min_age_s)
     return w or fw, h or fh, dur if dur is not None else fd, enc or fenc
 
 

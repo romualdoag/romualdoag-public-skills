@@ -983,15 +983,14 @@ def part_hash(u, cache, min_age_s=0):
     """First+last 64 KB fingerprint, cached with stat-before/stat-after discipline."""
     if cache is None:
         return sha256(u["path"], True)
-    try:
-        st0 = os.stat(os.path.realpath(u["path"]))
-    except OSError:
+    ident0 = ml.file_ident(u["path"])
+    if ident0 is None:
         return sha256(u["path"], True)
     got = cache.get(u["path"], "part", None)
     if got is not None:
         return got
     h = sha256(u["path"], True)
-    cache.put_if_unchanged(u["path"], "part", h, None, st0, min_age_s)
+    cache.put_ident(u["path"], "part", h, None, ident0, min_age_s)
     return h
 
 
@@ -1139,25 +1138,21 @@ def aspect(u):
 
 # ------------------------------------------------------------------ perceptual features
 def features(u, cache, min_age_s=0):
+    ident0 = None
     if cache is not None:
-        try:
-            st0 = os.stat(os.path.realpath(u["path"]))
-        except OSError:
-            st0 = None
-        if st0 is not None:
+        ident0 = ml.file_ident(u["path"])
+        if ident0 is not None:
             c = cache.get(u["path"], "feat", VERSIONS)
             if c is not None:
                 return c
-    else:
-        st0 = None
     if u["kind"] == "image":
         h = sl.image_hashes(u["path"])
         f = {"img": list(h) if h else None}
     else:
         vh = sl.video_hashes(u["path"], u["duration"])
         f = {"vid": [list(x) if x else None for x in vh]}
-    if cache is not None and st0 is not None:
-        cache.put_if_unchanged(u["path"], "feat", f, VERSIONS, st0, min_age_s)
+    if cache is not None and ident0 is not None:
+        cache.put_ident(u["path"], "feat", f, VERSIONS, ident0, min_age_s)
     return f
 
 

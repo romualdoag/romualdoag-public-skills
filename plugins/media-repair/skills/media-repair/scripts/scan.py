@@ -471,7 +471,11 @@ def main():
                     records[path] = got
                     journal(got)
                 else:
-                    todo.append((path, st))
+                    try:
+                        ident = ml.ident_tuple(os.path.realpath(path), st)
+                    except OSError:
+                        ident = None
+                    todo.append((path, st, ident if ident and ident[3] is not None else None))
 
     diag_flags = ["--json"]
     if opt.get("full"):
@@ -488,7 +492,7 @@ def main():
     slow_s = _env_float("REPAIR_TEST_SLOW_S")
 
     def run_one(item):
-        path, _st0 = item
+        path, _st0, _id = item
         cmd = [sys.executable, "-I", os.path.join(HERE, "diagnose.py"), path] + diag_flags
         try:
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -581,7 +585,7 @@ def main():
                 for fut in cf.as_completed(fut_to_idx):
                     pending[fut_to_idx[fut]] = fut.result()
                     while next_idx in pending:
-                        path, st0 = todo[next_idx]
+                        path, st0, ident0 = todo[next_idx]
                         _path, data = pending.pop(next_idx)
                         next_idx += 1
                         if data.get("verdict") not in ("ERROR", "SKIPPED"):
@@ -598,8 +602,9 @@ def main():
                                 data["sha256"] = ml.sha256_cached(cache, path, None, min_age_s)
                             except OSError:
                                 pass
-                            cache.put_if_unchanged(path, cache_key, data, versions, st0,
-                                                   min_age_s)
+                            if ident0 is not None:
+                                cache.put_ident(path, cache_key, data, versions, ident0,
+                                                min_age_s)
                             journal(data)
                             diagnosed += 1
                         else:

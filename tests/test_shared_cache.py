@@ -447,6 +447,61 @@ def t_windows_change_time_real(fail, tmp):
         c.close()
 
 
+def t_windows_change_during_work(fail, tmp):
+    """#649: a Windows edit that moves the NTFS ChangeTime while the hash is
+    running must not be stored against the post-edit change time."""
+    import unittest.mock as mock
+    p = os.path.join(tmp, "win_mid.bin")
+    _w(p, b"A" * 100)
+    _old(p)
+    real_p = os.path.realpath(p)
+    st_p = os.stat(p)
+    creation_ns = getattr(st_p, "st_ctime_ns", 0)
+    change = {"ns": 1_600_000_000_000_000_000}
+    c = ml.SharedCache(os.path.join(tmp, "win_mid.sqlite3"))
+    real_os_stat = os.stat
+
+    class WinStat:
+        def __getattr__(self, name):
+            if name == "st_ctime_ns":
+                return creation_ns
+            return getattr(st_p, name)
+
+    def flat_stat(path, *args, **kwargs):
+        st = real_os_stat(path, *args, **kwargs)
+        try:
+            rp = os.path.realpath(path)
+        except (TypeError, OSError):
+            rp = path
+        return WinStat() if rp == real_p else st
+
+    orig_hash = ml.sha256_file
+
+    def sneaky(path):
+        h = orig_hash(path)  # hash the old bytes, THEN edit the file in place
+        with open(path, "r+b") as fh:
+            fh.seek(0)
+            fh.write(b"B")
+        os.utime(path, ns=(st_p.st_atime_ns, st_p.st_mtime_ns))
+        change["ns"] += 1_000_000_000
+        return h
+
+    try:
+        with mock.patch.object(ml, "_IS_WINDOWS", True, create=True), \
+                mock.patch.object(ml, "_win_change_time_ns",
+                                  lambda path: change["ns"], create=True), \
+                mock.patch.object(ml.os, "stat", flat_stat), \
+                mock.patch.object(ml, "sha256_file", sneaky):
+            h = ml.sha256_cached(c, p)
+            if h != hashlib.sha256(b"A" * 100).hexdigest():
+                fail("setup: Windows hash must come from the bytes read")
+            if c.get(p, "sha256") is not None:
+                fail("a Windows same-size edit during the read must not be cached "
+                     "against the post-edit ChangeTime (#649)")
+    finally:
+        c.close()
+
+
 def t_young_never_stored(fail, tmp):
     p = os.path.join(tmp, "young.bin")
     _w(p)  # mtime is now: still syncing/extracting
@@ -737,6 +792,7 @@ def run_all():
         t_same_size_same_mtime(fail, tmp)
         t_windows_change_time(fail, tmp)
         t_windows_change_time_real(fail, tmp)
+        t_windows_change_during_work(fail, tmp)
         t_young_never_stored(fail, tmp)
         t_parallel_scans(fail, tmp)
         t_degrade_no_crash(fail, tmp)

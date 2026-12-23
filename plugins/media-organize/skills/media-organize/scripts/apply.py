@@ -204,7 +204,7 @@ class _Heartbeat:
 
 
 def _apply_group(todo, mode, set_date, date_iso, dest_root, tmp_map=None, digest_map=None,
-                 root_map=None):
+                 root_map=None, ident_map=None):
     """Apply one group's operations (worker: no prints, no journal writes).
 
     Returns (recs, failed_msg): completed records in op order, or the failure
@@ -216,7 +216,8 @@ def _apply_group(todo, mode, set_date, date_iso, dest_root, tmp_map=None, digest
             key = (op["src"], op["dst"])
             tmp = (tmp_map or {}).get(key)
             digest = (digest_map or {}).get(key)
-            digest = do_op(op, mode, tmp=tmp, digest=digest)
+            ident = (ident_map or {}).get(key)
+            digest = do_op(op, mode, tmp=tmp, digest=digest, ident=ident)
             _kill_hit()
             rec = {"action": "apply", "mode": mode, "src": op["src"], "dst": op["dst"],
                    "dest_root": dest_root,
@@ -457,7 +458,7 @@ def _copy_to_exclusive(src, tmp):
         raise
 
 
-def do_op(op, mode, tmp=None, digest=None):
+def do_op(op, mode, tmp=None, digest=None, ident=None):
     src, dst = op["src"], op["dst"]
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     case_only = os.path.lexists(dst) and os.path.samefile(src, dst) and src != dst
@@ -468,6 +469,8 @@ def do_op(op, mode, tmp=None, digest=None):
             raise RuntimeError(f"copy onto the same file (case-insensitive disk): {dst}")
         if digest is None:
             digest = sha256(src)
+        if ident is not None and ml.file_ident(src) != tuple(ident):
+            raise RuntimeError(f"source changed during apply: {src}")
         tmp = tmp or new_tmp_path(dst)
         if os.path.lexists(tmp):
             raise RuntimeError(f"temp path already exists (never overwrite): {tmp}")
@@ -477,6 +480,8 @@ def do_op(op, mode, tmp=None, digest=None):
     if digest is None:
         digest = sha256(src)
     if mode == "move" and same_device(src, os.path.dirname(dst)):
+        if ident is not None and ml.file_ident(src) != tuple(ident):
+            raise RuntimeError(f"source changed during apply: {src}")
         os.rename(src, dst)  # atomic, metadata preserved
     else:
         tmp = tmp or new_tmp_path(dst)
@@ -699,6 +704,7 @@ def main():
         tmp_map = {}
         digest_map = {}
         root_map = {}
+        ident_map = {}
         if not dry and work:
             # WAL (#225): every op's intention is durable (flush + fsync)
             # BEFORE the first mutation, in plan order, for any --jobs N.
@@ -718,9 +724,15 @@ def main():
             def _prep(item):
                 gid, op = item
                 try:
-                    return (gid, op, sha256(op["src"]), None)
+                    ident0 = ml.file_ident(op["src"])
+                    digest = sha256(op["src"])
+                    ident1 = ml.file_ident(op["src"])
                 except OSError as exc:
-                    return (gid, op, None, str(exc))
+                    return (gid, op, None, str(exc), None)
+                if ident0 is not None and ident1 is not None and ident0 != ident1:
+                    return (gid, op, None, "source changed while reading", None)
+                ident = ident1 if ident0 is not None and ident1 is not None else None
+                return (gid, op, digest, None, ident)
 
             todo_all = [(gid, op) for gid, todo in work for op in todo]
             if not todo_all:
@@ -737,7 +749,7 @@ def main():
                       % (bad[1]["src"], bad[3]))
                 sys.exit(1)
             entries = []
-            for gid, op, digest, _err in prepared:
+            for gid, op, digest, _err, ident in prepared:
                 key = (op["src"], op["dst"])
                 try:
                     tmp = new_tmp_path(op["dst"])
@@ -747,6 +759,7 @@ def main():
                     sys.exit(1)
                 tmp_map[key] = tmp
                 digest_map[key] = digest
+                ident_map[key] = ident
                 root_map[key] = _source_root_for(op["src"], sources)
                 entries.append((gid, op, tmp, digest, root_map[key]))
             for gid, op, tmp, digest, src_root in entries:
@@ -768,12 +781,12 @@ def main():
                 with ThreadPoolExecutor(max_workers=min(jobs, len(work)),
                                         thread_name_prefix="apply") as ex:
                     futs = [ex.submit(_apply_group, todo, mode, set_date, dates.get(gid),
-                                      plan["dest"], tmp_map, digest_map, root_map)
+                                      plan["dest"], tmp_map, digest_map, root_map, ident_map)
                             for gid, todo in work]
                     results = [f.result() for f in futs]
             else:
                 results = [_apply_group(todo, mode, set_date, dates.get(gid), plan["dest"],
-                                        tmp_map, digest_map, root_map)
+                                        tmp_map, digest_map, root_map, ident_map)
                            for gid, todo in work]
         for (gid, todo), (done, failed) in zip(work, results):
             progress(copy_lbl, n_groups, len(groups), _gb())
