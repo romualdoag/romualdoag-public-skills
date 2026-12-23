@@ -65,7 +65,14 @@ python3 -I scripts/fetch_models.py --manifest scripts/bakeoff_models.json \
 python3 -I scripts/tiebreak.py --out OUT --tiebreak-model falconsai-nsfw-fp32-onnx \
     --gpu-provider cuda
 
-# 5) optional #611 owner labels to report precision/miss rate per bucket/pass
+# 5) graded exports (#626): no hosted ONNX; export locally after user agreement
+python3 -I scripts/export_graded_models.py --only freepik-nsfw-detector --yes
+python3 -I scripts/export_graded_models.py --only lukejacob-nsfw-detector --yes
+python3 -I scripts/tiebreak.py --out OUT --tiebreak-model freepik-nsfw-detector
+python3 -I scripts/tiebreak.py --out OUT --tiebreak-model lukejacob-nsfw-detector \
+    --only-unsure
+
+# 6) optional #611 owner labels to report precision/miss rate per bucket/pass
 python3 -I scripts/tiebreak.py --out OUT --tiebreak-model owenelliott-safety-s-onnx \
     --labels labels.csv
 
@@ -154,6 +161,8 @@ unless `--yes` is passed.
 | `owenelliott-safety-m-onnx` | MIT (SwiftFormer backbone Apache-2.0) | 46,308,944 B | `ddef8084…b3aee7` | larger variant, same preprocessing/mapping (#624) |
 | `falconsai-nsfw-int8-onnx` | Apache-2.0 base; conversion licence **unconfirmed** | 87,333,629 B | `bdc94149…03920` | int8 ViT CPU; refused on selected GPU (`gpu_entry` -> fp32) (#625) |
 | `falconsai-nsfw-fp32-onnx` | Apache-2.0 base; conversion licence **unconfirmed** | 343,401,688 B | `a4316a4f…a7d9c` | pinned fp32 sibling for GPU (#625) |
+| `freepik-nsfw-detector` | MIT (EVA02 backbone MIT) | 358,241,262 B (exported) | `f2fd5ce8…af3805e` | export-only: local ONNX from pinned safetensors (#626); score = P(medium)+P(high) |
+| `lukejacob-nsfw-detector` | Apache-2.0 (ViT backbone Apache-2.0) | 343,357,620 B (exported) | `9379dd3b…5069e79` | export-only: local ONNX from pinned safetensors (#626); score = P(hentai)+P(porn) |
 
 ### Marqo preprocessing parity (#623)
 
@@ -281,6 +290,52 @@ exposes only `AzureExecutionProvider`/`CPUExecutionProvider`, so the GPU path
 itself was not measured here). Unit tests pin the refusal with a fake ORT and
 both registry entries.
 
+### Freepik and LukeJacob2023 graded exports (#626)
+
+Freepik/nsfw_image_detector (MIT, EVA02-base, 4 levels neutral/low/medium/high)
+and LukeJacob2023/nsfw-image-detector (Apache-2.0, ViT-B/16, 5 classes
+drawings/hentai/neutral/porn/sexy) publish only safetensors. `scripts/export_graded_models.py`
+(opt-in, consent-gated) downloads the pinned source config + safetensors,
+verifies SHA-256/size, exports opset-17 ONNX in the pinned environment
+(Linux x86_64, Python 3.13, torch 2.6.0+cpu, transformers 4.48.1, timm 1.0.15,
+safetensors 0.5.3, onnx 1.24.0, onnxruntime 1.32.0, numpy 2.5.5) into the model cache and verifies
+the exported ONNX pin; `--dry-run`/`--list` never download or import torch and
+`--source-file`/`--config-file` allow an offline re-export. `fetch_models.py`
+refuses both entries (no hosted ONNX); `bakeoff.py`/`tiebreak.py` missing-model
+errors point to the exporter. Source and exported weights never enter the repo.
+
+- **Freepik** source safetensors `024a9d4818fae2656403bf626c9f8c9e7789c2da274749fbebb1060d8fdaa7ab`
+  (172,725,672 B, commit `15b85477`), exported ONNX
+  `f2fd5ce8061511977abd0d7c5959e2d96a1b295b8d90c0159ec2dcea8af3805e` (358,241,262 B):
+  448 px, CLIP mean/std, **score = P(medium)+P(high)** (`sensitive_indices
+  [2,3]`, `sum`), so `low` (suggestive) is deliberately not sensitive. The
+  runner uses Catmull–Rom direct resize (approximates upstream bicubic); parity
+  with upstream PyTorch **not validated**.
+- **LukeJacob2023** source safetensors
+  `54d25f4f8fe459481c52a7edfdde251a1211bfc62cf05102ea435c001610fa1f`
+  (343,233,204 B, commit `d6c321d7`), exported ONNX
+  `9379dd3b09b98aae5f6fc127054cd7cbc9ac8ad589fbf54cb80dfa97b5069e79` (343,357,620 B):
+  224 px, mean/std 0.5, **score = P(hentai)+P(porn)** (`sensitive_indices
+  [1,3]`, `sum`), so `sexy` (suggestive) is deliberately not sensitive. The
+  runner's bilinear exact resize matches the preprocessor size; parity with
+  upstream PyTorch **not validated**.
+- Both use `postprocess: softmax` (logits output), keep the #621 75% quorum,
+  never change tiers and never auto-clear; both are **default off**.
+- **Agreement report (synthetic only, 6 benign fixtures, no owner labels):**
+  Freepik agrees 5/6 buckets with Falconsai int8 and 5/6 with Owen-s (score MAE
+  0.0367 / 0.1315), 4/6 vs Owen-xs and Luke (MAE 0.1078 / 0.1893), 3/6 vs
+  Marqo; Luke agrees 5/6 with Owen-s (MAE 0.1421), 4/6 with Falconsai int8 and
+  Owen-xs (MAE 0.2222 / 0.1935), 3/6 with Marqo. Freepik scores ≤0.119 on all
+  six benign fixtures (1 `unsure`, 5 `likely_safe`); Luke scores 0.951 on black
+  (1 `likely_sensitive`) and 0.264 on white (1 `unsure`, 4 `likely_safe`). CPU
+  inference medians: Freepik 1628.6 ms/img (448 px), Luke 227.7 ms/img (224 px);
+  both exported ONNX ~343–358 MB fp32. Full table and decision in
+  [model-bakeoff.md](model-bakeoff.md#freepik-and-lukejacob2023-graded-exports-626).
+- **Decision:** adopt both as experimental, opt-in passes pending owner labels;
+  whether either shrinks the real `unsure` bucket is PENDING (no owner review
+  items here; no number fabricated) — drop whichever does not shrink `unsure`
+  without new misses on the owner's labelled run (`--only-unsure` + `--labels`).
+
 ## Limits / what is advisory
 
 - Buckets are **advisory only**: no tier change, no auto-clear, no file move,
@@ -302,7 +357,10 @@ both registry entries.
 - Frame selection is deterministic (tier, detector, body, second opinion,
   time/index) and capped at 5 frames per unit by default.
 - Owen NSFL→sensitive and Owen/Falconsai synthetic measurements are not
-  quality evidence; Falconsai conversion licence is unconfirmed.
+  quality evidence; Falconsai conversion licence is unconfirmed. Freepik/Luke
+  results are synthetic-fixture agreement only (no owner labels); their
+  `low`/`sexy` classes are excluded from the sensitive score by design and
+  upstream preprocessing parity was not validated.
 
 ## Tests
 
@@ -317,5 +375,9 @@ evaluation, bucket ordering and explicit batch votes in both review UIs, and
 these docs limits. #624/#625 add registry/pin checks for Owen s/xs/m and
 Falconsai int8/fp32, the NSFL+NSFW mapping/softmax/normalize unit tests, mock
 passes for the new names, pairwise agreement cross-tab + per-pass labelled
-metrics, GPU refusal checks and consent refusals. Optional real-weight checks
-skip when the model cache is absent.
+metrics, GPU refusal checks and consent refusals. #626 adds export-recipe/source
+and exported-ONNX pin checks for Freepik and LukeJacob2023, graded score
+mapping unit tests, exporter dry-run/consent/env/refusal checks, missing-model
+export hints, mock passes with the 75% quorum (2-model split stays `unsure`,
+2/3 split, 3/3 closes), agreement cross-tab and docs assertions. Optional
+real-weight checks skip when the model cache is absent.

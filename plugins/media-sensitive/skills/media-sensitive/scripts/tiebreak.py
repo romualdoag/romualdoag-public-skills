@@ -390,15 +390,21 @@ def resolve_model(name, manifest=DEFAULT_REGISTRY):
 
 def model_download_hint(entry, manifest=DEFAULT_REGISTRY):
     """Consent-oriented message shown when the pinned weights are not cached."""
-    return (
+    head = (
         "extra-review model %r is not cached/verified (%s).\n"
         "  licence: %s\n  size: %s\n  %s\n"
         "Nothing was downloaded. Ask the user first, then run:\n"
-        "  python3 -I %s --manifest %s --only %s --yes\n"
-        "(fetch_models.py verifies the pinned SHA-256 %s before using the file)"
         % (entry["name"], entry.get("_cache_reason", "missing"),
            entry.get("licence", "unknown"), fm.fmt_size(entry.get("size")),
-           entry.get("disclosure", ""), os.path.join(HERE, "fetch_models.py"),
+           entry.get("disclosure", "")))
+    if entry.get("export"):
+        return head + "  " + bk.export_hint(entry, manifest).replace("\n", "\n  ") + \
+            "\n(fetch_models.py cannot download these weights: the pinned ONNX is produced locally)"
+    return (
+        head +
+        "  python3 -I %s --manifest %s --only %s --yes\n"
+        "(fetch_models.py verifies the pinned SHA-256 %s before using the file)"
+        % (os.path.join(HERE, "fetch_models.py"),
            os.path.abspath(manifest), entry["name"], entry.get("sha256")))
 
 

@@ -377,6 +377,19 @@ def load_session(onnx_path, provider):
     return sess, used, actual
 
 
+def export_hint(entry, registry=DEFAULT_REGISTRY):
+    """Consent-oriented message for entries exported locally (#626)."""
+    return (
+        "model %r has no hosted ONNX: export it locally from the pinned "
+        "safetensors after the user consents:\n"
+        "  python3 -I %s --registry %s --only %s --yes\n"
+        "(the script verifies the pinned source SHA-256, exports ONNX in the "
+        "pinned environment and verifies the pinned exported SHA-256; "
+        "weights never enter the repo)"
+        % (entry.get("name"), os.path.join(HERE, "export_graded_models.py"),
+           os.path.abspath(registry), entry.get("name")))
+
+
 def gpu_entry_refusal(entry, provider):
     """Refuse a quantized int8 entry when a GPU provider is requested (#625).
 
@@ -521,14 +534,19 @@ def main(argv=None):
             sys.exit("cannot read registry: %s" % exc)
         for m in models:
             pre = m.get("preprocess") or {}
-            detail = ("size=%s nsfw_idx=%s" % (pre.get("size"), pre.get("nsfw_index"))
-                      if pre else "no preprocess")
             if pre and pre.get("sensitive_indices") is not None:
-                detail += " sensitive_idx=%s/%s" % (
+                detail = "size=%s sensitive_idx=%s/%s" % (
+                    pre.get("size"),
                     "+".join(str(i) for i in pre["sensitive_indices"]),
                     pre.get("sensitive_reduce", "sum"))
+            elif pre:
+                detail = "size=%s nsfw_idx=%s" % (pre.get("size"), pre.get("nsfw_index"))
+            else:
+                detail = "no preprocess"
             if m.get("gpu_entry"):
                 detail += " gpu_entry=%s" % m["gpu_entry"]
+            if m.get("export"):
+                detail += " export=local"
             print("%-28s %-10s %-12s %-12s %s" % (
                 m.get("name"), m.get("status", "ready"),
                 fm.fmt_size(m.get("size")),
@@ -566,6 +584,9 @@ def main(argv=None):
         try:
             sha, size = verify_onnx(path, entry.get("sha256"), entry.get("size"))
         except ValueError as exc:
+            if entry.get("export"):
+                sys.exit("%s (%s); %s" % (exc, entry["name"],
+                                          export_hint(entry, a.registry)))
             sys.exit("%s (%s); download it with: python3 -I %s --manifest %s --only %s --yes"
                      % (exc, entry["name"], os.path.join(HERE, "fetch_models.py"),
                         a.registry, entry["name"]))

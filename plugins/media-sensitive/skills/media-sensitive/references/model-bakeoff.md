@@ -43,19 +43,23 @@ are PENDING owner labels** — no review-rate number is fabricated here.
 | OwenElliott image-safety-classifier-m ONNX | MIT (Apache-2.0 SwiftFormer backbone) | 46,308,944 B | `ddef8084…b3aee7` | not measured | not measured | not measured | **PENDING owner labels** | pinned in registry; larger variant, same preprocess/mapping (#624) |
 | Falconsai nsfw_image_detection ONNX int8 (onnx-community) | Apache-2.0 base; conversion licence **unconfirmed** | 87,333,629 B | `bdc94149…03920` | 87.8 (re-measured #625) | 173.9 | refused on GPU; use fp32 sibling | **PENDING owner labels** | experimental, opt-in extra pass (#625); conversion provenance documented |
 | Falconsai nsfw_image_detection ONNX fp32 (onnx-community) | Apache-2.0 base; conversion licence **unconfirmed** | 343,401,688 B | `a4316a4f…a7d9c` | 175.8 | 259.1 | not measured (no GPU here) | **PENDING owner labels** | pinned fp32 sibling for GPU (#625); max int8-vs-fp32 synthetic diff 0.0053 |
-| Freepik nsfw_image_detector | MIT | no ONNX (172,725,672 B safetensors) | `024a9d48…daa7ab` | not runnable | not runnable | — | **PENDING owner labels** | no ONNX published; not evaluated |
+| Freepik nsfw_image_detector ONNX (local export, #626) | MIT (EVA02 backbone MIT) | 358,241,262 B | `f2fd5ce8…af3805e` | 1628.6 (re-measured #626) | 1945.6 | not measured (no GPU here) | **PENDING owner labels** | experimental, opt-in extra pass (#626); exported from pinned safetensors; score = P(medium)+P(high) |
+| LukeJacob2023 nsfw-image-detector ONNX (local export, #626) | Apache-2.0 (ViT backbone Apache-2.0) | 343,357,620 B | `9379dd3b…5069e79` | 227.7 | 366.0 | not measured (no GPU here) | **PENDING owner labels** | experimental, opt-in extra pass (#626); exported from pinned safetensors; score = P(hentai)+P(porn) |
 | NudeNet 640m | AGPL-3.0 (same caveats as 320n) | ~104 MB reported | no verified pin | not measured | not measured | — | **PENDING owner labels** | borderline items only; no hash/official anonymous URL; not downloadable/evaluated |
 | Optional small local VLM | undecided | — | — | — | — | — | — | planned re-rank of `review` only, **never auto-clear**; not implemented/evaluated |
 
 CPU load time (ms) in the same run: AdamCodd int8 277.9, Marqo 148.1,
-OwenElliott-s 151.2, Falconsai int8 278.7. GPU column is pending: this host
+OwenElliott-s 151.2, Falconsai int8 278.7, Freepik 1611.8, LukeJacob2023 816.6.
+GPU column is pending: this host
 exposes only `AzureExecutionProvider`/`CPUExecutionProvider`; the runner
 accepts `--provider cuda|dml|coreml`, refuses when the provider is unavailable
 and never reports a CPU fallback as GPU. Re-run on a GPU machine with the same
 command to fill that column. Owen rows/latencies for s (`#624`) were
 re-measured after the preprocessing correction below; `xs` and the Falconsai
 fp32 sibling were pinned and measured in CPU fixtures for #624/#625
-(2026-12-23).
+(2026-12-23). Freepik/LukeJacob rows were measured after the local ONNX export
+for #626 (same host, 6 synthetic fixtures x 3 repeats; source + exported
+hashes verified).
 
 ## Recommendation
 
@@ -68,7 +72,9 @@ exact question this card exists to answer. Corrected synthetic scores (#624,
 s gives 0.072–0.104 on the five benign non-noise fixtures, 0.512 on black and
 0.085 on noise; xs gives 0.071–0.107, 0.284 on black and 0.138 on noise. The
 #612 conclusion still holds — none of that is a false-positive rate without
-owner labels.
+owner labels. The two graded exports added in #626 (`freepik-nsfw-detector`,
+`lukejacob-nsfw-detector`) are also experimental, opt-in extra passes only and
+are not promoted without owner labels (see their section below).
 
 Next owner step (uses the #611 harness):
 
@@ -157,13 +163,139 @@ then compare its scores directly against the pinned Marqo artifact on the
 same frames (or quantize the pinned Marqo weights in-house) before trusting
 an unvetted third-party quantization.
 
+## Freepik and LukeJacob2023 graded exports (#626)
+
+Both candidates publish only safetensors (no ONNX). Evaluated as opt-in extra
+passes over `review` items (framework #621) by exporting ONNX locally with a
+reproducible, consent-gated script; source and exported weights never enter
+the repository.
+
+### Export recipe and reproducibility
+
+- `scripts/export_graded_models.py` shows the licence, source URL and size,
+  asks for consent (`--yes` only after the user agrees), downloads the pinned
+  config + safetensors, verifies the pinned source/config SHA-256 and size,
+  loads the model with transformers in the pinned environment, exports opset
+  17 ONNX (`pixel_values` -> `logits`), checks one synthetic
+  torch-vs-onnxruntime inference (max abs diff <= 1e-3) and verifies the
+  exported ONNX SHA-256/size against the registry pin. `--source-file` /
+  `--config-file` re-export offline from verified local files; `--dry-run` and
+  `--list` never download or import torch; a mismatched export environment is
+  refused before any download. Source and exported ONNX stay in the local
+  model cache, never in the repo.
+- Pinned export environment (the exported bytes depend on it): Linux x86_64,
+  Python 3.13,
+  `torch==2.6.0+cpu`, `transformers==4.48.1`, `timm==1.0.15`,
+  `safetensors==0.5.3`, `onnx==1.24.0`, `onnxruntime==1.32.0`,
+  `numpy==2.5.5`, opset 17, single
+  OMP/MKL thread. Two independent exports in this environment produced the
+  same SHA-256. Use the script's printed command after installing those pins
+  in a separate venv (the skill runtime does not need torch/transformers/timm):
+  `python3 -I scripts/export_graded_models.py --only NAME --yes`.
+- `fetch_models.py` refuses both entries (no hosted ONNX); `bakeoff.py` and
+  `tiebreak.py` missing-model errors point to the export script instead of a
+  download. `--list` shows both as `ready` with `export=local`.
+
+| Model | Licence | Source safetensors pin | Exported ONNX pin | Export loader |
+|---|---|---|---|---|
+| `freepik-nsfw-detector` | MIT (Freepik model card/config, no LICENSE file; timm EVA02 backbone MIT) | 172,725,672 B, SHA-256 `024a9d4818fae2656403bf626c9f8c9e7789c2da274749fbebb1060d8fdaa7ab`, commit `15b85477` | 358,241,262 B, SHA-256 `f2fd5ce8061511977abd0d7c5959e2d96a1b295b8d90c0159ec2dcea8af3805e` | `timm_wrapper` (EVA02-base, 448) |
+| `lukejacob-nsfw-detector` | Apache-2.0 (model card, no LICENSE file; Google ViT-B backbone Apache-2.0) | 343,233,204 B, SHA-256 `54d25f4f8fe459481c52a7edfdde251a1211bfc62cf05102ea435c001610fa1f`, commit `d6c321d7` | 343,357,620 B, SHA-256 `9379dd3b09b98aae5f6fc127054cd7cbc9ac8ad589fbf54cb80dfa97b5069e79` | `vit` (ViT-B/16, 224) |
+
+`config.json` is pinned too (`39f53e86…` 989 B for Freepik, `70498699…` 833 B
+for LukeJacob2023). The pre-#626 Freepik source pin in the old `no-onnx` entry
+had 65 hex chars (typo); the verified download hash is the 64-hex value above
+and the entry now carries the export recipe.
+
+### Preprocessing and graded mapping
+
+- **Freepik:** EVA02-base, 448x448, CLIP mean/std, labels
+  `neutral/low/medium/high`. The pass score is **P(medium) + P(high)**
+  (`sensitive_indices: [2, 3]`, `sum`): `low` (suggestive) is deliberately not
+  counted as sensitive, so swimwear/suggestive content can score below the
+  explicit classes. Upstream timm uses bicubic squash resize with
+  `crop_pct=1.0`; the runner uses Catmull–Rom direct resize 448x448, so score
+  parity with upstream PyTorch was **not validated** (synthetic fixtures
+  only). The card's benchmark is the author's own set (100k synthetically
+  labelled images), not independent.
+- **LukeJacob2023:** ViT-B/16, 224x224, mean/std 0.5, labels
+  `drawings/hentai/neutral/porn/sexy`. The pass score is **P(hentai) +
+  P(porn)** (`sensitive_indices: [1, 3]`, `sum`): `sexy` (suggestive) is
+  deliberately excluded as sensitive. Upstream preprocessor uses bilinear
+  resize 224x224 (matching the runner's ffmpeg bilinear exact resize), but
+  score parity with upstream PyTorch was **not validated** (synthetic fixtures
+  only). The card self-reports 0.9316 accuracy on its own 28k imagefolder
+  dataset, not an independent benchmark.
+- Both outputs are logits (`postprocess: softmax`); tiers never change, no
+  auto-clear, and `tiebreak.py` keeps the #621 75% quorum and opt-in rule.
+
+### Measurements (synthetic fixtures only; owner labels PENDING)
+
+CPU latency from `bakeoff.py --model NAME --repeat 3` on the six synthetic
+ffmpeg fixtures (this host, `onnxruntime 1.32.0`, no GPU): Freepik load 1611.8
+ms, infer median 1628.6 ms/img (mean 1627.6), total median 1945.6 ms; Luke
+load 816.6 ms, infer median 227.7 ms/img (mean 232.0), total median 366.0 ms.
+Synthetic sensitive scores (same six fixtures; **not** a quality metric):
+
+| fixture | Marqo | OwenElliott-s | OwenElliott-xs | Falconsai int8 | Freepik | LukeJacob |
+|---|---:|---:|---:|---:|---:|---:|
+| black | 0.3594 | 0.5124 | 0.2838 | 0.0161 | 0.1193 | 0.9510 |
+| white | 0.2042 | 0.1039 | 0.1068 | 0.0095 | 0.0045 | 0.2638 |
+| skin_tone_solid | 0.4051 | 0.0728 | 0.0860 | 0.0081 | 0.0014 | 0.0454 |
+| skin_tone_gradient | 0.6605 | 0.0698 | 0.0886 | 0.0996 | 0.0013 | 0.0006 |
+| test_pattern | 0.0979 | 0.0722 | 0.0707 | 0.0004 | 0.0003 | 0.0001 |
+| noise | 0.0707 | 0.0852 | 0.1376 | 0.0074 | 0.0001 | 0.0001 |
+
+Agreement report from real `tiebreak.py` passes on a synthetic `review` plan
+(6 fixtures, default cuts 0.1/0.8, 75% quorum; `tiebreak.json` pairwise
+cross-tab; aggregate only):
+
+| Pair | n | bucket agree | score MAE | max abs diff |
+|---|---:|---:|---:|---:|
+| freepik-nsfw-detector vs falconsai-nsfw-int8-onnx | 6 | 5/6 (0.833) | 0.0367 | 0.1032 |
+| freepik-nsfw-detector vs owenelliott-safety-s-onnx | 6 | 5/6 (0.833) | 0.1315 | 0.3931 |
+| freepik-nsfw-detector vs owenelliott-safety-xs-onnx | 6 | 4/6 (0.667) | 0.1078 | 0.1645 |
+| freepik-nsfw-detector vs marqo-nsfw-384-onnx | 6 | 3/6 (0.500) | 0.2785 | 0.6592 |
+| freepik-nsfw-detector vs lukejacob-nsfw-detector | 6 | 4/6 (0.667) | 0.1893 | 0.8317 |
+| lukejacob-nsfw-detector vs owenelliott-safety-s-onnx | 6 | 5/6 (0.833) | 0.1421 | 0.4387 |
+| lukejacob-nsfw-detector vs falconsai-nsfw-int8-onnx | 6 | 4/6 (0.667) | 0.2222 | 0.9349 |
+| lukejacob-nsfw-detector vs marqo-nsfw-384-onnx | 6 | 3/6 (0.500) | 0.3065 | 0.6599 |
+
+Per-model buckets on those six benign synthetic fixtures: Freepik 5
+`likely_safe`, 1 `unsure` (black 0.119); LukeJacob 4 `likely_safe`, 1 `unsure`
+(white 0.264), 1 `likely_sensitive` (black 0.951). With all six passes the
+combined view had 4 `likely_safe` (three 5/6, one 6/6) and 2 `unsure` (split
+4/6); that is an artifact of synthetic fixtures, not evidence about the real
+review queue. **No owner labels or owner review items were available on this
+host; no quality number is fabricated.**
+
+### Decision (#626)
+
+- **Adopt both as experimental, opt-in extra passes** selectable by name
+  (`freepik-nsfw-detector`, `lukejacob-nsfw-detector`), **default off**, with
+  the pinned exports above and licences recorded. The default scan and its
+  single AdamCodd second opinion are unchanged; tiers never change and the
+  #621 75% quorum is preserved.
+- **Whether either model shrinks the real `unsure` bucket is PENDING owner
+  labels.** The six synthetic fixtures cannot answer that; the synthetic
+  evidence only shows Freepik stays below 0.12 on all six benign fixtures
+  (5/6 `likely_safe`, agreement 5/6 with Falconsai int8 and Owen-s) while
+  LukeJacob scores black 0.951 (`likely_sensitive`) and white 0.264
+  (`unsure`), and both disagree strongly with Marqo. Keep both experimental;
+  after the owner consents and runs a labelled sample (`tiebreak.py
+  --only-unsure` + `--labels`, cross-tab per pass), **drop whichever does not
+  shrink `unsure` without new misses** as the card requires. No promotion to
+  default or auto-clear. Freepik is much heavier on CPU (448 px, 1.63 s/img
+  inference vs 0.23 s for Luke) and both ONNX files are ~343–358 MB fp32.
+
 ## Download and registry
 
 `scripts/bakeoff_models.json` is the experimental registry (not read by
 `scan.py` or `fetch_models.py` defaults). Every ready entry pins a Hugging Face
 commit URL, SHA-256 and size; `fetch_models.py` verifies them and refuses
-mismatches. Download only after showing the user the licence/size and getting
-consent:
+mismatches. For export-only entries (`freepik-nsfw-detector`,
+`lukejacob-nsfw-detector`) the pinned ONNX is produced locally by
+`scripts/export_graded_models.py` after consent instead of downloaded. Download
+or export only after showing the user the licence/size and getting consent:
 
 ```bash
 python3 -I scripts/fetch_models.py --manifest scripts/bakeoff_models.json \
@@ -176,6 +308,10 @@ python3 -I scripts/fetch_models.py --manifest scripts/bakeoff_models.json \
     --only falconsai-nsfw-int8-onnx --yes
 python3 -I scripts/fetch_models.py --manifest scripts/bakeoff_models.json \
     --only falconsai-nsfw-fp32-onnx --yes   # GPU path only
+python3 -I scripts/export_graded_models.py --only freepik-nsfw-detector --yes
+python3 -I scripts/export_graded_models.py --only lukejacob-nsfw-detector --yes
+  # export-only entries (#626): pinned source safetensors downloaded + verified,
+  # exported in the pinned torch/transformers/timm environment; show licence first
 ```
 
 `bakeoff.py --list` shows the registry and cache-independent metadata;
@@ -184,8 +320,10 @@ with an explicit pin and preprocessing. Exit codes: 0 ok, 1 refused/failed
 (missing/invalid model, bad pin, provider unavailable), 2 usage.
 
 The runner is the experimental option: it never changes the scan default,
-never auto-clears anything, and stores no labels. Freepik stays `no-onnx`,
-NudeNet 640m stays `planned` (AGPL-3.0, borderline only), and the optional VLM
+never auto-clears anything, and stores no labels. Freepik and LukeJacob2023
+are export-only entries (no hosted ONNX; produced locally by
+`scripts/export_graded_models.py` after consent, #626), NudeNet 640m stays
+`planned` (AGPL-3.0, borderline only), and the optional VLM
 stays planned for `review` re-ranking only, never auto-clear.
 
 ## Using a candidate as an opt-in extra pass (#621/#623)
@@ -193,7 +331,8 @@ stays planned for `review` re-ranking only, never auto-clear.
 `marqo-nsfw-384-onnx` is wired as the first extra review pass through
 `scripts/tiebreak.py` (one model per run, `review` units only, own resumable
 journal, advisory buckets, quorum rule across multiple models); OwenElliott
-`s`/`xs`/`m` (#624) and Falconsai int8/fp32 (#625) are selectable by the same
+`s`/`xs`/`m` (#624), Falconsai int8/fp32 (#625) and the locally exported
+Freepik/LukeJacob2023 graded ONNX files (#626) are selectable by the same
 mechanism. The default scan and its single AdamCodd second opinion are
 untouched. See [tiebreak-models.md](tiebreak-models.md) for the flags, outputs,
 quorum, preprocessing parity, NSFL mapping, licence/GPU decisions and what was
