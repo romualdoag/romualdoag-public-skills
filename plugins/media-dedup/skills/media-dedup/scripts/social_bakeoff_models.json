@@ -1,0 +1,216 @@
+{
+  "_note": "SOCIAL-STAMP-MODEL-BAKEOFF (#630): candidate registry for the opt-in read-only social bakeoff harness. Consulted 2026-12-23 from the Hugging Face API/model cards; nothing here is downloaded by the skill or by CI, and no entry is a default or changes social_scan.py. Weights are never bundled in this repo. Downloadable entries pin a commit URL + LFS SHA-256 + size for a future consented evaluation; tesseract-local-ocr is the only runnable local baseline here and uses the system tesseract binary. Label-dependent quality columns remain PENDING owner labels; synthetic-fixture results and desk limits live in plan/research/SOCIAL-STAMP-MODEL-BAKEOFF.md and references/social-bakeoff.md. Rejected/planned/AGPL entries are listed for the record and are refused by the runner.",
+  "consulted": "2026-12-23",
+  "models": [
+    {
+      "name": "tesseract-local-ocr",
+      "role": "uncertain-corner-ocr-baseline",
+      "default": false,
+      "status": "ready",
+      "backend": "tesseract",
+      "local": true,
+      "filename": null,
+      "urls": [],
+      "sha256": null,
+      "size": null,
+      "licence": "Apache-2.0 (Tesseract OCR engine and eng traineddata, local system install; no weights downloaded by this registry)",
+      "disclosure": "Local baseline only, not a new dependency: Tesseract is already the skill's optional OCR corroboration tool. It reads catalog corner crops of 5 frames at 360 px on the min(R,G,B) plane, binarised and upscaled, and votes advisory stamp/clean; never changes a tier or moves a file. Exists so the bakeoff flow can be measured on synthetic fixtures without downloading candidate weights. PP-OCRv5 ONNX is the OCR candidate that still needs owner consent before any download/measurement.",
+      "preprocess": {
+        "kind": "ocr",
+        "input": "corner crops (top-left, top-right, bottom-left, bottom-right) from 5 frames at 360 px width, min(R,G,B) plane",
+        "corners": ["top-left", "top-right", "bottom-left", "bottom-right"],
+        "max_frames": 5,
+        "width": 360,
+        "upscale": 3,
+        "bright_threshold": 200,
+        "psm": ["11", "6"],
+        "match": "catalog literal texts via social_stamp.ocr_match (placeholders and bare @handles never name a platform)"
+      },
+      "source": "local tesseract 5.x (system package); consulted 2026-12-23"
+    },
+    {
+      "name": "pp-ocrv5-mobile-det-onnx",
+      "role": "uncertain-corner-ocr-candidate",
+      "default": false,
+      "status": "planned",
+      "backend": "ppocr-onnx",
+      "local": false,
+      "filename": "inference.onnx",
+      "urls": ["https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/e6f4fa85f00e168c862bc462aebca69eef9b3d3d/inference.onnx"],
+      "sha256": "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0b75f597b6e61d",
+      "size": 4826518,
+      "licence": "Apache-2.0 (PaddlePaddle PP-OCRv5 mobile det)",
+      "disclosure": "Official PP-OCRv5 mobile text-detection ONNX, Apache-2.0, 4.8 MB. No runner implemented in social_bakeoff.py yet: PP-OCRv5 needs det pre/post-processing plus the rec model and CTC decode; it is listed and pinned so a future consented evaluation can run without re-researching URLs/licence. Not downloaded, not measured; no default change.",
+      "preprocess": {
+        "kind": "ocr-detect",
+        "input": "RGB image (dynamic size; PP-OCRv5 mobile det pipeline)",
+        "pair": "pp-ocrv5-mobile-rec-onnx",
+        "notes": "PaddleOCR DB detection + crop + rec CTC decode; runner pending"
+      },
+      "source": "Hugging Face PaddlePaddle/PP-OCRv5_mobile_det_onnx @e6f4fa85f00e168c862bc462aebca69eef9b3d3d (consulted 2026-12-23)"
+    },
+    {
+      "name": "pp-ocrv5-mobile-rec-onnx",
+      "role": "uncertain-corner-ocr-candidate",
+      "default": false,
+      "status": "planned",
+      "backend": "ppocr-onnx",
+      "local": false,
+      "filename": "inference.onnx",
+      "urls": ["https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_rec_onnx/resolve/ed152b8b495f84de93cda5709d768548a9127622/inference.onnx"],
+      "sha256": "da72dc72ca4dc220df0dfde68c1dedc31c58d3e76a25871122e5056227d50092",
+      "size": 16534782,
+      "licence": "Apache-2.0 (PaddlePaddle PP-OCRv5 mobile rec)",
+      "disclosure": "Official PP-OCRv5 mobile text-recognition ONNX, Apache-2.0, 16.5 MB (inference.yml carries the character dictionary). Needs the det model and a OCR pipeline runner before it can be used by this harness; not downloaded, not measured.",
+      "preprocess": {
+        "kind": "ocr-recognize",
+        "input": "text-line crops from the det stage (dynamic width; 48 px height typical)",
+        "pair": "pp-ocrv5-mobile-det-onnx",
+        "notes": "CTC decode with the dictionary in inference.yml; runner pending"
+      },
+      "source": "Hugging Face PaddlePaddle/PP-OCRv5_mobile_rec_onnx @ed152b8b495f84de93cda5709d768548a9127622 (consulted 2026-12-23)"
+    },
+    {
+      "name": "beanyzoldyck-tiktok-watermark-yolo",
+      "role": "tiktok-watermark-detector-candidate",
+      "default": false,
+      "status": "requires-export",
+      "backend": "ultralytics-yolo",
+      "local": false,
+      "filename": "tiktok_wm_best.pt",
+      "urls": ["https://huggingface.co/beanyzoldyck/tiktok-watermark-yolo/resolve/d0f7c14a896a2ddba6072124759d8b0971055ffc/tiktok_wm_best.pt"],
+      "sha256": "fd972625755ce5c6620ff50b4c3183bcc10b86ac4615d3af47c5b0d236cbf53d",
+      "size": 5471770,
+      "licence": "MIT tag on the HF repo, but base_model is ultralytics/yolo11n and Ultralytics YOLO code/weights are AGPL-3.0 upstream (licence caveat; verify before any adoption)",
+      "disclosure": "YOLO11n single-class TikTok-watermark detector, 640 px, PyTorch .pt only (5.5 MB) - needs ONNX export and ultralytics/torch to run; not usable by this harness yet. TikTok-only, 23 downloads at consult time, no independent validation. Not downloaded, not measured; rejected for integration until the licence chain and a synthetic/owner measurement justify it.",
+      "preprocess": {
+        "kind": "detector",
+        "input": "640x640 RGB letterbox, single class TikTok watermark",
+        "architecture": "YOLO11n fine-tune (ultralytics/yolo11n)",
+        "format": "PyTorch .pt; ONNX export required"
+      },
+      "source": "Hugging Face beanyzoldyck/tiktok-watermark-yolo @d0f7c14a896a2ddba6072124759d8b0971055ffc (consulted 2026-12-23)"
+    },
+    {
+      "name": "corzent-yolo11x-watermark",
+      "role": "generic-watermark-detector-candidate",
+      "default": false,
+      "status": "requires-export",
+      "backend": "ultralytics-yolo",
+      "local": false,
+      "filename": "best.pt",
+      "urls": ["https://huggingface.co/corzent/yolo11x_watermark_detection/resolve/796a3b58a1121f20c5976d59314baea3db659a66/best.pt"],
+      "sha256": "6ac71b6ab8db27ec7928b5176e60a359c65e1579a5c1d58cf2f98df30cf3085e",
+      "size": 114434898,
+      "licence": "MIT tag on the HF repo, but the card also says research/educational purposes only; base fancyfeast/joycaption-watermark-detection + Ultralytics YOLO11x AGPL-3.0 caveat",
+      "disclosure": "Generic watermark/logo detector, YOLO11x, 1280 px input, 114 MB .pt only (needs ONNX export + ultralytics/torch). Large backbone, no social-network class, card reports private-dataset metrics that are not comparable here. Not downloaded, not measured; rejected for integration.",
+      "preprocess": {
+        "kind": "detector",
+        "input": "1280x1280 RGB, watermark/logo boxes",
+        "architecture": "YOLO11x fine-tune (fancyfeast/joycaption-watermark-detection base)",
+        "format": "PyTorch .pt; ONNX export required"
+      },
+      "source": "Hugging Face corzent/yolo11x_watermark_detection @796a3b58a1121f20c5976d59314baea3db659a66 (consulted 2026-12-23)"
+    },
+    {
+      "name": "ayan4m1-yolo11-watermark-onnx",
+      "role": "generic-watermark-detector-isolated-eval",
+      "default": false,
+      "status": "isolated-evaluation-only",
+      "backend": "onnx-yolo",
+      "local": false,
+      "filename": "onnx/model.onnx",
+      "urls": ["https://huggingface.co/ayan4m1/Watermark-Detection-YOLO11-ONNX/resolve/7ff5f79c5d6c2b72b5be446eff47c7e2c4eede13/onnx/model.onnx"],
+      "sha256": "f3638870eedb2ac4ea202d25da35ac2ae520ba33d572479d1d9cfc671aaa253e",
+      "size": 11068970,
+      "licence": "AGPL-3.0 (base_model Ultralytics/YOLO11); isolated evaluation only, never integrated into the skill",
+      "disclosure": "Generic visible-watermark YOLO11 fine-tune ONNX (11 MB, 640 px, transformers.js preprocessor), dataset bastienp/visible-watermark-pita. AGPL-3.0: per the card, only isolated evaluation (never shipped/integrated); generic 'watermark present', no network identity. No runner implemented in this harness; not downloaded, not measured.",
+      "preprocess": {
+        "kind": "detector",
+        "input": "RGB image, transformers.js preprocessor (letterbox 640)",
+        "architecture": "YOLO11 fine-tune; output [1, 5, N] boxes + watermark probability (threshold 0.5 per card)",
+        "format": "ONNX (also fp16); runner pending"
+      },
+      "source": "Hugging Face ayan4m1/Watermark-Detection-YOLO11-ONNX @7ff5f79c5d6c2b72b5be446eff47c7e2c4eede13 (consulted 2026-12-23)"
+    },
+    {
+      "name": "pddlyp-dcd-watermark",
+      "role": "rejected-unlicensed",
+      "default": false,
+      "status": "rejected-license",
+      "backend": null,
+      "local": false,
+      "filename": null,
+      "urls": [],
+      "sha256": null,
+      "size": null,
+      "licence": "none listed on the Hugging Face repo (rejected)",
+      "disclosure": "Rejected without evaluation: no licence is listed, so it must not be downloaded or used. Listed only so the rejection is recorded in the registry.",
+      "preprocess": {"kind": "unknown"},
+      "source": "Hugging Face pddlyp/dcd_watermark (consulted 2026-12-23)"
+    },
+    {
+      "name": "siglip2-base-patch16-224",
+      "role": "uncertain-corner-embedding-candidate",
+      "default": false,
+      "status": "no-onnx",
+      "backend": "onnx-embedding",
+      "local": false,
+      "filename": "model.safetensors",
+      "urls": ["https://huggingface.co/google/siglip2-base-patch16-224/resolve/75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2/model.safetensors"],
+      "sha256": "612923381c76ec5a9bed335d1c48827e3f2e506ac31b044b63b2031fadee6a0b",
+      "size": 1500800904,
+      "licence": "Apache-2.0 (google/siglip2-base-patch16-224)",
+      "disclosure": "Apache-2.0 vision encoder, 1.5 GB safetensors only - no ONNX in the official repo, so it needs an export plus a corner-crop-to-wordmark similarity design before it can be measured. Not downloaded, not measured; too heavy for an opt-in pass until a smaller export is justified.",
+      "preprocess": {
+        "kind": "embedding",
+        "input": "224x224 RGB, SigLIP2 normalization",
+        "architecture": "SigLIP2 base patch16-224",
+        "format": "safetensors only (no ONNX committed)"
+      },
+      "source": "Hugging Face google/siglip2-base-patch16-224 @75de2d55ec2d0b4efc50b3e9ad70dba96a7b2fa2 (consulted 2026-12-23)"
+    },
+    {
+      "name": "dinov2-small",
+      "role": "uncertain-corner-embedding-candidate",
+      "default": false,
+      "status": "no-onnx",
+      "backend": "onnx-embedding",
+      "local": false,
+      "filename": "model.safetensors",
+      "urls": ["https://huggingface.co/facebook/dinov2-small/resolve/ed25f3a31f01632728cabb09d1542f84ab7b0056/model.safetensors"],
+      "sha256": "ae1e99fcefd534ed978cdeb8326f08030c96e28b7a81ffcbc98a857c84d14be1",
+      "size": 88249960,
+      "licence": "Apache-2.0 (facebook/dinov2-small)",
+      "disclosure": "Apache-2.0 ViT-small image embeddings, 88 MB safetensors only - no official ONNX, needs export and a similarity scorer against rendered wordmarks. Not downloaded, not measured; experimental only.",
+      "preprocess": {
+        "kind": "embedding",
+        "input": "224x224 RGB, DINOv2 normalization",
+        "architecture": "DINOv2 ViT-S/14",
+        "format": "safetensors (also pytorch_model.bin); no ONNX committed"
+      },
+      "source": "Hugging Face facebook/dinov2-small @ed25f3a31f01632728cabb09d1542f84ab7b0056 (consulted 2026-12-23)"
+    },
+    {
+      "name": "owlv2-base-patch16-ensemble-onnx",
+      "role": "open-vocabulary-detector-candidate",
+      "default": false,
+      "status": "planned",
+      "backend": "owlv2-onnx",
+      "local": false,
+      "filename": "onnx/model_int8.onnx",
+      "urls": ["https://huggingface.co/onnx-community/owlv2-base-patch16-ensemble-ONNX/resolve/7516a13d8548c538079085d51907b8921e490dc8/onnx/model_int8.onnx"],
+      "sha256": "e9cc288738a96a5a9b730801f622b2e1a531ed2a93d02dd1227a4d35fd9690c6",
+      "size": 163173570,
+      "licence": "Apache-2.0 (google/owlv2-base-patch16-ensemble base; onnx-community conversion)",
+      "disclosure": "Apache-2.0 open-vocabulary detector ONNX (int8 163 MB; fp16 307 MB/fp32 614 MB also in repo). Could query 'TikTok logo' / 'Kwai logo' but needs a two-stage processor/text tokenizer and a runner; too large as a first opt-in pass. Not downloaded, not measured.",
+      "preprocess": {
+        "kind": "zero-shot-detector",
+        "input": "RGB image + text prompt (e.g. 'TikTok logo', 'Kwai logo')",
+        "architecture": "OWLv2 base patch16 ensemble",
+        "format": "ONNX int8 (runner pending)"
+      },
+      "source": "Hugging Face onnx-community/owlv2-base-patch16-ensemble-ONNX @7516a13d8548c538079085d51907b8921e490dc8 (consulted 2026-12-23)"
+    }
+  ]
+}

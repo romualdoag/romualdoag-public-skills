@@ -140,6 +140,7 @@ def part1():
                 "test_cross_root.py", "test_rollback_guard.py", "test_path_guards.py",
                 "test_sec_core.py", "test_path_alias.py", "test_calibrate.py",
                 "test_cache_identity.py", "test_social_stamp.py",
+                "test_social_bakeoff_630.py",
                 "test_audio_memory.py", "test_video_passes.py",
                 "test_manifest_vanished.py", "test_storage_move.py",
                 "test_delete_defaults.py", "test_repair_backup.py",

@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 and ffmpeg/ffprobe (with libx264); optional exiftool (recommended), mediainfo, untrunc, PhotoRec/TestDisk, ddrescue, jpeginfo, pngcheck, heic-decode capability (scripts/check_prereqs.sh checks them). --apple check needs macOS + swift.
 metadata:
   author: romualdoag
-  version: "2.0.2"
+  version: "2.0.3"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
