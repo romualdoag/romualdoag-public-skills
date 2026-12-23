@@ -645,31 +645,123 @@ class _Group:
 
 
 class ReviewState:
-    def __init__(self, items, labels_path, profile, voted):
+    def __init__(self, items, labels_path, profile, voted, learn_model=None,
+                 learn_plan=None, learn_near_dup=False, learn_dup_distance=None):
         self.items = items
         self.labels_path = labels_path
         self.profile = profile
         self.lock = threading.Lock()
         self.voted = dict(voted)  # normkey -> label (resume + this session)
+        self.learn_model = learn_model
+        self.learn_near_dup = bool(learn_near_dup)
+        self.learn_dup_distance = learn_dup_distance
+        self.learn_scores = {}
+        self.dup_groups_by_index = {}
+        self.dup_group_list = []
+        if profile == "sensitive" and (learn_model is not None or self.learn_near_dup):
+            import learn_review as lr
+            plan_by_key = {}
+            if learn_plan:
+                plan_by_key = lr.plan_units_by_path(learn_plan)
+            if learn_model is not None:
+                for i, it in enumerate(items):
+                    unit = plan_by_key.get(lr._key(it["path"]))
+                    score = lr.score_review_item(learn_model, it, unit)
+                    if score is not None:
+                        self.learn_scores[i] = float(score)
+            if self.learn_near_dup:
+                probe = []
+                for it in items:
+                    unit = plan_by_key.get(lr._key(it["path"]))
+                    sha = lr.content_hash(unit) if unit else None
+                    probe.append({"path": it["path"], "sha256": sha})
+                threshold = (lr.NEAR_DUP_DISTANCE if learn_dup_distance is None
+                             else int(learn_dup_distance))
+                groups = lr.group_near_duplicates(probe, threshold=threshold)
+                self.dup_group_list = groups
+                for g in groups:
+                    for idx in g["members"]:
+                        self.dup_groups_by_index[idx] = g["key"]
 
     def _order(self, indexed):
         if self.profile == "sensitive":
+            if self.learn_model is not None:
+                def learn_key(q):
+                    score = self.learn_scores.get(q["index"])
+                    return (0 if score is not None else 1,
+                            -(score if score is not None else 0.0),
+                            _sens_sort_key(self.items[q["index"]]))
+                return sorted(indexed, key=learn_key)
             return sorted(indexed,
                           key=lambda q: _sens_sort_key(self.items[q["index"]]))
         return sorted(indexed, key=lambda q: (q["index"],))
 
     def remaining(self):
-        """Unlabelled items (sensitive: most divergent first)."""
+        """Unlabelled items (sensitive: most divergent first; opt-in re-rank)."""
         with self.lock:
             out = []
             for i, it in enumerate(self.items):
                 if normkey(it["path"]) not in self.voted:
-                    out.append({"index": i,
-                                "name": os.path.basename(it["path"]),
-                                "kind": media_kind(it["path"]),
-                                "group": group_of(self.profile, it),
-                                "meta": meta_of(self.profile, it)})
+                    row = {"index": i,
+                           "name": os.path.basename(it["path"]),
+                           "kind": media_kind(it["path"]),
+                           "group": group_of(self.profile, it),
+                           "meta": meta_of(self.profile, it)}
+                    if self.profile == "sensitive" and self.learn_model is not None \
+                            and i in self.learn_scores:
+                        row["learn_score"] = round(self.learn_scores[i], 6)
+                    if self.profile == "sensitive" and self.learn_near_dup \
+                            and i in self.dup_groups_by_index:
+                        row["dup_group"] = self.dup_groups_by_index[i]
+                    out.append(row)
         return self._order(out)
+
+    def dup_groups(self):
+        """Near-duplicate groups (advisory grouping only; no auto-labels)."""
+        if self.profile != "sensitive" or not self.learn_near_dup:
+            return []
+        with self.lock:
+            labelled = set(self.voted)
+            out = []
+            for g in self.dup_group_list:
+                members = [{"index": idx,
+                            "name": os.path.basename(self.items[idx]["path"])}
+                           for idx in g["members"]]
+                remaining = sum(
+                    1 for idx in g["members"]
+                    if normkey(self.items[idx]["path"]) not in labelled)
+                out.append({"key": g["key"], "title": "Similares",
+                            "total": len(g["members"]), "remaining": remaining,
+                            "members": members})
+            return out
+
+    def vote_dup_group(self, group, label):
+        """Explicit one-click group vote (never automatic, never safe-copied)."""
+        if self.profile != "sensitive" or not self.learn_near_dup:
+            return False, "near-duplicate grouping is off"
+        vocab = PROFILE_LABELS[self.profile].LABELS
+        if label not in vocab:
+            return False, "label must be one of %s" % (list(vocab),)
+        group_entry = next((g for g in self.dup_group_list
+                            if g["key"] == group), None)
+        if group_entry is None:
+            return False, "unknown duplicate group %r" % (group,)
+        with self.lock:
+            targets = [self.items[idx] for idx in group_entry["members"]
+                       if normkey(self.items[idx]["path"]) not in self.voted]
+            applied = 0
+            try:
+                self._append_locked(
+                    [label_row(self.profile, it, label) for it in targets])
+                for it in targets:
+                    self.voted[normkey(it["path"])] = label
+                    applied += 1
+            except OSError as exc:
+                return False, {"applied": applied,
+                               "error": "cannot append to labels.csv: %s" % exc}
+            labelled, total = self._counts_locked()
+        return True, {"applied": applied, "labelled": labelled, "total": total,
+                      "saved_in": self.labels_path}
 
     def counts(self):
         with self.lock:
@@ -802,11 +894,12 @@ class ReviewState:
 
 # ---- HTTP ------------------------------------------------------------------
 
-def build_page(profile, token):
+def build_page(profile, token, learn=False):
     """Single inline HTML document (no external requests of any kind).
 
     The page carries the per-run CSRF token; fetch() echoes it on every POST
-    via the X-Review-Token header.
+    via the X-Review-Token header.  `learn` appends the opt-in near-duplicate
+    group section (sensitive profile only); default output is unchanged.
     """
     prof = PROFILE_LABELS[profile]
     yes, no = prof.BUTTONS
@@ -971,12 +1064,58 @@ loadGroups();
     # Placeholder substitution (never % formatting: the CSS carries % signs).
     # Titles/buttons are server-side constants, never user input; the per-item
     # name/meta travel via textContent only, so no markup is ever evaluated.
-    return (page.replace("@@TITLE@@", prof.TITLE)
+    page = (page.replace("@@TITLE@@", prof.TITLE)
                 .replace("@@YES@@", yes)
                 .replace("@@NO@@", no)
                 .replace("@@YESJS@@", json.dumps(prof.LABELS[0]))
                 .replace("@@NOJS@@", json.dumps(prof.LABELS[1]))
                 .replace("@@TOKENJS@@", json.dumps(token)))
+    if learn:
+        page = page.replace("</body>", DUP_GROUP_PAGE + "\n</body>")
+    return page
+
+
+DUP_GROUP_PAGE = """
+<h2>Similares (quase duplicados)</h2>
+<p style="color:#999">Agrupamento só para revisão em um clique: nada é rotulado automaticamente e um veredicto "não sensível" nunca é copiado para um similar. Rotular o grupo abaixo é uma ação explícita sua.</p>
+<div id="dupgroups"></div>
+<script>
+async function loadDupGroups() {
+  const r = await (await fetch("/api/dup_groups")).json();
+  const box = document.getElementById("dupgroups");
+  box.textContent = "";
+  (r.groups || []).forEach(function (g) {
+    const div = document.createElement("div");
+    div.style.cssText = "border:1px solid #444;padding:.5em 1em;margin:.4em 0";
+    const head = document.createElement("b");
+    head.textContent = g.title + " " + g.key + " — restam " + g.remaining + " de " + g.total;
+    div.appendChild(head);
+    div.appendChild(document.createElement("br"));
+    function btn(text, fn, disabled) {
+      const b = document.createElement("button");
+      b.textContent = text;
+      b.disabled = !!disabled;
+      b.onclick = fn;
+      div.appendChild(b);
+      return b;
+    }
+    btn("ver exemplos", function () { showDupExample(g.key); }, g.remaining === 0);
+    btn(YES + " (grupo explícito)", function () { voteDupGroup(g.key, YES); }, g.remaining === 0);
+    btn(NO + " (grupo explícito)", function () { voteDupGroup(g.key, NO); }, g.remaining === 0);
+    box.appendChild(div);
+  });
+}
+async function voteDupGroup(key, label) {
+  await fetch("/api/vote_dup_group", postOpts({group: key, label: label}));
+  loadQueue(); loadGroups(); loadDupGroups();
+}
+function showDupExample(key) {
+  const i = queue.findIndex(function (q) { return q.dup_group === key; });
+  if (i >= 0) { pos = i; render(); document.getElementById("stage").scrollIntoView(); }
+}
+loadDupGroups();
+</script>
+"""
 
 
 class ReviewServer(ThreadingHTTPServer):
@@ -1048,7 +1187,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def _page(self):
         token = getattr(self.server, "token", "") or ""
-        body = build_page(self._state().profile, token).encode("utf-8")
+        body = build_page(self._state().profile, token,
+                          learn=self._state().learn_near_dup).encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
@@ -1069,6 +1209,12 @@ class Handler(BaseHTTPRequestHandler):
                                "remaining": state.remaining()})
         if parts.path == "/api/groups":
             return self._json({"groups": self._state().group_info()})
+        if parts.path == "/api/dup_groups":
+            if not self._state().learn_near_dup:
+                return self._json({"error": "not found"}, 404)
+            if not self._host_ok():
+                return self._json({"error": "bad host"}, 403)
+            return self._json({"groups": self._state().dup_groups()})
         if parts.path == "/media":
             try:
                 idx = int(parse_qs(parts.query).get("i", [""])[0])
@@ -1103,7 +1249,11 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         parts = urlsplit(self.path)
-        if parts.path not in ("/api/stop", "/api/vote", "/api/vote_group"):
+        if parts.path == "/api/vote_dup_group":
+            if not self._state().learn_near_dup:
+                return self._json({"error": "not found"}, 404)
+        if parts.path not in ("/api/stop", "/api/vote", "/api/vote_group",
+                              "/api/vote_dup_group"):
             return self._json({"error": "not found"}, 404)
         if not self._host_ok():
             return self._json({"error": "bad host"}, 403)
@@ -1143,6 +1293,23 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"error": info.get("error"),
                                    "applied": info.get("applied")}, 500)
             return self._json({"error": info}, 422)
+        if parts.path == "/api/vote_dup_group":
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+                payload = json.loads(self.rfile.read(length).decode("utf-8") or "{}")
+            except (ValueError, UnicodeDecodeError):
+                return self._json({"error": "bad json"}, 400)
+            if not isinstance(payload.get("group"), str):
+                return self._json({"error": "group must be a string"}, 422)
+            ok, info = self._state().vote_dup_group(payload.get("group"),
+                                                    payload.get("label"))
+            if ok:
+                return self._json({"ok": True, "applied": info["applied"],
+                                   "detail": info})
+            if isinstance(info, dict):
+                return self._json({"error": info.get("error"),
+                                   "applied": info.get("applied")}, 500)
+            return self._json({"error": info}, 422)
         return self._json({"error": "not found"}, 404)
 
 
@@ -1174,6 +1341,17 @@ def build_parser():
                     help="local port (default: 0 = picked by the OS)")
     ap.add_argument("--no-browser", action="store_true",
                     help="print the URL instead of opening the browser")
+    ap.add_argument("--learn-model",
+                    help="opt-in (sensitive profile): local learn-review model "
+                         "JSON to re-rank the queue; re-rank only, never changes tiers")
+    ap.add_argument("--learn-plan",
+                    help="optional plan.json joined by path for cached "
+                         "embeddings/content hashes")
+    ap.add_argument("--learn-near-dup", action="store_true",
+                    help="opt-in (sensitive profile): group near-duplicates "
+                         "(pHash/dHash) for explicit one-click review")
+    ap.add_argument("--learn-dup-distance", type=int,
+                    help="near-duplicate Hamming distance threshold (0..64; default 8)")
     return ap
 
 
@@ -1208,7 +1386,34 @@ def main(argv=None):
         print("review_ui: nothing to review (%d item(s), all already in %s)."
               % (len(items), args.out))
         return 0
-    state = ReviewState(items, os.path.abspath(args.out), name, voted)
+    learn_model = None
+    learn_plan = None
+    if args.learn_model or args.learn_plan or args.learn_near_dup \
+            or args.learn_dup_distance is not None:
+        if name != "sensitive":
+            print("review_ui: error: --learn-* flags are only valid for the "
+                  "sensitive profile", file=sys.stderr)
+            return 2
+        if args.learn_dup_distance is not None and not args.learn_near_dup:
+            print("review_ui: error: --learn-dup-distance requires --learn-near-dup",
+                  file=sys.stderr)
+            return 2
+        try:
+            import learn_review as lr
+            if args.learn_model:
+                learn_model = lr.load_model(args.learn_model)
+            if args.learn_plan:
+                learn_plan = lr.load_plan(args.learn_plan)
+            if args.learn_dup_distance is not None and \
+                    not (0 <= args.learn_dup_distance <= 64):
+                raise ValueError("--learn-dup-distance must be in 0..64")
+        except (ImportError, OSError, ValueError) as exc:
+            print("review_ui: error: %s" % exc, file=sys.stderr)
+            return 2
+    state = ReviewState(items, os.path.abspath(args.out), name, voted,
+                        learn_model=learn_model, learn_plan=learn_plan,
+                        learn_near_dup=args.learn_near_dup,
+                        learn_dup_distance=args.learn_dup_distance)
     try:
         server = serve(state, args.port)
     except OSError as exc:
