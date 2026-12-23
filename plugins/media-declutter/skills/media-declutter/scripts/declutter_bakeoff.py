@@ -130,13 +130,18 @@ def normalize_preprocess(pre):
 
 def fit_recipe(size, fit, resample):
     flags = "bicubic" if resample == "bicubic" else "bilinear"
+    # format=rgb24 BEFORE pad/crop so odd-dimension 4:2:0 JPEGs do not fail
+    # chroma-subsampling constraints; pad is centred (letterbox).
+    prefix = "format=rgb24,"
     if fit == "center_crop":
-        return ("scale=%d:%d:force_original_aspect_ratio=increase:flags=%s,"
-                "crop=%d:%d,format=rgb24" % (size, size, flags, size, size))
+        return (prefix + "scale=%d:%d:force_original_aspect_ratio=increase:"
+                "flags=%s,crop=%d:%d,format=rgb24"
+                % (size, size, flags, size, size))
     if fit == "pad_square":
-        return ("pad=w='max(iw,ih)':h='max(iw,ih)':x=0:y=0:color=black,"
+        return (prefix + "pad=w='max(iw,ih)':h='max(iw,ih)':"
+                "x='(ow-iw)/2':y='(oh-ih)/2':color=black,"
                 "scale=%d:%d:flags=%s,format=rgb24" % (size, size, flags))
-    return "scale=%d:%d:flags=%s,format=rgb24" % (size, size, flags)
+    return prefix + "scale=%d:%d:flags=%s,format=rgb24" % (size, size, flags)
 
 
 def decode_raw(path, size, fit="center_crop", resample="bilinear", timeout=120):
@@ -292,13 +297,62 @@ def embedding_from_output(output, np=None):
     return normalize_vec(vals)
 
 
-def text_area_ratio(output, threshold=0.3):
-    """Fraction of the text-detector probability map above threshold (0..1)."""
+def pick_output_index(sess, preferred_substrings):
+    """Pick the session output whose name matches a preferred substring.
+
+    Vision exports often expose last_hidden_state and the projected embedding;
+    the projected embedding is the one in text-vector space.  Falls back to
+    output 0 when no name matches.
+    """
+    outs = list(sess.get_outputs() or [])
+    prefs = tuple(p.lower() for p in preferred_substrings)
+    for i, out in enumerate(outs):
+        name = str(getattr(out, "name", out) or "").lower()
+        if any(p in name for p in prefs):
+            return i
+    return 0
+
+
+def probe_size(path, timeout=30):
+    """(width, height) of the first media stream via ffprobe, or None."""
+    try:
+        p = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=width,height", "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    for line in (p.stdout or "").splitlines():
+        parts = [x.strip() for x in line.split(",")]
+        if len(parts) >= 2:
+            try:
+                w, h = int(parts[0]), int(parts[1])
+            except ValueError:
+                continue
+            if w > 0 and h > 0:
+                return w, h
+    return None
+
+
+def text_area_ratio(output, threshold=0.3, content_fraction=1.0):
+    """Fraction of the text-detector probability map above threshold (0..1).
+
+    `content_fraction` (default 1.0) rescales the denominator for letterboxed
+    pad_square inputs so padding bars do not dilute the text-area feature.
+    """
     vals = _flatten_floats(output)
     if any(v < 0.0 or v > 1.0 for v in vals):
         vals = [1.0 / (1.0 + math.exp(-max(-50.0, min(50.0, v)))) for v in vals]
     hits = sum(1 for v in vals if v >= float(threshold))
-    return round(hits / float(len(vals)), 6)
+    ratio = hits / float(len(vals))
+    frac = float(content_fraction)
+    if not (0.0 < frac <= 1.0):
+        raise ValueError("content_fraction must be in (0, 1]")
+    if frac < 1.0:
+        ratio = min(1.0, ratio / frac)
+    return round(ratio, 6)
 
 
 def cues_score(row):
@@ -434,7 +488,7 @@ def load_labels(path):
         fh = open(path, newline="", encoding="utf-8-sig")
     except OSError as exc:
         raise ValueError("cannot read labels: %s" % exc)
-    rows, unlabelled = [], 0
+    rows, unlabelled, seen = [], 0, {}
     with fh:
         reader = csv.DictReader(fh)
         fields = reader.fieldnames or []
@@ -451,6 +505,11 @@ def load_labels(path):
             if raw not in ("keep", "junk"):
                 raise ValueError("labels row %d has unknown label %r (use keep/junk)"
                                  % (lineno, raw[:30]))
+            k = ml.norm_path_key(p)
+            if k in seen:
+                raise ValueError("labels row %d repeats a path already labelled "
+                                 "on row %d" % (lineno, seen[k]))
+            seen[k] = lineno
             rows.append({"path": p, "label": raw,
                          "class": (row.get("class") or "").strip(),
                          "subclass": (row.get("subclass") or "").strip(),
@@ -543,20 +602,29 @@ def run_embedding(sess, np, pre, path, fit_override=None, timeout=120):
     raw = decode_raw(path, pre["size"], fit, pre["resample"], timeout=timeout)
     x = raw_to_numpy(np, raw, pre["size"], pre)
     input_name = sess.get_inputs()[0].name
-    out = sess.run(None, {input_name: x})[0]
+    outputs = sess.run(None, {input_name: x})
+    idx = pick_output_index(
+        sess, ("image_embeds", "pooler_output", "sentence_embedding", "embedding"))
+    out = outputs[idx] if idx < len(outputs) else outputs[0]
     return embedding_from_output(out, np)
 
 
-def run_text_ratio(sess, pre, path, timeout=120):
-    raw = decode_raw(path, pre["size"], pre["fit"], pre["resample"], timeout=timeout)
-    try:
-        import numpy as np
-    except ImportError as exc:
-        raise RuntimeError("numpy missing (%s); %s" % (exc, VENV_RECIPE))
+def run_text_ratio(sess, np, pre, path, fit_override=None, timeout=120):
+    fit = fit_override or pre["fit"]
+    raw = decode_raw(path, pre["size"], fit, pre["resample"], timeout=timeout)
     x = raw_to_numpy(np, raw, pre["size"], pre)
     input_name = sess.get_inputs()[0].name
-    out = sess.run(None, {input_name: x})[0]
-    return text_area_ratio(out, pre.get("threshold", 0.3))
+    outputs = sess.run(None, {input_name: x})
+    idx = pick_output_index(sess, ("det", "prob", "predict"))
+    out = outputs[idx] if idx < len(outputs) else outputs[0]
+    content_fraction = 1.0
+    if fit == "pad_square":
+        geom = probe_size(path)
+        if geom:
+            w, h = geom
+            side = float(max(w, h))
+            content_fraction = (float(w) * float(h)) / (side * side)
+    return text_area_ratio(out, pre.get("threshold", 0.3), content_fraction)
 
 
 def _parse_modes(text):
@@ -760,6 +828,10 @@ def main(argv=None):
                     raise ValueError("unknown text model %r" % a.text_model)
                 if tentry.get("status", "ready") != "ready":
                     raise ValueError("text model %r is not runnable" % a.text_model)
+                if tentry.get("role") != "text-detector":
+                    raise ValueError("text model %r has role %r, expected "
+                                     "text-detector" % (a.text_model,
+                                                        tentry.get("role")))
                 tok, twhy = dfm.cached_ok(mdir, tentry)
                 if not tok:
                     raise ValueError("text model %r not cached (%s); fetch after "
@@ -785,6 +857,8 @@ def main(argv=None):
 
         # ---- score every item independently (never by phash group) ----
         rows = []
+        scored_items = []
+        skipped_items = 0
         timings = {"embed_ms": [], "text_ms": []}
         for it in items:
             p = it["path"]
@@ -792,34 +866,46 @@ def main(argv=None):
                    "text_ratio": None, "combined": None}
             if "cues" in modes:
                 row["cues"] = cues_score(it) if it.get("class") else None
-            if a.mock:
-                if need_zero:
-                    emb = _mock_lookup(mock.get("embeddings", {}), p, "embeddings")
-                    t0 = time.perf_counter()
-                    probs = zero_shot_probabilities(emb, vectors)
-                    timings["embed_ms"].append((time.perf_counter() - t0) * 1000.0)
-                    row["zero_shot"] = junk_score_from_probs(probs)
-                if need_text:
-                    tr_map = mock.get("text_ratio") or {}
-                    row["text_ratio"] = float(_mock_lookup(tr_map, p, "text_ratio"))
-            else:
-                if need_zero:
-                    t0 = time.perf_counter()
-                    emb = run_embedding(sess, np, pre, p)
-                    probs = zero_shot_probabilities(emb, vectors)
-                    timings["embed_ms"].append((time.perf_counter() - t0) * 1000.0)
-                    row["zero_shot"] = junk_score_from_probs(probs)
-                if need_text:
-                    t0 = time.perf_counter()
-                    if text_sess is not None:
-                        row["text_ratio"] = run_text_ratio(text_sess, text_pre, p)
-                    else:
-                        raise ValueError("zero_shot+text_ratio needs a text model")
-                    timings["text_ms"].append((time.perf_counter() - t0) * 1000.0)
-            if row["zero_shot"] is not None and row["text_ratio"] is not None:
-                row["combined"] = combined_score(row["zero_shot"],
-                                                 row["text_ratio"], a.alpha)
+            try:
+                if a.mock:
+                    if need_zero:
+                        emb = _mock_lookup(mock.get("embeddings", {}), p, "embeddings")
+                        t0 = time.perf_counter()
+                        probs = zero_shot_probabilities(emb, vectors)
+                        timings["embed_ms"].append((time.perf_counter() - t0) * 1000.0)
+                        row["zero_shot"] = junk_score_from_probs(probs)
+                    if need_text:
+                        tr_map = mock.get("text_ratio") or {}
+                        row["text_ratio"] = float(_mock_lookup(tr_map, p, "text_ratio"))
+                else:
+                    if need_zero:
+                        t0 = time.perf_counter()
+                        emb = run_embedding(sess, np, pre, p)
+                        probs = zero_shot_probabilities(emb, vectors)
+                        timings["embed_ms"].append((time.perf_counter() - t0) * 1000.0)
+                        row["zero_shot"] = junk_score_from_probs(probs)
+                    if need_text:
+                        t0 = time.perf_counter()
+                        if text_sess is not None:
+                            row["text_ratio"] = run_text_ratio(
+                                text_sess, np, text_pre, p)
+                        else:
+                            raise ValueError("zero_shot+text_ratio needs a text model")
+                        timings["text_ms"].append((time.perf_counter() - t0) * 1000.0)
+                if row["zero_shot"] is not None and row["text_ratio"] is not None:
+                    row["combined"] = combined_score(
+                        row["zero_shot"], row["text_ratio"], a.alpha)
+            except (ValueError, RuntimeError, OSError):
+                # One placeholder/missing/undecodable/mock-missing item never
+                # aborts the whole report; it is counted as skipped (no path
+                # printed, P12).
+                skipped_items += 1
+                continue
             rows.append(row)
+            scored_items.append(it)
+        if not rows:
+            raise ValueError("all %d item(s) were skipped (missing/placeholder/"
+                             "undecodable or missing mock data)" % len(items))
 
         # Aggregate report: counts/metrics only, no paths.
         report = {
@@ -845,31 +931,38 @@ def main(argv=None):
                         "nothing propagated across a group",
             }
         mode_scores = {}
+        mode_notes = {}
         for mode in modes:
             if mode == "cues":
-                if any(r["cues"] is not None for r in rows):
-                    mode_scores[mode] = [
-                        r["cues"] if r["cues"] is not None else 0.0 for r in rows]
+                if rows and all(r["cues"] is not None for r in rows):
+                    mode_scores[mode] = [r["cues"] for r in rows]
+                else:
+                    mode_notes[mode] = ("unavailable: at least one scored item "
+                                        "has no stored class")
             elif mode == "zero_shot":
-                if any(r["zero_shot"] is not None for r in rows):
+                if rows and all(r["zero_shot"] is not None for r in rows):
                     mode_scores[mode] = [r["zero_shot"] for r in rows]
             elif mode == "zero_shot+text_ratio":
-                if any(r["combined"] is not None for r in rows):
+                if rows and all(r["combined"] is not None for r in rows):
                     mode_scores[mode] = [r["combined"] for r in rows]
+        if mode_notes:
+            report["mode_notes"] = mode_notes
+        report["skipped_items"] = skipped_items
         if a.labels:
             report["sample"] = {
-                "n": len(items),
-                "keep": sum(1 for it in items if it["label"] == "keep"),
-                "junk": sum(1 for it in items if it["label"] == "junk"),
+                "n": len(scored_items),
+                "keep": sum(1 for it in scored_items if it["label"] == "keep"),
+                "junk": sum(1 for it in scored_items if it["label"] == "junk"),
                 "unlabelled": unlabelled,
+                "skipped": skipped_items,
             }
             report["metrics"] = evaluate_modes(
-                [it["label"] for it in items], mode_scores, max_fpr=0.01,
+                [it["label"] for it in scored_items], mode_scores, max_fpr=0.01,
                 recall_floor=0.95)
             report["quality_metrics"] = ("measured on the supplied local labels; "
                                          "ranking metrics only")
         else:
-            report["sample"] = {"n": len(items)}
+            report["sample"] = {"n": len(scored_items), "skipped": skipped_items}
             report["metrics"] = None
             report["quality_metrics"] = ("pending owner labels; only aggregate "
                                          "score/latency stats reported")
@@ -905,7 +998,7 @@ def main(argv=None):
             with open(a.out, "w", encoding="utf-8") as fh:
                 json.dump(report, fh, indent=1, sort_keys=True)
                 fh.write("\n")
-    except (ValueError, RuntimeError) as exc:
+    except (ValueError, RuntimeError, OSError) as exc:
         print("declutter_bakeoff: error: %s" % exc, file=sys.stderr)
         return 1
 

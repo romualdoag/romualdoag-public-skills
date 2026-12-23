@@ -117,10 +117,12 @@ def group_paths(paths, threshold=8, luma_tolerance=24.0, hash_fn=None):
             parent[max(ri, rj)] = min(ri, rj)
 
     pairs_near = 0
+    unhashable = []
     for i in range(len(records)):
-        ri = records[i][2]
-        if ri is None:
+        if records[i][2] is None:
+            unhashable.append(i)
             continue
+        ri = records[i][2]
         for j in range(i + 1, len(records)):
             rj = records[j][2]
             if rj is None:
@@ -128,6 +130,11 @@ def group_paths(paths, threshold=8, luma_tolerance=24.0, hash_fn=None):
             if near_duplicate(ri, rj, threshold, luma_tolerance):
                 pairs_near += 1
                 union(i, j)
+    for i in unhashable[1:]:
+        # Fail-closed: items whose hash could not be computed stay in ONE
+        # unhashed group, so an unreadable/undecodable item can never be
+        # split against another unhashed item across train/test.
+        union(unhashable[0], i)
     members = {}
     for i, (_k, p, _rec) in enumerate(records):
         members.setdefault(find(i), []).append(p)

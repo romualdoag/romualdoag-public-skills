@@ -539,6 +539,11 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
     if inv_path and os.path.isdir(inv_path):
         raise RuntimeError("REFUSED: --eval-inventory %s is a folder; pass a "
                            "file path outside the library" % inv_path)
+    if inv_path and os.path.basename(inv_path) in OUT_FILES:
+        raise RuntimeError("REFUSED: --eval-inventory %s uses the name of a "
+                           "scan output (%s); choose another name such as "
+                           "inventory.csv so the plan can never be clobbered"
+                           % (inv_path, "/".join(OUT_FILES)))
     for root in roots:
         root_abs = os.path.abspath(root)
         if ml.is_in_photos_library(root_abs):

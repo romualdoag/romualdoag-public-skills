@@ -257,8 +257,31 @@ def test_pad_square_vs_center_crop(work):
           top_padded > 0, str(top_padded))
     check("640 pad-square and center-crop tensors differ",
           center != padded)
+    check("640 pad recipe converts RGB before padding (odd 4:2:0 safe)",
+          bk.fit_recipe(32, "pad_square", "bilinear").startswith("format=rgb24,")
+          and bk.fit_recipe(32, "pad_square", "bilinear").find("pad=")
+          < bk.fit_recipe(32, "pad_square", "bilinear").find("scale="))
     check("640 decode_raw refuses a missing file",
           _raises(lambda: bk.decode_raw(os.path.join(work, "no.png"), 32)))
+    # Odd dimensions (PNG always; JPEG yuvj420p via Pillow when available).
+    odd_png = os.path.join(work, "odd.png")
+    r_odd = sh(FF + ["-f", "lavfi", "-i", "testsrc2=s=641x481",
+                     "-frames:v", "1", odd_png])
+    check("640 pad_square handles odd-dimension input",
+          r_odd.returncode == 0
+          and len(bk.decode_raw(odd_png, 32, fit="pad_square")) == 32 * 32 * 3)
+    odd_ok = False
+    try:
+        from PIL import Image
+        odd_jpg = os.path.join(work, "odd_yuvj420.jpg")
+        Image.new("RGB", (641, 481), (180, 30, 30)).save(
+            odd_jpg, "JPEG", quality=90)
+        odd_ok = True
+        dec = bk.decode_raw(odd_jpg, 32, fit="pad_square")
+        check("640 pad_square handles odd-dimension 4:2:0 JPEG (format first)",
+              len(dec) == 32 * 32 * 3)
+    except ImportError:
+        check("640 odd-dimension 4:2:0 JPEG check skipped (Pillow absent)", True)
 
 
 def _raises(fn):
@@ -267,6 +290,45 @@ def _raises(fn):
     except Exception:  # noqa: BLE001
         return True
     return False
+
+
+class FakeIO:
+    def __init__(self, name):
+        self.name = name
+
+
+class FakeSess:
+    def __init__(self, outputs_meta, outputs=None):
+        self._outputs = outputs_meta
+        self.outputs = outputs if outputs is not None else [None] * len(outputs_meta)
+        self.returns = self.outputs
+
+    def get_inputs(self):
+        return [FakeIO("pixel_values")]
+
+    def get_outputs(self):
+        return self._outputs
+
+    def run(self, _names, _feed):
+        return self.returns
+
+
+class _FakeOrt:
+    def __init__(self, providers):
+        self._providers = providers
+
+    def get_available_providers(self):
+        return list(self._providers)
+
+    class SessionOptions:
+        log_severity_level = 0
+
+    class InferenceSession:
+        def __init__(self, path, opts, providers=None):
+            self._providers = list(providers or ["CPUExecutionProvider"])
+
+        def get_providers(self):
+            return list(self._providers)
 
 
 def test_scoring_math_and_ranking():
@@ -299,6 +361,51 @@ def test_scoring_math_and_ranking():
     check("640 text_area_ratio computes fraction of probability map above threshold",
           bk.text_area_ratio([[[[0.9, 0.1], [0.8, 0.2]]]], 0.3) == 0.5
           and bk.text_area_ratio([[0.9, 0.1, 0.8, 0.2]], 0.3) == 0.5)
+    check("640 text_area_ratio rescales for pad_square content fraction",
+          bk.text_area_ratio([[0.9, 0.1, 0.8, 0.2]], 0.3, 0.25) == 1.0
+          and bk.text_area_ratio([[0.9, 0.9, 0.9, 0.1]], 0.3, 0.5) == 1.0
+          and _raises(lambda: bk.text_area_ratio([0.5], 0.3, 0.0)))
+    check("640 pick_output_index selects projected embedding over hidden state",
+          bk.pick_output_index(FakeSess([FakeIO("last_hidden_state"),
+                                         FakeIO("image_embeds")]),
+                               ("image_embeds", "embedding")) == 1
+          and bk.pick_output_index(FakeSess([FakeIO("logits")]),
+                                   ("image_embeds",)) == 0)
+    fake = FakeSess([FakeIO("last_hidden_state"), FakeIO("image_embeds")],
+                    outputs=[[[9.0, 9.0]], [[3.0, 4.0]]])
+    old_decode, old_raw = bk.decode_raw, bk.raw_to_numpy
+    try:
+        bk.decode_raw = lambda *_a, **_k: b"x"
+        bk.raw_to_numpy = lambda *_a, **_k: "tensor"
+        emb = bk.run_embedding(fake, None, {"size": 32, "fit": "center_crop",
+                                            "resample": "bilinear"}, "x.jpg")
+        check("640 run_embedding uses the selected embedding output tensor",
+              len(emb) == 2 and abs(emb[0] - 0.6) < 1e-9
+              and abs(emb[1] - 0.8) < 1e-9, str(emb))
+        fake._outputs = [FakeIO("det_map")]
+        fake.returns = [[[0.9, 0.1, 0.8, 0.2]]]
+        tr = bk.run_text_ratio(fake, None,
+                               {"size": 32, "fit": "stretch",
+                                "resample": "bilinear", "threshold": 0.3}, "x.jpg")
+        check("640 run_text_ratio uses the detector output map", tr == 0.5, str(tr))
+    finally:
+        bk.decode_raw, bk.raw_to_numpy = old_decode, old_raw
+    # Fake onnxruntime module: load_session resolves CPU and refuses fake GPU.
+    fake_ort = _FakeOrt(["CPUExecutionProvider"])
+    old_mod = sys.modules.get("onnxruntime")
+    sys.modules["onnxruntime"] = fake_ort
+    try:
+        sess, used, actual = bk.load_session("fake.onnx", "cpu")
+        check("640 load_session reads back the CPU provider from a fake ORT",
+              used == "cpu" and actual == ["CPUExecutionProvider"]
+              and sess is not None)
+        check("640 load_session refuses a requested GPU provider not present",
+              _raises(lambda: bk.load_session("fake.onnx", "cuda")))
+    finally:
+        if old_mod is None:
+            sys.modules.pop("onnxruntime", None)
+        else:
+            sys.modules["onnxruntime"] = old_mod
     check("640 combined_score weights zero-shot and text ratio",
           bk.combined_score(0.8, 0.2, 0.5) == 0.5
           and bk.combined_score(0.8, 0.2, 1.0) == 0.8
@@ -420,6 +527,63 @@ def test_mock_cli_and_independence(work):
                    env=env_for(work))
     check("640 missing mock embeddings/text_ratio refused (exit 1)",
           r_missing.returncode == 1, r_missing.stderr[-300:])
+    # One bad item is skipped and counted; report still produced (no abort).
+    partial_mock = write_json(os.path.join(work, "partial_mock.json"), {
+        "vectors": vectors,
+        "embeddings": {k1: [1, 0, 0]},
+    })
+    partial_labels = os.path.join(work, "partial_labels.csv")
+    with open(partial_labels, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["path", "label", "class", "subclass", "reasons"])
+        w.writerow([k1, "keep", "keep", "", ""])
+        w.writerow([m1, "junk", "junk-candidate", "card/meme", "x"])
+    r_part = sh([sys.executable, "-I", BAKEOFF, "--mock", partial_mock,
+                 "--labels", partial_labels, "--modes", "cues,zero_shot",
+                 "--json"], env=env_for(work))
+    ok_part = r_part.returncode == 0
+    if ok_part:
+        rp = json.loads(r_part.stdout)
+        ok_part = (rp["skipped_items"] == 1 and rp["sample"]["n"] == 1
+                   and rp["sample"]["skipped"] == 1
+                   and "meme_a" not in r_part.stdout)
+    check("640 one unscorable item is skipped/counted without aborting report",
+          ok_part, (r_part.stdout or r_part.stderr)[-300:])
+    # Duplicate labels refused.
+    dup_labels = os.path.join(work, "dup_labels640.csv")
+    with open(dup_labels, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["path", "label", "class", "subclass", "reasons"])
+        w.writerow([k1, "keep", "keep", "", ""])
+        w.writerow([k1, "junk", "review", "", "x"])
+    r_dup = sh([sys.executable, "-I", BAKEOFF, "--mock", mock,
+                "--labels", dup_labels, "--json"], env=env_for(work))
+    check("640 duplicate labelled path refused (exit 1)",
+          r_dup.returncode == 1 and "repeats a path" in r_dup.stderr,
+          r_dup.stderr[-300:])
+    # Missing class -> cues mode unavailable instead of mixing 0.0 with keep.
+    noclass_labels = os.path.join(work, "noclass_labels.csv")
+    with open(noclass_labels, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["path", "label", "class", "subclass", "reasons"])
+        w.writerow([k1, "keep", "", "", ""])
+        w.writerow([m1, "junk", "", "", ""])
+    r_nc = sh([sys.executable, "-I", BAKEOFF, "--mock", mock,
+               "--labels", noclass_labels, "--modes", "cues,zero_shot",
+               "--json"], env=env_for(work))
+    ok_nc = r_nc.returncode == 0
+    if ok_nc:
+        rnc = json.loads(r_nc.stdout)
+        ok_nc = ("cues" not in rnc["metrics"]["modes"]
+                 and "cues" in (rnc.get("mode_notes") or {}))
+    check("640 cues mode omitted with note when items have no class",
+          ok_nc, (r_nc.stdout or r_nc.stderr)[-300:])
+    # Output path errors are clean exit 1 (no traceback).
+    r_outdir = sh([sys.executable, "-I", BAKEOFF, "--mock", mock, "--labels",
+                   labels, "--out", work], env=env_for(work))
+    check("640 bakeoff --out directory exits cleanly (1, no traceback)",
+          r_outdir.returncode == 1 and "Traceback" not in r_outdir.stderr,
+          r_outdir.stderr[-300:])
     # Option off / opt-in CLI and exit codes.
     r_usage = sh([sys.executable, "-I", BAKEOFF], env=env_for(work))
     check("640 bakeoff with no --model/--mock is a usage error (exit 2)",

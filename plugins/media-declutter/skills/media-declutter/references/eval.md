@@ -44,7 +44,9 @@ python3 -I scripts/declutter_eval.py --inventory inventory.csv \
   rows are not a library-rate sample.
 - The two sampling modes are **never mixed**: passing both, or `--stratum`
   with `--sample-uniform`, is a usage error (exit 2). The template is
-  deterministic for a seed.
+  deterministic for a seed. An existing `--sample-out` file is **never
+  overwritten by default** (labels are precious); pass `--force` explicitly to
+  replace it.
 - Header is the `review_ui.py` `declutter` profile protocol:
   `path,label,class,subclass,reasons`; `label` is blank and nothing is
   preselected. Label with the review UI (votes are `keep` or `junk`):
@@ -67,10 +69,14 @@ python3 -I scripts/declutter_eval.py --inventory inventory.csv \
     --labels labels.csv --seed 7 --json
 ```
 
-`--plan PLAN_DIR/plan.json` also works, but a scan plan holds candidates only
-(no keep rows), so the false-flag denominators are partial; use the private
-inventory for the real measurement. `--labels` rows must all match the
-inventory/plan (exit 1 otherwise); blank labels are counted as unlabelled.
+`--plan PLAN_DIR/plan.json` is refused with a clear error (exit 1): a scan
+plan holds candidate rows only (no keepers), so false-flag rates and junk
+recall would be degenerate (every candidate is already flagged) and uniform
+sampling would not cover keepers. Always pass the private inventory from
+`declutter_scan.py --eval-inventory`. `--labels` rows must all match the
+inventory (exit 1 otherwise); duplicate paths in labels are refused (no
+double counting / too-narrow intervals); blank labels are counted as
+unlabelled.
 
 Metrics (Wilson 95% two-sided interval on every proportion; `n=0` shows n/a):
 
@@ -81,10 +87,17 @@ Metrics (Wilson 95% two-sided interval on every proportion; `n=0` shows n/a):
 - **Junk recall** - owner `junk` rows predicted `review`/`junk-candidate`,
   and **junk precision** among flagged rows.
 - **Precision/recall per predicted class** (`keep`, `review`,
-  `junk-candidate`), one-vs-rest with owner junk as positive.
+  `junk-candidate`): precision is for the class itself (keep precision =
+  owner `keep` among predicted `keep`; flagged classes use owner `junk` as
+  positive), recall is one-vs-rest for that class, and `owner_junk_rate` is
+  always reported so the keep row is never shown inverted.
 - **Recall per junk subclass** - owner `junk` rows grouped by the subclass
   column (`screenshot`, `card/meme`, `ad`, ...); owner-junk rate per predicted
-  subclass is also reported.
+  subclass is also reported. **Caveat:** `review_ui.py` copies the predicted
+  subclass onto flagged rows, so subclass recall is optimistic/circular for
+  missed junk until the owner fills `subclass` for missed rows; owner junk
+  rows with no subclass land in `unknown`. The report carries this caveat
+  explicitly.
 
 ### Sample-size note (bound under 1%)
 
@@ -100,8 +113,11 @@ weighted to the library rate.
 `declutter_phash.py` computes a 64-bit difference hash (ffmpeg 9x8 grayscale)
 plus mean luma and clusters items whose Hamming distance is within
 `--phash-threshold` (default 8) and luma within `--luma-tolerance` (24).
-Placeholders are never read (P1); unreadable items get a unique group
-(fail-closed). The seed deterministically shuffles whole groups into train/test
+Placeholders are never read (P1). Unreadable/unhashed items are placed
+together in **one** fail-closed unhashed group (so identical unreadable items
+can never land on opposite sides of the split); the report shows the count as
+`unhashed grouped`. The seed deterministically shuffles whole groups into
+train/test
 (`--test-fraction`, default 0.3); `group_integrity` must be true (no group
 crosses the split). The report shows all, train and test metrics; use test
 numbers when choosing thresholds. Grouping is only for the split: **a label is

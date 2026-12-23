@@ -70,15 +70,22 @@ local, experimental and opt-in.
 
 - CLIP preprocess follows the Xenova `preprocessor_config.json`: 224 px
   shortest edge + center crop, CLIP mean/std, bicubic. `--pad-square` changes
-  the fit to full-frame letterbox for the tall-card test.
+  the fit to full-frame letterbox for the tall-card test (centred pad; images
+  are converted to RGB before pad/crop so odd-dimension 4:2:0 JPEGs work).
 - SigLIP2 follows `preprocessor_config.json` (224x224, mean/std 0.5, bilinear);
   the runner stretches to 224x224 as an approximation because the config has
   no crop field. Parity with upstream PyTorch is not validated.
 - PP-OCRv5 detection normally resizes with PaddleOCR's `DetResizeForTest`
   (dynamic, multiple of 32). The runner uses a fixed 736 px pad-square
-  approximation and threshold 0.3; it is a text-area feature only, not OCR
-  text, and its parity is unverified until weights are downloaded and
-  compared. No OCR text is stored or printed (P12).
+  approximation and threshold 0.3; the text-area ratio is rescaled by the
+  non-padding content fraction so letterbox bars do not dilute tall cards.
+  It is a text-area feature only, not OCR text, and its parity is unverified
+  until weights are downloaded and compared. No OCR text is stored or printed
+  (P12).
+- The embedding output is selected by output name (prefers `image_embeds` /
+  projected embedding over `last_hidden_state`), not blindly output 0.
+- One placeholder/missing/undecodable item is counted as `skipped_items` and
+  never aborts the whole report; if every item is skipped the run exits 1.
 - Weight files never live in the repo or CI. Downloads are refused unless
   pinned by SHA-256/size and the owner sees licence/size and consents.
 - `declutter_scan.py` never imports this module; with the option off, scan

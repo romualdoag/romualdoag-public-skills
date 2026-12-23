@@ -10,12 +10,12 @@ Usage:
   python3 -I declutter_eval.py --inventory history.csv --labels labels.csv \
       [--seed 7] [--test-fraction 0.3] [--json] [--out report.json] \
       [--summary summary.txt]
-  python3 -I declutter_eval.py --plan OUT/plan.json --labels labels.csv --json
 
 What it does
 - reads a PRIVATE local inventory CSV written by declutter_scan.py
-  --eval-inventory (all analysed units, including keep) or a scan plan.json
-  (candidates only; keep rows are absent by contract);
+  --eval-inventory (all analysed units, including keep).  --plan is refused:
+  plan.json lists candidates only (no keepers), so calibration false-flag
+  metrics would be degenerate and uniform sampling would not cover keepers;
 - samples a template deterministically from --seed, either UNIFORM over the
   whole universe or TARGETED over named strata, never mixing the two in one
   run.  The template header is the review_ui.py declutter protocol
@@ -150,7 +150,7 @@ def load_labels(path):
         fh = open(path, newline="", encoding="utf-8-sig")
     except OSError as exc:
         raise ValueError("cannot read labels: %s" % exc)
-    rows, unlabelled = [], 0
+    rows, unlabelled, seen = [], 0, {}
     with fh:
         reader = csv.DictReader(fh)
         fields = reader.fieldnames or []
@@ -167,6 +167,11 @@ def load_labels(path):
             if raw not in (LABEL_KEEP, LABEL_JUNK):
                 raise ValueError("labels.csv row %d has unknown label %r "
                                  "(declutter uses keep or junk)" % (lineno, raw[:30]))
+            k = _key(p)
+            if k in seen:
+                raise ValueError("labels.csv row %d repeats a path already "
+                                 "labelled on row %d" % (lineno, seen[k]))
+            seen[k] = lineno
             rows.append({
                 "path": p, "label": raw,
                 "class": (row.get("class") or "").strip(),
@@ -219,7 +224,13 @@ def parse_stratum(spec):
     return field, value.strip()
 
 
-def write_sample(universe, out_path, mode, n, seed, strata=()):
+def write_sample(universe, out_path, mode, n, seed, strata=(), force=False):
+    if os.path.exists(out_path) and not force:
+        raise ValueError("output %r already exists: refusing to overwrite it "
+                         "(labels are precious; pass --force explicitly to replace)"
+                         % out_path)
+    if os.path.isdir(out_path):
+        raise ValueError("output %r is a directory" % out_path)
     rows = sorted(universe, key=lambda r: _key(r["path"]))
     rng = random.Random(seed)
     chosen = []
@@ -328,17 +339,29 @@ def compute_metrics(items):
     flagged_junk = sum(1 for it in flagged_items
                        if it["label"] == LABEL_JUNK)
 
-    # One-vs-rest precision/recall per predicted class (owner junk = positive).
+    # One-vs-rest precision/recall per predicted class.  Precision is for the
+    # class itself (keep precision = owner keep among predicted keep; flagged
+    # classes use owner junk as positive); owner_junk_rate is always reported
+    # so the keep class is never shown inverted.
     per_class_or = {}
+    total_keep = sum(1 for it in items if it["label"] == LABEL_KEEP)
     for cls in CLASSES:
-        tp_c = sum(1 for it in items if it["pred_class"] == cls
-                   and it["label"] == LABEL_JUNK)
-        pred_c = sum(1 for it in items if it["pred_class"] == cls)
+        pred_rows = [it for it in items if it["pred_class"] == cls]
+        pred_c = len(pred_rows)
+        owner_junk_c = sum(1 for it in pred_rows if it["label"] == LABEL_JUNK)
+        if cls == "keep":
+            tp_c = sum(1 for it in pred_rows if it["label"] == LABEL_KEEP)
+            denom_recall = total_keep
+        else:
+            tp_c = owner_junk_c
+            denom_recall = n_junk
         per_class_or[cls] = {
             "n_predicted": pred_c,
-            "owner_junk": tp_c,
+            "owner_junk": owner_junk_c,
+            "owner_keep": pred_c - owner_junk_c,
+            "owner_junk_rate": _proportion(owner_junk_c, pred_c),
             "precision": _proportion(tp_c, pred_c),
-            "recall": _proportion(tp_c, n_junk),
+            "recall": _proportion(tp_c, denom_recall),
         }
 
     recall_by_subclass = {}
@@ -377,6 +400,11 @@ def compute_metrics(items):
         "junk_precision": _proportion(flagged_junk, len(flagged_items)),
         "per_class": per_class_or,
         "recall_by_subclass": recall_by_subclass,
+        "recall_by_subclass_note": (
+            "subclass comes from the labels subclass column (copied from the "
+            "scan by review_ui; owner-filled for missed rows). Owner junk rows "
+            "with no subclass land in unknown; treat subclass recalls as "
+            "optimistic until the owner fills subclass for missed junk."),
         "owner_junk_rate_by_predicted_subclass": by_pred_subclass,
     }
 
@@ -425,7 +453,7 @@ def near_duplicate_split(items, seed, test_fraction=0.3,
         "near_duplicate_groups": ginfo["groups"],
         "pairs_near": ginfo["pairs_near"],
         "items_hashed": ginfo["hashed"],
-        "items_fallback_unique": ginfo["fallback"],
+        "items_unhashed_grouped_together": ginfo["fallback"],
         "groups_train": len(gids) - len(test_gids),
         "groups_test": len(test_gids),
         "rows_train": sum(1 for sp in by_path.values() if sp == "train"),
@@ -484,9 +512,11 @@ def summary_text(report):
         lines.append("  %s: %s" % (sub, _fmt_prop(m["recall_by_subclass"][sub])))
     lines += [
         "train/test split by near-duplicate group: %d group(s) "
-        "(train %d, test %d), rows train %d, test %d, group_integrity=%s"
+        "(train %d, test %d), rows train %d, test %d, unhashed grouped %d, "
+        "group_integrity=%s"
         % (sp["near_duplicate_groups"], sp["groups_train"], sp["groups_test"],
-           sp["rows_train"], sp["rows_test"], sp["group_integrity"]),
+           sp["rows_train"], sp["rows_test"],
+           sp["items_unhashed_grouped_together"], sp["group_integrity"]),
     ]
     if sp["metrics"]["test"]:
         tm = sp["metrics"]["test"]
@@ -524,6 +554,8 @@ def build_parser():
                     help="targeted stratum FIELD=VALUE (origin,class,subclass,kind), "
                          "repeatable; never combined with --sample-uniform")
     ap.add_argument("--sample-out", help="output CSV for sampling modes")
+    ap.add_argument("--force", action="store_true",
+                    help="with sampling: overwrite an existing --sample-out file")
     ap.add_argument("--test-fraction", type=float, default=0.3,
                     help="near-duplicate group fraction held out as test (default 0.3)")
     ap.add_argument("--phash-threshold", type=int, default=PHASH_THRESHOLD_DEFAULT,
@@ -568,11 +600,17 @@ def main(argv=None):
             ap.error("--sample-targeted needs at least one --stratum FIELD=VALUE")
         try:
             universe, _source = _load_source(a)
+            if _source == "plan":
+                raise ValueError(
+                    "--plan lists candidate rows only (no keepers), so uniform "
+                    "calibration sampling cannot cover keepers; write the "
+                    "private inventory with declutter_scan.py --eval-inventory "
+                    "and pass --inventory")
             strata = [parse_stratum(s) for s in a.stratum] if a.sample_targeted else ()
             n = write_sample(universe, a.sample_out, "uniform" if a.sample_uniform
                              else "targeted", a.sample_uniform or a.sample_targeted,
-                             a.seed, strata)
-        except ValueError as exc:
+                             a.seed, strata, force=a.force)
+        except (ValueError, OSError) as exc:
             sys.exit(str(exc))
         print("wrote %d blank label row(s) (%s mode, seed %d)"
               % (n, "uniform" if a.sample_uniform else "targeted", a.seed))
@@ -591,6 +629,12 @@ def main(argv=None):
 
     try:
         universe, source = _load_source(a)
+        if source == "plan":
+            raise ValueError(
+                "--plan lists candidate rows only (no keepers): calibration "
+                "false-flag rates and junk recall would be degenerate (every "
+                "candidate is flagged). Write the private inventory with "
+                "declutter_scan.py --eval-inventory and pass --inventory")
         labels, unlabelled = load_labels(a.labels)
         items = build_items(universe, labels)
         report = {

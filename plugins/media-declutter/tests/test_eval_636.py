@@ -189,6 +189,18 @@ def test_inventory_and_sampling(work):
     check("636 --eval-inventory inside *.photoslibrary refused",
           r_ph.returncode == 1 and not os.path.exists(photos_inv),
           str(r_ph.returncode))
+    # Inventory named like a scan output must never clobber the plan.
+    out_keep = os.path.join(work, "out_clobber")
+    r_pre = run_scan(lib, out_keep, work, env=env)
+    plan_before = open(os.path.join(out_keep, "plan.json"), "rb").read()
+    r_clob = run_scan(lib, out_keep, work,
+                      extra=["--eval-inventory", os.path.join(out_keep, "plan.json")],
+                      env=env)
+    check("636 --eval-inventory named plan.json refused; plan.json intact",
+          r_pre.returncode == 0 and r_clob.returncode == 1
+          and "REFUSED" in r_clob.stderr
+          and open(os.path.join(out_keep, "plan.json"), "rb").read() == plan_before,
+          "%s %s" % (r_clob.returncode, r_clob.stderr[-300:]))
 
     # Sampling: deterministic, header protocol, uniform vs targeted never mixed.
     tpl = os.path.join(work, "sample_uniform.csv")
@@ -197,9 +209,31 @@ def test_inventory_and_sampling(work):
     check("636 uniform sampler exits 0", s1.returncode == 0, s1.stderr[-400:])
     first = open(tpl, "rb").read()
     s2 = sh([sys.executable, "-I", EVAL, "--inventory", inv,
-             "--sample-uniform", "2", "--sample-out", tpl, "--seed", "7"], env=env)
-    check("636 uniform sampler reproducible from seed (byte-identical)",
+             "--sample-uniform", "2", "--sample-out", tpl, "--seed", "7",
+             "--force"], env=env)
+    check("636 uniform sampler reproducible from seed (byte-identical, --force)",
           s2.returncode == 0 and open(tpl, "rb").read() == first)
+    s_no_force = sh([sys.executable, "-I", EVAL, "--inventory", inv,
+                     "--sample-uniform", "2", "--sample-out", tpl, "--seed", "7"],
+                    env=env)
+    check("636 sampler refuses to overwrite an existing labels file by default",
+          s_no_force.returncode == 1 and "already exists" in s_no_force.stderr
+          and open(tpl, "rb").read() == first,
+          s_no_force.stderr[-300:])
+    keep_me = os.path.join(work, "owner_labels.csv")
+    with open(keep_me, "w", newline="", encoding="utf-8") as fh:
+        fh.write("path,label,class,subclass,reasons\n/x.jpg,junk,review,,x\n")
+    before_keep = open(keep_me, "rb").read()
+    s_clobber = sh([sys.executable, "-I", EVAL, "--inventory", inv,
+                    "--sample-uniform", "1", "--sample-out", keep_me], env=env)
+    check("636 sampler never overwrites owner labels (exit 1, bytes intact)",
+          s_clobber.returncode == 1 and open(keep_me, "rb").read() == before_keep,
+          s_clobber.stderr[-300:])
+    s_dir = sh([sys.executable, "-I", EVAL, "--inventory", inv,
+                "--sample-uniform", "1", "--sample-out", work], env=env)
+    check("636 sampler path is a directory exits cleanly (1, no traceback)",
+          s_dir.returncode == 1 and "Traceback" not in s_dir.stderr,
+          s_dir.stderr[-300:])
     with open(tpl, newline="", encoding="utf-8") as fh:
         reader = csv.reader(fh)
         header = next(reader)
@@ -301,9 +335,18 @@ def test_metrics_wilson_and_split():
           and m["recall_by_subclass"]["screenshot"]["n"] == 3
           and m["recall_by_subclass"]["ad"]["rate"] == 1.0,
           str(m["recall_by_subclass"]))
+    check("636 subclass recall carries an explicit caveat note",
+          "optimistic" in m["recall_by_subclass_note"])
     check("636 per-class precision/recall present with Wilson intervals",
           set(m["per_class"]) == {"keep", "review", "junk-candidate"}
           and all("wilson95" in m["per_class"][c]["precision"] for c in m["per_class"]))
+    kc = m["per_class"]["keep"]
+    check("636 keep precision is owner keep among predicted keep (not inverted)",
+          kc["n_predicted"] == 3 and kc["precision"]["count"] == 2
+          and kc["precision"]["rate"] == round(2 / 3, 6)
+          and kc["recall"]["rate"] == 0.5
+          and kc["owner_junk_rate"]["rate"] == round(1 / 3, 6),
+          str(kc))
 
     # Near-duplicate grouping and train/test split, deterministic from seed.
     import hashlib as _hashlib
@@ -322,6 +365,22 @@ def test_metrics_wilson_and_split():
           str((sp1, info1)))
     check("636 split has both train and test rows", info1["rows_train"] > 0
           and info1["rows_test"] > 0, str(info1))
+    # When hashing fails, all unhashable items stay in ONE group (fail-closed)
+    # so identical unreadable items can never be split against each other.
+    def hf_raise(_path):
+        raise RuntimeError("ffmpeg unavailable")
+    groups_fb, info_fb = ph.group_paths([it["path"] for it in items], hash_fn=hf_raise)
+    check("636 unhashable items are grouped together (fail-closed split)",
+          len(set(groups_fb.values())) == 1
+          and info_fb["fallback"] == len(items),
+          str((groups_fb, info_fb)))
+    sp_fb, info_split_fb = ev.near_duplicate_split(
+        items, seed=7, test_fraction=0.5, hash_fn=hf_raise)
+    check("636 all-unhashable split keeps group integrity and one side",
+          info_split_fb["group_integrity"] is True
+          and len(set(sp_fb.values())) == 1
+          and info_split_fb["items_unhashed_grouped_together"] == len(items),
+          str(info_split_fb))
     check("636 phash placeholder/missing file returns error (never read)",
           _raises(lambda: ph.dhash_file(os.path.join("/nonexistent", "x.jpg"))))
 
@@ -411,12 +470,33 @@ def test_cli_eval_privacy_and_repro(work):
           js.returncode == 0 and "comprovante_123" not in js.stdout
           and work not in js.stdout)
 
-    # --plan has candidate rows only: labels for keep rows are unmatched -> exit 1.
+    # Duplicate labels for one path are refused (no double counting/narrow CI).
+    dup_labels = os.path.join(work, "dup_labels.csv")
+    with open(dup_labels, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["path", "label", "class", "subclass", "reasons"])
+        row = by_base["shot.png"]
+        w.writerow([row["path"], "junk", row["class"], row["subclass"], row["reasons"]])
+        w.writerow([row["path"], "keep", row["class"], row["subclass"], row["reasons"]])
+    r_dup = sh([sys.executable, "-I", EVAL, "--inventory", inv,
+                "--labels", dup_labels, "--json"], env=env)
+    check("636 duplicate labelled path refused (exit 1)",
+          r_dup.returncode == 1 and "repeats a path" in r_dup.stderr,
+          r_dup.stderr[-300:])
+    # --plan has candidate rows only: calibration/sampling is refused with
+    # guidance instead of producing degenerate 100%/100% metrics.
     eplan = sh([sys.executable, "-I", EVAL, "--plan", os.path.join(out, "plan.json"),
                 "--labels", labels, "--json"], env=env)
-    check("636 --plan cannot match keeper labels not in plan (exit 1)",
-          eplan.returncode == 1 and "do not match" in (eplan.stdout + eplan.stderr),
+    check("636 --plan evaluation refused (candidates only, exit 1)",
+          eplan.returncode == 1 and "candidate rows only" in
+          (eplan.stdout + eplan.stderr),
           (eplan.stdout + eplan.stderr)[-300:])
+    splan = sh([sys.executable, "-I", EVAL, "--plan",
+                os.path.join(out, "plan.json"), "--sample-uniform", "1",
+                "--sample-out", os.path.join(work, "plan_sample.csv")], env=env)
+    check("636 --plan uniform sampling refused (candidates only, exit 1)",
+          splan.returncode == 1 and not os.path.exists(
+              os.path.join(work, "plan_sample.csv")), splan.stderr[-300:])
     # Exit code 2 usage + 1 missing labels.
     r2 = sh([sys.executable, "-I", EVAL, "--bogus"], env=env)
     check("636 eval unknown flag exits 2", r2.returncode == 2)
