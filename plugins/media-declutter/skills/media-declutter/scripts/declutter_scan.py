@@ -367,7 +367,7 @@ def _is_whatsapp(names, metas, title):
     return False
 
 
-def _capture_date(metas, original_name, side_time):
+def _capture_date(metas, original_name):
     for meta in metas:
         for name in ("ExifIFD:DateTimeOriginal", "ExifIFD:CreateDate",
                      "DateTimeOriginal", "CreateDate",
@@ -388,28 +388,61 @@ def _capture_date(metas, original_name, side_time):
             if isinstance(d, dt.datetime):
                 return d.strftime("%Y-%m-%d %H:%M:%S")
             return d.strftime("%Y-%m-%d")
-    if side_time is not None and not ml.is_bad_date(side_time):
-        return side_time.strftime("%Y-%m-%d %H:%M:%SZ")
     return ""
 
 
-def _same_stem_live(p, stem_index):
-    """True when a same-folder same-stem still+video pair exists (fail-closed)."""
-    d = os.path.dirname(os.path.abspath(p))
-    exts = stem_index.get((os.path.normcase(d), ml.base_stem(p)), set())
-    return bool(exts & ml.LIVE_STILL) and bool(exts & ml.LIVE_VIDEO)
+def _build_stem_index(roots, out_dir):
+    """Filename-only index over the UNPRUNED roots (no content read).
+
+    Used for the fail-closed Live Photo check: a same-stem still+video pair
+    counts as Live even when the video lives in a skipped folder such as
+    `_duplicados/` or `_revisar/`. Links are never followed and Photos
+    libraries are never entered; only directory entries are listed.
+    """
+    idx = {}
+    out_abs = os.path.abspath(out_dir)
+    for root in roots:
+        root = os.path.abspath(root)
+        if ml.is_in_photos_library(root) or ml.link_kind_at(root):
+            continue
+
+        def skip_dir(sub, full):
+            if sub.lower().endswith(".photoslibrary"):
+                return True
+            if os.path.abspath(full) == out_abs or ml.path_inside(out_abs, full):
+                return True
+            return sub.startswith(".")
+
+        for dirpath, _dirs, files in ml.walk_dirs(root, skip_dir=skip_dir):
+            for name in sorted(files):
+                if name.startswith("."):
+                    continue
+                p = os.path.join(dirpath, name)
+                if not _is_media(p):
+                    continue
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if ml.link_kind(st) or not stat.S_ISREG(st.st_mode):
+                    continue
+                idx.setdefault((os.path.normcase(root), ml.base_stem(p)),
+                               set()).add(_ext(p))
+    return idx
 
 
 def _is_live_unit(unit, metas_by_path, stem_index):
     """Fail-closed Live Photo test: CID, in-unit still+video, or same-stem pair."""
     members = unit["members"] + unit["edited"]
     exts = set()
+    root_key = os.path.normcase(os.path.abspath(unit.get("root") or ""))
     for p in members:
         meta = metas_by_path.get(os.path.abspath(p), {})
         if ml.tag(meta, "ContentIdentifier", "MediaGroupUUID"):
             return True
         exts.add(_ext(p))
-        if _same_stem_live(p, stem_index):
+        pair_exts = stem_index.get((root_key, ml.base_stem(p)), set())
+        if (pair_exts & ml.LIVE_STILL) and (pair_exts & ml.LIVE_VIDEO):
             return True
     if (exts & ml.LIVE_STILL) and (exts & ml.LIVE_VIDEO):
         return True
@@ -515,7 +548,12 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
     walked = []
     placeholders, fresh = set(), set()
     skip_counts = {}
+    seen_walked = set()
     for root, p in _walk(roots, out_dir, include_takeout_trash, skip_counts):
+        key = _key(p)
+        if key in seen_walked:
+            continue  # overlapping/nested roots: one physical file, one unit
+        seen_walked.add(key)
         walked.append((os.path.abspath(root), os.path.abspath(p)))
         try:
             st = os.lstat(p)
@@ -557,14 +595,9 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
             except Exception:  # noqa: BLE001
                 pass
 
-    # same-folder stem index over every walked media file (Live fail-closed)
-    stem_index = {}
-    for _r, p in walked:
-        if not _is_media(p):
-            continue
-        d = os.path.dirname(os.path.abspath(p))
-        k = (os.path.normcase(d), ml.base_stem(p))
-        stem_index.setdefault(k, set()).add(_ext(p))
+    # Fail-closed Live Photo index over the unpruned roots (filename-only,
+    # no content read): catches a partner sitting in a skipped sibling folder.
+    stem_index = _build_stem_index(roots, out_dir)
 
     counts = {
         "units_total": 0,
@@ -578,6 +611,7 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
         "skipped_live_photo": 0,
         "skipped_sensitive": 0,
         "skipped_other": 0,
+        "skipped_metadata": 0,
         "skipped_link": skip_counts.get("link", 0),
         "skipped_empty": skip_counts.get("empty", 0),
         "skipped_non_regular": skip_counts.get("non_regular", 0),
@@ -613,6 +647,13 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
         if _is_live_unit(unit, metas_by_path, stem_index):
             counts["skipped_live_photo"] += 1
             continue  # Live Photo: never analysed, never listed, no names output
+        # Missing metadata must fail closed: without the exiftool row the
+        # keep vetoes cannot be verified, so never classify from name/sidecar.
+        media_members = [os.path.abspath(p) for p in unit["members"]
+                         if _is_media(p)]
+        if any(p not in meta for p in media_members):
+            counts["skipped_metadata"] += 1
+            continue
 
         # Takeout sidecar: title/origin next to read_takeout_time; no placeholder read.
         side = {"title": None, "time": None, "favorited": False, "geo": False,
@@ -663,7 +704,7 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
                 counts["keep_no_signal"] += 1
             continue
         origin = "whatsapp" if _is_whatsapp(names, metas, side["title"]) else "unknown"
-        capture_date = _capture_date(metas, original_name, side["time"])
+        capture_date = _capture_date(metas, original_name)
         row = {
             "unit_id": "u" + _sha1(*sorted(unit["members"]))[:12],
             "path": os.path.abspath(unit["main"]),
@@ -733,6 +774,7 @@ def _write_outputs(out_dir, plan, rows, counts, created):
         "skipped fresh        : %d" % counts["skipped_fresh"],
         "skipped live photo   : %d" % counts["skipped_live_photo"],
         "skipped sensitive    : %d" % counts["skipped_sensitive"],
+        "skipped metadata     : %d" % counts["skipped_metadata"],
         "skipped link/empty/other : %d/%d/%d/%d" % (
             counts["skipped_link"], counts["skipped_empty"],
             counts["skipped_non_regular"], counts["skipped_other"]),
@@ -762,6 +804,7 @@ def _write_outputs(out_dir, plan, rows, counts, created):
         ("skip recentes", "skipped_fresh"),
         ("skip Live Photo", "skipped_live_photo"),
         ("skip sensível", "skipped_sensitive"),
+        ("skip metadata", "skipped_metadata"),
         ("skip link", "skipped_link"),
         ("skip vazio", "skipped_empty"),
         ("skip não-regular", "skipped_non_regular"),

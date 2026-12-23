@@ -124,7 +124,8 @@ def scan_env(work, extra=None):
 
 
 def run_scan(root, out, work, extra=(), env_extra=None):
-    cmd = [sys.executable, "-I", SCANNER, root, "--out", out,
+    roots = root if isinstance(root, (list, tuple)) else [root]
+    cmd = [sys.executable, "-I", SCANNER] + list(roots) + ["--out", out,
            "--cache", "", "--min-age", "0"] + list(extra)
     return subprocess.run(cmd, capture_output=True, text=True, timeout=180,
                           env=scan_env(work, env_extra))
@@ -514,6 +515,76 @@ def test_links_out_photoslibrary_and_edited_size(work):
           str(row))
 
 
+def test_overlap_missing_meta_crossdir_live_and_dates(work):
+    """Haiku r2 findings: duplicate roots, fail-closed metadata, split Live, dates."""
+    # 1. overlapping/nested roots must not duplicate rows/counts
+    lib_o = os.path.join(work, "lib_overlap")
+    img(os.path.join(lib_o, "sub", "shot1.png"), "red")
+    exif(os.path.join(lib_o, "sub", "shot1.png"), "-UserComment=Screenshot")
+    img(os.path.join(lib_o, "sub", "shot2.png"), "blue")
+    exif(os.path.join(lib_o, "sub", "shot2.png"), "-UserComment=Screenshot")
+    out_o = os.path.join(work, "out_overlap")
+    r_o = run_scan([lib_o, os.path.join(lib_o, "sub")], out_o, work)
+    check("overlap: scan exits 0", r_o.returncode == 0, r_o.stderr[-500:])
+    plan_o = load_plan(out_o)
+    check("overlap: nested roots produce one row per physical file",
+          len(plan_o["rows"]) == 2 and plan_o["counts"]["units_total"] == 2
+          and plan_o["counts"]["junk-candidate"] == 2,
+          str((len(plan_o["rows"]), plan_o["counts"])))
+    # 2. missing metadata fails closed (cannot verify keep vetoes)
+    lib_m = os.path.join(work, "lib_nometa")
+    img(os.path.join(lib_m, "shot.png"), "green")
+    exif(os.path.join(lib_m, "shot.png"), "-UserComment=Screenshot")
+    shim = os.path.join(work, "shim_empty")
+    os.makedirs(shim, exist_ok=True)
+    if os.name != "nt":
+        with open(os.path.join(shim, "exiftool"), "w", encoding="utf-8",
+                  newline="\n") as fh:
+            fh.write("#!/bin/sh\nprintf '[]\\n'\n")
+        os.chmod(os.path.join(shim, "exiftool"), 0o755)
+        out_m = os.path.join(work, "out_nometa")
+        r_m = run_scan(lib_m, out_m, work,
+                       env_extra={"PATH": shim + os.pathsep + os.environ.get("PATH", "")})
+        plan_m = load_plan(out_m) if r_m.returncode == 0 else {}
+        check("metadata missing: unit skipped fail-closed, no row",
+              r_m.returncode == 0 and not plan_m.get("rows")
+              and plan_m.get("counts", {}).get("skipped_metadata", 0) >= 1,
+              "%s %s" % (r_m.returncode, plan_m.get("counts")))
+    else:
+        check("metadata missing: skipped (POSIX shell shim only)", True)
+    # 3. a same-stem video in a skipped folder still makes the still Live
+    lib_c = os.path.join(work, "lib_cross_live")
+    img(os.path.join(lib_c, "2023", "IMG_8000.JPG"), "red")
+    exif(os.path.join(lib_c, "2023", "IMG_8000.JPG"), "-UserComment=Screenshot")
+    vid(os.path.join(lib_c, "_duplicados", "IMG_8000.MOV"), 1)
+    out_c = os.path.join(work, "out_cross_live")
+    r_c = run_scan(lib_c, out_c, work)
+    plan_c = load_plan(out_c)
+    text_c = out_text(out_c)
+    check("live fail-closed: same-stem video in skipped folder hides the still",
+          r_c.returncode == 0 and not plan_c.get("rows")
+          and plan_c["counts"]["skipped_live_photo"] >= 1
+          and "IMG_8000" not in text_c,
+          str(plan_c.get("counts")) + " " + r_c.stderr[-300:])
+    # 4. capture_date is consistent (no UTC Z mixed into local EXIF dates)
+    lib_d = os.path.join(work, "lib_dates")
+    p_d = os.path.join(lib_d, "shot_takeout.png")
+    img(p_d, "yellow")
+    exif(p_d, "-UserComment=Screenshot")
+    with open(os.path.join(lib_d, "shot_takeout.png.json"), "w",
+              encoding="utf-8") as fh:
+        json.dump({"title": "shot_takeout.png",
+                   "photoTakenTime": {"timestamp": "1704164645"}}, fh)
+    old(os.path.join(lib_d, "shot_takeout.png.json"))
+    out_d = os.path.join(work, "out_dates")
+    r_d = run_scan(lib_d, out_d, work)
+    row_d = rows_by_base(out_d).get("shot_takeout.png")
+    check("dates: Takeout-only time is not mixed into capture_date with a Z",
+          r_d.returncode == 0 and row_d is not None
+          and row_d["capture_date"] == "",
+          str(row_d))
+
+
 def test_usage_refusals_and_exit_codes(work):
     """Exit codes 0/1/2 are all produced and asserted (docs table contract)."""
     lib = os.path.join(work, "lib_exit")
@@ -560,6 +631,7 @@ def run_all():
         test_placeholder_never_read_no_ffmpeg(work)
         test_review_ui_profile_and_shared_tokens(work)
         test_links_out_photoslibrary_and_edited_size(work)
+        test_overlap_missing_meta_crossdir_live_and_dates(work)
         test_usage_refusals_and_exit_codes(work)
     finally:
         shutil.rmtree(work, ignore_errors=True)

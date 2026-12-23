@@ -104,9 +104,14 @@ photo, a video call) default to `review`/`keep`, never `junk-candidate`:
 - **Live Photo units are never analysed or listed**: neither the still nor the
   paired video, no metadata signals, no pixels, absent from every output. When
   in doubt whether a unit is a Live Photo the scan skips it (fail-closed):
-  shared `ContentIdentifier`/`MediaGroupUUID`, a same-folder same-stem
-  still+video pair, or a probable motion part (`<= 4.5 s` video + same-stem
+  shared `ContentIdentifier`/`MediaGroupUUID`, a same-stem still+video pair
+  (the filename-only index covers the unpruned roots, including skipped
+  quarantine folders), or a probable motion part (`<= 4.5 s` video + same-stem
   still) all count as Live.
+- **A unit whose metadata row could not be read is skipped (fail-closed)**:
+  without the exiftool row the keep vetoes cannot be verified, so the scan
+  never classifies it from filename or sidecar alone. Overlapping/nested scan
+  roots are de-duplicated so one physical file yields one unit and one row.
 - **HEIC/HEIF that is not part of a Live Photo**: metadata signals only, no
   pixel analysis (#633 decision 4; v1 has no pixel analysis at all).
 - **Media-sensitive wins**: units flagged by `media-sensitive` never appear in
