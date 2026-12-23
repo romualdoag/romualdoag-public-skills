@@ -3,7 +3,7 @@
 Varredura **local e somente-leitura** que sinaliza fotos e vídeos com possível conteúdo sexual
 adulto, para você revisar antes de compartilhar, exportar ou reimportar uma biblioteca.
 
-**Estado (2.0.3 + S-TIE2 #177):** scan (S02) + aplicar/desfazer (S03) + tie-break
+**Estado (2.0.4 + S-TIE2 #177):** scan (S02) + aplicar/desfazer (S03) + tie-break
 opt-in (S06) + `review_app` local (S-LABEL #143; `labels.csv` vale no apply desde
 S-LABEL2 #178) + `--dense` (S07) + `--jobs` (S-PAR #140) + resume por `units.jsonl`
 (S-RESUME #146). Regra atual: `sensivel` só com os dois modelos de acordo; `revisar`
@@ -92,14 +92,22 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   (redução da fila a igual recall). Grupos de quase-duplicados usam pHash/dHash
   stdlib e são só agrupamento/ordenação com voto explícito do dono. Detalhes:
   `references/learn-review.md`.
-- **Passes extras locais no `review` (#621/#623, opt-in):** `scripts/tiebreak.py --out RELATORIO --tiebreak-model NAME`
+- **Passes extras locais no `review` (#621/#623/#624/#625, opt-in):** `scripts/tiebreak.py --out RELATORIO --tiebreak-model NAME`
   roda **um** modelo ONNX extra por invocação só nas unidades `review` do `plan.json`
   (nunca `sensitive`/`safe`), reusa tempos/scores armazenados, extrai todos os frames
   escolhidos de um vídeo em uma chamada ffmpeg (#601) e mantém journal próprio
   retomável (`tiebreak-<modelo>.jsonl`). `marqo-nsfw-384-onnx` (Apache-2.0, 22.5 MB,
   hash fixado em `bakeoff_models.json`) é o primeiro passe extra, com resize
   Catmull-Rom exato para o manifest da conversão (paridade com o PyTorch upstream
-  não validada; ver referência). Grava score e bucket advisory
+  não validada; ver referência). Também selecionáveis por nome: `owenelliott-safety-s-onnx`,
+  `owenelliott-safety-xs-onnx`, `owenelliott-safety-m-onnx` (MIT; ONNX com
+  normalização/softmax embutidos, entrada RGB 0-255; NSFL+NSFW contam como
+  sensitive e SFW como safe; `xs` mantido após critério/medição em fixtures) e
+  `falconsai-nsfw-int8-onnx`/`falconsai-nsfw-fp32-onnx` (base Apache-2.0,
+  conversão com licença não confirmada, experimental; int8 só em CPU, GPU exige
+  fp32 ou recusa com aviso). `tiebreak.json`, `summary.txt` e `report.html`
+  trazem concordância cross-tab entre passes; `--labels` reporta precision/miss
+  rate por bucket e por passe. Grava score e bucket advisory
   (`likely_safe`/`unsure`/`likely_sensitive`) em `report.csv`/`report.html`/`review.csv`;
   com N modelos, o bucket só fecha com quórum `ceil(0.75*N)` (`--tiebreak-quorum`),
   1 modelo não finge quórum, `--only-unsure` funila os incertos e `--labels` reporta
@@ -114,6 +122,7 @@ bash plugins/media-sensitive/skills/media-sensitive/scripts/check_prereqs.sh
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/fetch_models.py  # pergunta antes
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/scan.py FOTOS --out ~/relatorio
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/tiebreak.py --out ~/relatorio --tiebreak-model marqo-nsfw-384-onnx
+python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/tiebreak.py --out ~/relatorio --tiebreak-model owenelliott-safety-s-onnx --only-unsure
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/eval_review.py --plan ~/relatorio/plan.json --labels labels.csv
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/bakeoff.py --list
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/learn_review.py --plan ~/relatorio/plan.json --labels labels.csv --train --model-out learn-model.json

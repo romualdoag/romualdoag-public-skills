@@ -4,6 +4,33 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.4] - 2026-12-23
+
+### Adicionado
+
+- **media-sensitive** - modelos extras opt-in no `review` (#624/#625):
+  `owenelliott-safety-xs-onnx` ganha pin (MIT, commit `2b336257`, 13.137.569 B,
+  SHA-256 `8c28c49d…6f3fb689`); OwenElliott s/xs/m corrigem o preprocessing
+  (`normalize:false`: o grafo ONNX já embute normalização ImageNet + softmax e
+  espera RGB 0-255) e mapeiam NSFL+NSFW -> sensitive, SFW -> safe
+  (`sensitive_indices:[0,1]`, `sensitive_reduce:sum`, `max` e logits via
+  softmax documentados/testados); `xs` mantido após critério/medição em 6
+  fixtures sintéticas (black diff 0,2286; noise 0,0852 likely_safe vs 0,1376
+  unsure). Falconsai int8/fp32: base Apache-2.0, conversão onnx-community com
+  licença vazia/sem LICENSE (não confirmada) mantida experimental/opt-in com
+  caveat no consentimento; irmão fp32 pinado (343.401.688 B, SHA-256
+  `a4316a4f…a7d9c`) e `gpu_entry` no int8; `tiebreak.py`/`bakeoff.py` recusam
+  int8 quando provider GPU é selecionado (apontam fp32 + fetch, nunca fingem
+  GPU); int8-vs-fp32 em fixtures CPU diff máx 0,0053. `tiebreak.json`,
+  `summary.txt` e `report.html` reportam concordância pairwise (cross-tab de
+  buckets, taxa, MAE/max diff de score) e `--labels` reporta precision/miss
+  rate por bucket e por passe + cross-tab só nos rotulados. Todos por nome via
+  `--tiebreak-model`, consentimento/hash antes de download; quórum 75%,
+  Marqo e saídas sem flag permanecem idênticos. Testes CI-safe em
+  `plugins/media-sensitive/tests/test_models_624_625.py`; docs
+  `references/tiebreak-models.md`, `references/model-bakeoff.md`, SKILL/README/
+  DEVLOG.
+
 ## [2.0.3] - 2026-12-23
 
 ### Adicionado

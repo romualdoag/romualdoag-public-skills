@@ -459,7 +459,7 @@ def main(argv=None):
 
     report = {
         "tool": "media-sensitive-eval",
-        "version": "2.0.3",
+        "version": "2.0.4",
         "sample": {
             "n": len(items),
             "sensitive": sum(1 for it in items if it["label"]),

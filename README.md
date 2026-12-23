@@ -15,14 +15,14 @@ CLI e qualquer cliente compatível com
 
 | Plugin | O que faz | Status |
 |---|---|---|
-| [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 2.0.3 - núcleo estável |
-| [media-dedup](plugins/media-dedup) | Encontra fotos/vídeos duplicados por conteúdo (bytes idênticos ou a mesma imagem reencodada/redimensionada), mantém uma cópia por regra explícita e move as demais para `_duplicados/` - nunca apaga, `related` só listado, com `undo` | 2.0.3 - núcleo estável |
-| [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 2.0.3 - núcleo estável |
-| [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - plano somente leitura com regra e motivo por arquivo, depois `apply` (cópia verificada, nunca sobrescreve) e `undo` | 2.0.3 - núcleo estável |
-| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 2.0.3 - estável |
-| [media-consolidate](plugins/media-consolidate) | Junta várias pastas de fotos/vídeos (Takeout, exportações do Fotos, backups) numa biblioteca só, rodando reparo, dedup, organização, triagem sensível e conversão em ordem, com sua aprovação antes de cada etapa | 2.0.3 - estável |
+| [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 2.0.4 - núcleo estável |
+| [media-dedup](plugins/media-dedup) | Encontra fotos/vídeos duplicados por conteúdo (bytes idênticos ou a mesma imagem reencodada/redimensionada), mantém uma cópia por regra explícita e move as demais para `_duplicados/` - nunca apaga, `related` só listado, com `undo` | 2.0.4 - núcleo estável |
+| [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 2.0.4 - núcleo estável |
+| [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - plano somente leitura com regra e motivo por arquivo, depois `apply` (cópia verificada, nunca sobrescreve) e `undo` | 2.0.4 - núcleo estável |
+| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 2.0.4 - estável |
+| [media-consolidate](plugins/media-consolidate) | Junta várias pastas de fotos/vídeos (Takeout, exportações do Fotos, backups) numa biblioteca só, rodando reparo, dedup, organização, triagem sensível e conversão em ordem, com sua aprovação antes de cada etapa | 2.0.4 - estável |
 
-**Status do lançamento:** o **2.0.3** adiciona o bakeoff opt-in e somente leitura de modelos para selo social no media-dedup (#630, nenhum candidato integrado; padrão de templates intacto) e registra a rejeição do `latentdivergence/nsfw-detector-384-int8` como passe extra no media-sensitive (#627), mantendo o portão de bump de versão sobre o lançamento **2.0.0** (tag
+**Status do lançamento:** o **2.0.4** adiciona os modelos OwenElliott s/xs/m e Falconsai int8/fp32 como passes extras opt-in no `review` do media-sensitive (#624/#625), com mapeamento NSFL/NSFW→sensitive, correção da normalização embutida do ONNX, concordância cross-tab entre passes, licença da conversão Falconsai documentada (experimental) e recusa honesta de int8 em GPU (fp32 obrigatório), mantendo o portão de bump de versão sobre o lançamento **2.0.0** (tag
 `v2.0.0`), com as seis skills na mesma versão. O histórico está no
 [CHANGELOG.md](CHANGELOG.md).
 

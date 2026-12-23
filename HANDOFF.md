@@ -14,12 +14,14 @@ libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
 
-**Release 2.0.3 (2026-12-23):** all six skills are at 2.0.3 (patch on top of the
-published `v2.0.0` tag): media-dedup opt-in read-only social-stamp model
-bakeoff (#630, harness + pinned registry, no candidate integrated, template
-default unchanged) and media-sensitive rejection of
-`latentdivergence/nsfw-detector-384-int8` as an extra pass (#627, decision in
-`references/model-bakeoff.md`), on top of the 2.0.2 opt-in extra review passes
+**Release 2.0.4 (2026-12-23):** all six skills are at 2.0.4 (patch on top of the
+published `v2.0.0` tag): media-sensitive opt-in extra review passes for
+OwenElliott s/xs/m (#624: xs pinned, ONNX baked normalization fixed,
+NSFL+NSFW→sensitive, fixture criterion for xs) and Falconsai int8/fp32 (#625:
+conversion licence documented as unconfirmed/experimental, pinned fp32 sibling,
+honest GPU refusal for int8), plus pairwise agreement cross-tab and per-pass
+label metrics, on top of the 2.0.3 media-dedup social-stamp bakeoff (#630) and
+latentdivergence rejection (#627), the 2.0.2 opt-in extra review passes
 (#621/#623, `tiebreak.py` + Marqo), the 2.0.1 temp-leftover cleanup (#628) and
 the shipped-file version-bump guard in `tests/check_repo.py` (#620, `2.0.0` is
 the baseline; every PR touching shipped files bumps all six + CHANGELOG).

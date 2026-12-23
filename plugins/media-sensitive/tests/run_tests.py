@@ -3594,7 +3594,10 @@ def run(work):
                            ("test_temp_leftovers_628.py",
                             "SENS-TEMP-LEFTOVERS (#628, test_temp_leftovers_628.py)"),
                            ("test_tiebreak_621_623.py",
-                            "SENS-TIEBREAK-MARQO (#621 #623, test_tiebreak_621_623.py)")):
+                            "SENS-TIEBREAK-MARQO (#621 #623, test_tiebreak_621_623.py)"),
+                           ("test_models_624_625.py",
+                            "SENS-MODEL-OWENELLIOTT+FALCONSAI (#624 #625, "
+                            "test_models_624_625.py)")):
         _proc = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", _fname)],
                                capture_output=True, text=True)
         print(_proc.stdout, end="")
