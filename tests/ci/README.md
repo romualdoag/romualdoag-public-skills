@@ -12,6 +12,20 @@ Fast path on PRs, full scope on `main` (#168).
 | Push to `main` / `wip/**`, or manual dispatch (default) | Full scope, as before. Dispatch accepts `plugins: "media-repair"` for a targeted manual run (lean OS set). |
 | Manual dispatch with `full_matrix: true` | Full scope on the whole distro matrix (debian, fedora, arch, alpine, opensuse refusal) — for releases (R01). |
 
+## Draft PRs (owner rule, 2026-12-23)
+
+Every job in `tests.yml` is guarded with
+`github.event_name != 'pull_request' || github.event.pull_request.draft == false`
+(including `detect`, `repo-check`, `evals-check` and the `ci-gate` aggregator), and
+`types:` includes `ready_for_review`. Opening or pushing to a **draft** PR still
+records a workflow event but every job is skipped: no runner, container, toolchain or
+check consumes time. Clicking **Ready for review** fires `ready_for_review` and runs
+the normal lean/full scope; label changes and pushes to a ready PR retrigger as
+before. Policy: while a batch of draft PRs is developed in parallel, at most one PR
+is promoted to ready at a time (the one waiting for CI + merge), so merge conflicts
+are resolved before the next promotion. `evals.yml` has no pull_request trigger
+(manual dispatch only) and needs no guard.
+
 `repo-check` (`python3 -I tests/check_repo.py`, no toolchain) is fail-before:
 suite jobs wait for it. It also runs `tools/launcher/test_launcher.py`
 (`check_launcher`, G1-G6 consent/dry-run/log/purge/offline checks), so the
