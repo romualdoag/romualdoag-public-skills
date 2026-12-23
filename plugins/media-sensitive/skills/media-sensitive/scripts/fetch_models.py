@@ -15,7 +15,8 @@ Usage:
                      stdout is identical either way
   --list             show the manifest and the cache state, plus which GPU
                      execution providers this interpreter can use (S-GPU #182;
-                     same weights on every provider, informational only)
+                     informational; CPU uses int8, GPU uses the pinned fp32
+                     second opinion: fetch it with --only adamcodd-vit-fp32)
   --allow-unpinned   also accept entries without a published SHA-256 (prints a warning)
   --models-dir DIR   default: $XDG_CACHE_HOME/media-sensitive/models, or
                      ~/Library/Caches/media-sensitive/models on macOS,
@@ -203,9 +204,9 @@ def main(argv=None):
             print("  %-26s %-15s %-8s %-12s %s | cache: %s" % (
                 m["name"], m["role"], m.get("status", "ready"), fmt_size(m.get("size")),
                 m["licence"].split(" (")[0], "ok" if ok else why))
-        # S-GPU (#182): the same hash-pinned weights run on every provider, so
-        # --list also reports which GPU backends this interpreter can use (no
-        # network, informational only; installing a GPU wheel always needs consent).
+        # S-GPU (#182): --list also reports which GPU backends this interpreter
+        # can use (no network, informational only; installing a GPU wheel
+        # always needs consent). CPU uses int8, GPU uses the pinned fp32 ViT.
         try:
             import onnxruntime as _ort
             print("gpu providers visible here: %s" % ",".join(_ort.get_available_providers()))

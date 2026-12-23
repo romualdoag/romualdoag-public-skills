@@ -716,6 +716,8 @@ def gpu_provider_tests(work):
     fake_entries = [
         {"name": "det", "role": "detector", "default": True, "sha256": "0" * 64},
         {"name": "sec", "role": "second-opinion", "default": True, "sha256": "1" * 64,
+         "preprocess": {"size": 8, "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5], "nsfw_index": 1}},
+        {"name": "sec32", "role": "second-opinion-fp32", "default": False, "sha256": "2" * 64,
          "preprocess": {"size": 8, "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5], "nsfw_index": 1}}]
     sys.modules["onnxruntime"] = _FakeOrt
     fm.load_manifest = lambda manifest=None: fake_entries
@@ -1004,6 +1006,8 @@ def gpumem_tests(work):
     fake_entries = [
         {"name": "det", "role": "detector", "default": True, "sha256": "0" * 64},
         {"name": "sec", "role": "second-opinion", "default": True, "sha256": "1" * 64,
+         "preprocess": {"size": 8, "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5], "nsfw_index": 1}},
+        {"name": "sec32", "role": "second-opinion-fp32", "default": False, "sha256": "2" * 64,
          "preprocess": {"size": 8, "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5], "nsfw_index": 1}}]
     sys.modules["onnxruntime"] = _FakeOrt
     fm.load_manifest = lambda manifest=None: fake_entries
@@ -3581,6 +3585,12 @@ def run(work):
     print(trash.stdout, end="")
     check("Takeout trash scope (#577, test_takeout_trash.py)", trash.returncode == 0,
           trash.stderr[-500:])
+    for _fname, _label in (("test_vit_gpu_609.py", "SENS-VIT-GPU (#609, test_vit_gpu_609.py)"),
+                           ("test_early_exit_610.py", "SENS-EARLY-EXIT (#610, test_early_exit_610.py)")):
+        _proc = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", _fname)],
+                               capture_output=True, text=True)
+        print(_proc.stdout, end="")
+        check(_label, _proc.returncode == 0, (_proc.stderr or _proc.stdout)[-500:])
 
 
 # ---- S-TIE recalibration on user labels (issue #141) -----------------------------------------

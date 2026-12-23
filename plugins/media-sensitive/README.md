@@ -14,11 +14,15 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
 `_sensivel/`, ou quarentena).
 
 ## O que faz
-- Detector de nudez (NudeNet 320n, ONNX) + segunda opinião (ViT int8, ONNX). `sensivel` só quando
+- Detector de nudez (NudeNet 320n, ONNX) + segunda opinião (ViT int8 no CPU; fp32 nos backends
+  GPU, porque o grafo int8 tem `DynamicQuantizeLinear` sem kernel CUDA; baixe com
+  `fetch_models.py --only adamcodd-vit-fp32`). `sensivel` só quando
   os dois concordam; `revisar` exige segunda opinião >= 0.30, com ou sem detector sugestivo;
   sem segunda opinião (ou abaixo de 0.30) é seguro (S-TIE2 #177 / S04 #46).
 - Vídeos: quadros em mudanças de cena + 20 pontos igualmente espaçados; `sensivel` exige >= 2
-  quadros (>= 1 s de distância) ou um quadro muito forte.
+  quadros (>= 1 s de distância) ou um quadro muito forte. A amostragem para cedo assim que a
+  unidade já é `sensitive` (mesmos tiers; contagens de hits/miniaturas podem diferir) e o
+  detector é pulado quando a segunda opinião fica abaixo de 0.30 (`frame_tier` já é `safe`).
 - **Regra do usuário: Live Photos e arquivos HEIC/HEIF nunca são analisados.** O scan os exclui antes
   de qualquer decodificação, miniatura ou modelo: HEIC por extensão, cabeçalho e tipo de conteúdo
   (um HEIC renomeado para `.jpg` também é pego) e Live Photos (foto + vídeo, inclusive JPG+MOV) por
@@ -39,7 +43,9 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   aborta com erro curto (saída 3), sem traceback. `--mock` ignora a troca (testes não precisam de venv).
 - GPU opt-in (S-GPU #182, CPU padrão): `scan.py --gpu-provider cpu|auto|cuda|dml|coreml`
   (CUDA = NVIDIA, DirectML = Windows, CoreML = macOS; `auto` tenta GPU e cai para CPU).
-  Backend ausente avisa e usa CPU. Instalar o extra exige consentimento: Linux+NVIDIA =
+  Backend ausente avisa e usa CPU; no GPU a segunda opinião usa o ViT fp32 pinado
+  (`--only adamcodd-vit-fp32`), registrado no header de retomada (journal CPU int8 continua
+  retomando; journal GPU antigo com int8 reprocessa). Instalar o extra exige consentimento: Linux+NVIDIA =
   `pip install onnxruntime-gpu==PIN` no venv da skill (mesmo PIN do onnxruntime + driver NVIDIA);
   Windows = `win-setup.ps1 -Gpu DirectML|CUDA` (`-Gpu` É o consentimento; para CUDA o
   setup provisiona o runtime sozinho, nesta ordem — S-GPU #200: pip `nvidia-cublas` +

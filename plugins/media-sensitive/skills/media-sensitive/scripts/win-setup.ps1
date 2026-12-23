@@ -44,8 +44,8 @@
   nvidia DLL dirs persisted to the user PATH, then (2) the CUDA toolkit via
   winget (Nvidia.CUDA; missing winget is reported with the fix), then (3)
   the manual CUDA 13 + cuDNN 9 + MSVC links - and the run still fails
-  clearly when no interpreter exposes CUDAExecutionProvider (same weights
-  run on every provider; scan.py --gpu-provider selects it, missing
+  clearly when no interpreter exposes CUDAExecutionProvider (CPU uses int8,
+  GPU uses the pinned fp32 ViT; scan.py --gpu-provider selects it, missing
   backends fall back to CPU with a warning). Default None keeps CPU-only.
   Combines with -VerifyOnly to only report which EPs each interpreter sees.
 
@@ -342,8 +342,8 @@ if (-not $fail) {
 
 # --- 2b. optional GPU wheel (S-GPU #182: explicit consent via -Gpu; never required) ---
 # Passing -Gpu IS the consent to replace plain onnxruntime with the pinned GPU
-# wheel for every usable interpreter (same weights run on every provider;
-# scan.py --gpu-provider selects it later). Skip-if-present like every other
+# wheel for every usable interpreter (CPU uses int8, GPU uses the pinned fp32
+# ViT; scan.py --gpu-provider selects it later). Skip-if-present like every other
 # tool here: an interpreter that already exposes the wanted EP is untouched.
 # With -VerifyOnly this only reports which EPs each interpreter sees.
 $epProbe = "import onnxruntime; print(','.join(onnxruntime.get_available_providers()))"

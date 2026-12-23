@@ -23,6 +23,7 @@ import threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fetch_models as fm  # noqa: E402
 import frames as fr  # noqa: E402
+import tiers  # noqa: E402
 
 # NudeNet 3.4.2 label order (index = class channel). Taken from the reference nudenet.py;
 # S04 must confirm it against the real weights (decode parity).
@@ -58,6 +59,12 @@ GPU_EP_FOR = {
 }
 GPU_AUTO_ORDER = ("cuda", "dml", "coreml")
 CPU_EP = "CPUExecutionProvider"
+# SENS-VIT-GPU (#609): the int8 ViT graph uses DynamicQuantizeLinear, which
+# has no CUDA kernel in ONNX Runtime, so most of its nodes run on CPU. Every
+# GPU backend therefore uses the pinned fp32 ViT from the same upstream repo
+# (models.json role second-opinion-fp32); CPU keeps the int8 default.
+GPU_SECOND_OPINION_ROLE = "second-opinion-fp32"
+SECOND_OPINION_ROLE = "second-opinion"
 
 # S-GPUMEM (#223): one shared session per model, so N --jobs threads infer
 # on the same CUDA context. The arena grows at the concurrency peak and never
@@ -309,6 +316,26 @@ def resolve_execution_providers(requested="cpu", available=()):
             "falling back to CPU (install the matching onnxruntime build to use it)" % (key, ep))
 
 
+def select_second_opinion_entry(models, gpu_selected):
+    """Pick the second-opinion manifest entry for the selected provider.
+
+    SENS-VIT-GPU (#609): the int8 ViT uses DynamicQuantizeLinear, which has no
+    CUDA kernel, so any non-CPU provider must use the pinned fp32 ViT (role
+    second-opinion-fp32). CPU keeps the int8 default. Raises BackendUnavailable
+    when the required entry is missing from the manifest.
+    """
+    if gpu_selected != "cpu":
+        e = next((m for m in models if m.get("role") == GPU_SECOND_OPINION_ROLE), None)
+        if e is None:
+            raise BackendUnavailable(
+                "GPU second-opinion model missing from manifest (role %s): the int8 "
+                "ViT needs DynamicQuantizeLinear, which has no CUDA kernel; the GPU "
+                "path requires the pinned fp32 model" % GPU_SECOND_OPINION_ROLE)
+        return e
+    return next((m for m in models if m.get("role") == SECOND_OPINION_ROLE
+                 and m.get("default")), None)
+
+
 class BackendUnavailable(Exception):
     pass
 
@@ -469,14 +496,9 @@ class RealBackend:
         # providers are queried and the sessions are created.
         preload_gpu_dlls(ort)
         models = fm.load_manifest(manifest)
-        want = ["detector"] + (["second-opinion"] if second_opinion else [])
-        self.entries = {}
-        for role in want:
-            e = next((m for m in models if m["role"] == role and m.get("default")), None)
-            ok, why = fm.cached_ok(models_dir, e) if e else (False, "not in manifest")
-            if not ok:
-                raise BackendUnavailable("%s model not ready: %s (%s)" % (role, e["name"] if e else role, why))
-            self.entries[role] = e
+        # Resolve the provider BEFORE picking the second-opinion model: a GPU
+        # backend needs the fp32 ViT (SENS-VIT-GPU #609), CPU keeps the int8
+        # default. The effective provider is still read back from the sessions.
         try:
             available = list(ort.get_available_providers())
         except Exception:
@@ -490,6 +512,30 @@ class RealBackend:
         self.arena_extend_strategy = arena_extend_strategy or CUDA_ARENA_EXTEND_STRATEGY
         _providers, _sel, self.gpu_warning = resolve_execution_providers(
             self.gpu_requested, available)
+        det_e = next((m for m in models if m["role"] == "detector" and m.get("default")), None)
+        ok, why = fm.cached_ok(models_dir, det_e) if det_e else (False, "not in manifest")
+        if not ok:
+            raise BackendUnavailable("detector model not ready: %s (%s)"
+                                     % (det_e["name"] if det_e else "detector", why))
+        self.entries = {"detector": det_e}
+        if second_opinion:
+            sec_e = select_second_opinion_entry(models, _sel)
+            if _sel != "cpu":
+                ok, why = fm.cached_ok(models_dir, sec_e)
+                if not ok:
+                    raise BackendUnavailable(
+                        "second-opinion model not ready for GPU: %s (%s); the GPU path uses "
+                        "the fp32 ViT (int8 DynamicQuantizeLinear has no CUDA kernel). "
+                        "Fetch it with: python3 -I fetch_models.py --only %s"
+                        % (sec_e["name"], why, sec_e["name"]))
+            else:
+                ok, why = fm.cached_ok(models_dir, sec_e) if sec_e else (False, "not in manifest")
+                if not ok:
+                    raise BackendUnavailable("second-opinion model not ready: %s (%s)"
+                                             % (sec_e["name"] if sec_e else "second-opinion", why))
+            # Keyed by the logical role so info.models keeps one stable shape
+            # and the resume header records the exact model that ran (name+sha).
+            self.entries[SECOND_OPINION_ROLE] = sec_e
         # Session providers carry the S-GPUMEM (#223) CUDA arena options and
         # the #238 session-level read-back stays on _mk_session below: the
         # recorded providers are what the session reports, never the request.
@@ -656,9 +702,72 @@ class RealBackend:
         """SENS-SPAWN-PERF (#601): same batched run from pre-decoded raw tensors."""
         return self._second_arrays([self._pre_sec_raw(r) for r in raws])
 
+    def _empty_det(self):
+        """Detector placeholder for frames skipped by the SENS-EARLY-EXIT (#610)
+        second-opinion cut: second < 0.30 already makes frame_tier `safe`, so
+        the detector output cannot change the tier. Frames with second >= 0.30
+        (and --no-second-opinion runs) still run the detector."""
+        return summarize({})
+
+    def _classify_png_chunk(self, pngs):
+        """Second opinion first; skip the detector when second < SECOND_CUT.
+        Never gates the second model on the detector: a high second alone is
+        still `review` (S04 #46)."""
+        secs = self._second_batch(pngs) if self.sec is not None else [None] * len(pngs)
+        if self.sec is None:
+            dets = self._detect_batch(pngs)
+        else:
+            dets = [self._empty_det() for _ in pngs]
+            need = [i for i, s in enumerate(secs)
+                    if s is not None and s >= tiers.SECOND_CUT]
+            if need:
+                got = self._detect_batch([pngs[i] for i in need])
+                for pos, i in enumerate(need):
+                    dets[i] = got[pos]
+        out = []
+        for det, sec in zip(dets, secs):
+            res = dict(det)
+            res["second"] = sec
+            out.append(res)
+        return out
+
+    def _classify_raw_chunk(self, chunk):
+        have_raw = all(raw and "det" in raw for _k, _i, _p, raw in chunk)
+        if self.sec is not None:
+            if have_raw and all("sec" in raw for _k, _i, _p, raw in chunk):
+                secs = self._second_raw_batch([raw["sec"] for _k, _i, _p, raw in chunk])
+                dets = [self._empty_det() for _ in chunk]
+                need = [i for i, s in enumerate(secs)
+                        if s is not None and s >= tiers.SECOND_CUT]
+                if need:
+                    got = self._detect_raw_batch([chunk[i][3]["det"] for i in need])
+                    for pos, i in enumerate(need):
+                        dets[i] = got[pos]
+                out = []
+                for det, sec in zip(dets, secs):
+                    res = dict(det)
+                    res["second"] = sec
+                    out.append(res)
+                return out
+            return self._classify_png_chunk([png for _k, _i, png, _raw in chunk])
+        if have_raw:
+            dets = self._detect_raw_batch([raw["det"] for _k, _i, _p, raw in chunk])
+        else:
+            dets = self._detect_batch([png for _k, _i, png, _raw in chunk])
+        out = []
+        for det in dets:
+            res = dict(det)
+            res["second"] = None
+            out.append(res)
+        return out
+
     def classify(self, key, idx, png):
-        res = self._detect(png)
-        res["second"] = self._second(png) if self.sec is not None else None
+        sec = self._second(png) if self.sec is not None else None
+        if sec is not None and sec < tiers.SECOND_CUT:
+            res = self._empty_det()
+        else:
+            res = self._detect(png)
+        res["second"] = sec
         return res
 
     def classify_batch(self, items, batch=None):
@@ -671,13 +780,7 @@ class RealBackend:
         out = []
         for start in range(0, len(items), batch):
             chunk = items[start:start + batch]
-            pngs = [p for _, _, p in chunk]
-            dets = self._detect_batch(pngs)
-            secs = self._second_batch(pngs) if self.sec is not None else [None] * len(chunk)
-            for det, sec in zip(dets, secs):
-                res = dict(det)
-                res["second"] = sec
-                out.append(res)
+            out.extend(self._classify_png_chunk([p for _, _, p in chunk]))
         return out
 
     def classify_raw_batch(self, items, batch=None):
@@ -691,26 +794,7 @@ class RealBackend:
             raise ValueError("batch must be >= 1, got %r" % (batch,))
         out = []
         for start in range(0, len(items), batch):
-            chunk = items[start:start + batch]
-            have_raw = all(raw and "det" in raw for _k, _i, _p, raw in chunk)
-            if self.sec is not None:
-                if have_raw and all("sec" in raw for _k, _i, _p, raw in chunk):
-                    dets = self._detect_raw_batch([raw["det"] for _k, _i, _p, raw in chunk])
-                    secs = self._second_raw_batch([raw["sec"] for _k, _i, _p, raw in chunk])
-                else:
-                    pngs = [png for _k, _i, png, _raw in chunk]
-                    dets = self._detect_batch(pngs)
-                    secs = self._second_batch(pngs)
-            else:
-                if have_raw:
-                    dets = self._detect_raw_batch([raw["det"] for _k, _i, _p, raw in chunk])
-                else:
-                    dets = self._detect_batch([png for _k, _i, png, _raw in chunk])
-                secs = [None] * len(chunk)
-            for det, sec in zip(dets, secs):
-                res = dict(det)
-                res["second"] = sec
-                out.append(res)
+            out.extend(self._classify_raw_chunk(items[start:start + batch]))
         return out
 
 

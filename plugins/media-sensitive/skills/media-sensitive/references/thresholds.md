@@ -108,6 +108,18 @@ Video units: every sampled frame gets a verdict; unit tier = highest frame tier,
 `review`. Mean scores are not used (they dilute short events). (Live Photo and HEIC/HEIF
 units never reach scoring: the S09 user-rule exclusion removes them before any decode.)
 
+Early exit (SENS-EARLY-EXIT #610): tiers only rise, so the scan processes frames
+coarse-to-fine (base grid first, scene-change extras after) in growing inference
+chunks and stops sampling a video member as soon as its accumulated unit tier is
+`sensitive` (one very strong frame or two hits >= 1 s apart). Tiers are identical to a
+full pass; for sensitive units hit counts (`n_frames`, `n_hit_frames`, `first_hit_t`),
+max scores and the thumbnail can differ because later frames were not sampled (plan
+notes record the early exit). Frames whose second opinion is below 0.30 skip the
+detector (`frame_tier` is `safe` regardless); detector fields for those frames are
+0/None and `max_det_core`/evidence can drop on safe units. The second model is never
+gated on the detector: a high second opinion alone still lands `review`. Extraction
+stays one ffmpeg call per video (#601); only model inference stops early.
+
 Sampling: ffmpeg scene changes (`gt(scene,0.3)`, taken 0.08 s after the cut, at most 60; tune
 with `--scene-threshold`) plus 20 midpoints of equal segments (`--even-points N`); scene frames
 within 0.5 s of an existing instant are dropped.
@@ -164,13 +176,16 @@ NOT verified: any positive behaviour of the second opinion and of the exposed cl
 images were used, by design), real photos, HEIC. The 114 user labels of #177
 are the tuning data (ROC calibration S04 #46, above).
 
-## Quant drift int8 vs fp32 (card S07)
+## Quant drift int8 vs fp32 (card S07) and the GPU model (SENS-VIT-GPU #609)
 Same upstream repo (`AdamCodd/vit-base-nsfw-detector`), two files: the pinned int8
-`onnx/model_quantized.onnx` (the scan's second opinion) and the fp32 `onnx/model.onnx`
-(`models.json` `adamcodd-vit-fp32`, drift reference only, never loaded by the scan; pin
-verified against the cached file, single source like the 2026-12-10 download). Re-run with
-`python3 -I scripts/quant_drift.py` (needs the skill venv + both files cached). Guarded by
-the plugin real-model test (`DRIFT_BOUND = 0.05`).
+`onnx/model_quantized.onnx` (the CPU scan's second opinion) and the fp32 `onnx/model.onnx`
+(`models.json` `adamcodd-vit-fp32`, drift reference AND the second-opinion model on every
+GPU backend since #609: the int8 graph contains `DynamicQuantizeLinear`, which has no CUDA
+kernel, so the owner's CUDA profile ran 393 nodes on CPU / 3996 ms vs 1974 CUDA nodes /
+1208 ms; the fp32 graph has no quantize ops. CPU keeps int8; the model name+sha are in the
+resume header. Pin verified against the cached file, single source like the 2026-12-10
+download). Re-run with `python3 -I scripts/quant_drift.py` (needs the skill venv + both
+files cached). Guarded by the plugin real-model test (`DRIFT_BOUND = 0.05`).
 
 Environment: Python 3.13.5, numpy 2.5.3, onnxruntime 1.32.0, Linux x86_64 CPU. Synthetic
 benign inputs only (no explicit images, by design; no user media):
@@ -189,3 +204,12 @@ flagging bar in both precisions (the highest, flat black 0.28, is under the 0.30
 corroboration bar), and the max drift (0.0083) is ~60x smaller than that 0.30 bar.
 S04 (#46) used this bound when placing the lone-second bar: the 0.0577 margin to
 the lowest sensitive second clears it ~7x.
+
+Tier diff against int8 on the labelled fixtures (#609): applying the measured max
+drift (0.008297) in both directions to every `second` score of the 114 owner-labelled
+points (`s-tie2-177.json`) changes 0 tiers; the closest points around 0.30 are 0.3577
+(sensitive, above) and 0.2058 (not_sensitive, below), both further than the drift bound.
+On the synthetic benign inputs the fp32 scores near 0.30 stay safe too: flat black
+0.272215 (int8) vs 0.275545 (fp32), white 0.193632 vs 0.201929, both below 0.30.
+`test_vit_gpu_609` in the plugin suite pins this analysis; the real-model test
+re-checks both cached models when present.

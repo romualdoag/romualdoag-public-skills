@@ -4,10 +4,11 @@
 Usage:
   python3 scripts/quant_drift.py [--models-dir DIR] [--only NAME ...]
 
-Loads the pinned int8 ViT (the scan's second opinion) and the fp32 reference from the
-same upstream repo (models.json: adamcodd-vit-int8 / adamcodd-vit-fp32), runs both over
-the same synthetic benign inputs (ffmpeg test sources, nothing explicit, no user media)
-and reports per-input absolute score drift plus max/mean.
+Loads the pinned int8 ViT (the CPU scan's second opinion) and the fp32 reference from the
+same upstream repo (models.json: adamcodd-vit-int8 / adamcodd-vit-fp32; the fp32 file is
+also the GPU second opinion since SENS-VIT-GPU #609), runs both over the same synthetic
+benign inputs (ffmpeg test sources, nothing explicit, no user media) and reports per-input
+absolute score drift plus max/mean.
 
 Exit 0 with a table on stdout (and --out-json for machines). Exit 2 when a model file
 is missing or hash-invalid (run scripts/fetch_models.py first). Needs numpy +

@@ -63,8 +63,8 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    `--yes` only after the user agreed; `--offline` never uses the network.
    `--list` shows the manifest and cache state, `--verify` only checks the cache.
    `--list` also prints which GPU execution providers this interpreter sees
-   (informational: the same hash-pinned weights run on every
-   provider) plus the opt-in install commands.
+   (informational; CPU uses int8, GPU uses the pinned fp32 ViT: fetch it with
+   `--only adamcodd-vit-fp32`) plus the opt-in install commands.
    `--progress on|off` (default `on`) prints per-model `fetch: [i/N] name` plus
    throttled `fetch: <name>: X/Y MB` byte counters to stderr only.
 3. **Scan** - `python3 -I scripts/scan.py ROOT... --out OUTDIR` (OUTDIR outside ROOT). Options:
@@ -118,7 +118,7 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    (`site-packages/nvidia/**`) before sessions; the doctor runs a tiny inference,
    not just the provider list. Nothing GPU-related is installed without consent.
    Per-OS/vendor install matrix, CUDA runtime order and the wall-time measure
-   recipe: [references/gpu.md](references/gpu.md). Same weights on every provider; CI runs CPU + `--mock` only.
+   recipe: [references/gpu.md](references/gpu.md). CPU uses int8, GPU uses fp32; CI runs CPU + `--mock` only.
    **GPU memory (CUDA):** every `--jobs` worker infers on one
    shared session, so concurrent runs peak the CUDA arena together - GPU
    inference is gated to `--gpu-concurrency N` simultaneous runs (default 1,
@@ -229,7 +229,7 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
 See [references/thresholds.md](references/thresholds.md) (calibrated). `review` needs a corroborating second opinion (>= 0.30),
 with or without detector support; a missing second opinion or one below 0.30 is
 `safe`. Video: `sensitive` needs two hit
-frames at least 1 s apart or one very strong frame; a lone weak hit becomes `review`.
+frames at least 1 s apart or one very strong frame; a lone weak hit becomes `review`; sampling stops early once sensitive (hit counts/thumbnails may differ).
 
 ## Files
 `scripts/scan.py`, `apply.py`, `undo.py`, `fetch_models.py`, `classify.py`, `frames.py`, `tiers.py`, `models.json`,
