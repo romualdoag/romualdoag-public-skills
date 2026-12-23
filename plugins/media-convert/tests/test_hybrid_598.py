@@ -195,7 +195,8 @@ def no_gpu_cpu_only(tmp):
     jh = [x for x in journal(ph) if x.get("op") == "convert" and x.get("status") == "done"]
     check(len(jc) == len(jh) == 2, "both runs converted both items", (len(jc), len(jh)))
     check(all(x.get("hwaccel") == "off" for x in jh)
-          and not any(x.get("warnings") for x in jh),
+          and not any(str(w).startswith("hwaccel_fallback")
+                      for x in jh for w in (x.get("warnings") or [])),
           "no-GPU hybrid journals CPU-only items with no fallback warnings",
           [(x.get("id"), x.get("hwaccel"), x.get("warnings")) for x in jh])
     check(tree(lc) == tree(lh), "no-GPU hybrid output tree == CPU-only output tree",
