@@ -21,6 +21,16 @@
 - `--no-blur` writes recognisable thumbnails: use only if the user asks, and delete them afterwards.
 - No face recognition, no age estimation, no identity, no gender features: FACE_* detector classes
   are discarded and never reported.
+- Local review evaluation and calibration (#611): the owner's `labels.csv`, the
+  candidate config JSON and the `eval_review.py` report stay on the local machine.
+  `eval_review.py` and `calibration.py` never open a network connection; stdout/JSON
+  carry aggregate counts and metrics only (no paths, no per-item labels; `--list-missed`
+  is the only opt-in that prints local paths, to stdout only). The bakeoff runner
+  (`bakeoff.py`) reads local ONNX files and synthetic fixtures and never uploads
+  anything; candidate weights are downloaded only through `fetch_models.py` with the
+  usual licence/size consent and SHA-256 pin (the experimental registry
+  `scripts/bakeoff_models.json` is not part of the default scan). `--second-scores`
+  and the candidate scores CSV are local files as well.
 
 ## Licence disclosure (shown before download)
 The NudeNet 320n detector weights: upstream metadata says MIT, the shipped LICENSE is AGPL-3.0, and the
