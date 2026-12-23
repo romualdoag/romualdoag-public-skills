@@ -14,10 +14,12 @@ libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
 
-**Release 2.0.0 (2026-12-23):** all six skills are at 2.0.0, published as tag and
-GitHub Release `v2.0.0` (the first ones; `v1.0.0` was never tagged). Mentions of
-`v1.0.0` below are history. Open: #620 (CI guard that fails a shipped-file change
-without a version bump). Until it exists, bump the version in every release PR.
+**Release 2.0.1 (2026-12-23):** all six skills are at 2.0.1 (patch on top of the
+published `v2.0.0` tag): media-sensitive temp-leftover cleanup (#628) and the
+shipped-file version-bump guard in `tests/check_repo.py` (#620, `2.0.0` is the
+baseline; every PR touching shipped files bumps all six + CHANGELOG). Update
+installed plugins with the commands in README "Como atualizar" (Claude Code only
+refreshes cached plugin files when the version changes).
 
 ## 1. Rules agreed with the user (do not re-ask)
 - Correct results matter more than runtime/hardware. Thorough checks by default; speed only opt-in.

@@ -3590,7 +3590,9 @@ def run(work):
                            ("test_eval_611.py", "SENS-REVIEW-RATE (#611, test_eval_611.py)"),
                            ("test_bakeoff_612.py", "SENS-BAKEOFF (#612, test_bakeoff_612.py)"),
                            ("test_learn_review_613.py",
-                            "SENS-LEARN-REVIEW (#613, test_learn_review_613.py)")):
+                            "SENS-LEARN-REVIEW (#613, test_learn_review_613.py)"),
+                           ("test_temp_leftovers_628.py",
+                            "SENS-TEMP-LEFTOVERS (#628, test_temp_leftovers_628.py)")):
         _proc = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", _fname)],
                                capture_output=True, text=True)
         print(_proc.stdout, end="")

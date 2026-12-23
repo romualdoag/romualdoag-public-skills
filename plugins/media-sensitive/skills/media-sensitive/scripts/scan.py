@@ -143,11 +143,13 @@ changes (no state file, no new plan keys, byte-identical outputs).
 """
 import argparse
 import csv
+import errno
 import hashlib
 import html
 import json
 import os
 import re
+import secrets
 import shutil
 import stat
 import sys
@@ -173,13 +175,15 @@ import frames as fr  # noqa: E402
 import medialib as ml  # noqa: E402
 import tiers  # noqa: E402
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_revisar", "_duplicados", "_sensivel", "_social_stamp", "media-repair-backup"}
 
 EXIFTOOL_PROGRESS_BATCH = 100  # files per `exiftool: batch i/k` line (reporting only)
 HEARTBEAT_EVERY_S = 30.0  # heartbeat cadence inside long phases (S-PROG)
 HEARTBEAT_ENV = "MEDIA_SENSITIVE_HEARTBEAT_S"  # tests: override the cadence
+WORK_PREFIX = "media-sensitive-"  # upload-safe temp dirs; startup cleans stale ones (#628)
+OWNER_FILE = ".owner.json"  # pid + started + token inside each work dir (#628)
 
 
 def _fmt_dur(s):
@@ -669,6 +673,17 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
         by_idx = {idx: payload for idx, payload in pairs}
         phases = fr.coarse_fine_indices(base_times, times)
         stop = None
+
+        def _drop_raw(idxs):
+            """#628: raw tensors are deleted per frame as soon as they are scored."""
+            for idx in idxs:
+                for rp in by_idx[idx].values():
+                    try:
+                        if os.path.isfile(rp):
+                            os.remove(rp)
+                    except OSError:
+                        pass
+
         for phase in phases:
             idxs = [i for i in phase if i in by_idx]
             for chunk_idx in _early_chunks(idxs, a.infer_batch):
@@ -678,7 +693,10 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
                     items = [(base, idx, by_idx[idx]) for idx in chunk_idx]
                 try:
                     if raw_mode:
-                        results = backend.classify_raw_batch(items, batch=a.infer_batch)
+                        try:
+                            results = backend.classify_raw_batch(items, batch=a.infer_batch)
+                        finally:
+                            _drop_raw(chunk_idx)
                     else:
                         results = backend.classify_batch(items, batch=a.infer_batch)
                 except Exception as exc:
@@ -1324,6 +1342,138 @@ def write_outputs(out, units, skipped, excluded, settings, a, incremental=None,
         fh.write(doc)
 
 
+def _temp_root():
+    """OS temp root, preferring the standard env vars (TMPDIR/TEMP/TMP).
+
+    Avoids tempfile's cached gettempdir() so a scan started with TMPDIR/TEMP/TMP
+    set (tests, CI, user shell) always creates and cleans work dirs there.
+    """
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        value = os.environ.get(key)
+        if value and os.path.isdir(value):
+            return value
+    return tempfile.gettempdir()
+
+
+def _dir_owned_by_current_user(st):
+    if not hasattr(os, "getuid"):
+        return True
+    try:
+        return st.st_uid == os.getuid()
+    except OSError:
+        return False
+
+
+def _pid_alive(pid):
+    """True when `pid` names a live process (conservative and cross-platform)."""
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        # os.kill(pid, 0) on Windows calls TerminateProcess: never use it as a probe.
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            handle = kernel32.OpenProcess(0x1000, False, int(pid))  # QUERY_LIMITED_INFORMATION
+            if not handle:
+                return ctypes.get_last_error() == 5  # ERROR_ACCESS_DENIED -> exists
+            try:
+                code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return True  # unknown: never delete
+                return code.value == 259  # STILL_ACTIVE
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        return exc.errno != errno.ESRCH
+    return True
+
+
+def _read_owner_marker(path):
+    marker = os.path.join(path, OWNER_FILE)
+    try:
+        st = os.lstat(marker)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        with open(marker, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    pid = data.get("pid")
+    started = data.get("started")
+    token = data.get("token")
+    if (not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0
+            or not isinstance(started, (int, float)) or isinstance(started, bool)
+            or not isinstance(token, str) or not token.strip()):
+        return None
+    return data
+
+
+def create_work_dir(temp_root=None):
+    """Create this scan's private temp work dir and write its owner marker (#628)."""
+    root = temp_root or _temp_root()
+    work = tempfile.mkdtemp(prefix=WORK_PREFIX, dir=root)
+    marker = os.path.join(work, OWNER_FILE)
+    info = {"pid": os.getpid(), "started": time.time(), "token": secrets.token_hex(16)}
+    try:
+        fd = os.open(marker, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(info, fh, sort_keys=True)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    return work
+
+
+def cleanup_stale_work_dirs(temp_root=None):
+    """Remove stale media-sensitive-* work dirs left by a force-killed scan (#628).
+
+    Only a real directory (never a symlink), owned by the current user (POSIX),
+    with a valid owner marker and a dead owner PID is removed. A live
+    concurrent scan, a marker-less or invalid-marker dir and another user's dir
+    are never touched. Returns the list of removed paths.
+    """
+    root = temp_root or _temp_root()
+    removed = []
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return removed
+    for name in names:
+        if not name.startswith(WORK_PREFIX):
+            continue
+        path = os.path.join(root, name)
+        try:
+            st = os.lstat(path)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            continue
+        if not _dir_owned_by_current_user(st):
+            continue
+        info = _read_owner_marker(path)
+        if info is None or _pid_alive(info["pid"]):
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+        if not os.path.exists(path):
+            removed.append(path)
+    return removed
+
+
 def _cache_dir():
     xdg = os.environ.get("XDG_CACHE_HOME")
     if xdg:
@@ -1479,6 +1629,12 @@ def main(argv=None):
         if rc:
             return rc
     prog = _Progress(a.progress == "on")
+    # #628: remove work dirs left behind by a previous scan killed abruptly
+    # (SIGKILL/TerminateProcess); live scans and non-owned/no-marker dirs stay.
+    stale_removed = cleanup_stale_work_dirs()
+    if stale_removed:
+        sys.stderr.write("cleaned %d stale media-sensitive temp dir(s) from an interrupted scan\n"
+                         % len(stale_removed))
 
     roots = []
     for raw in a.roots:
@@ -1839,7 +1995,7 @@ def main(argv=None):
         interrupt_after = int(os.environ.get("MEDIA_SENSITIVE_TEST_INTERRUPT_AFTER") or 0)
     except ValueError:
         interrupt_after = 0  # tests only: raise KeyboardInterrupt after N appended units
-    work = tempfile.mkdtemp(prefix="media-sensitive-")
+    work = create_work_dir()
     n_new = 0
 
     def interrupted():

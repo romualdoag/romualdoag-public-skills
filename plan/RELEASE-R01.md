@@ -1,9 +1,11 @@
 # Release runbook - all six skills (tag + GitHub Release)
 
 Current release: **v2.0.0** (owner decision, 2026-12-23): the first published tag.
-`v1.0.0` was prepared (#374, #449, gate #378, closed) but never tagged. For a later
-release, replace `2.0.0` below, bump every version string and add the CHANGELOG
-section in a PR first.
+`v1.0.0` was prepared (#374, #449, gate #378, closed) but never tagged. Main now
+carries the **2.0.1** patch (`CHANGELOG.md` has `## [2.0.1]`); use this runbook
+replacing `2.0.0` by `2.0.1` when tagging it. For a later release, replace the
+version below, bump every version string and add the CHANGELOG section in a PR
+first.
 
 ## Scope
 
@@ -68,9 +70,29 @@ marketplace root.
 
 Versions must agree before tagging: `plugin.json` = `marketplace.json` =
 `SKILL.md` metadata = README status = script `VERSION` constants (when present)
-= `2.0.0` for all six plugins. `CHANGELOG.md` has the `## [2.0.0]` section with
-the release date (if the tag is created on another day, update that date first
-through a normal PR).
+= `2.0.0` for all six plugins (or the current release version). `CHANGELOG.md`
+has the matching `## [<version>]` section with the release date (if the tag is
+created on another day, update that date first through a normal PR).
+
+### Version bump rule and installed-plugin updates (#620)
+
+Every PR that changes a plugin's **shipped** files must bump the version of all
+six plugins and add/update the `CHANGELOG.md` section; `tests/check_repo.py`
+enforces this against the git base (`REPO_VERSION_BASE`, `GITHUB_BASE_REF` or
+`origin/main`/`main`; 2.0.0 is the baseline before 2.0.1).
+
+- **Shipped** (user installs/reads it): `plugins/<p>/skills/**`,
+  `plugins/<p>/.claude-plugin/**` (plugin.json + icon), `plugins/<p>/README.md`,
+  `LICENSE`, `QUICKSTART-WINDOWS.md`.
+- **Internal** (no bump needed): `DEVLOG.md`, `SPEC.md`, `tests/**`, `evals/**`,
+  `fixture/**`.
+- **Update an installed plugin** after the bump is merged: `git pull` then
+  `./install.sh --agent <client> --skill <skill> --force` (or `--agent all
+  --force`); in Claude Code update marketplace + plugin via `/plugin` (CLI:
+  `claude plugin marketplace update romualdoag-public-skills`,
+  `claude plugin update <plugin>@romualdoag-public-skills`) and restart the
+  client. Claude Code only refreshes the cached copy when the version changes
+  (see README "Como atualizar").
 
 ## Tag and GitHub Release (only after every preflight step passed)
 

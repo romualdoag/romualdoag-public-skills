@@ -61,6 +61,40 @@ run on the exact commit being tagged. `tests/check_repo.py`
 `tests-${{ github.ref }}` + `cancel-in-progress: true` block, and requires this
 section to stay in the docs.
 
+## Shipped version bump check (#620)
+
+`repo-check` runs `tests/check_repo.py`, which fails when a plugin's shipped
+files changed since the git base without a bump of the plugin version.
+**Shipped** (what a user installs/reads with the plugin): `plugins/<p>/skills/**`,
+`plugins/<p>/.claude-plugin/**` (plugin.json + icon), `plugins/<p>/README.md`,
+`LICENSE` and `QUICKSTART-WINDOWS.md`. **Internal** (never installed as skill
+logic, no bump needed): `DEVLOG.md`, `SPEC.md`, `tests/**`, `evals/**`,
+`fixture/**`. All six plugins share one release version and
+`check_release_packaging`/`check_install_docs` keep `plugin.json`,
+`marketplace.json`, `SKILL.md` metadata, script `VERSION` constants, README
+status and `CHANGELOG.md` in sync. `2.0.0` is the released baseline; `2.0.1` is
+the first bump checked by this rule.
+
+Base resolution: `REPO_VERSION_BASE` (explicit ref/commit; an invalid value
+fails loudly), else `GITHUB_BASE_REF` (`origin/<ref>` then `<ref>`), else
+`origin/main`, `main`, `origin/master`, `master`; compared via
+`git merge-base HEAD <base>`. Without git or a resolvable base the check prints
+a clear `SKIP: version bump check: ...` and does not fail (source tarballs and
+repos without a remote still work). `repo-check` checks out with
+`fetch-depth: 0` and passes the PR base SHA through `REPO_VERSION_BASE`, so PRs
+enforce the rule; locally use
+`REPO_VERSION_BASE=origin/main python3 -I tests/check_repo.py`. Synthetic git
+repos in temp dirs (`tests/test_version_bump.py`) cover shipped change without
+bump -> fail, bumped -> pass, internal docs only -> pass, no git -> clear skip.
+
+To update an installed plugin after a merged bump: `git pull`, then
+`./install.sh --agent <client> --skill <skill> --force` (or `--agent all
+--force`); in Claude Code use `/plugin` to update marketplace + plugin (CLI:
+`claude plugin marketplace update romualdoag-public-skills` and
+`claude plugin update <plugin>@romualdoag-public-skills`) and restart the
+client. Claude Code only replaces installed files when the plugin version
+changes (see README "Como atualizar").
+
 ## Mapping (single source of truth)
 
 `tests/ci/detect-plugins.sh`: changed files (args or stdin, one per line) →
