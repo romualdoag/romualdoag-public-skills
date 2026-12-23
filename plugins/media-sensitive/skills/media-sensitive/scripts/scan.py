@@ -175,7 +175,7 @@ import frames as fr  # noqa: E402
 import medialib as ml  # noqa: E402
 import tiers  # noqa: E402
 
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_revisar", "_duplicados", "_sensivel", "_social_stamp", "media-repair-backup"}
 
@@ -1326,6 +1326,37 @@ def write_outputs(out, units, skipped, excluded, settings, a, incremental=None,
                     lines.append("  labels %s: %d/%d sensitive (precision %.3f, miss rate %.3f)" % (
                         b, rowb.get("sensitive", 0), rowb.get("labelled", 0),
                         float(rowb.get("precision") or 0.0), float(rowb.get("miss_rate") or 0.0)))
+            for m in sorted(ev.get("passes") or {}):
+                parts_b = []
+                for b in ("likely_sensitive", "unsure", "likely_safe"):
+                    rowb = ((ev["passes"][m] or {}).get("buckets") or {}).get(b) or {}
+                    if rowb.get("labelled"):
+                        parts_b.append("%s %d/%d (precision %.3f, miss rate %.3f)" % (
+                            b, rowb.get("sensitive", 0), rowb.get("labelled", 0),
+                            float(rowb.get("precision") or 0.0),
+                            float(rowb.get("miss_rate") or 0.0)))
+                if parts_b:
+                    lines.append("  labels pass %s: %s" % (m, "; ".join(parts_b)))
+        agr = tiebreak.get("agreement") or {}
+        for pkey in sorted(agr.get("pairs") or {}):
+            pair = agr["pairs"][pkey] or {}
+            if not pair.get("n"):
+                continue
+            cells = []
+            for b1 in ("likely_sensitive", "unsure", "likely_safe"):
+                for b2 in ("likely_sensitive", "unsure", "likely_safe"):
+                    cnt = ((pair.get("crosstab") or {}).get(b1) or {}).get(b2, 0)
+                    if cnt:
+                        cells.append("%s/%s=%d" % (b1, b2, cnt))
+            lines.append("  agreement %s: n=%d, buckets agree %d/%d (%.3f); score MAE %s, "
+                         "max abs diff %s; cross-tab %s" % (
+                             " vs ".join(pair.get("models") or pkey.split("|")),
+                             pair.get("n"), pair.get("agree", 0), pair.get("n"),
+                             float(pair.get("agree_rate") or 0.0),
+                             "n/a" if pair.get("score_mae") is None else "%.4f" % pair["score_mae"],
+                             "n/a" if pair.get("max_abs_score_diff") is None
+                             else "%.4f" % pair["max_abs_score_diff"],
+                             ", ".join(cells) or "none"))
     if settings["second_opinion"] is False:
         lines += ["", "WARNING: no second opinion was used, so nothing can be `sensitive`; only `review`."]
     if settings["blur"] is False:
@@ -1397,6 +1428,38 @@ def write_outputs(out, units, skipped, excluded, settings, a, incremental=None,
                         rowb.get("sensitive", 0), rowb.get("labelled", 0)))
             if parts:
                 banner += '<p class="tb">Labels (#611): %s</p>' % esc("; ".join(parts))
+            for m in sorted(ev.get("passes") or {}):
+                parts_p = []
+                for b in ("likely_sensitive", "unsure", "likely_safe"):
+                    rowb = ((ev["passes"][m] or {}).get("buckets") or {}).get(b) or {}
+                    if rowb.get("labelled"):
+                        parts_p.append("%s: precision %.3f / miss rate %.3f (%d/%d sensitive)" % (
+                            b, float(rowb.get("precision") or 0.0),
+                            float(rowb.get("miss_rate") or 0.0),
+                            rowb.get("sensitive", 0), rowb.get("labelled", 0)))
+                if parts_p:
+                    banner += '<p class="tb">Labels pass %s: %s</p>' % (
+                        esc(m), esc("; ".join(parts_p)))
+        agr = tiebreak.get("agreement") or {}
+        for pkey in sorted(agr.get("pairs") or {}):
+            pair = agr["pairs"][pkey] or {}
+            if not pair.get("n"):
+                continue
+            cells = []
+            for b1 in ("likely_sensitive", "unsure", "likely_safe"):
+                for b2 in ("likely_sensitive", "unsure", "likely_safe"):
+                    cnt = ((pair.get("crosstab") or {}).get(b1) or {}).get(b2, 0)
+                    if cnt:
+                        cells.append("%s/%s=%d" % (b1, b2, cnt))
+            banner += ('<p class="tb">Agreement %s: n=%d, buckets agree %d/%d (%.3f); '
+                       'score MAE %s, max abs diff %s; cross-tab %s</p>' % (
+                           esc(" vs ".join(pair.get("models") or pkey.split("|"))),
+                           pair.get("n"), pair.get("agree", 0), pair.get("n"),
+                           float(pair.get("agree_rate") or 0.0),
+                           "n/a" if pair.get("score_mae") is None else "%.4f" % pair["score_mae"],
+                           "n/a" if pair.get("max_abs_score_diff") is None
+                           else "%.4f" % pair["max_abs_score_diff"],
+                           esc(", ".join(cells) or "none")))
     doc = ("<!doctype html><html><head><meta charset='utf-8'>"
            "<meta name=\"robots\" content=\"noindex,nofollow\">"
            "<title>media-sensitive report</title>"

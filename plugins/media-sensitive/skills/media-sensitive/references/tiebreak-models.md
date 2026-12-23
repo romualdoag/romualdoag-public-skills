@@ -1,4 +1,4 @@
-# Extra review passes (opt-in local tie-break models, #621/#623)
+# Extra review passes (opt-in local tie-break models, #621/#623/#624/#625)
 
 `scripts/tiebreak.py` adds **opt-in extra opinions** on `review` units only.
 It is separate from the remote host-agent tie-break export (`references/tie-break.md`,
@@ -44,17 +44,29 @@ byte-identical to the previous release (no extra columns, files or keys).
 # 1) normal first pass (unchanged)
 python3 -I scripts/scan.py ROOT --out OUT
 
-# 2) opt-in extra pass, one model per run (e.g. Marqo; fetch only after user agrees)
+# 2) opt-in extra pass, one model per run (fetch only after the user agrees)
 python3 -I scripts/fetch_models.py --manifest scripts/bakeoff_models.json \
-    --only marqo-nsfw-384-onnx --yes   # only after the user agrees (shows licence/size)
+    --only marqo-nsfw-384-onnx --yes   # only after consent (shows licence/size)
 python3 -I scripts/tiebreak.py --out OUT --tiebreak-model marqo-nsfw-384-onnx
 
-# 3) optional further passes / funnel on unsure only
+# 3) OwenElliott extra passes (#624): s, xs or m; funnel on unsure only
+python3 -I scripts/fetch_models.py --manifest scripts/bakeoff_models.json \
+    --only owenelliott-safety-s-onnx --yes
 python3 -I scripts/tiebreak.py --out OUT --tiebreak-model owenelliott-safety-s-onnx \
     --only-unsure
+python3 -I scripts/tiebreak.py --out OUT --tiebreak-model owenelliott-safety-xs-onnx
 
-# 4) optional #611 owner labels to report precision/miss rate per bucket
-python3 -I scripts/tiebreak.py --out OUT --tiebreak-model marqo-nsfw-384-onnx \
+# 4) Falconsai (#625): int8 on CPU; fp32 on GPU (int8 is refused on GPU)
+python3 -I scripts/fetch_models.py --manifest scripts/bakeoff_models.json \
+    --only falconsai-nsfw-int8-onnx --yes
+python3 -I scripts/tiebreak.py --out OUT --tiebreak-model falconsai-nsfw-int8-onnx
+python3 -I scripts/fetch_models.py --manifest scripts/bakeoff_models.json \
+    --only falconsai-nsfw-fp32-onnx --yes
+python3 -I scripts/tiebreak.py --out OUT --tiebreak-model falconsai-nsfw-fp32-onnx \
+    --gpu-provider cuda
+
+# 5) optional #611 owner labels to report precision/miss rate per bucket/pass
+python3 -I scripts/tiebreak.py --out OUT --tiebreak-model owenelliott-safety-s-onnx \
     --labels labels.csv
 
 # review UI orders/groups by bucket and offers explicit bucket batch votes
@@ -85,15 +97,30 @@ cutoffs default to `score < 0.1` = `likely_safe`, `score >= 0.8` =
 `--tiebreak-sensitive-at`). Unscored units (no stored frames, extraction or
 inference failure) stay `unsure` with an empty score and are counted as
 `unscored`. `tiebreak.json` is the local state (per-pass scores, frames,
-fingerprints, combined buckets, optional label evaluation); keep it with the
-report folder. `plan.json` and all tiers are untouched.
+fingerprints, combined buckets, pairwise agreement, optional label evaluation);
+keep it with the report folder. `plan.json` and all tiers are untouched.
 
 When `--labels FILE` is given (or `OUT/labels.csv` exists) the run joins the
 #611 owner labels and reports per bucket: labelled/sensitive/not_sensitive
 counts, `precision` (sensitive / labelled in the bucket) and `miss_rate`
 (sensitive in the bucket / all labelled sensitive) — aggregate counts only,
-never paths. This measures the buckets; it does not change thresholds or
+never paths. It also reports the same per-bucket metrics **for every pass
+model** under `evaluation.passes` and a labelled-only pairwise cross-tab under
+`evaluation.agreement_labelled`, so each candidate can be compared on the
+owner's labels. This measures the buckets; it does not change thresholds or
 labels.
+
+### Agreement cross-tab (#624/#625)
+
+After every pass, `tiebreak.json` gains an `agreement` block with one entry per
+model pair (`passA|passB`, models sorted) over `review` units scored by both:
+`n`, `agree`, `agree_rate`, full 3x3 `crosstab` of buckets
+(`likely_sensitive`/`unsure`/`likely_safe`), `score_mae` and
+`max_abs_score_diff`. The same line appears in `summary.txt` and in the
+`report.html` banner as `Agreement A vs B: n=..., buckets agree k/n (...);
+score MAE ..., max abs diff ...; cross-tab ...` (counts only, never paths).
+`--labels` additionally adds `agreement_labelled` restricted to labelled units
+and per-pass precision/miss-rate lines (`labels pass NAME: ...`).
 
 ## Review UI buckets
 
@@ -108,7 +135,7 @@ and `review.csv`/`labels.csv` format is unchanged. When set:
 - without tiebreak columns the page, endpoints' effect and queue order are
   unchanged.
 
-## Models and download safeguards (#623 first pass: Marqo)
+## Models and download safeguards (#621/#623/#624/#625)
 
 The registry is `scripts/bakeoff_models.json` (never read by `scan.py` or
 `fetch_models.py` defaults). Models are selectable by registry name; every
@@ -117,9 +144,16 @@ never downloaded by `tiebreak.py`: if the pinned file is not cached, the run
 refuses (exit 1) and prints the licence, size, disclosure and the
 `fetch_models.py --manifest ... --only NAME --yes` command — ask the user and
 get explicit consent first; `fetch_models.py` shows licence/size and asks
-unless `--yes` is passed. `marqo-nsfw-384-onnx` is the first extra model:
-Apache-2.0 (Marqo weights, KanariKanaru ONNX conversion), 22,450,633 bytes,
-SHA-256 `e9350e57…1c24d2` (full pin in the registry).
+unless `--yes` is passed.
+
+| Registry name | Licence | Size | SHA-256 (start…end) | Role / notes |
+|---|---|---|---|---|
+| `marqo-nsfw-384-onnx` | Apache-2.0 (Marqo weights, KanariKanaru ONNX) | 22,450,633 B | `e9350e57…1c24d2` | first extra model (#623); exact Catmull–Rom 384 px |
+| `owenelliott-safety-s-onnx` | MIT (SwiftFormer backbone Apache-2.0) | 23,701,765 B | `fef443ed…6f017e7` | SwiftFormer-s, 224 px, NSFL/NSFW/SFW (#624) |
+| `owenelliott-safety-xs-onnx` | MIT (SwiftFormer backbone Apache-2.0) | 13,137,569 B | `8c28c49d…6f3fb689` | SwiftFormer-xs smaller variant, kept after fixture disagreement check (#624) |
+| `owenelliott-safety-m-onnx` | MIT (SwiftFormer backbone Apache-2.0) | 46,308,944 B | `ddef8084…b3aee7` | larger variant, same preprocessing/mapping (#624) |
+| `falconsai-nsfw-int8-onnx` | Apache-2.0 base; conversion licence **unconfirmed** | 87,333,629 B | `bdc94149…03920` | int8 ViT CPU; refused on selected GPU (`gpu_entry` -> fp32) (#625) |
+| `falconsai-nsfw-fp32-onnx` | Apache-2.0 base; conversion licence **unconfirmed** | 343,401,688 B | `a4316a4f…a7d9c` | pinned fp32 sibling for GPU (#625) |
 
 ### Marqo preprocessing parity (#623)
 
@@ -154,12 +188,106 @@ bit-exact upstream implementation. Scores near a bucket cutoff (0.1 / 0.8)
 could flip between the two filters. Other candidates in the registry have no
 provider preprocessing manifest and stay on the bilinear path.
 
+### OwenElliott image-safety-classifier s/xs/m (#624)
+
+The three OwenElliott entries are SwiftFormer fine-tunes (a different backbone
+family from the ViT AdamCodd/Falconsai/Marqo models, so errors may be less
+correlated — **not measured** on owner labels yet). Weights and ONNX files are
+MIT (`LICENSE` in each repo; SwiftFormer backbone Apache-2.0). `s` is the
+variant named by the card; `xs` is the smaller 13.1 MB variant whose pin was
+added in #624; `m` stays pinned for completeness.
+
+**Preprocessing correction (from #612):** the shipped ONNX graph bakes
+ImageNet normalization and softmax into the graph (the upstream ONNX export
+script applies
+`(x - mean) / std` and `softmax`; input is named `image`, output `probabilities`
+of length 3). The ONNX README says to resize and pass RGB pixels in 0–255.
+The #612 runner instead applied its own ImageNet normalization before feeding
+the graph, double-normalizing the input (benign synthetic fixtures then scored
+around 0.43–0.52). The registry now carries `"normalize": false` (feed RGB
+0–255 after exact resize 224×224; `postprocess: none`) and the runner skips
+`/255` + mean/std. Upstream timm uses bicubic center crop 0.95; the runner
+still uses exact 224×224 resize without center crop, so **score parity with
+upstream PyTorch was NOT validated** (synthetic fixtures and loader checks
+only).
+
+**NSFL mapping (decided):** labels are `["NSFL", "NSFW", "SFW"]` (order from
+the model config). `NSFL` (gore) and `NSFW` map to `sensitive`; `SFW` maps to
+`safe`. The sensitive score is **`P(NSFL) + P(NSFW)`** (`sensitive_indices:
+[0, 1]`, `sensitive_reduce: "sum"`, i.e. `1 - P(SFW)`); `sensitive_reduce:
+"max"` is also supported. That deliberately widens the safety net beyond adult
+sexual content: a gore image can land in an advisory bucket, but the skill's
+tiers never change and the owner decides. The graph outputs probabilities (no
+softmax needed); if a multi-class logits graph were used, `postprocess:
+"softmax"` runs first and the same collapse applies. Unit tests cover
+`[0.6, 0.1, 0.3] -> 0.7`, SFW 0.93 -> 0.07, max, logits, and invalid indices.
+
+**xs kept only after measuring useful disagreement with s:** synthetic
+fixtures (the six `bakeoff.py` ffmpeg sources, exact 224×224 bilinear resize,
+CPU, 2026-12-23) give sensitive scores:
+
+| fixture | s | xs | xs − s |
+|---|---:|---:|---:|
+| black | 0.5124 | 0.2838 | −0.2286 |
+| white | 0.1039 | 0.1068 | +0.0029 |
+| skin_tone_solid | 0.0728 | 0.0860 | +0.0132 |
+| skin_tone_gradient | 0.0698 | 0.0886 | +0.0188 |
+| test_pattern | 0.0722 | 0.0707 | −0.0015 |
+| noise | 0.0852 | 0.1376 | +0.0524 |
+
+Criterion (documented before deciding): keep `xs` only if it disagrees
+usefully with `s` — at least one fixture with |score diff| >= 0.05 or a bucket
+flip across the 0.1/0.8 cuts. Result: black differs by 0.2286, and noise
+crosses the 0.1 cut (`s` 0.0852 = `likely_safe`, `xs` 0.1376 = `unsure`);
+four of six fixtures are within 0.02. So `xs` stays as an optional smaller
+variant (13.1 MB vs 23.7 MB), while `s` remains the card's reference variant.
+This is a disagreement/size signal, **not a quality claim**; s/xs share the
+SwiftFormer family and may be correlated with each other. No owner-labelled
+review items were available in this host; owner runs are the next step
+(`--only-unsure` after consent) and the agreement cross-tab above reports the
+result.
+
+### Falconsai nsfw_image_detection int8/fp32 (#625)
+
+Base weights `Falconsai/nsfw_image_detection` are Apache-2.0 (`README`
+frontmatter; ViT-B/16, 224 px, labels `normal`/`nsfw`, mean/std 0.5 with
+shortest-edge resize + center crop). The pinned ONNX files come from
+`onnx-community/nsfw_image_detection-ONNX` at commit
+`1ceb3c7fe1e9f3f2507e6df577437f23a9149fd5`; its README says it was
+"automatically converted" by the `onnx-community/convert-to-onnx` space. The
+conversion repo has **no `licence` field and no `LICENSE` file**, so the
+conversion's own licence could **NOT be confirmed** from the source. We
+considered exporting our own ONNX locally from the Apache-2.0 base, but the
+repo has no hosting/consent path for a new 343 MB artifact, so no own export
+is shipped. **Decision: keep both Falconsai entries experimental, opt-in,
+never default, and show the base-Apache-2.0 / conversion-licence-unconfirmed
+caveat in the consent message** (`fetch_models.py` prints it). Revisit if the
+conversion adds a licence or an own export is hosted with owner consent; do
+not adopt as a default before that. Same upstream resize/center-crop
+approximation as above: exact 224×224 resize, no center crop, **score parity
+with upstream PyTorch was NOT validated**.
+
+**GPU path:** the int8 graph contains `DynamicQuantizeLinear` /
+`MatMulInteger` (the same lack of CUDA kernels as #609), so a CUDA session
+would leave most nodes on CPU. Never fake GPU: `tiebreak.py` and `bakeoff.py`
+refuse an entry carrying `gpu_entry` when a GPU provider is actually selected,
+naming the pinned fp32 sibling and its fetch command
+(`falconsai-nsfw-fp32-onnx`, 343,401,688 B, SHA-256 `a4316a4f…a7d9c`, no
+quantized ops). On a host with no GPU provider, `--gpu-provider cuda` falls
+back to CPU as in `scan.py` and records `gpu_used: cpu` (never reports GPU);
+CPU uses the smaller int8 entry. On synthetic fixtures int8 vs fp32 max abs
+score difference was 0.0053 with no threshold flips (CPU only; this host
+exposes only `AzureExecutionProvider`/`CPUExecutionProvider`, so the GPU path
+itself was not measured here). Unit tests pin the refusal with a fake ORT and
+both registry entries.
+
 ## Limits / what is advisory
 
 - Buckets are **advisory only**: no tier change, no auto-clear, no file move,
   no automatic apply. The #621/#623 trials compared against the default
   models' **verdicts (proxies), not human labels**; accuracy/precision claims
-  need the owner's #611 labels. Use `--labels` to measure them per bucket.
+  need the owner's #611 labels. Use `--labels` to measure them per bucket and
+  per pass, and the agreement cross-tab to compare candidates.
 - The trial (7,124 review units, Marqo max over 5 stored frames) split roughly
   30% <0.1, 37% 0.1–0.5, 13% 0.5–0.8, 20% >=0.8, 56 unscored; the owner chose
   >=0.8 as the `likely_sensitive` cut in that trial, not calibrated on human
@@ -173,6 +301,8 @@ provider preprocessing manifest and stay on the bilinear path.
   the first pass are not recovered.
 - Frame selection is deterministic (tier, detector, body, second opinion,
   time/index) and capped at 5 frames per unit by default.
+- Owen NSFL→sensitive and Owen/Falconsai synthetic measurements are not
+  quality evidence; Falconsai conversion licence is unconfirmed.
 
 ## Tests
 
@@ -184,5 +314,8 @@ end-to-end passes, `--only-unsure` funnel, journal resume after simulated
 kill, missing-weight refusal before download, hash-pin registry checks, Marqo
 preprocessing metadata/Catmull–Rom helper, label precision/miss-rate
 evaluation, bucket ordering and explicit batch votes in both review UIs, and
-these docs limits. Optional real-weight checks skip when the model cache is
-absent.
+these docs limits. #624/#625 add registry/pin checks for Owen s/xs/m and
+Falconsai int8/fp32, the NSFL+NSFW mapping/softmax/normalize unit tests, mock
+passes for the new names, pairwise agreement cross-tab + per-pass labelled
+metrics, GPU refusal checks and consent refusals. Optional real-weight checks
+skip when the model cache is absent.

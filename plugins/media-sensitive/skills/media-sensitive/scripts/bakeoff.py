@@ -43,7 +43,7 @@ import frames as fr  # noqa: E402
 import medialib as ml  # noqa: E402
 
 DEFAULT_REGISTRY = os.path.join(HERE, "bakeoff_models.json")
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 
 # Synthetic benign inputs only (same spirit as tests/test_real_models.py).
 SYNTHETIC = [
@@ -86,14 +86,36 @@ def normalize_preprocess(pre):
             raise ValueError("preprocess.%s must be three numbers" % label)
     if any(float(v) == 0 for v in std):
         raise ValueError("preprocess.std entries must be non-zero")
+    # ONNX graphs that bake normalization (and softmax) into the graph take
+    # raw RGB pixel values 0..255: normalize=false skips the /255 + mean/std
+    # step (OwenElliott image-safety-classifier ONNX, #624).
+    norm = pre.get("normalize", True)
+    if not isinstance(norm, bool):
+        raise ValueError("preprocess.normalize must be true|false")
     idx = pre.get("nsfw_index")
-    if isinstance(idx, bool) or not isinstance(idx, int) or idx < 0:
+    sens = pre.get("sensitive_indices")
+    if sens is not None:
+        if not isinstance(sens, list) or not sens \
+                or any(isinstance(v, bool) or not isinstance(v, int) or v < 0 for v in sens):
+            raise ValueError("preprocess.sensitive_indices must be a non-empty list of ints >= 0")
+        if len(set(sens)) != len(sens):
+            raise ValueError("preprocess.sensitive_indices must not repeat indices")
+    if idx is None and sens is None:
         raise ValueError("preprocess.nsfw_index must be an int >= 0")
+    if idx is not None and (isinstance(idx, bool) or not isinstance(idx, int) or idx < 0):
+        raise ValueError("preprocess.nsfw_index must be an int >= 0")
+    red = pre.get("sensitive_reduce", "sum")
+    if red not in ("sum", "max"):
+        raise ValueError("preprocess.sensitive_reduce must be sum|max")
     post = pre.get("postprocess", "softmax")
     if post not in ("softmax", "none", "auto"):
         raise ValueError("preprocess.postprocess must be softmax|none|auto")
     out = dict(pre)
+    out["normalize"] = norm
     out["postprocess"] = post
+    if sens is not None:
+        out["sensitive_indices"] = list(sens)
+        out["sensitive_reduce"] = red
     out["pad_square"] = bool(pre.get("pad_square", False))
     rf = pre.get("resize_filter", "bilinear")
     if rf not in ("bilinear", "catmullrom"):
@@ -177,17 +199,20 @@ def tensor_from_raw(raw, src_w, src_h, pre):
     import numpy as np
     size = pre["size"]
     rf = pre.get("resize_filter", "bilinear")
+    normalize = pre.get("normalize", True)
     if rf == "catmullrom":
         arr = catmull_rom_resize(raw, src_w, src_h, size, size,
                                  pad_square=pre.get("pad_square", False))
-        x = arr.astype(np.float32) / 255.0
+        x = arr.astype(np.float32)
     else:
         buf = raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
         if len(buf) != size * size * 3:
             raise RuntimeError("decoded tensor has %d bytes, expected %d"
                                % (len(buf), size * size * 3))
-        x = np.frombuffer(buf, dtype=np.uint8).reshape(size, size, 3).astype(np.float32) / 255.0
-    x = (x - np.array(pre["mean"], dtype=np.float32)) / np.array(pre["std"], dtype=np.float32)
+        x = np.frombuffer(buf, dtype=np.uint8).reshape(size, size, 3).astype(np.float32)
+    if normalize:
+        x = x / 255.0
+        x = (x - np.array(pre["mean"], dtype=np.float32)) / np.array(pre["std"], dtype=np.float32)
     return np.ascontiguousarray(x.transpose(2, 0, 1)[None].astype(np.float32))
 
 
@@ -226,13 +251,17 @@ def _softmax(vals):
 
 
 def score_from_output(output, pre):
-    """Turn a model output row into the nsfw probability (pure Python)."""
+    """Turn a model output row into the sensitive probability (pure Python).
+
+    A single-class entry uses `nsfw_index`. A multi-class entry (OwenElliott
+    NSFL/NSFW/SFW, #624) sets `sensitive_indices` and `sensitive_reduce`
+    (`sum` or `max`): NSFL and NSFW map to sensitive, SFW to safe; the default
+    `sum` is 1 - P(SFW). `postprocess` (softmax/none/auto) runs first, so it
+    works for probability graphs and raw logits alike.
+    """
     vals = _as_list(output)
     if not vals:
         raise ValueError("empty model output")
-    idx = pre.get("nsfw_index")
-    if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < len(vals)):
-        raise ValueError("nsfw_index %r out of range for %d output(s)" % (idx, len(vals)))
     post = pre.get("postprocess", "softmax")
     if post == "auto":
         if all(0.0 <= v <= 1.0 for v in vals) and abs(sum(vals) - 1.0) <= 0.01:
@@ -241,6 +270,36 @@ def score_from_output(output, pre):
             post = "softmax"
     if post == "softmax":
         vals = _softmax(vals)
+    sens = pre.get("sensitive_indices")
+    if sens is not None:
+        if not isinstance(sens, (list, tuple)) or not sens:
+            raise ValueError("sensitive_indices must be a non-empty list")
+        picked = []
+        for idx in sens:
+            if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < len(vals)):
+                raise ValueError("sensitive index %r out of range for %d output(s)"
+                                 % (idx, len(vals)))
+            val = vals[idx]
+            if not (0.0 <= val <= 1.0):
+                raise ValueError("score %.6f outside [0, 1] (check preprocess/postprocess)" % val)
+            picked.append(float(val))
+        red = pre.get("sensitive_reduce", "sum")
+        if red == "sum":
+            val = sum(picked)
+            if val > 1.0:
+                if val <= 1.000001:  # floating point headroom for a softmax row
+                    val = 1.0
+                else:
+                    raise ValueError("sensitive score %.6f outside [0, 1] "
+                                     "(sensitive_indices sum > 1; check preprocess/postprocess)" % val)
+        elif red == "max":
+            val = max(picked)
+        else:
+            raise ValueError("sensitive_reduce must be sum|max")
+        return float(val)
+    idx = pre.get("nsfw_index")
+    if isinstance(idx, bool) or not isinstance(idx, int) or not (0 <= idx < len(vals)):
+        raise ValueError("nsfw_index %r out of range for %d output(s)" % (idx, len(vals)))
     val = vals[idx]
     if not (0.0 <= val <= 1.0):
         raise ValueError("score %.6f outside [0, 1] (check preprocess/postprocess)" % val)
@@ -316,6 +375,25 @@ def load_session(onnx_path, provider):
     if key != "cpu" and used == "cpu":
         raise RuntimeError("requested provider %s fell back to CPU at session level" % key)
     return sess, used, actual
+
+
+def gpu_entry_refusal(entry, provider):
+    """Refuse a quantized int8 entry when a GPU provider is requested (#625).
+
+    The int8 ViT graph contains DynamicQuantizeLinear, which has no CUDA
+    kernel (#609) and can silently leave most nodes on CPU. Never fake GPU:
+    require the pinned fp32 sibling `gpu_entry` instead.
+    """
+    key = (provider or "cpu").strip().lower()
+    if key == "directml":
+        key = "dml"
+    if key != "cpu" and entry.get("gpu_entry"):
+        return ("model %r is a quantized int8 graph and has no GPU kernels "
+                "(DynamicQuantizeLinear falls back to CPU under CUDA; #609/#625). "
+                "Use --model %s on GPU (fetch it after consent with --only %s), "
+                "or --provider cpu"
+                % (entry.get("name"), entry.get("gpu_entry"), entry.get("gpu_entry")))
+    return None
 
 
 def _input_tensor(sess, np, png, pre, raw_fn=None):
@@ -443,12 +521,19 @@ def main(argv=None):
             sys.exit("cannot read registry: %s" % exc)
         for m in models:
             pre = m.get("preprocess") or {}
+            detail = ("size=%s nsfw_idx=%s" % (pre.get("size"), pre.get("nsfw_index"))
+                      if pre else "no preprocess")
+            if pre and pre.get("sensitive_indices") is not None:
+                detail += " sensitive_idx=%s/%s" % (
+                    "+".join(str(i) for i in pre["sensitive_indices"]),
+                    pre.get("sensitive_reduce", "sum"))
+            if m.get("gpu_entry"):
+                detail += " gpu_entry=%s" % m["gpu_entry"]
             print("%-28s %-10s %-12s %-12s %s" % (
                 m.get("name"), m.get("status", "ready"),
                 fm.fmt_size(m.get("size")),
                 (m.get("licence") or "").split(" (")[0],
-                "size=%s nsfw_idx=%s" % (pre.get("size"), pre.get("nsfw_index"))
-                if pre else "no preprocess"))
+                detail))
             if m.get("sha256"):
                 print("  sha256 %s  %s" % (m["sha256"], (m.get("urls") or [""])[0]))
         return 0
@@ -473,6 +558,9 @@ def main(argv=None):
                      % (a.model, entry.get("status"), entry.get("disclosure", "")))
         name = entry["name"]
         licence = entry.get("licence", "unknown")
+        refusal = gpu_entry_refusal(entry, a.provider)
+        if refusal:
+            sys.exit(refusal)
         mdir = a.models_dir or fm.default_models_dir()
         path = fm.model_path(mdir, entry)
         try:

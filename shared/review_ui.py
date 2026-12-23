@@ -75,7 +75,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 
 HOST = "127.0.0.1"
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 # Session token for CSRF: minted at startup, injected into the served page;
 # every POST must echo it (X-Review-Token). simple text cross-origin POSTs
 # (text/plain) carry neither this token nor Content-Type: application/json.

@@ -67,7 +67,7 @@ import medialib as ml  # noqa: E402
 import scan as sc  # noqa: E402
 import tiers  # noqa: E402
 
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 TOOL = "media-sensitive-tiebreak"
 PASS_TOOL = "media-sensitive-tiebreak-pass"
 STATE_NAME = "tiebreak.json"
@@ -240,13 +240,16 @@ def _norm_label_path(path):
         return os.path.normcase(os.path.abspath(path))
 
 
-def evaluate_buckets(combined, units, labels_path):
+def evaluate_buckets(combined, units, labels_path, state=None,
+                     safe_at=None, sensitive_at=None):
     """Precision / miss rate per advisory bucket using #611 owner labels.
 
     Aggregate counts only (never paths). Label values follow eval_review.py:
     sensitive/yes/y/1/true/nsfw vs not_sensitive/no/n/0/false/safe/keep.
     Returns {"buckets": {bucket: {labelled, sensitive, not_sensitive, precision,
-    miss_rate}}, "total_labelled", "total_sensitive", "unlabelled"}.
+    miss_rate}}, "total_labelled", "total_sensitive", "unlabelled", plus when
+    `state` is given: "passes" (same per-bucket metrics for every pass model)
+    and "agreement_labelled" (pairwise bucket cross-tab on labelled units).
     """
     yes = {"sensitive", "yes", "y", "1", "true", "nsfw"}
     no = {"not_sensitive", "not sensitive", "no", "n", "0", "false", "safe", "keep"}
@@ -273,24 +276,29 @@ def evaluate_buckets(combined, units, labels_path):
                 labels[_norm_label_path(p)] = False
             else:
                 raise TiebreakError("labels row %d has unknown label %r" % (lineno, raw[:30]))
+    if safe_at is None:
+        safe_at = (state or {}).get("safe_at")
+        if safe_at is None:
+            safe_at = DEFAULT_SAFE_AT
+    if sensitive_at is None:
+        sensitive_at = (state or {}).get("sensitive_at")
+        if sensitive_at is None:
+            sensitive_at = DEFAULT_SENSITIVE_AT
+    review_units = [u for u in units if u.get("tier") == "review" and u.get("files")]
+    labelled = []
+    for u in review_units:
+        key = _norm_label_path(u["files"][0]["path"])
+        if key in labels:
+            labelled.append((u, labels[key]))
     buckets = {b: {"labelled": 0, "sensitive": 0, "not_sensitive": 0}
                for b in BUCKETS}
     total_labelled = total_sensitive = unlabelled = 0
-    for u in units:
-        if u.get("tier") != "review":
-            continue
-        files = u.get("files") or []
-        if not files:
-            continue
-        key = _norm_label_path(files[0]["path"])
-        if key not in labels:
-            continue
+    for u, y in labelled:
         tb = combined.get(u["id"]) or {}
         b = tb.get("bucket") if tb.get("bucket") in buckets else "unsure"
         if tb.get("unscored"):
             unlabelled += 1
             continue
-        y = labels[key]
         buckets[b]["labelled"] += 1
         total_labelled += 1
         if y:
@@ -303,9 +311,42 @@ def evaluate_buckets(combined, units, labels_path):
         lab = row["labelled"]
         row["precision"] = round(row["sensitive"] / lab, 6) if lab else None
         row["miss_rate"] = round(row["sensitive"] / total_sensitive, 6) if total_sensitive else None
-    return {"buckets": buckets, "total_labelled": total_labelled,
-            "total_sensitive": total_sensitive, "unlabelled": unlabelled,
-            "basis": "owner labels (#611); aggregate counts only"}
+    out = {"buckets": buckets, "total_labelled": total_labelled,
+           "total_sensitive": total_sensitive, "unlabelled": unlabelled,
+           "basis": "owner labels (#611); aggregate counts only"}
+    if state:
+        models, scores = _valid_pass_scores(review_units, state)
+        passes_ev = {}
+        for m in models:
+            pb = {b: {"labelled": 0, "sensitive": 0, "not_sensitive": 0}
+                  for b in BUCKETS}
+            p_labelled = p_sensitive = p_unscored = 0
+            for u, y in labelled:
+                scv = (scores.get(u["id"]) or {}).get(m)
+                if scv is None:
+                    p_unscored += 1
+                    continue
+                b = bucket_from_score(scv, safe_at, sensitive_at)
+                pb[b]["labelled"] += 1
+                p_labelled += 1
+                if y:
+                    pb[b]["sensitive"] += 1
+                    p_sensitive += 1
+                else:
+                    pb[b]["not_sensitive"] += 1
+            for b in BUCKETS:
+                row = pb[b]
+                lab = row["labelled"]
+                row["precision"] = round(row["sensitive"] / lab, 6) if lab else None
+                row["miss_rate"] = (round(row["sensitive"] / p_sensitive, 6)
+                                    if p_sensitive else None)
+            passes_ev[m] = {"buckets": pb, "total_labelled": p_labelled,
+                            "total_sensitive": p_sensitive, "unscored": p_unscored}
+        out["passes"] = passes_ev
+        out["agreement_labelled"] = compute_agreement(
+            review_units, state, safe_at, sensitive_at,
+            only_ids={u["id"] for u, _y in labelled})
+    return out
 
 
 # ---- registry / model resolution ------------------------------------------
@@ -359,6 +400,30 @@ def model_download_hint(entry, manifest=DEFAULT_REGISTRY):
            entry.get("licence", "unknown"), fm.fmt_size(entry.get("size")),
            entry.get("disclosure", ""), os.path.join(HERE, "fetch_models.py"),
            os.path.abspath(manifest), entry["name"], entry.get("sha256")))
+
+
+def gpu_entry_refusal(entry, selected_provider):
+    """Refuse a quantized int8 entry when a GPU provider was selected (#625).
+
+    `selected_provider` is the effective provider key from
+    classify.resolve_execution_providers (not the raw request): a CPU-only host
+    that falls back to 'cpu' is allowed to run the int8 graph. When a GPU
+    provider is actually selected, an entry carrying `gpu_entry` (e.g.
+    Falconsai int8 -> pinned fp32 sibling) is refused with a fetch hint so we
+    never present CPU-bound int8 nodes as GPU inference.
+    """
+    if selected_provider and selected_provider != "cpu" and entry.get("gpu_entry"):
+        gpu_name = entry["gpu_entry"]
+        return (
+            "extra-review model %r is a quantized int8 graph and has no GPU "
+            "kernels (DynamicQuantizeLinear falls back to CPU under CUDA; "
+            "#609/#625). On GPU use --tiebreak-model %s instead; fetch it only "
+            "after the user consents:\n"
+            "  python3 -I %s --manifest %s --only %s --yes\n"
+            "or pass --gpu-provider cpu to run the int8 graph on CPU."
+            % (entry["name"], gpu_name, os.path.join(HERE, "fetch_models.py"),
+               os.path.abspath(DEFAULT_REGISTRY), gpu_name))
+    return None
 
 
 # ---- mock seam (tests / CI: no weights, no numpy) -------------------------
@@ -450,6 +515,9 @@ class RealTiebreakModel:
         self.arena_extend_strategy = arena_extend_strategy or cl.CUDA_ARENA_EXTEND_STRATEGY
         _providers, sel, self.gpu_warning = cl.resolve_execution_providers(
             self.gpu_requested, available)
+        refusal = gpu_entry_refusal(entry, sel)
+        if refusal:
+            raise TiebreakError(refusal)
         self.entry = entry
         self.pre = entry["preprocess"]
         path = fm.model_path(models_dir, entry)
@@ -955,6 +1023,7 @@ def run_pass(out, model, manifest=DEFAULT_REGISTRY, models_dir=None, mock=None,
 
     combined = compute_combined(plan, state, q, safe_at, sensitive_at)
     state["combined"] = combined
+    state["agreement"] = compute_agreement(plan, state, safe_at, sensitive_at)
     # #611 labels: explicit --labels, else OUT/labels.csv when present
     labels_path = labels
     if labels_path is None:
@@ -962,7 +1031,9 @@ def run_pass(out, model, manifest=DEFAULT_REGISTRY, models_dir=None, mock=None,
         if os.path.isfile(cand):
             labels_path = cand
     if labels_path:
-        state["evaluation"] = evaluate_buckets(combined, plan["units"], labels_path)
+        state["evaluation"] = evaluate_buckets(
+            combined, plan["units"], labels_path, state=state,
+            safe_at=safe_at, sensitive_at=sensitive_at)
     else:
         state.pop("evaluation", None)
     state["quorum"], state["safe_at"], state["sensitive_at"] = q, safe_at, sensitive_at
@@ -974,7 +1045,77 @@ def run_pass(out, model, manifest=DEFAULT_REGISTRY, models_dir=None, mock=None,
         counts["unscored" if tb.get("unscored") else (tb.get("bucket") or "unsure")] += 1
     return {"model": model, "eligible": len(eligible), "scored": n_new, "reused": reused,
             "total_review": len(review_units), "buckets": dict(counts),
+            "agreement": state.get("agreement"),
             "state": os.path.join(out, STATE_NAME), "journal": jpath}
+
+
+def _valid_pass_scores(units, state):
+    """Per-unit scores from every valid pass record (fingerprint checked)."""
+    passes = state.get("passes") or {}
+    models = sorted(passes)
+    out = {u["id"]: {} for u in units}
+    fp_cache = {}
+    for m in models:
+        p = passes[m] or {}
+        items = p.get("items") or {}
+        mf = int(p.get("max_frames") or DEFAULT_MAX_FRAMES)
+        for u in units:
+            uid = u["id"]
+            item = items.get(uid)
+            if not isinstance(item, dict):
+                continue
+            key = (uid, mf)
+            if key not in fp_cache:
+                fp_cache[key] = unit_fingerprint(u, select_unit_frames(u, mf))
+            if item.get("fingerprint") and item.get("fingerprint") != fp_cache[key]:
+                continue
+            scv = item.get("score")
+            if scv is None:
+                continue
+            out[uid][m] = float(scv)
+    return models, out
+
+
+def compute_agreement(plan_or_units, state,
+                      safe_at=DEFAULT_SAFE_AT, sensitive_at=DEFAULT_SENSITIVE_AT,
+                      only_ids=None):
+    """Pairwise bucket cross-tab + score difference across passes.
+
+    Uses only review units where both passes have a valid score; `only_ids`
+    restricts to a subset (e.g. owner-labelled units). Aggregate counts only,
+    no paths. Returns {"models": [...], "pairs": {"m1|m2": {...}}}.
+    """
+    units = (_plan_review_units(plan_or_units) if isinstance(plan_or_units, dict)
+             else list(plan_or_units))
+    models, scores = _valid_pass_scores(units, state)
+    pairs = {}
+    for i, m1 in enumerate(models):
+        for m2 in models[i + 1:]:
+            tab = {b: {c: 0 for c in BUCKETS} for b in BUCKETS}
+            n = agree = 0
+            diffs = []
+            for uid, sm in scores.items():
+                if only_ids is not None and uid not in only_ids:
+                    continue
+                if m1 not in sm or m2 not in sm:
+                    continue
+                b1 = bucket_from_score(sm[m1], safe_at, sensitive_at)
+                b2 = bucket_from_score(sm[m2], safe_at, sensitive_at)
+                tab[b1][b2] += 1
+                n += 1
+                agree += 1 if b1 == b2 else 0
+                diffs.append(abs(sm[m1] - sm[m2]))
+            pairs["%s|%s" % (m1, m2)] = {
+                "models": [m1, m2],
+                "n": n,
+                "agree": agree,
+                "agree_rate": round(agree / float(n), 6) if n else None,
+                "crosstab": tab,
+                "score_mae": round(sum(diffs) / n, 6) if n else None,
+                "max_abs_score_diff": round(max(diffs), 6) if diffs else None,
+            }
+    return {"models": models, "pairs": pairs,
+            "basis": "review units scored by both passes; buckets advisory"}
 
 
 def compute_combined(plan, state, quorum=DEFAULT_QUORUM,
@@ -1027,6 +1168,7 @@ def rewrite_reports(out, plan, state):
         "passes": [{"model": m, "name": m} for m in sorted((state.get("passes") or {}))],
         "quorum": state.get("quorum", DEFAULT_QUORUM),
         "evaluation": state.get("evaluation"),
+        "agreement": state.get("agreement"),
     }
     sc.write_outputs(
         out, plan["units"], plan.get("skipped") or [], plan.get("excluded") or [],

@@ -62,7 +62,7 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
 TOOL = "media-consolidate"
-VERSION = "2.0.3"
+VERSION = "2.0.4"
 SCHEMA = 1
 # vendored shared helpers (tools/sync_shared.py keeps the copy identical to
 # shared/medialib.py); guarded so a missing copy degrades to no progress lines

@@ -1,6 +1,6 @@
 {
   "name": "media-convert",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "description": "Plan how to bring a personal video library to one widely playable standard (H.264/AAC MP4, HEVC for HDR/10-bit) without visible quality loss or metadata loss. Read-only scan with a rule-id decision table; gated apply and undo.",
   "author": {
     "name": "romualdoag",
