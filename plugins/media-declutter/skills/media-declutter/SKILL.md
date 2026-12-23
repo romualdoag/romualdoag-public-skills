@@ -1,8 +1,8 @@
 ---
 name: media-declutter
-description: Read-only scan that lists low-value photo/video candidates (nonsense screenshots, screen recordings, and future chat/card/ad/forwarded-video classes) using metadata signals only. Never moves, quarantines or deletes anything; nothing is preselected. Live Photo units are never analysed or listed (fail-closed), HEIC not part of a Live Photo gets metadata only, and reports share counts only. Use to screen a library before any cleanup.
+description: Read-only scan that lists low-value photo/video candidates (screenshots, screen recordings, and future chat/card/ad/forwarded-video classes) from metadata, with optional opt-in local OCR (category ids only, no text stored) and opt-in pixel screenshot probe adding review-only rows. Never moves, quarantines or deletes anything; nothing is preselected. Live Photo units are never analysed or listed (fail-closed), HEIC not part of a Live Photo is metadata only, and reports share counts only. Use to screen a library before any cleanup.
 license: MIT
-compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool (v1 decodes no pixels; ffmpeg is optional until pixel/video cards); macOS, Linux and native Windows with `py -I`.
+compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool; ffmpeg is optional (needed only for the opt-in pixel probe) and local Tesseract OCR is optional (opt-in). macOS, Linux and native Windows with `py -I`.
 metadata:
   author: romualdoag
   version: "2.0.9"
@@ -13,21 +13,20 @@ metadata:
 
 Find low-value content worth reviewing - screenshots, screen recordings and,
 in later tiers, chats, cards/memes, ads and forwarded videos - **without**
-moving, quarantining or deleting anything. v1 is metadata-only: it reads
-metadata and sidecars, never pixels, and never uses ffmpeg to decode.
-
-The review list is a starting point for the owner; every row is a candidate,
-nothing is preselected and thresholds are uncalibrated.
+moving, quarantining or deleting anything. The default scan is metadata-only:
+it reads metadata and sidecars, never decodes pixels and never uses ffmpeg.
+Opt-in, off by default: local OCR (`--ocr`) and a pixel probe (`--pixels`).
+Every row is a candidate; nothing is preselected and thresholds are uncalibrated.
 
 ## Golden rules
 
 1. **Scans are read-only.** The scanner writes only to the plan folder, which
    must be outside every scanned root. Apply/quarantine is a later card.
 2. **Live Photos are never analysed or listed.** Neither the still nor its
-   paired video: no metadata signals, no pixels, absent from every output.
+   paired video: no metadata, no OCR, no pixels, absent from every output.
    When in doubt whether a unit is a Live Photo, skip it (fail-closed).
-3. **HEIC/HEIF that is not part of a Live Photo:** metadata signals only, no
-   pixel analysis.
+3. **HEIC/HEIF that is not part of a Live Photo:** metadata signals only;
+   never OCR'd or pixel-probed.
 4. **Keep vetoes win:** camera make/model or exposure data, GPS, favorites.
    A people tag is not a clean veto. Missing EXIF, missing camera make,
    missing capture date, WhatsApp origin, short duration and low resolution
@@ -37,41 +36,45 @@ nothing is preselected and thresholds are uncalibrated.
 6. **Media-sensitive wins:** units flagged by media-sensitive (`_sensivel/`,
    `.nsfw.` marker) never appear in declutter galleries.
 7. **Cloud placeholders are never read** (`ml.is_placeholder` before any
-   read); a placeholder, fresh or unreadable member holds back its whole
-   capture unit.
+   read); a placeholder, fresh or unreadable member holds back its whole unit.
 8. **Privacy:** `summary.txt` and `report.html` carry counts only, no paths or
    names; never paste `plan.json`/`review.csv` paths into public reports.
+9. **Opt-in passes never install, download or use the network.** OCR text stays in memory; only category ids and numeric features are persisted.
 
 ## Workflow
 
 Run commands from this skill's folder (the one containing `scripts/`). On
-macOS/Linux use `python3 -I ...`; on native Windows PowerShell use `py -I ...`
-with `\` separators.
+macOS/Linux use `python3 -I ...`; on native Windows PowerShell use `py -I ...` with `\` separators.
 
 ### 0. Prerequisites
 ```bash
 bash scripts/check_prereqs.sh --json
 ```
 Show what is ok or missing and the install plan; ask before installing
-anything (`bash scripts/check_prereqs.sh --install --yes`).
+anything (`bash scripts/check_prereqs.sh --install --yes`). Installing
+Tesseract or downloading language data (`por`/`eng` tessdata_fast) is
+optional for OCR and needs the owner's explicit consent first; `--pixels`
+needs ffmpeg only if the owner enables it.
 
 ### 1. Ask the user
-- Which library folders to scan.
-- Where to write the plan folder (keep it outside the library).
-- Whether a media-organize journal should be reused to recover original
-  names and dates (`--organize-journal`).
-- Whether the Google Takeout trash folder should be included (default: skip).
+- Which library folders to scan and where to write the plan folder (keep it outside the library).
+- Whether to reuse a media-organize journal for original names/dates (`--organize-journal`) and whether to include Takeout trash (default: no).
+- Whether to enable opt-in local OCR (`--ocr`), opt-in pixel screenshot detection (`--pixels`), both, or neither. Confirm the owner agrees before installing/downloading any OCR tool or language data; keep the default metadata-only scan when unsure.
 
 ### 2. Scan (read-only)
 ```bash
 python3 -I scripts/declutter_scan.py ROOT [ROOT ...] --out PLAN_DIR \
-    [--min-age MIN] [--cache FILE] \
+    [--min-age MIN] [--cache FILE] [--ocr] [--pixels] \
     [--organize-journal JOURNAL.jsonl ...] [--include-takeout-trash] \
     [--eval-inventory PRIVATE_INVENTORY.csv]
 ```
-Defaults: `--min-age 10`, cache in user cache dir (`--cache ""` disables it),
-`--organize-journal` journal/mapping/plan folder, and `--eval-inventory`
-PRIVATE local CSV outside the library (off by default; never share it).
+Defaults: `--min-age 10`, shared cache in the user cache dir (`--cache ""`
+disables it), `--organize-journal` journal/mapping/plan folder, and
+`--eval-inventory` PRIVATE local CSV outside the library (off by default;
+never share it); `--ocr` and `--pixels` are off. If an opt-in tool is missing
+(no Tesseract/tessdata, no ffmpeg), the scan prints one warning, exits 0 and
+writes output identical to the flag being off. Engine decision and limits:
+[references/ocr-engines.md](references/ocr-engines.md).
 
 ### 3. Review
 Read `summary.txt` (counts only), then `report.html` (counts only) and
@@ -81,7 +84,8 @@ Labels are `keep`/`junk` through the shared review UI (`review_ui.py`,
 
 Outputs in `PLAN_DIR`:
 - `plan.json` - candidates (one row per capture unit), counts, options and
-  the extra exiftool tags used.
+  the extra exiftool tags used; opt-in rows may carry `ocr_class` (category
+  id only) and numeric `features` (text-area ratio / pixel features).
 - `review.csv` - candidate rows; no `label` column, nothing preselected.
 - `report.html`, `summary.txt` - counts only, safe to share.
 
@@ -97,15 +101,15 @@ opt-in (ask before downloads; no-go; [references/model-bakeoff.md](references/mo
 ## Classification (uncalibrated)
 
 - `keep`: keep veto or no positive signal (not listed).
-- `review`: screen recordings (`screen_recording_name:*`), screenshots with a
-  useful-name hint (`useful_name_hint:*`).
-- `junk-candidate`: screenshot marker `UserComment` containing `Screenshot`
-  (EXIF or XMP), subclass `screenshot`. Later tiers add `chat`, `card/meme`,
-  `ad`, `forwarded video`.
+- `review`: screen recordings (`screen_recording_name:*`), marked screenshots with a useful-name hint (`useful_name_hint:*`), OCR `keep_suggested`, `review` (both chat and useful terms) and `screenshot_other`, and pixel screenshot rows (`pixel_screenshot*`, review-only).
+- `junk-candidate`: screenshot marker `UserComment` containing `Screenshot` (EXIF or XMP), subclass `screenshot`; only OCR chat shape (`ocr_chat`, several `HH:MM` lines or presence/typing strings) moves a marked screenshot to subclass `chat` unless a useful-name hint keeps it `review`.
 - `reasons` is a `;`-separated list of stable tokens on every row.
 
 See [references/taxonomy.md](references/taxonomy.md) for classes, vetoes and
-subclasses.
+subclasses, [references/thresholds.md](references/thresholds.md) for
+uncalibrated OCR/pixel thresholds and synthetic smoke numbers (real
+calibration is a separate card), and
+[references/ocr-engines.md](references/ocr-engines.md) for the engine choice.
 
 ## Exit codes
 

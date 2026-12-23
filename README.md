@@ -39,7 +39,7 @@ sem Git Bash/WSL para os scripts Python):
 | media-convert | sim | sim | sim (`win-setup.ps1`; GPU é opcional) |
 | media-sensitive | sim | sim | sim (`QUICKSTART-WINDOWS.md` + `win-setup.ps1`) |
 | media-consolidate | sim | sim | WSL (os estágios Python rodam nativos, mas o doctor combinado precisa de bash) |
-| media-declutter | sim | sim | sim (`py -I`; Python e exiftool no PATH; v1 não decodifica pixels) |
+| media-declutter | sim | sim | sim (`py -I`; Python e exiftool no PATH; `--pixels` opcional precisa de ffmpeg) |
 
 - No Windows nativo use o Python oficial (`py`) e `py -I` (não `python3`); caminhos
   com espaço vão entre aspas e os separadores são `\`.

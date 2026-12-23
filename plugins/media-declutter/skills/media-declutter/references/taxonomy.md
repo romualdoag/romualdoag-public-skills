@@ -12,9 +12,14 @@ skill folder). This file is the short operator view bundled with the skill.
 | `junk-candidate` | Positive low-value evidence; still only a candidate for the owner. | yes |
 
 Subclasses: `chat`, `screenshot`, `card/meme`, `ad`, `forwarded video`,
-`screen recording`. v1 metadata emits `screenshot` (marker) and
-`screen_recording` (shared filename tokens); the others arrive with OCR,
-optional models and the video card.
+`screen recording`. Metadata emits `screenshot` (marker) and
+`screen_recording` (shared filename tokens). With opt-in `--ocr`, `chat`
+keywords/shape emit `junk-candidate`/`chat` (unless a useful-name hint keeps
+it `review`), `keep_suggested`/`review`/`screenshot_other` become `review`.
+With opt-in `--pixels`, unmarked screenshot-like frames add `review` rows
+(reason `pixel_screenshot*`), never `junk-candidate` by themselves. HEIC/HEIF
+not part of a Live Photo and Live Photo units are never pixel-probed or
+OCR'd.
 
 ## Keep vetoes (override candidates, never listed)
 
@@ -36,8 +41,11 @@ grouping only.
 
 Bookings, receipts, statements, screenshots of old photos and video calls
 default to `review`/`keep`. A useful-name hint downgrades a marked screenshot
-to `review`; OCR later splits receipts/bookings (`keep_suggested`) from chat
-screenshots.
+to `review`; opt-in OCR splits receipts/bookings/travel (`keep_suggested`) and
+ambiguous text (`review`) from chats, and no match becomes `screenshot_other`,
+not junk. Live Photo units and HEIC/HEIF files not part of a Live Photo are
+never pixel-probed or OCR'd; only category ids and numeric features are
+persisted, never OCR text.
 
 ## Safety
 
