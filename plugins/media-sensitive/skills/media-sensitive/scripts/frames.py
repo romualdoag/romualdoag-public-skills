@@ -375,11 +375,44 @@ def _raw_filter(times, specs):
     return ";".join(parts)
 
 
+_FILTER_FLAG = None
+
+
+def filter_script_flag():
+    """Return the ffmpeg option that reads the filter graph from a file.
+
+    ffmpeg 7 deprecated -filter_complex_script in favour of -/filter_complex
+    and newer builds (9.x) removed the old spelling; older builds (4.3-6)
+    only know -filter_complex_script. Probe once per process (directly, not
+    through run(), so tests counting ffmpeg spawns stay exact).
+    """
+    global _FILTER_FLAG
+    if _FILTER_FLAG is not None:
+        return _FILTER_FLAG
+    flag = "-filter_complex_script"
+    try:
+        p = subprocess.run(list(FF[:1]) + ["-version"],
+                           capture_output=True, text=True, timeout=30)
+        text = (p.stdout or "") + (p.stderr or "")
+        m = re.search(r"ffmpeg version n?(\d+)\.(\d+)", text, re.I)
+        # -/filter_complex exists since ffmpeg 7.1; git snapshots ("N-...")
+        # are recent builds that have it; 4.3-7.0 only know the old option.
+        if m:
+            if (int(m.group(1)), int(m.group(2))) >= (7, 1):
+                flag = "-/filter_complex"
+        elif "ffmpeg version N-" in text or "ffmpeg version n" in text:
+            flag = "-/filter_complex"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _FILTER_FLAG = flag
+    return flag
+
+
 def _raw_cmd(path, times, prefixes, specs, hwaccel=None, script_path="filter.txt"):
     cmd = list(FF)
     for t in times:
         cmd += ["-ss", "%.3f" % t] + hwaccel_input_args(hwaccel) + ["-i", path]
-    cmd += ["-filter_complex_script", script_path]
+    cmd += [filter_script_flag(), script_path]
     for i in range(len(times)):
         for j, (name, _w, _h, _pad) in enumerate(specs):
             cmd += ["-map", "[o%d_%d]" % (i, j), "-frames:v", "1", "-an",
