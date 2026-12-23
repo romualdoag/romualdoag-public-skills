@@ -11,7 +11,7 @@
       "sha256": "e9350e576608afe4b57a089ffeb0ebafa1389cdcea4882dd61df28c45f1c24d2",
       "size": 22450633,
       "licence": "Apache-2.0 (Marqo/nsfw-image-detection-384 weights; third-party ONNX conversion by KanariKanaru)",
-      "disclosure": "Experimental bakeoff candidate only; never the scan default. Marqo nsfw-image-detection-384 (ViT-tiny, 384 px, 2 classes) exported to ONNX by KanariKanaru at pinned commit 8edc47ee; source weights at Marqo/nsfw-image-detection-384 commit 0c26ec22. The conversion manifest.json documents resize_exact/catmullrom and mean/std 0.5; this runner uses the skill's ffmpeg bilinear exact resize, so score parity with the upstream PyTorch model was NOT validated here (latency/size/hash only).",
+      "disclosure": "Experimental bakeoff candidate only; never the scan default. Marqo nsfw-image-detection-384 (ViT-tiny, 384 px, 2 classes) exported to ONNX by KanariKanaru at pinned commit 8edc47ee; source weights at Marqo/nsfw-image-detection-384 commit 0c26ec22. The conversion manifest.json documents resize_exact/catmullrom and mean/std 0.5; this runner now implements the exact direct 384x384 Catmull-Rom resize in numpy for this entry (the historical runner used ffmpeg bilinear exact resize). The upstream timm config instead specifies bicubic center crop crop_pct=1.0, so score parity with the PyTorch model was NOT validated here; see references/tiebreak-models.md for the bilinear-vs-catmullrom measurement and limits.",
       "preprocess": {
         "size": 384,
         "mean": [0.5, 0.5, 0.5],
@@ -20,8 +20,9 @@
         "layout": "NCHW",
         "postprocess": "softmax",
         "pad_square": false,
+        "resize_filter": "catmullrom",
         "labels": ["NSFW", "SFW"],
-        "source": "KanariKanaru conversion manifest.json (resize_exact; label 0 = NSFW)",
+        "source": "KanariKanaru conversion manifest.json (resize_exact/catmullrom; label 0 = NSFW)",
         "verified": false
       },
       "source": "Hugging Face KanariKanaru/nsfw-image-detection-384-onnx @8edc47eedf74b30fd379673bc202fe3b754b1538"

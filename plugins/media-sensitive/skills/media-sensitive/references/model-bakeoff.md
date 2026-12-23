@@ -21,9 +21,16 @@ are PENDING owner labels** — no review-rate number is fabricated here.
 - Weights were downloaded from the pinned Hugging Face commit; the LFS oid
   equals the SHA-256 in `scripts/bakeoff_models.json` and the size matches.
 - Preprocessing comes from the upstream configs; the runner uses the skill's
-  ffmpeg bilinear exact resize (no center crop), so score parity with upstream
-  PyTorch was **not** validated. Raw synthetic scores are listed in the JSON
-  report only as a sanity signal, not as a quality metric.
+  ffmpeg bilinear exact resize for entries without a filter spec, and an exact
+  numpy Catmull–Rom resize for entries that declare `"resize_filter":
+  "catmullrom"` (Marqo, per its conversion manifest; #623). The upstream timm
+  config for Marqo instead specifies bicubic centre crop `crop_pct=1.0`, and
+  the model card example uses Pillow bicubic, so score parity with upstream
+  PyTorch was **not** validated. `--resize-filter bilinear|catmullrom` can
+  compare the two paths; the synthetic-fixture parity measurement and limits
+  are in [tiebreak-models.md](tiebreak-models.md#marqo-preprocessing-parity-623).
+  Raw synthetic scores are listed in the JSON report only as a sanity signal,
+  not as a quality metric.
 
 ## Candidate table
 
@@ -98,3 +105,18 @@ The runner is the experimental option: it never changes the scan default,
 never auto-clears anything, and stores no labels. Freepik stays `no-onnx`,
 NudeNet 640m stays `planned` (AGPL-3.0, borderline only), and the optional VLM
 stays planned for `review` re-ranking only, never auto-clear.
+
+## Using a candidate as an opt-in extra pass (#621/#623)
+
+`marqo-nsfw-384-onnx` is wired as the first extra review pass through
+`scripts/tiebreak.py` (one model per run, `review` units only, own resumable
+journal, advisory buckets, quorum rule across multiple models). The default
+scan and its single AdamCodd second opinion are untouched. See
+[tiebreak-models.md](tiebreak-models.md) for the flags, outputs, quorum,
+preprocessing parity and what was not validated:
+
+```bash
+python3 -I scripts/fetch_models.py --manifest scripts/bakeoff_models.json \
+    --only marqo-nsfw-384-onnx --yes   # only after user consent (licence/size shown)
+python3 -I scripts/tiebreak.py --out OUT --tiebreak-model marqo-nsfw-384-onnx
+```

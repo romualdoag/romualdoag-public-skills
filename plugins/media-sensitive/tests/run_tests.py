@@ -3592,10 +3592,14 @@ def run(work):
                            ("test_learn_review_613.py",
                             "SENS-LEARN-REVIEW (#613, test_learn_review_613.py)"),
                            ("test_temp_leftovers_628.py",
-                            "SENS-TEMP-LEFTOVERS (#628, test_temp_leftovers_628.py)")):
+                            "SENS-TEMP-LEFTOVERS (#628, test_temp_leftovers_628.py)"),
+                           ("test_tiebreak_621_623.py",
+                            "SENS-TIEBREAK-MARQO (#621 #623, test_tiebreak_621_623.py)")):
         _proc = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", _fname)],
                                capture_output=True, text=True)
         print(_proc.stdout, end="")
+        if _proc.returncode != 0 and _proc.stderr:
+            print(_proc.stderr, end="")
         check(_label, _proc.returncode == 0, (_proc.stderr or _proc.stdout)[-500:])
 
 

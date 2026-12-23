@@ -43,7 +43,7 @@ import frames as fr  # noqa: E402
 import medialib as ml  # noqa: E402
 
 DEFAULT_REGISTRY = os.path.join(HERE, "bakeoff_models.json")
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 
 # Synthetic benign inputs only (same spirit as tests/test_real_models.py).
 SYNTHETIC = [
@@ -95,7 +95,117 @@ def normalize_preprocess(pre):
     out = dict(pre)
     out["postprocess"] = post
     out["pad_square"] = bool(pre.get("pad_square", False))
+    rf = pre.get("resize_filter", "bilinear")
+    if rf not in ("bilinear", "catmullrom"):
+        raise ValueError("preprocess.resize_filter must be bilinear|catmullrom")
+    out["resize_filter"] = rf
     return out
+
+
+def _catmull_rom_weights(src, dst):
+    """(dst, src) float32 weights for Catmull-Rom (Keys cubic, a=-0.5).
+
+    Matches the pixel-center filter used by resize_exact/CatmullRom in common
+    image libraries: support widens by max(1, src/dst) when downscaling
+    (antialias), edge pixels outside the source are dropped and each row is
+    renormalised so a constant image stays constant.
+    """
+    import numpy as np
+    a = -0.5
+    ratio = float(src) / float(dst)
+    sratio = max(1.0, ratio)
+    support = 2.0 * sratio
+    W = np.zeros((dst, src), dtype=np.float32)
+
+    def kernel(x):
+        ax = np.abs(x)
+        v = np.where(ax <= 1.0,
+                     (a + 2.0) * ax ** 3 - (a + 3.0) * ax ** 2 + 1.0,
+                     np.where(ax < 2.0,
+                              a * ax ** 3 - 5.0 * a * ax ** 2 + 8.0 * a * ax - 4.0 * a,
+                              0.0))
+        return v.astype(np.float32)
+
+    for j in range(dst):
+        center = (j + 0.5) * ratio
+        lo = max(0, int(center - support - 0.5) - 1)
+        hi = min(src - 1, int(center + support + 0.5) + 1)
+        idx = np.arange(lo, hi + 1, dtype=np.float32)
+        w = kernel(((idx + 0.5) - center) / sratio)
+        total = float(w.sum())
+        if total == 0.0:
+            # degenerate fallback: nearest source pixel
+            nearest = min(src - 1, max(0, int(center)))
+            W[j, nearest] = 1.0
+        else:
+            W[j, lo:hi + 1] = w / total
+    return W
+
+
+def catmull_rom_resize(raw, src_w, src_h, dst_w, dst_h, pad_square=False):
+    """Resize raw rgb24 bytes to (dst_h, dst_w, 3) float32 using Catmull-Rom.
+
+    `raw` may be bytes/bytearray/memoryview or a numpy uint8 array. When
+    `pad_square` is true the frame is padded right/bottom with black to square
+    first (same convention as frames.raw_rgb_vf's pad_square). Returns values
+    in 0..255 (float32), clamped after filtering.
+    """
+    import numpy as np
+    arr = np.frombuffer(raw, dtype=np.uint8) if not isinstance(raw, np.ndarray) else raw
+    arr = arr.reshape(src_h, src_w, 3)
+    if pad_square and src_w != src_h:
+        side = max(src_w, src_h)
+        canvas = np.zeros((side, side, 3), dtype=np.uint8)
+        canvas[:src_h, :src_w, :] = arr
+        arr, src_h, src_w = canvas, side, side
+    if src_w == dst_w and src_h == dst_h:
+        return arr.astype(np.float32)
+    x = arr.astype(np.float32)
+    Wx = _catmull_rom_weights(src_w, dst_w)
+    Wy = _catmull_rom_weights(src_h, dst_h)
+    tmp = np.tensordot(Wx, x, axes=(1, 1))       # (dst_w, src_h, 3)
+    out = np.tensordot(Wy, tmp, axes=(1, 1))     # (dst_h, dst_w, 3)
+    return np.clip(out, 0.0, 255.0).astype(np.float32)
+
+
+def tensor_from_raw(raw, src_w, src_h, pre):
+    """Raw rgb24 bytes -> (1, 3, size, size) float32 tensor for `pre`.
+
+    `resize_filter` bilinear expects raw already at size x size (ffmpeg scale);
+    catmullrom resizes native pixels exactly in numpy (#623).
+    """
+    import numpy as np
+    size = pre["size"]
+    rf = pre.get("resize_filter", "bilinear")
+    if rf == "catmullrom":
+        arr = catmull_rom_resize(raw, src_w, src_h, size, size,
+                                 pad_square=pre.get("pad_square", False))
+        x = arr.astype(np.float32) / 255.0
+    else:
+        buf = raw if isinstance(raw, (bytes, bytearray, memoryview)) else bytes(raw)
+        if len(buf) != size * size * 3:
+            raise RuntimeError("decoded tensor has %d bytes, expected %d"
+                               % (len(buf), size * size * 3))
+        x = np.frombuffer(buf, dtype=np.uint8).reshape(size, size, 3).astype(np.float32) / 255.0
+    x = (x - np.array(pre["mean"], dtype=np.float32)) / np.array(pre["std"], dtype=np.float32)
+    return np.ascontiguousarray(x.transpose(2, 0, 1)[None].astype(np.float32))
+
+
+def input_tensor_from_file(np, path, pre, raw_fn=None):
+    """Load one image path into a model input tensor following `pre`.
+
+    bilinear uses frames.raw_rgb (ffmpeg bilinear exact resize, the historical
+    runner path); catmullrom decodes native pixels and applies the exact
+    numpy Catmull-Rom filter (#623).
+    """
+    if pre.get("resize_filter", "bilinear") == "catmullrom":
+        raw, sw, sh = fr.raw_rgb_native(path)
+    else:
+        raw_fn = raw_fn or fr.raw_rgb
+        size = pre["size"]
+        raw = raw_fn(path, size, size, pre.get("pad_square", False))
+        sw = sh = size
+    return tensor_from_raw(raw, sw, sh, pre)
 
 
 def _as_list(output):
@@ -208,15 +318,8 @@ def load_session(onnx_path, provider):
     return sess, used, actual
 
 
-def _input_tensor(sess, np, png, pre, raw_fn):
-    size = pre["size"]
-    raw = raw_fn(png, size, size, pre.get("pad_square", False))
-    if len(raw) != size * size * 3:
-        raise RuntimeError("decoded tensor has %d bytes, expected %d"
-                           % (len(raw), size * size * 3))
-    x = np.frombuffer(raw, dtype=np.uint8).reshape(size, size, 3).astype(np.float32) / 255.0
-    x = (x - np.array(pre["mean"], dtype=np.float32)) / np.array(pre["std"], dtype=np.float32)
-    return x.transpose(2, 0, 1)[None].astype(np.float32)
+def _input_tensor(sess, np, png, pre, raw_fn=None):
+    return input_tensor_from_file(np, png, pre, raw_fn=raw_fn)
 
 
 def benchmark_session(sess, pre, fixtures, repeats, np, raw_fn=fr.raw_rgb):
@@ -311,6 +414,9 @@ def build_parser():
     ap.add_argument("--pin", help="pinned SHA-256 for --onnx")
     ap.add_argument("--size", type=int, help="pinned size in bytes for --onnx")
     ap.add_argument("--preprocess", help="JSON string or file with size/mean/std/nsfw_index")
+    ap.add_argument("--resize-filter", choices=("bilinear", "catmullrom"),
+                    help="override preprocess.resize_filter for parity measurements "
+                         "(default: registry value, else bilinear)")
     ap.add_argument("--allow-unpinned", action="store_true",
                     help="allow --onnx without a SHA-256 pin (prints a warning)")
     ap.add_argument("--provider", default="cpu",
@@ -379,6 +485,8 @@ def main(argv=None):
             pre = normalize_preprocess(entry.get("preprocess"))
         except ValueError as exc:
             sys.exit("invalid preprocess in registry for %s: %s" % (name, exc))
+        if a.resize_filter:
+            pre["resize_filter"] = a.resize_filter
     else:
         path = a.onnx
         try:
@@ -386,6 +494,8 @@ def main(argv=None):
             pre = _parse_preprocess(a.preprocess)
         except ValueError as exc:
             sys.exit(str(exc))
+        if a.resize_filter:
+            pre["resize_filter"] = a.resize_filter
         if not a.pin:
             sys.stderr.write("warning: running an UNPINNED ONNX (--allow-unpinned)\n")
 

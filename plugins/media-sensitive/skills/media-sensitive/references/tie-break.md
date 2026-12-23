@@ -63,3 +63,9 @@ remove by hand.
 
 The export/merge lifecycle stays pinned by the plugin test suite on
 hand-written queues.
+
+For the separate **local** extra-model passes on `review` items (opt-in,
+`scripts/tiebreak.py --out OUT --tiebreak-model NAME`, advisory buckets,
+resumable per-model journal, quorum 75%), see
+[tiebreak-models.md](tiebreak-models.md). Both are opt-in and never change
+`plan.json` tiers.

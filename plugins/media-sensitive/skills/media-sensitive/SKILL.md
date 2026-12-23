@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; numpy + onnxruntime (recommended) and one-time verified model downloads for the real scan. scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.1"
+  version: "2.0.2"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -163,7 +163,7 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    served page carries, so a foreign page cannot forge votes or stop the server.
    The shared UI `scripts/review_ui.py --profile sensitive` serves the same
    review.csv and writes the same `labels.csv` header (the shared review
-   protocol): labels from either tool resume in the other. To measure false positives and misses, label a review sample plus a random safe sample (`python3 -I scripts/eval_review.py --plan OUT/plan.json --sample-safe N --sample-out labels-safe.csv`), then run `python3 -I scripts/eval_review.py --plan OUT/plan.json --labels labels.csv` (labels stay local; aggregate counts only; candidate calibration in [references/calibration.md](references/calibration.md), experimental second-opinion bakeoff in [references/model-bakeoff.md](references/model-bakeoff.md), opt-in learned re-rank/near-duplicate groups in [references/learn-review.md](references/learn-review.md): `learn_review.py --train`, then `--learn-model`/`--learn-near-dup` on the review UI or `eval_review.py`; local cache, `--purge-cache`, re-rank only, never auto-clear).
+   protocol): labels from either tool resume in the other. To measure false positives and misses, label a review sample plus a random safe sample (`python3 -I scripts/eval_review.py --plan OUT/plan.json --sample-safe N --sample-out labels-safe.csv`), then run `python3 -I scripts/eval_review.py --plan OUT/plan.json --labels labels.csv` (labels stay local; aggregate counts only; candidate calibration in [references/calibration.md](references/calibration.md), experimental second-opinion bakeoff in [references/model-bakeoff.md](references/model-bakeoff.md), opt-in learned re-rank/near-duplicate groups in [references/learn-review.md](references/learn-review.md): `learn_review.py --train`, then `--learn-model`/`--learn-near-dup` on the review UI or `eval_review.py`; local cache, `--purge-cache`, re-rank only, never auto-clear). For opt-in local extra passes on `review` items only (one model per run, its own resumable journal, advisory buckets `likely_safe`/`unsure`/`likely_sensitive` with 75% quorum across models, never a tier change or auto-clear), run `python3 -I scripts/tiebreak.py --out OUT --tiebreak-model NAME` after the scan; the review UIs order and batch-vote by bucket (explicit, no propagation); details, Marqo preprocessing parity and what was not validated: [references/tiebreak-models.md](references/tiebreak-models.md).
 5. **Tie-break (opt-in, only if the user asks)** - `review` units where the two local
    models genuinely disagree can get a second opinion from the host agent's model.
    The skill never calls any API: `scan.py --export-review EXPORTDIR --tie-break-provider NAME`
@@ -233,7 +233,7 @@ frames at least 1 s apart or one very strong frame; a lone weak hit becomes `rev
 
 ## Files
 `scripts/scan.py`, `apply.py`, `undo.py`, `fetch_models.py`, `classify.py`, `frames.py`, `tiers.py`, `models.json`,
-`exclusion.py`, `merge_tie_break.py`, `review_app.py`, `review_ui.py` (shared copy), `quant_drift.py`, `eval_review.py`, `calibration.py`, `bakeoff.py`, `bakeoff_models.json`, `learn_review.py`, `check_prereqs.sh`, `win-setup.ps1`,
+`exclusion.py`, `merge_tie_break.py`, `tiebreak.py`, `review_app.py`, `review_ui.py` (shared copy), `quant_drift.py`, `eval_review.py`, `calibration.py`, `bakeoff.py`, `bakeoff_models.json`, `learn_review.py`, `check_prereqs.sh`, `win-setup.ps1`,
 `requirements.tsv`, `medialib.py` (shared copy); plugin tests and calibration
 fixtures live outside the installed skill. Native Windows guide: `references/quickstart-windows.md`.
 
