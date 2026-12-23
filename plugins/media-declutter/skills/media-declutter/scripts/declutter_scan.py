@@ -51,7 +51,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 
-VERSION = "2.0.5"
+VERSION = "2.0.6"
 PLAN_SCHEMA = 1
 OUT_FILES = ("plan.json", "review.csv", "report.html", "summary.txt")
 REVIEW_HEADER = ["path", "class", "subclass", "reasons", "origin",

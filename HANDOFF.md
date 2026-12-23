@@ -14,8 +14,14 @@ libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
 
-**Release 2.0.5 (2026-12-23):** all seven skills are at 2.0.5: new read-only
-plugin **media-declutter** (spec + metadata scan core, #633/#635; Live Photos
+**Release 2.0.6 (2026-12-23):** all seven skills are at 2.0.6: shared `medialib`
+path-safety fixes - `no_replace_rename` keeps `dst` when `unlink(src)` removes src
+and still raises, no plain overwriting `os.rename` fallback on POSIX (ENOTSUP
+fail-closed), Windows no-hard-links errors 1/50 use the fallback in
+dedup/sensitive/repair (#647); `path_inside` compares directory identity up the
+parent chain (UNC/hostname/IP vs local spelling, fail-closed when unsure) keeping
+`--reference` protection against aliases (#648). The 2.0.5 release added the new
+read-only plugin **media-declutter** (spec + metadata scan core, #633/#635; Live Photos
 never analysed or listed; quarantine `_declutter/` and explicit delete arrive
 in #638), shared `review_ui.py` `declutter` profile and shared screen-recording
 name tokens. The 2.0.4 changes remain: media-sensitive opt-in extra review passes for

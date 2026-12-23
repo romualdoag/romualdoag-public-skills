@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool (v1 decodes no pixels; ffmpeg is optional until pixel/video cards); macOS, Linux and native Windows with `py -I`.
 metadata:
   author: romualdoag
-  version: "2.0.5"
+  version: "2.0.6"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
