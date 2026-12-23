@@ -35,6 +35,7 @@
 
 set -u
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+export DOCTOR_SCRIPTS_DIR="$HERE"  # probes may import the skill helper (e.g. preload_gpu_dlls)
 REQ="$HERE/requirements.tsv"
 mode="table"; yes=0; all=0
 for a in "$@"; do
@@ -278,11 +279,58 @@ ort_python() {  # the interpreter whose onnxruntime the scan would use ("" when 
     fi
   fi
 }
-probe_gpu_ep() {  # $1 = ExecutionProvider name; prints it + the onnxruntime version when present
-  local want="$1" py out
+probe_gpu_ep() {  # $1 = ExecutionProvider name; prints it + onnxruntime version when present
+  local want="$1" py out res rc
   py="$(ort_python)" || return 1
   out="$("$py" -c 'import onnxruntime; print(onnxruntime.__version__ + " [" + ",".join(onnxruntime.get_available_providers()) + "]")' 2>/dev/null </dev/null)" || return 1
-  case "$out" in *"$want"*) echo "$want (onnxruntime $out)"; return 0 ;; *) return 1 ;; esac
+  case "$out" in *"$want"*) ;; *) return 1 ;; esac
+  # SENS-CUDA-DLL (#600): listing the provider is not proof that inference
+  # runs (a missing cudnn64_9.dll only fails when the session runs). Run a
+  # tiny Identity model on the requested EP and report the real error + fix.
+  res="$("$py" -c 'import base64, os, sys, tempfile
+want = sys.argv[1]
+try:
+    import numpy as np
+    import onnxruntime as ort
+except Exception as exc:
+    print("%s tiny inference failed: cannot import numpy/onnxruntime (%s)" % (want, exc))
+    sys.exit(1)
+sd = os.environ.get("DOCTOR_SCRIPTS_DIR") or ""
+if sd:
+    try:
+        sys.path.insert(0, sd)
+        import classify
+        classify.preload_gpu_dlls(ort)
+    except Exception:
+        pass
+b64 = "CAcSBHRpbnk6QwoUCgF4EgF5GgJpZCIISWRlbnRpdHkSAWdaEwoBeBIOCgwIARIICgIIAQoCCANiEwoBeRIOCgwIARIICgIIAQoCCANCBAoAEA0="
+p = None
+try:
+    fd, p = tempfile.mkstemp(suffix=".onnx")
+    os.write(fd, base64.b64decode(b64))
+    os.close(fd)
+    so = ort.SessionOptions()
+    so.log_severity_level = 3
+    sess = ort.InferenceSession(p, so, providers=[want])
+    got = list(sess.get_providers())
+    if want not in got:
+        raise RuntimeError("session fell back to %s" % (got,))
+    out = sess.run(None, {sess.get_inputs()[0].name: np.ones((1, 3), dtype=np.float32)})[0]
+    if tuple(getattr(out, "shape", ())) != (1, 3):
+        raise RuntimeError("unexpected output shape %r" % (getattr(out, "shape", None),))
+except Exception as exc:
+    print("%s tiny inference failed: %s. Fix: install the CUDA runtime (win-setup.ps1 -Gpu CUDA: nvidia-cublas + nvidia-cudnn-cu13) or put site-packages/nvidia/*/bin on PATH; scan.py preloads them automatically on Windows." % (want, exc))
+    sys.exit(1)
+finally:
+    if p and os.path.exists(p):
+        os.unlink(p)
+print("%s tiny inference ok (onnxruntime %s)" % (want, ort.__version__))' "$want" 2>/dev/null </dev/null)"; rc=$?
+  if [ $rc -eq 0 ]; then
+    echo "$want (onnxruntime $out; ${res:-tiny inference ok})"
+    return 0
+  fi
+  if [ -n "$res" ]; then echo "$res"; else echo "$want tiny inference failed (unknown error); Fix: install the CUDA runtime (win-setup.ps1 -Gpu CUDA) or put site-packages/nvidia/*/bin on PATH"; fi
+  return 1
 }
 probe_gpu_cuda() { probe_gpu_ep CUDAExecutionProvider; }
 probe_gpu_directml() { probe_gpu_ep DmlExecutionProvider; }
@@ -386,6 +434,11 @@ while IFS= read -r line || [ -n "$line" ]; do
       [ -n "$pkg" ] && [ "$pkg" != "-" ] && pkgs_opt+=("$pkg")
     fi
     [ -n "$note" ] && [ "$note" != "-" ] && notes+=("$name: $note")
+    # Probe-provided failure detail (e.g. the GPU tiny inference error + fix);
+    # success output is already in `ver`, so only failures reach this branch.
+    if [ -n "$out" ]; then
+      notes+=("$name: $(printf '%s\n' "$out" | head -n1 | cut -c1-500)")
+    fi
   fi
   r_name+=("$name"); r_level+=("$level"); r_status+=("$status"); r_purpose+=("$purpose"); r_ver+=("$ver"); r_url+=("$url")
 done < "$REQ"

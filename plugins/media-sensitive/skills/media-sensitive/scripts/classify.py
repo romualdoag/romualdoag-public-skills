@@ -121,6 +121,132 @@ def build_session_providers(gpu_used, gpu_mem_limit=None, arena_extend_strategy=
     return [GPU_EP_FOR[gpu_used], CPU_EP]
 
 
+# SENS-CUDA-DLL (#600): the pip nvidia-* wheels keep cudnn64_9.dll /
+# cublasLt64_13.dll under site-packages/nvidia/**/bin, which Windows never
+# searches. Before any session is created on Windows, call
+# onnxruntime.preload_dlls() when the installed build has it AND put every
+# nvidia DLL directory on PATH / os.add_dll_directory (handles kept alive).
+# Idempotent: repeated calls do not duplicate PATH entries or handles.
+_DLL_STATE = {"preload_calls": 0, "preload_attempted": False, "dirs": set(),
+              "handles": [], "errors": []}
+
+
+def _reset_gpu_dll_state():
+    """Test seam: forget cached preload/DLL-dir state (handles are fakes there)."""
+    _DLL_STATE.update({"preload_calls": 0, "preload_attempted": False,
+                       "dirs": set(), "handles": [], "errors": []})
+
+
+def _site_packages_dirs():
+    """site-packages candidates of the running interpreter, stdlib only."""
+    out = []
+    try:
+        import sysconfig
+        paths = sysconfig.get_paths()
+        for key in ("purelib", "platlib"):
+            p = paths.get(key)
+            if p and p not in out:
+                out.append(p)
+    except Exception:
+        pass
+    try:
+        import site
+        for p in site.getsitepackages():
+            if p and p not in out:
+                out.append(p)
+        if hasattr(site, "getusersitepackages"):
+            up = site.getusersitepackages()
+            if up and up not in out:
+                out.append(up)
+    except Exception:
+        pass
+    return out
+
+
+def nvidia_dll_dirs(site_paths=None):
+    """Directories holding *.dll under <site-packages>/nvidia (pip CUDA wheels).
+
+    The wheel layout moves between generations (e.g. nvidia/cu13/bin/x86_64
+    and nvidia/cudnn/bin), so walk the nvidia tree instead of fixed subpaths.
+    Sorted for deterministic PATH order; empty when no wheel is installed.
+    """
+    if site_paths is None:
+        site_paths = _site_packages_dirs()
+    found, seen = [], set()
+    for sp in site_paths:
+        root = os.path.join(sp, "nvidia")
+        if not os.path.isdir(root):
+            continue
+        for d, _dirs, files in os.walk(root):
+            if any(f.lower().endswith(".dll") for f in files):
+                nd = os.path.normcase(os.path.normpath(d))
+                if nd not in seen:
+                    seen.add(nd)
+                    found.append(d)
+    return sorted(found)
+
+
+def preload_gpu_dlls(ort=None, platform=None, env=None, add_dll_directory=None,
+                     site_paths=None):
+    """Windows CUDA DLL bootstrap before creating onnxruntime sessions (#600).
+
+    Returns the directories newly appended to PATH ([] off Windows or when
+    already present). Idempotent; never raises: a failing preload_dlls or
+    add_dll_directory is recorded in _DLL_STATE['errors'] and the PATH fallback
+    still runs. os.add_dll_directory handles stay referenced for process life.
+    """
+    plat = platform if platform is not None else sys.platform
+    if plat not in ("win32", "nt", "cygwin", "msys"):
+        return []
+    env = os.environ if env is None else env
+    if ort is None:
+        try:
+            import onnxruntime as ort
+        except Exception:
+            ort = None
+    dirs = nvidia_dll_dirs(site_paths)
+    sep = ";" if plat in ("win32", "nt") else os.pathsep
+    path_key = next((k for k in env.keys() if k.upper() == "PATH"), "PATH")
+    entries = [e for e in (env.get(path_key) or "").split(sep) if e]
+    norm_entries = {os.path.normcase(os.path.normpath(e.rstrip("\\/"))) for e in entries}
+    add_fn = add_dll_directory
+    if add_fn is None and plat in ("win32", "nt"):
+        add_fn = getattr(os, "add_dll_directory", None)
+    added = []
+    for d in dirs:
+        nd = os.path.normcase(os.path.normpath(d))
+        if nd not in norm_entries:
+            added.append(d)
+            norm_entries.add(nd)
+        if add_fn is not None and nd not in _DLL_STATE["dirs"]:
+            try:
+                _DLL_STATE["handles"].append(add_fn(d))
+                _DLL_STATE["dirs"].add(nd)
+            except Exception as exc:
+                _DLL_STATE["errors"].append("add_dll_directory %s: %s" % (d, exc))
+    if added:
+        base = env.get(path_key) or ""
+        env[path_key] = sep.join(([base] if base else []) + added)
+    if ort is not None and not _DLL_STATE["preload_attempted"]:
+        fn = getattr(ort, "preload_dlls", None)
+        if callable(fn):
+            _DLL_STATE["preload_attempted"] = True
+            _DLL_STATE["preload_calls"] += 1
+            try:
+                # onnxruntime.preload_dlls prints failures to stdout; capture
+                # them so scan stdout stays byte-identical/quiet.
+                import contextlib
+                import io
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    fn()
+                if buf.getvalue().strip():
+                    _DLL_STATE["errors"].append("preload_dlls: %s" % buf.getvalue().strip())
+            except Exception as exc:
+                _DLL_STATE["errors"].append("preload_dlls: %s" % exc)
+    return added
+
+
 class InferenceGate:
     """Cap on simultaneous GPU session.run calls (S-GPUMEM #223).
 
@@ -189,6 +315,7 @@ class BackendUnavailable(Exception):
 
 class MockBackend:
     name = "mock"
+    raw_specs = None  # no tensor extraction: scores come from JSON, frames stay PNG paths
 
     def __init__(self, path, second_opinion=True, gpu_provider="cpu",
                  gpu_concurrency=GPU_INFER_CONCURRENCY_DEFAULT, gpu_mem_limit=None,
@@ -251,6 +378,11 @@ class MockBackend:
         for start in range(0, len(items), batch):
             out.extend(self.classify(k, i, p) for k, i, p in items[start:start + batch])
         return out
+
+    def classify_raw_batch(self, items, batch=None):
+        """SENS-SPAWN-PERF (#601) interface parity: raw tensors are ignored on
+        the mock path (scores come from JSON; png stays the frame identifier)."""
+        return self.classify_batch([(k, i, p) for k, i, p, _raw in items], batch=batch)
 
 
 def nms(boxes, scores, iou_thr):
@@ -333,6 +465,9 @@ class RealBackend:
         except ImportError as exc:
             raise BackendUnavailable("numpy/onnxruntime missing (%s)" % exc)
         self.np = np
+        # SENS-CUDA-DLL (#600): load pip-wheel CUDA/cuDNN DLLs before the
+        # providers are queried and the sessions are created.
+        preload_gpu_dlls(ort)
         models = fm.load_manifest(manifest)
         want = ["detector"] + (["second-opinion"] if second_opinion else [])
         self.entries = {}
@@ -415,6 +550,11 @@ class RealBackend:
             if second_opinion:
                 self.sec_cpu, _ = self._mk_session(
                     ort, cpu_opts, fm.model_path(models_dir, e), [CPU_EP])
+        # SENS-SPAWN-PERF (#601): raw tensor specs produced by one ffmpeg call
+        # per video (shared by both models instead of one decode per model).
+        self.raw_specs = [("det", DET_SIZE, DET_SIZE, True)]
+        if second_opinion:
+            self.raw_specs.append(("sec", self.pre["size"], self.pre["size"], False))
 
     def _guarded_run(self, sess, cpu_sess, feed, what, input_name=None):
         """One session.run: gated + GPU-fallible, CPU always available (S-GPUMEM #223).
@@ -444,29 +584,61 @@ class RealBackend:
                         "and staying on CPU for the rest of this run\n" % (what, exc))
                 return cpu_sess.run(None, {input_name: feed})[0]
 
-    def _pre_det(self, png):
+    def _raw_bytes(self, value):
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return bytes(value)
+        with open(value, "rb") as fh:
+            return fh.read()
+
+    def _pre_det_raw(self, raw):
         np = self.np
-        raw = fr.raw_rgb(png, DET_SIZE, DET_SIZE, pad_square=True)
-        x = np.frombuffer(raw, dtype=np.uint8).reshape(DET_SIZE, DET_SIZE, 3).transpose(2, 0, 1)
+        buf = self._raw_bytes(raw)
+        if len(buf) != DET_SIZE * DET_SIZE * 3:
+            raise RuntimeError("detector tensor has %d bytes, expected %d"
+                               % (len(buf), DET_SIZE * DET_SIZE * 3))
+        x = np.frombuffer(buf, dtype=np.uint8).reshape(DET_SIZE, DET_SIZE, 3).transpose(2, 0, 1)
         return x.astype(np.float32) / 255.0
 
+    def _pre_det(self, png):
+        return self._pre_det_raw(fr.raw_rgb(png, DET_SIZE, DET_SIZE, pad_square=True))
+
+    def _detect_arrays(self, arrs):
+        x = self.np.stack(arrs)
+        out = self._guarded_run(self.det, getattr(self, "det_cpu", None), x, "detector")
+        return [summarize(decode_yolo(out[i:i + 1])) for i in range(len(arrs))]
+
     def _detect(self, png):
-        return summarize(decode_yolo(self._guarded_run(
-            self.det, getattr(self, "det_cpu", None), self._pre_det(png)[None], "detector")))
+        return self._detect_arrays([self._pre_det(png)])[0]
 
     def _detect_batch(self, pngs):
         """One session.run for the whole batch (S-PERF #215)."""
-        x = self.np.stack([self._pre_det(p) for p in pngs])
-        out = self._guarded_run(self.det, getattr(self, "det_cpu", None), x, "detector")
-        return [summarize(decode_yolo(out[i:i + 1])) for i in range(len(pngs))]
+        return self._detect_arrays([self._pre_det(p) for p in pngs])
 
-    def _pre_sec(self, png):
+    def _detect_raw_batch(self, raws):
+        """SENS-SPAWN-PERF (#601): same batched run from pre-decoded raw tensors."""
+        return self._detect_arrays([self._pre_det_raw(r) for r in raws])
+
+    def _pre_sec_raw(self, raw):
         np = self.np
         s = self.pre["size"]
-        raw = fr.raw_rgb(png, s, s)
-        x = np.frombuffer(raw, dtype=np.uint8).reshape(s, s, 3).astype(np.float32) / 255.0
+        buf = self._raw_bytes(raw)
+        if len(buf) != s * s * 3:
+            raise RuntimeError("second-opinion tensor has %d bytes, expected %d"
+                               % (len(buf), s * s * 3))
+        x = np.frombuffer(buf, dtype=np.uint8).reshape(s, s, 3).astype(np.float32) / 255.0
         x = (x - np.array(self.pre["mean"], dtype=np.float32)) / np.array(self.pre["std"], dtype=np.float32)
         return x.transpose(2, 0, 1).astype(np.float32)
+
+    def _pre_sec(self, png):
+        return self._pre_sec_raw(fr.raw_rgb(png, self.pre["size"], self.pre["size"]))
+
+    def _second_arrays(self, arrs):
+        x = self.np.stack(arrs)
+        logits = self._guarded_run(self.sec, getattr(self, "sec_cpu", None), x, "second-opinion")
+        if logits.ndim != 2 or logits.shape[0] != len(arrs) or logits.shape[1] != 2:
+            raise RuntimeError("second-opinion model returned shape %s, expected (%d, 2)"
+                               % (logits.shape, len(arrs)))
+        return [float(softmax(row)[self.pre["nsfw_index"]]) for row in logits]
 
     def _second(self, png):
         logits = self._guarded_run(
@@ -478,12 +650,11 @@ class RealBackend:
 
     def _second_batch(self, pngs):
         """One session.run for the whole batch (S-PERF #215)."""
-        x = self.np.stack([self._pre_sec(p) for p in pngs])
-        logits = self._guarded_run(self.sec, getattr(self, "sec_cpu", None), x, "second-opinion")
-        if logits.ndim != 2 or logits.shape[0] != len(pngs) or logits.shape[1] != 2:
-            raise RuntimeError("second-opinion model returned shape %s, expected (%d, 2)"
-                               % (logits.shape, len(pngs)))
-        return [float(softmax(row)[self.pre["nsfw_index"]]) for row in logits]
+        return self._second_arrays([self._pre_sec(p) for p in pngs])
+
+    def _second_raw_batch(self, raws):
+        """SENS-SPAWN-PERF (#601): same batched run from pre-decoded raw tensors."""
+        return self._second_arrays([self._pre_sec_raw(r) for r in raws])
 
     def classify(self, key, idx, png):
         res = self._detect(png)
@@ -503,6 +674,39 @@ class RealBackend:
             pngs = [p for _, _, p in chunk]
             dets = self._detect_batch(pngs)
             secs = self._second_batch(pngs) if self.sec is not None else [None] * len(chunk)
+            for det, sec in zip(dets, secs):
+                res = dict(det)
+                res["second"] = sec
+                out.append(res)
+        return out
+
+    def classify_raw_batch(self, items, batch=None):
+        """Classify [(key, idx, png, raw), ...] where `raw` is {name: path|bytes}
+        from frames.extract_video_raw/raw_rgb_multi (SENS-SPAWN-PERF #601): one
+        decode/preprocess per frame feeds every model, never one per model.
+        Falls back to png decoding when a chunk has no raw tensors."""
+        if batch is None:
+            batch = INFER_BATCH
+        if batch < 1:
+            raise ValueError("batch must be >= 1, got %r" % (batch,))
+        out = []
+        for start in range(0, len(items), batch):
+            chunk = items[start:start + batch]
+            have_raw = all(raw and "det" in raw for _k, _i, _p, raw in chunk)
+            if self.sec is not None:
+                if have_raw and all("sec" in raw for _k, _i, _p, raw in chunk):
+                    dets = self._detect_raw_batch([raw["det"] for _k, _i, _p, raw in chunk])
+                    secs = self._second_raw_batch([raw["sec"] for _k, _i, _p, raw in chunk])
+                else:
+                    pngs = [png for _k, _i, png, _raw in chunk]
+                    dets = self._detect_batch(pngs)
+                    secs = self._second_batch(pngs)
+            else:
+                if have_raw:
+                    dets = self._detect_raw_batch([raw["det"] for _k, _i, _p, raw in chunk])
+                else:
+                    dets = self._detect_batch([png for _k, _i, png, _raw in chunk])
+                secs = [None] * len(chunk)
             for det, sec in zip(dets, secs):
                 res = dict(det)
                 res["second"] = sec

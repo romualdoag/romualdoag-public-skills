@@ -264,7 +264,13 @@ that `media-convert-backup/` may hold unmarked originals of flagged videos.
 Tests use `--mock` (test-only passthrough, no models). Apply with
 `--disposition rename|move|quarantine --tiers ... --dest DEST [--reference
 ...]`; the disposition/tiers are chosen at `dry-run` time and recorded as the
-stage decision. Never `--purge-quarantine` (denylisted).
+stage decision. Never `--purge-quarantine` (denylisted). The scan forwards
+`--gpu-provider VALUE` and `--hwaccel VALUE` (allowlist + `OPT_WITH_VALUE`,
+scan-only: apply.py decodes nothing, so dry-run/apply never receive them);
+existing sensitive flags (`--no-second-opinion`, `--mock`, `--exclude-list`,
+`--incremental`/`--since`/`--state-file`) stay untouched and `=` spellings
+pass verbatim. `scan sensitive`/`rescan sensitive` accept them; switching
+`--hwaccel` does not discard media-sensitive's resume journal.
 
 ## Invariants (each one is covered by the plugin test suite, not installed with the skill)
 

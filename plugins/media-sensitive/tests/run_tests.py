@@ -1153,8 +1153,9 @@ def cuda_runtime_tests(work):
     check("cuda runtime: README.md mirrors the order and the consent",
           "Nvidia.CUDA" in readme and "-VerifyOnly" in readme and "consentimento" in readme)
     # ---- prereq probe with a mocked CUDA-capable interpreter (CI has no GPU)
-    # The gpu-cuda doctor row must flip ok/missing with the mocked EP list,
-    # proving the probe validates the EXPOSED provider, not the wheel.
+    # The gpu-cuda doctor row must flip ok/missing with the mocked EP list +
+    # tiny inference (SENS-CUDA-DLL #600), proving the probe validates that
+    # inference RUNS, not only that the wheel/EP is listed.
     bash = shutil.which("bash")
     doc = os.path.join(SCRIPTS, "check_prereqs.sh")
     if not bash:
@@ -1165,18 +1166,495 @@ def cuda_runtime_tests(work):
     shim = os.path.join(shimdir, "python3")
     with open(shim, "w", encoding="utf-8") as fh:
         fh.write("#!/bin/sh\n"
-                 "echo '1.32.0 [CUDAExecutionProvider, CPUExecutionProvider]'\n")
+                 "case \"$*\" in\n"
+                 "  *InferenceSession*) echo 'CUDAExecutionProvider tiny inference ok (onnxruntime 1.32.0)'; exit 0 ;;\n"
+                 "  *get_available_providers*) echo '1.32.0 [CUDAExecutionProvider, CPUExecutionProvider]'; exit 0 ;;\n"
+                 "esac\n"
+                 "echo '1.32.0'\n")
     os.chmod(shim, 0o755)
-    env = dict(os.environ, MEDIA_SENSITIVE_PYTHON=shim)
+    shim_arg = shim.replace("\\", "/") if os.name == "nt" else shim
+    env = dict(os.environ, MEDIA_SENSITIVE_PYTHON=shim_arg)
     try:
-        r = subprocess.run([bash, doc, "--json"], capture_output=True, text=True, timeout=300, env=env)
+        argv = [bash, doc, "--json"]
+        if os.name == "nt":
+            argv = [bash, os.path.relpath(doc, ROOT).replace("\\", "/"), "--json"]
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=300,
+                           env=env, cwd=ROOT)
         data = json.loads(r.stdout)
         tools = {t["name"]: t for t in data["tools"]}
-        check("cuda runtime: mocked CUDA EP flips the gpu-cuda probe to ok (wheel not required)",
+        check("cuda runtime: mocked CUDA EP + tiny inference flips gpu-cuda to ok",
               tools.get("gpu-cuda", {}).get("status") == "ok", r.stdout[-300:])
     except (ValueError, OSError) as exc:
-        check("cuda runtime: mocked CUDA EP flips the gpu-cuda probe to ok (wheel not required)",
+        check("cuda runtime: mocked CUDA EP + tiny inference flips gpu-cuda to ok",
               False, "doctor --json unparsable: %s" % exc)
+
+
+def cuda_dll_600_tests(work):
+    """SENS-CUDA-DLL (#600): pip nvidia-* wheels put cudnn64_9.dll under
+    site-packages/nvidia/**, off PATH; the scan now preloads them before ORT
+    sessions and the doctor runs a tiny inference instead of only listing
+    providers. Fails on the pre-fix code: no preload_gpu_dlls/nvidia_dll_dirs,
+    and the doctor marks gpu-cuda ok from the EP list even when inference
+    raises LoadLibrary failed for cudnn64_9.dll."""
+    # ---- DLL discovery + PATH/add_dll_directory + preload_dlls ----
+    site = os.path.join(work, "cuda_site")
+    d1 = os.path.join(site, "nvidia", "cu13", "bin", "x86_64")
+    d2 = os.path.join(site, "nvidia", "cudnn", "bin")
+    os.makedirs(d1)
+    os.makedirs(d2)
+    os.makedirs(os.path.join(site, "nvidia", "cu13", "lib"))
+    open(os.path.join(d1, "cudnn64_9.dll"), "wb").write(b"x")
+    open(os.path.join(d2, "cublasLt64_13.dll"), "wb").write(b"x")
+    open(os.path.join(site, "nvidia", "cu13", "lib", "readme.txt"), "w").write("x")
+    if not hasattr(cl, "preload_gpu_dlls"):
+        check("cuda dll: classify.preload_gpu_dlls/nvidia_dll_dirs exist (fail-before)", False)
+        return
+    check("cuda dll: nvidia_dll_dirs finds DLL dirs recursively under site-packages/nvidia",
+          cl.nvidia_dll_dirs([site]) == sorted([d1, d2]), str(cl.nvidia_dll_dirs([site])))
+    check("cuda dll: nvidia_dll_dirs uses stdlib site-packages discovery by default",
+          isinstance(cl._site_packages_dirs(), list) and isinstance(cl.nvidia_dll_dirs(), list))
+    cl._reset_gpu_dll_state()
+    calls = {"preload": 0}
+
+    class _Ort:
+        @staticmethod
+        def preload_dlls():
+            calls["preload"] += 1
+
+    added_handles, add_calls = [], []
+    env = {"Path": r"C:\Windows\System32"}
+    got = cl.preload_gpu_dlls(ort=_Ort, platform="win32", env=env,
+                              add_dll_directory=lambda d: added_handles.append(("h", d)) or ("h", d),
+                              site_paths=[site])
+    entries = env["Path"].split(";")
+    check("cuda dll: preload_gpu_dlls calls onnxruntime.preload_dlls() on Windows",
+          calls["preload"] == 1 and got == sorted([d1, d2]), str((calls, got)))
+    check("cuda dll: every nvidia DLL dir is added to PATH (case-insensitive Path key)",
+          d1 in entries and d2 in entries and entries[0] == r"C:\Windows\System32", str(entries))
+    check("cuda dll: os.add_dll_directory called per dir and handles kept alive",
+          sorted(d for _, d in added_handles) == sorted([d1, d2])
+          and len(cl._DLL_STATE["handles"]) == 2, str(added_handles))
+    # idempotent: second call adds nothing, calls preload once, no duplicate handles
+    got2 = cl.preload_gpu_dlls(ort=_Ort, platform="win32", env=env,
+                               add_dll_directory=lambda d: added_handles.append(("h2", d)),
+                               site_paths=[site])
+    check("cuda dll: preload_gpu_dlls is idempotent (PATH/handles/preload_dlls once)",
+          got2 == [] and calls["preload"] == 1
+          and env["Path"].split(";").count(d1) == 1
+          and env["Path"].split(";").count(d2) == 1
+          and len(added_handles) == 2, str((got2, env["Path"], len(added_handles))))
+    # without preload_dlls attribute the PATH/add_dll_directory fallback still works
+    cl._reset_gpu_dll_state()
+    env2 = {"PATH": ""}
+    got3 = cl.preload_gpu_dlls(ort=object(), platform="win32", env=env2,
+                               add_dll_directory=lambda d: None, site_paths=[site])
+    check("cuda dll: works without onnxruntime.preload_dlls (manual PATH fallback)",
+          got3 == sorted([d1, d2]) and d1 in env2["PATH"].split(";")
+          and d2 in env2["PATH"].split(";"), str((got3, env2)))
+    # a raising preload_dlls never crashes the scan; PATH still gets the dirs
+    cl._reset_gpu_dll_state()
+
+    class _BadOrt:
+        @staticmethod
+        def preload_dlls():
+            raise RuntimeError("LoadLibrary failed for cudnn64_9.dll with error 2")
+
+    env3 = {"PATH": ""}
+    got4 = cl.preload_gpu_dlls(ort=_BadOrt, platform="win32", env=env3,
+                               add_dll_directory=lambda d: None, site_paths=[site])
+    check("cuda dll: a failing preload_dlls is tolerated and recorded",
+          got4 == sorted([d1, d2])
+          and any("preload_dlls" in e for e in cl._DLL_STATE["errors"]),
+          str(cl._DLL_STATE["errors"]))
+    # off Windows: no-op (POSIX loader handles its own search path)
+    cl._reset_gpu_dll_state()
+    env4 = {"PATH": "/usr/bin"}
+    got5 = cl.preload_gpu_dlls(ort=_Ort, platform="linux", env=env4,
+                               add_dll_directory=lambda d: None, site_paths=[site])
+    check("cuda dll: non-Windows is a no-op (PATH and preload untouched)",
+          got5 == [] and env4["PATH"] == "/usr/bin" and calls["preload"] == 1)
+    # RealBackend calls preload_gpu_dlls before querying providers/creating sessions
+    try:
+        import numpy  # noqa: F401
+        have_np = True
+    except ImportError:
+        have_np = False
+    if not have_np:
+        check("cuda dll: RealBackend preload ordering needs numpy (skipped here)", True)
+    else:
+        real_ort, real_manifest, real_cached, real_path = \
+            sys.modules.get("onnxruntime"), fm.load_manifest, fm.cached_ok, fm.model_path
+        events = []
+
+        class _Opts:
+            log_severity_level = 3
+
+        class _Sess:
+            def __init__(self, path, opts, providers=None):
+                events.append("session")
+                self._p = list(providers or [])
+
+            def get_providers(self):
+                return ["CPUExecutionProvider"]
+
+        class _FakeOrt:
+            SessionOptions = _Opts
+            InferenceSession = _Sess
+
+            @staticmethod
+            def get_available_providers():
+                events.append("available")
+                return ["CPUExecutionProvider"]
+
+            @staticmethod
+            def preload_dlls():
+                events.append("preload")
+
+        fake_entries = [{"name": "det", "role": "detector", "default": True,
+                         "sha256": "0" * 64}]
+        orig_preload = cl.preload_gpu_dlls
+        sys.modules["onnxruntime"] = _FakeOrt
+        fm.load_manifest = lambda manifest=None: fake_entries
+        fm.cached_ok = lambda models_dir, e: (True, "")
+        fm.model_path = lambda models_dir, e: os.path.join(work, "fake.onnx")
+        cl.preload_gpu_dlls = lambda ort=None, **kw: events.append("preload_hook") or []
+        try:
+            cl.RealBackend(work, second_opinion=False)
+            ok = bool(events) and events[0] == "preload_hook" \
+                and events.index("preload_hook") < events.index("available") \
+                and events.index("preload_hook") < events.index("session")
+        except Exception as exc:  # noqa: BLE001
+            ok = False
+            events.append("err:%s" % exc)
+        finally:
+            cl.preload_gpu_dlls = orig_preload
+            if real_ort is None:
+                sys.modules.pop("onnxruntime", None)
+            else:
+                sys.modules["onnxruntime"] = real_ort
+            fm.load_manifest, fm.cached_ok, fm.model_path = real_manifest, real_cached, real_path
+        check("cuda dll: RealBackend preloads DLLs before providers/sessions", ok, str(events))
+
+    # ---- doctor: tiny inference failure is reported (not just EP listing) ----
+    def _bash_bin():
+        cands = []
+        if os.name == "nt":
+            pf = os.environ.get("ProgramFiles", r"C:\Program Files")
+            cands += [os.path.join(pf, "Git", "bin", "bash.exe"),
+                      os.path.join(pf, "Git", "usr", "bin", "bash.exe")]
+        cands += [shutil.which("bash"), shutil.which("sh")]
+        for c in cands:
+            if not c:
+                continue
+            try:
+                r = subprocess.run([c, "--version"], capture_output=True, timeout=60)
+                if b"GNU bash" in (r.stdout or b""):
+                    return c
+            except OSError:
+                continue
+        return None
+
+    bash = _bash_bin()
+    doc = os.path.join(SCRIPTS, "check_prereqs.sh")
+    doc_src = open(doc, encoding="utf-8").read()
+    check("cuda dll: doctor runs a tiny inference (InferenceSession + preload helper)",
+          "InferenceSession" in doc_src and "preload_gpu_dlls" in doc_src
+          and "tiny inference failed" in doc_src, doc_src[doc_src.find("probe_gpu_ep"):][:400])
+    if not bash:
+        check("cuda dll: doctor tiny-inference probe needs bash (skipped here)", True)
+        return
+    shimdir = os.path.join(work, "cudafailbin")
+    os.makedirs(shimdir, exist_ok=True)
+    shim = os.path.join(shimdir, "python3")
+    with open(shim, "w", encoding="utf-8") as fh:
+        fh.write("#!/bin/sh\n"
+                 "case \"$*\" in\n"
+                 "  *InferenceSession*) echo 'CUDAExecutionProvider tiny inference failed: "
+                 "LoadLibrary failed for cudnn64_9.dll with error 2. Fix: install the CUDA "
+                 "runtime (win-setup.ps1 -Gpu CUDA: nvidia-cublas + nvidia-cudnn-cu13) or put "
+                 "site-packages/nvidia/*/bin on PATH'; exit 1 ;;\n"
+                 "  *get_available_providers*) echo '1.32.0 [CUDAExecutionProvider, "
+                 "CPUExecutionProvider]'; exit 0 ;;\n"
+                 "esac\n"
+                 "echo '1.32.0'\n")
+    os.chmod(shim, 0o755)
+    shim_arg = shim.replace("\\", "/") if os.name == "nt" else shim
+    env = dict(os.environ, MEDIA_SENSITIVE_PYTHON=shim_arg)
+    try:
+        argv = [bash, doc, "--json"]
+        if os.name == "nt":
+            argv = [bash, os.path.relpath(doc, ROOT).replace("\\", "/"), "--json"]
+        r = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=300, env=env, cwd=ROOT)
+        data = json.loads(r.stdout)
+        tools = {t["name"]: t for t in data["tools"]}
+        notes = "\n".join(data.get("notes") or [])
+        status = tools.get("gpu-cuda", {}).get("status")
+        check("cuda dll: doctor reports gpu-cuda missing when tiny inference raises",
+              status == "missing" and data.get("required_ok") is True,
+              "status=%r required_ok=%r" % (status, data.get("required_ok")))
+        check("cuda dll: doctor failure names the DLL/error and the fix",
+              "tiny inference failed" in notes and "cudnn64_9.dll" in notes
+              and "win-setup.ps1" in notes, notes[-600:])
+    except (ValueError, OSError) as exc:
+        check("cuda dll: doctor tiny inference failure reported", False,
+              "doctor --json unparsable: %s" % exc)
+
+
+def spawn_perf_601_tests(work):
+    """SENS-SPAWN-PERF (#601): one raw-tensor ffmpeg call per video feeds every
+    model (was: one ffmpeg per frame per model), byte-identical tensors, the
+    same verdicts on fixtures, and --hwaccel stays out of the resume journal.
+    Fails on the pre-fix code: no extract_video_raw/raw_rgb_multi/classify_raw_batch
+    and changing --hwaccel reprocesses every unit."""
+    if not all(hasattr(fr, n) for n in ("extract_video_raw", "raw_rgb_multi")) \
+            or not hasattr(cl.RealBackend, "classify_raw_batch"):
+        check("spawn601: raw extraction APIs exist (fail-before: missing on old code)", False)
+        return
+    lib = os.path.join(work, "spawn601_lib")
+    vid(os.path.join(lib, "clip.mp4"), dur=4,
+        src="testsrc2=size=96x64:rate=30:duration=4")
+    src = os.path.join(lib, "clip.mp4")
+    times = fr.even_points(4.0, 20)
+    specs = [("det", 320, 320, True), ("sec", 384, 384, False)]
+    # ---- old pipeline: PNG extraction + one raw_rgb per model per frame ----
+    pngs = [os.path.join(work, "sp601_old_%02d.png" % i) for i in range(20)]
+    fr.extract_video_frames(src, times, pngs, batch=20)
+    old_det = [fr.raw_rgb(p, 320, 320, True) for p in pngs]
+    old_sec = [fr.raw_rgb(p, 384, 384) for p in pngs]
+    # ---- new pipeline: one ffmpeg call for all frames and both models ----
+    prefixes = [os.path.join(work, "sp601_new_%02d" % i) for i in range(20)]
+    calls = {"n": 0}
+    orig_run = fr.run
+
+    def counting(cmd, timeout=600):
+        calls["n"] += 1
+        return orig_run(cmd, timeout=timeout)
+
+    fr.run = counting
+    try:
+        oks, fell_back, raws = fr.extract_video_raw(src, times, prefixes, specs)
+        n_raw = calls["n"]
+    finally:
+        fr.run = orig_run
+    check("spawn601: one ffmpeg call extracts all 20 frames for both models (was 41)",
+          all(oks) and fell_back is False and n_raw == 1, "oks=%s spawns=%d" % (oks[:3], n_raw))
+    check("spawn601: raw tensors are byte-identical to the old per-model path",
+          all(open(raws[i]["det"], "rb").read() == old_det[i] for i in range(20))
+          and all(open(raws[i]["sec"], "rb").read() == old_sec[i] for i in range(20)))
+    for raw in raws:
+        for rp in raw.values():
+            try:
+                os.remove(rp)
+            except OSError:
+                pass
+    # explicit --extract-batch still chunks and stays byte-identical
+    prefixes2 = [os.path.join(work, "sp601_b3_%02d" % i) for i in range(20)]
+    calls["n"] = 0
+    fr.run = counting
+    try:
+        oks2, _fb2, raws2 = fr.extract_video_raw(src, times, prefixes2, specs, batch=3)
+        n_b3 = calls["n"]
+    finally:
+        fr.run = orig_run
+    check("spawn601: explicit extract-batch chunks ceil(n/batch) and keeps identical tensors",
+          all(oks2) and n_b3 == 7
+          and all(open(raws2[i]["det"], "rb").read() == old_det[i] for i in range(20))
+          and all(open(raws2[i]["sec"], "rb").read() == old_sec[i] for i in range(20)),
+          "spawns=%d" % n_b3)
+    for raw in raws2:
+        for rp in raw.values():
+            try:
+                os.remove(rp)
+            except OSError:
+                pass
+    # single image: one spawn for both tensors (was two)
+    calls["n"] = 0
+    orig_sub = fr.subprocess.run
+
+    def counting_sub(cmd, *a, **k):
+        calls["n"] += 1
+        return orig_sub(cmd, *a, **k)
+
+    fr.subprocess.run = counting_sub
+    try:
+        multi = fr.raw_rgb_multi(pngs[0], specs)
+        n_multi = calls["n"]
+    finally:
+        fr.subprocess.run = orig_sub
+    check("spawn601: raw_rgb_multi decodes one PNG once for both models (1 spawn, identical)",
+          n_multi == 1 and multi["det"] == old_det[0] and multi["sec"] == old_sec[0],
+          "spawns=%d" % n_multi)
+    # hwaccel failure retries the raw chunk on explicit CPU + sticky
+    seen = []
+
+    def fail_hw(cmd, timeout=600):
+        seen.append(list(cmd))
+        if "-hwaccel" in cmd:
+            class _P:
+                returncode = 1
+                stdout = ""
+                stderr = "Cannot load CUDA"
+            return _P()
+        return orig_run(cmd, timeout=timeout)
+
+    hw_prefixes = [os.path.join(work, "sp601_hw_%02d" % i) for i in range(5)]
+    hw_failed = set()
+    fr.run = fail_hw
+    try:
+        oks3, fb3, raws3 = fr.extract_video_raw(
+            src, [0.5 + 0.4 * i for i in range(5)], hw_prefixes, specs,
+            batch=2, hwaccel="cuda", _hw_failed=hw_failed)
+    finally:
+        fr.run = orig_run
+    check("spawn601: raw extraction hwaccel failure retries on CPU and is sticky",
+          all(oks3) and fb3 is True and "cuda" in hw_failed
+          and sum(1 for c in seen if "-hwaccel" in c) == 1
+          and sum(1 for c in seen if "-hwaccel" not in c) == 3,
+          "oks=%s fb=%s hw=%d all=%d" % (oks3, fb3,
+                                         sum(1 for c in seen if "-hwaccel" in c), len(seen)))
+    for raw in raws3:
+        for rp in raw.values():
+            try:
+                os.remove(rp)
+            except OSError:
+                pass
+    # ---- scan wiring: raw path feeds every model, same verdicts, constant spawns ----
+    import scan as sc
+
+    class _FakeRawBackend:
+        name = "onnx"
+        raw_specs = specs
+        gpu_warning = None
+        gpu_used = "cpu"
+        gpu_requested = "cpu"
+        gpu_concurrency = 1
+        gpu_mem_limit = None
+        arena_extend_strategy = "kSameAsRequested"
+        second_on = True
+        info = {"backend": "onnx", "gpu_provider": "cpu", "gpu_used": "cpu",
+                "execution_providers": ["CPUExecutionProvider"], "gpu_concurrency": 1,
+                "gpu_mem_limit": None, "arena_extend_strategy": "kSameAsRequested"}
+
+        def __init__(self):
+            self.calls = []
+
+        def classify_raw_batch(self, items, batch=None):
+            self.calls.append([(k, i, raw) for k, i, _p, raw in items])
+            out = []
+            for _k, idx, _raw in [(k, i, r) for k, i, _p, r in items]:
+                hot = idx == 3
+                out.append({"det_core": 0.9 if hot else 0.02, "det_body": 0.0,
+                            "det_covered": 0.0, "top": "X_EXPOSED" if hot else None,
+                            "second": 0.9 if hot else 0.05})
+            return out
+
+        def classify_batch(self, items, batch=None):
+            return self.classify_raw_batch([(k, i, p, None) for k, i, p in items], batch=batch)
+
+        def classify(self, key, idx, png):
+            return {"det_core": 0.02, "det_body": 0.0, "det_covered": 0.0,
+                    "top": None, "second": 0.05}
+
+    class _FakePngBackend(_FakeRawBackend):
+        raw_specs = None
+
+        def classify_batch(self, items, batch=None):
+            out = []
+            for _k, idx, _png in items:
+                hot = idx == 3
+                out.append({"det_core": 0.9 if hot else 0.02, "det_body": 0.0,
+                            "det_covered": 0.0, "top": "X_EXPOSED" if hot else None,
+                            "second": 0.9 if hot else 0.05})
+            return out
+
+    class _FakeSafeRawBackend(_FakeRawBackend):
+        def classify_raw_batch(self, items, batch=None):
+            self.calls.append([(k, i, raw) for k, i, _p, raw in items])
+            return [{"det_core": 0.02, "det_body": 0.0, "det_covered": 0.0,
+                     "top": None, "second": 0.05} for _item in items]
+
+    def run_inproc(out_name, backend, extra=()):
+        out = os.path.join(work, out_name)
+        dummy_mock = os.path.join(work, "sp601_mock.json")
+        if not os.path.isfile(dummy_mock):
+            write_json(dummy_mock, {"files": {}})
+        orig_load = sc.classify.load_backend
+        sc.classify.load_backend = lambda *a, **k: backend
+        cnt = {"n": 0}
+
+        def c_run(cmd, timeout=600):
+            cnt["n"] += 1
+            return orig_run(cmd, timeout=timeout)
+
+        sc.fr.run = c_run
+        try:
+            rc = sc.main([lib, "--out", out, "--mock", dummy_mock, "--min-age", "0",
+                          "--progress", "off", "--cache", "", "--even-points", "20"]
+                         + list(extra))
+        finally:
+            sc.fr.run = orig_run
+            sc.classify.load_backend = orig_load
+        return rc, cnt["n"], out
+
+    raw_backend = _FakeRawBackend()
+    rc1, spawns1, out1 = run_inproc("sp601_raw", raw_backend)
+    check("spawn601: scan raw path runs and records the fixture verdicts",
+          rc1 == 0 and plan_of(out1)["units"][0]["tier"] == "sensitive",
+          "rc=%s" % rc1)
+    check("spawn601: classify_raw_batch receives one preprocessed frame per frame (det+sec)",
+          len(raw_backend.calls) == 1 and len(raw_backend.calls[0]) > 0
+          and all(set(raw.keys()) >= {"det", "sec"} for _k, _i, raw in raw_backend.calls[0]),
+          str(len(raw_backend.calls)))
+    png_backend = _FakePngBackend()
+    rc2, spawns2, out2 = run_inproc("sp601_png", png_backend)
+    check("spawn601: raw path and legacy PNG path produce identical plan.json verdicts",
+          rc2 == 0 and open(os.path.join(out1, "plan.json"), "rb").read()
+          == open(os.path.join(out2, "plan.json"), "rb").read(),
+          "rc=%s/%s" % (rc1, rc2))
+    # same small spawn count for a 10-frame and a 40-frame unit (one raw call each)
+    rc10, sp10, out10 = run_inproc("sp601_10", _FakeSafeRawBackend(),
+                                   extra=["--even-points", "10"])
+    rc40, sp40, out40 = run_inproc("sp601_40", _FakeSafeRawBackend(),
+                                   extra=["--even-points", "40"])
+    n10 = plan_of(out10)["units"][0]["n_frames"]
+    n40 = plan_of(out40)["units"][0]["n_frames"]
+    check("spawn601: video spawns are a small constant (probe+scene+raw) for 10 and 40 frames",
+          rc10 == 0 and rc40 == 0 and n10 >= 10 and n40 >= 40
+          and sp10 == sp40 == 3, "frames=%d/%d spawns=%d/%d" % (n10, n40, sp10, sp40))
+    check("spawn601: old PNG path spawns grow with frames (raw path is the win)",
+          spawns1 < spawns2 and spawns2 >= 5, "raw=%d png=%d" % (spawns1, spawns2))
+    # ---- resume: --hwaccel is decode-only and stays out of the journal ----
+    rout = os.path.join(work, "sp601_resume")
+    mockp = write_json(os.path.join(work, "sp601_resume_mock.json"),
+                       {"files": {"clip.mp4": {"det_core": 0.02, "second": 0.05}}})
+    r = scan([lib], rout, mockp, ["--min-age", "0", "--progress", "off"])
+    r2 = scan([lib], rout, mockp, ["--min-age", "0", "--progress", "off",
+                                   "--hwaccel", "cuda"])
+    check("spawn601: changing --hwaccel keeps finished units (resume journal)",
+          r.returncode == 0 and r2.returncode == 0 and "reusing 1/1 units" in r2.stderr
+          and "reprocessing every unit" not in r2.stderr, r2.stderr[-300:])
+    # an old journal that still carries hwaccel keys also resumes (keys ignored)
+    jpath = os.path.join(rout, "units.jsonl")
+    lines = open(jpath, encoding="utf-8").read().splitlines()
+    head = json.loads(lines[0])
+    head["settings"]["hwaccel"] = "cuda"
+    head["settings"]["hwaccel_used"] = "cuda"
+    lines[0] = json.dumps(head, sort_keys=True)
+    open(jpath, "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    r3 = scan([lib], rout, mockp, ["--min-age", "0", "--progress", "off"])
+    check("spawn601: an older journal with hwaccel keys still resumes (ignored)",
+          r3.returncode == 0 and "reusing 1/1 units" in r3.stderr, r3.stderr[-300:])
+    docs = open(os.path.join(ROOT, "DEVLOG.md"), encoding="utf-8").read()
+    skill = open(os.path.join(ROOT, "skills", "media-sensitive", "SKILL.md"),
+                 encoding="utf-8").read()
+    gpu_ref = open(os.path.join(ROOT, "skills", "media-sensitive", "references", "gpu.md"),
+                   encoding="utf-8").read()
+    check("spawn601: DEVLOG logs the SENS-SPAWN-PERF loop (#601)",
+          "#601" in docs and "SENS-SPAWN-PERF" in docs)
+    check("spawn601: docs say hwaccel stays out of the resume journal",
+          "does not discard" in gpu_ref or "does not discard" in skill
+          or "reprocesses every unit" not in gpu_ref)
 
 
 def s_perf_215_tests(work):
@@ -1487,12 +1965,21 @@ def s_perf_215_tests(work):
           r.returncode == 0
           and sorted((u["id"], u["tier"]) for u in plan_of(os.path.join(work, "perf_hwcpu"))["units"])
           == ref_tiers, r.stderr[-300:])
-    # changing the decode backend reprocesses every unit (journal settings)
+    # SENS-SPAWN-PERF (#601): hwaccel is decode-only (verdicts are identical),
+    # so it stays out of the resume journal: switching it keeps every unit.
     hout = os.path.join(work, "perf_hres")
     scan([lib], hout, mock, base)
     r = scan([lib], hout, mock, base + ["--hwaccel", "cuda"])
-    check("perf: changing --hwaccel reprocesses every unit (journal settings)",
-          r.returncode == 0 and "reprocessing every unit" in r.stderr, r.stderr[-300:])
+    check("perf: changing --hwaccel keeps the journal (no reprocess; #601)",
+          r.returncode == 0 and "reusing 2/2 units" in r.stderr
+          and "reprocessing every unit" not in r.stderr, r.stderr[-300:])
+    jhead = json.loads(open(os.path.join(hout, "units.jsonl"), encoding="utf-8")
+                       .readline())["settings"]
+    check("perf: journal header carries no decode-only hwaccel keys (#601)",
+          "hwaccel" not in jhead and "hwaccel_used" not in jhead,
+          str(sorted(jhead)))
+    check("perf: plan.json still records the effective hwaccel (#601)",
+          plan_of(hout)["settings"].get("hwaccel") == "cuda")
     # batch sizes never change verdicts (kept out of settings like --jobs)
     bout = {}
     for flag, val, tag in (("--extract-batch", "1", "eb1"), ("--infer-batch", "2", "ib2")):
@@ -2956,6 +3443,8 @@ def run(work):
     gpu_provider_tests(work)
     gpumem_tests(work)
     cuda_runtime_tests(work)
+    cuda_dll_600_tests(work)
+    spawn_perf_601_tests(work)
     s_perf_215_tests(work)
     resume_tests(work)
     cache_identity_tests(work)

@@ -17,6 +17,18 @@ fallback records CPU with a session-level warning, and two disagreeing
 sessions refuse the run instead of a split verdict. The provider is recorded
 in `plan.json`/`units.jsonl`, so changing it reprocesses every unit.
 
+Windows CUDA DLLs from pip `nvidia-*` wheels live under
+`site-packages/nvidia/**/bin` (the layout moves per generation, e.g.
+`nvidia/cu13/bin/x86_64` + `nvidia/cudnn/bin`), off PATH. Before creating
+any onnxruntime session the scan calls `onnxruntime.preload_dlls()` when the
+build has it AND appends every DLL directory found under
+`<site-packages>/nvidia` to PATH / `os.add_dll_directory` (handles kept
+alive; idempotent; found with stdlib sysconfig/site paths, so it also works
+inside the doctor's venv). No manual PATH change is needed. The doctor runs
+a tiny Identity-model inference on the requested ExecutionProvider (not
+just the provider list) and reports the real error + fix when inference
+cannot run (`gpu-cuda: missing` with the DLL/error note).
+
 Per-OS/vendor installs (nothing GPU-related is installed without consent):
 
 - Linux + NVIDIA: `pip install onnxruntime-gpu==PIN` into the skill venv
@@ -45,11 +57,24 @@ then `--gpu-provider cuda|dml|coreml`) and compare the wall time.
 
 ## Decode and batching (`--hwaccel`, `--extract-batch`, `--infer-batch`)
 
-Frame batches (`--extract-batch N`, default 8: N frames per ffmpeg call)
-and inference batches (`--infer-batch N`, default 32: one
-`session.run` per model per batch) keep frames byte-identical and verdicts
-identical for any N, so both stay out of `plan.json`/`units.jsonl` like
-`--jobs`.
+One ffmpeg call per video (all sample instants of the unit, chunked only
+when the argv would exceed the command-line budget) decodes each frame once
+and emits the raw RGB tensors for BOTH models through a `split` filter with
+the same filter order as the old PNG path (`SCALE,format=rgb24` then each
+model's `pad`/`scale`), so tensors are byte-identical to the old
+extract-PNG + `raw_rgb` chain and every model consumes the same
+preprocessed frame (no more one ffmpeg spawn per frame per model). Still
+images use one combined decode (`raw_rgb_multi`) for both tensors. The
+tensors feed the same batched inference (`--infer-batch N`, default 32: one
+`session.run` per model per batch). Tensors and verdicts are identical for
+any N, so `--extract-batch`/`--infer-batch` stay out of
+`plan.json`/`units.jsonl` like `--jobs`. On a 30 s 640x360 synthetic clip
+(20 sampled frames, CPU) the profile was: probe 0.08 s, scene detection
+0.29 s, old PNG+per-model raw decode 4.07 s (43 spawns) vs 1.75 s for the
+one raw-tensor call (3 spawns total per unit); numpy preprocessing 0.06 s
+for both models; inference is model-dependent (not included there, stub
+0.001 s). Scene detection decodes the whole video and dominates long clips:
+`--hwaccel` applies to it too.
 
 `scan.py --hwaccel off|auto|cuda|d3d11va|videotoolbox` (default `off` =
 CPU) decodes video through the GPU: `cuda` (NVIDIA, Linux + Windows, needs
@@ -62,8 +87,9 @@ front, and later chunks go straight to CPU after the first failure, so there
 is no retry-per-chunk loop. Nothing is installed, no driver, no admin: the
 stock ffmpeg already reports these methods (Gyan Full on Windows);
 `scripts/check_prereqs.sh --json` reports the `hw-decode-*` rows and the
-methods this ffmpeg sees. The backend is recorded in
-`plan.json`/`units.jsonl`, so changing it reprocesses every unit.
+methods this ffmpeg sees. The backend is recorded in `plan.json` only: it is
+decode-only and verdicts are identical, so it stays out of the resume journal
+and switching it does not discard finished units.
 
 To measure the gain, run the same scan twice on a fixed subset (CPU, then
 `--hwaccel cuda|d3d11va|videotoolbox`) and compare the wall time. Inference

@@ -139,7 +139,7 @@ ALLOWLIST = {
                  "--layout", "--video-local", "--exclude-list",
                  "--incremental", "--since", "--state-file"},
     "sensitive": {"--disposition", "--tiers", "--no-second-opinion", "--mock",
-                  "--exclude-list",
+                  "--exclude-list", "--gpu-provider", "--hwaccel",
                   "--incremental", "--since", "--state-file"},
     "convert": {"--profile", "--output", "--ac3", "--deinterlace", "--recompress",
                 "--preset", "--crf", "--min-saving", "--include-revisar",
@@ -158,7 +158,7 @@ DENYLIST = {"--purge-quarantine", "--yes", "--confirm", "--no-backup", "--force"
 OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "--disposition",
                   "--tiers", "--mock", "--profile", "--output", "--ac3",
                   "--deinterlace", "--preset", "--crf", "--min-saving",
-                  "--hwaccel",
+                  "--hwaccel", "--gpu-provider",
                   "--reference", "--min-age", "--tz", "--dest", "--work",
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
                   "--to", "--confirm", "--reason", "--ocr", "--takeout-trash",
@@ -3894,6 +3894,7 @@ SCAN_ONLY_OPTS = {
                  "--layout", "--video-local", "--exclude-list",
                  "--incremental", "--since", "--state-file"},
     "sensitive": {"--no-second-opinion", "--mock", "--exclude-list",
+                  "--gpu-provider", "--hwaccel",
                   "--incremental", "--since", "--state-file"},
     "convert": {"--profile", "--ac3", "--deinterlace", "--recompress",
                 "--preset", "--crf", "--min-saving", "--jobs", "--exclude-list",
@@ -3909,7 +3910,8 @@ APPLY_ONLY_OPTS = {
 }
 # Options valid on both the sibling scan and its dry-run/apply (#596: convert
 # --jobs probes N files on scan and converts N items on dry-run/apply; #597:
-# --hwaccel selects the encoder on scan and on dry-run/apply).
+# --hwaccel selects the encoder on scan and on dry-run/apply). Sensitive's
+# --gpu-provider/--hwaccel stay scan-only (apply.py decodes nothing, #601).
 BOTH_OPTS = {
     "convert": {"--jobs", "--hwaccel"},
 }

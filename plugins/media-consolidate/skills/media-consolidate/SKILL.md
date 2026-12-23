@@ -101,6 +101,7 @@ python3 -I scripts/space_plan.py plans/NN-stage/plan.json [--mode copy|move] [--
 consolidate.py apply --state STATE STAGE --confirm TOKEN [--quiet]
 # intake only: consolidate.py apply --state STATE intake --confirm TOKEN [--jobs N] [--quiet]
 # convert only: dry-run/apply convert --max-new-bytes SIZE (explicit batch, own token); --accept-growth, --skip-growth-risk, --hwaccel and --jobs are forwarded to media-convert
+# sensitive scan only: --gpu-provider and --hwaccel are forwarded to media-sensitive's scan (apply.py decodes nothing)
 # (archive intake: repeat apply with the same token for the next archive)
 # (--jobs: intake list/copy N threads, default 1; convert scan probes N files, default CPU count capped at 8, dry-run/apply convert converts N items; outputs byte-identical for any N)
 consolidate.py report --state STATE            # final counts, journals, cleanup hints
