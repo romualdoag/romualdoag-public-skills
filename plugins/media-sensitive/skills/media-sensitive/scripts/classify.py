@@ -121,6 +121,132 @@ def build_session_providers(gpu_used, gpu_mem_limit=None, arena_extend_strategy=
     return [GPU_EP_FOR[gpu_used], CPU_EP]
 
 
+# SENS-CUDA-DLL (#600): the pip nvidia-* wheels keep cudnn64_9.dll /
+# cublasLt64_13.dll under site-packages/nvidia/**/bin, which Windows never
+# searches. Before any session is created on Windows, call
+# onnxruntime.preload_dlls() when the installed build has it AND put every
+# nvidia DLL directory on PATH / os.add_dll_directory (handles kept alive).
+# Idempotent: repeated calls do not duplicate PATH entries or handles.
+_DLL_STATE = {"preload_calls": 0, "preload_attempted": False, "dirs": set(),
+              "handles": [], "errors": []}
+
+
+def _reset_gpu_dll_state():
+    """Test seam: forget cached preload/DLL-dir state (handles are fakes there)."""
+    _DLL_STATE.update({"preload_calls": 0, "preload_attempted": False,
+                       "dirs": set(), "handles": [], "errors": []})
+
+
+def _site_packages_dirs():
+    """site-packages candidates of the running interpreter, stdlib only."""
+    out = []
+    try:
+        import sysconfig
+        paths = sysconfig.get_paths()
+        for key in ("purelib", "platlib"):
+            p = paths.get(key)
+            if p and p not in out:
+                out.append(p)
+    except Exception:
+        pass
+    try:
+        import site
+        for p in site.getsitepackages():
+            if p and p not in out:
+                out.append(p)
+        if hasattr(site, "getusersitepackages"):
+            up = site.getusersitepackages()
+            if up and up not in out:
+                out.append(up)
+    except Exception:
+        pass
+    return out
+
+
+def nvidia_dll_dirs(site_paths=None):
+    """Directories holding *.dll under <site-packages>/nvidia (pip CUDA wheels).
+
+    The wheel layout moves between generations (e.g. nvidia/cu13/bin/x86_64
+    and nvidia/cudnn/bin), so walk the nvidia tree instead of fixed subpaths.
+    Sorted for deterministic PATH order; empty when no wheel is installed.
+    """
+    if site_paths is None:
+        site_paths = _site_packages_dirs()
+    found, seen = [], set()
+    for sp in site_paths:
+        root = os.path.join(sp, "nvidia")
+        if not os.path.isdir(root):
+            continue
+        for d, _dirs, files in os.walk(root):
+            if any(f.lower().endswith(".dll") for f in files):
+                nd = os.path.normcase(os.path.normpath(d))
+                if nd not in seen:
+                    seen.add(nd)
+                    found.append(d)
+    return sorted(found)
+
+
+def preload_gpu_dlls(ort=None, platform=None, env=None, add_dll_directory=None,
+                     site_paths=None):
+    """Windows CUDA DLL bootstrap before creating onnxruntime sessions (#600).
+
+    Returns the directories newly appended to PATH ([] off Windows or when
+    already present). Idempotent; never raises: a failing preload_dlls or
+    add_dll_directory is recorded in _DLL_STATE['errors'] and the PATH fallback
+    still runs. os.add_dll_directory handles stay referenced for process life.
+    """
+    plat = platform if platform is not None else sys.platform
+    if plat not in ("win32", "nt", "cygwin", "msys"):
+        return []
+    env = os.environ if env is None else env
+    if ort is None:
+        try:
+            import onnxruntime as ort
+        except Exception:
+            ort = None
+    dirs = nvidia_dll_dirs(site_paths)
+    sep = ";" if plat in ("win32", "nt") else os.pathsep
+    path_key = next((k for k in env.keys() if k.upper() == "PATH"), "PATH")
+    entries = [e for e in (env.get(path_key) or "").split(sep) if e]
+    norm_entries = {os.path.normcase(os.path.normpath(e.rstrip("\\/"))) for e in entries}
+    add_fn = add_dll_directory
+    if add_fn is None and plat in ("win32", "nt"):
+        add_fn = getattr(os, "add_dll_directory", None)
+    added = []
+    for d in dirs:
+        nd = os.path.normcase(os.path.normpath(d))
+        if nd not in norm_entries:
+            added.append(d)
+            norm_entries.add(nd)
+        if add_fn is not None and nd not in _DLL_STATE["dirs"]:
+            try:
+                _DLL_STATE["handles"].append(add_fn(d))
+                _DLL_STATE["dirs"].add(nd)
+            except Exception as exc:
+                _DLL_STATE["errors"].append("add_dll_directory %s: %s" % (d, exc))
+    if added:
+        base = env.get(path_key) or ""
+        env[path_key] = sep.join(([base] if base else []) + added)
+    if ort is not None and not _DLL_STATE["preload_attempted"]:
+        fn = getattr(ort, "preload_dlls", None)
+        if callable(fn):
+            _DLL_STATE["preload_attempted"] = True
+            _DLL_STATE["preload_calls"] += 1
+            try:
+                # onnxruntime.preload_dlls prints failures to stdout; capture
+                # them so scan stdout stays byte-identical/quiet.
+                import contextlib
+                import io
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    fn()
+                if buf.getvalue().strip():
+                    _DLL_STATE["errors"].append("preload_dlls: %s" % buf.getvalue().strip())
+            except Exception as exc:
+                _DLL_STATE["errors"].append("preload_dlls: %s" % exc)
+    return added
+
+
 class InferenceGate:
     """Cap on simultaneous GPU session.run calls (S-GPUMEM #223).
 
@@ -333,6 +459,9 @@ class RealBackend:
         except ImportError as exc:
             raise BackendUnavailable("numpy/onnxruntime missing (%s)" % exc)
         self.np = np
+        # SENS-CUDA-DLL (#600): load pip-wheel CUDA/cuDNN DLLs before the
+        # providers are queried and the sessions are created.
+        preload_gpu_dlls(ort)
         models = fm.load_manifest(manifest)
         want = ["detector"] + (["second-opinion"] if second_opinion else [])
         self.entries = {}
