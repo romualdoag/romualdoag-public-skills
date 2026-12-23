@@ -130,10 +130,9 @@ PLATFORM_TOKENS = {
     "inshot": "kinemaster|inshot|vn|vivavideo|youcut",
     "vivavideo": "kinemaster|inshot|vn|vivavideo|youcut",
     "youcut": "kinemaster|inshot|vn|vivavideo|youcut",
-    "screenrecord": "screen_recording", "screen_record": "screen_recording",
-    "screen-recording": "screen_recording", "screen recording": "screen_recording",
-    "rpreplay": "screen_recording",
 }
+for _screen_token in ml.SCREEN_RECORDING_NAME_TOKENS:
+    PLATFORM_TOKENS[_screen_token] = "screen_recording"
 
 
 def stamp_for(catalog, platform):

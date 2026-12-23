@@ -67,7 +67,7 @@ import medialib as ml  # noqa: E402
 import scan as sc  # noqa: E402
 import tiers  # noqa: E402
 
-VERSION = "2.0.4"
+VERSION = "2.0.5"
 TOOL = "media-sensitive-tiebreak"
 PASS_TOOL = "media-sensitive-tiebreak-pass"
 STATE_NAME = "tiebreak.json"

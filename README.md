@@ -15,15 +15,16 @@ CLI e qualquer cliente compatível com
 
 | Plugin | O que faz | Status |
 |---|---|---|
-| [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 2.0.4 - núcleo estável |
-| [media-dedup](plugins/media-dedup) | Encontra fotos/vídeos duplicados por conteúdo (bytes idênticos ou a mesma imagem reencodada/redimensionada), mantém uma cópia por regra explícita e move as demais para `_duplicados/` - nunca apaga, `related` só listado, com `undo` | 2.0.4 - núcleo estável |
-| [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 2.0.4 - núcleo estável |
-| [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - plano somente leitura com regra e motivo por arquivo, depois `apply` (cópia verificada, nunca sobrescreve) e `undo` | 2.0.4 - núcleo estável |
-| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 2.0.4 - estável |
-| [media-consolidate](plugins/media-consolidate) | Junta várias pastas de fotos/vídeos (Takeout, exportações do Fotos, backups) numa biblioteca só, rodando reparo, dedup, organização, triagem sensível e conversão em ordem, com sua aprovação antes de cada etapa | 2.0.4 - estável |
+| [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 2.0.5 - núcleo estável |
+| [media-dedup](plugins/media-dedup) | Encontra fotos/vídeos duplicados por conteúdo (bytes idênticos ou a mesma imagem reencodada/redimensionada), mantém uma cópia por regra explícita e move as demais para `_duplicados/` - nunca apaga, `related` só listado, com `undo` | 2.0.5 - núcleo estável |
+| [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 2.0.5 - núcleo estável |
+| [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - plano somente leitura com regra e motivo por arquivo, depois `apply` (cópia verificada, nunca sobrescreve) e `undo` | 2.0.5 - núcleo estável |
+| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 2.0.5 - estável |
+| [media-consolidate](plugins/media-consolidate) | Junta várias pastas de fotos/vídeos (Takeout, exportações do Fotos, backups) numa biblioteca só, rodando reparo, dedup, organização, triagem sensível e conversão em ordem, com sua aprovação antes de cada etapa | 2.0.5 - estável |
+| [media-declutter](plugins/media-declutter) | Varredura local e somente leitura que lista candidatos a conteúdo de baixo valor (prints, gravações de tela e, em camadas futuras, conversas, cards/memes, anúncios e vídeos encaminhados) usando só metadados - nunca move nem apaga; Live Photos nunca são analisadas nem listadas; relatórios só com contagens | 2.0.5 - inicial |
 
-**Status do lançamento:** o **2.0.4** adiciona os modelos OwenElliott s/xs/m e Falconsai int8/fp32 como passes extras opt-in no `review` do media-sensitive (#624/#625), com mapeamento NSFL/NSFW→sensitive, correção da normalização embutida do ONNX, concordância cross-tab entre passes, licença da conversão Falconsai documentada (experimental) e recusa honesta de int8 em GPU (fp32 obrigatório), mantendo o portão de bump de versão sobre o lançamento **2.0.0** (tag
-`v2.0.0`), com as seis skills na mesma versão. O histórico está no
+**Status do lançamento:** o **2.0.5** adiciona o plugin **media-declutter** (varredura somente leitura por metadados) e mantém os modelos OwenElliott s/xs/m e Falconsai int8/fp32 como passes extras opt-in no `review` do media-sensitive (#624/#625), com mapeamento NSFL/NSFW→sensitive, correção da normalização embutida do ONNX, concordância cross-tab entre passes, licença da conversão Falconsai documentada (experimental) e recusa honesta de int8 em GPU (fp32 obrigatório), mantendo o portão de bump de versão sobre o lançamento **2.0.0** (tag
+`v2.0.0`), com as sete skills na mesma versão. O histórico está no
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Plataformas suportadas
@@ -40,6 +41,7 @@ sem Git Bash/WSL para os scripts Python):
 | media-convert | sim | sim | sim (`win-setup.ps1`; GPU é opcional) |
 | media-sensitive | sim | sim | sim (`QUICKSTART-WINDOWS.md` + `win-setup.ps1`) |
 | media-consolidate | sim | sim | WSL (os estágios Python rodam nativos, mas o doctor combinado precisa de bash) |
+| media-declutter | sim | sim | sim (`py -I`; Python e exiftool no PATH; v1 não decodifica pixels) |
 
 - No Windows nativo use o Python oficial (`py`) e `py -I` (não `python3`); caminhos
   com espaço vão entre aspas e os separadores são `\`.

@@ -167,12 +167,13 @@ SHARED = os.path.join(ROOT, "shared")
 SKILL_BODY_BUDGET = {
     "media-consolidate": 175,
     "media-convert": 185,
+    "media-declutter": 120,
     "media-dedup": 300,
     "media-organize": 260,
     "media-repair": 230,
     "media-sensitive": 260,
 }
-SKILL_BODY_TOTAL_BUDGET = 1400
+SKILL_BODY_TOTAL_BUDGET = 1520
 # Descriptions were 971/905 chars after #284, close to the 1024 format limit.
 # Keep a safety margin so a normal edit cannot silently hit the hard cap.
 SKILL_DESCRIPTION_BUDGET = 1000
@@ -462,6 +463,7 @@ EXIT_ARTIFACTS = {
     # agent reads one of these (never the raw library) to decide the next step.
     "media-consolidate": ("plan.json",),
     "media-convert": ("summary.txt",),
+    "media-declutter": ("plan.json",),
     "media-dedup": ("summary.txt",),
     "media-organize": ("summary.txt",),
     "media-repair": ("stats.json", "diagnose.jsonl"),
@@ -822,7 +824,7 @@ def check_install_docs():
 
 RELEASE_PLUGINS = (
     "media-repair", "media-dedup", "media-organize", "media-convert",
-    "media-sensitive", "media-consolidate",
+    "media-sensitive", "media-consolidate", "media-declutter",
 )
 
 
@@ -2482,7 +2484,7 @@ def check_doctor_ffmpeg_probe():
 
 ALL_DEVLOG_SKILLS = (
     "media-repair", "media-dedup", "media-organize", "media-convert",
-    "media-sensitive", "media-consolidate",
+    "media-sensitive", "media-consolidate", "media-declutter",
 )
 _DEVLOG_URL_RE = re.compile(r"https?://")
 _DEVLOG_LICENSE_RE = re.compile(

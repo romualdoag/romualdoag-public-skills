@@ -1013,6 +1013,22 @@ def strip_nsfw_marker(name):
 WA_INVENTED_FLAG = "wa_invented_time"
 WA_NAME_RE = re.compile(r"(?<![A-Za-z])(?:IMG|VID)-" + _Y + _MO + _D + r"-WA(?P<n>\d{4})(?!\d)")
 
+# Screen-recording filename tokens (shared by media-dedup/social_stamp.py and
+# media-declutter): one source of truth, no per-skill copies.
+SCREEN_RECORDING_NAME_TOKENS = (
+    "screenrecord", "screen_record", "screen-recording", "screen recording",
+    "rpreplay",
+)
+
+
+def screen_recording_name_token(name):
+    """The screen-recording filename token found in `name` (lower-case), or None."""
+    low = nfc(name or "").lower()
+    for tok in SCREEN_RECORDING_NAME_TOKENS:
+        if tok in low:
+            return tok
+    return None
+
 
 def wa_counter_times(n):
     """(hour, minute) pairs the WhatsApp app derives from counter `n` (0..9999): the four digits
