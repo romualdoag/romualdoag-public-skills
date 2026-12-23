@@ -79,6 +79,39 @@ Next owner step (uses the #611 harness):
    hash-pinned entry (and confirm the community ONNX conversion licence for
    Falconsai). Until then the scan uses the single default second opinion.
 
+## latentdivergence/nsfw-detector-384-int8 (#627): REJECTED (not adopted)
+
+Checked the model card, provenance and base model on 2026-12-23 (Hugging
+Face API + README; **not downloaded or run** — desk check, no download
+consent):
+
+- Repo `latentdivergence/nsfw-detector-384-int8`, commit
+  `fdfca4fcc67b9c840e1355ceca46efba4ae78f43`, Apache-2.0 tag, one artifact
+  `model.onnx` (7,954,361 B, LFS SHA-256
+  `c1dbe5e907691155cf2bc58658a9cfa8e2f00cc70d7c79692c925e31f1dcf2d5`), no
+  LICENSE file in the repo (tag only). 0 downloads / 0 likes at consult time.
+- Model card and HF tags declare `base_model:
+  Marqo/nsfw-image-detection-384` (quantized); the card says it is a
+  weight-only int8 build (MatMulNBits block 128, 22.5 MB -> 8.0 MB) "used as
+  the output safety classifier in Latent Studio", claims ~0.007 agreement
+  with the fp32 graph and quotes clothed/summer-dress/swimwear/bikini p(nsfw)
+  of 0.055-0.096. Those are single-author, unverified claims with no dataset,
+  protocol, independent benchmark or owner labels.
+- It is a **quantized re-export of the same base model already wired as the
+  #621/#623 extra pass** (`marqo-nsfw-384-onnx`, Apache-2.0, 22.5 MB, pinned
+  hash, measured in the table above). Adding it would give a second vote
+  correlated with the existing Marqo pass, not the architecturally different
+  opinion the #621 funnel design asks for, and there is no accuracy evidence
+  on family media (beach/pool is the known failure mode).
+
+**Decision: REJECT for now.** No registry entry and no `tiebreak.py` pass were
+added; the #621 extra-pass model stays `marqo-nsfw-384-onnx`. Revisit only if
+the owner consents to download it and supplies #611 labels showing the int8
+variant keeps Marqo's separation on swimwear/beach at the smaller size; even
+then compare its scores directly against the pinned Marqo artifact on the
+same frames (or quantize the pinned Marqo weights in-house) before trusting
+an unvetted third-party quantization.
+
 ## Download and registry
 
 `scripts/bakeoff_models.json` is the experimental registry (not read by

@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; ffmpeg able to read HEIC is recommended. scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.2"
+  version: "2.0.3"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -124,7 +124,7 @@ A second signal (wordmark changes corner, downloader file name, OCR) is shown as
 frame analysis (nothing `confirmed`); `--ocr` adds optional tesseract corroboration (never required); `--jobs N` gives identical output for any N; `--cache FILE` reuses the shared dedup metadata/probe cache; `no-camera-tags` alone never
 lists a video (another independent signal is required). The doctor checks `ffmpeg-find_rect`; without `find_rect`
 (GPL builds have it) the summary says so clearly and the scan falls back to the legacy shape/contrast check, which
-never confirms (`likely` at most). Videos with a same-stem still image (possible Live partner) are left alone, whole.
+never confirms (`likely` at most). Videos with a same-stem still image (possible Live partner) are left alone, whole. Extra-model bakeoff is opt-in and read-only: `python3 -I scripts/social_bakeoff.py --plan SOCIAL_PLAN --models NAME[,NAME]` scores only `likely`/experimental/name-only rows (never `confirmed`), keeps a resumable journal, reports advisory aggregate buckets with quorum `ceil(0.75*N)` (a single model never claims quorum), and never changes tiers or writes in the library; no candidate is integrated ([references/social-bakeoff.md](references/social-bakeoff.md)).
 `confirmed` rows of a supported network (TikTok/Kwai) are eligible for permanent delete (default answer of the question
 below) or quarantine; `likely` rows, editor marks and screen recordings are never deleted or moved automatically.
 Review with the user (`python3 -I scripts/review_ui.py SOCIAL_PLAN/social_review.csv --out labels.csv` (on native Windows: `py -I scripts\review_ui.py ...`): approve/reject, same shared labels.csv protocol), then:

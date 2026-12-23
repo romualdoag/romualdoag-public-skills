@@ -4,6 +4,45 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.3] - 2026-12-23
+
+### Adicionado
+
+- **media-dedup** - bakeoff opt-in e somente leitura de modelos locais para
+  selo/wordmark social (#630): `scripts/social_bakeoff.py --plan SOCIAL_PLAN
+  --models NAME[,NAME]` roda só nas linhas incertas (`likely`/experimental/
+  name-only) do `social_plan.json`, nunca em `confirmed` (0 demovido por
+  construção), reusa os 5 tempos/360 px/min(R,G,B)/cantos do `social_stamp`,
+  mantém journal retomável por modelo (`bakeoff-<model>.jsonl`, chave hash,
+  linha truncada tolerada, `--no-resume`) e grava só relatórios agregados
+  (`social_bakeoff.json`/`.txt`) fora das raízes escaneadas; buckets advisory
+  com quórum do dono `ceil(0.75*N)` para N>=2 (1 modelo = `single`, sem fingir
+  quórum) e sem `--models` o CLI sai 2 sem mudar nada. `scripts/
+  social_bakeoff_models.json` registra licença, URL de commit pinada +
+  SHA-256 + tamanho, preprocess e status dos candidatos (Tesseract local
+  baseline, PP-OCRv5 det/rec ONNX Apache-2.0, YOLO `.pt`/ONNX com caveats de
+  licença/export, OWLv2/SigLIP2/DINOv2; pddlyp rejeitado sem licença); pesos
+  nunca vão no repo/CI e não há download sem consentimento. Nenhum candidato
+  foi integrado ao `social_scan.py`: o padrão validado de templates TikTok/
+  Kwai/Likee fica intacto; medições sintéticas (Tesseract: 4/8 likely clean
+  advisory, 2/2 FP em negativos de texto/overlay, 0 confirmed demovido,
+  ~3,8 s/item CPU; candidatos ONNX não medidos por falta de consentimento) e
+  decisão em `plan/research/SOCIAL-STAMP-MODEL-BAKEOFF.md` e
+  `references/social-bakeoff.md`. Testes mock sem download e fixtures
+  sintéticas em `tests/test_social_bakeoff_630.py` (52 checks; fail-before:
+  runner/registry ausentes).
+
+### Decidido
+
+- **media-sensitive** - `latentdivergence/nsfw-detector-384-int8` (#627)
+  **rejeitado** como passe extra do #621: o card e as tags declaram
+  `base_model: Marqo/nsfw-image-detection-384` quantizado (int8, 8,0 MB vs
+  22,5 MB), a mesma base já ligada como `marqo-nsfw-384-onnx`; proveniência
+  fraca (0 downloads/0 likes, sem LICENSE, alegações não verificadas) e sem
+  evidência independente/rótulos do dono; nenhum registry entry nem passe no
+  `tiebreak.py` foi adicionado; razão e condição de revisita em
+  `references/model-bakeoff.md`.
+
 ## [2.0.2] - 2026-12-23
 
 ### Adicionado

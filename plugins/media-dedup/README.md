@@ -111,6 +111,19 @@ python3 -I skills/media-dedup/scripts/social_apply.py ~/plano-social/social_plan
 python3 -I skills/media-dedup/scripts/social_undo.py  ~/plano-social/journal.jsonl
 ```
 
+**Bakeoff de modelos (#630, opt-in e somente leitura):**
+`python3 -I skills/media-dedup/scripts/social_bakeoff.py --list` e
+`--plan ~/plano-social --models tesseract-local-ocr --out ~/fora/bakeoff` rodam
+opiniões extras só nas linhas `likely`/experimental/name-only (nunca
+`confirmed`), com journal retomável por modelo e buckets advisory com quórum
+`ceil(0.75*N)` (um modelo só não finge quórum); não mudam tier, não movem
+arquivo e não escrevem no acervo. `social_bakeoff_models.json` guarda licence,
+URL com commit + SHA-256 + tamanho e preprocess dos candidatos; pesos nunca
+entram no repo/CI e não há download sem consentimento. Nenhum candidato foi
+integrado ao `social_scan.py` (o padrão de templates validado continua); a
+medição em fixtures sintéticas, os limites e a decisão estão em
+[references/social-bakeoff.md](skills/media-dedup/references/social-bakeoff.md).
+
 ## Testes
 
 ```bash
