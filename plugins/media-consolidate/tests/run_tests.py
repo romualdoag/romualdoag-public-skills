@@ -4789,6 +4789,14 @@ def main():
     _report_subprocess_failure("test_related_587.py", rel587)
     check(rel587.returncode == 0,
           "related actionable count in the dedup question (#587, test_related_587.py)")
+    sens601 = subprocess.run([sys.executable, "-I",
+                              os.path.join(ROOT, "tests", "test_sensitive_forward_601.py")],
+                             capture_output=True, text=True)
+    print(sens601.stdout, end="")
+    _report_subprocess_failure("test_sensitive_forward_601.py", sens601)
+    check(sens601.returncode == 0,
+          "sensitive --gpu-provider/--hwaccel forwarding (#601, "
+          "test_sensitive_forward_601.py)")
     if shutil.which("ffmpeg") is None or shutil.which("exiftool") is None:
         print("SKIP: ffmpeg/exiftool not installed (needed for synthetic fixtures)")
         print("checks: %d, failures: %d" % (CHECKS, len(FAILS)))
