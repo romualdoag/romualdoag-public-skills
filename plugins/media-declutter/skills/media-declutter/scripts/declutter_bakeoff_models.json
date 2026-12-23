@@ -1,0 +1,103 @@
+{
+  "_note": "Opt-in embedding/text experiment registry for DECLUTTER-MODEL (#640). NOT read by declutter_scan.py or any default path: v1 scan stays metadata-only. Weights are never bundled in this repo or CI. Every ready entry pins a Hugging Face commit URL, LFS SHA-256 and size, verified from the public Hugging Face API tree/commit metadata on 2026-12-23 (no weight download was performed for this card; licences are from the repository/card tags, and CLIP carries the upstream OpenAI model-card 'deployment out of scope' caveat). Download only after showing the licence/size and getting owner consent: python3 -I scripts/declutter_fetch_models.py --manifest scripts/declutter_bakeoff_models.json --only NAME --yes. Precomputed zero-shot text vectors (labels keep/meme/card/ad/other) are NOT stored here: they must come from the model's text encoder on the owner's machine (--vectors FILE) and are never invented. junk_score only sorts candidates; no label is propagated across a perceptual-hash group. The card-reported CPU latencies (CLIP ~40 ms, SigLIP2 ~216 ms, PP-OCRv5 det ~142 ms) are unverified here and are not repeated as measurements.",
+  "labels": ["keep", "meme", "card", "ad", "other"],
+  "junk_labels": ["meme", "card", "ad"],
+  "prompts": {
+    "keep": "a real personal photo of family, travel or an everyday moment",
+    "meme": "an internet meme image with a joke caption",
+    "card": "a greeting or motivational card with text over a background",
+    "ad": "a promotional advertisement image or product banner",
+    "other": "a document, receipt, chart or other screenshot with useful information"
+  },
+  "models": [
+    {
+      "name": "clip-vit-b32-vision-int8",
+      "role": "embedder",
+      "default": false,
+      "status": "ready",
+      "filename": "vision_model_int8.onnx",
+      "urls": ["https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/6b7c523703ae26e39be4b03774966f8571c7f523/onnx/vision_model_int8.onnx"],
+      "sha256": "0ab0c1b3ace708e539633af1744d5a95247fe4e14d3e08ff197ef82a6cb9bd93",
+      "size": 88648877,
+      "licence": "MIT (Xenova ONNX conversion of openai/clip-vit-base-patch32; upstream OpenAI model card says any deployed use case is out of scope)",
+      "disclosure": "Experimental media-declutter bakeoff candidate only; never a scan default. CLIP ViT-B/32 vision encoder int8 ONNX (88.6 MB, 224 px). Zero-shot needs precomputed text vectors for keep/meme/card/ad/other from the matching text encoder (not bundled). Upstream CLIP card states any deployed use is out of scope; local experimental evaluation only.",
+      "preprocess": {
+        "size": 224,
+        "mean": [0.48145466, 0.4578275, 0.40821073],
+        "std": [0.26862954, 0.26130258, 0.27577711],
+        "normalize": true,
+        "layout": "NCHW",
+        "fit": "center_crop",
+        "resample": "bicubic",
+        "source": "Xenova/clip-vit-base-patch32 preprocessor_config.json (do_center_crop true, shortest_edge 224, CLIP mean/std; resample=3 bicubic)",
+        "verified": false
+      },
+      "source": "Hugging Face Xenova/clip-vit-base-patch32 @6b7c523703ae26e39be4b03774966f8571c7f523 (consulted 2026-12-23)"
+    },
+    {
+      "name": "siglip2-base-vision-int8",
+      "role": "embedder",
+      "default": false,
+      "status": "ready",
+      "filename": "vision_model_int8.onnx",
+      "urls": ["https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/dedd1e35000301332db9d8d769b3c0f9d5af72ad/onnx/vision_model_int8.onnx"],
+      "sha256": "0dd31785a2713f1113ef2272472165c69d580473dae38d7b47568ac587795e70",
+      "size": 94553333,
+      "licence": "Apache-2.0",
+      "disclosure": "Experimental media-declutter bakeoff candidate only; never a scan default. SigLIP2 base patch16-224 vision encoder int8 ONNX (94.6 MB, 224 px, onnx-community conversion of google/siglip2-base-patch16-224). Zero-shot needs precomputed text vectors for keep/meme/card/ad/other from the matching text encoder (not bundled).",
+      "preprocess": {
+        "size": 224,
+        "mean": [0.5, 0.5, 0.5],
+        "std": [0.5, 0.5, 0.5],
+        "normalize": true,
+        "layout": "NCHW",
+        "fit": "stretch",
+        "resample": "bilinear",
+        "source": "onnx-community/siglip2-base-patch16-224-ONNX preprocessor_config.json (size 224x224, mean/std 0.5, resample=2 bilinear; no crop field, runner stretches to 224x224 - approximation, parity unverified)",
+        "verified": false
+      },
+      "source": "Hugging Face onnx-community/siglip2-base-patch16-224-ONNX @dedd1e35000301332db9d8d769b3c0f9d5af72ad (consulted 2026-12-23)"
+    },
+    {
+      "name": "ppocrv5-mobile-det-onnx",
+      "role": "text-detector",
+      "default": false,
+      "status": "ready",
+      "filename": "inference.onnx",
+      "urls": ["https://huggingface.co/PaddlePaddle/PP-OCRv5_mobile_det_onnx/resolve/e6f4fa85f00e168c862bc462aebca69eef9b3d3d/inference.onnx"],
+      "sha256": "a431985659dc921974177a95adcfbb90fd9e51989a5e04d70d0d75f597b6e61d",
+      "size": 4826518,
+      "licence": "Apache-2.0 (PaddlePaddle PP-OCRv5 mobile text detection)",
+      "disclosure": "Experimental media-declutter bakeoff candidate for the text-area feature only; never a scan default. Official PP-OCRv5 mobile detector ONNX (4.8 MB). Runner feeds a fixed 736 px letterboxed square approximating PaddleOCR DetResizeForTest (not validated against upstream because no weight download consent); the output map becomes a text-area ratio reported as an advisory feature, never a verdict.",
+      "preprocess": {
+        "size": 736,
+        "mean": [0.485, 0.456, 0.406],
+        "std": [0.229, 0.224, 0.225],
+        "normalize": true,
+        "layout": "NCHW",
+        "fit": "pad_square",
+        "resample": "bilinear",
+        "threshold": 0.3,
+        "source": "PP-OCRv5 mobile det convention (mean/std ImageNet, 0..1 rescale, multiple-of-32 input); fixed 736 pad-square is a runner approximation, parity unverified",
+        "verified": false
+      },
+      "source": "Hugging Face PaddlePaddle/PP-OCRv5_mobile_det_onnx @e6f4fa85f00e168c862bc462aebca69eef9b3d3d (consulted 2026-12-23)"
+    }
+  ],
+  "rejected": [
+    {
+      "name": "mobileclip",
+      "source": "apple/MobileCLIP-S4 (and S0/S1/S2/B)",
+      "status": "rejected",
+      "licence": "Apple AML research-only (apple-amlr)",
+      "reason": "research-only weights licence; not adopted for a shippable opt-in pass"
+    },
+    {
+      "name": "public-meme-classifiers",
+      "source": "public Hugging Face meme classifiers",
+      "status": "rejected",
+      "licence": "not clear / not permissive",
+      "reason": "no clear licence and/or no ONNX export that can be hash-pinned; rejected for this bakeoff"
+    }
+  ]
+}

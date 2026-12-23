@@ -160,3 +160,58 @@ without changing the shared tag list; Takeout sidecar `title`/origin next to
 `ml.read_takeout_time`; media-organize journals to recover original names and
 dates; shared `medialib.screen_recording_name_token` name tokens (reused by
 `media-dedup/social_stamp.py`, not copied).
+
+## 8. Local evaluation contract (#636)
+
+`declutter_eval.py` is a local-only calibration harness (stdlib + ffmpeg for
+perceptual hashes; no network). It is optional and never changes the scan
+defaults or thresholds.
+
+- **Private inventory:** `declutter_scan.py --eval-inventory FILE` (off by
+  default) writes a private CSV of every analysed unit, including `keep`
+  (`path,class,subclass,reasons,origin,capture_date,size_bytes,kind`), outside
+  every scanned root. Live Photo, sensitive, placeholder, fresh and unreadable
+  units remain absent; the default outputs are unchanged and keep rows stay
+  out of plan.json/review.csv/report.html/summary.txt.
+- **Sampler:** deterministic from `--seed`; either uniform over the universe
+  or targeted per `--stratum origin|class|subclass|kind`; the two modes are
+  never mixed. Templates use the `review_ui.py` `declutter` profile header
+  `path,label,class,subclass,reasons`; owner labels are `keep`/`junk`.
+- **Metrics:** two-sided Wilson 95% intervals for every proportion. Primary:
+  false-flag rate on keepers received from messenger (`origin=whatsapp`,
+  owner `keep`, predicted `review`/`junk-candidate`); then false-flag rate on
+  all keepers; then junk recall overall and per subclass (plus precision per
+  class). About 300 labelled keepers with zero false flags bound the rate
+  under 1% (exact one-sided 95% needs 299; Wilson two-sided needs 381).
+- **Split:** train/test by near-duplicate group (dHash 9x8 + mean-luma guard,
+  placeholders never read, unreadable items unique, group integrity checked).
+  Grouping is for the split only; a label is never propagated across a group.
+- **Privacy:** labels/inventory/plan stay private; the shareable summary and
+  aggregate JSON carry counts only (P12); opt-in path listings go to stdout
+  only.
+
+## 9. Embedding/text bakeoff contract (#640)
+
+`declutter_bakeoff.py` is an experimental, opt-in local harness. It is not
+imported by `declutter_scan.py` and changes nothing when not used.
+
+- **Candidates:** `declutter_bakeoff_models.json` pins the commit URL,
+  SHA-256, size and licence of CLIP ViT-B/32 vision int8 (Xenova; MIT with the
+  upstream deployment-out-of-scope caveat), SigLIP2 base vision int8
+  (onnx-community; Apache-2.0) and PP-OCRv5 mobile det (PaddlePaddle;
+  Apache-2.0, text-area feature only). MobileCLIP and public meme classifiers
+  are recorded as rejected. Weights are never bundled; downloads require
+  explicit owner consent and exact pin verification
+  (`declutter_fetch_models.py`), and no network/model dependency is needed
+  when the option is off.
+- **Scoring:** zero-shot uses precomputed text vectors for
+  `keep/meme/card/ad/other` supplied by the owner (never invented or
+  bundled); `junk_score` only sorts. Modes compared: `cues`, `zero_shot`,
+  `zero_shot+text_ratio`; preprocessing supports `center_crop` versus
+  `pad_square` (tall cards lose headlines under center crop). Ranking metrics
+  (AUC, recall at keeper FPR <=1%, FPR at 95% junk recall) never write a
+  label; a label is never propagated across a perceptual-hash group.
+- **Status:** research note with verified metadata, honest pending
+  measurements (no weight download in this run) and a **no-go** for
+  integration until owner labels/consent exist; tests are mock-only (no
+  download) in CI.

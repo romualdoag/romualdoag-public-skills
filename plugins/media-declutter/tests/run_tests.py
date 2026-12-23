@@ -633,6 +633,18 @@ def run_all():
         test_links_out_photoslibrary_and_edited_size(work)
         test_overlap_missing_meta_crossdir_live_and_dates(work)
         test_usage_refusals_and_exit_codes(work)
+        for _fname, _label in (
+                ("test_eval_636.py", "DECLUTTER-EVAL (#636, test_eval_636.py)"),
+                ("test_bakeoff_640.py",
+                 "DECLUTTER-MODEL (#640, test_bakeoff_640.py)")):
+            _proc = subprocess.run(
+                [sys.executable, "-I", os.path.join(ROOT, "tests", _fname)],
+                capture_output=True, text=True)
+            print(_proc.stdout, end="")
+            if _proc.returncode != 0 and _proc.stderr:
+                print(_proc.stderr, end="")
+            check(_label, _proc.returncode == 0,
+                  (_proc.stderr or _proc.stdout)[-500:])
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print("\n%d checks, %d failed" % (passed + len(failed), len(failed)))

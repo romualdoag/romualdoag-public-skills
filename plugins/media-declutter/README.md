@@ -6,7 +6,11 @@ tela e, em camadas futuras, conversas, cards/memes, anúncios e vídeos
 encaminhados - **sem mover, colocar em quarentena ou apagar nada**.
 
 **Estado (2.0.8):** varredura somente leitura baseada em metadados
-(scan core); revisão/apply e quarentena em cartões próprios.
+(scan core) + avaliação local opcional (`declutter_eval.py`, labels do dono,
+intervalos de Wilson, split por near-duplicate) e bakeoff opt-in de
+embeddings/texto (`declutter_bakeoff.py`, sem pesos no repo, sem download
+automático; no-go para integrar ao scan); revisão/apply e quarentena em
+cartões próprios.
 
 > English: read-only scan that lists low-value photo/video candidates using
 > metadata signals only. Never moves or deletes; Live Photos are never
@@ -56,6 +60,27 @@ Subclasses: `chat`, `screenshot`, `card/meme`, `ad`, `forwarded video`,
 - Placeholders de nuvem nunca são lidos; unidade inteira espera.
 - Limiares **não calibrados** até o cartão de avaliação próprio.
 
+## Avaliação local e bakeoff de modelos (opcionais, 2.0.6)
+
+- `declutter_scan.py --eval-inventory ARQUIVO.csv` grava um inventário
+  **privado** local (fora da biblioteca) com todas as unidades analisadas,
+  inclusive `keep`, para amostragem de calibração; sem a flag nada muda.
+- `declutter_eval.py`: amostragem com seed (uniforme OU estratos targeted,
+  nunca misturados), rótulos `keep`/`junk` pelo `review_ui.py` (perfil
+  `declutter`), taxa de falso positivo em keepers recebidos de mensageiro,
+  depois todos os keepers, recall por subclasse de lixo, intervalos de Wilson
+  e split treino/teste por grupo near-duplicate (nunca propaga rótulo).
+  Resumo compartilhável só com contagens; cerca de 300 keepers rotulados
+  limitam a taxa abaixo de 1% com zero falsos positivos.
+- `declutter_bakeoff.py`: bakeoff opt-in de embeddings (CLIP ViT-B/32 int8,
+  SigLIP2 base int8) e do detector de texto PP-OCRv5 mobile, com vetores de
+  texto pré-computados (`keep/meme/card/ad/other`), teste pad-to-square e
+  comparação cues / zero-shot / zero-shot+texto. `junk_score` só ordena;
+  `declutter_fetch_models.py` só baixa pesos pinados por SHA-256/tamanho
+  depois de consentimento; nenhum peso fica no repo/CI. Decisão atual:
+  **no-go** para integrar ao scan (sem pesos baixados nem rótulos do dono).
+  Detalhes em `references/eval.md` e `references/model-bakeoff.md`.
+
 ## Instalação
 
 ```
@@ -70,7 +95,13 @@ pois o scan não decodifica pixels).
 
 - `skills/media-declutter/SKILL.md` - contrato do agente;
 - `skills/media-declutter/scripts/declutter_scan.py` - scan;
+- `skills/media-declutter/scripts/declutter_eval.py` - avaliação local (#636);
+- `skills/media-declutter/scripts/declutter_bakeoff.py` - bakeoff opt-in (#640);
+- `skills/media-declutter/scripts/declutter_fetch_models.py` - download pinado com consentimento;
+- `skills/media-declutter/scripts/declutter_phash.py` - hash perceptual (split/diagnóstico);
 - `skills/media-declutter/references/taxonomy.md` - resumo de taxonomia;
+- `skills/media-declutter/references/eval.md` - guia da avaliação local;
+- `skills/media-declutter/references/model-bakeoff.md` - nota de pesquisa do bakeoff;
 - `SPEC.md` - especificação completa (taxonomia, vetos, contrato de segurança);
 - `tests/run_tests.py` - testes sintéticos;
 - `DEVLOG.md` - ciclos de melhoria.
