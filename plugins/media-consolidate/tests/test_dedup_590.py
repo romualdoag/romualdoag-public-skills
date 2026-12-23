@@ -197,7 +197,7 @@ def main():
     if shutil.which("ffmpeg") is None or shutil.which("exiftool") is None:
         print("SKIP: ffmpeg/exiftool not installed")
         return 1
-    base = tempfile.mkdtemp(prefix="cons590-")
+    base = os.path.realpath(tempfile.mkdtemp(prefix="cons590-"))
     try:
         test_merge_metadata_end_to_end(base)
         test_keeper_override_bound_to_token(base)

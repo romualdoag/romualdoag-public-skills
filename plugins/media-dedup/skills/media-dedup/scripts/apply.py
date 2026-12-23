@@ -1438,25 +1438,25 @@ def apply_keeper_overrides(plan, entries, refs):
             else:
                 raise ValueError("keeper override group %s is not in the plan" % key)
         else:
-            k = os.path.normcase(os.path.abspath(str(key)))
+            k = os.path.normcase(os.path.realpath(os.path.abspath(str(key))))
             for i, g in enumerate(groups):
-                if os.path.normcase(os.path.abspath(g.get("keeper", ""))) == k:
+                if os.path.normcase(os.path.realpath(os.path.abspath(g.get("keeper", "")))) == k:
                     gi = i
                     break
             if gi is None:
                 raise ValueError("keeper override: no group whose keeper is %s" % key)
         g = groups[gi]
         target_member = None
-        tgt_norm = os.path.normcase(os.path.abspath(str(target)))
+        tgt_norm = os.path.normcase(os.path.realpath(os.path.abspath(str(target))))
         for m in g.get("members") or []:
             if (m.get("path") == target or
-                    os.path.normcase(os.path.abspath(m.get("path", ""))) == tgt_norm):
+                    os.path.normcase(os.path.realpath(os.path.abspath(m.get("path", "")))) == tgt_norm):
                 target_member = m
                 break
         if target_member is None:
             raise ValueError("keeper override: %s is not a member of group %d" % (target, gi + 1))
         old = g.get("keeper")
-        if os.path.normcase(os.path.abspath(old or "")) == tgt_norm:
+        if os.path.normcase(os.path.realpath(os.path.abspath(old or ""))) == tgt_norm:
             continue
         if (any(m.get("reference") for m in g.get("members") or [])
                 and not target_member.get("reference")):
