@@ -44,6 +44,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import sys
 import time
 
@@ -119,13 +120,16 @@ def parse_args(argv=None):
     return ap.parse_args(argv)
 
 
-def _walk(roots, out_dir, include_takeout_trash=False):
-    """Yield (root, path); placeholder check happens before any read (P1).
+def _walk(roots, out_dir, include_takeout_trash=False, skip_counts=None):
+    """Yield (root, path); link/placeholder checks happen before any read (P1).
 
-    Links are never followed (ml.walk_dirs prunes folders and link_kind skips
-    files); *.photoslibrary is skipped; Takeout trash is skipped by default.
+    Links are never followed: ml.walk_dirs prunes linked folders and this
+    function rejects every file whose lstat is a link or non-regular file;
+    *.photoslibrary is skipped; Takeout trash is skipped by default.
     """
     out_abs = os.path.abspath(out_dir)
+    if skip_counts is None:
+        skip_counts = {}
     for root in roots:
         root = os.path.abspath(root)
         if ml.is_in_photos_library(root):
@@ -149,6 +153,21 @@ def _walk(roots, out_dir, include_takeout_trash=False):
                     continue
                 p = os.path.join(dirpath, name)
                 if not (_is_media(p) or _is_sidecar(p)):
+                    continue
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    skip_counts["non_regular"] = skip_counts.get("non_regular", 0) + 1
+                    continue
+                kind = ml.link_kind(st)
+                if kind:
+                    skip_counts["link"] = skip_counts.get("link", 0) + 1
+                    continue
+                if not stat.S_ISREG(st.st_mode):
+                    skip_counts["non_regular"] = skip_counts.get("non_regular", 0) + 1
+                    continue
+                if st.st_size == 0:
+                    skip_counts["empty"] = skip_counts.get("empty", 0) + 1
                     continue
                 yield root, p
 
@@ -409,7 +428,9 @@ def _sensitive_excluded(unit):
 
 def _unit_size(unit):
     total = 0
-    for p in (unit["members"] + unit["edited"] + unit["sidecars"]
+    # unit["members"] already includes raw["members"] + raw["edited"]; summing
+    # unit["edited"] again would double-count edited variants.
+    for p in (unit["members"] + unit["sidecars"]
               + list(unit["takeouts"].values())):
         try:
             total += os.stat(p).st_size
@@ -465,11 +486,18 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
          include_takeout_trash=False, now=None):
     """Run the read-only scan and write outputs; returns result dict."""
     out_dir = os.path.abspath(out_dir)
+    if ml.is_in_photos_library(out_dir):
+        raise RuntimeError("REFUSED: --out %s is inside a Photos library "
+                           "(*.photoslibrary): choose a folder outside it" % out_dir)
     for root in roots:
         root_abs = os.path.abspath(root)
         if ml.is_in_photos_library(root_abs):
             raise RuntimeError("REFUSED: %s is inside a Photos library "
                                "(*.photoslibrary): export originals first" % root)
+        kind = ml.link_kind_at(root_abs)
+        if kind:
+            raise RuntimeError("REFUSED: scan root %s is a %s (never followed: "
+                               "pass the target folder instead)" % (root, kind))
         if not os.path.exists(root_abs):
             raise RuntimeError("scan root not found: %s" % root)
         if not os.path.isdir(root_abs):
@@ -486,7 +514,8 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
 
     walked = []
     placeholders, fresh = set(), set()
-    for root, p in _walk(roots, out_dir, include_takeout_trash):
+    skip_counts = {}
+    for root, p in _walk(roots, out_dir, include_takeout_trash, skip_counts):
         walked.append((os.path.abspath(root), os.path.abspath(p)))
         try:
             st = os.lstat(p)
@@ -549,6 +578,9 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
         "skipped_live_photo": 0,
         "skipped_sensitive": 0,
         "skipped_other": 0,
+        "skipped_link": skip_counts.get("link", 0),
+        "skipped_empty": skip_counts.get("empty", 0),
+        "skipped_non_regular": skip_counts.get("non_regular", 0),
     }
     rows = []
     for raw in sorted(raw_units, key=lambda g: g["main"]):
@@ -602,8 +634,6 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
                 side["time"] = ttime
             for k in ("favorited", "geo", "people"):
                 side[k] = bool(side[k] or extra.get(k))
-        if os.path.abspath(unit["main"]) in unit["takeouts"]:
-            pass
 
         originals = []
         for p in [unit["main"]] + unit["members"] + unit["edited"]:
@@ -703,7 +733,9 @@ def _write_outputs(out_dir, plan, rows, counts, created):
         "skipped fresh        : %d" % counts["skipped_fresh"],
         "skipped live photo   : %d" % counts["skipped_live_photo"],
         "skipped sensitive    : %d" % counts["skipped_sensitive"],
-        "skipped other        : %d" % counts["skipped_other"],
+        "skipped link/empty/other : %d/%d/%d/%d" % (
+            counts["skipped_link"], counts["skipped_empty"],
+            counts["skipped_non_regular"], counts["skipped_other"]),
         "thresholds are uncalibrated; every row is a review candidate and nothing "
         "was preselected, moved or deleted.",
     ]
@@ -730,6 +762,9 @@ def _write_outputs(out_dir, plan, rows, counts, created):
         ("skip recentes", "skipped_fresh"),
         ("skip Live Photo", "skipped_live_photo"),
         ("skip sensível", "skipped_sensitive"),
+        ("skip link", "skipped_link"),
+        ("skip vazio", "skipped_empty"),
+        ("skip não-regular", "skipped_non_regular"),
         ("skip outros", "skipped_other"),
     ]
     for label, key in order:

@@ -63,7 +63,8 @@ Subclasses: `chat`, `screenshot`, `card/meme`, `ad`, `forwarded video`,
 ```
 
 Ou `./install.sh --agent <cliente> --skill media-declutter` na raiz do
-repositório. Requer Python 3.9+, exiftool e ffmpeg no PATH.
+repositório. Requer Python 3.9+ e exiftool no PATH (ffmpeg é opcional no v1,
+pois o scan não decodifica pixels).
 
 ## Arquivos
 

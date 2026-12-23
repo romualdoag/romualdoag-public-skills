@@ -2,7 +2,7 @@
 name: media-declutter
 description: Read-only scan that lists low-value photo/video candidates (nonsense screenshots, screen recordings, and future chat/card/ad/forwarded-video classes) using metadata signals only. Never moves, quarantines or deletes anything; nothing is preselected. Live Photo units are never analysed or listed (fail-closed), HEIC not part of a Live Photo gets metadata only, and reports share counts only. Use to screen a library before any cleanup.
 license: MIT
-compatibility: Any agent that can run shell commands. Requires python3 (3.9+), exiftool and ffmpeg (v1 decodes no pixels); macOS, Linux and native Windows with `py -I`.
+compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool (v1 decodes no pixels; ffmpeg is optional until pixel/video cards); macOS, Linux and native Windows with `py -I`.
 metadata:
   author: romualdoag
   version: "2.0.5"

@@ -451,6 +451,69 @@ def test_review_ui_profile_and_shared_tokens(work):
           "network token in declutter_scan.py")
 
 
+def test_links_out_photoslibrary_and_edited_size(work):
+    """Haiku findings: file links skipped, link root/out-library refused, size once."""
+    outside = os.path.join(work, "outside_target", "outside_shot.png")
+    img(outside, "red")
+    exif(outside, "-UserComment=Screenshot")
+    lib = os.path.join(work, "lib_links")
+    img(os.path.join(lib, "ok_marker.png"), "blue")
+    exif(os.path.join(lib, "ok_marker.png"), "-UserComment=Screenshot")
+    link_ok = True
+    try:
+        os.symlink(outside, os.path.join(lib, "link_shot.png"))
+    except (OSError, NotImplementedError):
+        link_ok = False
+    out = os.path.join(work, "out_links")
+    r = run_scan(lib, out, work)
+    check("links: scan exits 0", r.returncode == 0, r.stderr[-500:])
+    if link_ok:
+        rows = rows_by_base(out)
+        check("links: symlinked media file not followed/read",
+              "link_shot.png" not in rows
+              and "outside_shot.png" not in rows
+              and load_plan(out)["counts"]["skipped_link"] >= 1,
+              str(rows.keys()))
+        check("links: symlink target name absent from every output",
+              "link_shot" not in out_text(out)
+              and "outside_shot" not in out_text(out), "symlink leak")
+        linkroot = os.path.join(work, "root_link_dir")
+        os.symlink(lib, linkroot)
+        out2 = os.path.join(work, "out_linkroot")
+        r1 = run_scan(linkroot, out2, work)
+        check("links: symlinked scan root refused with exit 1",
+              r1.returncode == 1 and "REFUSED" in r1.stderr,
+              "%s %s" % (r1.returncode, r1.stderr[-300:]))
+    else:
+        check("links: skipped (symlink unavailable)", True)
+        check("links: symlink root skipped (symlink unavailable)", True)
+        check("links: symlink outputs skipped (symlink unavailable)", True)
+    out_lib = os.path.join(work, "Fake.photoslibrary", "plan")
+    r_lib = run_scan(lib, out_lib, work)
+    check("photoslibrary: --out inside *.photoslibrary refused (exit 1)",
+          r_lib.returncode == 1 and "REFUSED" in r_lib.stderr
+          and not os.path.exists(out_lib),
+          "%s %s" % (r_lib.returncode, r_lib.stderr[-300:]))
+    # edited variant must be counted once in size_bytes
+    lib_e = os.path.join(work, "lib_edited")
+    orig = os.path.join(lib_e, "IMG_7000.JPG")
+    img(orig, "green")
+    exif(orig, "-UserComment=Screenshot",
+         "-DateTimeOriginal=2024:05:06 07:08:09")
+    edited = os.path.join(lib_e, "IMG_7000-edited.JPG")
+    shutil.copyfile(orig, edited)
+    exif(edited, "-DateTimeOriginal=2024:05:06 07:08:09")
+    out_e = os.path.join(work, "out_edited")
+    r_e = run_scan(lib_e, out_e, work)
+    check("edited: scan exits 0", r_e.returncode == 0, r_e.stderr[-300:])
+    row = rows_by_base(out_e).get("IMG_7000.JPG")
+    expected = os.path.getsize(orig) + os.path.getsize(edited)
+    check("edited: unit row groups edited variant and size counts it once",
+          row is not None and len(row["members"]) == 2
+          and row["size_bytes"] == expected,
+          str(row))
+
+
 def test_usage_refusals_and_exit_codes(work):
     """Exit codes 0/1/2 are all produced and asserted (docs table contract)."""
     lib = os.path.join(work, "lib_exit")
@@ -496,6 +559,7 @@ def run_all():
         test_organize_journal_recovers_names_and_dates(work)
         test_placeholder_never_read_no_ffmpeg(work)
         test_review_ui_profile_and_shared_tokens(work)
+        test_links_out_photoslibrary_and_edited_size(work)
         test_usage_refusals_and_exit_codes(work)
     finally:
         shutil.rmtree(work, ignore_errors=True)
