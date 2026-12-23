@@ -83,9 +83,12 @@ local, experimental and opt-in.
   until weights are downloaded and compared. No OCR text is stored or printed
   (P12).
 - The embedding output is selected by output name (prefers `image_embeds` /
-  projected embedding over `last_hidden_state`), not blindly output 0.
-- One placeholder/missing/undecodable item is counted as `skipped_items` and
-  never aborts the whole report; if every item is skipped the run exits 1.
+  projected embedding over `last_hidden_state`); if no preferred name exists
+  the runner fails instead of silently pooling the wrong tensor, and
+  `--embedding-output NAME` selects an explicit output.
+- One placeholder/missing/undecodable item is counted as `skipped_items` with
+  an aggregate `skipped_by_reason` breakdown and never aborts the whole
+  report; if every item is skipped the run exits 1.
 - Weight files never live in the repo or CI. Downloads are refused unless
   pinned by SHA-256/size and the owner sees licence/size and consents.
 - `declutter_scan.py` never imports this module; with the option off, scan

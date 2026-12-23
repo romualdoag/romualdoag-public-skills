@@ -126,6 +126,8 @@ def parse_args(argv=None):
                     help="PRIVATE local CSV of every analysed unit (including "
                          "keep) for DECLUTTER-EVAL sampling; never share it; "
                          "must be outside every scanned root (default: off)")
+    ap.add_argument("--force-inventory", action="store_true",
+                    help="with --eval-inventory: allow replacing an existing file")
     return ap.parse_args(argv)
 
 
@@ -525,13 +527,17 @@ def _sha1(*parts):
 
 
 def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
-         include_takeout_trash=False, now=None, eval_inventory=None):
+         include_takeout_trash=False, now=None, eval_inventory=None,
+         force_inventory=False):
     """Run the read-only scan and write outputs; returns result dict."""
     out_dir = os.path.abspath(out_dir)
     inv_path = os.path.abspath(eval_inventory) if eval_inventory else None
     if ml.is_in_photos_library(out_dir):
         raise RuntimeError("REFUSED: --out %s is inside a Photos library "
                            "(*.photoslibrary): choose a folder outside it" % out_dir)
+    if inv_path and os.path.exists(inv_path) and not force_inventory:
+        raise RuntimeError("REFUSED: --eval-inventory %s already exists; pass "
+                           "--force-inventory to replace it" % inv_path)
     if inv_path and ml.is_in_photos_library(inv_path):
         raise RuntimeError("REFUSED: --eval-inventory %s is inside a Photos "
                            "library (*.photoslibrary): choose a folder outside it"
@@ -897,6 +903,7 @@ def main(argv=None):
             journals=args.organize_journal,
             include_takeout_trash=args.include_takeout_trash,
             eval_inventory=args.eval_inventory,
+            force_inventory=args.force_inventory,
         )
     except ValueError as exc:
         print("declutter_scan: error: %s" % exc, file=sys.stderr)

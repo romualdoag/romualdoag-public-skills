@@ -409,6 +409,27 @@ def compute_metrics(items):
     }
 
 
+def verify_group_integrity(splits_by_path, groups, items):
+    """Return False when two items of one near-duplicate group differ in split.
+
+    Kept as a separate pure check so tests can inject a bad split mapping and
+    prove the verification can actually fail (not a tautology).
+    """
+    seen = {}
+    for it in items:
+        p = it["path"]
+        sp = splits_by_path.get(p)
+        if sp not in ("train", "test"):
+            return False
+        gid = groups.get(p)
+        if gid is None:
+            return False
+        if gid in seen and seen[gid] != sp:
+            return False
+        seen[gid] = sp
+    return True
+
+
 def near_duplicate_split(items, seed, test_fraction=0.3,
                          threshold=PHASH_THRESHOLD_DEFAULT,
                          luma_tolerance=LUMA_TOLERANCE_DEFAULT, hash_fn=None):
@@ -427,8 +448,14 @@ def near_duplicate_split(items, seed, test_fraction=0.3,
     rng.shuffle(shuffled)
     if not (0.0 < test_fraction < 1.0) and test_fraction != 0.0:
         raise ValueError("--test-fraction must be in [0, 1)")
-    if test_fraction <= 0.0 or len(gids) <= 1:
+    warning = None
+    if test_fraction <= 0.0:
         n_test = 0
+        warning = "test split empty: --test-fraction is 0; all metrics are in-sample"
+    elif len(gids) <= 1:
+        n_test = 0
+        warning = ("test split empty: only one near-duplicate group; all metrics "
+                   "are in-sample (no held-out test rows)")
     else:
         n_test = int(round(len(gids) * test_fraction))
         n_test = max(1, min(len(gids) - 1, n_test))
@@ -437,14 +464,6 @@ def near_duplicate_split(items, seed, test_fraction=0.3,
     for gid in gids:
         split_of[gid] = "test" if gid in test_gids else "train"
     by_path = {it["path"]: split_of[groups[it["path"]]] for it in items}
-    cross = []
-    seen = {}
-    for it in items:
-        gid = groups[it["path"]]
-        sp = split_of[gid]
-        if gid in seen and seen[gid] != sp:
-            cross.append(gid)
-        seen[gid] = sp
     info = {
         "seed": seed,
         "test_fraction": test_fraction,
@@ -458,7 +477,9 @@ def near_duplicate_split(items, seed, test_fraction=0.3,
         "groups_test": len(test_gids),
         "rows_train": sum(1 for sp in by_path.values() if sp == "train"),
         "rows_test": sum(1 for sp in by_path.values() if sp == "test"),
-        "group_integrity": not cross,
+        "test_split_empty": n_test == 0,
+        "split_warning": warning,
+        "group_integrity": verify_group_integrity(by_path, groups, items),
     }
     return by_path, info
 
@@ -518,6 +539,8 @@ def summary_text(report):
            sp["rows_train"], sp["rows_test"],
            sp["items_unhashed_grouped_together"], sp["group_integrity"]),
     ]
+    if sp.get("split_warning"):
+        lines.append("SPLIT WARNING: %s" % sp["split_warning"])
     if sp["metrics"]["test"]:
         tm = sp["metrics"]["test"]
         lines.append("test false-flag rate, messenger keepers: %s"

@@ -234,6 +234,19 @@ def test_inventory_and_sampling(work):
     check("636 sampler path is a directory exits cleanly (1, no traceback)",
           s_dir.returncode == 1 and "Traceback" not in s_dir.stderr,
           s_dir.stderr[-300:])
+    # Existing inventory is refused unless --force-inventory is given.
+    inv_before = open(inv, "rb").read()
+    r_inv_again = run_scan(lib, out, work, extra=["--eval-inventory", inv], env=env)
+    check("636 existing --eval-inventory file refused without --force-inventory",
+          r_inv_again.returncode == 1 and "already exists" in r_inv_again.stderr
+          and open(inv, "rb").read() == inv_before,
+          r_inv_again.stderr[-300:])
+    r_inv_force = run_scan(lib, out, work,
+                           extra=["--eval-inventory", inv, "--force-inventory"],
+                           env=env)
+    check("636 --force-inventory allows explicit overwrite",
+          r_inv_force.returncode == 0 and os.path.isfile(inv),
+          r_inv_force.stderr[-300:])
     with open(tpl, newline="", encoding="utf-8") as fh:
         reader = csv.reader(fh)
         header = next(reader)
@@ -274,7 +287,8 @@ def test_inventory_and_sampling(work):
     check("636 targeted sampler draws from named strata only",
           any(r["path"].endswith("wa_keep.jpg") for r in trows)
           and all(inv_by_path[r["path"]]["class"] == "keep"
-                  or inv_by_path[r["path"]]["origin"] == "whatsapp" for r in trows),
+                  or inv_by_path[r["path"]]["origin"] == "whatsapp" for r in trows)
+          and len(trows) == len({r["path"] for r in trows}),
           str([(os.path.basename(r["path"]), inv_by_path[r["path"]]["origin"])
                for r in trows]))
     too_many = sh([sys.executable, "-I", EVAL, "--inventory", inv,
@@ -374,6 +388,19 @@ def test_metrics_wilson_and_split():
           len(set(groups_fb.values())) == 1
           and info_fb["fallback"] == len(items),
           str((groups_fb, info_fb)))
+    bad_splits = dict(sp1)
+    bad_splits["e"] = "test" if sp1["e"] == "train" else "train"
+    check("636 verify_group_integrity returns False on an injected leak",
+          ev.verify_group_integrity(bad_splits, ph.group_paths(
+              [it["path"] for it in items], hash_fn=hf)[0], items) is False)
+    one_hash = lambda _p: {"hash": "0000000000000000", "luma": 100.0}
+    _, info_one = ev.near_duplicate_split(items, seed=7, test_fraction=0.5,
+                                          hash_fn=one_hash)
+    check("636 single near-duplicate group warns and leaves no held-out rows",
+          info_one["test_split_empty"] is True
+          and info_one["rows_test"] == 0
+          and "no held-out test rows" in (info_one["split_warning"] or ""),
+          str(info_one))
     sp_fb, info_split_fb = ev.near_duplicate_split(
         items, seed=7, test_fraction=0.5, hash_fn=hf_raise)
     check("636 all-unhashable split keeps group integrity and one side",
@@ -469,6 +496,25 @@ def test_cli_eval_privacy_and_repro(work):
     check("636 JSON output never contains paths even with --list-false-flags",
           js.returncode == 0 and "comprovante_123" not in js.stdout
           and work not in js.stdout)
+    missed_labels = os.path.join(work, "missed_labels.csv")
+    with open(labels, newline="", encoding="utf-8") as fh:
+        lrows = list(csv.DictReader(fh))
+    for lr in lrows:
+        if os.path.basename(lr["path"]) == "plain_keep.jpg":
+            lr["label"] = "junk"
+            lr["subclass"] = "screenshot"
+    with open(missed_labels, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["path", "label", "class", "subclass", "reasons"])
+        w.writeheader()
+        w.writerows(lrows)
+    mtxt = sh([sys.executable, "-I", EVAL, "--inventory", inv, "--labels",
+               missed_labels, "--seed", "7", "--list-missed"], env=env)
+    mjson = sh([sys.executable, "-I", EVAL, "--inventory", inv, "--labels",
+                missed_labels, "--seed", "7", "--list-missed", "--json"], env=env)
+    check("636 --list-missed prints local paths only in text mode",
+          mtxt.returncode == 0 and "plain_keep.jpg" in mtxt.stdout
+          and mjson.returncode == 0 and "plain_keep" not in mjson.stdout,
+          (mtxt.stdout[-300:], mjson.stdout[-300:]))
 
     # Duplicate labels for one path are refused (no double counting/narrow CI).
     dup_labels = os.path.join(work, "dup_labels.csv")

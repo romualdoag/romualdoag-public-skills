@@ -18,7 +18,8 @@ python3 -I scripts/declutter_scan.py LIBRARY --out PLAN_DIR --min-age 10 \
 
 - `--eval-inventory FILE` is optional and **off by default**; without it the
   scan outputs are unchanged. The file must be outside every scanned root and
-  outside any Photos library.
+  outside any Photos library. An existing inventory file is refused unless
+  `--force-inventory` is passed (so a re-run cannot silently replace it).
 - It contains one row per analysed unit (including `keep`):
   `path,class,subclass,reasons,origin,capture_date,size_bytes,kind`.
 - Live Photo units, `_sensivel/`/`.nsfw.` units, placeholders, fresh and
@@ -119,7 +120,10 @@ can never land on opposite sides of the split); the report shows the count as
 `unhashed grouped`. The seed deterministically shuffles whole groups into
 train/test
 (`--test-fraction`, default 0.3); `group_integrity` must be true (no group
-crosses the split). The report shows all, train and test metrics; use test
+crosses the split). If only one near-duplicate group exists (or
+`--test-fraction 0`), the test split is empty and the report prints an
+explicit SPLIT WARNING instead of silently omitting held-out rows. The report
+shows all, train and test metrics; use test
 numbers when choosing thresholds. Grouping is only for the split: **a label is
 never propagated across a near-duplicate group**.
 

@@ -261,6 +261,20 @@ def test_pad_square_vs_center_crop(work):
           bk.fit_recipe(32, "pad_square", "bilinear").startswith("format=rgb24,")
           and bk.fit_recipe(32, "pad_square", "bilinear").find("pad=")
           < bk.fit_recipe(32, "pad_square", "bilinear").find("scale="))
+    check("640 probe_size reads synthetic tall-card geometry",
+          bk.probe_size(card) == (80, 240), str(bk.probe_size(card)))
+    fake_rec = FakeSess([FakeIO("det_map")], outputs=[[[0.9, 0.9, 0.1, 0.1]]])
+    old_decode, old_raw = bk.decode_raw, bk.raw_to_numpy
+    try:
+        bk.decode_raw = lambda *_a, **_k: b"raw"
+        bk.raw_to_numpy = lambda *_a, **_k: "tensor"
+        tr_pad = bk.run_text_ratio(
+            fake_rec, None, {"size": 32, "fit": "pad_square",
+                             "resample": "bilinear", "threshold": 0.3}, card)
+        check("640 pad_square text ratio rescales by non-padding content fraction",
+              tr_pad == 1.0, str(tr_pad))
+    finally:
+        bk.decode_raw, bk.raw_to_numpy = old_decode, old_raw
     check("640 decode_raw refuses a missing file",
           _raises(lambda: bk.decode_raw(os.path.join(work, "no.png"), 32)))
     # Odd dimensions (PNG always; JPEG yuvj420p via Pillow when available).
@@ -370,7 +384,13 @@ def test_scoring_math_and_ranking():
                                          FakeIO("image_embeds")]),
                                ("image_embeds", "embedding")) == 1
           and bk.pick_output_index(FakeSess([FakeIO("logits")]),
-                                   ("image_embeds",)) == 0)
+                                   ("image_embeds",)) == 0
+          and _raises(lambda: bk.pick_output_index(
+              FakeSess([FakeIO("last_hidden_state")]), ("image_embeds",),
+              required=True))
+          and bk.find_named_output(FakeSess([FakeIO("a"), FakeIO("b")]), "b") == 1
+          and _raises(lambda: bk.find_named_output(
+              FakeSess([FakeIO("a")]), "b")))
     fake = FakeSess([FakeIO("last_hidden_state"), FakeIO("image_embeds")],
                     outputs=[[[9.0, 9.0]], [[3.0, 4.0]]])
     old_decode, old_raw = bk.decode_raw, bk.raw_to_numpy
@@ -546,6 +566,7 @@ def test_mock_cli_and_independence(work):
         rp = json.loads(r_part.stdout)
         ok_part = (rp["skipped_items"] == 1 and rp["sample"]["n"] == 1
                    and rp["sample"]["skipped"] == 1
+                   and rp.get("skipped_by_reason", {}).get("mock_missing") == 1
                    and "meme_a" not in r_part.stdout)
     check("640 one unscorable item is skipped/counted without aborting report",
           ok_part, (r_part.stdout or r_part.stderr)[-300:])

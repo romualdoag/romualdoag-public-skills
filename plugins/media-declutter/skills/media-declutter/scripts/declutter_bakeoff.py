@@ -297,20 +297,37 @@ def embedding_from_output(output, np=None):
     return normalize_vec(vals)
 
 
-def pick_output_index(sess, preferred_substrings):
+def pick_output_index(sess, preferred_substrings, required=False):
     """Pick the session output whose name matches a preferred substring.
 
     Vision exports often expose last_hidden_state and the projected embedding;
-    the projected embedding is the one in text-vector space.  Falls back to
-    output 0 when no name matches.
+    the projected embedding is the one in text-vector space.  When required
+    is True and no name matches, raises instead of silently returning output 0
+    (wrong features would score without a dimension error when hidden size ==
+    projection size).  With required False it falls back to output 0.
     """
     outs = list(sess.get_outputs() or [])
     prefs = tuple(p.lower() for p in preferred_substrings)
-    for i, out in enumerate(outs):
-        name = str(getattr(out, "name", out) or "").lower()
-        if any(p in name for p in prefs):
+    names = [str(getattr(out, "name", out) or "") for out in outs]
+    for i, name in enumerate(names):
+        low = name.lower()
+        if any(p in low for p in prefs):
             return i
+    if required:
+        raise ValueError("no preferred model output found among %s; pass "
+                         "--embedding-output NAME explicitly" % names)
     return 0
+
+
+def find_named_output(sess, name):
+    """Exact output index by name (for an explicit --embedding-output)."""
+    outs = list(sess.get_outputs() or [])
+    names = [str(getattr(out, "name", out) or "") for out in outs]
+    for i, out_name in enumerate(names):
+        if out_name == name:
+            return i
+    raise ValueError("model output %r not found (available: %s)"
+                     % (name, names))
 
 
 def probe_size(path, timeout=30):
@@ -597,14 +614,19 @@ def usage_provider(actual, requested_used):
     return "cpu"
 
 
-def run_embedding(sess, np, pre, path, fit_override=None, timeout=120):
+def run_embedding(sess, np, pre, path, fit_override=None, timeout=120,
+                  output_name=None):
     fit = fit_override or pre["fit"]
     raw = decode_raw(path, pre["size"], fit, pre["resample"], timeout=timeout)
     x = raw_to_numpy(np, raw, pre["size"], pre)
     input_name = sess.get_inputs()[0].name
     outputs = sess.run(None, {input_name: x})
-    idx = pick_output_index(
-        sess, ("image_embeds", "pooler_output", "sentence_embedding", "embedding"))
+    if output_name:
+        idx = find_named_output(sess, output_name)
+    else:
+        idx = pick_output_index(
+            sess, ("image_embeds", "pooler_output", "sentence_embedding",
+                   "embedding"), required=True)
     out = outputs[idx] if idx < len(outputs) else outputs[0]
     return embedding_from_output(out, np)
 
@@ -625,6 +647,26 @@ def run_text_ratio(sess, np, pre, path, fit_override=None, timeout=120):
             side = float(max(w, h))
             content_fraction = (float(w) * float(h)) / (side * side)
     return text_area_ratio(out, pre.get("threshold", 0.3), content_fraction)
+
+
+def _skip_reason(exc):
+    """Short aggregate skip-reason token (no paths, P12)."""
+    msg = str(exc).lower()
+    if isinstance(exc, OSError):
+        return "os_error"
+    if "placeholder" in msg:
+        return "placeholder"
+    if "no entry for an item" in msg:
+        return "mock_missing"
+    if "missing" in msg:
+        return "missing"
+    if "dimension" in msg:
+        return "dimension_mismatch"
+    if "decode" in msg or "ffmpeg" in msg:
+        return "decode_error"
+    if isinstance(exc, RuntimeError):
+        return "runtime_error"
+    return "value_error"
 
 
 def _parse_modes(text):
@@ -660,6 +702,9 @@ def build_parser():
                     help="override preprocess fit (center_crop|pad_square|stretch)")
     ap.add_argument("--pad-square", action="store_true",
                     help="shortcut for --fit pad_square (full-frame letterbox)")
+    ap.add_argument("--embedding-output",
+                    help="explicit ONNX output name for the projected embedding "
+                         "(default: prefer image_embeds/embedding, else fail)")
     ap.add_argument("--provider", default="cpu",
                     help="onnxruntime provider: cpu (default), cuda, dml, coreml")
     ap.add_argument("--phash", action="store_true",
@@ -859,6 +904,7 @@ def main(argv=None):
         rows = []
         scored_items = []
         skipped_items = 0
+        skip_reasons = {}
         timings = {"embed_ms": [], "text_ms": []}
         for it in items:
             p = it["path"]
@@ -880,7 +926,8 @@ def main(argv=None):
                 else:
                     if need_zero:
                         t0 = time.perf_counter()
-                        emb = run_embedding(sess, np, pre, p)
+                        emb = run_embedding(sess, np, pre, p,
+                                            output_name=a.embedding_output)
                         probs = zero_shot_probabilities(emb, vectors)
                         timings["embed_ms"].append((time.perf_counter() - t0) * 1000.0)
                         row["zero_shot"] = junk_score_from_probs(probs)
@@ -895,11 +942,13 @@ def main(argv=None):
                 if row["zero_shot"] is not None and row["text_ratio"] is not None:
                     row["combined"] = combined_score(
                         row["zero_shot"], row["text_ratio"], a.alpha)
-            except (ValueError, RuntimeError, OSError):
+            except (ValueError, RuntimeError, OSError) as exc:
                 # One placeholder/missing/undecodable/mock-missing item never
                 # aborts the whole report; it is counted as skipped (no path
-                # printed, P12).
+                # printed, P12) and broken down by aggregate reason token.
                 skipped_items += 1
+                reason = _skip_reason(exc)
+                skip_reasons[reason] = skip_reasons.get(reason, 0) + 1
                 continue
             rows.append(row)
             scored_items.append(it)
@@ -948,6 +997,7 @@ def main(argv=None):
         if mode_notes:
             report["mode_notes"] = mode_notes
         report["skipped_items"] = skipped_items
+        report["skipped_by_reason"] = skip_reasons
         if a.labels:
             report["sample"] = {
                 "n": len(scored_items),
