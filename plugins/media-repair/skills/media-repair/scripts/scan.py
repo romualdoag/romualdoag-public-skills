@@ -271,13 +271,14 @@ def refuse_symlink_root(root):
     ml.refuse_link_root(root, what="scan root")
 
 
-def walk(roots, include_takeout_trash=False, trash_dirs=None):
+def walk(roots, include_takeout_trash=False, trash_dirs=None, system_dirs=None):
     """Walk scan roots with the repository link policy: symlinked/junction roots
     are refused (never followed), symlinked/junction folders are pruned (shared
     walk helper also guards loops/bind aliases by directory identity), and link
     files are skipped via lstat (no islink-then-stat window). A Google Takeout
     trash folder is pruned (and recorded in `trash_dirs`) unless
-    `include_takeout_trash` is true."""
+    `include_takeout_trash` is true. System/recycle/snapshot folders are always
+    pruned and recorded in `system_dirs` (#646)."""
     exts = ml.MEDIA_EXT | AUDIO_EXT
     for root in roots:
         root = os.path.abspath(root)
@@ -288,6 +289,12 @@ def walk(roots, include_takeout_trash=False, trash_dirs=None):
 
         def skip(x, full):
             if x.startswith(".") or x.lower().endswith(".photoslibrary"):
+                return True
+            if ml.is_system_dir_name(x):
+                if system_dirs is not None:
+                    system_dirs.append({
+                        "path": full, "name": x,
+                        "files": ml.count_dir_files(full, exts)})
                 return True
             if ml.is_takeout_trash_dir(full, root):
                 if trash_dirs is not None:
@@ -422,12 +429,14 @@ def main():
             os.fsync(jl_fh.fileno())
 
     trash_dirs = []
+    system_dirs = []
     media = [p for p in (os.path.abspath(p) for p in walk(
                  roots, include_takeout_trash=opt.get("include_takeout_trash", False),
-                 trash_dirs=trash_dirs))
+                 trash_dirs=trash_dirs, system_dirs=system_dirs))
              if os.path.isfile(p)
              and os.path.splitext(p)[1].lower().lstrip(".") in ml.MEDIA_EXT | AUDIO_EXT]
     trash_info = ml.takeout_trash_info(trash_dirs, opt.get("include_takeout_trash", False))
+    system_info = ml.system_dir_info(system_dirs)
     total = len(media)
     records, todo = {}, []
     skipped_ph, skipped_fresh, reused = 0, 0, 0
@@ -762,6 +771,8 @@ def main():
              "elapsed_s": round(time.time() - t0, 1)}
     if trash_info["folders"]:
         stats["takeout_trash"] = trash_info
+    if system_info["folders"]:
+        stats["system_dirs"] = system_info
     if opt.get("incremental"):
         # Complete outputs, like a full run: only new/modified files were
         # diagnosed at full cost, the rest came from the journal/cache.
@@ -799,6 +810,9 @@ def main():
         tt_line = ml.takeout_trash_line(trash_info)
         if tt_line:
             fh.write("  " + tt_line + "\n")
+        system_line = ml.system_dir_line(system_info)
+        if system_line:
+            fh.write("  " + system_line + "\n")
         if opt.get("incremental"):
             fh.write(f"  {'incremental':16s} {reused} reused, {diagnosed} diagnosed at full cost; "
                      f"pointer saved to {os.path.basename(incr_path or ml.SCAN_STATE_NAME)}\n")

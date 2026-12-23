@@ -131,6 +131,89 @@ def _fold_dir_name(name):
     return unicodedata.normalize("NFC", name or "").casefold()
 
 
+# ------------------------------------------------------------ system / recycle / snapshot dirs (#646)
+# Directory names created by OS/NAS tools for recycle bins, snapshots and
+# filesystem recovery. They are never library media; every scan and the
+# consolidate pipeline prune them case-insensitively at any depth:
+#   Synology DSM: #recycle (recycle bin), #snapshot (visible snapshot dir)
+#   QNAP QTS: @Recycle (recycle bin), @Recently-Snapshot (snapshot versions)
+#   Windows: $RECYCLE.BIN, System Volume Information
+#   Linux ext2/3/4: lost+found
+# Sources: Synology KB "Snapshots"/community #recycle; QNAP forum @Recycle/
+# @Recently-Snapshot; Microsoft $Recycle.bin/System Volume Information;
+# man7 mklost+found(8). Exact folder name only (a look-alike stays scanned).
+SYSTEM_DIR_NAMES = ("#recycle", "@recycle", "#snapshot", "@recently-snapshot",
+                    "$recycle.bin", "system volume information", "lost+found")
+_SYSTEM_DIR_SET = frozenset(SYSTEM_DIR_NAMES)
+SYSTEM_DIR_REASON = "system/recycle/snapshot folder (never library media)"
+
+
+def is_system_dir_name(name):
+    """True for a folder name created by an OS/NAS recycle bin or snapshot."""
+    return _fold_dir_name(name) in _SYSTEM_DIR_SET
+
+
+def system_dir_in_path(path):
+    """First path component that is a system folder (relative or absolute), else None."""
+    if path is None:
+        return None
+    try:
+        text = os.fspath(path)
+    except TypeError:
+        return None
+    for part in str(text).replace("\\", "/").split("/"):
+        if is_system_dir_name(part):
+            return part
+    return None
+
+
+def system_dir_hit(path):
+    """Return the first system-folder component of `path` (as given, abspath or
+    realpath, like photos_library_hit), else None. Used by scans and by dedup
+    apply to refuse a keeper inside a recycle/snapshot folder."""
+    if path is None:
+        return None
+    try:
+        p = os.fspath(path)
+    except TypeError:
+        return None
+    for form in (p, os.path.abspath(p), os.path.realpath(p)):
+        hit = system_dir_in_path(form)
+        if hit:
+            return hit
+    return None
+
+
+def is_in_system_dir(path):
+    return system_dir_hit(path) is not None
+
+
+def system_dir_info(dirs):
+    """Report shape for system folders skipped by a scan ({folders, files, dirs})."""
+    seen, out = set(), []
+    for rec in dirs or []:
+        p = rec.get("path")
+        if not p:
+            continue
+        key = norm_path_key(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append({"name": rec.get("name") or os.path.basename(p),
+                    "path": p, "files": int(rec.get("files") or 0)})
+    out.sort(key=lambda r: os.path.normcase(r["path"]))
+    return {"folders": len(out), "files": sum(r["files"] for r in out), "dirs": out}
+
+
+def system_dir_line(info):
+    """One summary line for a system_dir_info() record (None when empty)."""
+    if not info or not info.get("folders"):
+        return None
+    return ("system folders skipped: %d folder(s), %d media file(s) "
+            "(recycle bin/snapshot; never library media)"
+            % (info["folders"], info["files"]))
+
+
 def is_takeout_trash_dir(path, root=None):
     """True when `path` is the top-level trash folder of a Google Takeout
     Google Photos/Fotos root.
@@ -204,6 +287,11 @@ def count_takeout_trash_files(path, exts=None):
                 continue
             total += 1
     return total
+
+
+def count_dir_files(path, exts=None):
+    """Count regular non-hidden files under `path` (all, or extensions in `exts`)."""
+    return count_takeout_trash_files(path, exts)
 
 
 def takeout_trash_info(dirs, included=False):

@@ -65,6 +65,11 @@ SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseven
 META_CHUNK = 500
 PROBE_VERSION = 1
 PROGRESS_EVERY = 5.0
+# #634: social-stamp only. Do NOT add these tags to medialib.EXIF_TAGS:
+# Encoder/CompressorName feed ml.is_transcoded(), which can change
+# media-organize date decisions; the exiftool cache key includes this list
+# (_exif_key), so social rows never reuse a default-tag row that lacks them.
+SOCIAL_EXIF_TAGS = ml.EXIF_TAGS + ["-Android*", "-Encoder", "-MajorBrand"]
 
 REVIEW_HEADER = ["path", "label", "group", "tier", "action", "reason", "evidence"]
 
@@ -216,7 +221,7 @@ def probe_info_cached(path, meta, cache, min_age_s, versions):
 
 
 def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=(),
-                include_takeout_trash=False, trash_dirs=None):
+                include_takeout_trash=False, trash_dirs=None, system_dirs=None):
     """Yield (path, skip_reason|None); placeholders are never read (P1).
 
     Mirrors the media-dedup walk guards through the shared medialib helpers:
@@ -227,6 +232,8 @@ def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=(),
     subtree is pruned, and reference folders are reported but never listed
     (their files can never be quarantined). A Google Takeout trash folder is
     pruned (recorded in `trash_dirs`) unless `include_takeout_trash` is true.
+    System/recycle/snapshot folders are always pruned (#646), recorded in
+    `system_dirs` when given.
     Files on the --exclude-list (repair-first) are held out with
     EXCLUDE_LIST_REASON.
     """
@@ -255,6 +262,13 @@ def walk_videos(roots, quarantine, min_age_s, refs=(), exclude=(),
             if os.path.normcase(os.path.abspath(full)) in qdirs or \
                     any(ml.path_inside(os.path.abspath(full), q) for q in qdirs):
                 pending.append((full, "inside --quarantine (scan output, not media)"))
+                return True
+            if ml.is_system_dir_name(sub):
+                if system_dirs is not None:
+                    system_dirs.append({
+                        "path": full, "name": sub,
+                        "files": ml.count_dir_files(full, ml.VIDEO_EXT)})
+                pending.append((full, ml.SYSTEM_DIR_REASON))
                 return True
             if ml.is_takeout_trash_dir(full, root):
                 if trash_dirs is not None:
@@ -497,10 +511,11 @@ def main(argv=None):
         exclude_set = ml.load_exclude_list(exclude_src)
     walked_all = []
     trash_dirs = []
+    system_dirs = []
     for p, why in walk_videos(a["roots"], qroot, a["min_age"] * 60, a["ref"],
                               exclude_set,
                               include_takeout_trash=a["include_takeout_trash"],
-                              trash_dirs=trash_dirs):
+                              trash_dirs=trash_dirs, system_dirs=system_dirs):
         walked_all.append(p)
         if why:
             skipped.append((p, why))
@@ -508,6 +523,7 @@ def main(argv=None):
             todo.append(p)
     scanned = todo
     trash_info = ml.takeout_trash_info(trash_dirs, a["include_takeout_trash"])
+    system_info = ml.system_dir_info(system_dirs)
     unmatched = ml.find_unmatched_excludes(exclude_src, walked_all) \
         if exclude_src else []
 
@@ -523,9 +539,10 @@ def main(argv=None):
                 chunk = scanned[m0:m0 + META_CHUNK]
                 if cache is not None and cache.db is not None:
                     meta.update(ml.exiftool_json_cached(cache, chunk,
+                                                       extra=SOCIAL_EXIF_TAGS,
                                                        min_age_s=min_age_s))
                 else:
-                    meta.update(ml.exiftool_json(chunk))
+                    meta.update(ml.exiftool_json(chunk, extra=SOCIAL_EXIF_TAGS))
         except RuntimeError as exc:
             if cache is not None:
                 cache.close()
@@ -694,6 +711,8 @@ def main(argv=None):
             plan_doc["options"]["include_takeout_trash"] = True
         if trash_info["folders"]:
             plan_doc["takeout_trash"] = trash_info
+        if system_info["folders"]:
+            plan_doc["system_dirs"] = system_info
         json.dump(plan_doc, fh, indent=1, sort_keys=True)
     with open(os.path.join(out, "social_review.csv"), "w", newline="", encoding="utf-8") as fh:
         w = csv.writer(fh)
@@ -729,6 +748,9 @@ def main(argv=None):
     tt_line = ml.takeout_trash_line(trash_info)
     if tt_line:
         lines.append(tt_line)
+    system_line = ml.system_dir_line(system_info)
+    if system_line:
+        lines.append(system_line)
     for reason in sorted({r for _, r in skipped}):
         lines.append("  - %s: %d" % (reason, sum(1 for _, r in skipped if r == reason)))
     lines += ["Pixel wordmarks were measured on synthetic fixtures and the owner's "

@@ -6004,6 +6004,11 @@ if __name__ == "__main__":
                                capture_output=True, text=True)
         print(trash.stdout, end="")
         check(trash.returncode == 0, "Takeout trash scope (#577, test_takeout_trash.py)")
+        sysdirs = subprocess.run([sys.executable, "-I",
+                                  os.path.join(ROOT, "tests", "test_system_dirs.py")],
+                                 capture_output=True, text=True)
+        print(sysdirs.stdout, end="")
+        check(sysdirs.returncode == 0, "System dirs (#646, test_system_dirs.py)")
     finally:
         shutil.rmtree(os.environ["XDG_CACHE_HOME"], ignore_errors=True)
     print("%d checks, %d failed" % (CHECKS, len(FAILS)))

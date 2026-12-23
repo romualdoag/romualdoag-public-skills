@@ -141,7 +141,9 @@
   },
     "metadata_hints": {
     "note": "hypotheses calibrated in the audit; no_camera_tags alone never lists or makes a candidate (#541); app resolution only counts with another independent signal; generic ffmpeg Encoder Lavf is weak and never counts alone",
-    "no_camera_tags": ["Make", "Model", "GPSLatitude", "com.apple.quicktime.make"],
+    "no_camera_tags": ["Make", "Model", "GPSLatitude", "com.apple.quicktime.make",
+                       "AndroidMake", "AndroidModel",
+                       "com.android.manufacturer", "com.android.model"],
     "app_resolutions": ["540x960", "576x1024", "720x1280", "1080x1920"],
     "encoder_substrings": ["Lavf", "ByteDance", "TikTok", "vid:", "aigc_info"],
     "weak_encoder_substrings": ["Lavf"]

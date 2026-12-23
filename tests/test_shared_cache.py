@@ -196,6 +196,19 @@ def t_exiftool_cached(fail, tmp):
     c.close()
 
 
+def t_exif_key_tags(fail, tmp):
+    """P6: the exiftool cache key must include the requested tag list (#634)."""
+    base = ml._exif_key(None)
+    if base != ml._exif_key(ml.EXIF_TAGS):
+        fail("default exiftool key must hash EXIF_TAGS")
+    if base == ml._exif_key(ml.EXIF_TAGS + ["-Encoder"]):
+        fail("exiftool key must change when an extra tag is requested")
+    if base == ml._exif_key(ml.EXIF_TAGS + ["-Android*"]):
+        fail("exiftool key must change for the Android wildcard tag")
+    if ml._exif_key(["-Make"]) == ml._exif_key(["-Model"]):
+        fail("exiftool key must hash the tag names, not only their count")
+
+
 def t_unit_skip(fail, tmp):
     a = os.path.join(tmp, "u1.jpg")
     b = os.path.join(tmp, "u2.jpg")
@@ -778,6 +791,7 @@ def run_all():
         t_threads(fail, tmp)
         t_sha256_cached(fail, tmp)
         t_exiftool_cached(fail, tmp)
+        t_exif_key_tags(fail, tmp)
         t_unit_skip(fail, tmp)
         t_default_path(fail, tmp)
         t_huge_stat(fail, tmp)

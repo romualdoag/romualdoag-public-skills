@@ -2554,6 +2554,10 @@ def main():
                              capture_output=True, text=True)
     print(storage.stdout, end="")
     fails += storage.returncode != 0
+    sysdirs = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_system_dirs.py")],
+                             capture_output=True, text=True)
+    print(sysdirs.stdout, end="")
+    fails += sysdirs.returncode != 0
     trash = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_takeout_trash.py")],
                            capture_output=True, text=True)
     print(trash.stdout, end="")

@@ -440,13 +440,14 @@ def refuse_symlink_root(root):
     ml.refuse_link_root(root, what="scan root")
 
 
-def walk(roots, include_takeout_trash=False, trash_dirs=None):
+def walk(roots, include_takeout_trash=False, trash_dirs=None, system_dirs=None):
     """Walk scan roots with the repository link policy: symlinked/junction roots
     are refused (never followed), symlinked/junction folders are pruned (shared
     walk helper also guards loops/bind aliases by directory identity), and link
     files are skipped via lstat (no islink-then-stat window). A Google Takeout
     trash folder is pruned (recorded in `trash_dirs`) unless
-    `include_takeout_trash` is true."""
+    `include_takeout_trash` is true. System/recycle/snapshot folders are always
+    pruned and recorded in `system_dirs` (#646)."""
     for root in roots:
         root = os.path.abspath(root)
         refuse_symlink_root(root)
@@ -456,6 +457,12 @@ def walk(roots, include_takeout_trash=False, trash_dirs=None):
 
         def skip(x, full):
             if x in SKIP_DIRS or x.startswith(".") or x.lower().endswith(".photoslibrary"):
+                return True
+            if ml.is_system_dir_name(x):
+                if system_dirs is not None:
+                    system_dirs.append({
+                        "path": full, "name": x,
+                        "files": ml.count_dir_files(full, ml.MEDIA_EXT)})
                 return True
             if ml.is_takeout_trash_dir(full, root):
                 if trash_dirs is not None:
@@ -682,6 +689,7 @@ def main():
     files, placeholders, fresh = [], [], []
     walked = []
     trash_dirs = []
+    system_dirs = []
     now = dt.datetime.now().timestamp()
     sens_skipped = []
     excluded = []
@@ -701,7 +709,7 @@ def main():
         pipeline_set = ml.load_exclude_list(pipeline_src)
     pipeline_exempt = set()
     for root, p in walk(a["src"], include_takeout_trash=a["include_takeout_trash"],
-                        trash_dirs=trash_dirs):
+                        trash_dirs=trash_dirs, system_dirs=system_dirs):
         walked.append(p)
         if ml.is_excluded(p, exclude_set):
             excluded.append((root, p))
@@ -1130,6 +1138,9 @@ def main():
     trash_info = ml.takeout_trash_info(trash_dirs, a["include_takeout_trash"])
     if trash_info["folders"]:
         plan["takeout_trash"] = trash_info
+    system_info = ml.system_dir_info(system_dirs)
+    if system_info["folders"]:
+        plan["system_dirs"] = system_info
     if incr_info is not None:
         plan["incremental"] = incr_info
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as f:
@@ -1250,6 +1261,9 @@ def main():
     tt_line = ml.takeout_trash_line(trash_info)
     if tt_line:
         lines.append(tt_line)
+    system_line = ml.system_dir_line(system_info)
+    if system_line:
+        lines.append(system_line)
     if no_json:
         # privacy: counts + category only - never a real filename (summary.txt and
         # stdout are pasted into PRs; the affected files are in plan.json/plan.csv).
