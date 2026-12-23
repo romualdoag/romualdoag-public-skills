@@ -53,9 +53,13 @@ A file under a reference folder always stays where it is, even when it is not th
 keeper: it is shown as "reference folder - never moved".
 
 Curation the keeper lacks is never lost silently: the plan lists it under `metadata
-hints` (GPS, capture date - embedded or from a sidecar - and people/face tags from a
-loser's sidecar). Merging those values into the keeper is opt-in (see D07); here they
-are only reported.
+hints` (GPS, capture date - embedded or from a sidecar - people/face tags, description
+or XMP rating/label/regions/keywords from a loser's sidecar). Takeout JSON and XMP
+sidecars are compared by parsed content, not path; unknown types (e.g. .aae) and
+unreadable files keep the conservative sidecar warning. Values both copies have but
+differ are listed separately under `metadata_conflicts` (counted in summary.txt)
+without changing the keeper. Merging those values into the keeper is opt-in (see D07);
+here they are only reported.
 
 ## Examples
 

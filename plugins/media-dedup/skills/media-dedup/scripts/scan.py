@@ -1031,20 +1031,13 @@ def tool_versions():
 
 
 def sidecar_hints(keeper, members):
-    """Hint strings for sidecars the keeper lacks. Ratings/labels often live only in a
-    loser's XMP, so the plan must say so before the user deletes the quarantine.
-    Compared per sidecar: a keeper holding any other sidecar (e.g. its own .aae)
+    """Hint strings for sidecar content the keeper lacks. Ratings/labels often live
+    only in a loser's XMP, so the plan must say so before the user deletes the
+    quarantine. Known sidecars (.json Takeout, .xmp) compare parsed content, not
+    paths (#589); unknown types (e.g. .aae) and unreadable files keep the
+    conservative warning. A keeper holding any other sidecar (e.g. its own .aae)
     must not silence a warning about the loser's .xmp."""
-    hints = []
-    have = set(keeper.get("sidecars") or [])
-    for m in members:
-        if m.get("keeper") or not m.get("sidecars"):
-            continue
-        for sc in m["sidecars"]:
-            if sc not in have:
-                hints.append(f"sidecar {sc} from {m['path']} the keeper lacks "
-                              f"(ratings/labels may live there - merge before deleting the quarantine)")
-    return hints
+    return sidecar_review(keeper, members)[0]
 
 
 def describe(u, meta):
@@ -2200,6 +2193,379 @@ def sidecar_flags(paths):
     return score, has_date, has_geo, has_people
 
 
+# ---- sidecar content comparison (#589) --------------------------------------------
+# Hints must fire only when a duplicate really holds curation the keeper does not.
+# Known sidecars are parsed and compared field by field instead of by path (a
+# Takeout JSON always has a different path from the keeper's own JSON). Unknown
+# types (.aae) and unreadable/unparseable files keep the conservative warning.
+_TAKEOUT_JSON_KEYS = frozenset({
+    "title", "description", "favorited", "people", "geoData", "geoDataExif",
+    "photoTakenTime", "creationTime",
+})
+_FIELD_ORDER = ("people", "GPS", "date", "description", "favorited",
+                "rating", "label", "regions", "keywords")
+
+
+def _round_coord(v):
+    try:
+        x = round(float(v), 4)
+    except (TypeError, ValueError):
+        return None
+    return 0.0 if x == 0 else x
+
+
+def _takeout_geo(data):
+    for key in ("geoData", "geoDataExif"):
+        geo = data.get(key)
+        if not isinstance(geo, dict):
+            continue
+        try:
+            lat = float(geo.get("latitude") or 0)
+            lon = float(geo.get("longitude") or 0)
+        except (TypeError, ValueError):
+            continue
+        if lat != 0.0 or lon != 0.0:
+            rlat, rlon = _round_coord(lat), _round_coord(lon)
+            if rlat is not None and rlon is not None:
+                return (rlat, rlon)
+    return None
+
+
+def _takeout_date(data):
+    pt = data.get("photoTakenTime")
+    if not isinstance(pt, dict):
+        return None
+    try:
+        ts = int(float(pt.get("timestamp")))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return ts if ts > 0 else None
+
+
+def _json_description(data):
+    v = data.get("description")
+    if isinstance(v, str):
+        s = v.strip()
+        if s:
+            return ml.nfc(s)
+    return None
+
+
+def _json_favorited(data):
+    v = data.get("favorited")
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() in ("true", "1", "yes")
+    return bool(v)
+
+
+def _json_people_names(data):
+    """Names/values under people/face keys, as a set (order and duplicates ignored)."""
+    names = set()
+
+    def collect(v):
+        if isinstance(v, str):
+            s = v.strip()
+            if s:
+                names.add(ml.nfc(s))
+        elif isinstance(v, dict):
+            nm = v.get("name")
+            if isinstance(nm, str) and nm.strip():
+                names.add(ml.nfc(nm.strip()))
+            for k, val in v.items():
+                if k == "name":
+                    continue
+                if _PEOPLE_RE.search(_split_camel(str(k))):
+                    collect(val)
+        elif isinstance(v, list):
+            for x in v:
+                collect(x)
+
+    if isinstance(data, dict):
+        for k, v in data.items():
+            if _PEOPLE_RE.search(_split_camel(str(k))):
+                collect(v)
+    return names
+
+
+def _xmp_clean_value(v):
+    s = html.unescape(v or "")
+    return " ".join(s.split())
+
+
+def _xmp_list_values(text, key):
+    """XMP values for a key: attribute/element text plus rdf:li items of a container."""
+    vals = set()
+    for v in _xmp_values(text, key):
+        s = _xmp_clean_value(v)
+        if s:
+            vals.add(s)
+    pat = re.compile(
+        r"<[A-Za-z0-9_.-]*:?%s(?![A-Za-z0-9_.-])[^>]*>(.*?)</[A-Za-z0-9_.:-]*%s\s*>"
+        % (re.escape(key), re.escape(key)), re.DOTALL)
+    for m in pat.finditer(text):
+        inner = m.group(1)
+        items = re.findall(
+            r"<[A-Za-z0-9_.-]*:?li(?![A-Za-z0-9_.-])[^>]*>(.*?)</[A-Za-z0-9_.:-]*li\s*>",
+            inner, re.DOTALL)
+        if items:
+            for item in items:
+                s = _xmp_clean_value(re.sub(r"<[^>]*>", " ", item))
+                if s:
+                    vals.add(s)
+        else:
+            s = _xmp_clean_value(re.sub(r"<[^>]*>", " ", inner))
+            if s:
+                vals.add(s)
+    return vals
+
+
+def _xmp_ratings(text):
+    vals = set()
+    for v in _xmp_values(text, "Rating"):
+        s = _xmp_clean_value(v)
+        if not s:
+            continue
+        try:
+            n = int(float(s))
+        except (TypeError, ValueError):
+            vals.add(s)
+            continue
+        if n != 0:
+            vals.add(str(n))
+    return vals
+
+
+def _xmp_labels(text):
+    return {s for s in (_xmp_clean_value(v) for v in _xmp_values(text, "Label")) if s}
+
+
+def _xmp_keywords(text):
+    vals = set()
+    for key in ("subject", "hierarchicalSubject", "Keywords"):
+        vals |= _xmp_list_values(text, key)
+    return vals
+
+
+def _xmp_regions(text):
+    vals = set()
+    for m in _REGIONLIST_RE.finditer(text):
+        inner = m.group(1)
+        if not inner.strip():
+            continue
+        names = {s for s in (_xmp_clean_value(v) for v in _xmp_values(inner, "Name")) if s}
+        if names:
+            vals |= names
+        else:
+            canon = _xmp_clean_value(re.sub(r"<[^>]*>", " ", inner))
+            if canon:
+                vals.add(canon)
+    tag_names = set(re.findall(r"<\s*/?\s*([A-Za-z0-9_:.-]+)", text))
+    tag_names.update(re.findall(r"([A-Za-z0-9_:.-]+)\s*=", text))
+    for name in tag_names:
+        base = name.split(":")[-1]
+        if not _PEOPLE_RE.search(_split_camel(base)):
+            continue
+        for v in _xmp_values(text, base):
+            s = _xmp_clean_value(v)
+            if s and s not in ("0", "0.0", "false", "False"):
+                vals.add(s)
+    return vals
+
+
+def _xmp_sidecar_content(text):
+    return {"rating": _xmp_ratings(text), "label": _xmp_labels(text),
+            "regions": _xmp_regions(text), "keywords": _xmp_keywords(text)}
+
+
+def _sidecar_content(path):
+    """(kind, parsed content) for a sidecar; content None when unknown/unreadable.
+
+    .json is parsed as a Google Takeout JSON (description, favorited, people as a
+    set, rounded GPS, photoTakenTime); .xmp carries rating/label/regions/keywords.
+    Everything else (e.g. .aae) is 'other' and never read."""
+    lower = path.lower()
+    if lower.endswith(".json"):
+        kind = "json"
+    elif lower.endswith(".xmp"):
+        kind = "xmp"
+    else:
+        return "other", None
+    try:
+        st = os.stat(path)
+    except OSError:
+        return kind, None
+    if st.st_size > SIDECAR_MAX_READ:
+        return kind, None
+    if ml.is_placeholder(path, st):
+        return kind, None
+    try:
+        if kind == "json":
+            with open(path, encoding="utf-8") as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not any(k in data for k in _TAKEOUT_JSON_KEYS):
+                return kind, None
+            return kind, {
+                "description": _json_description(data),
+                "favorited": _json_favorited(data),
+                "people": _json_people_names(data),
+                "gps": _takeout_geo(data),
+                "date": _takeout_date(data),
+            }
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read(SIDECAR_MAX_READ)
+        if "<" not in text:
+            return kind, None
+        return kind, _xmp_sidecar_content(text)
+    except (OSError, ValueError, TypeError, json.JSONDecodeError,
+            RecursionError, MemoryError):
+        return kind, None
+
+
+def _keeper_sidecar_state(keeper):
+    state = {
+        "paths": set(keeper.get("sidecars") or []),
+        "unreadable": set(),
+        "json": {"description": set(), "favorited": False, "people": set(),
+                 "gps": set(), "date": set()},
+        "xmp": {"rating": set(), "label": set(), "regions": set(), "keywords": set()},
+    }
+    for sc in keeper.get("sidecars") or []:
+        kind, content = _sidecar_content(sc)
+        if kind == "other":
+            continue
+        if content is None:
+            state["unreadable"].add(kind)
+            continue
+        if kind == "json":
+            j = state["json"]
+            if content["description"] is not None:
+                j["description"].add(content["description"])
+            if content["favorited"]:
+                j["favorited"] = True
+            j["people"] |= content["people"]
+            if content["gps"] is not None:
+                j["gps"].add(content["gps"])
+            if content["date"] is not None:
+                j["date"].add(content["date"])
+        else:
+            x = state["xmp"]
+            for f in ("rating", "label", "regions", "keywords"):
+                x[f] |= content[f]
+    return state
+
+
+def _fmt_coords(coords):
+    return ", ".join(f"{lat:.4f},{lon:.4f}" for lat, lon in sorted(coords))
+
+
+def _fmt_date(ts):
+    try:
+        return dt.datetime.fromtimestamp(ts, dt.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    except (OverflowError, OSError, ValueError):
+        return str(ts)
+
+
+def _fmt_dates(ts_set):
+    return ", ".join(_fmt_date(t) for t in sorted(ts_set))
+
+
+def sidecar_review(keeper, members, skip_fields=()):
+    """(hints, conflicts) for sidecars a loser carries that the keeper lacks.
+
+    Content of known sidecars is compared against the keeper's own sidecars (and
+    embedded flags for GPS/date); a field already reported by the group's merge
+    hints is skipped. Conflicting values (both sides have the field, different
+    values) are recorded separately for the summary; the keeper is never changed.
+    """
+    state = _keeper_sidecar_state(keeper)
+    skip = set(skip_fields or ())
+    keeper_has_geo = bool(keeper.get("gps") or keeper.get("sidecar_geo")
+                          or state["json"]["gps"])
+    keeper_has_date = bool(keeper.get("dto") or keeper.get("sidecar_dto")
+                           or keeper.get("sidecar_date") or state["json"]["date"])
+    hints = []
+    conflicts = []
+    for m in members:
+        if m.get("keeper") or not m.get("sidecars"):
+            continue
+        for sc in m["sidecars"]:
+            if sc in state["paths"]:
+                continue
+            kind, content = _sidecar_content(sc)
+            if kind == "other" or content is None or kind in state["unreadable"]:
+                hints.append(f"sidecar {sc} from {m['path']} the keeper lacks "
+                              f"(ratings/labels may live there - merge before deleting the quarantine)")
+                continue
+            missing = set()
+            if kind == "json":
+                j = state["json"]
+                if content["description"] is not None:
+                    if not j["description"]:
+                        missing.add("description")
+                    elif content["description"] not in j["description"]:
+                        conflicts.append(f"description from {m['path']} differs from the keeper")
+                if content["favorited"] and not j["favorited"]:
+                    missing.add("favorited")
+                if content["people"] - j["people"]:
+                    missing.add("people")
+                if content["gps"] is not None:
+                    if not keeper_has_geo:
+                        missing.add("GPS")
+                    elif j["gps"] and content["gps"] not in j["gps"]:
+                        conflicts.append(
+                            f"GPS from {m['path']}: keeper {_fmt_coords(j['gps'])} "
+                            f"vs duplicate {_fmt_coords({content['gps']})}")
+                if content["date"] is not None:
+                    if not keeper_has_date:
+                        missing.add("date")
+                    elif j["date"] and content["date"] not in j["date"]:
+                        conflicts.append(
+                            f"capture date from {m['path']}: keeper {_fmt_dates(j['date'])} "
+                            f"vs duplicate {_fmt_date(content['date'])}")
+            else:
+                x = state["xmp"]
+                if content["rating"]:
+                    if not x["rating"]:
+                        missing.add("rating")
+                    elif content["rating"] != x["rating"]:
+                        conflicts.append(
+                            f"rating from {m['path']}: keeper {', '.join(sorted(x['rating']))} "
+                            f"vs duplicate {', '.join(sorted(content['rating']))}")
+                if content["label"] - x["label"]:
+                    missing.add("label")
+                if content["regions"] - x["regions"]:
+                    missing.add("regions")
+                if content["keywords"] - x["keywords"]:
+                    missing.add("keywords")
+            for f in list(missing):
+                if f in skip or (f == "regions" and "people" in skip):
+                    missing.discard(f)
+            if missing:
+                fields = [f for f in _FIELD_ORDER if f in missing]
+                hints.append(f"sidecar {sc} from {m['path']} the keeper lacks: "
+                              f"{', '.join(fields)} (merge before deleting the quarantine)")
+    return hints, conflicts
+
+
+def _hint_fields(hint):
+    """Field names a metadata hint names (used by summary.txt per-field counts)."""
+    if hint.startswith("GPS from "):
+        return {"GPS"}
+    if hint.startswith("capture date from "):
+        return {"date"}
+    if hint.startswith("people/face tags from "):
+        return {"people"}
+    if hint.startswith("sidecar "):
+        marker = " the keeper lacks: "
+        if marker in hint:
+            tail = hint.split(marker, 1)[1].split(" (", 1)[0]
+            return {f.strip() for f in tail.split(",") if f.strip()}
+        return {"sidecar"}
+    return set()
+
+
 def real_image_ext(u):
     """Image format from the real file type (exiftool FileType), not the extension."""
     ft = str(u.get("filetype") or "").strip().upper()
@@ -3217,6 +3583,8 @@ def _main():
                             "evidence": ev, "w": u["w"], "h": u["h"], "size": u["size"],
                             "duration": u["duration"], "codec": u["codec"], "dto": u["dto"],
                             "sidecar_dto": u.get("sidecar_dto", ""),
+                            "sidecar_date": u.get("sidecar_date", False),
+                            "sidecar_geo": u.get("sidecar_geo", False),
                             "gps": u["gps"], "transcoded": u["transcoded"], "make": u["make"],
                             "sidecars": u["sidecars"], "live": u["live"], "root": u["root"],
                             "sidecar_people": u["sidecar_people"]})
@@ -3237,11 +3605,17 @@ def _main():
                 if u.get("sidecar_people") and not keep_people:
                     merge.append(f"people/face tags from {mbr['path']}")
         out_groups.append({"tier": "exact" if len(group) == 1 else "same", "keeper": keep["path"],
-                           "members": members, "metadata_hints": merge})
+                           "members": members, "metadata_hints": merge,
+                           "metadata_conflicts": []})
     out_groups.sort(key=lambda g: os.path.normpath(g["keeper"]))
-    for g in out_groups:  # sidecars the keeper lacks (ratings/labels may live in a loser)
+    for g in out_groups:  # sidecar content the keeper lacks (#589: compare content, not paths)
         km = next(m for m in g["members"] if m["keeper"])
-        g["metadata_hints"].extend(sidecar_hints(km, g["members"]))
+        already = set()
+        for h in g["metadata_hints"]:
+            already |= _hint_fields(h)
+        hints, conflicts = sidecar_review(km, g["members"], skip_fields=already)
+        g["metadata_hints"].extend(hints)
+        g["metadata_conflicts"] = conflicts
 
     # related: every pair of classes that looks alike but is not in one final group, including
     # "same" pairs split by the clique rule (reported, never moved).
@@ -3421,6 +3795,21 @@ def _main():
     freed = sum(m["size"] for g in out_groups for m in g["members"] if not m["keep"])
     rel_pairs = sum(_rel_pair_count(r) for r in rel)
     rel_compact = sum(1 for r in rel if "members_a" in r or "members_b" in r)
+    hint_field_counts = defaultdict(int)
+    for g in out_groups:
+        fields = set()
+        for h in g.get("metadata_hints") or []:
+            fields |= _hint_fields(h)
+        for f in fields:
+            hint_field_counts[f] += 1
+    conflict_groups = sum(1 for g in out_groups if g.get("metadata_conflicts"))
+    hint_breakdown = (f"people {hint_field_counts['people']}, GPS {hint_field_counts['GPS']}, "
+                      f"date {hint_field_counts['date']}, "
+                      f"description {hint_field_counts['description']}")
+    extra_fields = [f"{k} {hint_field_counts[k]}" for k in sorted(hint_field_counts)
+                    if k not in ("people", "GPS", "date", "description")]
+    if extra_fields:
+        hint_breakdown += ", " + ", ".join(extra_fields)
     lines = [f"scanned: {len(files)} files, {len(units)} media units ({n_img} "
              f"images, {n_vid} videos)",
              f"duplicate groups: {len(out_groups)} (exact {sum(g['tier'] == 'exact' for g in out_groups)}, "
@@ -3434,7 +3823,9 @@ def _main():
              f"related risk order: highest {max((r['risk'] for r in rel), default=0):.3f}, "
              f"lowest {min((r['risk'] for r in rel), default=0):.3f}",
              f"metadata hints (keeper lacks date/GPS/people tags a duplicate has): "
-             f"{sum(1 for g in out_groups if g['metadata_hints'])}",
+             f"{sum(1 for g in out_groups if g['metadata_hints'])} ({hint_breakdown})",
+             f"metadata conflicts (duplicate has a different value for a field the keeper has): "
+             f"{conflict_groups}",
              f"skipped: {len(skipped)} (cloud placeholders / still syncing)",
              f"takeout: {tq['cross_matched']} cross-part + {tq['own_title_matched']} own-folder title attached, "
              f"{tq['cross_ambiguous']} ambiguous (P4, left unattached)",
@@ -3678,6 +4069,8 @@ def write_html(out, groups, rel, workers=1):
                         f"{' GPS' if m['gps'] else ''}<br>{e(m['path'])}<br><i>{e(m['why'])}</i></div>")
         if g["metadata_hints"]:
             rows.append("<p>Metadata hint: " + e("; ".join(g["metadata_hints"])) + "</p>")
+        if g.get("metadata_conflicts"):
+            rows.append("<p>Metadata conflict: " + e("; ".join(g["metadata_conflicts"])) + "</p>")
         rows.append("</div>")
     if rel:
         rows.append("<h2>Related (review only, never moved - closest to 'same' first)</h2>")
