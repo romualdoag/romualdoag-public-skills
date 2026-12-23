@@ -12,11 +12,13 @@ reference folder (the plan's own plus every --reference). Nothing is ever delete
   DIR/<path relative to its scanned root>                        (--quarantine DIR)
 and undo.py puts them back.
 
-With --merge-metadata (opt-in): when a quarantined loser has a capture date or GPS the keeper
-lacks, that data is copied into the keeper's XMP sidecar (<keeper>.xmp, created or extended
-via exiftool - the media file itself is never modified) and journaled; undo.py removes or
-restores the sidecar. Conflicting dates are NEVER merged (the conflict is reported and the
-group still quarantines normally). Reference keepers are never touched.
+With --merge-metadata (opt-in): when a quarantined loser has a capture date, GPS, people/face
+tags or a description the keeper lacks, that data is merged into the keeper's XMP sidecar
+(<keeper>.xmp, created or extended via exiftool - the media file itself is never modified)
+and journaled; an edited sidecar is backed up byte-identically and undo.py restores it
+(removes a created one). The earliest plausible capture date wins (embedded or sidecar).
+Conflicting dates are NEVER merged (listed in the report/date_conflicts and reported), and
+the group still quarantines normally. Reference keepers are never touched.
 
 Safety: dry run unless --apply; every selected file (and each group's keeper) must still match the plan
 (exists, size, mtime, SHA-256) - a group that fails is REFUSED WHOLE (nothing of it moves) and listed, other
@@ -324,6 +326,33 @@ def is_video(path):
     return os.path.splitext(path)[1].lower().lstrip(".") in ml.VIDEO_EXT
 
 
+def _member_sidecar_info(member):
+    """Parsed sidecar curation of one plan member: people, descriptions, GPS."""
+    people, descriptions = set(), set()
+    gps = None
+    for sc in member.get("sidecars") or []:
+        try:
+            kind, content = scan_mod._sidecar_content(sc)
+        except Exception:  # noqa: BLE001 - a bad sidecar must never abort the merge
+            continue
+        if content is None:
+            continue
+        if kind == "json":
+            people |= set(content.get("people") or ())
+            if content.get("description"):
+                descriptions.add(content["description"])
+            if content.get("gps") is not None and gps is None:
+                gps = tuple(content["gps"])
+        else:
+            people |= set(content.get("regions") or ())
+            descriptions |= set(content.get("description") or ())
+    return people, descriptions, gps
+
+
+def _member_sidecar_gps(member):
+    return _member_sidecar_info(member)[2]
+
+
 def donor_coords(meta):
     """(lat, lon) floats from a -n exiftool row, or None when unusable."""
     try:
@@ -357,69 +386,154 @@ def _gps_agree(coords):
 def plan_merge(g, donor_meta):
     """Decide the metadata merge for one group.
 
-    Returns (ops, notes). ops is {"date": (donor, "YYYY-MM-DD HH:MM:SS"), "gps": donor}
-    (keys present only when that field merges); notes are (kind, text) with kind "conflict"
-    (data exists on both sides and disagrees: never merged) or "skip" (nothing to merge, or
-    merging it would be unsafe). Decisions come from the plan's own dto/gps (the files were
-    verified unchanged since the scan), donor_meta is the fresh exiftool read used for GPS
-    agreement.
+    Returns (ops, notes). ops is {"date": (donor, "YYYY-MM-DD HH:MM:SS"), "gps": donor,
+    "people": {"donors": [...], "names": [...]}, "description": (donor, text)}
+    (keys present only when that field merges); notes are (kind, text) with kind
+    "conflict" (data exists on both sides and disagrees: never merged) or "skip"
+    (nothing to merge, or merging it would be unsafe). Decisions come from the
+    plan's own fields plus parsed sidecar content; donor_meta is the fresh
+    exiftool read used for embedded GPS agreement.
     """
     keepers = [m for m in g["members"] if m.get("keeper")]
     keeper = keepers[0] if len(keepers) == 1 else None
     if keeper is None:
         return {}, []
-    losers = [m for m in g["members"] if not m["keep"] and not m.get("reference")]
+    losers = [m for m in g["members"] if not m.get("keep") and not m.get("reference")]
     ops, notes = {}, []
     if keeper.get("reference"):
         return {}, [("skip", "keeper is in a reference folder (never touched)")]
-    # ---- capture date: only merged when the keeper has none ---------------------------
-    # The plan dto is local wall-clock time for stills (EXIF DateTimeOriginal); a video
-    # donor dto may be a UTC timestamp, which must never be written as sidecar "local"
-    # time, so video donors only contribute GPS.
-    if not keeper.get("dto"):
-        dated = [(m["path"], m["dto"]) for m in losers if m.get("dto")]
-        stills = [(p, d) for p, d in dated if not is_video(p)]
-        if dated and not stills:
+
+    def _dates(m):
+        out = []
+        for key in ("dto", "sidecar_dto"):
+            v = m.get(key)
+            if v and v not in out:
+                out.append(v)
+        return out
+
+    # ---- capture date: earliest plausible value, embedded or sidecar ----------
+    # The plan dto is local wall-clock time for stills (EXIF DateTimeOriginal); a
+    # video donor dto may be a UTC timestamp, which must never be written as
+    # sidecar "local" time, so video donors only contribute GPS.
+    # For the merge decision only the EMBEDDED keeper date counts here; an
+    # existing keeper XMP date is caught (and kept) by the sidecar guard below.
+    keeper_dates = {keeper.get("dto")} - {"", None}
+    if not keeper_dates:
+        candidates = []
+        for m in losers:
+            if is_video(m["path"]):
+                continue
+            for d in _dates(m):
+                candidates.append((m["path"], d))
+        video_dated = [m for m in losers if is_video(m["path"]) and _dates(m)]
+        if candidates and not any(not is_video(p) for p, _ in candidates):
             notes.append(("skip", "capture date only on video donors (UTC-ambiguous, not merged)"))
-        elif len(set(d for _, d in stills)) > 1:
+        elif len({d for _, d in candidates}) > 1:
             notes.append(("conflict", "losers disagree on capture date (%s, not merged)"
                            % ", ".join(sorted("%s from %s" % (d, os.path.basename(p))
-                                              for p, d in stills))))
-        elif stills:
-            ops["date"] = stills[0]
+                                              for p, d in candidates))))
+        elif candidates:
+            # earliest plausible date among the losers (including sidecar dates)
+            def _dt(v):
+                try:
+                    return dt.datetime.fromisoformat(v)
+                except ValueError:
+                    return dt.datetime.max
+            p, d = min(candidates, key=lambda pd: (_dt(pd[1]), pd[0]))
+            ops["date"] = (p, d)
+        elif video_dated:
+            notes.append(("skip", "capture date only on video donors (UTC-ambiguous, not merged)"))
     else:
         for m in losers:
-            if m.get("dto") and m["dto"] != keeper["dto"]:
+            extra = [d for d in _dates(m) if d not in keeper_dates]
+            if extra:
                 notes.append(("conflict", "keeper has capture date %s but %s has %s (not merged)"
-                               % (keeper["dto"], os.path.basename(m["path"]), m["dto"])))
+                               % (", ".join(sorted(keeper_dates)), os.path.basename(m["path"]),
+                                  ", ".join(sorted(extra)))))
                 break
-    # ---- GPS: only merged when the keeper lacks it; disagreements reported ----
-    if not keeper.get("gps"):
-        gps_donors = [m["path"] for m in losers
-                      if m.get("gps") and donor_coords(_dm_get(donor_meta, m["path"]))]
-        coords = [donor_coords(_dm_get(donor_meta, p)) for p in gps_donors]
-        if gps_donors and not _gps_agree(coords):
+
+    # ---- GPS: union when the keeper lacks it; disagreements reported --------
+    keeper_has_gps = bool(keeper.get("gps") or keeper.get("sidecar_geo")
+                          or _member_sidecar_gps(keeper))
+    if not keeper_has_gps:
+        gps_candidates = []  # (path, coords, embedded?)
+        for m in losers:
+            coords = None
+            embedded = False
+            if m.get("gps"):
+                coords = donor_coords(_dm_get(donor_meta, m["path"]))
+                embedded = coords is not None
+            if coords is None:
+                side = _member_sidecar_gps(m)
+                if side is not None:
+                    coords = tuple(side)
+            if coords is not None:
+                gps_candidates.append((m["path"], coords, embedded))
+        coords = [c for _, c, _ in gps_candidates]
+        if gps_candidates and not _gps_agree(coords):
             notes.append(("conflict", "losers disagree on GPS (%s, not merged)"
-                           % ", ".join(os.path.basename(p) for p in gps_donors)))
-        elif gps_donors:
-            ops["gps"] = gps_donors[0]
+                           % ", ".join(os.path.basename(p) for p, _, _ in gps_candidates)))
+        elif gps_candidates:
+            path, coords0, embedded = gps_candidates[0]
+            if embedded:
+                ops["gps"] = path
+            else:
+                ops["gps"] = {"from": path, "coords": [coords0[0], coords0[1]]}
         elif any(m.get("gps") for m in losers):
             notes.append(("skip", "loser GPS is unreadable (not merged)"))
     else:
-        kcoords = donor_coords(_dm_get(donor_meta, keeper["path"]))
+        kcoords = None
+        if keeper.get("gps"):
+            kcoords = donor_coords(_dm_get(donor_meta, keeper["path"]))
+        if kcoords is None:
+            kcoords = _member_sidecar_gps(keeper)
         if kcoords is not None:
             for m in losers:
-                if not m.get("gps"):
-                    continue
-                c = donor_coords(_dm_get(donor_meta, m["path"]))
+                c = donor_coords(_dm_get(donor_meta, m["path"])) if m.get("gps") else None
+                if c is None:
+                    c = _member_sidecar_gps(m)
                 if c is None:
                     continue
                 if math.hypot(c[0] - kcoords[0], c[1] - kcoords[1]) > GPS_TOL:
                     notes.append(("conflict", "keeper has GPS but %s has a different GPS (not merged)"
                                    % os.path.basename(m["path"])))
                     break
-    return ops, notes
 
+    # ---- people/face tags: union of every loser's parsed sidecar people -----
+    keeper_people = set(_member_sidecar_info(keeper)[0])
+    all_people = set(keeper_people)
+    people_donors = []
+    for m in losers:
+        got = set(_member_sidecar_info(m)[0])
+        if got - keeper_people and m["path"] not in people_donors:
+            people_donors.append(m["path"])
+        all_people |= got
+    if all_people - keeper_people:
+        ops["people"] = {"donors": people_donors, "names": sorted(all_people)}
+
+    # ---- description: copy one missing description; disagreements reported ---
+    keeper_desc = set(_member_sidecar_info(keeper)[1])
+    if not keeper_desc:
+        found = []
+        for m in losers:
+            for d in sorted(_member_sidecar_info(m)[1]):
+                if (m["path"], d) not in found:
+                    found.append((m["path"], d))
+        distinct = sorted({d for _, d in found})
+        if len(distinct) == 1:
+            ops["description"] = (found[0][0], distinct[0])
+        elif len(distinct) > 1:
+            notes.append(("conflict", "losers disagree on description (%s, not merged)"
+                           % ", ".join("%s from %s" % (os.path.basename(p), d[:40])
+                                       for p, d in found)))
+    else:
+        for m in losers:
+            extra = set(_member_sidecar_info(m)[1]) - keeper_desc
+            if extra:
+                notes.append(("conflict", "keeper has description but %s has a different description (not merged)"
+                               % os.path.basename(m["path"])))
+                break
+    return ops, notes
 
 def keeper_xmp(keeper):
     return keeper + ".xmp"
@@ -475,6 +589,57 @@ def _sidecar_guard(xmp, ops):
     return use_gps, use_date, notes
 
 
+def _guard_all(xmp, ops):
+    """Effective merge ops after the keeper sidecar guard (GPS/date/people/description).
+
+    Keeps `_sidecar_guard`'s contract for GPS/date (existing tests) and applies
+    the same never-overwrite rule to people and description: only missing
+    people names are added; an existing description is kept and reported.
+    """
+    if not ops:
+        return {}, []
+    if "people" not in ops and "description" not in ops:
+        use_gps, use_date, notes = _sidecar_guard(xmp, ops)
+        out = {}
+        if use_gps and "gps" in ops:
+            out["gps"] = ops["gps"]
+        if use_date and "date" in ops:
+            out["date"] = ops["date"]
+        return out, notes
+    if _refuse_placeholder(xmp) is not None:
+        return {}, [(
+            "skip", "keeper sidecar is a cloud placeholder (not downloaded, not merged)")]
+    prior = prior_tags(xmp)
+    out = dict(ops)
+    notes = []
+    if prior is not None:
+        if "gps" in out and _xmp_has_gps(prior):
+            notes.append(("skip", "keeper sidecar already has GPS (not overwritten)"))
+            out.pop("gps")
+        if "date" in out and _xmp_has_date(prior):
+            notes.append(("skip", "keeper sidecar already has a capture date (not overwritten)"))
+            out.pop("date")
+    if os.path.exists(xmp):
+        kind, content = scan_mod._sidecar_content(xmp)
+        if content:
+            if "people" in out:
+                existing = set(content.get("regions") or ())
+                names = [n for n in out["people"]["names"] if n not in existing]
+                if names:
+                    out["people"] = dict(out["people"], names=names)
+                else:
+                    out.pop("people")
+                    notes.append(("skip", "keeper sidecar already has people/face tags (not overwritten)"))
+            if "description" in out and content.get("description"):
+                out.pop("description")
+                notes.append(("skip", "keeper sidecar already has a description (not overwritten)"))
+    return out, notes
+
+
+def _gps_from(gps_op):
+    return gps_op.get("from") if isinstance(gps_op, dict) else gps_op
+
+
 def _merge_lines(g, ops):
     """Human-readable [(kind, detail)] for an ops dict from plan_merge (for logs)."""
     lines = []
@@ -482,12 +647,19 @@ def _merge_lines(g, ops):
         donor, dto = ops["date"]
         lines.append(("date", "capture date %s from %s" % (dto, os.path.basename(donor))))
     if "gps" in ops:
-        lines.append(("gps", "GPS from %s" % os.path.basename(ops["gps"])))
+        lines.append(("gps", "GPS from %s" % os.path.basename(_gps_from(ops["gps"]))))
+    if "people" in ops:
+        p = ops["people"]
+        donor = ", ".join(os.path.basename(x) for x in p.get("donors") or [])
+        lines.append(("people", "people/face tags from %s: %s" % (donor, ", ".join(p.get("names") or []))))
+    if "description" in ops:
+        donor, _text = ops["description"]
+        lines.append(("description", "description from %s" % os.path.basename(donor)))
     return lines
 
 
-def run_merge(xmp, gps_donor, dto_value):
-    """Copy the donor's GPS and/or a capture date into the keeper's XMP sidecar.
+def run_merge(xmp, gps_donor, dto_value, people=None, description=None):
+    """Copy the donor's GPS/date/people/description into the keeper's XMP sidecar.
 
     Never touches the media file. Creates the sidecar when absent, extends it when
     present. Returns the list of XMP tags written. Raises RuntimeError when exiftool
@@ -498,18 +670,31 @@ def run_merge(xmp, gps_donor, dto_value):
     cmd = ["exiftool", "-overwrite_original", "-q", "-q"]
     written = []
     if gps_donor is not None:
-        gps_donor = os.path.abspath(gps_donor)
-        meta = ml.exiftool_json([gps_donor], extra=MERGE_EXTRA).get(gps_donor, {})
-        cmd += ["-tagsFromFile", gps_donor]
-        for dtag, xtag in MERGE_GPS_COPY:
-            if ml.tag(meta, dtag) not in (None, ""):
-                cmd.append("-%s<%s" % (xtag, dtag))
-                written.append(xtag)
+        if isinstance(gps_donor, dict):
+            coords = gps_donor.get("coords") or []
+            if len(coords) == 2:
+                cmd += ["-XMP-exif:GPSLatitude=%.6f" % float(coords[0]),
+                        "-XMP-exif:GPSLongitude=%.6f" % float(coords[1])]
+                written += ["XMP-exif:GPSLatitude", "XMP-exif:GPSLongitude"]
+        else:
+            gps_donor = os.path.abspath(gps_donor)
+            meta = ml.exiftool_json([gps_donor], extra=MERGE_EXTRA).get(gps_donor, {})
+            cmd += ["-tagsFromFile", gps_donor]
+            for dtag, xtag in MERGE_GPS_COPY:
+                if ml.tag(meta, dtag) not in (None, ""):
+                    cmd.append("-%s<%s" % (xtag, dtag))
+                    written.append(xtag)
     if dto_value is not None:
         # Plan dto "YYYY-MM-DD HH:MM:SS" -> EXIF "YYYY:MM:DD HH:MM:SS"; exiftool
         # normalises it to ISO on write, which parse_dt (and media-organize) reads back.
         cmd.append("-%s=%s" % (MERGE_DATE_XMP, dto_value.replace("-", ":", 2)))
         written.append(MERGE_DATE_XMP)
+    for name in people or []:
+        cmd.append("-XMP-iptcExt:PersonInImage=%s" % name)
+        written.append("XMP-iptcExt:PersonInImage")
+    if description:
+        cmd.append("-XMP-dc:Description=%s" % description)
+        written.append("XMP-dc:Description")
     xmp = os.path.abspath(xmp)
     ml.refuse_if_photos_library(xmp, what="merge destination")
     cmd.append(xmp)
@@ -519,7 +704,6 @@ def run_merge(xmp, gps_donor, dto_value):
         raise RuntimeError("exiftool merge failed for %s: %s" % (xmp, (p.stderr or p.stdout).strip()[-300:]))
     return written
 
-
 def _apply_merge(g, ops, done, jf, moved=None):
     """Execute a planned merge after the group's moves; journal the xmp-merge record.
 
@@ -527,8 +711,10 @@ def _apply_merge(g, ops, done, jf, moved=None):
     donor quarantined by a previous partial run still resolves. Returns
     (merged, notes): merged is the journaled {field: {...}} (None when the sidecar
     already covered everything and nothing was written); notes report sidecar
-    skips. A failed merge restores the sidecar (removes it when the merge created
-    it) before re-raising, so a rolled-back group leaves no sidecar trace.
+    skips. An existing sidecar is backed up byte-identically before editing
+    (journaled `backup`), and a failed merge restores the sidecar (removes it
+    when the merge created it) before re-raising, so a rolled-back group leaves
+    no sidecar trace.
     """
     keeper = g["keeper"]
     xmp = keeper_xmp(keeper)
@@ -541,6 +727,10 @@ def _apply_merge(g, ops, done, jf, moved=None):
             "skip", "keeper sidecar is a cloud placeholder (not downloaded, not merged)")]
     prior = prior_tags(xmp)
     prior_sha = sha256(xmp) if os.path.exists(xmp) else None
+    prior_stat = os.stat(xmp) if os.path.exists(xmp) else None
+    eff, notes = _guard_all(xmp, ops)
+    if not eff:
+        return None, notes
     combined = dict(moved or {})
     combined.update({src: dst for _, _, src, dst, _ in done})
 
@@ -549,46 +739,67 @@ def _apply_merge(g, ops, done, jf, moved=None):
             return combined[src]
         raise RuntimeError("donor no longer tracked: %s" % src)
 
-    use_gps, use_date, notes = True, True, []
-    if prior is not None:
-        if "gps" in ops and _xmp_has_gps(prior):
-            notes.append(("skip", "keeper sidecar already has GPS (not overwritten)"))
-            use_gps = False
-        if "date" in ops and _xmp_has_date(prior):
-            notes.append(("skip", "keeper sidecar already has a capture date (not overwritten)"))
-            use_date = False
-    use_gps = use_gps and "gps" in ops
-    use_date = use_date and "date" in ops
-    if not use_gps and not use_date:
-        return None, notes
-    gps_donor = resolve(ops["gps"]) if use_gps else None
+    gps_donor = None
+    if "gps" in eff:
+        gps_donor = eff["gps"]
+        if isinstance(gps_donor, str):
+            gps_donor = resolve(gps_donor)
     dto_value = None
-    if use_date:
-        donor_src, dto_value = ops["date"]
+    if "date" in eff:
+        donor_src, dto_value = eff["date"]
         resolve(donor_src)
+    people_names = list(eff["people"]["names"]) if "people" in eff else []
+    description = eff["description"][1] if "description" in eff else None
     if os.path.exists(xmp):
         with open(xmp, "rb") as fh:
             xmp_backup = fh.read()
     else:
         xmp_backup = None
+    backup_path = None
+    jname = getattr(jf, "name", None)
+    if prior_sha is not None and isinstance(jname, str):
+        backup_dir = os.path.join(os.path.dirname(os.path.abspath(jname)), "merge-backups")
+        try:
+            os.makedirs(backup_dir, exist_ok=True)
+            backup_path = os.path.join(backup_dir, "%s__%s" % (prior_sha[:16], os.path.basename(xmp)))
+            shutil.copy2(xmp, backup_path)
+        except OSError:
+            backup_path = None
     try:
-        written = run_merge(xmp, gps_donor, dto_value)
+        extra = {}
+        if people_names:
+            extra["people"] = people_names
+        if description is not None:
+            extra["description"] = description
+        written = run_merge(xmp, gps_donor, dto_value, **extra)
         if not written:
             if xmp_backup is None and os.path.exists(xmp):
                 os.unlink(xmp)
+            if backup_path and os.path.exists(backup_path):
+                os.unlink(backup_path)
             return None, notes + [("skip", "donor tags unreadable at merge time (not merged)")]
         prior_record = {t: prior[t] for t in written if prior is not None and t in prior}
         if prior is None:
             prior_record = None
         merged = {}
-        if use_gps:
-            merged["gps"] = {"from": ops["gps"]}
-        if use_date:
-            merged["date"] = {"from": ops["date"][0], "value": ops["date"][1]}
-        jf.write(json.dumps({"action": "xmp-merge", "unit": "merge:" + keeper, "keeper": keeper,
-                         "xmp": xmp, "prior_sha": prior_sha, "prior_tags": prior_record,
-                         "merged": merged, "sha_after": sha256(xmp), "time": now()},
-                        ensure_ascii=False) + "\n")
+        if "gps" in eff:
+            merged["gps"] = {"from": _gps_from(eff["gps"])}
+        if "date" in eff:
+            merged["date"] = {"from": eff["date"][0], "value": eff["date"][1]}
+        if "people" in eff:
+            merged["people"] = {"from": [d for d in eff["people"].get("donors") or []],
+                                "names": people_names}
+        if "description" in eff:
+            merged["description"] = {"from": eff["description"][0], "value": description}
+        rec = {"action": "xmp-merge", "unit": "merge:" + keeper, "keeper": keeper,
+               "xmp": xmp, "prior_sha": prior_sha, "prior_tags": prior_record,
+               "merged": merged, "sha_after": sha256(xmp), "time": now()}
+        if backup_path:
+            rec["backup"] = backup_path
+        if prior_stat is not None:
+            rec["prior_mtime_ns"] = prior_stat.st_mtime_ns
+            rec["prior_atime_ns"] = prior_stat.st_atime_ns
+        jf.write(json.dumps(rec, ensure_ascii=False) + "\n")
         jf.flush()
     except Exception:
         try:
@@ -598,11 +809,14 @@ def _apply_merge(g, ops, done, jf, moved=None):
             else:
                 with open(xmp, "wb") as fh:
                     fh.write(xmp_backup)
+                if prior_stat is not None:
+                    os.utime(xmp, ns=(prior_stat.st_atime_ns, prior_stat.st_mtime_ns))
+            if backup_path and os.path.exists(backup_path):
+                os.unlink(backup_path)
         except OSError:
             pass
         raise
     return merged, notes
-
 
 def write_mapping(journal):
     status = {}
@@ -1140,6 +1354,134 @@ def release_quarantine(a):
     return 0
 
 
+def _override_entries_from_text(text):
+    """Parse keeper override file content: JSON or CSV/TSV `old,new` lines."""
+    raw = text.lstrip()
+    entries = []
+    if raw.startswith("{") or raw.startswith("["):
+        data = json.loads(text)
+        if isinstance(data, dict):
+            for k, v in data.items():
+                entries.append((str(k), str(v)))
+        elif isinstance(data, list):
+            for item in data:
+                if isinstance(item, dict):
+                    key = item.get("group", item.get("old", item.get("old_keeper",
+                                                                    item.get("keeper", item.get("current_keeper")))))
+                    val = item.get("new", item.get("new_keeper", item.get("keeper", item.get("path"))))
+                    if key is None or val is None:
+                        raise ValueError("list entries need group/old and keeper/new")
+                    entries.append((str(key), str(val)))
+                elif isinstance(item, (list, tuple)) and len(item) == 2:
+                    entries.append((str(item[0]), str(item[1])))
+                else:
+                    raise ValueError("unsupported override list entry: %r" % (item,))
+        else:
+            raise ValueError("unsupported override JSON")
+        return entries
+    for row in csv.reader(text.splitlines()):
+        row = [c.strip() for c in row]
+        if not row or all(not c for c in row) or row[0].startswith("#"):
+            continue
+        if len(row) >= 3 and row[0].isdigit():
+            key, val = row[0], (row[2] or row[1])
+        elif len(row) >= 2:
+            key, val = row[0], row[1]
+        else:
+            cell = row[0]
+            sep = "=>" if "=>" in cell else ("=" if "=" in cell else None)
+            if sep is None:
+                raise ValueError("override line needs OLD,NEW or OLD=NEW: %r" % cell)
+            key, val = cell.split(sep, 1)
+            key, val = key.strip(), val.strip()
+        if (key.lower() in ("group", "keeper", "current_keeper", "old_keeper", "old", "from")
+                and val.lower() in ("new_keeper", "keeper", "current_keeper", "new", "to", "path")):
+            continue  # header row
+        if not key or not val:
+            raise ValueError("empty keeper override field")
+        entries.append((key, val))
+    return entries
+
+
+def load_keeper_overrides(files, inline):
+    entries = []
+    for path in files or []:
+        p = os.path.abspath(path)
+        ml.refuse_if_photos_library(p, what="--keeper-overrides")
+        try:
+            with open(p, encoding="utf-8") as fh:
+                text = fh.read()
+        except OSError as exc:
+            raise ValueError("cannot read %s: %s" % (p, exc))
+        entries.extend(_override_entries_from_text(text))
+    for spec in inline or []:
+        entries.extend(_override_entries_from_text(spec))
+    return entries
+
+
+def apply_keeper_overrides(plan, entries, refs):
+    """Apply per-group keeper overrides to the in-memory plan.
+
+    A group is named either by its 1-based report number or by its current
+    keeper path; the new keeper must be a member of that group. Reference
+    keepers are never overridden (their files must never move). Returns
+    [(group_number, old_keeper, new_keeper)] for the dry-run log.
+    """
+    changed = []
+    groups = plan.get("groups") or []
+    for key, target in entries:
+        gi = None
+        if str(key).isdigit():
+            n = int(str(key))
+            if 1 <= n <= len(groups):
+                gi = n - 1
+            else:
+                raise ValueError("keeper override group %s is not in the plan" % key)
+        else:
+            k = os.path.normcase(os.path.realpath(os.path.abspath(str(key))))
+            for i, g in enumerate(groups):
+                if os.path.normcase(os.path.realpath(os.path.abspath(g.get("keeper", "")))) == k:
+                    gi = i
+                    break
+            if gi is None:
+                raise ValueError("keeper override: no group whose keeper is %s" % key)
+        g = groups[gi]
+        target_member = None
+        tgt_norm = os.path.normcase(os.path.realpath(os.path.abspath(str(target))))
+        for m in g.get("members") or []:
+            if (m.get("path") == target or
+                    os.path.normcase(os.path.realpath(os.path.abspath(m.get("path", "")))) == tgt_norm):
+                target_member = m
+                break
+        if target_member is None:
+            raise ValueError("keeper override: %s is not a member of group %d" % (target, gi + 1))
+        old = g.get("keeper")
+        if os.path.normcase(os.path.realpath(os.path.abspath(old or ""))) == tgt_norm:
+            continue
+        if (any(m.get("reference") for m in g.get("members") or [])
+                and not target_member.get("reference")):
+            raise ValueError("keeper override: group %d has a reference keeper (never overridden)"
+                             % (gi + 1))
+        old_member = None
+        for m in g.get("members") or []:
+            if m.get("keeper") or m.get("path") == old:
+                old_member = m
+            if m is target_member:
+                if not m.get("reference"):
+                    m["keep"] = True
+                    m["keeper"] = True
+                    m["reason"] = "keeper override (user choice)"
+                    m["why"] = m["reason"]
+        if old_member is not None and old_member is not target_member:
+            old_member["keep"] = False
+            old_member["keeper"] = False
+            old_member["reason"] = "keeper override: %s chosen" % target_member["path"]
+            old_member["why"] = old_member["reason"]
+        g["keeper"] = target_member["path"]
+        changed.append((gi + 1, old, target_member["path"]))
+    return changed
+
+
 def main(argv=None):
     ml.fix_stdio()
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter,
@@ -1170,6 +1512,12 @@ def main(argv=None):
     ap.add_argument("--keeper-map",
                     help="release-quarantine: JSON mapping of original keeper paths to their "
                          "current path (or {path, unavailable/reason}) from a sibling journal")
+    ap.add_argument("--keeper-overrides", action="append", default=[], metavar="FILE",
+                    help="per-group keeper override file (JSON or CSV old_keeper,new_keeper; "
+                         "or group_number,new_keeper); dry-run shows the choice, no plan edit")
+    ap.add_argument("--keeper-override", action="append", default=[], metavar="OLD=NEW",
+                    help="per-group keeper override inline (repeatable): current keeper path "
+                         "or group number = member path")
     ap.add_argument("--yes", action="store_true")
     ap.add_argument("--confirm")
     a = ap.parse_args(argv)
@@ -1188,6 +1536,17 @@ def main(argv=None):
     if plan.get("schema") != 2 or "manifest" not in plan or "groups" not in plan:
         sys.exit("plan.json has no integrity manifest (schema 2): re-run scan.py with this version")
     refs = [os.path.abspath(r) for r in a.reference] + [os.path.abspath(r) for r in plan.get("reference", [])]
+    override_entries = []
+    try:
+        override_entries = load_keeper_overrides(a.keeper_overrides, a.keeper_override)
+    except ValueError as exc:
+        sys.exit("--keeper-overrides: %s" % exc)
+    keeper_overrides = []
+    if override_entries:
+        try:
+            keeper_overrides = apply_keeper_overrides(plan, override_entries, refs)
+        except ValueError as exc:
+            sys.exit(str(exc))
     qdir = os.path.abspath(a.quarantine) if a.quarantine else None
     if qdir:
         ml.refuse_if_photos_library(qdir, what="--quarantine")
@@ -1202,6 +1561,8 @@ def main(argv=None):
     moved = {r["src"]: r["dst"] for r in live.values()}
     merged_keepers = set(merged_live(read_journal(journal)))
     exact_action = a.exact_action or "quarantine"
+    for gi, old_k, new_k in keeper_overrides:
+        print("[keeper override] group %d: %s -> %s" % (gi, old_k, new_k))
 
     # ---- exact-tier permanent delete (owner decision: delete by default answer;
     # quarantine when the agent has no explicit user answer, skip leaves exact alone).
@@ -1382,13 +1743,10 @@ def main(argv=None):
                     print("[dry-run] quarantine (%s) %s -> %s" % (role, src, dst))
                 shown = {}
                 if a.merge_metadata:
-                    use_gps, use_date, side_skips = _sidecar_guard(
+                    eff_ops, side_skips = _guard_all(
                         keeper_xmp(g["keeper"]), merge_ops)
-                    shown = {}
-                    if use_gps and "gps" in merge_ops:
-                        shown["gps"] = merge_ops["gps"]
-                    if use_date and "date" in merge_ops:
-                        shown["date"] = merge_ops["date"]
+                    shown = {k: eff_ops[k] for k in eff_ops
+                             if k in ("gps", "date", "people", "description")}
                     for _, detail in _merge_lines(g, shown):
                         print("[dry-run] merge metadata into %s: %s" % (keeper_xmp(g["keeper"]), detail))
                     for kind, text in list(merge_notes) + side_skips:

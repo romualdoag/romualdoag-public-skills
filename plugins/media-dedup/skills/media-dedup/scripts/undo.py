@@ -9,8 +9,9 @@ quarantine, changed since apply (SHA-256 differs) or when something now occupies
 Empty quarantine folders are removed.
 
 `--merge-metadata` sidecars are restored too: an XMP sidecar the merge created is removed again;
-one it extended gets its prior tags back (tags that were absent are deleted). A merge whose sidecar
-changed since the merge is REFUSED and kept. The journal records every undo; re-running is safe.
+one it extended is restored byte-identically from the journaled backup (older journals without a
+backup fall back to restoring prior tags). A merge whose sidecar changed since the merge is
+REFUSED and kept. The journal records every undo; re-running is safe.
 Exit codes: 0 ok, 1 some unit could not be restored, 2 usage.
 """
 import json
@@ -32,6 +33,21 @@ def undo_merge(rec, dry):
     if ap.sha256(xmp) != rec["sha_after"]:
         return "changed since merge, kept: %s" % xmp
     if dry:
+        return None
+    backup = rec.get("backup")
+    if backup:
+        # original sidecar was backed up byte-identically before the merge
+        if not os.path.isfile(backup):
+            return "backup missing for %s: %s" % (xmp, backup)
+        try:
+            shutil.copy2(backup, xmp)
+            if rec.get("prior_sha") and ap.sha256(xmp) != rec["prior_sha"]:
+                return "backup content mismatch for %s: %s" % (xmp, backup)
+            if rec.get("prior_mtime_ns") is not None:
+                os.utime(xmp, ns=(rec.get("prior_atime_ns", rec["prior_mtime_ns"]),
+                                  rec["prior_mtime_ns"]))
+        except OSError as exc:
+            return "cannot restore backup for %s: %s" % (xmp, exc)
         return None
     if rec.get("prior_sha") is None:
         # the merge created this sidecar: remove it again
@@ -113,7 +129,8 @@ def main(argv=None):
             if dry:
                 print("[dry-run] unmerge %s (prior %s)" % (
                     rec["xmp"], "absent - would remove" if rec.get("prior_sha") is None
-                    else "sidecar - would restore prior tags"))
+                    else ("backup - would restore byte-identically" if rec.get("backup")
+                          else "sidecar - would restore prior tags")))
                 ok_units += 1
                 ok_files += 1
                 continue

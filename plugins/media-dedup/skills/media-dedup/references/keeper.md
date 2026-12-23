@@ -18,8 +18,8 @@ Order (the first difference decides; later steps only break ties):
 | 6 | Codec class, from the real file type (exiftool `FileType`), not the extension | higher | "lower codec class" |
 | 7 | Bitrate (video) or file size (image) - **only when all members share one codec** | higher | "lower bitrate" / "smaller file" |
 | 8 | Live Photo pair present | yes | "no Live Photo pair" |
-| 9 | Metadata richness (embedded date, GPS, camera make, ... + sidecar contents) | richer | "less metadata N < M" |
-| 10 | Capture date | older (embedded date, else the earliest parseable sidecar timestamp; a missing date loses) | "later or missing capture date" |
+| 9 | Information set (embedded date, sidecar date, GPS, people/face tags, description, camera make) then metadata richness | largest set first (then richer) | "less metadata ..." |
+| 10 | Capture date | earliest plausible date, embedded or sidecar (the earlier of the two when both exist; a missing date loses) | "later or missing capture date" |
 | 11 | Clean file name (no Takeout/Drive `(N)` duplicate counter) | clean | "duplicate-counter suffix in the file name (Takeout/Drive copy)" |
 | 12 | Path, lexicographic | first | "path sorts later (final tie-break)" |
 
@@ -29,7 +29,10 @@ file's magic), never the extension: a JPEG renamed to `.png` is still class 2 an
 outranks a real `.jpg` on codec grounds. Video: ProRes / FFV1 / other lossless = 3; HEVC
 or H.264 that was not transcoded = 2; anything else, or transcoded = 1.
 
-Sidecar contents count at step 9, on top of the embedded score (capture date, GPS,
+Step 9 prefers the copy carrying the largest information set (embedded date, sidecar date,
+GPS, people/face tags, description, camera make), with the older richness score as a
+tie-break. Quality still decides first: a lower-resolution copy never wins on metadata
+alone. Sidecar contents count at step 9, on top of the embedded score (capture date, GPS,
 camera make, model, lens). Each sidecar file adds presence (+1: the copy carries curation
 someone kept), plus:
 
@@ -57,9 +60,12 @@ hints` (GPS, capture date - embedded or from a sidecar - people/face tags, descr
 or XMP rating/label/regions/keywords from a loser's sidecar). Takeout JSON and XMP
 sidecars are compared by parsed content, not path; unknown types (e.g. .aae) and
 unreadable files keep the conservative sidecar warning. Values both copies have but
-differ are listed separately under `metadata_conflicts` (counted in summary.txt)
-without changing the keeper. Merging those values into the keeper is opt-in (see D07);
-here they are only reported.
+differ are listed separately under `metadata_conflicts` (counted in summary.txt) and
+conflicting dates also get their own `date_conflicts` review list in `plan.json`,
+`summary.txt` and `report.html` without changing the keeper. Merging people/GPS/
+description and the chosen (earliest) date into `<keeper>.xmp` is opt-in via
+`--merge-metadata`; an edited sidecar is backed up byte-identically and `undo.py`
+restores it.
 
 ## Examples
 
@@ -94,9 +100,10 @@ here they are only reported.
 
 - Step 7 is group-level on purpose: a pairwise bitrate rule is not transitive and made the
   keeper depend on order.
-- Metadata is not merged into the keeper. When a duplicate has a capture date, GPS or
-  people/face tags the keeper lacks, the plan lists it under `metadata hints` for the user
-  to handle (opt-in merge is D07).
+- Metadata is merged only when `--merge-metadata` is asked for: people/face tags,
+  description, GPS and the earliest plausible date are written into `<keeper>.xmp`
+  (backed up/journaled, byte-identical undo); without the flag the plan only reports
+  `metadata hints`/`date_conflicts`.
 - "Camera original" relies on encoder tags; a stripped file cannot be told from an original.
 - Step 11 only recognises `(N)` counters; other bulk-copy renames still fall through to
   the path tie-break.

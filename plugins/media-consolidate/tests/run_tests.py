@@ -4789,6 +4789,13 @@ def main():
     _report_subprocess_failure("test_related_587.py", rel587)
     check(rel587.returncode == 0,
           "related actionable count in the dedup question (#587, test_related_587.py)")
+    ded590 = subprocess.run([sys.executable, "-I",
+                             os.path.join(ROOT, "tests", "test_dedup_590.py")],
+                            capture_output=True, text=True)
+    print(ded590.stdout, end="")
+    _report_subprocess_failure("test_dedup_590.py", ded590)
+    check(ded590.returncode == 0,
+          "dedup metadata/override end-to-end (#590, test_dedup_590.py)")
     sens601 = subprocess.run([sys.executable, "-I",
                               os.path.join(ROOT, "tests", "test_sensitive_forward_601.py")],
                              capture_output=True, text=True)
