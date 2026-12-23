@@ -107,3 +107,9 @@ restores it.
 - "Camera original" relies on encoder tags; a stripped file cannot be told from an original.
 - Step 11 only recognises `(N)` counters; other bulk-copy renames still fall through to
   the path tie-break.
+- Takeout JSON pairings are verified before keeper scoring, metadata hints and
+  `--merge-metadata` (#595): a JSON whose `photoTakenTime` contradicts the camera date
+  (> 14 h) is re-paired to a same-folder same-base-name sidecar matching the camera
+  instant or detached; a shared base-name family without >= 95% agreement over >= 5
+  camera-dated files is untrusted and its JSONs are detached from the plan members, so
+  they never feed `sidecar_score`, `metadata_hints`, `metadata_conflicts` or the merge.

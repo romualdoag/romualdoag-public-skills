@@ -4804,6 +4804,13 @@ def main():
     check(sens601.returncode == 0,
           "sensitive --gpu-provider/--hwaccel forwarding (#601, "
           "test_sensitive_forward_601.py)")
+    hyb598 = subprocess.run([sys.executable, "-I",
+                             os.path.join(ROOT, "tests", "test_hybrid_598.py")],
+                            capture_output=True, text=True)
+    print(hyb598.stdout, end="")
+    _report_subprocess_failure("test_hybrid_598.py", hyb598)
+    check(hyb598.returncode == 0,
+          "convert --hwaccel hybrid forwarding (#598, test_hybrid_598.py)")
     if shutil.which("ffmpeg") is None or shutil.which("exiftool") is None:
         print("SKIP: ffmpeg/exiftool not installed (needed for synthetic fixtures)")
         print("checks: %d, failures: %d" % (CHECKS, len(FAILS)))

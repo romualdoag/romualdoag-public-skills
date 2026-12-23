@@ -12,6 +12,15 @@ import subprocess
 import sys
 import time
 
+try:
+    import fcntl as _fcntl
+except ImportError:  # native Windows
+    _fcntl = None
+try:
+    import msvcrt as _msvcrt
+except ImportError:  # POSIX
+    _msvcrt = None
+
 JOURNAL = "journal.jsonl"
 MAPPING = "mapping.csv"
 # One shared terminal-status set: a convert record with any of these statuses
@@ -117,22 +126,50 @@ def read_journal(plan_dir):
     return out
 
 
+def _lock_journal(fd):
+    """Cross-process exclusive lock on the journal descriptor (hybrid CPU/GPU
+    worker pools share one journal and one lock). Best effort: a filesystem
+    without locking support falls back to the atomic O_APPEND write."""
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_EX)
+        elif _msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            _msvcrt.locking(fd, _msvcrt.LK_LOCK, 1)
+    except OSError:
+        pass
+
+
+def _unlock_journal(fd):
+    try:
+        if _fcntl is not None:
+            _fcntl.flock(fd, _fcntl.LOCK_UN)
+        elif _msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            _msvcrt.locking(fd, _msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+
+
 def append_journal(plan_dir, rec):
     """Append one record, durable before the caller mutates (WAL, #225).
 
-    Crash-safe: a single os.write on an O_APPEND descriptor (atomic for small
-    lines on POSIX/Windows, so pool workers can share the file) + fsync.
+    Crash-safe: a single os.write on an O_APPEND descriptor under one
+    exclusive lock (atomic for small lines on POSIX/Windows, so pool workers
+    and both hybrid pools can share the file) + fsync.
     """
     rec = dict(rec)
     rec.setdefault("time", now())
     blob = (json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     fd = os.open(os.path.join(plan_dir, JOURNAL), os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
     try:
+        _lock_journal(fd)
         view = memoryview(blob)
         while view:
             n = os.write(fd, view)
             view = view[n:]
         os.fsync(fd)
+        _unlock_journal(fd)
     finally:
         os.close(fd)
 

@@ -225,7 +225,10 @@ says so.
 
 **Hardware encoders** (`h264_nvenc`, `hevc_nvenc`, `h264_amf`, `h264_qsv`, `h264_vaapi`,
 `h264_videotoolbox` and HEVC pairs): opt-in since C-GPU (#181) via scan/apply
-`--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox` (CPU `off` is the default).
+`--hwaccel off|auto|hybrid|nvenc|amf|qsv|vaapi|videotoolbox` (CPU `off` is the default).
+`hybrid` (#598) runs CPU (`--jobs`) and GPU (`--gpu-jobs`) worker pools from one shared
+queue/journal/lock with optional `--hybrid-route large` (>=1920x1080 or >=100 MiB to GPU),
+same gates/fallback and per-item `hwaccel` in the journal; without a usable GPU it runs CPU-only.
 Auto-detection reads `ffmpeg -hwaccels` + `ffmpeg -encoders` (no GPU touched);
 any hardware failure falls back to CPU automatically and is journaled as a
 `hwaccel_fallback` warning — including a hardware encode below the severe
@@ -529,7 +532,7 @@ every output file, so `--progress off` is byte-identical.
 ### 6.2 apply (only after the user reviewed the plan)
 
 `apply.py PLAN_DIR/plan.json [--only ID,...] [--output replace|beside] [--backup-dir DIR]`
-`[--accept-growth] [--skip-growth-risk] [--quality-sample N] [--dry-run] [--limit N] [--ffmpeg PATH] [--ffprobe PATH] [--progress on|off] [--jobs N]`. Per item, in order
+`[--accept-growth] [--skip-growth-risk] [--quality-sample N] [--dry-run] [--limit N] [--ffmpeg PATH] [--ffprobe PATH] [--progress on|off] [--jobs N] [--hwaccel off|auto|hybrid|nvenc|amf|qsv|vaapi|videotoolbox] [--gpu-jobs N] [--hybrid-route off|large]`. Per item, in order
 (`--jobs N` converts N items in parallel processes; the journal, stdout and
 report files are still written in plan order, so every output is identical for
 any N; the in-process test seams apply only to `--jobs 1`):

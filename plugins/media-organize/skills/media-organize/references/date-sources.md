@@ -303,6 +303,21 @@ camera left on another zone. The implied offset is appended to the flag
 (`camera clock - photoTakenTime = +04:00 (a trip abroad? not verifiable)`) so the user can
 approve it quickly. Never guess.
 
+## Sidecar pairing verification (#595)
+
+A Takeout JSON is only trusted when it plausibly belongs to the file. With a camera date
+(EXIF `DateTimeOriginal` or Apple `Keys:CreationDate`), the paired `photoTakenTime` must
+agree within 14 h (a UTC/local offset can be up to 14 h, so a larger gap is a
+contradiction). On a contradiction the same folder's same-base-name sidecars are searched
+for one matching the camera instant within 1 s at a whole/half-hour offset; a unique match
+re-pairs the sidecar and is reported as re-paired. Same-base-name families (counter
+variants) are judged from their camera-dated files: without a camera date, counter pairing
+is only trusted when at least 5 camera-dated files agree >= 95%; otherwise the JSON is
+detached (untrusted, unclaimed) and the file goes to review with an `uncorroborated:` flag
+instead of being dated by it. An untrusted JSON is never read for GPS/people either.
+Summary reports verified / re-paired / untrusted / unclaimed JSON counts; `plan.json`
+carries `takeout_verification` and each group's `takeout_verdict`.
+
 ## Order inside one second
 
 sub-seconds (EXIF SubSec or Pixel ms) > Apple BurstUUID > Apple RunTime >

@@ -185,7 +185,7 @@ keeper lacks; sidecars compare parsed content, not paths - by default the data i
 offer `--merge-metadata`, below), `metadata conflicts` (differing values recorded without
 changing the keeper), `date conflicts` (keeper vs duplicate dates listed separately in
 `plan.json` `date_conflicts` and `report.html`), `aliases` (same physical file seen through
-another path, counted once) and `skipped` files.
+another path, counted once) and `skipped` files. Takeout JSON pairings are verified before keeper scoring/hints/merge: a JSON contradicting the camera date (> 14 h) is re-paired to a same-folder same-base-name sidecar matching the camera instant or detached; a shared base-name family without >= 95% agreement (>= 5 camera-dated files) is untrusted, so its JSONs are detached and never feed `sidecar_score`, metadata hints or `--merge-metadata` (summary reports re-paired/untrusted/unclaimed counts).
 The keeper ranking prefers the largest information set after quality (embedded date, sidecar
 date, GPS, people, description, camera make) before name/path, and the earliest plausible
 date including sidecar dates; quality still wins (a lower-resolution copy never wins on

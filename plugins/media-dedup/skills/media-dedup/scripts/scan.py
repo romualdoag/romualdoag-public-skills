@@ -1092,6 +1092,13 @@ def describe(u, meta):
         "sidecar_score": 0, "sidecar_date": False, "sidecar_geo": False,
         "sidecar_people": False,
     })
+    describe_sidecars(u)
+
+
+def describe_sidecars(u):
+    """Recompute the sidecar-derived fields of one unit (keeper scoring, hints,
+    metadata merge). Called again after Takeout pairing verification (#595)
+    detaches an untrusted JSON, so no score/date/GPS/people comes from it."""
     sc_score, sc_date, sc_geo, sc_people = sidecar_flags(u["sidecars"])
     sc_time = sidecar_time(u["sidecars"])
     u.update({"sidecar_score": sc_score, "sidecar_date": sc_date, "sidecar_geo": sc_geo,
@@ -3396,6 +3403,18 @@ def _main():
               f"(> {LIVE_MAX_S:g} s, unknown duration, ambiguous stem or Live ID) - "
               f"units of their own", file=sys.stderr)
         units.sort(key=pathkey)  # newcomers appended unsorted
+    # #595: verify every Takeout JSON pairing (camera date vs photoTakenTime,
+    # same-folder same-base-name re-pairing, per-family agreement rate). An
+    # untrusted JSON is detached from its unit and its sidecar fields are
+    # recomputed, so keeper scoring, metadata hints and --merge-metadata never
+    # trust a sidecar that failed verification.
+    folder_jsons = defaultdict(list)
+    for _r, _p, _s, _m in files:
+        if str(_p).lower().endswith(".json"):
+            folder_jsons[os.path.dirname(_p)].append(_p)
+    tstats = ml.verify_takeout_pairings(units, meta, folder_jsons, organize=False)
+    for u in units:
+        describe_sidecars(u)
     t_phase["metadata"] = _now() - t0
     n_img = sum(u["kind"] == "image" for u in units)
     n_vid = sum(u["kind"] == "video" for u in units)
@@ -4131,6 +4150,10 @@ def _main():
             "skipped": [{"path": p, "reason": r} for p, r in skipped],
             "files": {u["path"]: [u["size"], u["mtime"]]
                       for u in units if u["path"] not in dropped_units}}
+    if tstats["json_total"] or tstats["repaired"] or tstats["untrusted"]:
+        plan["takeout_verification"] = {k: tstats[k] for k in
+                                        ("verified", "repaired", "untrusted",
+                                         "unclaimed_json", "judged", "agreed")}
     if a["include_takeout_trash"]:
         plan["scan_options"]["include_takeout_trash"] = True
     if trash_info["folders"]:
@@ -4210,6 +4233,9 @@ def _main():
              f"skipped: {len(skipped)} (cloud placeholders / still syncing)",
              f"takeout: {tq['cross_matched']} cross-part + {tq['own_title_matched']} own-folder title attached, "
              f"{tq['cross_ambiguous']} ambiguous (P4, left unattached)",
+             f"takeout verification: {tstats['verified']} verified, {tstats['repaired']} re-paired, "
+             f"{tstats['untrusted']} untrusted (ignored: no date/GPS/people taken from them), "
+             f"{tstats['unclaimed_json']} unclaimed json(s)",
              f"workers: {a['workers']} (process pool; --jobs 1 runs the same steps serially)",
              f"phase timings (s): " + ", ".join(f"{k} {t_phase.get(k, 0.0):.1f}"
                                                 for k in ("walk", "metadata", "exact", "features",

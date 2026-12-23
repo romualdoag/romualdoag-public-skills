@@ -4267,6 +4267,13 @@ def main():
                              capture_output=True, text=True)
     print(minskip.stdout, end="")
     fails += minskip.returncode != 0
+    mispair = subprocess.run([sys.executable, "-I",
+                              os.path.join(ROOT, "tests", "test_takeout_mispair_595.py")],
+                             capture_output=True, text=True)
+    print(mispair.stdout, end="")
+    if mispair.returncode != 0:
+        print(mispair.stderr, end="")
+    fails += mispair.returncode != 0
     print(f"\n{fails} failure(s)   workdir: {w}")
     sys.exit(1 if fails else 0)
 

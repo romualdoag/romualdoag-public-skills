@@ -234,6 +234,17 @@ shows those numbers and asks whether to accept the defaults, accept growth
 skip the convert stage (`skip convert --reason ...`). `space_forecast` and
 `space_plan.py` use the forecast for the output estimate (range and rejection
 risk; old plans without it keep the source-size fallback).
+Hybrid CPU/GPU (#598): `scan`/`rescan convert --hwaccel hybrid` records the
+mode in the plan settings (forecast line states the GPU size/quality trade-off,
+NVENC median 2.4x vs CPU ~2.0x); `dry-run/apply convert --hwaccel hybrid
+[--gpu-jobs N] [--hybrid-route large]` forwards the flags to media-convert's
+apply (`--gpu-jobs`/`--hybrid-route` are apply-only: refused on scan with exit
+2; recorded in `dry_run_opts`, reused on apply). CPU `--jobs` and GPU
+`--gpu-jobs` workers pull from one shared queue/journal/lock; `--hybrid-route
+large` sends >= 1080p/100 MiB items to GPU, small ones to CPU; each item keeps
+the same quality gates and CPU fallback, journal records its backend, resume and
+undo are the same as single-backend, and without a usable GPU the run is
+CPU-only. The stage question offers hybrid and states that trade-off.
 Apply defaults are the recorded ones (replace, AAC, keep interlace, warn);
 backup goes to `media-convert-backup/` next to `DEST`. Space estimate:
 planned bytes + 2x the largest item + 1 GiB margin. A completed apply with

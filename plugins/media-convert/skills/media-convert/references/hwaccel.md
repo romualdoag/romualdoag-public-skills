@@ -99,6 +99,27 @@ similar metric. Compare with `quality.csv` (`encoder` column) before
 recommending `--hwaccel` for a library: same source, `--hwaccel off` vs the
 backend, wall time + `out_size` + SSIM/PSNR.
 
+## Hybrid CPU/GPU (`--hwaccel hybrid`, #598)
+
+`--hwaccel hybrid` is an opt-in run-level mode for `apply.py` (also recorded
+by `scan.py --hwaccel hybrid` in the plan settings): CPU workers (`--jobs N`,
+default 1) and GPU workers (`--gpu-jobs N`, default 1) pull items from ONE
+shared queue and write ONE journal under ONE lock. The GPU pool resolves the
+first available backend (`auto` order) per item; each item keeps the same
+quality gates and CPU fallback as a single-backend run, and the journal's
+`hwaccel` field records the backend actually used (`off` for a CPU-routed item
+or a CPU fallback, otherwise the backend name). `--hybrid-route large` is the
+optional routing rule: items with >= 1920x1080 frames (or a source >= 100 MiB)
+go to the GPU pool, small ones to the CPU pool; `off` (default) lets either
+pool take the next item from the shared queue. Without a usable GPU backend the
+run behaves exactly as a CPU-only run (all items on CPU with `--jobs` workers).
+Hybrid resume and undo are the same as a single-backend run (the journal is
+written in plan order; done/kept items are skipped, interrupted items follow the
+same WAL/undo rules). Trade-off: GPU items encode faster but can be larger
+(NVENC field median 2.4x vs CPU ~2.0x) and quality mapping stays PROVISIONAL;
+the growth forecast line and the consolidate stage question state that
+trade-off. `--gpu-jobs`/`--hybrid-route` require `--hwaccel hybrid`.
+
 ## CI
 
 Runners have no GPU: CI stays CPU-only. The plugin test suite (not installed

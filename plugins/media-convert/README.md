@@ -35,7 +35,8 @@ Opções avançadas (tabela completa em `skills/media-convert/SKILL.md`): `--pro
 `--sdr-copy` (planejado, sem efeito ainda: registrado no plano), `--progress off`, `--quality-sample N`,
 `--accept-growth`, `--skip-growth-risk`, `--jobs N`, `--only ID,...` / `--limit N`, `--max-new-bytes SIZE` (lote),
 `--release-backup PLAN_DIR` (libera backups; passo separado, dry-run + token), `--allow-warned`,
-`--hwaccel off|auto|nvenc|amf|qsv|vaapi|videotoolbox`
+`--hwaccel off|auto|hybrid|nvenc|amf|qsv|vaapi|videotoolbox` (`hybrid`: pools CPU `--jobs` +
+GPU `--gpu-jobs` numa fila, `--hybrid-route large` opcional, mesmo fallback/gates)
 (opt-in: GPU com fallback automático para CPU; matriz de instalação em
 `skills/media-convert/references/hwaccel.md`).
 

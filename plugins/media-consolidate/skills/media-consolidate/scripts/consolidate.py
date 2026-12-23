@@ -145,7 +145,7 @@ ALLOWLIST = {
     "convert": {"--profile", "--output", "--ac3", "--deinterlace", "--recompress",
                 "--preset", "--crf", "--min-saving", "--include-revisar",
                 "--jobs", "--exclude-list", "--accept-growth", "--skip-growth-risk",
-                "--hwaccel",
+                "--hwaccel", "--gpu-jobs", "--hybrid-route",
                 "--incremental", "--since", "--state-file"},
 }
 # Never forwarded to a sibling apply/scan (our own --confirm/--apply govern that).
@@ -159,7 +159,7 @@ DENYLIST = {"--purge-quarantine", "--yes", "--confirm", "--no-backup", "--force"
 OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "--disposition",
                   "--tiers", "--mock", "--profile", "--output", "--ac3",
                   "--deinterlace", "--preset", "--crf", "--min-saving",
-                  "--hwaccel", "--gpu-provider",
+                  "--hwaccel", "--gpu-provider", "--gpu-jobs", "--hybrid-route",
                   "--reference", "--min-age", "--tz", "--dest", "--work",
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
                   "--to", "--confirm", "--reason", "--ocr", "--takeout-trash",
@@ -1630,7 +1630,11 @@ def convert_growth_lines(plan, accept_growth=False, skip_growth_risk=False):
                 _gil(e.get("out_bytes", 0)), _gil(e.get("low_bytes", 0)),
                 _gil(e.get("high_bytes", 0)), e.get("factor", 1.0),
                 e.get("low", 1.0), e.get("high", 1.0)))
-    if fc.get("hwaccel") and fc.get("hwaccel") != "off":
+    if fc.get("hwaccel") == "hybrid":
+        lines.append("  hybrid encode: CPU + GPU pools share one queue; GPU-routed items use "
+                     "hardware encoding (higher size/quality trade-off, NVENC field median "
+                     "2.4x vs CPU ~2.0x); --gpu-jobs N and --hybrid-route large control it")
+    elif fc.get("hwaccel") and fc.get("hwaccel") != "off":
         lines.append("  hardware encode (%s): higher growth assumed (NVENC field median 2.4x vs CPU ~2.0x)"
                      % fc["hwaccel"])
     n = fc.get("reject_candidates", 0)
@@ -3908,7 +3912,8 @@ APPLY_ONLY_OPTS = {
               "--merge-metadata", "--keeper-overrides", "--keeper-override"},
     "organize": set(),
     "sensitive": {"--disposition", "--tiers"},
-    "convert": {"--only", "--accept-growth", "--skip-growth-risk"},
+    "convert": {"--only", "--accept-growth", "--skip-growth-risk",
+                "--gpu-jobs", "--hybrid-route"},
 }
 # Options valid on both the sibling scan and its dry-run/apply (#596: convert
 # --jobs probes N files on scan and converts N items on dry-run/apply; #597:
@@ -4913,9 +4918,9 @@ def do_scan_sibling(state, stage, extra_opts):
     cfg = state["config"]
     check_stage_opts(stage, extra_opts)
     if stage == "convert":
-        # #597: apply-only options are never forwarded to the scan; refuse
-        # them explicitly instead of silently dropping them.
-        for bad in ("--accept-growth", "--skip-growth-risk"):
+        # #597/#598: apply-only options are never forwarded to the scan;
+        # refuse them explicitly instead of silently dropping them.
+        for bad in ("--accept-growth", "--skip-growth-risk", "--gpu-jobs", "--hybrid-route"):
             if bad in extra_opts or any(o.startswith(bad + "=") for o in extra_opts):
                 eprint("%s is only supported on `dry-run convert` (apply option)" % bad)
                 sys.exit(EXIT_USAGE)

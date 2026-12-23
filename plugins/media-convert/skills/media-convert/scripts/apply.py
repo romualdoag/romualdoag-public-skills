@@ -1778,11 +1778,20 @@ def parse_args(argv):
                     help="stderr progress counters (i/N per item, %% intra-encode, phase heartbeats); 'off' silences stderr, journal/stdout identical either way")
     ap.add_argument("--jobs", type=int, default=1, metavar="N",
                     help="convert N items in parallel processes (default 1 = serial); outputs identical for any N")
+    ap.add_argument("--gpu-jobs", type=int, default=1, metavar="N",
+                    help="--hwaccel hybrid: GPU worker count (default 1); CPU workers use --jobs")
+    ap.add_argument("--hybrid-route", choices=["off", "large"], default="off",
+                    help="--hwaccel hybrid: route large frames (>=1080p or >=100 MiB source) to "
+                         "GPU and small ones to CPU; off = one shared queue for both pools")
     a = ap.parse_args(argv)
     if a.jobs is None:
         a.jobs = 1
     if a.jobs < 1:
         ap.error("--jobs must be >= 1")
+    if a.gpu_jobs is None:
+        a.gpu_jobs = 1
+    if a.gpu_jobs < 1:
+        ap.error("--gpu-jobs must be >= 1")
     if a.max_new_bytes is not None and a.max_new_bytes < 0:
         ap.error("--max-new-bytes must be >= 0")
     return a
@@ -1907,9 +1916,13 @@ def _apply_worker(payload, item):
     item's `committing` intention, so the worker never touches the journal:
     commit() skips re-emitting (wal_covered) and only the terminal record is
     returned. Test seams are off (hooks None): HOOKS apply only to --jobs 1.
+    `payload["hwaccel"]` (hybrid pools only) forces this worker's backend:
+    a backend name for the GPU pool, "off" for the CPU pool.
     """
     import argparse as _argparse
     a = _argparse.Namespace(**payload["args"])
+    if payload.get("hwaccel") is not None:
+        a.hwaccel = payload["hwaccel"]
     st = payload["settings"]
     ctx = {"plan": payload["plan"], "settings": st, "args": a, "dry": payload["dry"],
            "plan_dir": payload["plan_dir"], "ffmpeg": payload["ffmpeg"],
@@ -1928,6 +1941,154 @@ def _apply_worker(payload, item):
         rec = {"op": "convert", "id": item["id"], "src": src, "status": "failed",
                "failures": [repr(e)]}
     return rec
+
+
+# --------------------------------------------------------------------------- hybrid CPU/GPU (CONV-HYBRID #598)
+# `--hwaccel hybrid` runs two worker pools (CPU `--jobs`, GPU `--gpu-jobs`)
+# pulling items from ONE shared queue, writing ONE journal under ONE lock.
+# Each item is routed to a pool (optional `--hybrid-route large`: large frames
+# to GPU, small to CPU; off = any pool takes the next item), keeps the same
+# quality gates and CPU fallback as a single-backend run, and records its
+# backend in the journal (`hwaccel`: backend name or "off"). Without a usable
+# GPU backend the run behaves exactly as CPU-only.
+HYBRID_GPU_MIN_PIXELS = 1920 * 1080
+HYBRID_GPU_MIN_BYTES = 100 * 1024 * 1024
+
+
+def hybrid_route(item, route):
+    """'gpu'/'cpu' for --hybrid-route large, else None (any pool may take it)."""
+    if route != "large":
+        return None
+    v = item.get("video") or {}
+    try:
+        w = int(v.get("width") or 0)
+        h = int(v.get("height") or 0)
+    except (TypeError, ValueError):
+        w = h = 0
+    if w * h >= HYBRID_GPU_MIN_PIXELS:
+        return "gpu"
+    try:
+        size = int(item.get("size") or 0)
+    except (TypeError, ValueError):
+        size = 0
+    return "gpu" if size >= HYBRID_GPU_MIN_BYTES else "cpu"
+
+
+def hybrid_item_backend(item, gpu_backend, route):
+    """Backend for one item in a serial/budget hybrid run: GPU backend for GPU
+    items, None (CPU) for CPU items. Without a GPU backend everything is CPU."""
+    if gpu_backend is None:
+        return None
+    return gpu_backend if hybrid_route(item, route) != "cpu" else None
+
+
+def _ctx_with_backend(ctx, backend):
+    """Copy of ctx whose args force `backend` (None -> explicit CPU 'off')."""
+    import argparse as _argparse
+    args = _argparse.Namespace(**vars(ctx["args"]))
+    args.hwaccel = backend or "off"
+    out = dict(ctx)
+    out["args"] = args
+    return out
+
+
+def _hybrid_pools(payload, runnable, gpu_backend, cpu_workers, gpu_workers, route):
+    """Run `runnable` on a CPU pool and a GPU pool pulling from ONE queue.
+
+    Returns results in plan order (None where a pool failure left the item
+    unprocessed, so the caller can retry it serially). Both pools share the
+    parent's journal (one lock in convio.append_journal); terminal records are
+    written by the parent in plan order after the run, like the single-pool
+    path, so the journal is identical for any worker counts.
+    """
+    from collections import deque
+    import concurrent.futures as cf
+    results = [None] * len(runnable)
+    if not runnable:
+        return results
+    gpu_pool = cf.ProcessPoolExecutor(max_workers=gpu_workers, initializer=_ignore_sigint)
+    cpu_pool = cf.ProcessPoolExecutor(max_workers=cpu_workers, initializer=_ignore_sigint)
+    payload_gpu = dict(payload, hwaccel=gpu_backend)
+    payload_cpu = dict(payload, hwaccel="off")
+    pending = deque(range(len(runnable)))
+    gpu_slots, cpu_slots = gpu_workers, cpu_workers
+    inflight = {}  # future -> (position, "gpu"|"cpu")
+
+    def submit(pos, which):
+        nonlocal gpu_slots, cpu_slots
+        pool = gpu_pool if which == "gpu" else cpu_pool
+        pay = payload_gpu if which == "gpu" else payload_cpu
+        fut = pool.submit(_apply_worker, pay, runnable[pos])
+        inflight[fut] = (pos, which)
+        if which == "gpu":
+            gpu_slots -= 1
+        else:
+            cpu_slots -= 1
+
+    def choose(pos):
+        want = hybrid_route(runnable[pos], route)
+        if want == "gpu":
+            return "gpu" if gpu_slots > 0 else None
+        if want == "cpu":
+            return "cpu" if cpu_slots > 0 else None
+        if gpu_slots > 0:
+            return "gpu"
+        if cpu_slots > 0:
+            return "cpu"
+        return None
+
+    def shutdown(cancel=False):
+        for pool in (gpu_pool, cpu_pool):
+            try:
+                if cancel:
+                    pool.shutdown(wait=False, cancel_futures=True)
+                else:
+                    pool.shutdown(wait=True)
+            except Exception:
+                pass
+
+    cancelled = False
+    try:
+        while pending or inflight:
+            filled = True
+            while filled and pending:
+                filled = False
+                for i, pos in enumerate(pending):
+                    which = choose(pos)
+                    if which is not None:
+                        submit(pos, which)
+                        del pending[i]
+                        filled = True
+                        break
+            if not inflight:
+                break
+            done, _ = cf.wait(list(inflight), timeout=_RESULT_POLL_S,
+                              return_when=cf.FIRST_COMPLETED)
+            for fut in done:
+                pos, which = inflight.pop(fut)
+                try:
+                    results[pos] = fut.result()
+                except Exception as e:
+                    results[pos] = {"op": "convert", "id": runnable[pos]["id"],
+                                    "src": runnable[pos]["src"], "status": "failed",
+                                    "failures": [repr(e)]}
+                    raise
+                if which == "gpu":
+                    gpu_slots += 1
+                else:
+                    cpu_slots += 1
+    except KeyboardInterrupt:
+        cancelled = True
+        shutdown(cancel=True)
+        raise
+    except Exception:
+        cancelled = True
+        shutdown(cancel=True)
+        return results
+    finally:
+        if not cancelled:
+            shutdown(cancel=False)
+    return results
 
 
 # --------------------------------------------------------------------------- write-ahead journal (WAL, #225)
@@ -2241,6 +2402,13 @@ def main(argv=None):
     if a.output and a.output != st["output"]:
         print("REFUSED: plan was made with --output %s; targets depend on it, run scan again" % st["output"], file=sys.stderr)
         return 2
+    want_hw = a.hwaccel or st.get("hwaccel") or hw.OFF
+    if a.hybrid_route != "off" and want_hw != hw.HYBRID:
+        print("--hybrid-route requires --hwaccel hybrid", file=sys.stderr)
+        return 2
+    if a.gpu_jobs != 1 and want_hw != hw.HYBRID:
+        print("--gpu-jobs requires --hwaccel hybrid", file=sys.stderr)
+        return 2
     ffmpeg = a.ffmpeg or os.environ.get("MEDIA_CONVERT_FFMPEG") or "ffmpeg"
     ffprobe = a.ffprobe or os.environ.get("MEDIA_CONVERT_FFPROBE") or "ffprobe"
     for tool in (ffmpeg, ffprobe, "exiftool"):
@@ -2292,6 +2460,25 @@ def main(argv=None):
             log("note: --max-new-bytes is a budget for --apply; dry-run lists every candidate")
         else:
             jobs = 1  # a budgeted run must stop between items, one at a time
+    hybrid_gpu = None
+    hybrid_mode = False
+    if want_hw == hw.HYBRID:
+        seam_gpu = os.environ.get("MEDIA_CONVERT_HYBRID_GPU_BACKEND")
+        if seam_gpu == "none":
+            hybrid_gpu = None  # test seam: simulate a machine without a usable GPU
+        elif seam_gpu in hw.BACKENDS:
+            hybrid_gpu = seam_gpu
+        else:
+            hybrid_gpu = hw.resolve_hybrid(ffmpeg, "compat") or \
+                hw.resolve_hybrid(ffmpeg, "hevc")
+        if hybrid_gpu is None:
+            log("hybrid: no usable GPU backend on this machine - running CPU only")
+            a.hwaccel = hw.OFF  # behave exactly as a CPU-only single-backend run
+        else:
+            hybrid_mode = True
+            log("hybrid: GPU backend %s with %d GPU worker(s), %d CPU worker(s)%s"
+                % (hybrid_gpu, a.gpu_jobs, jobs,
+                   ", routing large frames to GPU" if a.hybrid_route == "large" else ""))
     ctx["hooks"] = HOOKS  # serial seams; pool workers rebuild their own ctx with hooks None
     # Shared triage (WAL, #225): the same --limit, skipped-done and
     # committing rules for the serial loop and for Phase A, in plan order.
@@ -2386,11 +2573,16 @@ def main(argv=None):
     # drain so the seam fires there too (a mid-item os._exit in the serial
     # loop would skip the pool entirely and never leave a worker tmp).
     kill_mid = (os.environ.get("MEDIA_CONVERT_APPLY_KILL_MID") or "").strip() or None
-    if jobs == 1:
+    if hybrid_mode and kill_mid:
+        a.hwaccel = hybrid_gpu or hw.OFF  # seam path: single pool keeps kill_mid working
+        hybrid_mode = False
+    budget = a.max_new_bytes if not dry else None
+    if hybrid_mode and budget is None:
+        serial = False  # two pools (CPU + GPU), one shared queue
+    elif jobs == 1:
         serial = kill_mid is None
     else:
         serial = False
-    budget = a.max_new_bytes if not dry else None
     used_bytes = 0
     budget_stopped = False
     try:
@@ -2407,7 +2599,11 @@ def main(argv=None):
                     elog("[apply %d/%d] [%s] start %s %s" % (shown_n, len(todo), item["id"], item["class"], item["rule"]))
                 log("[%s] %s %s (%s)" % (item["id"], item["class"], item["src"], item["rule"]))
                 try:
-                    rec = process(ctx, item)
+                    if hybrid_mode:
+                        be = hybrid_item_backend(item, hybrid_gpu, a.hybrid_route)
+                        rec = process(_ctx_with_backend(ctx, be), item)
+                    else:
+                        rec = process(ctx, item)
                 except Exception as e:  # never leave a half state silent: journal and go on
                     rec = {"op": "convert", "id": item["id"], "src": item["src"], "status": "failed", "failures": [repr(e)]}
                 counts[rec["status"]] = counts.get(rec["status"], 0) + 1
@@ -2435,78 +2631,103 @@ def main(argv=None):
                        "logs": os.path.join(plan_dir, "logs"), "allowlist": par.load_allowlist(),
                        "progress": prog_on, "covered": sorted(covered),
                        "tmp_info": tmp_info}
-            pool = _pool(jobs if runnable else 1)
-            results = []
-            try:
-                if runnable:
-                    if pool is None:
-                        pool = _pool(2)  # KILL_MID with --jobs 1 still needs a worker to die mid-encode on
-                    futs = [pool.submit(_apply_worker, payload, it) for it in runnable]
-                    # ...drained in submission (plan) order: journal, stdout and
-                    # the report files below are identical for any --jobs.
-                    ids = [it["id"] for it in runnable]
-                    watch_tmp = None
-                    if kill_mid:
-                        watch_item = next((it for it in runnable if it["id"].startswith(kill_mid)), None)
-                        if watch_item is not None:
-                            watch_tmp = (tmp_info.get(watch_item["id"]) or {}).get("tmp")
-                    for pos, f in enumerate(futs):
-                        # WAL2 (#291): kill while the watched item is still
-                        # encoding - mid-item, before its terminal. Only the
-                        # slice waiting on THAT future can fire, so a prefix
-                        # matching a later item still dies during it. #322:
-                        # ready only once the watched item's tmp exists (the
-                        # worker may still be hashing the source when
-                        # fut.running() turns true).
-                        want_mid = (kill_mid and any(
-                            i.startswith(kill_mid) for i in ids[pos:]))
-                        ready = ((lambda p=watch_tmp: os.path.exists(p))
-                                 if want_mid and watch_tmp else None)
+            if hybrid_mode:
+                results = _hybrid_pools(payload, runnable, hybrid_gpu, jobs,
+                                        a.gpu_jobs, a.hybrid_route)
+                missing = [i for i, r in enumerate(results) if r is None]
+                if missing:
+                    elog("apply: hybrid pool failed, retrying the remaining %d item(s) "
+                         "serially" % len(missing))
+                    worker_ctx = {"plan": plan, "settings": st, "args": a, "dry": dry,
+                                  "plan_dir": plan_dir, "ffmpeg": ffmpeg, "ffprobe": ffprobe,
+                                  "logs": os.path.join(plan_dir, "logs"),
+                                  "allowlist": par.load_allowlist(), "progress": prog_on,
+                                  "hooks": None, "wal_covered": set(covered),
+                                  "tmp_info": tmp_info,
+                                  "bwdif": lambda item, sv: item["class"] == "reencode" and
+                                  cl.is_interlaced(sv) and st["deinterlace"] == "bwdif"}
+                    for i in missing:
+                        item = runnable[i]
+                        be = hybrid_item_backend(item, hybrid_gpu, a.hybrid_route)
                         try:
-                            results.append(_pool_result(f, kill_mid if want_mid else None, ready))
-                        except Exception as e:  # a dead pool never loses an item silently
-                            results.append({"op": "convert", "id": runnable[len(results)]["id"],
-                                                 "src": runnable[len(results)]["src"],
-                                                 "status": "failed", "failures": [repr(e)]})
-                            try:
-                                pool.shutdown(wait=False, cancel_futures=True)
-                            except Exception:
-                                pass
-                            pool = None
-                            break
-                    if pool is None and len(results) < len(runnable):
-                        elog("apply: pool failed, retrying the remaining %d item(s) serially" %
-                             (len(runnable) - len(results)))
-                        worker_ctx = {"plan": plan, "settings": st, "args": a, "dry": dry,
-                                      "plan_dir": plan_dir, "ffmpeg": ffmpeg, "ffprobe": ffprobe,
-                                      "logs": os.path.join(plan_dir, "logs"),
-                                      "allowlist": par.load_allowlist(), "progress": prog_on,
-                                      "hooks": None, "wal_covered": set(covered),
-                                      "tmp_info": tmp_info,
-                                      "bwdif": lambda item, sv: item["class"] == "reencode" and
-                                      cl.is_interlaced(sv) and st["deinterlace"] == "bwdif"}
-                        for item in runnable[len(results):]:
-                            try:
-                                rec = process(worker_ctx, item)
-                            except Exception as e:
-                                rec = {"op": "convert", "id": item["id"], "src": item["src"],
-                                       "status": "failed", "failures": [repr(e)]}
-                            results.append(rec)
-            except KeyboardInterrupt:
-                # Ctrl+C mid-batch: never wait for the batch to drain; cancel
-                # it so the run exits 130 at once (workers ignore SIGINT and
-                # finish their item alone; the journal keeps the intentions
-                # plus what Phase C wrote).
+                            rec = process(_ctx_with_backend(worker_ctx, be), item)
+                        except Exception as e:
+                            rec = {"op": "convert", "id": item["id"], "src": item["src"],
+                                   "status": "failed", "failures": [repr(e)]}
+                        results[i] = rec
+            else:
+                pool = _pool(jobs if runnable else 1)
+                results = []
                 try:
+                    if runnable:
+                        if pool is None:
+                            pool = _pool(2)  # KILL_MID with --jobs 1 still needs a worker to die mid-encode on
+                        futs = [pool.submit(_apply_worker, payload, it) for it in runnable]
+                        # ...drained in submission (plan) order: journal, stdout and
+                        # the report files below are identical for any --jobs.
+                        ids = [it["id"] for it in runnable]
+                        watch_tmp = None
+                        if kill_mid:
+                            watch_item = next((it for it in runnable if it["id"].startswith(kill_mid)), None)
+                            if watch_item is not None:
+                                watch_tmp = (tmp_info.get(watch_item["id"]) or {}).get("tmp")
+                        for pos, f in enumerate(futs):
+                            # WAL2 (#291): kill while the watched item is still
+                            # encoding - mid-item, before its terminal. Only the
+                            # slice waiting on THAT future can fire, so a prefix
+                            # matching a later item still dies during it. #322:
+                            # ready only once the watched item's tmp exists (the
+                            # worker may still be hashing the source when
+                            # fut.running() turns true).
+                            want_mid = (kill_mid and any(
+                                i.startswith(kill_mid) for i in ids[pos:]))
+                            ready = ((lambda p=watch_tmp: os.path.exists(p))
+                                     if want_mid and watch_tmp else None)
+                            try:
+                                results.append(_pool_result(f, kill_mid if want_mid else None, ready))
+                            except Exception as e:  # a dead pool never loses an item silently
+                                results.append({"op": "convert", "id": runnable[len(results)]["id"],
+                                                     "src": runnable[len(results)]["src"],
+                                                     "status": "failed", "failures": [repr(e)]})
+                                try:
+                                    pool.shutdown(wait=False, cancel_futures=True)
+                                except Exception:
+                                    pass
+                                pool = None
+                                break
+                        if pool is None and len(results) < len(runnable):
+                            elog("apply: pool failed, retrying the remaining %d item(s) serially" %
+                                 (len(runnable) - len(results)))
+                            worker_ctx = {"plan": plan, "settings": st, "args": a, "dry": dry,
+                                          "plan_dir": plan_dir, "ffmpeg": ffmpeg, "ffprobe": ffprobe,
+                                          "logs": os.path.join(plan_dir, "logs"),
+                                          "allowlist": par.load_allowlist(), "progress": prog_on,
+                                          "hooks": None, "wal_covered": set(covered),
+                                          "tmp_info": tmp_info,
+                                          "bwdif": lambda item, sv: item["class"] == "reencode" and
+                                          cl.is_interlaced(sv) and st["deinterlace"] == "bwdif"}
+                            for item in runnable[len(results):]:
+                                try:
+                                    rec = process(worker_ctx, item)
+                                except Exception as e:
+                                    rec = {"op": "convert", "id": item["id"], "src": item["src"],
+                                           "status": "failed", "failures": [repr(e)]}
+                                results.append(rec)
+                except KeyboardInterrupt:
+                    # Ctrl+C mid-batch: never wait for the batch to drain; cancel
+                    # it so the run exits 130 at once (workers ignore SIGINT and
+                    # finish their item alone; the journal keeps the intentions
+                    # plus what Phase C wrote).
+                    try:
+                        if pool is not None:
+                            pool.shutdown(wait=False, cancel_futures=True)
+                            pool = None
+                    except Exception:
+                        pass
+                    raise
+                finally:
                     if pool is not None:
-                        pool.shutdown(wait=False, cancel_futures=True)
-                        pool = None
-                except Exception:
-                    pass
-                raise
-            finally:
-                if pool is not None:
-                    pool.shutdown(wait=True)
+                        pool.shutdown(wait=True)
             # Phase C (parent, plan order): the same lines the serial loop prints,
             # in the same order; the journal grows in plan order too.
             for item, rec in zip(runnable, results):

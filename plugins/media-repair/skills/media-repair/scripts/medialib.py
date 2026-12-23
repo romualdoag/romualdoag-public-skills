@@ -1400,6 +1400,299 @@ def takeout_title_matches(media_basename, title):
     return _takeout_fold(media_basename) == _takeout_fold(title)
 
 
+# --------------------------------------- Takeout pairing verification (#595) ----
+# A Takeout sidecar is only trusted when it plausibly belongs to the file. With a
+# camera date (EXIF DateTimeOriginal / Apple Keys:CreationDate), the paired JSON's
+# photoTakenTime must agree within 14 h (a UTC/local offset can be up to 14 h, so a
+# larger gap is a contradiction). On a contradiction, the same folder's same
+# base-name sidecars are searched for one that matches the camera instant within 1 s
+# at a whole/half-hour offset, and the pairing is repaired (reported). Same-base-name
+# families (counter variants) are judged as a group from their camera-dated files:
+# without a camera date, counter pairing is only trusted when >= 5 camera-dated
+# files agree >= 95%; otherwise the JSON is detached and the file goes to review
+# instead of being dated by it. An untrusted JSON is never read for GPS/people or
+# keeper scoring either: shared by organize (dates, JSON move) and dedup (keeper
+# scoring, metadata hints, merge).
+TAKEOUT_AGREE_TOL_S = 14 * 3600
+TAKEOUT_REPAIR_TOL_S = 1
+TAKEOUT_FAMILY_MIN_SAMPLES = 5
+TAKEOUT_FAMILY_TRUST_RATE = 0.95
+_TAKEOUT_COUNTER_TAIL_RE = re.compile(r"\s*\(\d+\)$")
+_TAKEOUT_COUNTER_STEM_RE = re.compile(r"^(?P<core>.*?)(?:\s*\(\d+\))$")
+
+
+def takeout_family_key(name):
+    """Base-name family key shared by counter variants of one media name:
+    `IMG(1).jpg`, `IMG.jpg.supplemental-metadata(2).json` and `IMG.jpg` all ->
+    `img.jpg` (folded: NFC, lower case, counter spacing unified, counter and
+    `.supplemental-metadata`/`.json` suffixes stripped)."""
+    s = _takeout_fold(os.path.basename(name or ""))
+    if s.endswith(".json"):
+        s = s[:-5]
+    s = _TAKEOUT_COUNTER_TAIL_RE.sub("", s)
+    if s.endswith(".supplemental-metadata"):
+        s = s[:-len(".supplemental-metadata")]
+    s = _TAKEOUT_COUNTER_TAIL_RE.sub("", s)
+    stem, ext = os.path.splitext(s)
+    m = _TAKEOUT_COUNTER_STEM_RE.match(stem)
+    if m:
+        stem = m.group("core")
+    return stem + ext
+
+
+def camera_date(meta_row):
+    """Local camera clock of one file from its metadata row (EXIF DateTimeOriginal
+    or Apple Keys:CreationDate), else None. Never raises."""
+    if not isinstance(meta_row, dict):
+        return None
+    for keys in (("ExifIFD:DateTimeOriginal", "DateTimeOriginal"),
+                 ("Keys:CreationDate", "QuickTime:Keys:CreationDate")):
+        r = parse_dt(tag(meta_row, *keys))
+        if r and not is_bad_date(r[0]):
+            return r[0]
+    return None
+
+
+def takeout_instant_matches(camera_dt, takeout_utc, tol_s=TAKEOUT_REPAIR_TOL_S):
+    """True when a Takeout photoTakenTime equals the camera instant at a whole or
+    half-hour UTC/local offset within +-14 h (tolerance `tol_s`, default 1 s)."""
+    if camera_dt is None or takeout_utc is None:
+        return False
+    base = (camera_dt - takeout_utc).total_seconds()
+    for k in range(-28, 29):
+        if abs(base - k * 1800.0) <= tol_s:
+            return True
+    return False
+
+
+def takeout_times_agree(camera_dt, takeout_utc):
+    """None when one side is unknown; True when the camera clock and the paired
+    photoTakenTime are within TAKEOUT_AGREE_TOL_S (14 h), else False."""
+    if camera_dt is None or takeout_utc is None:
+        return None
+    return abs((camera_dt - takeout_utc).total_seconds()) <= TAKEOUT_AGREE_TOL_S
+
+
+def _meta_row_for(meta, path):
+    if not meta:
+        return {}
+    return meta.get(os.path.abspath(path)) or meta.get(path) or {}
+
+
+def verify_takeout_pairings(units, meta, folder_jsons, organize=False):
+    """Verify (and when possible repair) every unit's Takeout JSON pairing.
+
+    `units`: dicts with `main` (organize) or `path` (dedup), optional `takeout`,
+    organize `takeouts` {media path: json path}, dedup `sidecars` (JSON included).
+    `meta`: {path: exiftool row}. `folder_jsons`: {folder: [json paths]} listing
+    every JSON sidecar of each folder (needed for sibling search / unclaimed).
+    `organize=True` updates `takeouts`/`takeout`; dedup updates `sidecars`/`takeout`.
+    Every unit gets `takeout_verdict` {status: verified|repaired|untrusted|no_sidecar,
+    json, reason}; an untrusted JSON is detached from the unit and its reason goes to
+    `takeout_flags` (never read for date/GPS/people). Returns stats: counts plus
+    `claimed` (final assigned JSON paths) and `dropped` [{path, reason, root}] for
+    organize to move those JSONs to `ignored`.
+    """
+    stats = {"verified": 0, "repaired": 0, "untrusted": 0, "unclaimed_json": 0,
+             "judged": 0, "agreed": 0, "json_total": 0, "claimed": set(), "dropped": []}
+    units = list(units)
+    fj = defaultdict(list)
+    for d, paths in (folder_jsons or {}).items():
+        seen = set()
+        for p in paths or ():
+            if p and p not in seen:
+                seen.add(p)
+                fj[d].append(p)
+    jinfo = {}
+
+    def json_meta(p):
+        if p not in jinfo:
+            title = read_takeout_title(p)
+            fam = takeout_family_key(title) if title else takeout_family_key(os.path.basename(p))
+            jinfo[p] = {"time": read_takeout_time(p), "family": fam}
+        return jinfo[p]
+
+    mains, cur_json, cameras, families = {}, {}, {}, {}
+    for i, u in enumerate(units):
+        main = u.get("main") or u.get("path")
+        mains[i] = main
+        folder = os.path.dirname(main)
+        js = u.get("takeout")
+        if not js:
+            js = next((s for s in (u.get("sidecars") or [])
+                       if str(s).lower().endswith(".json")), None)
+        cur_json[i] = js
+        if js:
+            json_meta(js)
+            if js not in fj[folder]:
+                fj[folder].append(js)
+        cameras[i] = camera_date(_meta_row_for(meta, main))
+        families[i] = (folder, takeout_family_key(os.path.basename(main)))
+    all_json = set()
+    for d in fj:
+        for p in fj[d]:
+            json_meta(p)
+            all_json.add(p)
+    stats["json_total"] = len(all_json)
+    # family agreement rate on the ORIGINAL counter pairing (the trust signal):
+    # a fully shuffled family must stay untrusted even after its camera-dated
+    # files are re-paired below.
+    fam_stats = defaultdict(lambda: {"judged": 0, "agreed": 0, "media": 0, "jsons": 0})
+    for i in range(len(units)):
+        fs = fam_stats[families[i]]
+        fs["media"] += 1
+        js = cur_json[i]
+        if js and cameras[i] is not None and jinfo[js]["time"] is not None:
+            fs["judged"] += 1
+            if takeout_times_agree(cameras[i], jinfo[js]["time"]):
+                fs["agreed"] += 1
+    json_fam_count = defaultdict(int)
+    for d, paths in fj.items():
+        for p in paths:
+            json_fam_count[(d, jinfo[p]["family"])] += 1
+    for key, fs in fam_stats.items():
+        fs["jsons"] = json_fam_count.get(key, 0)
+        stats["judged"] += fs["judged"]
+        stats["agreed"] += fs["agreed"]
+    protected = set()
+    mismatched = {}
+    for i in range(len(units)):
+        js, cam = cur_json[i], cameras[i]
+        if not js or cam is None or jinfo[js]["time"] is None:
+            continue
+        if takeout_times_agree(cam, jinfo[js]["time"]):
+            protected.add(js)
+        else:
+            mismatched[i] = (cam, jinfo[js]["time"])
+    proposals = {}
+    for i in mismatched:
+        cam = cameras[i]
+        folder, fam = families[i]
+        cands = []
+        for jp in sorted(set(fj.get(folder, []))):
+            if jp == cur_json[i] or jp in protected:
+                continue
+            ji = jinfo[jp]
+            if ji["family"] != fam or ji["time"] is None:
+                continue
+            if takeout_instant_matches(cam, ji["time"]):
+                cands.append(jp)
+        if len(cands) == 1:
+            proposals[i] = cands[0]
+    by_target = defaultdict(list)
+    for i, jp in proposals.items():
+        by_target[jp].append(i)
+    for jp, xs in list(by_target.items()):
+        if len(xs) > 1:  # P4: two files match the same JSON -> ambiguous, no repair
+            for i in xs:
+                proposals.pop(i, None)
+    final = dict(cur_json)
+    for i, jp in proposals.items():
+        final[i] = jp
+    proposed_targets = {jp: i for i, jp in proposals.items()}
+    stolen = set()
+    for k in range(len(units)):
+        jp = final[k]
+        if jp and jp in proposed_targets and proposed_targets[jp] != k and k not in proposals:
+            final[k] = None
+            stolen.add(k)
+    for i, u in enumerate(units):
+        old_js = cur_json[i]
+        new_js = final[i]
+        cam = cameras[i]
+        folder, fam = families[i]
+        fs = fam_stats[families[i]]
+        status, reason = "no_sidecar", None
+        if i in stolen:
+            status = "untrusted"
+            reason = ("conflict: Takeout sidecar was re-paired to another file "
+                      "(wrong counter pairing) - sidecar ignored")
+        elif new_js:
+            if proposals.get(i) == new_js and new_js != old_js:
+                status = "repaired"
+            elif cam is not None:
+                tko = jinfo[new_js]["time"]
+                if tko is not None and not takeout_times_agree(cam, tko):
+                    status = "untrusted"
+                    reason = ("conflict: Takeout sidecar photoTakenTime contradicts the camera "
+                              "date by %.1f day(s) (wrong sidecar pairing?) - sidecar ignored"
+                              % (abs((cam - tko).total_seconds()) / 86400.0))
+                else:
+                    status = "verified"
+            else:
+                shared = fs["media"] > 1 or fs["jsons"] > 1
+                if not shared:
+                    status = "verified"
+                else:
+                    judged = fs["judged"]
+                    rate = (fs["agreed"] / float(judged)) if judged else 0.0
+                    if judged >= TAKEOUT_FAMILY_MIN_SAMPLES and rate >= TAKEOUT_FAMILY_TRUST_RATE:
+                        status = "verified"
+                    else:
+                        status = "untrusted"
+                        if judged:
+                            reason = ("uncorroborated: Takeout sidecar pairing in a shared "
+                                      "base-name family is untrusted (%d%% agreement over %d "
+                                      "camera-dated file(s)) - sidecar ignored, no date from it"
+                                      % (round(rate * 100), judged))
+                        else:
+                            reason = ("uncorroborated: Takeout sidecar pairing in a shared "
+                                      "base-name family is untrusted (no camera-dated file to "
+                                      "judge it) - sidecar ignored, no date from it")
+        if status == "untrusted" and reason is None:
+            if i in mismatched:
+                cam0, tko0 = mismatched[i]
+                reason = ("conflict: Takeout sidecar photoTakenTime contradicts the camera date "
+                          "by %.1f day(s) (wrong sidecar pairing?) - sidecar ignored"
+                          % (abs((cam0 - tko0).total_seconds()) / 86400.0))
+            else:
+                reason = ("conflict: Takeout sidecar pairing failed verification - sidecar ignored")
+        if status == "untrusted":
+            stats["untrusted"] += 1
+            new_js = None
+            final[i] = None
+        elif status == "verified":
+            stats["verified"] += 1
+        elif status == "repaired":
+            stats["repaired"] += 1
+        if organize:
+            tk = dict(u.get("takeouts") or {})
+            if new_js != old_js:
+                for k in [k for k, v in tk.items() if v == old_js]:
+                    tk.pop(k, None)
+                if new_js:
+                    tk[mains[i]] = new_js
+                u["takeouts"] = tk
+                u["takeout"] = new_js or next(
+                    (tk[p] for p in u.get("members", []) if p in tk), None)
+        else:
+            sc = [s for s in (u.get("sidecars") or []) if s != old_js] if old_js \
+                else list(u.get("sidecars") or [])
+            if new_js and new_js not in sc:
+                sc.append(new_js)
+            u["sidecars"] = sc
+            u["takeout"] = new_js
+        u["takeout_verdict"] = {"status": status, "json": new_js, "reason": reason}
+        if status == "untrusted" and reason:
+            u["takeout_flags"] = [reason]
+    assigned = {jp for jp in final.values() if jp}
+    stats["claimed"] = assigned
+    dropped = {}
+    for i, u in enumerate(units):
+        old = cur_json[i]
+        if old and old not in assigned and old not in dropped:
+            v = u.get("takeout_verdict") or {}
+            if v.get("status") == "repaired":
+                reason = "unclaimed Takeout json (no file claims it after re-pairing)"
+            else:
+                reason = "untrusted Takeout json: " + (v.get("reason") or "pairing failed verification")
+            dropped[old] = {"path": old, "reason": reason, "root": u.get("root")}
+    stats["dropped"] = list(dropped.values())
+    stats["unclaimed"] = sorted(all_json - assigned)
+    stats["unclaimed_json"] = len(stats["unclaimed"])
+    return stats
+
+
 # --------------------------------------------------------------------- resolution
 _OFFSET_RE = re.compile(r"\s*([+\-])(\d{2}):?(\d{2})\s*")
 

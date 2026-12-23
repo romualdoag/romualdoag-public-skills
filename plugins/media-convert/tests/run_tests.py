@@ -5990,6 +5990,12 @@ if __name__ == "__main__":
                               capture_output=True, text=True)
         print(incr.stdout, end="")
         check(incr.returncode == 0, "incremental scan (test_incremental.py)")
+        hyb = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_hybrid_598.py")],
+                             capture_output=True, text=True)
+        print(hyb.stdout, end="")
+        if hyb.returncode != 0:
+            print(hyb.stderr, end="")
+        check(hyb.returncode == 0, "hybrid CPU/GPU convert (#598, test_hybrid_598.py)")
         sib = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_scan_siblings.py")],
                              capture_output=True, text=True)
         print(sib.stdout, end="")

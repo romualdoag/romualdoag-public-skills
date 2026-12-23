@@ -70,7 +70,7 @@ Native Windows without Git Bash/WSL: skip the doctor (it needs bash) and follow
  side by side): a photo's `.json`, its Live partner or its `-edited` copy is
  matched in the sibling part of the same export by album path
  (`<export>/Takeout */<service>/<album>/`, never across different exports),
- otherwise the scan warns with counts. Album `metadados.json` is album metadata,
+ otherwise the scan warns with counts. Pairing is verified: a JSON whose `photoTakenTime` contradicts the camera date (> 14 h) is re-paired to the same-folder same-base-name sidecar matching the camera instant (1 s, whole/half-hour offset) or detached; a shared base-name family whose camera-dated files agree < 95% (or < 5 samples) is untrusted, so files without a camera date go to review and no date/GPS/people is trusted from its JSON; summary reports re-paired/untrusted/unclaimed counts. Album `metadados.json` is album metadata,
  never an orphan sidecar; unattached XMP/AAE sidecars are warned with counts.
 - **Apple Photos:** export originals + XMP (see rule 3). The XMP holds the date
   as shown/adjusted in Photos. Details, osxphotos path and re-import
