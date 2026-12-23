@@ -296,6 +296,8 @@ def walk(roots, include_takeout_trash=False, trash_dirs=None, system_dirs=None):
                         "path": full, "name": x,
                         "files": ml.count_dir_files(full, exts)})
                 return True
+            if x in ("_declutter", "_sensivel"):
+                return True
             if ml.is_takeout_trash_dir(full, root):
                 if trash_dirs is not None:
                     trash_dirs.append({

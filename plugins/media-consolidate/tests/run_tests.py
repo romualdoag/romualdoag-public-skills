@@ -4130,7 +4130,8 @@ def test_repair_batch_574(base):
     # undo last: repair output removed, originals untouched
     check(con_mod.UNDO_ORDER[-1] == "repair",
           "#574 repair is last in UNDO_ORDER (%r)" % con_mod.UNDO_ORDER)
-    st_units = {"stages": {s: {"status": "applied"} for s in con_mod.STAGES}}
+    st_units = {"stages": {s: {"status": "applied"} for s in con_mod.STAGES
+                           if s not in getattr(con_mod, "OPTIONAL_STAGES", set())}}
     st_units["_state_dir"] = state
     check(con_mod.undo_targets(st_units, "repair")
           == ["sensitive", "convert", "organize", "dedup", "repair"],
@@ -4817,6 +4818,13 @@ def main():
     _report_subprocess_failure("test_hybrid_598.py", hyb598)
     check(hyb598.returncode == 0,
           "convert --hwaccel hybrid forwarding (#598, test_hybrid_598.py)")
+    decl642 = subprocess.run([sys.executable, "-I",
+                              os.path.join(ROOT, "tests", "test_declutter_642.py")],
+                             capture_output=True, text=True)
+    print(decl642.stdout, end="")
+    _report_subprocess_failure("test_declutter_642.py", decl642)
+    check(decl642.returncode == 0,
+          "optional declutter stage state machine (#642, test_declutter_642.py)")
     if shutil.which("ffmpeg") is None or shutil.which("exiftool") is None:
         print("SKIP: ffmpeg/exiftool not installed (needed for synthetic fixtures)")
         print("checks: %d, failures: %d" % (CHECKS, len(FAILS)))

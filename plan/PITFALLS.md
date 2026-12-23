@@ -52,3 +52,9 @@ A PR that touches the area must show (test or explanation) that it does not repe
   later changes: review_app, identity, session-level provider read-back), keep the card's tests +
   docs, and prove it: the card's suite passes and a pinned-symbols check (`tests/check_repo.py`
   closed-card API surface) fails on the reverted code. (#286)
+- **P19 Declutter order and no pre-selected destructive actions.** The optional declutter stage
+  runs last (`--with-declutter`), after sensitive, so any gallery never exposes `_sensivel`/`.nsfw`
+  units; it is off by default and existing consolidate flows stay byte-identical when skipped.
+  Quarantine (`_declutter/`) is the default; delete is never pre-selected and needs an explicit
+  action plus a token bound to the SHA-256s shown in the dry-run; undo reports deletions as done
+  at the user's request. Never delete units with extra sidecar metadata or hard-link/alias files.

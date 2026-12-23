@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg + ffprobe (libx264; libx265 recommended) and exiftool. scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.11"
+  version: "2.0.12"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 

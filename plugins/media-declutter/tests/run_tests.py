@@ -434,8 +434,8 @@ def test_review_ui_profile_and_shared_tokens(work):
     check("ui: labels are keep/junk",
           ru.PROFILE_LABELS["declutter"].LABELS == ("keep", "junk"),
           str(ru.PROFILE_LABELS["declutter"].LABELS))
-    check("ui: batch group is class",
-          ru.group_of("declutter", items[0]) == "junk-candidate",
+    check("ui: batch group combines class, origin and month/day burst",
+          ru.group_of("declutter", items[0]) == "junk-candidate|unknown|sem-data",
           ru.group_of("declutter", items[0]))
     dedup_scripts = os.path.join(os.path.dirname(ROOT), "media-dedup",
                                  "skills", "media-dedup", "scripts")
@@ -1465,10 +1465,12 @@ def run_all():
         for _fname, _label in (
                 ("test_eval_636.py", "DECLUTTER-EVAL (#636, test_eval_636.py)"),
                 ("test_bakeoff_640.py",
-                 "DECLUTTER-MODEL (#640, test_bakeoff_640.py)")):
+                 "DECLUTTER-MODEL (#640, test_bakeoff_640.py)"),
+                ("test_apply_638.py",
+                 "DECLUTTER-REVIEW-APPLY (#638, test_apply_638.py)")):
             _proc = subprocess.run(
                 [sys.executable, "-I", os.path.join(ROOT, "tests", _fname)],
-                capture_output=True, text=True)
+                capture_output=True, text=True, timeout=600)
             print(_proc.stdout, end="")
             if _proc.returncode != 0 and _proc.stderr:
                 print(_proc.stderr, end="")

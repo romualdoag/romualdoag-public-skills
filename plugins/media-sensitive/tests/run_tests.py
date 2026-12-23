@@ -3559,6 +3559,7 @@ def run(work):
     sec_r02_tests(work)
     date_tests(work)
     exclusion_tests(work)
+    declutter_skip_tests(work)
     grouping_tests(work)
     placeholder_noread_tests(work)
     win_placeholder_noread_tests(work)
@@ -5590,6 +5591,28 @@ def photos_guard():
 
 # ---- Live Photo / HEIC exclusion (user rule 2026-12-10) -----------------------------------------
 HEIC_BYTES = b"\0\0\0\x18ftypheic\0\0\0\0mif1heic" + b"\0" * 64
+
+
+def declutter_skip_tests(work):
+    """#638: sensitive scan skips `_declutter/` like the sibling output folders."""
+    root = os.path.join(work, "declskip_lib")
+    out = os.path.join(work, "declskip_out")
+    img(os.path.join(root, "plain.jpg"))
+    img(os.path.join(root, "_declutter", "junk.jpg"))
+    img(os.path.join(root, "_sensivel", "secret.jpg"))
+    mock = write_json(os.path.join(work, "declskip_mock.json"),
+                      {"files": {"plain.jpg": {"det_core": 0.0, "second": 0.0},
+                                 "junk.jpg": {"det_core": 0.0, "second": 0.0},
+                                 "secret.jpg": {"det_core": 0.0, "second": 0.0}}})
+    r = scan([root], out, mock=mock)
+    check("declskip: scan exits 0", r.returncode == 0, (r.stdout + r.stderr)[-400:])
+    if r.returncode == 0:
+        plan = plan_of(out)
+        names = {os.path.basename(f["path"]) for u in plan["units"]
+                 for f in u["files"]}
+        check("declskip: _declutter/_sensivel never listed",
+              "plain.jpg" in names and "junk.jpg" not in names
+              and "secret.jpg" not in names, str(names))
 
 
 def exclusion_tests(work):

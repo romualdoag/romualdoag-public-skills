@@ -25,6 +25,11 @@ Usage:
   consolidate.py report   --state STATE [--shareable]
 
 Stages: intake -> repair -> dedup (+social-stamp sub-step) -> organize -> convert -> sensitive.
+Optional stage (opt-in at init with --with-declutter, default off): declutter
+runs last, after sensitive, so media-sensitive flags/markers and `_sensivel/`
+are already in place and its review galleries never show unflagged sensitive
+units; it only moves owner-approved `junk` labels to `_declutter/` (or the
+explicit delete option with its own dry-run token).
 The dedup stage also runs media-dedup's social_scan/social_apply (confirmed
 tiers only by default; `likely` rows are listed for review, never moved) and the
 global undo chains social_undo.py for it (--no-social opts the stage out).
@@ -62,7 +67,7 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
 TOOL = "media-consolidate"
-VERSION = "2.0.11"
+VERSION = "2.0.12"
 SCHEMA = 1
 # vendored shared helpers (tools/sync_shared.py keeps the copy identical to
 # shared/medialib.py); guarded so a missing copy degrades to no progress lines
@@ -75,7 +80,11 @@ except ImportError:  # pragma: no cover
 # (the WSL launcher) before PATH, running the sibling doctors under the wrong shell.
 BASH = shutil.which("bash") or "bash"
 
-STAGES = ["intake", "repair", "dedup", "organize", "convert", "sensitive"]
+STAGES = ["intake", "repair", "dedup", "organize", "convert", "sensitive", "declutter"]
+# Optional stages are opt-in at init (--with-declutter) and absent form default
+# flows, which stay byte-identical to the pre-declutter pipeline. When present
+# declutter runs last: media-sensitive flags win before its galleries.
+OPTIONAL_STAGES = {"declutter"}
 # #519 (owner decision 2026-12-20): convert runs before sensitive (sensitive is
 # the heaviest stage and runs last). State files carry this marker so a run
 # created with the old order (sensitive -> convert) is refused, never reordered.
@@ -87,6 +96,7 @@ PLAN_SUBDIR = {
     "organize": "03-organize",
     "convert": "04-convert",
     "sensitive": "05-sensitive",
+    "declutter": "06-declutter",
 }
 # Social-stamp (issue #290) runs as a SUB-STEP of the dedup stage, not as its own
 # stage (no renumbering of plans/NN-*, no new STAGES entry): the scripts live
@@ -110,6 +120,7 @@ STAGE_SKILL = {
     "organize": "media-organize",
     "sensitive": "media-sensitive",
     "convert": "media-convert",
+    "declutter": "media-declutter",
 }
 SKILL_STAGE = {v: k for k, v in STAGE_SKILL.items()}
 MIN_VERSION = {
@@ -118,6 +129,7 @@ MIN_VERSION = {
     "media-organize": (1, 0, 0),
     "media-sensitive": (1, 0, 0),
     "media-convert": (1, 0, 0),
+    "media-declutter": (1, 0, 0),
 }
 NEEDED_SCRIPTS = {
     "media-repair": ["diagnose.py"],
@@ -125,6 +137,7 @@ NEEDED_SCRIPTS = {
     "media-organize": ["scan.py", "apply.py", "undo.py", "recover_dates.py"],
     "media-sensitive": ["fetch_models.py", "scan.py", "apply.py", "undo.py"],
     "media-convert": ["scan.py", "apply.py", "undo.py"],
+    "media-declutter": ["declutter_scan.py", "apply.py", "undo.py"],
 }
 # Stage options forwarded to siblings (allowlist; everything else is refused).
 ALLOWLIST = {
@@ -147,6 +160,8 @@ ALLOWLIST = {
                 "--jobs", "--exclude-list", "--accept-growth", "--skip-growth-risk",
                 "--hwaccel", "--gpu-jobs", "--hybrid-route",
                 "--incremental", "--since", "--state-file"},
+    "declutter": {"--cache", "--organize-journal",
+                  "--declutter-action", "--declutter-labels"},
 }
 # Never forwarded to a sibling apply/scan (our own --confirm/--apply govern that).
 DENYLIST = {"--purge-quarantine", "--yes", "--confirm", "--no-backup", "--force",
@@ -164,6 +179,7 @@ OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
                   "--to", "--confirm", "--reason", "--ocr", "--takeout-trash",
                   "--social-action", "--social-labels", "--dedup-exact-action",
+                  "--declutter-action", "--declutter-labels", "--organize-journal",
                   "--keeper-overrides", "--keeper-override",
                   "--since", "--state-file", "--exclude-list", "--only",
                   "--related-detail"}
@@ -175,6 +191,7 @@ SKIP_RULES = {
     "organize": "never (it creates DEST)",
     "sensitive": "yes (also auto-offered when models are missing and the user declines)",
     "convert": "yes (a 0-item plan is marked done after the user saw it)",
+    "declutter": "yes (optional stage: default off unless --with-declutter at init)",
 }
 
 EXIT_OK, EXIT_SIBLING_FAIL, EXIT_USAGE = 0, 1, 2
@@ -509,6 +526,8 @@ def _trash_skip(root, include_trash, trash_dirs=None, exts=None, system_dirs=Non
                 else:
                     nfiles = sum(len(files) for _d, _dirs, files in os.walk(full))
                 system_dirs.append({"path": full, "name": name, "files": nfiles})
+            return True
+        if name in ("_declutter",):
             return True
         if ml is not None and ml.is_takeout_trash_dir(full, root):
             if trash_dirs is not None:
@@ -860,6 +879,13 @@ def check_plan_compat(stage, plan_path):
             eprint("incompatible media-convert plan (need version 1 with tool_versions): "
                    "update media-consolidate")
             sys.exit(EXIT_SIBLING)
+    elif stage == "declutter":
+        if plan.get("schema") != 1 or "rows" not in plan \
+                or not str(plan.get("tool") or "").startswith("media-declutter/"):
+            eprint("incompatible media-declutter plan (need schema 1, tool "
+                   "media-declutter/declutter_scan.py, rows): update media-consolidate "
+                   "or media-declutter")
+            sys.exit(EXIT_SIBLING)
     return plan
 
 
@@ -1067,8 +1093,16 @@ def plan_dir(state, stage):
     return os.path.join(state["_state_dir"], "plans", PLAN_SUBDIR[stage])
 
 
+def stage_in_flow(state, stage):
+    """False only for an optional stage that this state never enabled."""
+    return stage not in OPTIONAL_STAGES or stage in (state.get("stages") or {})
+
+
 def stage_status(state, stage):
-    return state["stages"].get(stage, {}).get("status", "todo")
+    stages = state.get("stages") or {}
+    if stage not in stages and stage in OPTIONAL_STAGES:
+        return "skipped"
+    return stages.get(stage, {}).get("status", "todo")
 
 
 def set_status(state, stage, status):
@@ -1227,6 +1261,33 @@ def stage_journal_info(state, stage):
             counts["deleted"] = len(deletions)
         return {"has_work": n > 0, "counts": counts,
                 "work": n, "items": {}}
+    if stage == "declutter":
+        live, deletions = {}, {}
+        for r in _journal_records(undo_journal_path(state, "declutter")):
+            action = r.get("action")
+            if action == "apply" and r.get("dst"):
+                orphan = (r.get("status") == "moving" and r.get("src")
+                          and not os.path.lexists(r["dst"])
+                          and os.path.lexists(r["src"]))
+                if not orphan:
+                    live[r["dst"]] = r
+            elif action == "undo" and r.get("dst"):
+                live.pop(r["dst"], None)
+            if action == "delete" and r.get("src"):
+                if r.get("status") == "deleted" or (
+                        r.get("status") == "deleting"
+                        and not os.path.lexists(r["src"])):
+                    deletions[r["src"]] = r
+            elif action == "undo" and r.get("src") in deletions:
+                deletions.pop(r["src"], None)
+        n = len(live) + len(deletions)
+        counts = {}
+        if n:
+            counts["applied"] = n
+        if deletions:
+            counts["deleted"] = len(deletions)
+        return {"has_work": n > 0, "counts": counts,
+                "work": n, "items": {}}
     if stage in ("organize", "sensitive"):
         armed, pending = {}, set()
         for r in _journal_records(undo_journal_path(state, stage)):
@@ -1339,7 +1400,7 @@ def reset_stage_records(state, stage):
     """A new scan invalidates the old token, apply record and pending undo."""
     rec = state["stages"].setdefault(stage, {})
     for key in ("dry_run", "dry_run_opts", "apply", "decisions", "undo", "skip",
-                "social_labels"):
+                "social_labels", "declutter_labels"):
         rec.pop(key, None)
     state.pop("pending_undo", None)
 
@@ -1500,7 +1561,7 @@ def stage_roots(state, stage):
         return [s["path"] for s in cfg["sources"]]
     if stage in ("repair", "dedup", "organize"):
         return work_roots(state)
-    if stage == "sensitive":
+    if stage in ("sensitive", "declutter"):
         return [os.path.abspath(cfg["dest"])]
     if stage == "convert":
         dest = os.path.abspath(cfg["dest"])
@@ -3959,6 +4020,8 @@ SCAN_ONLY_OPTS = {
                 "--preset", "--crf", "--min-saving", "--jobs", "--exclude-list",
                 "--hwaccel",
                 "--incremental", "--since", "--state-file"},
+    "declutter": {"--cache", "--organize-journal",
+                  "--declutter-action", "--declutter-labels"},
 }
 APPLY_ONLY_OPTS = {
     "dedup": {"--social-action", "--social-labels", "--dedup-exact-action",
@@ -3967,6 +4030,7 @@ APPLY_ONLY_OPTS = {
     "sensitive": {"--disposition", "--tiers"},
     "convert": {"--only", "--accept-growth", "--skip-growth-risk",
                 "--gpu-jobs", "--hybrid-route"},
+    "declutter": {"--declutter-action", "--declutter-labels"},
 }
 # Options valid on both the sibling scan and its dry-run/apply (#596: convert
 # --jobs probes N files on scan and converts N items on dry-run/apply; #597:
@@ -4166,6 +4230,10 @@ def sibling_scan_argv(state, stage, extra_opts):
              "--backup-dir", convert_backup_dir(state)]
         for r in refs:
             argv += ["--reference", r]
+    elif stage == "declutter":
+        scan = sibling_script(state, skill, "declutter_scan.py")
+        argv = [py, "-I", scan] + stage_roots(state, stage) + \
+            ["--out", pdir, "--min-age", "%g" % min_age]
     else:
         raise AssertionError(stage)
     if stage == "dedup":
@@ -4534,6 +4602,105 @@ def social_labels_approved_counts(state, labels):
                     approved.append(r[pi])
     return (sum(1 for p in approved if tiers.get(p) == "confirmed"),
             sum(1 for p in approved if tiers.get(p) == "likely"))
+
+
+def validate_declutter_labels(path):
+    """Absolute labels CSV path; requires the review_ui `path,label` header."""
+    labels = os.path.abspath(path)
+    if not os.path.isfile(labels):
+        eprint("--declutter-labels: file not found: %s" % path)
+        sys.exit(EXIT_USAGE)
+    try:
+        with open(labels, newline="", encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+    except (OSError, ValueError) as exc:
+        eprint("--declutter-labels: cannot read %s: %s" % (path, exc))
+        sys.exit(EXIT_USAGE)
+    header = [h.strip().lower() for h in rows[0]] if rows else []
+    if "path" not in header or "label" not in header:
+        eprint("--declutter-labels: the CSV needs `path` and `label` columns "
+               "(the review_ui labels.csv format): %s" % path)
+        sys.exit(EXIT_USAGE)
+    return labels
+
+
+def _take_declutter_labels_opt(opts):
+    """Remove `--declutter-labels FILE` (or =FILE) from opts; return (value, rest)."""
+    out, val, i = [], None, 0
+    opts = list(opts)
+    while i < len(opts):
+        o = opts[i]
+        if o == "--declutter-labels":
+            if i + 1 >= len(opts):
+                eprint("--declutter-labels needs a CSV file")
+                sys.exit(EXIT_USAGE)
+            val = opts[i + 1]
+            i += 2
+            continue
+        if o.startswith("--declutter-labels="):
+            val = o.split("=", 1)[1]
+            i += 1
+            continue
+        out.append(o)
+        i += 1
+    return val, out
+
+
+def declutter_selected_counts(state, labels):
+    """(junk, keep) labelled rows matching the declutter plan (counts only)."""
+    try:
+        with open(sibling_plan_file(state, "declutter"), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError):
+        return 0, 0
+    paths = {r.get("path") for r in plan.get("rows") or []
+             if isinstance(r, dict) and isinstance(r.get("path"), str)}
+    junk = keep = 0
+    try:
+        with open(labels, newline="", encoding="utf-8") as fh:
+            rows = list(csv.reader(fh))
+    except (OSError, ValueError):
+        return 0, 0
+    if rows:
+        header = [h.strip().lower() for h in rows[0]]
+        if "path" in header and "label" in header:
+            pi, li = header.index("path"), header.index("label")
+            for r in rows[1:]:
+                if len(r) <= max(pi, li) or r[pi] not in paths:
+                    continue
+                lab = r[li].strip().lower()
+                if lab == "junk":
+                    junk += 1
+                elif lab == "keep":
+                    keep += 1
+    return junk, keep
+
+
+def sibling_declutter_dryrun_argv(state, action, labels=None, plan_path=None):
+    """Argv for the declutter apply dry-run (only owner-approved junk rows)."""
+    skill = STAGE_SKILL["declutter"]
+    py = pick_python(state, skill)
+    argv = [py, "-I", sibling_script(state, skill, "apply.py"),
+            plan_path or sibling_plan_file(state, "declutter"),
+            "--action", action or "quarantine"]
+    if labels:
+        argv += ["--only", os.path.abspath(labels)]
+    for r in [os.path.abspath(x) for x in state["config"].get("references", [])]:
+        argv += ["--reference", r]
+    return argv
+
+
+def sibling_declutter_apply_argv(state, plan_path=None):
+    """Argv for the declutter apply (same recorded action/labels/token)."""
+    rec = state["stages"].get("declutter", {})
+    dry = rec.get("dry_run") or {}
+    info = dry.get("declutter") if isinstance(dry.get("declutter"), dict) else {}
+    action = info.get("action") or "quarantine"
+    labels = info.get("labels")
+    argv = sibling_declutter_dryrun_argv(state, action, labels, plan_path) + ["--apply"]
+    if info.get("token"):
+        argv += ["--confirm", info["token"]]
+    return argv
 
 
 def _opt_value(opts, name):
@@ -4981,6 +5148,12 @@ def do_scan_sibling(state, stage, extra_opts):
         eprint("--social-labels is only supported on `dry-run dedup` (it binds "
                "the reviewed labels to the confirm token)")
         sys.exit(EXIT_USAGE)
+    if stage == "declutter":
+        for bad in ("--declutter-labels", "--declutter-action"):
+            if bad in extra_opts or any(o.startswith(bad + "=") for o in extra_opts):
+                eprint("%s is only supported on `dry-run declutter` (it binds "
+                       "the reviewed labels/action to the confirm token)" % bad)
+                sys.exit(EXIT_USAGE)
     roots = stage_roots(state, stage)
     if not roots or not any(os.path.exists(r) for r in roots):
         if stage == "convert":
@@ -5041,7 +5214,7 @@ def do_scan_sibling(state, stage, extra_opts):
         sys.exit(1)
     reset_stage_records(state, stage)
     plan_path = sibling_plan_file(state, stage)
-    check_plan_compat(stage, plan_path)
+    plan_obj = check_plan_compat(stage, plan_path)
     rec = state["stages"].setdefault(stage, {})
     rec["scan"] = {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                    "argv": argv,
@@ -5050,6 +5223,9 @@ def do_scan_sibling(state, stage, extra_opts):
                    "input_fingerprint": input_fingerprint(stage_roots(state, stage),
                                                             include_takeout_trash(state)),
                    "tool_versions": tool_versions()}
+    if stage == "declutter" and isinstance(plan_obj, dict) \
+            and isinstance(plan_obj.get("counts"), dict):
+        rec["scan"]["counts"] = dict(plan_obj["counts"])
     if pipeline_written:
         rec["scan"]["pipeline_written"] = len(pipeline_written)
     tt_info = _plan_takeout_trash(plan_path)
@@ -5210,6 +5386,14 @@ def primary_bytes(state, stage):
             except OSError:
                 data += b"\0SOCIAL-LABELS-MISSING\0"
         data += _dedup_override_bytes(state)
+    if stage == "declutter":
+        labels = (state.get("stages", {}).get("declutter") or {}).get("declutter_labels")
+        if labels:
+            try:
+                with open(labels, "rb") as fh:
+                    data += b"\0DECLUTTER-LABELS\0" + fh.read()
+            except OSError:
+                data += b"\0DECLUTTER-LABELS-MISSING\0"
     return data
 
 
@@ -5550,6 +5734,19 @@ def do_dryrun_sibling(state, stage, extra_opts):
         if exact_val is not None and exact_val not in ("delete", "quarantine", "skip"):
             eprint("--dedup-exact-action accepts delete|quarantine|skip (got %r)" % exact_val)
             sys.exit(EXIT_USAGE)
+    declutter_action = None
+    declutter_labels = None
+    if stage == "declutter":
+        declutter_action, apply_o = _take_stage_opt(apply_o, "--declutter-action")
+        declutter_labels, apply_o = _take_declutter_labels_opt(apply_o)
+        if declutter_labels is not None:
+            declutter_labels = validate_declutter_labels(declutter_labels)
+        if declutter_action is None:
+            declutter_action = "quarantine"
+        if declutter_labels:
+            rec["declutter_labels"] = declutter_labels
+        else:
+            rec.pop("declutter_labels", None)
     if stage == "convert":
         # #596: convert apply.py also takes --jobs N (parallel item encode);
         # it is recorded in dry_run_opts and reused verbatim on apply.
@@ -5571,7 +5768,9 @@ def do_dryrun_sibling(state, stage, extra_opts):
                      budget / float(1 << 20), batch["remaining_after"]))
         else:
             rec.pop("convert_batch", None)
-    argv = sibling_dryrun_argv(state, stage, apply_o)
+    argv = (sibling_declutter_dryrun_argv(state, declutter_action, declutter_labels)
+            if stage == "declutter"
+            else sibling_dryrun_argv(state, stage, apply_o))
     if stage == "sensitive":
         disp = tiers = None
         it = iter(list(extra_opts))
@@ -5709,6 +5908,17 @@ def do_dryrun_sibling(state, stage, extra_opts):
             elif social_action == "delete":
                 social_info["token"] = _release_sibling_token(social.stdout or "")
         rec["dry_run"]["social"] = social_info
+    if stage == "declutter":
+        declutter_info = {"action": declutter_action}
+        dtoken = _release_sibling_token(proc.stdout or "")
+        if declutter_labels:
+            declutter_info["labels"] = declutter_labels
+            declutter_info["labels_sha256"] = sha256_file(declutter_labels)
+            junk_n, keep_n = declutter_selected_counts(state, declutter_labels)
+            declutter_info["approved"] = {"junk": junk_n, "keep": keep_n}
+        if dtoken:
+            declutter_info["token"] = dtoken
+        rec["dry_run"]["declutter"] = declutter_info
     set_status(state, stage, "dry-run")
     # The exact-delete dry-run prints the full permanent-deletion list and its
     # own confirm token; surface it on stdout so the agent can show the user.
@@ -5719,6 +5929,8 @@ def do_dryrun_sibling(state, stage, extra_opts):
     # dryrun.txt): the agent has to show the user which files would move.
     if social_block is not None:
         print(social_block.rstrip("\n"))
+    if stage == "declutter" and (proc.stdout or "").strip():
+        print((proc.stdout or "").rstrip("\n"))
     # #593: surface min-age holdbacks at the organize stage question too.
     if recent_warn:
         print(recent_warn)
@@ -5770,10 +5982,13 @@ def check_token(state, stage, token):
 
 def do_apply_sibling(state, stage):
     rec = state["stages"].get(stage, {})
-    argv = list(rec.get("dry_run_argv") or [])
-    if not argv:
-        # rebuild deterministically: dry-run argv + --apply
-        argv = sibling_dryrun_argv(state, stage, rec.get("dry_run_opts", [])) + ["--apply"]
+    if stage == "declutter":
+        argv = sibling_declutter_apply_argv(state)
+    else:
+        argv = list(rec.get("dry_run_argv") or [])
+        if not argv:
+            # rebuild deterministically: dry-run argv + --apply
+            argv = sibling_dryrun_argv(state, stage, rec.get("dry_run_opts", [])) + ["--apply"]
     if stage == "dedup":
         tok = (rec.get("dry_run") or {}).get("exact_delete_token")
         if tok and "--confirm" not in argv:
@@ -5924,6 +6139,10 @@ def do_apply_sibling(state, stage):
         rec["apply"]["counts"] = convert_counts
         if convert_partial:
             rec["apply"]["partial"] = True
+    if stage == "declutter":
+        ji = stage_journal_info(state, stage)
+        if ji["counts"]:
+            rec["apply"]["counts"] = dict(ji["counts"])
     set_status(state, stage, "applied")
     if convert_counts is not None:
         print("%s applied [%s]" % (stage, format_counts(convert_counts)))
@@ -6076,6 +6295,7 @@ def cmd_init(args):
         if s == "organize":
             eprint("init: organize cannot be skipped (it creates DEST)")
             sys.exit(EXIT_USAGE)
+    with_declutter = bool(getattr(args, "with_declutter", False))
     tz = args.tz or "local"
     if tz != "local":
         try:
@@ -6096,7 +6316,8 @@ def cmd_init(args):
            "references": references,
            "tz": tz, "min_age_minutes": float(args.min_age if args.min_age is not None else 10),
            "takeout_trash": takeout_trash,
-           "stages_selected": [s for s in STAGES if s not in skips],
+           "stages_selected": [s for s in STAGES if s not in skips
+                               and (s not in OPTIONAL_STAGES or with_declutter)],
            "skills_dirs": [os.path.abspath(d) for d in (args.skills_dir or [])]}
     if budget is not None:
         cfg["convert_budget_bytes"] = parse_size_arg(budget, "--max-new-bytes")
@@ -6108,6 +6329,8 @@ def cmd_init(args):
              "config": cfg, "siblings": {}, "tool_versions": tool_versions(),
              "stages": {}, "warnings": []}
     for s in STAGES:
+        if s in OPTIONAL_STAGES and not with_declutter:
+            continue  # default flow is byte-identical: optional stage absent
         if s in skips:
             state["stages"][s] = {"status": "skipped",
                                   "skip": {"at": time.strftime("%Y-%m-%dT%H:%M:%S"),
@@ -6342,6 +6565,10 @@ def cmd_skip(args):
             sys.exit(EXIT_USAGE)
         if not args.reason:
             eprint("skip: --reason TEXT is required (a skip is a recorded user decision)")
+            sys.exit(EXIT_USAGE)
+        if stage in OPTIONAL_STAGES and not stage_in_flow(state, stage):
+            eprint("skip: %s is not enabled in this state; re-init with --with-%s "
+                   "to enable the optional stage" % (stage, stage))
             sys.exit(EXIT_USAGE)
         idx = STAGES.index(stage)
         for later in STAGES[idx + 1:]:
@@ -6634,6 +6861,8 @@ def shareable_summary(state):
     """Counts only: no filenames, folder names, dates, GPS or labels (section 7.6)."""
     out = {"tool": TOOL, "version": VERSION, "stages": {}}
     for stage in STAGES:
+        if not stage_in_flow(state, stage):
+            continue
         rec = state["stages"].get(stage, {})
         info = {"status": rec.get("status", "todo")}
         scan = rec.get("scan", {})
@@ -6678,6 +6907,8 @@ def cmd_status(args):
         return
     if args.shareable:
         for stage in STAGES:
+            if not stage_in_flow(state, stage):
+                continue
             rec = state["stages"].get(stage, {})
             st = rec.get("status", "todo")
             extra = ""
@@ -6689,6 +6920,8 @@ def cmd_status(args):
         return
     print("state: %s  lock: %s" % (state_dir, lock_status(state_dir)))
     for stage in STAGES:
+        if not stage_in_flow(state, stage):
+            continue
         rec = state["stages"].get(stage, {})
         st = rec.get("status", "todo")
         extra = rec.get("scan", {}).get("counts", "")
@@ -6703,6 +6936,8 @@ def cmd_status(args):
 
 def next_step(state):
     for stage in STAGES:
+        if not stage_in_flow(state, stage):
+            continue
         st = stage_status(state, stage)
         if st == "applied-with-refusals":
             if partial_accepted(state, stage):
@@ -6966,6 +7201,8 @@ def shareable_report(state):
     """
     out = {"tool": TOOL, "version": VERSION, "stages": {}}
     for stage in STAGES:
+        if not stage_in_flow(state, stage):
+            continue
         rec = state["stages"].get(stage, {})
         info = {"status": rec.get("status", "todo")}
         scan = rec.get("scan", {})
@@ -7068,11 +7305,15 @@ def cmd_report(args):
         return
     cfg = state["config"]
     rep = {"tool": TOOL, "version": VERSION,
-           "stages": {s: stage_counts_for_report(state, s) for s in STAGES}}
+           "stages": {s: stage_counts_for_report(state, s) for s in STAGES
+                      if stage_in_flow(state, s)}}
     rep["journals"] = {}
     for stage, sub in (("repair", "01-repair"), ("dedup", "02-dedup"),
                        ("organize", "03-organize"), ("convert", "04-convert"),
-                       ("sensitive", "05-sensitive")):
+                       ("sensitive", "05-sensitive"),
+                       ("declutter", "06-declutter")):
+        if not stage_in_flow(state, stage):
+            continue
         pdir = os.path.join(state_dir, "plans", sub)
         if stage == "repair":
             names = ("journal.jsonl", "repair-plan.json", "dryrun.txt")
@@ -7086,7 +7327,9 @@ def cmd_report(args):
             if os.path.isfile(cand):
                 rep["journals"].setdefault(stage, []).append(
                     os.path.join("plans", sub, name))
-    rep["undo"] = ("undo --to STAGE reverses sensitive -> convert -> organize -> dedup "
+    undo_chain = ("declutter (optional) -> " if "declutter" in state.get("stages", {}) else "")
+    rep["undo"] = ("undo --to STAGE reverses " + undo_chain +
+                   "sensitive -> convert -> organize -> dedup "
                    "-> repair (the dedup step also restores _social_stamp/ via "
                    "social_undo.py; repair is last, its journal removes only the "
                    "*_fixed.* files it created)")
@@ -7111,8 +7354,11 @@ def cmd_report(args):
     rep["cleanup_by_hand"] = [cfg.get("work"), "WORK/<label>/_duplicados",
                               "WORK/<label>/_social_stamp",
                               "media-convert-backup next to DEST"]
+    if "declutter" in state.get("stages", {}):
+        rep["cleanup_by_hand"].append("DEST/_declutter")
     rep["deleted"] = ("nothing is deleted unless the user explicitly chooses delete "
-                      "for exact copies or confirmed supported-network stamps "
+                      "for exact copies, confirmed supported-network stamps or "
+                      "owner-approved declutter junk units "
                       "(dry-run list + explicit confirm token)")
     print(json.dumps(rep, indent=2, sort_keys=True))
 
@@ -7453,7 +7699,7 @@ def cmd_release(args):
 
 # ----------------------------------------------------------------- undo
 
-UNDO_ORDER = ["sensitive", "convert", "organize", "dedup", "repair"]  # strictly reverse
+UNDO_ORDER = ["declutter", "sensitive", "convert", "organize", "dedup", "repair"]  # strictly reverse
 
 
 def undo_argv(state, stage, dry):
@@ -7746,6 +7992,12 @@ def cmd_undo(args):
     if args.dry_run and args.confirm:
         eprint("undo: --dry-run and --confirm exclude each other")
         sys.exit(EXIT_USAGE)
+    # strict reverse order: the optional declutter stage runs last and must be
+    # undone on its own before any earlier stage (out-of-order refusal).
+    if args.to != "declutter" and stage_undoable(state, "declutter"):
+        eprint("undo: declutter is applied after %s; run `undo --to declutter` "
+               "first (refusing out-of-order undo to %s)" % (args.to, args.to))
+        sys.exit(EXIT_USAGE)
     # #519 item 4: with sensitive last, convert cannot be undone while
     # sensitive still sits on top of it; undo sensitive first.
     if args.to == "convert" and stage_undoable(state, "sensitive"):
@@ -7884,6 +8136,9 @@ def build_parser():
                    help="Google Takeout trash folder (Lixeira/Trash/Bin/...): "
                         "exclude (default) or include it in every stage")
     p.add_argument("--skip", action="append", default=[])
+    p.add_argument("--with-declutter", action="store_true", default=False,
+                   help="enable the optional declutter stage (runs last, after "
+                        "sensitive; default: off, existing flows unchanged)")
     p.add_argument("--skills-dir", action="append", default=[])
 
     p = sub.add_parser("doctor")

@@ -43,8 +43,10 @@ Profiles (auto-detected from the input header, `--profile` overrides it):
              those files' whole capture units out (or handle them by hand).
   declutter  media-declutter review.csv -> labels `keep | junk`
              (columns path,class,subclass,reasons; path is `path`). Groups
-             are the declarative classes. No export yet: labels.csv is the
-             keep/junk record for the later review/apply step.
+             combine class, origin and capture month/day burst
+             (`class|origin|YYYY-MM-DD`); batch votes label only that group
+             and resume skips already-labelled rows. No export: labels.csv is
+             the keep/junk record for apply.py.
 
 Resume: labels.csv is read on start and already-labelled paths are skipped;
 every vote is appended to labels.csv IMMEDIATELY (flush + fsync), so stopping
@@ -79,7 +81,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 
 HOST = "127.0.0.1"
-VERSION = "2.0.11"
+VERSION = "2.0.12"
 # Session token for CSRF: minted at startup, injected into the served page;
 # every POST must echo it (X-Review-Token). simple text cross-origin POSTs
 # (text/plain) carry neither this token nor Content-Type: application/json.
@@ -173,11 +175,8 @@ PROFILE_LABELS = {
         labels=("keep", "junk"),
         header=["path", "label", "class", "subclass", "reasons"],
         media_col="path",
-        group_order=["junk-candidate", "review"],
-        group_titles={
-            "junk-candidate": "Candidatos a lixo",
-            "review": "Revisar",
-        },
+        group_order=[],
+        group_titles={},
         title="Revisar conteúdo de baixo valor",
         buttons=("Manter (S)", "Lixo (N)")),
 }
@@ -495,6 +494,15 @@ def content_type(path):
     return EXT_MIME.get(ext) or mimetypes.guess_type(path)[0] or "application/octet-stream"
 
 
+def declutter_group(row):
+    """Declutter batch key: class | origin | month/day burst (YYYY-MM-DD)."""
+    cls = _row_get(row, "class") or "sem-classe"
+    origin = _row_get(row, "origin") or "sem-origem"
+    date = _row_get(row, "capture_date")
+    burst = date[:10] if len(date) >= 10 else "sem-data"
+    return "%s|%s|%s" % (cls, origin, burst)
+
+
 def group_of(profile, item):
     """Queue group key for an item (batch votes resolve one group at once)."""
     row = item["row"]
@@ -506,7 +514,7 @@ def group_of(profile, item):
     if profile == "convert":
         return _row_get(row, "rule") or "sem-regra"
     if profile == "declutter":
-        return _row_get(row, "class") or "sem-classe"
+        return declutter_group(row)
     return _row_get(row, "tier") or "sem-tier"
 
 

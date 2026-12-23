@@ -194,7 +194,8 @@ SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseven
 # --include-excluded is given. The backup folder is also skipped when --backup-dir
 # renames it (walk compares against settings["backup_dir"] too). SKIP_DIRS adds
 # media-repair-backup (exact name, always skipped like .git).
-DEFAULT_EXCLUDED_DIRS = frozenset({"_sensivel", "_duplicados", "_social_stamp", "media-convert-backup"})
+DEFAULT_EXCLUDED_DIRS = frozenset({"_sensivel", "_duplicados", "_social_stamp",
+                                   "_declutter", "media-convert-backup"})
 STILL_EXT = {"jpg", "jpeg", "jpe", "heic", "heif"}
 
 # N4b motion-photo markers (exiftool tag base names, case-insensitive; the value must not be 0/empty).

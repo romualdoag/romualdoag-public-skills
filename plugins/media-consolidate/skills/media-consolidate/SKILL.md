@@ -1,11 +1,11 @@
 ---
 name: media-consolidate
-description: Consolidate several photo/video dumps (Google Takeout, Apple Photos exports, old backups, phone dumps) into one deduplicated, correctly dated library by running the sibling skills in a fixed order with a user checkpoint before every stage. Use when the user wants to merge or consolidate libraries. Plan, dry-run token, apply, full reverse undo; deletes exact copies or confirmed supported-network stamps only after an explicit user choice and dry-run token (quarantine is the reversible option). Refuses `*.photoslibrary` bundles by path name alone (no tool contact) and gives the export steps.
+description: Consolidate several photo/video dumps (Google Takeout, Apple Photos exports, old backups, phone dumps) into one deduplicated, correctly dated library by running the sibling skills in a fixed order with a user checkpoint before every stage. Use when the user wants to merge or consolidate libraries. Plan, dry-run token, apply, full reverse undo; deletes exact copies or confirmed supported-network stamps only after an explicit user choice and dry-run token (quarantine is the reversible option). Refuses `*.photoslibrary` bundles by path name alone (no tool contact) and gives the export steps. Optional declutter stage is opt-in (`--with-declutter`), runs last after sensitive, skipped by default.
 license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+); each stage additionally needs its sibling skill installed (the combined doctor reports exactly what is missing). macOS and Linux; native Windows runs the Python flow with `py -I` (the combined doctor and the bash installer/prerequisite scripts need bash: use WSL/Git Bash or follow `references/quickstart-windows.md`).
 metadata:
   author: romualdoag
-  version: "2.0.11"
+  version: "2.0.12"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -16,8 +16,8 @@ One entry point that turns several photo/video dumps into one library
 order with a user checkpoint between every stage.
 
 ```
-0 intake  ->  1 repair (diagnose + batch fix)  ->  2 dedup (+social-stamp)  ->  3 organize  ->
-4 convert  ->  5 sensitive
+0 intake  ->  1 repair (diagnose + batch fix)  ->  2 dedup (+social-stamp)  ->  3 organize  ->  4 convert  ->  5 sensitive
+optional 6 declutter (--with-declutter only; runs last after sensitive; default flow unchanged)
 ```
 
 `media-consolidate` is a **thin state machine**: it has **no media logic of
@@ -52,7 +52,7 @@ Stage contracts, fingerprints, undo order and the test plan live in the skill:
    user's language): "Nothing has been applied. Do you authorize this scope? Reply yes or no." 
    A user-quoted token is not approval; only your own dry-run's token binds (first 8 hex of SHA-256(plan bytes + dry-run bytes + stage name)).
 4. **Never invent data.** Uncertain files go to a review list for the user.
-5. **Undo is strictly reverse**: sensitive -> convert -> organize -> dedup -> repair (also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)), stopping at the first refused stage; an item whose original backup was released is skipped (it stays converted, with renamed sidecars back at their old names) and never blocks the earlier stages; organize returns a released converted file under the target extension (`<orig>.mp4`); convert undo is refused while sensitive is applied; repair is last and its journal removes only the `*_fixed.*` files it created.
+5. **Undo is strictly reverse**: declutter (optional) -> sensitive -> convert -> organize -> dedup -> repair (also restores `_social_stamp/` via `social_undo.py` (sibling skill media-dedup)), stopping at the first refused stage; an item whose original backup was released is skipped (it stays converted, with renamed sidecars back at their old names) and never blocks the earlier stages; organize returns a released converted file under the target extension (`<orig>.mp4`); convert undo is refused while sensitive is applied; repair is last and its journal removes only the `*_fixed.*` files it created.
 6. **Refuse `*.photoslibrary` from the path name alone** anywhere (source, reference, work, dest): refuse BEFORE any tool runs - never locate, list, stat, glob, grep, read or search for the bundle or its parent folder (no Read/Glob/Grep/Bash at all; the path text is enough), give the export steps (Photos > File > Export > Export Unmodified Originals with Export IPTC as XMP, or `osxphotos export`), propose nothing inside it; also refuse stale plans, changed inputs (exit 5) and token mismatches (exit 6).
 7. **Prerequisite check first**: on macOS/Linux/WSL/Git Bash run `bash scripts/check_prereqs.sh --json` before asking for paths; native Windows without bash follows `references/quickstart-windows.md` (manual `py --version`, `ffmpeg -version`, `exiftool -ver` check), show what is missing and the install plan, ask before any install;
    after `init`, `consolidate.py doctor --state STATE` merges the sibling reports (one install plan, one yes), except the sensitive models/venv (own consent at that stage). A doctor without bash fails closed (`doctor_ran: false`, `required_ok: false`, exit 1) — never treat it as verified.
@@ -78,7 +78,7 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
 5. **Extra reference folders** (curated libraries that must never lose a file).
 6. **Backup**: is there another copy of the sources? (Asked once.)
 7. **Stages**: all (default) or which to skip (organize cannot be skipped;
-   convert skips `_revisar/` until dates are resolved).
+   convert skips `_revisar/` until dates are resolved). Optional declutter is OFF by default: ask once; enable with `--with-declutter` (runs last, after sensitive); it may be skipped per run with `skip --reason`.
 8. **Init, then combined doctor**: `consolidate.py init ...` with those answers;
    `consolidate.py doctor --state STATE` - one merged report plus install plan,
    ask once before any `--install --yes`.
@@ -87,7 +87,7 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
 ```bash
 consolidate.py init --state STATE --source PATH[=LABEL] ... --dest DEST [--tz TZ] \
   [--work DIR] [--work-mode copy|in-place|move] [--max-new-bytes SIZE] \
-  [--reference DIR ...] [--min-age MIN] [--takeout-trash exclude|include] [--skip STAGE ...] [--skills-dir DIR ...]
+  [--reference DIR ...] [--min-age MIN] [--takeout-trash exclude|include] [--skip STAGE ...] [--with-declutter] [--skills-dir DIR ...]
 consolidate.py doctor --state STATE [--json] [--install --yes [--all]]   # merge sibling doctors, ask once
 consolidate.py status --state STATE            # stages, next action
 consolidate.py next --state STATE
@@ -112,8 +112,8 @@ Before asking the apply question for dedup, print the full social-stamp `confirm
 Stage questions: intake - copy into the work area? repair - N broken files + M informational (benign decoder noise; repair-list.csv only, findings show 1-3 decoder lines; valid INCOMPATIBLE_CODEC files go to transcode-list.csv for convert): repair now in batch (media-repair repair_batch plan -> dry-run -> apply: creates `*_fixed.*` beside originals, keeps only verified OK, lists unrepairable/manual rows with reason; replacement is a separate opt-in, backups under `STATE/repair-backups/<rel>`, outside every root; report shows fixed/failed/manual counts) or continue as-is? dedup - walk a sample of groups in `report.html`; keepers OK? any folder as reference? Quote the ACTIONABLE related count from the dedup summary/dry-run (`related actionable ...`, excluding bursts/retakes) and the series count - never the raw related pair count; related pairs are review-only and never move (the owner may re-scan with `--related-detail series` to collapse series rows in `report.csv`). Also ask about metadata: the plan lists `metadata hints` (date/GPS/people/description the keeper lacks) and a separate `date conflicts` list; offer `--merge-metadata` on `dry-run dedup` to union people/GPS/description and the earliest plausible date into `<keeper>.xmp` (opt-in, journaled, byte-identical undo). If the user wants another member kept for a group, pass `--keeper-overrides FILE` (or `--keeper-override OLD=NEW`) on `dry-run dedup` - the override file is bound to the confirm token (editing it after the dry-run refuses the old token) and `plan.json` is never hand-edited. On a large library mention `--no-thumbs` at scan time to skip report thumbnails (phase 8).
 social-stamp (dedup sub-step) - after showing the full dry-run list of the N `confirmed` stamps and `social_review.csv`: delete them permanently (default answer, cannot be undone), quarantine to `_social_stamp/` with undo, or skip; M `likely` only ever listed (never moved or deleted by the pipeline unless the user approved rows in `--social-labels` labels.csv, which quarantines only; `--no-social` opts out)? organize - if scan/dry-run printed `WARNING: organize skipped N file(s) as still changing` (min-age), show that count and the `wait until` time and say those files are NOT in the plan: ask whether to wait/re-scan or continue without them; then review list -> `recover_dates.py` (sibling skill media-organize) -> approve dates (overrides) -> re-scan -> apply? convert - show the dry-run growth forecast/risk before apply (per-source-codec output estimate in GiB with range and expected >2x growth-guard rejections) and ask: accept the recorded defaults (replace, AAC, keep interlaced, warn on low quality), accept growth (`--accept-growth`), skip the items that would grow (`--skip-growth-risk`), or skip the convert stage (`skip --reason`)? If a usable GPU exists, offer `--hwaccel hybrid` (CPU `--jobs` + GPU `--gpu-jobs` pools from one queue; `--hybrid-route large` sends >=1080p/100 MiB to GPU) and state the trade-off: GPU items encode faster but can be larger (NVENC median 2.4x vs CPU ~2.0x) and quality mapping stays PROVISIONAL; without a usable GPU it runs CPU-only. scan runs --jobs N (default CPU count capped at 8, 1 = serial) - for a large library say the worker count and ETA from the scan.
 sensitive - model download consent (AGPL disclosed), disposition (rename pre-selected), tiers.
-
-10. **Final report**: counts per stage (dedup includes the social-stamp sub-step counts; repair shows fixed/failed/manual counts, also in `--shareable`), where journals are, what can be undone, `space_used` (bytes/files for `_duplicados/`, convert backup, working area and how to free each with the explicit `release` commands), what the user may delete by hand later (`WORK`, `_social_stamp`, `STATE/repair-backups`), and which files were permanently deleted at the user's request (if any; otherwise say nothing was deleted).
+declutter (optional) - review `review.csv` labels keep/junk with `review_ui.py` (sibling skill media-declutter); dry-run/apply with `--declutter-labels FILE` (quarantine to `_declutter/` default; delete is an explicit choice with the full list + token, never preselected; skip allowed).
+10. **Final report**: counts per stage (dedup includes the social-stamp sub-step counts; repair shows fixed/failed/manual counts, also in `--shareable`; optional declutter counts when enabled), where journals are, what can be undone, `space_used` (bytes/files for `_duplicados/`, convert backup, working area and how to free each with the explicit `release` commands), what the user may delete by hand later (`WORK`, `_social_stamp`, `STATE/repair-backups`, `DEST/_declutter` when declutter ran), and which files were permanently deleted at the user's request (if any; otherwise say nothing was deleted).
 
 ## Reference
 
@@ -122,7 +122,7 @@ consolidate.py skip --state STATE STAGE --reason TEXT   # organize cannot be ski
 consolidate.py accept --state STATE STAGE   # after apply exit 3: record decision to continue
 consolidate.py rescan --state STATE STAGE [stage options] [--quiet]
 consolidate.py undo --state STATE --to STAGE [--dry-run] [--confirm TOKEN] [--quiet]
-# bare `undo --to STAGE` dry-runs (default); only `--confirm` mutates; convert undo refused while sensitive is applied; repair is undone last (removes only its `*_fixed.*` outputs).
+# bare `undo --to STAGE` dry-runs (default); only `--confirm` mutates; optional declutter is undone first; convert undo refused while sensitive is applied; repair is undone last (removes only its `*_fixed.*` outputs).
 consolidate.py release --state STATE --what convert-backup|duplicates [--include-warned] [--dry-run] [--confirm TOKEN]
 # explicit release (dry-run/token, SHA-checked, never automatic) through the convert/dedup
 # releases; dedup keeper follows organize/convert journals; released items stay and undo skips them.

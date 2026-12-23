@@ -907,6 +907,37 @@ def test_scan_skips(w):
     return [(n, ok) for n, ok, *_ in results]
 
 
+def test_declutter_skip(w):
+    """#638/#642: repair scan skip _declutter/ (and _sensivel/)."""
+    results = []
+    try:
+        src = os.path.join(w, "scanlib-declskip")
+        os.makedirs(src, exist_ok=True)
+        build = os.path.join(w, "scanbuild-declskip")
+        os.makedirs(build, exist_ok=True)
+        base = fx_ok(build)
+        for dst in (os.path.join(src, "ok.mp4"),
+                    os.path.join(src, "_declutter", "junk.mp4"),
+                    os.path.join(src, "_sensivel", "secret.mp4")):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy(base, dst)
+            backdate(dst)
+        out = os.path.join(w, "scanout-declskip")
+        r = run_scan(src, "--out", out, "--jobs", "1", "--min-age", "10",
+                     "--no-cache", "--fast")
+        results.append(("repair scan: _declutter skip run exits 0", r.returncode == 0))
+        if r.returncode == 0:
+            recs = scan_records(out)
+            names = [os.path.relpath(p, src).replace("\\", "/") for p in recs]
+            results.append(("repair scan: _declutter/_sensivel never listed",
+                            any(n == "ok.mp4" for n in names)
+                            and not any("_declutter" in n or "_sensivel" in n
+                                        for n in names)))
+    except Exception as e:  # noqa: BLE001
+        results.append((f"repair scan _declutter skip ({e})", False))
+    return results
+
+
 def test_scan_win_placeholder(w):
     """#227: a file with Windows Cloud Files attributes is SKIPPED as a cloud
     placeholder before any read (diagnose.py never runs on it). The scan runs
@@ -2458,6 +2489,9 @@ def main():
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_skips(w):
+        fails += not ok
+        print(f"{'PASS' if ok else 'FAIL'}  {name}")
+    for name, ok in test_declutter_skip(w):
         fails += not ok
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
     for name, ok in test_scan_win_placeholder(w):

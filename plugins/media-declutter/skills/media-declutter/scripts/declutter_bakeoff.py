@@ -46,7 +46,7 @@ import declutter_fetch_models as dfm  # noqa: E402
 import declutter_phash as phash  # noqa: E402
 import medialib as ml  # noqa: E402
 
-VERSION = "2.0.11"
+VERSION = "2.0.12"
 DEFAULT_REGISTRY = os.path.join(HERE, "declutter_bakeoff_models.json")
 ALL_LABELS = ("keep", "meme", "card", "ad", "other")
 JUNK_LABELS = ("meme", "card", "ad")

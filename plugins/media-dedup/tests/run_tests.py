@@ -1758,6 +1758,59 @@ def part6_exclude_list():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def declutter_skip_tests():
+    """#638: dedup scan and social_scan never list anything inside `_declutter/`."""
+    tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_declskip_"))
+    try:
+        lib = os.path.join(tmp, "lib")
+        os.makedirs(lib, exist_ok=True)
+        ok = os.path.join(lib, "ok.jpg")
+        photo(ok, 3)
+        os.makedirs(os.path.join(lib, "_declutter", "sub"), exist_ok=True)
+        photo(os.path.join(lib, "_declutter", "junk.jpg"), 4)
+        photo(os.path.join(lib, "_declutter", "sub", "junk2.jpg"), 5)
+        shutil.copy2(ok, os.path.join(lib, "_declutter", "ok_copy.jpg"))
+        for p in (ok, os.path.join(lib, "_declutter", "junk.jpg"),
+                  os.path.join(lib, "_declutter", "sub", "junk2.jpg"),
+                  os.path.join(lib, "_declutter", "ok_copy.jpg")):
+            os.utime(p, (STAMP, STAMP))
+        out = os.path.join(tmp, "out")
+        r = run([sys.executable, "-I", os.path.join(SCRIPTS, "scan.py"), lib,
+                 "--out", out, "--min-age", "0", "--no-thumbs", "--workers", "1",
+                 "--cache", ""])
+        check("dedup skip: scan exits 0" + (" (%s)" % r.stderr[-300:] if r.returncode else ""),
+              r.returncode == 0)
+        if r.returncode == 0:
+            plan = json.load(open(os.path.join(out, "plan.json")))
+            paths = []
+            for g in plan.get("groups", []):
+                for m in g.get("members", []):
+                    paths.append(m.get("path", ""))
+                    paths.extend(m.get("sidecars", []))
+                    paths.extend(m.get("live", []))
+            paths.extend(s.get("path", "") for s in plan.get("skipped", []))
+            check("dedup skip: nothing under _declutter listed " + str(paths),
+                  not any(os.sep + "_declutter" + os.sep in p.replace("/", os.sep)
+                          for p in paths))
+        # social_scan also skips _declutter/
+        vlib = os.path.join(tmp, "vlib")
+        os.makedirs(os.path.join(vlib, "_declutter"), exist_ok=True)
+        video(os.path.join(vlib, "_declutter", "clip.mp4"), seconds=1,
+              audio="anullsrc=r=44100:cl=mono")
+        sout = os.path.join(tmp, "sout")
+        r2 = run([sys.executable, "-I", os.path.join(SCRIPTS, "social_scan.py"),
+                  vlib, "--out", sout, "--min-age", "0", "--no-pixel", "--cache", ""])
+        check("social skip: scan exits 0" + (" (%s)" % r2.stderr[-300:] if r2.returncode else ""),
+              r2.returncode == 0)
+        if r2.returncode == 0:
+            sp = json.load(open(os.path.join(sout, "social_plan.json")))
+            files = [f.get("path", "") for f in sp.get("files", [])]
+            check("social skip: nothing under _declutter listed " + str(files),
+                  not any("_declutter" in p.replace("\\", "/") for p in files))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     for tool in ("ffmpeg", "ffprobe", "exiftool"):
         if not shutil.which(tool):
@@ -1780,6 +1833,7 @@ def main():
         part5_cache_edges()
         part5b_windows_placeholder_e2e()
         part6_exclude_list()
+        declutter_skip_tests()
         print(f"\n{CHECKS} checks, {len(FAILS)} failure(s), {len(SKIPS)} skipped fixture(s), {time.time() - t0:.0f}s")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

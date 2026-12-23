@@ -2652,6 +2652,7 @@ def g2_excludes():
     try:
         lib = os.path.join(tmp, "lib")
         excluded = ["_sensivel", "_DUPLICADOS", "media-convert-backup",
+                    "_declutter", "_Declutter",
                     "Media-Convert-Backup", os.path.join("sub", "_Sensivel")]
         for d in excluded + ["ok"]:
             make(os.path.join(lib, d, "clip.mov"), h264, w=160, h=90, r=10, d=1)

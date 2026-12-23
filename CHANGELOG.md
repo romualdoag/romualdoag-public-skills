@@ -4,6 +4,48 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.12] - 2026-12-24
+
+Revisão agrupada e apply/undo no **media-declutter** (#638) e estágio
+**declutter** opcional no **media-consolidate** (#642); os sete plugins
+passam a **2.0.12**. Quem já tem os plugins instalados precisa atualizar (veja
+"Como atualizar" no [README](README.md)); o Claude Code só troca os arquivos
+instalados quando o número da versão muda.
+
+### Adicionado
+
+- **media-declutter / revisão e apply (#638)** - perfil `declutter` do
+  `shared/review_ui.py` agora agrupa por `classe|origem|AAAA-MM-DD` (burst
+  mensal/diário); voto em lote rotula só o grupo e o resume pula linhas já
+  rotuladas. Novos `apply.py` e `undo.py`: só linhas `junk` aprovadas pelo dono
+  (`--only labels.csv`) movem; dry-run com token; unidade inteira (membros,
+  sidecars e JSON Takeout); unidade stale/mudada recusada; quarentena
+  `_declutter/` por padrão com journal SHA-256 e undo byte-idêntico. Delete é
+  opção explícita (`--action delete`, nunca pré-selecionada): lista completa,
+  token ligado aos SHA-256 e dry-run, unidade inteira, recusa de sidecar extra
+  ou hard-link/alias; undo reporta deletados como deletados por comando do
+  usuário. Exclusão de Live Photo roda antes da de media-sensitive; unidades
+  `_sensivel/`/`.nsfw.` nunca aparecem. Listas de skip de todos os irmãos
+  (dedup, social_scan, convert, organize, repair, sensitive, consolidate)
+  ignoram `_declutter/` e `_sensivel/`, com teste por skill.
+- **media-consolidate / estágio declutter opcional (#642)** - `--with-declutter`
+  no `init` (desligado por padrão; fluxo existente com saídas idênticas quando
+  omitido); estágio `declutter` roda por último (depois de sensitive), com
+  checkpoint, scan/dry-run/apply pelo irmão, token ligado ao plano, labels e
+  journal; `skip --reason` e undo em ordem reversa obrigatória (desfazer
+  declutter antes das etapas anteriores); doctor combinado e SKILL.md
+  atualizados. Preserva #596/#597/#598 (jobs, growth, hybrid).
+- **Bump de versão** - os sete plugins passam a **2.0.12** (shared alterado);
+  `shared/review_ui.py` sincronizado nas sete cópias e com `VERSION` 2.0.12.
+
+### Testes
+
+- `plugins/media-declutter/tests/test_apply_638.py` (apply/undo/delete,
+  revisão agrupada, listas de skip) e
+  `plugins/media-consolidate/tests/test_declutter_642.py` (estágio declutter
+  opcional, checkpoint, token, undo em ordem reversa); os `run_tests.py` dos
+  dois plugins incluem os novos testes.
+
 ## [2.0.11] - 2026-12-24
 
 Lista compartilhada de pastas de sistema/lixeira/snapshot e tags Android no
