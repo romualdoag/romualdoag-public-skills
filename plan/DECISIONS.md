@@ -93,3 +93,4 @@ Format: decision - date - where implemented.
   are already a copy); every stage still plan -> dry-run -> confirm -> apply with undo. Copy mode stays an option.
 - P-U2: repair diagnose decodes the WHOLE video. P-U3: sensitive stage is in the default flow, asks before installing
   the venv / downloading models, skippable. P-U4: convert skips `_revisar/` until the user resolves those dates.
+- 2026-12-23: the release is **v2.0.0** from `main`, all six skills at 2.0.0, and it is the first published tag (`v1.0.0` was never created).

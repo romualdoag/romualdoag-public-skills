@@ -4,6 +4,53 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.0] - 2026-12-23
+
+Primeira versão publicada com tag e GitHub Release. A 1.0.0 circulou apenas pela
+branch `main`; como o número da versão não mudava, quem já tinha os plugins
+instalados podia continuar rodando os arquivos antigos (#620). Atualize as seis
+skills juntas (veja "Como atualizar" no [README](README.md)).
+
+### Mudanças de comportamento desde a 1.0.0
+
+- **Lixeira do Google Takeout** fica de fora das varreduras por padrão
+  (`--include-takeout-trash` inclui).
+- **media-organize** não usa a data, o GPS nem as pessoas de um JSON do Takeout
+  que contradiz a data da câmera ou que não pode ser corroborado; o arquivo vai
+  para revisão.
+- **media-consolidate** separa arquivos quebrados (`repair-list.csv`) de vídeos
+  válidos em codec pouco compatível (`transcode-list.csv`).
+- **media-sensitive** não retoma uma varredura interrompida na 1.0.0: ela
+  recomeça. Com GPU, o segundo modelo passa a ser o fp32, que precisa ser baixado
+  (`fetch_models.py --only adamcodd-vit-fp32`).
+
+### Adicionado
+
+- **media-repair** - reparo em lote (`repair_batch.py`: plano, dry-run com token e
+  apply), também como estágio do media-consolidate; classificação dos erros do
+  decodificador; corte sem perda de bytes sobrando no fim de um JPEG.
+- **media-sensitive** - avaliação e calibração locais (`eval_review.py`), comparação
+  de modelos de segunda opinião, reordenação opcional da revisão com cache local e
+  grupos de quase duplicados, parada antecipada em vídeos.
+- **media-consolidate** - `--social-labels` para aplicar só os selos aprovados na
+  revisão, repasse de `--jobs`, `--hwaccel` e das opções de crescimento ao
+  media-convert, aviso dos arquivos recentes demais (`--min-age`).
+- **media-convert** - previsão de crescimento por codec de origem antes do apply e
+  `--skip-growth-risk`.
+
+### Melhorado e corrigido
+
+- **media-dedup** - comparação de vídeos muito mais rápida em bibliotecas grandes,
+  escolha da cópia mantida considera a informação de cada arquivo, menos ruído nos
+  avisos de sidecar e itens `related` categorizados e ordenados.
+- **media-repair** - menos falsos positivos (avisos benignos do decodificador,
+  preenchimento após o fim do JPEG); as varreduras ignoram `media-repair-backup/`.
+- **Windows** - nomes com caracteres fora da página de código não derrubam mais os
+  scripts; o doctor encontra ferramentas recém-instaladas pelo winget; CUDA por
+  wheels do pip.
+- **media-consolidate** - selos já tratados pelo dedup não contam como recusa.
+- **Doctor** - no Arch, os diretórios de Perl só entram no PATH no Linux.
+
 ## [1.0.0] - 2026-12-20
 
 Primeiro lançamento público das skills para bibliotecas pessoais de fotos e
