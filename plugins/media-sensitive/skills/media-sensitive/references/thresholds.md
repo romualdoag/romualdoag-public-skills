@@ -213,3 +213,17 @@ On the synthetic benign inputs the fp32 scores near 0.30 stay safe too: flat bla
 0.272215 (int8) vs 0.275545 (fp32), white 0.193632 vs 0.201929, both below 0.30.
 `test_vit_gpu_609` in the plugin suite pins this analysis; the real-model test
 re-checks both cached models when present.
+
+## Review evaluation and calibration (#611) / experimental bakeoff (#612)
+The numbers above remain the shipped defaults. `scripts/eval_review.py` replays
+stored `plan.json` scores against local owner labels and reports recall,
+miss rate, review rate and the review rate at a fixed recall floor (unified
+0.30 cutoff sweep). `scripts/calibration.py` provides per-class detector
+thresholds (weak classes `body`/`covered` never trigger alone), temperature
+scaling for the second score and candidate configs; `--emit-config` writes a
+candidate without touching `tiers.py`. No owner labels are stored in the repo
+and no threshold was changed here: collecting labels and recalibrating is an
+owner step. Details: `references/calibration.md`. The experimental
+second-opinion model comparison (sizes, pinned hashes, licences, CPU latency;
+label-dependent columns pending) is in `references/model-bakeoff.md`; the
+default second opinion is unchanged.

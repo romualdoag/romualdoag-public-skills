@@ -64,12 +64,32 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   (sem Git Bash/WSL), siga o `QUICKSTART-WINDOWS.md`: rode `win-setup.ps1 -VerifyOnly`
   primeiro e só rode a forma provisionadora (sem `-VerifyOnly`) após pergunta explícita
   e sim do usuário (baixa ferramentas portáteis e instala os pacotes Python com pin).
+- **Avaliação local e calibração (#611):** `scripts/eval_review.py` reproduz os scores
+  armazenados do `plan.json` contra os rótulos locais do dono (amostra de `review` +
+  amostra aleatória de `safe`, gerada com `--sample-safe N --sample-out labels-safe.csv`)
+  e informa em um comando recall, miss rate, review rate e review rate a um piso de
+  recall fixo (varredura do corte unificado de 0.30). O framework `scripts/calibration.py`
+  suporta thresholds por classe do detector (classes fracas `body`/`covered` nunca
+  disparam sozinhas), temperature scaling do segundo score e re-tuning do corte de
+  corroboração; `--emit-config` grava um candidato sem alterar os padrões atuais.
+  Rótulos ficam locais (CSV local, sem upload; a saída traz só contagens agregadas);
+  coletar rótulos e recalibrar é passo do dono. Detalhes: `references/calibration.md`.
+- **Bakeoff experimental de segunda opinião (#612):** `scripts/bakeoff.py` +
+  `scripts/bakeoff_models.json` medem tamanho, SHA-256 fixado, licença e latência
+  CPU (e GPU via `--provider` quando disponível) de modelos ONNX candidatos (Marqo, OwenElliott, Falconsai; Freepik sem ONNX;
+  NudeNet 640m AGPL-3.0 só borderline; VLM local opcional só re-rank de `review`, nunca
+  auto-clear) em fixtures sintéticas; `--score-paths`/`--scores-out` alimentam o
+  `eval_review.py --second-scores` quando houver rótulos. Nenhum candidato muda o
+  default (AdamCodd int8); métricas dependentes de rótulos estão pendentes. Detalhes:
+  `references/model-bakeoff.md`.
 
 ## Uso
 ```bash
 bash plugins/media-sensitive/skills/media-sensitive/scripts/check_prereqs.sh
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/fetch_models.py  # pergunta antes
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/scan.py FOTOS --out ~/relatorio
+python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/eval_review.py --plan ~/relatorio/plan.json --labels labels.csv
+python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/bakeoff.py --list
 python3 -I plugins/media-sensitive/tests/run_tests.py
 ```
 
