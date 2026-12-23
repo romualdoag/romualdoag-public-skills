@@ -61,6 +61,8 @@ CONV_HEADER = ["id", "src", "class", "rule", "reason", "target", "profile", "siz
 DEDUP_HEADER = ["group", "tier", "action", "path", "resolution", "size_bytes",
                 "duration", "codec", "capture_date", "gps", "reason", "evidence",
                 "risk", "series"]
+DECLUTTER_HEADER = ["path", "class", "subclass", "reasons", "origin",
+                    "capture_date", "size_bytes"]
 
 
 def _write_csv(path, header, rows):
@@ -136,12 +138,13 @@ def run_all():
         return ["review_ui: shared/review_ui.py imports (stdlib, -I safe): %r" % (exc,)]
     check("review_ui: imports (stdlib, -I safe)", True)
     check("review_ui: binds 127.0.0.1 only", ru.HOST == "127.0.0.1", str(ru.HOST))
-    check("review_ui: four profiles", tuple(ru.PROFILES) == (
-        "sensitive", "organize", "convert", "dedup"), str(ru.PROFILES))
+    check("review_ui: five profiles", tuple(ru.PROFILES) == (
+        "sensitive", "organize", "convert", "dedup", "declutter"), str(ru.PROFILES))
 
     # ---- profile auto-detection -------------------------------------------------
     for header, want in ((SENS_HEADER, "sensitive"), (ORG_HEADER, "organize"),
-                         (CONV_HEADER, "convert"), (DEDUP_HEADER, "dedup")):
+                         (CONV_HEADER, "convert"), (DEDUP_HEADER, "dedup"),
+                         (DECLUTTER_HEADER, "declutter")):
         try:
             got = ru.detect_profile(header)
         except Exception as exc:  # noqa: BLE001
@@ -159,13 +162,51 @@ def run_all():
               "path", "label", "max_detector", "max_second_opinion",
               "evidence", "tier"],
           str(ru.PROFILE_LABELS["sensitive"].HEADER))
-    for prof in ("organize", "convert", "dedup"):
+    for prof in ("organize", "convert", "dedup", "declutter"):
         hdr = ru.PROFILE_LABELS[prof].HEADER
         check("review_ui: %s labels start with path,label" % prof,
               hdr[:2] == ["path", "label"], str(hdr))
+    check("review_ui: declutter labels are keep/junk",
+          ru.PROFILE_LABELS["declutter"].LABELS == ("keep", "junk"),
+          str(ru.PROFILE_LABELS["declutter"].LABELS))
 
     work = tempfile.mkdtemp(prefix="review-ui-")
     try:
+        # ---- declutter: keep/junk labels, class groups, no export consumable ---
+        decl_csv = os.path.join(work, "declutter_review.csv")
+        _write_csv(decl_csv, DECLUTTER_HEADER,
+                   [[os.path.join(work, "d1.png"), "junk-candidate", "screenshot",
+                     "usercomment_screenshot", "whatsapp", "2024-01-02 03:04:05",
+                     "123"],
+                    [os.path.join(work, "d2.mp4"), "review", "screen_recording",
+                     "screen_recording_name:rpreplay", "other", "", "456"]])
+        prof, items = ru.load_review(decl_csv)
+        check("review_ui: declutter review loads 2 items",
+              prof == "declutter" and len(items) == 2, "%s %d" % (prof, len(items)))
+        check("review_ui: declutter groups by class",
+              [ru.group_of("declutter", it) for it in items]
+              == ["junk-candidate", "review"],
+              str([ru.group_of("declutter", it) for it in items]))
+        check("review_ui: declutter meta shows class/subclass/reasons",
+              "screenshot" in ru.meta_of("declutter", items[0])
+              and "usercomment_screenshot" in ru.meta_of("declutter", items[0]),
+              ru.meta_of("declutter", items[0]))
+        lbl_row = ru.label_row("declutter", items[0], "junk")
+        check("review_ui: declutter labels row keeps path,label,class,subclass,reasons",
+              lbl_row == [items[0]["path"], "junk", "junk-candidate", "screenshot",
+                          "usercomment_screenshot"], str(lbl_row))
+        decl_labels = os.path.join(work, "declutter_labels.csv")
+        _write_csv(decl_labels, ru.PROFILE_LABELS["declutter"].HEADER,
+                   [["junk", "dummy"]])
+        try:
+            ru.export_consumable("declutter", decl_csv,
+                                 os.path.join(work, "declutter_labels2.csv"),
+                                 os.path.join(work, "out.csv"))
+            check("review_ui: declutter export is refused (no apply step yet)", False)
+        except ValueError as exc:
+            check("review_ui: declutter export is refused (no apply step yet)",
+                  "no export" in str(exc), str(exc))
+
         # ---- sensitive: uncertainty order + pattern groups (as review_app) -------
         sroot = os.path.join(work, "sens")
         os.makedirs(sroot)

@@ -4,6 +4,35 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.5] - 2026-12-23
+
+### Adicionado
+
+- **media-declutter** (novo plugin, #633/#635) - especificação de taxonomia e
+  contrato de segurança (`plugins/media-declutter/SPEC.md`, decisões do dono em
+  `plan/DECISIONS.md`) e varredura somente leitura `declutter_scan.py` baseada
+  só em metadados: agrupa unidades de captura inteiras, pula placeholders sem
+  ler (`ml.is_placeholder` antes de qualquer leitura), nunca analisa nem lista
+  Live Photos (fail-closed, com e sem `ContentIdentifier`), HEIC não-Live só
+  metadados (sem pixels no v1), exclui `_sensivel`/`.nsfw`, aplica vetos de
+  keep (make/model ou exposição, GPS, favoritos; tag de pessoas não é veto),
+  proíbe sinais isolados (EXIF/make/data ausentes, WhatsApp, duração curta,
+  baixa resolução), trata prints úteis como review/keep, lê `UserComment`
+  (EXIF e XMP) via `exiftool_json_cached(..., extra=ml.EXIF_TAGS + ["-UserComment",
+  "-ExposureTime","-FNumber"])` sem alterar a lista compartilhada, lê
+  title/origem do sidecar Takeout, reusa journals do media-organize para
+  nomes/datas, nunca usa `-fast2` em vídeo e não chama ffmpeg (zero pixels);
+  escreve `plan.json`, `review.csv`, `report.html` e `summary.txt` (contagens
+  apenas). `DEVLOG.md` com 17 ciclos e testes sintéticos próprios.
+- **shared/review_ui.py** - perfil `declutter` (labels `keep`/`junk`,
+  cabeçalho `path,label,class,subclass,reasons`, grupos por classe, sem
+  export consumível ainda), sincronizado em todas as cópias.
+- **shared/medialib.py** - `SCREEN_RECORDING_NAME_TOKENS` e
+  `screen_recording_name_token()` reutilizados por `media-dedup/social_stamp.py`
+  e `media-declutter` (sem cópia de tokens).
+- Bump de versão dos sete plugins para **2.0.5** (shared alterado) e novo
+  plugin `media-declutter` na mesma versão de lançamento.
+
 ## [2.0.4] - 2026-12-23
 
 ### Adicionado

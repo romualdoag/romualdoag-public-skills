@@ -95,3 +95,20 @@ Format: decision - date - where implemented.
   the venv / downloading models, skippable. P-U4: convert skips `_revisar/` until the user resolves those dates.
 - 2026-12-23: the release is **v2.0.0** from `main`, all six skills at 2.0.0, and it is the first published tag (`v1.0.0` was never created).
 - 2026-12-23: every PR touching a plugin's **shipped** files (`skills/**`, `.claude-plugin/**`, `README.md`, `LICENSE`, `QUICKSTART-WINDOWS.md`) bumps the version of all six plugins + `CHANGELOG.md`; internal `DEVLOG.md`/`SPEC.md`/`tests/**`/`evals/**`/`fixture/**` do not need a bump. `tests/check_repo.py` compares against the git base (`REPO_VERSION_BASE`/`GITHUB_BASE_REF`/`origin/main`|`main`, clear SKIP without git/base) and fails a shipped change without a bump (#620); 2.0.0 is the baseline and 2.0.1 is the first bump checked by it.
+
+## media-declutter (owner decisions 2026-12-23, #633)
+- **Where it lives:** new plugin `media-declutter` (standalone first).
+- **Action:** quarantine to `_declutter/` with undo is the **default**. Permanent delete is a user
+  option: explicit choice, full list shown, dry-run token bound to the SHA-256s (same safeguards as
+  the existing delete rules); undo reports deleted files as not restorable.
+- **Live Photos:** never analysed, neither the still nor its paired video (no metadata signals, no
+  pixels, not listed). When in doubt whether a unit is a Live Photo, skip it (fail-closed).
+- **HEIC that is not part of a Live Photo:** metadata signals only, no pixel analysis.
+- **Throwaway utility photos:** out of scope for v1.
+- **Consolidate:** standalone skill first; a pipeline stage is DECLUTTER-CONSOLIDATE (#642),
+  position still to be confirmed there.
+- **Keep vetoes (spec):** camera make/model or exposure data, GPS, favorites; a people tag is not a
+  clean veto. **Forbidden lone signals:** missing EXIF, missing camera make, missing capture date,
+  WhatsApp origin, short duration, low resolution. Useful screenshots default to review/keep.
+  Units flagged by media-sensitive never appear in declutter galleries. Full taxonomy and safety
+  contract: `plugins/media-declutter/SPEC.md`.

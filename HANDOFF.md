@@ -14,8 +14,11 @@ libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
 
-**Release 2.0.4 (2026-12-23):** all six skills are at 2.0.4 (patch on top of the
-published `v2.0.0` tag): media-sensitive opt-in extra review passes for
+**Release 2.0.5 (2026-12-23):** all seven skills are at 2.0.5: new read-only
+plugin **media-declutter** (spec + metadata scan core, #633/#635; Live Photos
+never analysed or listed; quarantine `_declutter/` and explicit delete arrive
+in #638), shared `review_ui.py` `declutter` profile and shared screen-recording
+name tokens. The 2.0.4 changes remain: media-sensitive opt-in extra review passes for
 OwenElliott s/xs/m (#624: xs pinned, ONNX baked normalization fixed,
 NSFL+NSFW→sensitive, fixture criterion for xs) and Falconsai int8/fp32 (#625:
 conversion licence documented as unconfirmed/experimental, pinned fp32 sibling,
@@ -116,6 +119,7 @@ closed), dedup forkserver fix #532 (#518), storage preflight/move #536/#537/#538
 | media-convert | implemented: scan/apply/undo, parity, quality report, WAL2/WAL3, hwaccel, `win-setup.ps1`, storage move/batches/release (#521/#538), severe-HW CPU retry (#531/#539), MP4 header version allowlist (#535/#539); 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`, `test_scan_siblings.py`; 947 checks at #549; gate #60 a98e678 green | #550 (Takeout phone videos rejected: `ilst` make/model/location), #57 (A03 real-library audit), #353/#354 (win nvenc / mac videotoolbox calibration - owner); gate #378 |
 | media-sensitive | implemented (1.0.0): scan/apply/undo, tie-break opt-in, `review_app`, dense sampling, jobs/resume, pinned models, storage move/preflight (#524/#536); runs last in consolidate (#519/#537) | `run_tests.py` (689 passed at #530 refresh on c17a000; green at #536) + `test_real_models.py`, `test_incremental.py`, `test_photos_guard.py`, `test_storage.py`; gate #451/#530 green | none skill-specific; gate #378 (full evals once before v1.0.0) |
 | media-consolidate | implemented (P02, 1.0.0): init/doctor/scan/dry-run/apply/undo, `space_plan.py`, six stages `intake -> repair -> dedup -> organize -> convert -> sensitive`, storage preflight/move (#525/#537), undo partial + repair serial (#533/#534/#540), release flow (#546/#549) | `run_tests.py` (819 checks at #549) + `test_harden2.py`, `test_incremental.py`, `test_win_native.py`; suite green at #530 refresh on c17a000 | #40 (P03 real-library audit, blocks v1.0.0), #551 (`partial` on fully applied stages), gate #378 |
+| media-declutter | new in 2.0.5: SPEC + read-only metadata scan core (#633/#635): classes keep/review/junk-candidate, keep vetoes, forbidden lone signals, Live Photos fail-closed excluded, no pixels in v1, `plan.json`/`review.csv`/counts-only reports | `tests/run_tests.py` (synthetic; Live pair with/without CID absent, EXIF/XMP marker, vetoes, WhatsApp no-score, placeholder 0 reads, journal names/dates, no ffmpeg) | review/apply/quarantine (#638), eval (#636), OCR (#637), pixels (#639), models (#640), video (#641), consolidate stage (#642), learn (#643) |
 
 Shared infra (main): `shared/` canonical `medialib.py`, `review_ui.py`, `check_prereqs.sh`,
 `apple_playable.swift` synced by `tools/sync_shared.py` per `shared/targets.json`; `medialib.py`

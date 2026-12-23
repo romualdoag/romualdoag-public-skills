@@ -2,7 +2,7 @@
 """Shared local review UI for every plugin (#204): one labels.csv protocol.
 
 Usage:
-  py -I review_ui.py [--profile sensitive|organize|convert|dedup] REVIEW_CSV \\
+  py -I review_ui.py [--profile sensitive|organize|convert|dedup|declutter] REVIEW_CSV \\
       --out labels.csv [--port N] [--no-browser]
   py -I review_ui.py --profile organize REVIEW_CSV --out labels.csv --export overrides.csv
 
@@ -41,6 +41,10 @@ Profiles (auto-detected from the input header, `--profile` overrides it):
              `--export KEEP` writes keep.csv (path,action,decision) with
              every rejected row: re-scan with --exclude-list keep.csv to hold
              those files' whole capture units out (or handle them by hand).
+  declutter  media-declutter review.csv -> labels `keep | junk`
+             (columns path,class,subclass,reasons; path is `path`). Groups
+             are the declarative classes. No export yet: labels.csv is the
+             keep/junk record for the later review/apply step.
 
 Resume: labels.csv is read on start and already-labelled paths are skipped;
 every vote is appended to labels.csv IMMEDIATELY (flush + fsync), so stopping
@@ -75,12 +79,12 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 
 HOST = "127.0.0.1"
-VERSION = "2.0.4"
+VERSION = "2.0.5"
 # Session token for CSRF: minted at startup, injected into the served page;
 # every POST must echo it (X-Review-Token). simple text cross-origin POSTs
 # (text/plain) carry neither this token nor Content-Type: application/json.
 REVIEW_TOKEN = secrets.token_hex(16)
-PROFILES = ("sensitive", "organize", "convert", "dedup")
+PROFILES = ("sensitive", "organize", "convert", "dedup", "declutter")
 
 # Hosts the server may answer: bare loopback only (127.0.0.1:PORT or
 # localhost:PORT). Filled in per instance with the bound port; an expected
@@ -165,6 +169,17 @@ PROFILE_LABELS = {
         },
         title="Revisar keeper/duplicados",
         buttons=("Aprovar (S)", "Rejeitar (N)")),
+    "declutter": _Profile(
+        labels=("keep", "junk"),
+        header=["path", "label", "class", "subclass", "reasons"],
+        media_col="path",
+        group_order=["junk-candidate", "review"],
+        group_titles={
+            "junk-candidate": "Candidatos a lixo",
+            "review": "Revisar",
+        },
+        title="Revisar conteúdo de baixo valor",
+        buttons=("Manter (S)", "Lixo (N)")),
 }
 
 # convert rule -> re-scan flag waiving the planned loss (decision-table.md).
@@ -195,9 +210,11 @@ def detect_profile(fieldnames):
         return "convert"
     if "group" in fields and "tier" in fields and "action" in fields:
         return "dedup"
+    if "class" in fields and "reasons" in fields:
+        return "declutter"
     raise ValueError("cannot detect a review profile from columns %s "
                      "(expected a review.csv/report.csv from media-sensitive, "
-                     "media-organize, media-convert or media-dedup)"
+                     "media-organize, media-convert, media-dedup or media-declutter)"
                      % sorted(fields))
 
 
@@ -488,6 +505,8 @@ def group_of(profile, item):
         return _row_get(row, "status") or "sem-status"
     if profile == "convert":
         return _row_get(row, "rule") or "sem-regra"
+    if profile == "declutter":
+        return _row_get(row, "class") or "sem-classe"
     return _row_get(row, "tier") or "sem-tier"
 
 
@@ -530,6 +549,13 @@ def meta_of(profile, item):
         if _row_get(row, "planned_losses"):
             parts.append("perda: " + _row_get(row, "planned_losses"))
         return "  ·  ".join(parts)
+    if profile == "declutter":
+        parts = [_row_get(row, "class") or "sem classe"]
+        if _row_get(row, "subclass"):
+            parts.append(_row_get(row, "subclass"))
+        if _row_get(row, "reasons"):
+            parts.append(_row_get(row, "reasons"))
+        return "  ·  ".join(parts)
     parts = [(_row_get(row, "action") or "sem ação"),
              _row_get(row, "reason") or "sem motivo"]
     if _row_get(row, "category"):
@@ -556,6 +582,9 @@ def label_row(profile, item, label):
         return [item["path"], label, _row_get(row, "id"),
                 _row_get(row, "rule"), _row_get(row, "reason"),
                 _row_get(row, "planned_losses")]
+    if profile == "declutter":
+        return [item["path"], label, _row_get(row, "class"),
+                _row_get(row, "subclass"), _row_get(row, "reasons")]
     return [item["path"], label, _row_get(row, "group"),
             _row_get(row, "tier"), _row_get(row, "action"),
             _row_get(row, "reason"), _row_get(row, "evidence")]
@@ -595,6 +624,10 @@ def export_consumable(profile, review_path, labels_path, out_path, force=False):
                          "(path,label,max_detector,max_second_opinion,"
                          "evidence,tier) feeds apply.py --only and the S04 "
                          "fixtures directly")
+    if profile == "declutter":
+        raise ValueError("profile declutter needs no export: labels.csv "
+                         "(path,label,class,subclass,reasons) is the keep/junk "
+                         "decision list for the later review/apply step")
     if os.path.isfile(out_path) and not force:
         raise ValueError("export destination %r exists (pass --force to "
                          "overwrite; a backup is made first)" % out_path)
