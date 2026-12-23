@@ -227,6 +227,7 @@ class NoReplaceRenameTests(unittest.TestCase):
             get_errno=mock.Mock(side_effect=lambda: state["errno"]),
             set_errno=mock.Mock())
 
+    @unittest.skipIf(os.name == "nt", "POSIX hard-link fallback path")
     def test_unlink_src_removes_then_raises_keeps_dst(self):
         """unlink(src) that removes src and still raises must not unlink dst."""
         src = os.path.join(self.tmp, "src.bin")
@@ -250,6 +251,7 @@ class NoReplaceRenameTests(unittest.TestCase):
         with open(dst, "rb") as fh:
             self.assertEqual(fh.read(), b"only-copy")
 
+    @unittest.skipIf(os.name == "nt", "POSIX hard-link fallback path")
     def test_unlink_src_failure_keeps_src_and_rolls_back_dst(self):
         """When unlink(src) fails without removing src, dst rollback still happens."""
         src = os.path.join(self.tmp, "src.bin")
@@ -282,6 +284,7 @@ class NoReplaceRenameTests(unittest.TestCase):
         with open(dst, "rb") as fh:
             self.assertEqual(fh.read(), b"fallback-bytes")
 
+    @unittest.skipIf(os.name == "nt", "POSIX hard-link fallback path")
     def test_final_fallback_never_overwrites_existing_dst(self):
         """No plain os.rename fallback: a dst created in the race stays intact."""
         src = os.path.join(self.tmp, "src.bin")
