@@ -412,6 +412,41 @@ def t_windows_change_time(fail, tmp):
         c.close()
 
 
+def t_windows_change_time_real(fail, tmp):
+    """#649: exercise the real NTFS ChangeTime query on native Windows."""
+    if os.name != "nt":
+        print("skip real Windows ChangeTime test (not Windows)")
+        return
+    p = os.path.join(tmp, "win_real.bin")
+    _w(p, b"A" * 100)
+    _old(p)
+    real = os.path.realpath(p)
+    c1 = ml._win_change_time_ns(real)
+    if c1 is None:
+        fail("_win_change_time_ns returned None on native Windows (cache silently off)")
+        return
+    if abs(c1 / 1e9 - time.time()) > 300:
+        fail("_win_change_time_ns is not near wall-clock time (epoch/unit bug): %r" % (c1,))
+    time.sleep(2.1)  # let the ChangeTime leave RACY_WINDOW_S so it can be cached
+    c = ml.SharedCache(os.path.join(tmp, "win_real.sqlite3"))
+    try:
+        h1 = ml.sha256_cached(c, p)
+        if h1 != hashlib.sha256(b"A" * 100).hexdigest():
+            fail("setup: first native Windows hash must be of the file content")
+        st = os.stat(p)
+        time.sleep(0.05)
+        with open(p, "r+b") as fh:  # same size, new content, mtime restored
+            fh.seek(0)
+            fh.write(b"B")
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        if ml.sha256_cached(c, p) == h1:
+            fail("real Windows same-size edit with restored mtime hit the stale hash (#649)")
+        if not c.get(p, "sha256") or c.get(p, "sha256") == h1:
+            fail("real Windows cache must not keep the stale hash after the edit")
+    finally:
+        c.close()
+
+
 def t_young_never_stored(fail, tmp):
     p = os.path.join(tmp, "young.bin")
     _w(p)  # mtime is now: still syncing/extracting
@@ -701,6 +736,7 @@ def run_all():
         t_change_during_read(fail, tmp)
         t_same_size_same_mtime(fail, tmp)
         t_windows_change_time(fail, tmp)
+        t_windows_change_time_real(fail, tmp)
         t_young_never_stored(fail, tmp)
         t_parallel_scans(fail, tmp)
         t_degrade_no_crash(fail, tmp)

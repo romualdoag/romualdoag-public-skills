@@ -724,7 +724,7 @@ def owal_tests(w):
         for x in roots:
             variants.add(os.path.normcase(str(x)))
             variants.add(os.path.normcase(os.path.realpath(str(x))))
-        for k in ("src", "dst", "dest_root"):
+        for k in ("src", "dst", "dest_root", "src_root"):
             if isinstance(r_.get(k), str):
                 v = os.path.normcase(r_[k])
                 for w_ in sorted(variants, key=len, reverse=True):

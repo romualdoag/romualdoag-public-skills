@@ -66,7 +66,7 @@ def sha_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def world(root, name, files=None):
+def world(root, name, files=None, subdir=None):
     """A tiny library + destination + handcrafted media-organize plan."""
     if files is None:
         files = {"a.jpg": b"AAAA-original", "a.xmp": b"<xmp>a</xmp>",
@@ -74,15 +74,16 @@ def world(root, name, files=None):
     lib = os.path.join(root, name + "-lib")
     dest = os.path.join(root, name + "-dest")
     out = os.path.join(root, name + "-out")
-    os.makedirs(lib)
+    base = os.path.join(lib, subdir) if subdir else lib
+    os.makedirs(base)
     os.makedirs(dest)
     os.makedirs(out)
     for n, data in files.items():
-        with open(os.path.join(lib, n), "wb") as fh:
+        with open(os.path.join(base, n), "wb") as fh:
             fh.write(data)
-    a = os.path.join(lib, "a.jpg")
-    ax = os.path.join(lib, "a.xmp")
-    b = os.path.join(lib, "b.jpg")
+    a = os.path.join(base, "a.jpg")
+    ax = os.path.join(base, "a.xmp")
+    b = os.path.join(base, "b.jpg")
     da = os.path.join(dest, "2020", "2020-01-01_120000.jpg")
     dax = os.path.join(dest, "2020", "2020-01-01_120000.xmp")
     db = os.path.join(dest, "2020", "2020-01-02_120000.jpg")
@@ -270,6 +271,52 @@ def test_pending_hash_verification(root, env):
     check(not os.path.exists(dst_b), "pending restore removes the dst")
 
 
+def test_removed_source_folder(root, env):
+    # copy undo only deletes the copy; a deleted source folder is not 'offline'
+    lib, dest, out, plan = world(root, "copygone")
+    before_dest = snap(dest)
+    r = run([os.path.join(SCRIPTS, "apply.py"), plan, "--mode", "copy",
+             "--apply", "--jobs", "1"], env)
+    check(r.returncode == 0, "copygone apply succeeds")
+    shutil.rmtree(lib)
+    r = run([os.path.join(SCRIPTS, "undo.py"), os.path.join(out, "journal.jsonl"),
+             "--jobs", "1"], env)
+    check(r.returncode == 0 and snap(dest) == before_dest,
+          "copy undo still reverts after the source folder is deleted", r.stdout)
+    check(not os.path.exists(lib), "copy undo did not recreate the deleted source folder")
+    # move undo recreates a deleted subgroup when the recorded source root exists
+    lib, dest, out, plan = world(root, "movesub", subdir="album")
+    before_lib = snap(lib)
+    r = run([os.path.join(SCRIPTS, "apply.py"), plan, "--mode", "move",
+             "--apply", "--jobs", "1"], env)
+    check(r.returncode == 0, "movesub apply succeeds")
+    shutil.rmtree(os.path.join(lib, "album"))
+    r = run([os.path.join(SCRIPTS, "undo.py"), os.path.join(out, "journal.jsonl"),
+             "--jobs", "1"], env)
+    check(r.returncode == 0 and snap(lib) == before_lib and snap(dest) == {},
+          "move undo recreates a deleted source subfolder", r.stdout)
+
+
+def test_apply_prehash_failure_no_pending(root, env):
+    if os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0):
+        return  # chmod cannot make a file unreadable here
+    lib, dest, out, plan = world(root, "badread")
+    victim = os.path.join(lib, "b.jpg")
+    os.chmod(victim, 0)
+    try:
+        r = run([os.path.join(SCRIPTS, "apply.py"), plan, "--mode", "copy",
+                 "--apply", "--jobs", "1"], env, ok=False)
+        journal = os.path.join(out, "journal.jsonl")
+        rs = recs(journal) if os.path.exists(journal) else []
+        check(r.returncode != 0 and "cannot read source" in r.stdout,
+              "apply refuses an unreadable source before mutating", r.stdout + r.stderr)
+        check(not any(x.get("action") == "pending" for x in rs),
+              "prehash failure leaves no pending intentions in the journal")
+        check(snap(dest) == {}, "prehash failure copied nothing")
+    finally:
+        os.chmod(victim, 0o600)
+
+
 def test_apply_pending_carries_hash(root, env):
     lib, dest, out, plan = world(root, "killhash")
     before_lib, before_dest = snap(lib), snap(dest)
@@ -304,6 +351,8 @@ def main():
         test_missing_source_root(tmp, env)
         test_foreign_file_at_target(tmp, env)
         test_pending_hash_verification(tmp, env)
+        test_removed_source_folder(tmp, env)
+        test_apply_prehash_failure_no_pending(tmp, env)
         test_apply_pending_carries_hash(tmp, env)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

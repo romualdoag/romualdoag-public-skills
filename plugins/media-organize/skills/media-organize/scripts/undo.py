@@ -201,20 +201,22 @@ def _restore_destination(src, actual):
 
 
 def _missing_root(r):
-    """Message when the journal roots are unavailable (offline/renamed folder), else None.
+    """Message when a recorded journal root is unavailable (offline/renamed), else None.
 
-    #654: a missing destination root or original source folder means the library
+    #654: a missing destination root or recorded source root means the library
     is not mounted/available, not that the files were already reverted. The
     record must stay armed instead of being disarmed by a journal `undo` line.
+    Only roots recorded by apply (`dest_root`, `src_root` for move mode) are
+    checked: a deleted source folder of a copy undo or a legacy journal without
+    roots is not treated as offline (undo recreates missing parents as before).
     """
     root = r.get("dest_root")
     if root and not os.path.isdir(root):
         return "destination root is missing (library offline?): %s" % root
-    src = r.get("src")
-    if isinstance(src, str) and src:
-        parent = os.path.dirname(src)
-        if parent and not os.path.isdir(parent):
-            return "source folder is missing (library offline?): %s" % parent
+    if r.get("mode") == "move":
+        sroot = r.get("src_root")
+        if isinstance(sroot, str) and sroot and not os.path.isdir(sroot):
+            return "source root is missing (library offline?): %s" % sroot
     return None
 
 
