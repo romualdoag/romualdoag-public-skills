@@ -133,7 +133,8 @@ ALLOWLIST = {
     "dedup": {"--exact-only", "--workers", "--jobs", "--cache", "--no-thumbs",
               "--exclude-list", "--no-pixel", "--ocr", "--no-social",
               "--social-action", "--social-labels", "--dedup-exact-action",
-              "--merge-metadata", "--incremental", "--since", "--state-file"},
+              "--merge-metadata", "--incremental", "--since", "--state-file",
+              "--related-detail"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
                  "--layout", "--video-local", "--exclude-list",
                  "--incremental", "--since", "--state-file"},
@@ -162,7 +163,8 @@ OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
                   "--to", "--confirm", "--reason", "--ocr", "--takeout-trash",
                   "--social-action", "--social-labels", "--dedup-exact-action",
-                  "--since", "--state-file", "--exclude-list", "--only"}
+                  "--since", "--state-file", "--exclude-list", "--only",
+                  "--related-detail"}
 
 SKIP_RULES = {
     "intake": "only with --work-mode in-place",
@@ -4530,6 +4532,48 @@ def _dedup_plan_info(state):
     return groups, manifest
 
 
+def _dedup_related_counts(state):
+    """Related pair counts from the dedup plan (#587): total/actionable/series.
+
+    Actionable excludes burst/retake pairs (`separate shots ...`), which are
+    expected different photos. Mirrors media-dedup's stable category mapping.
+    """
+    plan = _load_json_file(sibling_plan_file(state, "dedup"))
+    if not isinstance(plan, dict):
+        return {"total_pairs": 0, "actionable_pairs": 0, "burst_pairs": 0, "series": 0}
+    rel = plan.get("related") if isinstance(plan.get("related"), list) else []
+    total = burst = 0
+    series = set()
+    for r in rel:
+        if not isinstance(r, dict):
+            continue
+        why = r.get("why") or ""
+        n = 1
+        if "pair_count" in r:
+            try:
+                n = max(1, int(r["pair_count"]))
+            except (TypeError, ValueError):
+                n = 1
+        elif "members_a" in r or "members_b" in r:
+            ma = r.get("members_a") or [r.get("a")]
+            mb = r.get("members_b") or [r.get("b")]
+            n = max(1, len(ma) * len(mb))
+        total += n
+        if why.startswith("separate shots"):
+            burst += n
+        if r.get("series"):
+            series.add(r["series"])
+    return {"total_pairs": total, "actionable_pairs": total - burst,
+            "burst_pairs": burst, "series": len(series)}
+
+
+def _dedup_related_line(counts):
+    """One-line dedup related summary quoting the actionable count (#587)."""
+    return ("dedup related: %d pair(s) total, %d actionable (excludes "
+            "bursts/retakes), %d series"
+            % (counts["total_pairs"], counts["actionable_pairs"], counts["series"]))
+
+
 def _dedup_losers(state, exact_action="quarantine"):
     """Media paths the dedup plan marks as losers to move/delete."""
     groups, _manifest = _dedup_plan_info(state)
@@ -4953,6 +4997,7 @@ def do_scan_sibling(state, stage, extra_opts):
         rec["scan"]["jobs"] = convert_jobs
     if stage == "dedup":
         rec["scan"]["social"] = do_scan_social(state, list(extra_opts))
+        rec["scan"]["related"] = _dedup_related_counts(state)
     recent = organize_recent_skipped(state) if stage == "organize" else None
     if recent:
         rec["scan"]["recent_skipped"] = _recent_record(recent)
@@ -4965,6 +5010,8 @@ def do_scan_sibling(state, stage, extra_opts):
         print("convert scanned: %s (jobs=%d)" % (plan_path, convert_jobs))
     else:
         print("%s scanned: %s" % (stage, plan_path))
+    if stage == "dedup":
+        print(_dedup_related_line(rec["scan"]["related"]))
     if recent:
         print(format_recent_skipped_warning(recent))
 
@@ -5497,6 +5544,8 @@ def do_dryrun_sibling(state, stage, extra_opts):
             social_block += "\n[social-stamp partial refusal: exit 3]\n"
     recent = organize_recent_skipped(state) if stage == "organize" else None
     recent_warn = format_recent_skipped_warning(recent) if recent else None
+    dedup_related = _dedup_related_counts(state) if stage == "dedup" else None
+    dedup_related_line = _dedup_related_line(dedup_related) if dedup_related is not None else None
     convert_growth_block = ""
     if stage == "convert":
         # #597: forecast output growth and growth-guard rejection risk before apply.
@@ -5512,6 +5561,8 @@ def do_dryrun_sibling(state, stage, extra_opts):
             fh.write(convert_growth_block)
         if recent_warn and "still changing" not in (proc.stdout or ""):
             fh.write(recent_warn + "\n")
+        if dedup_related_line and "dedup related:" not in (proc.stdout or ""):
+            fh.write(dedup_related_line + "\n")
         if proc.returncode == 3:
             fh.write("\n[sibling partial refusal: exit 3]\n")
         if social_block is not None:
@@ -5526,6 +5577,8 @@ def do_dryrun_sibling(state, stage, extra_opts):
     if stage == "dedup":
         if exact_delete_token:
             rec["dry_run"]["exact_delete_token"] = exact_delete_token
+        if dedup_related is not None:
+            rec["dry_run"]["related"] = dedup_related
         social_info = {"status": "ran"} if social is not None else {"status": "skipped"}
         if social is not None:
             social_info["action"] = social_action or "skip"
@@ -5561,6 +5614,9 @@ def do_dryrun_sibling(state, stage, extra_opts):
     # stdout too (the sibling dry-run output stays in dryrun.txt).
     if convert_growth_block:
         print(convert_growth_block.rstrip("\n"))
+    # #587: the dedup stage question quotes the actionable related count.
+    if dedup_related_line:
+        print(dedup_related_line)
     print("CONFIRM TOKEN: %s" % token)
 
 

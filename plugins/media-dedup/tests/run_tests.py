@@ -135,7 +135,7 @@ def tree(root):
 def part1():
     for mod in ("test_keeper.py", "test_verify.py", "test_apply.py", "test_grouping.py",
                 "test_d06_loops.py", "test_live_guard.py", "test_merge.py", "test_related_report.py",
-                "test_related_classes.py",
+                "test_related_classes.py", "test_related_volume.py",
                 "test_parallel.py", "test_win_native.py", "test_resume.py", "test_incremental.py",
                 "test_cross_root.py", "test_rollback_guard.py", "test_path_guards.py",
                 "test_sec_core.py", "test_path_alias.py", "test_calibrate.py",
