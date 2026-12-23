@@ -98,7 +98,11 @@ photo, a video call) default to `review`/`keep`, never `junk-candidate`:
   The OCR pass is opt-in (`--ocr`), local and in-memory only: only category
   ids (`ocr_*`) and the numeric `text_area_ratio` feature are persisted; no
   recognised text, no OCR cache, no network. Missing engine prints one
-  warning, exits 0 and produces output identical to the flag being off.
+  warning, exits 0 and produces output identical to the flag being off. A
+  per-file OCR failure demotes a marked `junk-candidate` to `review` with the
+  `ocr_failed` reason token. Pixel-only rows never become `junk-candidate`
+  through OCR: chat OCR on a pixel-flagged row stays `review` (subclass
+  `chat`).
 
 ## 5. Safety contract
 

@@ -14,8 +14,10 @@ skill folder). This file is the short operator view bundled with the skill.
 Subclasses: `chat`, `screenshot`, `card/meme`, `ad`, `forwarded video`,
 `screen recording`. Metadata emits `screenshot` (marker) and
 `screen_recording` (shared filename tokens). With opt-in `--ocr`, `chat`
-keywords/shape emit `junk-candidate`/`chat` (unless a useful-name hint keeps
-it `review`), `keep_suggested`/`review`/`screenshot_other` become `review`.
+keywords/shape emit `junk-candidate`/`chat` only for a marker-based screenshot
+(unless a useful-name hint keeps it `review`); pixel-only rows stay `review`,
+and `keep_suggested`/`review`/`screenshot_other` become `review`. A per-file
+OCR failure demotes a marked `junk-candidate` to `review` (`ocr_failed`).
 With opt-in `--pixels`, unmarked screenshot-like frames add `review` rows
 (reason `pixel_screenshot*`), never `junk-candidate` by themselves. HEIC/HEIF
 not part of a Live Photo and Live Photo units are never pixel-probed or

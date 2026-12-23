@@ -867,6 +867,8 @@ log = os.environ.get("FAKE_OCR_LOG")
 if log:
     with open(log, "a", encoding="utf-8") as fh:
         fh.write(os.path.basename(img) + "\\n")
+if os.environ.get("FAKE_OCR_FAIL") == "1":
+    sys.exit(1)
 mp = os.environ.get("FAKE_OCR_MAP")
 data = {}
 if mp and os.path.isfile(mp):
@@ -1246,6 +1248,12 @@ def test_pixels_scan_fixtures_review_only(work):
           not any(tok in px_src for tok in
                   ("1080", "2400", "1920", "1170", "1284", "2778", "2340")),
           "hard-coded resolution in pixels.py")
+    check("pixels: EXIF orientation swaps dims for aspect and learned sizes",
+          dsmod._first_image_dims([{"ImageWidth": 4000, "ImageHeight": 3000,
+                                    "Orientation": 6}]) == (3000, 4000)
+          and dsmod._first_image_dims([{"ImageWidth": 4000, "ImageHeight": 3000,
+                                        "Orientation": "Horizontal (normal)"}])
+          == (4000, 3000), "orientation ignored")
 
 
 def test_flags_heic_live_placeholder_safety(work):
@@ -1356,6 +1364,55 @@ def test_flags_heic_live_placeholder_safety(work):
         check("pixels P1: placeholder check skipped (no sparse fs/POSIX)", True)
 
 
+def test_ocr_failure_and_pixel_chat_stay_review(work):
+    """Haiku review: OCR failure demotes to review; pixel-only chat stays review."""
+    if os.name == "nt":
+        check("ocr failure/pixel chat: skipped (POSIX shim unavailable)", True)
+        return
+    shim = _make_ocr_shim(work)
+    map_empty = os.path.join(work, "ocr_fail_map.json")
+    with open(map_empty, "w", encoding="utf-8") as fh:
+        json.dump({}, fh)
+    lib = os.path.join(work, "lib_ocr_fail")
+    p = os.path.join(lib, "receipt_shot.png")
+    img(p, "red")
+    exif(p, "-UserComment=Screenshot")
+    out = os.path.join(work, "out_ocr_fail")
+    r = run_scan(lib, out, work, extra=["--ocr"], env_extra={
+        "DECLUTTER_TESSERACT": shim, "FAKE_OCR_MAP": map_empty,
+        "FAKE_OCR_FAIL": "1"})
+    rows = rows_by_base(out)
+    row = rows.get("receipt_shot.png")
+    c = load_plan(out)["counts"]
+    check("ocr failure: marked screenshot demoted to review with ocr_failed",
+          r.returncode == 0 and row is not None
+          and row["class"] == "review"
+          and "ocr_failed" in row["reasons"]
+          and c.get("ocr_failed") == 1 and c.get("ocr_analyzed") == 0,
+          "%s %s" % (row, c))
+    lib2 = os.path.join(work, "lib_px_ocr_chat")
+    _make_pixel_fixtures(lib2, names=["chat_layout.png"])
+    map_chat = os.path.join(work, "ocr_px_chat_map.json")
+    with open(map_chat, "w", encoding="utf-8") as fh:
+        json.dump({"chat_layout.png": {
+            "w": 360, "h": 800,
+            "lines": ["10:21", "10:22", "10:23", "digitando"]}}, fh)
+    out2 = os.path.join(work, "out_px_ocr_chat")
+    r2 = run_scan(lib2, out2, work, extra=["--pixels", "--ocr"],
+                  env_extra={"DECLUTTER_TESSERACT": shim,
+                             "FAKE_OCR_MAP": map_chat})
+    rows2 = rows_by_base(out2)
+    chat = rows2.get("chat_layout.png")
+    check("pixel-only chat + OCR stays review (never junk-candidate)",
+          r2.returncode == 0 and chat is not None
+          and chat["class"] == "review"
+          and chat["subclass"] == "chat"
+          and "pixel_screenshot" in chat["reasons"]
+          and "ocr_chat" in chat["reasons"]
+          and load_plan(out2)["counts"].get("junk-candidate") == 0,
+          str(chat))
+
+
 def test_real_ocr_engine_optional(work):
     """Real local engine smoke test when available (honest skip otherwise)."""
     eng, why = tcmod.detect_engine()
@@ -1403,6 +1460,7 @@ def run_all():
         test_missing_engine_ffmpeg_parity(work)
         test_pixels_scan_fixtures_review_only(work)
         test_flags_heic_live_placeholder_safety(work)
+        test_ocr_failure_and_pixel_chat_stay_review(work)
         test_real_ocr_engine_optional(work)
         for _fname, _label in (
                 ("test_eval_636.py", "DECLUTTER-EVAL (#636, test_eval_636.py)"),

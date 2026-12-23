@@ -82,10 +82,13 @@ trusted; with n=4 synthetic negatives the 0/4 upper bound is still ~49%.
   one time line.
 - Categories: keep-only -> `keep_suggested`; chat-only -> `chat`; both ->
   `review`; neither -> `screenshot_other`. In the scan, `keep_suggested`,
-  `review` and `screenshot_other` map to `review` (never junk), `chat` maps
-  to `junk-candidate`/`chat` unless a useful-name hint keeps it `review`.
-  Only the category id (`ocr_<category>`) and numeric `text_area_ratio` are
-  persisted; recognised text is discarded in memory.
+  `review` and `screenshot_other` map to `review` (never junk), `chat` on a
+  marker-based `junk-candidate` maps to `junk-candidate`/`chat`; a pixel-only
+  row stays `review` even when OCR reports chat, and a useful-name hint keeps
+  it `review`. A per-file OCR failure demotes a marked `junk-candidate` to
+  `review` with reason `ocr_failed`. Only the category id (`ocr_<category>`)
+  and numeric `text_area_ratio` are persisted; recognised text is discarded
+  in memory.
 - `text_area_ratio` is the union area of kept word boxes divided by the page
   area (both from the TSV), rounded to 4 decimals. Words with confidence < 30
   are ignored. Engine probe and limits are in `ocr-engines.md`.

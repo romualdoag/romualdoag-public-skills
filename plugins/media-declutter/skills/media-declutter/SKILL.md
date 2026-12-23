@@ -102,7 +102,7 @@ opt-in (ask before downloads; no-go; [references/model-bakeoff.md](references/mo
 
 - `keep`: keep veto or no positive signal (not listed).
 - `review`: screen recordings (`screen_recording_name:*`), marked screenshots with a useful-name hint (`useful_name_hint:*`), OCR `keep_suggested`, `review` (both chat and useful terms) and `screenshot_other`, and pixel screenshot rows (`pixel_screenshot*`, review-only).
-- `junk-candidate`: screenshot marker `UserComment` containing `Screenshot` (EXIF or XMP), subclass `screenshot`; only OCR chat shape (`ocr_chat`, several `HH:MM` lines or presence/typing strings) moves a marked screenshot to subclass `chat` unless a useful-name hint keeps it `review`.
+- `junk-candidate`: screenshot marker `UserComment` containing `Screenshot` (EXIF or XMP), subclass `screenshot`; only OCR chat shape (`ocr_chat`, several `HH:MM` lines or presence/typing strings) moves a marked screenshot to subclass `chat` unless a useful-name hint keeps it `review`; pixel-only rows stay `review`, and a per-file OCR failure demotes a marked candidate to `review` (`ocr_failed`).
 - `reasons` is a `;`-separated list of stable tokens on every row.
 
 See [references/taxonomy.md](references/taxonomy.md) for classes, vetoes and

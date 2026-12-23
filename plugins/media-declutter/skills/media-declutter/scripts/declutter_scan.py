@@ -385,11 +385,23 @@ def _useful_name_hint(names):
     return None
 
 
+def _orientation_swaps(value):
+    """True when EXIF orientation rotates 90/270 (dimensions are swapped)."""
+    if isinstance(value, (int, float)):
+        return int(value) in (5, 6, 7, 8)
+    s = str(value or "").strip().lower()
+    m = re.search(r"\b([1-8])\b", s)
+    if m:
+        return int(m.group(1)) in (5, 6, 7, 8)
+    return "rotate 90" in s or "rotate 270" in s
+
+
 def _first_image_dims(metas):
     """Return (width, height) from metadata tags, or (None, None)."""
     for meta in metas:
         w = h = None
         size = None
+        orient = None
         for k, v in (meta or {}).items():
             bare = k.split(":", 1)[-1]
             if v is None:
@@ -406,6 +418,8 @@ def _first_image_dims(metas):
                     pass
             elif bare == "ImageSize" and isinstance(v, str) and "x" in v:
                 size = v
+            elif bare == "Orientation":
+                orient = v
         if (not w or not h) and size:
             parts = size.lower().split("x", 1)
             try:
@@ -414,6 +428,8 @@ def _first_image_dims(metas):
             except (IndexError, ValueError):
                 pass
         if w and h and w > 0 and h > 0:
+            if _orientation_swaps(orient):
+                return int(h), int(w)
             return int(w), int(h)
     return None, None
 
@@ -468,7 +484,13 @@ def _apply_ocr_result(ctx, result):
     useful = any(r.startswith("useful_name_hint:") for r in reasons)
     if category == "chat":
         ctx["subclass"] = "chat"
-        ctx["class"] = "review" if useful else "junk-candidate"
+        # Only a marker-based screenshot can become junk-candidate; a
+        # pixel-only row stays review (the pixel tier never raises it).
+        if (useful or not ctx.get("marker")
+                or ctx.get("class") != "junk-candidate"):
+            ctx["class"] = "review"
+        else:
+            ctx["class"] = "junk-candidate"
     elif category == "review":
         ctx["subclass"] = "chat"
         ctx["class"] = "review"
@@ -929,7 +951,7 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
             "xmp_rating": xmp_rating, "origin": origin,
             "capture_date": capture_date, "class": cls,
             "subclass": subclass, "reasons": list(reasons),
-            "features": None, "ocr_class": None,
+            "features": None, "ocr_class": None, "marker": marker,
         }
         if marker and not is_video:
             w, h = _first_image_dims(metas)
@@ -1009,6 +1031,10 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
             res = tc.classify_image(target, engine=ocr_engine)
             if not res:
                 ocr_failed += 1
+                if ctx["class"] == "junk-candidate":
+                    ctx["class"] = "review"
+                if "ocr_failed" not in ctx["reasons"]:
+                    ctx["reasons"].append("ocr_failed")
                 continue
             if _apply_ocr_result(ctx, res):
                 ocr_analyzed += 1

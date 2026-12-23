@@ -173,7 +173,9 @@ instalados quando o número da versão muda.
   (`keep_suggested`/`chat`/`review`/`screenshot_other`), persistindo apenas
   ids de categoria (`ocr_*`) e a razão numérica `text_area_ratio`; recibo
   dentro de conversa vira `review`, conversa vira `junk-candidate`/`chat`,
-  sem match vira `screenshot_other` (nunca lixo). Sem texto OCR em saída,
+  sem match vira `screenshot_other` (nunca lixo). Falha de OCR por arquivo
+  rebaixa candidato marcado para `review` (`ocr_failed`); linha só de píxels
+  permanece `review` mesmo com chat no OCR. Sem texto OCR em saída,
   cache ou log; sem rede e sem instalar/baixar nada no scan; motor ausente
   gera um aviso, sai 0 e produz saída idêntica à sem `--ocr`. Flag `--ocr`
   desligada por padrão.
