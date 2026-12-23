@@ -241,7 +241,8 @@ def takeout_trash_line(info):
 
 # ------------------------------------------------------------ path comparisons (PATH-P11)
 def norm_path_key(p):
-    """Canonical comparison key for one filesystem path: realpath (resolves
+    """Canonical comparison key for one filesystem path: local Windows
+    admin-share spelling mapped to its drive form + realpath (resolves
     symlinks, so a guard cannot be dodged through a link) + NFC (macOS
     writes NFD bytes on disk) + casefold (os.path.normcase is identity on
     macOS and POSIX, so compare case-insensitively everywhere instead:
@@ -249,20 +250,74 @@ def norm_path_key(p):
     the files."""
     p = os.fspath(p)
     try:
-        rp = os.path.realpath(p)
+        rp = _windows_local_admin_path(p)
+        try:
+            rp = os.path.realpath(rp)
+        except OSError:
+            rp = os.path.abspath(rp)
+        rp = _windows_local_admin_path(rp)
     except OSError:
-        rp = os.path.abspath(p)
+        rp = os.path.abspath(os.fspath(p))
     return unicodedata.normalize("NFC", rp).casefold()
+
+
+def _inside_by_dir_identity(path, folder):
+    """True when an existing directory ancestor of `path` is the same physical
+    directory as `folder` (alias spelling `os.path.realpath` did not
+    canonicalize: Windows UNC admin/hostname/IP share, bind mount).
+
+    Walks `path`'s parent chain and compares the identity keys of each existing
+    directory (`physical_file_keys`: dev+ino when the filesystem reports it,
+    plus canonical realpath) with `folder`'s. Returns None when the answer
+    cannot be determined (folder unreadable, no usable identity, unexpected
+    stat error): the caller fails closed. A missing path/folder (ENOENT /
+    ENOTDIR) is definite, not unsure: lexical comparison already covers it.
+    """
+    try:
+        fst = os.stat(folder)
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return None
+    if not stat.S_ISDIR(fst.st_mode):
+        return False
+    fkeys = physical_file_keys(folder, fst)
+    if not fkeys:
+        return None
+    try:
+        cur = os.path.abspath(os.fspath(path))
+    except (TypeError, ValueError):
+        return None
+    unsure = False
+    while True:
+        st = None
+        try:
+            st = os.stat(cur)
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except OSError:
+            unsure = True
+        if st is not None and stat.S_ISDIR(st.st_mode):
+            if physical_file_keys(cur, st) & fkeys:
+                return True
+        parent = os.path.dirname(cur)
+        if parent == cur:  # filesystem root
+            return None if unsure else False
+        cur = parent
 
 
 def path_inside(path, folder):
     """True when `path` is `folder` itself or lives under it (separator-aware).
 
-    Both sides go through norm_path_key (realpath + NFC + casefold), so a
-    reference/quarantine/source folder spelled with different case, NFD bytes
-    or through a symlink still protects what is under it. Fail-closed: on a
-    case-sensitive volume a case variant counts as inside (the file is kept,
-    never moved) rather than risk touching a protected file."""
+    Both sides go through norm_path_key (local Windows admin shares mapped to
+    their drive form, realpath + NFC + casefold), so a reference/quarantine/
+    source folder spelled with different case, NFD bytes, through a symlink or
+    via `\\\\localhost\\C$`/127.0.0.1 still protects what is under it. When the
+    lexical keys differ, the directory identity is compared up the parent chain
+    of `path` (dev+ino / canonical realpath), so another UNC hostname/IP spelling
+    of the same folder or a bind mount still counts as inside. Fail-closed: a
+    case variant counts as inside, and an identity lookup that cannot be
+    verified counts as inside rather than risk touching a protected file."""
     p = norm_path_key(path)
     f = norm_path_key(folder)
     if p == f:
@@ -270,7 +325,10 @@ def path_inside(path, folder):
     base = f.rstrip(os.sep)
     if not base:  # `folder` is a filesystem root (POSIX "/"): every absolute path is inside
         return p.startswith(os.sep)
-    return p.startswith(base + os.sep)
+    if p.startswith(base + os.sep):
+        return True
+    ident = _inside_by_dir_identity(path, folder)
+    return True if ident is None else ident
 
 
 def refuse_if_photos_library(*paths, what="path"):
@@ -4288,8 +4346,11 @@ def no_replace_rename(src, dst):
 
     Windows os.rename refuses an existing target natively. On POSIX uses
     renameat2(RENAME_NOREPLACE) on Linux and renamex_np(RENAME_EXCL) on macOS;
-    only filesystems that reject the flag fall back to a lexists check plus
-    os.rename. Raises FileExistsError when dst exists and OSError otherwise.
+    filesystems that reject the flag fall back to an atomic hard link + unlink
+    for regular files (link fails with EEXIST if dst appears). When neither a
+    no-replace rename flag nor a hard link is available the call fails with
+    OSError(ENOTSUP) instead of a plain os.rename, which would overwrite dst
+    on POSIX. Raises FileExistsError when dst exists and OSError otherwise.
     """
     src_s, dst_s = os.fspath(src), os.fspath(dst)
     if os.name == "nt":
@@ -4340,7 +4401,9 @@ def no_replace_rename(src, dst):
     # Fallback when the FS rejects renameat2/RENAME_EXCL: hard link + unlink
     # is an atomic no-replace for regular files (a dst created in between
     # makes link() fail with EEXIST instead of being overwritten; review gap
-    # of #536). Directories/symlinks fall through to the old check+rename.
+    # of #536). Directories/symlinks (or a FS without hard links) fall through
+    # to the fail-closed error below: a plain os.rename can replace an
+    # existing dst on POSIX (RENAME-FALLBACK #647).
     try:
         os.link(src_s, dst_s, follow_symlinks=False)
     except FileExistsError:
@@ -4351,13 +4414,31 @@ def no_replace_rename(src, dst):
         try:
             os.unlink(src_s)
         except OSError:
+            # Only roll back the link (unlink dst) after proving src still
+            # exists as the same file. unlink(src) can remove src and still
+            # raise (replayed/interrupted request): then dst is the only name
+            # left and must be kept. Unknown/error states keep dst too.
+            src_st = dst_st = None
             try:
-                os.unlink(dst_s)
+                src_st = os.lstat(src_s)
             except OSError:
                 pass
+            try:
+                dst_st = os.lstat(dst_s)
+            except OSError:
+                pass
+            src_ino = getattr(src_st, "st_ino", 0) or 0
+            dst_ino = getattr(dst_st, "st_ino", 0) or 0
+            if src_ino and dst_ino and os.path.samestat(src_st, dst_st):
+                try:
+                    os.unlink(dst_s)
+                except OSError:
+                    pass
             raise
         return
-    os.rename(src_s, dst_s)
+    raise OSError(errno.ENOTSUP,
+                  "no atomic no-replace rename available on this filesystem "
+                  "(no renameat2/RENAME_EXCL and no hard links)", src_s)
 
 
 # ------------------------------------------------------------------ progress

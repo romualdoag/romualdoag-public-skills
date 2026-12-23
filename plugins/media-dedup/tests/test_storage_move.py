@@ -212,6 +212,100 @@ class NoReplaceRenameTests(unittest.TestCase):
             ap._rename_noclobber(src, dst)
         self.assertEqual(calls, [0x00000004])
 
+    # ---- RENAME-FALLBACK #647: hard-link fallback safety --------------------
+    def _force_link_fallback(self):
+        """Make the renameat2/RENAME_EXCL probe fail with ENOSYS."""
+        state = {"errno": 0}
+
+        def fake_renameat2(*args):
+            state["errno"] = errno.ENOSYS
+            return -1
+
+        fake_libc = types.SimpleNamespace(renameat2=fake_renameat2)
+        return mock.patch.multiple(
+            "ctypes", CDLL=mock.Mock(return_value=fake_libc),
+            get_errno=mock.Mock(side_effect=lambda: state["errno"]),
+            set_errno=mock.Mock())
+
+    def test_unlink_src_removes_then_raises_keeps_dst(self):
+        """unlink(src) that removes src and still raises must not unlink dst."""
+        src = os.path.join(self.tmp, "src.bin")
+        dst = os.path.join(self.tmp, "dst.bin")
+        with open(src, "wb") as fh:
+            fh.write(b"only-copy")
+        real_unlink = os.unlink
+
+        def remove_then_raise(path, *a, **kw):
+            if os.path.abspath(os.fspath(path)) == os.path.abspath(src):
+                real_unlink(path, *a, **kw)
+                raise OSError(errno.EIO, "simulated unlink failure after removal")
+            return real_unlink(path, *a, **kw)
+
+        with self._force_link_fallback(), \
+                mock.patch.object(os, "unlink", side_effect=remove_then_raise):
+            with self.assertRaises(OSError):
+                ap.ml.no_replace_rename(src, dst)
+        self.assertFalse(os.path.exists(src))
+        self.assertTrue(os.path.isfile(dst), "dst (the only remaining copy) was unlinked")
+        with open(dst, "rb") as fh:
+            self.assertEqual(fh.read(), b"only-copy")
+
+    def test_unlink_src_failure_keeps_src_and_rolls_back_dst(self):
+        """When unlink(src) fails without removing src, dst rollback still happens."""
+        src = os.path.join(self.tmp, "src.bin")
+        dst = os.path.join(self.tmp, "dst.bin")
+        with open(src, "wb") as fh:
+            fh.write(b"source")
+        real_unlink = os.unlink
+
+        def fail_without_remove(path, *a, **kw):
+            if os.path.abspath(os.fspath(path)) == os.path.abspath(src):
+                raise OSError(errno.EACCES, "simulated unlink failure")
+            return real_unlink(path, *a, **kw)
+
+        with self._force_link_fallback(), \
+                mock.patch.object(os, "unlink", side_effect=fail_without_remove):
+            with self.assertRaises(OSError):
+                ap.ml.no_replace_rename(src, dst)
+        self.assertTrue(os.path.isfile(src))
+        self.assertFalse(os.path.exists(dst))
+
+    def test_final_fallback_never_overwrites_existing_dst(self):
+        """No plain os.rename fallback: a dst created in the race stays intact."""
+        src = os.path.join(self.tmp, "src.bin")
+        dst = os.path.join(self.tmp, "dst.bin")
+        with open(src, "wb") as fh:
+            fh.write(b"source")
+        with open(dst, "wb") as fh:
+            fh.write(b"occupied")
+        with self._force_link_fallback(), \
+                mock.patch.object(ap.ml.os.path, "lexists", return_value=False), \
+                mock.patch.object(os, "link",
+                                  side_effect=OSError(errno.EOPNOTSUPP, "links unsupported")):
+            with self.assertRaises(OSError) as ctx:
+                ap.ml.no_replace_rename(src, dst)
+        self.assertEqual(getattr(ctx.exception, "errno", None), errno.ENOTSUP)
+        with open(dst, "rb") as fh:
+            self.assertEqual(fh.read(), b"occupied")
+        with open(src, "rb") as fh:
+            self.assertEqual(fh.read(), b"source")
+
+
+class LinkFallbackErrorTests(unittest.TestCase):
+    """RENAME-FALLBACK #647: Windows 'not supported' link errors fall back."""
+
+    def test_link_noclobber_falls_back_for_einval_and_winerrors(self):
+        class _WinError(OSError):
+            def __init__(self, winerror):
+                super().__init__(errno.EIO, "simulated Windows not-supported error")
+                self.winerror = winerror
+
+        for exc in (OSError(errno.EINVAL, "Invalid argument"),
+                    _WinError(1), _WinError(50)):
+            with mock.patch.object(ap.os, "link", side_effect=exc):
+                self.assertFalse(ap._link_noclobber("src", "dst"),
+                                 "must fall back to no-hardlinks path for %r" % (exc,))
+
 
 class SpaceCheckTests(unittest.TestCase):
     def setUp(self):

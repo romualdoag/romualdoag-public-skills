@@ -28,6 +28,9 @@ latentdivergence rejection (#627), the 2.0.2 opt-in extra review passes
 (#621/#623, `tiebreak.py` + Marqo), the 2.0.1 temp-leftover cleanup (#628) and
 the shipped-file version-bump guard in `tests/check_repo.py` (#620, `2.0.0` is
 the baseline; every PR touching shipped files bumps all six + CHANGELOG).
+
+O 2.0.5 tambem inclui as correcoes de seguranca de caminho/rename do medialib compartilhado (#647/#648): fallback de hard link seguro, sem `os.rename` simples no POSIX (ENOTSUP fail-closed), erros Windows 1/50 no fallback de dedup/sensitive/repair, e `path_inside` por identidade de diretorio (UNC/hostname/IP vs local, fail-closed) preservando `--reference`.
+
 Update installed plugins with the commands in README "Como atualizar" (Claude
 Code only refreshes cached plugin files when the version changes).
 

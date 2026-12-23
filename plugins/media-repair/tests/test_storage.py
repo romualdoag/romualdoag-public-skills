@@ -196,6 +196,36 @@ def run_tests(tmp):
        and sha(orig) == fixed_sha and rec.get("backup_mode") == "copy",
        "rc=%s rec=%s err=%s" % (rc, rec, err[-300:]))
 
+    # ---- RENAME-FALLBACK #647: Windows "not supported" link errors (1/50 -> EINVAL)
+    class _WinError(OSError):
+        def __init__(self, winerror):
+            super().__init__(errno.EIO, "simulated Windows not-supported error")
+            self.winerror = winerror
+
+    for label, exc in (("einval", OSError(errno.EINVAL, "Invalid argument")),
+                       ("win1", _WinError(1)), ("win50", _WinError(50))):
+        d, orig_dir, fixed_dir, orig, fixed, jl = make_fixture(tmp, "nolink-" + label)
+        orig_sha = sha(orig)
+        fixed_sha = sha(fixed)
+
+        def no_link(a, b, one=exc):
+            raise one
+
+        mod.os.link = no_link
+        try:
+            rc, out, err = call_inproc(mod, [orig, fixed, "--expect-sha256", orig_sha,
+                                             "--from-jsonl", jl])
+        except Exception as exc2:  # noqa: BLE001 - report as check failure
+            rc, out, err = -1, "", "raised %r" % (exc2,)
+        finally:
+            mod.os.link = real_link
+        rec = json.loads(out.splitlines()[0]) if rc == 0 and out.strip() else {}
+        backup = rec.get("backup") or ""
+        ok("#647 link failure (%s): falls back to a verified copy backup" % label,
+           rc == 0 and backup and os.path.isfile(backup) and sha(backup) == orig_sha
+           and sha(orig) == fixed_sha and rec.get("backup_mode") == "copy",
+           "rc=%s rec=%s err=%s" % (rc, rec, err[-300:]))
+
     # ---- cross-volume backup also uses the verified copy (volume seam)
     d, orig_dir, fixed_dir, orig, fixed, jl = make_fixture(tmp, "crossbackup")
     bk = os.path.join(d, "otherdrive")

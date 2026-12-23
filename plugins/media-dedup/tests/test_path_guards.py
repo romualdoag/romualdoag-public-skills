@@ -20,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import unittest.mock as mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.join(os.path.dirname(HERE), "skills", "media-dedup", "scripts")
@@ -71,6 +72,95 @@ class PathInside(unittest.TestCase):
                 self.skipTest("cannot create symlinks here")
             self.assertTrue(ml.path_inside(os.path.join(link, "x.jpg"), real))
             self.assertTrue(ml.path_inside(os.path.join(real, "x.jpg"), link))
+
+
+def _fake_stat_patch(mapping):
+    """Patch ml.os.stat so each alias path in `mapping` stats its real target."""
+    real_stat = os.stat
+    targets = {os.path.normcase(os.path.abspath(k)): os.path.abspath(v)
+               for k, v in mapping.items()}
+
+    def fake_stat(path, *a, **kw):
+        try:
+            key = os.path.normcase(os.path.abspath(os.fspath(path)))
+        except TypeError:
+            key = None
+        if key in targets:
+            return real_stat(targets[key], *a, **kw)
+        return real_stat(path, *a, **kw)
+
+    return mock.patch.object(ml.os, "stat", side_effect=fake_stat)
+
+
+class PathInsideIdentity(unittest.TestCase):
+    """PATH-ALIAS #648: identity up the parent chain, fail-closed when unsure."""
+
+    def test_unc_localhost_and_loopback_spellings_are_inside(self):
+        # On Windows os.name/os.sep are already nt/backslash; on POSIX patch
+        # them so the Windows admin-share canonicalization is exercised here.
+        with mock.patch.object(ml.os, "name", "nt"), \
+                mock.patch.object(ml.os, "sep", "\\"):
+            self.assertTrue(ml.path_inside("\\\\localhost\\C$\\lib\\x.jpg", "C:\\lib"))
+            self.assertTrue(ml.path_inside("\\\\127.0.0.1\\C$\\lib\\x.jpg", "C:\\lib"))
+            self.assertTrue(ml.path_inside("C:\\lib\\x.jpg", "\\\\localhost\\C$\\lib"))
+            self.assertTrue(ml.path_inside("\\\\localhost\\C$\\lib\\x.jpg",
+                                           "\\\\127.0.0.1\\C$\\lib"))
+            self.assertFalse(ml.path_inside("\\\\localhost\\C$\\other\\x.jpg", "C:\\lib"))
+
+    def test_hostname_vs_ip_alias_resolves_by_directory_identity(self):
+        with tempfile.TemporaryDirectory(prefix="p11-alias-") as tmp:
+            real_lib = os.path.join(tmp, "real", "lib")
+            os.makedirs(real_lib)
+            keep = touch(os.path.join(real_lib, "x.jpg"))
+            host_lib = os.path.join(tmp, "hostA", "lib")
+            ip_lib = os.path.join(tmp, "192.0.2.10", "lib")
+            other = os.path.join(tmp, "other")
+            os.makedirs(other)
+            mapping = {host_lib: real_lib, ip_lib: real_lib,
+                       os.path.join(host_lib, "x.jpg"): keep,
+                       os.path.join(ip_lib, "x.jpg"): keep}
+            with _fake_stat_patch(mapping):
+                self.assertTrue(ml.path_inside(os.path.join(host_lib, "x.jpg"), ip_lib))
+                self.assertTrue(ml.path_inside(os.path.join(ip_lib, "x.jpg"), real_lib))
+                self.assertTrue(ml.path_inside(os.path.join(real_lib, "x.jpg"), host_lib))
+                self.assertTrue(ml.path_inside(os.path.join(host_lib, "x.jpg"), real_lib))
+                self.assertFalse(ml.path_inside(os.path.join(host_lib, "x.jpg"), other))
+                # --reference protection flows through the shared helper.
+                self.assertTrue(dscan.is_reference(_unit(os.path.join(host_lib, "x.jpg")),
+                                                   [real_lib]))
+                self.assertTrue(dapply.is_under(os.path.join(host_lib, "x.jpg"), real_lib))
+
+    def test_fail_closed_when_identity_lookup_is_unreadable(self):
+        with tempfile.TemporaryDirectory(prefix="p11-failclosed-") as tmp:
+            folder = os.path.join(tmp, "ref")
+            other = os.path.join(tmp, "other")
+            os.makedirs(folder)
+            os.makedirs(other)
+            touch(os.path.join(other, "x.jpg"))
+            real_stat = os.stat
+            other_key = os.path.normcase(os.path.abspath(other))
+
+            def deny_stat(path, *a, **kw):
+                try:
+                    key = os.path.normcase(os.path.abspath(os.fspath(path)))
+                except TypeError:
+                    key = None
+                if key == other_key:
+                    raise PermissionError(13, "Permission denied")
+                return real_stat(path, *a, **kw)
+
+            with mock.patch.object(ml.os, "stat", side_effect=deny_stat):
+                self.assertTrue(ml.path_inside(os.path.join(other, "x.jpg"), folder))
+
+    def test_real_unrelated_folder_is_not_inside(self):
+        with tempfile.TemporaryDirectory(prefix="p11-unrelated-") as tmp:
+            ref = os.path.join(tmp, "ref")
+            other = os.path.join(tmp, "other")
+            os.makedirs(ref)
+            os.makedirs(other)
+            touch(os.path.join(other, "x.jpg"))
+            self.assertFalse(ml.path_inside(os.path.join(other, "x.jpg"), ref))
+            self.assertFalse(ml.path_inside(os.path.join(other, "missing.jpg"), ref))
 
 
 class DedupWalkPhotosLibrary(unittest.TestCase):

@@ -25,6 +25,9 @@ CLI e qualquer cliente compatível com
 
 **Status do lançamento:** o **2.0.5** adiciona o plugin **media-declutter** (varredura somente leitura por metadados) e mantém os modelos OwenElliott s/xs/m e Falconsai int8/fp32 como passes extras opt-in no `review` do media-sensitive (#624/#625), com mapeamento NSFL/NSFW→sensitive, correção da normalização embutida do ONNX, concordância cross-tab entre passes, licença da conversão Falconsai documentada (experimental) e recusa honesta de int8 em GPU (fp32 obrigatório), mantendo o portão de bump de versão sobre o lançamento **2.0.0** (tag
 `v2.0.0`), com as sete skills na mesma versão. O histórico está no
+
+
+**Tambem no 2.0.5:** correcoes de seguranca de caminho no `medialib` compartilhado (#647/#648) - `no_replace_rename` preserva `dst` se `unlink(src)` remove e lanca, sem fallback `os.rename` simples no POSIX (ENOTSUP fail-closed), erros Windows 1/50 no fallback de dedup/sensitive/repair, e `path_inside` compara identidade de diretorio (UNC/hostname/IP vs local, fail-closed) mantendo `--reference` protegido contra alias.
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Plataformas suportadas
