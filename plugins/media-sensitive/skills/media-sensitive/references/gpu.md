@@ -1,8 +1,8 @@
 # GPU and hardware decode (media-sensitive)
 
-Opt-in GPU paths for `scripts/scan.py`. CPU is the default everywhere; the
-same hash-pinned weights run on every provider and CI runs CPU + `--mock`
-only.
+Opt-in GPU paths for `scripts/scan.py`. CPU is the default everywhere; CI
+runs CPU + `--mock` only. CPU scans use the int8 second opinion; every GPU
+backend uses the pinned fp32 ViT from the same upstream repo (see below).
 
 ## Inference providers (`--gpu-provider`)
 
@@ -16,6 +16,20 @@ backend is read back from the session, never the request: a silent CPU
 fallback records CPU with a session-level warning, and two disagreeing
 sessions refuse the run instead of a split verdict. The provider is recorded
 in `plan.json`/`units.jsonl`, so changing it reprocesses every unit.
+
+**Second-opinion model on GPU (SENS-VIT-GPU #609).** The int8 ViT graph
+(`model_quantized.onnx`) contains `DynamicQuantizeLinear`, which ONNX Runtime
+lists for CPU/DirectML but not CUDA: in the owner's CUDA profile 393 nodes ran
+on CPU (3996 ms) versus 1974 CUDA nodes (1208 ms). Any non-CPU provider
+therefore loads the already pinned fp32 model (`adamcodd-vit-fp32`, role
+`second-opinion-fp32`; the fp32 graph has no quantize ops), while CPU keeps
+int8. The model name and SHA-256 are in `classifier.models` in `plan.json` and
+in the `units.jsonl` resume header: an old CPU journal (int8) still resumes,
+and an old GPU journal (int8) reprocesses because the model changed. Fetch
+the fp32 file once before a GPU run (same consent/licence display as the
+other weights): `python3 -I scripts/fetch_models.py --only adamcodd-vit-fp32`.
+The GPU path refuses with that command if the file is missing; it never
+silently falls back to the int8 model on CUDA. `--list` shows the cache state.
 
 Windows CUDA DLLs from pip `nvidia-*` wheels live under
 `site-packages/nvidia/**/bin` (the layout moves per generation, e.g.
@@ -74,7 +88,11 @@ any N, so `--extract-batch`/`--infer-batch` stay out of
 one raw-tensor call (3 spawns total per unit); numpy preprocessing 0.06 s
 for both models; inference is model-dependent (not included there, stub
 0.001 s). Scene detection decodes the whole video and dominates long clips:
-`--hwaccel` applies to it too.
+`--hwaccel` applies to it too. On videos the frames are processed
+coarse-to-fine (base grid first, scene-change extras after) and inference
+stops as soon as the unit tier is already `sensitive` (SENS-EARLY-EXIT #610);
+the extraction itself stays one ffmpeg call per video (#601) and tiers are
+identical to a full pass.
 
 `scan.py --hwaccel off|auto|cuda|d3d11va|videotoolbox` (default `off` =
 CPU) decodes video through the GPU: `cuda` (NVIDIA, Linux + Windows, needs

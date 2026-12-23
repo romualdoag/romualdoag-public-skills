@@ -1,5 +1,5 @@
 {
-  "_note": "Pinned model list. Weights are never bundled in this repo: fetch_models.py downloads them into the user cache and refuses any file whose SHA-256 differs. sha256=null means no published hash: the downloader refuses it unless --allow-unpinned. HF URLs pin a commit revision (verified 2026-12-16 via the HF API: each file's LFS oid at the pinned commit equals the pinned SHA-256 and the size matches - deepghs/nudenet_onnx @44956a05, AdamCodd/vit-base-nsfw-detector @8587de99, Xenova/clip-vit-base-patch32 @6b7c5237); the SHA-256 stays the real integrity check. Pinning 640m from two independent mirrors is still open (S01-sensitive-models.md sections 7/9 follow-ups; S04 #46 closed without covering them). Hashes come from plan/research/S01-sensitive-models.md (verified there).",
+  "_note": "Pinned model list. Weights are never bundled in this repo: fetch_models.py downloads them into the user cache and refuses any file whose SHA-256 differs. sha256=null means no published hash: the downloader refuses it unless --allow-unpinned. CPU scans use the default int8 second opinion; GPU backends (--gpu-provider cuda|dml|coreml|auto) use the pinned fp32 ViT (role second-opinion-fp32; fetch with --only adamcodd-vit-fp32) because the int8 graph's DynamicQuantizeLinear has no CUDA kernel. HF URLs pin a commit revision (verified 2026-12-16 via the HF API: each file's LFS oid at the pinned commit equals the pinned SHA-256 and the size matches - deepghs/nudenet_onnx @44956a05, AdamCodd/vit-base-nsfw-detector @8587de99, Xenova/clip-vit-base-patch32 @6b7c5237); the SHA-256 stays the real integrity check. Pinning 640m from two independent mirrors is still open (S01-sensitive-models.md sections 7/9 follow-ups; S04 #46 closed without covering them). Hashes come from plan/research/S01-sensitive-models.md (verified there).",
   "models": [
     {
       "name": "nudenet-320n",
@@ -24,7 +24,7 @@
       "sha256": "432763a6899ebc418c55f784b98f90565e5fc694c778d2ffcb0294b12f6a7404",
       "size": 88500985,
       "licence": "Apache-2.0",
-      "disclosure": "AdamCodd ViT-base NSFW classifier (int8 ONNX). Used as the second opinion because the preferred CLIP + LAION head could not be converted and validated without TensorFlow (see references/thresholds.md).",
+      "disclosure": "AdamCodd ViT-base NSFW classifier (int8 ONNX). Used as the CPU second opinion because the preferred CLIP + LAION head could not be converted and validated without TensorFlow (see references/thresholds.md). GPU backends use the pinned fp32 entry (second-opinion-fp32) instead: this int8 graph contains DynamicQuantizeLinear, which has no CUDA kernel.",
       "preprocess": {"size": 384, "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5], "nsfw_index": 1,
                      "verified": true,
                      "note": "size 384, mean/std 0.5 and label order (id2label 0=sfw, 1=nsfw) confirmed from the upstream config.json and preprocessor_config.json, and the real int8 ONNX loads and runs with them (input pixel_values, output logits (1,2)). NOT verified: positive detection behaviour (no explicit images were used). int8 vs fp32 drift measured in S07 (see references/thresholds.md)."},
@@ -40,7 +40,7 @@
       "sha256": "dce8f5af8509fee39c453b78a66076ead5c97321ddcee0ddfa16f67dc8286384",
       "size": 344569044,
       "licence": "Apache-2.0",
-      "disclosure": "AdamCodd ViT-base NSFW classifier in fp32 (same upstream repo as the pinned int8). Used ONLY as the drift reference for scripts/quant_drift.py (S07); the scan never loads it. Pin measured 2026-12-10 from a single download: unlike the int8 pin it has no second independent source yet, so re-verify from a second source before trusting it beyond drift measurement (still open; S04 #46 closed without covering it).",
+      "disclosure": "AdamCodd ViT-base NSFW classifier in fp32 (same upstream repo as the pinned int8). Used as the drift reference for scripts/quant_drift.py (S07) and as the second-opinion model on every GPU backend (SENS-VIT-GPU #609): the int8 graph's DynamicQuantizeLinear has no CUDA kernel, so a CUDA profile spent most of its time on CPU. Fetch it for GPU runs with: python3 -I scripts/fetch_models.py --only adamcodd-vit-fp32. Pin measured 2026-12-10 from a single download: unlike the int8 pin it has no second independent source yet, so re-verify from a second source before trusting it beyond drift measurement (still open; S04 #46 closed without covering it).",
       "preprocess": {"size": 384, "mean": [0.5, 0.5, 0.5], "std": [0.5, 0.5, 0.5], "nsfw_index": 1},
       "source": "Hugging Face AdamCodd/vit-base-nsfw-detector, onnx/model.onnx"
     },

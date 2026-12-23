@@ -341,7 +341,7 @@ gpu_note() {  # one summary line: which GPU backends the scan interpreter can ac
   local py out
   py="$(ort_python 2>/dev/null)" || return 0
   out="$("$py" -c 'import onnxruntime; print(",".join(onnxruntime.get_available_providers()))' 2>/dev/null </dev/null)" || return 0
-  notes+=("gpu providers visible to the scan interpreter: $out (opt-in via scan.py --gpu-provider cpu|auto|cuda|dml|coreml; a missing GPU backend warns and falls back to CPU; same hash-pinned models on every provider)")
+  notes+=("gpu providers visible to the scan interpreter: $out (opt-in via scan.py --gpu-provider cpu|auto|cuda|dml|coreml; a missing GPU backend warns and falls back to CPU; hash-pinned models: int8 on CPU, fp32 on GPU)")
 }
 
 # ---- ffmpeg decode acceleration (S-PERF #215: opt-in via scan.py --hwaccel; never required) ----

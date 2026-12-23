@@ -116,6 +116,22 @@ def merge_sample_times(even, scene, duration, window=0.5, cap=60, after_cut=0.08
     return sorted(chosen)
 
 
+def coarse_fine_indices(base_times, merged_times):
+    """Split merged sample instants into (coarse, fine) index lists (SENS-EARLY-EXIT #610).
+
+    `coarse` are the base grid instants (even points or --dense) in chronological
+    order; `fine` are the scene-change extras merged on top of them. Both lists
+    together are exactly `merged_times` (same set, same order per phase), so a
+    full pass sees the same instants as before. The scan processes coarse first
+    and stops sampling a video once its tier is already `sensitive`; tiers only
+    rise, so the final tier is identical.
+    """
+    base = set(base_times)
+    coarse = [i for i, t in enumerate(merged_times) if t in base]
+    fine = [i for i, t in enumerate(merged_times) if t not in base]
+    return coarse, fine
+
+
 def normalize_hwaccel(value):
     """Canonical hwaccel key ('off'|'auto'|'cuda'|'d3d11va'|'videotoolbox'). Raises ValueError."""
     key = (value or "").strip().lower()

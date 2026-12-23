@@ -594,6 +594,26 @@ def rnd(x):
     return None if x is None else round(float(x), 4)
 
 
+EARLY_EXIT_PROBE = 4  # first inference chunk for a video (SENS-EARLY-EXIT #610)
+
+
+def _early_chunks(indices, infer_batch):
+    """Yield index slices for early-exit video inference: a small probe first
+    (catches a very strong single frame early), then geometrically growing
+    chunks capped at infer_batch (4, 8, 16, 32, 32...). Coarse-to-fine phases
+    and chunking never change the verdicts of a unit that is not stopped
+    early: every frame is still scored."""
+    if not indices:
+        return
+    cap = max(1, int(infer_batch))
+    start = 0
+    size = min(len(indices), EARLY_EXIT_PROBE, cap)
+    while start < len(indices):
+        yield indices[start:start + size]
+        start += size
+        size = min(cap, max(1, size * 2))
+
+
 def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate=None):
     """Classify every member of one unit. Returns the unit dict (tier, frames, evidence...)."""
     members = g["members"]
@@ -638,6 +658,56 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
         row["tier"] = tiers.frame_tier(row, th)
         return row
 
+    def _classify_video_chunks(base, path, times, base_times, pairs, raw_mode, rows):
+        """SENS-EARLY-EXIT (#610): process coarse grid frames first, then the
+        scene-change extras, in early-exit chunks. Tiers only rise (two hits
+        >= 1 s apart or one very strong frame -> sensitive), so once the
+        accumulated unit_tier is `sensitive` the remaining frames cannot
+        change the tier and are not sampled. Tiers are identical to a full
+        pass; hit counts/max scores/thumbnail can differ (fewer frames seen)."""
+        nonlocal infer_errors
+        by_idx = {idx: payload for idx, payload in pairs}
+        phases = fr.coarse_fine_indices(base_times, times)
+        stop = None
+        for phase in phases:
+            idxs = [i for i in phase if i in by_idx]
+            for chunk_idx in _early_chunks(idxs, a.infer_batch):
+                if raw_mode:
+                    items = [(base, idx, None, by_idx[idx]) for idx in chunk_idx]
+                else:
+                    items = [(base, idx, by_idx[idx]) for idx in chunk_idx]
+                try:
+                    if raw_mode:
+                        results = backend.classify_raw_batch(items, batch=a.infer_batch)
+                    else:
+                        results = backend.classify_batch(items, batch=a.infer_batch)
+                except Exception as exc:
+                    # S-GPUMEM (#223): a CUDA/cuDNN/OOM error fails these
+                    # frames (warn, basename only), never the run.
+                    sys.stderr.write("warning: inference failed for %s (%d frame(s) skipped: %s)\n"
+                                     % (base, len(items), exc))
+                    notes.append("%s: inference failed for %d of %d frames, skipped (%s)"
+                                 % (base, len(items), len(times), exc))
+                    infer_errors += len(items)
+                    stop = "infer"
+                    break
+                for idx, res in zip(chunk_idx, results):
+                    row = _row(base, idx, times[idx], res)
+                    rows.append(row)
+                    if raw_mode:
+                        consider(row, video=(path, times[idx]))
+                    else:
+                        consider(row, png=by_idx[idx])
+                if rows and tiers.unit_tier(rows, th, True)[0] == "sensitive":
+                    stop = "early"
+                    break
+            if stop:
+                break
+        if stop == "early" and len(rows) < len(pairs):
+            notes.append("%s: early exit after %d of %d frames - tier already sensitive, "
+                         "%d remaining frame(s) not sampled"
+                         % (base, len(rows), len(pairs), len(pairs) - len(rows)))
+
     for mi, path in enumerate(members):
         e = ext_of(path)
         base = os.path.basename(path)
@@ -647,6 +717,7 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
             continue
         rows, failed = [], 0
         member_infer_before = infer_errors
+        base_times = None
         if is_video:
             dur = (durations or {}).get(path) or fr.probe_duration(path)
             if dur is None:
@@ -673,23 +744,7 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
             failed = len(times) - len(pairs)
             if pairs:
                 try:
-                    try:
-                        results = backend.classify_raw_batch(
-                            [(base, idx, None, raw) for idx, raw in pairs],
-                            batch=a.infer_batch)
-                    except Exception as exc:
-                        # S-GPUMEM (#223): a CUDA/cuDNN/OOM error fails these
-                        # frames (warn, basename only), never the run.
-                        sys.stderr.write("warning: inference failed for %s (%d frame(s) skipped: %s)\n"
-                                         % (base, len(pairs), exc))
-                        notes.append("%s: inference failed for %d of %d frames, skipped (%s)"
-                                     % (base, len(pairs), len(times), exc))
-                        infer_errors += len(pairs)
-                        results = []
-                    for (idx, _raw), res in zip(pairs, results):
-                        row = _row(base, idx, times[idx], res)
-                        rows.append(row)
-                        consider(row, video=(path, times[idx]))
+                    _classify_video_chunks(base, path, times, base_times, pairs, True, rows)
                 finally:
                     for raw in raws:
                         for rp in raw.values():
@@ -708,22 +763,7 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
             pairs = [(idx, png) for idx, (ok, png) in enumerate(zip(oks, pngs)) if ok]
             failed = len(times) - len(pairs)
             if pairs:
-                try:
-                    results = backend.classify_batch(
-                        [(base, idx, png) for idx, png in pairs], batch=a.infer_batch)
-                except Exception as exc:
-                    # S-GPUMEM (#223): a CUDA/cuDNN/OOM error fails these
-                    # frames (warn, basename only), never the run.
-                    sys.stderr.write("warning: inference failed for %s (%d frame(s) skipped: %s)\n"
-                                     % (base, len(pairs), exc))
-                    notes.append("%s: inference failed for %d of %d frames, skipped (%s)"
-                                 % (base, len(pairs), len(times), exc))
-                    infer_errors += len(pairs)
-                    results = []
-                for (idx, png), res in zip(pairs, results):
-                    row = _row(base, idx, times[idx], res)
-                    rows.append(row)
-                    consider(row, png=png)
+                _classify_video_chunks(base, path, times, base_times, pairs, False, rows)
         else:
             for idx, t in enumerate(times):
                 png = os.path.join(work, "%s_%d_%d.png" % (uid, mi, idx))
@@ -754,6 +794,7 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
         if failed:
             notes.append("%s: %d of %d frames could not be decoded" % (base, failed, len(times)))
         if rows:
+            rows.sort(key=lambda r: r["t"])
             tier, reason = tiers.unit_tier(rows, th, is_video)
             member_results.append((tier, reason))
             frame_rows += rows
