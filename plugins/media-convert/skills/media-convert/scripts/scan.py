@@ -1400,14 +1400,188 @@ def _same_vol(a, b):
             os.path.splitdrive(os.path.abspath(b))[0].lower()
 
 
+# --------------------------------------------------------------------------- growth forecast
+# #597: expected output/source size ratio for a re-encode to H.264 (compat
+# profile, preset slow, CRF 18 / 17 for height <= 576), by source codec.
+# Measured on synthetic fixtures (testsrc2/mandelbrot/life/cellauto, 640x360
+# and 1280x720, 5 s) and anchored on the field sample in #597: 15,136 VP9
+# Takeout files re-encoded on CPU gave ~2.0x (23/40 rejected by the >2.0x
+# guard, 2.0-3.1x); NVENC gave a median 2.4x (9/16 >2x). The range is the
+# honest spread, not a guarantee: source bitrate/content dominate. Unknown
+# codecs use the default (1.0x, 0.5-2.0x). E2 (--recompress) and remux are
+# estimated as the source size. Factors and limits are documented in
+# references/quality.md ("Size growth forecast").
+GROWTH_GUARD_RATIO = 2.0
+HWACCEL_GROWTH_MULT = 1.2
+GROWTH_FACTORS = {
+    "vp9": {"factor": 2.0, "low": 1.3, "high": 3.1, "reject_share": 0.575},
+    "av1": {"factor": 1.7, "low": 1.2, "high": 2.6, "reject_share": 0.25},
+    "hevc": {"factor": 1.6, "low": 1.1, "high": 2.6, "reject_share": 0.25},
+    "vp8": {"factor": 2.2, "low": 1.4, "high": 4.0, "reject_share": 0.50},
+    "mpeg2video": {"factor": 1.0, "low": 0.5, "high": 2.0, "reject_share": 0.05},
+    "mpeg4": {"factor": 0.7, "low": 0.3, "high": 1.5, "reject_share": 0.0},
+}
+GROWTH_FACTOR_DEFAULT = {"factor": 1.0, "low": 0.5, "high": 2.0, "reject_share": 0.05}
+
+
+def _growth_entry(codec, hwaccel):
+    base = GROWTH_FACTORS.get((codec or "").lower(), GROWTH_FACTOR_DEFAULT)
+    factor = float(base["factor"])
+    low = float(base["low"])
+    high = float(base["high"])
+    if hwaccel and hwaccel not in ("off", None):
+        # #597 field sample: NVENC median 2.4x vs CPU ~2.0x.
+        factor *= HWACCEL_GROWTH_MULT
+        high *= HWACCEL_GROWTH_MULT
+    return {"factor": factor, "low": low, "high": high,
+            "reject_share": float(base["reject_share"])}
+
+
+def growth_forecast(plan):
+    """Structured per-codec growth forecast for the plan (#597).
+
+    Estimate only: factors are empirical (see GROWTH_FACTORS). Remux items
+    copy the video stream, so their output is the source size; re-encode items
+    use the source codec factor. Rejection risk counts E1 items (the >2.0x
+    growth guard; E2 has its own min-saving keep rule) whose codec's measured
+    share exceeded 2x.
+    """
+    settings = plan.get("settings") or {}
+    hwaccel = settings.get("hwaccel") or "off"
+    items = plan.get("items") or []
+    codecs = {}
+    src_bytes = out_bytes = low_bytes = high_bytes = 0
+    work_n = reencode_n = reject_candidates = reject_at_risk = 0
+    reject_expected = 0.0
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        cls = it.get("class")
+        if cls not in ("remux", "reencode"):
+            continue
+        work_n += 1
+        try:
+            size = int(it.get("size") or 0)
+        except (TypeError, ValueError):
+            size = 0
+        if cls == "remux":
+            est = low = high = size
+        else:
+            reencode_n += 1
+            codec = ((it.get("video") or {}).get("codec_name") or "unknown").lower()
+            ent = codecs.get(codec)
+            if ent is None:
+                ent = codecs[codec] = dict(_growth_entry(codec, hwaccel),
+                                           items=0, src_bytes=0, out_bytes=0,
+                                           low_bytes=0, high_bytes=0,
+                                           reject_expected=0.0)
+            ent["items"] += 1
+            ent["src_bytes"] += size
+            est = int(round(size * ent["factor"]))
+            low = int(round(size * ent["low"]))
+            high = int(round(size * ent["high"]))
+            ent["out_bytes"] += est
+            ent["low_bytes"] += low
+            ent["high_bytes"] += high
+            if it.get("rule") == "E1":
+                reject_candidates += 1
+                if ent["high"] > GROWTH_GUARD_RATIO:
+                    reject_at_risk += 1
+                ent["reject_expected"] += ent["reject_share"]
+                reject_expected += ent["reject_share"]
+        src_bytes += size
+        out_bytes += est
+        low_bytes += low
+        high_bytes += high
+    for ent in codecs.values():
+        ent["reject_expected"] = int(ent["reject_expected"] + 0.5)
+    return {"estimate": True, "guard_ratio": GROWTH_GUARD_RATIO,
+            "hwaccel": hwaccel, "codecs": codecs,
+            "default": _growth_entry("unknown", hwaccel),
+            "items": work_n, "reencode_items": reencode_n,
+            "reject_candidates": reject_candidates,
+            "reject_at_risk": reject_at_risk,
+            "reject_expected": int(reject_expected + 0.5),
+            "src_bytes": src_bytes, "output_bytes": out_bytes,
+            "output_low_bytes": low_bytes, "output_high_bytes": high_bytes,
+            "net_bytes": out_bytes - src_bytes,
+            "net_low_bytes": low_bytes - src_bytes,
+            "net_high_bytes": high_bytes - src_bytes}
+
+
+def ensure_growth_forecast(plan):
+    fc = plan.get("growth_forecast")
+    if not isinstance(fc, dict) or "codecs" not in fc:
+        fc = growth_forecast(plan)
+        plan["growth_forecast"] = fc
+    return fc
+
+
+def growth_item_entry(item, fc):
+    """Effective forecast entry for one item (None for remux/non-work)."""
+    if item.get("class") != "reencode":
+        return None
+    codec = ((item.get("video") or {}).get("codec_name") or "unknown").lower()
+    return (fc.get("codecs") or {}).get(codec) or fc.get("default") or GROWTH_FACTOR_DEFAULT
+
+
+def growth_risk_item(item, fc):
+    """True when the item's forecast range can exceed the 2.0x growth guard."""
+    if item.get("class") != "reencode" or item.get("rule") != "E1":
+        return False
+    ent = growth_item_entry(item, fc)
+    return bool(ent) and float(ent.get("high", 0)) > float(
+        fc.get("guard_ratio") or GROWTH_GUARD_RATIO)
+
+
+def _gib(n):
+    return (n or 0) / float(2 ** 30)
+
+
+def growth_forecast_lines(plan, accept_growth=False, skip_growth_risk=False):
+    """Human lines for summary/dry-run: per-codec estimate + rejection risk."""
+    fc = ensure_growth_forecast(plan)
+    if not fc.get("reencode_items"):
+        return []
+    lines = ["growth forecast (estimate; output/input ratio by source codec; actual output varies):"]
+    for codec in sorted(fc.get("codecs", {})):
+        ent = fc["codecs"][codec]
+        lines.append(
+            "  %s: %d item(s), %.2f GiB -> ~%.2f GiB (range %.2f-%.2f GiB; ~%.1fx, range %.1f-%.1fx)" % (
+                codec, ent.get("items", 0), _gib(ent.get("src_bytes", 0)),
+                _gib(ent.get("out_bytes", 0)), _gib(ent.get("low_bytes", 0)),
+                _gib(ent.get("high_bytes", 0)), ent.get("factor", 1.0),
+                ent.get("low", 1.0), ent.get("high", 1.0)))
+    if fc.get("hwaccel") and fc.get("hwaccel") != "off":
+        lines.append("  hardware encode (%s): +%.0f%% growth assumed (NVENC field median 2.4x vs CPU ~2.0x)"
+                     % (fc["hwaccel"], (HWACCEL_GROWTH_MULT - 1.0) * 100))
+    n = fc.get("reject_candidates", 0)
+    exp = fc.get("reject_expected", 0)
+    risk = fc.get("reject_at_risk", 0)
+    gr = fc.get("guard_ratio", GROWTH_GUARD_RATIO)
+    if accept_growth:
+        lines.append("growth guard (>%.1fx): --accept-growth is set: ~%d of %d re-encode item(s) "
+                     "above %.1fx will be applied instead of rejected (estimate)" % (gr, exp, n, gr))
+    elif skip_growth_risk:
+        lines.append("growth guard (>%.1fx): --skip-growth-risk is set: %d of %d re-encode item(s) "
+                     "whose forecast range may exceed %.1fx will be skipped before encoding (estimate)"
+                     % (gr, risk, n, gr))
+    elif n:
+        lines.append("growth guard (>%.1fx): ~%d of %d re-encode item(s) estimated to be rejected "
+                     "(estimate; up to %d could exceed %.1fx); --accept-growth applies them, "
+                     "--skip-growth-risk skips them, or skip the stage" % (gr, exp, n, risk, gr))
+    return lines
+
+
 def space_forecast_lines(plan, same_volume_fn=None):
     """Disk forecast from the plan (counts/bytes only, no file names).
 
     replace + backup on the same volume: new bytes are the converted outputs
-    (estimated as the source size, the only plan-time figure) plus the biggest
-    temp file. replace + backup on another volume: the originals are copied to
-    that backup volume, plus the biggest temp on the target. Also reports the
-    space after release (backups removed, converted files stay).
+    (forecast by source codec, #597; estimate only) plus the biggest temp file.
+    replace + backup on another volume: the originals are copied to that backup
+    volume, plus the biggest temp on the target. Also reports the space after
+    release (backups removed, converted files stay) with an honest range and
+    the growth-guard rejection risk.
     """
     same_volume_fn = same_volume_fn or _same_vol
     s = plan.get("settings") or {}
@@ -1415,18 +1589,35 @@ def space_forecast_lines(plan, same_volume_fn=None):
     work = [i for i in plan.get("items", []) if i.get("class") in ("remux", "reencode")]
     if not work:
         return []
+    fc = ensure_growth_forecast(plan)
     mode = s.get("output", "replace")
+
+    def item_bytes(it):
+        size = it.get("size") or 0
+        ent = growth_item_entry(it, fc)
+        if ent is None:
+            return size, size, size
+        return (int(round(size * ent["factor"])), int(round(size * ent["low"])),
+                int(round(size * ent["high"])))
+
     if mode != "replace":
-        total = sum(i.get("size") or 0 for i in work)
-        return ["space forecast (beside): %.2f GiB of new outputs (originals kept)" % (total / 2 ** 30),
-                "space after release: not applicable (beside keeps originals; nothing to release)"]
+        total = total_low = total_high = 0
+        for it in work:
+            est, low, high = item_bytes(it)
+            total += est
+            total_low += low
+            total_high += high
+        return ["space forecast (beside): %.2f GiB of new outputs (range %.2f-%.2f GiB; "
+                "originals kept; estimate)" % (_gib(total), _gib(total_low), _gib(total_high)),
+                "space after release: not applicable (beside keeps originals; nothing to release)"] \
+            + growth_forecast_lines(plan)
     configured = s.get("backup_dir") or "media-convert-backup"
     same_n, same_out, same_max = 0, 0, 0
     other_n, other_src, other_max, other_growth = 0, 0, 0, 0
-    total_out = total_src = 0
+    total_out = total_src = total_low = total_high = 0
     for it in work:
         size = it.get("size") or 0
-        est = size  # estimated output at plan time
+        est, low, high = item_bytes(it)
         try:
             root = roots[it.get("root", 0)]
         except (IndexError, TypeError):
@@ -1436,6 +1627,8 @@ def space_forecast_lines(plan, same_volume_fn=None):
         else:
             bdir = os.path.join(root, configured)
         total_out += est
+        total_low += low
+        total_high += high
         total_src += size
         if same_volume_fn(root, bdir):
             same_n += 1
@@ -1457,10 +1650,14 @@ def space_forecast_lines(plan, same_volume_fn=None):
                      % (other_src / 2 ** 30, other_max / 2 ** 30,
                         ", + %.2f GiB output growth" % (other_growth / 2 ** 30) if other_growth else ""))
     net = total_out - total_src
-    lines.append("space after release: %.2f GiB estimated outputs remain, %.2f GiB originals released; "
-                 "net target usage %+.2f GiB (%s)"
-                 % (total_out / 2 ** 30, total_src / 2 ** 30, net / 2 ** 30,
-                    "frees space" if net <= 0 else "needs extra space"))
+    net_low = total_low - total_src
+    net_high = total_high - total_src
+    lines.append("space after release: %.2f GiB estimated outputs remain (range %.2f-%.2f GiB), "
+                 "%.2f GiB originals released; net target usage ~%+.2f GiB "
+                 "(range %+.2f to %+.2f GiB; estimate, not a guarantee)"
+                 % (total_out / 2 ** 30, total_low / 2 ** 30, total_high / 2 ** 30,
+                    total_src / 2 ** 30, net / 2 ** 30, net_low / 2 ** 30, net_high / 2 ** 30))
+    lines += growth_forecast_lines(plan)
     return lines
 
 
@@ -1578,6 +1775,7 @@ def render_report_html(plan, quality_map=None, terminal=None):
 def write_reports(plan, out, quality_map=None):
     ml.refuse_if_photos_library(out, what="--out/plan dir")
     os.makedirs(out, exist_ok=True)
+    ensure_growth_forecast(plan)
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as fh:
         json.dump(plan, fh, sort_keys=True, indent=1, ensure_ascii=False)
         fh.write("\n")

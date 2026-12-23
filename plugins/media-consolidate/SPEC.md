@@ -219,7 +219,17 @@ stderr progress line now carries an ETA. `dry-run convert --jobs N` also forward
 media-convert's apply (recorded in `dry_run_opts`, reused on apply; default remains the sibling's
 1). Why a probe costs seconds per file: ffprobe metadata, a full-file packet PTS scan, a SHA-256
 over the file and, for some rules, a full `ffmpeg -f null` decode; `--jobs N` overlaps them.
-Apply defaults = DECISIONS D-convert
+Growth forecast (#597): media-convert's plan records `growth_forecast` (per source codec point
+factor, range and expected >2.0x rejections). `scan`/`rescan convert` forward `--hwaccel` (both
+scan and apply; allowlist + OPT_WITH_VALUE) and `dry-run/apply convert` forward `--accept-growth`
+and `--skip-growth-risk` (apply-only; refused on scan with exit 2, never silently dropped) and
+`--hwaccel` to media-convert's apply (recorded in `dry_run_opts`, reused on apply). The convert
+dry-run prints the per-codec forecast (GiB estimate with range), the expected rejection count for
+the growth guard (>2.0x) and the options (`--accept-growth` applies them, `--skip-growth-risk`
+skips the forecast-risk items before encoding, or `skip convert --reason ...` skips the stage)
+on stdout and in `plans/04-convert/dryrun.txt`; `space_forecast`/`space_plan.py` use the forecast
+for the output estimate and show its range and rejection risk (old plans without it keep the
+source-size fallback). Apply defaults = DECISIONS D-convert
 (`replace`, `aac`, `keep` interlace, quality warn).
 
 **Stage 5 sensitive.** `fetch_models.py` (consent + AGPL disclosure, its own question), then
@@ -287,7 +297,7 @@ What the agent shows and asks per stage:
 | dedup | groups exact/same, files+GB to quarantine, related pairs (never moved), refused, metadata hints | walk a sample of groups in `report.html`; "Keepers OK? Any folder to mark as reference?" then the apply question |
 | organize | status counts, date sources, `_revisar` count, sequences, WhatsApp invented-time count, skipped, min-age WARNING count + wait time | if the min-age WARNING is present: wait/re-scan or continue without those files? then review list -> `recover_dates.py` -> "Approve these dates?" (overrides) -> re-scan -> apply question |
 | sensitive | analysed / excluded (Live/HEIC) / sensitive / review counts, limits text | disposition (rename pre-selected), tiers, then apply question; never a purge |
-| convert | keep / never / remux / re-encode / review counts, planned losses, estimated space; scan worker count and ETA for a large library | "Accept the plan with the recorded defaults?" then apply question |
+| convert | keep / never / remux / re-encode / review counts, planned losses, estimated space, per-codec growth forecast + expected >2x rejections; scan worker count and ETA for a large library | show the forecast/risk: "Accept the plan with the recorded defaults (replace, AAC, keep interlaced, warn), accept growth (--accept-growth), skip the items that would grow (--skip-growth-risk), or skip the convert stage?" then apply question |
 
 ## 3. State and resume
 
@@ -595,7 +605,7 @@ then holds only the new files; the existing `DEST` is a reference).
 | repair | sum of planned output sizes (upper bound = source sizes; outputs are new `*_fixed.*` files) |
 | dedup | 0 on the same volume (rename); quarantine on another volume: losers' size (default quarantine is `<root>/_duplicados` on each root's own volume, so 0; `space_plan.py` models this too) |
 | organize | 0 when `WORK` and `DEST` share a volume, else total planned bytes |
-| convert | sum of planned item sizes (backup keeps every original) + convert's own per-item 2x+1 GiB (per volume: backups + 2x biggest when they share one volume, SPEC 9.18; the apply-time estimate reads the plan items, not the DEST walk); with `--max-new-bytes` explicit budgeted batches, per batch, release between batches frees the backup |
+| convert | sum of planned item sizes for the backup (keeps every original) + forecast converted outputs by source codec + convert's own per-item 2x+1 GiB (per volume: backups + 2x biggest when they share one volume, SPEC 9.18; the apply-time estimate reads the plan items, not the DEST walk); with `--max-new-bytes` explicit budgeted batches, per batch, release between batches frees the backup |
 | sensitive | 0 (rename / move in `DEST`) |
 
 The plan.json forecast (`skills/media-consolidate/scripts/space_plan.py`,
@@ -604,7 +614,11 @@ re-walking the tree: organize copy/move (same-volume moves are renames),
 dedup quarantine (losers + sidecars/live partners), sensitive
 rename/move/quarantine, convert backup + output growth (replace: originals on
 the backup volume, 2x the biggest item transiently on the target volume;
-beside: every output size there). Text per volume (need vs free, counts only)
+beside: every output size there). Converted output uses the plan's
+`growth_forecast` by source codec (#597; old plans without it fall back to the
+source size) and reports the range and expected >2.0x rejections; the net
+target usage is labelled an estimate, never a bare "frees space". Text per
+volume (need vs free, counts only)
 plus an exit code for CI: 0 fits, 7 short, 2 usage/unknown plan. Standard
 library only (macOS + Windows).
 
@@ -640,8 +654,9 @@ released the duplicate is the last copy of the original and is refused. Both
 release messages use `_size_str` (MiB/GiB, never GiB-labelled MiB). While
 sensitive is applied the release dry-run explains the backup/quarantine risk
 (counts only) before printing the token. The convert forecast reports both numbers:
-backups kept until release and the converted output estimate after release (actual
-output growth is shown after apply). The skill never deletes archives, duplicates
+backups kept until release and the converted output estimate after release with
+its range and expected growth-guard rejections (actual output growth is shown
+after apply). The skill never deletes archives, duplicates
 or backups by itself outside that explicit release.
 
 7.6 **Privacy.** Chat summaries and `status --shareable` contain counts, sizes, durations, verdict
@@ -688,8 +703,11 @@ Stage options forwarded through an allowlist only (dedup `--exact-only --workers
 sub-step, whose own progress shows its elapsed time; `--social-labels FILE` is dry-run only and
 quarantines approved rows including reviewed likely ones, bound to the token]; organize `--accept-date-only --overrides --include-sensitive --layout
 --video-local`; sensitive `--disposition --tiers --no-second-opinion --mock`; convert `--profile
---output --ac3 --deinterlace --recompress --preset --crf --min-saving --include-revisar --jobs`
-[`--jobs` on convert defaults to CPU count capped at 8 on scan and 1 on dry-run/apply]);
+--output --ac3 --deinterlace --recompress --preset --crf --min-saving --include-revisar --jobs
+--accept-growth --skip-growth-risk --hwaccel`
+[`--jobs` on convert defaults to CPU count capped at 8 on scan and 1 on dry-run/apply;
+`--hwaccel` reaches scan and dry-run/apply; `--accept-growth`/`--skip-growth-risk` are
+apply-only (refused on scan)]);
 sensitive `--disposition/--tiers` and convert `--output` apply at apply time, the rest at
 scan time; `--exclude-list` rides scan-side for dedup/organize/sensitive/convert (HARDEN2 #232, G6).
 Denylisted
@@ -816,6 +834,12 @@ Checks:
     interrupted scan resumes to the same plan (`tests/run_tests.py`
     `test_convert_jobs_596`, `test_convert_jobs_plan_identity_596`, `test_convert_jobs_resume_596`;
     media-convert progress ETA check).
+23b. Convert growth forecast (#597): media-convert's VP9 fixture forecast stays inside its real
+    output range; summary/dry-run show the per-codec estimate/range and expected >2.0x rejections
+    (never a bare "net +0.00 GiB/frees space"); `consolidate dry-run convert --accept-growth
+    --hwaccel N` reaches the sibling (recorded and reused on apply), `--skip-growth-risk` skips
+    forecast-risk items, and `scan convert --accept-growth` is refused exit 2
+    (`tests/run_tests.py` `test_convert_growth_597`; media-convert `growth_forecast_597_tests`).
 24. Social likely labels (#592): `dry-run dedup --social-labels labels.csv` (path,label from
     `review_ui.py`) validates the CSV, passes `--only FILE --action quarantine` to the social
     dry-run, lists only approve rows (confirmed and reviewed likely tiers) and binds the labels

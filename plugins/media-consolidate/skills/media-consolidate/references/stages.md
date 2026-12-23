@@ -204,6 +204,19 @@ remains the sibling's `1`).
 Why a probe costs seconds per file: each video runs ffprobe metadata, a
 full-file packet PTS scan, a SHA-256 over the file, and for some rules a full
 `ffmpeg -f null` decode; `--jobs N` overlaps those processes across cores/I/O.
+Growth forecast (#597): media-convert's plan records `growth_forecast` by
+source codec (point factor, range, estimated output GiB and expected >2.0x
+rejections). `scan`/`rescan convert --hwaccel VALUE` forwards `--hwaccel` to
+the sibling scan, and `dry-run/apply convert` forwards `--accept-growth`,
+`--skip-growth-risk` and `--hwaccel` to media-convert's apply (recorded in
+`dry_run_opts`, reused on apply; `--accept-growth`/`--skip-growth-risk` are
+refused on scan with exit 2). The dry-run prints the per-codec estimate/range
+and the growth-guard risk on stdout and in `dryrun.txt`; the stage question
+shows those numbers and asks whether to accept the defaults, accept growth
+(`--accept-growth`), skip the items that would grow (`--skip-growth-risk`), or
+skip the convert stage (`skip convert --reason ...`). `space_forecast` and
+`space_plan.py` use the forecast for the output estimate (range and rejection
+risk; old plans without it keep the source-size fallback).
 Apply defaults are the recorded ones (replace, AAC, keep interlace, warn);
 backup goes to `media-convert-backup/` next to `DEST`. Space estimate:
 planned bytes + 2x the largest item + 1 GiB margin. A completed apply with

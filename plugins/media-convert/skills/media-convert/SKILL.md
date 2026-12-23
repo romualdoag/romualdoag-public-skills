@@ -122,7 +122,7 @@ settings, so resume works across N.
 | `--backup-dir NAME` | `media-convert-backup` | backup folder name (also default-excluded from the scan) |
 | `--sdr-copy` | off | planned, no effect yet: the flag is recorded in the plan; the extra `<stem>.sdr.mp4` SDR copy (needs `zscale`) is not produced |
 | `--tz Area/City` | none | recorded in the plan settings (reserved for the converter) |
-| `--accept-growth` (apply) | off | apply E1 outputs larger than 2x the source instead of rejecting them |
+| `--accept-growth` / `--skip-growth-risk` (apply) | off | `--accept-growth` applies E1 outputs larger than 2x the source instead of rejecting them; `--skip-growth-risk` skips E1 items whose forecast range may exceed 2x before encoding (untouched, pending; conflicts with `--accept-growth`) |
 | `--max-new-bytes SIZE` (apply) | off | budgeted run: stop cleanly between items once this run added SIZE bytes of converted outputs; re-run to continue (`references/storage-batching.md`) |
 | `--release-backup PLAN_DIR` (apply) | off | separate permanent step: delete backup originals (dry run by default; `--yes --confirm TOKEN`, `--allow-warned`, `--only ID,...`; never combined with convert) |
 | `--quality-sample N` (apply) | full length | compare only N segments of 10 s instead of every frame |
@@ -140,7 +140,7 @@ encode interlaced; use `--profile compat` or `--deinterlace bwdif`), V5 name col
 Ask the user, in this order, and do not continue without an answer. A vague or hedging reply (e.g. "ok I guess", "do what you think is best") is not a yes: re-ask and explain what applying would authorize (originals moved to `media-convert-backup/`, never deleted; quality re-checked; undo available), and never pass `--apply` or `--confirm` without an explicit yes:
 1. "Here is the summary and report.html. Do you accept the plan (files listed as remux / re-encode, the planned
    losses, items in review.csv left alone)?" Re-scan with other flags if they want something different.
-2. Run the dry-run and show it: `python3 -I scripts/apply.py PLAN_DIR` (checks staleness, writes nothing).
+2. Run the dry-run and show it: `python3 -I scripts/apply.py PLAN_DIR` (checks staleness, writes nothing; prints the growth forecast and the expected >2x rejection count before apply).
 3. "Apply now? Originals are moved to `media-convert-backup/` (same folder tree); apply never deletes them."
    Then `python3 -I scripts/apply.py PLAN_DIR --apply [--only ID,...] [--limit N] [--jobs N] [--max-new-bytes SIZE]`. Re-running is safe: done/kept items are skipped, and Ctrl+C exits 130 with the progress kept in `journal.jsonl`. `--max-new-bytes SIZE` stops cleanly between items once this run added SIZE bytes of outputs (no temp left; re-run continues). Small-disk flow: convert a batch -> review -> release that batch -> next batch; never combine convert and release in one command (`references/storage-batching.md`).
    Write-ahead: one `committing` intention per item is journaled (fsync) before any encode, so a kill
@@ -164,7 +164,7 @@ passed), and the metadata parity gate
 stream, language, chapter or rotation is a FAIL. File mtime and (macOS) birth time are restored; on Linux birth time
 cannot be set and is reported as skipped.
 
-The scan summary (`summary.txt`/`report.html`) forecasts space: same-volume backup = sum of estimated outputs + biggest temp; other-volume backup = originals there (+ biggest temp on target); it also shows the space after release (`references/storage-batching.md`).
+The scan summary (`summary.txt`/`report.html`) forecasts space: same-volume backup = sum of estimated outputs (per-source-codec growth forecast: estimate with a range, not a guarantee) + biggest temp; other-volume backup = originals there (+ biggest temp on target); it shows the space after release with the range and the growth-guard rejection risk/options (`references/storage-batching.md`, `references/quality.md`).
 
 ## Exit codes
 

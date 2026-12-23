@@ -4435,6 +4435,105 @@ def test_decode_false_positive_571(base):
           "#571 shareable report has no filenames")
 
 
+def test_convert_growth_597(base):
+    """#597: convert forecast/risk in scan+dry-run; --accept-growth/--hwaccel forwarded."""
+    root = os.path.join(base, "597")
+    dest = os.path.join(root, "dest")
+    src = os.path.join(root, "src")
+    os.makedirs(src)
+    enc = run(["ffmpeg", "-hide_banner", "-encoders"]).stdout
+    if " libvpx-vp9 " not in enc:
+        print("skip: #597 needs libvpx-vp9")
+        return
+    clip = os.path.join(src, "clip.webm")
+    # video-only VP9: ffmpeg 8.0.1 cannot decode its own VP9+Opus WebM, which
+    # would classify the fixture as repair-first/R1 on CI.
+    p = run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-y",
+             "-f", "lavfi", "-i", "testsrc2=s=320x180:r=10:d=1",
+             "-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "38", "-deadline", "good",
+             "-cpu-used", "4", "-row-mt", "1", "-an", clip])
+    req(p.returncode == 0, "#597 VP9 fixture generated: %s" % (p.stderr or "")[-300:])
+    t = 1577944800
+    os.utime(clip, (t, t))
+    xdg = os.path.join(root, "xdg")
+    os.makedirs(xdg)
+    env = {"XDG_CACHE_HOME": xdg}
+    state = os.path.join(root, "state")
+    p = con("init", "--state", state, "--source", src, "--dest", dest,
+            "--tz", "America/Sao_Paulo", "--work-mode", "in-place",
+            "--min-age", "0", "--skip", "repair", "--skip", "dedup",
+            "--skip", "sensitive")
+    req(p.returncode == 0, "#597 init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
+    old_xdg = os.environ.get("XDG_CACHE_HOME")
+    os.environ["XDG_CACHE_HOME"] = xdg
+    try:
+        stage_flow(state, "organize", scan_opts=("--accept-date-only",))
+    finally:
+        if old_xdg is None:
+            os.environ.pop("XDG_CACHE_HOME", None)
+        else:
+            os.environ["XDG_CACHE_HOME"] = old_xdg
+    os.makedirs(os.path.join(dest, "2020"), exist_ok=True)
+    p = con("scan", "--state", state, "convert", "--accept-growth", env=env)
+    check(p.returncode == 2 and "--accept-growth" in (p.stderr or ""),
+          "#597 scan convert --accept-growth refused (rc=%d)" % p.returncode)
+    p = con("scan", "--state", state, "convert", "--include-revisar",
+            "--hwaccel", "nvenc", env=env)
+    out = (p.stdout or "") + (p.stderr or "")
+    req(p.returncode == 0, "#597 scan convert --hwaccel nvenc rc=%d: %s"
+        % (p.returncode, out[-400:]))
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    argv = st["stages"]["convert"]["scan"]["argv"]
+    check("--hwaccel" in argv and argv[argv.index("--hwaccel") + 1] == "nvenc",
+          "#597 scan convert --hwaccel nvenc reaches the sibling: %r" % argv)
+    with open(os.path.join(state, "plans", "04-convert", "plan.json"),
+              encoding="utf-8") as fh:
+        plan = json.load(fh)
+    check(plan["settings"].get("hwaccel") == "nvenc",
+          "#597 plan settings record hwaccel=nvenc: %r" % plan["settings"].get("hwaccel"))
+    fc = plan.get("growth_forecast") or {}
+    ent = (fc.get("codecs") or {}).get("vp9") or {}
+    check(ent.get("factor") == 2.4 and fc.get("reject_candidates") == 1,
+          "#597 plan carries the VP9 hwaccel-adjusted forecast (+20%%): %r" % ent)
+    p = con("dry-run", "--state", state, "convert", "--skip-growth-risk", env=env)
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0 and "--skip-growth-risk is set" in out
+          and "will be skipped" in out,
+          "#597 consolidate dry-run --skip-growth-risk surfaces the skip: %s" % out[-500:])
+    skip_dry = open(os.path.join(state, "plans", "04-convert", "dryrun.txt"),
+                    encoding="utf-8").read()
+    check("skipped-growth=1" in skip_dry,
+          "#597 dryrun.txt records the skipped forecast-risk item")
+    p = con("dry-run", "--state", state, "convert", "--accept-growth",
+            "--hwaccel", "nvenc", env=env)
+    out = (p.stdout or "") + (p.stderr or "")
+    req(p.returncode == 0, "#597 dry-run convert rc=%d: %s" % (p.returncode, out[-400:]))
+    check("growth forecast (estimate" in out and "growth guard (>2.0x)" in out
+          and "--accept-growth is set" in out,
+          "#597 consolidate dry-run shows growth forecast/risk before apply: %s" % out[-500:])
+    tok = token_of(p)
+    req(bool(tok), "#597 dry-run printed a token")
+    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
+        st = json.load(fh)
+    dry_opts = st["stages"]["convert"].get("dry_run_opts") or []
+    check("--accept-growth" in dry_opts and "--hwaccel" in dry_opts
+          and dry_opts[dry_opts.index("--hwaccel") + 1] == "nvenc",
+          "#597 dry_run_opts carries --accept-growth and --hwaccel nvenc: %r" % dry_opts)
+    drytxt = open(os.path.join(state, "plans", "04-convert", "dryrun.txt"),
+                  encoding="utf-8").read()
+    check("growth forecast (estimate" in drytxt and "growth guard (>2.0x)" in drytxt,
+          "#597 dryrun.txt carries the forecast/risk")
+    p = con("apply", "--state", state, "convert", "--confirm", tok, env=env)
+    out = (p.stdout or "") + (p.stderr or "")
+    check(p.returncode == 0, "#597 apply convert rc=%d: %s" % (p.returncode, out[-500:]))
+    logtxt = open(os.path.join(state, "log", "consolidate.log"),
+                  encoding="utf-8").read()
+    check("--accept-growth" in logtxt and "--hwaccel" in logtxt and "--apply" in logtxt,
+          "#597 apply keeps --accept-growth/--hwaccel in the sibling argv: %s"
+          % logtxt[-500:])
+
+
 def _convert_jobs_stub(base, tag):
     """Minimal media-convert sibling that records its argv (#596)."""
     root = os.path.join(base, "596-stub-%s" % tag)
@@ -4708,6 +4807,7 @@ def main():
                    test_repair_parallel_534,
                    test_convert_jobs_596, test_convert_jobs_plan_identity_596,
                    test_convert_jobs_resume_596,
+                   test_convert_growth_597,
                    test_repair_backup_575,
                    test_repair_batch_574,
                    test_repair_list_codec_569,

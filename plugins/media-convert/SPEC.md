@@ -286,11 +286,22 @@ Install matrix per OS/vendor (GPU drivers are manual, never auto-installed):
 |---|---|
 | `remux` | no guard. If out/src > 1.05, raise WARN `remux_grew` (unexpected; check the logs) |
 | `reencode` via E2 (`--recompress`, optional) | **apply only if `out_size <= 0.90 × src_size`**; otherwise discard the output and record `kept: size_guard` |
-| `reencode` via E1 (necessary) | the output is the point. If the ratio is > 1.0, raise WARN `size_grew`. If the ratio is > 2.0, set status `review` (not applied without `--accept-growth`) |
+| `reencode` via E1 (necessary) | the output is the point. If the ratio is > 1.0, raise WARN `size_grew`. If the ratio is > 2.0, reject it (status `rejected`) unless `--accept-growth` is given; `--skip-growth-risk` skips items whose forecast range may exceed 2.0x before encoding |
 
 Why 0.90: a re-encode always costs a little quality. Below a 10 % saving the trade is not
 worth it, and HandBrake warns that low RF can give "output larger than the input" [H2].
 The number is policy, tunable with `--min-saving 0.10`, and recorded in plan.json.
+
+### 3.1 Growth forecast (scan and dry-run)
+
+`scan.py` records `plan.growth_forecast` (per source codec point factor, low/high range, estimated
+output bytes, net range and expected >2.0x rejections; factors/limits in `references/quality.md`).
+`summary.txt`/`report.html` print the per-codec estimate, the net target range labelled as an
+estimate (never a bare "frees space") and the growth-guard rejection risk; `apply.py --dry-run`
+prints the same block before apply. `--accept-growth` applies items above 2.0x instead of rejecting
+them; `--skip-growth-risk` skips E1 items whose forecast range may exceed 2.0x before encoding
+(they stay untouched and pending; conflicts with `--accept-growth`, exit 2). `--hwaccel` other than
+`off` scales the forecast by 1.2 (NVENC field median 2.4x vs CPU ~2.0x).
 
 ---
 
@@ -496,7 +507,7 @@ rules per file. It writes:
   convertible items; apply re-renders it with the final status of every item — `KEPT`
   (e.g. `KEPT: size_guard: ...`), `REJECTED` / `REFUSED` / `FAILED` with reasons,
   `not run` for items the run skipped — see §5.2);
-- `summary.txt` (includes the provisional quality thresholds);
+- `summary.txt` (includes the provisional quality thresholds and the per-codec growth forecast);
 - `review.csv`.
 
 Stderr progress (`--progress on`, default) prints phase counters (`[scan 3/4 probe] i/N`) with an
@@ -518,7 +529,7 @@ every output file, so `--progress off` is byte-identical.
 ### 6.2 apply (only after the user reviewed the plan)
 
 `apply.py PLAN_DIR/plan.json [--only ID,...] [--output replace|beside] [--backup-dir DIR]`
-`[--accept-growth] [--quality-sample N] [--dry-run] [--limit N] [--ffmpeg PATH] [--ffprobe PATH] [--progress on|off] [--jobs N]`. Per item, in order
+`[--accept-growth] [--skip-growth-risk] [--quality-sample N] [--dry-run] [--limit N] [--ffmpeg PATH] [--ffprobe PATH] [--progress on|off] [--jobs N]`. Per item, in order
 (`--jobs N` converts N items in parallel processes; the journal, stdout and
 report files are still written in plan order, so every output is identical for
 any N; the in-process test seams apply only to `--jobs 1`):
@@ -650,7 +661,7 @@ scan.py ROOT [ROOT...] --out PLAN_DIR
         -> plan.json, report.csv, report.html, review.csv, summary.txt   (read-only)
 
 apply.py PLAN_DIR/plan.json [--output replace|beside] [--backup-dir DIR] [--only ID,...]
-        [--accept-growth] [--quality-sample N] [--limit N] [--dry-run] [--apply]
+        [--accept-growth] [--skip-growth-risk] [--quality-sample N] [--limit N] [--dry-run] [--apply]
         [--ffmpeg PATH] [--ffprobe PATH] [--progress on|off] [--jobs N]
         -> journal.jsonl, mapping.csv, logs/, metrics/<id>.{ssim,psnr,vmaf}
 

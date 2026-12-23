@@ -42,9 +42,11 @@ names, and restores the unreleased ones without blocking earlier stages.
 
 `summary.txt`/`report.html` and `media-consolidate`'s `space_plan.py` forecast:
 
-- backup on the same volume: sum of estimated outputs (source size is the plan-time
-  estimate) + the biggest temp file;
+- backup on the same volume: sum of estimated outputs (growth forecast by source codec, #597; an
+  estimate with a range, not a guarantee) + the biggest temp file;
 - backup on another volume: the originals on the backup volume (+ biggest temp on target);
-- space after release: backups deleted, converted outputs remain (net target usage change);
+- space after release: backups deleted, converted outputs remain (net target usage estimate with
+  a range; never a bare "frees space");
 - the preflight also prints both numbers explicitly: backups kept until release and the
-  converted output estimate after release (actual output growth is only known after apply).
+  converted output estimate after release (range and expected growth-guard rejections; actual
+  output growth is only known after apply).

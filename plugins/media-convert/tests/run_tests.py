@@ -5837,6 +5837,76 @@ def convert_550_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def growth_forecast_597_tests():
+    """#597: VP9 growth forecast vs real output; risk in summary/dry-run; skip option."""
+    tmp = tempfile.mkdtemp(prefix="mconv-597-")
+    try:
+        enc = sh(["ffmpeg", "-hide_banner", "-encoders"]).stdout
+        if " libvpx-vp9 " not in enc:
+            print("skip: #597 needs libvpx-vp9")
+            return
+        lib = os.path.join(tmp, "lib")
+        os.makedirs(lib)
+        src = os.path.join(lib, "clip.webm")
+        # video-only: ffmpeg 8.0.1 cannot decode its own VP9+Opus WebM (Opus
+        # packet header error), which would make the fixture repair-first/R1.
+        make(src, ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "38", "-deadline", "good",
+                   "-cpu-used", "4", "-row-mt", "1", "-an"],
+             w=640, h=360, r=30, d=2, audio=())
+        old(src)
+        pd = os.path.join(tmp, "plan")
+        plan = scan([lib], pd, "--cache", "")
+        it = plan["items"][0]
+        check(it["class"] == "reencode" and it["rule"] == "E1"
+              and it["video"]["codec_name"] == "vp9",
+              "#597 fixture is a VP9 E1 re-encode: %s/%s" % (it["class"], it["rule"]))
+        fc = plan.get("growth_forecast") or {}
+        ent = (fc.get("codecs") or {}).get("vp9") or {}
+        check(ent.get("factor") == 2.0 and ent.get("low") == 1.3 and ent.get("high") == 3.1,
+              "#597 plan records the VP9 forecast factors: %r" % ent)
+        check(fc.get("reject_candidates") == 1 and fc.get("reject_expected") == 1,
+              "#597 forecast counts the expected >2x rejection: %r" % fc.get("reject_expected"))
+        summary = open(os.path.join(pd, "summary.txt"), encoding="utf-8").read()
+        check("growth forecast (estimate" in summary and "vp9:" in summary
+              and "range 1.3-3.1x" in summary,
+              "#597 summary shows the per-codec estimate/range: %s" % summary[-500:])
+        check("growth guard (>2.0x): ~1 of 1" in summary and "--accept-growth" in summary
+              and "--skip-growth-risk" in summary,
+              "#597 summary shows rejection risk and options: %s" % summary[-500:])
+        check("(frees space)" not in summary and "estimate, not a guarantee" in summary,
+              "#597 summary marks the net figure as an estimate, never a false 'frees space'")
+        r = run_apply(pd, "--dry-run")
+        check(r.returncode == 0 and "growth forecast (estimate" in r.stdout
+              and "growth guard (>2.0x): ~1 of 1" in r.stdout,
+              "#597 apply dry-run shows forecast and rejection risk: %s"
+              % (r.stdout or r.stderr)[-500:])
+        r = run_apply(pd, "--dry-run", "--skip-growth-risk")
+        check(r.returncode == 0 and "skipped-growth=1" in r.stdout
+              and "would reencode" not in r.stdout,
+              "#597 --skip-growth-risk skips the forecast-risk item in dry-run: %s"
+              % (r.stdout or "")[-400:])
+        r = run_apply(pd, "--dry-run", "--accept-growth")
+        check(r.returncode == 0 and "--accept-growth is set" in r.stdout,
+              "#597 --accept-growth dry-run states the items will be applied: %s"
+              % (r.stdout or "")[-400:])
+        r = run_apply(pd, "--apply", "--accept-growth")
+        recs = [j for j in journal(pd) if j.get("status") == "done"]
+        check(r.returncode == 0 and len(recs) == 1,
+              "#597 VP9 fixture applied with --accept-growth: rc=%d %s"
+              % (r.returncode, (r.stdout or r.stderr)[-400:]))
+        src_size = os.path.getsize(os.path.join(lib, "media-convert-backup", "clip.webm"))
+        out_size = os.path.getsize(os.path.join(lib, "clip.mp4"))
+        ratio = out_size / float(src_size)
+        check(ent["low"] <= ratio <= ent["high"],
+              "#597 real VP9 output ratio %.2f is inside the forecast range %.1f-%.1f"
+              % (ratio, ent["low"], ent["high"]))
+        r = run_apply(pd, "--dry-run", "--accept-growth", "--skip-growth-risk")
+        check(r.returncode == 2,
+              "#597 --accept-growth + --skip-growth-risk refused (rc=%d)" % r.returncode)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def abbrev_287_tests():
     # #287: an abbreviated flag exits 2, never expands to the real flag
     # (argparse allow_abbrev=False). Parsing fails before any file is
@@ -5872,6 +5942,7 @@ if __name__ == "__main__":
         c06_real()
         c04_pure()
         c04_real()
+        growth_forecast_597_tests()
         hwaccel_tests()
         cprog_tests()
         xresume_tests()

@@ -54,6 +54,32 @@ EXIT_OK, EXIT_SPACE, EXIT_USAGE = 0, 7, 2
 CONVERT_WORK_CLASSES = ("remux", "reencode")
 
 
+def _growth_entry(plan, item):
+    """(factor, low, high) forecast entry for one convert item (#597).
+
+    Uses the plan's growth_forecast by source codec; old plans without it keep
+    the source-size estimate (factor 1.0).
+    """
+    if item.get("class") != "reencode":
+        return 1.0, 1.0, 1.0
+    fc = plan.get("growth_forecast") if isinstance(plan, dict) else None
+    codecs = fc.get("codecs") if isinstance(fc, dict) else None
+    codec = ((item.get("video") or {}).get("codec_name") or "unknown").lower()
+    ent = None
+    if isinstance(codecs, dict):
+        ent = codecs.get(codec) or (fc.get("default") if isinstance(fc, dict) else None)
+    if not isinstance(ent, dict):
+        ent = {"factor": 1.0, "low": 1.0, "high": 1.0}
+    return (float(ent.get("factor", 1.0)), float(ent.get("low", 1.0)),
+            float(ent.get("high", 1.0)))
+
+
+def _est_out(plan, item):
+    size = item.get("size") or 0
+    factor, _low, _high = _growth_entry(plan, item)
+    return int(round(size * factor))
+
+
 def eprint(msg):
     sys.stderr.write(str(msg) + "\n")
     sys.stderr.flush()
@@ -248,7 +274,8 @@ def _sensitive_need(plan, disposition, dest):
 def _convert_need(plan, output, backup_dir):
     """Convert forecast: same-volume backup = converted outputs + biggest temp;
     other-volume backup = originals on the backup volume (+ biggest temp on
-    the target). Estimated output = the source size, the only plan-time figure.
+    the target). Converted output uses the plan's growth forecast (#597);
+    old plans without one fall back to the source size.
     """
     need = _Need()
     settings = plan.get("settings", {})
@@ -261,7 +288,7 @@ def _convert_need(plan, output, backup_dir):
         if item.get("class") not in CONVERT_WORK_CLASSES:
             continue
         size = item.get("size") or 0
-        est = size  # estimated converted output size
+        est = _est_out(plan, item)
         need.planned += size
         need.files += 1
         try:
@@ -315,7 +342,7 @@ def _convert_after_release(plan, output, backup_dir):
         if item.get("class") not in CONVERT_WORK_CLASSES:
             continue
         size = item.get("size") or 0
-        est = size
+        est = _est_out(plan, item)
         try:
             root = roots[item.get("root", 0)]
         except (IndexError, TypeError):
@@ -375,14 +402,33 @@ def main(argv=None):
         return EXIT_USAGE
     print("space-plan: %s plan (%d file(s), %.1f GiB planned; %s)"
           % (kind, need.files, _gb(need.planned), extra))
+    conv_range = None
     if kind == "convert":
         work = [it for it in plan.get("items", [])
                 if it.get("class") in CONVERT_WORK_CLASSES]
         total_src = sum(it.get("size") or 0 for it in work)
-        total_out = total_src  # plan-time estimate: source size
+        total_out = total_low = total_high = 0
+        for it in work:
+            size = it.get("size") or 0
+            factor, low, high = _growth_entry(plan, it)
+            total_out += int(round(size * factor))
+            total_low += int(round(size * low))
+            total_high += int(round(size * high))
+        net = total_out - total_src
+        net_low = total_low - total_src
+        net_high = total_high - total_src
+        conv_range = (net_low, net_high)
         print("convert preflight: backups kept until release %.1f GiB; converted outputs "
-              "after release %.1f GiB (estimated from source size; net target change %+.1f GiB)"
-              % (_gb(total_src), _gb(total_out), _gb(total_out - total_src)))
+              "after release %.1f GiB (range %.1f-%.1f GiB; estimate, not a guarantee; "
+              "net target change ~%+.1f GiB, range %+.1f to %+.1f GiB)"
+              % (_gb(total_src), _gb(total_out), _gb(total_low), _gb(total_high),
+                 _gb(net), _gb(net_low), _gb(net_high)))
+        fc = plan.get("growth_forecast") if isinstance(plan, dict) else None
+        if isinstance(fc, dict) and fc.get("reject_candidates"):
+            print("growth guard (>2.0x): ~%d of %d re-encode item(s) estimated to be rejected "
+                  "(estimate); --accept-growth applies them, --skip-growth-risk skips them, "
+                  "or skip the stage"
+                  % (fc.get("reject_expected", 0), fc.get("reject_candidates", 0)))
     totals = need.need()
     short = []
     if not totals:
@@ -413,8 +459,13 @@ def main(argv=None):
               % (anchor, _gb(delta), _gb(have + freed), _gb(have)))
     if kind == "convert" and after:
         total_delta = sum(v[2] for v in after.values())
-        print("space after release: net target usage %+.1f GiB (%s)"
-              % (_gb(total_delta), "frees space" if total_delta <= 0 else "needs extra space"))
+        if conv_range:
+            print("space after release: net target usage ~%+.1f GiB "
+                  "(range %+.1f to %+.1f GiB; estimate, not a guarantee)"
+                  % (_gb(total_delta), _gb(conv_range[0]), _gb(conv_range[1])))
+        else:
+            print("space after release: net target usage ~%+.1f GiB "
+                  "(estimate, not a guarantee)" % _gb(total_delta))
     if not totals:
         print("result: OK")
         return EXIT_OK
