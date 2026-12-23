@@ -72,7 +72,7 @@ line and the `PLAN_DIR/scan-state.json` pointer - or `--state-file`); `--since
 7d|2026-11-01|1700000000` recomputes journal hits newer than the cutoff. Full
 scans stay the default (byte-identical outputs, no state file).
 `--jobs N` uses N processes (same verdicts, faster) with per-phase progress
-(`--workers N` is a deprecated alias of `--jobs N`);
+(`--workers N` is a deprecated alias of `--jobs N`); fixed phases 1/8..8/8 print candidate pair counts before phases 5/6, phase 5 is weighted by bucket pairs, phase 6 has one monotonic counter, phase 8 shows the thumbnail total, and resumed phase 4 counts only uncached units; on large libraries pass `--no-thumbs` (thumbnails optional);
 `--exact-only` only compares identical bytes (fast first pass); `--no-thumbs` skips
 `report.html`/thumbnails. Report thumbnails are decoded
 through the same pipeline as the comparison (EXIF orientation and video rotation
@@ -183,28 +183,35 @@ an existing destination (`--force` overwrites after a `.bak` backup).
 Also check `summary.txt`: `metadata hints` (per-field counts of date/GPS/people/description the
 keeper lacks; sidecars compare parsed content, not paths - by default the data is not merged;
 offer `--merge-metadata`, below), `metadata conflicts` (differing values recorded without
-changing the keeper), `aliases` (same physical file seen through another path, counted once) and `skipped` files.
-If the user disagrees with a keeper, scan again with the preferred folder as `--reference`.
-Do not edit `plan.json` by hand: a changed plan is refused as stale. If the user does not
-want a group moved, do not apply that plan as is: re-scan with `--exclude-list`
-holding those files/folders out.
+changing the keeper), `date conflicts` (keeper vs duplicate dates listed separately in
+`plan.json` `date_conflicts` and `report.html`), `aliases` (same physical file seen through
+another path, counted once) and `skipped` files.
+The keeper ranking prefers the largest information set after quality (embedded date, sidecar
+date, GPS, people, description, camera make) before name/path, and the earliest plausible
+date including sidecar dates; quality still wins (a lower-resolution copy never wins on
+metadata alone). If the user disagrees with a keeper, scan again with the preferred folder
+as `--reference`, or pass `--keeper-overrides FILE` / `--keeper-override OLD=NEW` to apply;
+never edit `plan.json` (refused as stale). To leave a group unmoved, re-scan with
+`--exclude-list` holding those files/folders out.
 
 ### 4. Apply (only after the user approves)
 ```bash
 python3 -I scripts/apply.py PLAN_DIR/plan.json [--reference DIR ...] [--quarantine DIR] \
-    [--journal FILE] [--dry-run]                    # dry run (the default)
+    [--journal FILE] [--dry-run] [--keeper-overrides FILE | --keeper-override OLD=NEW] [--merge-metadata]  # dry run (the default)
 python3 -I scripts/apply.py PLAN_DIR/plan.json [--reference DIR ...] [--quarantine DIR] \
-    [--journal FILE] --apply
+    [--journal FILE] --apply [--keeper-overrides FILE | --keeper-override OLD=NEW] [--merge-metadata]
 ```
 Show the dry-run output first. `--exact-action` only affects the `exact` tier: ask with **delete** as the default answer (delete is permanent and cannot be undone; quarantine moves to `_duplicados/`; skip leaves them). The delete dry run prints the full list split by keeper location, total size, `PERMANENT DELETION` and a token bound to every loser and keeper SHA-256; add `--exact-action delete` and `--apply --confirm TOKEN` to delete (`--apply` without the token or `--yes` alone stays a dry run, exit 2). Without an explicit user answer do not choose delete: the CLI default is `quarantine`. Both loser and keeper are re-hashed and byte-compared right before each unlink; any changed file or missing keeper refuses the whole batch; aliases/hard links are never deleted; a loser sidecar carrying data the keeper lacks or a non-exact Live pair makes that unit quarantine instead and be listed. `same` groups always quarantine (permanent removal only via `--release-quarantine --include-same`). With `--apply` each non-keeper moves with sidecars and Live partner to `_duplicados/<rel>`, SHA-256 verified, never overwriting; a group changed since the scan is refused whole (exit 3, re-scan, do not force). Cross-volume quarantine checks space first; `summary.txt` / `report.html` show `space you can free`; `journal.jsonl` + `mapping.csv` are written next to the plan (deletions journaled `deleting` then `deleted`); re-running is safe. Final report: `N exact copies deleted (X MiB), M quarantined (same), K related listed`.
-
+**Per-group keeper override:** `--keeper-overrides FILE` (JSON or CSV `old_keeper,new_keeper`,
+or `group_number,new_keeper`) or `--keeper-override OLD=NEW` picks another member as keeper:
+dry-run prints `[keeper override]`, apply moves the old keeper and journals the new one; `plan.json` is never edited; reference keepers are never overridden.
 **Opt-in metadata merge:** with `--merge-metadata`, when a quarantined loser carries a
-capture date or GPS the keeper lacks, that data is copied into `<keeper>.xmp` (created or
-extended via exiftool - the media file itself is never modified) and journaled. Conflicting
-dates are never merged (reported, the group still quarantines normally), video donors only
-contribute GPS (their dates are UTC-ambiguous), and reference keepers are never touched.
-Offer it when the review shows metadata hints; without the flag nothing is written next
-to the keeper.
+capture date, GPS, people/face tags or a description the keeper lacks, that data is merged
+into `<keeper>.xmp` (created/extended via exiftool - the media file is never modified):
+people/description unioned, GPS copied, earliest plausible date including sidecar. Edited
+sidecars are backed up byte-identically (`merge-backups/`, restored by `undo.py`); created
+ones are removed. Conflicting dates never merge (`date_conflicts`), video donors only GPS;
+reference keepers untouched; offer it when hints appear.
 
 ### 4b. Release quarantined duplicates (permanent; only if asked)
 Quarantine is reversible; releasing is not. This remains the explicit permanent step for `same` groups and for files

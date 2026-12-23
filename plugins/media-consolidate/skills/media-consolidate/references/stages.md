@@ -128,8 +128,17 @@ Needs media-dedup on `main` (or `--skills-dir` to it); otherwise `init`
 refuses with the install command unless the stage is skipped (warn: duplicates
 get `_0001` names, no date evidence from copies). `--merge-metadata` is
 forwarded to the dedup apply/dry-run (apply-only, never the scan) so a keeper
-missing date/GPS can receive them in `<keeper>.xmp`; organize then exempts that
-just-written sidecar from `--min-age` (#593).
+missing date/GPS/people/description can receive the union and the earliest
+plausible date (embedded or sidecar) in `<keeper>.xmp`; the edited sidecar is
+backed up and `undo --to dedup` restores it byte-identically, and organize then
+exempts that just-written sidecar from `--min-age` (#593). The dry-run prints
+the metadata-hint and date-conflict counts (conflicts are also a separate
+`date_conflicts` list in the plan/report); `--keeper-overrides FILE` /
+`--keeper-override OLD=NEW` are forwarded to the dedup dry-run/apply and the
+override file is bound to the confirm token (a changed file refuses the old
+token, exit 6); `plan.json` is never edited. `scan dedup` also accepts
+`--no-thumbs` for large libraries (thumbnails are optional and phase 8 shows
+their total).
 
 Decision (#290, tier L): the social-stamp flow is a sub-step of this stage,
 not its own skill or stage (no plan-dir renumbering; sibling quarantine/undo

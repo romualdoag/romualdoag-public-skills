@@ -94,6 +94,7 @@ dates: the journal seen-set, not the mtime, decides "new"). Full scans stay
 the default: without --incremental nothing changes (no state file, no new
 scan options, byte-identical outputs).
 """
+import bisect
 import concurrent.futures as cf
 import csv
 import datetime as dt
@@ -1094,7 +1095,7 @@ def describe(u, meta):
     sc_score, sc_date, sc_geo, sc_people = sidecar_flags(u["sidecars"])
     sc_time = sidecar_time(u["sidecars"])
     u.update({"sidecar_score": sc_score, "sidecar_date": sc_date, "sidecar_geo": sc_geo,
-              "sidecar_people": sc_people,
+              "sidecar_people": sc_people, "sidecar_description": sidecar_description(u["sidecars"]),
               "sidecar_dto": sc_time.isoformat(sep=" ") if sc_time else ""})
 
 
@@ -1805,14 +1806,53 @@ def _progress(msg, done, total=None, phase=None, t0=None, force=False, _state={}
                       file=sys.stderr)
 
 
-def related_video(a, b):
-    """Trimmed/edited copies: a majority of frames of one appear in the other."""
-    fa = [x for x in a["feat"]["vid"] if informative(x)]
-    fb = [x for x in b["feat"]["vid"] if informative(x)]
+def _vid_hashes(u):
+    """Informative frame pHashes of a unit, as a tuple of ints."""
+    return tuple(fr[0] for fr in ((u.get("feat") or {}).get("vid") or ()) if informative(fr))
+
+
+def _frames_hit_at_least(fa, fb, limit, need):
+    """True when >= need frames of fa have a frame of fb within `limit` bits.
+
+    Exact equivalent of sum(any(ham <= limit))/len(fa) >= 0.6 with the callers'
+    needed-hit count, with a cheap early exit when the threshold is unreachable
+    (the phase-6 gate loop calls this for millions of pairs; #588).
+    """
     if len(fa) < 2 or len(fb) < 2:
         return False
-    hits = sum(1 for x in fa if any(sl.ham(x[0], y[0]) <= 8 for y in fb))
-    return hits / len(fa) >= 0.6
+    max_miss = len(fa) - need
+    hits = 0
+    miss = 0
+    for x in fa:
+        found = False
+        for y in fb:
+            if (x ^ y).bit_count() <= limit:
+                found = True
+                break
+        if found:
+            hits += 1
+        else:
+            miss += 1
+            if miss > max_miss:
+                return False
+    return hits >= need
+
+
+def _hits_needed(n):
+    """Smallest k with k/n >= 0.6, using the same float division as the check."""
+    k = 0
+    while k / n < 0.6:
+        k += 1
+    return k
+
+
+def related_video(a, b):
+    """Trimmed/edited copies: a majority of frames of one appear in the other."""
+    fa = _vid_hashes(a)
+    fb = _vid_hashes(b)
+    if len(fa) < 2 or len(fb) < 2:
+        return False
+    return _frames_hit_at_least(fa, fb, 8, _hits_needed(len(fa)))
 
 
 def burst_guard(a, b):
@@ -2078,8 +2118,8 @@ def _xmp_has_people(text):
         base = name.split(":")[-1]
         if not _PEOPLE_RE.search(_split_camel(base)):
             continue
-        if any(v.strip() and v.strip() not in ("0", "0.0")
-               for v in _xmp_values(text, base)):
+        vals = list(_xmp_values(text, base)) + list(_xmp_list_values(text, base))
+        if any(v.strip() and v.strip() not in ("0", "0.0") for v in vals):
             return True
     for m in re.finditer(r"<key>([^<]*)</key>", text):  # AAE plist keys
         if not _PEOPLE_RE.search(_split_camel(m.group(1).strip())):
@@ -2208,6 +2248,19 @@ def sidecar_flags(paths):
         except (OSError, ValueError, TypeError):
             continue
     return score, has_date, has_geo, has_people
+
+
+def sidecar_description(paths):
+    """True when a known sidecar carries a non-empty description field."""
+    for p in paths or []:
+        kind, content = _sidecar_content(p)
+        if content is None:
+            continue
+        if kind == "json" and content.get("description"):
+            return True
+        if kind == "xmp" and content.get("description"):
+            return True
+    return False
 
 
 # ---- sidecar content comparison (#589) --------------------------------------------
@@ -2384,16 +2437,49 @@ def _xmp_regions(text):
         base = name.split(":")[-1]
         if not _PEOPLE_RE.search(_split_camel(base)):
             continue
-        for v in _xmp_values(text, base):
+        cand = list(_xmp_values(text, base)) + list(_xmp_list_values(text, base))
+        for v in cand:
             s = _xmp_clean_value(v)
             if s and s not in ("0", "0.0", "false", "False"):
                 vals.add(s)
     return vals
 
 
+_XMP_DESC_RE = re.compile(
+    r"<(?![^>]*rdf:Description)(?:[A-Za-z0-9_.-]+:)?description"
+    r"(?![A-Za-z0-9_.-])[^>]*>(.*?)</(?:[A-Za-z0-9_.:-]+:)?description\s*>",
+    re.IGNORECASE | re.DOTALL)
+
+
+def _xmp_description(text):
+    """dc:description / xmp:Description values (never rdf:Description blocks)."""
+    vals = set()
+    for m in _XMP_DESC_RE.finditer(text):
+        inner = m.group(1)
+        items = re.findall(
+            r"<[A-Za-z0-9_.-]*:?li(?![A-Za-z0-9_.-])[^>]*>(.*?)</[A-Za-z0-9_.:-]*li\s*>",
+            inner, re.DOTALL)
+        if items:
+            for item in items:
+                s = _xmp_clean_value(re.sub(r"<[^>]*>", " ", item))
+                if s:
+                    vals.add(s)
+        else:
+            s = _xmp_clean_value(re.sub(r"<[^>]*>", " ", inner))
+            if s:
+                vals.add(s)
+    for m in re.finditer(r"(?:dc|xmp|photoshop):description\s*=\s*[\"']([^\"']*)[\"']",
+                         text, re.IGNORECASE):
+        s = _xmp_clean_value(m.group(1))
+        if s:
+            vals.add(s)
+    return vals
+
+
 def _xmp_sidecar_content(text):
     return {"rating": _xmp_ratings(text), "label": _xmp_labels(text),
-            "regions": _xmp_regions(text), "keywords": _xmp_keywords(text)}
+            "regions": _xmp_regions(text), "keywords": _xmp_keywords(text),
+            "description": _xmp_description(text)}
 
 
 def _sidecar_content(path):
@@ -2446,7 +2532,8 @@ def _keeper_sidecar_state(keeper):
         "unreadable": set(),
         "json": {"description": set(), "favorited": False, "people": set(),
                  "gps": set(), "date": set()},
-        "xmp": {"rating": set(), "label": set(), "regions": set(), "keywords": set()},
+        "xmp": {"rating": set(), "label": set(), "regions": set(), "keywords": set(),
+                "description": set()},
     }
     for sc in keeper.get("sidecars") or []:
         kind, content = _sidecar_content(sc)
@@ -2468,7 +2555,7 @@ def _keeper_sidecar_state(keeper):
                 j["date"].add(content["date"])
         else:
             x = state["xmp"]
-            for f in ("rating", "label", "regions", "keywords"):
+            for f in ("rating", "label", "regions", "keywords", "description"):
                 x[f] |= content[f]
     return state
 
@@ -2556,6 +2643,11 @@ def sidecar_review(keeper, members, skip_fields=()):
                     missing.add("regions")
                 if content["keywords"] - x["keywords"]:
                     missing.add("keywords")
+                if content["description"]:
+                    if not x["description"]:
+                        missing.add("description")
+                    elif content["description"] - x["description"]:
+                        conflicts.append(f"description from {m['path']} differs from the keeper")
             for f in list(missing):
                 if f in skip or (f == "regions" and "people" in skip):
                     missing.discard(f)
@@ -2682,14 +2774,38 @@ def meta_richness(u):
 
 
 def capture_ts(u):
+    """Earliest plausible capture timestamp: embedded date and sidecar date,
+    whichever is earlier (both local wall-clock strings in the plan)."""
+    vals = []
     for key in ("dto", "sidecar_dto"):
         v = u.get(key)
         if v:
             try:
-                return dt.datetime.fromisoformat(v).timestamp()
+                vals.append(dt.datetime.fromisoformat(v).timestamp())
             except ValueError:
                 pass
-    return None
+    return min(vals) if vals else None
+
+
+INFO_FIELDS = ("embedded_date", "sidecar_date", "GPS", "people", "description", "camera_make")
+
+
+def info_fields(u):
+    """Distinct information types the copy carries (keeper ranking metadata)."""
+    out = set()
+    if u.get("dto"):
+        out.add("embedded_date")
+    if u.get("sidecar_date") or u.get("sidecar_dto"):
+        out.add("sidecar_date")
+    if u.get("gps") or u.get("sidecar_geo"):
+        out.add("GPS")
+    if u.get("sidecar_people"):
+        out.add("people")
+    if u.get("sidecar_description"):
+        out.add("description")
+    if u.get("make"):
+        out.add("camera_make")
+    return out
 
 
 def pathkey(u):
@@ -2720,13 +2836,13 @@ def keeper_sort_key(u, refs, use_rate):
     has_date = bool(u["dto"]) or bool(u.get("sidecar_date"))
     return (_unit_in_takeout_trash(u), -is_reference(u, refs), -u["pixels"], -u["bitdepth"],
             -(not u["transcoded"]), -has_date, -codec_class(u),
-            -(rate(u) if use_rate else 0), -bool(u["live"]), -meta_richness(u),
-            ts is None, ts or 0.0, has_counter_suffix(u["path"]), pathkey(u))
+            -(rate(u) if use_rate else 0), -bool(u["live"]), -len(info_fields(u)),
+            -meta_richness(u), ts is None, ts or 0.0, has_counter_suffix(u["path"]), pathkey(u))
 
 
 KEY_NAMES = ["Takeout trash", "reference", "pixels", "bit depth", "camera original",
              "capture date present", "codec class", "bitrate/size", "Live Photo", "metadata",
-             "capture date", "capture date", "source name", "path"]
+             "metadata", "capture date", "capture date", "source name", "path"]
 
 
 def keeper_compare(win, lose, refs, use_rate):
@@ -2750,7 +2866,10 @@ def keeper_compare(win, lose, refs, use_rate):
         "bitrate/size": (f"lower bitrate {rate(lose) / 1e6:.2f} < {rate(win) / 1e6:.2f} Mbit/s"
                          if win["kind"] == "video" else f"smaller file {lose['size']} < {win['size']} bytes"),
         "Live Photo": "no Live Photo pair",
-        "metadata": f"less metadata {meta_richness(lose)} < {meta_richness(win)}",
+        "metadata": (f"less metadata {len(info_fields(lose))} info field(s) < "
+                     f"{len(info_fields(win))} info field(s) {sorted(info_fields(lose))} < "
+                     f"{sorted(info_fields(win))}" if info_fields(lose) != info_fields(win)
+                     else f"less metadata {meta_richness(lose)} < {meta_richness(win)}"),
         "capture date": "later or missing capture date",
         "source name": "duplicate-counter suffix in the file name (Takeout/Drive copy)",
         "path": "path sorts later (final tie-break)",
@@ -3417,7 +3536,11 @@ def _main():
                         u["feat"] = f
                         journal.resumed += 1
         missing = [i for i, u in enumerate(units) if u["feat"] is None]
-        _progress("fingerprints", 0, len(units),
+        n_missing = len(missing)
+        # Progress/ETA count ONLY the units that are actually hashed: on a
+        # resume the cached hits are done before the phase starts and must
+        # not make the ETA look near zero while uncached work remains (#588).
+        _progress("fingerprints", 0, n_missing if n_missing else len(units),
                   phase="4/8", t0=t_fp, force=True)
         pool = _Pool(a["workers"])
         try:
@@ -3463,12 +3586,12 @@ def _main():
                     journal.append([(units[i], units[i]["feat"]) for i in blk], pre=stable)
                     journal.sync()
                 cache.commit()
-                _progress("fingerprints", len(units) - len(missing) + s + len(blk), len(units),
+                _progress("fingerprints", s + len(blk), n_missing,
                           phase="4/8", t0=t_fp)
-                ml.progress("media-dedup: fingerprints", len(units) - len(missing) + s + len(blk), len(units), state=pstate)
+                ml.progress("media-dedup: fingerprints", s + len(blk), n_missing, state=pstate)
             if not missing:
-                # warm cache: the opener above showed 0/N, close at 100 %
-                _progress("fingerprints", len(units), len(units),
+                # warm cache: nothing to hash, close the phase at 100 %
+                _progress("fingerprints", 0, 0,
                           phase="4/8", t0=t_fp, force=True)
         finally:
             pool.shutdown()
@@ -3494,13 +3617,20 @@ def _main():
             for k in range(8):
                 buckets.setdefault((k, key8[r][k]), []).append(r)
         included = {bk: sorted(ids) for bk, ids in buckets.items() if 1 < len(ids) < 5000}
+        # Weight progress/ETA by the number of pairs each bucket really visits
+        # (bucket sizes are very uneven; counting buckets made the ETA wildly
+        # wrong, #588). Candidate count is printed before any comparison.
+        bucket_work = {bk: len(ids) * (len(ids) - 1) // 2 for bk, ids in included.items()}
+        total_work = sum(bucket_work.values())
         pool = _Pool(a["workers"])
         try:
             print(f"comparing images with {a['workers']} workers ...", file=sys.stderr)
+            print(f"image candidates: {total_work} pair(s) in {len(included)} bucket(s)",
+                  file=sys.stderr)
             n_pairs = 0
             batch = []  # (x, y, key, d)
             n_vk = len(included)
-            _progress("image buckets", 0, n_vk, phase="5/8", t0=t_img, force=True)
+            _progress("image buckets", 0, total_work, phase="5/8", t0=t_img, force=True)
 
             def flush_img():
                 if not batch:
@@ -3528,13 +3658,13 @@ def _main():
                 batch.clear()
                 cache.commit()
 
-            n_done = 0
+            work_done = 0
             for bk in sorted(included):
                 _check_interrupted()
-                n_done += 1
                 ids = included[bk]
                 for xi in range(len(ids)):
                     _check_interrupted()
+                    work_done += len(ids) - xi - 1
                     x = ids[xi]
                     kx = key8[x]
                     for yi in range(xi + 1, len(ids)):
@@ -3566,11 +3696,12 @@ def _main():
                             batch.append((x, y, key, d))
                             if len(batch) >= VERIFY_CHUNK:
                                 flush_img()
-                _progress("image buckets", n_done, n_vk, phase="5/8", t0=t_img)
-                ml.progress("media-dedup: image buckets", n_done, n_vk, state=pstate)
+                _progress("image buckets", work_done, total_work, phase="5/8", t0=t_img)
+                ml.progress("media-dedup: image buckets", work_done, total_work, state=pstate)
             if batch:
                 flush_img()
-            _progress("image buckets", n_vk, n_vk, phase="5/8", t0=t_img)
+            _progress("image buckets", total_work, total_work, phase="5/8", t0=t_img)
+            ml.progress("media-dedup: image buckets", total_work, total_work, state=pstate)
             vstat["img_pairs"] = n_pairs
         finally:
             pool.shutdown()
@@ -3588,10 +3719,34 @@ def _main():
         vb = defaultdict(list)
         for r in vreps:
             vb[round(aspect(units[r]), 1)].append(r)
+        # Index candidates by aspect bucket + duration sorted window: each
+        # bucket is sorted by (duration, rep), the candidate set for x is the
+        # contiguous slice y in (x, first y with duration > 3*dur_x+5] (the
+        # boundary pair belongs to the visit set, as in the original loop).
+        # The exact total is known up front, so phase 6 has ONE monotonic
+        # counter and the user sees the candidate pair count before it starts.
+        buckets_sorted = []
+        total_vpairs = 0
+        for ids in vb.values():
+            ids.sort(key=lambda r: (units[r]["duration"], r))
+            durs = [units[r]["duration"] for r in ids]
+            his = []
+            for xi in range(len(ids)):
+                hi = bisect.bisect_right(durs, durs[xi] * 3 + 5, lo=xi + 1)
+                if hi < len(ids):
+                    hi += 1  # the legacy loop appends the first out-of-window y
+                his.append(hi)
+                total_vpairs += max(0, hi - (xi + 1))
+            buckets_sorted.append((ids, durs, his))
         pool = _Pool(a["workers"])
         try:
             print(f"comparing videos with {a['workers']} workers ...", file=sys.stderr)
-            _progress("video pairs", 0, phase="6/8", t0=t_vid, force=True)
+            print(f"video candidates: {total_vpairs} pair(s) in {len(vb)} bucket(s)",
+                  file=sys.stderr)
+            if total_vpairs:
+                _progress("video pairs", 0, total_vpairs, phase="6/8", t0=t_vid, force=True)
+            else:
+                _progress("video pairs", 0, phase="6/8", t0=t_vid, force=True)
             n_vpairs = 0
             video_pending = []  # (xy, A, B, key) cache-miss verifications
 
@@ -3626,7 +3781,6 @@ def _main():
                     vstat["aud_new"] += len(aud_paths)
                 worker_chunk = max(64, (a["workers"] or 1) * 4)
                 total = len(batch)
-                done = 0
                 for s in range(0, total, worker_chunk):
                     sub = batch[s:s + worker_chunk]
                     tasks = [(A["path"], B["path"], (A["w"], A["h"]), (B["w"], B["h"]),
@@ -3645,58 +3799,69 @@ def _main():
                         if cache.vput(key, r):
                             vstat["vid_new"] += 1
                         verdicts[xy] = _video_after_verify(A, B, r[0], r[1])
-                    done += len(sub)
                     cache.commit()
-                    _progress("video verify", done, total, phase="6/8", t0=t_vid)
-            for ids in vb.values():
+            # Fast exact gate: precompute per-rep ordered key and informative
+            # frame hashes once; skip storing "different" pairs (only non-
+            # different entries are read downstream) and keep the exact same
+            # candidate set / verdict decisions as the old nested loop.
+            vinfo = {}
+            for r in vreps:
+                u = units[r]
+                frames = _vid_hashes(u)
+                vinfo[r] = (u["duration"], pathkey(u), frames, _hits_needed(len(frames)) if len(frames) >= 2 else 0,
+                            _hits_needed(len(frames)) if len(frames) >= 2 else 0)
+            done_vpairs = 0
+            for ids, durs, his in buckets_sorted:
                 _check_interrupted()
-                ids.sort(key=lambda r: (units[r]["duration"], r))
-                # x-slices bound the visit list (a bucket of N same-duration videos has
-                # ~N^2/2 gated pairs); slices run in the original nested-loop order,
-                # so decisions are unchanged.
-                for xs in range(0, len(ids), VERIFY_CHUNK):
+                infos = [vinfo[r] for r in ids]
+                for xi in range(len(ids)):
                     _check_interrupted()
-                    visit = []  # (x, y) in the original nested-loop order
-                    for x in range(xs, min(len(ids), xs + VERIFY_CHUNK)):
-                        for y in range(x + 1, len(ids)):
-                            A0, B0 = units[ids[x]], units[ids[y]]
-                            visit.append((ids[x], ids[y]))
-                            if B0["duration"] > A0["duration"] * 3 + 5:
-                                break
-                    for s in range(0, len(visit), VERIFY_CHUNK):
-                        blk = visit[s:s + VERIFY_CHUNK]
-                        for x, y in blk:
-                            xy = (x, y) if x < y else (y, x)
-                            A, B = _video_ordered(units[x], units[y])
-                            if not (A.get("feat") or {}).get("vid") or not (B.get("feat") or {}).get("vid"):
-                                verdicts[xy] = ("different", "")
-                            elif abs(B["duration"] - A["duration"]) > max(0.3, 0.01 * max(A["duration"], B["duration"])):
-                                if related_video(A, B):
-                                    verdicts[xy] = ("related", "same scenes, different length (trimmed/edited copy?)")
-                                else:
-                                    verdicts[xy] = ("different", "")
-                            else:
-                                need, why = _video_prefilter(A, B)
-                                if not need:
-                                    verdicts[xy] = _video_after_verify(A, B, False, why)
-                                else:
-                                    key = Cache.vkey("vid", A, B)
-                                    found, v = cache.vget(key)
-                                    if found:
-                                        vstat["vid_hit"] += 1
-                                        verdicts[xy] = _video_after_verify(A, B, v[0], v[1])
-                                    else:
-                                        video_pending.append((xy, A, B, key))
-                        if len(video_pending) >= VERIFY_CHUNK:
-                            flush_video()
-                        n_vpairs += len(blk)
-                        cache.commit()
-                        _progress("video pairs", n_vpairs, phase="6/8", t0=t_vid)
-                        ml.progress("media-dedup: video pairs", n_vpairs, state=pstate)
+                    rx = ids[xi]
+                    dx, pkx, fx, needx, _ = infos[xi]
+                    hi = his[xi]
+                    for yi in range(xi + 1, hi):
+                        ry = ids[yi]
+                        dy, pky, fy, needy, _ = infos[yi]
+                        n_vpairs += 1
+                        if not fx or not fy:
+                            continue
+                        if (dx, pkx) <= (dy, pky):
+                            A, B, fa, fb, need = units[rx], units[ry], fx, fy, needx
+                            xy = (rx, ry) if rx < ry else (ry, rx)
+                        else:
+                            A, B, fa, fb, need = units[ry], units[rx], fy, fx, needy
+                            xy = (rx, ry) if rx < ry else (ry, rx)
+                        if abs(dy - dx) > max(0.3, 0.01 * max(dy, dx)):
+                            if _frames_hit_at_least(fa, fb, 8, need):
+                                verdicts[xy] = ("related", "same scenes, different length (trimmed/edited copy?)")
+                            continue
+                        if not dx or not dy or len(fa) < 2 or len(fb) < 2:
+                            continue
+                        if not _frames_hit_at_least(fa, fb, 10, need):
+                            if _frames_hit_at_least(fa, fb, 8, need):
+                                verdicts[xy] = ("related", "video looks alike but frames differ (pHash)")
+                            continue
+                        key = Cache.vkey("vid", A, B)
+                        found, v = cache.vget(key)
+                        if found:
+                            vstat["vid_hit"] += 1
+                            verdicts[xy] = _video_after_verify(A, B, v[0], v[1])
+                        else:
+                            video_pending.append((xy, A, B, key))
+                            if len(video_pending) >= VERIFY_CHUNK:
+                                flush_video()
+                    done_vpairs += hi - (xi + 1)
+                    _progress("video pairs", done_vpairs, total_vpairs, phase="6/8", t0=t_vid)
+                    ml.progress("media-dedup: video pairs", done_vpairs, total_vpairs, state=pstate)
             flush_video()
-            _progress("video pairs", n_vpairs, n_vpairs, phase="6/8", t0=t_vid)
-            ml.progress("media-dedup: video pairs", n_vpairs, n_vpairs, state=pstate)
-            vstat["vid_pairs"] = n_vpairs
+            n_vpairs = total_vpairs
+            if total_vpairs:
+                _progress("video pairs", total_vpairs, total_vpairs, phase="6/8", t0=t_vid)
+                ml.progress("media-dedup: video pairs", total_vpairs, total_vpairs, state=pstate)
+            else:
+                _progress("video pairs", 0, 0, phase="6/8", t0=t_vid, force=True)
+                ml.progress("media-dedup: video pairs", 0, 0, state=pstate)
+            vstat["vid_pairs"] = total_vpairs
         finally:
             pool.shutdown()
         t_phase["videos"] = _now() - t0
@@ -3817,6 +3982,32 @@ def _main():
         hints, conflicts = sidecar_review(km, g["members"], skip_fields=already)
         g["metadata_hints"].extend(hints)
         g["metadata_conflicts"] = conflicts
+        # Dates get their own review list instead of being hidden in free text
+        # (#590): sidecar_review conflicts plus any member-level date disagreement.
+        dates = [c for c in conflicts if "date" in c.lower()]
+        keeper_dates = set()
+        member_dates = []
+        for m in g["members"]:
+            vals = {m.get("dto"), m.get("sidecar_dto")} - {"", None}
+            if m.get("keeper"):
+                keeper_dates |= vals
+            else:
+                member_dates.append((m["path"], vals))
+        for path, vals in member_dates:
+            if keeper_dates and vals - keeper_dates:
+                if not any(path in c for c in dates):
+                    dates.append("capture date conflict: keeper %s vs %s %s"
+                                 % (", ".join(sorted(keeper_dates)), path,
+                                    ", ".join(sorted(vals - keeper_dates))))
+        if not keeper_dates:
+            loser_all = set()
+            for _p, vals in member_dates:
+                loser_all |= vals
+            if len(loser_all) > 1:
+                dates.append("capture date conflict: duplicates disagree (%s)"
+                             % ", ".join(sorted(loser_all)))
+        if dates:
+            g["date_conflicts"] = dates
 
     # related: every pair of classes that looks alike but is not in one final group, including
     # "same" pairs split by the clique rule (reported, never moved).
@@ -3993,6 +4184,7 @@ def _main():
         for f in fields:
             hint_field_counts[f] += 1
     conflict_groups = sum(1 for g in out_groups if g.get("metadata_conflicts"))
+    date_conflict_groups = sum(1 for g in out_groups if g.get("date_conflicts"))
     hint_breakdown = (f"people {hint_field_counts['people']}, GPS {hint_field_counts['GPS']}, "
                       f"date {hint_field_counts['date']}, "
                       f"description {hint_field_counts['description']}")
@@ -4014,6 +4206,7 @@ def _main():
              f"{sum(1 for g in out_groups if g['metadata_hints'])} ({hint_breakdown})",
              f"metadata conflicts (duplicate has a different value for a field the keeper has): "
              f"{conflict_groups}",
+             f"date conflicts (keeper vs duplicate disagree; review list): {date_conflict_groups}",
              f"skipped: {len(skipped)} (cloud placeholders / still syncing)",
              f"takeout: {tq['cross_matched']} cross-part + {tq['own_title_matched']} own-folder title attached, "
              f"{tq['cross_ambiguous']} ambiguous (P4, left unattached)",
@@ -4120,12 +4313,12 @@ def write_html(out, groups, rel, workers=1):
 
     def bump():
         thumb_state[0] += 1
-        _progress("thumbs", thumb_state[0], phase="8/8", t0=t_rep)
+        _progress("thumbs", thumb_state[0], n_thumbs, phase="8/8", t0=t_rep)
 
     if not n_thumbs:
         _progress("thumbs", 0, 0, phase="8/8", t0=t_rep, force=True)
     else:
-        _progress("thumbs", 0, phase="8/8", t0=t_rep, force=True)
+        _progress("thumbs", 0, n_thumbs, phase="8/8", t0=t_rep, force=True)
 
     # Generate every missing thumbnail once before writing rows; independent
     # files decode in parallel on the scan's worker count (ffmpeg -threads 1 per
@@ -4253,7 +4446,8 @@ def write_html(out, groups, rel, workers=1):
         rows.append(f"<div class=g><b>#{n} {g['tier']}</b>")
         for m in g["members"]:
             th = thumb(m["path"])
-            img = f"<img src='{th}'>" if th else "<span class=np>(no preview)</span>"
+            img = (f"<img loading='lazy' decoding='async' src='{th}'>" if th
+                   else "<span class=np>(no preview)</span>")
             rows.append(f"<div class='m {'k' if m['keep'] else 'q'}'>{img}"
                         f"<b>{'KEEP' if m['keep'] else 'quarantine'}</b> {m['w']}x{m['h']}, "
                         f"{m['size'] / 1e6:.2f} MB {e(m['codec'])}<br>{e(m['dto'] or m.get('sidecar_dto') or 'no date')}"
@@ -4262,6 +4456,8 @@ def write_html(out, groups, rel, workers=1):
             rows.append("<p>Metadata hint: " + e("; ".join(g["metadata_hints"])) + "</p>")
         if g.get("metadata_conflicts"):
             rows.append("<p>Metadata conflict: " + e("; ".join(g["metadata_conflicts"])) + "</p>")
+        if g.get("date_conflicts"):
+            rows.append("<p>Date conflict: " + e("; ".join(g["date_conflicts"])) + "</p>")
         rows.append("</div>")
     if rel:
         rows.append("<h2>Related (review only, never moved - closest to 'same' first)</h2>")
@@ -4308,7 +4504,7 @@ def write_html(out, groups, rel, workers=1):
                         "document.getElementById('pgn').textContent=(pg+1)+' / '+PGS;}"
                         "show(0);</script>")
     open(os.path.join(out, "report.html"), "w", encoding="utf-8").write("\n".join(rows))
-    _progress("thumbs", n_thumbs, n_thumbs, phase="8/8", t0=t_rep)
+    _progress("thumbs", n_thumbs, n_thumbs, phase="8/8", t0=t_rep, force=True)
 
 
 if __name__ == "__main__":

@@ -133,7 +133,8 @@ ALLOWLIST = {
     "dedup": {"--exact-only", "--workers", "--jobs", "--cache", "--no-thumbs",
               "--exclude-list", "--no-pixel", "--ocr", "--no-social",
               "--social-action", "--social-labels", "--dedup-exact-action",
-              "--merge-metadata", "--incremental", "--since", "--state-file",
+              "--merge-metadata", "--keeper-overrides", "--keeper-override",
+              "--incremental", "--since", "--state-file",
               "--related-detail"},
     "organize": {"--accept-date-only", "--overrides", "--include-sensitive",
                  "--layout", "--video-local", "--exclude-list",
@@ -163,6 +164,7 @@ OPT_WITH_VALUE = {"--jobs", "--workers", "--cache", "--overrides", "--layout", "
                   "--work-mode", "--state", "--source", "--skip", "--skills-dir",
                   "--to", "--confirm", "--reason", "--ocr", "--takeout-trash",
                   "--social-action", "--social-labels", "--dedup-exact-action",
+                  "--keeper-overrides", "--keeper-override",
                   "--since", "--state-file", "--exclude-list", "--only",
                   "--related-detail"}
 
@@ -3903,7 +3905,7 @@ SCAN_ONLY_OPTS = {
 }
 APPLY_ONLY_OPTS = {
     "dedup": {"--social-action", "--social-labels", "--dedup-exact-action",
-              "--merge-metadata"},
+              "--merge-metadata", "--keeper-overrides", "--keeper-override"},
     "organize": set(),
     "sensitive": {"--disposition", "--tiers"},
     "convert": {"--only", "--accept-growth", "--skip-growth-risk"},
@@ -5080,6 +5082,42 @@ def sibling_dryrun_argv(state, stage, extra_opts):
     return argv
 
 
+def _dedup_override_bytes(state):
+    """Bytes binding per-group keeper overrides to the dedup confirm token."""
+    rec = state.get("stages", {}).get("dedup") or {}
+    opts = list(rec.get("dry_run_opts") or [])
+    out = b""
+    i = 0
+    while i < len(opts):
+        o = opts[i]
+        val = None
+        kind = None
+        if o == "--keeper-overrides" and i + 1 < len(opts):
+            kind, val = "file", opts[i + 1]
+            i += 2
+        elif o.startswith("--keeper-overrides="):
+            kind, val = "file", o.split("=", 1)[1]
+            i += 1
+        elif o == "--keeper-override" and i + 1 < len(opts):
+            kind, val = "inline", opts[i + 1]
+            i += 2
+        elif o.startswith("--keeper-override="):
+            kind, val = "inline", o.split("=", 1)[1]
+            i += 1
+        if kind == "file":
+            try:
+                with open(val, "rb") as fh:
+                    data = fh.read()
+            except OSError:
+                data = b"<MISSING>"
+            out += b"\0KEEPER-OVERRIDES\0" + data
+        elif kind == "inline":
+            out += b"\0KEEPER-OVERRIDE\0" + val.encode("utf-8", "surrogateescape")
+        if kind is None:
+            i += 1
+    return out
+
+
 def primary_bytes(state, stage):
     pdir = plan_dir(state, stage)
     if stage == "repair":
@@ -5113,7 +5151,21 @@ def primary_bytes(state, stage):
                     data += b"\0SOCIAL-LABELS\0" + fh.read()
             except OSError:
                 data += b"\0SOCIAL-LABELS-MISSING\0"
+        data += _dedup_override_bytes(state)
     return data
+
+
+def _dedup_plan_review_counts(state):
+    """(groups with metadata hints, groups with date conflicts) from dedup plan."""
+    try:
+        with open(sibling_plan_file(state, "dedup"), encoding="utf-8") as fh:
+            plan = json.load(fh)
+    except (OSError, ValueError):
+        return 0, 0
+    groups = plan.get("groups") or []
+    hints = sum(1 for g in groups if isinstance(g, dict) and g.get("metadata_hints"))
+    dates = sum(1 for g in groups if isinstance(g, dict) and g.get("date_conflicts"))
+    return hints, dates
 
 
 def social_dryrun_due(state, extra_opts):
@@ -5619,6 +5671,15 @@ def do_dryrun_sibling(state, stage, extra_opts):
     # #587: the dedup stage question quotes the actionable related count.
     if dedup_related_line:
         print(dedup_related_line)
+    if stage == "dedup":
+        hint_groups, date_groups = _dedup_plan_review_counts(state)
+        if hint_groups and "--merge-metadata" not in apply_o:
+            print("dedup metadata: %d group(s) have metadata hints the keeper lacks; "
+                  "re-run with --merge-metadata to merge date/GPS/people/description "
+                  "into <keeper>.xmp (opt-in)" % hint_groups)
+        if date_groups:
+            print("dedup date conflicts: %d group(s) with conflicting dates "
+                  "(listed in plan.json date_conflicts and report.html)" % date_groups)
     print("CONFIRM TOKEN: %s" % token)
 
 
