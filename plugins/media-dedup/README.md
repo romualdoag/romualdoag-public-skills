@@ -31,9 +31,16 @@ scan.py (só leitura) -> report.html / report.csv / summary.txt -> você revisa
   decodificado confere). Cada arquivo de um grupo foi comparado diretamente com o que fica e
   com todos os outros membros: grupos nunca se encadeiam. **related:** parecido, mas **não**
   igual (rajada, recorte, filtro, P&B, brilho, edição local, documento do mesmo modelo com
-  outros números, vídeo cortado) - só listado, **nunca movido**. Quando duas classes exatas
-  (cópias idênticas) são related, um único registro de par de classes traz os membros dos
-  dois lados e a contagem de pares, sem expandir o produto cartesiano.
+  outros números, vídeo cortado) - só listado, **nunca movido**. No `report.csv` cada linha
+  related traz `category` (código estável: `chained_same`, `edited_or_reencoded`,
+  `similar_picture`, `different_framing`, `same_scenes_diff_length`, `video_looks_alike`,
+  `other`, `separate_shot_burst`), `partner_path` e mantém `evidence` como evidência; a
+  ordem é por acionabilidade (chained "looks the same" primeiro, rajadas/retakes por
+  último). `summary.txt` e o dry-run do apply contam por categoria, séries, total e
+  acionável (sem bursts/retakes). `--related-detail full|series` (padrão `full`) colapsa
+  cada série em uma linha representante no CSV mantendo o `plan.json` completo. Quando duas
+  classes exatas (cópias idênticas) são related, um único registro de par de classes traz
+  os membros dos dois lados e a contagem de pares, sem expandir o produto cartesiano.
 - **Qual cópia fica:** pasta de referência > mais pixels > profundidade de bits > original da
   câmera (não reencodado) > cópia datada (data de captura presente) > codec (tipo real do
   arquivo) > bitrate/tamanho (mesmo codec) > Live Photo > mais metadados (conteúdo de sidecars

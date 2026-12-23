@@ -43,6 +43,7 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
+import scan as scan_mod  # noqa: E402  (#587 related category/actionable counts)
 
 QUARANTINE = "_duplicados"
 TMP = ".media-dedup-tmp"
@@ -1450,6 +1451,9 @@ def main(argv=None):
         print("%d exact copies deleted (%.1f MiB), %d quarantined (same), %d related listed"
               % (n_deleted, n_deleted_bytes / float(1 << 20), n_q_same,
                  len(plan.get("related") or [])))
+    if plan.get("related"):
+        for _line in scan_mod.related_summary_lines(plan["related"]):
+            print(_line)
     if a.merge_metadata:
         print("metadata merge: %d group(s) merged into <keeper>.xmp, %d conflict(s) reported (never merged)" % (
             n_merged, n_conflicts))

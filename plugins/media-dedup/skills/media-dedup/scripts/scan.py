@@ -6,7 +6,7 @@ Usage:
                      [--cache FILE] [--jobs N] [--min-age MIN] [--exact-only]
                      [--no-thumbs] [--min-size BYTES] [--quarantine DIR]
                      [--incremental] [--since AGE|DATE] [--state-file FILE]
-                     [--exclude-list FILE]
+                     [--exclude-list FILE] [--related-detail full|series]
   (--workers N is a deprecated alias of --jobs N.)
 
 Walk notes: symlinks and Windows directory junctions/mount-point reparse points
@@ -65,6 +65,17 @@ then a copy outside the trash always wins keeper over a trash copy). Output is
 deterministic (sorted, sort_keys); each loser records why it lost.
 
 Outputs in PLAN_DIR: plan.json, report.csv, report.html (+ thumbs/), summary.txt.
+report.csv related rows carry `category` (stable code: chained_same,
+edited_or_reencoded, similar_picture, different_framing,
+same_scenes_diff_length, video_looks_alike, other, separate_shot_burst) and
+`partner_path`; `evidence` stays the evidence column. Related rows are ordered
+by actionability (chained "looks the same" first, bursts/retakes last) while
+plan.json keeps its risk order and every record. summary.txt counts rows and
+pairs by category plus the actionable count (excludes separate_shot_burst) and
+series.
+`--related-detail series` collapses each related series to one representative
+row in report.csv (series pair/file counts in reason/evidence); plan.json and
+report.html stay complete. Default `full` keeps one row per related record.
 units.jsonl is the incremental resume journal: every finished capture unit
 appends its perceptual fingerprint (fsync per batch), so a killed run keeps
 its progress - rerun the same command to resume. Nothing is moved here -
@@ -144,7 +155,7 @@ def parse_args(argv):
          "workers": os.cpu_count() or 4,
          "min_age": 10.0, "exact_only": False, "thumbs": True, "min_size": 0, "quarantine": None,
          "incremental": False, "since": None, "state_file": None, "exclude_list": None,
-         "include_takeout_trash": False}
+         "include_takeout_trash": False, "related_detail": "full"}
     jobs = workers_flag = None
     i = 0
     while i < len(argv):
@@ -179,6 +190,10 @@ def parse_args(argv):
             a["state_file"] = argv[i + 1]; a["incremental"] = True; i += 2; continue
         if x == "--exclude-list":
             a["exclude_list"] = argv[i + 1]; i += 2; continue
+        if x == "--related-detail":
+            a["related_detail"] = argv[i + 1]; i += 2; continue
+        if x.startswith("--related-detail="):
+            a["related_detail"] = x.split("=", 1)[1]; i += 1; continue
         if x == "--exact-only":
             a["exact_only"] = True
         elif x == "--include-takeout-trash":
@@ -198,6 +213,8 @@ def parse_args(argv):
         a["workers"] = workers_flag
     if a["workers"] < 1:
         sys.exit("--jobs/--workers must be >= 1")
+    if a["related_detail"] not in ("full", "series"):
+        sys.exit("--related-detail must be full or series")
     if not a["roots"] or not a["out"]:
         print(__doc__)
         sys.exit(2)
@@ -2831,6 +2848,190 @@ def _rel_pair_count(r):
     return 1
 
 
+# Stable related category codes (#587). The order is ACTIONABILITY: the pairs
+# most likely to need a decision come first and expected burst/retake pairs
+# last. report.csv carries the code; plan.json keeps its existing fields/order.
+RELATED_CODES = (
+    "chained_same",            # looks the same but not grouped (chained match)
+    "edited_or_reencoded",     # looks alike, tiles/local detail differ
+    "similar_picture",         # similar picture (pHash)
+    "different_framing",       # similar picture, different framing/aspect
+    "same_scenes_diff_length", # same scenes, different length (video trim)
+    "video_looks_alike",       # video looks alike but a frame/audio differs
+    "other",                   # unclassified/legacy why text
+    "separate_shot_burst",     # separate shots (capture times differ), burst/retake
+)
+_RELATED_CODE_RANK = {c: i for i, c in enumerate(RELATED_CODES)}
+RELATED_ACTIONABLE_EXCLUDES = ("separate_shot_burst",)
+CSV_COLUMNS = ["group", "tier", "action", "path", "resolution", "size_bytes", "duration",
+               "codec", "capture_date", "gps", "reason", "evidence", "risk", "series",
+               "category", "partner_path"]
+
+
+def related_code(why):
+    """Stable category code for a related pair's `why` text (#587)."""
+    w = why or ""
+    if w.startswith("looks the same"):
+        return "chained_same"
+    if w.startswith("looks alike"):
+        return "edited_or_reencoded"
+    if "framing/aspect" in w:
+        return "different_framing"
+    if w.startswith("similar picture"):
+        return "similar_picture"
+    if w.startswith("same scenes"):
+        return "same_scenes_diff_length"
+    if w.startswith("video looks alike"):
+        return "video_looks_alike"
+    if w.startswith("separate shots"):
+        return "separate_shot_burst"
+    return "other"
+
+
+def related_sort_key(r):
+    """Actionability order for related output (#587): category, then risk desc."""
+    try:
+        risk = float(r.get("risk") or 0)
+    except (TypeError, ValueError):
+        risk = 0.0
+    return (_RELATED_CODE_RANK[related_code(r.get("why", ""))], -risk,
+            r.get("a", ""), r.get("b", ""), r.get("why", ""))
+
+
+def related_counts(rel):
+    """Counts by category/series for summary.txt and dry-run output (#587)."""
+    by_pairs = {c: 0 for c in RELATED_CODES}
+    by_records = {c: 0 for c in RELATED_CODES}
+    total_pairs = total_records = non_series_pairs = 0
+    series = set()
+    has_compact = False
+    for r in rel:
+        code = related_code(r.get("why", ""))
+        n = _rel_pair_count(r)
+        total_pairs += n
+        total_records += 1
+        by_pairs[code] += n
+        by_records[code] += 1
+        if r.get("series"):
+            series.add(r["series"])
+        else:
+            non_series_pairs += n
+        if "members_a" in r or "members_b" in r:
+            has_compact = True
+    actionable_pairs = total_pairs - sum(by_pairs[c] for c in RELATED_ACTIONABLE_EXCLUDES)
+    actionable_records = total_records - sum(by_records[c] for c in RELATED_ACTIONABLE_EXCLUDES)
+    return {
+        "total_pairs": total_pairs, "total_records": total_records,
+        "actionable_pairs": actionable_pairs, "actionable_records": actionable_records,
+        "non_series_pairs": non_series_pairs, "series": len(series),
+        "by_category_pairs": by_pairs, "by_category_records": by_records,
+        "has_compact": has_compact,
+    }
+
+
+def _related_why_cell(r):
+    """Human `reason` cell for one related record (class-pair detail kept)."""
+    why_cell = r.get("why", "")
+    if "members_a" in r or "members_b" in r:
+        # Compact class pair (#507): one line per class pair, with the
+        # count and every member path, never |A| x |B| CSV rows.
+        ma = list(r.get("members_a") or [r.get("a")])
+        mb = list(r.get("members_b") or [r.get("b")])
+        why_cell = (f"{why_cell} [class pair {len(ma)}x{len(mb)} = "
+                    f"{_rel_pair_count(r)} pairs; members: "
+                    + " | ".join(ma + mb) + "]")
+    return why_cell
+
+
+def related_csv_rows(rel, detail="full"):
+    """report.csv rows (dicts keyed by CSV_COLUMNS) ordered by actionability (#587).
+
+    detail="full": one row per related record.
+    detail="series": one representative row per series (counts/size in
+    reason/evidence) plus one row per non-series record; plan.json is untouched.
+    """
+    ordered = sorted(rel, key=related_sort_key)
+    if detail == "series":
+        units = []
+        series_recs = defaultdict(list)
+        for r in ordered:
+            sid = r.get("series")
+            if sid:
+                series_recs[sid].append(r)
+            else:
+                units.append((related_sort_key(r), "", [r]))
+        for sid, recs in series_recs.items():
+            recs.sort(key=related_sort_key)
+            units.append((related_sort_key(recs[0]), sid, recs))
+        units.sort(key=lambda u: (u[0], u[1]))
+    else:
+        units = [(related_sort_key(r), "", [r]) for r in ordered]
+    rows = []
+    for _key, _sid, recs in units:
+        rep = recs[0]
+        sid = rep.get("series")
+        why_cell = _related_why_cell(rep)
+        evidence = rep.get("why", "")
+        try:
+            risk = max(float(x.get("risk") or 0) for x in recs)
+        except (TypeError, ValueError):
+            risk = 0.0
+        if detail == "series" and sid:
+            members = set()
+            pairs = 0
+            for x in recs:
+                members.update(_rel_members(x))
+                pairs += _rel_pair_count(x)
+            cats = sorted({related_code(x.get("why", "")) for x in recs},
+                          key=lambda c: _RELATED_CODE_RANK[c])
+            summ = (f"series {sid}: {pairs} pair(s), {len(members)} file(s), "
+                    f"{len(recs)} record(s); categories: {','.join(cats)}")
+            why_cell = f"{why_cell} [{summ}]"
+            evidence = f"{evidence} [{summ}]"
+        rows.append({
+            "group": "", "tier": "related", "action": "review",
+            "path": rep.get("a", ""), "resolution": "", "size_bytes": "",
+            "duration": "", "codec": "", "capture_date": "", "gps": "",
+            "reason": why_cell, "evidence": evidence,
+            "risk": f"{risk:.3f}", "series": sid or "",
+            "category": related_code(rep.get("why", "")),
+            "partner_path": rep.get("b", ""),
+        })
+    return rows
+
+
+def related_summary_lines(rel, detail="full", csv_rows=None, rows=None):
+    """summary.txt / dry-run lines: total, actionable, category and series counts."""
+    c = related_counts(rel)
+    if rows is None:
+        if detail == "full":
+            row_counts = dict(c["by_category_records"])
+            if csv_rows is None:
+                csv_rows = c["total_records"]
+        else:
+            rows = related_csv_rows(rel, detail)
+    if rows is not None:
+        row_counts = {code: 0 for code in RELATED_CODES}
+        for row in rows:
+            row_counts[row["category"]] += 1
+        if csv_rows is None:
+            csv_rows = len(rows)
+    lines = [
+        (f"related (review only, never moved): {c['total_pairs']} pair(s)"
+         + (f" in {c['total_records']} record(s)" if c["has_compact"] else "")
+         + f", in {c['series']} series + {c['non_series_pairs']} single pair(s)"),
+        (f"related actionable (excludes {','.join(RELATED_ACTIONABLE_EXCLUDES)}): "
+         f"{c['actionable_pairs']} pair(s)"),
+        ("related by category: " + ", ".join(
+            f"{code} {row_counts[code]}" for code in RELATED_CODES)),
+        ("related by category pairs: " + ", ".join(
+            f"{code} {c['by_category_pairs'][code]}" for code in RELATED_CODES)),
+        (f"related report.csv rows: {csv_rows} (detail {detail}; "
+         f"plan.json keeps {c['total_records']} record(s))"),
+    ]
+    return lines
+
+
 def assign_series(rel):
     """{(a, b): series_id} for pairs in a large homogeneous related component.
 
@@ -3756,25 +3957,16 @@ def _main():
     _check_interrupted()
     with open(os.path.join(out, "report.csv"), "w", newline="", encoding="utf-8") as f:
         w = csv.writer(f)
-        w.writerow(["group", "tier", "action", "path", "resolution", "size_bytes", "duration",
-                    "codec", "capture_date", "gps", "reason", "evidence", "risk", "series"])
+        w.writerow(CSV_COLUMNS)
         for n, g in enumerate(out_groups, 1):
             for mbr in g["members"]:
                 w.writerow([n, g["tier"], "KEEP" if mbr["keep"] else "quarantine", mbr["path"],
                             f"{mbr['w']}x{mbr['h']}", mbr["size"], mbr["duration"] or "", mbr["codec"],
-                            mbr["dto"], mbr["gps"], mbr["why"], " | ".join(mbr["evidence"]), "", ""])
-        for r in rel:
-            why_cell = r["why"]
-            if "members_a" in r or "members_b" in r:
-                # Compact class pair (#507): one line per class pair, with the
-                # count and every member path, never |A| x |B| CSV rows.
-                ma = list(r.get("members_a") or [r["a"]])
-                mb = list(r.get("members_b") or [r["b"]])
-                why_cell = (f"{r['why']} [class pair {len(ma)}x{len(mb)} = "
-                            f"{_rel_pair_count(r)} pairs; members: "
-                            + " | ".join(ma + mb) + "]")
-            w.writerow(["", "related", "review", r["a"], "", "", "", "", "", "", why_cell, r["b"],
-                        f"{r['risk']:.3f}", r["series"] or ""])
+                            mbr["dto"], mbr["gps"], mbr["why"], " | ".join(mbr["evidence"]), "", "",
+                            "", ""])
+        rel_csv_rows = related_csv_rows(rel, a["related_detail"])
+        for row in rel_csv_rows:
+            w.writerow([row[k] for k in CSV_COLUMNS])
     if a["thumbs"]:
         _check_interrupted()
         write_html(out, out_groups, rel, workers=a["workers"])
@@ -3793,8 +3985,6 @@ def _main():
     j_wrote = journal.wrote if journal is not None else 0
     n_q = sum(1 for g in out_groups for m in g["members"] if not m["keep"])
     freed = sum(m["size"] for g in out_groups for m in g["members"] if not m["keep"])
-    rel_pairs = sum(_rel_pair_count(r) for r in rel)
-    rel_compact = sum(1 for r in rel if "members_a" in r or "members_b" in r)
     hint_field_counts = defaultdict(int)
     for g in out_groups:
         fields = set()
@@ -3816,10 +4006,8 @@ def _main():
              f"same content {sum(g['tier'] == 'same' for g in out_groups)})",
              f"to quarantine after approval: {n_q} files, {freed / 1e6:.1f} MB",
              space_can_free(out_groups),
-             (f"related (review only, never moved): {rel_pairs} pair(s)"
-              + (f" in {len(rel)} record(s)" if rel_compact else "")
-              + f", in {len({r['series'] for r in rel if r['series']})} series + "
-              + f"{sum(_rel_pair_count(r) for r in rel if not r['series'])} single pair(s)"),
+             *related_summary_lines(rel, a["related_detail"], csv_rows=len(rel_csv_rows),
+                                    rows=rel_csv_rows),
              f"related risk order: highest {max((r['risk'] for r in rel), default=0):.3f}, "
              f"lowest {min((r['risk'] for r in rel), default=0):.3f}",
              f"metadata hints (keeper lacks date/GPS/people tags a duplicate has): "
@@ -4012,12 +4200,14 @@ def write_html(out, groups, rel, workers=1):
     for r in shown:
         if r["series"]:
             series[r["series"]].append(r)
-    order = lambda r: (-r["risk"], r["a"], r["b"], r["why"])
+    order = related_sort_key
     flat = sorted((r for r in shown if not r["series"]), key=order)
     for v in series.values():
         v.sort(key=order)
-    series_ids = sorted(series, key=lambda s: (-max(r["risk"] for r in series[s]),
-                                               int(s[1:]) if s[1:].isdigit() else 0, s))
+    series_ids = sorted(series, key=lambda s: (
+        min(_RELATED_CODE_RANK[related_code(r.get("why", ""))] for r in series[s]),
+        -max(r["risk"] for r in series[s]),
+        int(s[1:]) if s[1:].isdigit() else 0, s))
     npages = max(1, (len(flat) + RELATED_PAGE_SIZE - 1) // RELATED_PAGE_SIZE)
 
     def thumb(path):
@@ -4053,8 +4243,9 @@ def write_html(out, groups, rel, workers=1):
             "</style><h1>media-dedup report</h1>"
             f"<p>{len(groups)} group(s). Green = keep, red = quarantine after approval. "
             f"{e(space_can_free(groups))}. "
-            f"{total_pairs} related pair(s) at the end (never moved), ordered by risk "
-            f"(closest to 'same' first): {len(series)} template series "
+            f"{total_pairs} related pair(s) at the end (never moved), ordered by "
+            f"actionability (chained 'looks the same' first, bursts/retakes last; "
+            f"risk breaks ties): {len(series)} template series "
             f"({n_series_pairs} pairs, collapsed below) + {flat_pairs} single pair(s)."
             + (f" {n_compact} class pair(s) listed once with every member." if n_compact else "")
             + "</p>"]

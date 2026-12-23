@@ -112,7 +112,15 @@ INCOMPATIBLE_CODEC files are never in the exclude list.
 
 `scan.py WORK/<label>... --out plans/02-dedup [--reference R...] --min-age M` (sibling skill media-dedup)
 (float minutes). Outputs `plan.json` (schema 2 + manifest), `report.html`,
-`report.csv`, `summary.txt`. Apply adds `--apply` (same `--reference` list);
+`report.csv`, `summary.txt`. Related review volume (#587): `report.csv` related rows
+carry `category` (stable code) and `partner_path` (`evidence` stays evidence),
+ordered by actionability (chained "looks the same" first, bursts/retakes last);
+`summary.txt` and the dedup dry-run print pair counts by category, series count,
+total and the actionable count (excluding `separate_shot_burst`). `scan dedup`
+also accepts `--related-detail full|series` (default `full`; `series` collapses
+each series to one representative row in `report.csv`; `plan.json` stays
+complete). The dedup stage question quotes the actionable count and series
+count from `summary.txt`/dry-run, never the raw related pair count. Apply adds `--apply` (same `--reference` list);
 losers with sidecars + Live partner go to `WORK/<label>/_duplicados/<rel>`, unless
 the user explicitly chose `--dedup-exact-action delete` (permanent exact-tier deletion
 after the dry-run list and child confirm token; alias/sidecar/Live protections stay).

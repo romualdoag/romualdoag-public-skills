@@ -505,8 +505,12 @@ def meta_of(profile, item):
         return "  ·  ".join(parts)
     parts = [(_row_get(row, "action") or "sem ação"),
              _row_get(row, "reason") or "sem motivo"]
-    if _row_get(row, "tier") == "related" and _row_get(row, "evidence"):
-        parts.append("par: " + os.path.basename(_row_get(row, "evidence")))
+    if _row_get(row, "category"):
+        parts.append(_row_get(row, "category"))
+    if _row_get(row, "tier") == "related":
+        partner = _row_get(row, "partner_path") or _row_get(row, "evidence")
+        if partner:
+            parts.append("par: " + os.path.basename(partner))
     return "  ·  ".join(parts)
 
 

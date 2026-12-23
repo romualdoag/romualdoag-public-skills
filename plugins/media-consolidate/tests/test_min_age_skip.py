@@ -203,7 +203,10 @@ def part_pipeline_written(base, xdg):
     check(os.path.isfile(xmp), "merge: dedup wrote keeper_593.jpg.xmp")
     jpath = os.path.join(state, "plans", "02-dedup", "journal.jsonl")
     journal = open(jpath, encoding="utf-8").read() if os.path.isfile(jpath) else ""
-    check('"action": "xmp-merge"' in journal and xmp in journal,
+    jrecs = [json.loads(x) for x in journal.splitlines() if x.strip()]
+    check(any(r.get("action") == "xmp-merge"
+              and os.path.normcase(r.get("xmp", "")) == os.path.normcase(xmp)
+              for r in jrecs),
           "merge: dedup journal records the xmp-merge path", journal[-400:])
     check(os.path.isfile(xmp)
           and abs(os.stat(xmp).st_mtime - time.time()) < 300,
