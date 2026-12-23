@@ -168,8 +168,10 @@ nothing are reported, never silently ignored. `labels.csv` always starts with
 `path,label` (the shared review protocol). The server only answers its own
 loopback Host and every POST needs the per-run page token; `--export` refuses
 an existing destination (`--force` overwrites after a `.bak` backup).
-Also check `summary.txt`: `metadata hints` (the keeper lacks a date/GPS/people tags a
-duplicate has - by default the data is not merged; offer `--merge-metadata`, below), `aliases` (same physical file seen through another path, counted once) and `skipped` files.
+Also check `summary.txt`: `metadata hints` (per-field counts of date/GPS/people/description the
+keeper lacks; sidecars compare parsed content, not paths - by default the data is not merged;
+offer `--merge-metadata`, below), `metadata conflicts` (differing values recorded without
+changing the keeper), `aliases` (same physical file seen through another path, counted once) and `skipped` files.
 If the user disagrees with a keeper, scan again with the preferred folder as `--reference`.
 Do not edit `plan.json` by hand: a changed plan is refused as stale. If the user does not
 want a group moved, do not apply that plan as is: re-scan with `--exclude-list`
