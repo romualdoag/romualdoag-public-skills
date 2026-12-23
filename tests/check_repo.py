@@ -134,6 +134,15 @@ Checks:
      never raises UnicodeEncodeError on a native Windows code page; synthetic
      fixtures (tests/test_fix_stdio_cli.py) prove the rule rejects missing or
      late calls and accepts both entry shapes
+ 33. shipped version bump (#620): a plugin whose shipped files changed since
+     the git base (merge-base with REPO_VERSION_BASE / GITHUB_BASE_REF /
+     origin/main|main; tolerates no remote and skips clearly without git)
+     must have a different plugin.json version (2.0.0 is the release baseline);
+     shipped = skills/**, .claude-plugin/** (manifest/icon), README.md, LICENSE,
+     QUICKSTART-WINDOWS.md; internal DEVLOG.md, SPEC.md, tests/**, evals/**,
+     fixture/** are excluded; tests/test_version_bump.py builds synthetic git
+     repos in temp dirs (no bump fails, bump passes, internal-only passes, no
+     git skips clearly)
   Python 3.9+ standard library only.
 """
 import ast
@@ -916,6 +925,168 @@ def check_release_packaging():
         if changelog and not re.search(r"(?m)^## \[%s\]" % re.escape(version),
                                        changelog):
             fail("CHANGELOG.md has no '## [%s]' section for the release" % version)
+
+
+VERSION_BUMP_ENV = "REPO_VERSION_BASE"  # override for CI/local (#620)
+SHIPPED_PLUGIN_FILES = ("README.md", "LICENSE", "QUICKSTART-WINDOWS.md")
+SHIPPED_PLUGIN_DIRS = ("skills/", ".claude-plugin/")
+# Internal by design (documented in README.md + tests/ci/README.md): DEVLOG.md,
+# SPEC.md, tests/**, evals/**, fixture/** never ship as installed skill logic.
+
+
+def shipped_plugin_of(rel_path):
+    """Return the plugin name when `rel_path` is one of its shipped files (#620).
+
+    Shipped (what a user installs/reads with the plugin): plugins/<p>/skills/**,
+    plugins/<p>/.claude-plugin/** (plugin.json + icon), plugins/<p>/README.md,
+    plugins/<p>/LICENSE and plugins/<p>/QUICKSTART-WINDOWS.md. Repository-only
+    files (DEVLOG.md, SPEC.md, tests/**, evals/**, fixture/**) are not shipped.
+    """
+    path = str(rel_path).replace("\\", "/")
+    if path.startswith("./"):
+        path = path[2:]
+    parts = path.split("/")
+    if len(parts) < 3 or parts[0] != "plugins":
+        return None
+    plugin = parts[1]
+    rest = "/".join(parts[2:])
+    if rest.startswith(SHIPPED_PLUGIN_DIRS) or rest in SHIPPED_PLUGIN_FILES:
+        return plugin
+    return None
+
+
+def _git_run(root, args):
+    env = dict(os.environ)
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"):
+        env.pop(key, None)
+    try:
+        proc = subprocess.run(["git", "-C", root] + list(args), capture_output=True,
+                              text=True, env=env)
+    except OSError as exc:
+        return None, str(exc)
+    return proc, None
+
+
+def version_bump_findings(root=None, env=None):
+    """Return (failures, skip_note) for the shipped-file version bump rule (#620).
+
+    Compares working tree + untracked files against the git base (merge-base
+    with REPO_VERSION_BASE, GITHUB_BASE_REF, then origin/main|main|origin/master|
+    master). A plugin whose shipped files changed must have a different
+    plugin.json version than at the base (2.0.0 is the reference baseline; all
+    six plugins share one release version and check_release_packaging keeps
+    marketplace/SKILL metadata/script VERSION/README/CHANGELOG in sync).
+    No git repository or no resolvable base -> (failures=[], clear SKIP note);
+    an explicit REPO_VERSION_BASE that does not resolve is a failure.
+    """
+    root = root or ROOT
+    vars_ = os.environ if env is None else env
+    problems = []
+    if not shutil.which("git"):
+        return [], ("SKIP: version bump check: git not found "
+                    "(install git or set REPO_VERSION_BASE where git exists)")
+    probe, err = _git_run(root, ["rev-parse", "--git-dir"])
+    if probe is None:
+        return [], "SKIP: version bump check: cannot run git (%s)" % err
+    if probe.returncode != 0:
+        return [], ("SKIP: version bump check: not a git repository "
+                    "(set REPO_VERSION_BASE=<ref> to override)")
+    explicit = (vars_.get(VERSION_BUMP_ENV) or "").strip()
+    if explicit:
+        probe, _err = _git_run(root, ["rev-parse", "--verify", "--quiet",
+                                      explicit + "^{commit}"])
+        if probe is None or probe.returncode != 0:
+            return ["version bump check: %s=%r does not resolve to a git commit"
+                    % (VERSION_BUMP_ENV, explicit)], None
+        base_ref = explicit
+    else:
+        candidates = []
+        gh_base = (vars_.get("GITHUB_BASE_REF") or "").strip()
+        if gh_base:
+            candidates += ["origin/" + gh_base, gh_base]
+        candidates += ["origin/main", "main", "origin/master", "master"]
+        base_ref = None
+        for cand in candidates:
+            probe, _err = _git_run(root, ["rev-parse", "--verify", "--quiet",
+                                          cand + "^{commit}"])
+            if probe is not None and probe.returncode == 0:
+                base_ref = cand
+                break
+        if base_ref is None:
+            return [], ("SKIP: version bump check: no base ref found (tried %s); "
+                        "set %s=<ref> to enable"
+                        % (", ".join(candidates), VERSION_BUMP_ENV))
+    probe, _err = _git_run(root, ["merge-base", "HEAD", base_ref])
+    if probe is None or probe.returncode != 0 or not probe.stdout.strip():
+        return [], ("SKIP: version bump check: no merge-base between HEAD and %s "
+                    "(shallow clone? set %s=<commit>)" % (base_ref, VERSION_BUMP_ENV))
+    merge_base = probe.stdout.strip().splitlines()[0].strip()
+    changed = set()
+    probe, err = _git_run(root, ["diff", "--name-only", "-z", merge_base, "--", "plugins"])
+    if probe is None or probe.returncode != 0:
+        detail = (probe.stderr if probe is not None else err) or "unknown error"
+        return ["version bump check: git diff failed (%s)" % detail.strip()], None
+    changed.update(p for p in probe.stdout.split("\0") if p.strip())
+    # untracked shipped files count too (local runs before `git add`/commit)
+    probe, _err = _git_run(root, ["ls-files", "--others", "--exclude-standard",
+                                  "-z", "--", "plugins"])
+    if probe is not None and probe.returncode == 0:
+        changed.update(p for p in probe.stdout.split("\0") if p.strip())
+    by_plugin = {}
+    for path in sorted(changed):
+        plugin = shipped_plugin_of(path)
+        if plugin:
+            by_plugin.setdefault(plugin, []).append(path)
+    for plugin in sorted(by_plugin):
+        manifest_rel = "plugins/%s/.claude-plugin/plugin.json" % plugin
+        manifest_path = os.path.join(root, *manifest_rel.split("/"))
+        try:
+            with open(manifest_path, encoding="utf-8") as fh:
+                head = json.load(fh)
+        except (OSError, ValueError) as exc:
+            problems.append("version bump check: %s: cannot read plugin.json (%s)"
+                            % (manifest_rel, exc))
+            continue
+        head_version = head.get("version")
+        if not isinstance(head_version, str) or not head_version.strip():
+            problems.append("version bump check: %s: missing version" % manifest_rel)
+            continue
+        probe, _err = _git_run(root, ["show", "%s:%s" % (merge_base, manifest_rel)])
+        if probe is None or probe.returncode != 0:
+            continue  # brand-new plugin: no baseline version to bump yet
+        try:
+            base = json.loads(probe.stdout)
+            base_version = base.get("version")
+        except ValueError:
+            continue
+        if not isinstance(base_version, str) or not base_version.strip():
+            continue
+        if head_version == base_version:
+            files = by_plugin[plugin]
+            shown = ", ".join(files[:4]) + (", ..." if len(files) > 4 else "")
+            problems.append(
+                "version bump check: plugins/%s changed shipped file(s) [%s] without "
+                "a version bump (plugin.json still %s); bump the version in plugin.json "
+                "+ marketplace.json + SKILL.md metadata + README status + CHANGELOG "
+                "(all six plugins share one release version)"
+                % (plugin, shown, head_version))
+    return problems, None
+
+
+def check_version_bump():
+    """#620: shipped plugin file changed since base without a version bump."""
+    problems, note = version_bump_findings()
+    if note:
+        print(note)
+    for msg in problems:
+        fail(msg)
+
+
+def check_version_bump_self_test():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import test_version_bump
+    for msg in test_version_bump.run_all():
+        fail(msg)
 
 
 def check_closed_card_api_surface():
@@ -2492,6 +2663,8 @@ def main():
     check_win_setup_integrity()
     check_install_docs()
     check_release_packaging()
+    check_version_bump()
+    check_version_bump_self_test()
     check_skills()
     check_skill_budgets()
     check_skill_commands()

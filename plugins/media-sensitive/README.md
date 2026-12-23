@@ -3,7 +3,7 @@
 Varredura **local e somente-leitura** que sinaliza fotos e vídeos com possível conteúdo sexual
 adulto, para você revisar antes de compartilhar, exportar ou reimportar uma biblioteca.
 
-**Estado (2.0.0 + S-TIE2 #177):** scan (S02) + aplicar/desfazer (S03) + tie-break
+**Estado (2.0.1 + S-TIE2 #177):** scan (S02) + aplicar/desfazer (S03) + tie-break
 opt-in (S06) + `review_app` local (S-LABEL #143; `labels.csv` vale no apply desde
 S-LABEL2 #178) + `--dense` (S07) + `--jobs` (S-PAR #140) + resume por `units.jsonl`
 (S-RESUME #146). Regra atual: `sensivel` só com os dois modelos de acordo; `revisar`

@@ -4,6 +4,34 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.1] - 2026-12-23
+
+Correções depois da 2.0.0. Quem já tem os plugins instalados precisa atualizar
+(veja "Como atualizar" no [README](README.md)); o Claude Code só troca os
+arquivos instalados quando o número da versão muda.
+
+### Adicionado
+
+- **Repositório/CI** - `tests/check_repo.py` falha quando arquivos instalados de
+  um plugin (`skills/**`, `.claude-plugin/**`, `README.md`, `LICENSE`,
+  `QUICKSTART-WINDOWS.md`) mudam desde a base git sem bump de versão; docs e
+  testes internos (`DEVLOG.md`, `SPEC.md`, `tests/**`, `evals/**`, `fixture/**`)
+  ficam de fora. Base configurável por `REPO_VERSION_BASE`/`GITHUB_BASE_REF`,
+  com `SKIP` claro sem git/base e override para CI/local; a 2.0.0 é a linha de
+  base do lançamento anterior (#620).
+
+### Corrigido
+
+- **media-sensitive** - diretórios temporários `media-sensitive-*` deixados por
+  varreduras interrompidas à força (SIGKILL/TerminateProcess) agora têm um
+  marcador de dono (`.owner.json`: PID + horário + token) e são removidos no
+  início da varredura seguinte quando o PID dono já morreu; varredura
+  concorrente viva, diretório sem marcador, marcador inválido, symlink e
+  diretório de outro usuário nunca são tocados (#628). Tensores crus de vídeo
+  são apagados por quadro logo após a classificação;
+  `references/privacy.md` documenta onde os temporários podem ficar e como
+  limpar.
+
 ## [2.0.0] - 2026-12-23
 
 Primeira versão publicada com tag e GitHub Release. A 1.0.0 circulou apenas pela

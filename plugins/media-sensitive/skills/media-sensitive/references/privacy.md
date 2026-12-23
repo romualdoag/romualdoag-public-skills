@@ -2,8 +2,17 @@
 
 - The scan is local. `scan.py` and `classify.py` never open a network connection. The only
   network use is `fetch_models.py`, run once, after the user agrees, and `--offline` disables it.
-- No upload, no telemetry, no cloud API. Frames are decoded by ffmpeg into a temporary folder that is
-  deleted at the end of the run.
+- No upload, no telemetry, no cloud API. Frames and raw model tensors are decoded by ffmpeg into a
+  temporary folder under the OS temp directory (`tempfile.gettempdir()`, i.e. `$TMPDIR`/`/tmp` on
+  Linux and macOS, `%TEMP%` on Windows) named `media-sensitive-*`; it holds unblurred working
+  frames/tensors (never copies of the originals) and is deleted at the end of the run, including on
+  Ctrl+C. Raw video tensors are removed per frame as soon as they are scored.
+  Each work folder carries a small `.owner.json` marker (owner PID + start time + token). If the
+  process is force-killed (SIGKILL/TerminateProcess), its `finally` cannot run and the folder can be
+  left behind in the temp directory: the next scan's startup removes stale `media-sensitive-*`
+  folders whose owner PID is gone, but never touches a live concurrent scan, another user's folder,
+  a symlink, or any folder without a valid marker. To clean leftovers by hand, delete the
+  `media-sensitive-*` folders in your temp directory after closing all scans.
 - Model weights are never in this repository. They live in the user cache
   (`$XDG_CACHE_HOME/media-sensitive/models`, `~/Library/Caches/...` on macOS, or
   `%LOCALAPPDATA%/media-sensitive/models` on native Windows; `$XDG_CACHE_HOME` wins when set, on

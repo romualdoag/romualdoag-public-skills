@@ -15,15 +15,16 @@ CLI e qualquer cliente compatível com
 
 | Plugin | O que faz | Status |
 |---|---|---|
-| [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 2.0.0 - núcleo estável |
-| [media-dedup](plugins/media-dedup) | Encontra fotos/vídeos duplicados por conteúdo (bytes idênticos ou a mesma imagem reencodada/redimensionada), mantém uma cópia por regra explícita e move as demais para `_duplicados/` - nunca apaga, `related` só listado, com `undo` | 2.0.0 - núcleo estável |
-| [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 2.0.0 - núcleo estável |
-| [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - plano somente leitura com regra e motivo por arquivo, depois `apply` (cópia verificada, nunca sobrescreve) e `undo` | 2.0.0 - núcleo estável |
-| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 2.0.0 - estável |
-| [media-consolidate](plugins/media-consolidate) | Junta várias pastas de fotos/vídeos (Takeout, exportações do Fotos, backups) numa biblioteca só, rodando reparo, dedup, organização, triagem sensível e conversão em ordem, com sua aprovação antes de cada etapa | 2.0.0 - estável |
+| [media-repair](plugins/media-repair) | Diagnostica e repara vídeos, fotos e áudios que "parecem corrompidos" - localmente, com ffmpeg, untrunc, exiftool, PhotoRec e ddrescue | 2.0.1 - núcleo estável |
+| [media-dedup](plugins/media-dedup) | Encontra fotos/vídeos duplicados por conteúdo (bytes idênticos ou a mesma imagem reencodada/redimensionada), mantém uma cópia por regra explícita e move as demais para `_duplicados/` - nunca apaga, `related` só listado, com `undo` | 2.0.1 - núcleo estável |
+| [media-organize](plugins/media-organize) | Renomeia e organiza fotos/vídeos pela data local de captura (`AAAA/AAAA-MM-DD_HHMMSS`, `_0001` só em colisão), mantém sidecars e Live Photos juntos, valida e recupera datas erradas | 2.0.1 - núcleo estável |
+| [media-convert](plugins/media-convert) | Planeja a padronização de vídeos (H.264/AAC em MP4; HEVC para HDR) sem perda visível nem de metadados - plano somente leitura com regra e motivo por arquivo, depois `apply` (cópia verificada, nunca sobrescreve) e `undo` | 2.0.1 - núcleo estável |
+| [media-sensitive](plugins/media-sensitive) | Varredura local e somente-leitura que sinaliza fotos/vídeos com possível conteúdo sexual adulto para você revisar antes de compartilhar (dois modelos concordam para `sensivel`; relatório com miniaturas borradas; sem rede) | 2.0.1 - estável |
+| [media-consolidate](plugins/media-consolidate) | Junta várias pastas de fotos/vídeos (Takeout, exportações do Fotos, backups) numa biblioteca só, rodando reparo, dedup, organização, triagem sensível e conversão em ordem, com sua aprovação antes de cada etapa | 2.0.1 - estável |
 
-**Status do lançamento:** o **2.0.0** reúne as seis skills em um único
-lançamento público (tag `v2.0.0`), com as versões alinhadas. O histórico está no
+**Status do lançamento:** o **2.0.1** corrige os temporários do media-sensitive
+e adiciona o portão de bump de versão sobre o lançamento **2.0.0** (tag
+`v2.0.0`), com as seis skills na mesma versão. O histórico está no
 [CHANGELOG.md](CHANGELOG.md).
 
 ## Plataformas suportadas
@@ -156,6 +157,30 @@ No **Claude Code** (plugins), abra `/plugin` e atualize o marketplace e o plugin
 e `claude plugin update <plugin>@romualdoag-public-skills`). Reinicie o cliente
 depois de atualizar. O Claude Code só troca os arquivos instalados quando o
 número da versão do plugin muda.
+
+## Versionamento e cache de plugins
+
+Arquivos **instalados** de um plugin (`plugins/<nome>/skills/**`,
+`plugins/<nome>/.claude-plugin/**`, `README.md`, `LICENSE`,
+`QUICKSTART-WINDOWS.md`) só chegam a quem já tem o plugin instalado quando a
+versão muda: no Claude Code, `installed_plugins.json` e o cache
+`cache/<marketplace>/<plugin>/<versão>/` são atualizados pelo número da versão.
+Por isso, todo PR que altera um arquivo instalado precisa aumentar a versão dos
+seis plugins (eles compartilham uma versão de lançamento) em
+`plugin.json`, `marketplace.json`, `SKILL.md` (`metadata.version`), constantes
+`VERSION` dos scripts quando existirem, linha de status do README e
+`CHANGELOG.md`. Arquivos internos (`DEVLOG.md`, `SPEC.md`, `tests/**`,
+`evals/**`, `fixture/**`) não exigem bump.
+
+`python3 -I tests/check_repo.py` compara o PR com a base git (merge-base com
+`REPO_VERSION_BASE`, `GITHUB_BASE_REF` ou `origin/main`/`main`) e falha se um
+arquivo instalado mudou sem bump; sem git ou sem base resolvível ele imprime
+`SKIP: version bump check: ...` (use `REPO_VERSION_BASE=<ref> python3 -I
+tests/check_repo.py` para forçar uma base local/CI). A 2.0.0 é a linha de base
+do lançamento anterior; a 2.0.1 é o primeiro bump verificado por essa regra.
+Para atualizar um plugin já instalado depois do merge, use os comandos de
+["Como atualizar"](#como-atualizar) acima (no Claude Code, `claude plugin
+marketplace update ...` + `claude plugin update ...` e reinicie o cliente).
 
 ## Princípios de todas as skills deste repositório
 
