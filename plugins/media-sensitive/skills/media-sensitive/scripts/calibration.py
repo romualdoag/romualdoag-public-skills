@@ -326,6 +326,66 @@ def metrics(pairs):
     }
 
 
+def prefix_at_recall(order_labels, floor=0.95):
+    """Smallest queue prefix whose sensitive-label recall reaches `floor`.
+
+    order_labels is the queue order as booleans (True = owner-labelled
+    sensitive).  Returns counts and the prefix length k; k is None when the
+    queue has no positive label.  Pure ranking metric: never changes labels.
+    """
+    if isinstance(floor, bool) or not isinstance(floor, (int, float)) \
+            or not (0.0 < float(floor) <= 1.0):
+        raise ValueError("recall floor must be in (0, 1], got %r" % (floor,))
+    labels = [bool(v) for v in order_labels]
+    positives = sum(1 for v in labels if v)
+    if positives == 0:
+        return {"n": len(labels), "positives": 0, "k": None,
+                "positives_caught": 0, "recall": None}
+    seen = 0
+    k = 0
+    for i, value in enumerate(labels, 1):
+        if value:
+            seen += 1
+        k = i
+        if seen / float(positives) >= float(floor) - 1e-12:
+            break
+    return {"n": len(labels), "positives": positives, "k": k,
+            "positives_caught": seen,
+            "recall": round(seen / float(positives), 6)}
+
+
+def queue_reduction(baseline_labels, learned_labels, floor=0.95):
+    """Queue effort reduction at equal recall (baseline vs re-ranked order).
+
+    Both orders must hold the same labels.  Each is cut at the smallest prefix
+    reaching `floor` recall of positive (sensitive) labels; the reduction is
+    baseline k - learned k.  Advisory measurement only: no verdict changes.
+    """
+    base = [bool(v) for v in baseline_labels]
+    learned = [bool(v) for v in learned_labels]
+    if len(base) != len(learned):
+        raise ValueError("baseline and learned orders must have the same length")
+    b = prefix_at_recall(base, floor)
+    l = prefix_at_recall(learned, floor)
+    if b["k"] is None or l["k"] is None:
+        return {"found": False, "target_recall": float(floor), "n": len(base),
+                "positives": b["positives"], "baseline": b, "learned": l,
+                "queue_reduction": None, "queue_reduction_rate": None}
+    reduction = b["k"] - l["k"]
+    rate = None if b["k"] == 0 else round(reduction / float(b["k"]), 6)
+    return {
+        "found": True,
+        "target_recall": float(floor),
+        "n": len(base),
+        "positives": b["positives"],
+        "baseline": b,
+        "learned": l,
+        "queue_reduction": reduction,
+        "queue_reduction_rate": rate,
+        "equal_recall": b["recall"] == l["recall"],
+    }
+
+
 def sweep_cutoff(items, base_cfg, floor=0.95, grid=None):
     """Sweep the unified corroboration cutoff and pick the best operating point.
 

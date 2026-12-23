@@ -3588,7 +3588,9 @@ def run(work):
     for _fname, _label in (("test_vit_gpu_609.py", "SENS-VIT-GPU (#609, test_vit_gpu_609.py)"),
                            ("test_early_exit_610.py", "SENS-EARLY-EXIT (#610, test_early_exit_610.py)"),
                            ("test_eval_611.py", "SENS-REVIEW-RATE (#611, test_eval_611.py)"),
-                           ("test_bakeoff_612.py", "SENS-BAKEOFF (#612, test_bakeoff_612.py)")):
+                           ("test_bakeoff_612.py", "SENS-BAKEOFF (#612, test_bakeoff_612.py)"),
+                           ("test_learn_review_613.py",
+                            "SENS-LEARN-REVIEW (#613, test_learn_review_613.py)")):
         _proc = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", _fname)],
                                capture_output=True, text=True)
         print(_proc.stdout, end="")

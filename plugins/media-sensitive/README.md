@@ -82,6 +82,16 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   `eval_review.py --second-scores` quando houver rótulos. Nenhum candidato muda o
   default (AdamCodd int8); métricas dependentes de rótulos estão pendentes. Detalhes:
   `references/model-bakeoff.md`.
+- **Re-rank aprendido e quase-duplicados (#613, opt-in):** `scripts/learn_review.py`
+  guarda scores/embeddings num cache local sensível (hash de conteúdo + versão,
+  0600 onde suportado; sem caminhos/rótulos; `--purge-cache`/`--delete-embeddings`
+  apaga; sem rede), treina uma regressão logística pequena (stdlib, L2 + pesos
+  balanceados) sobre `labels.csv` e permite `--learn-model`/`--learn-near-dup` no
+  `review_app.py`/`review_ui.py` (fila só reordenada; nunca auto-clear nem copiar
+  veredicto safe para quase-duplicado) e no `eval_review.py --learn-model`
+  (redução da fila a igual recall). Grupos de quase-duplicados usam pHash/dHash
+  stdlib e são só agrupamento/ordenação com voto explícito do dono. Detalhes:
+  `references/learn-review.md`.
 
 ## Uso
 ```bash
@@ -90,6 +100,7 @@ python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/fetch_models.p
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/scan.py FOTOS --out ~/relatorio
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/eval_review.py --plan ~/relatorio/plan.json --labels labels.csv
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/bakeoff.py --list
+python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/learn_review.py --plan ~/relatorio/plan.json --labels labels.csv --train --model-out learn-model.json
 python3 -I plugins/media-sensitive/tests/run_tests.py
 ```
 

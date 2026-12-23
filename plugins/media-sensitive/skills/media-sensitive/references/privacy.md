@@ -31,6 +31,15 @@
   usual licence/size consent and SHA-256 pin (the experimental registry
   `scripts/bakeoff_models.json` is not part of the default scan). `--second-scores`
   and the candidate scores CSV are local files as well.
+- Learned review re-ranking (#613, opt-in): the local cache
+  (`scripts/learn_review.py`, default `$XDG_CACHE_HOME/media-sensitive/review-learn-cache.json`,
+  0600 where supported) holds score/embedding entries keyed by content SHA-256 +
+  embedding version + model version - no paths, no labels, no media bytes - and is
+  treated as sensitive data (local only, never network). Delete it with
+  `learn_review.py --purge-cache` / `--delete-embeddings`; the trained model JSON is
+  also local sensitive data. Re-ranking never auto-clears and never copies a `safe`
+  verdict to a near-duplicate; near-duplicate groups are advisory only. Details:
+  `references/learn-review.md`.
 
 ## Licence disclosure (shown before download)
 The NudeNet 320n detector weights: upstream metadata says MIT, the shipped LICENSE is AGPL-3.0, and the

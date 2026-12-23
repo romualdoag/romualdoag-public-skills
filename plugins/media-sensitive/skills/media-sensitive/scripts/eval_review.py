@@ -224,6 +224,61 @@ def replay(items, cfg):
     return cal.metrics(pairs)
 
 
+def baseline_queue_key(item):
+    """Review UI uncertainty order (mirrors review_app._sort_key)."""
+    det, sec = unit_max_scores(item["unit"])
+    u = 1.0 if sec is None else abs(det - sec)
+    avg = (det + (sec if sec is not None else det)) / 2.0
+    return (-u, abs(avg - 0.5), item["path"])
+
+
+def learn_review_report(items, cfg, model_path, floor=RECALL_FLOOR_DEFAULT):
+    """Opt-in re-rank evaluation: queue effort at equal recall (#613).
+
+    The logistic model only reorders the review queue; predicted tiers and
+    labels are untouched, nothing is auto-cleared and no safe verdict is
+    copied to a near-duplicate.  Queue scope = labelled items replayed as
+    `review` under `cfg`.  Returns aggregate metrics only (no paths).
+    """
+    import learn_review as lr
+    model = lr.load_model(model_path)
+    queue = []
+    for it in items:
+        tier, _reason = cal.unit_tier_config(it["frames"], cfg, it["is_video"])
+        if tier == "review":
+            queue.append(it)
+    scored = [(it, lr.score_unit(model, it["unit"])) for it in queue]
+    base_order = sorted(queue, key=baseline_queue_key)
+    learned_order = sorted(
+        scored,
+        key=lambda pair: (-(pair[1] if pair[1] is not None else -1.0),
+                          baseline_queue_key(pair[0])))
+    base_labels = [bool(it["label"]) for it in base_order]
+    learned_labels = [bool(it["label"]) for it, _s in learned_order]
+    reduction = cal.queue_reduction(base_labels, learned_labels, floor)
+    return {
+        "enabled": True,
+        "model": {
+            "n": model.get("n"), "positives": model.get("positives"),
+            "negatives": model.get("negatives"), "l2": model.get("l2"),
+            "embedding_version": model.get("embedding_version"),
+            "model_version": model.get("model_version"),
+            "feature_dim": model.get("feature_dim"),
+        },
+        "queue_scope": "labelled items replayed as review",
+        "n_queue": len(queue),
+        "positives_in_queue": reduction.get("positives"),
+        "baseline_order": "uncertainty",
+        "target_recall": float(floor),
+        "queue_reduction": reduction,
+        "verdicts_unchanged": True,
+        "auto_clear": False,
+        "copies_safe_verdicts": False,
+        "note": "re-rank only: predicted tiers and labels are unchanged; "
+                "never auto-clears or copies a safe verdict to a near-duplicate",
+    }
+
+
 def weighted_estimate(plan, items, cfg):
     """Stratified library estimate when labels carry a plan tier stratum."""
     counts = {}
@@ -322,6 +377,9 @@ def build_parser():
     ap.add_argument("--apply-temperature", action="store_true",
                     help="with --emit-config: use the in-sample fitted temperature")
     ap.add_argument("--second-scores", help="local path,score CSV (bakeoff candidate)")
+    ap.add_argument("--learn-model",
+                    help="local learn-review model JSON: opt-in re-rank queue "
+                         "reduction at equal recall (never changes verdicts)")
     ap.add_argument("--sample-safe", type=int, default=0,
                     help="write a blank labels template sampling N safe units")
     ap.add_argument("--sample-review", type=int, default=0,
@@ -422,6 +480,13 @@ def main(argv=None):
     if a.sweep_corroboration:
         report["at_recall_floor"]["sweep"] = sweep["sweep"]
 
+    if a.learn_model:
+        try:
+            report["learn_review"] = learn_review_report(
+                items, cfg, a.learn_model, a.recall_floor)
+        except ValueError as exc:
+            sys.exit(str(exc))
+
     if a.emit_config:
         out_cfg = cal.normalize_config(cfg)
         if a.apply_temperature and temp_fit:
@@ -484,6 +549,19 @@ def main(argv=None):
                          row["review_rate"], row["flagged_rate"]))
         if overrides:
             print("second-score overrides applied: %d unit(s)" % overrides)
+        if "learn_review" in report:
+            lr = report["learn_review"]
+            qr = lr["queue_reduction"]
+            if qr.get("found"):
+                print("learn-review re-rank (opt-in, re-rank only): queue %d -> %d at "
+                      "recall floor %.2f (reduction %d, %s%%; %d queue item(s), %d positive)"
+                      % (qr["baseline"]["k"], qr["learned"]["k"], qr["target_recall"],
+                         qr["queue_reduction"],
+                         "%.1f" % (100.0 * (qr["queue_reduction_rate"] or 0.0)),
+                         lr["n_queue"], lr["positives_in_queue"] or 0))
+            else:
+                print("learn-review re-rank (opt-in, re-rank only): no positive label "
+                      "in the review queue to measure")
         if a.list_missed:
             missed = []
             for it in items:
