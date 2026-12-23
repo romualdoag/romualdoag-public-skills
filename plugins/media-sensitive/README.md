@@ -47,6 +47,12 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   install -e --id Nvidia.CUDA`; depois os links manuais CUDA 13 + cuDNN 9 + MSVC;
   `-VerifyOnly` só reporta); macOS = sem pacote extra (CoreML já vem no
   onnxruntime). `check_prereqs.sh --json` mostra as linhas `gpu-*`; CI roda só CPU + `--mock`.
+  No Windows o scan pré-carrega as DLLs dos wheels pip `nvidia-*`
+  (`site-packages/nvidia/**`) antes das sessões ORT (sem ajuste manual de PATH) e o
+  doctor roda uma inferência mínima (reporta DLL/erro + correção quando não roda).
+- Decode/batching: uma chamada ffmpeg por vídeo extrai os tensores crus dos dois
+  modelos de todos os frames (antes: um spawn por frame por modelo); `--hwaccel`
+  fica só em `plan.json` (trocar não descarta o diário de retomada).
 - Revisão em escala: `scripts/review_app.py` serve o `review.csv` no navegador local
   (só 127.0.0.1) para rotular Sensível/Não sensível em lote. No Windows nativo
   (sem Git Bash/WSL), siga o `QUICKSTART-WINDOWS.md`: rode `win-setup.ps1 -VerifyOnly`

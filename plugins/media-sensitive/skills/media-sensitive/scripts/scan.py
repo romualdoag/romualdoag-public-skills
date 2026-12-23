@@ -31,9 +31,12 @@ Usage:
                       --even-points (scene frames are still merged the same way). Refused when
                       a video would need more than 600 dense instants (lower RATE or use the
                       default sampling). Costs ~1-3 s per frame: a 10 min video at 1/s is hours.
-  --extract-batch N   video frames per ffmpeg invocation (default 8; S-PERF #215:
-                      was 1 spawn/frame - batching keeps byte-identical frames
-                      for any N, which stays out of plan.json like --jobs)
+  --extract-batch N   video frames per ffmpeg invocation (default: all frames
+                      of a video in one call when the command line fits; N
+                      forces chunks of N). Frames/tensors stay byte-identical
+                      for any N, so it stays out of plan.json like --jobs
+                      (S-PERF #215 / SENS-SPAWN-PERF #601: one raw tensor
+                      extraction per frame feeds every model)
   --infer-batch N     frames per onnxruntime session.run per model (default 32;
                       S-PERF #215: was 1 run/frame - verdicts identical for any N)
   --hwaccel NAME      opt-in ffmpeg decode acceleration (default off = CPU):
@@ -42,8 +45,9 @@ Usage:
                       auto picks the first method for the OS, else CPU. A backend
                       runs only when `ffmpeg -hwaccels` lists it; a runtime failure
                       warns (hwaccel_fallback) and retries the frames on explicit
-                      CPU. Recorded in plan.json/units.jsonl, so changing it
-                      reprocesses every unit. No install, no driver, no admin:
+                      CPU. Recorded in plan.json; decode-only, so it stays out of
+                      the resume journal (switching it does not discard units;
+                      verdicts are identical). No install, no driver, no admin:
                       the stock ffmpeg already reports these methods.
   --scene-threshold X  ffmpeg scene-change threshold (default 0.3)
   --tz ZONE            time zone for UTC-based date sources (default: local; e.g. America/Sao_Paulo)
@@ -602,16 +606,37 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
     infer_errors = 0  # S-GPUMEM (#223): inference failures fail the unit, never the run
     has_other_image = any(ext_of(p) not in ml.VIDEO_EXT and ext_of(p) not in ml.RAW_EXT for p in members)
     frame_rows, member_results = [], []
-    best = {"key": None, "png": None}
+    best = {"key": None, "png": None, "video": None}
+    # SENS-SPAWN-PERF (#601): the real backend exposes raw tensor specs; one
+    # ffmpeg call per video produces det+sec tensors for every frame and every
+    # model consumes that same preprocessed frame. The mock backend keeps the
+    # PNG path (scores come from JSON; png is the frame identifier).
+    raw_specs = getattr(backend, "raw_specs", None) if hasattr(backend, "classify_raw_batch") else None
 
-    def consider(row, png):
+    def _hw_warn(fell_back):
+        if fell_back and hwstate is not None:
+            with hwstate["lock"]:
+                if not hwstate["warned"]:
+                    hwstate["warned"] = True
+                    sys.stderr.write("warning: hwaccel_fallback: %s decode failed; "
+                                     "retried on CPU\n" % hwstate["requested"])
+
+    def consider(row, png=None, video=None):
         key = (tiers.RANK[row["tier"]], row["det_core"], row["second"] or 0.0)
         if best["key"] is None or key > best["key"]:
             if best["png"] and os.path.exists(best["png"]):
                 os.remove(best["png"])
-            best["key"], best["png"] = key, png
-        elif os.path.exists(png):
+            best["key"], best["png"], best["video"] = key, png, video
+        elif png and os.path.exists(png):
             os.remove(png)
+
+    def _row(base, idx, t, res):
+        row = {"file": base, "i": idx, "t": rnd(t),
+               "det_core": rnd(res["det_core"]),
+               "det_body": rnd(res["det_body"]), "det_covered": rnd(res["det_covered"]),
+               "second": rnd(res["second"]), "top": res["top"]}
+        row["tier"] = tiers.frame_tier(row, th)
+        return row
 
     for mi, path in enumerate(members):
         e = ext_of(path)
@@ -636,16 +661,50 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
             times = fr.merge_sample_times(base_times, scene, dur)
         else:
             times = [0.0]
-        if is_video:
+        if is_video and raw_specs:
+            prefixes = [os.path.join(work, "%s_%d_%d" % (uid, mi, idx))
+                        for idx in range(len(times))]
+            oks, fell_back, raws = fr.extract_video_raw(
+                path, times, prefixes, raw_specs,
+                batch=getattr(a, "extract_batch", None),
+                hwaccel=hw, _hw_failed=hw_failed)
+            _hw_warn(fell_back)
+            pairs = [(idx, raws[idx]) for idx in range(len(times)) if oks[idx]]
+            failed = len(times) - len(pairs)
+            if pairs:
+                try:
+                    try:
+                        results = backend.classify_raw_batch(
+                            [(base, idx, None, raw) for idx, raw in pairs],
+                            batch=a.infer_batch)
+                    except Exception as exc:
+                        # S-GPUMEM (#223): a CUDA/cuDNN/OOM error fails these
+                        # frames (warn, basename only), never the run.
+                        sys.stderr.write("warning: inference failed for %s (%d frame(s) skipped: %s)\n"
+                                         % (base, len(pairs), exc))
+                        notes.append("%s: inference failed for %d of %d frames, skipped (%s)"
+                                     % (base, len(pairs), len(times), exc))
+                        infer_errors += len(pairs)
+                        results = []
+                    for (idx, _raw), res in zip(pairs, results):
+                        row = _row(base, idx, times[idx], res)
+                        rows.append(row)
+                        consider(row, video=(path, times[idx]))
+                finally:
+                    for raw in raws:
+                        for rp in raw.values():
+                            try:
+                                if os.path.isfile(rp):
+                                    os.remove(rp)
+                            except OSError:
+                                pass
+        elif is_video:
             pngs = [os.path.join(work, "%s_%d_%d.png" % (uid, mi, idx)) for idx in range(len(times))]
-            oks, fell_back = fr.extract_video_frames(path, times, pngs, batch=a.extract_batch,
+            eb = getattr(a, "extract_batch", None)
+            batch = eb if eb is not None else fr.EXTRACT_BATCH
+            oks, fell_back = fr.extract_video_frames(path, times, pngs, batch=batch,
                                                      hwaccel=hw, _hw_failed=hw_failed)
-            if fell_back and hwstate is not None:
-                with hwstate["lock"]:
-                    if not hwstate["warned"]:
-                        hwstate["warned"] = True
-                        sys.stderr.write("warning: hwaccel_fallback: %s decode failed; "
-                                         "retried on CPU\n" % hwstate["requested"])
+            _hw_warn(fell_back)
             pairs = [(idx, png) for idx, (ok, png) in enumerate(zip(oks, pngs)) if ok]
             failed = len(times) - len(pairs)
             if pairs:
@@ -662,13 +721,9 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
                     infer_errors += len(pairs)
                     results = []
                 for (idx, png), res in zip(pairs, results):
-                    row = {"file": base, "i": idx, "t": rnd(times[idx]),
-                           "det_core": rnd(res["det_core"]),
-                           "det_body": rnd(res["det_body"]), "det_covered": rnd(res["det_covered"]),
-                           "second": rnd(res["second"]), "top": res["top"]}
-                    row["tier"] = tiers.frame_tier(row, th)
+                    row = _row(base, idx, times[idx], res)
                     rows.append(row)
-                    consider(row, png)
+                    consider(row, png=png)
         else:
             for idx, t in enumerate(times):
                 png = os.path.join(work, "%s_%d_%d.png" % (uid, mi, idx))
@@ -677,7 +732,12 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
                     failed += 1
                     continue
                 try:
-                    res = backend.classify(base, idx, png)
+                    if raw_specs:
+                        raw = fr.raw_rgb_multi(png, raw_specs)
+                        res = backend.classify_raw_batch(
+                            [(base, idx, png, raw)], batch=a.infer_batch)[0]
+                    else:
+                        res = backend.classify(base, idx, png)
                 except Exception as exc:
                     # S-GPUMEM (#223): like the video path above: fail the
                     # frame (warn, basename only), never the run.
@@ -688,12 +748,9 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
                     if os.path.exists(png):
                         os.remove(png)
                     continue
-                row = {"file": base, "i": idx, "t": rnd(t), "det_core": rnd(res["det_core"]),
-                       "det_body": rnd(res["det_body"]), "det_covered": rnd(res["det_covered"]),
-                       "second": rnd(res["second"]), "top": res["top"]}
-                row["tier"] = tiers.frame_tier(row, th)
+                row = _row(base, idx, t, res)
                 rows.append(row)
-                consider(row, png)
+                consider(row, png=png)
         if failed:
             notes.append("%s: %d of %d frames could not be decoded" % (base, failed, len(times)))
         if rows:
@@ -712,12 +769,26 @@ def scan_group(g, uid, backend, th, a, work, thumbs_dir, durations=None, hwstate
     else:
         tier, reason = "review", "no frame could be decoded - not scanned"
     thumb = None
-    if tier != "safe" and best["png"] and os.path.exists(best["png"]):
+    best_png = best["png"]
+    if tier != "safe" and best["video"] and (not best_png or not os.path.exists(best_png)):
+        # Raw video path keeps no per-frame PNGs: extract the winning frame
+        # once, only for flagged units (one extra spawn, never per frame).
+        vpath, vt = best["video"]
+        tmp_png = os.path.join(work, "%s_best.png" % uid)
+        try:
+            if fr.extract_video_frame(vpath, vt, tmp_png, hwaccel=hw):
+                best_png = tmp_png
+        except Exception:
+            best_png = None
+    if tier != "safe" and best_png and os.path.exists(best_png):
         out = os.path.join(thumbs_dir, uid + ".jpg")
-        if fr.make_thumb(best["png"], out, blur=not a.no_blur):
+        if fr.make_thumb(best_png, out, blur=not a.no_blur):
             thumb = "thumbs/%s.jpg" % uid
-    if best["png"] and os.path.exists(best["png"]):
-        os.remove(best["png"])
+    if best_png and os.path.exists(best_png):
+        try:
+            os.remove(best_png)
+        except OSError:
+            pass
     hits = [r for r in frame_rows if r["tier"] == "sensitive"]
     first_hit = min((r["t"] for r in hits), default=None)
     return {"tier": tier, "reason": reason, "frames": frame_rows, "notes": notes, "thumb": thumb,
@@ -923,17 +994,18 @@ def export_tie_break(units, th, export_dir, provider, size=384, second_on=True):
     return queue
 
 
-def journal_settings(a, th, second_on, backend, hw_requested="off", hw_used="cpu"):
+def journal_settings(a, th, second_on, backend):
     """Inference-affecting settings: a journal line is reusable only when these
     match. Membership params (roots, --min-age, --exclude-list) are reconciled
-    per run instead: dropped units are forgotten, new units are scanned."""
+    per run instead: dropped units are forgotten, new units are scanned.
+    Decode-only options (--hwaccel, --extract-batch, --infer-batch) stay out:
+    verdicts are identical, so switching them keeps the finished units."""
     return {"schema": JOURNAL_SCHEMA, "tool": "media-sensitive", "version": VERSION,
             "thresholds": {k: round(v, 4) for k, v in sorted(th.items())},
             "second_opinion": second_on, "even_points": a.even_points,
             "scene_threshold": a.scene_threshold, "dense_rate": a.dense,
             "blur": not a.no_blur, "tz": a.tz,
             "include_takeout_trash": bool(getattr(a, "include_takeout_trash", False)),
-            "hwaccel": hw_requested, "hwaccel_used": hw_used,
             "mock": os.path.abspath(a.mock) if a.mock else None,
             "models_dir": os.path.abspath(a.models_dir) if a.models_dir else None,
             "classifier": backend.info}
@@ -956,11 +1028,11 @@ def header_diff(old, new):
 
 # S-GPUMEM (#223): keys added after resume shipped, with the value an older
 # journal implicitly had. A missing key backfills to its default instead of
-# invalidating the journal (hwaccel from S-PERF #215, GPU knobs from S-GPU
-# #182 and S-GPUMEM #223); only a real behavioural difference reprocesses.
+# invalidating the journal (GPU knobs from S-GPU #182 and S-GPUMEM #223); only
+# a real behavioural difference reprocesses. Decode-only hwaccel keys left the
+# header in SENS-SPAWN-PERF #601: extra keys in an older header are ignored.
 HEADER_BACKFILL = {
     "dense_rate": None,
-    "hwaccel": "off", "hwaccel_used": "cpu",
     "include_takeout_trash": False,
     "mock": None, "models_dir": None,
 }
@@ -1297,9 +1369,10 @@ def main(argv=None):
     ap.add_argument("--models-dir")
     ap.add_argument("--no-blur", action="store_true")
     ap.add_argument("--even-points", type=int, default=20)
-    ap.add_argument("--extract-batch", type=int, default=fr.EXTRACT_BATCH,
-                    help="video frames per ffmpeg invocation (default: %(default)s; "
-                         "frames stay byte-identical for any N)")
+    ap.add_argument("--extract-batch", type=int, default=None,
+                    help="video frames per ffmpeg invocation (default: all frames of a "
+                         "video in one call when the command line fits; N forces chunks "
+                         "of N; frames stay byte-identical for any N)")
     ap.add_argument("--infer-batch", type=int, default=classify.INFER_BATCH,
                     help="frames per onnxruntime session.run per model (default: %(default)s; "
                          "verdicts identical for any N)")
@@ -1348,7 +1421,7 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.dense is not None and a.dense <= 0:
         ap.error("--dense needs a positive rate (samples per second)")
-    if (a.extract_batch or 0) < 1:
+    if a.extract_batch is not None and a.extract_batch < 1:
         ap.error("--extract-batch must be >= 1")
     if (a.infer_batch or 0) < 1:
         ap.error("--infer-batch must be >= 1")
@@ -1599,7 +1672,7 @@ def main(argv=None):
     # meta was already read above (grouping needs the same capture evidence); reuse it
     # for the capture dates.
     second_on = not a.no_second_opinion and (backend.name != "mock" or backend.second_on)
-    want_journal = journal_settings(a, th, second_on, backend, hw_requested, hw_used)
+    want_journal = journal_settings(a, th, second_on, backend)
     journal_path = os.path.join(out, JOURNAL_NAME)
     # ---- incremental state (issue #205) -------------------------------------
     # The pointer never gates correctness: a journal miss is always scanned

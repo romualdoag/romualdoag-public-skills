@@ -110,15 +110,15 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    (default 20; `--dense RATE` for uniform dense video sampling instead,
    cap 600/video), `--scene-threshold X` (default 0.3), `--tz ZONE` (default local).
    **GPU (opt-in, CPU default):** `scan.py --gpu-provider cpu|auto|cuda|dml|coreml`
-   (default `cpu`; `auto` tries CUDA, DirectML, CoreML, then CPU). A GPU
-   backend runs only when the installed onnxruntime build provides it;
-   otherwise the scan warns on stderr and falls back to CPU, and the
-   effective backend is read back from the session and recorded in
-   `plan.json`/`units.jsonl` (changing it reprocesses every unit). Nothing
-   GPU-related is installed without consent. Per-OS/vendor install matrix,
-   CUDA runtime order and the wall-time measure recipe:
-   [references/gpu.md](references/gpu.md). Same weights on every provider.
-   CI runs CPU + `--mock` only.
+   (default `cpu`; `auto` tries CUDA, DirectML, CoreML, then CPU). A GPU backend
+   runs only when the installed onnxruntime build provides it; otherwise the scan
+   warns and falls back to CPU, and the effective backend is read back from the
+   session and recorded in `plan.json`/`units.jsonl` (changing it reprocesses
+   every unit). On Windows the scan preloads the pip nvidia-* DLL dirs
+   (`site-packages/nvidia/**`) before sessions; the doctor runs a tiny inference,
+   not just the provider list. Nothing GPU-related is installed without consent.
+   Per-OS/vendor install matrix, CUDA runtime order and the wall-time measure
+   recipe: [references/gpu.md](references/gpu.md). Same weights on every provider; CI runs CPU + `--mock` only.
    **GPU memory (CUDA):** every `--jobs` worker infers on one
    shared session, so concurrent runs peak the CUDA arena together - GPU
    inference is gated to `--gpu-concurrency N` simultaneous runs (default 1,
@@ -134,14 +134,14 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    journal written before a newer setting existed still resumes when the
    current run uses that setting's default; only a real behavioural
    difference reprocesses. Details: [references/gpu.md](references/gpu.md).
-   **Decode + batching (opt-in hwaccel, CPU default):** `--extract-batch N`
-   (default 8) batches frames per ffmpeg call and `--infer-batch N`
-   (default 32) batches model runs; frames stay byte-identical and verdicts
-   identical for any N, so both stay out of `plan.json`/`units.jsonl` like
-   `--jobs`. `scan.py --hwaccel off|auto|cuda|d3d11va|videotoolbox`
-   (default `off` = CPU) decodes video through the GPU with explicit-CPU
-   fallback on failure. Backends, ffmpeg probes and the measure recipe:
-   [references/gpu.md](references/gpu.md).
+   **Decode + batching (opt-in hwaccel, CPU default):** one ffmpeg call per
+   video extracts raw tensors for every frame and both models (was one spawn
+   per frame per model); `--extract-batch N` chunks only if needed and
+   `--infer-batch N` (default 32) batches model runs; tensors/verdicts stay
+   identical for any N and stay out of `plan.json`/`units.jsonl` like `--jobs`.
+   `scan.py --hwaccel off|auto|cuda|d3d11va|videotoolbox` (default `off` = CPU)
+   decodes through the GPU with explicit-CPU fallback; decode-only, so it is recorded
+   in `plan.json` only and switching it never discards finished units; backends, ffmpeg probes and the measure recipe: [references/gpu.md](references/gpu.md).
 4. **Review** - open `report.html` with the user (blurred previews), go through `review.csv`,
    state the limits (false positives on art, beach, babies, medical; misses on drawings and short
    events in long videos). For labelling at scale use the local review UI (stdlib only,

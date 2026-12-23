@@ -300,13 +300,188 @@ def export_review_frame(src, t, is_video, dst_jpg, size=384):
 def raw_rgb(png, width, height, pad_square=False):
     """Decode a PNG to raw rgb24 bytes at width x height. pad_square pads right/bottom with black
     to a square first (NudeNet reference behaviour) so the aspect ratio is kept."""
-    vf = ""
-    if pad_square:
-        vf = "pad=w='max(iw,ih)':h='max(iw,ih)':x=0:y=0:color=black,"
-    vf += "scale=%d:%d:flags=bilinear,format=rgb24" % (width, height)
+    vf = raw_rgb_vf(width, height, pad_square)
     p = subprocess.run(["ffmpeg", "-nostdin", "-hide_banner", "-v", "error", "-i", png, "-vf", vf,
                         "-frames:v", "1", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
                        capture_output=True, timeout=120)
     if p.returncode != 0 or len(p.stdout) != width * height * 3:
         raise RuntimeError("could not decode frame for the classifier")
     return p.stdout
+
+
+def raw_rgb_vf(width, height, pad_square=False):
+    """ffmpeg -vf chain for one model tensor (shared by raw_rgb and video raw extraction)."""
+    vf = ""
+    if pad_square:
+        vf = "pad=w='max(iw,ih)':h='max(iw,ih)':x=0:y=0:color=black,"
+    return vf + "scale=%d:%d:flags=bilinear,format=rgb24" % (width, height)
+
+
+def raw_rgb_multi(png, specs):
+    """Decode one PNG once into raw rgb24 tensors for several (name, w, h, pad_square)
+    specs in ONE ffmpeg spawn (SENS-SPAWN-PERF #601). Byte-identical to raw_rgb per
+    spec (same filters, same PNG input). Returns {name: bytes}."""
+    files, cmd = {}, list(FF) + ["-i", png]
+    for name, w, h, pad in specs:
+        rp = "%s.%s.raw" % (png, name)
+        files[name] = rp
+        cmd += ["-map", "0:v", "-frames:v", "1", "-an", "-vf", raw_rgb_vf(w, h, pad),
+                "-f", "rawvideo", "-pix_fmt", "rgb24", rp]
+    try:
+        p = subprocess.run(cmd, capture_output=True, timeout=120)
+        out = {}
+        for name, w, h, _pad in specs:
+            rp = files[name]
+            if p.returncode != 0 or not os.path.isfile(rp) \
+                    or os.path.getsize(rp) != w * h * 3:
+                raise RuntimeError("could not decode frame for the classifier")
+            with open(rp, "rb") as fh:
+                out[name] = fh.read()
+        return out
+    finally:
+        for rp in files.values():
+            try:
+                if os.path.isfile(rp):
+                    os.remove(rp)
+            except OSError:
+                pass
+
+
+# SENS-SPAWN-PERF (#601): raw tensors for every frame of a unit come out of
+# the same ffmpeg invocations as the extraction, with the PNG-equivalent
+# conversion (SCALE,format=rgb24) so the tensors are byte-identical to the
+# old extract-PNG + raw_rgb(png) chain. RAW_CMD_BUDGET keeps the argv under
+# the Windows CreateProcess limit (32767 chars): a typical 20-80 frame unit
+# fits in one invocation; dense/extreme units split into a few chunks.
+RAW_CMD_BUDGET = 28000
+
+
+def _raw_filter(times, specs):
+    """filter_complex graph: each input decoded once through SCALE -> RGB24
+    (same conversion as the PNG intermediate) and split to every model tensor."""
+    parts = []
+    for i in range(len(times)):
+        if len(specs) == 1:
+            _name, w, h, pad = specs[0]
+            parts.append("[%d:v]%s,format=rgb24,%s[o%d_0]"
+                         % (i, SCALE, raw_rgb_vf(w, h, pad), i))
+        else:
+            parts.append("[%d:v]%s,format=rgb24,split=%d%s"
+                         % (i, SCALE, len(specs),
+                            "".join("[m%d_%d]" % (i, j) for j in range(len(specs)))))
+            for j, (_name, w, h, pad) in enumerate(specs):
+                parts.append("[m%d_%d]%s[o%d_%d]"
+                             % (i, j, raw_rgb_vf(w, h, pad), i, j))
+    return ";".join(parts)
+
+
+def _raw_cmd(path, times, prefixes, specs, hwaccel=None, script_path="filter.txt"):
+    cmd = list(FF)
+    for t in times:
+        cmd += ["-ss", "%.3f" % t] + hwaccel_input_args(hwaccel) + ["-i", path]
+    cmd += ["-filter_complex_script", script_path]
+    for i in range(len(times)):
+        for j, (name, _w, _h, _pad) in enumerate(specs):
+            cmd += ["-map", "[o%d_%d]" % (i, j), "-frames:v", "1", "-an",
+                    "-f", "rawvideo", "-pix_fmt", "rgb24",
+                    "%s.%s.raw" % (prefixes[i], name)]
+    return cmd
+
+
+def _extract_raw_chunk(path, times, prefixes, specs, hwaccel=None, timeout=300):
+    """One ffmpeg invocation writing one raw tensor file per frame per spec."""
+    script = prefixes[0] + ".filter"
+    try:
+        with open(script, "w", encoding="utf-8") as fh:
+            fh.write(_raw_filter(times, specs))
+        p = run(_raw_cmd(path, times, prefixes, specs, hwaccel, script), timeout)
+    finally:
+        try:
+            if os.path.isfile(script):
+                os.remove(script)
+        except OSError:
+            pass
+    oks = []
+    for i in range(len(times)):
+        ok = p.returncode == 0
+        if ok:
+            for name, w, h, _pad in specs:
+                rp = "%s.%s.raw" % (prefixes[i], name)
+                if not os.path.isfile(rp) or os.path.getsize(rp) != w * h * 3:
+                    ok = False
+                    break
+        if not ok:
+            for name, _w, _h, _pad in specs:
+                rp = "%s.%s.raw" % (prefixes[i], name)
+                try:
+                    if os.path.isfile(rp):
+                        os.remove(rp)
+                except OSError:
+                    pass
+        oks.append(ok)
+    return oks
+
+
+def extract_video_raw(path, times, out_prefixes, specs, batch=None, hwaccel=None,
+                      timeout=300, _hw_failed=None):
+    """Extract every instant as raw model tensors in ceil(n/batch) ffmpeg calls.
+
+    `specs` is [(name, width, height, pad_square), ...]; files are written as
+    `<out_prefix>.<name>.raw` and returned in `raws[i] = {name: path}` (paths
+    stay valid until the caller removes them). batch=None packs all frames of
+    the unit into one invocation when the command line fits RAW_CMD_BUDGET,
+    else into the fewest budget-sized chunks (never per frame/per model).
+    Same hwaccel failure semantics as extract_video_frames: a failed hwaccel
+    chunk retries on explicit CPU and memorises the dead backend.
+    Returns (oks, fell_back, raws).
+    """
+    n = len(times)
+    raws = [{name: "%s.%s.raw" % (p, name) for name, _w, _h, _pad in specs}
+            for p in out_prefixes]
+    if n == 0:
+        return [], False, raws
+    if len(out_prefixes) != n:
+        raise ValueError("times (%d) and prefixes (%d) must match" % (n, len(out_prefixes)))
+    if batch is not None and batch < 1:
+        raise ValueError("batch must be >= 1, got %r" % (batch,))
+    if not specs:
+        raise ValueError("at least one raw tensor spec is required")
+    if batch is not None:
+        chunks = [list(range(i, min(i + batch, n))) for i in range(0, n, batch)]
+    else:
+        chunks, cur = [], []
+        for idx in range(n):
+            trial = cur + [idx]
+            if cur and len(" ".join(_raw_cmd(
+                    path, [times[k] for k in trial], [out_prefixes[k] for k in trial],
+                    specs, hwaccel))) > RAW_CMD_BUDGET:
+                chunks.append(cur)
+                cur = [idx]
+            else:
+                cur = trial
+        if cur:
+            chunks.append(cur)
+    skip_hw = hwaccel is not None and _hw_failed is not None and hwaccel in _hw_failed
+    oks, fell_back = [False] * n, False
+    for idxs in chunks:
+        ts = [times[k] for k in idxs]
+        pfs = [out_prefixes[k] for k in idxs]
+        if hwaccel is None or skip_hw:
+            chunk_ok = _extract_raw_chunk(path, ts, pfs, specs, None, timeout)
+        else:
+            k = len(idxs)
+            hw_ok = [False] * k if os.environ.get(FAIL_HW_ENV) == "1" \
+                else _extract_raw_chunk(path, ts, pfs, specs, hwaccel, timeout)
+            if all(hw_ok):
+                chunk_ok = hw_ok
+            else:
+                cpu_ok = _extract_raw_chunk(path, ts, pfs, specs, None, timeout)
+                if any(c and not h for c, h in zip(cpu_ok, hw_ok)):
+                    fell_back = True
+                if _hw_failed is not None:
+                    _hw_failed.add(hwaccel)
+                    skip_hw = True
+                chunk_ok = cpu_ok
+        for k, ok in zip(idxs, chunk_ok):
+            oks[k] = ok
+    return oks, fell_back, raws
