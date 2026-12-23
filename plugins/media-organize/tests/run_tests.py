@@ -3788,7 +3788,8 @@ def undo_wal_472_tests(w):
     r["472 apply after recovered undo works"] = (
         rf.returncode == 0 and f"applied: {n} group(s), {n} file(s)" in rf.stdout)
 
-    # already-gone target still journals undo and disarms the dst
+    # missing target: keeps the record armed and exits non-zero (#654); after
+    # the file is back (library online) undo reverts it and disarms the record
     lib2, dest2, out2 = f"{w}/u472glib", f"{w}/u472gdest", f"{w}/u472gout"
     jpg(f"{lib2}/G.jpg")
     exif(f"{lib2}/G.jpg", "-DateTimeOriginal=2021:03:04 05:06:07")
@@ -3796,16 +3797,27 @@ def undo_wal_472_tests(w):
     sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out2}/plan.json",
         "--mode", "copy", "--apply"])
     dst2 = plan2["operations"][0]["dst"]
+    srt2 = plan2["operations"][0]["src"]
     os.remove(dst2)
-    ru2 = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{out2}/journal.jsonl"])
+    ru2 = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{out2}/journal.jsonl"], ok=False)
     recs2 = [json.loads(x) for x in open(f"{out2}/journal.jsonl", encoding="utf-8") if x.strip()]
-    r["472 already-gone dst is journaled and disarmed"] = (
-        ru2.returncode == 0 and "already gone" in ru2.stdout
-        and any(x.get("action") == "undo" and x.get("dst") == dst2 for x in recs2)
-        and armed_dsts(recs2) == {})
+    r["472 missing dst keeps record armed and exits non-zero"] = (
+        ru2.returncode != 0 and "missing" in ru2.stdout
+        and not any(x.get("action") == "undo" and x.get("dst") == dst2 for x in recs2)
+        and dst2 in armed_dsts(recs2))
+    with open(srt2, "rb") as fh:
+        data2 = fh.read()
+    with open(dst2, "wb") as fh:
+        fh.write(data2)
+    ru3 = sh([sys.executable, "-I", f"{SCRIPTS}/undo.py", f"{out2}/journal.jsonl"])
+    recs3 = [json.loads(x) for x in open(f"{out2}/journal.jsonl", encoding="utf-8") if x.strip()]
+    r["472 undo after target is back reverts and disarms"] = (
+        ru3.returncode == 0 and not os.path.exists(dst2)
+        and any(x.get("action") == "undo" and x.get("dst") == dst2 for x in recs3)
+        and armed_dsts(recs3) == {})
     rf2 = sh([sys.executable, "-I", f"{SCRIPTS}/apply.py", f"{out2}/plan.json",
               "--mode", "copy", "--apply"])
-    r["472 apply works after already-gone undo"] = (
+    r["472 apply works after missing-target undo"] = (
         rf2.returncode == 0 and "applied: 1 group(s), 1 file(s)" in rf2.stdout
         and os.path.isfile(dst2))
 
@@ -4274,6 +4286,13 @@ def main():
     if mispair.returncode != 0:
         print(mispair.stderr, end="")
     fails += mispair.returncode != 0
+    offline = subprocess.run([sys.executable, "-I",
+                              os.path.join(ROOT, "tests", "test_undo_offline_654.py")],
+                             capture_output=True, text=True)
+    print(offline.stdout, end="")
+    if offline.returncode != 0:
+        print(offline.stderr, end="")
+    fails += offline.returncode != 0
     print(f"\n{fails} failure(s)   workdir: {w}")
     sys.exit(1 if fails else 0)
 

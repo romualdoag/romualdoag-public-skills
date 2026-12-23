@@ -1338,13 +1338,12 @@ def cmd_undo(args):
         ml.refuse_if_photos_library(out, rec.get("source"), what="journal output")
         want = rec.get("output_sha256")
         if not os.path.lexists(out):
-            if dry:
-                print("would skip (already gone): %s" % out)
-            else:
-                with open(journal, "a", encoding="utf-8", errors="backslashreplace") as jf:
-                    jf.write(_journal_line({"op": "undo", "source": rec.get("source"),
-                                            "output": out, "output_sha256": want,
-                                            "status": "undone", "reason": "already gone"}))
+            # #654: a missing output is NOT "already undone": the library /
+            # output folder may be offline or renamed. Keep the journal record
+            # armed (no `undo` line) and exit non-zero so a later run retries.
+            print("refused (output missing - library offline?): %s" % out,
+                  file=sys.stderr)
+            refused += 1
             continue
         try:
             st = os.lstat(out)

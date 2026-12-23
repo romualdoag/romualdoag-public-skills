@@ -155,8 +155,8 @@ python3 -I scripts/repair_batch.py replace --plan repair-plan.json --journal jou
 video/image re-encode, PNG CRC, WAV header, lossless JPEG trim), lists unrepairable files as
 `manual` (restore from backup / untrunc + reference), never touches originals, creates only
 `<stem>_fixed.<ext>`, re-diagnoses every output and keeps only `VERDICT: OK`; `undo` removes
-only its own SHA-verified outputs; `replace` is opt-in with its own dry-run/token and the
-backup outside the tree. Full contract: [references/batch.md](references/batch.md).
+only its own SHA-verified outputs (a missing output keeps the record armed and exits 1); `replace` is
+opt-in with its own dry-run/token and the backup outside the tree (a foreign target is left in place). Full contract: [references/batch.md](references/batch.md).
 
 ### 4. Verify (required before claiming success)
 ```bash

@@ -104,6 +104,7 @@ import json
 import os
 import re
 import signal
+import sqlite3
 import stat
 import subprocess
 import sys
@@ -819,10 +820,16 @@ class Cache(ml.SharedCache):
     def __init__(self, path):
         super().__init__(path or None)
         if self.db is not None:
-            with self.lock:
-                self.db.execute("CREATE TABLE IF NOT EXISTS v "
-                                "(key TEXT PRIMARY KEY, v INT, value TEXT)")
-                self.db.commit()
+            try:
+                with self.lock:
+                    self.db.execute("CREATE TABLE IF NOT EXISTS v "
+                                    "(key TEXT PRIMARY KEY, v INT, value TEXT)")
+                    self.db.commit()
+            except sqlite3.Error as exc:
+                # #649: a broken/locked cache database must never abort a scan;
+                # SharedCache degrades to no-cache, and the verdict table follows.
+                with self.lock:
+                    self._degrade("verdict table unavailable (%s)" % exc)
 
     # -- D12 unit-dict API (threaded exact phase, streaming feature phase,
     # -- tests): get/put take the unit dict and the short field name. The
@@ -907,19 +914,33 @@ class Cache(ml.SharedCache):
         are never stored, so a miss also means 'retry the decode'. A hit means
         the files are byte-identical to the verified pair: the key carries the
         pre-decode identity and vput only stores when the post-decode stat
-        still matches it."""
+        still matches it. Any sqlite3 error degrades to no-cache (#649), never
+        aborting the scan."""
         if not self.db:
             return False, None
         with self.lock:
-            r = self.db.execute("SELECT value FROM v WHERE key=? AND v=?", (key, VERDICT_VERSION)).fetchone()
-        return (True, json.loads(r[0])) if r else (False, None)
+            if self.db is None:
+                return False, None
+            try:
+                r = self.db.execute("SELECT value FROM v WHERE key=? AND v=?",
+                                    (key, VERDICT_VERSION)).fetchone()
+            except sqlite3.Error as exc:
+                self._degrade("verdict read failed (%s)" % exc)
+                return False, None
+        if not r:
+            return False, None
+        try:
+            return True, json.loads(r[0])
+        except (ValueError, TypeError):
+            return False, None
 
     def vput(self, key, value):
         """Store a verdict, but only when both files still match the identity
         baked into `key` (stat-after around the decode, P6): a file that
         changed while it was decoded is never cached, so the torn verdict is
         used for this run only and recomputed next run. Returns True if stored.
-        Foreign keys (older format) are refused, never stored."""
+        Foreign keys (older format) are refused, never stored. Any sqlite3 error
+        degrades to no-cache (#649) and returns False."""
         if not self.db:
             return False
         idents = self._key_idents(key)
@@ -934,8 +955,14 @@ class Cache(ml.SharedCache):
             return False
         if self.db:
             with self.lock:
-                self.db.execute("INSERT OR REPLACE INTO v VALUES (?,?,?)",
-                                (key, VERDICT_VERSION, json.dumps(value)))
+                if self.db is None:
+                    return False
+                try:
+                    self.db.execute("INSERT OR REPLACE INTO v VALUES (?,?,?)",
+                                    (key, VERDICT_VERSION, json.dumps(value)))
+                except sqlite3.Error as exc:
+                    self._degrade("verdict write failed (%s)" % exc)
+                    return False
                 return True
         return False
 

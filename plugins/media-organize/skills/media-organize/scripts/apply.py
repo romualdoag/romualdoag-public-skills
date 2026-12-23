@@ -203,7 +203,7 @@ class _Heartbeat:
         return False
 
 
-def _apply_group(todo, mode, set_date, date_iso, dest_root, tmp_map=None):
+def _apply_group(todo, mode, set_date, date_iso, dest_root, tmp_map=None, digest_map=None):
     """Apply one group's operations (worker: no prints, no journal writes).
 
     Returns (recs, failed_msg): completed records in op order, or the failure
@@ -212,8 +212,10 @@ def _apply_group(todo, mode, set_date, date_iso, dest_root, tmp_map=None):
     done = []
     try:
         for op in todo:
-            tmp = (tmp_map or {}).get((op["src"], op["dst"]))
-            digest = do_op(op, mode, tmp=tmp)
+            key = (op["src"], op["dst"])
+            tmp = (tmp_map or {}).get(key)
+            digest = (digest_map or {}).get(key)
+            digest = do_op(op, mode, tmp=tmp, digest=digest)
             _kill_hit()
             rec = {"action": "apply", "mode": mode, "src": op["src"], "dst": op["dst"],
                    "dest_root": dest_root,
@@ -451,7 +453,7 @@ def _copy_to_exclusive(src, tmp):
         raise
 
 
-def do_op(op, mode, tmp=None):
+def do_op(op, mode, tmp=None, digest=None):
     src, dst = op["src"], op["dst"]
     os.makedirs(os.path.dirname(dst), exist_ok=True)
     case_only = os.path.lexists(dst) and os.path.samefile(src, dst) and src != dst
@@ -460,14 +462,16 @@ def do_op(op, mode, tmp=None):
     if case_only:
         if mode != "move":
             raise RuntimeError(f"copy onto the same file (case-insensitive disk): {dst}")
-        digest = sha256(src)
+        if digest is None:
+            digest = sha256(src)
         tmp = tmp or new_tmp_path(dst)
         if os.path.lexists(tmp):
             raise RuntimeError(f"temp path already exists (never overwrite): {tmp}")
         os.rename(src, tmp)  # APFS/NTFS: a case-only rename must go through another name
         os.rename(tmp, dst)
         return digest
-    digest = sha256(src)
+    if digest is None:
+        digest = sha256(src)
     if mode == "move" and same_device(src, os.path.dirname(dst)):
         os.rename(src, dst)  # atomic, metadata preserved
     else:
@@ -677,19 +681,32 @@ def main():
                       "Restore first: python3 -I undo.py %s" % (why, journal))
                 sys.exit(1)
         tmp_map = {}
+        digest_map = {}
         if not dry and work:
             # WAL (#225): every op's intention is durable (flush + fsync)
             # BEFORE the first mutation, in plan order, for any --jobs N.
             # Each pending record also carries the unique hidden temp path
-            # for that op, so undo can clean only our own interrupted temp.
+            # for that op, so undo can clean only our own interrupted temp,
+            # and the SHA-256 of the source (#654): undo verifies the
+            # destination before moving it back, so a foreign file left at the
+            # target by another run is never moved to the original path.
             assert jf is not None  # --apply always opens the journal above
             for gid, todo in work:
                 for op in todo:
+                    key = (op["src"], op["dst"])
+                    try:
+                        digest = sha256(op["src"])
+                    except OSError as exc:
+                        print("REFUSED - cannot read source %s (%s); nothing was changed."
+                              % (op["src"], exc))
+                        sys.exit(1)
                     tmp = new_tmp_path(op["dst"])
-                    tmp_map[(op["src"], op["dst"])] = tmp
+                    tmp_map[key] = tmp
+                    digest_map[key] = digest
                     jf.write(json.dumps({"action": "pending", "dir": "apply", "mode": mode,
                                          "group": gid, "src": op["src"], "dst": op["dst"],
                                          "dest_root": plan["dest"], "tmp": tmp,
+                                         "sha256": digest,
                                          "time": dt.datetime.now().isoformat(timespec="seconds")},
                                         ensure_ascii=False) + "\n")
             jf.flush()
@@ -702,11 +719,12 @@ def main():
                 with ThreadPoolExecutor(max_workers=min(jobs, len(work)),
                                         thread_name_prefix="apply") as ex:
                     futs = [ex.submit(_apply_group, todo, mode, set_date, dates.get(gid),
-                                      plan["dest"], tmp_map)
+                                      plan["dest"], tmp_map, digest_map)
                             for gid, todo in work]
                     results = [f.result() for f in futs]
             else:
-                results = [_apply_group(todo, mode, set_date, dates.get(gid), plan["dest"], tmp_map)
+                results = [_apply_group(todo, mode, set_date, dates.get(gid), plan["dest"],
+                                        tmp_map, digest_map)
                            for gid, todo in work]
         for (gid, todo), (done, failed) in zip(work, results):
             progress(copy_lbl, n_groups, len(groups), _gb())

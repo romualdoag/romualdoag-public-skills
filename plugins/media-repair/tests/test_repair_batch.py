@@ -512,6 +512,64 @@ def test_replace(w):
           "replace log records the absolute backup path")
 
 
+def test_undo_offline_654(w):
+    """#654: a missing output folder is offline, not 'already undone'."""
+    d = os.path.join(w, "undo654")
+    srcdir, outdir = os.path.join(d, "src"), os.path.join(d, "out")
+    os.makedirs(srcdir)
+    os.makedirs(outdir)
+    orig = os.path.join(srcdir, "a.mp4")
+    fixed = os.path.join(outdir, "a_fixed.mp4")
+    open(orig, "wb").write(b"ORIGINAL-BYTES")
+    open(fixed, "wb").write(b"FIXED-REPAIR-BYTES")
+    journal = os.path.join(d, "journal.jsonl")
+    line = json.dumps({"op": "repair", "source": orig, "source_sha256": sha(orig),
+                       "status": "created", "output": fixed,
+                       "output_sha256": sha(fixed)}) + "\n"
+    open(journal, "w", encoding="utf-8").write(line)
+    before = open(journal, "rb").read()
+    off = outdir + ".offline"
+    os.rename(outdir, off)
+    p = rb("undo", journal)
+    check(p.returncode == 1,
+          "repair undo with the output folder offline exits 1 (rc=%d)" % p.returncode)
+    check("output missing" in (p.stdout + p.stderr),
+          "offline undo names the missing output")
+    check(open(journal, "rb").read() == before,
+          "offline undo leaves the journal armed (no undo record)")
+    check(open(os.path.join(off, "a_fixed.mp4"), "rb").read() == b"FIXED-REPAIR-BYTES",
+          "offline undo leaves the output untouched")
+    os.rename(off, outdir)
+    p = rb("undo", journal)
+    recs = [json.loads(x) for x in open(journal, encoding="utf-8") if x.strip()]
+    check(p.returncode == 0 and not os.path.exists(fixed),
+          "online undo after offline removes the verified output (rc=%d)" % p.returncode)
+    check(open(orig, "rb").read() == b"ORIGINAL-BYTES",
+          "online undo leaves the original byte-identical")
+    check(any(r.get("op") == "undo" and r.get("output") == fixed
+              and r.get("status") == "undone" and not r.get("reason") for r in recs),
+          "online undo journals the completed revert")
+    # a foreign file at the output is left alone and the record stays armed
+    d2 = os.path.join(w, "undo654f")
+    os.makedirs(d2)
+    orig2 = os.path.join(d2, "a.mp4")
+    fixed2 = os.path.join(d2, "a_fixed.mp4")
+    open(orig2, "wb").write(b"ORIGINAL2")
+    open(fixed2, "wb").write(b"FIXED2")
+    want2 = sha(fixed2)
+    open(fixed2, "wb").write(b"USER-EDIT")
+    journal2 = os.path.join(d2, "journal.jsonl")
+    line2 = json.dumps({"op": "repair", "source": orig2, "source_sha256": sha(orig2),
+                        "status": "created", "output": fixed2,
+                        "output_sha256": want2}) + "\n"
+    open(journal2, "w", encoding="utf-8").write(line2)
+    p = rb("undo", journal2)
+    check(p.returncode == 1 and open(fixed2, "rb").read() == b"USER-EDIT",
+          "foreign file at the output is left alone (rc=%d)" % p.returncode)
+    check(open(journal2, encoding="utf-8").read() == line2,
+          "foreign output keeps the journal record armed")
+
+
 def main():
     w = tempfile.mkdtemp(prefix="repair-batch-tests-")
     try:
@@ -520,6 +578,7 @@ def main():
         test_parallel_and_resume(w)
         test_photoslibrary_guard(w)
         test_replace(w)
+        test_undo_offline_654(w)
     finally:
         shutil.rmtree(w, ignore_errors=True)
     print("\nchecks: %d, failures: %d" % (CHECKS, len(FAILS)))
