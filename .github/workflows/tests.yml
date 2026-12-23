@@ -8,7 +8,7 @@ on:
     # `labeled`/`unlabeled` re-run the workflow so adding or removing the
     # `ci-full` label recomputes the scope: heavy OS jobs only run under that
     # label on PRs.
-    types: [opened, synchronize, reopened, labeled, unlabeled]
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
     inputs:
       plugins:
@@ -45,6 +45,7 @@ jobs:
       plugins: ${{ steps.scope.outputs.plugins }}
       full: ${{ steps.scope.outputs.full }}
       images: ${{ steps.scope.outputs.images }}
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -66,6 +67,7 @@ jobs:
     name: repo-check
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -95,6 +97,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest, windows-latest]
+    if: github.event_name != 'pull_request' || github.event.pull_request.draft == false
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - name: Run all eval suite check.sh gates
@@ -103,7 +106,7 @@ jobs:
 
   linux:
     name: ${{ matrix.plugin }} on ${{ matrix.image.image }}
-    if: needs.detect.outputs.plugins != '[]'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.detect.outputs.plugins != '[]'
     needs: [detect, repo-check]
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -134,7 +137,7 @@ jobs:
     name: ${{ matrix.plugin }} on macos-latest
     # Heavy OS: full scope only (main pushes, dispatches, shared/CI changes, or
     # the `ci-full` PR label). Lean PRs skip it.
-    if: needs.detect.outputs.full == 'true' && needs.detect.outputs.plugins != '[]'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.detect.outputs.full == 'true' && needs.detect.outputs.plugins != '[]'
     needs: [detect, repo-check]
     runs-on: macos-latest
     timeout-minutes: 45
@@ -152,7 +155,7 @@ jobs:
   windows:
     name: ${{ matrix.plugin }} on windows-latest
     # Heavy OS: full scope only (see macos).
-    if: needs.detect.outputs.full == 'true' && needs.detect.outputs.plugins != '[]'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.detect.outputs.full == 'true' && needs.detect.outputs.plugins != '[]'
     needs: [detect, repo-check]
     runs-on: windows-latest
     # Full toolchain download (~10 min cold, cached after) + full suites + onnx venv.
@@ -183,7 +186,7 @@ jobs:
 
   windows-native:
     name: windows-native (pwsh only, no bash)
-    if: needs.detect.outputs.plugins != '[]'
+    if: (github.event_name != 'pull_request' || github.event.pull_request.draft == false) && needs.detect.outputs.plugins != '[]'
     needs: [detect, repo-check]
     runs-on: windows-latest
     # The whole job runs under pwsh: no `shell: bash` step anywhere. It proves
@@ -321,7 +324,7 @@ jobs:
   # job succeeded or was legitimately skipped (lean PRs skip heavy OS jobs).
   gate:
     name: ci-gate
-    if: always()
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.draft == false)
     needs: [detect, repo-check, evals-check, linux, macos, windows, windows-native]
     runs-on: ubuntu-latest
     timeout-minutes: 5
