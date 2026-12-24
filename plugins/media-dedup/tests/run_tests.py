@@ -144,7 +144,8 @@ def part1():
                 "test_audio_memory.py", "test_video_passes.py",
                 "test_manifest_vanished.py", "test_storage_move.py",
                 "test_delete_defaults.py", "test_repair_backup.py",
-                "test_takeout_trash.py", "test_sidecar_hints.py",
+                "test_takeout_trash.py", "test_system_dirs.py",
+                "test_social_android_634.py", "test_sidecar_hints.py",
                 "test_large_time_588.py", "test_keeper_info_590.py",
                 "test_takeout_mispair_595.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])

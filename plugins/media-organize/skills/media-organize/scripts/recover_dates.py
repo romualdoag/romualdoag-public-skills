@@ -631,9 +631,13 @@ def main():
             ml.refuse_link_root(root, what="--search root")
             ml.refuse_if_photos_library(root, what="--search root")
         for root in search_dirs:
-            for d, dirs, files in ml.walk_dirs(root):
+            for d, dirs, files in ml.walk_dirs(
+                    root, skip_dir=lambda name, full: (
+                        name.startswith(".") or name.lower().endswith(".photoslibrary")
+                        or ml.is_system_dir_name(name))):
                 dirs[:] = [x for x in dirs if not (x.startswith(".")
-                                                   or x.lower().endswith(".photoslibrary"))]
+                                                   or x.lower().endswith(".photoslibrary")
+                                                   or ml.is_system_dir_name(x))]
                 for f in sorted(files):
                     p = os.path.join(d, f)
                     try:

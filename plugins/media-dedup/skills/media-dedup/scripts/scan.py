@@ -225,13 +225,14 @@ def parse_args(argv):
 
 
 def walk(roots, min_age=None, min_size=0, exclude=(), include_takeout_trash=False,
-         trash_dirs=None):
+         trash_dirs=None, system_dirs=None):
     """Hardened walk: symlinks and Windows junctions/mount-point reparse points
     are never followed (a linked/junction scan root is skipped), only regular
     non-empty files are listed (plus --min-size / --quarantine exclusion), and
     each directory identity is visited once per root (loop/bind-alias guard).
     A Google Takeout trash folder is pruned (recorded in `trash_dirs`) unless
-    `include_takeout_trash` is true.
+    `include_takeout_trash` is true. System/recycle/snapshot folders are always
+    pruned (recorded in `system_dirs`) and reported as skipped (#646).
     Freshness (min_age) and cloud placeholders are NOT decided here: they wait
     for the WHOLE capture unit gate after build_units (see main), so a young
     Live video or sidecar still holds back its still - never just itself.
@@ -258,6 +259,13 @@ def walk(roots, min_age=None, min_size=0, exclude=(), include_takeout_trash=Fals
             rf = os.path.realpath(full)
             if any(ml.path_inside(rf, e) for e in excl):
                 skipped.append((full, "inside --quarantine (scan output, not media)"))
+                return True
+            if ml.is_system_dir_name(sub):
+                if system_dirs is not None:
+                    system_dirs.append({
+                        "path": full, "name": sub,
+                        "files": ml.count_dir_files(full, ml.MEDIA_EXT)})
+                skipped.append((full, ml.SYSTEM_DIR_REASON))
                 return True
             if ml.is_takeout_trash_dir(full, root):
                 if trash_dirs is not None:
@@ -3332,10 +3340,12 @@ def _main():
     t0 = _now()
     excl = [a["quarantine"]] if a["quarantine"] else []
     trash_dirs = []
+    system_dirs = []
     files, skipped = walk(a["roots"], a["min_age"], a["min_size"], excl,
                           include_takeout_trash=a["include_takeout_trash"],
-                          trash_dirs=trash_dirs)
+                          trash_dirs=trash_dirs, system_dirs=system_dirs)
     trash_info = ml.takeout_trash_info(trash_dirs, a["include_takeout_trash"])
+    system_info = ml.system_dir_info(system_dirs)
     files = list({f[1]: f for f in files}.values())  # a reference nested in a root is walked twice
     units, tq = build_units(files)
     units.sort(key=pathkey)  # no dependence on walk order
@@ -4180,6 +4190,8 @@ def _main():
         plan["scan_options"]["include_takeout_trash"] = True
     if trash_info["folders"]:
         plan["takeout_trash"] = trash_info
+    if system_info["folders"]:
+        plan["system_dirs"] = system_info
     if a["incremental"]:
         # Complete outputs, like a full run: only new/modified units were
         # hashed at full cost, the rest came from the journal/cache.
@@ -4283,6 +4295,9 @@ def _main():
     tt_line = ml.takeout_trash_line(trash_info)
     if tt_line:
         lines.append(tt_line)
+    system_line = ml.system_dir_line(system_info)
+    if system_line:
+        lines.append(system_line)
     if a["incremental"]:
         # Counts only, never file names (privacy: summary.txt is pasted into PRs).
         inc = plan["scan_options"]["incremental"]

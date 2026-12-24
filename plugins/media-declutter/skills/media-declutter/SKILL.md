@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool; ffmpeg is optional (needed only for the opt-in pixel probe) and local Tesseract OCR is optional (opt-in). macOS, Linux and native Windows with `py -I`.
 metadata:
   author: romualdoag
-  version: "2.0.10"
+  version: "2.0.11"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 

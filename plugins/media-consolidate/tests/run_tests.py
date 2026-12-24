@@ -4762,6 +4762,12 @@ def main():
     print(trash.stdout, end="")
     _report_subprocess_failure("test_takeout_trash.py", trash)
     check(trash.returncode == 0, "Takeout trash scope (#577, test_takeout_trash.py)")
+    sysdirs = subprocess.run([sys.executable, "-I",
+                              os.path.join(ROOT, "tests", "test_system_dirs.py")],
+                             capture_output=True, text=True)
+    print(sysdirs.stdout, end="")
+    _report_subprocess_failure("test_system_dirs.py", sysdirs)
+    check(sysdirs.returncode == 0, "System dirs (#646, test_system_dirs.py)")
     minskip = subprocess.run([sys.executable, "-I",
                               os.path.join(ROOT, "tests", "test_min_age_skip.py")],
                              capture_output=True, text=True)

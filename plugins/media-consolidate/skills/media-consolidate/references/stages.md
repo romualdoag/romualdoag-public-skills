@@ -95,6 +95,10 @@ root) via `--backup-dir`/`MEDIA_CONSOLIDATE_STATE`, and the replace log
 records the absolute backup path. Global undo runs repair last (first stage
 of the pipeline): `repair_batch.py` (sibling skill media-repair) undo deletes only the `_fixed` files its
 journal created whose SHA-256 still matches, refusing modified outputs.
+System folders (#646): every walk and archive intake skips `#recycle`, `@Recycle`, `#snapshot`,
+`@Recently-Snapshot`, `$RECYCLE.BIN`, `System Volume Information` and `lost+found` case-insensitively
+(same shared list as the sibling scans); counts appear in the intake/repair summary and plan.
+
 Repair backups (#575): every walk skips a folder named exactly `media-repair-backup/`
 (backups written by `replace_original.py` (sibling skill media-repair) next to a replaced original), so those
 broken originals are never diagnosed again or ingested by a later stage. The

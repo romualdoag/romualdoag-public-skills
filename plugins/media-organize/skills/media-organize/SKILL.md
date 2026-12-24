@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool; ffmpeg/ffprobe for date recovery (ffmpeg-full for OCR). scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.10"
+  version: "2.0.11"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -144,11 +144,11 @@ Sensitive material (made by `media-sensitive`):
   unit gets it (`.nsfw.jpg.json` for Takeout json). The marker never affects the date,
   sequence numbers or collision checks; undo restores the exact original names.
 - Everything under a `_sensivel/` folder is SKIPPED by default (counted in `summary.txt`).
-  A folder named exactly `media-repair-backup/` (backups of replaced originals) is always
-  skipped too, never counted or planned. A Google Takeout trash folder (`Takeout/Google Fotos/Lixeira` or
-  `Google Photos/Trash`, localized) is skipped by default and counted in `summary.txt`; `--include-takeout-trash`
-  organises it too. `--include-sensitive` organises `_sensivel/` into `DEST/_sensivel/YYYY/` (undated:
-  `DEST/_sensivel/_revisar/`), keeping the segregation. `_sensivel/_quarentena/` is never
+  A folder named exactly `media-repair-backup/` (backups of replaced originals) is always skipped too, never counted or planned.
+  System/recycle/snapshot folders (`#recycle`, `@Recycle`, `#snapshot`, `@Recently-Snapshot`, `$RECYCLE.BIN`,
+  `System Volume Information`, `lost+found`) are always skipped case-insensitively and counted in `summary.txt`.
+  A Google Takeout trash folder (`Takeout/Google Fotos/Lixeira` or `Google Photos/Trash`, localized) is skipped by default and counted in `summary.txt`; `--include-takeout-trash`
+  organises it too. `--include-sensitive` organises `_sensivel/` into `DEST/_sensivel/YYYY/` (undated: `DEST/_sensivel/_revisar/`), keeping the segregation. `_sensivel/_quarentena/` is never
   touched. Ask the user before using the flag.
 
 Read `PLAN_DIR/summary.txt` with the user: status counts, date sources, sequence suffixes, target years, skipped files, warnings. If it has a min-age WARNING (files still changing, `skipped_recent.txt` lists their paths and wait_until), tell the user which count is left out and wait until the printed time before re-scanning. Long phases report incremental progress on stderr (`[scan 2/6 exiftool 34/120]`, `[apply 2/2 copy 7/12 0.4/2.1 GB]`): counts only, never file names. Runs with fewer than 200 files stay silent unless `MEDIA_ORGANIZE_PROGRESS=1`; stdout and all written files are byte-identical either way. A `[<phase> still working Ns]` heartbeat ticks while a single slow step (one exiftool chunk, one heavy row) runs with no count progress (same gate; `MEDIA_ORGANIZE_HEARTBEAT_S` overrides the 30 s interval). `apply.py`, `recover_dates.py` and `undo.py` take `--jobs N` (threads over groups/rows; default: CPUs, 1 = serial): results are collected in plan order and writes stay serial, so outputs are identical for any N (except wall-clock `time` stamps).

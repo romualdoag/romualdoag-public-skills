@@ -583,7 +583,7 @@ def is_placeholder(st):
 
 
 def walk(roots, backup_name, include_excluded=False, include_takeout_trash=False,
-         trash_dirs=None):
+         trash_dirs=None, system_dirs=None):
     """Yield (root_idx, root_abs, kind, abs_path); kind is 'file' or 'photoslibrary'.
     Never follows symlinks/junctions (a link/kernel-junction root is refused, not
     descended into; the shared walk helper also prunes by directory identity so
@@ -591,7 +591,9 @@ def walk(roots, backup_name, include_excluded=False, include_takeout_trash=False
     *.photoslibrary (reported once); a root inside a bundle is refused.
     The configured backup folder and DEFAULT_EXCLUDED_DIRS (case-insensitive) are
     skipped unless include_excluded is True. A Google Takeout trash folder is
-    pruned (recorded in `trash_dirs`) unless include_takeout_trash is True."""
+    pruned (recorded in `trash_dirs`) unless include_takeout_trash is True.
+    System/recycle/snapshot folders are always pruned and recorded in
+    `system_dirs` (#646)."""
     for i, root in enumerate(roots):
         root = os.path.abspath(root)
         ml.refuse_if_photos_library(root, what="scan root")
@@ -602,6 +604,12 @@ def walk(roots, backup_name, include_excluded=False, include_takeout_trash=False
                 full = os.path.join(d, x)
                 if x.lower().endswith(".photoslibrary"):
                     yield i, root, "photoslibrary", full
+                elif ml.is_system_dir_name(x):
+                    if system_dirs is not None:
+                        system_dirs.append({
+                            "path": full, "name": x,
+                            "files": ml.count_dir_files(full, ml.MEDIA_EXT)})
+                    continue
                 elif x in SKIP_DIRS or x.startswith("."):
                     continue
                 elif ml.is_takeout_trash_dir(full, root):
@@ -871,11 +879,13 @@ def scan(a):
 
     with _phase(prog, "scan 1/4 walk"):
         trash_dirs = []
+        system_dirs = []
         entries = sorted(walk(roots, st["backup_dir"], st["include_excluded"],
                               include_takeout_trash=a.include_takeout_trash,
-                              trash_dirs=trash_dirs),
+                              trash_dirs=trash_dirs, system_dirs=system_dirs),
                          key=lambda e: (e[0], nfc(os.path.relpath(e[3], e[1]))))
         trash_info = ml.takeout_trash_info(trash_dirs, a.include_takeout_trash)
+        system_info = ml.system_dir_info(system_dirs)
     if prog:
         n_files = sum(1 for _i, _r, k, _p in entries if k == "file")
         _stderr("[scan 1/4] walk: %d entries (%d files)" % (len(entries), n_files))
@@ -1358,6 +1368,8 @@ def scan(a):
             "roots": roots, "references": refs, "items": items}
     if trash_info["folders"]:
         plan["takeout_trash"] = trash_info
+    if system_info["folders"]:
+        plan["system_dirs"] = system_info
     if incremental:
         # Complete outputs, like a full run: only new/modified units were
         # probed at full cost, the rest came from the journal/cache.
@@ -1692,6 +1704,9 @@ def summary_lines(plan, after_apply=False, terminal=None):
     tt_line = ml.takeout_trash_line(plan.get("takeout_trash"))
     if tt_line:
         lines += [tt_line]
+    system_line = ml.system_dir_line(plan.get("system_dirs"))
+    if system_line:
+        lines += [system_line]
     if s.get("exclude_list") and s.get("exclude_list_unmatched"):
         lines += ["WARNING: %d --exclude-list entrie(s) matched nothing "
                   "(see plan.json settings exclude_list_unmatched)" % s["exclude_list_unmatched"]]

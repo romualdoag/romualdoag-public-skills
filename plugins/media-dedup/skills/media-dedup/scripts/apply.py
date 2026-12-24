@@ -124,6 +124,32 @@ def _journal_write(jf, rec):
         pass
 
 
+def system_dir_below_roots(path, roots):
+    """System-folder component of `path` below a scanned root (#646).
+
+    A plan explicitly rooted inside a system folder (e.g. a mounted snapshot
+    path passed as the scan root) is not treated as a library copy inside that
+    folder; only descendants of the scanned roots are refused as keepers.
+    """
+    if not roots:
+        return ml.system_dir_hit(path)
+    forms = (os.path.abspath(path), os.path.realpath(path))
+    for r in roots:
+        root_forms = (os.path.abspath(r), os.path.realpath(r))
+        for root in root_forms:
+            for form in forms:
+                try:
+                    rel = os.path.relpath(form, root)
+                except ValueError:
+                    continue
+                if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+                    continue
+                hit = ml.system_dir_in_path(rel)
+                if hit:
+                    return hit
+    return None
+
+
 def keeper_location(path, roots, refs):
     """(label, kind) of the keeper path relative to scanned roots/reference folders."""
     for r in refs:
@@ -192,6 +218,11 @@ def exact_delete_units(plan, refs):
             continue
         km = keepers[0]
         keeper = km["path"]
+        hit = system_dir_below_roots(keeper, roots)
+        if hit:
+            problems.append("keeper is inside a system/recycle/snapshot folder (%s): %s"
+                            % (hit, keeper))
+            continue
         loc_label, loc_kind = keeper_location(keeper, roots, refs)
         if loc_kind == "outside":
             fallback.append((gi, "keeper is outside scanned roots/reference folders: %s"
@@ -253,6 +284,10 @@ def preflight_exact_deletes(units, plan, refs):
         for role, p in u["keeper_files"]:
             if ml.photos_library_hit(p):
                 problems.append("refusing a Photos library path: %s" % p)
+        hit = system_dir_below_roots(keeper, plan.get("roots") or [])
+        if hit:
+            problems.append("keeper is inside a system/recycle/snapshot folder (%s): %s"
+                            % (hit, keeper))
         # keeper must exist as a regular file and still match the plan
         if not _regular_file(keeper):
             problems.append("keeper is missing or not a regular file: %s" % keeper)
@@ -1126,6 +1161,10 @@ def analyse_group(gi, g, plan, refs, qdir, live, already_moved=None):
     if len(keepers) != 1:
         problems.append("group has no single keeper in the plan")
     for k in keepers:
+        hit = system_dir_below_roots(k["path"], plan.get("roots") or [])
+        if hit:
+            problems.append("keeper is inside a system/recycle/snapshot folder (%s): %s"
+                            % (hit, k["path"]))
         why = check_file(k["path"], manifest)
         if why:
             problems.append("keeper problem, group refused: " + why)

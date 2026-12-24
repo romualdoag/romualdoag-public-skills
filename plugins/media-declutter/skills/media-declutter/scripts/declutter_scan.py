@@ -64,7 +64,7 @@ import medialib as ml  # noqa: E402
 import pixels as px  # noqa: E402
 import textclass as tc  # noqa: E402
 
-VERSION = "2.0.10"
+VERSION = "2.0.11"
 PLAN_SCHEMA = 1
 OUT_FILES = ("plan.json", "review.csv", "report.html", "summary.txt")
 REVIEW_HEADER = ["path", "class", "subclass", "reasons", "origin",

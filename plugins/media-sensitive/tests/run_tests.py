@@ -3584,6 +3584,12 @@ def run(work):
     trash = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", "test_takeout_trash.py")],
                            capture_output=True, text=True)
     print(trash.stdout, end="")
+    sysdirs = subprocess.run([sys.executable, "-I",
+                              os.path.join(ROOT, "tests", "test_system_dirs.py")],
+                             capture_output=True, text=True)
+    print(sysdirs.stdout, end="")
+    check("System dirs (#646, test_system_dirs.py)", sysdirs.returncode == 0,
+          sysdirs.stderr[-500:])
     check("Takeout trash scope (#577, test_takeout_trash.py)", trash.returncode == 0,
           trash.stderr[-500:])
     for _fname, _label in (("test_vit_gpu_609.py", "SENS-VIT-GPU (#609, test_vit_gpu_609.py)"),
