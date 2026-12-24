@@ -226,6 +226,9 @@ def main(argv=None):
             print("%-26s %s" % (m["name"], "ok" if ok else "NOT READY: " + why))
             bad += 0 if ok else 1
         if bad:
+            if any(m.get("export") for m in chosen):
+                print("Export-only entries are produced locally: after user consent run "
+                      "python3 -I scripts/export_graded_models.py --only NAME --yes")
             print("Missing/invalid models. Run without --offline to download them "
                   "(ask the user first): python3 -I %s" % os.path.abspath(__file__))
         return 1 if bad else 0
@@ -241,12 +244,18 @@ def main(argv=None):
                       "an unverified file." % m["name"])
                 return 1
             print("WARNING %s: downloading WITHOUT integrity pin (--allow-unpinned)" % m["name"], file=sys.stderr)
-        if not m.get("urls"):
-            print("REFUSED %s: no download URL" % m["name"])
-            return 1
         ok, _ = cached_ok(mdir, m) if m.get("sha256") else (False, "")
-        if not ok:
-            todo.append(m)
+        if ok:
+            continue
+        if not m.get("urls"):
+            if m.get("export"):
+                print("REFUSED %s: no hosted ONNX; export it locally from the pinned "
+                      "safetensors with scripts/export_graded_models.py (after consent)"
+                      % m["name"])
+            else:
+                print("REFUSED %s: no download URL" % m["name"])
+            return 1
+        todo.append(m)
     if not todo:
         print("All selected models are already cached and verified in %s" % mdir)
         return 0

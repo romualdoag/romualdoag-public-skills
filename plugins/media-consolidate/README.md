@@ -5,7 +5,7 @@ Skill portável (Agent Skills / `SKILL.md`) que consolida várias pastas
 única biblioteca `DESTINO/AAAA/AAAA-MM-DD_HHMMSS.ext`, rodando as skills irmãs
 numa ordem fixa com uma parada para você aprovar antes de cada etapa.
 
-**Estado (2.0.7):** pipeline completo (init, doctor, scan, dry-run com token, apply,
+**Estado (2.0.8):** pipeline completo (init, doctor, scan, dry-run com token, apply,
 report e undo global), com testes sintéticos.
 
 > English: one entry point that consolidates photo/video dumps into a single

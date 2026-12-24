@@ -100,9 +100,11 @@ def test_registry():
           == "bdc941491cd09ae75c5f40b038a5cd64482fa4e2b5297747323c5cda31303920"
           and entries.get("falconsai-nsfw-int8-onnx", {}).get("size") == 87333629)
     fp = entries.get("freepik-nsfw-detector", {})
-    check("612 Freepik is recorded as no ONNX (not runnable)",
-          fp.get("status") == "no-onnx" and fp.get("default") is False
-          and "MIT" in fp.get("licence", ""))
+    check("612 Freepik is recorded as an export-only ONNX candidate (#626)",
+          fp.get("status") == "ready" and fp.get("default") is False
+          and "MIT" in fp.get("licence", "")
+          and isinstance(fp.get("export"), dict) and not fp.get("urls")
+          and isinstance(fp.get("sha256"), str) and len(fp.get("sha256", "")) == 64)
     nn = entries.get("nudenet-640m-borderline", {})
     check("612 NudeNet 640m is borderline-only, AGPL-3.0 and not downloadable",
           nn.get("status") == "planned" and "AGPL-3.0" in nn.get("licence", "")
@@ -151,7 +153,7 @@ def test_cli_refusals(work):
     check("612 unknown flag exits 2", r.returncode == 2, r.stderr[-200:])
     r = sh([sys.executable, "-I", os.path.join(SCRIPTS, "fetch_models.py"),
             "--manifest", REGISTRY, "--only", "freepik-nsfw-detector", "--yes", "--offline"])
-    check("612 fetch_models refuses the no-ONNX Freepik entry (exit 1)",
+    check("612 fetch_models refuses the export-only Freepik entry (exit 1)",
           r.returncode == 1, (r.stdout + r.stderr)[-300:])
     r = sh([sys.executable, "-I", os.path.join(SCRIPTS, "fetch_models.py"),
             "--manifest", REGISTRY, "--list"])

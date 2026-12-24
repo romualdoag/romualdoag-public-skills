@@ -5,7 +5,7 @@ baixo valor numa biblioteca de fotos/vídeos - capturas de tela, gravações de
 tela e, em camadas futuras, conversas, cards/memes, anúncios e vídeos
 encaminhados - **sem mover, colocar em quarentena ou apagar nada**.
 
-**Estado (2.0.7):** varredura somente leitura baseada em metadados
+**Estado (2.0.8):** varredura somente leitura baseada em metadados
 (scan core); revisão/apply e quarentena em cartões próprios.
 
 > English: read-only scan that lists low-value photo/video candidates using

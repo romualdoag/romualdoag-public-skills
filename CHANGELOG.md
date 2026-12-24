@@ -4,6 +4,41 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.8] - 2026-12-23
+
+Classificadores graduados opt-in no media-sensitive (#626); os sete plugins
+passam a **2.0.8**. Quem já tem os plugins instalados precisa atualizar (veja
+"Como atualizar" no [README](README.md)); o Claude Code só troca os arquivos
+instalados quando o número da versão muda.
+
+### Adicionado
+
+- **media-sensitive** - classificadores graduados sem ONNX como passes extras
+  opt-in no `review` (#626): `freepik-nsfw-detector` (MIT, EVA02-base 448 px,
+  4 níveis; score = P(medium)+P(high), `low` sugestivo fora) e
+  `lukejacob-nsfw-detector` (Apache-2.0, ViT-B/16 224 px, 5 classes; score =
+  P(hentai)+P(porn), `sexy` fora). `scripts/export_graded_models.py` é o export
+  local reproduzível e consentido: baixa config+safetensors pinados do HF,
+  confere SHA-256/tamanho, exporta ONNX opset 17 no ambiente fixado
+  (Linux x86_64, Python 3.13, torch 2.6.0+cpu, transformers 4.48.1, timm 1.0.15,
+  safetensors 0.5.3, onnx 1.24.0, onnxruntime 1.32.0, numpy 2.5.5), valida inferência sintética e
+  confere o pin do ONNX exportado
+  (`freepik` 358.241.262 B `f2fd5ce8…af3805e`, fonte 172.725.672 B
+  `024a9d48…8fdaa7ab`; `lukejacob` 343.357.620 B `9379dd3b…5069e79`, fonte
+  343.233.204 B `54d25f4f…610fa1f`); os pesos nunca vão para o repo.
+  `fetch_models.py` recusa os dois (sem ONNX hospedado) e `bakeoff.py`/
+  `tiebreak.py` apontam para o exportador. Agreement report em 6 fixtures
+  sintéticas (sem rótulos do dono): Freepik concorda 5/6 buckets com Falconsai
+  int8 e Owen-s (MAE 0,0367/0,1315), Luke 5/6 com Owen-s (MAE 0,1421);
+  inferência CPU mediana 1628,6 ms/img (Freepik) e 227,7 ms/img (Luke).
+  Decisão em `references/model-bakeoff.md`: ambos adotados como passes
+  experimentais opt-in, default off, tiers e quórum 75% inalterados; se
+  encolhem o `unsure` real fica PENDENTE de rótulos do dono (nenhum número
+  fabricado), descartando o que não encolher sem novos misses. Testes CI-safe
+  em `plugins/media-sensitive/tests/test_models_626.py`.
+- **Bump de versão** - os sete plugins passam a **2.0.8** (shared alterado);
+  `shared/review_ui.py` sincronizado nas cópias e com `VERSION` 2.0.8.
+
 ## [2.0.7] - 2026-12-23
 
 Correções de estado/cache e recuperação segura com o filesystem mudando ou

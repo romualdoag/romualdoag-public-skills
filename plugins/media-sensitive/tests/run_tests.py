@@ -3598,7 +3598,9 @@ def run(work):
                             "SENS-TIEBREAK-MARQO (#621 #623, test_tiebreak_621_623.py)"),
                            ("test_models_624_625.py",
                             "SENS-MODEL-OWENELLIOTT+FALCONSAI (#624 #625, "
-                            "test_models_624_625.py)")):
+                            "test_models_624_625.py)"),
+                           ("test_models_626.py",
+                            "SENS-MODEL-GRADED (#626, test_models_626.py)")):
         _proc = subprocess.run([sys.executable, "-I", os.path.join(ROOT, "tests", _fname)],
                                capture_output=True, text=True)
         print(_proc.stdout, end="")

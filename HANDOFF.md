@@ -14,11 +14,18 @@ libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
 
-**Release 2.0.7 (2026-12-23):** all seven skills are at 2.0.7: shared cache on
-Windows uses the NTFS ChangeTime and degrades to no-cache on SQLite errors (#649);
-media-organize/media-repair undo keeps records armed (non-zero) when the library
-root/target is missing, pending records carry SHA-256 and a foreign target is left
-alone (#654). The 2.0.6 release fixed shared `medialib` path safety -
+**Release 2.0.8 (2026-12-23):** all seven skills are at 2.0.8: media-sensitive
+graded classifiers without published ONNX as opt-in extra review passes (#626:
+Freepik MIT / LukeJacob2023 Apache-2.0 exported locally by
+`export_graded_models.py` from pinned safetensors in a pinned
+torch/transformers/timm env, source + exported ONNX hashes pinned, consent
+before download, weights never in repo; graded scores P(medium)+P(high) and
+P(hentai)+P(porn); synthetic-fixture agreement report, decision experimental
+opt-in default off, real `unsure` shrink PENDING owner labels). The 2.0.7 release
+kept shared cache on Windows using the NTFS ChangeTime and degrading to no-cache
+on SQLite errors (#649), and media-organize/media-repair undo keeps records armed
+(non-zero) when the library root/target is missing, pending records carry SHA-256
+and a foreign target is left alone (#654). The 2.0.6 release fixed shared `medialib` path safety -
 `no_replace_rename` keeps `dst` when `unlink(src)` removes src and still raises, no
 plain overwriting `os.rename` fallback on POSIX (ENOTSUP fail-closed), Windows
 no-hard-links errors 1/50 use the fallback in dedup/sensitive/repair (#647);

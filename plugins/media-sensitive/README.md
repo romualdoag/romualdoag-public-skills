@@ -3,7 +3,7 @@
 Varredura **local e somente-leitura** que sinaliza fotos e vídeos com possível conteúdo sexual
 adulto, para você revisar antes de compartilhar, exportar ou reimportar uma biblioteca.
 
-**Estado (2.0.7 + S-TIE2 #177):** scan (S02) + aplicar/desfazer (S03) + tie-break
+**Estado (2.0.8 + S-TIE2 #177):** scan (S02) + aplicar/desfazer (S03) + tie-break
 opt-in (S06) + `review_app` local (S-LABEL #143; `labels.csv` vale no apply desde
 S-LABEL2 #178) + `--dense` (S07) + `--jobs` (S-PAR #140) + resume por `units.jsonl`
 (S-RESUME #146). Regra atual: `sensivel` só com os dois modelos de acordo; `revisar`
@@ -76,7 +76,8 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   coletar rótulos e recalibrar é passo do dono. Detalhes: `references/calibration.md`.
 - **Bakeoff experimental de segunda opinião (#612):** `scripts/bakeoff.py` +
   `scripts/bakeoff_models.json` medem tamanho, SHA-256 fixado, licença e latência
-  CPU (e GPU via `--provider` quando disponível) de modelos ONNX candidatos (Marqo, OwenElliott, Falconsai; Freepik sem ONNX;
+  CPU (e GPU via `--provider` quando disponível) de modelos ONNX candidatos (Marqo, OwenElliott, Falconsai;
+  Freepik e LukeJacob2023 exportados localmente de safetensors pinados via `export_graded_models.py`;
   NudeNet 640m AGPL-3.0 só borderline; VLM local opcional só re-rank de `review`, nunca
   auto-clear) em fixtures sintéticas; `--score-paths`/`--scores-out` alimentam o
   `eval_review.py --second-scores` quando houver rótulos. Nenhum candidato muda o
@@ -105,7 +106,12 @@ sempre pergunta o que fazer (renomear com `.nsfw` = sugestão pré-selecionada, 
   sensitive e SFW como safe; `xs` mantido após critério/medição em fixtures) e
   `falconsai-nsfw-int8-onnx`/`falconsai-nsfw-fp32-onnx` (base Apache-2.0,
   conversão com licença não confirmada, experimental; int8 só em CPU, GPU exige
-  fp32 ou recusa com aviso). `tiebreak.json`, `summary.txt` e `report.html`
+  fp32 ou recusa com aviso), e os classificadores graduados `freepik-nsfw-detector`
+  (MIT, 4 níveis; score = P(medium)+P(high)) e `lukejacob-nsfw-detector`
+  (Apache-2.0, 5 classes; score = P(hentai)+P(porn)), sem ONNX publicado:
+  `scripts/export_graded_models.py` baixa o safetensors pinado após consentimento,
+  exporta ONNX no ambiente fixado e confere os hashes (pesos ficam no cache local,
+  nunca no repo; #626). `tiebreak.json`, `summary.txt` e `report.html`
   trazem concordância cross-tab entre passes; `--labels` reporta precision/miss
   rate por bucket e por passe. Grava score e bucket advisory
   (`likely_safe`/`unsure`/`likely_sensitive`) em `report.csv`/`report.html`/`review.csv`;
@@ -125,6 +131,7 @@ python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/tiebreak.py --
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/tiebreak.py --out ~/relatorio --tiebreak-model owenelliott-safety-s-onnx --only-unsure
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/eval_review.py --plan ~/relatorio/plan.json --labels labels.csv
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/bakeoff.py --list
+python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/export_graded_models.py --list
 python3 -I plugins/media-sensitive/skills/media-sensitive/scripts/learn_review.py --plan ~/relatorio/plan.json --labels labels.csv --train --model-out learn-model.json
 python3 -I plugins/media-sensitive/tests/run_tests.py
 ```
