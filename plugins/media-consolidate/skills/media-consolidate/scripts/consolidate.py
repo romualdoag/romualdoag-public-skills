@@ -24,12 +24,12 @@ Usage:
                           [--dry-run] [--confirm TOKEN] [--quiet]
   consolidate.py report   --state STATE [--shareable]
 
-Stages: intake -> repair -> dedup (+social-stamp sub-step) -> organize -> convert -> sensitive.
-Optional stage (opt-in at init with --with-declutter, default off): declutter
-runs last, after sensitive, so media-sensitive flags/markers and `_sensivel/`
-are already in place and its review galleries never show unflagged sensitive
-units; it only moves owner-approved `junk` labels to `_declutter/` (or the
-explicit delete option with its own dry-run token).
+Stages: intake -> repair -> dedup (+social-stamp sub-step) -> organize -> sensitive
+-> declutter (optional) -> convert (#667: convert runs after sensitive and
+declutter so files those stages quarantine/move out are never encoded or backed
+up; sensitive still runs before declutter). Optional declutter (opt-in at init
+with --with-declutter, default off) only moves owner-approved `junk` labels to
+`_declutter/` (or the explicit delete option with its own dry-run token).
 The dedup stage also runs media-dedup's social_scan/social_apply (confirmed
 tiers only by default; `likely` rows are listed for review, never moved) and the
 global undo chains social_undo.py for it (--no-social opts the stage out).
@@ -67,7 +67,7 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
 TOOL = "media-consolidate"
-VERSION = "2.0.13"
+VERSION = "2.0.14"
 SCHEMA = 1
 # vendored shared helpers (tools/sync_shared.py keeps the copy identical to
 # shared/medialib.py); guarded so a missing copy degrades to no progress lines
@@ -80,23 +80,26 @@ except ImportError:  # pragma: no cover
 # (the WSL launcher) before PATH, running the sibling doctors under the wrong shell.
 BASH = shutil.which("bash") or "bash"
 
-STAGES = ["intake", "repair", "dedup", "organize", "convert", "sensitive", "declutter"]
-# Optional stages are opt-in at init (--with-declutter) and absent form default
+STAGES = ["intake", "repair", "dedup", "organize", "sensitive", "declutter", "convert"]
+# Optional stages are opt-in at init (--with-declutter) and absent from default
 # flows, which stay byte-identical to the pre-declutter pipeline. When present
-# declutter runs last: media-sensitive flags win before its galleries.
+# declutter runs after sensitive (never in its galleries) and before convert
+# (its quarantined files are not converted).
 OPTIONAL_STAGES = {"declutter"}
-# #519 (owner decision 2026-12-20): convert runs before sensitive (sensitive is
-# the heaviest stage and runs last). State files carry this marker so a run
-# created with the old order (sensitive -> convert) is refused, never reordered.
-STAGE_ORDER = "convert-before-sensitive"
+# #667 (owner decision 2026-12-24, reverses #519): convert runs AFTER sensitive
+# and declutter, so files quarantined/moved out by them are never converted or
+# backed up (time and local disk saved). State files carry this marker so a run
+# created with the old order (convert-before-sensitive) is refused with a clear
+# message, never reordered midway.
+STAGE_ORDER = "sensitive-before-convert"
 PLAN_SUBDIR = {
     "intake": "00-intake",
     "repair": "01-repair",
     "dedup": "02-dedup",
     "organize": "03-organize",
-    "convert": "04-convert",
-    "sensitive": "05-sensitive",
-    "declutter": "06-declutter",
+    "sensitive": "04-sensitive",
+    "declutter": "05-declutter",
+    "convert": "06-convert",
 }
 # Social-stamp (issue #290) runs as a SUB-STEP of the dedup stage, not as its own
 # stage (no renumbering of plans/NN-*, no new STAGES entry): the scripts live
@@ -275,13 +278,18 @@ def _normalize_intake_inplace(state):
 
 
 def _check_state_order(state):
-    """#519 item 5: refuse state files created with the old stage order."""
+    """#519/#667 item 5: refuse state files created with another stage order."""
     order = state.get("stage_order")
     if order == STAGE_ORDER:
         return
-    eprint("this state was created with an older stage order (sensitive before "
-           "convert); finish it with the previous media-consolidate version or "
-           "start a new state - refusing to reorder a run midway (#519)")
+    if order == "convert-before-sensitive":
+        eprint("this state was created with an older stage order (convert before "
+               "sensitive); finish it with the previous media-consolidate version or "
+               "start a new state - refusing to reorder a run midway (#667)")
+    else:
+        eprint("this state was created with an older stage order (or none); finish it "
+               "with the previous media-consolidate version or start a new state - "
+               "refusing to reorder a run midway (#667)")
     sys.exit(EXIT_USAGE)
 
 
@@ -7011,12 +7019,14 @@ def _video_ext_set():
 
 
 def backup_warning(state):
-    """#519 side effect 1: counts-only warning for unmarked originals.
+    """#667: safeguard when a flagged video was converted without its marker.
 
-    Convert runs before sensitive now, so an original it backed up can still
-    carry no .nsfw marker. The backup lives outside DEST (the only root the
-    sensitive scan reads). Returns None unless a flagged video's converted
-    target has an original in the convert backup; never includes paths.
+    Sensitive runs BEFORE convert now, so a flagged video that survives into
+    convert is the `.nsfw` rename disposition: the marker must stay in the
+    converted target name and in the backup original. This counts-only warning
+    fires only when a converted output/backup recorded for a sensitive unit
+    lost the `.nsfw` marker (a regression, never silent). Returns None in the
+    normal case; never includes paths.
     """
     cconv = _read_jsonl_records(os.path.join(plan_dir(state, "convert"),
                                              "journal.jsonl"))
@@ -7031,16 +7041,19 @@ def backup_warning(state):
     for r in cconv:
         if r.get("id") is not None:
             last[r["id"]] = r
-    targets = {}
+    by_src = {}
     for r in last.values():
         if r.get("op") != "convert" or r.get("status") != "done":
             continue
-        backup = r.get("backup")
-        target = r.get("target") or r.get("src")
-        if not backup or not target or not os.path.isfile(backup):
+        src = r.get("src")
+        if not src:
             continue
-        targets[_norm_path_key(target)] = backup
-    if not targets:
+        backup = r.get("backup")
+        target = r.get("target") or src
+        if not backup or not os.path.isfile(backup):
+            continue
+        by_src[_norm_path_key(src)] = {"backup": backup, "target": target}
+    if not by_src:
         return None
     # Live sensitive apply records (newest wins per dst, undo/purge clears).
     live = {}
@@ -7058,18 +7071,31 @@ def backup_warning(state):
         ext = os.path.splitext(src or dst)[1].lower()
         if ext not in vex:
             continue
-        backup = targets.get(_norm_path_key(src))
-        if not backup:
-            continue
+        conv = None
+        for cand in (dst, src):
+            if cand and _norm_path_key(cand) in by_src:
+                conv = by_src[_norm_path_key(cand)]
+                break
+        if not conv:
+            continue  # moved/quarantined out of the year folders: not converted
+        if _has_nsfw_marker(os.path.basename(conv["target"])) \
+                and _has_nsfw_marker(os.path.basename(conv["backup"])):
+            continue  # marker preserved in output and backup: expected zero-work path
         units.add(r.get("unit") or src)
-        backups.add(_norm_path_key(backup))
+        backups.add(_norm_path_key(conv["backup"]))
     if not backups:
         return None
     return {"flagged_videos": len(units), "backup_originals": len(backups),
-            "message": ("media-convert-backup may hold originals of flagged videos "
-                        "without the sensitive marker (%d flagged video(s), %d original(s) "
-                        "in the backup); the backup is outside DEST and was not "
-                        "scanned by media-sensitive" % (len(units), len(backups)))}
+            "message": ("media-convert-backup holds original(s) of flagged videos whose "
+                        "converted output/backup lost the sensitive marker (%d flagged "
+                        "video(s), %d original(s))" % (len(units), len(backups)))}
+
+
+def _has_nsfw_marker(name):
+    if ml is not None and hasattr(ml, "has_nsfw_marker"):
+        return bool(ml.has_nsfw_marker(name))
+    low = str(name or "").lower()
+    return ".nsfw." in low or low.endswith(".nsfw")
 
 
 def _dir_usage(path):
@@ -7314,9 +7340,10 @@ def cmd_report(args):
                       if stage_in_flow(state, s)}}
     rep["journals"] = {}
     for stage, sub in (("repair", "01-repair"), ("dedup", "02-dedup"),
-                       ("organize", "03-organize"), ("convert", "04-convert"),
-                       ("sensitive", "05-sensitive"),
-                       ("declutter", "06-declutter")):
+                       ("organize", "03-organize"),
+                       ("sensitive", PLAN_SUBDIR["sensitive"]),
+                       ("declutter", PLAN_SUBDIR["declutter"]),
+                       ("convert", PLAN_SUBDIR["convert"])):
         if not stage_in_flow(state, stage):
             continue
         pdir = os.path.join(state_dir, "plans", sub)
@@ -7332,9 +7359,9 @@ def cmd_report(args):
             if os.path.isfile(cand):
                 rep["journals"].setdefault(stage, []).append(
                     os.path.join("plans", sub, name))
-    undo_chain = ("declutter (optional) -> " if "declutter" in state.get("stages", {}) else "")
-    rep["undo"] = ("undo --to STAGE reverses " + undo_chain +
-                   "sensitive -> convert -> organize -> dedup "
+    undo_chain = "declutter (optional) -> " if "declutter" in state.get("stages", {}) else ""
+    rep["undo"] = ("undo --to STAGE reverses convert -> " + undo_chain +
+                   "sensitive -> organize -> dedup "
                    "-> repair (the dedup step also restores _social_stamp/ via "
                    "social_undo.py; repair is last, its journal removes only the "
                    "*_fixed.* files it created)")
@@ -7400,19 +7427,37 @@ def _release_paths_bytes(paths):
     return total
 
 
-def _organize_moves(state):
-    """{norm(src): dst} from the organize journal (apply arms, undo disarms)."""
+def _journal_moves(path):
+    """{norm(src): dst} from one journal (apply arms, undo/purge disarm)."""
     moves = {}
-    for r in _read_jsonl_records(undo_journal_path(state, "organize")):
+    for r in _read_jsonl_records(path):
         act = r.get("action")
         if act == "apply" and r.get("src") and r.get("dst"):
+            # #668 review: declutter journals write an intent record (status
+            # "moving") before the move; skip it when the destination was
+            # never created (orphan intent after a kill), otherwise keep it.
+            if r.get("status") == "moving" and not os.path.lexists(r["dst"]):
+                continue
             moves[os.path.normcase(os.path.abspath(r["src"]))] = r["dst"]
-        elif act == "undo" and r.get("dst"):
+        elif act in ("undo", "purge") and r.get("dst"):
             gone = os.path.normcase(os.path.abspath(r["dst"]))
             for k, v in list(moves.items()):
                 if os.path.normcase(os.path.abspath(v)) == gone:
                     del moves[k]
     return moves
+
+
+def _organize_moves(state):
+    """{norm(src): dst} from the organize journal (apply arms, undo disarms)."""
+    return _journal_moves(undo_journal_path(state, "organize"))
+
+
+def _resolve_moves(path, moves_list):
+    """Follow a path through successive journals (organize -> sensitive -> declutter)."""
+    cur = path
+    for moves in moves_list:
+        cur = moves.get(os.path.normcase(os.path.abspath(cur)), cur)
+    return cur
 
 
 def _convert_release_view(state):
@@ -7472,7 +7517,11 @@ def _dedup_keeper_entries(state):
     for r in _read_jsonl_records(undo_journal_path(state, "dedup")):
         if r.get("action") == "apply" and r.get("keeper"):
             keepers[r["keeper"]] = r.get("keeper_sha256")
-    moves = _organize_moves(state)
+    # #667 item 3: sensitive/declutter ran before convert, so a keeper renamed
+    # or moved there must still resolve to its pre/current path before convert.
+    moves = [_organize_moves(state),
+             _journal_moves(undo_journal_path(state, "sensitive")),
+             _journal_moves(undo_journal_path(state, "declutter"))]
     latest, rel = _convert_release_view(state)
     by_src = {}
     for rid, rec in latest.items():
@@ -7481,7 +7530,7 @@ def _dedup_keeper_entries(state):
     entries = {}
     for kp in sorted(keepers):
         ksha = keepers[kp]
-        cur = moves.get(os.path.normcase(os.path.abspath(kp)), kp)
+        cur = _resolve_moves(kp, moves)
         conv = by_src.get(os.path.normcase(os.path.abspath(cur)))
         entry = {"path": cur}
         if conv and conv[1].get("status") == "done" and conv[1].get("mode") == "replace":
@@ -7590,17 +7639,18 @@ def _release_argv(state, what, include_warned=False):
 
 
 def _release_sensitive_note(state, what):
-    """#519/#546: explain release while sensitive is applied (never silent)."""
+    """#519/#546/#667: explain release while sensitive is applied (never silent)."""
     if stage_status(state, "sensitive") in ("applied", "applied-with-refusals") \
             or stage_undoable(state, "sensitive"):
-        warn = backup_warning(state)
         if what == "convert-backup":
+            warn = backup_warning(state)
             if warn:
                 print("warning: " + warn["message"]
                       + "; releasing the backup permanently deletes those originals")
             else:
-                print("note: sensitive is applied; releasing the convert backup "
-                      "permanently deletes originals outside DEST that sensitive did not scan")
+                print("note: sensitive is applied and ran before convert; originals in "
+                      "the convert backup were already scanned, and flagged videos keep "
+                      "the .nsfw marker in the converted output and backup")
         else:
             print("note: sensitive is applied; _duplicados is outside DEST and was not "
                   "scanned by sensitive; releasing duplicates permanently deletes files "
@@ -7704,7 +7754,7 @@ def cmd_release(args):
 
 # ----------------------------------------------------------------- undo
 
-UNDO_ORDER = ["declutter", "sensitive", "convert", "organize", "dedup", "repair"]  # strictly reverse
+UNDO_ORDER = ["convert", "declutter", "sensitive", "organize", "dedup", "repair"]  # strictly reverse
 
 
 def undo_argv(state, stage, dry):
@@ -7997,17 +8047,21 @@ def cmd_undo(args):
     if args.dry_run and args.confirm:
         eprint("undo: --dry-run and --confirm exclude each other")
         sys.exit(EXIT_USAGE)
-    # strict reverse order: the optional declutter stage runs last and must be
-    # undone on its own before any earlier stage (out-of-order refusal).
-    if args.to != "declutter" and stage_undoable(state, "declutter"):
+    # #667 item 2: convert now runs AFTER sensitive, so the old refusal is
+    # inverted: undo sensitive is refused while convert is still applied (run
+    # `undo --to convert` first). Undoing convert itself while sensitive is
+    # applied is the normal reverse path and is allowed.
+    if args.to == "sensitive" and stage_undoable(state, "convert"):
+        eprint("undo: convert is applied after sensitive; run `undo --to convert` "
+               "first (refusing to undo sensitive while convert is applied)")
+        sys.exit(EXIT_USAGE)
+    # the optional declutter stage still sits above sensitive/organize/dedup:
+    # undo it on its own before any stage earlier than it (convert sits above
+    # declutter and is undone by its own scope).
+    if args.to != "declutter" and STAGES.index(args.to) <= STAGES.index("declutter") \
+            and stage_undoable(state, "declutter"):
         eprint("undo: declutter is applied after %s; run `undo --to declutter` "
                "first (refusing out-of-order undo to %s)" % (args.to, args.to))
-        sys.exit(EXIT_USAGE)
-    # #519 item 4: with sensitive last, convert cannot be undone while
-    # sensitive still sits on top of it; undo sensitive first.
-    if args.to == "convert" and stage_undoable(state, "sensitive"):
-        eprint("undo: sensitive is applied after convert; run `undo --to sensitive` "
-               "first (refusing to undo convert while sensitive is applied)")
         sys.exit(EXIT_USAGE)
     # UNDO-GLOBAL (#211): bare `undo --to STAGE` dry-runs (dry-run default).
     # An explicit `--dry-run` is the same; only `--confirm TOKEN` mutates.

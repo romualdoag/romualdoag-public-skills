@@ -107,6 +107,7 @@ import medialib as ml  # noqa: E402
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_revisar", "_duplicados", "_social_stamp", "_declutter",
              "media-repair-backup"}
+GOPRO_CLUSTER_GAP_S = 8 * 24 * 3600  # one reset session: clips within the default window (8 days)
 
 
 # ---- incremental stderr progress (O-PROG, #125) --------------------------------
@@ -647,6 +648,71 @@ def _wait_text(seconds):
     return "%d min left" % ((secs + 59) // 60)
 
 
+def build_reset_clusters(planned, meta):
+    """#668: group GoPro clock-reset suspects into reset-session clusters.
+
+    A suspect unit has every date candidate rejected as a camera clock reset
+    and a GoPro marker (Make/handler/firmware tag or GOPR*/GH*/GX*/GS* name).
+    Clips are ordered by the rejected camera clock (differences are right even
+    when the clock is wrong) and consecutive clips within GOPRO_CLUSTER_GAP_S
+    form one cluster: one decision dates the whole cluster. Returns a list of
+    deterministic dicts (C1..Cn) or [].
+    """
+    clips = []
+    for g in planned:
+        if g["date"].get("datetime"):
+            continue  # a valid date won (e.g. GPS): not a suspect
+        m = meta.get(os.path.abspath(g["main"]), {})
+        if not ml.is_gopro(m, g["main"]):
+            continue
+        rejected = [c for c in g["date"].get("candidates", [])
+                    if c.get("rejected") == "camera clock reset default date"]
+        if not rejected:
+            continue
+        raw = rejected[0].get("datetime")
+        if isinstance(raw, dt.datetime):
+            clock = raw
+        else:
+            try:
+                clock = dt.datetime.fromisoformat(str(raw))
+            except ValueError:
+                continue
+        model = str(ml.tag(m, "Model") or "")
+        clips.append({"path": os.path.abspath(g["main"]), "clock": clock,
+                      "members": [os.path.abspath(x) for x in ml.unit_files(g)],
+                      "model": model,
+                      "default_date": clock.strftime("%Y-%m-%d")})
+    if not clips:
+        return []
+    clips.sort(key=lambda c: (c["clock"], c["path"]))
+    groups = [[clips[0]]]
+    for c in clips[1:]:
+        prev = groups[-1][-1]
+        gap = (c["clock"] - prev["clock"]).total_seconds()
+        same_reset = (c["clock"].year == prev["clock"].year
+                      and c["model"] == prev["model"])
+        if gap <= GOPRO_CLUSTER_GAP_S and same_reset:
+            groups[-1].append(c)
+        else:
+            groups.append([c])
+    out = []
+    for i, grp in enumerate(groups, 1):
+        out.append({
+            "id": "C%d" % i,
+            "reason": "gopro-clock-reset",
+            "gopro": True,
+            "model": grp[0]["model"],
+            "default_date": "%04d-01-01" % grp[0]["clock"].year,
+            "clock_start": grp[0]["clock"].isoformat(sep=" "),
+            "clock_end": grp[-1]["clock"].isoformat(sep=" "),
+            "span_seconds": int((grp[-1]["clock"] - grp[0]["clock"]).total_seconds()),
+            "files": [c["path"] for c in grp],
+            "clips": [{"path": c["path"], "clock": c["clock"].isoformat(sep=" "),
+                       "members": c["members"]} for c in grp],
+        })
+    return out
+
+
 def main():
     ml.fix_stdio()
     a = parse_args(sys.argv[1:])
@@ -764,6 +830,7 @@ def main():
     for _c0 in range(0, len(paths), 500):
         with _Heartbeat("scan 2/6 exiftool", len(paths)):
             meta.update(ml.exiftool_json_cached(cache, paths[_c0:_c0 + 500],
+                                                extra=ml.EXIF_TAGS + ["-Label"],
                                                 min_age_s=a["min_age"] * 60))
         progress("scan 2/6 exiftool", min(_c0 + 500, len(paths)), len(paths))
     if cache is not None:
@@ -1050,6 +1117,8 @@ def main():
         return t
 
     progress("scan 6/6 write", 0, len(planned))
+    persist_dir = os.path.join(out, "persist_xmp")
+    persisted_offsets = 0
     for _wi, g in enumerate(planned, 1):
         mk = ml.NSFW_MARKER if g["nsfw"] else ""
         edited = set(g["edited"])
@@ -1080,6 +1149,31 @@ def main():
             name = f"{prefix(p)}{mk}.{ext_of(p)}.json" if g.get("final") else os.path.basename(tj)
             ops.append({"group": g["main"], "role": "takeout-json", "src": tj,
                         "dst": target(g["folder"], name, tj)})
+        # #668: persist a user-approved override date as an XMP sidecar beside
+        # the organised copy (no existing XMP sidecar), so a later rescan of
+        # DEST reads the corrected date instead of reverting to the camera
+        # reset default. The sidecar source lives in PLAN_DIR (never touches
+        # SRC); apply journals/copies/undo-drops it like any other sidecar.
+        if (g.get("final") and g["date"].get("datetime")
+                and g["date"].get("source") == "user override"
+                and not any(str(sc).lower().endswith(".xmp") for sc in g["sidecars"])):
+            os.makedirs(persist_dir, exist_ok=True)
+            tag = hashlib.sha1(os.path.abspath(g["main"]).encode("utf-8")).hexdigest()[:12]
+            xsrc = os.path.join(persist_dir, "override-%s.xmp" % tag)
+            when = g["date"]["datetime"].strftime("%Y-%m-%dT%H:%M:%S")
+            with open(xsrc, "w", encoding="utf-8") as fh:
+                fh.write('<x:xmpmeta xmlns:x="adobe:ns:meta/">'
+                         '<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">'
+                         '<rdf:Description rdf:about="" '
+                         'xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
+                         'xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" '
+                         'xmp:Label="%s" xmp:CreateDate="%s" photoshop:DateCreated="%s"/>'
+                         '</rdf:RDF></x:xmpmeta>'
+                         % (ml.SIDECAR_OVERRIDE_LABEL, when, when))
+            xdst = target(g["folder"], prefix(g["main"]) + mk + ".xmp", xsrc)
+            ops.append({"group": g["main"], "role": "xmp-persist",
+                        "src": os.path.abspath(xsrc), "dst": xdst})
+            persisted_offsets += 1
         progress("scan 6/6 write", _wi, len(planned))
     noop = [op["src"] for op in ops if op["src"] == op["dst"]]
     ops = [op for op in ops if op["src"] != op["dst"]]
@@ -1087,6 +1181,7 @@ def main():
         st = os.stat(op["src"])
         op["size"], op["mtime"] = st.st_size, st.st_mtime
 
+    clusters = build_reset_clusters(planned, meta)
     gi = {g["main"]: g for g in planned}
     incr_info = None
     if a["incremental"]:
@@ -1129,6 +1224,8 @@ def main():
                         "date": {**g["date"], "datetime": g["date"]["datetime"].isoformat(sep=" ")
                                  if g["date"]["datetime"] else None}} for g in planned],
             "ignored": [{"path": p, "reason": r} for _, p, r in others]}
+    if clusters:
+        plan["clusters"] = clusters
     if tstats["json_total"] or tstats["repaired"] or tstats["untrusted"]:
         plan["takeout_verification"] = {k: tstats[k] for k in
                                         ("verified", "repaired", "untrusted",
@@ -1146,6 +1243,16 @@ def main():
         plan["incremental"] = incr_info
     with open(os.path.join(out, "plan.json"), "w", encoding="utf-8") as f:
         json.dump(plan, f, indent=1, ensure_ascii=False)
+    if clusters:
+        with open(os.path.join(out, "clusters.csv"), "w", newline="",
+                  encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["cluster_id", "path", "clock_datetime", "model",
+                        "clip_clock_date"])
+            for c in clusters:
+                for cl in c["clips"]:
+                    w.writerow([c["id"], cl["path"], cl["clock"], c["model"],
+                                cl["clock"][:10]])
     # #593: local list of the min-age holdbacks (paths stay in the plan folder;
     # summary.txt/stdout keep counts only, privacy P12). Always rewritten so a
     # re-scan after the window clears never leaves a stale list behind.
@@ -1198,7 +1305,8 @@ def main():
     # every scanned file appears exactly once: an operation, a no-op in-place
     # rename, or `ignored` with a reason (references/grouping.md)
     seen = Counter(os.path.abspath(p) for p in
-                   [op["src"] for op in ops] + noop + [p for _, p, _ in others])
+                   [op["src"] for op in ops if op.get("role") != "xmp-persist"]
+                   + noop + [p for _, p, _ in others])
     scanned = Counter(os.path.abspath(p) for _, p in
                       files + fresh + placeholders + sens_skipped)
     dupes = sorted(p for p, n in seen.items() if n > 1)
@@ -1311,7 +1419,14 @@ def main():
                      f"{len(groups) - resumed} resolved at full cost "
                      f"({len(incr_forced)} forced by --since); pointer saved to "
                      f"{os.path.basename(incr_path or ml.SCAN_STATE_NAME)}")
-    open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write("\n".join(lines) + "\n")
+    if persisted_offsets:
+        lines.append(f"override dates persisted as XMP sidecars: {persisted_offsets}")
+    if clusters:
+        lines.append(f"GoPro clock-reset clusters: {len(clusters)} "
+                     f"({sum(len(c['clips']) for c in clusters)} clip(s) in _revisar; "
+                     f"see clusters.csv)")
+    open(os.path.join(out, "summary.txt"), "w", encoding="utf-8").write(
+        "\n".join(lines) + "\n")
     if incr_info is not None:
         # State pointer for the next --incremental run: the newest mtime seen
         # (journal misses always resolve, so the pointer is an audit trail,

@@ -4,6 +4,10 @@
 Usage:
   python3 -I recover_dates.py PLAN_DIR [--search DIR-or-DEDUP_PLAN.json ...] [--tz NAME]
                               [--no-ocr] [--sheets] [--jobs N]
+                              [--trip-window START:END] [--reference-photos DIR ...]
+                              [--cluster-day ID=YYYY-MM-DD ...]
+                              [--cluster-time ID=HH:MM[:SS] ...]
+                              [--overrides FILE]
 
 --jobs N (default: CPUs; 1 = serial): match N review rows in parallel
 (threads) and read exiftool chunks in parallel. Rows are independent;
@@ -32,6 +36,7 @@ date: the user approves by copying the chosen date into overrides.csv
 """
 import csv
 import datetime as dt
+from collections import Counter
 import hashlib
 import json
 import os
@@ -540,6 +545,288 @@ def _match_row(r, ctx):
             "_needs_sheet": ctx["sheets"], "_is_video": is_video}, stale_inc
 
 
+def _parse_date(text, what):
+    try:
+        return dt.datetime.strptime(str(text).strip(), "%Y-%m-%d").date()
+    except ValueError:
+        _usage("%s needs YYYY-MM-DD" % what)
+
+
+def _parse_trip_window(text):
+    t = str(text).strip()
+    sep = ".." if ".." in t else (":" if ":" in t else None)
+    if sep is None:
+        _usage("--trip-window needs START:END (YYYY-MM-DD:YYYY-MM-DD)")
+    a, b = t.split(sep, 1)
+    start, end = _parse_date(a, "--trip-window start"), _parse_date(b, "--trip-window end")
+    if end < start:
+        _usage("--trip-window end is before start")
+    return start, end
+
+
+def _parse_offset_seconds(text):
+    """'+02:30:00'/'-01:15' -> seconds; exit 2 on malformed input."""
+    t = str(text).strip()
+    if not t:
+        _usage("--cluster-offset needs +HH:MM[:SS]")
+    m = re.fullmatch(r"([+-])(\d{1,2}):([0-5]\d)(?::([0-5]\d))?", t)
+    if not m:
+        _usage("--cluster-offset needs +HH:MM[:SS] (got %r)" % text)
+    hh, mm, ss = int(m.group(2)), int(m.group(3)), int(m.group(4) or 0)
+    sec = hh * 3600 + mm * 60 + ss
+    if sec > 14 * 3600:
+        _usage("--cluster-offset must be at most 14 hours")
+    return -sec if m.group(1) == "-" else sec
+
+
+def _parse_clock_time(text):
+    """'HH:MM'/'HH:MM:SS' -> datetime.time; exit 2 on malformed input."""
+    t = str(text).strip()
+    for fmt in ("%H:%M:%S", "%H:%M"):
+        try:
+            return dt.datetime.strptime(t, fmt).time()
+        except ValueError:
+            continue
+    _usage("--cluster-time needs HH:MM[:SS] (got %r)" % text)
+
+
+def _fmt_offset(seconds):
+    sign = "-" if seconds < 0 else "+"
+    s = abs(int(seconds))
+    return "%s%02d:%02d:%02d" % (sign, s // 3600, (s % 3600) // 60, s % 60)
+
+
+def load_reference_photos(dirs, tz, jobs=None):
+    """Dated photos in DIR (trustworthy metadata only) for a trip window.
+
+    Returns rows [{"path", "datetime", "source", "confidence"}] sorted by
+    (datetime, path). Reads metadata only; never moves/edits anything. Photos
+    whose date is missing or a camera reset default are ignored (a reference
+    must itself be trustworthy).
+    """
+    paths = []
+    for root in dirs:
+        root = os.path.abspath(root)
+        if not os.path.isdir(root):
+            _usage("--reference-photos folder not found: %s" % root)
+        ml.refuse_if_photos_library(root, what="--reference-photos")
+        ml.refuse_link_root(root, what="--reference-photos")
+    for root in dirs:
+        root = os.path.abspath(root)
+        for d, dirnames, files in ml.walk_dirs(
+                root, skip_dir=lambda name, full: (
+                    name.startswith(".") or name.lower().endswith(".photoslibrary")
+                    or ml.is_system_dir_name(name))):
+            dirnames[:] = [x for x in dirnames if not (x.startswith(".")
+                                                       or x.lower().endswith(".photoslibrary")
+                                                       or ml.is_system_dir_name(x))]
+            for f in sorted(files):
+                if f.startswith("."):
+                    continue
+                p = os.path.join(d, f)
+                if os.path.splitext(f)[1].lower().lstrip(".") not in ml.MEDIA_EXT:
+                    continue
+                try:
+                    st = os.lstat(p)
+                except OSError:
+                    continue
+                if ml.link_kind(st) or ml.is_placeholder(p):
+                    continue
+                paths.append(p)
+    paths = sorted(set(paths))
+    if not paths:
+        return []
+    chunks = [paths[i:i + 500] for i in range(0, len(paths), 500)]
+    metas = []
+    for c in chunks:
+        try:
+            metas.append(ml.exiftool_json(c))
+        except Exception as exc:
+            print("warning: reference photos metadata unavailable (%s)" % exc,
+                  file=sys.stderr)
+            return []
+    rows = []
+    for c, m in zip(chunks, metas):
+        for p in c:
+            info = ml.resolve_date(p, m.get(os.path.abspath(p), {}), {}, None, tz)
+            if info.get("datetime") and info.get("status") == "ok":
+                rows.append({"path": p,
+                             "datetime": info["datetime"].isoformat(sep=" "),
+                             "source": info.get("source") or "",
+                             "confidence": info.get("confidence") or ""})
+    rows.sort(key=lambda r: (r["datetime"], r["path"]))
+    return rows
+
+
+def cluster_sheet_path(plan_dir, cluster_id, index, src_path):
+    base = os.path.basename(src_path)
+    base = "".join("_" if (c in '/\\:*?"<>|' or ord(c) < 32) else c for c in base)
+    return os.path.join(plan_dir, "sheets",
+                        "cluster_%s_%02d_%s.jpg" % (cluster_id, index, base))
+
+
+def reference_sheet_path(plan_dir, index, src_path):
+    base = os.path.basename(src_path)
+    base = "".join("_" if (c in '/\\:*?"<>|' or ord(c) < 32) else c for c in base)
+    return os.path.join(plan_dir, "sheets", "ref_%04d_%s.jpg" % (index, base))
+
+
+def propose_clusters(plan, plan_dir, rows, ref_rows, trip_window, day_map, offset_map,
+                     overrides_path, tz, sheets):
+    """Propose a day and a per-cluster offset for GoPro reset clusters (#668).
+
+    Day and time confidence are reported separately and honestly:
+      - day: user/--cluster-day (high), single-day window/reference range
+        (medium), multi-day window (none: needs --cluster-day after the
+        visual comparison), no window (none).
+      - time: a user-supplied offset (high, e.g. measured against GPS-dated
+        phone photos), otherwise synthetic noon start keeping the real clock
+        intervals (marked synthetic: time of day is NOT known).
+    Writes cluster_recovery.csv, optionally contact sheets and the
+    --overrides file for approval (approved_datetime stays empty; the user /
+    agent copies the proposed datetime into it after review).
+    """
+    clusters = plan.get("clusters") or []
+    if not clusters:
+        return []
+    bounds = None
+    if trip_window:
+        bounds = (trip_window[0], trip_window[1])
+    if ref_rows:
+        dates = []
+        for r in ref_rows:
+            try:
+                dates.append(dt.datetime.fromisoformat(r["datetime"]).date())
+            except ValueError:
+                pass
+        if dates:
+            rb = (min(dates), max(dates))
+            bounds = rb if bounds is None else (max(bounds[0], rb[0]), min(bounds[1], rb[1]))
+    if bounds and bounds[1] < bounds[0]:
+        bounds = None
+    op_by_src = {}
+    for op in plan.get("operations") or []:
+        if op.get("role") == "main" and op.get("src") and op.get("dst"):
+            op_by_src[os.path.abspath(op["src"])] = os.path.abspath(op["dst"])
+    known = {c["id"] for c in clusters}
+    for cid in list(day_map) + list(offset_map):
+        if cid not in known:
+            _usage("unknown cluster id %r (known: %s)" % (cid, ", ".join(sorted(known))))
+    out, out_rows, ov_rows = [], [], []
+    for c in clusters:
+        cid = c["id"]
+        clocks = []
+        for cl in c.get("clips") or []:
+            try:
+                clocks.append((cl["path"], dt.datetime.fromisoformat(cl["clock"])))
+            except (KeyError, ValueError):
+                continue
+        if not clocks:
+            continue
+        clocks.sort(key=lambda x: (x[1], x[0]))
+        clock_start = clocks[0][1]
+        proposed_day = None
+        day_conf, day_ev = "none", ""
+        if cid in day_map:
+            proposed_day = day_map[cid]
+            day_conf, day_ev = "high", "user-selected cluster day (--cluster-day)"
+        elif bounds:
+            if bounds[0] == bounds[1]:
+                proposed_day = bounds[0]
+                day_conf = "medium"
+                day_ev = ("trip window/reference photos cover a single day "
+                          "(%s)" % proposed_day)
+            else:
+                day_ev = ("window covers %d days (%s..%s); compare the sheets and pass "
+                          "--cluster-day %s=YYYY-MM-DD"
+                          % ((bounds[1] - bounds[0]).days + 1, bounds[0], bounds[1], cid))
+        else:
+            day_ev = ("no trip window or reference photos; pass --trip-window or "
+                      "--cluster-day %s=YYYY-MM-DD" % cid)
+        offset_sec = None
+        time_conf, time_ev = "none", ""
+        if cid in offset_map:
+            if proposed_day is None:
+                time_ev = ("a start time needs a day first (--cluster-day or a "
+                           "single-day window)")
+            else:
+                anchor = dt.datetime.combine(proposed_day, offset_map[cid])
+                offset_sec = int((anchor - clock_start).total_seconds())
+                time_conf = "high"
+                time_ev = ("user-supplied start time on the proposed day "
+                           "(e.g. matched against GPS-dated phone photos)")
+        elif proposed_day is not None:
+            noon = dt.datetime.combine(proposed_day, dt.time(12, 0, 0))
+            offset_sec = int((noon - clock_start).total_seconds())
+            time_conf = "synthetic"
+            time_ev = ("synthetic noon start, real clock intervals preserved "
+                       "(no GPS/reference time match; time of day is NOT known)")
+        prop_rows = []
+        if offset_sec is not None:
+            for path, clk in clocks:
+                t = clk + dt.timedelta(seconds=offset_sec)
+                prop_rows.append((path, t))
+        sheets_list = []
+        if sheets:
+            for i, (path, _clk) in enumerate(clocks, 1):
+                is_vid = os.path.splitext(path)[1].lower().lstrip(".") in ml.VIDEO_EXT
+                sp = cluster_sheet_path(plan_dir, cid, i, path)
+                if contact_sheet(path, is_vid, sp):
+                    sheets_list.append(sp)
+        first = prop_rows[0][1].isoformat(sep=" ") if prop_rows else ""
+        last = prop_rows[-1][1].isoformat(sep=" ") if prop_rows else ""
+        rec = {
+            "cluster_id": cid,
+            "clips": len(clocks),
+            "default_date": c.get("default_date", ""),
+            "model": c.get("model", ""),
+            "clock_start": clock_start.isoformat(sep=" "),
+            "clock_end": clocks[-1][1].isoformat(sep=" "),
+            "proposed_day": str(proposed_day) if proposed_day else "",
+            "day_confidence": day_conf,
+            "day_evidence": day_ev,
+            "offset_seconds": "" if offset_sec is None else offset_sec,
+            "proposed_offset": "" if offset_sec is None else _fmt_offset(offset_sec),
+            "time_confidence": time_conf,
+            "time_evidence": time_ev,
+            "first_proposed": first,
+            "last_proposed": last,
+            "sheets": " | ".join(sheets_list),
+        }
+        out.append(rec)
+        out_rows.append(rec)
+        for path, _clk in clocks:
+            rec_cells = [path, "", "", cid, day_conf, time_conf,
+                         "" if offset_sec is None else offset_sec,
+                         day_ev + ("; " + time_ev if time_ev else "")]
+            if prop_rows:
+                val = dict(prop_rows)[path].strftime("%Y-%m-%d %H:%M:%S")
+                rec_cells[2] = val
+            ov_rows.append(rec_cells)
+            dst = op_by_src.get(os.path.abspath(path))
+            if dst and dst != path:
+                rec_cells2 = list(rec_cells)
+                rec_cells2[0] = dst
+                ov_rows.append(rec_cells2)
+    fields = ["cluster_id", "clips", "default_date", "model", "clock_start", "clock_end",
+              "proposed_day", "day_confidence", "day_evidence", "offset_seconds",
+              "proposed_offset", "time_confidence", "time_evidence", "first_proposed",
+              "last_proposed", "sheets"]
+    with open(os.path.join(plan_dir, "cluster_recovery.csv"), "w", newline="",
+              encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=fields)
+        w.writeheader()
+        w.writerows(out_rows)
+    if overrides_path:
+        with open(overrides_path, "w", newline="", encoding="utf-8") as f:
+            w = csv.writer(f)
+            w.writerow(["path", "approved_datetime", "proposed_datetime", "cluster_id",
+                        "day_confidence", "time_confidence", "offset_seconds", "evidence"])
+            for r in ov_rows:
+                w.writerow(r)
+    return out
+
+
 def main():
     ml.fix_stdio()
     a = sys.argv[1:]
@@ -550,6 +837,10 @@ def main():
     search = []
     i = 1
     tzname, use_ocr, sheets, jobs_arg = "local", True, False, None
+    trip_window = None
+    ref_photos = []
+    day_map, offset_map = {}, {}
+    overrides_out = None
     while i < len(a):
         tok = a[i]
         if tok == "--search":
@@ -560,6 +851,32 @@ def main():
                 i += 1
             if len(search) == before:
                 _usage("--search needs at least one folder or dedup plan")
+            continue
+        if tok in ("--trip-window", "--reference-photos", "--cluster-day",
+                   "--cluster-time", "--overrides"):
+            if i + 1 >= len(a) or a[i + 1].startswith("--"):
+                _usage("%s needs a value" % tok)
+            val = a[i + 1]
+            i += 2
+            if tok == "--trip-window":
+                trip_window = _parse_trip_window(val)
+            elif tok == "--reference-photos":
+                ref_photos.append(os.path.abspath(val))
+                while i < len(a) and not a[i].startswith("--"):
+                    ref_photos.append(os.path.abspath(a[i]))
+                    i += 1
+            elif tok == "--cluster-day":
+                if "=" not in val:
+                    _usage("--cluster-day needs ID=YYYY-MM-DD")
+                cid, day = val.split("=", 1)
+                day_map[cid] = _parse_date(day, "--cluster-day")
+            elif tok == "--cluster-time":
+                if "=" not in val:
+                    _usage("--cluster-time needs ID=HH:MM[:SS]")
+                cid, tm = val.split("=", 1)
+                offset_map[cid] = _parse_clock_time(tm)
+            else:
+                overrides_out = os.path.abspath(val)
             continue
         if tok == "--tz":
             if i + 1 >= len(a) or a[i + 1].startswith("--"):
@@ -590,9 +907,27 @@ def main():
     except (ValueError, RuntimeError) as exc:
         _usage(str(exc))
     plan = json.load(open(os.path.join(plan_dir, "plan.json"), encoding="utf-8"))
+    clusters = plan.get("clusters") or []
     rows = list(csv.DictReader(open(os.path.join(plan_dir, "review.csv"), encoding="utf-8")))
     rows = [r for r in rows if r["status"] in ("suspicious", "undated", "low-confidence")]
-    if not rows:
+    ref_rows = []
+    if ref_photos:
+        ref_rows = load_reference_photos(ref_photos, tz, jobs)
+        if sheets:
+            for ri, rr in enumerate(ref_rows, 1):
+                is_vid = os.path.splitext(rr["path"])[1].lower().lstrip(".") in ml.VIDEO_EXT
+                rr["sheet"] = contact_sheet(rr["path"], is_vid,
+                                            reference_sheet_path(plan_dir, ri, rr["path"]))
+        with open(os.path.join(plan_dir, "reference_photos.csv"), "w", newline="",
+                  encoding="utf-8") as f:
+            w = csv.DictWriter(f, fieldnames=["path", "datetime", "source",
+                                              "confidence", "sheet"])
+            w.writeheader()
+            for rr in ref_rows:
+                w.writerow({"path": rr["path"], "datetime": rr["datetime"],
+                            "source": rr["source"], "confidence": rr["confidence"],
+                            "sheet": rr.get("sheet", "")})
+    if not rows and not clusters:
         print("nothing to recover")
         return
 
@@ -746,13 +1081,23 @@ def main():
         parts = {k: v for k, v in parts.items() if not k.startswith("_")}
         out_rows.append(parts)
     out = os.path.join(plan_dir, "recovery.csv")
+    fields = list(out_rows[0].keys()) if out_rows else [
+        "path", "status", "current_date", "suggested_datetime", "confidence",
+        "evidence", "ocr", "same_content", "neighbours", "sheet",
+        "approved_datetime"]
     with open(out, "w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=list(out_rows[0].keys()))
+        w = csv.DictWriter(f, fieldnames=fields)
         w.writeheader()
         w.writerows(out_rows)
-    from collections import Counter
     c = Counter(r["confidence"] for r in out_rows)
     print(f"{len(out_rows)} item(s): " + ", ".join(f"{k}={v}" for k, v in c.most_common()))
+    props = propose_clusters(plan, plan_dir, rows, ref_rows, trip_window, day_map,
+                             offset_map, overrides_out, tz, sheets)
+    if props:
+        okn = sum(1 for p in props if p["proposed_day"])
+        print(f"{len(props)} clock-reset cluster(s): {okn} with a proposed day, "
+              f"{len(props) - okn} need a day (cluster_recovery.csv"
+              + (", overrides written: %s" % overrides_out if overrides_out else "") + ")")
     if stale:
         print(f"{stale} stale dedup entries ignored - re-run media-dedup scan",
               file=sys.stderr)

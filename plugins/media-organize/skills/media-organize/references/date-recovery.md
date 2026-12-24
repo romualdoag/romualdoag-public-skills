@@ -25,6 +25,39 @@ Also worth asking the user for: the Google Takeout of the account (the json
 has `photoTakenTime`), the phone's original camera roll, other backups. Run
 `media-dedup` across libraries: it finds the original copy of re-encoded files.
 
+## GoPro clock-reset clusters
+
+GoPro cameras record a factory-default date until their clock is set; the reset
+clock keeps running across several days. Default days and the following 7 days
+for GoPro files (Make/Model/handler/firmware tag or `GOPR*`/`GH*`/`GX*`/`GS*`
+name - the name survives Takeout re-encodes even when the camera Make is gone)
+are rejected and the clips go to `_revisar/`. The scan groups suspects into
+reset-session clusters (`plan.json` `clusters`, `clusters.csv`; a cluster is
+one decision, clips of the same model within the reset window), keeping their
+original order and clock intervals.
+
+`recover_dates.py PLAN_DIR` with clusters:
+- `--trip-window START:END` (YYYY-MM-DD dates) or `--reference-photos DIR...`
+  (trustworthy dated photos; writes `reference_photos.csv`, optional `--sheets`
+  thumbnails) bound the day. A single-day window proposes that day with
+  `day_confidence=medium`; a multi-day window proposes no day (`none`) until
+  the sheets are compared and the user picks `--cluster-day C1=YYYY-MM-DD`.
+- The per-cluster offset is synthetic by default: first clip at 12:00 on the
+  proposed day, real clock intervals preserved (`time_confidence=synthetic`,
+  time of day is NOT known). When the start time was measured against
+  GPS-dated phone photos, pass `--cluster-time C1=HH:MM[:SS]`
+  (`time_confidence=high`). Confidence for day and time is reported
+  separately in `cluster_recovery.csv`; nothing is guessed silently.
+- `--overrides FILE` writes the proposal file (`path,approved_datetime,
+  proposed_datetime,cluster_id,day_confidence,time_confidence,offset_seconds,
+  evidence`; original path and planned DEST path rows). `approved_datetime`
+  stays EMPTY: after review copy `proposed_datetime` into it and pass the file
+  to `scan.py --overrides`. Applying that plan writes a persisted XMP sidecar
+  beside the organised copy (journaled, undone with it; labelled
+  `media-organize approved override`, so its user-approved date wins on rescan
+  even inside a GoPro reset window), so a later rescan of DEST keeps the
+  corrected date instead of reverting to the reset default.
+
 ## Approving
 
 The agent proposes; the user decides. Put approved dates into a CSV:
@@ -33,7 +66,9 @@ path,approved_datetime
 /full/path/VID.mp4,2023-11-14 19:13:20
 /full/path/IMG-20200315-WA0031.jpg,2020-03-15
 ```
-and re-run `scan.py ... --overrides overrides.csv`. `recovery.csv` has an empty
+and re-run `scan.py ... --overrides overrides.csv`. Organized copies of an
+overridden date get a persisted XMP sidecar (when they had no XMP sidecar), so
+a later rescan of DEST keeps the corrected date without the overrides file. `recovery.csv` has an empty
 `approved_datetime` column so it can be filled in and passed directly.
 
 Do not write recovered dates into the media files themselves. If the user wants

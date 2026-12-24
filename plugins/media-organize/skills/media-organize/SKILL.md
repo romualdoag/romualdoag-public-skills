@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool; ffmpeg/ffprobe for date recovery (ffmpeg-full for OCR). scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.13"
+  version: "2.0.14"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -154,20 +154,13 @@ Sensitive material (made by `media-sensitive`):
 Read `PLAN_DIR/summary.txt` with the user: status counts, date sources, sequence suffixes, target years, skipped files, warnings. If it has a min-age WARNING (files still changing, `skipped_recent.txt` lists their paths and wait_until), tell the user which count is left out and wait until the printed time before re-scanning. Long phases report incremental progress on stderr (`[scan 2/6 exiftool 34/120]`, `[apply 2/2 copy 7/12 0.4/2.1 GB]`): counts only, never file names. Runs with fewer than 200 files stay silent unless `MEDIA_ORGANIZE_PROGRESS=1`; stdout and all written files are byte-identical either way. A `[<phase> still working Ns]` heartbeat ticks while a single slow step (one exiftool chunk, one heavy row) runs with no count progress (same gate; `MEDIA_ORGANIZE_HEARTBEAT_S` overrides the 30 s interval). `apply.py`, `recover_dates.py` and `undo.py` take `--jobs N` (threads over groups/rows; default: CPUs, 1 = serial): results are collected in plan order and writes stay serial, so outputs are identical for any N (except wall-clock `time` stamps).
 
 ### 3. Review and recover dates
-`PLAN_DIR/review.csv` lists `suspicious`, `undated`, `low-confidence` and
-`conflict` items with every candidate date and why it was rejected. Then:
+`PLAN_DIR/review.csv` lists `suspicious`, `undated`, `low-confidence` and `conflict` items with every candidate date and why it was rejected. GoPro commands (Make/handler/firmware tags or `GOPR*`/`GH*`/`GX*`/`GS*` names, incl. Takeout re-encodes) with factory-default days (2000/2001/2002/2009/2010/2013/2015-01-01 plus the next 7 days for GoPro multi-day reset sessions) always go to `_revisar/`, never filed by that date; suspect clips are grouped into reset-session clusters (`plan.json` `clusters`, `CLUSTER_ID`, `clusters.csv`). Then:
 ```bash
-python3 -I scripts/recover_dates.py PLAN_DIR --tz America/Sao_Paulo [--search OTHER_LIBRARY-or-DEDUP_PLAN.json ...] [--sheets] [--no-ocr]
+python3 -I scripts/recover_dates.py PLAN_DIR --tz America/Sao_Paulo [--search OTHER_LIBRARY-or-DEDUP_PLAN.json ...] [--sheets] [--no-ocr] [--trip-window START:END] [--reference-photos DIR ...] [--cluster-day ID=YYYY-MM-DD] [--cluster-time ID=HH:MM[:SS]] [--overrides FILE]
 ```
-It looks for the same content in other libraries, dates printed in the image
-(OCR - skipped with `--no-ocr`), dates in names, and neighbouring files; `--search` also accepts a
-`media-dedup` plan.json (schema 2): every review item is matched against its
-dedup group members and their capture dates are used as evidence (suggestion
-only - nothing is ever auto-applied). `--sheets` makes contact sheets
-you can look at (or show the user) to recognise the event. Details:
+It looks for the same content in other libraries, dates printed in the image (OCR - skipped with `--no-ocr`), dates in names, and neighbouring files; `--search` also accepts a `media-dedup` plan.json (schema 2): every review item is matched against its dedup group members and their capture dates are used as evidence (suggestion only - nothing is ever auto-applied). `--sheets` makes contact sheets you can look at (or show the user) to recognise the event. For GoPro reset clusters it proposes a day and a per-cluster offset with separate day/time confidence in `cluster_recovery.csv` and `--overrides FILE` (approval file, `approved_datetime` left empty): `--trip-window`/dated `--reference-photos` narrow the day (a single day is proposed; a multi-day window stays undecided until `--cluster-day CLUSTER=DATE`), `--cluster-time` sets a matched start time (e.g. GPS-dated phone photos), otherwise the offset is synthetic (start at noon, real intervals preserved; time of day is not known). Approving an override and applying the plan writes a persisted XMP sidecar beside the organised copy, so a later rescan of DEST keeps the corrected date instead of reverting to the reset default. Details:
 [references/date-recovery.md](references/date-recovery.md).
-**Propose, don't apply:** write the dates the user approves into
-`overrides.csv` (`path,approved_datetime`) and re-run step 2 with `--overrides`.
+**Propose, don't apply:** write the dates the user approves into `overrides.csv` (`path,approved_datetime`) and re-run step 2 with `--overrides`.
 For labelling at scale use the shared local review UI (stdlib only, Windows
 native, 127.0.0.1 loopback only, nothing leaves the machine):
 `python3 -I scripts/review_ui.py PLAN_DIR/review.csv --out labels.csv` (on native Windows: `py -I scripts\review_ui.py ...`; auto-detects
@@ -219,8 +212,8 @@ offset, then `--tz`; Takeout is wall clock stored as UTC when the file has EXIF 
 > filename (pattern-specific timezone) > GPS time > folder name (date only).
 
 Rejected: sentinels (1970, 1904, 2036, year < 1901), future dates, camera clock
-resets, dates older than the format allows (portrait full-HD video before
-2011...). Flagged for review: conflicts between sources (> 1 day, or whole-hour
+resets (incl. GoPro default days and the following 7 days for GoPro names/tags),
+dates older than the format allows (portrait full-HD video before 2011...). Flagged for review: conflicts between sources (> 1 day, or whole-hour
 timezone differences), and "uncorroborated" dates on re-encoded files.
 Two agreeing independent **origins** override a third (consensus); tags written from the
 same clock (EXIF DateTimeOriginal + CreateDate + in-file XMP) are one vote. A solitary

@@ -27,11 +27,14 @@ verify a copy, zip extraction with path guards, free-space query, cloud-placehol
 ## 1. Stages, order and why
 
 ```
-0 intake  ->  1 repair (diagnose + batch fix)  ->  2 dedup  ->  3 organize  ->  4 convert  ->  5 sensitive
+0 intake  ->  1 repair (diagnose + batch fix)  ->  2 dedup  ->  3 organize  ->  4 sensitive  ->  5 declutter (optional)  ->  6 convert
 ```
 Order comes from `plan/PIPELINE-takeout-apple.md` and the dedup/organize SKILL.md files.
-#519 (owner decision 2026-12-20): convert runs before sensitive (sensitive is the heaviest
-stage and runs last; the sensitive journal covers the final converted files).
+#667 (owner decision 2026-12-24, reverses #519): convert runs AFTER sensitive and
+declutter (sensitive -> declutter -> convert): files those stages quarantine/move
+out are never encoded or backed up; sensitive still runs before declutter so its
+galleries never show flagged units; `.nsfw` rename stays in the year folder and
+is converted keeping the marker in output and backup (expected).
 (`media-convert` SKILL.md once said `repair -> organize -> dedup -> ...`: that line was wrong
 and was fixed in P02.)
 
@@ -41,8 +44,9 @@ and was fixed in P02.)
 | 1 | repair | `media-repair/diagnose.py`, `repair_batch.py` | `WORK/` | creates `*_fixed.*` beside broken files only (never replaces originals; replacement is a separate opt-in) | broken files must be known before anything is compared, renamed or converted |
 | 2 | dedup | `media-dedup/scan.py`, `apply.py`, `undo.py` | `WORK/` (+ `DEST` as reference if it already exists) | moves losers to `WORK/<label>/_duplicados/` | removing copies first means organize names each capture once (no `_0001` for duplicates) and the quarantined copies become date evidence for organize |
 | 3 | organize | `media-organize/scan.py`, `recover_dates.py`, `apply.py`, `undo.py` | `WORK/` | moves `WORK -> DEST` | produces the library; needs dedup done so losers are not organised |
-| 4 | convert | `media-convert/scan.py`, `apply.py`, `undo.py` | `DEST/` year folders | replaces videos, originals to `media-convert-backup/` | before sensitive: re-encoding changes bytes; sensitive then scans the final converted files |
-| 5 | sensitive | `media-sensitive/fetch_models.py`, `scan.py`, `apply.py`, `undo.py` | `DEST/` | renames `.nsfw` / moves to `DEST/_sensivel/` | last (heaviest, optional): its journal covers the final files; convert backup may hold unmarked originals of flagged videos (report warns, counts only) |
+| 4 | sensitive | `media-sensitive/fetch_models.py`, `scan.py`, `apply.py`, `undo.py` | `DEST/` | renames `.nsfw` / moves to `DEST/_sensivel/` | runs before declutter/convert so flagged files are renamed/moved before conversion (rename marker survives convert; moved/quarantined units never enter the convert plan) |
+| 4b | declutter (optional, `--with-declutter`) | `media-declutter/declutter_scan.py`, `apply.py`, `undo.py` | `DEST/` | quarantines owner-labelled junk to `DEST/_declutter/` (or explicit delete) | after sensitive so galleries never show sensitive units; before convert so quarantined files are not encoded |
+| 6 | convert | `media-convert/scan.py`, `apply.py`, `undo.py` | `DEST/` year folders | replaces videos, originals to `media-convert-backup/` | last: only files kept in the year folders after sensitive/declutter; `.nsfw` marker kept in output and backup; state from the old convert-before-sensitive order refused |
 
 ### 1.1 Stage contracts (what feeds the next stage)
 
@@ -204,7 +208,7 @@ wait/re-scan or continue without them. Consolidate writes
 passes `--pipeline-written` so files the pipeline just wrote are exempt from
 `--min-age`.
 
-**Stage 4 convert.** `scan.py <roots> --out plans/04-convert --min-age 10m [--reference R...]` where
+**Stage 6 convert.** `scan.py <roots> --out plans/06-convert --min-age 10m [--reference R...]` where
 `<roots>` is the explicit list of `DEST/YYYY/` folders (plus `DEST/_revisar/` only with
 `--include-revisar` at scan time). The sibling itself skips `_sensivel/`, `_duplicados/` and
 `media-convert-backup/` (gap G2, closed on the convert lane); top-level `_quarentena/` is never
@@ -214,7 +218,7 @@ forwards `--jobs N` to the sibling probe pool (default: CPU count capped at 8, s
 repair scan; `1` = serial; `--jobs 0`/non-integer exit 2); consolidate validates/normalizes the
 value, records `scan.jobs`, and prints `convert scanned: ... (jobs=N)` so the stage question can
 state the worker count. The sibling keeps `--jobs` out of `plan.json` settings, so plans/reports
-are identical for any N and an interrupted scan resumes from `plans/04-convert/units.jsonl`; its
+are identical for any N and an interrupted scan resumes from `plans/06-convert/units.jsonl`; its
 stderr progress line now carries an ETA. `dry-run convert --jobs N` also forwards `--jobs N` to
 media-convert's apply (recorded in `dry_run_opts`, reused on apply; default remains the sibling's
 1). Why a probe costs seconds per file: ffprobe metadata, a full-file packet PTS scan, a SHA-256
@@ -227,19 +231,20 @@ and `--skip-growth-risk` (apply-only; refused on scan with exit 2, never silentl
 dry-run prints the per-codec forecast (GiB estimate with range), the expected rejection count for
 the growth guard (>2.0x) and the options (`--accept-growth` applies them, `--skip-growth-risk`
 skips the forecast-risk items before encoding, or `skip convert --reason ...` skips the stage)
-on stdout and in `plans/04-convert/dryrun.txt`; `space_forecast`/`space_plan.py` use the forecast
+on stdout and in `plans/06-convert/dryrun.txt`; `space_forecast`/`space_plan.py` use the forecast
 for the output estimate and show its range and rejection risk (old plans without it keep the
 source-size fallback). Apply defaults = DECISIONS D-convert
 (`replace`, `aac`, `keep` interlace, quality warn).
 
-**Stage 5 sensitive.** `fetch_models.py` (consent + AGPL disclosure, its own question), then
-`scan.py DEST --out plans/05-sensitive --tz TZ --min-age M`. Scan skips `_revisar`, `_duplicados`,
+**Stage 4 sensitive.** `fetch_models.py` (consent + AGPL disclosure, its own question), then
+`scan.py DEST --out plans/04-sensitive --tz TZ --min-age M`. Scan skips `_revisar`, `_duplicados`,
 `_sensivel` and never analyses Live Photo units or HEIC/HEIF (S09, user rule) - they are listed as
 excluded; the orchestrator shows the count, never offers to analyse them. Apply with
 `--disposition rename|move|quarantine --tiers ... [--dest DEST] [--reference ...]`. With sensitive
-last (#519) it reads the converted files; convert keeps originals in `media-convert-backup/`
-outside DEST, so the sensitive report/final summary warns (counts only) that the backup may hold
-unmarked originals of flagged videos.
+before convert (#667) it reads the organised files; a `.nsfw` rename converts later
+keeping the marker, while move/quarantine units stay out of the convert plan; the
+report/final summary warns (counts only) only if a converted output/backup lost the
+sensitive marker.
 
 ### 1.2 Cross-stage invariants (each one is a P02 test)
 - I1 sources are byte-identical (SHA-256 manifest of stage 0) after every stage and after full undo.
@@ -307,7 +312,7 @@ STATE/
   consolidate.json          state (below), written atomically (tmp + fsync + rename)
   consolidate.lock          pid + started (UTC); a second run refuses while the pid lives
   log/consolidate.log       one line per subprocess: stage, argv (paths kept), exit code, duration
-  plans/00-intake/ 01-repair/ 02-dedup/ 03-organize/ 04-convert/ 05-sensitive/
+  plans/00-intake/ 01-repair/ 02-dedup/ 03-organize/ 04-sensitive/ 05-declutter/ 06-convert/
 WORK/                       default STATE/work/, one sub-folder per source label
 DEST/                       the consolidated library (new, or existing -> reference)
 ```
@@ -317,13 +322,13 @@ Plan folders are outside the scanned roots (every sibling refuses `--out` inside
 ```json
 {
   "schema": 1, "tool": "media-consolidate", "version": "1.0.0",
-  "stage_order": "convert-before-sensitive",
+  "stage_order": "sensitive-before-convert",
   "created": "...", "updated": "...",
   "config": {"sources": [{"label": "takeout", "path": "...", "kind": "takeout-zip|folder"}],
              "work": "...", "work_mode": "copy", "dest": "...", "dest_existed": false,
              "references": ["..."], "tz": "America/Sao_Paulo", "min_age_minutes": 10,
              "takeout_trash": "exclude|include",
-             "stages_selected": ["intake","repair","dedup","organize","sensitive","convert"]},
+             "stages_selected": ["intake","repair","dedup","organize","sensitive","declutter","convert"]},
   "siblings": {"media-dedup": {"dir": "...", "version": "1.0.0", "plan_schema": 2, "caps": ["search-plan"]}},
   "tool_versions": {"python": "...", "ffmpeg": "...", "ffprobe": "...", "exiftool": "..."},
   "stages": {
@@ -340,7 +345,9 @@ Plan folders are outside the scanned roots (every sibling refuses `--out` inside
 ```
 Decisions store the choice (e.g. `disposition: rename`), never quotes of user text or filenames.
 `stage_order` marks the #519 order; a state file without it (created by the old
-sensitive -> convert order) is refused with a clear message on load, never reordered midway.
+convert-before-sensitive order) is refused with a clear message on load, never
+reordered midway; state files with `stage_order: sensitive-before-convert` are
+current.
 
 ### 3.3 Fingerprints and stale detection
 - `input_fingerprint` = SHA-256 over the sorted list `(relpath, size, mtime_ns)` of every regular file
@@ -429,7 +436,7 @@ stage first (section 4). Rescanning stage N marks every later stage that was onl
 ## 4. Undo
 
 ### 4.1 Order: strictly reverse
-`sensitive -> convert -> organize -> dedup -> repair -> (intake: nothing to restore)`.
+`convert -> declutter (optional) -> sensitive -> organize -> dedup -> repair -> (intake: nothing to restore)`.
 Reason: each later stage renamed/replaced files that the earlier journal points to (organize undo
 after a sensitive rename would find renamed files; organize undo after convert would find changed
 bytes). `undo --to STAGE` undoes every applied stage after and including STAGE, never a middle one.
@@ -438,8 +445,9 @@ journal created whose SHA-256 still matches, refusing modified outputs.
 
 | Stage | Command (adapter) | Restores |
 |---|---|---|
-| sensitive | `undo.py plans/05-sensitive/journal.jsonl` | names/locations; refuses changed units |
-| convert | `undo.py plans/04-convert` (takes the PLAN DIR) | originals from `media-convert-backup/` if output byte-identical; an item whose backup was released is a known final state (skipped, stays converted, never counted as refused or in the item total) so earlier stages still undo, and its renamed sidecars return to their pre-convert names; refused while sensitive is applied |
+| sensitive | `undo.py plans/04-sensitive/journal.jsonl` | names/locations; refuses changed units; undo sensitive refused while convert is applied (run `undo --to convert` first) |
+| declutter | `undo.py plans/05-declutter/journal.jsonl` | moves restore byte-identical; deleted files reported as not restorable |
+| convert | `undo.py plans/06-convert` (takes the PLAN DIR) | runs first in undo; originals from `media-convert-backup/` if output byte-identical; an item whose backup was released is a known final state (skipped, stays converted, never counted as refused or in the item total) so earlier stages still undo, and its renamed sidecars return to their pre-convert names |
 | organize | `undo.py plans/03-organize/journal.jsonl [--kept-map FILE]` | moves DEST files back to WORK (a released-stay-converted item is moved back from its converted target path when the organized dst is gone, using the target extension for the media e.g. `<orig>.mp4`, never MP4 bytes under `.mov`; renamed sidecars map back to their original sidecar path; listed if occupied; the undo journal records the changed restored path) |
 | dedup | `undo.py plans/02-dedup/journal.jsonl` | quarantined units back to their path |
 | repair | `repair_batch.py undo plans/01-repair/journal.jsonl` | deletes only the journal-created `*_fixed.*` outputs whose SHA-256 still matches; refuses modified files; never deletes anything it did not create |
@@ -652,7 +660,7 @@ backup (matching the keeper SHA-256) becomes the resolved keeper; a changed or
 missing keeper is refused, and if the converted keeper's backup was already
 released the duplicate is the last copy of the original and is refused. Both
 release messages use `_size_str` (MiB/GiB, never GiB-labelled MiB). While
-sensitive is applied the release dry-run explains the backup/quarantine risk
+sensitive is applied the release dry-run explains the backup/quarantine risk (for convert-backup it notes sensitive ran before convert; the marker kept in output/backup means no unmarked original)
 (counts only) before printing the token. The convert forecast reports both numbers:
 backups kept until release and the converted output estimate after release with
 its range and expected growth-guard rejections (actual output growth is shown

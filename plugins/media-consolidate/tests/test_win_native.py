@@ -495,7 +495,7 @@ class WinNative(unittest.TestCase):
                            stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=300, env=env)
         self.assertEqual(r.returncode, 0, r.stderr.decode()[-500:])
-        for stage in ("intake", "dedup", "organize", "convert", "sensitive"):
+        for stage in ("intake", "dedup", "organize", "sensitive", "convert"):
             extra = []
             if stage == "convert":
                 # the stub organize apply creates no DEST content; plant one
@@ -606,7 +606,7 @@ class UndoGlobal(unittest.TestCase):
             "stages": {s: {"status": "applied"} for s in stages},
         }
         for stage, sub in (("dedup", "02-dedup"), ("organize", "03-organize"),
-                           ("convert", "04-convert"), ("sensitive", "05-sensitive")):
+                           ("convert", "06-convert"), ("sensitive", "04-sensitive")):
             pdir = os.path.join(state_dir, "plans", sub)
             os.makedirs(pdir, exist_ok=True)
             if stage in stages:

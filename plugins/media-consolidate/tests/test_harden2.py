@@ -197,7 +197,7 @@ class Harden2(unittest.TestCase):
             with open(os.path.join(sdir, name), "w", encoding="utf-8") as fh:
                 fh.write("import sys\nprint('stub convert %s ok')\n" % name)
         state_dir = os.path.join(base, "state")
-        pdir = os.path.join(state_dir, "plans", "04-convert")
+        pdir = os.path.join(state_dir, "plans", "06-convert")
         os.makedirs(pdir)
         plan = {"version": 1, "tool_versions": {"python": "stub"},
                 "roots": [], "references": [], "settings": {}, "items": []}
@@ -304,7 +304,7 @@ class Harden2(unittest.TestCase):
         with open(big, "wb") as fh:
             fh.write(b"z" * 100000)
         state_dir = os.path.join(base, "state")
-        pdir = os.path.join(state_dir, "plans", "04-convert")
+        pdir = os.path.join(state_dir, "plans", "06-convert")
         os.makedirs(pdir)
         plan = {"version": 1, "tool_versions": {}, "roots": [], "references": [],
                 "settings": {}, "items": [
@@ -1003,15 +1003,15 @@ print("restored %d file(s)" % len(recs))
         self.assertFalse(os.path.exists(os.path.join(src2, "_duplicados", "b.jpg")))
 
     def test_partial_refusal_sensitive_accept(self):
+        """#667: partial refusal on sensitive blocks convert until accepted."""
         base = self._unique("partialsens")
         os.makedirs(base)
         dest = os.path.join(base, "dest")
         os.makedirs(dest)
         state_dir = os.path.join(base, "state")
-        pdir = os.path.join(state_dir, "plans", "04-convert")
+        pdir = os.path.join(state_dir, "plans", "04-sensitive")
         os.makedirs(pdir)
-        plan = {"version": 1, "tool_versions": {}, "roots": [], "references": [],
-                "settings": {}, "items": []}
+        plan = {"schema": 1, "tool": "media-sensitive", "units": []}
         with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
             json.dump(plan, fh)
         with open(os.path.join(pdir, "dryrun.txt"), "w", encoding="utf-8") as fh:
@@ -1020,7 +1020,7 @@ print("restored %d file(s)" % len(recs))
             pbytes = fh.read()
         with open(os.path.join(pdir, "dryrun.txt"), "rb") as fh:
             dbytes = fh.read()
-        token = hashlib.sha256(pbytes + dbytes + b"convert").hexdigest()[:8]
+        token = hashlib.sha256(pbytes + dbytes + b"sensitive").hexdigest()[:8]
         state = {
             "schema": 1, "tool": "media-consolidate", "version": "0.1.0",
             "stage_order": con.STAGE_ORDER,
@@ -1028,40 +1028,40 @@ print("restored %d file(s)" % len(recs))
             "config": {"sources": [{"label": "S", "path": dest, "kind": "folder"}],
                        "work": None, "work_mode": "in-place", "dest": dest,
                        "references": [], "tz": "local", "min_age_minutes": 0,
-                       "skills_dirs": [], "stages_selected": ["convert", "sensitive"]},
+                       "skills_dirs": [], "stages_selected": ["sensitive", "convert"]},
             "siblings": {}, "tool_versions": {},
             "stages": {
                 "intake": {"status": "skipped"}, "repair": {"status": "skipped"},
                 "dedup": {"status": "skipped"}, "organize": {"status": "skipped"},
-                "convert": {
+                "sensitive": {
                     "status": "dry-run",
                     "dry_run": {"at": "never", "token": token,
-                                "output": "plans/04-convert/dryrun.txt"},
+                                "output": "plans/04-sensitive/dryrun.txt"},
                     "dry_run_argv": [sys.executable, "-c",
                                      "import sys; sys.exit(3)"]},
-                "sensitive": {"status": "todo"}}}
+                "convert": {"status": "todo"}}}
         with open(os.path.join(state_dir, "consolidate.json"), "w",
                   encoding="utf-8") as fh:
             json.dump(state, fh)
-        p = self._run_con("apply", "--state", state_dir, "convert",
+        p = self._run_con("apply", "--state", state_dir, "sensitive",
                           "--confirm", token)
         self.assertEqual(p.returncode, 3, p.stderr[-500:])
         with open(os.path.join(state_dir, "consolidate.json"), encoding="utf-8") as fh:
             saved = json.load(fh)
-        self.assertEqual(saved["stages"]["convert"]["status"],
+        self.assertEqual(saved["stages"]["sensitive"]["status"],
                          "applied-with-refusals")
-        self.assertFalse(con.prev_stages_ok(saved, "sensitive")[0])
+        self.assertFalse(con.prev_stages_ok(saved, "convert")[0])
         p = self._run_con("next", "--state", state_dir)
         self.assertIn("accept", p.stdout.lower())
-        self.assertNotIn("scan sensitive", p.stdout)
-        p = self._run_con("accept", "--state", state_dir, "convert")
+        self.assertNotIn("scan convert", p.stdout)
+        p = self._run_con("accept", "--state", state_dir, "sensitive")
         self.assertEqual(p.returncode, 0, p.stderr[-500:])
         with open(os.path.join(state_dir, "consolidate.json"), encoding="utf-8") as fh:
             saved = json.load(fh)
         self.assertTrue(any(d.get("question") == "partial_refusals"
                             and d.get("answer") == "continue"
-                            for d in saved["stages"]["convert"].get("decisions", [])))
-        self.assertTrue(con.prev_stages_ok(saved, "sensitive")[0])
+                            for d in saved["stages"]["sensitive"].get("decisions", [])))
+        self.assertTrue(con.prev_stages_ok(saved, "convert")[0])
 
     # ------------------------------------------- #478 CONS-DEDUP-SPACE-INPLACE
     def test_dedup_space_inplace_uses_source_volume(self):
@@ -1355,7 +1355,7 @@ class ConsPartialUndo(unittest.TestCase):
         dest = os.path.join(base, "dest", "2020")
         os.makedirs(dest)
         _write(os.path.join(dest, "clip.avi"), "x")
-        pdir = os.path.join(base, "state", "plans", "04-convert")
+        pdir = os.path.join(base, "state", "plans", "06-convert")
         os.makedirs(pdir)
         with open(os.path.join(pdir, "plan.json"), "w", encoding="utf-8") as fh:
             json.dump({"version": 1, "tool_versions": {}, "items": []}, fh)
@@ -1381,7 +1381,7 @@ class ConsPartialUndo(unittest.TestCase):
             "status": "dry-run",
             "scan": {"at": "never", "counts": {"done": 0}},
             "dry_run": {"at": "never", "token": token,
-                        "output": "plans/04-convert/dryrun.txt"},
+                        "output": "plans/06-convert/dryrun.txt"},
             "dry_run_argv": [sys.executable, "-c", code]}
         state_dir = self._write_state(base, stages)
         p = self._run_con("apply", "--state", state_dir, "convert", "--confirm", token)
@@ -1415,7 +1415,7 @@ class ConsPartialUndo(unittest.TestCase):
             fh.write(conv_bytes)
         with open(backup, "wb") as fh:
             fh.write(orig_bytes)
-        pdir = os.path.join(base, "state", "plans", "04-convert")
+        pdir = os.path.join(base, "state", "plans", "06-convert")
         os.makedirs(pdir)
         rec = {"op": "convert", "id": "000001", "status": "done",
                "mode": "replace", "src": target, "target": target,
@@ -1452,7 +1452,7 @@ class ConsPartialUndo(unittest.TestCase):
             fh.write(b"user-edited")
         with open(backup2, "wb") as fh:
             fh.write(orig_bytes)
-        pdir2 = os.path.join(base2, "state", "plans", "04-convert")
+        pdir2 = os.path.join(base2, "state", "plans", "06-convert")
         os.makedirs(pdir2)
         rec2 = dict(rec, src=target2, target=target2, backup=backup2)
         with open(os.path.join(pdir2, "journal.jsonl"), "w", encoding="utf-8") as fh:

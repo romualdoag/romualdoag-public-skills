@@ -53,6 +53,16 @@ Format: decision - date - where implemented.
 - Unit = one capture: join only with positive evidence (Live ID, RAW+JPEG <= 1 s, edited variant, sidecar);
   Live video may start up to 4 s before the still (O06, O15).
 - `.nsfw` marker preserved; `_sensivel/` skipped unless `--include-sensitive`; `_sensivel/_quarentena/` always skipped (O03).
+- GoPro factory-default reset dates (#668): default days 2000/2001/2002/2009/2010/2013/2015-01-01
+  (2009-01-01..09) for any camera Make, and for GoPro files (Make/Model/handler/firmware
+  tags or GOPR*/GH*/GX*/GS* names, incl. Takeout re-encodes) the default day plus the
+  next 7 days (multi-day reset sessions) -> `_revisar/`, never filed by that date;
+  suspects grouped in reset-session clusters (`plan.json`/`clusters.csv`);
+  `recover_dates.py` proposes day + offset per cluster from a trip window or dated
+  reference photos with day/time confidence reported separately (synthetic noon
+  start keeping real intervals when no GPS match; no invented day on a multi-day
+  window); approved overrides persist as an XMP sidecar beside the organised copy
+  so a rescan of DEST does not revert the corrected date (apply/undo journaled).
 - `--min-age` (default 10 min) and cloud placeholders skip the WHOLE unit.
 
 ## media-dedup
@@ -87,8 +97,14 @@ Format: decision - date - where implemented.
 - S06 agent-vision tie-break: opt-in, consent per run, remote provider named, minor concern -> stop.
 
 ## media-consolidate (user 2026-12-10)
-- Name `media-consolidate`; runs repair -> dedup -> organize -> convert -> sensitive with a user checkpoint
-  between stages (owner order 2026-12-20, #519: sensitive last); no media logic of its own; resumable; full reverse undo (P01-P03).
+- Name `media-consolidate`; runs intake -> repair -> dedup -> organize -> sensitive -> declutter
+  (optional, `--with-declutter`) -> convert with a user checkpoint between stages (owner order
+  2026-12-24, #667, reverses #519: convert last so files quarantined/moved by sensitive/declutter
+  are never encoded or backed up; sensitive still runs before declutter; `.nsfw` rename keeps
+  its marker through convert; old `convert-before-sensitive` state refused, never reordered;
+  undo strictly reverse convert -> declutter -> sensitive -> organize -> dedup -> repair, sensitive
+  undo refused while convert is applied); no media logic of its own; resumable; full reverse undo
+  (P01-P03).
 - P-U1 (2026-12-10): NO working-area copy by default - stages work directly on the given folders (user says they
   are already a copy); every stage still plan -> dry-run -> confirm -> apply with undo. Copy mode stays an option.
 - P-U2: repair diagnose decodes the WHOLE video. P-U3: sensitive stage is in the default flow, asks before installing
@@ -119,9 +135,10 @@ Format: decision - date - where implemented.
   byte-identical. Delete is never preselected: explicit `--action delete`, full list shown, token
   bound to SHA-256s and dry-run, whole unit only; refuse units with extra sidecar metadata or
   hard-link/alias files; undo reports deleted files as deleted at the user's request.
-- **Consolidate position (#642):** the optional declutter stage runs **last**, after sensitive
-  (`repair -> dedup -> declutter (optional) -> organize -> convert -> sensitive` was drafted, but
-  the owner-accepted safe order is the existing #519 chain with `declutter` appended last so
-  galleries never show sensitive units before the sensitive stage); it is OFF by default
-  (`--with-declutter`), skippable per run, has a user checkpoint, labels/token binding, and strict
-  reverse-order undo refuses undoing earlier stages while declutter is still applied.
+- **Consolidate position (#642, updated by #667):** the optional declutter stage runs after
+  sensitive and **before convert** (it used to run last); the #667 order is
+  `intake -> repair -> dedup -> organize -> sensitive -> declutter (optional) -> convert`,
+  keeping sensitive before declutter so galleries never show sensitive units; it is OFF by
+  default (`--with-declutter`), skippable per run, has a user checkpoint, labels/token
+  binding, and strict reverse-order undo refuses undoing earlier stages while declutter is
+  still applied (convert sits above it and is undone first).

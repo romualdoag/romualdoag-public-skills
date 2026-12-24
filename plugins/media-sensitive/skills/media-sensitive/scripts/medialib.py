@@ -60,7 +60,8 @@ CONSOLIDATE_STATE_ENV = "MEDIA_CONSOLIDATE_STATE"
 
 EXIF_TAGS = [
     "-time:all", "-ContentIdentifier", "-MediaGroupUUID", "-BurstUUID", "-RunTimeValue",
-    "-RunTimeScale", "-Make", "-Model", "-Software", "-HandlerDescription", "-ImageWidth",
+    "-RunTimeScale", "-Make", "-Model", "-Software", "-HandlerDescription", "-FirmwareVersion",
+    "-ImageWidth",
     "-ImageHeight", "-CompressorID", "-VideoCodec", "-Duration", "-FileType", "-MIMEType",
     "-Orientation", "-Rotation", "-GPSLatitude", "-GPSLongitude", "-GPSDateStamp", "-GPSTimeStamp", "-BitsPerSample",
     "-AvgBitrate", "-ColorTransfer?", "-ImageSize",
@@ -68,7 +69,14 @@ EXIF_TAGS = [
 
 BAD_DATE_EXACT = {"1970-01-01 00:00:00", "1904-01-01 00:00:00", "2036-01-01 23:59:59",
                   "1980-01-01 00:00:00", "2000-01-01 00:00:00"}
-CLOCK_RESET_DAYS = {(2000, 1, 1), (2001, 1, 1), (2002, 1, 1), (2010, 1, 1), (2015, 1, 1)}
+# Factory-default dates a camera records when its clock was never set / reset
+# (#668: GoPro libraries showed 2009-01-0x, 2013-01-01 and 2015-01-01 besides
+# the older 2000/2001/2002/2010-01-01). The reset clock keeps running, so a
+# GoPro reset session spans the default day plus the following days.
+GOPRO_RESET_YEARS = frozenset({2000, 2001, 2002, 2009, 2010, 2013, 2015})
+GOPRO_RESET_AFTER_DAYS = 7  # default day + 7 following days (Jan 1..8)
+CLOCK_RESET_DAYS = ({(y, 1, 1) for y in GOPRO_RESET_YEARS}
+                    | {(2009, 1, d) for d in range(2, 10)})
 
 
 # ------------------------------------------------------------ stdio (native Windows)
@@ -736,8 +744,8 @@ TAG_GROUPS = {
     "ImageSize": ("Composite", "File"),
     "Rotation": ("Composite", "QuickTime", "EXIF"),
     "Orientation": ("EXIF", "ExifIFD", "IFD0", "Composite"),
-    "Make": ("EXIF", "ExifIFD", "IFD0"),
-    "Model": ("EXIF", "ExifIFD", "IFD0"),
+    "Make": ("EXIF", "ExifIFD", "IFD0", "UserData"),
+    "Model": ("EXIF", "ExifIFD", "IFD0", "UserData"),
     "LensModel": ("EXIF", "ExifIFD", "MakerNotes", "Composite"),
     "CompressorID": ("QuickTime", "Matroska", "Track*", "File"),
     "VideoCodec": ("QuickTime", "Matroska", "Track*", "File"),
@@ -757,6 +765,7 @@ TAG_GROUPS = {
     "RunTimeValue": ("Keys",),
     "RunTimeScale": ("Keys",),
     "HandlerDescription": ("QuickTime", "Matroska", "Track*", "File"),
+    "FirmwareVersion": ("UserData", "QuickTime", "MakerNotes", "EXIF", "Composite"),
     "Encoder": ("QuickTime", "Matroska", "Track*", "EXIF", "File"),
     "Software": ("EXIF", "ExifIFD", "IFD0", "QuickTime", "Keys", "File"),
     "CompressorName": ("QuickTime", "File"),
@@ -1895,10 +1904,60 @@ def _tz_shaped(seconds, tol=90):
     return 0 < q <= 14 * 3600 and abs(s - q) <= tol
 
 
-def _candidate_rejection(src, d, meta, floor):
+def is_gopro(meta, path=""):
+    """True when the file is a GoPro capture (#668): Make/Model/handler/firmware
+    tags (GoPro writes Make/Model/FirmwareVersion into UserData and the handler
+    as `GoPro AVC`/`GoPro H.265`) or a GoPro file name (GOPR*/GH*/GX*/GS*) -
+    the name marker survives Takeout re-encodes that drop the camera Make."""
+    meta = meta or {}
+    for key in ("Make", "Model", "HandlerDescription", "Encoder", "FirmwareVersion",
+                "Software"):
+        val = tag(meta, key)
+        if not val:
+            continue
+        sv = str(val).strip().lower()
+        if "gopro" in sv:
+            return True
+        if key == "Model" and re.search(r"\bhero\d", sv):
+            return True
+        if key == "FirmwareVersion" and re.match(r"^(?:hd|h\d{2})[\.\d]", sv):
+            return True
+    if path:
+        stem = os.path.splitext(strip_nsfw_marker(os.path.basename(str(path))))[0]
+        stem = re.sub(r"^(?:copy of\s+)+", "", stem, flags=re.I).strip()
+        stem = re.sub(r"\s*\(\d+\)$", "", stem)
+        if re.match(r"^(?:gopr\d|g[hsx]\d)", stem, re.I):
+            return True
+    return False
+
+
+def is_clock_reset_date(d, meta, path=""):
+    """True when (y,m,d) is a camera factory-default reset date (#668).
+
+    Any camera Make makes the listed default days suspect; a GoPro (tags or
+    name) also covers the following days because the reset clock keeps
+    running (multi-day reset sessions, e.g. 2009-01-03..08)."""
+    if d is None:
+        return False
+    ymd = (d.year, d.month, d.day)
+    if is_gopro(meta, path):
+        if ymd in CLOCK_RESET_DAYS:
+            return True
+        return (d.year in GOPRO_RESET_YEARS and d.month == 1
+                and 1 <= d.day <= 1 + GOPRO_RESET_AFTER_DAYS)
+    return bool(tag(meta, "Make")) and ymd in CLOCK_RESET_DAYS
+
+
+SIDECAR_OVERRIDE_LABEL = "media-organize approved override"
+
+
+def _candidate_rejection(src, d, meta, floor, path="", approved_override=False):
     bad = is_bad_date(d)
-    if not bad and tag(meta, "Make") and (d.year, d.month, d.day) in CLOCK_RESET_DAYS \
-            and src not in ("filename", "folder name", "GPS time (UTC)"):
+    # #668: an override sidecar written by organize's --overrides persistence
+    # carries our label; its user-approved date wins even inside a reset window.
+    if not bad and is_clock_reset_date(d, meta, path) \
+            and src not in ("filename", "folder name", "GPS time (UTC)") \
+            and not (approved_override and src.startswith("sidecar ")):
         bad = "camera clock reset default date"
     if not bad and floor and d.year < floor:
         bad = f"before {floor}, impossible for this format/codec"
@@ -1957,8 +2016,9 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     z_offset = bool(off_src and off_src.startswith("OffsetTime")) and \
         str(tag(meta, off_src) or "").strip().upper() == "Z"
     if off is None and r_dto and gps_utc and \
-            not _candidate_rejection("EXIF DateTimeOriginal", r_dto[0], meta, floor) and \
-            not _candidate_rejection("GPS time (UTC)", gps_utc, meta, floor):
+            not _candidate_rejection("EXIF DateTimeOriginal", r_dto[0], meta, floor,
+                                      media_path) and \
+            not _candidate_rejection("GPS time (UTC)", gps_utc, meta, floor, media_path):
         delta = (r_dto[0] - gps_utc).total_seconds()
         q = round(delta / 900) * 900
         tz_at = gps_utc.replace(tzinfo=dt.timezone.utc).astimezone(tz).utcoffset()
@@ -1998,8 +2058,9 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
     # clock is not on +00:00 local after all (e.g. a camera kept on UTC, or a wrong "Z"):
     # never silent - review with the reason (decided after A02c, O16 #97)
     if z_offset and r_dto and gps_utc and \
-            not _candidate_rejection("EXIF DateTimeOriginal", r_dto[0], meta, floor) and \
-            not _candidate_rejection("GPS time (UTC)", gps_utc, meta, floor):
+            not _candidate_rejection("EXIF DateTimeOriginal", r_dto[0], meta, floor,
+                                      media_path) and \
+            not _candidate_rejection("GPS time (UTC)", gps_utc, meta, floor, media_path):
         z_delta = (r_dto[0] - gps_utc).total_seconds()
         if _tz_shaped(z_delta):
             zm = int(round(z_delta / 900)) * 15
@@ -2045,10 +2106,13 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         return next((o for v, o in in_file if abs((v - d).total_seconds()) <= 120), None)
 
     # 1. Apple Photos / Lightroom XMP sidecar (user-adjusted date, local + offset)
+    sidecar_approved = bool(sidecar_meta) and \
+        str(tag(sidecar_meta, "XMP-xmp:Label") or "") == SIDECAR_OVERRIDE_LABEL
     for k in ("XMP-photoshop:DateCreated", "XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate"):
         r = parse_dt(sidecar_meta.get(k)) if sidecar_meta else None
         if r:
-            add(f"sidecar {k}", "high", r[0], r[2], "local time from XMP sidecar", "sidecar")
+            add(f"sidecar {k}", "high", r[0], r[2], "local time from XMP sidecar",
+                "sidecar", approved_override=sidecar_approved)
             break
     # 2. Google Takeout json: its meaning depends on the file's offset (date-sources.md)
     if takeout_utc:
@@ -2193,7 +2257,9 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         if c.get("ambiguous_flag") and not wa_settled(c):
             flags.append(c["ambiguous_flag"])
     for c in cands:
-        c["rejected"] = _candidate_rejection(c["source"], c["datetime"], meta, floor)
+        c["rejected"] = _candidate_rejection(c["source"], c["datetime"], meta, floor,
+                                              media_path,
+                                              approved_override=bool(c.get("approved_override")))
         if c["rejected"]:
             flags.append(f"{c['source']}: {c['rejected']}")
     valid_all = [c for c in cands if not c["rejected"]]

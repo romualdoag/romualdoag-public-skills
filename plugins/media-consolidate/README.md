@@ -5,15 +5,16 @@ Skill portável (Agent Skills / `SKILL.md`) que consolida várias pastas
 única biblioteca `DESTINO/AAAA/AAAA-MM-DD_HHMMSS.ext`, rodando as skills irmãs
 numa ordem fixa com uma parada para você aprovar antes de cada etapa.
 
-**Estado (2.0.13):** pipeline completo (init, doctor, scan, dry-run com token, apply,
+**Estado (2.0.14):** pipeline completo (init, doctor, scan, dry-run com token, apply,
 report e undo global), com estágio opcional de declutter (`--with-declutter`,
-depois de sensitive; desligado por padrão) e testes sintéticos.
+depois de sensitive e antes de convert; desligado por padrão) e testes sintéticos.
 
 > English: one entry point that consolidates photo/video dumps into a single
 > deduplicated, correctly dated library. Repair -> dedup -> organize ->
-> convert -> sensitive, plus an optional opt-in declutter stage that runs
-> last (`--with-declutter`; default flow unchanged), with a user checkpoint
-> before every stage.
+> sensitive -> declutter (optional) -> convert, with a user checkpoint before
+> every stage; convert runs last so files quarantined/moved by sensitive or
+> declutter are never encoded or backed up (`--with-declutter` is opt-in;
+> default flow unchanged).
 > Plan -> dry-run token -> apply; full reverse undo; deletes exact copies or
 > confirmed supported-network stamps only after an explicit user choice + token
 > (quarantine is reversible).
@@ -27,8 +28,9 @@ takeout-parte1.zip + takeout-parte2.zip + exportacao-fotos/   (fontes intactas)
   repair (diagnóstico: 1 vídeo truncado listado, nada alterado)
   dedup (2 grupos exact -> quarentena _duplicados/, desfazer disponível)
   organize (AREA -> DESTINO/2023/2023-05-01_103000.jpg + _revisar/)
-  convert (AVI antigo -> MP4 H.264; original em media-convert-backup/)
   sensitive (renomeia .nsfw com sua aprovação; Live/HEIC nunca analisados)
+  declutter opcional (lixo aprovado -> _declutter/)
+  convert (AVI antigo -> MP4 H.264; original em media-convert-backup/; .nsfw mantido no nome e no backup)
         |
   DESTINO/2023/2023-05-01_103000.jpg ...  (pronto; nada foi apagado)
 ```
@@ -62,10 +64,10 @@ apply --confirm TOKEN -> ... -> report
 - **Conteúdo sensível**: a etapa pergunta antes de baixar os modelos (um tem
   licença AGPL), nunca analisa Live Photos nem HEIC, e nunca apaga nada
   (purga é proibida aqui; só na skill media-sensitive, com dupla confirmação).
-- **Desfazer é na ordem inversa** (sensitive -> convert -> organize -> dedup)
-  e para na primeira etapa que recusar uma unidade; itens já liberados ficam
-  como estão (convertido ou apagado) e não bloqueiam as etapas anteriores;
-  não se desfaz convert com sensitive aplicado (desfaça sensitive primeiro).
+- **Desfazer é na ordem inversa** (convert -> declutter -> sensitive -> organize ->
+  dedup) e para na primeira etapa que recusar uma unidade; itens já liberados
+  ficam como estão (convertido ou apagado) e não bloqueiam as etapas anteriores;
+  não se desfaz sensitive com convert aplicado (desfaça convert primeiro).
 - **Espaço livre**: o `init` e cada `scan` mostram, por volume, o livre agora,
   o pico extra e o que fica usado no fim (estimativa no init, exato após o scan);
   sem espaço, recusa antes de mudar qualquer coisa (1 GiB de margem). Convert pode

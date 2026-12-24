@@ -178,7 +178,7 @@ def real_sibling_contract(tmp):
         p = con_cli("scan", "--state", state, "declutter")
         check("%s: real scan declutter rc=0" % tag, p.returncode == 0,
               "rc=%d %s" % (p.returncode, p.stderr[-400:]))
-        plan = json.load(open(os.path.join(state, "plans", "06-declutter",
+        plan = json.load(open(os.path.join(state, "plans", "05-declutter",
                                            "plan.json"), encoding="utf-8"))
         check("%s: real scan lists the screenshot" % tag,
               len(plan.get("rows", [])) == 1,
@@ -305,7 +305,7 @@ def main():
         p = con_cli("apply", "--state", state, "declutter", "--confirm", tok2 or "x")
         check("enabled: apply declutter rc=0", p.returncode == 0,
               "rc=%d %s" % (p.returncode, p.stderr[-400:]))
-        argv_p = os.path.join(state, "plans", "06-declutter", "apply_argv.json")
+        argv_p = os.path.join(state, "plans", "05-declutter", "apply_argv.json")
         argv = json.load(open(argv_p, encoding="utf-8")) if os.path.isfile(argv_p) else []
         check("enabled: apply forwards --action quarantine --only labels --apply --confirm",
               "--action" in argv and argv[argv.index("--action") + 1] == "quarantine"
@@ -329,7 +329,7 @@ def main():
         check("undo: declutter undo dry-run prints token", p.returncode == 0 and bool(utok),
               "rc=%d %s" % (p.returncode, (p.stdout or "")[-300:]))
         # journal edited after dry-run invalidates the undo token
-        jpath = os.path.join(state, "plans", "06-declutter", "journal.jsonl")
+        jpath = os.path.join(state, "plans", "05-declutter", "journal.jsonl")
         with open(jpath, "a", encoding="utf-8") as fh:
             fh.write('{"op": "tamper"}\n')
         p = con_cli("undo", "--state", state, "--to", "declutter",
@@ -361,7 +361,7 @@ def main():
         check("delete: dry-run shows permanent deletion list and token",
               p.returncode == 0 and "PERMANENT DELETION" in (p.stdout or "")
               and bool(token_of(p)), "rc=%d %s" % (p.returncode, (p.stdout or "")[-400:]))
-        argv_p = os.path.join(state2, "plans", "06-declutter", "apply_argv.json")
+        argv_p = os.path.join(state2, "plans", "05-declutter", "apply_argv.json")
         # dry-run recorded child argv only after apply; apply now
         tok3 = token_of(p)
         p = con_cli("apply", "--state", state2, "declutter", "--confirm", tok3 or "x")
@@ -385,14 +385,16 @@ def main():
             doc = json.load(fh)
         check("skip: declutter recorded skipped",
               doc["stages"]["declutter"]["status"] == "skipped")
-        check("module: declutter registered last with media-declutter sibling",
-              con.STAGES[-1] == "declutter"
-              and con.PLAN_SUBDIR["declutter"] == "06-declutter"
+        check("module: declutter between sensitive and convert (#667)",
+              con.STAGES[-1] == "convert"
+              and con.STAGES.index("sensitive") < con.STAGES.index("declutter") < con.STAGES.index("convert")
+              and con.PLAN_SUBDIR["declutter"] == "05-declutter"
               and con.STAGE_SKILL["declutter"] == "media-declutter"
-              and con.UNDO_ORDER[0] == "declutter")
+              and con.UNDO_ORDER[0] == "convert"
+              and con.UNDO_ORDER.index("declutter") < con.UNDO_ORDER.index("sensitive"))
         # hard-kill orphan intent on disk must not count as applied work
         hk_state = os.path.join(tmp, "hardkill", "state")
-        hk_plan = os.path.join(hk_state, "plans", "06-declutter")
+        hk_plan = os.path.join(hk_state, "plans", "05-declutter")
         os.makedirs(hk_plan, exist_ok=True)
         hk_src = os.path.join(tmp, "hardkill", "src.png")
         open(hk_src, "wb").write(b"x")
