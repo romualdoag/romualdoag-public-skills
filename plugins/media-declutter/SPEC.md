@@ -1,6 +1,7 @@
 # media-declutter - specification (DECLUTTER-SPEC, #633)
 
-Status: v1 spec approved; the standalone read-only scan is implemented in #635.
+Status: v1 spec approved; the standalone read-only scan is implemented in #635,
+with opt-in OCR (#637) and opt-in pixel screenshot detection (#639).
 Language: English. The user talks to the agent in pt-BR. This file is the
 authoritative contract; `skills/media-declutter/references/taxonomy.md` is the
 short operator summary.
@@ -17,9 +18,10 @@ separate card (`DECLUTTER-CONSOLIDATE`, #642); its position in the pipeline is
 still to be confirmed there.
 
 Out of scope for v1: throwaway utility photos (repairs, blurred, accidental)
-(#633 decision 5); pixel analysis of any kind (later cards #639/#641);
-OCR (#637); embedding models (#640); learning from labels (#643); moving,
-quarantining or deleting files (#638).
+(#633 decision 5); embedding models (#640); learning from labels (#643);
+moving, quarantining or deleting files (#638). Opt-in local OCR (#637) and
+opt-in pixel screenshot detection (#639) are implemented as extra passes in
+the scan; both default off and keep the metadata-only default unchanged.
 
 ## 1. Classes and subclasses
 
@@ -92,6 +94,15 @@ photo, a video call) default to `review`/`keep`, never `junk-candidate`:
   `review`;
 - OCR (#637) classifies receipts/bookings/travel text as `keep_suggested` and
   ambiguous text as `review`; no match becomes `screenshot_other`, not junk.
+  With useful-name hint plus chat OCR the row stays `review` (never junk).
+  The OCR pass is opt-in (`--ocr`), local and in-memory only: only category
+  ids (`ocr_*`) and the numeric `text_area_ratio` feature are persisted; no
+  recognised text, no OCR cache, no network. Missing engine prints one
+  warning, exits 0 and produces output identical to the flag being off. A
+  per-file OCR failure demotes a marked `junk-candidate` to `review` with the
+  `ocr_failed` reason token. Pixel-only rows never become `junk-candidate`
+  through OCR: chat OCR on a pixel-flagged row stays `review` (subclass
+  `chat`).
 
 ## 5. Safety contract
 
@@ -113,7 +124,24 @@ photo, a video call) default to `review`/`keep`, never `junk-candidate`:
   never classifies it from filename or sidecar alone. Overlapping/nested scan
   roots are de-duplicated so one physical file yields one unit and one row.
 - **HEIC/HEIF that is not part of a Live Photo**: metadata signals only, no
-  pixel analysis (#633 decision 4; v1 has no pixel analysis at all).
+  pixel analysis (#633 decision 4); never OCR'd or pixel-probed.
+- **Opt-in pixel screenshot detection (`--pixels`, #639)**: local ffmpeg
+  decodes one 160x320 rgb24 frame and computes features in pure Python; only
+  non-HEIC/HEIF image units without a metadata marker are probed, after the
+  Live/sensitive/placeholder/fresh/veto filters. It only adds `review` rows
+  with a reason (never raises above `review` by itself), requires portrait
+  aspect (height/width >= 1.95), uses screen sizes learned from
+  marker-confirmed files in the same scan (no hard-coded resolution table),
+  and writes no frame/feature cache. Missing ffmpeg prints one warning, exits
+  0 and produces output identical to the flag being off. Thresholds and
+  synthetic smoke numbers (uncalibrated; real calibration pending #636) are in
+  `skills/media-declutter/references/thresholds.md`.
+- **Opt-in local OCR (`--ocr`, #637)**: Tesseract CLI + tessdata_fast
+  (Apache-2.0; decision and host evidence in
+  `skills/media-declutter/references/ocr-engines.md`); runs only on screenshot
+  candidates (marker or pixel-flagged) and never on HEIC/HEIF, Live or video
+  units; no install/download/network at scan time (installing tesseract or
+  downloading language data needs explicit owner consent first).
 - **Media-sensitive wins**: units flagged by `media-sensitive` never appear in
   declutter galleries: files under `_sensivel/`, `.nsfw.` marked members and
   members of a unit carrying such a marker are excluded before classification.
@@ -147,12 +175,21 @@ photo, a video call) default to `review`/`keep`, never `junk-candidate`:
 - `plan.json`: schema, options, counts (including `keep`, `review`,
   `junk-candidate`, skipped placeholders/Live/fresh/other) and one row per
   candidate unit with `path`, `members`, `class`, `subclass`, `reasons`,
-  `origin`, `capture_date`, `original_name`, `size_bytes`, `kind`.
+  `origin`, `capture_date`, `original_name`, `size_bytes`, `kind`. With
+  `--ocr` active, analyzed rows also carry `ocr_class` (category id only) and
+  `features.text_area_ratio`; counts add `ocr_analyzed`, `ocr_failed` and one
+  `ocr_<category>` per category, and options record `ocr`, `ocr_engine`,
+  `ocr_langs`. With `--pixels` active, counts add `pixel_probed`,
+  `pixel_flagged`, `pixel_learned_sizes` and
+  `pixel_learned_screen_size_matches`, options record `pixels`, and rows carry
+  numeric pixel `features`. Flag-off plan keeps the metadata-only shape.
 - `review.csv`: `path,class,subclass,reasons,origin,capture_date,size_bytes`
   (no `label` column: nothing is preselected; the shared `review_ui.py`
   `declutter` profile writes `path,label,class,subclass,reasons` labels).
-- `report.html`: counts-only summary table (no paths or names).
-- `summary.txt`: counts-only text summary (no paths or names).
+- `report.html`: counts-only summary table (no paths or names), with extra
+  OCR/pixel counter rows only when those passes are active.
+- `summary.txt`: counts-only text summary (no paths or names), same extra
+  counter lines only when active.
 
 Signals requested in v1: `UserComment` (EXIF and XMP), `ExposureTime`,
 `FNumber` via `ml.exiftool_json_cached(..., extra=ml.EXIF_TAGS + [...])`

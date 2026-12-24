@@ -175,7 +175,7 @@ import frames as fr  # noqa: E402
 import medialib as ml  # noqa: E402
 import tiers  # noqa: E402
 
-VERSION = "2.0.9"
+VERSION = "2.0.10"
 SKIP_DIRS = {".git", "@eaDir", ".Trash", ".Trashes", ".Spotlight-V100", ".fseventsd",
              "_revisar", "_duplicados", "_sensivel", "_social_stamp", "media-repair-backup"}
 

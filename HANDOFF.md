@@ -14,8 +14,13 @@ libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
 
-**Release 2.0.9 (2026-12-23):** all seven skills are at 2.0.9: **media-declutter**
-gains the opt-in local evaluation harness (`declutter_eval.py`, #636: seeded
+**Release 2.0.10 (2026-12-24):** all seven skills are at 2.0.10: **media-declutter**
+gains opt-in local OCR (`textclass.py`, #637: Tesseract TSV in memory, category
+ids + numeric text-area ratio only, missing engine = one warning + unchanged
+output) and opt-in pixel screenshot detection (`pixels.py`, #639: ffmpeg
+160x320 raw probe, review-only rows, learned screen sizes, thresholds and
+synthetic smoke numbers in `references/thresholds.md`). The 2.0.9 release added
+the opt-in local evaluation harness (`declutter_eval.py`, #636: seeded
 uniform/targeted sampling, owner keep/junk labels via `review_ui.py`, false-flag
 rate on messenger keepers, Wilson intervals, near-duplicate train/test split,
 counts-only shareable summary, private `--eval-inventory` CSV) and the opt-in
@@ -54,9 +59,9 @@ label metrics, on top of the 2.0.3 media-dedup social-stamp bakeoff (#630) and
 latentdivergence rejection (#627), the 2.0.2 opt-in extra review passes
 (#621/#623, `tiebreak.py` + Marqo), the 2.0.1 temp-leftover cleanup (#628) and
 the shipped-file version-bump guard in `tests/check_repo.py` (#620, `2.0.0` is
-the baseline; every PR touching shipped files bumps all six + CHANGELOG).
+the baseline; every PR touching shipped files bumps all seven + CHANGELOG).
 
-O 2.0.5 tambem inclui as correcoes de seguranca de caminho/rename do medialib compartilhado (#647/#648): fallback de hard link seguro, sem `os.rename` simples no POSIX (ENOTSUP fail-closed), erros Windows 1/50 no fallback de dedup/sensitive/repair, e `path_inside` por identidade de diretorio (UNC/hostname/IP vs local, fail-closed) preservando `--reference`.
+O 2.0.6 tambem inclui as correcoes de seguranca de caminho/rename do medialib compartilhado (#647/#648): fallback de hard link seguro, sem `os.rename` simples no POSIX (ENOTSUP fail-closed), erros Windows 1/50 no fallback de dedup/sensitive/repair, e `path_inside` por identidade de diretorio (UNC/hostname/IP vs local, fail-closed) preservando `--reference`.
 
 Update installed plugins with the commands in README "Como atualizar" (Claude
 Code only refreshes cached plugin files when the version changes).
@@ -149,7 +154,7 @@ closed), dedup forkserver fix #532 (#518), storage preflight/move #536/#537/#538
 | media-convert | implemented: scan/apply/undo, parity, quality report, WAL2/WAL3, hwaccel, `win-setup.ps1`, storage move/batches/release (#521/#538), severe-HW CPU retry (#531/#539), MP4 header version allowlist (#535/#539); 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`, `test_scan_siblings.py`; 947 checks at #549; gate #60 a98e678 green | #550 (Takeout phone videos rejected: `ilst` make/model/location), #57 (A03 real-library audit), #353/#354 (win nvenc / mac videotoolbox calibration - owner); gate #378 |
 | media-sensitive | implemented (1.0.0): scan/apply/undo, tie-break opt-in, `review_app`, dense sampling, jobs/resume, pinned models, storage move/preflight (#524/#536); runs last in consolidate (#519/#537) | `run_tests.py` (689 passed at #530 refresh on c17a000; green at #536) + `test_real_models.py`, `test_incremental.py`, `test_photos_guard.py`, `test_storage.py`; gate #451/#530 green | none skill-specific; gate #378 (full evals once before v1.0.0) |
 | media-consolidate | implemented (P02, 1.0.0): init/doctor/scan/dry-run/apply/undo, `space_plan.py`, six stages `intake -> repair -> dedup -> organize -> convert -> sensitive`, storage preflight/move (#525/#537), undo partial + repair serial (#533/#534/#540), release flow (#546/#549) | `run_tests.py` (819 checks at #549) + `test_harden2.py`, `test_incremental.py`, `test_win_native.py`; suite green at #530 refresh on c17a000 | #40 (P03 real-library audit, blocks v1.0.0), #551 (`partial` on fully applied stages), gate #378 |
-| media-declutter | new in 2.0.5: SPEC + read-only metadata scan core (#633/#635): classes keep/review/junk-candidate, keep vetoes, forbidden lone signals, Live Photos fail-closed excluded, no pixels in v1, `plan.json`/`review.csv`/counts-only reports | `tests/run_tests.py` (synthetic; Live pair with/without CID absent, EXIF/XMP marker, vetoes, WhatsApp no-score, placeholder 0 reads, journal names/dates, no ffmpeg) | review/apply/quarantine (#638), eval (#636), OCR (#637), pixels (#639), models (#640), video (#641), consolidate stage (#642), learn (#643) |
+| media-declutter | new in 2.0.5: SPEC + read-only metadata scan core (#633/#635): classes keep/review/junk-candidate, keep vetoes, forbidden lone signals, Live Photos fail-closed excluded, no pixels in v1, `plan.json`/`review.csv`/counts-only reports; 2.0.9: opt-in local OCR (#637, category ids + text-area ratio only) and opt-in pixel screenshot probe (#639, review-only rows, learned screen sizes) | `tests/run_tests.py` (synthetic; Live pair with/without CID absent, EXIF/XMP marker, vetoes, WhatsApp no-score, placeholder 0 reads, journal names/dates, OCR categories/privacy/parity, pixel fixtures/learned sizes/HEIC/Live/placeholder; 120/122 checks with real OCR engine) | review/apply/quarantine (#638), eval (#636), models (#640), video (#641), consolidate stage (#642), learn (#643) |
 
 Shared infra (main): `shared/` canonical `medialib.py`, `review_ui.py`, `check_prereqs.sh`,
 `apple_playable.swift` synced by `tools/sync_shared.py` per `shared/targets.json`; `medialib.py`

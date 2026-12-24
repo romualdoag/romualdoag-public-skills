@@ -58,7 +58,7 @@ try:
 except Exception:  # noqa: BLE001 - the module stays usable standalone
     ml = None
 
-VERSION = "2.0.9"
+VERSION = "2.0.10"
 SCHEMA = 1
 EMBEDDING_VERSION = "scores-v1"
 MODEL_VERSION = "media-sensitive-1.0.0"

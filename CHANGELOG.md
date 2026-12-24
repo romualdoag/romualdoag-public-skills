@@ -4,6 +4,47 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.10] - 2026-12-24
+
+Passes opt-in locais de OCR e de detecção de screenshot por píxels no
+media-declutter (#637, #639); os sete plugins passam a **2.0.10**. Quem já tem os
+plugins instalados precisa atualizar (veja "Como atualizar" no [README](README.md));
+o Claude Code só troca os arquivos instalados quando o número da versão muda.
+
+### Adicionado
+
+- **media-declutter - OCR opt-in local (#637)** - `scripts/textclass.py` com
+  Tesseract CLI + `tessdata_fast` (Apache-2.0; decisão, licenças, tamanhos e
+  latência em `references/ocr-engines.md`): OCR em candidatos de screenshot
+  (marcador ou píxels), classes keyword/shape em memória
+  (`keep_suggested`/`chat`/`review`/`screenshot_other`), persistindo apenas
+  ids de categoria (`ocr_*`) e a razão numérica `text_area_ratio`; recibo
+  dentro de conversa vira `review`, conversa vira `junk-candidate`/`chat`,
+  sem match vira `screenshot_other` (nunca lixo). Falha de OCR por arquivo
+  rebaixa candidato marcado para `review` (`ocr_failed`); linha só de píxels
+  permanece `review` mesmo com chat no OCR. Sem texto OCR em saída,
+  cache ou log; sem rede e sem instalar/baixar nada no scan; motor ausente
+  gera um aviso, sai 0 e produz saída idêntica à sem `--ocr`. Flag `--ocr`
+  desligada por padrão.
+- **media-declutter - detecção de screenshot por píxels opt-in (#639)** -
+  `scripts/pixels.py`: sonda ffmpeg 160x320 em Python puro (cobertura top-8
+  4 bits, linhas uniformes, densidades de borda/plano/suave, barra de status,
+  layout de balões de conversa), aspecto retrato >= 1.95, tamanhos de tela
+  aprendidos de arquivos confirmados por marcador (sem tabela fixa), sem
+  cache de quadros; só adiciona linhas `review` com motivo
+  (`pixel_screenshot*`), nunca sobe para lixo sozinha; HEIC/HEIF, Live Photos,
+  placeholders, vídeos e vetos continuam fora; ffmpeg ausente gera um aviso,
+  sai 0 e mantém a saída idêntica à sem `--pixels`. Limiares não calibrados e
+  números sintéticos com intervalos de Wilson em `references/thresholds.md`
+  (calibração real fica para o cartão de avaliação).
+- **media-declutter** - `requirements.tsv` ganha linha opcional `tesseract`
+  (instalação/download de dados só com consentimento), `SPEC.md`,
+  `README.md`, `SKILL.md` e `DEVLOG.md` atualizados; testes sintéticos novos
+  para OCR, píxels, paridade sem motor/ferramenta, HEIC/Live/placeholder e
+  privacidade (marcador renderizado nunca aparece em saída/cache/log).
+- **Bump de versão** - os sete plugins passam a **2.0.10** (shared alterado);
+  `shared/review_ui.py` sincronizado nas cópias e com `VERSION` 2.0.10.
+
 ## [2.0.9] - 2026-12-23
 
 O **media-declutter** ganha a avaliação local opt-in e o bakeoff opt-in de

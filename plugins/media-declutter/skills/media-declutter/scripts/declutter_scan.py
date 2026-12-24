@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Read-only low-value content scan using metadata signals (DECLUTTER-SCAN-CORE #635).
+"""Read-only low-value content scan (DECLUTTER-SCAN-CORE #635, #637, #639).
 
 Usage:
   python3 -I declutter_scan.py ROOT [ROOT ...] --out PLAN_DIR
       [--min-age MIN] [--cache FILE] [--organize-journal FILE ...]
-      [--include-takeout-trash]
+      [--include-takeout-trash] [--ocr] [--pixels]
 
 What it does (see ../../SPEC.md):
 - walks the roots with the shared library guards (symlinks/junctions never
@@ -14,10 +14,20 @@ What it does (see ../../SPEC.md):
 - groups whole capture units with ml.build_units (shared grouping rules, P2);
 - never analyses or lists Live Photo units (fail-closed: ContentIdentifier /
   MediaGroupUUID, same-stem still+video pair, or probable motion part);
-- never analyses pixels in v1 (metadata only) and never uses ffmpeg;
-- reads media metadata with ml.exiftool_json_cached(..., extra=ml.EXIF_TAGS +
-  ["-UserComment", "-ExposureTime", "-FNumber"]) without changing the shared
-  tag list;
+- metadata-only by default (never decodes pixels unless opt-in flags are
+  given); reads media metadata with ml.exiftool_json_cached(..., extra=
+  ml.EXIF_TAGS + ["-UserComment", "-ExposureTime", "-FNumber"]) without
+  changing the shared tag list;
+- opt-in `--ocr` (textclass.py): local Tesseract OCR on screenshot
+  candidates; keyword/shape classes stay in memory, only category ids and the
+  numeric text-area ratio are persisted; missing engine warns once and
+  continues with output identical to the flag being off; no network, no
+  downloads, no OCR cache;
+- opt-in `--pixels` (pixels.py): local ffmpeg 160x320 raw probe for unmarked
+  image candidates; adds `review` rows only (never junk by itself), never for
+  HEIC/HEIF/Live/video units, screen sizes learned from marker-confirmed
+  files (no hard-coded table); missing ffmpeg warns once and continues as
+  without the flag;
 - reads Takeout sidecar title/origin next to ml.read_takeout_time and
   ml.read_takeout_title;
 - recovers original names/dates from media-organize journals when given
@@ -47,11 +57,14 @@ import re
 import stat
 import sys
 import time
+from collections import Counter
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
+import pixels as px  # noqa: E402
+import textclass as tc  # noqa: E402
 
-VERSION = "2.0.9"
+VERSION = "2.0.10"
 PLAN_SCHEMA = 1
 OUT_FILES = ("plan.json", "review.csv", "report.html", "summary.txt")
 REVIEW_HEADER = ["path", "class", "subclass", "reasons", "origin",
@@ -128,6 +141,14 @@ def parse_args(argv=None):
                          "must be outside every scanned root (default: off)")
     ap.add_argument("--force-inventory", action="store_true",
                     help="with --eval-inventory: allow replacing an existing file")
+    ap.add_argument("--ocr", action="store_true",
+                    help="opt-in local OCR on screenshot candidates (Tesseract; "
+                         "no downloads/network; missing engine warns once and "
+                         "continues as if the flag were off)")
+    ap.add_argument("--pixels", action="store_true",
+                    help="opt-in screenshot detection from pixels via local "
+                         "ffmpeg (adds review rows only; HEIC/HEIF and Live "
+                         "units are never probed; missing ffmpeg warns once)")
     return ap.parse_args(argv)
 
 
@@ -364,6 +385,121 @@ def _useful_name_hint(names):
     return None
 
 
+def _orientation_swaps(value):
+    """True when EXIF orientation rotates 90/270 (dimensions are swapped)."""
+    if isinstance(value, (int, float)):
+        return int(value) in (5, 6, 7, 8)
+    s = str(value or "").strip().lower()
+    m = re.search(r"\b([1-8])\b", s)
+    if m:
+        return int(m.group(1)) in (5, 6, 7, 8)
+    return "rotate 90" in s or "rotate 270" in s
+
+
+def _first_image_dims(metas):
+    """Return (width, height) from metadata tags, or (None, None)."""
+    for meta in metas:
+        w = h = None
+        size = None
+        orient = None
+        for k, v in (meta or {}).items():
+            bare = k.split(":", 1)[-1]
+            if v is None:
+                continue
+            if bare == "ImageWidth":
+                try:
+                    w = int(float(v))
+                except (TypeError, ValueError):
+                    pass
+            elif bare == "ImageHeight":
+                try:
+                    h = int(float(v))
+                except (TypeError, ValueError):
+                    pass
+            elif bare == "ImageSize" and isinstance(v, str) and "x" in v:
+                size = v
+            elif bare == "Orientation":
+                orient = v
+        if (not w or not h) and size:
+            parts = size.lower().split("x", 1)
+            try:
+                w = int(parts[0].strip())
+                h = int(parts[1].strip())
+            except (IndexError, ValueError):
+                pass
+        if w and h and w > 0 and h > 0:
+            if _orientation_swaps(orient):
+                return int(h), int(w)
+            return int(w), int(h)
+    return None, None
+
+
+def _unit_media_members(unit):
+    return [os.path.abspath(p) for p in unit["members"]
+            if _is_media(p)]
+
+
+def _unit_pixel_eligible(unit):
+    """Whole unit must be non-HEIC/HEIF image members (never video/raw)."""
+    media = _unit_media_members(unit)
+    if not media:
+        return False
+    return all(px.is_pixel_eligible_path(p) for p in media)
+
+
+def _unit_ocr_eligible(unit):
+    """Whole unit must consist of OCR-eligible images (no HEIC/HEIF/video)."""
+    media = _unit_media_members(unit)
+    if not media:
+        return False
+    return all(tc.is_ocr_eligible_path(p) for p in media)
+
+
+def _pick_eligible_image(unit, eligible_fn):
+    candidates = [unit.get("main")] + list(unit["members"])
+    seen = set()
+    for p in candidates:
+        if not p:
+            continue
+        ap = os.path.abspath(p)
+        if ap in seen:
+            continue
+        seen.add(ap)
+        if _is_media(ap) and eligible_fn(ap):
+            return ap
+    return None
+
+
+def _apply_ocr_result(ctx, result):
+    """Merge one OCR category into a candidate context (category id only)."""
+    category = result.get("category")
+    if category not in tc.CATEGORIES:
+        return False
+    reasons = ctx["reasons"]
+    reasons.append("ocr_%s" % category)
+    ctx["ocr_class"] = category
+    feats = dict(ctx.get("features") or {})
+    feats["text_area_ratio"] = result.get("text_area_ratio", 0.0)
+    ctx["features"] = feats
+    useful = any(r.startswith("useful_name_hint:") for r in reasons)
+    if category == "chat":
+        ctx["subclass"] = "chat"
+        # Only a marker-based screenshot can become junk-candidate; a
+        # pixel-only row stays review (the pixel tier never raises it).
+        if (useful or not ctx.get("marker")
+                or ctx.get("class") != "junk-candidate"):
+            ctx["class"] = "review"
+        else:
+            ctx["class"] = "junk-candidate"
+    elif category == "review":
+        ctx["subclass"] = "chat"
+        ctx["class"] = "review"
+    else:  # keep_suggested and screenshot_other are useful/other, never junk
+        ctx["subclass"] = "screenshot"
+        ctx["class"] = "review"
+    return True
+
+
 def _is_whatsapp(names, metas, title):
     cand = list(names) + ([title] if title else [])
     for name in cand:
@@ -527,8 +663,8 @@ def _sha1(*parts):
 
 
 def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
-         include_takeout_trash=False, now=None, eval_inventory=None,
-         force_inventory=False):
+         include_takeout_trash=False, now=None, ocr=False, pixels=False,
+         eval_inventory=None, force_inventory=False):
     """Run the read-only scan and write outputs; returns result dict."""
     out_dir = os.path.abspath(out_dir)
     inv_path = os.path.abspath(eval_inventory) if eval_inventory else None
@@ -571,6 +707,31 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
             raise RuntimeError("REFUSED: --eval-inventory %s is inside scanned "
                                "root %s (the scan must never write inside the "
                                "library)" % (inv_path, root_abs))
+
+    # Opt-in passes: never install/download anything; a missing engine/tool is
+    # one warning and the scan continues with output identical to the flag off.
+    ocr_active = False
+    ocr_engine = None
+    if ocr:
+        engine, why = tc.detect_engine()
+        if engine:
+            ocr_active = True
+            ocr_engine = engine
+        else:
+            sys.stderr.write(
+                "declutter_scan: warning: OCR requested but unavailable (%s); "
+                "continuing without OCR\n" % why)
+            sys.stderr.flush()
+    pixels_active = False
+    if pixels:
+        if px.find_ffmpeg() is None:
+            sys.stderr.write(
+                "declutter_scan: warning: pixel probing requested but ffmpeg "
+                "unavailable; continuing without pixels\n")
+            sys.stderr.flush()
+        else:
+            pixels_active = True
+
     os.makedirs(out_dir, exist_ok=True)
     journal_map = load_organize_journals(list(journals))
     if now is None:
@@ -648,8 +809,19 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
         "skipped_empty": skip_counts.get("empty", 0),
         "skipped_non_regular": skip_counts.get("non_regular", 0),
     }
-    rows = []
+    keep_vetoed = 0
+    keep_no_signal = 0
+    pixel_probed = 0
+    pixel_flagged = 0
+    pixel_learned_matches = 0
+    ocr_analyzed = 0
+    ocr_failed = 0
+    ocr_cats = {c: 0 for c in tc.CATEGORIES}
+    pending_no_signal = []
+    pending_candidates = []
+    marker_dims = []
     inventory_rows = [] if eval_inventory else None
+
     for raw in sorted(raw_units, key=lambda g: g["main"]):
         unit = {
             "dir": raw.get("dir"), "root": raw.get("root"),
@@ -729,44 +901,168 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
                     xmp_rating = val
         is_video = any(_ext(p) in ml.VIDEO_EXT for p in unit["members"])
         cls, subclass, reasons = classify(metas, side, names, xmp_rating, is_video)
+        marker = any(_screenshot_marker(m) for m in metas)
+
         if cls == "keep":
-            counts["keep"] += 1
             if reasons:
-                counts["keep_vetoed"] += 1
-            else:
-                counts["keep_no_signal"] += 1
-            if inventory_rows is not None:
-                inventory_rows.append({
-                    "path": os.path.abspath(unit["main"]),
-                    "class": "keep",
-                    "subclass": "",
-                    "reasons": reasons,
-                    "origin": ("whatsapp" if _is_whatsapp(names, metas, side["title"])
-                               else "unknown"),
-                    "capture_date": _capture_date(metas, original_name),
-                    "size_bytes": _unit_size(unit),
-                    "kind": "video" if is_video else "image",
+                keep_vetoed += 1
+                if inventory_rows is not None:
+                    inventory_rows.append({
+                        "path": os.path.abspath(unit["main"]),
+                        "class": "keep",
+                        "subclass": "",
+                        "reasons": reasons,
+                        "origin": ("whatsapp" if _is_whatsapp(
+                            names, metas, side["title"]) else "unknown"),
+                        "capture_date": _capture_date(metas, original_name),
+                        "size_bytes": _unit_size(unit),
+                        "kind": "video" if is_video else "image",
+                    })
+                continue
+            if pixels_active and _unit_pixel_eligible(unit):
+                pending_no_signal.append({
+                    "unit": unit, "metas": metas, "side": side, "names": names,
+                    "is_video": is_video, "original_name": original_name,
+                    "xmp_rating": xmp_rating, "class": "keep",
+                    "subclass": "", "reasons": [], "features": None,
+                    "ocr_class": None,
                 })
+            else:
+                keep_no_signal += 1
+                if inventory_rows is not None:
+                    inventory_rows.append({
+                        "path": os.path.abspath(unit["main"]),
+                        "class": "keep",
+                        "subclass": "",
+                        "reasons": [],
+                        "origin": ("whatsapp" if _is_whatsapp(
+                            names, metas, side["title"]) else "unknown"),
+                        "capture_date": _capture_date(metas, original_name),
+                        "size_bytes": _unit_size(unit),
+                        "kind": "video" if is_video else "image",
+                    })
             continue
+
         origin = "whatsapp" if _is_whatsapp(names, metas, side["title"]) else "unknown"
         capture_date = _capture_date(metas, original_name)
+        ctx = {
+            "unit": unit, "metas": metas, "side": side, "names": names,
+            "is_video": is_video, "original_name": original_name,
+            "xmp_rating": xmp_rating, "origin": origin,
+            "capture_date": capture_date, "class": cls,
+            "subclass": subclass, "reasons": list(reasons),
+            "features": None, "ocr_class": None, "marker": marker,
+        }
+        if marker and not is_video:
+            w, h = _first_image_dims(metas)
+            if w and h:
+                marker_dims.append((int(w), int(h)))
+        pending_candidates.append(ctx)
+
+    learned_screens = set(marker_dims) if pixels_active else set()
+    if pixels_active:
+        for ctx in pending_no_signal:
+            unit = ctx["unit"]
+            target = _pick_eligible_image(unit, px.is_pixel_eligible_path)
+            if not target:
+                keep_no_signal += 1
+                if inventory_rows is not None:
+                    inventory_rows.append({
+                        "path": os.path.abspath(unit["main"]),
+                        "class": "keep",
+                        "subclass": "",
+                        "reasons": [],
+                        "origin": ("whatsapp" if _is_whatsapp(
+                            ctx["names"], ctx["metas"],
+                            ctx["side"]["title"]) else "unknown"),
+                        "capture_date": _capture_date(
+                            ctx["metas"], ctx["original_name"]),
+                        "size_bytes": _unit_size(unit),
+                        "kind": "video" if ctx.get("is_video") else "image",
+                    })
+                continue
+            w, h = _first_image_dims(ctx["metas"])
+            res = px.detect(target, width=w, height=h,
+                            learned_screens=learned_screens)
+            if res.get("probed"):
+                pixel_probed += 1
+            if res.get("flagged"):
+                pixel_flagged += 1
+                feats = dict(res.get("features") or {})
+                ctx["class"] = "review"
+                ctx["subclass"] = "screenshot"
+                ctx["reasons"] = list(res.get("reasons") or ["pixel_screenshot"])
+                ctx["features"] = feats
+                ctx["origin"] = ("whatsapp" if _is_whatsapp(
+                    ctx["names"], ctx["metas"], ctx["side"]["title"])
+                    else "unknown")
+                ctx["capture_date"] = _capture_date(
+                    ctx["metas"], ctx["original_name"])
+                if feats.get("learned_screen_size"):
+                    pixel_learned_matches += 1
+                pending_candidates.append(ctx)
+            else:
+                keep_no_signal += 1
+                if inventory_rows is not None:
+                    inventory_rows.append({
+                        "path": os.path.abspath(unit["main"]),
+                        "class": "keep",
+                        "subclass": "",
+                        "reasons": [],
+                        "origin": ("whatsapp" if _is_whatsapp(
+                            ctx["names"], ctx["metas"],
+                            ctx["side"]["title"]) else "unknown"),
+                        "capture_date": _capture_date(
+                            ctx["metas"], ctx["original_name"]),
+                        "size_bytes": _unit_size(unit),
+                        "kind": "video" if ctx.get("is_video") else "image",
+                    })
+
+    if ocr_active:
+        for ctx in pending_candidates:
+            if ctx["subclass"] != "screenshot":
+                continue
+            unit = ctx["unit"]
+            if not _unit_ocr_eligible(unit):
+                continue
+            target = _pick_eligible_image(unit, tc.is_ocr_eligible_path)
+            if not target:
+                continue
+            res = tc.classify_image(target, engine=ocr_engine)
+            if not res:
+                ocr_failed += 1
+                if ctx["class"] == "junk-candidate":
+                    ctx["class"] = "review"
+                if "ocr_failed" not in ctx["reasons"]:
+                    ctx["reasons"].append("ocr_failed")
+                continue
+            if _apply_ocr_result(ctx, res):
+                ocr_analyzed += 1
+                ocr_cats[res["category"]] = ocr_cats.get(res["category"], 0) + 1
+
+    rows = []
+    for ctx in pending_candidates:
+        unit = ctx["unit"]
         row = {
             "unit_id": "u" + _sha1(*sorted(unit["members"]))[:12],
             "path": os.path.abspath(unit["main"]),
             "members": [os.path.abspath(p) for p in unit["members"]],
             "sidecars": [os.path.abspath(p) for p in unit["sidecars"]],
             "takeouts": [os.path.abspath(p) for p in unit["takeouts"].values()],
-            "class": cls,
-            "subclass": subclass,
-            "reasons": reasons,
-            "origin": origin,
-            "capture_date": capture_date,
-            "original_name": original_name,
+            "class": ctx["class"],
+            "subclass": ctx["subclass"],
+            "reasons": ctx["reasons"],
+            "origin": ctx.get("origin", "unknown"),
+            "capture_date": ctx.get("capture_date", ""),
+            "original_name": ctx.get("original_name", os.path.basename(unit["main"])),
             "size_bytes": _unit_size(unit),
-            "kind": "video" if is_video else "image",
+            "kind": "video" if ctx.get("is_video") else "image",
         }
+        if ctx.get("ocr_class"):
+            row["ocr_class"] = ctx["ocr_class"]
+        if ctx.get("features"):
+            row["features"] = ctx["features"]
         rows.append(row)
-        counts[cls] += 1
         if inventory_rows is not None:
             inventory_rows.append({
                 "path": row["path"], "class": row["class"],
@@ -775,23 +1071,57 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
                 "size_bytes": row["size_bytes"], "kind": row["kind"],
             })
 
+    counts["keep"] = keep_vetoed + keep_no_signal
+    counts["keep_vetoed"] = keep_vetoed
+    counts["keep_no_signal"] = keep_no_signal
+    counts["review"] = sum(1 for r in rows if r["class"] == "review")
+    counts["junk-candidate"] = sum(1 for r in rows
+                                   if r["class"] == "junk-candidate")
+    if pixels_active:
+        counts["pixel_probed"] = pixel_probed
+        counts["pixel_flagged"] = pixel_flagged
+        counts["pixel_learned_sizes"] = len(learned_screens)
+        counts["pixel_learned_screen_size_matches"] = pixel_learned_matches
+    if ocr_active:
+        counts["ocr_analyzed"] = ocr_analyzed
+        counts["ocr_failed"] = ocr_failed
+        for cat in tc.CATEGORIES:
+            counts["ocr_" + cat] = ocr_cats.get(cat, 0)
+
     rows.sort(key=lambda r: r["path"])
     created = dt.datetime.now().isoformat(timespec="seconds")
+    options = {
+        "roots": [os.path.abspath(r) for r in roots],
+        "min_age": min_age,
+        "organize_journals": [os.path.abspath(p) for p in journals],
+        "include_takeout_trash": bool(include_takeout_trash),
+    }
+    if ocr_active:
+        options["ocr"] = True
+        options["ocr_engine"] = ocr_engine.get("name")
+        options["ocr_langs"] = list(ocr_engine.get("langs") or [])
+    if pixels_active:
+        options["pixels"] = True
+    note = "uncalibrated metadata signals; review list only, nothing preselected"
+    if ocr_active or pixels_active:
+        extras = []
+        if ocr_active:
+            extras.append("opt-in local OCR category ids + text-area ratio "
+                          "only, no recognised text stored")
+        if pixels_active:
+            extras.append("opt-in pixel probe review rows only, numeric "
+                          "features, screen sizes learned from markers")
+        note += " (" + "; ".join(extras) + ")"
     plan = {
         "schema": PLAN_SCHEMA,
         "tool": "media-declutter/declutter_scan.py",
         "version": VERSION,
         "created": created,
-        "options": {
-            "roots": [os.path.abspath(r) for r in roots],
-            "min_age": min_age,
-            "organize_journals": [os.path.abspath(p) for p in journals],
-            "include_takeout_trash": bool(include_takeout_trash),
-        },
+        "options": options,
         "counts": counts,
         "rows": rows,
         "exif_tags": EXIF_EXTRA_TAGS,
-        "note": "uncalibrated metadata signals; review list only, nothing preselected",
+        "note": note,
     }
     _write_outputs(out_dir, plan, rows, counts, created)
     if inventory_rows is not None:
@@ -821,6 +1151,17 @@ def _write_inventory(inv_path, inventory_rows):
 
 
 def _write_outputs(out_dir, plan, rows, counts, created):
+    options = plan.get("options") or {}
+    ocr_on = bool(options.get("ocr"))
+    pixels_on = bool(options.get("pixels"))
+    mode = "metadata only"
+    if ocr_on or pixels_on:
+        parts = ["metadata"]
+        if ocr_on:
+            parts.append("opt-in OCR")
+        if pixels_on:
+            parts.append("opt-in pixels")
+        mode = " + ".join(parts)
     with open(os.path.join(out_dir, "plan.json"), "w", encoding="utf-8") as fh:
         json.dump(plan, fh, ensure_ascii=False, indent=2, sort_keys=True)
         fh.write("\n")
@@ -835,7 +1176,7 @@ def _write_outputs(out_dir, plan, rows, counts, created):
                 row["capture_date"], row["size_bytes"],
             ])
     lines = [
-        "media-declutter scan (metadata only; counts only, no paths/names)",
+        "media-declutter scan (%s; counts only, no paths/names)" % mode,
         "units total          : %d" % counts["units_total"],
         "keep                 : %d (vetoed %d, no signal %d)" % (
             counts["keep"], counts["keep_vetoed"], counts["keep_no_signal"]),
@@ -849,9 +1190,25 @@ def _write_outputs(out_dir, plan, rows, counts, created):
         "skipped link/empty/other : %d/%d/%d/%d" % (
             counts["skipped_link"], counts["skipped_empty"],
             counts["skipped_non_regular"], counts["skipped_other"]),
-        "thresholds are uncalibrated; every row is a review candidate and nothing "
-        "was preselected, moved or deleted.",
     ]
+    extra_lines = []
+    if pixels_on:
+        extra_lines.append("pixel probes         : %d (flagged %d)" % (
+            counts.get("pixel_probed", 0), counts.get("pixel_flagged", 0)))
+        extra_lines.append("learned screen sizes : %d (matches %d)" % (
+            counts.get("pixel_learned_sizes", 0),
+            counts.get("pixel_learned_screen_size_matches", 0)))
+    if ocr_on:
+        extra_lines.append("OCR analyzed         : %d (failed %d)" % (
+            counts.get("ocr_analyzed", 0), counts.get("ocr_failed", 0)))
+        extra_lines.append(
+            "OCR categories       : keep_suggested %d, chat %d, review %d, "
+            "screenshot_other %d" % tuple(
+                counts.get("ocr_" + c, 0) for c in tc.CATEGORIES))
+    lines += extra_lines
+    lines.append(
+        "thresholds are uncalibrated; every row is a review candidate and nothing "
+        "was preselected, moved or deleted.")
     with open(os.path.join(out_dir, "summary.txt"), "w", encoding="utf-8") as fh:
         fh.write("\n".join(lines) + "\n")
     html_lines = [
@@ -883,6 +1240,22 @@ def _write_outputs(out_dir, plan, rows, counts, created):
     ]
     for label, key in order:
         html_lines.append("<tr><td>%s</td><td>%d</td></tr>" % (label, counts[key]))
+    if pixels_on:
+        html_lines.append(
+            "<tr><td>pixels: probes / flagged</td><td>%d / %d</td></tr>" % (
+                counts.get("pixel_probed", 0), counts.get("pixel_flagged", 0)))
+        html_lines.append(
+            "<tr><td>tela aprendida: tamanhos / matches</td><td>%d / %d</td></tr>"
+            % (counts.get("pixel_learned_sizes", 0),
+               counts.get("pixel_learned_screen_size_matches", 0)))
+    if ocr_on:
+        html_lines.append(
+            "<tr><td>OCR: analisados / falhas</td><td>%d / %d</td></tr>" % (
+                counts.get("ocr_analyzed", 0), counts.get("ocr_failed", 0)))
+        html_lines.append(
+            "<tr><td>OCR: keep_suggested / chat / review / screenshot_other</td>"
+            "<td>%d / %d / %d / %d</td></tr>" % tuple(
+                counts.get("ocr_" + c, 0) for c in tc.CATEGORIES))
     html_lines += [
         "</table>",
         "<p>Limiares não calibrados; nada foi pré-selecionado, movido ou apagado.</p>",
@@ -902,6 +1275,7 @@ def main(argv=None):
             cache_path=(args.cache or None),
             journals=args.organize_journal,
             include_takeout_trash=args.include_takeout_trash,
+            ocr=args.ocr, pixels=args.pixels,
             eval_inventory=args.eval_inventory,
             force_inventory=args.force_inventory,
         )
