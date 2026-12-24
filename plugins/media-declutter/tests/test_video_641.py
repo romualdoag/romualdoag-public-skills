@@ -259,7 +259,7 @@ def make_ff_wrapper(work, name="ffwrap"):
         with open(cmd, "w", encoding="utf-8", newline="\r\n") as fh:
             fh.write('@echo off\r\n'
                      'if defined FAKE_FF_LOG echo(%*>>"%FAKE_FF_LOG%"\r\n'
-                     '"%s" %%*\r\n' % real)
+                     f'"{real}" %*\r\n')
         return cmd
     path = os.path.join(work, name)
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
