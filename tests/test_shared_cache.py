@@ -693,7 +693,7 @@ def t_file_ident(fail, tmp):
     if real != os.path.realpath(p) or size != 100:
         fail("file_ident must carry the realpath and size, got %r" % (ident,))
     st = os.stat(p)
-    if mtime_ns != st.st_mtime_ns or ctime_ns != getattr(st, "st_ctime_ns", 0):
+    if mtime_ns != st.st_mtime_ns or ctime_ns != ml.change_time_ns(os.path.realpath(p), st):
         fail("file_ident must carry mtime_ns/ctime_ns from the stat")
     if ml.file_ident(os.path.join(tmp, "missing.bin")) is not None:
         fail("file_ident of a missing file must be None")

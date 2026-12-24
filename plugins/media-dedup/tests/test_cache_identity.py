@@ -73,8 +73,13 @@ def unit_of(path):
     mask = (1 << 63) - 1
     real = os.path.realpath(path)
     size, mtime_ns = st.st_size, st.st_mtime_ns
+    try:
+        import medialib as _ml
+        ctime_ns = _ml.change_time_ns(real, st) or 0
+    except Exception:
+        ctime_ns = getattr(st, "st_ctime_ns", 0)
     return {"path": path, "size": size, "mtime": mtime_ns / 1e9, "real": real,
-            "mtime_ns": mtime_ns, "ctime_ns": getattr(st, "st_ctime_ns", 0),
+            "mtime_ns": mtime_ns, "ctime_ns": ctime_ns,
             "ino": getattr(st, "st_ino", 0) & mask,
             "dev": getattr(st, "st_dev", 0) & mask}
 
