@@ -5,7 +5,7 @@ baixo valor numa biblioteca de fotos/vídeos - capturas de tela, gravações de
 tela e, em camadas futuras, conversas, cards/memes, anúncios e vídeos
 encaminhados - **sem mover, colocar em quarentena ou apagar nada**.
 
-**Estado (2.0.10):** varredura somente leitura por metadados (padrão) com dois
+**Estado (2.0.11):** varredura somente leitura por metadados (padrão) com dois
 passes opt-in locais: OCR (`--ocr`, Tesseract) para separar conversas de
 recibos/boletos/prints úteis, e sonda de píxels (`--pixels`, ffmpeg) que
 adiciona linhas `review` para prints sem marcador de metadado; avaliação local

@@ -4,6 +4,48 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.11] - 2026-12-24
+
+Lista compartilhada de pastas de sistema/lixeira/snapshot e tags Android no
+social-stamp (#646, #634); os sete plugins passam a **2.0.11**. Quem já tem os
+plugins instalados precisa atualizar (veja "Como atualizar" no [README](README.md));
+o Claude Code só troca os arquivos instalados quando o número da versão muda.
+
+### Corrigido
+
+- **todos os plugins** - `shared/medialib.py` ganha uma lista única e
+  case-insensitive de pastas de sistema/lixeira/snapshot (`#recycle`,
+  `@Recycle`, `#snapshot`, `@Recently-Snapshot`, `$RECYCLE.BIN`,
+  `System Volume Information`, `lost+found`, nome exato); os scans do dedup
+  (inclusive `social_scan.py`), organize, convert e sensitive, o walk do repair
+  (que não tinha lista) e o consolidate (walks, archives, intake e repair)
+  podam essas pastas e reportam contagens de pastas/arquivos em
+  `plan.json`/`stats.json`/`summary.txt`; no dedup o `apply.py` também recusa
+  um keeper dentro de uma delas (exact-delete e quarentena), então uma cópia
+  reciclada nunca apaga a cópia da biblioteca (#646).
+- **media-dedup** - o social-stamp passa a pedir `-Android*`, `-Encoder` e
+  `-MajorBrand` apenas no `social_scan.py` (`SOCIAL_EXIF_TAGS`; o `EXIF_TAGS`
+  global fica intacto para não afetar `is_transcoded()`/datas do organize) e
+  `references/social_stamps.json` `no_camera_tags` inclui
+  `AndroidMake`/`AndroidModel`/`com.android.manufacturer`/`com.android.model`;
+  MP4 com chaves Android deixa de virar `no_camera=True`/`left_out`, arquivo
+  Lavf reporta `encoder:Lavf`, e a chave do cache exiftool inclui a lista de
+  tags (linhas com `EXIF_TAGS` padrão não são reutilizadas pelo social) (#634).
+- **Bump de versão** - os sete plugins passam a **2.0.11** (shared alterado);
+  `shared/medialib.py` e `shared/review_ui.py` sincronizados nas cópias dos
+  plugins com `VERSION` 2.0.11.
+
+### Testes
+
+- `test_system_dirs.py` por plugin (dedup, organize, convert, sensitive,
+  repair, consolidate) com fail-before no código antigo; dedup cobre plano com
+  keeper em `#recycle` recusado pelo apply sem apagar a cópia da biblioteca.
+- `plugins/media-dedup/tests/test_social_android_634.py` (fail-before:
+  Android `no_camera=True`, Lavf sem encoder, cache padrão reutilizado) +
+  `tests/test_shared_cache.py` `t_exif_key_tags`; P9: saída do media-organize
+  byte-idêntica nos fixtures (`plan.json` menos `created`, `plan.csv`,
+  `summary.txt`, `review.csv`).
+
 ## [2.0.10] - 2026-12-24
 
 Passes opt-in locais de OCR e de detecção de screenshot por píxels no
@@ -48,11 +90,10 @@ o Claude Code só troca os arquivos instalados quando o número da versão muda.
 ## [2.0.9] - 2026-12-23
 
 O **media-declutter** ganha a avaliação local opt-in e o bakeoff opt-in de
-embeddings/texto (#636/#640); `shared/medialib.py` ganha a lista compartilhada
-de pastas de sistema/lixeira/snapshot e o social-stamp ganha tags Android
-(#646/#634); os sete plugins passam a **2.0.9**. Quem já tem os plugins
-instalados precisa atualizar (veja "Como atualizar" no [README](README.md)); o
-Claude Code só troca os arquivos instalados quando o número da versão muda.
+embeddings/texto (#636/#640); os sete plugins passam a **2.0.9**. Quem já tem
+os plugins instalados precisa atualizar (veja "Como atualizar" no
+[README](README.md)); o Claude Code só troca os arquivos instalados quando o
+número da versão muda.
 
 ### Adicionado
 
@@ -94,42 +135,10 @@ Claude Code só troca os arquivos instalados quando o número da versão muda.
   inalterados; **decisão no-go** para integrar ao scan (pesos não baixados
   nesta rodada e sem rótulos do dono; pendências honestas registradas na nota
   de pesquisa).
-
-### Corrigido
-
-- **todos os plugins** - `shared/medialib.py` ganha uma lista única e
-  case-insensitive de pastas de sistema/lixeira/snapshot (`#recycle`,
-  `@Recycle`, `#snapshot`, `@Recently-Snapshot`, `$RECYCLE.BIN`,
-  `System Volume Information`, `lost+found`, nome exato); os scans do dedup
-  (inclusive `social_scan.py`), organize, convert e sensitive, o walk do repair
-  (que não tinha lista) e o consolidate (walks, archives, intake e repair)
-  podam essas pastas e reportam contagens de pastas/arquivos em
-  `plan.json`/`stats.json`/`summary.txt`; no dedup o `apply.py` também recusa
-  um keeper dentro de uma delas (exact-delete e quarentena), então uma cópia
-  reciclada nunca apaga a cópia da biblioteca (#646).
-- **media-dedup** - o social-stamp passa a pedir `-Android*`, `-Encoder` e
-  `-MajorBrand` apenas no `social_scan.py` (`SOCIAL_EXIF_TAGS`; o `EXIF_TAGS`
-  global fica intacto para não afetar `is_transcoded()`/datas do organize) e
-  `references/social_stamps.json` `no_camera_tags` inclui
-  `AndroidMake`/`AndroidModel`/`com.android.manufacturer`/`com.android.model`;
-  MP4 com chaves Android deixa de virar `no_camera=True`/`left_out`, arquivo
-  Lavf reporta `encoder:Lavf`, e a chave do cache exiftool inclui a lista de
-  tags (linhas com `EXIF_TAGS` padrão não são reutilizadas pelo social) (#634).
-- **Bump de versão** - os sete plugins passam a **2.0.9** (arquivos shipped
-  alterados: scripts/referências do media-declutter, `shared/medialib.py` e
-  `shared/review_ui.py`); `shared/medialib.py` e `shared/review_ui.py`
-  sincronizados nas cópias dos plugins com `VERSION` 2.0.9.
-
-### Testes
-
-- `test_system_dirs.py` por plugin (dedup, organize, convert, sensitive,
-  repair, consolidate) com fail-before no código antigo; dedup cobre plano com
-  keeper em `#recycle` recusado pelo apply sem apagar a cópia da biblioteca.
-- `plugins/media-dedup/tests/test_social_android_634.py` (fail-before:
-  Android `no_camera=True`, Lavf sem encoder, cache padrão reutilizado) +
-  `tests/test_shared_cache.py` `t_exif_key_tags`; P9: saída do media-organize
-  byte-idêntica nos fixtures (`plan.json` menos `created`, `plan.csv`,
-  `summary.txt`, `review.csv`).
+- Bump de versão dos sete plugins para **2.0.9** (arquivos shipped alterados:
+  scripts/referências do media-declutter e bump de consistência entre os
+  plugins/release); `shared/review_ui.py` sincronizado nas sete cópias com
+  `VERSION` 2.0.9.
 
 ## [2.0.8] - 2026-12-23
 

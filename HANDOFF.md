@@ -14,16 +14,18 @@ libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
 
-**Release 2.0.10 (2026-12-24):** all seven skills are at 2.0.10: **media-declutter**
-gains opt-in local OCR (`textclass.py`, #637: Tesseract TSV in memory, category
-ids + numeric text-area ratio only, missing engine = one warning + unchanged
-output) and opt-in pixel screenshot detection (`pixels.py`, #639: ffmpeg
-160x320 raw probe, review-only rows, learned screen sizes, thresholds and
-synthetic smoke numbers in `references/thresholds.md`). The 2.0.9 release added
-the shared case-insensitive system/recycle/snapshot dir list in `shared/medialib.py`
-(#646: every scan and consolidate prunes it, dedup apply refuses a keeper inside
-one) and social-stamp Android make/model + Encoder/MajorBrand tags requested only
-by `social_scan.py` (#634), plus the opt-in local evaluation harness (`declutter_eval.py`, #636: seeded
+**Release 2.0.11 (2026-12-24):** all seven skills are at 2.0.11: shared
+case-insensitive system/recycle/snapshot dir list in `shared/medialib.py` used
+by every scan and consolidate (and dedup apply refuses a keeper inside one,
+#646) plus social-stamp Android make/model and Encoder/MajorBrand tags
+requested only by `social_scan.py` (#634), shared `review_ui.py` synced. The
+2.0.10 release added **media-declutter** opt-in local OCR (`textclass.py`, #637:
+Tesseract TSV in memory, category ids + numeric text-area ratio only, missing
+engine = one warning + unchanged output) and opt-in pixel screenshot detection
+(`pixels.py`, #639: ffmpeg 160x320 raw probe, review-only rows, learned screen
+sizes, thresholds and synthetic smoke numbers in `references/thresholds.md`).
+The 2.0.9 release added
+the opt-in local evaluation harness (`declutter_eval.py`, #636: seeded
 uniform/targeted sampling, owner keep/junk labels via `review_ui.py`, false-flag
 rate on messenger keepers, Wilson intervals, near-duplicate train/test split,
 counts-only shareable summary, private `--eval-inventory` CSV) and the opt-in
