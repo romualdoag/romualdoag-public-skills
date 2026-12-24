@@ -140,6 +140,43 @@ def run_tests(tmp):
            "err=%r copy_calls=%d left=%s" % (err, calls["n"],
                                              os.listdir(os.path.dirname(dst))))
 
+    # ---- RENAME-FALLBACK #647: Windows not-supported link errors (1/50 -> EINVAL)
+    class _WinError(OSError):
+        def __init__(self, winerror):
+            super().__init__(errno.EIO, "simulated Windows not-supported error")
+            self.winerror = winerror
+
+    for label, exc in (("einval", OSError(errno.EINVAL, "Invalid argument")),
+                       ("win1", _WinError(1)), ("win50", _WinError(50))):
+        w = os.path.join(tmp, "nolink-" + label)
+        os.makedirs(w)
+        src = os.path.join(w, "src.jpg")
+        dst = os.path.join(w, "out", "dst.jpg")
+        os.makedirs(os.path.dirname(dst))
+        data = b"link-error-payload" * 10
+        with open(src, "wb") as fh:
+            fh.write(data)
+        digest = hashlib.sha256(data).hexdigest()
+        real_link = os.link
+        real_same = ap.same_device
+
+        def fail_link(a, b, one=exc):
+            raise one
+
+        os.link = fail_link
+        ap.same_device = lambda a, b: True
+        err = None
+        try:
+            ap.move_file(src, dst, digest)
+        except Exception as exc2:  # noqa: BLE001 - report as check failure
+            err = exc2
+        finally:
+            os.link = real_link
+            ap.same_device = real_same
+        ok("#647 link error (%s): same-volume rename fallback moves the file" % label,
+           err is None and open(dst, "rb").read() == data and not os.path.exists(src),
+           "err=%r" % (err,))
+
     # ---- same-volume link failure with wrong digest: refused, source restored
     w = os.path.join(tmp, "wrongdigest")
     os.makedirs(w)
@@ -203,6 +240,35 @@ def run_tests(tmp):
     ok("space: same-volume move is not blocked by the free-space check",
        r.returncode == 0 and len(moved) == 1
        and tree_empty(lib2), "rc=%s out=%s err=%s" % (r.returncode, r.stdout[-300:], r.stderr[-300:]))
+
+    # ---- PATH-ALIAS #648: reference guard follows directory identity
+    w = os.path.join(tmp, "refalias")
+    lib = os.path.join(w, "lib")
+    os.makedirs(lib)
+    keep = os.path.join(lib, "keep.jpg")
+    with open(keep, "wb") as fh:
+        fh.write(b"reference-bytes" * 8)
+    alias_lib = os.path.join(w, "hostname-alias", "lib")
+    real_stat = os.stat
+
+    def fake_stat(path, *a, **kw):
+        try:
+            p = os.path.abspath(os.fspath(path))
+        except TypeError:
+            return real_stat(path, *a, **kw)
+        if p == alias_lib:
+            return real_stat(lib, *a, **kw)
+        if p == os.path.join(alias_lib, "keep.jpg"):
+            return real_stat(keep, *a, **kw)
+        return real_stat(path, *a, **kw)
+
+    ap.ml.os.stat = fake_stat
+    try:
+        protected = ap.is_under(os.path.join(alias_lib, "keep.jpg"), lib)
+    finally:
+        ap.ml.os.stat = real_stat
+    ok("#648 PATH-ALIAS: reference guard matches the folder by directory identity",
+       protected is True, repr(protected))
 
     # ---- SKILL.md: rename uses no extra space; move only costs across volumes
     skill = open(os.path.join(ROOT, "skills", "media-sensitive", "SKILL.md"),

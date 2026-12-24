@@ -4,6 +4,33 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.6] - 2026-12-23
+
+### Corrigido
+
+- **medialib compartilhado** - segurança de caminho/rename (#647, #648):
+  - `no_replace_rename`: o fallback de hard link + unlink agora só remove `dst`
+    depois de provar que `src` ainda existe como o mesmo arquivo (inode/device
+    iguais); se `unlink(src)` remover a origem e ainda assim lançar erro (pedido
+    reencenado/interrompido), `dst` fica preservado como única cópia. O último
+    fallback deixou de ser um `os.rename` simples no POSIX (que pode sobrescrever
+    um destino criado na corrida): sem `renameat2`/`RENAME_EXCL` e sem hard
+    links a chamada falha fechado com `OSError(ENOTSUP)` (#647).
+  - Erros Windows 1 e 50 (sem suporte a hard link, mapeados para `EINVAL`)
+    agora entram nas listas de fallback de media-dedup (`_link_noclobber`),
+    media-sensitive (`_link_noclobber`) e media-repair (`link_backup`), com
+    checagem extra de `winerror` 1/50 (#647).
+  - `path_inside` compara também identidade de diretório (`st_dev`/`st_ino` +
+    realpath canônico) subindo a cadeia de pais de `path` contra a pasta alvo,
+    reconhecendo o mesmo diretório via UNC (`\\localhost\C$`, hostname, IP, FQDN)
+    vs caminho local e bind mounts; `norm_path_key` normaliza admin shares locais
+    do Windows para a forma de drive. Falha fechada (conta como dentro) quando
+    a identidade não pode ser verificada, mantendo a proteção de `--reference`
+    contra alias (#648).
+  - Testes fail-before sintéticos: dedup `test_storage_move.py` e
+    `test_path_guards.py`, sensitive `test_storage.py`, repair `test_storage.py`;
+    `tests/check_repo.py` e `tools/sync_shared.py --check` verdes.
+
 ## [2.0.5] - 2026-12-23
 
 ### Adicionado

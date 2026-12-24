@@ -14,8 +14,14 @@ libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
 
-**Release 2.0.5 (2026-12-23):** all seven skills are at 2.0.5: new read-only
-plugin **media-declutter** (spec + metadata scan core, #633/#635; Live Photos
+**Release 2.0.6 (2026-12-23):** all seven skills are at 2.0.6: shared `medialib`
+path-safety fixes - `no_replace_rename` keeps `dst` when `unlink(src)` removes src
+and still raises, no plain overwriting `os.rename` fallback on POSIX (ENOTSUP
+fail-closed), Windows no-hard-links errors 1/50 use the fallback in
+dedup/sensitive/repair (#647); `path_inside` compares directory identity up the
+parent chain (UNC/hostname/IP vs local spelling, fail-closed when unsure) keeping
+`--reference` protection against aliases (#648). The 2.0.5 release added the new
+read-only plugin **media-declutter** (spec + metadata scan core, #633/#635; Live Photos
 never analysed or listed; quarantine `_declutter/` and explicit delete arrive
 in #638), shared `review_ui.py` `declutter` profile and shared screen-recording
 name tokens. The 2.0.4 changes remain: media-sensitive opt-in extra review passes for
@@ -28,6 +34,9 @@ latentdivergence rejection (#627), the 2.0.2 opt-in extra review passes
 (#621/#623, `tiebreak.py` + Marqo), the 2.0.1 temp-leftover cleanup (#628) and
 the shipped-file version-bump guard in `tests/check_repo.py` (#620, `2.0.0` is
 the baseline; every PR touching shipped files bumps all six + CHANGELOG).
+
+O 2.0.5 tambem inclui as correcoes de seguranca de caminho/rename do medialib compartilhado (#647/#648): fallback de hard link seguro, sem `os.rename` simples no POSIX (ENOTSUP fail-closed), erros Windows 1/50 no fallback de dedup/sensitive/repair, e `path_inside` por identidade de diretorio (UNC/hostname/IP vs local, fail-closed) preservando `--reference`.
+
 Update installed plugins with the commands in README "Como atualizar" (Claude
 Code only refreshes cached plugin files when the version changes).
 

@@ -224,8 +224,11 @@ def _link_noclobber(src, dst):
     except FileExistsError:
         raise
     except OSError as exc:
-        if exc.errno in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EMLINK,
-                         errno.EACCES, errno.ENOSYS):
+        # EINVAL covers Windows "not supported" errors 1/50 (no hard links on
+        # FAT/exFAT-like filesystems); the winerror check is belt-and-braces.
+        if (exc.errno in (errno.EPERM, errno.EXDEV, errno.ENOTSUP, errno.EOPNOTSUPP,
+                          errno.EMLINK, errno.EACCES, errno.ENOSYS, errno.EINVAL)
+                or getattr(exc, "winerror", None) in (1, 50)):
             return False
         raise
 
