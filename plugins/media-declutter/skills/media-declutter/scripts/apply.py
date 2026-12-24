@@ -311,6 +311,19 @@ def _read_labels(path):
     return approved
 
 
+def _path_key(path):
+    """Canonical spelling for matching labels to plan rows across aliases.
+
+    macOS /var -> /private/var, Windows 8.3 short paths (RUNNER~1) and drive
+    letter case all differ between a scan's realpath and a CSV written by the
+    owner; compare canonical realpaths, never raw text (#638).
+    """
+    try:
+        return os.path.normcase(os.path.realpath(os.path.abspath(path)))
+    except (OSError, ValueError):
+        return os.path.normcase(os.path.abspath(path))
+
+
 def select(plan, labels):
     """(todo, problems) from owner labels: only `junk` rows of this plan move."""
     if not labels:
@@ -319,11 +332,10 @@ def select(plan, labels):
     by_path = {}
     for row in plan.get("rows") or []:
         if isinstance(row, dict) and isinstance(row.get("path"), str):
-            by_path[row["path"]] = row
+            by_path[_path_key(row["path"])] = row
     problems, todo, seen = [], [], set()
     for p in approved:
-        ap = os.path.abspath(p)
-        row = by_path.get(p) or by_path.get(ap)
+        row = by_path.get(_path_key(p))
         if row is None:
             problems.append("--only: not a candidate of this plan: %s" % p)
             continue

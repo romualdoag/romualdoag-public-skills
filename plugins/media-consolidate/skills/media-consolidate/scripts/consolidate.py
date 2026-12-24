@@ -4653,7 +4653,12 @@ def declutter_selected_counts(state, labels):
             plan = json.load(fh)
     except (OSError, ValueError):
         return 0, 0
-    paths = {r.get("path") for r in plan.get("rows") or []
+    def _pkey(p):
+        try:
+            return os.path.normcase(os.path.realpath(os.path.abspath(p)))
+        except (OSError, ValueError):
+            return os.path.normcase(os.path.abspath(p))
+    paths = {_pkey(r.get("path")) for r in plan.get("rows") or []
              if isinstance(r, dict) and isinstance(r.get("path"), str)}
     junk = keep = 0
     try:
@@ -4666,7 +4671,7 @@ def declutter_selected_counts(state, labels):
         if "path" in header and "label" in header:
             pi, li = header.index("path"), header.index("label")
             for r in rows[1:]:
-                if len(r) <= max(pi, li) or r[pi] not in paths:
+                if len(r) <= max(pi, li) or _pkey(r[pi]) not in paths:
                     continue
                 lab = r[li].strip().lower()
                 if lab == "junk":
