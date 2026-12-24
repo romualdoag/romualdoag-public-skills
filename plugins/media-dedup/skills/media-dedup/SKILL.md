@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; ffmpeg able to read HEIC is recommended. scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.6"
+  version: "2.0.7"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -62,7 +62,7 @@ python3 -I scripts/scan.py ROOT [ROOT ...] --out PLAN_DIR [--reference DIR ...] 
 across runs - hashes AND pair verdicts, so a rerun or an interrupted scan resumes
 instead of recomputing; a young file or a cloud placeholder holds back its WHOLE
 capture unit). The cache stores file paths with sizes, hashes, perceptual fingerprints
-and full exiftool rows (dates, GPS) - no media bytes; `--cache ""` disables it.
+and full exiftool rows (dates, GPS) - no media bytes; `--cache ""` disables it; its identity uses the real change time on Windows (NTFS ChangeTime, not the creation-time `st_ctime_ns`) and a locked/broken cache database degrades to no-cache instead of aborting the scan.
 Interrupted scans resume: every finished unit is checkpointed to
 `PLAN_DIR/units.jsonl` (same command rerun continues instead of recomputing);
 Ctrl+C exits cleanly (code 130) keeping the checkpoint.

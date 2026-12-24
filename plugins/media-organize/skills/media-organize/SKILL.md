@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool; ffmpeg/ffprobe for date recovery (ffmpeg-full for OCR). scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.6"
+  version: "2.0.7"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -202,7 +202,7 @@ python3 -I scripts/undo.py PLAN_DIR/journal.jsonl [--dry-run] [--kept-map FILE]
 `--kept-map FILE` (used by consolidate after a released conversion) maps an organized dst
 that is gone to the converted file that stays; the media returns with the target extension
 (`<orig>.mp4`, never MP4 bytes under `.mov`) and renamed sidecars map back to their original
-sidecar path (listed if the destination is occupied).
+sidecar path (listed if the destination is occupied). A missing root/target or foreign target leaves the record armed (no `undo` line) and exits 1 (pending records carry the source SHA-256).
 
 ### 6. Report
 Counts per year, sequences created, files in `_revisar` and why, skipped

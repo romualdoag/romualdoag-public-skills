@@ -311,6 +311,7 @@ def t_same_size_same_mtime(fail, tmp):
     c = ml.SharedCache(os.path.join(tmp, "c.sqlite3"))
     h1 = ml.sha256_cached(c, p)
     before = os.stat(p)
+    time.sleep(0.05)  # coarse filesystem timestamp ticks can repeat back-to-back
     with open(p, "r+b") as fh:  # same size, new content
         fh.seek(0)
         fh.write(b"B")
@@ -318,6 +319,180 @@ def t_same_size_same_mtime(fail, tmp):
     if ml.sha256_cached(c, p) == h1:
         fail("same-size edit with restored mtime must miss (ctime/inode guard)")
     c.close()
+
+
+def t_windows_change_time(fail, tmp):
+    """#649: Windows st_ctime_ns is the creation time, not a change time.
+
+    Simulated Windows: the stat's st_ctime_ns stays frozen (birth time) while
+    the NTFS ChangeTime advances after a same-size edit with the mtime restored.
+    The old code trusts st_ctime_ns and returns the stale cached SHA-256; the
+    fixed identity uses the NTFS change time. When that query fails the file is
+    untrusted: file_ident is None and nothing is served/stored from the cache.
+    """
+    import unittest.mock as mock
+    p = os.path.join(tmp, "win_same.bin")
+    q = os.path.join(tmp, "win_unavail.bin")
+    _w(p, b"A" * 100)
+    _w(q, b"Q" * 100)
+    _old(p)
+    _old(q)
+    real_p, real_q = os.path.realpath(p), os.path.realpath(q)
+    st_p, st_q = os.stat(p), os.stat(q)
+    creation_ns = getattr(st_p, "st_ctime_ns", 0)
+    change = {"ns": 1_600_000_000_000_000_000}
+    c = ml.SharedCache(os.path.join(tmp, "win.sqlite3"))
+    real_os_stat = os.stat
+
+    class WinStat:
+        def __init__(self, st):
+            self._st = st
+
+        def __getattr__(self, name):
+            if name == "st_ctime_ns":
+                return creation_ns  # Windows birth time: never moves on edit
+            return getattr(self._st, name)
+
+    def flat_stat(path, *args, **kwargs):
+        st = real_os_stat(path, *args, **kwargs)
+        try:
+            rp = os.path.realpath(path)
+        except (TypeError, OSError):
+            rp = path
+        if rp == real_p:
+            return WinStat(st_p)
+        if rp == real_q:
+            return WinStat(st_q)
+        return st
+
+    try:
+        with mock.patch.object(ml, "_IS_WINDOWS", True, create=True), \
+                mock.patch.object(ml, "_win_change_time_ns",
+                                  lambda path: change["ns"], create=True), \
+                mock.patch.object(ml.os, "stat", flat_stat):
+            h1 = ml.sha256_cached(c, p)
+            id1 = ml.file_ident(p)
+            if h1 != hashlib.sha256(b"A" * 100).hexdigest():
+                fail("setup: first Windows hash must be of the file content")
+            with open(p, "r+b") as fh:  # same size, new content
+                fh.seek(0)
+                fh.write(b"B")
+            os.utime(p, ns=(st_p.st_atime_ns, st_p.st_mtime_ns))  # restore mtime
+            change["ns"] += 1_000_000_000  # NTFS ChangeTime advances
+            h2 = ml.sha256_cached(c, p)
+            want = hashlib.sha256(b"B" + b"A" * 99).hexdigest()
+            if h2 == h1:
+                fail("Windows same-size edit with restored mtime returned the "
+                     "stale cached SHA-256 (#649)")
+            if h2 != want:
+                fail("Windows same-size edit must hash the new bytes, got %r" % h2)
+            id2 = ml.file_ident(p)
+            if id1 is None or id2 is None or id1 == id2:
+                fail("Windows file identity must change when the NTFS ChangeTime "
+                     "advances even if the birth time is constant (#649)")
+            # unavailable NTFS change time: never trust the birth time
+            with mock.patch.object(ml, "_win_change_time_ns",
+                                   lambda path: None, create=True):
+                if c.put(q, "sha256", "stale") is not False:
+                    fail("unavailable Windows change time must refuse cache puts")
+                if c.get(q, "sha256") is not None:
+                    fail("unavailable Windows change time must not serve cache rows")
+                if ml.file_ident(q) is not None:
+                    fail("unavailable Windows change time must make file_ident None")
+                hq = ml.sha256_cached(c, q)
+                if hq != hashlib.sha256(b"Q" * 100).hexdigest():
+                    fail("untrusted file must still be hashed from its content")
+    finally:
+        c.close()
+
+
+def t_windows_change_time_real(fail, tmp):
+    """#649: exercise the real NTFS ChangeTime query on native Windows."""
+    if os.name != "nt":
+        print("skip real Windows ChangeTime test (not Windows)")
+        return
+    p = os.path.join(tmp, "win_real.bin")
+    _w(p, b"A" * 100)
+    _old(p)
+    real = os.path.realpath(p)
+    c1 = ml._win_change_time_ns(real)
+    if c1 is None:
+        fail("_win_change_time_ns returned None on native Windows (cache silently off)")
+        return
+    if abs(c1 / 1e9 - time.time()) > 300:
+        fail("_win_change_time_ns is not near wall-clock time (epoch/unit bug): %r" % (c1,))
+    c = ml.SharedCache(os.path.join(tmp, "win_real.sqlite3"))
+    try:
+        h1 = ml.sha256_cached(c, p)
+        if h1 != hashlib.sha256(b"A" * 100).hexdigest():
+            fail("setup: first native Windows hash must be of the file content")
+        st = os.stat(p)
+        time.sleep(0.05)
+        with open(p, "r+b") as fh:  # same size, new content, mtime restored
+            fh.seek(0)
+            fh.write(b"B")
+        os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
+        if ml.sha256_cached(c, p) == h1:
+            fail("real Windows same-size edit with restored mtime hit the stale hash (#649)")
+        if not c.get(p, "sha256") or c.get(p, "sha256") == h1:
+            fail("real Windows cache must not keep the stale hash after the edit")
+    finally:
+        c.close()
+
+
+def t_windows_change_during_work(fail, tmp):
+    """#649: a Windows edit that moves the NTFS ChangeTime while the hash is
+    running must not be stored against the post-edit change time."""
+    import unittest.mock as mock
+    p = os.path.join(tmp, "win_mid.bin")
+    _w(p, b"A" * 100)
+    _old(p)
+    real_p = os.path.realpath(p)
+    st_p = os.stat(p)
+    creation_ns = getattr(st_p, "st_ctime_ns", 0)
+    change = {"ns": 1_600_000_000_000_000_000}
+    c = ml.SharedCache(os.path.join(tmp, "win_mid.sqlite3"))
+    real_os_stat = os.stat
+
+    class WinStat:
+        def __getattr__(self, name):
+            if name == "st_ctime_ns":
+                return creation_ns
+            return getattr(st_p, name)
+
+    def flat_stat(path, *args, **kwargs):
+        st = real_os_stat(path, *args, **kwargs)
+        try:
+            rp = os.path.realpath(path)
+        except (TypeError, OSError):
+            rp = path
+        return WinStat() if rp == real_p else st
+
+    orig_hash = ml.sha256_file
+
+    def sneaky(path):
+        h = orig_hash(path)  # hash the old bytes, THEN edit the file in place
+        with open(path, "r+b") as fh:
+            fh.seek(0)
+            fh.write(b"B")
+        os.utime(path, ns=(st_p.st_atime_ns, st_p.st_mtime_ns))
+        change["ns"] += 1_000_000_000
+        return h
+
+    try:
+        with mock.patch.object(ml, "_IS_WINDOWS", True, create=True), \
+                mock.patch.object(ml, "_win_change_time_ns",
+                                  lambda path: change["ns"], create=True), \
+                mock.patch.object(ml.os, "stat", flat_stat), \
+                mock.patch.object(ml, "sha256_file", sneaky):
+            h = ml.sha256_cached(c, p)
+            if h != hashlib.sha256(b"A" * 100).hexdigest():
+                fail("setup: Windows hash must come from the bytes read")
+            if c.get(p, "sha256") is not None:
+                fail("a Windows same-size edit during the read must not be cached "
+                     "against the post-edit ChangeTime (#649)")
+    finally:
+        c.close()
 
 
 def t_young_never_stored(fail, tmp):
@@ -518,7 +693,7 @@ def t_file_ident(fail, tmp):
     if real != os.path.realpath(p) or size != 100:
         fail("file_ident must carry the realpath and size, got %r" % (ident,))
     st = os.stat(p)
-    if mtime_ns != st.st_mtime_ns or ctime_ns != getattr(st, "st_ctime_ns", 0):
+    if mtime_ns != st.st_mtime_ns or ctime_ns != ml.change_time_ns(os.path.realpath(p), st):
         fail("file_ident must carry mtime_ns/ctime_ns from the stat")
     if ml.file_ident(os.path.join(tmp, "missing.bin")) is not None:
         fail("file_ident of a missing file must be None")
@@ -608,6 +783,9 @@ def run_all():
         t_huge_stat(fail, tmp)
         t_change_during_read(fail, tmp)
         t_same_size_same_mtime(fail, tmp)
+        t_windows_change_time(fail, tmp)
+        t_windows_change_time_real(fail, tmp)
+        t_windows_change_during_work(fail, tmp)
         t_young_never_stored(fail, tmp)
         t_parallel_scans(fail, tmp)
         t_degrade_no_crash(fail, tmp)

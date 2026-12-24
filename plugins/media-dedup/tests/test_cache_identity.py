@@ -16,6 +16,7 @@ import io
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -72,8 +73,13 @@ def unit_of(path):
     mask = (1 << 63) - 1
     real = os.path.realpath(path)
     size, mtime_ns = st.st_size, st.st_mtime_ns
+    try:
+        import medialib as _ml
+        ctime_ns = _ml.change_time_ns(real, st) or 0
+    except Exception:
+        ctime_ns = getattr(st, "st_ctime_ns", 0)
     return {"path": path, "size": size, "mtime": mtime_ns / 1e9, "real": real,
-            "mtime_ns": mtime_ns, "ctime_ns": getattr(st, "st_ctime_ns", 0),
+            "mtime_ns": mtime_ns, "ctime_ns": ctime_ns,
             "ino": getattr(st, "st_ino", 0) & mask,
             "dev": getattr(st, "st_dev", 0) & mask}
 
@@ -434,6 +440,109 @@ class StaleVersions(unittest.TestCase):
         self.assertIn("thumbs/" + want, html,
                       "write_html must name the thumbnail with scan.thumb_name()")
         self.assertEqual([os.path.basename(t[1]) for t in called], [want])
+
+
+class SQLiteDegrade(unittest.TestCase):
+    """#649 (CACHE-CTIME): a locked or broken cache database must never abort a
+    scan. vget/vput (and the verdict-table setup) catch sqlite3.Error and
+    degrade to no-cache like SharedCache. Fail-before: the old vget/vput raised
+    OperationalError straight out of the scan."""
+
+    @classmethod
+    def setUpClass(cls):
+        sys.path.insert(0, SCRIPTS)
+        import scan as sc
+        cls.scan = sc
+
+    def _pair(self, tmp, prefix):
+        sc = self.scan
+        a = os.path.join(tmp, prefix + "_a.jpg")
+        b = os.path.join(tmp, prefix + "_b.jpg")
+        open(a, "wb").write(b"A" * 100)
+        open(b, "wb").write(b"B" * 100)
+        backdate(tmp)
+        key = sc.Cache.vkey("img", unit_of(a), unit_of(b))
+        return a, b, key
+
+    def _lock(self, db):
+        locker = sqlite3.connect(db, timeout=0)
+        locker.execute("BEGIN EXCLUSIVE")
+        return locker
+
+    def test_locked_db_vget_degrades(self):
+        sc = self.scan
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_lock_vget_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        _a, _b, key = self._pair(tmp, "g")
+        db = os.path.join(tmp, "c.sqlite3")
+        cache = sc.Cache(db)
+        try:
+            cache.db.execute("PRAGMA journal_mode=DELETE;")
+            cache.db.execute("PRAGMA busy_timeout=0;")
+            locker = self._lock(db)
+            try:
+                found, val = cache.vget(key)  # old code raises OperationalError
+                self.assertFalse(found, "a locked cache must be a miss, not a crash")
+                self.assertEqual(val, None)
+                self.assertTrue(cache.degraded, "locked cache must degrade to no-cache")
+            finally:
+                locker.rollback()
+                locker.close()
+        finally:
+            cache.close()
+
+    def test_locked_db_vput_degrades(self):
+        sc = self.scan
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_lock_vput_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        _a, _b, key = self._pair(tmp, "p")
+        db = os.path.join(tmp, "c.sqlite3")
+        cache = sc.Cache(db)
+        try:
+            cache.db.execute("PRAGMA journal_mode=DELETE;")
+            cache.db.execute("PRAGMA busy_timeout=0;")
+            locker = self._lock(db)
+            try:
+                ok = cache.vput(key, [True, "same pixels"])  # old raises
+                self.assertFalse(ok, "a locked cache must refuse the verdict, not abort")
+                self.assertTrue(cache.degraded)
+            finally:
+                locker.rollback()
+                locker.close()
+        finally:
+            cache.close()
+
+    def test_verdict_table_error_degrades_init(self):
+        from unittest import mock
+        sc = self.scan
+        tmp = os.path.realpath(tempfile.mkdtemp(prefix="dedup_badtable_"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        db = os.path.join(tmp, "c.sqlite3")
+        real_connect = sqlite3.connect
+
+        class BadConn:
+            def __init__(self, real):
+                self._real = real
+
+            def execute(self, sql, *args, **kwargs):
+                if sql.strip().startswith("CREATE TABLE IF NOT EXISTS v"):
+                    raise sqlite3.OperationalError("injected verdict table failure")
+                return self._real.execute(sql, *args, **kwargs)
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+        with mock.patch.object(sqlite3, "connect",
+                               lambda *a, **kw: BadConn(real_connect(*a, **kw))):
+            cache = sc.Cache(db)  # old code raises OperationalError here
+        try:
+            self.assertTrue(cache.degraded,
+                            "a verdict-table failure must degrade, not abort the scan")
+            self.assertIsNone(cache.db)
+            self.assertEqual(cache.vget("k"), (False, None))
+            self.assertFalse(cache.vput("k", [True, "x"]))
+        finally:
+            cache.close()
 
 
 if __name__ == "__main__":

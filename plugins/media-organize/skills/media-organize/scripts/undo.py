@@ -200,13 +200,50 @@ def _restore_destination(src, actual):
     return src
 
 
+def _missing_root(r):
+    """Message when a recorded journal root is unavailable (offline/renamed), else None.
+
+    #654: a missing destination root or recorded source root means the library
+    is not mounted/available, not that the files were already reverted. The
+    record must stay armed instead of being disarmed by a journal `undo` line.
+    Only roots recorded by apply (`dest_root`, `src_root` for move mode) are
+    checked: a deleted source folder of a copy undo or a legacy journal without
+    roots is not treated as offline (undo recreates missing parents as before).
+    """
+    root = r.get("dest_root")
+    if root and not os.path.isdir(root):
+        return "destination root is missing (library offline?): %s" % root
+    if r.get("mode") == "move":
+        sroot = r.get("src_root")
+        if isinstance(sroot, str) and sroot and not os.path.isdir(sroot):
+            return "source root is missing (library offline?): %s" % sroot
+    return None
+
+
+def _hash_matches(rec, path):
+    """True when `path` still has the SHA-256 recorded in `rec` (#654).
+
+    Legacy pending records without a hash never verify: moving an unverified
+    file back to the original path could move a foreign file left there by
+    another apply run.
+    """
+    want = rec.get("sha256")
+    if not want:
+        return False
+    try:
+        return sha256(path) == want
+    except OSError:
+        return False
+
+
 def _undo_record(r, dry, kept_map=None):
     """Revert one journal record (worker: no prints, no journal writes).
 
-    Returns (kind, payload): ("gone", None) when the copy is already gone,
-    ("kept", message) when it must stay, ("dry", line) for a dry-run print,
-    ("ok", dir_entry) on success - (dst dir, dest root, restored path when
-    the destination changed) for the later empty-folder cleanup.
+    Returns (kind, payload): ("missing", message) when the library root or the
+    target is unavailable (record stays armed, undo exits non-zero), ("kept",
+    message) when it must stay, ("dry", line) for a dry-run print, ("ok",
+    dir_entry) on success - (dst dir, dest root, restored path when the
+    destination changed) for the later empty-folder cleanup.
     """
     dst, src = r["dst"], r["src"]
     actual = dst
@@ -214,12 +251,17 @@ def _undo_record(r, dry, kept_map=None):
         mapped = kept_map.get(os.path.normcase(os.path.abspath(dst)))
         if mapped and os.path.exists(mapped):
             actual = mapped
+    root_msg = _missing_root(r)
+    if root_msg:
+        return "missing", root_msg
     if not os.path.exists(actual):
-        return "gone", None
+        return "missing", "target is missing (library offline?): %s" % dst
     if r["mode"] == "move":
         dest = _restore_destination(src, actual) if actual != dst else src
         if os.path.lexists(dest) or (dest != src and os.path.lexists(src)):
             return "kept", f"original path is occupied, left in place: {dest}"
+        if actual == dst and not _hash_matches(r, actual):
+            return "kept", "target changed (not our file), left in place: %s" % actual
         if dry:
             return "dry", f"[dry-run] move back {actual} -> {dest}"
         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -255,14 +297,19 @@ def _pending_state(r):
     """Filesystem truth for one uncovered `pending` intention.
 
     Returns (op, note) with op in {"move-back", "remove-dst", "adopt",
-    "noop", "impossible"}. Copy mode can verify against the live source
-    (never deleted); move mode trusts only atomic-rename states and
-    live-vs-live equality. `dir` decides the ambiguous middle: "apply"
-    reverts toward the pre-run state, "undo" performs the restore that never
-    got journaled. Anything unverifiable is "impossible" (reported, never
-    touched).
+    "noop", "impossible", "missing", "clean-tmp"}. Copy mode can verify
+    against the live source (never deleted); move mode trusts only atomic-
+    rename states, live-vs-live equality, and for move-back the SHA-256
+    recorded in the pending record (#654: a foreign file left at the target
+    by another apply is never moved). `dir` decides the ambiguous middle:
+    "apply" reverts toward the pre-run state, "undo" performs the restore that
+    never got journaled. Anything unverifiable is "impossible" (reported,
+    never touched); a missing root/target is "missing" (record stays armed).
     """
     src, dst = r["src"], r["dst"]
+    root_msg = _missing_root(r)
+    if root_msg:
+        return "missing", root_msg
     exists_src, exists_dst = os.path.exists(src), os.path.lexists(dst)
     if r.get("dir") == "undo":
         if r.get("mode") == "copy":
@@ -289,6 +336,8 @@ def _pending_state(r):
         if not exists_dst and exists_src:
             return "adopt", ""
         if exists_dst and not exists_src:
+            if not _hash_matches(r, dst):
+                return "impossible", "target is not our file, kept: %s" % dst
             return "move-back", ""
         if exists_dst and exists_src:
             return "impossible", "original path is occupied: %s" % src
@@ -317,6 +366,8 @@ def _pending_state(r):
             return "clean-tmp", ""
         return "noop", ""
     if not exists_src and exists_dst:
+        if not _hash_matches(r, dst):
+            return "impossible", "target is not our file, kept: %s" % dst
         return "move-back", ""
     if exists_src and exists_dst:
         try:
@@ -339,12 +390,21 @@ def _restore_pending(rec, kind, dry):
     """
     src, dst = rec["src"], rec["dst"]
     actual = dst
+    root_msg = _missing_root(rec)
+    if root_msg:
+        return "missing", root_msg
+    if kind == "adopt":
+        # Already-restored intention: the caller journals the undo line.
+        return "ok", (os.path.dirname(dst),
+                      os.path.abspath(rec.get("dest_root") or os.path.dirname(dst)))
     if kind in ("move-back", "move-back-case"):
         actual = dst if kind == "move-back" else _owned_tmp(rec)
         if not actual or not os.path.lexists(actual):
-            return "gone", None
+            return "missing", "target is missing (library offline?): %s" % (actual or dst)
         if os.path.lexists(src):
             return "kept", "original path is occupied, left in place: %s" % dst
+        if not _hash_matches(rec, actual):
+            return "kept", "target changed (not our file), left in place: %s" % actual
         if dry:
             return "dry", "[dry-run] move back %s -> %s" % (actual, src)
         os.makedirs(os.path.dirname(src), exist_ok=True)
@@ -352,7 +412,7 @@ def _restore_pending(rec, kind, dry):
         _kill_hit()
     elif kind == "remove-dst":
         if not os.path.lexists(dst):
-            return "gone", None
+            return "missing", "target is missing (library offline?): %s" % dst
         if dry:
             return "dry", "[dry-run] remove orphan %s" % dst
         os.remove(dst)
@@ -434,7 +494,7 @@ def main():
         op, note = _pending_state(r)
         if op == "noop":
             continue
-        if op == "impossible":
+        if op in ("impossible", "missing"):
             kept.append(note)
             continue
         if op == "adopt":
@@ -444,7 +504,11 @@ def main():
             ptodo.append((r, "adopt"))
             continue
         if dry:
-            print(_restore_pending(r, op, True)[1])
+            k2, p2 = _restore_pending(r, op, True)
+            if k2 in ("kept", "missing"):
+                kept.append(p2)
+            else:
+                print(p2)
             continue
         ptodo.append((r, op))
     # O-PAR (#162): records are independent (own src/dst), so they revert in
@@ -508,13 +572,8 @@ def main():
         for (r, op), (kind, payload) in zip(pordered, pres):
             progress("undo 1/1", _ui, len(todo) + len(pordered))
             _ui += 1
-            if kind == "gone":
-                # Target vanished before the revert: still journal `undo` so
-                # the earlier apply is disarmed and the pending is covered.
-                if not dry:
-                    _journal_undo(r["dst"])
-                    resolved.add(r["dst"])
-                    ok += 1
+            if kind == "missing":
+                kept.append(payload)
                 continue
             if kind == "tmp":
                 continue  # junk cleanup, not a user-data operation: not journaled
@@ -539,12 +598,8 @@ def main():
             progress("undo 1/1", _ui + _ui2 - 1, len(todo) + len(pordered))
             if r["dst"] in resolved:
                 continue
-            if kind == "gone":
-                kept.append(f"already gone: {r['dst']}")
-                if not dry:
-                    _journal_undo(r["dst"])
-                    resolved.add(r["dst"])
-                    ok += 1
+            if kind == "missing":
+                kept.append(payload)
                 continue
             if kind == "kept":
                 kept.append(payload)
@@ -574,6 +629,10 @@ def main():
     print(f"{'would revert' if dry else 'reverted'}: {ok if not dry else len(todo)} operation(s)")
     for k in kept:
         print("  " + k)
+    if kept:
+        # #654: missing root/target or a foreign target keeps its record armed
+        # (no `undo` line was written); exit non-zero so callers can retry.
+        sys.exit(1)
 
 
 if __name__ == "__main__":

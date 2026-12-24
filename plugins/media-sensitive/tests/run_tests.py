@@ -2077,9 +2077,10 @@ def cache_identity_tests(work):
     # also runs against the pre-#234 code and fails there behaviourally.
     st0 = os.stat(os.path.realpath(target))
     mask = (1 << 63) - 1
-    files0 = [{"path": target, "real": os.path.realpath(target),
+    real0 = os.path.realpath(target)
+    files0 = [{"path": target, "real": real0,
                "size": st0.st_size, "mtime_ns": st0.st_mtime_ns,
-               "ctime_ns": getattr(st0, "st_ctime_ns", 0),
+               "ctime_ns": sc.ml.change_time_ns(real0, st0) or 0,
                "ino": getattr(st0, "st_ino", 0) & mask,
                "dev": getattr(st0, "st_dev", 0) & mask}]
     g = {"members": [target], "sidecars": [], "takeouts": {}}

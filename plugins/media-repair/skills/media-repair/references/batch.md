@@ -91,8 +91,10 @@ order at the end, so a resumed run is byte-identical to a full run.
 Reads the journal, keeps the latest `created` output per file, and deletes
 only those files whose SHA-256 still equals the journaled `output_sha256` and
 that are regular files (not symlinks) outside any `*.photoslibrary`. A
-modified output is refused (exit 1, kept), a missing one is skipped, and
-anything the journal did not create is never touched. `--dry-run` prints what
+modified output is refused (exit 1, kept), a missing output is refused too
+(exit 1; it may be offline/renamed, so the record stays armed with no `undo`
+line and a later run retries), and anything the journal did not create is
+never touched. `--dry-run` prints what
 would be removed without changing anything. Successful removals append an
 `undo` line (running undo twice is a no-op).
 

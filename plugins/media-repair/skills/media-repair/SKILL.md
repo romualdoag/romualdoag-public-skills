@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 and ffmpeg/ffprobe (with libx264); optional exiftool (recommended), mediainfo, untrunc, PhotoRec/TestDisk, ddrescue, jpeginfo, pngcheck, heic-decode capability (scripts/check_prereqs.sh checks them). --apple check needs macOS + swift.
 metadata:
   author: romualdoag
-  version: "2.0.6"
+  version: "2.0.7"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -155,8 +155,8 @@ python3 -I scripts/repair_batch.py replace --plan repair-plan.json --journal jou
 video/image re-encode, PNG CRC, WAV header, lossless JPEG trim), lists unrepairable files as
 `manual` (restore from backup / untrunc + reference), never touches originals, creates only
 `<stem>_fixed.<ext>`, re-diagnoses every output and keeps only `VERDICT: OK`; `undo` removes
-only its own SHA-verified outputs; `replace` is opt-in with its own dry-run/token and the
-backup outside the tree. Full contract: [references/batch.md](references/batch.md).
+only its own SHA-verified outputs (a missing output keeps the record armed and exits 1; a foreign target is left in place); `replace` is
+opt-in with its own dry-run/token and the backup outside the tree. Full contract: [references/batch.md](references/batch.md).
 
 ### 4. Verify (required before claiming success)
 ```bash
