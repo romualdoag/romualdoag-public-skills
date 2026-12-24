@@ -235,6 +235,16 @@ exec "__REAL_FF__" "$@"
 
 
 def make_ocr_shim(work, name="fake_tess"):
+    if os.name == "nt":
+        # Windows cannot execute a shebang script directly: write the Python
+        # shim plus a .cmd launcher (the OS runs .cmd batch files natively).
+        py = os.path.join(work, name + ".py")
+        with open(py, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(FAKE_TESS.replace("__PY__", sys.executable))
+        cmd = os.path.join(work, name + ".cmd")
+        with open(cmd, "w", encoding="utf-8", newline="\r\n") as fh:
+            fh.write('@echo off\r\n"%s" "%s" %%*\r\n' % (sys.executable, py))
+        return cmd
     path = os.path.join(work, name)
     with open(path, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(FAKE_TESS.replace("__PY__", sys.executable))
