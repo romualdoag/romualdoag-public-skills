@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.0.14] - 2026-12-24
+
+### media-consolidate — convert runs after sensitive and declutter (#667)
+
+- New stage order: `intake -> repair -> dedup -> organize -> sensitive -> declutter (optional) -> convert` (reverses #519). Convert reads only the year folders, so files moved/quarantined by sensitive (`_sensivel/`, `_sensivel/_quarentena/`) or declutter (`_declutter/`) are never encoded nor backed up; skipping sensitive or declutter never blocks convert.
+- A `.nsfw` rename stays in the year folder and IS converted: the marker is kept in the converted output name and in the backup original (expected; the backup warning only fires if the marker is missing).
+- Strict reverse undo: `convert -> declutter -> sensitive -> organize -> dedup -> repair`; undo sensitive is refused while convert is applied (run `undo --to convert` first); broader undo reverses convert before sensitive/declutter.
+- Sensitive/declutter journal results recorded before convert still apply to converted files: reports/journal counts remain undoable, and release keeper resolution follows the sensitive rename/declutter moves to the convert backup.
+- State files from the old `convert-before-sensitive` order are refused with a clear message, never reordered midway; current marker is `sensitive-before-convert`.
+- Tests: new `test_order_667.py` e2e in the new order with full undo back to the starting hashes, quarantine exclusion from the convert plan, marker preservation, inverted undo guard, old-order refusal, skip independence, keeper resolution; existing suites updated.
+
+### media-organize — GoPro factory-default reset dates (#668)
+
+- GoPro detection from tags (Make/Model/UserData, handler `GoPro AVC`/`GoPro H.265`, firmware, Encoder) or file name (`GOPR*/GH*/GX*/GS*`, which survives Takeout re-encodes even without Make).
+- Factory-default dates 2000/2001/2002/2009/2010/2013/2015-01-01 (2009-01-01..09) are rejected for any camera Make; for GoPro files the default day plus the next 7 days (Jan 1..8) is rejected too, covering multi-day reset sessions (the reset clock keeps running). Suspects always go to `_revisar/`, never filed by that date; clips with a correct clock outside the window are dated normally.
+- Reset suspects are grouped into session clusters (`plan.json` `clusters`, `clusters.csv`, summary count) so one session is one decision.
+- `recover_dates.py` accepts `--trip-window START:END` and dated `--reference-photos DIR` (`reference_photos.csv`), renders per-clip contact sheets with `--sheets`, and proposes a day and per-cluster offset in `cluster_recovery.csv` with separate day/time confidence: single-day window proposes the day (medium); multi-day window proposes no day until `--cluster-day ID=DATE`; `--cluster-time ID=HH:MM[:SS]` uses a matched start time (high); otherwise the offset is synthetic (noon start, real clock intervals preserved, time of day unknown). `--overrides FILE` writes the approval file with `approved_datetime` left empty.
+- Approved overrides persist as an XMP sidecar beside the organised copy (journaled, undone with it), so rescanning DEST after apply keeps the corrected date instead of reverting to the reset default; `--overrides` on scan also works for any manual date override.
+- Tests: new `test_gopro_668.py` synthetic fixtures for every default day incl. multi-day session and Takeout re-encode, correct-clock real clips not moved, clusters, recovery with trip window/reference photos, separate confidence, relative intervals preserved, XMP persistence + rescan, undo; existing fixture renamed.
+
 Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).

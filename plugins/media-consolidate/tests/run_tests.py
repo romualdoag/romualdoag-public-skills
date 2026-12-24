@@ -395,9 +395,36 @@ def test_full_run(base):
                   for n in names), "I3: quarantine/backup dirs never reach DEST")
     sens_work = os.path.join(work, "apple", "_sensivel", "secret.jpg")
     check(os.path.isfile(sens_work), "_sensivel stays in WORK")
-    # convert (skips _revisar by default: P-U4) - #519: convert before sensitive
+    # sensitive with a mock backend (runs before convert, #667): score spicy.jpg
+    map_path = os.path.join(state, "plans", "03-organize", "mapping.csv")
+    req(os.path.isfile(map_path), "organize wrote mapping.csv")
+    mapping = {}
+    with open(map_path, encoding="utf-8") as fh:
+        for row in csv.DictReader(fh):
+            mapping[row["original_path"]] = row["new_path"]
+    spicy_new = [d for s, d in mapping.items() if s.endswith("spicy.jpg")]
+    check(len(spicy_new) == 1, "mapping.csv locates spicy.jpg in DEST")
+    mock = {"files": {}, "second_opinion": True}
+    if spicy_new:
+        mock["files"][os.path.basename(spicy_new[0])] = {
+            "det_core": 0.95, "det_body": 0.9, "det_covered": 0.9, "second": 0.9}
+    mock_path = os.path.join(base, "t1", "mock.json")
+    with open(mock_path, "w", encoding="utf-8") as fh:
+        json.dump(mock, fh)
+    stage_flow(state, "sensitive", scan_opts=("--mock", mock_path),
+               dry_opts=("--disposition", "rename", "--tiers", "sensitive"))
+    names = dest_rel_names(dest)
+    check(any(n.endswith(".nsfw.jpg") and "spicy" not in n for n in names) or
+          any(n.count(".nsfw.") for n in names),
+          "sensitive rename applied to the mock-sensitive unit")
+    with open(os.path.join(state, "plans", "04-sensitive", "plan.json"),
+              encoding="utf-8") as fh:
+        splan = json.load(fh)
+    check(splan.get("schema") == 1 and splan.get("tool") == "media-sensitive",
+          "sensitive plan schema/tool validated")
+    # sensitive before convert (#667): convert runs after sensitive/declutter
     stage_flow(state, "convert")
-    with open(os.path.join(state, "plans", "04-convert", "plan.json"),
+    with open(os.path.join(state, "plans", "06-convert", "plan.json"),
               encoding="utf-8") as fh:
         cplan = json.load(fh)
     items = cplan.get("items", [])
@@ -420,33 +447,6 @@ def test_full_run(base):
           "convert replaced the AVI with an MP4 (names=%s)" % [n for n in names if "101530" in n])
     bdir = os.path.join(base, "t1", "media-convert-backup")
     check(os.path.isdir(bdir), "convert backup dir exists next to DEST")
-    # sensitive with a mock backend: score spicy.jpg sensitive via mapping.csv
-    map_path = os.path.join(state, "plans", "03-organize", "mapping.csv")
-    req(os.path.isfile(map_path), "organize wrote mapping.csv")
-    mapping = {}
-    with open(map_path, encoding="utf-8") as fh:
-        for row in csv.DictReader(fh):
-            mapping[row["original_path"]] = row["new_path"]
-    spicy_new = [d for s, d in mapping.items() if s.endswith("spicy.jpg")]
-    check(len(spicy_new) == 1, "mapping.csv locates spicy.jpg in DEST")
-    mock = {"files": {}, "second_opinion": True}
-    if spicy_new:
-        mock["files"][os.path.basename(spicy_new[0])] = {
-            "det_core": 0.95, "det_body": 0.9, "det_covered": 0.9, "second": 0.9}
-    mock_path = os.path.join(base, "t1", "mock.json")
-    with open(mock_path, "w", encoding="utf-8") as fh:
-        json.dump(mock, fh)
-    stage_flow(state, "sensitive", scan_opts=("--mock", mock_path),
-               dry_opts=("--disposition", "rename", "--tiers", "sensitive"))
-    names = dest_rel_names(dest)
-    check(any(n.endswith(".nsfw.jpg") and "spicy" not in n for n in names) or
-          any(n.count(".nsfw.") for n in names),
-          "sensitive rename applied to the mock-sensitive unit")
-    with open(os.path.join(state, "plans", "05-sensitive", "plan.json"),
-              encoding="utf-8") as fh:
-        splan = json.load(fh)
-    check(splan.get("schema") == 1 and splan.get("tool") == "media-sensitive",
-          "sensitive plan schema/tool validated")
     # sources byte-identical after every stage (I1)
     for z in zips:
         check(os.path.isfile(z), "source zip untouched: %s" % os.path.basename(z))
@@ -536,12 +536,12 @@ def test_undo_roundtrip(t1):
         lines = [l for l in fh.read().splitlines() if "undo.py" in l]
     stages_in_log = []
     for l in lines:
-        for s, sub in (("sensitive", "05-sensitive"), ("convert", "04-convert"),
+        for s, sub in (("sensitive", "04-sensitive"), ("convert", "06-convert"),
                        ("organize", "03-organize"), ("dedup", "02-dedup")):
             if sub in l and "--dry-run" not in l:
                 stages_in_log.append(s)
     stages_in_log = [s for s in stages_in_log if s in ("convert", "sensitive", "organize")]
-    check(stages_in_log == ["sensitive", "convert", "organize"],
+    check(stages_in_log == ["convert", "sensitive", "organize"],
           "undo ran strictly reverse (%s)" % stages_in_log)
     # sources still identical after full undo (I1)
     for z in t1["zips"]:
@@ -1535,12 +1535,12 @@ def _undo211_stub_state(base, tag, stages=("dedup", "organize")):
            "tz": "America/Sao_Paulo", "min_age_minutes": 0,
            "skills_dirs": [skills], "stages_selected": list(stages)}
     doc = {"schema": 1, "tool": "media-consolidate", "version": "0.1.0",
-           "stage_order": "convert-before-sensitive",
+           "stage_order": "sensitive-before-convert",
            "created": "never", "updated": "never", "config": cfg,
            "siblings": {}, "tool_versions": {},
            "stages": {s: {"status": "applied"} for s in stages}}
     subs = {"dedup": "02-dedup", "organize": "03-organize",
-            "convert": "04-convert", "sensitive": "05-sensitive"}
+            "convert": "06-convert", "sensitive": "04-sensitive"}
     for stage, sub in subs.items():
         pdir = os.path.join(state, "plans", sub)
         os.makedirs(pdir, exist_ok=True)
@@ -2744,7 +2744,7 @@ def test_sec_r02_09_doctor_failclosed(base):
 
     make_stub(state, "#!/bin/sh\necho '{}'\n")
     with open(os.path.join(state, "consolidate.json"), "w", encoding="utf-8") as fh:
-        json.dump({"stage_order": "convert-before-sensitive",
+        json.dump({"stage_order": "sensitive-before-convert",
                    "config": {"stages_selected": ["repair"],
                               "skills_dirs": [state]}, "stages": {}}, fh)
     emptybin = os.path.join(fix, "empty-bin")
@@ -2792,7 +2792,7 @@ def test_sec_r02_09_doctor_failclosed(base):
                    "notes": []}
         make_stub(st, "print(%r)\n" % json.dumps(payload))
         with open(os.path.join(st, "consolidate.json"), "w", encoding="utf-8") as fh:
-            json.dump({"stage_order": "convert-before-sensitive",
+            json.dump({"stage_order": "sensitive-before-convert",
                        "config": {"stages_selected": ["repair"],
                                   "skills_dirs": [st]}, "stages": {}}, fh)
         args = argparse.Namespace(state=st, install=False, yes=False, all=False, json=True)
@@ -2874,7 +2874,7 @@ def test_527_intake_inplace(base):
 
 
 def test_519_order_guards(base):
-    """#519: old-order state refused, skip-sensitive completes, undo guard, warning."""
+    """#667 (reverses #519): old-order state refused, skips complete, inverted undo guard, warning."""
     fix = os.path.join(base, "t519")
     src = os.path.join(fix, "src")
     os.makedirs(src)
@@ -2898,62 +2898,77 @@ def test_519_order_guards(base):
           "519 old-order state refused (rc=%d: %s)" % (p.returncode, out[-200:]))
     check(open(os.path.join(state, "consolidate.json"), "rb").read() == before,
           "519 old-order state left untouched")
-    # restore current marker and finish the flow with sensitive skipped
-    with open(os.path.join(state, "consolidate.json"), "w", encoding="utf-8") as fh:
-        json.dump(old, fh)
-    with open(os.path.join(state, "consolidate.json"), encoding="utf-8") as fh:
-        cur = json.load(fh)
-    cur["stage_order"] = "convert-before-sensitive"
+    # explicit convert-before-sensitive state (2.0.13 order) is refused, never reordered
+    cur = dict(old, stage_order="convert-before-sensitive")
     with open(os.path.join(state, "consolidate.json"), "w", encoding="utf-8") as fh:
         json.dump(cur, fh)
+    before2 = open(os.path.join(state, "consolidate.json"), "rb").read()
+    for argv in (("next", "--state", state), ("status", "--state", state),
+                 ("undo", "--state", state, "--to", "convert", "--dry-run")):
+        p = con(*argv)
+        out = (p.stdout or "") + (p.stderr or "")
+        check(p.returncode == 2 and "convert before sensitive" in out
+              and "refusing" in out,
+              "667 convert-before-sensitive state refused by %s (rc=%d: %s)"
+              % (argv[0], p.returncode, out[-160:]))
+    check(open(os.path.join(state, "consolidate.json"), "rb").read() == before2,
+          "667 old-order state left byte-identical")
+    # restore current marker and finish the flow with sensitive skipped
+    with open(os.path.join(state, "consolidate.json"), "w", encoding="utf-8") as fh:
+        json.dump(dict(old, stage_order="sensitive-before-convert"), fh)
     stage_flow(state, "organize", scan_opts=("--accept-date-only",))
     stage_flow(state, "convert")
     p = con("next", "--state", state)
     check((p.stdout or "").startswith("report"),
           "519 skipping sensitive still ends the run as complete (%r)" % (p.stdout or ""))
-    # convert undo refused while sensitive is applied
+    # #667 inverted guard: sensitive undo refused while convert is applied
     st_dir = _undo211_stub_state(base, "519undo",
-                                 stages=("dedup", "organize", "convert", "sensitive"))
-    p = con("undo", "--state", st_dir, "--to", "convert", "--dry-run")
-    check(p.returncode == 2 and "undo --to sensitive" in (p.stderr or ""),
-          "519 convert undo refused while sensitive applied (rc=%d: %s)"
-          % (p.returncode, (p.stderr or "")[-200:]))
+                                 stages=("dedup", "organize", "sensitive", "convert"))
     p = con("undo", "--state", st_dir, "--to", "sensitive", "--dry-run")
-    check(p.returncode == 0 and "sensitive undo dry-run" in (p.stdout or "")
-          and "convert undo dry-run" not in (p.stdout or ""),
-          "519 undo --to sensitive lists only sensitive")
-    # backup warning (counts only) when a flagged video has a backup original
+    check(p.returncode == 2 and "undo --to convert" in (p.stderr or ""),
+          "667 sensitive undo refused while convert applied (rc=%d: %s)"
+          % (p.returncode, (p.stderr or "")[-200:]))
+    p = con("undo", "--state", st_dir, "--to", "convert", "--dry-run")
+    check(p.returncode == 0 and "convert undo dry-run" in (p.stdout or "")
+          and "sensitive undo dry-run" not in (p.stdout or ""),
+          "667 undo --to convert lists only convert (not sensitive)")
+    p = con("undo", "--state", st_dir, "--to", "organize", "--dry-run")
+    check(p.returncode == 0 and "convert undo dry-run" in (p.stdout or "")
+          and "sensitive undo dry-run" in (p.stdout or "")
+          and "organize undo dry-run" in (p.stdout or ""),
+          "667 broader undo reverses convert then sensitive then organize")
+    # backup warning (counts only) only when the marker was lost in target/backup
     wfix = os.path.join(base, "t519warn")
     wstate = os.path.join(wfix, "state")
-    pdir_c = os.path.join(wstate, "plans", "04-convert")
-    pdir_s = os.path.join(wstate, "plans", "05-sensitive")
+    pdir_c = os.path.join(wstate, "plans", "06-convert")
+    pdir_s = os.path.join(wstate, "plans", "04-sensitive")
     os.makedirs(pdir_c)
     os.makedirs(pdir_s)
     backup = os.path.join(base, "t519warn", "media-convert-backup", "orig.avi")
+    src_s = os.path.join(base, "t519warn", "dest", "2020", "clip.mov")
+    marked = os.path.join(base, "t519warn", "dest", "2020", "clip.nsfw.mov")
     target = os.path.join(base, "t519warn", "dest", "2020", "clip.mp4")
     os.makedirs(os.path.dirname(backup))
-    os.makedirs(os.path.dirname(target))
-    with open(backup, "wb") as fh:
-        fh.write(b"original-video-bytes")
-    with open(target, "wb") as fh:
-        fh.write(b"converted-video-bytes")
+    os.makedirs(os.path.dirname(src_s))
+    for path, data in ((backup, b"original-video-bytes"), (target, b"converted-video-bytes")):
+        with open(path, "wb") as fh:
+            fh.write(data)
     with open(os.path.join(pdir_c, "journal.jsonl"), "w", encoding="utf-8") as fh:
         fh.write(json.dumps({"op": "convert", "id": "000001", "status": "done",
-                             "src": backup, "target": target, "backup": backup,
+                             "src": marked, "target": target, "backup": backup,
                              "src_sha256": sha256(backup),
                              "target_sha256": sha256(target)}) + "\n")
     with open(os.path.join(pdir_s, "journal.jsonl"), "w", encoding="utf-8") as fh:
-        fh.write(json.dumps({"action": "apply", "unit": "u1", "src": target,
-                             "dst": target.replace(".mp4", ".nsfw.mp4"),
-                             "sha256": sha256(target)}) + "\n")
+        fh.write(json.dumps({"action": "apply", "unit": "u1", "src": src_s,
+                             "dst": marked, "sha256": sha256(target)}) + "\n")
     wdoc = {"schema": 1, "tool": "media-consolidate", "version": "1.0.0",
-            "stage_order": "convert-before-sensitive",
+            "stage_order": "sensitive-before-convert",
             "config": {"sources": [], "work": None, "work_mode": "in-place",
                        "dest": os.path.join(base, "t519warn", "dest"),
                        "references": [], "tz": "local", "min_age_minutes": 0,
-                       "stages_selected": ["convert", "sensitive"]},
-            "stages": {"convert": {"status": "applied"},
-                       "sensitive": {"status": "applied"}}}
+                       "stages_selected": ["sensitive", "convert"]},
+            "stages": {"sensitive": {"status": "applied"},
+                       "convert": {"status": "applied"}}}
     with open(os.path.join(wstate, "consolidate.json"), "w", encoding="utf-8") as fh:
         json.dump(wdoc, fh)
     p = con("report", "--state", wstate, "--shareable")
@@ -2964,7 +2979,7 @@ def test_519_order_guards(base):
         rep = {}
     warn = rep.get("backup_warning") or {}
     check(warn.get("flagged_videos") == 1 and warn.get("backup_originals") == 1,
-          "519 shareable report warns with counts only (%r)" % (warn,))
+          "519 shareable report warns on a lost marker with counts only (%r)" % (warn,))
     sw = (rep.get("stages", {}).get("sensitive", {}) or {}).get("backup_warning") or {}
     check(sw == warn, "519 sensitive stage carries the same backup warning")
     blob = p.stdout or ""
@@ -2974,6 +2989,18 @@ def test_519_order_guards(base):
     rep2 = json.loads(p.stdout or "{}")
     check((rep2.get("backup_warning") or {}).get("backup_originals") == 1,
           "519 normal report carries backup warning")
+    # marker kept in target AND backup (expected new order): no warning
+    with open(os.path.join(pdir_c, "journal.jsonl"), "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"op": "convert", "id": "000001", "status": "done",
+                             "src": marked, "target": marked.replace(".mov", ".mp4"),
+                             "backup": backup.replace("orig.avi", "clip.nsfw.mov"),
+                             "src_sha256": sha256(backup),
+                             "target_sha256": sha256(target)}) + "\n")
+    p = con("report", "--state", wstate, "--shareable")
+    rep3 = json.loads(p.stdout or "{}")
+    check("backup_warning" not in rep3,
+          "667 marker kept in output and backup: no backup warning (%r)"
+          % (rep3.get("backup_warning"),))
 
 
 def test_525_storage_move(base):
@@ -3104,7 +3131,7 @@ def test_525_storage_move(base):
 
 
 def test_519_beside_flagged(base):
-    """#519 side effect 3: sensitive scans convert beside output; both flagged."""
+    """#667: sensitive rename runs before convert beside; the marker is kept in output+backup."""
     fix = os.path.join(base, "t519side")
     src = os.path.join(fix, "src")
     os.makedirs(src)
@@ -3115,20 +3142,10 @@ def test_519_beside_flagged(base):
     state = os.path.join(fix, "state")
     p = con("init", "--state", state, "--source", src + "=src", "--dest", dest,
             "--work-mode", "move", "--min-age", "0", "--skip", "repair",
-            "--skip", "dedup", "--skip", "sensitive")
+            "--skip", "dedup")
     check(p.returncode == 0, "519side init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
     stage_flow(state, "organize", scan_opts=("--accept-date-only",))
-    p = con("scan", "--state", state, "convert", "--output", "beside")
-    check(p.returncode == 0, "519side convert scan beside rc=%d: %s"
-          % (p.returncode, p.stderr[-300:]))
-    p = con("dry-run", "--state", state, "convert")
-    tok = token_of(p)
-    p = con("apply", "--state", state, "convert", "--confirm", tok or "x")
-    check(p.returncode == 0, "519side convert apply beside rc=%d: %s"
-          % (p.returncode, p.stderr[-400:]))
     names = dest_rel_names(dest)
-    check(any(n.endswith(".avi") for n in names) and any(n.endswith(".mp4") for n in names),
-          "519side beside keeps original and adds converted (%s)" % names)
     mock = {"files": {}, "second_opinion": True}
     for n in names:
         mock["files"][os.path.basename(n)] = {"det_core": 0.95, "det_body": 0.9,
@@ -3138,18 +3155,35 @@ def test_519_beside_flagged(base):
         json.dump(mock, fh)
     p = con("scan", "--state", state, "sensitive", "--mock", mp)
     check(p.returncode == 0, "519side sensitive scan rc=%d: %s" % (p.returncode, p.stderr[-300:]))
-    with open(os.path.join(state, "plans", "05-sensitive", "plan.json"),
+    with open(os.path.join(state, "plans", "04-sensitive", "plan.json"),
               encoding="utf-8") as fh:
         splan = json.load(fh)
-    check(splan.get("summary", {}).get("sensitive") == 2,
-          "519side sensitive plan sees both beside files (%r)" % splan.get("summary"))
+    check(splan.get("summary", {}).get("sensitive") == 1,
+          "519side sensitive plan runs before convert and sees the original (%r)"
+          % splan.get("summary"))
     p = con("dry-run", "--state", state, "sensitive", "--disposition", "rename",
             "--tiers", "sensitive")
     tok = token_of(p)
     p = con("apply", "--state", state, "sensitive", "--confirm", tok or "x")
     check(p.returncode == 0, "519side sensitive apply rc=%d: %s" % (p.returncode, p.stderr[-300:]))
     marked = [n for n in dest_rel_names(dest) if ".nsfw." in n or n.endswith(".nsfw")]
-    check(len(marked) == 2, "519side both original and converted flagged (%s)" % marked)
+    check(len(marked) == 1,
+          "519side sensitive renamed the original with the marker (%s)" % marked)
+    p = con("scan", "--state", state, "convert", "--output", "beside")
+    check(p.returncode == 0, "519side convert scan beside rc=%d: %s"
+          % (p.returncode, p.stderr[-300:]))
+    p = con("dry-run", "--state", state, "convert")
+    tok = token_of(p)
+    p = con("apply", "--state", state, "convert", "--confirm", tok or "x")
+    check(p.returncode == 0, "519side convert apply beside rc=%d: %s"
+          % (p.returncode, p.stderr[-400:]))
+    names = dest_rel_names(dest)
+    check(any(n.endswith(".nsfw.avi") for n in names)
+          and any(n.endswith(".nsfw.mp4") for n in names),
+          "519side beside keeps marked original and adds marked converted (%s)" % names)
+    check("2020/2020-01-02_101530.nsfw.avi" in names
+          and "2020/2020-01-02_101530.nsfw.mp4" in names,
+          "519side beside marker stays on both original and converted (%s)" % names)
 
 
 def test_546_release_flow(base):
@@ -3172,8 +3206,8 @@ def test_546_release_flow(base):
     fix = os.path.join(base, "t546size")
     state = os.path.join(fix, "state")
     dest = os.path.join(fix, "dest")
-    pdir = os.path.join(state, "plans", "04-convert")
-    sdir = os.path.join(state, "plans", "05-sensitive")
+    pdir = os.path.join(state, "plans", "06-convert")
+    sdir = os.path.join(state, "plans", "04-sensitive")
     bdir = os.path.join(fix, "media-convert-backup")
     os.makedirs(pdir)
     os.makedirs(sdir)
@@ -3211,7 +3245,7 @@ def test_546_release_flow(base):
                              "dst": os.path.join(dest, "2020", "a.nsfw.mp4"),
                              "sha256": sha256(target_a)}) + "\n")
     doc = {"schema": 1, "tool": "media-consolidate", "version": "1.0.0",
-           "stage_order": "convert-before-sensitive",
+           "stage_order": "sensitive-before-convert",
            "config": {"sources": [], "work": None, "work_mode": "in-place",
                       "dest": dest, "references": [], "tz": "local",
                       "min_age_minutes": 0, "stages_selected": ["convert", "sensitive"]},
@@ -3303,7 +3337,7 @@ def test_546_release_flow(base):
     jpg_org = omap.get(norm(jpg_keeper))
     avi_org = omap.get(norm(avi_keeper))
     check(bool(jpg_org and avi_org), "546 fixture: organize moved both keepers")
-    crec = jl(os.path.join(state, "plans", "04-convert", "journal.jsonl"))
+    crec = jl(os.path.join(state, "plans", "06-convert", "journal.jsonl"))
     done = [r for r in crec if r.get("op") == "convert" and r.get("status") == "done"]
     req(len(done) == 1 and norm(done[0]["src"]) == norm(avi_org),
         "546 fixture: convert journal references the organized keeper (%r)" % done)
@@ -3472,7 +3506,7 @@ def test_553_release_undo_sidecar(base):
           and any(n.endswith(".mov.json") for n in dest_org),
           "553 organize placed the .mov and its JSON sidecar (%s)" % dest_org)
     stage_flow(state, "convert")
-    crec = jl(os.path.join(state, "plans", "04-convert", "journal.jsonl"))
+    crec = jl(os.path.join(state, "plans", "06-convert", "journal.jsonl"))
     done = [r for r in crec if r.get("op") == "convert" and r.get("status") == "done"]
     req(len(done) == 1, "553 fixture: one converted item (%r)" % done)
     brec = done[0]
@@ -3756,7 +3790,7 @@ def test_undo_533_partial_convert(base):
     tok = token_of(p)
     req(bool(tok), "#533 convert dry-run printed token")
     p = con("apply", "--state", state, "convert", "--confirm", tok)
-    jl = os.path.join(state, "plans", "04-convert", "journal.jsonl")
+    jl = os.path.join(state, "plans", "06-convert", "journal.jsonl")
     with open(jl, encoding="utf-8") as fh:
         recs = [json.loads(x) for x in fh if x.strip()]
     statuses = [r.get("status") for r in recs if r.get("op") == "convert"]
@@ -4134,7 +4168,7 @@ def test_repair_batch_574(base):
                            if s not in getattr(con_mod, "OPTIONAL_STAGES", set())}}
     st_units["_state_dir"] = state
     check(con_mod.undo_targets(st_units, "repair")
-          == ["sensitive", "convert", "organize", "dedup", "repair"],
+          == ["convert", "sensitive", "organize", "dedup", "repair"],
           "#574 global undo order ends with repair")
     p = con("undo", "--state", state, "--to", "repair", "--dry-run")
     req(p.returncode == 0, "#574 undo dry-run rc=%d: %s"
@@ -4291,7 +4325,7 @@ def test_repair_list_codec_569(base):
     p = con("rescan", "--state", state, "convert", "--exclude-list", excl)
     req(p.returncode == 0, "#569 convert rescan rc=%d: %s"
         % (p.returncode, p.stderr[-300:]))
-    with open(os.path.join(state, "plans", "04-convert", "plan.json"),
+    with open(os.path.join(state, "plans", "06-convert", "plan.json"),
               encoding="utf-8") as fh:
         cplan = json.load(fh)
     items = cplan.get("items", [])
@@ -4488,7 +4522,7 @@ def test_convert_growth_597(base):
     argv = st["stages"]["convert"]["scan"]["argv"]
     check("--hwaccel" in argv and argv[argv.index("--hwaccel") + 1] == "nvenc",
           "#597 scan convert --hwaccel nvenc reaches the sibling: %r" % argv)
-    with open(os.path.join(state, "plans", "04-convert", "plan.json"),
+    with open(os.path.join(state, "plans", "06-convert", "plan.json"),
               encoding="utf-8") as fh:
         plan = json.load(fh)
     check(plan["settings"].get("hwaccel") == "nvenc",
@@ -4502,7 +4536,7 @@ def test_convert_growth_597(base):
     check(p.returncode == 0 and "--skip-growth-risk is set" in out
           and "will be skipped" in out,
           "#597 consolidate dry-run --skip-growth-risk surfaces the skip: %s" % out[-500:])
-    skip_dry = open(os.path.join(state, "plans", "04-convert", "dryrun.txt"),
+    skip_dry = open(os.path.join(state, "plans", "06-convert", "dryrun.txt"),
                     encoding="utf-8").read()
     check("skipped-growth=1" in skip_dry,
           "#597 dryrun.txt records the skipped forecast-risk item")
@@ -4521,7 +4555,7 @@ def test_convert_growth_597(base):
     check("--accept-growth" in dry_opts and "--hwaccel" in dry_opts
           and dry_opts[dry_opts.index("--hwaccel") + 1] == "nvenc",
           "#597 dry_run_opts carries --accept-growth and --hwaccel nvenc: %r" % dry_opts)
-    drytxt = open(os.path.join(state, "plans", "04-convert", "dryrun.txt"),
+    drytxt = open(os.path.join(state, "plans", "06-convert", "dryrun.txt"),
                   encoding="utf-8").read()
     check("growth forecast (estimate" in drytxt and "growth guard (>2.0x)" in drytxt,
           "#597 dryrun.txt carries the forecast/risk")
@@ -4586,7 +4620,7 @@ def test_convert_jobs_596(base):
             "--skip", "sensitive", "--skills-dir", stub)
     req(p.returncode == 0, "#596 init rc=%d: %s" % (p.returncode, p.stderr[-300:]))
     stage_flow(state, "organize", scan_opts=("--accept-date-only",))
-    pdir = os.path.join(state, "plans", "04-convert")
+    pdir = os.path.join(state, "plans", "06-convert")
     scan_argv = os.path.join(pdir, "scan_argv.json")
     apply_argv = os.path.join(pdir, "apply_argv.json")
 
@@ -4685,7 +4719,7 @@ def _init_convert_jobs_state(root, src, dest, tag):
 
 
 def _plan_nocreated(state):
-    with open(os.path.join(state, "plans", "04-convert", "plan.json"),
+    with open(os.path.join(state, "plans", "06-convert", "plan.json"),
               encoding="utf-8") as fh:
         plan = json.load(fh)
     plan.pop("created", None)
@@ -4707,8 +4741,8 @@ def test_convert_jobs_plan_identity_596(base):
     check(_plan_nocreated(states["1"]) == _plan_nocreated(states["8"]),
           "#596 convert plan.json identical for --jobs 1 vs 8 (minus created)")
     for name in ("report.csv", "review.csv", "summary.txt"):
-        a = open(os.path.join(states["1"], "plans", "04-convert", name), "rb").read()
-        b = open(os.path.join(states["8"], "plans", "04-convert", name), "rb").read()
+        a = open(os.path.join(states["1"], "plans", "06-convert", name), "rb").read()
+        b = open(os.path.join(states["8"], "plans", "06-convert", name), "rb").read()
         check(a == b, "#596 convert %s byte-identical for --jobs 1 vs 8" % name)
 
 
@@ -4727,11 +4761,11 @@ def test_convert_jobs_resume_596(base):
     p = con("scan", "--state", part, "convert", "--jobs", "2", env=int_env)
     check(p.returncode != 0, "#596 interrupted convert scan exits non-zero (rc=%d)"
           % p.returncode)
-    uj = os.path.join(part, "plans", "04-convert", "units.jsonl")
+    uj = os.path.join(part, "plans", "06-convert", "units.jsonl")
     n_units = sum(1 for line in open(uj, encoding="utf-8") if line.strip()) \
         if os.path.isfile(uj) else -1
     check(n_units >= 1, "#596 interrupted scan keeps journaled units (%d)" % n_units)
-    check(not os.path.isfile(os.path.join(part, "plans", "04-convert", "plan.json")),
+    check(not os.path.isfile(os.path.join(part, "plans", "06-convert", "plan.json")),
           "#596 interrupted scan writes no partial plan")
     p = con("scan", "--state", part, "convert", "--jobs", "2", env=env)
     req(p.returncode == 0, "#596 resumed convert scan rc=%d: %s"
@@ -4825,6 +4859,13 @@ def main():
     _report_subprocess_failure("test_declutter_642.py", decl642)
     check(decl642.returncode == 0,
           "optional declutter stage state machine (#642, test_declutter_642.py)")
+    order667 = subprocess.run([sys.executable, "-I",
+                               os.path.join(ROOT, "tests", "test_order_667.py")],
+                              capture_output=True, text=True)
+    print(order667.stdout, end="")
+    _report_subprocess_failure("test_order_667.py", order667)
+    check(order667.returncode == 0,
+          "stage order sensitive -> declutter -> convert (#667, test_order_667.py)")
     if shutil.which("ffmpeg") is None or shutil.which("exiftool") is None:
         print("SKIP: ffmpeg/exiftool not installed (needed for synthetic fixtures)")
         print("checks: %d, failures: %d" % (CHECKS, len(FAILS)))

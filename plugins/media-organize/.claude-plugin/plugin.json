@@ -1,11 +1,19 @@
 {
   "name": "media-organize",
-  "version": "2.0.13",
-  "description": "Rename and file photos/videos by local capture date (YYYY-MM-DD_HHMMSS, _0001 on same-second collisions, year folders), keeping sidecars and Live Photos together, validating and recovering wrong dates. Plan, apply, undo; never overwrites.",
+  "version": "2.0.14",
+  "description": "Organise photo/video libraries by local capture time with collision-safe _0001 suffixes, sidecar-aware, with date validation/recovery. GoPro factory-default clock-reset dates (incl. following days / multi-day sessions) go to _revisar/ in clusters; recover_dates.py proposes day/offset per cluster from trip windows or dated reference photos with separate confidence, writes approval overrides, and persists approved dates as XMP so rescans do not revert. Plan -> apply -> undo.",
   "author": {
     "name": "romualdoag",
     "url": "https://github.com/romualdoag"
   },
   "license": "MIT",
-  "keywords": ["photos", "exif", "rename", "organize", "google-takeout", "apple-photos", "exiftool"]
+  "keywords": [
+    "photos",
+    "exif",
+    "rename",
+    "organize",
+    "google-takeout",
+    "apple-photos",
+    "exiftool"
+  ]
 }

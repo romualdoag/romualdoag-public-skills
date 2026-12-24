@@ -129,7 +129,7 @@ def main():
         check("scan convert forwards --hwaccel hybrid to the sibling",
               "--hwaccel" in argv and argv[argv.index("--hwaccel") + 1] == "hybrid",
               repr(argv))
-        with open(os.path.join(state, "plans", "04-convert", "plan.json"),
+        with open(os.path.join(state, "plans", "06-convert", "plan.json"),
                   encoding="utf-8") as fh:
             plan = json.load(fh)
         check("plan settings record hwaccel=hybrid",
@@ -154,7 +154,7 @@ def main():
               and "--hybrid-route" in dry_opts
               and dry_opts[dry_opts.index("--hybrid-route") + 1] == "large",
               repr(dry_opts))
-        drytxt = open(os.path.join(state, "plans", "04-convert", "dryrun.txt"),
+        drytxt = open(os.path.join(state, "plans", "06-convert", "dryrun.txt"),
                       encoding="utf-8").read()
         check("dryrun.txt carries the hybrid trade-off",
               "hybrid encode" in drytxt, drytxt[-400:])

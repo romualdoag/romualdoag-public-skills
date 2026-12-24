@@ -18,10 +18,18 @@ explicit yes.
   skippable per run.
 - **P-U4 convert**: skips `_revisar/` until the user resolves those dates
   (opt in later with `--include-revisar`).
-- **Order (#519, owner 2026-12-20)**: convert runs BEFORE sensitive
-  (intake -> repair -> dedup -> organize -> convert -> sensitive); sensitive is
-  last (heaviest, optional), its journal covers the final files, and convert
-  backup may hold unmarked originals of flagged videos (report warns, counts only).
+- **Order (#667, owner 2026-12-24; reverses #519)**: convert runs AFTER sensitive
+  and declutter (intake -> repair -> dedup -> organize -> sensitive -> declutter
+  (optional) -> convert), so files quarantined/moved by sensitive/declutter are
+  never encoded or backed up. A `.nsfw` rename stays in the year folder and is
+  converted with the marker kept in the output name and backup (expected). Useful
+  results recorded by sensitive/declutter before convert still apply to the
+  converted files (reports, release keeper map, journal counts). Skipping
+  sensitive or declutter never blocks convert. State files with the old
+  `convert-before-sensitive` order are refused with a clear message, never
+  reordered midway. Undo is strictly reverse: convert -> declutter (optional) ->
+  sensitive -> organize -> dedup -> repair; sensitive undo is refused while
+  convert is applied.
 - **Storage move (#525)**: total space forecast at init (estimate) and after each
   scan (exact), per volume: free now, peak extra, bytes that stay used at the end.
   Insufficient disk is refused before any change. Convert budgeted batches and the
@@ -39,7 +47,8 @@ explicit yes.
 Pipeline order (each stage needs the previous one done):
 
 ```
-0 intake -> 1 repair (diagnose) -> 2 dedup (+social-stamp) -> 3 organize -> 4 convert -> 5 sensitive
+0 intake -> 1 repair (diagnose) -> 2 dedup (+social-stamp) -> 3 organize ->
+4 sensitive -> 5 declutter (optional) -> 6 convert
 ```
 
 `media-consolidate` is a thin state machine: no media logic of its own, never

@@ -105,7 +105,8 @@ def build(lib):
     apple_still(f"{lib}/live/IMG_0100.JPG", "00000000-0000-0000-0000-000000000100", "2021:03:04 12:00:00")
     live_video(f"{lib}/live/IMG_0100.MOV", "00000000-0000-0000-0000-000000000100", "2021:03:04 12:00:00-03:00")
     # 6: video with QuickTime CreateDate in UTC; Jan 2009 Sao Paulo had DST (-02:00)
-    vid(f"{lib}/vid/GOPR0001.MP4"); exif(f"{lib}/vid/GOPR0001.MP4", "-QuickTime:CreateDate=2009:01:03 10:04:39")
+    # (plain name: GOPR* with a reset-window day is a GoPro suspect since #668)
+    vid(f"{lib}/vid/cam2009.mp4"); exif(f"{lib}/vid/cam2009.mp4", "-QuickTime:CreateDate=2009:01:03 10:04:39")
     # 7: Google Photos download name is UTC
     vid(f"{lib}/g/20090105_120000_ABCDEF12.mp4"); exif(f"{lib}/g/20090105_120000_ABCDEF12.mp4", "-QuickTime:CreateDate=2009:01:05 12:00:00")
     # 8: phone wrote LOCAL time into QuickTime (equals camera filename) - no UTC shift
@@ -1954,7 +1955,9 @@ def docs_audit_tests():
                        "include-takeout-trash"],
            "apply.py": ["mode", "apply", "dry-run", "set-file-date", "limit", "jobs"],
            "undo.py": ["dry-run", "jobs", "kept-map"],
-           "recover_dates.py": ["search", "tz", "no-ocr", "sheets", "jobs"],
+           "recover_dates.py": ["search", "tz", "no-ocr", "sheets", "jobs",
+                               "trip-window", "reference-photos", "cluster-day",
+                               "cluster-time", "overrides"],
            "review_ui.py": ["out", "profile", "export", "force", "port", "no-browser"]}
     for f, want in cli.items():
         for opt in want:
@@ -4024,7 +4027,7 @@ def main():
         "export/IMG_0001.xmp": "2019/2019-05-06_070809.xmp",
         "live/IMG_0100.JPG": "2021/2021-03-04_120000.jpg",
         "live/IMG_0100.MOV": "2021/2021-03-04_120000.mov",
-        "vid/GOPR0001.MP4": "2009/2009-01-03_080439.mp4",
+        "vid/cam2009.mp4": "2009/2009-01-03_080439.mp4",
         "g/20090105_120000_ABCDEF12.mp4": "2009/2009-01-05_100000.mp4",
         "phone/VID_20140612_101530.mp4": "2014/2014-06-12_101530.mp4",
         "phone/VID_20140612_101530.xmp": "2014/2014-06-12_101530.xmp",
@@ -4331,6 +4334,13 @@ def main():
     if offline.returncode != 0:
         print(offline.stderr, end="")
     fails += offline.returncode != 0
+    gopro = subprocess.run([sys.executable, "-I",
+                            os.path.join(ROOT, "tests", "test_gopro_668.py")],
+                           capture_output=True, text=True)
+    print(gopro.stdout, end="")
+    if gopro.returncode != 0:
+        print(gopro.stderr, end="")
+    fails += gopro.returncode != 0
     print(f"\n{fails} failure(s)   workdir: {w}")
     sys.exit(1 if fails else 0)
 

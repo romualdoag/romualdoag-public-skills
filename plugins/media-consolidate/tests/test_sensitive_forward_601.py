@@ -122,7 +122,7 @@ def main():
                     "--skills-dir", stub)
         check("init ok for sensitive forwarding fixture", p.returncode == 0,
               "rc=%d %s" % (p.returncode, (p.stderr or p.stdout)[-400:]))
-        pdir = os.path.join(state, "plans", "05-sensitive")
+        pdir = os.path.join(state, "plans", "04-sensitive")
         scan_argv = os.path.join(pdir, "scan_argv.json")
         p = con_cli("scan", "--state", state, "sensitive", "--gpu-provider", "cuda",
                     "--hwaccel", "cuda", "--no-second-opinion")
@@ -181,7 +181,7 @@ def main():
               and "sensitive" in skill)
         check("docs: stages.md documents the sensitive forwarding (scan-only)",
               "--gpu-provider" in stages and "--hwaccel" in stages
-              and "05-sensitive" in stages)
+              and "04-sensitive" in stages)
         check("docs: DEVLOG logs the #601 forwarding loop",
               "#601" in devlog and "--gpu-provider" in devlog)
     finally:

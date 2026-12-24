@@ -8,6 +8,8 @@ juntos `.xmp`/`.aae`/`.json` do Takeout, Live Photos e RAW+JPEG - e que
 > English: organises photo/video libraries by local capture time with collision-safe
 > `_0001` suffixes, sidecar-aware, with date validation/recovery. Plan -> apply -> undo.
 
+**Estado (2.0.14):** datas padrão de reset de GoPro (Make/handler/firmware ou nome `GOPR*`/`GH*`/`GX*`/`GS*`, incluindo re-encodes Takeout) vão para `_revisar/` por até 7 dias após o dia default, agrupadas em clusters de sessão (`clusters.csv`); `recover_dates.py` aceita janela de viagem ou fotos de referência, monta contact sheets, propõe dia e offset por cluster com confiança separada dia/hora e emite `--overrides` para aprovação; overrides aplicados persistem em XMP ao lado do arquivo organizado e rescan não reverte a data corrigida.
+
 ## Exemplo
 
 ```
@@ -28,6 +30,7 @@ scan.py (só leitura) -> summary.txt / review.csv -> recover_dates.py -> overrid
 
 ### Opções (flags)
 
+- **recover_dates.py:** `--search`, `--tz`, `--no-ocr`, `--sheets`, `--jobs`, `--trip-window START:END`, `--reference-photos DIR`, `--cluster-day ID=AAAA-MM-DD`, `--cluster-time ID=HH:MM[:SS]`, `--overrides ARQUIVO` (proposta para aprovação).
 - **scan.py:** `--dest` e `--out` (obrigatórios), `--tz` (padrão: o do computador),
   `--layout year|keep` (padrão `year`), `--min-age N` (padrão 10 min),
   `--accept-date-only`, `--video-local`, `--overrides`, `--include-sensitive`,

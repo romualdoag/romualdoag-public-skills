@@ -205,19 +205,63 @@ byte-identical to the journal SHA-256), writes
 those just-written files are exempt from `--min-age` and their capture unit is
 planned instead of held back.
 
-## 4 convert (P-U4: skips `_revisar/` until dates are resolved)
+## 4 sensitive (P-U3: runs before declutter and convert, asks before installs)
 
-`scan.py <roots> --out plans/04-convert --min-age 10m [--reference R...]` (sibling skill media-convert)
+`fetch_models.py` (sibling skill media-sensitive; consent + AGPL disclosure, its own question), then
+`scan.py DEST --out plans/04-sensitive --tz TZ --min-age M` (sibling skill media-sensitive; float minutes).
+Scan skips `_revisar`, `_duplicados`, `_sensivel` and never analyses Live
+Photo units or HEIC/HEIF (S09) - shown as excluded counts, never offered.
+Runs before declutter and convert (#667): a `.nsfw` rename stays in the year
+folder and convert later converts it keeping the `.nsfw` marker in the
+converted output name and in the backup original; move/quarantine take the
+file out of the year folders, so convert never encodes or backs it up. The
+report/final summary warns (counts only) only if a converted output/backup
+of a flagged video lost the `.nsfw` marker.
+Tests use `--mock` (test-only passthrough, no models). Apply with
+`--disposition rename|move|quarantine --tiers ... --dest DEST [--reference
+...]`; the disposition/tiers are chosen at `dry-run` time and recorded as the
+stage decision. Never `--purge-quarantine` (denylisted). The scan forwards
+`--gpu-provider VALUE` and `--hwaccel VALUE` (allowlist + `OPT_WITH_VALUE`,
+scan-only: apply.py decodes nothing, so dry-run/apply never receive them);
+existing sensitive flags (`--no-second-opinion`, `--mock`, `--exclude-list`,
+`--incremental`/`--since`/`--state-file`) stay untouched and `=` spellings
+pass verbatim. `scan sensitive`/`rescan sensitive` accept them; switching
+`--hwaccel` does not discard media-sensitive's resume journal.
+
+## 5 declutter (optional, #642; after sensitive, before convert)
+
+Opt-in at init with `--with-declutter` (default flow unchanged when omitted).
+`sibling skill media-declutter`: `declutter_scan.py DEST --out plans/05-declutter`
+after sensitive, so flagged `_sensivel/` units never show in its galleries.
+`dry-run/apply declutter` takes `--declutter-action quarantine|delete|skip` and
+`--declutter-labels FILE` (`path,label` from media-declutter's `review_ui.py` (sibling skill media-declutter); owner `junk` rows
+only; labels bound to the token; quarantine to `DEST/_declutter/` default,
+delete explicit with full list + token, never preselected). Skip is recorded
+with `--reason`. Quarantined files are out of the year folders and excluded
+from convert. Strict reverse undo: `undo --to declutter` restores byte-identical
+(delete reports deleted files as not restorable). Skipping declutter never
+blocks convert.
+
+## 6 convert (P-U4: skips `_revisar/` until dates are resolved; runs last after sensitive/declutter)
+
+`scan.py <roots> --out plans/06-convert --min-age 10m [--reference R...]` (sibling skill media-convert)
 where `<roots>` is the explicit list of `DEST/YYYY/` folders (plus
 `DEST/_revisar/` only with `--include-revisar` at scan time). `_sensivel/`,
-`_duplicados`, `media-convert-backup` are skipped by the sibling itself (G2).
+`_duplicados`, `_declutter`, `media-convert-backup` are skipped by the sibling
+itself (G2), so files quarantined/moved by sensitive or declutter never enter
+the convert plan. A `.nsfw` file kept in the year folder by sensitive's rename
+disposition IS converted (expected): the marker stays in the output name and
+in the backup original. Sensitive/declutter journal results recorded before
+convert still count in reports and release keeper resolution; skipping
+either stage never blocks convert; state files from the old
+`convert-before-sensitive` order are refused with a clear message.
 `scan`/`rescan convert --jobs N` forwards `--jobs N` to the sibling probe pool
 (default: CPU count capped at 8, same policy as repair scan; `1` = serial;
 `--jobs 0`/non-integer exit 2). `--jobs` is validated/normalized by
 consolidate, stays out of the sibling plan settings, and is recorded as
 `scan.jobs`; the plan/report outputs are identical for any N, the stderr
 progress line carries an ETA, and an interrupted scan resumes from
-`plans/04-convert/units.jsonl` (re-run the same command). The scan summary line
+`plans/06-convert/units.jsonl` (re-run the same command). The scan summary line
 shows `(jobs=N)` so the stage question can state the worker count/ETA for a
 large library. `dry-run convert --jobs N` also forwards `--jobs N` to
 media-convert's apply (recorded in `dry_run_opts` and reused on apply; default
@@ -277,25 +321,6 @@ to its original folder with the target extension (`<orig>.mp4`, never MP4 bytes
 under `.mov`; listed if occupied). `report --shareable` carries `released`
 counts/bytes per stage and overall for permanent-release audits (#553).
 
-## 5 sensitive (P-U3: runs last, #519, asks before installs)
-
-`fetch_models.py` (sibling skill media-sensitive; consent + AGPL disclosure, its own question), then
-`scan.py DEST --out plans/05-sensitive --tz TZ --min-age M` (sibling skill media-sensitive; float minutes).
-Scan skips `_revisar`, `_duplicados`, `_sensivel` and never analyses Live
-Photo units or HEIC/HEIF (S09) - shown as excluded counts, never offered.
-Runs last on the converted files; the report/final summary warns (counts only)
-that `media-convert-backup/` may hold unmarked originals of flagged videos.
-Tests use `--mock` (test-only passthrough, no models). Apply with
-`--disposition rename|move|quarantine --tiers ... --dest DEST [--reference
-...]`; the disposition/tiers are chosen at `dry-run` time and recorded as the
-stage decision. Never `--purge-quarantine` (denylisted). The scan forwards
-`--gpu-provider VALUE` and `--hwaccel VALUE` (allowlist + `OPT_WITH_VALUE`,
-scan-only: apply.py decodes nothing, so dry-run/apply never receive them);
-existing sensitive flags (`--no-second-opinion`, `--mock`, `--exclude-list`,
-`--incremental`/`--since`/`--state-file`) stay untouched and `=` spellings
-pass verbatim. `scan sensitive`/`rescan sensitive` accept them; switching
-`--hwaccel` does not discard media-sensitive's resume journal.
-
 ## Invariants (each one is covered by the plugin test suite, not installed with the skill)
 
 - I1 sources are byte-identical (SHA-256 manifest) after every stage and
@@ -304,9 +329,11 @@ pass verbatim. `scan sensitive`/`rescan sensitive` accept them; switching
   classifies the motion part `never`; sensitive still excludes the unit.
 - I3 nothing under `_duplicados/`, `_social_stamp/`, `_sensivel/`, `_quarentena/`,
   `media-convert-backup/`, `media-repair-backup/` is scanned by a later stage.
-- I4 a `.nsfw` unit keeps the marker on every member through organize re-runs.
-- I5 state files carry `stage_order: convert-before-sensitive`; older state files
-  (sensitive -> convert) are refused with a clear message, never reordered.
+- I4 a `.nsfw` unit keeps the marker on every member through organize re-runs,
+  and a `.nsfw` rename converted after sensitive keeps the marker in the
+  converted output name and backup original (#667).
+- I5 state files carry `stage_order: sensitive-before-convert`; older state files
+  (`convert-before-sensitive`, #519) are refused with a clear message, never reordered.
 - Storage move (#525): `--work-mode move` aliases in-place; init and each scan
   print per-volume free/peak/end forecast; report has `space_used` counts/bytes
   for `_duplicados/`, convert backup and working area with how to free each.
