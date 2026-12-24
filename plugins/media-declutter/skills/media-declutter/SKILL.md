@@ -1,21 +1,24 @@
 ---
 name: media-declutter
-description: Read-only scan listing low-value photo/video candidates (screenshots, screen recordings, future chat/card/ad/forwarded-video classes) from metadata, with optional opt-in local OCR (category ids only, no text stored) and opt-in pixel screenshot probe adding review-only rows, plus grouped review, quarantine to _declutter/ with undo and explicit token-gated delete. Nothing is preselected; Live Photos are never analysed or listed (fail-closed); media-sensitive units are excluded; HEIC not part of a Live Photo is metadata only; reports carry counts only.
+description: Read-only scan that lists low-value photo/video candidates (screenshots, screen recordings, future chat/card/ad/forwarded-video classes) from metadata, with optional opt-in local OCR (category ids only, no text stored), opt-in pixel screenshot probe adding review-only rows, and opt-in local video structure/OCR signals (review rows only, two independent families); plus grouped review, quarantine to _declutter/ with undo, explicit token-gated delete and opt-in local keep/junk re-ranking (ordering only). Nothing is preselected; Live Photos are never analysed or listed (fail-closed); media-sensitive units are excluded; HEIC not part of a Live Photo is metadata only; reports carry counts only.
 license: MIT
-compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool; ffmpeg is optional (needed only for the opt-in pixel probe) and local Tesseract OCR is optional (opt-in). macOS, Linux and native Windows with `py -I`.
+compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool; ffmpeg is optional (needed only for the opt-in video/pixel probes) and local Tesseract OCR is optional (opt-in). macOS, Linux and native Windows with `py -I`.
 metadata:
   author: romualdoag
-  version: "2.0.12"
+  version: "2.0.13"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
 # Media declutter (scan, review, apply, undo)
 
 Find low-value content worth reviewing - screenshots, screen recordings and,
-in later tiers, chats, cards/memes, ads and forwarded videos - **without**
-touching media until owner review. Default scan is metadata-only (no pixels,
-no ffmpeg); local OCR (`--ocr`) and pixel probe (`--pixels`) are opt-in and
-off. Every row is a candidate; nothing is preselected, thresholds uncalibrated.
+in later tiers, chats, cards/memes, ads and forwarded/motivational/ad/meme
+video candidates - **without** touching media until owner review. Default scan
+is metadata-only (no pixels, no ffmpeg); local OCR (`--ocr`), pixel probe
+(`--pixels`), video pass (`--video`: one local ffmpeg pass per video
+candidate, optional local OCR on unresolved clips) and `--learn-model`
+(reorder rows from local keep/junk labels) are opt-in and off. Every row is a
+candidate; nothing is preselected, thresholds uncalibrated.
 
 ## Golden rules
 
@@ -29,7 +32,7 @@ off. Every row is a candidate; nothing is preselected, thresholds uncalibrated.
 8. **Whole capture unit:** media members + sidecars + Takeout JSON move/skip together; stale or changed units are refused whole; never overwrite.
 9. **Quarantine is the default** (`_declutter/`, SHA-256 journal, undo byte-identical). Delete is never preselected: explicit action, full list, token bound to the SHA-256s, whole units only, never units with extra sidecar metadata or hard-link/alias files; undo reports deleted files as deleted at the user's request, not restorable.
 10. **Privacy:** `summary.txt` and `report.html` carry counts only; never paste `plan.json`/`review.csv` paths into public reports.
-11. **Opt-in passes never install, download or use the network.** OCR text stays in memory; only category ids and numeric features are persisted.
+11. **Opt-in passes never install, download or use the network.** OCR text stays in memory; only category ids, boolean video flags and numeric features are persisted.
 
 ## Workflow
 
@@ -39,24 +42,24 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
 ```bash
 bash scripts/check_prereqs.sh --json
 ```
-Show what is ok or missing and the install plan; ask before installing anything (`bash scripts/check_prereqs.sh --install --yes`). Installing Tesseract or downloading language data (`por`/`eng` tessdata_fast) is optional for OCR and needs the owner's explicit consent first; `--pixels` needs ffmpeg only if the owner enables it.
+Show what is ok or missing and the install plan; ask before installing anything (`bash scripts/check_prereqs.sh --install --yes`). Installing Tesseract or downloading language data (`por`/`eng` tessdata_fast) is optional for OCR and needs the owner's explicit consent first; `--pixels`/`--video` need ffmpeg only if the owner enables them.
 
 ### 1. Ask the user
 - Library folders to scan and where to write the plan folder (outside them).
 - Whether an organize journal should recover original names/dates (`--organize-journal`); whether Takeout trash is included (default: skip).
-- Whether to enable opt-in local OCR (`--ocr`), opt-in pixel screenshot detection (`--pixels`), both, or neither; confirm consent before installing/downloading any OCR tool or language data; keep metadata-only when unsure.
+- Whether to enable opt-in local OCR (`--ocr`), opt-in pixel screenshot detection (`--pixels`), video pass (`--video`, local ffmpeg, optional OCR) and/or a local learn model (`--learn-model`); all default off. Confirm consent before installing/downloading any OCR tool or language data; keep metadata-only when unsure.
 
 ### 2. Scan (read-only)
 ```bash
 python3 -I scripts/declutter_scan.py ROOT [ROOT ...] --out PLAN_DIR \
-    [--min-age MIN] [--cache FILE] [--ocr] [--pixels] \
+    [--min-age MIN] [--cache FILE] [--ocr] [--pixels] [--video] [--learn-model MODEL.json] \
     [--organize-journal JOURNAL.jsonl ...] [--include-takeout-trash] \
     [--eval-inventory PRIVATE_INVENTORY.csv]
 ```
-Defaults: `--min-age 10`, shared cache in the user cache dir (`--cache ""` disables it); `--organize-journal` accepts a media-organize `journal.jsonl`, `mapping.csv` or plan folder, repeatable, and `--eval-inventory` PRIVATE local CSV outside the library (off by default; never share it); `--ocr` and `--pixels` are off. If an opt-in tool is missing (no Tesseract/tessdata, no ffmpeg), the scan prints one warning, exits 0 and writes output identical to the flag being off. Engine decision and limits: [references/ocr-engines.md](references/ocr-engines.md).
+Defaults: `--min-age 10`, shared cache in the user cache dir (`--cache ""` disables it); `--organize-journal` accepts a media-organize `journal.jsonl`, `mapping.csv` or plan folder, repeatable, and `--eval-inventory` PRIVATE local CSV outside the library (off by default; never share it); `--ocr`, `--pixels`, `--video` and `--learn-model` are off. If an opt-in tool is missing (no Tesseract/tessdata, no ffmpeg), the scan prints one warning, exits 0 and writes output identical to the flag being off. Engine decision and limits: [references/ocr-engines.md](references/ocr-engines.md); video signals: [references/video.md](references/video.md).
 
 Outputs in `PLAN_DIR`:
-- `plan.json` - candidates (one row per capture unit), counts, options and the extra exiftool tags used; opt-in rows may carry `ocr_class` (category id only) and numeric `features` (text-area ratio / pixel features).
+- `plan.json` - candidates (one row per capture unit), counts, options and the extra exiftool tags used; opt-in rows may carry `ocr_class` (category id only), boolean video flags and numeric `features` (text-area ratio / pixel features).
 - `review.csv` - candidate rows (`path,class,subclass,reasons,origin,capture_date,size_bytes`); no `label` column, nothing preselected.
 - `report.html`, `summary.txt` - counts only, safe to share.
 
@@ -78,14 +81,14 @@ Only `junk` rows move; `keep` rows and runs without `--only` move nothing. Whole
 ### 5. Delete (explicit option, never preselected)
 `--action delete` prints the full permanent-deletion list and a token bound to every file's SHA-256; `--apply --confirm TOKEN` deletes whole units only. Refused: units with extra sidecar metadata, hard-link/alias files, links, placeholders, `_sensivel/`/`.nsfw.` units. `undo.py` reports deleted files as deleted at the user's request, cannot be restored.
 
-### 6. Optional calibration and bakeoff (owner, local)
+### 6. Optional calibration, learning and bakeoff (owner, local)
 
-`python3 -I scripts/declutter_eval.py` evaluates owner labels ([references/eval.md](references/eval.md)); `python3 -I scripts/declutter_bakeoff.py --list` is opt-in (ask before downloads; no-go; [references/model-bakeoff.md](references/model-bakeoff.md)).
+`python3 -I scripts/declutter_eval.py` evaluates owner labels ([references/eval.md](references/eval.md)); `python3 -I scripts/declutter_bakeoff.py --list` is opt-in (ask before downloads; no-go; [references/model-bakeoff.md](references/model-bakeoff.md)); `python3 -I scripts/declutter_learn.py` trains, re-ranks and evaluates from local keep/junk labels (ordering only; [references/learn.md](references/learn.md)).
 
 ## Classification (uncalibrated)
 
 - `keep`: keep veto or no positive signal (not listed).
-- `review`: screen recordings (`screen_recording_name:*`), marked screenshots with a useful-name hint (`useful_name_hint:*`), OCR `keep_suggested`, `review` (both chat and useful terms) and `screenshot_other`, and pixel screenshot rows (`pixel_screenshot*`, review-only).
+- `review`: screen recordings (`screen_recording_name:*`), marked screenshots with a useful-name hint (`useful_name_hint:*`), OCR `keep_suggested`, `review` (both chat and useful terms) and `screenshot_other`, pixel screenshot rows (`pixel_screenshot*`, review-only), and opt-in `--video` forwarded-video rows (at least two independent families; `video_likely` needs a strong cue; never `junk-candidate`; missing OCR/speech only removes signals).
 - `junk-candidate`: screenshot marker `UserComment` containing `Screenshot` (EXIF or XMP), subclass `screenshot`; only OCR chat shape (`ocr_chat`, several `HH:MM` lines or presence/typing strings) moves a marked screenshot to subclass `chat` unless a useful-name hint keeps it `review`; pixel-only rows stay `review`, and a per-file OCR failure demotes a marked candidate to `review` (`ocr_failed`).
 - `reasons` is a `;`-separated list of stable tokens on every row.
 

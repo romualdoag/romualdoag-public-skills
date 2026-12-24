@@ -1,6 +1,6 @@
 {
   "name": "media-declutter",
-  "version": "2.0.12",
+  "version": "2.0.13",
   "description": "Read-only scan that lists low-value photo/video candidates (screenshots, screen recordings, and future chat/card/ad/forwarded-video classes) from metadata, with optional opt-in local OCR (category ids only, no text stored) and opt-in pixel screenshot probe adding review-only rows, plus grouped review, quarantine to _declutter/ with undo, and explicit token-gated delete. Nothing is preselected; Live Photos and media-sensitive units are excluded; reports carry counts only.",
   "author": {
     "name": "romualdoag",

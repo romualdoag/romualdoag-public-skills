@@ -4,6 +4,58 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.13] - 2026-12-24
+
+O **media-declutter** ganha o passe opt-in de vídeos (`--video`, #641) e o
+re-rank local keep/junk (`declutter_learn.py`/`--learn-model`, #643); os sete
+plugins passam a **2.0.12**. Quem já tem os plugins instalados precisa
+atualizar (veja "Como atualizar" no [README](README.md)); o Claude Code só
+troca os arquivos instalados quando o número da versão muda.
+
+### Adicionado
+
+- **media-declutter** - passe opt-in de vídeos (`--video`, #641):
+  `clip_origin.py` (decisão pura) + `clip_scan.py` (uma passada local de
+  ffmpeg por vídeo candidato: `freezedetect`/`scdet`/`cropdetect`; freeze
+  aberto no fim do arquivo fechado na duração => clipe estático = 1.0).
+  Lista só `review`/`forwarded video` nunca `junk-candidate`, exige pelo menos
+  duas famílias independentes (proveniência por nome de downloader, estrutura,
+  texto queimado via OCR local só em clipes não resolvidos, fala opcional) e
+  `video_likely` só com pista forte (nome de downloader ou frase
+  motivacional/CTA multi-palavra); veto de câmera/Android/GPS vence, Live
+  Photos/vetados/HEIC nunca são sondados, overlap de barras/OCR não persiste
+  texto, OCR ausente só remove sinal, nenhuma rede/download, cache
+  retomável no cache compartilhado; contadores só em summary/report.
+- **media-declutter** - re-rank local opcional (`declutter_learn.py`,
+  `--learn-model` no scan, #643): regressão logística stdlib sobre features
+  determinísticas de metadados, labels locais keep/junk (rejeita labels,
+  modelos e caches do media-sensitive e vice-versa), cache local sensível
+  (0600, SHA-256 + versão de features/modelo, sem caminhos/labels,
+  `--purge-cache`/`--delete-embeddings`), modelo privado com
+  `only_reranks`/`never_auto_clear`/`never_propagates_labels`, avaliação
+  held-out por grupo near-duplicate (usa `declutter_eval` quando presente)
+  comparando cues/zero_shot/text_ratio/combined/probe/probe+text_ratio.
+  Flag desligada mantém a saída idêntica; ordenação apenas, nunca propaga
+  rótulo por grupo perceptual-hash.
+- **shared/learn_core.py** - `fit_logistic`, `predict_proba`,
+  `group_near_duplicates` e escrita JSON privada extraídos do
+  `media-sensitive/scripts/learn_review.py` (saída byte-idêntica do
+  media-sensitive, P9); cópias sincronizadas em media-sensitive e
+  media-declutter.
+- **Bump de versão** - os sete plugins passam a **2.0.13** (shared alterado);
+  `shared/review_ui.py` e `shared/learn_core.py` sincronizados nas cópias e com `VERSION` 2.0.13.
+
+### Testes
+
+- `plugins/media-declutter/tests/test_video_641.py` (48 checks: freeze aberto
+  fechado na duração, DoD negativos/positivos, OCR via shim Tesseract, privacidade
+  de texto, paridade com flag desligada); `plugins/media-declutter/tests/test_learn_643.py`
+  (66 checks: rejeição cross-label/modelo/cache, cache 0600 com versão e purge,
+  rank sem copiar rótulo, modos do `--eval`, scan com flag desligada idêntico);
+  `plugins/media-sensitive/tests/test_learn_review_613.py` (91 checks, saída
+  byte-idêntica do media-sensitive, P9); `test_apply_638.py` e `run_tests.py`
+  do media-declutter incluem os novos testes.
+
 ## [2.0.12] - 2026-12-24
 
 Revisão agrupada e apply/undo no **media-declutter** (#638) e estágio
