@@ -1467,7 +1467,9 @@ def run_all():
                 ("test_bakeoff_640.py",
                  "DECLUTTER-MODEL (#640, test_bakeoff_640.py)"),
                 ("test_apply_638.py",
-                 "DECLUTTER-REVIEW-APPLY (#638, test_apply_638.py)")):
+                 "DECLUTTER-REVIEW-APPLY (#638, test_apply_638.py)"),
+                ("test_video_641.py", "DECLUTTER-VIDEO (#641, test_video_641.py)"),
+                ("test_learn_643.py", "DECLUTTER-LEARN (#643, test_learn_643.py)")):
             _proc = subprocess.run(
                 [sys.executable, "-I", os.path.join(ROOT, "tests", _fname)],
                 capture_output=True, text=True, timeout=600)

@@ -6,23 +6,29 @@ tela e, em camadas futuras, conversas, cards/memes, anúncios e vídeos
 encaminhados - com scan **somente leitura**, revisão agrupada, quarentena em
 `_declutter/` com undo e delete explícito só com token (nunca pré-selecionado).
 
-**Estado (2.0.12):** varredura por metadados (scan core) com passes opt-in
-locais de OCR (`--ocr`, Tesseract; só ids de categoria e razão numérica) e de
-sonda de píxels (`--pixels`, ffmpeg; linhas `review` para prints sem marcador)
-+ revisão agrupada (classe, origem e burst mês/dia) + `apply.py`/`undo.py`
-(quarentena padrão em `_declutter/`, journal SHA-256, unidade inteira, stale
-recusada) + delete explícito opcional + avaliação local opcional
-(`declutter_eval.py`, labels do dono, intervalos de Wilson, split por
-near-duplicate) e bakeoff opt-in de embeddings/texto (`declutter_bakeoff.py`,
-sem pesos no repo, sem download automático; no-go para integrar ao scan).
+**Estado (2.0.13):** varredura por metadados (scan core) com passes opt-in
+locais: OCR (`--ocr`, Tesseract; só ids de categoria e razão numérica), sonda
+de píxels (`--pixels`, ffmpeg; linhas `review` para prints sem marcador),
+vídeos (`--video`, ffmpeg local por vídeo candidato + OCR local opcional só em
+clipes não resolvidos; linhas só `review`/`forwarded video`, nunca
+`junk-candidate`) e aprendizado local (`declutter_learn.py`/`--learn-model`:
+re-rank a partir de labels keep/junk, só ordenação) + revisão agrupada
+(classe, origem e burst mês/dia) + `apply.py`/`undo.py` (quarentena padrão em
+`_declutter/`, journal SHA-256, unidade inteira, stale recusada) + delete
+explícito opcional + avaliação local opcional (`declutter_eval.py`, labels do
+dono, intervalos de Wilson, split por near-duplicate) e bakeoff opt-in de
+embeddings/texto (`declutter_bakeoff.py`, sem pesos no repo, sem download
+automático; no-go para integrar ao scan).
 
 > English: read-only scan that lists low-value photo/video candidates from
 > metadata, with optional opt-in local OCR (category ids only, no text
-> stored) and opt-in pixel screenshot probe adding review-only rows, plus
-> grouped review, owner-reviewed quarantine to _declutter/ with undo and
-> explicit token-gated delete (never preselected). Live Photos are never
-> analysed or listed (fail-closed); HEIC not part of a Live Photo gets metadata
-> only; media-sensitive units are excluded; reports carry counts only.
+> stored), opt-in pixel screenshot probe adding review-only rows, opt-in local
+> video structure/OCR signals (review rows only, two independent families) and
+> opt-in local keep/junk re-ranking (ordering only), plus grouped review,
+> owner-reviewed quarantine to _declutter/ with undo and explicit token-gated
+> delete (never preselected). Live Photos are never analysed or listed
+> (fail-closed); HEIC not part of a Live Photo gets metadata only;
+> media-sensitive units are excluded; reports carry counts only.
 
 ## Por que existe
 
@@ -39,7 +45,7 @@ cd plugins/media-declutter/skills/media-declutter
 bash scripts/check_prereqs.sh --json
 python3 -I scripts/declutter_scan.py CAMINHO --out PLANO --min-age 10 --cache ""
 # opcionais, somente com consentimento e ferramentas locais já instaladas:
-python3 -I scripts/declutter_scan.py CAMINHO --out PLANO --ocr --pixels
+python3 -I scripts/declutter_scan.py CAMINHO --out PLANO --ocr --pixels --video [--learn-model MODELO.json]
 ```
 
 Saídas em `PLANO/` (fora de toda raiz varrida):
@@ -82,6 +88,13 @@ Subclasses: `chat`, `screenshot`, `card/meme`, `ad`, `forwarded video`,
 - **media-sensitive vence**: unidades em `_sensivel/` ou com marcador `.nsfw`
   nunca aparecem nas galerias.
 - Placeholders de nuvem nunca são lidos; unidade inteira espera.
+- **Vídeos (opt-in `--video`)**: nunca `junk-candidate`, exigem duas famílias
+  independentes; texto de OCR só vira flags booleanas, sem persistir texto;
+  Live/vetados/HEIC nunca são sondados; sem rede/download no scan.
+- **Aprendizado local (opt-in)**: labels keep/junk locais, nunca enviados;
+  cache sensível 0600 com hash+versão e `--purge-cache`; modelo e cache
+  rejeitam os do media-sensitive; só ordena, nunca limpa nem copia rótulo
+  para near-duplicados.
 
 ## Avaliação local e bakeoff de modelos (opcionais)
 
@@ -112,8 +125,8 @@ Subclasses: `chat`, `screenshot`, `card/meme`, `ad`, `forwarded video`,
 
 Ou `./install.sh --agent <cliente> --skill media-declutter` na raiz do
 repositório. Requer Python 3.9+ e exiftool no PATH; ffmpeg é opcional (só para
-`--pixels`) e Tesseract é opcional (só para `--ocr`, instalado apenas após
-consentimento).
+`--pixels`/`--video`) e Tesseract é opcional (só para `--ocr`, instalado
+apenas após consentimento).
 
 ## Arquivos
 
@@ -125,11 +138,19 @@ consentimento).
 - `skills/media-declutter/scripts/declutter_phash.py` - hash perceptual (split/diagnóstico);
 - `skills/media-declutter/scripts/textclass.py` - OCR opt-in e classes em memória;
 - `skills/media-declutter/scripts/pixels.py` - sonda de píxels opt-in;
+- `skills/media-declutter/scripts/apply.py` - quarentena/delete aprovados;
+- `skills/media-declutter/scripts/undo.py` - restauração byte-idêntica;
+- `skills/media-declutter/scripts/clip_origin.py` - decisão pura de vídeo;
+- `skills/media-declutter/scripts/clip_scan.py` - features de vídeo/OCR local;
+- `skills/media-declutter/scripts/declutter_learn.py` - re-rank local opt-in;
+- `skills/media-declutter/scripts/learn_core.py` - cópia sincronizada de shared/learn_core.py;
 - `skills/media-declutter/references/taxonomy.md` - resumo de taxonomia;
 - `skills/media-declutter/references/eval.md` - guia da avaliação local;
 - `skills/media-declutter/references/model-bakeoff.md` - nota de pesquisa do bakeoff;
 - `skills/media-declutter/references/thresholds.md` - limiares e calibração sintética;
 - `skills/media-declutter/references/ocr-engines.md` - decisão do motor de OCR;
+- `skills/media-declutter/references/video.md` - sinais de vídeo;
+- `skills/media-declutter/references/learn.md` - aprendizado/re-rank local;
 - `SPEC.md` - especificação completa (taxonomia, vetos, contrato de segurança);
 - `tests/run_tests.py` - testes sintéticos;
 - `DEVLOG.md` - ciclos de melhoria.

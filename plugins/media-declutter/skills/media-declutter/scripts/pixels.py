@@ -21,7 +21,7 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 
-VERSION = "2.0.12"
+VERSION = "2.0.13"
 PROBE_W = 160
 PROBE_H = 320
 PIXEL_IMAGE_EXT = {"jpg", "jpeg", "png", "webp", "bmp", "tif", "tiff", "gif"}

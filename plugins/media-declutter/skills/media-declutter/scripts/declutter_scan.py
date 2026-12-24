@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Read-only low-value content scan (DECLUTTER-SCAN-CORE #635, #637, #639).
+"""Read-only low-value content scan (DECLUTTER-SCAN-CORE #635, #637, #639,
+DECLUTTER-VIDEO #641, DECLUTTER-LEARN #643).
 
 Usage:
   python3 -I declutter_scan.py ROOT [ROOT ...] --out PLAN_DIR
       [--min-age MIN] [--cache FILE] [--organize-journal FILE ...]
-      [--include-takeout-trash] [--ocr] [--pixels]
+      [--include-takeout-trash] [--ocr] [--pixels] [--video] [--learn-model MODEL.json]
 
 What it does (see ../../SPEC.md):
 - walks the roots with the shared library guards (symlinks/junctions never
@@ -28,6 +29,11 @@ What it does (see ../../SPEC.md):
   HEIC/HEIF/Live/video units, screen sizes learned from marker-confirmed
   files (no hard-coded table); missing ffmpeg warns once and continues as
   without the flag;
+- metadata-only by default; opt-in `--video` runs one local ffmpeg pass per
+  video candidate (freeze/scdet/cropdetect) plus optional local OCR only on
+  unresolved clips, never on Live/HEIC/vetoed units, never junk by itself;
+- opt-in `--learn-model` re-orders rows only (local stdlib logistic model from
+  keep/junk labels; never changes classes, labels or files);
 - reads Takeout sidecar title/origin next to ml.read_takeout_time and
   ml.read_takeout_title;
 - recovers original names/dates from media-organize journals when given
@@ -63,8 +69,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 import pixels as px  # noqa: E402
 import textclass as tc  # noqa: E402
+import clip_scan as cs  # noqa: E402
 
-VERSION = "2.0.12"
+VERSION = "2.0.13"
 PLAN_SCHEMA = 1
 OUT_FILES = ("plan.json", "review.csv", "report.html", "summary.txt")
 REVIEW_HEADER = ["path", "class", "subclass", "reasons", "origin",
@@ -149,6 +156,15 @@ def parse_args(argv=None):
                     help="opt-in screenshot detection from pixels via local "
                          "ffmpeg (adds review rows only; HEIC/HEIF and Live "
                          "units are never probed; missing ffmpeg warns once)")
+    ap.add_argument("--video", action="store_true",
+                    help="opt-in forwarded/motivational/ad/meme video pass: one "
+                         "local ffmpeg structure pass per video candidate, "
+                         "optional local OCR on unresolved clips; lists only "
+                         "review rows with two signal families (never junk)")
+    ap.add_argument("--learn-model",
+                    help="opt-in local declutter learn model JSON: re-order "
+                         "rows by model score (ordering only; never changes "
+                         "class, reasons, labels or files)")
     return ap.parse_args(argv)
 
 
@@ -500,6 +516,25 @@ def _apply_ocr_result(ctx, result):
     return True
 
 
+def _duration_hint(metas):
+    """Seconds from a Duration metadata tag, or None (never fails)."""
+    for meta in metas or ():
+        for k, v in (meta or {}).items():
+            if k.split(":", 1)[-1] != "Duration" or v is None:
+                continue
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                return float(v)
+            text = str(v).strip()
+            try:
+                return float(text.split()[0])
+            except (ValueError, IndexError):
+                pass
+            m = re.match(r"^\s*(\d+):(\d+):(\d+(?:\.\d+)?)", text)
+            if m:
+                return int(m.group(1)) * 3600 + int(m.group(2)) * 60 + float(m.group(3))
+    return None
+
+
 def _is_whatsapp(names, metas, title):
     cand = list(names) + ([title] if title else [])
     for name in cand:
@@ -664,6 +699,7 @@ def _sha1(*parts):
 
 def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
          include_takeout_trash=False, now=None, ocr=False, pixels=False,
+         video=False, learn_model=None,
          eval_inventory=None, force_inventory=False):
     """Run the read-only scan and write outputs; returns result dict."""
     out_dir = os.path.abspath(out_dir)
@@ -732,6 +768,23 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
         else:
             pixels_active = True
 
+    video_active = False
+    video_engine = None
+    if video:
+        if cs.find_ffmpeg() is None:
+            sys.stderr.write(
+                "declutter_scan: warning: video probe requested but ffmpeg "
+                "unavailable; continuing without video probe\n")
+            sys.stderr.flush()
+        else:
+            video_active = True
+            video_engine, why = cs.detect_engine()
+            if video_engine is None:
+                sys.stderr.write(
+                    "declutter_scan: warning: video OCR unavailable (%s); "
+                    "continuing without OCR (missing OCR only removes "
+                    "signals)\n" % why)
+                sys.stderr.flush()
     os.makedirs(out_dir, exist_ok=True)
     journal_map = load_organize_journals(list(journals))
     if now is None:
@@ -788,6 +841,14 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
             except Exception:  # noqa: BLE001
                 pass
 
+    # Optional resumable cache for the opt-in video structure/OCR features.
+    video_cache = None
+    if video_active and cache_path:
+        try:
+            video_cache = ml.SharedCache(cache_path)
+        except Exception:  # noqa: BLE001 - cache is advisory
+            video_cache = None
+
     # Fail-closed Live Photo index over the unpruned roots (filename-only,
     # no content read): catches a partner sitting in a skipped sibling folder.
     stem_index = _build_stem_index(roots, out_dir)
@@ -820,6 +881,11 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
     pending_no_signal = []
     pending_candidates = []
     marker_dims = []
+    if video_active:
+        counts.update({
+            "video_probed": 0, "video_ocr_analyzed": 0,
+            "video_ocr_failed": 0, "video_listed": 0, "video_likely": 0,
+        })
     inventory_rows = [] if eval_inventory else None
 
     for raw in sorted(raw_units, key=lambda g: g["main"]):
@@ -905,6 +971,55 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
         cls, subclass, reasons = classify(metas, side, names, xmp_rating, is_video)
         marker = any(_screenshot_marker(m) for m in metas)
 
+        if video_active and is_video and cls == "keep" and not reasons:
+            # Opt-in video pass (never for vetoed / Live / screen-recorded units).
+            feats = None
+            # Names (journal originals / Takeout titles) affect provenance and
+            # therefore the OCR decision, so they are part of the cache key.
+            video_cache_versions = {
+                "clip": cs.rules_version(),
+                "ocr": "%s:%s" % (
+                    (video_engine or {}).get("name") or "none",
+                    ",".join((video_engine or {}).get("langs") or [])),
+                "names": _sha1(*sorted(str(n or "") for n in names)),
+            }
+            if video_cache is not None:
+                try:
+                    got = video_cache.get(unit["main"], "video-clip",
+                                          video_cache_versions)
+                    if isinstance(got, dict):
+                        feats = got
+                except Exception:  # noqa: BLE001
+                    feats = None
+            if feats is None:
+                feats = cs.extract_features(
+                    unit["main"], names=names, vetoes=[],
+                    duration_hint=_duration_hint(metas),
+                    ocr_engine=video_engine)
+                if (video_cache is not None and feats.get("probed")
+                        and not (feats.get("ocr_attempted")
+                                 and not feats.get("ocr_ok"))):
+                    try:
+                        video_cache.put(unit["main"], "video-clip", feats,
+                                        video_cache_versions,
+                                        min_age_s=min_age_s)
+                    except Exception:  # noqa: BLE001
+                        pass
+            if feats.get("probed"):
+                counts["video_probed"] += 1
+            if feats.get("ocr_attempted"):
+                counts["video_ocr_analyzed"] += 1
+                if not feats.get("ocr_ok"):
+                    counts["video_ocr_failed"] += 1
+            decision = cs.evaluate_clip(feats, names=names, vetoes=[],
+                                        speech_keyword=False)
+            if decision.get("listed"):
+                cls = decision["class"]
+                subclass = decision["subclass"]
+                reasons = decision["reasons"]
+                counts["video_listed"] += 1
+                if decision.get("verdict") == "likely":
+                    counts["video_likely"] += 1
         if cls == "keep":
             if reasons:
                 keep_vetoed += 1
@@ -1090,7 +1205,28 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
         for cat in tc.CATEGORIES:
             counts["ocr_" + cat] = ocr_cats.get(cat, 0)
 
+    if video_cache is not None:
+        try:
+            video_cache.commit()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            video_cache.close()
+        except Exception:  # noqa: BLE001
+            pass
     rows.sort(key=lambda r: r["path"])
+    if learn_model:
+        import declutter_learn as dl  # noqa: E402 - lazy opt-in path
+        try:
+            model = dl.load_model(learn_model)
+        except ValueError as exc:
+            raise RuntimeError("REFUSED: --learn-model unusable: %s" % exc)
+        ranked, _scores = dl.rank_rows(model, rows)
+        if ranked is None:
+            raise RuntimeError("REFUSED: --learn-model feature dimension does "
+                               "not match this plan")
+        rows = ranked
+        counts["learn_reranked"] = len(rows)
     created = dt.datetime.now().isoformat(timespec="seconds")
     options = {
         "roots": [os.path.abspath(r) for r in roots],
@@ -1104,6 +1240,11 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
         options["ocr_langs"] = list(ocr_engine.get("langs") or [])
     if pixels_active:
         options["pixels"] = True
+    if video_active:
+        options["video"] = True
+    if learn_model:
+        options["learn_model"] = os.path.abspath(learn_model)
+        options["learn_only_reranks"] = True
     note = "uncalibrated metadata signals; review list only, nothing preselected"
     if ocr_active or pixels_active:
         extras = []
@@ -1208,6 +1349,16 @@ def _write_outputs(out_dir, plan, rows, counts, created):
             "screenshot_other %d" % tuple(
                 counts.get("ocr_" + c, 0) for c in tc.CATEGORIES))
     lines += extra_lines
+    if "video_probed" in counts:
+        lines += [
+            "video probed         : %d" % counts["video_probed"],
+            "video ocr analyzed   : %d (failed %d)" % (
+                counts["video_ocr_analyzed"], counts["video_ocr_failed"]),
+            "video listed         : %d (likely %d)" % (
+                counts["video_listed"], counts["video_likely"]),
+        ]
+    if "learn_reranked" in counts:
+        lines.append("learn re-ranked     : %d (ordering only)" % counts["learn_reranked"])
     lines.append(
         "thresholds are uncalibrated; every row is a review candidate and nothing "
         "was preselected, moved or deleted.")
@@ -1240,6 +1391,14 @@ def _write_outputs(out_dir, plan, rows, counts, created):
         ("skip não-regular", "skipped_non_regular"),
         ("skip outros", "skipped_other"),
     ]
+    if "video_probed" in counts:
+        order += [("video probed", "video_probed"),
+                  ("video OCR analisado", "video_ocr_analyzed"),
+                  ("video OCR falhou", "video_ocr_failed"),
+                  ("video listado", "video_listed"),
+                  ("video likely", "video_likely")]
+    if "learn_reranked" in counts:
+        order.append(("learn re-ordenado", "learn_reranked"))
     for label, key in order:
         html_lines.append("<tr><td>%s</td><td>%d</td></tr>" % (label, counts[key]))
     if pixels_on:
@@ -1280,6 +1439,8 @@ def main(argv=None):
             ocr=args.ocr, pixels=args.pixels,
             eval_inventory=args.eval_inventory,
             force_inventory=args.force_inventory,
+            video=args.video,
+            learn_model=args.learn_model,
         )
     except ValueError as exc:
         print("declutter_scan: error: %s" % exc, file=sys.stderr)
