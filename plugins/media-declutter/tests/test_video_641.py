@@ -545,13 +545,20 @@ def test_transient_probe_failure_is_retried(work):
     shim = make_ocr_shim(work, "fake_tess_retry")
     real_ff = shutil.which("ffmpeg")
     fail_mark = os.path.join(work, "failed_once.marker")
-    wrapper = os.path.join(work, "ff_fail_once")
-    with open(wrapper, "w", encoding="utf-8", newline="\n") as fh:
-        fh.write("#!/bin/sh\n")
-        fh.write('if [ ! -f "%s" ]; then touch "%s"; exit 1; fi\n'
-                 % (fail_mark, fail_mark))
-        fh.write('exec "%s" "$@"\n' % real_ff)
-    os.chmod(wrapper, 0o755)
+    if os.name == "nt":
+        wrapper = os.path.join(work, "ff_fail_once.cmd")
+        with open(wrapper, "w", encoding="utf-8", newline="\r\n") as fh:
+            fh.write('@echo off\r\n'
+                     f'if not exist "{fail_mark}" (echo x>"{fail_mark}" & exit /b 1)\r\n'
+                     f'"{real_ff}" %*\r\n')
+    else:
+        wrapper = os.path.join(work, "ff_fail_once")
+        with open(wrapper, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write("#!/bin/sh\n")
+            fh.write('if [ ! -f "%s" ]; then touch "%s"; exit 1; fi\n'
+                     % (fail_mark, fail_mark))
+            fh.write('exec "%s" "$@"\n' % real_ff)
+        os.chmod(wrapper, 0o755)
     cache_file = os.path.join(work, "retry-cache.sqlite3")
     env = {
         "DECLUTTER_TESSERACT": shim,
