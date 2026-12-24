@@ -3085,23 +3085,6 @@ def change_time_ns(path, st):
     return getattr(st, "st_ctime_ns", 0)
 
 
-def _change_too_recent(change_ns, min_age_s=0):
-    """True when a Windows ChangeTime is too fresh to cache against (#649).
-
-    TOCTOU guard for the NTFS change time: a same-size edit with the mtime
-    restored during a read leaves the stat values equal but moves ChangeTime
-    to 'now'; refusing fresh change times is the Windows counterpart of the
-    existing st_ctime-in-st0 guard on POSIX.
-    """
-    if not _IS_WINDOWS or change_ns is None:
-        return False
-    try:
-        age = time.time() - change_ns / 1e9
-    except (TypeError, ValueError):
-        return True
-    return age < max(RACY_WINDOW_S, min_age_s or 0)
-
-
 def ident_tuple(real, st):
     """Full file identity (P6): (realpath, size, mtime_ns, change_ns, ino, dev).
 
@@ -3380,8 +3363,6 @@ class SharedCache:
         t1 = self._stat_tuple(st1, real)
         if t0 is None or t1 is None or t1 != t0:
             return False
-        if _change_too_recent(t1[2], min_age_s):
-            return False
         try:
             payload = json.dumps(value)
         except (TypeError, ValueError):
@@ -3431,8 +3412,6 @@ class SharedCache:
             return False
         t1 = self._stat_tuple(st1, real)
         if t1 is None or t1 != (size, mtime_ns, ctime_ns, ino, dev):
-            return False
-        if _change_too_recent(ctime_ns, min_age_s):
             return False
         try:
             payload = json.dumps(value)

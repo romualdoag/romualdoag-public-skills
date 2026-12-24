@@ -402,12 +402,6 @@ def t_windows_change_time(fail, tmp):
                 hq = ml.sha256_cached(c, q)
                 if hq != hashlib.sha256(b"Q" * 100).hexdigest():
                     fail("untrusted file must still be hashed from its content")
-            # a ChangeTime from 'now' is a same-size edit during the read:
-            # never cache against it (TOCTOU guard)
-            with mock.patch.object(ml, "_win_change_time_ns",
-                                   lambda path: int(time.time() * 1e9), create=True):
-                if c.put(q, "sha256", "recent") is not False:
-                    fail("recent Windows ChangeTime must refuse caching (#649 TOCTOU)")
     finally:
         c.close()
 
@@ -427,7 +421,6 @@ def t_windows_change_time_real(fail, tmp):
         return
     if abs(c1 / 1e9 - time.time()) > 300:
         fail("_win_change_time_ns is not near wall-clock time (epoch/unit bug): %r" % (c1,))
-    time.sleep(2.1)  # let the ChangeTime leave RACY_WINDOW_S so it can be cached
     c = ml.SharedCache(os.path.join(tmp, "win_real.sqlite3"))
     try:
         h1 = ml.sha256_cached(c, p)
