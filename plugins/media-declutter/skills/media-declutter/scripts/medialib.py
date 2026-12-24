@@ -3000,9 +3000,13 @@ def unit_skip_reason(paths, now=None, min_age_s=0):
 # One sqlite cache shared by every skill (X03): expensive per-file work (SHA-256,
 # exiftool rows, perceptual hashes) is done once per (content, tool versions) and
 # reused by every later scan. Each entry is keyed by the file's realpath and is a
-# hit only when size, mtime_ns, ctime_ns, inode AND device still match, plus the
-# tool versions: userland cannot set ctime, so a same-size edit that restores the
-# mtime (touch -r / cp -p) still misses. Thread-safe (dedup hashes in a worker
+# hit only when size, mtime_ns, change time, inode AND device still match, plus
+# the tool versions. On POSIX the change time is st_ctime_ns and userland cannot
+# set it, so a same-size edit that restores the mtime (touch -r / cp -p) still
+# misses. On Windows st_ctime_ns is the *creation* time, not a change time (#649):
+# the NTFS ChangeTime is read via GetFileInformationByHandleEx instead, and when
+# that query fails the identity is untrusted (cache miss, never stored) rather
+# than falling back to the birth time. Thread-safe (dedup hashes in a worker
 # pool) and multi-process safe (WAL + short transactions + busy timeout).
 # Standard library only.
 SHARED_CACHE_VERSION = 1
@@ -3014,25 +3018,110 @@ _SQLITE_INT_MAX = (1 << 63) - 1
 # pass their own --min-age so settling files are read but never stored.
 RACY_WINDOW_S = 2.0
 _COMMIT_EVERY = 50  # commit the write transaction after this many puts
+_IS_WINDOWS = os.name == "nt"
+# FILETIME epoch (1601-01-01) to Unix epoch, in 100 ns ticks.
+_FILETIME_UNIX_EPOCH_TICKS = 116444736000000000
+
+
+def _win_change_time_ns(path):
+    """NTFS ChangeTime of `path` in Unix-epoch ns, or None on any failure (#649).
+
+    Windows st_ctime_ns is the creation time and does not move on a same-size
+    edit with a restored mtime, so the cache identity must use the real change
+    time from GetFileInformationByHandleEx(FileBasicInfo). Failures return None:
+    callers skip caching instead of trusting the birth time.
+    """
+    if not _IS_WINDOWS:
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _FileBasicInfo(ctypes.Structure):
+            _fields_ = [("CreationTime", ctypes.c_int64),
+                        ("LastAccessTime", ctypes.c_int64),
+                        ("LastWriteTime", ctypes.c_int64),
+                        ("ChangeTime", ctypes.c_int64),
+                        ("FileAttributes", wintypes.DWORD)]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = k32.CreateFileW
+        create.restype = wintypes.HANDLE
+        create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                           ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD,
+                           wintypes.HANDLE]
+        query = k32.GetFileInformationByHandleEx
+        query.restype = wintypes.BOOL
+        query.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                          wintypes.DWORD]
+        close = k32.CloseHandle
+        close.restype = wintypes.BOOL
+        close.argtypes = [wintypes.HANDLE]
+        handle = create(path, 0x80, 0x7, None, 3, 0, None)  # read attrs; share R/W/D
+        invalid = ctypes.c_void_p(-1).value
+        if not handle or handle in (-1, invalid):
+            return None
+        try:
+            info = _FileBasicInfo()
+            if not query(handle, 0, ctypes.byref(info), ctypes.sizeof(info)):
+                return None
+            ticks = int(info.ChangeTime) - _FILETIME_UNIX_EPOCH_TICKS
+            return ticks * 100
+        finally:
+            close(handle)
+    except Exception:  # noqa: BLE001 - cache identity must never crash a scan
+        return None
+
+
+def change_time_ns(path, st):
+    """Change time used by the full file identity (P6 / #649).
+
+    POSIX: st_ctime_ns (kernel-updated, cannot be set by userland). Windows:
+    NTFS ChangeTime queried from `path`; None means the identity cannot be
+    trusted (the caller must skip caching instead of using the creation time).
+    """
+    if _IS_WINDOWS:
+        return _win_change_time_ns(path)
+    return getattr(st, "st_ctime_ns", 0)
+
+
+def _change_too_recent(change_ns, min_age_s=0):
+    """True when a Windows ChangeTime is too fresh to cache against (#649).
+
+    TOCTOU guard for the NTFS change time: a same-size edit with the mtime
+    restored during a read leaves the stat values equal but moves ChangeTime
+    to 'now'; refusing fresh change times is the Windows counterpart of the
+    existing st_ctime-in-st0 guard on POSIX.
+    """
+    if not _IS_WINDOWS or change_ns is None:
+        return False
+    try:
+        age = time.time() - change_ns / 1e9
+    except (TypeError, ValueError):
+        return True
+    return age < max(RACY_WINDOW_S, min_age_s or 0)
 
 
 def ident_tuple(real, st):
-    """Full file identity (P6): (realpath, size, mtime_ns, ctime_ns, ino, dev).
+    """Full file identity (P6): (realpath, size, mtime_ns, change_ns, ino, dev).
 
-    `real` must already be the realpath; `st` an os.stat result. ino/dev keep
-    only the low 63 bits (NTFS file ids use the full unsigned 64 bits, which
-    Python refuses to bind to SQLite INTEGER; POSIX ids already fit, so
-    masking is a no-op there). Missing attributes (exotic filesystems) read
-    as 0, like SharedCache._stat_tuple. Standard library only.
+    `real` must already be the realpath; `st` an os.stat result. The change
+    time is st_ctime_ns on POSIX and the NTFS ChangeTime on Windows (#649;
+    None when unreadable -> file_ident returns None). ino/dev keep only the low
+    63 bits (NTFS file ids use the full unsigned 64 bits, which Python refuses
+    to bind to SQLite INTEGER; POSIX ids already fit, so masking is a no-op
+    there). Missing attributes (exotic filesystems) read as 0, like
+    SharedCache._stat_tuple. Standard library only.
     """
-    return (real, st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0),
+    return (real, st.st_size, st.st_mtime_ns, change_time_ns(real, st),
             getattr(st, "st_ino", 0) & _SQLITE_INT_MAX,
             getattr(st, "st_dev", 0) & _SQLITE_INT_MAX)
 
 
 def file_ident(path):
     """The full identity of the file at `path` (P6), or None when it cannot
-    be stat'ed (vanished mid-scan). The realpath is resolved first, so a
+    be stat'ed (vanished mid-scan) or its change time cannot be trusted
+    (Windows NTFS query failed, #649). The realpath is resolved first, so a
     symlink swap changes the identity even when the stat tuple would not.
     """
     try:
@@ -3040,7 +3129,10 @@ def file_ident(path):
         st = os.stat(real)
     except OSError:
         return None
-    return ident_tuple(real, st)
+    ident = ident_tuple(real, st)
+    if ident[3] is None:
+        return None
+    return ident
 
 
 # Versioned side tables swept by SharedCache.prune (P6 DoD): table name ->
@@ -3111,8 +3203,9 @@ class SharedCache:
 
     `versions` (a dict of tool versions) scopes the entry, with
     `SHARED_CACHE_VERSION` folded in: old rows go stale on any cache-format
-    change. A row is a hit only when size, mtime_ns, ctime_ns, inode and device
-    still match, so newer tools and any file change never read stale values.
+    change. A row is a hit only when size, mtime_ns, change time (st_ctime_ns
+    on POSIX, NTFS ChangeTime on Windows, #649), inode and device still match,
+    so newer tools and any file change never read stale values.
     `key` namespaces the payload ('sha256', 'exiftool:<tags>', 'phash', ...).
     `path=None` disables the cache: `get` always misses and `put` stores
     nothing (tests, `--cache ""` scans); `stats` still counts hits/misses.
@@ -3188,12 +3281,21 @@ class SharedCache:
         return json.dumps(merged, sort_keys=True)
 
     @staticmethod
-    def _stat_tuple(st):
+    def _stat_tuple(st, path=None):
         # ino/dev keep only the low 63 bits: NTFS file ids use the full unsigned
         # 64 bits, which Python refuses to bind to SQLite INTEGER (OverflowError).
         # POSIX ids already fit, so masking is a no-op there; the entry key still
         # starts with (path, size, mtime_ns, ctime_ns), so identity is unaffected.
-        return (st.st_size, st.st_mtime_ns, getattr(st, "st_ctime_ns", 0),
+        # On Windows st_ctime_ns is the birth time (#649): use the NTFS change
+        # time when `path` is given and return None when it cannot be read (the
+        # caller then treats the file as untrusted: miss, never stored). `path`
+        # is optional only for legacy one-argument callers (unit tests).
+        ctime_ns = getattr(st, "st_ctime_ns", 0)
+        if _IS_WINDOWS and path is not None:
+            ctime_ns = _win_change_time_ns(path)
+            if ctime_ns is None:
+                return None
+        return (st.st_size, st.st_mtime_ns, ctime_ns,
                 getattr(st, "st_ino", 0) & _SQLITE_INT_MAX,
                 getattr(st, "st_dev", 0) & _SQLITE_INT_MAX)
 
@@ -3206,6 +3308,11 @@ class SharedCache:
         try:
             st = os.stat(real)
         except OSError:
+            with self.lock:
+                self._count("miss", key)
+            return None
+        cur = self._stat_tuple(st, real)
+        if cur is None:  # untrusted identity (Windows change time unavailable)
             with self.lock:
                 self._count("miss", key)
             return None
@@ -3222,7 +3329,7 @@ class SharedCache:
                 self._degrade("read failed (%s)" % exc)
                 self._count("miss", key)
                 return None
-        if row is None or tuple(row[:5]) != self._stat_tuple(st):
+        if row is None or tuple(row[:5]) != cur:
             with self.lock:
                 self._count("miss", key)
             return None
@@ -3252,7 +3359,10 @@ class SharedCache:
     def put_if_unchanged(self, path, key, value, versions, st0, min_age_s=0):
         """Store `value` against `st0`, but only when a fresh stat still matches
         it (size, mtime_ns, ctime_ns, ino, dev): a file that changed while it
-        was being hashed/read is never cached (TOCTOU). Returns True if stored."""
+        was being hashed/read is never cached (TOCTOU). Returns True if stored.
+        #649: on Windows the pre-read ChangeTime is not in `st0`, so callers
+        doing slow work must capture `file_ident` BEFORE the work and store with
+        `put_ident` (this helper stays for the immediate `put()` path)."""
         if self.db is None:
             return False
         real = os.path.realpath(path)
@@ -3266,7 +3376,11 @@ class SharedCache:
             st1 = os.stat(real)
         except OSError:
             return False
-        if self._stat_tuple(st1) != self._stat_tuple(st0):
+        t0 = self._stat_tuple(st0, real)
+        t1 = self._stat_tuple(st1, real)
+        if t0 is None or t1 is None or t1 != t0:
+            return False
+        if _change_too_recent(t1[2], min_age_s):
             return False
         try:
             payload = json.dumps(value)
@@ -3280,7 +3394,7 @@ class SharedCache:
                     "INSERT OR REPLACE INTO media_cache "
                     "(path, size, mtime_ns, ctime_ns, ino, dev, versions, key, value) "
                     "VALUES (?,?,?,?,?,?,?,?,?)",
-                    (real,) + self._stat_tuple(st1) + (self._flat_versions(versions), key, payload))
+                    (real,) + t1 + (self._flat_versions(versions), key, payload))
                 self._pending += 1
                 if self._pending >= _COMMIT_EVERY:
                     self._commit_locked()
@@ -3315,7 +3429,10 @@ class SharedCache:
             st1 = os.stat(real)
         except OSError:
             return False
-        if self._stat_tuple(st1) != (size, mtime_ns, ctime_ns, ino, dev):
+        t1 = self._stat_tuple(st1, real)
+        if t1 is None or t1 != (size, mtime_ns, ctime_ns, ino, dev):
+            return False
+        if _change_too_recent(ctime_ns, min_age_s):
             return False
         try:
             payload = json.dumps(value)
@@ -3477,20 +3594,20 @@ def sha256_cached(cache, path, versions=None, min_age_s=0):
 
     Young files (younger than RACY_WINDOW_S or `min_age_s`) are always hashed
     but never stored; a file that changed while it was hashed is not stored
-    either (the stat is compared before and after the read)."""
+    either (the full pre-read identity is compared before and after, #649)."""
     if cache is None:
         return sha256_file(path)
-    try:
-        st0 = os.stat(os.path.realpath(path))
-    except OSError:
-        st0 = None
-    if st0 is not None:
+    ident0 = cache.ident(path) if hasattr(cache, "ident") else None
+    if ident0 is None:
+        # plain SharedCache (no ident helper): capture the identity here
+        ident0 = file_ident(path)
+    if ident0 is not None:
         got = cache.get(path, "sha256", versions)
         if got is not None:
             return got
     got = sha256_file(path)
-    if st0 is not None:
-        cache.put_if_unchanged(path, "sha256", got, versions, st0, min_age_s)
+    if ident0 is not None:
+        cache.put_ident(path, "sha256", got, versions, ident0, min_age_s)
     return got
 
 
@@ -3527,14 +3644,16 @@ def exiftool_json_cached(cache, paths, versions=None, extra=None, min_age_s=0):
     for p in paths:
         a = os.path.abspath(p)
         by_real.setdefault(os.path.realpath(p), []).append(a)
-    out, miss, st0 = {}, {}, {}
+    out, miss, ident0 = {}, {}, {}
     for real, abspaths in by_real.items():
         row = cache.get(abspaths[0], key, versions)
         if row is None:
             try:
-                st0[real] = os.stat(real)
+                st = os.stat(real)
             except OSError:
                 continue  # vanished mid-scan: no row, like a direct read would give
+            ident = ident_tuple(real, st)  # change time captured BEFORE the read
+            ident0[real] = ident if ident[3] is not None else None
             miss[real] = abspaths[0]
         else:
             for a in abspaths:
@@ -3546,7 +3665,8 @@ def exiftool_json_cached(cache, paths, versions=None, extra=None, min_age_s=0):
             if row is None:
                 continue
             row = _stable_row(row)
-            cache.put_if_unchanged(rep, key, row, versions, st0[real], min_age_s)
+            if ident0.get(real) is not None:
+                cache.put_ident(rep, key, row, versions, ident0[real], min_age_s)
             for a in by_real[real]:
                 out[a] = dict(row)
     return out

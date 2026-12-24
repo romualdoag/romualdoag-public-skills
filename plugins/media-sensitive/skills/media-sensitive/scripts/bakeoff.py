@@ -43,7 +43,7 @@ import frames as fr  # noqa: E402
 import medialib as ml  # noqa: E402
 
 DEFAULT_REGISTRY = os.path.join(HERE, "bakeoff_models.json")
-VERSION = "2.0.6"
+VERSION = "2.0.7"
 
 # Synthetic benign inputs only (same spirit as tests/test_real_models.py).
 SYNTHETIC = [

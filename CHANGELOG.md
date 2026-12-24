@@ -4,6 +4,51 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.7] - 2026-12-23
+
+Correções de estado/cache e recuperação segura com o filesystem mudando ou
+offline. Quem já tem os plugins instalados precisa atualizar (veja "Como
+atualizar" no [README](README.md)); o Claude Code só troca os arquivos
+instalados quando o número da versão muda.
+
+### Corrigido
+
+- **media-dedup / shared** - no Windows `st_ctime_ns` é o horário de criação,
+  não de mudança: uma edição de mesmo tamanho com mtime restaurado devolvia o
+  SHA-256 antigo do cache compartilhado (#649). A identidade do arquivo passa a
+  usar o NTFS `ChangeTime` (`GetFileInformationByHandleEx`), e quando essa
+  consulta falha o arquivo é tratado como não confiável (miss, nunca
+  armazenado) em vez de cair no horário de criação; `ident_tuple`/`file_ident`
+  seguem a mesma regra. No `scan.py` do dedup, `vget`/`vput` e a criação da
+  tabela `v` capturam `sqlite3.Error` e degradam para sem-cache como o
+  `SharedCache`, então um banco travado não aborta mais a varredura. Testes:
+  `tests/test_shared_cache.py` (Windows simulado com `st_ctime_ns` congelado e
+  ChangeTime avançando; edição de mesmo tamanho com mtime restaurado falha no
+  cache antigo) e `plugins/media-dedup/tests/test_cache_identity.py`
+  (`SQLiteDegrade`: banco travado em `vget`/`vput` e falha ao criar a tabela).
+- **media-organize / media-repair** - `undo` tratava alvo ausente como "already
+  gone" e gravava registro `undo`; com a pasta de volta, o undo revertia 0
+  arquivos (#654). Raiz registrada no journal (`dest_root`; `src_root` no modo
+  move) ou alvo ausente agora mantém o registro armado (nenhum registro `undo`
+  é escrito) e sai não-zero; no repair_batch o output ausente é recusado sem
+  journalar `undone`. Registros `pending` do organize passam a carregar o
+  SHA-256 da origem (e `src_root`; `apply.py` pré-computa os hashes em paralelo
+  com `--jobs > 1` antes de escrever qualquer pending, sem hash extra no
+  `do_op`) e o undo verifica o destino antes de mover; arquivo estranho no alvo
+  é deixado quieto (e um pending legado sem hash nunca é movido). Pasta de
+  origem apagada em copy-undo ou subpasta apagada em move-undo continuam
+  revertendo (recriação de pais como antes). Docs: SKILL/README/DEVLOG e
+  `references/batch.md`. Testes fail-before:
+  `plugins/media-organize/tests/test_undo_offline_654.py` (offline→online em
+  copy/move, raiz de origem ausente, pasta de origem apagada, subpasta apagada,
+  alvo estranho, pending com hash/legado, falha de leitura sem pending, kill
+  seam com sha nos pendings) e `test_repair_batch.py`
+  (`test_undo_offline_654`); `undo_wal_472_tests` atualizado para o novo
+  contrato de alvo ausente.
+- **Bump de versão** - os sete plugins passam a **2.0.7** (shared alterado);
+  `shared/medialib.py` sincronizado nas sete cópias e `shared/review_ui.py`
+  com `VERSION` 2.0.7.
+
 ## [2.0.6] - 2026-12-23
 
 ### Corrigido
