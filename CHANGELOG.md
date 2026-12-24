@@ -4,11 +4,11 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
-## [2.0.7] - 2026-12-23
+## [2.0.8] - 2026-12-23
 
-Correções de estado/cache e recuperação segura com o filesystem mudando ou
-offline. Quem já tem os plugins instalados precisa atualizar (veja "Como
-atualizar" no [README](README.md)); o Claude Code só troca os arquivos
+Classificadores graduados opt-in no media-sensitive (#626); os sete plugins
+passam a **2.0.8**. Quem já tem os plugins instalados precisa atualizar (veja
+"Como atualizar" no [README](README.md)); o Claude Code só troca os arquivos
 instalados quando o número da versão muda.
 
 ### Adicionado
@@ -36,6 +36,15 @@ instalados quando o número da versão muda.
   encolhem o `unsure` real fica PENDENTE de rótulos do dono (nenhum número
   fabricado), descartando o que não encolher sem novos misses. Testes CI-safe
   em `plugins/media-sensitive/tests/test_models_626.py`.
+- **Bump de versão** - os sete plugins passam a **2.0.8** (shared alterado);
+  `shared/review_ui.py` sincronizado nas cópias e com `VERSION` 2.0.8.
+
+## [2.0.7] - 2026-12-23
+
+Correções de estado/cache e recuperação segura com o filesystem mudando ou
+offline. Quem já tem os plugins instalados precisa atualizar (veja "Como
+atualizar" no [README](README.md)); o Claude Code só troca os arquivos
+instalados quando o número da versão muda.
 
 ### Corrigido
 
