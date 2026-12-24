@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg/ffprobe and exiftool; ffmpeg able to read HEIC is recommended. scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.9"
+  version: "2.0.10"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
