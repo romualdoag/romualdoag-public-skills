@@ -5,7 +5,7 @@ baixo valor numa biblioteca de fotos/vídeos - capturas de tela, gravações de
 tela e, em camadas futuras, conversas, cards/memes, anúncios e vídeos
 encaminhados - **sem mover, colocar em quarentena ou apagar nada**.
 
-**Estado (2.0.8):** varredura somente leitura baseada em metadados
+**Estado (2.0.9):** varredura somente leitura baseada em metadados
 (scan core) + avaliação local opcional (`declutter_eval.py`, labels do dono,
 intervalos de Wilson, split por near-duplicate) e bakeoff opt-in de
 embeddings/texto (`declutter_bakeoff.py`, sem pesos no repo, sem download
@@ -60,7 +60,7 @@ Subclasses: `chat`, `screenshot`, `card/meme`, `ad`, `forwarded video`,
 - Placeholders de nuvem nunca são lidos; unidade inteira espera.
 - Limiares **não calibrados** até o cartão de avaliação próprio.
 
-## Avaliação local e bakeoff de modelos (opcionais, 2.0.6)
+## Avaliação local e bakeoff de modelos (opcionais, 2.0.9)
 
 - `declutter_scan.py --eval-inventory ARQUIVO.csv` grava um inventário
   **privado** local (fora da biblioteca) com todas as unidades analisadas,
