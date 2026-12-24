@@ -4,6 +4,59 @@ Mudanças relevantes deste repositório são registradas aqui. O formato segue o
 [Keep a Changelog](https://keepachangelog.com/pt-BR/1.1.0/) e cada plugin segue
 [SemVer](https://semver.org/lang/pt-BR/).
 
+## [2.0.9] - 2026-12-23
+
+O **media-declutter** ganha a avaliação local opt-in e o bakeoff opt-in de
+embeddings/texto (#636/#640); os sete plugins passam a **2.0.9**. Quem já tem
+os plugins instalados precisa atualizar (veja "Como atualizar" no
+[README](README.md)); o Claude Code só troca os arquivos instalados quando o
+número da versão muda.
+
+### Adicionado
+
+- **media-declutter** - avaliação local opt-in (`declutter_eval.py`, #636):
+  `declutter_scan.py --eval-inventory FILE` grava (off por padrão) um CSV
+  privado local, fora da biblioteca, com todas as unidades analisadas
+  inclusive `keep` (Live Photos, `_sensivel`/`.nsfw`, placeholders e unidades
+  não lidas continuam ausentes); amostragem determinística por seed nos modos
+  **uniforme** ou **estratos targeted** (`--stratum origin|class|subclass|kind`),
+  nunca misturados; templates no protocolo do `review_ui.py` perfil
+  `declutter` (`keep`/`junk`); métricas com intervalos de Wilson 95%: taxa de
+  falso positivo em keepers recebidos de mensageiro (primária), em todos os
+  keepers, recall/precisão de lixo, por classe e recall por subclasse; split
+  treino/teste por grupo near-duplicate (dHash 9x8 + luma via ffmpeg; nunca
+  propaga rótulo); resumo compartilhável só com contagens e JSON agregado sem
+  caminhos/nomes (P12); script modelado no harness do media-sensitive,
+  reproduzível a partir do seed em fixtures sintéticas; ~300 keepers
+  rotulados com zero falsos positivos limitam a taxa abaixo de 1% (299
+  unilaterais exatos / 300 regra de três / 381 Wilson bilateral,
+  documentado em `references/eval.md`).
+- **media-declutter** - bakeoff opt-in de embeddings/texto
+  (`declutter_bakeoff.py`, `declutter_fetch_models.py`,
+  `declutter_bakeoff_models.json`, `declutter_phash.py`,
+  `references/model-bakeoff.md`, #640): candidatos pinados por commit
+  Hugging Face + SHA-256 + tamanho verificados via API pública em 2026-12-23
+  (CLIP ViT-B/32 vision int8 Xenova MIT 88.648.877 B com caveat de deployment
+  out of scope da OpenAI, SigLIP2 base int8 onnx-community Apache-2.0
+  94.553.333 B, PP-OCRv5 mobile det PaddlePaddle Apache-2.0 4.826.518 B;
+  MobileCLIP rejeitado por licença research-only e classificadores públicos
+  de meme rejeitados por licença/ONNX ausentes); zero-shot com vetores de
+  texto pré-computados `keep/meme/card/ad/other` (não inventados nem
+  embutidos), `junk_score` só ordena; testa pad-to-square contra center crop
+  em card alto; compara `cues`, `zero_shot` e `zero_shot+text_ratio` (alpha);
+  métricas de ranking (AUC, recall com FPR<=1%, FPR para recall 95%) sem
+  escrever rótulo e sem propagar rótulo por grupo perceptual-hash; download
+  só depois de mostrar licença/tamanho e consentimento (`--yes`), recusa
+  arquivo sem pin ou com SHA/tamanho divergente, nenhum peso no repo/CI;
+  testes mock sem download/numpy/onnxruntime em CI; scan default e opção off
+  inalterados; **decisão no-go** para integrar ao scan (pesos não baixados
+  nesta rodada e sem rótulos do dono; pendências honestas registradas na nota
+  de pesquisa).
+- Bump de versão dos sete plugins para **2.0.9** (arquivos shipped alterados:
+  scripts/referências do media-declutter e bump de consistência entre os
+  plugins/release); `shared/review_ui.py` sincronizado nas sete cópias com
+  `VERSION` 2.0.9.
+
 ## [2.0.8] - 2026-12-23
 
 Classificadores graduados opt-in no media-sensitive (#626); os sete plugins

@@ -51,11 +51,16 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 
-VERSION = "2.0.8"
+VERSION = "2.0.9"
 PLAN_SCHEMA = 1
 OUT_FILES = ("plan.json", "review.csv", "report.html", "summary.txt")
 REVIEW_HEADER = ["path", "class", "subclass", "reasons", "origin",
                  "capture_date", "size_bytes"]
+# Private local inventory for DECLUTTER-EVAL (#636): every analysed unit,
+# including keep rows.  Written only on explicit --eval-inventory, never by
+# default and never shared (it carries local paths).
+INVENTORY_HEADER = ["path", "class", "subclass", "reasons", "origin",
+                    "capture_date", "size_bytes", "kind"]
 EXIF_EXTRA = ["-UserComment", "-ExposureTime", "-FNumber"]
 EXIF_EXTRA_TAGS = list(ml.EXIF_TAGS) + EXIF_EXTRA
 
@@ -117,6 +122,12 @@ def parse_args(argv=None):
                          "plan folder), repeatable; recovers original names/dates")
     ap.add_argument("--include-takeout-trash", action="store_true",
                     help="also scan Google Takeout trash folders")
+    ap.add_argument("--eval-inventory",
+                    help="PRIVATE local CSV of every analysed unit (including "
+                         "keep) for DECLUTTER-EVAL sampling; never share it; "
+                         "must be outside every scanned root (default: off)")
+    ap.add_argument("--force-inventory", action="store_true",
+                    help="with --eval-inventory: allow replacing an existing file")
     return ap.parse_args(argv)
 
 
@@ -516,12 +527,29 @@ def _sha1(*parts):
 
 
 def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
-         include_takeout_trash=False, now=None):
+         include_takeout_trash=False, now=None, eval_inventory=None,
+         force_inventory=False):
     """Run the read-only scan and write outputs; returns result dict."""
     out_dir = os.path.abspath(out_dir)
+    inv_path = os.path.abspath(eval_inventory) if eval_inventory else None
     if ml.is_in_photos_library(out_dir):
         raise RuntimeError("REFUSED: --out %s is inside a Photos library "
                            "(*.photoslibrary): choose a folder outside it" % out_dir)
+    if inv_path and os.path.exists(inv_path) and not force_inventory:
+        raise RuntimeError("REFUSED: --eval-inventory %s already exists; pass "
+                           "--force-inventory to replace it" % inv_path)
+    if inv_path and ml.is_in_photos_library(inv_path):
+        raise RuntimeError("REFUSED: --eval-inventory %s is inside a Photos "
+                           "library (*.photoslibrary): choose a folder outside it"
+                           % inv_path)
+    if inv_path and os.path.isdir(inv_path):
+        raise RuntimeError("REFUSED: --eval-inventory %s is a folder; pass a "
+                           "file path outside the library" % inv_path)
+    if inv_path and os.path.basename(inv_path) in OUT_FILES:
+        raise RuntimeError("REFUSED: --eval-inventory %s uses the name of a "
+                           "scan output (%s); choose another name such as "
+                           "inventory.csv so the plan can never be clobbered"
+                           % (inv_path, "/".join(OUT_FILES)))
     for root in roots:
         root_abs = os.path.abspath(root)
         if ml.is_in_photos_library(root_abs):
@@ -539,6 +567,10 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
             raise RuntimeError("REFUSED: --out %s is inside scanned root %s "
                                "(the scan must never write inside the library)"
                                % (out_dir, root_abs))
+        if inv_path and ml.path_inside(inv_path, root_abs):
+            raise RuntimeError("REFUSED: --eval-inventory %s is inside scanned "
+                               "root %s (the scan must never write inside the "
+                               "library)" % (inv_path, root_abs))
     os.makedirs(out_dir, exist_ok=True)
     journal_map = load_organize_journals(list(journals))
     if now is None:
@@ -617,6 +649,7 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
         "skipped_non_regular": skip_counts.get("non_regular", 0),
     }
     rows = []
+    inventory_rows = [] if eval_inventory else None
     for raw in sorted(raw_units, key=lambda g: g["main"]):
         unit = {
             "dir": raw.get("dir"), "root": raw.get("root"),
@@ -702,6 +735,18 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
                 counts["keep_vetoed"] += 1
             else:
                 counts["keep_no_signal"] += 1
+            if inventory_rows is not None:
+                inventory_rows.append({
+                    "path": os.path.abspath(unit["main"]),
+                    "class": "keep",
+                    "subclass": "",
+                    "reasons": reasons,
+                    "origin": ("whatsapp" if _is_whatsapp(names, metas, side["title"])
+                               else "unknown"),
+                    "capture_date": _capture_date(metas, original_name),
+                    "size_bytes": _unit_size(unit),
+                    "kind": "video" if is_video else "image",
+                })
             continue
         origin = "whatsapp" if _is_whatsapp(names, metas, side["title"]) else "unknown"
         capture_date = _capture_date(metas, original_name)
@@ -722,6 +767,13 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
         }
         rows.append(row)
         counts[cls] += 1
+        if inventory_rows is not None:
+            inventory_rows.append({
+                "path": row["path"], "class": row["class"],
+                "subclass": row["subclass"], "reasons": row["reasons"],
+                "origin": row["origin"], "capture_date": row["capture_date"],
+                "size_bytes": row["size_bytes"], "kind": row["kind"],
+            })
 
     rows.sort(key=lambda r: r["path"])
     created = dt.datetime.now().isoformat(timespec="seconds")
@@ -742,11 +794,30 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
         "note": "uncalibrated metadata signals; review list only, nothing preselected",
     }
     _write_outputs(out_dir, plan, rows, counts, created)
-    return {"plan": plan, "rows": rows, "counts": counts, "out": out_dir}
+    if inventory_rows is not None:
+        _write_inventory(inv_path, inventory_rows)
+    return {"plan": plan, "rows": rows, "counts": counts, "out": out_dir,
+            "inventory": inventory_rows}
 
 
 def _reasons_text(reasons):
     return ";".join(reasons or [])
+
+
+def _write_inventory(inv_path, inventory_rows):
+    """Write the private eval inventory (paths live here, never in reports)."""
+    parent = os.path.dirname(inv_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(inv_path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(INVENTORY_HEADER)
+        for row in sorted(inventory_rows, key=lambda r: r["path"]):
+            w.writerow([
+                row["path"], row["class"], row["subclass"],
+                _reasons_text(row["reasons"]), row["origin"],
+                row["capture_date"], row["size_bytes"], row["kind"],
+            ])
 
 
 def _write_outputs(out_dir, plan, rows, counts, created):
@@ -831,6 +902,8 @@ def main(argv=None):
             cache_path=(args.cache or None),
             journals=args.organize_journal,
             include_takeout_trash=args.include_takeout_trash,
+            eval_inventory=args.eval_inventory,
+            force_inventory=args.force_inventory,
         )
     except ValueError as exc:
         print("declutter_scan: error: %s" % exc, file=sys.stderr)

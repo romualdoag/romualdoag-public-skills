@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool (v1 decodes no pixels; ffmpeg is optional until pixel/video cards); macOS, Linux and native Windows with `py -I`.
 metadata:
   author: romualdoag
-  version: "2.0.8"
+  version: "2.0.9"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -66,11 +66,12 @@ anything (`bash scripts/check_prereqs.sh --install --yes`).
 ```bash
 python3 -I scripts/declutter_scan.py ROOT [ROOT ...] --out PLAN_DIR \
     [--min-age MIN] [--cache FILE] \
-    [--organize-journal JOURNAL.jsonl ...] [--include-takeout-trash]
+    [--organize-journal JOURNAL.jsonl ...] [--include-takeout-trash] \
+    [--eval-inventory PRIVATE_INVENTORY.csv]
 ```
-Defaults: `--min-age 10`, shared cache in the user cache dir (`--cache ""`
-disables it). `--organize-journal` accepts a media-organize `journal.jsonl`,
-`mapping.csv` or plan folder, repeatable.
+Defaults: `--min-age 10`, cache in user cache dir (`--cache ""` disables it),
+`--organize-journal` journal/mapping/plan folder, and `--eval-inventory`
+PRIVATE local CSV outside the library (off by default; never share it).
 
 ### 3. Review
 Read `summary.txt` (counts only), then `report.html` (counts only) and
@@ -86,6 +87,12 @@ Outputs in `PLAN_DIR`:
 
 Nothing moves or is deleted. Quarantine to `_declutter/` and explicit delete
 are separate later cards and always require the owner's review first.
+
+### 4. Optional calibration and bakeoff (owner, local)
+
+`python3 -I scripts/declutter_eval.py` evaluates owner labels
+([references/eval.md](references/eval.md)); `python3 -I scripts/declutter_bakeoff.py --list` is
+opt-in (ask before downloads; no-go; [references/model-bakeoff.md](references/model-bakeoff.md)).
 
 ## Classification (uncalibrated)
 
