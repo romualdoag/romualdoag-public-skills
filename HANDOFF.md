@@ -14,7 +14,20 @@ libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
 
-**Release 2.0.11 (2026-12-24):** all seven skills are at 2.0.11: shared
+**Release 2.0.12 (2026-12-24):** all seven skills are at 2.0.12: **media-declutter**
+adds grouped review and apply/undo (#638) - `shared/review_ui.py` `declutter`
+profile groups by `class|source|date` (month/day bursts), batch vote labels only
+the group, resume skips already-labelled rows; new `apply.py`/`undo.py` move only
+owner-labelled `junk` rows (dry-run token, whole capture unit, stale/changed unit
+refused, quarantine `_declutter/` by default with SHA-256 journal and byte-identical
+undo; delete is explicit `--action delete`, never preselected, full list + token
+bound to SHA-256s, refuses units with extra sidecars or hard-link/alias files, undo
+reports deleted files as deleted at the user's request); sibling skip lists (dedup,
+social_scan, convert, organize, repair, sensitive, consolidate) skip `_declutter/`
+and `_sensivel/`. **media-consolidate** adds an optional declutter stage
+(`--with-declutter`, OFF by default, output identical when omitted) that runs last
+after sensitive, with checkpoint, plan/token/labels/journal binding, `skip --reason`,
+combined doctor and strict reverse-order undo (#642). The 2.0.11 release added the shared
 case-insensitive system/recycle/snapshot dir list in `shared/medialib.py` used
 by every scan and consolidate (and dedup apply refuses a keeper inside one,
 #646) plus social-stamp Android make/model and Encoder/MajorBrand tags
@@ -32,8 +45,8 @@ counts-only shareable summary, private `--eval-inventory` CSV) and the opt-in
 embedding/text bakeoff (`declutter_bakeoff.py`, `declutter_fetch_models.py`,
 `declutter_phash.py`, #640: pinned CLIP ViT-B/32 int8, SigLIP2 base int8 and
 PP-OCRv5 mobile det with SHA-256/size, precomputed text vectors, pad-to-square
-test, cues/zero-shot/zero-shot+text comparison, consent-gated downloads, no
-weights in repo/CI; current decision is no-go for integrating into the scan).
+test, cues/zero-shot/zero-shot+text comparison, consent-gated downloads, no weights
+in repo/CI; current decision is no-go for integrating into the scan).
 The 2.0.8 release added media-sensitive graded classifiers without published
 ONNX as opt-in extra review passes (#626: Freepik MIT / LukeJacob2023
 Apache-2.0 exported locally by `export_graded_models.py` from pinned
@@ -158,8 +171,8 @@ closed), dedup forkserver fix #532 (#518), storage preflight/move #536/#537/#538
 | media-dedup | implemented: scan/apply/undo, D01 keeper (#367 upright-orientation rule reverted by #369/#389), thresholds, social-stamp, cache/journal guards, path-alias dedup (#415/#424: junction/share/subst/bind mount/hard link count once), lazy video verification perf (#352), storage move without extra copies + release (#520/#538), macOS `RENAME_EXCL` via shared `no_replace_rename` (#543/#545), forkserver SIGINT fix (#518/#532); 1.0.0 | `run_tests.py` + `test_*.py` (incl. `test_keeper`, `test_parallel`, `test_social_stamp`, `test_win_native`, `test_path_alias`, `test_sec_core`, `test_storage_move`); 449 checks at #549; gate #60 a98e678 green | #541 (social scan serial, all Takeout videos `likely`), #542 (TikTok/Kwai pixel detection, required for v1.0.0; PR #548 open); gate #378 |
 | media-convert | implemented: scan/apply/undo, parity, quality report, WAL2/WAL3, hwaccel, `win-setup.ps1`, storage move/batches/release (#521/#538), severe-HW CPU retry (#531/#539), MP4 header version allowlist (#535/#539); 1.0.0 | `run_tests.py` + `test_incremental.py`, `test_photos_guard.py`, `test_sec_core.py`, `test_win_native.py`, `test_scan_siblings.py`; 947 checks at #549; gate #60 a98e678 green | #550 (Takeout phone videos rejected: `ilst` make/model/location), #57 (A03 real-library audit), #353/#354 (win nvenc / mac videotoolbox calibration - owner); gate #378 |
 | media-sensitive | implemented (1.0.0): scan/apply/undo, tie-break opt-in, `review_app`, dense sampling, jobs/resume, pinned models, storage move/preflight (#524/#536); runs last in consolidate (#519/#537) | `run_tests.py` (689 passed at #530 refresh on c17a000; green at #536) + `test_real_models.py`, `test_incremental.py`, `test_photos_guard.py`, `test_storage.py`; gate #451/#530 green | none skill-specific; gate #378 (full evals once before v1.0.0) |
-| media-consolidate | implemented (P02, 1.0.0): init/doctor/scan/dry-run/apply/undo, `space_plan.py`, six stages `intake -> repair -> dedup -> organize -> convert -> sensitive`, storage preflight/move (#525/#537), undo partial + repair serial (#533/#534/#540), release flow (#546/#549) | `run_tests.py` (819 checks at #549) + `test_harden2.py`, `test_incremental.py`, `test_win_native.py`; suite green at #530 refresh on c17a000 | #40 (P03 real-library audit, blocks v1.0.0), #551 (`partial` on fully applied stages), gate #378 |
-| media-declutter | new in 2.0.5: SPEC + read-only metadata scan core (#633/#635): classes keep/review/junk-candidate, keep vetoes, forbidden lone signals, Live Photos fail-closed excluded, no pixels in v1, `plan.json`/`review.csv`/counts-only reports; 2.0.9: opt-in local OCR (#637, category ids + text-area ratio only) and opt-in pixel screenshot probe (#639, review-only rows, learned screen sizes) | `tests/run_tests.py` (synthetic; Live pair with/without CID absent, EXIF/XMP marker, vetoes, WhatsApp no-score, placeholder 0 reads, journal names/dates, OCR categories/privacy/parity, pixel fixtures/learned sizes/HEIC/Live/placeholder; 120/122 checks with real OCR engine) | review/apply/quarantine (#638), eval (#636), models (#640), video (#641), consolidate stage (#642), learn (#643) |
+| media-consolidate | implemented (P02, 1.0.0): init/doctor/scan/dry-run/apply/undo, `space_plan.py`, six stages `intake -> repair -> dedup -> organize -> convert -> sensitive`, storage preflight/move (#525/#537), undo partial + repair serial (#533/#534/#540), release flow (#546/#549); optional declutter stage last (`--with-declutter`, off by default, #642) with checkpoint, plan/token/labels binding, `skip --reason`, combined doctor and strict reverse-order undo | `run_tests.py` + `test_harden2.py`, `test_incremental.py`, `test_win_native.py`, `test_declutter_642.py`; suite green at #530 refresh on c17a000 | #40 (P03 real-library audit, blocks v1.0.0), #551 (`partial` on fully applied stages), gate #378 |
+| media-declutter | new in 2.0.5: SPEC + read-only metadata scan core (#633/#635): classes keep/review/junk-candidate, keep vetoes, forbidden lone signals, Live Photos fail-closed excluded, no pixels in v1, `plan.json`/`review.csv`/counts-only reports; 2.0.10: opt-in local OCR (#637, category ids + text-area ratio only) and opt-in pixel screenshot probe (#639, review-only rows, learned screen sizes); 2.0.12: grouped review + quarantine apply/undo (#638), explicit token-gated delete | `tests/run_tests.py` (synthetic; Live pair with/without CID absent, EXIF/XMP marker, vetoes, WhatsApp no-score, placeholder 0 reads, journal names/dates, OCR categories/privacy/parity, pixel fixtures/learned sizes/HEIC/Live/placeholder; `test_apply_638.py` apply/undo/delete lifecycle, grouped review, skip lists) | eval (#636), models (#640), video (#641), learn (#643) |
 
 Shared infra (main): `shared/` canonical `medialib.py`, `review_ui.py`, `check_prereqs.sh`,
 `apple_playable.swift` synced by `tools/sync_shared.py` per `shared/targets.json`; `medialib.py`

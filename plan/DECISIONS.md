@@ -112,3 +112,16 @@ Format: decision - date - where implemented.
   WhatsApp origin, short duration, low resolution. Useful screenshots default to review/keep.
   Units flagged by media-sensitive never appear in declutter galleries. Full taxonomy and safety
   contract: `plugins/media-declutter/SPEC.md`.
+
+## media-declutter apply/undo + consolidate (owner decisions 2026-12-23, #638/#642)
+- **Apply/undo (#638):** quarantine to `_declutter/` is the default; only owner-labeled `junk`
+  rows move; whole capture unit; stale/changed unit refused; journal SHA-256; undo restores
+  byte-identical. Delete is never preselected: explicit `--action delete`, full list shown, token
+  bound to SHA-256s and dry-run, whole unit only; refuse units with extra sidecar metadata or
+  hard-link/alias files; undo reports deleted files as deleted at the user's request.
+- **Consolidate position (#642):** the optional declutter stage runs **last**, after sensitive
+  (`repair -> dedup -> declutter (optional) -> organize -> convert -> sensitive` was drafted, but
+  the owner-accepted safe order is the existing #519 chain with `declutter` appended last so
+  galleries never show sensitive units before the sensitive stage); it is OFF by default
+  (`--with-declutter`), skippable per run, has a user checkpoint, labels/token binding, and strict
+  reverse-order undo refuses undoing earlier stages while declutter is still applied.

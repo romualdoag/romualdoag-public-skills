@@ -183,9 +183,10 @@ def run_all():
         prof, items = ru.load_review(decl_csv)
         check("review_ui: declutter review loads 2 items",
               prof == "declutter" and len(items) == 2, "%s %d" % (prof, len(items)))
-        check("review_ui: declutter groups by class",
+        check("review_ui: declutter groups by class|origin|day burst",
               [ru.group_of("declutter", it) for it in items]
-              == ["junk-candidate", "review"],
+              == ["junk-candidate|whatsapp|2024-01-02",
+                  "review|other|sem-data"],
               str([ru.group_of("declutter", it) for it in items]))
         check("review_ui: declutter meta shows class/subclass/reasons",
               "screenshot" in ru.meta_of("declutter", items[0])

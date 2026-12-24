@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool; ffmpeg/ffprobe for date recovery (ffmpeg-full for OCR). scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.11"
+  version: "2.0.12"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 

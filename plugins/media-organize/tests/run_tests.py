@@ -3971,6 +3971,38 @@ def cli_usage_474_tests(w):
     return r
 
 
+def declutter_skip_tests():
+    """#638: organize scan never lists anything inside `_declutter/` (or `_sensivel/`)."""
+    tmp = tempfile.mkdtemp(prefix="org_declskip_")
+    ok = False
+    try:
+        lib = os.path.join(tmp, "lib")
+        dest = os.path.join(tmp, "dest")
+        os.makedirs(dest)
+        jpg(os.path.join(lib, "ok.jpg"))
+        exif(os.path.join(lib, "ok.jpg"), "-DateTimeOriginal=2020:01:02 03:04:05")
+        os.makedirs(os.path.join(lib, "_declutter"), exist_ok=True)
+        jpg(os.path.join(lib, "_declutter", "junk.jpg"))
+        exif(os.path.join(lib, "_declutter", "junk.jpg"),
+             "-DateTimeOriginal=2020:01:02 03:04:05")
+        os.makedirs(os.path.join(lib, "_sensivel"), exist_ok=True)
+        jpg(os.path.join(lib, "_sensivel", "secret.jpg"))
+        exif(os.path.join(lib, "_sensivel", "secret.jpg"),
+             "-DateTimeOriginal=2020:01:02 03:04:05")
+        plan, _out = run_scan(lib, dest, os.path.join(tmp, "plan"))
+        srcs = [o.get("src", "").replace("\\", "/") for o in plan.get("operations", [])]
+        ok = True
+        if not (any(s.endswith("ok.jpg") for s in srcs)
+                and not any("/_declutter/" in s or "/_sensivel/" in s for s in srcs)):
+            ok = False
+            print(f"FAIL  organize skip: _declutter/_sensivel leaked into plan: {srcs}")
+        else:
+            print("PASS  organize skip: _declutter/_sensivel never listed")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return ok
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
@@ -4284,6 +4316,7 @@ def main():
                              capture_output=True, text=True)
     print(minskip.stdout, end="")
     fails += minskip.returncode != 0
+    fails += not declutter_skip_tests()
     mispair = subprocess.run([sys.executable, "-I",
                               os.path.join(ROOT, "tests", "test_takeout_mispair_595.py")],
                              capture_output=True, text=True)

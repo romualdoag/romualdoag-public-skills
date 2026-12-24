@@ -64,7 +64,7 @@ import medialib as ml  # noqa: E402
 import pixels as px  # noqa: E402
 import textclass as tc  # noqa: E402
 
-VERSION = "2.0.11"
+VERSION = "2.0.12"
 PLAN_SCHEMA = 1
 OUT_FILES = ("plan.json", "review.csv", "report.html", "summary.txt")
 REVIEW_HEADER = ["path", "class", "subclass", "reasons", "origin",
@@ -844,14 +844,16 @@ def scan(roots, out_dir, min_age=10.0, cache_path=None, journals=(),
             else:
                 counts["skipped_other"] += 1
             continue
+        metas_by_path = {os.path.abspath(p): meta.get(os.path.abspath(p), {})
+                         for p in unit["members"] + unit["sidecars"]}
+        # Live Photo exclusion runs first: never analysed, never listed, no
+        # names output, even when the unit also carries a sensitive marker.
+        if _is_live_unit(unit, metas_by_path, stem_index):
+            counts["skipped_live_photo"] += 1
+            continue
         if _sensitive_excluded(unit):
             counts["skipped_sensitive"] += 1
             continue
-        metas_by_path = {os.path.abspath(p): meta.get(os.path.abspath(p), {})
-                         for p in unit["members"] + unit["sidecars"]}
-        if _is_live_unit(unit, metas_by_path, stem_index):
-            counts["skipped_live_photo"] += 1
-            continue  # Live Photo: never analysed, never listed, no names output
         # Missing metadata must fail closed: without the exiftool row the
         # keep vetoes cannot be verified, so never classify from name/sidecar.
         media_members = [os.path.abspath(p) for p in unit["members"]

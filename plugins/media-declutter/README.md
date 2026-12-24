@@ -1,24 +1,28 @@
-# media-declutter - triagem de conteúdo de baixo valor (somente leitura)
+# media-declutter - triagem de conteúdo de baixo valor
 
 Skill portável (Agent Skills / `SKILL.md`) que lista candidatos a conteúdo de
 baixo valor numa biblioteca de fotos/vídeos - capturas de tela, gravações de
 tela e, em camadas futuras, conversas, cards/memes, anúncios e vídeos
-encaminhados - **sem mover, colocar em quarentena ou apagar nada**.
+encaminhados - com scan **somente leitura**, revisão agrupada, quarentena em
+`_declutter/` com undo e delete explícito só com token (nunca pré-selecionado).
 
-**Estado (2.0.11):** varredura somente leitura por metadados (padrão) com dois
-passes opt-in locais: OCR (`--ocr`, Tesseract) para separar conversas de
-recibos/boletos/prints úteis, e sonda de píxels (`--pixels`, ffmpeg) que
-adiciona linhas `review` para prints sem marcador de metadado; avaliação local
-opcional (`declutter_eval.py`, labels do dono, intervalos de Wilson, split por
+**Estado (2.0.12):** varredura por metadados (scan core) com passes opt-in
+locais de OCR (`--ocr`, Tesseract; só ids de categoria e razão numérica) e de
+sonda de píxels (`--pixels`, ffmpeg; linhas `review` para prints sem marcador)
++ revisão agrupada (classe, origem e burst mês/dia) + `apply.py`/`undo.py`
+(quarentena padrão em `_declutter/`, journal SHA-256, unidade inteira, stale
+recusada) + delete explícito opcional + avaliação local opcional
+(`declutter_eval.py`, labels do dono, intervalos de Wilson, split por
 near-duplicate) e bakeoff opt-in de embeddings/texto (`declutter_bakeoff.py`,
-sem pesos no repo, sem download automático; no-go para integrar ao scan);
-revisão/apply e quarentena em cartões próprios.
+sem pesos no repo, sem download automático; no-go para integrar ao scan).
 
 > English: read-only scan that lists low-value photo/video candidates from
 > metadata, with optional opt-in local OCR (category ids only, no text
-> stored) and opt-in pixel screenshot probe adding review-only rows. Never
-> moves or deletes; Live Photos are never analysed or listed (fail-closed);
-> HEIC not part of a Live Photo gets metadata only; reports carry counts only.
+> stored) and opt-in pixel screenshot probe adding review-only rows, plus
+> grouped review, owner-reviewed quarantine to _declutter/ with undo and
+> explicit token-gated delete (never preselected). Live Photos are never
+> analysed or listed (fail-closed); HEIC not part of a Live Photo gets metadata
+> only; media-sensitive units are excluded; reports carry counts only.
 
 ## Por que existe
 
@@ -79,7 +83,7 @@ Subclasses: `chat`, `screenshot`, `card/meme`, `ad`, `forwarded video`,
   nunca aparecem nas galerias.
 - Placeholders de nuvem nunca são lidos; unidade inteira espera.
 
-## Avaliação local e bakeoff de modelos (opcionais, 2.0.10)
+## Avaliação local e bakeoff de modelos (opcionais)
 
 - `declutter_scan.py --eval-inventory ARQUIVO.csv` grava um inventário
   **privado** local (fora da biblioteca) com todas as unidades analisadas,

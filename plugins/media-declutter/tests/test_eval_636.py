@@ -258,10 +258,11 @@ def test_inventory_and_sampling(work):
     prof, items = ru.load_review(tpl)
     check("636 review_ui detects declutter profile on the sample template",
           prof == "declutter" and len(items) == 2, "%s %s" % (prof, len(items)))
-    check("636 review_ui labels keep/junk and group is class",
+    group = ru.group_of("declutter", items[0])
+    check("636 review_ui labels keep/junk and group is class|origin|date",
           ru.PROFILE_LABELS["declutter"].LABELS == ("keep", "junk")
-          and ru.group_of("declutter", items[0]) in ("keep", "review", "junk-candidate"),
-          ru.group_of("declutter", items[0]))
+          and group.split("|", 1)[0] in ("keep", "review", "junk-candidate"),
+          group)
 
     both = sh([sys.executable, "-I", EVAL, "--inventory", inv,
                "--sample-uniform", "1", "--sample-targeted", "1", "--stratum",
