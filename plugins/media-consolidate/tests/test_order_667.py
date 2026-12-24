@@ -157,10 +157,12 @@ def e2e_new_order(tmp):
     with open(os.path.join(state, "plans", "00-intake", "manifest.jsonl"),
               encoding="utf-8") as fh:
         man = {}
+        work_root = os.path.realpath(os.path.join(state, "work"))
         for line in fh:
             if line.strip():
                 r = json.loads(line)
-                man[os.path.relpath(r["work"], os.path.join(state, "work")).replace(os.sep, "/")] = r["sha256"]
+                rel = os.path.relpath(os.path.realpath(r["work"]), work_root)
+                man[rel.replace(os.sep, "/")] = r["sha256"]
     check("intake manifest populated", len(man) == 3, str(man))
     stage_flow(state, "organize", scan_opts=("--accept-date-only",))
     names = dest_names(dest)
@@ -186,8 +188,13 @@ def e2e_new_order(tmp):
     shot_dest = os.path.join(dest, "2021", "2021-06-01_100500.jpg")
     dplan = json.load(open(os.path.join(state, "plans", "05-declutter", "plan.json"),
                            encoding="utf-8"))
+    def _canon(p):
+        try:
+            return os.path.normcase(os.path.realpath(os.path.abspath(p)))
+        except (OSError, ValueError):
+            return os.path.normcase(os.path.abspath(p))
     check("declutter plan lists the screenshot",
-          any(os.path.abspath(r.get("path", "")) == os.path.abspath(shot_dest)
+          any(_canon(r.get("path", "")) == _canon(shot_dest)
               for r in dplan.get("rows", [])), str(dplan.get("counts")))
     labels = os.path.join(root, "labels.csv")
     with open(labels, "w", encoding="utf-8") as fh:
