@@ -1948,10 +1948,16 @@ def is_clock_reset_date(d, meta, path=""):
     return bool(tag(meta, "Make")) and ymd in CLOCK_RESET_DAYS
 
 
-def _candidate_rejection(src, d, meta, floor, path=""):
+SIDECAR_OVERRIDE_LABEL = "media-organize approved override"
+
+
+def _candidate_rejection(src, d, meta, floor, path="", approved_override=False):
     bad = is_bad_date(d)
+    # #668: an override sidecar written by organize's --overrides persistence
+    # carries our label; its user-approved date wins even inside a reset window.
     if not bad and is_clock_reset_date(d, meta, path) \
-            and src not in ("filename", "folder name", "GPS time (UTC)"):
+            and src not in ("filename", "folder name", "GPS time (UTC)") \
+            and not (approved_override and src.startswith("sidecar ")):
         bad = "camera clock reset default date"
     if not bad and floor and d.year < floor:
         bad = f"before {floor}, impossible for this format/codec"
@@ -2100,10 +2106,13 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         return next((o for v, o in in_file if abs((v - d).total_seconds()) <= 120), None)
 
     # 1. Apple Photos / Lightroom XMP sidecar (user-adjusted date, local + offset)
+    sidecar_approved = bool(sidecar_meta) and \
+        str(tag(sidecar_meta, "XMP-xmp:Label") or "") == SIDECAR_OVERRIDE_LABEL
     for k in ("XMP-photoshop:DateCreated", "XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate"):
         r = parse_dt(sidecar_meta.get(k)) if sidecar_meta else None
         if r:
-            add(f"sidecar {k}", "high", r[0], r[2], "local time from XMP sidecar", "sidecar")
+            add(f"sidecar {k}", "high", r[0], r[2], "local time from XMP sidecar",
+                "sidecar", approved_override=sidecar_approved)
             break
     # 2. Google Takeout json: its meaning depends on the file's offset (date-sources.md)
     if takeout_utc:
@@ -2249,7 +2258,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             flags.append(c["ambiguous_flag"])
     for c in cands:
         c["rejected"] = _candidate_rejection(c["source"], c["datetime"], meta, floor,
-                                              media_path)
+                                              media_path,
+                                              approved_override=bool(c.get("approved_override")))
         if c["rejected"]:
             flags.append(f"{c['source']}: {c['rejected']}")
     valid_all = [c for c in cands if not c["rejected"]]

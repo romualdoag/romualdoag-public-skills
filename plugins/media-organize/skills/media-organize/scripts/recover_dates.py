@@ -649,8 +649,7 @@ def load_reference_photos(dirs, tz, jobs=None):
     for c, m in zip(chunks, metas):
         for p in c:
             info = ml.resolve_date(p, m.get(os.path.abspath(p), {}), {}, None, tz)
-            if info.get("datetime") and info.get("status") == "ok" and \
-                    not any(str(f).startswith("gopro") for f in info.get("flags", [])):
+            if info.get("datetime") and info.get("status") == "ok":
                 rows.append({"path": p,
                              "datetime": info["datetime"].isoformat(sep=" "),
                              "source": info.get("source") or "",

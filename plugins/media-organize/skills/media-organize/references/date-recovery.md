@@ -33,7 +33,8 @@ for GoPro files (Make/Model/handler/firmware tag or `GOPR*`/`GH*`/`GX*`/`GS*`
 name - the name survives Takeout re-encodes even when the camera Make is gone)
 are rejected and the clips go to `_revisar/`. The scan groups suspects into
 reset-session clusters (`plan.json` `clusters`, `clusters.csv`; a cluster is
-one decision), keeping their original order and clock intervals.
+one decision, clips of the same model within the reset window), keeping their
+original order and clock intervals.
 
 `recover_dates.py PLAN_DIR` with clusters:
 - `--trip-window START:END` (YYYY-MM-DD dates) or `--reference-photos DIR...`
@@ -52,8 +53,10 @@ one decision), keeping their original order and clock intervals.
   evidence`; original path and planned DEST path rows). `approved_datetime`
   stays EMPTY: after review copy `proposed_datetime` into it and pass the file
   to `scan.py --overrides`. Applying that plan writes a persisted XMP sidecar
-  beside the organised copy (journaled, undone with it), so a later rescan of
-  DEST keeps the corrected date instead of reverting to the reset default.
+  beside the organised copy (journaled, undone with it; labelled
+  `media-organize approved override`, so its user-approved date wins on rescan
+  even inside a GoPro reset window), so a later rescan of DEST keeps the
+  corrected date instead of reverting to the reset default.
 
 ## Approving
 

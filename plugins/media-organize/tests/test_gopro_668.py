@@ -201,21 +201,23 @@ def recover_and_persist(tmp):
           len(rows) == 1 and rows[0]["proposed_day"] == ""
           and rows[0]["day_confidence"] == "none"
           and "2019-07-10..2019-07-12" in rows[0]["day_evidence"], str(rows))
-    # single-day window: proposes the day + synthetic noon offset, intervals kept
+    # single-day window: proposes the day + synthetic noon offset, intervals kept.
+    # The chosen day is itself inside the GoPro reset window (2013-01-02): the
+    # approved override must survive a rescan, not be rejected as a reset date.
     ov = os.path.join(recdir, "overrides.csv")
     p = sh([sys.executable, "-I", os.path.join(SCRIPTS, "recover_dates.py"), out,
-            "--tz", "UTC", "--no-ocr", "--trip-window", "2019-07-10:2019-07-10",
+            "--tz", "UTC", "--no-ocr", "--trip-window", "2013-01-02:2013-01-02",
             "--overrides", ov, "--sheets"])
     check("recover single-day window rc=0", p.returncode == 0, p.stderr[-400:])
     crow = list(csv.DictReader(open(os.path.join(out, "cluster_recovery.csv"),
                                     encoding="utf-8")))[0]
     check("cluster proposal: day medium, time synthetic (separate confidences)",
-          crow["proposed_day"] == "2019-07-10"
+          crow["proposed_day"] == "2013-01-02"
           and crow["day_confidence"] == "medium"
           and crow["time_confidence"] == "synthetic", str(crow))
     check("synthetic offset keeps the real clock intervals",
-          crow["first_proposed"] == "2019-07-10 12:00:00"
-          and crow["last_proposed"] == "2019-07-10 12:05:00", str(crow))
+          crow["first_proposed"] == "2013-01-02 12:00:00"
+          and crow["last_proposed"] == "2013-01-02 12:05:00", str(crow))
     check("cluster contact sheets rendered",
           all(os.path.isfile(x) for x in crow["sheets"].split(" | ") if x)
           and len(crow["sheets"].split(" | ")) == 3, crow["sheets"])
@@ -227,7 +229,7 @@ def recover_and_persist(tmp):
     check("overrides proposes intervals per clip",
           [src_rows[n]["proposed_datetime"] for n in
            ("GOPR1001.MP4", "GOPR1002.MP4", "GOPR1003.MP4")]
-          == ["2019-07-10 12:00:00", "2019-07-10 12:00:30", "2019-07-10 12:05:00"],
+          == ["2013-01-02 12:00:00", "2013-01-02 12:00:30", "2013-01-02 12:05:00"],
           str({k: v["proposed_datetime"] for k, v in src_rows.items()}))
     # user approves: copy proposed into approved_datetime, then scan --overrides
     for r in orows:
@@ -243,19 +245,19 @@ def recover_and_persist(tmp):
     plan2 = plan_of(out2)
     m = op_map(plan2, lib, dest)
     check("approved cluster override names every clip with relative intervals",
-          m.get("GOPR1001.MP4") == "2019/2019-07-10_120000.mp4"
-          and m.get("GOPR1002.MP4") == "2019/2019-07-10_120030.mp4"
-          and m.get("GOPR1003.MP4") == "2019/2019-07-10_120500.mp4", str(m))
+          m.get("GOPR1001.MP4") == "2013/2013-01-02_120000.mp4"
+          and m.get("GOPR1002.MP4") == "2013/2013-01-02_120030.mp4"
+          and m.get("GOPR1003.MP4") == "2013/2013-01-02_120500.mp4", str(m))
     check("override plan persists XMP sidecars beside the organised copies",
           sum(1 for o in plan2["operations"] if o["role"] == "xmp-persist") == 3,
           str([o["role"] for o in plan2["operations"]]))
     ap = sh([sys.executable, "-I", os.path.join(SCRIPTS, "apply.py"),
              os.path.join(out2, "plan.json"), "--apply", "--mode", "copy"])
     check("apply override plan rc=0", ap.returncode == 0, ap.stderr[-400:])
-    for name in ("2019-07-10_120000.mp4", "2019-07-10_120000.xmp",
-                 "2019-07-10_120030.mp4", "2019-07-10_120500.mp4"):
+    for name in ("2013-01-02_120000.mp4", "2013-01-02_120000.xmp",
+                 "2013-01-02_120030.mp4", "2013-01-02_120500.mp4"):
         check("DEST has %s" % name,
-              os.path.isfile(os.path.join(dest, "2019", name)))
+              os.path.isfile(os.path.join(dest, "2013", name)))
     # rescan after apply must NOT revert the corrected date
     out3 = os.path.join(tmp, "rec", "plan3")
     p = scan(dest, dest, out3)
@@ -263,14 +265,19 @@ def recover_and_persist(tmp):
     plan3 = plan_of(out3)
     gdata = {os.path.basename(g["main"]): g["date"] for g in plan3["groups"]}
     check("rescan keeps the corrected date from the persisted XMP sidecar",
-          gdata.get("2019-07-10_120000.mp4", {}).get("status") == "ok"
-          and gdata.get("2019-07-10_120000.mp4", {}).get("datetime", "").startswith("2019-07-10 12:00:00")
-          and "sidecar" in (gdata.get("2019-07-10_120000.mp4", {}).get("source") or ""),
+          gdata.get("2013-01-02_120000.mp4", {}).get("status") == "ok"
+          and gdata.get("2013-01-02_120000.mp4", {}).get("datetime", "").startswith("2013-01-02 12:00:00")
+          and "sidecar" in (gdata.get("2013-01-02_120000.mp4", {}).get("source") or ""),
           str(gdata))
+    check("approved override inside the reset window is not rejected on rescan",
+          not any("camera clock reset" in str(c.get("rejected") or "")
+                  for g in plan3["groups"] if os.path.basename(g["main"]) == "2013-01-02_120000.mp4"
+                  for c in g["date"].get("candidates", []) if c.get("source", "").startswith("sidecar ")),
+          str([g for g in plan3["groups"] if os.path.basename(g["main"]) == "2013-01-02_120000.mp4"]))
     rev = list(csv.DictReader(open(os.path.join(out3, "review.csv"), encoding="utf-8")))
     check("rescan sends none of the corrected clips to review/_revisar",
           not any(os.path.basename(r["path"]) in
-                  ("2019-07-10_120000.mp4", "2019-07-10_120030.mp4", "2019-07-10_120500.mp4")
+                  ("2013-01-02_120000.mp4", "2013-01-02_120030.mp4", "2013-01-02_120500.mp4")
                   and r["status"] != "ok" for r in rev), str(rev))
     # undo removes the copies including the persisted sidecar
     un = sh([sys.executable, "-I", os.path.join(SCRIPTS, "undo.py"),

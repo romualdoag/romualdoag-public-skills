@@ -60,7 +60,7 @@ Rejected candidates (the next source is used, the reason is recorded):
 - empty / `0000:00:00`, year < 1901, `1900/1901-01-01`, `1904-01-01`
   (QuickTime zero), `1970-01-01 00:00:00`, `2036-01-01 23:59:59` (ExifTool sentinel);
 - more than 2 days in the future;
-- camera clock-reset days: 2000/2001/2002/2009/2010/2013/2015-01-01 (2009-01-01..09) when a camera Make is present; for GoPro files (Make/Model/handler/firmware tag or `GOPR*`/`GH*`/`GX*`/`GS*` name, which survives Takeout re-encodes) the default day PLUS the next 7 days (Jan 1..8) is rejected as the reset clock keeps running (multi-day reset sessions, e.g. 2009-01-03..08). A real clip with a correct clock outside that window is dated normally; GoPro reset suspects go to `_revisar/` and are grouped into reset-session clusters (`plan.json` `clusters`, `clusters.csv`);
+- camera clock-reset days: 2000/2001/2002/2009/2010/2013/2015-01-01 (2009-01-01..09) when a camera Make is present; for GoPro files (Make/Model/handler/firmware tag or `GOPR*`/`GH*`/`GX*`/`GS*` name, which survives Takeout re-encodes) the default day PLUS the next 7 days (Jan 1..8) is rejected as the reset clock keeps running (multi-day reset sessions, e.g. 2009-01-03..08). A real clip with a correct clock outside that window is dated normally; GoPro reset suspects go to `_revisar/` and are grouped into reset-session clusters (`plan.json` `clusters`, `clusters.csv`; same model within the reset window);
 - older than the format allows: portrait full-HD video < 2011, landscape
   full-HD video < 2005, camera EXIF < 1995, HEIC < 2015; codec floors (VP9/HEVC
   2013, AV1 2018) **only for camera-native files** - a VP9 made by Google from a

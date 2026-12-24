@@ -397,6 +397,17 @@ def keeper_map_through_sensitive(tmp):
     entries = con._dedup_keeper_entries(doc)
     check("dedup keeper resolves through sensitive rename to convert backup",
           (entries.get(kp) or {}).get("path") == backup, str(entries))
+    # orphan declutter intent (status moving, dst never created) is ignored
+    os.makedirs(os.path.join(state, "plans", "05-declutter"))
+    with open(os.path.join(state, "plans", "05-declutter", "journal.jsonl"),
+              "w", encoding="utf-8") as fh:
+        fh.write(json.dumps({"action": "apply", "status": "moving",
+                             "src": os.path.join(dest, "ghost.mp4"),
+                             "dst": os.path.join(dest, "_declutter", "ghost.mp4")}) + "\n")
+    moved = con._journal_moves(os.path.join(state, "plans", "05-declutter",
+                                            "journal.jsonl"))
+    check("orphan declutter moving intent does not create a phantom move",
+          moved == {}, str(moved))
 
 
 def main():

@@ -689,7 +689,8 @@ def build_reset_clusters(planned, meta):
     for c in clips[1:]:
         prev = groups[-1][-1]
         gap = (c["clock"] - prev["clock"]).total_seconds()
-        same_reset = c["clock"].year == prev["clock"].year
+        same_reset = (c["clock"].year == prev["clock"].year
+                      and c["model"] == prev["model"])
         if gap <= GOPRO_CLUSTER_GAP_S and same_reset:
             groups[-1].append(c)
         else:
@@ -829,6 +830,7 @@ def main():
     for _c0 in range(0, len(paths), 500):
         with _Heartbeat("scan 2/6 exiftool", len(paths)):
             meta.update(ml.exiftool_json_cached(cache, paths[_c0:_c0 + 500],
+                                                extra=ml.EXIF_TAGS + ["-Label"],
                                                 min_age_s=a["min_age"] * 60))
         progress("scan 2/6 exiftool", min(_c0 + 500, len(paths)), len(paths))
     if cache is not None:
@@ -1165,8 +1167,9 @@ def main():
                          '<rdf:Description rdf:about="" '
                          'xmlns:xmp="http://ns.adobe.com/xap/1.0/" '
                          'xmlns:photoshop="http://ns.adobe.com/photoshop/1.0/" '
-                         'xmp:CreateDate="%s" photoshop:DateCreated="%s"/>'
-                         '</rdf:RDF></x:xmpmeta>' % (when, when))
+                         'xmp:Label="%s" xmp:CreateDate="%s" photoshop:DateCreated="%s"/>'
+                         '</rdf:RDF></x:xmpmeta>'
+                         % (ml.SIDECAR_OVERRIDE_LABEL, when, when))
             xdst = target(g["folder"], prefix(g["main"]) + mk + ".xmp", xsrc)
             ops.append({"group": g["main"], "role": "xmp-persist",
                         "src": os.path.abspath(xsrc), "dst": xdst})
@@ -1244,11 +1247,12 @@ def main():
         with open(os.path.join(out, "clusters.csv"), "w", newline="",
                   encoding="utf-8") as f:
             w = csv.writer(f)
-            w.writerow(["cluster_id", "path", "clock_datetime", "model", "default_date"])
+            w.writerow(["cluster_id", "path", "clock_datetime", "model",
+                        "clip_clock_date"])
             for c in clusters:
                 for cl in c["clips"]:
                     w.writerow([c["id"], cl["path"], cl["clock"], c["model"],
-                                c["default_date"]])
+                                cl["clock"][:10]])
     # #593: local list of the min-age holdbacks (paths stay in the plan folder;
     # summary.txt/stdout keep counts only, privacy P12). Always rewritten so a
     # re-scan after the window clears never leaves a stale list behind.

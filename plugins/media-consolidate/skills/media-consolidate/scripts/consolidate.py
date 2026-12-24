@@ -7433,6 +7433,11 @@ def _journal_moves(path):
     for r in _read_jsonl_records(path):
         act = r.get("action")
         if act == "apply" and r.get("src") and r.get("dst"):
+            # #668 review: declutter journals write an intent record (status
+            # "moving") before the move; skip it when the destination was
+            # never created (orphan intent after a kill), otherwise keep it.
+            if r.get("status") == "moving" and not os.path.lexists(r["dst"]):
+                continue
             moves[os.path.normcase(os.path.abspath(r["src"]))] = r["dst"]
         elif act in ("undo", "purge") and r.get("dst"):
             gone = os.path.normcase(os.path.abspath(r["dst"]))
