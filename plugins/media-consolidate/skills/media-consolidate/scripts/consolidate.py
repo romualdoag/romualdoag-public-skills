@@ -426,7 +426,7 @@ def _walk_dirs(root, skip_dir=None):
             kept = []
             for name in sorted(dirs):
                 full = os.path.join(d, name)
-                if name == "media-repair-backup":
+                if name == "media-repair-backup" or _is_system_dir_name(name):
                     continue
                 if skip_dir is not None and skip_dir(name, full):
                     continue
@@ -478,13 +478,38 @@ def include_takeout_trash(state):
     return takeout_trash_mode(state) == "include"
 
 
-def _trash_skip(root, include_trash, trash_dirs=None, exts=None):
-    """skip_dir callback for _walk_dirs: prune Google Takeout trash folders.
+_SYSTEM_DIR_FALLBACK = frozenset({
+    "#recycle", "@recycle", "#snapshot", "@recently-snapshot",
+    "$recycle.bin", "system volume information", "lost+found"})
+
+
+def _is_system_dir_name(name):
+    if ml is not None:
+        return ml.is_system_dir_name(name)
+    return (name or "").casefold() in _SYSTEM_DIR_FALLBACK
+
+
+def _is_system_member(name):
+    parts = str(name or "").replace("\\", "/").split("/")
+    return any(_is_system_dir_name(p) for p in parts)
+
+
+def _trash_skip(root, include_trash, trash_dirs=None, exts=None, system_dirs=None):
+    """skip_dir callback for _walk_dirs: prune Google Takeout trash folders and
+    system/recycle/snapshot folders (#646; always pruned, case-insensitive).
 
     Records each detected trash folder in `trash_dirs` (name/path/media count)
     even when included; returns True (prune) unless include_trash.
     """
     def skip(name, full):
+        if _is_system_dir_name(name):
+            if system_dirs is not None:
+                if ml is not None:
+                    nfiles = ml.count_dir_files(full, exts)
+                else:
+                    nfiles = sum(len(files) for _d, _dirs, files in os.walk(full))
+                system_dirs.append({"path": full, "name": name, "files": nfiles})
+            return True
         if ml is not None and ml.is_takeout_trash_dir(full, root):
             if trash_dirs is not None:
                 trash_dirs.append({
@@ -495,7 +520,7 @@ def _trash_skip(root, include_trash, trash_dirs=None, exts=None):
     return skip
 
 
-def walk_files(roots, include_takeout_trash=False):
+def walk_files(roots, include_takeout_trash=False, system_dirs=None):
     """Sorted (relpath, size, mtime_ns) of every regular file under roots."""
     out = []
     for root in roots:
@@ -508,7 +533,7 @@ def walk_files(roots, include_takeout_trash=False):
             except OSError:
                 continue
             continue
-        skip = _trash_skip(root, include_takeout_trash)
+        skip = _trash_skip(root, include_takeout_trash, system_dirs=system_dirs)
         for dirpath, dirnames, filenames in _walk_dirs(root, skip_dir=skip):
             dirnames.sort()
             for name in sorted(filenames):
@@ -2208,13 +2233,15 @@ def _start_manifest_heartbeat(counter, total, stop):
 
 
 def _list_source_items(path, label, kind, min_age_s, now,
-                       include_takeout_trash=False, trash_dirs=None):
+                       include_takeout_trash=False, trash_dirs=None,
+                       system_dirs=None):
     """Planned (src, rel, size, mtime_ns, kind) items for ONE source.
 
     Same rules as the former whole-tree intake_items: archives contribute
     their members, young files and cloud placeholders are skipped and
     counted, never copied. A Google Takeout trash folder is skipped by
     default (recorded in `trash_dirs`) unless `include_takeout_trash` is true.
+    System/recycle/snapshot folders are always skipped (#646).
     Returns (items, skipped) where skipped holds one record per skipped file
     (src/rel/size/mtime_ns/kind/reason), so a resume can re-apply the age gate
     with its own clock.
@@ -2252,6 +2279,8 @@ def _list_source_items(path, label, kind, min_age_s, now,
                     for info in zf.infolist():
                         if info.is_dir():
                             continue
+                        if _is_system_member(info.filename):
+                            continue
                         rel = os.path.join(label, info.filename)
                         if safe_member_path(os.path.abspath(os.path.join("work", label)),
                                             info.filename) is None:
@@ -2271,6 +2300,8 @@ def _list_source_items(path, label, kind, min_age_s, now,
                 with tarfile.open(path) as tf:
                     for m in tf.getmembers():
                         if not m.isfile():
+                            continue
+                        if _is_system_member(m.name):
                             continue
                         rel = os.path.join(label, m.name)
                         if safe_member_path("work", m.name) is None and \
@@ -2298,7 +2329,8 @@ def _list_source_items(path, label, kind, min_age_s, now,
         # folders are pruned; link files are skipped via lstat (never followed
         # into a *.photoslibrary bundle).
         _refuse_link_root(path, what="source")
-        skip_dir = _trash_skip(path, include_takeout_trash, trash_dirs, media_ext)
+        skip_dir = _trash_skip(path, include_takeout_trash, trash_dirs, media_ext,
+                               system_dirs)
         for dirpath, dirnames, filenames in _walk_dirs(path, skip_dir=skip_dir):
             if photos_hit(dirpath):
                 eprint("refusing: source inside a Photos library: %s" % dirpath)
@@ -2339,7 +2371,7 @@ def _list_source_items(path, label, kind, min_age_s, now,
     return items, skipped
 
 
-def intake_items(cfg):
+def intake_items(cfg, system_dirs=None):
     """Planned (src, rel, size, mtime_ns, kind) for every source file.
 
     Archives contribute their members (uncompressed sizes from the directory).
@@ -2353,7 +2385,8 @@ def intake_items(cfg):
         path, label = src["path"], src["label"]
         kind = src.get("kind") or source_kind(path)
         src_items, src_skipped = _list_source_items(path, label, kind, min_age_s, now,
-                                                    include_takeout_trash=include_trash)
+                                                    include_takeout_trash=include_trash,
+                                                    system_dirs=system_dirs)
         items.extend(src_items)
         for sk in src_skipped:
             if sk.get("reason") in skipped:
@@ -2869,6 +2902,7 @@ def do_scan_intake(state, jobs=1):
              for s in cfg["sources"]}
     items, skipped = [], {"young": 0, "placeholder": 0}
     trash_dirs = []
+    system_dirs = []
     used, pstate = [], {}
     nsrc = len(sources)
 
@@ -2901,7 +2935,7 @@ def do_scan_intake(state, jobs=1):
                     continue  # resume fast path: nothing to list
                 futs[key] = (st, ex.submit(_list_source_items, spath, label,
                                            kind, min_age_s, now, include_trash,
-                                           trash_dirs))
+                                           trash_dirs, system_dirs))
             for (spath, label) in sources:
                 key = (spath, label)
                 if key not in futs:
@@ -2959,7 +2993,8 @@ def do_scan_intake(state, jobs=1):
                 else:
                     src_items, src_skipped = _list_source_items(spath, label, kind,
                                                                min_age_s, now,
-                                                               include_trash, trash_dirs)
+                                                               include_trash, trash_dirs,
+                                                               system_dirs)
                 _emit_journal_source(jf, spath, label, st, src_items, src_skipped)
                 for sk in src_skipped:
                     count_skip(sk)
@@ -2981,10 +3016,13 @@ def do_scan_intake(state, jobs=1):
         ml.progress("media-consolidate: intake scan", nsrc, nsrc, state=pstate)
     items.sort(key=lambda i: i["rel"])
     trash_info = ml.takeout_trash_info(trash_dirs, include_trash)
+    system_info = ml.system_dir_info(system_dirs) if ml is not None else {"folders": 0, "files": 0, "dirs": []}
     plan = {"tool": TOOL, "stage": "intake", "version": VERSION,
             "items": items, "skipped": skipped}
     if trash_info["folders"]:
         plan["takeout_trash"] = trash_info
+    if system_info["folders"]:
+        plan["system_dirs"] = system_info
     atomic_write_json(os.path.join(pdir, "plan.json"), plan)
     _compact_intake_journal(journal_path, used)
     with open(os.path.join(pdir, "summary.txt"), "w", encoding="utf-8") as fh:
@@ -2995,6 +3033,9 @@ def do_scan_intake(state, jobs=1):
         tt_line = ml.takeout_trash_line(trash_info)
         if tt_line:
             fh.write(tt_line + "\n")
+        system_line = ml.system_dir_line(system_info)
+        if system_line:
+            fh.write(system_line + "\n")
     fg = input_fingerprint([s["path"] for s in cfg["sources"]],
                            include_takeout_trash(state))
     rec = state["stages"].setdefault("intake", {})
@@ -3005,6 +3046,8 @@ def do_scan_intake(state, jobs=1):
                    "counts": {"files": len(items)}}
     if trash_info["folders"]:
         rec["scan"]["takeout_trash"] = trash_info
+    if system_info["folders"]:
+        rec["scan"]["system_dirs"] = system_info
     set_status(state, "intake", "scanned")
     mark_later_scanned_stale(state, "intake")
     print("intake: %d files planned, %d young skipped, %d placeholders skipped"
@@ -3238,7 +3281,8 @@ def do_apply_intake(state, jobs=1):
 
 # ----------------------------------------------------------------- repair
 
-def media_files(roots, include_takeout_trash=False, trash_dirs=None):
+def media_files(roots, include_takeout_trash=False, trash_dirs=None,
+                system_dirs=None):
     if ml is not None:
         exts = ml.MEDIA_EXT
     else:
@@ -3247,7 +3291,8 @@ def media_files(roots, include_takeout_trash=False, trash_dirs=None):
     for root in roots:
         root = os.path.abspath(root)
         _refuse_link_root(root, what="scan root")
-        skip = _trash_skip(root, include_takeout_trash, trash_dirs, exts)
+        skip = _trash_skip(root, include_takeout_trash, trash_dirs, exts,
+                           system_dirs)
         for dirpath, dirnames, filenames in _walk_dirs(root, skip_dir=skip):
             dirnames.sort()
             for name in sorted(filenames):
@@ -3442,8 +3487,11 @@ def do_scan_repair(state, jobs=None):
     prev = _load_repair_journal(out_path)
     tools = _repair_tools(diag)
     trash_dirs = []
-    files = media_files(roots, include_takeout_trash(state), trash_dirs=trash_dirs)
+    system_dirs = []
+    files = media_files(roots, include_takeout_trash(state), trash_dirs=trash_dirs,
+                        system_dirs=system_dirs)
     trash_info = ml.takeout_trash_info(trash_dirs, include_takeout_trash(state))
+    system_info = ml.system_dir_info(system_dirs)
     n_files = len(files)
     pstate = {}  # caller-owned throttle memory
     t0 = time.monotonic()
@@ -3666,6 +3714,9 @@ def do_scan_repair(state, jobs=None):
         tt_line = ml.takeout_trash_line(trash_info)
         if tt_line:
             fh.write(tt_line + "\n")
+        system_line = ml.system_dir_line(system_info)
+        if system_line:
+            fh.write(system_line + "\n")
     for name, list_rows in (("repair-list.csv", broken_rows),
                             ("transcode-list.csv", transcode_rows)):
         with open(os.path.join(pdir, name), "w", encoding="utf-8",
@@ -3700,6 +3751,8 @@ def do_scan_repair(state, jobs=None):
             "plans", PLAN_SUBDIR["repair"], "repair-plan.json")
     if trash_info["folders"]:
         rec["scan"]["takeout_trash"] = trash_info
+    if system_info["folders"]:
+        rec["scan"]["system_dirs"] = system_info
     set_status(state, "repair", "scanned")
     mark_later_scanned_stale(state, "repair")
     print("repair: %d files diagnosed, %s broken, %s valid but not widely playable "

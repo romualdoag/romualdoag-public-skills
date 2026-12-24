@@ -70,7 +70,7 @@ Run commands from this skill's folder (the one containing `scripts/`). On macOS/
    and ask the first missing detail (one question at a time).
 1. **Sources**: which folders / Takeout zips / Apple exports; label each.
    Refuse `*.photoslibrary` with the export instructions.
-   **Takeout trash folder** (asked once): exclude (default) or include `Takeout/Google Fotos/Lixeira` / `Google Photos/Trash`? Record with `--takeout-trash exclude|include`; `report` shows excluded counts per trash.
+   **Takeout trash folder** (asked once): exclude (default) or include `Takeout/Google Fotos/Lixeira` / `Google Photos/Trash`? Record with `--takeout-trash exclude|include`; `report` shows excluded counts per trash. System/recycle/snapshot folders (`#recycle`, `@Recycle`, `#snapshot`, `@Recently-Snapshot`, `$RECYCLE.BIN`, `System Volume Information`, `lost+found`) are always skipped case-insensitively by every walk and archive intake, and counted in the intake/repair summary.
 2. **Destination**: new folder or an existing library (existing becomes a
    dedup `--reference`; it never loses a file). Same disk as the work area?
 3. **State folder + work area** (default `STATE/work/`) and work mode in plain words: mover (default, `--work-mode move`/`in-place`: the given folders are changed, no extra space) or copiar (`--work-mode copy`: verified copies into WORK, sources stay read-only). Zip/tgz sources require `--work-mode copy` (init refuses them in move/in-place mode, exit 2); in copy mode archives are extracted one at a time and you may delete each archive the dry-run/apply tells you to.

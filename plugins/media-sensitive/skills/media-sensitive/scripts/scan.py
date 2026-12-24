@@ -337,19 +337,28 @@ def in_photoslibrary(path):
     return ml.is_in_photos_library(path)
 
 
-def walk(roots, skipped, include_takeout_trash=False, trash_dirs=None):
+def walk(roots, skipped, include_takeout_trash=False, trash_dirs=None,
+         system_dirs=None):
     """Walk with the shared link policy: symlinks/junctions never followed.
 
     Linked folders/junctions are pruned by medialib.walk_dirs (loops and bind
     aliases included), and a linked file is skipped via lstat - a symlink into
     a Photos library bundle is never opened, read, hashed or thumbnailed.
     A Google Takeout trash folder is pruned (recorded in `trash_dirs`) unless
-    `include_takeout_trash` is true.
+    `include_takeout_trash` is true. System/recycle/snapshot folders are always
+    pruned and reported in `skipped` (#646).
     """
     for root in roots:
         def skip_dir(name, full):
             if name.lower().endswith(".photoslibrary"):
                 skipped.append({"path": full, "reason": "Photos library skipped (export originals first)"})
+                return True
+            if ml.is_system_dir_name(name):
+                if system_dirs is not None:
+                    system_dirs.append({
+                        "path": full, "name": name,
+                        "files": ml.count_dir_files(full, ml.MEDIA_EXT)})
+                skipped.append({"path": full, "reason": ml.SYSTEM_DIR_REASON})
                 return True
             if ml.is_takeout_trash_dir(full, root):
                 if trash_dirs is not None:
@@ -1881,9 +1890,10 @@ def main(argv=None):
     files, placeholders, fresh = [], set(), set()
     seen_files = set()
     trash_dirs = []
+    system_dirs = []
     for root, p in walk(roots, skipped,
                         include_takeout_trash=a.include_takeout_trash,
-                        trash_dirs=trash_dirs):
+                        trash_dirs=trash_dirs, system_dirs=system_dirs):
         # #465: one physical file belongs to exactly one capture unit even when
         # overlapping/aliased roots reach it; the canonical key (realpath + NFC
         # + casefold) also keeps uid/temp PNG/thumb names unique per unit.

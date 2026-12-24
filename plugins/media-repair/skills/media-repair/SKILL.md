@@ -123,10 +123,10 @@ decoder lines). Re-running is cheap and safe:
     outputs stay complete, `stats.json` has an `incremental` block and the pointer is saved
     to `--out/scan-state.json` (or `--state-file`). `--since 7d|2026-11-01|1700000000`
     re-diagnoses journal hits newer than the cutoff. Full scans stay the default;
-- **skips before any read**: cloud placeholders (reading one would trigger a download) and
-  files younger than `--min-age` minutes (default 10); a Google Takeout trash folder
-  (`Takeout/Google Fotos/Lixeira`, localized) is skipped by default and counted unless
-  `--include-takeout-trash` is given;
+- **skips before any read**: cloud placeholders (reading one would trigger a download) and files younger than `--min-age` minutes (default 10);
+  a Google Takeout trash folder (`Takeout/Google Fotos/Lixeira`, localized) is skipped by default and counted unless `--include-takeout-trash` is given;
+  system/recycle/snapshot folders (`#recycle`, `@Recycle`, `#snapshot`, `@Recently-Snapshot`, `$RECYCLE.BIN`, `System Volume Information`, `lost+found`)
+  are always skipped case-insensitively and counted in `summary.txt`;
 - **fast path**: `--fast` decodes only videos, audio and suspect files; sampled zero ratios
   are confirmed with an exact read whenever the verdict could stand on it alone; `--full`
   decodes everything;
