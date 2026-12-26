@@ -923,6 +923,28 @@ def c06_pure():
         check(any(k in x for x in xf), "%s change still fails with XMPToolkit allowlisted: %s" % (k, xf))
     check(par.meta_parity(xin, {k: v for k, v in xin.items() if k != XMP_WRITER_STAMP}, {})[0] == [],
           "lost XMPToolkit writer stamp is allowed (holds no user content)")
+    # crafted long stamp values are capped in the journal entry (never bloats journal.jsonl)
+    big_old = "Image::ExifTool " + "1" * 400
+    big_new = "Image::ExifTool " + "2" * 400
+    allowed = []
+    check(par.meta_parity({XMP_WRITER_STAMP: big_old}, {XMP_WRITER_STAMP: big_new}, {}, None,
+                          allowed_changes=allowed)[0] == [] and len(allowed) == 1
+          and len(allowed[0]["old"]) == 200 and len(allowed[0]["new"]) == 200,
+          "long XMPToolkit values are capped in tags_allowed: %r" % (allowed,))
+    # non-QuickTime source: XMPToolkit is compared (XMP is a USER_GROUP) and still logged
+    foreign_src = {XMP_WRITER_STAMP: "Image::ExifTool 12.87",
+                   "XMP-exif:DateTimeOriginal": "2020:01:02 03:04:05", "RIFF:Whatever": "x"}
+    foreign_out = {XMP_WRITER_STAMP: "Image::ExifTool 13.68",
+                   "XMP-exif:DateTimeOriginal": "2020:01:02 03:04:05"}
+    allowed = []
+    ff, _ = par.meta_parity(foreign_src, foreign_out, {"src_foreign": True}, None, allowed_changes=allowed)
+    check(ff == [] and allowed == [{"tag": XMP_WRITER_STAMP, "old": "Image::ExifTool 12.87",
+                                    "new": "Image::ExifTool 13.68"}],
+          "src_foreign: XMPToolkit change is allowed and logged: %s %s" % (ff, allowed))
+    ff, _ = par.meta_parity(foreign_src, dict(foreign_out, **{"XMP-exif:DateTimeOriginal": "1999:01:01 00:00:00"}),
+                            {"src_foreign": True})
+    check(any("XMP-exif:DateTimeOriginal" in x for x in ff),
+          "src_foreign: another XMP tag change still fails: %s" % ff)
     check(any("XMP-exif:DateTimeOriginal" in x for x in
               par.meta_parity(xin, {k: v for k, v in xin.items() if k != "XMP-exif:DateTimeOriginal"}, {})[0]),
           "lost XMP-exif:DateTimeOriginal still fails")
@@ -6235,6 +6257,9 @@ def xmptoolkit_671_tests():
         check(rc == 1 and j2.get("status") == "rejected"
               and any("XMP-exif:DateTimeOriginal" in f for f in j2.get("failures", [])),
               "#671 changed XMP-exif:DateTimeOriginal still rejects: %s" % (j2.get("failures"),))
+        check(j2.get("tags_allowed") == [{"tag": "XMP-x:XMPToolkit", "old": "Image::ExifTool 12.87",
+                                          "new": cur}],
+              "#671 rejected record still journals the allowed XMPToolkit change: %s" % j2.get("tags_allowed"))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

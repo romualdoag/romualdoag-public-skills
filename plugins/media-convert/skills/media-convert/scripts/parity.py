@@ -151,6 +151,11 @@ def condition_ok(cond, key, sval, oval, ctx):
 JOURNAL_ALLOWED_TAGS = {"XMP-x:XMPToolkit"}
 
 
+def _log_value(v, limit=200):
+    """Cap a journaled old/new string so a crafted tag value cannot bloat the journal."""
+    return v[:limit] if isinstance(v, str) and len(v) > limit else v
+
+
 def meta_parity(src_meta, out_meta, ctx, allowlist=None, allowed_changes=None):
     """Return (failures, info). ctx keys: container_changed, duration_tol, video_transcoded,
     audio_transcoded, src_foreign (source container is not QuickTime family).
@@ -172,7 +177,7 @@ def meta_parity(src_meta, out_meta, ctx, allowlist=None, allowed_changes=None):
         if any(condition_ok(r[1], key, s[key], o.get(key), ctx) for r in rows):
             if (allowed_changes is not None and key in JOURNAL_ALLOWED_TAGS
                     and (key not in o or not values_equal(s[key], o[key], key))):
-                allowed_changes.append({"tag": key, "old": s[key], "new": o.get(key)})
+                allowed_changes.append({"tag": key, "old": _log_value(s[key]), "new": _log_value(o.get(key))})
             continue
         if key not in o:
             fails.append("tag lost: %s = %r" % (key, s[key]))
