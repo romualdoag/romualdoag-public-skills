@@ -807,6 +807,7 @@ PROTECTED_KEYS = [
     "Keys:ContentIdentifier", "Keys:GPSCoordinates", "Keys:Make", "Keys:Model", "Keys:Software", "Keys:CreationDate",
     "Keys:Title", "Keys:Description", "Keys:Keywords", "Keys:LOCATION", "Keys:DisplayName",
     "XMP-dc:Title", "XMP-dc:Description", "XMP-dc:Subject", "XMP-exif:GPSLatitude", "XMP-xmp:CreateDate",
+    "XMP-exif:DateTimeOriginal", "XMP-xmp:ModifyDate",
     "ItemList:Title", "ItemList:Description", "ItemList:Keyword", "ItemList:ContentCreateDate",
     "UserData:GPSCoordinates", "UserData:Make", "UserData:Model", "UserData:Title", "UserData:Description",
     "UserData:LocationInformation", "UserData:DateTimeOriginal",
@@ -815,6 +816,8 @@ PROTECTED_KEYS = [
     "Track_vide_0:TrackName", "Track_soun_0:TrackName", "System:FileModifyDate", "System:FilePermissions",
     "IFD0:Make", "IFD0:Model", "ExifIFD:DateTimeOriginal", "GPS:GPSLatitude", "MakerNotes:ContentIdentifier",
 ]
+# #671: the ONLY XMP tag the allowlist may ever hide is the exact ExifTool writer stamp (never an XMP* pattern)
+XMP_WRITER_STAMP = "XMP-x:XMPToolkit"
 
 
 def c06_pure():
@@ -825,9 +828,22 @@ def c06_pure():
     hits = [(k, r[0]) for k in PROTECTED_KEYS for r in allow if fnmatch.fnmatchcase(k, r[0])]
     check(hits == [], "allowlist never matches protected user metadata: %s" % hits)
     check(all(r[1] for r in allow) and all(len(r[2]) > 3 for r in allow), "every allowlist row has a condition and a reason")
+    # #671 explicit named exception: only the exact XMP-x:XMPToolkit writer stamp may appear in the
+    # allowlist; any XMP wildcard (XMP*, XMP-x:*) or any other XMP row is refused by this guard.
+    xmp_rows = sorted(r[0] for r in allow if "XMP" in r[0].upper())
+    check(xmp_rows == [XMP_WRITER_STAMP],
+          "only the named XMP-x:XMPToolkit writer stamp is allowlisted (never XMP*): %s" % xmp_rows)
+    xmp_hits = [(k, r[0]) for k in ("XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate", "XMP-xmp:ModifyDate",
+                                    "XMP-dc:Description", "XMP-dc:Title", "XMP-dc:Subject", "XMP-exif:GPSLatitude")
+                for r in allow if fnmatch.fnmatchcase(k, r[0])]
+    check(xmp_hits == [], "no allowlist row matches an XMP user tag: %s" % xmp_hits)
+    tk = [r for r in allow if r[0] == XMP_WRITER_STAMP]
+    check(len(tk) == 1 and tk[0][1] == "always" and "ExifTool" in tk[0][2] and "writer stamp" in tk[0][2],
+          "the XMPToolkit row is the always writer stamp with its reason: %s" % tk)
     always = sorted(r[0] for r in allow if r[1] == "always")
-    check(not [p for p in always if p.split(":")[0] in ("Keys", "UserData", "ItemList") or p.startswith("XMP")],
-          "no user-metadata group is allowlisted `always`")
+    check(not [p for p in always if p.split(":")[0] in ("Keys", "UserData", "ItemList")
+               or (p.startswith("XMP") and p != XMP_WRITER_STAMP)],
+          "no user-metadata group is allowlisted `always` (only the named XMPToolkit stamp)")
     for k in ("Track_vide_0:HandlerClass", "Track_vide_0:VendorID", "Track_soun_0:LayoutFlags",
               "Track_soun_0:PurchaseFileFormat", "Track_vide_0:HandlerVendorID", "Track_vide_0:HandlerDescription"):
         check(k.split(":")[1] not in [r[0].split(":")[-1] for r in allow if r[1] == "always"], "%s is no longer `always`" % k)
@@ -883,6 +899,26 @@ def c06_pure():
           "hev1 -> hvc1 retag is allowed")
     check(par.meta_parity({"Track1:HandlerType": "vide", "Track1:CompressorID": "hev1"},
                           {"Track1:HandlerType": "vide", "Track1:CompressorID": "hvc1"}, {})[0], "codec fourcc change without a reason fails")
+    # 4b. #671: XMPToolkit writer stamp may change and is logged; every other XMP tag still fails
+    xin = {XMP_WRITER_STAMP: "Image::ExifTool 12.87", "XMP-exif:DateTimeOriginal": "2020:01:02 03:04:05",
+           "XMP-xmp:CreateDate": "2020:01:02 03:04:05", "XMP-dc:Description": "synthetic"}
+    xout = dict(xin, **{XMP_WRITER_STAMP: "Image::ExifTool 13.68"})
+    allowed = []
+    xf, _ = par.meta_parity(xin, xout, {}, None, allowed_changes=allowed)
+    check(xf == [], "XMPToolkit writer stamp change is allowlisted: %s" % xf)
+    check(allowed == [{"tag": XMP_WRITER_STAMP, "old": "Image::ExifTool 12.87", "new": "Image::ExifTool 13.68"}],
+          "XMPToolkit old/new is logged as an allowed difference: %s" % allowed)
+    allowed = []
+    check(par.meta_parity(xin, dict(xin), {}, None, allowed_changes=allowed)[0] == [] and allowed == [],
+          "unchanged XMPToolkit is not logged")
+    for k in ("XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate", "XMP-dc:Description"):
+        xf = par.meta_parity(xin, dict(xout, **{k: "1999:01:01 00:00:00"}), {})[0]
+        check(any(k in x for x in xf), "%s change still fails with XMPToolkit allowlisted: %s" % (k, xf))
+    check(par.meta_parity(xin, {k: v for k, v in xin.items() if k != XMP_WRITER_STAMP}, {})[0] == [],
+          "lost XMPToolkit writer stamp is allowed (holds no user content)")
+    check(any("XMP-exif:DateTimeOriginal" in x for x in
+              par.meta_parity(xin, {k: v for k, v in xin.items() if k != "XMP-exif:DateTimeOriginal"}, {})[0]),
+          "lost XMP-exif:DateTimeOriginal still fails")
     # 5. field order on decoded frames, HDR static metadata
     check(par.frame_flag_failures("tt", [(1, 1)] * 5) == [] and par.frame_flag_failures("bb", [(1, 0)] * 5) == [],
           "interlaced frames with the planned polarity pass")
@@ -6123,6 +6159,79 @@ def growth_profile_670_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def xmptoolkit_671_tests():
+    # #671: a source MP4 whose XMP packet was written by an older ExifTool carries the
+    # XMP-x:XMPToolkit writer stamp of that version. When exiftool restores/copies the XMP
+    # (`-tagsFromFile -XMP:all`), it re-serializes the packet with its own version stamp.
+    # The conversion must finish `done` and journal the old/new stamp; a changed XMP user
+    # tag (XMP-exif:DateTimeOriginal) is still rejected end to end.
+    import apply as ap
+    tmp = tempfile.mkdtemp(prefix="mconv-671-")
+    try:
+        lib = os.path.join(tmp, "lib")
+        src = os.path.join(lib, "oldxmp.mp4")
+        make(src, ["-c:v", "mpeg4"], d=1)  # E1 re-encode (like Takeout VP9 -> HEVC)
+        xmp_tags = {"XMP-dc:Description": "synthetic",
+                    "XMP-exif:DateTimeOriginal": "2020:01:02 03:04:05",
+                    "XMP-xmp:CreateDate": "2020:01:02 03:04:05",
+                    "XMP-x:XMPToolkit": "Image::ExifTool 12.87"}
+        sh(["exiftool", "-q", "-overwrite_original"] +
+           ["-%s=%s" % (k, v) for k, v in xmp_tags.items()] + [src])
+        old(src)
+        check(exif(src).get("XMP-x:XMPToolkit") == "Image::ExifTool 12.87",
+              "#671 fixture: source XMPToolkit holds the old writer version")
+        pd = os.path.join(tmp, "plan")
+        plan = scan([lib], pd, "--cache", "")
+        it = plan["items"][0]
+        check((it["class"], it["rule"]) == ("reencode", "E1"),
+              "#671 fixture classified as E1 re-encode: %s/%s" % (it["class"], it["rule"]))
+        r = run_apply(pd, "--apply")
+        j = journal(pd)[-1]
+        check(r.returncode == 0 and j.get("status") == "done",
+              "#671 old XMPToolkit converts with done (not rejected): rc=%s %s"
+              % (r.returncode, j.get("failures") or j.get("reason")))
+        tgt = os.path.join(lib, it["target"])
+        m = exif(tgt)
+        cur = "Image::ExifTool " + sh(["exiftool", "-ver"]).stdout.strip()
+        check(m.get("XMP-x:XMPToolkit") == cur and cur != "Image::ExifTool 12.87",
+              "#671 output carries the installed ExifTool writer stamp: %r (want %r)"
+              % (m.get("XMP-x:XMPToolkit"), cur))
+        for k, v in xmp_tags.items():
+            if k != "XMP-x:XMPToolkit":
+                check(m.get(k) == v, "#671 XMP preserved: %s = %r (got %r)" % (k, v, m.get(k)))
+        logged = [e for e in (j.get("tags_allowed") or []) if e.get("tag") == "XMP-x:XMPToolkit"]
+        check(logged == [{"tag": "XMP-x:XMPToolkit", "old": "Image::ExifTool 12.87", "new": cur}],
+              "#671 XMPToolkit old/new logged in the journal: %s" % (j.get("tags_allowed") or [])[:10])
+        check((j.get("verdicts") or {}).get("parity") == "PASS",
+              "#671 parity verdict PASS: %s" % j.get("verdicts"))
+
+        # negative end-to-end: changing XMP-exif:DateTimeOriginal in the output is still FAIL
+        lib2 = os.path.join(tmp, "lib2")
+        src2 = os.path.join(lib2, "datechange.mp4")
+        make(src2, ["-c:v", "mpeg4"], d=1)
+        sh(["exiftool", "-q", "-overwrite_original"] +
+           ["-%s=%s" % (k, v) for k, v in xmp_tags.items()] + [src2])
+        old(src2)
+        pd2 = os.path.join(tmp, "plan2")
+        scan([lib2], pd2, "--cache", "")
+
+        def change_date(t):
+            sh(["exiftool", "-q", "-overwrite_original",
+                "-XMP-exif:DateTimeOriginal=1999:01:01 00:00:00", t], ok=False)
+
+        ap.HOOKS["after_restore"] = change_date
+        try:
+            rc = ap.main([pd2, "--apply"])
+        finally:
+            ap.HOOKS["after_restore"] = None
+        j2 = journal(pd2)[-1]
+        check(rc == 1 and j2.get("status") == "rejected"
+              and any("XMP-exif:DateTimeOriginal" in f for f in j2.get("failures", [])),
+              "#671 changed XMP-exif:DateTimeOriginal still rejects: %s" % (j2.get("failures"),))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def abbrev_287_tests():
     # #287: an abbreviated flag exits 2, never expands to the real flag
     # (argparse allow_abbrev=False). Parsing fails before any file is
@@ -6160,6 +6269,7 @@ if __name__ == "__main__":
         c04_real()
         growth_forecast_597_tests()
         growth_profile_670_tests()
+        xmptoolkit_671_tests()
         hwaccel_tests()
         cprog_tests()
         xresume_tests()

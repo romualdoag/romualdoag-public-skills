@@ -4,10 +4,13 @@
 # exist only in the output are logged, never a failure. Everything NOT listed here must match exactly.
 # conditions: always | padded | container_changed | zero_date | duration | transcoded | retagged | lavf
 #   | und_language | linux_only | handler_default | meta_box; "a|b" means either condition. `always` is reserved for
-#   file-system/byte-layout facts and muxer/encoder statistics that hold no user-authored content.
+#   file-system/byte-layout facts and muxer/encoder statistics that hold no user-authored content (plus the
+#   exact XMP writer stamp below).
 # Reviewed in card C06 (L tier); the reason of every row is in metadata.md. NEVER listed (guard test in
 # tests/run_tests.py): Keys/XMP/ItemList/UserData user tags, CreateDate, GPS, rotation, camera make/model,
 # ContentIdentifier, titles/descriptions/keywords. Chapters, languages and dispositions are ffprobe checks.
+# Single named exception (#671): the exact `XMP-x:XMPToolkit` writer stamp (ExifTool version that
+# re-serialized the packet), condition always; every other XMP tag and any XMP* pattern stay forbidden.
 SourceFile	always	path of the file under inspection
 System:FileName	always	temp name vs final name
 System:Directory	always	same folder, different spelling is not a loss
@@ -60,6 +63,7 @@ Track*:AudioFormat	transcoded	codec fourcc of a transcoded audio track
 Track*:AudioBitsPerSample	transcoded	sample size of a transcoded audio track
 Track*:VideoFieldOrder	transcoded	fiel atom of a re-encoded track; field order is checked on stream AND decoded frames
 UserData:SoftwareVersion	lavf	only when the source value starts with Lavf
+XMP-x:XMPToolkit	always	XMP writer stamp: ExifTool rewrites it with its own version when it re-serializes the packet; holds no user content
 System:FileCreateDate	linux_only	birth time cannot be set on Linux
 Composite:ImageSize	padded	planned 1 px padding to an even size (stream parity checks the size)
 Composite:Megapixels	padded	same

@@ -1,6 +1,6 @@
 {
   "name": "media-consolidate",
-  "version": "2.0.15",
+  "version": "2.0.16",
   "description": "Consolidate photo/video dumps into one library by running repair, dedup, organize, sensitive, optional opt-in declutter (--with-declutter) and convert last, with a user checkpoint before every stage. Convert runs after sensitive/declutter so quarantined files are never encoded; .nsfw markers and prior sensitive/declutter results are kept. Strict reverse undo (convert -> declutter -> sensitive -> organize -> dedup -> repair); old-order state refused; deletes only after an explicit choice + token.",
   "author": {
     "name": "romualdoag",

@@ -1492,7 +1492,9 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
                     "video_retagged": item["class"] == "remux" and sv.get("codec_tag_string") in ("hev1", "avc3"),
                     "audio_transcoded": any(cl.audio_action(x, st) != "copy" for x in auds),
                     "src_foreign": str(src_meta.get("File:FileType", "")).upper() not in QT_FAMILY}
-            mfails, added = par.meta_parity(src_meta, out_meta, mctx, ctx["allowlist"])
+            allowed_changes = []
+            mfails, added = par.meta_parity(src_meta, out_meta, mctx, ctx["allowlist"],
+                                            allowed_changes=allowed_changes)
             side_fails, side_done = extract_sidecars(ctx, src, sp, side, times) if side else ([], [])
         with _phase(prog_on, "apply %s apple-gate" % item["id"]):
             apple = apple_check(tmp, _hooks(ctx))
@@ -1536,7 +1538,7 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
                                   "quality": q["status"] if q["status"] != "not_run" else "skipped (%s)" % q["messages"][0]},
                      "apple_playable_detail": apple["detail"],
                      "metrics": qm, "warnings": warnings, "times": tstat,
-                     "tags_added": added[:50]})
+                     "tags_added": added[:50], "tags_allowed": allowed_changes[:50]})
         if failures:
             return dict(base, status="rejected", failures=failures)
         with _phase(prog_on, "apply %s commit" % item["id"]):

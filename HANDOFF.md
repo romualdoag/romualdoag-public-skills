@@ -1,4 +1,4 @@
-# HANDOFF - START HERE (state as of 2026-12-26, main f72bad27)
+# HANDOFF - START HERE (state as of 2026-12-26, main 2a352438)
 
 Any agent/model: read this file, then `AGENTS.md` (contract), `plan/DECISIONS.md` (every user
 decision, do not re-ask), `plan/ROADMAP.md` (path to release and post-backlog), `plan/PITFALLS.md` (mistakes already
@@ -13,6 +13,18 @@ Goal: portable Agent Skills (open `SKILL.md` format) that consolidate several pe
 libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups) into one
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
+
+**Release 2.0.16 (2026-12-26):** all seven skills are at 2.0.16. **#671**
+(media-convert): the metadata parity allowlist accepts the exact
+`XMP-x:XMPToolkit` writer stamp (`always`; ExifTool rewrites its version when
+it re-serializes the XMP packet, holds no user content), documented in
+`references/metadata.md`; allowlisted tag differences are logged in the journal
+(`tags_allowed`, old/new) and items with XMP from an older ExifTool finish
+`done`. The guard test only admits that exact name (never `XMP*`); every other
+XMP tag (`XMP-exif:DateTimeOriginal`, `XMP-xmp:CreateDate`, ...) still FAILS on
+a change, covered by pure and synthetic end-to-end tests. Gates: convert suite,
+check_repo, sync_shared --check, evals/check.sh, privacy grep, `claude plugin
+validate`.
 
 **Release 2.0.15 (2026-12-26):** all seven skills are at 2.0.15. **#670**
 (media-convert): growth forecast factors are keyed by (source codec, target

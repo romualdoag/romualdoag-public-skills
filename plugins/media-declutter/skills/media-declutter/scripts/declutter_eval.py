@@ -55,7 +55,7 @@ sys.path.insert(0, HERE)
 import declutter_phash as phash  # noqa: E402
 import medialib as ml  # noqa: E402
 
-VERSION = "2.0.15"
+VERSION = "2.0.16"
 LABELS_HEADER = ["path", "label", "class", "subclass", "reasons"]
 LABEL_KEEP = "keep"
 LABEL_JUNK = "junk"

@@ -30,7 +30,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 import clip_origin as co  # noqa: E402
 
-VERSION = "2.0.15"
+VERSION = "2.0.16"
 FF_BASE = ["-nostdin", "-hide_banner", "-v", "info"]
 PROBE_TIMEOUT_S = 180
 OCR_TIMEOUT_S = 60

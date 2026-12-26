@@ -145,9 +145,11 @@ def condition_ok(cond, key, sval, oval, ctx):
     return False
 
 
-def meta_parity(src_meta, out_meta, ctx, allowlist=None):
+def meta_parity(src_meta, out_meta, ctx, allowlist=None, allowed_changes=None):
     """Return (failures, info). ctx keys: container_changed, duration_tol, video_transcoded,
-    audio_transcoded, src_foreign (source container is not QuickTime family)."""
+    audio_transcoded, src_foreign (source container is not QuickTime family).
+    When `allowed_changes` is a list, every allowlisted source-tag difference is appended to it
+    as {"tag": key, "old": source value, "new": output value} (journal information, never a failure)."""
     allow = allowlist if allowlist is not None else load_allowlist()
     s, o = normalise(src_meta), normalise(out_meta)
     ctx = dict(ctx, src_create_date=src_meta.get("QuickTime:CreateDate"))
@@ -161,6 +163,8 @@ def meta_parity(src_meta, out_meta, ctx, allowlist=None):
                 continue
         rows = [r for r in allow if fnmatch.fnmatchcase(key, r[0])]
         if any(condition_ok(r[1], key, s[key], o.get(key), ctx) for r in rows):
+            if allowed_changes is not None and (key not in o or not values_equal(s[key], o[key], key)):
+                allowed_changes.append({"tag": key, "old": s[key], "new": o.get(key)})
             continue
         if key not in o:
             fails.append("tag lost: %s = %r" % (key, s[key]))
