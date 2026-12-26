@@ -1,4 +1,4 @@
-# HANDOFF - START HERE (state as of 2026-12-20, main 54de303)
+# HANDOFF - START HERE (state as of 2026-12-26, main f72bad27)
 
 Any agent/model: read this file, then `AGENTS.md` (contract), `plan/DECISIONS.md` (every user
 decision, do not re-ask), `plan/ROADMAP.md` (path to release and post-backlog), `plan/PITFALLS.md` (mistakes already
@@ -13,6 +13,19 @@ Goal: portable Agent Skills (open `SKILL.md` format) that consolidate several pe
 libraries (Apple Photos exports with `.xmp`, iCloud, Google Takeout, old backups) into one
 deduplicated, correctly dated, screened and standardised library. Repo is PUBLIC:
 github.com/romualdoag/romualdoag-public-skills.
+
+**Release 2.0.15 (2026-12-26):** all seven skills are at 2.0.15. **#670**
+(media-convert): growth forecast factors are keyed by (source codec, target
+profile) — compat/H.264 unchanged; `vp9->hevc` and `av1->hevc` calibrated on
+the #597 synthetic suite (pairwise HEVC/H.264 ratio medians 0.88/0.94; method
+and ranges in `references/quality.md`). `--profile hevc` scans report
+HEVC-specific growth; `summary.txt`/`report.html`/dry-run add
+`tip: --profile hevc (Apple-native) forecasts ~X.Xx, ~N rejections` with the
+trade-off when compat rejection risk is high (>20%) and HEVC lowers it (never
+when already hevc or risk low; default stays compat). `media-consolidate`/
+`space_plan.py` resolve per-profile (`codec@hevc` in mixed plans) and surface
+the stored tip. Gates: convert + consolidate suites, check_repo, sync_shared
+--check, evals/check.sh, privacy grep, `claude plugin validate`.
 
 **Release 2.0.14 (2026-12-24):** all seven skills are at 2.0.14. **#667**
 (media-consolidate): convert now runs LAST — `intake -> repair -> dedup ->

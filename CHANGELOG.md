@@ -1,5 +1,17 @@
 # Changelog
 
+## [2.0.15] - 2026-12-26
+
+### media-convert — growth forecast per target profile + HEVC suggestion (#670)
+
+- Growth forecast factors are now keyed by `(source codec, target profile)`: the compat/H.264 table is unchanged; the new HEVC table calibrates `vp9->hevc` (1.8x, range 1.1-2.7x, 51% >2x) and `av1->hevc` (1.6x, range 1.1-2.4x, 23% >2x) on the #597 synthetic suite (libx265 CRF 20 vs libx264 CRF 17/18; paired HEVC/H.264 median ratio 0.88 for VP9 and 0.94 for AV1). Mixed plans report non-default target profiles as `codec@hevc`; hwaccel keeps its 1.2 multiplier for both profiles.
+- `--profile hevc` scans of VP9/AV1 sources now print HEVC-specific forecast factors/ranges instead of the H.264 ones; `profile: hevc` marks the stored forecast and pre-#670 HEVC plans recompute it.
+- When a compat plan's forecast rejection share is high (>20%) and the HEVC forecast lowers it, `summary.txt`, `report.html` and `apply.py --dry-run` add `tip: --profile hevc (Apple-native) forecasts ~X.Xx, ~N rejections` with the trade-off (less universal outside Apple devices/older players; HEVC CRF quality policy unchanged; low-confidence 5 s synthetic estimate). The formatted line is stored in `growth_forecast.hevc_tip.line` so consolidate/space_plan print the same text; older compat plans without the field print no tip in any tool. The tip is omitted when already `hevc` or risk is low; the default stays `compat`.
+- Low-risk compat plans keep the legacy `growth_forecast` key set and summary output byte-identical (golden fixture); `media-consolidate`/`space_plan.py` resolve forecasts per profile (including `codec@hevc` mixed entries) and surface the stored HEVC tip.
+- Docs: `references/quality.md` "Size growth forecast" documents the per-profile tables, calibration method/ranges and the tip; SPEC/SKILL/storage notes and consolidate SPEC/stages updated.
+- Tests: media-convert `growth_profile_670_tests` (VP9 compat/hevc scans, HEVC apply ratio within range, tip in summary/report/dry-run, no tip on hevc/low-risk golden, AV1 when libsvtav1 is present) + media-consolidate `test_convert_growth_670` (tip rendering, hevc plan, `codec@hevc` lookup).
+- Version bump: all seven plugins at 2.0.15.
+
 ## [2.0.14] - 2026-12-24
 
 ### media-consolidate — convert runs after sensitive and declutter (#667)

@@ -85,7 +85,10 @@ antes da medição aparecem no `report.html` como `REJECTED`/`REFUSED`/`FAILED: 
 Os limiares (SSIM/PSNR/VMAF, WARN e pisos) são **provisórios** — a auditoria A03 calibra com arquivos
 reais — e vivem nas configurações do plano (`thresholds`, mesma fonte do relatório); a referência é
 [`references/quality.md`](skills/media-convert/references/quality.md). Reencode maior que a fonte
-ganha o aviso `size_grew` (até 2x; acima disso só com `--accept-growth`). Detalhes também na tabela
+ganha o aviso `size_grew` (até 2x; acima disso só com `--accept-growth`). O forecast de crescimento
+é por (codec de origem, perfil de destino): `--profile hevc` mostra o forecast HEVC de VP9/AV1, e
+quando o risco de rejeição do `compat` é alto e o HEVC reduz, summary/report/dry-run sugerem
+`--profile hevc` com o trade-off (default segue `compat`). Detalhes também na tabela
 de decisão [`references/decision-table.md`](skills/media-convert/references/decision-table.md).
 
 Testes: `python3 -I plugins/media-convert/tests/run_tests.py` (somente arquivos sintéticos).

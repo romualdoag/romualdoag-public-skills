@@ -5,9 +5,11 @@ Skill portável (Agent Skills / `SKILL.md`) que consolida várias pastas
 única biblioteca `DESTINO/AAAA/AAAA-MM-DD_HHMMSS.ext`, rodando as skills irmãs
 numa ordem fixa com uma parada para você aprovar antes de cada etapa.
 
-**Estado (2.0.14):** pipeline completo (init, doctor, scan, dry-run com token, apply,
+**Estado (2.0.15):** pipeline completo (init, doctor, scan, dry-run com token, apply,
 report e undo global), com estágio opcional de declutter (`--with-declutter`,
-depois de sensitive e antes de convert; desligado por padrão) e testes sintéticos.
+depois de sensitive e antes de convert; desligado por padrão), forecast de convert por
+perfil de destino (o `--profile hevc` chega ao scan irmão e o tip de HEVC do plano aparece no
+dry-run) e testes sintéticos.
 
 > English: one entry point that consolidates photo/video dumps into a single
 > deduplicated, correctly dated library. Repair -> dedup -> organize ->

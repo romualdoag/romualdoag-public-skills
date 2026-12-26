@@ -67,7 +67,7 @@ from collections import namedtuple
 from concurrent.futures import ThreadPoolExecutor
 
 TOOL = "media-consolidate"
-VERSION = "2.0.14"
+VERSION = "2.0.15"
 SCHEMA = 1
 # vendored shared helpers (tools/sync_shared.py keeps the copy identical to
 # shared/medialib.py); guarded so a missing copy degrades to no progress lines
@@ -1685,10 +1685,10 @@ def _convert_plan_json(state):
 
 
 def _convert_item_forecast(plan, item):
-    """(size, est, low, high) bytes for one convert work item (#597).
+    """(size, est, low, high) bytes for one convert work item (#597/#670).
 
-    Uses the plan's growth_forecast (by source codec) when present; old plans
-    without it keep the source-size estimate (factor 1.0).
+    Uses the plan's growth_forecast (by source codec and target profile) when
+    present; old plans without it keep the source-size estimate (factor 1.0).
     """
     try:
         size = int(item.get("size") or 0)
@@ -1699,9 +1699,15 @@ def _convert_item_forecast(plan, item):
     fc = plan.get("growth_forecast") if isinstance(plan, dict) else None
     codecs = fc.get("codecs") if isinstance(fc, dict) else None
     codec = ((item.get("video") or {}).get("codec_name") or "unknown").lower()
+    plan_profile = ((plan.get("settings") or {}).get("profile")
+                    if isinstance(plan, dict) else None) or "compat"
+    prof = (item.get("profile") or plan_profile).lower()
     ent = None
     if isinstance(codecs, dict):
-        ent = codecs.get(codec) or (fc.get("default") if isinstance(fc, dict) else None)
+        if prof != str(plan_profile).lower():
+            ent = codecs.get("%s@%s" % (codec, prof))
+        if ent is None:
+            ent = codecs.get(codec) or (fc.get("default") if isinstance(fc, dict) else None)
     if not isinstance(ent, dict):
         ent = {"factor": 1.0, "low": 1.0, "high": 1.0}
     return {"size": size,
@@ -1746,6 +1752,21 @@ def convert_growth_lines(plan, accept_growth=False, skip_growth_risk=False):
         lines.append("convert growth guard (>%.1fx): ~%d of %d re-encode item(s) estimated to be rejected "
                      "(estimate; up to %d could exceed %.1fx); --accept-growth applies them, "
                      "--skip-growth-risk skips them, or skip the stage" % (gr, exp, n, risk, gr))
+    plan_profile = ((plan.get("settings") or {}).get("profile")
+                    if isinstance(plan, dict) else None) or "compat"
+    uncal = []
+    for key in sorted(fc.get("codecs") or {}):
+        base_codec, _, target = key.partition("@")
+        target = target or str(plan_profile).lower()
+        if target == "hevc" and base_codec not in ("vp9", "av1"):
+            uncal.append(base_codec)
+    if uncal:
+        lines.append("  note: no HEVC calibration for %s; compat factors used as a "
+                     "conservative fallback" % ", ".join(sorted(set(uncal))))
+    tip = fc.get("hevc_tip") if isinstance(fc, dict) else None
+    line = tip.get("line") if isinstance(tip, dict) else None
+    if isinstance(line, str) and line:
+        lines.append(line)
     return lines
 
 

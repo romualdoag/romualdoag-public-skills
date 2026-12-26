@@ -48,7 +48,7 @@ sys.path.insert(0, HERE)
 import medialib as ml  # noqa: E402
 import social_stamp as stamp  # noqa: E402
 
-VERSION = "2.0.14"
+VERSION = "2.0.15"
 DEFAULT_REGISTRY = os.path.join(HERE, "social_bakeoff_models.json")
 DEFAULT_CATALOG = os.path.normpath(
     os.path.join(HERE, os.pardir, "references", "social_stamps.json"))

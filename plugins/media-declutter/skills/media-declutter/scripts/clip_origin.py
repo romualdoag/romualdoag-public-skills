@@ -24,7 +24,7 @@ Thresholds are uncalibrated until DECLUTTER-EVAL (#636) measures them.
 import re
 import unicodedata
 
-VERSION = "2.0.14"
+VERSION = "2.0.15"
 
 # Uncalibrated structural thresholds (synthetic smoke fixtures only).
 STATIC_FREEZE_RATIO_MIN = 0.85

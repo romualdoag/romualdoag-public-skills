@@ -297,11 +297,15 @@ The number is policy, tunable with `--min-saving 0.10`, and recorded in plan.jso
 
 ### 3.1 Growth forecast (scan and dry-run)
 
-`scan.py` records `plan.growth_forecast` (per source codec point factor, low/high range, estimated
+`scan.py` records `plan.growth_forecast` (per source codec and target profile point factor, low/high range, estimated
 output bytes, net range and expected >2.0x rejections; factors/limits in `references/quality.md`).
 `summary.txt`/`report.html` print the per-codec estimate, the net target range labelled as an
 estimate (never a bare "frees space") and the growth-guard rejection risk; `apply.py --dry-run`
-prints the same block before apply. `--accept-growth` applies items above 2.0x instead of rejecting
+prints the same block before apply. When the compat forecast rejection share is high (>20%) and a
+`--profile hevc` forecast would lower it, the summary/report/dry-run add a `tip: --profile hevc
+(Apple-native) forecasts ~X.Xx, ~N rejections` line with the trade-off (less universal outside
+Apple devices/older players); the line is omitted when already `hevc` or risk is low, and the
+default stays `compat`. `--accept-growth` applies items above 2.0x instead of rejecting
 them; `--skip-growth-risk` skips E1 items whose forecast range may exceed 2.0x before encoding
 (they stay untouched and pending; conflicts with `--accept-growth`, exit 2). `--hwaccel` other than
 `off` scales the forecast by 1.2 (NVENC field median 2.4x vs CPU ~2.0x).
