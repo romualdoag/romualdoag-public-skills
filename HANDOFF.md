@@ -18,7 +18,7 @@ github.com/romualdoag/romualdoag-public-skills.
 (media-convert): the metadata parity allowlist accepts the exact
 `XMP-x:XMPToolkit` writer stamp (`always`; ExifTool rewrites its version when
 it re-serializes the XMP packet, holds no user content), documented in
-`references/metadata.md`; allowlisted tag differences are logged in the journal
+`references/metadata.md`; the differing writer stamp is logged in the journal
 (`tags_allowed`, old/new) and items with XMP from an older ExifTool finish
 `done`. The guard test only admits that exact name (never `XMP*`); every other
 XMP tag (`XMP-exif:DateTimeOriginal`, `XMP-xmp:CreateDate`, ...) still FAILS on

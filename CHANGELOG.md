@@ -5,7 +5,7 @@
 ### media-convert — parity accepts the XMPToolkit writer stamp (#671)
 
 - `XMP-x:XMPToolkit` (the ExifTool version that serialized the XMP packet) is allowlisted with condition `always` and the reason "XMP writer stamp: ExifTool rewrites it with its own version when it re-serializes the packet; holds no user content" (`references/parity-allowlist.tsv`, documented in `references/metadata.md`). On a real Takeout VP9 -> `--profile hevc` run, items whose XMP came from an older ExifTool were rejected only because ExifTool 13.68 rewrote the stamp from 12.87 while every XMP date and description stayed identical; such items now finish `done`.
-- Allowlisted tag differences (old -> new) are logged in the journal as information (`tags_allowed`, e.g. the old/new XMPToolkit stamp), never a failure.
+- A differing `XMP-x:XMPToolkit` writer stamp (old -> new) is logged in the journal as information (`tags_allowed`), never a failure; path/layout statistics are not logged there to avoid noise.
 - Guard test: the only XMP row allowed is the exact named `XMP-x:XMPToolkit` (never `XMP*` or any other XMP tag/pattern); `XMP-exif:DateTimeOriginal`, `XMP-xmp:CreateDate` and every other XMP tag remain strictly compared, and a change still FAILS (pure and end-to-end tests). `SPEC.md` allowlist notes updated.
 - Tests: media-convert `c06_pure` guard/pure checks and `xmptoolkit_671_tests` (synthetic MP4 with an older `XMPToolkit` converts `done`, stamp becomes the installed ExifTool version, old/new is journaled, a changed `XMP-exif:DateTimeOriginal` is still rejected).
 - Version bump: all seven plugins at 2.0.16.

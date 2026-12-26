@@ -1538,7 +1538,7 @@ def run_item(ctx, item, base, src, target, tmp, backup, side=()):
                                   "quality": q["status"] if q["status"] != "not_run" else "skipped (%s)" % q["messages"][0]},
                      "apple_playable_detail": apple["detail"],
                      "metrics": qm, "warnings": warnings, "times": tstat,
-                     "tags_added": added[:50], "tags_allowed": allowed_changes[:50]})
+                     "tags_added": added[:50], "tags_allowed": allowed_changes})
         if failures:
             return dict(base, status="rejected", failures=failures)
         with _phase(prog_on, "apply %s commit" % item["id"]):

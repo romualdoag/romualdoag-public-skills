@@ -95,9 +95,9 @@ Every row and its reason:
 | `Composite:ImageSize`, `Composite:Megapixels`, `Track*:ImageWidth/Height`, `Track*:SourceImageWidth/Height` | padded | planned 1 px padding to an even size (stream parity checks the exact size) |
 
 Output-only tags (`Keys:Encoder`, `Keys:CreationTime`, `Keys:Location`, `UserData:Encoder`...) are logged in the
-journal (`tags_added`), never a failure: they add information and lose none. Allowlisted tag differences are also
-logged as information in the journal (`tags_allowed`: a list of `{"tag", "old", "new"}` entries); in practice the
-only XMP entry is `XMP-x:XMPToolkit` moving to the installed ExifTool version.
+journal (`tags_added`), never a failure: they add information and lose none. A differing `XMP-x:XMPToolkit` writer
+stamp is also logged as information in the journal (`tags_allowed`: a list of `{"tag", "old", "new"}` entries,
+old ExifTool version -> installed ExifTool version); path/layout statistics are not logged to avoid noise.
 
 ## Bitmap subtitles (`--extract-bitmap-subs`, rule V3 waived)
 

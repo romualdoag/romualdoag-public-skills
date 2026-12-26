@@ -352,8 +352,9 @@ References: exiftool `-tagsFromFile` [E1], FAQ on file dates [E2], QuickTime tag
 
 1. **Tags.** `meta` of SRC versus TMP. Every tag in SRC must exist in TMP with an equal
    value unless an allowlist row matches. Tags added in TMP are only logged, unless they are
-   listed as forbidden additions (none in v1). Allowlisted differences are logged in the journal
-   as information (`tags_allowed`, old and new value), never a failure.
+   listed as forbidden additions (none in v1). The allowlisted `XMP-x:XMPToolkit` writer-stamp
+   difference is logged in the journal as information (`tags_allowed`, old and new value), never a
+   failure.
 2. **Track groups.** These are matched by `(HandlerType, index within that handler type)`,
    not by `TrackN`, because track numbers shift when streams are reordered.
 3. **Streams (ffprobe, exiftool cannot see these).**

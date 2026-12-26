@@ -911,6 +911,13 @@ def c06_pure():
     allowed = []
     check(par.meta_parity(xin, dict(xin), {}, None, allowed_changes=allowed)[0] == [] and allowed == [],
           "unchanged XMPToolkit is not logged")
+    # only the writer stamp is logged: path/layout allowlisted rows differ every time and stay out
+    osrc = dict(xin, **{"SourceFile": "/old/a.mp4", "System:FileName": "a.mp4", "QuickTime:MajorBrand": "qt  "})
+    oout = dict(xout, **{"SourceFile": "/new/b.mp4", "System:FileName": "b.mp4", "QuickTime:MajorBrand": "isom"})
+    allowed = []
+    check(par.meta_parity(osrc, oout, {}, None, allowed_changes=allowed)[0] == []
+          and allowed == [{"tag": XMP_WRITER_STAMP, "old": "Image::ExifTool 12.87", "new": "Image::ExifTool 13.68"}],
+          "only the XMPToolkit stamp is logged, not path/statistic allowlist rows: %s" % allowed)
     for k in ("XMP-exif:DateTimeOriginal", "XMP-xmp:CreateDate", "XMP-dc:Description"):
         xf = par.meta_parity(xin, dict(xout, **{k: "1999:01:01 00:00:00"}), {})[0]
         check(any(k in x for x in xf), "%s change still fails with XMPToolkit allowlisted: %s" % (k, xf))
