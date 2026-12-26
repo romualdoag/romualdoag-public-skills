@@ -65,9 +65,15 @@ def _growth_entry(plan, item):
     fc = plan.get("growth_forecast") if isinstance(plan, dict) else None
     codecs = fc.get("codecs") if isinstance(fc, dict) else None
     codec = ((item.get("video") or {}).get("codec_name") or "unknown").lower()
+    plan_profile = ((plan.get("settings") or {}).get("profile")
+                    if isinstance(plan, dict) else None) or "compat"
+    prof = (item.get("profile") or plan_profile).lower()
     ent = None
     if isinstance(codecs, dict):
-        ent = codecs.get(codec) or (fc.get("default") if isinstance(fc, dict) else None)
+        if prof != str(plan_profile).lower():
+            ent = codecs.get("%s@%s" % (codec, prof))
+        if ent is None:
+            ent = codecs.get(codec) or (fc.get("default") if isinstance(fc, dict) else None)
     if not isinstance(ent, dict):
         ent = {"factor": 1.0, "low": 1.0, "high": 1.0}
     return (float(ent.get("factor", 1.0)), float(ent.get("low", 1.0)),
@@ -429,6 +435,10 @@ def main(argv=None):
                   "(estimate); --accept-growth applies them, --skip-growth-risk skips them, "
                   "or skip the stage"
                   % (fc.get("reject_expected", 0), fc.get("reject_candidates", 0)))
+        tip = fc.get("hevc_tip") if isinstance(fc, dict) else None
+        line = tip.get("line") if isinstance(tip, dict) else None
+        if isinstance(line, str) and line:
+            print(line)
     totals = need.need()
     short = []
     if not totals:

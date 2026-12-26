@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+), ffmpeg + ffprobe (libx264; libx265 recommended) and exiftool. scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.14"
+  version: "2.0.15"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -164,7 +164,7 @@ passed), and the metadata parity gate
 stream, language, chapter or rotation is a FAIL. File mtime and (macOS) birth time are restored; on Linux birth time
 cannot be set and is reported as skipped.
 
-The scan summary (`summary.txt`/`report.html`) forecasts space: same-volume backup = sum of estimated outputs (per-source-codec growth forecast: estimate with a range, not a guarantee) + biggest temp; other-volume backup = originals there (+ biggest temp on target); it shows the space after release with the range and the growth-guard rejection risk/options (`references/storage-batching.md`, `references/quality.md`).
+The scan summary (`summary.txt`/`report.html`) forecasts space: same-volume backup = sum of estimated outputs (per-source-codec/target-profile growth forecast: estimate with a range, not a guarantee) + biggest temp; other-volume backup = originals there (+ biggest temp on target); it shows the space after release with the range and the growth-guard rejection risk/options, and suggests `--profile hevc` when the compat rejection forecast is high and HEVC would lower it (`references/storage-batching.md`, `references/quality.md`).
 
 ## Exit codes
 

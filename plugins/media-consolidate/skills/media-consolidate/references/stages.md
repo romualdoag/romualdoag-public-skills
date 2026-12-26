@@ -269,19 +269,22 @@ remains the sibling's `1`).
 Why a probe costs seconds per file: each video runs ffprobe metadata, a
 full-file packet PTS scan, a SHA-256 over the file, and for some rules a full
 `ffmpeg -f null` decode; `--jobs N` overlaps those processes across cores/I/O.
-Growth forecast (#597): media-convert's plan records `growth_forecast` by
-source codec (point factor, range, estimated output GiB and expected >2.0x
-rejections). `scan`/`rescan convert --hwaccel VALUE` forwards `--hwaccel` to
+Growth forecast (#597/#670): media-convert's plan records `growth_forecast` by
+source codec and target profile (point factor, range, estimated output GiB
+and expected >2.0x rejections; `--profile hevc` scans get HEVC-specific
+factors). `scan`/`rescan convert --hwaccel VALUE` forwards `--hwaccel` to
 the sibling scan, and `dry-run/apply convert` forwards `--accept-growth`,
 `--skip-growth-risk` and `--hwaccel` to media-convert's apply (recorded in
 `dry_run_opts`, reused on apply; `--accept-growth`/`--skip-growth-risk` are
-refused on scan with exit 2). The dry-run prints the per-codec estimate/range
-and the growth-guard risk on stdout and in `dryrun.txt`; the stage question
+refused on scan with exit 2). The dry-run prints the per-codec estimate/range,
+the growth-guard risk and the HEVC suggestion tip stored by the scan on stdout
+and in `dryrun.txt`; the stage question
 shows those numbers and asks whether to accept the defaults, accept growth
 (`--accept-growth`), skip the items that would grow (`--skip-growth-risk`), or
 skip the convert stage (`skip convert --reason ...`). `space_forecast` and
-`space_plan.py` use the forecast for the output estimate (range and rejection
-risk; old plans without it keep the source-size fallback).
+`space_plan.py` use the forecast (resolving `codec@profile` entries in mixed
+plans) for the output estimate (range, rejection risk and tip; old plans
+without it keep the source-size fallback).
 Hybrid CPU/GPU (#598): `scan`/`rescan convert --hwaccel hybrid` records the
 mode in the plan settings (forecast line states the GPU size/quality trade-off,
 NVENC median 2.4x vs CPU ~2.0x); `dry-run/apply convert --hwaccel hybrid

@@ -47,7 +47,7 @@ sys.path.insert(0, HERE)
 import learn_core as lc  # noqa: E402
 import medialib as ml  # noqa: E402
 
-VERSION = "2.0.14"
+VERSION = "2.0.15"
 SCHEMA = 1
 TOOL = "media-declutter-learn-review"
 EMBEDDING_VERSION = "declutter-row-v1"

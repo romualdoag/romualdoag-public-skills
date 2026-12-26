@@ -2441,7 +2441,8 @@ def main(argv=None):
         # the >2.0x growth guard; they stay untouched and pending for a later
         # run (--accept-growth or without this flag).
         fc = sc.ensure_growth_forecast(plan)
-        skipped = [i for i in todo if sc.growth_risk_item(i, fc)]
+        plan_profile = (plan.get("settings") or {}).get("profile") or "compat"
+        skipped = [i for i in todo if sc.growth_risk_item(i, fc, plan_profile)]
         if skipped:
             skip_ids = {i["id"] for i in skipped}
             todo = [i for i in todo if i["id"] not in skip_ids]

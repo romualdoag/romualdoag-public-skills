@@ -4470,6 +4470,90 @@ def test_decode_false_positive_571(base):
           "#571 shareable report has no filenames")
 
 
+def test_convert_growth_670(base):
+    """#670: per-profile convert forecast + HEVC tip surface in consolidate/space_plan."""
+    import consolidate as cmod
+    import space_plan as spmod
+    plan = {
+        "settings": {"profile": "compat", "crf_hevc": 20, "output": "replace"},
+        "items": [],
+        "roots": [],
+        "growth_forecast": {
+            "estimate": True, "guard_ratio": 2.0, "hwaccel": "off",
+            "codecs": {"vp9": {"factor": 2.0, "low": 1.3, "high": 3.1,
+                               "reject_share": 0.575, "items": 10, "src_bytes": 1000,
+                               "out_bytes": 2000, "low_bytes": 1300, "high_bytes": 3100,
+                               "reject_expected": 6}},
+            "default": {"factor": 1.0, "low": 0.5, "high": 2.0, "reject_share": 0.05},
+            "items": 10, "reencode_items": 10, "reject_candidates": 10,
+            "reject_at_risk": 10, "reject_expected": 6, "src_bytes": 1000,
+            "output_bytes": 2000, "output_low_bytes": 1300,
+            "output_high_bytes": 3100, "net_bytes": 1000, "net_low_bytes": 300,
+            "net_high_bytes": 2100,
+            "hevc_tip": {"ratio": 1.76, "rejections": 5, "reject_share": 0.51,
+                         "current_reject_share": 0.575,
+                         "line": "tip: --profile hevc (Apple-native) forecasts ~1.8x, "
+                                 "~5 rejections (trade-off: less universal outside Apple "
+                                 "devices/older players; HEVC CRF 20 quality policy "
+                                 "unchanged; low-confidence 5 s synthetic estimate; "
+                                 "rescan with --profile hevc)"},
+        },
+    }
+    lines = cmod.convert_growth_lines(plan)
+    check(any(l.startswith("tip: --profile hevc (Apple-native) forecasts ~1.8x, ~5 rejections")
+              for l in lines),
+          "#670 consolidate dry-run surfaces the HEVC tip from the plan: %r" % lines)
+    check(any("trade-off: less universal outside Apple devices/older players" in l
+              for l in lines),
+          "#670 consolidate tip states the trade-off: %r" % lines)
+    no_tip = json.loads(json.dumps(plan))
+    no_tip["growth_forecast"].pop("hevc_tip", None)
+    check(not any(l.startswith("tip: --profile hevc")
+                  for l in cmod.convert_growth_lines(no_tip)),
+          "#670 pre-#670 plan without hevc_tip prints no tip (matches media-convert)")
+    hplan = json.loads(json.dumps(plan))
+    hplan["settings"]["profile"] = "hevc"
+    hplan["growth_forecast"]["profile"] = "hevc"
+    hplan["growth_forecast"].pop("hevc_tip", None)
+    hplan["growth_forecast"]["codecs"] = {
+        "vp9": {"factor": 1.8, "low": 1.1, "high": 2.7, "reject_share": 0.51,
+                "items": 10, "src_bytes": 1000, "out_bytes": 1800, "low_bytes": 1100,
+                "high_bytes": 2700, "reject_expected": 5}}
+    hlines = cmod.convert_growth_lines(hplan)
+    check(not any(l.startswith("tip: --profile hevc") for l in hlines),
+          "#670 consolidate does not print the HEVC tip on a hevc plan: %r" % hlines)
+    check(any("~1.8x, range 1.1-2.7x" in l for l in hlines),
+          "#670 consolidate hevc plan uses the hevc-specific factors: %r" % hlines)
+    mixed = {
+        "settings": {"profile": "compat"}, "items": [],
+        "growth_forecast": {
+            "codecs": {
+                "vp9": {"factor": 2.0, "low": 1.3, "high": 3.1, "reject_share": 0.575},
+                "vp9@hevc": {"factor": 1.8, "low": 1.1, "high": 2.7,
+                             "reject_share": 0.51}},
+            "default": {"factor": 1.0, "low": 0.5, "high": 2.0, "reject_share": 0.05}},
+    }
+    it_h = {"class": "reencode", "rule": "E1", "profile": "hevc",
+            "video": {"codec_name": "vp9"}, "size": 100}
+    it_c = {"class": "reencode", "rule": "E1", "profile": "compat",
+            "video": {"codec_name": "vp9"}, "size": 100}
+    check(spmod._growth_entry(mixed, it_h)[0] == 1.8
+          and spmod._growth_entry(mixed, it_c)[0] == 2.0,
+          "#670 space_plan resolves the forecast by (codec, target profile)")
+    check(cmod._convert_item_forecast(mixed, it_h)["est"] == 180
+          and cmod._convert_item_forecast(mixed, it_c)["est"] == 200,
+          "#670 consolidate forecast resolves items by target profile")
+    upcal = json.loads(json.dumps(hplan))
+    upcal["growth_forecast"]["codecs"] = {
+        "mpeg4": {"factor": 0.7, "low": 0.3, "high": 1.5, "reject_share": 0.0,
+                  "items": 1, "src_bytes": 100, "out_bytes": 70, "low_bytes": 30,
+                  "high_bytes": 150, "reject_expected": 0}}
+    ulines = cmod.convert_growth_lines(upcal)
+    check(any("no HEVC calibration for mpeg4" in l for l in ulines),
+          "#670 consolidate discloses the compat fallback for unmeasured hevc codecs: %r"
+          % ulines)
+
+
 def test_convert_growth_597(base):
     """#597: convert forecast/risk in scan+dry-run; --accept-growth/--hwaccel forwarded."""
     root = os.path.join(base, "597")
@@ -4531,6 +4615,11 @@ def test_convert_growth_597(base):
     ent = (fc.get("codecs") or {}).get("vp9") or {}
     check(ent.get("factor") == 2.4 and fc.get("reject_candidates") == 1,
           "#597 plan carries the VP9 hwaccel-adjusted forecast (+20%%): %r" % ent)
+    tip = fc.get("hevc_tip") or {}
+    check(isinstance(tip.get("line"), str)
+          and tip["line"].startswith("tip: --profile hevc (Apple-native) forecasts ~2.2x, ~1 rejections"),
+          "#670 real compat VP9 scan stores the HEVC tip (hwaccel 1.8*1.2=2.2x): %r"
+          % tip.get("line"))
     p = con("dry-run", "--state", state, "convert", "--skip-growth-risk", env=env)
     out = (p.stdout or "") + (p.stderr or "")
     check(p.returncode == 0 and "--skip-growth-risk is set" in out
@@ -4540,6 +4629,8 @@ def test_convert_growth_597(base):
                     encoding="utf-8").read()
     check("skipped-growth=1" in skip_dry,
           "#597 dryrun.txt records the skipped forecast-risk item")
+    check("tip: --profile hevc (Apple-native)" in out and "tip: --profile hevc (Apple-native)" in skip_dry,
+          "#670 consolidate dry-run surfaces the stored HEVC tip")
     p = con("dry-run", "--state", state, "convert", "--accept-growth",
             "--hwaccel", "nvenc", env=env)
     out = (p.stdout or "") + (p.stderr or "")
@@ -4892,6 +4983,7 @@ def main():
                    test_convert_jobs_596, test_convert_jobs_plan_identity_596,
                    test_convert_jobs_resume_596,
                    test_convert_growth_597,
+                   test_convert_growth_670,
                    test_repair_backup_575,
                    test_repair_batch_574,
                    test_repair_list_codec_569,

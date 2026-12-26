@@ -5908,6 +5908,221 @@ def growth_forecast_597_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def growth_profile_670_tests():
+    """#670: per-profile growth forecast (HEVC), HEVC tip, untouched compat golden."""
+    tmp = tempfile.mkdtemp(prefix="mconv-670-")
+    try:
+        enc = sh(["ffmpeg", "-hide_banner", "-encoders"]).stdout
+        if " libvpx-vp9 " not in enc or " libx265 " not in enc:
+            print("skip: #670 needs libvpx-vp9 + libx265")
+            return
+        lib = os.path.join(tmp, "lib")
+        os.makedirs(lib)
+        src = os.path.join(lib, "clip.webm")
+        make(src, ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "38", "-deadline", "good",
+                   "-cpu-used", "4", "-row-mt", "1", "-an"],
+             w=640, h=360, r=30, d=2, audio=())
+        old(src)
+        pd_c = os.path.join(tmp, "plan_compat")
+        plan_c = scan([lib], pd_c, "--cache", "")
+        fc_c = plan_c.get("growth_forecast") or {}
+        ent_c = (fc_c.get("codecs") or {}).get("vp9") or {}
+        check(ent_c.get("factor") == 2.0 and ent_c.get("low") == 1.3
+              and ent_c.get("high") == 3.1 and ent_c.get("reject_share") == 0.575,
+              "#670 compat VP9 forecast factors unchanged: %r" % ent_c)
+        tip = fc_c.get("hevc_tip") or {}
+        check(tip.get("ratio") == 1.8 and tip.get("rejections") == 1,
+              "#670 compat plan records the HEVC tip forecast: %r" % tip)
+        summary_c = open(os.path.join(pd_c, "summary.txt"), encoding="utf-8").read()
+        tip_text = ("tip: --profile hevc (Apple-native) forecasts ~1.8x, ~1 rejections "
+                    "(trade-off: less universal outside Apple devices/older players; "
+                    "HEVC CRF 20 quality policy unchanged; low-confidence 5 s synthetic "
+                    "estimate; rescan with --profile hevc)")
+        check(tip.get("line") == tip_text and tip_text in summary_c,
+              "#670 compat summary suggests HEVC when rejection risk is high: %s"
+              % summary_c[-500:])
+        check("vp9:" in summary_c and "range 1.3-3.1x" in summary_c,
+              "#670 compat summary keeps the compat VP9 forecast: %s" % summary_c[-500:])
+        report_c = open(os.path.join(pd_c, "report.html"), encoding="utf-8").read()
+        check(tip_text in report_c, "#670 report.html carries the HEVC tip")
+        r = run_apply(pd_c, "--dry-run")
+        check(r.returncode == 0 and tip_text in r.stdout,
+              "#670 apply dry-run carries the HEVC tip: %s" % (r.stdout or "")[-500:])
+        import scan as sc_mod
+        old_plan = copy.deepcopy(plan_c)
+        old_plan["growth_forecast"].pop("hevc_tip", None)
+        old_lines = sc_mod.growth_forecast_lines(old_plan)
+        check(not any(l.startswith("tip: --profile hevc") for l in old_lines),
+              "#670 pre-existing compat plan without hevc_tip shows no tip (same as consolidate)")
+
+        pd_h = os.path.join(tmp, "plan_hevc")
+        plan_h = scan([lib], pd_h, "--cache", "", "--profile", "hevc")
+        fc_h = plan_h.get("growth_forecast") or {}
+        ent_h = (fc_h.get("codecs") or {}).get("vp9") or {}
+        check(plan_h.get("settings", {}).get("profile") == "hevc"
+              and fc_h.get("profile") == "hevc",
+              "#670 hevc plan records the target profile: %r" % fc_h.get("profile"))
+        check(ent_h.get("factor") == 1.8 and ent_h.get("low") == 1.1
+              and ent_h.get("high") == 2.7 and ent_h.get("reject_share") == 0.51,
+              "#670 hevc VP9 forecast is HEVC-specific: %r" % ent_h)
+        check(ent_h != ent_c, "#670 hevc forecast differs from the compat forecast")
+        summary_h = open(os.path.join(pd_h, "summary.txt"), encoding="utf-8").read()
+        check("vp9:" in summary_h and "~1.8x, range 1.1-2.7x" in summary_h,
+              "#670 hevc summary shows the HEVC range: %s" % summary_h[-500:])
+        check("tip: --profile hevc" not in summary_h and
+              "tip: --profile hevc" not in open(os.path.join(pd_h, "report.html"),
+                                                encoding="utf-8").read(),
+              "#670 no HEVC tip when the plan is already hevc")
+        r = run_apply(pd_h, "--dry-run")
+        check(r.returncode == 0 and "~1.8x, range 1.1-2.7x" in r.stdout
+              and "tip: --profile hevc" not in r.stdout,
+              "#670 hevc dry-run shows HEVC forecast and no tip: %s" % (r.stdout or "")[-500:])
+        r = run_apply(pd_h, "--dry-run", "--skip-growth-risk")
+        check(r.returncode == 0 and "skipped-growth=1" in r.stdout
+              and "--skip-growth-risk is set" in r.stdout,
+              "#670 --skip-growth-risk skips the HEVC forecast-risk item: %s"
+              % (r.stdout or "")[-400:])
+        r = run_apply(pd_h, "--apply")
+        recs = [j for j in journal(pd_h) if j.get("status") == "done"]
+        check(r.returncode == 0 and len(recs) == 1,
+              "#670 hevc fixture applied: rc=%s %s"
+              % (r.returncode, (r.stdout or r.stderr)[-300:]))
+        src_size = os.path.getsize(os.path.join(lib, "media-convert-backup", "clip.webm"))
+        out_size = os.path.getsize(os.path.join(lib, "clip.mp4"))
+        ratio = out_size / float(src_size)
+        check(1.1 <= ratio <= 2.7,
+              "#670 real VP9->HEVC ratio %.2f is inside the forecast range 1.1-2.7" % ratio)
+        plan_stale = copy.deepcopy(plan_h)
+        plan_stale["growth_forecast"].pop("profile", None)
+        plan_stale["growth_forecast"]["codecs"]["vp9"]["factor"] = 2.0
+        re_fc = sc_mod.ensure_growth_forecast(plan_stale)
+        check(re_fc.get("profile") == "hevc"
+              and re_fc["codecs"]["vp9"]["factor"] == 1.8
+              and "hevc_tip" not in re_fc,
+              "#670 pre-#670 hevc plan recomputes the HEVC forecast: %r" % re_fc)
+        mixed_old = {
+            "settings": {"profile": "compat", "hwaccel": "off", "crf_hevc": 20},
+            "items": [
+                {"class": "reencode", "rule": "E1", "profile": "hevc",
+                 "video": {"codec_name": "vp9"}, "size": 1000},
+                {"class": "reencode", "rule": "E1", "profile": "compat",
+                 "video": {"codec_name": "vp9"}, "size": 1000}],
+            "growth_forecast": {
+                "estimate": True, "codecs": {"vp9": {
+                    "factor": 2.0, "low": 1.3, "high": 3.1, "reject_share": 0.575,
+                    "items": 2, "src_bytes": 2000, "out_bytes": 4000,
+                    "low_bytes": 2600, "high_bytes": 6200, "reject_expected": 1}}}}
+        mfc = sc_mod.ensure_growth_forecast(mixed_old)
+        check("vp9" in mfc["codecs"] and "vp9@hevc" in mfc["codecs"]
+              and mfc["codecs"]["vp9"]["factor"] == 2.0
+              and mfc["codecs"]["vp9@hevc"]["factor"] == 1.8,
+              "#670 pre-#670 mixed plan recomputes codec@hevc entries: %r" % mfc["codecs"])
+        vp8_plan = {
+            "settings": {"profile": "compat", "hwaccel": "off", "crf_hevc": 20},
+            "items": [{"class": "reencode", "rule": "E1", "profile": "compat",
+                       "video": {"codec_name": "vp8"}, "size": 1000}],
+            "growth_forecast": None}
+        vfc = sc_mod.growth_forecast(vp8_plan)
+        check("hevc_tip" not in vfc,
+              "#670 no tip when the HEVC forecast does not lower the rejection share")
+
+        # Mixed plan (8-bit VP9 compat + 10-bit VP9 forced HEVC): codec@hevc key.
+        lib4 = os.path.join(tmp, "lib4")
+        os.makedirs(lib4)
+        eight = os.path.join(lib4, "eight.webm")
+        ten = os.path.join(lib4, "ten.webm")
+        vp9_args = ["-c:v", "libvpx-vp9", "-b:v", "0", "-crf", "38", "-deadline", "good",
+                    "-cpu-used", "4", "-row-mt", "1", "-an"]
+        make(eight, vp9_args, w=640, h=360, r=30, d=2, audio=())
+        make(ten, ["-pix_fmt", "yuv420p10le"] + vp9_args, w=640, h=360, r=30, d=2, audio=())
+        old(eight)
+        old(ten)
+        pd_m = os.path.join(tmp, "plan_mixed")
+        plan_m = scan([lib4], pd_m, "--cache", "")
+        fc_m = plan_m.get("growth_forecast") or {}
+        cm = fc_m.get("codecs") or {}
+        check("vp9" in cm and "vp9@hevc" in cm
+              and cm["vp9"].get("factor") == 2.0
+              and cm["vp9@hevc"].get("factor") == 1.8,
+              "#670 mixed compat plan splits vp9 and vp9@hevc factors: %r" % sorted(cm))
+        summary_m = open(os.path.join(pd_m, "summary.txt"), encoding="utf-8").read()
+        check("vp9@hevc: 1 item(s)" in summary_m
+              and "tip: --profile hevc (Apple-native)" in summary_m,
+              "#670 mixed plan summary shows codec@hevc and the HEVC tip: %s"
+              % summary_m[-500:])
+        r = run_apply(pd_m, "--dry-run")
+        check(r.returncode == 0 and "vp9@hevc: 1 item(s)" in r.stdout
+              and "tip: --profile hevc (Apple-native)" in r.stdout,
+              "#670 mixed plan dry-run resolves vp9@hevc and shows the tip")
+
+        # Unaffected compat source (mpeg4): legacy growth_forecast shape and no tip.
+        lib2 = os.path.join(tmp, "lib2")
+        os.makedirs(lib2)
+        src2 = os.path.join(lib2, "clip.mov")
+        make(src2, ["-c:v", "mpeg4"], w=160, h=90, r=10, d=1)
+        old(src2)
+        pd_low = os.path.join(tmp, "plan_low")
+        plan_low = scan([lib2], pd_low, "--cache", "")
+        fc_low = plan_low.get("growth_forecast") or {}
+        legacy_keys = {"estimate", "guard_ratio", "hwaccel", "codecs", "default",
+                       "items", "reencode_items", "reject_candidates", "reject_at_risk",
+                       "reject_expected", "src_bytes", "output_bytes", "output_low_bytes",
+                       "output_high_bytes", "net_bytes", "net_low_bytes", "net_high_bytes"}
+        check(set(fc_low) == legacy_keys,
+              "#670 low-risk compat plan keeps the legacy forecast keys: %r" % sorted(fc_low))
+        ent_low = (fc_low.get("codecs") or {}).get("mpeg4") or {}
+        check(ent_low.get("factor") == 0.7 and ent_low.get("low") == 0.3
+              and ent_low.get("high") == 1.5 and ent_low.get("reject_share") == 0.0,
+              "#670 low-risk compat entry is unchanged: %r" % ent_low)
+        summary_low = open(os.path.join(pd_low, "summary.txt"), encoding="utf-8").read()
+        check("mpeg4: 1 item(s)" in summary_low and "~0.7x, range 0.3-1.5x" in summary_low,
+              "#670 low-risk summary keeps the legacy forecast block")
+        check("tip: --profile hevc" not in summary_low
+              and "tip: --profile hevc" not in open(os.path.join(pd_low, "report.html"),
+                                                    encoding="utf-8").read(),
+              "#670 no tip when the compat rejection forecast is low")
+        r = run_apply(pd_low, "--dry-run")
+        check(r.returncode == 0 and "tip: --profile hevc" not in r.stdout,
+              "#670 low-risk dry-run has no HEVC tip")
+        pd_low_h = os.path.join(tmp, "plan_low_hevc")
+        plan_low_h = scan([lib2], pd_low_h, "--cache", "", "--profile", "hevc")
+        ent_low_h = ((plan_low_h.get("growth_forecast") or {}).get("codecs") or {}).get("mpeg4") or {}
+        check(ent_low_h.get("factor") == 0.7 and ent_low_h.get("reject_share") == 0.0,
+              "#670 unmeasured hevc codec falls back to the compat row: %r" % ent_low_h)
+        summary_low_h = open(os.path.join(pd_low_h, "summary.txt"), encoding="utf-8").read()
+        check("no HEVC calibration for mpeg4" in summary_low_h,
+              "#670 hevc summary discloses the compat fallback for unmeasured codecs")
+
+        if " libsvtav1 " in enc:
+            lib3 = os.path.join(tmp, "lib3")
+            os.makedirs(lib3)
+            src3 = os.path.join(lib3, "clip.mkv")
+            sh(FF + ["-f", "lavfi", "-i", "testsrc2=s=640x360:r=30", "-t", "2",
+                     "-c:v", "libsvtav1", "-crf", "38", "-preset", "8", "-an", src3])
+            old(src3)
+            pd_ac = os.path.join(tmp, "plan_av1_compat")
+            plan_ac = scan([lib3], pd_ac, "--cache", "")
+            fc_ac = plan_ac.get("growth_forecast") or {}
+            check((fc_ac.get("codecs") or {}).get("av1", {}).get("factor") == 1.7,
+                  "#670 compat AV1 forecast factor unchanged: %r" % fc_ac.get("codecs"))
+            summary_ac = open(os.path.join(pd_ac, "summary.txt"), encoding="utf-8").read()
+            check("tip: --profile hevc (Apple-native) forecasts ~1.6x" in summary_ac,
+                  "#670 compat AV1 with 25%% risk gets the HEVC tip: %s" % summary_ac[-400:])
+            pd_ah = os.path.join(tmp, "plan_av1_hevc")
+            plan_ah = scan([lib3], pd_ah, "--cache", "", "--profile", "hevc")
+            ent_ah = ((plan_ah.get("growth_forecast") or {}).get("codecs") or {}).get("av1") or {}
+            check(ent_ah.get("factor") == 1.6 and ent_ah.get("low") == 1.1
+                  and ent_ah.get("high") == 2.4 and ent_ah.get("reject_share") == 0.23,
+                  "#670 hevc AV1 forecast factors: %r" % ent_ah)
+            summary_ah = open(os.path.join(pd_ah, "summary.txt"), encoding="utf-8").read()
+            check("~1.6x, range 1.1-2.4x" in summary_ah
+                  and "tip: --profile hevc" not in summary_ah,
+                  "#670 hevc AV1 summary shows the HEVC range and no tip: %s"
+                  % summary_ah[-400:])
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def abbrev_287_tests():
     # #287: an abbreviated flag exits 2, never expands to the real flag
     # (argparse allow_abbrev=False). Parsing fails before any file is
@@ -5944,6 +6159,7 @@ if __name__ == "__main__":
         c04_pure()
         c04_real()
         growth_forecast_597_tests()
+        growth_profile_670_tests()
         hwaccel_tests()
         cprog_tests()
         xresume_tests()

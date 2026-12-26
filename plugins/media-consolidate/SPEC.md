@@ -223,17 +223,19 @@ stderr progress line now carries an ETA. `dry-run convert --jobs N` also forward
 media-convert's apply (recorded in `dry_run_opts`, reused on apply; default remains the sibling's
 1). Why a probe costs seconds per file: ffprobe metadata, a full-file packet PTS scan, a SHA-256
 over the file and, for some rules, a full `ffmpeg -f null` decode; `--jobs N` overlaps them.
-Growth forecast (#597): media-convert's plan records `growth_forecast` (per source codec point
-factor, range and expected >2.0x rejections). `scan`/`rescan convert` forward `--hwaccel` (both
+Growth forecast (#597/#670): media-convert's plan records `growth_forecast` (per source codec
+and target profile point factor, range and expected >2.0x rejections; `--profile hevc` scans get
+HEVC-specific factors). `scan`/`rescan convert` forward `--hwaccel` (both
 scan and apply; allowlist + OPT_WITH_VALUE) and `dry-run/apply convert` forward `--accept-growth`
 and `--skip-growth-risk` (apply-only; refused on scan with exit 2, never silently dropped) and
 `--hwaccel` to media-convert's apply (recorded in `dry_run_opts`, reused on apply). The convert
 dry-run prints the per-codec forecast (GiB estimate with range), the expected rejection count for
-the growth guard (>2.0x) and the options (`--accept-growth` applies them, `--skip-growth-risk`
+the growth guard (>2.0x), the HEVC suggestion tip stored by the scan when compat risk is high and
+HEVC lowers it, and the options (`--accept-growth` applies them, `--skip-growth-risk`
 skips the forecast-risk items before encoding, or `skip convert --reason ...` skips the stage)
 on stdout and in `plans/06-convert/dryrun.txt`; `space_forecast`/`space_plan.py` use the forecast
-for the output estimate and show its range and rejection risk (old plans without it keep the
-source-size fallback). Apply defaults = DECISIONS D-convert
+for the output estimate (resolving `codec@profile` entries in mixed plans) and show its range,
+rejection risk and tip (old plans without it keep the source-size fallback). Apply defaults = DECISIONS D-convert
 (`replace`, `aac`, `keep` interlace, quality warn).
 
 **Stage 4 sensitive.** `fetch_models.py` (consent + AGPL disclosure, its own question), then
@@ -623,8 +625,9 @@ dedup quarantine (losers + sidecars/live partners), sensitive
 rename/move/quarantine, convert backup + output growth (replace: originals on
 the backup volume, 2x the biggest item transiently on the target volume;
 beside: every output size there). Converted output uses the plan's
-`growth_forecast` by source codec (#597; old plans without it fall back to the
-source size) and reports the range and expected >2.0x rejections; the net
+`growth_forecast` by source codec and target profile (#597/#670; old plans
+without it fall back to the source size) and reports the range, expected >2.0x
+rejections and the HEVC tip stored in the plan; the net
 target usage is labelled an estimate, never a bare "frees space". Text per
 volume (need vs free, counts only)
 plus an exit code for CI: 0 fits, 7 short, 2 usage/unknown plan. Standard

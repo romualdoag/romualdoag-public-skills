@@ -1435,10 +1435,29 @@ GROWTH_FACTORS = {
     "mpeg4": {"factor": 0.7, "low": 0.3, "high": 1.5, "reject_share": 0.0},
 }
 GROWTH_FACTOR_DEFAULT = {"factor": 1.0, "low": 0.5, "high": 2.0, "reject_share": 0.05}
+# #670: factors keyed by target profile; the compat table above is unchanged.
+# HEVC (libx265 preset slow CRF 20) measured on the #597 synthetic suite
+# (testsrc2/mandelbrot/life/cellauto, 640x360 and 1280x720, 5 s; VP9 CRF 38 /
+# SVT-AV1 CRF 38; ffmpeg 7.1.5, libx265): paired HEVC/H.264 output ratio
+# median 0.88 for VP9 (0.65-1.00) and 0.94 for AV1 (0.63-1.04). The hevc
+# rows scale the compat point/range/reject_share by those medians (first-order
+# estimate; see references/quality.md). Only vp9/av1 were measured; other
+# source codecs fall back to the compat row until calibrated.
+GROWTH_HEVC_FACTORS = {
+    "vp9": {"factor": 1.8, "low": 1.1, "high": 2.7, "reject_share": 0.51},
+    "av1": {"factor": 1.6, "low": 1.1, "high": 2.4, "reject_share": 0.23},
+}
+GROWTH_PROFILES = {"compat": GROWTH_FACTORS, "hevc": GROWTH_HEVC_FACTORS}
+HEVC_TIP_MIN_SHARE = 0.20
 
 
-def _growth_entry(codec, hwaccel):
-    base = GROWTH_FACTORS.get((codec or "").lower(), GROWTH_FACTOR_DEFAULT)
+def _growth_entry(codec, hwaccel, profile="compat"):
+    codec = (codec or "").lower()
+    profile = (profile or "compat").lower()
+    table = GROWTH_PROFILES.get(profile) or GROWTH_FACTORS
+    base = table.get(codec)
+    if base is None:
+        base = GROWTH_FACTORS.get(codec, GROWTH_FACTOR_DEFAULT)
     factor = float(base["factor"])
     low = float(base["low"])
     high = float(base["high"])
@@ -1450,17 +1469,24 @@ def _growth_entry(codec, hwaccel):
             "reject_share": float(base["reject_share"])}
 
 
-def growth_forecast(plan):
-    """Structured per-codec growth forecast for the plan (#597).
+def _growth_item_profile(item, plan_profile):
+    return (item.get("profile") or plan_profile or "compat").lower()
 
-    Estimate only: factors are empirical (see GROWTH_FACTORS). Remux items
-    copy the video stream, so their output is the source size; re-encode items
-    use the source codec factor. Rejection risk counts E1 items (the >2.0x
-    growth guard; E2 has its own min-saving keep rule) whose codec's measured
-    share exceeded 2x.
+
+def _build_growth_forecast(plan, profile_override=None):
+    """Forecast body (#597/#670); returns (forecast dict, raw expected rejections).
+
+    Factors are keyed by (source codec, target profile): the item's target
+    profile (item["profile"], e.g. forced hevc for HDR/10-bit) picks the row.
+    The plan settings profile is the default; mixed plans keep the composite
+    codec key "codec@profile" for items targeting a non-default profile, while
+    the common uniform case keeps the legacy bare codec key.
     """
     settings = plan.get("settings") or {}
     hwaccel = settings.get("hwaccel") or "off"
+    plan_profile = (settings.get("profile") or "compat").lower()
+    default_profile = (profile_override or plan_profile).lower()
+    override = (profile_override or "").lower() or None
     items = plan.get("items") or []
     codecs = {}
     src_bytes = out_bytes = low_bytes = high_bytes = 0
@@ -1481,13 +1507,17 @@ def growth_forecast(plan):
             est = low = high = size
         else:
             reencode_n += 1
+            item_prof = _growth_item_profile(it, plan_profile)
+            if override and item_prof == plan_profile:
+                item_prof = override
             codec = ((it.get("video") or {}).get("codec_name") or "unknown").lower()
-            ent = codecs.get(codec)
+            key = codec if item_prof == plan_profile else "%s@%s" % (codec, item_prof)
+            ent = codecs.get(key)
             if ent is None:
-                ent = codecs[codec] = dict(_growth_entry(codec, hwaccel),
-                                           items=0, src_bytes=0, out_bytes=0,
-                                           low_bytes=0, high_bytes=0,
-                                           reject_expected=0.0)
+                ent = codecs[key] = dict(_growth_entry(codec, hwaccel, item_prof),
+                                         items=0, src_bytes=0, out_bytes=0,
+                                         low_bytes=0, high_bytes=0,
+                                         reject_expected=0.0)
             ent["items"] += 1
             ent["src_bytes"] += size
             est = int(round(size * ent["factor"]))
@@ -1508,41 +1538,145 @@ def growth_forecast(plan):
         high_bytes += high
     for ent in codecs.values():
         ent["reject_expected"] = int(ent["reject_expected"] + 0.5)
-    return {"estimate": True, "guard_ratio": GROWTH_GUARD_RATIO,
-            "hwaccel": hwaccel, "codecs": codecs,
-            "default": _growth_entry("unknown", hwaccel),
-            "items": work_n, "reencode_items": reencode_n,
-            "reject_candidates": reject_candidates,
-            "reject_at_risk": reject_at_risk,
-            "reject_expected": int(reject_expected + 0.5),
-            "src_bytes": src_bytes, "output_bytes": out_bytes,
-            "output_low_bytes": low_bytes, "output_high_bytes": high_bytes,
-            "net_bytes": out_bytes - src_bytes,
-            "net_low_bytes": low_bytes - src_bytes,
-            "net_high_bytes": high_bytes - src_bytes}
+    fc = {"estimate": True, "guard_ratio": GROWTH_GUARD_RATIO,
+          "hwaccel": hwaccel, "codecs": codecs,
+          "default": _growth_entry("unknown", hwaccel, default_profile),
+          "items": work_n, "reencode_items": reencode_n,
+          "reject_candidates": reject_candidates,
+          "reject_at_risk": reject_at_risk,
+          "reject_expected": int(reject_expected + 0.5),
+          "src_bytes": src_bytes, "output_bytes": out_bytes,
+          "output_low_bytes": low_bytes, "output_high_bytes": high_bytes,
+          "net_bytes": out_bytes - src_bytes,
+          "net_low_bytes": low_bytes - src_bytes,
+          "net_high_bytes": high_bytes - src_bytes}
+    return fc, reject_expected
+
+
+def _hevc_tip(plan, fc, raw_expected):
+    """#670: suggestion info when compat risk is high and HEVC lowers it."""
+    settings = plan.get("settings") or {}
+    if (settings.get("profile") or "compat").lower() == "hevc":
+        return None
+    n = fc.get("reject_candidates") or 0
+    if not n:
+        return None
+    cur_share = float(raw_expected) / float(n)
+    if cur_share <= HEVC_TIP_MIN_SHARE:
+        return None
+    hfc, hraw = _build_growth_forecast(plan, profile_override="hevc")
+    hn = hfc.get("reject_candidates") or 0
+    if not hn:
+        return None
+    hevc_share = float(hraw) / float(hn)
+    if hevc_share >= cur_share:
+        return None
+    re_src = sum(int(e.get("src_bytes") or 0)
+                 for e in (hfc.get("codecs") or {}).values())
+    re_out = sum(int(e.get("out_bytes") or 0)
+                 for e in (hfc.get("codecs") or {}).values())
+    ratio = (re_out / float(re_src)) if re_src else float(
+        (hfc.get("default") or {}).get("factor", 1.0))
+    return {"ratio": round(ratio, 2),
+            "rejections": int(hfc.get("reject_expected") or 0),
+            "reject_share": round(hevc_share, 3),
+            "current_reject_share": round(cur_share, 3)}
+
+
+def hevc_tip_line(plan, tip):
+    """Shared text for summary/report/dry-run/consolidate/space-plan.
+
+    growth_forecast stores the formatted line inside hevc_tip so every reader
+    (media-convert, consolidate, space_plan) prints the exact same text.
+    """
+    if isinstance(tip.get("line"), str) and tip["line"]:
+        return tip["line"]
+    st = plan.get("settings") or {}
+    return ("tip: --profile hevc (Apple-native) forecasts ~%.1fx, ~%d rejections "
+            "(trade-off: less universal outside Apple devices/older players; "
+            "HEVC CRF %s quality policy unchanged; low-confidence 5 s synthetic "
+            "estimate; rescan with --profile hevc)"
+            % (float(tip.get("ratio", 1.0)), int(tip.get("rejections", 0)),
+               st.get("crf_hevc", 20)))
+
+
+def hevc_tip_info(plan, fc=None):
+    """Stored tip only (#670): older compat plans have no tip in any tool."""
+    if not isinstance(fc, dict) or "codecs" not in fc:
+        fc = ensure_growth_forecast(plan)
+    tip = fc.get("hevc_tip")
+    return tip if isinstance(tip, dict) else None
+
+
+def growth_forecast(plan):
+    """Structured per-codec growth forecast for the plan (#597/#670).
+
+    Estimate only: factors are empirical (see GROWTH_FACTORS / GROWTH_HEVC_FACTORS).
+    Remux items copy the video stream, so their output is the source size;
+    re-encode items use the (source codec, target profile) factor. Rejection
+    risk counts E1 items (the >2.0x growth guard; E2 has its own min-saving keep
+    rule) whose factor's measured share exceeded 2x. For a compat plan whose
+    forecast rejection share is high (>20%) and whose HEVC forecast lowers it,
+    the dict records `hevc_tip` for the summary/dry-run suggestion.
+    """
+    settings = plan.get("settings") or {}
+    fc, raw = _build_growth_forecast(plan)
+    plan_profile = (settings.get("profile") or "compat").lower()
+    if plan_profile == "hevc":
+        fc["profile"] = "hevc"  # #670: distinguishes the fixed HEVC forecast
+    tip = _hevc_tip(plan, fc, raw)
+    if tip:
+        tip["line"] = hevc_tip_line(plan, tip)
+        fc["hevc_tip"] = tip
+    return fc
 
 
 def ensure_growth_forecast(plan):
     fc = plan.get("growth_forecast")
-    if not isinstance(fc, dict) or "codecs" not in fc:
+    prof = ((plan.get("settings") or {}).get("profile") or "compat").lower()
+    stale = not isinstance(fc, dict) or "codecs" not in fc
+    if not stale and prof == "hevc" and fc.get("profile") != "hevc":
+        stale = True  # pre-#670 HEVC plan stored the compat-profile factors
+    if not stale:
+        # pre-#670 mixed plans (compat + forced HEVC 10-bit/HDR) merged the
+        # forced items into the compat codec entry; recompute to split them.
+        codecs = fc.get("codecs") or {}
+        for it in plan.get("items") or []:
+            if not isinstance(it, dict) or it.get("class") != "reencode":
+                continue
+            ip = (it.get("profile") or prof).lower()
+            if ip == prof:
+                continue
+            codec = ((it.get("video") or {}).get("codec_name") or "unknown").lower()
+            if "%s@%s" % (codec, ip) not in codecs:
+                stale = True
+                break
+    if stale:
         fc = growth_forecast(plan)
         plan["growth_forecast"] = fc
     return fc
 
 
-def growth_item_entry(item, fc):
+def growth_item_entry(item, fc, plan_profile="compat"):
     """Effective forecast entry for one item (None for remux/non-work)."""
     if item.get("class") != "reencode":
         return None
     codec = ((item.get("video") or {}).get("codec_name") or "unknown").lower()
-    return (fc.get("codecs") or {}).get(codec) or fc.get("default") or GROWTH_FACTOR_DEFAULT
+    codecs = fc.get("codecs") or {}
+    prof = _growth_item_profile(item, plan_profile)
+    ent = None
+    if prof != (plan_profile or "compat").lower():
+        ent = codecs.get("%s@%s" % (codec, prof))
+    if ent is None:
+        ent = codecs.get(codec)
+    return ent or fc.get("default") or GROWTH_FACTOR_DEFAULT
 
 
-def growth_risk_item(item, fc):
+def growth_risk_item(item, fc, plan_profile="compat"):
     """True when the item's forecast range can exceed the 2.0x growth guard."""
     if item.get("class") != "reencode" or item.get("rule") != "E1":
         return False
-    ent = growth_item_entry(item, fc)
+    ent = growth_item_entry(item, fc, plan_profile)
     return bool(ent) and float(ent.get("high", 0)) > float(
         fc.get("guard_ratio") or GROWTH_GUARD_RATIO)
 
@@ -1587,6 +1721,19 @@ def growth_forecast_lines(plan, accept_growth=False, skip_growth_risk=False):
         lines.append("growth guard (>%.1fx): ~%d of %d re-encode item(s) estimated to be rejected "
                      "(estimate; up to %d could exceed %.1fx); --accept-growth applies them, "
                      "--skip-growth-risk skips them, or skip the stage" % (gr, exp, n, risk, gr))
+    plan_profile = ((plan.get("settings") or {}).get("profile") or "compat").lower()
+    uncal = []
+    for key in sorted(fc.get("codecs", {})):
+        base_codec, _, target = key.partition("@")
+        target = target or plan_profile
+        if target == "hevc" and base_codec not in GROWTH_HEVC_FACTORS:
+            uncal.append(base_codec)
+    if uncal:
+        lines.append("  note: no HEVC calibration for %s; compat factors used as a "
+                     "conservative fallback" % ", ".join(sorted(set(uncal))))
+    tip = hevc_tip_info(plan, fc)
+    if tip:
+        lines.append(hevc_tip_line(plan, tip))
     return lines
 
 
@@ -1608,10 +1755,11 @@ def space_forecast_lines(plan, same_volume_fn=None):
         return []
     fc = ensure_growth_forecast(plan)
     mode = s.get("output", "replace")
+    plan_profile = s.get("profile") or "compat"
 
     def item_bytes(it):
         size = it.get("size") or 0
-        ent = growth_item_entry(it, fc)
+        ent = growth_item_entry(it, fc, plan_profile)
         if ent is None:
             return size, size, size
         return (int(round(size * ent["factor"])), int(round(size * ent["low"])),

@@ -59,7 +59,7 @@ except Exception:  # noqa: BLE001 - the module stays usable standalone
     ml = None
 import learn_core as lc  # noqa: E402
 
-VERSION = "2.0.14"
+VERSION = "2.0.15"
 SCHEMA = 1
 EMBEDDING_VERSION = "scores-v1"
 MODEL_VERSION = "media-sensitive-1.0.0"

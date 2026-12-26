@@ -6,7 +6,7 @@ tela e, em camadas futuras, conversas, cards/memes, anúncios e vídeos
 encaminhados - com scan **somente leitura**, revisão agrupada, quarentena em
 `_declutter/` com undo e delete explícito só com token (nunca pré-selecionado).
 
-**Estado (2.0.14):** varredura por metadados (scan core) com passes opt-in
+**Estado (2.0.15):** varredura por metadados (scan core) com passes opt-in
 locais: OCR (`--ocr`, Tesseract; só ids de categoria e razão numérica), sonda
 de píxels (`--pixels`, ffmpeg; linhas `review` para prints sem marcador),
 vídeos (`--video`, ffmpeg local por vídeo candidato + OCR local opcional só em
