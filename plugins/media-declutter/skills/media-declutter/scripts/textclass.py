@@ -23,7 +23,7 @@ import unicodedata
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import medialib as ml  # noqa: E402
 
-VERSION = "2.0.15"
+VERSION = "2.0.16"
 ENGINE_NAME = "tesseract"
 DEFAULT_PSM = "6"
 OCR_TIMEOUT_S = 60

@@ -145,9 +145,23 @@ def condition_ok(cond, key, sval, oval, ctx):
     return False
 
 
-def meta_parity(src_meta, out_meta, ctx, allowlist=None):
+# Allowlisted differences that are worth logging as journal information (#671). Path/layout/statistic
+# rows are deliberately excluded: they differ on every conversion and would add noise (and source
+# paths) for no audit value. The XMP writer stamp is the only row logged today.
+JOURNAL_ALLOWED_TAGS = {"XMP-x:XMPToolkit"}
+
+
+def _log_value(v, limit=200):
+    """Cap a journaled old/new string so a crafted tag value cannot bloat the journal."""
+    return v[:limit] if isinstance(v, str) and len(v) > limit else v
+
+
+def meta_parity(src_meta, out_meta, ctx, allowlist=None, allowed_changes=None):
     """Return (failures, info). ctx keys: container_changed, duration_tol, video_transcoded,
-    audio_transcoded, src_foreign (source container is not QuickTime family)."""
+    audio_transcoded, src_foreign (source container is not QuickTime family).
+    When `allowed_changes` is a list, a differing allowlisted tag named in JOURNAL_ALLOWED_TAGS is
+    appended to it as {"tag": key, "old": source value, "new": output value} (journal information,
+    never a failure)."""
     allow = allowlist if allowlist is not None else load_allowlist()
     s, o = normalise(src_meta), normalise(out_meta)
     ctx = dict(ctx, src_create_date=src_meta.get("QuickTime:CreateDate"))
@@ -161,6 +175,9 @@ def meta_parity(src_meta, out_meta, ctx, allowlist=None):
                 continue
         rows = [r for r in allow if fnmatch.fnmatchcase(key, r[0])]
         if any(condition_ok(r[1], key, s[key], o.get(key), ctx) for r in rows):
+            if (allowed_changes is not None and key in JOURNAL_ALLOWED_TAGS
+                    and (key not in o or not values_equal(s[key], o[key], key))):
+                allowed_changes.append({"tag": key, "old": _log_value(s[key]), "new": _log_value(o.get(key))})
             continue
         if key not in o:
             fails.append("tag lost: %s = %r" % (key, s[key]))

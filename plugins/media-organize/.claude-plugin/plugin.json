@@ -1,6 +1,6 @@
 {
   "name": "media-organize",
-  "version": "2.0.15",
+  "version": "2.0.16",
   "description": "Organise photo/video libraries by local capture time with collision-safe _0001 suffixes, sidecar-aware, with date validation/recovery. GoPro factory-default clock-reset dates (incl. following days / multi-day sessions) go to _revisar/ in clusters; recover_dates.py proposes day/offset per cluster from trip windows or dated reference photos with separate confidence, writes approval overrides, and persists approved dates as XMP so rescans do not revert. Plan -> apply -> undo.",
   "author": {
     "name": "romualdoag",

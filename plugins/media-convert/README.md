@@ -88,7 +88,10 @@ reais — e vivem nas configurações do plano (`thresholds`, mesma fonte do rel
 ganha o aviso `size_grew` (até 2x; acima disso só com `--accept-growth`). O forecast de crescimento
 é por (codec de origem, perfil de destino): `--profile hevc` mostra o forecast HEVC de VP9/AV1, e
 quando o risco de rejeição do `compat` é alto e o HEVC reduz, summary/report/dry-run sugerem
-`--profile hevc` com o trade-off (default segue `compat`). Detalhes também na tabela
+`--profile hevc` com o trade-off (default segue `compat`). Na paridade de metadados, o carimbo
+`XMP-x:XMPToolkit` (versão do ExifTool que reserializou o XMP) pode mudar e fica registrado no
+journal (`tags_allowed`, antigo -> novo); qualquer outro XMP (datas, descrição, título) continua
+comparado e uma mudança rejeita o item. Detalhes também na tabela
 de decisão [`references/decision-table.md`](skills/media-convert/references/decision-table.md).
 
 Testes: `python3 -I plugins/media-convert/tests/run_tests.py` (somente arquivos sintéticos).

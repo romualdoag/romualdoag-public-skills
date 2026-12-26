@@ -352,7 +352,9 @@ References: exiftool `-tagsFromFile` [E1], FAQ on file dates [E2], QuickTime tag
 
 1. **Tags.** `meta` of SRC versus TMP. Every tag in SRC must exist in TMP with an equal
    value unless an allowlist row matches. Tags added in TMP are only logged, unless they are
-   listed as forbidden additions (none in v1).
+   listed as forbidden additions (none in v1). The allowlisted `XMP-x:XMPToolkit` writer-stamp
+   difference is logged in the journal as information (`tags_allowed`, old and new value), never a
+   failure.
 2. **Track groups.** These are matched by `(HandlerType, index within that handler type)`,
    not by `TrackN`, because track numbers shift when streams are reordered.
 3. **Streams (ffprobe, exiftool cannot see these).**
@@ -398,7 +400,9 @@ Kept as data in `references/parity-allowlist.tsv`
 **Must match (never allowlisted), checked explicitly so the C03 test names them:**
 - every `Keys:*` from the source (Make, Model, Software, CreationDate with its time zone,
   GPSCoordinates, ContentIdentifier, ...);
-- every `XMP-*:*`;
+- every `XMP-*:*` except the exact writer stamp `XMP-x:XMPToolkit` (#671: ExifTool rewrites its
+  version when re-serializing the packet; source dates, description, title and any other XMP tag
+  still must match);
 - every `UserData:*` except `Encoder`, and `SoftwareVersion` when it starts with `Lavf`;
 - every `ItemList:*`;
 - `QuickTime:CreateDate` when the source value is non-zero;

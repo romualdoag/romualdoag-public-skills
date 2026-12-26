@@ -37,7 +37,12 @@ muxer/encoder writes by itself with no user-authored content, whose user-visible
 stream check, or (c) changed by a planned operation named in the plan (container change, re-encode, padding,
 retag). `always` is reserved for (a) and for (b) fields that never hold user content. Anything that can carry user
 metadata - dates, GPS, rotation, Apple Keys (including `ContentIdentifier` / Live Photo pairing), camera make and
-model, XMP, title / description / keywords, track names, chapters, languages - is never allowlisted.
+model, XMP user tags, title / description / keywords, track names, chapters, languages - is never allowlisted.
+The single named exception is the exact `XMP-x:XMPToolkit` writer stamp (#671): it records which ExifTool/library
+version serialized the XMP packet, not user content, and ExifTool rewrites it with its own version whenever it
+re-serializes the packet (`-tagsFromFile -XMP:all` on every conversion). No `XMP*` pattern is allowed: the allowlist
+guard test rejects any other XMP row or wildcard and keeps every XMP user tag (dates, description, title, GPS...)
+strictly compared, so a changed `XMP-exif:DateTimeOriginal` or `XMP-xmp:CreateDate` still fails parity.
 The plugin test suite (not installed with the skill) asserts that no row fnmatches a list of such protected keys. Two row families
 touch dates and languages on purpose, and only for an UNSET source value: `zero_date` (source date
 `0000:00:00 00:00:00` -> zero or the source's own CreateDate) and `und_language` (`32767`/empty -> `und`). A real
@@ -85,11 +90,14 @@ Every row and its reason:
 | `Track*:AudioFormat`, `Track*:AudioBitsPerSample` | transcoded | codec fourcc / sample size of a transcoded audio track |
 | `Track*:VideoFieldOrder` | transcoded | `fiel` atom of a re-encoded track; safe only because field order is checked on the stream AND on decoded frames |
 | `UserData:SoftwareVersion` | lavf | only when the source value starts with `Lavf` (ffmpeg's own stamp) |
+| `XMP-x:XMPToolkit` | always | XMP writer stamp: ExifTool rewrites it with its own version when it re-serializes the packet; holds no user content |
 | `System:FileCreateDate` | linux_only | birth time cannot be set on Linux (reported) |
 | `Composite:ImageSize`, `Composite:Megapixels`, `Track*:ImageWidth/Height`, `Track*:SourceImageWidth/Height` | padded | planned 1 px padding to an even size (stream parity checks the exact size) |
 
 Output-only tags (`Keys:Encoder`, `Keys:CreationTime`, `Keys:Location`, `UserData:Encoder`...) are logged in the
-journal (`tags_added`), never a failure: they add information and lose none.
+journal (`tags_added`), never a failure: they add information and lose none. A differing `XMP-x:XMPToolkit` writer
+stamp is also logged as information in the journal (`tags_allowed`: a list of `{"tag", "old", "new"}` entries,
+old ExifTool version -> installed ExifTool version); path/layout statistics are not logged to avoid noise.
 
 ## Bitmap subtitles (`--extract-bitmap-subs`, rule V3 waived)
 
