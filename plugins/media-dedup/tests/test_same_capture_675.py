@@ -141,7 +141,7 @@ def build_heif(path, primary_grid, aux_grid=None, aux_simple=None,
         if typ == "grid":
             props_for = [add(fullbox("ispe", 0, 0, struct.pack(">II", w, h)))]
             if grid_irot.get(iid) is not None:
-                props_for.append(add(fullbox("irot", 0, 0, bytes([grid_irot[iid]]))))
+                props_for.append(add(box("irot", bytes([grid_irot[iid] & 0x03]))))
             assoc.append((iid, props_for))
         else:
             hc = add(box("hvcC", hv))
@@ -494,6 +494,16 @@ class SameCapture675(unittest.TestCase):
             self.assertEqual(info["grid"]["tiles"], [1, 2])
             self.assertEqual(sl.image_orientation(path), 6,  # irot 3 = 90 CW
                              "ipma v%d flags%d" % (ver, flags))
+        # real-world irot-only HEIC (no Exif Orientation): decoded displayed image
+        # matches the upright reference picture.
+        heic = os.path.join(self.tmp, "ipma_0_0.heic")
+        ref = os.path.join(self.tmp, "ipma_ref.jpg")
+        ff("-i", src, "-vf", "transpose=1", "-frames:v", "1", "-q:v", "2", ref)
+        self.assertEqual(sl.image_orientation(heic), 6)
+        self.assertEqual(sl.native_size(heic), (60, 160))
+        c = sl.compare_frames(heic, ref, (60, 160), (60, 160))
+        self.assertIsNotNone(c)
+        self.assertTrue(c["same"], c)
 
     # ---- 4: opt-in merge metadata path -----------------------------------
     def test_merge_metadata_opt_in_and_undo(self):

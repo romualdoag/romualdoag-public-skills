@@ -326,8 +326,14 @@ def _heif_parse_meta(path, meta):
                     if t3 == "ispe" and e3 - s3 >= 12:
                         prop["w"] = _be(ipco, s3 + 4, 4)
                         prop["h"] = _be(ipco, s3 + 8, 4)
-                    elif t3 == "irot" and e3 - s3 >= 5:
-                        prop["angle"] = ipco[s3 + 4] & 0x03
+                    elif t3 == "irot" and e3 - s3 >= 1:
+                        # ImageRotation is a plain Box (not a FullBox): one byte,
+                        # reserved(6) | angle(2) (ISO/IEC 23008-12 6.5.10).
+                        angle = ipco[s3] & 0x03
+                        if (e3 - s3 >= 5 and angle == 0 and ipco[s3 + 1:s3 + 4] == b"\x00\x00\x00"
+                                and (ipco[s3 + 4] & 0x03)):
+                            angle = ipco[s3 + 4] & 0x03  # tolerate old FullBox-shaped fixtures
+                        prop["angle"] = angle
                     elif t3 == "hvcC":
                         prop["data"] = ipco[s3:e3]
                     props_ordered.append(prop)
@@ -426,10 +432,12 @@ def _heif_parse_meta(path, meta):
         except OSError:
             exif_ori = None
     irot = (props.get(primary) or {}).get("irot")
-    ori = exif_ori
-    if not ori or ori == 1:
-        if irot in (1, 2, 3):
-            ori = {1: 8, 2: 3, 3: 6}[irot]
+    # ISOBMFF decoders prioritize the transformative irot property over the Exif
+    # Orientation tag when both exist; irot angle is anti-clockwise 90-degree units.
+    if irot is not None:
+        ori = {0: 1, 1: 8, 2: 3, 3: 6}.get(irot, 1)
+    else:
+        ori = exif_ori or 1
     if not ori:
         ori = 1
     # Only consider a HEIF stream-selection path when the primary item is an
