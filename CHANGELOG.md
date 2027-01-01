@@ -1,5 +1,25 @@
 # Changelog
 
+## [2.0.17] - 2027-01-01
+
+### media-convert — benign full-decode noise is not repair-first (#674)
+
+- The full-decode gate (scan) and the post-encode gate (apply) now reuse media-repair's stderr classification, moved into `shared/medialib.py` (`classify_decode_lines`, `decode_scrub`, `decode_jpeg_markers_ok`, `decode_audio_only_errors`, shared rules from #571): only real decoder-origin errors stay `repair-first`/R1; muxer/probe-only noise (null-muxer non-monotonic dts, alphamerge, mjpeg overread with exit 0 and intact markers) is informational.
+- Scan records benign lines on the item as `decode_warnings` + an informational `flags` entry (shown in `report.html` and `review.csv`); planned class follows the codec as before (K1/E1/M1), never R1. Items and libraries without these lines keep byte-identical plans (no new keys/flags).
+- `decode_result()` runs the gate with the same strictness as media-repair (`-err_detect crccheck+bitstream+buffer`); apply ignores benign noise on the output and still rejects real decoder errors (`decode errors: ...`).
+- Tests: new `decode_noise_674_tests` (synthetic duplicate-dts HEVC fixture K1 with `decode_warnings`, hev1 M1 candidate, damaged MP4 still R1, clean plan without new keys, report.html/review.csv show the informational line, apply `structural_checks` accepts benign output and rejects a real error, cross-skill check that media-repair `diagnose.py` returns OK/informational vs DECODE_ERRORS on the same fixtures).
+
+### media-organize — date priority Keys vs QuickTime and Takeout title collisions (#676)
+
+- Videos with Apple `Keys:CreationDate` (explicit offset) and `QuickTime:CreateDate`/Track/Media dates that disagree beyond 2 min and not by a whole/quarter-hour UTC-local offset now prefer `Keys:CreationDate`; QuickTime and a filename matching that re-encode timestamp can no longer outvote Keys by consensus. The resolved conflict is recorded as `resolved: Keys:CreationDate preferred over QuickTime CreateDate ...` (`status: ok`, visible in `review.csv`/plan) and counted in `summary.txt` as `date conflicts resolved: N (keys vs quicktime)`; whole-hour/quarter-hour gaps keep the existing `conflict: timezone?` review policy.
+- Two units whose Takeout JSONs share the same `title` but have different EXIF `DateTimeOriginal` dates stay separate and keep their own EXIF+JSON date (a title collision never overrides per-file evidence); each carries a `title collision: Takeout title shared ...` flag (listed in `review.csv`) and the summary reports `title collisions split: N`.
+- Tests: new `date_priority_676_tests` (unit Keys vs QuickTime with non-tz gap and whole-hour guard; synthetic MP4 with Keys 2025-09-18 10:07:34-04:00 and all QuickTime/Track dates 2025-09-19 19:46:52 named from Keys; two synthetic JPEGs with the same Takeout title and different EXIF/JSON dates each named from its own date; summary lines and review.csv flags; existing priority tests unchanged). Docs updated (SKILL, date-sources.md, grouping.md, README).
+
+### shared
+
+- `shared/medialib.py` gains the shared decoder stderr classification helpers (also synced into every skill copy); `media-repair/diagnose.py` keeps its historical function names as aliases to the shared helpers. Existing #571 behaviour is unchanged and the repair suite stays green.
+- Version bump: all seven plugins at 2.0.17.
+
 ## [2.0.16] - 2026-12-26
 
 ### media-convert — parity accepts the XMPToolkit writer stamp (#671)

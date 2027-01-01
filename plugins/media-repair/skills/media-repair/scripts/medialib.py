@@ -1964,6 +1964,13 @@ def _candidate_rejection(src, d, meta, floor, path="", approved_override=False):
     return bad
 
 
+# ORGANIZE-DATE-PRIORITY #676: a Keys:CreationDate conflict resolved by
+# preferring Keys over QuickTime CreateDate carries this flag prefix; scan.py
+# counts it for the summary (`date conflicts resolved: N (keys vs quicktime)`).
+KEYS_QT_RESOLVED_PREFIX = "resolved: Keys:CreationDate preferred over QuickTime CreateDate"
+# Title-collision split flags use this prefix (`title collisions split: N`).
+TITLE_COLLISION_PREFIX = "title collision: Takeout title shared"
+
 # O23 (issue #138): a solitary date-only filename never beats a minute-level
 # consensus of >=2 independent sources. A filename date seen in bulk in this
 # batch (mass forwarding, e.g. 2025-05-11 in thousands of Takeout-renamed
@@ -2263,6 +2270,24 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         if c["rejected"]:
             flags.append(f"{c['source']}: {c['rejected']}")
     valid_all = [c for c in cands if not c["rejected"]]
+    # #676: Keys:CreationDate (with an explicit offset) is the Apple capture
+    # clock. When QuickTime:CreateDate disagrees beyond the 2 min tolerance and
+    # the gap is NOT a whole/quarter-hour (UTC/local) offset, Keys wins: all
+    # Track/Media dates read the same movie header clock, and a filename that
+    # matches it was derived from that re-encode/share timestamp, so neither
+    # may outvote Keys by consensus.
+    keys_c = next((c for c in valid_all
+                   if c["source"] == "QuickTime Keys:CreationDate"
+                   and r_keys and r_keys[1] is not None), None)
+    qt_c = next((c for c in valid_all
+                 if c["origin"] == "device-utc"
+                 and c["source"].startswith("QuickTime CreateDate")), None)
+    keys_qt_resolved = False
+    keys_qt_delta = 0.0
+    if keys_c is not None and qt_c is not None:
+        keys_qt_delta = abs((qt_c["datetime"] - keys_c["datetime"]).total_seconds())
+        if keys_qt_delta > 120 and not _tz_shaped(keys_qt_delta):
+            keys_qt_resolved = True
     # a dependent copy (or an ambiguous Takeout value) is chosen only when nothing else is valid
     chosen = next((c for c in valid_all if not c.get("dependent") and not c.get("ambiguous")), None) \
         or next(iter(valid_all), None)
@@ -2282,8 +2307,12 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         tz_guess = bool(best) and all(c.get("assumed_tz") for c in best) and \
             not chosen.get("assumed_tz") and \
             _tz_shaped((best[0]["datetime"] - chosen["datetime"]).total_seconds())
+        # #676: never let QuickTime/Track/Media (or a filename derived from
+        # that re-encode timestamp) outvote Keys:CreationDate by consensus.
+        qt_outvote = (keys_qt_resolved and chosen is keys_c and bool(best)
+                      and agree(best[0], qt_c) and not agree(best[0], chosen))
         if origins(best) >= 2 and origins(best) > origins(mine) and not agree(best[0], chosen) \
-                and not tz_guess:
+                and not tz_guess and not qt_outvote:
             flags.append(f"corrected by consensus: {chosen['source']} said "
                          f"{chosen['datetime']:%Y-%m-%d %H:%M}, but "
                          + " + ".join(c["source"] for c in best)
@@ -2373,6 +2402,18 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                     c["overridden"] = True
             chosen = guess
 
+    if keys_qt_resolved and chosen is keys_c:
+        # Keys wins; record the resolved conflict as informational (not the
+        # `conflict:` prefix: the file is not sent to review for this alone).
+        flags.append(
+            f"{KEYS_QT_RESOLVED_PREFIX} {keys_c['datetime']:%Y-%m-%d %H:%M:%S} over "
+            f"QuickTime CreateDate {qt_c['datetime']:%Y-%m-%d %H:%M:%S} "
+            f"({keys_qt_delta / 3600.0:.1f} h apart, not a whole-hour offset; "
+            "Track/Media share the QuickTime clock)")
+        for c in cands:
+            if c is qt_c:
+                c["overridden"] = True
+
     def wa_pair(a, b):
         """a real WhatsApp in-file time and its +-1 h copy, both on the filename day: not a
         conflict (larger whole-hour shifts are the UTC/local mix-up and stay a conflict).
@@ -2399,6 +2440,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             if c is chosen or c["rejected"] or c.get("overridden") or c["source"] in ("folder name",) \
                     or c["source"] in chosen["source"].split(" + ") or wa_pair(c, chosen):
                 continue
+            if keys_qt_resolved and chosen is keys_c and c is qt_c:
+                continue  # resolved in favour of Keys above (informational flag already set)
             delta = abs((c["datetime"] - chosen["datetime"]).total_seconds())
             hours = delta / 3600
             if 0.9 < hours <= 14.1 and abs(hours - round(hours)) * 3600 <= 90 \
@@ -4692,6 +4735,161 @@ def no_replace_rename(src, dst):
     raise OSError(errno.ENOTSUP,
                   "no atomic no-replace rename available on this filesystem "
                   "(no renameat2/RENAME_EXCL and no hard links)", src_s)
+
+
+# ------------------------------------------------------------ decoder stderr classification
+# Shared by media-repair's diagnose.py and media-convert's full-decode gate
+# (CONV-DECODE-NOISE #674, REPAIR-DECODE-FP #571): every skill must give the
+# same broken/benign answer for the same ffmpeg stderr. Only real decoder-origin
+# failures are errors; muxer/probe-only noise is informational. Keep this table
+# and the helpers in this one place so the two skills cannot drift.
+DECODE_LINES_MAX = 8
+DECODE_LINE_CHARS = 300
+DECODE_STRICTNESS = "-err_detect crccheck+bitstream+buffer"
+# Muxer/probe-only noise: the null muxer complaining about equal consecutive
+# dts on playable multi-stream files, ffmpeg's auto-inserted alphamerge filter
+# on HEIC stills whose auxiliary layer differs by a pixel, and the mjpeg
+# decoder walking embedded preview data (only benign with exit 0 and SOI/EOI).
+MUXER_DTS_RE = re.compile(
+    r"^\[(?:out#[^\]\s]*/)?null @ 0xADDR\] .*non monotonically increasing dts to muxer\b")
+ALPHAMERGE_RE = re.compile(
+    r"^\[Parsed_alphamerge_\d+ @ 0xADDR\] Input frame sizes do not match\b")
+MJPEG_OVERREAD_RE = re.compile(r"^\[mjpeg @ 0xADDR\] overread \d+\b")
+# Decoder tags whose errors mean only the audio stream is damaged (video
+# decoded cleanly -> copy video, re-encode audio).
+AUDIO_DECODERS = {
+    "aac", "aac_at", "aac_fixed", "ac3", "eac3", "alac", "dca", "truehd",
+    "flac", "mp3", "mp3adu", "mp3adufloat", "mp3float", "mp3on4",
+    "mp3on4float", "opus", "libopus", "vorbis", "libvorbis", "wmav1", "wmav2",
+}
+
+
+def decode_scrub(line):
+    """Replace volatile ffmpeg tokens (decoder context addresses) with a placeholder.
+
+    Journals (scan.py diagnose.jsonl) must be byte-identical across runs,
+    so raw `[mjpeg @ 0x...]` pointers can never be stored. Called on every
+    stored decoder/ffprobe line. glibc printf %p yields `0x...`, but Windows
+    MSVC printf %p has no 0x prefix (`[h264 @ 000001EF0211E140]`): both
+    normalize to 0xADDR so resume/--jobs journals match on every OS.
+    Idempotent: already-scrubbed 0xADDR is left alone.
+    """
+    line = re.sub(r"0[xX](?!ADDR\b)[0-9a-fA-F]+", "0xADDR", line)
+    return re.sub(r"(\[[^\s\[\]@]+ @ )(?:0[xX])?[0-9a-fA-F]{4,}(?![0-9a-fA-F])",
+                  r"\g<1>0xADDR", line)
+
+
+def decode_scrub_line(line, path):
+    """Scrub addresses and the diagnosed path (ffmpeg may echo it) for storage."""
+    line = decode_scrub(line)
+    if path:
+        for p in (path, os.path.abspath(path)):
+            if p:
+                line = line.replace(p, "FILE")
+    return line
+
+
+def decode_lines_store(lines, max_n=DECODE_LINES_MAX):
+    """First max_n unique lines, each truncated (stable across runs/OS)."""
+    out, seen = [], set()
+    for line in lines or []:
+        line = (line or "").strip()[:DECODE_LINE_CHARS]
+        if not line or line in seen:
+            continue
+        seen.add(line)
+        out.append(line)
+        if len(out) >= max_n:
+            break
+    return out
+
+
+def decode_line_decoder(line):
+    """Decoder tag of an ffmpeg log line (`[aac @ 0xADDR]`, `[aist#0:1/aac @ ...]`)."""
+    m = re.match(r"^\[([^\]\s]+) @ 0xADDR\]", line or "")
+    if not m:
+        return ""
+    tag = m.group(1)
+    if "/" in tag:
+        tag = tag.rsplit("/", 1)[1]
+    if tag.startswith("dec:"):
+        tag = tag[4:]
+    return tag
+
+
+def decode_jpeg_markers_ok(path, sig):
+    """SOI at the start and EOI at the end (JPEG); embedded JPEG for HEIC/AVIF.
+
+    The `[mjpeg] overread` line is only informational when ffmpeg exits 0 and
+    the markers prove the main image (or the embedded preview) is intact
+    (REPAIR-DECODE-FP #571).
+    """
+    try:
+        if sig == "jpeg":
+            if os.path.getsize(path) < 4:
+                return False
+            with open(path, "rb") as f:
+                if f.read(2) != b"\xff\xd8":
+                    return False
+                f.seek(-2, os.SEEK_END)
+                return f.read(2) == b"\xff\xd9"
+        seen_soi, prev = False, b""
+        with open(path, "rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    return False
+                data = prev + chunk
+                if not seen_soi:
+                    i = data.find(b"\xff\xd8")
+                    if i < 0:
+                        prev = data[-1:]
+                        continue
+                    seen_soi = True
+                    data = data[i + 2:]
+                if b"\xff\xd9" in data:
+                    return True
+                prev = data[-1:]
+    except OSError:
+        return False
+
+
+def decode_audio_only_errors(lines):
+    """True when every tagged line is from an audio decoder (video clean)."""
+    tags = [decode_line_decoder(l) for l in lines]
+    audio = [t for t in tags if t in AUDIO_DECODERS or t.startswith("pcm_")]
+    other = [t for t in tags if t and t not in AUDIO_DECODERS
+             and not t.startswith("pcm_")]
+    return bool(audio) and not other
+
+
+def classify_decode_lines(lines, rc, sig, path):
+    """Split scrubbed stderr lines into (real, benign, classes).
+
+    Real decoder-origin lines stay errors; muxer/probe-only noise is benign.
+    An overread line is benign only with exit 0 AND intact SOI/EOI markers.
+    A non-zero exit with no real line is never OK (synthetic error line).
+    """
+    real, benign, classes = [], [], {}
+    overread_ok = rc == 0 and decode_jpeg_markers_ok(path, sig)
+    for line in lines or []:
+        if MUXER_DTS_RE.search(line):
+            benign.append(line)
+            kind = "muxer_dts"
+        elif ALPHAMERGE_RE.search(line):
+            benign.append(line)
+            kind = "alphamerge"
+        elif MJPEG_OVERREAD_RE.search(line) and overread_ok:
+            benign.append(line)
+            kind = "mjpeg_overread"
+        else:
+            real.append(line)
+            kind = "decoder"
+        classes[kind] = classes.get(kind, 0) + 1
+    if rc != 0 and not real:
+        real = list(lines) or ["ffmpeg exited with code %s" % rc]
+        classes = {"decoder": len(real)}
+        benign = []
+    return real, benign, {k: v for k, v in classes.items() if v}
 
 
 # ------------------------------------------------------------------ progress

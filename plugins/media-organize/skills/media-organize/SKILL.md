@@ -5,7 +5,7 @@ license: MIT
 compatibility: Any agent that can run shell commands. Requires python3 (3.9+) and exiftool; ffmpeg/ffprobe for date recovery (ffmpeg-full for OCR). scripts/check_prereqs.sh checks them.
 metadata:
   author: romualdoag
-  version: "2.0.16"
+  version: "2.0.17"
   repository: https://github.com/romualdoag/romualdoag-public-skills
 ---
 
@@ -219,6 +219,12 @@ Two agreeing independent **origins** override a third (consensus); tags written 
 same clock (EXIF DateTimeOriginal + CreateDate + in-file XMP) are one vote. A solitary
 date-only filename loses to a minute-level 2-**source** consensus - and a filename
 date seen in bulk (>= 100 files in the batch) loses even with no WhatsApp/Takeout anchor.
+**Keys vs QuickTime:** when Apple `Keys:CreationDate` (offset) and `QuickTime:CreateDate`
+disagree beyond 2 min and not by a whole/quarter-hour offset, Keys wins (Track/Media share the
+header clock; a matching filename is the re-encode timestamp) and the resolved conflict is
+flagged/counted as `date conflicts resolved: N (keys vs quicktime)`. **Takeout title
+collisions:** units sharing a `title` with different EXIF `DateTimeOriginal` dates stay
+separate with per-file EXIF+JSON dates, flagged and counted as `title collisions split: N`.
 Full table:
 [references/date-sources.md](references/date-sources.md).
 
@@ -231,7 +237,8 @@ RAW + JPEG/HEIC of the same stem and second; edited variants (`IMG_E1234`,
 `-edited/-editado/-editada` with an agreeing time, also from a sibling Takeout
 part - the unit date stays the original's); sidecars that name the file.
 Every Takeout json stays with exactly the file it names (matched across sibling
-parts when needed). Ambiguous cases become
+parts when needed); a shared Takeout `title` is never evidence of one capture, so
+title collisions with different EXIF dates stay separate units (flagged). Ambiguous cases become
 separate units, and ambiguous sidecars are listed in `ignored` (attach by hand).
 Rules and tolerances: [references/grouping.md](references/grouping.md).
 

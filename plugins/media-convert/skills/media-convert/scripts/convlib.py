@@ -335,9 +335,15 @@ def decide(probe, meta, ctx, settings=None):
         return _d("repair-first", "R1", "ffprobe failed; see media-repair")
     if v is None:
         return _d("repair-first", "R1", "no video stream; see media-repair")
-    err = _lazy(ctx.get("decode_stderr"))
-    if err:
-        return _d("repair-first", "R1", "full decode reports errors: %s" % err.strip().splitlines()[0][:120])
+    dec = _lazy(ctx.get("decode_result"))
+    if isinstance(dec, dict):
+        real = dec.get("real") or []
+        if real:
+            return _d("repair-first", "R1", "full decode reports errors: %s" % str(real[0])[:120])
+    else:
+        err = _lazy(ctx.get("decode_stderr"))
+        if err:
+            return _d("repair-first", "R1", "full decode reports errors: %s" % err.strip().splitlines()[0][:120])
 
     ftype = file_type(probe, meta)
     audios, subs = streams(probe, "audio"), streams(probe, "subtitle")

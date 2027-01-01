@@ -563,10 +563,31 @@ def packet_pts(ffprobe, path):
     return cl.parse_pts_dts_csv(p.stdout)
 
 
-def decode_stderr(ffmpeg, path):
-    p = run([ffmpeg, "-nostdin", "-hide_banner", "-v", "error", "-xerror", "-i", path,
+def decode_result(ffmpeg, path):
+    """Run the full-decode gate and classify stderr with the shared media-repair rules.
+
+    CONV-DECODE-NOISE #674: the same helper media-repair uses (`ml.classify_decode_lines`,
+    REPAIR-DECODE-FP #571) splits real decoder errors from muxer/probe-only noise
+    (null-muxer non-monotonic dts, alphamerge, mjpeg overread with intact markers).
+    Returns {rc, real, benign, classes, lines, error}; benign lines are informational
+    and recorded on the item as `decode_warnings`, never repair-first/R1.
+    """
+    p = run([ffmpeg, "-nostdin", "-hide_banner", "-v", "error",
+             "-err_detect", "crccheck+bitstream+buffer", "-i", path,
              "-map", "0:v", "-map", "0:a?", "-f", "null", "-"])  # subtitles cannot go to the null muxer
-    return (p.stderr or "").strip() or ("ffmpeg exited %d" % p.returncode if p.returncode else "")
+    ext = ext_of(path)
+    sig = "jpeg" if ext in ("jpg", "jpeg", "jpe") else "video"
+    raw = [ml.decode_scrub_line(l, path) for l in (p.stderr or "").splitlines() if l.strip()]
+    real, benign, classes = ml.classify_decode_lines(raw, p.returncode, sig, path)
+    return {"rc": p.returncode, "real": real, "benign": benign, "classes": classes,
+            "lines": ml.decode_lines_store(raw + real),
+            "error": (real[0] if real else "")}
+
+
+def decode_stderr(ffmpeg, path):
+    """First real decoder error line (legacy helper; benign noise is not an error)."""
+    res = decode_result(ffmpeg, path)
+    return (res.get("error") or "").strip()
 
 
 def sha256_file(path):
@@ -1131,13 +1152,30 @@ def scan(a):
             subs_out = [dict(g, name=os.path.relpath(os.path.join(os.path.dirname(abs_t), g["name"]), root))
                         for g in cl.bitmap_sidecars(probe, stem)]
         sub_collision = any(os.path.lexists(os.path.join(root, g["name"])) for g in subs_out)
+        dec_box = {}
+
+        def decode_for_item(p=p, box=dec_box):
+            if "r" not in box:
+                box["r"] = decode_result(ffmpeg, p)
+            return box["r"]
+
         ctx = dict(ctx)
         ctx.update({"has_still_pair": lambda p=p, m=meta: has_still_pair(p, m),
                     "motion_still_pair": lambda p=p: motion_still_pair(p),
                     "motion_marker": lambda p=p, m=meta: motion_marker(p, m),
-                    "decode_stderr": lambda p=p: decode_stderr(ffmpeg, p),
+                    "decode_result": decode_for_item,
+                    "decode_stderr": lambda p=p: (decode_for_item(p).get("error") or ""),
                     "hdr10plus": bool(hdr.get("hdr10plus")), "target_collision": collides(p) or sub_collision})
         d = cl.decide(probe, meta, ctx, st)
+        dec = dec_box.get("r")
+        if dec and dec.get("benign") and d.cls != "never":
+            warns = ml.decode_lines_store(dec["benign"])
+            if warns:
+                item["decode_warnings"] = warns
+                flags = list(d.flags)
+                if not any("decode noise" in f for f in flags):
+                    flags.append("decode noise (informational): " + warns[0][:200])
+                d = d._replace(flags=flags)
         if d.cls in ("remux", "reencode"):
             item["target"] = os.path.relpath(abs_t, root)
             if subs_out:

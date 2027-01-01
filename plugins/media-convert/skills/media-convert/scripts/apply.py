@@ -1015,9 +1015,9 @@ def quality_hook(item, src, tmp, src_probe, out_probe, settings, logs_dir, ffmpe
 def structural_checks(ctx, item, st, src, tmp, sp, op, sprobe_pk, opk):
     f = []
     ffmpeg, ffprobe = ctx["ffmpeg"], ctx["ffprobe"]
-    err = sc.decode_stderr(ffmpeg, tmp)
-    if err:
-        f.append("decode errors: " + err.splitlines()[0][:200])
+    dec = sc.decode_result(ffmpeg, tmp)
+    if dec.get("real"):
+        f.append("decode errors: " + str(dec["real"][0])[:200])
     sv, ov = cl.main_video(sp), cl.main_video(op)
     if ov is None:
         return f + ["output has no video stream"]

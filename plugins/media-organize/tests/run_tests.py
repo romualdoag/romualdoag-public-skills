@@ -4006,6 +4006,78 @@ def declutter_skip_tests():
     return ok
 
 
+def date_priority_676_tests(w):
+    """#676: Keys:CreationDate beats QuickTime/Track on re-encoded iPhone videos;
+    Takeout title collisions never override per-file EXIF+JSON evidence."""
+    r = {}
+    # unit: Keys (with offset) vs QuickTime/CreateDate 29.7 h apart -> Keys kept
+    sys.path.insert(0, SCRIPTS)
+    import medialib as _ml
+    tz = _ml.tzinfo(TZ)
+    d = _ml.resolve_date("clip.mp4", {
+        "Keys:CreationDate": "2025:09:18 10:07:34-04:00",
+        "QuickTime:CreateDate": "2025:09:19 19:46:52",
+        "Track1:MediaCreateDate": "2025:09:19 19:46:52"}, {}, None, tz, True)
+    r["676 unit: Keys wins over QuickTime CreateDate (non whole-hour gap)"] = (
+        str(d["datetime"]) == "2025-09-18 10:07:34"
+        and d["source"] == "QuickTime Keys:CreationDate" and d["status"] == "ok"
+        and any(f.startswith(_ml.KEYS_QT_RESOLVED_PREFIX) for f in d["flags"]))
+    # unit: whole-hour (UTC/local) gap still goes to review, unchanged policy
+    d2 = _ml.resolve_date("clip.mp4", {
+        "Keys:CreationDate": "2025:09:18 10:07:34-04:00",
+        "QuickTime:CreateDate": "2025:09:18 15:07:34"}, {}, None, tz, True)
+    r["676 unit: whole-hour Keys vs QuickTime gap stays a tz conflict"] = (
+        str(d2["datetime"]) == "2025-09-18 10:07:34" and d2["status"] == "low-confidence"
+        and not any(f.startswith(_ml.KEYS_QT_RESOLVED_PREFIX) for f in d2["flags"]))
+
+    lib, dest = f"{w}/dp676lib", f"{w}/dp676dest"
+    # video fixture: Keys 2025-09-18 10:07:34-04:00 vs all QuickTime/Track dates 2025-09-19 19:46:52
+    vid(f"{lib}/v/apple_clip.mp4")
+    exif(f"{lib}/v/apple_clip.mp4",
+         "-Keys:CreationDate=2025:09:18 10:07:34-04:00",
+         "-QuickTime:CreateDate=2025:09:19 19:46:52",
+         "-Track1:TrackCreateDate=2025:09:19 19:46:52",
+         "-Track1:TrackModifyDate=2025:09:19 19:46:52",
+         "-Track1:MediaCreateDate=2025:09:19 19:46:52",
+         "-Track1:MediaModifyDate=2025:09:19 19:46:52")
+    # two JPEGs sharing one Takeout title, different EXIF and own JSON (both agree per file)
+    for name, dto, jts in (("2025-05-10.jpg", "2025:02:10 11:02:36", "2025-02-10 14:02:36"),
+                           ("2025-05-10(1).jpg", "2025:05:09 16:11:38", "2025-05-09 19:11:38")):
+        jpg(f"{lib}/t/{name}")
+        exif(f"{lib}/t/{name}", f"-DateTimeOriginal={dto}", "-OffsetTimeOriginal=-03:00")
+        with open(f"{lib}/t/{name}.json", "w") as fh:
+            json.dump({"title": "2025-05-10.jpg",
+                       "photoTakenTime": {"timestamp": _ts(jts)}}, fh)
+    out = f"{w}/dp676plan"
+    plan, _stdout = run_scan(lib, dest, out)
+    ops = {_rel(o["src"], lib): _rel(o["dst"], dest) for o in plan["operations"]}
+    dates = {_rel(g["main"], lib): g["date"] for g in plan["groups"]}
+    r["676 e2e: MP4 named from Keys:CreationDate (never QuickTime)"] = (
+        ops.get("v/apple_clip.mp4") == "2025/2025-09-18_100734.mp4"
+        and str(dates["v/apple_clip.mp4"]["datetime"]).startswith("2025-09-18 10:07:34")
+        and any(f.startswith(_ml.KEYS_QT_RESOLVED_PREFIX)
+                for f in dates["v/apple_clip.mp4"]["flags"]))
+    r["676 e2e: two title-colliding JPEGs keep their own dates"] = (
+        ops.get("t/2025-05-10.jpg") == "2025/2025-02-10_110236.jpg"
+        and ops.get("t/2025-05-10(1).jpg") == "2025/2025-05-09_161138.jpg"
+        and dates["t/2025-05-10.jpg"]["status"] == "ok"
+        and dates["t/2025-05-10(1).jpg"]["status"] == "ok"
+        and dates["t/2025-05-10.jpg"]["source"] == "EXIF DateTimeOriginal"
+        and dates["t/2025-05-10(1).jpg"]["source"] == "EXIF DateTimeOriginal")
+    summ = open(f"{out}/summary.txt", encoding="utf-8").read()
+    r["676 summary: date conflicts resolved: 1 (keys vs quicktime)"] = (
+        "date conflicts resolved: 1 (keys vs quicktime)" in summ)
+    r["676 summary: title collisions split: 2"] = ("title collisions split: 2" in summ)
+    r["676 title collision flag recorded on both units"] = (
+        all(any(str(f).startswith(_ml.TITLE_COLLISION_PREFIX) for f in dates[k]["flags"])
+            for k in ("t/2025-05-10.jpg", "t/2025-05-10(1).jpg")))
+    rev = open(f"{out}/review.csv", encoding="utf-8").read()
+    r["676 resolved conflict + title collision visible in review.csv"] = (
+        "resolved: Keys:CreationDate preferred over QuickTime CreateDate" in rev
+        and "title collision: Takeout title shared" in rev)
+    return r
+
+
 def main():
     w = sys.argv[1] if len(sys.argv) > 1 else tempfile.mkdtemp(prefix="media-organize-tests-")
     os.makedirs(w, exist_ok=True)
@@ -4272,6 +4344,7 @@ def main():
     loops.update(cli_usage_474_tests(w))
     loops.update(xres_tests(w))
     loops.update(repair_backup_tests(w))
+    loops.update(date_priority_676_tests(w))
     loops.update(review_ui_tests(w))
     for name, ok in loops.items():
         fails += not ok

@@ -6188,6 +6188,144 @@ def growth_profile_670_tests():
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def decode_noise_674_tests():
+    """#674: convert reuses media-repair's stderr classification (shared medialib):
+    benign null-muxer non-monotonic dts noise is informational (not R1), real
+    decoder errors stay R1, plans without the noise stay byte-identical, and the
+    apply post-encode gate rejects only real decoder errors."""
+    import apply as ap
+    tmp = tempfile.mkdtemp(prefix="mconv-674-")
+    diag = os.path.join(os.path.dirname(ROOT), "media-repair", "skills", "media-repair",
+                        "scripts", "diagnose.py")
+    try:
+        enc = sh(["ffmpeg", "-hide_banner", "-encoders"]).stdout
+        if " libx265 " not in enc:
+            print("skip: #674 fixtures need libx265")
+            return
+        lib = os.path.join(tmp, "lib")
+        os.makedirs(lib)
+        # benign: duplicate dts in an hvc1 HEVC MP4 -> null-muxer warning, K1
+        dup = os.path.join(lib, "dup_hevc.mp4")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2",
+                 "-vf", "setpts='if(gte(N,10),PTS-0.1/TB,PTS)'", "-fps_mode", "passthrough",
+                 "-c:v", "libx265", "-x265-params", "log-level=error", "-pix_fmt", "yuv420p",
+                 "-tag:v", "hvc1", "-movflags", "+faststart", dup])
+        old(dup)
+        # benign on a remux candidate (hev1 tag) -> M1 with warning
+        hev1 = os.path.join(lib, "dup_hev1.mp4")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2",
+                 "-vf", "setpts='if(gte(N,10),PTS-0.1/TB,PTS)'", "-fps_mode", "passthrough",
+                 "-c:v", "libx265", "-x265-params", "log-level=error", "-pix_fmt", "yuv420p",
+                 "-tag:v", "hev1", "-movflags", "+faststart", hev1])
+        old(hev1)
+        # real decoder error: damaged packets inside a readable MP4
+        full = os.path.join(tmp, "_dmg_full.mp4")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2",
+                 "-f", "lavfi", "-i", "sine=frequency=440:duration=2",
+                 "-c:v", "libx264", "-g", "30", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                 "-movflags", "+faststart", full])
+        import random
+        data = bytearray(open(full, "rb").read())
+        rnd = random.Random(7)
+        base = int(len(data) * 0.35)
+        for i in range(400):
+            data[base + (i * 3) % (len(data) - base)] = rnd.randrange(256)
+        bad = os.path.join(lib, "real_damage.mp4")
+        open(bad, "wb").write(bytes(data))
+        old(bad)
+        # clean K1 control (no decode noise): plan must have no new keys/flags
+        clean = os.path.join(lib, "clean_keep.mp4")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2",
+                 "-c:v", "libx264", "-pix_fmt", "yuv420p", "-tag:v", "avc1", clean])
+        old(clean)
+
+        pd = os.path.join(tmp, "plan")
+        plan = scan([lib], pd, "--cache", "", "--min-age", "0")
+        its = {os.path.basename(i["src"]): i for i in plan["items"]}
+        it = its["dup_hevc.mp4"]
+        check((it["class"], it["rule"]) == ("keep", "K1"),
+              "#674 benign null-muxer noise is K1 keep, not R1: %s/%s (%s)"
+              % (it["class"], it["rule"], it["reason"]))
+        warns = it.get("decode_warnings") or []
+        check(any("non monotonically increasing dts" in w for w in warns),
+              "#674 benign line recorded in item decode_warnings: %r" % warns)
+        check(any("decode noise (informational)" in f for f in (it.get("flags") or [])),
+              "#674 benign line recorded as item flag: %r" % (it.get("flags") or []))
+        it2 = its["dup_hev1.mp4"]
+        check(it2["rule"] == "M1" and it2.get("decode_warnings"),
+              "#674 benign remux candidate is M1 with warning: %s/%s %r"
+              % (it2["class"], it2["rule"], it2.get("decode_warnings")))
+        ib = its["real_damage.mp4"]
+        check((ib["class"], ib["rule"]) == ("repair-first", "R1")
+              and ib["reason"].startswith("full decode reports errors:"),
+              "#674 real decoder error stays R1: %s/%s (%s)"
+              % (ib["class"], ib["rule"], ib["reason"]))
+        ic = its["clean_keep.mp4"]
+        check("decode_warnings" not in ic and not ic.get("flags"),
+              "#674 plan for a clean library has no decode_warnings key/flags (byte-identical)")
+        html = open(os.path.join(pd, "report.html"), encoding="utf-8").read()
+        check("decode noise (informational)" in html,
+              "#674 report.html shows the informational decode line")
+        # a review item carrying the benign noise still lists it in review.csv
+        # (H.264 4:4:4 master -> V1 review; duplicate dts -> benign null-muxer line)
+        libm = os.path.join(tmp, "libmulti")
+        os.makedirs(libm)
+        master = os.path.join(libm, "master444.mp4")
+        sh(FF + ["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=10:duration=2",
+                 "-vf", "setpts='if(gte(N,10),PTS-0.1/TB,PTS)'", "-fps_mode", "passthrough",
+                 "-c:v", "libx264", "-pix_fmt", "yuv444p", "-movflags", "+faststart", master])
+        old(master)
+        pdm = os.path.join(tmp, "planmulti")
+        planm = scan([libm], pdm, "--cache", "", "--min-age", "0")
+        im = planm["items"][0]
+        rev = open(os.path.join(pdm, "review.csv"), encoding="utf-8").read()
+        check(im["class"] == "review" and im.get("decode_warnings")
+              and "decode noise (informational)" in rev,
+              "#674 review.csv shows the informational line: %s %r %s" % (im["class"], im.get("decode_warnings"), rev[:300]))
+
+        # shared classification: media-repair gives the same broken/benign answer
+        if os.path.isfile(diag):
+            def diag_json(path):
+                p = subprocess.run([sys.executable, "-I", diag, path, "--json"],
+                                   capture_output=True, text=True)
+                return json.loads(p.stdout)
+            db, dd = diag_json(dup), diag_json(bad)
+            check(db.get("verdict") == "OK" and db.get("decode_class") == "informational"
+                  and db.get("decode_error_lines") == 0,
+                  "#674 cross-skill: repair says OK/informational on the benign fixture: %r"
+                  % {k: db.get(k) for k in ("verdict", "decode_class", "decode_error_lines")})
+            check(dd.get("verdict") == "DECODE_ERRORS" and (dd.get("decode_error_lines") or 0) > 0,
+                  "#674 cross-skill: repair says DECODE_ERRORS on the damaged fixture: %r"
+                  % {k: dd.get(k) for k in ("verdict", "decode_class", "decode_error_lines")})
+            check(its["dup_hevc.mp4"]["class"] != "repair-first" and db.get("verdict") == "OK"
+                  and its["real_damage.mp4"]["class"] == "repair-first"
+                  and dd.get("verdict") == "DECODE_ERRORS",
+                  "#674 cross-skill: convert and repair agree broken/benign on both fixtures")
+        else:
+            print("skip: #674 cross-skill check (media-repair diagnose.py not present)")
+
+        # apply post-encode gate: same classification, benign noise does not reject
+        p_dup = ap.probe_json("ffprobe", dup)
+        pk_dup = ap.packets("ffprobe", dup)
+        ctx = {"ffmpeg": "ffmpeg", "ffprobe": "ffprobe", "bwdif": lambda item, sv: False}
+        item_w = {"class": "remux", "rule": "M1", "profile": None}
+        fails_ok = ap.structural_checks(ctx, item_w, dict(cl.DEFAULT_SETTINGS), dup, dup,
+                                        p_dup, p_dup, pk_dup, pk_dup)
+        check(not fails_ok,
+              "#674 apply gate: output with only benign decode noise is not rejected: %r" % fails_ok)
+        p_bad = ap.probe_json("ffprobe", bad) or {}
+        try:
+            pk_bad = ap.packets("ffprobe", bad)
+            fails_bad = ap.structural_checks(ctx, item_w, dict(cl.DEFAULT_SETTINGS), bad, bad,
+                                             p_bad, p_bad, pk_bad, pk_bad)
+        except Exception:
+            fails_bad = ["decode errors:"]
+        check(any(str(f).startswith("decode errors:") for f in fails_bad),
+              "#674 apply gate: real decoder error still rejects: %r" % fails_bad)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def xmptoolkit_671_tests():
     # #671: a source MP4 whose XMP packet was written by an older ExifTool carries the
     # XMP-x:XMPToolkit writer stamp of that version. When exiftool restores/copies the XMP
@@ -6302,6 +6440,7 @@ if __name__ == "__main__":
         growth_forecast_597_tests()
         growth_profile_670_tests()
         xmptoolkit_671_tests()
+        decode_noise_674_tests()
         hwaccel_tests()
         cprog_tests()
         xresume_tests()

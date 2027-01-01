@@ -32,7 +32,7 @@ Rules are evaluated **top to bottom and the first match wins**. Every rule id be
 | `remux` | container/tag change, video copied bit-exact (`-c:v copy`); audio copied, or transcoded only when §2.5 requires it (`remux+audio`) | yes |
 | `reencode` | video re-encoded with a quality-based profile (§2) | yes |
 | `review` | conversion possible only with a loss that the user must accept (a flag names the loss) or a case the spec refuses to guess; skipped by default | no |
-| `repair-first` | probe or full decode fails; points to media-repair | no |
+| `repair-first` | probe fails or full decode reports a real decoder error (benign muxer noise is informational, #571/#674); points to media-repair | no |
 
 ### 1.2 Compliance predicates (used by the rules)
 
@@ -95,7 +95,7 @@ frame=side_data_list -of json`; the same probe returns `Mastering display metada
 | N6 | spatial / multi-view: the stream reports `view_ids_available` or `Stereo 3D` side data, or exiftool shows a `vexu`/stereo box | never | normal HEVC encoders keep only one eye. Detection is best-effort (UNVERIFIED on real files), and N8 also catches these files because they carry Apple data tracks |
 | N7 | `avg_frame_rate > 61` (high-frame-rate / slow-motion capture) | never | slow-motion ramps live in Apple timed metadata; capture files are already HEVC/H.264 |
 | N8 | `Keys:ContentIdentifier` present (not caught by N4) | never | Apple-paired asset; keep the identity intact |
-| R1 | probe fails, there is no video stream, or `ffmpeg -v error -xerror -i SRC -map 0:v -map 0:a? -f null -` writes anything to stderr | repair-first | never convert a broken file; media-repair diagnoses it |
+| R1 | probe fails, there is no video stream, or the full decode (`ffmpeg -v error -err_detect crccheck+bitstream+buffer -i SRC -map 0:v -map 0:a? -f null -`) writes a real decoder error to stderr. Shared classification with media-repair (#571/#674): muxer/probe-only noise (null-muxer non-monotonic dts, alphamerge, mjpeg overread with exit 0 and intact markers) is benign and recorded on the item as `decode_warnings` + an informational flag, never `repair-first` | repair-first | never convert a broken file; media-repair diagnoses it |
 | K1 | V_OK and TAG_OK and CONT_OK and every audio stream is A_OK and every subtitle is S_OK (data streams of any kind allowed) | keep | already the standard. A missing `faststart` alone is **not** a reason to rewrite: the gain is near zero and every rewrite risks metadata |
 | V1 | lossless or mezzanine source: `codec_name in {"prores","ffv1","rawvideo","huffyuv","utvideo","dnxhd","cfhd","v210"}`, or `h264` with `profile == "High 4:4:4 Predictive"` | review | a deliberate master; turning it into a lossy file is the user's call (`--allow-lossy-from-master`) |
 | V2 | a data stream that is not DATA_OK (`mebx`, `gpmd`, unknown) or an attachment, and the class would otherwise be remux/reencode | review | it cannot be carried; dropping it needs `--drop-data-streams` (the loss is listed per file) |
@@ -440,9 +440,11 @@ must-match, in case a future rule lets such a file through.
 
 ### 5.1 Structural checks (always, every written file; **FAIL** on any)
 
-- Full decode of TMP: `ffmpeg -v error -xerror -i TMP -map 0:v -map 0:a? -f null -`; stderr must be
-  empty. (Subtitle streams are excluded: they cannot be written to the null muxer, so mapping
-  them would wrongly fail every file with subtitles.)
+- Full decode of TMP: `ffmpeg -v error -err_detect crccheck+bitstream+buffer -i TMP -map 0:v -map 0:a? -f null -`;
+  the stderr classification is shared with media-repair (`medialib.classify_decode_lines`): only
+  real decoder errors fail, benign muxer/probe noise (null-muxer non-monotonic dts, ...) passes.
+  (Subtitle streams are excluded: they cannot be written to the null muxer, so mapping them
+  would wrongly fail every file with subtitles.)
 - `codec_name`, `profile`, `codec_tag_string`, `pix_fmt` and `color_*` equal the profile
   target.
 - Duration delta ≤ 1 frame (video) and ≤ 1 audio frame per audio stream.

@@ -713,6 +713,52 @@ def build_reset_clusters(planned, meta):
     return out
 
 
+def split_title_collisions(planned, meta, roots):
+    """#676: two units sharing one Takeout `title` with different EXIF dates.
+
+    A Takeout `title` is a display/file name, not a capture id: unrelated photos
+    can share it. Such a collision must never merge units or let one unit
+    inherit the other's date. Files whose own EXIF DateTimeOriginal (+offset)
+    and own JSON agree keep their per-file evidence; colliding units stay
+    separate and carry an informational flag (listed in review.csv). Returns
+    the list of flagged units.
+    """
+    groups = defaultdict(list)
+    for g in planned:
+        tj = g.get("takeout")
+        if not tj:
+            continue
+        title = ml.read_takeout_title(tj)
+        if not title:
+            continue
+        m = meta.get(os.path.abspath(g["main"]), {})
+        r = ml.parse_dt(ml.tag(m, "ExifIFD:DateTimeOriginal", "DateTimeOriginal"))
+        if not r or ml.is_bad_date(r[0]):
+            continue
+        scope = ml.album_key(g["dir"], roots)
+        if scope is None:
+            scope = os.path.normcase(os.path.abspath(g["dir"]))
+        groups[(scope, ml.takeout_family_key(title))].append((g, r[0]))
+    flagged = []
+    seen = set()
+    for _key, xs in sorted(groups.items(), key=lambda kv: str(kv[0])):
+        if len(xs) < 2:
+            continue
+        times = [t for _g, t in xs]
+        if max(times) - min(times) <= dt.timedelta(seconds=2):
+            continue  # same EXIF instant: nothing to split
+        for g, _t in xs:
+            if id(g) in seen:
+                continue
+            seen.add(id(g))
+            tile = ("%s by %d units with different EXIF dates - kept separate, "
+                    "per-file date kept" % (ml.TITLE_COLLISION_PREFIX, len(xs)))
+            if not any(str(f).startswith(ml.TITLE_COLLISION_PREFIX) for f in g["date"]["flags"]):
+                g["date"]["flags"].append(tile)
+            flagged.append(g)
+    return flagged
+
+
 def main():
     ml.fix_stdio()
     a = parse_args(sys.argv[1:])
@@ -1045,6 +1091,8 @@ def main():
             print("resume: cannot compact %s (%s) - resuming still works" % (JOURNAL_NAME, exc),
                   file=sys.stderr)
 
+    title_split = split_title_collisions(planned, meta, roots)
+
     # ---- names -----------------------------------------------------------------
     buckets = defaultdict(list)
     review = []
@@ -1331,7 +1379,15 @@ def main():
     lines = [f"files scanned: {len(files)}   groups (photo/video + sidecars): {len(planned)}",
              f"operations: {len(ops)}   ignored: {len(others)}",
              "status: " + ", ".join(f"{k}={v}" for k, v in st_c.most_common()),
-             "date source: " + ", ".join(f"{k}={v}" for k, v in src_c.most_common()),
+             "date source: " + ", ".join(f"{k}={v}" for k, v in src_c.most_common())]
+    n_kq = sum(1 for g in planned
+               if any(str(f).startswith(ml.KEYS_QT_RESOLVED_PREFIX)
+                      for f in g["date"].get("flags", [])))
+    if n_kq:
+        lines.append(f"date conflicts resolved: {n_kq} (keys vs quicktime)")
+    if title_split:
+        lines.append(f"title collisions split: {len(title_split)}")
+    lines += [
              f"groups with sequence suffix (same second): {seq}",
              tfolders_line,
              f"review needed: {len(review)} (see review.csv)",
