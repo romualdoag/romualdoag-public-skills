@@ -41,6 +41,21 @@ scan.py (só leitura) -> report.html / report.csv / summary.txt -> você revisa
   cada série em uma linha representante no CSV mantendo o `plan.json` completo. Quando duas
   classes exatas (cópias idênticas) são related, um único registro de par de classes traz
   os membros dos dois lados e a contagem de pares, sem expandir o produto cartesiano.
+- **same capture (#675):** duas fotos com o mesmo `ContentIdentifier` da Apple
+  (MakerNotes/Keys), mesmo `DateTimeOriginal`(+offset) e mesmo modelo de câmera são
+  candidatas; só viram grupo `same` depois que o check perceptual existente confirma a
+  mesma imagem (resize/rotação/formato permitidos, inclusive rotação de 90/180/270° quando
+  uma cópia perdeu a orientação). Par same-ID visualmente diferente (edição/recorte/rajada)
+  fica `related`, nunca movido; JPEG-em-`.heic` órfão sem parceiro same-ID nunca é
+  sinalizado. Grupos same-capture levam `same_capture: true`, o keeper prefere maior
+  resolução/formato original (HEIC real sobre JPEG-em-`.heic`), a unidade Live do perdedor
+  leva seu vídeo de movimento, e findings no perdedor mostram a extensão trocada (bytes
+  JPEG em `.heic`, com `googlePhotosOrigin` do JSON do Takeout) e quando o motion vídeo é
+  byte-idêntico ao do keeper. `summary.txt` ganha
+  `same-capture low-res copies: N groups (M files, X GB)`; hints/report sempre, merge
+  opt-in `--merge-metadata` como no #590. O decode HEIF lê o item primário/Tile Grid
+  (HEIC multi-grupo iPhone 17) e aplica `irot`/orientação Exif antes de comparar, gerar
+  hash ou miniatura; bibliotecas sem colisão de CID mantêm o plano/relatório byte-idênticos.
 - **Qual cópia fica:** pasta de referência > mais pixels > profundidade de bits > original da
   câmera (não reencodado) > cópia datada (data de captura presente) > codec (tipo real do
   arquivo) > bitrate/tamanho (mesmo codec) > Live Photo > mais metadados (conteúdo de sidecars

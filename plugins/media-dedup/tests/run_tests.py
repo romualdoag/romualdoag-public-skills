@@ -147,7 +147,7 @@ def part1():
                 "test_takeout_trash.py", "test_system_dirs.py",
                 "test_social_android_634.py", "test_sidecar_hints.py",
                 "test_large_time_588.py", "test_keeper_info_590.py",
-                "test_takeout_mispair_595.py"):
+                "test_takeout_mispair_595.py", "test_same_capture_675.py"):
         r = run([sys.executable, "-I", os.path.join(HERE, mod)])
         tail = (r.stdout + r.stderr).strip().splitlines()[-3:]
         # full output on failure (CI-only failures are undebuggable from a tail)
