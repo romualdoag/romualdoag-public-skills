@@ -20,6 +20,13 @@ Covered:
 7. Libraries without ContentIdentifier collisions keep the old plan shape (no
    same_capture/findings keys; duplicate groups behave as before).
 
+Also covered: burst guard veto/missing subsec, offset-missing copy candidate,
+16-bit/32-bit grid dims, ipma version/flags matrix, spec irot Box, 1x1 grid,
+malformed grid fail-closed, ffprobe without stream groups, orientation fallback.
+
+Requires ffmpeg with libx265, ffprobe and exiftool; skips (silently) on hosts
+without them (CI images include libx265, so the class is exercised there).
+
 Run: python3 -I plugins/media-dedup/tests/test_same_capture_675.py
 """
 import hashlib
@@ -190,7 +197,9 @@ def apple_meta(path, cid, dto="2024:05:06 07:08:09", off="-03:00",
     with open(mn, "wb") as fh:
         fh.write(maker_notes(cid))
     args = ["exiftool", "-overwrite_original", "-q", "-Make=Apple", "-Model=" + model,
-            "-DateTimeOriginal=" + dto, "-OffsetTimeOriginal=" + off, "-MakerNotes<=" + mn]
+            "-DateTimeOriginal=" + dto, "-MakerNotes<=" + mn]
+    if off is not None:
+        args.append("-OffsetTimeOriginal=" + off)
     if ori is not None:
         args.append("-Orientation#=%d" % ori)
     if subsec is not None:
@@ -260,7 +269,7 @@ class SameCapture675(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.lib = os.path.join(self.tmp, "lib")
         self.out = os.path.join(self.tmp, "out")
-        for sub in ("grp", "rel", "orphan", "rot", "plain", "burst"):
+        for sub in ("grp", "rel", "orphan", "rot", "plain", "burst", "sub", "off"):
             os.makedirs(os.path.join(self.lib, sub))
 
     def build_group_case(self, root=None):
@@ -357,6 +366,30 @@ class SameCapture675(unittest.TestCase):
         ff("-i", src, "-frames:v", "1", "-q:v", "6", b)
         apple_meta(a, "CID-BURST-1", ori=None, subsec="10")
         apple_meta(b, "CID-BURST-1", ori=None, subsec="20")
+        return a, b
+
+    def build_subsec_missing_case(self, root=None):
+        root = root or self.lib
+        src = os.path.join(self.tmp, "sub_src.png")
+        plasma(src, 53)
+        a = os.path.join(root, "sub", "SUB_A.jpg")
+        b = os.path.join(root, "sub", "SUB_B.jpg")
+        ff("-i", src, "-frames:v", "1", "-q:v", "2", a)
+        ff("-i", src, "-frames:v", "1", "-q:v", "6", b)
+        apple_meta(a, "CID-SUB-1", ori=None, subsec="123")
+        apple_meta(b, "CID-SUB-1", ori=None)  # copy lost SubSecTimeOriginal
+        return a, b
+
+    def build_offset_missing_case(self, root=None):
+        root = root or self.lib
+        src = os.path.join(self.tmp, "off_src.png")
+        plasma(src, 13)
+        a = os.path.join(root, "off", "OFF_A.jpg")
+        b = os.path.join(root, "off", "OFF_B.jpg")
+        ff("-i", src, "-frames:v", "1", "-q:v", "2", a)
+        ff("-i", src, "-frames:v", "1", "-q:v", "5", b)
+        apple_meta(a, "CID-OFF-1", ori=None)  # OffsetTimeOriginal -03:00
+        apple_meta(b, "CID-OFF-1", ori=None, off=None)  # copy lost offset
         return a, b
 
     # ---- 1+2+3: end-to-end scan ------------------------------------------
@@ -480,6 +513,18 @@ class SameCapture675(unittest.TestCase):
         self.assertIn("separate shots", rels[0]["why"])
         self.assertTrue(rels[0]["why"].startswith("same capture ID but visually different"))
 
+    def test_subsec_or_offset_missing_copy_still_groups(self):
+        self.build_subsec_missing_case()
+        self.build_offset_missing_case()
+        r = scan_lib(self.lib, self.out)
+        self.assertEqual(r.returncode, 0, r.stderr[-1000:])
+        plan = plan_of(self.out)
+        sc = [g for g in plan["groups"] if g.get("same_capture")]
+        self.assertEqual(len(sc), 2, sc)
+        names = [{os.path.basename(m["path"]) for m in g["members"]} for g in sc]
+        self.assertIn({"SUB_A.jpg", "SUB_B.jpg"}, names)
+        self.assertIn({"OFF_A.jpg", "OFF_B.jpg"}, names)
+
     def test_heif_ipma_flags_and_irot(self):
         src = os.path.join(self.tmp, "ipma_src.png")
         plasma(src, 41, "160x60")
@@ -529,6 +574,30 @@ class SameCapture675(unittest.TestCase):
         finally:
             sl.FFPROBE = real_probe
             sl._HEIF_STREAM_CACHE.clear()
+        # no irot/exif: orientation unknown (None), describe falls back to
+        # ExifTool tags; a 1x1 grid still decodes via single-stream filter.
+        pnone = os.path.join(self.tmp, "no_ori.heic")
+        build_heif(pnone, {"id": 10, "tiles": tiles, "rows": 1, "cols": 2,
+                           "w": 160, "h": 60})
+        self.assertIsNone(sl.image_orientation(pnone))
+        un = {"path": pnone, "sidecars": []}
+        scan.describe(un, {os.path.abspath(pnone): {
+            "Orientation": "6", "ImageWidth": "160", "ImageHeight": "60"}})
+        self.assertEqual((un["w"], un["h"]), (60, 160))
+        # malformed grid (rows*cols != dimg tile count) fails closed (decode None)
+        bad = os.path.join(self.tmp, "bad_grid.heic")
+        build_heif(bad, {"id": 10, "tiles": tiles, "rows": 2, "cols": 2,
+                         "w": 160, "h": 60})
+        self.assertIsNone(sl.decode(bad, 160, 60, "rgb24"))
+        # 1x1 grid decodes instead of returning undecodable
+        src1 = os.path.join(self.tmp, "one_src.png")
+        plasma(src1, 43, "80x60")
+        hv1, d1 = hevc_item(src1, 80, 60, 0, 0, os.path.join(self.tmp, "one_tile.mp4"))
+        one = os.path.join(self.tmp, "one_grid.heic")
+        build_heif(one, {"id": 10, "tiles": [(1, d1, 80, 60, hv1)], "rows": 1,
+                         "cols": 1, "w": 80, "h": 60})
+        self.assertEqual(sl.native_size(one), (80, 60))
+        self.assertIsNotNone(sl.decode(one, 80, 60, "rgb24"))
         # real-world irot-only HEIC (no Exif Orientation): decoded displayed image
         # matches the upright reference picture.
         ref = os.path.join(self.tmp, "ipma_ref.jpg")

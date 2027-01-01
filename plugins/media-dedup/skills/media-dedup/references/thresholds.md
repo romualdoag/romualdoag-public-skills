@@ -400,6 +400,10 @@ the same picture, allowing resize, format change and a 90/180/270-degree rotatio
 fallback for a copy whose orientation tag was lost. A same-ID pair that fails the
 visual check (edit, crop, burst frame or a stray collision) is listed as `related`,
 never moved. Orphans (a JPEG-in-`.heic` with no same-ID partner) are never candidates.
+The DateTimeOriginal UTC offset must match when both sides have one, but a copy that
+lost OffsetTimeOriginal (or SubSecTimeOriginal on only one side) still becomes a
+candidate and the visual check decides; two different non-empty subseconds are a
+burst/retake veto (both present and different).
 
 Decoding the HEIC side matters for this class: iPhone 17 / iOS 26 HEIC files are
 multi-stream HEIF containers (primary Tile Grid 5712x4284, gray 2856x2142 grid, Main 10

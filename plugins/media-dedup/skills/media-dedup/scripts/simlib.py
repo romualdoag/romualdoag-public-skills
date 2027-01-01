@@ -419,12 +419,16 @@ def _heif_parse_meta(path, meta):
                     h32 = _be(gdata, 8, 4)
                     if 0 < w32 <= 100000 and 0 < h32 <= 100000:
                         ow, oh = w32, h32
-            tiles = []
-            for t in (refs.get("dimg") or {}).get(primary, []):
-                if t in items:
-                    tiles.append(t)
+            tile_refs = list((refs.get("dimg") or {}).get(primary, []))
+            tiles = [t for t in tile_refs if t in items]
+            if len(tile_refs) != rows * cols or len(tiles) != rows * cols:
+                # Malformed grid (missing/dangling dimg references): fail closed
+                # rather than laying out shifted tiles (decode then returns None).
+                tiles = []
             grid = {"rows": rows, "cols": cols, "out_w": ow, "out_h": oh,
                     "tiles": tiles}
+            if not tiles:
+                grid["invalid"] = True
     # Orientation: Exif Orientation (via cdsc reference from primary, or the
     # first Exif item), else irot (angle is anti-clockwise in 90-degree units).
     exif_ori = None
@@ -449,10 +453,12 @@ def _heif_parse_meta(path, meta):
     # Orientation tag when both exist; irot angle is anti-clockwise 90-degree units.
     if irot is not None:
         ori = {0: 1, 1: 8, 2: 3, 3: 6}.get(irot, 1)
-    else:
+    elif exif_ori is not None:
         ori = exif_ori or 1
-    if not ori:
-        ori = 1
+    else:
+        # Neither irot nor a parsable Exif Orientation: unknown, let callers
+        # (describe) fall back to ExifTool tags instead of pretending orientation 1.
+        ori = None
     # Only consider a HEIF stream-selection path when the primary item is an
     # image item we know how to decode (hvc1/hev1/grid); otherwise return None
     # so the old decode path handles unusual containers.
@@ -549,7 +555,7 @@ def _heif_grid_filter(info, smap):
     grid = info.get("grid") or {}
     tiles = grid.get("tiles") or []
     rows, cols = grid.get("rows") or 0, grid.get("cols") or 0
-    if len(tiles) < 2 or rows <= 0 or cols <= 0:
+    if not tiles or rows <= 0 or cols <= 0 or len(tiles) != rows * cols:
         return None, None
     props = info.get("props") or {}
     dims = []
@@ -576,6 +582,16 @@ def _heif_grid_filter(info, smap):
     oh = grid.get("out_h") or maxh
     if not ow or not oh or ow <= 0 or oh <= 0:
         ow, oh = maxw, maxh
+    if len(tiles) == 1:
+        tid = tiles[0]
+        maxw, maxh = tw, th
+        ow = grid.get("out_w") or maxw
+        oh = grid.get("out_h") or maxh
+        if not ow or not oh or ow <= 0 or oh <= 0:
+            ow, oh = maxw, maxh
+        graph = f"[0:{smap[tid]['index']}]"
+        graph += (f"crop={ow}:{oh}:0:0" if ow < maxw or oh < maxh else "null")
+        return graph, (ow, oh)
     graph = ("".join(labels)
              + f"xstack=inputs={len(tiles)}:layout=" + "|".join(layout))
     if ow < maxw or oh < maxh:

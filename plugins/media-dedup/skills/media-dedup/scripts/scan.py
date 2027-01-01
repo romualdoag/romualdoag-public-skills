@@ -3046,9 +3046,15 @@ def _same_capture_confirm(A, B, skip_rot0=False):
     if not (dims_a[0] and dims_a[1] and dims_b[0] and dims_b[1]):
         return "related", "same capture ID but image dimensions unknown (visual check not possible)"
     if burst_guard(A, B):
-        return "related", (f"same capture ID but visually different: separate shots "
-                           f"(capture times {A['dto']}.{A['subsec']} vs "
-                           f"{B['dto']}.{B['subsec']}) - burst or retake")
+        sa = str(A.get("subsec") or "").strip()
+        sb = str(B.get("subsec") or "").strip()
+        # Only a differing subsecond on BOTH sides is a burst/retake veto. A copy
+        # that lost SubSecTimeOriginal (empty on one side) must still reach the
+        # visual confirmation - the copy is often the Takeout JPEG-in-.heic one.
+        if sa and sb:
+            return "related", (f"same capture ID but visually different: separate shots "
+                               f"(capture times {A['dto']}.{sa} vs {B['dto']}.{sb}) "
+                               f"- burst or retake")
     aspect_a = dims_a[0] / dims_a[1]
     best = None
     aspect_bad = False
@@ -4145,17 +4151,28 @@ def _main():
     # A same-ID pair that fails the visual check stays related (never actionable).
     sc_pairs = set()
     if not a["exact_only"]:
-        sc_keys = defaultdict(set)
+        # Bucket by (ContentIdentifier, DateTimeOriginal, camera model); the UTC
+        # offset is required to MATCH when both sides have one, but a Takeout copy
+        # that lost OffsetTimeOriginal (+/-hh:mm) still becomes a candidate and
+        # the visual check decides. Two non-null different offsets are rejected.
+        sc_keys = defaultdict(list)
         for i, u in enumerate(units):
             k = _same_capture_key(u)
             if k is not None:
-                sc_keys[k].add(rep(i))
+                sc_keys[(k[0], k[1], k[3])].append((rep(i), k[2]))
         cand_pairs = set()
-        for ids in sc_keys.values():
-            ids = sorted(ids)
-            for xi in range(len(ids)):
-                for yi in range(xi + 1, len(ids)):
-                    cand_pairs.add((ids[xi], ids[yi]))
+        for entries in sc_keys.values():
+            if len(entries) < 2:
+                continue
+            for xi in range(len(entries)):
+                xa, oa = entries[xi]
+                for yi in range(xi + 1, len(entries)):
+                    xb, ob = entries[yi]
+                    if xa == xb:
+                        continue
+                    if oa is not None and ob is not None and oa != ob:
+                        continue
+                    cand_pairs.add((min(xa, xb), max(xa, xb)))
         for x, y in sorted(cand_pairs):
             if x == y:
                 continue
@@ -4169,7 +4186,13 @@ def _main():
                         "; same capture (ContentIdentifier match, same "
                         "DateTimeOriginal+offset, same camera model)"))
                 continue
-            v, why = _same_capture_confirm(units[x], units[y], skip_rot0=existing is not None)
+            # Gate-"related" verdicts (burst guard/pHash/framing) did not run the
+            # full tile check, so retry rotation 0 as well; a compare-"related"
+            # ("looks alike ...") keeps its verdict without a duplicate decode.
+            gate_related = bool(existing and existing[0] == "related"
+                                and not existing[1].startswith("looks alike"))
+            v, why = _same_capture_confirm(units[x], units[y],
+                                           skip_rot0=existing is not None and not gate_related)
             if v == "same":
                 verdicts[(x, y)] = ("same", why)
                 sc_pairs.add((x, y))
