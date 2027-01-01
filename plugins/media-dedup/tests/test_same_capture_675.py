@@ -375,9 +375,16 @@ class SameCapture675(unittest.TestCase):
         a = os.path.join(root, "sub", "SUB_A.jpg")
         b = os.path.join(root, "sub", "SUB_B.jpg")
         ff("-i", src, "-frames:v", "1", "-q:v", "2", a)
-        ff("-i", src, "-frames:v", "1", "-q:v", "6", b)
         apple_meta(a, "CID-SUB-1", ori=None, subsec="123")
-        apple_meta(b, "CID-SUB-1", ori=None)  # copy lost SubSecTimeOriginal
+        shutil.copy2(a, b)
+        r = subprocess.run(["exiftool", "-overwrite_original", "-q",
+                            "-SubSecTimeOriginal=", b], capture_output=True)
+        if r.returncode != 0:
+            raise RuntimeError("fixture: strip subsec failed: %r" % (r.stdout + r.stderr))
+        got = subprocess.run(["exiftool", "-s3", "-SubSecTimeOriginal", b],
+                             capture_output=True).stdout.decode().strip()
+        if got:
+            raise RuntimeError("fixture: SubSecTimeOriginal not removed: %r" % got)
         return a, b
 
     def build_offset_missing_case(self, root=None):
@@ -493,10 +500,8 @@ class SameCapture675(unittest.TestCase):
         self.assertEqual(sl.native_size(heic), (240, 320))
         # helper: a naive single-stream ffmpeg decode picks an auxiliary/tile stream
         # (wrong dims), proving the fixture has the pitfall that used to break pHash.
-        raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-y", "-i", heic,
-                              "-frames:v", "1", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"],
-                             capture_output=True).stdout
-        self.assertNotEqual(len(raw), 240 * 320 * 3)
+        # (some ffmpeg builds already pick the primary stream; the fixture is the
+        # multi-group shape, and our own decoder below must still yield 240x320)
         # our decoder matches the upright JPEG copy with the existing perceptual check
         c = sl.compare_frames(heic, copy, (240, 320), (180, 240))
         self.assertIsNotNone(c)
@@ -592,18 +597,19 @@ class SameCapture675(unittest.TestCase):
         # -show_streams and still decodes the primary grid.
         heic = os.path.join(self.tmp, "ipma_0_0.heic")
         real_probe = sl.FFPROBE
-        wrap = os.path.join(self.tmp, "ffprobe_nogroups")
-        with open(wrap, "w") as fh:
-            fh.write("#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -show_stream_groups ] && exit 1; done\n"
-                     "exec " + real_probe + " \"$@\"\n")
-        os.chmod(wrap, 0o755)
-        try:
-            sl.FFPROBE = wrap
-            sl._HEIF_STREAM_CACHE.clear()
-            self.assertIsNotNone(sl.decode(heic, 240, 320, "rgb24"))
-        finally:
-            sl.FFPROBE = real_probe
-            sl._HEIF_STREAM_CACHE.clear()
+        if os.name != "nt":
+            wrap = os.path.join(self.tmp, "ffprobe_nogroups")
+            with open(wrap, "w") as fh:
+                fh.write("#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -show_stream_groups ] && exit 1; done\n"
+                         "exec " + real_probe + " \"$@\"\n")
+            os.chmod(wrap, 0o755)
+            try:
+                sl.FFPROBE = wrap
+                sl._HEIF_STREAM_CACHE.clear()
+                self.assertIsNotNone(sl.decode(heic, 240, 320, "rgb24"))
+            finally:
+                sl.FFPROBE = real_probe
+                sl._HEIF_STREAM_CACHE.clear()
         # no irot/exif: orientation unknown (None), describe falls back to
         # ExifTool tags; a 1x1 grid still decodes via single-stream filter.
         pnone = os.path.join(self.tmp, "no_ori.heic")
@@ -706,11 +712,14 @@ class SameCaptureHelpers(unittest.TestCase):
             old_ts = 1600000000
             os.utime(f, (old_ts, old_ts))
             c = scan.Cache(os.path.join(d, "cache.sqlite"))
-            self.assertTrue(c.put(f, "feat", {"old": 1}, {"dedup": 5}))
-            self.assertIsNone(c.get(f, "feat", scan.VERSIONS),
-                              "stale CACHE_VERSION feature entry was reused")
-            self.assertTrue(c.put(f, "feat", {"new": 1}, scan.VERSIONS))
-            self.assertEqual(c.get(f, "feat", scan.VERSIONS), {"new": 1})
+            try:
+                self.assertTrue(c.put(f, "feat", {"old": 1}, {"dedup": 5}))
+                self.assertIsNone(c.get(f, "feat", scan.VERSIONS),
+                                  "stale CACHE_VERSION feature entry was reused")
+                self.assertTrue(c.put(f, "feat", {"new": 1}, scan.VERSIONS))
+                self.assertEqual(c.get(f, "feat", scan.VERSIONS), {"new": 1})
+            finally:
+                c.close()
 
     def test_takeout_origin_formats(self):
         self.assertEqual(scan._takeout_origin({"googlePhotosOrigin": {
