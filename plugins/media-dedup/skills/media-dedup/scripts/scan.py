@@ -120,7 +120,7 @@ try:
 except ImportError:  # pragma: no cover - very old Pythons
     _BrokenPool = ()
 
-CACHE_VERSION = 5  # 4: two-stage decode (exact chroma), 9 video pHash points; 5: video durations
+CACHE_VERSION = 6  # 4: two-stage decode (exact chroma), 9 video pHash points; 5: video durations; 6: HEIF primary item/Tile Grid + irot/Exif orientation decode
 #                    exiftool could not parse (MKV on exiftool 13.25) were 0 -> cached pHashes all frame 0
 # Verdict cache version: coupled to CACHE_VERSION and to every threshold that feeds a
 # verdict, so a threshold bump or fingerprint change can never serve stale verdicts.
@@ -1107,15 +1107,16 @@ def describe(u, meta):
     orient = ml.tag(m, "Orientation")
     rot = ml.tag(m, "Rotation")
     swapped = (str(orient) in ("5", "6", "7", "8")) or (str(rot) in ("90", "270", "-90"))
-    if not swapped and ext(u["path"]) in ("heic", "heif"):
-        # HEIF irot property (ffmpeg/exiftool do not apply it): displayed dims
-        # swap for 90/270-degree rotations; simlib.decode applies the same turn.
+    if ext(u["path"]) in ("heic", "heif"):
+        # HEIC/HEIF displayed orientation is owned by simlib (irot property takes
+        # precedence over Exif Orientation); a JPEG-in-.heic copy has no HEIF
+        # container, falls back to the ExifTool tags above.
         try:
             ho = sl.image_orientation(u["path"])
         except Exception:
             ho = None
-        if ho in (5, 6, 7, 8):
-            swapped = True
+        if ho:
+            swapped = ho in (5, 6, 7, 8)
     if swapped:
         w, h = h, w
     dur = media_duration(m)

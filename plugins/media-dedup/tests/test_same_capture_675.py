@@ -114,7 +114,10 @@ def build_heif(path, primary_grid, aux_grid=None, aux_simple=None,
     all_items = []
     for g in grids:
         all_items += [(t[0], t[1], t[2], t[3], t[4], "hvc1") for t in g["tiles"]]
-        grid_payload = struct.pack(">BBBBII", 0, 1, g["rows"] - 1, g["cols"] - 1, g["w"], g["h"])
+        if g.get("grid_wide") or g["w"] > 65535 or g["h"] > 65535:
+            grid_payload = struct.pack(">BBBBII", 0, 1, g["rows"] - 1, g["cols"] - 1, g["w"], g["h"])
+        else:
+            grid_payload = struct.pack(">BBBBHH", 0, 0, g["rows"] - 1, g["cols"] - 1, g["w"], g["h"])
         all_items.append((g["id"], grid_payload, g["w"], g["h"], None, "grid"))
     all_items += [(i, d, w, h, hv, "hvc1") for i, d, w, h, hv in simple]
     ftyp = box("ftyp", b"heic" + struct.pack(">I", 0) + b"mif1heic")
@@ -494,9 +497,40 @@ class SameCapture675(unittest.TestCase):
             self.assertEqual(info["grid"]["tiles"], [1, 2])
             self.assertEqual(sl.image_orientation(path), 6,  # irot 3 = 90 CW
                              "ipma v%d flags%d" % (ver, flags))
+        # 32-bit grid field variant (flags bit 0) still parses its out dims.
+        wide = os.path.join(self.tmp, "ipma_wide.heic")
+        build_heif(wide, {"id": 10, "tiles": tiles, "rows": 1, "cols": 2,
+                          "w": 160, "h": 60, "grid_wide": True})
+        wi = sl._heif_parse(wide)
+        self.assertEqual((wi["grid"]["out_w"], wi["grid"]["out_h"]), (160, 60))
+        # irot takes precedence over Exif Orientation in both the decoder and
+        # describe() (same source of truth): irot=0 (normal) vs Exif=6.
+        p0 = os.path.join(self.tmp, "irot0_exif6.heic")
+        build_heif(p0, {"id": 10, "tiles": tiles, "rows": 1, "cols": 2,
+                        "w": 160, "h": 60, "irot": 0})
+        self.assertEqual(sl.image_orientation(p0), 1)
+        unit = {"path": p0, "sidecars": []}
+        scan.describe(unit, {os.path.abspath(p0): {
+            "Orientation": "6", "ImageWidth": "160", "ImageHeight": "60"}})
+        self.assertEqual((unit["w"], unit["h"]), (160, 60))
+        # ffprobe without -show_stream_groups (ffmpeg < 7) retries with
+        # -show_streams and still decodes the primary grid.
+        heic = os.path.join(self.tmp, "ipma_0_0.heic")
+        real_probe = sl.FFPROBE
+        wrap = os.path.join(self.tmp, "ffprobe_nogroups")
+        with open(wrap, "w") as fh:
+            fh.write("#!/bin/sh\nfor a in \"$@\"; do [ \"$a\" = -show_stream_groups ] && exit 1; done\n"
+                     "exec " + real_probe + " \"$@\"\n")
+        os.chmod(wrap, 0o755)
+        try:
+            sl.FFPROBE = wrap
+            sl._HEIF_STREAM_CACHE.clear()
+            self.assertIsNotNone(sl.decode(heic, 240, 320, "rgb24"))
+        finally:
+            sl.FFPROBE = real_probe
+            sl._HEIF_STREAM_CACHE.clear()
         # real-world irot-only HEIC (no Exif Orientation): decoded displayed image
         # matches the upright reference picture.
-        heic = os.path.join(self.tmp, "ipma_0_0.heic")
         ref = os.path.join(self.tmp, "ipma_ref.jpg")
         ff("-i", src, "-vf", "transpose=1", "-frames:v", "1", "-q:v", "2", ref)
         self.assertEqual(sl.image_orientation(heic), 6)
@@ -564,6 +598,21 @@ class SameCapture675(unittest.TestCase):
 
 @unittest.skipUnless(HAVE, "needs ffmpeg + ffprobe + exiftool")
 class SameCaptureHelpers(unittest.TestCase):
+    def test_cache_version_bumped_invalidates_old_features(self):
+        self.assertGreaterEqual(scan.CACHE_VERSION, 6)
+        with tempfile.TemporaryDirectory() as d:
+            f = os.path.join(d, "x.heic")
+            with open(f, "wb") as fh:
+                fh.write(b"abc")
+            old_ts = 1600000000
+            os.utime(f, (old_ts, old_ts))
+            c = scan.Cache(os.path.join(d, "cache.sqlite"))
+            self.assertTrue(c.put(f, "feat", {"old": 1}, {"dedup": 5}))
+            self.assertIsNone(c.get(f, "feat", scan.VERSIONS),
+                              "stale CACHE_VERSION feature entry was reused")
+            self.assertTrue(c.put(f, "feat", {"new": 1}, scan.VERSIONS))
+            self.assertEqual(c.get(f, "feat", scan.VERSIONS), {"new": 1})
+
     def test_takeout_origin_formats(self):
         self.assertEqual(scan._takeout_origin({"googlePhotosOrigin": {
             "mobileUpload": {"deviceType": "IOS_PHONE"}}}), "mobileUpload / IOS_PHONE")

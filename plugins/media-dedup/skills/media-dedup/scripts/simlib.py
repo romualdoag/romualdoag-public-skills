@@ -396,6 +396,7 @@ def _heif_parse_meta(path, meta):
             cols = gdata[3] + 1
             ow = oh = None
             if flags & 1:
+                # FieldLength = 32 bits when flags bit 0 is set.
                 if len(gdata) >= 12:
                     w32 = _be(gdata, 4, 4)
                     h32 = _be(gdata, 8, 4)
@@ -406,6 +407,18 @@ def _heif_parse_meta(path, meta):
                     h16 = _be(gdata, 6, 2)
                     if 0 < w16 <= 65535 and 0 < h16 <= 65535:
                         ow, oh = w16, h16
+            else:
+                # Default: 16-bit output_width/output_height (ISO/IEC 23008-12 6.6.2.3.2).
+                if len(gdata) >= 8:
+                    w16 = _be(gdata, 4, 2)
+                    h16 = _be(gdata, 6, 2)
+                    if 0 < w16 <= 65535 and 0 < h16 <= 65535:
+                        ow, oh = w16, h16
+                if (ow is None or oh is None) and len(gdata) >= 12:
+                    w32 = _be(gdata, 4, 4)
+                    h32 = _be(gdata, 8, 4)
+                    if 0 < w32 <= 100000 and 0 < h32 <= 100000:
+                        ow, oh = w32, h32
             tiles = []
             for t in (refs.get("dimg") or {}).get(primary, []):
                 if t in items:
@@ -478,8 +491,14 @@ def _heif_stream_map(path):
     out = {}
     ok = False
     try:
-        r = subprocess.run([FFPROBE, "-v", "error", "-show_streams", "-show_stream_groups",
-                            "-of", "json", path], capture_output=True, timeout=120)
+        cmd = [FFPROBE, "-v", "error", "-show_streams", "-show_stream_groups",
+               "-of", "json", path]
+        r = subprocess.run(cmd, capture_output=True, timeout=120)
+        if r.returncode != 0:
+            # ffprobe < 7 has no -show_stream_groups: retry without it so tiled
+            # HEICs still get stream item IDs from -show_streams.
+            r = subprocess.run([FFPROBE, "-v", "error", "-show_streams",
+                                "-of", "json", path], capture_output=True, timeout=120)
         if r.returncode == 0:
             data = json.loads(r.stdout.decode("utf-8", "replace") or "{}")
             ok = True
