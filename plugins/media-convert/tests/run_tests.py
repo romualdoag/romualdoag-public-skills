@@ -6266,6 +6266,13 @@ def decode_noise_674_tests():
         html = open(os.path.join(pd, "report.html"), encoding="utf-8").read()
         check("decode noise (informational)" in html,
               "#674 report.html shows the informational decode line")
+        # video/non-still signatures never turn a stray-EOI overread into benign noise
+        import medialib as _ml674
+        real_ov, benign_ov, _cls = _ml674.classify_decode_lines(
+            ["[mjpeg @ 0xADDR] overread 8"], 0, "video", dup)
+        check(bool(real_ov) and not benign_ov,
+              "#674 overread on a non-still signature stays a real error: %r/%r"
+              % (real_ov, benign_ov))
         # a review item carrying the benign noise still lists it in review.csv
         # (H.264 4:4:4 master -> V1 review; duplicate dts -> benign null-muxer line)
         libm = os.path.join(tmp, "libmulti")

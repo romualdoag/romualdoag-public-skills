@@ -2288,6 +2288,13 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
         keys_qt_delta = abs((qt_c["datetime"] - keys_c["datetime"]).total_seconds())
         if keys_qt_delta > 120 and not _tz_shaped(keys_qt_delta):
             keys_qt_resolved = True
+
+    def keys_clock(c):
+        """True when candidate `c` is the Apple camera clock Keys describes
+        (Keys itself, or EXIF/embedded sharing the same capture clock)."""
+        return bool(keys_qt_resolved and keys_c is not None and c is not None
+                    and c.get("origin") == "camera"
+                    and abs((c["datetime"] - keys_c["datetime"]).total_seconds()) <= 120)
     # a dependent copy (or an ambiguous Takeout value) is chosen only when nothing else is valid
     chosen = next((c for c in valid_all if not c.get("dependent") and not c.get("ambiguous")), None) \
         or next(iter(valid_all), None)
@@ -2309,7 +2316,7 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             _tz_shaped((best[0]["datetime"] - chosen["datetime"]).total_seconds())
         # #676: never let QuickTime/Track/Media (or a filename derived from
         # that re-encode timestamp) outvote Keys:CreationDate by consensus.
-        qt_outvote = (keys_qt_resolved and chosen is keys_c and bool(best)
+        qt_outvote = (keys_clock(chosen) and bool(best)
                       and agree(best[0], qt_c) and not agree(best[0], chosen))
         if origins(best) >= 2 and origins(best) > origins(mine) and not agree(best[0], chosen) \
                 and not tz_guess and not qt_outvote:
@@ -2402,9 +2409,10 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
                     c["overridden"] = True
             chosen = guess
 
-    if keys_qt_resolved and chosen is keys_c:
-        # Keys wins; record the resolved conflict as informational (not the
-        # `conflict:` prefix: the file is not sent to review for this alone).
+    if keys_clock(chosen):
+        # Camera clock (Keys, or EXIF sharing it) wins; record the resolved
+        # conflict as informational (not a `conflict:` status flag; the row
+        # still appears in review.csv through review_csv_rows).
         flags.append(
             f"{KEYS_QT_RESOLVED_PREFIX} {keys_c['datetime']:%Y-%m-%d %H:%M:%S} over "
             f"QuickTime CreateDate {qt_c['datetime']:%Y-%m-%d %H:%M:%S} "
@@ -2440,8 +2448,8 @@ def resolve_date(media_path, meta, sidecar_meta, takeout_utc, tz, video_utc=True
             if c is chosen or c["rejected"] or c.get("overridden") or c["source"] in ("folder name",) \
                     or c["source"] in chosen["source"].split(" + ") or wa_pair(c, chosen):
                 continue
-            if keys_qt_resolved and chosen is keys_c and c is qt_c:
-                continue  # resolved in favour of Keys above (informational flag already set)
+            if keys_clock(chosen) and c is qt_c:
+                continue  # resolved in favour of the Keys camera clock above
             delta = abs((c["datetime"] - chosen["datetime"]).total_seconds())
             hours = delta / 3600
             if 0.9 < hours <= 14.1 and abs(hours - round(hours)) * 3600 <= 90 \
@@ -4821,8 +4829,12 @@ def decode_jpeg_markers_ok(path, sig):
 
     The `[mjpeg] overread` line is only informational when ffmpeg exits 0 and
     the markers prove the main image (or the embedded preview) is intact
-    (REPAIR-DECODE-FP #571).
+    (REPAIR-DECODE-FP #571). Only still-image signatures qualify: a video
+    container with stray FF D8/FF D9 bytes in its payload (sig="video"/"mp4")
+    must never turn a real overread into benign noise (#674 review).
     """
+    if sig not in ("jpeg", "heic", "avif"):
+        return False
     try:
         if sig == "jpeg":
             if os.path.getsize(path) < 4:
@@ -4878,7 +4890,7 @@ def classify_decode_lines(lines, rc, sig, path):
         elif ALPHAMERGE_RE.search(line):
             benign.append(line)
             kind = "alphamerge"
-        elif MJPEG_OVERREAD_RE.search(line) and overread_ok:
+        elif MJPEG_OVERREAD_RE.search(line) and overread_ok and sig in ("jpeg", "heic", "avif"):
             benign.append(line)
             kind = "mjpeg_overread"
         else:

@@ -4029,6 +4029,17 @@ def date_priority_676_tests(w):
     r["676 unit: whole-hour Keys vs QuickTime gap stays a tz conflict"] = (
         str(d2["datetime"]) == "2025-09-18 10:07:34" and d2["status"] == "low-confidence"
         and not any(f.startswith(_ml.KEYS_QT_RESOLVED_PREFIX) for f in d2["flags"]))
+    # EXIF DTO sharing the Keys clock is protected too: consensus cannot pick
+    # QuickTime/Track over the camera clock when Keys disagrees non-tz.
+    d3 = _ml.resolve_date("clip.mp4", {
+        "ExifIFD:DateTimeOriginal": "2025:09:18 10:07:34",
+        "Keys:CreationDate": "2025:09:18 10:07:34-04:00",
+        "QuickTime:CreateDate": "2025:09:19 19:46:52"}, {}, None, tz, True)
+    r["676 unit: EXIF DTO + Keys clock beats QuickTime (no consensus override)"] = (
+        str(d3["datetime"]) == "2025-09-18 10:07:34"
+        and d3["source"] in ("EXIF DateTimeOriginal", "QuickTime Keys:CreationDate")
+        and any(f.startswith(_ml.KEYS_QT_RESOLVED_PREFIX) for f in d3["flags"])
+        and not any("corrected by consensus" in f for f in d3["flags"]))
 
     lib, dest = f"{w}/dp676lib", f"{w}/dp676dest"
     # video fixture: Keys 2025-09-18 10:07:34-04:00 vs all QuickTime/Track dates 2025-09-19 19:46:52
@@ -4067,7 +4078,7 @@ def date_priority_676_tests(w):
     summ = open(f"{out}/summary.txt", encoding="utf-8").read()
     r["676 summary: date conflicts resolved: 1 (keys vs quicktime)"] = (
         "date conflicts resolved: 1 (keys vs quicktime)" in summ)
-    r["676 summary: title collisions split: 2"] = ("title collisions split: 2" in summ)
+    r["676 summary: title collisions split: 1"] = ("title collisions split: 1" in summ)
     r["676 title collision flag recorded on both units"] = (
         all(any(str(f).startswith(_ml.TITLE_COLLISION_PREFIX) for f in dates[k]["flags"])
             for k in ("t/2025-05-10.jpg", "t/2025-05-10(1).jpg")))
@@ -4075,6 +4086,23 @@ def date_priority_676_tests(w):
     r["676 resolved conflict + title collision visible in review.csv"] = (
         "resolved: Keys:CreationDate preferred over QuickTime CreateDate" in rev
         and "title collision: Takeout title shared" in rev)
+    # a title sibling without EXIF is flagged too (never dated from the shared title)
+    lib3, dest3, out3 = f"{w}/dp676lib3", f"{w}/dp676dest3", f"{w}/dp676plan3"
+    jpg(f"{lib3}/a.jpg")
+    exif(f"{lib3}/a.jpg", "-DateTimeOriginal=2025:02:10 11:02:36", "-OffsetTimeOriginal=-03:00")
+    with open(f"{lib3}/a.jpg.json", "w") as fh:
+        json.dump({"title": "shared.jpg",
+                   "photoTakenTime": {"timestamp": _ts("2025-02-10 14:02:36")}}, fh)
+    jpg(f"{lib3}/b.jpg")  # no EXIF at all
+    with open(f"{lib3}/b.jpg.json", "w") as fh:
+        json.dump({"title": "shared.jpg",
+                   "photoTakenTime": {"timestamp": _ts("2025-05-09 19:11:38")}}, fh)
+    plan3, _o3 = run_scan(lib3, dest3, out3)
+    d3map = {_rel(g["main"], lib3): g["date"] for g in plan3["groups"]}
+    r["676 title collision: no-EXIF sibling is flagged, not dated silently"] = (
+        all(any(str(f).startswith(_ml.TITLE_COLLISION_PREFIX)
+                for f in d3map[k]["flags"]) for k in ("a.jpg", "b.jpg"))
+        and "title collisions split: 1" in open(f"{out3}/summary.txt", encoding="utf-8").read())
     return r
 
 
